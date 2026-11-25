@@ -38,7 +38,11 @@ fn t_f012_015_launch_refused_before_any_process_is_a_certain_failure()
     assert_eq!(after.state, unleash_domain::ActionState::ObservedFailure);
     assert_eq!(after.dispatch_id, Some(dispatch));
     assert_eq!(after.last_event_cursor, commit.event_cursor);
-    assert!(store.read_attested_provider_service_launch(dispatch).is_err());
+    assert!(
+        store
+            .read_attested_provider_service_launch(dispatch)
+            .is_err()
+    );
 
     let payload = read_observed_event(&store, &commit)?;
     assert_eq!(payload.get("state"), Some(&json!("observed_failure")));
@@ -114,8 +118,7 @@ fn t_f012_015_launch_refusal_replays_exactly_and_cannot_be_replaced()
 fn t_f012_015_managed_generation_observation_refuses_generic_or_divergent_facts()
 -> Result<(), Box<dyn std::error::Error>> {
     let (store, _root, _clock, caller, _pool, mandate) = setup(ProviderDialectKind::OllamaChat);
-    let (permit, request, native, intent_digest) =
-        dispatched_generation(&store, &caller, mandate)?;
+    let (permit, request, native, intent_digest) = dispatched_generation(&store, &caller, mandate)?;
     let action = native.action_id;
     let success = |native: &ManagedGenerationObservation| {
         generation_observation(
@@ -230,8 +233,7 @@ fn t_f012_015_managed_generation_observation_refuses_generic_or_divergent_facts(
 fn t_f012_015_managed_generation_unknown_outcome_is_recorded_without_a_native_fact()
 -> Result<(), Box<dyn std::error::Error>> {
     let (store, _root, _clock, caller, _pool, mandate) = setup(ProviderDialectKind::OllamaChat);
-    let (permit, request, native, intent_digest) =
-        dispatched_generation(&store, &caller, mandate)?;
+    let (permit, request, native, intent_digest) = dispatched_generation(&store, &caller, mandate)?;
     let unknown = generation_observation(
         &store,
         &request,
@@ -270,8 +272,7 @@ fn t_f012_015_managed_generation_unknown_outcome_is_recorded_without_a_native_fa
 fn t_f012_015_managed_generation_observed_success_commits_once_through_its_port()
 -> Result<(), Box<dyn std::error::Error>> {
     let (store, _root, _clock, caller, _pool, mandate) = setup(ProviderDialectKind::OllamaChat);
-    let (permit, request, native, intent_digest) =
-        dispatched_generation(&store, &caller, mandate)?;
+    let (permit, request, native, intent_digest) = dispatched_generation(&store, &caller, mandate)?;
     let action = native.action_id;
     let success = generation_observation(
         &store,
@@ -281,8 +282,11 @@ fn t_f012_015_managed_generation_observed_success_commits_once_through_its_port(
         unleash_domain::ActionState::ObservedSuccess,
         Some(native.outcome_digest),
     );
-    let commit =
-        store.commit_managed_generation_observation(&permit, success.clone(), Some(native.clone()))?;
+    let commit = store.commit_managed_generation_observation(
+        &permit,
+        success.clone(),
+        Some(native.clone()),
+    )?;
     assert!(!commit.replayed);
     let after = store
         .inspect_broker_action(action)?

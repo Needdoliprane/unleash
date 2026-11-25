@@ -122,14 +122,12 @@ impl ManagedProviderServiceHosts {
                 )
             }
             Ok(()) => match spawn_provider_service_host(
-                store,
-                envelope,
-                caller,
-                bootstrap,
-                permit,
-                executable,
+                store, envelope, caller, bootstrap, permit, executable,
             ) {
-                Ok(host) => (None, self.observe_started(context, registration, host, launch_id)),
+                Ok(host) => (
+                    None,
+                    self.observe_started(context, registration, host, launch_id),
+                ),
                 Err(refused) => {
                     tracing::warn!(
                         code = refused.code,
@@ -336,7 +334,9 @@ impl ManagedProviderServiceHosts {
                 Ok(_) if selected.is_some() => return Ok(None),
                 Ok(listener) => selected = Some(listener),
                 // La preuve de lancement attesté n'est pas encore engagée : attente normale.
-                Err(error @ ProviderServiceLaunchError::Store(StoreError::EvidenceUnavailable(_))) => {
+                Err(
+                    error @ ProviderServiceLaunchError::Store(StoreError::EvidenceUnavailable(_)),
+                ) => {
                     tracing::debug!(
                         code = %error.diagnostic_code(),
                         dispatch_id = %dispatch,

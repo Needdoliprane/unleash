@@ -165,9 +165,7 @@ impl ProviderServiceLaunchError {
     #[must_use]
     pub fn diagnostic_code(&self) -> std::borrow::Cow<'static, str> {
         match self {
-            Self::Store(error) => {
-                std::borrow::Cow::Owned(format!("store:{}", error.error_code()))
-            }
+            Self::Store(error) => std::borrow::Cow::Owned(format!("store:{}", error.error_code())),
             _ => std::borrow::Cow::Borrowed(ProviderServiceLaunchRefused::kind_of(self)),
         }
     }
@@ -262,8 +260,8 @@ impl OwnedProviderServiceHost {
 /// Secret de contrôle neuf d'un service fournisseur managé : 256 bits de la source d'aléa du
 /// système, jamais dérivés du générateur d'identifiants du démon, dont la séquence est
 /// reproductible.
-pub(crate) fn fresh_provider_service_secret(
-) -> Result<HostControlSecret, ProviderServiceLaunchError> {
+pub(crate) fn fresh_provider_service_secret()
+-> Result<HostControlSecret, ProviderServiceLaunchError> {
     Ok(HostControlSecret::generate()?)
 }
 
@@ -305,8 +303,9 @@ fn spawn_provider_service_host(
             "process_host",
         ));
     }
-    validate_rendezvous_dir(&bootstrap.runtime_dir)
-        .map_err(|error| refused_launch(Cause::RuntimeInUse, "runtime_directory_rejected", error))?;
+    validate_rendezvous_dir(&bootstrap.runtime_dir).map_err(|error| {
+        refused_launch(Cause::RuntimeInUse, "runtime_directory_rejected", error)
+    })?;
     let occupied = match std::fs::read_dir(&bootstrap.runtime_dir) {
         Ok(mut entries) => entries.next().is_some(),
         Err(error) => {
@@ -327,10 +326,15 @@ fn spawn_provider_service_host(
     // L'aléa du système n'a aucun repli déterministe : son indisponibilité est certaine.
     let secret = fresh_provider_service_secret()
         .map_err(|error| refused_launch(Cause::RandomUnavailable, "random_unavailable", error))?;
-    write_service_bootstrap(&bootstrap)
-        .map_err(|error| refused_launch(Cause::LaunchUnavailable, "bootstrap_write_failed", error))?;
+    write_service_bootstrap(&bootstrap).map_err(|error| {
+        refused_launch(Cause::LaunchUnavailable, "bootstrap_write_failed", error)
+    })?;
     store_control_secret(&bootstrap.control_secret_path, &secret).map_err(|error| {
-        refused_launch(Cause::LaunchUnavailable, "control_secret_write_failed", error)
+        refused_launch(
+            Cause::LaunchUnavailable,
+            "control_secret_write_failed",
+            error,
+        )
     })?;
     store
         .validate_provider_service_launch_permit(envelope, caller, &permit)
@@ -368,7 +372,11 @@ where
     ProviderServiceLaunchError: From<E>,
 {
     let error = ProviderServiceLaunchError::from(error);
-    ProviderServiceLaunchRefused::from_kind(cause, code, ProviderServiceLaunchRefused::kind_of(&error))
+    ProviderServiceLaunchRefused::from_kind(
+        cause,
+        code,
+        ProviderServiceLaunchRefused::kind_of(&error),
+    )
 }
 
 /// Écrit le bootstrap du service dans son répertoire d'exécution, par la couche plateforme.

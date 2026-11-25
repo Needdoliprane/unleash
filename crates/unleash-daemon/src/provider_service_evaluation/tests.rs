@@ -11,8 +11,7 @@ use serde_json::{Value, json};
 use std::sync::atomic::Ordering;
 use unleash_domain::{
     ActionId, ActionState, ActorId, AuthorityGeneration, AuthorizationEvaluationId, CommandId,
-    DaemonEpoch, DispatchId, HostId, ProcessId, ProcessRunUuid, RequestId, Revision,
-    Sha256Digest,
+    DaemonEpoch, DispatchId, HostId, ProcessId, ProcessRunUuid, RequestId, Revision, Sha256Digest,
 };
 use unleash_process_host::{
     CONTROL_SECRET_FILENAME, EnvironmentMode, IsolationMode as HostIsolationMode,
@@ -22,11 +21,11 @@ use unleash_process_host::{
 use unleash_protocol::{ProtocolVersion, ReceiptState, canonical_sha256, canonicalize_to_vec};
 use unleash_store::{
     AggregateKind, BrokerAuthorizationCause, BrokerAuthorizationDecision,
-    BrokerAuthorizationOutcome, BrokerExecutor, BrokerEvaluation, BrokerPhase,
-    BrokerPhaseRequest, CallerAuthority, CallerRole, CommandMutation, CommitCommandRequest,
-    PrepareObjectRequest, ProviderProfileConfiguration, ProviderProfilePreparation,
-    ProviderServiceLaunchFingerprint, ProviderServiceLaunchRefusal, PublishObjectReferenceRequest,
-    StoreConfig, StoreError, UnleashStore,
+    BrokerAuthorizationOutcome, BrokerEvaluation, BrokerExecutor, BrokerPhase, BrokerPhaseRequest,
+    CallerAuthority, CallerRole, CommandMutation, CommitCommandRequest, PrepareObjectRequest,
+    ProviderProfileConfiguration, ProviderProfilePreparation, ProviderServiceLaunchFingerprint,
+    ProviderServiceLaunchRefusal, PublishObjectReferenceRequest, StoreConfig, StoreError,
+    UnleashStore,
 };
 use unleash_testkit::local_test_dir;
 use uuid::Uuid;
@@ -70,10 +69,7 @@ fn t_f012_015_launch_permit_refuses_uncertain_clock_without_preparing_files() ->
             kind: "clock",
         })
     ));
-    assert_eq!(
-        std::fs::read_dir(&bootstrap.runtime_dir)?.count(),
-        0
-    );
+    assert_eq!(std::fs::read_dir(&bootstrap.runtime_dir)?.count(), 0);
     assert_eq!(fixture.counts()?, (3, 1, 0));
     Ok(())
 }
@@ -116,10 +112,7 @@ fn t_f012_015_launch_refused_before_any_process_is_a_certain_failure() -> TestRe
         .ok_or("missing launch action")?;
     assert_eq!(refused.state, ActionState::ObservedFailure);
     assert_eq!(refused.last_event_cursor, outcome.commit.event_cursor);
-    assert_eq!(
-        std::fs::read_dir(&bootstrap.runtime_dir)?.count(),
-        0
-    );
+    assert_eq!(std::fs::read_dir(&bootstrap.runtime_dir)?.count(), 0);
     assert_eq!(fixture.counts()?, (4, 1, 0));
     Ok(())
 }
@@ -224,8 +217,8 @@ fn t_f012_015_service_bootstrap_is_written_as_a_private_file() -> TestResult {
 
 // T-F012-015 / AC-F012-015 / REQ-MODEL-015
 #[test]
-fn t_f012_015_launch_outcome_unknown_requires_the_dedicated_port_and_replays_exactly()
--> TestResult {
+fn t_f012_015_launch_outcome_unknown_requires_the_dedicated_port_and_replays_exactly() -> TestResult
+{
     use unleash_store::{
         BrokerActionReceipt, BrokerObservationCause, ProviderServiceLaunchOutcome,
     };
@@ -244,8 +237,7 @@ fn t_f012_015_launch_outcome_unknown_requires_the_dedicated_port_and_replays_exa
             [dispatch_id.to_string()],
             |row| row.get(0),
         )?;
-        let decision: unleash_store::BrokerAuthorizationDecision =
-            serde_json::from_str(&decision)?;
+        let decision: unleash_store::BrokerAuthorizationDecision = serde_json::from_str(&decision)?;
         Ok(decision.decision_ref)
     })?;
     let generic = BrokerPhaseRequest {
@@ -480,11 +472,7 @@ impl WriterFixture {
         let directory = local_test_dir("f012-service-writer")?;
         let store = ready_store(directory.path())?;
         let caller = operator()?;
-        store.register_principal(
-            "service-writer-fixture",
-            "user",
-            caller.actor_id.as_str(),
-        )?;
+        store.register_principal("service-writer-fixture", "user", caller.actor_id.as_str())?;
         configure_profile(&store, &caller, "http://127.0.0.1:11434")?;
         let command = envelope(
             &store,
@@ -521,7 +509,8 @@ impl WriterFixture {
     fn claim_permit_through_writer(&self) -> TestResult<ProviderServiceLaunchPermit> {
         let store = &self.store;
         let caller = &self.caller;
-        let context = store.read_provider_service_launch_for_authorization(&self.command, caller)?;
+        let context =
+            store.read_provider_service_launch_for_authorization(&self.command, caller)?;
         let intent = context.broker_intent()?;
         let intent_digest = intent.intent_digest;
         let payload_digest = intent.payload_digest;
@@ -562,7 +551,11 @@ impl WriterFixture {
             ..authorization.clone()
         };
         store.commit_provider_service_launch_broker_phase(&self.command, caller, first)?;
-        store.commit_provider_service_launch_broker_phase(&self.command, caller, authorization.clone())?;
+        store.commit_provider_service_launch_broker_phase(
+            &self.command,
+            caller,
+            authorization.clone(),
+        )?;
         Ok(store.commit_provider_service_launch_dispatch(
             &self.command,
             caller,

@@ -607,9 +607,10 @@ pub(crate) fn commit_service_launch_observation_tx(
         Some(ServiceLaunchEvidence::Attested(proof)) => {
             (ActionState::ObservedSuccess, Some(canonical_sha256(proof)?))
         }
-        Some(ServiceLaunchEvidence::Refused(record)) => {
-            (ActionState::ObservedFailure, Some(canonical_sha256(record)?))
-        }
+        Some(ServiceLaunchEvidence::Refused(record)) => (
+            ActionState::ObservedFailure,
+            Some(canonical_sha256(record)?),
+        ),
         None => (ActionState::OutcomeUnknown, None),
     };
     if receipt.state != state || receipt.output_digest != digest {
@@ -1149,7 +1150,10 @@ fn commit_phase_tx_inner(
                     || service_launch.is_some()
                     || managed_generation_observation.is_some())
                     && receipt.state == ActionState::OutcomeUnknown)
-                    || matches!(service_launch_evidence, Some(ServiceLaunchEvidence::Refused(_))));
+                    || matches!(
+                        service_launch_evidence,
+                        Some(ServiceLaunchEvidence::Refused(_))
+                    ));
             if !clock_tolerated
                 && (receipt.observed_at_ms.as_i64() < started
                     || receipt.observed_at_ms.as_i64() > now.as_i64())
@@ -1219,7 +1223,8 @@ fn commit_phase_tx_inner(
         None => {}
     }
     // Preuve LOCALE du fait natif d'une génération managée ; jamais une réponse fournisseur.
-    if let Some(native) = managed_generation_observation.and_then(|observation| observation.native) {
+    if let Some(native) = managed_generation_observation.and_then(|observation| observation.native)
+    {
         payload.insert(
             "managed_generation_observation".into(),
             serde_json::to_value(native)?,
