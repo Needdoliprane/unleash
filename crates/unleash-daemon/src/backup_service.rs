@@ -26,12 +26,16 @@ use crate::broker_activity::BrokerActivityGuard;
 use crate::broker_journal::SqliteBrokerJournal;
 use crate::ipc::{DaemonRuntimeState, publish_committed_events_ordered};
 
+/// Engage par le writer unique un blocage avant tout marqueur d'effet, puis publie son événement.
+///
+/// Rend vrai si le magasin a attesté le motif, ou l'avait déjà engagé ; faux s'il le refuse,
+/// notamment dès qu'un marqueur de dispatch existe : l'issue exige alors une inspection.
 async fn block_before_dispatch(
     state: &Arc<DaemonRuntimeState>,
     record: &BackupRequestRecord,
     activity: &Arc<BrokerActivityGuard>,
     reason: BackupBlockReason,
-) {
+) -> bool {
     let store = Arc::clone(&state.store);
     let backup_id = record.backup_id;
     let generation = record.authority_generation;
@@ -41,6 +45,7 @@ async fn block_before_dispatch(
         store.block_claimed_backup(backup_id, generation, reason)
     })
     .await;
+    let committed = matches!(outcome, Ok(Ok(_)));
     let cursor = if let Ok(Ok(record)) = outcome {
         Some(record.last_event_cursor)
     } else {
@@ -63,6 +68,28 @@ async fn block_before_dispatch(
     {
         publish_committed_events_ordered(state, cursor.stream_id, cursor.sequence.as_u64(), 1, &[])
             .await;
+    }
+    committed
+}
+
+/// Refus du courtier avant tout marqueur d'effet.
+///
+/// Le harnais ne connaît pas toujours la cause du refus : le magasin n'engage que le motif qu'il
+/// atteste lui-même, du plus précis au plus général. `preflight_failed` n'est attesté que par
+/// l'absence de tout marqueur : une demande réclamée sans dispatch ne reste jamais sans issue.
+async fn block_after_broker_refusal(
+    state: &Arc<DaemonRuntimeState>,
+    record: &BackupRequestRecord,
+    activity: &Arc<BrokerActivityGuard>,
+) {
+    for reason in [
+        BackupBlockReason::AuthorizationDenied,
+        BackupBlockReason::PolicyChanged,
+        BackupBlockReason::PreflightFailed,
+    ] {
+        if block_before_dispatch(state, record, activity, reason).await {
+            return;
+        }
     }
 }
 
@@ -334,15 +361,9 @@ async fn run(
         Ok(AuthorizationOutcome::Authorized(decision)) => decision,
         Ok(AuthorizationOutcome::ApprovalRequired { .. }) => return Err(()),
         Err(_) => {
-            // Le writer refuse ce blocage si aucun refus terminal n'est engagé,
-            // notamment si l'issue de l'append est seulement incertaine.
-            block_before_dispatch(
-                &state,
-                &record,
-                &activity,
-                BackupBlockReason::AuthorizationDenied,
-            )
-            .await;
+            // Le writer refuse un blocage sans motif attesté : le magasin n'engage que
+            // celui qu'il peut prouver.
+            block_after_broker_refusal(&state, &record, &activity).await;
             return Err(());
         }
     };
@@ -353,6 +374,7 @@ async fn run(
     )
     .await
     {
+        block_after_broker_refusal(&state, &record, &activity).await;
         return Err(());
     }
     let executor = BackupExecutor {
@@ -363,7 +385,7 @@ async fn run(
     let secrets = PlatformKeyringSecretStore::new(Arc::new(UnavailableOsKeyring::new(
         "Références secrètes interdites pour sauvegarde",
     )));
-    broker
+    if broker
         .execute_authorized(
             record.action_id,
             &decision.decision_ref,
@@ -373,6 +395,12 @@ async fn run(
             &secrets,
         )
         .await
-        .map_err(|_| ())?;
+        .is_err()
+    {
+        // Sans marqueur de dispatch, la demande ne reste jamais `claimed` : blocage attesté.
+        // Marqueur engagé : le magasin refuse le blocage, l'issue inconnue reste à réconcilier.
+        block_after_broker_refusal(&state, &executor.record, &executor.activity).await;
+        return Err(());
+    }
     Ok(())
 }

@@ -1143,7 +1143,9 @@ fn policy_change_blocks_a_claimed_backup_only_before_dispatch() {
             .is_err()
     );
     let id = backup.to_string();
-    const BLOCKED: &str = " FROM events WHERE aggregate_id=?1 AND event_type='BackupRequestBlocked'";
+    const BLOCKED: &str =
+        " FROM events WHERE aggregate_id=?1 AND event_type='BackupRequestBlocked'";
+    const OUTBOX: &str = "SELECT COUNT(*) FROM outbox o JOIN events e ON e.event_id=o.event_id WHERE e.aggregate_id=?1 AND e.event_type='BackupRequestBlocked' AND o.destination='clients'";
     let (events, reason, execution, cause, outbox): (i64, String, String, String, i64) = store
         .read_snapshot(|conn, _| {
             let count = |sql: String| conn.query_row(&sql, [&id], |row| row.get::<_, i64>(0));
@@ -1155,11 +1157,7 @@ fn policy_change_blocks_a_claimed_backup_only_before_dispatch() {
                     "SELECT json_extract(payload_json,'$.execution_state'){BLOCKED}"
                 ))?,
                 text(format!("SELECT causation_receipt_id{BLOCKED}"))?,
-                count(format!(
-                    "SELECT COUNT(*) FROM outbox o JOIN events e ON e.event_id=o.event_id\
-                     WHERE e.aggregate_id=?1 AND e.event_type='BackupRequestBlocked'\
-                     AND o.destination='clients'"
-                ))?,
+                count(OUTBOX.to_owned())?,
             ))
         })
         .unwrap();
@@ -1203,5 +1201,111 @@ fn policy_change_blocks_a_claimed_backup_only_before_dispatch() {
             })
             .unwrap()
             == 0
+    );
+}
+
+// T-F017-013 / AC-F017-007 / REQ-SEC-007 : `preflight_failed` n'est engagé que sur une demande
+// réclamée sans aucun marqueur d'effet ; jamais sur une demande réservée ou dispatchée.
+#[test]
+fn preflight_failure_blocks_only_a_claimed_backup_without_any_effect_marker() {
+    use unleash_store::BackupBlockReason::PreflightFailed;
+    let directory = local_test_dir("f017-013-preflight").unwrap();
+    let ids = Arc::new(DeterministicIdGenerator::new(0xF017_1332));
+    let mut config = StoreConfig::new(directory.path());
+    config.id_generator = ids.clone();
+    config.clock = Arc::new(unleash_testkit::ManualClock::new(0));
+    let store = UnleashStore::open(config).unwrap();
+    store
+        .register_principal("p-sys", "system", "p-sys")
+        .unwrap();
+    let authority = store.active_authority_generation().unwrap();
+    // Réservée : le droit d'exécuter n'est pas encore pris, il n'y a rien à bloquer.
+    let reserved = BackupId::from_uuid(ids.new_uuid());
+    store
+        .commit_command(request(&store, &ids, reserved))
+        .unwrap();
+    assert!(
+        store
+            .block_claimed_backup(reserved, authority, PreflightFailed)
+            .is_err()
+    );
+    assert_eq!(
+        store.inspect_backup_request(reserved).unwrap().unwrap().state,
+        BackupRequestState::Reserved
+    );
+    // Réclamée sans la moindre action engagée : blocage engagé et événement publié.
+    let record = store
+        .claim_backup_request(reserved, authority)
+        .unwrap();
+    let blocked = store
+        .block_claimed_backup(reserved, authority, PreflightFailed)
+        .unwrap();
+    assert_eq!(blocked.state, BackupRequestState::Blocked);
+    assert_eq!(blocked.block_reason, Some(PreflightFailed));
+    assert_eq!(blocked.job_state, Some(BackupJobState::Aborted));
+    assert!(blocked.dispatch_id.is_none());
+    assert!(!record.destination_dir.exists());
+    let reason = store
+        .read_snapshot(|conn, _| {
+            conn.query_row(
+                "SELECT json_extract(payload_json,'$.reason') FROM events WHERE aggregate_id=?1 AND event_type='BackupRequestBlocked'",
+                [reserved.to_string()],
+                |row| row.get::<_, String>(0),
+            )
+            .map_err(StoreError::from_rusqlite)
+        })
+        .unwrap();
+    assert_eq!(reason, "preflight_failed");
+    // Réclamée après engagement de l'intention broker : toujours aucun marqueur de dispatch.
+    let engaged = BackupId::from_uuid(ids.new_uuid());
+    store
+        .commit_command(request(&store, &ids, engaged))
+        .unwrap();
+    let record = store
+        .claim_backup_request(engaged, authority)
+        .unwrap();
+    store
+        .commit_broker_phase(unleash_store::BrokerPhaseRequest {
+            authority_generation: record.authority_generation,
+            expected_revision: Revision::INITIAL,
+            evaluation: unleash_store::BrokerEvaluation {
+                evaluation_id: unleash_domain::AuthorizationEvaluationId::from_uuid(ids.new_uuid()),
+                previous_evaluation_id: None,
+            },
+            phase: unleash_store::BrokerPhase::Authorizing {
+                intent: intent(&record),
+            },
+        })
+        .unwrap();
+    assert_eq!(
+        store
+            .inspect_broker_action(record.action_id)
+            .unwrap()
+            .unwrap()
+            .state,
+        unleash_domain::ActionState::Authorizing
+    );
+    assert_eq!(
+        store
+            .block_claimed_backup(engaged, authority, PreflightFailed)
+            .unwrap()
+            .block_reason,
+        Some(PreflightFailed)
+    );
+    // Après un marqueur de dispatch : refusé, l'issue exige une inspection.
+    let (dispatched, _ids, _cfg, record, _execute, _directory) =
+        execution_fixture(Arc::new(unleash_store::NoopCutpointObserver));
+    assert!(
+        dispatched
+            .block_claimed_backup(record.backup_id, record.authority_generation, PreflightFailed)
+            .is_err()
+    );
+    assert_eq!(
+        dispatched
+            .inspect_backup_request(record.backup_id)
+            .unwrap()
+            .unwrap()
+            .state,
+        BackupRequestState::Claimed
     );
 }
