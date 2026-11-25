@@ -14,7 +14,7 @@
     "cache/"
   ],
   "hash_algorithm": "sha256",
-  "source_tree_digest": "157f724423f09a21703e0e87aa396620c9b644961f3e6b1966f6991bf632ca3f",
+  "source_tree_digest": "16897da21f353704181ac9a292b76becd632c73b01d6aecb5b16540372856974",
   "files": [
     {
       "path": "INDEX.md",
@@ -312,8 +312,8 @@
     },
     {
       "path": "architecture/client-operation-catalog.md",
-      "sha256": "497ae8b2616febd3577b2b70347beee0fea18a37a7434837a62b1eac7463bb49",
-      "bytes": 40139,
+      "sha256": "4e20fcbee48a6addeeb60107ab03133a17972ce3249915e760ea2e75c023f1f2",
+      "bytes": 40430,
       "media_type": "text/markdown"
     },
     {
@@ -348,8 +348,8 @@
     },
     {
       "path": "architecture/ipc-and-apis.md",
-      "sha256": "eff64cabc1826d3500f5fba435b20a3b081f60f4f178df6ab49746e6814404e6",
-      "bytes": 33675,
+      "sha256": "7130e64a0c9ba969c2cf54e71b1e78c3dbca9d3245771d11fa865a8ab27579bd",
+      "bytes": 34112,
       "media_type": "text/markdown"
     },
     {
@@ -1013,6 +1013,30 @@
       "media_type": "application/json"
     },
     {
+      "path": "examples/ipc-declare-work-intent.json",
+      "sha256": "c496ada145798f2b160cd2d54fa03b4d336b4582db37ed22486702ee2b397218",
+      "bytes": 611,
+      "media_type": "application/json"
+    },
+    {
+      "path": "examples/ipc-discover-resources.json",
+      "sha256": "e7d7df00dcde4f11c305e4cfa72def423621c2bac5fc3d89fb4a2a93b56fd8c0",
+      "bytes": 935,
+      "media_type": "application/json"
+    },
+    {
+      "path": "examples/ipc-get-discovery-query-receipt-query.json",
+      "sha256": "872f6c3f312954686af0e5b2629068bf86264744e474ce53dc75dcef865e431c",
+      "bytes": 343,
+      "media_type": "application/json"
+    },
+    {
+      "path": "examples/ipc-get-discovery-query-receipt-response.json",
+      "sha256": "ddcc7021edbc86fb36cbe3ce0b51b27a58240f36e7f9f4cf3b9ffd66e7c06269",
+      "bytes": 1207,
+      "media_type": "application/json"
+    },
+    {
       "path": "examples/ipc-get-discovery-receipt-query.json",
       "sha256": "a89a44a173bde50446d11110f6c5dd4354b52948bdca2f86f07ccd1a4ca43a44",
       "bytes": 274,
@@ -1100,6 +1124,12 @@
       "path": "examples/ipc-read-settings-model-policies-response.json",
       "sha256": "2f69a82b85aa58a75b692ba2811e8568a3b51bc669f28723992c13cb84420fa5",
       "bytes": 2408,
+      "media_type": "application/json"
+    },
+    {
+      "path": "examples/ipc-record-discovery-decision.json",
+      "sha256": "3efa4aab56118f6f0c203eedd42c40215b7b8fee5ae00f5d7ed3a7f1b459bc04",
+      "bytes": 950,
       "media_type": "application/json"
     },
     {
@@ -1542,8 +1572,8 @@
     },
     {
       "path": "features/F009-knowledge-engine/interfaces.md",
-      "sha256": "d141930c9ca7d6db4947edda458faba75137752b52b65d2c067f6d657af919b6",
-      "bytes": 17094,
+      "sha256": "7844764e7f0eafc661d90193523d54232109374af22c92da91417471328f796a",
+      "bytes": 22774,
       "media_type": "text/markdown"
     },
     {
@@ -1560,8 +1590,8 @@
     },
     {
       "path": "features/F009-knowledge-engine/tests.md",
-      "sha256": "63284d5b6f772c2a064b61e0e1978cb010e958b13a8b4f20b5ed0d200f4a76c9",
-      "bytes": 9263,
+      "sha256": "943e9b31b0ad8f40e9af72f0224b881cd4009aa7bd3cdfea5f98d578d2654922",
+      "bytes": 11240,
       "media_type": "text/markdown"
     },
     {
@@ -2166,8 +2196,8 @@
     },
     {
       "path": "schemas/discovery-receipt.schema.json",
-      "sha256": "b5ebfd04e59ce75b7cce2c1bebcb3b8da70a20fb7f1e04e10823b552a891e185",
-      "bytes": 17142,
+      "sha256": "0e53abc08e77c2edf0810163a0283679c81328733cc08186093c2ba07799e028",
+      "bytes": 17304,
       "media_type": "application/json"
     },
     {
@@ -2196,8 +2226,8 @@
     },
     {
       "path": "schemas/ipc-command.schema.json",
-      "sha256": "a106a52a35cd0243255af0afa80561a0baada4d1c1618f39b6f9ab2ae847ccd3",
-      "bytes": 40010,
+      "sha256": "b4b5ef50e2578ae7982d0a0fe96ade2b98f9b9f7db9a007d7920d6bc688dd282",
+      "bytes": 46666,
       "media_type": "application/json"
     },
     {
@@ -2214,14 +2244,14 @@
     },
     {
       "path": "schemas/ipc-query-response.schema.json",
-      "sha256": "a2b351ed5353de06649fc1c1e0dd8f0ea5165677b39de356b7b6b9f60889ca1c",
-      "bytes": 35042,
+      "sha256": "c2945028833017849fcb8977b2f7afba89c3389ef577bb7f3d46e719e3420f8e",
+      "bytes": 42306,
       "media_type": "application/json"
     },
     {
       "path": "schemas/ipc-query.schema.json",
-      "sha256": "468c37756218a6694f4ba0d08d09a94d0e767979e41e91566e95855f28118e6b",
-      "bytes": 7406,
+      "sha256": "7c7c7589c1510881a5da8cf38d8d36ddb3b75fd6c76f41e6f5148ae68c5655e3",
+      "bytes": 8041,
       "media_type": "application/json"
     },
     {
