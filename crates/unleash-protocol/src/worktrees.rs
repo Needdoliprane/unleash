@@ -511,8 +511,8 @@ pub fn is_worktree_branch_ref(name: &str) -> bool {
     clippy::indexing_slicing
 )]
 mod tests {
+    use crate::from_json_str_strict;
     use serde_json::{Value, json};
-    use unleash_protocol::from_json_str_strict;
 
     use super::*;
 

@@ -129,8 +129,19 @@ pub(crate) enum InventoryError {
     #[error("une sortie Git dépasse le volume admis")]
     StreamLimitReached,
     /// Une commande Git s'est terminée par un code non attendu.
-    #[error("commande Git en échec")]
-    GitFailed,
+    #[error("commande Git `{step}` en échec (code {code:?})")]
+    CommandFailed {
+        /// Étape de la collecte qui lançait la commande.
+        step: &'static str,
+        /// Code de sortie ; `None` si le processus a été terminé par un signal.
+        code: Option<i32>,
+    },
+    /// La sortie d'une commande Git n'a pas pu être lue jusqu'à son terme.
+    #[error("sortie d'une commande Git illisible")]
+    OutputUnreadable,
+    /// La lecture bloquante du répertoire Git privé a été interrompue.
+    #[error("lecture du répertoire Git privé interrompue")]
+    InspectionInterrupted,
     /// Une sortie Git ne correspond pas au format documenté.
     #[error("sortie Git inattendue")]
     UnexpectedOutput,
@@ -481,7 +492,7 @@ where
         let read = reader
             .read(&mut buffer)
             .await
-            .map_err(|_| InventoryError::GitFailed)?;
+            .map_err(|_| InventoryError::OutputUnreadable)?;
         if read == 0 {
             return Ok(Capture {
                 value: kept,
@@ -507,7 +518,7 @@ async fn scan_gitlinks(
         let read = reader
             .read(&mut buffer)
             .await
-            .map_err(|_| InventoryError::GitFailed)?;
+            .map_err(|_| InventoryError::OutputUnreadable)?;
         if read == 0 {
             return Ok(Capture {
                 value: scan.found(),
@@ -593,6 +604,7 @@ impl Inspector {
     /// ou dont la lecture est interrompue, est arrêté et attendu avant de rendre la main.
     async fn run<T, F, Fut>(
         &self,
+        step: &'static str,
         arguments: &[String],
         directory: Option<&Path>,
         accepted: &[i32],
@@ -643,12 +655,12 @@ impl Inspector {
         let code = status.code();
         if !code.is_some_and(|code| accepted.contains(&code)) {
             tracing::debug!(
-                command = arguments.first().map(String::as_str).unwrap_or("git"),
+                command = step,
                 code = code.unwrap_or(-1),
                 diagnostic_bytes = stderr_tail.len(),
                 "commande Git refusée"
             );
-            return Err(InventoryError::GitFailed);
+            return Err(InventoryError::CommandFailed { step, code });
         }
         if !capture.complete {
             return Err(InventoryError::StreamLimitReached);
@@ -659,11 +671,12 @@ impl Inspector {
     /// Rend la sortie complète d'une commande, lue jusqu'à sa fin.
     async fn output(
         &self,
+        step: &'static str,
         arguments: &[String],
         directory: Option<&Path>,
     ) -> Result<Vec<u8>, InventoryError> {
         let (capture, _) = self
-            .run(arguments, directory, &[0], |stdout| {
+            .run(step, arguments, directory, &[0], |stdout| {
                 read_up_to(stdout, MAX_LISTING_BYTES)
             })
             .await?;
@@ -674,11 +687,12 @@ impl Inspector {
     /// ne permet pas de conclure.
     async fn changed(
         &self,
+        step: &'static str,
         arguments: &[String],
         directory: &Path,
     ) -> Result<Option<bool>, InventoryError> {
         match self
-            .run(arguments, Some(directory), &[0, 1], |stdout| {
+            .run(step, arguments, Some(directory), &[0, 1], |stdout| {
                 read_up_to(stdout, 0)
             })
             .await
@@ -695,11 +709,12 @@ impl Inspector {
     /// rendre.
     async fn listed(
         &self,
+        step: &'static str,
         arguments: &[String],
         directory: &Path,
     ) -> Result<Option<bool>, InventoryError> {
         match self
-            .run(arguments, Some(directory), &[0], |stdout| {
+            .run(step, arguments, Some(directory), &[0], |stdout| {
                 read_up_to(stdout, MAX_LISTING_BYTES)
             })
             .await
@@ -715,11 +730,12 @@ impl Inspector {
     /// de l'exclure.
     async fn has_gitlinks(
         &self,
+        step: &'static str,
         arguments: &[String],
         directory: &Path,
     ) -> Result<bool, InventoryError> {
         match self
-            .run(arguments, Some(directory), &[0], |stdout| {
+            .run(step, arguments, Some(directory), &[0], |stdout| {
                 scan_gitlinks(stdout, MAX_STREAMED_BYTES)
             })
             .await
@@ -732,7 +748,7 @@ impl Inspector {
 
     async fn git_version(&self) -> Result<String, InventoryError> {
         let output = self
-            .output(&arguments(&["--version"]), None)
+            .output("version", &arguments(&["--version"]), None)
             .await
             .map_err(|error| unless_deadline(error, InventoryError::VersionUnsupported))?;
         parse_git_version(&output)
@@ -741,6 +757,7 @@ impl Inspector {
     async fn object_format(&self, root: &Path) -> Result<GitObjectFormat, InventoryError> {
         let output = self
             .output(
+                "object-format",
                 &arguments(&["rev-parse", "--show-object-format"]),
                 Some(root),
             )
@@ -759,6 +776,7 @@ impl Inspector {
     async fn worktree_listing(&self, root: &Path) -> Result<WorktreeListing, InventoryError> {
         let output = self
             .output(
+                "worktree-list",
                 &arguments(&["worktree", "list", "--porcelain", "-z"]),
                 Some(root),
             )
@@ -771,6 +789,7 @@ impl Inspector {
     async fn private_gitdir(&self, worktree: &Path) -> Result<Option<PathBuf>, InventoryError> {
         match self
             .output(
+                "gitdir",
                 &arguments(&["rev-parse", "--absolute-git-dir"]),
                 Some(worktree),
             )
@@ -789,7 +808,7 @@ impl Inspector {
     async fn filters_of(&self, worktree: &Path) -> Result<Option<Vec<String>>, InventoryError> {
         let keys = arguments(&FILTER_KEYS);
         match self
-            .run(&keys, Some(worktree), &[0, 1], |stdout| {
+            .run("filters", &keys, Some(worktree), &[0, 1], |stdout| {
                 read_up_to(stdout, MAX_LISTING_BYTES)
             })
             .await
@@ -812,19 +831,27 @@ impl Inspector {
         let changed = if unborn {
             // Sans objet `HEAD`, tout ce que l'index retient est un ajout non engagé.
             let unstaged = self
-                .changed(&with_overrides(&overrides, &DIFF_FILES), worktree)
+                .changed("unstaged", &with_overrides(&overrides, &DIFF_FILES), worktree)
                 .await?;
             match unstaged {
                 Some(true) => Some(true),
                 Some(false) => {
-                    self.listed(&arguments(&["ls-files", "--cached", "-z"]), worktree)
-                        .await?
+                    self.listed(
+                        "staged-entries",
+                        &arguments(&["ls-files", "--cached", "-z"]),
+                        worktree,
+                    )
+                    .await?
                 }
                 None => None,
             }
         } else {
-            self.changed(&with_overrides(&overrides, &DIFF_INDEX), worktree)
-                .await?
+            self.changed(
+                "tracked-changes",
+                &with_overrides(&overrides, &DIFF_INDEX),
+                worktree,
+            )
+            .await?
         };
         match changed {
             Some(true) => return Ok(WorktreeDirty::Dirty),
@@ -832,7 +859,7 @@ impl Inspector {
             Some(false) => {}
         }
         let untracked = self
-            .listed(&with_overrides(&overrides, &UNTRACKED), worktree)
+            .listed("untracked", &with_overrides(&overrides, &UNTRACKED), worktree)
             .await?;
         match untracked {
             Some(true) => return Ok(WorktreeDirty::Dirty),
@@ -842,7 +869,11 @@ impl Inspector {
         // Les sous-modules ne sont pas inspectés : leur contenu peut avoir changé sans que rien
         // ici ne le montre.
         if self
-            .has_gitlinks(&with_overrides(&overrides, &STAGED_ENTRIES), worktree)
+            .has_gitlinks(
+                "gitlinks",
+                &with_overrides(&overrides, &STAGED_ENTRIES),
+                worktree,
+            )
             .await?
         {
             return Ok(WorktreeDirty::Unknown);
@@ -865,7 +896,7 @@ impl Inspector {
         let operations = match self.private_gitdir(worktree).await? {
             Some(gitdir) => tokio::task::spawn_blocking(move || detect_operations(&gitdir))
                 .await
-                .map_err(|_| InventoryError::GitFailed)?,
+                .map_err(|_| InventoryError::InspectionInterrupted)?,
             None => OperationState::unreadable(),
         };
         let dirty = self.read_dirty(worktree, head_oid.is_none()).await?;
@@ -1254,5 +1285,81 @@ mod tests {
             classify_ownership("/w/managed", None),
             WorktreeOwnership::Unknown
         );
+    }
+
+    fn snapshot(path: &Path) -> Vec<Vec<u8>> {
+        [
+            path.join(".git/HEAD"),
+            path.join(".git/index"),
+            path.join("tracked.txt"),
+        ]
+        .into_iter()
+        .map(|file| std::fs::read(file).unwrap())
+        .collect()
+    }
+
+    // T-F010-001 / AC-F010-001 / REQ-GIT-001 : l'inspecteur lit un vrai dépôt Git, rend le
+    // checkout humain dirty et laisse `HEAD`, l'index et les fichiers identiques octet pour
+    // octet.
+    #[tokio::test]
+    async fn collect_reads_a_real_repository_and_leaves_it_byte_identical() {
+        let repo = tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new(GIT_PROGRAM)
+                .current_dir(repo.path())
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?} : {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&[
+            "init",
+            "--quiet",
+            "--object-format=sha1",
+            "--initial-branch=integration",
+        ]);
+        std::fs::write(repo.path().join("tracked.txt"), b"base\n").unwrap();
+        git(&["add", "--", "tracked.txt"]);
+        git(&[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "--quiet",
+            "-m",
+            "fixture",
+        ]);
+        std::fs::write(repo.path().join("tracked.txt"), b"modified\r\n").unwrap();
+        let before = snapshot(repo.path());
+        let head = std::fs::read_to_string(repo.path().join(".git/HEAD"))
+            .unwrap()
+            .trim()
+            .strip_prefix("ref: ")
+            .map(ToOwned::to_owned);
+
+        let inventory = collect(repo.path(), Some(&HashSet::new())).await;
+
+        assert!(
+            matches!(inventory, Ok(ref collected) if collected.coverage.status == InventoryCoverageStatus::Complete),
+            "{inventory:?}"
+        );
+        let inventory = inventory.unwrap();
+        assert_eq!(inventory.object_format, GitObjectFormat::Sha1);
+        assert_eq!(inventory.items.len(), 1);
+        let item = inventory.items.first().unwrap();
+        let real_path = std::fs::canonicalize(repo.path()).unwrap();
+        assert_eq!(item.path, real_path.to_str().unwrap());
+        assert_eq!(item.branch_ref, head);
+        assert!(item.head_oid.is_some());
+        assert_eq!(item.dirty, WorktreeDirty::Dirty);
+        assert_eq!(item.ownership, WorktreeOwnership::External);
+        assert_eq!(before, snapshot(repo.path()));
     }
 }

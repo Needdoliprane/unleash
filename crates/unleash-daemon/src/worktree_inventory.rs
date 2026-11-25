@@ -85,13 +85,16 @@ fn hidden() -> IpcError {
     )
 }
 
-/// Projette un échec de collecte vers l'erreur commune du contrat F010.
+/// Projette un échec de collecte vers l'erreur commune du contrat F010. Le message porte la
+/// cause observée : nom de l'étape et code de sortie, jamais un chemin ni une sortie Git.
 fn to_ipc_error(error: InventoryError) -> IpcError {
     match error {
         InventoryError::GitUnavailable | InventoryError::VersionUnsupported => {
             IpcError::from_reason(
                 ReasonCode::GitVersionUnsupported,
-                "Git système absent, non reconnu ou inférieur à 2.39 (ADR-09)",
+                format!(
+                    "Git système absent, non reconnu ou inférieur à 2.39 (ADR-09) : {error}"
+                ),
             )
         }
         InventoryError::UnreadableRepository => {
@@ -103,8 +106,11 @@ fn to_ipc_error(error: InventoryError) -> IpcError {
                 "Inventaire au-delà des bornes locales de temps ou de volume",
             )
         }
-        InventoryError::GitFailed | InventoryError::UnexpectedOutput => {
-            internal_failure("Inspection Git impossible")
+        InventoryError::CommandFailed { .. }
+        | InventoryError::OutputUnreadable
+        | InventoryError::InspectionInterrupted
+        | InventoryError::UnexpectedOutput => {
+            internal_failure(&format!("Inspection Git impossible : {error}"))
         }
     }
 }
@@ -360,7 +366,15 @@ mod tests {
         let unreadable = to_ipc_error(InventoryError::UnreadableRepository);
         assert_eq!(unreadable.code, ErrorCode::InvalidArgument);
         assert_eq!(unreadable.retry_class, RetryClass::Never);
-        for failed in [InventoryError::GitFailed, InventoryError::UnexpectedOutput] {
+        for failed in [
+            InventoryError::CommandFailed {
+                step: "tracked-changes",
+                code: Some(128),
+            },
+            InventoryError::OutputUnreadable,
+            InventoryError::InspectionInterrupted,
+            InventoryError::UnexpectedOutput,
+        ] {
             assert_eq!(to_ipc_error(failed).code, ErrorCode::InternalFailure);
         }
     }
