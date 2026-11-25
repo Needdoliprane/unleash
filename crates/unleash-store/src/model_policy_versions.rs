@@ -529,6 +529,16 @@ fn append_fact(
     settings: (SettingsScopeKind, &str),
     fact: &Fact,
 ) -> Result<(), StoreError> {
+    // Avant V021, le schéma ne porte pas l'historique : le fait ne peut pas y être engagé.
+    // Refus typé avant tout effet, plutôt qu'un échec SQL réputé panne interne.
+    if crate::commands::read_daemon_state_conn(tx)?.schema_version < HISTORY_SCHEMA_VERSION {
+        return Err(StoreError::ContractViolation {
+            reason: None,
+            message: format!(
+                "a model policy fact requires the history of schema V{HISTORY_SCHEMA_VERSION}"
+            ),
+        });
+    }
     let (scope, scope_id) = settings;
     tx.execute(
         "UPDATE settings SET model_policy_history_json =
