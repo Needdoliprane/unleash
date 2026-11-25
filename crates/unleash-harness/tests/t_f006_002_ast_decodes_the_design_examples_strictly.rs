@@ -1,0 +1,290 @@
+//! T-F006-002 / AC-F006-002 / REQ-COMP-002 — décodage strict des exemples de conception.
+//!
+//! Les cinq exemples de `.claude/examples/` se décodent strictement sur leur profil :
+//! `feature-workflow.json` et `merge-only-workflow.json` en v1,
+//! `automation-supervised-workflow.json` et `automation-reconciliation-workflow.json` en v1.1,
+//! `automation-rows-workflow.json` en v1.2.
+
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::too_many_lines,
+    clippy::uninlined_format_args
+)]
+
+use std::collections::BTreeMap;
+
+use unleash_harness::ast::{
+    ActionInput, Binding, DecodeError, Definition, Guard, GuardOp, Join, ModelPolicy, Node,
+    NodeKind, NodeKindName, RetryPolicy, SequenceNode, TaskType, decode,
+};
+use unleash_harness::profile::Profile;
+use unleash_harness::values::{Identifier, Level, Root, Scalar, Version, VersionRef};
+
+const FEATURE: &[u8] = include_bytes!("../../../.claude/examples/feature-workflow.json");
+const MERGE_ONLY: &[u8] = include_bytes!("../../../.claude/examples/merge-only-workflow.json");
+const SUPERVISED: &[u8] =
+    include_bytes!("../../../.claude/examples/automation-supervised-workflow.json");
+const RECONCILIATION: &[u8] =
+    include_bytes!("../../../.claude/examples/automation-reconciliation-workflow.json");
+const ROWS: &[u8] = include_bytes!("../../../.claude/examples/automation-rows-workflow.json");
+
+fn id(value: &str) -> Identifier {
+    value.parse().unwrap_or_else(|e| panic!("identifiant `{value}` refusé : {e}"))
+}
+
+fn vref(value: &str, version: u64) -> VersionRef {
+    VersionRef::new(id(value), Version::new(version).expect("version"))
+}
+
+fn text(value: &str) -> Scalar {
+    Scalar::Text(value.parse().expect("texte"))
+}
+
+fn decode_example(bytes: &[u8]) -> Result<Definition, DecodeError> {
+    decode(bytes)
+}
+
+fn task_types(sequence: &SequenceNode) -> Vec<Option<TaskType>> {
+    sequence.steps().map(Node::task_type).collect()
+}
+
+#[test]
+fn decodes_feature_workflow_on_profile_v1() {
+    let definition = decode_example(FEATURE).expect("feature-workflow.json se décode strictement");
+
+    assert_eq!(definition.profile(), Profile::V1);
+    assert_eq!(definition.schema_version(), "unleash.workflow.v1");
+    assert_eq!(definition.workflow_id().as_str(), "workflow.feature");
+    assert_eq!(definition.version().get(), 1);
+    assert_eq!(definition.name().as_str(), "Feature parallèle et intégration décidée");
+    assert_eq!(definition.model_policy(), None);
+
+    let slots: Vec<&str> = definition.bindings().map(|(slot, _)| slot.as_str()).collect();
+    assert_eq!(slots, vec!["developer", "integrator"]);
+    assert_eq!(
+        definition.binding(&id("developer")),
+        Some(&Binding::Fixed { role: vref("role.repository.developer", 1) })
+    );
+    assert_eq!(
+        definition.binding(&id("integrator")),
+        Some(&Binding::Late {
+            level: Level::N,
+            capability_ceiling: vec![id("git.inspect"), id("git.integrate"), id("registry.search")],
+            contract_profile: vref("contract.repository.integrate", 1),
+        })
+    );
+
+    assert_eq!(definition.body().id().as_str(), "delivery");
+    let NodeKind::Sequence(delivery) = definition.body().kind() else {
+        panic!("le body doit être une séquence");
+    };
+    let steps: Vec<&Node> = delivery.steps().collect();
+    assert_eq!(steps.len(), 3);
+
+    assert_eq!(steps[0].kind_name(), NodeKindName::Parallel);
+    let NodeKind::Parallel(build) = steps[0].kind() else {
+        panic!("build doit être un bloc parallèle");
+    };
+    assert_eq!(build.join(), Join::All);
+    assert_eq!(build.required_successes(), None);
+    assert_eq!(build.branches().count(), 2);
+    let NodeKind::Task(develop_api) = build.branches().next().expect("branche").kind() else {
+        panic!("develop-api doit être une tâche");
+    };
+    assert_eq!(develop_api.task_type(), TaskType::ExecuteSkill);
+    assert_eq!(develop_api.binding().as_str(), "developer");
+    assert_eq!(develop_api.scope_key().as_str(), "api");
+    assert_eq!(develop_api.timeout_seconds().get(), 1800);
+    assert_eq!(develop_api.max_attempts().get(), 2);
+    assert_eq!(
+        develop_api.inputs().get("change_request"),
+        Some(&serde_json::json!("Modifier le composant API du scope"))
+    );
+
+    assert_eq!(steps[1].kind_name(), NodeKindName::Task);
+    let NodeKind::Task(leader_check) = steps[1].kind() else {
+        panic!("leader-check doit être une tâche");
+    };
+    assert_eq!(leader_check.task_type(), TaskType::LeaderDecision);
+    assert_eq!(leader_check.binding().as_str(), "leader");
+
+    assert_eq!(steps[2].kind_name(), NodeKindName::Choice);
+    let NodeKind::Choice(decision) = steps[2].kind() else {
+        panic!("decision doit être un choix");
+    };
+    let cases: Vec<_> = decision.cases().collect();
+    assert_eq!(cases.len(), 1);
+    assert_eq!(
+        cases[0].when(),
+        &Guard::Eq {
+            path: "/results/leader-check/outputs/decision".parse().expect("pointeur"),
+            value: text("accept"),
+        }
+    );
+    assert_eq!(cases[0].then().kind_name(), NodeKindName::Task);
+    let NodeKind::Task(merge) = cases[0].then().kind() else {
+        panic!("merge doit être une tâche");
+    };
+    assert_eq!(merge.task_type(), TaskType::Integrate);
+    assert_eq!(merge.binding().as_str(), "integrator");
+    assert_eq!(decision.otherwise().kind_name(), NodeKindName::Fail);
+
+    assert_eq!(
+        definition.success_when(),
+        &Guard::Eq {
+            path: "/results/delivery/outputs/integrated".parse().expect("pointeur"),
+            value: Scalar::Bool(true),
+        }
+    );
+
+    let budget = definition.budget();
+    assert_eq!(budget.max_duration_seconds().get(), 14_400);
+    assert_eq!(budget.max_step_activations().get(), 100);
+    assert_eq!(budget.max_llm_calls().get(), 100);
+    assert_eq!(budget.max_output_tokens().get(), 1_000_000);
+    assert_eq!(budget.max_cost_microusd().get(), 20_000_000);
+    assert_eq!(budget.max_agent_executions().get(), 5);
+    assert_eq!(budget.max_concurrent_action_executions(), None);
+}
+
+#[test]
+fn decodes_merge_only_workflow_on_profile_v1() {
+    let definition = decode_example(MERGE_ONLY).expect("merge-only-workflow.json se décode strictement");
+
+    assert_eq!(definition.profile(), Profile::V1);
+    assert_eq!(definition.workflow_id().as_str(), "workflow.merge-only");
+    let mut fixed: BTreeMap<&str, &str> = BTreeMap::new();
+    for (slot, binding) in definition.bindings() {
+        let Binding::Fixed { role } = binding else {
+            panic!("les slots de merge-only sont fixes");
+        };
+        fixed.insert(slot.as_str(), role.id.as_str());
+    }
+    assert_eq!(
+        fixed,
+        BTreeMap::from([
+            ("developer", "role.repository.developer"),
+            ("integrator", "role.repository.integrator"),
+        ])
+    );
+    assert_eq!(definition.model_policy(), None);
+
+    let NodeKind::Sequence(delivery) = definition.body().kind() else {
+        panic!("le body doit être une séquence");
+    };
+    let kinds: Vec<NodeKindName> = delivery.steps().map(Node::kind_name).collect();
+    assert_eq!(kinds, vec![NodeKindName::Task, NodeKindName::Task]);
+    assert_eq!(
+        task_types(delivery),
+        vec![Some(TaskType::ExecuteSkill), Some(TaskType::Integrate)]
+    );
+}
+
+#[test]
+fn decodes_supervised_workflow_on_profile_v1_1() {
+    let definition = decode_example(SUPERVISED).expect("supervised se décode strictement");
+
+    assert_eq!(definition.profile(), Profile::V1_1);
+    assert_eq!(definition.schema_version(), "unleash.workflow.v1.1");
+    assert_eq!(definition.model_policy(), Some(ModelPolicy::AllowedBounded));
+
+    let NodeKind::Sequence(report) = definition.body().kind() else {
+        panic!("le body doit être une séquence");
+    };
+    let steps: Vec<&Node> = report.steps().collect();
+    let kinds: Vec<NodeKindName> = steps.iter().map(|step| step.kind_name()).collect();
+    assert_eq!(kinds, vec![NodeKindName::Action, NodeKindName::Task, NodeKindName::Choice]);
+
+    let NodeKind::Action(observe) = steps[0].kind() else {
+        panic!("observe doit être une action");
+    };
+    assert_eq!(observe.operation(), &vref("demo.data.observe", 1));
+    assert_eq!(observe.contract_profile(), &vref("demo.contract.observe", 1));
+    assert_eq!(observe.retry_policy(), RetryPolicy::ReadOnly);
+    assert_eq!(
+        observe.inputs().get("data_revision"),
+        Some(&ActionInput::Path {
+            path: "/input/data_revision_id".parse().expect("pointeur"),
+        })
+    );
+
+    let walk: Vec<&str> = definition.body().walk().map(|node| node.id().as_str()).collect();
+    assert_eq!(walk, vec!["supervised-report", "observe", "review", "decision", "render", "hold"]);
+    assert_eq!(definition.body().find(&id("hold")).map(Node::kind_name), Some(NodeKindName::Fail));
+
+    let NodeKind::Choice(decision) = steps[2].kind() else {
+        panic!("decision doit être un choix");
+    };
+    assert_eq!(decision.cases().count(), 1);
+    assert_eq!(decision.cases().next().map(|case| case.when().op()), Some(GuardOp::All));
+    assert_eq!(
+        definition.success_when(),
+        &Guard::Eq {
+            path: "/results/supervised-report/outputs/report_complete".parse().expect("pointeur"),
+            value: Scalar::Bool(true),
+        }
+    );
+
+    let budget = definition.budget();
+    assert_eq!(budget.max_llm_calls().get(), 1);
+    assert_eq!(budget.max_concurrent_action_executions().map(|value| value.get()), Some(1));
+}
+
+#[test]
+fn decodes_reconciliation_workflow_on_profile_v1_1() {
+    let definition = decode_example(RECONCILIATION).expect("reconciliation se décode strictement");
+
+    assert_eq!(definition.profile(), Profile::V1_1);
+    assert_eq!(definition.model_policy(), Some(ModelPolicy::Forbidden));
+    assert_eq!(definition.bindings().count(), 0);
+
+    let NodeKind::Action(compare) = definition.body().kind() else {
+        panic!("le body doit être une action");
+    };
+    assert_eq!(compare.operation(), &vref("demo.data.reconcile", 1));
+    assert_eq!(compare.retry_policy(), RetryPolicy::Never);
+    assert_eq!(
+        compare.inputs().get("join_key"),
+        Some(&ActionInput::Literal(serde_json::json!("invoice_id")))
+    );
+    assert_eq!(compare.inputs().len(), 4);
+
+    let budget = definition.budget();
+    assert_eq!(budget.max_llm_calls().get(), 0);
+    assert_eq!(budget.max_output_tokens().get(), 0);
+    assert_eq!(budget.max_cost_microusd().get(), 0);
+    assert_eq!(budget.max_agent_executions().get(), 0);
+    assert_eq!(budget.max_concurrent_action_executions().map(|value| value.get()), Some(1));
+}
+
+#[test]
+fn decodes_rows_workflow_on_profile_v1_2() {
+    let definition = decode_example(ROWS).expect("rows se décode strictement");
+
+    assert_eq!(definition.profile(), Profile::V1_2);
+    assert_eq!(definition.schema_version(), "unleash.workflow.v1.2");
+    assert_eq!(definition.model_policy(), Some(ModelPolicy::Forbidden));
+
+    let NodeKind::ForEach(rows) = definition.body().kind() else {
+        panic!("le body doit être un for_each");
+    };
+    let items = rows.items_path();
+    assert_eq!(items.as_str(), "/input/rows");
+    assert_eq!(items.root(), Root::Input);
+    assert_eq!(rows.max_items().get(), 10_000);
+    assert_eq!(rows.batch_size().get(), 1_000);
+    assert_eq!(rows.body().kind_name(), NodeKindName::Action);
+    let after_batch = rows.after_batch().expect("after_batch publié");
+    assert_eq!(after_batch.kind_name(), NodeKindName::Action);
+    let NodeKind::Action(record_batch) = after_batch.kind() else {
+        panic!("record-batch doit être une action");
+    };
+    let Some(ActionInput::Path { path }) = record_batch.inputs().get("batch") else {
+        panic!("batch doit être une lecture de chemin");
+    };
+    assert_eq!(path.root(), Root::Items);
+    assert_eq!(path.as_str(), "/items/rows/batch");
+}
