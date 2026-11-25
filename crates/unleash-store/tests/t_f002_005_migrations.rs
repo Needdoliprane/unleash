@@ -423,9 +423,7 @@ fn backup_request_rows(
 }
 
 /// Déclencheurs de `backup_requests`, nombre de ses index et objets restés sur le nom temporaire de la V022.
-fn backup_request_schema(
-    db: &rusqlite::Connection,
-) -> Result<(Vec<String>, i64, i64), StoreError> {
+fn backup_request_schema(db: &rusqlite::Connection) -> Result<(Vec<String>, i64, i64), StoreError> {
     let triggers = db
         .prepare("SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name='backup_requests' ORDER BY name")?
         .query_map([], |row| row.get::<_, String>(0))?
@@ -503,11 +501,8 @@ fn v022_record(
 }
 
 fn read_only(db_path: &std::path::Path) -> rusqlite::Connection {
-    rusqlite::Connection::open_with_flags(
-        db_path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )
-    .unwrap()
+    rusqlite::Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .unwrap()
 }
 
 /// Entier unique renvoyé par une requête de contrôle en lecture.
@@ -534,7 +529,9 @@ fn populated_v021(
     v21.id_generator = ids.clone();
     let store = UnleashStore::open(v21).unwrap();
     assert_eq!(store.daemon_state().unwrap().schema_version, 21);
-    store.register_principal("p-sys", "system", "p-sys").unwrap();
+    store
+        .register_principal("p-sys", "system", "p-sys")
+        .unwrap();
     store
         .execute_in_writer_tx(WriteCriticality::Normal, |tx, _| {
             tx.execute("INSERT INTO guard_configs (config_id,guard_mode,endpoint,transport,updated_by_actor,updated_at_ms) VALUES ('default','guard_required','https://guard.invalid','https_tls','p-sys',0)",[]).map_err(StoreError::from_rusqlite)?;
@@ -655,7 +652,13 @@ fn migration_v021_to_v022_keeps_every_backup_request_and_widens_the_closed_block
             .unwrap(),
         21
     );
-    assert_eq!(scalar(&disk, "SELECT COUNT(*) FROM schema_migrations WHERE version=22"), 0);
+    assert_eq!(
+        scalar(
+            &disk,
+            "SELECT COUNT(*) FROM schema_migrations WHERE version=22"
+        ),
+        0
+    );
     assert_eq!(backup_request_rows(&disk, &order).unwrap(), before);
     assert_eq!(backup_request_schema(&disk).unwrap(), schema_before);
     assert_eq!(backup_request_table_sql(&disk), sql_before);
@@ -668,12 +671,7 @@ fn migration_v021_to_v022_keeps_every_backup_request_and_widens_the_closed_block
     .unwrap();
     assert_eq!(upgraded.daemon_state().unwrap().schema_version, 22);
     let (after, schema_after) = upgraded
-        .read_snapshot(|db, _| {
-            Ok((
-                backup_request_rows(db, &order)?,
-                backup_request_schema(db)?,
-            ))
-        })
+        .read_snapshot(|db, _| Ok((backup_request_rows(db, &order)?, backup_request_schema(db)?)))
         .unwrap();
     assert_eq!(after, before);
     assert_eq!(schema_after, schema_before);
@@ -683,13 +681,14 @@ fn migration_v021_to_v022_keeps_every_backup_request_and_widens_the_closed_block
     set_backup_block_reason(&upgraded, claimed, "preflight_failed").unwrap();
     // Un motif engagé reste immutable (déclencheur de la V007, recréé).
     assert!(set_backup_block_reason(&upgraded, reserved, "preflight_failed").is_err());
-    let recorded = upgraded
-        .read_snapshot(|db, _| v022_record(db))
-        .unwrap();
+    let recorded = upgraded.read_snapshot(|db, _| v022_record(db)).unwrap();
     upgraded.shutdown().unwrap();
     assert_eq!(recorded.0, "v022_backup_block_reasons");
     assert_eq!(recorded.2, "applied");
-    assert_eq!(recorded.3.as_deref(), Some(backup.backup_id.to_string().as_str()));
+    assert_eq!(
+        recorded.3.as_deref(),
+        Some(backup.backup_id.to_string().as_str())
+    );
     assert_eq!(recorded.4, 1);
     let ddl = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -705,9 +704,7 @@ fn migration_v021_to_v022_keeps_every_backup_request_and_widens_the_closed_block
     let replayed = UnleashStore::open(StoreConfig::new(dir.path())).unwrap();
     assert_eq!(replayed.daemon_state().unwrap().schema_version, 22);
     assert_eq!(
-        replayed
-            .read_snapshot(|db, _| v022_record(db))
-            .unwrap(),
+        replayed.read_snapshot(|db, _| v022_record(db)).unwrap(),
         recorded
     );
     replayed.shutdown().unwrap();

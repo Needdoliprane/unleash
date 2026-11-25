@@ -1113,7 +1113,11 @@ fn policy_change_blocks_a_claimed_backup_only_before_dispatch() {
     let authority = record.authority_generation;
     let state = || store.inspect_backup_request(backup).unwrap().unwrap();
     // Sans changement réel de politique, le motif n'est pas attesté : rien n'est écrit.
-    assert!(store.block_claimed_backup(backup, authority, PolicyChanged).is_err());
+    assert!(
+        store
+            .block_claimed_backup(backup, authority, PolicyChanged)
+            .is_err()
+    );
     assert_eq!(state().state, BackupRequestState::Claimed);
     assert_eq!(state().block_reason, None);
     // La politique change après le claim ; la demande a engagé la révision initiale.
@@ -1152,7 +1156,9 @@ fn policy_change_blocks_a_claimed_backup_only_before_dispatch() {
             let text = |sql: String| conn.query_row(&sql, [&id], |row| row.get::<_, String>(0));
             Ok((
                 count(format!("SELECT COUNT(*){BLOCKED}"))?,
-                text(format!("SELECT json_extract(payload_json,'$.reason'){BLOCKED}"))?,
+                text(format!(
+                    "SELECT json_extract(payload_json,'$.reason'){BLOCKED}"
+                ))?,
                 text(format!(
                     "SELECT json_extract(payload_json,'$.execution_state'){BLOCKED}"
                 ))?,
@@ -1230,13 +1236,15 @@ fn preflight_failure_blocks_only_a_claimed_backup_without_any_effect_marker() {
             .is_err()
     );
     assert_eq!(
-        store.inspect_backup_request(reserved).unwrap().unwrap().state,
+        store
+            .inspect_backup_request(reserved)
+            .unwrap()
+            .unwrap()
+            .state,
         BackupRequestState::Reserved
     );
     // Réclamée sans la moindre action engagée : blocage engagé et événement publié.
-    let record = store
-        .claim_backup_request(reserved, authority)
-        .unwrap();
+    let record = store.claim_backup_request(reserved, authority).unwrap();
     let blocked = store
         .block_claimed_backup(reserved, authority, PreflightFailed)
         .unwrap();
@@ -1261,9 +1269,7 @@ fn preflight_failure_blocks_only_a_claimed_backup_without_any_effect_marker() {
     store
         .commit_command(request(&store, &ids, engaged))
         .unwrap();
-    let record = store
-        .claim_backup_request(engaged, authority)
-        .unwrap();
+    let record = store.claim_backup_request(engaged, authority).unwrap();
     store
         .commit_broker_phase(unleash_store::BrokerPhaseRequest {
             authority_generation: record.authority_generation,
@@ -1297,7 +1303,11 @@ fn preflight_failure_blocks_only_a_claimed_backup_without_any_effect_marker() {
         execution_fixture(Arc::new(unleash_store::NoopCutpointObserver));
     assert!(
         dispatched
-            .block_claimed_backup(record.backup_id, record.authority_generation, PreflightFailed)
+            .block_claimed_backup(
+                record.backup_id,
+                record.authority_generation,
+                PreflightFailed
+            )
             .is_err()
     );
     assert_eq!(

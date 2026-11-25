@@ -289,13 +289,7 @@ async fn run(
         != record.policy_revision
     {
         // REQ-SEC-007 : la demande n'est pas exécutée sous une politique qu'elle n'a pas engagée.
-        block_before_dispatch(
-            &state,
-            &record,
-            &activity,
-            BackupBlockReason::PolicyChanged,
-        )
-        .await;
+        block_before_dispatch(&state, &record, &activity, BackupBlockReason::PolicyChanged).await;
         return Err(());
     }
     if !harness_checkpoint(

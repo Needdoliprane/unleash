@@ -290,7 +290,8 @@ async fn blocked_event(events: &mut EventStreamReader, backup_id: uuid::Uuid) ->
             match events.next_frame().await.unwrap() {
                 Some(SubscribeEventsFrame::Events { events, .. }) => {
                     let event = events.iter().find(|event| {
-                        event.event_type == "BackupRequestBlocked" && event.aggregate_id == backup_id
+                        event.event_type == "BackupRequestBlocked"
+                            && event.aggregate_id == backup_id
                     });
                     if let Some(event) = event {
                         return (
@@ -468,7 +469,11 @@ async fn claim_waiting_at(
 }
 
 /// La politique change par la socket IPC pendant que la demande attend, puis la demande reprend.
-async fn change_policy_while_waiting(fixture: &mut BackupFixture, request: u128, gate: &HarnessGate) {
+async fn change_policy_while_waiting(
+    fixture: &mut BackupFixture,
+    request: u128,
+    gate: &HarnessGate,
+) {
     let command = standard_policy_command(&fixture.client, request, request + 1);
     let policy = fixture.client.send_command(&command).await.unwrap();
     assert_eq!(policy.new_revision, Revision::new(1));
@@ -487,7 +492,9 @@ async fn assert_blocked_before_dispatch(
         blocked["action_state"],
         action_state.map_or(Value::Null, |state| json!(state))
     );
-    fixture.assert_no_backup_effect("aborted", action_state).await;
+    fixture
+        .assert_no_backup_effect("aborted", action_state)
+        .await;
     assert_eq!(
         blocked_event(events, fixture.backup_id).await,
         (json!("policy_changed"), json!("not_dispatched"))
@@ -507,8 +514,11 @@ async fn policy_changed_after_claim_leaves_the_backup_blocked_before_dispatch() 
 // T-F017-013 / AC-F017-007 / REQ-SEC-007 : la politique change après la revalidation, avant la phase `Authorizing`.
 #[tokio::test]
 async fn policy_changed_after_revalidation_leaves_the_backup_blocked_before_dispatch() {
-    let (gate, mut fixture, mut events) =
-        claim_waiting_at(StoreCutpoint::C11iAfterBackupRevalidation, "after-revalidation").await;
+    let (gate, mut fixture, mut events) = claim_waiting_at(
+        StoreCutpoint::C11iAfterBackupRevalidation,
+        "after-revalidation",
+    )
+    .await;
     change_policy_while_waiting(&mut fixture, 0xF017_1323, &gate).await;
     assert_blocked_before_dispatch(&mut fixture, &mut events, None).await;
     fixture.handle.shutdown_graceful("test").await.unwrap();
@@ -517,8 +527,11 @@ async fn policy_changed_after_revalidation_leaves_the_backup_blocked_before_disp
 // T-F017-013 / AC-F017-007 / REQ-SEC-007 : décision allow, puis la politique change avant le dispatch.
 #[tokio::test]
 async fn policy_changed_after_authorization_never_dispatches_the_backup() {
-    let (gate, mut fixture, mut events) =
-        claim_waiting_at(StoreCutpoint::C11jAfterBackupAuthorization, "after-authorization").await;
+    let (gate, mut fixture, mut events) = claim_waiting_at(
+        StoreCutpoint::C11jAfterBackupAuthorization,
+        "after-authorization",
+    )
+    .await;
     change_policy_while_waiting(&mut fixture, 0xF017_1333, &gate).await;
     assert_blocked_before_dispatch(&mut fixture, &mut events, Some("authorized")).await;
     fixture.handle.shutdown_graceful("test").await.unwrap();
