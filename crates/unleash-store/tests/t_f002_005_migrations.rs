@@ -588,6 +588,10 @@ fn populated_v021(
 // La V022 reconstruit `backup_requests` pour étendre la contrainte CHECK de `block_reason`
 // (V007) sans perdre une seule demande : base V021 peuplée, rollback injecté, rejeu exact.
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Une seule chronologie : base V021 peuplée, CHECK fermée, rollback injecté, montée réelle et rejeu exact"
+)]
 fn migration_v021_to_v022_keeps_every_backup_request_and_widens_the_closed_block_reasons() {
     use sha2::{Digest, Sha256};
     const ORDER: [&str; 3] = ["reserved", "claimed", "blocked"];

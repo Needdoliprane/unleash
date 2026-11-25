@@ -243,20 +243,17 @@ async fn run(
         Ok(Ok(read)) => Ok(read.value),
         Ok(Err(_)) | Err(_) => Err(()),
     };
-    let policy = match policy {
-        Ok(policy) => policy,
-        Err(()) => {
-            // Le blocage n'est engagé que si le magasin peut encore, dans sa propre transaction,
-            // lire l'état et prouver l'absence de tout marqueur d'effet.
-            block_before_dispatch(
-                &state,
-                &record,
-                &activity,
-                BackupBlockReason::PreflightFailed,
-            )
-            .await;
-            return Err(());
-        }
+    let Ok(policy) = policy else {
+        // Le blocage n'est engagé que si le magasin peut encore, dans sa propre transaction,
+        // lire l'état et prouver l'absence de tout marqueur d'effet.
+        block_before_dispatch(
+            &state,
+            &record,
+            &activity,
+            BackupBlockReason::PreflightFailed,
+        )
+        .await;
+        return Err(());
     };
     if policy.effective_isolation_mode != PolicyIsolationMode::Standard {
         block_before_dispatch(
@@ -341,18 +338,15 @@ async fn run(
         (Ok(subject), Ok(policy_digest)) => Ok((subject, policy_digest)),
         (Err(_), _) | (_, Err(_)) => Err(()),
     };
-    let (subject, policy_digest) = match preflight {
-        Ok(preflight) => preflight,
-        Err(()) => {
-            block_before_dispatch(
-                &state,
-                &record,
-                &activity,
-                BackupBlockReason::PreflightFailed,
-            )
-            .await;
-            return Err(());
-        }
+    let Ok((subject, policy_digest)) = preflight else {
+        block_before_dispatch(
+            &state,
+            &record,
+            &activity,
+            BackupBlockReason::PreflightFailed,
+        )
+        .await;
+        return Err(());
     };
     let intent = ActionIntent {
         action_id: record.action_id,
@@ -382,7 +376,7 @@ async fn run(
     let timer = Arc::new(SystemClockAndTimer::new());
     // Le courtier réservé est lié à la politique engagée par la demande (REQ-SEC-007) :
     // à la révision initiale, toute politique posée vaudrait `PolicyDenied`.
-    let broker = ActionBroker::new_with_policy_snapshot(
+    let Ok(broker) = ActionBroker::new_with_policy_snapshot(
         state.store.config().clock.clone(),
         timer.clone(),
         timer,
@@ -408,19 +402,15 @@ async fn run(
             guard_mode: GuardMode::BrokerOnly,
             lineage_fence: record.lineage_fence,
         },
-    );
-    let broker = match broker {
-        Ok(broker) => broker,
-        Err(_) => {
-            block_before_dispatch(
-                &state,
-                &record,
-                &activity,
-                BackupBlockReason::PreflightFailed,
-            )
-            .await;
-            return Err(());
-        }
+    ) else {
+        block_before_dispatch(
+            &state,
+            &record,
+            &activity,
+            BackupBlockReason::PreflightFailed,
+        )
+        .await;
+        return Err(());
     };
     let decision = match broker.authorize_action(intent, &authority).await {
         Ok(AuthorizationOutcome::Authorized(decision)) => decision,

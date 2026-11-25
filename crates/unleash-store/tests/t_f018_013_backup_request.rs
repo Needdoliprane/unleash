@@ -1173,18 +1173,24 @@ fn policy_change_blocks_a_claimed_backup_only_before_dispatch() {
     assert_eq!(cause, accepted.receipt_id.to_string());
     assert_eq!(outbox, 1);
     // Après un marqueur de dispatch, le même changement de politique ne bloque plus : inspection requise.
-    let (dispatched, dispatched_ids, _cfg, record, _execute, _directory) =
+    assert_dispatched_backup_cannot_be_blocked(PolicyChanged, true);
+}
+
+/// Après un marqueur de dispatch, aucun motif ne bloque plus : l'issue exige une inspection.
+fn assert_dispatched_backup_cannot_be_blocked(
+    reason: unleash_store::BackupBlockReason,
+    policy_changed: bool,
+) {
+    let (dispatched, ids, _cfg, record, _execute, _directory) =
         execution_fixture(Arc::new(unleash_store::NoopCutpointObserver));
-    dispatched
-        .commit_command(standard_policy(
-            &dispatched,
-            &dispatched_ids,
-            record.backup_id,
-        ))
-        .unwrap();
+    if policy_changed {
+        dispatched
+            .commit_command(standard_policy(&dispatched, &ids, record.backup_id))
+            .unwrap();
+    }
     assert!(
         dispatched
-            .block_claimed_backup(record.backup_id, record.authority_generation, PolicyChanged)
+            .block_claimed_backup(record.backup_id, record.authority_generation, reason)
             .is_err()
     );
     assert_eq!(
@@ -1201,7 +1207,7 @@ fn policy_change_blocks_a_claimed_backup_only_before_dispatch() {
                 conn.query_row(
                     "SELECT COUNT(*) FROM events WHERE aggregate_id=?1 AND event_type='BackupRequestBlocked'",
                     [record.backup_id.to_string()],
-                    |r| r.get::<_, i64>(0),
+                    |row| row.get::<_, i64>(0),
                 )
                 .map_err(StoreError::from_rusqlite)
             })
@@ -1299,23 +1305,5 @@ fn preflight_failure_blocks_only_a_claimed_backup_without_any_effect_marker() {
         Some(PreflightFailed)
     );
     // Après un marqueur de dispatch : refusé, l'issue exige une inspection.
-    let (dispatched, _ids, _cfg, record, _execute, _directory) =
-        execution_fixture(Arc::new(unleash_store::NoopCutpointObserver));
-    assert!(
-        dispatched
-            .block_claimed_backup(
-                record.backup_id,
-                record.authority_generation,
-                PreflightFailed
-            )
-            .is_err()
-    );
-    assert_eq!(
-        dispatched
-            .inspect_backup_request(record.backup_id)
-            .unwrap()
-            .unwrap()
-            .state,
-        BackupRequestState::Claimed
-    );
+    assert_dispatched_backup_cannot_be_blocked(PreflightFailed, false);
 }
