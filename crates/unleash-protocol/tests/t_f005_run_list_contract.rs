@@ -13,9 +13,7 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use serde_json::{Value, json};
-use unleash_domain::{
-    MissionId, ProjectId, RequestId, Revision, RunId, RunState, Sequence, StreamId,
-};
+use unleash_domain::{MissionId, ProjectId, Revision, RunId, RunState, Sequence};
 use unleash_protocol::{
     EventCursor, ListRunsPayload, QueryEnvelope, QueryResponse, RunCoverageStatus, RunListEntry,
     RunPage, RunPageCoverage, RunPurpose, from_json_str_strict,

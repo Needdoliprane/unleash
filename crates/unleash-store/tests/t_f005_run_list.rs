@@ -1,7 +1,6 @@
 //! T-F005-001 / AC-F005-001 / REQ-WF-001 : pages de runs au port du Store.
 
 #![expect(
-    clippy::indexing_slicing,
     clippy::unwrap_used,
     reason = "Fixture Store isolée et assertions du contrat de liste"
 )]
