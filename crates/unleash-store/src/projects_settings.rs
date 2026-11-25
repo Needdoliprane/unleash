@@ -1188,3 +1188,54 @@ pub(crate) fn tx_set_settings(
     let _ = ReasonCode::ControlReserveIncoherent;
     Ok(Revision::new(next_rev))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{StoreConfig, UnleashStore, WriteCriticality};
+    use unleash_domain::Revision;
+
+    /// T-F012-002 / AC-F012-002 / REQ-MODEL-002 : les réglages se lisent sur tout schéma qui porte
+    /// `settings`, de V003 à la version courante. L'historique des politiques de modèle, dont la
+    /// colonne naît en V021, y est vide tant que le schéma ne la porte pas.
+    #[test]
+    fn t_f012_002_reads_settings_on_every_schema_with_an_empty_policy_history_before_v021() {
+        // Métadonnées libres héritées : elles ne constituent pas une autorité de modèle.
+        let legacy = r#"{"model_policy_versions":[{"policy_id":"legacy-metadata"}]}"#;
+        for schema in 3..=crate::migrations::CURRENT_SCHEMA_VERSION {
+            let directory = unleash_testkit::local_test_dir("f012-settings-history").unwrap();
+            let mut config = StoreConfig::new(directory.path());
+            config.max_supported_schema_version = schema;
+            let store = UnleashStore::open(config).unwrap();
+            assert_eq!(store.daemon_state().unwrap().schema_version, schema);
+            store
+                .execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+                    tx.execute(
+                        "INSERT INTO settings (scope_kind, scope_id, revision, execution_pool_json,
+                             retention_policy_json, extra_typed_json, updated_at_ms, updated_by_actor)
+                         VALUES ('user', 'default', 7, ?1, ?2, ?3, ?4, 'fixture')",
+                        rusqlite::params![
+                            serde_json::to_string(&ExecutionPoolSettings::default())?,
+                            serde_json::to_string(&RetentionPolicySettings::default())?,
+                            legacy,
+                            now.as_i64(),
+                        ],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+
+            let settings = store
+                .read_settings(SettingsScopeKind::User, "default")
+                .unwrap_or_else(|error| panic!("schéma V{schema:03} : {error}"));
+            assert_eq!(settings.revision, Revision::new(7), "schéma V{schema:03}");
+            assert_eq!(
+                settings.extra_typed,
+                serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(legacy).unwrap(),
+                "schéma V{schema:03}"
+            );
+            assert!(settings.model_policy_versions.is_empty(), "schéma V{schema:03}");
+            store.shutdown().unwrap();
+        }
+    }
+}
