@@ -11,15 +11,21 @@ use crate::transport::{BrokerDispatch, ProfileRef};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fmt;
+use std::io;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::net::TcpStream;
 use tokio::time::Instant;
 use unleash_action_broker::{
     ActionBrokerError, ActionExecutionFailure, ActionExecutionResult, ActionExecutorPort,
     ActionIntent, ActionReceipt, AuthorizationDecision, BoxFuture, EffectsClass, ExecutorKind,
-    NormalizedResourceRef, ResolvedSecret,
+    NormalizedResourceRef, ResolvedSecret, SleepPort, SystemClockAndTimer,
 };
+#[cfg(test)]
+use tokio::io::DuplexStream;
 use unleash_domain::{
     ActionId, ActionState, ClockPort, DataLocality, DispatchId, Sha256Digest, TimestampMs,
 };
@@ -67,6 +73,7 @@ pub struct FrozenOllamaChatRequest {
     model: String,
     body: Vec<u8>,
     connect_ms: u64,
+    generation_ms: u64,
     digest: Sha256Digest,
     placement_expiry: Option<TimestampMs>,
     decoder: Mutex<Option<OllamaStream>>,
@@ -227,6 +234,7 @@ impl FrozenOllamaChatRequest {
             model: model.to_owned(),
             body,
             connect_ms: limits.connect_ms,
+            generation_ms: limits.total_ms,
             digest,
             placement_expiry: None,
             decoder: Mutex::new(Some(decoder)),
@@ -294,12 +302,68 @@ pub struct OllamaChatExecution {
     pub result: Option<OllamaChatResult>,
 }
 
+/// Canal HTTP/1.1 déjà établi : socket loopback vérifié, ou son double de test.
+enum Channel {
+    Tcp(TcpStream),
+    #[cfg(test)]
+    Duplex(DuplexStream),
+}
+
+impl AsyncRead for Channel {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(socket) => Pin::new(socket).poll_read(cx, buf),
+            #[cfg(test)]
+            Self::Duplex(stream) => Pin::new(stream).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for Channel {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Tcp(socket) => Pin::new(socket).poll_write(cx, buf),
+            #[cfg(test)]
+            Self::Duplex(stream) => Pin::new(stream).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(socket) => Pin::new(socket).poll_flush(cx),
+            #[cfg(test)]
+            Self::Duplex(stream) => Pin::new(stream).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(socket) => Pin::new(socket).poll_shutdown(cx),
+            #[cfg(test)]
+            Self::Duplex(stream) => Pin::new(stream).poll_shutdown(cx),
+        }
+    }
+}
+
 struct Executor<'a> {
     request: FrozenOllamaChatRequest,
     action: ActionId,
     clock: Arc<dyn ClockPort>,
+    /// Minuteurs des délais de génération, mesurés depuis l'envoi de la requête.
+    timer: Arc<dyn SleepPort>,
     port: &'a dyn OllamaChatObservationPort,
     stage: Mutex<Option<OllamaChatResult>>,
+    /// Double de test substitué au socket loopback vérifié.
+    #[cfg(test)]
+    fixture: Mutex<Option<DuplexStream>>,
 }
 
 impl Executor<'_> {
@@ -346,19 +410,26 @@ impl Executor<'_> {
             && self.live(intent, decision)
     }
 
-    async fn exchange(
+    /// Établit le canal : socket loopback vérifié dans le produit, double de
+    /// test lorsqu'un canal est substitué à la vérification native.
+    async fn channel(
         &self,
-        dispatch_id: DispatchId,
-        intent: &ActionIntent,
-        decision: &AuthorizationDecision,
         deadline: Instant,
-        mut decoder: OllamaStream,
-    ) -> Result<OllamaChatResult, OllamaChatError> {
-        let live = || self.live(intent, decision) && Instant::now() < deadline;
+        live: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Channel, OllamaChatError> {
+        #[cfg(test)]
+        if let Some(stream) = self
+            .fixture
+            .lock()
+            .map_err(|_| OllamaChatError::Unavailable)?
+            .take()
+        {
+            return Ok(Channel::Duplex(stream));
+        }
         let connect_deadline =
             deadline.min(Instant::now() + Duration::from_millis(self.request.connect_ms));
         let target = &self.request.target;
-        let mut channel = tokio::time::timeout_at(connect_deadline, async {
+        let socket = tokio::time::timeout_at(connect_deadline, async {
             let peer = resolve_loopback_peer(target, &SystemResolver).await?;
             target.open_socket(peer, connect_deadline, live).await
         })
@@ -368,25 +439,44 @@ impl Executor<'_> {
         if !live() || Instant::now() >= connect_deadline {
             return Err(OllamaChatError::Unavailable);
         }
+        Ok(Channel::Tcp(socket))
+    }
+
+    /// Transfère la requête sur le canal établi, normalise la réponse et fait
+    /// adopter l'observation. Une réponse incomplète n'est jamais un résultat.
+    async fn transfer(
+        &self,
+        dispatch_id: DispatchId,
+        live: &(dyn Fn() -> bool + Sync),
+        channel: &mut Channel,
+        mut decoder: OllamaStream,
+    ) -> Result<OllamaChatResult, OllamaChatError> {
         let head = format!(
             "POST /api/chat HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nAccept: application/x-ndjson\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
-            target.http_authority(),
+            self.request.target.http_authority(),
             self.request.body.len()
         );
         let mut wire = head.into_bytes();
         wire.extend_from_slice(&self.request.body);
+        // REQ-MODEL-016 : le délai de génération commence à l'envoi de la requête,
+        // après l'établissement du canal borné par le délai de connexion.
+        let generation = self.timer.sleep(Duration::from_millis(self.request.generation_ms));
+        tokio::pin!(generation);
         channel
             .write_all(&wire)
             .await
             .map_err(|_| OllamaChatError::Unavailable)?;
-        let bytes = read_ndjson_body(&mut channel, OLLAMA_CHAT_MAX_RESPONSE_BYTES)
-            .await
-            .map_err(|_| OllamaChatError::Unavailable)?;
+        let bytes = tokio::select! {
+            biased;
+            () = &mut generation => return Err(OllamaChatError::Unavailable),
+            result = read_ndjson_body(&mut *channel, OLLAMA_CHAT_MAX_RESPONSE_BYTES) => {
+                result.map_err(|_| OllamaChatError::Unavailable)?
+            }
+        };
         channel
             .shutdown()
             .await
             .map_err(|_| OllamaChatError::Unavailable)?;
-        drop(channel);
         decoder
             .push(&bytes)
             .map_err(|_| OllamaChatError::Unavailable)?;
@@ -414,6 +504,20 @@ impl Executor<'_> {
             observation,
             outcome,
         })
+    }
+
+    async fn exchange(
+        &self,
+        dispatch_id: DispatchId,
+        intent: &ActionIntent,
+        decision: &AuthorizationDecision,
+        deadline: Instant,
+        decoder: OllamaStream,
+    ) -> Result<OllamaChatResult, OllamaChatError> {
+        let live = || self.live(intent, decision) && Instant::now() < deadline;
+        let mut channel = self.channel(deadline, &live).await?;
+        self.transfer(dispatch_id, &live, &mut channel, decoder)
+            .await
     }
 }
 
@@ -476,6 +580,37 @@ pub async fn execute(
     dispatch: BrokerDispatch<'_>,
     port: &dyn OllamaChatObservationPort,
 ) -> Result<OllamaChatExecution, OllamaChatError> {
+    execute_inner(
+        request,
+        dispatch,
+        port,
+        #[cfg(test)]
+        None,
+        Arc::new(SystemClockAndTimer::new()),
+    )
+    .await
+}
+
+/// Exécute sur un canal déjà établi, substitué à la vérification native du
+/// socket, avec les minuteurs déterministes de la fixture.
+#[cfg(test)]
+pub(crate) async fn execute_fixture(
+    request: FrozenOllamaChatRequest,
+    dispatch: BrokerDispatch<'_>,
+    port: &dyn OllamaChatObservationPort,
+    channel: DuplexStream,
+    timer: Arc<dyn SleepPort>,
+) -> Result<OllamaChatExecution, OllamaChatError> {
+    execute_inner(request, dispatch, port, Some(channel), timer).await
+}
+
+async fn execute_inner(
+    request: FrozenOllamaChatRequest,
+    dispatch: BrokerDispatch<'_>,
+    port: &dyn OllamaChatObservationPort,
+    #[cfg(test)] channel: Option<DuplexStream>,
+    timer: Arc<dyn SleepPort>,
+) -> Result<OllamaChatExecution, OllamaChatError> {
     if request
         .placement_expiry
         .is_some_and(|expiry| dispatch.clock.now_ms() >= expiry)
@@ -494,8 +629,11 @@ pub async fn execute(
         request,
         action: dispatch.action,
         clock: dispatch.clock,
+        timer,
         port,
         stage: Mutex::new(None),
+        #[cfg(test)]
+        fixture: Mutex::new(channel),
     };
     let receipt = dispatch
         .broker

@@ -52,13 +52,13 @@ impl BrokerJournalPort for Journal {
     }
 }
 
-struct Harness {
-    broker: ActionBroker,
-    clock: Arc<ManualClock>,
-    fence: LineageFence,
-    authority: EffectiveAuthority,
-    secrets: SecretResolutionSpy<unleash_testkit::InMemoryTestSecretStore>,
-    dispatches: Arc<AtomicUsize>,
+pub(crate) struct Harness {
+    pub(crate) broker: ActionBroker,
+    pub(crate) clock: Arc<ManualClock>,
+    pub(crate) fence: LineageFence,
+    pub(crate) authority: EffectiveAuthority,
+    pub(crate) secrets: SecretResolutionSpy<unleash_testkit::InMemoryTestSecretStore>,
+    pub(crate) dispatches: Arc<AtomicUsize>,
 }
 
 impl Harness {
@@ -66,7 +66,7 @@ impl Harness {
         Self::with_authority(authority())
     }
 
-    fn with_authority(authority: EffectiveAuthority) -> Self {
+    pub(crate) fn with_authority(authority: EffectiveAuthority) -> Self {
         let clock = Arc::new(ManualClock::new(1_767_225_600_000));
         let fence = LineageFence::new(
             AuthorityGeneration::from_u128(2),
@@ -108,7 +108,7 @@ impl Harness {
         .await
     }
 
-    async fn authorize_effect(
+    pub(crate) async fn authorize_effect(
         &self,
         verb: &str,
         effects_class: EffectsClass,
@@ -191,7 +191,7 @@ impl Harness {
         .await?)
     }
 
-    fn assert_one_dispatch_no_secret(&self) {
+    pub(crate) fn assert_one_dispatch_no_secret(&self) {
         assert_eq!(self.dispatches.load(Ordering::SeqCst), 1);
         assert_eq!(self.secrets.resolution_attempts(), 0);
         assert_eq!(self.secrets.successful_resolutions(), 0);
@@ -206,7 +206,7 @@ fn authority() -> EffectiveAuthority {
     )
 }
 
-fn authority_for(
+pub(crate) fn authority_for(
     effect: EffectsClass,
     verb: &str,
     model_policy: ModelPolicy,
@@ -248,7 +248,7 @@ fn request(
     )
 }
 
-fn inventory_profile() -> Result<ProfileRef, InventoryError> {
+pub(crate) fn inventory_profile() -> Result<ProfileRef, InventoryError> {
     ProfileRef::new(
         "synthetic-inventory-profile",
         2,
