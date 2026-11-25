@@ -44,14 +44,14 @@ fn load_schema(rel_path: &str) -> Value {
 
 fn build_validator(rel_path: &str) -> jsonschema::Validator {
     let schema = load_schema(rel_path);
-    build_dossier_validator(&schema).unwrap_or_else(|e| panic!("Validateur {rel_path}: {e}"))
+    build_dossier_validator(rel_path, &schema)
 }
 
 /// Construit le validateur d'un schéma, tous les schémas du dossier étant en registre.
 ///
 /// Les schémas IPC se référencent par URN : la liste des runs cite `ipc-query`, le rapport de
 /// validation cite `ipc-command`, `role` et `workflow`.
-fn build_dossier_validator(schema: &Value) -> jsonschema::Validator {
+fn build_dossier_validator(label: &str, schema: &Value) -> jsonschema::Validator {
     let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.claude/schemas");
     let mut paths: Vec<PathBuf> = fs::read_dir(&directory)
         .unwrap_or_else(|e| panic!("Impossible de lire le dossier {}: {e}", directory.display()))
@@ -78,7 +78,7 @@ fn build_dossier_validator(schema: &Value) -> jsonschema::Validator {
         .should_validate_formats(true)
         .with_registry(&registry)
         .build(schema)
-        .unwrap_or_else(|e| panic!("Validateur : {e}"))
+        .unwrap_or_else(|e| panic!("Validateur {label}: {e}"))
 }
 
 fn ipc_command_fixture() -> String {
@@ -961,7 +961,7 @@ fn test_validate_list_provider_profiles_contract() {
 
     let response_schema = load_schema("ipc-query-response.schema.json");
     let schema_id = response_schema["$id"].as_str().unwrap().to_owned();
-    let validator = build_dossier_validator(&json!({
+    let validator = build_dossier_validator("provider_profile_list_response", &json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "$ref": format!("{schema_id}#/$defs/provider_profile_list_response")
     }));

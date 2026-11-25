@@ -10,6 +10,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 
 use serde_json::{Value, json};
 use unleash_domain::{
@@ -102,13 +103,21 @@ fn replace(document: &mut Value, pointer: &str, value: Value) {
     *document.pointer_mut(pointer).unwrap() = value;
 }
 
+/// Relit un identifiant de l'exemple du dossier sous sa forme canonique.
+fn example_id<Id: FromStr>(text: &str) -> Id
+where
+    Id::Err: Debug,
+{
+    text.parse().unwrap()
+}
+
 /// Page de runs de l'exemple de réponse du dossier.
 fn example_page() -> RunPage {
     RunPage {
-        project_id: ProjectId::from_u128(0x10),
+        project_id: example_id("00000000-0000-4000-8000-000000000010"),
         items: vec![RunListEntry {
-            run_id: RunId::from_u128(0x21),
-            mission_id: MissionId::from_u128(0x31),
+            run_id: example_id("00000000-0000-4000-8000-000000000021"),
+            mission_id: example_id("00000000-0000-4000-8000-000000000031"),
             workflow_version_id: "demo.reconcile.csv:1".to_owned(),
             state: RunState::Prepared,
             revision: Revision::new(1),
@@ -203,8 +212,11 @@ fn t_f005_001_list_runs_page_matches_the_wire_contract() {
         *fixture.get("result").unwrap()
     );
     let built = serde_json::to_value(QueryResponse {
-        request_id: RequestId::from_u128(1),
-        watermark: Some(EventCursor::new(StreamId::from_u128(6), Sequence::new(42))),
+        request_id: example_id("00000000-0000-4000-8000-000000000001"),
+        watermark: Some(EventCursor::new(
+            example_id("00000000-0000-4000-8000-000000000006"),
+            Sequence::new(42),
+        )),
         result: serde_json::to_value(&page).unwrap(),
     })
     .unwrap();
@@ -260,8 +272,11 @@ fn t_f005_001_list_runs_page_matches_the_wire_contract() {
     replace(&mut expected, "/result/items", json!([]));
     replace(&mut expected, "/result/next_cursor", Value::Null);
     let ended = serde_json::to_value(QueryResponse {
-        request_id: RequestId::from_u128(1),
-        watermark: Some(EventCursor::new(StreamId::from_u128(6), Sequence::new(42))),
+        request_id: example_id("00000000-0000-4000-8000-000000000001"),
+        watermark: Some(EventCursor::new(
+            example_id("00000000-0000-4000-8000-000000000006"),
+            Sequence::new(42),
+        )),
         result: serde_json::to_value(&ended).unwrap(),
     })
     .unwrap();
