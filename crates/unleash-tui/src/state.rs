@@ -3,12 +3,13 @@
 
 use std::collections::VecDeque;
 
-use unleash_domain::Revision;
+use unleash_domain::{AuthorityGeneration, Revision};
 use unleash_protocol::{EventCursor, OperationName};
 
 use crate::editor::TuiEditor;
 use crate::pty_view::PtyPanel;
 use crate::sanitize::sanitize_single_line;
+use crate::spaces::Spaces;
 use crate::terminal::TerminalCapabilities;
 
 /// Taille maximale d'une page d'événements conservée côté client (`T-F015-015`).
@@ -306,6 +307,10 @@ pub struct TuiState {
     pub status_line: String,
     /// Demande d'arrêt propre du client (n'arrête jamais le daemon).
     pub should_quit: bool,
+    /// États propres aux espaces, projetés depuis les réponses du daemon.
+    pub spaces: Spaces,
+    /// Lignée d'autorité annoncée par `Hello`, épinglée dans toute enveloppe nouvelle.
+    pub authority_generation: Option<AuthorityGeneration>,
     /// Les données et leases simulés sont réservés au banc M0.
     pub(crate) fixture: bool,
 }
@@ -346,6 +351,8 @@ impl TuiState {
                 "Prêt · Tab: panneau · /: filtre · Ctrl+P: palette · ?: aide · q: quitter",
             ),
             should_quit: false,
+            spaces: Spaces::default(),
+            authority_generation: None,
             fixture: false,
         }
     }

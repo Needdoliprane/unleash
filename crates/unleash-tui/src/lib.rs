@@ -7,9 +7,11 @@
 //! ## Garanties et frontières
 //! - `#![forbid(unsafe_code)]`.
 //! - Consomme exclusivement `unleash_client::UnleashClient` (zéro accès `SQLite`, zéro logique
-//!   métier locale).
+//!   métier locale) : tout accès au daemon passe par [`backend`].
 //! - Un seul lecteur d'événements terminal (`crossterm::event::EventStream`) sous Tokio et une
 //!   seule tâche de rendu, avec files bornées (`MAX_NOTIFICATION_QUEUE = 1024`).
+//! - La TUI n'applique aucune transition : elle affiche l'état lu et le reçu, et restitue les
+//!   refus du daemon. Les réponses sont projetées dans l'état, espace par espace ([`spaces`]).
 //! - Module d'édition interne [`editor::TuiEditor`] fondé sur `ropey` + `unicode-segmentation`
 //!   (`tui-textarea 0.7.0` étant incompatible avec Ratatui 0.30 / Crossterm 0.29).
 //! - Rendu PTY isolé [`pty_view::PtyPanel`] fondé sur `vt100` + `tui-term`, distinct des vues
@@ -19,20 +21,28 @@
 #![warn(missing_docs)]
 
 pub mod app;
+pub mod backend;
 pub mod editor;
 pub mod pty_view;
 pub mod sanitize;
+pub mod spaces;
 pub mod state;
 pub mod terminal;
 pub mod ui;
 
 pub use app::{
-    BackendCommand, BackendUpdate, apply_backend_update, handle_terminal_event, render_once,
-    run_backend_io_worker, run_tui, run_tui_loop,
+    apply_backend_update, apply_backend_update_with_transport, handle_terminal_event, render_once,
+    run_tui, run_tui_loop,
 };
+pub use backend::{BackendCommand, BackendUpdate, run_backend_io_worker};
 pub use editor::TuiEditor;
 pub use pty_view::{PtyAttachState, PtyPanel};
 pub use sanitize::{sanitize_single_line, sanitize_terminal_text};
+pub use spaces::Spaces;
+pub use spaces::overview::{
+    CommandOutcome, FollowedCommand, MissionAction, MissionEntry, OverviewPane, OverviewRead,
+    OverviewState, ProjectEntry, UnreadableResponse,
+};
 pub use state::{
     AgentEntry, ConnectionBanner, EVENT_PAGE_LIMIT, FocusPane, InputMode, M0_TOTAL_AGENTS,
     M0_TOTAL_DIFF_LINES, M0_TOTAL_EVENTS, MAX_NOTIFICATION_QUEUE, PaletteCommand, Space,

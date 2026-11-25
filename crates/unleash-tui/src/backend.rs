@@ -1,0 +1,344 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Accès au daemon de la TUI (`ADR-15`, `F015`) : commandes du contrôleur vers la tâche I/O,
+//! réponses en retour et worker borné dont `UnleashClient` est la seule voie d'accès.
+//!
+//! ## Frontières
+//! - Aucune règle métier, transition ou autorisation : le worker transporte et restitue.
+//! - Une [`CommandEnvelope`] est construite une seule fois, par le contrôleur, qui épingle
+//!   `command_id`, `authority_generation` et `expected_revision` à la création de l'intention ;
+//!   le worker l'envoie telle quelle et ne la recalcule jamais.
+//! - Toute coupure ou tout délai survenu après l'émission d'une mutation est rendu comme issue
+//!   inconnue ([`BackendUpdate::CommandOutcomeUnknown`]) : jamais comme un échec, un succès ou un
+//!   retry automatique. Une mutation n'est jamais émise sur une connexion fermée.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde_json::{Map, Value};
+use tokio::sync::mpsc;
+use unleash_client::{ClientConfig, ClientError, UnleashClient};
+use unleash_domain::{AuthorityGeneration, CommandId, MissionId, ProjectId, RequestId, Revision};
+use unleash_protocol::{
+    CommandEnvelope, CommandReceipt, EventCursor, IpcError, OperationName, ProtocolVersion,
+    QueryEnvelope,
+};
+use uuid::Uuid;
+
+/// Commande envoyée par le contrôleur TUI vers la tâche I/O `unleash-client`.
+#[derive(Debug, Clone)]
+pub enum BackendCommand {
+    /// Lecture typée du catalogue, avec son périmètre projet et son payload.
+    Query {
+        /// Opération de lecture.
+        operation: OperationName,
+        /// Périmètre projet de l'enveloppe.
+        project_id: Option<ProjectId>,
+        /// Paramètres typés de la lecture.
+        payload: Map<String, Value>,
+    },
+    /// Mutation : enveloppe d'origine, transportée telle quelle et jamais recalculée.
+    SendCommand {
+        /// Enveloppe construite par le contrôleur à la création de l'intention.
+        envelope: CommandEnvelope,
+    },
+}
+
+/// Événement envoyé par la tâche I/O client vers la tâche unique de rendu TUI.
+#[derive(Debug, Clone)]
+pub enum BackendUpdate {
+    /// Connexion `Hello` réussie.
+    Connected {
+        /// Curseur courant initial si disponible.
+        cursor: Option<EventCursor>,
+    },
+    /// Réponse de requête reçue du daemon.
+    QueryResult {
+        /// Opération concernée.
+        operation: OperationName,
+        /// Résumé textuel borné.
+        summary: String,
+    },
+    /// Coupure ou erreur de transport sans arrêter la TUI ni ses brouillons locaux.
+    Disconnected {
+        /// Raison bornée.
+        reason: String,
+    },
+    /// Lignée d'autorité annoncée par `Hello` : toute nouvelle intention l'épingle à sa création.
+    Lineage {
+        /// Génération d'autorité du daemon joint.
+        authority_generation: AuthorityGeneration,
+    },
+    /// Réponse à une lecture, à projeter dans l'état de l'espace concerné.
+    QueryAnswered {
+        /// Opération concernée.
+        operation: OperationName,
+        /// Résultat brut, non fiable et à projeter strictement.
+        result: Value,
+        /// Watermark transactionnel de la vue projetée si l'opération en fournit un.
+        watermark: Option<EventCursor>,
+    },
+    /// Lecture refusée par le daemon, restituée telle quelle.
+    QueryRefused {
+        /// Opération concernée.
+        operation: OperationName,
+        /// Refus du daemon.
+        error: IpcError,
+    },
+    /// Reçu d'une commande, corrélé par son `command_id`.
+    Receipt {
+        /// Reçu émis par le daemon.
+        receipt: CommandReceipt,
+    },
+    /// Mutation refusée par le daemon, restituée telle quelle.
+    CommandRefused {
+        /// Commande refusée.
+        command_id: CommandId,
+        /// Refus du daemon.
+        error: IpcError,
+    },
+    /// Mutation jamais parvenue au worker I/O : aucun effet possible.
+    CommandNotSent {
+        /// Commande non émise.
+        command_id: CommandId,
+        /// Raison.
+        reason: String,
+    },
+    /// Issue inconnue : coupure ou délai après l'émission, avant le reçu.
+    CommandOutcomeUnknown {
+        /// Commande dont l'issue est inconnue.
+        command_id: CommandId,
+        /// Raison de la coupure.
+        reason: String,
+    },
+}
+
+/// Construit l'enveloppe d'origine d'une transition de mission : `command_id` neuf à la création
+/// de l'intention, lignée d'autorité épinglée, révision affichée. Elle n'est ensuite jamais
+/// recalculée.
+pub(crate) fn mission_transition_envelope(
+    command_type: &str,
+    mission_id: MissionId,
+    project_id: ProjectId,
+    expected_revision: Revision,
+    authority_generation: AuthorityGeneration,
+) -> CommandEnvelope {
+    CommandEnvelope {
+        protocol_version: ProtocolVersion,
+        request_id: RequestId::from_uuid(fresh_uuid()),
+        command_id: CommandId::from_uuid(fresh_uuid()),
+        authority_generation,
+        actor_ref: None,
+        project_id: Some(project_id),
+        aggregate_id: mission_id.as_uuid(),
+        expected_revision,
+        command_type: command_type.to_owned(),
+        payload: Map::new(),
+    }
+}
+
+static ID_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+
+/// Identifiant frais, unique par processus et par appel : deux intentions ne partagent jamais un
+/// `command_id`, y compris entre deux sessions TUI successives.
+fn fresh_uuid() -> Uuid {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(1, |elapsed| elapsed.as_nanos());
+    let high =
+        u64::try_from(nanos).unwrap_or(u64::MAX) ^ u64::from(std::process::id()).rotate_left(32);
+    let low = ID_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let mut bytes = [0u8; 16];
+    let (head, tail) = bytes.split_at_mut(8);
+    head.copy_from_slice(&high.to_be_bytes());
+    tail.copy_from_slice(&low.to_be_bytes());
+    uuid::Builder::from_random_bytes(bytes).into_uuid()
+}
+
+/// Session I/O : connexion établie, ou fermée après une coupure (reprise paresseuse sur lecture).
+struct Session {
+    client: Option<UnleashClient>,
+}
+
+impl Session {
+    const fn closed() -> Self {
+        Self { client: None }
+    }
+
+    const fn is_open(&self) -> bool {
+        self.client.is_some()
+    }
+}
+
+/// Annonce une mise à jour sur la file bornée ; une tâche de rendu arrêtée ferme le canal et
+/// l'échec d'envoi n'a alors plus d'effet.
+async fn announce(upd_tx: &mpsc::Sender<BackendUpdate>, update: BackendUpdate) {
+    let _ = upd_tx.send(update).await;
+}
+
+/// Ouvre (ou rouvre) la session et annonce `Connected` puis la lignée d'autorité de `Hello`.
+async fn connect(config: &ClientConfig, upd_tx: &mpsc::Sender<BackendUpdate>) -> Session {
+    match UnleashClient::connect(config.clone()).await {
+        Ok(client) => {
+            tracing::info!(stream_id = %client.hello().stream_id, "Connexion IPC TUI établie");
+            announce(upd_tx, BackendUpdate::Connected { cursor: None }).await;
+            let authority_generation = client.hello().authority_generation;
+            announce(
+                upd_tx,
+                BackendUpdate::Lineage {
+                    authority_generation,
+                },
+            )
+            .await;
+            Session {
+                client: Some(client),
+            }
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "Échec connexion IPC TUI");
+            announce(
+                upd_tx,
+                BackendUpdate::Disconnected {
+                    reason: err.to_string(),
+                },
+            )
+            .await;
+            Session::closed()
+        }
+    }
+}
+
+/// Ferme la session après une coupure ou un délai : le cadrage du flux n'est plus fiable.
+async fn cut(session: &mut Session, upd_tx: &mpsc::Sender<BackendUpdate>, err: &ClientError) {
+    tracing::warn!(error = %err, "Transport IPC TUI interrompu");
+    *session = Session::closed();
+    announce(
+        upd_tx,
+        BackendUpdate::Disconnected {
+            reason: err.to_string(),
+        },
+    )
+    .await;
+}
+
+/// Exécute une lecture ; hors connexion, la lecture relance la session avant de s'exécuter.
+async fn run_query(
+    session: &mut Session,
+    config: &ClientConfig,
+    upd_tx: &mpsc::Sender<BackendUpdate>,
+    operation: OperationName,
+    project_id: Option<ProjectId>,
+    payload: Map<String, Value>,
+) {
+    if !session.is_open() {
+        *session = connect(config, upd_tx).await;
+    }
+    let Some(client) = session.client.as_mut() else {
+        return;
+    };
+    let query = QueryEnvelope {
+        protocol_version: ProtocolVersion,
+        request_id: RequestId::from_uuid(fresh_uuid()),
+        query_type: operation.as_str().to_owned(),
+        project_id,
+        payload,
+    };
+    match client.query(&query).await {
+        Ok(response) => {
+            announce(
+                upd_tx,
+                BackendUpdate::QueryAnswered {
+                    operation,
+                    result: response.result,
+                    watermark: response.watermark,
+                },
+            )
+            .await;
+        }
+        Err(ClientError::Remote(error)) => {
+            announce(upd_tx, BackendUpdate::QueryRefused { operation, error }).await;
+        }
+        Err(err) => cut(session, upd_tx, &err).await,
+    }
+}
+
+/// Émet une mutation sur la session ouverte ; sur session fermée, elle n'est jamais émise.
+async fn run_command(
+    session: &mut Session,
+    upd_tx: &mpsc::Sender<BackendUpdate>,
+    envelope: CommandEnvelope,
+) {
+    let Some(client) = session.client.as_mut() else {
+        announce(
+            upd_tx,
+            BackendUpdate::CommandNotSent {
+                command_id: envelope.command_id,
+                reason: String::from("Transport daemon fermé : commande jamais émise"),
+            },
+        )
+        .await;
+        return;
+    };
+    match client.send_command(&envelope).await {
+        Ok(receipt) => announce(upd_tx, BackendUpdate::Receipt { receipt }).await,
+        Err(ClientError::Remote(error)) => {
+            announce(
+                upd_tx,
+                BackendUpdate::CommandRefused {
+                    command_id: envelope.command_id,
+                    error,
+                },
+            )
+            .await;
+        }
+        Err(err) => {
+            announce(
+                upd_tx,
+                BackendUpdate::CommandOutcomeUnknown {
+                    command_id: envelope.command_id,
+                    reason: err.to_string(),
+                },
+            )
+            .await;
+            cut(session, upd_tx, &err).await;
+        }
+    }
+}
+
+/// Worker I/O borné reliant la TUI à `UnleashClient` hors thread de rendu.
+///
+/// # Sûreté à l'annulation
+/// Annuler cette future ferme le canal de mises à jour sans laisser de tâche orpheline ; une
+/// mutation émise et non acquittée reste d'issue inconnue pour le contrôleur, qui ne la réémet pas.
+pub async fn run_backend_io_worker(
+    client_config: Option<ClientConfig>,
+    mut cmd_rx: mpsc::Receiver<BackendCommand>,
+    upd_tx: mpsc::Sender<BackendUpdate>,
+) {
+    let Some(config) = client_config else {
+        tracing::debug!("Worker TUI démarré sans socket daemon configurée");
+        announce(
+            &upd_tx,
+            BackendUpdate::Disconnected {
+                reason: String::from("Socket daemon non configuré"),
+            },
+        )
+        .await;
+        return;
+    };
+
+    let mut session = connect(&config, &upd_tx).await;
+    while let Some(cmd) = cmd_rx.recv().await {
+        match cmd {
+            BackendCommand::Query {
+                operation,
+                project_id,
+                payload,
+            } => {
+                run_query(&mut session, &config, &upd_tx, operation, project_id, payload).await;
+            }
+            BackendCommand::SendCommand { envelope } => {
+                run_command(&mut session, &upd_tx, envelope).await;
+            }
+        }
+    }
+}
