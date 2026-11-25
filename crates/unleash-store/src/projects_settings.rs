@@ -849,12 +849,28 @@ fn parse_settings_row(
     })
 }
 
+/// Lit les paramètres typés d'une portée, en synthétisant les défauts Q-15/Q-12 si vierge.
+///
+/// La requête ne lit que les colonnes que porte le schéma de la connexion : l'historique des
+/// politiques de modèle (REQ-MODEL-002) n'existe qu'à partir de V021 et se lit vide avant.
+///
+/// # Errors
+/// Retourne [`StoreError`] si la version de schéma, la ligne ou ses colonnes sont illisibles.
 pub(crate) fn read_settings_conn(
     conn: &Connection,
     now_ms: TimestampMs,
     scope_kind: SettingsScopeKind,
     scope_id: &str,
 ) -> Result<SettingsRecord, StoreError> {
+    let policy_history = crate::model_policy_versions::history_column(conn)?;
+    let sql = format!(
+        "SELECT revision, execution_pool_json, retention_policy_json,
+                pending_retention_policy_json, pending_effective_at_ms,
+                analyzer_paths_json, model_selection_bindings_json,
+                {policy_history}, extra_typed_json,
+                updated_at_ms, updated_by_actor
+         FROM settings WHERE scope_kind = ?1 AND scope_id = ?2"
+    );
     #[expect(
         clippy::type_complexity,
         reason = "Tuple SQLite temporaire projeté en SettingsRecord"
@@ -873,12 +889,7 @@ pub(crate) fn read_settings_conn(
         String,
     )> = conn
         .query_row(
-            "SELECT revision, execution_pool_json, retention_policy_json,
-                    pending_retention_policy_json, pending_effective_at_ms,
-                    analyzer_paths_json, model_selection_bindings_json,
-                    model_policy_history_json, extra_typed_json,
-                    updated_at_ms, updated_by_actor
-             FROM settings WHERE scope_kind = ?1 AND scope_id = ?2",
+            &sql,
             rusqlite::params![scope_kind.as_str(), scope_id],
             |r| {
                 Ok((

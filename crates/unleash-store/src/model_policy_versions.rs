@@ -3,7 +3,7 @@
 
 use std::{collections::BTreeMap, fmt};
 
-use rusqlite::{Transaction, params};
+use rusqlite::{Connection, Transaction, params};
 use serde::{Deserialize, Serialize};
 use unleash_domain::{ActorId, ProjectId, ReceiptId, Sha256Digest};
 use unleash_protocol::{CommandEnvelope, ReasonCode, canonical_sha256};
@@ -19,6 +19,11 @@ const MAX_WIRE_VERSION: u64 = 9_007_199_254_740_991;
 const MAX_DURATION_SECONDS: u64 = 2_592_000;
 /// Limite d'octets UTF-8 d'une référence de capacité sur le fil.
 const MAX_CAPABILITY_BYTES: usize = 256;
+
+/// Version de schéma qui introduit `settings.model_policy_history_json`
+/// (`v021_settings_model_policy_history`). Un schéma antérieur ne peut porter aucune version :
+/// l'historique lu y est vide.
+pub(crate) const HISTORY_SCHEMA_VERSION: i64 = 21;
 
 /// Identité stable d'une politique, publiée dans le namespace de son scope.
 ///
@@ -469,6 +474,19 @@ fn is_revoked(history: &[Fact], policy_id: &ModelPolicyId, version: u64) -> bool
             } if revoked == policy_id && *revoked_version == version
         )
     })
+}
+
+/// Colonne de l'historique à lire sur une ligne de `settings` pour le schéma de `conn` :
+/// `model_policy_history_json` depuis [`HISTORY_SCHEMA_VERSION`], avant un historique vide.
+///
+/// # Errors
+/// Retourne [`StoreError`] si la version de schéma portée par `daemon_state` est illisible.
+pub(crate) fn history_column(conn: &Connection) -> Result<&'static str, StoreError> {
+    if crate::commands::read_daemon_state_conn(conn)?.schema_version < HISTORY_SCHEMA_VERSION {
+        Ok("'[]' AS model_policy_history_json")
+    } else {
+        Ok("model_policy_history_json")
+    }
 }
 
 fn read_history(
