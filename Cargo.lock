@@ -6020,6 +6020,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "unleash-harness"
+version = "0.1.0"
+dependencies = [
+ "jsonschema",
+ "proptest",
+ "serde",
+ "serde_jcs",
+ "serde_json",
+ "thiserror 2.0.21",
+ "unleash-domain",
+]
+
+[[package]]
 name = "unleash-model-router"
 version = "0.1.0"
 dependencies = [
