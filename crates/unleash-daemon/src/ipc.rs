@@ -1722,6 +1722,7 @@ async fn prepare_command_request(
     match cmd.command_type.as_str() {
         "CreateProject" => prepare_create_project(session, cmd),
         "CreateWorkflowDraft" => prepare_create_workflow_draft(session, cmd),
+        "PublishWorkflowVersion" => prepare_publish_workflow_version(session, cmd),
         "ReviseProject" => prepare_revise_project(session, cmd),
         "PurgeHistory" => prepare_purge_history(session, cmd),
         "RequestBackup" => prepare_request_backup(session, cmd),
@@ -2513,6 +2514,45 @@ fn prepare_create_workflow_draft(
                 project_id: project,
                 text_utf8: text.into_bytes(),
             },
+            events: Vec::new(),
+            capacity_reservations: Vec::new(),
+            budget_reservations: Vec::new(),
+        },
+        stop_reason: None,
+        stop_drain_timeout: None,
+    })
+}
+
+/// Prépare une publication sans lecture base : le rejeu et le conflit d'idempotence se décident
+/// dans la transaction du reçu, avant toute application (REQ-COMP-009).
+fn prepare_publish_workflow_version(
+    session: &AuthenticatedSession,
+    cmd: CommandEnvelope,
+) -> Result<PreparedCommand, IpcError> {
+    let cid = cmd.command_id;
+    serde_json::from_value::<unleash_protocol::PublishWorkflowVersionPayload>(
+        Value::Object(cmd.payload.clone()),
+    )
+    .map_err(|_| {
+        IpcError::new(
+            ErrorCode::InvalidArgument,
+            None,
+            "Payload PublishWorkflowVersion invalide".to_owned(),
+            RetryClass::Never,
+        )
+        .with_command_id(cid)
+    })?;
+    Ok(PreparedCommand {
+        req: CommitCommandRequest {
+            actor_id: session.actor_id.clone(),
+            envelope: cmd,
+            target_aggregate: AggregateKind::WorkflowVersion,
+            operation_id: None,
+            receipt_state: ReceiptState::Accepted,
+            result_ref: None,
+            retention_days_override: None,
+            fence_assertion: None,
+            mutation: CommandMutation::PublishWorkflowVersion,
             events: Vec::new(),
             capacity_reservations: Vec::new(),
             budget_reservations: Vec::new(),

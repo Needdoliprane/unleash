@@ -92,6 +92,8 @@ pub enum AggregateKind {
     TerminalInputIntent,
     /// Brouillon manuel de workflow, propre à un projet (`workflow_drafts`).
     WorkflowDraft,
+    /// Version de workflow publiée (`workflow_versions`).
+    WorkflowVersion,
 }
 
 impl AggregateKind {
@@ -125,6 +127,7 @@ impl AggregateKind {
             Self::TerminalControlIntent => "terminal_control_intent",
             Self::TerminalInputIntent => "terminal_input_intent",
             Self::WorkflowDraft => "workflow_draft",
+            Self::WorkflowVersion => "workflow_version",
         }
     }
 }
@@ -334,6 +337,8 @@ pub enum CommandMutation {
         /// Octets UTF-8 exacts du texte, sans analyse ni normalisation.
         text_utf8: Vec<u8>,
     },
+    /// Publie une version couverte par un rapport de validation (REQ-COMP-009).
+    PublishWorkflowVersion,
     /// Fait transiter un `WorkflowRun` (`StartRun`, `PauseRun`, `ResumeRun`, `CancelRun`, etc.).
     TransitionWorkflowRun {
         /// Identifiant du run.
@@ -2147,6 +2152,12 @@ fn apply_command_mutation(
                 command_id: cmd_id,
             },
         ),
+        // REQ-COMP-009 : aucun rapport de validation n'est retenu à ce jalon. La publication
+        // résout donc toujours un rapport absent et n'engage ni version ni reçu. Le conflit
+        // d'idempotence, lui, se décide en amont, au rejeu de la commande.
+        CommandMutation::PublishWorkflowVersion => Err(StoreError::NotFound(
+            "Rapport de validation introuvable : aucune publication n'est engagée".to_owned(),
+        )),
         CommandMutation::TransitionWorkflowRun {
             run_id,
             target_state,

@@ -172,6 +172,10 @@ define_uuid_id!(
     "Identifiant d'un brouillon de configuration ou de procédure."
 );
 define_uuid_id!(
+    ValidationReportId,
+    "Identifiant d'un rapport de validation de workflow, immuable une fois engagé."
+);
+define_uuid_id!(
     RegistryVersionId,
     "Identifiant de version dans un registre immuable."
 );
