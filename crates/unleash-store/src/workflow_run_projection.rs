@@ -309,7 +309,7 @@ pub(crate) fn list_runs_conn(
     )?;
     let mut rows = statement.query(params![
         project.to_string(),
-        after.map_or_else(String::new, ToString::to_string),
+        after.map_or_else(String::new, |run| run.to_string()),
         i64::from(page.page_size()) + 1,
     ])?;
     let mut items = Vec::with_capacity(page_size);
