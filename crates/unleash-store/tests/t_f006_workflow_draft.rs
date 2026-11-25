@@ -11,7 +11,7 @@ use std::path::Path;
 use serde_json::{Map, Value, json};
 use unleash_domain::{ActorId, CommandId, DraftId, ProjectId, RequestId, Revision, Sha256Digest};
 use unleash_protocol::{
-    CommandEnvelope, ErrorCode, ProtocolVersion, ReceiptState, ReasonCode, WorkflowDraftProjection,
+    CommandEnvelope, ErrorCode, ProtocolVersion, ReasonCode, ReceiptState, WorkflowDraftProjection,
 };
 use unleash_store::{
     AggregateKind, BackupRetentionTier, CommandMutation, CommitCommandRequest, CommitOutcome,
@@ -160,7 +160,9 @@ fn t_f006_010_draft_keeps_its_exact_bytes_across_read_replay_and_restart() {
     assert_eq!(receipt.new_revision, Revision::new(1));
     assert_eq!(receipt.aggregate_id, DRAFT.as_uuid());
 
-    let read = store.get_workflow_draft_snapshot(DRAFT, PROJECT, None).unwrap();
+    let read = store
+        .get_workflow_draft_snapshot(DRAFT, PROJECT, None)
+        .unwrap();
     assert_eq!(read.value, retained());
     assert_eq!(read.value.text.as_bytes(), TEXT.as_bytes());
     assert_eq!(read.value.text_hash.to_string(), TEXT_HASH);
@@ -171,13 +173,35 @@ fn t_f006_010_draft_keeps_its_exact_bytes_across_read_replay_and_restart() {
     assert_eq!(replay, CommitOutcome::IdempotentReplay(receipt));
 
     // La même clé avec une autre intention est un conflit : le texte engagé ne change pas.
-    let conflict = retain_draft(&store, DRAFT, PROJECT, Revision::INITIAL, 0x6622, OTHER_TEXT);
-    assert_eq!(conflict.unwrap_err().error_code(), ErrorCode::IdempotencyConflict);
-    assert_eq!(store.get_workflow_draft_snapshot(DRAFT, PROJECT, None).unwrap().value, retained());
+    let conflict = retain_draft(
+        &store,
+        DRAFT,
+        PROJECT,
+        Revision::INITIAL,
+        0x6622,
+        OTHER_TEXT,
+    );
+    assert_eq!(
+        conflict.unwrap_err().error_code(),
+        ErrorCode::IdempotencyConflict
+    );
+    assert_eq!(
+        store
+            .get_workflow_draft_snapshot(DRAFT, PROJECT, None)
+            .unwrap()
+            .value,
+        retained()
+    );
 
     // Un redémarrage dans la même lignée relit les mêmes octets et la même empreinte.
     let store = store.restart_same_lineage().unwrap();
-    assert_eq!(store.get_workflow_draft_snapshot(DRAFT, PROJECT, None).unwrap().value, retained());
+    assert_eq!(
+        store
+            .get_workflow_draft_snapshot(DRAFT, PROJECT, None)
+            .unwrap()
+            .value,
+        retained()
+    );
     store.shutdown().unwrap();
 }
 
@@ -203,19 +227,42 @@ fn t_f006_010_draft_is_hidden_outside_its_project_and_refuses_bad_creations() {
     // Une création annonce la révision zéro ; une identité retenue ne se crée pas deux fois.
     let stale = retain_draft(&store, DRAFT, PROJECT, Revision::new(1), 0x6631, TEXT);
     assert_eq!(stale.unwrap_err().error_code(), ErrorCode::RevisionConflict);
-    let twice = retain_draft(&store, DRAFT, PROJECT, Revision::INITIAL, 0x6632, SECOND_TEXT);
+    let twice = retain_draft(
+        &store,
+        DRAFT,
+        PROJECT,
+        Revision::INITIAL,
+        0x6632,
+        SECOND_TEXT,
+    );
     assert_eq!(twice.unwrap_err().error_code(), ErrorCode::RevisionConflict);
 
     // Un projet absent ne retient rien.
-    let orphan = retain_draft(&store, OTHER_DRAFT, ABSENT_PROJECT, Revision::INITIAL, 0x6633, TEXT);
-    assert_eq!(orphan.unwrap_err().error_code(), ErrorCode::NotFoundOrHidden);
+    let orphan = retain_draft(
+        &store,
+        OTHER_DRAFT,
+        ABSENT_PROJECT,
+        Revision::INITIAL,
+        0x6633,
+        TEXT,
+    );
+    assert_eq!(
+        orphan.unwrap_err().error_code(),
+        ErrorCode::NotFoundOrHidden
+    );
 
     // Rien des tentatives refusées n'est lisible ; le brouillon engagé est inchangé.
     let absent = store
         .get_workflow_draft_snapshot(OTHER_DRAFT, ABSENT_PROJECT, None)
         .unwrap_err();
     assert_eq!(absent.error_code(), ErrorCode::NotFoundOrHidden);
-    assert_eq!(store.get_workflow_draft_snapshot(DRAFT, PROJECT, None).unwrap().value, retained());
+    assert_eq!(
+        store
+            .get_workflow_draft_snapshot(DRAFT, PROJECT, None)
+            .unwrap()
+            .value,
+        retained()
+    );
     store.shutdown().unwrap();
 }
 
@@ -246,13 +293,22 @@ fn t_f006_010_migration_v021_to_v022_keeps_the_base_and_serves_the_drafts() {
     let upgraded = UnleashStore::open_with_migration_backup(next, Some(backup.backup_id));
     let upgraded = upgraded.unwrap();
     assert_eq!(upgraded.daemon_state().unwrap().schema_version, 22);
-    assert_eq!(upgraded.get_project_snapshot(PROJECT).unwrap().value, project_before);
+    assert_eq!(
+        upgraded.get_project_snapshot(PROJECT).unwrap().value,
+        project_before
+    );
     // La table est servie : un brouillon absent est masqué, ce n'est pas une panne SQL.
     let absent = upgraded.get_workflow_draft_snapshot(DRAFT, PROJECT, None);
-    assert_eq!(absent.unwrap_err().error_code(), ErrorCode::NotFoundOrHidden);
+    assert_eq!(
+        absent.unwrap_err().error_code(),
+        ErrorCode::NotFoundOrHidden
+    );
     retain_draft(&upgraded, DRAFT, PROJECT, Revision::INITIAL, 0x6641, TEXT).unwrap();
     assert_eq!(
-        upgraded.get_workflow_draft_snapshot(DRAFT, PROJECT, None).unwrap().value,
+        upgraded
+            .get_workflow_draft_snapshot(DRAFT, PROJECT, None)
+            .unwrap()
+            .value,
         retained()
     );
     upgraded.shutdown().unwrap();
