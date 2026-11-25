@@ -31,7 +31,8 @@ pub(crate) mod attested;
 mod observation;
 pub use attested::AttestedProviderServiceLaunch;
 pub use observation::{
-    ProviderServiceLaunchAttestation, ProviderServiceLaunchOutcome, ProviderServiceProcessIdentity,
+    ProviderServiceLaunchAttestation, ProviderServiceLaunchOutcome, ProviderServiceLaunchRefusal,
+    ProviderServiceLaunchRefusalRecord, ProviderServiceProcessIdentity,
 };
 
 pub(crate) const SCHEMA_VERSION: i64 = 19;

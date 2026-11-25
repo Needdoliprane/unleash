@@ -316,7 +316,7 @@ impl UnleashStore {
             let stored: serde_json::Value = serde_json::from_str(&stored)?;
             let binding: ManagedGenerationDispatchBinding = stored
                 .get("managed_generation")
-                .map(serde_json::from_value)
+                .map(|marker| serde_json::from_value(marker.clone()))
                 .transpose()?
                 .ok_or_else(|| unavailable("lien natif du dispatch de génération absent"))?;
             if binding.action_id != action
