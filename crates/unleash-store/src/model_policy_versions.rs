@@ -493,6 +493,11 @@ fn read_history(
     tx: &Transaction<'_>,
     settings: (SettingsScopeKind, &str),
 ) -> Result<Vec<Fact>, StoreError> {
+    // Avant V021, le schéma ne porte pas la colonne : aucune version n'a pu être engagée, et
+    // l'historique se lit vide — même réponse que sur un historique V021 vierge.
+    if crate::commands::read_daemon_state_conn(tx)?.schema_version < HISTORY_SCHEMA_VERSION {
+        return Ok(Vec::new());
+    }
     let (scope, scope_id) = settings;
     let history: String = tx.query_row(
         "SELECT model_policy_history_json FROM settings WHERE scope_kind=?1 AND scope_id=?2",
