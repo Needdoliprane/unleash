@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use serde_json::{Value, json};
-use unleash_domain::{MissionId, ProjectId, Revision, RunId, RunState, Sequence};
+use unleash_domain::{Revision, RunState, Sequence};
 use unleash_protocol::{
     EventCursor, ListRunsPayload, QueryEnvelope, QueryResponse, RunCoverageStatus, RunListEntry,
     RunPage, RunPageCoverage, RunPurpose, from_json_str_strict,
@@ -104,7 +104,7 @@ fn replace(document: &mut Value, pointer: &str, value: Value) {
 /// Relit un identifiant de l'exemple du dossier sous sa forme canonique.
 fn example_id<Id: FromStr>(text: &str) -> Id
 where
-    Id::Err: Debug,
+    <Id as FromStr>::Err: std::fmt::Debug,
 {
     text.parse().unwrap()
 }

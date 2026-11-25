@@ -312,7 +312,7 @@ pub(crate) fn list_runs_conn(
         after.map_or_else(String::new, |run| run.to_string()),
         i64::from(page.page_size()) + 1,
     ])?;
-    let mut items = Vec::with_capacity(page_size);
+    let mut items: Vec<RunListEntry> = Vec::with_capacity(page_size);
     let mut next_cursor = None;
     while let Some(row) = rows.next()? {
         if items.len() == page_size {
