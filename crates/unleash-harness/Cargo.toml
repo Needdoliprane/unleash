@@ -1,0 +1,23 @@
+[package]
+name = "unleash-harness"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+description = "OVPT Unleash — Machine d'état pure, dispatch, contrats et WorkflowReducer"
+
+[lints]
+workspace = true
+
+[dependencies]
+unleash-domain.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_jcs.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+jsonschema.workspace = true
+proptest.workspace = true
