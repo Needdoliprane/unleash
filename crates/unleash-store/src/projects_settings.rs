@@ -1250,7 +1250,10 @@ mod tests {
                 serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(legacy).unwrap(),
                 "schéma V{schema:03}"
             );
-            assert!(settings.model_policy_versions.is_empty(), "schéma V{schema:03}");
+            assert!(
+                settings.model_policy_versions.is_empty(),
+                "schéma V{schema:03}"
+            );
             store.shutdown().unwrap();
         }
     }
@@ -1337,7 +1340,10 @@ mod tests {
     }
 
     fn is_contract_refusal(refused: &Result<(), StoreError>) -> bool {
-        matches!(refused, Err(StoreError::ContractViolation { reason: None, .. }))
+        matches!(
+            refused,
+            Err(StoreError::ContractViolation { reason: None, .. })
+        )
     }
 
     /// T-F012-002 / AC-F012-002 / REQ-MODEL-002 : avant V021, l'historique des politiques de modèle
@@ -1378,17 +1384,24 @@ mod tests {
         with_settings_on_schema(BEFORE_HISTORY, |store| {
             let refused = append_policy_fact(store, publish.clone());
             assert!(is_contract_refusal(&refused), "{refused:?}");
-            let settings = store.read_settings(SettingsScopeKind::User, "default").unwrap();
+            let settings = store
+                .read_settings(SettingsScopeKind::User, "default")
+                .unwrap();
             assert_eq!(settings.revision, Revision::new(7));
             assert!(settings.model_policy_versions.is_empty());
         });
 
         with_settings_on_schema(BEFORE_HISTORY + 1, |store| {
             append_policy_fact(store, publish.clone()).unwrap();
-            let settings = store.read_settings(SettingsScopeKind::User, "default").unwrap();
+            let settings = store
+                .read_settings(SettingsScopeKind::User, "default")
+                .unwrap();
             let versions = serde_json::to_value(&settings.model_policy_versions).unwrap();
             assert_eq!(versions.as_array().map(Vec::len), Some(1));
-            assert_eq!(versions.pointer("/0/policy_id"), Some(&json!("policy.fixture")));
+            assert_eq!(
+                versions.pointer("/0/policy_id"),
+                Some(&json!("policy.fixture"))
+            );
             assert_eq!(versions.pointer("/0/version"), Some(&json!(1)));
         });
     }
