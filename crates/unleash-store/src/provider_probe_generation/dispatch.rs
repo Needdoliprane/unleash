@@ -271,6 +271,9 @@ impl UnleashStore {
         observation: Option<ManagedGenerationObservation>,
     ) -> Result<BrokerPhaseCommit, StoreError> {
         let config = self.config().clone();
+        // Seules les valeurs copiées du permis entrent dans la transaction du writer.
+        let dispatch = permit.dispatch_id();
+        let permit_transport_digest = permit.transport_digest();
         self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
             let BrokerPhase::Observation {
                 receipt,
@@ -284,7 +287,6 @@ impl UnleashStore {
                 ));
             };
             let action = request.phase.action_id();
-            let dispatch = permit.dispatch_id();
             let (adapter, stored, started_at): (String, String, i64) = tx
                 .query_row(
                     "SELECT d.adapter_id, e.payload_json, d.started_at_ms
@@ -319,9 +321,7 @@ impl UnleashStore {
                 .map(|marker| serde_json::from_value(marker.clone()))
                 .transpose()?
                 .ok_or_else(|| unavailable("lien natif du dispatch de génération absent"))?;
-            if binding.action_id != action
-                || binding.transport_digest != permit.transport_digest()
-            {
+            if binding.action_id != action || binding.transport_digest != permit_transport_digest {
                 return Err(unavailable(
                     "permis de génération divergent du marqueur durable",
                 ));

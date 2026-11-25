@@ -150,9 +150,24 @@ impl UnleashStore {
             let (decision, recorded_at) =
                 marker.ok_or_else(|| invalid("durable service launch marker unavailable"))?;
             let decision: BrokerAuthorizationDecision = serde_json::from_str(&decision)?;
-            let mut refusal_record = None;
-            let (state, digest, evidence) = match &outcome {
-                ProviderServiceLaunchOutcome::Attested(proof) => {
+            enum ObservedLaunch<'a> {
+                Attested(&'a ProviderServiceLaunchAttestation),
+                Refused(ProviderServiceLaunchRefusalRecord),
+                Unconfirmed,
+            }
+            let observed = match &outcome {
+                ProviderServiceLaunchOutcome::Attested(proof) => ObservedLaunch::Attested(proof),
+                ProviderServiceLaunchOutcome::NotStarted { cause } => {
+                    ObservedLaunch::Refused(ProviderServiceLaunchRefusalRecord {
+                        schema_version: 1,
+                        context_digest: intent.payload_digest,
+                        cause: *cause,
+                    })
+                }
+                ProviderServiceLaunchOutcome::Unconfirmed => ObservedLaunch::Unconfirmed,
+            };
+            let (state, digest, evidence) = match &observed {
+                ObservedLaunch::Attested(proof) => {
                     if proof.context_digest != intent.payload_digest
                         || proof.environment_digest != context.plan.environment_digest
                         || proof.confinement_digest != context.plan.confinement_digest
@@ -172,22 +187,12 @@ impl UnleashStore {
                         Some(crate::broker_writer::ServiceLaunchEvidence::Attested(proof)),
                     )
                 }
-                ProviderServiceLaunchOutcome::NotStarted { cause } => {
-                    refusal_record = Some(ProviderServiceLaunchRefusalRecord {
-                        schema_version: 1,
-                        context_digest: intent.payload_digest,
-                        cause: *cause,
-                    });
-                    let record = refusal_record.as_ref();
-                    (
-                        ActionState::ObservedFailure,
-                        record.map(canonical_sha256).transpose()?,
-                        record.map(crate::broker_writer::ServiceLaunchEvidence::Refused),
-                    )
-                }
-                ProviderServiceLaunchOutcome::Unconfirmed => {
-                    (ActionState::OutcomeUnknown, None, None)
-                }
+                ObservedLaunch::Refused(record) => (
+                    ActionState::ObservedFailure,
+                    Some(canonical_sha256(&record)?),
+                    Some(crate::broker_writer::ServiceLaunchEvidence::Refused(&record)),
+                ),
+                ObservedLaunch::Unconfirmed => (ActionState::OutcomeUnknown, None, None),
             };
             let request = BrokerPhaseRequest {
                 authority_generation: daemon.authority_generation,
