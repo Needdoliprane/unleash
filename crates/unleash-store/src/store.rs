@@ -12,7 +12,9 @@ use unleash_domain::{
     DaemonInstanceId, LeaseId, MicrosAmount, PoolId, ProjectId, Sequence, Sha256Digest, StreamId,
     TimestampMs,
 };
-use unleash_protocol::{CommandEnvelope, EventEnvelope, ListRunsPayload, RunPage};
+use unleash_protocol::{
+    CommandEnvelope, EventEnvelope, ListRunsPayload, RunPage, WorkflowDraftProjection,
+};
 use uuid::Uuid;
 
 use crate::backup::{
@@ -2348,6 +2350,22 @@ impl UnleashStore {
     ) -> Result<SnapshotProjection<RunPage>, StoreError> {
         self.project_snapshot(|conn| {
             crate::workflow_run_projection::list_runs_conn(conn, page, project, allowed_projects)
+        })
+    }
+
+    /// Lit un brouillon manuel d'un projet, ses octets exacts et son watermark dans une même
+    /// transaction lectrice.
+    ///
+    /// # Errors
+    /// Refuse une portée invisible et un brouillon absent du projet demandé.
+    pub fn get_workflow_draft_snapshot(
+        &self,
+        draft: unleash_domain::DraftId,
+        project: ProjectId,
+        allowed_projects: Option<&HashSet<ProjectId>>,
+    ) -> Result<SnapshotProjection<WorkflowDraftProjection>, StoreError> {
+        self.project_snapshot(|conn| {
+            crate::workflow_draft::get_conn(conn, draft, project, allowed_projects)
         })
     }
 
