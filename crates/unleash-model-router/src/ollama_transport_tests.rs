@@ -36,6 +36,8 @@ const ENDPOINT: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 11
 const CONNECT_MS: u64 = 1_000;
 /// Délai de génération de la fixture.
 const GENERATION_MS: u64 = 2_000;
+/// Durée de vie de l'autorisation dans le harnais partagé (`action_deadline`).
+const AUTHORITY_MS: u64 = 60_000;
 const LIMITS: OllamaChatLimits = OllamaChatLimits {
     connect_ms: CONNECT_MS,
     total_ms: GENERATION_MS,
@@ -177,6 +179,7 @@ struct Exchange {
 
 async fn exchange(
     freshness: Freshness,
+    limits: OllamaChatLimits,
     reply: Reply,
     observed: Arc<Observed>,
 ) -> Result<Exchange, TestError> {
@@ -207,7 +210,7 @@ async fn exchange(
         inventory_profile()?,
         OwnedLoopbackPeer::new(ENDPOINT, process)?,
         MODEL,
-        LIMITS,
+        limits,
         body.clone(),
         Sha256Digest::from_bytes(&body),
     )?;
@@ -259,6 +262,7 @@ async fn t_f012_016_ollama_chat_generation_outlasting_the_connect_deadline_compl
     // connexion. La génération dépasse ce délai et reste dans le sien.
     let run = exchange(
         Freshness(CONNECT_MS),
+        LIMITS,
         Reply::after(CONNECT_MS + 500, ok(&format!("{PROGRESS}{END}"))),
         Observed::new(true),
     )
@@ -276,5 +280,44 @@ async fn t_f012_016_ollama_chat_generation_outlasting_the_connect_deadline_compl
     let request = std::str::from_utf8(&run.request)?;
     assert!(request.starts_with("POST /api/chat HTTP/1.1\r\n"));
     assert!(request.contains("\"content\":\"Fixture prompt\""));
+    Ok(())
+}
+
+// T-F012-016 / AC-F012-016 / REQ-MODEL-016
+#[tokio::test]
+async fn t_f012_016_ollama_chat_generation_past_its_deadline_stays_unknown() -> TestResult {
+    // Le placement reste frais : seul le délai de génération est dépassé.
+    let run = exchange(
+        Freshness(2 * AUTHORITY_MS),
+        LIMITS,
+        Reply::after(GENERATION_MS + 1, ok(&format!("{PROGRESS}{END}"))),
+        Observed::new(true),
+    )
+    .await?;
+    assert_eq!(run.state, ActionState::OutcomeUnknown);
+    assert!(run.execution.result.is_none());
+    assert_eq!(run.observed.len()?, 0);
+    Ok(())
+}
+
+// T-F012-016 / AC-F012-016 / REQ-MODEL-007
+#[tokio::test]
+async fn t_f012_016_ollama_chat_authority_expiring_during_generation_stays_unknown(
+) -> TestResult {
+    // Le placement et le délai de génération couvrent l'échange ; l'autorisation
+    // du dispatch, elle, expire pendant la génération.
+    let run = exchange(
+        Freshness(2 * AUTHORITY_MS),
+        OllamaChatLimits {
+            total_ms: 2 * AUTHORITY_MS,
+            ..LIMITS
+        },
+        Reply::after(AUTHORITY_MS + 1, ok(&format!("{PROGRESS}{END}"))),
+        Observed::new(true),
+    )
+    .await?;
+    assert_eq!(run.state, ActionState::OutcomeUnknown);
+    assert!(run.execution.result.is_none());
+    assert_eq!(run.observed.len()?, 0);
     Ok(())
 }

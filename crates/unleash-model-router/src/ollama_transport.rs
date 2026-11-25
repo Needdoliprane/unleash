@@ -45,9 +45,10 @@ pub const OLLAMA_CHAT_VERB: &str = "model.ollama.chat";
 /// Caller-provided limits for one generation probe.
 #[derive(Debug, Clone, Copy)]
 pub struct OllamaChatLimits {
-    /// Maximum connection time in milliseconds.
+    /// Maximum time to establish the verified channel, in milliseconds.
     pub connect_ms: u64,
-    /// Maximum exchange and observation time in milliseconds.
+    /// Maximum generation time from the request write, in milliseconds. This
+    /// deadline is distinct from the connection deadline (REQ-MODEL-016).
     pub total_ms: u64,
     /// Maximum generated tokens.
     pub output_tokens: u64,
@@ -367,26 +368,49 @@ struct Executor<'a> {
 }
 
 impl Executor<'_> {
-    fn expiry(&self, intent: &ActionIntent, decision: &AuthorizationDecision) -> TimestampMs {
-        let action_expiry = decision.expiry.map_or(intent.action_deadline, |expiry| {
+    /// Échéance d'autorisation du dispatch : la plus proche de l'action et de
+    /// la décision. Elle borne l'échange entier.
+    fn authority_expiry(
+        &self,
+        intent: &ActionIntent,
+        decision: &AuthorizationDecision,
+    ) -> TimestampMs {
+        decision.expiry.map_or(intent.action_deadline, |expiry| {
             expiry.min(intent.action_deadline)
-        });
+        })
+    }
+
+    /// L'autorisation du dispatch est encore vivante.
+    fn authorized(&self, intent: &ActionIntent, decision: &AuthorizationDecision) -> bool {
+        self.clock.now_ms() < self.authority_expiry(intent, decision)
+    }
+
+    /// La preuve de placement est fraîche (REQ-MODEL-015). Elle conditionne
+    /// l'établissement du canal, où l'identité du pair est vérifiée. Le writer
+    /// la publie pour le délai de connexion ; elle ne borne donc pas la
+    /// génération engagée sur le canal ainsi vérifié, dont le bail reste réconcilié
+    /// par le writer.
+    fn placed(&self) -> bool {
         self.request
             .placement_expiry
-            .map_or(action_expiry, |expiry| expiry.min(action_expiry))
+            .is_none_or(|expiry| self.clock.now_ms() < expiry)
     }
 
+    /// Le canal peut être établi : placement frais et autorisation vivante.
     fn live(&self, intent: &ActionIntent, decision: &AuthorizationDecision) -> bool {
-        self.clock.now_ms() < self.expiry(intent, decision)
+        self.placed() && self.authorized(intent, decision)
     }
 
+    /// Fenêtre réelle de l'exécuteur : l'autorisation restante, bornée par le
+    /// délai de génération (REQ-MODEL-016). Les délais sont distincts de la
+    /// fraîcheur du placement, qui vaut le délai de connexion.
     fn remaining_ms(&self, intent: &ActionIntent, decision: &AuthorizationDecision) -> Option<u64> {
-        self.expiry(intent, decision)
+        self.authority_expiry(intent, decision)
             .as_i64()
             .checked_sub(self.clock.now_ms().as_i64())
             .and_then(|remaining| u64::try_from(remaining).ok())
             .filter(|remaining| *remaining > 0)
-            .map(|remaining| remaining.min(self.request.target.timeout_ms()))
+            .map(|remaining| remaining.min(self.request.generation_ms))
     }
 
     fn bound(
@@ -506,6 +530,8 @@ impl Executor<'_> {
         })
     }
 
+    /// Échange unique : établir le canal sur un placement frais, puis générer
+    /// sous la seule autorisation du dispatch et le délai de génération.
     async fn exchange(
         &self,
         dispatch_id: DispatchId,
@@ -514,9 +540,10 @@ impl Executor<'_> {
         deadline: Instant,
         decoder: OllamaStream,
     ) -> Result<OllamaChatResult, OllamaChatError> {
-        let live = || self.live(intent, decision) && Instant::now() < deadline;
-        let mut channel = self.channel(deadline, &live).await?;
-        self.transfer(dispatch_id, &live, &mut channel, decoder)
+        let establish = || self.live(intent, decision) && Instant::now() < deadline;
+        let generate = || self.authorized(intent, decision) && Instant::now() < deadline;
+        let mut channel = self.channel(deadline, &establish).await?;
+        self.transfer(dispatch_id, &generate, &mut channel, decoder)
             .await
     }
 }
@@ -556,7 +583,7 @@ impl ActionExecutorPort for Executor<'_> {
             .await
             .map_err(|_| unknown())?
             .map_err(|_| unknown())?;
-            if !self.live(intent, decision) || Instant::now() >= deadline {
+            if !self.authorized(intent, decision) || Instant::now() >= deadline {
                 return Err(unknown());
             }
             let execution = ActionExecutionResult {
