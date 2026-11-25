@@ -9,10 +9,12 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use serde_json::json;
-use unleash_domain::{AuthorityGeneration, MissionId, ProjectId, Revision, RunId, Sha256Digest};
+use unleash_domain::{
+    AuthorityGeneration, MissionId, ProjectId, Revision, RunId, RunState, Sha256Digest,
+};
 use unleash_protocol::{
     ErrorCode, ListRunsPayload, ReasonCode, RetryClass, RunCoverageStatus, RunListEntry, RunPage,
-    RunPageCoverage, RunPurpose, RunState,
+    RunPageCoverage, RunPurpose,
 };
 use unleash_store::{StoreConfig, UnleashStore, WriteCriticality};
 use unleash_testkit::local_test_dir;
