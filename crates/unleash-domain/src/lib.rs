@@ -33,7 +33,7 @@ pub use ids::{
     ManifestId, MissionId, ModelCallId, OperationId, PoolId, ProcessId, ProcessRunUuid, ProjectId,
     ProviderProbeId, ReceiptId, RegistryVersionId, ReplayWorkerId, RepoId, RequestId,
     ReservationId, RestoreId, RunId, SecretRef, SessionId, Sha256Digest, StepId, StreamId, TaskId,
-    TerminalId, WorktreeId,
+    TerminalId, ValidationReportId, WorktreeId,
 };
 pub use ports::{ClockPort, IdGeneratorPort};
 pub use states::*;
