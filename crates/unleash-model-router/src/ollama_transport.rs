@@ -225,7 +225,10 @@ impl FrozenOllamaChatRequest {
         let digest = peer
             .bind_digest(request_digest)
             .map_err(|_| OllamaChatError::DigestUnavailable)?;
-        let target = FrozenConnectRequest::new_loopback(endpoint, profile, limits.total_ms)
+        // REQ-MODEL-016 : la cible de connexion porte le seul délai de connexion.
+        // Le délai de génération, distinct, est mesuré par l'exécuteur depuis
+        // l'envoi de la requête.
+        let target = FrozenConnectRequest::new_loopback(endpoint, profile, limits.connect_ms)
             .and_then(|target| target.with_owned_peer(peer))
             .map_err(|_| OllamaChatError::InvalidRequest)?;
         let decoder =
