@@ -117,6 +117,16 @@ L’étiquette par défaut figure dans `build.sh` et dans `bench.sh`. Toute modi
 - Docker est partagé avec d’autres piles. Ne toucher qu’aux conteneurs et volumes créés pour son propre usage, et les retirer sans force en fin d’usage. Un volume de compilation partagé ne se retire pas avec le banc qui l’a monté.
 - Avant une longue série, exécuter chaque chemin du banc sur un cas réel et lire le résultat : `sh -n` et ShellCheck ne qualifient pas un script. Voir [RETEX-007](../../.claude/dev/retours-experience.md#retex-007--qualifier-un-script-de-banc-par-sa-première-exécution-réelle).
 
+## Relevé de l’avancement R7
+
+Pour préparer un point V1, calculer les preuves acceptées et les mentions de tests à partir des refs Git pertinentes.
+
+```sh
+python3 -B tools/design-package/trace_report.py . dev goal/g0003-m2 --json /tmp/unleash-trace.json
+```
+
+La première ref fournit le catalogue des exigences et les reçus `EV` acceptés. L’outil compte les identifiants de test distincts sur chaque ref et sur leur union, commentaires inclus. Le JSON conserve les SHA complets.
+
 ## Lecture des scripts en mémoire
 
 Le shell lit un script commande par commande, depuis son fichier. Un script modifié en place pendant qu’un banc l’exécute peut donc rendre une erreur de syntaxe, ou exécuter un contenu altéré. Chaque script de `tools/bench/` se relit une fois en mémoire à son lancement, puis exécute cette copie : une modification ne touche que les invocations futures, y compris celles qu’un script en lance à un autre (`gates.sh` vers `bench.sh`).
