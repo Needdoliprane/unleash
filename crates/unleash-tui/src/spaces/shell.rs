@@ -14,7 +14,7 @@ use crate::state::{FocusPane, InputMode, TuiState};
 use crate::ui::{border_set, focus_style};
 
 /// Dessine le corps de la charge M0 : trois colonnes à partir de 100×30, un panneau sinon.
-pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, state: &mut TuiState) {
+pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, state: &mut TuiState) {
     let compact = area.width < 100 || area.height < 30;
     if compact {
         draw_compact_body(frame, area, state);
@@ -102,7 +102,7 @@ fn draw_compact_body(frame: &mut Frame<'_>, area: Rect, state: &mut TuiState) {
 }
 
 /// Lignes de la charge M0 en lecture linéaire.
-pub(super) fn linear_lines(state: &TuiState) -> Vec<Line<'static>> {
+pub(crate) fn linear_lines(state: &TuiState) -> Vec<Line<'static>> {
     let agent_line = state.selected_agent().map_or_else(
         || String::from("Aucun agent sélectionné"),
         |a| format!("{} [{} / {}]", a.name, a.logical_state, a.invocation_state),

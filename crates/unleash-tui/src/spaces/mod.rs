@@ -20,7 +20,7 @@ use crossterm::event::KeyEvent;
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::Line;
-use tokio::sync::mpsc::{self, TrySendError};
+use tokio::sync::mpsc::{self, error::TrySendError};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
