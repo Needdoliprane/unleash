@@ -178,7 +178,10 @@ archive_into() {
     git -C "$repo" archive --format=tar "$3" \
         Cargo.toml Cargo.lock rust-toolchain.toml rustfmt.toml clippy.toml deny.toml \
         crates apps .claude ':(exclude).claude/state' \
-        | dock 1800s exec -i "$1" /bin/sh -eu -c 'tar -m -x -C "$1"' sh "$2"
+        | dock 1800s exec -i "$1" /bin/sh -eu -c '
+            tar -m -x -C "$1"
+            printf "%s\n" "$2" > "$1/.unleash-source-sha"
+        ' sh "$2" "$3"
 }
 
 cmd_source() {
@@ -242,6 +245,7 @@ run_logged() {
     acquire_bench_lock
     status=0
     trap 'release_bench_lock' EXIT INT TERM
+    tree=/work/src-${source_label:-$label}
     # Volume partagé, arbres différents : les artefacts des crates du dépôt ne dépendent pas du
     # chemin des sources. Si un autre arbre a compilé depuis le dernier contrôle de celui-ci,
     # Cargo les croirait à jour et lierait le code de l'autre arbre. On rend alors les sources
@@ -251,12 +255,11 @@ run_logged() {
     case ${1:-} in
         pnpm) ;;
         *)
-            tree=/work/src-${source_label:-$label}
             last_tree=$(dock 240s exec "$bench" /bin/sh -c 'cat /cargo-target/.unleash-last-tree 2>/dev/null || true')
             if [ "$last_tree" != "$tree" ]; then
                 # shellcheck disable=SC2016
                 dock 1200s exec "$bench" /bin/sh -eu -c '
-                    [ -d "$1" ] || exit 0
+                    [ -s "$1/.unleash-source-sha" ] || exit 0
                     cd "$1"
                     find crates Cargo.toml Cargo.lock -type f -exec touch {} +
                     printf "%s\n" "$1" > /cargo-target/.unleash-last-tree
@@ -266,9 +269,16 @@ run_logged() {
     esac
     # shellcheck disable=SC2016
     dock $((limit + 600))s exec "$bench" /bin/sh -c '
-        cd "$1" || exit 3
-        label=$2 limit=$3
-        shift 3
+        tree=$1 dir=$2 label=$3 limit=$4
+        shift 4
+        cd "$dir" || exit 3
+        commit=$(cat "$tree/.unleash-source-sha" 2>/dev/null || :)
+        case $commit in *[!0-9a-f]*) commit= ;; esac
+        case ${#commit} in
+            40|64) ;;
+            *) printf "Révision Git absente ou invalide dans %s. Utiliser source ou resync.\n" "$tree" >&2; exit 3 ;;
+        esac
+        printf "source %s commit=%s\n" "$tree" "$commit"
         export CARGO_HOME=/cargo-home CARGO_TARGET_DIR=/cargo-target CARGO_TERM_COLOR=never
         export CI=1
         export RUSTFLAGS="-D warnings"
@@ -279,7 +289,7 @@ run_logged() {
             0|1|101) printf "__UNLEASH_BENCH_TERMINAL__ %s %s\n" "$label" "$status" ;;
         esac
         exit "$status"
-    ' sh "$dir" "$label" "$limit" "$@" > "$log" 2>&1 || status=$?
+    ' sh "$tree" "$dir" "$label" "$limit" "$@" > "$log" 2>&1 || status=$?
     marker="__UNLEASH_BENCH_TERMINAL__ $label $status"
     count=$(grep -Fxc "$marker" "$log" || :)
     if [ "$count" != 1 ]; then

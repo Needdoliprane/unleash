@@ -9,6 +9,7 @@ Le dépôt est sur un partage SMB et sa toolchain Rust est épinglée ; Tauri 2 
 | `Dockerfile` | Image : `rust:1.94.1-bookworm`, composants `rustfmt`, `clippy` et `rust-src`, dépendances système de la CI, Node 22, pnpm et son magasin préchargé pour les verrous du renderer donnés à `build.sh`. |
 | `build.sh` | Assemble le contexte sous `.claude/cache/bench/image`, à partir de Git, puis construit l’image. |
 | `bench.sh` | Crée et sonde un conteneur, transfère une révision Git, lance un contrôle borné avec son journal. |
+| `bench-qualify.sh` | Contrôle le prévol et lance une commande courte sur une source préparée. Vérifie le commit et le marqueur terminal. |
 | `gates.sh` | Enchaîne les contrôles de la [CI](../../.github/workflows/ci.yml) sur une source déjà transférée. |
 | `WRITER-KIT.md` | Règles et commandes d’un agent qui écrit dans un worktree. |
 
@@ -38,6 +39,7 @@ sh tools/bench/bench.sh preflight <conteneur>
 # 3. Révision commitée (une fois), puis révision suivante
 sh tools/bench/bench.sh source <conteneur> <label> <sha>
 sh tools/bench/bench.sh resync <conteneur> <label> <sha>
+sh tools/bench/bench-qualify.sh <conteneur> <label>
 
 # 4. Après chaque transfert : le rendu du renderer, que le crate de la GUI exige
 sh tools/bench/bench.sh renderer <conteneur> <label> <journal>.log 1800 install --frozen-lockfile --offline --store-dir /opt/pnpm-store
@@ -72,6 +74,8 @@ Le nom complet des volumes s’obtient par `docker volume ls --filter name=<cont
 
 Le banc lit une révision **commitée** : committer dans le worktree (un commit de travail suffit) avant de transférer. Les sources transférées sont `Cargo.toml`, `Cargo.lock`, les fichiers de configuration Rust, `crates`, `apps` et `.claude` hors `state`. Ni `node_modules`, ni `dist`, ni état, ni preuve.
 
+Le transfert inscrit le commit dans la source. Les journaux de contrôle commencent par cette révision, y compris pour le renderer. Si une source héritée ne porte aucune révision, reprendre son transfert avec `resync` avant de lancer un contrôle.
+
 Après chaque `source` ou `resync`, installer puis construire le renderer de l’étiquette : le crate de la GUI exige `apps/gui-renderer/dist`, sans quoi Cargo rend `101` (« frontendDist … doesn't exist »). Après un `resync`, l’installation est immédiate puisque `node_modules` est conservé.
 
 Avant une campagne de tests qui touche aux scénarios terminal réels, construire le binaire de l’hôte des processus :
@@ -91,6 +95,7 @@ sh tools/bench/bench.sh run <conteneur> <label> <journal>.log 5400 cargo +1.94.1
 | `UNLEASH_BENCH_LOCK_DIR` | Dossier du [verrou global des bancs](#verrou-global-des-bancs). | `.claude/cache/bench` du checkout racine |
 | `UNLEASH_BENCH_SOURCE_LABEL` | Source de `run`, `cargo` et `renderer` quand l’étape porte un autre nom que la source. | le nom de l’étape |
 | `UNLEASH_BENCH_LOGS` | Dossier des journaux de `gates.sh`, un fichier `<label>-<contrôle>.log` par contrôle. | `.claude/cache/bench/logs` du dépôt |
+| `UNLEASH_BENCH_LOG_DIR` | Dossier des journaux de `bench-qualify.sh`. | `.claude/evidence/bench/qualify` du checkout racine |
 | `UNLEASH_BENCH_SHELL_LIMIT` | Délai de `shell`. | `900s` |
 | `UNLEASH_BENCH_BUILD_LIMIT` | Délai de `build.sh`. | `3600s` |
 | `UNLEASH_BENCH_IN_MEMORY` | Chemin du script déjà lu en mémoire par sa garde. Ne pas le fixer. | aucun |
