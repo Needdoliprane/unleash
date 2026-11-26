@@ -81,7 +81,7 @@ fn insert_gui_ts_type<T: TS + 'static>(
     };
 
     let content = format!(
-        "// Ce fichier a été généré automatiquement par unleash-gui (ts-rs).\n// Ne pas modifier manuellement.\n\n{body}\n"
+        "// SPDX-License-Identifier: Apache-2.0\n// Ce fichier a été généré automatiquement par unleash-gui (ts-rs).\n// Ne pas modifier manuellement.\n\n{body}\n"
     );
     files.insert(format!("{name}.ts"), content);
 }
@@ -103,7 +103,7 @@ pub fn generate_gui_ts_files() -> BTreeMap<String, String> {
     insert_gui_ts_type::<GuiErrorPayload>(&mut files, &config, "GuiErrorPayload");
 
     let mut index_content = String::from(
-        "// Ce fichier a été généré automatiquement par unleash-gui (ts-rs).\n// Ne pas modifier manuellement.\n\n",
+        "// SPDX-License-Identifier: Apache-2.0\n// Ce fichier a été généré automatiquement par unleash-gui (ts-rs).\n// Ne pas modifier manuellement.\n\n",
     );
     for filename in files.keys() {
         let base = filename.trim_end_matches(".ts");
