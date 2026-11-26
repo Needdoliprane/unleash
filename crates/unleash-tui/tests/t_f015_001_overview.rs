@@ -155,3 +155,39 @@ fn t_f015_001_pause_key_emits_one_pause_mission_carrying_the_displayed_revision(
     assert!(!envelope.command_id.as_uuid().is_nil());
     assert!(!envelope.request_id.as_uuid().is_nil());
 }
+
+/// `T-F015-001` / `AC-F015-003` / `REQ-CLI-003` / `PAR-OVERVIEW-04` : avant le reçu, un second
+/// appui n'émet rien (une intention, un seul effet possible) et la demande reste affichée comme
+/// une demande, l'état lu restant celui de la dernière lecture.
+#[test]
+fn t_f015_001_second_press_emits_nothing_before_the_receipt() {
+    let mut state = connected_overview();
+    let (cmd_tx, mut cmd_rx) = mpsc::channel::<BackendCommand>(16);
+    let transport = Some(&cmd_tx);
+
+    handle_terminal_event(&mut state, key(KeyCode::Char('p')), transport);
+    assert_eq!(drain(&mut cmd_rx).len(), 1, "premier appui : une commande");
+
+    let mut term = Terminal::new(TestBackend::new(120, 40)).expect("terminal 120x40");
+    render_once(&mut term, &mut state).expect("rendu 120x40");
+    let screen = buffer_text(&term);
+    assert!(screen.contains("pause demandée"), "demande affichée : {screen}");
+    let row = screen
+        .lines()
+        .find(|line| line.contains("15f65a93"))
+        .expect("ligne de la mission");
+    assert!(
+        row.contains("active") && row.contains("rev 4"),
+        "état lu inchangé tant qu'il n'est pas relu : {row}"
+    );
+
+    handle_terminal_event(&mut state, key(KeyCode::Char('p')), transport);
+
+    let again = drain(&mut cmd_rx);
+    assert!(again.is_empty(), "aucune seconde commande avant le reçu : {again:?}");
+    assert!(
+        state.status_line.contains("reçu"),
+        "raison du blocage affichée : {}",
+        state.status_line
+    );
+}
