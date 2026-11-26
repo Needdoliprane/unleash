@@ -1,10 +1,11 @@
 #!/bin/sh
-# Banc de qualification Unleash : sources transmises depuis Git vers un conteneur isolé.
+# Banc de qualification Unleash. Sources Git et archives dans un conteneur isolé.
 #
 # Usage :
 #   bench.sh preflight <conteneur>
 #   bench.sh create <conteneur> [--cpus N] [--memory T]
 #   bench.sh source <conteneur> <label> <révision-git>
+#   bench.sh source-package <conteneur> <label> <archive> <révision-git> <sha256-archive>
 #   bench.sh resync <conteneur> <label> <révision-git>
 #   bench.sh renderer <conteneur> <label> <journal> <délai-s> <script-pnpm...>
 #   bench.sh cargo <conteneur> <label> <journal> <délai-s> <arguments-cargo...>
@@ -209,6 +210,48 @@ cmd_source() {
     printf 'source %s commit=%s dir=%s\n' "$label" "$commit" "$dir"
 }
 
+cmd_source_package() {
+    [ $# -eq 5 ] || usage
+    bench=$1 label=$2 package=$3 rev=$4 digest=$5
+    case $label in ''|*[!a-zA-Z0-9._-]*) usage ;; esac
+    case $digest in ''|*[!0-9a-f]*) usage ;; esac
+    [ "${#digest}" -eq 64 ] || usage
+    [ -f "$package" ] || usage
+    commit=$(git -C "$repo" rev-parse --verify --end-of-options "$rev^{commit}")
+    local_hash=$(shasum -a 256 < "$package")
+    if [ "${local_hash%% *}" != "$digest" ]; then
+        printf '%s\n' "L’empreinte du paquet diffère du reçu." >&2
+        exit 3
+    fi
+    require_bench "$bench"
+    require_idle "$bench"
+    dir=/work/src-$label
+    # shellcheck disable=SC2016
+    dock 1800s exec -i "$bench" /bin/sh -eu -c '
+        [ ! -e "$1" ] || { printf "%s\n" "Source déjà présente dans $1." >&2; exit 3; }
+        staging=$(mktemp -d /work/.source-package.XXXXXXXX)
+        trap "rm -rf -- \"\$staging\"" EXIT
+        trap "exit 130" INT
+        trap "exit 143" TERM
+        cat > "$staging/source.tar.gz"
+        if ! printf "%s  %s\n" "$3" "$staging/source.tar.gz" | sha256sum --check --status -; then
+            printf "%s\n" "Empreinte du paquet différente dans le banc." >&2
+            exit 3
+        fi
+        source_tree=$staging/source
+        mkdir "$source_tree"
+        tar -m -xzf "$staging/source.tar.gz" --strip-components=1 -C "$source_tree"
+        for input in Cargo.lock apps/gui-renderer/pnpm-lock.yaml sbom.cdx.json THIRD-PARTY-LICENSES; do
+            [ -f "$source_tree/$input" ] || { printf "Fichier absent du paquet extrait. %s\n" "$input" >&2; exit 3; }
+        done
+        printf "%s\n" "$2" > "$source_tree/.unleash-source-sha"
+        printf "%s\n" "$3" > "$source_tree/.unleash-source-package-sha256"
+        mv -T --no-clobber -- "$source_tree" "$1"
+        [ ! -e "$source_tree" ] || { printf "%s\n" "Source déjà présente dans $1." >&2; exit 3; }
+    ' sh "$dir" "$commit" "$digest" < "$package"
+    printf 'source %s commit=%s archive_sha256=%s dir=%s\n' "$label" "$commit" "$digest" "$dir"
+}
+
 cmd_resync() {
     # Révision suivante d'une source déjà transférée : remplace l'arbre, garde node_modules et dist.
     [ $# -eq 3 ] || usage
@@ -289,6 +332,12 @@ run_logged() {
             *) printf "Révision Git absente ou invalide dans %s. Utiliser source ou resync.\n" "$tree" >&2; exit 3 ;;
         esac
         printf "source %s commit=%s\n" "$tree" "$commit"
+        if [ -e "$tree/.unleash-source-package-sha256" ]; then
+            archive_digest=$(cat "$tree/.unleash-source-package-sha256") || exit 3
+            case $archive_digest in ""|*[!0-9a-f]*) exit 3 ;; esac
+            [ "${#archive_digest}" -eq 64 ] || exit 3
+            printf "source archive_sha256=%s\n" "$archive_digest"
+        fi
         export CARGO_HOME=/cargo-home CARGO_TARGET_DIR=/cargo-target CARGO_TERM_COLOR=never
         export CI=1
         export RUSTFLAGS="-D warnings"
@@ -363,6 +412,7 @@ case $command in
     preflight) cmd_preflight "$@" ;;
     create) cmd_create "$@" ;;
     source) cmd_source "$@" ;;
+    source-package) cmd_source_package "$@" ;;
     resync) cmd_resync "$@" ;;
     renderer) cmd_renderer "$@" ;;
     cargo) cmd_cargo "$@" ;;

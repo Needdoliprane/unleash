@@ -8,7 +8,7 @@ Le dépôt est sur un partage SMB et sa toolchain Rust est épinglée ; Tauri 2 
 | --- | --- |
 | `Dockerfile` | Image : `rust:1.94.1-bookworm`, composants `rustfmt`, `clippy` et `rust-src`, dépendances système de la CI, Node 22, pnpm et son magasin préchargé pour les verrous du renderer donnés à `build.sh`. |
 | `build.sh` | Assemble le contexte sous `.claude/cache/bench/image`, à partir de Git, puis construit l’image. |
-| `bench.sh` | Crée et sonde un conteneur, transfère une révision Git, lance un contrôle borné avec son journal. |
+| `bench.sh` | Crée et sonde un conteneur, transfère une révision Git ou un paquet source, puis lance un contrôle borné avec son journal. |
 | `bench-qualify.sh` | Contrôle le prévol et lance une commande courte sur une source préparée. Vérifie le commit et le marqueur terminal. |
 | `gates.sh` | Enchaîne les contrôles de la [CI](../../.github/workflows/ci.yml) sur une source déjà transférée. |
 | `WRITER-KIT.md` | Règles et commandes d’un agent qui écrit dans un worktree. |
@@ -19,6 +19,7 @@ Les scripts se lancent par `sh tools/bench/<script>` : le dépôt ne pose pas de
 
 - Docker Desktop lancé. Les scripts utilisent son contexte `desktop-linux` et son socket `$HOME/.docker/run/docker.sock`.
 - `git`, `curl` et `timeout` de GNU coreutils, que macOS ne fournit pas.
+- `shasum` pour le contrôle d’un paquet source sur l’hôte.
 - Un registre Cargo sur l’hôte, `$HOME/.cargo/registry`, qui contient déjà l’index et les crates de `Cargo.lock`. Le banc le monte en lecture seule et ne le remplit jamais.
 - L’image, construite par `build.sh`.
 
@@ -66,17 +67,20 @@ Le nom complet des volumes s’obtient par `docker volume ls --filter name=<cont
 | `preflight <conteneur>` | Vérifie l’API, l’état `running` et le réseau `none`, l’inactivité, les versions, une écriture dans `/work`, `/tmp`, `/cargo-target` et `/cargo-home`, le lien du registre, la présence de GTK 3 et de WebKitGTK. |
 | `create <conteneur> [--cpus N] [--memory T]` | Conteneur détaché, sans réseau, avec init Docker ; 4 CPU et 20g par défaut, 4096 processus au plus ; registre de l’hôte en lecture seule, volume `unleash-bench-<conteneur>-cargo-home`, volume de compilation sur `/cargo-target`. |
 | `source <conteneur> <label> <révision>` | Extrait les chemins suivis de la révision dans `/work/src-<label>`, par `git archive` puis `tar -m` ; refuse une source déjà présente. |
+| `source-package <conteneur> <label> <archive> <révision> <sha256>` | Vérifie le paquet tar gzip avant et après le transfert. Extrait son contenu sous `/work/src-<label>` après avoir retiré le niveau de tête. Refuse une source déjà présente. |
 | `resync <conteneur> <label> <révision>` | Remplace l’arbre d’une source existante et garde `node_modules` et `dist`. |
 | `run <conteneur> <label> <journal> <délai-s> <commande…>` | Lance une commande invitée dans `/work/src-<label>`, bornée par le délai. |
 | `cargo <conteneur> <label> <journal> <délai-s> <arguments…>` | `run` pour `cargo +1.94.1 <arguments…>`. |
 | `renderer <conteneur> <label> <journal> <délai-s> <arguments…>` | `run` pour `pnpm <arguments…>`, dans `apps/gui-renderer`. |
 | `shell <conteneur> <commande…>` | Commande libre dans `/work`, bornée à 900 s : inspecter, recopier un fichier. |
 
-Le banc lit une révision **commitée** : committer dans le worktree (un commit de travail suffit) avant de transférer. Les sources transférées sont `Cargo.toml`, `Cargo.lock`, les fichiers de configuration Rust, `crates`, `apps` et `.claude` hors `state`. Ni `node_modules`, ni `dist`, ni état, ni preuve.
+Pour `source` et `resync`, committer dans le worktree avant de transférer. Les chemins transférés depuis Git comprennent `Cargo.toml`, `Cargo.lock`, les fichiers de configuration Rust, `crates`, `apps` et `.claude` hors `state`.
 
 Le transfert inscrit le commit dans la source. Les journaux de contrôle commencent par cette révision, y compris pour le renderer. Si une source héritée ne porte aucune révision, reprendre son transfert avec `resync` avant de lancer un contrôle.
 
-Après chaque `source` ou `resync`, installer puis construire le renderer de l’étiquette : le crate de la GUI exige `apps/gui-renderer/dist`, sans quoi Cargo rend `101` (« frontendDist … doesn't exist »). Après un `resync`, l’installation est immédiate puisque `node_modules` est conservé.
+Pour vérifier le paquet de distribution, prendre sa révision et son empreinte dans le reçu d’assemblage. Donner une archive à racine unique et une étiquette de source neuve à `source-package`. Le banc inclut le SHA-256 du paquet dans les journaux du renderer et de Cargo.
+
+Après chaque transfert, installer puis construire le renderer de l’étiquette. Le crate de la GUI exige `apps/gui-renderer/dist`. Après un `resync`, l’installation est immédiate puisque `node_modules` est conservé.
 
 Avant une campagne de tests qui touche aux scénarios terminal réels, construire le binaire de l’hôte des processus :
 
