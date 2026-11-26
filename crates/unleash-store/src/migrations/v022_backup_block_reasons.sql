@@ -1,3 +1,4 @@
+-- SPDX-License-Identifier: Apache-2.0
 -- REQ-SEC-007 / REQ-REC-002 : motifs fermés de blocage avant dispatch d'une demande de sauvegarde.
 --
 -- La V007 a fermé `block_reason` par une contrainte CHECK. SQLite ne modifie pas une CHECK en
