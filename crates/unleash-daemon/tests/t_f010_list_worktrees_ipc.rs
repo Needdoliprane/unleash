@@ -55,10 +55,14 @@ async fn attach_repository(client: &mut UnleashClient, project: ProjectId, repo:
         payload: serde_json::from_value(json!({"name":"F010 fixture", "weight":1})).unwrap(),
     };
     let receipt = client.send_command(&command).await.unwrap();
-    // La base M4 rend un reçu `accepted` pour `CreateProject` et `ReviseProject`, comportement
-    // épinglé par e2e_m1_restore_lineage. `accepted` annonce un engagement, pas une fin : l'effet
-    // est attendu par un sondage borné avant de poursuivre.
-    assert_eq!(receipt.state, ReceiptState::Accepted);
+    // Ces commandes préparent l'inventaire ; A1 validera séparément leurs états après la cascade.
+    // Un reçu accepté ne prouve pas la fin : on attend l'effet observable dans les deux cas.
+    assert!(matches!(
+        receipt.state,
+        ReceiptState::Accepted | ReceiptState::Completed
+    ));
+    assert_eq!(receipt.command_id, command.command_id);
+    assert_eq!(receipt.aggregate_id, project.as_uuid());
     assert_eq!(receipt.new_revision, Revision::new(1));
     wait_for_project(client, project, Revision::new(1), None).await;
     command.request_id = RequestId::from_u128(0x00f0_1003);
@@ -80,7 +84,12 @@ async fn attach_repository(client: &mut UnleashClient, project: ProjectId, repo:
     }))
     .unwrap();
     let receipt = client.send_command(&command).await.unwrap();
-    assert_eq!(receipt.state, ReceiptState::Accepted);
+    assert!(matches!(
+        receipt.state,
+        ReceiptState::Accepted | ReceiptState::Completed
+    ));
+    assert_eq!(receipt.command_id, command.command_id);
+    assert_eq!(receipt.aggregate_id, project.as_uuid());
     assert_eq!(receipt.new_revision, Revision::new(2));
     wait_for_project(client, project, Revision::new(2), Some(repo)).await;
 }
