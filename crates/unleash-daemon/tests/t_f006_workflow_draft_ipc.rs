@@ -5,7 +5,7 @@ use std::time::Duration;
 use serde_json::{Map, Value, json};
 use unleash_client::{ClientConfig, ClientError, UnleashClient};
 use unleash_daemon::{DaemonConfig, DaemonHandle, DaemonStartOutcome, UnleashDaemon};
-use unleash_domain::{CommandId, ProjectId, RequestId, Revision, ValidationReportId};
+use unleash_domain::{CommandId, ProjectId, RequestId, Revision, Sha256Digest, ValidationReportId};
 use unleash_protocol::{
     ClientKind, CommandEnvelope, ErrorCode, ProtocolVersion, QueryEnvelope, ReceiptState,
 };
@@ -234,18 +234,13 @@ async fn t_f006_002_duplicate_json_key_is_reported_against_exact_draft() {
         ReceiptState::Accepted | ReceiptState::Completed
     ));
 
-    let mut query: QueryEnvelope = serde_json::from_str(include_str!(
-        "../../../.claude/examples/ipc-get-workflow-validation-query.json"
-    ))
-    .unwrap();
-    query.project_id = Some(project);
-    query
-        .payload
-        .insert("validation_report_id".to_owned(), json!(report_id));
-    let report = tokio::time::timeout(Duration::from_secs(5), async {
+    let completed = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            match client.query(&query).await {
-                Err(ClientError::Remote(error)) if error.code == ErrorCode::NotFoundOrHidden => {
+            let observed = client
+                .get_command_receipt(RequestId::from_u128(0x6633), validate.command_id)
+                .await;
+            match observed {
+                Ok(inspection) if inspection.receipt.state == ReceiptState::Accepted => {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
                 result => return result,
@@ -254,13 +249,42 @@ async fn t_f006_002_duplicate_json_key_is_reported_against_exact_draft() {
     })
     .await
     .unwrap()
+    .unwrap()
+    .receipt;
+    assert_eq!(completed.state, ReceiptState::Completed);
+    assert_eq!(completed.command_id, validate.command_id);
+    assert_eq!(completed.aggregate_id, report_id.as_uuid());
+    let expected_reference = format!("workflow-validation:{}", report_id.as_uuid());
+    assert_eq!(
+        completed.result_ref.as_deref(),
+        Some(expected_reference.as_str())
+    );
+
+    let mut query: QueryEnvelope = serde_json::from_str(include_str!(
+        "../../../.claude/examples/ipc-get-workflow-validation-query.json"
+    ))
     .unwrap();
+    query.project_id = Some(project);
+    query
+        .payload
+        .insert("validation_report_id".to_owned(), json!(report_id));
+    let report = client.query(&query).await.unwrap();
+    let watermark = report.watermark.unwrap();
+    assert_eq!(watermark.stream_id, completed.event_cursor.stream_id);
+    assert!(watermark.sequence >= completed.event_cursor.sequence);
     let result = report.result;
     assert_eq!(result.get("project_id"), Some(&json!(project)));
     assert_eq!(result.get("validation_report_id"), Some(&json!(report_id)));
     assert_eq!(result.get("draft_id"), Some(&json!(create.aggregate_id)));
     assert_eq!(result.get("draft_revision"), Some(&json!(draft.new_revision)));
     assert_eq!(result.get("draft_digest"), Some(&json!(DRAFT_HASH)));
+    let catalogue = result
+        .get("catalogue_snapshot_ref")
+        .and_then(Value::as_object)
+        .unwrap();
+    assert_eq!(catalogue.len(), 2);
+    assert_eq!(catalogue.get("schema_version"), Some(&json!(1)));
+    let _: Sha256Digest = serde_json::from_value(catalogue.get("digest").unwrap().clone()).unwrap();
     assert_eq!(result.get("status"), Some(&json!("invalid")));
     assert!(result.get("normalized_digest").is_none());
     let diagnostics = result.get("diagnostics").and_then(Value::as_array).unwrap();
