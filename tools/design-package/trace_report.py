@@ -33,7 +33,15 @@ def read_catalog(repo, revision):
         catalog = archive.getmember(TRACE)
         if not catalog.isfile():
             raise ValueError(f"Catalogue R7 illisible dans {revision}")
-        requirements = json.load(archive.extractfile(catalog))["requirements"]
+        catalog_data = json.load(archive.extractfile(catalog))
+        requirements = catalog_data.get("requirements") if isinstance(catalog_data, dict) else None
+        if not isinstance(requirements, list):
+            raise ValueError(f"Liste d’exigences R7 invalide dans {revision}")
+        for row in requirements:
+            if not isinstance(row, dict) or any(not isinstance(row.get(key), str) for key in (
+                "requirement_id", "test_id", "evidence_id", "feature_id"
+            )):
+                raise ValueError(f"Exigence R7 mal formée dans {revision}")
         for key in ("requirement_id", "test_id", "evidence_id"):
             if len({row[key] for row in requirements}) != len(requirements):
                 raise ValueError(f"Identifiants {key} en double dans {revision}")
@@ -47,6 +55,8 @@ def read_catalog(repo, revision):
             if not member.isfile() or evidence_id not in by_evidence:
                 raise ValueError(f"Preuve R7 invalide dans {revision}: {member.name}")
             evidence = json.load(archive.extractfile(member))
+            if not isinstance(evidence, dict) or not isinstance(evidence.get("result"), str):
+                raise ValueError(f"Preuve R7 mal formée dans {revision}: {member.name}")
             expected = by_evidence[evidence_id]
             if any(evidence.get(key) != expected[key] for key in (
                 "evidence_id", "requirement_id", "test_id"

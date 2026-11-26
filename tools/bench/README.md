@@ -122,7 +122,9 @@ L’étiquette par défaut figure dans `build.sh` et dans `bench.sh`. Toute modi
 Pour préparer un point V1, calculer les preuves acceptées et les mentions de tests à partir des refs Git pertinentes.
 
 ```sh
-python3 -B tools/design-package/trace_report.py . dev goal/g0003-m2 --json /tmp/unleash-trace.json
+mkdir -p .claude/evidence/g0000-v1/gap-map
+python3 -B tools/design-package/trace_report.py . dev goal/g0003-m2 \
+    --json .claude/evidence/g0000-v1/gap-map/trace.json
 ```
 
 La première ref fournit le catalogue des exigences et les reçus `EV` acceptés. L’outil compte les identifiants de test distincts sur chaque ref et sur leur union, commentaires inclus. Le JSON conserve les SHA complets.
