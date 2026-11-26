@@ -359,7 +359,6 @@ impl UnleashStore {
                 &request,
                 ManagedGenerationObservationAccess {
                     dispatch_id: dispatch,
-                    request_digest: binding.transport_digest,
                     native: observation.as_ref(),
                 },
             )

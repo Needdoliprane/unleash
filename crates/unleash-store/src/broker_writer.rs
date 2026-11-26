@@ -459,8 +459,6 @@ pub(crate) enum ServiceLaunchEvidence<'a> {
 pub(crate) struct ManagedGenerationObservationAccess<'a> {
     /// Dispatch de transport effectivement observé.
     pub(crate) dispatch_id: DispatchId,
-    /// Requête native autorisée par le marqueur de dispatch.
-    pub(crate) request_digest: Sha256Digest,
     /// Fait natif d'un succès observé ; `None` pour une issue inconnue.
     pub(crate) native:
         Option<&'a crate::provider_probe_generation::dispatch::ManagedGenerationObservation>,
