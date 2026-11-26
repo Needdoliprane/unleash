@@ -284,7 +284,12 @@ async fn t_f006_002_duplicate_json_key_is_reported_against_exact_draft() {
         .unwrap();
     assert_eq!(catalogue.len(), 2);
     assert_eq!(catalogue.get("schema_version"), Some(&json!(1)));
-    let _: Sha256Digest = serde_json::from_value(catalogue.get("digest").unwrap().clone()).unwrap();
+    let catalogue_digest = catalogue
+        .get("digest")
+        .and_then(Value::as_str)
+        .and_then(|digest| digest.strip_prefix("sha256:"))
+        .unwrap();
+    assert!(Sha256Digest::parse_hex(catalogue_digest).is_ok());
     assert_eq!(result.get("status"), Some(&json!("invalid")));
     assert!(result.get("normalized_digest").is_none());
     let diagnostics = result.get("diagnostics").and_then(Value::as_array).unwrap();
