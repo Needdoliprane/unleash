@@ -379,12 +379,8 @@ fn backup_request_command(
     use unleash_domain::{ActorId, IdGeneratorPort, Revision};
     use unleash_protocol::{CommandEnvelope, ProtocolVersion, ReceiptState};
     use unleash_store::{AggregateKind, CommandMutation, CommitCommandRequest};
-    let actor_id = ActorId::new("p-sys").map_err(|error| StoreError::InvalidArgument {
-        reason: None,
-        message: error.to_string(),
-    })?;
     Ok(CommitCommandRequest {
-        actor_id,
+        actor_id: ActorId::new("p-sys")?,
         envelope: CommandEnvelope {
             protocol_version: ProtocolVersion,
             request_id: unleash_domain::RequestId::from_uuid(ids.new_uuid()),
