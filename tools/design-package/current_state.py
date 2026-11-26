@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """Render the tracked development overview from the existing goal files."""
 
 import argparse
 import re
 from pathlib import Path
+from posixpath import normpath
 from tempfile import NamedTemporaryFile
+from urllib.parse import urlsplit
 
 
 STATE = Path(".claude/state")
@@ -21,6 +24,8 @@ STATUS_LABELS = {
 }
 HEADING = re.compile(r"^(#{2,6}) (.+)$", re.MULTILINE)
 STATUS = re.compile(r"^- Statut\s*:\s*(\w+)\s*$", re.MULTILINE)
+ACTION_LINK = re.compile(r"(\[[^\]\n]*\]\()([^()\s<>]+)(?=[)\s])")
+EXTERNAL_LINK = re.compile(r"^(?:/|[a-z][a-z0-9+.-]*:)", re.IGNORECASE)
 
 
 def section(text, title):
@@ -114,7 +119,15 @@ def append_actions(output, name, source):
     output.extend(["", f"[Fiche](goals/{name}/goal.md) · [Journal](goals/{name}/journal.md)"])
     actions = section(source, "Actions de clôture ouvertes")
     if actions:
-        output.extend(["", actions])
+        def relocate_link(match):
+            href = match[2]
+            if EXTERNAL_LINK.match(href):
+                return match[0]
+            destination = urlsplit(href)
+            path = normpath(f"goals/{name}/{destination.path or 'goal.md'}")
+            return match[1] + destination._replace(path=path).geturl()
+
+        output.extend(["", ACTION_LINK.sub(relocate_link, actions)])
 
 
 def replace_view(target, content):
