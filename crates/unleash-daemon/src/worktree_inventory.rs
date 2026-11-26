@@ -87,14 +87,12 @@ fn hidden() -> IpcError {
 
 /// Projette un échec de collecte vers l'erreur commune du contrat F010. Le message porte la
 /// cause observée : nom de l'étape et code de sortie, jamais un chemin ni une sortie Git.
-fn to_ipc_error(error: InventoryError) -> IpcError {
+fn to_ipc_error(error: &InventoryError) -> IpcError {
     match error {
-        InventoryError::GitUnavailable | InventoryError::VersionUnsupported => {
+        InventoryError::GitUnavailable { .. } | InventoryError::VersionUnsupported => {
             IpcError::from_reason(
                 ReasonCode::GitVersionUnsupported,
-                format!(
-                    "Git système absent, non reconnu ou inférieur à 2.39 (ADR-09) : {error}"
-                ),
+                format!("Git système indisponible ou incompatible (ADR-09). {error}"),
             )
         }
         InventoryError::UnreadableRepository => {
@@ -169,7 +167,7 @@ pub(crate) async fn query(
     let root = PathBuf::from(&repository.root_path);
     let inventory = git_inspector::collect(&root, Some(&managed))
         .await
-        .map_err(to_ipc_error)?;
+        .map_err(|error| to_ipc_error(&error))?;
     let page_size = payload.effective_page_size();
     // Plus petite étape honnête : sans collecte conservée, une page ne peut pas être suivie.
     if inventory.items.len() > usize::from(page_size) {
@@ -340,18 +338,21 @@ mod tests {
     // d'erreurs de F010.
     #[test]
     fn collection_failures_follow_the_f010_error_projection() {
-        let unsupported = to_ipc_error(InventoryError::VersionUnsupported);
+        let unsupported = to_ipc_error(&InventoryError::VersionUnsupported);
         assert_eq!(unsupported.code, ErrorCode::CapabilityDenied);
         assert_eq!(
             unsupported.reason_code,
             Some(ReasonCode::GitVersionUnsupported)
         );
         assert_eq!(
-            to_ipc_error(InventoryError::GitUnavailable).reason_code,
+            to_ipc_error(&InventoryError::GitUnavailable {
+                kind: "fichier requis au lancement introuvable",
+            })
+            .reason_code,
             Some(ReasonCode::GitVersionUnsupported)
         );
 
-        let exhausted = to_ipc_error(InventoryError::DeadlineReached);
+        let exhausted = to_ipc_error(&InventoryError::DeadlineReached);
         assert_eq!(exhausted.code, ErrorCode::ResourceBusy);
         assert_eq!(
             exhausted.reason_code,
@@ -359,11 +360,11 @@ mod tests {
         );
         assert_eq!(exhausted.retry_class, RetryClass::AfterHumanDecision);
         assert_eq!(
-            to_ipc_error(InventoryError::StreamLimitReached).reason_code,
+            to_ipc_error(&InventoryError::StreamLimitReached).reason_code,
             Some(ReasonCode::LocalResourceExhausted)
         );
 
-        let unreadable = to_ipc_error(InventoryError::UnreadableRepository);
+        let unreadable = to_ipc_error(&InventoryError::UnreadableRepository);
         assert_eq!(unreadable.code, ErrorCode::InvalidArgument);
         assert_eq!(unreadable.retry_class, RetryClass::Never);
         for failed in [
@@ -375,7 +376,7 @@ mod tests {
             InventoryError::InspectionInterrupted,
             InventoryError::UnexpectedOutput,
         ] {
-            assert_eq!(to_ipc_error(failed).code, ErrorCode::InternalFailure);
+            assert_eq!(to_ipc_error(&failed).code, ErrorCode::InternalFailure);
         }
     }
 }

@@ -113,9 +113,13 @@ const PROFILE_CONFIG: [(&str, &str); 2] =
 /// Échec d'une collecte d'inventaire.
 #[derive(Debug, PartialEq, Eq, Error)]
 pub(crate) enum InventoryError {
-    /// Le programme Git est introuvable ou non exécutable.
-    #[error("Git système introuvable ou non exécutable")]
-    GitUnavailable,
+    /// Le programme Git n'a pas pu être lancé ; `kind` nomme la cause, sans chemin ni détail
+    /// système.
+    #[error("lancement de Git impossible ({kind})")]
+    GitUnavailable {
+        /// Cause de l'échec de lancement, sans chemin ni détail système.
+        kind: &'static str,
+    },
     /// La version rendue par Git n'est pas reconnue ou est inférieure à 2.39.
     #[error("version Git non reconnue ou inférieure à 2.39")]
     VersionUnsupported,
@@ -379,9 +383,10 @@ impl OperationState {
 /// `complete` à `false`.
 fn detect_operations(gitdir: &Path) -> OperationState {
     let mut unreadable = false;
-    let mut present = |name: &str| match gitdir.join(name).try_exists() {
-        Ok(seen) => seen,
-        Err(_) => {
+    let mut present = |name: &str| {
+        if let Ok(seen) = gitdir.join(name).try_exists() {
+            seen
+        } else {
             unreadable = true;
             false
         }
@@ -562,6 +567,18 @@ fn unless_deadline(error: InventoryError, fallback: InventoryError) -> Inventory
     }
 }
 
+/// Nomme la cause d'un échec de lancement de Git : une catégorie lisible par un humain, jamais
+/// le chemin cherché ni le message système.
+fn launch_kind(error: &std::io::Error) -> &'static str {
+    match error.kind() {
+        std::io::ErrorKind::NotFound => "fichier requis au lancement introuvable",
+        std::io::ErrorKind::PermissionDenied => "accès refusé au lancement",
+        std::io::ErrorKind::OutOfMemory => "mémoire insuffisante pour lancer le programme",
+        std::io::ErrorKind::WouldBlock => "ressource temporairement indisposable pour le lancer",
+        _ => "échec de lancement non classé",
+    }
+}
+
 /// Lance Git avec le profil de lecture : programme et arguments séparés, jamais d'interpréteur.
 fn spawn_git(arguments: &[String], directory: Option<&Path>) -> Result<Child, InventoryError> {
     let mut command = Command::new(GIT_PROGRAM);
@@ -586,7 +603,11 @@ fn spawn_git(arguments: &[String], directory: Option<&Path>) -> Result<Child, In
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    command.spawn().map_err(|_| InventoryError::GitUnavailable)
+    command
+        .spawn()
+        .map_err(|error| InventoryError::GitUnavailable {
+            kind: launch_kind(&error),
+        })
 }
 
 /// Lance les commandes d'une collecte sous un même échéancier.
@@ -639,10 +660,11 @@ impl Inspector {
             child.wait().await
         })
         .await;
+        // Une lecture de diagnostic interrompue ne prolonge pas l'attente.
         let stderr_tail =
             match tokio::time::timeout_at(self.deadline + CHILD_GRACE, &mut diagnostics).await {
                 Ok(Ok(Ok(capture))) => capture.value,
-                Ok(Ok(Err(_))) | Ok(Err(_)) | Err(_) => {
+                _ => {
                     diagnostics.abort();
                     Vec::new()
                 }
@@ -699,9 +721,8 @@ impl Inspector {
         {
             Ok((_, Some(0))) => Ok(Some(false)),
             Ok((_, Some(1))) => Ok(Some(true)),
-            Ok((_, _)) => Ok(None),
             Err(InventoryError::DeadlineReached) => Err(InventoryError::DeadlineReached),
-            Err(_) => Ok(None),
+            Ok((_, _)) | Err(_) => Ok(None),
         }
     }
 
@@ -749,8 +770,7 @@ impl Inspector {
     async fn git_version(&self) -> Result<String, InventoryError> {
         let output = self
             .output("version", &arguments(&["--version"]), None)
-            .await
-            .map_err(|error| unless_deadline(error, InventoryError::VersionUnsupported))?;
+            .await?;
         parse_git_version(&output)
     }
 
