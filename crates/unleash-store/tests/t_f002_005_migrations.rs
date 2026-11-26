@@ -375,17 +375,17 @@ fn backup_request_command(
     store: &UnleashStore,
     ids: &DeterministicIdGenerator,
     backup: unleash_domain::BackupId,
-) -> unleash_store::CommitCommandRequest {
+) -> Result<unleash_store::CommitCommandRequest, StoreError> {
     use unleash_domain::{ActorId, IdGeneratorPort, Revision};
     use unleash_protocol::{CommandEnvelope, ProtocolVersion, ReceiptState};
     use unleash_store::{AggregateKind, CommandMutation, CommitCommandRequest};
-    CommitCommandRequest {
-        actor_id: ActorId::new("p-sys").unwrap(),
+    Ok(CommitCommandRequest {
+        actor_id: ActorId::new("p-sys")?,
         envelope: CommandEnvelope {
             protocol_version: ProtocolVersion,
             request_id: unleash_domain::RequestId::from_uuid(ids.new_uuid()),
             command_id: ids.new_command_id(),
-            authority_generation: store.active_authority_generation().unwrap(),
+            authority_generation: store.active_authority_generation()?,
             actor_ref: Some("p-sys".to_owned()),
             project_id: None,
             aggregate_id: backup.as_uuid(),
@@ -403,7 +403,7 @@ fn backup_request_command(
         events: vec![],
         capacity_reservations: vec![],
         budget_reservations: vec![],
-    }
+    })
 }
 
 fn backup_request_rows(
@@ -441,14 +441,13 @@ fn backup_request_schema(db: &rusqlite::Connection) -> Result<(Vec<String>, i64,
     Ok((triggers, indexes, stray))
 }
 
-fn backup_request_table_sql(db: &rusqlite::Connection) -> String {
+fn backup_request_table_sql(db: &rusqlite::Connection) -> Result<String, StoreError> {
     db.query_row(
         "SELECT sql FROM sqlite_master WHERE type='table' AND name='backup_requests'",
         [],
         |row| row.get(0),
     )
     .map_err(StoreError::from_rusqlite)
-    .unwrap()
 }
 
 /// Écrit un motif par SQL brut : seule la contrainte CHECK de la colonne peut refuser.
@@ -500,14 +499,15 @@ fn v022_record(
     ))
 }
 
-fn read_only(db_path: &std::path::Path) -> rusqlite::Connection {
+fn read_only(db_path: &std::path::Path) -> Result<rusqlite::Connection, StoreError> {
     rusqlite::Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .unwrap()
+        .map_err(StoreError::from_rusqlite)
 }
 
 /// Entier unique renvoyé par une requête de contrôle en lecture.
-fn scalar(db: &rusqlite::Connection, sql: &str) -> i64 {
-    db.query_row(sql, [], |row| row.get(0)).unwrap()
+fn scalar(db: &rusqlite::Connection, sql: &str) -> Result<i64, StoreError> {
+    db.query_row(sql, [], |row| row.get(0))
+        .map_err(StoreError::from_rusqlite)
 }
 
 /// Base V021 peuplée, lue telle quelle : une demande réservée, une réclamée,
@@ -522,58 +522,40 @@ struct V021Fixture {
 fn populated_v021(
     root: &std::path::Path,
     ids: &Arc<DeterministicIdGenerator>,
-) -> (UnleashStore, V021Fixture) {
+) -> Result<(UnleashStore, V021Fixture), StoreError> {
     use unleash_domain::{BackupId, IdGeneratorPort};
     let mut v21 = StoreConfig::new(root);
     v21.max_supported_schema_version = 21;
     v21.id_generator = ids.clone();
-    let store = UnleashStore::open(v21).unwrap();
-    assert_eq!(store.daemon_state().unwrap().schema_version, 21);
-    store
-        .register_principal("p-sys", "system", "p-sys")
-        .unwrap();
-    store
-        .execute_in_writer_tx(WriteCriticality::Normal, |tx, _| {
-            tx.execute("INSERT INTO guard_configs (config_id,guard_mode,endpoint,transport,updated_by_actor,updated_at_ms) VALUES ('default','guard_required','https://guard.invalid','https_tls','p-sys',0)",[]).map_err(StoreError::from_rusqlite)?;
-            Ok(())
-        })
-        .unwrap();
+    let store = UnleashStore::open(v21)?;
+    assert_eq!(store.daemon_state()?.schema_version, 21);
+    store.register_principal("p-sys", "system", "p-sys")?;
+    store.execute_in_writer_tx(WriteCriticality::Normal, |tx, _| {
+        tx.execute("INSERT INTO guard_configs (config_id,guard_mode,endpoint,transport,updated_by_actor,updated_at_ms) VALUES ('default','guard_required','https://guard.invalid','https_tls','p-sys',0)",[]).map_err(StoreError::from_rusqlite)?;
+        Ok(())
+    })?;
     let reserved = BackupId::from_uuid(ids.new_uuid());
-    store
-        .commit_command(backup_request_command(&store, ids, reserved))
-        .unwrap();
+    store.commit_command(backup_request_command(&store, ids, reserved)?)?;
     let claimed = BackupId::from_uuid(ids.new_uuid());
-    store
-        .commit_command(backup_request_command(&store, ids, claimed))
-        .unwrap();
-    store
-        .claim_backup_request(claimed, store.active_authority_generation().unwrap())
-        .unwrap();
+    store.commit_command(backup_request_command(&store, ids, claimed)?)?;
+    store.claim_backup_request(claimed, store.active_authority_generation()?)?;
     let refused = BackupId::from_uuid(ids.new_uuid());
-    store
-        .commit_command(backup_request_command(&store, ids, refused))
-        .unwrap();
-    store
-        .claim_backup_request(refused, store.active_authority_generation().unwrap())
-        .unwrap();
-    store
-        .block_claimed_backup(
-            refused,
-            store.active_authority_generation().unwrap(),
-            unleash_store::BackupBlockReason::GuardProfileUnavailable,
-        )
-        .unwrap();
+    store.commit_command(backup_request_command(&store, ids, refused)?)?;
+    store.claim_backup_request(refused, store.active_authority_generation()?)?;
+    store.block_claimed_backup(
+        refused,
+        store.active_authority_generation()?,
+        unleash_store::BackupBlockReason::GuardProfileUnavailable,
+    )?;
     let order = [reserved, claimed, refused];
-    let (rows, schema, table_sql) = store
-        .read_snapshot(|db, _| {
-            Ok((
-                backup_request_rows(db, &order)?,
-                backup_request_schema(db)?,
-                backup_request_table_sql(db),
-            ))
-        })
-        .unwrap();
-    (
+    let (rows, schema, table_sql) = store.read_snapshot(|db, _| {
+        Ok((
+            backup_request_rows(db, &order)?,
+            backup_request_schema(db)?,
+            backup_request_table_sql(db)?,
+        ))
+    })?;
+    Ok((
         store,
         V021Fixture {
             order,
@@ -581,7 +563,7 @@ fn populated_v021(
             schema,
             table_sql,
         },
-    )
+    ))
 }
 
 // T-F002-005 / AC-F002-005 / REQ-PERSIST-005 ; ensemble fermé des motifs : REQ-SEC-007.
@@ -604,7 +586,8 @@ fn migration_v021_to_v022_keeps_every_backup_request_and_widens_the_closed_block
         "IN ('guard_profile_unavailable','isolation_profile_unavailable','authorization_denied')";
     let dir = local_test_dir("f017-013-v021-v022").unwrap();
     let ids = Arc::new(DeterministicIdGenerator::new(0xF017_1322));
-    let (store, fixture) = populated_v021(dir.path(), &ids);
+    let (store, fixture) =
+        populated_v021(dir.path(), &ids).expect("La fixture V021 peuplée doit être créée");
     let V021Fixture {
         order,
         rows: before,
@@ -616,7 +599,10 @@ fn migration_v021_to_v022_keeps_every_backup_request_and_widens_the_closed_block
         before.iter().map(|row| row.1.as_str()).collect::<Vec<_>>(),
         ORDER
     );
-    assert_eq!(before[2].2.as_deref(), Some("guard_profile_unavailable"));
+    assert_eq!(
+        before.get(2).and_then(|row| row.2.as_deref()),
+        Some("guard_profile_unavailable")
+    );
     assert_eq!(schema_before.0, TRIGGERS);
     assert_eq!(schema_before.2, 0);
     assert!(sql_before.contains(V007_CHECK));
@@ -650,7 +636,7 @@ fn migration_v021_to_v022_keeps_every_backup_request_and_widens_the_closed_block
         UnleashStore::open_with_migration_backup(interrupted, Some(backup.backup_id)),
         Err(StoreError::CutpointInjected { .. })
     ));
-    let disk = read_only(&db_path);
+    let disk = read_only(&db_path).expect("La base interrompue doit rester lisible");
     assert_eq!(
         disk.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
             .unwrap(),
@@ -660,12 +646,16 @@ fn migration_v021_to_v022_keeps_every_backup_request_and_widens_the_closed_block
         scalar(
             &disk,
             "SELECT COUNT(*) FROM schema_migrations WHERE version=22"
-        ),
+        )
+        .expect("Le nombre de migrations V022 doit être lisible"),
         0
     );
     assert_eq!(backup_request_rows(&disk, &order).unwrap(), before);
     assert_eq!(backup_request_schema(&disk).unwrap(), schema_before);
-    assert_eq!(backup_request_table_sql(&disk), sql_before);
+    assert_eq!(
+        backup_request_table_sql(&disk).expect("Le schéma V021 doit rester lisible après rollback"),
+        sql_before
+    );
 
     // Montée réelle : lignes, déclencheurs et index conservés ; ensemble fermé étendu, jamais ouvert.
     let upgraded = UnleashStore::open_with_migration_backup(
