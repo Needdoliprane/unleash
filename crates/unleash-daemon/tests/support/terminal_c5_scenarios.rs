@@ -986,7 +986,7 @@ async fn t_f011_005_real_daemon_c5_preserves_the_same_pty_and_never_repeats_inpu
     let (mut fixture, effect, notification, marker) = prepare_c5_authority().await;
     let acquired = start_c5_terminal(&mut fixture).await;
     let before = fixture.host_manifest();
-    let host_before = fixture.host_registration(&before);
+    let host_before = fixture.host_registration(&before).await;
     let request = input_command(&fixture, &acquired);
     let receipt = fixture.client.send_command(&request).await.unwrap();
     assert_eq!(receipt.state, ReceiptState::Accepted);
@@ -1026,12 +1026,8 @@ async fn t_f011_005_real_daemon_c5_preserves_the_same_pty_and_never_repeats_inpu
             before.identity_backend
         )
     );
-    let host_after = fixture.host_registration(&after);
+    let host_after = fixture.host_registration(&after).await;
     assert_eq!(host_after, host_before, "same observed host OS incarnation");
-    assert!(matches!(
-        unleash_platform::verify_process_identity(&host_after).unwrap(),
-        unleash_platform::ProcessVerification::Match
-    ));
     assert!(after.daemon_epoch > before.daemon_epoch);
     assert!(after.highest_fence > before.highest_fence);
     assert_pty_probe_output(&mut fixture, &acquired).await;

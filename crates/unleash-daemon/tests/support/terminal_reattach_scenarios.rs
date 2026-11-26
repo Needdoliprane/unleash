@@ -2,6 +2,8 @@
 use super::*;
 use std::io::Write;
 
+const RECOVERY_PURPOSE: &str = "real-recovery";
+
 #[path = "terminal_input_scenarios.rs"]
 mod input_scenarios;
 
@@ -609,7 +611,7 @@ impl LiveFixture {
             Uuid::from_u128(0xf011_4003),
             0,
             "AcquireTerminal",
-            json!({"mission_id":self.mission,"invocation_id":null,"purpose_key":"real-recovery","reuse_policy":"reuse_compatible","scope_id":self.project.to_string(),"scope_revision":2,"worktree_id":null,"cwd":".","program":std::env::current_exe().unwrap(),"arguments":["--ignored","--exact","reattach_scenarios::terminal_worker_entrypoint","--nocapture"],"environment_profile_id":"terminal-test","pty":{"rows":24,"cols":80},"readiness":{"kind":"process_started","timeout_ms":10000}}),
+            json!({"mission_id":self.mission,"invocation_id":null,"purpose_key":RECOVERY_PURPOSE,"reuse_policy":"reuse_compatible","scope_id":self.project.to_string(),"scope_revision":2,"worktree_id":null,"cwd":".","program":std::env::current_exe().unwrap(),"arguments":["--ignored","--exact","reattach_scenarios::terminal_worker_entrypoint","--nocapture"],"environment_profile_id":"terminal-test","pty":{"rows":24,"cols":80},"readiness":{"kind":"process_started","timeout_ms":10000}}),
         )
     }
     async fn start_terminal(&mut self) -> Value {
@@ -665,33 +667,43 @@ impl LiveFixture {
         .unwrap()
     }
 
-    fn host_registration(
+    async fn host_registration(
         &self,
         manifest: &unleash_process_host::HostManifest,
     ) -> unleash_platform::OsProcessIdentity {
-        let encoded = unleash_platform::read_private_file_to_string(
-            &self.rendezvous.path().join("hosts.json"),
-        )
-        .unwrap()
-        .unwrap();
-        let registrations: Value = serde_json::from_str(&encoded).unwrap();
+        let registration_path = self.rendezvous.path().join("hosts.json");
+        let data_path = self.data.path().to_owned();
         let host_id = manifest.host_id.to_string();
-        let registered = registrations
-            .get("executors")
-            .and_then(Value::as_array)
-            .unwrap()
-            .iter()
-            .find(|item| item.get("executor_id").and_then(Value::as_str) == Some(host_id.as_str()))
-            .unwrap();
-        let registered: unleash_daemon::ExecutorRegistration =
-            serde_json::from_value(registered.clone()).unwrap();
-        assert_eq!(
-            registered.data_root.canonicalize().unwrap(),
-            self.data.path().canonicalize().unwrap()
-        );
-        let identity = registered.os_identity.unwrap();
-        assert_eq!(registered.pid, Some(identity.pid));
-        identity
+        tokio::task::spawn_blocking(move || {
+            let encoded = unleash_platform::read_private_file_to_string(&registration_path)
+                .unwrap()
+                .unwrap();
+            let registrations: Value = serde_json::from_str(&encoded).unwrap();
+            let registered = registrations
+                .get("executors")
+                .and_then(Value::as_array)
+                .unwrap()
+                .iter()
+                .find(|item| {
+                    item.get("executor_id").and_then(Value::as_str) == Some(host_id.as_str())
+                })
+                .unwrap();
+            let registered: unleash_daemon::ExecutorRegistration =
+                serde_json::from_value(registered.clone()).unwrap();
+            assert!(
+                registered.data_root.canonicalize().unwrap() == data_path.canonicalize().unwrap(),
+                "the registered host belongs to the fixture"
+            );
+            let identity = registered.os_identity.unwrap();
+            assert_eq!(registered.pid, Some(identity.pid));
+            assert!(matches!(
+                unleash_platform::verify_process_identity(&identity).unwrap(),
+                unleash_platform::ProcessVerification::Match
+            ));
+            identity
+        })
+        .await
+        .unwrap()
     }
 
     async fn snapshot(&mut self) -> Value {
@@ -904,44 +916,69 @@ async fn t_f011_003_snapshot_hides_incomplete_identity_without_contacting_host()
     }
 }
 
-fn terminal_recovery_resources(
+async fn terminal_recovery_resources(
     fixture: &LiveFixture,
     manifest: &unleash_process_host::HostManifest,
 ) -> Value {
-    let connection = rusqlite::Connection::open_with_flags(
-        fixture.data.path().join("unleash-authority.db"),
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )
-    .unwrap();
-    let recorded: String = connection
-        .query_row(
-            "SELECT json_object(
-                'lease_id', l.lease_id, 'lease_state', l.state,
-                'lease_epoch', l.daemon_epoch, 'lease_fence', l.fence,
-                'control_revision', s.control_revision,
-                'holds', json((
-                    SELECT json_group_array(json_object(
-                        'id', r.reservation_id, 'pool', p.pool_kind, 'state', r.state,
-                        'amount', r.amount, 'owner_type', r.owner_type, 'owner_id', r.owner_id,
-                        'authority_generation', r.authority_generation, 'daemon_epoch', r.daemon_epoch
-                    ) ORDER BY p.pool_kind, r.reservation_id)
-                    FROM capacity_reservations r JOIN capacity_pools p ON p.pool_id=r.pool_id
-                    WHERE (r.owner_type='process' AND r.owner_id=s.process_id)
-                       OR (r.owner_type='terminal' AND r.owner_id=s.terminal_id)
-                ))
-             )
-             FROM terminal_sessions s
-             JOIN resource_leases l ON l.lease_id=s.lease_id AND l.resource_kind='terminal'
-             WHERE s.terminal_id=?1 AND s.process_id=?2 AND l.authority_generation=?3",
-            rusqlite::params![
-                manifest.terminal_id.unwrap().to_string(),
-                manifest.process_id.to_string(),
-                manifest.authority_generation.to_string()
-            ],
-            |row| row.get(0),
+    let database_path = fixture.data.path().join("unleash-authority.db");
+    let identifiers = [
+        manifest.terminal_id.unwrap().to_string(),
+        manifest.process_id.to_string(),
+        manifest.authority_generation.to_string(),
+        fixture.mission.to_string(),
+        fixture.project.to_string(),
+    ];
+    let resources = tokio::task::spawn_blocking(move || {
+        let connection = rusqlite::Connection::open_with_flags(
+            database_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
         )
         .unwrap();
-    let resources: Value = serde_json::from_str(&recorded).unwrap();
+        let (recorded, owner_id): (String, String) = connection
+            .query_row(
+                "SELECT json_object(
+                    'lease_id', l.lease_id, 'lease_state', l.state,
+                    'lease_epoch', l.daemon_epoch, 'lease_fence', l.fence,
+                    'lease_resource_key', l.resource_key, 'lease_owner_type', l.owner_type,
+                    'mission_id', m.mission_id, 'project_id', m.project_id,
+                    'control_revision', s.control_revision,
+                    'holds', json((
+                        SELECT json_group_array(json_object(
+                            'id', r.reservation_id, 'pool', p.pool_kind, 'state', r.state,
+                            'amount', r.amount, 'owner_type', r.owner_type, 'owner_id', r.owner_id,
+                            'authority_generation', r.authority_generation, 'daemon_epoch', r.daemon_epoch
+                        ) ORDER BY p.pool_kind, r.reservation_id)
+                        FROM capacity_reservations r JOIN capacity_pools p ON p.pool_id=r.pool_id
+                        WHERE (r.owner_type='process' AND r.owner_id=s.process_id)
+                           OR (r.owner_type='terminal' AND r.owner_id=s.terminal_id)
+                    ))
+                 ), l.owner_id
+                 FROM terminal_sessions s
+                 JOIN missions m ON m.mission_id=s.mission_id AND m.owner_kind='user'
+                 JOIN resource_leases l ON l.lease_id=s.lease_id AND l.resource_kind='terminal'
+                   AND l.owner_type='principal' AND l.owner_id=m.owner_user_id
+                 WHERE s.terminal_id=?1 AND s.process_id=?2 AND l.authority_generation=?3
+                   AND m.mission_id=?4 AND m.project_id=?5",
+                rusqlite::params_from_iter(identifiers),
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        let mut resources: Value = serde_json::from_str(&recorded).unwrap();
+        resources["lease_owner_digest"] =
+            json!(unleash_domain::Sha256Digest::from_bytes(owner_id.as_bytes()));
+        resources
+    })
+    .await
+    .unwrap();
+    let purpose_digest = unleash_protocol::canonical_sha256(&json!({
+        "mission_id": fixture.mission,
+        "purpose_key": RECOVERY_PURPOSE
+    }))
+    .unwrap();
+    assert_eq!(
+        resources.get("lease_resource_key"),
+        Some(&json!(format!("terminal-purpose:{purpose_digest}")))
+    );
     assert_eq!(resources.get("lease_state"), Some(&json!("held")));
     assert_eq!(
         resources.get("lease_epoch"),
@@ -1016,8 +1053,8 @@ async fn t_f011_003_registered_acquisition_after_real_daemon_crash_reuses_the_sa
         .get("process_run_uuid")
         .expect("observed process run id");
     let before = fixture.host_manifest();
-    let host_before = fixture.host_registration(&before);
-    let resources_before = terminal_recovery_resources(&fixture, &before);
+    let host_before = fixture.host_registration(&before).await;
+    let resources_before = terminal_recovery_resources(&fixture, &before).await;
     let (old_secret, mut old_channel) = open_controller(&before);
     fixture.restart_daemon_only().await;
     let request = command(
@@ -1079,13 +1116,9 @@ async fn t_f011_003_registered_acquisition_after_real_daemon_crash_reuses_the_sa
     );
     assert!(after.daemon_epoch > before.daemon_epoch);
     assert!(after.highest_fence > before.highest_fence);
-    let host_after = fixture.host_registration(&after);
+    let host_after = fixture.host_registration(&after).await;
     assert!(host_after == host_before, "same observed host OS incarnation");
-    assert!(matches!(
-        unleash_platform::verify_process_identity(&host_after).unwrap(),
-        unleash_platform::ProcessVerification::Match
-    ));
-    let resources_after = terminal_recovery_resources(&fixture, &after);
+    let resources_after = terminal_recovery_resources(&fixture, &after).await;
     assert_ne!(
         resources_before.get("lease_id"),
         resources_after.get("lease_id")
