@@ -12,7 +12,7 @@
 #![allow(dead_code)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::RandomState};
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -73,9 +73,9 @@ struct StoredReceipt {
 #[derive(Default)]
 struct Script {
     command_refusal: Option<ScriptedRefusal>,
-    query_results: HashMap<String, Value>,
+    query_results: HashMap<String, Value, RandomState>,
     commit_state: Option<ReceiptState>,
-    receipt_timeline: HashMap<CommandId, Vec<ReceiptState>>,
+    receipt_timeline: HashMap<CommandId, Vec<ReceiptState>, RandomState>,
     duplicate_next_batch: bool,
     resync_as_error: bool,
 }
@@ -99,7 +99,7 @@ struct ServerState {
     effects: u64,
     last_sequence: u64,
     events: Vec<EventEnvelope>,
-    receipts: HashMap<CommandId, StoredReceipt>,
+    receipts: HashMap<CommandId, StoredReceipt, RandomState>,
     commands: Vec<CommandEnvelope>,
     queries: Vec<QueryEnvelope>,
     subscriptions: Vec<SubscribeEventsRequest>,
@@ -361,7 +361,7 @@ struct Shared {
 async fn read_frame(stream: &mut UnixStream) -> std::io::Result<Option<String>> {
     let mut header = [0u8; 4];
     match stream.read_exact(&mut header).await {
-        Ok(()) => {}
+        Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
         Err(error) => return Err(error),
     }
@@ -394,7 +394,8 @@ async fn run_subscription(
     loop {
         // Enregistré avant l'examen de l'état : aucune notification n'est perdue.
         let notified = shared.notify.notified();
-        let sent = match lock(&shared.state).next_batch(&request, &mut sent_after) {
+        let outcome = lock(&shared.state).next_batch(&request, &mut sent_after);
+        let sent = match outcome {
             Outcome::Events(frame) => {
                 let has_events = matches!(
                     &frame,
@@ -460,7 +461,9 @@ async fn handle_connection(mut stream: UnixStream, shared: Arc<Shared>) -> std::
     write_json(&mut stream, &serde_json::to_value(&hello).unwrap()).await?;
     while let Some(raw) = read_frame(&mut stream).await? {
         if let Ok(command) = from_json_str_strict::<CommandEnvelope>(&raw) {
-            match lock(&shared.state).process_command(&command) {
+            // La garde est libérée avant tout `await` : la tâche doit rester `Send`.
+            let reply = lock(&shared.state).process_command(&command);
+            match reply {
                 Reply::Receipt(receipt) => {
                     write_json(&mut stream, &serde_json::to_value(&receipt).unwrap()).await?;
                     shared.notify.notify_waiters();
@@ -511,7 +514,7 @@ impl TestDaemon {
             state: Mutex::new(ServerState::new()),
             notify: Notify::new(),
         });
-        let (stop, stopped) = oneshot::channel();
+        let (stop, mut stopped) = oneshot::channel();
         let thread_shared = Arc::clone(&shared);
         let thread = std::thread::Builder::new()
             .name(String::from("op-test-daemon"))
