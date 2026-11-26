@@ -573,7 +573,7 @@ mod tests {
         ))
         .unwrap();
         let payload: ListWorktreesPayload =
-            from_json_str_strict(query["payload"].to_string()).unwrap();
+            from_json_str_strict(&query["payload"].to_string()).unwrap();
         assert_eq!(
             payload,
             ListWorktreesPayload {
@@ -596,7 +596,7 @@ mod tests {
         .unwrap();
         let expected_result = response.get("result").cloned().unwrap();
         let decoded: ListWorktreesResult =
-            from_json_str_strict(expected_result.to_string()).unwrap();
+            from_json_str_strict(&expected_result.to_string()).unwrap();
         assert_eq!(decoded.items.len(), 1);
         assert_eq!(decoded.items.first().unwrap().dirty, WorktreeDirty::Dirty);
         assert_eq!(decoded.coverage.status, InventoryCoverageStatus::Complete);
