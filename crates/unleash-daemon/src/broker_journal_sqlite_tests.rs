@@ -36,6 +36,244 @@ use unleash_testkit::{
     SecretResolutionSpy, TestIsolationProbe, local_test_dir,
 };
 
+#[allow(dead_code, reason = "Shared workflow fixture also covers other task operations")]
+#[path = "../../unleash-store/tests/support/workflow_task.rs"]
+mod workflow_task;
+
+// REQ-MODEL-005 relies on durable authorization of a model action tied to the
+// admitted workflow attempt before the transport can observe a result.
+#[tokio::test]
+async fn admitted_workflow_attempt_keeps_model_authorization_across_restart() {
+    use std::collections::BTreeMap;
+    use unleash_domain::{ActionState, Sequence};
+    use unleash_store::{
+        AdmissionDecision, AdmissionEligibilityObservation, AdmissionOutcome, AdmissionUnit,
+        AdmissionUrgency, BrokerPhaseStore, ExecutionPoolParams, FenceAssertion, ReadEventsOutcome,
+    };
+
+    let directory = local_test_dir("f012-workflow-model-authorization").unwrap();
+    let clock = Arc::new(ManualClock::default());
+    let ids = Arc::new(DeterministicIdGenerator::new(0xf012));
+    let mut config = StoreConfig::new(directory.path());
+    config.clock = clock.clone();
+    config.id_generator = ids.clone();
+    let action_id = ids.new_action_id();
+    let (store, intent, authority) = tokio::task::spawn_blocking(move || {
+        let store = UnleashStore::open(config).unwrap();
+        let owner = ActorId::new("workflow-model-owner").unwrap();
+        let fixture = workflow_task::Fixture::on_store(store, owner.as_str(), owner.clone(), true);
+        let (command, caller, assignment) = fixture.prepared_assignment();
+        let invocation_id = assignment.invocation_id;
+        let unit = AdmissionUnit::Invocation(invocation_id);
+        fixture
+            .store
+            .assign_task(command, caller, assignment)
+            .unwrap();
+        fixture
+            .store
+            .configure_execution_pool(ExecutionPoolParams::default())
+            .unwrap();
+        let pool = fixture.store.global_execution_pool_id().unwrap();
+
+        let observer = "workflow-model-admission";
+        fixture
+            .store
+            .register_principal(observer, "system", observer)
+            .unwrap();
+        let observation = br#"{"fixture":"workflow-model-admission"}"#;
+        fixture.retain_object(observation, "evidence", observer, "fixture");
+        let snapshot = fixture.store.execution_admission_snapshot(pool).unwrap();
+        let candidate = snapshot
+            .queued
+            .iter()
+            .find(|entry| entry.unit == unit)
+            .unwrap();
+        let project_id = candidate.project_id;
+        fixture
+            .store
+            .record_admission_eligibility(AdmissionEligibilityObservation {
+                evidence_id: uuid::Uuid::from_u128(0x0f01_2005),
+                observer_principal_id: observer.to_owned(),
+                object_hash: Sha256Digest::from_bytes(observation),
+                unit,
+                unit_revision: candidate.revision,
+                source_revision: snapshot.source_revision,
+                authority_generation: snapshot.authority_generation,
+                daemon_epoch: snapshot.daemon_epoch,
+                valid_until: TimestampMs::new(i64::MAX),
+                urgency: AdmissionUrgency::Ordinary,
+            })
+            .unwrap();
+        let ready = fixture.store.execution_admission_snapshot(pool).unwrap();
+        let AdmissionOutcome::Admitted(admission) = fixture
+            .store
+            .commit_execution_admission(pool, ready.token, move |_| {
+                Ok(AdmissionDecision::Admit {
+                    unit,
+                    deficit_deltas: BTreeMap::from([(project_id, 0)]),
+                    consecutive_controls: 0,
+                    budgets: Vec::new(),
+                })
+            })
+            .unwrap()
+        else {
+            panic!("the workflow invocation must be durably admitted");
+        };
+        let lease = admission.lease;
+        let attempt_id = admission.attempt_id.unwrap();
+        fixture
+            .store
+            .validate_lease_fence(&FenceAssertion {
+                lease_id: lease.lease_id,
+                authority_generation: lease.authority_generation,
+                daemon_epoch: lease.daemon_epoch,
+                fence: lease.fence,
+                owner_id: invocation_id.to_string(),
+            })
+            .unwrap();
+        let invocation = fixture
+            .store
+            .get_invocation_snapshot(invocation_id, project_id, None, 0, 2)
+            .unwrap()
+            .value;
+        let [attempt] = invocation.attempts.as_slice() else {
+            panic!("one durable workflow attempt was expected");
+        };
+        assert_eq!(attempt.attempt_id, attempt_id);
+        assert_eq!(attempt.state, "admitted");
+
+        let cursor = admission.event_cursor;
+        let ReadEventsOutcome::Events { events, .. } = fixture
+            .store
+            .read_events(
+                cursor.stream_id,
+                Sequence::new(cursor.sequence.as_u64().saturating_sub(1)),
+                1,
+                None,
+            )
+            .unwrap()
+        else {
+            panic!("the admission event must be readable");
+        };
+        let committed = events.first().unwrap();
+        assert_eq!(committed.sequence, cursor.sequence);
+        assert_eq!(committed.event_type, "InvocationAdmitted");
+
+        let verb = "model.responses.stream";
+        let scope_revision = fixture.plan.scope_revision;
+        let policy_revision = Revision::INITIAL;
+        let authority = compute_effective_authority(
+            project_id,
+            policy_revision,
+            scope_revision,
+            &[AuthorityLayer {
+                layer_name: "workflow model test mandate".into(),
+                allowed_effects: Some(BTreeSet::from([EffectsClass::ModelDispatch])),
+                denied_effects: BTreeSet::new(),
+                allowed_verbs: Some(BTreeSet::from([verb.into()])),
+                denied_verbs: BTreeSet::new(),
+                allowed_roots: Some(Vec::new()),
+                allowed_network_hosts: Some(BTreeSet::from(["localhost".into()])),
+                allowed_secret_refs: Some(BTreeSet::new()),
+                model_policy: ModelPolicy::AllowedBounded,
+                data_locality: DataLocality::ApprovedRemote,
+                isolation_mode: IsolationMode::Standard,
+                require_action_isolation: false,
+                max_scope_kind: ScopeKind::Project,
+                allow_delegation: false,
+                allow_cross_repository: false,
+            }],
+        );
+        let intent = ActionIntent {
+            action_id,
+            subject: ActionSubject::new_invocation(
+                owner,
+                format!("event:{}", committed.event_id),
+                invocation_id,
+                attempt_id,
+                Some(invocation.agent_id),
+                Some(fixture.mission),
+                None,
+            )
+            .unwrap(),
+            project_id,
+            verb: verb.to_owned(),
+            resource_refs: vec![
+                NormalizedResourceRef::ModelTarget {
+                    provider: "openai".into(),
+                    model_id: "fixture-model".into(),
+                    locality: DataLocality::ApprovedRemote,
+                },
+                NormalizedResourceRef::NetworkEndpoint {
+                    host: "localhost".into(),
+                    port: Some(8000),
+                    is_private_or_loopback: true,
+                },
+            ],
+            payload_digest: ActionIntent::compute_payload_digest(&serde_json::json!({
+                "model": "fixture-model", "input": "fixture"
+            }))
+            .unwrap(),
+            reconcile_strategy: ReconcileStrategy::ObserveThenDecide,
+            effects_class: EffectsClass::ModelDispatch,
+            scope_revision,
+            policy_revision,
+            lineage_fence: LineageFence::new(
+                lease.authority_generation,
+                lease.daemon_epoch,
+                lease.fence,
+            ),
+            action_deadline: lease.expires_at_ms,
+            isolation_requirements: IsolationRequirements::from_authority(&authority),
+            secret_refs: Vec::new(),
+            provenance: ActionProvenance::EngineInternal,
+        };
+        (Arc::new(fixture.store), intent, authority)
+    })
+    .await
+    .unwrap();
+
+    let fence = intent.lineage_fence;
+    let broker = ActionBroker::new(
+        clock.clone(),
+        clock.clone(),
+        Arc::new(ManualClockTimer::new(clock.as_ref().clone())),
+        ids,
+        Arc::new(TestIsolationProbe::standard_available()),
+        Arc::new(BrokerExecutionSpy::new()),
+        Arc::new(LocalAuthorityFallbackPolicy::default()),
+        BrokerConfig::for_test(fence),
+        Arc::new(SqliteBrokerJournal::for_store_test(Arc::clone(&store))),
+    );
+    let outcome = broker
+        .authorize_action(intent, &authority)
+        .await
+        .expect("a model action from the admitted attempt must reach durable authorization");
+    assert!(matches!(outcome, AuthorizationOutcome::Authorized(_)));
+    drop(broker);
+
+    tokio::task::spawn_blocking(move || {
+        let before = store.inspect_broker_action(action_id).unwrap().unwrap();
+        assert_eq!(before.state, ActionState::Authorized);
+        assert_eq!(before.fence, fence);
+        assert_eq!(before.dispatch_id, None);
+
+        let reopened = Arc::try_unwrap(store)
+            .unwrap()
+            .restart_same_lineage()
+            .unwrap();
+        reopened
+            .reconcile_recovered_actions_after_restart()
+            .unwrap();
+        let after = reopened.inspect_broker_action(action_id).unwrap().unwrap();
+        assert_eq!(after.intent_digest, before.intent_digest);
+        assert_eq!(after.fence, fence);
+        assert_eq!(after.dispatch_id, None);
+    })
+    .await
+    .unwrap();
+}
+
 #[derive(Default)]
 struct PauseAfterIntent {
     armed: AtomicBool,
