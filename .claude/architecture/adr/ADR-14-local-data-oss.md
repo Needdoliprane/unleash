@@ -33,6 +33,7 @@ Cet amendement tranche Q-06, Q-11 et Q-16 ([révision R7](../../brief/revision-2
 ### Licence et marque (Q-06)
 
 L'[ADR-20](ADR-20-contribution-signoff.md) remplace la règle DCO du point 4.
+L’[ADR-21](ADR-21-frozen-migration-spdx.md) fixe le placement SPDX de sept scripts de migration historiques.
 
 4. Licence Apache-2.0 pour les contenus d’OVPT Unleash (code, présentation, schémas, exemples et dossier). Les contenus tiers inclus dans les sources conservent leurs licences. L’archive source fournit les textes de licence tiers référencés par `NOTICE`. Fournir les fichiers racine `LICENSE`, `NOTICE`, `CONTRIBUTING.md` et `SECURITY.md`. `CONTRIBUTING.md` documente les modalités de contribution et la politique de marque. Générer les notices tierces (`THIRD-PARTY-LICENSES`) par artefact publié depuis le SBOM. Apposer un en-tête SPDX dans chaque fichier source d’OVPT Unleash. Déclarer `license = "Apache-2.0"` et `publish = false` pour les crates en V1.
 5. Les dépendances distribuées respectent l’allow-list de `deny.toml` ; GPL, AGPL, LGPL liée statiquement, SSPL, BUSL et licences non commerciales sont refusées, toute autre licence exige une dérogation écrite. `cargo deny` bloque la CI ; chaque artefact publié fournit son SBOM CycloneDX et ses notices générées.
