@@ -6,9 +6,11 @@ import gzip
 import hashlib
 import io
 import json
+import os
 import posixpath
 import subprocess
 import tarfile
+from contextlib import suppress
 from pathlib import Path, PurePosixPath
 
 FORBIDDEN_DIRS = {"target", "node_modules", "dist", ".git"}
@@ -102,17 +104,24 @@ def write_outputs(directory, archive_name, archive, receipt):
     directory.mkdir(mode=0o700)
     archive_path = directory / archive_name
     pending_receipt = directory / ".receipt.pending"
+    receipt_path = directory / "source-package-receipt.json"
+    created_paths = []
     try:
         with archive_path.open("xb") as output:
+            created_paths.append(archive_path)
             output.write(archive)
         with pending_receipt.open("x", encoding="utf-8") as output:
+            created_paths.append(pending_receipt)
             output.write(receipt + "\n")
-        pending_receipt.rename(directory / "source-package-receipt.json")
+        os.link(pending_receipt, receipt_path)
     except OSError:
-        pending_receipt.unlink(missing_ok=True)
-        archive_path.unlink(missing_ok=True)
-        directory.rmdir()
+        for path in reversed(created_paths):
+            with suppress(OSError):
+                path.unlink()
+        with suppress(OSError):
+            directory.rmdir()
         raise
+    pending_receipt.unlink(missing_ok=True)
 
 
 def main():
