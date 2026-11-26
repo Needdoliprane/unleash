@@ -32,7 +32,7 @@ La touche `q` ferme l’interface terminal. Pour arrêter le daemon, utiliser `c
 
 ## Ouvrir l’interface graphique sur macOS
 
-Sur un Mac Apple Silicon, extraire l’archive source dans un répertoire local. La construction utilise la toolchain Rust du dépôt, Node.js 22, la version de pnpm déclarée dans [package.json](apps/gui-renderer/package.json) et les outils de ligne de commande Xcode. [Prérequis Tauri sur macOS](https://v2.tauri.app/start/prerequisites/#macos)
+Sur un Mac Apple Silicon, extraire l’archive source dans un répertoire local. La construction utilise la toolchain Rust du dépôt, une version de Node.js 22 à partir de 22.13, la version de pnpm déclarée dans [package.json](apps/gui-renderer/package.json) et les outils de ligne de commande Xcode. [Prérequis Tauri sur macOS](https://v2.tauri.app/start/prerequisites/#macos)
 
 Depuis la racine des sources, construire le renderer que Tauri embarque.
 
