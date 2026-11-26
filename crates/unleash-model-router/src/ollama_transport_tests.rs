@@ -21,9 +21,8 @@ use crate::connect_transport::OwnedLoopbackPeer;
 use crate::inventory_transport_tests::{Harness, authority_for, inventory_profile};
 use crate::ollama::OllamaOutcome;
 use crate::ollama_transport::{
-    FrozenOllamaChatRequest, OLLAMA_CHAT_VERB, OllamaChatError,
-    OllamaChatExecution, OllamaChatLimits, OllamaChatObservation, OllamaChatObservationPort,
-    execute_fixture,
+    FrozenOllamaChatRequest, OLLAMA_CHAT_VERB, OllamaChatError, OllamaChatExecution, OllamaChatLimits,
+    OllamaChatObservation, OllamaChatObservationPort, execute_fixture,
 };
 use crate::transport::BrokerDispatch;
 
@@ -59,12 +58,25 @@ const GUARD: Duration = Duration::from_secs(5);
 /// est en cours, puis octets complets envoyés au transport.
 struct Reply {
     elapsed_ms: u64,
+    tokio_delay: Duration,
     wire: Vec<u8>,
 }
 
 impl Reply {
     fn after(elapsed_ms: u64, wire: Vec<u8>) -> Self {
-        Self { elapsed_ms, wire }
+        Self {
+            elapsed_ms,
+            tokio_delay: Duration::ZERO,
+            wire,
+        }
+    }
+
+    fn after_simulated_wait(elapsed_ms: u64, wire: Vec<u8>) -> Self {
+        Self {
+            elapsed_ms,
+            tokio_delay: Duration::from_millis(elapsed_ms),
+            wire,
+        }
     }
 }
 
@@ -119,6 +131,9 @@ async fn serve(
     clock: Arc<ManualClock>,
 ) -> io::Result<Vec<u8>> {
     let request = read_request(&mut stream).await?;
+    if !reply.tokio_delay.is_zero() {
+        tokio::time::sleep(reply.tokio_delay).await;
+    }
     clock.advance_ms(reply.elapsed_ms);
     let _written = stream.write_all(&reply.wire).await;
     let _closed = stream.shutdown().await;
@@ -183,6 +198,16 @@ async fn exchange(
     reply: Reply,
     observed: Arc<Observed>,
 ) -> Result<Exchange, TestError> {
+    exchange_with_connection_delay(freshness, limits, reply, observed, 0).await
+}
+
+async fn exchange_with_connection_delay(
+    freshness: Freshness,
+    limits: OllamaChatLimits,
+    reply: Reply,
+    observed: Arc<Observed>,
+    connection_ms: u64,
+) -> Result<Exchange, TestError> {
     let harness = Harness::with_authority(authority_for(
         EffectsClass::ModelDispatch,
         OLLAMA_CHAT_VERB,
@@ -224,22 +249,25 @@ async fn exchange(
         .await?;
     let (client, server) = tokio::io::duplex(1 << 20);
     let fixture = tokio::spawn(serve(server, reply, harness.clock.clone()));
-    let execution = execute_fixture(
-        request,
-        BrokerDispatch {
-            broker: &harness.broker,
-            action,
-            decision: &decision.decision_ref,
-            fence: harness.fence,
-            authority: &harness.authority,
-            clock: harness.clock.clone(),
-            secrets: &harness.secrets,
-        },
-        observed.as_ref(),
-        client,
-        Arc::new(ManualClockTimer::new(harness.clock.as_ref().clone())),
-    )
-    .await?;
+    let dispatch = BrokerDispatch {
+        broker: &harness.broker,
+        action,
+        decision: &decision.decision_ref,
+        fence: harness.fence,
+        authority: &harness.authority,
+        clock: harness.clock.clone(),
+        secrets: &harness.secrets,
+    };
+    let timer = Arc::new(ManualClockTimer::new(harness.clock.as_ref().clone()));
+    let clock = harness.clock.clone();
+    let channel = Box::pin(async move {
+        if connection_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(connection_ms)).await;
+            clock.advance_ms(connection_ms);
+        }
+        Ok(client)
+    });
+    let execution = execute_fixture(request, dispatch, observed.as_ref(), channel, timer).await?;
     let request = fixture.await??;
     let state = harness
         .broker
@@ -272,6 +300,35 @@ async fn t_f012_016_ollama_chat_generation_outlasting_the_connect_deadline_compl
         .execution
         .result
         .ok_or("observed result unavailable")?;
+    assert!(matches!(
+        result.outcome,
+        OllamaOutcome::Completed { text, .. } if text == "Answer!"
+    ));
+    assert_eq!(run.observed.len()?, 1);
+    let request = std::str::from_utf8(&run.request)?;
+    assert!(request.starts_with("POST /api/chat HTTP/1.1\r\n"));
+    assert!(request.contains("\"content\":\"Fixture prompt\""));
+    Ok(())
+}
+
+// T-F012-016 / AC-F012-016 / REQ-MODEL-016
+#[tokio::test(start_paused = true)]
+async fn t_f012_016_ollama_chat_slow_channel_preserves_generation_budget() -> TestResult {
+    // 600 ms de connexion puis 1 600 ms de génération : la durée totale dépasse
+    // 2 000 ms, mais chaque phase tient dans sa propre fenêtre et l'autorité reste valide.
+    let run = exchange_with_connection_delay(
+        Freshness(CONNECT_MS),
+        LIMITS,
+        Reply::after_simulated_wait(1_600, ok(&format!("{PROGRESS}{END}"))),
+        Observed::new(true),
+        600,
+    )
+    .await?;
+    assert_eq!(run.state, ActionState::ObservedSuccess);
+    let result = run
+        .execution
+        .result
+        .ok_or("observed result unavailable after slow connection")?;
     assert!(matches!(
         result.outcome,
         OllamaOutcome::Completed { text, .. } if text == "Answer!"

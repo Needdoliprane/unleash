@@ -68,6 +68,10 @@ pub enum OllamaChatError {
     Unavailable,
 }
 
+/// Canal mémoire dont l'établissement peut être piloté par le temps simulé.
+#[cfg(test)]
+pub(crate) type FixtureChannelFuture = BoxFuture<'static, Result<DuplexStream, OllamaChatError>>;
+
 /// Immutable native chat request bound to an expected loopback process.
 pub struct FrozenOllamaChatRequest {
     target: FrozenConnectRequest,
@@ -367,7 +371,7 @@ struct Executor<'a> {
     stage: Mutex<Option<OllamaChatResult>>,
     /// Double de test substitué au socket loopback vérifié.
     #[cfg(test)]
-    fixture: Mutex<Option<DuplexStream>>,
+    fixture: Mutex<Option<FixtureChannelFuture>>,
 }
 
 impl Executor<'_> {
@@ -444,17 +448,25 @@ impl Executor<'_> {
         deadline: Instant,
         live: &(dyn Fn() -> bool + Sync),
     ) -> Result<Channel, OllamaChatError> {
-        #[cfg(test)]
-        if let Some(stream) = self
-            .fixture
-            .lock()
-            .map_err(|_| OllamaChatError::Unavailable)?
-            .take()
-        {
-            return Ok(Channel::Duplex(stream));
-        }
         let connect_deadline =
             deadline.min(Instant::now() + Duration::from_millis(self.request.connect_ms));
+        #[cfg(test)]
+        {
+            let fixture = self
+                .fixture
+                .lock()
+                .map_err(|_| OllamaChatError::Unavailable)?
+                .take();
+            if let Some(channel) = fixture {
+                let stream = tokio::time::timeout_at(connect_deadline, channel)
+                    .await
+                    .map_err(|_| OllamaChatError::Unavailable)??;
+                if !live() || Instant::now() >= connect_deadline {
+                    return Err(OllamaChatError::Unavailable);
+                }
+                return Ok(Channel::Duplex(stream));
+            }
+        }
         let target = &self.request.target;
         let socket = tokio::time::timeout_at(connect_deadline, async {
             let peer = resolve_loopback_peer(target, &SystemResolver).await?;
@@ -628,7 +640,7 @@ pub(crate) async fn execute_fixture(
     request: FrozenOllamaChatRequest,
     dispatch: BrokerDispatch<'_>,
     port: &dyn OllamaChatObservationPort,
-    channel: DuplexStream,
+    channel: FixtureChannelFuture,
     timer: Arc<dyn SleepPort>,
 ) -> Result<OllamaChatExecution, OllamaChatError> {
     execute_inner(request, dispatch, port, Some(channel), timer).await
@@ -638,7 +650,7 @@ async fn execute_inner(
     request: FrozenOllamaChatRequest,
     dispatch: BrokerDispatch<'_>,
     port: &dyn OllamaChatObservationPort,
-    #[cfg(test)] channel: Option<DuplexStream>,
+    #[cfg(test)] channel: Option<FixtureChannelFuture>,
     timer: Arc<dyn SleepPort>,
 ) -> Result<OllamaChatExecution, OllamaChatError> {
     if request
