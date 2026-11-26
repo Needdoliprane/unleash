@@ -172,16 +172,24 @@ cmd_create() {
     printf '%s\n' "Conteneur $name créé (réseau aucun, $cpus CPU, $memory)."
 }
 
-archive_into() {
-    # $1 conteneur, $2 répertoire cible, $3 commit : extrait les chemins suivis en actualisant les dates.
-    # shellcheck disable=SC2016
-    git -C "$repo" archive --format=tar "$3" \
+prepare_archive() {
+    # Contrôler le statut de git archive avant de modifier la source dans le banc.
+    source_archive=$(mktemp "$lock_dir/source-archive.XXXXXXXX")
+    trap 'rm -f -- "$source_archive"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    git -C "$repo" archive --format=tar "$1" \
         Cargo.toml Cargo.lock rust-toolchain.toml rustfmt.toml clippy.toml deny.toml \
-        crates apps .claude ':(exclude).claude/state' \
-        | dock 1800s exec -i "$1" /bin/sh -eu -c '
-            tar -m -x -C "$1"
-            printf "%s\n" "$2" > "$1/.unleash-source-sha"
-        ' sh "$2" "$3"
+        crates apps .claude ':(exclude).claude/state' > "$source_archive"
+}
+
+archive_into() {
+    # $1 conteneur, $2 répertoire cible, $3 commit.
+    # shellcheck disable=SC2016
+    dock 1800s exec -i "$1" /bin/sh -eu -c '
+        tar -m -x -C "$1"
+        printf "%s\n" "$2" > "$1/.unleash-source-sha"
+    ' sh "$2" "$3" < "$source_archive"
 }
 
 cmd_source() {
@@ -194,6 +202,7 @@ cmd_source() {
     # Chemins suivis seulement : ni node_modules, ni dist, ni état, ni preuves.
     # shellcheck disable=SC2016
     dock 240s exec "$bench" /bin/sh -eu -c '[ ! -e "$1" ] || { printf "%s\n" "Source déjà présente : $1" >&2; exit 3; }' sh "$dir"
+    prepare_archive "$commit"
     # shellcheck disable=SC2016
     dock 240s exec "$bench" /bin/sh -eu -c 'mkdir -p "$1"' sh "$dir"
     archive_into "$bench" "$dir" "$commit"
@@ -208,6 +217,7 @@ cmd_resync() {
     require_idle "$bench"
     commit=$(git -C "$repo" rev-parse --verify "$rev^{commit}")
     dir=/work/src-$label
+    prepare_archive "$commit"
     # shellcheck disable=SC2016
     dock 1800s exec "$bench" /bin/sh -eu -c '
         src=$1 keep=$1.keep
