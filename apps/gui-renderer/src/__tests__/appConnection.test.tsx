@@ -23,6 +23,7 @@ it("attend une réponse du daemon avant d'afficher la connexion IPC", async () =
     const connected = "IPC unleash.ipc.v2 · connected";
     expect(header.queryByText(connected)).not.toBeInTheDocument();
     await waitFor(() => expect(transport.queries("GetDaemonStatus")).toHaveLength(1));
+    expect(header.queryByText(connected)).not.toBeInTheDocument();
 
     await act(async () => {
         await transport.release("GetDaemonStatus");
