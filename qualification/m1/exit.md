@@ -24,7 +24,7 @@ macOS 27.2.1 arm64, Rust 1.94.1, SQLite embarquée 3.54.1. Bases, processus et s
 | `cargo deny check` | Vert après version `0.1.0`. 44 avertissements sur doublons et licences non rencontrées. |
 | `uv run --offline --with jsonschema python tools/design-package/validate.py .` | 0 erreurs, 0 avertissements |
 
-Les deux trajets binaires sur `fe47bc7` sont réutilisés sur le merge après comparaison des sources de production et du verrou Cargo. Le merge ajoute uniquement une correction de synchronisation dans les tests process-host par rapport à ces sources. Les reçus sont conservés dans [qualification/evidence](../evidence) et les commandes détaillées dans le [journal du jalon](../../.claude/state/goals/g0002-m1/journal.md).
+Les deux trajets binaires sur `fe47bc7` sont réutilisés sur le merge après comparaison des sources de production et du verrou Cargo. Le merge ajoute uniquement une correction de synchronisation dans les tests process-host par rapport à ces sources. Les reçus sont conservés dans [qualification/evidence](../evidence). Le journal de `g0002-m1` conserve les commandes détaillées.
 
 ## Revues et limites
 

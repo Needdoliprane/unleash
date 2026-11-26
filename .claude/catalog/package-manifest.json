@@ -14,7 +14,7 @@
     "cache/"
   ],
   "hash_algorithm": "sha256",
-  "source_tree_digest": "0216bd66fc6361d4bd0bf7e134ef17942bac638fd745907768af58f0b189dd90",
+  "source_tree_digest": "6b738a07f4390d18b3779f2da485dfa7b14f80cec73371e8c6ee86c95669f26a",
   "files": [
     {
       "path": "INDEX.md",
@@ -888,8 +888,8 @@
     },
     {
       "path": "dev/retours-experience.md",
-      "sha256": "2ac719956d4b3aded3f4e29e815fcb076d413dd2098632fc3fa1430137d107f1",
-      "bytes": 7205,
+      "sha256": "305ea2351c5463226fe6c72d04937e0344ead9ebf3a4ce6808c598aa552162b5",
+      "bytes": 6865,
       "media_type": "text/markdown"
     },
     {
@@ -1956,8 +1956,8 @@
     },
     {
       "path": "research/local-model-sources.md",
-      "sha256": "37df30a95a319181d9b43282e43e600650e1601a44e8c7332380d521cc8b67de",
-      "bytes": 12494,
+      "sha256": "ae01c6c588008cb1c435c6de43c93f96e5ab1f447f2d0ca26ff4c65156aef697",
+      "bytes": 12455,
       "media_type": "text/markdown"
     },
     {
@@ -2016,8 +2016,8 @@
     },
     {
       "path": "rules/testing.md",
-      "sha256": "dcb35b1f82adf0cb92edc571d4ef6db1cb85585a8b377d4363551fecbb6a7adb",
-      "bytes": 5154,
+      "sha256": "21877cf73d0c536623609f5d79aaf521cc1bd8cd20e9b04aa79d52063bee89d6",
+      "bytes": 5177,
       "media_type": "text/markdown"
     },
     {

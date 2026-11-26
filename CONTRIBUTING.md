@@ -17,6 +17,8 @@ Merci de votre intérêt. Le dépôt contient le dossier de conception de réfé
 
 ## Assembler un paquet source candidat
 
+L’export Git de cette révision inclut le dossier R7 et les preuves versionnées de qualification. Le suivi de travail sous `.claude/state/` se consulte dans le dépôt.
+
 Utiliser le SHA complet du commit et un répertoire de métadonnées préparé pour ce SHA. Ce répertoire contient `sbom.source-candidate.cdx.json`, `THIRD-PARTY-LICENSES.candidate` et `source-lock-graph.json`. Choisir un chemin de sortie neuf dont le répertoire parent existe.
 
 Le générateur de métadonnées renseigne ce SHA dans `metadata.component.version` du SBOM CycloneDX, dans le champ `commit` du graphe et en première ligne des notices sous la forme `OVPT Unleash source candidate <SHA>`. La table `lock_sha256` du graphe contient le chemin relatif et l’empreinte de chaque `Cargo.lock` et `pnpm-lock.yaml` archivé. Utiliser les métadonnées préparées pour l’artefact selon [EXT-OSS](.claude/plans/readiness-checklist.md#gates-de-dépendances-et-plateformes-obligatoires-de-v1).
