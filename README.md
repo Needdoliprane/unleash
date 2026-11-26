@@ -30,6 +30,23 @@ cargo run --locked -p unleash-cli -- tui --linear
 
 La touche `q` ferme l’interface terminal. Pour arrêter le daemon, utiliser `cargo run --locked -p unleash-cli -- daemon stop`.
 
+## Ouvrir l’interface graphique sur macOS
+
+Sur un Mac Apple Silicon, extraire l’archive source dans un répertoire local. La construction utilise la toolchain Rust du dépôt, Node.js 22, la version de pnpm déclarée dans [package.json](apps/gui-renderer/package.json) et les outils de ligne de commande Xcode. [Prérequis Tauri sur macOS](https://v2.tauri.app/start/prerequisites/#macos)
+
+Depuis la racine des sources, construire le renderer que Tauri embarque.
+
+```sh
+pnpm --dir apps/gui-renderer install --frozen-lockfile
+pnpm --dir apps/gui-renderer run build
+```
+
+Démarrer le daemon [en mode foreground](#essayer-le-daemon-et-la-cli). Après le message `ready`, lancer l’interface depuis la même racine, dans un second terminal ouvert avec le même compte macOS.
+
+```sh
+cargo run --locked -p unleash-gui
+```
+
 ## Acquérir un terminal de projet
 
 Construire l’hôte de processus avec `cargo build --locked -p unleash-process-host`, dans le même répertoire de build que le daemon. Garder le daemon en cours d’exécution et reprendre les identifiants du projet et de sa mission active. Le champ `aggregate_id` du reçu d’affectation donne `MISSION_ID`.
