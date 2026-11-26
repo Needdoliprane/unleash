@@ -97,12 +97,23 @@ fn retain_draft(
     command: u128,
     text: &str,
 ) -> Result<CommitOutcome, StoreError> {
+    store.commit_command(draft_request(store, draft, project, expected, command, text))
+}
+
+fn draft_request(
+    store: &UnleashStore,
+    draft: DraftId,
+    project: ProjectId,
+    expected: Revision,
+    command: u128,
+    text: &str,
+) -> CommitCommandRequest {
     let aggregate = draft.as_uuid();
     let payload: Map<String, Value> = serde_json::from_value(json!({
         "source": {"kind": "text", "text": text}
     }))
     .unwrap();
-    store.commit_command(CommitCommandRequest {
+    CommitCommandRequest {
         actor_id: ActorId::new(OWNER).unwrap(),
         envelope: commit_envelope(
             store,
@@ -127,7 +138,7 @@ fn retain_draft(
         events: Vec::new(),
         capacity_reservations: Vec::new(),
         budget_reservations: Vec::new(),
-    })
+    }
 }
 
 /// Ouvre un Store qui détient deux projets.
@@ -146,6 +157,88 @@ fn retained() -> WorkflowDraftProjection {
         text: TEXT.to_owned(),
         text_hash: Sha256Digest::from_bytes(TEXT.as_bytes()),
     }
+}
+
+fn assert_mismatched_mutation_is_rejected(name: &str, mutation: CommandMutation) {
+    let dir = local_test_dir(name).unwrap();
+    let store = seeded(dir.path());
+    let request = draft_request(&store, DRAFT, PROJECT, Revision::INITIAL, 0x6650, TEXT);
+    let mut inconsistent = request.clone();
+    inconsistent.mutation = mutation;
+
+    let error = store.commit_command(inconsistent).unwrap_err();
+    assert_eq!(error.error_code(), ErrorCode::InvalidArgument);
+
+    for project in [PROJECT, OTHER_PROJECT] {
+        for draft in [DRAFT, OTHER_DRAFT] {
+            let error = store
+                .get_workflow_draft_snapshot(draft, project, None)
+                .unwrap_err();
+            assert_eq!(error.error_code(), ErrorCode::NotFoundOrHidden);
+        }
+    }
+    let missing_receipt = store
+        .inspect_command_receipt(&request.actor_id, request.envelope.command_id)
+        .unwrap_err();
+    assert_eq!(missing_receipt.error_code(), ErrorCode::NotFoundOrHidden);
+
+    // Le refus n'a pas consommé la clé : la commande exacte reste engageable.
+    let outcome = store.commit_command(request.clone()).unwrap();
+    assert!(matches!(outcome, CommitOutcome::Committed(_)));
+    let receipt = outcome.receipt().clone();
+    assert_eq!(receipt.aggregate_id, DRAFT.as_uuid());
+    assert_eq!(receipt.new_revision, Revision::new(1));
+    assert_eq!(
+        store
+            .get_workflow_draft_snapshot(DRAFT, PROJECT, None)
+            .unwrap()
+            .value,
+        retained()
+    );
+    assert_eq!(
+        store.commit_command(request).unwrap(),
+        CommitOutcome::IdempotentReplay(receipt)
+    );
+    store.shutdown().unwrap();
+}
+
+// T-F006-010 / AC-F006-010 / REQ-COMP-010
+#[test]
+fn t_f006_010_rejects_mutation_with_a_different_project() {
+    assert_mismatched_mutation_is_rejected(
+        "f006-draft-mismatched-project",
+        CommandMutation::CreateWorkflowDraft {
+            draft_id: DRAFT,
+            project_id: OTHER_PROJECT,
+            text_utf8: TEXT.as_bytes().to_vec(),
+        },
+    );
+}
+
+// T-F006-010 / AC-F006-010 / REQ-COMP-010
+#[test]
+fn t_f006_010_rejects_mutation_with_a_different_draft_id() {
+    assert_mismatched_mutation_is_rejected(
+        "f006-draft-mismatched-id",
+        CommandMutation::CreateWorkflowDraft {
+            draft_id: OTHER_DRAFT,
+            project_id: PROJECT,
+            text_utf8: TEXT.as_bytes().to_vec(),
+        },
+    );
+}
+
+// T-F006-010 / AC-F006-010 / REQ-COMP-010
+#[test]
+fn t_f006_010_rejects_mutation_with_different_text_bytes() {
+    assert_mismatched_mutation_is_rejected(
+        "f006-draft-mismatched-text",
+        CommandMutation::CreateWorkflowDraft {
+            draft_id: DRAFT,
+            project_id: PROJECT,
+            text_utf8: OTHER_TEXT.as_bytes().to_vec(),
+        },
+    );
 }
 
 // T-F006-010 / AC-F006-010 / REQ-COMP-010
