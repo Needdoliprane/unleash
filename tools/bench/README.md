@@ -11,6 +11,7 @@ Le dépôt est sur un partage SMB et sa toolchain Rust est épinglée ; Tauri 2 
 | `bench.sh` | Crée et sonde un conteneur, transfère une révision Git ou un paquet source, puis lance un contrôle borné avec son journal. |
 | `bench-qualify.sh` | Contrôle le prévol et lance une commande courte sur une source préparée. Vérifie le commit et le marqueur terminal. |
 | `gates.sh` | Enchaîne les contrôles de la [CI](../../.github/workflows/ci.yml) sur une source déjà transférée. |
+| `renderer-module-inventory.mjs` | Construit le renderer avec sa configuration Vite et associe ses modules Rollup aux empreintes des chunks JavaScript écrits. |
 | `WRITER-KIT.md` | Règles et commandes d’un agent qui écrit dans un worktree. |
 
 Les scripts se lancent par `sh tools/bench/<script>` : le dépôt ne pose pas de bit exécutable (`core.fileMode false` sur SMB).
@@ -81,6 +82,16 @@ Le transfert inscrit le commit dans la source. Les journaux de contrôle commenc
 Pour vérifier le paquet de distribution, prendre sa révision et son empreinte dans le reçu d’assemblage. Donner une archive à racine unique et une étiquette de source neuve à `source-package`. Le banc inclut le SHA-256 du paquet dans les journaux du renderer et de Cargo.
 
 Après chaque transfert, installer puis construire le renderer de l’étiquette. Le crate de la GUI exige `apps/gui-renderer/dist`. Après un `resync`, l’installation est immédiate puisque `node_modules` est conservé.
+
+Pour qualifier l’attribution des modules du paquet source, utiliser cette commande à la place de `run build` après l’installation. Choisir le commit de l’outil dans le worktree du banc et renseigner `UNLEASH_BENCH_SOURCE_LABEL` avec l’étiquette du paquet transféré.
+
+```sh
+inventory=$(git show HEAD:tools/bench/renderer-module-inventory.mjs) || exit 1
+sh tools/bench/bench.sh renderer "$container" "${label}-renderer" "$log" 1800 \
+    exec node --input-type=module --eval "$inventory"
+```
+
+Le journal de code 0 doit contenir une ligne `__UNLEASH_RENDERER_MODULES__` et le marqueur terminal du banc. Le relevé JSON indique le SHA-256 des octets écrits de chaque chunk et le `renderedLength` fourni par Rollup pour chaque module. Cette longueur décrit le rendu du module avant les transformations finales du chunk. Une valeur nulle distingue une entrée sans code rendu d’un module absent du relevé.
 
 Avant une campagne de tests qui touche aux scénarios terminal réels, construire le binaire de l’hôte des processus :
 
