@@ -1341,7 +1341,7 @@ async fn assign_task_materializes_a_bundle_from_the_pinned_role_policy() {
 }
 
 /// Termine une route : client fermé, démon arrêté.
-async fn finish(mut route: Route) {
+async fn finish(route: Route) {
     drop(route.client);
     route
         .daemon
@@ -1395,7 +1395,7 @@ async fn agents_and_task_state(route: &Route, task: Uuid) -> (i64, String, i64) 
     .unwrap()
 }
 
-async fn read_policy_settings(route: &Route, id: u128) -> Value {
+async fn read_policy_settings(route: &mut Route, id: u128) -> Value {
     let project = route.assign.project_id.unwrap();
     route
         .client
@@ -1532,7 +1532,7 @@ fn copy_row(
         let mut rows = select.query([from])?;
         let row = rows.next()?.expect("the copied ledger row exists");
         (0..columns.len())
-            .map(|index| Ok(row.get_ref(index)?.into()))
+            .map(|index| row.get(index))
             .collect::<Result<Vec<_>, rusqlite::Error>>()?
     };
     for (column, replacement) in replacements.iter().chain(std::iter::once(&(key, to))) {
@@ -1712,7 +1712,7 @@ async fn revoked_role_policy_version_refuses_assignment_before_bundle_and_invoca
     let revocation = revoke_pinned_policy(&mut route, 0x5a82, 2, POLICY).await;
 
     // Reçu et contenu historique conservés : la publication garde son auteur et son reçu.
-    let settings = read_policy_settings(&route, 0x5a83).await;
+    let settings = read_policy_settings(&mut route, 0x5a83).await;
     let [retained] = settings["model_policy_versions"]
         .as_array()
         .unwrap()
@@ -1754,7 +1754,7 @@ async fn revoked_role_policy_version_never_dispatches_its_queued_invocation() {
     let (invocation, before) = assigned_invocation(&mut route, 0x5aa2).await;
     assert_eq!(before["state"], json!("queued"));
     let id: InvocationId = invocation.parse().unwrap();
-    let candidate = |store: &UnleashStore| admission_candidate(store, id);
+    let candidate = move |store: &UnleashStore| admission_candidate(store, id);
     let store = Arc::clone(&route.daemon.test_runtime_state().store);
     assert!(
         tokio::task::spawn_blocking(move || candidate(&store))
