@@ -14,7 +14,7 @@
     "cache/"
   ],
   "hash_algorithm": "sha256",
-  "source_tree_digest": "335e81e45b3f46781597bb20269b3e690c253a5f8ca82fb157932040b7faa615",
+  "source_tree_digest": "0216bd66fc6361d4bd0bf7e134ef17942bac638fd745907768af58f0b189dd90",
   "files": [
     {
       "path": "INDEX.md",
@@ -252,8 +252,8 @@
     },
     {
       "path": "architecture/adr/ADR-14-local-data-oss.md",
-      "sha256": "3d67334a8dbe0f2cafb4d8838536f47df603cb63fa1ac466308ada088138180c",
-      "bytes": 8740,
+      "sha256": "06da96fcae01ff7a0bdfb1730763f9ebc0f464be14e4dbfa1de224036a5638e6",
+      "bytes": 9514,
       "media_type": "text/markdown"
     },
     {
@@ -696,14 +696,14 @@
     },
     {
       "path": "brief/open-questions.md",
-      "sha256": "84f19cc135e3ceed578e9116dc4a9a19eb3dfcb0a7f874c3886ca9bf7bd76250",
-      "bytes": 10073,
+      "sha256": "12838be3c5d4f357fce47fe184c4787e454580910690f2266dd5cd08f5d290f5",
+      "bytes": 10267,
       "media_type": "text/markdown"
     },
     {
       "path": "brief/product-scope-v1.md",
-      "sha256": "99d784f29408780519704210d0895277bf94f4c3ac218486b6d2b3b3667009f0",
-      "bytes": 6680,
+      "sha256": "d13fe926156809d2a363b7f5c178d51ce6c0791b2f2f72bff8b52a4252ef589c",
+      "bytes": 6732,
       "media_type": "text/markdown"
     },
     {
@@ -726,8 +726,8 @@
     },
     {
       "path": "brief/revision-2026-11-16-r7.md",
-      "sha256": "b700bc60b7c65658518325623c1a1701dc5293362c2fd46d6cec8c0cbeab47e7",
-      "bytes": 11668,
+      "sha256": "65b526743f7e5929477d34b0b8f416bd78f5ebf7383b5a90eb5ccfee38e80996",
+      "bytes": 11945,
       "media_type": "text/markdown"
     },
     {
@@ -744,8 +744,8 @@
     },
     {
       "path": "catalog/design-catalog.json",
-      "sha256": "2feee915cde59f0bea0ddae629abd71fe6eb71611a15adce1fc1ece2f3696c24",
-      "bytes": 260423,
+      "sha256": "e0b90abf0606a8cc45374854ebe76f81bef1cfa79bc1272ed30dac7b1d8ccfc8",
+      "bytes": 260617,
       "media_type": "application/json"
     },
     {
@@ -1920,8 +1920,8 @@
     },
     {
       "path": "plans/readiness-checklist.md",
-      "sha256": "59ab8445ca69a52747ba616cde5bdca329356e2d9c4877c254fad1e66f9a7ee4",
-      "bytes": 11190,
+      "sha256": "c0592791dc7e6fd1d07827db0dd5e4e97810291549dcc6309b9a646c22787c62",
+      "bytes": 11597,
       "media_type": "text/markdown"
     },
     {
@@ -1932,8 +1932,8 @@
     },
     {
       "path": "plans/v1-implementation-plan.md",
-      "sha256": "b4128909b20303ec9d40d97f7efcb1cd359002891c5d8d208478951d91dd53e3",
-      "bytes": 15532,
+      "sha256": "6858eb6afc2fb99d874fcd854f219b01c31a8c95bebe64c32b91cd42a220794e",
+      "bytes": 15646,
       "media_type": "text/markdown"
     },
     {

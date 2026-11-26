@@ -41,17 +41,22 @@ L’[ADR-21](ADR-21-frozen-migration-spdx.md) fixe le placement SPDX de sept scr
 
 ### Plateformes et accessibilité (Q-11)
 
-7. Matrice qualifiée V1 : macOS 15, 26 et 27 sur Apple Silicon, minimum 15.0, daemon en agent utilisateur launchd (agent `SMAppService` déclaré dans le bundle signé, ou LaunchAgent amorcé dans le domaine `gui/<uid>` pour l’archive) ; Ubuntu 24.04 et 26.04 LTS x86_64, GUI sur la WebKitGTK de la distribution, daemon en unité `systemd --user` (survie au logout seulement avec l’option linger explicite) ou en mode foreground explicite. Aucun service root ([cycle de vie](../runtime-lifecycle.md#service-utilisateur)). Mac Intel, Windows, Linux aarch64 et autres distributions sont hors matrice qualifiée : aucune promesse.
+7. Matrice R7 à qualifier pour la distribution t1. macOS 15, 26 et 27 sur Apple Silicon, minimum 15.0, daemon en agent utilisateur launchd (agent `SMAppService` déclaré dans le bundle signé, ou LaunchAgent amorcé dans le domaine `gui/<uid>` pour l’archive) ; Ubuntu 24.04 et 26.04 LTS x86_64, GUI sur la WebKitGTK de la distribution, daemon en unité `systemd --user` (survie au logout seulement avec l’option linger explicite) ou en mode foreground explicite. Aucun service root ([cycle de vie](../runtime-lifecycle.md#service-utilisateur)). Le Mac Intel est exclu. Linux aarch64 et les autres distributions ne figurent pas dans cette matrice R7.
+
+La décision de Louis du 24 novembre fixe t0 à une V1 fonctionnelle sur son Mac Apple Silicon et publiable en source. La recette conserve une preuve sur ce poste de référence. Le développement prend en compte macOS Apple Silicon, Linux et Windows dans les bibliothèques système et leurs adaptateurs dès t0. La qualification de la matrice complète et la distribution binaire suivent en t1. Les versions, le système de fichiers local et le service utilisateur à qualifier sur Windows restent à définir avant d’étendre la matrice R7.
+
 8. Base active sur APFS ou ext4 local ; volume réseau ou synchronisé refusé. Machines de référence minimales des budgets : Mac Apple Silicon M1 8 Go sur APFS interne ; PC x86_64 4 cœurs 8 Go sur SSD ext4.
 9. Accessibilité : WCAG 2.2 niveau AA comme référentiel de recette du contenu GUI, sans revendication de certification ; lecteurs d’écran VoiceOver (macOS) et Orca (Ubuntu) ; IME japonais et chinois, texte RTL. La TUI ne porte aucun état par la seule couleur. Terminaux qualifiés : Terminal.app sur macOS 15, 26 et 27 ; iTerm2 et Ghostty sur macOS 27 ; terminal par défaut d’Ubuntu 24.04 et 26.04 ; tmux ≥ 3.4 en local et via SSH ; tailles 80×24 minimum et 120×40 de référence. Environnement et limites : [conception terminal](../../design/cli-tui-design.md#matrice-terminal-qualifiée-v1).
 
 ### Distribution signée et mises à jour (Q-16)
 
+La publication source t0 applique les points 4 et 5 à l’archive exacte. Les paquets, la signature de l’application et la qualification de l’updater relèvent de la distribution t1.
+
 10. macOS : certificat Developer ID Application d’OVPT, Hardened Runtime, entitlements minimaux, notarisation agrafée sur l’application et le DMG. Artefacts : DMG de l’application et archives de la CLI, de la TUI et du daemon. Ubuntu : paquet `.deb` et archive d’installation utilisateur sans root.
 11. Chaque release est construite en CI depuis un tag signé et publie ses empreintes SHA-256 signées et un SBOM par artefact.
 12. Les mises à jour sont signées et appliquées sur commande de l’utilisateur, jamais silencieusement, par l’installeur/updater signé de l’application (GUI) et du paquet CLI, hors protocole daemon : aucune opération IPC n’est ajoutée. Une installation `.deb` se met à jour par le gestionnaire de paquets. L’updater vérifie signature et empreinte avant tout remplacement et conserve la version précédente jusqu’au démarrage réussi de la nouvelle ; une migration de schéma est précédée d’une sauvegarde.
 13. Désinstallation : une installation utilisateur (archive, application macOS) se retire sans root ; un paquet `.deb` se retire par le gestionnaire de paquets. Binaires et service utilisateur sont retirés ; données, secrets et sauvegardes sont conservés sauf purge explicite, qui énonce ses limites (sauvegardes externes, snapshots, fournisseurs).
-14. Restent à fournir par OVPT avant publication : adhésion Apple Developer de l’entité, certificats et clés de signature, domaine inversé des identifiants de plateforme (bundle id, label launchd, service du coffre), fixés au gate EXT-DIST.
+14. OVPT fournit avant la distribution binaire t1 l’adhésion Apple Developer de l’entité, les certificats et clés de signature et le domaine inversé des identifiants de plateforme (bundle id, label launchd, service du coffre). Le gate EXT-DIST les fixe.
 
 ## Conséquences, complexité et impact V1
 

@@ -5354,8 +5354,8 @@
         "subject": "Q-11"
       },
       "question": "Résolue R7 : matrice OS, versions minimales et accessibilité",
-      "recommendation": "macOS 15, 26 et 27 Apple Silicon (minimum 15.0) ; Ubuntu 24.04 et 26.04 LTS x86_64 ; WCAG 2.2 AA, VoiceOver, Orca ; [ADR-14](../architecture/adr/ADR-14-local-data-oss.md)",
-      "owner_gate": "Arbitrage délégué R7 / EXT-OS"
+      "recommendation": "t0 sur le Mac Apple Silicon courant avec publication source. t1 qualifie la matrice R7, macOS 15, 26 et 27 Apple Silicon (minimum 15.0) et Ubuntu 24.04 et 26.04 LTS x86_64. Mac Intel est exclu. Le développement prend en compte macOS Apple Silicon, Linux et Windows dès t0. WCAG 2.2 AA, VoiceOver et Orca. [ADR-14](../architecture/adr/ADR-14-local-data-oss.md)",
+      "owner_gate": "Décision du 24 novembre / EXT-OS"
     },
     {
       "id": "Q-12",
@@ -5410,7 +5410,7 @@
       },
       "question": "Résolue R7 : distribution signée macOS, identité de signature et mises à jour",
       "recommendation": "Developer ID OVPT, Hardened Runtime, notarisation ; DMG et `.deb` ; SBOM et SHA-256 ; mises à jour signées sur commande ; [ADR-14](../architecture/adr/ADR-14-local-data-oss.md)",
-      "owner_gate": "OVPT / EXT-DIST : compte Apple Developer et clés de signature"
+      "owner_gate": "OVPT / EXT-DIST t1. Compte Apple Developer et clés de signature"
     },
     {
       "id": "Q-17",

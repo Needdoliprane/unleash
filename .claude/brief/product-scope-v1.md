@@ -36,7 +36,7 @@ La liberté du workflow inclut Dev → Merge et une terminaison « merge réussi
 
 ## Restrictions techniques retenues, à ne pas confondre avec des invariants
 
-La matrice qualifiée V1 est fixée par Q-11 ([ADR-14](../architecture/adr/ADR-14-local-data-oss.md)) : macOS 15, 26 et 27 sur Apple Silicon, Ubuntu 24.04 et 26.04 LTS x86_64 ; Windows, Mac Intel et autres distributions ne sont pas promis. Aucun besoin multi-hôte, cloud obligatoire ou Windows n’a été exprimé. Les interfaces et le stockage n’empêchent pas une extension, mais la V1 ne promet pas ces environnements sans demande.
+Q-11 fixe t0 à une V1 fonctionnelle sur le Mac Apple Silicon de référence et publiable en source. Le développement des bibliothèques système prend en compte macOS Apple Silicon, Linux et Windows dès t0. La qualification de la matrice R7 et la distribution binaire suivent en t1. Les cibles Windows de qualification restent à préciser. Le Mac Intel est exclu. Aucun besoin multi-hôte ni cloud obligatoire n’a été exprimé. [ADR-14](../architecture/adr/ADR-14-local-data-oss.md)
 
 Les connecteurs documentaires sont destinés à la lecture et à l’affectation du contexte. Une publication documentaire explicitement demandée dans un workflow utilise un outil d’écriture déclaré et autorisé, ou un artefact/local Git. Aucune autorisation générale d’écrire dans tous les services n’est déduite du seul branchement d’un connecteur.
 
