@@ -26,7 +26,7 @@ use unleash_domain::{
     ActorId, DataLocality, DispatchId, Fence, IdGeneratorPort, LineageFence, ModelPolicy,
     ReconcileStrategy, RequestId, Revision, Sha256Digest, TimestampMs,
 };
-use unleash_protocol::{CommandEnvelope, ProtocolVersion, ReceiptState};
+use unleash_protocol::{CommandEnvelope, EventCursor, EventEnvelope, ProtocolVersion, ReceiptState};
 use unleash_store::{
     AggregateKind, CallerAuthority, CallerRole, CommandMutation, CommitCommandRequest,
     SettingsPatch, SettingsScopeKind, StoreConfig, StoreError, UnleashStore,
@@ -43,12 +43,12 @@ mod workflow_task;
 // REQ-MODEL-005 relies on durable authorization of a model action tied to the
 // admitted workflow attempt before the transport can observe a result.
 #[tokio::test]
-async fn admitted_workflow_attempt_keeps_model_authorization_across_restart() {
+async fn admitted_workflow_attempt_keeps_model_authorization_event_after_restart() {
     use std::collections::BTreeMap;
-    use unleash_domain::{ActionState, Sequence};
+    use unleash_domain::ActionState;
     use unleash_store::{
         AdmissionDecision, AdmissionEligibilityObservation, AdmissionOutcome, AdmissionUnit,
-        AdmissionUrgency, BrokerPhaseStore, ExecutionPoolParams, FenceAssertion, ReadEventsOutcome,
+        AdmissionUrgency, ExecutionPoolParams, FenceAssertion,
     };
 
     let directory = local_test_dir("f012-workflow-model-authorization").unwrap();
@@ -75,7 +75,7 @@ async fn admitted_workflow_attempt_keeps_model_authorization_across_restart() {
             .unwrap();
         let pool = fixture.store.global_execution_pool_id().unwrap();
 
-        let observer = "workflow-model-admission";
+        let observer = "system:scheduler";
         fixture
             .store
             .register_principal(observer, "system", observer)
@@ -142,22 +142,10 @@ async fn admitted_workflow_attempt_keeps_model_authorization_across_restart() {
         assert_eq!(attempt.attempt_id, attempt_id);
         assert_eq!(attempt.state, "admitted");
 
-        let cursor = admission.event_cursor;
-        let ReadEventsOutcome::Events { events, .. } = fixture
-            .store
-            .read_events(
-                cursor.stream_id,
-                Sequence::new(cursor.sequence.as_u64().saturating_sub(1)),
-                1,
-                None,
-            )
-            .unwrap()
-        else {
-            panic!("the admission event must be readable");
-        };
-        let committed = events.first().unwrap();
-        assert_eq!(committed.sequence, cursor.sequence);
+        let committed = read_exact_broker_test_event(&fixture.store, admission.event_cursor);
         assert_eq!(committed.event_type, "InvocationAdmitted");
+        assert_eq!(committed.aggregate_id, invocation_id.as_uuid());
+        assert_eq!(committed.actor_ref, observer);
 
         let verb = "model.responses.stream";
         let scope_revision = fixture.plan.scope_revision;
@@ -187,7 +175,7 @@ async fn admitted_workflow_attempt_keeps_model_authorization_across_restart() {
         let intent = ActionIntent {
             action_id,
             subject: ActionSubject::new_invocation(
-                owner,
+                ActorId::new(&committed.actor_ref).unwrap(),
                 format!("event:{}", committed.event_id),
                 invocation_id,
                 attempt_id,
@@ -233,6 +221,8 @@ async fn admitted_workflow_attempt_keeps_model_authorization_across_restart() {
     .await
     .unwrap();
 
+    let invocation_id = intent.subject.invocation_id().unwrap();
+    let attempt_id = intent.subject.attempt_id().unwrap();
     let fence = intent.lineage_fence;
     let broker = ActionBroker::new(
         clock.clone(),
@@ -257,6 +247,9 @@ async fn admitted_workflow_attempt_keeps_model_authorization_across_restart() {
         assert_eq!(before.state, ActionState::Authorized);
         assert_eq!(before.fence, fence);
         assert_eq!(before.dispatch_id, None);
+        let authorized = read_exact_broker_test_event(&store, before.last_event_cursor);
+        assert_eq!(authorized.event_type, "ActionAuthorized");
+        assert_eq!(authorized.aggregate_id, action_id.as_uuid());
 
         let reopened = Arc::try_unwrap(store)
             .unwrap()
@@ -269,9 +262,46 @@ async fn admitted_workflow_attempt_keeps_model_authorization_across_restart() {
         assert_eq!(after.intent_digest, before.intent_digest);
         assert_eq!(after.fence, fence);
         assert_eq!(after.dispatch_id, None);
+        assert_eq!(
+            read_exact_broker_test_event(&reopened, before.last_event_cursor),
+            authorized
+        );
+
+        // The persisted origin is part of the SQLite contract even when the
+        // broker snapshot only exposes its digest.
+        let origin: (String, String, String) = reopened
+            .read_snapshot(|conn, _| {
+                conn.query_row(
+                    "SELECT origin_kind, invocation_id, attempt_id FROM actions WHERE action_id=?1",
+                    [action_id.to_string()],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .map_err(StoreError::from_rusqlite)
+            })
+            .unwrap();
+        assert_eq!(
+            origin,
+            (
+                "invocation".to_owned(),
+                invocation_id.to_string(),
+                attempt_id.to_string()
+            )
+        );
     })
     .await
     .unwrap();
+}
+
+fn read_exact_broker_test_event(store: &UnleashStore, cursor: EventCursor) -> EventEnvelope {
+    let after = unleash_domain::Sequence::new(cursor.sequence.as_u64().saturating_sub(1));
+    let unleash_store::ReadEventsOutcome::Events { events, .. } =
+        store.read_events(cursor.stream_id, after, 1, None).unwrap()
+    else {
+        panic!("the committed event must be readable");
+    };
+    let event = events.into_iter().next().unwrap();
+    assert_eq!(event.sequence, cursor.sequence);
+    event
 }
 
 #[derive(Default)]
