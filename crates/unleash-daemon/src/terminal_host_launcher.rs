@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Typed host launch seam. The product implementation preserves the packaged
 //! sibling binary and a cleared environment. Test injection is Rust-only.
 

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 import { useMemo, useState } from "react";
 import { Button } from "react-aria-components";
 import { AgentTreePanel } from "./components/AgentTreePanel";

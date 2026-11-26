@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Moteur expérimental de contrats, parseurs et réconciliation de claims
 //! (Scénarios 2 & 3 du spike M0 n°4, `REQ-CONTRACT-004`, `REQ-CONTRACT-005`, `REQ-CONTRACT-006`, `REQ-CONTRACT-007`).
 

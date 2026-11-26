@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Tests basés sur les propriétés (`proptest`) pour `unleash-domain`.
 //!
 //! Vérifie formellement les invariants critiques :

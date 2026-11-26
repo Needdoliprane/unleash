@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! T-F012-001/004/005/007: loopback-only HTTP qualification, never live.
 use std::net::TcpListener;
 use std::time::Duration;

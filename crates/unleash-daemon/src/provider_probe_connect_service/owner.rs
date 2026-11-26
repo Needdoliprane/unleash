@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Phase-specific capabilities retained by the shared transport orchestrator.
 
 use unleash_domain::{Fence, LineageFence, ProviderProbeId, ReceiptId, Sha256Digest};

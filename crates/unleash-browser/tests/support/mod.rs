@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Harnais local de test d'intégration pour `unleash-browser` :
 //! - Site marchand synthétique HTTP local (`127.0.0.1:0`) avec oracle indépendant.
 //! - Serveurs canari modèle et tiers non autorisé avec compteurs atomiques indépendants.

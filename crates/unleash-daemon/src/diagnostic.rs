@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Read-only diagnostic authority used only after a proven corrupt store open.
 
 use crate::auth::{AdministrativeAuthVerifier, AuthVerifierPort, Capability};

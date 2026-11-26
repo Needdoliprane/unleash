@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Persistance transactionnelle des politiques de sécurité, configuration AI-Guard,
 //! suspensions/révocations de sujets, références secrètes opaques (zéro octet secret) et alertes.
 

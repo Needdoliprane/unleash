@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Tests d'intégration du déterminisme : horloge manuelle, générateur d'IDs, cutpoints et répertoires temporaires.
 // T-F001-008 / REQ-CORE-008
 // T-F002-001 / REQ-PERSIST-001

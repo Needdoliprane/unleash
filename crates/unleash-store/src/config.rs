@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Configuration de `unleash-store`, horloges, sondes disque et hooks déterministes d'injection.
 
 use std::path::{Path, PathBuf};

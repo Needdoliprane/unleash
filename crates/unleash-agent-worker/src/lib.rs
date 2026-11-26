@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Private inherited channel for an ephemeral invocation attempt.
 #![forbid(unsafe_code)]
 

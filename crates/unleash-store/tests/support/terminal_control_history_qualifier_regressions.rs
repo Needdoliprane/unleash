@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Additional Store regressions, isolated from the original adoption oracles.
 //! Native observations remain explicit synthetic fixtures, with distinct
 //! configured-profile and observed-effective environment digests.

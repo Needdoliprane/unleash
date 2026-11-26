@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! T-F012-011/013/014/018 : configuration wire, sans effet ni preuve d'autorité.
 use serde_json::{Value, json};
 use unleash_protocol::{SetProviderProfilePayload, from_json_str_strict};

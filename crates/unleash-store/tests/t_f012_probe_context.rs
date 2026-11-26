@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! T-F012-014/018 : contexte de probe sans session, préparation durable avant admission.
 #![expect(
     clippy::unwrap_used,

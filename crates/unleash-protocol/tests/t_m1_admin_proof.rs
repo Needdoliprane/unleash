@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! REQ-CORE-004 : preuve administrative typée, format fermé et Debug masqué.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 use unleash_protocol::AdminProof;

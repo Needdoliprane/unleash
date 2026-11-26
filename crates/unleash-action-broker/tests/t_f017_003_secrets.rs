@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // T-F017-003 / AC-F017-003 / REQ-SEC-003
 //! Tests du port `SecretStore`, zéro fuite de canari dans Debug/logs/erreurs/payloads et rejets verrouillé/indisponible/refusé/absent.
 

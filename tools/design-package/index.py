@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """Regenerate the per-file listing of .claude/INDEX.md (everything from "## Accueil" on).
 
 Usage: python3 tools/design-package/index.py <package_root>

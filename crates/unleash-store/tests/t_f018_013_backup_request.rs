@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! REQ-REC-001 : réservation causale et claim exclusif avant toute sauvegarde.
 #![expect(
     clippy::unwrap_used,

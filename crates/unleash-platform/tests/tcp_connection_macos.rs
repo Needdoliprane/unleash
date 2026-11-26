@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Native connected-FD observations only; no HTTP/TLS, proxy or confinement claim.
 #![cfg(target_os = "macos")]
 

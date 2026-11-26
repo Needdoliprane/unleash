@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! # unleash-browser
 //!
 //! Responsabilité exclusive : Implémentation du port interne [`BrowserPort`] en `WebDriver` W3C

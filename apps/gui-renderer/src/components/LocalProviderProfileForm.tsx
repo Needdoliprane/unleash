@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 import { useEffect, useId, useRef, useState, type SubmitEvent } from "react";
 import { Button } from "react-aria-components";
 import { profileDetail } from "../ipc/providerProfileViews";

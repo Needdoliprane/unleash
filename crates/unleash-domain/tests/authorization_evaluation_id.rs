@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Identité durable d'une évaluation d'autorisation, distincte d'un `RequestId` de transport.
 use unleash_domain::AuthorizationEvaluationId;
 

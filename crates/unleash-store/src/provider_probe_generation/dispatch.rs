@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Claim one transport permit under the exact current managed admission.
 
 use std::{

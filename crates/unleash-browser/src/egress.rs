@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Proxy d'egress HTTP local lié au mandat d'exécution (`EgressProxy`).
 //!
 //! Filtre chaque requête HTTP et `CONNECT` selon la liste d'origines autorisées

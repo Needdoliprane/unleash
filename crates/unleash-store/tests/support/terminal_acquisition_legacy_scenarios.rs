@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Legacy observation compatibility, using explicitly synthetic `SQLite` facts.
 //! This fixture makes no operating system identity or PTY claim.
 use super::*;

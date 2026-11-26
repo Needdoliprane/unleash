@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Machine d'état du daemon Unleash (`runtime-lifecycle.md`).
 //!
 //! Définit les 7 modes officiels du daemon, les issues de démarrage et d'arrêt,

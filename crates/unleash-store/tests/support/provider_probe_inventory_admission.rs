@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Writer-only oracle. Eligibility is attributed to an explicitly synthetic
 //! system observer, not to a client declaration or a native transport result.
 

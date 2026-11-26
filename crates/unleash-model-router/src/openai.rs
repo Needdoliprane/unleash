@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Restricted OpenAI Responses SSE adapter, based on the streaming-events
 //! reference consulted 2026-11-18. Unsupported fields and event types fail
 //! closed. This is fixture coverage, not live provider qualification.

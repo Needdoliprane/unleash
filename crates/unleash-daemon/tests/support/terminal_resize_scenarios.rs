@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Native resize observation through a real daemon, host, and PTY.
 use super::*;
 use tokio::io::AsyncWriteExt;

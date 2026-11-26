@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Input admission owns no PTY bytes or host I/O. The accepted receipt and
 //! digest-only intention are committed together, before broker authorization.
 

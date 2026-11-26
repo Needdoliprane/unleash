@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Politique d'ordonnancement F003 (`REQ-AGENT-005`) sur un snapshot d'admission.
 //!
 //! Le crate dépend du domaine pour les identifiants et ne réalise aucune I/O.

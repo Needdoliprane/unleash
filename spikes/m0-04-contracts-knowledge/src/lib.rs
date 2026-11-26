@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! # spike-m0-04-contracts-knowledge
 //!
 //! Expérience M0 n°4 (tâche `t08`, `REQ-CONTRACT-004` / `REQ-KNOW-003`) :

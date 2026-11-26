@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Separate read-only connection for a daemon without a durable lineage.
 
 use crate::errors::ClientError;

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Spike 1 `SQLite` M0 : qualification build, latences `fullfsync=ON` sur APFS local,
 //! pression WAL 16/32 MiB, expiration lecteur 5 s et export borné 8 MiB.
 

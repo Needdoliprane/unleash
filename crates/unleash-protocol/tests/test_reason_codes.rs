@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Tests d'intégrité et de bijection exacte de `ReasonCode` avec tous les registres du dossier `.claude/`.
 // REQ-CORE-005 / REQ-CORE-009
 

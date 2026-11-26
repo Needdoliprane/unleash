@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Authenticated entry preparation for the two passive transport phases.
 //!
 //! Only the original, acknowledged claim can start this one-attempt transport.

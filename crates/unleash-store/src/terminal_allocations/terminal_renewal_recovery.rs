@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! A separate observed successor rotation lifts an old renewal quarantine.
 //! Neither preparing nor disposing that intent repeats its handshake or TTL.
 use super::terminal_renewal::{pending_renewal_id, read_renewal_conn};

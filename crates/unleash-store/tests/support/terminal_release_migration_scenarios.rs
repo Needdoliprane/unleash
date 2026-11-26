@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! REQ-PERSIST-005 / REQ-TERM-010: populated V017 -> V018, with an actual local
 //! backup and C11 rollback. Historical process facts remain synthetic `SQLite` rows.
 use super::*;

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Identifiants newtypes fortement typés pour le domaine Unleash.
 //!
 //! Tous les identifiants sont encapsulés dans des newtypes spécifiques pour interdire

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Mandats F012 émis par `SetPolicy`, sans préparation ni effet fournisseur.
 //! Ce module ne reçoit que la transaction writer et des faits authentifiés.
 //! Aucun fichier objet, valeur de coffre ou transport n'est consulté ici.

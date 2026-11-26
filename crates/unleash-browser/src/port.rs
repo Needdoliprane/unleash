@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Port interne abstrait [`BrowserPort`] définissant la frontière d'exécution navigateur.
 //!
 //! Voir `.claude/architecture/browser-execution.md` §4.

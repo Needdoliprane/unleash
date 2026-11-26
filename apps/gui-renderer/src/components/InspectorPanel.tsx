@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 import type { AgentNode, TimelineEventItem } from "../ipc/types";
 
 type InspectorPanelProps = {

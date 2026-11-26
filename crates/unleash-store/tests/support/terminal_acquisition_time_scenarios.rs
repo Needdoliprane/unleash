@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Deterministic UTC cutover during a query over synthetic `SQLite` observations.
 //! No sleep, host, PTY or operating system identity claim is involved.
 use super::*;

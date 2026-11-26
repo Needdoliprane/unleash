@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Journal d'événements, outbox durable, inbox transactionnelle, `dead_letter` et `SubscribeEvents` (`REQ-PERSIST-003`).
 
 use serde::{Deserialize, Serialize};

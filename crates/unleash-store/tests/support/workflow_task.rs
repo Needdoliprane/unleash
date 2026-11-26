@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Shared preparation of one workflow task for the Store and local daemon tests.
 
 use serde_json::Value;

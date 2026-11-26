@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Native state attestation is required before a new input intention. These
 //! local `SQLite` fixtures contain synthetic OS facts and perform no PTY effect.
 use super::*;

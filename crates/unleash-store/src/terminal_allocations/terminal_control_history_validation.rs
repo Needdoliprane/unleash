@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Correlation of historical facts with immutable original writer records.
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};

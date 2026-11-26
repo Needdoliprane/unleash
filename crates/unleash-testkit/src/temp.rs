@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Gestion de répertoires temporaires locaux sous `/tmp` compatibles `SUN_LEN`.
 //!
 //! Garantit que les bases `SQLite` de test, journaux d'oracles et sockets Unix ne sont jamais

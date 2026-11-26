@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! REQ-CORE-003/004/005, REQ-PERSIST-001/004: mutation IPC réelle et refus strict.
 #![allow(
     clippy::unwrap_used,

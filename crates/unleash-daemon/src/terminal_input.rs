@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! One native input attempt after an exact durable broker dispatch.
 //!
 //! Raw bytes stay in this task only. Cancellation, a missing response or a lost

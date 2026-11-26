@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Durable boundary implemented by the daemon/store adapter; this crate never owns `SQLite`.
 
 use serde::{Deserialize, Serialize};

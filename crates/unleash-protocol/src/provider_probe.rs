@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Forme IPC de `TestProviderProfile` (F012), sans autorisation ni admission implicite.
 
 use std::collections::{BTreeMap, HashSet};

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Restauration offline conservatrice, neutralisation, manifeste privé `0600` et capsule delta (`REQ-PERSIST-010`).
 
 use std::collections::{BTreeSet, HashMap, HashSet};

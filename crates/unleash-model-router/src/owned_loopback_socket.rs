@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Native checks for the exact socket carried by an owned loopback request.
 
 use std::net::SocketAddr;

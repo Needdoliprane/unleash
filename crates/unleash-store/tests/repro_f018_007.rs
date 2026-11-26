@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! REQ-REC-005/007 : une ancienne commande `RestoreBackup` ne réactive jamais une cible déjà activée.
 use std::sync::Arc;
 use unleash_domain::{AuthorityGeneration, CommandId, Sha256Digest};

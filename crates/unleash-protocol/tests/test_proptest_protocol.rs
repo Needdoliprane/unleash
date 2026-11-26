@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Tests de propriétés (proptest) pour le codec de trames, les opérations et les sérialisations du protocole.
 
 #![allow(

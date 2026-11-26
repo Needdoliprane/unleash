@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Admission and bounded shutdown of in-process broker work.
 
 use std::sync::{Arc, Mutex, PoisonError};

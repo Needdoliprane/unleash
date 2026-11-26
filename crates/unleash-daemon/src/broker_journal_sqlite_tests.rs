@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! REQ-SEC-002 / REQ-PERSIST-001 : le journal `SQLite` précède tout effet et interdit un second dispatch.
 #![allow(
     clippy::unwrap_used,

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // T-F002-004 / AC-F002-004 / REQ-PERSIST-004
 //! Lignée d'autorité, digest canonique v2, tombstones et fenêtre de conservation.
 

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! One authenticated renewal or resize on an existing same-daemon controller.
 use crate::ipc::DaemonRuntimeState;
 use std::{

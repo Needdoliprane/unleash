@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! REQ-REC-001 : le journal broker est engagé avant l'effet et ne réacquitte jamais Dispatch.
 #![expect(
     clippy::unwrap_used,

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // T-F018-010 / AC-F018-010 / REQ-REC-010; REQ-CORE-001
 //! Real daemon startup against synthetic corrupt storage. No user data, API or secrets.
 //! Readiness is checked without prescribing the pending diagnostic Hello wire contract.

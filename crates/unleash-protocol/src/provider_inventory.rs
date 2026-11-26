@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Closed, canonical data for passive Ollama inventory.
 
 use std::fmt;

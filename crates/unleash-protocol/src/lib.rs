@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! # unleash-protocol
 //!
 //! Responsabilité exclusive : Types de données, DTOs normatifs versionnés (`unleash.ipc.v2`),

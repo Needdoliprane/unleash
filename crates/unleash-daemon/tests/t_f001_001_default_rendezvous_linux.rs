@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // T-F001-001 / AC-F001-001 / REQ-CORE-001
 //! Rendez-vous canonique par défaut du vrai binaire `unleashd` sous Linux, sans `--rendezvous-dir`.
 //!

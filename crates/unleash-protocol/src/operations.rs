@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! # Catalogue des opérations protocolaires
 //!
 //! Ce module contient l'énumération exhaustive des 204 opérations client

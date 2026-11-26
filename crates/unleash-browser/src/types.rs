@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Contrats d'entrée/sortie, journal d'effets durables et assertions déterministes pour [`crate::BrowserPort`].
 
 use std::collections::{BTreeMap, HashMap};

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Bounded native Ollama Chat stream decoder.
 //!
 //! Wire references: <https://docs.ollama.com/api/chat>,

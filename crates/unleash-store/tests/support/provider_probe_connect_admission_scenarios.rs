@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! `SQLite` admission oracle only. No TCP/TLS or provider executor is invoked.
 //! The privileged eligibility observer is explicitly synthetic; the product
 //! composition must supply its real preflight producer and existing scheduler.

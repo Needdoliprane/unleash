@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! REQ-WF-001: an exact plan for the prepared run.
 
 #![expect(

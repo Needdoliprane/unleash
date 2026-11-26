@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! # Codec de trames Unix IPC
 //!
 //! Responsabilité exclusive : Encodage et décodage synchrone des trames sur socket Unix

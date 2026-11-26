@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Create a durable agent and its first mission assignment from a prepared task.
 
 use rusqlite::{OptionalExtension, Transaction, named_params, params};

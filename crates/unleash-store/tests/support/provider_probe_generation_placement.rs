@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Tests the Store boundary with a synthetic observation from a test-only observer.
 
 use super::*;

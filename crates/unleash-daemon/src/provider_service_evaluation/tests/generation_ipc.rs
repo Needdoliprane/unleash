@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! F012: one observed generation, replayable through the daemon socket.
 
 use super::{

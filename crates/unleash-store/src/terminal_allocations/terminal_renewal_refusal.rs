@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Durable disposition of a held-control intention with no dispatch marker.
 use super::terminal_renewal::read_renewal_conn;
 use super::terminal_renewal_observation::append_intent_event;

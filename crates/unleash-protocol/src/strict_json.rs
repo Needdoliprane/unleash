@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! # Décodage JSON strict avec rejet des clés dupliquées
 //!
 //! Responsabilité exclusive : Valider la conformité stricte d'un document JSON

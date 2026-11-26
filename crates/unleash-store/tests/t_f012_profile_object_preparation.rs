@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! F012 : deux producteurs gardent chacun leur pin exact sur les mêmes octets.
 use unleash_domain::Sha256Digest;
 use unleash_store::{

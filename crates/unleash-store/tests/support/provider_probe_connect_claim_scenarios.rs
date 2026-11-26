@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Pending declaration after the ten preparation oracles have been replayed.
 //! Uses a real receipt/context; the future claim API alone changes ownership.
 

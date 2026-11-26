@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // T-F018-004 / AC-F018-004 / REQ-REC-004
 //! `InspectRecovery`, `ReconcileAction` et `ResolveActionOutcome` :
 //! action maintenue `outcome_unknown` après disposition et `EffectOutcomeResolved`

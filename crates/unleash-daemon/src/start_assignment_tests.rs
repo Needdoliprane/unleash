@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! IPC qualification of the first task's published context and assignment.
 
 // This module is compiled under `#[cfg(test)]`, so `clippy.toml` already permits

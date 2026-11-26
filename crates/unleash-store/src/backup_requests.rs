@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Réservations causales de sauvegarde ; aucun effet filesystem dans le writer.
 use crate::commands::{
     AggregateKind, CommandMutation, CommitCommandRequest, DaemonStateRow, EventAppendSpec,

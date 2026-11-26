@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Additive renewal schema, separately qualified from native daemon behavior.
 use super::*;
 

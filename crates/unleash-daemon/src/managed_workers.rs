@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Owns invocation workers admitted by the daemon until their controller is closed.
 
 use std::future::Future;

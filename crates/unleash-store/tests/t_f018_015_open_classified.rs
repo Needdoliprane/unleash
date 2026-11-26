@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! REQ-REC-005 : le diagnostic n'est possible qu'après un refus dans le vrai préflight RO.
 use std::sync::Arc;
 use unleash_store::{

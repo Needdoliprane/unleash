@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Native transport adoption after channel closure, before broker completion.
 
 use super::admission::FactSlot;

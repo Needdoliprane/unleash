@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Closed projection of broker phases to the durable Store writer.
 //!
 //! This adapter does not start an executor. Human decisions and observations

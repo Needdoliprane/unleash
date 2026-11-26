@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! One-attempt loopback TCP/TLS component; no HTTP, model request or secret.
 //! The caller still owns the real mandate, admission and durable broker journal.
 //! Offline TLS chain/name validation is not native online revocation validation.

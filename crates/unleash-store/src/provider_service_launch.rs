@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Explicit, durable preparation of an Unleash-managed provider service.
 //! The Store records intent here. It does not give out an execution permit.
 

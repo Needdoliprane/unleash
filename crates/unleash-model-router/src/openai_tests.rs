@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! T-F012-004/005/011: bounded subset of Responses streaming fixtures.
 use crate::StreamError;
 use crate::openai::OpenAiUsage;

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // T-F001-002 / AC-F001-002 / REQ-CORE-002
 //! Fermer tous les clients laisse le daemon et les missions actives continuer ;
 //! la réouverture reconstitue exactement la même identité et tout l'historique.

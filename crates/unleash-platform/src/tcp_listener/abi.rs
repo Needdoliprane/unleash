@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Darwin SDK `sys/proc_info.h` socket record ABI. Only the TCP union member
 //! is decoded. Other protocol storage remains opaque and has the SDK union's
 //! full 528-byte size and eight-byte alignment.

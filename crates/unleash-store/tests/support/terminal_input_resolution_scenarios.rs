@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! One-use Store permits only. Native effects remain outside this `SQLite` fixture.
 use super::*;
 

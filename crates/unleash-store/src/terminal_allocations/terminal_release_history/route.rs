@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Command and causal read for the historical Release attestation.
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};

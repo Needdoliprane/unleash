@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Modèle d'erreurs typé de `unleash-browser` et projection vers [`IpcError`].
 //!
 //! Chaque variante de [`BrowserError`] correspond à un code de domaine du contrat

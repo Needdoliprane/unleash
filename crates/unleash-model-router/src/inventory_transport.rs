@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Passive Ollama inventory boundary. No admission, provider qualification or
 //! product route is owned here. Only the caller's broker can dispatch the GET.
 

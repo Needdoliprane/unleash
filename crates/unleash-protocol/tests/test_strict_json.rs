@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Tests du décodage JSON strict (rejet impératif des clés dupliquées à tout niveau, données traînantes et `deny_unknown_fields`).
 // REQ-CORE-003 / REQ-CORE-004 / REQ-PERSIST-004
 

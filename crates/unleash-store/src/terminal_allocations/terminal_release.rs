@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Accepted retirement of control; physical resources and their holds remain.
 use super::terminal_release_types::{
     TERMINAL_RELEASE_VERB, TerminalReleaseContext, TerminalReleaseRecord, TerminalReleaseRequest,

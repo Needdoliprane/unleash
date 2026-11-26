@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! # Générateur d'export TypeScript pour l'interface utilisateur
 //!
 //! Responsabilité exclusive : Générer les définitions TypeScript (`.ts`) de tous les DTOs

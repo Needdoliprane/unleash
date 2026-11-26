@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Moteur expérimental de connaissance multilangage et de capture Git/worktree
 //! (Scénarios 1 & 2 du spike M0 n°4, `REQ-KNOW-001`, `REQ-KNOW-002`, `REQ-KNOW-003`).
 

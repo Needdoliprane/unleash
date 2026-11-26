@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! T-F012-013 / REQ-SEC-007 : émission de mandat via la politique authentifiée.
 //! Le listener est un double local ; émettre ou révoquer ne doit pas le contacter.
 #![expect(

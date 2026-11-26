@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! # unleash-domain
 //!
 //! Responsabilité exclusive : Cœur fonctionnel du domaine d'orchestration Unleash.

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Réservations atomiques de capacité (`capacity_pools` 5/50) et de budgets (`budget_accounts`/`budget_reservations`).
 
 use serde::{Deserialize, Serialize};

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Real broker evaluation and `SQLite` journal on inert, local fixtures.
 
 use super::*;

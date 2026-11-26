@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! REQ-MODEL-013 : dérivation syntaxique uniquement, sans DNS ni réseau.
 #![expect(
     clippy::unwrap_used,

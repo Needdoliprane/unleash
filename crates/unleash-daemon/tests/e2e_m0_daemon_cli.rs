@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // E2E M0 binaire réel : unleashd + unleash CLI (--json) + actor_ref forgé + SIGKILL + reprise + daemon stop.
 //! Aucun `sleep` de synchronisation : synchronisation via `--ready-json` sur stdout et `daemon stop`.
 

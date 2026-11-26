@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! DTOs stricts (`#[serde(deny_unknown_fields)]`) alignés sur les 5 JSON Schemas V1
 //! des contrats observables et reçus de découverte.
 

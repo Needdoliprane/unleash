@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Authenticated terminal configuration and allocation orchestration.
 
 use crate::ipc::DaemonRuntimeState;

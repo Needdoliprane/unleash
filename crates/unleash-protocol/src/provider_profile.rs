@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Configuration wire F012. Toute autorité, qualification et résolution restent au serveur.
 
 use serde::{Deserialize, Deserializer, Serialize};

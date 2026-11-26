@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Registre local des JSON Schemas 2020-12 (sans résolution réseau).
 //!
 //! Charge les cinq schémas normatifs de `.claude/schemas/` sous leurs URN canoniques

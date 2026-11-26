@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Local `StopDaemon` lifecycle test using the packaged invocation worker.
 
 use std::sync::Arc;

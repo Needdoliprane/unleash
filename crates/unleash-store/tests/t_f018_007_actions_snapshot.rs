@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! T-F018-007: une action prepared dans le snapshot conserve son effet postérieur.
 use std::sync::Arc;
 use unleash_domain::{ActionId, ActorId, IdGeneratorPort, RequestId, Revision, Sha256Digest};

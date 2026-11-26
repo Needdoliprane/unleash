@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 export function newUuid(): string {
     const bytes = crypto.getRandomValues(new Uint8Array(16));
     const view = new DataView(bytes.buffer);

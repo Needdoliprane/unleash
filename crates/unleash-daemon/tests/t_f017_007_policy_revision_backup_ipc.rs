@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! REQ-SEC-007 / AC-F017-007 : une politique validée ne refuse pas la sauvegarde interne.
 //!
 //! Le courtier réservé à `RequestBackup` doit être lié à la révision de politique que la

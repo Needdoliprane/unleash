@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Real daemon subprocess scenarios with a real long-lived owned PTY child.
 use super::*;
 use std::io::Write;

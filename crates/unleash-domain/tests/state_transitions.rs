@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Tests table-driven exhaustifs des machines à états d'Unleash.
 //!
 //! Reproduit chaque ligne des tables de transitions de :

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Composition of the pure scheduling policy and the transactional admission port.
 
 use std::collections::BTreeMap;

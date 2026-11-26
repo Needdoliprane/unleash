@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Private, correlated retirement and reactivation of terminal control.
 //! These messages never stop, spawn or replace the owned process or PTY.
 use serde::{Deserialize, Serialize};

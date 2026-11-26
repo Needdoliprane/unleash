@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! REQ-SEC-005 / REQ-MODEL-013: effective durable snapshot initialization.
 //! Pure broker fixture only: no `SQLite`, network, vault or provider is exercised.
 

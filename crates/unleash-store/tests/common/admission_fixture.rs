@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Synthetic durable inputs shared by the Store and daemon admission tests.
 
 use unleash_domain::{InvocationId, PoolId, ProviderProbeId, ReplayWorkerId, Sha256Digest};

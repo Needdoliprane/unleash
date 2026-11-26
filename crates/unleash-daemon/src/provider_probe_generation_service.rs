@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Prepare the broker intent and observe placement for a managed generation probe.
 
 use crate::auth::AuthenticatedSession;

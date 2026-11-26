@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Native connection facts and the separate, verified execution disposition.
 //! Neither a published object nor a broker return alone authorizes release.
 

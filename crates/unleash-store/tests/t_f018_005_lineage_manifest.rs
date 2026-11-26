@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // T-F018-005 / AC-F018-005 / REQ-REC-005
 //! Rejet `STALE_AUTHORITY_GENERATION` avant lookup même si `expected_revision` coïncide,
 //! et persistance/import du manifeste privé de maintenance `0600` quand la base source est corrompue.

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Tests de validation des DTOs sérialisés contre les JSON Schemas 2020-12 de `.claude/schemas/`.
 // REQ-CORE-003 / REQ-CORE-005 / REQ-CORE-009 / REQ-CORE-010 / REQ-PERSIST-004
 

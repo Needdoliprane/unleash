@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! REQ-MODEL-015 : le secret de contrôle d'un service fournisseur managé ne dérive pas du générateur d'identifiants.
 #![allow(clippy::unwrap_used)]
 

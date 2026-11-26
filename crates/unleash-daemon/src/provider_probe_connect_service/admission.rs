@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! The original claim gates durable broker phases and the existing V008 scheduler.
 
 use super::owner::{AdoptedFact, TransportOwner};

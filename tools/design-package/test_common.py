@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Vérifications du périmètre parcouru par les outils du dossier."""
 
 from pathlib import Path

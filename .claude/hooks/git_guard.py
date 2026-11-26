@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """PreToolUse hook (Bash) for the Unleash repository.
 
 Policy (see .claude/rules/worktrees.md and .claude/dev/goal-protocol.md):

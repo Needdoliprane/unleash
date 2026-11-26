@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Producteur authentifié F012 de configuration, sans réseau, coffre ou sonde.
 //! Toute I/O du Store et la publication des objets restent sur `spawn_blocking`.
 

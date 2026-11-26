@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Restricted Anthropic Messages SSE adapter, specified from the official
 //! streaming and stop-reason references consulted 2026-11-18. Fixture coverage
 //! is not provider qualification; unsupported events fail closed.

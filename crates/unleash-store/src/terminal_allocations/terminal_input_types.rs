@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Digest-only input intention and native observation contracts.
 //! Deserialization alone never grants control or dispatch permission. Raw input
 //! exists only in the request; durable contexts retain its digest and length.

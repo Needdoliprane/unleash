@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Lecture de l'identité et de la session durables d'un agent.
 
 use std::collections::HashSet;

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 function record(value: unknown): Record<string, unknown> {
     if (value === null || typeof value !== "object" || Array.isArray(value)) {
         throw new Error("Projection IPC illisible");

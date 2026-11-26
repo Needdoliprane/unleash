@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Instrumented daemon-library subprocess. This proves transaction chronology;
 //! the adjacent nominal scenario separately executes the packaged daemon.
 use super::*;

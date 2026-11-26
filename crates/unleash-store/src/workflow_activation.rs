@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Durable persistence of a task activation selected by the workflow reducer.
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};

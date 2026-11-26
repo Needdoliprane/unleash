@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Start an operational run from its retained plan and materialize its first task.
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};

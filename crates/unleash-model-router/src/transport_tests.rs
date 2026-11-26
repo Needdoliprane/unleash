@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! T-F012-007/008: transport accepts only explicitly pinned HTTPS targets.
 
 use crate::openai::OpenAiOutcome;

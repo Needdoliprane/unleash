@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Types d'erreurs du spike M0 n°4 (contrats et connaissance multilangage).
 
 use thiserror::Error;

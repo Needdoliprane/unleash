@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Resolve a public `CreateAgent` request against a ready workflow task.
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};

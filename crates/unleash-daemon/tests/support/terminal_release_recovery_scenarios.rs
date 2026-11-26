@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Lost Release ACK on real instrumented host/daemon subprocesses and owned PTY.
 //! Restart/replay proves quarantine only; no historical activation is inferred.
 use super::*;

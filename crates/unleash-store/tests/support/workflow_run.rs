@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Sources publiées communes aux bancs Store et IPC du run.
 
 #[expect(

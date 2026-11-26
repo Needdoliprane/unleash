@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // T-F002-003 / AC-F002-003 / REQ-PERSIST-003
 //! Outbox, déduplication inbox, `dead_letter` à 8 échecs, réarmement unique et fenêtre 7 jours.
 

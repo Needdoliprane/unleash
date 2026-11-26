@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Writer du journal broker. Aucun appel Guard, exécuteur ou I/O externe dans ces transactions.
 use crate::broker_phases::{
     BROKER_PHASE_SCHEMA_VERSION, BrokerActionSnapshot, BrokerAuthorizationCause,

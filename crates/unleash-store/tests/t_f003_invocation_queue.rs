@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Store part of REQ-AGENT-002. The fixture supplies already resolved inputs.
 #![expect(clippy::unwrap_used, reason = "Fixture setup and contract assertions")]
 

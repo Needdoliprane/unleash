@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! A real native retirement qualifies disposition, never physical resource release.
 use super::terminal_release::{read_conn_release, validate_live};
 use super::terminal_release_types::{

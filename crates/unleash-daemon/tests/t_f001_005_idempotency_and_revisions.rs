@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // T-F001-005 / AC-F001-005 / REQ-CORE-005
 //! Déduplication par `(acteur authentifié, command_id)` après coupure socket post-commit ;
 //! rejet `IdempotencyConflict`, `RevisionConflict` (avec `current_revision`) et

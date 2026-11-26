@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Exact, nongenerative inventory preparation and original-owner capabilities.
 //! The existing transport context and V008 ledger remain the only authorities.
 

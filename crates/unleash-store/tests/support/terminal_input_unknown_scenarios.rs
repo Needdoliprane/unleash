@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Unknown input blocks usable causal assertions for the same physical run.
 //! These are SQLite-only observations, with no native write or PTY claimed.
 use super::*;

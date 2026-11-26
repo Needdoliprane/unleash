@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Oracles partiels F011 dans `SQLite` ; aucun host ni processus n'est lancé.
 #![expect(
     clippy::unwrap_used,

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Tests des trois scénarios du spike M0 n°4 (contrats observables et connaissance multilangage).
 // REQ-CONTRACT-004 / REQ-CONTRACT-005 / REQ-CONTRACT-006 / REQ-CONTRACT-007
 // REQ-KNOW-001 / REQ-KNOW-002 / REQ-KNOW-003

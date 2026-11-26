@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // T-F011-003 / AC-F011-003 / REQ-TERM-003
 //! Product IPC regression: real `unleashd`, authenticated client and local fixtures.
 //!

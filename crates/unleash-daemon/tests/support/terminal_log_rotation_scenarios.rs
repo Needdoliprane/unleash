@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Typed cursor expiration from an owned real PTY through the daemon IPC.
 
 use super::*;

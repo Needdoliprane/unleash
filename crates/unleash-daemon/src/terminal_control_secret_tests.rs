@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! REQ-TERM-003 : le secret de contrôle d'un hôte de processus ne dérive pas du générateur d'identifiants.
 #![allow(clippy::unwrap_used)]
 

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // T-F018-009 / AC-F018-009 / REQ-REC-009
 //! Persistance transactionnelle des projets (`ReviseProject`/`ListProjects`/`GetProject`),
 //! paramètres (`ReadSettings`/`SetSettings` avec Q-15 `CONTROL_RESERVE_INCOHERENT`),

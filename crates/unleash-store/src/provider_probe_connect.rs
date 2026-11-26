@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Préparation F012 d'un contexte de transport, distinct du contexte modèle V009.
 //! Aucun état d'action, effet réseau ou réserve n'est créé par la résolution.
 

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 import { useEffect, useRef, useState } from "react";
 import { Terminal } from "@xterm/xterm";
 import { Button, Input, Label, TextField } from "react-aria-components";

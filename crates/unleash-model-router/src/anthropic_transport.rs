@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! One Messages attempt through the caller's broker, never an admission or retry authority.
 //! Results require the matching broker receipt. Usage/rate-limit hints are local observations,
 //! not durable billing or permission to repeat a request.

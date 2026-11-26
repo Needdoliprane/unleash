@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! # Modèle d'erreurs protocolaire et DTO d'erreur IPC
 //!
 //! Responsabilité exclusive : Définition des 17 classes communes d'erreur [`ErrorCode`],

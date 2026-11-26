@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Sous-cas T-F003-001/006 : canal privé d'un véritable enfant Rust.
 #![expect(clippy::unwrap_used, reason = "Isolated process transcript assertions")]
 

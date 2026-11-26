@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! REQ-CORE-004 : preuve administrative liée au daemon et contrôlée sur UDS.
 #![allow(
     clippy::unwrap_used,

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Same-incarnation lease renewal facts, distinct from successor transfer.
 use super::TerminalProcessIdentity;
 use serde::{Deserialize, Serialize};

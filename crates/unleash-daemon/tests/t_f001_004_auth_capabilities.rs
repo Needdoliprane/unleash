@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // T-F001-004 / AC-F001-004 / REQ-CORE-004
 //! Vérification d'identité locale et de capacités avant toute opération :
 //! refus d'`actor_ref` forgé, UID pair invalide, capacité worker limitée et scope projet.

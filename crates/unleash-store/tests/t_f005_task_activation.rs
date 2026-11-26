@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Sous-cas T-F005-001/009 : matérialisation locale d'une activation publiée.
 #![expect(
     clippy::unwrap_used,

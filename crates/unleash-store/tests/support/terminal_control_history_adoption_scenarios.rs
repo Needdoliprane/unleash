@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Store contract fixtures only: the ACK shape and identities below are
 //! synthetic. The real host's four ACK-inspection tests remain separate;
 //! these tests do not claim an OS rotation or a daemon reconciliation.

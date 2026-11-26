@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Initial progression of a prepared run through the local daemon.
 
 use std::{os::unix::fs::PermissionsExt, path::Path};

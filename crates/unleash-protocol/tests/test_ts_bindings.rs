@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Test vérifiant que les types TypeScript dans `apps/gui-renderer/src/generated/`
 //! sont strictement synchronisés et octet pour octet identiques à la génération Rust (`ts-rs`).
 

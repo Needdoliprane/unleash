@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Accepted operations on a held same-daemon terminal lease.
 use super::terminal_renewal_types::{
     TerminalRenewalContext, TerminalRenewalRecord, TerminalRenewalState, TerminalResizeRequest,

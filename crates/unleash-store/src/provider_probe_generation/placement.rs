@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Trusted observer ingress and the writer's admission check for generation probes.
 
 use std::{collections::BTreeMap, sync::atomic::Ordering};

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Migrations versionnées `STRICT`, sommes de contrôle SHA-256 et vérifications d'ouverture (`REQ-PERSIST-005`).
 
 use rusqlite::{Connection, TransactionBehavior};

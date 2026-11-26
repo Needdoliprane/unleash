@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Algorithme transactionnel de commande (`CommitCommand`), reçus, tombstones et purge (`REQ-PERSIST-001`, `REQ-PERSIST-004`).
 
 use std::collections::HashMap;

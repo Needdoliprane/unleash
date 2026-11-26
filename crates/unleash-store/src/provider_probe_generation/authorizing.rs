@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Adopt the exact request manifest with the first durable broker phase.
 
 use rusqlite::Transaction;

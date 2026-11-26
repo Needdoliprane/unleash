@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Objets adressés par contenu hors base, pins et collecte exclusive (`REQ-PERSIST-006`, `C10a..d`).
 
 use std::fs;

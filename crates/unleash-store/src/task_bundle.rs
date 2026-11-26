@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Publication and selection of an effective bundle for a workflow task (REQ-AGENT-002).
 
 use std::sync::Arc;

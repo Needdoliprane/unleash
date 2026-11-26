@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Sauvegardes cohérentes (`sqlite3_backup_step(-1)` + pins + rotation Q-12) et export borné (`REQ-PERSIST-010`).
 
 use std::fs::{self, File};

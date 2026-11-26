@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Durable outcome of the daemon's owned service launch.
 
 use super::{

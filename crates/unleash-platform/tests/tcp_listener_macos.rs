@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Native macOS listener ownership only. No Ollama, model, external service,
 //! connected-peer qualification or confinement proof is exercised here.
 #![cfg(target_os = "macos")]

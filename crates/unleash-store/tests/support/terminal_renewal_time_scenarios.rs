@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Writer/clock model only: published proof bytes and OS tuples are synthetic.
 //! The separate daemon tests must establish actual handshake/host/PTy behavior.
 use super::*;

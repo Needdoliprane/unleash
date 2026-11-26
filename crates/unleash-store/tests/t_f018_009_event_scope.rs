@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! REQ-REC-009 : identité stable des agrégats admin et filtrage de projet.
 use std::sync::Arc;
 use unleash_domain::{ActorId, IdGeneratorPort, ProjectId, RequestId, Revision};

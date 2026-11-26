@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Resolve a published workflow and its exact role, skill, contract and scope inputs.
 
 use std::collections::BTreeMap;

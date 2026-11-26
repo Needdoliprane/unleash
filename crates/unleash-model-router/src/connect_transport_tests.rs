@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! T-F012-007/013/015: loopback sockets, synthetic resolver/CA, memory broker/publisher.
 //! This bench does not qualify `SQLite` admission, mandate issuance or a provider.
 

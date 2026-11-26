@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Commit a prepared workflow run and its effective plan together.
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};

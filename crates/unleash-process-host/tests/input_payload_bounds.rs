@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Native defense before the durable input marker. These spies prove byte and
 //! journal non-mutation; they do not claim an operating system PTY or daemon.
 

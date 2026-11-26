@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! T-F011-010 / REQ-TERM-010: release control, retain the actual process and PTY.
 //! The causal disposition follows the existing `ActionObserved` result
 //! pattern. No fixture updates the product ledger or manufactures a native ACK.

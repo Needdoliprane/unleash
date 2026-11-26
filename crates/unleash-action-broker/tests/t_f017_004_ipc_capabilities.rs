@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // T-F017-004 / AC-F017-004 / REQ-SEC-004
 //! Tests de distinction client administratif vs capability worker, rejet d'UID étranger et déclaration explicite same-UID.
 

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Native component: actual socket, owned child and PTY. No Store/daemon claim.
 use super::*;
 use crate::{

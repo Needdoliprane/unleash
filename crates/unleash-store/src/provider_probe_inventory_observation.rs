@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Attribution of the two native inventory objects to one durable dispatch.
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};

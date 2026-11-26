@@ -14,7 +14,7 @@
     "cache/"
   ],
   "hash_algorithm": "sha256",
-  "source_tree_digest": "93980721180a04f37a72c344888baf3e792154a242f4ed4c5eda6d9f3ee6338e",
+  "source_tree_digest": "335e81e45b3f46781597bb20269b3e690c253a5f8ca82fb157932040b7faa615",
   "files": [
     {
       "path": "INDEX.md",
@@ -1902,8 +1902,8 @@
     },
     {
       "path": "hooks/git_guard.py",
-      "sha256": "5375a5e384666b4e8a1b72370c20a52b692a234e443fc2a6590e50cf9501c18f",
-      "bytes": 6695,
+      "sha256": "5cc7cbbd55340f4f384f5f6b9cd0386b544e87a142ece6a22fca1f831e446158",
+      "bytes": 6733,
       "media_type": "text/x-python"
     },
     {

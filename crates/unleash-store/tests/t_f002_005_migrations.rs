@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // T-F002-005 / AC-F002-005 / REQ-PERSIST-005
 //! Migrations versionnées, checksums, refus binaire ancien et sauvegarde préalable.
 

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! T-F012-002/011/013 : vrai daemon et UDS ; aucun fournisseur, coffre ou réseau.
 #![expect(
     clippy::unwrap_used,
