@@ -5289,8 +5289,8 @@
         "subject": "Q-06"
       },
       "question": "Résolue en R7. Licence open source, politique de marque et contributions",
-      "recommendation": "Apache-2.0 pour tout le dépôt. Noms OVPT et Unleash réservés. Recherche d'antériorité du nom avant publication. Mention `Signed-off-by` facultative. [ADR-14](../architecture/adr/ADR-14-local-data-oss.md) et [ADR-20](../architecture/adr/ADR-20-contribution-signoff.md)",
-      "owner_gate": "Arbitrage R7 et décision de Louis du 25 novembre 2026. EXT-OSS pour la raison sociale, l'adresse de sécurité et l'antériorité"
+      "recommendation": "Apache-2.0 pour les contenus d’OVPT Unleash. Les contenus tiers conservent les licences référencées dans `NOTICE`. Noms OVPT et Unleash réservés. Recherche d’antériorité du nom avant publication. Mention `Signed-off-by` facultative. [ADR-14](../architecture/adr/ADR-14-local-data-oss.md) et [ADR-20](../architecture/adr/ADR-20-contribution-signoff.md)",
+      "owner_gate": "Arbitrage R7 et décision de Louis du 25 novembre 2026. EXT-OSS pour la raison sociale, l’adresse de sécurité et l’antériorité"
     },
     {
       "id": "Q-07",
