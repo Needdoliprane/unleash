@@ -5,7 +5,7 @@ use std::time::Duration;
 use serde_json::{Map, Value, json};
 use unleash_client::{ClientConfig, ClientError, UnleashClient};
 use unleash_daemon::{DaemonConfig, DaemonHandle, DaemonStartOutcome, UnleashDaemon};
-use unleash_domain::{CommandId, ProjectId, RequestId, Revision};
+use unleash_domain::{CommandId, ProjectId, RequestId, Revision, ValidationReportId};
 use unleash_protocol::{
     ClientKind, CommandEnvelope, ErrorCode, ProtocolVersion, QueryEnvelope, ReceiptState,
 };
@@ -175,4 +175,107 @@ async fn t_f006_010_manual_draft_preserves_utf8_and_project_across_restart() {
     assert_eq!(client.query(&query).await.unwrap().result, before.result);
     drop(client);
     daemon.shutdown_graceful("F006 done").await.unwrap();
+}
+
+// T-F006-002 / AC-F006-002 / REQ-COMP-002
+#[tokio::test]
+#[allow(
+    clippy::unwrap_used,
+    reason = "Le test d’intégration vérifie les reçus et le diagnostic IPC de la fixture"
+)]
+async fn t_f006_002_duplicate_json_key_is_reported_against_exact_draft() {
+    let rendezvous = local_test_dir("f006-duplicate-key-rdv").unwrap();
+    std::fs::set_permissions(rendezvous.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let data = local_test_dir("f006-duplicate-key-data").unwrap();
+    let config = DaemonConfig {
+        data_root: Some(data.path().to_path_buf()),
+        rendezvous_dir: Some(rendezvous.path().to_path_buf()),
+        ..DaemonConfig::default()
+    };
+    let (daemon, mut client) = start(config).await;
+    let authority = client.hello().authority_generation;
+    let project = ProjectId::from_u128(0x6630);
+    create_project(&mut client, project, 0x6631).await;
+
+    let mut create: CommandEnvelope = serde_json::from_str(include_str!(
+        "../../../.claude/examples/ipc-create-workflow-text-draft.json"
+    ))
+    .unwrap();
+    create.authority_generation = authority;
+    create.project_id = Some(project);
+    create.payload = serde_json::from_value(json!({
+        "source": {"kind": "text", "text": DRAFT_TEXT}
+    }))
+    .unwrap();
+    let draft = client.send_command(&create).await.unwrap();
+    assert_eq!(draft.state, ReceiptState::Completed);
+    assert_eq!(draft.aggregate_id, create.aggregate_id);
+    assert_eq!(draft.new_revision, Revision::new(1));
+
+    let report_id = ValidationReportId::from_u128(0x6632);
+    let mut validate: CommandEnvelope = serde_json::from_str(include_str!(
+        "../../../.claude/examples/ipc-validate-workflow-draft.json"
+    ))
+    .unwrap();
+    validate.authority_generation = authority;
+    validate.project_id = Some(project);
+    validate.aggregate_id = report_id.as_uuid();
+    validate.payload = serde_json::from_value(json!({
+        "draft_id": create.aggregate_id,
+        "draft_revision": draft.new_revision,
+        "catalogue_snapshot_ref": null
+    }))
+    .unwrap();
+    let receipt = client.send_command(&validate).await.unwrap();
+    assert_eq!(receipt.command_id, validate.command_id);
+    assert_eq!(receipt.aggregate_id, report_id.as_uuid());
+    assert!(matches!(
+        receipt.state,
+        ReceiptState::Accepted | ReceiptState::Completed
+    ));
+
+    let mut query: QueryEnvelope = serde_json::from_str(include_str!(
+        "../../../.claude/examples/ipc-get-workflow-validation-query.json"
+    ))
+    .unwrap();
+    query.project_id = Some(project);
+    query
+        .payload
+        .insert("validation_report_id".to_owned(), json!(report_id));
+    let report = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match client.query(&query).await {
+                Err(ClientError::Remote(error)) if error.code == ErrorCode::NotFoundOrHidden => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                result => return result,
+            }
+        }
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    let result = report.result;
+    assert_eq!(result.get("project_id"), Some(&json!(project)));
+    assert_eq!(result.get("validation_report_id"), Some(&json!(report_id)));
+    assert_eq!(result.get("draft_id"), Some(&json!(create.aggregate_id)));
+    assert_eq!(result.get("draft_revision"), Some(&json!(draft.new_revision)));
+    assert_eq!(result.get("draft_digest"), Some(&json!(DRAFT_HASH)));
+    assert_eq!(result.get("status"), Some(&json!("invalid")));
+    assert!(result.get("normalized_digest").is_none());
+    let diagnostics = result.get("diagnostics").and_then(Value::as_array).unwrap();
+    assert!(
+        diagnostics.iter().any(|diagnostic| {
+            diagnostic.get("code") == Some(&json!("DuplicateKey"))
+                && diagnostic.get("severity") == Some(&json!("error"))
+                && diagnostic.get("pointer") == Some(&json!("/nom"))
+        }),
+        "diagnostic DuplicateKey attendu sur /nom : {diagnostics:?}"
+    );
+
+    drop(client);
+    daemon
+        .shutdown_graceful("F006 duplicate key reported")
+        .await
+        .unwrap();
 }
