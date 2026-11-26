@@ -386,35 +386,6 @@ fn read_native_journal(manifest: &unleash_process_host::HostManifest) -> Value {
     serde_json::from_str(&encoded).unwrap()
 }
 
-fn host_registration(
-    fixture: &LiveFixture,
-    manifest: &unleash_process_host::HostManifest,
-) -> unleash_platform::OsProcessIdentity {
-    let encoded = unleash_platform::read_private_file_to_string(
-        &fixture.rendezvous.path().join("hosts.json"),
-    )
-    .unwrap()
-    .unwrap();
-    let registrations: Value = serde_json::from_str(&encoded).unwrap();
-    let host_id = manifest.host_id.to_string();
-    let registered = registrations
-        .get("executors")
-        .and_then(Value::as_array)
-        .unwrap()
-        .iter()
-        .find(|item| item.get("executor_id").and_then(Value::as_str) == Some(host_id.as_str()))
-        .unwrap();
-    let registered: unleash_daemon::ExecutorRegistration =
-        serde_json::from_value(registered.clone()).unwrap();
-    assert_eq!(
-        registered.data_root.canonicalize().unwrap(),
-        fixture.data.path().canonicalize().unwrap()
-    );
-    let identity = registered.os_identity.unwrap();
-    assert_eq!(registered.pid, Some(identity.pid));
-    identity
-}
-
 async fn transfer_after_c5(fixture: &mut LiveFixture, acquired: &Value) {
     let request = command(
         fixture.authority,
@@ -1015,7 +986,7 @@ async fn t_f011_005_real_daemon_c5_preserves_the_same_pty_and_never_repeats_inpu
     let (mut fixture, effect, notification, marker) = prepare_c5_authority().await;
     let acquired = start_c5_terminal(&mut fixture).await;
     let before = fixture.host_manifest();
-    let host_before = host_registration(&fixture, &before);
+    let host_before = fixture.host_registration(&before);
     let request = input_command(&fixture, &acquired);
     let receipt = fixture.client.send_command(&request).await.unwrap();
     assert_eq!(receipt.state, ReceiptState::Accepted);
@@ -1055,7 +1026,7 @@ async fn t_f011_005_real_daemon_c5_preserves_the_same_pty_and_never_repeats_inpu
             before.identity_backend
         )
     );
-    let host_after = host_registration(&fixture, &after);
+    let host_after = fixture.host_registration(&after);
     assert_eq!(host_after, host_before, "same observed host OS incarnation");
     assert!(matches!(
         unleash_platform::verify_process_identity(&host_after).unwrap(),
