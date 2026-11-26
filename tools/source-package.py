@@ -6,7 +6,6 @@ import gzip
 import hashlib
 import io
 import json
-import os
 import posixpath
 import subprocess
 import tarfile
@@ -103,17 +102,15 @@ def assemble(raw_git_tar, prefix, artifacts, epoch):
 def write_outputs(directory, archive_name, archive, receipt):
     directory.mkdir(mode=0o700)
     archive_path = directory / archive_name
-    pending_receipt = directory / ".receipt.pending"
     receipt_path = directory / "source-package-receipt.json"
     created_paths = []
     try:
         with archive_path.open("xb") as output:
             created_paths.append(archive_path)
             output.write(archive)
-        with pending_receipt.open("x", encoding="utf-8") as output:
-            created_paths.append(pending_receipt)
+        with receipt_path.open("x", encoding="utf-8") as output:
+            created_paths.append(receipt_path)
             output.write(receipt + "\n")
-        os.link(pending_receipt, receipt_path)
     except OSError:
         for path in reversed(created_paths):
             with suppress(OSError):
@@ -121,7 +118,6 @@ def write_outputs(directory, archive_name, archive, receipt):
         with suppress(OSError):
             directory.rmdir()
         raise
-    pending_receipt.unlink(missing_ok=True)
 
 
 def main():

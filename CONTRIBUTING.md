@@ -27,7 +27,7 @@ Depuis un checkout du dépôt, avec Python 3.9 ou supérieur, lancer la command
 python3 tools/source-package.py "$commit" "$output" --inputs "$metadata"
 ```
 
-Le dossier de sortie contient l’archive et `source-package-receipt.json`. Le reçu lie le SHA du commit aux empreintes de l’archive, des verrous et des pièces embarquées. La construction du produit et la qualification de distribution suivent la [checklist V1](.claude/plans/readiness-checklist.md).
+Après une sortie 0, utiliser `source-package-receipt.json` pour vérifier l’empreinte de l’archive. Le reçu lie le SHA du commit à cette empreinte et à celles des verrous et des pièces embarquées. La construction du produit et la qualification de distribution suivent la [checklist V1](.claude/plans/readiness-checklist.md).
 
 ## Marques
 
