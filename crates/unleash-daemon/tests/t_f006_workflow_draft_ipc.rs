@@ -185,7 +185,9 @@ async fn t_f006_010_manual_draft_preserves_utf8_and_project_across_restart() {
 )]
 async fn t_f006_010_missing_workflow_version_refuses_draft_creation() {
     let rendezvous = local_test_dir("f006-missing-version-rdv").unwrap();
-    std::fs::set_permissions(rendezvous.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    tokio::fs::set_permissions(rendezvous.path(), std::fs::Permissions::from_mode(0o700))
+        .await
+        .unwrap();
     let data = local_test_dir("f006-missing-version-data").unwrap();
     let config = DaemonConfig {
         data_root: Some(data.path().to_path_buf()),
