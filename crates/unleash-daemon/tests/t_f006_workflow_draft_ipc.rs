@@ -1,5 +1,6 @@
 //! T-F006-010 : conservation d’un brouillon texte par le parcours IPC public.
 //! T-F006-007 : relecture du rapport de validation et du digest normalisé retenu.
+//! T-F006-002/007 : validation d’un brouillon invalide avec réutilisation du catalogue.
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::Duration;
@@ -9,6 +10,7 @@ use unleash_client::{ClientConfig, ClientError, UnleashClient};
 use unleash_daemon::{DaemonConfig, DaemonHandle, DaemonStartOutcome, UnleashDaemon};
 use unleash_domain::{ActorId, CommandId, DraftId, ProjectId, RequestId, Revision, Sha256Digest};
 use unleash_platform::{current_boot_identity, effective_uid};
+use unleash_protocol::workflow_validation::{WorkflowDiagnosticSeverity, WorkflowValidationStatus};
 use unleash_protocol::{
     ClientKind, CommandEnvelope, CommandReceipt, ErrorCode, EventCausationKind, ProtocolVersion,
     QueryEnvelope, QueryResponse, ReceiptState, Sensitivity, WorkflowValidationProjection,
@@ -262,7 +264,31 @@ const VALIDATION_TEXT: &str = include_str!("../../../.claude/examples/merge-only
 
 #[expect(
     clippy::unwrap_used,
-    reason = "Le brouillon exact et les deux projets sont des prérequis de la fixture"
+    reason = "La création du brouillon texte est un prérequis de la validation"
+)]
+async fn create_validation_text_draft(
+    client: &mut UnleashClient,
+    project: ProjectId,
+    text: &str,
+) -> CommandReceipt {
+    let mut create: CommandEnvelope = serde_json::from_str(include_str!(
+        "../../../.claude/examples/ipc-create-workflow-text-draft.json"
+    ))
+    .unwrap();
+    create.authority_generation = client.hello().authority_generation;
+    create.project_id = Some(project);
+    create.payload =
+        serde_json::from_value(json!({"source": {"kind": "text", "text": text}})).unwrap();
+    let receipt = client.send_command(&create).await.unwrap();
+    assert_eq!(receipt.state, ReceiptState::Completed);
+    assert_eq!(receipt.aggregate_id, create.aggregate_id);
+    assert_eq!(receipt.new_revision, Revision::new(1));
+    receipt
+}
+
+#[expect(
+    clippy::unwrap_used,
+    reason = "La fixture de relecture engage le brouillon avant la fermeture du daemon"
 )]
 async fn prepare_validation_draft(
     config: DaemonConfig,
@@ -272,25 +298,13 @@ async fn prepare_validation_draft(
     let (daemon, mut client) = start(config).await;
     create_project(&mut client, project, 0x6701).await;
     create_project(&mut client, other_project, 0x6702).await;
-    let mut create: CommandEnvelope = serde_json::from_str(include_str!(
-        "../../../.claude/examples/ipc-create-workflow-text-draft.json"
-    ))
-    .unwrap();
-    create.authority_generation = client.hello().authority_generation;
-    create.project_id = Some(project);
-    create.payload = serde_json::from_value(json!({
-        "source": {"kind": "text", "text": VALIDATION_TEXT}
-    }))
-    .unwrap();
-    let receipt = client.send_command(&create).await.unwrap();
-    assert_eq!(receipt.state, ReceiptState::Completed);
-    assert_eq!(receipt.new_revision, Revision::new(1));
+    let receipt = create_validation_text_draft(&mut client, project, VALIDATION_TEXT).await;
     drop(client);
     daemon
         .shutdown_graceful("F006 draft retained")
         .await
         .unwrap();
-    DraftId::from_uuid(create.aggregate_id)
+    DraftId::from_uuid(receipt.aggregate_id)
 }
 
 #[expect(
@@ -493,4 +507,155 @@ async fn t_f006_007_reads_retained_normalized_report_after_restart() {
         ),
         "Le rapport doit rester caché dans le second projet autorisé, reçu {hidden:?}"
     );
+}
+
+fn validation_report_query(project: ProjectId, report_id: uuid::Uuid, request: u128) -> QueryEnvelope {
+    QueryEnvelope {
+        protocol_version: ProtocolVersion,
+        request_id: RequestId::from_u128(request),
+        query_type: "GetWorkflowValidation".to_owned(),
+        project_id: Some(project),
+        payload: Map::from_iter([("validation_report_id".to_owned(), json!(report_id))]),
+    }
+}
+
+#[expect(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    reason = "Le témoin attend l’engagement et la lecture du rapport du brouillon invalide"
+)]
+async fn validate_and_read_report(
+    client: &mut UnleashClient,
+    validate: &CommandEnvelope,
+    query: &QueryEnvelope,
+) -> QueryResponse {
+    let receipt = client
+        .send_command(validate)
+        .await
+        .expect("ValidateWorkflowDraft doit engager le rapport du brouillon JSON incomplet");
+    assert_eq!(receipt.state, ReceiptState::Completed);
+    assert_eq!(receipt.command_id, validate.command_id);
+    assert_eq!(receipt.aggregate_id, validate.aggregate_id);
+    assert_eq!(receipt.new_revision, Revision::new(1));
+    assert_eq!(
+        receipt.result_ref,
+        Some(format!("workflow-validation:{}", validate.aggregate_id))
+    );
+
+    let response = client.query(query).await.unwrap();
+    let cursor = response.watermark.unwrap();
+    assert_eq!(cursor.stream_id, receipt.event_cursor.stream_id);
+    assert!(cursor.sequence >= receipt.event_cursor.sequence);
+    response
+}
+
+#[tokio::test]
+#[expect(
+    clippy::unwrap_used,
+    reason = "Le témoin vérifie les réponses IPC sur un projet local isolé"
+)]
+async fn t_f006_007_validation_persists_invalid_draft_and_reuses_exact_catalogue() {
+    const INVALID_TEXT: &str = "{\n  \"schema_version\": \"unleash.workflow.v1\"";
+    let syntax_error = serde_json::from_str::<Value>(INVALID_TEXT).unwrap_err();
+    assert!(syntax_error.is_eof());
+
+    let rendezvous = local_test_dir("f006-validate-rdv").unwrap();
+    tokio::fs::set_permissions(rendezvous.path(), std::fs::Permissions::from_mode(0o700))
+        .await
+        .unwrap();
+    let data = local_test_dir("f006-validate-data").unwrap();
+    let config = DaemonConfig {
+        data_root: Some(data.path().to_path_buf()),
+        rendezvous_dir: Some(rendezvous.path().to_path_buf()),
+        ..DaemonConfig::default()
+    };
+    let (daemon, mut client) = start(config.clone()).await;
+    let authority = client.hello().authority_generation;
+    let epoch = client.hello().daemon_epoch;
+    let project = ProjectId::from_u128(0x6710);
+    create_project(&mut client, project, 0x6711).await;
+
+    let created = create_validation_text_draft(&mut client, project, INVALID_TEXT).await;
+    let draft_id = DraftId::from_uuid(created.aggregate_id);
+
+    let mut validate: CommandEnvelope = serde_json::from_str(include_str!(
+        "../../../.claude/examples/ipc-validate-workflow-draft.json"
+    ))
+    .unwrap();
+    validate.authority_generation = authority;
+    validate.project_id = Some(project);
+    validate.payload = serde_json::from_value(json!({
+        "draft_id": draft_id,
+        "draft_revision": created.new_revision,
+        "catalogue_snapshot_ref": null,
+    }))
+    .unwrap();
+
+    let mut query = validation_report_query(project, validate.aggregate_id, 0x6712);
+    let before = validate_and_read_report(&mut client, &validate, &query).await;
+    let before_cursor = before.watermark.unwrap();
+    let report: WorkflowValidationProjection =
+        serde_json::from_value(before.result.clone()).unwrap();
+    assert_eq!(report.validation_report_id, validate.aggregate_id);
+    assert_eq!(report.project_id, project);
+    assert_eq!(report.draft_id, draft_id);
+    assert_eq!(report.draft_revision, created.new_revision);
+    assert_eq!(
+        report.draft_digest,
+        Sha256Digest::from_bytes(INVALID_TEXT.as_bytes())
+    );
+    assert_eq!(report.status, WorkflowValidationStatus::Invalid);
+    assert!(report.normalized_digest.is_none());
+    assert!(!report.diagnostics_truncated);
+    assert!(report.diagnostics.iter().any(|diagnostic| {
+        diagnostic.code == "InvalidSyntax"
+            && diagnostic.severity == WorkflowDiagnosticSeverity::Error
+            && diagnostic.pointer.is_empty()
+    }));
+    assert_eq!(report.catalogue_snapshot_ref.schema_version, 1);
+
+    drop(client);
+    daemon
+        .shutdown_graceful("F006 invalid validation restart")
+        .await
+        .unwrap();
+    drop(daemon);
+    let (daemon, mut client) = start(config).await;
+    assert_eq!(client.hello().authority_generation, authority);
+    assert!(client.hello().daemon_epoch > epoch);
+    query.request_id = RequestId::from_u128(0x6713);
+    let after = client.query(&query).await.unwrap();
+    assert_eq!(after.result, before.result);
+    let after_cursor = after.watermark.unwrap();
+    assert_eq!(after_cursor.stream_id, before_cursor.stream_id);
+    assert!(after_cursor.sequence >= before_cursor.sequence);
+    let retained: WorkflowValidationProjection = serde_json::from_value(after.result).unwrap();
+
+    validate.request_id = RequestId::from_u128(0x6714);
+    validate.command_id = CommandId::from_u128(0x6715);
+    validate.aggregate_id = uuid::Uuid::from_u128(0x6716);
+    validate.payload = serde_json::from_value(json!({
+        "draft_id": draft_id,
+        "draft_revision": created.new_revision,
+        "catalogue_snapshot_ref": retained.catalogue_snapshot_ref,
+    }))
+    .unwrap();
+
+    let query = validation_report_query(project, validate.aggregate_id, 0x6717);
+    let response = validate_and_read_report(&mut client, &validate, &query).await;
+    let repeated_report: WorkflowValidationProjection =
+        serde_json::from_value(response.result).unwrap();
+    assert_eq!(
+        repeated_report,
+        WorkflowValidationProjection {
+            validation_report_id: validate.aggregate_id,
+            ..retained
+        }
+    );
+
+    drop(client);
+    daemon
+        .shutdown_graceful("F006 invalid validation retained")
+        .await
+        .unwrap();
 }
