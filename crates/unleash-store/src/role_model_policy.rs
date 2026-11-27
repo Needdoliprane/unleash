@@ -183,8 +183,8 @@ impl PinnedRolePolicy {
             )
             .optional()?
             .ok_or_else(|| conflict("assigned role publication is unavailable"))?;
-        let role = read_document(conn, config, hash.parse()?)?;
-        let Some(raw) = role.get("model_policy") else {
+        let role_document = read_document(conn, config, hash.parse()?)?;
+        let Some(raw) = role_document.get("model_policy") else {
             return Ok(None);
         };
         if !raw.get("policy_ref").is_some_and(Value::is_object) {
