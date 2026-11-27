@@ -14,6 +14,8 @@ use crate::commands::{
 };
 use crate::error::StoreError;
 
+pub(crate) mod query;
+
 pub(crate) const SCHEMA_VERSION: i64 = 26;
 const COMMAND: &str = "DeclareWorkIntent";
 const CREATED_REVISION: Revision = Revision::new(1);
