@@ -337,6 +337,28 @@ fn retain_fixture_publication_project(store: &UnleashStore, project: ProjectId) 
     digest.parse().unwrap()
 }
 
+fn assert_derived_creation_absent(
+    store: &UnleashStore,
+    command: &CommandEnvelope,
+    actor: &ActorId,
+    scope: &HashSet<ProjectId>,
+) {
+    let draft = DraftId::from_uuid(command.aggregate_id);
+    let project = command.project_id.unwrap();
+    let missing = store
+        .get_derived_workflow_draft_snapshot(draft, project, Some(scope))
+        .unwrap_err();
+    assert_eq!(missing.error_code(), ErrorCode::NotFoundOrHidden);
+    let missing = store
+        .get_workflow_draft_snapshot(draft, project, Some(scope))
+        .unwrap_err();
+    assert_eq!(missing.error_code(), ErrorCode::NotFoundOrHidden);
+    let missing = store
+        .inspect_command_receipt(actor, command.command_id)
+        .unwrap_err();
+    assert_eq!(missing.error_code(), ErrorCode::NotFoundOrHidden);
+}
+
 // T-F006-010 / AC-F006-010 / REQ-COMP-010
 #[test]
 fn t_f006_010_published_version_draft_preserves_origin_bytes_and_receipt_after_reopen() {
@@ -347,10 +369,12 @@ fn t_f006_010_published_version_draft_preserves_origin_bytes_and_receipt_after_r
         AgentLevel::N,
         |_, _, _| {},
     );
+    let unscoped_digest = fixture.plan.definition_hash;
     let store = fixture.store;
     let project = run.project_id.unwrap();
     create_project(&store, OTHER_PROJECT, 0x6660);
     let digest = retain_fixture_publication_project(&store, project);
+    assert_ne!(digest, unscoped_digest);
     let bytes = store.read_verified_object_bytes(digest).unwrap();
     let source = CreateRunSource::WorkflowVersion {
         id: "workflow.merge-only".to_owned(),
@@ -375,7 +399,7 @@ fn t_f006_010_published_version_draft_preserves_origin_bytes_and_receipt_after_r
     foreign.project_id = Some(OTHER_PROJECT);
     foreign.aggregate_id = OTHER_DRAFT.as_uuid();
     let denied = store
-        .create_workflow_draft_from_version(foreign, caller.clone(), Some(&other_scope))
+        .create_workflow_draft_from_version(foreign.clone(), caller.clone(), Some(&other_scope))
         .unwrap_err();
     assert!(
         matches!(
@@ -384,12 +408,25 @@ fn t_f006_010_published_version_draft_preserves_origin_bytes_and_receipt_after_r
         ),
         "la source hors de la portée doit être refusée, reçu {denied:?}"
     );
-    let absent = store
-        .get_derived_workflow_draft_snapshot(OTHER_DRAFT, OTHER_PROJECT, Some(&other_scope))
-        .unwrap_err();
-    assert_eq!(absent.error_code(), ErrorCode::NotFoundOrHidden);
+    assert_derived_creation_absent(&store, &foreign, &caller.actor_id, &other_scope);
 
     let allowed = HashSet::from([project]);
+    // La publication historique de la fixture F005 conserve ses octets mais n'a aucun projet source.
+    let mut unscoped = command.clone();
+    unscoped.request_id = RequestId::from_u128(0x6663);
+    unscoped.command_id = CommandId::from_u128(0x6663);
+    let mut old_source = source.clone();
+    let CreateRunSource::WorkflowVersion {
+        digest: old_hash, ..
+    } = &mut old_source;
+    *old_hash = unscoped_digest;
+    unscoped.payload = serde_json::from_value(json!({"source": old_source})).unwrap();
+    let missing = store
+        .create_workflow_draft_from_version(unscoped.clone(), caller.clone(), None)
+        .unwrap_err();
+    assert_eq!(missing.error_code(), ErrorCode::NotFoundOrHidden);
+    assert_derived_creation_absent(&store, &unscoped, &caller.actor_id, &allowed);
+
     let outcome = store
         .create_workflow_draft_from_version(command.clone(), caller.clone(), Some(&allowed))
         .unwrap();

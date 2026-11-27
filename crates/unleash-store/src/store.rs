@@ -825,7 +825,21 @@ impl UnleashStore {
         let activation = crate::workflow_activation::validate_identity(request)?;
         let assignment = crate::task_assignment::validate_identity(request)?;
         let workflow = crate::workflow_validation::validate_identity(request)?;
-        if !configuration && !validation && !connect && !activation && !assignment && !workflow {
+        let draft = matches!(
+            &request.mutation,
+            crate::commands::CommandMutation::CreateWorkflowDraftFromVersion(_)
+        );
+        if draft {
+            crate::workflow_draft::validate_identity(request)?;
+        }
+        if !configuration
+            && !validation
+            && !connect
+            && !activation
+            && !assignment
+            && !workflow
+            && !draft
+        {
             return Ok(None);
         }
         let lookup = || {
@@ -843,7 +857,9 @@ impl UnleashStore {
         if let Some(receipt) = lookup()? {
             return Ok(Some(CommitOutcome::IdempotentReplay(receipt)));
         }
-        let verified = if workflow {
+        let verified = if draft {
+            crate::workflow_draft::derived::verify_published(self, request)
+        } else if workflow {
             crate::workflow_validation::verify_prepared(request)
         } else if assignment {
             crate::task_assignment::verify_published(self, request)

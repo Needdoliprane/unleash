@@ -199,6 +199,7 @@ pub use broker_phases::{
 };
 
 pub use workflow_activation::WorkflowTaskActivationPlan;
+pub use workflow_draft::derived::{DerivedWorkflowDraftProjection, PreparedDerivedWorkflowDraft};
 pub use workflow_run_creation::PreparedRunPublication;
 pub use workflow_run_projection::WorkflowRunProjection;
 pub use workflow_run_start::PreparedRunStart;
