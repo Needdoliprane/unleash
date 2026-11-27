@@ -1,12 +1,17 @@
-//! Déclaration d’intention de travail et rejeu durable (T-F009-005).
+//! Déclaration d’intention et observation du registre projet (T-F009-005).
 
 use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 
 use serde_json::{Value, json};
-use unleash_client::{ClientConfig, UnleashClient};
+use unleash_client::{ClientConfig, ClientError, UnleashClient};
 use unleash_daemon::{DaemonConfig, DaemonHandle, DaemonStartOutcome, UnleashDaemon};
 use unleash_domain::{CommandId, ProjectId, RequestId, Revision};
-use unleash_protocol::{ClientKind, CommandEnvelope, ProtocolVersion, ReceiptState};
+use unleash_protocol::{
+    ClientKind, CommandEnvelope, CommandReceipt, ErrorCode, ProtocolVersion, ReasonCode,
+    ReceiptState,
+};
+use unleash_store::{StoreConfig, UnleashStore, WriteCriticality};
 use unleash_testkit::local_test_dir;
 use uuid::Uuid;
 
@@ -145,5 +150,252 @@ async fn t_f009_005_replays_one_durable_work_intent() -> Result<(), Box<dyn std:
             "event_count": 1,
         })
     );
+    Ok(())
+}
+
+fn discovery_config(data: &Path, rendezvous: &Path) -> std::io::Result<DaemonConfig> {
+    std::fs::set_permissions(rendezvous, std::fs::Permissions::from_mode(0o700))?;
+    Ok(DaemonConfig {
+        data_root: Some(data.to_path_buf()),
+        rendezvous_dir: Some(rendezvous.to_path_buf()),
+        ..DaemonConfig::default()
+    })
+}
+
+async fn declare_registry_intent(
+    client: &mut UnleashClient,
+    project: ProjectId,
+) -> Result<CommandReceipt, Box<dyn std::error::Error>> {
+    let create = command(
+        client,
+        project,
+        0xf009_2020,
+        project.as_uuid(),
+        "CreateProject",
+        json!({"name": "F009 registre projet", "weight": 1}),
+    );
+    assert_eq!(
+        client.send_command(&create).await?.state,
+        ReceiptState::Completed
+    );
+
+    let declare = command(
+        client,
+        project,
+        0xf009_2030,
+        Uuid::from_u128(0xf009_2031),
+        "DeclareWorkIntent",
+        json!({
+            "category": "technical_resource",
+            "objective": "Documenter une procédure locale",
+            "mission_id": null,
+            "constraints": [],
+            "deadline_at": null
+        }),
+    );
+    let intent = client.send_command(&declare).await?;
+    assert_eq!(intent.state, ReceiptState::Completed);
+    assert_eq!(intent.aggregate_id, declare.aggregate_id);
+    assert_eq!(intent.new_revision, Revision::new(1));
+    Ok(intent)
+}
+
+fn discover_project_registry(
+    client: &UnleashClient,
+    project: ProjectId,
+    intent: &CommandReceipt,
+) -> (CommandEnvelope, Value) {
+    let scope = json!({
+        "project_id": project,
+        "repo_ids": [],
+        "source_binding_ids": [],
+        "registry_scopes": ["project"]
+    });
+    let discover = command(
+        client,
+        project,
+        0xf009_2040,
+        Uuid::from_u128(0xf009_2041),
+        "DiscoverResources",
+        json!({
+            "intent_id": intent.aggregate_id,
+            "intent_revision": intent.new_revision,
+            "resource_kinds": ["technical_resource"],
+            "query": "procédure locale documentée",
+            "scope": scope,
+            "consumer_context_ref": null,
+            "include_unmerged": false,
+            "required_freshness": "current",
+            "limit": 20
+        }),
+    );
+    (discover, scope)
+}
+
+// T-F009-005 / AC-F009-005 / REQ-KNOW-005
+#[tokio::test]
+async fn t_f009_005_records_the_visited_empty_project_registry()
+-> Result<(), Box<dyn std::error::Error>> {
+    let data = local_test_dir("f009-query-data")?;
+    let rendezvous = local_test_dir("f009-query-rdv")?;
+    let (daemon, mut client) = start(discovery_config(data.path(), rendezvous.path())?).await;
+    let project = ProjectId::from_u128(0xf009_2010);
+    let intent = declare_registry_intent(&mut client, project).await?;
+    let (discover, scope) = discover_project_registry(&client, project, &intent);
+    let receipt = client.send_command(&discover).await?;
+    assert_eq!(receipt.state, ReceiptState::Completed);
+    assert_eq!(receipt.command_id, discover.command_id);
+    assert_eq!(receipt.aggregate_id, discover.aggregate_id);
+    assert_eq!(receipt.new_revision, Revision::new(1));
+    let result_ref = format!("discovery-query:{}", discover.aggregate_id);
+    assert_eq!(receipt.result_ref.as_deref(), Some(result_ref.as_str()));
+
+    drop(client);
+    daemon.shutdown_graceful("F009 recherche engagée").await?;
+    drop(daemon);
+    let db = rusqlite::Connection::open_with_flags(
+        StoreConfig::new(data.path()).db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    assert_recorded_empty_project_registry(&db, project, &intent, &receipt, &scope)
+}
+
+fn assert_recorded_empty_project_registry(
+    db: &rusqlite::Connection,
+    project: ProjectId,
+    intent: &CommandReceipt,
+    receipt: &CommandReceipt,
+    scope: &Value,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (page_json, observed_at_ms, entries, queries): (String, i64, i64, i64) = db.query_row(
+        "SELECT q.page_json, q.observed_at_ms,
+                (SELECT COUNT(*) FROM registry_entries
+                  WHERE entry_kind='technical_resource' AND scope_kind='project'
+                    AND scope_owner_key=q.project_id),
+                (SELECT COUNT(*) FROM discovery_queries)
+         FROM discovery_queries q
+         JOIN work_intents i ON i.intent_id=q.intent_id AND i.project_id=q.project_id
+             AND i.revision=q.intent_revision AND i.owner_principal_id=q.owner_principal_id
+             AND i.authority_generation=q.authority_generation
+         JOIN command_receipts r ON r.receipt_id=q.command_receipt_id AND r.command_id=q.command_id
+             AND r.authority_generation=q.authority_generation
+         JOIN principals p ON p.principal_id=q.owner_principal_id AND p.actor_id=r.actor_id
+         JOIN projects s ON s.project_id=q.project_id AND s.revision=q.project_revision
+         WHERE q.query_id=?1 AND q.project_id=?2 AND i.intent_id=?3 AND i.command_receipt_id=?4
+             AND q.intent_revision=?5 AND r.receipt_id=?6 AND r.command_id=?7 AND r.state='completed'
+             AND q.mission_id IS NULL AND q.mission_revision IS NULL",
+        rusqlite::params![
+            receipt.aggregate_id.to_string(),
+            project.to_string(),
+            intent.aggregate_id.to_string(),
+            intent.receipt_id.to_string(),
+            i64::try_from(intent.new_revision.as_u64())?,
+            receipt.receipt_id.to_string(),
+            receipt.command_id.to_string(),
+        ],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    )?;
+    assert_eq!(entries, 0, "le registre projet visité est réellement vide");
+    assert_eq!(queries, 1, "une seule recherche durable est attendue");
+    assert_eq!(observed_at_ms, receipt.accepted_at.timestamp_millis());
+    let page: Value = serde_json::from_str(&page_json)?;
+    let observed_at = page
+        .pointer("/coverage/registry_observations/0/observed_at")
+        .and_then(Value::as_str)
+        .ok_or("la couverture doit dater la visite du registre")?;
+    assert_eq!(
+        chrono::DateTime::parse_from_rfc3339(observed_at)?.timestamp_millis(),
+        observed_at_ms
+    );
+    assert_eq!(
+        page.get("coverage"),
+        Some(&json!({
+            "status": "complete",
+            "scope": scope,
+            "limitations": [],
+            "registry_observations": [{
+                "entry_kind": "technical_resource",
+                "scope_kind": "project",
+                "scope_owner_key": project,
+                "observed_at": observed_at,
+            }]
+        }))
+    );
+    assert_eq!(page.get("results"), Some(&json!([])));
+    assert_eq!(page.get("next_cursor"), Some(&Value::Null));
+    Ok(())
+}
+
+// REQ-KNOW-005 : un registre renseigné sans projection disponible ne produit aucune recherche.
+#[tokio::test]
+async fn t_f009_005_refuses_a_populated_project_registry_without_recording_a_search()
+-> Result<(), Box<dyn std::error::Error>> {
+    let data = local_test_dir("f009-query-populated")?;
+    let rendezvous = local_test_dir("f009-query-populated-rdv")?;
+    let config = discovery_config(data.path(), rendezvous.path())?;
+    let project = ProjectId::from_u128(0xf009_3010);
+    let (daemon, mut client) = start(config.clone()).await;
+    let intent = declare_registry_intent(&mut client, project).await?;
+    drop(client);
+    daemon
+        .shutdown_graceful("F009 registre à renseigner")
+        .await?;
+    drop(daemon);
+
+    let store_config = StoreConfig::new(data.path());
+    let db_path = store_config.db_path.clone();
+    tokio::task::spawn_blocking(move || {
+        let store = UnleashStore::open(store_config)?;
+        let inserted = store.execute_in_writer_tx(WriteCriticality::Normal, move |tx, _| {
+            tx.execute(
+                "INSERT INTO registry_entries
+                 (entry_kind, scope_kind, scope_owner_key, entry_id, state, revision)
+                 VALUES ('technical_resource', 'project', ?1, 'fixture-tech-f009', 'active', 1)",
+                [project.to_string()],
+            )?;
+            Ok(())
+        });
+        store.shutdown()?;
+        inserted
+    })
+    .await??;
+
+    let (daemon, mut client) = start(config).await;
+    let (discover, _) = discover_project_registry(&client, project, &intent);
+    let outcome = client.send_command(&discover).await;
+    assert!(
+        matches!(
+            &outcome,
+            Err(ClientError::Remote(error))
+                if error.code == ErrorCode::CapabilityDenied
+                    && error.reason_code == Some(ReasonCode::CapabilityUnavailable)
+                    && error.command_id == Some(discover.command_id)
+        ),
+        "refus de capacité attendu pour la recherche, obtenu {outcome:?}"
+    );
+    drop(client);
+    daemon.shutdown_graceful("F009 recherche refusée").await?;
+    drop(daemon);
+
+    let command_id = discover.command_id;
+    let counts: (i64, i64, i64, i64) = tokio::task::spawn_blocking(move || {
+        let db = rusqlite::Connection::open_with_flags(
+            db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        db.query_row(
+            "SELECT
+                (SELECT COUNT(*) FROM registry_entries WHERE scope_owner_key=?1
+                  AND scope_kind='project' AND entry_kind='technical_resource'),
+                (SELECT COUNT(*) FROM discovery_queries WHERE project_id=?1),
+                (SELECT COUNT(*) FROM command_receipts WHERE command_id=?2),
+                (SELECT COUNT(*) FROM events WHERE event_type='DiscoveryQueryRecorded'
+                  AND command_id=?2)",
+            rusqlite::params![project.to_string(), command_id.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+    })
+    .await??;
+    assert_eq!(counts, (1, 0, 0, 0), "registre, page, reçu et événement");
     Ok(())
 }

@@ -37,7 +37,11 @@ pub use canonical::{
     canonical_sha256, canonicalize_to_string, canonicalize_to_vec, compute_command_digest_v2,
 };
 pub use codec::{FrameBuffer, MAX_FRAME_BYTES, read_frame, write_frame};
-pub use discovery::{DeclareWorkIntentPayload, DiscoveryPayloadError, DiscoveryResourceKind};
+pub use discovery::{
+    DeclareWorkIntentPayload, DiscoverResourcesPayload, DiscoveryPayloadError,
+    DiscoveryResourceKind, DiscoveryScope, RegistryScope, RequiredFreshness,
+    discovery_query_result_ref,
+};
 pub use envelopes::{
     AdminProof, AssignTaskPayload, ClientKind, ClientUploadSegment, CommandEnvelope,
     CommandReceipt, CommandReceiptInspection, DiagnosticHelloResponse, DiagnosticMode,

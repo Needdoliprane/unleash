@@ -13,7 +13,7 @@ use unleash_domain::{
 };
 use unleash_protocol::{
     CommandEnvelope, CommandReceipt, CommandReceiptInspection, DeclareWorkIntentPayload,
-    EventCausationKind, ReceiptState, Sensitivity,
+    DiscoverResourcesPayload, EventCausationKind, ReceiptState, Sensitivity,
 };
 use uuid::Uuid;
 
@@ -96,6 +96,8 @@ pub enum AggregateKind {
     WorkflowValidationReport,
     /// Intention de travail déclarée avant une découverte (`work_intents`).
     DiscoveryIntent,
+    /// Observation durable de la recherche (`discovery_queries`).
+    DiscoveryQuery,
 }
 
 impl AggregateKind {
@@ -131,6 +133,7 @@ impl AggregateKind {
             Self::WorkflowDraft => "workflow_draft",
             Self::WorkflowValidationReport => "workflow_validation_report",
             Self::DiscoveryIntent => "discovery_intent",
+            Self::DiscoveryQuery => "discovery_query",
         }
     }
 }
@@ -670,6 +673,8 @@ pub enum CommandMutation {
     },
     /// Déclare une intention de travail avec son reçu (F009).
     DeclareWorkIntent(Box<DeclareWorkIntentPayload>),
+    /// Observe et conserve une page de découverte pour une intention déclarée.
+    DiscoverResources(Box<DiscoverResourcesPayload>),
 }
 
 /// Événement à journaliser dans la même transaction que la mutation.
@@ -1050,6 +1055,7 @@ pub(crate) fn tx_commit_command(
     crate::workflow_draft::validate_identity(req)?;
     crate::workflow_validation::validate_identity(req)?;
     crate::discovery::validate_identity(req)?;
+    crate::discovery::query::validate_identity(req)?;
     crate::mission_scope::validate_identity(req)?;
     crate::terminal_allocations::validate_command(tx, req)?;
 
@@ -1739,6 +1745,14 @@ fn apply_command_mutation(
     match mutation {
         CommandMutation::DeclareWorkIntent(payload) => {
             let event = crate::discovery::declare_intent_tx(
+                tx, daemon, now_ms, receipt_id, envelope, actor_id, payload,
+            )?;
+            let revision = event.aggregate_revision;
+            generated_events.push(event);
+            Ok(revision)
+        }
+        CommandMutation::DiscoverResources(payload) => {
+            let event = crate::discovery::query::commit_tx(
                 tx, daemon, now_ms, receipt_id, envelope, actor_id, payload,
             )?;
             let revision = event.aggregate_revision;
