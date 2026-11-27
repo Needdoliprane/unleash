@@ -14,7 +14,7 @@ use std::sync::{
 };
 
 use serde_json::{Value, json};
-use unleash_domain::{ActorId, AgentLevel, ProjectId, Revision};
+use unleash_domain::{ActorId, AgentLevel, ProjectId, Revision, Sha256Digest};
 use unleash_protocol::CommandEnvelope;
 use unleash_store::{
     CallerAuthority, CommitOutcome, CutpointObserver, StoreConfig, StoreCutpoint, StoreError,
@@ -160,17 +160,81 @@ fn t_f005_run_preparation_requires_the_mandate_and_current_publication() {
 
 #[test]
 fn t_f007_validation_registry_snapshot_lists_eligible_published_versions() {
+    use unleash_store::WorkflowValidationRegistryScope::{Global, Project};
+
     let directory = local_test_dir("f007-workflow-validation-registry").unwrap();
     let (fixture, command, caller) = prepare(StoreConfig::new(directory.path()));
     let project = command.project_id.unwrap();
-    let owner = project.to_string();
-    let owner = owner.as_str();
-    let other = create_other_registry_project(&fixture, caller.actor_id);
-    let other_owner = other.to_string();
+    let expected_global_digests = publish_registry_homonyms(&fixture, caller.actor_id);
 
+    let store = &fixture.store;
+    let entries = store
+        .read_workflow_validation_registry_entries(project)
+        .unwrap();
+    let identities = entries
+        .iter()
+        .map(|entry| {
+            (
+                entry.entry_kind.as_str(),
+                entry.scope,
+                entry.entry_id.as_str(),
+                entry.version,
+                entry.registry_version_id.as_str(),
+            )
+        })
+        .collect::<Vec<_>>();
+    let project_scope = Project(project);
+    assert_eq!(
+        identities,
+        [
+            (
+                "contract",
+                project_scope,
+                "contract.fixture",
+                1,
+                "contract-v1"
+            ),
+            ("role", Global, "role.fixture", 2, "global-role-v2"),
+            ("role", Global, "role.fixture", 10, "global-role-v10"),
+            ("role", project_scope, "role.fixture", 1, "role-v1"),
+            ("skill", project_scope, "skill.fixture", 1, "skill-v1"),
+        ]
+    );
+    let global_digests = entries
+        .iter()
+        .filter(|entry| entry.scope == Global)
+        .map(|entry| entry.content_hash)
+        .collect::<Vec<_>>();
+    assert_eq!(global_digests, expected_global_digests);
+
+    store
+        .execute_in_writer_tx(WriteCriticality::Normal, |tx, _| {
+            tx.execute(
+                "UPDATE registry_versions SET publication_state='revoked' WHERE registry_version_id='skill-v1'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let expected = entries
+        .into_iter()
+        .filter(|entry| entry.registry_version_id.as_str() != "skill-v1")
+        .collect::<Vec<_>>();
+    assert_eq!(
+        store
+            .read_workflow_validation_registry_entries(project)
+            .unwrap(),
+        expected
+    );
+    fixture.store.shutdown().unwrap();
+}
+
+fn publish_registry_homonyms(fixture: &Fixture, actor_id: ActorId) -> [Sha256Digest; 2] {
+    let other = create_other_registry_project(fixture, actor_id);
+    let other_owner = other.to_string();
     let publish = |scope: (&str, &str), version_id: &str, version: u32, scope_value: Value| {
         workflow_run::publish_scoped_fixture_version(
-            &fixture,
+            fixture,
             OWNER,
             "role",
             scope,
@@ -202,82 +266,7 @@ fn t_f007_validation_registry_snapshot_lists_eligible_published_versions() {
         1,
         json!({"kind": "project", "owner_id": other}),
     );
-
-    let store = &fixture.store;
-    let entries = store
-        .read_workflow_validation_registry_entries(project)
-        .unwrap();
-    let identities = entries
-        .iter()
-        .map(|entry| {
-            (
-                entry.entry_kind.as_str(),
-                entry.scope_kind.as_str(),
-                entry.scope_owner_key.as_str(),
-                entry.entry_id.as_str(),
-                entry.version,
-                entry.registry_version_id.as_str(),
-            )
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(
-        identities,
-        [
-            (
-                "contract",
-                "project",
-                owner,
-                "contract.fixture",
-                1,
-                "contract-v1"
-            ),
-            (
-                "role",
-                "global",
-                "global",
-                "role.fixture",
-                2,
-                "global-role-v2"
-            ),
-            (
-                "role",
-                "global",
-                "global",
-                "role.fixture",
-                10,
-                "global-role-v10"
-            ),
-            ("role", "project", owner, "role.fixture", 1, "role-v1"),
-            ("skill", "project", owner, "skill.fixture", 1, "skill-v1"),
-        ]
-    );
-    let global_digests = entries
-        .iter()
-        .filter(|entry| entry.scope_kind == "global")
-        .map(|entry| entry.content_hash)
-        .collect::<Vec<_>>();
-    assert_eq!(global_digests, [global_v2, global_v10]);
-
-    store
-        .execute_in_writer_tx(WriteCriticality::Normal, |tx, _| {
-            tx.execute(
-                "UPDATE registry_versions SET publication_state='revoked' WHERE registry_version_id='skill-v1'",
-                [],
-            )?;
-            Ok(())
-        })
-        .unwrap();
-    let expected = entries
-        .into_iter()
-        .filter(|entry| entry.registry_version_id != "skill-v1")
-        .collect::<Vec<_>>();
-    assert_eq!(
-        store
-            .read_workflow_validation_registry_entries(project)
-            .unwrap(),
-        expected
-    );
-    fixture.store.shutdown().unwrap();
+    [global_v2, global_v10]
 }
 
 fn create_other_registry_project(fixture: &Fixture, actor_id: ActorId) -> ProjectId {

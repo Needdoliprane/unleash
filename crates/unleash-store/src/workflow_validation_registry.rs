@@ -4,21 +4,52 @@ use unleash_domain::{ProjectId, Sha256Digest};
 
 use crate::{StoreError, UnleashStore, workflow_run_plan::parse_hash};
 
+/// Logical identifier inside a qualified registry namespace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegistryEntryKey(String);
+
+impl RegistryEntryKey {
+    /// Exact logical key from the registry.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Text identity of a persisted registry version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegistryVersionKey(String);
+
+impl RegistryVersionKey {
+    /// Exact version key from the registry.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Scope of a registry version available for workflow validation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkflowValidationRegistryScope {
+    /// Global scope with the canonical owner key `global`.
+    Global,
+    /// Scope of this exact project.
+    Project(ProjectId),
+}
+
 /// One published version with its qualified registry identity and content digest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkflowValidationRegistryEntry {
     /// Registry namespace of the entry, such as role or skill.
     pub entry_kind: String,
-    /// Scope kind of the entry.
-    pub scope_kind: String,
-    /// Exact owner key of the scope. The global owner key is `global`.
-    pub scope_owner_key: String,
+    /// Scope of the qualified entry.
+    pub scope: WorkflowValidationRegistryScope,
     /// Logical identifier within the qualified namespace.
-    pub entry_id: String,
+    pub entry_id: RegistryEntryKey,
     /// Numeric version of that entry.
     pub version: u64,
     /// Durable identity of the published version.
-    pub registry_version_id: String,
+    pub registry_version_id: RegistryVersionKey,
     /// SHA-256 digest of the retained bundle.
     pub content_hash: Sha256Digest,
 }
@@ -53,17 +84,26 @@ impl UnleashStore {
             let mut rows = statement.query([project.to_string()])?;
             let mut entries = Vec::new();
             while let Some(row) = rows.next()? {
+                let scope_kind: String = row.get(1)?;
+                let scope = match scope_kind.as_str() {
+                    "global" => WorkflowValidationRegistryScope::Global,
+                    "project" => WorkflowValidationRegistryScope::Project(project),
+                    _ => {
+                        return Err(StoreError::InvariantViolation(
+                            "invalid workflow validation registry scope".to_owned(),
+                        ));
+                    }
+                };
                 let version = u64::try_from(row.get::<_, i64>(4)?).map_err(|_| {
                     StoreError::InvariantViolation("invalid published registry version".to_owned())
                 })?;
                 let content_hash: String = row.get(6)?;
                 entries.push(WorkflowValidationRegistryEntry {
                     entry_kind: row.get(0)?,
-                    scope_kind: row.get(1)?,
-                    scope_owner_key: row.get(2)?,
-                    entry_id: row.get(3)?,
+                    scope,
+                    entry_id: RegistryEntryKey(row.get(3)?),
                     version,
-                    registry_version_id: row.get(5)?,
+                    registry_version_id: RegistryVersionKey(row.get(5)?),
                     content_hash: parse_hash(&content_hash)?,
                 });
             }

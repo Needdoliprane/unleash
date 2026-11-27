@@ -201,6 +201,9 @@ pub use workflow_activation::WorkflowTaskActivationPlan;
 pub use workflow_run_creation::PreparedRunPublication;
 pub use workflow_run_projection::WorkflowRunProjection;
 pub use workflow_run_start::PreparedRunStart;
-pub use workflow_validation_registry::WorkflowValidationRegistryEntry;
+pub use workflow_validation_registry::{
+    RegistryEntryKey, RegistryVersionKey, WorkflowValidationRegistryEntry,
+    WorkflowValidationRegistryScope,
+};
 
 pub use task_assignment::PreparedTaskAssignment;
