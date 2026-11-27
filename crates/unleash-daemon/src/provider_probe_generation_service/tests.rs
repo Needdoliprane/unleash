@@ -40,7 +40,13 @@ use unleash_model_router::{
 };
 use unleash_protocol::{
     ClientKind, CommandEnvelope, EventCursor, EventEnvelope, ProtocolVersion, ProviderTestLimits,
-    ProviderTestPhase, ReceiptState, canonical_sha256,
+    ProviderTestPhase, ReceiptState, canonical_sha256, canonicalize_to_vec,
+    provider_probe::{
+        OllamaChatPlacement, OllamaChatPreparationAuthorization, OllamaChatPreparationError,
+        OllamaChatPreparationInputs, OllamaChatPreparationRefusal, OllamaChatRequestBinding,
+        admitted_ollama_chat_digest, check_admitted_ollama_chat_preparation, ollama_chat_body,
+        owned_loopback_request_digest,
+    },
 };
 use unleash_store::{
     AdmissionCommit, AdmissionUnit, AggregateKind, BrokerActionReceipt, BrokerActionSnapshot,
@@ -644,6 +650,112 @@ impl GenerationStartEvents {
 fn t_f012_015_preparation_releases_only_with_definitive_proof() -> TestResult {
     assert_generic_preparation_error_holds_admission()?;
     assert_definitive_preparation_refusal_disposes_admission()
+}
+
+#[test]
+fn t_f012_015_preparation_refusal_rejects_foreign_request_proof() -> TestResult {
+    let fixture = GenerationFixture::admitted()?;
+    let store = &fixture.store;
+    let admission = &fixture.admission;
+    let GenerationAuthorization { outcome, .. } = fixture
+        .runtime
+        .block_on(authorize_admitted_generation(store, admission))?;
+    let AuthorizationOutcome::Authorized(authorized) = outcome else {
+        return Err("fixture generation should be authorized".into());
+    };
+    let decision = crate::broker_journal::decision(&authorized)?;
+    let binding = admission
+        .inputs
+        .managed_transport
+        .ok_or("admitted managed request digest missing")?;
+    let AdmissionUnit::Probe(probe) = admission.commit.unit else {
+        return Err("fixture admission must belong to the generation probe".into());
+    };
+    let before = store
+        .inspect_broker_action(decision.action_id)?
+        .ok_or("durable generation decision missing")?;
+    assert_eq!(before.state, ActionState::Authorized);
+    assert_eq!(before.evaluation_id, decision.evaluation_id);
+    assert_eq!(decision.payload_digest, admission.inputs.probe.payload_digest());
+
+    let proof = foreign_generation_request_proof(&decision)?;
+    assert_eq!(proof.action_id(), decision.action_id);
+    assert_eq!(proof.evaluation_id(), decision.evaluation_id);
+    assert_eq!(proof.decision_digest(), canonical_sha256(&decision)?);
+    assert_ne!(proof.request_digest(), binding.request_digest);
+
+    let association = admission.bind_definitive_preparation_refusal(decision, proof);
+    assert!(
+        matches!(association, Err(StoreError::EvidenceUnavailable(_))),
+        "the proof must belong to the admitted request: {association:?}",
+    );
+    let after = store
+        .inspect_broker_action(before.action_id)?
+        .ok_or("durable generation decision missing after proof rejection")?;
+    assert_eq!(after, before);
+    assert!(generation_action_events(store, &before)?.is_empty());
+    assert_generation_has_no_dispatch(store, before.action_id)?;
+    assert_probe_admission_held(store, probe)
+}
+
+fn foreign_generation_request_proof(
+    decision: &BrokerAuthorizationDecision,
+) -> TestResult<OllamaChatPreparationRefusal> {
+    let mut document = ollama_chat_body("inert-fixture", "OK", 1, &BTreeMap::new());
+    *document
+        .pointer_mut("/messages/0/content")
+        .ok_or("missing fixture prompt")? = json!(7);
+    let body = canonicalize_to_vec(&document)?;
+    let placement = OllamaChatPlacement {
+        endpoint: "http://127.0.0.1:11434/api/chat".into(),
+        boot_identity: "fixture-boot".into(),
+        process_id: 20,
+        process_start_identity: "fixture-child".into(),
+        evidence_digest: Sha256Digest::from_bytes(b"fixture placement"),
+        admission_digest: Sha256Digest::from_bytes(b"fixture admission"),
+        valid_until_ms: TimestampMs::new(20_000),
+    };
+    let peer_endpoint = "127.0.0.1:11434".parse()?;
+    let peer_identity = json!({
+        "pid": placement.process_id,
+        "pgid": 10,
+        "owner_uid": 501,
+        "boot_identity": placement.boot_identity,
+        "start_identity": placement.process_start_identity,
+        "backend": "macos_proc_pidinfo",
+    });
+    let request = OllamaChatRequestBinding {
+        endpoint: &placement.endpoint,
+        profile_id: "00000000-0000-4000-8000-000000000019",
+        profile_version: 1,
+        profile_digest: Sha256Digest::from_bytes(b"fixture profile"),
+        connect_ms: 1_000,
+        total_ms: 2_000,
+        body_digest: Sha256Digest::from_bytes(&body),
+    };
+    let owned = owned_loopback_request_digest(request.digest()?, peer_endpoint, &peer_identity)?;
+    let request_digest = admitted_ollama_chat_digest(owned, &placement)?;
+    let authorization = OllamaChatPreparationAuthorization {
+        action_id: decision.action_id,
+        evaluation_id: decision.evaluation_id,
+        decision_digest: canonical_sha256(decision)?,
+    };
+    let inputs = OllamaChatPreparationInputs {
+        request: &request,
+        placement: &placement,
+        peer_endpoint,
+        peer_identity: &peer_identity,
+        body: &body,
+    };
+    let Err(OllamaChatPreparationError::Definitive(proof)) = check_admitted_ollama_chat_preparation(
+        &authorization,
+        &authorization,
+        request_digest,
+        &inputs,
+    ) else {
+        return Err("the synthetic numeric prompt must yield a definitive refusal".into());
+    };
+    Ok(proof)
 }
 
 fn assert_generic_preparation_error_holds_admission() -> TestResult {
