@@ -373,23 +373,23 @@ fn t_f005_001_list_runs_dto_preserves_valid_page_boundaries() {
 fn t_f005_001_list_runs_dto_requires_objects() {
     let validator = definition_validator("workflow_run_list_response");
     let fixture: Value = serde_json::from_str(&dossier(RESPONSE_FIXTURE)).unwrap();
-    let page = &fixture["result"];
-    let entry = &page["items"][0];
+    let page = fixture.get("result").unwrap();
+    let entry = page.pointer("/items/0").unwrap();
     let page_array = json!([
-        page["project_id"],
-        page["items"],
-        page["next_cursor"],
-        page["coverage"],
+        page.get("project_id").unwrap(),
+        page.get("items").unwrap(),
+        page.get("next_cursor").unwrap(),
+        page.get("coverage").unwrap(),
     ]);
     let entry_array = json!([
-        entry["run_id"],
-        entry["mission_id"],
-        entry["workflow_version_id"],
-        entry["state"],
-        entry["revision"],
-        entry["purpose"],
+        entry.get("run_id").unwrap(),
+        entry.get("mission_id").unwrap(),
+        entry.get("workflow_version_id").unwrap(),
+        entry.get("state").unwrap(),
+        entry.get("revision").unwrap(),
+        entry.get("purpose").unwrap(),
     ]);
-    let coverage_array = json!([page["coverage"]["status"]]);
+    let coverage_array = json!([page.pointer("/coverage/status").unwrap()]);
 
     let mut accepted = Vec::new();
     for (pointer, array, accepted_alone) in [
@@ -407,7 +407,10 @@ fn t_f005_001_list_runs_dto_requires_objects() {
     ] {
         let mut response = fixture.clone();
         replace(&mut response, pointer, array);
-        assert!(!validator.is_valid(&response), "le schéma accepte {pointer}");
+        assert!(
+            !validator.is_valid(&response),
+            "le schéma accepte {pointer}"
+        );
         let result = response.get("result").unwrap().clone();
         let accepted_in_page = serde_json::from_value::<RunPage>(result).is_ok();
         if accepted_alone || accepted_in_page {
