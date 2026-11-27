@@ -156,11 +156,15 @@ impl<'a> Validation<'a> {
         {
             // Les identifiants déclarables ne contiennent ni ~ ni /.
             let node_id = token.replace("~1", "/").replace("~0", "~");
-            self.diagnose(pointer, LocalReferenceProblem::UnknownNode { node_id, root });
+            self.diagnose(
+                pointer,
+                LocalReferenceProblem::UnknownNode { node_id, root },
+            );
         }
     }
 
     fn diagnose(&mut self, pointer: String, problem: LocalReferenceProblem) {
-        self.diagnostics.push(LocalReferenceDiagnostic { pointer, problem });
+        self.diagnostics
+            .push(LocalReferenceDiagnostic { pointer, problem });
     }
 }
