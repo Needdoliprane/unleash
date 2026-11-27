@@ -1368,6 +1368,7 @@ async fn handle_command_frame(
         if matches!(
             prepared.req.mutation,
             CommandMutation::CreateMission { .. }
+                | CommandMutation::DeclareWorkIntent(_)
                 | CommandMutation::RequestBackup { .. }
                 | CommandMutation::PrepareTerminalAllocation { .. }
                 | CommandMutation::PrepareTerminalControl { .. }
@@ -1724,6 +1725,7 @@ async fn prepare_command_request(
     match cmd.command_type.as_str() {
         "CreateProject" => prepare_create_project(session, cmd),
         "CreateWorkflowDraft" => prepare_create_workflow_draft(session, cmd),
+        "DeclareWorkIntent" => prepare_declare_work_intent(session, cmd),
         "ReviseProject" => prepare_revise_project(session, cmd),
         "PurgeHistory" => prepare_purge_history(session, cmd),
         "RequestBackup" => prepare_request_backup(session, cmd),
@@ -2515,6 +2517,45 @@ fn prepare_create_workflow_draft(
                 project_id: project,
                 text_utf8: text.into_bytes(),
             },
+            events: Vec::new(),
+            capacity_reservations: Vec::new(),
+            budget_reservations: Vec::new(),
+        },
+        stop_reason: None,
+        stop_drain_timeout: None,
+    })
+}
+
+fn prepare_declare_work_intent(
+    session: &AuthenticatedSession,
+    cmd: CommandEnvelope,
+) -> Result<PreparedCommand, IpcError> {
+    let command_id = cmd.command_id;
+    let invalid = || {
+        IpcError::new(
+            ErrorCode::InvalidArgument,
+            None,
+            "DeclareWorkIntent requiert un projet, un agrégat et une proposition valides",
+            RetryClass::Never,
+        )
+        .with_command_id(command_id)
+    };
+    if cmd.project_id.is_none_or(|project| project.as_uuid().is_nil()) || cmd.aggregate_id.is_nil() {
+        return Err(invalid());
+    }
+    let payload: unleash_protocol::DeclareWorkIntentPayload =
+        serde_json::from_value(Value::Object(cmd.payload.clone())).map_err(|_| invalid())?;
+    Ok(PreparedCommand {
+        req: CommitCommandRequest {
+            actor_id: session.actor_id.clone(),
+            envelope: cmd,
+            target_aggregate: AggregateKind::DiscoveryIntent,
+            operation_id: None,
+            receipt_state: ReceiptState::Completed,
+            result_ref: None,
+            retention_days_override: None,
+            fence_assertion: None,
+            mutation: CommandMutation::DeclareWorkIntent(Box::new(payload)),
             events: Vec::new(),
             capacity_reservations: Vec::new(),
             budget_reservations: Vec::new(),

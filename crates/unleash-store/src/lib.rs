@@ -18,6 +18,7 @@ mod broker_writer;
 pub mod budgets;
 pub mod commands;
 pub mod config;
+mod discovery;
 pub mod error;
 pub mod events;
 pub mod fs_sync;

@@ -781,7 +781,7 @@ fn migration_v021_to_v022_keeps_every_backup_request_and_widens_the_closed_block
     ));
 }
 
-// T-F002-005 / REQ-PERSIST-005 / REQ-COMP-010
+// T-F002-005 / REQ-PERSIST-005 / REQ-COMP-010 / REQ-KNOW-005
 #[test]
 fn migration_v021_to_current_records_backup_and_draft_migrations()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -846,22 +846,34 @@ fn migration_v021_to_current_records_backup_and_draft_migrations()
                 25,
                 "v025_workflow_version_drafts".to_owned(),
                 "applied".to_owned(),
+                Some(backup_id.clone()),
+            ),
+            (
+                26,
+                "v026_work_intents".to_owned(),
+                "applied".to_owned(),
                 Some(backup_id),
             ),
         ],
-        "le registre doit retenir V022 à V025 avec la sauvegarde V021",
+        "le registre doit retenir V022 à V026 avec la sauvegarde V021",
     );
-    assert_eq!(upgraded.daemon_state()?.schema_version, 25);
+    assert_eq!(upgraded.daemon_state()?.schema_version, 26);
     let backup_sql = include_bytes!("../src/migrations/v022_backup_block_reasons.sql");
     let validation_sql = include_bytes!("../src/migrations/v024_workflow_validation.sql");
     let version_drafts_sql = include_bytes!("../src/migrations/v025_workflow_version_drafts.sql");
+    let work_intents_sql = include_bytes!("../src/migrations/v026_work_intents.sql");
     expected_checksums.extend([
         (22, Sha256Digest::from_bytes(backup_sql).to_string()),
         (23, DRAFT_CHECKSUM.to_owned()),
         (24, Sha256Digest::from_bytes(validation_sql).to_string()),
         (25, Sha256Digest::from_bytes(version_drafts_sql).to_string()),
+        (26, Sha256Digest::from_bytes(work_intents_sql).to_string()),
     ]);
     assert_eq!(migration_checksums(&upgraded)?, expected_checksums);
+    assert_eq!(
+        upgraded.read_snapshot(|db, _| scalar(db, "SELECT COUNT(*) FROM work_intents"))?,
+        0
+    );
     assert_eq!(
         upgraded.read_snapshot(|db, _| backup_request_rows(db, &fixture.order))?,
         fixture.rows
