@@ -203,14 +203,18 @@ async fn route() -> Route {
 }
 
 async fn route_with_role_policy(policy_id: Option<&'static str>) -> Route {
+    route_with_role_policy_and_config(policy_id, DaemonConfig::default()).await
+}
+
+async fn route_with_role_policy_and_config(
+    policy_id: Option<&'static str>,
+    mut config: DaemonConfig,
+) -> Route {
     let data = unleash_testkit::local_test_dir("f003-bundle-data").unwrap();
     let rendezvous = unleash_testkit::local_test_dir("f003-bundle-rdv").unwrap();
     std::fs::set_permissions(rendezvous.path(), PermissionsExt::from_mode(0o700)).unwrap();
-    let config = DaemonConfig {
-        data_root: Some(data.path().to_owned()),
-        rendezvous_dir: Some(rendezvous.path().to_owned()),
-        ..DaemonConfig::default()
-    };
+    config.data_root = Some(data.path().to_owned());
+    config.rendezvous_dir = Some(rendezvous.path().to_owned());
     let seed_dir = data.path().to_owned();
     let (mut create, caller) = tokio::task::spawn_blocking(move || seed(&seed_dir, policy_id))
         .await
@@ -1452,8 +1456,31 @@ fn invocation_query(id: u128, project: ProjectId, invocation: &str) -> QueryEnve
 
 /// Envoie l'`AssignTask` de la route puis rend l'invocation et sa projection.
 async fn assigned_invocation(route: &mut Route, query_id: u128) -> (String, Value) {
-    let project = route.assign.project_id.unwrap();
     let receipt = route.client.send_command(&route.assign).await.unwrap();
+    read_assigned_invocation(route, query_id, &receipt).await
+}
+
+/// Engage l'affectation par le Store pour isoler l'observateur dans le banc.
+async fn assigned_invocation_in_store(route: &mut Route, query_id: u128) -> (String, Value) {
+    let store = Arc::clone(&route.daemon.test_runtime_state().store);
+    let command = route.assign.clone();
+    let caller = route.caller.clone();
+    let outcome = tokio::task::spawn_blocking(move || store.assign_published_task(command, caller))
+        .await
+        .unwrap()
+        .unwrap();
+    let unleash_store::CommitOutcome::Committed(receipt) = outcome else {
+        panic!("the fixture must commit a new assignment");
+    };
+    read_assigned_invocation(route, query_id, &receipt).await
+}
+
+async fn read_assigned_invocation(
+    route: &mut Route,
+    query_id: u128,
+    receipt: &CommandReceipt,
+) -> (String, Value) {
+    let project = route.assign.project_id.unwrap();
     assert_eq!(receipt.state, ReceiptState::Accepted);
     let invocation = receipt
         .result_ref
@@ -1959,6 +1986,184 @@ async fn queues_the_first_task_from_start_run_and_recovers_its_receipt() {
         .unwrap();
 }
 
+// T-F003-005 — Le reçu IPC déclenche la preuve d'éligibilité pour l'invocation affectée.
+#[tokio::test]
+async fn t_f003_005_assignment_ipc_publishes_eligibility_for_its_queued_invocation() {
+    use std::time::{Duration, Instant};
+    use unleash_store::AdmissionUnit;
+
+    const POLICY: &str = "policy.admission-after-assignment";
+    const OBSERVATION_TIMEOUT: Duration = Duration::from_secs(3);
+    let mut route = route_with_role_policy(Some(POLICY)).await;
+    let preferred = configured_profile_reference(&mut route.client, &route.assign, PROFILE).await;
+    select_assignment_profile(&mut route, 0x5f03_0030, 0, &preferred).await;
+    let limits = json!({
+        "max_llm_calls": 0,
+        "max_output_tokens": 0,
+        "max_cost_microusd": 0,
+        "max_duration_seconds": 60,
+    });
+    let publication = publish_policy_version(
+        &mut route,
+        0x5f03_0031,
+        1,
+        POLICY,
+        &json!([preferred]),
+        &limits,
+    )
+    .await;
+
+    let (invocation, queued) = assigned_invocation(&mut route, 0x5f03_0032).await;
+    assert_eq!(queued["state"], "queued");
+    let id: InvocationId = invocation.parse().unwrap();
+    let bundle_hash = queued["effective_bundle_hash"].as_str().unwrap();
+    let bundle = stored_document(&route.daemon, bundle_hash).await;
+    assert_eq!(bundle["limits"], limits);
+    assert_eq!(
+        bundle["role_model_policy"]["policy_version_ref"],
+        json!(publication.result_ref.as_deref().unwrap())
+    );
+    assert_eq!(
+        bundle["effective_model_policy"]["preferred_profile_ref"],
+        preferred
+    );
+
+    let store = Arc::clone(&route.daemon.test_runtime_state().store);
+    let (candidate, observations) = tokio::task::spawn_blocking(move || {
+        let pool = store.global_execution_pool_id().unwrap();
+        let deadline = Instant::now() + OBSERVATION_TIMEOUT;
+        loop {
+            let snapshot = store.execution_admission_snapshot(pool).unwrap();
+            let candidate = snapshot
+                .queued
+                .into_iter()
+                .find(|entry| entry.unit == AdmissionUnit::Invocation(id));
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if candidate
+                .as_ref()
+                .is_some_and(|entry| entry.eligibility_evidence.is_some())
+                || remaining.is_zero()
+            {
+                break (candidate, snapshot.token.observations);
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(20)));
+        }
+    })
+    .await
+    .unwrap();
+    finish(route).await;
+
+    assert!(
+        candidate
+            .as_ref()
+            .is_some_and(|entry| entry.eligibility_evidence.is_some()),
+        "AssignTask yielded no eligibility evidence for {id} after {OBSERVATION_TIMEOUT:?}. Final scheduler candidate {candidate:?}, observation revision {observations}"
+    );
+}
+
+// T-F003-005 — Le reçu arrive pendant l'observation, qui garde le permis IPC.
+#[tokio::test]
+async fn t_f003_005_assignment_observation_holds_its_ipc_mutation_permit() {
+    use std::time::Duration;
+    use unleash_store::{CutpointObserver, StoreCutpoint};
+    use unleash_testkit::{Cutpoint, CutpointBarrier, CutpointController};
+
+    struct PreparationCutpoint(CutpointController);
+
+    impl CutpointObserver for PreparationCutpoint {
+        fn hit(&self, point: StoreCutpoint) -> Result<(), StoreError> {
+            if point == StoreCutpoint::C10aAfterPrepPin {
+                self.0
+                    .hit(Cutpoint::C10a)
+                    .map_err(|error| StoreError::CutpointInjected {
+                        cutpoint: Cutpoint::C10a.as_str().to_owned(),
+                        message: error.to_string(),
+                    })?;
+            }
+            Ok(())
+        }
+    }
+
+    struct ReleaseObservationPause(Arc<CutpointBarrier>);
+
+    impl Drop for ReleaseObservationPause {
+        fn drop(&mut self) {
+            self.0.release();
+        }
+    }
+
+    const POLICY: &str = "policy.assignment-observation-backpressure";
+    const WAIT: Duration = Duration::from_secs(3);
+    let cutpoints = CutpointController::new();
+    let config = DaemonConfig {
+        max_in_flight_mutations: 1,
+        store_overrides: crate::StoreOverrides {
+            cutpoints: Some(Arc::new(PreparationCutpoint(cutpoints.clone()))),
+            ..crate::StoreOverrides::default()
+        },
+        ..DaemonConfig::default()
+    };
+    let mut route = route_with_role_policy_and_config(Some(POLICY), config).await;
+    let preferred = configured_profile_reference(&mut route.client, &route.assign, PROFILE).await;
+    select_assignment_profile(&mut route, 0x5f03_0040, 0, &preferred).await;
+    publish_policy_version(
+        &mut route,
+        0x5f03_0041,
+        1,
+        POLICY,
+        &json!([preferred]),
+        &json!({
+            "max_llm_calls": 0,
+            "max_output_tokens": 0,
+            "max_cost_microusd": 0,
+            "max_duration_seconds": 60,
+        }),
+    )
+    .await;
+
+    // AssignTask prepares the context and bundle before the observer prepares its evidence.
+    let observation_hit = cutpoints.hit_count(Cutpoint::C10a) + 3;
+    let pause = ReleaseObservationPause(
+        cutpoints
+            .arm_barrier_on_hit(Cutpoint::C10a, observation_hit, Duration::from_secs(10))
+            .unwrap(),
+    );
+    let receipt = tokio::time::timeout(WAIT, route.client.send_command(&route.assign))
+        .await
+        .expect("AssignTask must answer independently of the paused observation")
+        .unwrap();
+    assert_eq!(receipt.state, ReceiptState::Accepted);
+    let barrier = Arc::clone(&pause.0);
+    tokio::task::spawn_blocking(move || barrier.wait_arrived(1, WAIT))
+        .await
+        .unwrap()
+        .expect("the observation must reach its preparation cutpoint");
+
+    let while_paused = tokio::time::timeout(WAIT, route.client.send_command(&route.assign)).await;
+    drop(pause);
+
+    let semaphore = Arc::clone(&route.daemon.test_runtime_state().in_flight_mutations);
+    let released = tokio::time::timeout(WAIT, semaphore.acquire_owned())
+        .await
+        .expect("finishing the observation must release the mutation permit")
+        .unwrap();
+    drop(released);
+    let replay = tokio::time::timeout(WAIT, route.client.send_command(&route.assign))
+        .await
+        .unwrap()
+        .unwrap();
+    finish(route).await;
+
+    let while_paused = while_paused.expect("a saturated mutation must answer without waiting");
+    assert!(
+        matches!(&while_paused, Err(ClientError::Remote(error))
+            if error.code == ErrorCode::ResourceBusy
+                && error.reason_code == Some(ReasonCode::Backpressure)),
+        "the paused observation must retain the IPC permit, got {while_paused:?}"
+    );
+    assert_eq!(replay, receipt);
+}
+
 // T-F003-005 — La politique publiée à zéro appel rend les quotas fournisseur inapplicables.
 #[tokio::test]
 async fn t_f003_005_observes_eligibility_of_the_exact_queued_assignment() {
@@ -1983,7 +2188,7 @@ async fn t_f003_005_observes_eligibility_of_the_exact_queued_assignment() {
         &bounds,
     )
     .await;
-    let (invocation, queued) = assigned_invocation(&mut route, 0x5f03_0012).await;
+    let (invocation, queued) = assigned_invocation_in_store(&mut route, 0x5f03_0012).await;
     assert_eq!(queued["state"], "queued");
     let id: InvocationId = invocation.parse().unwrap();
     let unit = AdmissionUnit::Invocation(id);
@@ -2097,7 +2302,7 @@ async fn t_f003_005_scheduler_rejects_proof_after_profile_reference_retirement()
         }),
     )
     .await;
-    let (invocation, queued) = assigned_invocation(&mut route, 0x5f03_0022).await;
+    let (invocation, queued) = assigned_invocation_in_store(&mut route, 0x5f03_0022).await;
     let id: InvocationId = invocation.parse().unwrap();
     let unit = AdmissionUnit::Invocation(id);
     let bundle_hash = queued["effective_bundle_hash"].as_str().unwrap();
