@@ -84,7 +84,8 @@ impl GenerationEvidence {
         if digest.as_prefixed_str() != hash {
             return Err(unavailable());
         }
-        let payload: ObservationPayload = serde_json::from_value(event).map_err(|_| unavailable())?;
+        let payload: ObservationPayload =
+            serde_json::from_value(event).map_err(|_| unavailable())?;
         let native = payload.managed_generation_observation;
         if native.schema_version != 1
             || native.action_id.to_string() != self.action_id
