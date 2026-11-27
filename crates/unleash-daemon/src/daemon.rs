@@ -360,6 +360,30 @@ impl DaemonHandle {
             .await
     }
 
+    /// Runs the tracked admission turn up to its durable result for in-process tests.
+    #[cfg(test)]
+    pub(crate) async fn run_invocation_admission_turn(
+        &self,
+        pool: unleash_domain::PoolId,
+        token: unleash_store::AdmissionSnapshotToken,
+        inputs: crate::execution_scheduler::ExecutionSchedulingInputs,
+    ) -> Result<unleash_store::AdmissionOutcome, crate::worker_launch::WorkerLaunchError> {
+        let runtime = self
+            .runtime
+            .upgrade()
+            .ok_or(crate::worker_launch::WorkerLaunchError::Draining)?;
+        runtime
+            .invocation_workers
+            .run_admission_turn(
+                Arc::clone(&runtime.store),
+                pool,
+                token,
+                inputs,
+                runtime.subscribe_drain_started(),
+            )
+            .await
+    }
+
     /// Déclenche un arrêt contrôlé et attend le rapport final de drainage.
     ///
     /// # Errors
