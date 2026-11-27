@@ -4,7 +4,9 @@
 #![expect(clippy::expect_used, reason = "Les fixtures du témoin sont fixes")]
 
 use serde_json::{Value, json};
-use unleash_harness::contract::{SchemaCheck, SchemaRuleError, SchemaVerdict, evaluate_schema_rule};
+use unleash_harness::contract::{
+    SchemaCheck, SchemaRuleError, SchemaVerdict, evaluate_schema_rule,
+};
 
 const INTEGRATION_SKILL: &str = include_str!("../../../.claude/examples/integration-skill.json");
 
@@ -49,8 +51,12 @@ fn evaluate(
         "source_missions": ["mission.fixture"],
         "target_ref": "refs/heads/fixture"
     });
-    let input_schema = skill.get("input_schema").expect("schéma d’entrée de la fixture");
-    let output_schema = skill.get("output_schema").expect("schéma de sortie de la fixture");
+    let input_schema = skill
+        .get("input_schema")
+        .expect("schéma d’entrée de la fixture");
+    let output_schema = skill
+        .get("output_schema")
+        .expect("schéma de sortie de la fixture");
 
     evaluate_schema_rule(
         validator,
@@ -93,7 +99,11 @@ fn output_shape_checks_the_output_even_when_the_input_is_valid() {
             output,
             SchemaVerdict::Pass,
         ),
-        ("type de integrated incorrect", wrong_type, SchemaVerdict::Fail),
+        (
+            "type de integrated incorrect",
+            wrong_type,
+            SchemaVerdict::Fail,
+        ),
         ("observation_id absent", missing_field, SchemaVerdict::Fail),
     ];
 
@@ -126,7 +136,12 @@ fn json_schema_rejects_parameters_other_than_a_supported_target() {
 fn a_rule_cannot_select_an_unavailable_validator() {
     let skill = integration_skill();
     let (_, parameters) = output_shape(&skill);
-    let result = evaluate(&skill, "fixture_unknown_validator", parameters, &candidate_output());
+    let result = evaluate(
+        &skill,
+        "fixture_unknown_validator",
+        parameters,
+        &candidate_output(),
+    );
     assert!(
         matches!(result, Err(SchemaRuleError::UnknownValidator)),
         "{result:?}"
