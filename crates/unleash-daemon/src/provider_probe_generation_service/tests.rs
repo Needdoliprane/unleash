@@ -3,8 +3,9 @@
 use super::{authorizing, decision::authorize_admitted_generation};
 use crate::auth::{AuthenticatedSession, Capability};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicUsize, Ordering},
 };
 use unleash_action_broker::{
@@ -13,22 +14,24 @@ use unleash_action_broker::{
     ResolvedSecret,
 };
 use unleash_domain::{
-    ActionState, ActorId, CommandId, DataLocality, DispatchId, MicrosAmount, ProviderProbeId,
-    ReceiptId, RequestId, Revision, Sha256Digest, TimestampMs,
+    ActionId, ActionState, ActorId, CommandId, DataLocality, DispatchId, MicrosAmount,
+    ProviderProbeId, ReceiptId, RequestId, Revision, Sha256Digest, TimestampMs,
 };
+use unleash_model_router::{ollama::OllamaStream, ollama_transport::OllamaChatObservation};
 use unleash_protocol::{
-    ClientKind, CommandEnvelope, ProtocolVersion, ProviderTestLimits, ProviderTestPhase,
-    ReceiptState, canonical_sha256,
+    ClientKind, CommandEnvelope, EventCursor, ProtocolVersion, ProviderTestLimits,
+    ProviderTestPhase, ReceiptState, canonical_sha256,
 };
 use unleash_store::{
     AdmissionUnit, AggregateKind, BrokerActionSnapshot, BrokerAuthorizationCause,
     BrokerAuthorizationDecision, BrokerAuthorizationOutcome, BrokerEvaluation, BrokerExecutor,
     BrokerPhase, BrokerPhaseRequest, CallerAuthority, CallerRole, CommandMutation,
     CommitCommandRequest, ExecutionPoolSettings, ManagedGenerationAdmission,
-    ManagedProviderListener, PLACEMENT_OBSERVER_PRINCIPAL, PolicyIsolationMode, PolicyScopeKind,
-    ProviderProbeMandateChange, ProviderProbeMandateIssue, ProviderServiceLaunchAttestation,
-    ProviderServiceLaunchFingerprint, ProviderServiceLaunchOutcome, ProviderServiceProcessIdentity,
-    ReadEventsOutcome, SettingsPatch, SettingsScopeKind, StoreConfig, StoreError, UnleashStore,
+    ManagedGenerationObservation, ManagedProviderListener, PLACEMENT_OBSERVER_PRINCIPAL,
+    PolicyIsolationMode, PolicyScopeKind, ProviderProbeMandateChange, ProviderProbeMandateIssue,
+    ProviderServiceLaunchAttestation, ProviderServiceLaunchFingerprint,
+    ProviderServiceLaunchOutcome, ProviderServiceProcessIdentity, ReadEventsOutcome, SettingsPatch,
+    SettingsScopeKind, StoreConfig, StoreError, UnleashStore,
 };
 use unleash_testkit::{ManualClock, local_test_dir};
 use uuid::Uuid;
@@ -138,6 +141,119 @@ fn t_f012_015_authorized_generation_commits_a_single_dispatch_before_executor() 
     Ok(())
 }
 
+#[test]
+fn t_f012_015_managed_generation_persists_the_exact_native_observation() -> TestResult {
+    let fixture = GenerationFixture::admitted()?;
+    let store = &fixture.store;
+    let action = fixture.admission.inputs.probe.context.action_id;
+    let (broker, authority, outcome) = fixture
+        .runtime
+        .block_on(authorize_admitted_generation(store, &fixture.admission))?;
+    let AuthorizationOutcome::Authorized(decision) = outcome else {
+        return Err("fixture generation should be authorized".into());
+    };
+    let authorized = store
+        .inspect_broker_action(action)?
+        .ok_or("durable generation decision missing")?;
+    let transport = fixture
+        .admission
+        .inputs
+        .managed_transport
+        .ok_or("fixture managed transport binding missing")?;
+    let executor = GenerationObservationExecutor {
+        store: Arc::clone(store),
+        authorized,
+        transport_digest: transport.request_digest,
+        observation: Mutex::new(None),
+    };
+    let secrets = PlatformKeyringSecretStore::new(Arc::new(
+        unleash_platform::UnavailableOsKeyring::new("generation fixture carries no secrets"),
+    ));
+    let execution = fixture.runtime.block_on(broker.execute_authorized(
+        action,
+        &decision.decision_ref,
+        executor.authorized.fence,
+        &authority,
+        &executor,
+        &secrets,
+    ));
+
+    let native = executor
+        .observation
+        .lock()
+        .map_err(|_| "fixture observation lock")?
+        .take()
+        .ok_or_else(|| format!("memory executor did not observe a result: {execution:?}"))?;
+    let after = store
+        .inspect_broker_action(action)?
+        .ok_or("durable generation action missing after execution")?;
+    assert_eq!(
+        after.state,
+        ActionState::ObservedSuccess,
+        "managed observation should be committed before acknowledging execution: {execution:?}"
+    );
+    let receipt = execution?;
+    assert_eq!(receipt.state, ActionState::ObservedSuccess);
+    assert_eq!(receipt.action_id, action);
+    assert_eq!(receipt.evaluation_id, executor.authorized.evaluation_id);
+    assert_eq!(receipt.evaluation_id, after.evaluation_id);
+    assert_eq!(receipt.dispatch_id, native.dispatch_id);
+    assert_eq!(after.dispatch_id, Some(native.dispatch_id));
+    assert_eq!(receipt.output_digest, Some(native.outcome_digest));
+
+    assert_generation_observation_event(
+        store,
+        &executor.authorized.last_event_cursor,
+        &after.last_event_cursor,
+        &ManagedGenerationObservation {
+            schema_version: 1,
+            action_id: action,
+            dispatch_id: receipt.dispatch_id,
+            request_digest: transport.request_digest,
+            response_digest: native.response_digest,
+            outcome_digest: native.outcome_digest,
+            observed_at_ms: native.observed_at_ms,
+        },
+    )
+}
+
+fn assert_generation_observation_event(
+    store: &UnleashStore,
+    start: &EventCursor,
+    observed: &EventCursor,
+    expected: &ManagedGenerationObservation,
+) -> TestResult {
+    let ReadEventsOutcome::Events { events, .. } =
+        store.read_events(start.stream_id, start.sequence, 64, None)?
+    else {
+        return Err("generation observation event stream unavailable".into());
+    };
+    let mut observations = events.iter().filter(|event| {
+        event.aggregate_id == expected.action_id.as_uuid() && event.event_type == "ActionObserved"
+    });
+    let event = observations.next().ok_or("generation observation missing")?;
+    assert!(observations.next().is_none());
+    assert_eq!(event.stream_id, observed.stream_id);
+    assert_eq!(event.sequence, observed.sequence);
+    assert_eq!(
+        event.payload.get("dispatch_id"),
+        Some(&json!(expected.dispatch_id))
+    );
+    assert_eq!(
+        event.payload.get("output_digest"),
+        Some(&json!(expected.outcome_digest))
+    );
+    let persisted: ManagedGenerationObservation = serde_json::from_value(
+        event
+            .payload
+            .get("managed_generation_observation")
+            .cloned()
+            .ok_or("native generation fact missing")?,
+    )?;
+    assert_eq!(&persisted, expected);
+    Ok(())
+}
+
 struct GenerationDispatchExecutor {
     store: Arc<UnleashStore>,
     authorized: BrokerActionSnapshot,
@@ -175,6 +291,93 @@ impl ActionExecutorPort for GenerationDispatchExecutor {
             std::future::pending().await
         })
     }
+}
+
+struct GenerationObservationExecutor {
+    store: Arc<UnleashStore>,
+    authorized: BrokerActionSnapshot,
+    transport_digest: Sha256Digest,
+    observation: Mutex<Option<OllamaChatObservation>>,
+}
+
+impl ActionExecutorPort for GenerationObservationExecutor {
+    fn execute_action<'a>(
+        &'a self,
+        dispatch_id: DispatchId,
+        intent: &'a ActionIntent,
+        decision: &'a AuthorizationDecision,
+        resolved_secrets: &'a [ResolvedSecret],
+    ) -> BoxFuture<'a, Result<ActionExecutionResult, ActionExecutionFailure>> {
+        Box::pin(async move {
+            assert_eq!(intent.action_id, self.authorized.action_id);
+            assert_eq!(decision.evaluation_id, self.authorized.evaluation_id);
+            assert!(resolved_secrets.is_empty());
+            let store = Arc::clone(&self.store);
+            let before = self.authorized.clone();
+            let digest = self.transport_digest;
+            let checked = tokio::task::spawn_blocking(move || {
+                assert_dispatch_marker(&store, &before, dispatch_id, digest)
+            })
+            .await;
+            assert!(
+                matches!(checked, Ok(Ok(()))),
+                "the memory executor must see its durable marker: {checked:?}"
+            );
+            let native = fixture_generation_observation(
+                intent.action_id,
+                dispatch_id,
+                digest,
+                self.store.config().clock.now_ms(),
+            )
+            .map_err(|error| ActionExecutionFailure::ConfirmedFailureNoEffect {
+                dispatch_id,
+                reason: error.to_string(),
+            })?;
+            let result = ActionExecutionResult {
+                dispatch_id,
+                provider_request_id: None,
+                output_digest: native.outcome_digest,
+                observed_at_ms: native.observed_at_ms,
+            };
+            let mut slot = self.observation.lock().map_err(|_| {
+                ActionExecutionFailure::ConfirmedFailureNoEffect {
+                    dispatch_id,
+                    reason: "fixture observation lock".into(),
+                }
+            })?;
+            assert!(slot.replace(native).is_none());
+            Ok(result)
+        })
+    }
+}
+
+fn fixture_generation_observation(
+    action_id: ActionId,
+    dispatch_id: DispatchId,
+    request_digest: Sha256Digest,
+    observed_at_ms: TimestampMs,
+) -> TestResult<OllamaChatObservation> {
+    let response = concat!(
+        r#"{"model":"inert-fixture","created_at":"2026-11-20T00:00:00Z","message":{"role":"assistant","content":"ok"},"done":true,"done_reason":"stop","eval_count":1}"#,
+        "\n",
+    );
+    let response_digest = Sha256Digest::from_bytes(response.as_bytes());
+    let mut decoder = OllamaStream::new("inert-fixture", BTreeMap::new())?;
+    decoder.push(response.as_bytes())?;
+    let outcome = decoder.finish()?;
+    let outcome_digest = canonical_sha256(&json!({
+        "schema":"unleash.ollama_chat_observation.v1", "action_id":action_id,
+        "dispatch_id":dispatch_id, "request_digest":request_digest,
+        "response_digest":response_digest, "outcome":outcome,
+    }))?;
+    Ok(OllamaChatObservation {
+        action_id,
+        dispatch_id,
+        request_digest,
+        response_digest,
+        outcome_digest,
+        observed_at_ms,
+    })
 }
 
 fn assert_dispatch_marker(
