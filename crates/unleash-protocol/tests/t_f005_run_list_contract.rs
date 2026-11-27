@@ -86,7 +86,7 @@ fn build_dossier_validator(schema: &Value) -> jsonschema::Validator {
 }
 
 /// Enveloppe `ListRuns` du projet et du payload donnés.
-fn list_runs(project: Value, payload: Value) -> Value {
+fn list_runs(project: &Value, payload: &Value) -> Value {
     json!({
         "protocol_version": "unleash.ipc.v2",
         "request_id": "00000000-0000-4000-8000-000000000001",
@@ -158,7 +158,7 @@ fn t_f005_001_list_runs_payload_is_closed_and_bounded() {
             (decoded.page_size(), decoded.opaque_cursor()),
             (page_size, cursor)
         );
-        assert!(wire.is_valid(&list_runs(json!(LIST_RUNS_PROJECT), payload)));
+        assert!(wire.is_valid(&list_runs(&json!(LIST_RUNS_PROJECT), &payload)));
         let encoded = serde_json::to_value(&decoded).unwrap();
         let again: ListRunsPayload = serde_json::from_value(encoded).unwrap();
         assert_eq!(again, decoded);
@@ -177,7 +177,7 @@ fn t_f005_001_list_runs_payload_is_closed_and_bounded() {
     ] {
         let refused = serde_json::from_value::<ListRunsPayload>(payload.clone()).unwrap_err();
         assert!(refused.to_string().contains(refusal), "{refused}");
-        assert!(!wire.is_valid(&list_runs(json!(LIST_RUNS_PROJECT), payload)));
+        assert!(!wire.is_valid(&list_runs(&json!(LIST_RUNS_PROJECT), &payload)));
     }
     for payload in [
         json!({"page_size": null}),
@@ -187,11 +187,11 @@ fn t_f005_001_list_runs_payload_is_closed_and_bounded() {
         json!({"unknown": 1}),
     ] {
         assert!(serde_json::from_value::<ListRunsPayload>(payload.clone()).is_err());
-        assert!(!wire.is_valid(&list_runs(json!(LIST_RUNS_PROJECT), payload)));
+        assert!(!wire.is_valid(&list_runs(&json!(LIST_RUNS_PROJECT), &payload)));
     }
     // Le projet de la liste est obligatoire et non nul.
     for project in [Value::Null, json!("00000000-0000-0000-0000-000000000000")] {
-        assert!(!wire.is_valid(&list_runs(project, json!({"page_size": 1}))));
+        assert!(!wire.is_valid(&list_runs(&project, &json!({"page_size": 1}))));
     }
 }
 
