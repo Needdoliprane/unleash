@@ -214,7 +214,10 @@ async fn connect_fixture(data: &Path, rendezvous: &Path) -> (DaemonHandle, Unlea
     (daemon, client)
 }
 
-#[allow(clippy::unwrap_used, reason = "Exemple canonique de requête de la fixture")]
+#[allow(
+    clippy::unwrap_used,
+    reason = "Exemple canonique de requête de la fixture"
+)]
 fn inventory_query(project: ProjectId) -> QueryEnvelope {
     let mut query: QueryEnvelope = serde_json::from_str(include_str!(
         "../../../.claude/examples/ipc-list-worktrees-query.json"
@@ -304,7 +307,10 @@ async fn t_f010_001_lists_dirty_external_worktree_without_mutation() {
         .unwrap();
 }
 
-#[allow(clippy::unwrap_used, reason = "Les faits attendus viennent de la fixture Git créée")]
+#[allow(
+    clippy::unwrap_used,
+    reason = "Les faits attendus viennent de la fixture Git créée"
+)]
 fn clean_external_item(path: &Path, head_oid: &str, branch_ref: &str) -> WorktreeItem {
     WorktreeItem {
         path: path.to_str().unwrap().to_owned(),
@@ -319,7 +325,10 @@ fn clean_external_item(path: &Path, head_oid: &str, branch_ref: &str) -> Worktre
     }
 }
 
-#[allow(clippy::unwrap_used, reason = "La fixture exige une réponse IPC d’inventaire valide")]
+#[allow(
+    clippy::unwrap_used,
+    reason = "La fixture exige une réponse IPC d’inventaire valide"
+)]
 async fn inventory_page(
     client: &mut UnleashClient,
     project: ProjectId,
@@ -329,8 +338,12 @@ async fn inventory_page(
 ) -> ListWorktreesResult {
     let mut query = inventory_query(project);
     query.request_id = RequestId::from_u128(request);
-    let _ = query.payload.insert("page_size".to_owned(), json!(page_size));
-    let _ = query.payload.insert("opaque_cursor".to_owned(), json!(cursor));
+    let _ = query
+        .payload
+        .insert("page_size".to_owned(), json!(page_size));
+    let _ = query
+        .payload
+        .insert("opaque_cursor".to_owned(), json!(cursor));
     let response = client.query(&query).await.unwrap();
     assert_eq!(response.request_id, query.request_id);
     assert!(response.result.get("next_cursor").is_some());
@@ -338,7 +351,10 @@ async fn inventory_page(
 }
 
 #[tokio::test]
-#[allow(clippy::unwrap_used, reason = "Montage et résultats attendus de la fixture IPC")]
+#[allow(
+    clippy::unwrap_used,
+    reason = "Montage et résultats attendus de la fixture IPC"
+)]
 async fn t_f010_001_pages_keep_the_same_worktree_collection_after_a_file_change() {
     let fixture = local_test_dir("f010-pages-repo").unwrap();
     let root = std::fs::canonicalize(fixture.path()).unwrap();

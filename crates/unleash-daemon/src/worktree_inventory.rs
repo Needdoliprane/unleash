@@ -54,7 +54,11 @@ impl InventoryCursor {
     }
 
     fn encode(self) -> String {
-        format!("{CURSOR_PREFIX}{}_{}", self.collection.simple(), self.offset)
+        format!(
+            "{CURSOR_PREFIX}{}_{}",
+            self.collection.simple(),
+            self.offset
+        )
     }
 }
 
@@ -92,7 +96,9 @@ impl RetainedInventory {
             .zip(inventory.items.iter().skip(1))
             .any(|(earlier, later)| earlier.path >= later.path)
         {
-            return Err(internal_failure("Ordre de la collecte d'inventaire incohérent"));
+            return Err(internal_failure(
+                "Ordre de la collecte d'inventaire incohérent",
+            ));
         }
         // Le budget facture le résultat entier et son association en octets de JSON compact.
         let bytes = serde_json::to_vec(&(
@@ -164,7 +170,9 @@ impl RetainedWorktreeInventories {
             return Err(cursor_expired());
         }
         if entry.scope != *scope {
-            return Err(invalid_argument("Curseur hors de la portée de l'inventaire"));
+            return Err(invalid_argument(
+                "Curseur hors de la portée de l'inventaire",
+            ));
         }
         if root != Some(entry.root.as_str()) {
             return Err(cursor_expired());
@@ -172,7 +180,9 @@ impl RetainedWorktreeInventories {
         if cursor.offset >= entry.inventory.items.len()
             || !cursor.offset.is_multiple_of(usize::from(scope.page_size))
         {
-            return Err(invalid_argument("Position de curseur d'inventaire invalide"));
+            return Err(invalid_argument(
+                "Position de curseur d'inventaire invalide",
+            ));
         }
         let result = inventory_page(&entry.inventory, cursor, scope.page_size)?;
         Ok((result, entry.watermark))
@@ -453,8 +463,8 @@ fn reply(
 mod tests {
     use unleash_domain::{Sequence, Sha256Digest};
     use unleash_protocol::{
-        GitObjectFormat, GitObjectId, InventoryCoverage, OperationBranch, OperationBranchProvenance,
-        ReservedBranchOperation, WorktreeDirty, WorktreeOwnership,
+        GitObjectFormat, GitObjectId, InventoryCoverage, OperationBranch,
+        OperationBranchProvenance, ReservedBranchOperation, WorktreeDirty, WorktreeOwnership,
     };
     use unleash_testkit::ManualClock;
 
@@ -510,7 +520,10 @@ mod tests {
         RetainedInventory::new(
             scope.clone(),
             "/fixture/repo".to_owned(),
-            inventory(vec![item("/fixture/a", None), item("/fixture/b", None)], false),
+            inventory(
+                vec![item("/fixture/a", None), item("/fixture/b", None)],
+                false,
+            ),
             EventCursor::new(scope.stream, Sequence::new(42)),
             when,
         )
@@ -605,7 +618,11 @@ mod tests {
         let foreign =
             InventoryCursor::parse("runs_00000000000000000000000000000001_1").unwrap_err();
         assert_eq!(foreign.code, ErrorCode::InvalidArgument);
-        assert!(cache.resume(cursor, &scope, Some("/fixture/repo"), now).is_ok());
+        assert!(
+            cache
+                .resume(cursor, &scope, Some("/fixture/repo"), now)
+                .is_ok()
+        );
     }
 
     #[test]
@@ -627,10 +644,18 @@ mod tests {
             collection: Uuid::from_u128(1),
             offset: 1,
         };
-        assert!(cache.resume(cursor, &scope, Some("/fixture/repo"), now).is_ok());
+        assert!(
+            cache
+                .resume(cursor, &scope, Some("/fixture/repo"), now)
+                .is_ok()
+        );
         let expired_at = Duration::from_secs(120);
         cache
-            .insert(Uuid::from_u128(17), retained(expired_at, &scope), expired_at)
+            .insert(
+                Uuid::from_u128(17),
+                retained(expired_at, &scope),
+                expired_at,
+            )
             .unwrap();
     }
 
