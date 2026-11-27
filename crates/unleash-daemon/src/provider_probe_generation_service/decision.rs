@@ -26,7 +26,7 @@ use unleash_action_broker::{
     StrictNoneAcceptedObligationChecker, SystemClockAndTimer, compute_effective_authority,
 };
 use unleash_domain::{
-    ActionId, ActionState, AuthorizationEvaluationId, AuthorityGeneration, ClockPort, DispatchId,
+    ActionId, ActionState, AuthorityGeneration, AuthorizationEvaluationId, ClockPort, DispatchId,
     LineageFence, Revision, Sha256Digest,
 };
 use unleash_model_router::{

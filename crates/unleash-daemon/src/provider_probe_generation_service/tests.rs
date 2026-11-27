@@ -507,7 +507,12 @@ fn t_f012_015_start_publishes_managed_generation_in_commit_order() -> TestResult
         probe,
         delivered: Vec::new(),
     }));
-    let activity = Arc::new(state.broker_activity.admit().ok_or("fixture broker closed")?);
+    let activity = Arc::new(
+        state
+            .broker_activity
+            .admit()
+            .ok_or("fixture broker closed")?,
+    );
     let transport = fixture_generation_transport(
         Arc::clone(store),
         FixtureGenerationOutcome::ObservedAfterPublication(Arc::clone(&trace)),
@@ -918,7 +923,11 @@ enum FixtureGenerationOutcome {
 impl FixtureGenerationOutcome {
     async fn observe_live_dispatch(&self, action: &BrokerActionSnapshot, dispatch_id: DispatchId) {
         if let Self::ObservedAfterPublication(trace) = self {
-            let published = trace.lock().await.before_exchange(action, dispatch_id).await;
+            let published = trace
+                .lock()
+                .await
+                .before_exchange(action, dispatch_id)
+                .await;
             assert!(
                 published.is_ok(),
                 "the live subscriber must see the dispatch before the exchange: {published:?}"
@@ -1374,7 +1383,10 @@ fn configure_profile(
     Ok(())
 }
 
-fn generation_command(store: &UnleashStore, caller: &CallerAuthority) -> TestResult<CommandEnvelope> {
+fn generation_command(
+    store: &UnleashStore,
+    caller: &CallerAuthority,
+) -> TestResult<CommandEnvelope> {
     let authority = store.active_authority_generation()?;
     let pool = ExecutionPoolSettings::default();
     let settings = envelope(

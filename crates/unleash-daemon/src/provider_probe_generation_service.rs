@@ -204,7 +204,8 @@ async fn prepare_and_place<T: Send + 'static>(
 }
 
 async fn publish_generation_cursor(state: &DaemonRuntimeState, cursor: EventCursor) {
-    publish_committed_events_ordered(state, cursor.stream_id, cursor.sequence.as_u64(), 1, &[]).await;
+    publish_committed_events_ordered(state, cursor.stream_id, cursor.sequence.as_u64(), 1, &[])
+        .await;
 }
 
 // A ready placement carries the transport bound to its evidence.
