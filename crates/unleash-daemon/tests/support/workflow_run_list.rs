@@ -9,7 +9,7 @@ use tokio::sync::mpsc;
 use unleash_client::{ClientConfig, ClientError, RunDetail, RunPageRequest, UnleashClient};
 use unleash_daemon::DaemonConfig;
 use unleash_domain::{
-    AgentLevel, MissionId, ProjectId, RequestId, Revision, RunId, RunState, Sha256Digest, StreamId,
+    AgentLevel, MissionId, ProjectId, RequestId, Revision, RunId, RunState, Sha256Digest,
 };
 use unleash_gui::{GuiAppState, GuiQueryInput};
 use unleash_platform::effective_uid;
@@ -172,7 +172,7 @@ async fn t_f005_001_discovers_project_runs_and_opens_the_pinned_version() {
 
     let socket = daemon.socket_path();
     let selected = read_pinned_run_from_gui(socket, project, &after).await;
-    read_pinned_run_from_tui(socket, project, &selected, after.watermark.stream_id).await;
+    read_pinned_run_from_tui(socket, project, &selected, after.watermark).await;
 
     drop(client);
     daemon.shutdown_graceful("run list verified").await.unwrap();
@@ -260,7 +260,7 @@ async fn read_pinned_run_from_gui(
     let config = ClientConfig::new(socket.to_owned(), ClientKind::Gui, "0.1.0")
         .with_timeouts(CLIENT_READ_TIMEOUT, CLIENT_READ_TIMEOUT);
     let gui = GuiAppState::new(Some(config));
-    let stream = expected.watermark.stream_id;
+    let watermark = Some(expected.watermark);
     let listed = gui
         .execute_query(
             OperationName::ListRuns,
@@ -271,7 +271,7 @@ async fn read_pinned_run_from_gui(
         )
         .await
         .unwrap();
-    assert_eq!(listed.watermark.unwrap().stream_id, stream);
+    assert_eq!(listed.watermark, watermark, "GUI ListRuns");
     let page: RunPage = serde_json::from_value(listed.result).unwrap();
     assert_eq!(page.project_id, project);
     let [selected] = page.items.as_slice() else {
@@ -290,7 +290,7 @@ async fn read_pinned_run_from_gui(
         )
         .await
         .unwrap();
-    assert_eq!(detail.watermark.unwrap().stream_id, stream);
+    assert_eq!(detail.watermark, watermark, "GUI GetRun");
     assert_eq!(detail.result, expected.result);
     selected.clone()
 }
@@ -311,7 +311,7 @@ async fn read_pinned_run_from_tui(
     socket: &Path,
     project: ProjectId,
     expected: &RunListEntry,
-    stream: StreamId,
+    watermark: EventCursor,
 ) {
     let config = ClientConfig::new(socket.to_owned(), ClientKind::Tui, "0.1.0")
         .with_timeouts(CLIENT_READ_TIMEOUT, CLIENT_READ_TIMEOUT);
@@ -333,7 +333,7 @@ async fn read_pinned_run_from_tui(
     else {
         panic!("TUI ListProjects must return projects and a watermark: {update:?}");
     };
-    assert_eq!(mark.stream_id, stream);
+    assert_eq!(*mark, watermark, "TUI ListProjects");
     let project_id = json!(project);
     let row = projects
         .as_array()
@@ -355,7 +355,7 @@ async fn read_pinned_run_from_tui(
     else {
         panic!("TUI ListRuns must return the selected project's page: {update:?}");
     };
-    assert_eq!(mark.stream_id, stream);
+    assert_eq!(*mark, watermark, "TUI ListRuns");
     assert_eq!(page.project_id, project);
     assert_eq!(page.items.first(), Some(expected));
     apply_backend_update(&mut state, update);
@@ -369,7 +369,7 @@ async fn read_pinned_run_from_tui(
     else {
         panic!("TUI GetRun must return the engaged version: {update:?}");
     };
-    assert_eq!(mark.stream_id, stream);
+    assert_eq!(*mark, watermark, "TUI GetRun");
     assert_eq!(version, &expected.workflow_version_id);
     apply_backend_update(&mut state, update);
     render_once(&mut terminal, &mut state).unwrap();
