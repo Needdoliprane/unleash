@@ -60,7 +60,10 @@ impl CutpointObserver for CutpointAdapter {
             | StoreCutpoint::C11RestoreBeforeActivate
             | StoreCutpoint::C11eAfterCompleteManifestBeforeJobCommit
             | StoreCutpoint::C11fAfterBackupJobCommit
-            | StoreCutpoint::C11gBeforeManagedBackupRootCreate => Cutpoint::C11,
+            | StoreCutpoint::C11gBeforeManagedBackupRootCreate
+            | StoreCutpoint::C11hAfterBackupClaim
+            | StoreCutpoint::C11iAfterBackupRevalidation
+            | StoreCutpoint::C11jAfterBackupAuthorization => Cutpoint::C11,
             StoreCutpoint::C7AfterInboxBeforeOutboxAck => Cutpoint::C7,
         };
         self.0.hit(cp).map_err(|e| StoreError::CutpointInjected {
