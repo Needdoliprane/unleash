@@ -54,6 +54,7 @@ mod workflow_run_creation;
 mod workflow_run_plan;
 mod workflow_run_projection;
 mod workflow_run_start;
+mod workflow_validation_registry;
 pub mod writer;
 
 pub use admission::{
@@ -200,5 +201,6 @@ pub use workflow_activation::WorkflowTaskActivationPlan;
 pub use workflow_run_creation::PreparedRunPublication;
 pub use workflow_run_projection::WorkflowRunProjection;
 pub use workflow_run_start::PreparedRunStart;
+pub use workflow_validation_registry::WorkflowValidationRegistryEntry;
 
 pub use task_assignment::PreparedTaskAssignment;
