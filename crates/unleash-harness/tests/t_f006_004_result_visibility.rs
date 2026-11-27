@@ -283,3 +283,34 @@ fn v1_2_nested_for_each_reads_enclosing_items_and_rejects_out_of_scope_paths() {
         ],
     );
 }
+
+#[test]
+fn v1_2_for_each_body_reads_the_whole_item_object() {
+    let mut document = automation(
+        "unleash.workflow.v1.2",
+        &json!({
+            "id": "rows",
+            "kind": "for_each",
+            "items": {"source": "path", "path": "/input/rows"},
+            "max_items": 2,
+            "batch_size": 1,
+            "body": action("read-row", &json!({
+                "row": {"source": "path", "path": "/items/rows"}
+            })),
+            "after_batch": action("read-batch", &json!({
+                "batch": {"source": "path", "path": "/items/rows/batch"}
+            }))
+        }),
+    );
+    let diagnostics = validate_result_visibility(&definition(&document));
+    assert!(diagnostics.is_empty(), "lecture de la ligne entière : {diagnostics:?}");
+
+    document["body"]["after_batch"]["inputs"]["batch"]["path"] = json!("/items/rows");
+    assert_eq!(
+        validate_result_visibility(&definition(&document)),
+        [ResultVisibilityDiagnostic {
+            pointer: "/body/after_batch/inputs/batch/path".to_owned(),
+            problem: ResultVisibilityProblem::IterationLocalRead("rows".parse().expect("ID")),
+        }],
+    );
+}
