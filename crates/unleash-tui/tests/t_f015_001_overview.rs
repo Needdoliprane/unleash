@@ -20,11 +20,17 @@ use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use serde_json::json;
 use tokio::sync::mpsc;
-use unleash_domain::{AuthorityGeneration, ProjectId, Revision, Sequence, StreamId};
-use unleash_protocol::{EventCursor, OperationName, ProtocolVersion};
+use unleash_domain::{
+    AuthorityGeneration, MissionId, ProjectId, ReceiptId, Revision, RunId, RunState, Sequence,
+    StreamId,
+};
+use unleash_protocol::{
+    CommandReceipt, EventCursor, OperationName, ProtocolVersion, ReceiptState, RunCoverageStatus,
+    RunListEntry, RunPage, RunPageCoverage, RunPurpose,
+};
 use unleash_tui::{
-    BackendCommand, BackendUpdate, TerminalCapabilities, TuiState, apply_backend_update,
-    handle_terminal_event, render_once,
+    BackendCommand, BackendUpdate, CommandOutcome, Space, TerminalCapabilities, TuiState,
+    apply_backend_update, handle_terminal_event, render_once,
 };
 use uuid::Uuid;
 
@@ -195,5 +201,166 @@ fn t_f015_001_second_press_emits_nothing_before_the_receipt() {
         state.status_line.contains("reçu"),
         "raison du blocage affichée : {}",
         state.status_line
+    );
+}
+
+/// `REQ-CLI-001` / `REQ-CLI-003` / `REQ-WF-001` : le suivi de pause survit à une lecture Workflows.
+#[test]
+fn t_f015_001_overview_pause_survives_workflows_navigation() {
+    const VERSION: &str = "demo.overview:1";
+
+    let mut state = connected_overview();
+    let (cmd_tx, mut cmd_rx) = mpsc::channel::<BackendCommand>(16);
+    let transport = Some(&cmd_tx);
+    let mut term = Terminal::new(TestBackend::new(120, 40)).expect("terminal 120x40");
+    let project = ProjectId::from_u128(PROJECT);
+    let run_id = RunId::from_u128(0x600);
+    let cursor = EventCursor::new(StreamId::from_u128(STREAM), Sequence::new(43));
+
+    handle_terminal_event(&mut state, key(KeyCode::Char('p')), transport);
+    let command = cmd_rx.try_recv().expect("demande de pause");
+    let BackendCommand::SendCommand { envelope } = command else {
+        panic!("commande inattendue : {command:?}");
+    };
+    assert_eq!(envelope.command_type, "PauseMission");
+    assert_eq!(envelope.project_id, Some(project));
+    assert_eq!(envelope.aggregate_id, Uuid::from_u128(MISSION));
+    assert_eq!(envelope.expected_revision, Revision::new(4));
+    let pending = state.spaces.overview.followed.clone().expect("pause suivie");
+    assert_eq!(pending.envelope, envelope);
+    assert_eq!(pending.outcome, CommandOutcome::AwaitingReceipt);
+
+    handle_terminal_event(&mut state, key(KeyCode::Char('5')), transport);
+    assert_eq!(state.active_space, Space::Workflows);
+    assert!(matches!(
+        cmd_rx.try_recv().expect("lecture des projets"),
+        BackendCommand::ExecuteQuery {
+            operation: OperationName::ListProjects,
+        }
+    ));
+    apply_backend_update(
+        &mut state,
+        BackendUpdate::WorkflowProjects {
+            result: Ok((
+                json!([{"project_id": project, "name": "Alpha", "state": "active", "revision": 2}]),
+                Some(cursor),
+            )),
+        },
+    );
+    handle_terminal_event(&mut state, key(KeyCode::Enter), transport);
+    let command = cmd_rx.try_recv().expect("lecture de la première page");
+    let BackendCommand::ListRuns {
+        project_id,
+        cursor: page_cursor,
+        ticket,
+    } = command
+    else {
+        panic!("commande inattendue : {command:?}");
+    };
+    assert_eq!(project_id, project);
+    assert_eq!(page_cursor, None);
+    apply_backend_update(
+        &mut state,
+        BackendUpdate::WorkflowPage {
+            ticket,
+            result: Ok((
+                RunPage {
+                    project_id: project,
+                    items: vec![RunListEntry {
+                        run_id,
+                        mission_id: MissionId::from_u128(MISSION),
+                        workflow_version_id: VERSION.to_owned(),
+                        state: RunState::Succeeded,
+                        revision: Revision::new(1),
+                        purpose: RunPurpose::Operational,
+                    }],
+                    next_cursor: None,
+                    coverage: RunPageCoverage {
+                        status: RunCoverageStatus::Complete,
+                    },
+                },
+                cursor,
+            )),
+        },
+    );
+    handle_terminal_event(&mut state, key(KeyCode::Enter), transport);
+    let command = cmd_rx.try_recv().expect("lecture du détail du run");
+    let BackendCommand::GetRun {
+        project_id,
+        run_id: opened_run,
+        ticket,
+    } = command
+    else {
+        panic!("commande inattendue : {command:?}");
+    };
+    assert_eq!(project_id, project);
+    assert_eq!(opened_run, run_id);
+    apply_backend_update(
+        &mut state,
+        BackendUpdate::WorkflowDetail {
+            ticket,
+            result: Ok((VERSION.to_owned(), cursor)),
+        },
+    );
+    render_once(&mut term, &mut state).expect("rendu du détail du run");
+    let screen = buffer_text(&term);
+    assert!(screen.contains(&format!("Run : {run_id}")));
+    assert!(screen.contains(&format!("Version engagée : {VERSION}")));
+
+    handle_terminal_event(&mut state, key(KeyCode::Char('1')), transport);
+    assert_eq!(state.active_space, Space::Overview);
+    assert_eq!(state.spaces.overview.followed.as_ref(), Some(&pending));
+    render_once(&mut term, &mut state).expect("rendu de la pause en attente");
+    let waiting_screen = buffer_text(&term);
+    assert!(waiting_screen.contains("pause demandée · en attente du reçu"));
+    let waiting_row = waiting_screen
+        .lines()
+        .find(|line| line.contains("15f65a93"))
+        .expect("ligne de mission après le retour");
+    assert!(waiting_row.contains("active") && waiting_row.contains("rev 4"));
+    handle_terminal_event(&mut state, key(KeyCode::Char('p')), transport);
+    assert_eq!(state.spaces.overview.followed.as_ref(), Some(&pending));
+
+    // Le reçu arrive pendant que Workflows est actif.
+    handle_terminal_event(&mut state, key(KeyCode::Char('5')), transport);
+    assert_eq!(state.active_space, Space::Workflows);
+    let receipt = CommandReceipt {
+        receipt_id: ReceiptId::from_u128(0x601),
+        command_id: envelope.command_id,
+        accepted_at: "2026-11-28T12:00:00Z".parse().expect("date du reçu"),
+        aggregate_id: envelope.aggregate_id,
+        new_revision: Revision::new(5),
+        operation_id: None,
+        state: ReceiptState::Accepted,
+        event_cursor: cursor,
+        result_ref: None,
+    };
+    apply_backend_update(
+        &mut state,
+        BackendUpdate::Receipt {
+            receipt: receipt.clone(),
+        },
+    );
+    let mut receipted = pending;
+    receipted.outcome = CommandOutcome::Receipted(receipt);
+    assert_eq!(state.spaces.overview.followed.as_ref(), Some(&receipted));
+
+    handle_terminal_event(&mut state, key(KeyCode::Char('1')), transport);
+    assert_eq!(state.active_space, Space::Overview);
+    assert_eq!(state.spaces.overview.followed.as_ref(), Some(&receipted));
+    render_once(&mut term, &mut state).expect("rendu du reçu après retour");
+    let screen = buffer_text(&term);
+    assert!(screen.contains("pause demandée · reçu accepted"));
+    let row = screen
+        .lines()
+        .find(|line| line.contains("15f65a93"))
+        .expect("ligne de mission après réception");
+    assert!(row.contains("active") && row.contains("rev 4"));
+    let remaining = drain(&mut cmd_rx);
+    assert!(
+        remaining
+            .iter()
+            .all(|command| !matches!(command, BackendCommand::SendCommand { .. })),
+        "aucune seconde émission de pause : {remaining:?}"
     );
 }
