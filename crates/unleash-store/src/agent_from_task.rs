@@ -15,6 +15,7 @@ use crate::{
     agent_creation::{COMMAND, commit_agent_plan, result_ref},
     commands::{classify_command_replay, read_daemon_state_conn},
     policies_secrets::require_human_decider,
+    role_model_policy::require_definition_allows_agent,
     workflow_run_plan::{
         self, ExecutionScope, RunManifestTarget, RunPlan, VersionRef, invalid, parse_hash,
     },
@@ -188,6 +189,7 @@ fn prepare_agent(
         .project_id
         .ok_or_else(|| invalid("agent project required"))?;
     let task = read_ready_task(conn, envelope, project, caller, selection)?;
+    require_definition_allows_agent(conn, config, task.definition, &task.node_id)?;
     let plan = read_task_plan(conn, config, envelope, project, &task)?;
     plan.revalidate_start(conn)?;
     let role = plan.resolve_task_worker_role(
@@ -384,6 +386,7 @@ pub(crate) fn commit_tx(
             "ready task binding changed before creation".to_owned(),
         ));
     }
+    require_definition_allows_agent(tx, context.0, task.definition, &task.node_id)?;
     workflow_run_plan::require_run_manifest(tx, &task.run.to_string(), task.bundle)?;
     prepared.run_plan.revalidate_start(tx)?;
     commit_agent_plan(

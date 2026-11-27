@@ -46,6 +46,7 @@ mod provider_service_launch;
 pub mod qualification;
 pub mod recovery_ops;
 pub mod restore;
+mod role_model_policy;
 pub mod store;
 mod task_assignment;
 mod task_bundle;

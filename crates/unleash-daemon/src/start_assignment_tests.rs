@@ -13,16 +13,16 @@ use serde_json::{Value, json};
 use unleash_client::{ClientConfig, ClientError, UnleashClient};
 use unleash_domain::{
     ActorId, AgentId, CommandId, InvocationId, MissionId, ProjectId, RequestId, Revision,
-    Sha256Digest,
+    RunId, Sha256Digest, StepId, TaskId,
 };
 use unleash_platform::{current_boot_identity, effective_uid};
 use unleash_protocol::{
     ClientKind, CommandEnvelope, CommandReceipt, ErrorCode, ProtocolVersion, QueryEnvelope,
-    ReasonCode, ReceiptState, canonical_sha256,
+    ReasonCode, ReceiptState, RetryClass, canonical_sha256, canonicalize_to_vec,
 };
 use unleash_store::{
-    CallerAuthority, InitialContextPlan, PreparedTaskAssignment, StoreConfig, StoreError,
-    UnleashStore,
+    CallerAuthority, InitialContextPlan, PreparedTaskAssignment, PrepareObjectRequest,
+    PublishObjectReferenceRequest, StoreConfig, StoreError, UnleashStore, WriteCriticality,
 };
 use uuid::Uuid;
 
@@ -35,8 +35,10 @@ const WORKER: AgentId = AgentId::from_u128(0x5980);
 const MISSION: MissionId = MissionId::from_u128(0x5981);
 const PROFILE: Uuid = Uuid::from_u128(0x5982);
 const MANIFEST: Uuid = Uuid::from_u128(0x5983);
+const ROLE_WITH_POLICY: &str = "role.pinned-model-policy";
+const ROLE_WITH_POLICY_VERSION: &str = "role-pinned-model-policy-v1";
 
-fn seed(data: &Path) -> (CommandEnvelope, CallerAuthority) {
+fn seed(data: &Path, policy_id: Option<&str>) -> (CommandEnvelope, CallerAuthority) {
     let mut config = StoreConfig::new(data);
     config.owner_uid = effective_uid();
     current_boot_identity()
@@ -44,8 +46,45 @@ fn seed(data: &Path) -> (CommandEnvelope, CallerAuthority) {
         .as_str()
         .clone_into(&mut config.boot_identity);
     let actor = ActorId::new(format!("uid:{}", effective_uid())).unwrap();
-    let (fixture, mut command, caller) =
-        workflow_run::prepare(config, actor, unleash_domain::AgentLevel::N, |_, _, _| {});
+    let (fixture, mut command, caller) = workflow_run::prepare(
+        config,
+        actor,
+        unleash_domain::AgentLevel::N,
+        |workflow, _, _| {
+            if policy_id.is_some() {
+                *workflow
+                    .pointer_mut("/bindings/developer/role/id")
+                    .unwrap() = json!(ROLE_WITH_POLICY);
+            }
+        },
+    );
+    if let Some(policy_id) = policy_id {
+        let scope = json!({"kind":"project", "owner_id":command.project_id.unwrap()});
+        let entry_skill = json!({"id":"skill.fixture", "version":1, "scope":scope});
+        let contract = json!({"id":"contract.fixture", "version":1, "scope":scope});
+        workflow_run::publish_fixture_version(
+            &fixture,
+            caller.actor_id.as_str(),
+            "role",
+            ROLE_WITH_POLICY,
+            ROLE_WITH_POLICY_VERSION,
+            &json!({
+                "schema_version":"unleash.role.v1",
+                "role_id":ROLE_WITH_POLICY,
+                "version":1,
+                "level":"N",
+                "scope":scope,
+                "entry_skill":entry_skill,
+                "skills":[entry_skill],
+                "contracts":[contract],
+                "model_policy":{
+                    "policy_ref":{"id":policy_id, "version":1},
+                    "required_capabilities":["text"],
+                    "fallback_allowed":false
+                }
+            }),
+        );
+    }
     let definition: String = fixture
         .store
         .read_snapshot(|db, _| {
@@ -130,12 +169,22 @@ async fn configure_profile(
     profile_id: Uuid,
     current: u64,
 ) {
+    configure_profile_with_generation_timeout(client, create, profile_id, current, 300_000).await;
+}
+
+async fn configure_profile_with_generation_timeout(
+    client: &mut UnleashClient,
+    create: &CommandEnvelope,
+    profile_id: Uuid,
+    current: u64,
+    generation_timeout_ms: u64,
+) {
     client.send_command(&command(create, profile_id.as_u128() + 0x10 + u128::from(current), "SetProviderProfile", profile_id, current, json!({
         "provider_kind":"lmstudio", "dialect":{"kind":"openai_chat_completions","version":1},
         "endpoint":"http://127.0.0.1:9/v1","model":format!("workflow-fixture-local-{}", current + 1),"locality":"local_only",
         "server_management":"user_managed","auth":{"kind":"none"},"pricing":{"kind":"none_local"},
         "limits":{"max_inflight":1,"connect_timeout_ms":2000,"queue_timeout_ms":1000,
-            "load_timeout_ms":180_000,"first_token_timeout_ms":60_000,"generation_timeout_ms":300_000},
+            "load_timeout_ms":180_000,"first_token_timeout_ms":60_000,"generation_timeout_ms":generation_timeout_ms},
         "declared_capabilities":["text"]
     }))).await.unwrap();
 }
@@ -151,6 +200,10 @@ struct Route {
 }
 
 async fn route() -> Route {
+    route_with_role_policy(None).await
+}
+
+async fn route_with_role_policy(policy_id: Option<&'static str>) -> Route {
     let data = unleash_testkit::local_test_dir("f003-bundle-data").unwrap();
     let rendezvous = unleash_testkit::local_test_dir("f003-bundle-rdv").unwrap();
     std::fs::set_permissions(rendezvous.path(), PermissionsExt::from_mode(0o700)).unwrap();
@@ -160,7 +213,7 @@ async fn route() -> Route {
         ..DaemonConfig::default()
     };
     let seed_dir = data.path().to_owned();
-    let (mut create, caller) = tokio::task::spawn_blocking(move || seed(&seed_dir))
+    let (mut create, caller) = tokio::task::spawn_blocking(move || seed(&seed_dir, policy_id))
         .await
         .unwrap();
     let (daemon, mut client) = start(config.clone()).await;
@@ -1018,6 +1071,760 @@ async fn commits_a_skill_preference_and_a_model_policy_in_one_settings_command()
         .shutdown_graceful("finish composed settings fixture")
         .await
         .unwrap();
+}
+
+async fn publish_policy_for_assignment(
+    route: &mut Route,
+    id: u128,
+    revision: u64,
+    policy_id: &str,
+    profile: &Value,
+) -> CommandReceipt {
+    publish_policy_version(
+        route,
+        id,
+        revision,
+        policy_id,
+        &json!([profile]),
+        &json!({
+            "max_llm_calls":1,
+            "max_output_tokens":128,
+            "max_cost_microusd":10000,
+            "max_duration_seconds":60
+        }),
+    )
+    .await
+}
+
+/// Publie par le socket une version de politique de modèle : `profiles` autorisés, sans repli.
+async fn publish_policy_version(
+    route: &mut Route,
+    id: u128,
+    revision: u64,
+    policy_id: &str,
+    profiles: &Value,
+    limits: &Value,
+) -> CommandReceipt {
+    let project = route.assign.project_id.unwrap();
+    let publish = command(
+        &route.assign,
+        id,
+        "SetSettings",
+        project.as_uuid(),
+        revision,
+        json!({
+            "scope_kind":"project",
+            "scope_id":project,
+            "patch":{"model_policy_version":{
+                "operation":"publish",
+                "policy_id":policy_id,
+                "allowed_profiles":profiles,
+                "allowed_capabilities":["text"],
+                "fallback_profiles":[],
+                "limits":limits
+            }}
+        }),
+    );
+    let receipt = route.client.send_command(&publish).await.unwrap();
+    assert_eq!(receipt.state, ReceiptState::Accepted);
+    assert_eq!(receipt.new_revision, Revision::new(revision + 1));
+    receipt
+}
+
+async fn assert_materialized_bundle(
+    daemon: &DaemonHandle,
+    assign: &CommandEnvelope,
+    observed: &Value,
+    preferred: &Value,
+    publication: &CommandReceipt,
+    publisher: &ActorId,
+) -> (Sha256Digest, Sha256Digest) {
+    assert_eq!(observed.get("agent_id"), Some(&json!(WORKER)));
+    assert_eq!(observed.get("state"), Some(&json!("queued")));
+    assert_eq!(observed.get("attempts"), Some(&json!([])));
+    let bundle_hash: Sha256Digest = observed
+        .get("effective_bundle_hash")
+        .and_then(Value::as_str)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let manifest_id: Uuid = observed
+        .get("context_manifest_id")
+        .and_then(Value::as_str)
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(!manifest_id.is_nil());
+    let store = Arc::clone(&daemon.test_runtime_state().store);
+    let assign = assign.clone();
+    let (bundle, context, context_hash, expected) = tokio::task::spawn_blocking(move || {
+        let expected = facts(&store, &assign);
+        let context_hash = store
+            .read_snapshot(|db, _| {
+                let digest: String = db.query_row(
+                    "SELECT content_hash FROM context_manifests
+                     WHERE manifest_id=?1 AND session_id=?2",
+                    rusqlite::params![manifest_id.to_string(), &expected.session],
+                    |row| row.get(0),
+                )?;
+                Ok(digest.parse::<Sha256Digest>().unwrap())
+            })
+            .unwrap();
+        let bundle: Value =
+            serde_json::from_slice(&store.read_verified_object_bytes(bundle_hash).unwrap()).unwrap();
+        let context: Value =
+            serde_json::from_slice(&store.read_verified_object_bytes(context_hash).unwrap()).unwrap();
+        (bundle, context, context_hash, expected)
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        bundle.get("role_version_id"),
+        Some(&json!(ROLE_WITH_POLICY_VERSION))
+    );
+    assert_eq!(bundle.get("trigger_event_id"), Some(&json!(expected.trigger)));
+    assert_eq!(
+        bundle.get("requested_model_profile_digest"),
+        Some(preferred.get("digest").unwrap())
+    );
+    let policy = bundle.get("role_model_policy").unwrap();
+    assert_eq!(
+        policy.get("policy_version_ref").and_then(Value::as_str),
+        Some(publication.result_ref.as_deref().unwrap())
+    );
+    assert_eq!(
+        policy.get("command_receipt_id"),
+        Some(&json!(publication.receipt_id))
+    );
+    assert_eq!(policy.get("principal_id"), Some(&json!(publisher)));
+    assert_eq!(
+        bundle.get("initial_context_manifest_id"),
+        Some(&json!(manifest_id))
+    );
+    assert_eq!(observed.get("session_id"), Some(&json!(expected.session)));
+    assert_eq!(bundle.get("session_id"), observed.get("session_id"));
+    assert_eq!(context.get("session_id"), observed.get("session_id"));
+    assert_eq!(context.get("base_session_revision"), Some(&json!(0)));
+    assert_eq!(context.get("parent_manifest_id"), Some(&Value::Null));
+    assert!(context.get("entries").and_then(Value::as_array).is_some());
+    (bundle_hash, context_hash)
+}
+
+async fn select_assignment_profile(route: &mut Route, id: u128, revision: u64, profile: &Value) {
+    let project = route.assign.project_id.unwrap();
+    let scope = json!({"kind":"project","owner_id":project});
+    let select = command(
+        &route.assign,
+        id,
+        "SetSettings",
+        project.as_uuid(),
+        revision,
+        json!({
+            "scope_kind":"project",
+            "scope_id":project,
+            "patch":{"model_selection_binding":{
+                "operation":"upsert",
+                "configuration_scope":scope,
+                "skill_ref":{"skill_id":"skill.fixture","skill_version":1,"skill_scope":scope},
+                "preferred_profile_ref":profile
+            }}
+        }),
+    );
+    let preference = route.client.send_command(&select).await.unwrap();
+    assert_eq!(preference.state, ReceiptState::Accepted);
+    assert_eq!(preference.new_revision, Revision::new(revision + 1));
+}
+
+async fn assert_assignment_policy_conflict(route: &mut Route, id: u128) {
+    let mut rejected = route.assign.clone();
+    rejected.request_id = RequestId::from_u128(id);
+    rejected.command_id = CommandId::from_u128(id);
+    let denied = route.client.send_command(&rejected).await;
+    assert!(
+        matches!(&denied, Err(ClientError::Remote(error))
+            if error.code == ErrorCode::ContractViolation
+                && error.reason_code == Some(ReasonCode::ModelConfigurationConflict)),
+        "la politique du rôle doit bloquer l'affectation : {denied:?}"
+    );
+}
+
+// T-F012-002 (publication de la politique modèle) / T-F003-002 — REQ-MODEL-002, REQ-AGENT-002.
+// Le daemon matérialise le bundle et le contexte de l'affectation.
+#[tokio::test]
+async fn assign_task_materializes_a_bundle_from_the_pinned_role_policy() {
+    const POLICY: &str = "policy.first-task";
+    const OTHER_PROFILE: Uuid = Uuid::from_u128(0x5a00);
+    let mut route = route_with_role_policy(Some(POLICY)).await;
+    let project = route.assign.project_id.unwrap();
+    let preferred = configured_profile_reference(&mut route.client, &route.assign, PROFILE).await;
+    select_assignment_profile(&mut route, 0x5a01, 0, &preferred).await;
+    assert_assignment_policy_conflict(&mut route, 0x5a02).await;
+
+    let v1 = publish_policy_for_assignment(&mut route, 0x5a03, 1, POLICY, &preferred).await;
+    assert!(
+        v1.result_ref
+            .as_deref()
+            .unwrap()
+            .starts_with("model-policy:policy.first-task:1:sha256:")
+    );
+    configure_profile(&mut route.client, &route.assign, OTHER_PROFILE, 0).await;
+    let other = configured_profile_reference(&mut route.client, &route.assign, OTHER_PROFILE).await;
+    let v2 = publish_policy_for_assignment(&mut route, 0x5a04, 2, POLICY, &other).await;
+    assert!(
+        v2.result_ref
+            .as_deref()
+            .unwrap()
+            .starts_with("model-policy:policy.first-task:2:sha256:")
+    );
+    select_assignment_profile(&mut route, 0x5a07, 3, &other).await;
+    assert_assignment_policy_conflict(&mut route, 0x5a08).await;
+    select_assignment_profile(&mut route, 0x5a09, 4, &preferred).await;
+
+    // Le test n'écrit ni contexte initial, ni bundle, ni preuve d'admission.
+    let receipt = route.client.send_command(&route.assign).await.unwrap();
+    assert_eq!(receipt.state, ReceiptState::Accepted);
+    assert_eq!(receipt.new_revision, Revision::new(2));
+    let invocation = receipt
+        .result_ref
+        .as_deref()
+        .unwrap()
+        .strip_prefix("invocation:")
+        .unwrap();
+    let query = QueryEnvelope {
+        protocol_version: ProtocolVersion,
+        request_id: RequestId::from_u128(0x5a05),
+        query_type: "GetInvocation".to_owned(),
+        project_id: Some(project),
+        payload: serde_json::from_value(json!({"invocation_id":invocation})).unwrap(),
+    };
+    let observed = route.client.query(&query).await.unwrap().result;
+    assert_eq!(observed.get("invocation_id"), Some(&json!(invocation)));
+    let documents = assert_materialized_bundle(
+        &route.daemon,
+        &route.assign,
+        &observed,
+        &preferred,
+        &v1,
+        &route.caller.actor_id,
+    )
+    .await;
+
+    let first_epoch = route.daemon.daemon_epoch();
+    drop(route.client);
+    route
+        .daemon
+        .shutdown_graceful("restart policy-bound assignment fixture")
+        .await
+        .unwrap();
+    drop(route.daemon);
+    let (daemon, mut client) = start(route.config).await;
+    assert!(daemon.daemon_epoch().as_u64() > first_epoch.as_u64());
+    route.assign.request_id = RequestId::from_u128(0x5a06);
+    assert_eq!(client.send_command(&route.assign).await.unwrap(), receipt);
+    let recovered = client.query(&query).await.unwrap().result;
+    assert_eq!(recovered, observed);
+    let recovered_documents = assert_materialized_bundle(
+        &daemon,
+        &route.assign,
+        &recovered,
+        &preferred,
+        &v1,
+        &route.caller.actor_id,
+    )
+    .await;
+    assert_eq!(recovered_documents, documents);
+    drop(client);
+    daemon
+        .shutdown_graceful("finish policy-bound assignment fixture")
+        .await
+        .unwrap();
+}
+
+/// Termine une route : client fermé, démon arrêté.
+async fn finish(route: Route) {
+    drop(route.client);
+    route
+        .daemon
+        .shutdown_graceful("finish role model policy fixture")
+        .await
+        .unwrap();
+}
+
+/// (bundles effectifs, invocations, manifestes de contexte) du carnet.
+async fn ledger_counts(route: &Route) -> (i64, i64, i64) {
+    let store = Arc::clone(&route.daemon.test_runtime_state().store);
+    tokio::task::spawn_blocking(move || {
+        store
+            .read_snapshot(|db, _| {
+                Ok(db.query_row(
+                    "SELECT (SELECT COUNT(*) FROM effective_bundles),
+                            (SELECT COUNT(*) FROM invocations),
+                            (SELECT COUNT(*) FROM context_manifests)",
+                    [],
+                    |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, i64>(1)?,
+                            row.get::<_, i64>(2)?,
+                        ))
+                    },
+                )?)
+            })
+            .unwrap()
+    })
+    .await
+    .unwrap()
+}
+
+/// (agents, état, révision) : nombre d'agents du carnet et état de la tâche donnée.
+async fn agents_and_task_state(route: &Route, task: Uuid) -> (i64, String, i64) {
+    let store = Arc::clone(&route.daemon.test_runtime_state().store);
+    tokio::task::spawn_blocking(move || {
+        store
+            .read_snapshot(|db, _| {
+                Ok(db.query_row(
+                    "SELECT (SELECT COUNT(*) FROM agents),t.state,t.revision
+                       FROM tasks t WHERE t.task_id=?1",
+                    [task.to_string()],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )?)
+            })
+            .unwrap()
+    })
+    .await
+    .unwrap()
+}
+
+async fn read_policy_settings(route: &mut Route, id: u128) -> Value {
+    let project = route.assign.project_id.unwrap();
+    route
+        .client
+        .query(&settings_query(id, project))
+        .await
+        .unwrap()
+        .result
+}
+
+/// Révoque par le socket la version 1 de `policy`, à la révision attendue des réglages.
+async fn revoke_pinned_policy(
+    route: &mut Route,
+    id: u128,
+    revision: u64,
+    policy: &str,
+) -> CommandReceipt {
+    let project = route.assign.project_id.unwrap();
+    set_model_policy(
+        &mut route.client,
+        &route.assign,
+        id,
+        project,
+        revision,
+        &json!({"operation":"revoke","policy_id":policy,"version":1}),
+    )
+    .await
+    .unwrap()
+}
+
+/// Une route dont le rôle épingle `policy`, publié en version 1 pour le seul `PROFILE`,
+/// que préfère le skill principal. Les réglages du projet en sont à la révision 2.
+async fn pinned_policy_route(policy: &'static str, first: u128) -> (Route, CommandReceipt) {
+    let mut route = route_with_role_policy(Some(policy)).await;
+    let preferred = configured_profile_reference(&mut route.client, &route.assign, PROFILE).await;
+    select_assignment_profile(&mut route, first, 0, &preferred).await;
+    let publication =
+        publish_policy_for_assignment(&mut route, first + 1, 1, policy, &preferred).await;
+    (route, publication)
+}
+
+fn invocation_query(id: u128, project: ProjectId, invocation: &str) -> QueryEnvelope {
+    QueryEnvelope {
+        protocol_version: ProtocolVersion,
+        request_id: RequestId::from_u128(id),
+        query_type: "GetInvocation".to_owned(),
+        project_id: Some(project),
+        payload: serde_json::from_value(json!({"invocation_id":invocation})).unwrap(),
+    }
+}
+
+/// Envoie l'`AssignTask` de la route puis rend l'invocation et sa projection.
+async fn assigned_invocation(route: &mut Route, query_id: u128) -> (String, Value) {
+    let project = route.assign.project_id.unwrap();
+    let receipt = route.client.send_command(&route.assign).await.unwrap();
+    assert_eq!(receipt.state, ReceiptState::Accepted);
+    let invocation = receipt
+        .result_ref
+        .as_deref()
+        .unwrap()
+        .strip_prefix("invocation:")
+        .unwrap()
+        .to_owned();
+    let observed = route
+        .client
+        .query(&invocation_query(query_id, project, &invocation))
+        .await
+        .unwrap()
+        .result;
+    (invocation, observed)
+}
+
+async fn stored_document(daemon: &DaemonHandle, hash: &str) -> Value {
+    let store = Arc::clone(&daemon.test_runtime_state().store);
+    let hash: Sha256Digest = hash.parse().unwrap();
+    tokio::task::spawn_blocking(move || {
+        serde_json::from_slice(&store.read_verified_object_bytes(hash).unwrap()).unwrap()
+    })
+    .await
+    .unwrap()
+}
+
+/// L'invocation est-elle candidate à l'admission ? Un ordonnancement sans preuve d'éligibilité
+/// n'admet rien et n'occupe aucune place du pool global.
+fn admission_candidate(store: &UnleashStore, id: InvocationId) -> bool {
+    use unleash_store::{AdmissionOutcome, AdmissionUnit};
+
+    let pool = store.global_execution_pool_id().unwrap();
+    let snapshot = store.execution_admission_snapshot(pool).unwrap();
+    let candidate = snapshot
+        .queued
+        .iter()
+        .any(|entry| entry.unit == AdmissionUnit::Invocation(id));
+    let (outcome, _) = crate::execution_scheduler::schedule_execution(
+        store,
+        pool,
+        snapshot.token,
+        crate::execution_scheduler::ExecutionSchedulingInputs::default(),
+    )
+    .unwrap();
+    assert!(matches!(outcome, AdmissionOutcome::Unchanged));
+    assert_eq!(
+        store.execution_pool_state(pool).unwrap().current_occupation,
+        0
+    );
+    candidate
+}
+
+/// Copie une ligne du carnet sous une nouvelle clé, en remplaçant les colonnes indiquées.
+fn copy_row(
+    tx: &rusqlite::Transaction<'_>,
+    table: &str,
+    key: &str,
+    from: &str,
+    to: &str,
+    replacements: &[(&str, &str)],
+) -> Result<(), StoreError> {
+    let mut columns = Vec::new();
+    {
+        let mut info = tx.prepare(&format!("PRAGMA table_info({table})"))?;
+        let mut rows = info.query([])?;
+        while let Some(row) = rows.next()? {
+            columns.push(row.get::<_, String>(1)?);
+        }
+    }
+    let names = columns
+        .iter()
+        .map(|column| format!("\"{column}\""))
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut values: Vec<rusqlite::types::Value> = {
+        let mut select = tx.prepare(&format!(
+            "SELECT {names} FROM {table} WHERE \"{key}\"=?1"
+        ))?;
+        let mut rows = select.query([from])?;
+        let row = rows.next()?.expect("the copied ledger row exists");
+        (0..columns.len())
+            .map(|index| row.get(index))
+            .collect::<Result<Vec<_>, rusqlite::Error>>()?
+    };
+    for (column, replacement) in replacements.iter().chain(std::iter::once(&(key, to))) {
+        let index = columns
+            .iter()
+            .position(|name| name == column)
+            .expect("the replaced column exists");
+        values[index] = rusqlite::types::Value::Text((*replacement).to_owned());
+    }
+    let marks = std::iter::repeat_n("?", columns.len())
+        .collect::<Vec<_>>()
+        .join(",");
+    tx.execute(
+        &format!("INSERT INTO {table}({names}) VALUES({marks})"),
+        rusqlite::params_from_iter(values),
+    )?;
+    Ok(())
+}
+
+/// Carnet hérité (REQ-MODEL-018) : un second run de la mission, engagé sous la définition du
+/// run en cours portant `model_policy=forbidden`, et sa tâche d'agent matérielle par un démon
+/// antérieur au refus d'activation. Écrit directement dans le carnet durable, comme ce démon
+/// l'a fait ; rend l'identité de la tâche.
+async fn legacy_forbidden_task(route: &Route) -> Uuid {
+    const VERSION: &str = "fixture.forbidden-workflow:v1";
+    let run = RunId::from_u128(0x5ac0);
+    let step = StepId::from_u128(0x5ac1);
+    let task = TaskId::from_u128(0x5ac2);
+    let store = Arc::clone(&route.daemon.test_runtime_state().store);
+    let assign = route.assign.clone();
+    tokio::task::spawn_blocking(move || {
+        let content_hash: String = store
+            .read_snapshot(|db, _| {
+                Ok(db.query_row(
+                    "SELECT v.content_hash FROM workflow_runs r
+                       JOIN workflow_versions v ON v.workflow_version_id=r.workflow_version_id
+                      WHERE r.run_id=?1",
+                    [workflow_run::RUN.to_string()],
+                    |row| row.get(0),
+                )?)
+            })
+            .unwrap();
+        let mut definition: Value = serde_json::from_slice(
+            &store
+                .read_verified_object_bytes(content_hash.parse().unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        definition
+            .as_object_mut()
+            .unwrap()
+            .insert("model_policy".to_owned(), json!("forbidden"));
+        let bytes = canonicalize_to_vec(&definition).unwrap();
+        let forbidden = Sha256Digest::from_bytes(&bytes);
+        let object = store
+            .prepare_object(PrepareObjectRequest {
+                object_hash: forbidden,
+                byte_length: bytes.len().try_into().unwrap(),
+                media_type: "application/json".to_owned(),
+                owner_kind: "workflow_version".to_owned(),
+                owner_id: VERSION.to_owned(),
+            })
+            .unwrap();
+        store.write_prepared_object_bytes(&object, &bytes).unwrap();
+        store
+            .publish_object_reference(PublishObjectReferenceRequest {
+                pin_id: object.pin_id,
+                object_hash: forbidden,
+                object_generation: object.object_generation,
+                owner_kind: "workflow_version".to_owned(),
+                owner_id: VERSION.to_owned(),
+                source_field: "content_hash".to_owned(),
+            })
+            .unwrap();
+        store
+            .register_workflow_version(VERSION, "published", forbidden)
+            .unwrap();
+        let source = facts(&store, &assign);
+        let (run_id, step_id, task_id) = (run.to_string(), step.to_string(), task.to_string());
+        store
+            .execute_in_writer_tx(WriteCriticality::Normal, move |tx, _| {
+                copy_row(
+                    tx,
+                    "workflow_runs",
+                    "run_id",
+                    &workflow_run::RUN.to_string(),
+                    &run_id,
+                    &[("workflow_version_id", VERSION)],
+                )?;
+                copy_row(
+                    tx,
+                    "step_instances",
+                    "step_id",
+                    &source.step,
+                    &step_id,
+                    &[("run_id", run_id.as_str())],
+                )?;
+                copy_row(
+                    tx,
+                    "tasks",
+                    "task_id",
+                    &assign.aggregate_id.to_string(),
+                    &task_id,
+                    &[
+                        ("run_id", run_id.as_str()),
+                        ("step_id", step_id.as_str()),
+                    ],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        task.as_uuid()
+    })
+    .await
+    .unwrap()
+}
+
+// T-F012-002 / REQ-MODEL-002 — Les plafonds du bundle sont l'intersection du profil configuré
+// et de la politique de rôle publiée : aucun ne dépasse la borne de la politique, et la borne
+// la plus serrée l'emporte.
+#[tokio::test]
+async fn bundle_limits_intersect_the_configured_profile_with_the_pinned_policy() {
+    const TIGHT_PROFILE: Uuid = Uuid::from_u128(0x5a60);
+    let bounds = json!({"max_llm_calls":4,"max_output_tokens":4096,"max_cost_microusd":250_000,
+        "max_duration_seconds":30});
+    // Le profil de la route tolère 300 s de génération ; la politique n'en admet que 30.
+    assert_bundle_limits(0x5a61, PROFILE, 300_000, 30, &bounds).await;
+    // Un profil plus serré que la politique l'emporte : 10 s.
+    assert_bundle_limits(0x5a68, TIGHT_PROFILE, 10_000, 10, &bounds).await;
+}
+
+async fn assert_bundle_limits(
+    first: u128,
+    profile: Uuid,
+    generation_timeout_ms: u64,
+    expected_seconds: u64,
+    bounds: &Value,
+) {
+    const POLICY: &str = "policy.limits";
+    let mut route = route_with_role_policy(Some(POLICY)).await;
+    if profile != PROFILE {
+        configure_profile_with_generation_timeout(
+            &mut route.client,
+            &route.assign,
+            profile,
+            0,
+            generation_timeout_ms,
+        )
+        .await;
+    }
+    let preferred = configured_profile_reference(&mut route.client, &route.assign, profile).await;
+    select_assignment_profile(&mut route, first, 0, &preferred).await;
+    publish_policy_version(&mut route, first + 1, 1, POLICY, &json!([preferred]), bounds).await;
+    let (_, observed) = assigned_invocation(&mut route, first + 2).await;
+    let hash = observed["effective_bundle_hash"].as_str().unwrap();
+    let bundle = stored_document(&route.daemon, hash).await;
+    assert_eq!(bundle["role_model_policy"]["limits"], *bounds);
+    let limits = &bundle["limits"];
+    for field in [
+        "max_llm_calls",
+        "max_output_tokens",
+        "max_cost_microusd",
+    ] {
+        assert_eq!(limits[field], bounds[field], "{field}");
+    }
+    assert_eq!(limits["max_duration_seconds"], json!(expected_seconds));
+    finish(route).await;
+}
+
+// T-F012-002 / REQ-MODEL-002 — Une révocation conserve le reçu et l'historique, puis refuse
+// toute nouvelle affectation de cette version avant tout bundle et toute invocation.
+#[tokio::test]
+async fn revoked_role_policy_version_refuses_assignment_before_bundle_and_invocation() {
+    const POLICY: &str = "policy.revocable";
+    let (mut route, publication) = pinned_policy_route(POLICY, 0x5a80).await;
+    let revocation = revoke_pinned_policy(&mut route, 0x5a82, 2, POLICY).await;
+
+    // Reçu et contenu historique conservés : la publication garde son auteur et son reçu.
+    let settings = read_policy_settings(&mut route, 0x5a83).await;
+    let [retained] = settings["model_policy_versions"]
+        .as_array()
+        .unwrap()
+        .as_slice()
+    else {
+        panic!("the revoked version stays in the settings history");
+    };
+    assert_eq!(
+        retained["policy_version_ref"],
+        json!(publication.result_ref.as_deref().unwrap())
+    );
+    assert_eq!(retained["command_receipt_id"], json!(publication.receipt_id));
+    assert_eq!(retained["principal_id"], json!(route.caller.actor_id));
+    assert_eq!(
+        retained["revocation"]["command_receipt_id"],
+        json!(revocation.receipt_id)
+    );
+    assert_eq!(
+        retained["revocation"]["principal_id"],
+        json!(route.caller.actor_id)
+    );
+
+    assert_assignment_policy_conflict(&mut route, 0x5a84).await;
+    assert_eq!(ledger_counts(&route).await, (0, 0, 0));
+    assert_eq!(
+        agents_and_task_state(&route, route.assign.aggregate_id).await,
+        (1, "ready".to_owned(), 1)
+    );
+    finish(route).await;
+}
+
+// T-F012-002 / REQ-MODEL-002 — Une invocation mise en file avant la révocation n'est jamais
+// dispatchée ensuite : refus certain, sans issue inconnue ni relance.
+#[tokio::test]
+async fn revoked_role_policy_version_never_dispatches_its_queued_invocation() {
+    const POLICY: &str = "policy.revoked-queued";
+    let (mut route, _publication) = pinned_policy_route(POLICY, 0x5aa0).await;
+    let project = route.assign.project_id.unwrap();
+    let (invocation, before) = assigned_invocation(&mut route, 0x5aa2).await;
+    assert_eq!(before["state"], json!("queued"));
+    let id: InvocationId = invocation.parse().unwrap();
+    let candidate = move |store: &UnleashStore| admission_candidate(store, id);
+    let store = Arc::clone(&route.daemon.test_runtime_state().store);
+    assert!(
+        tokio::task::spawn_blocking(move || candidate(&store))
+            .await
+            .unwrap(),
+        "the invocation is admissible while its policy version is active"
+    );
+
+    revoke_pinned_policy(&mut route, 0x5aa3, 2, POLICY).await;
+    let store = Arc::clone(&route.daemon.test_runtime_state().store);
+    assert!(
+        !tokio::task::spawn_blocking(move || candidate(&store))
+            .await
+            .unwrap(),
+        "a revoked version is never dispatched"
+    );
+    let after = route
+        .client
+        .query(&invocation_query(0x5aa4, project, &invocation))
+        .await
+        .unwrap()
+        .result;
+    assert_eq!(after["state"], json!("queued"));
+    assert_eq!(after["attempts"], json!([]));
+    finish(route).await;
+}
+
+// T-F012-018 / REQ-MODEL-018 — Un run sous `model_policy=forbidden` refuse l'affectation et la
+// création d'agent depuis sa tâche avant tout effet, même pour une tâche matérialisée avant le
+// refus d'activation.
+#[tokio::test]
+async fn forbidden_run_refuses_task_assignment_and_agent_creation_before_any_effect() {
+    const OTHER_AGENT: AgentId = AgentId::from_u128(0x5ab0);
+    let mut route = route().await;
+    let task = legacy_forbidden_task(&route).await;
+    let refused = [
+        command(
+            &route.assign,
+            0x5ab1,
+            "CreateAgent",
+            OTHER_AGENT.as_uuid(),
+            0,
+            json!({"mission_id":MISSION,"mission_revision":1,"task_id":task,"task_revision":1}),
+        ),
+        command(
+            &route.assign,
+            0x5ab2,
+            "AssignTask",
+            task,
+            1,
+            json!({"agent_id":WORKER}),
+        ),
+    ];
+    for envelope in &refused {
+        assert!(
+            matches!(
+                route.client.send_command(envelope).await,
+                Err(ClientError::Remote(error))
+                    if error.code == ErrorCode::CapabilityDenied
+                        && error.reason_code == Some(ReasonCode::ModelCallsForbidden)
+                        && error.retry_class == RetryClass::Never
+            ),
+            "{envelope:?}"
+        );
+    }
+    assert_eq!(ledger_counts(&route).await, (0, 0, 0));
+    assert_eq!(
+        agents_and_task_state(&route, task).await,
+        (1, "ready".to_owned(), 1)
+    );
+    finish(route).await;
 }
 
 // T-F012-002 — Le niveau utilisateur peut choisir un profil utilisateur pour un skill de projet.

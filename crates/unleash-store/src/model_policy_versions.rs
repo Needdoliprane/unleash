@@ -3,7 +3,7 @@
 
 use std::{collections::BTreeMap, fmt};
 
-use rusqlite::{Connection, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use unleash_domain::{ActorId, ProjectId, ReceiptId, Sha256Digest};
 use unleash_protocol::{CommandEnvelope, ReasonCode, canonical_sha256};
@@ -169,6 +169,24 @@ pub struct ModelPolicyVersion {
     revocation: Option<ModelPolicyRevocation>,
 }
 
+impl ModelPolicyVersion {
+    pub(crate) fn allows_profile(&self, profile: &PreferredProfileRef) -> bool {
+        self.allowed_profiles.contains(profile)
+    }
+
+    pub(crate) fn allowed_capabilities(&self) -> &[String] {
+        &self.allowed_capabilities
+    }
+
+    pub(crate) fn fallback_profiles(&self) -> &[PreferredProfileRef] {
+        &self.fallback_profiles
+    }
+
+    pub(crate) fn limits(&self) -> ModelPolicyLimits {
+        self.limits
+    }
+}
+
 /// Document publié couvert par le digest ; ni la référence ni la révocation n'en font partie.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -283,6 +301,31 @@ fn project(history: &[Fact]) -> Result<Vec<ModelPolicyVersion>, StoreError> {
 /// Lit et projette l'historique brut `settings.model_policy_history_json` d'un scope.
 pub(crate) fn parse(history_json: &str) -> Result<Vec<ModelPolicyVersion>, StoreError> {
     project(&serde_json::from_str::<Vec<Fact>>(history_json)?)
+}
+
+/// Resolve a single published, unrevoked version in the role's exact settings scope.
+pub(crate) fn resolve_active_version(
+    conn: &Connection,
+    (scope, scope_id): (SettingsScopeKind, &str),
+    policy_id: &ModelPolicyId,
+    version: u64,
+) -> Result<ModelPolicyVersion, StoreError> {
+    if !(1..=MAX_WIRE_VERSION).contains(&version) {
+        return Err(conflict("invalid pinned model policy version"));
+    }
+    let column = history_column(conn)?;
+    let history: Option<String> = conn
+        .query_row(
+            &format!("SELECT {column} FROM settings WHERE scope_kind=?1 AND scope_id=?2"),
+            params![scope.as_str(), scope_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    parse(history.as_deref().unwrap_or("[]"))?
+        .into_iter()
+        .find(|entry| &entry.policy_id == policy_id && entry.version == version)
+        .filter(|entry| entry.revocation.is_none())
+        .ok_or_else(|| conflict("pinned model policy is not published and active in this scope"))
 }
 
 /// Fait de publication ou de révocation, engagé sous l'autorité authentifiée du transport.
