@@ -2215,17 +2215,8 @@ async fn t_f003_005_observes_eligibility_of_the_exact_queued_assignment() {
 
     let store = Arc::clone(&route.daemon.test_runtime_state().store);
     let profile_digest: Sha256Digest = preferred["digest"].as_str().unwrap().parse().unwrap();
-    let record = store.object_record(profile_digest).unwrap();
-    let path = store.config().artifacts_dir.join(record.relative_path);
-    let withheld = path.with_extension("withheld");
-    std::fs::rename(&path, &withheld).unwrap();
-    let unavailable = route
-        .daemon
-        .observe_invocation_admission_eligibility(id)
+    assert_eligibility_requires_pinned_profile_object(&route.daemon, &store, id, profile_digest)
         .await;
-    std::fs::rename(&withheld, &path).unwrap();
-    let unavailable: Option<Uuid> = unavailable.unwrap();
-    assert_eq!(unavailable, None);
     let blocked = queued_observation_snapshot(&route.daemon, id).await;
     assert_eq!(blocked.token.observations, before.token.observations);
 
@@ -2277,6 +2268,22 @@ async fn t_f003_005_observes_eligibility_of_the_exact_queued_assignment() {
             .any(|entry| entry.unit == unit && entry.eligibility_evidence.is_some())
     );
     finish(route).await;
+}
+
+async fn assert_eligibility_requires_pinned_profile_object(
+    daemon: &DaemonHandle,
+    store: &UnleashStore,
+    id: InvocationId,
+    profile_digest: Sha256Digest,
+) {
+    let record = store.object_record(profile_digest).unwrap();
+    let path = store.config().artifacts_dir.join(record.relative_path);
+    let withheld = path.with_extension("withheld");
+    std::fs::rename(&path, &withheld).unwrap();
+    let unavailable = daemon.observe_invocation_admission_eligibility(id).await;
+    std::fs::rename(&withheld, &path).unwrap();
+    let unavailable: Option<Uuid> = unavailable.unwrap();
+    assert_eq!(unavailable, None);
 }
 
 // T-F003-005 — Le snapshot écarte une preuve dont le profil n'est plus retenu.
