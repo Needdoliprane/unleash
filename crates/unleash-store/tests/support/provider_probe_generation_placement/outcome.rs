@@ -253,6 +253,100 @@ fn t_f012_015_managed_generation_unknown_outcome_is_recorded_without_a_native_fa
     Ok(())
 }
 
+// T-F012-015 / AC-F012-015 / REQ-MODEL-015 — le motif local est conservé dans le reçu exact,
+// tandis que le probe reste admis et conserve sa lease et sa réservation.
+#[test]
+fn t_f012_015_managed_generation_unknown_with_reason_keeps_the_lease()
+-> Result<(), Box<dyn std::error::Error>> {
+    use unleash_domain::ActionState::OutcomeUnknown;
+
+    let (store, _root, _clock, caller, pool, mandate) = setup(ProviderDialectKind::OllamaChat);
+    let (handoff, request) = authorized_generation_fixture(&store, &caller, mandate)?;
+    let (permit, request, native, intent_digest) =
+        dispatch_generation_fixture(&store, &handoff, request)?;
+    let action = native.action_id;
+    let probe = handoff.inputs.probe.context.probe_id;
+    let read_execution = || read_generation_execution(&store, probe, handoff.commit.as_ref());
+    let execution = read_execution()?;
+    assert_eq!(execution.state, "admitted");
+    assert_eq!(execution.lease_state, "held");
+    assert_eq!(execution.reservation_state, "held");
+    assert_eq!(execution.released_at_ms, None);
+    let before_pool = store.execution_admission_snapshot(pool)?;
+    assert_eq!(before_pool.pool.current_occupation, 1);
+    assert_eq!(count_observations(&store, action)?, 0);
+
+    let mut unknown = generation_observation(
+        &store,
+        &request,
+        &native,
+        intent_digest,
+        OutcomeUnknown,
+        None,
+    );
+    let BrokerPhase::Observation { reason, .. } = &mut unknown.phase else {
+        return Err("expected generation observation".into());
+    };
+    *reason = Some("local generation deadline".to_owned());
+
+    let commit = store.commit_managed_generation_observation(&permit, unknown.clone(), None)?;
+    assert!(!commit.replayed);
+    let after = store
+        .inspect_broker_action(action)?
+        .ok_or("missing probe action")?;
+    assert_eq!(after.state, OutcomeUnknown);
+    assert_eq!(after.dispatch_id, Some(permit.dispatch_id()));
+    assert_eq!(after.last_event_cursor, commit.event_cursor);
+
+    let sequence = i64::try_from(commit.event_cursor.sequence.as_u64())?;
+    let encoded: String = store.read_snapshot(|conn, _| {
+        Ok(conn.query_row(
+            "SELECT phase_json FROM broker_phase_records WHERE action_id=?1 AND event_sequence=?2",
+            rusqlite::params![action.to_string(), sequence],
+            |row| row.get(0),
+        )?)
+    })?;
+    let stored: Value = serde_json::from_str(&encoded)?;
+    assert_eq!(
+        stored.get("phase"),
+        Some(&serde_json::to_value(&unknown.phase)?)
+    );
+
+    let payload = read_observed_event(&store, &commit)?;
+    assert_eq!(payload.get("state"), Some(&json!("outcome_unknown")));
+    assert_eq!(payload.get("output_digest"), Some(&Value::Null));
+    assert!(payload.get("managed_generation_observation").is_none());
+    let read_profile = || store.get_provider_profile_snapshot(PROFILE, 1, None);
+    let snapshot = read_profile()?;
+    let profile = snapshot.value.ok_or("missing configured profile")?;
+    assert!(
+        profile
+            .observations
+            .iter()
+            .all(|observation| observation.phase != ProviderTestPhase::GenerationProbe)
+    );
+    assert_eq!(read_execution()?, execution);
+    let after_pool = store.execution_admission_snapshot(pool)?;
+    assert_eq!(after_pool.pool, before_pool.pool);
+    assert_eq!(after_pool.active, before_pool.active);
+
+    let replay = store.commit_managed_generation_observation(&permit, unknown, None)?;
+    assert_eq!(
+        replay,
+        BrokerPhaseCommit {
+            replayed: true,
+            ..commit
+        }
+    );
+    assert_eq!(count_observations(&store, action)?, 1);
+    assert_eq!(read_profile()?.cursor, snapshot.cursor);
+    assert_eq!(read_execution()?, execution);
+    let replayed_pool = store.execution_admission_snapshot(pool)?;
+    assert_eq!(replayed_pool.pool, after_pool.pool);
+    assert_eq!(replayed_pool.active, after_pool.active);
+    Ok(())
+}
+
 // T-F012-015 / AC-F012-015 / REQ-MODEL-015 — le succès observé est engagé par le port dédié,
 // lié au marqueur durable du dispatch, puis se rejoue sans seconde observation.
 #[test]

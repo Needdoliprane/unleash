@@ -296,7 +296,7 @@ impl UnleashStore {
             if adapter != MANAGED_GENERATION_ADAPTER
                 || receipt.dispatch_id != dispatch
                 || *cause != BrokerObservationCause::Execution
-                || reason.is_some()
+                || (reason.is_some() && receipt.state != ActionState::OutcomeUnknown)
             {
                 return Err(unavailable("observation de génération managée divergente"));
             }
