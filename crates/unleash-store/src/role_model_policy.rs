@@ -332,27 +332,12 @@ impl ActivatedTask {
         generation_timeout_ms: u64,
     ) -> Result<ModelPolicyLimits, StoreError> {
         let definition = read_document(conn, config, self.definition_hash.parse()?)?;
-        let task = verify_task_node(&definition, &self.node, self.attempt)?;
-        let budget = definition
-            .get("budget")
-            .ok_or_else(|| conflict("workflow model budget is unavailable"))?;
-        let duration = limit(budget, "max_duration_seconds")?
-            .min(limit(task, "timeout_seconds")?)
-            .min(generation_timeout_ms / 1000)
-            .min(role.max_duration_seconds);
-        if duration == 0 {
-            return Err(conflict("task has no effective model duration"));
-        }
-        Ok(ModelPolicyLimits {
-            max_llm_calls: role.max_llm_calls.min(limit(budget, "max_llm_calls")?),
-            max_output_tokens: role
-                .max_output_tokens
-                .min(limit(budget, "max_output_tokens")?),
-            max_cost_microusd: role
-                .max_cost_microusd
-                .min(limit(budget, "max_cost_microusd")?),
-            max_duration_seconds: duration,
-        })
+        task_limits(
+            &definition,
+            (&self.node, self.attempt),
+            role,
+            generation_timeout_ms,
+        )
     }
 
     fn context(
@@ -490,6 +475,35 @@ pub(crate) fn resolve_bundle_material(
     }))
 }
 
+fn task_limits(
+    definition: &Value,
+    (node, attempt): (&str, u32),
+    role: ModelPolicyLimits,
+    generation_timeout_ms: u64,
+) -> Result<ModelPolicyLimits, StoreError> {
+    let task = verify_task_node(definition, node, attempt)?;
+    let budget = definition
+        .get("budget")
+        .ok_or_else(|| conflict("workflow model budget is unavailable"))?;
+    let duration = limit(budget, "max_duration_seconds")?
+        .min(limit(task, "timeout_seconds")?)
+        .min(generation_timeout_ms / 1000)
+        .min(role.max_duration_seconds);
+    if duration == 0 {
+        return Err(conflict("task has no effective model duration"));
+    }
+    Ok(ModelPolicyLimits {
+        max_llm_calls: role.max_llm_calls.min(limit(budget, "max_llm_calls")?),
+        max_output_tokens: role
+            .max_output_tokens
+            .min(limit(budget, "max_output_tokens")?),
+        max_cost_microusd: role
+            .max_cost_microusd
+            .min(limit(budget, "max_cost_microusd")?),
+        max_duration_seconds: duration,
+    })
+}
+
 fn limit(document: &Value, name: &str) -> Result<u64, StoreError> {
     document
         .get(name)
@@ -501,5 +515,209 @@ fn conflict(message: &str) -> StoreError {
     StoreError::ContractViolation {
         reason: Some(ReasonCode::ModelConfigurationConflict),
         message: message.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ProviderProfileConfiguration, ProviderProfileQualification, model_policy_versions};
+    use unleash_domain::{ActorId, ReceiptId};
+
+    fn configured_profile(id: u128) -> ConfiguredProviderProfile {
+        let configuration = ProviderProfileConfiguration {
+            schema_version: 1,
+            profile_id: Uuid::from_u128(id),
+            profile_version: 1,
+            project_id: None,
+            payload: serde_json::from_value(json!({
+                "provider_kind": "lmstudio",
+                "dialect": {"kind": "openai_chat_completions", "version": 1},
+                "endpoint": "http://127.0.0.1:1234/v1",
+                "model": "model-policy-fixture",
+                "locality": "local_only",
+                "server_management": "user_managed",
+                "auth": {"kind": "none"},
+                "pricing": {"kind": "none_local"},
+                "limits": {
+                    "max_inflight": 1, "connect_timeout_ms": 2_000, "queue_timeout_ms": 1_000,
+                    "load_timeout_ms": 180_000, "first_token_timeout_ms": 60_000,
+                    "generation_timeout_ms": 300_000
+                },
+                "declared_capabilities": ["text"],
+            }))
+            .unwrap(),
+            secret_binding: None,
+            catalog_binding: None,
+        };
+        ConfiguredProviderProfile {
+            profile_version_ref: format!("fixture-profile:{id}:1"),
+            configuration_digest: canonical_sha256(&configuration).unwrap(),
+            configuration,
+            principal_id: ActorId::new("uid:501").unwrap(),
+            actor_id: ActorId::new("uid:501").unwrap(),
+            receipt_id: ReceiptId::from_u128(id),
+            qualification: ProviderProfileQualification::Required,
+        }
+    }
+
+    fn pinned_policy(
+        preferred: &PreferredProfileRef,
+        fallback: &PreferredProfileRef,
+    ) -> PinnedRolePolicy {
+        let policy_id = ModelPolicyId::new("policy.fixture").unwrap();
+        let publication = json!({
+            "policy_id": policy_id,
+            "version": 1,
+            "allowed_profiles": [preferred, fallback],
+            "allowed_capabilities": ["text"],
+            "fallback_profiles": [fallback],
+            "limits": {
+                "max_llm_calls": 8, "max_output_tokens": 256,
+                "max_cost_microusd": 20_000, "max_duration_seconds": 60
+            },
+            "principal_id": "uid:501",
+            "command_receipt_id": ReceiptId::from_u128(1),
+        });
+        let history = json!([{
+            "kind": "published",
+            "digest": canonical_sha256(&publication).unwrap(),
+            "document": publication,
+        }]);
+        let published = model_policy_versions::parse(&history.to_string())
+            .unwrap()
+            .pop()
+            .unwrap();
+        PinnedRolePolicy {
+            scope: SettingsScopeKind::User,
+            scope_id: "default".to_owned(),
+            rule: RolePolicy {
+                policy_ref: PolicyRef {
+                    id: policy_id,
+                    version: 1,
+                },
+                required_capabilities: vec!["text".to_owned()],
+                fallback_allowed: true,
+            },
+            published,
+        }
+    }
+
+    fn bundle_document(
+        policy: &PinnedRolePolicy,
+        preferred: &PreferredProfileRef,
+        limits: ModelPolicyLimits,
+        required: &[&str],
+        fallbacks: &[PreferredProfileRef],
+    ) -> Value {
+        let effective = json!({
+            "preferred_profile_ref": preferred,
+            "required_capabilities": required,
+            "fallback_profiles": fallbacks,
+            "limits": limits,
+            "role_model_policy": policy.snapshot(),
+        });
+        json!({
+            "role_model_policy": policy.snapshot(),
+            "allowed_model_policy_hash": canonical_sha256(&effective).unwrap(),
+            "effective_model_policy": effective,
+            "limits": limits,
+        })
+    }
+
+    #[test]
+    fn t_f012_002_checks_the_same_limits_and_authority_for_a_published_bundle() {
+        let profile = configured_profile(1);
+        let preferred = PreferredProfileRef::from_configured(&profile);
+        let allowed_fallback = [PreferredProfileRef::from_configured(&configured_profile(2))];
+        let other_fallback = [PreferredProfileRef::from_configured(&configured_profile(3))];
+        let policy = pinned_policy(&preferred, allowed_fallback.first().unwrap());
+        let workflow = json!({
+            "schema_version": "unleash.workflow.v1",
+            "budget": {
+                "max_llm_calls": 4, "max_output_tokens": 128,
+                "max_cost_microusd": 10_000, "max_duration_seconds": 45
+            },
+            "body": {"kind": "task", "id": "fixture", "max_attempts": 1, "timeout_seconds": 10},
+        });
+        let ceiling = task_limits(
+            &workflow,
+            ("fixture", 1),
+            policy.published.limits(),
+            profile.configuration.payload.limits().generation_timeout_ms,
+        )
+        .unwrap();
+        assert_eq!(
+            ceiling,
+            ModelPolicyLimits {
+                max_llm_calls: 4,
+                max_output_tokens: 128,
+                max_cost_microusd: 10_000,
+                max_duration_seconds: 10,
+            }
+        );
+        let bundle = |limits, required: &[&str], fallbacks: &[PreferredProfileRef]| {
+            bundle_document(&policy, &preferred, limits, required, fallbacks)
+        };
+        let configured = |limits| bundle(limits, &["text"], &allowed_fallback);
+        for limits in [
+            ceiling,
+            ModelPolicyLimits {
+                max_llm_calls: 2,
+                max_duration_seconds: 6,
+                ..ceiling
+            },
+        ] {
+            policy.verify_bundle(&profile, &configured(limits)).unwrap();
+        }
+        let invalid = [
+            (
+                "workflow calls",
+                configured(ModelPolicyLimits {
+                    max_llm_calls: 5,
+                    ..ceiling
+                }),
+            ),
+            (
+                "workflow tokens",
+                configured(ModelPolicyLimits {
+                    max_output_tokens: 129,
+                    ..ceiling
+                }),
+            ),
+            (
+                "workflow cost",
+                configured(ModelPolicyLimits {
+                    max_cost_microusd: 10_001,
+                    ..ceiling
+                }),
+            ),
+            (
+                "node duration",
+                configured(ModelPolicyLimits {
+                    max_duration_seconds: 11,
+                    ..ceiling
+                }),
+            ),
+            (
+                "capabilities",
+                bundle(ceiling, &["text", "vision"], &allowed_fallback),
+            ),
+            ("fallback", bundle(ceiling, &["text"], &other_fallback)),
+        ];
+        let accepted: Vec<_> = invalid
+            .into_iter()
+            .filter_map(|(field, document)| {
+                match policy.verify_bundle(&profile, &document) {
+                    Ok(()) => Some(field),
+                    Err(StoreError::ContractViolation {
+                        reason: Some(ReasonCode::ModelConfigurationConflict),
+                        ..
+                    }) => None,
+                    Err(error) => panic!("unexpected refusal for {field}: {error}"),
+                }
+            })
+            .collect();
+        assert!(accepted.is_empty(), "invalid bundle fields accepted: {accepted:?}");
     }
 }
