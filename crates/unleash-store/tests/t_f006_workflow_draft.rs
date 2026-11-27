@@ -461,7 +461,12 @@ fn t_f006_010_published_version_draft_preserves_origin_bytes_and_receipt_after_r
 fn version_visibility_fixture(
     dir: &Path,
     visibility: &'static str,
-) -> (UnleashStore, CommandEnvelope, CallerAuthority, CreateRunSource) {
+) -> (
+    UnleashStore,
+    CommandEnvelope,
+    CallerAuthority,
+    CreateRunSource,
+) {
     let (fixture, run, caller) = workflow_run::prepare(
         StoreConfig::new(dir),
         ActorId::new(OWNER).unwrap(),
