@@ -18,8 +18,9 @@ use super::{placement::admitted_chat_inputs_at_state, unavailable};
 use crate::{
     AdmissionCommit, AdmissionUnit, AttestedProviderServiceLaunch, BrokerObservationCause,
     BrokerPhase, BrokerPhaseCommit, BrokerPhaseRequest, ConfiguredProviderProfile,
-    ExecutionContinuation, PreparedProviderProbe, ProviderServiceBackend, StoreCutpoint, StoreError,
-    UnleashStore, WriteCriticality, broker_writer::ManagedGenerationObservationAccess,
+    ExecutionContinuation, PreparedProviderProbe, ProviderServiceBackend, StoreCutpoint,
+    StoreError, UnleashStore, WriteCriticality,
+    broker_writer::ManagedGenerationObservationAccess,
     commands::read_daemon_state_conn,
     provider_probe_connect_observation::{finish_probe_execution, validate_probe_continuation},
 };
@@ -288,9 +289,7 @@ impl UnleashStore {
                 ..
             } = &request.phase
             else {
-                return Err(unavailable(
-                    "observation de génération managée attendue",
-                ));
+                return Err(unavailable("observation de génération managée attendue"));
             };
             let action = request.phase.action_id();
             let (adapter, stored, started_at) = read_dispatch_marker(tx, &request, dispatch)?;
@@ -299,9 +298,7 @@ impl UnleashStore {
                 || *cause != BrokerObservationCause::Execution
                 || reason.is_some()
             {
-                return Err(unavailable(
-                    "observation de génération managée divergente",
-                ));
+                return Err(unavailable("observation de génération managée divergente"));
             }
             let stored: serde_json::Value = serde_json::from_str(&stored)?;
             let binding: ManagedGenerationDispatchBinding = stored
@@ -329,9 +326,7 @@ impl UnleashStore {
                 }
                 (ActionState::OutcomeUnknown, None) => {
                     if receipt.output_digest.is_some() {
-                        return Err(unavailable(
-                            "issue inconnue de génération sans empreinte",
-                        ));
+                        return Err(unavailable("issue inconnue de génération sans empreinte"));
                     }
                 }
                 _ => {
