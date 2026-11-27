@@ -13,8 +13,8 @@ use unleash_platform::{current_boot_identity, effective_uid};
 use unleash_protocol::workflow_validation::{WorkflowDiagnosticSeverity, WorkflowValidationStatus};
 use unleash_protocol::{
     ClientKind, CommandEnvelope, CommandReceipt, ErrorCode, EventCausationKind, ProtocolVersion,
-    QueryEnvelope, QueryResponse, ReasonCode, ReceiptState, Sensitivity, WorkflowValidationProjection,
-    canonicalize_to_vec,
+    QueryEnvelope, QueryResponse, ReasonCode, ReceiptState, Sensitivity,
+    WorkflowValidationProjection, canonicalize_to_vec,
 };
 use unleash_store::{
     AggregateKind, CommandMutation, CommitCommandRequest, EventAppendSpec, PrepareObjectRequest,
