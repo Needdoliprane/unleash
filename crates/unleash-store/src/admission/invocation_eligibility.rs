@@ -216,7 +216,8 @@ fn read_assignment(
             return Ok(None);
         };
         let project = pins.project_id.parse()?;
-        let Some(bundle) = available_artifact(read_document(conn, config, pins.bundle_hash.parse()?))?
+        let Some(bundle) =
+            available_artifact(read_document(conn, config, pins.bundle_hash.parse()?))?
         else {
             return Ok(None);
         };
@@ -239,7 +240,9 @@ fn read_assignment(
                 .and_then(Value::as_array)
                 .is_some_and(Vec::is_empty)
             || canonical_sha256(effective)?.as_prefixed_str() != pins.policy_hash
-            || bundle.get("allowed_model_policy_hash").and_then(Value::as_str)
+            || bundle
+                .get("allowed_model_policy_hash")
+                .and_then(Value::as_str)
                 != Some(pins.policy_hash.as_str())
             || bundle
                 .get("requested_model_profile_version_id")
@@ -259,8 +262,12 @@ fn read_assignment(
         let profile = serde_json::from_value(raw_profile.clone())?;
         let profile_digest = pins.profile_digest.parse()?;
         if !retained_profile_is_local(conn, &daemon, project, &pins, &profile)?
-            || available_artifact(read_verified_object_bytes_conn(conn, config, profile_digest))?
-                .is_none()
+            || available_artifact(read_verified_object_bytes_conn(
+                conn,
+                config,
+                profile_digest,
+            ))?
+            .is_none()
         {
             return Ok(None);
         }
@@ -295,7 +302,8 @@ fn retained_profile_is_local(
     pins: &AssignmentPins,
     preferred: &PreferredProfileRef,
 ) -> Result<bool, StoreError> {
-    let profile = match require_profile(conn, daemon.authority_generation, Some(project), preferred) {
+    let profile = match require_profile(conn, daemon.authority_generation, Some(project), preferred)
+    {
         Ok(profile) => profile,
         Err(StoreError::ContractViolation {
             reason: Some(ReasonCode::ModelConfigurationConflict),
@@ -400,7 +408,9 @@ impl VerifiedAssignment {
         };
         match check_scope() {
             Ok(()) => Ok(true),
-            Err(StoreError::CapabilityDenied { .. } | StoreError::RecoveryInProgress(_)) => Ok(false),
+            Err(StoreError::CapabilityDenied { .. } | StoreError::RecoveryInProgress(_)) => {
+                Ok(false)
+            }
             Err(error) => Err(error),
         }
     }

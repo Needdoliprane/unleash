@@ -1990,7 +1990,10 @@ async fn t_f003_005_observes_eligibility_of_the_exact_queued_assignment() {
     let bundle_hash = queued["effective_bundle_hash"].as_str().unwrap();
     let bundle = stored_document(&route.daemon, bundle_hash).await;
     assert_eq!(bundle["limits"], bounds);
-    assert_eq!(bundle["requested_model_profile_digest"], preferred["digest"]);
+    assert_eq!(
+        bundle["requested_model_profile_digest"],
+        preferred["digest"]
+    );
     assert_eq!(
         bundle["role_model_policy"]["policy_version_ref"],
         json!(publication.result_ref.as_deref().unwrap())
@@ -1998,7 +2001,11 @@ async fn t_f003_005_observes_eligibility_of_the_exact_queued_assignment() {
     // La version 2 reste disponible pendant la vérification de la version 1 épinglée.
     configure_profile(&mut route.client, &route.assign, PROFILE, 1).await;
     let before = queued_observation_snapshot(&route.daemon, id).await;
-    let initial = before.queued.iter().find(|entry| entry.unit == unit).unwrap();
+    let initial = before
+        .queued
+        .iter()
+        .find(|entry| entry.unit == unit)
+        .unwrap();
     assert_eq!(initial.eligibility_evidence, None);
 
     let store = Arc::clone(&route.daemon.test_runtime_state().store);
@@ -2007,7 +2014,10 @@ async fn t_f003_005_observes_eligibility_of_the_exact_queued_assignment() {
     let path = store.config().artifacts_dir.join(record.relative_path);
     let withheld = path.with_extension("withheld");
     std::fs::rename(&path, &withheld).unwrap();
-    let unavailable = route.daemon.observe_invocation_admission_eligibility(id).await;
+    let unavailable = route
+        .daemon
+        .observe_invocation_admission_eligibility(id)
+        .await;
     std::fs::rename(&withheld, &path).unwrap();
     let unavailable: Option<Uuid> = unavailable.unwrap();
     assert_eq!(unavailable, None);
@@ -2021,7 +2031,11 @@ async fn t_f003_005_observes_eligibility_of_the_exact_queued_assignment() {
         .unwrap();
     let evidence = evidence.expect("the restored exact profile and active policy are observable");
     let after = queued_observation_snapshot(&route.daemon, id).await;
-    let confirmed = after.queued.iter().find(|entry| entry.unit == unit).unwrap();
+    let confirmed = after
+        .queued
+        .iter()
+        .find(|entry| entry.unit == unit)
+        .unwrap();
     assert_eq!(confirmed.revision, initial.revision);
     assert_eq!(confirmed.eligibility_evidence, Some(evidence));
     assert!(after.token.observations.as_u64() > blocked.token.observations.as_u64());
