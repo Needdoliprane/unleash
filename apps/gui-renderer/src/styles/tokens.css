@@ -8,6 +8,7 @@
   --color-border: #d5dbe5;
   --color-accent: #4d46c8;
   --color-accent-contrast: #ffffff;
+  --ovpt-focus: #5555ff;
   --color-success: #216747;
   --color-attention: #805400;
   --color-danger: #a62d41;
@@ -37,6 +38,7 @@
   --color-border: #354156;
   --color-accent: #aaa5ff;
   --color-accent-contrast: #11151d;
+  --ovpt-focus: var(--color-accent);
   --color-success: #7ed7ae;
   --color-attention: #edc66b;
   --color-danger: #ffa0ad;
