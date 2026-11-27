@@ -249,18 +249,14 @@ export class FixtureTransport implements TransportAdapter {
     }
 
     /** Sert la réponse configurée : valeur préparée telle quelle, ou résultat de la fonction. */
-    #serve<Input, Value>(
+    async #serve<Input, Value>(
         reply: FixtureReply<Input, Value> | undefined,
         input: Input,
         target: string,
     ): Promise<Value> {
-        try {
-            if (reply === undefined) {
-                throw new Error(`FixtureTransport : aucune réponse configurée pour ${target}.`);
-            }
-            return Promise.resolve(isResponder(reply) ? reply(input) : reply);
-        } catch (error) {
-            return Promise.reject(error);
+        if (reply === undefined) {
+            throw new Error(`FixtureTransport : aucune réponse configurée pour ${target}.`);
         }
+        return Promise.resolve(isResponder(reply) ? reply(input) : reply);
     }
 }
