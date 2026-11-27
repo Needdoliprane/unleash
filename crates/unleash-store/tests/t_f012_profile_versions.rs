@@ -4,6 +4,9 @@
     reason = "Fixtures locales et assertions de contrat"
 )]
 
+use generation_fixture::{
+    PROFILE, actor, generation_permission, generation_policy, prepare, probe_command, publish, request,
+};
 use serde_json::{Value, json};
 use std::sync::{
     Arc, Barrier, Mutex,
@@ -15,14 +18,14 @@ use unleash_domain::{
     ActorId, CommandId, ProjectId, RequestId, Revision, SecretRef, Sha256Digest, TaskId,
 };
 use unleash_protocol::{
-    CommandEnvelope, ProtocolVersion, ReasonCode, ReceiptState, SetProviderProfilePayload,
-    canonical_sha256, canonicalize_to_vec,
+    CommandEnvelope, ReasonCode, ReceiptState, canonical_sha256, canonicalize_to_vec,
 };
+use unleash_store as fixture_store;
 use unleash_store::{
     AggregateKind, CallerAuthority, CallerRole, CommandMutation, CommitCommandRequest,
-    CutpointObserver, NoopCutpointObserver, PrepareObjectRequest, ProviderProfileConfiguration,
-    ProviderProfilePreparation, ProviderProfileQualification, ProviderSecretBinding,
-    PublishObjectReferenceRequest, SecretReferenceInput, StoreCutpoint, StoreError,
+    CutpointObserver, NoopCutpointObserver, PrepareObjectRequest, ProviderProfilePreparation,
+    ProviderProfileQualification, ProviderSecretBinding, PublishObjectReferenceRequest,
+    SecretReferenceInput, StoreCutpoint, StoreError,
 };
 use unleash_store::{
     BackupRetentionTier, PrepareBackupRequest, PreparedAgentCreation, SettingsPatch,
@@ -31,7 +34,8 @@ use unleash_store::{
 use unleash_testkit::local_test_dir;
 use uuid::Uuid;
 
-const PROFILE: Uuid = Uuid::from_u128(0xf012);
+#[path = "support/provider_probe_generation_fixture.rs"]
+mod generation_fixture;
 
 #[path = "support/provider_probe_generation_placement.rs"]
 mod generation_placement;
@@ -503,32 +507,6 @@ fn t_f012_002_retiring_one_candidate_preserves_committed_profile_and_other_attem
     );
 }
 
-fn publish(store: &UnleashStore, value: &impl serde::Serialize) -> Sha256Digest {
-    let bytes = canonicalize_to_vec(value).unwrap();
-    let hash = Sha256Digest::from_bytes(&bytes);
-    let handle = store
-        .prepare_object(PrepareObjectRequest {
-            object_hash: hash,
-            byte_length: bytes.len() as u64,
-            media_type: "application/json".to_owned(),
-            owner_kind: "f012_fixture".to_owned(),
-            owner_id: hash.to_string(),
-        })
-        .unwrap();
-    store.write_prepared_object_bytes(&handle, &bytes).unwrap();
-    store
-        .publish_object_reference(PublishObjectReferenceRequest {
-            pin_id: handle.pin_id,
-            object_hash: hash,
-            object_generation: handle.object_generation,
-            owner_kind: "f012_fixture".to_owned(),
-            owner_id: hash.to_string(),
-            source_field: "content".to_owned(),
-        })
-        .unwrap();
-    hash
-}
-
 fn fixture(cutpoints: Arc<dyn CutpointObserver>) -> (UnleashStore, impl std::fmt::Debug) {
     let directory = local_test_dir("f012-profile-versions").unwrap();
     let mut config = StoreConfig::new(directory.path());
@@ -541,79 +519,6 @@ fn fixture(cutpoints: Arc<dyn CutpointObserver>) -> (UnleashStore, impl std::fmt
         .register_principal("other-user", "user", "user:other")
         .unwrap();
     (store, directory)
-}
-
-fn actor() -> ActorId {
-    ActorId::new("user:profile").unwrap()
-}
-
-fn payload(model: &str) -> SetProviderProfilePayload {
-    serde_json::from_value(json!({"provider_kind":"lmstudio","dialect":{"kind":"openai_chat_completions","version":1},"endpoint":"http://127.0.0.1:1234/v1","model":model,"locality":"local_only","server_management":"user_managed","auth":{"kind":"none"},"limits":{"max_inflight":1,"connect_timeout_ms":2000,"queue_timeout_ms":1000,"load_timeout_ms":180_000,"first_token_timeout_ms":60_000,"generation_timeout_ms":300_000},"declared_capabilities":["text"],"pricing":{"kind":"none_local"}})).unwrap()
-}
-
-fn prepare(
-    store: &UnleashStore,
-    version: u64,
-    project: Option<ProjectId>,
-    model: &str,
-) -> ProviderProfilePreparation {
-    let configuration = ProviderProfileConfiguration {
-        schema_version: 1,
-        profile_id: PROFILE,
-        profile_version: version,
-        project_id: project,
-        payload: payload(model),
-        secret_binding: None,
-        catalog_binding: None,
-    };
-    let content_object_hash = publish(store, &configuration);
-    ProviderProfilePreparation {
-        configuration,
-        content_object_hash,
-    }
-}
-
-fn request(
-    store: &UnleashStore,
-    preparation: ProviderProfilePreparation,
-    id: u128,
-) -> CommitCommandRequest {
-    let doc = &preparation.configuration;
-    CommitCommandRequest {
-        actor_id: actor(),
-        envelope: CommandEnvelope {
-            protocol_version: ProtocolVersion,
-            request_id: RequestId::from_u128(id),
-            command_id: CommandId::from_u128(id),
-            authority_generation: store.active_authority_generation().unwrap(),
-            actor_ref: Some(actor().to_string()),
-            project_id: doc.project_id,
-            aggregate_id: doc.profile_id,
-            expected_revision: Revision::new(doc.profile_version - 1),
-            command_type: "SetProviderProfile".to_owned(),
-            payload: serde_json::to_value(&doc.payload)
-                .unwrap()
-                .as_object()
-                .unwrap()
-                .clone(),
-        },
-        target_aggregate: AggregateKind::ProviderProfile,
-        operation_id: None,
-        receipt_state: ReceiptState::Completed,
-        result_ref: None,
-        retention_days_override: None,
-        fence_assertion: None,
-        mutation: CommandMutation::SetProviderProfile {
-            caller: CallerAuthority {
-                actor_id: actor(),
-                role: CallerRole::HumanOperator,
-            },
-            preparation: Box::new(preparation),
-        },
-        events: vec![],
-        capacity_reservations: vec![],
-        budget_reservations: vec![],
-    }
 }
 
 fn counts(store: &UnleashStore) -> (i64, i64, i64, i64) {
@@ -643,131 +548,6 @@ fn counts(store: &UnleashStore) -> (i64, i64, i64, i64) {
             ))
         })
         .unwrap()
-}
-
-fn probe_command(
-    store: &UnleashStore,
-    reference: &str,
-    requested_id: &str,
-    model: &str,
-    id: u128,
-) -> CommitCommandRequest {
-    let hash = publish(
-        store,
-        &json!({"schema_version":1,"fixture":"synthetic-sqlite-profile-test","tested":[],"unknown":["text"]}),
-    );
-    let preparation = unleash_store::ProviderProbePreparation {
-        requested_profile_id: requested_id.to_owned(),
-        requested_profile_version: 1,
-        profile_version_ref: reference.to_owned(),
-        resolved_model_id: model.to_owned(),
-        capability_set: vec!["text".to_owned()],
-        capability_snapshot_hash: hash,
-        fixture_id: "profile-version-fixture".to_owned(),
-        fixture_digest: hash,
-        payload_manifest_hash: hash,
-        model_policy_hash: hash,
-        data_policy_hash: hash,
-        model_policy: unleash_domain::ModelPolicy::AllowedBounded,
-        locality: unleash_domain::DataLocality::LocalOnly,
-        mandate_ref: "synthetic-profile-bench".to_owned(),
-        source_run_id: None,
-        secret_refs: vec![],
-        limits: unleash_store::ProbeGenerationLimits {
-            timeout_ms: 1000,
-            max_calls: 1,
-            max_output_tokens: 1,
-            max_cost_usd_micros: unleash_domain::MicrosAmount::ZERO,
-        },
-    };
-    let mut command = request(store, prepare(store, 1, None, "unused"), id);
-    "TestProviderProfile".clone_into(&mut command.envelope.command_type);
-    command.envelope.aggregate_id = Uuid::from_u128(id);
-    command.target_aggregate = AggregateKind::ProviderProbe;
-    command.envelope.payload.clone_from(json!({"profile_id":requested_id,"profile_version":1,"phase":"generation_probe","capability_set":preparation.capability_set,"limits":preparation.limits,"locality":preparation.locality,"mandate_ref":preparation.mandate_ref}).as_object().unwrap());
-    command.mutation = CommandMutation::PrepareProviderProbe {
-        probe_id: unleash_domain::ProviderProbeId::from_u128(id),
-        caller: CallerAuthority {
-            actor_id: actor(),
-            role: CallerRole::HumanOperator,
-        },
-        preparation,
-    };
-    command
-}
-
-fn generation_permission(
-    store: &UnleashStore,
-    caller: &CallerAuthority,
-) -> unleash_domain::ReceiptId {
-    use unleash_domain::{DataLocality, MicrosAmount, TimestampMs};
-    use unleash_protocol::{ProviderTestLimits, ProviderTestPhase};
-    use unleash_store::{ProviderProbeMandateChange, ProviderProbeMandateIssue};
-    let grant = ProviderProbeMandateChange::Issue(ProviderProbeMandateIssue {
-        principal_id: ActorId::new("profile-user").unwrap(),
-        profile_id: PROFILE,
-        profile_version: 1,
-        phase: ProviderTestPhase::GenerationProbe,
-        locality: DataLocality::LocalOnly,
-        capability_set: vec!["text".to_owned()],
-        limits: ProviderTestLimits::new(1000, 1, 1, MicrosAmount::ZERO),
-        expires_at_ms: TimestampMs::new(store.config().clock.now_ms().as_i64() + 30_000),
-    });
-    generation_policy(store, caller, grant, 604, Revision::INITIAL)
-}
-
-fn generation_policy(
-    store: &UnleashStore,
-    caller: &CallerAuthority,
-    grant: unleash_store::ProviderProbeMandateChange,
-    id: u128,
-    expected: Revision,
-) -> unleash_domain::ReceiptId {
-    use unleash_store::{PolicyIsolationMode, PolicyScopeKind};
-    let authority = store.active_authority_generation().unwrap();
-    store
-        .commit_command(CommitCommandRequest {
-            actor_id: caller.actor_id.clone(),
-            envelope: CommandEnvelope {
-                protocol_version: ProtocolVersion,
-                request_id: RequestId::from_u128(id),
-                command_id: CommandId::from_u128(id),
-                authority_generation: authority,
-                actor_ref: Some(caller.actor_id.to_string()),
-                project_id: None,
-                aggregate_id: authority.as_uuid(),
-                expected_revision: expected,
-                command_type: "SetPolicy".to_owned(),
-                payload:
-                    json!({"scope_kind":"global","scope_id":"global","isolation_mode":"standard",
-                "policy_version":"generation-profile-test","reason":"synthetic profile permission",
-                "provider_probe_mandate":grant})
-                    .as_object()
-                    .unwrap()
-                    .clone(),
-            },
-            target_aggregate: AggregateKind::SecurityPolicy,
-            operation_id: None,
-            receipt_state: ReceiptState::Completed,
-            result_ref: None,
-            retention_days_override: None,
-            fence_assertion: None,
-            mutation: CommandMutation::SetPolicyWithProviderProbeMandate {
-                scope_kind: PolicyScopeKind::Global,
-                scope_id: "global".to_owned(),
-                isolation_mode: PolicyIsolationMode::Standard,
-                policy_version: "generation-profile-test".to_owned(),
-                reason: "synthetic profile permission".to_owned(),
-                caller: caller.clone(),
-                mandate: grant,
-            },
-            events: vec![],
-            capacity_reservations: vec![],
-            budget_reservations: vec![],
-        })
-        .unwrap()
-        .receipt()
-        .receipt_id
 }
 
 struct PauseGenerationBeforeCommit {

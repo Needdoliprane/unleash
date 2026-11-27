@@ -38,13 +38,15 @@ use unleash_model_router::{
     },
     transport::BrokerDispatch,
 };
-use unleash_protocol::{CommandEnvelope, EventCursor};
+use unleash_protocol::{
+    CommandEnvelope, EventCursor,
+    provider_probe::{OllamaChatPreparationError, OllamaChatPreparationRefusal},
+};
 use unleash_store::{
     BrokerEvaluation, BrokerIntent, BrokerPhase, BrokerPhaseRequest, CallerAuthority,
     GuardPolicyMode, GuardTransport, ManagedGenerationAdmission, ManagedGenerationAuthorizing,
-    ManagedGenerationDispatchPermit, ManagedGenerationObservation,
-    ManagedGenerationPreparationRefusal, PROVIDER_PROBE_VERB, PolicyIsolationMode, StoreError,
-    UnleashStore,
+    ManagedGenerationDispatchPermit, ManagedGenerationObservation, PROVIDER_PROBE_VERB,
+    PolicyIsolationMode, StoreError, UnleashStore,
 };
 use uuid::Uuid;
 
@@ -75,23 +77,19 @@ pub(super) enum GenerationDecisionError {
 }
 
 pub(super) enum GenerationPreparationError {
-    Definitive(ManagedGenerationPreparationRefusal),
+    Definitive(OllamaChatPreparationRefusal),
     Indeterminate(OllamaChatError),
-    InvalidBinding(StoreError),
 }
 
-impl GenerationPreparationError {
-    #[cfg(test)]
-    pub(super) fn definitive_from_fixture(
-        admission: &ManagedGenerationAdmission,
-        decision: &AuthorizationDecision,
-    ) -> Self {
-        let proof = crate::broker_journal::decision(decision)
-            .map_err(|_| {
-                StoreError::EvidenceUnavailable("décision de préparation illisible".into())
-            })
-            .and_then(|decision| admission.bind_definitive_preparation_refusal(decision));
-        proof.map_or_else(Self::InvalidBinding, Self::Definitive)
+impl From<OllamaChatPreparationError> for GenerationPreparationError {
+    fn from(error: OllamaChatPreparationError) -> Self {
+        match error {
+            OllamaChatPreparationError::Definitive(proof) => Self::Definitive(proof),
+            OllamaChatPreparationError::DigestUnavailable => {
+                Self::Indeterminate(OllamaChatError::DigestUnavailable)
+            }
+            _ => Self::Indeterminate(OllamaChatError::InvalidRequest),
+        }
     }
 }
 
@@ -315,15 +313,14 @@ async fn continue_with_preparation<Prepared: Send>(
     };
     let request = match prepare(&admission, &decision) {
         Ok(request) => request,
-        Err(GenerationPreparationError::Definitive(refusal)) => {
-            record_preparation_refusal(store, admission, &decision, &activity, refusal).await?;
+        Err(GenerationPreparationError::Definitive(proof)) => {
+            record_preparation_refusal(store, admission, &decision, &activity, proof).await?;
             return Err(GenerationDecisionError::PreparationRefused {
                 action_id: decision.action_id,
                 evaluation_id: decision.evaluation_id,
             });
         }
         Err(GenerationPreparationError::Indeterminate(error)) => return Err(error.into()),
-        Err(GenerationPreparationError::InvalidBinding(error)) => return Err(error.into()),
     };
     let secrets = PlatformKeyringSecretStore::new(Arc::new(
         unleash_platform::UnavailableOsKeyring::new("Secrets interdits pour la génération managée"),
@@ -347,10 +344,11 @@ async fn record_preparation_refusal(
     admission: Arc<ManagedGenerationAdmission>,
     authorized: &AuthorizationDecision,
     activity: &GenerationActivity,
-    refusal: ManagedGenerationPreparationRefusal,
+    proof: OllamaChatPreparationRefusal,
 ) -> Result<(), GenerationDecisionError> {
     let decision = crate::broker_journal::decision(authorized)
         .map_err(|_| StoreError::EvidenceUnavailable("décision de préparation illisible".into()))?;
+    let refusal = admission.bind_definitive_preparation_refusal(decision.clone(), proof)?;
     let store = Arc::clone(store);
     let writer_activity = activity.writer_guard();
     let cursor = tokio::task::spawn_blocking(move || {

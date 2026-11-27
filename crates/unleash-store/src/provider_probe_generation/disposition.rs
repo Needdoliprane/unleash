@@ -6,7 +6,10 @@ use rusqlite::{OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
 use unleash_domain::{ActionState, Revision, Sequence, Sha256Digest, TimestampMs};
 use unleash_protocol::{
-    CommandEnvelope, EventCursor, canonical_sha256, provider_probe::OllamaChatPlacement,
+    CommandEnvelope, EventCursor, canonical_sha256,
+    provider_probe::{
+        OllamaChatPlacement, OllamaChatPreparationRefusal, OllamaChatPreparationRefusalReason,
+    },
 };
 
 use super::authorizing::{read_bound_record, verify_live_generation};
@@ -80,6 +83,7 @@ impl OriginalGenerationAdmission {
 pub struct ManagedGenerationPreparationRefusal {
     original: Arc<OriginalGenerationAdmission>,
     decision: Arc<BrokerAuthorizationDecision>,
+    proof: OllamaChatPreparationRefusal,
 }
 
 impl std::fmt::Debug for ManagedGenerationPreparationRefusal {
@@ -104,6 +108,7 @@ impl ManagedGenerationAdmission {
     pub fn bind_definitive_preparation_refusal(
         &self,
         decision: BrokerAuthorizationDecision,
+        proof: OllamaChatPreparationRefusal,
     ) -> Result<ManagedGenerationPreparationRefusal, StoreError> {
         let original = &self.original;
         let commit = &original.commit;
@@ -116,14 +121,32 @@ impl ManagedGenerationAdmission {
             || self.commit.lease != commit.lease
             || decision.action_id != original.probe.context.action_id
             || decision.payload_digest != original.probe.payload_digest()
+            || proof.action_id() != decision.action_id
+            || proof.evaluation_id() != decision.evaluation_id
+            || proof.decision_digest() != canonical_sha256(&decision)?
+            || proof.request_digest() != original.transport.request_digest
         {
             return Err(unavailable("refus de préparation divergent de l'admission"));
         }
         Ok(ManagedGenerationPreparationRefusal {
             original: Arc::clone(original),
             decision: Arc::new(decision),
+            proof,
         })
     }
+}
+
+fn preparation_proof_digest(proof: &OllamaChatPreparationRefusal) -> Result<Sha256Digest, StoreError> {
+    let OllamaChatPreparationRefusalReason::InvalidUserPrompt = proof.reason() else {
+        return Err(unavailable("motif de refus de préparation inconnu"));
+    };
+    Ok(canonical_sha256(&json!({
+        "action_id": proof.action_id(),
+        "evaluation_id": proof.evaluation_id(),
+        "decision_digest": proof.decision_digest(),
+        "request_digest": proof.request_digest(),
+        "reason": "invalid_user_prompt",
+    }))?)
 }
 
 fn integer(value: u64) -> Result<i64, StoreError> {
@@ -195,6 +218,7 @@ fn read_authorization(
 fn payload(
     original: &OriginalGenerationAdmission,
     decision: &BrokerAuthorizationDecision,
+    proof_digest: Sha256Digest,
     authorized_revision: Revision,
     intent: &BrokerIntent,
     continuation: &ExecutionContinuation,
@@ -210,6 +234,7 @@ fn payload(
         "intent_digest": intent.intent_digest,
         "authorization_revision": authorized_revision,
         "decision": decision,
+        "preparation_proof_digest": proof_digest,
     }))?;
     Ok(json!({
         "schema_version": 1,
@@ -315,6 +340,7 @@ fn dispose(
     now: TimestampMs,
     original: &OriginalGenerationAdmission,
     decision: &BrokerAuthorizationDecision,
+    proof_digest: Sha256Digest,
 ) -> Result<EventCursor, StoreError> {
     let daemon = crate::commands::read_daemon_state_conn(tx)?;
     let (action, intent, authorized_revision) =
@@ -324,6 +350,7 @@ fn dispose(
     let payload = payload(
         original,
         decision,
+        proof_digest,
         authorized_revision,
         &intent,
         &continuation,
@@ -386,9 +413,13 @@ impl UnleashStore {
         }
         let original = Arc::clone(&refusal.original);
         let decision = Arc::clone(&refusal.decision);
+        let proof_digest = preparation_proof_digest(&refusal.proof)?;
         let config = self.config().clone();
         self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
-            dispose(tx, &config, now, &original, &decision)
+            dispose(tx, &config, now, &original, &decision, proof_digest)
         })
     }
 }
+
+#[cfg(test)]
+mod tests;

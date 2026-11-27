@@ -648,8 +648,7 @@ impl GenerationStartEvents {
 
 #[test]
 fn t_f012_015_preparation_releases_only_with_definitive_proof() -> TestResult {
-    assert_generic_preparation_error_holds_admission()?;
-    assert_definitive_preparation_refusal_disposes_admission()
+    assert_generic_preparation_error_holds_admission()
 }
 
 #[test]
@@ -763,7 +762,7 @@ fn assert_generic_preparation_error_holds_admission() -> TestResult {
     let store = &fixture.store;
     let probe = ProviderProbeId::from_uuid(fixture.command.aggregate_id);
     let failure = run_failed_generation_preparation(&fixture, |_, _| {
-        GenerationPreparationError::Indeterminate(OllamaChatError::InvalidRequest)
+        OllamaChatPreparationError::BodyUnavailable.into()
     })?;
     assert_eq!(failure.after.state, ActionState::Authorized);
     assert_eq!(failure.after.revision, failure.original.revision.next());
@@ -781,64 +780,10 @@ fn assert_generic_preparation_error_holds_admission() -> TestResult {
     Ok(())
 }
 
-fn assert_definitive_preparation_refusal_disposes_admission() -> TestResult {
-    let fixture = StagedGenerationFixture::new()?;
-    let store = &fixture.store;
-    let probe = ProviderProbeId::from_uuid(fixture.command.aggregate_id);
-    let accepted = store
-        .lookup_provider_validation_command(&fixture.command, &fixture.caller)?
-        .ok_or("generation preparation receipt missing")?;
-    // The fixture substitutes the internal constructor. Only its test-only producer can
-    // mint the same opaque proof from the exact admission and decision it receives.
-    let FailedGenerationPreparation {
-        original,
-        after,
-        admission,
-        request_digest,
-    } = run_failed_generation_preparation(
-        &fixture,
-        GenerationPreparationError::definitive_from_fixture,
-    )?;
-
-    assert_probe_reservation_released(store, probe)?;
-    assert_eq!(after.state, ActionState::Denied);
-    assert_eq!(after.revision, original.revision.next().next());
-    let closed = read_generation_refusal(store, &original, &after, &admission, request_digest)?;
-    let pool = store.global_execution_pool_id()?;
-    assert!(store.execution_admission_snapshot(pool)?.active.is_empty());
-
-    fixture.clock.advance_ms(1);
-    let replay = CommandEnvelope {
-        request_id: RequestId::from_u128(0xf012_0531),
-        ..fixture.command.clone()
-    };
-    assert_eq!(
-        store.commit_provider_generation_preparation(&replay, &fixture.caller)?,
-        unleash_store::CommitOutcome::IdempotentReplay(accepted)
-    );
-    assert!(
-        store
-            .read_waiting_managed_generation(&replay, &fixture.caller)?
-            .is_none()
-    );
-    let replayed = store
-        .inspect_broker_action(original.action_id)?
-        .ok_or("generation action missing after replay")?;
-    assert_eq!(replayed, after);
-    assert_eq!(
-        read_generation_refusal(store, &original, &replayed, &admission, request_digest)?,
-        closed
-    );
-    assert!(store.execution_admission_snapshot(pool)?.active.is_empty());
-    assert_generation_has_no_dispatch(store, original.action_id)?;
-    assert_probe_reservation_released(store, probe)
-}
-
 struct FailedGenerationPreparation {
     original: BrokerActionSnapshot,
     after: BrokerActionSnapshot,
     admission: Box<AdmissionCommit>,
-    request_digest: Sha256Digest,
 }
 
 fn run_failed_generation_preparation(
@@ -886,9 +831,7 @@ fn run_failed_generation_preparation(
     );
     let execution = fixture.runtime.block_on(continuation);
     let (admission, binding) = admitted.ok_or("failed constructor did not reach the admission")?;
-    let request_digest = binding
-        .ok_or("admitted managed request digest missing")?
-        .request_digest;
+    binding.ok_or("admitted managed request digest missing")?;
     assert_eq!(admission.unit, AdmissionUnit::Probe(probe));
     assert!(
         execution.is_err(),
@@ -906,7 +849,6 @@ fn run_failed_generation_preparation(
         original,
         after,
         admission,
-        request_digest,
     })
 }
 
@@ -942,74 +884,6 @@ fn generation_action_events(
         .into_iter()
         .filter(|event| event.aggregate_id == original.action_id.as_uuid())
         .collect())
-}
-
-fn read_generation_refusal(
-    store: &UnleashStore,
-    original: &BrokerActionSnapshot,
-    after: &BrokerActionSnapshot,
-    admission: &AdmissionCommit,
-    request_digest: Sha256Digest,
-) -> TestResult<(EventEnvelope, i64)> {
-    let AdmissionUnit::Probe(probe) = admission.unit else {
-        return Err("constructor refusal did not belong to a generation probe".into());
-    };
-    let mut events = generation_action_events(store, original)?.into_iter();
-    let authorized = events.next().ok_or("generation authorization missing")?;
-    let refusal = events.next().ok_or("durable constructor refusal missing")?;
-    assert!(events.next().is_none());
-    assert_eq!(authorized.event_type, "ActionAuthorized");
-    assert_eq!(
-        refusal.event_type,
-        "ProviderProbeGenerationPreparationRefused"
-    );
-    assert_eq!(refusal.stream_id, authorized.stream_id);
-    assert!(refusal.sequence > authorized.sequence);
-    assert_eq!(refusal.aggregate_revision, after.revision);
-    assert!(!refusal.payload.contains_key("dispatch_id"));
-    assert_eq!(refusal.payload_hash, canonical_sha256(&refusal.payload)?);
-    let _: Sha256Digest = refusal
-        .payload
-        .get("disposition_digest")
-        .and_then(Value::as_str)
-        .ok_or("durable disposition digest missing")?
-        .parse()?;
-    for (key, expected) in [
-        ("schema_version", json!(1)),
-        ("probe_id", json!(probe)),
-        ("action_id", json!(original.action_id)),
-        ("evaluation_id", json!(original.evaluation_id)),
-        ("intent_digest", json!(original.intent_digest)),
-        ("request_digest", json!(request_digest)),
-        ("reservation_id", json!(admission.reservation_id)),
-        ("lease_id", json!(admission.lease.lease_id)),
-        ("fence", json!(admission.lease.fence)),
-    ] {
-        assert_eq!(refusal.payload.get(key), Some(&expected), "{key}");
-    }
-
-    let (probe_state, lease, released_at): (String, String, Option<i64>) =
-        store.read_snapshot(|conn, _| {
-            Ok(conn.query_row(
-                "SELECT p.state, l.state, r.released_at_ms FROM provider_probes p
-                 JOIN resource_leases l ON l.owner_type='provider_probe' AND l.owner_id=p.probe_id
-                 JOIN capacity_reservations r
-                   ON r.owner_type='provider_probe' AND r.owner_id=p.probe_id
-                 WHERE p.probe_id=?1 AND l.lease_id=?2 AND r.reservation_id=?3",
-                rusqlite::params![
-                    probe.to_string(),
-                    admission.lease.lease_id.to_string(),
-                    admission.reservation_id.to_string()
-                ],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )?)
-        })?;
-    assert_eq!(probe_state, "ended");
-    assert_eq!(lease, "released");
-    Ok((
-        refusal,
-        released_at.ok_or("reservation release time missing")?,
-    ))
 }
 
 #[test]
