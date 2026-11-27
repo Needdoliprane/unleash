@@ -121,7 +121,10 @@ pub fn handle_terminal_event(
         }
         Event::FocusGained | Event::FocusLost | Event::Mouse(_) => {}
     }
-    if previous_space != Space::Workflows && state.active_space == Space::Workflows && !state.fixture {
+    if previous_space != Space::Workflows
+        && state.active_space == Space::Workflows
+        && !state.fixture
+    {
         state.workflows.enter(backend_tx);
     }
 }
@@ -575,7 +578,10 @@ async fn execute_read(
                 .as_deref()
                 .map_or_else(RunPageRequest::first, RunPageRequest::after);
             let result = client.list_runs(request_id, project_id, &request).await;
-            workflow_read(result, |result| BackendUpdate::WorkflowPage { ticket, result })
+            workflow_read(result, |result| BackendUpdate::WorkflowPage {
+                ticket,
+                result,
+            })
         }
         BackendCommand::GetRun {
             project_id,
@@ -586,7 +592,8 @@ async fn execute_read(
             workflow_read(result, |result| BackendUpdate::WorkflowDetail {
                 ticket,
                 result: result.and_then(|detail| {
-                    detail.workflow_version_id()
+                    detail
+                        .workflow_version_id()
                         .filter(|version| !version.is_empty())
                         .map(|version| (version.to_owned(), detail.watermark))
                         .ok_or_else(|| String::from("Version engagée absente du détail du run"))

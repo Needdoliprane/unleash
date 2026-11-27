@@ -67,7 +67,9 @@ pub fn draw(frame: &mut Frame<'_>, state: &mut TuiState) {
             usize::from(inner.width),
         );
         frame.render_widget(
-            Paragraph::new(lines).block(block).wrap(Wrap { trim: false }),
+            Paragraph::new(lines)
+                .block(block)
+                .wrap(Wrap { trim: false }),
             body_area,
         );
     } else if compact {

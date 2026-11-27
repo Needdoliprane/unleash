@@ -99,12 +99,7 @@ impl Workflows {
         ));
     }
 
-    fn request_page(
-        &mut self,
-        project: Project,
-        cursor: Option<String>,
-        transport: Transport<'_>,
-    ) {
+    fn request_page(&mut self, project: Project, cursor: Option<String>, transport: Transport<'_>) {
         self.ticket = self.ticket.saturating_add(1);
         let runs = send(
             transport,
@@ -148,9 +143,10 @@ impl Workflows {
         result: Result<(Value, Option<EventCursor>), String>,
     ) -> Option<EventCursor> {
         let projects = self.projects.as_mut()?;
-        let cursor = projects.finish(result.and_then(|(value, cursor)| {
-            project_choices(&value).map(|choices| (choices, cursor))
-        }));
+        let cursor =
+            projects.finish(result.and_then(|(value, cursor)| {
+                project_choices(&value).map(|choices| (choices, cursor))
+            }));
         if let Some(choices) = projects.ready() {
             self.project_selection = self.project_selection.min(choices.len().saturating_sub(1));
         }
@@ -234,7 +230,10 @@ impl Workflows {
     fn next_page(&mut self, transport: Transport<'_>) {
         if let Some(page) = &self.page
             && page.detail.is_none()
-            && let Some(cursor) = page.runs.ready().and_then(|value| value.next_cursor.clone())
+            && let Some(cursor) = page
+                .runs
+                .ready()
+                .and_then(|value| value.next_cursor.clone())
         {
             self.request_page(page.project.clone(), Some(cursor), transport);
         }
@@ -255,7 +254,10 @@ impl Workflows {
     }
 
     pub(crate) fn handle_key(&mut self, key: KeyEvent, transport: Transport<'_>) -> bool {
-        if key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
+        if key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
             return false;
         }
         match key.code {
@@ -294,7 +296,11 @@ impl Workflows {
             Some(Read::Ready(projects)) => {
                 lines.push(Line::from("j/k : choisir · Entrée : lister les runs"));
                 for (index, project) in visible(projects, self.project_selection, rows) {
-                    let mark = if index == self.project_selection { ">" } else { " " };
+                    let mark = if index == self.project_selection {
+                        ">"
+                    } else {
+                        " "
+                    };
                     let row = format!("{mark} {} · {}", project.name, project.id);
                     lines.push(Line::from(fit(&row, width)));
                 }
@@ -306,7 +312,10 @@ impl Workflows {
 
 impl Page {
     fn lines(&self, rows: usize, width: usize) -> Vec<Line<'static>> {
-        let mut lines = vec![Line::from(fit(&format!("Projet : {}", self.project.name), width))];
+        let mut lines = vec![Line::from(fit(
+            &format!("Projet : {}", self.project.name),
+            width,
+        ))];
         if let Some(detail) = &self.detail {
             lines.push(Line::from(format!("Run : {}", detail.id)));
             lines.push(Line::from("Échap : retour aux runs"));
