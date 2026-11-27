@@ -1,6 +1,10 @@
-//! Resume the admitted probe's durable evaluation through the ordinary action broker.
+//! Journal the admitted probe's decision and dispatch through the ordinary action broker.
 
-use std::{collections::BTreeSet, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeSet,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use unleash_action_broker::guard_port::{
     DEFAULT_EVALUATE_TIMEOUT_MS, DEFAULT_HEALTH_CHECK_INTERVAL_MS,
@@ -14,10 +18,11 @@ use unleash_action_broker::{
     NormalizedResourceRef, ScopeKind, StrictNoneAcceptedObligationChecker, SystemClockAndTimer,
     compute_effective_authority,
 };
-use unleash_domain::ActionId;
+use unleash_domain::{ActionId, Revision};
 use unleash_store::{
     BrokerPhase, BrokerPhaseRequest, GuardPolicyMode, GuardTransport, ManagedGenerationAdmission,
-    ManagedGenerationAuthorizing, PROVIDER_PROBE_VERB, PolicyIsolationMode, StoreError, UnleashStore,
+    ManagedGenerationAuthorizing, ManagedGenerationDispatchPermit, PROVIDER_PROBE_VERB,
+    PolicyIsolationMode, StoreError, UnleashStore,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -48,6 +53,8 @@ pub(super) async fn authorize_admitted_generation(
     let journal = Arc::new(GenerationDecisionJournal {
         store: Arc::clone(store),
         original: Arc::new(original),
+        admission: Arc::clone(admission),
+        continuation: Arc::new(Mutex::new(GenerationContinuation::default())),
         pending: PendingAuthorization {
             evaluation: AuthorizationEvaluation {
                 evaluation_id: evaluation.evaluation_id,
@@ -158,7 +165,16 @@ fn effective_authority(
 struct GenerationDecisionJournal {
     store: Arc<UnleashStore>,
     original: Arc<ManagedGenerationAuthorizing>,
+    admission: Arc<ManagedGenerationAdmission>,
+    continuation: Arc<Mutex<GenerationContinuation>>,
     pending: PendingAuthorization,
+}
+
+#[derive(Default)]
+struct GenerationContinuation {
+    decision_revision: Option<Revision>,
+    // The executor will take ownership of the exact permit after the broker's append succeeds.
+    dispatch_permit: Option<ManagedGenerationDispatchPermit>,
 }
 
 impl BrokerJournalPort for GenerationDecisionJournal {
@@ -180,34 +196,62 @@ impl BrokerJournalPort for GenerationDecisionJournal {
     ) -> BoxFuture<'a, Result<(), BrokerJournalError>> {
         Box::pin(async move {
             let (evaluation, intent, phase) = crate::broker_journal::project(entry)?;
-            if !matches!(phase, BrokerPhase::Authorization { .. })
-                || evaluation != self.original.evaluation()
+            if !matches!(
+                phase,
+                BrokerPhase::Authorization { .. } | BrokerPhase::Dispatch { .. }
+            ) || evaluation != self.original.evaluation()
                 || &intent != self.original.intent()
             {
                 return Err(BrokerJournalError);
             }
-            let request = BrokerPhaseRequest {
-                authority_generation: intent.lineage_fence.authority_generation,
-                expected_revision: self.original.revision(),
-                evaluation,
-                phase,
-            };
+            let authority_generation = intent.lineage_fence.authority_generation;
             let store = Arc::clone(&self.store);
             let original = Arc::clone(&self.original);
+            let admission = Arc::clone(&self.admission);
+            let continuation = Arc::clone(&self.continuation);
             tokio::task::spawn_blocking(move || {
-                store.commit_managed_generation_authorization(&original, request)
+                let mut continuation = continuation.lock().map_err(|_| BrokerJournalError)?;
+                let request = |phase, expected_revision| BrokerPhaseRequest {
+                    authority_generation,
+                    expected_revision,
+                    evaluation,
+                    phase,
+                };
+                let result = match phase {
+                    phase @ BrokerPhase::Authorization { .. } => store
+                        .commit_managed_generation_authorization(
+                            &original,
+                            request(phase, original.revision()),
+                        )
+                        .map(|commit| continuation.decision_revision = Some(commit.revision)),
+                    phase @ BrokerPhase::Dispatch { .. } => {
+                        if continuation.dispatch_permit.is_some() {
+                            return Err(BrokerJournalError);
+                        }
+                        let revision = continuation.decision_revision.ok_or(BrokerJournalError)?;
+                        let transport =
+                            admission.inputs.managed_transport.ok_or(BrokerJournalError)?;
+                        store
+                            .commit_managed_generation_dispatch(
+                                &admission.commit,
+                                request(phase, revision),
+                                transport.request_digest,
+                            )
+                            .map(|permit| continuation.dispatch_permit = Some(permit))
+                    }
+                    _ => return Err(BrokerJournalError),
+                };
+                result.map_err(|error| {
+                    tracing::warn!(
+                        code = %error.error_code(),
+                        reason = ?error.reason_code(),
+                        "Acquittement de phase de génération indisponible",
+                    );
+                    BrokerJournalError
+                })
             })
             .await
             .map_err(|_| BrokerJournalError)?
-            .map_err(|error| {
-                tracing::warn!(
-                    code = %error.error_code(),
-                    reason = ?error.reason_code(),
-                    "Décision de génération non engagée",
-                );
-                BrokerJournalError
-            })?;
-            Ok(())
         })
     }
 }
