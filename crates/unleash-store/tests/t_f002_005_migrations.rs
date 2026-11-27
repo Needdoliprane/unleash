@@ -691,7 +691,9 @@ fn migration_v021_to_v022_keeps_every_backup_request_and_widens_the_closed_block
             coverage: "db_and_objects".to_owned(),
         })
         .unwrap();
-    let db_path = StoreConfig::new(dir.path()).db_path;
+    let mut v22 = StoreConfig::new(dir.path());
+    v22.max_supported_schema_version = 22;
+    let db_path = v22.db_path.clone();
     store.shutdown().unwrap();
 
     // Rollback injecté pendant la V022 : la base reste une V021 intacte, table comprise.
@@ -699,7 +701,7 @@ fn migration_v021_to_v022_keeps_every_backup_request_and_widens_the_closed_block
     controller
         .set_action_on_hit(Cutpoint::C11, 1, CutpointAction::Fail("abort-v022"))
         .unwrap();
-    let mut interrupted = StoreConfig::new(dir.path());
+    let mut interrupted = v22.clone();
     interrupted.cutpoints = Arc::new(CutpointAdapter(controller));
     assert!(matches!(
         UnleashStore::open_with_migration_backup(interrupted, Some(backup.backup_id)),
@@ -727,11 +729,8 @@ fn migration_v021_to_v022_keeps_every_backup_request_and_widens_the_closed_block
     );
 
     // Montée réelle : lignes, déclencheurs et index conservés ; ensemble fermé étendu, jamais ouvert.
-    let upgraded = UnleashStore::open_with_migration_backup(
-        StoreConfig::new(dir.path()),
-        Some(backup.backup_id),
-    )
-    .unwrap();
+    let upgraded =
+        UnleashStore::open_with_migration_backup(v22.clone(), Some(backup.backup_id)).unwrap();
     assert_eq!(upgraded.daemon_state().unwrap().schema_version, 22);
     let (after, schema_after) = upgraded
         .read_snapshot(|db, _| Ok((backup_request_rows(db, &order)?, backup_request_schema(db)?)))
@@ -764,7 +763,7 @@ fn migration_v021_to_v022_keeps_every_backup_request_and_widens_the_closed_block
     );
 
     // Rejeu exact : réouverture sans nouvelle migration, même somme de contrôle ; binaire ancien refusé.
-    let replayed = UnleashStore::open(StoreConfig::new(dir.path())).unwrap();
+    let replayed = UnleashStore::open(v22).unwrap();
     assert_eq!(replayed.daemon_state().unwrap().schema_version, 22);
     assert_eq!(
         replayed.read_snapshot(|db, _| v022_record(db)).unwrap(),
