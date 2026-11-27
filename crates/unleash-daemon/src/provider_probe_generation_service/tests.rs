@@ -663,7 +663,7 @@ fn t_f012_015_start_hands_off_the_same_prepared_probe_once() -> TestResult {
 
 fn run_start_job_with_fixture(
     fixture: &GenerationEnvironment,
-    state: &DaemonRuntimeState,
+    state: &Arc<DaemonRuntimeState>,
     command: &CommandEnvelope,
     listener: ManagedProviderListener,
     calls: &Arc<AtomicUsize>,
@@ -680,7 +680,7 @@ fn run_start_job_with_fixture(
     );
     let staged = Arc::new(OnceLock::new());
     let placement = Arc::clone(&staged);
-    fixture.runtime.block_on(super::run_start_job(
+    let _ = fixture.runtime.block_on(super::run_start_job(
         state,
         command,
         &fixture.caller,
@@ -700,8 +700,12 @@ fn run_start_job_with_fixture(
                 "the probe must have its proof before the placement adapter returns"
             );
             assert!(placement.set(evidence).is_ok());
-            Ok(Some((evidence, transport)))
+            Ok(Some(super::PlacedGeneration {
+                evidence,
+                prepare: Some(|_: &ManagedGenerationAdmission, _: &AuthorizationDecision| Ok(())),
+            }))
         },
+        move |(), admission, dispatch, handoff| transport(admission, dispatch, handoff),
     ))?;
     Ok(staged.get().copied())
 }

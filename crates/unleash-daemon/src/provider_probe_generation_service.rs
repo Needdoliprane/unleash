@@ -6,30 +6,26 @@ use crate::ipc::{DaemonRuntimeState, publish_committed_events_ordered};
 use crate::provider_service_evaluation::{ManagedProviderServiceHosts, ProviderServiceLaunchError};
 use std::sync::Arc;
 use unleash_action_broker::{
-    ActionIntent, ActionProvenance, ActionSubject, AuthorizationEvaluation, BrokerJournalEntry,
-    EffectsClass, IsolationRequirements,
+    ActionIntent, ActionProvenance, ActionSubject, AuthorizationDecision, AuthorizationEvaluation,
+    BoxFuture, BrokerJournalEntry, EffectsClass, IsolationRequirements,
 };
 use unleash_domain::{AuthorizationEvaluationId, Fence, LineageFence, ReconcileStrategy, Revision};
-use unleash_protocol::{CommandEnvelope, EventCursor};
-use unleash_store::{
-    BrokerPhaseRequest, CallerAuthority, PolicyIsolationMode, PreparedProviderProbe, StoreError,
-    UnleashStore,
-};
-
-#[cfg(test)]
-use decision::{
-    GenerationActivity, GenerationDecisionError, GenerationTransportHandoff,
-    continue_after_placement, continue_staged_generation,
-};
-#[cfg(test)]
-use unleash_action_broker::BoxFuture;
-#[cfg(test)]
 use unleash_model_router::{
-    ollama_transport::{OllamaChatError, OllamaChatExecution},
+    ollama_transport::{FrozenOllamaChatRequest, OllamaChatError, OllamaChatExecution},
     transport::BrokerDispatch,
 };
+use unleash_protocol::{CommandEnvelope, EventCursor};
+use unleash_store::{
+    BrokerPhaseRequest, CallerAuthority, ManagedGenerationAdmission, PolicyIsolationMode,
+    PreparedProviderProbe, StoreError, UnleashStore,
+};
+
+use decision::{
+    GenerationActivity, GenerationDecisionError, GenerationPreparationError,
+    GenerationTransportHandoff, continue_with_preparation, execute_native_generation,
+};
 #[cfg(test)]
-use unleash_store::ManagedGenerationAdmission;
+use decision::{continue_after_placement, continue_staged_generation};
 
 fn unavailable() -> StoreError {
     StoreError::EvidenceUnavailable("intention native de génération indisponible".into())
@@ -127,20 +123,37 @@ pub(crate) fn start(
             &caller,
             &activity,
             move |store, command, caller| {
-                adopt_placement_if_ready(
+                let placed = adopt_placement_if_ready(
                     store,
                     &placement_state.provider_service_hosts,
                     command,
                     caller,
-                )
+                )?;
+                // The listener controller still returns the durable placement alone.
+                // Admission also needs preparation bound to the same attested native peer.
+                Ok(placed.map(|evidence| PlacedGeneration {
+                    evidence,
+                    prepare: None::<NativePreparation>,
+                }))
             },
+            execute_native_generation,
         )
         .await;
     });
 }
 
-async fn run_start_job<T: Send + 'static>(
-    state: &DaemonRuntimeState,
+type NativePreparation = fn(
+    &ManagedGenerationAdmission,
+    &AuthorizationDecision,
+) -> Result<FrozenOllamaChatRequest, GenerationPreparationError>;
+
+struct PlacedGeneration<Prepare> {
+    evidence: uuid::Uuid,
+    prepare: Option<Prepare>,
+}
+
+async fn run_start_job<Prepared: Send, Prepare>(
+    state: &Arc<DaemonRuntimeState>,
     command: &CommandEnvelope,
     caller: &CallerAuthority,
     activity: &Arc<BrokerActivityGuard>,
@@ -148,13 +161,45 @@ async fn run_start_job<T: Send + 'static>(
         &UnleashStore,
         &CommandEnvelope,
         &CallerAuthority,
-    ) -> Result<Option<T>, ProviderServiceLaunchError>
+    ) -> Result<Option<PlacedGeneration<Prepare>>, ProviderServiceLaunchError>
     + Send
     + 'static,
-) -> Result<(), ProviderServiceLaunchError> {
-    // The native executor and the pre-dispatch disposition are qualified separately.
-    let _ = prepare_and_place(state, command, caller, activity, place).await?;
-    Ok(())
+    execute: impl for<'a> FnOnce(
+        Prepared,
+        &'a ManagedGenerationAdmission,
+        BrokerDispatch<'a>,
+        Arc<GenerationTransportHandoff>,
+    ) -> BoxFuture<'a, Result<OllamaChatExecution, OllamaChatError>>
+    + Send,
+) -> Result<Option<OllamaChatExecution>, GenerationDecisionError>
+where
+    Prepare: FnOnce(
+            &ManagedGenerationAdmission,
+            &AuthorizationDecision,
+        ) -> Result<Prepared, GenerationPreparationError>
+        + Send
+        + 'static,
+{
+    let Some(PlacedGeneration {
+        evidence,
+        prepare: Some(prepare),
+    }) = prepare_and_place(state, command, caller, activity, place).await?
+    else {
+        return Ok(None);
+    };
+    if *state.drain_started_tx.borrow() {
+        return Ok(None);
+    }
+    continue_with_preparation(
+        &state.store,
+        command,
+        caller,
+        evidence,
+        GenerationActivity::published(Arc::clone(state), Arc::clone(activity)),
+        prepare,
+        execute,
+    )
+    .await
 }
 
 async fn prepare_and_place<T: Send + 'static>(
@@ -249,29 +294,24 @@ where
         + Send
         + 'static,
 {
-    let Some((evidence, execute)) =
-        prepare_and_place(state, command, caller, &activity, place).await?
-    else {
-        return Ok(None);
-    };
-    let drain_started = state.subscribe_drain_started();
-    continue_after_placement(
-        &state.store,
+    run_start_job(
+        state,
         command,
         caller,
-        Some(evidence),
-        &drain_started,
-        GenerationActivity::Published {
-            state: Arc::clone(state),
-            guard: activity,
+        &activity,
+        move |store, command, caller| {
+            Ok(place(store, command, caller)?.map(|(evidence, execute)| PlacedGeneration {
+                evidence,
+                prepare: Some(move |_: &ManagedGenerationAdmission, _: &AuthorizationDecision| {
+                    Ok(execute)
+                }),
+            }))
         },
-        execute,
+        |execute: E, admission, dispatch, handoff| execute(admission, dispatch, handoff),
     )
     .await
 }
 
-// Qualify the continuation in the fixture while the remaining dispositions are being wired.
-#[cfg(test)]
 mod decision;
 #[cfg(test)]
 mod tests;

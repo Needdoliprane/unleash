@@ -12,6 +12,7 @@ use std::{
     time::Duration,
 };
 
+#[cfg(test)]
 use tokio::sync::watch;
 use unleash_action_broker::guard_port::{
     DEFAULT_EVALUATE_TIMEOUT_MS, DEFAULT_HEALTH_CHECK_INTERVAL_MS,
@@ -34,7 +35,7 @@ use unleash_model_router::{
     ollama::OllamaOutcome,
     ollama_transport::{
         FrozenOllamaChatRequest, OllamaChatError, OllamaChatExecution, OllamaChatObservation,
-        OllamaChatObservationPort,
+        OllamaChatObservationPort, execute_managed,
     },
     transport::BrokerDispatch,
 };
@@ -101,31 +102,46 @@ pub(super) struct GenerationAuthorization {
 }
 
 #[derive(Clone)]
-pub(super) enum GenerationActivity {
-    Standalone,
-    Guarded(Arc<BrokerActivityGuard>),
-    Published {
-        state: Arc<DaemonRuntimeState>,
-        guard: Arc<BrokerActivityGuard>,
-    },
+pub(super) struct GenerationActivity {
+    state: Option<Arc<DaemonRuntimeState>>,
+    guard: Option<Arc<BrokerActivityGuard>>,
 }
 
+#[cfg(test)]
 impl From<Arc<BrokerActivityGuard>> for GenerationActivity {
     fn from(guard: Arc<BrokerActivityGuard>) -> Self {
-        Self::Guarded(guard)
+        Self {
+            state: None,
+            guard: Some(guard),
+        }
     }
 }
 
 impl GenerationActivity {
-    fn writer_guard(&self) -> Option<Arc<BrokerActivityGuard>> {
-        match self {
-            Self::Standalone => None,
-            Self::Guarded(guard) | Self::Published { guard, .. } => Some(Arc::clone(guard)),
+    pub(super) fn published(
+        state: Arc<DaemonRuntimeState>,
+        guard: Arc<BrokerActivityGuard>,
+    ) -> Self {
+        Self {
+            state: Some(state),
+            guard: Some(guard),
         }
     }
 
+    #[cfg(test)]
+    const fn standalone() -> Self {
+        Self {
+            state: None,
+            guard: None,
+        }
+    }
+
+    fn writer_guard(&self) -> Option<Arc<BrokerActivityGuard>> {
+        self.guard.clone()
+    }
+
     async fn publish(&self, cursor: EventCursor) {
-        if let Self::Published { state, .. } = self {
+        if let Some(state) = &self.state {
             publish_generation_cursor(state, cursor).await;
         }
     }
@@ -136,6 +152,7 @@ impl GenerationActivity {
 ///
 /// # Errors
 /// Propagates scheduler, broker and transport errors from the continuation.
+#[cfg(test)]
 pub(super) async fn continue_after_placement(
     store: &Arc<UnleashStore>,
     command: &CommandEnvelope,
@@ -177,6 +194,7 @@ pub(super) async fn continue_after_placement(
 ///
 /// # Cancellation safety
 /// An admission committed before cancellation keeps its reservation for recovery.
+#[cfg(test)]
 pub(super) async fn continue_staged_generation(
     store: &Arc<UnleashStore>,
     command: &CommandEnvelope,
@@ -194,12 +212,13 @@ pub(super) async fn continue_staged_generation(
         command,
         caller,
         evidence,
-        GenerationActivity::Standalone,
+        GenerationActivity::standalone(),
         execute,
     )
     .await
 }
 
+#[cfg(test)]
 async fn continue_staged_generation_with_activity(
     store: &Arc<UnleashStore>,
     command: &CommandEnvelope,
@@ -227,6 +246,7 @@ async fn continue_staged_generation_with_activity(
 
 /// Prepare the request with its original admission and decision before giving the executor
 /// any broker dispatch access. Only a definitive proof can close an undispatched probe.
+#[cfg(test)]
 pub(super) async fn continue_staged_generation_with_preparation(
     store: &Arc<UnleashStore>,
     command: &CommandEnvelope,
@@ -250,14 +270,14 @@ pub(super) async fn continue_staged_generation_with_preparation(
         command,
         caller,
         evidence,
-        GenerationActivity::Standalone,
+        GenerationActivity::standalone(),
         prepare,
         execute,
     )
     .await
 }
 
-async fn continue_with_preparation<Prepared: Send>(
+pub(super) async fn continue_with_preparation<Prepared: Send>(
     store: &Arc<UnleashStore>,
     command: &CommandEnvelope,
     caller: &CallerAuthority,
@@ -339,6 +359,25 @@ async fn continue_with_preparation<Prepared: Send>(
     ))
 }
 
+pub(super) fn execute_native_generation<'a>(
+    request: FrozenOllamaChatRequest,
+    _admission: &'a ManagedGenerationAdmission,
+    dispatch: BrokerDispatch<'a>,
+    handoff: Arc<GenerationTransportHandoff>,
+) -> BoxFuture<'a, Result<OllamaChatExecution, OllamaChatError>> {
+    Box::pin(async move {
+        let claim = Arc::clone(&handoff);
+        execute_managed(request, dispatch, handoff.as_ref(), move |permit| {
+            claim.claim_dispatch(
+                permit.action_id(),
+                permit.dispatch_id(),
+                permit.request_digest(),
+            )
+        })
+        .await
+    })
+}
+
 async fn record_preparation_refusal(
     store: &Arc<UnleashStore>,
     admission: Arc<ManagedGenerationAdmission>,
@@ -360,11 +399,12 @@ async fn record_preparation_refusal(
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) async fn authorize_admitted_generation(
     store: &Arc<UnleashStore>,
     admission: &Arc<ManagedGenerationAdmission>,
 ) -> Result<GenerationAuthorization, GenerationDecisionError> {
-    authorize_admitted_generation_with_activity(store, admission, GenerationActivity::Standalone)
+    authorize_admitted_generation_with_activity(store, admission, GenerationActivity::standalone())
         .await
 }
 
