@@ -36,7 +36,9 @@ impl GitFixture {
             template: local_test_dir("f010-adopt-tmpl")?,
         };
         let branch = format!("--initial-branch={initial_branch}");
-        fixture.git(&["init", "--object-format=sha1", &branch]).await?;
+        fixture
+            .git(&["init", "--object-format=sha1", &branch])
+            .await?;
         fs::write(fixture.repo.path().join(TRACKED), b"base\n")?;
         fixture.git(&["add", "--", TRACKED]).await?;
         fixture.git(&["commit", "-m", "base"]).await?;

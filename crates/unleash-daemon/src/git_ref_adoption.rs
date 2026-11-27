@@ -28,7 +28,9 @@ pub(crate) async fn apply_adoption_ref_cas(
     new_oid: &GitObjectId,
 ) -> Result<(), IpcError> {
     if !is_worktree_branch_ref(target_ref) {
-        return Err(invalid_argument("La cible doit être une branche Git complète"));
+        return Err(invalid_argument(
+            "La cible doit être une branche Git complète",
+        ));
     }
 
     let inventory = git_inspector::collect(repo, None)
@@ -63,17 +65,27 @@ pub(crate) async fn apply_adoption_ref_cas(
     let format = inventory.object_format;
     for oid in [old_oid, new_oid] {
         if oid.format != format || oid.is_null() || GitObjectId::parse(format, &oid.hex).is_err() {
-            return Err(invalid_argument("OID complet non nul au format du dépôt requis"));
+            return Err(invalid_argument(
+                "OID complet non nul au format du dépôt requis",
+            ));
         }
         let object = git(repo, &["cat-file", "-t", &oid.hex]).await?;
         if !object.status.success() || object.stdout.as_slice() != b"commit\n" {
-            return Err(invalid_argument("Un OID d'adoption ne désigne pas un commit"));
+            return Err(invalid_argument(
+                "Un OID d'adoption ne désigne pas un commit",
+            ));
         }
     }
     let before = direct_ref_oid(repo, target_ref, format).await?;
     let outcome = git(
         repo,
-        &["update-ref", "--no-deref", target_ref, &new_oid.hex, &old_oid.hex],
+        &[
+            "update-ref",
+            "--no-deref",
+            target_ref,
+            &new_oid.hex,
+            &old_oid.hex,
+        ],
     )
     .await
     .map_err(|_| unknown_outcome())?;
@@ -100,7 +112,11 @@ async fn direct_ref_oid(
     target_ref: &str,
     format: GitObjectFormat,
 ) -> Result<GitObjectId, IpcError> {
-    let symbolic = git(repo, &["symbolic-ref", "--quiet", "--no-recurse", target_ref]).await?;
+    let symbolic = git(
+        repo,
+        &["symbolic-ref", "--quiet", "--no-recurse", target_ref],
+    )
+    .await?;
     match symbolic.status.code() {
         Some(0) => {
             return Err(IpcError::from_reason(
@@ -114,7 +130,9 @@ async fn direct_ref_oid(
 
     let reference = git(repo, &["show-ref", "--verify", "--hash", target_ref]).await?;
     if !reference.status.success() {
-        return Err(invalid_argument("La branche cible doit exister et être lisible"));
+        return Err(invalid_argument(
+            "La branche cible doit exister et être lisible",
+        ));
     }
     std::str::from_utf8(&reference.stdout)
         .ok()
@@ -163,7 +181,10 @@ fn internal_failure(message: impl Into<String>) -> IpcError {
 }
 
 fn unknown_outcome() -> IpcError {
-    IpcError::from_reason(ReasonCode::GitOutcomeUnknown, "Issue du CAS Git à réconcilier")
+    IpcError::from_reason(
+        ReasonCode::GitOutcomeUnknown,
+        "Issue du CAS Git à réconcilier",
+    )
 }
 
 #[cfg(test)]
