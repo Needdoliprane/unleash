@@ -33,7 +33,7 @@ use unleash_store::{
 };
 use unleash_testkit::{
     BrokerExecutionSpy, DeterministicIdGenerator, ManualClock, ManualClockTimer,
-    SecretResolutionSpy, TestIsolationProbe, local_test_dir,
+    SecretResolutionSpy, SimulatedExecutionFailure, TestIsolationProbe, local_test_dir,
 };
 
 #[derive(Default)]
@@ -499,6 +499,231 @@ async fn sqlite_journal_commits_before_effect_and_restart_never_duplicates_dispa
     ] {
         run_case(loss).await;
     }
+}
+
+#[tokio::test]
+async fn t_f010_009_persists_git_observation_unknown_after_reopen() {
+    const VERB: &str = "git.update_ref";
+    const TARGET: &str = "refs/heads/integration-fixture";
+    const CHECKOUT_CHANGED: &str = "F010_FIXTURE_CHECKOUT_CHANGED";
+
+    let dir = local_test_dir("f010-unknown").unwrap();
+    let repo = dir.path().join("synthetic-repository");
+    let clock = Arc::new(ManualClock::default());
+    let ids = Arc::new(DeterministicIdGenerator::new(0xf010_0009));
+    let mut config = StoreConfig::new(dir.path());
+    config.clock = clock.clone();
+    config.id_generator = ids.clone();
+    let (store, fence, cause_receipt, repo) = tokio::task::spawn_blocking(move || {
+        std::fs::create_dir(&repo).unwrap();
+        let store = UnleashStore::open(config).unwrap();
+        let row = store.daemon_state().unwrap();
+        let fence = LineageFence::new(row.authority_generation, row.daemon_epoch, Fence::ZERO);
+        store.register_principal("p-sys", "system", "p-sys").unwrap();
+        let actor = ActorId::new("p-sys").unwrap();
+        let payload = serde_json::json!({
+            "scope_kind": "user",
+            "scope_id": "default",
+            "patch": {"confirm_retention_shortening": false}
+        });
+        let cause = store
+            .commit_command(CommitCommandRequest {
+                actor_id: actor.clone(),
+                envelope: CommandEnvelope {
+                    protocol_version: ProtocolVersion,
+                    request_id: RequestId::from_u128(0xf010_0091),
+                    command_id: unleash_domain::CommandId::from_u128(0xf010_0092),
+                    authority_generation: row.authority_generation,
+                    actor_ref: None,
+                    project_id: None,
+                    aggregate_id: row.authority_generation.as_uuid(),
+                    expected_revision: Revision::INITIAL,
+                    command_type: "SetSettings".into(),
+                    payload: payload.as_object().unwrap().clone(),
+                },
+                target_aggregate: AggregateKind::Settings,
+                operation_id: None,
+                receipt_state: ReceiptState::Accepted,
+                result_ref: None,
+                retention_days_override: None,
+                fence_assertion: None,
+                mutation: CommandMutation::SetSettings {
+                    scope_kind: SettingsScopeKind::User,
+                    scope_id: "default".into(),
+                    caller: CallerAuthority {
+                        actor_id: actor,
+                        role: CallerRole::PolicyAdmin,
+                    },
+                    patch: SettingsPatch::default(),
+                },
+                events: Vec::new(),
+                capacity_reservations: Vec::new(),
+                budget_reservations: Vec::new(),
+            })
+            .unwrap();
+        (
+            store,
+            fence,
+            cause.receipt().receipt_id,
+            repo.canonicalize().unwrap(),
+        )
+    })
+    .await
+    .unwrap();
+    let store = Arc::new(store);
+    let scope_revision = Revision::new(1);
+    let authority = compute_effective_authority(
+        None,
+        Revision::INITIAL,
+        scope_revision,
+        &[AuthorityLayer {
+            layer_name: "git-fixture".into(),
+            allowed_effects: Some(BTreeSet::from([EffectsClass::GitLocalWrite])),
+            denied_effects: BTreeSet::new(),
+            allowed_verbs: Some(BTreeSet::from([VERB.into()])),
+            denied_verbs: BTreeSet::new(),
+            allowed_roots: Some(BTreeSet::from([repo.clone()])),
+            allowed_network_hosts: Some(BTreeSet::new()),
+            allowed_secret_refs: Some(BTreeSet::new()),
+            model_policy: ModelPolicy::Forbidden,
+            data_locality: DataLocality::LocalOnly,
+            isolation_mode: IsolationMode::Standard,
+            require_action_isolation: false,
+            max_scope_kind: ScopeKind::Global,
+            allow_delegation: false,
+            allow_cross_repository: false,
+        }],
+    );
+    let executor = Arc::new(BrokerExecutionSpy::new());
+    executor.set_next_execution_failure(SimulatedExecutionFailure::OutcomeUnknown {
+        reason: CHECKOUT_CHANGED.into(),
+    });
+    let broker = ActionBroker::new(
+        clock.clone(),
+        clock.clone(),
+        Arc::new(ManualClockTimer::new(clock.as_ref().clone())),
+        ids.clone(),
+        Arc::new(TestIsolationProbe::standard_available()),
+        executor.clone(),
+        Arc::new(LocalAuthorityFallbackPolicy::default()),
+        BrokerConfig::for_test(fence),
+        Arc::new(SqliteBrokerJournal::for_store_test(Arc::clone(&store))),
+    );
+    let action_id = ids.new_action_id();
+    let intent = ActionIntent {
+        action_id,
+        subject: ActionSubject::new_control_plane(
+            ActorId::new("p-sys").unwrap(),
+            format!("receipt:{cause_receipt}"),
+        )
+        .unwrap(),
+        project_id: None,
+        verb: VERB.into(),
+        resource_refs: vec![NormalizedResourceRef::GitRef {
+            repo,
+            ref_name: TARGET.into(),
+        }],
+        payload_digest: ActionIntent::compute_payload_digest(&serde_json::json!({"ref": TARGET}))
+            .unwrap(),
+        reconcile_strategy: ReconcileStrategy::ObserveThenDecide,
+        effects_class: EffectsClass::GitLocalWrite,
+        scope_revision,
+        policy_revision: Revision::INITIAL,
+        lineage_fence: fence,
+        action_deadline: TimestampMs::new(clock.utc_ms() + 60_000),
+        isolation_requirements: IsolationRequirements::from_authority(&authority),
+        secret_refs: Vec::new(),
+        provenance: ActionProvenance::EngineInternal,
+    };
+    let AuthorizationOutcome::Authorized(decision) =
+        broker.authorize_action(intent, &authority).await.unwrap()
+    else {
+        panic!("autorisation de la fixture Git attendue")
+    };
+    let result = broker
+        .execute_authorized(
+            action_id,
+            &decision.decision_ref,
+            fence,
+            &authority,
+            executor.as_ref(),
+            &SecretResolutionSpy::in_memory(),
+        )
+        .await;
+    assert!(
+        matches!(
+            result,
+            Err(ActionBrokerError::OutcomeUnknown { action_id: id, .. }) if id == action_id
+        ),
+        "issue inconnue attendue pour le dispatch Git de la fixture"
+    );
+    assert_eq!(executor.dispatch_count(), 1);
+    let dispatch_id = executor.dispatches().first().unwrap().dispatch_id;
+    drop(broker);
+
+    let (state, dispatches, events, observation, effects) = tokio::task::spawn_blocking(move || {
+        let reopened = Arc::try_unwrap(store).unwrap().restart_same_lineage().unwrap();
+        reopened.reconcile_recovered_actions_after_restart().unwrap();
+        reopened.read_snapshot(|conn, _| {
+            let key = action_id.to_string();
+            let state: String = conn.query_row(
+                "SELECT state FROM actions WHERE action_id=?1",
+                [&key],
+                |row| row.get(0),
+            )?;
+            let dispatches: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM action_dispatches WHERE action_id=?1",
+                [&key],
+                |row| row.get(0),
+            )?;
+            let mut event_query = conn.prepare(
+                "SELECT event_type FROM events WHERE aggregate_type='action' AND aggregate_id=?1
+                 AND event_type IN ('ActionAuthorizationRequested','ActionAuthorized',
+                                    'ActionDispatchCommitted','ActionObserved') ORDER BY sequence",
+            )?;
+            let events = event_query
+                .query_map([&key], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            let observation: Option<String> = conn
+                .query_row(
+                    "SELECT phase_json FROM broker_phase_records
+                     WHERE action_id=?1 AND phase_key='observation:1'",
+                    [&key],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let effects: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM events WHERE event_type='IntegrationEffectObserved'",
+                [],
+                |row| row.get(0),
+            )?;
+            Ok((state, dispatches, events, observation, effects))
+        })
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(state, "outcome_unknown");
+    assert_eq!(dispatches, 1);
+    assert_eq!(effects, 0);
+    // La réouverture doit restituer l'observation de l'exécuteur et son reçu de dispatch.
+    let observation =
+        observation.expect("l'observation inconnue Git doit survivre à la réouverture");
+    assert_eq!(
+        events,
+        [
+            "ActionAuthorizationRequested",
+            "ActionAuthorized",
+            "ActionDispatchCommitted",
+            "ActionObserved",
+        ]
+    );
+    assert!(!observation.contains(CHECKOUT_CHANGED));
+    let phase: serde_json::Value = serde_json::from_str(&observation).unwrap();
+    let receipt = &phase["phase"]["receipt"];
+    assert_eq!(receipt["dispatch_id"], dispatch_id.to_string());
+    assert_eq!(receipt["state"], "outcome_unknown");
+    assert!(receipt["output_digest"].is_null());
 }
 
 async fn run_case(loss: Loss) {
