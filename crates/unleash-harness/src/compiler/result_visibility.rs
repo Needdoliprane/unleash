@@ -204,7 +204,10 @@ impl<'a> Analysis<'a> {
         // même lorsque la lecture se trouve dans une autre boucle.
         let visible = self.scope.iter().any(|scope| match scope {
             Scope::ForEachBody(id) if id.as_str() == node_id => {
-                matches!(field, Some("value" | "index" | "item_digest" | "data_revision_ref"))
+                matches!(
+                    field,
+                    None | Some("value" | "index" | "item_digest" | "data_revision_ref")
+                )
             }
             Scope::ForEachBatch(id) if id.as_str() == node_id => field == Some("batch"),
             _ => false,
