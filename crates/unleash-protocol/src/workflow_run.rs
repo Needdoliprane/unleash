@@ -1,6 +1,6 @@
 //! Wire coordinates for preparing, reading and listing workflow runs.
 
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de};
 use unleash_domain::{MissionId, ProjectId, Revision, RunId, RunState, Sha256Digest};
 
 /// Page size retained when `ListRuns` omits `page_size`.
@@ -11,6 +11,9 @@ pub const MAX_RUN_PAGE_SIZE: u16 = 100;
 
 /// Largest length, in bytes, of an `opaque_cursor` of `ListRuns`.
 pub const MAX_OPAQUE_CURSOR_LEN: usize = 512;
+
+// The IPC schema bounds revisions to the range of interoperable JSON integers.
+const MAX_WIRE_REVISION: u64 = (1_u64 << 53) - 1;
 
 /// Exact published source of an operational run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -168,13 +171,37 @@ pub struct RunListEntry {
     /// Mission owning the run.
     pub mission_id: MissionId,
     /// Exact key of the workflow version engaged by the run.
+    #[serde(deserialize_with = "deserialize_workflow_version_id")]
     pub workflow_version_id: String,
     /// Durable state of the run.
     pub state: RunState,
     /// Current revision of the run.
+    #[serde(deserialize_with = "deserialize_run_revision")]
     pub revision: Revision,
     /// Purpose of the run.
     pub purpose: RunPurpose,
+}
+
+fn deserialize_workflow_version_id<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let version = String::deserialize(deserializer)?;
+    if version.is_empty() {
+        return Err(de::Error::custom("workflow_version_id must not be empty"));
+    }
+    Ok(version)
+}
+
+fn deserialize_run_revision<'de, D>(deserializer: D) -> Result<Revision, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let revision = Revision::deserialize(deserializer)?;
+    if revision.as_u64() > MAX_WIRE_REVISION {
+        return Err(de::Error::custom("revision must be at most 2^53 - 1"));
+    }
+    Ok(revision)
 }
 
 /// Coverage status of a run page.
@@ -194,8 +221,11 @@ pub struct RunPageCoverage {
 }
 
 /// Page of the runs of one project returned by `ListRuns`.
+///
+/// Decoding requires a project, a bounded page, and an explicit `next_cursor`.
+/// An empty page terminates the list with a null cursor.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "RawRunPage")]
 pub struct RunPage {
     /// Project of the read.
     pub project_id: ProjectId,
@@ -205,4 +235,42 @@ pub struct RunPage {
     pub next_cursor: Option<String>,
     /// Coverage of the page.
     pub coverage: RunPageCoverage,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRunPage {
+    project_id: ProjectId,
+    items: Vec<RunListEntry>,
+    // A deserializer without a default requires the key and accepts an explicit null.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    next_cursor: Option<String>,
+    coverage: RunPageCoverage,
+}
+
+impl TryFrom<RawRunPage> for RunPage {
+    type Error = &'static str;
+
+    fn try_from(raw: RawRunPage) -> Result<Self, Self::Error> {
+        if raw.project_id.as_uuid().is_nil() {
+            return Err("project_id must be non-nil");
+        }
+        if raw.items.len() > usize::from(MAX_RUN_PAGE_SIZE) {
+            return Err("items exceed the ListRuns page size limit");
+        }
+        if let Some(cursor) = raw.next_cursor.as_deref() {
+            if raw.items.is_empty() {
+                return Err("next_cursor must be null for an empty page");
+            }
+            if !is_well_formed_cursor(cursor) {
+                return Err("next_cursor must be a valid ListRuns cursor");
+            }
+        }
+        Ok(Self {
+            project_id: raw.project_id,
+            items: raw.items,
+            next_cursor: raw.next_cursor,
+            coverage: raw.coverage,
+        })
+    }
 }
