@@ -43,6 +43,8 @@ mod inventory_transport_tests;
 #[cfg(test)]
 mod ollama_tests;
 #[cfg(test)]
+mod ollama_transport_tests;
+#[cfg(test)]
 mod openai_tests;
 #[cfg(test)]
 mod qualification_http;
