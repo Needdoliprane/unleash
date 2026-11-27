@@ -400,7 +400,13 @@ async fn persists_and_removes_a_versioned_skill_model_preference() {
         );
     }
     assert_eq!(
-        route.client.query(&read).await.unwrap().result.get("revision"),
+        route
+            .client
+            .query(&read)
+            .await
+            .unwrap()
+            .result
+            .get("revision"),
         Some(&json!(0))
     );
 
@@ -532,7 +538,13 @@ async fn user_preferences_resolve_exact_skill_and_profile_namespaces_independent
             if error.reason_code == Some(ReasonCode::ModelConfigurationConflict)
     ));
     assert_eq!(
-        route.client.query(&read).await.unwrap().result.get("revision"),
+        route
+            .client
+            .query(&read)
+            .await
+            .unwrap()
+            .result
+            .get("revision"),
         Some(&json!(0))
     );
     let permitted = configure(0x59c3, user_profile.clone());
