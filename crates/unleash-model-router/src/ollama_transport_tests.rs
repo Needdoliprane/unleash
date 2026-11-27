@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
-use unleash_action_broker::{ActionState, BoxFuture, EffectsClass};
+use unleash_action_broker::{ActionState, BoxFuture, BrokerAuditEvent, EffectsClass};
 use unleash_domain::{ClockPort, ModelPolicy, Sha256Digest, TimestampMs};
 use unleash_platform::{BootIdentity, IdentityBackend, OsProcessIdentity, StartIdentity};
 use unleash_protocol::provider_probe::OllamaChatPlacement;
@@ -24,6 +24,7 @@ use crate::ollama::OllamaOutcome;
 use crate::ollama_transport::{
     FrozenOllamaChatRequest, OLLAMA_CHAT_VERB, OllamaChatError, OllamaChatExecution,
     OllamaChatLimits, OllamaChatObservation, OllamaChatObservationPort, execute_fixture,
+    execute_managed_fixture,
 };
 use crate::transport::BrokerDispatch;
 
@@ -347,7 +348,23 @@ async fn t_f012_015_managed_probe_transfers_the_admitted_body_once() -> TestResu
     let channel = Box::pin(async move { Ok(client) });
     let timer = Arc::new(ManualClockTimer::new(harness.clock.as_ref().clone()));
     let (execution, wire_request) = tokio::join!(
-        execute_fixture(request, dispatch, observed.as_ref(), channel, timer),
+        execute_managed_fixture(
+            request,
+            dispatch,
+            observed.as_ref(),
+            |committed| {
+                assert_eq!(committed.action_id(), action);
+                assert_eq!(committed.request_digest(), transport_digest);
+                assert!(harness.broker.audit_events().iter().any(|event| {
+                    matches!(event, BrokerAuditEvent::ActionDispatchCommitted {
+                        action_id, dispatch_id, ..
+                    } if *action_id == action && *dispatch_id == committed.dispatch_id())
+                }));
+                Ok(())
+            },
+            channel,
+            timer,
+        ),
         server,
     );
     assert!(
