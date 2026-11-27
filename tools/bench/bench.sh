@@ -12,8 +12,11 @@
 #   bench.sh run <conteneur> <label> <journal> <délai-s> <commande-invitée...>
 #   bench.sh shell <conteneur> <commande...>
 #
-# Le conteneur n'a pas de réseau, utilise init Docker, un registre Cargo hôte en
-# lecture seule et un target Cargo dans un volume Docker (jamais sur le partage SMB).
+# UNLEASH_BENCH_STORAGE=tmpfs utilise le tmpfs /tmp d'un banc existant.
+# Les sources et les builds de ce mode disparaissent à l'arrêt du conteneur.
+#
+# Le conteneur sans réseau utilise init Docker et le registre Cargo hôte en lecture seule.
+# Le target Cargo reste hors du partage SMB, dans un volume Docker par défaut.
 # `RUSTFLAGS=-D warnings` est fixé comme dans la CI.
 set -eu
 
@@ -40,9 +43,21 @@ toolchain=1.94.1
 bench_label=${UNLEASH_BENCH_LABEL:-tools/bench}
 
 usage() {
-    sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//' >&2
+    sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//' >&2
     exit 2
 }
+
+case ${UNLEASH_BENCH_STORAGE:-} in
+    '') bench_root='' bench_tmp=/tmp ;;
+    tmpfs)
+        bench_root=/tmp/unleash-bench-tmpfs
+        bench_tmp=$bench_root/tmp
+        ;;
+    *) usage ;;
+esac
+bench_work=$bench_root/work
+bench_cargo_home=$bench_root/cargo-home
+bench_target=$bench_root/cargo-target
 
 dock() {
     # Variable propre à dock : ne jamais écraser `limit`, le délai du contrôle en cours.
@@ -75,12 +90,69 @@ require_idle() {
     ' || { printf 'Processus à réconcilier dans le banc %s :\n%s\n' "$1" "$processes" >&2; exit 3; }
 }
 
+prepare_storage() {
+    [ -n "$bench_root" ] || return 0
+    storage_bench=$1
+    shift
+    dock 240s exec "$storage_bench" python3 -c '
+import os
+from pathlib import Path
+import sys
+
+root, work, cargo_home, target, temp, *source_paths = map(Path, sys.argv[1:])
+tmpfs_mounted = False
+with open("/proc/self/mountinfo", encoding="utf-8") as mounts:
+    for line in mounts:
+        mount, filesystem = line.split(" - ", 1)
+        point, options = mount.split()[4:6]
+        if point == "/tmp":
+            if filesystem.split()[0] != "tmpfs" or "rw" not in options.split(","):
+                sys.exit("Le banc exige un montage tmpfs inscriptible sur /tmp.")
+            tmpfs_mounted = True
+        if point == str(root) or point.startswith(f"{root}/"):
+            sys.exit(f"Montage imbriqué refusé sous {root}.")
+if not tmpfs_mounted:
+    sys.exit("Montage tmpfs absent sur /tmp.")
+
+roots = (root, work, cargo_home, target, temp)
+for path in (*roots, *source_paths):
+    if path.resolve() != path:
+        sys.exit(f"Chemin de stockage indirect refusé ({path}).")
+
+registry = "/usr/local/cargo/registry"
+if not os.path.isdir(registry) or not os.access(registry, os.R_OK | os.X_OK):
+    sys.exit("Le registre Cargo existant est inaccessible.")
+for path in roots:
+    path.mkdir(exist_ok=True)
+
+link = cargo_home / "registry"
+if not os.path.lexists(link):
+    try:
+        os.symlink(registry, link)
+    except FileExistsError:
+        pass
+if not link.is_symlink() or os.readlink(link) != registry:
+    sys.exit(f"Lien du registre Cargo incohérent ({link}).")
+    ' "$bench_root" "$bench_work" "$bench_cargo_home" "$bench_target" "$bench_tmp" "$@"
+}
+
+set_source_dir() {
+    if [ -n "$bench_root" ]; then
+        case $1 in ''|*[!a-zA-Z0-9._-]*) usage ;; esac
+    fi
+    source_dir=$bench_work/src-$1
+}
+
 # Verrou global des bancs : un seul contrôle (compilation puis exécution) à la fois sur le
 # volume de compilation partagé, pour que les binaires déversés (`unleashd`,
 # `unleash-process-host`) soient toujours ceux de l'arbre du banc qui exécute. Le verrou est un
 # dossier créé par `mkdir` (atomique) ; il est libéré à la fin du contrôle et repris si son
 # propriétaire n'existe plus.
 acquire_bench_lock() {
+    [ -d "$lock_dir" ] || {
+        printf 'Répertoire du verrou des bancs absent (%s).\n' "$lock_dir" >&2
+        return 3
+    }
     lock=$lock_dir/hold
     n=0
     until mkdir "$lock" 2>/dev/null; do
@@ -125,16 +197,22 @@ cmd_preflight() {
     bench=$1
     require_bench "$bench"
     require_idle "$bench"
+    prepare_storage "$bench"
+    if [ -n "$bench_root" ]; then
+        set -- -e "CARGO_HOME=$bench_cargo_home" -e "CARGO_TARGET_DIR=$bench_target" -e "TMPDIR=$bench_tmp"
+    else
+        set --
+    fi
     # shellcheck disable=SC2016
-    dock 240s exec "$bench" /bin/sh -eu -c '
+    dock 240s exec "$@" "$bench" /bin/sh -eu -c '
         printf "Commande exécutée dans le banc : rustc %s, git %s, node %s, pnpm %s\n" \
             "$(rustc +"$1" --version | cut -d" " -f2)" "$(git --version | cut -d" " -f3)" \
             "$(node --version)" "$(pnpm --version)"
     ' sh "$toolchain"
-    for dir in /work /tmp /cargo-target /cargo-home; do
+    for dir in "$bench_work" "$bench_tmp" "$bench_target" "$bench_cargo_home"; do
         write_probe "$dir"
     done
-    [ "$(dock 240s exec "$bench" readlink /cargo-home/registry)" = /usr/local/cargo/registry ] || {
+    [ "$(dock 240s exec "$bench" readlink "$bench_cargo_home/registry")" = /usr/local/cargo/registry ] || {
         printf '%s\n' 'Le registre Cargo du banc ne pointe pas vers le montage en lecture seule.' >&2
         exit 3
     }
@@ -144,6 +222,10 @@ cmd_preflight() {
 
 cmd_create() {
     [ $# -ge 1 ] || usage
+    [ -z "$bench_root" ] || {
+        printf '%s\n' 'Le mode tmpfs exige un conteneur de banc existant.' >&2
+        return 2
+    }
     name=$1
     shift
     cpus=4
@@ -199,7 +281,9 @@ cmd_source() {
     require_bench "$bench"
     require_idle "$bench"
     commit=$(git -C "$repo" rev-parse --verify "$rev^{commit}")
-    dir=/work/src-$label
+    set_source_dir "$label"
+    dir=$source_dir
+    prepare_storage "$bench" "$dir"
     # Chemins suivis seulement : ni node_modules, ni dist, ni état, ni preuves.
     # shellcheck disable=SC2016
     dock 240s exec "$bench" /bin/sh -eu -c '[ ! -e "$1" ] || { printf "%s\n" "Source déjà présente : $1" >&2; exit 3; }' sh "$dir"
@@ -225,11 +309,13 @@ cmd_source_package() {
     fi
     require_bench "$bench"
     require_idle "$bench"
-    dir=/work/src-$label
+    set_source_dir "$label"
+    dir=$source_dir
+    prepare_storage "$bench" "$dir"
     # shellcheck disable=SC2016
     dock 1800s exec -i "$bench" /bin/sh -eu -c '
         [ ! -e "$1" ] || { printf "%s\n" "Source déjà présente dans $1." >&2; exit 3; }
-        staging=$(mktemp -d /work/.source-package.XXXXXXXX)
+        staging=$(mktemp -d "$4/.source-package.XXXXXXXX")
         trap "rm -rf -- \"\$staging\"" EXIT
         trap "exit 130" INT
         trap "exit 143" TERM
@@ -248,7 +334,7 @@ cmd_source_package() {
         printf "%s\n" "$3" > "$source_tree/.unleash-source-package-sha256"
         mv -T --no-clobber -- "$source_tree" "$1"
         [ ! -e "$source_tree" ] || { printf "%s\n" "Source déjà présente dans $1." >&2; exit 3; }
-    ' sh "$dir" "$commit" "$digest" < "$package"
+    ' sh "$dir" "$commit" "$digest" "$bench_work" < "$package"
     printf 'source %s commit=%s archive_sha256=%s dir=%s\n' "$label" "$commit" "$digest" "$dir"
 }
 
@@ -259,7 +345,9 @@ cmd_resync() {
     require_bench "$bench"
     require_idle "$bench"
     commit=$(git -C "$repo" rev-parse --verify "$rev^{commit}")
-    dir=/work/src-$label
+    set_source_dir "$label"
+    dir=$source_dir
+    prepare_storage "$bench" "$dir"
     prepare_archive "$commit"
     # shellcheck disable=SC2016
     dock 1800s exec "$bench" /bin/sh -eu -c '
@@ -295,10 +383,13 @@ run_logged() {
     bench=$1 label=$2 log=$3 limit=$4 dir=$5
     shift 5
     require_idle "$bench"
+    set_source_dir "${source_label:-$label}"
+    tree=$source_dir
+    last_tree_file=$bench_target/.unleash-last-tree
+    prepare_storage "$bench" "$tree" "$dir" "$last_tree_file"
     acquire_bench_lock
     status=0
     trap 'release_bench_lock' EXIT INT TERM
-    tree=/work/src-${source_label:-$label}
     # Volume partagé, arbres différents : les artefacts des crates du dépôt ne dépendent pas du
     # chemin des sources. Si un autre arbre a compilé depuis le dernier contrôle de celui-ci,
     # Cargo les croirait à jour et lierait le code de l'autre arbre. On rend alors les sources
@@ -308,22 +399,24 @@ run_logged() {
     case ${1:-} in
         pnpm) ;;
         *)
-            last_tree=$(dock 240s exec "$bench" /bin/sh -c 'cat /cargo-target/.unleash-last-tree 2>/dev/null || true')
+            # shellcheck disable=SC2016
+            last_tree=$(dock 240s exec "$bench" /bin/sh -c 'cat "$1" 2>/dev/null || true' sh "$last_tree_file")
             if [ "$last_tree" != "$tree" ]; then
                 # shellcheck disable=SC2016
                 dock 1200s exec "$bench" /bin/sh -eu -c '
                     [ -s "$1/.unleash-source-sha" ] || exit 0
                     cd "$1"
                     find crates Cargo.toml Cargo.lock -type f -exec touch {} +
-                    printf "%s\n" "$1" > /cargo-target/.unleash-last-tree
-                ' sh "$tree"
+                    printf "%s\n" "$1" > "$2"
+                ' sh "$tree" "$last_tree_file"
             fi
             ;;
     esac
     # shellcheck disable=SC2016
-    dock $((limit + 600))s exec "$bench" /bin/sh -c '
-        tree=$1 dir=$2 label=$3 limit=$4
-        shift 4
+    dock $((limit + 600))s exec -e "CARGO_HOME=$bench_cargo_home" -e "CARGO_TARGET_DIR=$bench_target" \
+        "$bench" /bin/sh -c '
+        tree=$1 dir=$2 label=$3 limit=$4 tmpdir=$5
+        shift 5
         cd "$dir" || exit 3
         commit=$(cat "$tree/.unleash-source-sha" 2>/dev/null || :)
         case $commit in *[!0-9a-f]*) commit= ;; esac
@@ -338,7 +431,8 @@ run_logged() {
             [ "${#archive_digest}" -eq 64 ] || exit 3
             printf "source archive_sha256=%s\n" "$archive_digest"
         fi
-        export CARGO_HOME=/cargo-home CARGO_TARGET_DIR=/cargo-target CARGO_TERM_COLOR=never
+        export CARGO_TERM_COLOR=never
+        [ -z "$tmpdir" ] || export TMPDIR="$tmpdir"
         export CI=1
         export RUSTFLAGS="-D warnings"
         timeout --kill-after=20s "$limit" "$@"
@@ -348,7 +442,7 @@ run_logged() {
             0|1|101) printf "__UNLEASH_BENCH_TERMINAL__ %s %s\n" "$label" "$status" ;;
         esac
         exit "$status"
-    ' sh "$tree" "$dir" "$label" "$limit" "$@" > "$log" 2>&1 || status=$?
+    ' sh "$tree" "$dir" "$label" "$limit" "${bench_root:+$bench_tmp}" "$@" > "$log" 2>&1 || status=$?
     marker="__UNLEASH_BENCH_TERMINAL__ $label $status"
     count=$(grep -Fxc "$marker" "$log" || :)
     if [ "$count" != 1 ]; then
@@ -367,7 +461,8 @@ cmd_cargo() {
     [ $# -ge 5 ] || usage
     bench=$1 label=$2 log=$3 limit=$4
     shift 4
-    dir=/work/src-${source_label:-$label}
+    set_source_dir "${source_label:-$label}"
+    dir=$source_dir
     require_bench "$bench"
     printf 'cargo %s : %s\n' "$label" "$*" >> "$log"
     run_logged "$bench" "$label" "$log" "$limit" "$dir" cargo "+$toolchain" "$@"
@@ -377,7 +472,8 @@ cmd_renderer() {
     [ $# -ge 5 ] || usage
     bench=$1 label=$2 log=$3 limit=$4
     shift 4
-    dir=/work/src-${source_label:-$label}/apps/gui-renderer
+    set_source_dir "${source_label:-$label}"
+    dir=$source_dir/apps/gui-renderer
     require_bench "$bench"
     printf 'renderer %s : %s\n' "$label" "$*" >> "$log"
     run_logged "$bench" "$label" "$log" "$limit" "$dir" pnpm "$@"
@@ -389,7 +485,8 @@ cmd_run() {
     [ $# -ge 5 ] || usage
     bench=$1 label=$2 log=$3 limit=$4
     shift 4
-    dir=/work/src-${source_label:-$label}
+    set_source_dir "${source_label:-$label}"
+    dir=$source_dir
     require_bench "$bench"
     printf 'run %s : %s\n' "$label" "$*" >> "$log"
     run_logged "$bench" "$label" "$log" "$limit" "$dir" "$@"
@@ -400,11 +497,19 @@ cmd_shell() {
     bench=$1
     shift
     require_bench "$bench"
-    exec timeout --kill-after=5s "${UNLEASH_BENCH_SHELL_LIMIT:-900s}" docker --context "$context" exec "$bench" /bin/sh -c 'cd /work && exec /bin/sh -c "$*"' sh "$@"
+    prepare_storage "$bench"
+    # shellcheck disable=SC2016
+    set -- "$bench" /bin/sh -c 'work=$1; shift; cd "$work" && exec /bin/sh -c "$*"' sh "$bench_work" "$@"
+    if [ -n "$bench_root" ]; then
+        set -- -e "CARGO_HOME=$bench_cargo_home" -e "CARGO_TARGET_DIR=$bench_target" -e "TMPDIR=$bench_tmp" "$@"
+    fi
+    exec timeout --kill-after=5s "${UNLEASH_BENCH_SHELL_LIMIT:-900s}" docker --context "$context" exec "$@"
 }
 
 [ $# -ge 1 ] || usage
-mkdir -p "$lock_root"
+if [ -z "$bench_root" ]; then
+    mkdir -p "$lock_root"
+fi
 lock_dir=$lock_root
 command=$1
 shift
