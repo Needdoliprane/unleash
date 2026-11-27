@@ -304,6 +304,7 @@ pub fn authorize_query(
         | "GetInvocation"
         | "GetRun"
         | "GetWorkflowDraft"
+        | "GetWorkflowValidation"
         | "ListRuns"
         | "ListProviderProfiles" => Capability::QueryState,
         _ => {
