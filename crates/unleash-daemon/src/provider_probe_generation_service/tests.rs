@@ -774,9 +774,14 @@ fn run_failed_generation_preparation(
     );
     let execution = fixture.runtime.block_on(continuation);
     let (admission, binding) = admitted.ok_or("failed constructor did not reach the admission")?;
-    let request_digest = binding.ok_or("admitted managed request digest missing")?.request_digest;
+    let request_digest = binding
+        .ok_or("admitted managed request digest missing")?
+        .request_digest;
     assert_eq!(admission.unit, AdmissionUnit::Probe(probe));
-    assert!(execution.is_err(), "constructor failure must return an error");
+    assert!(
+        execution.is_err(),
+        "constructor failure must return an error"
+    );
     assert_eq!(exchange_calls, 0);
     let after = store
         .inspect_broker_action(action)?
@@ -804,7 +809,10 @@ fn assert_generation_has_no_dispatch(store: &UnleashStore, action: ActionId) -> 
             |row| row.get(0),
         )?)
     })?;
-    assert!(absent, "constructor refusal must precede any durable dispatch");
+    assert!(
+        absent,
+        "constructor refusal must precede any durable dispatch"
+    );
     Ok(())
 }
 
@@ -886,7 +894,10 @@ fn read_generation_refusal(
         })?;
     assert_eq!(probe_state, "ended");
     assert_eq!(lease, "released");
-    Ok((refusal, released_at.ok_or("reservation release time missing")?))
+    Ok((
+        refusal,
+        released_at.ok_or("reservation release time missing")?,
+    ))
 }
 
 #[test]

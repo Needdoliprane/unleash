@@ -144,7 +144,9 @@ fn read_authorization(
         || lease.boot_identity != daemon.boot_identity
         || original.commit.event_cursor.stream_id != daemon.stream_id
     {
-        return Err(unavailable("disposition de génération d'une autre incarnation"));
+        return Err(unavailable(
+            "disposition de génération d'une autre incarnation",
+        ));
     }
     crate::provider_probe_connect_disposition::no_dispatch(tx, action_id)?;
     let action = crate::broker_writer::inspect_action_conn(tx, action_id)?
@@ -160,7 +162,9 @@ fn read_authorization(
         || intent.payload_digest != original.probe.payload_digest()
         || intent.payload_digest != decision.payload_digest
     {
-        return Err(unavailable("autorisation de disposition de génération divergente"));
+        return Err(unavailable(
+            "autorisation de disposition de génération divergente",
+        ));
     }
     let request = BrokerPhaseRequest {
         authority_generation: daemon.authority_generation,
@@ -277,7 +281,14 @@ fn verify_live(
     if record != original.probe {
         return Err(unavailable("contexte du refus de préparation divergent"));
     }
-    verify_live_generation(tx, daemon, now, &original.command, &original.caller, &record)?;
+    verify_live_generation(
+        tx,
+        daemon,
+        now,
+        &original.command,
+        &original.caller,
+        &record,
+    )?;
     let current = admitted_chat_inputs_at_state(
         tx,
         config,
@@ -306,15 +317,24 @@ fn dispose(
     decision: &BrokerAuthorizationDecision,
 ) -> Result<EventCursor, StoreError> {
     let daemon = crate::commands::read_daemon_state_conn(tx)?;
-    let (action, intent, authorized_revision) = read_authorization(tx, &daemon, original, decision)?;
+    let (action, intent, authorized_revision) =
+        read_authorization(tx, &daemon, original, decision)?;
     let revision = authorized_revision.next();
     let continuation = original.continuation();
-    let payload = payload(original, decision, authorized_revision, &intent, &continuation)?;
+    let payload = payload(
+        original,
+        decision,
+        authorized_revision,
+        &intent,
+        &continuation,
+    )?;
     if let Some(prior) = replay(tx, &daemon, &action, &intent, revision, &payload)? {
         return Ok(prior);
     }
     if action.state != ActionState::Authorized || action.revision != authorized_revision {
-        return Err(unavailable("action de génération hors disposition préalable"));
+        return Err(unavailable(
+            "action de génération hors disposition préalable",
+        ));
     }
     crate::provider_probes::validate_intent(tx, &daemon, &intent)?;
     let checked_at = verify_live(tx, config, &daemon, now, original, decision)?;
@@ -360,7 +380,9 @@ impl UnleashStore {
         if !Arc::ptr_eq(&admission.original, &refusal.original)
             || decision != refusal.decision.as_ref()
         {
-            return Err(unavailable("preuve de refus d'une autre préparation de génération"));
+            return Err(unavailable(
+                "preuve de refus d'une autre préparation de génération",
+            ));
         }
         let original = Arc::clone(&refusal.original);
         let decision = Arc::clone(&refusal.decision);

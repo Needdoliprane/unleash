@@ -23,7 +23,8 @@ use unleash_action_broker::{
     BrokerJournalError, BrokerJournalPort, EffectiveAuthority, EffectsClass, GuardMode,
     HostIsolationProbe, InitialEffectivePolicy, IsolationMode, LocalAuthorityFallbackPolicy,
     NONE_ACCEPTED_PROFILE_ID, NormalizedResourceRef, ObservationCause, PlatformKeyringSecretStore,
-    ScopeKind, StrictNoneAcceptedObligationChecker, SystemClockAndTimer, compute_effective_authority,
+    ScopeKind, StrictNoneAcceptedObligationChecker, SystemClockAndTimer,
+    compute_effective_authority,
 };
 use unleash_domain::{
     ActionId, ActionState, AuthorityGeneration, AuthorizationEvaluationId, ClockPort, DispatchId,
@@ -86,7 +87,9 @@ impl GenerationPreparationError {
         decision: &AuthorizationDecision,
     ) -> Self {
         let proof = crate::broker_journal::decision(decision)
-            .map_err(|_| StoreError::EvidenceUnavailable("décision de préparation illisible".into()))
+            .map_err(|_| {
+                StoreError::EvidenceUnavailable("décision de préparation illisible".into())
+            })
             .and_then(|decision| admission.bind_definitive_preparation_refusal(decision));
         proof.map_or_else(Self::InvalidBinding, Self::Definitive)
     }
@@ -334,7 +337,9 @@ async fn continue_with_preparation<Prepared: Send>(
         clock: Arc::clone(&transport.clock),
         secrets: &secrets,
     };
-    Ok(Some(execute(request, &admission, dispatch, transport).await?))
+    Ok(Some(
+        execute(request, &admission, dispatch, transport).await?,
+    ))
 }
 
 async fn record_preparation_refusal(
