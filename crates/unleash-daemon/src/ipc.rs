@@ -1120,7 +1120,12 @@ async fn query_discovery_page(
         store.inspect_discovery_query_result(&actor, command, query_id, project)
     })
     .await
-    .map_err(|_| internal_ipc_error("Lecture de la page de découverte interrompue", Some(command)))?
+    .map_err(|_| {
+        internal_ipc_error(
+            "Lecture de la page de découverte interrompue",
+            Some(command),
+        )
+    })?
     .map_err(|error| store_error_to_ipc_error(&error, Some(command)))?;
     Ok(QueryResponse {
         request_id,
@@ -1236,6 +1241,15 @@ async fn query_command_receipt(
         )
         .await;
     }
+    query_receipt_body(state, session, query.request_id, cmd_id).await
+}
+
+async fn query_receipt_body(
+    state: &Arc<DaemonRuntimeState>,
+    session: &AuthenticatedSession,
+    request_id: unleash_domain::RequestId,
+    cmd_id: CommandId,
+) -> Result<QueryResponse, IpcError> {
     let store = Arc::clone(&state.store);
     let actor_id = session.actor_id.clone();
 
@@ -1256,7 +1270,7 @@ async fn query_command_receipt(
                 )
             })?;
             Ok(QueryResponse {
-                request_id: query.request_id,
+                request_id,
                 watermark: None,
                 result,
             })

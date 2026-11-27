@@ -4,7 +4,9 @@
 use chrono::{DateTime, Utc};
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde_json::{Map, Value, json};
-use unleash_domain::{ActorId, CommandId, ProjectId, ReceiptId, Revision, Sha256Digest, TimestampMs};
+use unleash_domain::{
+    ActorId, CommandId, ProjectId, ReceiptId, Revision, Sha256Digest, TimestampMs,
+};
 use unleash_protocol::{
     CommandEnvelope, DiscoverResourcesPayload, DiscoveryResourceKind, EventCausationKind,
     ReasonCode, ReceiptState, RegistryScope, Sensitivity, discovery_query_result_ref,
