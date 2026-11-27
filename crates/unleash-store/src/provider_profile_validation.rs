@@ -2,6 +2,8 @@
 //! Les octets sont vérifiés hors du writer ; celui-ci revalide la causalité,
 //! l'autorité et les liaisons avant l'engagement indivisible du résultat.
 
+mod generation;
+
 use crate::commands::{
     AggregateKind, CommandMutation, CommitCommandRequest, DaemonStateRow, EventAppendSpec,
     ensure_scope_not_frozen_tx,
@@ -73,6 +75,8 @@ pub enum LocalValidationStatus {
     Connected,
     /// The complete native inventory was retained and the probe disposed.
     InventoryObserved,
+    /// The managed generation exchange has a retained native observation.
+    GenerationObserved,
 }
 
 /// Objet local publié avant la mutation, sans reçu préalloué.
@@ -440,6 +444,7 @@ pub(crate) struct ProfileProjection {
     latest: Option<LatestValidation>,
     connect: Option<crate::provider_probe_connect_observation::ConnectProjection>,
     inventory: Option<crate::provider_probe_inventory_observation::InventoryProjection>,
+    generation: Option<ProviderValidationSummary>,
 }
 
 struct LatestValidation {
@@ -476,7 +481,7 @@ pub(crate) fn read_projection(
             committed_at_ms: row.get(6)?, command_type: row.get(7)?,
         }),
     ).optional()?;
-    let (connect, inventory) =
+    let (connect, inventory, generation) =
         if crate::commands::read_daemon_state_conn(conn)?.schema_version >= 15 {
             (
                 crate::provider_probe_connect_observation::read_projection(
@@ -487,15 +492,17 @@ pub(crate) fn read_projection(
                     conn,
                     &profile.profile_version_ref,
                 )?,
+                generation::read_projection(conn, &profile.profile_version_ref, project)?,
             )
         } else {
-            (None, None)
+            (None, None, None)
         };
     Ok(Some(ProfileProjection {
         profile,
         latest,
         connect,
         inventory,
+        generation,
     }))
 }
 
@@ -545,6 +552,7 @@ pub(crate) fn finish_view(
         latest,
         connect,
         inventory,
+        generation,
     } = projection;
     let mut observations = Vec::new();
     if let Some(latest) = latest {
@@ -568,6 +576,7 @@ pub(crate) fn finish_view(
             crate::provider_probe_inventory_observation::finish_projection(store, &inventory)?,
         );
     }
+    observations.extend(generation);
     Ok(ProviderProfileView {
         profile_id: profile.configuration.profile_id,
         profile_version: profile.configuration.profile_version,

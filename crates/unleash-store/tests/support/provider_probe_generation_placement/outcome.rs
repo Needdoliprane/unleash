@@ -3,6 +3,7 @@
 //! Aucun réseau, aucun processus fils, aucun confinement simulé : seuls les contrats du writer.
 
 use super::*;
+use unleash_protocol::ProviderTestPhase;
 use unleash_store::{BrokerPhaseCommit, ManagedGenerationObservation};
 
 // T-F012-015 / AC-F012-015 / REQ-MODEL-015 — tout type public porte `Debug`.
@@ -235,6 +236,16 @@ fn t_f012_015_managed_generation_unknown_outcome_is_recorded_without_a_native_fa
     assert_eq!(payload.get("state"), Some(&json!("outcome_unknown")));
     assert_eq!(payload.get("output_digest"), Some(&Value::Null));
     assert!(payload.get("managed_generation_observation").is_none());
+    let profile = store
+        .get_provider_profile_snapshot(PROFILE, 1, None)?
+        .value
+        .ok_or("missing configured profile")?;
+    assert!(
+        profile
+            .observations
+            .iter()
+            .all(|observation| observation.phase != ProviderTestPhase::GenerationProbe)
+    );
     let replay = store.commit_managed_generation_observation(&permit, unknown, None)?;
     assert!(replay.replayed);
     assert_eq!(replay.event_cursor, commit.event_cursor);
@@ -247,11 +258,51 @@ fn t_f012_015_managed_generation_unknown_outcome_is_recorded_without_a_native_fa
 #[test]
 fn t_f012_015_managed_generation_observed_success_commits_once_through_its_port()
 -> Result<(), Box<dyn std::error::Error>> {
-    let (store, _root, _clock, caller, _pool, mandate) = setup(ProviderDialectKind::OllamaChat);
-    let (permit, request, native, intent_digest) = dispatched_generation(&store, &caller, mandate)?;
+    let (store, _root, clock, caller, _pool, mandate) = setup(ProviderDialectKind::OllamaChat);
+    verify_managed_generation_profile(&store, &clock, &caller, mandate)
+}
+
+// T-F012-015 / AC-F012-015 / REQ-MODEL-015 — la projection repose sur les liaisons
+// existantes et relit le même fait dans une base V020.
+#[test]
+fn t_f012_015_managed_generation_observation_projects_on_v020()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (store, _root, clock, caller, _pool, mandate) =
+        setup_with(ProviderDialectKind::OllamaChat, |config| {
+            config.max_supported_schema_version = 20;
+        });
+    assert_eq!(store.daemon_state()?.schema_version, 20);
+    verify_managed_generation_profile(&store, &clock, &caller, mandate)
+}
+
+fn verify_managed_generation_profile(
+    store: &UnleashStore,
+    clock: &ManualClock,
+    caller: &CallerAuthority,
+    mandate: unleash_domain::ReceiptId,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use unleash_store::ReceiptInspectionOutcome;
+
+    let (permit, request, native, intent_digest) = dispatched_generation(store, caller, mandate)?;
     let action = native.action_id;
+    let ReceiptInspectionOutcome::Full(inspection) =
+        store.inspect_command_receipt(&caller.actor_id, CommandId::from_u128(0xf012_0670))?
+    else {
+        return Err("missing fixture generation receipt".into());
+    };
+    let read_profile = || store.get_provider_profile_snapshot(PROFILE, 1, None);
+    let before = read_profile()?.value.ok_or("missing configured profile")?;
+    assert!(
+        before
+            .observations
+            .iter()
+            .all(|observation| observation.phase != ProviderTestPhase::GenerationProbe)
+    );
+
+    // La date native doit rester distincte de l'instant d'engagement du reçu broker.
+    clock.advance_ms(1);
     let success = generation_observation(
-        &store,
+        store,
         &request,
         &native,
         intent_digest,
@@ -270,7 +321,7 @@ fn t_f012_015_managed_generation_observed_success_commits_once_through_its_port(
     assert_eq!(after.state, unleash_domain::ActionState::ObservedSuccess);
     assert_eq!(after.dispatch_id, Some(native.dispatch_id));
     assert_eq!(after.last_event_cursor, commit.event_cursor);
-    let payload = read_observed_event(&store, &commit)?;
+    let payload = read_observed_event(store, &commit)?;
     assert_eq!(payload.get("state"), Some(&json!("observed_success")));
     assert_eq!(
         payload.get("output_digest"),
@@ -285,10 +336,37 @@ fn t_f012_015_managed_generation_observed_success_commits_once_through_its_port(
         Some(&json!(native.response_digest))
     );
 
+    let snapshot = read_profile()?;
+    assert_eq!(snapshot.cursor.stream_id, commit.event_cursor.stream_id);
+    assert!(snapshot.cursor.sequence >= commit.event_cursor.sequence);
+    let profile = snapshot.value.ok_or("missing configured profile")?;
+    let mut generation = profile
+        .observations
+        .iter()
+        .filter(|observation| observation.phase == ProviderTestPhase::GenerationProbe);
+    let observed = generation
+        .next()
+        .ok_or("managed generation missing from profile projection")?;
+    assert!(generation.next().is_none());
+    assert_eq!(observed.probe_id.as_uuid(), inspection.receipt.aggregate_id);
+    assert_eq!(
+        Some(observed.result_ref.as_str()),
+        inspection.receipt.result_ref.as_deref()
+    );
+    assert_eq!(observed.observed_at_ms, native.observed_at_ms);
+    assert_eq!(
+        serde_json::to_value(observed.status)?,
+        json!("generation_observed")
+    );
+
     let replay = store.commit_managed_generation_observation(&permit, success, Some(native))?;
     assert!(replay.replayed);
     assert_eq!(replay.event_cursor, commit.event_cursor);
-    assert_eq!(count_observations(&store, action)?, 1);
+    assert_eq!(count_observations(store, action)?, 1);
+    assert_eq!(
+        serde_json::to_value(read_profile()?.value)?,
+        serde_json::to_value(Some(profile))?
+    );
     Ok(())
 }
 

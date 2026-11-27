@@ -14,7 +14,7 @@
     "cache/"
   ],
   "hash_algorithm": "sha256",
-  "source_tree_digest": "8cb58ac4331beac6835d5459547274e7f6abede8c4a2524d1336e25186d86b71",
+  "source_tree_digest": "10b4ce64e48319dc57ffc2b079cf4648a96cc430ae42466bbeaffa14bc15d406",
   "files": [
     {
       "path": "INDEX.md",
@@ -1584,8 +1584,8 @@
     },
     {
       "path": "features/F012-model-api-router/interfaces.md",
-      "sha256": "fd37feb9b89964bb06b431f660032d4c9661bfabca2597d6de2d5e42541a2e83",
-      "bytes": 42346,
+      "sha256": "ffc36a3cb3789c45ae878e1f06601cf74c9b565c3405ce6dbe4bc0cc7ecfadc4",
+      "bytes": 42712,
       "media_type": "text/markdown"
     },
     {
