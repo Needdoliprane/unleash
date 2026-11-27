@@ -1086,6 +1086,54 @@ where
     Ok(Some(reference))
 }
 
+const DISCOVERY_QUERY_PREFIX: &str = "discovery-query:";
+
+async fn query_discovery_page(
+    state: &Arc<DaemonRuntimeState>,
+    session: &AuthenticatedSession,
+    request_id: unleash_domain::RequestId,
+    project_id: Option<ProjectId>,
+    command: CommandId,
+    reference: &str,
+) -> Result<QueryResponse, IpcError> {
+    let invalid = || {
+        IpcError::new(
+            ErrorCode::InvalidArgument,
+            None,
+            "La page de découverte requiert son projet et sa référence exacte",
+            RetryClass::Never,
+        )
+        .with_command_id(command)
+    };
+    let project = project_id
+        .filter(|project| !project.as_uuid().is_nil())
+        .ok_or_else(invalid)?;
+    let query_id = reference
+        .strip_prefix(DISCOVERY_QUERY_PREFIX)
+        .and_then(|suffix| Uuid::parse_str(suffix).ok())
+        .filter(|id| !id.is_nil() && unleash_protocol::discovery_query_result_ref(*id) == reference)
+        .ok_or_else(invalid)?;
+
+    let store = Arc::clone(&state.store);
+    let actor = session.actor_id.clone();
+    let snapshot = tokio::task::spawn_blocking(move || {
+        store.inspect_discovery_query_result(&actor, command, query_id, project)
+    })
+    .await
+    .map_err(|_| {
+        internal_ipc_error(
+            "Lecture de la page de découverte interrompue",
+            Some(command),
+        )
+    })?
+    .map_err(|error| store_error_to_ipc_error(&error, Some(command)))?;
+    Ok(QueryResponse {
+        request_id,
+        watermark: Some(snapshot.cursor),
+        result: snapshot.value,
+    })
+}
+
 async fn query_terminal_acquisition_result(
     state: &Arc<DaemonRuntimeState>,
     session: &AuthenticatedSession,
@@ -1125,9 +1173,14 @@ async fn query_command_receipt(
     session: &AuthenticatedSession,
     query: QueryEnvelope,
 ) -> Result<QueryResponse, IpcError> {
+    let discovery = query
+        .payload
+        .get("result_ref")
+        .and_then(Value::as_str)
+        .is_some_and(|reference| reference.starts_with(DISCOVERY_QUERY_PREFIX));
     // Le project_id de la requête est déclaré par le client, pas la provenance du reçu.
-    // Sans provenance vérifiée par le Store, refuser aussi les reçus historiques.
-    if session.allowed_projects.is_some() {
+    // Seule la lecture de découverte vérifie ici cette provenance et la portée du projet.
+    if session.allowed_projects.is_some() && !discovery {
         return Err(IpcError::from_reason(
             ReasonCode::AccessDenied,
             "Provenance du reçu non vérifiée pour cette portée",
@@ -1144,6 +1197,17 @@ async fn query_command_receipt(
         })?;
     let cmd_id = payload.command_id;
     if let Some(reference) = payload.result_ref {
+        if discovery {
+            return query_discovery_page(
+                state,
+                session,
+                query.request_id,
+                query.project_id,
+                cmd_id,
+                &reference,
+            )
+            .await;
+        }
         if reference.starts_with(
             unleash_store::terminal_allocations::terminal_release_history::TERMINAL_RELEASE_HISTORY_PREFIX
         ) {
@@ -1177,6 +1241,15 @@ async fn query_command_receipt(
         )
         .await;
     }
+    query_receipt_body(state, session, query.request_id, cmd_id).await
+}
+
+async fn query_receipt_body(
+    state: &Arc<DaemonRuntimeState>,
+    session: &AuthenticatedSession,
+    request_id: unleash_domain::RequestId,
+    cmd_id: CommandId,
+) -> Result<QueryResponse, IpcError> {
     let store = Arc::clone(&state.store);
     let actor_id = session.actor_id.clone();
 
@@ -1197,7 +1270,7 @@ async fn query_command_receipt(
                 )
             })?;
             Ok(QueryResponse {
-                request_id: query.request_id,
+                request_id,
                 watermark: None,
                 result,
             })

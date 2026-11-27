@@ -1,26 +1,93 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Engagement d'une observation du registre technique d'un projet (REQ-KNOW-005).
+//! Engagement et relecture d'une observation du registre technique d'un projet (REQ-KNOW-005).
 
 use chrono::{DateTime, Utc};
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde_json::{Map, Value, json};
-use unleash_domain::{ActorId, ReceiptId, Revision, Sha256Digest, TimestampMs};
+use unleash_domain::{
+    ActorId, CommandId, ProjectId, ReceiptId, Revision, Sha256Digest, TimestampMs,
+};
 use unleash_protocol::{
     CommandEnvelope, DiscoverResourcesPayload, DiscoveryResourceKind, EventCausationKind,
     ReasonCode, ReceiptState, RegistryScope, Sensitivity, discovery_query_result_ref,
 };
+use uuid::Uuid;
 
 use super::CREATED_REVISION;
 use crate::commands::{
     AggregateKind, CommandMutation, CommitCommandRequest, DaemonStateRow, EventAppendSpec,
-    ensure_creation_rev,
+    ensure_creation_rev, read_daemon_state_conn,
 };
 use crate::error::StoreError;
+use crate::{SnapshotProjection, UnleashStore};
 
 pub(crate) const SCHEMA_VERSION: i64 = 27;
 const COMMAND: &str = "DiscoverResources";
 const ENTRY_KIND: &str = DiscoveryResourceKind::TechnicalResource.as_str();
 const SCOPE_KIND: &str = "project";
+
+impl UnleashStore {
+    /// Relit la page engagée pour l'acteur, la commande et le projet exacts.
+    ///
+    /// # Errors
+    /// Masque les pages absentes ou hors portée et propage les erreurs de lecture du Store.
+    pub fn inspect_discovery_query_result(
+        &self,
+        actor: &ActorId,
+        command: CommandId,
+        query_id: Uuid,
+        project: ProjectId,
+    ) -> Result<SnapshotProjection<Value>, StoreError> {
+        self.project_snapshot(|conn| {
+            let daemon = read_daemon_state_conn(conn)?;
+            if daemon.schema_version < SCHEMA_VERSION {
+                return Err(hidden_scope());
+            }
+            let page_json: String = conn
+                .query_row(
+                    "SELECT q.page_json FROM discovery_queries q
+                     JOIN command_receipts r ON r.receipt_id=q.command_receipt_id
+                         AND r.command_id=q.command_id AND r.aggregate_id=q.query_id
+                         AND r.authority_generation=q.authority_generation
+                         AND r.command_type=?7 AND r.state='completed'
+                     JOIN work_intents i ON i.intent_id=q.intent_id AND i.project_id=q.project_id
+                         AND i.revision=q.intent_revision AND i.owner_principal_id=q.owner_principal_id
+                         AND i.authority_generation=q.authority_generation AND i.mission_id IS q.mission_id
+                     JOIN principals p ON p.principal_id=q.owner_principal_id
+                         AND p.actor_id=r.actor_id AND p.state='active'
+                     JOIN events e ON e.sequence=r.last_event_seq AND e.stream_id=?5
+                         AND e.project_id=q.project_id AND e.aggregate_type='discovery_query'
+                         AND e.aggregate_id=q.query_id AND e.event_type='DiscoveryQueryRecorded'
+                         AND e.causation_kind='command' AND e.causation_receipt_id=r.receipt_id
+                         AND e.command_id=q.command_id AND e.actor_id=r.actor_id
+                     WHERE q.query_id=?1 AND q.project_id=?2 AND q.command_id=?3 AND p.actor_id=?4
+                       AND q.authority_generation=?6
+                       AND (q.mission_id IS NULL OR EXISTS(SELECT 1 FROM missions m
+                           WHERE m.mission_id=q.mission_id AND m.project_id=q.project_id))
+                       AND json_extract(q.page_json,'$.result_ref')=?8
+                       AND json_extract(q.page_json,'$.query_id')=q.query_id
+                       AND json_extract(q.page_json,'$.project_id')=q.project_id
+                       AND json_extract(q.page_json,'$.command_id')=q.command_id
+                       AND json_extract(q.page_json,'$.intent_id')=q.intent_id
+                       AND json_extract(q.page_json,'$.intent_revision')=q.intent_revision",
+                    params![
+                        query_id.to_string(),
+                        project.to_string(),
+                        command.to_string(),
+                        actor.as_str(),
+                        daemon.stream_id.to_string(),
+                        daemon.authority_generation.to_string(),
+                        COMMAND,
+                        discovery_query_result_ref(query_id),
+                    ],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .ok_or_else(hidden_scope)?;
+            serde_json::from_str(&page_json).map_err(StoreError::from)
+        })
+    }
+}
 
 /// Lie la recherche préparée à la commande et à la référence qui seront engagées ou rejouées.
 pub(crate) fn validate_identity(req: &CommitCommandRequest) -> Result<(), StoreError> {

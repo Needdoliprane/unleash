@@ -8,10 +8,10 @@ use unleash_client::{ClientConfig, ClientError, UnleashClient};
 use unleash_daemon::{DaemonConfig, DaemonHandle, DaemonStartOutcome, UnleashDaemon};
 use unleash_domain::{CommandId, ProjectId, RequestId, Revision};
 use unleash_protocol::{
-    ClientKind, CommandEnvelope, CommandReceipt, ErrorCode, ProtocolVersion, ReasonCode,
-    ReceiptState,
+    ClientKind, CommandEnvelope, CommandReceipt, ErrorCode, ProtocolVersion, QueryEnvelope,
+    ReasonCode, ReceiptState,
 };
-use unleash_store::{StoreConfig, UnleashStore, WriteCriticality};
+use unleash_store::{StoreConfig, StoreError, UnleashStore, WriteCriticality};
 use unleash_testkit::local_test_dir;
 use uuid::Uuid;
 
@@ -397,5 +397,86 @@ async fn t_f009_005_refuses_a_populated_project_registry_without_recording_a_sea
     })
     .await??;
     assert_eq!(counts, (1, 0, 0, 0), "registre, page, reçu et événement");
+    Ok(())
+}
+
+// T-F009-005 / AC-F009-005 / REQ-KNOW-005
+#[tokio::test]
+async fn t_f009_005_reads_the_committed_discovery_page_after_restart()
+-> Result<(), Box<dyn std::error::Error>> {
+    let data = local_test_dir("f009-page-read-data")?;
+    let rendezvous = local_test_dir("f009-page-read-rdv")?;
+    let config = discovery_config(data.path(), rendezvous.path())?;
+    let project = ProjectId::from_u128(0xf009_4010);
+    let (daemon, mut client) = start(config.clone()).await;
+    let intent = declare_registry_intent(&mut client, project).await?;
+    let (discover, _) = discover_project_registry(&client, project, &intent);
+    let receipt = client.send_command(&discover).await?;
+    assert_eq!(receipt.state, ReceiptState::Completed);
+    let result_ref = receipt
+        .result_ref
+        .as_deref()
+        .ok_or("le reçu doit référencer la page engagée")?;
+
+    drop(client);
+    daemon.shutdown_graceful("F009 page engagée").await?;
+    drop(daemon);
+
+    let db_path = StoreConfig::new(data.path()).db_path;
+    let query_id = receipt.aggregate_id;
+    let command_id = receipt.command_id;
+    let receipt_id = receipt.receipt_id;
+    let expected_page = tokio::task::spawn_blocking(move || -> Result<Value, StoreError> {
+        let db = rusqlite::Connection::open_with_flags(
+            db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        let page_json: String = db.query_row(
+            "SELECT page_json FROM discovery_queries
+             WHERE project_id=?1 AND query_id=?2 AND command_id=?3 AND command_receipt_id=?4",
+            rusqlite::params![
+                project.to_string(),
+                query_id.to_string(),
+                command_id.to_string(),
+                receipt_id.to_string(),
+            ],
+            |row| row.get(0),
+        )?;
+        serde_json::from_str(&page_json).map_err(StoreError::from)
+    })
+    .await??;
+
+    let (daemon, mut client) = start(config).await;
+    let query = QueryEnvelope {
+        protocol_version: ProtocolVersion,
+        request_id: RequestId::from_u128(0xf009_4050),
+        query_type: "GetCommandReceipt".to_owned(),
+        project_id: Some(project),
+        payload: serde_json::Map::from_iter([
+            ("command_id".to_owned(), json!(command_id)),
+            ("result_ref".to_owned(), json!(result_ref)),
+        ]),
+    };
+    let projection = client.query(&query).await;
+    let mut invalid = query.clone();
+    invalid.request_id = RequestId::from_u128(0xf009_4051);
+    invalid
+        .payload
+        .insert("result_ref".to_owned(), json!("discovery-query:invalide"));
+    let malformed = client.query(&invalid).await;
+    drop(client);
+    daemon.shutdown_graceful("F009 page relue").await?;
+    drop(daemon);
+
+    let projection = projection?;
+    assert_eq!(projection.request_id, query.request_id);
+    assert_eq!(projection.result, expected_page);
+    let watermark = projection.watermark.ok_or("watermark de page attendu")?;
+    assert_eq!(watermark.stream_id, receipt.event_cursor.stream_id);
+    assert!(watermark.sequence >= receipt.event_cursor.sequence);
+    assert!(matches!(
+        malformed,
+        Err(ClientError::Remote(error)) if error.code == ErrorCode::InvalidArgument
+    ));
     Ok(())
 }
