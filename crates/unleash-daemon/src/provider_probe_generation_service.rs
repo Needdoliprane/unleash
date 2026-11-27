@@ -1,6 +1,7 @@
-//! Prepare the broker intent and observe placement for a managed generation probe.
+//! Prepare the broker intent and continue a verified placement for a managed generation probe.
 
 use crate::auth::AuthenticatedSession;
+use crate::broker_activity::BrokerActivityGuard;
 use crate::ipc::{DaemonRuntimeState, publish_committed_events_ordered};
 use crate::provider_service_evaluation::{ManagedProviderServiceHosts, ProviderServiceLaunchError};
 use std::sync::Arc;
@@ -9,11 +10,26 @@ use unleash_action_broker::{
     EffectsClass, IsolationRequirements,
 };
 use unleash_domain::{AuthorizationEvaluationId, Fence, LineageFence, ReconcileStrategy, Revision};
-use unleash_protocol::CommandEnvelope;
+use unleash_protocol::{CommandEnvelope, EventCursor};
 use unleash_store::{
     BrokerPhaseRequest, CallerAuthority, PolicyIsolationMode, PreparedProviderProbe, StoreError,
     UnleashStore,
 };
+
+#[cfg(test)]
+use decision::{
+    GenerationActivity, GenerationDecisionError, GenerationTransportHandoff,
+    continue_after_placement, continue_staged_generation,
+};
+#[cfg(test)]
+use unleash_action_broker::BoxFuture;
+#[cfg(test)]
+use unleash_model_router::{
+    ollama_transport::{OllamaChatError, OllamaChatExecution},
+    transport::BrokerDispatch,
+};
+#[cfg(test)]
+use unleash_store::ManagedGenerationAdmission;
 
 fn unavailable() -> StoreError {
     StoreError::EvidenceUnavailable("intention native de génération indisponible".into())
@@ -104,55 +120,141 @@ pub(crate) fn start(
     let activity = Arc::new(activity);
     let command = command.clone();
     tokio::spawn(async move {
-        let store = Arc::clone(&state.store);
-        let writer_activity = Arc::clone(&activity);
-        let preparation_command = command.clone();
-        let preparation_caller = caller.clone();
-        let result = tokio::task::spawn_blocking(move || {
-            let _activity = writer_activity;
-            store.commit_provider_generation_authorizing(
-                &preparation_command,
-                &preparation_caller,
-                |record, isolation| authorizing(&store, record, isolation),
-            )
-        })
+        let placement_state = Arc::clone(&state);
+        // The native executor and the pre-dispatch disposition are qualified separately.
+        let _ = prepare_and_place(
+            &state,
+            &command,
+            &caller,
+            &activity,
+            move |store, command, caller| {
+                adopt_placement_if_ready(
+                    store,
+                    &placement_state.provider_service_hosts,
+                    command,
+                    caller,
+                )
+            },
+        )
         .await;
-        match result {
-            Ok(Ok(commit)) => {
-                if let Some(commit) = commit {
-                    let cursor = commit.event_cursor;
-                    publish_committed_events_ordered(
-                        &state,
-                        cursor.stream_id,
-                        cursor.sequence.as_u64(),
-                        1,
-                        &[],
-                    )
-                    .await;
-                }
-                if !*state.drain_started_tx.borrow() {
-                    let writer_activity = Arc::clone(&activity);
-                    let placement = tokio::task::spawn_blocking(move || {
-                        let _activity = writer_activity;
-                        adopt_placement_if_ready(
-                            &state.store,
-                            &state.provider_service_hosts,
-                            &command,
-                            &caller,
-                        )
-                    })
-                    .await;
-                    if !matches!(placement, Ok(Ok(_))) {
-                        tracing::debug!("Placement du probe de génération en attente");
-                    }
-                }
-            }
-            Ok(Err(error)) => tracing::warn!(
-                code=%error.error_code(), reason=?error.reason_code(),
-                "Préparation du broker de génération en attente",
-            ),
-            Err(_) => tracing::warn!("Issue du writer de génération indéterminée"),
-        }
-        drop(activity);
     });
 }
+
+async fn prepare_and_place<T: Send + 'static>(
+    state: &DaemonRuntimeState,
+    command: &CommandEnvelope,
+    caller: &CallerAuthority,
+    activity: &Arc<BrokerActivityGuard>,
+    place: impl FnOnce(
+        &UnleashStore,
+        &CommandEnvelope,
+        &CallerAuthority,
+    ) -> Result<Option<T>, ProviderServiceLaunchError>
+    + Send
+    + 'static,
+) -> Result<Option<T>, ProviderServiceLaunchError> {
+    let store = Arc::clone(&state.store);
+    let writer_activity = Arc::clone(activity);
+    let preparation_command = command.clone();
+    let preparation_caller = caller.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let _activity = writer_activity;
+        store.commit_provider_generation_authorizing(
+            &preparation_command,
+            &preparation_caller,
+            |record, isolation| authorizing(&store, record, isolation),
+        )
+    })
+    .await;
+    match result {
+        Ok(Ok(commit)) => {
+            if let Some(commit) = commit {
+                publish_generation_cursor(state, commit.event_cursor).await;
+            }
+        }
+        Ok(Err(error)) => {
+            tracing::warn!(
+                code=%error.error_code(), reason=?error.reason_code(),
+                "Préparation du broker de génération en attente",
+            );
+            return Err(error.into());
+        }
+        Err(error) => {
+            tracing::warn!("Issue du writer de génération indéterminée");
+            return Err(error.into());
+        }
+    }
+    if *state.drain_started_tx.borrow() {
+        return Ok(None);
+    }
+
+    let store = Arc::clone(&state.store);
+    let writer_activity = Arc::clone(activity);
+    let command = command.clone();
+    let caller = caller.clone();
+    let placement = tokio::task::spawn_blocking(move || {
+        let _activity = writer_activity;
+        place(&store, &command, &caller)
+    })
+    .await;
+    if !matches!(placement, Ok(Ok(_))) {
+        tracing::debug!("Placement du probe de génération en attente");
+    }
+    placement?
+}
+
+async fn publish_generation_cursor(state: &DaemonRuntimeState, cursor: EventCursor) {
+    publish_committed_events_ordered(state, cursor.stream_id, cursor.sequence.as_u64(), 1, &[])
+        .await;
+}
+
+// A ready placement carries the transport bound to its evidence.
+#[cfg(test)]
+async fn run_prepared_generation<E>(
+    state: &Arc<DaemonRuntimeState>,
+    command: &CommandEnvelope,
+    caller: &CallerAuthority,
+    activity: Arc<BrokerActivityGuard>,
+    place: impl FnOnce(
+        &UnleashStore,
+        &CommandEnvelope,
+        &CallerAuthority,
+    ) -> Result<Option<(uuid::Uuid, E)>, ProviderServiceLaunchError>
+    + Send
+    + 'static,
+) -> Result<Option<OllamaChatExecution>, GenerationDecisionError>
+where
+    E: for<'a> FnOnce(
+            &'a ManagedGenerationAdmission,
+            BrokerDispatch<'a>,
+            Arc<GenerationTransportHandoff>,
+        ) -> BoxFuture<'a, Result<OllamaChatExecution, OllamaChatError>>
+        + Send
+        + 'static,
+{
+    let Some((evidence, execute)) =
+        prepare_and_place(state, command, caller, &activity, place).await?
+    else {
+        return Ok(None);
+    };
+    let drain_started = state.subscribe_drain_started();
+    continue_after_placement(
+        &state.store,
+        command,
+        caller,
+        Some(evidence),
+        &drain_started,
+        GenerationActivity::Published {
+            state: Arc::clone(state),
+            guard: activity,
+        },
+        execute,
+    )
+    .await
+}
+
+// Qualify the continuation in the fixture while the remaining dispositions are being wired.
+#[cfg(test)]
+mod decision;
+#[cfg(test)]
+mod tests;

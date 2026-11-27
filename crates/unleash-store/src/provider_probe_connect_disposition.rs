@@ -48,7 +48,7 @@ fn integer(value: u64) -> Result<i64, StoreError> {
     i64::try_from(value).map_err(|_| invalid("entier de disposition hors plage SQLite"))
 }
 
-fn no_dispatch(tx: &Transaction<'_>, action: ActionId) -> Result<(), StoreError> {
+pub(crate) fn no_dispatch(tx: &Transaction<'_>, action: ActionId) -> Result<(), StoreError> {
     let absent: bool = tx.query_row(
         "SELECT NOT EXISTS(SELECT 1 FROM action_dispatches WHERE action_id=?1) AND NOT EXISTS(SELECT 1 FROM broker_dispatches WHERE action_id=?1) AND NOT EXISTS(SELECT 1 FROM broker_phase_records WHERE action_id=?1 AND (phase_key='dispatch' OR phase_key LIKE 'observation:%'))",
         [action.to_string()], |row| row.get(0),

@@ -1,4 +1,4 @@
-//! T-F012-016 / REQ-MODEL-016 : délais distincts du transport Ollama.
+//! T-F012-015 et T-F012-016 : transport Ollama et délais de génération.
 //!
 //! L'échange HTTP est exercé sur un canal établi, substitué au socket loopback
 //! vérifié (cette vérification native est couverte sur macOS par
@@ -12,8 +12,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
-use unleash_action_broker::{ActionState, BoxFuture, EffectsClass};
+use unleash_action_broker::{ActionState, BoxFuture, BrokerAuditEvent, EffectsClass};
 use unleash_domain::{ClockPort, ModelPolicy, Sha256Digest, TimestampMs};
+use unleash_platform::{BootIdentity, IdentityBackend, OsProcessIdentity, StartIdentity};
 use unleash_protocol::provider_probe::OllamaChatPlacement;
 use unleash_testkit::{ManualClock, ManualClockTimer};
 
@@ -23,6 +24,7 @@ use crate::ollama::OllamaOutcome;
 use crate::ollama_transport::{
     FrozenOllamaChatRequest, OLLAMA_CHAT_VERB, OllamaChatError, OllamaChatExecution,
     OllamaChatLimits, OllamaChatObservation, OllamaChatObservationPort, execute_fixture,
+    execute_managed_fixture,
 };
 use crate::transport::BrokerDispatch;
 
@@ -91,7 +93,41 @@ fn ok(body: &str) -> Vec<u8> {
 }
 
 /// Fraîcheur publiée par le writer pour un placement géré.
+#[derive(Clone, Copy)]
 struct Freshness(u64);
+
+fn admitted_request(
+    process: OsProcessIdentity,
+    now: TimestampMs,
+    freshness: Freshness,
+    limits: OllamaChatLimits,
+) -> Result<(FrozenOllamaChatRequest, Vec<u8>), TestError> {
+    let placement = OllamaChatPlacement {
+        endpoint: format!("http://{ENDPOINT}/api/chat"),
+        boot_identity: process.boot_identity.as_str().to_owned(),
+        process_id: process.pid,
+        process_start_identity: process.start_identity.as_str().to_owned(),
+        evidence_digest: Sha256Digest::from_bytes(b"placement fixture"),
+        admission_digest: Sha256Digest::from_bytes(b"admission fixture"),
+        valid_until_ms: TimestampMs::new(
+            now.as_i64() + i64::try_from(freshness.0).map_err(|_| "fixture freshness overflow")?,
+        ),
+    };
+    let body = unleash_protocol::canonicalize_to_vec(&serde_json::json!({
+        "model":MODEL,"messages":[{"role":"user","content":"Fixture prompt"}],
+        "stream":true,"options":{"num_predict":8},"tools":[]
+    }))?;
+    let request = FrozenOllamaChatRequest::from_admitted_body(
+        &placement,
+        inventory_profile()?,
+        OwnedLoopbackPeer::new(ENDPOINT, process)?,
+        MODEL,
+        limits,
+        body.clone(),
+        Sha256Digest::from_bytes(&body),
+    )?;
+    Ok((request, body))
+}
 
 async fn read_request(stream: &mut DuplexStream) -> io::Result<Vec<u8>> {
     let mut head = Vec::new();
@@ -137,6 +173,20 @@ async fn serve(
     clock.advance_ms(reply.elapsed_ms);
     let _written = stream.write_all(&reply.wire).await;
     let _closed = stream.shutdown().await;
+    Ok(request)
+}
+
+/// Répond à une requête de probe, puis vérifie la fin du flux client.
+async fn serve_once(mut stream: DuplexStream, reply: &[u8]) -> io::Result<Vec<u8>> {
+    let request = read_request(&mut stream).await?;
+    stream.write_all(reply).await?;
+    stream.shutdown().await?;
+    let mut extra = [0];
+    let trailing = tokio::time::timeout(GUARD, stream.read(&mut extra)).await??;
+    assert_eq!(
+        trailing, 0,
+        "only one request may cross the managed channel"
+    );
     Ok(request)
 }
 
@@ -213,32 +263,8 @@ async fn exchange_with_connection_delay(
         OLLAMA_CHAT_VERB,
         ModelPolicy::AllowedBounded,
     ));
-    let now = harness.clock.now_ms().as_i64();
     let process = unleash_platform::inspect_process_identity(std::process::id())?;
-    let placement = OllamaChatPlacement {
-        endpoint: format!("http://{ENDPOINT}/api/chat"),
-        boot_identity: process.boot_identity.as_str().to_owned(),
-        process_id: process.pid,
-        process_start_identity: process.start_identity.as_str().to_owned(),
-        evidence_digest: Sha256Digest::from_bytes(b"placement fixture"),
-        admission_digest: Sha256Digest::from_bytes(b"admission fixture"),
-        valid_until_ms: TimestampMs::new(
-            now + i64::try_from(freshness.0).map_err(|_| "fixture freshness overflow")?,
-        ),
-    };
-    let body = unleash_protocol::canonicalize_to_vec(&serde_json::json!({
-        "model":MODEL,"messages":[{"role":"user","content":"Fixture prompt"}],
-        "stream":true,"options":{"num_predict":8},"tools":[]
-    }))?;
-    let request = FrozenOllamaChatRequest::from_admitted_body(
-        &placement,
-        inventory_profile()?,
-        OwnedLoopbackPeer::new(ENDPOINT, process)?,
-        MODEL,
-        limits,
-        body.clone(),
-        Sha256Digest::from_bytes(&body),
-    )?;
+    let (request, _) = admitted_request(process, harness.clock.now_ms(), freshness, limits)?;
     let (action, decision) = harness
         .authorize_effect(
             OLLAMA_CHAT_VERB,
@@ -280,6 +306,109 @@ async fn exchange_with_connection_delay(
         observed,
         request,
     })
+}
+
+// T-F012-015 / AC-F012-015 / REQ-MODEL-015
+#[tokio::test]
+async fn t_f012_015_managed_probe_transfers_the_admitted_body_once() -> TestResult {
+    let verb = "model.provider_probe";
+    let harness = Harness::with_authority(authority_for(
+        EffectsClass::ModelDispatch,
+        verb,
+        ModelPolicy::AllowedBounded,
+    ));
+    let process = OsProcessIdentity {
+        pid: 301,
+        pgid: 301,
+        owner_uid: 501,
+        boot_identity: BootIdentity::new("fixture-boot")?,
+        start_identity: StartIdentity::new("fixture-start")?,
+        backend: IdentityBackend::LinuxProcfs,
+    };
+    let (request, body) = admitted_request(
+        process,
+        harness.clock.now_ms(),
+        Freshness(CONNECT_MS),
+        LIMITS,
+    )?;
+    let body_digest = Sha256Digest::from_bytes(&body);
+    let transport_digest = request.payload_digest();
+    assert_ne!(body_digest, transport_digest);
+    let (action, decision) = harness
+        .authorize_effect(
+            verb,
+            EffectsClass::ModelDispatch,
+            request.resources(),
+            body_digest,
+        )
+        .await?;
+    let dispatch = BrokerDispatch {
+        broker: &harness.broker,
+        action,
+        decision: &decision.decision_ref,
+        fence: harness.fence,
+        authority: &harness.authority,
+        clock: harness.clock.clone(),
+        secrets: &harness.secrets,
+    };
+    let (client, server) = tokio::io::duplex(1 << 20);
+    let response = format!("{PROGRESS}{END}");
+    let reply = ok(&response);
+    let observed = Observed::new(true);
+    let channel = Box::pin(async move { Ok(client) });
+    let timer = Arc::new(ManualClockTimer::new(harness.clock.as_ref().clone()));
+    let (execution, wire_request) = tokio::join!(
+        execute_managed_fixture(
+            request,
+            dispatch,
+            observed.as_ref(),
+            |committed| {
+                assert_eq!(committed.action_id(), action);
+                assert_eq!(committed.request_digest(), transport_digest);
+                assert!(harness.broker.audit_events().iter().any(|event| {
+                    matches!(event, BrokerAuditEvent::ActionDispatchCommitted {
+                        action_id, dispatch_id, ..
+                    } if *action_id == action && *dispatch_id == committed.dispatch_id())
+                }));
+                Ok(())
+            },
+            channel,
+            timer,
+        ),
+        serve_once(server, &reply),
+    );
+    assert!(
+        execution.is_ok(),
+        "authorized managed probe should reach the transport: {:?}",
+        execution.as_ref().err()
+    );
+    let execution = execution?;
+    let receipt = execution.receipt?;
+    assert_eq!(receipt.state, ActionState::ObservedSuccess);
+    assert!(execution.result.is_some());
+    harness.assert_one_dispatch_no_secret();
+
+    let wire_request = wire_request?;
+    let (_, wire_body) = std::str::from_utf8(&wire_request)?
+        .split_once("\r\n\r\n")
+        .ok_or("HTTP request body missing")?;
+    assert_eq!(wire_body.as_bytes(), body.as_slice());
+    let facts = observed
+        .observations
+        .lock()
+        .map_err(|_| "observation lock")?;
+    let [(native, _)] = facts.as_slice() else {
+        return Err("expected one adopted native observation".into());
+    };
+    assert_eq!(native.action_id, action);
+    assert_eq!(native.dispatch_id, receipt.dispatch_id);
+    assert_eq!(native.request_digest, transport_digest);
+    assert_eq!(
+        native.response_digest,
+        Sha256Digest::from_bytes(response.as_bytes())
+    );
+    assert_eq!(Some(native.outcome_digest), receipt.output_digest);
+    Ok(())
 }
 
 // T-F012-016 / AC-F012-016 / REQ-MODEL-016

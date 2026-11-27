@@ -1068,6 +1068,60 @@ fn test_validate_event_schema() {
     }
 }
 
+fn managed_generation_preparation_refusal_event() -> EventEnvelope {
+    let mut event = sample_event_envelope();
+    event.event_type = "ProviderProbeGenerationPreparationRefused".to_string();
+    event.actor_ref = "user:generation-fixture".to_string();
+    event.correlation_id = event.aggregate_id;
+    event.causation = EventCausation {
+        kind: unleash_protocol::EventCausationKind::Action,
+        id: event.aggregate_id.to_string(),
+    };
+    event.command_id = None;
+    event.sensitivity = Sensitivity::Restricted;
+    event.payload = json_obj(json!({
+        "schema_version": 1,
+        "probe_id": "00000000-0000-4000-8000-000000000023",
+        "action_id": event.aggregate_id,
+        "evaluation_id": "00000000-0000-4000-8000-000000000024",
+        "intent_digest": Sha256Digest::from_bytes(b"fixture intent"),
+        "request_digest": Sha256Digest::from_bytes(b"fixture admitted request"),
+        "disposition_digest": Sha256Digest::from_bytes(b"fixture definitive preparation refusal"),
+        "reservation_id": "00000000-0000-4000-8000-000000000025",
+        "lease_id": "00000000-0000-4000-8000-000000000026",
+        "fence": 1
+    }));
+    event.payload_hash = unleash_protocol::canonical_sha256(&event.payload).unwrap();
+    event
+}
+
+#[test]
+fn validates_managed_generation_preparation_refusal_schema() {
+    let validator = build_validator("event.schema.json");
+    let event = managed_generation_preparation_refusal_event();
+    let value = serde_json::to_value(&event).unwrap();
+    assert!(validator.is_valid(&value));
+    let decoded: EventEnvelope =
+        from_json_str_strict(&serde_json::to_string(&event).unwrap()).unwrap();
+    assert_eq!(decoded, event);
+}
+
+#[test]
+fn rejects_dispatch_id_in_managed_generation_preparation_refusal_schema() {
+    let validator = build_validator("event.schema.json");
+    let mut event = managed_generation_preparation_refusal_event();
+    event.payload.insert(
+        "dispatch_id".to_string(),
+        json!("00000000-0000-4000-8000-000000000027"),
+    );
+    event.payload_hash = unleash_protocol::canonical_sha256(&event.payload).unwrap();
+    let value = serde_json::to_value(event).unwrap();
+    assert!(
+        !validator.is_valid(&value),
+        "un refus définitif de préparation doit exclure tout identifiant de dispatch"
+    );
+}
+
 #[test]
 fn test_validate_ipc_query_schemas() {
     let query_validator = build_validator("ipc-query.schema.json");

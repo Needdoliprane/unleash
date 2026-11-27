@@ -1,8 +1,9 @@
 //! Authenticated preparation of a bounded generation probe and its immutable inputs.
 //! The existing dispatch gate stays closed until the native producers are qualified.
 
-mod authorizing;
+pub(crate) mod authorizing;
 pub(crate) mod dispatch;
+pub(crate) mod disposition;
 pub(crate) mod placement;
 
 use std::collections::BTreeMap;
