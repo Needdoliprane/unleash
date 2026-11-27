@@ -778,3 +778,76 @@ fn migration_v021_to_v022_keeps_every_backup_request_and_widens_the_closed_block
         })
     ));
 }
+
+// T-F002-005 / REQ-PERSIST-005 / REQ-COMP-010
+#[test]
+fn migration_v021_to_current_records_backup_and_draft_migrations()
+-> Result<(), Box<dyn std::error::Error>> {
+    // Somme des octets SQL du brouillon dans le candidat 042d9ec.
+    const DRAFT_CHECKSUM: &str =
+        "sha256:803297c2f563e93a47839c041e62f3ef394342e1144aaa2c6d7f2b72a4340531";
+    let dir = local_test_dir("f002-v021-v023")?;
+    let ids = Arc::new(DeterministicIdGenerator::new(0xF002_0523));
+    let (store, fixture) = populated_v021(dir.path(), &ids)?;
+    let mut expected_checksums = migration_checksums(&store)?;
+    assert_eq!(expected_checksums.len(), 21);
+
+    let config = StoreConfig::new(dir.path());
+    let backup_dir = config.backups_dir.join("k1-v021");
+    let backup = store.prepare_backup(PrepareBackupRequest {
+        destination_dir: backup_dir.clone(),
+        retention_tier: BackupRetentionTier::Manual,
+        coverage: "db_and_objects".to_owned(),
+    })?;
+    let verified = UnleashStore::validate_backup(&backup_dir, &config)?;
+    assert_eq!(verified.manifest, backup);
+    assert_eq!(verified.manifest.schema_version, 21);
+    assert!(verified.integrity_check_ok);
+    assert_eq!(verified.foreign_key_violations, 0);
+    store.shutdown()?;
+
+    let upgraded = UnleashStore::open_with_migration_backup(config, Some(backup.backup_id))?;
+    let applied: Vec<(i64, String, String, Option<String>)> = upgraded.read_snapshot(|db, _| {
+        let mut statement = db.prepare(
+            "SELECT version, name, state, pre_migration_backup_id
+             FROM schema_migrations WHERE version > 21 ORDER BY version",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })?;
+        rows.collect::<Result<_, _>>()
+            .map_err(StoreError::from_rusqlite)
+    })?;
+    let backup_id = backup.backup_id.to_string();
+    assert_eq!(
+        applied,
+        vec![
+            (
+                22,
+                "v022_backup_block_reasons".to_owned(),
+                "applied".to_owned(),
+                Some(backup_id.clone()),
+            ),
+            (
+                23,
+                "v023_workflow_drafts".to_owned(),
+                "applied".to_owned(),
+                Some(backup_id),
+            ),
+        ],
+        "le registre doit retenir V022 puis V023 avec la sauvegarde V021",
+    );
+    assert_eq!(upgraded.daemon_state()?.schema_version, 23);
+    let backup_sql = include_bytes!("../src/migrations/v022_backup_block_reasons.sql");
+    expected_checksums.extend([
+        (22, Sha256Digest::from_bytes(backup_sql).to_string()),
+        (23, DRAFT_CHECKSUM.to_owned()),
+    ]);
+    assert_eq!(migration_checksums(&upgraded)?, expected_checksums);
+    assert_eq!(
+        upgraded.read_snapshot(|db, _| backup_request_rows(db, &fixture.order))?,
+        fixture.rows
+    );
+    upgraded.shutdown()?;
+    Ok(())
+}
