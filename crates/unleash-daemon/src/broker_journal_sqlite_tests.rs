@@ -582,7 +582,7 @@ async fn t_f010_009_persists_git_observation_unknown_after_reopen() {
             denied_effects: BTreeSet::new(),
             allowed_verbs: Some(BTreeSet::from([VERB.into()])),
             denied_verbs: BTreeSet::new(),
-            allowed_roots: Some(BTreeSet::from([repo.clone()])),
+            allowed_roots: Some(vec![repo.clone()]),
             allowed_network_hosts: Some(BTreeSet::new()),
             allowed_secret_refs: Some(BTreeSet::new()),
             model_policy: ModelPolicy::Forbidden,
