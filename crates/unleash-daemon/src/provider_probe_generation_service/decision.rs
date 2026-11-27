@@ -547,11 +547,9 @@ impl BrokerJournalPort for GenerationDecisionJournal {
                         // Only a successful receipt can attach the fact to the durable observation.
                         let native_for_commit = match (receipt.state, reason.as_deref(), native) {
                             (ActionState::ObservedSuccess, None, Some(fact)) => Some(fact.clone()),
-                            (
-                                ActionState::OutcomeUnknown,
-                                Some(OLLAMA_CHAT_OUTCOME_UNKNOWN),
-                                _,
-                            ) => None,
+                            (ActionState::OutcomeUnknown, Some(OLLAMA_CHAT_OUTCOME_UNKNOWN), _) => {
+                                None
+                            }
                             _ => return Err(BrokerJournalError),
                         };
                         store

@@ -838,7 +838,10 @@ impl ActionExecutorPort for GenerationObservationExecutor {
                 self.outcome,
                 FixtureGenerationOutcome::OutcomeUnknownAfterStaging
             ) {
-                assert!(staged.is_ok(), "the fixture must stage its fact: {staged:?}");
+                assert!(
+                    staged.is_ok(),
+                    "the fixture must stage its fact: {staged:?}"
+                );
                 return Err(unknown());
             }
             staged.map_err(|error| failed(error.to_string()))?;
