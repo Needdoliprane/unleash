@@ -24,7 +24,8 @@ use unleash_daemon::{
 };
 use unleash_domain::{AuthorityGeneration, CommandId, MissionId, ProjectId, RequestId, Revision};
 use unleash_protocol::{
-    ClientKind, CommandEnvelope, ErrorCode, LineageStatus, ProtocolVersion, ReasonCode, RetryClass,
+    ClientKind, CommandEnvelope, ErrorCode, LineageStatus, ProtocolVersion, ReasonCode, ReceiptState,
+    RetryClass,
 };
 use unleash_testkit::local_test_dir;
 
@@ -75,12 +76,13 @@ async fn t_f001_005_drop_after_commit_retry_conflict_revision_and_stale_generati
     let auth = client.hello().authority_generation;
     let project_id = ProjectId::from_u128(0x2301);
     let mission_id = MissionId::from_u128(0x3301);
+    let create_project = CommandId::from_u128(0xC1);
 
-    client
+    let project_receipt = client
         .send_command(&CommandEnvelope {
             protocol_version: ProtocolVersion,
             request_id: RequestId::from_u128(0x1),
-            command_id: CommandId::from_u128(0xC1),
+            command_id: create_project,
             authority_generation: auth,
             actor_ref: None,
             project_id: Some(project_id),
@@ -94,6 +96,13 @@ async fn t_f001_005_drop_after_commit_retry_conflict_revision_and_stale_generati
         })
         .await
         .unwrap();
+    assert_eq!(project_receipt.state, ReceiptState::Completed);
+    assert_eq!(project_receipt.new_revision, Revision::new(1));
+    let inspected_project = client
+        .get_command_receipt(RequestId::from_u128(0x3), create_project)
+        .await
+        .unwrap();
+    assert_eq!(inspected_project.receipt, project_receipt);
 
     client
         .send_command(&CommandEnvelope {

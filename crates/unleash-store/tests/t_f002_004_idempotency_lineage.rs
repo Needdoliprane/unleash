@@ -76,38 +76,41 @@ fn test_t_f002_004_v1_reject_canonical_digest_tombstone_and_stale_lineage_before
     let project_id = ProjectId::from_uuid(ids.new_uuid());
     let mission_id = MissionId::from_uuid(ids.new_uuid());
 
-    // Créer projet + backup à révision 0 de la mission
-    store
-        .commit_command(CommitCommandRequest {
-            actor_id: ActorId::new("user:louis").unwrap(),
-            envelope: CommandEnvelope {
-                protocol_version: ProtocolVersion,
-                request_id: RequestId::from_uuid(ids.new_uuid()),
-                command_id: ids.new_command_id(),
-                authority_generation: authority_1,
-                actor_ref: Some("user:louis".to_owned()),
-                project_id: Some(project_id),
-                aggregate_id: project_id.as_uuid(),
-                expected_revision: Revision::INITIAL,
-                command_type: "CreateProject".to_owned(),
-                payload: Map::new(),
-            },
-            target_aggregate: AggregateKind::Project,
-            operation_id: None,
-            receipt_state: ReceiptState::Completed,
-            result_ref: None,
-            retention_days_override: None,
-            fence_assertion: None,
-            mutation: CommandMutation::CreateProject {
-                project_id,
-                name: "p".to_owned(),
-                weight: 1,
-            },
-            events: vec![],
-            capacity_reservations: vec![],
-            budget_reservations: vec![],
-        })
-        .unwrap();
+    // Reçu projet produit avant que CreateProject ne soit classé terminé.
+    let project_request = CommitCommandRequest {
+        actor_id: ActorId::new("user:louis").unwrap(),
+        envelope: CommandEnvelope {
+            protocol_version: ProtocolVersion,
+            request_id: RequestId::from_uuid(ids.new_uuid()),
+            command_id: ids.new_command_id(),
+            authority_generation: authority_1,
+            actor_ref: Some("user:louis".to_owned()),
+            project_id: Some(project_id),
+            aggregate_id: project_id.as_uuid(),
+            expected_revision: Revision::INITIAL,
+            command_type: "CreateProject".to_owned(),
+            payload: Map::new(),
+        },
+        target_aggregate: AggregateKind::Project,
+        operation_id: None,
+        receipt_state: ReceiptState::Accepted,
+        result_ref: None,
+        retention_days_override: None,
+        fence_assertion: None,
+        mutation: CommandMutation::CreateProject {
+            project_id,
+            name: "p".to_owned(),
+            weight: 1,
+        },
+        events: vec![],
+        capacity_reservations: vec![],
+        budget_reservations: vec![],
+    };
+    let project_receipt = match store.commit_command(project_request.clone()).unwrap() {
+        CommitOutcome::Committed(receipt) => receipt,
+        CommitOutcome::IdempotentReplay(_) => panic!("premier commit du projet attendu"),
+    };
+    assert_eq!(project_receipt.state, ReceiptState::Accepted);
 
     // Backup avant création mission
     let backup_dir = dir.path().join("backups/b-pre-mission");
@@ -163,8 +166,17 @@ fn test_t_f002_004_v1_reject_canonical_digest_tombstone_and_stale_lineage_before
         CommitOutcome::IdempotentReplay(_) => panic!("premier commit attendu"),
     };
 
-    // Redémarrage ordinaire (même lignée) + clés réordonnées + autre request_id -> même receipt
+    // Redémarrage ordinaire. Le nouvel état proposé ne réécrit pas le reçu projet.
     let store = store.restart_same_lineage().unwrap();
+    let mut project_retry = project_request;
+    project_retry.envelope.request_id = RequestId::from_u128(3);
+    project_retry.receipt_state = ReceiptState::Completed;
+    match store.commit_command(project_retry).unwrap() {
+        CommitOutcome::IdempotentReplay(receipt) => assert_eq!(receipt, project_receipt),
+        CommitOutcome::Committed(_) => panic!("rejeu idempotent du projet attendu"),
+    }
+
+    // Clés réordonnées et autre request_id donnent le même reçu mission.
     let mut payload_reordered = Map::new();
     payload_reordered.insert("a".into(), Value::from(1));
     payload_reordered.insert("b".into(), Value::from(2));
