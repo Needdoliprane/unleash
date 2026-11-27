@@ -39,6 +39,8 @@ pub enum DecodeError {
     /// Un membre d'objet apparaît plusieurs fois.
     #[error("clé JSON dupliquée à la ligne {line}, colonne {column}")]
     DuplicateKey {
+        /// Pointeur JSON de la clé dupliquée depuis la racine.
+        pointer: String,
         /// Ligne de la seconde occurrence.
         line: usize,
         /// Colonne de la seconde occurrence.

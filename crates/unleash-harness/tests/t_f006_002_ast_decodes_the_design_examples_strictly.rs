@@ -397,6 +397,29 @@ fn rejects_duplicate_key_in_literal_input() {
 }
 
 #[test]
+fn reports_exact_pointer_for_duplicate_json_keys() {
+    let root = "{\r\n  \"nom\": \"été\",\r\n  \"nom\": \"deux\"\r\n}\r\n";
+    let nested = r#"{"rows/~":[{},{"a~/b":null,"a~/b":null}]}"#;
+
+    for (input, expected_pointer, expected_position) in [
+        (root, "/nom", (3, 7)),
+        (nested, "/rows~1~0/1/a~0~1b", (1, 33)),
+    ] {
+        let error = decode(input.as_bytes()).expect_err("clé dupliquée attendue");
+        let DecodeError::DuplicateKey {
+            pointer,
+            line,
+            column,
+        } = error
+        else {
+            panic!("diagnostic de clé dupliquée attendu, reçu {error:?}");
+        };
+        assert_eq!(pointer, expected_pointer);
+        assert_eq!((line, column), expected_position);
+    }
+}
+
+#[test]
 fn rejects_unknown_action_input_field() {
     let mut document = example_document(SUPERVISED);
     document["body"]["steps"][0]["inputs"]["data_revision"]["extra/~"] = json!(true);
