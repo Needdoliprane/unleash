@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
-// T-F005-001 / AC-F005-001 / REQ-WF-001 — lecture, côté client, du run à version engagée.
-//
-// Socket Unix de fixture, comme `tests/ipc_integration.rs` : deux runs d'un projet, l'un engagé
-// sur v1 alors que v2 est publiée. Le client liste par `page_size=1`, reprend avec le curseur
-// rendu jusqu'à la fin de liste, puis ouvre le run v1 par `GetRun`. Il restitue la version et le
-// digest engagés tels que le daemon les rend, et n'émet aucune requête de résolution de version.
+//! Témoin client de lecture des runs à version engagée (`T-F005-001`, `AC-F005-001`, `REQ-WF-001`).
+//!
+//! Le daemon de fixture sert deux runs du même projet sur un socket Unix. Le test vérifie
+//! la pagination par curseur puis la version et le digest du run v1 alors que v2 est publiée.
+//! Il vérifie aussi le refus typé hors projet et l'absence de résolution de version.
 
 #![allow(clippy::unwrap_used, clippy::panic, clippy::too_many_lines)]
 
@@ -23,8 +22,8 @@ use unleash_client::{
     UnleashClient,
 };
 use unleash_domain::{
-    AuthorityGeneration, DaemonEpoch, DaemonInstanceId, MissionId, ProjectId, RequestId,
-    Revision, RunId, RunState, Sequence, StreamId,
+    AuthorityGeneration, DaemonEpoch, DaemonInstanceId, MissionId, ProjectId, RequestId, Revision,
+    RunId, RunState, Sequence, StreamId,
 };
 use unleash_protocol::{
     ClientKind, CommandEnvelope, ErrorCode, EventCursor, HelloRequest, HelloResponse, IpcError,
@@ -156,8 +155,7 @@ async fn write_json<T: Serialize>(stream: &mut UnixStream, value: &T) -> std::io
 }
 
 fn decode<T: serde::de::DeserializeOwned>(frame: &str) -> std::io::Result<T> {
-    from_json_str_strict(frame)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    from_json_str_strict(frame).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
 async fn serve(
@@ -196,7 +194,9 @@ async fn serve(
         }
 
         let query: QueryEnvelope = decode(&frame)?;
-        let project = query.project_id.map_or_else(|| String::from("none"), |id| id.to_string());
+        let project = query
+            .project_id
+            .map_or_else(|| String::from("none"), |id| id.to_string());
         let argument = ["opaque_cursor", "run_id"]
             .into_iter()
             .find_map(|field| query.payload.get(field).and_then(Value::as_str))
@@ -310,7 +310,9 @@ async fn t_f005_001_client_lists_and_opens_the_pinned_run() {
         ),
     );
     let daemon = FixtureDaemon::start(replies);
-    let mut client = UnleashClient::connect(daemon.client_config()).await.unwrap();
+    let mut client = UnleashClient::connect(daemon.client_config())
+        .await
+        .unwrap();
     let project = ProjectId::from_u128(PROJECT);
     let stream = StreamId::from_u128(STREAM);
 
@@ -331,8 +333,7 @@ async fn t_f005_001_client_lists_and_opens_the_pinned_run() {
     assert_eq!(first.run_id, RunId::from_u128(RUN_ON_V1));
     assert_eq!(first.mission_id, MissionId::from_u128(MISSION));
     assert_eq!(
-        first.workflow_version_id,
-        V1,
+        first.workflow_version_id, V1,
         "version engagée, pas la dernière publiée"
     );
     assert_eq!(first.state, RunState::Prepared);
@@ -356,18 +357,28 @@ async fn t_f005_001_client_lists_and_opens_the_pinned_run() {
         )
         .await
         .unwrap();
-    assert!(first.run_id < RunId::from_u128(RUN_ON_V2), "ordre croissant des identités");
+    assert!(
+        first.run_id < RunId::from_u128(RUN_ON_V2),
+        "ordre croissant des identités"
+    );
     let [second] = last.items.as_slice() else {
         panic!("la seconde page porte exactement un run");
     };
     assert_eq!(second.run_id, RunId::from_u128(RUN_ON_V2));
     assert_eq!(second.workflow_version_id, V2_PUBLISHED_LATER);
-    assert_eq!(last.next_cursor, None, "aucune autre entrée autorisée ne suit");
+    assert_eq!(
+        last.next_cursor, None,
+        "aucune autre entrée autorisée ne suit"
+    );
     assert_eq!(last_watermark, EventCursor::new(stream, Sequence::new(43)));
 
     // Détail du run v1 : identité, version et digest engagés, tels que le daemon les rend.
     let detail = client
-        .get_run(RequestId::from_u128(3), project, RunId::from_u128(RUN_ON_V1))
+        .get_run(
+            RequestId::from_u128(3),
+            project,
+            RunId::from_u128(RUN_ON_V1),
+        )
         .await
         .unwrap();
     assert_eq!(detail.run_id(), Some(first.run_id));
@@ -375,8 +386,14 @@ async fn t_f005_001_client_lists_and_opens_the_pinned_run() {
     assert_eq!(detail.definition_hash(), Some(DIGEST_V1));
     assert_eq!(detail.state(), Some("prepared"));
     assert_eq!(detail.revision(), Some(1));
-    assert_eq!(detail.watermark, EventCursor::new(stream, Sequence::new(44)));
-    assert_eq!(detail.result, run_detail(RUN_ON_V1, V1, DIGEST_V1, "prepared", 1));
+    assert_eq!(
+        detail.watermark,
+        EventCursor::new(stream, Sequence::new(44))
+    );
+    assert_eq!(
+        detail.result,
+        run_detail(RUN_ON_V1, V1, DIGEST_V1, "prepared", 1)
+    );
 
     // Projet hors mandat : le refus du daemon est restitué avec son code, sans être converti.
     let denied = client
@@ -409,7 +426,11 @@ async fn t_f005_001_client_lists_and_opens_the_pinned_run() {
             matches!(error, ClientError::Protocol(_)),
             "page_size={page_size} : {error:?}"
         );
-        assert_eq!(daemon.queries().len(), before, "aucune requête émise pour {page_size}");
+        assert_eq!(
+            daemon.queries().len(),
+            before,
+            "aucune requête émise pour {page_size}"
+        );
     }
 
     // Requêtes reçues : exactement les lectures attendues, dans le projet de l'enveloppe, et
@@ -431,8 +452,13 @@ async fn t_f005_001_client_lists_and_opens_the_pinned_run() {
     assert_eq!(get.project_id, Some(project));
     assert_eq!(
         serde_json::from_value::<GetRunPayload>(Value::Object(get.payload.clone())).unwrap(),
-        GetRunPayload { run_id: RunId::from_u128(RUN_ON_V1) }
+        GetRunPayload {
+            run_id: RunId::from_u128(RUN_ON_V1)
+        }
     );
-    assert_eq!(outside.project_id, Some(ProjectId::from_u128(PROJECT_OUTSIDE_MANDATE)));
+    assert_eq!(
+        outside.project_id,
+        Some(ProjectId::from_u128(PROJECT_OUTSIDE_MANDATE))
+    );
     assert!(daemon.commands().is_empty(), "une lecture ne mute rien");
 }
