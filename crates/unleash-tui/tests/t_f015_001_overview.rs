@@ -70,7 +70,7 @@ fn mission(state: &str, revision: u64) -> serde_json::Value {
 }
 
 /// Réponse de lecture telle que `GetStateSnapshot` la rend (`crates/unleash-daemon/src/ipc.rs`).
-fn snapshot_with(missions: serde_json::Value) -> BackendUpdate {
+fn snapshot_with(missions: &serde_json::Value) -> BackendUpdate {
     BackendUpdate::QueryAnswered {
         operation: OperationName::GetStateSnapshot,
         result: json!({
@@ -114,7 +114,7 @@ fn connected_overview() -> TuiState {
             authority_generation: AuthorityGeneration::from_u128(LINEAGE),
         },
     );
-    apply_backend_update(&mut state, snapshot_with(json!([mission("active", 4)])));
+    apply_backend_update(&mut state, snapshot_with(&json!([mission("active", 4)])));
     state
 }
 
