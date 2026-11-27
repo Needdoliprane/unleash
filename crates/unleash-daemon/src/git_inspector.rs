@@ -851,7 +851,11 @@ impl Inspector {
         let changed = if unborn {
             // Sans objet `HEAD`, tout ce que l'index retient est un ajout non engagé.
             let unstaged = self
-                .changed("unstaged", &with_overrides(&overrides, &DIFF_FILES), worktree)
+                .changed(
+                    "unstaged",
+                    &with_overrides(&overrides, &DIFF_FILES),
+                    worktree,
+                )
                 .await?;
             match unstaged {
                 Some(true) => Some(true),
@@ -879,7 +883,11 @@ impl Inspector {
             Some(false) => {}
         }
         let untracked = self
-            .listed("untracked", &with_overrides(&overrides, &UNTRACKED), worktree)
+            .listed(
+                "untracked",
+                &with_overrides(&overrides, &UNTRACKED),
+                worktree,
+            )
             .await?;
         match untracked {
             Some(true) => return Ok(WorktreeDirty::Dirty),

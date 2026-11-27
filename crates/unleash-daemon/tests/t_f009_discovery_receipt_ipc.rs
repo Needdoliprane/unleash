@@ -84,7 +84,11 @@ async fn wait_for_project(client: &mut UnleashClient, project: ProjectId) {
             let reached = |response: &unleash_protocol::QueryResponse| {
                 response.result["revision"] == json!(Revision::new(1))
             };
-            if client.query(&read).await.is_ok_and(|response| reached(&response)) {
+            if client
+                .query(&read)
+                .await
+                .is_ok_and(|response| reached(&response))
+            {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -195,7 +199,10 @@ async fn t_f009_005_008_reloads_human_discovery_receipt_without_git() {
     );
     let discovery_command_receipt = client.send_command(&discover).await.unwrap();
     assert_eq!(discovery_command_receipt.state, ReceiptState::Completed);
-    assert_eq!(discovery_command_receipt.aggregate_id, discover.aggregate_id);
+    assert_eq!(
+        discovery_command_receipt.aggregate_id,
+        discover.aggregate_id
+    );
     let discovery_ref = discovery_command_receipt.result_ref.as_deref().unwrap();
     let query_id =
         Uuid::parse_str(discovery_ref.strip_prefix("discovery-query:").unwrap()).unwrap();
@@ -212,8 +219,14 @@ async fn t_f009_005_008_reloads_human_discovery_receipt_without_git() {
     assert_eq!(projection.result["command_id"], json!(discover.command_id));
     assert_eq!(projection.result["result_ref"], json!(discovery_ref));
     assert_eq!(projection.result["query_id"], json!(query_id));
-    assert_eq!(projection.result["intent_id"], json!(intent_receipt.aggregate_id));
-    assert_eq!(projection.result["intent_revision"], json!(intent_receipt.new_revision));
+    assert_eq!(
+        projection.result["intent_id"],
+        json!(intent_receipt.aggregate_id)
+    );
+    assert_eq!(
+        projection.result["intent_revision"],
+        json!(intent_receipt.new_revision)
+    );
     let coverage = &projection.result["coverage"];
     assert_eq!(coverage["status"], "complete");
     assert_eq!(coverage["scope"], scope);
@@ -265,10 +278,7 @@ async fn t_f009_005_008_reloads_human_discovery_receipt_without_git() {
         }),
     );
     let mut cross_project_payload = decision.payload.clone();
-    cross_project_payload.insert(
-        "intent_id".into(),
-        json!(other_intent_receipt.aggregate_id),
-    );
+    cross_project_payload.insert("intent_id".into(), json!(other_intent_receipt.aggregate_id));
     cross_project_payload.insert(
         "intent_revision".into(),
         json!(other_intent_receipt.new_revision),
@@ -281,7 +291,10 @@ async fn t_f009_005_008_reloads_human_discovery_receipt_without_git() {
         payload: cross_project_payload,
         ..decision.clone()
     };
-    let error = client.send_command(&cross_project_decision).await.unwrap_err();
+    let error = client
+        .send_command(&cross_project_decision)
+        .await
+        .unwrap_err();
     assert!(
         matches!(error, ClientError::Remote(ref error) if error.code == ErrorCode::NotFoundOrHidden)
     );
@@ -313,11 +326,13 @@ async fn t_f009_005_008_reloads_human_discovery_receipt_without_git() {
     assert_eq!(historical["coverage_ref"], json!(coverage_ref));
     assert_eq!(historical["decision"], "create");
     assert_eq!(historical["strategy"], "new");
-    assert!(historical["source_refs"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .all(|source| source["source_kind"] != "git_snapshot"));
+    assert!(
+        historical["source_refs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|source| source["source_kind"] != "git_snapshot")
+    );
     assert_eq!(historical["origin"]["origin_kind"], "control_plane");
     assert!(
         historical["origin"]["principal_id"]
@@ -329,7 +344,10 @@ async fn t_f009_005_008_reloads_human_discovery_receipt_without_git() {
         historical["origin"]["control_principal_id"]
     );
     assert_eq!(historical["origin"]["cause"]["kind"], "command_receipt");
-    assert_eq!(historical["origin"]["cause"]["id"], json!(decision_receipt.receipt_id));
+    assert_eq!(
+        historical["origin"]["cause"]["id"],
+        json!(decision_receipt.receipt_id)
+    );
     assert!(historical["origin"].get("invocation_id").is_none());
 
     drop(client);
@@ -343,7 +361,10 @@ async fn t_f009_005_008_reloads_human_discovery_receipt_without_git() {
     assert!(persisted_projection.watermark.is_some());
     assert_eq!(persisted_projection.result, projection.result);
     decision.request_id = RequestId::from_u128(0xf009_0052);
-    assert_eq!(client.send_command(&decision).await.unwrap(), decision_receipt);
+    assert_eq!(
+        client.send_command(&decision).await.unwrap(),
+        decision_receipt
+    );
     read.request_id = RequestId::from_u128(0xf009_0061);
     let after = client.query(&read).await.unwrap();
     assert_eq!(after.result["receipt"], *historical);
