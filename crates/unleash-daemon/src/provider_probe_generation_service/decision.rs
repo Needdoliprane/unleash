@@ -234,7 +234,10 @@ impl GenerationTransportHandoff {
                     && !self.clock_uncertain.load(Ordering::Acquire)
                     && self.clock.now_ms() < permit.expires_at() =>
             {
-                continuation.dispatch = Some(GenerationDispatch::Claimed { permit, native: None });
+                continuation.dispatch = Some(GenerationDispatch::Claimed {
+                    permit,
+                    native: None,
+                });
                 Ok(())
             }
             other => {
@@ -331,7 +334,10 @@ impl BrokerJournalPort for GenerationDecisionJournal {
             let admission = Arc::clone(&self.admission);
             let handoff = Arc::clone(&self.transport);
             tokio::task::spawn_blocking(move || {
-                let mut continuation = handoff.continuation.lock().map_err(|_| BrokerJournalError)?;
+                let mut continuation = handoff
+                    .continuation
+                    .lock()
+                    .map_err(|_| BrokerJournalError)?;
                 let request = |phase, expected_revision| BrokerPhaseRequest {
                     authority_generation,
                     expected_revision,
@@ -361,8 +367,7 @@ impl BrokerJournalPort for GenerationDecisionJournal {
                                 transport.request_digest,
                             )
                             .map(|permit| {
-                                continuation.dispatch =
-                                    Some(GenerationDispatch::Committed(permit));
+                                continuation.dispatch = Some(GenerationDispatch::Committed(permit));
                             })
                     }
                     phase @ BrokerPhase::Observation { .. } => {

@@ -2,7 +2,9 @@
 
 use super::{
     authorizing,
-    decision::{GenerationAuthorization, GenerationTransportHandoff, authorize_admitted_generation},
+    decision::{
+        GenerationAuthorization, GenerationTransportHandoff, authorize_admitted_generation,
+    },
 };
 use crate::auth::{AuthenticatedSession, Capability};
 use serde_json::{Value, json};
@@ -248,7 +250,9 @@ fn assert_generation_observation_event(
     let mut observations = events.iter().filter(|event| {
         event.aggregate_id == expected.action_id.as_uuid() && event.event_type == "ActionObserved"
     });
-    let event = observations.next().ok_or("generation observation missing")?;
+    let event = observations
+        .next()
+        .ok_or("generation observation missing")?;
     assert!(observations.next().is_none());
     assert_eq!(event.stream_id, observed.stream_id);
     assert_eq!(event.sequence, observed.sequence);
