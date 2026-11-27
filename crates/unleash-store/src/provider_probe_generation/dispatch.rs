@@ -345,7 +345,9 @@ impl UnleashStore {
                     native: observation.as_ref(),
                 },
             )?;
-            if !commit.replayed && let Some(native) = observation.as_ref() {
+            if !commit.replayed
+                && let Some(native) = observation.as_ref()
+            {
                 // Check the new receipt before disposition in the same transaction.
                 if clock_reliable && native.observed_at_ms > receipt.observed_at_ms {
                     return Err(unavailable("fait natif de génération divergent"));
