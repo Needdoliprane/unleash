@@ -481,6 +481,15 @@ fn assert_placement_skips_generation(
 
 #[test]
 fn t_f012_015_staged_generation_retains_unknown_receipt_and_reservation() -> TestResult {
+    assert_generation_unknown_is_durable(FixtureGenerationOutcome::OutcomeUnknown)
+}
+
+#[test]
+fn t_f012_015_staged_fact_retains_unknown_receipt() -> TestResult {
+    assert_generation_unknown_is_durable(FixtureGenerationOutcome::OutcomeUnknownAfterStaging)
+}
+
+fn assert_generation_unknown_is_durable(outcome: FixtureGenerationOutcome) -> TestResult {
     let fixture = StagedGenerationFixture::new()?;
     let store = &fixture.store;
     let probe = ProviderProbeId::from_uuid(fixture.command.aggregate_id);
@@ -505,10 +514,7 @@ fn t_f012_015_staged_generation_retains_unknown_receipt_and_reservation() -> Tes
             &fixture.command,
             &fixture.caller,
             fixture.evidence,
-            fixture_generation_transport(
-                Arc::clone(store),
-                FixtureGenerationOutcome::OutcomeUnknown,
-            ),
+            fixture_generation_transport(Arc::clone(store), outcome),
         ))?
         .ok_or("staged generation did not reach its executor")?;
     let observed = store
@@ -755,6 +761,7 @@ impl ActionExecutorPort for GenerationDispatchExecutor {
 enum FixtureGenerationOutcome {
     Observed,
     OutcomeUnknown,
+    OutcomeUnknownAfterStaging,
 }
 
 struct GenerationObservationExecutor {
@@ -812,11 +819,12 @@ impl ActionExecutorPort for GenerationObservationExecutor {
                     .claim_dispatch(intent.action_id, dispatch_id, digest)
                     .is_err()
             );
+            let unknown = || ActionExecutionFailure::OutcomeUnknown {
+                dispatch_id,
+                reason: OLLAMA_CHAT_OUTCOME_UNKNOWN.into(),
+            };
             if matches!(self.outcome, FixtureGenerationOutcome::OutcomeUnknown) {
-                return Err(ActionExecutionFailure::OutcomeUnknown {
-                    dispatch_id,
-                    reason: OLLAMA_CHAT_OUTCOME_UNKNOWN.into(),
-                });
+                return Err(unknown());
             }
             let (native, outcome) = fixture_generation_observation(
                 intent.action_id,
@@ -825,10 +833,15 @@ impl ActionExecutorPort for GenerationObservationExecutor {
                 self.store.config().clock.now_ms(),
             )
             .map_err(|error| failed(error.to_string()))?;
-            self.handoff
-                .persist(&native, &outcome)
-                .await
-                .map_err(|error| failed(error.to_string()))?;
+            let staged = self.handoff.persist(&native, &outcome).await;
+            if matches!(
+                self.outcome,
+                FixtureGenerationOutcome::OutcomeUnknownAfterStaging
+            ) {
+                assert!(staged.is_ok(), "the fixture must stage its fact: {staged:?}");
+                return Err(unknown());
+            }
+            staged.map_err(|error| failed(error.to_string()))?;
             assert!(self.handoff.persist(&native, &outcome).await.is_err());
             let result = ActionExecutionResult {
                 dispatch_id,
