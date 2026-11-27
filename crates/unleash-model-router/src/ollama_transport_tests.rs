@@ -21,8 +21,8 @@ use crate::connect_transport::OwnedLoopbackPeer;
 use crate::inventory_transport_tests::{Harness, authority_for, inventory_profile};
 use crate::ollama::OllamaOutcome;
 use crate::ollama_transport::{
-    FrozenOllamaChatRequest, OLLAMA_CHAT_VERB, OllamaChatError, OllamaChatExecution, OllamaChatLimits,
-    OllamaChatObservation, OllamaChatObservationPort, execute_fixture,
+    FrozenOllamaChatRequest, OLLAMA_CHAT_VERB, OllamaChatError, OllamaChatExecution,
+    OllamaChatLimits, OllamaChatObservation, OllamaChatObservationPort, execute_fixture,
 };
 use crate::transport::BrokerDispatch;
 
@@ -169,8 +169,8 @@ impl OllamaChatObservationPort for Observed {
         outcome: &'a OllamaOutcome,
     ) -> BoxFuture<'a, Result<(), OllamaChatError>> {
         Box::pin(async move {
-            let normalized = serde_json::to_value(outcome)
-                .map_err(|_| OllamaChatError::DigestUnavailable)?;
+            let normalized =
+                serde_json::to_value(outcome).map_err(|_| OllamaChatError::DigestUnavailable)?;
             self.observations
                 .lock()
                 .map_err(|_| OllamaChatError::Unavailable)?
@@ -284,8 +284,8 @@ async fn exchange_with_connection_delay(
 
 // T-F012-016 / AC-F012-016 / REQ-MODEL-016
 #[tokio::test]
-async fn t_f012_016_ollama_chat_generation_outlasting_the_connect_deadline_completes(
-) -> TestResult {
+async fn t_f012_016_ollama_chat_generation_outlasting_the_connect_deadline_completes() -> TestResult
+{
     // Le writer publie la fraîcheur d'un placement géré pour le seul délai de
     // connexion. La génération dépasse ce délai et reste dans le sien.
     let run = exchange(
@@ -296,10 +296,7 @@ async fn t_f012_016_ollama_chat_generation_outlasting_the_connect_deadline_compl
     )
     .await?;
     assert_eq!(run.state, ActionState::ObservedSuccess);
-    let result = run
-        .execution
-        .result
-        .ok_or("observed result unavailable")?;
+    let result = run.execution.result.ok_or("observed result unavailable")?;
     assert!(matches!(
         result.outcome,
         OllamaOutcome::Completed { text, .. } if text == "Answer!"
@@ -359,8 +356,7 @@ async fn t_f012_016_ollama_chat_generation_past_its_deadline_stays_unknown() -> 
 
 // T-F012-016 / AC-F012-016 / REQ-MODEL-007
 #[tokio::test]
-async fn t_f012_016_ollama_chat_authority_expiring_during_generation_stays_unknown(
-) -> TestResult {
+async fn t_f012_016_ollama_chat_authority_expiring_during_generation_stays_unknown() -> TestResult {
     // Le placement et le délai de génération couvrent l'échange ; l'autorisation
     // du dispatch, elle, expire pendant la génération.
     let run = exchange(

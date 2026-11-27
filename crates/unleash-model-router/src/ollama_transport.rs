@@ -16,6 +16,8 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
+#[cfg(test)]
+use tokio::io::DuplexStream;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::time::Instant;
@@ -24,8 +26,6 @@ use unleash_action_broker::{
     ActionIntent, ActionReceipt, AuthorizationDecision, BoxFuture, EffectsClass, ExecutorKind,
     NormalizedResourceRef, ResolvedSecret, SleepPort, SystemClockAndTimer,
 };
-#[cfg(test)]
-use tokio::io::DuplexStream;
 use unleash_domain::{
     ActionId, ActionState, ClockPort, DataLocality, DispatchId, Sha256Digest, TimestampMs,
 };
