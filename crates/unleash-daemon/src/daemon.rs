@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
-use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore, mpsc, watch};
+use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use unleash_browser::LocalInventorySearchPaths;
 use unleash_domain::{
     AuthorityGeneration, DaemonEpoch, DaemonInstanceId, DaemonMode, InvocationId, Revision,
@@ -139,6 +139,7 @@ impl DaemonRuntimeState {
     pub(crate) fn start_invocation_eligibility_observation(
         &self,
         invocation: InvocationId,
+        mutation_permit: Arc<OwnedSemaphorePermit>,
     ) -> Option<tokio::task::JoinHandle<Result<Option<uuid::Uuid>, StoreError>>> {
         if self.current_mode() != DaemonMode::Ready {
             return None;
@@ -148,6 +149,7 @@ impl DaemonRuntimeState {
         let drain_started = self.subscribe_drain_started();
         Some(tokio::task::spawn_blocking(move || {
             let _activity = activity;
+            let _mutation_permit = mutation_permit;
             // Release the Store before the activity guard wakes the shutdown coordinator.
             let store = observation_store;
             if *drain_started.borrow() {
@@ -420,11 +422,16 @@ impl DaemonHandle {
         &self,
         invocation: InvocationId,
     ) -> Result<Option<uuid::Uuid>, StoreError> {
-        let Some(observation) = self
-            .runtime
-            .upgrade()
-            .and_then(|runtime| runtime.start_invocation_eligibility_observation(invocation))
-        else {
+        let Some(runtime) = self.runtime.upgrade() else {
+            return Ok(None);
+        };
+        let permit = Arc::clone(&runtime.in_flight_mutations)
+            .try_acquire_owned()
+            .map_err(|error| StoreError::StorageUnavailable(error.to_string()))?;
+        let observation =
+            runtime.start_invocation_eligibility_observation(invocation, Arc::new(permit));
+        drop(runtime);
+        let Some(observation) = observation else {
             return Ok(None);
         };
         observation
