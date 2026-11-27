@@ -9,7 +9,7 @@ use crate::config::{CutpointObserver, StoreCutpoint};
 use crate::error::StoreError;
 
 /// Version courante maximale du schéma gérée par cette version de `unleash-store`.
-pub const CURRENT_SCHEMA_VERSION: i64 = crate::discovery::SCHEMA_VERSION;
+pub const CURRENT_SCHEMA_VERSION: i64 = crate::discovery::query::SCHEMA_VERSION;
 
 /// État persisté d'une migration dans `schema_migrations`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -198,6 +198,11 @@ const MIGRATIONS: &[MigrationDef] = &[
         version: crate::discovery::SCHEMA_VERSION,
         name: "v026_work_intents",
         sql: include_str!("migrations/v026_work_intents.sql"),
+    },
+    MigrationDef {
+        version: crate::discovery::query::SCHEMA_VERSION,
+        name: "v027_discovery_queries",
+        sql: include_str!("migrations/v027_discovery_queries.sql"),
     },
 ];
 

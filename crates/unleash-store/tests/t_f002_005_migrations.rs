@@ -821,57 +821,52 @@ fn migration_v021_to_current_records_backup_and_draft_migrations()
             .map_err(StoreError::from_rusqlite)
     })?;
     let backup_id = backup.backup_id.to_string();
+    let expected_applied: Vec<_> = [
+        (22, "v022_backup_block_reasons"),
+        (23, "v023_workflow_drafts"),
+        (24, "v024_workflow_validation"),
+        (25, "v025_workflow_version_drafts"),
+        (26, "v026_work_intents"),
+        (27, "v027_discovery_queries"),
+    ]
+    .into_iter()
+    .map(|(version, name)| {
+        (
+            version,
+            name.to_owned(),
+            "applied".to_owned(),
+            Some(backup_id.clone()),
+        )
+    })
+    .collect();
     assert_eq!(
-        applied,
-        vec![
-            (
-                22,
-                "v022_backup_block_reasons".to_owned(),
-                "applied".to_owned(),
-                Some(backup_id.clone()),
-            ),
-            (
-                23,
-                "v023_workflow_drafts".to_owned(),
-                "applied".to_owned(),
-                Some(backup_id.clone()),
-            ),
-            (
-                24,
-                "v024_workflow_validation".to_owned(),
-                "applied".to_owned(),
-                Some(backup_id.clone()),
-            ),
-            (
-                25,
-                "v025_workflow_version_drafts".to_owned(),
-                "applied".to_owned(),
-                Some(backup_id.clone()),
-            ),
-            (
-                26,
-                "v026_work_intents".to_owned(),
-                "applied".to_owned(),
-                Some(backup_id),
-            ),
-        ],
-        "le registre doit retenir V022 à V026 avec la sauvegarde V021",
+        applied, expected_applied,
+        "le registre doit retenir V022 à V027 avec la sauvegarde V021",
     );
-    assert_eq!(upgraded.daemon_state()?.schema_version, 26);
+    assert_eq!(upgraded.daemon_state()?.schema_version, 27);
     let backup_sql = include_bytes!("../src/migrations/v022_backup_block_reasons.sql");
     let validation_sql = include_bytes!("../src/migrations/v024_workflow_validation.sql");
     let version_drafts_sql = include_bytes!("../src/migrations/v025_workflow_version_drafts.sql");
     let work_intents_sql = include_bytes!("../src/migrations/v026_work_intents.sql");
+    let discovery_queries_sql = include_bytes!("../src/migrations/v027_discovery_queries.sql");
     expected_checksums.extend([
         (22, Sha256Digest::from_bytes(backup_sql).to_string()),
         (23, DRAFT_CHECKSUM.to_owned()),
         (24, Sha256Digest::from_bytes(validation_sql).to_string()),
         (25, Sha256Digest::from_bytes(version_drafts_sql).to_string()),
         (26, Sha256Digest::from_bytes(work_intents_sql).to_string()),
+        (
+            27,
+            Sha256Digest::from_bytes(discovery_queries_sql).to_string(),
+        ),
     ]);
     assert_eq!(migration_checksums(&upgraded)?, expected_checksums);
     assert_eq!(
         upgraded.read_snapshot(|db, _| scalar(db, "SELECT COUNT(*) FROM work_intents"))?,
+        0
+    );
+    assert_eq!(
+        upgraded.read_snapshot(|db, _| scalar(db, "SELECT COUNT(*) FROM discovery_queries"))?,
         0
     );
     assert_eq!(

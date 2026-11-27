@@ -1726,6 +1726,7 @@ async fn prepare_command_request(
         "CreateProject" => prepare_create_project(session, cmd),
         "CreateWorkflowDraft" => prepare_create_workflow_draft(session, cmd),
         "DeclareWorkIntent" => prepare_declare_work_intent(session, cmd),
+        "DiscoverResources" => prepare_discover_resources(session, cmd),
         "ReviseProject" => prepare_revise_project(session, cmd),
         "PurgeHistory" => prepare_purge_history(session, cmd),
         "RequestBackup" => prepare_request_backup(session, cmd),
@@ -2560,6 +2561,49 @@ fn prepare_declare_work_intent(
             retention_days_override: None,
             fence_assertion: None,
             mutation: CommandMutation::DeclareWorkIntent(Box::new(payload)),
+            events: Vec::new(),
+            capacity_reservations: Vec::new(),
+            budget_reservations: Vec::new(),
+        },
+        stop_reason: None,
+        stop_drain_timeout: None,
+    })
+}
+
+fn prepare_discover_resources(
+    session: &AuthenticatedSession,
+    cmd: CommandEnvelope,
+) -> Result<PreparedCommand, IpcError> {
+    let command_id = cmd.command_id;
+    let invalid = || {
+        IpcError::new(
+            ErrorCode::InvalidArgument,
+            None,
+            "DiscoverResources requiert un agrégat distinct et la portée du projet de la commande",
+            RetryClass::Never,
+        )
+        .with_command_id(command_id)
+    };
+    let payload: unleash_protocol::DiscoverResourcesPayload =
+        serde_json::from_value(Value::Object(cmd.payload.clone())).map_err(|_| invalid())?;
+    if cmd.project_id != Some(payload.scope.project_id)
+        || cmd.aggregate_id.is_nil()
+        || cmd.aggregate_id == payload.intent_id
+    {
+        return Err(invalid());
+    }
+    let result_ref = unleash_protocol::discovery_query_result_ref(cmd.aggregate_id);
+    Ok(PreparedCommand {
+        req: CommitCommandRequest {
+            actor_id: session.actor_id.clone(),
+            envelope: cmd,
+            target_aggregate: AggregateKind::DiscoveryQuery,
+            operation_id: None,
+            receipt_state: ReceiptState::Completed,
+            result_ref: Some(result_ref),
+            retention_days_override: None,
+            fence_assertion: None,
+            mutation: CommandMutation::DiscoverResources(Box::new(payload)),
             events: Vec::new(),
             capacity_reservations: Vec::new(),
             budget_reservations: Vec::new(),
