@@ -20,11 +20,15 @@ use unleash_action_broker::{
 };
 use unleash_domain::{
     ActionId, ActionState, ActorId, CommandId, DataLocality, DispatchId, MicrosAmount,
-    ProviderProbeId, ReceiptId, RequestId, Revision, Sha256Digest, TimestampMs,
+    ProviderProbeId, ReceiptId, RequestId, ReservationId, Revision, Sha256Digest, TimestampMs,
 };
 use unleash_model_router::{
     ollama::{OllamaOutcome, OllamaStream},
-    ollama_transport::{OllamaChatObservation, OllamaChatObservationPort},
+    ollama_transport::{
+        OllamaChatError, OllamaChatExecution, OllamaChatObservation, OllamaChatObservationPort,
+        OllamaChatResult,
+    },
+    transport::BrokerDispatch,
 };
 use unleash_protocol::{
     ClientKind, CommandEnvelope, EventCursor, ProtocolVersion, ProviderTestLimits,
@@ -34,7 +38,7 @@ use unleash_store::{
     AdmissionUnit, AggregateKind, BrokerActionSnapshot, BrokerAuthorizationCause,
     BrokerAuthorizationDecision, BrokerAuthorizationOutcome, BrokerEvaluation, BrokerExecutor,
     BrokerPhase, BrokerPhaseRequest, CallerAuthority, CallerRole, CommandMutation,
-    CommitCommandRequest, ExecutionPoolSettings, ManagedGenerationAdmission,
+    CommitCommandRequest, ExecutionPoolSettings, LocalValidationStatus, ManagedGenerationAdmission,
     ManagedGenerationObservation, ManagedProviderListener, PLACEMENT_OBSERVER_PRINCIPAL,
     PolicyIsolationMode, PolicyScopeKind, ProviderProbeMandateChange, ProviderProbeMandateIssue,
     ProviderServiceLaunchAttestation, ProviderServiceLaunchFingerprint,
@@ -181,6 +185,7 @@ fn t_f012_015_managed_generation_persists_the_exact_native_observation() -> Test
     let executor = GenerationObservationExecutor {
         store: Arc::clone(store),
         authorized,
+        reservation_id: fixture.admission.commit.reservation_id,
         transport_digest: transport.request_digest,
         handoff,
         observation: Mutex::new(None),
@@ -202,7 +207,8 @@ fn t_f012_015_managed_generation_persists_the_exact_native_observation() -> Test
         .lock()
         .map_err(|_| "fixture observation lock")?
         .take()
-        .ok_or_else(|| format!("memory executor did not observe a result: {execution:?}"))?;
+        .ok_or_else(|| format!("memory executor did not observe a result: {execution:?}"))?
+        .observation;
     let after = store
         .inspect_broker_action(action)?
         .ok_or("durable generation action missing after execution")?;
@@ -234,6 +240,109 @@ fn t_f012_015_managed_generation_persists_the_exact_native_observation() -> Test
             observed_at_ms: native.observed_at_ms,
         },
     )
+}
+
+#[test]
+fn t_f012_015_staged_generation_is_admitted_and_read_back() -> TestResult {
+    let fixture = StagedGenerationFixture::new()?;
+    let store = &fixture.store;
+    let probe = ProviderProbeId::from_uuid(fixture.command.aggregate_id);
+    let prepared = store
+        .inspect_provider_probe(probe)?
+        .ok_or("staged probe context missing")?;
+    let action = prepared.context.action_id;
+    let accepted = store
+        .lookup_provider_validation_command(&fixture.command, &fixture.caller)?
+        .ok_or("generation preparation receipt missing")?;
+    assert_eq!(accepted.receipt_id, prepared.context.command_receipt_id);
+    let original = store
+        .inspect_broker_action(action)?
+        .ok_or("staged probe intention missing")?;
+    assert_eq!(original.state, ActionState::Authorizing);
+    let pool = store.global_execution_pool_id()?;
+    assert!(store.execution_admission_snapshot(pool)?.active.is_empty());
+
+    fixture.clock.advance_ms(1);
+    let observed_at = store.config().clock.now_ms();
+    assert!(observed_at.as_i64() > accepted.accepted_at.timestamp_millis());
+    // The production continuation owns scheduling and authorization. The adapter replaces
+    // only the Ollama exchange and receives its exact admission, broker and transport handoff.
+    let execution: Option<OllamaChatExecution> =
+        fixture.runtime.block_on(super::continue_staged_generation(
+            store,
+            &fixture.command,
+            &fixture.caller,
+            fixture.evidence,
+            fixture_generation_transport(Arc::clone(store)),
+        ))?;
+    let execution = execution.ok_or("staged generation did not reach its executor")?;
+    let receipt = execution.receipt?;
+    let native = execution
+        .result
+        .ok_or("staged generation did not produce a native observation")?
+        .observation;
+    let observed = store
+        .inspect_broker_action(action)?
+        .ok_or("staged generation action missing after execution")?;
+    assert_eq!(observed.state, ActionState::ObservedSuccess);
+    assert_eq!(receipt.state, ActionState::ObservedSuccess);
+    assert_eq!(receipt.action_id, action);
+    assert_eq!(receipt.evaluation_id, original.evaluation_id);
+    assert_eq!(observed.evaluation_id, original.evaluation_id);
+    assert_eq!(observed.dispatch_id, Some(receipt.dispatch_id));
+    assert_eq!(receipt.dispatch_id, native.dispatch_id);
+    assert_eq!(receipt.output_digest, Some(native.outcome_digest));
+    assert_eq!(native.observed_at_ms, observed_at);
+    assert_generation_observation_event(
+        store,
+        &original.last_event_cursor,
+        &observed.last_event_cursor,
+        &ManagedGenerationObservation {
+            schema_version: 1,
+            action_id: action,
+            dispatch_id: native.dispatch_id,
+            request_digest: native.request_digest,
+            response_digest: native.response_digest,
+            outcome_digest: native.outcome_digest,
+            observed_at_ms: observed_at,
+        },
+    )?;
+    let snapshot = store.get_provider_profile_snapshot(PROFILE_ID, 1, fixture.command.project_id)?;
+    assert_eq!(snapshot.cursor.stream_id, observed.last_event_cursor.stream_id);
+    assert!(snapshot.cursor.sequence >= observed.last_event_cursor.sequence);
+    let profile = snapshot.value.ok_or("configured profile missing")?;
+    let mut generations = profile
+        .observations
+        .iter()
+        .filter(|summary| summary.phase == ProviderTestPhase::GenerationProbe);
+    let generation = generations
+        .next()
+        .ok_or("durable generation result missing")?;
+    assert!(generations.next().is_none());
+    assert_eq!(generation.status, LocalValidationStatus::GenerationObserved);
+    assert_eq!(generation.probe_id, probe);
+    assert_eq!(
+        Some(generation.result_ref.as_str()),
+        accepted.result_ref.as_deref()
+    );
+    assert_eq!(generation.observed_at_ms, observed_at);
+    assert_probe_reservation_released(store, probe)?;
+    assert!(store.execution_admission_snapshot(pool)?.active.is_empty());
+    Ok(())
+}
+
+fn assert_probe_reservation_released(store: &UnleashStore, probe: ProviderProbeId) -> TestResult {
+    let (count, state): (i64, String) = store.read_snapshot(|conn, _| {
+        Ok(conn.query_row(
+            "SELECT count(*), min(state) FROM capacity_reservations
+             WHERE owner_type='provider_probe' AND owner_id=?1",
+            [probe.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?)
+    })?;
+    assert_eq!(count, 1);
+    assert_eq!(state, "released");
+    Ok(())
 }
 
 fn assert_generation_observation_event(
@@ -317,9 +426,10 @@ impl ActionExecutorPort for GenerationDispatchExecutor {
 struct GenerationObservationExecutor {
     store: Arc<UnleashStore>,
     authorized: BrokerActionSnapshot,
+    reservation_id: ReservationId,
     transport_digest: Sha256Digest,
     handoff: Arc<GenerationTransportHandoff>,
-    observation: Mutex<Option<OllamaChatObservation>>,
+    observation: Mutex<Option<OllamaChatResult>>,
 }
 
 impl ActionExecutorPort for GenerationObservationExecutor {
@@ -337,8 +447,17 @@ impl ActionExecutorPort for GenerationObservationExecutor {
             let store = Arc::clone(&self.store);
             let before = self.authorized.clone();
             let digest = self.transport_digest;
+            let reservation_id = self.reservation_id;
             let checked = tokio::task::spawn_blocking(move || {
-                assert_dispatch_marker(&store, &before, dispatch_id, digest)
+                assert_dispatch_marker(&store, &before, dispatch_id, digest)?;
+                let snapshot = store.execution_admission_snapshot(store.global_execution_pool_id()?)?;
+                assert!(
+                    snapshot
+                        .active
+                        .iter()
+                        .any(|row| row.reservation_id == reservation_id)
+                );
+                Ok::<(), StoreError>(())
             })
             .await;
             assert!(
@@ -379,8 +498,73 @@ impl ActionExecutorPort for GenerationObservationExecutor {
                 .observation
                 .lock()
                 .map_err(|_| failed("fixture observation lock".into()))?;
-            assert!(slot.replace(native).is_none());
+            assert!(
+                slot.replace(OllamaChatResult {
+                    observation: native,
+                    outcome,
+                })
+                .is_none()
+            );
             Ok(result)
+        })
+    }
+}
+
+fn fixture_generation_transport(
+    store: Arc<UnleashStore>,
+) -> impl for<'a> FnOnce(
+    &'a ManagedGenerationAdmission,
+    BrokerDispatch<'a>,
+    Arc<GenerationTransportHandoff>,
+) -> BoxFuture<'a, Result<OllamaChatExecution, OllamaChatError>>
++ Send {
+    move |admission, dispatch, handoff| {
+        Box::pin(async move {
+            let transport = admission
+                .inputs
+                .managed_transport
+                .ok_or(OllamaChatError::InvalidRequest)?;
+            let body_digest = Sha256Digest::from_bytes(&admission.inputs.body);
+            assert_eq!(body_digest, admission.inputs.probe.payload_digest());
+            let reader = Arc::clone(&store);
+            let action = dispatch.action;
+            let authorized = tokio::task::spawn_blocking(move || reader.inspect_broker_action(action))
+                .await
+                .map_err(|_| OllamaChatError::Unavailable)?
+                .map_err(|_| OllamaChatError::Unavailable)?
+                .ok_or(OllamaChatError::Unavailable)?;
+            let executor = GenerationObservationExecutor {
+                store,
+                authorized,
+                reservation_id: admission.commit.reservation_id,
+                transport_digest: transport.request_digest,
+                handoff,
+                observation: Mutex::new(None),
+            };
+            let receipt = dispatch
+                .broker
+                .execute_authorized(
+                    action,
+                    dispatch.decision,
+                    dispatch.fence,
+                    dispatch.authority,
+                    &executor,
+                    dispatch.secrets,
+                )
+                .await;
+            let result = executor
+                .observation
+                .into_inner()
+                .map_err(|_| OllamaChatError::Unavailable)?
+                .filter(|native| {
+                    receipt.as_ref().is_ok_and(|receipt| {
+                        receipt.state == ActionState::ObservedSuccess
+                            && receipt.action_id == native.observation.action_id
+                            && receipt.dispatch_id == native.observation.dispatch_id
+                            && receipt.output_digest == Some(native.observation.outcome_digest)
+                    })
+                });
+            Ok(OllamaChatExecution { receipt, result })
         })
     }
 }
@@ -478,23 +662,15 @@ struct GenerationFixture {
 
 impl GenerationFixture {
     fn admitted() -> TestResult<Self> {
-        // The writer's synchronous calls, including Drop, must run outside Tokio.
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        let directory = local_test_dir("f012-generation-decision")?;
-        let mut config = StoreConfig::new(directory.path());
-        config.clock = Arc::new(ManualClock::new(10_000));
-        let store = Arc::new(UnleashStore::open(config)?);
-        let caller = CallerAuthority {
-            actor_id: ActorId::new("user:generation-decision-fixture")?,
-            role: CallerRole::HumanOperator,
-        };
-        configure_profile(&runtime, &store, &caller)?;
-        let command = prepare_generation(&store, &caller)?;
-        let listener = recorded_service(&store, &caller)?;
-        let evidence =
-            store.stage_managed_provider_generation_placement(&command, &caller, listener)?;
+        let StagedGenerationFixture {
+            runtime,
+            store,
+            command,
+            caller,
+            evidence,
+            _directory,
+            ..
+        } = StagedGenerationFixture::new()?;
         let (admission, decision) = crate::execution_scheduler::schedule_managed_generation(
             &store, &command, &caller, evidence,
         )?;
@@ -508,6 +684,48 @@ impl GenerationFixture {
             runtime,
             store,
             admission: Arc::new(admission),
+            _directory,
+        })
+    }
+}
+
+struct StagedGenerationFixture {
+    runtime: tokio::runtime::Runtime,
+    store: Arc<UnleashStore>,
+    clock: ManualClock,
+    command: CommandEnvelope,
+    caller: CallerAuthority,
+    evidence: Uuid,
+    _directory: tempfile::TempDir,
+}
+
+impl StagedGenerationFixture {
+    fn new() -> TestResult<Self> {
+        // The writer's synchronous calls, including Drop, must run outside Tokio.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let directory = local_test_dir("f012-generation-decision")?;
+        let clock = ManualClock::new(10_000);
+        let mut config = StoreConfig::new(directory.path());
+        config.clock = Arc::new(clock.clone());
+        let store = Arc::new(UnleashStore::open(config)?);
+        let caller = CallerAuthority {
+            actor_id: ActorId::new("user:generation-decision-fixture")?,
+            role: CallerRole::HumanOperator,
+        };
+        configure_profile(&runtime, &store, &caller)?;
+        let command = prepare_generation(&store, &caller)?;
+        let listener = recorded_service(&store, &caller)?;
+        let evidence =
+            store.stage_managed_provider_generation_placement(&command, &caller, listener)?;
+        Ok(Self {
+            runtime,
+            store,
+            clock,
+            command,
+            caller,
+            evidence,
             _directory: directory,
         })
     }
