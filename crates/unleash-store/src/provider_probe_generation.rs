@@ -3,6 +3,7 @@
 
 pub(crate) mod authorizing;
 pub(crate) mod dispatch;
+pub(crate) mod disposition;
 pub(crate) mod placement;
 
 use std::collections::BTreeMap;

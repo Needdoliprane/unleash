@@ -18,12 +18,12 @@ use unleash_action_broker::guard_port::{
 };
 use unleash_action_broker::journal::PendingAuthorization;
 use unleash_action_broker::{
-    ActionBroker, ActionBrokerError, ActionIntent, AuthorityLayer, AuthorizationEvaluation,
-    AuthorizationOutcome, BoxFuture, BrokerConfig, BrokerJournalEntry, BrokerJournalError,
-    BrokerJournalPort, EffectiveAuthority, EffectsClass, GuardMode, HostIsolationProbe,
-    InitialEffectivePolicy, IsolationMode, LocalAuthorityFallbackPolicy, NONE_ACCEPTED_PROFILE_ID,
-    NormalizedResourceRef, ObservationCause, PlatformKeyringSecretStore, ScopeKind,
-    StrictNoneAcceptedObligationChecker, SystemClockAndTimer, compute_effective_authority,
+    ActionBroker, ActionBrokerError, ActionIntent, AuthorityLayer, AuthorizationDecision,
+    AuthorizationEvaluation, AuthorizationOutcome, BoxFuture, BrokerConfig, BrokerJournalEntry,
+    BrokerJournalError, BrokerJournalPort, EffectiveAuthority, EffectsClass, GuardMode,
+    HostIsolationProbe, InitialEffectivePolicy, IsolationMode, LocalAuthorityFallbackPolicy,
+    NONE_ACCEPTED_PROFILE_ID, NormalizedResourceRef, ObservationCause, PlatformKeyringSecretStore,
+    ScopeKind, StrictNoneAcceptedObligationChecker, SystemClockAndTimer, compute_effective_authority,
 };
 use unleash_domain::{
     ActionId, ActionState, AuthorityGeneration, AuthorizationEvaluationId, ClockPort, DispatchId,
@@ -32,7 +32,8 @@ use unleash_domain::{
 use unleash_model_router::{
     ollama::OllamaOutcome,
     ollama_transport::{
-        OllamaChatError, OllamaChatExecution, OllamaChatObservation, OllamaChatObservationPort,
+        FrozenOllamaChatRequest, OllamaChatError, OllamaChatExecution, OllamaChatObservation,
+        OllamaChatObservationPort,
     },
     transport::BrokerDispatch,
 };
@@ -40,8 +41,9 @@ use unleash_protocol::{CommandEnvelope, EventCursor};
 use unleash_store::{
     BrokerEvaluation, BrokerIntent, BrokerPhase, BrokerPhaseRequest, CallerAuthority,
     GuardPolicyMode, GuardTransport, ManagedGenerationAdmission, ManagedGenerationAuthorizing,
-    ManagedGenerationDispatchPermit, ManagedGenerationObservation, PROVIDER_PROBE_VERB,
-    PolicyIsolationMode, StoreError, UnleashStore,
+    ManagedGenerationDispatchPermit, ManagedGenerationObservation,
+    ManagedGenerationPreparationRefusal, PROVIDER_PROBE_VERB, PolicyIsolationMode, StoreError,
+    UnleashStore,
 };
 use uuid::Uuid;
 
@@ -62,8 +64,32 @@ pub(super) enum GenerationDecisionError {
         action_id: ActionId,
         evaluation_id: AuthorizationEvaluationId,
     },
+    #[error("generation preparation refused for {action_id} (evaluation {evaluation_id})")]
+    PreparationRefused {
+        action_id: ActionId,
+        evaluation_id: AuthorizationEvaluationId,
+    },
     #[error(transparent)]
     Transport(#[from] OllamaChatError),
+}
+
+pub(super) enum GenerationPreparationError {
+    Definitive(ManagedGenerationPreparationRefusal),
+    Indeterminate(OllamaChatError),
+    InvalidBinding(StoreError),
+}
+
+impl GenerationPreparationError {
+    #[cfg(test)]
+    pub(super) fn definitive_from_fixture(
+        admission: &ManagedGenerationAdmission,
+        decision: &AuthorizationDecision,
+    ) -> Self {
+        let proof = crate::broker_journal::decision(decision)
+            .map_err(|_| StoreError::EvidenceUnavailable("décision de préparation illisible".into()))
+            .and_then(|decision| admission.bind_definitive_preparation_refusal(decision));
+        proof.map_or_else(Self::InvalidBinding, Self::Definitive)
+    }
 }
 
 pub(super) struct GenerationAuthorization {
@@ -186,6 +212,69 @@ async fn continue_staged_generation_with_activity(
     ) -> BoxFuture<'a, Result<OllamaChatExecution, OllamaChatError>>
     + Send,
 ) -> Result<Option<OllamaChatExecution>, GenerationDecisionError> {
+    continue_with_preparation(
+        store,
+        command,
+        caller,
+        evidence,
+        activity,
+        |_, _| Ok(()),
+        |(), admission, dispatch, handoff| execute(admission, dispatch, handoff),
+    )
+    .await
+}
+
+/// Prepare the request with its original admission and decision before giving the executor
+/// any broker dispatch access. Only a definitive proof can close an undispatched probe.
+pub(super) async fn continue_staged_generation_with_preparation(
+    store: &Arc<UnleashStore>,
+    command: &CommandEnvelope,
+    caller: &CallerAuthority,
+    evidence: Uuid,
+    prepare: impl FnOnce(
+        &ManagedGenerationAdmission,
+        &AuthorizationDecision,
+    ) -> Result<FrozenOllamaChatRequest, GenerationPreparationError>
+    + Send,
+    execute: impl for<'a> FnOnce(
+        FrozenOllamaChatRequest,
+        &'a ManagedGenerationAdmission,
+        BrokerDispatch<'a>,
+        Arc<GenerationTransportHandoff>,
+    ) -> BoxFuture<'a, Result<OllamaChatExecution, OllamaChatError>>
+    + Send,
+) -> Result<Option<OllamaChatExecution>, GenerationDecisionError> {
+    continue_with_preparation(
+        store,
+        command,
+        caller,
+        evidence,
+        GenerationActivity::Standalone,
+        prepare,
+        execute,
+    )
+    .await
+}
+
+async fn continue_with_preparation<Prepared: Send>(
+    store: &Arc<UnleashStore>,
+    command: &CommandEnvelope,
+    caller: &CallerAuthority,
+    evidence: Uuid,
+    activity: GenerationActivity,
+    prepare: impl FnOnce(
+        &ManagedGenerationAdmission,
+        &AuthorizationDecision,
+    ) -> Result<Prepared, GenerationPreparationError>
+    + Send,
+    execute: impl for<'a> FnOnce(
+        Prepared,
+        &'a ManagedGenerationAdmission,
+        BrokerDispatch<'a>,
+        Arc<GenerationTransportHandoff>,
+    ) -> BoxFuture<'a, Result<OllamaChatExecution, OllamaChatError>>
+    + Send,
+) -> Result<Option<OllamaChatExecution>, GenerationDecisionError> {
     let writer = Arc::clone(store);
     let command = command.clone();
     let caller = caller.clone();
@@ -207,7 +296,7 @@ async fn continue_staged_generation_with_activity(
         authority,
         outcome,
         transport,
-    } = authorize_admitted_generation_with_activity(store, &admission, activity).await?;
+    } = authorize_admitted_generation_with_activity(store, &admission, activity.clone()).await?;
     let decision = match outcome {
         AuthorizationOutcome::Authorized(decision) => decision,
         AuthorizationOutcome::ApprovalRequired {
@@ -221,6 +310,18 @@ async fn continue_staged_generation_with_activity(
             });
         }
     };
+    let request = match prepare(&admission, &decision) {
+        Ok(request) => request,
+        Err(GenerationPreparationError::Definitive(refusal)) => {
+            record_preparation_refusal(store, admission, &decision, &activity, refusal).await?;
+            return Err(GenerationDecisionError::PreparationRefused {
+                action_id: decision.action_id,
+                evaluation_id: decision.evaluation_id,
+            });
+        }
+        Err(GenerationPreparationError::Indeterminate(error)) => return Err(error.into()),
+        Err(GenerationPreparationError::InvalidBinding(error)) => return Err(error.into()),
+    };
     let secrets = PlatformKeyringSecretStore::new(Arc::new(
         unleash_platform::UnavailableOsKeyring::new("Secrets interdits pour la génération managée"),
     ));
@@ -233,7 +334,27 @@ async fn continue_staged_generation_with_activity(
         clock: Arc::clone(&transport.clock),
         secrets: &secrets,
     };
-    Ok(Some(execute(&admission, dispatch, transport).await?))
+    Ok(Some(execute(request, &admission, dispatch, transport).await?))
+}
+
+async fn record_preparation_refusal(
+    store: &Arc<UnleashStore>,
+    admission: Arc<ManagedGenerationAdmission>,
+    authorized: &AuthorizationDecision,
+    activity: &GenerationActivity,
+    refusal: ManagedGenerationPreparationRefusal,
+) -> Result<(), GenerationDecisionError> {
+    let decision = crate::broker_journal::decision(authorized)
+        .map_err(|_| StoreError::EvidenceUnavailable("décision de préparation illisible".into()))?;
+    let store = Arc::clone(store);
+    let writer_activity = activity.writer_guard();
+    let cursor = tokio::task::spawn_blocking(move || {
+        let _activity = writer_activity;
+        store.commit_managed_generation_preparation_refusal(&admission, &decision, &refusal)
+    })
+    .await??;
+    activity.publish(cursor).await;
+    Ok(())
 }
 
 pub(super) async fn authorize_admitted_generation(
