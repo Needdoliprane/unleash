@@ -7,7 +7,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use unleash_domain::{AgentId, DaemonMode, InvocationId, Revision, Sha256Digest, TimestampMs};
 use unleash_protocol::{
-    CommandEnvelope, CommandReceipt, canonicalize_to_vec, compute_command_digest_v2,
+    CommandEnvelope, CommandReceipt, canonical_sha256, canonicalize_to_vec, compute_command_digest_v2,
 };
 use uuid::Uuid;
 
@@ -20,6 +20,7 @@ use crate::{
         tx_prepare_object, tx_publish_owned_reference, tx_release_pin,
         verify_object_file_before_publish,
     },
+    role_model_policy::{self, BundleMaterial},
     task_assignment::{
         AssignmentCommand, read_document, validate_assignment_envelope, verify_staged_bundle,
     },
@@ -45,13 +46,13 @@ struct BundleIndex {
 }
 
 #[derive(PartialEq, Eq)]
-struct AssignmentRevision {
-    id: Uuid,
+pub(crate) struct AssignmentRevision {
+    pub(crate) id: Uuid,
     epoch: u64,
     revision: Revision,
-    session: String,
-    session_revision: Revision,
-    role_version: String,
+    pub(crate) session: String,
+    pub(crate) session_revision: Revision,
+    pub(crate) role_version: String,
 }
 
 impl AssignmentRevision {
@@ -106,6 +107,7 @@ impl UnleashStore {
                 project,
                 skill,
             )
+            .map(|preference| preference.map(|(binding, _)| binding))
         })
     }
 
@@ -162,7 +164,7 @@ impl UnleashStore {
             u64::try_from(bytes.len()).map_err(|_| invalid("task bundle exceeds storage range"))?;
         let handle = self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
             let (daemon, slot) = staging.check_target(tx)?;
-            if staging.already_selected(tx, &daemon, &slot)? {
+            if staging.already_selected(tx, &config, &daemon, &slot)? {
                 return Ok(None);
             }
             let request = PrepareObjectRequest {
@@ -213,7 +215,7 @@ impl UnleashStore {
         result.map(|()| hash)
     }
 
-    /// Queue a task using the exact bundle selected by the harness.
+    /// Resolve a pinned role policy when needed and queue the task with its exact bundle.
     ///
     /// The envelope supplies the task revision and agent ID. A replay is
     /// recognized before requiring the task to remain ready for assignment.
@@ -233,7 +235,7 @@ impl UnleashStore {
         if let Some(receipt) = lookup_receipt(self, &envelope, &caller)? {
             return Ok(CommitOutcome::IdempotentReplay(receipt));
         }
-        match self.resolve_published_assignment(&envelope, &caller, assignee) {
+        match self.prepare_assignment(&envelope, &caller, assignee) {
             Ok(preparation) => self.assign_task(envelope, caller, preparation),
             Err(error) => {
                 if let Some(receipt) = lookup_receipt(self, &envelope, &caller)? {
@@ -244,32 +246,70 @@ impl UnleashStore {
         }
     }
 
-    fn resolve_published_assignment(
+    fn prepare_assignment(
         &self,
         envelope: &CommandEnvelope,
         caller: &CallerAuthority,
         assignee: AgentId,
     ) -> Result<PreparedTaskAssignment, StoreError> {
-        self.read_snapshot(|conn, _| {
+        let (preparation, material) = self.read_snapshot(|conn, _| {
             let daemon = current_daemon(conn, envelope)?;
             let slot = ready_assignment(conn, envelope, caller, assignee)?;
-            let hash = selected_bundle(conn, envelope, &slot)?.ok_or_else(|| {
-                StoreError::EvidenceUnavailable(
-                    "no bundle selected for the active task assignment".to_owned(),
-                )
-            })?;
+            let (hash, trigger, material) =
+                self.resolve_bundle(conn, &daemon, (envelope, caller, assignee), &slot)?;
+            Ok((
+                PreparedTaskAssignment {
+                    daemon_epoch: daemon.daemon_epoch,
+                    assignment_id: slot.id,
+                    assignment_epoch: slot.epoch,
+                    assignment_revision: slot.revision,
+                    trigger_event_id: trigger,
+                    effective_bundle_hash: hash,
+                    invocation_id: InvocationId::from_uuid(self.config().id_generator.new_uuid()),
+                },
+                material,
+            ))
+        })?;
+        if let Some(material) = material {
+            self.publish_initial_context(material.context_plan, &material.context, Vec::new())?;
+            self.publish_effective_task_bundle(
+                envelope.clone(),
+                caller.clone(),
+                preparation.clone(),
+                &material.bundle,
+            )?;
+        }
+        Ok(preparation)
+    }
+
+    fn resolve_bundle(
+        &self,
+        conn: &Connection,
+        daemon: &DaemonStateRow,
+        (envelope, caller, assignee): (&CommandEnvelope, &CallerAuthority, AgentId),
+        slot: &AssignmentRevision,
+    ) -> Result<(Sha256Digest, Uuid, Option<BundleMaterial>), StoreError> {
+        if let Some(hash) = selected_bundle(conn, envelope, slot)? {
             let document = read_document(conn, self.config(), hash)?;
             let index: BundleIndex = serde_json::from_value(document)?;
-            Ok(PreparedTaskAssignment {
-                daemon_epoch: daemon.daemon_epoch,
-                assignment_id: slot.id,
-                assignment_epoch: slot.epoch,
-                assignment_revision: slot.revision,
-                trigger_event_id: index.trigger_event_id,
-                effective_bundle_hash: hash,
-                invocation_id: InvocationId::from_uuid(self.config().id_generator.new_uuid()),
-            })
-        })
+            return Ok((hash, index.trigger_event_id, None));
+        }
+        let material = role_model_policy::resolve_bundle_material(
+            (conn, self.config()),
+            daemon,
+            (envelope, caller, assignee),
+            slot,
+        )?
+        .ok_or_else(|| {
+            StoreError::EvidenceUnavailable(
+                "no bundle selected for the active task assignment".to_owned(),
+            )
+        })?;
+        Ok((
+            canonical_sha256(&material.bundle)?,
+            material.trigger_event_id,
+            Some(material),
+        ))
     }
 }
 
@@ -301,6 +341,7 @@ impl Publication {
     fn already_selected(
         &self,
         conn: &Connection,
+        config: &StoreConfig,
         daemon: &DaemonStateRow,
         slot: &AssignmentRevision,
     ) -> Result<bool, StoreError> {
@@ -312,7 +353,14 @@ impl Publication {
                 "a different bundle is already selected for these task and assignment revisions",
             ));
         }
-        verify_staged_bundle(conn, daemon, &self.command(), self.assignee, &self.document)?;
+        verify_staged_bundle(
+            conn,
+            config,
+            daemon,
+            &self.command(),
+            self.assignee,
+            &self.document,
+        )?;
         Ok(true)
     }
 
@@ -324,7 +372,7 @@ impl Publication {
         reference: &PublishObjectReferenceRequest,
     ) -> Result<(), StoreError> {
         let (daemon, slot) = self.check_target(tx)?;
-        if self.already_selected(tx, &daemon, &slot)? {
+        if self.already_selected(tx, config, &daemon, &slot)? {
             return tx_release_pin(tx, now, &reference.pin_id);
         }
         let hash = reference.object_hash.as_prefixed_str();
@@ -355,7 +403,14 @@ impl Publication {
                     .map_err(|_| invalid("task bundle scope revision exceeds storage range"))?,
             ],
         )?;
-        verify_staged_bundle(tx, &daemon, &self.command(), self.assignee, &self.document)?;
+        verify_staged_bundle(
+            tx,
+            config,
+            &daemon,
+            &self.command(),
+            self.assignee,
+            &self.document,
+        )?;
         let field = selection_field(&self.envelope, &slot);
         tx.execute(
             "INSERT INTO object_references
