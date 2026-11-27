@@ -1,4 +1,4 @@
-//! Admit a staged probe and journal its decision, dispatch and native observation.
+//! Admit a staged probe and journal its decision, dispatch and execution observation.
 
 use std::{
     collections::BTreeSet,
@@ -18,11 +18,11 @@ use unleash_action_broker::{
     AuthorizationOutcome, BoxFuture, BrokerConfig, BrokerJournalEntry, BrokerJournalError,
     BrokerJournalPort, EffectiveAuthority, EffectsClass, GuardMode, HostIsolationProbe,
     InitialEffectivePolicy, IsolationMode, LocalAuthorityFallbackPolicy, NONE_ACCEPTED_PROFILE_ID,
-    NormalizedResourceRef, PlatformKeyringSecretStore, ScopeKind,
+    NormalizedResourceRef, ObservationCause, PlatformKeyringSecretStore, ScopeKind,
     StrictNoneAcceptedObligationChecker, SystemClockAndTimer, compute_effective_authority,
 };
 use unleash_domain::{
-    ActionId, AuthorizationEvaluationId, ClockPort, DispatchId, LineageFence, Revision,
+    ActionId, ActionState, AuthorizationEvaluationId, ClockPort, DispatchId, LineageFence, Revision,
     Sha256Digest,
 };
 use unleash_model_router::{
@@ -34,12 +34,14 @@ use unleash_model_router::{
 };
 use unleash_protocol::CommandEnvelope;
 use unleash_store::{
-    BrokerPhase, BrokerPhaseRequest, CallerAuthority, GuardPolicyMode, GuardTransport,
-    ManagedGenerationAdmission, ManagedGenerationAuthorizing, ManagedGenerationDispatchPermit,
-    ManagedGenerationObservation, PROVIDER_PROBE_VERB, PolicyIsolationMode, StoreError,
-    UnleashStore,
+    BrokerEvaluation, BrokerIntent, BrokerPhase, BrokerPhaseRequest, CallerAuthority,
+    GuardPolicyMode, GuardTransport, ManagedGenerationAdmission, ManagedGenerationAuthorizing,
+    ManagedGenerationDispatchPermit, ManagedGenerationObservation, PROVIDER_PROBE_VERB,
+    PolicyIsolationMode, StoreError, UnleashStore,
 };
 use uuid::Uuid;
+
+const OLLAMA_CHAT_OUTCOME_UNKNOWN: &str = "ollama_chat_outcome_unknown";
 
 #[derive(Debug, thiserror::Error)]
 pub(super) enum GenerationDecisionError {
@@ -386,6 +388,48 @@ impl OllamaChatObservationPort for GenerationTransportHandoff {
     }
 }
 
+fn project_generation_entry(
+    entry: &BrokerJournalEntry,
+) -> Result<(BrokerEvaluation, BrokerIntent, BrokerPhase), BrokerJournalError> {
+    let BrokerJournalEntry::Observation {
+        evaluation,
+        observation_revision,
+        cause: ObservationCause::Execution,
+        intent,
+        receipt,
+        reason: Some(reason),
+    } = entry
+    else {
+        return crate::broker_journal::project(entry);
+    };
+    if receipt.state != ActionState::OutcomeUnknown
+        || receipt.output_digest.is_some()
+        || receipt.remote_audit_ref.is_some()
+        || receipt.remote_audit_unavailable
+        || reason.as_str() != OLLAMA_CHAT_OUTCOME_UNKNOWN
+    {
+        return Err(BrokerJournalError);
+    }
+
+    // REQ-MODEL-015: validate the receipt through the shared projection, then restore
+    // the closed reason of the managed executor. The append still needs its claimed permit.
+    let (evaluation, intent, mut phase) =
+        crate::broker_journal::project(&BrokerJournalEntry::Observation {
+            evaluation: evaluation.clone(),
+            observation_revision: *observation_revision,
+            cause: ObservationCause::Execution,
+            intent: intent.clone(),
+            receipt: receipt.clone(),
+            reason: None,
+        })?;
+    let BrokerPhase::Observation { reason: stored_reason, .. } = &mut phase
+    else {
+        return Err(BrokerJournalError);
+    };
+    *stored_reason = Some(reason.clone());
+    Ok((evaluation, intent, phase))
+}
+
 impl BrokerJournalPort for GenerationDecisionJournal {
     fn load_pending_authorization(
         &self,
@@ -404,7 +448,7 @@ impl BrokerJournalPort for GenerationDecisionJournal {
         entry: &'a BrokerJournalEntry,
     ) -> BoxFuture<'a, Result<(), BrokerJournalError>> {
         Box::pin(async move {
-            let (evaluation, intent, phase) = crate::broker_journal::project(entry)?;
+            let (evaluation, intent, phase) = project_generation_entry(entry)?;
             if !matches!(
                 phase,
                 BrokerPhase::Authorization { .. }
@@ -431,14 +475,14 @@ impl BrokerJournalPort for GenerationDecisionJournal {
                     evaluation,
                     phase,
                 };
-                let result = match phase {
-                    phase @ BrokerPhase::Authorization { .. } => store
+                let result = match &phase {
+                    BrokerPhase::Authorization { .. } => store
                         .commit_managed_generation_authorization(
                             &original,
                             request(phase, original.revision()),
                         )
                         .map(|commit| continuation.decision_revision = Some(commit.revision)),
-                    phase @ BrokerPhase::Dispatch { .. } => {
+                    BrokerPhase::Dispatch { .. } => {
                         if continuation.dispatch.is_some() {
                             return Err(BrokerJournalError);
                         }
@@ -457,20 +501,27 @@ impl BrokerJournalPort for GenerationDecisionJournal {
                                 continuation.dispatch = Some(GenerationDispatch::Committed(permit));
                             })
                     }
-                    phase @ BrokerPhase::Observation { .. } => {
-                        let Some(GenerationDispatch::Claimed {
-                            permit,
-                            native: Some(fact),
-                        }) = continuation.dispatch.as_ref()
+                    BrokerPhase::Observation { receipt, reason, .. } => {
+                        let Some(GenerationDispatch::Claimed { permit, native }) =
+                            continuation.dispatch.as_ref()
                         else {
                             return Err(BrokerJournalError);
                         };
-                        // Retain the exact fact and permit for reconciliation after a writer error.
+                        let native = match (receipt.state, reason.as_deref(), native) {
+                            (ActionState::ObservedSuccess, None, Some(fact)) => Some(fact.clone()),
+                            (
+                                ActionState::OutcomeUnknown,
+                                Some(OLLAMA_CHAT_OUTCOME_UNKNOWN),
+                                None,
+                            ) => None,
+                            _ => return Err(BrokerJournalError),
+                        };
+                        // Retain the permit and any staged fact after a writer error.
                         store
                             .commit_managed_generation_observation(
                                 permit,
                                 request(phase, permit.commit().revision),
-                                Some(fact.clone()),
+                                native,
                             )
                             .map(|_| ())
                     }
