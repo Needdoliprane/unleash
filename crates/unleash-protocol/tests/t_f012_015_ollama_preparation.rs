@@ -15,18 +15,18 @@ use unleash_protocol::{
     },
 };
 
+fn body_with_numeric_prompt(prompt: u32) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let mut document = ollama_chat_body("inert-fixture", "OK", 1, &BTreeMap::new());
+    *document
+        .pointer_mut("/messages/0/content")
+        .ok_or("missing fixture prompt")? = json!(prompt);
+    canonicalize_to_vec(&document).map_err(Into::into)
+}
+
 #[test]
 fn t_f012_015_refusal_requires_exact_admission() -> Result<(), Box<dyn std::error::Error>> {
-    let mut document = ollama_chat_body("inert-fixture", "OK", 1, &BTreeMap::new());
-    let prompt = "/messages/0/content";
-    *document
-        .pointer_mut(prompt)
-        .ok_or("missing fixture prompt")? = json!(7);
-    let admitted_body = canonicalize_to_vec(&document)?;
-    *document
-        .pointer_mut(prompt)
-        .ok_or("missing fixture prompt")? = json!(8);
-    let changed_body = canonicalize_to_vec(&document)?;
+    let admitted_body = body_with_numeric_prompt(7)?;
+    let changed_body = body_with_numeric_prompt(8)?;
     let body_digest = Sha256Digest::from_bytes(&admitted_body);
 
     let placement = OllamaChatPlacement {
