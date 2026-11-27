@@ -1034,6 +1034,7 @@ pub(crate) fn tx_commit_command(
     crate::agent_from_task::validate_identity(req)?;
     crate::workflow_run_creation::validate_identity(req)?;
     crate::workflow_run_start::validate_identity(req)?;
+    crate::workflow_draft::validate_identity(req)?;
     crate::mission_scope::validate_identity(req)?;
     crate::terminal_allocations::validate_command(tx, req)?;
 

@@ -7,9 +7,55 @@ use std::collections::HashSet;
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use unleash_domain::{ActorId, CommandId, DraftId, ProjectId, Revision, Sha256Digest, TimestampMs};
-use unleash_protocol::{ReasonCode, WorkflowDraftProjection};
+use unleash_protocol::{
+    CreateWorkflowDraftPayload, ReasonCode, WorkflowDraftProjection, WorkflowDraftSource,
+};
 
 use crate::StoreError;
+use crate::commands::{AggregateKind, CommandMutation, CommitCommandRequest};
+
+const CREATE: &str = "CreateWorkflowDraft";
+
+/// Checks that the prepared mutation retains the draft identified by the command.
+pub(crate) fn validate_identity(req: &CommitCommandRequest) -> Result<(), StoreError> {
+    let envelope = &req.envelope;
+    let CommandMutation::CreateWorkflowDraft {
+        draft_id,
+        project_id,
+        text_utf8,
+    } = &req.mutation
+    else {
+        return if envelope.command_type == CREATE {
+            Err(inconsistent_draft())
+        } else {
+            Ok(())
+        };
+    };
+
+    if envelope.command_type != CREATE
+        || envelope.aggregate_id != draft_id.as_uuid()
+        || envelope.project_id != Some(*project_id)
+        || req.target_aggregate != AggregateKind::WorkflowDraft
+    {
+        return Err(inconsistent_draft());
+    }
+
+    let payload: CreateWorkflowDraftPayload =
+        serde_json::from_value(serde_json::Value::Object(envelope.payload.clone()))
+            .map_err(|_| inconsistent_draft())?;
+    let WorkflowDraftSource::Text { text } = payload.source;
+    if text.as_bytes() != text_utf8 {
+        return Err(inconsistent_draft());
+    }
+    Ok(())
+}
+
+fn inconsistent_draft() -> StoreError {
+    StoreError::InvalidArgument {
+        reason: None,
+        message: "Données du brouillon incohérentes avec la commande".to_owned(),
+    }
+}
 
 /// Manual draft retained by a command, with the exact bytes received.
 pub(crate) struct NewWorkflowDraft<'a> {
