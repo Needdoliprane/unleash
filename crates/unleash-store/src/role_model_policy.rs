@@ -3,7 +3,7 @@
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use unleash_domain::{AgentId, ProjectId, Revision, Sha256Digest};
+use unleash_domain::{AgentId, AuthorityGeneration, ProjectId, Revision, Sha256Digest};
 use unleash_protocol::{CommandEnvelope, ReasonCode, canonical_sha256};
 use uuid::Uuid;
 
@@ -29,8 +29,19 @@ pub(crate) fn require_definition_allows_agent(
     definition_hash: Sha256Digest,
     node: &str,
 ) -> Result<(), StoreError> {
+    read_agent_task_definition(conn, config, definition_hash, node).map(drop)
+}
+
+/// Read the engaged definition and enforce its agent task mode.
+pub(crate) fn read_agent_task_definition(
+    conn: &Connection,
+    config: &StoreConfig,
+    definition_hash: Sha256Digest,
+    node: &str,
+) -> Result<Value, StoreError> {
     let definition = read_document(conn, config, definition_hash)?;
-    require_agent_task_allowed(definition_model_policy(&definition)?, node)
+    require_agent_task_allowed(definition_model_policy(&definition)?, node)?;
+    Ok(definition)
 }
 
 /// Resolve the guard from a task whose owner and revision have already been checked.
@@ -72,6 +83,11 @@ pub(crate) struct PinnedRolePolicy {
     scope_id: String,
     rule: RolePolicy,
     published: ModelPolicyVersion,
+}
+
+pub(crate) struct ModelConstraints {
+    limits: ModelPolicyLimits,
+    fallbacks: Vec<PreferredProfileRef>,
 }
 
 #[derive(Serialize)]
@@ -216,14 +232,48 @@ impl PinnedRolePolicy {
             })
     }
 
+    pub(crate) fn constraints(
+        &self,
+        conn: &Connection,
+        (authority, project): (AuthorityGeneration, ProjectId),
+        profile: &ConfiguredProviderProfile,
+        definition: &Value,
+        node: (&str, u32),
+    ) -> Result<ModelConstraints, StoreError> {
+        if !self.allows_profile(profile) {
+            return Err(conflict(
+                "configured profile is incompatible with pinned role model policy",
+            ));
+        }
+        let limits = task_limits(
+            definition,
+            node,
+            self.published.limits(),
+            profile.configuration.payload.limits().generation_timeout_ms,
+        )?;
+        let mut fallbacks = Vec::new();
+        if self.rule.fallback_allowed {
+            for reference in self.published.fallback_profiles() {
+                let fallback = require_profile(conn, authority, Some(project), reference)?;
+                if self.allows_profile(&fallback) {
+                    fallbacks.push(reference.clone());
+                }
+            }
+        }
+        Ok(ModelConstraints { limits, fallbacks })
+    }
+
     pub(crate) fn verify_bundle(
         &self,
         profile: &ConfiguredProviderProfile,
         bundle: &Value,
+        constraints: &ModelConstraints,
     ) -> Result<(), StoreError> {
         let published = serde_json::to_value(self.snapshot())?;
         if !self.allows_profile(profile) || bundle.get("role_model_policy") != Some(&published) {
-            return Err(conflict("bundle does not retain the active pinned role model policy"));
+            return Err(conflict(
+                "bundle does not retain the active pinned role model policy",
+            ));
         }
         let effective = bundle
             .get("effective_model_policy")
@@ -233,22 +283,39 @@ impl PinnedRolePolicy {
             .ok_or_else(|| conflict("bundle is missing its effective model limits"))?;
         let actual: ModelPolicyLimits = serde_json::from_value(limits.clone())
             .map_err(|_| conflict("invalid effective model limits"))?;
-        let ceiling = self.published.limits();
-        let timeout = profile.configuration.payload.limits().generation_timeout_ms / 1000;
+        let ceiling = constraints.limits;
         let preferred = serde_json::to_value(PreferredProfileRef::from_configured(profile))?;
+        let required = serde_json::to_value(&self.rule.required_capabilities)?;
         if effective.get("limits") != Some(limits)
             || effective.get("role_model_policy") != Some(&published)
             || effective.get("preferred_profile_ref") != Some(&preferred)
+            || effective.get("required_capabilities") != Some(&required)
             || bundle.get("allowed_model_policy_hash") != Some(&json!(canonical_sha256(effective)?))
+            || !authorized_fallbacks(effective, &constraints.fallbacks)
             || actual.max_llm_calls > ceiling.max_llm_calls
             || actual.max_output_tokens > ceiling.max_output_tokens
             || actual.max_cost_microusd > ceiling.max_cost_microusd
-            || !(1..=timeout.min(ceiling.max_duration_seconds)).contains(&actual.max_duration_seconds)
+            || !(1..=ceiling.max_duration_seconds).contains(&actual.max_duration_seconds)
         {
-            return Err(conflict("bundle model limits differ from its pinned policy or profile"));
+            return Err(conflict(
+                "bundle model constraints differ from its pinned task and policy",
+            ));
         }
         Ok(())
     }
+}
+
+fn authorized_fallbacks(effective: &Value, permitted: &[PreferredProfileRef]) -> bool {
+    let Some(actual) = effective.get("fallback_profiles").and_then(Value::as_array) else {
+        return false;
+    };
+    // A stricter bundle may omit fallbacks. A retained fallback keeps the policy order.
+    let mut permitted = permitted.iter();
+    actual.iter().all(|entry| {
+        entry.is_object()
+            && serde_json::from_value::<PreferredProfileRef>(entry.clone())
+                .is_ok_and(|fallback| permitted.by_ref().any(|allowed| allowed == &fallback))
+    })
 }
 
 struct ActivatedTask {
@@ -325,21 +392,6 @@ impl ActivatedTask {
         })
     }
 
-    fn limits(
-        &self,
-        (conn, config): (&Connection, &StoreConfig),
-        role: ModelPolicyLimits,
-        generation_timeout_ms: u64,
-    ) -> Result<ModelPolicyLimits, StoreError> {
-        let definition = read_document(conn, config, self.definition_hash.parse()?)?;
-        task_limits(
-            &definition,
-            (&self.node, self.attempt),
-            role,
-            generation_timeout_ms,
-        )
-    }
-
     fn context(
         &self,
         daemon: &DaemonStateRow,
@@ -362,13 +414,9 @@ impl ActivatedTask {
             slot.session_revision.as_u64()
         );
         let hash = Sha256Digest::from_bytes(key.as_bytes());
-        let bytes = hash
-            .as_raw_bytes()
-            .first_chunk()
-            .copied()
-            .ok_or_else(|| {
-                StoreError::InvariantViolation("invalid context identity digest".to_owned())
-            })?;
+        let bytes = hash.as_raw_bytes().first_chunk().copied().ok_or_else(|| {
+            StoreError::InvariantViolation("invalid context identity digest".to_owned())
+        })?;
         let plan = InitialContextPlan {
             manifest_id: uuid::Builder::from_custom_bytes(bytes).into_uuid(),
             authority_generation: daemon.authority_generation,
@@ -411,24 +459,15 @@ pub(crate) fn resolve_bundle_material(
     let (preference, profile) =
         resolve_primary_skill_preference(conn, daemon.authority_generation, project, skill)?
             .ok_or_else(|| conflict("no configured primary skill model preference"))?;
-    if !policy.allows_profile(&profile) {
-        return Err(conflict("preferred profile is incompatible with pinned role model policy"));
-    }
-    let limits = task.limits(
-        (conn, config),
-        policy.published.limits(),
-        profile.configuration.payload.limits().generation_timeout_ms,
+    let definition = read_document(conn, config, task.definition_hash.parse()?)?;
+    let constraints = policy.constraints(
+        conn,
+        (daemon.authority_generation, project),
+        &profile,
+        &definition,
+        (&task.node, task.attempt),
     )?;
-    let mut fallbacks = Vec::new();
-    if policy.rule.fallback_allowed {
-        for reference in policy.published.fallback_profiles() {
-            let fallback =
-                require_profile(conn, daemon.authority_generation, Some(project), reference)?;
-            if policy.allows_profile(&fallback) {
-                fallbacks.push(reference);
-            }
-        }
-    }
+    let limits = constraints.limits;
     let (context_plan, context) = task.context(daemon, slot)?;
     let scope_revision = u64::try_from(task.scope_revision)
         .map(Revision::new)
@@ -438,7 +477,7 @@ pub(crate) fn resolve_bundle_material(
     let effective_policy = json!({
         "preferred_profile_ref": PreferredProfileRef::from_configured(&profile),
         "required_capabilities": policy.rule.required_capabilities,
-        "fallback_profiles": fallbacks,
+        "fallback_profiles": constraints.fallbacks,
         "limits": limits,
         "role_model_policy": policy.snapshot(),
     });
@@ -521,7 +560,9 @@ fn conflict(message: &str) -> StoreError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ProviderProfileConfiguration, ProviderProfileQualification, model_policy_versions};
+    use crate::{
+        ProviderProfileConfiguration, ProviderProfileQualification, model_policy_versions,
+    };
     use unleash_domain::{ActorId, ReceiptId};
 
     fn configured_profile(id: u128) -> ConfiguredProviderProfile {
@@ -660,6 +701,10 @@ mod tests {
             bundle_document(&policy, &preferred, limits, required, fallbacks)
         };
         let configured = |limits| bundle(limits, &["text"], &allowed_fallback);
+        let constraints = ModelConstraints {
+            limits: ceiling,
+            fallbacks: allowed_fallback.to_vec(),
+        };
         for limits in [
             ceiling,
             ModelPolicyLimits {
@@ -668,7 +713,9 @@ mod tests {
                 ..ceiling
             },
         ] {
-            policy.verify_bundle(&profile, &configured(limits)).unwrap();
+            policy
+                .verify_bundle(&profile, &configured(limits), &constraints)
+                .unwrap();
         }
         let invalid = [
             (
@@ -707,17 +754,20 @@ mod tests {
         ];
         let accepted: Vec<_> = invalid
             .into_iter()
-            .filter_map(|(field, document)| {
-                match policy.verify_bundle(&profile, &document) {
+            .filter_map(
+                |(field, document)| match policy.verify_bundle(&profile, &document, &constraints) {
                     Ok(()) => Some(field),
                     Err(StoreError::ContractViolation {
                         reason: Some(ReasonCode::ModelConfigurationConflict),
                         ..
                     }) => None,
                     Err(error) => panic!("unexpected refusal for {field}: {error}"),
-                }
-            })
+                },
+            )
             .collect();
-        assert!(accepted.is_empty(), "invalid bundle fields accepted: {accepted:?}");
+        assert!(
+            accepted.is_empty(),
+            "invalid bundle fields accepted: {accepted:?}"
+        );
     }
 }

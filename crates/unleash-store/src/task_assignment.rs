@@ -18,7 +18,7 @@ use crate::{
     objects::read_verified_object_bytes_conn,
     policies_secrets::{SubjectKind, ensure_subject_not_blocked_tx, require_human_decider},
     provider_profiles::ConfiguredProviderProfile,
-    role_model_policy::{PinnedRolePolicy, require_task_allows_agent},
+    role_model_policy::{ModelConstraints, PinnedRolePolicy, read_agent_task_definition},
 };
 
 pub(crate) const COMMAND: &str = "AssignTask";
@@ -171,10 +171,13 @@ struct Binding {
     session: String,
     role_version: String,
     workflow_version: String,
+    definition_hash: String,
+    node: String,
+    step_attempt: u32,
     profile_version: String,
     workflow_entry: bool,
     configured_profile: Option<ConfiguredProviderProfile>,
-    role_model_policy: Option<PinnedRolePolicy>,
+    role_model_policy: Option<(PinnedRolePolicy, ModelConstraints)>,
     policy_hash: String,
     bundle_schema: i64,
     context: String,
@@ -201,6 +204,9 @@ impl Binding {
             session: row.get("session_id")?,
             role_version: row.get("role_version_id")?,
             workflow_version: row.get("workflow_version_id")?,
+            definition_hash: row.get("definition_hash")?,
+            node: row.get("definition_node_id")?,
+            step_attempt: row.get("step_attempt")?,
             profile_version: row.get("requested_model_profile_version_id")?,
             workflow_entry: row.get("workflow_entry")?,
             configured_profile: None,
@@ -225,6 +231,7 @@ const READY_BINDING_SQL: &str = "SELECT t.mission_id,t.run_id,t.step_id,t.contra
                 t.state AS task_state,t.revision AS task_revision,s.state AS step_state,
                 s.revision AS step_revision,a.assignment_epoch,a.revision AS assignment_revision,
                 sess.session_id,a.role_version_id,r.workflow_version_id,b.requested_model_profile_version_id,
+                w.content_hash AS definition_hash,s.definition_node_id,s.step_attempt,
                 b.allowed_model_policy_hash,b.schema_version AS bundle_schema,c.manifest_id,
                 c.content_hash AS context_hash,c.schema_version AS context_schema,c.base_session_revision,
                 cr.command_type='StartRun' AS workflow_entry
@@ -346,19 +353,30 @@ fn read_binding(
     if row.task_state != "ready" || row.step_state != "ready" {
         return Err(invalid("task and workflow step must both be ready"));
     }
-    require_task_allows_agent(conn, config, envelope.aggregate_id)?;
+    let definition =
+        read_agent_task_definition(conn, config, row.definition_hash.parse()?, &row.node)?;
     let project = envelope
         .project_id
         .ok_or_else(|| invalid("task project is required"))?;
-    row.role_model_policy =
-        PinnedRolePolicy::resolve(conn, config, (&row.role_version, prep.assignment_id), project)?;
-    if row.workflow_entry || row.role_model_policy.is_some() {
-        row.configured_profile = Some(configured_profile(
-            conn,
-            daemon,
-            &row.profile_version,
-            project,
-        )?);
+    let policy = PinnedRolePolicy::resolve(
+        conn,
+        config,
+        (&row.role_version, prep.assignment_id),
+        project,
+    )?;
+    if row.workflow_entry || policy.is_some() {
+        let profile = configured_profile(conn, daemon, &row.profile_version, project)?;
+        if let Some(policy) = policy {
+            let constraints = policy.constraints(
+                conn,
+                (daemon.authority_generation, project),
+                &profile,
+                &definition,
+                (&row.node, row.step_attempt),
+            )?;
+            row.role_model_policy = Some((policy, constraints));
+        }
+        row.configured_profile = Some(profile);
     }
     Ok(row)
 }
@@ -489,11 +507,11 @@ fn verify_bundle_document(
             "configured task profile digest differs from its selected version".to_owned(),
         ));
     }
-    if let Some(policy) = &binding.role_model_policy {
+    if let Some((policy, constraints)) = &binding.role_model_policy {
         let profile = binding.configured_profile.as_ref().ok_or_else(|| {
             StoreError::InvariantViolation("missing profile for a pinned role policy".to_owned())
         })?;
-        policy.verify_bundle(profile, bundle)?;
+        policy.verify_bundle(profile, bundle, constraints)?;
     }
     let bundle_identity = json!({
         "schema_version": binding.bundle_schema,
@@ -575,6 +593,10 @@ pub(crate) fn queue_tx(
     let assignee = agent_id(envelope)?;
     let binding = read_binding(tx, config, daemon, command, assignee)?;
     crate::task_bundle::require_selected_bundle(tx, command, assignee)?;
+    if binding.role_model_policy.is_some() {
+        let bundle = read_document(tx, config, prep.effective_bundle_hash)?;
+        verify_bundle_document(command, assignee, &binding, &bundle)?;
+    }
     let run = binding.run.parse::<RunId>().map_err(|_| {
         StoreError::InvariantViolation("invalid run identity for ready task".to_owned())
     })?;

@@ -7,7 +7,8 @@ use serde::Deserialize;
 use serde_json::Value;
 use unleash_domain::{AgentId, DaemonMode, InvocationId, Revision, Sha256Digest, TimestampMs};
 use unleash_protocol::{
-    CommandEnvelope, CommandReceipt, canonical_sha256, canonicalize_to_vec, compute_command_digest_v2,
+    CommandEnvelope, CommandReceipt, canonical_sha256, canonicalize_to_vec,
+    compute_command_digest_v2,
 };
 use uuid::Uuid;
 
