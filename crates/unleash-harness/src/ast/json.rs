@@ -84,6 +84,7 @@ pub(super) fn read(bytes: &[u8]) -> Result<Json<'_>, DecodeError> {
     .deserialize(&mut deserializer)
     .map_err(|error| match rejection {
         Some(Rejection::DuplicateKey) => DecodeError::DuplicateKey {
+            pointer: String::new(),
             line: error.line(),
             column: error.column(),
         },
