@@ -403,6 +403,11 @@ body,
   gap: var(--space-3);
 }
 
+.workflow-run-panel :is(:focus-visible, [data-focus-visible]) {
+  outline: 2px solid var(--ovpt-focus);
+  outline-offset: 2px;
+}
+
 .workflow-run-form .control-button:disabled,
 .workflow-run-list .control-button:disabled {
   opacity: 0.6;
