@@ -675,7 +675,10 @@ fn t_f012_015_preparation_refusal_rejects_foreign_request_proof() -> TestResult 
         .ok_or("durable generation decision missing")?;
     assert_eq!(before.state, ActionState::Authorized);
     assert_eq!(before.evaluation_id, decision.evaluation_id);
-    assert_eq!(decision.payload_digest, admission.inputs.probe.payload_digest());
+    assert_eq!(
+        decision.payload_digest,
+        admission.inputs.probe.payload_digest()
+    );
 
     let proof = foreign_generation_request_proof(&decision)?;
     assert_eq!(proof.action_id(), decision.action_id);

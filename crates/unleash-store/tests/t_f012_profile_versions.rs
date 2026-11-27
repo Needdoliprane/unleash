@@ -5,7 +5,8 @@
 )]
 
 use generation_fixture::{
-    PROFILE, actor, generation_permission, generation_policy, prepare, probe_command, publish, request,
+    PROFILE, actor, generation_permission, generation_policy, prepare, probe_command, publish,
+    request,
 };
 use serde_json::{Value, json};
 use std::sync::{

@@ -184,9 +184,9 @@ pub(super) fn generation_permission(
     store: &UnleashStore,
     caller: &CallerAuthority,
 ) -> unleash_domain::ReceiptId {
+    use fixture_store::{ProviderProbeMandateChange, ProviderProbeMandateIssue};
     use unleash_domain::{DataLocality, MicrosAmount, TimestampMs};
     use unleash_protocol::{ProviderTestLimits, ProviderTestPhase};
-    use fixture_store::{ProviderProbeMandateChange, ProviderProbeMandateIssue};
     let grant = ProviderProbeMandateChange::Issue(ProviderProbeMandateIssue {
         principal_id: ActorId::new("profile-user").unwrap(),
         profile_id: PROFILE,

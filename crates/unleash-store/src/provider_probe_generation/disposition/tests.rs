@@ -1,6 +1,6 @@
 //! Exercise the preparation disposition transaction with a held `SQLite` admission.
 
-use super::{StoreError, UnleashStore, WriteCriticality, dispose};
+use super::{UnleashStore, WriteCriticality, dispose};
 use crate as fixture_store;
 use crate::{
     AdmissionCommit, AdmissionUnit, BrokerActionSnapshot, BrokerPhase, CommitOutcome,
@@ -56,7 +56,14 @@ fn t_f012_015_preparation_disposition_releases_the_reservation_once() -> TestRes
     let original_admission = Arc::clone(&admission.original);
     let proof_digest = Sha256Digest::from_bytes(b"fixture preparation refusal proof");
     let cursor = store.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
-        dispose(tx, &config, now, &original_admission, &decision, proof_digest)
+        dispose(
+            tx,
+            &config,
+            now,
+            &original_admission,
+            &decision,
+            proof_digest,
+        )
     })?;
 
     let after = store
@@ -94,7 +101,13 @@ fn t_f012_015_preparation_disposition_releases_the_reservation_once() -> TestRes
         .ok_or("generation action missing after replay")?;
     assert_eq!(replayed, after);
     assert_eq!(
-        read_generation_refusal(&store, &original, &replayed, &admission.commit, request_digest)?,
+        read_generation_refusal(
+            &store,
+            &original,
+            &replayed,
+            &admission.commit,
+            request_digest
+        )?,
         closed
     );
     assert!(store.execution_admission_snapshot(pool)?.active.is_empty());

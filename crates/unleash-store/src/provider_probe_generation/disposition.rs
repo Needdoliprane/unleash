@@ -136,7 +136,9 @@ impl ManagedGenerationAdmission {
     }
 }
 
-fn preparation_proof_digest(proof: &OllamaChatPreparationRefusal) -> Result<Sha256Digest, StoreError> {
+fn preparation_proof_digest(
+    proof: &OllamaChatPreparationRefusal,
+) -> Result<Sha256Digest, StoreError> {
     let OllamaChatPreparationRefusalReason::InvalidUserPrompt = proof.reason() else {
         return Err(unavailable("motif de refus de préparation inconnu"));
     };
