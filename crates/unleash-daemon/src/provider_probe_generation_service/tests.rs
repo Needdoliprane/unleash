@@ -15,7 +15,7 @@ use crate::subscriptions::{InternalEventSubscription, SubscriptionHub};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::{
-    Arc, Mutex, RwLock,
+    Arc, Mutex, OnceLock, RwLock,
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use std::time::Duration;
@@ -585,6 +585,175 @@ fn t_f012_015_start_publishes_managed_generation_in_commit_order() -> TestResult
     };
     assert_eq!(delivered, events);
     assert_probe_reservation_released(store, probe)
+}
+
+#[test]
+fn t_f012_015_start_hands_off_the_same_prepared_probe_once() -> TestResult {
+    let fixture = GenerationEnvironment::new()?;
+    let store = &fixture.store;
+    let caller = &fixture.caller;
+    let command = generation_command(store, caller)?;
+    let listener = recorded_service(store, caller)?;
+    let accepted = store
+        .commit_provider_generation_preparation(&command, caller)?
+        .receipt()
+        .clone();
+    let cursor = accepted.event_cursor;
+    let state = fixture.runtime_state(cursor)?;
+    let probe = ProviderProbeId::from_uuid(command.aggregate_id);
+    let action = store
+        .inspect_provider_probe(probe)?
+        .ok_or("generation preparation missing")?
+        .context
+        .action_id;
+    let calls = Arc::new(AtomicUsize::new(0));
+    fixture.clock.advance_ms(1);
+
+    let staged = run_start_job_with_fixture(&fixture, &state, &command, listener.clone(), &calls)?
+        .ok_or("the start job did not stage the verified placement")?;
+    let completed = store
+        .inspect_broker_action(action)?
+        .ok_or("generation action missing after placement")?;
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "start must hand off staged placement {staged} once, action is {:?}",
+        completed.state
+    );
+    assert_eq!(completed.state, ActionState::ObservedSuccess);
+    let events = generation_start_events(store, cursor)?;
+    assert_generation_start_completed(&events, probe, &completed)?;
+    assert_probe_reservation_released(store, probe)?;
+
+    let profile = store
+        .get_provider_profile_snapshot(PROFILE_ID, 1, command.project_id)?
+        .value
+        .ok_or("configured profile missing")?;
+    let mut generations = profile
+        .observations
+        .iter()
+        .filter(|summary| summary.phase == ProviderTestPhase::GenerationProbe);
+    let generation = generations
+        .next()
+        .ok_or("durable generation result missing")?;
+    assert!(generations.next().is_none());
+    assert_eq!(generation.status, LocalValidationStatus::GenerationObserved);
+    assert_eq!(generation.probe_id, probe);
+    assert_eq!(
+        Some(generation.result_ref.as_str()),
+        accepted.result_ref.as_deref()
+    );
+    assert_eq!(generation.observed_at_ms, store.config().clock.now_ms());
+
+    let replay = CommandEnvelope {
+        request_id: RequestId::from_u128(0xf012_0532),
+        ..command
+    };
+    fixture.clock.advance_ms(1);
+    assert_eq!(
+        store.commit_provider_generation_preparation(&replay, caller)?,
+        unleash_store::CommitOutcome::IdempotentReplay(accepted)
+    );
+    assert!(run_start_job_with_fixture(&fixture, &state, &replay, listener, &calls)?.is_none());
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(store.inspect_broker_action(action)?, Some(completed));
+    assert_eq!(generation_start_events(store, cursor)?, events);
+    assert_probe_reservation_released(store, probe)
+}
+
+fn run_start_job_with_fixture(
+    fixture: &GenerationEnvironment,
+    state: &Arc<DaemonRuntimeState>,
+    command: &CommandEnvelope,
+    listener: ManagedProviderListener,
+    calls: &Arc<AtomicUsize>,
+) -> TestResult<Option<Uuid>> {
+    let activity = Arc::new(
+        state
+            .broker_activity
+            .admit()
+            .ok_or("fixture broker closed")?,
+    );
+    let transport = fixture_generation_transport(
+        Arc::clone(&fixture.store),
+        FixtureGenerationOutcome::ObservedWithCount(Arc::clone(calls)),
+    );
+    let staged = Arc::new(OnceLock::new());
+    let placement = Arc::clone(&staged);
+    let _ = fixture.runtime.block_on(super::run_start_job(
+        state,
+        command,
+        &fixture.caller,
+        &activity,
+        move |store, command, caller| {
+            if store
+                .read_waiting_managed_generation(command, caller)?
+                .is_none()
+            {
+                return Ok(None);
+            }
+            let listener = ManagedProviderListener {
+                observed_at: store.config().clock.now_ms(),
+                ..listener
+            };
+            let evidence =
+                store.stage_managed_provider_generation_placement(command, caller, listener)?;
+            assert!(
+                store
+                    .read_waiting_managed_generation(command, caller)?
+                    .is_none(),
+                "the probe must have its proof before the placement adapter returns"
+            );
+            assert!(placement.set(evidence).is_ok());
+            Ok(Some(super::PlacedGeneration {
+                evidence,
+                prepare: Some(|_: &ManagedGenerationAdmission, _: &AuthorizationDecision| Ok(())),
+            }))
+        },
+        move |(), admission, dispatch, handoff| transport(admission, dispatch, handoff),
+    ))?;
+    Ok(staged.get().copied())
+}
+
+fn generation_start_events(
+    store: &UnleashStore,
+    cursor: EventCursor,
+) -> TestResult<Vec<EventEnvelope>> {
+    let ReadEventsOutcome::Events { events, .. } =
+        store.read_events(cursor.stream_id, cursor.sequence, 64, None)?
+    else {
+        return Err("generation journal stream unavailable".into());
+    };
+    Ok(events)
+}
+
+fn assert_generation_start_completed(
+    events: &[EventEnvelope],
+    probe: ProviderProbeId,
+    action: &BrokerActionSnapshot,
+) -> TestResult {
+    let [requested, admitted, authorized, dispatched, observed] = events else {
+        return Err("expected five ordered generation events".into());
+    };
+    assert_eq!(requested.event_type, "ActionAuthorizationRequested");
+    assert_eq!(admitted.event_type, "ProviderProbeAdmitted");
+    assert_eq!(admitted.aggregate_id, probe.as_uuid());
+    assert_eq!(authorized.event_type, "ActionAuthorized");
+    assert_eq!(dispatched.event_type, "ActionDispatchCommitted");
+    assert_eq!(observed.event_type, "ActionObserved");
+    for event in [requested, authorized, dispatched, observed] {
+        assert_eq!(event.aggregate_id, action.action_id.as_uuid());
+        assert_eq!(
+            event.payload.get("evaluation_id"),
+            Some(&json!(action.evaluation_id))
+        );
+    }
+    let dispatch = action.dispatch_id.ok_or("generation dispatch missing")?;
+    for event in [dispatched, observed] {
+        assert_eq!(event.payload.get("dispatch_id"), Some(&json!(dispatch)));
+    }
+    assert_eq!(observed.sequence, action.last_event_cursor.sequence);
+    Ok(())
 }
 
 struct GenerationStartEvents {
@@ -1171,6 +1340,7 @@ impl ActionExecutorPort for GenerationDispatchExecutor {
 enum FixtureGenerationOutcome {
     Observed,
     ObservedAfterPublication(Arc<AsyncMutex<GenerationStartEvents>>),
+    ObservedWithCount(Arc<AtomicUsize>),
     OutcomeUnknown,
     OutcomeUnknownAfterStaging,
 }
@@ -1210,6 +1380,9 @@ impl ActionExecutorPort for GenerationObservationExecutor {
         resolved_secrets: &'a [ResolvedSecret],
     ) -> BoxFuture<'a, Result<ActionExecutionResult, ActionExecutionFailure>> {
         Box::pin(async move {
+            if let FixtureGenerationOutcome::ObservedWithCount(calls) = &self.outcome {
+                calls.fetch_add(1, Ordering::SeqCst);
+            }
             assert_eq!(intent.action_id, self.authorized.action_id);
             assert_eq!(decision.evaluation_id, self.authorized.evaluation_id);
             assert!(resolved_secrets.is_empty());
