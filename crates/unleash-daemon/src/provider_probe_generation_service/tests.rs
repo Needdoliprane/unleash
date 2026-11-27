@@ -525,6 +525,10 @@ fn t_f012_015_start_publishes_managed_generation_in_commit_order() -> TestResult
             caller,
             activity,
             move |store: &UnleashStore, command: &CommandEnvelope, caller: &CallerAuthority| {
+                let listener = ManagedProviderListener {
+                    observed_at: store.config().clock.now_ms(),
+                    ..listener
+                };
                 let evidence =
                     store.stage_managed_provider_generation_placement(command, caller, listener)?;
                 Ok::<_, ProviderServiceLaunchError>(Some((evidence, transport)))
