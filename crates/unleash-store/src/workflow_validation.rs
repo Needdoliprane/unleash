@@ -70,7 +70,9 @@ pub(crate) fn insert_tx(
     let catalogue = report.catalogue_snapshot_ref;
     if payload.draft_id != report.draft_id
         || payload.draft_revision != report.draft_revision
-        || payload.catalogue_snapshot_ref.is_some_and(|reference| reference != catalogue)
+        || payload
+            .catalogue_snapshot_ref
+            .is_some_and(|reference| reference != catalogue)
     {
         return Err(invalid("Entrées du rapport incohérentes avec la commande"));
     }
@@ -125,7 +127,9 @@ fn validate_manifest_jcs(manifest_jcs: &[u8]) -> Result<(), StoreError> {
     let json = std::str::from_utf8(manifest_jcs).map_err(|_| invalid_manifest())?;
     let value = parse_json_value_strict(json).map_err(|_| invalid_manifest())?;
     let canonical = canonicalize_to_vec(&value).map_err(|_| invalid_manifest())?;
-    if value.as_object().is_none_or(serde_json::Map::is_empty) || canonical.as_slice() != manifest_jcs {
+    if value.as_object().is_none_or(serde_json::Map::is_empty)
+        || canonical.as_slice() != manifest_jcs
+    {
         return Err(invalid_manifest());
     }
     Ok(())
