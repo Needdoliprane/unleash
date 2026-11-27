@@ -32,8 +32,8 @@ use unleash_domain::{
 use unleash_model_router::{
     ollama::{OllamaOutcome, OllamaStream},
     ollama_transport::{
-        OllamaChatError, OllamaChatExecution, OllamaChatObservation, OllamaChatObservationPort,
-        OllamaChatResult,
+        FrozenOllamaChatRequest, OllamaChatError, OllamaChatExecution, OllamaChatObservation,
+        OllamaChatObservationPort, OllamaChatResult,
     },
     transport::BrokerDispatch,
 };
@@ -42,7 +42,7 @@ use unleash_protocol::{
     ProviderTestPhase, ReceiptState, canonical_sha256,
 };
 use unleash_store::{
-    AdmissionUnit, AggregateKind, BrokerActionReceipt, BrokerActionSnapshot,
+    AdmissionCommit, AdmissionUnit, AggregateKind, BrokerActionReceipt, BrokerActionSnapshot,
     BrokerAuthorizationCause, BrokerAuthorizationDecision, BrokerAuthorizationOutcome,
     BrokerEvaluation, BrokerExecutor, BrokerPhase, BrokerPhaseRequest, CallerAuthority, CallerRole,
     CommandMutation, CommitCommandRequest, ExecutionPoolSettings, LocalValidationStatus,
@@ -637,6 +637,167 @@ impl GenerationStartEvents {
         }
         Ok(())
     }
+}
+
+#[test]
+fn t_f012_015_constructor_refusal_disposes_admitted_generation_without_dispatch() -> TestResult {
+    let fixture = StagedGenerationFixture::new()?;
+    let store = &fixture.store;
+    let probe = ProviderProbeId::from_uuid(fixture.command.aggregate_id);
+    let action = store
+        .inspect_provider_probe(probe)?
+        .ok_or("staged probe context missing")?
+        .context
+        .action_id;
+    let original = store
+        .inspect_broker_action(action)?
+        .ok_or("staged generation action missing")?;
+    assert_eq!(original.state, ActionState::Authorizing);
+    let accepted = store
+        .lookup_provider_validation_command(&fixture.command, &fixture.caller)?
+        .ok_or("generation preparation receipt missing")?;
+
+    let exchanges = Arc::new(AtomicUsize::new(0));
+    let exchange_calls = Arc::clone(&exchanges);
+    let exchange =
+        fixture_generation_transport(Arc::clone(store), FixtureGenerationOutcome::Observed);
+    let mut admitted = None;
+    fixture.clock.advance_ms(1);
+    let execution = fixture.runtime.block_on(super::continue_staged_generation(
+        store,
+        &fixture.command,
+        &fixture.caller,
+        fixture.evidence,
+        |admission, dispatch, handoff| {
+            assert_eq!(dispatch.action, action);
+            admitted = Some(admission.commit.clone());
+            let request = Err::<FrozenOllamaChatRequest, _>(OllamaChatError::InvalidRequest);
+            Box::pin(async move {
+                let _request = request?;
+                exchange_calls.fetch_add(1, Ordering::SeqCst);
+                exchange(admission, dispatch, handoff).await
+            })
+        },
+    ));
+    let admitted = admitted.ok_or("refused constructor did not reach the admission")?;
+    assert_eq!(admitted.unit, AdmissionUnit::Probe(probe));
+    assert!(execution.is_err(), "constructor refusal must return an error");
+    assert_eq!(exchanges.load(Ordering::SeqCst), 0);
+    let after = store
+        .inspect_broker_action(action)?
+        .ok_or("generation action missing after refusal")?;
+    assert_eq!(after.evaluation_id, original.evaluation_id);
+    assert_eq!(after.intent_digest, original.intent_digest);
+    assert!(after.dispatch_id.is_none());
+    assert_generation_has_no_dispatch(store, action)?;
+
+    assert_probe_reservation_released(store, probe)?;
+    assert_eq!(after.state, ActionState::Denied);
+    let closed = read_generation_refusal(store, &original, &after, &admitted)?;
+    let pool = store.global_execution_pool_id()?;
+    assert!(store.execution_admission_snapshot(pool)?.active.is_empty());
+
+    fixture.clock.advance_ms(1);
+    let replay = CommandEnvelope {
+        request_id: RequestId::from_u128(0xf012_0531),
+        ..fixture.command.clone()
+    };
+    assert_eq!(
+        store.commit_provider_generation_preparation(&replay, &fixture.caller)?,
+        unleash_store::CommitOutcome::IdempotentReplay(accepted)
+    );
+    assert!(
+        store
+            .read_waiting_managed_generation(&replay, &fixture.caller)?
+            .is_none()
+    );
+    let replayed = store
+        .inspect_broker_action(action)?
+        .ok_or("generation action missing after replay")?;
+    assert_eq!(replayed, after);
+    assert_eq!(
+        read_generation_refusal(store, &original, &replayed, &admitted)?,
+        closed
+    );
+    assert!(store.execution_admission_snapshot(pool)?.active.is_empty());
+    assert_generation_has_no_dispatch(store, action)?;
+    assert_probe_reservation_released(store, probe)
+}
+
+fn assert_generation_has_no_dispatch(store: &UnleashStore, action: ActionId) -> TestResult {
+    let absent: bool = store.read_snapshot(|conn, _| {
+        Ok(conn.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM action_dispatches WHERE action_id=?1)
+               AND NOT EXISTS(SELECT 1 FROM broker_dispatches WHERE action_id=?1)
+               AND NOT EXISTS(SELECT 1 FROM broker_phase_records WHERE action_id=?1
+                   AND (phase_key='dispatch' OR phase_key LIKE 'observation:%'))",
+            [action.to_string()],
+            |row| row.get(0),
+        )?)
+    })?;
+    assert!(absent, "constructor refusal must precede any durable dispatch");
+    Ok(())
+}
+
+fn read_generation_refusal(
+    store: &UnleashStore,
+    original: &BrokerActionSnapshot,
+    after: &BrokerActionSnapshot,
+    admission: &AdmissionCommit,
+) -> TestResult<(EventEnvelope, i64)> {
+    let AdmissionUnit::Probe(probe) = admission.unit else {
+        return Err("constructor refusal did not belong to a generation probe".into());
+    };
+    let start = original.last_event_cursor;
+    let ReadEventsOutcome::Events { events, .. } =
+        store.read_events(start.stream_id, start.sequence, 64, None)?
+    else {
+        return Err("generation refusal event stream unavailable".into());
+    };
+    let mut events = events
+        .into_iter()
+        .filter(|event| event.aggregate_id == original.action_id.as_uuid());
+    let authorized = events.next().ok_or("generation authorization missing")?;
+    let refusal = events.next().ok_or("durable constructor refusal missing")?;
+    assert!(events.next().is_none());
+    assert_eq!(authorized.event_type, "ActionAuthorized");
+    assert!(refusal.sequence > authorized.sequence);
+    assert_eq!(refusal.aggregate_revision, after.revision);
+    assert!(!matches!(
+        refusal.event_type.as_str(),
+        "ActionDispatchCommitted" | "ActionObserved"
+    ));
+    for (key, expected) in [
+        ("probe_id", json!(probe)),
+        ("action_id", json!(original.action_id)),
+        ("evaluation_id", json!(original.evaluation_id)),
+        ("intent_digest", json!(original.intent_digest)),
+        ("reservation_id", json!(admission.reservation_id)),
+        ("lease_id", json!(admission.lease.lease_id)),
+        ("fence", json!(admission.lease.fence)),
+    ] {
+        assert_eq!(refusal.payload.get(key), Some(&expected), "{key}");
+    }
+
+    let (probe_state, lease, released_at): (String, String, Option<i64>) =
+        store.read_snapshot(|conn, _| {
+            Ok(conn.query_row(
+                "SELECT p.state, l.state, r.released_at_ms FROM provider_probes p
+                 JOIN resource_leases l ON l.owner_type='provider_probe' AND l.owner_id=p.probe_id
+                 JOIN capacity_reservations r
+                   ON r.owner_type='provider_probe' AND r.owner_id=p.probe_id
+                 WHERE p.probe_id=?1 AND l.lease_id=?2 AND r.reservation_id=?3",
+                rusqlite::params![
+                    probe.to_string(),
+                    admission.lease.lease_id.to_string(),
+                    admission.reservation_id.to_string()
+                ],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?)
+        })?;
+    assert_eq!(probe_state, "ended");
+    assert_eq!(lease, "released");
+    Ok((refusal, released_at.ok_or("reservation release time missing")?))
 }
 
 #[test]
