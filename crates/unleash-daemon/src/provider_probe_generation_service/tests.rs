@@ -502,6 +502,26 @@ fn recorded_service(
             confinement_digest: context.plan.confinement_digest,
         },
     )?;
+    let proof = fixture_service_attestation(store, &context)?;
+    let child = proof.child.clone();
+    let dispatch_id = permit.dispatch_id();
+    store.commit_provider_service_launch_observation(
+        context.launch_id,
+        dispatch_id,
+        ProviderServiceLaunchOutcome::Attested(Box::new(proof)),
+    )?;
+    Ok(ManagedProviderListener {
+        dispatch_id,
+        child,
+        endpoint: "127.0.0.1:11434".parse()?,
+        observed_at: store.config().clock.now_ms(),
+    })
+}
+
+fn fixture_service_attestation(
+    store: &UnleashStore,
+    context: &unleash_store::ProviderServiceLaunchContext,
+) -> Result<ProviderServiceLaunchAttestation, StoreError> {
     let boot_identity = store.read_snapshot(|conn, _| {
         Ok(
             conn.query_row("SELECT boot_identity FROM daemon_state", [], |row| {
@@ -521,24 +541,12 @@ fn recorded_service(
         start_identity: "fixture-child".into(),
         ..host.clone()
     };
-    let proof = ProviderServiceLaunchAttestation {
-        context_digest: canonical_sha256(&context)?,
+    Ok(ProviderServiceLaunchAttestation {
+        context_digest: canonical_sha256(context)?,
         environment_digest: context.plan.environment_digest,
         confinement_digest: context.plan.confinement_digest,
         host,
-        child: child.clone(),
-    };
-    let dispatch_id = permit.dispatch_id();
-    store.commit_provider_service_launch_observation(
-        context.launch_id,
-        dispatch_id,
-        ProviderServiceLaunchOutcome::Attested(Box::new(proof)),
-    )?;
-    Ok(ManagedProviderListener {
-        dispatch_id,
         child,
-        endpoint: "127.0.0.1:11434".parse()?,
-        observed_at: store.config().clock.now_ms(),
     })
 }
 
