@@ -24,11 +24,11 @@ use unleash_store::{
     AdmissionUnit, AggregateKind, BrokerActionSnapshot, BrokerAuthorizationCause,
     BrokerAuthorizationDecision, BrokerAuthorizationOutcome, BrokerEvaluation, BrokerExecutor,
     BrokerPhase, BrokerPhaseRequest, CallerAuthority, CallerRole, CommandMutation,
-    CommitCommandRequest, ExecutionPoolSettings, ManagedGenerationAdmission, ManagedProviderListener,
-    PLACEMENT_OBSERVER_PRINCIPAL, PolicyIsolationMode, PolicyScopeKind, ProviderProbeMandateChange,
-    ProviderProbeMandateIssue, ProviderServiceLaunchAttestation, ProviderServiceLaunchFingerprint,
-    ProviderServiceLaunchOutcome, ProviderServiceProcessIdentity, ReadEventsOutcome, SettingsPatch,
-    SettingsScopeKind, StoreConfig, StoreError, UnleashStore,
+    CommitCommandRequest, ExecutionPoolSettings, ManagedGenerationAdmission,
+    ManagedProviderListener, PLACEMENT_OBSERVER_PRINCIPAL, PolicyIsolationMode, PolicyScopeKind,
+    ProviderProbeMandateChange, ProviderProbeMandateIssue, ProviderServiceLaunchAttestation,
+    ProviderServiceLaunchFingerprint, ProviderServiceLaunchOutcome, ProviderServiceProcessIdentity,
+    ReadEventsOutcome, SettingsPatch, SettingsScopeKind, StoreConfig, StoreError, UnleashStore,
 };
 use unleash_testkit::{ManualClock, local_test_dir};
 use uuid::Uuid;
@@ -256,10 +256,7 @@ impl GenerationFixture {
         let evidence =
             store.stage_managed_provider_generation_placement(&command, &caller, listener)?;
         let (admission, decision) = crate::execution_scheduler::schedule_managed_generation(
-            &store,
-            &command,
-            &caller,
-            evidence,
+            &store, &command, &caller, evidence,
         )?;
         assert!(matches!(decision, unleash_scheduler::Decision::Admit(_)));
         let admission = admission.ok_or("managed generation admission missing")?;
@@ -324,7 +321,10 @@ fn configure_profile(
     Ok(())
 }
 
-fn prepare_generation(store: &UnleashStore, caller: &CallerAuthority) -> TestResult<CommandEnvelope> {
+fn prepare_generation(
+    store: &UnleashStore,
+    caller: &CallerAuthority,
+) -> TestResult<CommandEnvelope> {
     let authority = store.active_authority_generation()?;
     let pool = ExecutionPoolSettings::default();
     let settings = envelope(
@@ -475,8 +475,11 @@ fn recorded_service(
             cause: BrokerAuthorizationCause::Evaluation,
         },
     };
-    let commit =
-        store.commit_provider_service_launch_broker_phase(&command, caller, authorization.clone())?;
+    let commit = store.commit_provider_service_launch_broker_phase(
+        &command,
+        caller,
+        authorization.clone(),
+    )?;
     let permit = store.commit_provider_service_launch_dispatch(
         &command,
         caller,

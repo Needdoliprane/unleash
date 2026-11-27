@@ -44,9 +44,10 @@ pub(super) async fn authorize_admitted_generation(
     let original =
         tokio::task::spawn_blocking(move || reader.read_managed_generation_authorizing(&handoff))
             .await??;
-    let intent: ActionIntent =
-        serde_json::from_value(serde_json::Value::Object(original.intent().manifest.clone()))
-            .map_err(|_| StoreError::EvidenceUnavailable("intention de génération illisible".into()))?;
+    let intent: ActionIntent = serde_json::from_value(serde_json::Value::Object(
+        original.intent().manifest.clone(),
+    ))
+    .map_err(|_| StoreError::EvidenceUnavailable("intention de génération illisible".into()))?;
     let policy = initial_policy(&original)?;
     let authority = effective_authority(&original, &intent, policy.isolation_mode)?;
     let evaluation = original.evaluation();
@@ -124,10 +125,10 @@ fn effective_authority(
     isolation_mode: IsolationMode,
 ) -> Result<EffectiveAuthority, StoreError> {
     // The Store bound these resources to the exact profile and managed placement.
-    let [NormalizedResourceRef::ModelTarget { .. }, NormalizedResourceRef::NetworkEndpoint {
-        host,
-        ..
-    }] = intent.resource_refs.as_slice()
+    let [
+        NormalizedResourceRef::ModelTarget { .. },
+        NormalizedResourceRef::NetworkEndpoint { host, .. },
+    ] = intent.resource_refs.as_slice()
     else {
         return Err(StoreError::EvidenceUnavailable(
             "destination de génération managée absente".into(),
@@ -229,8 +230,10 @@ impl BrokerJournalPort for GenerationDecisionJournal {
                             return Err(BrokerJournalError);
                         }
                         let revision = continuation.decision_revision.ok_or(BrokerJournalError)?;
-                        let transport =
-                            admission.inputs.managed_transport.ok_or(BrokerJournalError)?;
+                        let transport = admission
+                            .inputs
+                            .managed_transport
+                            .ok_or(BrokerJournalError)?;
                         store
                             .commit_managed_generation_dispatch(
                                 &admission.commit,

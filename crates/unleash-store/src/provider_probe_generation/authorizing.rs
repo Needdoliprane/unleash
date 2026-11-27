@@ -267,7 +267,10 @@ fn read_original_intent(
              WHERE i.action_id=?1 AND e.evaluation_id=?2 AND e.ordinal=1
                AND e.state='authorizing' AND e.previous_evaluation_id IS NULL
                AND NOT EXISTS(SELECT 1 FROM action_dispatches d WHERE d.action_id=i.action_id)",
-            params![action.action_id.to_string(), action.evaluation_id.to_string()],
+            params![
+                action.action_id.to_string(),
+                action.evaluation_id.to_string()
+            ],
             |row| row.get(0),
         )
         .optional()?
@@ -307,15 +310,11 @@ fn read_managed_authorizing(
     now: TimestampMs,
     admission: AdmissionCommit,
 ) -> Result<ManagedGenerationAuthorizing, StoreError> {
-    let inputs = admitted_chat_inputs_at_state(
-        tx,
-        config,
-        now,
-        &admission,
-        true,
-        ActionState::Authorizing,
-    )?;
-    let transport = inputs.managed_transport.ok_or_else(authorizing_unavailable)?;
+    let inputs =
+        admitted_chat_inputs_at_state(tx, config, now, &admission, true, ActionState::Authorizing)?;
+    let transport = inputs
+        .managed_transport
+        .ok_or_else(authorizing_unavailable)?;
     let daemon = read_daemon_state_conn(tx)?;
     let action = crate::broker_writer::inspect_action_conn(tx, inputs.probe.context.action_id)?
         .ok_or_else(authorizing_unavailable)?;
