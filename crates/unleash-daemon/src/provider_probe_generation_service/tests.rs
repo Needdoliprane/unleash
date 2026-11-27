@@ -7,12 +7,14 @@ use super::{
     },
 };
 use crate::auth::{AuthenticatedSession, Capability};
+use crate::broker_activity::BrokerActivity;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicUsize, Ordering},
 };
+use tokio::sync::watch;
 use unleash_action_broker::{
     ActionBrokerError, ActionExecutionFailure, ActionExecutionResult, ActionExecutorPort,
     ActionIntent, AuthorizationDecision, AuthorizationOutcome, BoxFuture,
@@ -334,6 +336,146 @@ fn t_f012_015_staged_generation_is_admitted_and_read_back() -> TestResult {
     assert_eq!(generation.observed_at_ms, observed_at);
     assert_probe_reservation_released(store, probe)?;
     assert!(store.execution_admission_snapshot(pool)?.active.is_empty());
+    Ok(())
+}
+
+#[test]
+fn t_f012_015_start_continues_only_a_ready_undrained_placement() -> TestResult {
+    let fixture = StagedGenerationFixture::new()?;
+    assert_placement_skips_generation(&fixture, None, false)?;
+    let draining = StagedGenerationFixture::new()?;
+    assert_placement_skips_generation(&draining, Some(draining.evidence), true)?;
+
+    let store = &fixture.store;
+    let probe = ProviderProbeId::from_uuid(fixture.command.aggregate_id);
+    let action = store
+        .inspect_provider_probe(probe)?
+        .ok_or("staged probe context missing")?
+        .context
+        .action_id;
+    let original = store
+        .inspect_broker_action(action)?
+        .ok_or("staged probe intention missing")?;
+    let activity = BrokerActivity::new();
+    let activity = Arc::new(activity.admit().ok_or("fixture broker is closed")?);
+    let active = Arc::downgrade(&activity);
+    let (_drain_started, drain) = watch::channel(false);
+
+    fixture.clock.advance_ms(1);
+    let observed_at = store.config().clock.now_ms();
+    let transport =
+        fixture_generation_transport(Arc::clone(store), FixtureGenerationOutcome::Observed);
+    let execution = fixture
+        .runtime
+        .block_on(super::continue_after_placement(
+            store,
+            &fixture.command,
+            &fixture.caller,
+            Some(fixture.evidence),
+            &drain,
+            activity,
+            move |admission, dispatch, handoff| {
+                let execution = transport(admission, dispatch, handoff);
+                Box::pin(async move {
+                    assert!(active.upgrade().is_some());
+                    let outcome = execution.await;
+                    assert!(active.upgrade().is_some());
+                    outcome
+                })
+            },
+        ))?
+        .ok_or("ready placement did not reach generation")?;
+    let receipt = execution.receipt?;
+    let native = execution
+        .result
+        .ok_or("ready placement did not produce a generation result")?
+        .observation;
+    assert_eq!(receipt.state, ActionState::ObservedSuccess);
+    assert_eq!(receipt.action_id, action);
+    assert_eq!(receipt.evaluation_id, original.evaluation_id);
+    assert_eq!(receipt.dispatch_id, native.dispatch_id);
+    assert_eq!(receipt.output_digest, Some(native.outcome_digest));
+    let observed = store
+        .inspect_broker_action(action)?
+        .ok_or("generation action missing after completion")?;
+    assert_eq!(observed.state, ActionState::ObservedSuccess);
+    assert_eq!(observed.evaluation_id, original.evaluation_id);
+    assert_eq!(observed.dispatch_id, Some(receipt.dispatch_id));
+    assert_generation_observation_event(
+        store,
+        &original.last_event_cursor,
+        &observed.last_event_cursor,
+        &ManagedGenerationObservation {
+            schema_version: 1,
+            action_id: action,
+            dispatch_id: native.dispatch_id,
+            request_digest: native.request_digest,
+            response_digest: native.response_digest,
+            outcome_digest: native.outcome_digest,
+            observed_at_ms: observed_at,
+        },
+    )?;
+
+    let profile = store
+        .get_provider_profile_snapshot(PROFILE_ID, 1, fixture.command.project_id)?
+        .value
+        .ok_or("configured profile missing")?;
+    let mut generations = profile
+        .observations
+        .iter()
+        .filter(|summary| summary.phase == ProviderTestPhase::GenerationProbe);
+    let generation = generations
+        .next()
+        .ok_or("durable generation result missing")?;
+    assert!(generations.next().is_none());
+    assert_eq!(generation.probe_id, probe);
+    assert_eq!(generation.status, LocalValidationStatus::GenerationObserved);
+    assert_eq!(generation.observed_at_ms, observed_at);
+    assert_probe_reservation_released(store, probe)
+}
+
+fn assert_placement_skips_generation(
+    fixture: &StagedGenerationFixture,
+    placement: Option<Uuid>,
+    draining: bool,
+) -> TestResult {
+    let store = &fixture.store;
+    let probe = ProviderProbeId::from_uuid(fixture.command.aggregate_id);
+    let action = store
+        .inspect_provider_probe(probe)?
+        .ok_or("staged probe context missing")?
+        .context
+        .action_id;
+    let original = store
+        .inspect_broker_action(action)?
+        .ok_or("staged probe intention missing")?;
+    assert_eq!(original.state, ActionState::Authorizing);
+    let pool = store.global_execution_pool_id()?;
+    let before = store.execution_admission_snapshot(pool)?;
+
+    let activity = BrokerActivity::new();
+    let activity = Arc::new(activity.admit().ok_or("fixture broker is closed")?);
+    let (drain_started, drain) = watch::channel(false);
+    drain_started.send_replace(draining);
+    let transport_calls = AtomicUsize::new(0);
+    let execution = fixture.runtime.block_on(super::continue_after_placement(
+        store,
+        &fixture.command,
+        &fixture.caller,
+        placement,
+        &drain,
+        activity,
+        |_, _, _| {
+            transport_calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Err::<OllamaChatExecution, _>(OllamaChatError::Unavailable) })
+        },
+    ));
+    assert_eq!(transport_calls.load(Ordering::SeqCst), 0);
+    assert!(execution?.is_none());
+    assert_eq!(store.inspect_broker_action(action)?, Some(original));
+    let after = store.execution_admission_snapshot(pool)?;
+    assert_eq!(after.token, before.token);
+    assert!(after.active.is_empty());
     Ok(())
 }
 
