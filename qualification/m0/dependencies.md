@@ -8,6 +8,8 @@
 
 ## 1. Environnement d'exécution et commandes reproductibles
 
+Les extraits historiques utilisent `$WORKTREE_ROOT` pour le checkout de qualification et `$CARGO_TARGET_DIR` pour le répertoire de compilation.
+
 | Outil / Plateforme | Version / Valeur observée |
 |---|---|
 | Système hôte | macOS `27.2.1` (`BuildVersion 26B131`), architecture `arm64` |
@@ -177,18 +179,18 @@ Vérifié directement par exécution de `cargo run -p unleash-store --example sp
 
 ### 4.2 Frameworks et bibliothèques dynamiques macOS observés (`otool -L`)
 
-Extrait exact d'`otool -L` sur les 4 binaires produits dans `$CARGO_TARGET_DIR/debug/` :
+Extrait d'`otool -L` sur les 4 binaires produits dans `$CARGO_TARGET_DIR/debug/` :
 
 ```text
-/Users/louis/Library/Caches/unleash/target/g0001-m0-t10/debug/unleashd:
+$CARGO_TARGET_DIR/debug/unleashd:
 	/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation (compatibility version 150.0.0, current version 5027.1.8)
 	/usr/lib/libiconv.2.dylib (compatibility version 7.0.0, current version 7.0.0)
 	/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1359.40.3)
-/Users/louis/Library/Caches/unleash/target/g0001-m0-t10/debug/unleash:
+$CARGO_TARGET_DIR/debug/unleash:
 	/usr/lib/libiconv.2.dylib (compatibility version 7.0.0, current version 7.0.0)
 	/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation (compatibility version 150.0.0, current version 5027.1.8)
 	/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1359.40.3)
-/Users/louis/Library/Caches/unleash/target/g0001-m0-t10/debug/unleash-gui:
+$CARGO_TARGET_DIR/debug/unleash-gui:
 	/System/Library/Frameworks/WebKit.framework/Versions/A/WebKit (compatibility version 1.0.0, current version 625.2.8)
 	/System/Library/Frameworks/ApplicationServices.framework/Versions/A/ApplicationServices (compatibility version 1.0.0, current version 66.0.0)
 	/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics (compatibility version 64.0.0, current version 2050.1.6)
@@ -203,7 +205,7 @@ Extrait exact d'`otool -L` sur les 4 binaires produits dans `$CARGO_TARGET_DIR/d
 	/usr/lib/libiconv.2.dylib (compatibility version 7.0.0, current version 7.0.0)
 	/System/Library/Frameworks/ColorSync.framework/Versions/A/ColorSync (compatibility version 1.0.0, current version 3929.1.5)
 	/System/Library/Frameworks/CoreServices.framework/Versions/A/CoreServices (compatibility version 1.0.0, current version 1226.0.0)
-/Users/louis/Library/Caches/unleash/target/g0001-m0-t10/debug/unleash-process-host:
+$CARGO_TARGET_DIR/debug/unleash-process-host:
 	/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation (compatibility version 150.0.0, current version 5027.1.8)
 	/usr/lib/libiconv.2.dylib (compatibility version 7.0.0, current version 7.0.0)
 	/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1359.40.3)
@@ -1312,7 +1314,7 @@ Exécuté sur copie APFS propre (`$HOME/Library/Caches/unleash/gui-stage/g0001-m
 <summary>Arbre normal du workspace (`cargo tree --workspace --edges normal --format "{p} ({l})"`, 992 lignes)</summary>
 
 ```text
-unleash-browser v0.1.0 (/Volumes/personal_folder/Unleash/.claude/worktrees/g0001-m0-t10/crates/unleash-browser) (Apache-2.0)
+unleash-browser v0.1.0 ($WORKTREE_ROOT/crates/unleash-browser) (Apache-2.0)
 ├── bytes v1.12.1 (MIT)
 ├── fantoccini v0.22.2 (MIT OR Apache-2.0)
 │   ├── base64 v0.23.1 (MIT OR Apache-2.0)
@@ -1576,7 +1578,7 @@ unleash-browser v0.1.0 (/Volumes/personal_folder/Unleash/.claude/worktrees/g0001
 │       └── syn v3.0.10 (MIT OR Apache-2.0) (*)
 ├── tokio v1.54.1 (MIT) (*)
 ├── tracing v0.1.44 (MIT) (*)
-├── unleash-domain v0.1.0 (/Volumes/personal_folder/Unleash/.claude/worktrees/g0001-m0-t10/crates/unleash-domain) (Apache-2.0)
+├── unleash-domain v0.1.0 ($WORKTREE_ROOT/crates/unleash-domain) (Apache-2.0)
 │   ├── hex v0.4.3 (MIT OR Apache-2.0)
 │   ├── serde v1.0.229 (MIT OR Apache-2.0) (*)
 │   ├── serde_json v1.0.154 (MIT OR Apache-2.0) (*)
@@ -1584,7 +1586,7 @@ unleash-browser v0.1.0 (/Volumes/personal_folder/Unleash/.claude/worktrees/g0001
 │   ├── thiserror v2.0.21 (MIT OR Apache-2.0) (*)
 │   └── uuid v1.29.2 (Apache-2.0 OR MIT)
 │       └── serde_core v1.0.229 (MIT OR Apache-2.0)
-├── unleash-protocol v0.1.0 (/Volumes/personal_folder/Unleash/.claude/worktrees/g0001-m0-t10/crates/unleash-protocol) (Apache-2.0)
+├── unleash-protocol v0.1.0 ($WORKTREE_ROOT/crates/unleash-protocol) (Apache-2.0)
 │   ├── chrono v0.4.45 (MIT OR Apache-2.0)
 │   │   ├── iana-time-zone v0.1.65 (MIT OR Apache-2.0)
 │   │   │   └── core-foundation-sys v0.8.7 (MIT OR Apache-2.0)
@@ -1608,12 +1610,12 @@ unleash-browser v0.1.0 (/Volumes/personal_folder/Unleash/.claude/worktrees/g0001
 │   │   │   ├── syn v2.0.119 (MIT OR Apache-2.0) (*)
 │   │   │   └── termcolor v1.4.1 (Unlicense OR MIT)
 │   │   └── uuid v1.29.2 (Apache-2.0 OR MIT) (*)
-│   ├── unleash-domain v0.1.0 (/Volumes/personal_folder/Unleash/.claude/worktrees/g0001-m0-t10/crates/unleash-domain) (Apache-2.0) (*)
+│   ├── unleash-domain v0.1.0 ($WORKTREE_ROOT/crates/unleash-domain) (Apache-2.0) (*)
 │   └── uuid v1.29.2 (Apache-2.0 OR MIT) (*)
 ├── url v2.5.8 (MIT OR Apache-2.0) (*)
 └── uuid v1.29.2 (Apache-2.0 OR MIT) (*)
 
-unleash-cli v0.1.0 (/Volumes/personal_folder/Unleash/.claude/worktrees/g0001-m0-t10/crates/unleash-cli) (Apache-2.0)
+unleash-cli v0.1.0 ($WORKTREE_ROOT/crates/unleash-cli) (Apache-2.0)
 ├── clap v4.6.8 (MIT OR Apache-2.0)
 │   ├── clap_builder v4.6.7 (MIT OR Apache-2.0)
 │   │   ├── anstream v1.0.0 (MIT OR Apache-2.0)
@@ -1635,13 +1637,13 @@ unleash-cli v0.1.0 (/Volumes/personal_folder/Unleash/.claude/worktrees/g0001-m0-
 ├── serde_json v1.0.154 (MIT OR Apache-2.0) (*)
 ├── thiserror v2.0.21 (MIT OR Apache-2.0) (*)
 ├── tokio v1.54.1 (MIT) (*)
-├── unleash-client v0.1.0 (/Volumes/personal_folder/Unleash/.claude/worktrees/g0001-m0-t10/crates/unleash-client) (Apache-2.0)
+├── unleash-client v0.1.0 ($WORKTREE_ROOT/crates/unleash-client) (Apache-2.0)
 │   ├── serde v1.0.229 (MIT OR Apache-2.0) (*)
 │   ├── serde_json v1.0.154 (MIT OR Apache-2.0) (*)
 │   ├── thiserror v2.0.21 (MIT OR Apache-2.0) (*)
 │   ├── tokio v1.54.1 (MIT) (*)
-│   ├── unleash-domain v0.1.0 (/Volumes/personal_folder/Unleash/.claude/worktrees/g0001-m0-t10/crates/unleash-domain) (Apache-2.0) (*)
-│   ├── unleash-platform v0.1.0 (/Volumes/personal_folder/Unleash/.claude/worktrees/g0001-m0-t10/crates/unleash-platform) (Apache-2.0)
+│   ├── unleash-domain v0.1.0 ($WORKTREE_ROOT/crates/unleash-domain) (Apache-2.0) (*)
+│   ├── unleash-platform v0.1.0 ($WORKTREE_ROOT/crates/unleash-platform) (Apache-2.0)
 │   │   ├── libc v0.2.191 (MIT OR Apache-2.0)
 │   │   ├── rustix v1.1.6 (Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT)
 │   │   │   ├── bitflags v2.13.2 (MIT OR Apache-2.0)
@@ -1653,14 +1655,14 @@ unleash-cli v0.1.0 (/Volumes/personal_folder/Unleash/.claude/worktrees/g0001-m0-
 │   │   ├── serde v1.0.229 (MIT OR Apache-2.0) (*)
 │   │   ├── serde_json v1.0.154 (MIT OR Apache-2.0) (*)
 │   │   ├── thiserror v2.0.21 (MIT OR Apache-2.0) (*)
-│   │   ├── unleash-domain v0.1.0 (/Volumes/personal_folder/Unleash/.claude/worktrees/g0001-m0-t10/crates/unleash-domain) (Apache-2.0) (*)
+│   │   ├── unleash-domain v0.1.0 ($WORKTREE_ROOT/crates/unleash-domain) (Apache-2.0) (*)
 │   │   └── zeroize v1.9.1 (Apache-2.0 OR MIT)
-│   ├── unleash-protocol v0.1.0 (/Volumes/personal_folder/Unleash/.claude/worktrees/g0001-m0-t10/crates/unleash-protocol) (Apache-2.0) (*)
+│   ├── unleash-protocol v0.1.0 ($WORKTREE_ROOT/crates/unleash-protocol) (Apache-2.0) (*)
 │   └── uuid v1.29.2 (Apache-2.0 OR MIT) (*)
-├── unleash-domain v0.1.0 (/Volumes/personal_folder/Unleash/.claude/worktrees/g0001-m0-t10/crates/unleash-domain) (Apache-2.0) (*)
-├── unleash-platform v0.1.0 (/Volumes/personal_folder/Unleash/.claude/worktrees/g0001-m0-t10/crates/unleash-platform) (Apache-2.0) (*)
-├── unleash-protocol v0.1.0 (/Volumes/personal_folder/Unleash/.claude/worktrees/g0001-m0-t10/crates/unleash-protocol) (Apache-2.0) (*)
-├── unleash-tui v0.1.0 (/Volumes/personal_folder/Unleash/.claude/worktrees/g0001-m0-t10/crates/unleash-tui) (Apache-2.0)
+├── unleash-domain v0.1.0 ($WORKTREE_ROOT/crates/unleash-domain) (Apache-2.0) (*)
+├── unleash-platform v0.1.0 ($WORKTREE_ROOT/crates/unleash-platform) (Apache-2.0) (*)
+├── unleash-protocol v0.1.0 ($WORKTREE_ROOT/crates/unleash-protocol) (Apache-2.0) (*)
+├── unleash-tui v0.1.0 ($WORKTREE_ROOT/crates/unleash-tui) (Apache-2.0)
 │   ├── crossterm v0.29.0 (MIT)
 │   │   ├── bitflags v2.13.2 (MIT OR Apache-2.0) (*)
 │   │   ├── derive_more v2.1.1 (MIT)
@@ -1778,16 +1780,16 @@ unleash-cli v0.1.0 (/Volumes/personal_folder/Unleash/.claude/worktrees/g0001-m0-
 │   │           └── memchr v2.8.3 (Unlicense OR MIT)
 │   ├── unicode-segmentation v1.13.3 (MIT OR Apache-2.0)
 │   ├── unicode-width v0.2.3 (MIT OR Apache-2.0)
-│   ├── unleash-client v0.1.0 (/Volumes/personal_folder/Unleash/.claude/worktrees/g0001-m0-t10/crates/unleash-client) (Apache-2.0) (*)
-│   ├── unleash-domain v0.1.0 (/Volumes/personal_folder/Unleash/.claude/worktrees/g0001-m0-t10/crates/unleash-domain) (Apache-2.0) (*)
-│   ├── unleash-protocol v0.1.0 (/Volumes/personal_folder/Unleash/.claude/worktrees/g0001-m0-t10/crates/unleash-protocol) (Apache-2.0) (*)
+│   ├── unleash-client v0.1.0 ($WORKTREE_ROOT/crates/unleash-client) (Apache-2.0) (*)
+│   ├── unleash-domain v0.1.0 ($WORKTREE_ROOT/crates/unleash-domain) (Apache-2.0) (*)
+│   ├── unleash-protocol v0.1.0 ($WORKTREE_ROOT/crates/unleash-protocol) (Apache-2.0) (*)
 │   ├── uuid v1.29.2 (Apache-2.0 OR MIT) (*)
 │   └── vt100 v0.16.2 (MIT) (*)
 └── uuid v1.29.2 (Apache-2.0 OR MIT) (*)
 
-unleash-client v0.1.0 (/Volumes/personal_folder/Unleash/.claude/worktrees/g0001-m0-t10/crates/unleash-client) (Apache-2.0) (*)
+unleash-client v0.1.0 ($WORKTREE_ROOT/crates/unleash-client) (Apache-2.0) (*)
 
-unleash-daemon v0.1.0 (/Volumes/personal_folder/Unleash/.claude/worktrees/g0001-m0-t10/crates/unleash-daemon) (Apache-2.0)
+unleash-daemon v0.1.0 ($WORKTREE_ROOT/crates/unleash-daemon) (Apache-2.0)
 ├── chrono v0.4.45 (MIT OR Apache-2.0) (*)
 ├── clap v4.6.8 (MIT OR Apache-2.0) (*)
 ├── rusqlite v0.43.0 (MIT)
@@ -1803,11 +1805,11 @@ unleash-daemon v0.1.0 (/Volumes/personal_folder/Unleash/.claude/worktrees/g0001-
 ├── thiserror v2.0.21 (MIT OR Apache-2.0) (*)
 ├── tokio v1.54.1 (MIT) (*)
 ├── tracing v0.1.44 (MIT) (*)
-├── unleash-browser v0.1.0 (/Volumes/personal_folder/Unleash/.claude/worktrees/g0001-m0-t10/crates/unleash-browser) (Apache-2.0) (*)
-├── unleash-domain v0.1.0 (/Volumes/personal_folder/Unleash/.claude/worktrees/g0001-m0-t10/crates/unleash-domain) (Apache-2.0) (*)
-├── unleash-platform v0.1.0 (/Volumes/personal_folder/Unleash/.claude/worktrees/g0001-m0-t10/crates/unleash-platform) (Apache-2.0) (*)
-├── unleash-protocol v0.1.0 (/Volumes/personal_folder/Unleash/.claude/worktrees/g0001-m0-t10/crates/unleash-protocol) (Apache-2.0) (*)
-├── unleash-store v0.1.0 (/Volumes/personal_folder/Unleash/.claude/worktrees/g0001-m0-t10/crates/unleash-store) (Apache-2.0)
+├── unleash-browser v0.1.0 ($WORKTREE_ROOT/crates/unleash-browser) (Apache-2.0) (*)
+├── unleash-domain v0.1.0 ($WORKTREE_ROOT/crates/unleash-domain) (Apache-2.0) (*)
+├── unleash-platform v0.1.0 ($WORKTREE_ROOT/crates/unleash-platform) (Apache-2.0) (*)
+├── unleash-protocol v0.1.0 ($WORKTREE_ROOT/crates/unleash-protocol) (Apache-2.0) (*)
+├── unleash-store v0.1.0 ($WORKTREE_ROOT/crates/unleash-store) (Apache-2.0)
 │   ├── chrono v0.4.45 (MIT OR Apache-2.0) (*)
 │   ├── hex v0.4.3 (MIT OR Apache-2.0)
 │   ├── rusqlite v0.43.0 (MIT) (*)
@@ -1817,14 +1819,14 @@ unleash-daemon v0.1.0 (/Volumes/personal_folder/Unleash/.claude/worktrees/g0001-
 │   ├── thiserror v2.0.21 (MIT OR Apache-2.0) (*)
 │   ├── tokio v1.54.1 (MIT) (*)
 │   ├── tracing v0.1.44 (MIT) (*)
-│   ├── unleash-domain v0.1.0 (/Volumes/personal_folder/Unleash/.claude/worktrees/g0001-m0-t10/crates/unleash-domain) (Apache-2.0) (*)
-│   ├── unleash-protocol v0.1.0 (/Volumes/personal_folder/Unleash/.claude/worktrees/g0001-m0-t10/crates/unleash-protocol) (Apache-2.0) (*)
+│   ├── unleash-domain v0.1.0 ($WORKTREE_ROOT/crates/unleash-domain) (Apache-2.0) (*)
+│   ├── unleash-protocol v0.1.0 ($WORKTREE_ROOT/crates/unleash-protocol) (Apache-2.0) (*)
 │   └── uuid v1.29.2 (Apache-2.0 OR MIT) (*)
 └── uuid v1.29.2 (Apache-2.0 OR MIT) (*)
 
-unleash-domain v0.1.0 (/Volumes/personal_folder/Unleash/.claude/worktrees/g0001-m0-t10/crates/unleash-domain) (Apache-2.0) (*)
+unleash-domain v0.1.0 ($WORKTREE_ROOT/crates/unleash-domain) (Apache-2.0) (*)
 
-unleash-gui v0.1.0 (/Volumes/personal_folder/Unleash/.claude/worktrees/g0001-m0-t10/crates/unleash-gui) (Apache-2.0)
+unleash-gui v0.1.0 ($WORKTREE_ROOT/crates/unleash-gui) (Apache-2.0)
 ├── pulldown-cmark v0.13.6 (MIT)
 │   ├── bitflags v2.13.2 (MIT OR Apache-2.0) (*)
 │   ├── memchr v2.8.3 (Unlicense OR MIT)
@@ -2244,15 +2246,15 @@ unleash-gui v0.1.0 (/Volumes/personal_folder/Unleash/.claude/worktrees/g0001-m0-
 ├── tokio v1.54.1 (MIT) (*)
 ├── tracing v0.1.44 (MIT) (*)
 ├── ts-rs v12.0.1 (MIT) (*)
-├── unleash-client v0.1.0 (/Volumes/personal_folder/Unleash/.claude/worktrees/g0001-m0-t10/crates/unleash-client) (Apache-2.0) (*)
-├── unleash-domain v0.1.0 (/Volumes/personal_folder/Unleash/.claude/worktrees/g0001-m0-t10/crates/unleash-domain) (Apache-2.0) (*)
-├── unleash-platform v0.1.0 (/Volumes/personal_folder/Unleash/.claude/worktrees/g0001-m0-t10/crates/unleash-platform) (Apache-2.0) (*)
-├── unleash-protocol v0.1.0 (/Volumes/personal_folder/Unleash/.claude/worktrees/g0001-m0-t10/crates/unleash-protocol) (Apache-2.0) (*)
+├── unleash-client v0.1.0 ($WORKTREE_ROOT/crates/unleash-client) (Apache-2.0) (*)
+├── unleash-domain v0.1.0 ($WORKTREE_ROOT/crates/unleash-domain) (Apache-2.0) (*)
+├── unleash-platform v0.1.0 ($WORKTREE_ROOT/crates/unleash-platform) (Apache-2.0) (*)
+├── unleash-protocol v0.1.0 ($WORKTREE_ROOT/crates/unleash-protocol) (Apache-2.0) (*)
 └── uuid v1.29.2 (Apache-2.0 OR MIT) (*)
 
-unleash-platform v0.1.0 (/Volumes/personal_folder/Unleash/.claude/worktrees/g0001-m0-t10/crates/unleash-platform) (Apache-2.0) (*)
+unleash-platform v0.1.0 ($WORKTREE_ROOT/crates/unleash-platform) (Apache-2.0) (*)
 
-unleash-process-host v0.1.0 (/Volumes/personal_folder/Unleash/.claude/worktrees/g0001-m0-t10/crates/unleash-process-host) (Apache-2.0)
+unleash-process-host v0.1.0 ($WORKTREE_ROOT/crates/unleash-process-host) (Apache-2.0)
 ├── hex v0.4.3 (MIT OR Apache-2.0)
 ├── libc v0.2.191 (MIT OR Apache-2.0)
 ├── portable-pty v0.9.0 (MIT)
@@ -2278,17 +2280,17 @@ unleash-process-host v0.1.0 (/Volumes/personal_folder/Unleash/.claude/worktrees/
 ├── sha2 v0.10.9 (MIT OR Apache-2.0) (*)
 ├── thiserror v2.0.21 (MIT OR Apache-2.0) (*)
 ├── tracing v0.1.44 (MIT) (*)
-├── unleash-domain v0.1.0 (/Volumes/personal_folder/Unleash/.claude/worktrees/g0001-m0-t10/crates/unleash-domain) (Apache-2.0) (*)
-├── unleash-platform v0.1.0 (/Volumes/personal_folder/Unleash/.claude/worktrees/g0001-m0-t10/crates/unleash-platform) (Apache-2.0) (*)
-├── unleash-protocol v0.1.0 (/Volumes/personal_folder/Unleash/.claude/worktrees/g0001-m0-t10/crates/unleash-protocol) (Apache-2.0) (*)
+├── unleash-domain v0.1.0 ($WORKTREE_ROOT/crates/unleash-domain) (Apache-2.0) (*)
+├── unleash-platform v0.1.0 ($WORKTREE_ROOT/crates/unleash-platform) (Apache-2.0) (*)
+├── unleash-protocol v0.1.0 ($WORKTREE_ROOT/crates/unleash-protocol) (Apache-2.0) (*)
 ├── uuid v1.29.2 (Apache-2.0 OR MIT) (*)
 └── zeroize v1.9.1 (Apache-2.0 OR MIT)
 
-unleash-protocol v0.1.0 (/Volumes/personal_folder/Unleash/.claude/worktrees/g0001-m0-t10/crates/unleash-protocol) (Apache-2.0) (*)
+unleash-protocol v0.1.0 ($WORKTREE_ROOT/crates/unleash-protocol) (Apache-2.0) (*)
 
-unleash-store v0.1.0 (/Volumes/personal_folder/Unleash/.claude/worktrees/g0001-m0-t10/crates/unleash-store) (Apache-2.0) (*)
+unleash-store v0.1.0 ($WORKTREE_ROOT/crates/unleash-store) (Apache-2.0) (*)
 
-unleash-testkit v0.1.0 (/Volumes/personal_folder/Unleash/.claude/worktrees/g0001-m0-t10/crates/unleash-testkit) (Apache-2.0)
+unleash-testkit v0.1.0 ($WORKTREE_ROOT/crates/unleash-testkit) (Apache-2.0)
 ├── dotenvy v0.15.7 (MIT)
 ├── secrecy v0.10.3 (Apache-2.0 OR MIT) (*)
 ├── serde v1.0.229 (MIT OR Apache-2.0) (*)
@@ -2299,11 +2301,11 @@ unleash-testkit v0.1.0 (/Volumes/personal_folder/Unleash/.claude/worktrees/g0001
 │   ├── once_cell v1.21.4 (MIT OR Apache-2.0)
 │   └── rustix v1.1.6 (Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT) (*)
 ├── thiserror v2.0.21 (MIT OR Apache-2.0) (*)
-├── unleash-domain v0.1.0 (/Volumes/personal_folder/Unleash/.claude/worktrees/g0001-m0-t10/crates/unleash-domain) (Apache-2.0) (*)
+├── unleash-domain v0.1.0 ($WORKTREE_ROOT/crates/unleash-domain) (Apache-2.0) (*)
 ├── uuid v1.29.2 (Apache-2.0 OR MIT) (*)
 └── zeroize v1.9.1 (Apache-2.0 OR MIT)
 
-unleash-tui v0.1.0 (/Volumes/personal_folder/Unleash/.claude/worktrees/g0001-m0-t10/crates/unleash-tui) (Apache-2.0) (*)
+unleash-tui v0.1.0 ($WORKTREE_ROOT/crates/unleash-tui) (Apache-2.0) (*)
 ```
 
 </details>
@@ -2316,19 +2318,19 @@ Exécution exacte : `cargo deny --manifest-path Cargo.toml check` → **exit cod
 
 ```text
 warning[license-not-encountered]: license was not encountered
-   ┌─ /Volumes/personal_folder/Unleash/.claude/worktrees/g0001-m0-t10/deny.toml:32:4
+   ┌─ $WORKTREE_ROOT/deny.toml:32:4
    │
 32 │   "CDLA-Permissive-2.0",
    │    ━━━━━━━━━━━━━━━━━━━ unmatched license allowance
 
 warning[license-not-encountered]: license was not encountered
-   ┌─ /Volumes/personal_folder/Unleash/.claude/worktrees/g0001-m0-t10/deny.toml:25:4
+   ┌─ $WORKTREE_ROOT/deny.toml:25:4
    │
 25 │   "ISC",
    │    ━━━ unmatched license allowance
 
 warning[license-not-encountered]: license was not encountered
-   ┌─ /Volumes/personal_folder/Unleash/.claude/worktrees/g0001-m0-t10/deny.toml:31:4
+   ┌─ $WORKTREE_ROOT/deny.toml:31:4
    │
 31 │   "Unicode-DFS-2016",
    │    ━━━━━━━━━━━━━━━━ unmatched license allowance

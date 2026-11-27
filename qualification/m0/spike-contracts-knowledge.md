@@ -59,6 +59,8 @@
 
 ## 4. Commandes de vérification et sorties réelles observées
 
+Les extraits historiques utilisent `$WORKTREE_ROOT` pour le checkout de qualification et `$CARGO_TARGET_DIR` pour le répertoire de compilation.
+
 Environnement shell appliqué :
 
 ```sh
@@ -84,7 +86,7 @@ cargo clippy --manifest-path spikes/m0-04-contracts-knowledge/Cargo.toml --all-t
 Sortie observée :
 
 ```text
-    Checking spike-m0-04-contracts-knowledge v0.1.0 (/Volumes/personal_folder/Unleash/.claude/worktrees/g0001-m0-t08/spikes/m0-04-contracts-knowledge)
+    Checking spike-m0-04-contracts-knowledge v0.1.0 ($WORKTREE_ROOT/spikes/m0-04-contracts-knowledge)
     Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.60s
 ```
 
@@ -99,7 +101,7 @@ cargo test --manifest-path spikes/m0-04-contracts-knowledge/Cargo.toml
 Sortie observée :
 
 ```text
-     Running unittests src/lib.rs (/Users/louis/Library/Caches/unleash/target/g0001-m0-t08/debug/deps/spike_m0_04_contracts_knowledge-c60898d53d41c3e2)
+     Running unittests src/lib.rs ($CARGO_TARGET_DIR/debug/deps/spike_m0_04_contracts_knowledge-c60898d53d41c3e2)
 
 running 3 tests
 test contracts::tests::informative_failing_rule_does_not_fail_global_verdict ... ok
@@ -108,7 +110,7 @@ test knowledge::tests::unborn_git_repo_yields_none_oid_and_unverified_consistenc
 
 test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
 
-     Running tests/spike_scenarios.rs (/Users/louis/Library/Caches/unleash/target/g0001-m0-t08/debug/deps/spike_scenarios-7174f078ff439ebc)
+     Running tests/spike_scenarios.rs ($CARGO_TARGET_DIR/debug/deps/spike_scenarios-7174f078ff439ebc)
 
 running 6 tests
 test scenario_3b_stale_junit_xml_produces_snapshot_mismatch ... ok
