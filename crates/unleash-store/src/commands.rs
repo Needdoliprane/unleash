@@ -346,6 +346,15 @@ pub enum CommandMutation {
         /// Octets canoniques RFC 8785 du catalogue choisi par le daemon.
         catalogue_manifest_jcs: Vec<u8>,
     },
+    /// Retient aussi les octets normalisés d'un rapport valide sous sa référence CAS.
+    RecordWorkflowValidationWithNormalizedObject {
+        /// Rapport établi pour les octets exacts du brouillon.
+        report: Box<unleash_protocol::WorkflowValidationProjection>,
+        /// Octets canoniques RFC 8785 du catalogue choisi par le daemon.
+        catalogue_manifest_jcs: Vec<u8>,
+        /// Pin détenu par ce rapport sur l'incarnation exacte des octets normalisés.
+        normalized_object: crate::PreparedObjectHandle,
+    },
     /// Fait transiter un `WorkflowRun` (`StartRun`, `PauseRun`, `ResumeRun`, `CancelRun`, etc.).
     TransitionWorkflowRun {
         /// Identifiant du run.
@@ -2176,6 +2185,18 @@ fn apply_command_mutation(
             report,
             catalogue_manifest_jcs,
         } => crate::workflow_validation::insert_tx(tx, envelope, report, catalogue_manifest_jcs),
+        CommandMutation::RecordWorkflowValidationWithNormalizedObject {
+            report,
+            catalogue_manifest_jcs,
+            normalized_object,
+        } => crate::workflow_validation::insert_with_normalized_object_tx(
+            tx,
+            (config, now_ms),
+            envelope,
+            report,
+            catalogue_manifest_jcs,
+            normalized_object,
+        ),
         CommandMutation::TransitionWorkflowRun {
             run_id,
             target_state,

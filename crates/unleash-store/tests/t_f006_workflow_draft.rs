@@ -30,9 +30,9 @@ use unleash_protocol::{
 };
 use unleash_store::{
     AggregateKind, BackupRetentionTier, CallerAuthority, CommandMutation, CommitCommandRequest,
-    CommitOutcome, CutpointObserver, EventAppendSpec, PrepareBackupRequest, ReadEventsOutcome,
-    ReceiptInspectionOutcome, StoreConfig, StoreCutpoint, StoreError, UnleashStore,
-    WriteCriticality,
+    CommitOutcome, CutpointObserver, EventAppendSpec, PrepareBackupRequest, PrepareObjectRequest,
+    ReadEventsOutcome, ReceiptInspectionOutcome, StoreConfig, StoreCutpoint, StoreError,
+    UnleashStore, WriteCriticality,
 };
 use unleash_testkit::local_test_dir;
 
@@ -886,6 +886,134 @@ fn t_f006_002_validation_report_keeps_exact_draft_and_receipt_after_reopen() {
             events: Vec::new(),
             cursor: reopened.cursor,
         }
+    );
+    store.shutdown().unwrap();
+}
+
+fn live_normalized_references(store: &UnleashStore, report_id: uuid::Uuid) -> Vec<String> {
+    store
+        .read_snapshot(|db, _| {
+            let mut statement = db.prepare(
+                "SELECT object_hash FROM object_references
+                 WHERE owner_kind=?1 AND owner_id=?2 AND source_field='normalized_digest'
+                    AND state='live'",
+            )?;
+            let references = statement.query_map(
+                rusqlite::params![
+                    AggregateKind::WorkflowValidationReport.as_str(),
+                    report_id.to_string()
+                ],
+                |row| row.get(0),
+            )?;
+            references
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(StoreError::from)
+        })
+        .unwrap()
+}
+
+// T-F006-002 / REQ-COMP-002 / REQ-COMP-007
+#[test]
+fn t_f006_002_valid_report_retains_exact_normalized_cas_bytes_with_receipt() {
+    let dir = local_test_dir("f006-normalized-report").unwrap();
+    let interrupt = Arc::new(InterruptValidationCommit::default());
+    let mut config = StoreConfig::new(dir.path());
+    config.cutpoints = interrupt.clone();
+    let store = seeded_with_config(config);
+
+    // Le banc fournit une définition locale et ses octets JCS déterministes.
+    let text = include_str!("../../../.claude/examples/merge-only-workflow.json");
+    retain_draft(&store, DRAFT, PROJECT, Revision::INITIAL, 0x6654, text).unwrap();
+    let definition: Value = serde_json::from_str(text).unwrap();
+    let normalized = canonicalize_to_vec(&definition).unwrap();
+    assert_ne!(normalized.as_slice(), text.as_bytes());
+    let digest = Sha256Digest::from_bytes(&normalized);
+    let manifest = canonicalize_to_vec(&json!({
+        "schema_version": 1,
+        "profiles": ["unleash.workflow.v1"],
+    }))
+    .unwrap();
+    let sample: Value = serde_json::from_str(include_str!(
+        "../../../.claude/examples/ipc-get-workflow-validation-valid-response.json"
+    ))
+    .unwrap();
+    let mut report: WorkflowValidationProjection =
+        serde_json::from_value(sample.get("result").unwrap().clone()).unwrap();
+    let report_id = report.validation_report_id;
+    report.project_id = PROJECT;
+    report.draft_id = DRAFT;
+    report.draft_revision = Revision::new(1);
+    report.draft_digest = Sha256Digest::from_bytes(text.as_bytes());
+    report.catalogue_snapshot_ref.digest = Sha256Digest::from_bytes(&manifest);
+    report.normalized_digest = Some(digest);
+    assert_eq!(report.status, WorkflowValidationStatus::Valid);
+    let request = validation_request(&store, report.clone(), manifest);
+    let command_id = request.envelope.command_id;
+    let actor = request.actor_id.clone();
+
+    let prepared = store
+        .prepare_object(PrepareObjectRequest {
+            object_hash: digest,
+            byte_length: u64::try_from(normalized.len()).unwrap(),
+            media_type: "application/json".to_owned(),
+            owner_kind: AggregateKind::WorkflowValidationReport.as_str().to_owned(),
+            owner_id: report_id.to_string(),
+        })
+        .unwrap();
+    store
+        .write_prepared_object_bytes(&prepared, &normalized)
+        .unwrap();
+    let generation = prepared.object_generation;
+
+    interrupt.0.store(true, Ordering::Release);
+    assert!(matches!(
+        store.record_workflow_validation_with_normalized_object(request.clone(), prepared.clone()),
+        Err(StoreError::CutpointInjected { cutpoint, .. }) if cutpoint == "C1"
+    ));
+    let missing_report = store
+        .get_workflow_validation_snapshot(report_id, PROJECT, None)
+        .unwrap_err();
+    assert_eq!(missing_report.error_code(), ErrorCode::NotFoundOrHidden);
+    let missing_receipt = store
+        .inspect_command_receipt(&actor, command_id)
+        .unwrap_err();
+    assert_eq!(missing_receipt.error_code(), ErrorCode::NotFoundOrHidden);
+    assert!(live_normalized_references(&store, report_id).is_empty());
+
+    let outcome = store
+        .record_workflow_validation_with_normalized_object(request.clone(), prepared.clone())
+        .unwrap();
+    assert!(matches!(outcome, CommitOutcome::Committed(_)));
+    let receipt = outcome.receipt().clone();
+    assert_eq!(receipt.state, ReceiptState::Completed);
+    assert_eq!(receipt.aggregate_id, report_id);
+    assert_eq!(receipt.new_revision, Revision::new(1));
+
+    let store = store.restart_same_lineage().unwrap();
+    assert_eq!(
+        store
+            .record_workflow_validation_with_normalized_object(request, prepared)
+            .unwrap(),
+        CommitOutcome::IdempotentReplay(receipt.clone())
+    );
+    let read = store
+        .get_workflow_validation_snapshot(report_id, PROJECT, None)
+        .unwrap();
+    assert_eq!(read.value, report);
+    assert_eq!(read.value.normalized_digest, Some(digest));
+    let inspected = store.inspect_command_receipt(&actor, command_id).unwrap();
+    assert!(matches!(inspected, ReceiptInspectionOutcome::Full(full) if full.receipt == receipt));
+    assert_eq!(
+        live_normalized_references(&store, report_id),
+        [digest.to_string()]
+    );
+    assert_eq!(
+        store.object_record(digest).unwrap().object_generation,
+        generation
+    );
+    assert_eq!(
+        store.read_verified_object_bytes(digest).unwrap(),
+        normalized
     );
     store.shutdown().unwrap();
 }
