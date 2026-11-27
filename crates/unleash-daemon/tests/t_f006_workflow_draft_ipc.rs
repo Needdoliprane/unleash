@@ -509,7 +509,11 @@ async fn t_f006_007_reads_retained_normalized_report_after_restart() {
     );
 }
 
-fn validation_report_query(project: ProjectId, report_id: uuid::Uuid, request: u128) -> QueryEnvelope {
+fn validation_report_query(
+    project: ProjectId,
+    report_id: uuid::Uuid,
+    request: u128,
+) -> QueryEnvelope {
     QueryEnvelope {
         protocol_version: ProtocolVersion,
         request_id: RequestId::from_u128(request),

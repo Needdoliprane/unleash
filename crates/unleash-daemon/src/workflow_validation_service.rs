@@ -183,7 +183,10 @@ fn resolve_catalogue(
         }
         return Ok(retained);
     }
-    if !store.read_workflow_validation_registry_entries(project)?.is_empty() {
+    if !store
+        .read_workflow_validation_registry_entries(project)?
+        .is_empty()
+    {
         return Err(StoreError::Unauthorized(
             "La résolution des entrées du registre de validation est indisponible".to_owned(),
         ));
