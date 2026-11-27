@@ -14,7 +14,7 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 use unleash_action_broker::{
-    ActionExecutionFailure, ActionExecutionResult, ActionExecutorPort, ActionIntent,
+    ActionExecutionFailure, ActionExecutionResult, ActionExecutorPort, ActionIntent, ActionReceipt,
     AuthorizationDecision, AuthorizationOutcome, BoxFuture, PlatformKeyringSecretStore,
     ResolvedSecret,
 };
@@ -49,6 +49,7 @@ use unleash_testkit::{ManualClock, local_test_dir};
 use uuid::Uuid;
 
 const PROFILE_ID: Uuid = Uuid::from_u128(0xf012_0519);
+const OLLAMA_CHAT_OUTCOME_UNKNOWN: &str = "ollama_chat_outcome_unknown";
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -188,6 +189,7 @@ fn t_f012_015_managed_generation_persists_the_exact_native_observation() -> Test
         reservation_id: fixture.admission.commit.reservation_id,
         transport_digest: transport.request_digest,
         handoff,
+        outcome: FixtureGenerationOutcome::Observed,
         observation: Mutex::new(None),
     };
     let secrets = PlatformKeyringSecretStore::new(Arc::new(
@@ -273,7 +275,7 @@ fn t_f012_015_staged_generation_is_admitted_and_read_back() -> TestResult {
             &fixture.command,
             &fixture.caller,
             fixture.evidence,
-            fixture_generation_transport(Arc::clone(store)),
+            fixture_generation_transport(Arc::clone(store), FixtureGenerationOutcome::Observed),
         ))?;
     let execution = execution.ok_or("staged generation did not reach its executor")?;
     let receipt = execution.receipt?;
@@ -332,6 +334,171 @@ fn t_f012_015_staged_generation_is_admitted_and_read_back() -> TestResult {
     assert_eq!(generation.observed_at_ms, observed_at);
     assert_probe_reservation_released(store, probe)?;
     assert!(store.execution_admission_snapshot(pool)?.active.is_empty());
+    Ok(())
+}
+
+#[test]
+fn t_f012_015_staged_generation_retains_unknown_receipt_and_reservation() -> TestResult {
+    let fixture = StagedGenerationFixture::new()?;
+    let store = &fixture.store;
+    let probe = ProviderProbeId::from_uuid(fixture.command.aggregate_id);
+    let action = store
+        .inspect_provider_probe(probe)?
+        .ok_or("staged probe context missing")?
+        .context
+        .action_id;
+    let original = store
+        .inspect_broker_action(action)?
+        .ok_or("staged probe intention missing")?;
+    assert_eq!(original.state, ActionState::Authorizing);
+    let pool = store.global_execution_pool_id()?;
+    assert!(store.execution_admission_snapshot(pool)?.active.is_empty());
+
+    fixture.clock.advance_ms(1);
+    let observed_at = store.config().clock.now_ms();
+    let execution = fixture
+        .runtime
+        .block_on(super::continue_staged_generation(
+            store,
+            &fixture.command,
+            &fixture.caller,
+            fixture.evidence,
+            fixture_generation_transport(
+                Arc::clone(store),
+                FixtureGenerationOutcome::OutcomeUnknown,
+            ),
+        ))?
+        .ok_or("staged generation did not reach its executor")?;
+    let observed = store
+        .inspect_broker_action(action)?
+        .ok_or("staged generation action missing after execution")?;
+    assert_eq!(
+        observed.state,
+        ActionState::OutcomeUnknown,
+        "the provider's unknown outcome must be durable before acknowledgment: {:?}",
+        execution.receipt
+    );
+    assert!(execution.result.is_none());
+    let receipt = execution.receipt?;
+    assert_eq!(receipt.state, ActionState::OutcomeUnknown);
+    assert_eq!(receipt.action_id, action);
+    assert_eq!(receipt.evaluation_id, original.evaluation_id);
+    assert_eq!(observed.evaluation_id, original.evaluation_id);
+    assert_eq!(observed.dispatch_id, Some(receipt.dispatch_id));
+    assert_eq!(receipt.observed_at_ms, observed_at);
+    assert!(receipt.output_digest.is_none());
+    assert_generation_unknown_receipt(
+        store,
+        &original.last_event_cursor,
+        &observed.last_event_cursor,
+        &receipt,
+    )?;
+
+    let snapshot =
+        store.get_provider_profile_snapshot(PROFILE_ID, 1, fixture.command.project_id)?;
+    assert_eq!(
+        snapshot.cursor.stream_id,
+        observed.last_event_cursor.stream_id
+    );
+    assert!(snapshot.cursor.sequence >= observed.last_event_cursor.sequence);
+    let profile = snapshot.value.ok_or("configured profile missing")?;
+    assert!(
+        profile
+            .observations
+            .iter()
+            .all(|summary| summary.phase != ProviderTestPhase::GenerationProbe)
+    );
+    assert_probe_admission_held(store, probe)
+}
+
+fn assert_generation_unknown_receipt(
+    store: &UnleashStore,
+    start: &EventCursor,
+    observed: &EventCursor,
+    receipt: &ActionReceipt,
+) -> TestResult {
+    let ReadEventsOutcome::Events { events, .. } =
+        store.read_events(start.stream_id, start.sequence, 64, None)?
+    else {
+        return Err("generation observation event stream unavailable".into());
+    };
+    let action_events: Vec<_> = events
+        .iter()
+        .filter(|event| {
+            event.aggregate_id == receipt.action_id.as_uuid()
+                && matches!(
+                    event.event_type.as_str(),
+                    "ActionDispatchCommitted" | "ActionObserved"
+                )
+        })
+        .collect();
+    let [dispatch, observation] = action_events.as_slice() else {
+        return Err("expected one generation dispatch followed by one observation".into());
+    };
+    assert_eq!(dispatch.event_type, "ActionDispatchCommitted");
+    assert_eq!(observation.event_type, "ActionObserved");
+    assert_eq!(observation.stream_id, observed.stream_id);
+    assert_eq!(observation.sequence, observed.sequence);
+    for event in [dispatch, observation] {
+        assert_eq!(
+            event.payload.get("dispatch_id"),
+            Some(&json!(receipt.dispatch_id))
+        );
+        assert_eq!(
+            event.payload.get("evaluation_id"),
+            Some(&json!(receipt.evaluation_id))
+        );
+    }
+    assert_eq!(
+        observation.payload.get("state"),
+        Some(&json!(ActionState::OutcomeUnknown))
+    );
+    assert!(
+        observation
+            .payload
+            .get("managed_generation_observation")
+            .is_none()
+    );
+
+    let sequence = i64::try_from(observed.sequence.as_u64())?;
+    let encoded: String = store.read_snapshot(|conn, _| {
+        Ok(conn.query_row(
+            "SELECT phase_json FROM broker_phase_records WHERE action_id=?1 AND event_sequence=?2",
+            rusqlite::params![receipt.action_id.to_string(), sequence],
+            |row| row.get(0),
+        )?)
+    })?;
+    let stored: Value = serde_json::from_str(&encoded)?;
+    let phase = stored.get("phase").ok_or("durable generation phase missing")?;
+    assert_eq!(phase.get("reason"), Some(&json!(OLLAMA_CHAT_OUTCOME_UNKNOWN)));
+    assert_eq!(phase.get("receipt"), Some(&serde_json::to_value(receipt)?));
+    Ok(())
+}
+
+fn assert_probe_admission_held(store: &UnleashStore, probe: ProviderProbeId) -> TestResult {
+    let snapshot = store.execution_admission_snapshot(store.global_execution_pool_id()?)?;
+    assert_eq!(snapshot.pool.current_occupation, 1);
+    let [active] = snapshot.active.as_slice() else {
+        return Err("expected one active generation reservation".into());
+    };
+    assert_eq!(active.unit, AdmissionUnit::Probe(probe));
+    let (state, lease, reservation, released_at): (String, String, String, Option<i64>) =
+        store.read_snapshot(|conn, _| {
+            Ok(conn.query_row(
+                "SELECT p.state, l.state, r.state, r.released_at_ms
+                 FROM provider_probes p
+                 JOIN resource_leases l ON l.owner_type='provider_probe' AND l.owner_id=p.probe_id
+                 JOIN capacity_reservations r
+                   ON r.owner_type='provider_probe' AND r.owner_id=p.probe_id
+                 WHERE p.probe_id=?1 AND r.reservation_id=?2",
+                rusqlite::params![probe.to_string(), active.reservation_id.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )?)
+        })?;
+    assert_eq!(state, "admitted");
+    assert_eq!(lease, "held");
+    assert_eq!(reservation, "held");
+    assert_eq!(released_at, None);
     Ok(())
 }
 
@@ -427,12 +594,18 @@ impl ActionExecutorPort for GenerationDispatchExecutor {
     }
 }
 
+enum FixtureGenerationOutcome {
+    Observed,
+    OutcomeUnknown,
+}
+
 struct GenerationObservationExecutor {
     store: Arc<UnleashStore>,
     authorized: BrokerActionSnapshot,
     reservation_id: ReservationId,
     transport_digest: Sha256Digest,
     handoff: Arc<GenerationTransportHandoff>,
+    outcome: FixtureGenerationOutcome,
     observation: Mutex<Option<OllamaChatResult>>,
 }
 
@@ -481,6 +654,12 @@ impl ActionExecutorPort for GenerationObservationExecutor {
                     .claim_dispatch(intent.action_id, dispatch_id, digest)
                     .is_err()
             );
+            if matches!(self.outcome, FixtureGenerationOutcome::OutcomeUnknown) {
+                return Err(ActionExecutionFailure::OutcomeUnknown {
+                    dispatch_id,
+                    reason: OLLAMA_CHAT_OUTCOME_UNKNOWN.into(),
+                });
+            }
             let (native, outcome) = fixture_generation_observation(
                 intent.action_id,
                 dispatch_id,
@@ -517,6 +696,7 @@ impl ActionExecutorPort for GenerationObservationExecutor {
 
 fn fixture_generation_transport(
     store: Arc<UnleashStore>,
+    outcome: FixtureGenerationOutcome,
 ) -> impl for<'a> FnOnce(
     &'a ManagedGenerationAdmission,
     BrokerDispatch<'a>,
@@ -545,6 +725,7 @@ fn fixture_generation_transport(
                 reservation_id: admission.commit.reservation_id,
                 transport_digest: transport.request_digest,
                 handoff,
+                outcome,
                 observation: Mutex::new(None),
             };
             let receipt = dispatch
