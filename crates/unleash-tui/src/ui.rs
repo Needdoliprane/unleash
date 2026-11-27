@@ -9,6 +9,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Tabs, Wrap};
 
 use crate::sanitize::sanitize_single_line;
+use crate::spaces;
 use crate::state::{ConnectionBanner, FocusPane, InputMode, Space, TuiState};
 
 /// Dessine une frame complète de l'application TUI sans aucune allocation non bornée.
@@ -72,6 +73,8 @@ pub fn draw(frame: &mut Frame<'_>, state: &mut TuiState) {
                 .wrap(Wrap { trim: false }),
             body_area,
         );
+    } else if state.active_space == Space::Overview && !state.fixture {
+        spaces::draw_overview(frame, body_area, state);
     } else if compact {
         draw_compact_body(frame, body_area, state);
     } else {
@@ -87,7 +90,7 @@ pub fn draw(frame: &mut Frame<'_>, state: &mut TuiState) {
     }
 }
 
-fn border_set(ascii_only: bool) -> ratatui::symbols::border::Set<'static> {
+pub(crate) fn border_set(ascii_only: bool) -> ratatui::symbols::border::Set<'static> {
     if ascii_only {
         ratatui::symbols::border::PLAIN
     } else {
@@ -95,7 +98,7 @@ fn border_set(ascii_only: bool) -> ratatui::symbols::border::Set<'static> {
     }
 }
 
-fn focus_style(focused: bool, no_color: bool) -> Style {
+pub(crate) fn focus_style(focused: bool, no_color: bool) -> Style {
     if no_color {
         if focused {
             Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
@@ -252,6 +255,20 @@ fn draw_compact_body(frame: &mut Frame<'_>, area: Rect, state: &mut TuiState) {
 }
 
 fn draw_linear_accessible(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
+    if state.active_space == Space::Overview && !state.fixture {
+        let mut lines = vec![
+            Line::from("OVPT Unleash (Mode lecture linéaire)"),
+            Line::from(connection_label(state)),
+            Line::from("Espace: Overview"),
+        ];
+        lines.extend(spaces::overview_lines(state));
+        lines.push(Line::from(format!(
+            "Statut: {}",
+            sanitize_single_line(&state.status_line)
+        )));
+        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+        return;
+    }
     if state.active_space == Space::Workflows && !state.fixture {
         let mut lines = vec![
             Line::from("OVPT Unleash (Mode lecture linéaire)"),
