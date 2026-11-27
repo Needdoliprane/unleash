@@ -682,12 +682,21 @@ fn run_start_job_with_fixture(
     );
     let staged = Arc::new(OnceLock::new());
     let placement = Arc::clone(&staged);
-    let _ = fixture.runtime.block_on(super::run_start_job(
+    let mutation_slots = &state.in_flight_mutations;
+    let mutation_permit = Arc::new(Arc::clone(mutation_slots).try_acquire_owned()?);
+    let placement_slots = Arc::clone(mutation_slots);
+    let transport_slots = Arc::clone(mutation_slots);
+    let result = fixture.runtime.block_on(super::run_start_job(
         state,
         command,
         &fixture.caller,
         &activity,
         move |store, command, caller| {
+            assert_eq!(
+                placement_slots.available_permits(),
+                0,
+                "the original permit must cover placement"
+            );
             if store
                 .read_waiting_managed_generation(command, caller)?
                 .is_none()
@@ -712,8 +721,27 @@ fn run_start_job_with_fixture(
                 prepare: |_: &ManagedGenerationAdmission, _: &AuthorizationDecision| Ok(()),
             }))
         },
-        move |(), admission, dispatch, handoff| transport(admission, dispatch, handoff),
-    ))?;
+        move |(), admission, dispatch, handoff| {
+            let execution = transport(admission, dispatch, handoff);
+            Box::pin(async move {
+                assert_eq!(transport_slots.available_permits(), 0);
+                let outcome = execution.await;
+                assert_eq!(
+                    transport_slots.available_permits(),
+                    0,
+                    "the original permit must cover the transport through observation"
+                );
+                outcome
+            })
+        },
+        mutation_permit,
+    ));
+    assert_eq!(
+        mutation_slots.available_permits(),
+        1,
+        "the finished job must return the original permit"
+    );
+    let _ = result?;
     Ok(staged.get().copied())
 }
 
