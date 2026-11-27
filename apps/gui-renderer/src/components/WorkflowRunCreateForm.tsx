@@ -1,4 +1,4 @@
-import { type SubmitEvent, useCallback, useId, useMemo, useRef, useState } from "react";
+import { type SubmitEvent, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { Button } from "react-aria-components";
 import { record, text } from "../ipc/projections";
 import type { GuiQueryInput, TransportAdapter } from "../ipc/types";
@@ -55,10 +55,12 @@ export function WorkflowRunCreateForm({
     projectId,
     transport,
     onConsult,
+    onConfirmed,
 }: {
     projectId: string;
     transport: TransportAdapter;
     onConsult: (runId: string) => void;
+    onConfirmed: () => void;
 }) {
     const id = useId();
     const form = useRef<HTMLFormElement>(null);
@@ -68,6 +70,7 @@ export function WorkflowRunCreateForm({
         () => new Map(),
     );
     const sending = useRef(new Set<string>());
+    const lastConfirmedRun = useRef(new Map<string, string>());
     const [attempt, setAttempt] = useState(0);
     const submission = submissions.get(projectId);
     const canSubmit = submission === undefined || submission.state === "refused";
@@ -95,6 +98,15 @@ export function WorkflowRunCreateForm({
         [projectId, target],
     );
     const read = useIpcRead(transport, "GetRun", request, decode, attempt);
+    const confirmedRunId = read.state === "ready" ? target?.runId : undefined;
+
+    useEffect(() => {
+        if (confirmedRunId === undefined || lastConfirmedRun.current.get(projectId) === confirmedRunId) {
+            return;
+        }
+        lastConfirmedRun.current.set(projectId, confirmedRunId);
+        onConfirmed();
+    }, [confirmedRunId, onConfirmed, projectId]);
 
     function recordSubmission(next: Submission | null) {
         setSubmissions((previous) => {

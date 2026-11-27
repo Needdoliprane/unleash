@@ -1,4 +1,4 @@
-import { type SubmitEvent, useCallback, useId, useMemo, useRef, useState } from "react";
+import { type SubmitEvent, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { Button } from "react-aria-components";
 import { list, number, PROJECTS_REQUEST, projectChoices, record, text } from "../ipc/projections";
 import type { GuiCommandInput, GuiQueryInput, TransportAdapter } from "../ipc/types";
@@ -63,26 +63,37 @@ function RunDetail({
     read,
     target,
     refresh,
+    onConfirmed,
     transport,
 }: {
     headingId: string;
     read: Reading<ReturnType<typeof runDetails>>;
     target: RunTarget;
     refresh: () => void;
+    onConfirmed: () => void;
     transport: TransportAdapter;
 }) {
     const [feedback, setFeedback] = useState<StartFeedback | null>(null);
     const sending = useRef(false);
+    const lastConfirmedStart = useRef<number | null>(null);
     const detail = read.state === "ready" ? read.data : null;
     const waiting =
         feedback?.kind === "observing" &&
         (detail === null || detail.revision <= feedback.previousRevision);
+    const confirmedStart =
+        feedback?.kind === "observing" && !waiting ? feedback.previousRevision : null;
     const canStart = detail?.offersStart === true && !waiting && feedback?.kind !== "refused";
     const retry =
         feedback?.kind === "retryable" && feedback.command.expected_revision === detail?.revision
             ? feedback.command
             : null;
     const submitting = feedback?.kind === "submitting";
+
+    useEffect(() => {
+        if (confirmedStart === null || lastConfirmedStart.current === confirmedStart) return;
+        lastConfirmedStart.current = confirmedStart;
+        onConfirmed();
+    }, [confirmedStart, onConfirmed]);
 
     async function start() {
         if (!canStart || sending.current) return;
@@ -235,15 +246,18 @@ function WorkflowRunList({
     id,
     projectId,
     onOpen,
+    attempt,
+    refresh,
     transport,
 }: {
     id: string;
     projectId: string;
     onOpen: (runId: string) => void;
+    attempt: number;
+    refresh: () => void;
     transport: TransportAdapter;
 }) {
     const [cursor, setCursor] = useState<string | null>(null);
-    const [attempt, setAttempt] = useState(0);
     const request = useMemo<GuiQueryInput>(
         () => ({
             project_id: projectId,
@@ -269,12 +283,7 @@ function WorkflowRunList({
                             : "Impossible de lire les runs de ce projet."}
                     </p>
                     {expired ? null : (
-                        <Button
-                            className="control-button"
-                            onPress={() => {
-                                setAttempt((current) => current + 1);
-                            }}
-                        >
+                        <Button className="control-button" onPress={refresh}>
                             Relire la page
                         </Button>
                     )}
@@ -341,6 +350,10 @@ export function WorkflowRunPanel({ transport }: { transport: TransportAdapter })
     const [target, setTarget] = useState<RunTarget | null>(null);
     const [showList, setShowList] = useState(false);
     const [projectsAttempt, setProjectsAttempt] = useState(0);
+    const [runsAttempt, setRunsAttempt] = useState(0);
+    const refreshRuns = useCallback(() => {
+        setRunsAttempt((attempt) => attempt + 1);
+    }, []);
     const projects = useIpcRead(
         transport,
         "ListProjects",
@@ -453,6 +466,8 @@ export function WorkflowRunPanel({ transport }: { transport: TransportAdapter })
                     key={projectId}
                     id={listId}
                     projectId={projectId}
+                    attempt={runsAttempt}
+                    refresh={refreshRuns}
                     transport={transport}
                     onOpen={(selectedRun) => {
                         setRunId(selectedRun);
@@ -468,6 +483,7 @@ export function WorkflowRunPanel({ transport }: { transport: TransportAdapter })
                         headingId={`${formId}-detail`}
                         read={read}
                         target={target}
+                        onConfirmed={refreshRuns}
                         transport={transport}
                         refresh={() => {
                             setTarget((current) =>
@@ -491,6 +507,7 @@ export function WorkflowRunPanel({ transport }: { transport: TransportAdapter })
                 <WorkflowRunCreateForm
                     projectId={projectId}
                     transport={transport}
+                    onConfirmed={refreshRuns}
                     onConsult={(createdRunId) => {
                         setRunId(createdRunId);
                         setTarget({ projectId, runId: createdRunId });
