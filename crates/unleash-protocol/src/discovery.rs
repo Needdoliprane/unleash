@@ -46,7 +46,10 @@ impl TryFrom<WireObject<RawDeclareWorkIntent>> for DeclareWorkIntentPayload {
         {
             return Err(DiscoveryPayloadError::BlankText);
         }
-        if raw.mission_id.is_some_and(|mission| mission.as_uuid().is_nil()) {
+        if raw
+            .mission_id
+            .is_some_and(|mission| mission.as_uuid().is_nil())
+        {
             return Err(DiscoveryPayloadError::InvalidMissionId);
         }
         Ok(Self {

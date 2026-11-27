@@ -29,7 +29,9 @@ pub(crate) fn validate_identity(req: &CommitCommandRequest) -> Result<(), StoreE
         };
     };
     if envelope.command_type != COMMAND
-        || envelope.project_id.is_none_or(|project| project.as_uuid().is_nil())
+        || envelope
+            .project_id
+            .is_none_or(|project| project.as_uuid().is_nil())
         || envelope.aggregate_id.is_nil()
         || req.target_aggregate != AggregateKind::DiscoveryIntent
         || req.receipt_state != ReceiptState::Completed
@@ -118,7 +120,10 @@ pub(crate) fn declare_intent_tx(
             category,
             payload.objective,
             serde_json::to_string(&payload.constraints)?,
-            payload.deadline_at.as_ref().map(chrono::DateTime::timestamp_millis),
+            payload
+                .deadline_at
+                .as_ref()
+                .map(chrono::DateTime::timestamp_millis),
             principal,
             daemon.authority_generation.to_string(),
             receipt.to_string(),
@@ -136,7 +141,10 @@ pub(crate) fn declare_intent_tx(
         causation_id: None,
         payload: Map::from_iter([
             ("category".to_owned(), Value::String(category.to_owned())),
-            ("objective".to_owned(), Value::String(payload.objective.clone())),
+            (
+                "objective".to_owned(),
+                Value::String(payload.objective.clone()),
+            ),
         ]),
         sensitivity: Sensitivity::Project,
         outbox_destinations: Vec::new(),

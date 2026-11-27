@@ -2540,7 +2540,11 @@ fn prepare_declare_work_intent(
         )
         .with_command_id(command_id)
     };
-    if cmd.project_id.is_none_or(|project| project.as_uuid().is_nil()) || cmd.aggregate_id.is_nil() {
+    if cmd
+        .project_id
+        .is_none_or(|project| project.as_uuid().is_nil())
+        || cmd.aggregate_id.is_nil()
+    {
         return Err(invalid());
     }
     let payload: unleash_protocol::DeclareWorkIntentPayload =
