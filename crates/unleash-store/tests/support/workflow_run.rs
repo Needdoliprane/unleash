@@ -124,19 +124,41 @@ pub(crate) fn publish_fixture_version(
     version: &str,
     document: &Value,
 ) {
-    let bytes = canonicalize_to_vec(document).unwrap();
-    let digest = Sha256Digest::from_bytes(&bytes);
-    fixture.retain_object(&bytes, "registry_version", version, "content_hash");
-    let lineage = fixture.store.active_authority_generation().unwrap();
     let project = fixture
         .envelope(22, RUN.as_uuid(), Revision::INITIAL, "CreateRun")
         .project_id
         .unwrap();
-    let (kind, entry, version) = (kind.to_owned(), entry.to_owned(), version.to_owned());
+    publish_scoped_fixture_version(
+        fixture,
+        principal,
+        kind,
+        ("project", &project.to_string()),
+        entry,
+        (version, 1),
+        document,
+    );
+}
+
+pub(crate) fn publish_scoped_fixture_version(
+    fixture: &Fixture,
+    principal: &str,
+    kind: &str,
+    scope: (&str, &str),
+    entry: &str,
+    identity: (&str, u32),
+    document: &Value,
+) -> Sha256Digest {
+    let (version_id, version) = identity;
+    let bytes = canonicalize_to_vec(document).unwrap();
+    let digest = Sha256Digest::from_bytes(&bytes);
+    fixture.retain_object(&bytes, "registry_version", version_id, "content_hash");
+    let lineage = fixture.store.active_authority_generation().unwrap();
+    let (scope_kind, scope_owner) = (scope.0.to_owned(), scope.1.to_owned());
+    let (kind, entry, version_id) = (kind.to_owned(), entry.to_owned(), version_id.to_owned());
     let principal = principal.to_owned();
     fixture.store.execute_in_writer_tx(WriteCriticality::Normal, move |tx, time| {
-        let discovery = format!("{version}-discovery");
-        let evaluation = format!("{version}-evaluation");
+        let discovery = format!("{version_id}-discovery");
+        let evaluation = format!("{version_id}-evaluation");
         tx.execute(
             "INSERT INTO discovery_receipts
               (discovery_receipt_id,authority_generation,decision,content_hash,created_at_ms)
@@ -148,22 +170,24 @@ pub(crate) fn publish_fixture_version(
               (evaluation_report_id,subject_kind,subject_id,required_checks,judge_policy,result,
                content_hash,created_at_ms)
              VALUES (?1,?2,?3,'[]','fixture','passed',?4,?5)",
-            rusqlite::params![evaluation,kind,version,digest.to_string(),time.as_i64()],
+            rusqlite::params![evaluation,kind,version_id,digest.to_string(),time.as_i64()],
         )?;
         tx.execute(
             "INSERT INTO registry_entries (entry_kind,scope_kind,scope_owner_key,entry_id,state,revision)
-             VALUES (?1,'project',?2,?3,'active',1)",
-            rusqlite::params![kind,project.to_string(),entry],
+             VALUES (?1,?2,?3,?4,'active',1)
+             ON CONFLICT(entry_kind,scope_kind,scope_owner_key,entry_id) DO NOTHING",
+            rusqlite::params![kind,scope_kind,scope_owner,entry],
         )?;
         tx.execute(
             "INSERT INTO registry_versions
               (registry_version_id,entry_kind,scope_kind,scope_owner_key,entry_id,version,
                schema_version,content_hash,publication_state,author_principal_id,
                discovery_receipt_id,evaluation_report_id,published_at_ms)
-             VALUES (?1,?2,'project',?3,?4,1,1,?5,'published',?6,?7,?8,?9)",
-            rusqlite::params![version,kind,project.to_string(),entry,digest.to_string(),principal,
-                              discovery,evaluation,time.as_i64()],
+             VALUES (?1,?2,?3,?4,?5,?6,1,?7,'published',?8,?9,?10,?11)",
+            rusqlite::params![version_id,kind,scope_kind,scope_owner,entry,version,digest.to_string(),
+                              principal,discovery,evaluation,time.as_i64()],
         )?;
         Ok(())
     }).unwrap();
+    digest
 }
