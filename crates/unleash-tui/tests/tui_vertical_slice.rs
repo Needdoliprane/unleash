@@ -397,6 +397,52 @@ fn t_f005_001_workflows_ignores_an_old_project_page_and_reports_empty_and_error(
     assert!(screen.contains("Projet inaccessible"));
 }
 
+// T-F005-001 / AC-F005-001 / REQ-WF-001 / PAR-WORKFLOWS-05
+#[test]
+fn t_f005_001_workflows_palette_is_visible_and_selectable_in_linear_mode() {
+    let mut state = TuiState::new(TerminalCapabilities {
+        no_color: true,
+        ascii_only: true,
+        enable_mouse: false,
+        linear_reader_mode: true,
+    });
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("terminal 80x24");
+    let (backend, mut commands) = mpsc::channel(4);
+    apply_backend_update(&mut state, BackendUpdate::Connected { cursor: None });
+    assert_eq!(state.active_space, Space::Overview);
+
+    handle_terminal_event(&mut state, ctrl('p'), Some(&backend));
+    for character in "runs".chars() {
+        handle_terminal_event(&mut state, key(KeyCode::Char(character)), Some(&backend));
+    }
+    assert_eq!(state.mode, InputMode::Palette);
+    render_once(&mut terminal, &mut state).expect("rendu de la palette en mode linéaire");
+    let screen = buffer_text(&terminal);
+    assert!(
+        screen.contains("Palette de commandes"),
+        "la palette doit être visible en mode linéaire"
+    );
+    assert!(screen.contains("> [5] Lister les runs d'un projet"));
+    assert!(matches!(
+        commands.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+
+    handle_terminal_event(&mut state, key(KeyCode::Enter), Some(&backend));
+    assert_eq!(state.mode, InputMode::Navigation);
+    assert_eq!(state.active_space, Space::Workflows);
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(BackendCommand::ExecuteQuery {
+            operation: OperationName::ListProjects,
+        })
+    ));
+    assert!(matches!(
+        commands.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+}
+
 #[test]
 fn t_f015_006_009_013_keyboard_10_spaces_palette_resize_and_accessible_modes() {
     let mut state = TuiState::with_m0_fixture(TerminalCapabilities::default());
