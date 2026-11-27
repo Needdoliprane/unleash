@@ -14,7 +14,7 @@ use std::sync::{
 };
 
 use serde_json::{Value, json};
-use unleash_domain::{ActorId, AgentLevel, Revision};
+use unleash_domain::{ActorId, AgentLevel, ProjectId, Revision};
 use unleash_protocol::CommandEnvelope;
 use unleash_store::{
     CallerAuthority, CommitOutcome, CutpointObserver, StoreConfig, StoreCutpoint, StoreError,
@@ -156,6 +156,139 @@ fn t_f005_run_preparation_requires_the_mandate_and_current_publication() {
     );
     assert_eq!(effects(&fixture.store), (0, 0, 0, 0));
     fixture.store.shutdown().unwrap();
+}
+
+#[test]
+fn t_f007_validation_registry_snapshot_lists_eligible_published_versions() {
+    let directory = local_test_dir("f007-workflow-validation-registry").unwrap();
+    let (fixture, command, caller) = prepare(StoreConfig::new(directory.path()));
+    let project = command.project_id.unwrap();
+    let owner = project.to_string();
+    let owner = owner.as_str();
+    let other = create_other_registry_project(&fixture, caller.actor_id);
+    let other_owner = other.to_string();
+
+    let publish = |scope: (&str, &str), version_id: &str, version: u32, scope_value: Value| {
+        workflow_run::publish_scoped_fixture_version(
+            &fixture,
+            OWNER,
+            "role",
+            scope,
+            "role.fixture",
+            (version_id, version),
+            &json!({
+                "schema_version": "unleash.role.v1",
+                "role_id": "role.fixture",
+                "version": version,
+                "scope": scope_value,
+            }),
+        )
+    };
+    let global_v10 = publish(
+        ("global", "global"),
+        "global-role-v10",
+        10,
+        json!({"kind": "global"}),
+    );
+    let global_v2 = publish(
+        ("global", "global"),
+        "global-role-v2",
+        2,
+        json!({"kind": "global"}),
+    );
+    publish(
+        ("project", &other_owner),
+        "other-role-v1",
+        1,
+        json!({"kind": "project", "owner_id": other}),
+    );
+
+    let store = &fixture.store;
+    let entries = store
+        .read_workflow_validation_registry_entries(project)
+        .unwrap();
+    let identities = entries
+        .iter()
+        .map(|entry| {
+            (
+                entry.entry_kind.as_str(),
+                entry.scope_kind.as_str(),
+                entry.scope_owner_key.as_str(),
+                entry.entry_id.as_str(),
+                entry.version,
+                entry.registry_version_id.as_str(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        identities,
+        [
+            ("contract", "project", owner, "contract.fixture", 1, "contract-v1"),
+            ("role", "global", "global", "role.fixture", 2, "global-role-v2"),
+            ("role", "global", "global", "role.fixture", 10, "global-role-v10"),
+            ("role", "project", owner, "role.fixture", 1, "role-v1"),
+            ("skill", "project", owner, "skill.fixture", 1, "skill-v1"),
+        ]
+    );
+    let global_digests = entries
+        .iter()
+        .filter(|entry| entry.scope_kind == "global")
+        .map(|entry| entry.content_hash)
+        .collect::<Vec<_>>();
+    assert_eq!(global_digests, [global_v2, global_v10]);
+
+    store
+        .execute_in_writer_tx(WriteCriticality::Normal, |tx, _| {
+            tx.execute(
+                "UPDATE registry_versions SET publication_state='revoked' WHERE registry_version_id='skill-v1'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let expected = entries
+        .into_iter()
+        .filter(|entry| entry.registry_version_id != "skill-v1")
+        .collect::<Vec<_>>();
+    assert_eq!(
+        store
+            .read_workflow_validation_registry_entries(project)
+            .unwrap(),
+        expected
+    );
+    store.shutdown().unwrap();
+}
+
+fn create_other_registry_project(fixture: &Fixture, actor_id: ActorId) -> ProjectId {
+    use unleash_protocol::ReceiptState;
+    use unleash_store::{AggregateKind, CommandMutation, CommitCommandRequest};
+
+    let project = ProjectId::from_u128(0x59a0);
+    let mut envelope = fixture.envelope(0x59a1, project.as_uuid(), Revision::INITIAL, "CreateProject");
+    envelope.project_id = Some(project);
+    let result = fixture
+        .store
+        .commit_command(CommitCommandRequest {
+            actor_id,
+            envelope,
+            target_aggregate: AggregateKind::Project,
+            operation_id: None,
+            receipt_state: ReceiptState::Completed,
+            result_ref: None,
+            retention_days_override: None,
+            fence_assertion: None,
+            mutation: CommandMutation::CreateProject {
+                project_id: project,
+                name: "Other registry project".to_owned(),
+                weight: 1,
+            },
+            events: Vec::new(),
+            capacity_reservations: Vec::new(),
+            budget_reservations: Vec::new(),
+        })
+        .unwrap();
+    assert!(matches!(result, CommitOutcome::Committed(_)));
+    project
 }
 
 #[test]
