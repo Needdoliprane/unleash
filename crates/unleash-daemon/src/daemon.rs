@@ -596,6 +596,7 @@ impl UnleashDaemon {
             broker_activity: crate::broker_activity::BrokerActivity::new(),
             invocation_workers: crate::managed_workers::ManagedWorkers::default(),
             store: Arc::clone(&store),
+            worktree_inventories: crate::worktree_inventory::RetainedWorktreeInventories::default(),
             authority_generation: recovery_row.authority_generation,
             daemon_epoch: recovery_row.daemon_epoch,
             daemon_instance_id: recovery_row.daemon_instance_id,

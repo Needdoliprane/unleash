@@ -65,6 +65,7 @@ pub(crate) struct DaemonRuntimeState {
     pub(crate) broker_activity: Arc<crate::broker_activity::BrokerActivity>,
     pub(crate) invocation_workers: crate::managed_workers::ManagedWorkers,
     pub(crate) store: Arc<UnleashStore>,
+    pub(crate) worktree_inventories: crate::worktree_inventory::RetainedWorktreeInventories,
     pub(crate) authority_generation: AuthorityGeneration,
     pub(crate) daemon_epoch: DaemonEpoch,
     pub(crate) daemon_instance_id: DaemonInstanceId,
@@ -518,7 +519,7 @@ async fn dispatch_query(
         }
         "ListProjects" | "GetProject" | "ReadSettings" | "ReadPolicySummary"
         | "ReadGuardHealth" | "InspectRecovery" => query_m1_projection(state, session, query).await,
-        "ListWorktrees" => crate::worktree_inventory::query(state, query).await,
+        "ListWorktrees" => crate::worktree_inventory::query(state, session, query).await,
         other => Err(IpcError::new(
             ErrorCode::InvalidArgument,
             None,
