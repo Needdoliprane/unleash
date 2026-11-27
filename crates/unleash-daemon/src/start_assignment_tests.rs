@@ -2074,6 +2074,88 @@ async fn t_f003_005_observes_eligibility_of_the_exact_queued_assignment() {
     finish(route).await;
 }
 
+// T-F003-005 — Le snapshot écarte une preuve dont le profil n'est plus retenu.
+#[tokio::test]
+async fn t_f003_005_scheduler_rejects_proof_after_profile_reference_retirement() {
+    use unleash_store::AdmissionUnit;
+
+    const POLICY: &str = "policy.retained-eligibility";
+    let mut route = route_with_role_policy(Some(POLICY)).await;
+    let preferred = configured_profile_reference(&mut route.client, &route.assign, PROFILE).await;
+    select_assignment_profile(&mut route, 0x5f03_0020, 0, &preferred).await;
+    publish_policy_version(
+        &mut route,
+        0x5f03_0021,
+        1,
+        POLICY,
+        &json!([preferred]),
+        &json!({
+            "max_llm_calls": 0,
+            "max_output_tokens": 0,
+            "max_cost_microusd": 0,
+            "max_duration_seconds": 60,
+        }),
+    )
+    .await;
+    let (invocation, queued) = assigned_invocation(&mut route, 0x5f03_0022).await;
+    let id: InvocationId = invocation.parse().unwrap();
+    let unit = AdmissionUnit::Invocation(id);
+    let bundle_hash = queued["effective_bundle_hash"].as_str().unwrap();
+    let bundle = stored_document(&route.daemon, bundle_hash).await;
+    let profile_digest: Sha256Digest = bundle["requested_model_profile_digest"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let evidence = route
+        .daemon
+        .observe_invocation_admission_eligibility(id)
+        .await
+        .unwrap()
+        .expect("the assigned profile is retained before the fixture change");
+    let before = queued_observation_snapshot(&route.daemon, id).await;
+    let observed = before
+        .queued
+        .iter()
+        .find(|entry| entry.unit == unit)
+        .unwrap();
+    assert_eq!(observed.eligibility_evidence, Some(evidence));
+
+    let store = Arc::clone(&route.daemon.test_runtime_state().store);
+    tokio::task::spawn_blocking(move || {
+        // AssignTask creates this reference without returning a producer handle.
+        let retired = store
+            .execute_in_writer_tx(WriteCriticality::Normal, move |db, _| {
+                Ok(db.execute(
+                    "UPDATE object_references
+                        SET state='tombstone',tombstone_reason='assignment profile reference retired'
+                      WHERE owner_kind='invocation' AND owner_id=?1
+                        AND source_field='requested_model_profile_version_id'
+                        AND object_hash=?2 AND state='live'",
+                    rusqlite::params![invocation, profile_digest.to_string()],
+                )?)
+            })
+            .unwrap();
+        assert_eq!(retired, 1);
+        drop(store.read_verified_object_bytes(profile_digest).unwrap());
+    })
+    .await
+    .unwrap();
+
+    let after = queued_observation_snapshot(&route.daemon, id).await;
+    finish(route).await;
+    let applicable = after
+        .queued
+        .iter()
+        .find(|entry| entry.unit == unit)
+        .and_then(|entry| entry.eligibility_evidence);
+    assert_eq!(
+        applicable, None,
+        "eligibility survived profile reference retirement (source revision {} -> {})",
+        before.source_revision, after.source_revision
+    );
+}
+
 async fn queued_observation_snapshot(
     daemon: &DaemonHandle,
     id: InvocationId,
