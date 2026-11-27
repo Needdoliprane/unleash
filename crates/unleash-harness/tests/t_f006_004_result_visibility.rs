@@ -189,3 +189,131 @@ fn v1_2_completion_reads_the_aggregate_of_for_each() {
         }],
     );
 }
+
+#[test]
+fn v1_2_for_each_body_reads_the_item_and_after_batch_reads_only_the_batch() {
+    let mut document = automation(
+        "unleash.workflow.v1.2",
+        &json!({
+            "id": "rows",
+            "kind": "for_each",
+            "items": {"source": "path", "path": "/input/rows"},
+            "max_items": 2,
+            "batch_size": 1,
+            "body": action("read-row", &json!({
+                "row": {"source": "path", "path": "/items/rows/value"},
+                "index": {"source": "path", "path": "/items/rows/index"},
+                "digest": {"source": "path", "path": "/items/rows/item_digest"},
+                "revision": {"source": "path", "path": "/items/rows/data_revision_ref"}
+            })),
+            "after_batch": action("read-batch", &json!({
+                "batch": {"source": "path", "path": "/items/rows/batch"}
+            }))
+        }),
+    );
+    assert!(validate_result_visibility(&definition(&document)).is_empty());
+
+    document["body"]["after_batch"]["inputs"]["batch"]["path"] = json!("/items/rows/value");
+    assert_eq!(
+        validate_result_visibility(&definition(&document)),
+        [ResultVisibilityDiagnostic {
+            pointer: "/body/after_batch/inputs/batch/path".to_owned(),
+            problem: ResultVisibilityProblem::IterationLocalRead("rows".parse().expect("ID")),
+        }],
+    );
+}
+
+#[test]
+fn v1_2_nested_for_each_reads_enclosing_items_and_rejects_out_of_scope_paths() {
+    let mut document = automation(
+        "unleash.workflow.v1.2",
+        &json!({
+            "id": "sequence",
+            "kind": "sequence",
+            "steps": [{
+                "id": "rows",
+                "kind": "for_each",
+                "items": {"source": "path", "path": "/input/rows"},
+                "max_items": 2,
+                "batch_size": 1,
+                "body": {
+                    "id": "children",
+                    "kind": "for_each",
+                    "items": {"source": "path", "path": "/items/rows/value/children"},
+                    "max_items": 2,
+                    "batch_size": 1,
+                    "body": action("read-child", &json!({
+                        "row": {"source": "path", "path": "/items/rows/value"},
+                        "child": {"source": "path", "path": "/items/children/value"}
+                    })),
+                    "after_batch": action("read-child-batch", &json!({
+                        "row": {"source": "path", "path": "/items/rows/index"},
+                        "count": {"source": "path", "path": "/items/children/batch/completed_count"}
+                    }))
+                }
+            }, action("outside", &json!({
+                "row": {"source": "path", "path": "/input/rows"}
+            }))]
+        }),
+    );
+    assert!(validate_result_visibility(&definition(&document)).is_empty());
+
+    document["body"]["steps"][0]["body"]["items"]["path"] = json!("/items/children/value");
+    document["body"]["steps"][1]["inputs"]["row"]["path"] = json!("/items/rows/value");
+    document["completion"]["success_when"] = exists("/items/children/value");
+    assert_eq!(
+        validate_result_visibility(&definition(&document)),
+        [
+            ResultVisibilityDiagnostic {
+                pointer: "/body/steps/0/body/items/path".to_owned(),
+                problem: ResultVisibilityProblem::IterationLocalRead(
+                    "children".parse().expect("ID"),
+                ),
+            },
+            ResultVisibilityDiagnostic {
+                pointer: "/body/steps/1/inputs/row/path".to_owned(),
+                problem: ResultVisibilityProblem::IterationLocalRead("rows".parse().expect("ID")),
+            },
+            ResultVisibilityDiagnostic {
+                pointer: "/completion/success_when/path".to_owned(),
+                problem: ResultVisibilityProblem::IterationLocalRead(
+                    "children".parse().expect("ID"),
+                ),
+            },
+        ],
+    );
+}
+
+#[test]
+fn v1_2_for_each_body_reads_the_whole_item_object() {
+    let mut document = automation(
+        "unleash.workflow.v1.2",
+        &json!({
+            "id": "rows",
+            "kind": "for_each",
+            "items": {"source": "path", "path": "/input/rows"},
+            "max_items": 2,
+            "batch_size": 1,
+            "body": action("read-row", &json!({
+                "row": {"source": "path", "path": "/items/rows"}
+            })),
+            "after_batch": action("read-batch", &json!({
+                "batch": {"source": "path", "path": "/items/rows/batch"}
+            }))
+        }),
+    );
+    let diagnostics = validate_result_visibility(&definition(&document));
+    assert!(
+        diagnostics.is_empty(),
+        "lecture de la ligne entière : {diagnostics:?}"
+    );
+
+    document["body"]["after_batch"]["inputs"]["batch"]["path"] = json!("/items/rows");
+    assert_eq!(
+        validate_result_visibility(&definition(&document)),
+        [ResultVisibilityDiagnostic {
+            pointer: "/body/after_batch/inputs/batch/path".to_owned(),
+            problem: ResultVisibilityProblem::IterationLocalRead("rows".parse().expect("ID")),
+        }],
+    );
+}
