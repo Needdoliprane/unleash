@@ -189,3 +189,36 @@ fn v1_2_completion_reads_the_aggregate_of_for_each() {
         }],
     );
 }
+
+#[test]
+fn v1_2_for_each_body_reads_the_item_and_after_batch_reads_only_the_batch() {
+    let mut document = automation(
+        "unleash.workflow.v1.2",
+        &json!({
+            "id": "rows",
+            "kind": "for_each",
+            "items": {"source": "path", "path": "/input/rows"},
+            "max_items": 2,
+            "batch_size": 1,
+            "body": action("read-row", &json!({
+                "row": {"source": "path", "path": "/items/rows/value"},
+                "index": {"source": "path", "path": "/items/rows/index"},
+                "digest": {"source": "path", "path": "/items/rows/item_digest"},
+                "revision": {"source": "path", "path": "/items/rows/data_revision_ref"}
+            })),
+            "after_batch": action("read-batch", &json!({
+                "batch": {"source": "path", "path": "/items/rows/batch"}
+            }))
+        }),
+    );
+    assert!(validate_result_visibility(&definition(&document)).is_empty());
+
+    document["body"]["after_batch"]["inputs"]["batch"]["path"] = json!("/items/rows/value");
+    assert_eq!(
+        validate_result_visibility(&definition(&document)),
+        [ResultVisibilityDiagnostic {
+            pointer: "/body/after_batch/inputs/batch/path".to_owned(),
+            problem: ResultVisibilityProblem::IterationLocalRead("rows".parse().expect("ID")),
+        }],
+    );
+}
