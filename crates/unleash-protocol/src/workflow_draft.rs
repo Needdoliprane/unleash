@@ -8,10 +8,9 @@ use unleash_domain::{DraftId, ProjectId, Revision, Sha256Digest};
 /// The bound counts bytes and not characters: the daemon enforces it after decoding.
 pub const MAX_WORKFLOW_DRAFT_BYTES: usize = 1_048_576;
 
-/// Origin of a workflow draft.
+/// Origin of a manually entered workflow draft.
 ///
-/// This milestone serves the manual text only. The closed payload of the other variant is
-/// described by the contract, but the daemon refuses it until its lineage is defined.
+/// Version-derived creation uses the exact published reference of [`crate::CreateRunSource`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum WorkflowDraftSource {
@@ -22,7 +21,7 @@ pub enum WorkflowDraftSource {
     },
 }
 
-/// Closed argument object of `CreateWorkflowDraft`.
+/// Closed argument object of the manual-text variant of `CreateWorkflowDraft`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreateWorkflowDraftPayload {
