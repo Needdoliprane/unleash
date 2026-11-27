@@ -14,9 +14,9 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 use unleash_action_broker::{
-    ActionExecutionFailure, ActionExecutionResult, ActionExecutorPort, ActionIntent, ActionReceipt,
-    AuthorizationDecision, AuthorizationOutcome, BoxFuture, PlatformKeyringSecretStore,
-    ResolvedSecret,
+    ActionBrokerError, ActionExecutionFailure, ActionExecutionResult, ActionExecutorPort,
+    ActionIntent, AuthorizationDecision, AuthorizationOutcome, BoxFuture,
+    PlatformKeyringSecretStore, ResolvedSecret,
 };
 use unleash_domain::{
     ActionId, ActionState, ActorId, CommandId, DataLocality, DispatchId, MicrosAmount,
@@ -35,13 +35,13 @@ use unleash_protocol::{
     ProviderTestPhase, ReceiptState, canonical_sha256,
 };
 use unleash_store::{
-    AdmissionUnit, AggregateKind, BrokerActionSnapshot, BrokerAuthorizationCause,
-    BrokerAuthorizationDecision, BrokerAuthorizationOutcome, BrokerEvaluation, BrokerExecutor,
-    BrokerPhase, BrokerPhaseRequest, CallerAuthority, CallerRole, CommandMutation,
-    CommitCommandRequest, ExecutionPoolSettings, LocalValidationStatus, ManagedGenerationAdmission,
-    ManagedGenerationObservation, ManagedProviderListener, PLACEMENT_OBSERVER_PRINCIPAL,
-    PolicyIsolationMode, PolicyScopeKind, ProviderProbeMandateChange, ProviderProbeMandateIssue,
-    ProviderServiceLaunchAttestation, ProviderServiceLaunchFingerprint,
+    AdmissionUnit, AggregateKind, BrokerActionReceipt, BrokerActionSnapshot,
+    BrokerAuthorizationCause, BrokerAuthorizationDecision, BrokerAuthorizationOutcome,
+    BrokerEvaluation, BrokerExecutor, BrokerPhase, BrokerPhaseRequest, CallerAuthority, CallerRole,
+    CommandMutation, CommitCommandRequest, ExecutionPoolSettings, LocalValidationStatus,
+    ManagedGenerationAdmission, ManagedGenerationObservation, ManagedProviderListener,
+    PLACEMENT_OBSERVER_PRINCIPAL, PolicyIsolationMode, PolicyScopeKind, ProviderProbeMandateChange,
+    ProviderProbeMandateIssue, ProviderServiceLaunchAttestation, ProviderServiceLaunchFingerprint,
     ProviderServiceLaunchOutcome, ProviderServiceProcessIdentity, ReadEventsOutcome, SettingsPatch,
     SettingsScopeKind, StoreConfig, StoreError, UnleashStore,
 };
@@ -379,7 +379,15 @@ fn t_f012_015_staged_generation_retains_unknown_receipt_and_reservation() -> Tes
         execution.receipt
     );
     assert!(execution.result.is_none());
-    let receipt = execution.receipt?;
+    assert_eq!(
+        execution.receipt,
+        Err(ActionBrokerError::OutcomeUnknown {
+            action_id: action,
+            reason: OLLAMA_CHAT_OUTCOME_UNKNOWN.into(),
+        })
+    );
+
+    let receipt = read_generation_unknown_receipt(store, &original, &observed)?;
     assert_eq!(receipt.state, ActionState::OutcomeUnknown);
     assert_eq!(receipt.action_id, action);
     assert_eq!(receipt.evaluation_id, original.evaluation_id);
@@ -387,12 +395,6 @@ fn t_f012_015_staged_generation_retains_unknown_receipt_and_reservation() -> Tes
     assert_eq!(observed.dispatch_id, Some(receipt.dispatch_id));
     assert_eq!(receipt.observed_at_ms, observed_at);
     assert!(receipt.output_digest.is_none());
-    assert_generation_unknown_receipt(
-        store,
-        &original.last_event_cursor,
-        &observed.last_event_cursor,
-        &receipt,
-    )?;
 
     let snapshot =
         store.get_provider_profile_snapshot(PROFILE_ID, 1, fixture.command.project_id)?;
@@ -411,12 +413,14 @@ fn t_f012_015_staged_generation_retains_unknown_receipt_and_reservation() -> Tes
     assert_probe_admission_held(store, probe)
 }
 
-fn assert_generation_unknown_receipt(
+fn read_generation_unknown_receipt(
     store: &UnleashStore,
-    start: &EventCursor,
-    observed: &EventCursor,
-    receipt: &ActionReceipt,
-) -> TestResult {
+    original: &BrokerActionSnapshot,
+    observed: &BrokerActionSnapshot,
+) -> TestResult<BrokerActionReceipt> {
+    let start = original.last_event_cursor;
+    let end = observed.last_event_cursor;
+    let dispatch_id = observed.dispatch_id.ok_or("generation dispatch missing")?;
     let ReadEventsOutcome::Events { events, .. } =
         store.read_events(start.stream_id, start.sequence, 64, None)?
     else {
@@ -425,7 +429,7 @@ fn assert_generation_unknown_receipt(
     let action_events: Vec<_> = events
         .iter()
         .filter(|event| {
-            event.aggregate_id == receipt.action_id.as_uuid()
+            event.aggregate_id == original.action_id.as_uuid()
                 && matches!(
                     event.event_type.as_str(),
                     "ActionDispatchCommitted" | "ActionObserved"
@@ -437,22 +441,20 @@ fn assert_generation_unknown_receipt(
     };
     assert_eq!(dispatch.event_type, "ActionDispatchCommitted");
     assert_eq!(observation.event_type, "ActionObserved");
-    assert_eq!(observation.stream_id, observed.stream_id);
-    assert_eq!(observation.sequence, observed.sequence);
+    assert_eq!(observation.stream_id, end.stream_id);
+    assert_eq!(observation.sequence, end.sequence);
     for event in [dispatch, observation] {
-        assert_eq!(
-            event.payload.get("dispatch_id"),
-            Some(&json!(receipt.dispatch_id))
-        );
+        assert_eq!(event.payload.get("dispatch_id"), Some(&json!(dispatch_id)));
         assert_eq!(
             event.payload.get("evaluation_id"),
-            Some(&json!(receipt.evaluation_id))
+            Some(&json!(original.evaluation_id))
         );
     }
     assert_eq!(
         observation.payload.get("state"),
         Some(&json!(ActionState::OutcomeUnknown))
     );
+    assert_eq!(observation.payload.get("output_digest"), Some(&Value::Null));
     assert!(
         observation
             .payload
@@ -460,19 +462,33 @@ fn assert_generation_unknown_receipt(
             .is_none()
     );
 
-    let sequence = i64::try_from(observed.sequence.as_u64())?;
+    let sequence = i64::try_from(end.sequence.as_u64())?;
     let encoded: String = store.read_snapshot(|conn, _| {
         Ok(conn.query_row(
             "SELECT phase_json FROM broker_phase_records WHERE action_id=?1 AND event_sequence=?2",
-            rusqlite::params![receipt.action_id.to_string(), sequence],
+            rusqlite::params![original.action_id.to_string(), sequence],
             |row| row.get(0),
         )?)
     })?;
     let stored: Value = serde_json::from_str(&encoded)?;
-    let phase = stored.get("phase").ok_or("durable generation phase missing")?;
-    assert_eq!(phase.get("reason"), Some(&json!(OLLAMA_CHAT_OUTCOME_UNKNOWN)));
-    assert_eq!(phase.get("receipt"), Some(&serde_json::to_value(receipt)?));
-    Ok(())
+    let phase = stored
+        .get("phase")
+        .ok_or("durable generation phase missing")?;
+    assert_eq!(
+        phase.get("reason"),
+        Some(&json!(OLLAMA_CHAT_OUTCOME_UNKNOWN))
+    );
+    let receipt: BrokerActionReceipt = serde_json::from_value(
+        phase
+            .get("receipt")
+            .cloned()
+            .ok_or("durable generation receipt missing")?,
+    )?;
+    assert_eq!(
+        dispatch.payload.get("decision_ref"),
+        Some(&json!(receipt.decision_ref))
+    );
+    Ok(receipt)
 }
 
 fn assert_probe_admission_held(store: &UnleashStore, probe: ProviderProbeId) -> TestResult {
@@ -482,8 +498,8 @@ fn assert_probe_admission_held(store: &UnleashStore, probe: ProviderProbeId) -> 
         return Err("expected one active generation reservation".into());
     };
     assert_eq!(active.unit, AdmissionUnit::Probe(probe));
-    let (state, lease, reservation, released_at): (String, String, String, Option<i64>) =
-        store.read_snapshot(|conn, _| {
+    let (state, lease, reservation, released_at): (String, String, String, Option<i64>) = store
+        .read_snapshot(|conn, _| {
             Ok(conn.query_row(
                 "SELECT p.state, l.state, r.state, r.released_at_ms
                  FROM provider_probes p

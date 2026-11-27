@@ -22,8 +22,8 @@ use unleash_action_broker::{
     StrictNoneAcceptedObligationChecker, SystemClockAndTimer, compute_effective_authority,
 };
 use unleash_domain::{
-    ActionId, ActionState, AuthorizationEvaluationId, ClockPort, DispatchId, LineageFence, Revision,
-    Sha256Digest,
+    ActionId, ActionState, AuthorizationEvaluationId, ClockPort, DispatchId, LineageFence,
+    Revision, Sha256Digest,
 };
 use unleash_model_router::{
     ollama::OllamaOutcome,
@@ -422,7 +422,10 @@ fn project_generation_entry(
             receipt: receipt.clone(),
             reason: None,
         })?;
-    let BrokerPhase::Observation { reason: stored_reason, .. } = &mut phase
+    let BrokerPhase::Observation {
+        reason: stored_reason,
+        ..
+    } = &mut phase
     else {
         return Err(BrokerJournalError);
     };
@@ -501,7 +504,9 @@ impl BrokerJournalPort for GenerationDecisionJournal {
                                 continuation.dispatch = Some(GenerationDispatch::Committed(permit));
                             })
                     }
-                    BrokerPhase::Observation { receipt, reason, .. } => {
+                    BrokerPhase::Observation {
+                        receipt, reason, ..
+                    } => {
                         let Some(GenerationDispatch::Claimed { permit, native }) =
                             continuation.dispatch.as_ref()
                         else {
@@ -525,7 +530,7 @@ impl BrokerJournalPort for GenerationDecisionJournal {
                             )
                             .map(|_| ())
                     }
-                    _ => return Err(BrokerJournalError),
+                    BrokerPhase::Authorizing { .. } => return Err(BrokerJournalError),
                 };
                 result.map_err(|error| {
                     tracing::warn!(
