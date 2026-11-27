@@ -1,13 +1,22 @@
 //! T-F006-010 : conservation d’un brouillon texte par le parcours IPC public.
+//! T-F006-007 : relecture du rapport de validation et du digest normalisé retenu.
 use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 use unleash_client::{ClientConfig, ClientError, UnleashClient};
 use unleash_daemon::{DaemonConfig, DaemonHandle, DaemonStartOutcome, UnleashDaemon};
-use unleash_domain::{CommandId, ProjectId, RequestId, Revision};
+use unleash_domain::{ActorId, CommandId, DraftId, ProjectId, RequestId, Revision, Sha256Digest};
+use unleash_platform::{current_boot_identity, effective_uid};
 use unleash_protocol::{
-    ClientKind, CommandEnvelope, ErrorCode, ProtocolVersion, QueryEnvelope, ReceiptState,
+    ClientKind, CommandEnvelope, CommandReceipt, ErrorCode, EventCausationKind, ProtocolVersion,
+    QueryEnvelope, QueryResponse, ReceiptState, Sensitivity, WorkflowValidationProjection,
+    canonicalize_to_vec,
+};
+use unleash_store::{
+    AggregateKind, CommandMutation, CommitCommandRequest, EventAppendSpec, PrepareObjectRequest,
+    StoreConfig, UnleashStore,
 };
 use unleash_testkit::local_test_dir;
 
@@ -247,4 +256,241 @@ async fn t_f006_010_missing_workflow_version_refuses_draft_creation() {
         .shutdown_graceful("F006 missing version refused")
         .await
         .unwrap();
+}
+
+const VALIDATION_TEXT: &str = include_str!("../../../.claude/examples/merge-only-workflow.json");
+
+#[expect(
+    clippy::unwrap_used,
+    reason = "Le brouillon exact et les deux projets sont des prérequis de la fixture"
+)]
+async fn prepare_validation_draft(
+    config: DaemonConfig,
+    project: ProjectId,
+    other_project: ProjectId,
+) -> DraftId {
+    let (daemon, mut client) = start(config).await;
+    create_project(&mut client, project, 0x6701).await;
+    create_project(&mut client, other_project, 0x6702).await;
+    let mut create: CommandEnvelope = serde_json::from_str(include_str!(
+        "../../../.claude/examples/ipc-create-workflow-text-draft.json"
+    ))
+    .unwrap();
+    create.authority_generation = client.hello().authority_generation;
+    create.project_id = Some(project);
+    create.payload = serde_json::from_value(json!({
+        "source": {"kind": "text", "text": VALIDATION_TEXT}
+    }))
+    .unwrap();
+    let receipt = client.send_command(&create).await.unwrap();
+    assert_eq!(receipt.state, ReceiptState::Completed);
+    assert_eq!(receipt.new_revision, Revision::new(1));
+    drop(client);
+    daemon
+        .shutdown_graceful("F006 draft retained")
+        .await
+        .unwrap();
+    DraftId::from_uuid(create.aggregate_id)
+}
+
+#[expect(
+    clippy::unwrap_used,
+    reason = "La fixture retient le résultat valide de l’exemple wire et son contenu exact"
+)]
+fn normalized_validation_fixture(
+    project: ProjectId,
+    draft_id: DraftId,
+) -> (WorkflowValidationProjection, Vec<u8>, Vec<u8>) {
+    // Le banc fournit les octets JCS et le manifeste du rapport.
+    let definition: Value = serde_json::from_str(VALIDATION_TEXT).unwrap();
+    let normalized = canonicalize_to_vec(&definition).unwrap();
+    let normalized_digest = Sha256Digest::from_bytes(&normalized);
+    let manifest = canonicalize_to_vec(&json!({
+        "schema_version": 1,
+        "profiles": ["unleash.workflow.v1"],
+    }))
+    .unwrap();
+    let example: QueryResponse = serde_json::from_str(include_str!(
+        "../../../.claude/examples/ipc-get-workflow-validation-valid-response.json"
+    ))
+    .unwrap();
+    let mut report: WorkflowValidationProjection = serde_json::from_value(example.result).unwrap();
+    report.project_id = project;
+    report.draft_id = draft_id;
+    report.draft_revision = Revision::new(1);
+    report.draft_digest = Sha256Digest::from_bytes(VALIDATION_TEXT.as_bytes());
+    report.catalogue_snapshot_ref.digest = Sha256Digest::from_bytes(&manifest);
+    report.normalized_digest = Some(normalized_digest);
+    assert_ne!(report.draft_digest, normalized_digest);
+    (report, normalized, manifest)
+}
+
+#[expect(
+    clippy::unwrap_used,
+    reason = "Le banc engage un rapport et vérifie le CAS avant toute relecture IPC"
+)]
+fn commit_normalized_validation_fixture(
+    data_root: &Path,
+    project: ProjectId,
+    draft_id: DraftId,
+) -> (Value, CommandReceipt) {
+    let mut config = StoreConfig::new(data_root);
+    config.owner_uid = effective_uid();
+    current_boot_identity()
+        .unwrap()
+        .as_str()
+        .clone_into(&mut config.boot_identity);
+    let store = UnleashStore::open(config).unwrap();
+
+    let (report, normalized, manifest) = normalized_validation_fixture(project, draft_id);
+    let normalized_digest = report.normalized_digest.unwrap();
+    let expected = serde_json::to_value(&report).unwrap();
+    let report_id = report.validation_report_id;
+    let result_ref = format!("workflow-validation:{report_id}");
+    let report_kind = AggregateKind::WorkflowValidationReport;
+    let prepared = store
+        .prepare_object(PrepareObjectRequest {
+            object_hash: normalized_digest,
+            byte_length: u64::try_from(normalized.len()).unwrap(),
+            media_type: "application/json".to_owned(),
+            owner_kind: report_kind.as_str().to_owned(),
+            owner_id: report_id.to_string(),
+        })
+        .unwrap();
+    store
+        .write_prepared_object_bytes(&prepared, &normalized)
+        .unwrap();
+
+    let mut validate: CommandEnvelope = serde_json::from_str(include_str!(
+        "../../../.claude/examples/ipc-validate-workflow-draft.json"
+    ))
+    .unwrap();
+    validate.authority_generation = store.active_authority_generation().unwrap();
+    validate.project_id = Some(project);
+    validate.payload = serde_json::from_value(json!({
+        "draft_id": draft_id,
+        "draft_revision": report.draft_revision,
+        "catalogue_snapshot_ref": null,
+    }))
+    .unwrap();
+    let event = EventAppendSpec {
+        event_type: "WorkflowValidationFixtureCommitted".to_owned(),
+        aggregate_type: report_kind,
+        aggregate_id: report_id,
+        aggregate_revision: Revision::new(1),
+        project_id: Some(project),
+        correlation_id: validate.request_id.as_uuid(),
+        causation_kind: EventCausationKind::Command,
+        causation_id: None,
+        payload: Map::new(),
+        sensitivity: Sensitivity::Project,
+        outbox_destinations: Vec::new(),
+    };
+    let request = CommitCommandRequest {
+        actor_id: ActorId::new(format!("uid:{}", effective_uid())).unwrap(),
+        envelope: validate,
+        target_aggregate: report_kind,
+        operation_id: None,
+        receipt_state: ReceiptState::Completed,
+        result_ref: Some(result_ref.clone()),
+        retention_days_override: None,
+        fence_assertion: None,
+        mutation: CommandMutation::RecordWorkflowValidation {
+            report: Box::new(report),
+            catalogue_manifest_jcs: manifest,
+        },
+        events: vec![event],
+        capacity_reservations: Vec::new(),
+        budget_reservations: Vec::new(),
+    };
+    let receipt = store
+        .record_workflow_validation_with_normalized_object(request, prepared)
+        .unwrap()
+        .receipt()
+        .clone();
+    assert_eq!(receipt.state, ReceiptState::Completed);
+    assert_eq!(receipt.aggregate_id, report_id);
+    assert_eq!(receipt.new_revision, Revision::new(1));
+    assert_eq!(receipt.result_ref, Some(result_ref));
+    assert_eq!(
+        store.read_verified_object_bytes(normalized_digest).unwrap(),
+        normalized
+    );
+    store.shutdown().unwrap();
+    (expected, receipt)
+}
+
+#[tokio::test]
+async fn t_f006_007_reads_retained_normalized_report_after_restart() {
+    let rendezvous = local_test_dir("f006-validation-read-rdv").unwrap();
+    tokio::fs::set_permissions(rendezvous.path(), std::fs::Permissions::from_mode(0o700))
+        .await
+        .unwrap();
+    let data = local_test_dir("f006-validation-read-data").unwrap();
+    let data_root = data.path().to_path_buf();
+    let config = DaemonConfig {
+        data_root: Some(data_root.clone()),
+        rendezvous_dir: Some(rendezvous.path().to_path_buf()),
+        ..DaemonConfig::default()
+    };
+    let project = ProjectId::from_u128(0x6703);
+    let other_project = ProjectId::from_u128(0x6704);
+    let draft_id = prepare_validation_draft(config.clone(), project, other_project).await;
+    let (expected, receipt) = tokio::task::spawn_blocking(move || {
+        commit_normalized_validation_fixture(&data_root, project, draft_id)
+    })
+    .await
+    .unwrap();
+
+    let mut query: QueryEnvelope = serde_json::from_str(include_str!(
+        "../../../.claude/examples/ipc-get-workflow-validation-query.json"
+    ))
+    .unwrap();
+    query.project_id = Some(project);
+    assert_eq!(
+        query.payload.get("validation_report_id"),
+        Some(&json!(receipt.aggregate_id))
+    );
+    let (daemon, mut client) = start(config.clone()).await;
+    let epoch = client.hello().daemon_epoch;
+    let before = client.query(&query).await;
+    drop(client);
+    daemon
+        .shutdown_graceful("F006 validation restart")
+        .await
+        .unwrap();
+    drop(daemon);
+    let before = before.unwrap();
+    assert_eq!(before.result, expected);
+    let before_cursor = before.watermark.unwrap();
+    assert_eq!(before_cursor.stream_id, receipt.event_cursor.stream_id);
+    assert!(before_cursor.sequence >= receipt.event_cursor.sequence);
+
+    let (daemon, mut client) = start(config).await;
+    let restarted_epoch = client.hello().daemon_epoch;
+    query.request_id = RequestId::from_u128(0x6705);
+    let after = client.query(&query).await;
+    // Le principal de la fixture a accès aux deux projets. Seul le projet de la requête change.
+    query.project_id = Some(other_project);
+    query.request_id = RequestId::from_u128(0x6706);
+    let hidden = client.query(&query).await;
+    drop(client);
+    daemon
+        .shutdown_graceful("F006 validation read")
+        .await
+        .unwrap();
+
+    assert!(restarted_epoch > epoch);
+    let after = after.unwrap();
+    assert_eq!(after.result, expected);
+    let after_cursor = after.watermark.unwrap();
+    assert_eq!(after_cursor.stream_id, before_cursor.stream_id);
+    assert!(after_cursor.sequence >= before_cursor.sequence);
+    assert!(
+        matches!(
+            &hidden,
+            Err(ClientError::Remote(error)) if error.code == ErrorCode::NotFoundOrHidden
+        ),
+        "Le rapport doit rester caché dans le second projet autorisé, reçu {hidden:?}"
+    );
 }
