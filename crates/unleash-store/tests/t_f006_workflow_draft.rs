@@ -944,13 +944,14 @@ fn commit_normalized_report_async(
     mut request: CommitCommandRequest,
     normalized_object: PreparedObjectHandle,
 ) -> CommitOutcome {
-    let CommandMutation::RecordWorkflowValidation {
-        report,
-        catalogue_manifest_jcs,
-    } = request.mutation
-    else {
-        panic!("la fixture doit porter un rapport de validation");
-    };
+    let (report, catalogue_manifest_jcs) = match request.mutation {
+        CommandMutation::RecordWorkflowValidation {
+            report,
+            catalogue_manifest_jcs,
+        } => Some((report, catalogue_manifest_jcs)),
+        _ => None,
+    }
+    .unwrap();
     request.mutation = CommandMutation::RecordWorkflowValidationWithNormalizedObject {
         report,
         catalogue_manifest_jcs,
