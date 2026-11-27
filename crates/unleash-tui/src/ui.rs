@@ -52,7 +52,21 @@ pub fn draw(frame: &mut Frame<'_>, state: &mut TuiState) {
     draw_space_tabs(frame, tabs_area, state);
 
     let compact = area.width < 100 || area.height < 30;
-    if compact {
+    if state.active_space == Space::Workflows && !state.fixture {
+        let block = Block::default()
+            .title(" Workflows ")
+            .borders(Borders::ALL)
+            .border_set(border_set(state.capabilities.ascii_only));
+        let inner = block.inner(body_area);
+        let lines = state.workflows.lines(
+            usize::from(inner.height.saturating_sub(4)),
+            usize::from(inner.width),
+        );
+        frame.render_widget(
+            Paragraph::new(lines).block(block).wrap(Wrap { trim: false }),
+            body_area,
+        );
+    } else if compact {
         draw_compact_body(frame, body_area, state);
     } else {
         draw_standard_body(frame, body_area, state);
@@ -232,6 +246,19 @@ fn draw_compact_body(frame: &mut Frame<'_>, area: Rect, state: &mut TuiState) {
 }
 
 fn draw_linear_accessible(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
+    if state.active_space == Space::Workflows && !state.fixture {
+        let mut lines = vec![
+            Line::from("OVPT Unleash (Mode lecture linéaire)"),
+            Line::from(connection_label(state)),
+            Line::from("Espace : Workflows"),
+        ];
+        lines.extend(state.workflows.lines(
+            usize::from(area.height.saturating_sub(7)),
+            usize::from(area.width),
+        ));
+        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+        return;
+    }
     let agent_line = state.selected_agent().map_or_else(
         || String::from("Aucun agent sélectionné"),
         |a| format!("{} [{} / {}]", a.name, a.logical_state, a.invocation_state),

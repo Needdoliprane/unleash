@@ -10,6 +10,7 @@ use crate::editor::TuiEditor;
 use crate::pty_view::PtyPanel;
 use crate::sanitize::sanitize_single_line;
 use crate::terminal::TerminalCapabilities;
+use crate::workflows::Workflows;
 
 /// Taille maximale d'une page d'événements conservée côté client (`T-F015-015`).
 pub const EVENT_PAGE_LIMIT: usize = 200;
@@ -308,6 +309,7 @@ pub struct TuiState {
     pub should_quit: bool,
     /// Les données et leases simulés sont réservés au banc M0.
     pub(crate) fixture: bool,
+    pub(crate) workflows: Workflows,
 }
 
 impl TuiState {
@@ -336,7 +338,7 @@ impl TuiState {
             diff_window_cache: Vec::new(),
             editor: TuiEditor::new(""),
             pty: PtyPanel::new("", 18, 80),
-            palette_commands: build_palette_commands(),
+            palette_commands: build_palette_commands(false),
             palette_query: String::new(),
             palette_selected: 0,
             notification_queue: VecDeque::with_capacity(64),
@@ -347,6 +349,7 @@ impl TuiState {
             ),
             should_quit: false,
             fixture: false,
+            workflows: Workflows::default(),
         }
     }
 
@@ -356,6 +359,7 @@ impl TuiState {
     pub fn with_m0_fixture(capabilities: TerminalCapabilities) -> Self {
         let mut state = Self::new(capabilities);
         state.fixture = true;
+        state.palette_commands = build_palette_commands(true);
         state.connection = ConnectionBanner::Connected { cursor: None };
         state.agents = build_m0_agents(M0_TOTAL_AGENTS);
         state.total_events = M0_TOTAL_EVENTS;
@@ -604,7 +608,7 @@ fn build_m0_agents(total: usize) -> Vec<AgentEntry> {
     out
 }
 
-fn build_palette_commands() -> Vec<PaletteCommand> {
+fn build_palette_commands(fixture: bool) -> Vec<PaletteCommand> {
     vec![
         PaletteCommand {
             operation: OperationName::GetOverview,
@@ -637,8 +641,16 @@ fn build_palette_commands() -> Vec<PaletteCommand> {
             shortcut: "2",
         },
         PaletteCommand {
-            operation: OperationName::ValidateWorkflowDraft,
-            label: "Valider brouillon workflow/procédure",
+            operation: if fixture {
+                OperationName::ValidateWorkflowDraft
+            } else {
+                OperationName::ListProjects
+            },
+            label: if fixture {
+                "Valider brouillon workflow/procédure"
+            } else {
+                "Lister les runs d'un projet"
+            },
             space: Space::Workflows,
             shortcut: "5",
         },
