@@ -311,6 +311,7 @@ impl UnleashStore {
                     "permis de génération divergent du marqueur durable",
                 ));
             }
+            let clock_reliable = !config.clock_uncertain.load(Ordering::Acquire);
             match (receipt.state, observation.as_ref()) {
                 (ActionState::ObservedSuccess, Some(native)) => {
                     if native.schema_version != 1
@@ -318,8 +319,7 @@ impl UnleashStore {
                         || native.dispatch_id != dispatch
                         || native.request_digest != binding.transport_digest
                         || receipt.output_digest != Some(native.outcome_digest)
-                        || (!config.clock_uncertain.load(Ordering::Acquire)
-                            && native.observed_at_ms.as_i64() < started_at)
+                        || (clock_reliable && native.observed_at_ms.as_i64() < started_at)
                     {
                         return Err(unavailable("fait natif de génération divergent"));
                     }
@@ -345,7 +345,11 @@ impl UnleashStore {
                     native: observation.as_ref(),
                 },
             )?;
-            if !commit.replayed && receipt.state == ActionState::ObservedSuccess {
+            if !commit.replayed && let Some(native) = observation.as_ref() {
+                // Check the new receipt before disposition in the same transaction.
+                if clock_reliable && native.observed_at_ms > receipt.observed_at_ms {
+                    return Err(unavailable("fait natif de génération divergent"));
+                }
                 finish_generation_success(tx, now, &binding, &admission)?;
             }
             Ok(commit)
