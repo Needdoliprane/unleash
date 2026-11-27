@@ -121,8 +121,7 @@ pub(crate) fn start(
     let command = command.clone();
     tokio::spawn(async move {
         let placement_state = Arc::clone(&state);
-        // The native executor and the pre-dispatch disposition are qualified separately.
-        let _ = prepare_and_place(
+        let _ = run_start_job(
             &state,
             &command,
             &caller,
@@ -138,6 +137,24 @@ pub(crate) fn start(
         )
         .await;
     });
+}
+
+async fn run_start_job<T: Send + 'static>(
+    state: &DaemonRuntimeState,
+    command: &CommandEnvelope,
+    caller: &CallerAuthority,
+    activity: &Arc<BrokerActivityGuard>,
+    place: impl FnOnce(
+        &UnleashStore,
+        &CommandEnvelope,
+        &CallerAuthority,
+    ) -> Result<Option<T>, ProviderServiceLaunchError>
+    + Send
+    + 'static,
+) -> Result<(), ProviderServiceLaunchError> {
+    // The native executor and the pre-dispatch disposition are qualified separately.
+    let _ = prepare_and_place(state, command, caller, activity, place).await?;
+    Ok(())
 }
 
 async fn prepare_and_place<T: Send + 'static>(
