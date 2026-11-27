@@ -1319,6 +1319,23 @@ async fn handle_command_frame(
                 return false;
             }
         }
+    } else if cmd.command_type == "CreateWorkflowDraft"
+        && cmd
+            .payload
+            .get("source")
+            .and_then(|source| source.get("kind"))
+            .and_then(Value::as_str)
+            == Some("workflow_version")
+    {
+        match commit_workflow_draft_from_version(Arc::clone(&state.store), session, cmd.clone())
+            .await
+        {
+            Ok(outcome) => (outcome, 0, None, None),
+            Err(ipc) => {
+                let _ = write_json_frame_timeout(stream, &ipc, RESPONSE_WRITE_TIMEOUT).await;
+                return false;
+            }
+        }
     } else if is_provider_profile_command(&cmd) {
         let committed = if cmd.command_type == "SetProviderProfile" {
             crate::provider_profile_service::commit(
@@ -1567,6 +1584,30 @@ async fn commit_workflow_run(
     .map_err(|error| {
         internal_ipc_error(
             &format!("Join error workflow run command: {error}"),
+            Some(id),
+        )
+    })?
+    .map_err(|error| store_error_to_ipc_error(&error, Some(id)))
+}
+
+async fn commit_workflow_draft_from_version(
+    store: Arc<UnleashStore>,
+    session: &AuthenticatedSession,
+    command: CommandEnvelope,
+) -> Result<CommitOutcome, IpcError> {
+    let id = command.command_id;
+    let caller = CallerAuthority {
+        actor_id: session.actor_id.clone(),
+        role: CallerRole::HumanOperator,
+    };
+    let allowed_projects = session.allowed_projects.clone();
+    tokio::task::spawn_blocking(move || {
+        store.create_workflow_draft_from_version(command, caller, allowed_projects.as_ref())
+    })
+    .await
+    .map_err(|error| {
+        internal_ipc_error(
+            &format!("Join error workflow draft command: {error}"),
             Some(id),
         )
     })?
