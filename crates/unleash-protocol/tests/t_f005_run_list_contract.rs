@@ -368,3 +368,54 @@ fn t_f005_001_list_runs_dto_preserves_valid_page_boundaries() {
         assert_eq!(&serde_json::to_value(decoded).unwrap(), expected, "{case}");
     }
 }
+
+#[test]
+fn t_f005_001_list_runs_dto_requires_objects() {
+    let validator = definition_validator("workflow_run_list_response");
+    let fixture: Value = serde_json::from_str(&dossier(RESPONSE_FIXTURE)).unwrap();
+    let page = &fixture["result"];
+    let entry = &page["items"][0];
+    let page_array = json!([
+        page["project_id"],
+        page["items"],
+        page["next_cursor"],
+        page["coverage"],
+    ]);
+    let entry_array = json!([
+        entry["run_id"],
+        entry["mission_id"],
+        entry["workflow_version_id"],
+        entry["state"],
+        entry["revision"],
+        entry["purpose"],
+    ]);
+    let coverage_array = json!([page["coverage"]["status"]]);
+
+    let mut accepted = Vec::new();
+    for (pointer, array, accepted_alone) in [
+        ("/result", page_array, false),
+        (
+            "/result/items/0",
+            entry_array.clone(),
+            serde_json::from_value::<RunListEntry>(entry_array).is_ok(),
+        ),
+        (
+            "/result/coverage",
+            coverage_array.clone(),
+            serde_json::from_value::<RunPageCoverage>(coverage_array).is_ok(),
+        ),
+    ] {
+        let mut response = fixture.clone();
+        replace(&mut response, pointer, array);
+        assert!(!validator.is_valid(&response), "le schéma accepte {pointer}");
+        let result = response.get("result").unwrap().clone();
+        let accepted_in_page = serde_json::from_value::<RunPage>(result).is_ok();
+        if accepted_alone || accepted_in_page {
+            accepted.push(pointer);
+        }
+    }
+    assert!(
+        accepted.is_empty(),
+        "le DTO accepte ces tableaux positionnels {accepted:?}"
+    );
+}
