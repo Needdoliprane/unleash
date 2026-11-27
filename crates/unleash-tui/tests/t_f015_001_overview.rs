@@ -30,7 +30,7 @@ use unleash_protocol::{
 };
 use unleash_tui::{
     BackendCommand, BackendUpdate, CommandOutcome, Space, TerminalCapabilities, TuiState,
-    apply_backend_update, handle_terminal_event, render_once,
+    apply_backend_update, apply_backend_update_with_transport, handle_terminal_event, render_once,
 };
 use uuid::Uuid;
 
@@ -238,7 +238,7 @@ fn t_f015_001_overview_pause_survives_workflows_navigation() {
             operation: OperationName::ListProjects,
         }
     ));
-    apply_backend_update(
+    apply_backend_update_with_transport(
         &mut state,
         BackendUpdate::WorkflowProjects {
             result: Ok((
@@ -246,6 +246,7 @@ fn t_f015_001_overview_pause_survives_workflows_navigation() {
                 Some(cursor),
             )),
         },
+        transport,
     );
     handle_terminal_event(&mut state, key(KeyCode::Enter), transport);
     let command = cmd_rx.try_recv().expect("lecture de la première page");
@@ -259,7 +260,7 @@ fn t_f015_001_overview_pause_survives_workflows_navigation() {
     };
     assert_eq!(project_id, project);
     assert_eq!(page_cursor, None);
-    apply_backend_update(
+    apply_backend_update_with_transport(
         &mut state,
         BackendUpdate::WorkflowPage {
             ticket,
@@ -282,6 +283,7 @@ fn t_f015_001_overview_pause_survives_workflows_navigation() {
                 cursor,
             )),
         },
+        transport,
     );
     handle_terminal_event(&mut state, key(KeyCode::Enter), transport);
     let command = cmd_rx.try_recv().expect("lecture du détail du run");
@@ -295,12 +297,13 @@ fn t_f015_001_overview_pause_survives_workflows_navigation() {
     };
     assert_eq!(project_id, project);
     assert_eq!(opened_run, run_id);
-    apply_backend_update(
+    apply_backend_update_with_transport(
         &mut state,
         BackendUpdate::WorkflowDetail {
             ticket,
             result: Ok((VERSION.to_owned(), cursor)),
         },
+        transport,
     );
     render_once(&mut term, &mut state).expect("rendu du détail du run");
     let screen = buffer_text(&term);
@@ -335,11 +338,12 @@ fn t_f015_001_overview_pause_survives_workflows_navigation() {
         event_cursor: cursor,
         result_ref: None,
     };
-    apply_backend_update(
+    apply_backend_update_with_transport(
         &mut state,
         BackendUpdate::Receipt {
             receipt: receipt.clone(),
         },
+        transport,
     );
     let mut receipted = pending;
     receipted.outcome = CommandOutcome::Receipted(receipt);
