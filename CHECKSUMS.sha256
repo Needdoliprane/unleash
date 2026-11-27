@@ -147,7 +147,7 @@ f20005a2fb4701a41e1b30b8d16e51407856c648cb380cca29ea404daf0dba78  .claude/archit
 e946587cb98515bb8faaab4a2c8eea2267e51ab2d94cb724e5d5da69e40eda57  .claude/architecture/security-boundaries.md
 a061a5e2c342f501f5206af75b6bb370fd1663c89a7ed9b0aa93fb16aa0b8ef7  .claude/architecture/session-model.md
 18d6c5daddbe78f08315034057f439666548b2d480a9192dabed0917f8037d05  .claude/architecture/skills-contract-model.md
-34761653574e5823d0e161aca4797cc2f9b534e5e931c6b5153859b609dfc33b  .claude/architecture/sqlite-design.md
+39bd5bf593c8e58eb9deefbaf69c723b66acd15843badef467ea8799c19cddba  .claude/architecture/sqlite-design.md
 45676028a5669b3021240c649576ecb1d81d7a03196b1ad07389c36faf76d854  .claude/architecture/state-machines.md
 11a2150eb7c0e28e5462bda08022e676480aa8a2c4f0b7f7d1cd5e81eb1abd2e  .claude/architecture/storage-model.md
 86e3b61e1bce0b42ec71dcd2b9b9829bf840e0a90ae37c227dbbab84d50466bf  .claude/architecture/system-overview.md
@@ -205,7 +205,7 @@ b700bc60b7c65658518325623c1a1701dc5293362c2fd46d6cec8c0cbeab47e7  .claude/brief/
 08e0a0152f290d07fa66453243218c404530afc1dcb92e9fc5d8e24aa366b6eb  .claude/catalog/README.md
 2feee915cde59f0bea0ddae629abd71fe6eb71611a15adce1fc1ece2f3696c24  .claude/catalog/design-catalog.json
 bcdc9be2f4559a4d743d08307d710c818606896b4c59f55cb831b01539ddd3d7  .claude/catalog/operations.json
-dd1975d08cecf1f982de37384044edbcf0588f6ed2db7f218ccb162ae66c2268  .claude/catalog/package-manifest.json
+394b36f128610e8cae9f46575ff84db1417be2bd7865881ee09e8128708c21bb  .claude/catalog/package-manifest.json
 dc670318f9a2834c72d589fa921567ab3c2da5a6777d6d348697fd54b643f60b  .claude/design/activity-timeline.md
 7e66e407555c2cd16175e2f26c9515ede0d802d8e2bc53b2675d3883dfbfa2a8  .claude/design/agent-tree-and-status.md
 1558c901b73b4ce6ca5963a1b2a1c06864afc92f61b4f9ed1950ff841669c6ed  .claude/design/cli-tui-design.md
@@ -344,7 +344,7 @@ b85a03aa29a31be6b4b1bd2c71551c6eef762e124533f404db91c2ac698e0b4a  .claude/featur
 b9f21c2478166b16d4bbe1b4822fe5acab37e13eda7fc6964accfaac72d54ce8  .claude/features/F012-model-api-router/README.md
 fcfc4c0f91114326fbf00bee5564afd5f8925851db26b30b1b3b3dd07558766d  .claude/features/F012-model-api-router/acceptance.md
 17eabd25f5c6da4c3ccedde0df06f286383ff140d82bd7f5b8f75b4f5e8582d6  .claude/features/F012-model-api-router/dependencies.md
-ffc36a3cb3789c45ae878e1f06601cf74c9b565c3405ce6dbe4bc0cc7ecfadc4  .claude/features/F012-model-api-router/interfaces.md
+4354c95ce4537cda6ad83cf69fb46921231d9958d732d131ff817d7d668129ef  .claude/features/F012-model-api-router/interfaces.md
 8018d1411c5558cd5d31bef6b3e316fa8b17ff85fe82d0204b6ce2cd56bea4e2  .claude/features/F012-model-api-router/requirements.md
 3c065ff3654d7122e2c5f3a6322459268eccf8a0f2f9b0a2aa681f75a47ba5bb  .claude/features/F012-model-api-router/technical-design.md
 0079b775f4756231faeaea82d1b919b164268fbaa3b623ce61d38ce540f29e9b  .claude/features/F012-model-api-router/tests.md
@@ -428,7 +428,7 @@ e361bd16b0c7ea77bbeefa8f6227b2cb92c7caf40a8af2cceda9f98c438bd295  .claude/schema
 4e9dd328413176a1a8c7ec575e4112a1775e8784f46a54ca7824d4a2a8c6654e  .claude/schemas/design-package-manifest.schema.json
 b96ee02bfb702f1a18cd74f0f1f3e1946eb3b4d8d5b64d5c27d86dcaa5b7363a  .claude/schemas/design-traceability.schema.json
 b5ebfd04e59ce75b7cce2c1bebcb3b8da70a20fb7f1e04e10823b552a891e185  .claude/schemas/discovery-receipt.schema.json
-81400f57f9814d4fbe4ada15787eb4e13b3fd86c3e502f6b82c0db0a057d1a48  .claude/schemas/event.schema.json
+41c4f03b60f6edbcfc1b2116c24091d0ba821e475ed7b128725ada9403472999  .claude/schemas/event.schema.json
 1a99cbe714a0483467439a131498ae30c9c3e4fae7cdcb3806b169cb5c09e1af  .claude/schemas/expected-execution-binding.schema.json
 aa92d205cdecb94568aba7dd81bc8aff146eb7fdcaed9a0c6c7ec8a72269927b  .claude/schemas/expected-test-execution.schema.json
 0917d3e7a88f6b6e6b47df46782306fed09c7dd7f9356d3beec01d88a5498e85  .claude/schemas/ipc-client-upload-segment.schema.json

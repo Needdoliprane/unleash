@@ -260,6 +260,14 @@ Cette preuve locale utilise le JSON canonique et le `payload_hash` de `events`, 
 
 La projection du dernier probe reconnaît ce refus par son événement causal et ses états terminaux. Elle ne cherche pas d’objet natif inexistant, ne rend pas `connected` et ne reprend pas un ancien succès. Un succès de transport reste soumis à son propre fait natif et à la disposition vérifiée après fermeture ; le refus préalable n’autorise aucune réconciliation d’un effet engagé ou inconnu.
 
+### Disposition de génération managée sans dispatch
+
+Le writer exige la capacité opaque émise à l’admission originale du probe et la preuve typée du constructeur interne, obtenue avant l’appel à `ActionBroker::execute_authorized`. Il recoupe la preuve avec le digest de la requête managée retenue à l’admission, l’intention, l’action à sa révision exacte et la décision durable `Authorized` de cette évaluation. Une erreur générique de transport ou une déclaration de l’appelant ne vaut pas preuve d’un échec définitif de construction. [Contrat F012](../features/F012-model-api-router/interfaces.md#providerprobecontext-sans-agent--r6)
+
+Dans la même transaction, le writer vérifie le contexte et le reçu du probe, l’acteur et le principal, l’incarnation, l’admission, le placement retenu, les fences d’action et de ressource, le bail et la réservation détenus et les échéances applicables. L’action doit être dépourvue de marqueur dans `action_dispatches`, `broker_dispatches` et `broker_phase_records` pour les phases de dispatch ou d’observation. La transaction passe l’action à `denied` et le probe à `ended`, libère le bail et la réservation exacts et engage l’événement restreint `ProviderProbeGenerationPreparationRefused` et son outbox. L’état terminal interdit un dispatch ultérieur de la même action. Aucun résultat ou objet d’observation native ne provient de cette disposition.
+
+Le digest de disposition couvre le même contexte authentifié, la capacité originale, la décision durable, la requête admise et la preuve du constructeur. Le rejeu avec cette capacité et la même preuve vérifie la lignée, l’époque, l’en-tête causal et le `payload_hash` canonique avant les contrôles d’état et de TTL devenus faux après cette fin. Il rend le même curseur sans nouvelle libération, y compris après tombstone Q12. La réservation reste détenue si l’identité diverge, si un dispatch existe ou si un effet reste possible.
+
 ## Registres versionnés R7
 
 Skill Registry et Role Registry restent distincts dans le domaine, les commandes, les événements et les écrans ; ils partagent ce stockage versionné adressé par contenu ([ADR-06](adr/ADR-06-skill-role-registry.md)). Une entrée est identifiée par `(entry_kind, scope_kind, scope_owner_key, entry_id)` ; les tables filles la référencent par cette FK composite.
