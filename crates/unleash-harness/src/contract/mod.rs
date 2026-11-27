@@ -9,3 +9,5 @@ pub mod definition;
 pub mod execution;
 pub mod parsers;
 pub mod verdict;
+
+pub use catalog::{SchemaCheck, SchemaRuleError, SchemaVerdict, evaluate_schema_rule};
