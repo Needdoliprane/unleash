@@ -18,7 +18,6 @@ use crate::commands::{
 use crate::objects::{
     PreparedObjectHandle, PublishObjectReferenceRequest, has_owned_preparation_pin,
     object_relative_path, read_object_record_conn, tx_publish_object_reference,
-    verify_object_file_before_publish,
 };
 use crate::{SnapshotProjection, StoreConfig, StoreError, UnleashStore, workflow_draft};
 
@@ -50,11 +49,8 @@ pub(crate) fn validate_identity(req: &CommitCommandRequest) -> Result<bool, Stor
     Ok(true)
 }
 
-/// Vérifie les formes JSON et, si préparés, les octets CAS avant l'écriture.
-pub(crate) fn verify_prepared(
-    store: &UnleashStore,
-    req: &CommitCommandRequest,
-) -> Result<(), StoreError> {
+/// Vérifie les formes JSON et les coordonnées CAS préparées.
+pub(crate) fn verify_prepared(req: &CommitCommandRequest) -> Result<(), StoreError> {
     let (report, catalogue_manifest_jcs, normalized_object) = match &req.mutation {
         CommandMutation::RecordWorkflowValidation {
             report,
@@ -73,11 +69,6 @@ pub(crate) fn verify_prepared(
     validate_manifest_jcs(catalogue_manifest_jcs)?;
     if let Some(object) = normalized_object {
         validate_normalized_object(report, object)?;
-        verify_object_file_before_publish(
-            store.config(),
-            &object.relative_path,
-            object.object_hash,
-        )?;
     }
     Ok(())
 }
