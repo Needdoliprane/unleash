@@ -96,6 +96,30 @@ fn t_f015_005_live_tui_does_not_report_example_state_or_attach_without_a_process
     assert!(!help.contains("a : attacher PTY"));
 }
 
+// T-F005-001 / AC-F005-001 / REQ-WF-001 / PAR-WORKFLOWS-05
+#[test]
+fn t_f005_001_workflows_requests_projects_on_keyboard_entry() {
+    let mut state = TuiState::new(TerminalCapabilities::default());
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("terminal 80x24");
+    let (backend, mut commands) = mpsc::channel(4);
+    apply_backend_update(&mut state, BackendUpdate::Connected { cursor: None });
+
+    handle_terminal_event(&mut state, key(KeyCode::Char('5')), Some(&backend));
+    render_once(&mut terminal, &mut state).expect("rendu de Workflows");
+
+    assert_eq!(state.active_space, Space::Workflows);
+    let command = commands.try_recv();
+    assert!(
+        matches!(
+            &command,
+            Ok(BackendCommand::ExecuteQuery {
+                operation: OperationName::ListProjects,
+            })
+        ),
+        "Workflows doit demander les projets à l’ouverture, reçu {command:?}"
+    );
+}
+
 #[test]
 fn t_f015_006_009_013_keyboard_10_spaces_palette_resize_and_accessible_modes() {
     let mut state = TuiState::with_m0_fixture(TerminalCapabilities::default());
