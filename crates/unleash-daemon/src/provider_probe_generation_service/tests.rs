@@ -6,6 +6,7 @@ use super::{
         GenerationAuthorization, GenerationPreparationError, GenerationTransportHandoff,
         authorize_admitted_generation, continue_staged_generation_with_preparation,
     },
+    prepare_native_generation,
 };
 use crate::auth::{AuthenticatedSession, Capability};
 use crate::broker_activity::BrokerActivity;
@@ -38,6 +39,7 @@ use unleash_model_router::{
     },
     transport::BrokerDispatch,
 };
+use unleash_platform::{BootIdentity, IdentityBackend, OsProcessIdentity, StartIdentity};
 use unleash_protocol::{
     ClientKind, CommandEnvelope, EventCursor, EventEnvelope, ProtocolVersion, ProviderTestLimits,
     ProviderTestPhase, ReceiptState, canonical_sha256, canonicalize_to_vec,
@@ -818,6 +820,60 @@ impl GenerationStartEvents {
 #[test]
 fn t_f012_015_preparation_releases_only_with_definitive_proof() -> TestResult {
     assert_generic_preparation_error_holds_admission()
+}
+
+#[test]
+fn t_f012_015_preparation_requires_the_exact_observed_peer() -> TestResult {
+    let fixture = StagedGenerationFixture::new()?;
+    let listener = &fixture.listener;
+    // The synthetic observation carries the identity from the recorded service launch.
+    let observed = OsProcessIdentity {
+        pid: listener.child.pid,
+        pgid: listener.child.pgid,
+        owner_uid: listener.child.owner_uid,
+        boot_identity: BootIdentity::new(listener.child.boot_identity.as_str())?,
+        start_identity: StartIdentity::new(listener.child.start_identity.as_str())?,
+        backend: IdentityBackend::MacosProcPidinfo,
+    };
+    let different_group = OsProcessIdentity {
+        pgid: observed.pgid + 1,
+        ..observed.clone()
+    };
+    let endpoint = listener.endpoint;
+    let failure = run_failed_generation_preparation(&fixture, move |admission, decision| {
+        let expected = admission
+            .inputs
+            .managed_transport
+            .expect("the fixture must own the managed transport binding");
+        let prepared: Result<FrozenOllamaChatRequest, GenerationPreparationError> =
+            prepare_native_generation(admission, decision, endpoint, observed);
+        let Ok(prepared) = prepared else {
+            panic!("the observed peer must prepare the admitted request");
+        };
+        assert_eq!(prepared.payload_digest(), expected.request_digest);
+
+        let rejected: Result<FrozenOllamaChatRequest, GenerationPreparationError> =
+            prepare_native_generation(admission, decision, endpoint, different_group);
+        let Err(error) = rejected else {
+            panic!("a different process group must refuse preparation");
+        };
+        assert!(matches!(
+            &error,
+            GenerationPreparationError::Indeterminate(OllamaChatError::InvalidRequest)
+        ));
+        error
+    })?;
+    assert_eq!(failure.after.state, ActionState::Authorized);
+    assert_eq!(failure.after.revision, failure.original.revision.next());
+    let probe = ProviderProbeId::from_uuid(fixture.command.aggregate_id);
+    let store = &fixture.store;
+    assert_probe_admission_held(store, probe)?;
+    let snapshot = store.execution_admission_snapshot(store.global_execution_pool_id()?)?;
+    assert_eq!(
+        snapshot.active.first().map(|active| active.reservation_id),
+        Some(failure.admission.reservation_id)
+    );
+    Ok(())
 }
 
 #[test]
@@ -1729,6 +1785,7 @@ struct StagedGenerationFixture {
     command: CommandEnvelope,
     caller: CallerAuthority,
     evidence: Uuid,
+    listener: ManagedProviderListener,
     _directory: tempfile::TempDir,
 }
 
@@ -1750,7 +1807,7 @@ impl StagedGenerationFixture {
             .ok_or("fixture generation intention not committed")?;
         let listener = recorded_service(&store, &caller)?;
         let evidence =
-            store.stage_managed_provider_generation_placement(&command, &caller, listener)?;
+            store.stage_managed_provider_generation_placement(&command, &caller, listener.clone())?;
         Ok(Self {
             runtime,
             store,
@@ -1758,6 +1815,7 @@ impl StagedGenerationFixture {
             command,
             caller,
             evidence,
+            listener,
             _directory: directory,
         })
     }
