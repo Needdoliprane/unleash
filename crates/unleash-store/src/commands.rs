@@ -346,6 +346,8 @@ pub enum CommandMutation {
         /// Octets canoniques RFC 8785 du catalogue choisi par le daemon.
         catalogue_manifest_jcs: Vec<u8>,
     },
+    /// Demande la publication d'une version couverte par le rapport exact de son brouillon.
+    PublishWorkflowVersion,
     /// Fait transiter un `WorkflowRun` (`StartRun`, `PauseRun`, `ResumeRun`, `CancelRun`, etc.).
     TransitionWorkflowRun {
         /// Identifiant du run.
@@ -1044,6 +1046,7 @@ pub(crate) fn tx_commit_command(
     crate::workflow_run_start::validate_identity(req)?;
     crate::workflow_draft::validate_identity(req)?;
     crate::workflow_validation::validate_identity(req)?;
+    crate::workflow_validation::validate_publication_identity(req)?;
     crate::mission_scope::validate_identity(req)?;
     crate::terminal_allocations::validate_command(tx, req)?;
 
@@ -2176,6 +2179,14 @@ fn apply_command_mutation(
             report,
             catalogue_manifest_jcs,
         } => crate::workflow_validation::insert_tx(tx, envelope, report, catalogue_manifest_jcs),
+        CommandMutation::PublishWorkflowVersion => {
+            crate::workflow_validation::verify_publication_report_tx(tx, envelope)?;
+            // V024 retient le digest de compilation. Le rapport doit aussi retenir la référence
+            // aux octets normalisés avant qu'une version puisse être engagée.
+            Err(StoreError::EvidenceUnavailable(
+                "Référence aux octets normalisés absente du rapport de validation".to_owned(),
+            ))
+        }
         CommandMutation::TransitionWorkflowRun {
             run_id,
             target_state,

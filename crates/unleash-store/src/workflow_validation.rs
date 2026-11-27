@@ -6,9 +6,10 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::Value;
 use unleash_domain::{ProjectId, Revision, Sha256Digest};
 use unleash_protocol::{
-    CommandEnvelope, ReasonCode, ReceiptState, ValidateWorkflowDraftPayload,
-    WorkflowValidationProjection, canonicalize_to_vec, parse_json_value_strict,
-    workflow_validation::WorkflowCatalogueSnapshotRef,
+    CommandEnvelope, PublishWorkflowVersionPayload, ReasonCode, ReceiptState,
+    ValidateWorkflowDraftPayload, WorkflowValidationProjection, canonicalize_to_vec,
+    parse_json_value_strict,
+    workflow_validation::{WorkflowCatalogueSnapshotRef, WorkflowValidationStatus},
 };
 use uuid::Uuid;
 
@@ -16,6 +17,18 @@ use crate::commands::{AggregateKind, CommandMutation, CommitCommandRequest, ensu
 use crate::{SnapshotProjection, StoreError, UnleashStore, workflow_draft};
 
 pub(crate) const COMMAND: &str = "ValidateWorkflowDraft";
+const PUBLISH_COMMAND: &str = "PublishWorkflowVersion";
+
+/// Vérifie le type et l'agrégat de la demande de publication sans lire son rapport.
+pub(crate) fn validate_publication_identity(req: &CommitCommandRequest) -> Result<(), StoreError> {
+    let publish_mutation = matches!(req.mutation, CommandMutation::PublishWorkflowVersion);
+    if (req.envelope.command_type == PUBLISH_COMMAND) != publish_mutation
+        || (publish_mutation && req.target_aggregate != AggregateKind::WorkflowDraft)
+    {
+        return Err(invalid("Demande de publication incohérente avec la commande"));
+    }
+    Ok(())
+}
 
 /// Lie les coordonnées du rapport au reçu avant toute recherche de rejeu.
 pub(crate) fn validate_identity(req: &CommitCommandRequest) -> Result<bool, StoreError> {
@@ -208,6 +221,45 @@ fn read_report_conn(
         ));
     }
     Ok(report)
+}
+
+/// Relit les coordonnées et les empreintes du rapport et du brouillon dans le writer.
+pub(crate) fn verify_publication_report_tx(
+    tx: &Transaction<'_>,
+    envelope: &CommandEnvelope,
+) -> Result<(), StoreError> {
+    let project = envelope
+        .project_id
+        .ok_or_else(|| invalid("PublishWorkflowVersion requiert project_id"))?;
+    let payload: PublishWorkflowVersionPayload =
+        serde_json::from_value(Value::Object(envelope.payload.clone()))
+            .map_err(|_| invalid("Payload PublishWorkflowVersion invalide"))?;
+    if payload.draft_id().as_uuid() != envelope.aggregate_id
+        || payload.draft_revision() != envelope.expected_revision
+    {
+        return Err(invalid("Coordonnées du brouillon incohérentes avec la commande"));
+    }
+
+    let report = read_report_conn(tx, payload.validation_report_id(), project)?;
+    if report.status != WorkflowValidationStatus::Valid
+        || report.draft_id != payload.draft_id()
+        || report.draft_revision != payload.draft_revision()
+        || report.normalized_digest != Some(payload.normalized_digest())
+    {
+        return Err(invalid("Rapport de validation incompatible avec la publication"));
+    }
+    let draft = workflow_draft::get_conn(tx, report.draft_id, project, None)?;
+    if draft.revision != report.draft_revision {
+        return Err(StoreError::RevisionConflict {
+            current_revision: draft.revision,
+            expected_revision: report.draft_revision,
+            command_id: Some(envelope.command_id),
+        });
+    }
+    if draft.text_hash != report.draft_digest {
+        return Err(invalid("Empreinte du rapport différente du brouillon"));
+    }
+    Ok(())
 }
 
 impl UnleashStore {

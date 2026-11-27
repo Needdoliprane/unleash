@@ -1722,6 +1722,7 @@ async fn prepare_command_request(
     match cmd.command_type.as_str() {
         "CreateProject" => prepare_create_project(session, cmd),
         "CreateWorkflowDraft" => prepare_create_workflow_draft(session, cmd),
+        "PublishWorkflowVersion" => prepare_publish_workflow_version(session, cmd),
         "ReviseProject" => prepare_revise_project(session, cmd),
         "PurgeHistory" => prepare_purge_history(session, cmd),
         "RequestBackup" => prepare_request_backup(session, cmd),
@@ -2513,6 +2514,47 @@ fn prepare_create_workflow_draft(
                 project_id: project,
                 text_utf8: text.into_bytes(),
             },
+            events: Vec::new(),
+            capacity_reservations: Vec::new(),
+            budget_reservations: Vec::new(),
+        },
+        stop_reason: None,
+        stop_drain_timeout: None,
+    })
+}
+
+/// Prépare la commande. Le writer classe le rejeu avant de relire le rapport.
+fn prepare_publish_workflow_version(
+    session: &AuthenticatedSession,
+    cmd: CommandEnvelope,
+) -> Result<PreparedCommand, IpcError> {
+    let cid = cmd.command_id;
+    let invalid = |message| {
+        IpcError::new(ErrorCode::InvalidArgument, None, message, RetryClass::Never)
+            .with_command_id(cid)
+    };
+    if cmd.project_id.is_none() {
+        return Err(invalid("PublishWorkflowVersion requiert project_id"));
+    }
+    let payload: unleash_protocol::PublishWorkflowVersionPayload =
+        serde_json::from_value(Value::Object(cmd.payload.clone()))
+            .map_err(|_| invalid("Payload PublishWorkflowVersion invalide"))?;
+    if payload.draft_id().as_uuid() != cmd.aggregate_id
+        || payload.draft_revision() != cmd.expected_revision
+    {
+        return Err(invalid("Coordonnées du brouillon incohérentes avec la commande"));
+    }
+    Ok(PreparedCommand {
+        req: CommitCommandRequest {
+            actor_id: session.actor_id.clone(),
+            envelope: cmd,
+            target_aggregate: AggregateKind::WorkflowDraft,
+            operation_id: None,
+            receipt_state: ReceiptState::Accepted,
+            result_ref: None,
+            retention_days_override: None,
+            fence_assertion: None,
+            mutation: CommandMutation::PublishWorkflowVersion,
             events: Vec::new(),
             capacity_reservations: Vec::new(),
             budget_reservations: Vec::new(),
