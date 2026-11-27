@@ -1959,6 +1959,81 @@ async fn queues_the_first_task_from_start_run_and_recovers_its_receipt() {
         .unwrap();
 }
 
+// T-F003-005 — Le reçu IPC déclenche la preuve d'éligibilité pour l'invocation affectée.
+#[tokio::test]
+async fn t_f003_005_assignment_ipc_publishes_eligibility_for_its_queued_invocation() {
+    use std::time::{Duration, Instant};
+    use unleash_store::AdmissionUnit;
+
+    const POLICY: &str = "policy.admission-after-assignment";
+    const OBSERVATION_TIMEOUT: Duration = Duration::from_secs(3);
+    let mut route = route_with_role_policy(Some(POLICY)).await;
+    let preferred = configured_profile_reference(&mut route.client, &route.assign, PROFILE).await;
+    select_assignment_profile(&mut route, 0x5f03_0030, 0, &preferred).await;
+    let limits = json!({
+        "max_llm_calls": 0,
+        "max_output_tokens": 0,
+        "max_cost_microusd": 0,
+        "max_duration_seconds": 60,
+    });
+    let publication = publish_policy_version(
+        &mut route,
+        0x5f03_0031,
+        1,
+        POLICY,
+        &json!([preferred]),
+        &limits,
+    )
+    .await;
+
+    let (invocation, queued) = assigned_invocation(&mut route, 0x5f03_0032).await;
+    assert_eq!(queued["state"], "queued");
+    let id: InvocationId = invocation.parse().unwrap();
+    let bundle_hash = queued["effective_bundle_hash"].as_str().unwrap();
+    let bundle = stored_document(&route.daemon, bundle_hash).await;
+    assert_eq!(bundle["limits"], limits);
+    assert_eq!(
+        bundle["role_model_policy"]["policy_version_ref"],
+        json!(publication.result_ref.as_deref().unwrap())
+    );
+    assert_eq!(
+        bundle["effective_model_policy"]["preferred_profile_ref"],
+        preferred
+    );
+
+    let store = Arc::clone(&route.daemon.test_runtime_state().store);
+    let (candidate, observations) = tokio::task::spawn_blocking(move || {
+        let pool = store.global_execution_pool_id().unwrap();
+        let deadline = Instant::now() + OBSERVATION_TIMEOUT;
+        loop {
+            let snapshot = store.execution_admission_snapshot(pool).unwrap();
+            let candidate = snapshot
+                .queued
+                .into_iter()
+                .find(|entry| entry.unit == AdmissionUnit::Invocation(id));
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if candidate
+                .as_ref()
+                .is_some_and(|entry| entry.eligibility_evidence.is_some())
+                || remaining.is_zero()
+            {
+                break (candidate, snapshot.token.observations);
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(20)));
+        }
+    })
+    .await
+    .unwrap();
+    finish(route).await;
+
+    assert!(
+        candidate
+            .as_ref()
+            .is_some_and(|entry| entry.eligibility_evidence.is_some()),
+        "AssignTask yielded no eligibility evidence for {id} after {OBSERVATION_TIMEOUT:?}. Final scheduler candidate {candidate:?}, observation revision {observations}"
+    );
+}
+
 // T-F003-005 — La politique publiée à zéro appel rend les quotas fournisseur inapplicables.
 #[tokio::test]
 async fn t_f003_005_observes_eligibility_of_the_exact_queued_assignment() {
