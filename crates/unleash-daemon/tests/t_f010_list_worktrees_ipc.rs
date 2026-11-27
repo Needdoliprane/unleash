@@ -67,7 +67,7 @@ async fn attach_repository(client: &mut UnleashClient, project: ProjectId, repo:
     wait_for_project(client, project, Revision::new(1), None).await;
     command.request_id = RequestId::from_u128(0x00f0_1003);
     command.command_id = CommandId::from_u128(0x00f0_1004);
-    command.command_type = "ReviseProject".to_owned();
+    "ReviseProject".clone_into(&mut command.command_type);
     command.expected_revision = receipt.new_revision;
     command.payload = serde_json::from_value(json!({
         "name": "F010 fixture",
