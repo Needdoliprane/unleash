@@ -161,12 +161,24 @@ pub enum RunPurpose {
     Evaluation,
 }
 
+/// A retained run field that cannot appear in a `ListRuns` entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum RunListEntryError {
+    /// The exact workflow version key is empty.
+    #[error("workflow_version_id must not be empty")]
+    EmptyWorkflowVersionId,
+    /// The revision exceeds the exact JSON integer limit.
+    #[error("revision must be at most 2^53 - 1")]
+    RevisionOutOfRange,
+}
+
 /// Durable run summarized in a `ListRuns` page.
 ///
 /// The version is the one engaged by the run: it never follows an alias and does not change
 /// when a later version is published (REQ-WF-001).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(from = "WireObject<RawRunListEntry>")]
+#[serde(try_from = "WireObject<RawRunListEntry>")]
 pub struct RunListEntry {
     /// Run identity.
     pub run_id: RunId,
@@ -182,52 +194,48 @@ pub struct RunListEntry {
     pub purpose: RunPurpose,
 }
 
+impl RunListEntry {
+    /// Checks the wire constraints on a run summary's workflow version key and revision.
+    ///
+    /// # Errors
+    /// Refuses an empty workflow version key or a revision above the exact JSON integer limit.
+    pub fn validate_wire(&self) -> Result<(), RunListEntryError> {
+        if self.workflow_version_id.is_empty() {
+            return Err(RunListEntryError::EmptyWorkflowVersionId);
+        }
+        if self.revision.as_u64() > MAX_WIRE_REVISION {
+            return Err(RunListEntryError::RevisionOutOfRange);
+        }
+        Ok(())
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawRunListEntry {
     run_id: RunId,
     mission_id: MissionId,
-    #[serde(deserialize_with = "deserialize_workflow_version_id")]
     workflow_version_id: String,
     state: RunState,
-    #[serde(deserialize_with = "deserialize_run_revision")]
     revision: Revision,
     purpose: RunPurpose,
 }
 
-impl From<WireObject<RawRunListEntry>> for RunListEntry {
-    fn from(WireObject(entry): WireObject<RawRunListEntry>) -> Self {
-        Self {
+impl TryFrom<WireObject<RawRunListEntry>> for RunListEntry {
+    type Error = RunListEntryError;
+
+    fn try_from(WireObject(entry): WireObject<RawRunListEntry>) -> Result<Self, Self::Error> {
+        let entry = Self {
             run_id: entry.run_id,
             mission_id: entry.mission_id,
             workflow_version_id: entry.workflow_version_id,
             state: entry.state,
             revision: entry.revision,
             purpose: entry.purpose,
-        }
+        };
+        entry.validate_wire()?;
+        Ok(entry)
     }
-}
-
-fn deserialize_workflow_version_id<'de, D>(deserializer: D) -> Result<String, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let version = String::deserialize(deserializer)?;
-    if version.is_empty() {
-        return Err(de::Error::custom("workflow_version_id must not be empty"));
-    }
-    Ok(version)
-}
-
-fn deserialize_run_revision<'de, D>(deserializer: D) -> Result<Revision, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let revision = Revision::deserialize(deserializer)?;
-    if revision.as_u64() > MAX_WIRE_REVISION {
-        return Err(de::Error::custom("revision must be at most 2^53 - 1"));
-    }
-    Ok(revision)
 }
 
 /// Coverage status of a run page.
