@@ -2,10 +2,11 @@
 
 #![expect(clippy::expect_used, reason = "Les entrées du témoin sont des fixtures fixes")]
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use unleash_domain::Sha256Digest;
 use unleash_harness::ast::{NodeKind, decode};
 use unleash_harness::compiler::compile_workflow;
+use unleash_harness::contract::{SchemaCheck, SchemaVerdict, evaluate_schema_rule};
 use unleash_harness::profile::Profile;
 
 const MERGE_ONLY: &[u8] = include_bytes!("../../../.claude/examples/merge-only-workflow.json");
@@ -75,4 +76,84 @@ fn merge_only_normalization_ignores_object_key_order() {
     .expect("la définition conserve la séquence Dev → Merge");
     let step_ids: Vec<_> = steps.map(|step| step.id().as_str()).collect();
     assert_eq!(step_ids, ["develop", "merge"]);
+}
+
+fn numeric_catalogue_entry() -> (Value, Value) {
+    let mut role = catalogue_document(include_bytes!("../../../.claude/examples/role.json"));
+    let mut skill = catalogue_document(include_bytes!("../../../.claude/examples/skill.json"));
+    // La nouvelle forme d'entrée possède ses propres versions de rôle, skill et contrat.
+    for pointer in [
+        "/version",
+        "/skills/0/version",
+        "/entry_skill/version",
+        "/contracts/0/version",
+    ] {
+        *role.pointer_mut(pointer).expect("version épinglée du rôle") = json!(2);
+    }
+    for pointer in ["/version", "/contract/version"] {
+        *skill.pointer_mut(pointer).expect("version épinglée du skill") = json!(2);
+    }
+    let input_schema = skill
+        .get_mut("input_schema")
+        .and_then(Value::as_object_mut)
+        .expect("schéma d'entrée du skill de fixture");
+    let _ = input_schema.insert(
+        "$schema".to_owned(),
+        json!("https://json-schema.org/draft/2020-12/schema"),
+    );
+    let properties = input_schema
+        .get_mut("properties")
+        .and_then(Value::as_object_mut)
+        .expect("propriétés déclarées du skill de fixture");
+    assert!(
+        properties
+            .insert("weight".to_owned(), json!({"type": "number"}))
+            .is_none()
+    );
+    (role, skill)
+}
+
+#[test]
+fn numeric_skill_input_preserves_value_across_json_spellings() {
+    let canonical = concat!(
+        r#"{"bindings":{"worker":{"mode":"fixed","role":{"id":"role.repository.developer","version":2}}},"#,
+        r#""body":{"binding":"worker","id":"prepare","inputs":{"base_snapshot":"fixture-base","change_request":"Préparer","weight":1},"#,
+        r#""kind":"task","max_attempts":1,"scope_key":"implementation","task_type":"execute_skill","timeout_seconds":30},"#,
+        r#""budget":{"max_agent_executions":1,"max_cost_microusd":1,"max_duration_seconds":60,"max_llm_calls":1,"max_output_tokens":1,"max_step_activations":1},"#,
+        r#""completion":{"success_when":{"op":"eq","path":"/results/prepare/status","value":"succeeded"}},"#,
+        r#""description":"Entrée numérique du skill de fixture","name":"Poids numérique","schema_version":"unleash.workflow.v1","version":1,"workflow_id":"workflow.fixture-numeric"}"#,
+    );
+    let decimal_source = canonical.replacen(r#""weight":1"#, r#""weight":1.0"#, 1);
+    assert_ne!(decimal_source.as_bytes(), canonical.as_bytes());
+    let (role, skill) = numeric_catalogue_entry();
+    let schema = skill.get("input_schema").expect("schéma d'entrée du skill");
+    let output = SchemaCheck {
+        schema: skill.get("output_schema").expect("schéma de sortie du skill"),
+        instance: &Value::Null,
+    };
+    for source in [canonical, decimal_source.as_str()] {
+        let draft = catalogue_document(source.as_bytes());
+        let instance = draft.pointer("/body/inputs").expect("entrées de la tâche");
+        assert_eq!(
+            evaluate_schema_rule(
+                "json_schema",
+                &json!({"target": "input"}),
+                SchemaCheck { schema, instance },
+                output,
+            )
+            .expect("contrôle local du schéma d'entrée"),
+            SchemaVerdict::Pass,
+        );
+    }
+    let catalogue = [(role, skill)];
+    let integer_result =
+        compile_workflow(canonical.as_bytes(), &catalogue).expect("compiler le nombre 1");
+    let decimal_result =
+        compile_workflow(decimal_source.as_bytes(), &catalogue).expect("compiler le nombre 1.0");
+    assert_eq!(integer_result.normalized_bytes.as_slice(), canonical.as_bytes());
+    assert_eq!(
+        integer_result.normalized_digest,
+        Sha256Digest::from_bytes(canonical.as_bytes())
+    );
+    assert_eq!(decimal_result, integer_result);
 }
