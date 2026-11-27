@@ -423,6 +423,34 @@ fn rejects_unknown_schema_and_out_of_profile_node() {
 }
 
 #[test]
+fn rejects_object_schema_version() {
+    let mut document = example_document(MERGE_ONLY);
+    document["schema_version"] = json!({"unleash.workflow.v1": null});
+
+    assert_structure_error(&document, "/schema_version", "type ou valeur hors profil");
+}
+
+#[test]
+fn rejects_object_node_kind() {
+    let mut document = example_document(MERGE_ONLY);
+    document["body"]["kind"] = json!({"sequence": null});
+
+    assert_structure_error(&document, "/body/kind", "type ou valeur hors profil");
+}
+
+#[test]
+fn rejects_array_role_reference() {
+    let mut document = example_document(MERGE_ONLY);
+    document["bindings"]["developer"]["role"] = json!(["role.repository.developer", 1]);
+
+    assert_structure_error(
+        &document,
+        "/bindings/developer/role",
+        "type ou valeur hors profil",
+    );
+}
+
+#[test]
 fn rejects_document_above_byte_cap() {
     let mut bytes = MERGE_ONLY.to_vec();
     bytes.resize(MAX_DEFINITION_BYTES, b' ');
