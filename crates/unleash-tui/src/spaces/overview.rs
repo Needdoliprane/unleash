@@ -726,6 +726,16 @@ fn request(state: &mut TuiState, action: MissionAction, transport: Transport<'_>
             String::from("Hors connexion : commande non émise, aucune soumission silencieuse");
         return KeyFlow::Handled;
     }
+    if let Some(followed) = &state.spaces.overview.followed
+        && matches!(followed.outcome, CommandOutcome::AwaitingReceipt)
+    {
+        state.status_line = format!(
+            "{} · mission {}",
+            followed.outcome.label(followed.action),
+            short_id(followed.mission_id.as_uuid())
+        );
+        return KeyFlow::Handled;
+    }
     let target = selected_mission(&state.spaces.overview, state.filter_query.as_str())
         .map(|mission| (mission.mission_id, mission.project_id, mission.revision));
     let Some((mission_id, project_id, revision)) = target else {
