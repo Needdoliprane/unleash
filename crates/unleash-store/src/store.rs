@@ -860,7 +860,7 @@ impl UnleashStore {
         let verified = if draft {
             crate::workflow_draft::derived::verify_published(self, request)
         } else if workflow {
-            crate::workflow_validation::verify_prepared(request)
+            crate::workflow_validation::verify_prepared(self, request)
         } else if assignment {
             crate::task_assignment::verify_published(self, request)
         } else if activation {
