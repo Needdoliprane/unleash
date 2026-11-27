@@ -359,7 +359,11 @@ fn example_document(bytes: &[u8]) -> Value {
 
 fn assert_structure_error(document: &Value, pointer: &str, reason: &str) {
     let bytes = serde_json::to_vec(document).expect("définition JSON en mémoire");
-    let error = decode(&bytes).expect_err("définition refusée");
+    assert_structure_error_bytes(&bytes, pointer, reason);
+}
+
+fn assert_structure_error_bytes(bytes: &[u8], pointer: &str, reason: &str) {
+    let error = decode(bytes).expect_err("définition refusée");
     let DecodeError::InvalidStructure {
         pointer: observed,
         reason: observed_reason,
@@ -517,4 +521,51 @@ fn rejects_excessive_guard_depth() {
 
     let pointer = format!("/completion/success_when{}", "/term".repeat(8));
     assert_structure_error(&document, &pointer, "profondeur de garde excessive");
+}
+
+fn merge_only_replacing(fragment: &str, replacement: &str) -> String {
+    let source = std::str::from_utf8(MERGE_ONLY).expect("exemple UTF-8");
+    assert_eq!(source.matches(fragment).count(), 1);
+    source.replacen(fragment, replacement, 1)
+}
+
+fn merge_only_with_version(lexeme: &str) -> String {
+    merge_only_replacing(
+        "\n  \"version\": 1,",
+        &format!("\n  \"version\": {lexeme},"),
+    )
+}
+
+#[test]
+fn decodes_version_written_as_decimal_integer() {
+    let document = merge_only_with_version("1.0");
+    let definition = decode(document.as_bytes()).expect("version entière écrite 1.0");
+
+    assert_eq!(definition.version().get(), 1);
+}
+
+#[test]
+fn decodes_version_written_as_integer_with_exponent() {
+    let document = merge_only_with_version("1e0");
+    let definition = decode(document.as_bytes()).expect("version entière écrite 1e0");
+
+    assert_eq!(definition.version().get(), 1);
+}
+
+#[test]
+fn rejects_fractional_guard_value_even_when_close_to_integer() {
+    let document = merge_only_replacing(r#""value": true"#, r#""value": 1.00000000000000001"#);
+
+    assert_structure_error_bytes(
+        document.as_bytes(),
+        "/completion/success_when/value",
+        "type ou valeur hors profil",
+    );
+}
+
+#[test]
+fn rejects_version_above_safe_integer_limit() {
+    let document = merge_only_with_version("9007199254740992");
+
+    assert_structure_error_bytes(document.as_bytes(), "/version", "type ou valeur hors profil");
 }
