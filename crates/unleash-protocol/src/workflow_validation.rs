@@ -357,9 +357,13 @@ impl TryFrom<WireObject<RawWorkflowValidationProjection>> for WorkflowValidation
         {
             return Err("v1 workflow reports require nonzero agent and zero action ceilings");
         }
-        if raw.required_capabilities.as_ref().is_some_and(|capabilities| {
-            !unique_strings(capabilities) || !capabilities.iter().all(|id| is_capability_id(id))
-        }) {
+        if raw
+            .required_capabilities
+            .as_ref()
+            .is_some_and(|capabilities| {
+                !unique_strings(capabilities) || !capabilities.iter().all(|id| is_capability_id(id))
+            })
+        {
             return Err("invalid workflow capability identifiers");
         }
         Ok(Self {
@@ -393,7 +397,9 @@ fn version_one<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u8, D::Erro
 fn positive_revision<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Revision, D::Error> {
     let revision = Revision::deserialize(deserializer)?;
     if !(1..=MAX_WIRE_REVISION).contains(&revision.as_u64()) {
-        return Err(de::Error::custom("draft_revision must be from 1 to 2^53 - 1"));
+        return Err(de::Error::custom(
+            "draft_revision must be from 1 to 2^53 - 1",
+        ));
     }
     Ok(revision)
 }

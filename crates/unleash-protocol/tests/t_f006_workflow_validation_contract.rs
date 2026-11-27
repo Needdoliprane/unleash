@@ -30,7 +30,10 @@ fn validation_coordinates_require_a_closed_object_and_an_explicit_catalogue_choi
     assert!(current.catalogue_snapshot_ref.is_none());
     assert_eq!(serde_json::to_value(current).unwrap(), payload);
     let mut missing = payload.clone();
-    missing.as_object_mut().unwrap().remove("catalogue_snapshot_ref");
+    missing
+        .as_object_mut()
+        .unwrap()
+        .remove("catalogue_snapshot_ref");
     let mut zero_revision = payload.clone();
     zero_revision["draft_revision"] = json!(0);
     let mut overflowing_revision = payload.clone();
@@ -57,7 +60,12 @@ fn validation_coordinates_require_a_closed_object_and_an_explicit_catalogue_choi
     bare_digest["digest"] = json!("a".repeat(64));
     let mut extra = reference.clone();
     extra["manifest"] = json!({});
-    for candidate in [version_two, bare_digest, extra, json!([1, reference["digest"]])] {
+    for candidate in [
+        version_two,
+        bare_digest,
+        extra,
+        json!([1, reference["digest"]]),
+    ] {
         payload["catalogue_snapshot_ref"] = candidate;
         assert!(
             serde_json::from_value::<ValidateWorkflowDraftPayload>(payload.clone()).is_err(),
@@ -70,7 +78,10 @@ fn validation_coordinates_require_a_closed_object_and_an_explicit_catalogue_choi
         serde_json::from_value::<GetWorkflowValidationPayload>(query["payload"].clone()).unwrap();
     assert_eq!(serde_json::to_value(get).unwrap(), query["payload"]);
     let id = &query["payload"]["validation_report_id"];
-    for candidate in [json!([id]), json!({"validation_report_id": id, "draft_id": id})] {
+    for candidate in [
+        json!([id]),
+        json!({"validation_report_id": id, "draft_id": id}),
+    ] {
         assert!(serde_json::from_value::<GetWorkflowValidationPayload>(candidate).is_err());
     }
 }
@@ -97,7 +108,10 @@ fn report_projection_rejects_impossible_outcomes_and_open_nested_shapes() {
     let mut invalid_with_digest = invalid.clone();
     invalid_with_digest["normalized_digest"] = invalid["draft_digest"].clone();
     let mut missing_profile = invalid.clone();
-    missing_profile.as_object_mut().unwrap().remove("workflow_profile");
+    missing_profile
+        .as_object_mut()
+        .unwrap()
+        .remove("workflow_profile");
     let mut sequence_diagnostic = invalid.clone();
     sequence_diagnostic["diagnostics"] = json!([["DuplicateKey", "error", "/nom", "duplicate"]]);
     let mut bad_pointer = invalid.clone();
