@@ -172,7 +172,7 @@ struct ActivatedTask {
     definition_hash: String,
     contract: String,
     scope: String,
-    scope_revision: u64,
+    scope_revision: i64,
     trigger: String,
     parent_context: Option<String>,
 }
@@ -357,6 +357,11 @@ pub(crate) fn resolve_bundle_material(
         }
     }
     let (context_plan, context) = task.context(daemon, slot)?;
+    let scope_revision = u64::try_from(task.scope_revision)
+        .map(Revision::new)
+        .map_err(|_| {
+            StoreError::InvariantViolation("invalid task or assignment revision".to_owned())
+        })?;
     let effective_policy = json!({
         "preferred_profile_ref": PreferredProfileRef::from_configured(&profile),
         "required_capabilities": policy.rule.required_capabilities,
@@ -376,7 +381,7 @@ pub(crate) fn resolve_bundle_material(
         "workflow_version_id": task.workflow_version,
         "contract_version_ids": [task.contract],
         "scope_id": task.scope,
-        "scope_revision": task.scope_revision,
+        "scope_revision": scope_revision,
         "trigger_event_id": task.trigger,
         "requested_model_profile_version_id": profile.profile_version_ref,
         "requested_model_profile_digest": profile.configuration_digest,
