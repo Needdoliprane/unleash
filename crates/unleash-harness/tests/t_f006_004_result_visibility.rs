@@ -303,7 +303,10 @@ fn v1_2_for_each_body_reads_the_whole_item_object() {
         }),
     );
     let diagnostics = validate_result_visibility(&definition(&document));
-    assert!(diagnostics.is_empty(), "lecture de la ligne entière : {diagnostics:?}");
+    assert!(
+        diagnostics.is_empty(),
+        "lecture de la ligne entière : {diagnostics:?}"
+    );
 
     document["body"]["after_batch"]["inputs"]["batch"]["path"] = json!("/items/rows");
     assert_eq!(
