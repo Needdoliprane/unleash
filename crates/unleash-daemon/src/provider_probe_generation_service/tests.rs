@@ -320,11 +320,18 @@ fn recorded_service(
             confinement_digest: context.plan.confinement_digest,
         },
     )?;
+    let boot_identity = store.read_snapshot(|conn, _| {
+        Ok(
+            conn.query_row("SELECT boot_identity FROM daemon_state", [], |row| {
+                row.get(0)
+            })?,
+        )
+    })?;
     let host = ProviderServiceProcessIdentity {
         pid: 10,
         pgid: 10,
         owner_uid: store.config().owner_uid,
-        boot_identity: store.config().boot_identity.clone(),
+        boot_identity,
         start_identity: "fixture-host".into(),
     };
     let child = ProviderServiceProcessIdentity {
