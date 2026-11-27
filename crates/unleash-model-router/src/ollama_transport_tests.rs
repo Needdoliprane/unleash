@@ -176,6 +176,20 @@ async fn serve(
     Ok(request)
 }
 
+/// Répond à une requête de probe, puis vérifie la fin du flux client.
+async fn serve_once(mut stream: DuplexStream, reply: &[u8]) -> io::Result<Vec<u8>> {
+    let request = read_request(&mut stream).await?;
+    stream.write_all(reply).await?;
+    stream.shutdown().await?;
+    let mut extra = [0];
+    let trailing = tokio::time::timeout(GUARD, stream.read(&mut extra)).await??;
+    assert_eq!(
+        trailing, 0,
+        "only one request may cross the managed channel"
+    );
+    Ok(request)
+}
+
 struct Observed {
     adopted: bool,
     observations: Mutex<Vec<(OllamaChatObservation, serde_json::Value)>>,
@@ -337,21 +351,9 @@ async fn t_f012_015_managed_probe_transfers_the_admitted_body_once() -> TestResu
         clock: harness.clock.clone(),
         secrets: &harness.secrets,
     };
-    let (client, mut server) = tokio::io::duplex(1 << 20);
+    let (client, server) = tokio::io::duplex(1 << 20);
     let response = format!("{PROGRESS}{END}");
     let reply = ok(&response);
-    let server = async move {
-        let request = read_request(&mut server).await?;
-        server.write_all(&reply).await?;
-        server.shutdown().await?;
-        let mut extra = [0];
-        let trailing = tokio::time::timeout(GUARD, server.read(&mut extra)).await??;
-        assert_eq!(
-            trailing, 0,
-            "only one request may cross the managed channel"
-        );
-        Ok::<_, io::Error>(request)
-    };
     let observed = Observed::new(true);
     let channel = Box::pin(async move { Ok(client) });
     let timer = Arc::new(ManualClockTimer::new(harness.clock.as_ref().clone()));
@@ -373,7 +375,7 @@ async fn t_f012_015_managed_probe_transfers_the_admitted_body_once() -> TestResu
             channel,
             timer,
         ),
-        server,
+        serve_once(server, &reply),
     );
     assert!(
         execution.is_ok(),
