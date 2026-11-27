@@ -93,6 +93,7 @@ fn ok(body: &str) -> Vec<u8> {
 }
 
 /// Fraîcheur publiée par le writer pour un placement géré.
+#[derive(Clone, Copy)]
 struct Freshness(u64);
 
 fn admitted_request(
@@ -310,8 +311,12 @@ async fn t_f012_015_managed_probe_transfers_the_admitted_body_once() -> TestResu
         start_identity: StartIdentity::new("fixture-start")?,
         backend: IdentityBackend::LinuxProcfs,
     };
-    let (request, body) =
-        admitted_request(process, harness.clock.now_ms(), Freshness(CONNECT_MS), LIMITS)?;
+    let (request, body) = admitted_request(
+        process,
+        harness.clock.now_ms(),
+        Freshness(CONNECT_MS),
+        LIMITS,
+    )?;
     let body_digest = Sha256Digest::from_bytes(&body);
     let transport_digest = request.payload_digest();
     assert_ne!(body_digest, transport_digest);
@@ -341,7 +346,10 @@ async fn t_f012_015_managed_probe_transfers_the_admitted_body_once() -> TestResu
         server.shutdown().await?;
         let mut extra = [0];
         let trailing = tokio::time::timeout(GUARD, server.read(&mut extra)).await??;
-        assert_eq!(trailing, 0, "only one request may cross the managed channel");
+        assert_eq!(
+            trailing, 0,
+            "only one request may cross the managed channel"
+        );
         Ok::<_, io::Error>(request)
     };
     let observed = Observed::new(true);
@@ -383,7 +391,10 @@ async fn t_f012_015_managed_probe_transfers_the_admitted_body_once() -> TestResu
         .split_once("\r\n\r\n")
         .ok_or("HTTP request body missing")?;
     assert_eq!(wire_body.as_bytes(), body.as_slice());
-    let facts = observed.observations.lock().map_err(|_| "observation lock")?;
+    let facts = observed
+        .observations
+        .lock()
+        .map_err(|_| "observation lock")?;
     let [(native, _)] = facts.as_slice() else {
         return Err("expected one adopted native observation".into());
     };
