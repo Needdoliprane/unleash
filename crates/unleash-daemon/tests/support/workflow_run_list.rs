@@ -14,8 +14,8 @@ use unleash_domain::{
 use unleash_gui::{GuiAppState, GuiQueryInput};
 use unleash_platform::effective_uid;
 use unleash_protocol::{
-    ClientKind, ErrorCode, EventCursor, OperationName, ReceiptState, RunCoverageStatus, RunListEntry,
-    RunPage, RunPurpose, canonicalize_to_vec,
+    ClientKind, ErrorCode, EventCursor, OperationName, ReceiptState, RunCoverageStatus,
+    RunListEntry, RunPage, RunPurpose, canonicalize_to_vec,
 };
 use unleash_store::{
     PrepareObjectRequest, PublishObjectReferenceRequest, StoreConfig, UnleashStore,
@@ -322,7 +322,10 @@ async fn read_pinned_run_from_tui(
     let worker = tokio::spawn(run_backend_io_worker(Some(config), command_rx, update_tx));
 
     let update = next_tui_update(&mut updates, "Hello").await;
-    assert!(matches!(update, BackendUpdate::Connected { .. }), "{update:?}");
+    assert!(
+        matches!(update, BackendUpdate::Connected { .. }),
+        "{update:?}"
+    );
     apply_backend_update(&mut state, update);
     handle_terminal_event(&mut state, key(KeyCode::Char('5')), Some(&commands));
 
