@@ -303,7 +303,7 @@ async fn next_tui_update(updates: &mut mpsc::Receiver<BackendUpdate>, read: &str
     match tokio::time::timeout(CLIENT_READ_TIMEOUT, updates.recv()).await {
         Ok(Some(update)) => update,
         Ok(None) => panic!("TUI worker closed while awaiting {read}"),
-        Err(_) => panic!("TUI worker timed out while awaiting {read}"),
+        Err(error) => panic!("TUI worker timed out while awaiting {read}: {error}"),
     }
 }
 
