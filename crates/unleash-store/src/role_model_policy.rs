@@ -752,22 +752,14 @@ mod tests {
             ),
             ("fallback", bundle(ceiling, &["text"], &other_fallback)),
         ];
-        let accepted: Vec<_> = invalid
-            .into_iter()
-            .filter_map(|(field, document)| {
-                match policy.verify_bundle(&profile, &document, &constraints) {
-                    Ok(()) => Some(field),
-                    Err(StoreError::ContractViolation {
-                        reason: Some(ReasonCode::ModelConfigurationConflict),
-                        ..
-                    }) => None,
-                    Err(error) => panic!("unexpected refusal for {field}: {error}"),
-                }
-            })
-            .collect();
-        assert!(
-            accepted.is_empty(),
-            "invalid bundle fields accepted: {accepted:?}"
-        );
+        for (field, document) in invalid {
+            match policy.verify_bundle(&profile, &document, &constraints) {
+                Err(StoreError::ContractViolation {
+                    reason: Some(ReasonCode::ModelConfigurationConflict),
+                    ..
+                }) => {}
+                other => panic!("expected a model configuration conflict for {field}: {other:?}"),
+            }
+        }
     }
 }
