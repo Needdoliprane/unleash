@@ -421,10 +421,6 @@ fn commit_normalized_validation_fixture(
 }
 
 #[tokio::test]
-#[expect(
-    clippy::unwrap_used,
-    reason = "Le témoin exige deux lectures IPC réussies du rapport retenu"
-)]
 async fn t_f006_007_reads_retained_normalized_report_after_restart() {
     let rendezvous = local_test_dir("f006-validation-read-rdv").unwrap();
     tokio::fs::set_permissions(rendezvous.path(), std::fs::Permissions::from_mode(0o700))
