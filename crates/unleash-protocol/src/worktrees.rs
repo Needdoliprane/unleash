@@ -91,11 +91,22 @@ pub struct ListWorktreesPayload {
     /// Identifiant du dépôt parmi ceux rattachés au projet.
     pub repo_id: String,
     /// Taille de page demandée, de 1 à 100 ; absente pour la valeur par défaut.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_page_size"
+    )]
     pub page_size: Option<u16>,
     /// Curseur opaque de la collecte lue ; absent ou `null` ouvre la lecture.
     #[serde(default)]
     pub opaque_cursor: Option<String>,
+}
+
+fn deserialize_present_page_size<'de, D>(deserializer: D) -> Result<Option<u16>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    u16::deserialize(deserializer).map(Some)
 }
 
 impl ListWorktreesPayload {
@@ -517,7 +528,7 @@ mod tests {
     use super::*;
 
     const PROJECT: u128 = 0x0000_0000_0000_0010;
-    const HEAD: &str = "2222222222222222222222222222222222222222";
+    const HEAD: &str = "a222222222222222222222222222222222222222";
 
     fn digest() -> Sha256Digest {
         Sha256Digest::parse_hex(&"1".repeat(64)).unwrap()
@@ -661,7 +672,7 @@ mod tests {
             with("r", None, Some(too_long.as_str())).validate(),
             Err(WorktreeQueryError::MalformedCursor)
         );
-        let longest = "Az_09-".repeat(85);
+        let longest = "Az_09-".repeat(86);
         let longest = longest.get(..512).unwrap();
         with("r", Some(100), Some(longest)).validate().unwrap();
         with("r", Some(1), None).validate().unwrap();

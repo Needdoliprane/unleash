@@ -507,7 +507,7 @@ where
         }
         let data = buffer.split_at(read).0;
         let room = cap.saturating_sub(kept.len());
-        kept.extend_from_slice(data.get(..room).unwrap_or(&[]));
+        kept.extend_from_slice(data.split_at(room.min(data.len())).0);
         complete &= data.len() <= room;
     }
 }
