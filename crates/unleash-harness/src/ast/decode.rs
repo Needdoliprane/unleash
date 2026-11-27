@@ -8,7 +8,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 
 use crate::profile::{MAX_GUARD_DEPTH, MAX_GUARD_TERMS, MAX_NODE_DEPTH, MAX_NODES, Profile};
-use crate::values::{Counter, Identifier, ProjectionPath, Root, Scalar};
+use crate::values::{Counter, Identifier, ProjectionPath, Root, Scalar, VersionRef};
 
 use super::{
     ActionInput, ActionNode, Binding, Budget, ChoiceCase, ChoiceNode, DecodeError, Definition,
@@ -27,9 +27,9 @@ use super::{
 /// une borne dépassée ou une structure étrangère au profil annoncé.
 pub fn decode(bytes: &[u8]) -> Result<Definition, DecodeError> {
     let mut fields = Fields::new(json::read(bytes)?, String::new())?;
-    let profile: Profile = fields.field("schema_version")?;
+    let profile: Profile = fields.tag("schema_version")?;
     let model_policy = if profile.supports_actions() {
-        Some(fields.field("model_policy")?)
+        Some(fields.tag("model_policy")?)
     } else {
         None
     };
@@ -69,9 +69,9 @@ fn decode_bindings(
             let slot = Identifier::try_from(name)
                 .map_err(|_| invalid(location.clone(), "identifiant de slot invalide"))?;
             let mut binding = Fields::new(value, location)?;
-            let value = match binding.field("mode")? {
+            let value = match binding.tag("mode")? {
                 BindingMode::Fixed => Binding::Fixed {
-                    role: binding.field("role")?,
+                    role: binding.reference("role")?,
                 },
                 BindingMode::Late => decode_late_binding(&mut binding)?,
             };
@@ -87,9 +87,9 @@ fn decode_late_binding(fields: &mut Fields) -> Result<Binding, DecodeError> {
         return Err(fields.error_at("capability_ceiling", "capacité déclarée plusieurs fois"));
     }
     Ok(Binding::Late {
-        level: fields.field("level")?,
+        level: fields.tag("level")?,
         capability_ceiling,
-        contract_profile: fields.field("contract_profile")?,
+        contract_profile: fields.reference("contract_profile")?,
     })
 }
 
@@ -152,7 +152,7 @@ impl Decoder {
         self.nodes += 1;
         let mut fields = Fields::new(value, pointer)?;
         let id = fields.field("id")?;
-        let kind = match fields.field("kind")? {
+        let kind = match fields.tag("kind")? {
             NodeKindName::Task if self.model_policy == Some(ModelPolicy::Forbidden) => {
                 return Err(
                     fields.error_at("kind", "nœud task interdit sous model_policy=forbidden")
@@ -211,7 +211,7 @@ impl Decoder {
     }
 
     fn parallel(&mut self, fields: &mut Fields, depth: usize) -> Result<ParallelNode, DecodeError> {
-        let join = fields.field("join")?;
+        let join = fields.tag("join")?;
         let required_successes: Option<Counter<1, 50>> = if join == Join::Quorum {
             Some(fields.field("required_successes")?)
         } else {
@@ -262,18 +262,18 @@ impl Decoder {
             })
             .collect::<Result<BTreeMap<_, _>, DecodeError>>()?;
         Ok(ActionNode {
-            operation: fields.field("operation")?,
-            contract_profile: fields.field("contract_profile")?,
+            operation: fields.reference("operation")?,
+            contract_profile: fields.reference("contract_profile")?,
             scope_key: fields.field("scope_key")?,
             inputs,
             timeout_seconds: fields.field("timeout_seconds")?,
             max_attempts: fields.field("max_attempts")?,
-            retry_policy: fields.field("retry_policy")?,
+            retry_policy: fields.tag("retry_policy")?,
         })
     }
 
     fn action_input(&self, mut fields: Fields) -> Result<ActionInput, DecodeError> {
-        let input = match fields.field("source")? {
+        let input = match fields.tag("source")? {
             InputSource::Literal => ActionInput::Literal(fields.take("value")?),
             InputSource::Path => ActionInput::Path {
                 path: self.projection_path(&mut fields)?,
@@ -285,7 +285,7 @@ impl Decoder {
 
     fn for_each(&mut self, fields: &mut Fields, depth: usize) -> Result<ForEachNode, DecodeError> {
         let mut items = fields.object("items")?;
-        if items.field::<InputSource>("source")? != InputSource::Path {
+        if items.tag::<InputSource>("source")? != InputSource::Path {
             return Err(items.error_at("source", "source path requise pour for_each"));
         }
         let items_path = self.projection_path(&mut items)?;
@@ -328,7 +328,7 @@ impl Decoder {
             return Err(invalid(pointer, "profondeur de garde excessive"));
         }
         let mut fields = Fields::new(value, pointer)?;
-        let op = fields.field("op")?;
+        let op = fields.tag("op")?;
         let guard = match op {
             GuardOp::Eq => Guard::Eq {
                 path: self.projection_path(&mut fields)?,
@@ -397,7 +397,7 @@ fn decode_task(fields: &mut Fields) -> Result<TaskNode, DecodeError> {
     let (inputs, _) = fields.object("inputs")?.bounded_entries(0, 128)?;
     Ok(TaskNode {
         binding: fields.field("binding")?,
-        task_type: fields.field("task_type")?,
+        task_type: fields.tag("task_type")?,
         scope_key: fields.field("scope_key")?,
         inputs: inputs.into_iter().collect(),
         timeout_seconds: fields.field("timeout_seconds")?,
@@ -462,6 +462,29 @@ impl Fields {
     fn field<T: DeserializeOwned>(&mut self, name: &str) -> Result<T, DecodeError> {
         serde_json::from_value(self.take(name)?)
             .map_err(|_| self.error_at(name, "type ou valeur hors profil"))
+    }
+
+    fn tag<T: DeserializeOwned>(&mut self, name: &str) -> Result<T, DecodeError> {
+        let value = self.take(name)?;
+        if !value.is_string() {
+            return Err(self.error_at(name, "type ou valeur hors profil"));
+        }
+        serde_json::from_value(value)
+            .map_err(|_| self.error_at(name, "type ou valeur hors profil"))
+    }
+
+    fn reference(&mut self, name: &str) -> Result<VersionRef, DecodeError> {
+        let Value::Object(entries) = self.take(name)? else {
+            return Err(self.error_at(name, "type ou valeur hors profil"));
+        };
+        let mut reference = Self {
+            entries,
+            pointer: self.at(name),
+        };
+        let id = reference.field("id")?;
+        let version = reference.field("version")?;
+        reference.finish()?;
+        Ok(VersionRef::new(id, version))
     }
 
     fn object(&mut self, name: &str) -> Result<Self, DecodeError> {

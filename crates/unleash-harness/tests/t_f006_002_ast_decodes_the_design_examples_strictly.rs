@@ -22,7 +22,7 @@ use unleash_harness::ast::{
     NodeKind, NodeKindName, RetryPolicy, SequenceNode, TaskType, decode,
 };
 use unleash_harness::profile::{MAX_DEFINITION_BYTES, MAX_JSON_DEPTH, Profile};
-use unleash_harness::values::{Identifier, Level, Root, Scalar, Version, VersionRef};
+use unleash_harness::values::{Counter, Identifier, Level, Root, Scalar, Version, VersionRef};
 
 const FEATURE: &[u8] = include_bytes!("../../../.claude/examples/feature-workflow.json");
 const MERGE_ONLY: &[u8] = include_bytes!("../../../.claude/examples/merge-only-workflow.json");
@@ -289,9 +289,7 @@ fn decodes_supervised_workflow_on_profile_v1_1() {
     let budget = definition.budget();
     assert_eq!(budget.max_llm_calls().get(), 1);
     assert_eq!(
-        budget
-            .max_concurrent_action_executions()
-            .map(|value| value.get()),
+        budget.max_concurrent_action_executions().map(Counter::get),
         Some(1)
     );
 }
@@ -321,9 +319,7 @@ fn decodes_reconciliation_workflow_on_profile_v1_1() {
     assert_eq!(budget.max_cost_microusd().get(), 0);
     assert_eq!(budget.max_agent_executions().get(), 0);
     assert_eq!(
-        budget
-            .max_concurrent_action_executions()
-            .map(|value| value.get()),
+        budget.max_concurrent_action_executions().map(Counter::get),
         Some(1)
     );
 }
