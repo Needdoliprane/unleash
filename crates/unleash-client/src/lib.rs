@@ -24,6 +24,7 @@ pub mod correlation;
 pub mod diagnostic;
 pub mod errors;
 pub mod events;
+mod runs;
 pub mod transport;
 pub mod upload;
 
@@ -32,5 +33,7 @@ pub use correlation::{CommandCorrelationQueue, CorrelatedCommand, CorrelationSta
 pub use diagnostic::DiagnosticClient;
 pub use errors::ClientError;
 pub use events::{EventFollowerConfig, EventStreamReader, EventSyncUpdate, EventSynchronizer};
+pub use runs::{RunDetail, RunPageRequest};
 pub use transport::{ClientConfig, IpcConnection};
+pub use unleash_protocol::{GetRunPayload, RunCoverageStatus, RunPage, RunPurpose};
 pub use upload::{UploadSummary, build_upload_segments};
