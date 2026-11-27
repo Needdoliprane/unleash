@@ -1,4 +1,4 @@
-//! Journal the admitted probe's decision, dispatch and native observation.
+//! Admit a staged probe and journal its decision, dispatch and native observation.
 
 use std::{
     collections::BTreeSet,
@@ -18,19 +18,26 @@ use unleash_action_broker::{
     AuthorizationOutcome, BoxFuture, BrokerConfig, BrokerJournalEntry, BrokerJournalError,
     BrokerJournalPort, EffectiveAuthority, EffectsClass, GuardMode, HostIsolationProbe,
     InitialEffectivePolicy, IsolationMode, LocalAuthorityFallbackPolicy, NONE_ACCEPTED_PROFILE_ID,
-    NormalizedResourceRef, ScopeKind, StrictNoneAcceptedObligationChecker, SystemClockAndTimer,
-    compute_effective_authority,
+    NormalizedResourceRef, PlatformKeyringSecretStore, ScopeKind, StrictNoneAcceptedObligationChecker,
+    SystemClockAndTimer, compute_effective_authority,
 };
-use unleash_domain::{ActionId, ClockPort, DispatchId, Revision, Sha256Digest};
-use unleash_model_router::ollama::OllamaOutcome;
-use unleash_model_router::ollama_transport::{
-    OllamaChatError, OllamaChatObservation, OllamaChatObservationPort,
+use unleash_domain::{
+    ActionId, AuthorizationEvaluationId, ClockPort, DispatchId, LineageFence, Revision, Sha256Digest,
 };
+use unleash_model_router::{
+    ollama::OllamaOutcome,
+    ollama_transport::{
+        OllamaChatError, OllamaChatExecution, OllamaChatObservation, OllamaChatObservationPort,
+    },
+    transport::BrokerDispatch,
+};
+use unleash_protocol::CommandEnvelope;
 use unleash_store::{
-    BrokerPhase, BrokerPhaseRequest, GuardPolicyMode, GuardTransport, ManagedGenerationAdmission,
-    ManagedGenerationAuthorizing, ManagedGenerationDispatchPermit, ManagedGenerationObservation,
-    PROVIDER_PROBE_VERB, PolicyIsolationMode, StoreError, UnleashStore,
+    BrokerPhase, BrokerPhaseRequest, CallerAuthority, GuardPolicyMode, GuardTransport,
+    ManagedGenerationAdmission, ManagedGenerationAuthorizing, ManagedGenerationDispatchPermit,
+    ManagedGenerationObservation, PROVIDER_PROBE_VERB, PolicyIsolationMode, StoreError, UnleashStore,
 };
+use uuid::Uuid;
 
 #[derive(Debug, thiserror::Error)]
 pub(super) enum GenerationDecisionError {
@@ -40,6 +47,13 @@ pub(super) enum GenerationDecisionError {
     Broker(#[from] ActionBrokerError),
     #[error(transparent)]
     Task(#[from] tokio::task::JoinError),
+    #[error("generation action {action_id} awaits approval (evaluation {evaluation_id})")]
+    ApprovalRequired {
+        action_id: ActionId,
+        evaluation_id: AuthorizationEvaluationId,
+    },
+    #[error(transparent)]
+    Transport(#[from] OllamaChatError),
 }
 
 pub(super) struct GenerationAuthorization {
@@ -47,6 +61,73 @@ pub(super) struct GenerationAuthorization {
     pub(super) authority: EffectiveAuthority,
     pub(super) outcome: AuthorizationOutcome,
     pub(super) transport: Arc<GenerationTransportHandoff>,
+}
+
+/// Continue an exact staged placement with the transport for the admitted probe.
+///
+/// An unchanged admission leaves the proof staged. The transport receives the authorized
+/// broker binding once and must commit dispatch through that broker before the exchange.
+///
+/// # Errors
+/// Distinguishes a pending human approval from scheduler, broker and transport errors.
+///
+/// # Cancellation safety
+/// An admission committed before cancellation keeps its reservation for recovery.
+pub(super) async fn continue_staged_generation(
+    store: &Arc<UnleashStore>,
+    command: &CommandEnvelope,
+    caller: &CallerAuthority,
+    evidence: Uuid,
+    execute: impl for<'a> FnOnce(
+        &'a ManagedGenerationAdmission,
+        BrokerDispatch<'a>,
+        Arc<GenerationTransportHandoff>,
+    ) -> BoxFuture<'a, Result<OllamaChatExecution, OllamaChatError>>
+    + Send,
+) -> Result<Option<OllamaChatExecution>, GenerationDecisionError> {
+    let writer = Arc::clone(store);
+    let command = command.clone();
+    let caller = caller.clone();
+    let (admission, _) = tokio::task::spawn_blocking(move || {
+        crate::execution_scheduler::schedule_managed_generation(&writer, &command, &caller, evidence)
+    })
+    .await??;
+    let Some(admission) = admission else {
+        return Ok(None);
+    };
+    let admission = Arc::new(admission);
+    let GenerationAuthorization {
+        broker,
+        authority,
+        outcome,
+        transport,
+    } = authorize_admitted_generation(store, &admission).await?;
+    let decision = match outcome {
+        AuthorizationOutcome::Authorized(decision) => decision,
+        AuthorizationOutcome::ApprovalRequired {
+            action_id,
+            evaluation_id,
+            ..
+        } => {
+            return Err(GenerationDecisionError::ApprovalRequired {
+                action_id,
+                evaluation_id,
+            });
+        }
+    };
+    let secrets = PlatformKeyringSecretStore::new(Arc::new(
+        unleash_platform::UnavailableOsKeyring::new("Secrets interdits pour la génération managée"),
+    ));
+    let dispatch = BrokerDispatch {
+        broker: &broker,
+        action: decision.action_id,
+        decision: &decision.decision_ref,
+        fence: transport.fence,
+        authority: &authority,
+        clock: Arc::clone(&transport.clock),
+        secrets: &secrets,
+    };
+    Ok(Some(execute(&admission, dispatch, transport).await?))
 }
 
 pub(super) async fn authorize_admitted_generation(
@@ -66,6 +147,7 @@ pub(super) async fn authorize_admitted_generation(
     let authority = effective_authority(&original, &intent, policy.isolation_mode)?;
     let evaluation = original.evaluation();
     let transport = Arc::new(GenerationTransportHandoff {
+        fence: intent.lineage_fence,
         clock: Arc::clone(&store.config().clock),
         clock_uncertain: Arc::clone(&store.config().clock_uncertain),
         continuation: Mutex::new(GenerationContinuation::default()),
@@ -210,6 +292,7 @@ enum GenerationDispatch {
 }
 
 pub(super) struct GenerationTransportHandoff {
+    fence: LineageFence,
     clock: Arc<dyn ClockPort>,
     clock_uncertain: Arc<AtomicBool>,
     continuation: Mutex<GenerationContinuation>,

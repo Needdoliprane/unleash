@@ -15,6 +15,9 @@ use unleash_store::{
     UnleashStore,
 };
 
+#[cfg(test)]
+use decision::continue_staged_generation;
+
 fn unavailable() -> StoreError {
     StoreError::EvidenceUnavailable("intention native de génération indisponible".into())
 }
@@ -157,7 +160,7 @@ pub(crate) fn start(
     });
 }
 
-// Exercise the decision independently until the normal continuation can also dispatch or dispose.
+// Qualify the continuation in the fixture while the remaining dispositions are being wired.
 #[cfg(test)]
 mod decision;
 #[cfg(test)]
