@@ -47,8 +47,8 @@ pub const OLLAMA_CHAT_VERB: &str = "model.ollama.chat";
 pub struct OllamaChatLimits {
     /// Maximum time to establish the verified channel, in milliseconds.
     pub connect_ms: u64,
-    /// Maximum generation time from the request write, in milliseconds. This
-    /// deadline is distinct from the connection deadline (REQ-MODEL-016).
+    /// Maximum generation time in milliseconds, starting when the verified
+    /// channel is ready (REQ-MODEL-016).
     pub total_ms: u64,
     /// Maximum generated tokens.
     pub output_tokens: u64,
@@ -230,8 +230,7 @@ impl FrozenOllamaChatRequest {
             .bind_digest(request_digest)
             .map_err(|_| OllamaChatError::DigestUnavailable)?;
         // REQ-MODEL-016 : la cible de connexion porte le seul délai de connexion.
-        // Le délai de génération, distinct, est mesuré par l'exécuteur depuis
-        // l'envoi de la requête.
+        // Le délai de génération démarre quand le canal est qualifié.
         let target = FrozenConnectRequest::new_loopback(endpoint, profile, limits.connect_ms)
             .and_then(|target| target.with_owned_peer(peer))
             .map_err(|_| OllamaChatError::InvalidRequest)?;
@@ -365,7 +364,7 @@ struct Executor<'a> {
     request: FrozenOllamaChatRequest,
     action: ActionId,
     clock: Arc<dyn ClockPort>,
-    /// Minuteurs des délais de génération, mesurés depuis l'envoi de la requête.
+    /// Minuteur de génération à partir du canal qualifié.
     timer: Arc<dyn SleepPort>,
     port: &'a dyn OllamaChatObservationPort,
     stage: Mutex<Option<OllamaChatResult>>,
@@ -408,16 +407,17 @@ impl Executor<'_> {
         self.placed() && self.authorized(intent, decision)
     }
 
-    /// Fenêtre réelle de l'exécuteur : l'autorisation restante, bornée par le
-    /// délai de génération (REQ-MODEL-016). Les délais sont distincts de la
-    /// fraîcheur du placement, qui vaut le délai de connexion.
-    fn remaining_ms(&self, intent: &ActionIntent, decision: &AuthorizationDecision) -> Option<u64> {
+    /// Autorisation restante, commune à la connexion et à la génération.
+    fn remaining_authority_ms(
+        &self,
+        intent: &ActionIntent,
+        decision: &AuthorizationDecision,
+    ) -> Option<u64> {
         self.authority_expiry(intent, decision)
             .as_i64()
             .checked_sub(self.clock.now_ms().as_i64())
             .and_then(|remaining| u64::try_from(remaining).ok())
             .filter(|remaining| *remaining > 0)
-            .map(|remaining| remaining.min(self.request.generation_ms))
     }
 
     fn bound(
@@ -445,11 +445,9 @@ impl Executor<'_> {
     /// test lorsqu'un canal est substitué à la vérification native.
     async fn channel(
         &self,
-        deadline: Instant,
+        connect_deadline: Instant,
         live: &(dyn Fn() -> bool + Sync),
     ) -> Result<Channel, OllamaChatError> {
-        let connect_deadline =
-            deadline.min(Instant::now() + Duration::from_millis(self.request.connect_ms));
         #[cfg(test)]
         {
             let fixture = self
@@ -486,6 +484,7 @@ impl Executor<'_> {
     async fn transfer(
         &self,
         dispatch_id: DispatchId,
+        can_send: &(dyn Fn() -> bool + Sync),
         live: &(dyn Fn() -> bool + Sync),
         channel: &mut Channel,
         mut decoder: OllamaStream,
@@ -497,21 +496,16 @@ impl Executor<'_> {
         );
         let mut wire = head.into_bytes();
         wire.extend_from_slice(&self.request.body);
-        // REQ-MODEL-016 : le délai de génération commence à l'envoi de la requête,
-        // après l'établissement du canal borné par le délai de connexion.
-        let generation = self.timer.sleep(Duration::from_millis(self.request.generation_ms));
-        tokio::pin!(generation);
+        if !can_send() || !live() {
+            return Err(OllamaChatError::Unavailable);
+        }
         channel
             .write_all(&wire)
             .await
             .map_err(|_| OllamaChatError::Unavailable)?;
-        let bytes = tokio::select! {
-            biased;
-            () = &mut generation => return Err(OllamaChatError::Unavailable),
-            result = read_ndjson_body(&mut *channel, OLLAMA_CHAT_MAX_RESPONSE_BYTES) => {
-                result.map_err(|_| OllamaChatError::Unavailable)?
-            }
-        };
+        let bytes = read_ndjson_body(&mut *channel, OLLAMA_CHAT_MAX_RESPONSE_BYTES)
+            .await
+            .map_err(|_| OllamaChatError::Unavailable)?;
         channel
             .shutdown()
             .await
@@ -520,7 +514,7 @@ impl Executor<'_> {
             .push(&bytes)
             .map_err(|_| OllamaChatError::Unavailable)?;
         let outcome = decoder.finish().map_err(|_| OllamaChatError::Unavailable)?;
-        if matches!(outcome, OllamaOutcome::Failed { .. }) || !live() {
+        if matches!(outcome, OllamaOutcome::Failed { .. }) {
             return Err(OllamaChatError::Unavailable);
         }
         let response_digest = Sha256Digest::from_bytes(&bytes);
@@ -538,6 +532,9 @@ impl Executor<'_> {
             outcome_digest,
             observed_at_ms: self.clock.now_ms(),
         };
+        if !live() {
+            return Err(OllamaChatError::Unavailable);
+        }
         self.port.persist(&observation, &outcome).await?;
         Ok(OllamaChatResult {
             observation,
@@ -552,14 +549,36 @@ impl Executor<'_> {
         dispatch_id: DispatchId,
         intent: &ActionIntent,
         decision: &AuthorizationDecision,
-        deadline: Instant,
+        authority_deadline: Instant,
         decoder: OllamaStream,
     ) -> Result<OllamaChatResult, OllamaChatError> {
-        let establish = || self.live(intent, decision) && Instant::now() < deadline;
-        let generate = || self.authorized(intent, decision) && Instant::now() < deadline;
-        let mut channel = self.channel(deadline, &establish).await?;
-        self.transfer(dispatch_id, &generate, &mut channel, decoder)
-            .await
+        let connect_deadline =
+            authority_deadline.min(Instant::now() + Duration::from_millis(self.request.connect_ms));
+        let can_send = || self.live(intent, decision) && Instant::now() < connect_deadline;
+        let mut channel = self.channel(connect_deadline, &can_send).await?;
+
+        // REQ-MODEL-016 : le canal qualifié ouvre le budget propre à la génération.
+        let generation_start = Instant::now();
+        let generation_window = Duration::from_millis(
+            self.remaining_authority_ms(intent, decision)
+                .ok_or(OllamaChatError::Unavailable)?
+                .min(self.request.generation_ms),
+        );
+        let generation_deadline = generation_start
+            .checked_add(generation_window)
+            .ok_or(OllamaChatError::Unavailable)?
+            .min(authority_deadline);
+        let generate = || self.authorized(intent, decision) && Instant::now() < generation_deadline;
+        let transfer = self.transfer(dispatch_id, &can_send, &generate, &mut channel, decoder);
+        let observed = tokio::select! {
+            biased;
+            () = self.timer.sleep(generation_window) => return Err(OllamaChatError::Unavailable),
+            result = transfer => result?,
+        };
+        if !generate() {
+            return Err(OllamaChatError::Unavailable);
+        }
+        Ok(observed)
     }
 }
 
@@ -589,16 +608,20 @@ impl ActionExecutorPort for Executor<'_> {
                 .map_err(|_| unknown())?
                 .take()
                 .ok_or_else(unknown)?;
-            let window = self.remaining_ms(intent, decision).ok_or_else(unknown)?;
-            let deadline = Instant::now() + Duration::from_millis(window);
+            let window = self
+                .remaining_authority_ms(intent, decision)
+                .ok_or_else(unknown)?;
+            let authority_deadline = Instant::now()
+                .checked_add(Duration::from_millis(window))
+                .ok_or_else(unknown)?;
             let observed = tokio::time::timeout_at(
-                deadline,
-                self.exchange(dispatch_id, intent, decision, deadline, decoder),
+                authority_deadline,
+                self.exchange(dispatch_id, intent, decision, authority_deadline, decoder),
             )
             .await
             .map_err(|_| unknown())?
             .map_err(|_| unknown())?;
-            if !self.authorized(intent, decision) || Instant::now() >= deadline {
+            if !self.authorized(intent, decision) || Instant::now() >= authority_deadline {
                 return Err(unknown());
             }
             let execution = ActionExecutionResult {
