@@ -345,7 +345,7 @@ describe("abonnement et séquences — transport de test", () => {
         transport.pushNotification(late);
 
         expect(delivered(before)).toEqual([
-            snapshot(100),
+            { ...snapshot(100), snapshot: { missions: 2 } },
             { kind: "disconnected", reason: "connexion au daemon perdue" },
         ]);
 

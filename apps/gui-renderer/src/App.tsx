@@ -17,13 +17,29 @@ import {
 import { createTauriTransportAdapter } from "./ipc/tauriBridge";
 import type {
     AgentNode,
-    ConnectionState,
+    GuiQueryInput,
     MarkdownDocumentAst,
     SpaceId,
     ThemeMode,
     TimelineEventItem,
     TransportAdapter,
 } from "./ipc/types";
+import { useIpcRead } from "./ipc/useIpcRead";
+
+const DAEMON_STATUS_REQUEST: GuiQueryInput = { project_id: null, payload: {} };
+
+function readDaemonConnection(value: unknown) {
+    if (
+        typeof value !== "object" ||
+        value === null ||
+        !("mode" in value) ||
+        typeof value.mode !== "string" ||
+        value.mode.length === 0
+    ) {
+        throw new Error("Mode du daemon absent de la réponse IPC");
+    }
+    return value.mode === "ready" ? "connected" : "daemon non prêt";
+}
 
 const SPACES: ReadonlyArray<{ id: SpaceId; label: string; groupCount: string }> = [
     { id: "overview", label: "Overview", groupCount: "6 PAR" },
@@ -62,7 +78,18 @@ export function App({
     const [theme, setTheme] = useState<ThemeMode>(initialTheme);
     const [activeSpace, setActiveSpace] = useState<SpaceId>("overview");
     const isSettings = activeSpace === "settings";
-    const [connectionState] = useState<ConnectionState>("connected");
+    const daemonStatus = useIpcRead(
+        transport,
+        "GetDaemonStatus",
+        DAEMON_STATUS_REQUEST,
+        readDaemonConnection,
+    );
+    const connectionState =
+        daemonStatus.state === "ready"
+            ? daemonStatus.data
+            : daemonStatus.state === "error"
+              ? "disconnected"
+              : "connecting";
     const [reportAst, setReportAst] = useState<MarkdownDocumentAst>(
         () => initialReportAst ?? buildInitialReportAst(),
     );
@@ -87,7 +114,12 @@ export function App({
                     <h1 className="brand-title">OVPT Unleash</h1>
                     {isSettings ? null : (
                         <>
-                            <span className="badge badge-success">
+                            <span
+                                className={
+                                    connectionState === "connected" ? "badge badge-success" : "badge"
+                                }
+                                aria-live="polite"
+                            >
                                 IPC unleash.ipc.v2 · {connectionState}
                             </span>
                             <span className="badge">Mode : {M0_MISSION_SUMMARY.mode}</span>
