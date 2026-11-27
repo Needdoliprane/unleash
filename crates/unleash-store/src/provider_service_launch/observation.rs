@@ -6,7 +6,8 @@ use super::{
     StoreError, TimestampMs, UnleashStore, Uuid, WriteCriticality, canonical_sha256, invalid,
     params, read_context, read_daemon_state_conn,
 };
-use crate::{BrokerActionReceipt, BrokerObservationCause};
+use crate::{BrokerActionReceipt, BrokerActionSnapshot, BrokerObservationCause};
+use rusqlite::Transaction;
 use serde::{Deserialize, Serialize};
 
 /// Native process identity supplied by the daemon after its owned-host handshake.
@@ -97,6 +98,12 @@ pub struct ProviderServiceLaunchRefusalRecord {
     pub cause: ProviderServiceLaunchRefusal,
 }
 
+enum ObservedLaunch<'a> {
+    Attested(&'a ProviderServiceLaunchAttestation),
+    Refused(ProviderServiceLaunchRefusalRecord),
+    Unconfirmed,
+}
+
 impl UnleashStore {
     /// Record a result against the exact permanent dispatch marker in the current incarnation.
     ///
@@ -131,30 +138,8 @@ impl UnleashStore {
                 })
                 .ok_or_else(|| invalid("service launch dispatch does not match"))?;
             let intent = context.broker_intent()?;
-            if action.intent_digest != intent.intent_digest {
-                return Err(invalid("service launch intent does not match"));
-            }
-            let marker: Option<(String, Option<i64>)> = tx
-                .query_row(
-                    "SELECT b.decision_json, d.ended_at_ms
-                     FROM broker_dispatches b JOIN action_dispatches d USING(dispatch_id)
-                     WHERE b.dispatch_id=?1 AND b.action_id=?2 AND b.evaluation_id=?3",
-                    params![
-                        dispatch_id.to_string(),
-                        action.action_id.to_string(),
-                        action.evaluation_id.to_string()
-                    ],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional()?;
             let (decision, recorded_at) =
-                marker.ok_or_else(|| invalid("durable service launch marker unavailable"))?;
-            let decision: BrokerAuthorizationDecision = serde_json::from_str(&decision)?;
-            enum ObservedLaunch<'a> {
-                Attested(&'a ProviderServiceLaunchAttestation),
-                Refused(ProviderServiceLaunchRefusalRecord),
-                Unconfirmed,
-            }
+                read_dispatch_marker(tx, &action, dispatch_id, intent.intent_digest)?;
             let observed = match &outcome {
                 ProviderServiceLaunchOutcome::Attested(proof) => ObservedLaunch::Attested(proof),
                 ProviderServiceLaunchOutcome::NotStarted { cause } => {
@@ -190,7 +175,7 @@ impl UnleashStore {
                 ObservedLaunch::Refused(record) => (
                     ActionState::ObservedFailure,
                     Some(canonical_sha256(&record)?),
-                    Some(crate::broker_writer::ServiceLaunchEvidence::Refused(&record)),
+                    Some(crate::broker_writer::ServiceLaunchEvidence::Refused(record)),
                 ),
                 ObservedLaunch::Unconfirmed => (ActionState::OutcomeUnknown, None, None),
             };
@@ -233,4 +218,31 @@ impl UnleashStore {
             )
         })
     }
+}
+
+fn read_dispatch_marker(
+    tx: &Transaction<'_>,
+    action: &BrokerActionSnapshot,
+    dispatch_id: DispatchId,
+    intent_digest: Sha256Digest,
+) -> Result<(BrokerAuthorizationDecision, Option<i64>), StoreError> {
+    if action.intent_digest != intent_digest {
+        return Err(invalid("service launch intent does not match"));
+    }
+    let marker: Option<(String, Option<i64>)> = tx
+        .query_row(
+            "SELECT b.decision_json, d.ended_at_ms
+             FROM broker_dispatches b JOIN action_dispatches d USING(dispatch_id)
+             WHERE b.dispatch_id=?1 AND b.action_id=?2 AND b.evaluation_id=?3",
+            params![
+                dispatch_id.to_string(),
+                action.action_id.to_string(),
+                action.evaluation_id.to_string()
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let (decision, recorded_at) =
+        marker.ok_or_else(|| invalid("durable service launch marker unavailable"))?;
+    Ok((serde_json::from_str(&decision)?, recorded_at))
 }
