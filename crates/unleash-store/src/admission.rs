@@ -32,8 +32,10 @@ use crate::leases::{
 };
 use crate::{StoreConfig, StoreError};
 
+mod invocation_eligibility;
 mod worker;
 
+pub use invocation_eligibility::INVOCATION_ELIGIBILITY_OBSERVER_PRINCIPAL;
 pub(crate) use worker::{
     WorkerContinuationLoss, claim_worker_launch, commit_worker_running,
     record_worker_continuation_lost,
