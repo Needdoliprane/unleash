@@ -290,15 +290,26 @@ fn t_f005_001_list_runs_dto_rejects_invalid_pages() {
     let entry = page.pointer("/items/0").unwrap();
 
     let mut missing_cursor = page.clone();
-    missing_cursor.as_object_mut().unwrap().remove("next_cursor");
+    missing_cursor
+        .as_object_mut()
+        .unwrap()
+        .remove("next_cursor");
     let mut invalid_pages = vec![("curseur absent", missing_cursor)];
     for (case, pointer, value) in [
         ("curseur vide", "/next_cursor", json!("")),
         ("curseur avec ponctuation", "/next_cursor", json!("a.b")),
         ("curseur non ASCII", "/next_cursor", json!("été")),
-        ("curseur de 513 octets", "/next_cursor", json!("a".repeat(513))),
+        (
+            "curseur de 513 octets",
+            "/next_cursor",
+            json!("a".repeat(513)),
+        ),
         ("page vide avec curseur", "/items", json!([])),
-        ("page de 101 entrées", "/items", json!(vec![entry.clone(); 101])),
+        (
+            "page de 101 entrées",
+            "/items",
+            json!(vec![entry.clone(); 101]),
+        ),
         (
             "projet nul",
             "/project_id",
@@ -324,7 +335,10 @@ fn t_f005_001_list_runs_dto_rejects_invalid_pages() {
             accepted.push(case);
         }
     }
-    assert!(accepted.is_empty(), "le DTO accepte ces cas invalides {accepted:?}");
+    assert!(
+        accepted.is_empty(),
+        "le DTO accepte ces cas invalides {accepted:?}"
+    );
 }
 
 #[test]
