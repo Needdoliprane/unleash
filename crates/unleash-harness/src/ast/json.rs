@@ -78,13 +78,14 @@ pub(super) fn read(bytes: &[u8]) -> Result<Json<'_>, DecodeError> {
     let mut rejection = None;
     let value = ReadValue {
         parent_depth: 0,
+        path: JsonPath::Root,
         rejection: &mut rejection,
         numbers: &mut numbers,
     }
     .deserialize(&mut deserializer)
     .map_err(|error| match rejection {
-        Some(Rejection::DuplicateKey) => DecodeError::DuplicateKey {
-            pointer: String::new(),
+        Some(Rejection::DuplicateKey(pointer)) => DecodeError::DuplicateKey {
+            pointer,
             line: error.line(),
             column: error.column(),
         },
@@ -120,12 +121,44 @@ fn syntax_error(error: &serde_json::Error) -> DecodeError {
 }
 
 enum Rejection {
-    DuplicateKey,
+    DuplicateKey(String),
     Depth,
+}
+
+// Le chemin emprunte les clés lues et ne produit un pointeur qu'au rejet.
+enum JsonPath<'a> {
+    Root,
+    Key(&'a Self, &'a str),
+    Index(&'a Self, usize),
+}
+
+impl JsonPath<'_> {
+    fn append_pointer(&self, pointer: &mut String) {
+        match self {
+            Self::Root => {}
+            Self::Key(parent, key) => {
+                parent.append_pointer(pointer);
+                pointer.push('/');
+                for character in key.chars() {
+                    match character {
+                        '~' => pointer.push_str("~0"),
+                        '/' => pointer.push_str("~1"),
+                        _ => pointer.push(character),
+                    }
+                }
+            }
+            Self::Index(parent, index) => {
+                parent.append_pointer(pointer);
+                pointer.push('/');
+                pointer.push_str(&index.to_string());
+            }
+        }
+    }
 }
 
 struct ReadValue<'a, 'source> {
     parent_depth: usize,
+    path: JsonPath<'a>,
     rejection: &'a mut Option<Rejection>,
     numbers: &'a mut Lexemes<'source>,
 }
@@ -195,6 +228,7 @@ impl<'de, 'source> Visitor<'de> for ReadValue<'_, 'source> {
         let mut elements = Vec::new();
         while let Some(value) = source.next_element_seed(ReadValue {
             parent_depth,
+            path: JsonPath::Index(&self.path, elements.len()),
             rejection: self.rejection,
             numbers: self.numbers,
         })? {
@@ -207,12 +241,16 @@ impl<'de, 'source> Visitor<'de> for ReadValue<'_, 'source> {
         let parent_depth = self.container_depth()?;
         let mut entries = Entries::new();
         while let Some(key) = source.next_key::<String>()? {
+            let path = JsonPath::Key(&self.path, &key);
             if entries.contains_key(&key) {
-                *self.rejection = Some(Rejection::DuplicateKey);
+                let mut pointer = String::new();
+                path.append_pointer(&mut pointer);
+                *self.rejection = Some(Rejection::DuplicateKey(pointer));
                 return Err(de::Error::custom("clé JSON dupliquée"));
             }
             let value = source.next_value_seed(ReadValue {
                 parent_depth,
+                path,
                 rejection: self.rejection,
                 numbers: self.numbers,
             })?;
