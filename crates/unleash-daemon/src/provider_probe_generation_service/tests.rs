@@ -3,7 +3,8 @@
 use super::{
     authorizing,
     decision::{
-        GenerationAuthorization, GenerationTransportHandoff, authorize_admitted_generation,
+        GenerationAuthorization, GenerationPreparationError, GenerationTransportHandoff,
+        authorize_admitted_generation, continue_staged_generation_with_preparation,
     },
 };
 use crate::auth::{AuthenticatedSession, Capability};
@@ -640,60 +641,57 @@ impl GenerationStartEvents {
 }
 
 #[test]
-fn t_f012_015_constructor_refusal_disposes_admitted_generation_without_dispatch() -> TestResult {
+fn t_f012_015_preparation_releases_only_with_definitive_proof() -> TestResult {
+    assert_generic_preparation_error_holds_admission()?;
+    assert_definitive_preparation_refusal_disposes_admission()
+}
+
+fn assert_generic_preparation_error_holds_admission() -> TestResult {
     let fixture = StagedGenerationFixture::new()?;
     let store = &fixture.store;
     let probe = ProviderProbeId::from_uuid(fixture.command.aggregate_id);
-    let action = store
-        .inspect_provider_probe(probe)?
-        .ok_or("staged probe context missing")?
-        .context
-        .action_id;
-    let original = store
-        .inspect_broker_action(action)?
-        .ok_or("staged generation action missing")?;
-    assert_eq!(original.state, ActionState::Authorizing);
+    let failure = run_failed_generation_preparation(&fixture, |_, _| {
+        GenerationPreparationError::Indeterminate(OllamaChatError::InvalidRequest)
+    })?;
+    assert_eq!(failure.after.state, ActionState::Authorized);
+    assert_eq!(failure.after.revision, failure.original.revision.next());
+    let events = generation_action_events(store, &failure.original)?;
+    let [authorized] = events.as_slice() else {
+        return Err("generic preparation error must leave only the authorization".into());
+    };
+    assert_eq!(authorized.event_type, "ActionAuthorized");
+    assert_probe_admission_held(store, probe)?;
+    let snapshot = store.execution_admission_snapshot(store.global_execution_pool_id()?)?;
+    assert_eq!(
+        snapshot.active.first().map(|active| active.reservation_id),
+        Some(failure.admission.reservation_id)
+    );
+    Ok(())
+}
+
+fn assert_definitive_preparation_refusal_disposes_admission() -> TestResult {
+    let fixture = StagedGenerationFixture::new()?;
+    let store = &fixture.store;
+    let probe = ProviderProbeId::from_uuid(fixture.command.aggregate_id);
     let accepted = store
         .lookup_provider_validation_command(&fixture.command, &fixture.caller)?
         .ok_or("generation preparation receipt missing")?;
-
-    let exchanges = Arc::new(AtomicUsize::new(0));
-    let exchange_calls = Arc::clone(&exchanges);
-    let exchange =
-        fixture_generation_transport(Arc::clone(store), FixtureGenerationOutcome::Observed);
-    let mut admitted = None;
-    fixture.clock.advance_ms(1);
-    let execution = fixture.runtime.block_on(super::continue_staged_generation(
-        store,
-        &fixture.command,
-        &fixture.caller,
-        fixture.evidence,
-        |admission, dispatch, handoff| {
-            assert_eq!(dispatch.action, action);
-            admitted = Some(admission.commit.clone());
-            let request = Err::<FrozenOllamaChatRequest, _>(OllamaChatError::InvalidRequest);
-            Box::pin(async move {
-                let _request = request?;
-                exchange_calls.fetch_add(1, Ordering::SeqCst);
-                exchange(admission, dispatch, handoff).await
-            })
-        },
-    ));
-    let admitted = admitted.ok_or("refused constructor did not reach the admission")?;
-    assert_eq!(admitted.unit, AdmissionUnit::Probe(probe));
-    assert!(execution.is_err(), "constructor refusal must return an error");
-    assert_eq!(exchanges.load(Ordering::SeqCst), 0);
-    let after = store
-        .inspect_broker_action(action)?
-        .ok_or("generation action missing after refusal")?;
-    assert_eq!(after.evaluation_id, original.evaluation_id);
-    assert_eq!(after.intent_digest, original.intent_digest);
-    assert!(after.dispatch_id.is_none());
-    assert_generation_has_no_dispatch(store, action)?;
+    // The fixture substitutes the internal constructor. Only its test-only producer can
+    // mint the same opaque proof from the exact admission and decision it receives.
+    let FailedGenerationPreparation {
+        original,
+        after,
+        admission,
+        request_digest,
+    } = run_failed_generation_preparation(
+        &fixture,
+        GenerationPreparationError::definitive_from_fixture,
+    )?;
 
     assert_probe_reservation_released(store, probe)?;
     assert_eq!(after.state, ActionState::Denied);
-    let closed = read_generation_refusal(store, &original, &after, &admitted)?;
+    assert_eq!(after.revision, original.revision.next().next());
+    let closed = read_generation_refusal(store, &original, &after, &admission, request_digest)?;
     let pool = store.global_execution_pool_id()?;
     assert!(store.execution_admission_snapshot(pool)?.active.is_empty());
 
@@ -712,16 +710,87 @@ fn t_f012_015_constructor_refusal_disposes_admitted_generation_without_dispatch(
             .is_none()
     );
     let replayed = store
-        .inspect_broker_action(action)?
+        .inspect_broker_action(original.action_id)?
         .ok_or("generation action missing after replay")?;
     assert_eq!(replayed, after);
     assert_eq!(
-        read_generation_refusal(store, &original, &replayed, &admitted)?,
+        read_generation_refusal(store, &original, &replayed, &admission, request_digest)?,
         closed
     );
     assert!(store.execution_admission_snapshot(pool)?.active.is_empty());
-    assert_generation_has_no_dispatch(store, action)?;
+    assert_generation_has_no_dispatch(store, original.action_id)?;
     assert_probe_reservation_released(store, probe)
+}
+
+struct FailedGenerationPreparation {
+    original: BrokerActionSnapshot,
+    after: BrokerActionSnapshot,
+    admission: Box<AdmissionCommit>,
+    request_digest: Sha256Digest,
+}
+
+fn run_failed_generation_preparation(
+    fixture: &StagedGenerationFixture,
+    constructor_error: impl FnOnce(
+        &ManagedGenerationAdmission,
+        &AuthorizationDecision,
+    ) -> GenerationPreparationError
+    + Send,
+) -> TestResult<FailedGenerationPreparation> {
+    let store = &fixture.store;
+    let probe = ProviderProbeId::from_uuid(fixture.command.aggregate_id);
+    let action = store
+        .inspect_provider_probe(probe)?
+        .ok_or("staged probe context missing")?
+        .context
+        .action_id;
+    let original = store
+        .inspect_broker_action(action)?
+        .ok_or("staged generation action missing")?;
+    assert_eq!(original.state, ActionState::Authorizing);
+
+    let mut admitted = None;
+    let mut exchange_calls = 0;
+    fixture.clock.advance_ms(1);
+    let continuation = continue_staged_generation_with_preparation(
+        store,
+        &fixture.command,
+        &fixture.caller,
+        fixture.evidence,
+        |admission: &ManagedGenerationAdmission, decision: &AuthorizationDecision| {
+            assert_eq!(decision.action_id, action);
+            assert_eq!(decision.evaluation_id, original.evaluation_id);
+            assert_eq!(
+                decision.payload_digest,
+                Sha256Digest::from_bytes(&admission.inputs.body)
+            );
+            admitted = Some((admission.commit.clone(), admission.inputs.managed_transport));
+            Err::<FrozenOllamaChatRequest, _>(constructor_error(admission, decision))
+        },
+        |_: FrozenOllamaChatRequest, _, _: BrokerDispatch<'_>, _| {
+            exchange_calls += 1;
+            Box::pin(async { Err::<OllamaChatExecution, _>(OllamaChatError::Unavailable) })
+        },
+    );
+    let execution = fixture.runtime.block_on(continuation);
+    let (admission, binding) = admitted.ok_or("failed constructor did not reach the admission")?;
+    let request_digest = binding.ok_or("admitted managed request digest missing")?.request_digest;
+    assert_eq!(admission.unit, AdmissionUnit::Probe(probe));
+    assert!(execution.is_err(), "constructor failure must return an error");
+    assert_eq!(exchange_calls, 0);
+    let after = store
+        .inspect_broker_action(action)?
+        .ok_or("generation action missing after constructor failure")?;
+    assert_eq!(after.evaluation_id, original.evaluation_id);
+    assert_eq!(after.intent_digest, original.intent_digest);
+    assert!(after.dispatch_id.is_none());
+    assert_generation_has_no_dispatch(store, action)?;
+    Ok(FailedGenerationPreparation {
+        original,
+        after,
+        admission,
+        request_digest,
+    })
 }
 
 fn assert_generation_has_no_dispatch(store: &UnleashStore, action: ActionId) -> TestResult {
@@ -739,39 +808,59 @@ fn assert_generation_has_no_dispatch(store: &UnleashStore, action: ActionId) -> 
     Ok(())
 }
 
+fn generation_action_events(
+    store: &UnleashStore,
+    original: &BrokerActionSnapshot,
+) -> TestResult<Vec<EventEnvelope>> {
+    let start = original.last_event_cursor;
+    let ReadEventsOutcome::Events { events, .. } =
+        store.read_events(start.stream_id, start.sequence, 64, None)?
+    else {
+        return Err("generation preparation event stream unavailable".into());
+    };
+    Ok(events
+        .into_iter()
+        .filter(|event| event.aggregate_id == original.action_id.as_uuid())
+        .collect())
+}
+
 fn read_generation_refusal(
     store: &UnleashStore,
     original: &BrokerActionSnapshot,
     after: &BrokerActionSnapshot,
     admission: &AdmissionCommit,
+    request_digest: Sha256Digest,
 ) -> TestResult<(EventEnvelope, i64)> {
     let AdmissionUnit::Probe(probe) = admission.unit else {
         return Err("constructor refusal did not belong to a generation probe".into());
     };
-    let start = original.last_event_cursor;
-    let ReadEventsOutcome::Events { events, .. } =
-        store.read_events(start.stream_id, start.sequence, 64, None)?
-    else {
-        return Err("generation refusal event stream unavailable".into());
-    };
-    let mut events = events
-        .into_iter()
-        .filter(|event| event.aggregate_id == original.action_id.as_uuid());
+    let mut events = generation_action_events(store, original)?.into_iter();
     let authorized = events.next().ok_or("generation authorization missing")?;
     let refusal = events.next().ok_or("durable constructor refusal missing")?;
     assert!(events.next().is_none());
     assert_eq!(authorized.event_type, "ActionAuthorized");
+    assert_eq!(
+        refusal.event_type,
+        "ProviderProbeGenerationPreparationRefused"
+    );
+    assert_eq!(refusal.stream_id, authorized.stream_id);
     assert!(refusal.sequence > authorized.sequence);
     assert_eq!(refusal.aggregate_revision, after.revision);
-    assert!(!matches!(
-        refusal.event_type.as_str(),
-        "ActionDispatchCommitted" | "ActionObserved"
-    ));
+    assert!(!refusal.payload.contains_key("dispatch_id"));
+    assert_eq!(refusal.payload_hash, canonical_sha256(&refusal.payload)?);
+    let _: Sha256Digest = refusal
+        .payload
+        .get("disposition_digest")
+        .and_then(Value::as_str)
+        .ok_or("durable disposition digest missing")?
+        .parse()?;
     for (key, expected) in [
+        ("schema_version", json!(1)),
         ("probe_id", json!(probe)),
         ("action_id", json!(original.action_id)),
         ("evaluation_id", json!(original.evaluation_id)),
         ("intent_digest", json!(original.intent_digest)),
+        ("request_digest", json!(request_digest)),
         ("reservation_id", json!(admission.reservation_id)),
         ("lease_id", json!(admission.lease.lease_id)),
         ("fence", json!(admission.lease.fence)),
