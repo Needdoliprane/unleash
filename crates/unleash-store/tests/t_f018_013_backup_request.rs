@@ -1073,7 +1073,7 @@ fn standard_policy(
     let mut policy = request(store, ids, envelope_aggregate);
     policy.target_aggregate = AggregateKind::SecurityPolicy;
     policy.envelope.aggregate_id = ids.new_uuid();
-    policy.envelope.command_type = "SetPolicy".to_owned();
+    "SetPolicy".clone_into(&mut policy.envelope.command_type);
     policy.mutation = CommandMutation::SetPolicy {
         scope_kind: unleash_store::PolicyScopeKind::Global,
         scope_id: "global".to_owned(),
@@ -1093,6 +1093,10 @@ fn standard_policy(
 #[test]
 fn policy_change_blocks_a_claimed_backup_only_before_dispatch() {
     use unleash_store::BackupBlockReason::PolicyChanged;
+    const BLOCKED: &str =
+        " FROM events WHERE aggregate_id=?1 AND event_type='BackupRequestBlocked'";
+    const OUTBOX: &str = "SELECT COUNT(*) FROM outbox o JOIN events e ON e.event_id=o.event_id WHERE e.aggregate_id=?1 AND e.event_type='BackupRequestBlocked' AND o.destination='clients'";
+
     let directory = local_test_dir("f017-013-policy-changed").unwrap();
     let ids = Arc::new(DeterministicIdGenerator::new(0xF017_1331));
     let mut config = StoreConfig::new(directory.path());
@@ -1147,9 +1151,6 @@ fn policy_change_blocks_a_claimed_backup_only_before_dispatch() {
             .is_err()
     );
     let id = backup.to_string();
-    const BLOCKED: &str =
-        " FROM events WHERE aggregate_id=?1 AND event_type='BackupRequestBlocked'";
-    const OUTBOX: &str = "SELECT COUNT(*) FROM outbox o JOIN events e ON e.event_id=o.event_id WHERE e.aggregate_id=?1 AND e.event_type='BackupRequestBlocked' AND o.destination='clients'";
     let (events, reason, execution, cause, outbox): (i64, String, String, String, i64) = store
         .read_snapshot(|conn, _| {
             let count = |sql: String| conn.query_row(&sql, [&id], |row| row.get::<_, i64>(0));
