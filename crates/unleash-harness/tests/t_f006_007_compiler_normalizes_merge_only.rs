@@ -100,7 +100,9 @@ fn numeric_catalogue_entry() -> (Value, Value) {
         *role.pointer_mut(pointer).expect("version épinglée du rôle") = json!(2);
     }
     for pointer in ["/version", "/contract/version"] {
-        *skill.pointer_mut(pointer).expect("version épinglée du skill") = json!(2);
+        *skill
+            .pointer_mut(pointer)
+            .expect("version épinglée du skill") = json!(2);
     }
     let input_schema = skill
         .get_mut("input_schema")
@@ -137,7 +139,9 @@ fn numeric_skill_input_preserves_value_across_json_spellings() {
     let (role, skill) = numeric_catalogue_entry();
     let schema = skill.get("input_schema").expect("schéma d'entrée du skill");
     let output = SchemaCheck {
-        schema: skill.get("output_schema").expect("schéma de sortie du skill"),
+        schema: skill
+            .get("output_schema")
+            .expect("schéma de sortie du skill"),
         instance: &Value::Null,
     };
     for source in [canonical, decimal_source.as_str()] {
@@ -159,7 +163,10 @@ fn numeric_skill_input_preserves_value_across_json_spellings() {
         compile_workflow(canonical.as_bytes(), &catalogue).expect("compiler le nombre 1");
     let decimal_result =
         compile_workflow(decimal_source.as_bytes(), &catalogue).expect("compiler le nombre 1.0");
-    assert_eq!(integer_result.normalized_bytes.as_slice(), canonical.as_bytes());
+    assert_eq!(
+        integer_result.normalized_bytes.as_slice(),
+        canonical.as_bytes()
+    );
     assert_eq!(
         integer_result.normalized_digest,
         Sha256Digest::from_bytes(canonical.as_bytes())

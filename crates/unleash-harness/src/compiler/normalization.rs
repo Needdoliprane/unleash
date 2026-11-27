@@ -4,7 +4,9 @@ use serde_json::{Number, Value};
 use thiserror::Error;
 use unleash_domain::Sha256Digest;
 
-use crate::ast::{Binding, DecodeError, Definition, Node, NodeKind, NodeKindName, TaskType, decode};
+use crate::ast::{
+    Binding, DecodeError, Definition, Node, NodeKind, NodeKindName, TaskType, decode,
+};
 use crate::profile::Profile;
 use crate::values::{Identifier, Version, VersionRef};
 
