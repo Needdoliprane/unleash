@@ -1,0 +1,1028 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Espace Overview : projets et missions lus dans le daemon, demande de pause à cible visible,
+//! suivi du reçu (`PAR-OVERVIEW-01/03/04`, volet TUI).
+//!
+//! La TUI n'applique aucune transition : elle affiche l'état lu et le reçu, et restitue les refus
+//! du daemon. Un reçu accepté n'est jamais présenté comme un état atteint ; seul un nouvel état lu
+//! l'établit. Les réponses sont projetées ici, quel que soit l'espace actif.
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::style::{Modifier, Style};
+use ratatui::text::Line;
+use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph, Wrap};
+use serde_json::Value;
+use unleash_domain::{CommandId, MissionId, ProjectId, Revision};
+use unleash_protocol::{
+    CommandEnvelope, CommandReceipt, EventCursor, IpcError, OperationName, ReceiptState,
+};
+use uuid::Uuid;
+
+use crate::backend::{BackendCommand, BackendUpdate, mission_transition_envelope};
+use crate::sanitize::sanitize_single_line;
+use crate::spaces::{Emission, KeyFlow, Transport, emit, fit};
+use crate::state::{ConnectionBanner, TuiState};
+use crate::terminal::TerminalCapabilities;
+use crate::ui::{border_set, focus_style};
+
+/// Projet lu dans le daemon (projection de `ListProjects` et de `GetStateSnapshot`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectEntry {
+    /// Identifiant du projet.
+    pub project_id: ProjectId,
+    /// Nom affiché (assaini).
+    pub name: String,
+    /// État lu, tel que le daemon l'écrit ; jamais calculé par la TUI.
+    pub state: String,
+    /// Révision lue, portée par toute commande concernant le projet.
+    pub revision: Revision,
+}
+
+/// Mission lue dans le daemon (projection de `GetStateSnapshot`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissionEntry {
+    /// Identifiant de la mission : agrégat ciblé par les transitions.
+    pub mission_id: MissionId,
+    /// Projet de rattachement.
+    pub project_id: ProjectId,
+    /// Identifiant du goal tel que lu ; les goals ne sont pas exposés par le daemon.
+    pub goal_id: Option<String>,
+    /// État lu, tel que le daemon l'écrit ; jamais calculé par la TUI.
+    pub state: String,
+    /// Révision lue, portée par toute commande concernant la mission.
+    pub revision: Revision,
+}
+
+/// Panneau focalisé de l'espace Overview.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OverviewPane {
+    /// Liste des projets.
+    #[default]
+    Projects,
+    /// Missions du projet sélectionné.
+    Missions,
+}
+
+/// Fraîcheur de ce que l'Overview affiche.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum OverviewRead {
+    /// Aucune lecture projetée.
+    #[default]
+    Unread,
+    /// Données lues à jour du dernier curseur reçu.
+    Loaded,
+    /// Lecture refusée ou illisible ; l'affichage montre la lecture précédente.
+    Failed {
+        /// Refus ou défaut de projection, restitué tel quel.
+        detail: String,
+    },
+}
+
+/// Action de mission demandée à cible visible (`PAR-OVERVIEW-04`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MissionAction {
+    /// `PauseMission`.
+    Pause,
+    /// `ResumeMission`.
+    Resume,
+    /// `CancelMission`.
+    Cancel,
+}
+
+impl MissionAction {
+    /// Nom canonique de l'opération de commande.
+    #[must_use]
+    pub const fn command_type(self) -> &'static str {
+        match self {
+            Self::Pause => "PauseMission",
+            Self::Resume => "ResumeMission",
+            Self::Cancel => "CancelMission",
+        }
+    }
+
+    /// Libellé de la demande, tant que l'état lu n'a pas rattrapé le reçu.
+    #[must_use]
+    pub const fn request_label(self) -> &'static str {
+        match self {
+            Self::Pause => "pause demandée",
+            Self::Resume => "reprise demandée",
+            Self::Cancel => "annulation demandée",
+        }
+    }
+
+    /// Nom de la demande, pour restituer son issue.
+    #[must_use]
+    pub const fn request_noun(self) -> &'static str {
+        match self {
+            Self::Pause => "pause",
+            Self::Resume => "reprise",
+            Self::Cancel => "annulation",
+        }
+    }
+}
+
+/// Issue connue d'une commande suivie ; l'enveloppe d'origine reste conservée dans tous les cas.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommandOutcome {
+    /// Émise, aucun reçu : rien n'est affirmé sur l'effet.
+    AwaitingReceipt,
+    /// Reçu du daemon : accepté n'est pas un état atteint, seul un nouvel état lu l'établit.
+    Receipted(CommandReceipt),
+    /// Refus explicite du daemon, restitué tel quel.
+    Refused(IpcError),
+    /// Coupure ou délai après émission : ni succès ni échec, jamais de réémission automatique.
+    OutcomeUnknown {
+        /// Raison de la coupure.
+        reason: String,
+    },
+    /// Jamais parvenue au worker I/O : aucun effet possible.
+    NotSent {
+        /// Raison.
+        reason: String,
+    },
+}
+
+impl CommandOutcome {
+    /// Restitue l'issue telle qu'elle est connue : aucune réussite supposée.
+    fn label(&self, action: MissionAction) -> String {
+        match self {
+            Self::AwaitingReceipt => {
+                format!("{} · en attente du reçu", action.request_label())
+            }
+            Self::Receipted(receipt) => format!(
+                "{} · reçu {}",
+                action.request_label(),
+                receipt_state(receipt.state)
+            ),
+            Self::Refused(error) => format!(
+                "{} · refusée par le daemon : {}",
+                action.request_label(),
+                refusal_text(error)
+            ),
+            Self::OutcomeUnknown { reason } => format!(
+                "{} · issue incertaine ({reason}) : reçu à inspecter, aucune réémission",
+                action.request_label()
+            ),
+            Self::NotSent { reason } => {
+                format!("{} · non émise : {reason}", action.request_label())
+            }
+        }
+    }
+}
+
+/// Commande suivie par la TUI : enveloppe d'origine conservée et dernière issue connue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FollowedCommand {
+    /// Action demandée.
+    pub action: MissionAction,
+    /// Mission ciblée, visible au moment de la demande.
+    pub mission_id: MissionId,
+    /// Enveloppe d'origine : jamais recalculée, jamais réémise, inspectée par `command_id`.
+    pub envelope: CommandEnvelope,
+    /// Dernière issue connue.
+    pub outcome: CommandOutcome,
+}
+
+impl FollowedCommand {
+    /// Marque de la ligne de la mission : la demande tant que son issue n'est pas connue.
+    fn request_marker(&self) -> String {
+        match &self.outcome {
+            CommandOutcome::AwaitingReceipt | CommandOutcome::Receipted(_) => {
+                self.action.request_label().to_owned()
+            }
+            CommandOutcome::Refused(_) => format!("{} refusée", self.action.request_noun()),
+            CommandOutcome::OutcomeUnknown { .. } => String::from("issue incertaine"),
+            CommandOutcome::NotSent { .. } => String::from("non émise"),
+        }
+    }
+}
+
+/// État de l'espace Overview.
+#[derive(Debug, Default)]
+pub struct OverviewState {
+    /// Projets lus.
+    pub projects: Vec<ProjectEntry>,
+    /// Missions lues.
+    pub missions: Vec<MissionEntry>,
+    /// Panneau focalisé.
+    pub pane: OverviewPane,
+    /// Projet sélectionné, par identifiant : la sélection survit aux relectures.
+    pub selected_project: Option<ProjectId>,
+    /// Mission sélectionnée, par identifiant.
+    pub selected_mission: Option<MissionId>,
+    /// Curseur de la dernière lecture projetée.
+    pub watermark: Option<EventCursor>,
+    /// Fraîcheur de l'affichage.
+    pub read: OverviewRead,
+    /// Dernière commande demandée et son issue connue.
+    pub followed: Option<FollowedCommand>,
+}
+
+/// Réponse du daemon que la TUI ne sait pas projeter ; elle est restituée telle quelle.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("champ `{field}` absent ou de type inattendu dans {kind}")]
+pub struct UnreadableResponse {
+    /// Nature de l'objet illisible (projet, mission, instantané).
+    kind: &'static str,
+    /// Champ en défaut.
+    field: &'static str,
+}
+
+/// Lecteur strict d'un objet JSON de réponse : champ obligatoire, type attendu ; les champs
+/// supplémentaires sont ignorés, pour tolérer les ajouts du daemon.
+struct Fields<'a> {
+    kind: &'static str,
+    object: &'a Value,
+}
+
+impl<'a> Fields<'a> {
+    fn new(kind: &'static str, object: &'a Value) -> Result<Self, UnreadableResponse> {
+        if object.is_object() {
+            Ok(Self { kind, object })
+        } else {
+            Err(UnreadableResponse {
+                kind,
+                field: "(objet)",
+            })
+        }
+    }
+
+    fn unreadable(&self, field: &'static str) -> UnreadableResponse {
+        UnreadableResponse {
+            kind: self.kind,
+            field,
+        }
+    }
+
+    fn text(&self, field: &'static str) -> Result<&'a str, UnreadableResponse> {
+        self.object
+            .get(field)
+            .and_then(Value::as_str)
+            .ok_or_else(|| self.unreadable(field))
+    }
+
+    fn optional_text(&self, field: &str) -> Option<&'a str> {
+        self.object.get(field).and_then(Value::as_str)
+    }
+
+    fn number(&self, field: &'static str) -> Result<u64, UnreadableResponse> {
+        self.object
+            .get(field)
+            .and_then(Value::as_u64)
+            .ok_or_else(|| self.unreadable(field))
+    }
+
+    fn uuid(&self, field: &'static str) -> Result<Uuid, UnreadableResponse> {
+        self.text(field)?
+            .parse::<Uuid>()
+            .map_err(|_| self.unreadable(field))
+    }
+
+    fn array(&self, field: &'static str) -> Result<&'a [Value], UnreadableResponse> {
+        self.object
+            .get(field)
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .ok_or_else(|| self.unreadable(field))
+    }
+}
+
+/// Instantané de l'état tel que `GetStateSnapshot` le rend.
+struct Snapshot {
+    projects: Vec<ProjectEntry>,
+    missions: Vec<MissionEntry>,
+}
+
+fn read_project(value: &Value) -> Result<ProjectEntry, UnreadableResponse> {
+    let fields = Fields::new("un projet", value)?;
+    Ok(ProjectEntry {
+        project_id: ProjectId::from_uuid(fields.uuid("project_id")?),
+        name: sanitize_single_line(fields.text("name")?),
+        state: sanitize_single_line(fields.text("state")?),
+        revision: Revision::new(fields.number("revision")?),
+    })
+}
+
+fn read_mission(value: &Value) -> Result<MissionEntry, UnreadableResponse> {
+    let fields = Fields::new("une mission", value)?;
+    Ok(MissionEntry {
+        mission_id: MissionId::from_uuid(fields.uuid("mission_id")?),
+        project_id: ProjectId::from_uuid(fields.uuid("project_id")?),
+        goal_id: fields.optional_text("goal_id").map(sanitize_single_line),
+        state: sanitize_single_line(fields.text("state")?),
+        revision: Revision::new(fields.number("revision")?),
+    })
+}
+
+fn read_snapshot(result: &Value) -> Result<Snapshot, UnreadableResponse> {
+    let fields = Fields::new("l'instantané de l'état", result)?;
+    let projects = fields
+        .array("projects")?
+        .iter()
+        .map(read_project)
+        .collect::<Result<Vec<_>, _>>()?;
+    let missions = fields
+        .array("missions")?
+        .iter()
+        .map(read_mission)
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Snapshot { projects, missions })
+}
+
+fn read_projects(result: &Value) -> Result<Vec<ProjectEntry>, UnreadableResponse> {
+    result
+        .as_array()
+        .ok_or(UnreadableResponse {
+            kind: "la liste des projets",
+            field: "(liste)",
+        })?
+        .iter()
+        .map(read_project)
+        .collect()
+}
+
+/// Indique si la mission est dans le périmètre affiché : celui du projet sélectionné, ou toutes.
+fn in_scope(ov: &OverviewState, mission: &MissionEntry) -> bool {
+    ov.selected_project
+        .is_none_or(|project_id| mission.project_id == project_id)
+}
+
+/// Rétablit des sélections qui désignent toujours une entrée lue : la première en l'absence de
+/// sélection, et une mission du projet sélectionné.
+fn reconcile_selections(ov: &mut OverviewState) {
+    if ov
+        .selected_project
+        .is_some_and(|project_id| !ov.projects.iter().any(|p| p.project_id == project_id))
+    {
+        ov.selected_project = None;
+    }
+    if ov.selected_project.is_none() {
+        ov.selected_project = ov.projects.first().map(|p| p.project_id);
+    }
+    if ov.selected_mission.is_some_and(|mission_id| {
+        !ov.missions
+            .iter()
+            .any(|m| m.mission_id == mission_id && in_scope(ov, m))
+    }) {
+        ov.selected_mission = None;
+    }
+    if ov.selected_mission.is_none() {
+        ov.selected_mission = ov
+            .missions
+            .iter()
+            .find(|m| in_scope(ov, m))
+            .map(|m| m.mission_id);
+    }
+}
+
+/// Intègre un instantané lu : missions remplacées, projets mis à jour ou complétés.
+fn project_snapshot(ov: &mut OverviewState, snapshot: Snapshot, watermark: Option<EventCursor>) {
+    ov.missions = snapshot.missions;
+    for read in snapshot.projects {
+        match ov
+            .projects
+            .iter_mut()
+            .find(|known| known.project_id == read.project_id)
+        {
+            Some(known) => *known = read,
+            None => ov.projects.push(read),
+        }
+    }
+    ov.watermark = watermark;
+    reconcile_selections(ov);
+}
+
+fn project_projects(
+    ov: &mut OverviewState,
+    projects: Vec<ProjectEntry>,
+    watermark: Option<EventCursor>,
+) {
+    ov.projects = projects;
+    ov.watermark = watermark;
+    reconcile_selections(ov);
+}
+
+/// Indique si la lecture alimente l'Overview.
+const fn is_overview_read(operation: OperationName) -> bool {
+    matches!(
+        operation,
+        OperationName::GetStateSnapshot | OperationName::ListProjects
+    )
+}
+
+/// Projette une réponse de lecture ; rend un échec de projection à signaler.
+fn answer(
+    state: &mut TuiState,
+    operation: OperationName,
+    result: &Value,
+    watermark: Option<EventCursor>,
+) -> Option<String> {
+    if !is_overview_read(operation) {
+        return Some(format!(
+            "{} : lue, sans projection dans cette TUI",
+            operation.as_str()
+        ));
+    }
+    let ov = &mut state.spaces.overview;
+    let projection = if operation == OperationName::GetStateSnapshot {
+        read_snapshot(result).map(|snapshot| project_snapshot(ov, snapshot, watermark))
+    } else {
+        read_projects(result).map(|projects| project_projects(ov, projects, watermark))
+    };
+    ov.read = match &projection {
+        Ok(()) => OverviewRead::Loaded,
+        Err(error) => OverviewRead::Failed {
+            detail: error.to_string(),
+        },
+    };
+    projection
+        .err()
+        .map(|error| format!("{} : {error}", operation.as_str()))
+}
+
+/// Fixe l'issue d'une commande suivie, retrouvée par son `command_id` ; `None` si la TUI ne la
+/// suit pas.
+fn settle(
+    ov: &mut OverviewState,
+    command_id: CommandId,
+    outcome: CommandOutcome,
+) -> Option<&'static str> {
+    let followed = ov
+        .followed
+        .as_mut()
+        .filter(|followed| followed.envelope.command_id == command_id)?;
+    followed.outcome = outcome;
+    Some(followed.action.request_label())
+}
+
+/// Projette une réponse du daemon dans l'état de l'Overview, quel que soit l'espace actif.
+pub(super) fn apply_update(state: &mut TuiState, update: BackendUpdate, _transport: Transport<'_>) {
+    let message = match update {
+        BackendUpdate::QueryAnswered {
+            operation,
+            result,
+            watermark,
+        } => answer(state, operation, &result, watermark),
+        BackendUpdate::QueryRefused { operation, error } => {
+            let detail = refusal_text(&error);
+            if is_overview_read(operation) {
+                state.spaces.overview.read = OverviewRead::Failed {
+                    detail: detail.clone(),
+                };
+            }
+            Some(format!("Lecture {} refusée : {detail}", operation.as_str()))
+        }
+        BackendUpdate::Receipt { receipt } => {
+            let state_text = receipt_state(receipt.state);
+            settle(
+                &mut state.spaces.overview,
+                receipt.command_id,
+                CommandOutcome::Receipted(receipt),
+            )
+            .map(|label| format!("{label} · reçu {state_text}"))
+        }
+        BackendUpdate::CommandRefused { command_id, error } => {
+            let detail = refusal_text(&error);
+            settle(
+                &mut state.spaces.overview,
+                command_id,
+                CommandOutcome::Refused(error),
+            )
+            .map(|label| format!("{label} · refusée par le daemon : {detail}"))
+        }
+        BackendUpdate::CommandNotSent { command_id, reason } => settle(
+            &mut state.spaces.overview,
+            command_id,
+            CommandOutcome::NotSent {
+                reason: reason.clone(),
+            },
+        )
+        .map(|label| format!("{label} · non émise : {reason}")),
+        BackendUpdate::CommandOutcomeUnknown { command_id, reason } => settle(
+            &mut state.spaces.overview,
+            command_id,
+            CommandOutcome::OutcomeUnknown {
+                reason: reason.clone(),
+            },
+        )
+        .map(|label| format!("{label} · issue incertaine : {reason}")),
+        _ => None,
+    };
+    if let Some(message) = message {
+        state.push_notification(&message);
+    }
+}
+
+fn short_id(id: Uuid) -> String {
+    id.simple().to_string().chars().take(8).collect()
+}
+
+fn receipt_state(state: ReceiptState) -> &'static str {
+    match state {
+        ReceiptState::Accepted => "accepted",
+        ReceiptState::Completed => "completed",
+        ReceiptState::Blocked => "blocked",
+        ReceiptState::Rejected => "rejected",
+        _ => "d'état inconnu",
+    }
+}
+
+/// Refus du daemon restitué tel quel : code, raison typée, classe de reprise, message.
+fn refusal_text(error: &IpcError) -> String {
+    let reason = error.reason_code.map_or_else(
+        || String::from("sans raison typée"),
+        |code| code.to_string(),
+    );
+    let revision = error.current_revision.map_or_else(String::new, |revision| {
+        format!(" · révision courante {revision}")
+    });
+    format!(
+        "{} ({reason}, retry {}) {}{revision}",
+        error.code, error.retry_class, error.message
+    )
+}
+
+fn project_row(project: &ProjectEntry) -> String {
+    format!(
+        "{} {}  {}  rev {}",
+        short_id(project.project_id.as_uuid()),
+        project.name,
+        project.state,
+        project.revision.as_u64()
+    )
+}
+
+fn mission_row(mission: &MissionEntry, followed: Option<&FollowedCommand>) -> String {
+    let pending = followed
+        .filter(|followed| followed.mission_id == mission.mission_id)
+        .map_or_else(String::new, |followed| {
+            format!("  [{}]", followed.request_marker())
+        });
+    format!(
+        "{} {}  rev {}{pending}",
+        short_id(mission.mission_id.as_uuid()),
+        mission.state,
+        mission.revision.as_u64()
+    )
+}
+
+fn command_line(followed: Option<&FollowedCommand>) -> String {
+    let Some(followed) = followed else {
+        return String::from("Commande : aucune demande de cette TUI pour cette mission");
+    };
+    format!(
+        "Commande : {} · {}",
+        followed.action.command_type(),
+        followed.outcome.label(followed.action)
+    )
+}
+
+fn read_line(state: &TuiState) -> String {
+    let ov = &state.spaces.overview;
+    let base = match &ov.read {
+        OverviewRead::Unread => String::from("Overview : aucune lecture du daemon"),
+        OverviewRead::Loaded => format!(
+            "À jour : {} projets · {} missions · lecture {}",
+            ov.projects.len(),
+            ov.missions.len(),
+            last_read(ov)
+        ),
+        OverviewRead::Failed { detail } => {
+            format!(
+                "Lecture en échec : {detail} · affichage : {}",
+                last_read(ov)
+            )
+        }
+    };
+    let filter = state.filter_query.trim();
+    if filter.is_empty() {
+        base
+    } else {
+        format!("{base} · filtre « {filter} »")
+    }
+}
+
+fn last_read(ov: &OverviewState) -> String {
+    ov.watermark.map_or_else(
+        || String::from("sans curseur"),
+        |cursor| format!("seq {}", cursor.sequence.as_u64()),
+    )
+}
+
+fn read_style(state: &TuiState) -> Style {
+    match state.spaces.overview.read {
+        OverviewRead::Failed { .. } => Style::default().add_modifier(Modifier::REVERSED),
+        _ => Style::default(),
+    }
+}
+
+fn hints_line() -> String {
+    String::from("p: pause · i: détail · ?: aide")
+}
+
+fn detail_lines(state: &TuiState) -> Vec<Line<'static>> {
+    match state.spaces.overview.pane {
+        OverviewPane::Projects => project_detail(state),
+        OverviewPane::Missions => mission_detail(state),
+    }
+}
+
+fn project_detail(state: &TuiState) -> Vec<Line<'static>> {
+    let ov = &state.spaces.overview;
+    let Some(project) = selected_project(ov, state.filter_query.as_str()) else {
+        return vec![Line::from(String::from("Aucun projet lu"))];
+    };
+    let count = ov
+        .missions
+        .iter()
+        .filter(|mission| mission.project_id == project.project_id)
+        .count();
+    vec![
+        Line::from(format!("Projet {}", project.project_id.as_uuid())),
+        Line::from(format!(
+            "Nom : {} · état lu : {} · révision {}",
+            project.name,
+            project.state,
+            project.revision.as_u64()
+        )),
+        Line::from(format!("Missions de ce projet : {count}")),
+    ]
+}
+
+fn mission_detail(state: &TuiState) -> Vec<Line<'static>> {
+    let ov = &state.spaces.overview;
+    let Some(mission) = selected_mission(ov, state.filter_query.as_str()) else {
+        return vec![Line::from(String::from("Aucune mission lue"))];
+    };
+    let followed = ov
+        .followed
+        .as_ref()
+        .filter(|followed| followed.mission_id == mission.mission_id);
+    let mut lines = vec![
+        Line::from(format!("Mission {}", mission.mission_id.as_uuid())),
+        Line::from(format!(
+            "État lu : {} · révision {} · projet {} · goal : {}",
+            mission.state,
+            mission.revision.as_u64(),
+            short_id(mission.project_id.as_uuid()),
+            mission.goal_id.as_deref().unwrap_or("aucun")
+        )),
+        Line::from(command_line(followed)),
+    ];
+    if let Some(followed) = followed {
+        lines.push(Line::from(format!(
+            "command_id {} · expected_revision {}",
+            followed.envelope.command_id,
+            followed.envelope.expected_revision.as_u64()
+        )));
+    }
+    lines
+}
+
+fn passes_filter(filter: &str, id: &str, extra: &[&str]) -> bool {
+    let needle = filter.trim().to_lowercase();
+    needle.is_empty()
+        || id.to_lowercase().contains(&needle)
+        || extra
+            .iter()
+            .any(|field| field.to_lowercase().contains(&needle))
+}
+
+fn visible_projects<'a>(ov: &'a OverviewState, filter: &str) -> Vec<&'a ProjectEntry> {
+    ov.projects
+        .iter()
+        .filter(|project| {
+            passes_filter(
+                filter,
+                &project.project_id.to_string(),
+                &[project.name.as_str(), project.state.as_str()],
+            )
+        })
+        .collect()
+}
+
+fn visible_missions<'a>(ov: &'a OverviewState, filter: &str) -> Vec<&'a MissionEntry> {
+    ov.missions
+        .iter()
+        .filter(|mission| in_scope(ov, mission))
+        .filter(|mission| {
+            passes_filter(
+                filter,
+                &mission.mission_id.to_string(),
+                &[mission.state.as_str()],
+            )
+        })
+        .collect()
+}
+
+fn selected_project<'a>(ov: &'a OverviewState, filter: &str) -> Option<&'a ProjectEntry> {
+    let selected = ov.selected_project?;
+    visible_projects(ov, filter)
+        .into_iter()
+        .find(|project| project.project_id == selected)
+}
+
+fn selected_mission<'a>(ov: &'a OverviewState, filter: &str) -> Option<&'a MissionEntry> {
+    let selected = ov.selected_mission?;
+    visible_missions(ov, filter)
+        .into_iter()
+        .find(|mission| mission.mission_id == selected)
+}
+
+/// Demande une transition de mission pour la mission sélectionnée, à cible visible : l'enveloppe
+/// d'origine est construite une seule fois, à la création de l'intention.
+fn request(state: &mut TuiState, action: MissionAction, transport: Transport<'_>) -> KeyFlow {
+    if !matches!(state.connection, ConnectionBanner::Connected { .. }) {
+        state.status_line =
+            String::from("Hors connexion : commande non émise, aucune soumission silencieuse");
+        return KeyFlow::Handled;
+    }
+    if let Some(followed) = &state.spaces.overview.followed
+        && matches!(followed.outcome, CommandOutcome::AwaitingReceipt)
+    {
+        state.status_line = format!(
+            "{} · mission {}",
+            followed.outcome.label(followed.action),
+            short_id(followed.mission_id.as_uuid())
+        );
+        return KeyFlow::Handled;
+    }
+    let target = selected_mission(&state.spaces.overview, state.filter_query.as_str())
+        .map(|mission| (mission.mission_id, mission.project_id, mission.revision));
+    let Some((mission_id, project_id, revision)) = target else {
+        state.status_line = String::from("Aucune mission sélectionnée : rien à demander");
+        return KeyFlow::Handled;
+    };
+    let Some(lineage) = state.authority_generation else {
+        state.status_line =
+            String::from("Lignée d'autorité inconnue (Hello non reçu) : commande non émise");
+        return KeyFlow::Handled;
+    };
+    let envelope = mission_transition_envelope(
+        action.command_type(),
+        mission_id,
+        project_id,
+        revision,
+        lineage,
+    );
+    let emission = emit(
+        transport,
+        BackendCommand::SendCommand {
+            envelope: envelope.clone(),
+        },
+    );
+    let ov = &mut state.spaces.overview;
+    match emission {
+        Emission::Sent => {
+            ov.followed = Some(FollowedCommand {
+                action,
+                mission_id,
+                envelope,
+                outcome: CommandOutcome::AwaitingReceipt,
+            });
+            state.status_line = format!(
+                "{} : mission {} (rév {revision}) · en attente du reçu",
+                action.request_label(),
+                short_id(mission_id.as_uuid())
+            );
+        }
+        Emission::NoTransport => {
+            state.status_line = String::from("Aucun worker I/O relié : commande non émise");
+        }
+        Emission::QueueClosed => {
+            state.status_line = String::from("File I/O saturée ou fermée : commande non émise");
+        }
+    }
+    KeyFlow::Handled
+}
+
+/// Offre à l'espace Overview les touches qui lui sont propres, en mode navigation.
+pub(super) fn handle_navigation_key(
+    state: &mut TuiState,
+    key: KeyEvent,
+    transport: Transport<'_>,
+) -> KeyFlow {
+    let plain = !key
+        .modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+    match key.code {
+        KeyCode::Char('p') if plain => request(state, MissionAction::Pause, transport),
+        _ => KeyFlow::Unhandled,
+    }
+}
+
+/// Lignes courtes d'une liste, avec la sélection marquée.
+struct Rows<'a> {
+    title: String,
+    selected: Option<usize>,
+    items: &'a [String],
+    focused: bool,
+}
+
+fn draw_rows(frame: &mut Frame<'_>, area: Rect, view: Rows<'_>, caps: &TerminalCapabilities) {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_set(border_set(caps.ascii_only))
+        .border_style(focus_style(view.focused, caps.no_color))
+        .title(view.title);
+    let inner = block.inner(area);
+    let height = usize::from(inner.height);
+    let start = view
+        .selected
+        .map_or(0, |index| index.saturating_sub(height / 2));
+    let items: Vec<ListItem<'_>> = if view.items.is_empty() {
+        vec![ListItem::new(fit("(aucun)", inner.width, caps))]
+    } else {
+        view.items
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(height)
+            .map(|(index, row)| {
+                let selected = Some(index) == view.selected;
+                let prefix = if selected { "> " } else { "  " };
+                let style = if selected && view.focused {
+                    Style::default().add_modifier(Modifier::REVERSED)
+                } else {
+                    Style::default()
+                };
+                ListItem::new(fit(&format!("{prefix}{row}"), inner.width, caps)).style(style)
+            })
+            .collect()
+    };
+    frame.render_widget(List::new(items).block(block), area);
+}
+
+fn draw_projects(frame: &mut Frame<'_>, area: Rect, state: &TuiState, projects: &[&ProjectEntry]) {
+    let ov = &state.spaces.overview;
+    let selected = projects
+        .iter()
+        .position(|project| Some(project.project_id) == ov.selected_project);
+    let rows: Vec<String> = projects
+        .iter()
+        .map(|project| project_row(project))
+        .collect();
+    let title = format!(" Projets ({}/{}) ", projects.len(), ov.projects.len());
+    draw_rows(
+        frame,
+        area,
+        Rows {
+            title,
+            selected,
+            items: &rows,
+            focused: ov.pane == OverviewPane::Projects,
+        },
+        &state.capabilities,
+    );
+}
+
+fn draw_missions(frame: &mut Frame<'_>, area: Rect, state: &TuiState, missions: &[&MissionEntry]) {
+    let ov = &state.spaces.overview;
+    let caps = &state.capabilities;
+    let selected = missions
+        .iter()
+        .position(|mission| Some(mission.mission_id) == ov.selected_mission);
+    let rows: Vec<String> = missions
+        .iter()
+        .map(|mission| mission_row(mission, ov.followed.as_ref()))
+        .collect();
+    let total = ov
+        .missions
+        .iter()
+        .filter(|mission| in_scope(ov, mission))
+        .count();
+    let scope = selected_project(ov, state.filter_query.as_str()).map_or_else(
+        || String::from("tous projets"),
+        |project| fit(&project.name, 28, caps),
+    );
+    let title = format!(" Missions · {scope} ({}/{total}) ", missions.len());
+    draw_rows(
+        frame,
+        area,
+        Rows {
+            title,
+            selected,
+            items: &rows,
+            focused: ov.pane == OverviewPane::Missions,
+        },
+        caps,
+    );
+}
+
+fn draw_lists(frame: &mut Frame<'_>, area: Rect, state: &TuiState, compact: bool) {
+    let ov = &state.spaces.overview;
+    let filter = state.filter_query.as_str();
+    let projects = visible_projects(ov, filter);
+    let missions = visible_missions(ov, filter);
+    if compact {
+        match ov.pane {
+            OverviewPane::Projects => draw_projects(frame, area, state, &projects),
+            OverviewPane::Missions => draw_missions(frame, area, state, &missions),
+        }
+        return;
+    }
+    let columns = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(38), Constraint::Percentage(62)])
+        .split(area);
+    if let Some(left) = columns.first().copied() {
+        draw_projects(frame, left, state, &projects);
+    }
+    if let Some(right) = columns.get(1).copied() {
+        draw_missions(frame, right, state, &missions);
+    }
+}
+
+fn draw_detail(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
+    let subject = match state.spaces.overview.pane {
+        OverviewPane::Projects => "Projet",
+        OverviewPane::Missions => "Mission",
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_set(border_set(state.capabilities.ascii_only))
+        .title(format!(" {subject} (i: masquer) "));
+    frame.render_widget(
+        Paragraph::new(detail_lines(state))
+            .block(block)
+            .wrap(Wrap { trim: true }),
+        area,
+    );
+}
+
+/// Dessine le corps de l'espace Overview : fraîcheur, listes, fiche de la sélection, raccourcis.
+pub(super) fn draw(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
+    let compact = area.width < 100 || area.height < 30;
+    let detail = if state.inspector_open {
+        Constraint::Length(if compact { 8 } else { 10 })
+    } else {
+        Constraint::Length(0)
+    };
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Min(6),
+            detail,
+            Constraint::Length(1),
+        ])
+        .split(area);
+    let Some(read_area) = rows.first().copied() else {
+        return;
+    };
+    let Some(lists_area) = rows.get(1).copied() else {
+        return;
+    };
+    let Some(detail_area) = rows.get(2).copied() else {
+        return;
+    };
+    let Some(hints_area) = rows.get(3).copied() else {
+        return;
+    };
+
+    frame.render_widget(
+        Paragraph::new(read_line(state)).style(read_style(state)),
+        read_area,
+    );
+    draw_lists(frame, lists_area, state, compact);
+    if state.inspector_open {
+        draw_detail(frame, detail_area, state);
+    }
+    frame.render_widget(Paragraph::new(hints_line()), hints_area);
+}
+
+/// Même contenu que les panneaux, en lecture linéaire.
+pub(super) fn linear_lines(state: &TuiState) -> Vec<Line<'static>> {
+    let ov = &state.spaces.overview;
+    let filter = state.filter_query.as_str();
+    let marker = |selected: bool| if selected { "> " } else { "  " };
+    let mut lines = vec![Line::from(read_line(state))];
+    let projects = visible_projects(ov, filter);
+    lines.push(Line::from(format!(
+        "Projets lus : {} ({} affichés)",
+        ov.projects.len(),
+        projects.len()
+    )));
+    for project in &projects {
+        lines.push(Line::from(format!(
+            "{}{}",
+            marker(Some(project.project_id) == ov.selected_project),
+            project_row(project)
+        )));
+    }
+    let missions = visible_missions(ov, filter);
+    lines.push(Line::from(format!(
+        "Missions affichées : {}",
+        missions.len()
+    )));
+    for mission in &missions {
+        lines.push(Line::from(format!(
+            "{}{}",
+            marker(Some(mission.mission_id) == ov.selected_mission),
+            mission_row(mission, ov.followed.as_ref())
+        )));
+    }
+    lines.extend(detail_lines(state));
+    lines
+}
