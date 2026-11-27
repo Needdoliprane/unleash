@@ -1365,6 +1365,20 @@ async fn handle_command_frame(
                 return false;
             }
         }
+    } else if cmd.command_type == "ValidateWorkflowDraft" {
+        match crate::workflow_validation_service::commit(
+            Arc::clone(&state.store),
+            session.clone(),
+            cmd.clone(),
+        )
+        .await
+        {
+            Ok(outcome) => (outcome, 0, None, None),
+            Err(ipc) => {
+                let _ = write_json_frame_timeout(stream, &ipc, RESPONSE_WRITE_TIMEOUT).await;
+                return false;
+            }
+        }
     } else if is_provider_profile_command(&cmd) {
         let committed = if cmd.command_type == "SetProviderProfile" {
             crate::provider_profile_service::commit(
