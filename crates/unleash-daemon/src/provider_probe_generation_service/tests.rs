@@ -8,13 +8,17 @@ use super::{
 };
 use crate::auth::{AuthenticatedSession, Capability};
 use crate::broker_activity::BrokerActivity;
+use crate::ipc::DaemonRuntimeState;
+use crate::provider_service_evaluation::{ManagedProviderServiceHosts, ProviderServiceLaunchError};
+use crate::subscriptions::{InternalEventSubscription, SubscriptionHub};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicUsize, Ordering},
+    Arc, Mutex, RwLock,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
-use tokio::sync::watch;
+use std::time::Duration;
+use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore, mpsc, watch};
 use unleash_action_broker::{
     ActionBrokerError, ActionExecutionFailure, ActionExecutionResult, ActionExecutorPort,
     ActionIntent, AuthorizationDecision, AuthorizationOutcome, BoxFuture,
@@ -33,7 +37,7 @@ use unleash_model_router::{
     transport::BrokerDispatch,
 };
 use unleash_protocol::{
-    ClientKind, CommandEnvelope, EventCursor, ProtocolVersion, ProviderTestLimits,
+    ClientKind, CommandEnvelope, EventCursor, EventEnvelope, ProtocolVersion, ProviderTestLimits,
     ProviderTestPhase, ReceiptState, canonical_sha256,
 };
 use unleash_store::{
@@ -480,6 +484,152 @@ fn assert_placement_skips_generation(
 }
 
 #[test]
+fn t_f012_015_start_publishes_managed_generation_in_commit_order() -> TestResult {
+    let fixture = GenerationEnvironment::new()?;
+    let store = &fixture.store;
+    let caller = &fixture.caller;
+    let command = generation_command(store, caller)?;
+    let listener = recorded_service(store, caller)?;
+    let preparation = store.commit_provider_generation_preparation(&command, caller)?;
+    let cursor = preparation.receipt().event_cursor;
+    let probe = ProviderProbeId::from_uuid(command.aggregate_id);
+    let action = store
+        .inspect_provider_probe(probe)?
+        .ok_or("generation preparation missing")?
+        .context
+        .action_id;
+    assert!(store.inspect_broker_action(action)?.is_none());
+
+    let state = fixture.runtime_state(cursor)?;
+    let trace = Arc::new(AsyncMutex::new(GenerationStartEvents {
+        subscription: state.subscriptions.observe_internal(),
+        from: cursor,
+        probe,
+        delivered: Vec::new(),
+    }));
+    let activity = Arc::new(state.broker_activity.admit().ok_or("fixture broker closed")?);
+    let transport = fixture_generation_transport(
+        Arc::clone(store),
+        FixtureGenerationOutcome::ObservedAfterPublication(Arc::clone(&trace)),
+    );
+    fixture.clock.advance_ms(1);
+    let execution: Option<OllamaChatExecution> =
+        fixture.runtime.block_on(super::run_prepared_generation(
+            &state,
+            &command,
+            caller,
+            activity,
+            move |store: &UnleashStore, command: &CommandEnvelope, caller: &CallerAuthority| {
+                let evidence =
+                    store.stage_managed_provider_generation_placement(command, caller, listener)?;
+                Ok::<_, ProviderServiceLaunchError>(Some((evidence, transport)))
+            },
+        ))?;
+    let receipt = execution
+        .ok_or("prepared generation never reached the transport")?
+        .receipt?;
+    assert_eq!(receipt.action_id, action);
+    assert_eq!(receipt.state, ActionState::ObservedSuccess);
+
+    let delivered = fixture.runtime.block_on(async {
+        let mut trace = trace.lock().await;
+        trace.receive(5).await?;
+        tokio::select! {
+            biased;
+            _ = trace.subscription.next_batch() => {
+                return Err("generation subscriber closed or received an extra batch");
+            }
+            () = std::future::ready(()) => {}
+        }
+        Ok::<_, &'static str>(std::mem::take(&mut trace.delivered))
+    })?;
+    let [.., observed] = delivered.as_slice() else {
+        return Err("generation observation was not published".into());
+    };
+    assert_eq!(delivered.len(), 5);
+    assert_eq!(observed.event_type, "ActionObserved");
+    assert_eq!(observed.aggregate_id, action.as_uuid());
+    assert_eq!(
+        observed.payload.get("dispatch_id"),
+        Some(&json!(receipt.dispatch_id))
+    );
+    assert_eq!(
+        observed.payload.get("evaluation_id"),
+        Some(&json!(receipt.evaluation_id))
+    );
+    assert_eq!(
+        observed.payload.get("output_digest"),
+        Some(&json!(receipt.output_digest))
+    );
+    let ReadEventsOutcome::Events { events, .. } =
+        store.read_events(cursor.stream_id, cursor.sequence, 64, None)?
+    else {
+        return Err("generation journal stream unavailable".into());
+    };
+    assert_eq!(delivered, events);
+    assert_probe_reservation_released(store, probe)
+}
+
+struct GenerationStartEvents {
+    subscription: InternalEventSubscription,
+    from: EventCursor,
+    probe: ProviderProbeId,
+    delivered: Vec<EventEnvelope>,
+}
+
+impl GenerationStartEvents {
+    async fn receive(&mut self, count: usize) -> Result<(), &'static str> {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while self.delivered.len() < count {
+                let batch = self
+                    .subscription
+                    .next_batch()
+                    .await
+                    .map_err(|_| "generation subscription closed early")?;
+                self.delivered.extend(batch);
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| "generation journal events were not published")?
+    }
+
+    async fn before_exchange(
+        &mut self,
+        action: &BrokerActionSnapshot,
+        dispatch_id: DispatchId,
+    ) -> Result<(), &'static str> {
+        self.receive(4).await?;
+        let [requested, admitted, authorized, dispatched] = self.delivered.as_slice() else {
+            return Err("expected four live events before generation");
+        };
+        assert_eq!(requested.event_type, "ActionAuthorizationRequested");
+        assert_eq!(admitted.event_type, "ProviderProbeAdmitted");
+        assert_eq!(authorized.event_type, "ActionAuthorized");
+        assert_eq!(dispatched.event_type, "ActionDispatchCommitted");
+        assert_eq!(admitted.aggregate_id, self.probe.as_uuid());
+        for event in [requested, authorized, dispatched] {
+            assert_eq!(event.aggregate_id, action.action_id.as_uuid());
+            assert_eq!(
+                event.payload.get("evaluation_id"),
+                Some(&json!(action.evaluation_id))
+            );
+        }
+        assert_eq!(
+            dispatched.payload.get("dispatch_id"),
+            Some(&json!(dispatch_id))
+        );
+        let mut previous = self.from.sequence;
+        for event in &self.delivered {
+            assert_eq!(event.stream_id, self.from.stream_id);
+            assert!(event.sequence > previous);
+            previous = event.sequence;
+        }
+        Ok(())
+    }
+}
+
+#[test]
 fn t_f012_015_staged_generation_retains_unknown_receipt_and_reservation() -> TestResult {
     assert_generation_unknown_is_durable(FixtureGenerationOutcome::OutcomeUnknown)
 }
@@ -760,8 +910,21 @@ impl ActionExecutorPort for GenerationDispatchExecutor {
 
 enum FixtureGenerationOutcome {
     Observed,
+    ObservedAfterPublication(Arc<AsyncMutex<GenerationStartEvents>>),
     OutcomeUnknown,
     OutcomeUnknownAfterStaging,
+}
+
+impl FixtureGenerationOutcome {
+    async fn observe_live_dispatch(&self, action: &BrokerActionSnapshot, dispatch_id: DispatchId) {
+        if let Self::ObservedAfterPublication(trace) = self {
+            let published = trace.lock().await.before_exchange(action, dispatch_id).await;
+            assert!(
+                published.is_ok(),
+                "the live subscriber must see the dispatch before the exchange: {published:?}"
+            );
+        }
+    }
 }
 
 struct GenerationObservationExecutor {
@@ -826,6 +989,9 @@ impl ActionExecutorPort for GenerationObservationExecutor {
             if matches!(self.outcome, FixtureGenerationOutcome::OutcomeUnknown) {
                 return Err(unknown());
             }
+            self.outcome
+                .observe_live_dispatch(&self.authorized, dispatch_id)
+                .await;
             let (native, outcome) = fixture_generation_observation(
                 intent.action_id,
                 dispatch_id,
@@ -1050,17 +1216,15 @@ impl GenerationFixture {
     }
 }
 
-struct StagedGenerationFixture {
+struct GenerationEnvironment {
     runtime: tokio::runtime::Runtime,
     store: Arc<UnleashStore>,
     clock: ManualClock,
-    command: CommandEnvelope,
     caller: CallerAuthority,
-    evidence: Uuid,
-    _directory: tempfile::TempDir,
+    directory: tempfile::TempDir,
 }
 
-impl StagedGenerationFixture {
+impl GenerationEnvironment {
     fn new() -> TestResult<Self> {
         // The writer's synchronous calls, including Drop, must run outside Tokio.
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -1076,7 +1240,77 @@ impl StagedGenerationFixture {
             role: CallerRole::HumanOperator,
         };
         configure_profile(&runtime, &store, &caller)?;
-        let command = prepare_generation(&store, &caller)?;
+        Ok(Self {
+            runtime,
+            store,
+            clock,
+            caller,
+            directory,
+        })
+    }
+
+    fn runtime_state(&self, cursor: EventCursor) -> TestResult<Arc<DaemonRuntimeState>> {
+        let daemon = self.store.daemon_state()?;
+        let config = crate::DaemonConfig::default();
+        let rendezvous_dir = self.directory.path().to_path_buf();
+        let (drain_started_tx, _) = watch::channel(false);
+        let (stop_tx, _) = mpsc::channel(1);
+        assert_eq!(daemon.stream_id, cursor.stream_id);
+        Ok(Arc::new(DaemonRuntimeState {
+            rendezvous_dir: rendezvous_dir.clone(),
+            terminal_children: Mutex::new(Vec::new()),
+            terminal_host_launcher: config.terminal_host_launcher,
+            broker_activity: BrokerActivity::new(),
+            invocation_workers: crate::managed_workers::ManagedWorkers::default(),
+            provider_service_hosts: ManagedProviderServiceHosts::new(rendezvous_dir),
+            store: Arc::clone(&self.store),
+            authority_generation: daemon.authority_generation,
+            daemon_epoch: daemon.daemon_epoch,
+            daemon_instance_id: daemon.daemon_instance_id,
+            stream_id: daemon.stream_id,
+            mode: Arc::new(RwLock::new(daemon.mode)),
+            browser_search_paths: Default::default(),
+            auth_verifier: config.auth_verifier,
+            post_commit_hook: None,
+            subscriptions: SubscriptionHub::new(config.subscriber_queue_capacity),
+            last_published_seq: AsyncMutex::new(Some((cursor.stream_id, cursor.sequence.as_u64()))),
+            subscriber_write_timeout: config.subscriber_write_timeout,
+            in_flight_mutations: Arc::new(Semaphore::new(1)),
+            conn_permits: Arc::new(Semaphore::new(1)),
+            accepting: AtomicBool::new(true),
+            shutdown_notify: Arc::new(Notify::new()),
+            drain_started_tx,
+            stop_tx,
+        }))
+    }
+}
+
+struct StagedGenerationFixture {
+    runtime: tokio::runtime::Runtime,
+    store: Arc<UnleashStore>,
+    clock: ManualClock,
+    command: CommandEnvelope,
+    caller: CallerAuthority,
+    evidence: Uuid,
+    _directory: tempfile::TempDir,
+}
+
+impl StagedGenerationFixture {
+    fn new() -> TestResult<Self> {
+        let GenerationEnvironment {
+            runtime,
+            store,
+            clock,
+            caller,
+            directory,
+        } = GenerationEnvironment::new()?;
+        let command = generation_command(&store, &caller)?;
+        store.commit_provider_generation_preparation(&command, &caller)?;
+        store
+            .commit_provider_generation_authorizing(&command, &caller, |record, isolation| {
+                authorizing(&store, record, isolation)
+            })?
+            .ok_or("fixture generation intention not committed")?;
         let listener = recorded_service(&store, &caller)?;
         let evidence =
             store.stage_managed_provider_generation_placement(&command, &caller, listener)?;
@@ -1140,10 +1374,7 @@ fn configure_profile(
     Ok(())
 }
 
-fn prepare_generation(
-    store: &UnleashStore,
-    caller: &CallerAuthority,
-) -> TestResult<CommandEnvelope> {
+fn generation_command(store: &UnleashStore, caller: &CallerAuthority) -> TestResult<CommandEnvelope> {
     let authority = store.active_authority_generation()?;
     let pool = ExecutionPoolSettings::default();
     let settings = envelope(
@@ -1215,7 +1446,7 @@ fn prepare_generation(
             mandate: grant,
         },
     )?;
-    let command = envelope(
+    envelope(
         store,
         caller,
         23,
@@ -1225,14 +1456,7 @@ fn prepare_generation(
             "profile_id":PROFILE_ID,"profile_version":1,"phase":"generation_probe",
             "locality":"local_only","capability_set":["text"],"limits":limits,"mandate_ref":mandate,
         }),
-    )?;
-    store.commit_provider_generation_preparation(&command, caller)?;
-    store
-        .commit_provider_generation_authorizing(&command, caller, |record, isolation| {
-            authorizing(store, record, isolation)
-        })?
-        .ok_or("fixture generation intention not committed")?;
-    Ok(command)
+    )
 }
 
 fn recorded_service(
