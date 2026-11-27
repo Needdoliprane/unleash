@@ -12,6 +12,7 @@ description = "OVPT Unleash — Machine d'état pure, dispatch, contrats et Work
 workspace = true
 
 [dependencies]
+jsonschema.workspace = true
 unleash-domain.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
@@ -19,5 +20,4 @@ serde_jcs.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
-jsonschema.workspace = true
 proptest.workspace = true
