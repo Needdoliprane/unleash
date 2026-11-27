@@ -277,7 +277,7 @@ fn t_f007_validation_registry_snapshot_lists_eligible_published_versions() {
             .unwrap(),
         expected
     );
-    store.shutdown().unwrap();
+    fixture.store.shutdown().unwrap();
 }
 
 fn create_other_registry_project(fixture: &Fixture, actor_id: ActorId) -> ProjectId {
