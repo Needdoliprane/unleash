@@ -24,6 +24,7 @@ use unleash_action_broker::{
     ActionIntent, AuthorizationDecision, AuthorizationOutcome, BoxFuture,
     PlatformKeyringSecretStore, ResolvedSecret,
 };
+use unleash_browser::LocalInventorySearchPaths;
 use unleash_domain::{
     ActionId, ActionState, ActorId, CommandId, DataLocality, DispatchId, MicrosAmount,
     ProviderProbeId, ReceiptId, RequestId, ReservationId, Revision, Sha256Digest, TimestampMs,
@@ -594,7 +595,7 @@ impl GenerationStartEvents {
                     .subscription
                     .next_batch()
                     .await
-                    .map_err(|_| "generation subscription closed early")?;
+                    .map_err(|()| "generation subscription closed early")?;
                 self.delivered.extend(batch);
             }
             Ok(())
@@ -1282,7 +1283,7 @@ impl GenerationEnvironment {
             daemon_instance_id: daemon.daemon_instance_id,
             stream_id: daemon.stream_id,
             mode: Arc::new(RwLock::new(daemon.mode)),
-            browser_search_paths: Default::default(),
+            browser_search_paths: LocalInventorySearchPaths::default(),
             auth_verifier: config.auth_verifier,
             post_commit_hook: None,
             subscriptions: SubscriptionHub::new(config.subscriber_queue_capacity),
