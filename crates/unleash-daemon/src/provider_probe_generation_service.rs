@@ -104,7 +104,7 @@ fn stage_owned_placement_if_ready(
     Ok(Some((evidence, observation)))
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 pub(crate) fn adopt_placement_if_ready(
     store: &UnleashStore,
     services: &ManagedProviderServiceHosts,
@@ -142,18 +142,20 @@ pub(crate) fn start(
                     &placement_state.provider_service_hosts,
                     command,
                     caller,
-                )? else {
+                )?
+                else {
                     return Ok(None);
                 };
-                let prepare = move |admission: &ManagedGenerationAdmission,
-                                    decision: &AuthorizationDecision| {
-                    prepare_native_generation(
-                        admission,
-                        decision,
-                        observation.endpoint(),
-                        observation.process_identity().clone(),
-                    )
-                };
+                let prepare =
+                    move |admission: &ManagedGenerationAdmission,
+                          decision: &AuthorizationDecision| {
+                        prepare_native_generation(
+                            admission,
+                            decision,
+                            observation.endpoint(),
+                            observation.process_identity().clone(),
+                        )
+                    };
                 Ok(Some(PlacedGeneration { evidence, prepare }))
             },
             execute_native_generation,

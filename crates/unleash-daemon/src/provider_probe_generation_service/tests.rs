@@ -1806,8 +1806,11 @@ impl StagedGenerationFixture {
             })?
             .ok_or("fixture generation intention not committed")?;
         let listener = recorded_service(&store, &caller)?;
-        let evidence =
-            store.stage_managed_provider_generation_placement(&command, &caller, listener.clone())?;
+        let evidence = store.stage_managed_provider_generation_placement(
+            &command,
+            &caller,
+            listener.clone(),
+        )?;
         Ok(Self {
             runtime,
             store,

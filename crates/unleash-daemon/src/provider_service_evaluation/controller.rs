@@ -213,10 +213,8 @@ impl ManagedProviderServiceHosts {
         &self,
         store: &UnleashStore,
         probe: &PreparedProviderProbe,
-    ) -> Result<
-        Option<(ManagedProviderListener, TcpListenerObservation)>,
-        ProviderServiceLaunchError,
-    > {
+    ) -> Result<Option<(ManagedProviderListener, TcpListenerObservation)>, ProviderServiceLaunchError>
+    {
         let probe = &probe.context;
         let candidates: Vec<_> = self
             .hosts
