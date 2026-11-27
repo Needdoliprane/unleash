@@ -2445,7 +2445,109 @@ async fn t_f003_005_daemon_turn_admits_the_queued_assignment() {
         panic!("the ready invocation should be admitted in the available slot");
     };
     assert_eq!(commit.unit, unit);
+    let _ = admitted_invocation_event_payload(store, id, pool, &commit).await;
+    finish(route).await;
+}
+
+// T-F003-005 — Relie la preuve publiée après AssignTask au tour explicite du banc.
+#[tokio::test]
+async fn t_f003_005_daemon_turn_admits_ipc_observed_assignment() {
+    use std::time::Duration;
+
+    use crate::execution_scheduler::ExecutionSchedulingInputs;
+    use unleash_store::{AdmissionOutcome, AdmissionUnit};
+
+    const POLICY: &str = "policy.observed-admission-turn";
+    const OBSERVATION_TIMEOUT: Duration = Duration::from_secs(3);
+    let mut route = route_with_role_policy(Some(POLICY)).await;
+    let preferred = configured_profile_reference(&mut route.client, &route.assign, PROFILE).await;
+    select_assignment_profile(&mut route, 0x5f03_0050, 0, &preferred).await;
+    publish_policy_version(
+        &mut route,
+        0x5f03_0051,
+        1,
+        POLICY,
+        &json!([preferred]),
+        &json!({
+            "max_llm_calls": 0,
+            "max_output_tokens": 0,
+            "max_cost_microusd": 0,
+            "max_duration_seconds": 60,
+        }),
+    )
+    .await;
+
+    let (invocation, queued) = assigned_invocation(&mut route, 0x5f03_0052).await;
+    assert_eq!(queued["state"], "queued");
+    assert_eq!(queued["attempts"], json!([]));
+    let id: InvocationId = invocation.parse().unwrap();
+    let unit = AdmissionUnit::Invocation(id);
+    let (snapshot, evidence) = tokio::time::timeout(OBSERVATION_TIMEOUT, async {
+        let mut poll = tokio::time::interval(Duration::from_millis(20));
+        loop {
+            poll.tick().await;
+            let snapshot = queued_observation_snapshot(&route.daemon, id).await;
+            let evidence = snapshot
+                .queued
+                .iter()
+                .find(|candidate| candidate.unit == unit && candidate.queued_at.is_some())
+                .and_then(|candidate| candidate.eligibility_evidence);
+            if let Some(evidence) = evidence {
+                break (snapshot, evidence);
+            }
+        }
+    })
+    .await
+    .expect("AssignTask must publish eligibility for its queued invocation");
+    let pool = snapshot.pool.pool_id;
+    assert!(!snapshot.pool.admissions_frozen);
+    assert!(snapshot.pool.current_occupation < snapshot.pool.effective_limit);
+
+    // The fixture permits no model calls and prepares no billable action.
+    let mut inputs = ExecutionSchedulingInputs::default();
+    inputs.budgets.insert(unit, Vec::new());
+    let outcome = route
+        .daemon
+        .run_invocation_admission_turn(pool, snapshot.token, inputs)
+        .await
+        .unwrap();
+    let AdmissionOutcome::Admitted(commit) = outcome else {
+        panic!("the tracked turn must admit the observed invocation");
+    };
+    assert_eq!(commit.unit, unit);
     let attempt_id = commit.attempt_id.unwrap();
+    let project = route.assign.project_id.unwrap();
+    let projection = route
+        .client
+        .query(&invocation_query(0x5f03_0053, project, &invocation))
+        .await
+        .unwrap()
+        .result;
+    assert_eq!(projection["invocation_id"], json!(id));
+    assert_eq!(projection["state"], "admitted");
+    let [attempt] = projection["attempts"].as_array().unwrap().as_slice() else {
+        panic!("GetInvocation must expose exactly one attempt");
+    };
+    assert_eq!(attempt["attempt_id"], json!(attempt_id));
+    assert_eq!(attempt["ordinal"], 1);
+    assert_eq!(attempt["state"], "admitted");
+
+    let store = Arc::clone(&route.daemon.test_runtime_state().store);
+    let payload = admitted_invocation_event_payload(store, id, pool, &commit).await;
+    assert_eq!(payload["eligibility_evidence_id"], json!(evidence));
+    finish(route).await;
+}
+
+/// Relit ensemble la tentative, sa place et l'événement engagé au curseur annoncé.
+async fn admitted_invocation_event_payload(
+    store: Arc<UnleashStore>,
+    id: InvocationId,
+    pool: unleash_domain::PoolId,
+    commit: &unleash_store::AdmissionCommit,
+) -> Value {
+    let attempt_id = commit.attempt_id.unwrap();
+    let reservation_id = commit.reservation_id;
+    let cursor = commit.event_cursor;
     tokio::task::spawn_blocking(move || {
         store
             .read_snapshot(|db, _| {
@@ -2468,25 +2570,21 @@ async fn t_f003_005_daemon_turn_admits_the_queued_assignment() {
                         id.to_string(),
                         attempt_id.to_string(),
                         pool.to_string(),
-                        commit.reservation_id.to_string(),
+                        reservation_id.to_string(),
                     ],
                     |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )?;
-                assert_eq!(stream, commit.event_cursor.stream_id.to_string());
-                assert_eq!(
-                    u64::try_from(sequence).unwrap(),
-                    commit.event_cursor.sequence.as_u64()
-                );
+                assert_eq!(stream, cursor.stream_id.to_string());
+                assert_eq!(u64::try_from(sequence).unwrap(), cursor.sequence.as_u64());
                 let payload: Value = serde_json::from_str(&payload).unwrap();
                 assert_eq!(payload["attempt_id"], json!(attempt_id));
-                assert_eq!(payload["reservation_id"], json!(commit.reservation_id));
-                Ok(())
+                assert_eq!(payload["reservation_id"], json!(reservation_id));
+                Ok(payload)
             })
-            .unwrap();
+            .unwrap()
     })
     .await
-    .unwrap();
-    finish(route).await;
+    .unwrap()
 }
 
 /// État de l'invocation, nombre de tentatives, occupation du pool et événements d'admission.
