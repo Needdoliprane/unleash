@@ -255,6 +255,11 @@ impl UnleashStore {
         let (preparation, material) = self.read_snapshot(|conn, _| {
             let daemon = current_daemon(conn, envelope)?;
             let slot = ready_assignment(conn, envelope, caller, assignee)?;
+            role_model_policy::require_task_allows_agent(
+                conn,
+                self.config(),
+                envelope.aggregate_id,
+            )?;
             let (hash, trigger, material) =
                 self.resolve_bundle(conn, &daemon, (envelope, caller, assignee), &slot)?;
             Ok((

@@ -18,7 +18,7 @@ use crate::{
     objects::read_verified_object_bytes_conn,
     policies_secrets::{SubjectKind, ensure_subject_not_blocked_tx, require_human_decider},
     provider_profiles::ConfiguredProviderProfile,
-    role_model_policy::PinnedRolePolicy,
+    role_model_policy::{PinnedRolePolicy, require_task_allows_agent},
 };
 
 pub(crate) const COMMAND: &str = "AssignTask";
@@ -346,6 +346,7 @@ fn read_binding(
     if row.task_state != "ready" || row.step_state != "ready" {
         return Err(invalid("task and workflow step must both be ready"));
     }
+    require_task_allows_agent(conn, config, envelope.aggregate_id)?;
     let project = envelope
         .project_id
         .ok_or_else(|| invalid("task project is required"))?;

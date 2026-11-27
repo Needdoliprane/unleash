@@ -22,6 +22,36 @@ use crate::{
     workflow_run_plan::{definition_model_policy, require_agent_task_allowed},
 };
 
+/// Check the workflow mode on the immutable definition retained by the run.
+pub(crate) fn require_definition_allows_agent(
+    conn: &Connection,
+    config: &StoreConfig,
+    definition_hash: Sha256Digest,
+    node: &str,
+) -> Result<(), StoreError> {
+    let definition = read_document(conn, config, definition_hash)?;
+    require_agent_task_allowed(definition_model_policy(&definition)?, node)
+}
+
+/// Resolve the guard from a task whose owner and revision have already been checked.
+pub(crate) fn require_task_allows_agent(
+    conn: &Connection,
+    config: &StoreConfig,
+    task_id: Uuid,
+) -> Result<(), StoreError> {
+    let (definition_hash, node): (String, String) = conn.query_row(
+        "SELECT w.content_hash,s.definition_node_id
+           FROM tasks t
+           JOIN step_instances s ON s.step_id=t.step_id AND s.run_id=t.run_id
+           JOIN workflow_runs r ON r.run_id=t.run_id AND r.mission_id=t.mission_id
+           JOIN workflow_versions w ON w.workflow_version_id=r.workflow_version_id
+          WHERE t.task_id=?1",
+        [task_id.to_string()],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    require_definition_allows_agent(conn, config, definition_hash.parse()?, &node)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PolicyRef {
@@ -243,7 +273,6 @@ impl ActivatedTask {
         generation_timeout_ms: u64,
     ) -> Result<ModelPolicyLimits, StoreError> {
         let definition = read_document(conn, config, self.definition_hash.parse()?)?;
-        require_agent_task_allowed(definition_model_policy(&definition)?, &self.node)?;
         let task = verify_task_node(&definition, &self.node, self.attempt)?;
         let budget = definition
             .get("budget")
