@@ -33,7 +33,9 @@ const RECONCILIATION: &[u8] =
 const ROWS: &[u8] = include_bytes!("../../../.claude/examples/automation-rows-workflow.json");
 
 fn id(value: &str) -> Identifier {
-    value.parse().unwrap_or_else(|e| panic!("identifiant `{value}` refusé : {e}"))
+    value
+        .parse()
+        .unwrap_or_else(|e| panic!("identifiant `{value}` refusé : {e}"))
 }
 
 fn vref(value: &str, version: u64) -> VersionRef {
@@ -60,26 +62,40 @@ fn decodes_feature_workflow_on_profile_v1() {
     assert_eq!(definition.schema_version(), "unleash.workflow.v1");
     assert_eq!(definition.workflow_id().as_str(), "workflow.feature");
     assert_eq!(definition.version().get(), 1);
-    assert_eq!(definition.name().as_str(), "Feature parallèle et intégration décidée");
+    assert_eq!(
+        definition.name().as_str(),
+        "Feature parallèle et intégration décidée"
+    );
     assert_eq!(definition.model_policy(), None);
 
-    let slots: Vec<&str> = definition.bindings().map(|(slot, _)| slot.as_str()).collect();
+    let slots: Vec<&str> = definition
+        .bindings()
+        .map(|(slot, _)| slot.as_str())
+        .collect();
     assert_eq!(slots, vec!["developer", "integrator", "leader"]);
     assert_eq!(
         definition.binding(&id("developer")),
-        Some(&Binding::Fixed { role: vref("role.repository.developer", 1) })
+        Some(&Binding::Fixed {
+            role: vref("role.repository.developer", 1)
+        })
     );
     assert_eq!(
         definition.binding(&id("integrator")),
         Some(&Binding::Late {
             level: Level::N,
-            capability_ceiling: vec![id("git.inspect"), id("git.integrate"), id("registry.search")],
+            capability_ceiling: vec![
+                id("git.inspect"),
+                id("git.integrate"),
+                id("registry.search")
+            ],
             contract_profile: vref("contract.repository.integrate", 1),
         })
     );
     assert_eq!(
         definition.binding(&id("leader")),
-        Some(&Binding::Fixed { role: vref("role.mission.leader", 1) })
+        Some(&Binding::Fixed {
+            role: vref("role.mission.leader", 1)
+        })
     );
 
     assert_eq!(definition.body().id().as_str(), "delivery");
@@ -125,7 +141,9 @@ fn decodes_feature_workflow_on_profile_v1() {
     assert_eq!(
         cases[0].when(),
         &Guard::Eq {
-            path: "/results/leader-check/outputs/decision".parse().expect("pointeur"),
+            path: "/results/leader-check/outputs/decision"
+                .parse()
+                .expect("pointeur"),
             value: text("accept"),
         }
     );
@@ -140,7 +158,9 @@ fn decodes_feature_workflow_on_profile_v1() {
     assert_eq!(
         definition.success_when(),
         &Guard::Eq {
-            path: "/results/delivery/outputs/integrated".parse().expect("pointeur"),
+            path: "/results/delivery/outputs/integrated"
+                .parse()
+                .expect("pointeur"),
             value: Scalar::Bool(true),
         }
     );
@@ -157,7 +177,8 @@ fn decodes_feature_workflow_on_profile_v1() {
 
 #[test]
 fn decodes_merge_only_workflow_on_profile_v1() {
-    let definition = decode_example(MERGE_ONLY).expect("merge-only-workflow.json se décode strictement");
+    let definition =
+        decode_example(MERGE_ONLY).expect("merge-only-workflow.json se décode strictement");
 
     assert_eq!(definition.profile(), Profile::V1);
     assert_eq!(definition.workflow_id().as_str(), "workflow.merge-only");
@@ -201,13 +222,23 @@ fn decodes_supervised_workflow_on_profile_v1_1() {
     };
     let steps: Vec<&Node> = report.steps().collect();
     let kinds: Vec<NodeKindName> = steps.iter().map(|step| step.kind_name()).collect();
-    assert_eq!(kinds, vec![NodeKindName::Action, NodeKindName::Task, NodeKindName::Choice]);
+    assert_eq!(
+        kinds,
+        vec![
+            NodeKindName::Action,
+            NodeKindName::Task,
+            NodeKindName::Choice
+        ]
+    );
 
     let NodeKind::Action(observe) = steps[0].kind() else {
         panic!("observe doit être une action");
     };
     assert_eq!(observe.operation(), &vref("demo.data.observe", 1));
-    assert_eq!(observe.contract_profile(), &vref("demo.contract.observe", 1));
+    assert_eq!(
+        observe.contract_profile(),
+        &vref("demo.contract.observe", 1)
+    );
     assert_eq!(observe.retry_policy(), RetryPolicy::ReadOnly);
     assert_eq!(
         observe.inputs().get("data_revision"),
@@ -216,26 +247,53 @@ fn decodes_supervised_workflow_on_profile_v1_1() {
         })
     );
 
-    let walk: Vec<&str> = definition.body().walk().map(|node| node.id().as_str()).collect();
-    assert_eq!(walk, vec!["supervised-report", "observe", "review", "decision", "render", "hold"]);
-    assert_eq!(definition.body().find(&id("hold")).map(Node::kind_name), Some(NodeKindName::Fail));
+    let walk: Vec<&str> = definition
+        .body()
+        .walk()
+        .map(|node| node.id().as_str())
+        .collect();
+    assert_eq!(
+        walk,
+        vec![
+            "supervised-report",
+            "observe",
+            "review",
+            "decision",
+            "render",
+            "hold"
+        ]
+    );
+    assert_eq!(
+        definition.body().find(&id("hold")).map(Node::kind_name),
+        Some(NodeKindName::Fail)
+    );
 
     let NodeKind::Choice(decision) = steps[2].kind() else {
         panic!("decision doit être un choix");
     };
     assert_eq!(decision.cases().count(), 1);
-    assert_eq!(decision.cases().next().map(|case| case.when().op()), Some(GuardOp::All));
+    assert_eq!(
+        decision.cases().next().map(|case| case.when().op()),
+        Some(GuardOp::All)
+    );
     assert_eq!(
         definition.success_when(),
         &Guard::Eq {
-            path: "/results/supervised-report/outputs/report_complete".parse().expect("pointeur"),
+            path: "/results/supervised-report/outputs/report_complete"
+                .parse()
+                .expect("pointeur"),
             value: Scalar::Bool(true),
         }
     );
 
     let budget = definition.budget();
     assert_eq!(budget.max_llm_calls().get(), 1);
-    assert_eq!(budget.max_concurrent_action_executions().map(|value| value.get()), Some(1));
+    assert_eq!(
+        budget
+            .max_concurrent_action_executions()
+            .map(|value| value.get()),
+        Some(1)
+    );
 }
 
 #[test]
@@ -262,7 +320,12 @@ fn decodes_reconciliation_workflow_on_profile_v1_1() {
     assert_eq!(budget.max_output_tokens().get(), 0);
     assert_eq!(budget.max_cost_microusd().get(), 0);
     assert_eq!(budget.max_agent_executions().get(), 0);
-    assert_eq!(budget.max_concurrent_action_executions().map(|value| value.get()), Some(1));
+    assert_eq!(
+        budget
+            .max_concurrent_action_executions()
+            .map(|value| value.get()),
+        Some(1)
+    );
 }
 
 #[test]
@@ -301,7 +364,11 @@ fn example_document(bytes: &[u8]) -> Value {
 fn assert_structure_error(document: &Value, pointer: &str, reason: &str) {
     let bytes = serde_json::to_vec(document).expect("définition JSON en mémoire");
     let error = decode(&bytes).expect_err("définition refusée");
-    let DecodeError::InvalidStructure { pointer: observed, reason: observed_reason } = error else {
+    let DecodeError::InvalidStructure {
+        pointer: observed,
+        reason: observed_reason,
+    } = error
+    else {
         panic!("diagnostic structurel attendu, reçu {error:?}");
     };
     assert_eq!((observed.as_str(), observed_reason), (pointer, reason));
@@ -311,7 +378,10 @@ fn assert_structure_error(document: &Value, pointer: &str, reason: &str) {
 fn rejects_malformed_json() {
     let errors: &[&[u8]] = &[b"{", b"{\"bad\":\"\xff\"}", b"{}{}"];
     for input in errors {
-        assert!(matches!(decode(input), Err(DecodeError::InvalidSyntax { line: 1, .. })));
+        assert!(matches!(
+            decode(input),
+            Err(DecodeError::InvalidSyntax { line: 1, .. })
+        ));
     }
 }
 
@@ -320,7 +390,10 @@ fn rejects_duplicate_key_in_literal_input() {
     let input = br#"{"body":{"inputs":{"literal":{"key":0,
         "\u006bey":1}}}}"#;
 
-    assert!(matches!(decode(input), Err(DecodeError::DuplicateKey { line: 2, .. })));
+    assert!(matches!(
+        decode(input),
+        Err(DecodeError::DuplicateKey { line: 2, .. })
+    ));
 }
 
 #[test]
@@ -342,7 +415,11 @@ fn rejects_unknown_schema_and_out_of_profile_node() {
     assert_structure_error(&document, "/schema_version", "type ou valeur hors profil");
 
     document["schema_version"] = json!("unleash.workflow.v1.1");
-    assert_structure_error(&document, "/body/kind", "variante de nœud étrangère au profil");
+    assert_structure_error(
+        &document,
+        "/body/kind",
+        "variante de nœud étrangère au profil",
+    );
 }
 
 #[test]
@@ -364,7 +441,10 @@ fn rejects_excessive_raw_json_depth() {
     let depth = MAX_JSON_DEPTH + 1;
     let bytes = format!("{}null{}", "[".repeat(depth), "]".repeat(depth));
 
-    assert!(matches!(decode(bytes.as_bytes()), Err(DecodeError::JsonDepth { line: 1, .. })));
+    assert!(matches!(
+        decode(bytes.as_bytes()),
+        Err(DecodeError::JsonDepth { line: 1, .. })
+    ));
 }
 
 #[test]
@@ -382,7 +462,11 @@ fn rejects_more_than_256_nodes() {
         .collect();
     document["body"] = json!({"id": "sequence", "kind": "sequence", "steps": steps});
 
-    assert_structure_error(&document, "/body/steps/255", "nombre total de nœuds excessif");
+    assert_structure_error(
+        &document,
+        "/body/steps/255",
+        "nombre total de nœuds excessif",
+    );
 }
 
 #[test]

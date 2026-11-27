@@ -171,49 +171,49 @@ pub enum Binding {
 /// Plafonds demandés par le workflow.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Budget {
-    max_duration_seconds: Counter<1, 2_592_000>,
-    max_step_activations: Counter<1, 100_000>,
-    max_llm_calls: Counter<0, 10_000>,
-    max_output_tokens: Counter<0, 10_000_000>,
-    max_cost_microusd: Counter<0, MAX_SAFE_INTEGER>,
-    max_agent_executions: Counter<0, 50>,
-    max_concurrent_action_executions: Option<Counter<0, 50>>,
+    duration_seconds: Counter<1, 2_592_000>,
+    step_activations: Counter<1, 100_000>,
+    llm_calls: Counter<0, 10_000>,
+    output_tokens: Counter<0, 10_000_000>,
+    cost_microusd: Counter<0, MAX_SAFE_INTEGER>,
+    agent_executions: Counter<0, 50>,
+    concurrent_action_executions: Option<Counter<0, 50>>,
 }
 
 impl Budget {
     /// Durée maximale du run en secondes.
     pub const fn max_duration_seconds(&self) -> Counter<1, 2_592_000> {
-        self.max_duration_seconds
+        self.duration_seconds
     }
 
     /// Plafond cumulé d'activations.
     pub const fn max_step_activations(&self) -> Counter<1, 100_000> {
-        self.max_step_activations
+        self.step_activations
     }
 
     /// Nombre maximal d'appels modèle.
     pub const fn max_llm_calls(&self) -> Counter<0, 10_000> {
-        self.max_llm_calls
+        self.llm_calls
     }
 
     /// Nombre maximal de tokens de sortie.
     pub const fn max_output_tokens(&self) -> Counter<0, 10_000_000> {
-        self.max_output_tokens
+        self.output_tokens
     }
 
     /// Coût maximal des appels modèle en micro-USD.
     pub const fn max_cost_microusd(&self) -> Counter<0, MAX_SAFE_INTEGER> {
-        self.max_cost_microusd
+        self.cost_microusd
     }
 
     /// Plafond d'invocations agentes simultanées.
     pub const fn max_agent_executions(&self) -> Counter<0, 50> {
-        self.max_agent_executions
+        self.agent_executions
     }
 
     /// Plafond de workers d'action simultanés dans les profils v1.1 et v1.2.
     pub const fn max_concurrent_action_executions(&self) -> Option<Counter<0, 50>> {
-        self.max_concurrent_action_executions
+        self.concurrent_action_executions
     }
 }
 

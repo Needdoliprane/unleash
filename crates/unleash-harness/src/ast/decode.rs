@@ -70,7 +70,9 @@ fn decode_bindings(
                 .map_err(|_| invalid(location.clone(), "identifiant de slot invalide"))?;
             let mut binding = Fields::new(value, location)?;
             let value = match binding.field("mode")? {
-                BindingMode::Fixed => Binding::Fixed { role: binding.field("role")? },
+                BindingMode::Fixed => Binding::Fixed {
+                    role: binding.field("role")?,
+                },
                 BindingMode::Late => decode_late_binding(&mut binding)?,
             };
             binding.finish()?;
@@ -104,23 +106,23 @@ fn decode_budget(
     model_policy: Option<ModelPolicy>,
 ) -> Result<Budget, DecodeError> {
     let budget = Budget {
-        max_duration_seconds: fields.field("max_duration_seconds")?,
-        max_step_activations: fields.field("max_step_activations")?,
-        max_llm_calls: fields.field("max_llm_calls")?,
-        max_output_tokens: fields.field("max_output_tokens")?,
-        max_cost_microusd: fields.field("max_cost_microusd")?,
-        max_agent_executions: fields.field("max_agent_executions")?,
-        max_concurrent_action_executions: if profile.supports_actions() {
+        duration_seconds: fields.field("max_duration_seconds")?,
+        step_activations: fields.field("max_step_activations")?,
+        llm_calls: fields.field("max_llm_calls")?,
+        output_tokens: fields.field("max_output_tokens")?,
+        cost_microusd: fields.field("max_cost_microusd")?,
+        agent_executions: fields.field("max_agent_executions")?,
+        concurrent_action_executions: if profile.supports_actions() {
             Some(fields.field("max_concurrent_action_executions")?)
         } else {
             None
         },
     };
     for (field, limit) in [
-        ("max_llm_calls", budget.max_llm_calls.get()),
-        ("max_output_tokens", budget.max_output_tokens.get()),
-        ("max_cost_microusd", budget.max_cost_microusd.get()),
-        ("max_agent_executions", budget.max_agent_executions.get()),
+        ("max_llm_calls", budget.llm_calls.get()),
+        ("max_output_tokens", budget.output_tokens.get()),
+        ("max_cost_microusd", budget.cost_microusd.get()),
+        ("max_agent_executions", budget.agent_executions.get()),
     ] {
         if !profile.supports_actions() && limit == 0 {
             return Err(fields.error_at(field, "plafond strictement positif en v1"));
@@ -152,7 +154,9 @@ impl Decoder {
         let id = fields.field("id")?;
         let kind = match fields.field("kind")? {
             NodeKindName::Task if self.model_policy == Some(ModelPolicy::Forbidden) => {
-                return Err(fields.error_at("kind", "nœud task interdit sous model_policy=forbidden"));
+                return Err(
+                    fields.error_at("kind", "nœud task interdit sous model_policy=forbidden")
+                );
             }
             NodeKindName::Task => NodeKind::Task(decode_task(&mut fields)?),
             NodeKindName::Sequence => NodeKind::Sequence(SequenceNode {
@@ -217,9 +221,16 @@ impl Decoder {
         if let Some(threshold) = required_successes
             && usize::try_from(threshold.get()).is_ok_and(|count| count > branches.len())
         {
-            return Err(fields.error_at("required_successes", "quorum supérieur au nombre de branches"));
+            return Err(fields.error_at(
+                "required_successes",
+                "quorum supérieur au nombre de branches",
+            ));
         }
-        Ok(ParallelNode { branches, join, required_successes })
+        Ok(ParallelNode {
+            branches,
+            join,
+            required_successes,
+        })
     }
 
     fn choice(&mut self, fields: &mut Fields, depth: usize) -> Result<ChoiceNode, DecodeError> {
@@ -245,7 +256,8 @@ impl Decoder {
         let inputs = inputs
             .into_iter()
             .map(|(name, value)| {
-                let input = self.action_input(Fields::new(value, property_pointer(&pointer, &name))?)?;
+                let input =
+                    self.action_input(Fields::new(value, property_pointer(&pointer, &name))?)?;
                 Ok((name, input))
             })
             .collect::<Result<BTreeMap<_, _>, DecodeError>>()?;
@@ -263,7 +275,9 @@ impl Decoder {
     fn action_input(&self, mut fields: Fields) -> Result<ActionInput, DecodeError> {
         let input = match fields.field("source")? {
             InputSource::Literal => ActionInput::Literal(fields.take("value")?),
-            InputSource::Path => ActionInput::Path { path: self.projection_path(&mut fields)? },
+            InputSource::Path => ActionInput::Path {
+                path: self.projection_path(&mut fields)?,
+            },
         };
         fields.finish()?;
         Ok(input)
@@ -283,7 +297,10 @@ impl Decoder {
         let after_batch = fields
             .entries
             .remove("after_batch")
-            .map(|value| self.node(value, fields.at("after_batch"), depth + 1).map(Box::new))
+            .map(|value| {
+                self.node(value, fields.at("after_batch"), depth + 1)
+                    .map(Box::new)
+            })
             .transpose()?;
         Ok(ForEachNode {
             items_path,
@@ -341,14 +358,18 @@ impl Decoder {
                 path: self.projection_path(&mut fields)?,
                 values: guard_values(&mut fields)?,
             },
-            GuardOp::Exists => Guard::Exists { path: self.projection_path(&mut fields)? },
+            GuardOp::Exists => Guard::Exists {
+                path: self.projection_path(&mut fields)?,
+            },
             GuardOp::All | GuardOp::Any => {
                 let pointer = fields.at("terms");
                 let terms = fields
                     .list("terms", 1, MAX_GUARD_TERMS)?
                     .into_iter()
                     .enumerate()
-                    .map(|(index, value)| self.guard(value, index_pointer(&pointer, index), depth + 1))
+                    .map(|(index, value)| {
+                        self.guard(value, index_pointer(&pointer, index), depth + 1)
+                    })
                     .collect::<Result<_, _>>()?;
                 if op == GuardOp::All {
                     Guard::All { terms }
@@ -393,13 +414,18 @@ fn decode_fail(fields: &mut Fields) -> Result<FailNode, DecodeError> {
     {
         return Err(fields.error_at("code", "code d'échec invalide"));
     }
-    Ok(FailNode { code, message: fields.field("message")? })
+    Ok(FailNode {
+        code,
+        message: fields.field("message")?,
+    })
 }
 
 fn guard_values(fields: &mut Fields) -> Result<Vec<Scalar>, DecodeError> {
     let values: Vec<Scalar> = fields.array("values", 1, MAX_GUARD_TERMS)?;
     if let Some(first) = values.first()
-        && values.iter().any(|value| discriminant(value) != discriminant(first))
+        && values
+            .iter()
+            .any(|value| discriminant(value) != discriminant(first))
     {
         return Err(fields.error_at("values", "liste de scalaires hétérogène"));
     }
@@ -428,7 +454,9 @@ impl Fields {
     }
 
     fn take(&mut self, name: &str) -> Result<Value, DecodeError> {
-        self.entries.remove(name).ok_or_else(|| self.error_at(name, "champ requis absent"))
+        self.entries
+            .remove(name)
+            .ok_or_else(|| self.error_at(name, "champ requis absent"))
     }
 
     fn field<T: DeserializeOwned>(&mut self, name: &str) -> Result<T, DecodeError> {
@@ -459,8 +487,9 @@ impl Fields {
             .into_iter()
             .enumerate()
             .map(|(index, value)| {
-                serde_json::from_value(value)
-                    .map_err(|_| invalid(index_pointer(&pointer, index), "type ou valeur hors profil"))
+                serde_json::from_value(value).map_err(|_| {
+                    invalid(index_pointer(&pointer, index), "type ou valeur hors profil")
+                })
             })
             .collect()
     }
