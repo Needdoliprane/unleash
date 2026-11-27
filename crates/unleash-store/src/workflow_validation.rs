@@ -4,28 +4,36 @@ use std::collections::HashSet;
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::Value;
-use unleash_domain::{ProjectId, Revision, Sha256Digest};
+use unleash_domain::{ProjectId, Revision, Sha256Digest, TimestampMs};
 use unleash_protocol::{
     CommandEnvelope, ReasonCode, ReceiptState, ValidateWorkflowDraftPayload,
     WorkflowValidationProjection, canonicalize_to_vec, parse_json_value_strict,
-    workflow_validation::WorkflowCatalogueSnapshotRef,
+    workflow_validation::{WorkflowCatalogueSnapshotRef, WorkflowValidationStatus},
 };
 use uuid::Uuid;
 
-use crate::commands::{AggregateKind, CommandMutation, CommitCommandRequest, ensure_creation_rev};
-use crate::{SnapshotProjection, StoreError, UnleashStore, workflow_draft};
+use crate::commands::{
+    AggregateKind, CommandMutation, CommitCommandRequest, CommitOutcome, ensure_creation_rev,
+};
+use crate::objects::{
+    PreparedObjectHandle, PublishObjectReferenceRequest, has_owned_preparation_pin,
+    object_relative_path, read_object_record_conn, tx_publish_object_reference,
+};
+use crate::{SnapshotProjection, StoreConfig, StoreError, UnleashStore, workflow_draft};
 
 pub(crate) const COMMAND: &str = "ValidateWorkflowDraft";
+const NORMALIZED_FIELD: &str = "normalized_digest";
 
 /// Lie les coordonnées du rapport au reçu avant toute recherche de rejeu.
 pub(crate) fn validate_identity(req: &CommitCommandRequest) -> Result<bool, StoreError> {
     let envelope = &req.envelope;
-    let CommandMutation::RecordWorkflowValidation { report, .. } = &req.mutation else {
-        return if envelope.command_type == COMMAND {
-            Err(invalid("Rapport de validation absent de la commande"))
-        } else {
-            Ok(false)
-        };
+    let report = match &req.mutation {
+        CommandMutation::RecordWorkflowValidation { report, .. }
+        | CommandMutation::RecordWorkflowValidationWithNormalizedObject { report, .. } => report,
+        _ if envelope.command_type == COMMAND => {
+            return Err(invalid("Rapport de validation absent de la commande"));
+        }
+        _ => return Ok(false),
     };
     let result_ref = format!("workflow-validation:{}", report.validation_report_id);
     if envelope.command_type != COMMAND
@@ -41,19 +49,46 @@ pub(crate) fn validate_identity(req: &CommitCommandRequest) -> Result<bool, Stor
     Ok(true)
 }
 
-/// Vérifie les formes JSON préparées avant d'ouvrir la transaction d'écriture.
+/// Vérifie les formes JSON et les coordonnées CAS préparées.
 pub(crate) fn verify_prepared(req: &CommitCommandRequest) -> Result<(), StoreError> {
-    let CommandMutation::RecordWorkflowValidation {
-        report,
-        catalogue_manifest_jcs,
-    } = &req.mutation
-    else {
-        return Ok(());
+    let (report, catalogue_manifest_jcs, normalized_object) = match &req.mutation {
+        CommandMutation::RecordWorkflowValidation {
+            report,
+            catalogue_manifest_jcs,
+        } => (report, catalogue_manifest_jcs, None),
+        CommandMutation::RecordWorkflowValidationWithNormalizedObject {
+            report,
+            catalogue_manifest_jcs,
+            normalized_object,
+        } => (report, catalogue_manifest_jcs, Some(normalized_object)),
+        _ => return Ok(()),
     };
     // La projection publique peut être construite directement par le producteur.
     serde_json::from_value::<WorkflowValidationProjection>(serde_json::to_value(report)?)
         .map_err(|_| invalid("Projection de rapport de validation invalide"))?;
-    validate_manifest_jcs(catalogue_manifest_jcs)
+    validate_manifest_jcs(catalogue_manifest_jcs)?;
+    if let Some(object) = normalized_object {
+        validate_normalized_object(report, object)?;
+    }
+    Ok(())
+}
+
+fn validate_normalized_object(
+    report: &WorkflowValidationProjection,
+    prepared: &PreparedObjectHandle,
+) -> Result<(), StoreError> {
+    if report.status != WorkflowValidationStatus::Valid
+        || report.normalized_digest != Some(prepared.object_hash)
+    {
+        return Err(invalid(
+            "Empreinte des octets normalisés différente du rapport",
+        ));
+    }
+    let path = object_relative_path(&prepared.object_hash, prepared.object_generation);
+    if prepared.relative_path != path {
+        return Err(invalid("Chemin incohérent pour l'objet normalisé"));
+    }
+    Ok(())
 }
 
 /// Revalide le brouillon et retient le rapport avec son manifeste dans la transaction du reçu.
@@ -120,6 +155,37 @@ pub(crate) fn insert_tx(
         });
     }
     Ok(Revision::new(1))
+}
+
+/// Ajoute la référence CAS du rapport et libère son pin dans la transaction du reçu.
+pub(crate) fn insert_with_normalized_object_tx(
+    tx: &Transaction<'_>,
+    (config, now): (&StoreConfig, TimestampMs),
+    envelope: &CommandEnvelope,
+    report: &WorkflowValidationProjection,
+    manifest_jcs: &[u8],
+    prepared: &PreparedObjectHandle,
+) -> Result<Revision, StoreError> {
+    validate_normalized_object(report, prepared)?;
+    let revision = insert_tx(tx, envelope, report, manifest_jcs)?;
+    let reference = PublishObjectReferenceRequest {
+        pin_id: prepared.pin_id.clone(),
+        object_hash: prepared.object_hash,
+        object_generation: prepared.object_generation,
+        owner_kind: AggregateKind::WorkflowValidationReport.as_str().to_owned(),
+        owner_id: report.validation_report_id.to_string(),
+        source_field: NORMALIZED_FIELD.to_owned(),
+    };
+    if !has_owned_preparation_pin(tx, &reference, envelope.authority_generation)?
+        || read_object_record_conn(tx, prepared.object_hash)?.relative_path
+            != prepared.relative_path
+    {
+        return Err(StoreError::EvidenceUnavailable(
+            "Objet normalisé sans pin exact du rapport".to_owned(),
+        ));
+    }
+    tx_publish_object_reference(tx, config.id_generator.as_ref(), now, &reference)?;
+    Ok(revision)
 }
 
 fn validate_manifest_jcs(manifest_jcs: &[u8]) -> Result<(), StoreError> {
@@ -211,6 +277,35 @@ fn read_report_conn(
 }
 
 impl UnleashStore {
+    /// Retient le rapport valide, les octets CAS préparés et le reçu dans une seule transaction.
+    ///
+    /// Le producteur prépare le pin pour le type `WorkflowValidationReport` et l'UUID du
+    /// rapport. Un nouvel engagement libère le pin dans la transaction. En cas de rejeu ou
+    /// d'échec avant commit, le producteur reste responsable du pin préparé.
+    ///
+    /// # Errors
+    /// Refuse des coordonnées, une empreinte ou un pin incohérents, et propage les erreurs de
+    /// révision, de stockage et de la transaction de commande.
+    pub fn record_workflow_validation_with_normalized_object(
+        &self,
+        mut request: CommitCommandRequest,
+        normalized_object: PreparedObjectHandle,
+    ) -> Result<CommitOutcome, StoreError> {
+        let CommandMutation::RecordWorkflowValidation {
+            report,
+            catalogue_manifest_jcs,
+        } = request.mutation
+        else {
+            return Err(invalid("La demande doit porter un rapport de validation"));
+        };
+        request.mutation = CommandMutation::RecordWorkflowValidationWithNormalizedObject {
+            report,
+            catalogue_manifest_jcs,
+            normalized_object,
+        };
+        self.commit_command(request)
+    }
+
     /// Relit le rapport immuable d'un projet et son watermark dans la même transaction.
     ///
     /// # Errors

@@ -1216,6 +1216,30 @@ pub(crate) fn read_verified_evidence_bytes_bounded(
     read_evidence_record_bounded(conn, config, &record, limit)
 }
 
+/// Checks that the exact owner still holds the preparation pin in the active lineage.
+pub(crate) fn has_owned_preparation_pin(
+    conn: &rusqlite::Connection,
+    request: &PublishObjectReferenceRequest,
+    authority: AuthorityGeneration,
+) -> Result<bool, StoreError> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM object_pins
+          WHERE pin_id=?1 AND pin_kind='preparation' AND object_hash=?2
+            AND object_generation=?3 AND owner_kind=?4 AND owner_id=?5
+            AND authority_generation=?6 AND state IN ('held','reconciling'))",
+        rusqlite::params![
+            request.pin_id,
+            request.object_hash.to_string(),
+            request.object_generation,
+            request.owner_kind,
+            request.owner_id,
+            authority.to_string()
+        ],
+        |row| row.get(0),
+    )
+    .map_err(StoreError::from_rusqlite)
+}
+
 /// Read a physically prepared proof before its reference is published. Only
 /// the exact active producer pin permits this path; ordinary readers stay live-only.
 pub(crate) fn read_prepared_evidence_bytes_bounded(
@@ -1226,7 +1250,7 @@ pub(crate) fn read_prepared_evidence_bytes_bounded(
     authority: AuthorityGeneration,
     limit: usize,
 ) -> Result<Vec<u8>, StoreError> {
-    let owned:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM object_pins WHERE pin_id=?1 AND pin_kind='preparation' AND object_hash=?2 AND object_generation=?3 AND owner_kind=?4 AND owner_id=?5 AND authority_generation=?6 AND state IN ('held','reconciling'))",rusqlite::params![request.pin_id,request.object_hash.to_string(),request.object_generation,request.owner_kind,request.owner_id,authority.to_string()],|row|row.get(0))?;
+    let owned = has_owned_preparation_pin(conn, request, authority)?;
     let record = read_object_record_conn(conn, request.object_hash)?;
     if !owned
         || record.object_generation != request.object_generation

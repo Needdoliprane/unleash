@@ -30,9 +30,9 @@ use unleash_protocol::{
 };
 use unleash_store::{
     AggregateKind, BackupRetentionTier, CallerAuthority, CommandMutation, CommitCommandRequest,
-    CommitOutcome, CutpointObserver, EventAppendSpec, PrepareBackupRequest, ReadEventsOutcome,
-    ReceiptInspectionOutcome, StoreConfig, StoreCutpoint, StoreError, UnleashStore,
-    WriteCriticality,
+    CommitOutcome, CutpointObserver, EventAppendSpec, PrepareBackupRequest, PrepareObjectRequest,
+    PreparedObjectHandle, ReadEventsOutcome, ReceiptInspectionOutcome, StoreConfig, StoreCutpoint,
+    StoreError, UnleashStore, WriteCriticality,
 };
 use unleash_testkit::local_test_dir;
 
@@ -886,6 +886,212 @@ fn t_f006_002_validation_report_keeps_exact_draft_and_receipt_after_reopen() {
             events: Vec::new(),
             cursor: reopened.cursor,
         }
+    );
+    store.shutdown().unwrap();
+}
+
+fn report_references(store: &UnleashStore, report_id: uuid::Uuid) -> Vec<(String, String, String)> {
+    store
+        .read_snapshot(|db, _| {
+            let mut statement = db.prepare(
+                "SELECT object_hash, source_field, state FROM object_references
+                 WHERE owner_kind=?1 AND owner_id=?2",
+            )?;
+            let references = statement.query_map(
+                rusqlite::params![
+                    AggregateKind::WorkflowValidationReport.as_str(),
+                    report_id.to_string()
+                ],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+            references
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(StoreError::from)
+        })
+        .unwrap()
+}
+
+fn preparation_pin_state(store: &UnleashStore, pin: &PreparedObjectHandle) -> String {
+    store
+        .read_snapshot(|db, _| {
+            db.query_row(
+                "SELECT state FROM object_pins
+                 WHERE pin_id=?1 AND object_hash=?2 AND object_generation=?3 AND pin_kind='preparation'",
+                rusqlite::params![pin.pin_id, pin.object_hash.to_string(), pin.object_generation],
+                |row| row.get(0),
+            )
+            .map_err(StoreError::from)
+        })
+        .unwrap()
+}
+
+fn assert_validation_uncommitted(store: &UnleashStore, request: &CommitCommandRequest) {
+    let report_id = request.envelope.aggregate_id;
+    let project = request.envelope.project_id.unwrap();
+    let missing_report = store
+        .get_workflow_validation_snapshot(report_id, project, None)
+        .unwrap_err();
+    assert_eq!(missing_report.error_code(), ErrorCode::NotFoundOrHidden);
+    let missing_receipt = store
+        .inspect_command_receipt(&request.actor_id, request.envelope.command_id)
+        .unwrap_err();
+    assert_eq!(missing_receipt.error_code(), ErrorCode::NotFoundOrHidden);
+    assert!(report_references(store, report_id).is_empty());
+}
+
+fn commit_normalized_report_async(
+    store: &UnleashStore,
+    mut request: CommitCommandRequest,
+    normalized_object: PreparedObjectHandle,
+) -> CommitOutcome {
+    let (report, catalogue_manifest_jcs) = match request.mutation {
+        CommandMutation::RecordWorkflowValidation {
+            report,
+            catalogue_manifest_jcs,
+        } => Some((report, catalogue_manifest_jcs)),
+        _ => None,
+    }
+    .unwrap();
+    request.mutation = CommandMutation::RecordWorkflowValidationWithNormalizedObject {
+        report,
+        catalogue_manifest_jcs,
+        normalized_object,
+    };
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(store.commit_command_async(request))
+        .unwrap()
+}
+
+fn normalized_validation_fixture(
+    store: &UnleashStore,
+) -> (WorkflowValidationProjection, CommitCommandRequest, Vec<u8>) {
+    // Le banc fournit une définition locale et ses octets JCS déterministes.
+    let text = include_str!("../../../.claude/examples/merge-only-workflow.json");
+    retain_draft(store, DRAFT, PROJECT, Revision::INITIAL, 0x6654, text).unwrap();
+    let definition: Value = serde_json::from_str(text).unwrap();
+    let normalized = canonicalize_to_vec(&definition).unwrap();
+    assert_ne!(normalized.as_slice(), text.as_bytes());
+    let digest = Sha256Digest::from_bytes(&normalized);
+    let manifest = canonicalize_to_vec(&json!({
+        "schema_version": 1,
+        "profiles": ["unleash.workflow.v1"],
+    }))
+    .unwrap();
+    let sample: Value = serde_json::from_str(include_str!(
+        "../../../.claude/examples/ipc-get-workflow-validation-valid-response.json"
+    ))
+    .unwrap();
+    let mut report: WorkflowValidationProjection =
+        serde_json::from_value(sample.get("result").unwrap().clone()).unwrap();
+    report.project_id = PROJECT;
+    report.draft_id = DRAFT;
+    report.draft_revision = Revision::new(1);
+    report.draft_digest = Sha256Digest::from_bytes(text.as_bytes());
+    report.catalogue_snapshot_ref.digest = Sha256Digest::from_bytes(&manifest);
+    report.normalized_digest = Some(digest);
+    assert_eq!(report.status, WorkflowValidationStatus::Valid);
+    let request = validation_request(store, report.clone(), manifest);
+    (report, request, normalized)
+}
+
+// T-F006-002 / REQ-COMP-002 / REQ-COMP-007
+#[test]
+fn t_f006_002_valid_report_retains_exact_normalized_cas_bytes_with_receipt() {
+    let dir = local_test_dir("f006-normalized-report").unwrap();
+    let interrupt = Arc::new(InterruptValidationCommit::default());
+    let mut config = StoreConfig::new(dir.path());
+    config.cutpoints = interrupt.clone();
+    let store = seeded_with_config(config);
+
+    let (report, request, normalized) = normalized_validation_fixture(&store);
+    let report_id = report.validation_report_id;
+    let digest = report.normalized_digest.unwrap();
+    let command_id = request.envelope.command_id;
+    let actor = request.actor_id.clone();
+
+    let preparation = PrepareObjectRequest {
+        object_hash: digest,
+        byte_length: u64::try_from(normalized.len()).unwrap(),
+        media_type: "application/json".to_owned(),
+        owner_kind: AggregateKind::WorkflowValidationReport.as_str().to_owned(),
+        owner_id: report_id.to_string(),
+    };
+    let prepared = store.prepare_object(preparation.clone()).unwrap();
+    store
+        .write_prepared_object_bytes(&prepared, &normalized)
+        .unwrap();
+    let generation = prepared.object_generation;
+    let other_report = uuid::Uuid::from_u128(0x6655);
+    let other_pin = store
+        .prepare_object(PrepareObjectRequest {
+            owner_id: other_report.to_string(),
+            ..preparation
+        })
+        .unwrap();
+    assert_eq!(other_pin.object_generation, generation);
+    assert_ne!(prepared.pin_id, other_pin.pin_id);
+
+    assert!(matches!(
+        store.record_workflow_validation_with_normalized_object(request.clone(), other_pin.clone()),
+        Err(StoreError::EvidenceUnavailable(_))
+    ));
+    assert_validation_uncommitted(&store, &request);
+    assert!(report_references(&store, other_report).is_empty());
+    assert_eq!(preparation_pin_state(&store, &prepared), "held");
+    assert_eq!(preparation_pin_state(&store, &other_pin), "held");
+
+    interrupt.0.store(true, Ordering::Release);
+    assert!(matches!(
+        store.record_workflow_validation_with_normalized_object(request.clone(), prepared.clone()),
+        Err(StoreError::CutpointInjected { cutpoint, .. }) if cutpoint == "C1"
+    ));
+    assert_validation_uncommitted(&store, &request);
+    assert_eq!(preparation_pin_state(&store, &prepared), "held");
+    assert_eq!(preparation_pin_state(&store, &other_pin), "held");
+
+    let outcome = commit_normalized_report_async(&store, request.clone(), prepared.clone());
+    assert!(matches!(outcome, CommitOutcome::Committed(_)));
+    let receipt = outcome.receipt().clone();
+    assert_eq!(receipt.state, ReceiptState::Completed);
+    assert_eq!(receipt.aggregate_id, report_id);
+    assert_eq!(receipt.new_revision, Revision::new(1));
+    assert_eq!(preparation_pin_state(&store, &prepared), "released");
+    assert_eq!(preparation_pin_state(&store, &other_pin), "held");
+
+    let store = store.restart_same_lineage().unwrap();
+    assert_eq!(
+        store
+            .record_workflow_validation_with_normalized_object(request, prepared.clone())
+            .unwrap(),
+        CommitOutcome::IdempotentReplay(receipt.clone())
+    );
+    let read = store
+        .get_workflow_validation_snapshot(report_id, PROJECT, None)
+        .unwrap();
+    assert_eq!(read.value, report);
+    assert_eq!(read.value.normalized_digest, Some(digest));
+    let inspected = store.inspect_command_receipt(&actor, command_id).unwrap();
+    assert!(matches!(inspected, ReceiptInspectionOutcome::Full(full) if full.receipt == receipt));
+    assert_eq!(
+        report_references(&store, report_id),
+        [(
+            digest.to_string(),
+            "normalized_digest".to_owned(),
+            "live".to_owned()
+        )]
+    );
+    assert_eq!(preparation_pin_state(&store, &prepared), "released");
+    assert_eq!(preparation_pin_state(&store, &other_pin), "reconciling");
+    assert!(report_references(&store, other_report).is_empty());
+    assert_eq!(
+        store.object_record(digest).unwrap().object_generation,
+        generation
+    );
+    assert_eq!(
+        store.read_verified_object_bytes(digest).unwrap(),
+        normalized
     );
     store.shutdown().unwrap();
 }

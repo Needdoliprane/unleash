@@ -29,7 +29,7 @@ use crate::budgets::{
     tx_settle_action_budget, tx_upsert_budget_account,
 };
 use crate::commands::{
-    CommitCommandRequest, CommitOutcome, DaemonStateRow, ReceiptInspectionOutcome,
+    CommandMutation, CommitCommandRequest, CommitOutcome, DaemonStateRow, ReceiptInspectionOutcome,
     ReceiptPurgeReport, compute_validated_command_params, decode_command_envelope_json,
     read_command_receipt_inspection, read_daemon_state_conn, read_daemon_state_tx,
     tx_commit_command, tx_purge_expired_command_receipts,
@@ -812,6 +812,34 @@ impl UnleashStore {
         Ok(validated)
     }
 
+    fn lookup_command_replay(
+        &self,
+        request: &CommitCommandRequest,
+        digest: Sha256Digest,
+    ) -> Result<Option<CommitOutcome>, StoreError> {
+        self.read_snapshot(|conn, _| {
+            let daemon = read_daemon_state_conn(conn)?;
+            let receipt = crate::commands::classify_command_replay(
+                conn,
+                &daemon,
+                &request.actor_id,
+                &request.envelope,
+                digest,
+            )?;
+            Ok(receipt.map(CommitOutcome::IdempotentReplay))
+        })
+    }
+
+    fn replay_after_failed_verification(
+        &self,
+        request: &CommitCommandRequest,
+        digest: Sha256Digest,
+        error: StoreError,
+    ) -> Result<CommitOutcome, StoreError> {
+        // Une commande concurrente peut avoir été engagée pendant la vérification.
+        self.lookup_command_replay(request, digest)?.ok_or(error)
+    }
+
     // Replays read the authoritative receipt before verifying prepared content.
     // The writer repeats this classifier before applying a fresh mutation.
     fn preflight_published_command(
@@ -842,20 +870,8 @@ impl UnleashStore {
         {
             return Ok(None);
         }
-        let lookup = || {
-            self.read_snapshot(|conn, _| {
-                let daemon = read_daemon_state_conn(conn)?;
-                crate::commands::classify_command_replay(
-                    conn,
-                    &daemon,
-                    &request.actor_id,
-                    &request.envelope,
-                    digest,
-                )
-            })
-        };
-        if let Some(receipt) = lookup()? {
-            return Ok(Some(CommitOutcome::IdempotentReplay(receipt)));
+        if let Some(replay) = self.lookup_command_replay(request, digest)? {
+            return Ok(Some(replay));
         }
         let verified = if draft {
             crate::workflow_draft::derived::verify_published(self, request)
@@ -873,11 +889,9 @@ impl UnleashStore {
             crate::provider_profiles::verify_published(self, request)
         };
         if let Err(error) = verified {
-            // A concurrent writer may have committed while object verification failed.
-            if let Some(receipt) = lookup()? {
-                return Ok(Some(CommitOutcome::IdempotentReplay(receipt)));
-            }
-            return Err(error);
+            return self
+                .replay_after_failed_verification(request, digest, error)
+                .map(Some);
         }
         Ok(None)
     }
@@ -903,6 +917,18 @@ impl UnleashStore {
         let (digest, retention_days) = self.run_command_prechecks(&req)?;
         if let Some(replay) = self.preflight_published_command(&req, digest)? {
             return Ok(replay);
+        }
+        if let CommandMutation::RecordWorkflowValidationWithNormalizedObject {
+            normalized_object,
+            ..
+        } = &req.mutation
+            && let Err(error) = verify_object_file_before_publish(
+                &self.config,
+                &normalized_object.relative_path,
+                normalized_object.object_hash,
+            )
+        {
+            return self.replay_after_failed_verification(&req, digest, error);
         }
         let cfg = self.config.clone();
         let cutpoints = Arc::clone(&self.config.cutpoints);
@@ -936,6 +962,8 @@ impl UnleashStore {
 
     /// Variante asynchrone de [`Self::commit_command`] attendant sur `tokio::sync::oneshot`.
     ///
+    /// Les octets CAS normalisés sont vérifiés sur le pool bloquant avant la soumission au writer.
+    ///
     /// # Errors
     /// Identique à [`Self::commit_command`].
     pub async fn commit_command_async(
@@ -957,6 +985,23 @@ impl UnleashStore {
         let (digest, retention_days) = self.run_command_prechecks(&req)?;
         if let Some(replay) = self.preflight_published_command(&req, digest)? {
             return Ok(replay);
+        }
+        if let CommandMutation::RecordWorkflowValidationWithNormalizedObject {
+            normalized_object,
+            ..
+        } = &req.mutation
+        {
+            let config = self.config.clone();
+            let path = normalized_object.relative_path.clone();
+            let hash = normalized_object.object_hash;
+            let verified = tokio::task::spawn_blocking(move || {
+                verify_object_file_before_publish(&config, &path, hash)
+            })
+            .await
+            .unwrap_or_else(|error| Err(StoreError::StorageUnavailable(error.to_string())));
+            if let Err(error) = verified {
+                return self.replay_after_failed_verification(&req, digest, error);
+            }
         }
         let cfg = self.config.clone();
         let cutpoints = Arc::clone(&self.config.cutpoints);
