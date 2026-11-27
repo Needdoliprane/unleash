@@ -8,6 +8,7 @@
 //!   fonctions que les panneaux ;
 //! - `apply_update(state, update, transport)` : la projection des réponses du daemon dans l'état,
 //!   quel que soit l'espace actif ;
+//!
 //! Le shell garde les vues de la charge M0 et la palette commune.
 
 use crossterm::event::KeyEvent;
