@@ -5,6 +5,9 @@
     reason = "Fixture Store isolée et assertions du contrat de brouillon"
 )]
 
+#[path = "support/workflow_run.rs"]
+mod workflow_run;
+
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::{
@@ -13,10 +16,12 @@ use std::sync::{
 };
 
 use serde_json::{Map, Value, json};
-use unleash_domain::{ActorId, CommandId, DraftId, ProjectId, RequestId, Revision, Sha256Digest};
+use unleash_domain::{
+    ActorId, AgentLevel, CommandId, DraftId, ProjectId, RequestId, Revision, Sha256Digest,
+};
 use unleash_protocol::{
-    CommandEnvelope, ErrorCode, EventCausation, EventCausationKind, ProtocolVersion, ReasonCode,
-    ReceiptState, Sensitivity, WorkflowDraftProjection, WorkflowValidationProjection,
+    CommandEnvelope, CreateRunSource, ErrorCode, EventCausation, EventCausationKind, ProtocolVersion,
+    ReasonCode, ReceiptState, Sensitivity, WorkflowDraftProjection, WorkflowValidationProjection,
     canonicalize_to_vec,
     workflow_validation::{
         WorkflowCatalogueSnapshotRef, WorkflowDiagnosticSeverity, WorkflowValidationDiagnostic,
@@ -26,7 +31,7 @@ use unleash_protocol::{
 use unleash_store::{
     AggregateKind, BackupRetentionTier, CommandMutation, CommitCommandRequest, CommitOutcome,
     CutpointObserver, EventAppendSpec, PrepareBackupRequest, ReadEventsOutcome,
-    ReceiptInspectionOutcome, StoreConfig, StoreCutpoint, StoreError, UnleashStore,
+    ReceiptInspectionOutcome, StoreConfig, StoreCutpoint, StoreError, UnleashStore, WriteCriticality,
 };
 use unleash_testkit::local_test_dir;
 
@@ -311,6 +316,106 @@ fn t_f006_010_draft_keeps_its_exact_bytes_across_read_replay_and_restart() {
             .unwrap()
             .value,
         retained()
+    );
+    store.shutdown().unwrap();
+}
+
+fn retain_fixture_publication_project(store: &UnleashStore, project: ProjectId) -> Sha256Digest {
+    // Le banc prépare l'état durable attendu après une publication. La provenance relève
+    // du writer de publication et reste indépendante de l'enveloppe de création du brouillon.
+    let digest: String = store
+        .execute_in_writer_tx(WriteCriticality::Normal, move |tx, _| {
+            Ok(tx.query_row(
+                "UPDATE workflow_versions SET publication_project_id=?1
+                 WHERE workflow_version_id=?2 AND visibility='published'
+                 RETURNING content_hash",
+                rusqlite::params![project.to_string(), workflow_run::PUBLISHED],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap();
+    digest.parse().unwrap()
+}
+
+// T-F006-010 / AC-F006-010 / REQ-COMP-010
+#[test]
+fn t_f006_010_published_version_draft_preserves_origin_bytes_and_receipt_after_reopen() {
+    let dir = local_test_dir("f006-derived-draft").unwrap();
+    let (fixture, run, caller) = workflow_run::prepare(
+        StoreConfig::new(dir.path()),
+        ActorId::new(OWNER).unwrap(),
+        AgentLevel::N,
+        |_, _, _| {},
+    );
+    let store = fixture.store;
+    let project = run.project_id.unwrap();
+    create_project(&store, OTHER_PROJECT, 0x6660);
+    let digest = retain_fixture_publication_project(&store, project);
+    let bytes = store.read_verified_object_bytes(digest).unwrap();
+    let source = CreateRunSource::WorkflowVersion {
+        id: "workflow.merge-only".to_owned(),
+        version: 1,
+        digest,
+    };
+    let command = commit_envelope(
+        &store,
+        0x6661,
+        "CreateWorkflowDraft",
+        project,
+        DRAFT.as_uuid(),
+        Revision::INITIAL,
+        serde_json::from_value(json!({"source": &source})).unwrap(),
+    );
+
+    // Le client peut créer dans le second projet, mais sa session n'a pas accès à la source.
+    let other_scope = HashSet::from([OTHER_PROJECT]);
+    let mut foreign = command.clone();
+    foreign.request_id = RequestId::from_u128(0x6662);
+    foreign.command_id = CommandId::from_u128(0x6662);
+    foreign.project_id = Some(OTHER_PROJECT);
+    foreign.aggregate_id = OTHER_DRAFT.as_uuid();
+    let denied = store
+        .create_workflow_draft_from_version(foreign, caller.clone(), Some(&other_scope))
+        .unwrap_err();
+    assert!(
+        matches!(
+            denied.error_code(),
+            ErrorCode::ScopeDenied | ErrorCode::NotFoundOrHidden
+        ),
+        "la source hors de la portée doit être refusée, reçu {denied:?}"
+    );
+    let absent = store
+        .get_derived_workflow_draft_snapshot(OTHER_DRAFT, OTHER_PROJECT, Some(&other_scope))
+        .unwrap_err();
+    assert_eq!(absent.error_code(), ErrorCode::NotFoundOrHidden);
+
+    let allowed = HashSet::from([project]);
+    let outcome = store
+        .create_workflow_draft_from_version(command.clone(), caller.clone(), Some(&allowed))
+        .unwrap();
+    assert!(matches!(outcome, CommitOutcome::Committed(_)));
+    let receipt = outcome.receipt().clone();
+    assert_eq!(receipt.state, ReceiptState::Completed);
+    assert_eq!(receipt.aggregate_id, DRAFT.as_uuid());
+    assert_eq!(receipt.new_revision, Revision::new(1));
+
+    let store = store.restart_same_lineage().unwrap();
+    let read = store
+        .get_derived_workflow_draft_snapshot(DRAFT, project, Some(&allowed))
+        .unwrap();
+    assert_eq!(read.value.source, source);
+    assert_eq!(read.value.draft.project_id, project);
+    assert_eq!(read.value.draft.draft_id, DRAFT);
+    assert_eq!(read.value.draft.revision, Revision::new(1));
+    assert_eq!(read.value.draft.text.as_bytes(), bytes.as_slice());
+    assert_eq!(read.value.draft.text_hash, digest);
+    assert_eq!(read.cursor.stream_id, receipt.event_cursor.stream_id);
+    assert!(read.cursor.sequence >= receipt.event_cursor.sequence);
+    assert_eq!(
+        store
+            .create_workflow_draft_from_version(command, caller, Some(&allowed))
+            .unwrap(),
+        CommitOutcome::IdempotentReplay(receipt)
     );
     store.shutdown().unwrap();
 }
