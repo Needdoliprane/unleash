@@ -1,5 +1,7 @@
 //! Wire coordinates for preparing, reading and listing workflow runs.
 
+use std::{fmt, marker::PhantomData};
+
 use serde::{Deserialize, Deserializer, Serialize, de};
 use unleash_domain::{MissionId, ProjectId, Revision, RunId, RunState, Sha256Digest};
 
@@ -164,22 +166,46 @@ pub enum RunPurpose {
 /// The version is the one engaged by the run: it never follows an alias and does not change
 /// when a later version is published (REQ-WF-001).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(from = "WireObject<RawRunListEntry>")]
 pub struct RunListEntry {
     /// Run identity.
     pub run_id: RunId,
     /// Mission owning the run.
     pub mission_id: MissionId,
     /// Exact key of the workflow version engaged by the run.
-    #[serde(deserialize_with = "deserialize_workflow_version_id")]
     pub workflow_version_id: String,
     /// Durable state of the run.
     pub state: RunState,
     /// Current revision of the run.
-    #[serde(deserialize_with = "deserialize_run_revision")]
     pub revision: Revision,
     /// Purpose of the run.
     pub purpose: RunPurpose,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRunListEntry {
+    run_id: RunId,
+    mission_id: MissionId,
+    #[serde(deserialize_with = "deserialize_workflow_version_id")]
+    workflow_version_id: String,
+    state: RunState,
+    #[serde(deserialize_with = "deserialize_run_revision")]
+    revision: Revision,
+    purpose: RunPurpose,
+}
+
+impl From<WireObject<RawRunListEntry>> for RunListEntry {
+    fn from(WireObject(entry): WireObject<RawRunListEntry>) -> Self {
+        Self {
+            run_id: entry.run_id,
+            mission_id: entry.mission_id,
+            workflow_version_id: entry.workflow_version_id,
+            state: entry.state,
+            revision: entry.revision,
+            purpose: entry.purpose,
+        }
+    }
 }
 
 fn deserialize_workflow_version_id<'de, D>(deserializer: D) -> Result<String, D::Error>
@@ -214,10 +240,24 @@ pub enum RunCoverageStatus {
 
 /// Coverage of a run page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(from = "WireObject<RawRunPageCoverage>")]
 pub struct RunPageCoverage {
     /// Coverage status.
     pub status: RunCoverageStatus,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRunPageCoverage {
+    status: RunCoverageStatus,
+}
+
+impl From<WireObject<RawRunPageCoverage>> for RunPageCoverage {
+    fn from(WireObject(coverage): WireObject<RawRunPageCoverage>) -> Self {
+        Self {
+            status: coverage.status,
+        }
+    }
 }
 
 /// Page of the runs of one project returned by `ListRuns`.
@@ -225,7 +265,7 @@ pub struct RunPageCoverage {
 /// Decoding requires a project, a bounded page, and an explicit `next_cursor`.
 /// An empty page terminates the list with a null cursor.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "RawRunPage")]
+#[serde(try_from = "WireObject<RawRunPage>")]
 pub struct RunPage {
     /// Project of the read.
     pub project_id: ProjectId,
@@ -248,10 +288,10 @@ struct RawRunPage {
     coverage: RunPageCoverage,
 }
 
-impl TryFrom<RawRunPage> for RunPage {
+impl TryFrom<WireObject<RawRunPage>> for RunPage {
     type Error = &'static str;
 
-    fn try_from(raw: RawRunPage) -> Result<Self, Self::Error> {
+    fn try_from(WireObject(raw): WireObject<RawRunPage>) -> Result<Self, Self::Error> {
         if raw.project_id.as_uuid().is_nil() {
             return Err("project_id must be non-nil");
         }
@@ -272,5 +312,29 @@ impl TryFrom<RawRunPage> for RunPage {
             next_cursor: raw.next_cursor,
             coverage: raw.coverage,
         })
+    }
+}
+
+// Serde's struct derive also accepts positional sequences. Preserve its field checks
+// by decoding through a map before handing the input to the derived DTO.
+struct WireObject<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for WireObject<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ObjectVisitor<T>(PhantomData<T>);
+
+        impl<'de, T: Deserialize<'de>> de::Visitor<'de> for ObjectVisitor<T> {
+            type Value = WireObject<T>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a run list object")
+            }
+
+            fn visit_map<A: de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                T::deserialize(de::value::MapAccessDeserializer::new(map)).map(WireObject)
+            }
+        }
+
+        deserializer.deserialize_map(ObjectVisitor(PhantomData))
     }
 }
