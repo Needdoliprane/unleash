@@ -5,6 +5,7 @@ use crate::broker_activity::BrokerActivityGuard;
 use crate::ipc::{DaemonRuntimeState, publish_committed_events_ordered};
 use crate::provider_service_evaluation::{ManagedProviderServiceHosts, ProviderServiceLaunchError};
 use std::{net::SocketAddr, sync::Arc};
+use tokio::sync::OwnedSemaphorePermit;
 use unleash_action_broker::{
     ActionIntent, ActionProvenance, ActionSubject, AuthorizationDecision, AuthorizationEvaluation,
     BoxFuture, BrokerJournalEntry, EffectsClass, IsolationRequirements,
@@ -119,6 +120,7 @@ pub(crate) fn start(
     state: &Arc<DaemonRuntimeState>,
     session: &AuthenticatedSession,
     command: &CommandEnvelope,
+    mutation_permit: Arc<OwnedSemaphorePermit>,
 ) {
     let Ok(caller) = crate::provider_profile_service::caller_for(session, command) else {
         return;
@@ -159,6 +161,7 @@ pub(crate) fn start(
                 Ok(Some(PlacedGeneration { evidence, prepare }))
             },
             execute_native_generation,
+            mutation_permit,
         )
         .await;
     });
@@ -230,6 +233,7 @@ async fn run_start_job<Prepared: Send, Prepare>(
         Arc<GenerationTransportHandoff>,
     ) -> BoxFuture<'a, Result<OllamaChatExecution, OllamaChatError>>
     + Send,
+    mutation_permit: Arc<OwnedSemaphorePermit>,
 ) -> Result<Option<OllamaChatExecution>, GenerationDecisionError>
 where
     Prepare: FnOnce(
@@ -239,8 +243,10 @@ where
         + Send
         + 'static,
 {
+    let activity =
+        GenerationActivity::published(Arc::clone(state), Arc::clone(activity), mutation_permit);
     let Some(PlacedGeneration { evidence, prepare }) =
-        prepare_and_place(state, command, caller, activity, place).await?
+        prepare_and_place(state, command, caller, &activity, place).await?
     else {
         return Ok(None);
     };
@@ -252,7 +258,7 @@ where
         command,
         caller,
         evidence,
-        GenerationActivity::published(Arc::clone(state), Arc::clone(activity)),
+        activity,
         prepare,
         execute,
     )
@@ -263,7 +269,7 @@ async fn prepare_and_place<T: Send + 'static>(
     state: &DaemonRuntimeState,
     command: &CommandEnvelope,
     caller: &CallerAuthority,
-    activity: &Arc<BrokerActivityGuard>,
+    activity: &GenerationActivity,
     place: impl FnOnce(
         &UnleashStore,
         &CommandEnvelope,
@@ -273,11 +279,11 @@ async fn prepare_and_place<T: Send + 'static>(
     + 'static,
 ) -> Result<Option<T>, ProviderServiceLaunchError> {
     let store = Arc::clone(&state.store);
-    let writer_activity = Arc::clone(activity);
+    let writer_guards = activity.writer_guards();
     let preparation_command = command.clone();
     let preparation_caller = caller.clone();
     let result = tokio::task::spawn_blocking(move || {
-        let _activity = writer_activity;
+        let _guards = writer_guards;
         store.commit_provider_generation_authorizing(
             &preparation_command,
             &preparation_caller,
@@ -308,11 +314,11 @@ async fn prepare_and_place<T: Send + 'static>(
     }
 
     let store = Arc::clone(&state.store);
-    let writer_activity = Arc::clone(activity);
+    let writer_guards = activity.writer_guards();
     let command = command.clone();
     let caller = caller.clone();
     let placement = tokio::task::spawn_blocking(move || {
-        let _activity = writer_activity;
+        let _guards = writer_guards;
         place(&store, &command, &caller)
     })
     .await;
@@ -341,6 +347,7 @@ async fn run_prepared_generation<E>(
     ) -> Result<Option<(uuid::Uuid, E)>, ProviderServiceLaunchError>
     + Send
     + 'static,
+    mutation_permit: Arc<OwnedSemaphorePermit>,
 ) -> Result<Option<OllamaChatExecution>, GenerationDecisionError>
 where
     E: for<'a> FnOnce(
@@ -365,6 +372,7 @@ where
             }))
         },
         |execute: E, admission, dispatch, handoff| execute(admission, dispatch, handoff),
+        mutation_permit,
     )
     .await
 }

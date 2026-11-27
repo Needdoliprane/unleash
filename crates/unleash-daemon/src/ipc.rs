@@ -1294,12 +1294,6 @@ async fn handle_command_frame(
                 return false;
             }
         };
-        if cmd.command_type == "TestProviderProfile"
-            && cmd.payload.get("phase").and_then(serde_json::Value::as_str)
-                == Some("generation_probe")
-        {
-            crate::provider_probe_generation_service::start(state, session, &cmd);
-        }
         (outcome, 1, None, None)
     } else {
         let mut prepared = match prepare_command_request(state, session, cmd.clone()).await {
@@ -1395,27 +1389,36 @@ async fn handle_command_frame(
         publish_committed_events_for_command(state, &receipt, num_events).await;
     }
 
-    let _assignment_reply_permit = if newly_committed
+    // On replay, the Store checks whether the generation is still waiting for placement.
+    let starts_generation = cmd.command_type == "TestProviderProfile"
+        && cmd.payload.get("phase").and_then(Value::as_str) == Some("generation_probe");
+    let observes_assignment = newly_committed
         && cmd.command_type == "AssignTask"
-        && receipt.state == ReceiptState::Accepted
-    {
-        let invocation = receipt
+        && receipt.state == ReceiptState::Accepted;
+    let _background_reply_permit = if starts_generation || observes_assignment {
+        // The response and the background job share the original permit.
+        let permit = Arc::new(in_flight_permit);
+        if starts_generation {
+            crate::provider_probe_generation_service::start(
+                state,
+                session,
+                &cmd,
+                Arc::clone(&permit),
+            );
+        } else if let Some(invocation) = receipt
             .result_ref
             .as_deref()
             .and_then(|reference| reference.strip_prefix("invocation:"))
-            .and_then(|id| id.parse().ok());
-        if let Some(invocation) = invocation {
-            // The response and the blocking observation share the original permit.
-            let permit = Arc::new(in_flight_permit);
+            .and_then(|id| id.parse().ok())
+        {
             drop(state.start_invocation_eligibility_observation(invocation, Arc::clone(&permit)));
-            Some(permit)
         } else {
             tracing::warn!(
                 command_id = %receipt.command_id,
                 "Référence d'invocation absente du reçu d'affectation"
             );
-            None
         }
+        Some(permit)
     } else {
         None
     };

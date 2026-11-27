@@ -12,6 +12,7 @@ use std::{
     time::Duration,
 };
 
+use tokio::sync::OwnedSemaphorePermit;
 #[cfg(test)]
 use tokio::sync::watch;
 use unleash_action_broker::guard_port::{
@@ -102,9 +103,15 @@ pub(super) struct GenerationAuthorization {
 }
 
 #[derive(Clone)]
+pub(super) struct GenerationGuards {
+    _mutation_permit: Option<Arc<OwnedSemaphorePermit>>,
+    _activity: Arc<BrokerActivityGuard>,
+}
+
+#[derive(Clone)]
 pub(super) struct GenerationActivity {
     state: Option<Arc<DaemonRuntimeState>>,
-    guard: Option<Arc<BrokerActivityGuard>>,
+    guards: Option<GenerationGuards>,
 }
 
 #[cfg(test)]
@@ -112,7 +119,10 @@ impl From<Arc<BrokerActivityGuard>> for GenerationActivity {
     fn from(guard: Arc<BrokerActivityGuard>) -> Self {
         Self {
             state: None,
-            guard: Some(guard),
+            guards: Some(GenerationGuards {
+                _mutation_permit: None,
+                _activity: guard,
+            }),
         }
     }
 }
@@ -121,10 +131,14 @@ impl GenerationActivity {
     pub(super) fn published(
         state: Arc<DaemonRuntimeState>,
         guard: Arc<BrokerActivityGuard>,
+        mutation_permit: Arc<OwnedSemaphorePermit>,
     ) -> Self {
         Self {
             state: Some(state),
-            guard: Some(guard),
+            guards: Some(GenerationGuards {
+                _mutation_permit: Some(mutation_permit),
+                _activity: guard,
+            }),
         }
     }
 
@@ -132,12 +146,13 @@ impl GenerationActivity {
     const fn standalone() -> Self {
         Self {
             state: None,
-            guard: None,
+            guards: None,
         }
     }
 
-    fn writer_guard(&self) -> Option<Arc<BrokerActivityGuard>> {
-        self.guard.clone()
+    /// Keep both guards alive if the blocking operation outlives its waiting future.
+    pub(super) fn writer_guards(&self) -> Option<GenerationGuards> {
+        self.guards.clone()
     }
 
     async fn publish(&self, cursor: EventCursor) {
@@ -299,9 +314,9 @@ pub(super) async fn continue_with_preparation<Prepared: Send>(
     let writer = Arc::clone(store);
     let command = command.clone();
     let caller = caller.clone();
-    let writer_activity = activity.writer_guard();
+    let writer_guards = activity.writer_guards();
     let (admission, _) = tokio::task::spawn_blocking(move || {
-        let _activity = writer_activity;
+        let _guards = writer_guards;
         crate::execution_scheduler::schedule_managed_generation(
             &writer, &command, &caller, evidence,
         )
@@ -389,9 +404,9 @@ async fn record_preparation_refusal(
         .map_err(|_| StoreError::EvidenceUnavailable("décision de préparation illisible".into()))?;
     let refusal = admission.bind_definitive_preparation_refusal(decision.clone(), proof)?;
     let store = Arc::clone(store);
-    let writer_activity = activity.writer_guard();
+    let writer_guards = activity.writer_guards();
     let cursor = tokio::task::spawn_blocking(move || {
-        let _activity = writer_activity;
+        let _guards = writer_guards;
         store.commit_managed_generation_preparation_refusal(&admission, &decision, &refusal)
     })
     .await??;
@@ -415,9 +430,9 @@ async fn authorize_admitted_generation_with_activity(
 ) -> Result<GenerationAuthorization, GenerationDecisionError> {
     let reader = Arc::clone(store);
     let handoff = Arc::clone(admission);
-    let reader_activity = activity.writer_guard();
+    let reader_guards = activity.writer_guards();
     let original = tokio::task::spawn_blocking(move || {
-        let _activity = reader_activity;
+        let _guards = reader_guards;
         reader.read_managed_generation_authorizing(&handoff)
     })
     .await??;
@@ -830,9 +845,9 @@ impl BrokerJournalPort for GenerationDecisionJournal {
             let activity = self.activity.clone();
             // Once queued, the write and publication can finish if the broker caller drops.
             tokio::spawn(async move {
-                let writer_activity = activity.writer_guard();
+                let writer_guards = activity.writer_guards();
                 let cursor = tokio::task::spawn_blocking(move || {
-                    let _activity = writer_activity;
+                    let _guards = writer_guards;
                     commit_generation_phase(
                         &store,
                         &original,

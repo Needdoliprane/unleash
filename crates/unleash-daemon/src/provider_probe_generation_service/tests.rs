@@ -527,6 +527,7 @@ fn t_f012_015_start_publishes_managed_generation_in_commit_order() -> TestResult
         Arc::clone(store),
         FixtureGenerationOutcome::ObservedAfterPublication(Arc::clone(&trace)),
     );
+    let mutation_permit = Arc::new(Arc::clone(&state.in_flight_mutations).try_acquire_owned()?);
     fixture.clock.advance_ms(1);
     let execution: Option<OllamaChatExecution> =
         fixture.runtime.block_on(super::run_prepared_generation(
@@ -543,6 +544,7 @@ fn t_f012_015_start_publishes_managed_generation_in_commit_order() -> TestResult
                     store.stage_managed_provider_generation_placement(command, caller, listener)?;
                 Ok::<_, ProviderServiceLaunchError>(Some((evidence, transport)))
             },
+            mutation_permit,
         ))?;
     let receipt = execution
         .ok_or("prepared generation never reached the transport")?
