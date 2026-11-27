@@ -24,8 +24,8 @@ use unleash_daemon::{
 };
 use unleash_domain::{AuthorityGeneration, CommandId, MissionId, ProjectId, RequestId, Revision};
 use unleash_protocol::{
-    ClientKind, CommandEnvelope, ErrorCode, LineageStatus, ProtocolVersion, ReasonCode, ReceiptState,
-    RetryClass,
+    ClientKind, CommandEnvelope, ErrorCode, LineageStatus, ProtocolVersion, ReasonCode,
+    ReceiptState, RetryClass,
 };
 use unleash_testkit::local_test_dir;
 
