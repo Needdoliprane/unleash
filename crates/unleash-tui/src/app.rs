@@ -189,8 +189,7 @@ fn handle_navigation_key(
     }
 
     // Hors charge M0, l'espace actif prend ses touches propres avant le shell.
-    if !state.fixture && spaces::handle_navigation_key(state, key, backend_tx) == KeyFlow::Handled
-    {
+    if !state.fixture && spaces::handle_navigation_key(state, key, backend_tx) == KeyFlow::Handled {
         return;
     }
 
@@ -327,7 +326,9 @@ pub fn apply_backend_update_with_transport(
     backend_tx: Option<&mpsc::Sender<BackendCommand>>,
 ) {
     match update {
-        BackendUpdate::Lineage { authority_generation } => {
+        BackendUpdate::Lineage {
+            authority_generation,
+        } => {
             state.authority_generation = Some(authority_generation);
         }
         BackendUpdate::Connected { cursor } => {

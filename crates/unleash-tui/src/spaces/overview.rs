@@ -21,8 +21,8 @@ use uuid::Uuid;
 
 use crate::backend::{BackendCommand, BackendUpdate, mission_transition_envelope};
 use crate::sanitize::sanitize_single_line;
-use crate::state::{ConnectionBanner, TuiState};
 use crate::spaces::{Emission, KeyFlow, Transport, emit, fit};
+use crate::state::{ConnectionBanner, TuiState};
 use crate::terminal::TerminalCapabilities;
 use crate::ui::{border_set, focus_style};
 
@@ -333,7 +333,7 @@ fn read_snapshot(result: &Value) -> Result<Snapshot, UnreadableResponse> {
 fn read_projects(result: &Value) -> Result<Vec<ProjectEntry>, UnreadableResponse> {
     result
         .as_array()
-        .ok_or_else(|| UnreadableResponse {
+        .ok_or(UnreadableResponse {
             kind: "la liste des projets",
             field: "(liste)",
         })?
@@ -360,10 +360,11 @@ fn reconcile_selections(ov: &mut OverviewState) {
     if ov.selected_project.is_none() {
         ov.selected_project = ov.projects.first().map(|p| p.project_id);
     }
-    if ov
-        .selected_mission
-        .is_some_and(|mission_id| !ov.missions.iter().any(|m| m.mission_id == mission_id && in_scope(ov, m)))
-    {
+    if ov.selected_mission.is_some_and(|mission_id| {
+        !ov.missions
+            .iter()
+            .any(|m| m.mission_id == mission_id && in_scope(ov, m))
+    }) {
         ov.selected_mission = None;
     }
     if ov.selected_mission.is_none() {
@@ -376,11 +377,7 @@ fn reconcile_selections(ov: &mut OverviewState) {
 }
 
 /// Intègre un instantané lu : missions remplacées, projets mis à jour ou complétés.
-fn project_snapshot(
-    ov: &mut OverviewState,
-    snapshot: Snapshot,
-    watermark: Option<EventCursor>,
-) {
+fn project_snapshot(ov: &mut OverviewState, snapshot: Snapshot, watermark: Option<EventCursor>) {
     ov.missions = snapshot.missions;
     for read in snapshot.projects {
         match ov
@@ -446,7 +443,11 @@ fn answer(
 
 /// Fixe l'issue d'une commande suivie, retrouvée par son `command_id` ; `None` si la TUI ne la
 /// suit pas.
-fn settle(ov: &mut OverviewState, command_id: CommandId, outcome: CommandOutcome) -> Option<&'static str> {
+fn settle(
+    ov: &mut OverviewState,
+    command_id: CommandId,
+    outcome: CommandOutcome,
+) -> Option<&'static str> {
     let followed = ov
         .followed
         .as_mut()
@@ -456,11 +457,7 @@ fn settle(ov: &mut OverviewState, command_id: CommandId, outcome: CommandOutcome
 }
 
 /// Projette une réponse du daemon dans l'état de l'Overview, quel que soit l'espace actif.
-pub(super) fn apply_update(
-    state: &mut TuiState,
-    update: BackendUpdate,
-    _transport: Transport<'_>,
-) {
+pub(super) fn apply_update(state: &mut TuiState, update: BackendUpdate, _transport: Transport<'_>) {
     let message = match update {
         BackendUpdate::QueryAnswered {
             operation,
@@ -470,33 +467,44 @@ pub(super) fn apply_update(
         BackendUpdate::QueryRefused { operation, error } => {
             let detail = refusal_text(&error);
             if is_overview_read(operation) {
-                state.spaces.overview.read = OverviewRead::Failed { detail: detail.clone() };
+                state.spaces.overview.read = OverviewRead::Failed {
+                    detail: detail.clone(),
+                };
             }
-            Some(format!(
-                "Lecture {} refusée : {detail}",
-                operation.as_str()
-            ))
+            Some(format!("Lecture {} refusée : {detail}", operation.as_str()))
         }
         BackendUpdate::Receipt { receipt } => {
             let state_text = receipt_state(receipt.state);
-            settle(&mut state.spaces.overview, receipt.command_id, CommandOutcome::Receipted(receipt))
-                .map(|label| format!("{label} · reçu {state_text}"))
+            settle(
+                &mut state.spaces.overview,
+                receipt.command_id,
+                CommandOutcome::Receipted(receipt),
+            )
+            .map(|label| format!("{label} · reçu {state_text}"))
         }
         BackendUpdate::CommandRefused { command_id, error } => {
             let detail = refusal_text(&error);
-            settle(&mut state.spaces.overview, command_id, CommandOutcome::Refused(error))
-                .map(|label| format!("{label} · refusée par le daemon : {detail}"))
+            settle(
+                &mut state.spaces.overview,
+                command_id,
+                CommandOutcome::Refused(error),
+            )
+            .map(|label| format!("{label} · refusée par le daemon : {detail}"))
         }
         BackendUpdate::CommandNotSent { command_id, reason } => settle(
             &mut state.spaces.overview,
             command_id,
-            CommandOutcome::NotSent { reason: reason.clone() },
+            CommandOutcome::NotSent {
+                reason: reason.clone(),
+            },
         )
         .map(|label| format!("{label} · non émise : {reason}")),
         BackendUpdate::CommandOutcomeUnknown { command_id, reason } => settle(
             &mut state.spaces.overview,
             command_id,
-            CommandOutcome::OutcomeUnknown { reason: reason.clone() },
+            CommandOutcome::OutcomeUnknown {
+                reason: reason.clone(),
+            },
         )
         .map(|label| format!("{label} · issue incertaine : {reason}")),
         _ => None,
@@ -522,12 +530,13 @@ fn receipt_state(state: ReceiptState) -> &'static str {
 
 /// Refus du daemon restitué tel quel : code, raison typée, classe de reprise, message.
 fn refusal_text(error: &IpcError) -> String {
-    let reason = error
-        .reason_code
-        .map_or_else(|| String::from("sans raison typée"), |code| code.to_string());
-    let revision = error
-        .current_revision
-        .map_or_else(String::new, |revision| format!(" · révision courante {revision}"));
+    let reason = error.reason_code.map_or_else(
+        || String::from("sans raison typée"),
+        |code| code.to_string(),
+    );
+    let revision = error.current_revision.map_or_else(String::new, |revision| {
+        format!(" · révision courante {revision}")
+    });
     format!(
         "{} ({reason}, retry {}) {}{revision}",
         error.code, error.retry_class, error.message
@@ -580,7 +589,10 @@ fn read_line(state: &TuiState) -> String {
             last_read(ov)
         ),
         OverviewRead::Failed { detail } => {
-            format!("Lecture en échec : {detail} · affichage : {}", last_read(ov))
+            format!(
+                "Lecture en échec : {detail} · affichage : {}",
+                last_read(ov)
+            )
         }
     };
     let filter = state.filter_query.trim();
@@ -804,7 +816,7 @@ pub(super) fn handle_navigation_key(
 struct Rows<'a> {
     title: String,
     selected: Option<usize>,
-    rows: &'a [String],
+    items: &'a [String],
     focused: bool,
 }
 
@@ -819,10 +831,10 @@ fn draw_rows(frame: &mut Frame<'_>, area: Rect, view: Rows<'_>, caps: &TerminalC
     let start = view
         .selected
         .map_or(0, |index| index.saturating_sub(height / 2));
-    let items: Vec<ListItem<'_>> = if view.rows.is_empty() {
+    let items: Vec<ListItem<'_>> = if view.items.is_empty() {
         vec![ListItem::new(fit("(aucun)", inner.width, caps))]
     } else {
-        view.rows
+        view.items
             .iter()
             .enumerate()
             .skip(start)
@@ -842,41 +854,30 @@ fn draw_rows(frame: &mut Frame<'_>, area: Rect, view: Rows<'_>, caps: &TerminalC
     frame.render_widget(List::new(items).block(block), area);
 }
 
-fn draw_projects(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    state: &TuiState,
-    projects: &[&ProjectEntry],
-) {
+fn draw_projects(frame: &mut Frame<'_>, area: Rect, state: &TuiState, projects: &[&ProjectEntry]) {
     let ov = &state.spaces.overview;
     let selected = projects
         .iter()
         .position(|project| Some(project.project_id) == ov.selected_project);
-    let rows: Vec<String> = projects.iter().map(|project| project_row(project)).collect();
-    let title = format!(
-        " Projets ({}/{}) ",
-        projects.len(),
-        ov.projects.len()
-    );
+    let rows: Vec<String> = projects
+        .iter()
+        .map(|project| project_row(project))
+        .collect();
+    let title = format!(" Projets ({}/{}) ", projects.len(), ov.projects.len());
     draw_rows(
         frame,
         area,
         Rows {
             title,
             selected,
-            rows: &rows,
+            items: &rows,
             focused: ov.pane == OverviewPane::Projects,
         },
         &state.capabilities,
     );
 }
 
-fn draw_missions(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    state: &TuiState,
-    missions: &[&MissionEntry],
-) {
+fn draw_missions(frame: &mut Frame<'_>, area: Rect, state: &TuiState, missions: &[&MissionEntry]) {
     let ov = &state.spaces.overview;
     let caps = &state.capabilities;
     let selected = missions
@@ -886,9 +887,15 @@ fn draw_missions(
         .iter()
         .map(|mission| mission_row(mission, ov.followed.as_ref()))
         .collect();
-    let total = ov.missions.iter().filter(|mission| in_scope(ov, mission)).count();
-    let scope = selected_project(ov, state.filter_query.as_str())
-        .map_or_else(|| String::from("tous projets"), |project| fit(&project.name, 28, caps));
+    let total = ov
+        .missions
+        .iter()
+        .filter(|mission| in_scope(ov, mission))
+        .count();
+    let scope = selected_project(ov, state.filter_query.as_str()).map_or_else(
+        || String::from("tous projets"),
+        |project| fit(&project.name, 28, caps),
+    );
     let title = format!(" Missions · {scope} ({}/{total}) ", missions.len());
     draw_rows(
         frame,
@@ -896,7 +903,7 @@ fn draw_missions(
         Rows {
             title,
             selected,
-            rows: &rows,
+            items: &rows,
             focused: ov.pane == OverviewPane::Missions,
         },
         caps,
@@ -1005,7 +1012,10 @@ pub(super) fn linear_lines(state: &TuiState) -> Vec<Line<'static>> {
         )));
     }
     let missions = visible_missions(ov, filter);
-    lines.push(Line::from(format!("Missions affichées : {}", missions.len())));
+    lines.push(Line::from(format!(
+        "Missions affichées : {}",
+        missions.len()
+    )));
     for mission in &missions {
         lines.push(Line::from(format!(
             "{}{}",

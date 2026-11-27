@@ -334,7 +334,15 @@ pub async fn run_backend_io_worker(
                 project_id,
                 payload,
             } => {
-                run_query(&mut session, &config, &upd_tx, operation, project_id, payload).await;
+                run_query(
+                    &mut session,
+                    &config,
+                    &upd_tx,
+                    operation,
+                    project_id,
+                    payload,
+                )
+                .await;
             }
             BackendCommand::SendCommand { envelope } => {
                 run_command(&mut session, &upd_tx, envelope).await;

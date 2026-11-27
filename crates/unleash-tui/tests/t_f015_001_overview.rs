@@ -22,11 +22,11 @@ use serde_json::json;
 use tokio::sync::mpsc;
 use unleash_domain::{AuthorityGeneration, ProjectId, Revision, Sequence, StreamId};
 use unleash_protocol::{EventCursor, OperationName, ProtocolVersion};
-use uuid::Uuid;
 use unleash_tui::{
     BackendCommand, BackendUpdate, TerminalCapabilities, TuiState, apply_backend_update,
     handle_terminal_event, render_once,
 };
+use uuid::Uuid;
 
 const LINEAGE: u128 = 0x0000_0000_0000_4000_8000_0000_0000_0100;
 const PROJECT: u128 = 0xa73b_59d2_4579_4abc_a6b6_6e17_f1e8_0ea0;
@@ -171,7 +171,10 @@ fn t_f015_001_second_press_emits_nothing_before_the_receipt() {
     let mut term = Terminal::new(TestBackend::new(120, 40)).expect("terminal 120x40");
     render_once(&mut term, &mut state).expect("rendu 120x40");
     let screen = buffer_text(&term);
-    assert!(screen.contains("pause demandée"), "demande affichée : {screen}");
+    assert!(
+        screen.contains("pause demandée"),
+        "demande affichée : {screen}"
+    );
     let row = screen
         .lines()
         .find(|line| line.contains("15f65a93"))
@@ -184,7 +187,10 @@ fn t_f015_001_second_press_emits_nothing_before_the_receipt() {
     handle_terminal_event(&mut state, key(KeyCode::Char('p')), transport);
 
     let again = drain(&mut cmd_rx);
-    assert!(again.is_empty(), "aucune seconde commande avant le reçu : {again:?}");
+    assert!(
+        again.is_empty(),
+        "aucune seconde commande avant le reçu : {again:?}"
+    );
     assert!(
         state.status_line.contains("reçu"),
         "raison du blocage affichée : {}",
