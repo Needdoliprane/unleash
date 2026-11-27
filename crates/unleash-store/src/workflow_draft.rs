@@ -14,10 +14,15 @@ use unleash_protocol::{
 use crate::StoreError;
 use crate::commands::{AggregateKind, CommandMutation, CommitCommandRequest};
 
+pub(crate) mod derived;
+
 const CREATE: &str = "CreateWorkflowDraft";
 
 /// Checks that the prepared mutation retains the draft identified by the command.
 pub(crate) fn validate_identity(req: &CommitCommandRequest) -> Result<(), StoreError> {
+    if let CommandMutation::CreateWorkflowDraftFromVersion(prepared) = &req.mutation {
+        return prepared.validate_identity(req);
+    }
     let envelope = &req.envelope;
     let CommandMutation::CreateWorkflowDraft {
         draft_id,
@@ -81,35 +86,17 @@ pub(crate) struct NewWorkflowDraft<'a> {
 pub(crate) fn insert_tx(
     tx: &Transaction<'_>,
     now_ms: TimestampMs,
+    schema_version: i64,
     draft: &NewWorkflowDraft<'_>,
 ) -> Result<Revision, StoreError> {
-    crate::commands::ensure_creation_rev(draft.expected_revision, draft.command_id)?;
-    let exists: i64 = tx
-        .query_row(
-            "SELECT COUNT(*) FROM workflow_drafts WHERE draft_id = ?1",
-            [draft.draft_id.to_string()],
-            |row| row.get(0),
-        )
-        .map_err(StoreError::from_rusqlite)?;
-    if exists > 0 {
-        return Err(StoreError::RevisionConflict {
-            current_revision: Revision::new(1),
-            expected_revision: draft.expected_revision,
-            command_id: Some(draft.command_id),
-        });
-    }
-    let project: i64 = tx
-        .query_row(
-            "SELECT COUNT(*) FROM projects WHERE project_id = ?1",
-            [draft.project_id.to_string()],
-            |row| row.get(0),
-        )
-        .map_err(StoreError::from_rusqlite)?;
-    if project == 0 {
-        return Err(StoreError::NotFound(
-            "Projet du brouillon introuvable".to_owned(),
-        ));
-    }
+    ensure_creatable(
+        tx,
+        schema_version,
+        draft.draft_id,
+        draft.project_id,
+        draft.expected_revision,
+        draft.command_id,
+    )?;
     // L'empreinte se calcule sur les octets écrits : le texte et son empreinte ne divergent pas.
     let text_hash = Sha256Digest::from_bytes(draft.text_utf8).to_string();
     tx.execute(
@@ -129,6 +116,56 @@ pub(crate) fn insert_tx(
     Ok(Revision::new(1))
 }
 
+fn ensure_creatable(
+    tx: &Transaction<'_>,
+    schema_version: i64,
+    draft: DraftId,
+    project: ProjectId,
+    expected_revision: Revision,
+    command_id: CommandId,
+) -> Result<(), StoreError> {
+    crate::commands::ensure_creation_rev(expected_revision, command_id)?;
+    let sql = if schema_version >= derived::SCHEMA_VERSION {
+        "SELECT EXISTS(SELECT 1 FROM workflow_drafts WHERE draft_id=?1)
+             OR EXISTS(SELECT 1 FROM workflow_version_drafts WHERE draft_id=?1)"
+    } else {
+        "SELECT EXISTS(SELECT 1 FROM workflow_drafts WHERE draft_id=?1)"
+    };
+    let exists: bool = tx.query_row(sql, [draft.to_string()], |row| row.get(0))?;
+    if exists {
+        return Err(StoreError::RevisionConflict {
+            current_revision: Revision::new(1),
+            expected_revision,
+            command_id: Some(command_id),
+        });
+    }
+    let project_exists: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM projects WHERE project_id=?1)",
+        [project.to_string()],
+        |row| row.get(0),
+    )?;
+    if !project_exists {
+        return Err(StoreError::NotFound(
+            "Projet du brouillon introuvable".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn require_project_access(
+    project: ProjectId,
+    allowed_projects: Option<&HashSet<ProjectId>>,
+    operation: &str,
+) -> Result<(), StoreError> {
+    if allowed_projects.is_some_and(|allowed| !allowed.contains(&project)) {
+        return Err(StoreError::ScopeDenied {
+            reason: Some(ReasonCode::AccessDenied),
+            message: format!("Projet hors du périmètre autorisé pour {operation}"),
+        });
+    }
+    Ok(())
+}
+
 /// Lit un brouillon manuel d'un projet, avec les octets exacts de son texte.
 ///
 /// # Errors
@@ -139,12 +176,7 @@ pub(crate) fn get_conn(
     project: ProjectId,
     allowed_projects: Option<&HashSet<ProjectId>>,
 ) -> Result<WorkflowDraftProjection, StoreError> {
-    if allowed_projects.is_some_and(|allowed| !allowed.contains(&project)) {
-        return Err(StoreError::ScopeDenied {
-            reason: Some(ReasonCode::AccessDenied),
-            message: "Projet hors du périmètre autorisé pour GetWorkflowDraft".to_owned(),
-        });
-    }
+    require_project_access(project, allowed_projects, "GetWorkflowDraft")?;
     let found = conn
         .query_row(
             "SELECT revision,text_hash,text_utf8 FROM workflow_drafts

@@ -337,6 +337,8 @@ pub enum CommandMutation {
         /// Octets UTF-8 exacts du texte, sans analyse ni normalisation.
         text_utf8: Vec<u8>,
     },
+    /// Creates a draft that retains an exact, authorised published workflow version.
+    CreateWorkflowDraftFromVersion(Box<crate::PreparedDerivedWorkflowDraft>),
     /// Retient le rapport et son catalogue dans la transaction de son reçu.
     RecordWorkflowValidation {
         /// Rapport établi pour les octets exacts du brouillon.
@@ -2151,6 +2153,7 @@ fn apply_command_mutation(
         } => crate::workflow_draft::insert_tx(
             tx,
             now_ms,
+            daemon.schema_version,
             &crate::workflow_draft::NewWorkflowDraft {
                 draft_id: *draft_id,
                 project_id: *project_id,
@@ -2160,6 +2163,15 @@ fn apply_command_mutation(
                 command_id: cmd_id,
             },
         ),
+        CommandMutation::CreateWorkflowDraftFromVersion(draft) => {
+            crate::workflow_draft::derived::commit_tx(
+                tx,
+                (config, daemon, now_ms),
+                envelope,
+                actor_id,
+                draft,
+            )
+        }
         CommandMutation::RecordWorkflowValidation {
             report,
             catalogue_manifest_jcs,
