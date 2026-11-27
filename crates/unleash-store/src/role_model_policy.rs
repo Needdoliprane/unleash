@@ -754,16 +754,16 @@ mod tests {
         ];
         let accepted: Vec<_> = invalid
             .into_iter()
-            .filter_map(
-                |(field, document)| match policy.verify_bundle(&profile, &document, &constraints) {
+            .filter_map(|(field, document)| {
+                match policy.verify_bundle(&profile, &document, &constraints) {
                     Ok(()) => Some(field),
                     Err(StoreError::ContractViolation {
                         reason: Some(ReasonCode::ModelConfigurationConflict),
                         ..
                     }) => None,
                     Err(error) => panic!("unexpected refusal for {field}: {error}"),
-                },
-            )
+                }
+            })
             .collect();
         assert!(
             accepted.is_empty(),
