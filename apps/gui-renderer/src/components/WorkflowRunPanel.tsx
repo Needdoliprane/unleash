@@ -34,8 +34,10 @@ function runDetails(value: unknown, target: RunTarget | null) {
     }
     const state = text(fields.state);
     const purpose = text(fields.purpose);
+    const isPrepared = state === "prepared";
     return {
         state: RUN_STATES.get(state) ?? state,
+        isPrepared,
         purpose: RUN_PURPOSES.get(purpose) ?? purpose,
         revision: number(fields.revision),
         missionId: text(fields.mission_id),
@@ -43,7 +45,7 @@ function runDetails(value: unknown, target: RunTarget | null) {
         definitionHash: text(fields.definition_hash),
         bundleHash: text(fields.effective_bundle_hash),
         offersStart:
-            state === "prepared" &&
+            isPrepared &&
             purpose === "operational" &&
             typeof fields.plan === "object" &&
             fields.plan !== null &&
@@ -79,7 +81,7 @@ function RunDetail({
     const detail = read.state === "ready" ? read.data : null;
     const waiting =
         feedback?.kind === "observing" &&
-        (detail === null || detail.revision <= feedback.previousRevision);
+        (detail === null || detail.isPrepared || detail.revision <= feedback.previousRevision);
     const confirmedStart =
         feedback?.kind === "observing" && !waiting ? feedback.previousRevision : null;
     const canStart = detail?.offersStart === true && !waiting && feedback?.kind !== "refused";
