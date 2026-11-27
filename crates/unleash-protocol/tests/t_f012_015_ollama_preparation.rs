@@ -19,9 +19,13 @@ use unleash_protocol::{
 fn t_f012_015_refusal_requires_exact_admission() -> Result<(), Box<dyn std::error::Error>> {
     let mut document = ollama_chat_body("inert-fixture", "OK", 1, &BTreeMap::new());
     let prompt = "/messages/0/content";
-    *document.pointer_mut(prompt).ok_or("missing fixture prompt")? = json!(7);
+    *document
+        .pointer_mut(prompt)
+        .ok_or("missing fixture prompt")? = json!(7);
     let admitted_body = canonicalize_to_vec(&document)?;
-    *document.pointer_mut(prompt).ok_or("missing fixture prompt")? = json!(8);
+    *document
+        .pointer_mut(prompt)
+        .ok_or("missing fixture prompt")? = json!(8);
     let changed_body = canonicalize_to_vec(&document)?;
     let body_digest = Sha256Digest::from_bytes(&admitted_body);
 

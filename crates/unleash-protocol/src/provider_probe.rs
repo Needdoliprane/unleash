@@ -254,10 +254,10 @@ pub fn check_admitted_ollama_chat_preparation(
         return Err(OllamaChatPreparationError::BindingMismatch);
     }
 
-    let encoded =
-        std::str::from_utf8(inputs.body).map_err(|_| OllamaChatPreparationError::BodyUnavailable)?;
-    let document =
-        parse_json_value_strict(encoded).map_err(|_| OllamaChatPreparationError::BodyUnavailable)?;
+    let encoded = std::str::from_utf8(inputs.body)
+        .map_err(|_| OllamaChatPreparationError::BodyUnavailable)?;
+    let document = parse_json_value_strict(encoded)
+        .map_err(|_| OllamaChatPreparationError::BodyUnavailable)?;
     if document
         .pointer("/messages/0/content")
         .and_then(Value::as_str)
