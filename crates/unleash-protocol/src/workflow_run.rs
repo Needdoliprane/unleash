@@ -1,9 +1,9 @@
 //! Wire coordinates for preparing, reading and listing workflow runs.
 
-use std::{fmt, marker::PhantomData};
-
-use serde::{Deserialize, Deserializer, Serialize, de};
+use serde::{Deserialize, Deserializer, Serialize};
 use unleash_domain::{MissionId, ProjectId, Revision, RunId, RunState, Sha256Digest};
+
+use crate::wire_object::{MAX_WIRE_REVISION, WireObject};
 
 /// Page size retained when `ListRuns` omits `page_size`.
 pub const DEFAULT_RUN_PAGE_SIZE: u16 = 50;
@@ -13,9 +13,6 @@ pub const MAX_RUN_PAGE_SIZE: u16 = 100;
 
 /// Largest length, in bytes, of an `opaque_cursor` of `ListRuns`.
 pub const MAX_OPAQUE_CURSOR_LEN: usize = 512;
-
-// The IPC schema bounds revisions to the range of interoperable JSON integers.
-const MAX_WIRE_REVISION: u64 = (1_u64 << 53) - 1;
 
 /// Exact published source of an operational run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -320,29 +317,5 @@ impl TryFrom<WireObject<RawRunPage>> for RunPage {
             next_cursor: raw.next_cursor,
             coverage: raw.coverage,
         })
-    }
-}
-
-// Serde's struct derive also accepts positional sequences. Preserve its field checks
-// by decoding through a map before handing the input to the derived DTO.
-struct WireObject<T>(T);
-
-impl<'de, T: Deserialize<'de>> Deserialize<'de> for WireObject<T> {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct ObjectVisitor<T>(PhantomData<T>);
-
-        impl<'de, T: Deserialize<'de>> de::Visitor<'de> for ObjectVisitor<T> {
-            type Value = WireObject<T>;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("a run list object")
-            }
-
-            fn visit_map<A: de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
-                T::deserialize(de::value::MapAccessDeserializer::new(map)).map(WireObject)
-            }
-        }
-
-        deserializer.deserialize_map(ObjectVisitor(PhantomData))
     }
 }

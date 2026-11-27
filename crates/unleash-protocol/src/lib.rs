@@ -26,8 +26,10 @@ pub mod provider_probe;
 pub mod provider_profile;
 pub mod strict_json;
 pub mod ts_export;
+mod wire_object;
 pub mod workflow_draft;
 pub mod workflow_run;
+pub mod workflow_validation;
 
 pub use canonical::{
     canonical_sha256, canonicalize_to_string, canonicalize_to_vec, compute_command_digest_v2,
@@ -65,4 +67,7 @@ pub use workflow_run::{
     CreateRunPayload, CreateRunPurpose, CreateRunSource, DEFAULT_RUN_PAGE_SIZE, GetRunPayload,
     ListRunsPayload, ListRunsPayloadError, MAX_OPAQUE_CURSOR_LEN, MAX_RUN_PAGE_SIZE,
     RunCoverageStatus, RunListEntry, RunPage, RunPageCoverage, RunPurpose,
+};
+pub use workflow_validation::{
+    GetWorkflowValidationPayload, ValidateWorkflowDraftPayload, WorkflowValidationProjection,
 };
