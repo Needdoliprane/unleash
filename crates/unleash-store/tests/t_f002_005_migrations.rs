@@ -253,6 +253,18 @@ fn migration_checksums(store: &UnleashStore) -> Result<Vec<(i64, String)>, Store
     })
 }
 
+fn has_model_policy_history_column(store: &UnleashStore) -> Result<bool, StoreError> {
+    store.read_snapshot(|db, _| {
+        db.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_info('settings')
+                            WHERE name = 'model_policy_history_json')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(StoreError::from_rusqlite)
+    })
+}
+
 fn assert_v020_refuses_v021_without_writes(config: StoreConfig) -> Result<(), StoreError> {
     let db_path = config.db_path.clone();
     let before_refusal = std::fs::read(&db_path)?;
@@ -300,7 +312,7 @@ fn migration_v020_to_v021_preserves_settings_without_granting_model_authority()
         Ok(())
     })?;
     let before = store.read_settings(SettingsScopeKind::User, "default")?;
-    assert!(before.model_policy_versions.is_empty());
+    assert!(!has_model_policy_history_column(&store)?);
     let mut expected_checksums = migration_checksums(&store)?;
     assert_eq!(expected_checksums.len(), 20);
     let backup = store.prepare_backup(PrepareBackupRequest {
@@ -333,16 +345,7 @@ fn migration_v020_to_v021_preserves_settings_without_granting_model_authority()
         rolled_back.read_settings(SettingsScopeKind::User, "default")?,
         before
     );
-    let has_history_column: bool = rolled_back.read_snapshot(|db, _| {
-        db.query_row(
-            "SELECT EXISTS (SELECT 1 FROM pragma_table_info('settings')
-                            WHERE name = 'model_policy_history_json')",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(StoreError::from_rusqlite)
-    })?;
-    assert!(!has_history_column);
+    assert!(!has_model_policy_history_column(&rolled_back)?);
     rolled_back.shutdown()?;
 
     let upgraded = UnleashStore::open_with_migration_backup(next, Some(backup.backup_id))?;
