@@ -821,8 +821,12 @@ mod tests {
             vec![target.clone(), target],
         ] {
             intent.resource_refs = invalid_targets;
-            let entry =
-                observation(intent.clone(), receipt.clone(), ObservationCause::Execution, None);
+            let entry = observation(
+                intent.clone(),
+                receipt.clone(),
+                ObservationCause::Execution,
+                None,
+            );
             assert!(project(&entry).is_err());
         }
     }

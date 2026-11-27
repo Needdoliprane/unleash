@@ -597,7 +597,9 @@ async fn t_f010_009_persists_git_observation_unknown_after_reopen() {
         let store = UnleashStore::open(config).unwrap();
         let row = store.daemon_state().unwrap();
         let fence = LineageFence::new(row.authority_generation, row.daemon_epoch, Fence::ZERO);
-        store.register_principal("p-sys", "system", "p-sys").unwrap();
+        store
+            .register_principal("p-sys", "system", "p-sys")
+            .unwrap();
         let cause = commit_settings_cause(
             &store,
             row.authority_generation,
@@ -686,48 +688,54 @@ async fn assert_git_unknown_after_reopen(
     dispatch_id: DispatchId,
     executor_reason: &str,
 ) {
-    let (state, dispatches, events, observation, effects) = tokio::task::spawn_blocking(move || {
-        let reopened = Arc::try_unwrap(store).unwrap().restart_same_lineage().unwrap();
-        reopened.reconcile_recovered_actions_after_restart().unwrap();
-        reopened.read_snapshot(|conn, _| {
-            let key = action_id.to_string();
-            let state: String = conn.query_row(
-                "SELECT state FROM actions WHERE action_id=?1",
-                [&key],
-                |row| row.get(0),
-            )?;
-            let dispatches: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM action_dispatches WHERE action_id=?1",
-                [&key],
-                |row| row.get(0),
-            )?;
-            let mut event_query = conn.prepare(
+    let (state, dispatches, events, observation, effects) =
+        tokio::task::spawn_blocking(move || {
+            let reopened = Arc::try_unwrap(store)
+                .unwrap()
+                .restart_same_lineage()
+                .unwrap();
+            reopened
+                .reconcile_recovered_actions_after_restart()
+                .unwrap();
+            reopened.read_snapshot(|conn, _| {
+                let key = action_id.to_string();
+                let state: String = conn.query_row(
+                    "SELECT state FROM actions WHERE action_id=?1",
+                    [&key],
+                    |row| row.get(0),
+                )?;
+                let dispatches: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM action_dispatches WHERE action_id=?1",
+                    [&key],
+                    |row| row.get(0),
+                )?;
+                let mut event_query = conn.prepare(
                 "SELECT event_type FROM events WHERE aggregate_type='action' AND aggregate_id=?1
                  AND event_type IN ('ActionAuthorizationRequested','ActionAuthorized',
                                     'ActionDispatchCommitted','ActionObserved') ORDER BY sequence",
             )?;
-            let events = event_query
-                .query_map([&key], |row| row.get::<_, String>(0))?
-                .collect::<Result<Vec<_>, _>>()?;
-            let observation: Option<String> = conn
-                .query_row(
-                    "SELECT phase_json FROM broker_phase_records
+                let events = event_query
+                    .query_map([&key], |row| row.get::<_, String>(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                let observation: Option<String> = conn
+                    .query_row(
+                        "SELECT phase_json FROM broker_phase_records
                      WHERE action_id=?1 AND phase_key='observation:1'",
-                    [&key],
+                        [&key],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                let effects: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM events WHERE event_type='IntegrationEffectObserved'",
+                    [],
                     |row| row.get(0),
-                )
-                .optional()?;
-            let effects: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM events WHERE event_type='IntegrationEffectObserved'",
-                [],
-                |row| row.get(0),
-            )?;
-            Ok((state, dispatches, events, observation, effects))
+                )?;
+                Ok((state, dispatches, events, observation, effects))
+            })
         })
-    })
-    .await
-    .unwrap()
-    .unwrap();
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(state, "outcome_unknown");
     assert_eq!(dispatches, 1);
     assert_eq!(effects, 0);
