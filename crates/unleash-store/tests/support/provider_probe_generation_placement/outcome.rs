@@ -234,6 +234,7 @@ fn t_f012_015_managed_generation_unknown_outcome_is_recorded_without_a_native_fa
 -> Result<(), Box<dyn std::error::Error>> {
     let (store, _root, _clock, caller, _pool, mandate) = setup(ProviderDialectKind::OllamaChat);
     let (permit, request, native, intent_digest) = dispatched_generation(&store, &caller, mandate)?;
+    let action = native.action_id;
     let unknown = generation_observation(
         &store,
         &request,
@@ -251,7 +252,7 @@ fn t_f012_015_managed_generation_unknown_outcome_is_recorded_without_a_native_fa
     let commit = store.commit_managed_generation_observation(&permit, unknown.clone(), None)?;
     assert!(!commit.replayed);
     let after = store
-        .inspect_broker_action(native.action_id)?
+        .inspect_broker_action(action)?
         .ok_or("missing probe action")?;
     assert_eq!(after.state, unleash_domain::ActionState::OutcomeUnknown);
     assert_eq!(after.dispatch_id, Some(permit.dispatch_id()));
@@ -262,7 +263,7 @@ fn t_f012_015_managed_generation_unknown_outcome_is_recorded_without_a_native_fa
     let replay = store.commit_managed_generation_observation(&permit, unknown, None)?;
     assert!(replay.replayed);
     assert_eq!(replay.event_cursor, commit.event_cursor);
-    assert_eq!(count_observations(&store, native.action_id)?, 1);
+    assert_eq!(count_observations(&store, action)?, 1);
     Ok(())
 }
 
@@ -345,13 +346,14 @@ fn dispatched_generation(
         request.clone(),
         transport.request_digest,
     )?;
+    let dispatch_id = permit.dispatch_id();
     Ok((
         permit,
         request,
         ManagedGenerationObservation {
             schema_version: 1,
             action_id: action,
-            dispatch_id: permit.dispatch_id(),
+            dispatch_id,
             request_digest: transport.request_digest,
             response_digest: Sha256Digest::from_bytes(b"fixture ndjson body"),
             outcome_digest: Sha256Digest::from_bytes(b"fixture native outcome"),
