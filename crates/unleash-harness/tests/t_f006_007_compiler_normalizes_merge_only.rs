@@ -1,6 +1,9 @@
 //! T-F006-007 / AC-F006-007 / REQ-COMP-007 — normalisation déterministe de Dev → Merge.
 
-#![expect(clippy::expect_used, reason = "Les entrées du témoin sont des fixtures fixes")]
+#![expect(
+    clippy::expect_used,
+    reason = "Les entrées du témoin sont des fixtures fixes"
+)]
 
 use serde_json::{Value, json};
 use unleash_domain::Sha256Digest;
@@ -43,11 +46,16 @@ fn merge_only_normalization_ignores_object_key_order() {
             catalogue_document(include_bytes!("../../../.claude/examples/skill.json")),
         ),
         (
-            catalogue_document(include_bytes!("../../../.claude/examples/integration-role.json")),
-            catalogue_document(include_bytes!("../../../.claude/examples/integration-skill.json")),
+            catalogue_document(include_bytes!(
+                "../../../.claude/examples/integration-role.json"
+            )),
+            catalogue_document(include_bytes!(
+                "../../../.claude/examples/integration-skill.json"
+            )),
         ),
     ];
-    let original = compile_workflow(MERGE_ONLY, &catalogue).expect("compiler la fixture Dev → Merge");
+    let original =
+        compile_workflow(MERGE_ONLY, &catalogue).expect("compiler la fixture Dev → Merge");
     let reordered =
         compile_workflow(MERGE_ONLY_JCS, &catalogue).expect("compiler le document aux clés triées");
 
@@ -67,7 +75,8 @@ fn merge_only_normalization_ignores_object_key_order() {
     assert_eq!(original.bounds.max_agent_executions, 5);
     assert_eq!(original.bounds.max_concurrent_action_executions, 0);
 
-    let normalized = decode(&original.normalized_bytes).expect("définition normalisée du profil v1");
+    let normalized =
+        decode(&original.normalized_bytes).expect("définition normalisée du profil v1");
     assert_eq!(normalized.body().id().as_str(), "delivery");
     let steps = match normalized.body().kind() {
         NodeKind::Sequence(sequence) => Some(sequence.steps()),

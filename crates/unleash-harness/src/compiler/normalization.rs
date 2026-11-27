@@ -1,10 +1,10 @@
 //! Compilation mécanique du sous-ensemble séquentiel v1 (REQ-COMP-007).
 
-use serde_json::Value;
+use serde_json::{Number, Value};
 use thiserror::Error;
 use unleash_domain::Sha256Digest;
 
-use crate::ast::{Binding, DecodeError, Definition, NodeKind, NodeKindName, TaskType, decode};
+use crate::ast::{Binding, DecodeError, Definition, Node, NodeKind, NodeKindName, TaskType, decode};
 use crate::profile::Profile;
 use crate::values::{Identifier, Version, VersionRef};
 
@@ -130,7 +130,9 @@ pub fn compile_workflow(
 ) -> Result<CompiledWorkflow, CompileWorkflowError> {
     let definition = decode(bytes)?;
     if definition.profile() != Profile::V1 {
-        return Err(CompileWorkflowError::UnsupportedProfile(definition.profile()));
+        return Err(CompileWorkflowError::UnsupportedProfile(
+            definition.profile(),
+        ));
     }
     if let Some(diagnostic) = validate_local_references(&definition).into_iter().next() {
         return Err(CompileWorkflowError::Diagnostic(
@@ -155,7 +157,9 @@ pub fn compile_workflow(
         .map_err(|error| CompileWorkflowError::Canonicalization(error.to_string()))?;
     let normalized_bytes = serde_jcs::to_vec(&document)
         .map_err(|error| CompileWorkflowError::Canonicalization(error.to_string()))?;
-    if !decode(&normalized_bytes).is_ok_and(|normalized| normalized == definition) {
+    if !decode(&normalized_bytes)
+        .is_ok_and(|normalized| equivalent_definition(&definition, &normalized))
+    {
         return Err(CompileWorkflowError::NormalizationChangedDefinition);
     }
     let normalized_digest = Sha256Digest::from_bytes(&normalized_bytes);
@@ -170,12 +174,107 @@ pub fn compile_workflow(
     })
 }
 
+fn equivalent_definition(left: &Definition, right: &Definition) -> bool {
+    // Les champs du DSL conservent leur égalité typée. Seuls les littéraux
+    // JSON des entrées de tâche acceptent des écritures numériques équivalentes.
+    left.profile() == right.profile()
+        && left.workflow_id() == right.workflow_id()
+        && left.version() == right.version()
+        && left.name() == right.name()
+        && left.description() == right.description()
+        && left.model_policy() == right.model_policy()
+        && left.bindings().eq(right.bindings())
+        && left.budget() == right.budget()
+        && left.success_when() == right.success_when()
+        && equivalent_node(left.body(), right.body())
+}
+
+fn equivalent_node(left: &Node, right: &Node) -> bool {
+    left.id() == right.id()
+        && match (left.kind(), right.kind()) {
+            (NodeKind::Sequence(left), NodeKind::Sequence(right)) => {
+                let left = left.steps();
+                let right = right.steps();
+                left.len() == right.len()
+                    && left
+                        .zip(right)
+                        .all(|(left, right)| equivalent_node(left, right))
+            }
+            (NodeKind::Task(left), NodeKind::Task(right)) => {
+                left.binding() == right.binding()
+                    && left.task_type() == right.task_type()
+                    && left.scope_key() == right.scope_key()
+                    && left.timeout_seconds() == right.timeout_seconds()
+                    && left.max_attempts() == right.max_attempts()
+                    && left.inputs().len() == right.inputs().len()
+                    && left.inputs().iter().all(|(key, value)| {
+                        right
+                            .inputs()
+                            .get(key)
+                            .is_some_and(|other| equivalent_literal(value, other))
+                    })
+            }
+            _ => false,
+        }
+}
+
+fn equivalent_literal(left: &Value, right: &Value) -> bool {
+    match (left, right) {
+        (Value::Number(left), Value::Number(right)) => {
+            left == right || same_integer_and_decimal(left, right)
+        }
+        (Value::Array(left), Value::Array(right)) => {
+            left.len() == right.len()
+                && left
+                    .iter()
+                    .zip(right)
+                    .all(|(left, right)| equivalent_literal(left, right))
+        }
+        (Value::Object(left), Value::Object(right)) => {
+            left.len() == right.len()
+                && left.iter().all(|(key, value)| {
+                    right
+                        .get(key)
+                        .is_some_and(|other| equivalent_literal(value, other))
+                })
+        }
+        _ => left == right,
+    }
+}
+
+fn same_integer_and_decimal(left: &Number, right: &Number) -> bool {
+    let (integer, decimal) = if left.is_f64() {
+        (right, left)
+    } else {
+        (left, right)
+    };
+    if !decimal.is_f64() {
+        return false;
+    }
+    let Some(decimal) = decimal.as_f64().filter(|value| value.fract() == 0.0) else {
+        return false;
+    };
+    let integer = integer
+        .as_i64()
+        .map(i128::from)
+        .or_else(|| integer.as_u64().map(i128::from));
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Le flottant est entier et toute saturation i128 est hors de la plage i64/u64"
+    )]
+    let decimal = decimal as i128;
+    integer == Some(decimal)
+}
+
 fn compilation_bounds(definition: &Definition) -> Result<CompilationBounds, CompileWorkflowError> {
     let activation_upper_bound = definition.body().walk().try_fold(0_u64, |total, node| {
         let activations = match node.kind() {
             NodeKind::Sequence(_) => 1,
             NodeKind::Task(task)
-                if matches!(task.task_type(), TaskType::ExecuteSkill | TaskType::Integrate) =>
+                if matches!(
+                    task.task_type(),
+                    TaskType::ExecuteSkill | TaskType::Integrate
+                ) =>
             {
                 task.max_attempts().get()
             }
