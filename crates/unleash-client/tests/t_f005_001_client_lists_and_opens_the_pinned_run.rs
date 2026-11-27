@@ -136,7 +136,7 @@ impl Drop for FixtureDaemon {
 async fn read_frame(stream: &mut UnixStream) -> std::io::Result<Option<String>> {
     let mut header = [0u8; 4];
     match stream.read_exact(&mut header).await {
-        Ok(()) => {}
+        Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
         Err(e) => return Err(e),
     }
@@ -414,8 +414,9 @@ async fn t_f005_001_client_lists_and_opens_the_pinned_run() {
 
     // Requêtes reçues : exactement les lectures attendues, dans le projet de l'enveloppe, et
     // aucune mutation, aucune résolution de version.
-    assert_eq!(daemon.queries().len(), 4);
-    let [list_a, list_b, get, outside] = daemon.queries().as_slice() else {
+    let queries = daemon.queries();
+    assert_eq!(queries.len(), 4);
+    let [list_a, list_b, get, outside] = queries.as_slice() else {
         panic!("quatre lectures attendues");
     };
     assert_eq!(list_a.query_type, "ListRuns");
