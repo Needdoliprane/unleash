@@ -567,5 +567,9 @@ fn rejects_fractional_guard_value_even_when_close_to_integer() {
 fn rejects_version_above_safe_integer_limit() {
     let document = merge_only_with_version("9007199254740992");
 
-    assert_structure_error_bytes(document.as_bytes(), "/version", "type ou valeur hors profil");
+    assert_structure_error_bytes(
+        document.as_bytes(),
+        "/version",
+        "type ou valeur hors profil",
+    );
 }
