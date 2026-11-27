@@ -147,13 +147,22 @@ pub(crate) struct InternalEventSubscription {
 
 impl InternalEventSubscription {
     pub(crate) async fn changed(&mut self) -> Result<(), ()> {
+        self.receive_batch().await.map(|_| ())
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn next_batch(&mut self) -> Result<Vec<EventEnvelope>, ()> {
+        self.receive_batch().await
+    }
+
+    async fn receive_batch(&mut self) -> Result<Vec<EventEnvelope>, ()> {
         if self.receiver.is_closed() {
             return Err(());
         }
         tokio::select! {
             biased;
             ()=self.aborted.notified()=>Err(()),
-            events=self.receiver.recv()=>events.map(|_|()).ok_or(()),
+            events=self.receiver.recv()=>events.ok_or(()),
         }
     }
 }

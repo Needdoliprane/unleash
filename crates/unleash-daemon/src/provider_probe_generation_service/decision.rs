@@ -1,6 +1,8 @@
 //! Admit a staged probe and journal its decision, dispatch and execution observation.
 
+use super::publish_generation_cursor;
 use crate::broker_activity::BrokerActivityGuard;
+use crate::ipc::DaemonRuntimeState;
 use std::{
     collections::BTreeSet,
     sync::{
@@ -24,8 +26,8 @@ use unleash_action_broker::{
     StrictNoneAcceptedObligationChecker, SystemClockAndTimer, compute_effective_authority,
 };
 use unleash_domain::{
-    ActionId, ActionState, AuthorizationEvaluationId, ClockPort, DispatchId, LineageFence,
-    Revision, Sha256Digest,
+    ActionId, ActionState, AuthorizationEvaluationId, AuthorityGeneration, ClockPort, DispatchId,
+    LineageFence, Revision, Sha256Digest,
 };
 use unleash_model_router::{
     ollama::OllamaOutcome,
@@ -34,7 +36,7 @@ use unleash_model_router::{
     },
     transport::BrokerDispatch,
 };
-use unleash_protocol::CommandEnvelope;
+use unleash_protocol::{CommandEnvelope, EventCursor};
 use unleash_store::{
     BrokerEvaluation, BrokerIntent, BrokerPhase, BrokerPhaseRequest, CallerAuthority,
     GuardPolicyMode, GuardTransport, ManagedGenerationAdmission, ManagedGenerationAuthorizing,
@@ -53,6 +55,8 @@ pub(super) enum GenerationDecisionError {
     Broker(#[from] ActionBrokerError),
     #[error(transparent)]
     Task(#[from] tokio::task::JoinError),
+    #[error(transparent)]
+    Placement(#[from] super::ProviderServiceLaunchError),
     #[error("generation action {action_id} awaits approval (evaluation {evaluation_id})")]
     ApprovalRequired {
         action_id: ActionId,
@@ -69,6 +73,37 @@ pub(super) struct GenerationAuthorization {
     pub(super) transport: Arc<GenerationTransportHandoff>,
 }
 
+#[derive(Clone)]
+pub(super) enum GenerationActivity {
+    Standalone,
+    Guarded(Arc<BrokerActivityGuard>),
+    Published {
+        state: Arc<DaemonRuntimeState>,
+        guard: Arc<BrokerActivityGuard>,
+    },
+}
+
+impl From<Arc<BrokerActivityGuard>> for GenerationActivity {
+    fn from(guard: Arc<BrokerActivityGuard>) -> Self {
+        Self::Guarded(guard)
+    }
+}
+
+impl GenerationActivity {
+    fn writer_guard(&self) -> Option<Arc<BrokerActivityGuard>> {
+        match self {
+            Self::Standalone => None,
+            Self::Guarded(guard) | Self::Published { guard, .. } => Some(Arc::clone(guard)),
+        }
+    }
+
+    async fn publish(&self, cursor: EventCursor) {
+        if let Self::Published { state, .. } = self {
+            publish_generation_cursor(state, cursor).await;
+        }
+    }
+}
+
 /// Continue the placement reported by the caller under its broker activity guard.
 /// A drain starting during placement leaves any staged proof available for recovery.
 ///
@@ -80,7 +115,7 @@ pub(super) async fn continue_after_placement(
     caller: &CallerAuthority,
     placement: Option<Uuid>,
     drain_started: &watch::Receiver<bool>,
-    activity: Arc<BrokerActivityGuard>,
+    activity: impl Into<GenerationActivity>,
     execute: impl for<'a> FnOnce(
         &'a ManagedGenerationAdmission,
         BrokerDispatch<'a>,
@@ -88,14 +123,21 @@ pub(super) async fn continue_after_placement(
     ) -> BoxFuture<'a, Result<OllamaChatExecution, OllamaChatError>>
     + Send,
 ) -> Result<Option<OllamaChatExecution>, GenerationDecisionError> {
-    let _activity = activity;
     let Some(evidence) = placement else {
         return Ok(None);
     };
     if *drain_started.borrow() {
         return Ok(None);
     }
-    continue_staged_generation(store, command, caller, evidence, execute).await
+    continue_staged_generation_with_activity(
+        store,
+        command,
+        caller,
+        evidence,
+        activity.into(),
+        execute,
+    )
+    .await
 }
 
 /// Continue an exact staged placement with the transport for the admitted probe.
@@ -120,10 +162,36 @@ pub(super) async fn continue_staged_generation(
     ) -> BoxFuture<'a, Result<OllamaChatExecution, OllamaChatError>>
     + Send,
 ) -> Result<Option<OllamaChatExecution>, GenerationDecisionError> {
+    continue_staged_generation_with_activity(
+        store,
+        command,
+        caller,
+        evidence,
+        GenerationActivity::Standalone,
+        execute,
+    )
+    .await
+}
+
+async fn continue_staged_generation_with_activity(
+    store: &Arc<UnleashStore>,
+    command: &CommandEnvelope,
+    caller: &CallerAuthority,
+    evidence: Uuid,
+    activity: GenerationActivity,
+    execute: impl for<'a> FnOnce(
+        &'a ManagedGenerationAdmission,
+        BrokerDispatch<'a>,
+        Arc<GenerationTransportHandoff>,
+    ) -> BoxFuture<'a, Result<OllamaChatExecution, OllamaChatError>>
+    + Send,
+) -> Result<Option<OllamaChatExecution>, GenerationDecisionError> {
     let writer = Arc::clone(store);
     let command = command.clone();
     let caller = caller.clone();
+    let writer_activity = activity.writer_guard();
     let (admission, _) = tokio::task::spawn_blocking(move || {
+        let _activity = writer_activity;
         crate::execution_scheduler::schedule_managed_generation(
             &writer, &command, &caller, evidence,
         )
@@ -132,13 +200,14 @@ pub(super) async fn continue_staged_generation(
     let Some(admission) = admission else {
         return Ok(None);
     };
+    activity.publish(admission.commit.event_cursor).await;
     let admission = Arc::new(admission);
     let GenerationAuthorization {
         broker,
         authority,
         outcome,
         transport,
-    } = authorize_admitted_generation(store, &admission).await?;
+    } = authorize_admitted_generation_with_activity(store, &admission, activity).await?;
     let decision = match outcome {
         AuthorizationOutcome::Authorized(decision) => decision,
         AuthorizationOutcome::ApprovalRequired {
@@ -171,11 +240,23 @@ pub(super) async fn authorize_admitted_generation(
     store: &Arc<UnleashStore>,
     admission: &Arc<ManagedGenerationAdmission>,
 ) -> Result<GenerationAuthorization, GenerationDecisionError> {
+    authorize_admitted_generation_with_activity(store, admission, GenerationActivity::Standalone)
+        .await
+}
+
+async fn authorize_admitted_generation_with_activity(
+    store: &Arc<UnleashStore>,
+    admission: &Arc<ManagedGenerationAdmission>,
+    activity: GenerationActivity,
+) -> Result<GenerationAuthorization, GenerationDecisionError> {
     let reader = Arc::clone(store);
     let handoff = Arc::clone(admission);
-    let original =
-        tokio::task::spawn_blocking(move || reader.read_managed_generation_authorizing(&handoff))
-            .await??;
+    let reader_activity = activity.writer_guard();
+    let original = tokio::task::spawn_blocking(move || {
+        let _activity = reader_activity;
+        reader.read_managed_generation_authorizing(&handoff)
+    })
+    .await??;
     let intent: ActionIntent = serde_json::from_value(serde_json::Value::Object(
         original.intent().manifest.clone(),
     ))
@@ -194,6 +275,7 @@ pub(super) async fn authorize_admitted_generation(
         original: Arc::new(original),
         admission: Arc::clone(admission),
         transport: Arc::clone(&transport),
+        activity,
         pending: PendingAuthorization {
             evaluation: AuthorizationEvaluation {
                 evaluation_id: evaluation.evaluation_id,
@@ -311,6 +393,7 @@ struct GenerationDecisionJournal {
     original: Arc<ManagedGenerationAuthorizing>,
     admission: Arc<ManagedGenerationAdmission>,
     transport: Arc<GenerationTransportHandoff>,
+    activity: GenerationActivity,
     pending: PendingAuthorization,
 }
 
@@ -464,6 +547,88 @@ fn project_generation_entry(
     Ok((evaluation, intent, phase))
 }
 
+fn commit_generation_phase(
+    store: &UnleashStore,
+    original: &ManagedGenerationAuthorizing,
+    admission: &ManagedGenerationAdmission,
+    handoff: &GenerationTransportHandoff,
+    authority_generation: AuthorityGeneration,
+    evaluation: BrokerEvaluation,
+    phase: BrokerPhase,
+) -> Result<EventCursor, BrokerJournalError> {
+    let mut continuation = handoff
+        .continuation
+        .lock()
+        .map_err(|_| BrokerJournalError)?;
+    let request = |phase, expected_revision| BrokerPhaseRequest {
+        authority_generation,
+        expected_revision,
+        evaluation,
+        phase,
+    };
+    let result = match &phase {
+        BrokerPhase::Authorization { .. } => store
+            .commit_managed_generation_authorization(original, request(phase, original.revision()))
+            .map(|commit| {
+                continuation.decision_revision = Some(commit.revision);
+                commit.event_cursor
+            }),
+        BrokerPhase::Dispatch { .. } => {
+            if continuation.dispatch.is_some() {
+                return Err(BrokerJournalError);
+            }
+            let revision = continuation.decision_revision.ok_or(BrokerJournalError)?;
+            let transport = admission
+                .inputs
+                .managed_transport
+                .ok_or(BrokerJournalError)?;
+            store
+                .commit_managed_generation_dispatch(
+                    &admission.commit,
+                    request(phase, revision),
+                    transport.request_digest,
+                )
+                .map(|permit| {
+                    let cursor = permit.commit().event_cursor;
+                    continuation.dispatch = Some(GenerationDispatch::Committed(permit));
+                    cursor
+                })
+        }
+        BrokerPhase::Observation {
+            receipt, reason, ..
+        } => {
+            let Some(GenerationDispatch::Claimed { permit, native }) =
+                continuation.dispatch.as_ref()
+            else {
+                return Err(BrokerJournalError);
+            };
+            // Keep the permit and staged fact for reconciliation if the writer fails.
+            // Only a successful receipt can attach the fact to the durable observation.
+            let native_for_commit = match (receipt.state, reason.as_deref(), native) {
+                (ActionState::ObservedSuccess, None, Some(fact)) => Some(fact.clone()),
+                (ActionState::OutcomeUnknown, Some(OLLAMA_CHAT_OUTCOME_UNKNOWN), _) => None,
+                _ => return Err(BrokerJournalError),
+            };
+            store
+                .commit_managed_generation_observation(
+                    permit,
+                    request(phase, permit.commit().revision),
+                    native_for_commit,
+                )
+                .map(|commit| commit.event_cursor)
+        }
+        BrokerPhase::Authorizing { .. } => return Err(BrokerJournalError),
+    };
+    result.map_err(|error| {
+        tracing::warn!(
+            code = %error.error_code(),
+            reason = ?error.reason_code(),
+            "Acquittement de phase de génération indisponible",
+        );
+        BrokerJournalError
+    })
+}
+
 impl BrokerJournalPort for GenerationDecisionJournal {
     fn load_pending_authorization(
         &self,
@@ -498,78 +663,26 @@ impl BrokerJournalPort for GenerationDecisionJournal {
             let original = Arc::clone(&self.original);
             let admission = Arc::clone(&self.admission);
             let handoff = Arc::clone(&self.transport);
-            tokio::task::spawn_blocking(move || {
-                let mut continuation = handoff
-                    .continuation
-                    .lock()
-                    .map_err(|_| BrokerJournalError)?;
-                let request = |phase, expected_revision| BrokerPhaseRequest {
-                    authority_generation,
-                    expected_revision,
-                    evaluation,
-                    phase,
-                };
-                let result = match &phase {
-                    BrokerPhase::Authorization { .. } => store
-                        .commit_managed_generation_authorization(
-                            &original,
-                            request(phase, original.revision()),
-                        )
-                        .map(|commit| continuation.decision_revision = Some(commit.revision)),
-                    BrokerPhase::Dispatch { .. } => {
-                        if continuation.dispatch.is_some() {
-                            return Err(BrokerJournalError);
-                        }
-                        let revision = continuation.decision_revision.ok_or(BrokerJournalError)?;
-                        let transport = admission
-                            .inputs
-                            .managed_transport
-                            .ok_or(BrokerJournalError)?;
-                        store
-                            .commit_managed_generation_dispatch(
-                                &admission.commit,
-                                request(phase, revision),
-                                transport.request_digest,
-                            )
-                            .map(|permit| {
-                                continuation.dispatch = Some(GenerationDispatch::Committed(permit));
-                            })
-                    }
-                    BrokerPhase::Observation {
-                        receipt, reason, ..
-                    } => {
-                        let Some(GenerationDispatch::Claimed { permit, native }) =
-                            continuation.dispatch.as_ref()
-                        else {
-                            return Err(BrokerJournalError);
-                        };
-                        // Keep the permit and staged fact for reconciliation if the writer fails.
-                        // Only a successful receipt can attach the fact to the durable observation.
-                        let native_for_commit = match (receipt.state, reason.as_deref(), native) {
-                            (ActionState::ObservedSuccess, None, Some(fact)) => Some(fact.clone()),
-                            (ActionState::OutcomeUnknown, Some(OLLAMA_CHAT_OUTCOME_UNKNOWN), _) => {
-                                None
-                            }
-                            _ => return Err(BrokerJournalError),
-                        };
-                        store
-                            .commit_managed_generation_observation(
-                                permit,
-                                request(phase, permit.commit().revision),
-                                native_for_commit,
-                            )
-                            .map(|_| ())
-                    }
-                    BrokerPhase::Authorizing { .. } => return Err(BrokerJournalError),
-                };
-                result.map_err(|error| {
-                    tracing::warn!(
-                        code = %error.error_code(),
-                        reason = ?error.reason_code(),
-                        "Acquittement de phase de génération indisponible",
-                    );
-                    BrokerJournalError
+            let activity = self.activity.clone();
+            // Once queued, the write and publication can finish if the broker caller drops.
+            tokio::spawn(async move {
+                let writer_activity = activity.writer_guard();
+                let cursor = tokio::task::spawn_blocking(move || {
+                    let _activity = writer_activity;
+                    commit_generation_phase(
+                        &store,
+                        &original,
+                        &admission,
+                        &handoff,
+                        authority_generation,
+                        evaluation,
+                        phase,
+                    )
                 })
+                .await
+                .map_err(|_| BrokerJournalError)??;
+                activity.publish(cursor).await;
+                Ok(())
             })
             .await
             .map_err(|_| BrokerJournalError)?
