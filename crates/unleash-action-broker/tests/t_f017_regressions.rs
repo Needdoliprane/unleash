@@ -9,8 +9,9 @@ use std::time::Duration;
 
 use unleash_action_broker::*;
 use unleash_domain::{
-    ActorId, AuthorityGeneration, DaemonEpoch, DataLocality, DispatchId, Fence, IdGeneratorPort,
-    LineageFence, ModelPolicy, ReconcileOutcome, ReconcileStrategy, Revision, TimestampMs,
+    ActorId, AuthorityGeneration, AuthorizationEvaluationId, DaemonEpoch, DataLocality, DispatchId,
+    Fence, IdGeneratorPort, LineageFence, ModelPolicy, ReconcileOutcome, ReconcileStrategy, Revision,
+    TimestampMs,
 };
 use unleash_testkit::{
     BrokerExecutionSpy, DeterministicGuardDouble, DeterministicIdGenerator, ManualClock,
@@ -218,6 +219,81 @@ impl BrokerJournalPort for StrictEvaluationJournal {
             }
         })
     }
+}
+
+#[tokio::test]
+async fn t_f012_015_generation_authorizes_the_existing_evaluation_after_broker_reconstruction() {
+    let intent = ActionIntent {
+        subject: ActionSubject::new_control_plane(
+            ActorId::new("generation-fixture").unwrap(),
+            "receipt:00000000-0000-0000-0000-000000000015".into(),
+        )
+        .unwrap(),
+        verb: "model.provider_probe".into(),
+        effects_class: EffectsClass::ModelDispatch,
+        resource_refs: vec![
+            NormalizedResourceRef::ModelTarget {
+                provider: "ollama".into(),
+                model_id: "synthetic-generation".into(),
+                locality: DataLocality::LocalOnly,
+            },
+            NormalizedResourceRef::NetworkEndpoint {
+                host: "127.0.0.1".into(),
+                port: Some(11434),
+                is_private_or_loopback: true,
+            },
+        ],
+        secret_refs: vec![],
+        ..Fixture::new().intent()
+    };
+    let evaluation = AuthorizationEvaluation {
+        evaluation_id: AuthorizationEvaluationId::from_u128(0xf012_1500),
+        previous_evaluation_id: None,
+    };
+    let prepared = BrokerJournalEntry::Authorizing {
+        evaluation: evaluation.clone(),
+        intent: intent.clone(),
+    };
+    let journal = Arc::new(StrictEvaluationJournal::default());
+    journal.append(&prepared).await.unwrap();
+    let f = Fixture::with_journal(Some(journal.clone()));
+    let authority = EffectiveAuthority {
+        allowed_effects: BTreeSet::from([EffectsClass::ModelDispatch]),
+        allowed_verbs: Some(BTreeSet::from([intent.verb.clone()])),
+        allowed_network_hosts: BTreeSet::from(["127.0.0.1".into()]),
+        allowed_secret_refs: BTreeSet::new(),
+        model_policy: ModelPolicy::AllowedBounded,
+        ..f.authority.clone()
+    };
+    let AuthorizationOutcome::Authorized(decision) = f
+        .broker
+        .authorize_action(intent.clone(), &authority)
+        .await
+        .unwrap()
+    else {
+        panic!("expected a durable generation authorization");
+    };
+    assert_eq!(
+        decision.evaluation_id, evaluation.evaluation_id,
+        "the generation must continue the already journaled evaluation"
+    );
+    let committed = journal.committed.lock().unwrap();
+    assert_eq!(committed.len(), 2);
+    assert_eq!(committed.first(), Some(&prepared));
+    assert!(matches!(
+        committed.get(1),
+        Some(BrokerJournalEntry::Authorization {
+            evaluation: recorded_evaluation,
+            cause: AuthorizationCause::Evaluation,
+            intent: recorded_intent,
+            outcome: Ok(AuthorizationOutcome::Authorized(recorded_decision)),
+            ..
+        }) if recorded_evaluation == &evaluation
+            && recorded_intent == &intent
+            && recorded_decision == &decision
+    ));
+    f.spy.assert_zero_dispatches();
+    f.secrets.assert_zero_secret_resolutions();
 }
 
 #[tokio::test]
