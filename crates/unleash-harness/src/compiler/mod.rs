@@ -3,6 +3,4 @@
 
 mod references;
 
-pub use references::{
-    LocalReferenceDiagnostic, LocalReferenceProblem, validate_local_references,
-};
+pub use references::{LocalReferenceDiagnostic, LocalReferenceProblem, validate_local_references};
