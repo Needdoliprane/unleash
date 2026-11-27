@@ -256,19 +256,20 @@ fn migration_checksums(store: &UnleashStore) -> Result<Vec<(i64, String)>, Store
 fn assert_v020_refuses_v021_without_writes(config: StoreConfig) -> Result<(), StoreError> {
     let db_path = config.db_path.clone();
     let before_refusal = std::fs::read(&db_path)?;
-    let Err(refused) = UnleashStore::open_classified(config) else {
-        panic!("V020 a ouvert une base V021");
-    };
-    assert_eq!(refused.stage, StoreOpenStage::ReadOnlyPreflight);
+    let refusal = UnleashStore::open_classified(config).err();
+    assert_eq!(
+        refusal.as_ref().map(|failure| &failure.stage),
+        Some(&StoreOpenStage::ReadOnlyPreflight)
+    );
     assert!(
         matches!(
-            &refused.error,
-            StoreError::UnsupportedSchemaVersion {
+            refusal.as_ref().map(|failure| &failure.error),
+            Some(StoreError::UnsupportedSchemaVersion {
                 found: 21,
                 supported_max: 20
-            }
+            })
         ),
-        "refus de version attendu, résultat {refused}"
+        "refus de version attendu, résultat {refusal:?}"
     );
     assert!(
         std::fs::read(db_path)? == before_refusal,
