@@ -1,5 +1,6 @@
 //! Admit a staged probe and journal its decision, dispatch and execution observation.
 
+use crate::broker_activity::BrokerActivityGuard;
 use std::{
     collections::BTreeSet,
     sync::{
@@ -9,6 +10,7 @@ use std::{
     time::Duration,
 };
 
+use tokio::sync::watch;
 use unleash_action_broker::guard_port::{
     DEFAULT_EVALUATE_TIMEOUT_MS, DEFAULT_HEALTH_CHECK_INTERVAL_MS,
 };
@@ -65,6 +67,35 @@ pub(super) struct GenerationAuthorization {
     pub(super) authority: EffectiveAuthority,
     pub(super) outcome: AuthorizationOutcome,
     pub(super) transport: Arc<GenerationTransportHandoff>,
+}
+
+/// Continue the placement reported by the caller under its broker activity guard.
+/// A drain starting during placement leaves any staged proof available for recovery.
+///
+/// # Errors
+/// Propagates scheduler, broker and transport errors from the continuation.
+pub(super) async fn continue_after_placement(
+    store: &Arc<UnleashStore>,
+    command: &CommandEnvelope,
+    caller: &CallerAuthority,
+    placement: Option<Uuid>,
+    drain_started: &watch::Receiver<bool>,
+    activity: Arc<BrokerActivityGuard>,
+    execute: impl for<'a> FnOnce(
+        &'a ManagedGenerationAdmission,
+        BrokerDispatch<'a>,
+        Arc<GenerationTransportHandoff>,
+    ) -> BoxFuture<'a, Result<OllamaChatExecution, OllamaChatError>>
+    + Send,
+) -> Result<Option<OllamaChatExecution>, GenerationDecisionError> {
+    let _activity = activity;
+    let Some(evidence) = placement else {
+        return Ok(None);
+    };
+    if *drain_started.borrow() {
+        return Ok(None);
+    }
+    continue_staged_generation(store, command, caller, evidence, execute).await
 }
 
 /// Continue an exact staged placement with the transport for the admitted probe.

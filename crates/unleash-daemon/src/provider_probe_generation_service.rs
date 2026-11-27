@@ -16,7 +16,7 @@ use unleash_store::{
 };
 
 #[cfg(test)]
-use decision::continue_staged_generation;
+use decision::{continue_after_placement, continue_staged_generation};
 
 fn unavailable() -> StoreError {
     StoreError::EvidenceUnavailable("intention native de génération indisponible".into())
