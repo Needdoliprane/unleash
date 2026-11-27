@@ -176,7 +176,7 @@ describe("journal des appels — transport de test", () => {
 
     it("sert par opération une réponse préparée telle quelle, ou le résultat de sa fonction", async () => {
         const prepared = response({ projects: [] });
-        const pause = vi.fn((_input: GuiCommandInput) => receipt("accepted"));
+        const pause = vi.fn(() => receipt("accepted"));
         const transport = new FixtureTransport({
             queries: { ListProjects: prepared },
             commands: { PauseMission: pause },
