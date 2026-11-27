@@ -54,6 +54,7 @@ mod workflow_run_creation;
 mod workflow_run_plan;
 mod workflow_run_projection;
 mod workflow_run_start;
+mod workflow_validation;
 mod workflow_validation_registry;
 pub mod writer;
 

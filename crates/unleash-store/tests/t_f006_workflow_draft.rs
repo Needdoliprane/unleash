@@ -7,15 +7,26 @@
 
 use std::collections::HashSet;
 use std::path::Path;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 use serde_json::{Map, Value, json};
 use unleash_domain::{ActorId, CommandId, DraftId, ProjectId, RequestId, Revision, Sha256Digest};
 use unleash_protocol::{
-    CommandEnvelope, ErrorCode, ProtocolVersion, ReasonCode, ReceiptState, WorkflowDraftProjection,
+    CommandEnvelope, ErrorCode, EventCausation, EventCausationKind, ProtocolVersion, ReasonCode,
+    ReceiptState, Sensitivity, WorkflowDraftProjection, WorkflowValidationProjection,
+    canonicalize_to_vec,
+    workflow_validation::{
+        WorkflowCatalogueSnapshotRef, WorkflowDiagnosticSeverity, WorkflowValidationDiagnostic,
+        WorkflowValidationStatus,
+    },
 };
 use unleash_store::{
     AggregateKind, BackupRetentionTier, CommandMutation, CommitCommandRequest, CommitOutcome,
-    PrepareBackupRequest, StoreConfig, StoreError, UnleashStore,
+    CutpointObserver, EventAppendSpec, PrepareBackupRequest, ReadEventsOutcome,
+    ReceiptInspectionOutcome, StoreConfig, StoreCutpoint, StoreError, UnleashStore,
 };
 use unleash_testkit::local_test_dir;
 
@@ -145,7 +156,11 @@ fn draft_request(
 
 /// Ouvre un Store qui détient deux projets.
 fn seeded(path: &Path) -> UnleashStore {
-    let store = UnleashStore::open(StoreConfig::new(path)).unwrap();
+    seeded_with_config(StoreConfig::new(path))
+}
+
+fn seeded_with_config(config: StoreConfig) -> UnleashStore {
+    let store = UnleashStore::open(config).unwrap();
     create_project(&store, PROJECT, 0x6620);
     create_project(&store, OTHER_PROJECT, 0x6621);
     store
@@ -420,4 +435,207 @@ fn t_f006_010_migration_v021_to_v023_keeps_the_base_and_serves_the_drafts() {
     assert_eq!(after_restart.value.text.as_bytes(), TEXT.as_bytes());
     assert_eq!(after_restart.value, retained());
     upgraded.shutdown().unwrap();
+}
+
+#[derive(Default)]
+struct InterruptValidationCommit(AtomicBool);
+
+impl CutpointObserver for InterruptValidationCommit {
+    fn hit(&self, point: StoreCutpoint) -> Result<(), StoreError> {
+        if point == StoreCutpoint::C1BeforeCommandCommit && self.0.swap(false, Ordering::AcqRel) {
+            return Err(StoreError::CutpointInjected {
+                cutpoint: "C1".to_owned(),
+                message: "interruption du rapport de validation".to_owned(),
+            });
+        }
+        Ok(())
+    }
+}
+
+fn invalid_report(report_id: uuid::Uuid, manifest: &[u8]) -> WorkflowValidationProjection {
+    WorkflowValidationProjection {
+        schema_version: 1,
+        project_id: PROJECT,
+        validation_report_id: report_id,
+        draft_id: DRAFT,
+        draft_revision: Revision::new(1),
+        draft_digest: TEXT_HASH.parse().unwrap(),
+        catalogue_snapshot_ref: WorkflowCatalogueSnapshotRef {
+            schema_version: 1,
+            digest: Sha256Digest::from_bytes(manifest),
+        },
+        compiler_version: "fixture-compiler".to_owned(),
+        workflow_profile: None,
+        status: WorkflowValidationStatus::Invalid,
+        diagnostics: vec![WorkflowValidationDiagnostic {
+            code: "DuplicateKey".to_owned(),
+            severity: WorkflowDiagnosticSeverity::Error,
+            pointer: "/nom".to_owned(),
+            message: "clé JSON dupliquée à la ligne 3, colonne 7".to_owned(),
+            rule: None,
+            source_span_ref: None,
+            related_node_ids: None,
+            suggestion: None,
+        }],
+        diagnostics_truncated: false,
+        bounds: None,
+        required_capabilities: None,
+        normalized_digest: None,
+    }
+}
+
+fn validation_request(
+    store: &UnleashStore,
+    report: WorkflowValidationProjection,
+    catalogue_manifest_jcs: Vec<u8>,
+) -> CommitCommandRequest {
+    let report_id = report.validation_report_id;
+    let command = 0x6652;
+    let payload = serde_json::from_value(json!({
+        "draft_id": report.draft_id,
+        "draft_revision": report.draft_revision,
+        "catalogue_snapshot_ref": null,
+    }))
+    .unwrap();
+    CommitCommandRequest {
+        actor_id: ActorId::new(OWNER).unwrap(),
+        envelope: commit_envelope(
+            store,
+            command,
+            "ValidateWorkflowDraft",
+            PROJECT,
+            report_id,
+            Revision::INITIAL,
+            payload,
+        ),
+        target_aggregate: AggregateKind::WorkflowValidationReport,
+        operation_id: None,
+        receipt_state: ReceiptState::Completed,
+        result_ref: Some(format!("workflow-validation:{report_id}")),
+        retention_days_override: None,
+        fence_assertion: None,
+        mutation: CommandMutation::RecordWorkflowValidation {
+            report: Box::new(report),
+            catalogue_manifest_jcs,
+        },
+        // Un événement de fixture exerce la déduplication du journal du writer commun.
+        events: vec![EventAppendSpec {
+            event_type: "WorkflowValidationFixtureCommitted".to_owned(),
+            aggregate_type: AggregateKind::WorkflowValidationReport,
+            aggregate_id: report_id,
+            aggregate_revision: Revision::new(1),
+            project_id: Some(PROJECT),
+            correlation_id: RequestId::from_u128(command).as_uuid(),
+            causation_kind: EventCausationKind::Command,
+            causation_id: None,
+            payload: Map::new(),
+            sensitivity: Sensitivity::Project,
+            outbox_destinations: Vec::new(),
+        }],
+        capacity_reservations: Vec::new(),
+        budget_reservations: Vec::new(),
+    }
+}
+
+// T-F006-002 / AC-F006-002 / REQ-COMP-002
+#[test]
+fn t_f006_002_validation_report_keeps_exact_draft_and_receipt_after_reopen() {
+    let dir = local_test_dir("f006-validation-report").unwrap();
+    let interrupt = Arc::new(InterruptValidationCommit::default());
+    let mut config = StoreConfig::new(dir.path());
+    config.cutpoints = interrupt.clone();
+    let store = seeded_with_config(config);
+    retain_draft(&store, DRAFT, PROJECT, Revision::INITIAL, 0x6651, TEXT).unwrap();
+    let draft = store
+        .get_workflow_draft_snapshot(DRAFT, PROJECT, None)
+        .unwrap();
+    // Entrée du banc. Le daemon produira le catalogue installé dans un parcours distinct.
+    let manifest = canonicalize_to_vec(&json!({
+        "schema_version": 1,
+        "profiles": ["unleash.workflow.v1"],
+    }))
+    .unwrap();
+    let report_id = uuid::Uuid::from_u128(0x6653);
+    let expected = invalid_report(report_id, &manifest);
+    assert_eq!(draft.value.text.as_bytes(), TEXT.as_bytes());
+    assert_eq!(draft.value.text_hash, expected.draft_digest);
+    assert_eq!(draft.value.revision, expected.draft_revision);
+    let request = validation_request(&store, expected.clone(), manifest.clone());
+    let command_id = request.envelope.command_id;
+    let actor = request.actor_id.clone();
+    let allowed = HashSet::from([PROJECT, OTHER_PROJECT]);
+
+    interrupt.0.store(true, Ordering::Release);
+    assert!(matches!(
+        store.commit_command(request.clone()),
+        Err(StoreError::CutpointInjected { cutpoint, .. }) if cutpoint == "C1"
+    ));
+    let missing_report = store
+        .get_workflow_validation_snapshot(report_id, PROJECT, Some(&allowed))
+        .unwrap_err();
+    assert_eq!(missing_report.error_code(), ErrorCode::NotFoundOrHidden);
+    let missing_receipt = store
+        .inspect_command_receipt(&actor, command_id)
+        .unwrap_err();
+    assert_eq!(missing_receipt.error_code(), ErrorCode::NotFoundOrHidden);
+
+    let outcome = store.commit_command(request.clone()).unwrap();
+    assert!(matches!(outcome, CommitOutcome::Committed(_)));
+    let receipt = outcome.receipt().clone();
+    assert_eq!(receipt.command_id, command_id);
+    assert_eq!(receipt.aggregate_id, report_id);
+    assert_eq!(receipt.new_revision, Revision::new(1));
+    assert_eq!(receipt.state, ReceiptState::Completed);
+    let reference = format!("workflow-validation:{report_id}");
+    assert_eq!(receipt.result_ref.as_deref(), Some(reference.as_str()));
+    let journal = store
+        .read_events(draft.cursor.stream_id, draft.cursor.sequence, 2, None)
+        .unwrap();
+    assert!(
+        matches!(&journal, ReadEventsOutcome::Events { events, cursor }
+            if *cursor == receipt.event_cursor
+                && matches!(events.as_slice(), [event]
+                    if event.aggregate_id == report_id
+                        && event.project_id == Some(PROJECT)
+                        && event.command_id == Some(command_id)
+                        && event.causation == EventCausation::from_command_receipt(receipt.receipt_id))),
+        "Un seul événement du rapport doit être engagé avec le reçu ({journal:?})"
+    );
+
+    let store = store.restart_same_lineage().unwrap();
+    let reopened = store
+        .get_workflow_validation_snapshot(report_id, PROJECT, Some(&allowed))
+        .unwrap();
+    assert_eq!(reopened.value, expected);
+    assert_eq!(reopened.cursor.stream_id, receipt.event_cursor.stream_id);
+    assert!(reopened.cursor.sequence >= receipt.event_cursor.sequence);
+    let catalogue = reopened.value.catalogue_snapshot_ref;
+    let retained_manifest = store
+        .read_workflow_validation_catalogue_manifest(PROJECT, catalogue, Some(&allowed))
+        .unwrap();
+    assert_eq!(retained_manifest, manifest);
+    assert_eq!(
+        catalogue.digest,
+        Sha256Digest::from_bytes(&retained_manifest)
+    );
+    let other = store
+        .get_workflow_validation_snapshot(report_id, OTHER_PROJECT, Some(&allowed))
+        .unwrap_err();
+    assert_eq!(other.error_code(), ErrorCode::NotFoundOrHidden);
+    let inspected = store.inspect_command_receipt(&actor, command_id).unwrap();
+    assert!(matches!(inspected, ReceiptInspectionOutcome::Full(full) if full.receipt == receipt));
+    assert_eq!(
+        store.commit_command(request).unwrap(),
+        CommitOutcome::IdempotentReplay(receipt)
+    );
+    assert_eq!(
+        store
+            .read_events(reopened.cursor.stream_id, reopened.cursor.sequence, 1, None)
+            .unwrap(),
+        ReadEventsOutcome::Events {
+            events: Vec::new(),
+            cursor: reopened.cursor,
+        }
+    );
+    store.shutdown().unwrap();
 }

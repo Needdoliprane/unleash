@@ -834,16 +834,24 @@ fn migration_v021_to_current_records_backup_and_draft_migrations()
                 23,
                 "v023_workflow_drafts".to_owned(),
                 "applied".to_owned(),
+                Some(backup_id.clone()),
+            ),
+            (
+                24,
+                "v024_workflow_validation".to_owned(),
+                "applied".to_owned(),
                 Some(backup_id),
             ),
         ],
-        "le registre doit retenir V022 puis V023 avec la sauvegarde V021",
+        "le registre doit retenir V022, V023 puis V024 avec la sauvegarde V021",
     );
-    assert_eq!(upgraded.daemon_state()?.schema_version, 23);
+    assert_eq!(upgraded.daemon_state()?.schema_version, 24);
     let backup_sql = include_bytes!("../src/migrations/v022_backup_block_reasons.sql");
+    let validation_sql = include_bytes!("../src/migrations/v024_workflow_validation.sql");
     expected_checksums.extend([
         (22, Sha256Digest::from_bytes(backup_sql).to_string()),
         (23, DRAFT_CHECKSUM.to_owned()),
+        (24, Sha256Digest::from_bytes(validation_sql).to_string()),
     ]);
     assert_eq!(migration_checksums(&upgraded)?, expected_checksums);
     assert_eq!(
