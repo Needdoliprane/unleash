@@ -255,14 +255,18 @@ fn run_list_entry(row: &rusqlite::Row<'_>) -> Result<RunListEntry, StoreError> {
     let revision = u64::try_from(revision).map_err(|_| {
         StoreError::InvariantViolation("révision de run stockée négative".to_owned())
     })?;
-    Ok(RunListEntry {
+    let entry = RunListEntry {
         run_id: stored(&run_id, "run_id")?,
         mission_id: stored(&mission_id, "mission_id")?,
         workflow_version_id,
         state: commands::parse_run_state(&state)?,
         revision: Revision::new(revision),
         purpose: run_purpose(&purpose)?,
-    })
+    };
+    entry.validate_wire().map_err(|error| {
+        StoreError::InvariantViolation(format!("Résumé de run stocké invalide ({error})"))
+    })?;
+    Ok(entry)
 }
 
 /// Liste une page des runs durables d'un projet, triés par identifiant de run croissant.
@@ -272,7 +276,8 @@ fn run_list_entry(row: &rusqlite::Row<'_>) -> Result<RunListEntry, StoreError> {
 ///
 /// # Errors
 /// Refuse une portée invisible, un projet absent, un curseur mal formé ou étranger et un
-/// curseur d'une lignée d'autorité qui n'est plus servie.
+/// curseur d'une lignée d'autorité qui n'est plus servie. Renvoie une violation d'invariant
+/// pour un résumé stocké hors contrat.
 pub(crate) fn list_runs_conn(
     conn: &Connection,
     page: &ListRunsPayload,
