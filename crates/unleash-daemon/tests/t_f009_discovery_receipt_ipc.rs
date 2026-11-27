@@ -337,21 +337,28 @@ async fn t_f009_005_refuses_a_populated_project_registry_without_recording_a_sea
     let (daemon, mut client) = start(config.clone()).await;
     let intent = declare_registry_intent(&mut client, project).await?;
     drop(client);
-    daemon.shutdown_graceful("F009 registre à renseigner").await?;
+    daemon
+        .shutdown_graceful("F009 registre à renseigner")
+        .await?;
     drop(daemon);
 
     let store_config = StoreConfig::new(data.path());
-    let store = UnleashStore::open(store_config.clone())?;
-    store.execute_in_writer_tx(WriteCriticality::Normal, move |tx, _| {
-        tx.execute(
-            "INSERT INTO registry_entries
-             (entry_kind, scope_kind, scope_owner_key, entry_id, state, revision)
-             VALUES ('technical_resource', 'project', ?1, 'fixture-tech-f009', 'active', 1)",
-            [project.to_string()],
-        )?;
-        Ok(())
-    })?;
-    store.shutdown()?;
+    let db_path = store_config.db_path.clone();
+    tokio::task::spawn_blocking(move || {
+        let store = UnleashStore::open(store_config)?;
+        let inserted = store.execute_in_writer_tx(WriteCriticality::Normal, move |tx, _| {
+            tx.execute(
+                "INSERT INTO registry_entries
+                 (entry_kind, scope_kind, scope_owner_key, entry_id, state, revision)
+                 VALUES ('technical_resource', 'project', ?1, 'fixture-tech-f009', 'active', 1)",
+                [project.to_string()],
+            )?;
+            Ok(())
+        });
+        store.shutdown()?;
+        inserted
+    })
+    .await??;
 
     let (daemon, mut client) = start(config).await;
     let (discover, _) = discover_project_registry(&client, project, &intent);
@@ -370,21 +377,25 @@ async fn t_f009_005_refuses_a_populated_project_registry_without_recording_a_sea
     daemon.shutdown_graceful("F009 recherche refusée").await?;
     drop(daemon);
 
-    let db = rusqlite::Connection::open_with_flags(
-        store_config.db_path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )?;
-    let counts: (i64, i64, i64, i64) = db.query_row(
-        "SELECT
-            (SELECT COUNT(*) FROM registry_entries WHERE scope_owner_key=?1
-              AND scope_kind='project' AND entry_kind='technical_resource'),
-            (SELECT COUNT(*) FROM discovery_queries WHERE project_id=?1),
-            (SELECT COUNT(*) FROM command_receipts WHERE command_id=?2),
-            (SELECT COUNT(*) FROM events WHERE event_type='DiscoveryQueryRecorded'
-              AND command_id=?2)",
-        rusqlite::params![project.to_string(), discover.command_id.to_string()],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-    )?;
+    let command_id = discover.command_id;
+    let counts: (i64, i64, i64, i64) = tokio::task::spawn_blocking(move || {
+        let db = rusqlite::Connection::open_with_flags(
+            db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        db.query_row(
+            "SELECT
+                (SELECT COUNT(*) FROM registry_entries WHERE scope_owner_key=?1
+                  AND scope_kind='project' AND entry_kind='technical_resource'),
+                (SELECT COUNT(*) FROM discovery_queries WHERE project_id=?1),
+                (SELECT COUNT(*) FROM command_receipts WHERE command_id=?2),
+                (SELECT COUNT(*) FROM events WHERE event_type='DiscoveryQueryRecorded'
+                  AND command_id=?2)",
+            rusqlite::params![project.to_string(), command_id.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+    })
+    .await??;
     assert_eq!(counts, (1, 0, 0, 0), "registre, page, reçu et événement");
     Ok(())
 }
