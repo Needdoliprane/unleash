@@ -24,6 +24,10 @@ Les dix-neuf ADR ci-dessous documentent options, risques, coûts de complexité 
 | ADR-18 | [Itération bornée sur données et diagnostic bloqué](ADR-18-bounded-data-iteration.md) | Proposé en R6 ; accepté avec amendement (R7) |
 | ADR-19 | [Paquet de conception contrôlable par une application](ADR-19-design-package-ingestion.md) | Proposé en R6 ; accepté avec amendement (R7) |
 
+## Proposition du 27 novembre 2026
+
+- [ADR-20](ADR-20-mysql-persistence.md) couvre l’option MySQL distante, l’exclusivité d’écriture et la qualification du second moteur de stockage.
+
 ## Procédure d’adoption
 
 Un responsable lit l’ADR avec ses sources et tests, documente les points réfutés ou acceptés, puis enregistre une décision datée avec son autorité. Le statut d’une décision suit `proposed → accepted → superseded` ; l’en-tête d’un ADR accepté porte « Statut : accepté … » et le catalogue la même valeur. Les décisions qui changent un invariant restent un arbitrage du porteur. Les choix ordinaires d’implémentation conformes ne créent pas de gate humain permanent.
