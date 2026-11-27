@@ -13,7 +13,7 @@ use unleash_platform::{current_boot_identity, effective_uid};
 use unleash_protocol::workflow_validation::{WorkflowDiagnosticSeverity, WorkflowValidationStatus};
 use unleash_protocol::{
     ClientKind, CommandEnvelope, CommandReceipt, ErrorCode, EventCausationKind, ProtocolVersion,
-    QueryEnvelope, QueryResponse, ReceiptState, Sensitivity, WorkflowValidationProjection,
+    QueryEnvelope, QueryResponse, ReasonCode, ReceiptState, Sensitivity, WorkflowValidationProjection,
     canonicalize_to_vec,
 };
 use unleash_store::{
@@ -662,4 +662,65 @@ async fn t_f006_007_validation_persists_invalid_draft_and_reuses_exact_catalogue
         .shutdown_graceful("F006 invalid validation retained")
         .await
         .unwrap();
+}
+
+#[tokio::test]
+#[expect(
+    clippy::unwrap_used,
+    reason = "Le projet et le brouillon JSON sont des prérequis de la fixture IPC"
+)]
+async fn t_f006_validation_reports_unavailable_semantic_pass() {
+    let rendezvous = local_test_dir("f006-semantic-rdv").unwrap();
+    tokio::fs::set_permissions(rendezvous.path(), std::fs::Permissions::from_mode(0o700))
+        .await
+        .unwrap();
+    let data = local_test_dir("f006-semantic-data").unwrap();
+    let (daemon, mut client) = start(DaemonConfig {
+        data_root: Some(data.path().to_path_buf()),
+        rendezvous_dir: Some(rendezvous.path().to_path_buf()),
+        ..DaemonConfig::default()
+    })
+    .await;
+    let project = ProjectId::from_u128(0x6720);
+    create_project(&mut client, project, 0x6721).await;
+    assert!(serde_json::from_str::<Value>(VALIDATION_TEXT).is_ok());
+    let draft = create_validation_text_draft(&mut client, project, VALIDATION_TEXT).await;
+
+    let mut validate: CommandEnvelope = serde_json::from_str(include_str!(
+        "../../../.claude/examples/ipc-validate-workflow-draft.json"
+    ))
+    .unwrap();
+    validate.project_id = Some(project);
+    validate.authority_generation = client.hello().authority_generation;
+    validate.payload = serde_json::from_value(json!({
+        "draft_id": draft.aggregate_id,
+        "draft_revision": draft.new_revision,
+        "catalogue_snapshot_ref": null,
+    }))
+    .unwrap();
+    let refused = client.send_command(&validate).await;
+    let query = validation_report_query(project, validate.aggregate_id, 0x6722);
+    let report = client.query(&query).await;
+
+    drop(client);
+    daemon
+        .shutdown_graceful("F006 semantic validation unavailable")
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            &report,
+            Err(ClientError::Remote(error)) if error.code == ErrorCode::NotFoundOrHidden
+        ),
+        "Le refus doit laisser l’UUID de rapport absent, reçu {report:?}"
+    );
+    assert!(
+        matches!(
+            &refused,
+            Err(ClientError::Remote(error))
+                if error.code == ErrorCode::CapabilityDenied
+                    && error.reason_code == Some(ReasonCode::CapabilityUnavailable)
+        ),
+        "Le JSON bien formé doit recevoir CapabilityDenied/CAPABILITY_UNAVAILABLE, reçu {refused:?}"
+    );
 }
