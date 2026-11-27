@@ -226,7 +226,12 @@ fn t_f015_001_overview_pause_survives_workflows_navigation() {
     assert_eq!(envelope.project_id, Some(project));
     assert_eq!(envelope.aggregate_id, Uuid::from_u128(MISSION));
     assert_eq!(envelope.expected_revision, Revision::new(4));
-    let pending = state.spaces.overview.followed.clone().expect("pause suivie");
+    let pending = state
+        .spaces
+        .overview
+        .followed
+        .clone()
+        .expect("pause suivie");
     assert_eq!(pending.envelope, envelope);
     assert_eq!(pending.outcome, CommandOutcome::AwaitingReceipt);
 
