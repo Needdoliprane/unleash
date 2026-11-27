@@ -11,8 +11,8 @@ use tokio::net::UnixStream;
 use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore, mpsc, watch};
 use unleash_browser::LocalInventorySearchPaths;
 use unleash_domain::{
-    AuthorityGeneration, DaemonEpoch, DaemonInstanceId, DaemonMode, Revision, StreamId,
-    transition_daemon_mode,
+    AuthorityGeneration, DaemonEpoch, DaemonInstanceId, DaemonMode, InvocationId, Revision,
+    StreamId, transition_daemon_mode,
 };
 use unleash_platform::{
     ADMIN_PROOF_FILENAME, AuthorityLock, PlatformError, PlatformPaths, assert_not_under_claude,
@@ -24,7 +24,7 @@ use unleash_protocol::{
     AdminProof, ClientKind, EventCausationKind, EventEnvelope, HelloRequest, HelloResponse,
     MAX_FRAME_BYTES, ProtocolVersion, Sensitivity, from_json_str_strict,
 };
-use unleash_store::{StoreConfig, UnleashStore, WriteCriticality};
+use unleash_store::{StoreConfig, StoreError, UnleashStore, WriteCriticality};
 
 use crate::auth::AdministrativeAuthVerifier;
 use crate::config::DaemonConfig;
@@ -133,6 +133,37 @@ pub struct DaemonHandle {
     ready_rx: watch::Receiver<Option<Result<(), String>>>,
     stopped_rx: watch::Receiver<Option<DrainReport>>,
     stop_tx: mpsc::Sender<StopRequest>,
+}
+
+impl DaemonRuntimeState {
+    pub(crate) fn start_invocation_eligibility_observation(
+        &self,
+        invocation: InvocationId,
+    ) -> Option<tokio::task::JoinHandle<Result<Option<uuid::Uuid>, StoreError>>> {
+        if self.current_mode() != DaemonMode::Ready {
+            return None;
+        }
+        let activity = self.broker_activity.admit()?;
+        let observation_store = Arc::clone(&self.store);
+        let drain_started = self.subscribe_drain_started();
+        Some(tokio::task::spawn_blocking(move || {
+            let _activity = activity;
+            // Release the Store before the activity guard wakes the shutdown coordinator.
+            let store = observation_store;
+            if *drain_started.borrow() {
+                return Ok(None);
+            }
+            let observation = store.observe_invocation_admission_eligibility(invocation);
+            if let Err(ref error) = observation {
+                tracing::warn!(
+                    %invocation,
+                    reason = ?error.reason_code(),
+                    "Observation d'éligibilité impossible après affectation"
+                );
+            }
+            observation
+        }))
+    }
 }
 
 impl DaemonHandle {
@@ -387,22 +418,18 @@ impl DaemonHandle {
     #[cfg(test)]
     pub(crate) async fn observe_invocation_admission_eligibility(
         &self,
-        invocation: unleash_domain::InvocationId,
-    ) -> Result<Option<uuid::Uuid>, unleash_store::StoreError> {
-        let Some(runtime) = self.runtime.upgrade() else {
+        invocation: InvocationId,
+    ) -> Result<Option<uuid::Uuid>, StoreError> {
+        let Some(observation) = self
+            .runtime
+            .upgrade()
+            .and_then(|runtime| runtime.start_invocation_eligibility_observation(invocation))
+        else {
             return Ok(None);
         };
-        let Some(activity) = runtime.broker_activity.admit() else {
-            return Ok(None);
-        };
-        tokio::task::spawn_blocking(move || {
-            let _activity = activity;
-            runtime
-                .store
-                .observe_invocation_admission_eligibility(invocation)
-        })
-        .await
-        .map_err(|error| unleash_store::StoreError::StorageUnavailable(error.to_string()))?
+        observation
+            .await
+            .map_err(|error| StoreError::StorageUnavailable(error.to_string()))?
     }
 
     /// Déclenche un arrêt contrôlé et attend le rapport final de drainage.

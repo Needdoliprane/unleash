@@ -1452,8 +1452,31 @@ fn invocation_query(id: u128, project: ProjectId, invocation: &str) -> QueryEnve
 
 /// Envoie l'`AssignTask` de la route puis rend l'invocation et sa projection.
 async fn assigned_invocation(route: &mut Route, query_id: u128) -> (String, Value) {
-    let project = route.assign.project_id.unwrap();
     let receipt = route.client.send_command(&route.assign).await.unwrap();
+    read_assigned_invocation(route, query_id, &receipt).await
+}
+
+/// Engage l'affectation par le Store pour isoler l'observateur dans le banc.
+async fn assigned_invocation_in_store(route: &mut Route, query_id: u128) -> (String, Value) {
+    let store = Arc::clone(&route.daemon.test_runtime_state().store);
+    let command = route.assign.clone();
+    let caller = route.caller.clone();
+    let outcome = tokio::task::spawn_blocking(move || store.assign_published_task(command, caller))
+        .await
+        .unwrap()
+        .unwrap();
+    let unleash_store::CommitOutcome::Committed(receipt) = outcome else {
+        panic!("the fixture must commit a new assignment");
+    };
+    read_assigned_invocation(route, query_id, &receipt).await
+}
+
+async fn read_assigned_invocation(
+    route: &mut Route,
+    query_id: u128,
+    receipt: &CommandReceipt,
+) -> (String, Value) {
+    let project = route.assign.project_id.unwrap();
     assert_eq!(receipt.state, ReceiptState::Accepted);
     let invocation = receipt
         .result_ref
@@ -2058,7 +2081,7 @@ async fn t_f003_005_observes_eligibility_of_the_exact_queued_assignment() {
         &bounds,
     )
     .await;
-    let (invocation, queued) = assigned_invocation(&mut route, 0x5f03_0012).await;
+    let (invocation, queued) = assigned_invocation_in_store(&mut route, 0x5f03_0012).await;
     assert_eq!(queued["state"], "queued");
     let id: InvocationId = invocation.parse().unwrap();
     let unit = AdmissionUnit::Invocation(id);
@@ -2172,7 +2195,7 @@ async fn t_f003_005_scheduler_rejects_proof_after_profile_reference_retirement()
         }),
     )
     .await;
-    let (invocation, queued) = assigned_invocation(&mut route, 0x5f03_0022).await;
+    let (invocation, queued) = assigned_invocation_in_store(&mut route, 0x5f03_0022).await;
     let id: InvocationId = invocation.parse().unwrap();
     let unit = AdmissionUnit::Invocation(id);
     let bundle_hash = queued["effective_bundle_hash"].as_str().unwrap();

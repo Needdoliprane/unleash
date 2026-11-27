@@ -1395,6 +1395,26 @@ async fn handle_command_frame(
         publish_committed_events_for_command(state, &receipt, num_events).await;
     }
 
+    if newly_committed
+        && cmd.command_type == "AssignTask"
+        && receipt.state == ReceiptState::Accepted
+    {
+        let invocation = receipt
+            .result_ref
+            .as_deref()
+            .and_then(|reference| reference.strip_prefix("invocation:"))
+            .and_then(|id| id.parse().ok());
+        if let Some(invocation) = invocation {
+            // The daemon tracks the blocking job independently of the receipt delivery.
+            drop(state.start_invocation_eligibility_observation(invocation));
+        } else {
+            tracing::warn!(
+                command_id = %receipt.command_id,
+                "Référence d'invocation absente du reçu d'affectation"
+            );
+        }
+    }
+
     if cmd.command_type == "RequestBackup" {
         crate::backup_service::start(state, unleash_domain::BackupId::from_uuid(cmd.aggregate_id));
     }
