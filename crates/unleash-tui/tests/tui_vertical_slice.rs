@@ -31,12 +31,14 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use unleash_client::{ClientConfig, UnleashClient};
 use unleash_domain::{
-    AuthorityGeneration, DaemonEpoch, DaemonInstanceId, RequestId, Sequence, StreamId,
+    AuthorityGeneration, DaemonEpoch, DaemonInstanceId, MissionId, ProjectId, RequestId, Revision,
+    RunId, RunState, Sequence, StreamId,
 };
 use unleash_platform::{bind_private_unix_listener, verify_same_uid_peer};
 use unleash_protocol::{
     ClientKind, EventCursor, HelloRequest, HelloResponse, MAX_FRAME_BYTES, OperationName,
-    ProtocolVersion, QueryEnvelope, QueryResponse, from_json_str_strict,
+    ProtocolVersion, QueryEnvelope, QueryResponse, RunCoverageStatus, RunListEntry, RunPage,
+    RunPageCoverage, RunPurpose, from_json_str_strict,
 };
 use unleash_testkit::local_test_dir;
 use unleash_tui::terminal::install_panic_hook;
@@ -94,6 +96,351 @@ fn t_f015_005_live_tui_does_not_report_example_state_or_attach_without_a_process
     assert!(help.contains("Aide clavier"));
     assert!(!help.contains("100 000 events"));
     assert!(!help.contains("a : attacher PTY"));
+}
+
+// T-F005-001 / AC-F005-001 / REQ-WF-001 / PAR-WORKFLOWS-05
+#[test]
+fn t_f005_001_workflows_requests_projects_on_keyboard_entry() {
+    let mut state = TuiState::new(TerminalCapabilities::default());
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("terminal 80x24");
+    let (backend, mut commands) = mpsc::channel(4);
+    apply_backend_update(&mut state, BackendUpdate::Connected { cursor: None });
+
+    handle_terminal_event(&mut state, key(KeyCode::Char('5')), Some(&backend));
+    render_once(&mut terminal, &mut state).expect("rendu de Workflows");
+
+    assert_eq!(state.active_space, Space::Workflows);
+    let command = commands.try_recv();
+    assert!(
+        matches!(
+            &command,
+            Ok(BackendCommand::ExecuteQuery {
+                operation: OperationName::ListProjects,
+            })
+        ),
+        "Workflows doit demander les projets à l’ouverture, reçu {command:?}"
+    );
+}
+
+const ATLAS: ProjectId = ProjectId::from_u128(0x100);
+const BOREAL: ProjectId = ProjectId::from_u128(0x200);
+const RUN_A: RunId = RunId::from_u128(0x300);
+const RUN_B: RunId = RunId::from_u128(0x400);
+const NEXT_RUNS: &str = "fixture-next-page";
+const VERSION_A: &str = "demo.reconcile.csv:2";
+const VERSION_B: &str = "demo.reconcile.csv:1";
+
+fn workflow_watermark(sequence: u64) -> EventCursor {
+    EventCursor::new(StreamId::from_u128(0x500), Sequence::new(sequence))
+}
+
+fn workflow_project_choices(state: &mut TuiState) {
+    apply_backend_update(
+        state,
+        BackendUpdate::WorkflowProjects {
+            result: Ok((
+                json!([
+                    {"project_id": ATLAS, "name": "Atlas", "state": "active", "revision": 0},
+                    {"project_id": BOREAL, "name": "Boréal", "state": "active", "revision": 0}
+                ]),
+                Some(workflow_watermark(1)),
+            )),
+        },
+    );
+}
+
+fn workflow_run(run_id: RunId, version: &str) -> RunListEntry {
+    RunListEntry {
+        run_id,
+        mission_id: MissionId::from_u128(0x600),
+        workflow_version_id: version.to_owned(),
+        state: RunState::Succeeded,
+        revision: Revision::new(1),
+        purpose: RunPurpose::Operational,
+    }
+}
+
+fn workflow_page(
+    state: &mut TuiState,
+    ticket: u64,
+    project_id: ProjectId,
+    items: Vec<RunListEntry>,
+    next_cursor: Option<&str>,
+    watermark: EventCursor,
+) {
+    apply_backend_update(
+        state,
+        BackendUpdate::WorkflowPage {
+            ticket,
+            result: Ok((
+                RunPage {
+                    project_id,
+                    items,
+                    next_cursor: next_cursor.map(str::to_owned),
+                    coverage: RunPageCoverage {
+                        status: RunCoverageStatus::Complete,
+                    },
+                },
+                watermark,
+            )),
+        },
+    );
+}
+
+fn workflow_page_ticket(
+    commands: &mut mpsc::Receiver<BackendCommand>,
+    expected_project: ProjectId,
+    expected_cursor: Option<&str>,
+) -> u64 {
+    let command = commands.try_recv().expect("demande ListRuns");
+    let BackendCommand::ListRuns {
+        project_id,
+        cursor,
+        ticket,
+    } = command
+    else {
+        panic!("demande inattendue {command:?}");
+    };
+    assert_eq!(project_id, expected_project);
+    assert_eq!(cursor.as_deref(), expected_cursor);
+    ticket
+}
+
+fn workflow_detail_ticket(commands: &mut mpsc::Receiver<BackendCommand>) -> u64 {
+    let command = commands.try_recv().expect("demande GetRun");
+    let BackendCommand::GetRun {
+        project_id,
+        run_id,
+        ticket,
+    } = command
+    else {
+        panic!("demande inattendue {command:?}");
+    };
+    assert_eq!(project_id, BOREAL);
+    assert_eq!(run_id, RUN_B);
+    ticket
+}
+
+// T-F005-001 / AC-F005-001 / REQ-WF-001 / PAR-WORKFLOWS-05
+#[test]
+fn t_f005_001_workflows_paginates_and_opens_the_engaged_version() {
+    let mut state = TuiState::new(TerminalCapabilities::default());
+    let mut compact = Terminal::new(TestBackend::new(80, 24)).expect("terminal 80x24");
+    let mut standard = Terminal::new(TestBackend::new(120, 40)).expect("terminal 120x40");
+    let (backend, mut commands) = mpsc::channel(4);
+    apply_backend_update(&mut state, BackendUpdate::Connected { cursor: None });
+
+    handle_terminal_event(&mut state, key(KeyCode::Char('5')), Some(&backend));
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(BackendCommand::ExecuteQuery {
+            operation: OperationName::ListProjects,
+        })
+    ));
+    render_once(&mut compact, &mut state).expect("rendu du chargement des projets");
+    assert!(buffer_text(&compact).contains("Lecture des projets"));
+
+    workflow_project_choices(&mut state);
+    handle_terminal_event(&mut state, key(KeyCode::Down), Some(&backend));
+    render_once(&mut compact, &mut state).expect("rendu du choix de projet");
+    assert!(buffer_text(&compact).contains("> Boréal"));
+    handle_terminal_event(&mut state, key(KeyCode::Enter), Some(&backend));
+    let first = workflow_page_ticket(&mut commands, BOREAL, None);
+    workflow_page(
+        &mut state,
+        first,
+        BOREAL,
+        vec![workflow_run(RUN_A, VERSION_A)],
+        Some(NEXT_RUNS),
+        workflow_watermark(2),
+    );
+    render_once(&mut compact, &mut state).expect("rendu de la première page");
+    let screen = buffer_text(&compact);
+    assert!(screen.contains(&RUN_A.to_string()));
+    assert!(screen.contains("n : page suivante"));
+
+    handle_terminal_event(&mut state, key(KeyCode::Char('n')), Some(&backend));
+    let second = workflow_page_ticket(&mut commands, BOREAL, Some(NEXT_RUNS));
+    workflow_page(
+        &mut state,
+        second,
+        BOREAL,
+        vec![workflow_run(RUN_B, VERSION_B)],
+        None,
+        workflow_watermark(3),
+    );
+    render_once(&mut compact, &mut state).expect("rendu de la deuxième page");
+    let screen = buffer_text(&compact);
+    assert!(screen.contains(&RUN_B.to_string()));
+    assert!(!screen.contains(&RUN_A.to_string()));
+    assert!(screen.contains("Fin de la liste"));
+    handle_terminal_event(&mut state, key(KeyCode::Char('n')), Some(&backend));
+    assert!(matches!(
+        commands.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+
+    handle_terminal_event(&mut state, key(KeyCode::Enter), Some(&backend));
+    let obsolete = workflow_detail_ticket(&mut commands);
+    handle_terminal_event(&mut state, key(KeyCode::Esc), Some(&backend));
+    handle_terminal_event(&mut state, key(KeyCode::Enter), Some(&backend));
+    let detail = workflow_detail_ticket(&mut commands);
+    assert_ne!(detail, obsolete);
+    apply_backend_update(
+        &mut state,
+        BackendUpdate::WorkflowDetail {
+            ticket: obsolete,
+            result: Ok((VERSION_B.to_owned(), workflow_watermark(4))),
+        },
+    );
+    render_once(&mut compact, &mut state).expect("rendu de l'attente du détail courant");
+    let screen = buffer_text(&compact);
+    assert!(screen.contains("Lecture du run"));
+    assert!(!screen.contains("Version engagée"));
+
+    apply_backend_update(
+        &mut state,
+        BackendUpdate::WorkflowDetail {
+            ticket: detail,
+            result: Ok((VERSION_B.to_owned(), workflow_watermark(5))),
+        },
+    );
+    let run_label = format!("Run : {RUN_B}");
+    let version_label = format!("Version engagée : {VERSION_B}");
+    for terminal in [&mut compact, &mut standard] {
+        render_once(terminal, &mut state).expect("rendu du détail");
+        let screen = buffer_text(terminal);
+        assert!(screen.contains(&run_label));
+        assert!(screen.contains(&version_label));
+    }
+    state.capabilities.linear_reader_mode = true;
+    state.capabilities.no_color = true;
+    state.capabilities.ascii_only = true;
+    render_once(&mut compact, &mut state).expect("rendu linéaire");
+    let screen = buffer_text(&compact);
+    assert!(screen.contains("Mode lecture linéaire"));
+    assert!(screen.contains(&run_label));
+    assert!(screen.contains(&version_label));
+}
+
+// T-F005-001 / AC-F005-001 / REQ-WF-001 / PAR-WORKFLOWS-05
+#[test]
+fn t_f005_001_workflows_ignores_an_old_project_page_and_reports_empty_and_error() {
+    let mut state = TuiState::new(TerminalCapabilities::default());
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("terminal 80x24");
+    let (backend, mut commands) = mpsc::channel(4);
+    apply_backend_update(&mut state, BackendUpdate::Connected { cursor: None });
+
+    handle_terminal_event(&mut state, ctrl('p'), Some(&backend));
+    for character in "runs".chars() {
+        handle_terminal_event(&mut state, key(KeyCode::Char(character)), Some(&backend));
+    }
+    handle_terminal_event(&mut state, key(KeyCode::Enter), Some(&backend));
+    assert_eq!(state.active_space, Space::Workflows);
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(BackendCommand::ExecuteQuery {
+            operation: OperationName::ListProjects,
+        })
+    ));
+    assert!(matches!(
+        commands.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+    workflow_project_choices(&mut state);
+    handle_terminal_event(&mut state, key(KeyCode::Enter), Some(&backend));
+    let obsolete = workflow_page_ticket(&mut commands, ATLAS, None);
+    handle_terminal_event(&mut state, key(KeyCode::Esc), Some(&backend));
+    handle_terminal_event(&mut state, key(KeyCode::Char('j')), Some(&backend));
+    handle_terminal_event(&mut state, key(KeyCode::Enter), Some(&backend));
+    let current = workflow_page_ticket(&mut commands, BOREAL, None);
+    assert_ne!(current, obsolete);
+
+    workflow_page(
+        &mut state,
+        obsolete,
+        ATLAS,
+        vec![workflow_run(RUN_A, VERSION_A)],
+        None,
+        workflow_watermark(2),
+    );
+    render_once(&mut terminal, &mut state).expect("rendu de l'attente du projet courant");
+    let screen = buffer_text(&terminal);
+    assert!(screen.contains("Projet : Boréal"));
+    assert!(screen.contains("Lecture des runs"));
+    assert!(!screen.contains(&RUN_A.to_string()));
+
+    workflow_page(
+        &mut state,
+        current,
+        BOREAL,
+        Vec::new(),
+        None,
+        workflow_watermark(3),
+    );
+    render_once(&mut terminal, &mut state).expect("rendu d'une page vide");
+    let screen = buffer_text(&terminal);
+    assert!(screen.contains("Aucun run sur cette page"));
+    assert!(screen.contains("Fin de la liste"));
+    handle_terminal_event(&mut state, key(KeyCode::Char('r')), Some(&backend));
+    let retry = workflow_page_ticket(&mut commands, BOREAL, None);
+    apply_backend_update(
+        &mut state,
+        BackendUpdate::WorkflowPage {
+            ticket: retry,
+            result: Err(String::from("Projet inaccessible")),
+        },
+    );
+    render_once(&mut terminal, &mut state).expect("rendu du refus de lecture");
+    let screen = buffer_text(&terminal);
+    assert!(screen.contains("Lecture des runs impossible"));
+    assert!(screen.contains("Projet inaccessible"));
+}
+
+// T-F005-001 / AC-F005-001 / REQ-WF-001 / PAR-WORKFLOWS-05
+#[test]
+fn t_f005_001_workflows_palette_is_visible_and_selectable_in_linear_mode() {
+    let mut state = TuiState::new(TerminalCapabilities {
+        no_color: true,
+        ascii_only: true,
+        enable_mouse: false,
+        linear_reader_mode: true,
+    });
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("terminal 80x24");
+    let (backend, mut commands) = mpsc::channel(4);
+    apply_backend_update(&mut state, BackendUpdate::Connected { cursor: None });
+    assert_eq!(state.active_space, Space::Overview);
+
+    handle_terminal_event(&mut state, ctrl('p'), Some(&backend));
+    for character in "runs".chars() {
+        handle_terminal_event(&mut state, key(KeyCode::Char(character)), Some(&backend));
+    }
+    assert_eq!(state.mode, InputMode::Palette);
+    render_once(&mut terminal, &mut state).expect("rendu de la palette en mode linéaire");
+    let screen = buffer_text(&terminal);
+    assert!(
+        screen.contains("Palette de commandes"),
+        "la palette doit être visible en mode linéaire"
+    );
+    assert!(screen.contains("> [5] Lister les runs d'un projet"));
+    assert!(matches!(
+        commands.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+
+    handle_terminal_event(&mut state, key(KeyCode::Enter), Some(&backend));
+    assert_eq!(state.mode, InputMode::Navigation);
+    assert_eq!(state.active_space, Space::Workflows);
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(BackendCommand::ExecuteQuery {
+            operation: OperationName::ListProjects,
+        })
+    ));
+    assert!(matches!(
+        commands.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
 }
 
 #[test]

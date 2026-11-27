@@ -499,6 +499,8 @@ async fn dispatch_query(
         "GetAgent" => query_agent(state, session, query).await,
         "GetInvocation" => query_invocation(state, session, query).await,
         "GetRun" => query_workflow_run(state, session, query).await,
+        "ListRuns" => query_run_list(state, session, query).await,
+        "GetWorkflowDraft" => query_workflow_draft(state, session, query).await,
         "GetBackupManifest" => query_backup_manifest(state, session, query).await,
         "ReadTerminalLog" => crate::terminal_service::read_log(state, session, query).await,
         "GetProviderProfile" => {
@@ -574,6 +576,59 @@ async fn query_workflow_run(
     })
     .await
     .map_err(|_| internal_ipc_error("Lecture du run interrompue", None))?
+    .map_err(|error| store_error_to_ipc_error(&error, None))?;
+    let (result, cursor) = projection_response(projection)?;
+    Ok(QueryResponse {
+        request_id: query.request_id,
+        watermark: Some(cursor),
+        result,
+    })
+}
+
+async fn query_run_list(
+    state: &Arc<DaemonRuntimeState>,
+    session: &AuthenticatedSession,
+    query: QueryEnvelope,
+) -> Result<QueryResponse, IpcError> {
+    // Le contrat exige l'UUID non nul du projet : une liste n'a jamais de portée implicite.
+    let project = query.project_id.ok_or_else(invalid_projection)?;
+    if project.as_uuid().is_nil() {
+        return Err(invalid_projection());
+    }
+    let payload: unleash_protocol::ListRunsPayload =
+        serde_json::from_value(Value::Object(query.payload)).map_err(|_| invalid_projection())?;
+    let store = Arc::clone(&state.store);
+    let allowed = session.allowed_projects.clone();
+    let projection = tokio::task::spawn_blocking(move || {
+        store.list_runs_snapshot(&payload, project, allowed.as_ref())
+    })
+    .await
+    .map_err(|_| internal_ipc_error("Lecture de la liste des runs interrompue", None))?
+    .map_err(|error| store_error_to_ipc_error(&error, None))?;
+    let (result, cursor) = projection_response(projection)?;
+    Ok(QueryResponse {
+        request_id: query.request_id,
+        watermark: Some(cursor),
+        result,
+    })
+}
+
+async fn query_workflow_draft(
+    state: &Arc<DaemonRuntimeState>,
+    session: &AuthenticatedSession,
+    query: QueryEnvelope,
+) -> Result<QueryResponse, IpcError> {
+    // Le brouillon est propre au projet : il n'est lu que dans le projet de l'enveloppe.
+    let project = query.project_id.ok_or_else(invalid_projection)?;
+    let payload: unleash_protocol::GetWorkflowDraftPayload =
+        serde_json::from_value(Value::Object(query.payload)).map_err(|_| invalid_projection())?;
+    let store = Arc::clone(&state.store);
+    let allowed = session.allowed_projects.clone();
+    let projection = tokio::task::spawn_blocking(move || {
+        store.get_workflow_draft_snapshot(payload.draft_id, project, allowed.as_ref())
+    })
+    .await
+    .map_err(|_| internal_ipc_error("Lecture du brouillon interrompue", None))?
     .map_err(|error| store_error_to_ipc_error(&error, None))?;
     let (result, cursor) = projection_response(projection)?;
     Ok(QueryResponse {
@@ -1668,6 +1723,7 @@ async fn prepare_command_request(
     validate_known_command_payload(&cmd)?;
     match cmd.command_type.as_str() {
         "CreateProject" => prepare_create_project(session, cmd),
+        "CreateWorkflowDraft" => prepare_create_workflow_draft(session, cmd),
         "ReviseProject" => prepare_revise_project(session, cmd),
         "PurgeHistory" => prepare_purge_history(session, cmd),
         "RequestBackup" => prepare_request_backup(session, cmd),
@@ -2407,6 +2463,59 @@ fn prepare_create_project(
                 sensitivity: Sensitivity::Project,
                 outbox_destinations: Vec::new(),
             }],
+            capacity_reservations: Vec::new(),
+            budget_reservations: Vec::new(),
+        },
+        stop_reason: None,
+        stop_drain_timeout: None,
+    })
+}
+
+/// Retient un brouillon manuel : le texte est engagé tel quel, sans analyse ni normalisation.
+fn prepare_create_workflow_draft(
+    session: &AuthenticatedSession,
+    cmd: CommandEnvelope,
+) -> Result<PreparedCommand, IpcError> {
+    let cid = cmd.command_id;
+    let invalid = |message: String| {
+        IpcError::new(ErrorCode::InvalidArgument, None, message, RetryClass::Never)
+            .with_command_id(cid)
+    };
+    let draft = unleash_domain::DraftId::from_uuid(cmd.aggregate_id);
+    let project = cmd
+        .project_id
+        .ok_or_else(|| invalid("CreateWorkflowDraft requiert project_id".to_owned()))?;
+    if draft.as_uuid().is_nil() {
+        return Err(invalid(
+            "CreateWorkflowDraft : aggregate_id doit être l'UUID non nul du brouillon".to_owned(),
+        ));
+    }
+    let payload: unleash_protocol::CreateWorkflowDraftPayload =
+        serde_json::from_value(Value::Object(cmd.payload.clone()))
+            .map_err(|_| invalid("Payload CreateWorkflowDraft invalide".to_owned()))?;
+    let unleash_protocol::WorkflowDraftSource::Text { text } = payload.source;
+    // REQ-COMP-010 : la borne compte les octets UTF-8 du texte décodé, pas les caractères.
+    if text.len() > unleash_protocol::MAX_WORKFLOW_DRAFT_BYTES {
+        return Err(invalid(
+            "Texte du brouillon au-delà de 1 048 576 octets UTF-8".to_owned(),
+        ));
+    }
+    Ok(PreparedCommand {
+        req: CommitCommandRequest {
+            actor_id: session.actor_id.clone(),
+            envelope: cmd,
+            target_aggregate: AggregateKind::WorkflowDraft,
+            operation_id: None,
+            receipt_state: ReceiptState::Completed,
+            result_ref: None,
+            retention_days_override: None,
+            fence_assertion: None,
+            mutation: CommandMutation::CreateWorkflowDraft {
+                draft_id: draft,
+                project_id: project,
+                text_utf8: text.into_bytes(),
+            },
+            events: Vec::new(),
             capacity_reservations: Vec::new(),
             budget_reservations: Vec::new(),
         },

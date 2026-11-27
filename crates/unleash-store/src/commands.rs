@@ -90,6 +90,10 @@ pub enum AggregateKind {
     TerminalControlIntent,
     /// Durable input intention, independent of the controller revision.
     TerminalInputIntent,
+    /// Brouillon manuel de workflow, propre à un projet (`workflow_drafts`).
+    WorkflowDraft,
+    /// Rapport de validation immuable d'un brouillon de workflow.
+    WorkflowValidationReport,
 }
 
 impl AggregateKind {
@@ -122,6 +126,8 @@ impl AggregateKind {
             Self::TerminalControl => "terminal_control",
             Self::TerminalControlIntent => "terminal_control_intent",
             Self::TerminalInputIntent => "terminal_input_intent",
+            Self::WorkflowDraft => "workflow_draft",
+            Self::WorkflowValidationReport => "workflow_validation_report",
         }
     }
 }
@@ -322,6 +328,24 @@ pub enum CommandMutation {
     CreatePreparedWorkflowRun(Box<crate::PreparedRunPublication>),
     /// Start a prepared workflow and commit its first activation and deadlines.
     StartPreparedWorkflowRun(Box<crate::PreparedRunStart>),
+    /// Retient un brouillon manuel et ses octets exacts dans la transaction de son reçu.
+    CreateWorkflowDraft {
+        /// Identité du brouillon, égale à l'agrégat de la commande.
+        draft_id: unleash_domain::DraftId,
+        /// Projet du brouillon.
+        project_id: ProjectId,
+        /// Octets UTF-8 exacts du texte, sans analyse ni normalisation.
+        text_utf8: Vec<u8>,
+    },
+    /// Creates a draft that retains an exact, authorised published workflow version.
+    CreateWorkflowDraftFromVersion(Box<crate::PreparedDerivedWorkflowDraft>),
+    /// Retient le rapport et son catalogue dans la transaction de son reçu.
+    RecordWorkflowValidation {
+        /// Rapport établi pour les octets exacts du brouillon.
+        report: Box<unleash_protocol::WorkflowValidationProjection>,
+        /// Octets canoniques RFC 8785 du catalogue choisi par le daemon.
+        catalogue_manifest_jcs: Vec<u8>,
+    },
     /// Fait transiter un `WorkflowRun` (`StartRun`, `PauseRun`, `ResumeRun`, `CancelRun`, etc.).
     TransitionWorkflowRun {
         /// Identifiant du run.
@@ -956,6 +980,7 @@ pub(crate) fn classify_command_replay(
             | crate::workflow_activation::COMMAND
             | crate::workflow_run_start::COMMAND
             | crate::task_assignment::COMMAND
+            | crate::workflow_validation::COMMAND
     ) || (envelope.command_type == "AcquireTerminal"
         && envelope.payload.contains_key("terminal_id"))
         || (envelope.command_type == crate::agent_creation::COMMAND
@@ -1017,6 +1042,8 @@ pub(crate) fn tx_commit_command(
     crate::agent_from_task::validate_identity(req)?;
     crate::workflow_run_creation::validate_identity(req)?;
     crate::workflow_run_start::validate_identity(req)?;
+    crate::workflow_draft::validate_identity(req)?;
+    crate::workflow_validation::validate_identity(req)?;
     crate::mission_scope::validate_identity(req)?;
     crate::terminal_allocations::validate_command(tx, req)?;
 
@@ -2119,6 +2146,36 @@ fn apply_command_mutation(
             start,
             generated_events,
         ),
+        CommandMutation::CreateWorkflowDraft {
+            draft_id,
+            project_id,
+            text_utf8,
+        } => crate::workflow_draft::insert_tx(
+            tx,
+            now_ms,
+            daemon.schema_version,
+            &crate::workflow_draft::NewWorkflowDraft {
+                draft_id: *draft_id,
+                project_id: *project_id,
+                text_utf8,
+                actor_id,
+                expected_revision: expected_rev,
+                command_id: cmd_id,
+            },
+        ),
+        CommandMutation::CreateWorkflowDraftFromVersion(draft) => {
+            crate::workflow_draft::derived::commit_tx(
+                tx,
+                (config, daemon, now_ms),
+                envelope,
+                actor_id,
+                draft,
+            )
+        }
+        CommandMutation::RecordWorkflowValidation {
+            report,
+            catalogue_manifest_jcs,
+        } => crate::workflow_validation::insert_tx(tx, envelope, report, catalogue_manifest_jcs),
         CommandMutation::TransitionWorkflowRun {
             run_id,
             target_state,
@@ -2965,7 +3022,10 @@ fn apply_command_mutation(
     }
 }
 
-fn ensure_creation_rev(expected_rev: Revision, cmd_id: CommandId) -> Result<(), StoreError> {
+pub(crate) fn ensure_creation_rev(
+    expected_rev: Revision,
+    cmd_id: CommandId,
+) -> Result<(), StoreError> {
     if expected_rev != Revision::INITIAL {
         return Err(StoreError::RevisionConflict {
             current_revision: Revision::INITIAL,

@@ -26,7 +26,10 @@ pub mod provider_probe;
 pub mod provider_profile;
 pub mod strict_json;
 pub mod ts_export;
+mod wire_object;
+pub mod workflow_draft;
 pub mod workflow_run;
+pub mod workflow_validation;
 pub mod worktrees;
 
 pub use canonical::{
@@ -57,7 +60,18 @@ pub use provider_profile::{
 };
 pub use strict_json::{from_json_str_strict, parse_json_value_strict};
 pub use ts_export::{generate_all_ts_files, write_ts_bindings};
-pub use workflow_run::{CreateRunPayload, CreateRunPurpose, CreateRunSource, GetRunPayload};
+pub use workflow_draft::{
+    CreateWorkflowDraftPayload, GetWorkflowDraftPayload, MAX_WORKFLOW_DRAFT_BYTES,
+    WorkflowDraftProjection, WorkflowDraftSource,
+};
+pub use workflow_run::{
+    CreateRunPayload, CreateRunPurpose, CreateRunSource, DEFAULT_RUN_PAGE_SIZE, GetRunPayload,
+    ListRunsPayload, ListRunsPayloadError, MAX_OPAQUE_CURSOR_LEN, MAX_RUN_PAGE_SIZE,
+    RunCoverageStatus, RunListEntry, RunPage, RunPageCoverage, RunPurpose,
+};
+pub use workflow_validation::{
+    GetWorkflowValidationPayload, ValidateWorkflowDraftPayload, WorkflowValidationProjection,
+};
 pub use worktrees::{
     DEFAULT_WORKTREE_PAGE_SIZE, GitObjectFormat, GitObjectId, GitOperation, InventoryCoverage,
     InventoryCoverageStatus, ListWorktreesPayload, ListWorktreesResult, MAX_WORKTREE_CURSOR_CHARS,

@@ -4980,6 +4980,16 @@
         "R-16",
         "R-22"
       ]
+    },
+    {
+      "id": "ADR-20",
+      "status": "proposed",
+      "title": "ADR-20 — Stockage d’autorité sur un serveur MySQL",
+      "source": {
+        "path": "architecture/adr/ADR-20-mysql-persistence.md",
+        "subject": "ADR-20"
+      },
+      "related_ids": []
     }
   ],
   "assumptions": [

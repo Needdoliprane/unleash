@@ -349,11 +349,6 @@ pub(crate) fn resolve_workflow_version(
     version: u32,
     digest: Sha256Digest,
 ) -> Result<String, StoreError> {
-    #[derive(Deserialize)]
-    struct DefinitionIdentity {
-        workflow_id: String,
-        version: u32,
-    }
     if id.trim().is_empty() || version == 0 {
         return Err(invalid(
             "workflow source requires an exact identity and version",
@@ -376,13 +371,29 @@ pub(crate) fn resolve_workflow_version(
             "exact published workflow unavailable or ambiguous".to_owned(),
         ));
     };
+    verify_workflow_version_identity(conn, config, id, version, digest)?;
+    Ok(key.clone())
+}
+
+pub(crate) fn verify_workflow_version_identity(
+    conn: &Connection,
+    config: &StoreConfig,
+    id: &str,
+    version: u32,
+    digest: Sha256Digest,
+) -> Result<(), StoreError> {
+    #[derive(Deserialize)]
+    struct DefinitionIdentity {
+        workflow_id: String,
+        version: u32,
+    }
     let identity: DefinitionIdentity = read_document(conn, config, digest)?;
     if identity.workflow_id != id || identity.version != version {
         return Err(StoreError::EvidenceUnavailable(
             "workflow source identity and digest differ".to_owned(),
         ));
     }
-    Ok(key.clone())
+    Ok(())
 }
 
 fn workflow_hash(
@@ -626,7 +637,7 @@ pub(crate) fn scope_field(revision: Revision) -> String {
     format!("scope_manifest:{}", revision.as_u64())
 }
 
-fn require_reference(
+pub(crate) fn require_reference(
     conn: &Connection,
     kind: &str,
     owner: &str,

@@ -25,6 +25,7 @@ pub mod sanitize;
 pub mod state;
 pub mod terminal;
 pub mod ui;
+mod workflows;
 
 pub use app::{
     BackendCommand, BackendUpdate, apply_backend_update, handle_terminal_event, render_once,

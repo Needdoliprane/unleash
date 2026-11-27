@@ -12,7 +12,9 @@ use unleash_domain::{
     DaemonInstanceId, LeaseId, MicrosAmount, PoolId, ProjectId, Sequence, Sha256Digest, StreamId,
     TimestampMs,
 };
-use unleash_protocol::{CommandEnvelope, EventEnvelope};
+use unleash_protocol::{
+    CommandEnvelope, EventEnvelope, ListRunsPayload, RunPage, WorkflowDraftProjection,
+};
 use uuid::Uuid;
 
 use crate::backup::{
@@ -810,7 +812,7 @@ impl UnleashStore {
         Ok(validated)
     }
 
-    // Replays of published-object commands read the authoritative receipt.
+    // Replays read the authoritative receipt before verifying prepared content.
     // The writer repeats this classifier before applying a fresh mutation.
     fn preflight_published_command(
         &self,
@@ -822,7 +824,22 @@ impl UnleashStore {
         let connect = crate::provider_probe_connect::validate_identity(request)?;
         let activation = crate::workflow_activation::validate_identity(request)?;
         let assignment = crate::task_assignment::validate_identity(request)?;
-        if !configuration && !validation && !connect && !activation && !assignment {
+        let workflow = crate::workflow_validation::validate_identity(request)?;
+        let draft = matches!(
+            &request.mutation,
+            crate::commands::CommandMutation::CreateWorkflowDraftFromVersion(_)
+        );
+        if draft {
+            crate::workflow_draft::validate_identity(request)?;
+        }
+        if !configuration
+            && !validation
+            && !connect
+            && !activation
+            && !assignment
+            && !workflow
+            && !draft
+        {
             return Ok(None);
         }
         let lookup = || {
@@ -840,7 +857,11 @@ impl UnleashStore {
         if let Some(receipt) = lookup()? {
             return Ok(Some(CommitOutcome::IdempotentReplay(receipt)));
         }
-        let verified = if assignment {
+        let verified = if draft {
+            crate::workflow_draft::derived::verify_published(self, request)
+        } else if workflow {
+            crate::workflow_validation::verify_prepared(request)
+        } else if assignment {
             crate::task_assignment::verify_published(self, request)
         } else if activation {
             crate::workflow_activation::verify_definition(self, request)
@@ -2349,6 +2370,38 @@ impl UnleashStore {
                 project,
                 allowed_projects,
             )
+        })
+    }
+
+    /// Lit une page des runs d'un projet et son watermark dans une même transaction lectrice.
+    ///
+    /// # Errors
+    /// Refuse une portée invisible, un projet absent, un curseur mal formé ou étranger au projet,
+    /// et un curseur d'une lignée d'autorité qui n'est plus servie.
+    pub fn list_runs_snapshot(
+        &self,
+        page: &ListRunsPayload,
+        project: ProjectId,
+        allowed_projects: Option<&HashSet<ProjectId>>,
+    ) -> Result<SnapshotProjection<RunPage>, StoreError> {
+        self.project_snapshot(|conn| {
+            crate::workflow_run_projection::list_runs_conn(conn, page, project, allowed_projects)
+        })
+    }
+
+    /// Lit un brouillon manuel d'un projet, ses octets exacts et son watermark dans une même
+    /// transaction lectrice.
+    ///
+    /// # Errors
+    /// Refuse une portée invisible et un brouillon absent du projet demandé.
+    pub fn get_workflow_draft_snapshot(
+        &self,
+        draft: unleash_domain::DraftId,
+        project: ProjectId,
+        allowed_projects: Option<&HashSet<ProjectId>>,
+    ) -> Result<SnapshotProjection<WorkflowDraftProjection>, StoreError> {
+        self.project_snapshot(|conn| {
+            crate::workflow_draft::get_conn(conn, draft, project, allowed_projects)
         })
     }
 
