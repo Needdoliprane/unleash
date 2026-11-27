@@ -3005,7 +3005,10 @@ fn apply_command_mutation(
     }
 }
 
-pub(crate) fn ensure_creation_rev(expected_rev: Revision, cmd_id: CommandId) -> Result<(), StoreError> {
+pub(crate) fn ensure_creation_rev(
+    expected_rev: Revision,
+    cmd_id: CommandId,
+) -> Result<(), StoreError> {
     if expected_rev != Revision::INITIAL {
         return Err(StoreError::RevisionConflict {
             current_revision: Revision::INITIAL,

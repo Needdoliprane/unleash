@@ -167,9 +167,7 @@ pub(crate) fn get_conn(
     // Le texte rendu et son empreinte sont relus ensemble : ils décrivent la même révision.
     let retained = Sha256Digest::from_bytes(&text_utf8);
     let text_hash: Sha256Digest = text_hash.parse().map_err(|error| {
-        StoreError::InvariantViolation(format!(
-            "empreinte de brouillon stockée invalide : {error}"
-        ))
+        StoreError::InvariantViolation(format!("empreinte de brouillon stockée invalide : {error}"))
     })?;
     if retained != text_hash {
         return Err(StoreError::InvariantViolation(

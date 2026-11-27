@@ -97,7 +97,9 @@ fn retain_draft(
     command: u128,
     text: &str,
 ) -> Result<CommitOutcome, StoreError> {
-    store.commit_command(draft_request(store, draft, project, expected, command, text))
+    store.commit_command(draft_request(
+        store, draft, project, expected, command, text,
+    ))
 }
 
 fn draft_request(
