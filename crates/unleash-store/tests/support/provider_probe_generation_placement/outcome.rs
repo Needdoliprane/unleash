@@ -117,24 +117,20 @@ fn t_f012_015_launch_refusal_replays_exactly_and_cannot_be_replaced()
 #[test]
 fn t_f012_015_managed_generation_observation_refuses_generic_or_divergent_facts()
 -> Result<(), Box<dyn std::error::Error>> {
+    use unleash_domain::ActionState::{ObservedSuccess, OutcomeUnknown};
+
     let (store, _root, _clock, caller, _pool, mandate) = setup(ProviderDialectKind::OllamaChat);
     let (permit, request, native, intent_digest) = dispatched_generation(&store, &caller, mandate)?;
     let action = native.action_id;
-    let success = |native: &ManagedGenerationObservation| {
-        generation_observation(
-            &store,
-            &request,
-            native,
-            intent_digest,
-            unleash_domain::ActionState::ObservedSuccess,
-            Some(native.outcome_digest),
-        )
+    let observation = |state, digest| {
+        generation_observation(&store, &request, &native, intent_digest, state, digest)
     };
+    let success = || observation(ObservedSuccess, Some(native.outcome_digest));
 
-    assert!(store.commit_broker_phase(success(&native)).is_err());
+    assert!(store.commit_broker_phase(success()).is_err());
     assert!(
         store
-            .commit_managed_generation_observation(&permit, success(&native), None)
+            .commit_managed_generation_observation(&permit, success(), None)
             .is_err()
     );
     for divergent in [
@@ -157,18 +153,11 @@ fn t_f012_015_managed_generation_observation_refuses_generic_or_divergent_facts(
     ] {
         assert!(
             store
-                .commit_managed_generation_observation(&permit, success(&native), Some(divergent))
+                .commit_managed_generation_observation(&permit, success(), Some(divergent))
                 .is_err()
         );
     }
-    let unknown = generation_observation(
-        &store,
-        &request,
-        &native,
-        intent_digest,
-        unleash_domain::ActionState::OutcomeUnknown,
-        None,
-    );
+    let unknown = observation(OutcomeUnknown, None);
     // Une issue inconnue n'adopte jamais un fait natif ; un succès porte toujours son empreinte.
     assert!(
         store
@@ -179,14 +168,7 @@ fn t_f012_015_managed_generation_observation_refuses_generic_or_divergent_facts(
         store
             .commit_managed_generation_observation(
                 &permit,
-                generation_observation(
-                    &store,
-                    &request,
-                    &native,
-                    intent_digest,
-                    unleash_domain::ActionState::OutcomeUnknown,
-                    Some(native.outcome_digest),
-                ),
+                observation(OutcomeUnknown, Some(native.outcome_digest)),
                 None,
             )
             .is_err()
@@ -195,14 +177,7 @@ fn t_f012_015_managed_generation_observation_refuses_generic_or_divergent_facts(
         store
             .commit_managed_generation_observation(
                 &permit,
-                generation_observation(
-                    &store,
-                    &request,
-                    &native,
-                    intent_digest,
-                    unleash_domain::ActionState::ObservedSuccess,
-                    None,
-                ),
+                observation(ObservedSuccess, None),
                 Some(native.clone()),
             )
             .is_err()
