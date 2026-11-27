@@ -6,7 +6,8 @@ use super::{
     StoreError, TimestampMs, UnleashStore, Uuid, WriteCriticality, canonical_sha256, invalid,
     params, read_context, read_daemon_state_conn,
 };
-use crate::{BrokerActionReceipt, BrokerObservationCause};
+use crate::{BrokerActionReceipt, BrokerActionSnapshot, BrokerObservationCause};
+use rusqlite::Transaction;
 use serde::{Deserialize, Serialize};
 
 /// Native process identity supplied by the daemon after its owned-host handshake.
@@ -62,6 +63,45 @@ pub enum ProviderServiceLaunchOutcome {
     Attested(Box<ProviderServiceLaunchAttestation>),
     /// No affirmative evidence of launch.
     Unconfirmed,
+    /// No process was started: a certain refusal, with nothing to reconcile (REQ-MODEL-015).
+    NotStarted {
+        /// Closed cause, recorded by the writer.
+        cause: ProviderServiceLaunchRefusal,
+    },
+}
+
+/// Closed cause of a service launch refused before any child process was started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderServiceLaunchRefusal {
+    /// Permit expired, clock uncertain or preparation refused by the writer.
+    StalePermit,
+    /// The retained bootstrap is not the prepared native plan.
+    BootstrapMismatch,
+    /// The rendezvous directory is occupied or rejected.
+    RuntimeInUse,
+    /// The system source of randomness is unavailable for the control secret.
+    RandomUnavailable,
+    /// Preparing the runtime directory or spawning the host failed.
+    LaunchUnavailable,
+}
+
+/// Durable record of a launch refused before any child process was started.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderServiceLaunchRefusalRecord {
+    /// Document version.
+    pub schema_version: u32,
+    /// Durable preparation covered by the refused permit.
+    pub context_digest: Sha256Digest,
+    /// Closed cause.
+    pub cause: ProviderServiceLaunchRefusal,
+}
+
+enum ObservedLaunch<'a> {
+    Attested(&'a ProviderServiceLaunchAttestation),
+    Refused(ProviderServiceLaunchRefusalRecord),
+    Unconfirmed,
 }
 
 impl UnleashStore {
@@ -69,6 +109,8 @@ impl UnleashStore {
     ///
     /// The daemon owns the runtime verification. This writer binds its attestation to the
     /// immutable preparation and appends it with the broker phase and outbox in one transaction.
+    /// A launch refused before any process was started is recorded as an observed failure
+    /// without effect; an unconfirmed launch remains an unknown outcome.
     ///
     /// # Errors
     /// Rejects foreign markers, diverging observations, and observations from a stale incarnation.
@@ -96,27 +138,21 @@ impl UnleashStore {
                 })
                 .ok_or_else(|| invalid("service launch dispatch does not match"))?;
             let intent = context.broker_intent()?;
-            if action.intent_digest != intent.intent_digest {
-                return Err(invalid("service launch intent does not match"));
-            }
-            let marker: Option<(String, Option<i64>)> = tx
-                .query_row(
-                    "SELECT b.decision_json, d.ended_at_ms
-                     FROM broker_dispatches b JOIN action_dispatches d USING(dispatch_id)
-                     WHERE b.dispatch_id=?1 AND b.action_id=?2 AND b.evaluation_id=?3",
-                    params![
-                        dispatch_id.to_string(),
-                        action.action_id.to_string(),
-                        action.evaluation_id.to_string()
-                    ],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional()?;
             let (decision, recorded_at) =
-                marker.ok_or_else(|| invalid("durable service launch marker unavailable"))?;
-            let decision: BrokerAuthorizationDecision = serde_json::from_str(&decision)?;
-            let (state, digest, attestation) = match &outcome {
-                ProviderServiceLaunchOutcome::Attested(proof) => {
+                read_dispatch_marker(tx, &action, dispatch_id, intent.intent_digest)?;
+            let observed = match &outcome {
+                ProviderServiceLaunchOutcome::Attested(proof) => ObservedLaunch::Attested(proof),
+                ProviderServiceLaunchOutcome::NotStarted { cause } => {
+                    ObservedLaunch::Refused(ProviderServiceLaunchRefusalRecord {
+                        schema_version: 1,
+                        context_digest: intent.payload_digest,
+                        cause: *cause,
+                    })
+                }
+                ProviderServiceLaunchOutcome::Unconfirmed => ObservedLaunch::Unconfirmed,
+            };
+            let (state, digest, evidence) = match &observed {
+                ObservedLaunch::Attested(proof) => {
                     if proof.context_digest != intent.payload_digest
                         || proof.environment_digest != context.plan.environment_digest
                         || proof.confinement_digest != context.plan.confinement_digest
@@ -133,12 +169,15 @@ impl UnleashStore {
                     (
                         ActionState::ObservedSuccess,
                         Some(canonical_sha256(proof)?),
-                        Some(proof.as_ref()),
+                        Some(crate::broker_writer::ServiceLaunchEvidence::Attested(proof)),
                     )
                 }
-                ProviderServiceLaunchOutcome::Unconfirmed => {
-                    (ActionState::OutcomeUnknown, None, None)
-                }
+                ObservedLaunch::Refused(record) => (
+                    ActionState::ObservedFailure,
+                    Some(canonical_sha256(&record)?),
+                    Some(crate::broker_writer::ServiceLaunchEvidence::Refused(record)),
+                ),
+                ObservedLaunch::Unconfirmed => (ActionState::OutcomeUnknown, None, None),
             };
             let request = BrokerPhaseRequest {
                 authority_generation: daemon.authority_generation,
@@ -175,8 +214,35 @@ impl UnleashStore {
                 &super::ServiceLaunchPhaseAccess {
                     intent_digest: intent.intent_digest,
                 },
-                attestation,
+                evidence,
             )
         })
     }
+}
+
+fn read_dispatch_marker(
+    tx: &Transaction<'_>,
+    action: &BrokerActionSnapshot,
+    dispatch_id: DispatchId,
+    intent_digest: Sha256Digest,
+) -> Result<(BrokerAuthorizationDecision, Option<i64>), StoreError> {
+    if action.intent_digest != intent_digest {
+        return Err(invalid("service launch intent does not match"));
+    }
+    let marker: Option<(String, Option<i64>)> = tx
+        .query_row(
+            "SELECT b.decision_json, d.ended_at_ms
+             FROM broker_dispatches b JOIN action_dispatches d USING(dispatch_id)
+             WHERE b.dispatch_id=?1 AND b.action_id=?2 AND b.evaluation_id=?3",
+            params![
+                dispatch_id.to_string(),
+                action.action_id.to_string(),
+                action.evaluation_id.to_string()
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let (decision, recorded_at) =
+        marker.ok_or_else(|| invalid("durable service launch marker unavailable"))?;
+    Ok((serde_json::from_str(&decision)?, recorded_at))
 }
