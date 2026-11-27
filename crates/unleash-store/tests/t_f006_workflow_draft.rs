@@ -20,9 +20,9 @@ use unleash_domain::{
     ActorId, AgentLevel, CommandId, DraftId, ProjectId, RequestId, Revision, Sha256Digest,
 };
 use unleash_protocol::{
-    CommandEnvelope, CreateRunSource, ErrorCode, EventCausation, EventCausationKind, ProtocolVersion,
-    ReasonCode, ReceiptState, Sensitivity, WorkflowDraftProjection, WorkflowValidationProjection,
-    canonicalize_to_vec,
+    CommandEnvelope, CreateRunSource, ErrorCode, EventCausation, EventCausationKind,
+    ProtocolVersion, ReasonCode, ReceiptState, Sensitivity, WorkflowDraftProjection,
+    WorkflowValidationProjection, canonicalize_to_vec,
     workflow_validation::{
         WorkflowCatalogueSnapshotRef, WorkflowDiagnosticSeverity, WorkflowValidationDiagnostic,
         WorkflowValidationStatus,
@@ -31,7 +31,8 @@ use unleash_protocol::{
 use unleash_store::{
     AggregateKind, BackupRetentionTier, CallerAuthority, CommandMutation, CommitCommandRequest,
     CommitOutcome, CutpointObserver, EventAppendSpec, PrepareBackupRequest, ReadEventsOutcome,
-    ReceiptInspectionOutcome, StoreConfig, StoreCutpoint, StoreError, UnleashStore, WriteCriticality,
+    ReceiptInspectionOutcome, StoreConfig, StoreCutpoint, StoreError, UnleashStore,
+    WriteCriticality,
 };
 use unleash_testkit::local_test_dir;
 

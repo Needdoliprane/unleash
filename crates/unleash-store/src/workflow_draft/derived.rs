@@ -5,7 +5,9 @@ use std::collections::HashSet;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::Deserialize;
 use unleash_domain::{ActorId, DraftId, ProjectId, Revision, Sha256Digest, TimestampMs};
-use unleash_protocol::{CommandEnvelope, CreateRunSource, ReceiptState, WorkflowDraftProjection};
+use unleash_protocol::{
+    CommandEnvelope, CreateRunSource, ReasonCode, ReceiptState, WorkflowDraftProjection,
+};
 
 use super::{CREATE, ensure_creatable, inconsistent_draft, require_project_access};
 use crate::commands::{
@@ -145,43 +147,70 @@ fn hide_unavailable_publication(error: StoreError) -> StoreError {
     }
 }
 
+struct Publication {
+    key: String,
+    revoked: bool,
+}
+
+impl Publication {
+    fn require_reusable(&self) -> Result<(), StoreError> {
+        if self.revoked {
+            return Err(StoreError::CapabilityDenied {
+                reason: ReasonCode::DefinitionRevoked,
+                message: "Version de workflow révoquée".to_owned(),
+            });
+        }
+        Ok(())
+    }
+}
+
 fn resolve_publication(
     conn: &Connection,
     schema_version: i64,
     digest: Sha256Digest,
     allowed_projects: Option<&HashSet<ProjectId>>,
-) -> Result<String, StoreError> {
+) -> Result<Publication, StoreError> {
     if schema_version < SCHEMA_VERSION {
         return Err(hidden_publication());
     }
     let mut statement = conn.prepare(
-        "SELECT v.workflow_version_id,v.publication_project_id
+        "SELECT v.workflow_version_id,v.publication_project_id,v.visibility='revoked'
          FROM workflow_versions v
          JOIN object_references r ON r.owner_kind='workflow_version'
            AND r.owner_id=v.workflow_version_id AND r.source_field='content_hash'
            AND r.object_hash=v.content_hash AND r.state='live'
          JOIN object_records o ON o.object_hash=r.object_hash AND o.state='live'
-         WHERE v.content_hash=?1 AND v.visibility='published'
+         WHERE v.content_hash=?1 AND v.visibility IN ('published','deprecated','revoked')
            AND v.publication_project_id IS NOT NULL",
     )?;
     let rows = statement.query_map([digest.to_string()], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, bool>(2)?,
+        ))
     })?;
     let mut selected = None;
     for row in rows {
-        let (key, source_project) = row?;
+        let (key, source_project, revoked) = row?;
         let project: ProjectId = source_project.parse()?;
         if allowed_projects.is_some_and(|allowed| !allowed.contains(&project)) {
             continue;
         }
-        if selected.replace(key).is_some() {
+        if selected.replace(Publication { key, revoked }).is_some() {
             return Err(hidden_publication());
         }
     }
-    let key = selected.ok_or_else(hidden_publication)?;
-    require_reference(conn, "workflow_version", &key, "content_hash", digest)
-        .map_err(hide_unavailable_publication)?;
-    Ok(key)
+    let publication = selected.ok_or_else(hidden_publication)?;
+    require_reference(
+        conn,
+        "workflow_version",
+        &publication.key,
+        "content_hash",
+        digest,
+    )
+    .map_err(hide_unavailable_publication)?;
+    Ok(publication)
 }
 
 pub(crate) fn verify_published(
@@ -198,14 +227,15 @@ pub(crate) fn verify_published(
     } = &prepared.source;
     store.read_snapshot(|conn, _| {
         let daemon = read_daemon_state_conn(conn)?;
-        resolve_publication(
+        let publication = resolve_publication(
             conn,
             daemon.schema_version,
             *digest,
             prepared.allowed_projects.as_ref(),
         )?;
         verify_workflow_version_identity(conn, store.config(), id, *version, *digest)
-            .map_err(hide_unavailable_publication)
+            .map_err(hide_unavailable_publication)?;
+        publication.require_reusable()
     })
 }
 
@@ -230,14 +260,15 @@ pub(crate) fn commit_tx(
         envelope.expected_revision,
         envelope.command_id,
     )?;
-    // The preflight hashed the bytes. Recheck the publication and live reference under
-    // the writer before taking a separate reference to those same immutable bytes.
-    let version_key = resolve_publication(
+    // The preflight verified the content identity. Recheck the publication, its status
+    // and its live reference under the writer before taking a separate reference.
+    let publication = resolve_publication(
         tx,
         daemon.schema_version,
         *digest,
         prepared.allowed_projects.as_ref(),
     )?;
+    publication.require_reusable()?;
     let draft_id = prepared.draft.to_string();
     let hash = digest.to_string();
     tx.execute(
@@ -248,7 +279,7 @@ pub(crate) fn commit_tx(
         params![
             draft_id,
             prepared.project.to_string(),
-            version_key,
+            publication.key,
             id,
             version,
             hash,
@@ -277,7 +308,8 @@ fn read_draft(
     draft: DraftId,
     project: ProjectId,
 ) -> Result<DerivedWorkflowDraftProjection, StoreError> {
-    let missing = || StoreError::NotFound("Brouillon introuvable dans le projet demandé".to_owned());
+    let missing =
+        || StoreError::NotFound("Brouillon introuvable dans le projet demandé".to_owned());
     if read_daemon_state_conn(conn)?.schema_version < SCHEMA_VERSION {
         return Err(missing());
     }
