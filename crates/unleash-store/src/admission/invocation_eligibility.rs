@@ -25,7 +25,7 @@ use crate::{
     objects::{read_verified_object_bytes_conn, tx_publish_owned_reference},
     policies_secrets::{SubjectKind, ensure_subject_not_blocked_tx},
     role_model_policy::retained_bundle_policy_is_active,
-    task_assignment::read_document,
+    task_assignment::{configured_profile, read_document},
 };
 
 /// Principal registered by the daemon for assignment eligibility observations.
@@ -163,6 +163,11 @@ fn assignment_pins(
                       AND pr.state='live'
                JOIN object_references br ON br.owner_kind='invocation' AND br.owner_id=i.invocation_id
                       AND br.source_field='effective_bundle_hash' AND br.object_hash=b.bundle_hash AND br.state='live'
+               JOIN object_references published ON published.owner_kind='effective_bundle'
+                      AND published.owner_id=b.bundle_hash AND published.source_field='content_object_hash'
+                      AND published.object_hash=b.content_object_hash AND published.state='live'
+               JOIN object_records bundle_object ON bundle_object.object_hash=published.object_hash
+                      AND bundle_object.state='live'
                JOIN events q ON q.aggregate_id=i.invocation_id AND q.aggregate_type='invocation'
                       AND q.aggregate_revision=i.revision AND q.event_type='InvocationQueued'
                       AND q.payload_state='full' AND q.stream_id=?2 AND q.project_id=a.project_id
@@ -199,6 +204,22 @@ fn assignment_pins(
             },
         )
         .optional()?)
+}
+
+pub(super) fn assignment_references_are_live(
+    conn: &Connection,
+    daemon: &DaemonStateRow,
+    invocation: InvocationId,
+) -> Result<bool, StoreError> {
+    let Some(pins) = assignment_pins(conn, daemon, invocation)? else {
+        return Ok(false);
+    };
+    let project = pins.project_id.parse()?;
+    match configured_profile(conn, daemon, &pins.profile_version_ref, project) {
+        Ok(profile) => Ok(profile.configuration_digest.as_prefixed_str() == pins.profile_digest),
+        Err(StoreError::EvidenceUnavailable(_)) => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 fn read_assignment(
