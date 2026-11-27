@@ -2,8 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 use unleash_domain::{
-    ActorId, ApprovalScopeId, AuthorizationEvaluationId, DispatchId, LineageFence, ReceiptId,
-    Revision, Sha256Digest, TimestampMs,
+    ActionId, ActorId, ApprovalScopeId, AuthorizationEvaluationId, DispatchId, LineageFence,
+    ReceiptId, Revision, Sha256Digest, TimestampMs,
 };
 
 use crate::{
@@ -19,6 +19,15 @@ pub struct AuthorizationEvaluation {
     pub evaluation_id: AuthorizationEvaluationId,
     /// Previous evaluation of this action, only after its durable retryable result and backoff.
     pub previous_evaluation_id: Option<AuthorizationEvaluationId>,
+}
+
+/// Exact intention and evaluation from a durable `Authorizing` phase.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingAuthorization {
+    /// Identity of the still-pending evaluation.
+    pub evaluation: AuthorizationEvaluation,
+    /// Complete intention recorded for that evaluation, including its subject.
+    pub intent: ActionIntent,
 }
 
 /// Cause of an authorization record; a human resolution never overwrites the evaluation result.
@@ -136,6 +145,23 @@ pub struct BrokerJournalError;
 /// They must not hold a `SQLite` transaction across network I/O. Cancellation may leave a committed
 /// entry, so recovery must inspect the ledger before resuming any external effect.
 pub trait BrokerJournalPort: Send + Sync {
+    /// Load the exact current `Authorizing` phase for an action before evaluating it.
+    ///
+    /// An adapter opting into recovery must attest an accepted intention and its current
+    /// evaluation, without a committed authorization result or dispatch. For such an adapter,
+    /// `Ok(None)` means the action has no durable phase. The default declines recovery and
+    /// leaves new evaluations subject to the existing checks on the first append.
+    ///
+    /// # Errors
+    /// Return an error when the read fails or a known action cannot resume this phase. The
+    /// broker will keep the action unevaluated and will not allocate another identity.
+    fn load_pending_authorization(
+        &self,
+        _action_id: ActionId,
+    ) -> BoxFuture<'_, Result<Option<PendingAuthorization>, BrokerJournalError>> {
+        Box::pin(async { Ok(None) })
+    }
+
     /// Atomically persist the phase. An error prevents any following secret resolution/dispatch;
     /// an observation error after dispatch leaves an uncertain action for recovery.
     fn append<'a>(
