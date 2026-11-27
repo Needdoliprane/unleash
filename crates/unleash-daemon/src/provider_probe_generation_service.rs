@@ -156,3 +156,14 @@ pub(crate) fn start(
         drop(activity);
     });
 }
+
+#[cfg(test)]
+fn authorize_admitted_generation(
+    _store: Arc<UnleashStore>,
+    _admission: &unleash_store::ManagedGenerationAdmission,
+) -> std::future::Ready<Result<(), StoreError>> {
+    std::future::ready(Ok(()))
+}
+
+#[cfg(test)]
+mod tests;
