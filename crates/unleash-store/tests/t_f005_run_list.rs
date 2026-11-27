@@ -16,7 +16,7 @@ use unleash_protocol::{
     ErrorCode, ListRunsPayload, ReasonCode, RetryClass, RunCoverageStatus, RunListEntry, RunPage,
     RunPageCoverage, RunPurpose,
 };
-use unleash_store::{StoreConfig, UnleashStore, WriteCriticality};
+use unleash_store::{StoreConfig, StoreError, UnleashStore, WriteCriticality};
 use unleash_testkit::local_test_dir;
 
 const PINNED: &str = "fixture.run-list:pinned";
@@ -188,6 +188,49 @@ fn t_f005_001_pages_follow_ascending_runs_and_keep_the_engaged_version() {
     // La lecture n'engage rien : la révision de l'autorité et le filigrane sont inchangés.
     assert_eq!(store.daemon_state().unwrap().revision, before);
     store.shutdown().unwrap();
+}
+
+// T-F005-001 / AC-F005-001 / REQ-WF-001
+#[test]
+fn t_f005_001_refuses_unrepresentable_run_list_entries() {
+    let cases = [
+        ("f005-run-list-empty-version", "", 1),
+        (
+            "f005-run-list-oversized-revision",
+            "fixture.run-list:old",
+            1_i64 << 53,
+        ),
+    ];
+    let outcomes = cases.map(|(name, version, revision)| {
+        let dir = local_test_dir(name).unwrap();
+        let store = seeded(dir.path());
+        store
+            .register_workflow_version(
+                version,
+                "published",
+                Sha256Digest::from_bytes(b"retained definition"),
+            )
+            .unwrap();
+        retain_run(&store, FIRST, MISSION, revision);
+        store
+            .execute_in_writer_tx(WriteCriticality::Normal, move |tx, _now| {
+                tx.execute(
+                    "UPDATE workflow_runs SET workflow_version_id=?1 WHERE run_id=?2",
+                    rusqlite::params![version, FIRST.to_string()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let result = store.list_runs_snapshot(&page(1, None), PROJECT, None);
+        store.shutdown().unwrap();
+        (name, result)
+    });
+    assert!(
+        outcomes
+            .iter()
+            .all(|(_, result)| matches!(result, Err(StoreError::InvariantViolation(_)))),
+        "{outcomes:#?}"
+    );
 }
 
 // T-F005-001 / AC-F005-001 / REQ-WF-001
