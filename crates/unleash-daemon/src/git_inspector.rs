@@ -661,14 +661,14 @@ impl Inspector {
         })
         .await;
         // Une lecture de diagnostic interrompue ne prolonge pas l'attente.
-        let stderr_tail =
-            match tokio::time::timeout_at(self.deadline + CHILD_GRACE, &mut diagnostics).await {
-                Ok(Ok(Ok(capture))) => capture.value,
-                _ => {
-                    diagnostics.abort();
-                    Vec::new()
-                }
-            };
+        let stderr_tail = if let Ok(Ok(Ok(capture))) =
+            tokio::time::timeout_at(self.deadline + CHILD_GRACE, &mut diagnostics).await
+        {
+            capture.value
+        } else {
+            diagnostics.abort();
+            Vec::new()
+        };
         let capture = captured?;
         // Un processus qui ne s'est pas terminé dans le délai de grâce laisse la collecte sans réponse.
         let Ok(Ok(status)) = exited else {
