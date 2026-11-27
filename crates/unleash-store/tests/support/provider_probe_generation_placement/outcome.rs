@@ -353,6 +353,62 @@ fn t_f012_015_managed_generation_success_releases_its_execution_once()
     Ok(())
 }
 
+// T-F012-015 / REQ-MODEL-015 — un reçu ne peut pas attester un fait encore à venir.
+#[test]
+fn t_f012_015_managed_generation_completion_requires_fact_before_receipt()
+-> Result<(), Box<dyn std::error::Error>> {
+    use unleash_domain::ActionState::{Dispatching, ObservedSuccess};
+
+    let (store, _root, clock, caller, pool, mandate) = setup(ProviderDialectKind::OllamaChat);
+    let (handoff, request) = authorized_generation_fixture(&store, &caller, mandate)?;
+    let (permit, request, mut native, intent_digest) =
+        dispatch_generation_fixture(&store, &handoff, request)?;
+    let probe = handoff.inputs.probe.context.probe_id;
+    let admission = handoff.commit.as_ref();
+    let action = native.action_id;
+    let before_action = store
+        .inspect_broker_action(action)?
+        .ok_or("missing probe action")?;
+    assert_eq!(before_action.state, Dispatching);
+    let before_execution = read_generation_execution(&store, probe, admission)?;
+    assert_eq!(before_execution.state, "admitted");
+    assert_eq!(before_execution.lease_state, "held");
+    assert_eq!(before_execution.reservation_state, "held");
+    let before_pool = store.execution_admission_snapshot(pool)?;
+    assert_eq!(before_pool.pool.current_occupation, 1);
+
+    // Le reçu précède le fait, lui-même antérieur à l'instant du writer.
+    clock.advance_ms(1);
+    let success = generation_observation(
+        &store,
+        &request,
+        &native,
+        intent_digest,
+        ObservedSuccess,
+        Some(native.outcome_digest),
+    );
+    clock.advance_ms(1);
+    native.observed_at_ms = store.config().clock.now_ms();
+    clock.advance_ms(1);
+
+    let result = store.commit_managed_generation_observation(&permit, success, Some(native));
+    assert!(
+        matches!(&result, Err(StoreError::EvidenceUnavailable(_))),
+        "a receipt preceding its native observation must be refused: {result:?}"
+    );
+    assert_eq!(count_observations(&store, action)?, 0);
+    assert_eq!(store.inspect_broker_action(action)?, Some(before_action));
+    assert_eq!(
+        read_generation_execution(&store, probe, admission)?,
+        before_execution
+    );
+    let after_pool = store.execution_admission_snapshot(pool)?;
+    assert_eq!(after_pool.source_revision, before_pool.source_revision);
+    assert_eq!(after_pool.active, before_pool.active);
+    assert_eq!(after_pool.pool, before_pool.pool);
+    Ok(())
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct ProbeExecution {
     state: String,
