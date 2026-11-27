@@ -1,15 +1,65 @@
 //! Lecture bornée du JSON avant contrôle de la forme du workflow.
 
+mod number;
+
+use std::collections::BTreeMap;
 use std::fmt;
 
 use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
-use serde_json::{Map, Number, Value};
+use serde_json::Value;
 
 use crate::profile::{MAX_DEFINITION_BYTES, MAX_JSON_DEPTH};
 
 use super::DecodeError;
+use number::{Lexemes, exact_integer, mask_numbers};
 
-pub(super) fn read(bytes: &[u8]) -> Result<Value, DecodeError> {
+pub(super) type Entries<'a> = BTreeMap<String, Json<'a>>;
+
+pub(super) enum Json<'a> {
+    Null,
+    Bool(bool),
+    String(String),
+    Number { text: &'a str, offset: usize },
+    Array(Vec<Self>),
+    Object(Entries<'a>),
+}
+
+impl Json<'_> {
+    pub(super) fn scalar(self) -> Option<Value> {
+        match self {
+            Self::Null => Some(Value::Null),
+            Self::Bool(value) => Some(Value::Bool(value)),
+            Self::String(value) => Some(Value::String(value)),
+            Self::Number { text, .. } => {
+                exact_integer(text).map(|value| Value::Number(value.into()))
+            }
+            Self::Array(_) | Self::Object(_) => None,
+        }
+    }
+
+    pub(super) fn literal(self, source: &[u8]) -> Result<Value, DecodeError> {
+        match self {
+            Self::Null => Ok(Value::Null),
+            Self::Bool(value) => Ok(Value::Bool(value)),
+            Self::String(value) => Ok(Value::String(value)),
+            Self::Number { text, offset } => serde_json::from_str(text).map_err(|error| {
+                syntax_at_offset(source, offset + error.column().saturating_sub(1))
+            }),
+            Self::Array(elements) => elements
+                .into_iter()
+                .map(|value| value.literal(source))
+                .collect::<Result<_, _>>()
+                .map(Value::Array),
+            Self::Object(entries) => entries
+                .into_iter()
+                .map(|(key, value)| value.literal(source).map(|value| (key, value)))
+                .collect::<Result<_, _>>()
+                .map(Value::Object),
+        }
+    }
+}
+
+pub(super) fn read(bytes: &[u8]) -> Result<Json<'_>, DecodeError> {
     if bytes.len() > MAX_DEFINITION_BYTES {
         return Err(DecodeError::TooLarge {
             actual: bytes.len(),
@@ -17,11 +67,19 @@ pub(super) fn read(bytes: &[u8]) -> Result<Value, DecodeError> {
         });
     }
 
-    let mut deserializer = serde_json::Deserializer::from_slice(bytes);
+    let source =
+        std::str::from_utf8(bytes).map_err(|error| syntax_at_offset(bytes, error.valid_up_to()))?;
+    // Les nombres masqués gardent la longueur des lexèmes d'origine, ce qui
+    // conserve les positions Serde. Le visiteur reprend le lexème à chaque
+    // occurrence numérique, dans l'ordre du document.
+    let masked = mask_numbers(source);
+    let mut deserializer = serde_json::Deserializer::from_slice(&masked);
+    let mut numbers = Lexemes::new(source);
     let mut rejection = None;
     let value = ReadValue {
         parent_depth: 0,
         rejection: &mut rejection,
+        numbers: &mut numbers,
     }
     .deserialize(&mut deserializer)
     .map_err(|error| match rejection {
@@ -39,6 +97,20 @@ pub(super) fn read(bytes: &[u8]) -> Result<Value, DecodeError> {
     Ok(value)
 }
 
+fn syntax_at_offset(source: &[u8], offset: usize) -> DecodeError {
+    let mut line = 1;
+    let mut column = 1;
+    for &byte in source.iter().take(offset) {
+        if byte == b'\n' {
+            line += 1;
+            column = 1;
+        } else {
+            column += 1;
+        }
+    }
+    DecodeError::InvalidSyntax { line, column }
+}
+
 fn syntax_error(error: &serde_json::Error) -> DecodeError {
     DecodeError::InvalidSyntax {
         line: error.line(),
@@ -51,12 +123,13 @@ enum Rejection {
     Depth,
 }
 
-struct ReadValue<'a> {
+struct ReadValue<'a, 'source> {
     parent_depth: usize,
     rejection: &'a mut Option<Rejection>,
+    numbers: &'a mut Lexemes<'source>,
 }
 
-impl ReadValue<'_> {
+impl<'source> ReadValue<'_, 'source> {
     fn container_depth<E: de::Error>(&mut self) -> Result<usize, E> {
         if self.parent_depth >= MAX_JSON_DEPTH {
             *self.rejection = Some(Rejection::Depth);
@@ -64,64 +137,74 @@ impl ReadValue<'_> {
         }
         Ok(self.parent_depth + 1)
     }
+
+    fn number<E: de::Error>(self) -> Result<Json<'source>, E> {
+        let lexeme = self
+            .numbers
+            .next()
+            .ok_or_else(|| E::custom("lexème numérique manquant"))?;
+        Ok(Json::Number {
+            text: lexeme.text,
+            offset: lexeme.offset,
+        })
+    }
 }
 
-impl<'de> DeserializeSeed<'de> for ReadValue<'_> {
-    type Value = Value;
+impl<'de, 'source> DeserializeSeed<'de> for ReadValue<'_, 'source> {
+    type Value = Json<'source>;
 
-    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Value, D::Error> {
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
         deserializer.deserialize_any(self)
     }
 }
 
-impl<'de> Visitor<'de> for ReadValue<'_> {
-    type Value = Value;
+impl<'de, 'source> Visitor<'de> for ReadValue<'_, 'source> {
+    type Value = Json<'source>;
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("une valeur JSON sans clé dupliquée")
     }
 
-    fn visit_bool<E: de::Error>(self, value: bool) -> Result<Value, E> {
-        Ok(Value::Bool(value))
+    fn visit_bool<E: de::Error>(self, value: bool) -> Result<Self::Value, E> {
+        Ok(Json::Bool(value))
     }
 
-    fn visit_i64<E: de::Error>(self, value: i64) -> Result<Value, E> {
-        Ok(Value::Number(value.into()))
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+        self.number()
     }
 
-    fn visit_u64<E: de::Error>(self, value: u64) -> Result<Value, E> {
-        Ok(Value::Number(value.into()))
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+        self.number()
     }
 
-    fn visit_f64<E: de::Error>(self, value: f64) -> Result<Value, E> {
-        Number::from_f64(value)
-            .map(Value::Number)
-            .ok_or_else(|| E::custom("nombre JSON non représentable"))
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+        self.number()
     }
 
-    fn visit_str<E: de::Error>(self, value: &str) -> Result<Value, E> {
-        Ok(Value::String(value.to_owned()))
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+        Ok(Json::String(value.to_owned()))
     }
 
-    fn visit_unit<E: de::Error>(self) -> Result<Value, E> {
-        Ok(Value::Null)
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(Json::Null)
     }
 
-    fn visit_seq<A: SeqAccess<'de>>(mut self, mut source: A) -> Result<Value, A::Error> {
+    fn visit_seq<A: SeqAccess<'de>>(mut self, mut source: A) -> Result<Self::Value, A::Error> {
         let parent_depth = self.container_depth()?;
         let mut elements = Vec::new();
         while let Some(value) = source.next_element_seed(ReadValue {
             parent_depth,
             rejection: self.rejection,
+            numbers: self.numbers,
         })? {
             elements.push(value);
         }
-        Ok(Value::Array(elements))
+        Ok(Json::Array(elements))
     }
 
-    fn visit_map<A: MapAccess<'de>>(mut self, mut source: A) -> Result<Value, A::Error> {
+    fn visit_map<A: MapAccess<'de>>(mut self, mut source: A) -> Result<Self::Value, A::Error> {
         let parent_depth = self.container_depth()?;
-        let mut entries = Map::new();
+        let mut entries = Entries::new();
         while let Some(key) = source.next_key::<String>()? {
             if entries.contains_key(&key) {
                 *self.rejection = Some(Rejection::DuplicateKey);
@@ -130,9 +213,10 @@ impl<'de> Visitor<'de> for ReadValue<'_> {
             let value = source.next_value_seed(ReadValue {
                 parent_depth,
                 rejection: self.rejection,
+                numbers: self.numbers,
             })?;
             entries.insert(key, value);
         }
-        Ok(Value::Object(entries))
+        Ok(Json::Object(entries))
     }
 }

@@ -5,15 +5,16 @@ use std::mem::discriminant;
 
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 use crate::profile::{MAX_GUARD_DEPTH, MAX_GUARD_TERMS, MAX_NODE_DEPTH, MAX_NODES, Profile};
 use crate::values::{Counter, Identifier, ProjectionPath, Root, Scalar, VersionRef};
 
+use super::json::{self, Entries, Json};
 use super::{
     ActionInput, ActionNode, Binding, Budget, ChoiceCase, ChoiceNode, DecodeError, Definition,
     FailNode, ForEachNode, Guard, GuardOp, Join, ModelPolicy, Node, NodeKind, NodeKindName,
-    ParallelNode, RepeatNode, SequenceNode, TaskNode, json,
+    ParallelNode, RepeatNode, SequenceNode, TaskNode,
 };
 
 /// Décode les octets d'une définition selon son profil déclaré (REQ-COMP-002).
@@ -37,6 +38,7 @@ pub fn decode(bytes: &[u8]) -> Result<Definition, DecodeError> {
         profile,
         model_policy,
         nodes: 0,
+        source: bytes,
     };
     let mut completion = fields.object("completion")?;
     let definition = Definition {
@@ -57,7 +59,7 @@ pub fn decode(bytes: &[u8]) -> Result<Definition, DecodeError> {
 }
 
 fn decode_bindings(
-    fields: Fields,
+    fields: Fields<'_>,
     profile: Profile,
 ) -> Result<BTreeMap<Identifier, Binding>, DecodeError> {
     let min = usize::from(!profile.supports_actions());
@@ -81,7 +83,7 @@ fn decode_bindings(
         .collect()
 }
 
-fn decode_late_binding(fields: &mut Fields) -> Result<Binding, DecodeError> {
+fn decode_late_binding(fields: &mut Fields<'_>) -> Result<Binding, DecodeError> {
     let capability_ceiling: Vec<Identifier> = fields.array("capability_ceiling", 1, 64)?;
     if capability_ceiling.iter().collect::<BTreeSet<_>>().len() != capability_ceiling.len() {
         return Err(fields.error_at("capability_ceiling", "capacité déclarée plusieurs fois"));
@@ -101,7 +103,7 @@ enum BindingMode {
 }
 
 fn decode_budget(
-    mut fields: Fields,
+    mut fields: Fields<'_>,
     profile: Profile,
     model_policy: Option<ModelPolicy>,
 ) -> Result<Budget, DecodeError> {
@@ -135,14 +137,20 @@ fn decode_budget(
     Ok(budget)
 }
 
-struct Decoder {
+struct Decoder<'a> {
     profile: Profile,
     model_policy: Option<ModelPolicy>,
     nodes: usize,
+    source: &'a [u8],
 }
 
-impl Decoder {
-    fn node(&mut self, value: Value, pointer: String, depth: usize) -> Result<Node, DecodeError> {
+impl Decoder<'_> {
+    fn node(
+        &mut self,
+        value: Json<'_>,
+        pointer: String,
+        depth: usize,
+    ) -> Result<Node, DecodeError> {
         if depth > MAX_NODE_DEPTH {
             return Err(invalid(pointer, "profondeur des nœuds excessive"));
         }
@@ -158,7 +166,7 @@ impl Decoder {
                     fields.error_at("kind", "nœud task interdit sous model_policy=forbidden")
                 );
             }
-            NodeKindName::Task => NodeKind::Task(decode_task(&mut fields)?),
+            NodeKindName::Task => NodeKind::Task(decode_task(&mut fields, self.source)?),
             NodeKindName::Sequence => NodeKind::Sequence(SequenceNode {
                 steps: self.children(&mut fields, "steps", 1, MAX_NODES, depth)?,
             }),
@@ -186,7 +194,7 @@ impl Decoder {
 
     fn child(
         &mut self,
-        fields: &mut Fields,
+        fields: &mut Fields<'_>,
         field: &str,
         depth: usize,
     ) -> Result<Node, DecodeError> {
@@ -195,7 +203,7 @@ impl Decoder {
 
     fn children(
         &mut self,
-        fields: &mut Fields,
+        fields: &mut Fields<'_>,
         field: &str,
         min: usize,
         max: usize,
@@ -210,7 +218,11 @@ impl Decoder {
             .collect()
     }
 
-    fn parallel(&mut self, fields: &mut Fields, depth: usize) -> Result<ParallelNode, DecodeError> {
+    fn parallel(
+        &mut self,
+        fields: &mut Fields<'_>,
+        depth: usize,
+    ) -> Result<ParallelNode, DecodeError> {
         let join = fields.tag("join")?;
         let required_successes: Option<Counter<1, 50>> = if join == Join::Quorum {
             Some(fields.field("required_successes")?)
@@ -233,7 +245,7 @@ impl Decoder {
         })
     }
 
-    fn choice(&mut self, fields: &mut Fields, depth: usize) -> Result<ChoiceNode, DecodeError> {
+    fn choice(&mut self, fields: &mut Fields<'_>, depth: usize) -> Result<ChoiceNode, DecodeError> {
         let pointer = fields.at("cases");
         let cases = fields
             .list("cases", 1, 64)?
@@ -251,7 +263,7 @@ impl Decoder {
         Ok(ChoiceNode { cases, otherwise })
     }
 
-    fn action(&self, fields: &mut Fields) -> Result<ActionNode, DecodeError> {
+    fn action(&self, fields: &mut Fields<'_>) -> Result<ActionNode, DecodeError> {
         let (inputs, pointer) = fields.object("inputs")?.bounded_entries(0, 128)?;
         let inputs = inputs
             .into_iter()
@@ -272,9 +284,11 @@ impl Decoder {
         })
     }
 
-    fn action_input(&self, mut fields: Fields) -> Result<ActionInput, DecodeError> {
+    fn action_input(&self, mut fields: Fields<'_>) -> Result<ActionInput, DecodeError> {
         let input = match fields.tag("source")? {
-            InputSource::Literal => ActionInput::Literal(fields.take("value")?),
+            InputSource::Literal => {
+                ActionInput::Literal(fields.take("value")?.literal(self.source)?)
+            }
             InputSource::Path => ActionInput::Path {
                 path: self.projection_path(&mut fields)?,
             },
@@ -283,7 +297,11 @@ impl Decoder {
         Ok(input)
     }
 
-    fn for_each(&mut self, fields: &mut Fields, depth: usize) -> Result<ForEachNode, DecodeError> {
+    fn for_each(
+        &mut self,
+        fields: &mut Fields<'_>,
+        depth: usize,
+    ) -> Result<ForEachNode, DecodeError> {
         let mut items = fields.object("items")?;
         if items.tag::<InputSource>("source")? != InputSource::Path {
             return Err(items.error_at("source", "source path requise pour for_each"));
@@ -311,7 +329,7 @@ impl Decoder {
         })
     }
 
-    fn projection_path(&self, fields: &mut Fields) -> Result<ProjectionPath, DecodeError> {
+    fn projection_path(&self, fields: &mut Fields<'_>) -> Result<ProjectionPath, DecodeError> {
         let path: ProjectionPath = fields.field("path")?;
         if path.root() == Root::Items && !self.profile.supports_iteration() {
             return Err(fields.error_at("path", "racine items réservée au profil v1.2"));
@@ -319,11 +337,11 @@ impl Decoder {
         Ok(path)
     }
 
-    fn guard_field(&self, fields: &mut Fields, field: &str) -> Result<Guard, DecodeError> {
+    fn guard_field(&self, fields: &mut Fields<'_>, field: &str) -> Result<Guard, DecodeError> {
         self.guard(fields.take(field)?, fields.at(field), 1)
     }
 
-    fn guard(&self, value: Value, pointer: String, depth: usize) -> Result<Guard, DecodeError> {
+    fn guard(&self, value: Json<'_>, pointer: String, depth: usize) -> Result<Guard, DecodeError> {
         if depth > MAX_GUARD_DEPTH {
             return Err(invalid(pointer, "profondeur de garde excessive"));
         }
@@ -393,19 +411,23 @@ enum InputSource {
     Path,
 }
 
-fn decode_task(fields: &mut Fields) -> Result<TaskNode, DecodeError> {
+fn decode_task(fields: &mut Fields<'_>, source: &[u8]) -> Result<TaskNode, DecodeError> {
     let (inputs, _) = fields.object("inputs")?.bounded_entries(0, 128)?;
+    let inputs = inputs
+        .into_iter()
+        .map(|(key, value)| value.literal(source).map(|value| (key, value)))
+        .collect::<Result<_, _>>()?;
     Ok(TaskNode {
         binding: fields.field("binding")?,
         task_type: fields.tag("task_type")?,
         scope_key: fields.field("scope_key")?,
-        inputs: inputs.into_iter().collect(),
+        inputs,
         timeout_seconds: fields.field("timeout_seconds")?,
         max_attempts: fields.field("max_attempts")?,
     })
 }
 
-fn decode_fail(fields: &mut Fields) -> Result<FailNode, DecodeError> {
+fn decode_fail(fields: &mut Fields<'_>) -> Result<FailNode, DecodeError> {
     let code: String = fields.field("code")?;
     let mut bytes = code.bytes();
     if !(2..=96).contains(&code.len())
@@ -420,7 +442,7 @@ fn decode_fail(fields: &mut Fields) -> Result<FailNode, DecodeError> {
     })
 }
 
-fn guard_values(fields: &mut Fields) -> Result<Vec<Scalar>, DecodeError> {
+fn guard_values(fields: &mut Fields<'_>) -> Result<Vec<Scalar>, DecodeError> {
     let values: Vec<Scalar> = fields.array("values", 1, MAX_GUARD_TERMS)?;
     if let Some(first) = values.first()
         && values
@@ -432,15 +454,15 @@ fn guard_values(fields: &mut Fields) -> Result<Vec<Scalar>, DecodeError> {
     Ok(values)
 }
 
-struct Fields {
-    entries: Map<String, Value>,
+struct Fields<'a> {
+    entries: Entries<'a>,
     pointer: String,
 }
 
-impl Fields {
-    fn new(value: Value, pointer: String) -> Result<Self, DecodeError> {
+impl<'a> Fields<'a> {
+    fn new(value: Json<'a>, pointer: String) -> Result<Self, DecodeError> {
         match value {
-            Value::Object(entries) => Ok(Self { entries, pointer }),
+            Json::Object(entries) => Ok(Self { entries, pointer }),
             _ => Err(invalid(pointer, "objet requis")),
         }
     }
@@ -453,27 +475,27 @@ impl Fields {
         invalid(self.at(field), reason)
     }
 
-    fn take(&mut self, name: &str) -> Result<Value, DecodeError> {
+    fn take(&mut self, name: &str) -> Result<Json<'a>, DecodeError> {
         self.entries
             .remove(name)
             .ok_or_else(|| self.error_at(name, "champ requis absent"))
     }
 
     fn field<T: DeserializeOwned>(&mut self, name: &str) -> Result<T, DecodeError> {
-        serde_json::from_value(self.take(name)?)
-            .map_err(|_| self.error_at(name, "type ou valeur hors profil"))
+        decode_scalar(self.take(name)?)
+            .ok_or_else(|| self.error_at(name, "type ou valeur hors profil"))
     }
 
     fn tag<T: DeserializeOwned>(&mut self, name: &str) -> Result<T, DecodeError> {
-        let value = self.take(name)?;
-        if !value.is_string() {
+        let Json::String(value) = self.take(name)? else {
             return Err(self.error_at(name, "type ou valeur hors profil"));
-        }
-        serde_json::from_value(value).map_err(|_| self.error_at(name, "type ou valeur hors profil"))
+        };
+        serde_json::from_value(Value::String(value))
+            .map_err(|_| self.error_at(name, "type ou valeur hors profil"))
     }
 
     fn reference(&mut self, name: &str) -> Result<VersionRef, DecodeError> {
-        let Value::Object(entries) = self.take(name)? else {
+        let Json::Object(entries) = self.take(name)? else {
             return Err(self.error_at(name, "type ou valeur hors profil"));
         };
         let mut reference = Self {
@@ -490,10 +512,10 @@ impl Fields {
         Self::new(self.take(name)?, self.at(name))
     }
 
-    fn list(&mut self, name: &str, min: usize, max: usize) -> Result<Vec<Value>, DecodeError> {
+    fn list(&mut self, name: &str, min: usize, max: usize) -> Result<Vec<Json<'a>>, DecodeError> {
         match self.take(name)? {
-            Value::Array(elements) if (min..=max).contains(&elements.len()) => Ok(elements),
-            Value::Array(_) => Err(self.error_at(name, "nombre d'éléments hors plage")),
+            Json::Array(elements) if (min..=max).contains(&elements.len()) => Ok(elements),
+            Json::Array(_) => Err(self.error_at(name, "nombre d'éléments hors plage")),
             _ => Err(self.error_at(name, "tableau requis")),
         }
     }
@@ -509,7 +531,7 @@ impl Fields {
             .into_iter()
             .enumerate()
             .map(|(index, value)| {
-                serde_json::from_value(value).map_err(|_| {
+                decode_scalar(value).ok_or_else(|| {
                     invalid(index_pointer(&pointer, index), "type ou valeur hors profil")
                 })
             })
@@ -520,7 +542,7 @@ impl Fields {
         self,
         min: usize,
         max: usize,
-    ) -> Result<(Map<String, Value>, String), DecodeError> {
+    ) -> Result<(Entries<'a>, String), DecodeError> {
         if !(min..=max).contains(&self.entries.len()) {
             return Err(invalid(self.pointer, "nombre de propriétés hors plage"));
         }
@@ -533,6 +555,10 @@ impl Fields {
         }
         Ok(())
     }
+}
+
+fn decode_scalar<T: DeserializeOwned>(value: Json<'_>) -> Option<T> {
+    serde_json::from_value(value.scalar()?).ok()
 }
 
 fn property_pointer(parent: &str, field: &str) -> String {
