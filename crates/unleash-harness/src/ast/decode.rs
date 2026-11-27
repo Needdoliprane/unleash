@@ -469,8 +469,7 @@ impl Fields {
         if !value.is_string() {
             return Err(self.error_at(name, "type ou valeur hors profil"));
         }
-        serde_json::from_value(value)
-            .map_err(|_| self.error_at(name, "type ou valeur hors profil"))
+        serde_json::from_value(value).map_err(|_| self.error_at(name, "type ou valeur hors profil"))
     }
 
     fn reference(&mut self, name: &str) -> Result<VersionRef, DecodeError> {
