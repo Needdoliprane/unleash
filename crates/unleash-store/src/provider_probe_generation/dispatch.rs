@@ -16,10 +16,12 @@ use unleash_protocol::provider_probe::{
 
 use super::{placement::admitted_chat_inputs_at_state, unavailable};
 use crate::{
-    AdmissionCommit, AttestedProviderServiceLaunch, BrokerObservationCause, BrokerPhase,
-    BrokerPhaseCommit, BrokerPhaseRequest, ConfiguredProviderProfile, PreparedProviderProbe,
-    ProviderServiceBackend, StoreCutpoint, StoreError, UnleashStore, WriteCriticality,
-    broker_writer::ManagedGenerationObservationAccess,
+    AdmissionCommit, AdmissionUnit, AttestedProviderServiceLaunch, BrokerObservationCause,
+    BrokerPhase, BrokerPhaseCommit, BrokerPhaseRequest, ConfiguredProviderProfile,
+    ExecutionContinuation, PreparedProviderProbe, ProviderServiceBackend, StoreCutpoint, StoreError,
+    UnleashStore, WriteCriticality, broker_writer::ManagedGenerationObservationAccess,
+    commands::read_daemon_state_conn,
+    provider_probe_connect_observation::{finish_probe_execution, validate_probe_continuation},
 };
 
 pub(crate) const MANAGED_GENERATION_ADAPTER: &str = "unleash-ollama-chat";
@@ -138,6 +140,7 @@ pub struct ManagedGenerationDispatchPermit {
     dispatch_id: DispatchId,
     transport_digest: Sha256Digest,
     expires_at: TimestampMs,
+    admission: Box<AdmissionCommit>,
 }
 
 impl std::fmt::Debug for ManagedGenerationDispatchPermit {
@@ -187,7 +190,7 @@ impl UnleashStore {
         request: BrokerPhaseRequest,
         transport_digest: Sha256Digest,
     ) -> Result<ManagedGenerationDispatchPermit, StoreError> {
-        let admission = admission.clone();
+        let admission = Box::new(admission.clone());
         let config = self.config().clone();
         let permit = self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
             let BrokerPhase::Dispatch {
@@ -246,6 +249,7 @@ impl UnleashStore {
                 dispatch_id: *dispatch_id,
                 transport_digest,
                 expires_at,
+                admission,
             })
         })?;
         self.config()
@@ -257,13 +261,14 @@ impl UnleashStore {
     /// Commit the observation of a managed generation through its dedicated port.
     ///
     /// The permit is the one of the executed transport. An observed success requires the exact
-    /// native fact of that dispatch, bound to its durable marker; an unknown outcome never
-    /// carries one. An exact replay returns the original cursor. This observation alone releases
-    /// no reservation.
+    /// native fact of that dispatch, bound to its durable marker. The first success closes the
+    /// probe and releases its lease and reservation in the same transaction. An unknown outcome
+    /// retains the resources. An exact replay returns the original cursor.
     ///
     /// # Errors
     /// Refuses a permit, receipt or native fact that differs from the durable dispatch, and any
-    /// issue other than an observed success or an unknown outcome.
+    /// issue other than an observed success or an unknown outcome. A first success also requires
+    /// its original probe and resources to match the admitted execution.
     pub fn commit_managed_generation_observation(
         &self,
         permit: &ManagedGenerationDispatchPermit,
@@ -274,6 +279,7 @@ impl UnleashStore {
         // Seules les valeurs copiées du permis entrent dans la transaction du writer.
         let dispatch = permit.dispatch_id();
         let permit_transport_digest = permit.transport_digest();
+        let admission = permit.admission.clone();
         self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
             let BrokerPhase::Observation {
                 receipt,
@@ -287,25 +293,7 @@ impl UnleashStore {
                 ));
             };
             let action = request.phase.action_id();
-            let (adapter, stored, started_at): (String, String, i64) = tx
-                .query_row(
-                    "SELECT d.adapter_id, e.payload_json, d.started_at_ms
-                     FROM broker_dispatches b
-                     JOIN action_dispatches d ON d.dispatch_id=b.dispatch_id AND d.action_id=b.action_id
-                     JOIN broker_phase_records r ON r.action_id=b.action_id
-                      AND r.evaluation_id=b.evaluation_id AND r.phase_key='dispatch'
-                     JOIN events e ON e.event_id=r.event_id AND e.payload_state='full'
-                     WHERE b.dispatch_id=?1 AND b.action_id=?2 AND b.evaluation_id=?3",
-                    params![
-                        dispatch.to_string(),
-                        action.to_string(),
-                        request.evaluation.evaluation_id.to_string(),
-                    ],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                )
-                .optional()
-                .map_err(StoreError::from_rusqlite)?
-                .ok_or_else(|| unavailable("marqueur de génération managée indisponible"))?;
+            let (adapter, stored, started_at) = read_dispatch_marker(tx, &request, dispatch)?;
             if adapter != MANAGED_GENERATION_ADAPTER
                 || receipt.dispatch_id != dispatch
                 || *cause != BrokerObservationCause::Execution
@@ -352,7 +340,7 @@ impl UnleashStore {
                     ));
                 }
             }
-            crate::broker_writer::commit_managed_generation_observation_tx(
+            let commit = crate::broker_writer::commit_managed_generation_observation_tx(
                 tx,
                 &config,
                 now,
@@ -361,9 +349,96 @@ impl UnleashStore {
                     dispatch_id: dispatch,
                     native: observation.as_ref(),
                 },
-            )
+            )?;
+            if !commit.replayed && receipt.state == ActionState::ObservedSuccess {
+                finish_generation_success(tx, now, &binding, &admission)?;
+            }
+            Ok(commit)
         })
     }
+}
+
+fn read_dispatch_marker(
+    tx: &Transaction<'_>,
+    request: &BrokerPhaseRequest,
+    dispatch: DispatchId,
+) -> Result<(String, String, i64), StoreError> {
+    tx.query_row(
+        "SELECT d.adapter_id, e.payload_json, d.started_at_ms
+         FROM broker_dispatches b
+         JOIN action_dispatches d ON d.dispatch_id=b.dispatch_id AND d.action_id=b.action_id
+         JOIN broker_phase_records r ON r.action_id=b.action_id
+          AND r.evaluation_id=b.evaluation_id AND r.phase_key='dispatch'
+         JOIN events e ON e.event_id=r.event_id AND e.payload_state='full'
+         WHERE b.dispatch_id=?1 AND b.action_id=?2 AND b.evaluation_id=?3",
+        params![
+            dispatch.to_string(),
+            request.phase.action_id().to_string(),
+            request.evaluation.evaluation_id.to_string(),
+        ],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )
+    .optional()
+    .map_err(StoreError::from_rusqlite)?
+    .ok_or_else(|| unavailable("marqueur de génération managée indisponible"))
+}
+
+fn finish_generation_success(
+    tx: &Transaction<'_>,
+    now: TimestampMs,
+    binding: &ManagedGenerationDispatchBinding,
+    admission: &AdmissionCommit,
+) -> Result<(), StoreError> {
+    let unavailable = || unavailable("admission d'origine de la génération indisponible");
+    let AdmissionUnit::Probe(probe) = admission.unit else {
+        return Err(unavailable());
+    };
+    let daemon = read_daemon_state_conn(tx)?;
+    if admission.event_cursor.stream_id != daemon.stream_id {
+        return Err(unavailable());
+    }
+    let integer = |value| i64::try_from(value).map_err(|_| unavailable());
+    let linked: bool = tx.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM events e JOIN provider_probe_contexts c ON c.probe_id=e.aggregate_id
+            WHERE e.stream_id=?1 AND e.sequence=?2 AND e.aggregate_id=?3 AND e.aggregate_revision=?4
+              AND e.aggregate_type='provider_probe' AND e.event_type='ProviderProbeAdmitted'
+              AND e.actor_id='system:scheduler' AND e.payload_hash=?5 AND c.action_id=?6
+         )",
+        params![
+            daemon.stream_id.to_string(),
+            integer(admission.event_cursor.sequence.as_u64())?,
+            probe.to_string(),
+            integer(admission.revision.as_u64())?,
+            binding.admission_digest.to_string(),
+            binding.action_id.to_string(),
+        ],
+        |row| row.get(0),
+    )?;
+    if !linked {
+        return Err(unavailable());
+    }
+    let lease = &admission.lease;
+    let continuation = ExecutionContinuation {
+        reservation_id: admission.reservation_id,
+        unit: admission.unit,
+        unit_revision: admission.revision,
+        lease_id: lease.lease_id,
+        authority_generation: lease.authority_generation,
+        daemon_epoch: lease.daemon_epoch,
+        fence: lease.fence,
+        boot_identity: lease.boot_identity.clone(),
+    };
+    // This is disposition of an observed exchange. The TTL applied before transport.
+    validate_probe_continuation(tx, &daemon, now, probe, &continuation, false)?;
+    finish_probe_execution(
+        tx,
+        now,
+        probe,
+        continuation.authority_generation,
+        continuation.daemon_epoch,
+        &continuation,
+    )
 }
 
 /// Admit an `Observation` phase only through the port dedicated to a managed generation.
