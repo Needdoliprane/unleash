@@ -28,8 +28,12 @@ const PROFILE_ID: Uuid = Uuid::from_u128(0xf012_0519);
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
-#[tokio::test]
-async fn t_f012_015_admitted_generation_authorizes_the_original_sqlite_evaluation() -> TestResult {
+#[test]
+fn t_f012_015_admitted_generation_authorizes_the_original_sqlite_evaluation() -> TestResult {
+    // The writer's synchronous calls, including Drop, must run outside Tokio.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
     let directory = local_test_dir("f012-generation-decision")?;
     let mut config = StoreConfig::new(directory.path());
     config.clock = Arc::new(ManualClock::new(10_000));
@@ -38,7 +42,7 @@ async fn t_f012_015_admitted_generation_authorizes_the_original_sqlite_evaluatio
         actor_id: ActorId::new("user:generation-decision-fixture")?,
         role: CallerRole::HumanOperator,
     };
-    configure_profile(&store, &caller).await?;
+    configure_profile(&runtime, &store, &caller)?;
     let command = prepare_generation(&store, &caller)?;
     let listener = recorded_service(&store, &caller)?;
     let evidence = store.stage_managed_provider_generation_placement(&command, &caller, listener)?;
@@ -57,7 +61,7 @@ async fn t_f012_015_admitted_generation_authorizes_the_original_sqlite_evaluatio
     assert_eq!(before.state, ActionState::Authorizing);
     assert!(before.dispatch_id.is_none());
 
-    authorize_admitted_generation(Arc::clone(&store), &admission).await?;
+    runtime.block_on(authorize_admitted_generation(Arc::clone(&store), &admission))?;
 
     let after = store
         .inspect_broker_action(action)?
@@ -93,7 +97,11 @@ async fn t_f012_015_admitted_generation_authorizes_the_original_sqlite_evaluatio
     Ok(())
 }
 
-async fn configure_profile(store: &Arc<UnleashStore>, caller: &CallerAuthority) -> TestResult {
+fn configure_profile(
+    runtime: &tokio::runtime::Runtime,
+    store: &Arc<UnleashStore>,
+    caller: &CallerAuthority,
+) -> TestResult {
     let session = AuthenticatedSession {
         peer_creds: unleash_platform::PeerCredentials {
             uid: store.config().owner_uid,
@@ -122,8 +130,12 @@ async fn configure_profile(store: &Arc<UnleashStore>, caller: &CallerAuthority) 
             "pricing":{"kind":"none_local"},
         }),
     )?;
-    crate::provider_profile_service::commit(Arc::clone(store), session, command)
-        .await
+    runtime
+        .block_on(crate::provider_profile_service::commit(
+            Arc::clone(store),
+            session,
+            command,
+        ))
         .map_err(|error| {
             format!(
                 "fixture profile refused: {:?}/{:?} {}",
