@@ -9,7 +9,7 @@ use crate::config::{CutpointObserver, StoreCutpoint};
 use crate::error::StoreError;
 
 /// Version courante maximale du schéma gérée par cette version de `unleash-store`.
-pub const CURRENT_SCHEMA_VERSION: i64 = 22;
+pub const CURRENT_SCHEMA_VERSION: i64 = 23;
 
 /// État persisté d'une migration dans `schema_migrations`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -178,6 +178,11 @@ const MIGRATIONS: &[MigrationDef] = &[
         version: 22,
         name: "v022_backup_block_reasons",
         sql: include_str!("migrations/v022_backup_block_reasons.sql"),
+    },
+    MigrationDef {
+        version: 23,
+        name: "v023_workflow_drafts",
+        sql: include_str!("migrations/v023_workflow_drafts.sql"),
     },
 ];
 
