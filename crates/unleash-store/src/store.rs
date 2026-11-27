@@ -812,7 +812,7 @@ impl UnleashStore {
         Ok(validated)
     }
 
-    // Replays of published-object commands read the authoritative receipt.
+    // Replays read the authoritative receipt before verifying prepared content.
     // The writer repeats this classifier before applying a fresh mutation.
     fn preflight_published_command(
         &self,
@@ -824,7 +824,8 @@ impl UnleashStore {
         let connect = crate::provider_probe_connect::validate_identity(request)?;
         let activation = crate::workflow_activation::validate_identity(request)?;
         let assignment = crate::task_assignment::validate_identity(request)?;
-        if !configuration && !validation && !connect && !activation && !assignment {
+        let workflow = crate::workflow_validation::validate_identity(request)?;
+        if !configuration && !validation && !connect && !activation && !assignment && !workflow {
             return Ok(None);
         }
         let lookup = || {
@@ -842,7 +843,9 @@ impl UnleashStore {
         if let Some(receipt) = lookup()? {
             return Ok(Some(CommitOutcome::IdempotentReplay(receipt)));
         }
-        let verified = if assignment {
+        let verified = if workflow {
+            crate::workflow_validation::verify_prepared(request)
+        } else if assignment {
             crate::task_assignment::verify_published(self, request)
         } else if activation {
             crate::workflow_activation::verify_definition(self, request)
