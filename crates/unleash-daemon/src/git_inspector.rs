@@ -1147,7 +1147,7 @@ mod tests {
     #[test]
     fn gitlink_scan_follows_record_boundaries_across_chunks() {
         let mut scan = GitlinkScan::default();
-        scan.push(b"100644 49412001df8ca2164f25d9d3d2ac39a061cc024f 0\ta.txt\0160")
+        scan.push(b"100644 49412001df8ca2164f25d9d3d2ac39a061cc024f 0\ta.txt\x00160")
             .unwrap();
         assert!(!scan.found());
         scan.push(b"0000 49412001df8ca2164f25d9d3d2ac39a061cc024f 1\tvendor/lib\0")
@@ -1159,7 +1159,7 @@ mod tests {
         assert!(!scan.found());
         scan.push(b"100755 49412001df8ca2164f25d9d3d2ac39a061cc024f 0\ta b/c/d")
             .unwrap();
-        scan.push(b"\0160000").unwrap();
+        scan.push(b"\x00160000").unwrap();
         assert!(!scan.found());
         scan.push(b" 49412001df8ca2164f25d9d3d2ac39a061cc024f 0\tsub\0")
             .unwrap();
