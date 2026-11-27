@@ -1959,6 +1959,117 @@ async fn queues_the_first_task_from_start_run_and_recovers_its_receipt() {
         .unwrap();
 }
 
+// T-F003-005 — Tour nominal avec une observation d'éligibilité synthétique.
+#[tokio::test]
+async fn t_f003_005_daemon_turn_admits_the_queued_assignment() {
+    use crate::execution_scheduler::ExecutionSchedulingInputs;
+    use unleash_store::{AdmissionOutcome, AdmissionUnit};
+
+    let mut route = route().await;
+    publish(&route, true).await.unwrap();
+    configure_profile(&mut route.client, &route.assign, PROFILE, 1).await;
+    let (invocation, queued) = assigned_invocation(&mut route, 0x5f03_0005).await;
+    assert_eq!(queued["state"], "queued");
+    let id: InvocationId = invocation.parse().unwrap();
+    let unit = AdmissionUnit::Invocation(id);
+    let store = Arc::clone(&route.daemon.test_runtime_state().store);
+    let setup_store = Arc::clone(&store);
+    let (pool, token) = tokio::task::spawn_blocking(move || {
+        let pool = setup_store.global_execution_pool_id().unwrap();
+        record_test_admission_eligibility(&setup_store, pool, id);
+        let snapshot = setup_store.execution_admission_snapshot(pool).unwrap();
+        assert!(!snapshot.pool.admissions_frozen);
+        assert!(snapshot.pool.current_occupation < snapshot.pool.effective_limit);
+        assert!(snapshot.queued.iter().any(|candidate| {
+            candidate.unit == unit
+                && candidate.queued_at.is_some()
+                && candidate.eligibility_evidence.is_some()
+        }));
+        assert_eq!(
+            setup_store
+                .read_snapshot(|db, _| Ok(invocation_admission_counts(db, id, pool)?))
+                .unwrap(),
+            ("queued".to_owned(), 0, 0, 0)
+        );
+        (pool, snapshot.token)
+    })
+    .await
+    .unwrap();
+
+    let mut inputs = ExecutionSchedulingInputs::default();
+    inputs.budgets.insert(unit, Vec::new());
+    let outcome: AdmissionOutcome = route
+        .daemon
+        .run_invocation_admission_turn(pool, token, inputs)
+        .await
+        .unwrap();
+    let AdmissionOutcome::Admitted(commit) = outcome else {
+        panic!("the ready invocation should be admitted in the available slot");
+    };
+    assert_eq!(commit.unit, unit);
+    let attempt_id = commit.attempt_id.unwrap();
+    tokio::task::spawn_blocking(move || {
+        store
+            .read_snapshot(|db, _| {
+                assert_eq!(
+                    invocation_admission_counts(db, id, pool)?,
+                    ("admitted".to_owned(), 1, 1, 1)
+                );
+                let (stream, sequence, payload): (String, i64, String) = db.query_row(
+                    "SELECT e.stream_id, e.sequence, e.payload_json
+                     FROM invocation_attempts a
+                     JOIN execution_reservation_owners o
+                         ON o.invocation_id = a.invocation_id AND o.attempt_id = a.attempt_id
+                     JOIN capacity_reservations r ON r.reservation_id = o.reservation_id
+                     JOIN events e ON e.aggregate_id = a.invocation_id
+                     WHERE a.invocation_id = ?1 AND a.attempt_id = ?2
+                       AND a.ordinal = 1 AND a.state = 'admitted' AND a.process_id IS NULL
+                       AND r.pool_id = ?3 AND r.reservation_id = ?4 AND r.state = 'held'
+                       AND e.aggregate_type = 'invocation' AND e.event_type = 'InvocationAdmitted'",
+                    rusqlite::params![
+                        id.to_string(),
+                        attempt_id.to_string(),
+                        pool.to_string(),
+                        commit.reservation_id.to_string(),
+                    ],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )?;
+                assert_eq!(stream, commit.event_cursor.stream_id.to_string());
+                assert_eq!(
+                    u64::try_from(sequence).unwrap(),
+                    commit.event_cursor.sequence.as_u64()
+                );
+                let payload: Value = serde_json::from_str(&payload).unwrap();
+                assert_eq!(payload["attempt_id"], json!(attempt_id));
+                assert_eq!(payload["reservation_id"], json!(commit.reservation_id));
+                Ok(())
+            })
+            .unwrap();
+    })
+    .await
+    .unwrap();
+    finish(route).await;
+}
+
+/// État de l'invocation, nombre de tentatives, occupation du pool et événements d'admission.
+fn invocation_admission_counts(
+    db: &rusqlite::Connection,
+    id: InvocationId,
+    pool: unleash_domain::PoolId,
+) -> rusqlite::Result<(String, i64, i64, i64)> {
+    db.query_row(
+        "SELECT i.state,
+                (SELECT COUNT(*) FROM invocation_attempts WHERE invocation_id = i.invocation_id),
+                (SELECT COALESCE(SUM(amount), 0) FROM capacity_reservations
+                 WHERE pool_id = ?2 AND state IN ('held', 'reconciling')),
+                (SELECT COUNT(*) FROM events WHERE aggregate_type = 'invocation'
+                 AND aggregate_id = i.invocation_id AND event_type = 'InvocationAdmitted')
+         FROM invocations i WHERE i.invocation_id = ?1",
+        rusqlite::params![id.to_string(), pool.to_string()],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    )
+}
+
 fn assert_queue_and_profile(store: &UnleashStore, command: &CommandEnvelope, invocation: &str) {
     use unleash_store::{AdmissionOutcome, AdmissionUnit};
 
@@ -2012,17 +2123,13 @@ fn assert_queue_and_profile(store: &UnleashStore, command: &CommandEnvelope, inv
     admit_with_test_observation(store, pool, id);
 }
 
-// The fixture supplies eligibility on the real queued invocation. The
-// scheduler and reservation below are the product's normal writer path.
-fn admit_with_test_observation(
+// The fixture supplies eligibility on the real queued invocation.
+fn record_test_admission_eligibility(
     store: &UnleashStore,
     pool: unleash_domain::PoolId,
     id: InvocationId,
 ) {
-    use unleash_store::{
-        AdmissionEligibilityObservation, AdmissionOutcome, AdmissionUnit, AdmissionUrgency,
-        PrepareObjectRequest, PublishObjectReferenceRequest, WriteCriticality,
-    };
+    use unleash_store::{AdmissionEligibilityObservation, AdmissionUnit, AdmissionUrgency};
     const OBSERVER: &str = "start-assignment-fixture-observer";
     let unit = AdmissionUnit::Invocation(id);
     let evidence_id = Uuid::from_u128(0x5996);
@@ -2081,6 +2188,17 @@ fn admit_with_test_observation(
             urgency: AdmissionUrgency::Ordinary,
         })
         .unwrap();
+}
+
+fn admit_with_test_observation(
+    store: &UnleashStore,
+    pool: unleash_domain::PoolId,
+    id: InvocationId,
+) {
+    use unleash_store::{AdmissionOutcome, AdmissionUnit};
+
+    record_test_admission_eligibility(store, pool, id);
+    let unit = AdmissionUnit::Invocation(id);
     let observed = store.execution_admission_snapshot(pool).unwrap();
     let mut inputs = crate::execution_scheduler::ExecutionSchedulingInputs::default();
     inputs.budgets.insert(unit, Vec::new());
