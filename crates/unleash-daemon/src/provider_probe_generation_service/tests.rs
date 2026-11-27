@@ -3,7 +3,15 @@
 use super::{authorizing, decision::authorize_admitted_generation};
 use crate::auth::{AuthenticatedSession, Capability};
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
+use unleash_action_broker::{
+    ActionExecutionFailure, ActionExecutionResult, ActionExecutorPort, ActionIntent,
+    AuthorizationDecision, AuthorizationOutcome, BoxFuture, PlatformKeyringSecretStore,
+    ResolvedSecret,
+};
 use unleash_domain::{
     ActionState, ActorId, CommandId, DataLocality, DispatchId, MicrosAmount, ProviderProbeId,
     ReceiptId, RequestId, Revision, Sha256Digest, TimestampMs,
@@ -13,13 +21,14 @@ use unleash_protocol::{
     ReceiptState, canonical_sha256,
 };
 use unleash_store::{
-    AdmissionUnit, AggregateKind, BrokerAuthorizationCause, BrokerAuthorizationDecision,
-    BrokerAuthorizationOutcome, BrokerEvaluation, BrokerExecutor, BrokerPhase, BrokerPhaseRequest,
-    CallerAuthority, CallerRole, CommandMutation, CommitCommandRequest, ExecutionPoolSettings,
-    ManagedProviderListener, PLACEMENT_OBSERVER_PRINCIPAL, PolicyIsolationMode, PolicyScopeKind,
-    ProviderProbeMandateChange, ProviderProbeMandateIssue, ProviderServiceLaunchAttestation,
-    ProviderServiceLaunchFingerprint, ProviderServiceLaunchOutcome, ProviderServiceProcessIdentity,
-    ReadEventsOutcome, SettingsPatch, SettingsScopeKind, StoreConfig, StoreError, UnleashStore,
+    AdmissionUnit, AggregateKind, BrokerActionSnapshot, BrokerAuthorizationCause,
+    BrokerAuthorizationDecision, BrokerAuthorizationOutcome, BrokerEvaluation, BrokerExecutor,
+    BrokerPhase, BrokerPhaseRequest, CallerAuthority, CallerRole, CommandMutation,
+    CommitCommandRequest, ExecutionPoolSettings, ManagedGenerationAdmission, ManagedProviderListener,
+    PLACEMENT_OBSERVER_PRINCIPAL, PolicyIsolationMode, PolicyScopeKind, ProviderProbeMandateChange,
+    ProviderProbeMandateIssue, ProviderServiceLaunchAttestation, ProviderServiceLaunchFingerprint,
+    ProviderServiceLaunchOutcome, ProviderServiceProcessIdentity, ReadEventsOutcome, SettingsPatch,
+    SettingsScopeKind, StoreConfig, StoreError, UnleashStore,
 };
 use unleash_testkit::{ManualClock, local_test_dir};
 use uuid::Uuid;
@@ -30,38 +39,18 @@ type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 #[test]
 fn t_f012_015_admitted_generation_authorizes_the_original_sqlite_evaluation() -> TestResult {
-    // The writer's synchronous calls, including Drop, must run outside Tokio.
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    let directory = local_test_dir("f012-generation-decision")?;
-    let mut config = StoreConfig::new(directory.path());
-    config.clock = Arc::new(ManualClock::new(10_000));
-    let store = Arc::new(UnleashStore::open(config)?);
-    let caller = CallerAuthority {
-        actor_id: ActorId::new("user:generation-decision-fixture")?,
-        role: CallerRole::HumanOperator,
-    };
-    configure_profile(&runtime, &store, &caller)?;
-    let command = prepare_generation(&store, &caller)?;
-    let listener = recorded_service(&store, &caller)?;
-    let evidence = store.stage_managed_provider_generation_placement(&command, &caller, listener)?;
-    let (admission, decision) =
-        crate::execution_scheduler::schedule_managed_generation(&store, &command, &caller, evidence)?;
-    assert!(matches!(decision, unleash_scheduler::Decision::Admit(_)));
-    let admission = admission.ok_or("managed generation admission missing")?;
-    assert_eq!(
-        admission.commit.unit,
-        AdmissionUnit::Probe(ProviderProbeId::from_uuid(command.aggregate_id))
-    );
-    let action = admission.inputs.probe.context.action_id;
+    let fixture = GenerationFixture::admitted()?;
+    let store = &fixture.store;
+    let action = fixture.admission.inputs.probe.context.action_id;
     let before = store
         .inspect_broker_action(action)?
         .ok_or("durable generation intention missing")?;
     assert_eq!(before.state, ActionState::Authorizing);
     assert!(before.dispatch_id.is_none());
 
-    runtime.block_on(authorize_admitted_generation(&store, &Arc::new(admission)))?;
+    fixture
+        .runtime
+        .block_on(authorize_admitted_generation(store, &fixture.admission))?;
 
     let after = store
         .inspect_broker_action(action)?
@@ -95,6 +84,196 @@ fn t_f012_015_admitted_generation_authorizes_the_original_sqlite_evaluation() ->
     assert_eq!(event.stream_id, after.last_event_cursor.stream_id);
     assert_eq!(event.sequence, after.last_event_cursor.sequence);
     Ok(())
+}
+
+#[test]
+fn t_f012_015_authorized_generation_commits_a_single_dispatch_before_executor() -> TestResult {
+    let fixture = GenerationFixture::admitted()?;
+    let store = &fixture.store;
+    let action = fixture.admission.inputs.probe.context.action_id;
+    let (broker, authority, outcome) = fixture
+        .runtime
+        .block_on(authorize_admitted_generation(store, &fixture.admission))?;
+    let AuthorizationOutcome::Authorized(decision) = outcome else {
+        return Err("fixture generation should be authorized".into());
+    };
+    let authorized = store
+        .inspect_broker_action(action)?
+        .ok_or("durable generation decision missing")?;
+    assert_eq!(authorized.state, ActionState::Authorized);
+    assert!(authorized.dispatch_id.is_none());
+    let fence = authorized.fence;
+    let transport = fixture
+        .admission
+        .inputs
+        .managed_transport
+        .ok_or("fixture managed transport binding missing")?;
+    let executor = GenerationDispatchExecutor {
+        store: Arc::clone(store),
+        authorized,
+        expected_transport_digest: transport.request_digest,
+        calls: AtomicUsize::new(0),
+        checked: tokio::sync::Notify::new(),
+    };
+    let secrets = PlatformKeyringSecretStore::new(Arc::new(
+        unleash_platform::UnavailableOsKeyring::new("generation fixture carries no secrets"),
+    ));
+    let execution = fixture.runtime.block_on(async {
+        tokio::select! {
+            outcome = broker.execute_authorized(
+                action, &decision.decision_ref, fence, &authority, &executor, &secrets,
+            ) => Some(outcome),
+            () = executor.checked.notified() => None,
+        }
+    });
+    assert_eq!(
+        executor.calls.load(Ordering::SeqCst),
+        1,
+        "the authorized generation should reach the executor once, execution returned {execution:?}",
+    );
+    assert!(
+        execution.is_none(),
+        "the executor should be suspended at the verified dispatch marker"
+    );
+    Ok(())
+}
+
+struct GenerationDispatchExecutor {
+    store: Arc<UnleashStore>,
+    authorized: BrokerActionSnapshot,
+    expected_transport_digest: Sha256Digest,
+    calls: AtomicUsize,
+    checked: tokio::sync::Notify,
+}
+
+impl ActionExecutorPort for GenerationDispatchExecutor {
+    fn execute_action<'a>(
+        &'a self,
+        dispatch_id: DispatchId,
+        intent: &'a ActionIntent,
+        decision: &'a AuthorizationDecision,
+        resolved_secrets: &'a [ResolvedSecret],
+    ) -> BoxFuture<'a, Result<ActionExecutionResult, ActionExecutionFailure>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            assert_eq!(intent.action_id, self.authorized.action_id);
+            assert_eq!(decision.evaluation_id, self.authorized.evaluation_id);
+            assert!(resolved_secrets.is_empty());
+            let store = Arc::clone(&self.store);
+            let before = self.authorized.clone();
+            let digest = self.expected_transport_digest;
+            let checked = tokio::task::spawn_blocking(move || {
+                assert_dispatch_marker(&store, &before, dispatch_id, digest)
+            })
+            .await;
+            assert!(
+                matches!(checked, Ok(Ok(()))),
+                "the executor must see its durable dispatch marker: {checked:?}"
+            );
+            self.checked.notify_one();
+            // End the test at executor entry, before any execution result can be observed.
+            std::future::pending().await
+        })
+    }
+}
+
+fn assert_dispatch_marker(
+    store: &UnleashStore,
+    before: &BrokerActionSnapshot,
+    dispatch_id: DispatchId,
+    transport_digest: Sha256Digest,
+) -> Result<(), StoreError> {
+    let missing =
+        || StoreError::EvidenceUnavailable("managed dispatch fixture marker missing".into());
+    let action = before.action_id;
+    let after = store.inspect_broker_action(action)?.ok_or_else(missing)?;
+    assert_eq!(after.state, ActionState::Dispatching);
+    assert_eq!(after.dispatch_id, Some(dispatch_id));
+    assert_eq!(after.evaluation_id, before.evaluation_id);
+    assert_eq!(after.intent_digest, before.intent_digest);
+    assert_eq!(after.revision, before.revision.next());
+    let (markers, marker_id): (i64, Option<String>) = store.read_snapshot(|conn, _| {
+        Ok(conn.query_row(
+            "SELECT count(*), min(dispatch_id) FROM action_dispatches WHERE action_id=?1",
+            [action.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?)
+    })?;
+    assert_eq!(markers, 1);
+    assert_eq!(marker_id, Some(dispatch_id.to_string()));
+
+    let start = before.last_event_cursor;
+    let ReadEventsOutcome::Events { events, .. } =
+        store.read_events(start.stream_id, start.sequence, 64, None)?
+    else {
+        return Err(missing());
+    };
+    let mut action_events = events
+        .iter()
+        .filter(|event| event.aggregate_id == action.as_uuid());
+    let event = action_events.next().ok_or_else(missing)?;
+    assert!(action_events.next().is_none());
+    assert_eq!(event.event_type, "ActionDispatchCommitted");
+    assert_eq!(event.payload.get("dispatch_id"), Some(&json!(dispatch_id)));
+    let managed_binding = event
+        .payload
+        .get("managed_generation")
+        .and_then(Value::as_object)
+        .ok_or_else(missing)?;
+    assert_eq!(
+        managed_binding.get("transport_digest"),
+        Some(&json!(transport_digest))
+    );
+    assert_eq!(event.stream_id, after.last_event_cursor.stream_id);
+    assert_eq!(event.sequence, after.last_event_cursor.sequence);
+    Ok(())
+}
+
+struct GenerationFixture {
+    runtime: tokio::runtime::Runtime,
+    store: Arc<UnleashStore>,
+    admission: Arc<ManagedGenerationAdmission>,
+    _directory: tempfile::TempDir,
+}
+
+impl GenerationFixture {
+    fn admitted() -> TestResult<Self> {
+        // The writer's synchronous calls, including Drop, must run outside Tokio.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let directory = local_test_dir("f012-generation-decision")?;
+        let mut config = StoreConfig::new(directory.path());
+        config.clock = Arc::new(ManualClock::new(10_000));
+        let store = Arc::new(UnleashStore::open(config)?);
+        let caller = CallerAuthority {
+            actor_id: ActorId::new("user:generation-decision-fixture")?,
+            role: CallerRole::HumanOperator,
+        };
+        configure_profile(&runtime, &store, &caller)?;
+        let command = prepare_generation(&store, &caller)?;
+        let listener = recorded_service(&store, &caller)?;
+        let evidence =
+            store.stage_managed_provider_generation_placement(&command, &caller, listener)?;
+        let (admission, decision) = crate::execution_scheduler::schedule_managed_generation(
+            &store,
+            &command,
+            &caller,
+            evidence,
+        )?;
+        assert!(matches!(decision, unleash_scheduler::Decision::Admit(_)));
+        let admission = admission.ok_or("managed generation admission missing")?;
+        assert_eq!(
+            admission.commit.unit,
+            AdmissionUnit::Probe(ProviderProbeId::from_uuid(command.aggregate_id))
+        );
+        Ok(Self {
+            runtime,
+            store,
+            admission: Arc::new(admission),
+            _directory: directory,
+        })
+    }
 }
 
 fn configure_profile(
