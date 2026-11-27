@@ -1,4 +1,4 @@
-//! T-F006-002 / AC-F006-002 / REQ-COMP-002 — décodage strict des exemples de conception.
+//! T-F006-002 / AC-F006-002 / REQ-COMP-002 — exemples de conception et rejets du décodeur.
 //!
 //! Les cinq exemples de `.claude/examples/` se décodent strictement sur leur profil :
 //! `feature-workflow.json` et `merge-only-workflow.json` en v1,
@@ -16,11 +16,12 @@
 
 use std::collections::BTreeMap;
 
+use serde_json::{Value, json};
 use unleash_harness::ast::{
     ActionInput, Binding, DecodeError, Definition, Guard, GuardOp, Join, ModelPolicy, Node,
     NodeKind, NodeKindName, RetryPolicy, SequenceNode, TaskType, decode,
 };
-use unleash_harness::profile::Profile;
+use unleash_harness::profile::{MAX_DEFINITION_BYTES, MAX_JSON_DEPTH, Profile};
 use unleash_harness::values::{Identifier, Level, Root, Scalar, Version, VersionRef};
 
 const FEATURE: &[u8] = include_bytes!("../../../.claude/examples/feature-workflow.json");
@@ -63,7 +64,7 @@ fn decodes_feature_workflow_on_profile_v1() {
     assert_eq!(definition.model_policy(), None);
 
     let slots: Vec<&str> = definition.bindings().map(|(slot, _)| slot.as_str()).collect();
-    assert_eq!(slots, vec!["developer", "integrator"]);
+    assert_eq!(slots, vec!["developer", "integrator", "leader"]);
     assert_eq!(
         definition.binding(&id("developer")),
         Some(&Binding::Fixed { role: vref("role.repository.developer", 1) })
@@ -75,6 +76,10 @@ fn decodes_feature_workflow_on_profile_v1() {
             capability_ceiling: vec![id("git.inspect"), id("git.integrate"), id("registry.search")],
             contract_profile: vref("contract.repository.integrate", 1),
         })
+    );
+    assert_eq!(
+        definition.binding(&id("leader")),
+        Some(&Binding::Fixed { role: vref("role.mission.leader", 1) })
     );
 
     assert_eq!(definition.body().id().as_str(), "delivery");
@@ -287,4 +292,121 @@ fn decodes_rows_workflow_on_profile_v1_2() {
     };
     assert_eq!(path.root(), Root::Items);
     assert_eq!(path.as_str(), "/items/rows/batch");
+}
+
+fn example_document(bytes: &[u8]) -> Value {
+    serde_json::from_slice(bytes).expect("exemple JSON")
+}
+
+fn assert_structure_error(document: &Value, pointer: &str, reason: &str) {
+    let bytes = serde_json::to_vec(document).expect("définition JSON en mémoire");
+    let error = decode(&bytes).expect_err("définition refusée");
+    let DecodeError::InvalidStructure { pointer: observed, reason: observed_reason } = error else {
+        panic!("diagnostic structurel attendu, reçu {error:?}");
+    };
+    assert_eq!((observed.as_str(), observed_reason), (pointer, reason));
+}
+
+#[test]
+fn rejects_malformed_json() {
+    let errors: &[&[u8]] = &[b"{", b"{\"bad\":\"\xff\"}", b"{}{}"];
+    for input in errors {
+        assert!(matches!(decode(input), Err(DecodeError::InvalidSyntax { line: 1, .. })));
+    }
+}
+
+#[test]
+fn rejects_duplicate_key_in_literal_input() {
+    let input = br#"{"body":{"inputs":{"literal":{"key":0,
+        "\u006bey":1}}}}"#;
+
+    assert!(matches!(decode(input), Err(DecodeError::DuplicateKey { line: 2, .. })));
+}
+
+#[test]
+fn rejects_unknown_action_input_field() {
+    let mut document = example_document(SUPERVISED);
+    document["body"]["steps"][0]["inputs"]["data_revision"]["extra/~"] = json!(true);
+
+    assert_structure_error(
+        &document,
+        "/body/steps/0/inputs/data_revision/extra~1~0",
+        "champ inconnu pour cette forme",
+    );
+}
+
+#[test]
+fn rejects_unknown_schema_and_out_of_profile_node() {
+    let mut document = example_document(ROWS);
+    document["schema_version"] = json!("unleash.workflow.v2");
+    assert_structure_error(&document, "/schema_version", "type ou valeur hors profil");
+
+    document["schema_version"] = json!("unleash.workflow.v1.1");
+    assert_structure_error(&document, "/body/kind", "variante de nœud étrangère au profil");
+}
+
+#[test]
+fn rejects_document_above_byte_cap() {
+    let mut bytes = MERGE_ONLY.to_vec();
+    bytes.resize(MAX_DEFINITION_BYTES, b' ');
+    assert!(decode(&bytes).is_ok());
+
+    bytes.push(b' ');
+    assert!(matches!(
+        decode(&bytes),
+        Err(DecodeError::TooLarge { actual, limit })
+            if actual == MAX_DEFINITION_BYTES + 1 && limit == MAX_DEFINITION_BYTES
+    ));
+}
+
+#[test]
+fn rejects_excessive_raw_json_depth() {
+    let depth = MAX_JSON_DEPTH + 1;
+    let bytes = format!("{}null{}", "[".repeat(depth), "]".repeat(depth));
+
+    assert!(matches!(decode(bytes.as_bytes()), Err(DecodeError::JsonDepth { line: 1, .. })));
+}
+
+#[test]
+fn rejects_more_than_256_nodes() {
+    let mut document = example_document(MERGE_ONLY);
+    let steps: Vec<Value> = (0..256)
+        .map(|index| {
+            json!({
+                "id": format!("fail-{index}"),
+                "kind": "fail",
+                "code": "NO",
+                "message": "Échec"
+            })
+        })
+        .collect();
+    document["body"] = json!({"id": "sequence", "kind": "sequence", "steps": steps});
+
+    assert_structure_error(&document, "/body/steps/255", "nombre total de nœuds excessif");
+}
+
+#[test]
+fn rejects_excessive_node_depth() {
+    let mut document = example_document(MERGE_ONLY);
+    let mut body = json!({"id": "leaf", "kind": "fail", "code": "NO", "message": "Échec"});
+    for index in 0..16 {
+        body = json!({"id": format!("sequence-{index}"), "kind": "sequence", "steps": [body]});
+    }
+    document["body"] = body;
+
+    let pointer = format!("/body{}", "/steps/0".repeat(16));
+    assert_structure_error(&document, &pointer, "profondeur des nœuds excessive");
+}
+
+#[test]
+fn rejects_excessive_guard_depth() {
+    let mut document = example_document(MERGE_ONLY);
+    let mut guard = json!({"op": "exists", "path": "/input/request"});
+    for _ in 0..8 {
+        guard = json!({"op": "not", "term": guard});
+    }
+    document["completion"]["success_when"] = guard;
+
+    let pointer = format!("/completion/success_when{}", "/term".repeat(8));
+    assert_structure_error(&document, &pointer, "profondeur de garde excessive");
 }
