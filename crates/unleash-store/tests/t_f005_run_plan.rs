@@ -223,9 +223,30 @@ fn t_f007_validation_registry_snapshot_lists_eligible_published_versions() {
     assert_eq!(
         identities,
         [
-            ("contract", "project", owner, "contract.fixture", 1, "contract-v1"),
-            ("role", "global", "global", "role.fixture", 2, "global-role-v2"),
-            ("role", "global", "global", "role.fixture", 10, "global-role-v10"),
+            (
+                "contract",
+                "project",
+                owner,
+                "contract.fixture",
+                1,
+                "contract-v1"
+            ),
+            (
+                "role",
+                "global",
+                "global",
+                "role.fixture",
+                2,
+                "global-role-v2"
+            ),
+            (
+                "role",
+                "global",
+                "global",
+                "role.fixture",
+                10,
+                "global-role-v10"
+            ),
             ("role", "project", owner, "role.fixture", 1, "role-v1"),
             ("skill", "project", owner, "skill.fixture", 1, "skill-v1"),
         ]
@@ -264,7 +285,12 @@ fn create_other_registry_project(fixture: &Fixture, actor_id: ActorId) -> Projec
     use unleash_store::{AggregateKind, CommandMutation, CommitCommandRequest};
 
     let project = ProjectId::from_u128(0x59a0);
-    let mut envelope = fixture.envelope(0x59a1, project.as_uuid(), Revision::INITIAL, "CreateProject");
+    let mut envelope = fixture.envelope(
+        0x59a1,
+        project.as_uuid(),
+        Revision::INITIAL,
+        "CreateProject",
+    );
     envelope.project_id = Some(project);
     let result = fixture
         .store

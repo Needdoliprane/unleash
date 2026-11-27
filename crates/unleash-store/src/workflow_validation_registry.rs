@@ -53,13 +53,16 @@ impl UnleashStore {
             let mut rows = statement.query([project.to_string()])?;
             let mut entries = Vec::new();
             while let Some(row) = rows.next()? {
+                let version = u64::try_from(row.get::<_, i64>(4)?).map_err(|_| {
+                    StoreError::InvariantViolation("invalid published registry version".to_owned())
+                })?;
                 let content_hash: String = row.get(6)?;
                 entries.push(WorkflowValidationRegistryEntry {
                     entry_kind: row.get(0)?,
                     scope_kind: row.get(1)?,
                     scope_owner_key: row.get(2)?,
                     entry_id: row.get(3)?,
-                    version: row.get(4)?,
+                    version,
                     registry_version_id: row.get(5)?,
                     content_hash: parse_hash(&content_hash)?,
                 });
