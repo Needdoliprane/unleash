@@ -4,10 +4,11 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use unleash_domain::Sha256Digest;
 use unleash_store::{
     BackupRetentionTier, CutpointObserver, ExecutionPoolSettings, MonotonicClockPort,
     PrepareBackupRequest, RetentionPolicySettings, SettingsScopeKind, StoreConfig, StoreCutpoint,
-    StoreError, UnleashStore, WriteCriticality,
+    StoreError, StoreOpenStage, UnleashStore, WriteCriticality,
 };
 use unleash_testkit::{
     Cutpoint, CutpointAction, CutpointController, DeterministicIdGenerator, ManualClock,
@@ -240,39 +241,73 @@ fn migration_v004_to_v005_requires_backup_and_preserves_v004_checksum() {
     assert_eq!(tables, 4);
 }
 
+fn migration_checksums(store: &UnleashStore) -> Result<Vec<(i64, String)>, StoreError> {
+    store.read_snapshot(|db, _| {
+        let mut statement = db.prepare(
+            "SELECT version, checksum_sha256
+             FROM schema_migrations ORDER BY version",
+        )?;
+        let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        rows.collect::<Result<_, _>>()
+            .map_err(StoreError::from_rusqlite)
+    })
+}
+
+fn assert_v020_refuses_v021_without_writes(config: StoreConfig) -> Result<(), StoreError> {
+    let db_path = config.db_path.clone();
+    let before_refusal = std::fs::read(&db_path)?;
+    let Err(refused) = UnleashStore::open_classified(config) else {
+        panic!("V020 a ouvert une base V021");
+    };
+    assert_eq!(refused.stage, StoreOpenStage::ReadOnlyPreflight);
+    assert!(
+        matches!(
+            &refused.error,
+            StoreError::UnsupportedSchemaVersion {
+                found: 21,
+                supported_max: 20
+            }
+        ),
+        "refus de version attendu, résultat {refused}"
+    );
+    assert!(
+        std::fs::read(db_path)? == before_refusal,
+        "le refus de V020 a modifié le fichier SQLite"
+    );
+    Ok(())
+}
+
 #[test]
-fn migration_v020_to_v021_preserves_settings_without_granting_model_authority() {
-    let dir = local_test_dir("f012-policy-v020").unwrap();
+fn migration_v020_to_v021_preserves_settings_without_granting_model_authority()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = local_test_dir("f012-policy-v020")?;
     let mut previous = StoreConfig::new(dir.path());
     previous.max_supported_schema_version = 20;
-    let store = UnleashStore::open(previous).unwrap();
-    store
-        .execute_in_writer_tx(WriteCriticality::Normal, |tx, now| {
-            tx.execute(
-                "INSERT INTO settings (scope_kind, scope_id, revision, execution_pool_json,
+    let store = UnleashStore::open(previous.clone())?;
+    store.execute_in_writer_tx(WriteCriticality::Normal, |tx, now| {
+        tx.execute(
+            "INSERT INTO settings (scope_kind, scope_id, revision, execution_pool_json,
                      retention_policy_json, extra_typed_json, updated_at_ms, updated_by_actor)
                  VALUES ('user', 'default', 7, ?1, ?2, ?3, ?4, 'fixture')",
-                rusqlite::params![
-                    serde_json::to_string(&ExecutionPoolSettings::default())?,
-                    serde_json::to_string(&RetentionPolicySettings::default())?,
-                    r#"{"model_policy_versions":[{"policy_id":"legacy-metadata"}]}"#,
-                    now.as_i64(),
-                ],
-            )?;
-            Ok(())
-        })
-        .unwrap();
-    let before = store
-        .read_settings(SettingsScopeKind::User, "default")
-        .unwrap();
-    let backup = store
-        .prepare_backup(PrepareBackupRequest {
-            destination_dir: dir.path().join("v020-backup"),
-            retention_tier: BackupRetentionTier::Manual,
-            coverage: "db_and_objects".to_owned(),
-        })
-        .unwrap();
-    store.shutdown().unwrap();
+            rusqlite::params![
+                serde_json::to_string(&ExecutionPoolSettings::default())?,
+                serde_json::to_string(&RetentionPolicySettings::default())?,
+                r#"{"model_policy_versions":[{"policy_id":"legacy-metadata"}]}"#,
+                now.as_i64(),
+            ],
+        )?;
+        Ok(())
+    })?;
+    let before = store.read_settings(SettingsScopeKind::User, "default")?;
+    assert!(before.model_policy_versions.is_empty());
+    let mut expected_checksums = migration_checksums(&store)?;
+    assert_eq!(expected_checksums.len(), 20);
+    let backup = store.prepare_backup(PrepareBackupRequest {
+        destination_dir: dir.path().join("v020-backup"),
+        retention_tier: BackupRetentionTier::Manual,
+        coverage: "db_and_objects".to_owned(),
+    })?;
+    store.shutdown()?;
 
     let mut next = StoreConfig::new(dir.path());
     next.max_supported_schema_version = 21;
@@ -280,27 +315,57 @@ fn migration_v020_to_v021_preserves_settings_without_granting_model_authority() 
         UnleashStore::open(next.clone()),
         Err(StoreError::MigrationBackupRequired)
     ));
-    let upgraded = UnleashStore::open_with_migration_backup(next, Some(backup.backup_id)).unwrap();
-    assert_eq!(upgraded.daemon_state().unwrap().schema_version, 21);
+    let cutpoints = CutpointController::new();
+    cutpoints.set_action_on_hit(Cutpoint::C11, 1, CutpointAction::Fail("abort-v021"))?;
+    let mut interrupted = next.clone();
+    interrupted.cutpoints = Arc::new(CutpointAdapter(cutpoints));
+    let attempt = UnleashStore::open_with_migration_backup(interrupted, Some(backup.backup_id));
+    assert!(
+        matches!(&attempt, Err(StoreError::CutpointInjected { cutpoint, .. }) if cutpoint == "C11"),
+        "échec attendu au C11 de V021, résultat {attempt:?}"
+    );
+
+    let rolled_back = UnleashStore::open(previous.clone())?;
+    assert_eq!(rolled_back.daemon_state()?.schema_version, 20);
+    assert_eq!(migration_checksums(&rolled_back)?, expected_checksums);
     assert_eq!(
-        upgraded
-            .read_settings(SettingsScopeKind::User, "default")
-            .unwrap(),
+        rolled_back.read_settings(SettingsScopeKind::User, "default")?,
         before
     );
-    let history: String = upgraded
-        .read_snapshot(|db, _| {
-            db.query_row(
-                "SELECT model_policy_history_json FROM settings
+    let has_history_column: bool = rolled_back.read_snapshot(|db, _| {
+        db.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_info('settings')
+                            WHERE name = 'model_policy_history_json')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(StoreError::from_rusqlite)
+    })?;
+    assert!(!has_history_column);
+    rolled_back.shutdown()?;
+
+    let upgraded = UnleashStore::open_with_migration_backup(next, Some(backup.backup_id))?;
+    assert_eq!(upgraded.daemon_state()?.schema_version, 21);
+    assert_eq!(
+        upgraded.read_settings(SettingsScopeKind::User, "default")?,
+        before
+    );
+    let migration_sql = include_bytes!("../src/migrations/v021_settings_model_policy_history.sql");
+    expected_checksums.push((21, Sha256Digest::from_bytes(migration_sql).to_string()));
+    assert_eq!(migration_checksums(&upgraded)?, expected_checksums);
+    let history: String = upgraded.read_snapshot(|db, _| {
+        db.query_row(
+            "SELECT model_policy_history_json FROM settings
                  WHERE scope_kind='user' AND scope_id='default'",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(StoreError::from_rusqlite)
-        })
-        .unwrap();
+            [],
+            |row| row.get(0),
+        )
+        .map_err(StoreError::from_rusqlite)
+    })?;
     assert_eq!(history, "[]");
-    upgraded.shutdown().unwrap();
+    upgraded.shutdown()?;
+    assert_v020_refuses_v021_without_writes(previous)?;
+    Ok(())
 }
 
 #[test]
