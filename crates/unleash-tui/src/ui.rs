@@ -21,7 +21,11 @@ pub fn draw(frame: &mut Frame<'_>, state: &mut TuiState) {
     }
 
     if state.capabilities.linear_reader_mode {
-        draw_linear_accessible(frame, area, state);
+        if state.mode == InputMode::Palette {
+            draw_palette(frame, area, state);
+        } else {
+            draw_linear_accessible(frame, area, state);
+        }
         return;
     }
 
@@ -505,7 +509,10 @@ fn draw_palette_overlay(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
         height,
     );
     frame.render_widget(Clear, popup);
+    draw_palette(frame, popup, state);
+}
 
+fn draw_palette(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
     let filtered = state.filtered_palette_commands();
     let mut items = vec![ListItem::new(format!(
         "Recherche : {}_",
@@ -524,12 +531,15 @@ fn draw_palette_overlay(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
             cmd.operation.as_str()
         )));
     }
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_set(border_set(state.capabilities.ascii_only))
-        .title(" Palette de commandes (Entree: executer · Esc: fermer) ");
-    let list = List::new(items).block(block);
-    frame.render_widget(list, popup);
+    let block = Block::default().title(" Palette de commandes (Entree: executer · Esc: fermer) ");
+    let block = if state.capabilities.linear_reader_mode {
+        block
+    } else {
+        block
+            .borders(Borders::ALL)
+            .border_set(border_set(state.capabilities.ascii_only))
+    };
+    frame.render_widget(List::new(items).block(block), area);
 }
 
 fn draw_help_overlay(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
