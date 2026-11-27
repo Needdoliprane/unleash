@@ -105,7 +105,12 @@ pub(super) fn exact_integer(text: &str) -> Option<i64> {
     }
 
     let removed = usize::try_from((-shift).max(0)).ok()?;
-    if digits.clone().rev().take(removed).any(|digit| digit != b'0') {
+    if digits
+        .clone()
+        .rev()
+        .take(removed)
+        .any(|digit| digit != b'0')
+    {
         return None;
     }
     let retained = significant_digits.checked_sub(removed)?;

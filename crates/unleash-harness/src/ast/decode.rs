@@ -538,11 +538,7 @@ impl<'a> Fields<'a> {
             .collect()
     }
 
-    fn bounded_entries(
-        self,
-        min: usize,
-        max: usize,
-    ) -> Result<(Entries<'a>, String), DecodeError> {
+    fn bounded_entries(self, min: usize, max: usize) -> Result<(Entries<'a>, String), DecodeError> {
         if !(min..=max).contains(&self.entries.len()) {
             return Err(invalid(self.pointer, "nombre de propriétés hors plage"));
         }
