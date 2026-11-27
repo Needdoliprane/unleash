@@ -11,7 +11,7 @@ use std::{
 use super::{OwnedProviderServiceHost, ProviderServiceLaunchError, spawn_provider_service_host};
 use crate::executors::{ExecutorRegistration, ExecutorState, RendezvousExecutorController};
 use unleash_domain::{ActionState, DispatchId};
-use unleash_platform::{OsProcessIdentity, observe_owned_tcp_listener};
+use unleash_platform::{OsProcessIdentity, TcpListenerObservation, observe_owned_tcp_listener};
 use unleash_process_host::{HOST_SOCKET_FILENAME, HostBootstrapSpec};
 use unleash_protocol::CommandEnvelope;
 use unleash_store::{
@@ -149,6 +149,15 @@ impl ManagedProviderServiceHosts {
         store: &UnleashStore,
         dispatch: DispatchId,
     ) -> Result<ManagedProviderListener, ProviderServiceLaunchError> {
+        self.observe_listener_with_identity(store, dispatch)
+            .map(|(document, _)| document)
+    }
+
+    fn observe_listener_with_identity(
+        &self,
+        store: &UnleashStore,
+        dispatch: DispatchId,
+    ) -> Result<(ManagedProviderListener, TcpListenerObservation), ProviderServiceLaunchError> {
         let launch = store.read_attested_provider_service_launch(dispatch)?;
         let profile = store
             .resolve_provider_profile_snapshot(
@@ -191,19 +200,23 @@ impl ManagedProviderServiceHosts {
         }
         let listener = observe_owned_tcp_listener(current.child_identity(), endpoint)
             .map_err(|_| ProviderServiceLaunchError::ListenerUnverified)?;
-        Ok(ManagedProviderListener {
+        let document = ManagedProviderListener {
             dispatch_id: dispatch,
             child: identity_document(listener.process_identity()),
             endpoint: listener.endpoint(),
             observed_at: store.config().clock.now_ms(),
-        })
+        };
+        Ok((document, listener))
     }
 
     pub(crate) fn observe_probe_listener(
         &self,
         store: &UnleashStore,
         probe: &PreparedProviderProbe,
-    ) -> Result<Option<ManagedProviderListener>, ProviderServiceLaunchError> {
+    ) -> Result<
+        Option<(ManagedProviderListener, TcpListenerObservation)>,
+        ProviderServiceLaunchError,
+    > {
         let probe = &probe.context;
         let candidates: Vec<_> = self
             .hosts
@@ -223,7 +236,7 @@ impl ManagedProviderServiceHosts {
             .collect();
         let mut selected = None;
         for dispatch in candidates {
-            match self.observe_listener(store, dispatch) {
+            match self.observe_listener_with_identity(store, dispatch) {
                 Ok(_) if selected.is_some() => return Ok(None),
                 Ok(listener) => selected = Some(listener),
                 Err(ProviderServiceLaunchError::Store(error))

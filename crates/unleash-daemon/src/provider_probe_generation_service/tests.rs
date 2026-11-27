@@ -709,7 +709,7 @@ fn run_start_job_with_fixture(
             assert!(placement.set(evidence).is_ok());
             Ok(Some(super::PlacedGeneration {
                 evidence,
-                prepare: Some(|_: &ManagedGenerationAdmission, _: &AuthorizationDecision| Ok(())),
+                prepare: |_: &ManagedGenerationAdmission, _: &AuthorizationDecision| Ok(()),
             }))
         },
         move |(), admission, dispatch, handoff| transport(admission, dispatch, handoff),

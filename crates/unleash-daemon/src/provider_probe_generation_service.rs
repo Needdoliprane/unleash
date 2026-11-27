@@ -4,16 +4,20 @@ use crate::auth::AuthenticatedSession;
 use crate::broker_activity::BrokerActivityGuard;
 use crate::ipc::{DaemonRuntimeState, publish_committed_events_ordered};
 use crate::provider_service_evaluation::{ManagedProviderServiceHosts, ProviderServiceLaunchError};
-use std::sync::Arc;
+use std::{net::SocketAddr, sync::Arc};
 use unleash_action_broker::{
     ActionIntent, ActionProvenance, ActionSubject, AuthorizationDecision, AuthorizationEvaluation,
     BoxFuture, BrokerJournalEntry, EffectsClass, IsolationRequirements,
 };
 use unleash_domain::{AuthorizationEvaluationId, Fence, LineageFence, ReconcileStrategy, Revision};
 use unleash_model_router::{
-    ollama_transport::{FrozenOllamaChatRequest, OllamaChatError, OllamaChatExecution},
-    transport::BrokerDispatch,
+    connect_transport::OwnedLoopbackPeer,
+    ollama_transport::{
+        FrozenOllamaChatRequest, OllamaChatError, OllamaChatExecution, OllamaChatLimits,
+    },
+    transport::{BrokerDispatch, ProfileRef},
 };
+use unleash_platform::{OsProcessIdentity, TcpListenerObservation};
 use unleash_protocol::{CommandEnvelope, EventCursor};
 use unleash_store::{
     BrokerPhaseRequest, CallerAuthority, ManagedGenerationAdmission, PolicyIsolationMode,
@@ -84,21 +88,31 @@ pub(crate) fn authorizing(
     })
 }
 
+fn stage_owned_placement_if_ready(
+    store: &UnleashStore,
+    services: &ManagedProviderServiceHosts,
+    command: &CommandEnvelope,
+    caller: &CallerAuthority,
+) -> Result<Option<(uuid::Uuid, TcpListenerObservation)>, ProviderServiceLaunchError> {
+    let Some(probe) = store.read_waiting_managed_generation(command, caller)? else {
+        return Ok(None);
+    };
+    let Some((document, observation)) = services.observe_probe_listener(store, &probe)? else {
+        return Ok(None);
+    };
+    let evidence = store.stage_managed_provider_generation_placement(command, caller, document)?;
+    Ok(Some((evidence, observation)))
+}
+
+#[cfg(test)]
 pub(crate) fn adopt_placement_if_ready(
     store: &UnleashStore,
     services: &ManagedProviderServiceHosts,
     command: &CommandEnvelope,
     caller: &CallerAuthority,
 ) -> Result<Option<uuid::Uuid>, ProviderServiceLaunchError> {
-    let Some(probe) = store.read_waiting_managed_generation(command, caller)? else {
-        return Ok(None);
-    };
-    let Some(listener) = services.observe_probe_listener(store, &probe)? else {
-        return Ok(None);
-    };
-    Ok(Some(store.stage_managed_provider_generation_placement(
-        command, caller, listener,
-    )?))
+    let placed = stage_owned_placement_if_ready(store, services, command, caller)?;
+    Ok(placed.map(|(evidence, _)| evidence))
 }
 
 pub(crate) fn start(
@@ -123,18 +137,24 @@ pub(crate) fn start(
             &caller,
             &activity,
             move |store, command, caller| {
-                let placed = adopt_placement_if_ready(
+                let Some((evidence, observation)) = stage_owned_placement_if_ready(
                     store,
                     &placement_state.provider_service_hosts,
                     command,
                     caller,
-                )?;
-                // The listener controller still returns the durable placement alone.
-                // Admission also needs preparation bound to the same attested native peer.
-                Ok(placed.map(|evidence| PlacedGeneration {
-                    evidence,
-                    prepare: None::<NativePreparation>,
-                }))
+                )? else {
+                    return Ok(None);
+                };
+                let prepare = move |admission: &ManagedGenerationAdmission,
+                                    decision: &AuthorizationDecision| {
+                    prepare_native_generation(
+                        admission,
+                        decision,
+                        observation.endpoint(),
+                        observation.process_identity().clone(),
+                    )
+                };
+                Ok(Some(PlacedGeneration { evidence, prepare }))
             },
             execute_native_generation,
         )
@@ -142,14 +162,51 @@ pub(crate) fn start(
     });
 }
 
-type NativePreparation = fn(
-    &ManagedGenerationAdmission,
-    &AuthorizationDecision,
-) -> Result<FrozenOllamaChatRequest, GenerationPreparationError>;
+fn prepare_native_generation(
+    admission: &ManagedGenerationAdmission,
+    decision: &AuthorizationDecision,
+    endpoint: SocketAddr,
+    process: OsProcessIdentity,
+) -> Result<FrozenOllamaChatRequest, GenerationPreparationError> {
+    let invalid = || GenerationPreparationError::Indeterminate(OllamaChatError::InvalidRequest);
+    let inputs = &admission.inputs;
+    let probe = &inputs.probe;
+    let body_digest = probe.payload_digest();
+    if decision.action_id != probe.context.action_id || decision.payload_digest != body_digest {
+        return Err(invalid());
+    }
+    let transport = inputs.managed_transport.ok_or_else(invalid)?;
+    let preparation = &probe.context.preparation;
+    let profile = ProfileRef::new(
+        &preparation.requested_profile_id,
+        preparation.requested_profile_version,
+        transport.profile_digest,
+    )
+    .map_err(|_| invalid())?;
+    let peer = OwnedLoopbackPeer::new(endpoint, process).map_err(|_| invalid())?;
+    let request = FrozenOllamaChatRequest::from_admitted_body(
+        &inputs.transport_placement,
+        profile,
+        peer,
+        &preparation.resolved_model_id,
+        OllamaChatLimits {
+            connect_ms: transport.connect_ms,
+            total_ms: transport.total_ms,
+            output_tokens: preparation.limits.max_output_tokens,
+        },
+        inputs.body.clone(),
+        body_digest,
+    )
+    .map_err(GenerationPreparationError::Indeterminate)?;
+    if request.payload_digest() != transport.request_digest {
+        return Err(invalid());
+    }
+    Ok(request)
+}
 
 struct PlacedGeneration<Prepare> {
     evidence: uuid::Uuid,
-    prepare: Option<Prepare>,
+    prepare: Prepare,
 }
 
 async fn run_start_job<Prepared: Send, Prepare>(
@@ -180,10 +237,8 @@ where
         + Send
         + 'static,
 {
-    let Some(PlacedGeneration {
-        evidence,
-        prepare: Some(prepare),
-    }) = prepare_and_place(state, command, caller, activity, place).await?
+    let Some(PlacedGeneration { evidence, prepare }) =
+        prepare_and_place(state, command, caller, activity, place).await?
     else {
         return Ok(None);
     };
@@ -300,16 +355,12 @@ where
         caller,
         &activity,
         move |store, command, caller| {
-            Ok(
-                place(store, command, caller)?.map(|(evidence, execute)| PlacedGeneration {
-                    evidence,
-                    prepare: Some(
-                        move |_: &ManagedGenerationAdmission, _: &AuthorizationDecision| {
-                            Ok(execute)
-                        },
-                    ),
-                }),
-            )
+            let placed = place(store, command, caller)?;
+            Ok(placed.map(|(evidence, execute)| {
+                let prepare =
+                    move |_: &ManagedGenerationAdmission, _: &AuthorizationDecision| Ok(execute);
+                PlacedGeneration { evidence, prepare }
+            }))
         },
         |execute: E, admission, dispatch, handoff| execute(admission, dispatch, handoff),
     )
