@@ -1,4 +1,4 @@
-import { act, render, screen, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
 import { App } from "../App";
@@ -43,6 +43,32 @@ function response(result: unknown): QueryResponse {
         watermark: { stream_id: "00000000-0000-4000-8000-000000000002", sequence: 12 },
         result,
     };
+}
+
+function runListPage(project: string, rows: (typeof run)[], nextCursor: string | null) {
+    return response({
+        project_id: project,
+        items: rows.map(
+            ({ run_id, mission_id, workflow_version_id, state, revision, purpose }) => ({
+                run_id,
+                mission_id,
+                workflow_version_id,
+                state,
+                revision,
+                purpose,
+            }),
+        ),
+        next_cursor: nextCursor,
+        coverage: { status: "complete" },
+    });
+}
+
+async function browseRuns(user: ReturnType<typeof userEvent.setup>) {
+    await user.click(screen.getByRole("tab", { name: /^Workflows/u }));
+    await screen.findByRole("option", { name: /^Atlas · /u });
+    await user.selectOptions(screen.getByRole("combobox", { name: "Projet" }), projectId);
+    await user.click(screen.getByRole("button", { name: "Parcourir les runs" }));
+    return within(await screen.findByRole("region", { name: "Runs du projet" }));
 }
 
 async function consultRun(user: ReturnType<typeof userEvent.setup>) {
@@ -378,6 +404,153 @@ it("T-F005-001 (renderer) — ignore la réponse tardive après le changement de
     ]);
 });
 
+it("T-F005-001 (renderer) — ouvre un run depuis la liste paginée de son projet", async () => {
+    const selected = {
+        ...run,
+        run_id: "00000000-0000-4000-8000-000000000011",
+        workflow_version_id: "workflow.feature@2",
+        state: "running",
+        revision: 3,
+    };
+    const cursor = "fixture-next-page";
+    const listReads: GuiQueryInput[] = [];
+    const detailReads: GuiQueryInput[] = [];
+    const invoke = vi.fn((command: string, { input }: { input: GuiQueryInput }) => {
+        switch (command) {
+            case "op_list_projects":
+                return Promise.resolve(response([{ project_id: projectId, name: "Atlas" }]));
+            case "op_list_runs":
+                listReads.push(input);
+                return Promise.resolve(
+                    input.payload.opaque_cursor === cursor
+                        ? runListPage(projectId, [selected], null)
+                        : runListPage(projectId, [run], cursor),
+                );
+            case "op_get_run":
+                detailReads.push(input);
+                return Promise.resolve(response(selected));
+            default:
+                throw new Error(`Opération inattendue : ${command}`);
+        }
+    });
+    vi.stubGlobal("__TAURI_INTERNALS__", { invoke });
+    const user = userEvent.setup();
+    render(<App agentCount={4} eventTotalCount={12} diffLineCount={20} />);
+
+    const listing = await browseRuns(user);
+    expect(await listing.findByText("workflow.feature@1")).toBeVisible();
+    expect(listing.getByText("Préparé")).toBeVisible();
+    expect(detailReads).toHaveLength(0);
+
+    await user.click(listing.getByRole("button", { name: "Page suivante" }));
+    expect(await listing.findByText("workflow.feature@2")).toBeVisible();
+    expect(listing.queryByText("workflow.feature@1")).not.toBeInTheDocument();
+    expect(listing.getByRole("button", { name: "Page suivante" })).toBeDisabled();
+    await user.click(listing.getByRole("button", { name: `Ouvrir le run ${selected.run_id}` }));
+
+    const detail = within(await screen.findByRole("region", { name: "Détail du run" }));
+    expect(detail.getByText(selected.run_id)).toBeVisible();
+    expect(detail.getByText("En cours")).toBeVisible();
+    expect(detail.getByText("workflow.feature@2")).toBeVisible();
+    expect(listReads).toEqual([
+        { project_id: projectId, payload: { page_size: 20 } },
+        { project_id: projectId, payload: { page_size: 20, opaque_cursor: cursor } },
+    ]);
+    expect(detailReads).toEqual([{ project_id: projectId, payload: { run_id: selected.run_id } }]);
+});
+
+it("T-F005-001 (renderer) — reprend depuis la première page après expiration du curseur", async () => {
+    const cursor = "fixture-expired-page";
+    const reads: GuiQueryInput[] = [];
+    const failure: GuiErrorPayload = {
+        code: "ResyncRequired",
+        reason_code: "CURSOR_EXPIRED",
+        retry_class: "after_refresh",
+        message: "Le curseur n’est plus servi.",
+    };
+    const invoke = vi.fn((command: string, { input }: { input: GuiQueryInput }) => {
+        if (command === "op_list_projects") {
+            return Promise.resolve(response([{ project_id: projectId, name: "Atlas" }]));
+        }
+        if (command !== "op_list_runs") throw new Error(`Opération inattendue : ${command}`);
+        reads.push(input);
+        if (input.payload.opaque_cursor === cursor) {
+            return Promise.reject(Object.assign(new Error(failure.message), failure));
+        }
+        return Promise.resolve(runListPage(projectId, [run], cursor));
+    });
+    vi.stubGlobal("__TAURI_INTERNALS__", { invoke });
+    const user = userEvent.setup();
+    render(<App agentCount={4} eventTotalCount={12} diffLineCount={20} />);
+
+    const listing = await browseRuns(user);
+    expect(await listing.findByText("workflow.feature@1")).toBeVisible();
+    await user.click(listing.getByRole("button", { name: "Page suivante" }));
+
+    expect(await listing.findByRole("alert")).toHaveTextContent("relue depuis le début");
+    expect(listing.queryByRole("button", { name: "Relire la page" })).not.toBeInTheDocument();
+    expect(reads).toHaveLength(2);
+    await user.click(listing.getByRole("button", { name: "Première page" }));
+    expect(await listing.findByText("workflow.feature@1")).toBeVisible();
+    expect(reads).toEqual([
+        { project_id: projectId, payload: { page_size: 20 } },
+        { project_id: projectId, payload: { page_size: 20, opaque_cursor: cursor } },
+        { project_id: projectId, payload: { page_size: 20 } },
+    ]);
+});
+
+it("T-F005-001 (renderer) — repart sans curseur lors du changement de projet", async () => {
+    const otherProject = "00000000-0000-4000-8000-000000000020";
+    const cursor = "fixture-atlas-next";
+    const reads: GuiQueryInput[] = [];
+    let finishAtlas: ((value: QueryResponse) => void) | undefined;
+    const pendingAtlas = new Promise<QueryResponse>((resolve) => {
+        finishAtlas = resolve;
+    });
+    const invoke = vi.fn((command: string, { input }: { input: GuiQueryInput }) => {
+        if (command === "op_list_projects") {
+            return Promise.resolve(
+                response([
+                    { project_id: projectId, name: "Atlas" },
+                    { project_id: otherProject, name: "Nova" },
+                ]),
+            );
+        }
+        if (command !== "op_list_runs") throw new Error(`Opération inattendue : ${command}`);
+        reads.push(input);
+        if (input.project_id === otherProject) {
+            return Promise.resolve(runListPage(otherProject, [], null));
+        }
+        return input.payload.opaque_cursor === cursor
+            ? pendingAtlas
+            : Promise.resolve(runListPage(projectId, [run], cursor));
+    });
+    vi.stubGlobal("__TAURI_INTERNALS__", { invoke });
+    const user = userEvent.setup();
+    render(<App agentCount={4} eventTotalCount={12} diffLineCount={20} />);
+
+    const atlas = await browseRuns(user);
+    expect(await atlas.findByText("workflow.feature@1")).toBeVisible();
+    await user.click(atlas.getByRole("button", { name: "Page suivante" }));
+    expect(await atlas.findByRole("status")).toHaveTextContent("Lecture des runs");
+    await user.selectOptions(screen.getByRole("combobox", { name: "Projet" }), otherProject);
+    const nova = within(await screen.findByRole("region", { name: "Runs du projet" }));
+    expect(await nova.findByText("Aucun run sur cette page.")).toBeVisible();
+
+    await act(async () => {
+        if (finishAtlas === undefined) throw new Error("Réponse Atlas différée indisponible");
+        finishAtlas(runListPage(projectId, [run], null));
+        await pendingAtlas;
+    });
+    expect(nova.getByText("Aucun run sur cette page.")).toBeVisible();
+    expect(nova.queryByText("workflow.feature@1")).not.toBeInTheDocument();
+    expect(reads).toEqual([
+        { project_id: projectId, payload: { page_size: 20 } },
+        { project_id: projectId, payload: { page_size: 20, opaque_cursor: cursor } },
+        { project_id: otherProject, payload: { page_size: 20 } },
+    ]);
+});
+
 it("T-F005-004 (renderer) — démarre le run exact et relit son état engagé", async () => {
     let started = false;
     const invoke = vi.fn(
@@ -630,4 +803,176 @@ it("T-F005-004 (renderer) — affiche le budget épuisé comme un refus de déma
         "op_start_run",
         "op_get_run",
     ]);
+});
+
+it("T-F005-001 (renderer) — actualise la liste ouverte après confirmation de création et de démarrage", async () => {
+    const atSequence = (result: QueryResponse, sequence: number): QueryResponse => ({
+        ...result,
+        watermark: { stream_id: "00000000-0000-4000-8000-000000000002", sequence },
+    });
+    let submittedRun: string | undefined;
+    let phase: "empty" | "prepared" | "running" = "empty";
+    let getReads = 0;
+    let startRequested = false;
+    let startReadRequested = false;
+    const listPhases: string[] = [];
+    let finishCreation: ((result: QueryResponse) => void) | undefined;
+    let finishStart: ((result: QueryResponse) => void) | undefined;
+    const creationRead = new Promise<QueryResponse>((resolve) => {
+        finishCreation = resolve;
+    });
+    const startRead = new Promise<QueryResponse>((resolve) => {
+        finishStart = resolve;
+    });
+    const invoke = vi.fn(
+        (command: string, { input }: { input: GuiQueryInput | GuiCommandInput }) => {
+            switch (command) {
+                case "op_list_projects":
+                    return Promise.resolve(response([{ project_id: projectId, name: "Atlas" }]));
+                case "op_list_runs": {
+                    expect(input).toEqual({ project_id: projectId, payload: { page_size: 20 } });
+                    listPhases.push(phase);
+                    const rows =
+                        phase === "empty"
+                            ? []
+                            : [
+                                  {
+                                      ...run,
+                                      run_id: submittedRun ?? "",
+                                      state: phase,
+                                      revision: phase === "running" ? 2 : 1,
+                                  },
+                              ];
+                    const sequence = phase === "empty" ? 12 : phase === "prepared" ? 13 : 14;
+                    return Promise.resolve(atSequence(runListPage(projectId, rows, null), sequence));
+                }
+                case "op_create_run": {
+                    if (!("command_id" in input)) throw new Error("Commande de création attendue.");
+                    expect(input.project_id).toBe(projectId);
+                    expect(input.expected_revision).toBe(0);
+                    expect(input.aggregate_id).toMatch(/^[0-9a-f-]{36}$/u);
+                    expect(input.payload).toEqual({
+                        mission_id: run.mission_id,
+                        source: {
+                            kind: "workflow_version",
+                            id: "workflow.feature",
+                            version: 1,
+                            digest: definition,
+                        },
+                        purpose: "operational",
+                        selection_reason: "Revue Atlas",
+                        scope_ref: scope,
+                    });
+                    submittedRun = input.aggregate_id;
+                    return Promise.resolve({
+                        receipt_id: "00000000-0000-4000-8000-000000000030",
+                        command_id: input.command_id,
+                        aggregate_id: input.aggregate_id,
+                        accepted_at: "2026-11-23T12:00:00Z",
+                        new_revision: 1,
+                        operation_id: null,
+                        state: "completed",
+                        event_cursor: {
+                            stream_id: "00000000-0000-4000-8000-000000000002",
+                            sequence: 13,
+                        },
+                        result_ref: `workflow-run:${input.aggregate_id}`,
+                    } satisfies CommandReceipt);
+                }
+                case "op_get_run":
+                    expect(input).toEqual({
+                        project_id: projectId,
+                        payload: { run_id: submittedRun },
+                    });
+                    getReads += 1;
+                    if (getReads === 1) return creationRead;
+                    if (startRequested) {
+                        startReadRequested = true;
+                        return startRead;
+                    }
+                    return Promise.resolve(
+                        atSequence(response({ ...prepared, run_id: submittedRun }), 13),
+                    );
+                case "op_start_run": {
+                    if (!("command_id" in input))
+                        throw new Error("Commande de démarrage attendue.");
+                    expect(input.project_id).toBe(projectId);
+                    expect(input.aggregate_id).toBe(submittedRun);
+                    expect(input.expected_revision).toBe(1);
+                    expect(input.payload).toEqual({});
+                    startRequested = true;
+                    return Promise.resolve({
+                        receipt_id: "00000000-0000-4000-8000-000000000031",
+                        command_id: input.command_id,
+                        aggregate_id: input.aggregate_id,
+                        accepted_at: "2026-11-23T12:00:01Z",
+                        new_revision: 2,
+                        operation_id: null,
+                        state: "completed",
+                        event_cursor: {
+                            stream_id: "00000000-0000-4000-8000-000000000002",
+                            sequence: 14,
+                        },
+                        result_ref: `workflow-run:${input.aggregate_id}`,
+                    } satisfies CommandReceipt);
+                }
+                default:
+                    throw new Error(`Opération inattendue : ${command}`);
+            }
+        },
+    );
+    vi.stubGlobal("__TAURI_INTERNALS__", { invoke });
+    const user = userEvent.setup();
+    render(<App agentCount={4} eventTotalCount={12} diffLineCount={20} />);
+
+    const listing = await browseRuns(user);
+    expect(await listing.findByText("Aucun run sur cette page.")).toBeVisible();
+    await fillRunPreparation(user);
+    await user.click(screen.getByRole("button", { name: "Préparer le run" }));
+    await waitFor(() => expect(getReads).toBe(1));
+    expect(listPhases).toEqual(["empty"]);
+    const createdRun = submittedRun;
+    const resolveCreation = finishCreation;
+    if (createdRun === undefined || resolveCreation === undefined) {
+        throw new Error("Lecture de confirmation de création indisponible.");
+    }
+    await act(async () => {
+        phase = "prepared";
+        resolveCreation(atSequence(response({ ...prepared, run_id: createdRun }), 13));
+        await creationRead;
+    });
+    const created = within(await screen.findByRole("region", { name: "Run créé" }));
+    expect(created.getByText(createdRun)).toBeVisible();
+    const currentList = () => within(screen.getByRole("region", { name: "Runs du projet" }));
+    await waitFor(() => expect(currentList().getByText(createdRun)).toBeVisible());
+    expect(currentList().getByText("Préparé")).toBeVisible();
+    expect(listPhases).toContain("prepared");
+
+    await user.click(created.getByRole("button", { name: "Consulter le run créé" }));
+    const detail = within(await screen.findByRole("region", { name: "Détail du run" }));
+    const startButton = await detail.findByRole("button", { name: "Démarrer le run" });
+    const beforeStartReadCount = listPhases.length;
+    await user.click(startButton);
+    await waitFor(() => expect(startReadRequested).toBe(true));
+    expect(listPhases).toHaveLength(beforeStartReadCount);
+    const resolveStart = finishStart;
+    if (resolveStart === undefined) {
+        throw new Error("Lecture de confirmation de démarrage indisponible.");
+    }
+    await act(async () => {
+        phase = "running";
+        resolveStart(
+            atSequence(
+                response({ ...prepared, run_id: createdRun, state: "running", revision: 2 }),
+                14,
+            ),
+        );
+        await startRead;
+    });
+    expect(await detail.findByText("En cours")).toBeVisible();
+    await waitFor(() => expect(currentList().getByText("En cours")).toBeVisible());
+    expect(currentList().getByText(createdRun)).toBeVisible();
+    expect(listPhases.slice(beforeStartReadCount)).toContain("running");
+    expect(invoke.mock.calls.filter(([command]) => command === "op_create_run")).toHaveLength(1);
+    expect(invoke.mock.calls.filter(([command]) => command === "op_start_run")).toHaveLength(1);
 });
