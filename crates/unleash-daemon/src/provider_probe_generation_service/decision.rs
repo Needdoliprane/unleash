@@ -543,21 +543,22 @@ impl BrokerJournalPort for GenerationDecisionJournal {
                         else {
                             return Err(BrokerJournalError);
                         };
-                        let native = match (receipt.state, reason.as_deref(), native) {
+                        // Keep the permit and staged fact for reconciliation if the writer fails.
+                        // Only a successful receipt can attach the fact to the durable observation.
+                        let native_for_commit = match (receipt.state, reason.as_deref(), native) {
                             (ActionState::ObservedSuccess, None, Some(fact)) => Some(fact.clone()),
                             (
                                 ActionState::OutcomeUnknown,
                                 Some(OLLAMA_CHAT_OUTCOME_UNKNOWN),
-                                None,
+                                _,
                             ) => None,
                             _ => return Err(BrokerJournalError),
                         };
-                        // Retain the permit and any staged fact after a writer error.
                         store
                             .commit_managed_generation_observation(
                                 permit,
                                 request(phase, permit.commit().revision),
-                                native,
+                                native_for_commit,
                             )
                             .map(|_| ())
                     }
