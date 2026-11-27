@@ -176,3 +176,75 @@ async fn t_f006_010_manual_draft_preserves_utf8_and_project_across_restart() {
     drop(client);
     daemon.shutdown_graceful("F006 done").await.unwrap();
 }
+
+// T-F006-010 / REQ-COMP-010 : une source absente ne crée aucun brouillon.
+#[tokio::test]
+#[allow(
+    clippy::unwrap_used,
+    reason = "Le test vérifie les refus IPC d’une fixture isolée"
+)]
+async fn t_f006_010_missing_workflow_version_refuses_draft_creation() {
+    let rendezvous = local_test_dir("f006-missing-version-rdv").unwrap();
+    tokio::fs::set_permissions(rendezvous.path(), std::fs::Permissions::from_mode(0o700))
+        .await
+        .unwrap();
+    let data = local_test_dir("f006-missing-version-data").unwrap();
+    let config = DaemonConfig {
+        data_root: Some(data.path().to_path_buf()),
+        rendezvous_dir: Some(rendezvous.path().to_path_buf()),
+        ..DaemonConfig::default()
+    };
+    let (daemon, mut client) = start(config).await;
+    let project = ProjectId::from_u128(0x6640);
+    create_project(&mut client, project, 0x6641).await;
+
+    let mut create: CommandEnvelope = serde_json::from_str(include_str!(
+        "../../../.claude/examples/ipc-create-workflow-text-draft.json"
+    ))
+    .unwrap();
+    create.request_id = RequestId::from_u128(0x6642);
+    create.command_id = CommandId::from_u128(0x6643);
+    create.authority_generation = client.hello().authority_generation;
+    create.project_id = Some(project);
+    create.aggregate_id = uuid::Uuid::from_u128(0x6644);
+    create.expected_revision = Revision::INITIAL;
+    create.payload = serde_json::from_value(json!({
+        "source": {
+            "kind": "workflow_version",
+            "id": "workflow.merge-only",
+            "version": 1,
+            "digest": "sha256:5e0309449c265a65e65653567f52a97dc32ed9851dc79eb85a0ed7ebcc03ae79"
+        }
+    }))
+    .unwrap();
+    let error = client.send_command(&create).await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            ClientError::Remote(ref e) if e.code == ErrorCode::NotFoundOrHidden
+        ),
+        "CreateWorkflowDraft attend NotFoundOrHidden pour la source absente, reçu {error:?}"
+    );
+
+    let mut query: QueryEnvelope = serde_json::from_str(include_str!(
+        "../../../.claude/examples/ipc-get-workflow-draft-query.json"
+    ))
+    .unwrap();
+    query.request_id = RequestId::from_u128(0x6645);
+    query.project_id = Some(project);
+    query.payload = serde_json::from_value(json!({"draft_id": create.aggregate_id})).unwrap();
+    let error = client.query(&query).await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            ClientError::Remote(ref e) if e.code == ErrorCode::NotFoundOrHidden
+        ),
+        "GetWorkflowDraft attend NotFoundOrHidden après le refus, reçu {error:?}"
+    );
+
+    drop(client);
+    daemon
+        .shutdown_graceful("F006 missing version refused")
+        .await
+        .unwrap();
+}
