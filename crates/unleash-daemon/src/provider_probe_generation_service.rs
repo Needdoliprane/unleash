@@ -300,12 +300,16 @@ where
         caller,
         &activity,
         move |store, command, caller| {
-            Ok(place(store, command, caller)?.map(|(evidence, execute)| PlacedGeneration {
-                evidence,
-                prepare: Some(move |_: &ManagedGenerationAdmission, _: &AuthorizationDecision| {
-                    Ok(execute)
+            Ok(
+                place(store, command, caller)?.map(|(evidence, execute)| PlacedGeneration {
+                    evidence,
+                    prepare: Some(
+                        move |_: &ManagedGenerationAdmission, _: &AuthorizationDecision| {
+                            Ok(execute)
+                        },
+                    ),
                 }),
-            }))
+            )
         },
         |execute: E, admission, dispatch, handoff| execute(admission, dispatch, handoff),
     )

@@ -686,7 +686,10 @@ fn run_start_job_with_fixture(
         &fixture.caller,
         &activity,
         move |store, command, caller| {
-            if store.read_waiting_managed_generation(command, caller)?.is_none() {
+            if store
+                .read_waiting_managed_generation(command, caller)?
+                .is_none()
+            {
                 return Ok(None);
             }
             let listener = ManagedProviderListener {
@@ -696,7 +699,9 @@ fn run_start_job_with_fixture(
             let evidence =
                 store.stage_managed_provider_generation_placement(command, caller, listener)?;
             assert!(
-                store.read_waiting_managed_generation(command, caller)?.is_none(),
+                store
+                    .read_waiting_managed_generation(command, caller)?
+                    .is_none(),
                 "the probe must have its proof before the placement adapter returns"
             );
             assert!(placement.set(evidence).is_ok());
