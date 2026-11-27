@@ -203,14 +203,18 @@ async fn route() -> Route {
 }
 
 async fn route_with_role_policy(policy_id: Option<&'static str>) -> Route {
+    route_with_role_policy_and_config(policy_id, DaemonConfig::default()).await
+}
+
+async fn route_with_role_policy_and_config(
+    policy_id: Option<&'static str>,
+    mut config: DaemonConfig,
+) -> Route {
     let data = unleash_testkit::local_test_dir("f003-bundle-data").unwrap();
     let rendezvous = unleash_testkit::local_test_dir("f003-bundle-rdv").unwrap();
     std::fs::set_permissions(rendezvous.path(), PermissionsExt::from_mode(0o700)).unwrap();
-    let config = DaemonConfig {
-        data_root: Some(data.path().to_owned()),
-        rendezvous_dir: Some(rendezvous.path().to_owned()),
-        ..DaemonConfig::default()
-    };
+    config.data_root = Some(data.path().to_owned());
+    config.rendezvous_dir = Some(rendezvous.path().to_owned());
     let seed_dir = data.path().to_owned();
     let (mut create, caller) = tokio::task::spawn_blocking(move || seed(&seed_dir, policy_id))
         .await
@@ -2055,6 +2059,109 @@ async fn t_f003_005_assignment_ipc_publishes_eligibility_for_its_queued_invocati
             .is_some_and(|entry| entry.eligibility_evidence.is_some()),
         "AssignTask yielded no eligibility evidence for {id} after {OBSERVATION_TIMEOUT:?}. Final scheduler candidate {candidate:?}, observation revision {observations}"
     );
+}
+
+// T-F003-005 — Le reçu arrive pendant l'observation, qui garde le permis IPC.
+#[tokio::test]
+async fn t_f003_005_assignment_observation_holds_its_ipc_mutation_permit() {
+    use std::time::Duration;
+    use unleash_store::{CutpointObserver, StoreCutpoint};
+    use unleash_testkit::{Cutpoint, CutpointBarrier, CutpointController};
+
+    struct PreparationCutpoint(CutpointController);
+
+    impl CutpointObserver for PreparationCutpoint {
+        fn hit(&self, point: StoreCutpoint) -> Result<(), StoreError> {
+            if point == StoreCutpoint::C10aAfterPrepPin {
+                self.0
+                    .hit(Cutpoint::C10a)
+                    .map_err(|error| StoreError::CutpointInjected {
+                        cutpoint: Cutpoint::C10a.as_str().to_owned(),
+                        message: error.to_string(),
+                    })?;
+            }
+            Ok(())
+        }
+    }
+
+    struct ReleaseObservationPause(Arc<CutpointBarrier>);
+
+    impl Drop for ReleaseObservationPause {
+        fn drop(&mut self) {
+            self.0.release();
+        }
+    }
+
+    const POLICY: &str = "policy.assignment-observation-backpressure";
+    const WAIT: Duration = Duration::from_secs(3);
+    let cutpoints = CutpointController::new();
+    let config = DaemonConfig {
+        max_in_flight_mutations: 1,
+        store_overrides: crate::StoreOverrides {
+            cutpoints: Some(Arc::new(PreparationCutpoint(cutpoints.clone()))),
+            ..crate::StoreOverrides::default()
+        },
+        ..DaemonConfig::default()
+    };
+    let mut route = route_with_role_policy_and_config(Some(POLICY), config).await;
+    let preferred = configured_profile_reference(&mut route.client, &route.assign, PROFILE).await;
+    select_assignment_profile(&mut route, 0x5f03_0040, 0, &preferred).await;
+    publish_policy_version(
+        &mut route,
+        0x5f03_0041,
+        1,
+        POLICY,
+        &json!([preferred]),
+        &json!({
+            "max_llm_calls": 0,
+            "max_output_tokens": 0,
+            "max_cost_microusd": 0,
+            "max_duration_seconds": 60,
+        }),
+    )
+    .await;
+
+    // AssignTask prepares the context and bundle before the observer prepares its evidence.
+    let observation_hit = cutpoints.hit_count(Cutpoint::C10a) + 3;
+    let pause = ReleaseObservationPause(
+        cutpoints
+            .arm_barrier_on_hit(Cutpoint::C10a, observation_hit, Duration::from_secs(10))
+            .unwrap(),
+    );
+    let receipt = tokio::time::timeout(WAIT, route.client.send_command(&route.assign))
+        .await
+        .expect("AssignTask must answer independently of the paused observation")
+        .unwrap();
+    assert_eq!(receipt.state, ReceiptState::Accepted);
+    let barrier = Arc::clone(&pause.0);
+    tokio::task::spawn_blocking(move || barrier.wait_arrived(1, WAIT))
+        .await
+        .unwrap()
+        .expect("the observation must reach its preparation cutpoint");
+
+    let while_paused = tokio::time::timeout(WAIT, route.client.send_command(&route.assign)).await;
+    drop(pause);
+
+    let semaphore = Arc::clone(&route.daemon.test_runtime_state().in_flight_mutations);
+    let released = tokio::time::timeout(WAIT, semaphore.acquire_owned())
+        .await
+        .expect("finishing the observation must release the mutation permit")
+        .unwrap();
+    drop(released);
+    let replay = tokio::time::timeout(WAIT, route.client.send_command(&route.assign))
+        .await
+        .unwrap()
+        .unwrap();
+    finish(route).await;
+
+    let while_paused = while_paused.expect("a saturated mutation must answer without waiting");
+    assert!(
+        matches!(&while_paused, Err(ClientError::Remote(error))
+            if error.code == ErrorCode::ResourceBusy
+                && error.reason_code == Some(ReasonCode::Backpressure)),
+        "the paused observation must retain the IPC permit, got {while_paused:?}"
+    );
+    assert_eq!(replay, receipt);
 }
 
 // T-F003-005 — La politique publiée à zéro appel rend les quotas fournisseur inapplicables.
