@@ -276,7 +276,7 @@ fn e2e_m1_restore_preserves_lineage_receipt_and_prevents_second_effect() {
     let post_receipt = runtime
         .block_on(source_client.send_command(&pinned))
         .unwrap();
-    assert_eq!(post_receipt.state, ReceiptState::Accepted);
+    assert_eq!(post_receipt.state, ReceiptState::Completed);
     assert_eq!(projects(&run_cli_json(&socket, &["snapshot"])).len(), 2);
     let source_inspection = run_cli_json(&socket, &["receipt", &pinned.command_id.to_string()]);
     assert_eq!(text_at(&source_inspection, "/lineage_status"), "current");

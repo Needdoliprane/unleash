@@ -436,7 +436,12 @@ async fn configure_nominal_fixture(
             .await
             .expect("setup command deadline")
             .expect("setup command accepted");
-        assert_eq!(receipt.state, ReceiptState::Accepted);
+        let expected_state = if cmd.command_type == "CreateProject" {
+            ReceiptState::Completed
+        } else {
+            ReceiptState::Accepted
+        };
+        assert_eq!(receipt.state, expected_state);
     }
     let project_snapshot = tokio::time::timeout(
         DEADLINE,

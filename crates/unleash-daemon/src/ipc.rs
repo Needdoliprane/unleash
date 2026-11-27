@@ -2385,7 +2385,7 @@ fn prepare_create_project(
             envelope: cmd,
             target_aggregate: AggregateKind::Project,
             operation_id: None,
-            receipt_state: ReceiptState::Accepted,
+            receipt_state: ReceiptState::Completed,
             result_ref: None,
             retention_days_override: None,
             fence_assertion: None,
