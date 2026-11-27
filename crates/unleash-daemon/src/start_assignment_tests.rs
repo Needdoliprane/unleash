@@ -1655,7 +1655,6 @@ async fn legacy_forbidden_task(route: &Route) -> Uuid {
 // la plus serrée l'emporte.
 #[tokio::test]
 async fn bundle_limits_intersect_the_configured_profile_with_the_pinned_policy() {
-    const POLICY: &str = "policy.limits";
     const TIGHT_PROFILE: Uuid = Uuid::from_u128(0x5a60);
     let bounds = json!({"max_llm_calls":4,"max_output_tokens":4096,"max_cost_microusd":250_000,
         "max_duration_seconds":30});
