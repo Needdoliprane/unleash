@@ -185,11 +185,11 @@ pub struct FollowedCommand {
 }
 
 impl FollowedCommand {
-    /// Marque de la ligne de la mission : la demande tant que son issue n'est pas connue.
+    /// Marque de la ligne de mission indiquant la demande suivie et son issue connue.
     fn request_marker(&self) -> String {
         match &self.outcome {
             CommandOutcome::AwaitingReceipt | CommandOutcome::Receipted(_) => {
-                self.action.request_label().to_owned()
+                self.outcome.label(self.action)
             }
             CommandOutcome::Refused(_) => format!("{} refusée", self.action.request_noun()),
             CommandOutcome::OutcomeUnknown { .. } => String::from("issue incertaine"),
