@@ -12,8 +12,8 @@ use std::{os::unix::fs::PermissionsExt, path::Path, sync::Arc};
 use serde_json::{Value, json};
 use unleash_client::{ClientConfig, ClientError, UnleashClient};
 use unleash_domain::{
-    ActorId, AgentId, CommandId, InvocationId, MissionId, ProjectId, RequestId, Revision,
-    RunId, Sha256Digest, StepId, TaskId,
+    ActorId, AgentId, CommandId, InvocationId, MissionId, ProjectId, RequestId, Revision, RunId,
+    Sha256Digest, StepId, TaskId,
 };
 use unleash_platform::{current_boot_identity, effective_uid};
 use unleash_protocol::{
@@ -21,7 +21,7 @@ use unleash_protocol::{
     ReasonCode, ReceiptState, RetryClass, canonical_sha256, canonicalize_to_vec,
 };
 use unleash_store::{
-    CallerAuthority, InitialContextPlan, PreparedTaskAssignment, PrepareObjectRequest,
+    CallerAuthority, InitialContextPlan, PrepareObjectRequest, PreparedTaskAssignment,
     PublishObjectReferenceRequest, StoreConfig, StoreError, UnleashStore, WriteCriticality,
 };
 use uuid::Uuid;
@@ -52,9 +52,8 @@ fn seed(data: &Path, policy_id: Option<&str>) -> (CommandEnvelope, CallerAuthori
         unleash_domain::AgentLevel::N,
         |workflow, _, _| {
             if policy_id.is_some() {
-                *workflow
-                    .pointer_mut("/bindings/developer/role/id")
-                    .unwrap() = json!(ROLE_WITH_POLICY);
+                *workflow.pointer_mut("/bindings/developer/role/id").unwrap() =
+                    json!(ROLE_WITH_POLICY);
             }
         },
     );
@@ -1171,9 +1170,11 @@ async fn assert_materialized_bundle(
             })
             .unwrap();
         let bundle: Value =
-            serde_json::from_slice(&store.read_verified_object_bytes(bundle_hash).unwrap()).unwrap();
+            serde_json::from_slice(&store.read_verified_object_bytes(bundle_hash).unwrap())
+                .unwrap();
         let context: Value =
-            serde_json::from_slice(&store.read_verified_object_bytes(context_hash).unwrap()).unwrap();
+            serde_json::from_slice(&store.read_verified_object_bytes(context_hash).unwrap())
+                .unwrap();
         (bundle, context, context_hash, expected)
     })
     .await
@@ -1182,7 +1183,10 @@ async fn assert_materialized_bundle(
         bundle.get("role_version_id"),
         Some(&json!(ROLE_WITH_POLICY_VERSION))
     );
-    assert_eq!(bundle.get("trigger_event_id"), Some(&json!(expected.trigger)));
+    assert_eq!(
+        bundle.get("trigger_event_id"),
+        Some(&json!(expected.trigger))
+    );
     assert_eq!(
         bundle.get("requested_model_profile_digest"),
         Some(preferred.get("digest").unwrap())
@@ -1526,9 +1530,7 @@ fn copy_row(
         .collect::<Vec<_>>()
         .join(",");
     let mut values: Vec<rusqlite::types::Value> = {
-        let mut select = tx.prepare(&format!(
-            "SELECT {names} FROM {table} WHERE \"{key}\"=?1"
-        ))?;
+        let mut select = tx.prepare(&format!("SELECT {names} FROM {table} WHERE \"{key}\"=?1"))?;
         let mut rows = select.query([from])?;
         let row = rows.next()?.expect("the copied ledger row exists");
         (0..columns.len())
@@ -1636,10 +1638,7 @@ async fn legacy_forbidden_task(route: &Route) -> Uuid {
                     "task_id",
                     &assign.aggregate_id.to_string(),
                     &task_id,
-                    &[
-                        ("run_id", run_id.as_str()),
-                        ("step_id", step_id.as_str()),
-                    ],
+                    &[("run_id", run_id.as_str()), ("step_id", step_id.as_str())],
                 )?;
                 Ok(())
             })
@@ -1685,17 +1684,21 @@ async fn assert_bundle_limits(
     }
     let preferred = configured_profile_reference(&mut route.client, &route.assign, profile).await;
     select_assignment_profile(&mut route, first, 0, &preferred).await;
-    publish_policy_version(&mut route, first + 1, 1, POLICY, &json!([preferred]), bounds).await;
+    publish_policy_version(
+        &mut route,
+        first + 1,
+        1,
+        POLICY,
+        &json!([preferred]),
+        bounds,
+    )
+    .await;
     let (_, observed) = assigned_invocation(&mut route, first + 2).await;
     let hash = observed["effective_bundle_hash"].as_str().unwrap();
     let bundle = stored_document(&route.daemon, hash).await;
     assert_eq!(bundle["role_model_policy"]["limits"], *bounds);
     let limits = &bundle["limits"];
-    for field in [
-        "max_llm_calls",
-        "max_output_tokens",
-        "max_cost_microusd",
-    ] {
+    for field in ["max_llm_calls", "max_output_tokens", "max_cost_microusd"] {
         assert_eq!(limits[field], bounds[field], "{field}");
     }
     assert_eq!(limits["max_duration_seconds"], json!(expected_seconds));
@@ -1723,7 +1726,10 @@ async fn revoked_role_policy_version_refuses_assignment_before_bundle_and_invoca
         retained["policy_version_ref"],
         json!(publication.result_ref.as_deref().unwrap())
     );
-    assert_eq!(retained["command_receipt_id"], json!(publication.receipt_id));
+    assert_eq!(
+        retained["command_receipt_id"],
+        json!(publication.receipt_id)
+    );
     assert_eq!(retained["principal_id"], json!(route.caller.actor_id));
     assert_eq!(
         retained["revocation"]["command_receipt_id"],
