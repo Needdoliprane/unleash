@@ -814,7 +814,7 @@ it("T-F005-001 (renderer) — actualise la liste ouverte après confirmation de 
     let phase: "empty" | "prepared" | "running" = "empty";
     let getReads = 0;
     let startRequested = false;
-    let startReadRequested = false;
+    let startReads = 0;
     const listPhases: string[] = [];
     let finishCreation: ((result: QueryResponse) => void) | undefined;
     let finishStart: ((result: QueryResponse) => void) | undefined;
@@ -887,8 +887,16 @@ it("T-F005-001 (renderer) — actualise la liste ouverte après confirmation de 
                     getReads += 1;
                     if (getReads === 1) return creationRead;
                     if (startRequested) {
-                        startReadRequested = true;
-                        return startRead;
+                        startReads += 1;
+                        if (startReads === 1) return startRead;
+                        phase = "running";
+                        const running = {
+                            ...prepared,
+                            run_id: submittedRun,
+                            state: "running",
+                            revision: 3,
+                        };
+                        return Promise.resolve(atSequence(response(running), 15));
                     }
                     return Promise.resolve(
                         atSequence(response({ ...prepared, run_id: submittedRun }), 13),
@@ -929,7 +937,9 @@ it("T-F005-001 (renderer) — actualise la liste ouverte après confirmation de 
     expect(await listing.findByText("Aucun run sur cette page.")).toBeVisible();
     await fillRunPreparation(user);
     await user.click(screen.getByRole("button", { name: "Préparer le run" }));
-    await waitFor(() => expect(getReads).toBe(1));
+    await waitFor(() => {
+        expect(getReads).toBe(1);
+    });
     expect(listPhases).toEqual(["empty"]);
     const createdRun = submittedRun;
     const resolveCreation = finishCreation;
@@ -944,7 +954,9 @@ it("T-F005-001 (renderer) — actualise la liste ouverte après confirmation de 
     const created = within(await screen.findByRole("region", { name: "Run créé" }));
     expect(created.getByText(createdRun)).toBeVisible();
     const currentList = () => within(screen.getByRole("region", { name: "Runs du projet" }));
-    await waitFor(() => expect(currentList().getByText(createdRun)).toBeVisible());
+    await waitFor(() => {
+        expect(currentList().getByText(createdRun)).toBeVisible();
+    });
     expect(currentList().getByText("Préparé")).toBeVisible();
     expect(listPhases).toContain("prepared");
 
@@ -953,24 +965,25 @@ it("T-F005-001 (renderer) — actualise la liste ouverte après confirmation de 
     const startButton = await detail.findByRole("button", { name: "Démarrer le run" });
     const beforeStartReadCount = listPhases.length;
     await user.click(startButton);
-    await waitFor(() => expect(startReadRequested).toBe(true));
+    await waitFor(() => {
+        expect(startReads).toBe(1);
+    });
     expect(listPhases).toHaveLength(beforeStartReadCount);
     const resolveStart = finishStart;
     if (resolveStart === undefined) {
         throw new Error("Lecture de confirmation de démarrage indisponible.");
     }
     await act(async () => {
-        phase = "running";
-        resolveStart(
-            atSequence(
-                response({ ...prepared, run_id: createdRun, state: "running", revision: 2 }),
-                14,
-            ),
-        );
+        resolveStart(atSequence(response({ ...prepared, run_id: createdRun, revision: 2 }), 14));
         await startRead;
     });
+    expect(listPhases).toHaveLength(beforeStartReadCount);
+    expect(detail.getByText("Préparé")).toBeVisible();
+    await user.click(detail.getByRole("button", { name: "Relire le résultat du démarrage" }));
     expect(await detail.findByText("En cours")).toBeVisible();
-    await waitFor(() => expect(currentList().getByText("En cours")).toBeVisible());
+    await waitFor(() => {
+        expect(currentList().getByText("En cours")).toBeVisible();
+    });
     expect(currentList().getByText(createdRun)).toBeVisible();
     expect(listPhases.slice(beforeStartReadCount)).toContain("running");
     expect(invoke.mock.calls.filter(([command]) => command === "op_create_run")).toHaveLength(1);
