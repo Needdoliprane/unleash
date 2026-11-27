@@ -262,6 +262,192 @@ fn t_f012_015_managed_generation_observed_success_commits_once_through_its_port(
     verify_managed_generation_profile(&store, &clock, &caller, mandate)
 }
 
+// T-F012-015 / REQ-MODEL-015 — le succès natif dispose de l'admission exacte une seule fois.
+#[test]
+fn t_f012_015_managed_generation_success_releases_its_execution_once()
+-> Result<(), Box<dyn std::error::Error>> {
+    use unleash_domain::ActionState::{Dispatching, ObservedSuccess};
+
+    let (store, _root, clock, caller, pool, mandate) = setup(ProviderDialectKind::OllamaChat);
+    let (handoff, request) = authorized_generation_fixture(&store, &caller, mandate)?;
+    let (permit, request, native, intent_digest) =
+        dispatch_generation_fixture(&store, &handoff, request)?;
+    let admission = handoff.commit.as_ref();
+    let probe = handoff.inputs.probe.context.probe_id;
+    let action = native.action_id;
+    let read_execution = || read_generation_execution(&store, probe, admission);
+
+    let before = store.execution_admission_snapshot(pool)?;
+    let [active] = before.active.as_slice() else {
+        return Err("expected one admitted fixture probe".into());
+    };
+    assert_eq!(active.unit, AdmissionUnit::Probe(probe));
+    assert_eq!(active.reservation_id, admission.reservation_id);
+    assert_eq!(before.pool.current_occupation, 1);
+    let revision = i64::try_from(admission.revision.as_u64())?;
+    assert_eq!(
+        read_execution()?,
+        ProbeExecution {
+            state: "admitted".to_owned(),
+            revision,
+            lease_state: "held".to_owned(),
+            reservation_state: "held".to_owned(),
+            released_at_ms: None,
+        }
+    );
+    let before_action = store
+        .inspect_broker_action(action)?
+        .ok_or("missing probe action")?;
+    assert_eq!(before_action.state, Dispatching);
+    assert_eq!(before_action.dispatch_id, Some(permit.dispatch_id()));
+    assert_eq!(count_observations(&store, action)?, 0);
+
+    clock.advance_ms(1);
+    let released_at_ms = store.config().clock.now_ms().as_i64();
+    let success = generation_observation(
+        &store,
+        &request,
+        &native,
+        intent_digest,
+        ObservedSuccess,
+        Some(native.outcome_digest),
+    );
+    let commit = store.commit_managed_generation_observation(
+        &permit,
+        success.clone(),
+        Some(native.clone()),
+    )?;
+    assert!(!commit.replayed);
+    let observed = store
+        .inspect_broker_action(action)?
+        .ok_or("missing observed probe action")?;
+    assert_eq!(observed.state, ObservedSuccess);
+    assert_eq!(observed.last_event_cursor, commit.event_cursor);
+    let completed = read_execution()?;
+    assert_eq!(
+        completed,
+        ProbeExecution {
+            state: "ended".to_owned(),
+            revision: revision + 1,
+            lease_state: "released".to_owned(),
+            reservation_state: "released".to_owned(),
+            released_at_ms: Some(released_at_ms),
+        },
+        "the committed observation must close its probe and release its lease and slot"
+    );
+    let after = store.execution_admission_snapshot(pool)?;
+    assert!(after.active.is_empty());
+    assert_eq!(after.pool.current_occupation, 0);
+
+    clock.advance_ms(1);
+    let replay = store.commit_managed_generation_observation(&permit, success, Some(native))?;
+    assert!(replay.replayed);
+    assert_eq!(replay.event_cursor, commit.event_cursor);
+    assert_eq!(replay.revision, commit.revision);
+    assert_eq!(count_observations(&store, action)?, 1);
+    assert_eq!(read_execution()?, completed);
+    let replayed = store.execution_admission_snapshot(pool)?;
+    assert_eq!(replayed.source_revision, after.source_revision);
+    assert_eq!(replayed.active, after.active);
+    assert_eq!(replayed.pool, after.pool);
+    Ok(())
+}
+
+// T-F012-015 / REQ-MODEL-015 — un reçu ne peut pas attester un fait encore à venir.
+#[test]
+fn t_f012_015_managed_generation_completion_requires_fact_before_receipt()
+-> Result<(), Box<dyn std::error::Error>> {
+    use unleash_domain::ActionState::{Dispatching, ObservedSuccess};
+
+    let (store, _root, clock, caller, pool, mandate) = setup(ProviderDialectKind::OllamaChat);
+    let (handoff, request) = authorized_generation_fixture(&store, &caller, mandate)?;
+    let (permit, request, mut native, intent_digest) =
+        dispatch_generation_fixture(&store, &handoff, request)?;
+    let probe = handoff.inputs.probe.context.probe_id;
+    let admission = handoff.commit.as_ref();
+    let action = native.action_id;
+    let before_action = store
+        .inspect_broker_action(action)?
+        .ok_or("missing probe action")?;
+    assert_eq!(before_action.state, Dispatching);
+    let before_execution = read_generation_execution(&store, probe, admission)?;
+    assert_eq!(before_execution.state, "admitted");
+    assert_eq!(before_execution.lease_state, "held");
+    assert_eq!(before_execution.reservation_state, "held");
+    let before_pool = store.execution_admission_snapshot(pool)?;
+    assert_eq!(before_pool.pool.current_occupation, 1);
+
+    // Le reçu précède le fait, lui-même antérieur à l'instant du writer.
+    clock.advance_ms(1);
+    let success = generation_observation(
+        &store,
+        &request,
+        &native,
+        intent_digest,
+        ObservedSuccess,
+        Some(native.outcome_digest),
+    );
+    clock.advance_ms(1);
+    native.observed_at_ms = store.config().clock.now_ms();
+    clock.advance_ms(1);
+
+    let result = store.commit_managed_generation_observation(&permit, success, Some(native));
+    assert!(
+        matches!(&result, Err(StoreError::EvidenceUnavailable(_))),
+        "a receipt preceding its native observation must be refused: {result:?}"
+    );
+    assert_eq!(count_observations(&store, action)?, 0);
+    assert_eq!(store.inspect_broker_action(action)?, Some(before_action));
+    assert_eq!(
+        read_generation_execution(&store, probe, admission)?,
+        before_execution
+    );
+    let after_pool = store.execution_admission_snapshot(pool)?;
+    assert_eq!(after_pool.source_revision, before_pool.source_revision);
+    assert_eq!(after_pool.active, before_pool.active);
+    assert_eq!(after_pool.pool, before_pool.pool);
+    Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ProbeExecution {
+    state: String,
+    revision: i64,
+    lease_state: String,
+    reservation_state: String,
+    released_at_ms: Option<i64>,
+}
+
+fn read_generation_execution(
+    store: &UnleashStore,
+    probe: ProviderProbeId,
+    admission: &unleash_store::AdmissionCommit,
+) -> Result<ProbeExecution, StoreError> {
+    store.read_snapshot(|conn, _| {
+        Ok(conn.query_row(
+            "SELECT p.state, p.revision, l.state, r.state, r.released_at_ms
+             FROM provider_probes p
+             JOIN resource_leases l ON l.owner_type='provider_probe' AND l.owner_id=p.probe_id
+             JOIN capacity_reservations r ON r.owner_type='provider_probe' AND r.owner_id=p.probe_id
+             WHERE p.probe_id=?1 AND l.lease_id=?2 AND r.reservation_id=?3",
+            rusqlite::params![
+                probe.to_string(),
+                admission.lease.lease_id.to_string(),
+                admission.reservation_id.to_string(),
+            ],
+            |row| {
+                Ok(ProbeExecution {
+                    state: row.get(0)?,
+                    revision: row.get(1)?,
+                    lease_state: row.get(2)?,
+                    reservation_state: row.get(3)?,
+                    released_at_ms: row.get(4)?,
+                })
+            },
+        )?)
+    })
+}
+
 // T-F012-015 / AC-F012-015 / REQ-MODEL-015 — la projection repose sur les liaisons
 // existantes et relit le même fait dans une base V020.
 #[test]
@@ -371,20 +557,27 @@ fn verify_managed_generation_profile(
 }
 
 /// Permis de transport, requête autorisée, fait natif synthétique et intention de la génération.
+type DispatchedGeneration = (
+    unleash_store::ManagedGenerationDispatchPermit,
+    BrokerPhaseRequest,
+    ManagedGenerationObservation,
+    Sha256Digest,
+);
+
 fn dispatched_generation(
     store: &UnleashStore,
     caller: &CallerAuthority,
     mandate: unleash_domain::ReceiptId,
-) -> Result<
-    (
-        unleash_store::ManagedGenerationDispatchPermit,
-        BrokerPhaseRequest,
-        ManagedGenerationObservation,
-        Sha256Digest,
-    ),
-    Box<dyn std::error::Error>,
-> {
+) -> Result<DispatchedGeneration, Box<dyn std::error::Error>> {
     let (handoff, request) = authorized_generation_fixture(store, caller, mandate)?;
+    dispatch_generation_fixture(store, &handoff, request)
+}
+
+fn dispatch_generation_fixture(
+    store: &UnleashStore,
+    handoff: &unleash_store::ManagedGenerationAdmission,
+    request: BrokerPhaseRequest,
+) -> Result<DispatchedGeneration, Box<dyn std::error::Error>> {
     let action = handoff.inputs.probe.context.action_id;
     let intent_digest = store
         .inspect_broker_action(action)?
