@@ -139,6 +139,7 @@ pub use provider_probe_connect_observation::{
     CommitProviderConnectObservation, ConnectCertificateValidation, ProviderConnectObservation,
 };
 pub use provider_probe_generation::AuthenticatedGenerationPreparation;
+pub use provider_probe_generation::authorizing::ManagedGenerationAuthorizing;
 pub use provider_probe_generation::dispatch::{
     ManagedGenerationDispatchPermit, ManagedGenerationObservation, ManagedOllamaTransport,
 };

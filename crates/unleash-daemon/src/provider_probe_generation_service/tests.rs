@@ -1,6 +1,6 @@
 //! Managed generation decision on a local `SQLite` ledger (REQ-MODEL-013/015).
 
-use super::{authorize_admitted_generation, authorizing};
+use super::{authorizing, decision::authorize_admitted_generation};
 use crate::auth::{AuthenticatedSession, Capability};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -61,7 +61,7 @@ fn t_f012_015_admitted_generation_authorizes_the_original_sqlite_evaluation() ->
     assert_eq!(before.state, ActionState::Authorizing);
     assert!(before.dispatch_id.is_none());
 
-    runtime.block_on(authorize_admitted_generation(Arc::clone(&store), &admission))?;
+    runtime.block_on(authorize_admitted_generation(&store, &Arc::new(admission)))?;
 
     let after = store
         .inspect_broker_action(action)?

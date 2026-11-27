@@ -157,13 +157,8 @@ pub(crate) fn start(
     });
 }
 
+// Exercise the decision independently until the normal continuation can also dispatch or dispose.
 #[cfg(test)]
-fn authorize_admitted_generation(
-    _store: Arc<UnleashStore>,
-    _admission: &unleash_store::ManagedGenerationAdmission,
-) -> std::future::Ready<Result<(), StoreError>> {
-    std::future::ready(Ok(()))
-}
-
+mod decision;
 #[cfg(test)]
 mod tests;

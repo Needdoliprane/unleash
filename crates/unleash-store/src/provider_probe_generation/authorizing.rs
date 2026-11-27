@@ -1,18 +1,26 @@
-//! Adopt the exact request manifest with the first durable broker phase.
+//! Journal the original generation intent and the admitted broker decision.
 
-use rusqlite::Transaction;
-use unleash_domain::{ProviderProbeId, Revision, TimestampMs};
+use std::{fmt, sync::atomic::Ordering};
+
+use rusqlite::{OptionalExtension, Transaction, params};
+use unleash_domain::{ActionState, ProviderProbeId, Revision, TimestampMs};
 use unleash_protocol::{
     CommandEnvelope, ReceiptState, canonical_sha256, compute_command_digest_v2,
+    provider_probe::OllamaChatPlacement,
 };
 
 use crate::commands::{DaemonStateRow, read_daemon_state_conn};
 use crate::{
-    BrokerPhase, BrokerPhaseCommit, BrokerPhaseRequest, CallerAuthority, PolicyIsolationMode,
-    PreparedProviderProbe, StoreCutpoint, StoreError, UnleashStore, WriteCriticality,
+    AdmissionCommit, BrokerActionSnapshot, BrokerEvaluation, BrokerIntent, BrokerPhase,
+    BrokerPhaseCommit, BrokerPhaseRequest, CallerAuthority, ManagedGenerationAdmission,
+    ManagedOllamaTransport, PolicyIsolationMode, PolicySummary, PreparedProviderProbe, StoreConfig,
+    StoreCutpoint, StoreError, UnleashStore, WriteCriticality,
 };
 
-use super::{adopt_candidate, hidden, limits, publish, resolve_tx, retire_candidates, unavailable};
+use super::{
+    adopt_candidate, hidden, limits, placement::admitted_chat_inputs_at_state, publish, resolve_tx,
+    retire_candidates, unavailable,
+};
 
 pub(super) fn read_bound_record(
     tx: &Transaction<'_>,
@@ -182,5 +190,212 @@ impl UnleashStore {
                 .hit(StoreCutpoint::C3AfterBrokerIntentCommit)?;
         }
         Ok(committed)
+    }
+}
+
+/// An admitted generation's original broker intent and its effective policy.
+///
+/// Use this projection to journal the decision for one live admission.
+pub struct ManagedGenerationAuthorizing {
+    admission: AdmissionCommit,
+    action: BrokerActionSnapshot,
+    evaluation: BrokerEvaluation,
+    intent: BrokerIntent,
+    policy: PolicySummary,
+    probe: PreparedProviderProbe,
+    placement: OllamaChatPlacement,
+    transport: ManagedOllamaTransport,
+}
+
+impl fmt::Debug for ManagedGenerationAuthorizing {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ManagedGenerationAuthorizing")
+            .field("action_id", &self.action.action_id)
+            .field("evaluation_id", &self.evaluation.evaluation_id)
+            .field("revision", &self.action.revision)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ManagedGenerationAuthorizing {
+    /// Complete intent persisted by the original `Authorizing` phase.
+    pub const fn intent(&self) -> &BrokerIntent {
+        &self.intent
+    }
+
+    /// The exact, still-pending evaluation.
+    pub const fn evaluation(&self) -> BrokerEvaluation {
+        self.evaluation
+    }
+
+    /// Action revision at which the decision may be written.
+    pub const fn revision(&self) -> Revision {
+        self.action.revision
+    }
+
+    /// Policy and Guard configuration revalidated against the prepared context.
+    pub const fn policy(&self) -> &PolicySummary {
+        &self.policy
+    }
+
+    /// The retained model policy and locality for the admitted probe.
+    pub const fn probe(&self) -> &PreparedProviderProbe {
+        &self.probe
+    }
+}
+
+fn authorizing_unavailable() -> StoreError {
+    unavailable("phase Authorizing du probe managé indisponible ou divergente")
+}
+
+fn read_original_intent(
+    tx: &Transaction<'_>,
+    daemon: &DaemonStateRow,
+    action: &BrokerActionSnapshot,
+) -> Result<(BrokerIntent, BrokerEvaluation), StoreError> {
+    if action.state != ActionState::Authorizing
+        || action.revision != Revision::INITIAL.next()
+        || action.dispatch_id.is_some()
+    {
+        return Err(authorizing_unavailable());
+    }
+    let encoded: String = tx
+        .query_row(
+            "SELECT i.intent_json FROM broker_intents i
+             JOIN broker_evaluations e USING(action_id)
+             WHERE i.action_id=?1 AND e.evaluation_id=?2 AND e.ordinal=1
+               AND e.state='authorizing' AND e.previous_evaluation_id IS NULL
+               AND NOT EXISTS(SELECT 1 FROM action_dispatches d WHERE d.action_id=i.action_id)",
+            params![action.action_id.to_string(), action.evaluation_id.to_string()],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or_else(authorizing_unavailable)?;
+    let intent: BrokerIntent = serde_json::from_str(&encoded)?;
+    if intent.action_id != action.action_id
+        || intent.intent_digest != action.intent_digest
+        || intent.lineage_fence != action.fence
+    {
+        return Err(authorizing_unavailable());
+    }
+    crate::broker_writer::validate_manifest(&intent)?;
+    crate::provider_probes::validate_intent(tx, daemon, &intent)?;
+    let evaluation = BrokerEvaluation {
+        evaluation_id: action.evaluation_id,
+        previous_evaluation_id: None,
+    };
+    let original = BrokerPhaseRequest {
+        authority_generation: daemon.authority_generation,
+        expected_revision: Revision::INITIAL,
+        evaluation,
+        phase: BrokerPhase::Authorizing {
+            intent: intent.clone(),
+        },
+    };
+    let commit = crate::broker_writer::lookup_phase_record(tx, daemon, &original)?
+        .ok_or_else(authorizing_unavailable)?;
+    if commit.revision != action.revision || commit.event_cursor != action.last_event_cursor {
+        return Err(authorizing_unavailable());
+    }
+    Ok((intent, evaluation))
+}
+
+fn read_managed_authorizing(
+    tx: &Transaction<'_>,
+    config: &StoreConfig,
+    now: TimestampMs,
+    admission: AdmissionCommit,
+) -> Result<ManagedGenerationAuthorizing, StoreError> {
+    let inputs = admitted_chat_inputs_at_state(
+        tx,
+        config,
+        now,
+        &admission,
+        true,
+        ActionState::Authorizing,
+    )?;
+    let transport = inputs.managed_transport.ok_or_else(authorizing_unavailable)?;
+    let daemon = read_daemon_state_conn(tx)?;
+    let action = crate::broker_writer::inspect_action_conn(tx, inputs.probe.context.action_id)?
+        .ok_or_else(authorizing_unavailable)?;
+    let (intent, evaluation) = read_original_intent(tx, &daemon, &action)?;
+    let policy = crate::policies_secrets::read_policy_summary_conn(tx, intent.project_id)?;
+    Ok(ManagedGenerationAuthorizing {
+        admission,
+        action,
+        evaluation,
+        intent,
+        policy,
+        probe: inputs.probe,
+        placement: inputs.transport_placement,
+        transport,
+    })
+}
+
+impl UnleashStore {
+    /// Project the original `Authorizing` and current policy for this exact managed admission.
+    ///
+    /// # Errors
+    /// Refuses stale admission, expired or divergent placement, or a non-pending action.
+    pub fn read_managed_generation_authorizing(
+        &self,
+        admission: &ManagedGenerationAdmission,
+    ) -> Result<ManagedGenerationAuthorizing, StoreError> {
+        let config = self.config().clone();
+        let commit = admission.commit.as_ref().clone();
+        let current = self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+            read_managed_authorizing(tx, &config, now, commit)
+        })?;
+        if current.probe != admission.inputs.probe
+            || current.placement != admission.inputs.transport_placement
+            || Some(current.transport) != admission.inputs.managed_transport
+        {
+            return Err(authorizing_unavailable());
+        }
+        Ok(current)
+    }
+
+    /// Commit exactly one broker decision after revalidating the managed admission in the writer.
+    ///
+    /// # Errors
+    /// Refuses any other phase, an expired or divergent handoff, and an already-decided action.
+    pub fn commit_managed_generation_authorization(
+        &self,
+        pending: &ManagedGenerationAuthorizing,
+        request: BrokerPhaseRequest,
+    ) -> Result<BrokerPhaseCommit, StoreError> {
+        let BrokerPhase::Authorization {
+            action_id,
+            intent_digest,
+            ..
+        } = &request.phase
+        else {
+            return Err(authorizing_unavailable());
+        };
+        if *action_id != pending.action.action_id
+            || *intent_digest != pending.action.intent_digest
+            || request.evaluation != pending.evaluation
+            || request.expected_revision != pending.revision()
+        {
+            return Err(authorizing_unavailable());
+        }
+        let config = self.config().clone();
+        let admission = pending.admission.clone();
+        let original_action = pending.action.clone();
+        let original_transport = pending.transport;
+        self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+            let current = read_managed_authorizing(tx, &config, now, admission)?;
+            let checked_at = config.clock.now_ms();
+            if current.action != original_action
+                || current.transport != original_transport
+                || checked_at < now
+                || checked_at >= current.placement.valid_until_ms
+                || config.clock_uncertain.load(Ordering::Acquire)
+            {
+                return Err(authorizing_unavailable());
+            }
+            crate::broker_writer::commit_phase_tx(tx, &config, checked_at, &request)
+        })
     }
 }
