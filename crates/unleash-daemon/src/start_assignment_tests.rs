@@ -1,11 +1,5 @@
 //! IPC qualification of the first task's published context and assignment.
 
-#![expect(
-    clippy::unwrap_used,
-    clippy::panic,
-    reason = "Assertions on isolated workflow fixtures"
-)]
-
 use std::{os::unix::fs::PermissionsExt, path::Path, sync::Arc};
 
 use serde_json::{Value, json};
@@ -133,7 +127,7 @@ async fn configure_profile(
         "endpoint":"http://127.0.0.1:9/v1","model":format!("workflow-fixture-local-{}", current + 1),"locality":"local_only",
         "server_management":"user_managed","auth":{"kind":"none"},"pricing":{"kind":"none_local"},
         "limits":{"max_inflight":1,"connect_timeout_ms":2000,"queue_timeout_ms":1000,
-            "load_timeout_ms":180000,"first_token_timeout_ms":60000,"generation_timeout_ms":300000},
+            "load_timeout_ms":180_000,"first_token_timeout_ms":60000,"generation_timeout_ms":300_000},
         "declared_capabilities":["text"]
     }))).await.unwrap();
 }
@@ -334,9 +328,9 @@ async fn configured_profile_reference(
         .await
         .unwrap()
         .result;
-    assert_eq!(result["profile_id"], json!(profile_id));
-    assert_eq!(result["profile_version"], 1);
-    json!({"profile_id":profile_id,"profile_version":1,"digest":result["configuration_digest"]})
+    assert_eq!(result.get("profile_id"), Some(&json!(profile_id)));
+    assert_eq!(result.get("profile_version"), Some(&json!(1)));
+    json!({"profile_id":profile_id,"profile_version":1,"digest":result.get("configuration_digest").unwrap_or(&Value::Null)})
 }
 
 // T-F012-002 — Un binding de configuration garde la référence exacte du profil.
@@ -406,8 +400,8 @@ async fn persists_and_removes_a_versioned_skill_model_preference() {
         );
     }
     assert_eq!(
-        route.client.query(&read).await.unwrap().result["revision"],
-        0
+        route.client.query(&read).await.unwrap().result.get("revision"),
+        Some(&json!(0))
     );
 
     let receipt = route.client.send_command(&upsert).await.unwrap();
@@ -415,9 +409,10 @@ async fn persists_and_removes_a_versioned_skill_model_preference() {
     assert_eq!(receipt.new_revision, Revision::new(1));
     configure_profile(&mut route.client, &route.assign, PROFILE, 1).await;
     let settings = route.client.query(&read).await.unwrap().result;
-    assert_eq!(settings["revision"], 1);
-    let [active] = settings["model_selection_bindings"]
-        .as_array()
+    assert_eq!(settings.get("revision"), Some(&json!(1)));
+    let [active] = settings
+        .get("model_selection_bindings")
+        .and_then(Value::as_array)
         .unwrap()
         .as_slice()
     else {
@@ -471,9 +466,10 @@ async fn persists_and_removes_a_versioned_skill_model_preference() {
     let (daemon, mut client) = start(route.config).await;
     assert_eq!(client.send_command(&upsert).await.unwrap(), receipt);
     let settings = client.query(&read).await.unwrap().result;
-    assert_eq!(settings["revision"], 2);
-    let [original, removed] = settings["model_selection_bindings"]
-        .as_array()
+    assert_eq!(settings.get("revision"), Some(&json!(2)));
+    let [original, removed] = settings
+        .get("model_selection_bindings")
+        .and_then(Value::as_array)
         .unwrap()
         .as_slice()
     else {
@@ -536,15 +532,16 @@ async fn user_preferences_resolve_exact_skill_and_profile_namespaces_independent
             if error.reason_code == Some(ReasonCode::ModelConfigurationConflict)
     ));
     assert_eq!(
-        route.client.query(&read).await.unwrap().result["revision"],
-        0
+        route.client.query(&read).await.unwrap().result.get("revision"),
+        Some(&json!(0))
     );
     let permitted = configure(0x59c3, user_profile.clone());
     let receipt = route.client.send_command(&permitted).await.unwrap();
     assert_eq!(receipt.new_revision, Revision::new(1));
     let result = route.client.query(&read).await.unwrap().result;
-    let [binding] = result["model_selection_bindings"]
-        .as_array()
+    let [binding] = result
+        .get("model_selection_bindings")
+        .and_then(Value::as_array)
         .unwrap()
         .as_slice()
     else {
@@ -555,7 +552,10 @@ async fn user_preferences_resolve_exact_skill_and_profile_namespaces_independent
         json!({"kind":"global","owner_id":null})
     );
     assert_eq!(
-        binding["skill_ref"]["skill_scope"]["owner_id"],
+        binding
+            .pointer("/skill_ref/skill_scope/owner_id")
+            .cloned()
+            .unwrap_or(Value::Null),
         json!(route.assign.project_id)
     );
     assert_eq!(binding["preferred_profile_ref"], user_profile);
