@@ -32,8 +32,10 @@ use crate::leases::{
 };
 use crate::{StoreConfig, StoreError};
 
+mod invocation_eligibility;
 mod worker;
 
+pub use invocation_eligibility::INVOCATION_ELIGIBILITY_OBSERVER_PRINCIPAL;
 pub(crate) use worker::{
     WorkerContinuationLoss, claim_worker_launch, commit_worker_running,
     record_worker_continuation_lost,
@@ -393,12 +395,47 @@ fn eligibility_binding(
     )
 }
 
-fn verify_evidence(conn: &Connection, evidence: Uuid, binding: &str) -> Result<(), StoreError> {
-    let valid: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM evidence e JOIN principals p ON p.principal_id=e.producer_id JOIN object_records o ON o.object_hash=e.object_hash WHERE e.evidence_id=?1 AND e.kind='observation' AND e.snapshot_ref=?2 AND e.schema_version=1 AND e.availability='available' AND p.state='active' AND p.principal_kind IN ('service','system') AND o.state='live')", params![evidence.to_string(), binding], |row| row.get(0))?;
-    if !valid {
-        return Err(invalid("observation absente, périmée ou non attribuable"));
+fn verified_evidence_producer(
+    conn: &Connection,
+    evidence: Uuid,
+    binding: &str,
+) -> Result<String, StoreError> {
+    conn.query_row(
+        "SELECT e.producer_id FROM evidence e
+         JOIN principals p ON p.principal_id=e.producer_id
+         JOIN object_records o ON o.object_hash=e.object_hash
+         WHERE e.evidence_id=?1 AND e.kind='observation' AND e.snapshot_ref=?2
+           AND e.schema_version=1 AND e.availability='available'
+           AND p.state='active' AND p.principal_kind IN ('service','system') AND o.state='live'",
+        params![evidence.to_string(), binding],
+        |row| row.get(0),
+    )
+    .optional()?
+    .ok_or_else(|| invalid("observation absente, périmée ou non attribuable"))
+}
+
+fn verify_current_eligibility(
+    conn: &Connection,
+    candidate: &AdmissionCandidate,
+    daemon: &DaemonStateRow,
+    source_revision: Revision,
+    evidence: Uuid,
+) -> Result<(), StoreError> {
+    let producer = verified_evidence_producer(
+        conn,
+        evidence,
+        &eligibility_binding(candidate, daemon, source_revision),
+    )?;
+    if producer != INVOCATION_ELIGIBILITY_OBSERVER_PRINCIPAL {
+        return Ok(());
     }
-    Ok(())
+    // A reference can be retired without advancing the admission source clock.
+    if let AdmissionUnit::Invocation(invocation) = candidate.unit
+        && invocation_eligibility::assignment_references_are_live(conn, daemon, invocation)?
+    {
+        return Ok(());
+    }
+    Err(invalid("références de l'affectation non retenues"))
 }
 
 /// Projection interne réutilisée dans une lecture et dans le writer.
@@ -486,11 +523,7 @@ pub(crate) fn read_snapshot(
             evidence.filter(|(_, _, until)| *until > now.as_i64())
         {
             let id = uuid(&raw)?;
-            match verify_evidence(
-                conn,
-                id,
-                &eligibility_binding(&candidate, &daemon, source_revision),
-            ) {
+            match verify_current_eligibility(conn, &candidate, &daemon, source_revision, id) {
                 Ok(()) => {}
                 Err(StoreError::InvalidArgument { .. }) => {
                     queued.push(candidate);
@@ -702,7 +735,7 @@ pub(crate) fn record_eligibility(
     } else {
         tx.execute("INSERT INTO evidence(evidence_id,kind,snapshot_ref,object_hash,producer_id,observed_at_ms,schema_version,availability) VALUES(?1,'observation',?2,?3,?4,?5,1,'available')",params![observation.evidence_id.to_string(),binding,observation.object_hash.to_string(),observation.observer_principal_id,now.as_i64()])?;
     }
-    verify_evidence(
+    verified_evidence_producer(
         tx,
         observation.evidence_id,
         &eligibility_binding(&candidate, &daemon, observation.source_revision),
@@ -834,11 +867,7 @@ where
     let evidence = candidate
         .eligibility_evidence
         .ok_or_else(|| invalid("éligibilité non observée"))?;
-    verify_evidence(
-        tx,
-        evidence,
-        &eligibility_binding(candidate, &daemon, expected.inputs),
-    )?;
+    verify_current_eligibility(tx, candidate, &daemon, expected.inputs, evidence)?;
     if candidate.queued_at.is_none() {
         return Err(invalid("date de mise en file non attestée"));
     }
@@ -1240,7 +1269,7 @@ fn checkpoint_proofs(
         ));
     }
     for (role, id) in proofs {
-        verify_evidence(tx, id, &observation.evidence_binding(role))?;
+        verified_evidence_producer(tx, id, &observation.evidence_binding(role))?;
     }
     Ok(())
 }

@@ -384,6 +384,27 @@ impl DaemonHandle {
             .await
     }
 
+    #[cfg(test)]
+    pub(crate) async fn observe_invocation_admission_eligibility(
+        &self,
+        invocation: unleash_domain::InvocationId,
+    ) -> Result<Option<uuid::Uuid>, unleash_store::StoreError> {
+        let Some(runtime) = self.runtime.upgrade() else {
+            return Ok(None);
+        };
+        let Some(activity) = runtime.broker_activity.admit() else {
+            return Ok(None);
+        };
+        tokio::task::spawn_blocking(move || {
+            let _activity = activity;
+            runtime
+                .store
+                .observe_invocation_admission_eligibility(invocation)
+        })
+        .await
+        .map_err(|error| unleash_store::StoreError::StorageUnavailable(error.to_string()))?
+    }
+
     /// Déclenche un arrêt contrôlé et attend le rapport final de drainage.
     ///
     /// # Errors
@@ -607,6 +628,7 @@ impl UnleashDaemon {
             // Internal native observer. Facts bind this producer to the actual
             // authority/epoch, fresh claim and resource lease in the writer.
             for observer in [
+                unleash_store::admission::INVOCATION_ELIGIBILITY_OBSERVER_PRINCIPAL,
                 unleash_store::CONNECT_OBSERVER_PRINCIPAL,
                 unleash_store::INVENTORY_OBSERVER_PRINCIPAL,
                 unleash_store::PLACEMENT_OBSERVER_PRINCIPAL,

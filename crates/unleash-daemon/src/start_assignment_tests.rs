@@ -1959,6 +1959,239 @@ async fn queues_the_first_task_from_start_run_and_recovers_its_receipt() {
         .unwrap();
 }
 
+// T-F003-005 — La politique publiée à zéro appel rend les quotas fournisseur inapplicables.
+#[tokio::test]
+async fn t_f003_005_observes_eligibility_of_the_exact_queued_assignment() {
+    use unleash_store::AdmissionUnit;
+
+    const POLICY: &str = "policy.observed-eligibility";
+    let mut route = route_with_role_policy(Some(POLICY)).await;
+    let preferred = configured_profile_reference(&mut route.client, &route.assign, PROFILE).await;
+    select_assignment_profile(&mut route, 0x5f03_0010, 0, &preferred).await;
+    let bounds = json!({
+        "max_llm_calls": 0,
+        "max_output_tokens": 0,
+        "max_cost_microusd": 0,
+        "max_duration_seconds": 60,
+    });
+    let publication = publish_policy_version(
+        &mut route,
+        0x5f03_0011,
+        1,
+        POLICY,
+        &json!([preferred]),
+        &bounds,
+    )
+    .await;
+    let (invocation, queued) = assigned_invocation(&mut route, 0x5f03_0012).await;
+    assert_eq!(queued["state"], "queued");
+    let id: InvocationId = invocation.parse().unwrap();
+    let unit = AdmissionUnit::Invocation(id);
+    let bundle_hash = queued["effective_bundle_hash"].as_str().unwrap();
+    let bundle = stored_document(&route.daemon, bundle_hash).await;
+    assert_eq!(bundle["limits"], bounds);
+    assert_eq!(
+        bundle["requested_model_profile_digest"],
+        preferred["digest"]
+    );
+    assert_eq!(
+        bundle["role_model_policy"]["policy_version_ref"],
+        json!(publication.result_ref.as_deref().unwrap())
+    );
+    // La version 2 reste disponible pendant la vérification de la version 1 épinglée.
+    configure_profile(&mut route.client, &route.assign, PROFILE, 1).await;
+    let before = queued_observation_snapshot(&route.daemon, id).await;
+    let initial = before
+        .queued
+        .iter()
+        .find(|entry| entry.unit == unit)
+        .unwrap();
+    assert_eq!(initial.eligibility_evidence, None);
+
+    let store = Arc::clone(&route.daemon.test_runtime_state().store);
+    let profile_digest: Sha256Digest = preferred["digest"].as_str().unwrap().parse().unwrap();
+    let record = store.object_record(profile_digest).unwrap();
+    let path = store.config().artifacts_dir.join(record.relative_path);
+    let withheld = path.with_extension("withheld");
+    std::fs::rename(&path, &withheld).unwrap();
+    let unavailable = route
+        .daemon
+        .observe_invocation_admission_eligibility(id)
+        .await;
+    std::fs::rename(&withheld, &path).unwrap();
+    let unavailable: Option<Uuid> = unavailable.unwrap();
+    assert_eq!(unavailable, None);
+    let blocked = queued_observation_snapshot(&route.daemon, id).await;
+    assert_eq!(blocked.token.observations, before.token.observations);
+
+    let evidence: Option<Uuid> = route
+        .daemon
+        .observe_invocation_admission_eligibility(id)
+        .await
+        .unwrap();
+    let evidence = evidence.expect("the restored exact profile and active policy are observable");
+    let after = queued_observation_snapshot(&route.daemon, id).await;
+    let confirmed = after
+        .queued
+        .iter()
+        .find(|entry| entry.unit == unit)
+        .unwrap();
+    assert_eq!(confirmed.revision, initial.revision);
+    assert_eq!(confirmed.eligibility_evidence, Some(evidence));
+    assert!(after.token.observations.as_u64() > blocked.token.observations.as_u64());
+    let binding = format!(
+        "execution-eligibility:v1:agent_invocation:{id}:{}:{}:{}:{}",
+        confirmed.revision, after.authority_generation, after.daemon_epoch, after.source_revision
+    );
+    let object_hash = eligibility_object_hash(&store, evidence, &binding);
+    drop(store);
+    let proof = stored_document(&route.daemon, &object_hash).await;
+    assert_eq!(proof["invocation_id"], json!(id));
+    assert_eq!(proof["effective_bundle_hash"], json!(bundle_hash));
+    for field in [
+        "requested_model_profile_version_id",
+        "requested_model_profile_digest",
+        "allowed_model_policy_hash",
+    ] {
+        assert_eq!(proof[field], bundle[field]);
+    }
+
+    revoke_pinned_policy(&mut route, 0x5f03_0013, 2, POLICY).await;
+    let revoked: Option<Uuid> = route
+        .daemon
+        .observe_invocation_admission_eligibility(id)
+        .await
+        .unwrap();
+    assert_eq!(revoked, None);
+    let blocked = queued_observation_snapshot(&route.daemon, id).await;
+    assert_eq!(blocked.token.observations, after.token.observations);
+    assert!(
+        !blocked
+            .queued
+            .iter()
+            .any(|entry| entry.unit == unit && entry.eligibility_evidence.is_some())
+    );
+    finish(route).await;
+}
+
+// T-F003-005 — Le snapshot écarte une preuve dont le profil n'est plus retenu.
+#[tokio::test]
+async fn t_f003_005_scheduler_rejects_proof_after_profile_reference_retirement() {
+    use unleash_store::AdmissionUnit;
+
+    const POLICY: &str = "policy.retained-eligibility";
+    let mut route = route_with_role_policy(Some(POLICY)).await;
+    let preferred = configured_profile_reference(&mut route.client, &route.assign, PROFILE).await;
+    select_assignment_profile(&mut route, 0x5f03_0020, 0, &preferred).await;
+    publish_policy_version(
+        &mut route,
+        0x5f03_0021,
+        1,
+        POLICY,
+        &json!([preferred]),
+        &json!({
+            "max_llm_calls": 0,
+            "max_output_tokens": 0,
+            "max_cost_microusd": 0,
+            "max_duration_seconds": 60,
+        }),
+    )
+    .await;
+    let (invocation, queued) = assigned_invocation(&mut route, 0x5f03_0022).await;
+    let id: InvocationId = invocation.parse().unwrap();
+    let unit = AdmissionUnit::Invocation(id);
+    let bundle_hash = queued["effective_bundle_hash"].as_str().unwrap();
+    let bundle = stored_document(&route.daemon, bundle_hash).await;
+    let profile_digest: Sha256Digest = bundle["requested_model_profile_digest"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let evidence = route
+        .daemon
+        .observe_invocation_admission_eligibility(id)
+        .await
+        .unwrap()
+        .expect("the assigned profile is retained before the fixture change");
+    let before = queued_observation_snapshot(&route.daemon, id).await;
+    let observed = before
+        .queued
+        .iter()
+        .find(|entry| entry.unit == unit)
+        .unwrap();
+    assert_eq!(observed.eligibility_evidence, Some(evidence));
+
+    let store = Arc::clone(&route.daemon.test_runtime_state().store);
+    tokio::task::spawn_blocking(move || {
+        // AssignTask creates this reference without returning a producer handle.
+        let retired = store
+            .execute_in_writer_tx(WriteCriticality::Normal, move |db, _| {
+                Ok(db.execute(
+                    "UPDATE object_references
+                        SET state='tombstone',tombstone_reason='assignment profile reference retired'
+                      WHERE owner_kind='invocation' AND owner_id=?1
+                        AND source_field='requested_model_profile_version_id'
+                        AND object_hash=?2 AND state='live'",
+                    rusqlite::params![invocation, profile_digest.to_string()],
+                )?)
+            })
+            .unwrap();
+        assert_eq!(retired, 1);
+        drop(store.read_verified_object_bytes(profile_digest).unwrap());
+    })
+    .await
+    .unwrap();
+
+    let after = queued_observation_snapshot(&route.daemon, id).await;
+    finish(route).await;
+    let applicable = after
+        .queued
+        .iter()
+        .find(|entry| entry.unit == unit)
+        .and_then(|entry| entry.eligibility_evidence);
+    assert_eq!(
+        applicable, None,
+        "eligibility survived profile reference retirement (source revision {} -> {})",
+        before.source_revision, after.source_revision
+    );
+}
+
+async fn queued_observation_snapshot(
+    daemon: &DaemonHandle,
+    id: InvocationId,
+) -> unleash_store::ExecutionAdmissionSnapshot {
+    let store = Arc::clone(&daemon.test_runtime_state().store);
+    tokio::task::spawn_blocking(move || {
+        let pool = store.global_execution_pool_id().unwrap();
+        assert_eq!(
+            store
+                .read_snapshot(|db, _| Ok(invocation_admission_counts(db, id, pool)?))
+                .unwrap(),
+            ("queued".to_owned(), 0, 0, 0)
+        );
+        store.execution_admission_snapshot(pool).unwrap()
+    })
+    .await
+    .unwrap()
+}
+
+fn eligibility_object_hash(store: &UnleashStore, evidence: Uuid, binding: &str) -> String {
+    store
+        .read_snapshot(|db, _| {
+            Ok(db.query_row(
+                "SELECT e.object_hash FROM evidence e
+                 JOIN admission_eligibility_observations a USING(evidence_id)
+                 JOIN object_references r ON r.object_hash=e.object_hash
+                       AND r.owner_kind='evidence' AND r.owner_id=e.evidence_id AND r.state='live'
+                 WHERE e.evidence_id=?1 AND e.snapshot_ref=?2 AND e.kind='observation'
+                       AND a.urgency='ordinary'",
+                rusqlite::params![evidence.to_string(), binding],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap()
+}
+
 // T-F003-005 — Tour nominal avec une observation d'éligibilité synthétique.
 #[tokio::test]
 async fn t_f003_005_daemon_turn_admits_the_queued_assignment() {

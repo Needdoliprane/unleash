@@ -118,6 +118,14 @@ pub(crate) fn queued_bundle_allows_admission(
         Err(StoreError::EvidenceUnavailable(_) | StoreError::NotFound(_)) => return Ok(false),
         Err(error) => return Err(error),
     };
+    retained_bundle_policy_is_active(conn, &bundle, project)
+}
+
+pub(crate) fn retained_bundle_policy_is_active(
+    conn: &Connection,
+    bundle: &Value,
+    project: Option<ProjectId>,
+) -> Result<bool, StoreError> {
     let Some(fields) = bundle.as_object() else {
         return Ok(false);
     };
