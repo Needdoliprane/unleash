@@ -281,3 +281,76 @@ fn t_f005_001_list_runs_page_matches_the_wire_contract() {
     assert_eq!(ended, expected);
     assert!(validator.is_valid(&ended));
 }
+
+#[test]
+fn t_f005_001_list_runs_dto_rejects_invalid_pages() {
+    let validator = definition_validator("workflow_run_list_response");
+    let mut response: Value = serde_json::from_str(&dossier(RESPONSE_FIXTURE)).unwrap();
+    let page = response.get("result").unwrap().clone();
+    let entry = page.pointer("/items/0").unwrap();
+
+    let mut missing_cursor = page.clone();
+    missing_cursor.as_object_mut().unwrap().remove("next_cursor");
+    let mut invalid_pages = vec![("curseur absent", missing_cursor)];
+    for (case, pointer, value) in [
+        ("curseur vide", "/next_cursor", json!("")),
+        ("curseur avec ponctuation", "/next_cursor", json!("a.b")),
+        ("curseur non ASCII", "/next_cursor", json!("été")),
+        ("curseur de 513 octets", "/next_cursor", json!("a".repeat(513))),
+        ("page vide avec curseur", "/items", json!([])),
+        ("page de 101 entrées", "/items", json!(vec![entry.clone(); 101])),
+        (
+            "projet nul",
+            "/project_id",
+            json!("00000000-0000-0000-0000-000000000000"),
+        ),
+        ("version vide", "/items/0/workflow_version_id", json!("")),
+        (
+            "révision au-delà de la borne",
+            "/items/0/revision",
+            json!(9_007_199_254_740_992_u64),
+        ),
+    ] {
+        let mut invalid = page.clone();
+        replace(&mut invalid, pointer, value);
+        invalid_pages.push((case, invalid));
+    }
+
+    let mut accepted = Vec::new();
+    for (case, invalid) in invalid_pages {
+        replace(&mut response, "/result", invalid.clone());
+        assert!(!validator.is_valid(&response), "le schéma accepte {case}");
+        if serde_json::from_value::<RunPage>(invalid).is_ok() {
+            accepted.push(case);
+        }
+    }
+    assert!(accepted.is_empty(), "le DTO accepte ces cas invalides {accepted:?}");
+}
+
+#[test]
+fn t_f005_001_list_runs_dto_preserves_valid_page_boundaries() {
+    let validator = definition_validator("workflow_run_list_response");
+    let mut response: Value = serde_json::from_str(&dossier(RESPONSE_FIXTURE)).unwrap();
+    let mut first = response.pointer("/result/items/0").unwrap().clone();
+    replace(&mut first, "/revision", json!(0));
+    let mut last = first.clone();
+    replace(&mut last, "/revision", json!(9_007_199_254_740_991_u64));
+
+    for (case, items, cursor) in [
+        ("page de fin vide", json!([]), Value::Null),
+        ("page de fin non vide", json!([first.clone()]), Value::Null),
+        ("curseur d'un octet", json!([first]), json!("_")),
+        (
+            "page de taille maximale",
+            json!(vec![last; 100]),
+            json!("AZaz09-_".repeat(64)),
+        ),
+    ] {
+        replace(&mut response, "/result/items", items);
+        replace(&mut response, "/result/next_cursor", cursor);
+        assert!(validator.is_valid(&response), "le schéma refuse {case}");
+        let expected = response.get("result").unwrap();
+        let decoded: RunPage = serde_json::from_value(expected.clone()).unwrap();
+        assert_eq!(&serde_json::to_value(decoded).unwrap(), expected, "{case}");
+    }
+}
