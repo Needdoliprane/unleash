@@ -1,8 +1,11 @@
-//! Journal the admitted probe's decision and dispatch through the ordinary action broker.
+//! Journal the admitted probe's decision, dispatch and native observation.
 
 use std::{
     collections::BTreeSet,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -18,11 +21,15 @@ use unleash_action_broker::{
     NormalizedResourceRef, ScopeKind, StrictNoneAcceptedObligationChecker, SystemClockAndTimer,
     compute_effective_authority,
 };
-use unleash_domain::{ActionId, Revision};
+use unleash_domain::{ActionId, ClockPort, DispatchId, Revision, Sha256Digest};
+use unleash_model_router::ollama::OllamaOutcome;
+use unleash_model_router::ollama_transport::{
+    OllamaChatError, OllamaChatObservation, OllamaChatObservationPort,
+};
 use unleash_store::{
     BrokerPhase, BrokerPhaseRequest, GuardPolicyMode, GuardTransport, ManagedGenerationAdmission,
-    ManagedGenerationAuthorizing, ManagedGenerationDispatchPermit, PROVIDER_PROBE_VERB,
-    PolicyIsolationMode, StoreError, UnleashStore,
+    ManagedGenerationAuthorizing, ManagedGenerationDispatchPermit, ManagedGenerationObservation,
+    PROVIDER_PROBE_VERB, PolicyIsolationMode, StoreError, UnleashStore,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -35,10 +42,17 @@ pub(super) enum GenerationDecisionError {
     Task(#[from] tokio::task::JoinError),
 }
 
+pub(super) struct GenerationAuthorization {
+    pub(super) broker: ActionBroker,
+    pub(super) authority: EffectiveAuthority,
+    pub(super) outcome: AuthorizationOutcome,
+    pub(super) transport: Arc<GenerationTransportHandoff>,
+}
+
 pub(super) async fn authorize_admitted_generation(
     store: &Arc<UnleashStore>,
     admission: &Arc<ManagedGenerationAdmission>,
-) -> Result<(ActionBroker, EffectiveAuthority, AuthorizationOutcome), GenerationDecisionError> {
+) -> Result<GenerationAuthorization, GenerationDecisionError> {
     let reader = Arc::clone(store);
     let handoff = Arc::clone(admission);
     let original =
@@ -51,11 +65,16 @@ pub(super) async fn authorize_admitted_generation(
     let policy = initial_policy(&original)?;
     let authority = effective_authority(&original, &intent, policy.isolation_mode)?;
     let evaluation = original.evaluation();
+    let transport = Arc::new(GenerationTransportHandoff {
+        clock: Arc::clone(&store.config().clock),
+        clock_uncertain: Arc::clone(&store.config().clock_uncertain),
+        continuation: Mutex::new(GenerationContinuation::default()),
+    });
     let journal = Arc::new(GenerationDecisionJournal {
         store: Arc::clone(store),
         original: Arc::new(original),
         admission: Arc::clone(admission),
-        continuation: Arc::new(Mutex::new(GenerationContinuation::default())),
+        transport: Arc::clone(&transport),
         pending: PendingAuthorization {
             evaluation: AuthorizationEvaluation {
                 evaluation_id: evaluation.evaluation_id,
@@ -85,7 +104,12 @@ pub(super) async fn authorize_admitted_generation(
         policy,
     )?;
     let outcome = broker.authorize_action(intent, &authority).await?;
-    Ok((broker, authority, outcome))
+    Ok(GenerationAuthorization {
+        broker,
+        authority,
+        outcome,
+        transport,
+    })
 }
 
 fn initial_policy(
@@ -167,15 +191,109 @@ struct GenerationDecisionJournal {
     store: Arc<UnleashStore>,
     original: Arc<ManagedGenerationAuthorizing>,
     admission: Arc<ManagedGenerationAdmission>,
-    continuation: Arc<Mutex<GenerationContinuation>>,
+    transport: Arc<GenerationTransportHandoff>,
     pending: PendingAuthorization,
 }
 
 #[derive(Default)]
 struct GenerationContinuation {
     decision_revision: Option<Revision>,
-    // The executor will take ownership of the exact permit after the broker's append succeeds.
-    dispatch_permit: Option<ManagedGenerationDispatchPermit>,
+    dispatch: Option<GenerationDispatch>,
+}
+
+enum GenerationDispatch {
+    Committed(ManagedGenerationDispatchPermit),
+    Claimed {
+        permit: ManagedGenerationDispatchPermit,
+        native: Option<ManagedGenerationObservation>,
+    },
+}
+
+pub(super) struct GenerationTransportHandoff {
+    clock: Arc<dyn ClockPort>,
+    clock_uncertain: Arc<AtomicBool>,
+    continuation: Mutex<GenerationContinuation>,
+}
+
+impl GenerationTransportHandoff {
+    /// Consume the permission to send, keeping the original permit for the journal.
+    /// The router callback supplies these fields from `ManagedOllamaDispatch`.
+    pub(super) fn claim_dispatch(
+        &self,
+        action_id: ActionId,
+        dispatch_id: DispatchId,
+        request_digest: Sha256Digest,
+    ) -> Result<(), OllamaChatError> {
+        let mut continuation = self
+            .continuation
+            .lock()
+            .map_err(|_| OllamaChatError::Unavailable)?;
+        match continuation.dispatch.take() {
+            Some(GenerationDispatch::Committed(permit))
+                if matches_dispatch_permit(&permit, action_id, dispatch_id, request_digest)
+                    && !self.clock_uncertain.load(Ordering::Acquire)
+                    && self.clock.now_ms() < permit.expires_at() =>
+            {
+                continuation.dispatch = Some(GenerationDispatch::Claimed { permit, native: None });
+                Ok(())
+            }
+            other => {
+                continuation.dispatch = other;
+                Err(OllamaChatError::Unavailable)
+            }
+        }
+    }
+}
+
+fn matches_dispatch_permit(
+    permit: &ManagedGenerationDispatchPermit,
+    action_id: ActionId,
+    dispatch_id: DispatchId,
+    request_digest: Sha256Digest,
+) -> bool {
+    permit.commit().action_id == action_id
+        && permit.dispatch_id() == dispatch_id
+        && permit.transport_digest() == request_digest
+}
+
+impl OllamaChatObservationPort for GenerationTransportHandoff {
+    fn persist<'a>(
+        &'a self,
+        observation: &'a OllamaChatObservation,
+        _outcome: &'a OllamaOutcome,
+    ) -> BoxFuture<'a, Result<(), OllamaChatError>> {
+        Box::pin(async move {
+            let mut continuation = self
+                .continuation
+                .lock()
+                .map_err(|_| OllamaChatError::Unavailable)?;
+            let Some(GenerationDispatch::Claimed { permit, native }) =
+                continuation.dispatch.as_mut()
+            else {
+                return Err(OllamaChatError::Unavailable);
+            };
+            if native.is_some()
+                || !matches_dispatch_permit(
+                    permit,
+                    observation.action_id,
+                    observation.dispatch_id,
+                    observation.request_digest,
+                )
+            {
+                return Err(OllamaChatError::Unavailable);
+            }
+            *native = Some(ManagedGenerationObservation {
+                schema_version: 1,
+                action_id: observation.action_id,
+                dispatch_id: observation.dispatch_id,
+                request_digest: observation.request_digest,
+                response_digest: observation.response_digest,
+                outcome_digest: observation.outcome_digest,
+                observed_at_ms: observation.observed_at_ms,
+            });
+            Ok(())
+        })
+    }
 }
 
 impl BrokerJournalPort for GenerationDecisionJournal {
@@ -199,7 +317,9 @@ impl BrokerJournalPort for GenerationDecisionJournal {
             let (evaluation, intent, phase) = crate::broker_journal::project(entry)?;
             if !matches!(
                 phase,
-                BrokerPhase::Authorization { .. } | BrokerPhase::Dispatch { .. }
+                BrokerPhase::Authorization { .. }
+                    | BrokerPhase::Dispatch { .. }
+                    | BrokerPhase::Observation { .. }
             ) || evaluation != self.original.evaluation()
                 || &intent != self.original.intent()
             {
@@ -209,9 +329,9 @@ impl BrokerJournalPort for GenerationDecisionJournal {
             let store = Arc::clone(&self.store);
             let original = Arc::clone(&self.original);
             let admission = Arc::clone(&self.admission);
-            let continuation = Arc::clone(&self.continuation);
+            let handoff = Arc::clone(&self.transport);
             tokio::task::spawn_blocking(move || {
-                let mut continuation = continuation.lock().map_err(|_| BrokerJournalError)?;
+                let mut continuation = handoff.continuation.lock().map_err(|_| BrokerJournalError)?;
                 let request = |phase, expected_revision| BrokerPhaseRequest {
                     authority_generation,
                     expected_revision,
@@ -226,7 +346,7 @@ impl BrokerJournalPort for GenerationDecisionJournal {
                         )
                         .map(|commit| continuation.decision_revision = Some(commit.revision)),
                     phase @ BrokerPhase::Dispatch { .. } => {
-                        if continuation.dispatch_permit.is_some() {
+                        if continuation.dispatch.is_some() {
                             return Err(BrokerJournalError);
                         }
                         let revision = continuation.decision_revision.ok_or(BrokerJournalError)?;
@@ -240,7 +360,27 @@ impl BrokerJournalPort for GenerationDecisionJournal {
                                 request(phase, revision),
                                 transport.request_digest,
                             )
-                            .map(|permit| continuation.dispatch_permit = Some(permit))
+                            .map(|permit| {
+                                continuation.dispatch =
+                                    Some(GenerationDispatch::Committed(permit));
+                            })
+                    }
+                    phase @ BrokerPhase::Observation { .. } => {
+                        let Some(GenerationDispatch::Claimed {
+                            permit,
+                            native: Some(fact),
+                        }) = continuation.dispatch.as_ref()
+                        else {
+                            return Err(BrokerJournalError);
+                        };
+                        // Retain the exact fact and permit for reconciliation after a writer error.
+                        store
+                            .commit_managed_generation_observation(
+                                permit,
+                                request(phase, permit.commit().revision),
+                                Some(fact.clone()),
+                            )
+                            .map(|_| ())
                     }
                     _ => return Err(BrokerJournalError),
                 };

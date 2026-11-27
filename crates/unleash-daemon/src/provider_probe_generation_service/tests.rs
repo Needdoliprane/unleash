@@ -1,6 +1,9 @@
 //! Managed generation decision on a local `SQLite` ledger (REQ-MODEL-013/015).
 
-use super::{authorizing, decision::authorize_admitted_generation};
+use super::{
+    authorizing,
+    decision::{GenerationAuthorization, GenerationTransportHandoff, authorize_admitted_generation},
+};
 use crate::auth::{AuthenticatedSession, Capability};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -17,7 +20,10 @@ use unleash_domain::{
     ActionId, ActionState, ActorId, CommandId, DataLocality, DispatchId, MicrosAmount,
     ProviderProbeId, ReceiptId, RequestId, Revision, Sha256Digest, TimestampMs,
 };
-use unleash_model_router::{ollama::OllamaStream, ollama_transport::OllamaChatObservation};
+use unleash_model_router::{
+    ollama::{OllamaOutcome, OllamaStream},
+    ollama_transport::{OllamaChatObservation, OllamaChatObservationPort},
+};
 use unleash_protocol::{
     ClientKind, CommandEnvelope, EventCursor, ProtocolVersion, ProviderTestLimits,
     ProviderTestPhase, ReceiptState, canonical_sha256,
@@ -94,7 +100,12 @@ fn t_f012_015_authorized_generation_commits_a_single_dispatch_before_executor() 
     let fixture = GenerationFixture::admitted()?;
     let store = &fixture.store;
     let action = fixture.admission.inputs.probe.context.action_id;
-    let (broker, authority, outcome) = fixture
+    let GenerationAuthorization {
+        broker,
+        authority,
+        outcome,
+        ..
+    } = fixture
         .runtime
         .block_on(authorize_admitted_generation(store, &fixture.admission))?;
     let AuthorizationOutcome::Authorized(decision) = outcome else {
@@ -146,7 +157,12 @@ fn t_f012_015_managed_generation_persists_the_exact_native_observation() -> Test
     let fixture = GenerationFixture::admitted()?;
     let store = &fixture.store;
     let action = fixture.admission.inputs.probe.context.action_id;
-    let (broker, authority, outcome) = fixture
+    let GenerationAuthorization {
+        broker,
+        authority,
+        outcome,
+        transport: handoff,
+    } = fixture
         .runtime
         .block_on(authorize_admitted_generation(store, &fixture.admission))?;
     let AuthorizationOutcome::Authorized(decision) = outcome else {
@@ -164,6 +180,7 @@ fn t_f012_015_managed_generation_persists_the_exact_native_observation() -> Test
         store: Arc::clone(store),
         authorized,
         transport_digest: transport.request_digest,
+        handoff,
         observation: Mutex::new(None),
     };
     let secrets = PlatformKeyringSecretStore::new(Arc::new(
@@ -297,6 +314,7 @@ struct GenerationObservationExecutor {
     store: Arc<UnleashStore>,
     authorized: BrokerActionSnapshot,
     transport_digest: Sha256Digest,
+    handoff: Arc<GenerationTransportHandoff>,
     observation: Mutex<Option<OllamaChatObservation>>,
 }
 
@@ -323,28 +341,40 @@ impl ActionExecutorPort for GenerationObservationExecutor {
                 matches!(checked, Ok(Ok(()))),
                 "the memory executor must see its durable marker: {checked:?}"
             );
-            let native = fixture_generation_observation(
+            let failed = |reason| ActionExecutionFailure::ConfirmedFailureNoEffect {
+                dispatch_id,
+                reason,
+            };
+            self.handoff
+                .claim_dispatch(intent.action_id, dispatch_id, digest)
+                .map_err(|error| failed(error.to_string()))?;
+            assert!(
+                self.handoff
+                    .claim_dispatch(intent.action_id, dispatch_id, digest)
+                    .is_err()
+            );
+            let (native, outcome) = fixture_generation_observation(
                 intent.action_id,
                 dispatch_id,
                 digest,
                 self.store.config().clock.now_ms(),
             )
-            .map_err(|error| ActionExecutionFailure::ConfirmedFailureNoEffect {
-                dispatch_id,
-                reason: error.to_string(),
-            })?;
+            .map_err(|error| failed(error.to_string()))?;
+            self.handoff
+                .persist(&native, &outcome)
+                .await
+                .map_err(|error| failed(error.to_string()))?;
+            assert!(self.handoff.persist(&native, &outcome).await.is_err());
             let result = ActionExecutionResult {
                 dispatch_id,
                 provider_request_id: None,
                 output_digest: native.outcome_digest,
                 observed_at_ms: native.observed_at_ms,
             };
-            let mut slot = self.observation.lock().map_err(|_| {
-                ActionExecutionFailure::ConfirmedFailureNoEffect {
-                    dispatch_id,
-                    reason: "fixture observation lock".into(),
-                }
-            })?;
+            let mut slot = self
+                .observation
+                .lock()
+                .map_err(|_| failed("fixture observation lock".into()))?;
             assert!(slot.replace(native).is_none());
             Ok(result)
         })
@@ -356,7 +386,7 @@ fn fixture_generation_observation(
     dispatch_id: DispatchId,
     request_digest: Sha256Digest,
     observed_at_ms: TimestampMs,
-) -> TestResult<OllamaChatObservation> {
+) -> TestResult<(OllamaChatObservation, OllamaOutcome)> {
     let response = concat!(
         r#"{"model":"inert-fixture","created_at":"2026-11-20T00:00:00Z","message":{"role":"assistant","content":"ok"},"done":true,"done_reason":"stop","eval_count":1}"#,
         "\n",
@@ -370,14 +400,17 @@ fn fixture_generation_observation(
         "dispatch_id":dispatch_id, "request_digest":request_digest,
         "response_digest":response_digest, "outcome":outcome,
     }))?;
-    Ok(OllamaChatObservation {
-        action_id,
-        dispatch_id,
-        request_digest,
-        response_digest,
-        outcome_digest,
-        observed_at_ms,
-    })
+    Ok((
+        OllamaChatObservation {
+            action_id,
+            dispatch_id,
+            request_digest,
+            response_digest,
+            outcome_digest,
+            observed_at_ms,
+        },
+        outcome,
+    ))
 }
 
 fn assert_dispatch_marker(
