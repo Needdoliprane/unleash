@@ -8,10 +8,10 @@ use std::sync::{Arc, Weak};
 use unleash_action_broker::{
     ActionBrokerError, ActionIntent, ActionProvenance, AuthorizationCause, AuthorizationDecision,
     AuthorizationOutcome, BoxFuture, BrokerJournalEntry, BrokerJournalError, BrokerJournalPort,
-    ExecutorKind, ObservationCause, SubjectKind,
+    EffectsClass, ExecutorKind, NormalizedResourceRef, ObservationCause, SubjectKind,
 };
-use unleash_domain::{ActionOrigin, ReceiptId, Revision};
-use unleash_protocol::canonical_sha256;
+use unleash_domain::{ActionOrigin, ActionState, ReceiptId, Revision};
+use unleash_protocol::{canonical_sha256, worktrees::is_worktree_branch_ref};
 use unleash_store::{
     BrokerActionReceipt, BrokerAuthorizationCause, BrokerAuthorizationDecision,
     BrokerAuthorizationFailure, BrokerAuthorizationOutcome, BrokerCause, BrokerEvaluation,
@@ -340,8 +340,21 @@ pub(crate) fn project(
             reason,
             ..
         } => {
+            // The local Git receipt preserves an unknown result. The executor's reason is transient.
+            let supported_receipt = match (source.effects_class, receipt.state) {
+                (EffectsClass::GitLocalWrite, ActionState::OutcomeUnknown) => {
+                    matches!(
+                        source.resource_refs.as_slice(),
+                        [NormalizedResourceRef::GitRef { repo, ref_name }]
+                            if repo.is_absolute() && is_worktree_branch_ref(ref_name)
+                    ) && receipt.output_digest.is_none()
+                        && receipt.remote_audit_ref.is_none()
+                        && !receipt.remote_audit_unavailable
+                }
+                _ => reason.is_none(),
+            };
             if !matches!(cause, ObservationCause::Execution)
-                || reason.is_some()
+                || !supported_receipt
                 || receipt.action_id != intent.action_id
                 || receipt.evaluation_id != evaluation.evaluation_id
             {
@@ -721,6 +734,97 @@ mod tests {
             project_terminal(&forged).is_err(),
             "reason omission cannot qualify success"
         );
+    }
+
+    #[test]
+    fn git_unknown_projection_checks_target_receipt_and_execution_cause() {
+        let (evaluation, mut intent) = fixture();
+        intent.verb = "git.update_ref".into();
+        intent.effects_class = EffectsClass::GitLocalWrite;
+        let target = NormalizedResourceRef::GitRef {
+            repo: "/synthetic-repository".into(),
+            ref_name: "refs/heads/integration-fixture".into(),
+        };
+        intent.resource_refs = vec![target.clone()];
+        let receipt = unleash_action_broker::ActionReceipt {
+            evaluation_id: evaluation.evaluation_id,
+            action_id: intent.action_id,
+            dispatch_id: unleash_domain::DispatchId::from_u128(100),
+            decision_ref: GuardDecisionRef::new("git-local-decision").unwrap(),
+            state: ActionState::OutcomeUnknown,
+            output_digest: None,
+            enforcement_refs: vec![],
+            remote_audit_ref: None,
+            remote_audit_unavailable: false,
+            observed_at_ms: TimestampMs::new(1234),
+        };
+        let observation = |intent, receipt, cause, reason| BrokerJournalEntry::Observation {
+            evaluation: evaluation.clone(),
+            intent,
+            receipt,
+            observation_revision: Revision::new(1),
+            cause,
+            reason,
+        };
+        let execution = |intent, receipt| {
+            observation(
+                intent,
+                receipt,
+                ObservationCause::Execution,
+                Some("EXECUTOR-TEXT-MUST-NOT-PERSIST".into()),
+            )
+        };
+        let (_, _, phase) = project(&execution(intent.clone(), receipt.clone())).unwrap();
+        let expected = super::receipt(&receipt);
+        assert!(matches!(
+            phase,
+            BrokerPhase::Observation { receipt, reason: None, .. } if receipt == expected
+        ));
+
+        for invalid in [
+            unleash_action_broker::ActionReceipt {
+                state: ActionState::ObservedSuccess,
+                ..receipt.clone()
+            },
+            unleash_action_broker::ActionReceipt {
+                output_digest: Some(intent.payload_digest),
+                ..receipt.clone()
+            },
+            unleash_action_broker::ActionReceipt {
+                remote_audit_ref: Some("synthetic-audit".into()),
+                ..receipt.clone()
+            },
+            unleash_action_broker::ActionReceipt {
+                remote_audit_unavailable: true,
+                ..receipt.clone()
+            },
+        ] {
+            assert!(project(&execution(intent.clone(), invalid)).is_err());
+        }
+        assert!(
+            project(&observation(
+                intent.clone(),
+                receipt.clone(),
+                ObservationCause::Reconciliation { evidence_ref: None },
+                None,
+            ))
+            .is_err()
+        );
+        let mut remote_effect = intent.clone();
+        remote_effect.effects_class = EffectsClass::GitRemote;
+        assert!(project(&execution(remote_effect, receipt.clone())).is_err());
+        for invalid_targets in [
+            vec![NormalizedResourceRef::GitRef {
+                repo: "/synthetic-repository".into(),
+                ref_name: "refs/tags/fixture".into(),
+            }],
+            vec![target.clone(), target],
+        ] {
+            intent.resource_refs = invalid_targets;
+            let entry =
+                observation(intent.clone(), receipt.clone(), ObservationCause::Execution, None);
+            assert!(project(&entry).is_err());
+        }
     }
 
     #[test]

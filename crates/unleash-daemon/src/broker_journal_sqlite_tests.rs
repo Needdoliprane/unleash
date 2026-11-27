@@ -9,6 +9,7 @@
 use super::SqliteBrokerJournal;
 use rusqlite::OptionalExtension;
 use std::collections::BTreeSet;
+use std::path::Path;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -18,13 +19,14 @@ use unleash_action_broker::{
     ActionBroker, ActionBrokerError, ActionExecutionFailure, ActionExecutionResult,
     ActionExecutorPort, ActionIntent, ActionProvenance, ActionSubject, AuthorityLayer,
     AuthorizationDecision, AuthorizationOutcome, BoxFuture, BrokerConfig, BrokerJournalEntry,
-    BrokerJournalError, BrokerJournalPort, EffectsClass, IsolationMode, IsolationRequirements,
-    LocalAuthorityFallbackPolicy, NormalizedResourceRef, ResolvedSecret, ScopeKind,
-    compute_effective_authority,
+    BrokerJournalError, BrokerJournalPort, EffectiveAuthority, EffectsClass, IsolationMode,
+    IsolationRequirements, LocalAuthorityFallbackPolicy, NormalizedResourceRef, ResolvedSecret,
+    ScopeKind, compute_effective_authority,
 };
 use unleash_domain::{
-    ActorId, DataLocality, DispatchId, Fence, IdGeneratorPort, LineageFence, ModelPolicy,
-    ReconcileStrategy, RequestId, Revision, Sha256Digest, TimestampMs,
+    ActionId, ActorId, AuthorityGeneration, CommandId, DataLocality, DispatchId, Fence,
+    IdGeneratorPort, LineageFence, ModelPolicy, ReceiptId, ReconcileStrategy, RequestId, Revision,
+    Sha256Digest, TimestampMs,
 };
 use unleash_protocol::{CommandEnvelope, ProtocolVersion, ReceiptState};
 use unleash_store::{
@@ -501,6 +503,82 @@ async fn sqlite_journal_commits_before_effect_and_restart_never_duplicates_dispa
     }
 }
 
+fn commit_settings_cause(
+    store: &UnleashStore,
+    authority_generation: AuthorityGeneration,
+    request_id: RequestId,
+    command_id: CommandId,
+) -> ReceiptId {
+    let actor = ActorId::new("p-sys").unwrap();
+    let payload = serde_json::json!({
+        "scope_kind": "user",
+        "scope_id": "default",
+        "patch": {"confirm_retention_shortening": false}
+    });
+    store
+        .commit_command(CommitCommandRequest {
+            actor_id: actor.clone(),
+            envelope: CommandEnvelope {
+                protocol_version: ProtocolVersion,
+                request_id,
+                command_id,
+                authority_generation,
+                actor_ref: None,
+                project_id: None,
+                aggregate_id: authority_generation.as_uuid(),
+                expected_revision: Revision::INITIAL,
+                command_type: "SetSettings".into(),
+                payload: payload.as_object().unwrap().clone(),
+            },
+            target_aggregate: AggregateKind::Settings,
+            operation_id: None,
+            receipt_state: ReceiptState::Accepted,
+            result_ref: None,
+            retention_days_override: None,
+            fence_assertion: None,
+            mutation: CommandMutation::SetSettings {
+                scope_kind: SettingsScopeKind::User,
+                scope_id: "default".into(),
+                caller: CallerAuthority {
+                    actor_id: actor,
+                    role: CallerRole::PolicyAdmin,
+                },
+                patch: SettingsPatch::default(),
+            },
+            events: Vec::new(),
+            capacity_reservations: Vec::new(),
+            budget_reservations: Vec::new(),
+        })
+        .unwrap()
+        .receipt()
+        .receipt_id
+}
+
+fn git_fixture_authority(repo: &Path, scope_revision: Revision, verb: &str) -> EffectiveAuthority {
+    compute_effective_authority(
+        None,
+        Revision::INITIAL,
+        scope_revision,
+        &[AuthorityLayer {
+            layer_name: "git-fixture".into(),
+            allowed_effects: Some(BTreeSet::from([EffectsClass::GitLocalWrite])),
+            denied_effects: BTreeSet::new(),
+            allowed_verbs: Some(BTreeSet::from([verb.into()])),
+            denied_verbs: BTreeSet::new(),
+            allowed_roots: Some(vec![repo.to_path_buf()]),
+            allowed_network_hosts: Some(BTreeSet::new()),
+            allowed_secret_refs: Some(BTreeSet::new()),
+            model_policy: ModelPolicy::Forbidden,
+            data_locality: DataLocality::LocalOnly,
+            isolation_mode: IsolationMode::Standard,
+            require_action_isolation: false,
+            max_scope_kind: ScopeKind::Global,
+            allow_delegation: false,
+            allow_cross_repository: false,
+        }],
+    )
+}
+
 #[tokio::test]
 async fn t_f010_009_persists_git_observation_unknown_after_reopen() {
     const VERB: &str = "git.update_ref";
@@ -520,80 +598,19 @@ async fn t_f010_009_persists_git_observation_unknown_after_reopen() {
         let row = store.daemon_state().unwrap();
         let fence = LineageFence::new(row.authority_generation, row.daemon_epoch, Fence::ZERO);
         store.register_principal("p-sys", "system", "p-sys").unwrap();
-        let actor = ActorId::new("p-sys").unwrap();
-        let payload = serde_json::json!({
-            "scope_kind": "user",
-            "scope_id": "default",
-            "patch": {"confirm_retention_shortening": false}
-        });
-        let cause = store
-            .commit_command(CommitCommandRequest {
-                actor_id: actor.clone(),
-                envelope: CommandEnvelope {
-                    protocol_version: ProtocolVersion,
-                    request_id: RequestId::from_u128(0xf010_0091),
-                    command_id: unleash_domain::CommandId::from_u128(0xf010_0092),
-                    authority_generation: row.authority_generation,
-                    actor_ref: None,
-                    project_id: None,
-                    aggregate_id: row.authority_generation.as_uuid(),
-                    expected_revision: Revision::INITIAL,
-                    command_type: "SetSettings".into(),
-                    payload: payload.as_object().unwrap().clone(),
-                },
-                target_aggregate: AggregateKind::Settings,
-                operation_id: None,
-                receipt_state: ReceiptState::Accepted,
-                result_ref: None,
-                retention_days_override: None,
-                fence_assertion: None,
-                mutation: CommandMutation::SetSettings {
-                    scope_kind: SettingsScopeKind::User,
-                    scope_id: "default".into(),
-                    caller: CallerAuthority {
-                        actor_id: actor,
-                        role: CallerRole::PolicyAdmin,
-                    },
-                    patch: SettingsPatch::default(),
-                },
-                events: Vec::new(),
-                capacity_reservations: Vec::new(),
-                budget_reservations: Vec::new(),
-            })
-            .unwrap();
-        (
-            store,
-            fence,
-            cause.receipt().receipt_id,
-            repo.canonicalize().unwrap(),
-        )
+        let cause = commit_settings_cause(
+            &store,
+            row.authority_generation,
+            RequestId::from_u128(0xf010_0091),
+            CommandId::from_u128(0xf010_0092),
+        );
+        (store, fence, cause, repo.canonicalize().unwrap())
     })
     .await
     .unwrap();
     let store = Arc::new(store);
     let scope_revision = Revision::new(1);
-    let authority = compute_effective_authority(
-        None,
-        Revision::INITIAL,
-        scope_revision,
-        &[AuthorityLayer {
-            layer_name: "git-fixture".into(),
-            allowed_effects: Some(BTreeSet::from([EffectsClass::GitLocalWrite])),
-            denied_effects: BTreeSet::new(),
-            allowed_verbs: Some(BTreeSet::from([VERB.into()])),
-            denied_verbs: BTreeSet::new(),
-            allowed_roots: Some(vec![repo.clone()]),
-            allowed_network_hosts: Some(BTreeSet::new()),
-            allowed_secret_refs: Some(BTreeSet::new()),
-            model_policy: ModelPolicy::Forbidden,
-            data_locality: DataLocality::LocalOnly,
-            isolation_mode: IsolationMode::Standard,
-            require_action_isolation: false,
-            max_scope_kind: ScopeKind::Global,
-            allow_delegation: false,
-            allow_cross_repository: false,
-        }],
-    );
+    let authority = git_fixture_authority(&repo, scope_revision, VERB);
     let executor = Arc::new(BrokerExecutionSpy::new());
     executor.set_next_execution_failure(SimulatedExecutionFailure::OutcomeUnknown {
         reason: CHECKOUT_CHANGED.into(),
@@ -660,7 +677,15 @@ async fn t_f010_009_persists_git_observation_unknown_after_reopen() {
     assert_eq!(executor.dispatch_count(), 1);
     let dispatch_id = executor.dispatches().first().unwrap().dispatch_id;
     drop(broker);
+    assert_git_unknown_after_reopen(store, action_id, dispatch_id, CHECKOUT_CHANGED).await;
+}
 
+async fn assert_git_unknown_after_reopen(
+    store: Arc<UnleashStore>,
+    action_id: ActionId,
+    dispatch_id: DispatchId,
+    executor_reason: &str,
+) {
     let (state, dispatches, events, observation, effects) = tokio::task::spawn_blocking(move || {
         let reopened = Arc::try_unwrap(store).unwrap().restart_same_lineage().unwrap();
         reopened.reconcile_recovered_actions_after_restart().unwrap();
@@ -718,7 +743,7 @@ async fn t_f010_009_persists_git_observation_unknown_after_reopen() {
             "ActionObserved",
         ]
     );
-    assert!(!observation.contains(CHECKOUT_CHANGED));
+    assert!(!observation.contains(executor_reason));
     let phase: serde_json::Value = serde_json::from_str(&observation).unwrap();
     let receipt = &phase["phase"]["receipt"];
     assert_eq!(receipt["dispatch_id"], dispatch_id.to_string());
@@ -762,18 +787,15 @@ async fn run_case(loss: Loss) {
         let ids = Arc::clone(&ids);
         let authority_generation = row.authority_generation;
         tokio::task::spawn_blocking(move || {
-            let actor = ActorId::new("p-sys").unwrap();
-            let payload = serde_json::json!({"scope_kind":"user", "scope_id":"default", "patch":{"confirm_retention_shortening":false}});
-            let request = CommitCommandRequest {
-                actor_id: actor.clone(),
-                envelope: CommandEnvelope { protocol_version: ProtocolVersion, request_id: RequestId::from_uuid(ids.new_uuid()), command_id: ids.new_command_id(), authority_generation, actor_ref: None, project_id: None, aggregate_id: authority_generation.as_uuid(), expected_revision: Revision::INITIAL, command_type: "SetSettings".into(), payload: payload.as_object().unwrap().clone() },
-                target_aggregate: AggregateKind::Settings, operation_id: None, receipt_state: ReceiptState::Accepted,
-                result_ref: None, retention_days_override: None, fence_assertion: None,
-                mutation: CommandMutation::SetSettings { scope_kind: SettingsScopeKind::User, scope_id: "default".into(), caller: CallerAuthority { actor_id: actor, role: CallerRole::PolicyAdmin }, patch: SettingsPatch::default() },
-                events: Vec::new(), capacity_reservations: Vec::new(), budget_reservations: Vec::new(),
-            };
-            store.commit_command(request).unwrap().receipt().receipt_id
-        }).await.unwrap()
+            commit_settings_cause(
+                &store,
+                authority_generation,
+                RequestId::from_uuid(ids.new_uuid()),
+                ids.new_command_id(),
+            )
+        })
+        .await
+        .unwrap()
     };
     let authority = compute_effective_authority(
         None,
