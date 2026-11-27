@@ -52,7 +52,7 @@ pub enum BackendUpdate {
     WorkflowDetail {
         /// Identité locale de la demande, pour écarter une réponse obsolète.
         ticket: u64,
-        /// Version retournée par GetRun et son watermark, ou cause du refus.
+        /// Version retournée par `GetRun` et son watermark, ou cause du refus.
         result: Result<(String, EventCursor), String>,
     },
     /// Coupure ou erreur de transport sans arrêter la TUI ni ses brouillons locaux.
