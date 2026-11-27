@@ -376,11 +376,7 @@ struct Executor<'a> {
 impl Executor<'_> {
     /// Échéance d'autorisation du dispatch : la plus proche de l'action et de
     /// la décision. Elle borne l'échange entier.
-    fn authority_expiry(
-        &self,
-        intent: &ActionIntent,
-        decision: &AuthorizationDecision,
-    ) -> TimestampMs {
+    fn authority_expiry(intent: &ActionIntent, decision: &AuthorizationDecision) -> TimestampMs {
         decision.expiry.map_or(intent.action_deadline, |expiry| {
             expiry.min(intent.action_deadline)
         })
@@ -388,7 +384,7 @@ impl Executor<'_> {
 
     /// L'autorisation du dispatch est encore vivante.
     fn authorized(&self, intent: &ActionIntent, decision: &AuthorizationDecision) -> bool {
-        self.clock.now_ms() < self.authority_expiry(intent, decision)
+        self.clock.now_ms() < Self::authority_expiry(intent, decision)
     }
 
     /// La preuve de placement est fraîche (REQ-MODEL-015). Elle conditionne
@@ -413,7 +409,7 @@ impl Executor<'_> {
         intent: &ActionIntent,
         decision: &AuthorizationDecision,
     ) -> Option<u64> {
-        self.authority_expiry(intent, decision)
+        Self::authority_expiry(intent, decision)
             .as_i64()
             .checked_sub(self.clock.now_ms().as_i64())
             .and_then(|remaining| u64::try_from(remaining).ok())
