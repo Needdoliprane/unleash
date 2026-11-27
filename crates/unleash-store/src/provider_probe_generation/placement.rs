@@ -333,7 +333,7 @@ fn observe_eligibility(
 ) -> Result<(), StoreError> {
     let pool = crate::budgets::tx_global_execution_pool_id(tx)?
         .ok_or_else(|| unavailable("pool exécution absent avant admission génération"))?;
-    let snapshot = crate::admission::read_snapshot(tx, pool, now)?;
+    let snapshot = crate::admission::read_snapshot(tx, config, pool, now)?;
     let unit = AdmissionUnit::Probe(fact.probe_id);
     let Some(candidate) = snapshot.queued.iter().find(|row| row.unit == unit) else {
         return Ok(()); // The exact placement may be replayed after admission.

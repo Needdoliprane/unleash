@@ -1275,7 +1275,7 @@ impl UnleashStore {
         pool_id: PoolId,
     ) -> Result<crate::ExecutionAdmissionSnapshot, StoreError> {
         self.read_snapshot(|conn, _| {
-            crate::admission::read_snapshot(conn, pool_id, self.config.clock.now_ms())
+            crate::admission::read_snapshot(conn, &self.config, pool_id, self.config.clock.now_ms())
         })
     }
 
