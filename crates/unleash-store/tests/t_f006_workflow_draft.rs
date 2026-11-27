@@ -29,8 +29,8 @@ use unleash_protocol::{
     },
 };
 use unleash_store::{
-    AggregateKind, BackupRetentionTier, CommandMutation, CommitCommandRequest, CommitOutcome,
-    CutpointObserver, EventAppendSpec, PrepareBackupRequest, ReadEventsOutcome,
+    AggregateKind, BackupRetentionTier, CallerAuthority, CommandMutation, CommitCommandRequest,
+    CommitOutcome, CutpointObserver, EventAppendSpec, PrepareBackupRequest, ReadEventsOutcome,
     ReceiptInspectionOutcome, StoreConfig, StoreCutpoint, StoreError, UnleashStore, WriteCriticality,
 };
 use unleash_testkit::local_test_dir;
@@ -454,6 +454,108 @@ fn t_f006_010_published_version_draft_preserves_origin_bytes_and_receipt_after_r
             .unwrap(),
         CommitOutcome::IdempotentReplay(receipt)
     );
+    store.shutdown().unwrap();
+}
+
+fn version_visibility_fixture(
+    dir: &Path,
+    visibility: &'static str,
+) -> (UnleashStore, CommandEnvelope, CallerAuthority, CreateRunSource) {
+    let (fixture, run, caller) = workflow_run::prepare(
+        StoreConfig::new(dir),
+        ActorId::new(OWNER).unwrap(),
+        AgentLevel::N,
+        |_, _, _| {},
+    );
+    let store = fixture.store;
+    let project = run.project_id.unwrap();
+    let digest = retain_fixture_publication_project(&store, project);
+    // La transition de la fixture conserve le projet de publication et son objet vivant.
+    let changed = store
+        .execute_in_writer_tx(WriteCriticality::Normal, move |tx, _| {
+            Ok(tx.execute(
+                "UPDATE workflow_versions SET visibility=?1
+                 WHERE workflow_version_id=?2 AND publication_project_id=?3
+                   AND content_hash=?4 AND visibility='published'",
+                rusqlite::params![
+                    visibility,
+                    workflow_run::PUBLISHED,
+                    project.to_string(),
+                    digest.to_string(),
+                ],
+            )?)
+        })
+        .unwrap();
+    assert_eq!(changed, 1);
+    let source = CreateRunSource::WorkflowVersion {
+        id: "workflow.merge-only".to_owned(),
+        version: 1,
+        digest,
+    };
+    let command = commit_envelope(
+        &store,
+        0x6664,
+        "CreateWorkflowDraft",
+        project,
+        DRAFT.as_uuid(),
+        Revision::INITIAL,
+        serde_json::from_value(json!({"source": &source})).unwrap(),
+    );
+    (store, command, caller, source)
+}
+
+// T-F006-010 / REQ-COMP-010
+#[test]
+fn t_f006_010_version_visibility_accepts_deprecated_source() {
+    let dir = local_test_dir("f006-derived-deprecated").unwrap();
+    let (store, command, caller, source) = version_visibility_fixture(dir.path(), "deprecated");
+    let project = command.project_id.unwrap();
+    let scope = HashSet::from([project]);
+    let CreateRunSource::WorkflowVersion { digest, .. } = &source;
+    let bytes = store.read_verified_object_bytes(*digest).unwrap();
+
+    let created = store
+        .create_workflow_draft_from_version(command.clone(), caller.clone(), Some(&scope))
+        .unwrap();
+    assert!(matches!(created, CommitOutcome::Committed(_)));
+    let receipt = created.receipt().clone();
+    assert_eq!(receipt.state, ReceiptState::Completed);
+    assert_eq!(receipt.aggregate_id, DRAFT.as_uuid());
+    assert_eq!(receipt.new_revision, Revision::new(1));
+
+    let store = store.restart_same_lineage().unwrap();
+    let read = store
+        .get_derived_workflow_draft_snapshot(DRAFT, project, Some(&scope))
+        .unwrap();
+    assert_eq!(read.value.draft.text.as_bytes(), bytes.as_slice());
+    assert_eq!(read.value.draft.text_hash, *digest);
+    assert_eq!(read.value.draft.revision, Revision::new(1));
+    assert_eq!(read.value.source, source);
+    assert_eq!(
+        store
+            .create_workflow_draft_from_version(command, caller, Some(&scope))
+            .unwrap(),
+        CommitOutcome::IdempotentReplay(receipt)
+    );
+    store.shutdown().unwrap();
+}
+
+// T-F006-010 / REQ-COMP-010
+#[test]
+fn t_f006_010_version_visibility_rejects_visible_revoked_source() {
+    let dir = local_test_dir("f006-derived-revoked").unwrap();
+    let (store, command, caller, _) = version_visibility_fixture(dir.path(), "revoked");
+    let scope = HashSet::from([command.project_id.unwrap()]);
+    let denied = store
+        .create_workflow_draft_from_version(command.clone(), caller.clone(), Some(&scope))
+        .unwrap_err();
+    assert_derived_creation_absent(&store, &command, &caller.actor_id, &scope);
+    assert_eq!(
+        denied.reason_code(),
+        Some(ReasonCode::DefinitionRevoked),
+        "La version révoquée et visible doit produire DEFINITION_REVOKED, reçu {denied:?}"
+    );
+    assert_eq!(denied.error_code(), ErrorCode::CapabilityDenied);
     store.shutdown().unwrap();
 }
 
