@@ -18,11 +18,12 @@ use unleash_action_broker::{
     AuthorizationOutcome, BoxFuture, BrokerConfig, BrokerJournalEntry, BrokerJournalError,
     BrokerJournalPort, EffectiveAuthority, EffectsClass, GuardMode, HostIsolationProbe,
     InitialEffectivePolicy, IsolationMode, LocalAuthorityFallbackPolicy, NONE_ACCEPTED_PROFILE_ID,
-    NormalizedResourceRef, PlatformKeyringSecretStore, ScopeKind, StrictNoneAcceptedObligationChecker,
-    SystemClockAndTimer, compute_effective_authority,
+    NormalizedResourceRef, PlatformKeyringSecretStore, ScopeKind,
+    StrictNoneAcceptedObligationChecker, SystemClockAndTimer, compute_effective_authority,
 };
 use unleash_domain::{
-    ActionId, AuthorizationEvaluationId, ClockPort, DispatchId, LineageFence, Revision, Sha256Digest,
+    ActionId, AuthorizationEvaluationId, ClockPort, DispatchId, LineageFence, Revision,
+    Sha256Digest,
 };
 use unleash_model_router::{
     ollama::OllamaOutcome,
@@ -35,7 +36,8 @@ use unleash_protocol::CommandEnvelope;
 use unleash_store::{
     BrokerPhase, BrokerPhaseRequest, CallerAuthority, GuardPolicyMode, GuardTransport,
     ManagedGenerationAdmission, ManagedGenerationAuthorizing, ManagedGenerationDispatchPermit,
-    ManagedGenerationObservation, PROVIDER_PROBE_VERB, PolicyIsolationMode, StoreError, UnleashStore,
+    ManagedGenerationObservation, PROVIDER_PROBE_VERB, PolicyIsolationMode, StoreError,
+    UnleashStore,
 };
 use uuid::Uuid;
 
@@ -89,7 +91,9 @@ pub(super) async fn continue_staged_generation(
     let command = command.clone();
     let caller = caller.clone();
     let (admission, _) = tokio::task::spawn_blocking(move || {
-        crate::execution_scheduler::schedule_managed_generation(&writer, &command, &caller, evidence)
+        crate::execution_scheduler::schedule_managed_generation(
+            &writer, &command, &caller, evidence,
+        )
     })
     .await??;
     let Some(admission) = admission else {

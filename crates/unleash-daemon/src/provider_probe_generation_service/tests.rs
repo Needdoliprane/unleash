@@ -307,8 +307,12 @@ fn t_f012_015_staged_generation_is_admitted_and_read_back() -> TestResult {
             observed_at_ms: observed_at,
         },
     )?;
-    let snapshot = store.get_provider_profile_snapshot(PROFILE_ID, 1, fixture.command.project_id)?;
-    assert_eq!(snapshot.cursor.stream_id, observed.last_event_cursor.stream_id);
+    let snapshot =
+        store.get_provider_profile_snapshot(PROFILE_ID, 1, fixture.command.project_id)?;
+    assert_eq!(
+        snapshot.cursor.stream_id,
+        observed.last_event_cursor.stream_id
+    );
     assert!(snapshot.cursor.sequence >= observed.last_event_cursor.sequence);
     let profile = snapshot.value.ok_or("configured profile missing")?;
     let mut generations = profile
@@ -450,7 +454,8 @@ impl ActionExecutorPort for GenerationObservationExecutor {
             let reservation_id = self.reservation_id;
             let checked = tokio::task::spawn_blocking(move || {
                 assert_dispatch_marker(&store, &before, dispatch_id, digest)?;
-                let snapshot = store.execution_admission_snapshot(store.global_execution_pool_id()?)?;
+                let snapshot =
+                    store.execution_admission_snapshot(store.global_execution_pool_id()?)?;
                 assert!(
                     snapshot
                         .active
@@ -528,11 +533,12 @@ fn fixture_generation_transport(
             assert_eq!(body_digest, admission.inputs.probe.payload_digest());
             let reader = Arc::clone(&store);
             let action = dispatch.action;
-            let authorized = tokio::task::spawn_blocking(move || reader.inspect_broker_action(action))
-                .await
-                .map_err(|_| OllamaChatError::Unavailable)?
-                .map_err(|_| OllamaChatError::Unavailable)?
-                .ok_or(OllamaChatError::Unavailable)?;
+            let authorized =
+                tokio::task::spawn_blocking(move || reader.inspect_broker_action(action))
+                    .await
+                    .map_err(|_| OllamaChatError::Unavailable)?
+                    .map_err(|_| OllamaChatError::Unavailable)?
+                    .ok_or(OllamaChatError::Unavailable)?;
             let executor = GenerationObservationExecutor {
                 store,
                 authorized,
@@ -668,7 +674,7 @@ impl GenerationFixture {
             command,
             caller,
             evidence,
-            _directory,
+            _directory: directory,
             ..
         } = StagedGenerationFixture::new()?;
         let (admission, decision) = crate::execution_scheduler::schedule_managed_generation(
@@ -684,7 +690,7 @@ impl GenerationFixture {
             runtime,
             store,
             admission: Arc::new(admission),
-            _directory,
+            _directory: directory,
         })
     }
 }
