@@ -654,6 +654,156 @@ async fn finish_lease_recovery(
     (finished, ready)
 }
 
+/// T-F002-001 / AC-F002-001 / REQ-PERSIST-001.
+#[tokio::test]
+#[ignore = "requires a disposable TLS-enabled MySQL 8.4 fixture"]
+async fn t_f002_mysql_v4_lease_migration_resumes_after_committed_ddl() {
+    const V4_DIGEST: &str =
+        "sha256:4d8e1a3a0dd0d9cf46b9351be723c66a672c49682905c56ae0c2422d671be355";
+    const V4_DDL: &str = include_str!("../src/mysql/schema.sql");
+    let options = fixture_options();
+    let mut fixture = MySqlConnection::connect_with(&options)
+        .await
+        .unwrap_or_else(|_| panic!("failed to connect to the migration fixture"));
+    assert_eq!(
+        unleash_domain::Sha256Digest::from_bytes(V4_DDL.as_bytes()).as_prefixed_str(),
+        V4_DIGEST
+    );
+    sqlx::raw_sql(V4_DDL).execute(&mut fixture).await.unwrap();
+    sqlx::query(
+        "INSERT INTO mysql_project_ledger VALUES
+         (1, 4, ?, UUID(), UUID(), 11, 0, 702, 1, UUID(), 'fixture-v4-boot', 'ready', 0, 1700000000000)",
+    )
+    .bind(V4_DIGEST)
+    .execute(&mut fixture)
+    .await
+    .unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO principals VALUES ('legacy-worker', 'service', 'legacy-actor', 'inactive', 1700000000001)",
+    )
+    .execute(&mut fixture)
+    .await
+    .unwrap();
+    let before = read_v4_lease_fixture(&mut fixture).await;
+
+    // Resume the durable cut just after journal creation. Refuse the first progress
+    // update so the first InnoDB table exists while the ledger still advertises V4.
+    let migration = include_str!("../src/mysql/v5_recovery_leases.sql");
+    let journal_ddl = migration.split(';').next().unwrap();
+    sqlx::raw_sql(journal_ddl)
+        .execute(&mut fixture)
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        "CREATE TRIGGER f002_refuse_progress BEFORE UPDATE ON mysql_schema_migrations
+         FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'fixture paused migration'",
+    )
+    .execute(&mut fixture)
+    .await
+    .unwrap();
+    let partial = MySqlProjectStore::connect(options.clone(), Arc::new(NoopCutpointObserver)).await;
+    assert!(matches!(
+        partial,
+        Err(StoreError::MigrationInterrupted { version: 5, .. })
+    ));
+    assert_eq!(read_v4_lease_fixture(&mut fixture).await, before);
+    let progress: u8 = sqlx::query_scalar(
+        "SELECT completed_steps FROM mysql_schema_migrations WHERE version = 5",
+    )
+    .fetch_one(&mut fixture)
+    .await
+    .unwrap();
+    assert_eq!(progress, 0);
+    let physical: Vec<String> = sqlx::query_scalar(
+        "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE()
+         AND TABLE_NAME IN ('resource_fences', 'resource_leases') ORDER BY TABLE_NAME",
+    )
+    .fetch_all(&mut fixture)
+    .await
+    .unwrap();
+    assert_eq!(physical, ["resource_fences"]);
+    sqlx::raw_sql("DROP TRIGGER f002_refuse_progress")
+        .execute(&mut fixture)
+        .await
+        .unwrap();
+
+    sqlx::raw_sql("ALTER TABLE resource_fences MODIFY last_fence BIGINT NOT NULL")
+        .execute(&mut fixture)
+        .await
+        .unwrap();
+    let divergent =
+        MySqlProjectStore::connect(options.clone(), Arc::new(NoopCutpointObserver)).await;
+    assert!(matches!(
+        divergent,
+        Err(StoreError::MigrationInterrupted { version: 5, .. })
+    ));
+    assert_eq!(read_v4_lease_fixture(&mut fixture).await, before);
+    sqlx::raw_sql("ALTER TABLE resource_fences MODIFY last_fence BIGINT UNSIGNED NOT NULL")
+        .execute(&mut fixture)
+        .await
+        .unwrap();
+
+    let mut migrated = MySqlProjectStore::connect(options, Arc::new(NoopCutpointObserver))
+        .await
+        .unwrap();
+    assert_eq!(migrated.daemon_state().await.unwrap().schema_version, 5);
+    let (version, digest, epoch, retained, principal) = read_v4_lease_fixture(&mut fixture).await;
+    assert_eq!(version, 5);
+    assert_eq!(epoch, 12);
+    assert_eq!(retained, before.3);
+    assert_eq!(principal, before.4);
+    let history: (String, String, u8) = sqlx::query_as(
+        "SELECT source_digest, target_digest, completed_steps FROM mysql_schema_migrations WHERE version = 5",
+    )
+    .fetch_one(&mut fixture)
+    .await
+    .unwrap();
+    let target = unleash_domain::Sha256Digest::from_bytes(format!("{V4_DDL}{migration}").as_bytes())
+        .as_prefixed_str();
+    assert_eq!(digest, target);
+    assert_eq!(history, (V4_DIGEST.to_owned(), target, 2));
+    migrated.shutdown().await.unwrap();
+}
+
+type RetainedV4Daemon = (
+    String,
+    String,
+    u64,
+    u32,
+    u64,
+    String,
+    String,
+    String,
+    u64,
+    i64,
+);
+
+async fn read_v4_lease_fixture(
+    fixture: &mut MySqlConnection,
+) -> (i64, String, u64, RetainedV4Daemon, FixturePrincipalRow) {
+    let (version, digest, epoch) = sqlx::query_as(
+        "SELECT schema_version, schema_digest, writer_epoch FROM mysql_project_ledger WHERE singleton = 1",
+    )
+    .fetch_one(&mut *fixture)
+    .await
+    .unwrap();
+    let daemon = sqlx::query_as(
+        "SELECT authority_generation, stream_id, last_sequence, owner_uid, daemon_epoch, daemon_instance_id,
+                boot_identity, daemon_mode, daemon_revision, daemon_started_at_ms
+         FROM mysql_project_ledger WHERE singleton = 1",
+    )
+    .fetch_one(&mut *fixture)
+    .await
+    .unwrap();
+    let principal = sqlx::query_as(
+        "SELECT principal_id, principal_kind, actor_id, state, created_at_ms FROM principals WHERE principal_id = 'legacy-worker'",
+    )
+    .fetch_one(fixture)
+    .await
+    .unwrap();
+    (version, digest, epoch, daemon, principal)
+}
+
 async fn seed_recovery_leases(observer: &mut MySqlConnection, previous: &DaemonStateRow) {
     const TTL_MS: i64 = 86_400_000;
     let current = previous.authority_generation;
