@@ -159,7 +159,9 @@ pub(super) fn verify(
             .insert(entry.registry_version_id.as_str(), entry)
             .is_some()
         {
-            return Err(invalid("Une version de registre est répétée dans le manifeste"));
+            return Err(invalid(
+                "Une version de registre est répétée dans le manifeste",
+            ));
         }
     }
     let selected = resolve_bindings((conn, config), project, &entries, &definition)?;
@@ -217,7 +219,13 @@ fn resolve_bindings(
             return Err(unavailable_dependency());
         }
 
-        let skill = select(conn, project, entries, RegistryKind::Skill, &document.entry_skill)?;
+        let skill = select(
+            conn,
+            project,
+            entries,
+            RegistryKind::Skill,
+            &document.entry_skill,
+        )?;
         let skill_document: Value = read_document(conn, config, skill.entry.content_hash)?;
         let identity = SkillIdentity::deserialize(&skill_document)?;
         if identity.schema_version != "unleash.skill.v1"
@@ -233,17 +241,14 @@ fn resolve_bindings(
                 if skill_document.get("contract_profile").is_some() {
                     return Err(invalid("Références de contrat de skill incompatibles"));
                 }
-                let profile = resolve_contract(
-                    (conn, config),
-                    project,
-                    entries,
-                    &role_document,
-                    contract,
-                )?;
+                let profile =
+                    resolve_contract((conn, config), project, entries, &role_document, contract)?;
                 let _ = selected.insert(profile.entry.registry_version_id.clone(), profile);
             }
             None if includes_contracts => {
-                return Err(invalid("Le skill historique ne désigne pas ce profil de contrat"));
+                return Err(invalid(
+                    "Le skill historique ne désigne pas ce profil de contrat",
+                ));
             }
             None => {}
         }
@@ -265,7 +270,9 @@ fn resolve_contract(
         .and_then(Value::as_array)
         .map(Vec::as_slice);
     let Some([pin]) = pins else {
-        return Err(invalid("Le rôle doit désigner un seul profil de contrat exact"));
+        return Err(invalid(
+            "Le rôle doit désigner un seul profil de contrat exact",
+        ));
     };
     let reference = VersionRef::deserialize(pin)
         .map_err(|_| invalid("Le rôle doit désigner un profil de contrat versionné"))?;
@@ -276,20 +283,24 @@ fn resolve_contract(
     let skill_contract = SkillContractIdentity::deserialize(skill_contract)
         .map_err(|_| invalid("Le skill doit identifier son contrat et sa version"))?;
     if skill_contract.contract_id != reference.id || skill_contract.version != reference.version {
-        return Err(invalid("Le contrat du skill diffère du profil épinglé par le rôle"));
+        return Err(invalid(
+            "Le contrat du skill diffère du profil épinglé par le rôle",
+        ));
     }
-    let profile = select(conn, project, entries, RegistryKind::Contract, &reference).map_err(
-        |error| match error {
-            StoreError::EvidenceUnavailable(_) => StoreError::EvidenceUnavailable(
-                "Le profil de contrat exact est absent du manifeste ou inéligible".to_owned(),
-            ),
-            other => other,
-        },
-    )?;
+    let profile =
+        select(conn, project, entries, RegistryKind::Contract, &reference).map_err(|error| {
+            match error {
+                StoreError::EvidenceUnavailable(_) => StoreError::EvidenceUnavailable(
+                    "Le profil de contrat exact est absent du manifeste ou inéligible".to_owned(),
+                ),
+                other => other,
+            }
+        })?;
     if &profile.entry.scope != scope {
         return Err(unavailable_dependency());
     }
-    let identity: ContractProfileIdentity = read_document(conn, config, profile.entry.content_hash)?;
+    let identity: ContractProfileIdentity =
+        read_document(conn, config, profile.entry.content_hash)?;
     if identity.schema_version != "unleash.contract-profile.v1"
         || identity.profile_id != reference.id
         || identity.version != reference.version

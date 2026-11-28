@@ -101,7 +101,9 @@ fn seed_command(
         protocol_version: ProtocolVersion,
         request_id: RequestId::from_u128(command),
         command_id: CommandId::from_u128(command),
-        authority_generation: store.active_authority_generation().expect("lignée du Store"),
+        authority_generation: store
+            .active_authority_generation()
+            .expect("lignée du Store"),
         actor_ref: None,
         project_id: Some(PROJECT),
         aggregate_id,
@@ -232,7 +234,9 @@ fn record_report_fixture(
     manifest: Vec<u8>,
     normalized: &[u8],
 ) {
-    let digest = report.normalized_digest.expect("digest normalisé de la fixture");
+    let digest = report
+        .normalized_digest
+        .expect("digest normalisé de la fixture");
     let report_id = report.validation_report_id;
     let aggregate = AggregateKind::WorkflowValidationReport;
     let prepared = store
@@ -308,7 +312,10 @@ async fn publish_and_derive(
     assert_eq!(published.state, ReceiptState::Completed);
     assert_eq!(published.command_id, publish.command_id);
     assert_eq!(published.aggregate_id, publish.aggregate_id);
-    let publication_ref = published.result_ref.as_deref().expect("référence de version");
+    let publication_ref = published
+        .result_ref
+        .as_deref()
+        .expect("référence de version");
     assert!(!publication_ref.is_empty());
 
     let read = client
@@ -398,7 +405,10 @@ fn assert_publication_event(store: &UnleashStore, receipt: &CommandReceipt, dige
     };
     assert_eq!(event.project_id, Some(PROJECT));
     assert_eq!(event.command_id, Some(receipt.command_id));
-    assert_eq!(event.causation, EventCausation::from_command_receipt(receipt.receipt_id));
+    assert_eq!(
+        event.causation,
+        EventCausation::from_command_receipt(receipt.receipt_id)
+    );
     assert_eq!(event.sequence, receipt.event_cursor.sequence);
     assert_eq!(event.payload.get("workflow_id"), Some(&json!(WORKFLOW_ID)));
     assert_eq!(event.payload.get("version"), Some(&json!(VERSION)));
@@ -409,7 +419,10 @@ fn assert_publication_event(store: &UnleashStore, receipt: &CommandReceipt, dige
     );
 }
 
-#[expect(clippy::panic, reason = "Le témoin exige un daemon prêt sur son socket privé")]
+#[expect(
+    clippy::panic,
+    reason = "Le témoin exige un daemon prêt sur son socket privé"
+)]
 async fn assert_publication(catalogue: Value) {
     let rendezvous = local_test_dir("f006-publish-rdv").expect("répertoire de socket de fixture");
     tokio::fs::set_permissions(rendezvous.path(), std::fs::Permissions::from_mode(0o700))
@@ -719,7 +732,14 @@ fn t_f006_009_publishes_the_exact_contract_from_the_retained_catalogue() {
         },
         ..report.clone()
     };
-    record_report_fixture(store, &actor, 0x6921, &other_report, wrong_scope, &normalized);
+    record_report_fixture(
+        store,
+        &actor,
+        0x6921,
+        &other_report,
+        wrong_scope,
+        &normalized,
+    );
     let refusal = submit_fixture_publication(store, &caller, &other_report, 0x6922);
     assert!(
         matches!(&refusal, Err(StoreError::EvidenceUnavailable(_))),

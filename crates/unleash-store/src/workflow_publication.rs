@@ -114,9 +114,8 @@ impl UnleashStore {
         if let Some(outcome) = replay()? {
             return Ok(outcome);
         }
-        let prepared = self.read_snapshot(|conn, _| {
-            prepare(conn, self.config(), &envelope, project, payload)
-        });
+        let prepared =
+            self.read_snapshot(|conn, _| prepare(conn, self.config(), &envelope, project, payload));
         let prepared = match prepared {
             Ok(prepared) => prepared,
             Err(error) => return replay()?.ok_or(error),
@@ -162,7 +161,9 @@ pub(crate) fn validate_identity(request: &CommitCommandRequest) -> Result<(), St
         || !request.capacity_reservations.is_empty()
         || !request.budget_reservations.is_empty()
     {
-        return Err(invalid("Préparation de publication incohérente avec la commande"));
+        return Err(invalid(
+            "Préparation de publication incohérente avec la commande",
+        ));
     }
     Ok(())
 }
@@ -177,7 +178,9 @@ fn decode(envelope: &CommandEnvelope) -> Result<PublishWorkflowVersionPayload, S
         || payload.draft_revision() != envelope.expected_revision
         || payload.validation_report_id().is_nil()
     {
-        return Err(invalid("Coordonnées de publication incohérentes avec la commande"));
+        return Err(invalid(
+            "Coordonnées de publication incohérentes avec la commande",
+        ));
     }
     Ok(payload)
 }
@@ -234,8 +237,11 @@ fn verify_report(
     project: ProjectId,
     payload: &PublishWorkflowVersionPayload,
 ) -> Result<WorkflowValidationProjection, StoreError> {
-    let report =
-        crate::workflow_validation::read_report_conn(conn, payload.validation_report_id(), project)?;
+    let report = crate::workflow_validation::read_report_conn(
+        conn,
+        payload.validation_report_id(),
+        project,
+    )?;
     let draft = workflow_draft::get_conn(conn, payload.draft_id(), project, None)?;
     if draft.revision != payload.draft_revision() {
         return Err(StoreError::RevisionConflict {
@@ -250,7 +256,9 @@ fn verify_report(
         || report.draft_digest != draft.text_hash
         || report.normalized_digest != Some(payload.normalized_digest())
     {
-        return Err(invalid("Le rapport ne valide pas ce brouillon et ces octets"));
+        return Err(invalid(
+            "Le rapport ne valide pas ce brouillon et ces octets",
+        ));
     }
     require_reference(
         conn,

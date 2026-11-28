@@ -850,7 +850,8 @@ fn migration_v021_to_current_records_backup_and_draft_migrations()
     let version_drafts_sql = include_bytes!("../src/migrations/v025_workflow_version_drafts.sql");
     let work_intents_sql = include_bytes!("../src/migrations/v026_work_intents.sql");
     let discovery_sql = include_bytes!("../src/migrations/v027_discovery_queries.sql");
-    let publication_sql = include_bytes!("../src/migrations/v028_workflow_publication_versions.sql");
+    let publication_sql =
+        include_bytes!("../src/migrations/v028_workflow_publication_versions.sql");
     expected_checksums.extend([
         (22, Sha256Digest::from_bytes(backup_sql).to_string()),
         (23, DRAFT_CHECKSUM.to_owned()),
