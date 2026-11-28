@@ -2616,7 +2616,8 @@ fn prepare_manual_workflow_draft(
     } else {
         if !(1..=unleash_protocol::MAX_WIRE_REVISION).contains(&cmd.expected_revision.as_u64()) {
             return Err(invalid(
-                "SaveWorkflowDraft exige une révision positive dans la plage du protocole".to_owned(),
+                "SaveWorkflowDraft exige une révision positive dans la plage du protocole"
+                    .to_owned(),
             ));
         }
         let payload: unleash_protocol::SaveWorkflowDraftPayload =

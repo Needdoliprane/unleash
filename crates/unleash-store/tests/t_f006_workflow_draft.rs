@@ -383,7 +383,11 @@ fn t_f006_010_rejects_a_save_exceeding_the_wire_revision_range() {
     };
     let last_revision = Revision::new(LAST_WIRE_REVISION);
     let outcome = store
-        .commit_command(save(0xA1, Revision::new(LAST_WIRE_REVISION - 1), SECOND_TEXT))
+        .commit_command(save(
+            0xA1,
+            Revision::new(LAST_WIRE_REVISION - 1),
+            SECOND_TEXT,
+        ))
         .unwrap();
     assert!(matches!(outcome, CommitOutcome::Committed(_)));
     assert_eq!(outcome.receipt().state, ReceiptState::Completed);
