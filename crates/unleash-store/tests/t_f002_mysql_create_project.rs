@@ -120,6 +120,51 @@ async fn t_f002_mysql_create_project() {
     store.shutdown().await.unwrap();
 }
 
+/// T-F002-001 / REQ-PERSIST-001.
+#[tokio::test]
+#[ignore = "requires a disposable TLS-enabled MySQL 8.4 fixture"]
+async fn t_f002_mysql_lists_projects_in_one_snapshot_after_reopen() {
+    let options = fixture_options();
+    let mut store = MySqlProjectStore::connect(options.clone(), Arc::new(NoopCutpointObserver))
+        .await
+        .unwrap();
+    let state = store.daemon_state().await.unwrap();
+    let mut cursor = EventCursor::new(state.stream_id, Sequence::new(0));
+    let empty = store.list_projects_snapshot().await.unwrap();
+    assert!(empty.value.is_empty());
+    assert_eq!(empty.cursor, cursor);
+
+    let mut expected = Vec::new();
+    for (slot, name) in [(2, "Zulu"), (1, "Alpha")] {
+        let request = project_request(state.authority_generation, slot, name);
+        let project_id = request.envelope.project_id.unwrap();
+        let CommitOutcome::Committed(receipt) = store.commit_command(request).await.unwrap() else {
+            panic!("a new project must return a committed receipt");
+        };
+        assert_eq!(
+            receipt.event_cursor,
+            EventCursor::new(cursor.stream_id, cursor.sequence.next())
+        );
+        cursor = receipt.event_cursor;
+        let project = store.get_project_snapshot(project_id).await.unwrap().value;
+        assert_eq!(project.project_id, project_id);
+        assert_eq!(project.name, name);
+        assert_eq!(project.weight, 1);
+        assert_eq!(project.revision, receipt.new_revision);
+        expected.push(project);
+    }
+    expected.sort_by_key(|project| (project.created_at_ms, project.project_id));
+    store.shutdown().await.unwrap();
+
+    let mut reopened = MySqlProjectStore::connect(options, Arc::new(NoopCutpointObserver))
+        .await
+        .unwrap();
+    let listed = reopened.list_projects_snapshot().await.unwrap();
+    assert_eq!(listed.value, expected);
+    assert_eq!(listed.cursor, cursor);
+    reopened.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 #[ignore = "requires a disposable TLS-enabled MySQL 8.4 fixture"]
 async fn t_f002_mysql_store_rejects_parallel_writer() {
