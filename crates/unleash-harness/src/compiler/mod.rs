@@ -4,6 +4,7 @@
 mod guard_paths;
 mod normalization;
 mod references;
+mod result_types;
 mod result_visibility;
 
 pub use normalization::{
@@ -11,6 +12,7 @@ pub use normalization::{
     NormalizationDefault, compile_workflow,
 };
 pub use references::{LocalReferenceDiagnostic, LocalReferenceProblem, validate_local_references};
+pub use result_types::ResultOutputType;
 pub use result_visibility::{
     ResultVisibilityDiagnostic, ResultVisibilityProblem, validate_result_visibility,
 };
