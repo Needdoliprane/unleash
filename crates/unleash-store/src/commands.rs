@@ -2201,7 +2201,9 @@ fn apply_command_mutation(
             draft_id,
             project_id,
             text_utf8,
-        } => crate::workflow_draft::save_tx(tx, now_ms, envelope, *draft_id, *project_id, text_utf8),
+        } => {
+            crate::workflow_draft::save_tx(tx, now_ms, envelope, *draft_id, *project_id, text_utf8)
+        }
         CommandMutation::PublishWorkflowVersion(publication) => {
             crate::workflow_publication::commit_tx(
                 tx,

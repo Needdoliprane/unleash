@@ -2596,9 +2596,9 @@ fn prepare_manual_workflow_draft(
             .with_command_id(cid)
     };
     let draft = unleash_domain::DraftId::from_uuid(cmd.aggregate_id);
-    let project = cmd.project_id.ok_or_else(|| {
-        invalid(format!("{} requiert project_id", cmd.command_type))
-    })?;
+    let project = cmd
+        .project_id
+        .ok_or_else(|| invalid(format!("{} requiert project_id", cmd.command_type)))?;
     if draft.as_uuid().is_nil() {
         return Err(invalid(format!(
             "{} : aggregate_id doit être l'UUID non nul du brouillon",
