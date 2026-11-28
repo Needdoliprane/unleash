@@ -337,7 +337,7 @@ async fn assert_socket_refusals(client: &mut UnleashClient, socket: &Path, proje
     let unsupported = QueryEnvelope {
         protocol_version: ProtocolVersion,
         request_id: RequestId::from_u128(0xf002_1205),
-        query_type: "GetProject".into(),
+        query_type: "ReadPolicySummary".into(),
         project_id: Some(project),
         payload: Map::new(),
     };

@@ -9,12 +9,12 @@ use std::time::Duration;
 use tokio::net::UnixStream;
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
-use unleash_domain::{ProjectId, Sequence};
+use unleash_domain::{ProjectId, Sequence, StreamId};
 use unleash_protocol::{
     ErrorCode, EventCursor, EventEnvelope, IpcError, RetryClass, SubscribeEventsFrame,
     SubscribeEventsRequest,
 };
-use unleash_store::{ReadEventsOutcome, UnleashStore};
+use unleash_store::{ReadEventsOutcome, StoreError, UnleashStore};
 
 use crate::ipc::write_json_frame_timeout;
 
@@ -82,6 +82,15 @@ impl SubscriptionHub {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         guard.remove(&id);
+    }
+
+    #[cfg(all(test, feature = "mysql"))]
+    pub(crate) fn has_subscribers(&self) -> bool {
+        !self
+            .subscribers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty()
     }
 
     /// Diffuse de façon non bloquante un lot d'événements engagés à tous les abonnés actifs.
@@ -164,13 +173,79 @@ impl Drop for InternalEventSubscription {
     }
 }
 
+pub(crate) enum SubscriptionJournal<'a> {
+    Sqlite(&'a Arc<UnleashStore>),
+    #[cfg(all(test, feature = "mysql"))]
+    MySql(&'a crate::ipc::MySqlSocketState),
+}
+
+impl SubscriptionJournal<'_> {
+    fn is_accepting(&self) -> bool {
+        match self {
+            Self::Sqlite(_) => true,
+            #[cfg(all(test, feature = "mysql"))]
+            Self::MySql(state) => state.access.is_accepting(),
+        }
+    }
+
+    // None preserves the end of the stream when its SQLite reader task is lost.
+    async fn read_page(
+        &self,
+        stream: StreamId,
+        after: u64,
+        limit: u32,
+    ) -> Option<Result<ReadEventsOutcome, StoreError>> {
+        let after = Sequence::new(after);
+        match self {
+            Self::Sqlite(store) => {
+                let store = Arc::clone(store);
+                tokio::task::spawn_blocking(move || store.read_events(stream, after, limit, None))
+                    .await
+                    .ok()
+            }
+            #[cfg(all(test, feature = "mysql"))]
+            Self::MySql(state) => Some(
+                state
+                    .store
+                    .lock()
+                    .await
+                    .read_events(stream, after, limit, None)
+                    .await,
+            ),
+        }
+    }
+}
+
 /// Exécute la boucle d'envoi `SubscribeEvents` sur `stream` depuis le curseur demandé.
+///
+/// # Cancellation
+///
+/// L'annulation désinscrit le lecteur. Une reconnexion reprend au dernier curseur reçu.
 pub async fn run_subscription_stream<S: std::hash::BuildHasher>(
     stream: &mut UnixStream,
     req: SubscribeEventsRequest,
     allowed_projects: Option<HashSet<ProjectId, S>>,
     store: Arc<UnleashStore>,
     hub: Arc<SubscriptionHub>,
+    write_timeout: Duration,
+) {
+    run_journal_subscription(
+        stream,
+        &req,
+        allowed_projects.as_ref(),
+        &SubscriptionJournal::Sqlite(&store),
+        &hub,
+        write_timeout,
+    )
+    .await;
+}
+
+pub(crate) async fn run_journal_subscription<S: std::hash::BuildHasher>(
+    stream: &mut UnixStream,
+    req: &SubscribeEventsRequest,
+    allowed_projects: Option<&HashSet<ProjectId, S>>,
+    journal: &SubscriptionJournal<'_>,
+    hub: &Arc<SubscriptionHub>,
     write_timeout: Duration,
 ) {
     if req.batch_limit == 0 || req.batch_limit > 10_000 {
@@ -185,62 +260,52 @@ pub async fn run_subscription_stream<S: std::hash::BuildHasher>(
     }
 
     // Enregistrer l'abonné AVANT le rattrapage pour ne manquer aucun événement concurrent.
-    let (sub_id, mut rx, abort_flag) = hub.register();
+    let mut notifications = hub.observe_internal();
 
-    let Some(mut sent_after) = catch_up_replay(
-        stream,
-        &req,
-        allowed_projects.as_ref(),
-        &store,
-        write_timeout,
-    )
-    .await
+    let Some(mut sent_after) =
+        catch_up_replay(stream, req, allowed_projects, journal, write_timeout).await
     else {
-        hub.unregister(sub_id);
         return;
     };
 
     stream_live_batches(
         stream,
-        &req,
-        allowed_projects.as_ref(),
-        &store,
-        &mut rx,
-        &abort_flag,
+        req,
+        allowed_projects,
+        journal,
+        &mut notifications.receiver,
+        &notifications.aborted,
         &mut sent_after,
         write_timeout,
     )
     .await;
-
-    hub.unregister(sub_id);
 }
 
 async fn catch_up_replay<S: std::hash::BuildHasher>(
     stream: &mut UnixStream,
     req: &SubscribeEventsRequest,
     allowed_projects: Option<&HashSet<ProjectId, S>>,
-    store: &Arc<UnleashStore>,
+    journal: &SubscriptionJournal<'_>,
     write_timeout: Duration,
 ) -> Option<u64> {
     let mut sent_after = req.after_sequence.as_u64();
     let batch_limit = req.batch_limit;
 
     loop {
-        let stream_id = req.stream_id;
-        let store_ref = Arc::clone(store);
-        let res = tokio::task::spawn_blocking(move || {
-            store_ref.read_events(stream_id, Sequence::new(sent_after), batch_limit, None)
-        })
-        .await;
-
-        let outcome = match res {
-            Ok(Ok(o)) => o,
-            Ok(Err(err)) => {
+        // Registration precedes this check so a concurrent shutdown also wakes an idle reader.
+        if !journal.is_accepting() {
+            return None;
+        }
+        let outcome = match journal
+            .read_page(req.stream_id, sent_after, batch_limit)
+            .await?
+        {
+            Ok(outcome) => outcome,
+            Err(err) => {
                 let ipc = err.to_ipc_error();
                 let _ = write_json_frame_timeout(stream, &ipc, write_timeout).await;
                 return None;
             }
-            Err(_) => return None,
         };
 
         match outcome {
@@ -296,7 +361,7 @@ async fn stream_live_batches<S: std::hash::BuildHasher>(
     stream: &mut UnixStream,
     req: &SubscribeEventsRequest,
     allowed_projects: Option<&HashSet<ProjectId, S>>,
-    store: &Arc<UnleashStore>,
+    journal: &SubscriptionJournal<'_>,
     rx: &mut mpsc::Receiver<Vec<EventEnvelope>>,
     abort_flag: &tokio::sync::Notify,
     sent_after: &mut u64,
@@ -316,7 +381,7 @@ async fn stream_live_batches<S: std::hash::BuildHasher>(
                     stream,
                     req,
                     allowed_projects,
-                    store,
+                    journal,
                     batch,
                     sent_after,
                     write_timeout,
@@ -355,7 +420,7 @@ async fn filter_live_batch<S: std::hash::BuildHasher>(
     stream: &mut UnixStream,
     req: &SubscribeEventsRequest,
     allowed_projects: Option<&HashSet<ProjectId, S>>,
-    store: &Arc<UnleashStore>,
+    journal: &SubscriptionJournal<'_>,
     mut batch: Vec<EventEnvelope>,
     sent_after: &mut u64,
     write_timeout: Duration,
@@ -366,7 +431,7 @@ async fn filter_live_batch<S: std::hash::BuildHasher>(
     let mut highest = *sent_after;
     for ev in batch {
         if ev.stream_id != req.stream_id {
-            emit_resync_if_needed(stream, store, req.stream_id, *sent_after, write_timeout).await;
+            emit_resync_if_needed(stream, journal, req.stream_id, *sent_after, write_timeout).await;
             return Err(());
         }
         let seq = ev.sequence.as_u64();
@@ -378,7 +443,7 @@ async fn filter_live_batch<S: std::hash::BuildHasher>(
                 stream,
                 req,
                 allowed_projects,
-                store,
+                journal,
                 &mut highest,
                 seq,
                 &mut filtered,
@@ -400,17 +465,13 @@ async fn filter_live_batch<S: std::hash::BuildHasher>(
 
 async fn emit_resync_if_needed(
     stream: &mut UnixStream,
-    store: &Arc<UnleashStore>,
-    stream_id: unleash_domain::StreamId,
+    journal: &SubscriptionJournal<'_>,
+    stream_id: StreamId,
     after_seq: u64,
     write_timeout: Duration,
 ) {
-    let store_ref = Arc::clone(store);
-    let outcome = tokio::task::spawn_blocking(move || {
-        store_ref.read_events(stream_id, Sequence::new(after_seq), 1, None)
-    })
-    .await;
-    if let Ok(Ok(ReadEventsOutcome::ResyncRequired {
+    let outcome = journal.read_page(stream_id, after_seq, 1).await;
+    if let Some(Ok(ReadEventsOutcome::ResyncRequired {
         stream_id,
         current_watermark,
         reason,
@@ -433,7 +494,7 @@ async fn catch_up_gap_before_sequence<S: std::hash::BuildHasher>(
     stream: &mut UnixStream,
     req: &SubscribeEventsRequest,
     allowed_projects: Option<&HashSet<ProjectId, S>>,
-    store: &Arc<UnleashStore>,
+    journal: &SubscriptionJournal<'_>,
     highest: &mut u64,
     target_seq: u64,
     out_filtered: &mut Vec<EventEnvelope>,
@@ -444,13 +505,11 @@ async fn catch_up_gap_before_sequence<S: std::hash::BuildHasher>(
         let stream_id = req.stream_id;
         let span = target_seq.saturating_sub(after).clamp(1, 256);
         let limit = u32::try_from(span).unwrap_or(256);
-        let store_ref = Arc::clone(store);
-        let outcome = tokio::task::spawn_blocking(move || {
-            store_ref.read_events(stream_id, Sequence::new(after), limit, None)
-        })
-        .await
-        .map_err(|_| ())?
-        .map_err(|_| ())?;
+        let outcome = journal
+            .read_page(stream_id, after, limit)
+            .await
+            .ok_or(())?
+            .map_err(|_| ())?;
 
         match outcome {
             ReadEventsOutcome::ResyncRequired {
@@ -743,7 +802,7 @@ mod tests {
                 &mut server_stream,
                 &req,
                 None::<&HashSet<ProjectId>>,
-                &store,
+                &SubscriptionJournal::Sqlite(&store),
                 &mut rx,
                 &abort_flag,
                 &mut sent_after,

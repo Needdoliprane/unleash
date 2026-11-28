@@ -3,13 +3,13 @@
 
 use std::future::{Future, poll_fn};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::Duration;
 
 use sqlx::{Connection, MySqlConnection};
 use tokio::net::UnixListener;
-use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Instant, timeout};
 use unleash_domain::StopOutcome;
 use unleash_platform::{ADMIN_PROOF_FILENAME, AuthorityLock, PlatformError};
@@ -18,10 +18,9 @@ use unleash_store::mysql::MySqlProjectStore;
 use unleash_testkit::local_test_dir;
 
 use super::{FixtureAuthority, RunningFixture, recover};
-use crate::auth::AdministrativeAuthVerifier;
 use crate::daemon::mysql_recovery_entry_tests::open_fixture;
 use crate::executors::{DrainReport, ExecutorDrainPort, RendezvousExecutorController};
-use crate::ipc::{MySqlSocketState, SocketAccess, SocketBackend, StopRequest, spawn_accept_loop};
+use crate::ipc::{MySqlSocketState, SocketBackend, StopRequest, spawn_accept_loop};
 use crate::{DaemonConfig, DaemonError, StorageBackend};
 
 const BUDGET: Duration = Duration::from_millis(40);
@@ -56,17 +55,9 @@ async fn fixture_owner(config: DaemonConfig, mut store: MySqlProjectStore) -> Ru
     let ready = recover(&mut store, &authority.boot, &config, &mut reply)
         .await
         .unwrap();
-    let mode = Arc::new(RwLock::new(ready.mode));
     let (listener, socket, proof) = authority.publish().await.unwrap();
-    let verifier = Arc::new(AdministrativeAuthVerifier {
-        inner: config.auth_verifier,
-        expected: proof.clone(),
-    });
-    let state = Arc::new(MySqlSocketState {
-        access: SocketAccess::new(verifier, config.max_connections),
-        ready,
-        store: AsyncMutex::new(store),
-    });
+    let state = Arc::new(MySqlSocketState::new(&config, &proof, ready, store));
+    let mode = Arc::clone(&state.mode);
     let connections = Arc::new(Mutex::new(Vec::new()));
     let accept = spawn_accept_loop(
         UnixListener::from_std(listener).unwrap(),

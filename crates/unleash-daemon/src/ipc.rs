@@ -74,7 +74,7 @@ impl SocketAccess {
         }
     }
 
-    fn is_accepting(&self) -> bool {
+    pub(crate) fn is_accepting(&self) -> bool {
         self.accepting.load(Ordering::Acquire)
     }
 
@@ -88,7 +88,12 @@ impl SocketAccess {
 pub(crate) struct MySqlSocketState {
     pub(crate) access: SocketAccess,
     pub(crate) ready: unleash_store::DaemonStateRow,
+    pub(crate) mode: Arc<RwLock<DaemonMode>>,
     pub(crate) store: AsyncMutex<unleash_store::mysql::MySqlProjectStore>,
+    pub(crate) post_commit_hook: Option<Arc<dyn PostCommitHook>>,
+    pub(crate) in_flight_mutations: Semaphore,
+    pub(crate) subscriptions: Arc<SubscriptionHub>,
+    pub(crate) subscriber_write_timeout: Duration,
 }
 
 #[derive(Clone)]
@@ -345,7 +350,9 @@ async fn perform_hello_handshake(
         #[cfg(all(test, feature = "mysql"))]
         SocketBackend::MySql(_) => {
             let mut granted = session_capability_labels(&session);
-            granted.retain(|cap| matches!(cap.as_str(), "administer" | "query_state"));
+            granted.retain(|cap| {
+                matches!(cap.as_str(), "administer" | "manage_projects" | "query_state")
+            });
             granted
         }
     };
@@ -427,13 +434,8 @@ async fn dispatch_incoming_frame(
                     !handle_command_frame(stream, state, session, cmd).await
                 }
                 #[cfg(all(test, feature = "mysql"))]
-                SocketBackend::MySql(_) => {
-                    let error = authorize_command(session, &cmd).err().unwrap_or_else(|| {
-                        mysql_operation_unavailable().with_command_id(cmd.command_id)
-                    });
-                    write_json_frame_timeout(stream, &error, RESPONSE_WRITE_TIMEOUT)
-                        .await
-                        .is_ok()
+                SocketBackend::MySql(state) => {
+                    handle_mysql_command(stream, state, session, &cmd).await
                 }
             },
             Err(ipc_err) => write_json_frame_timeout(stream, &ipc_err, RESPONSE_WRITE_TIMEOUT)
@@ -511,9 +513,16 @@ async fn handle_subscribe_frame(
             .await;
         }
         #[cfg(all(test, feature = "mysql"))]
-        SocketBackend::MySql(_) => {
-            let error = mysql_operation_unavailable();
-            let _ = write_json_frame_timeout(stream, &error, RESPONSE_WRITE_TIMEOUT).await;
+        SocketBackend::MySql(state) => {
+            crate::subscriptions::run_journal_subscription(
+                stream,
+                &sub_req,
+                session.allowed_projects.as_ref(),
+                &crate::subscriptions::SubscriptionJournal::MySql(state),
+                &state.subscriptions,
+                state.subscriber_write_timeout,
+            )
+            .await;
         }
     }
 }
@@ -897,29 +906,99 @@ fn mysql_operation_unavailable() -> IpcError {
 }
 
 #[cfg(all(test, feature = "mysql"))]
+async fn handle_mysql_command(
+    stream: &mut UnixStream,
+    state: &MySqlSocketState,
+    session: &AuthenticatedSession,
+    cmd: &CommandEnvelope,
+) -> bool {
+    let commit = async {
+        authorize_command(session, cmd)?;
+        if cmd.command_type != "CreateProject" {
+            return Err(mysql_operation_unavailable().with_command_id(cmd.command_id));
+        }
+        let mode = *state.mode.read().unwrap_or_else(PoisonError::into_inner);
+        validate_command_mode(mode, cmd)?;
+        let _permit = state
+            .in_flight_mutations
+            .try_acquire()
+            .map_err(|_| mutation_backpressure(cmd.command_id))?;
+        let prepared = prepare_create_project(session, cmd.clone())?;
+        state
+            .commit_project(prepared.req)
+            .await
+            .map_err(|error| store_error_to_ipc_error(&error, Some(cmd.command_id)))
+    }
+    .await;
+    match commit {
+        Ok(outcome) => {
+            if matches!(outcome, CommitOutcome::Committed(_))
+                && let Some(hook) = &state.post_commit_hook
+                && hook.after_commit(cmd) == PostCommitAction::DropConnection
+            {
+                return false;
+            }
+            write_json_frame_timeout(stream, outcome.receipt(), RESPONSE_WRITE_TIMEOUT)
+                .await
+                .is_ok()
+        }
+        Err(error) => write_json_frame_timeout(stream, &error, RESPONSE_WRITE_TIMEOUT)
+            .await
+            .is_ok(),
+    }
+}
+
+#[cfg(all(test, feature = "mysql"))]
 async fn query_mysql_projects(
     state: &MySqlSocketState,
     session: &AuthenticatedSession,
     query: QueryEnvelope,
 ) -> Result<QueryResponse, IpcError> {
-    if query.query_type != "ListProjects" {
-        return Err(mysql_operation_unavailable());
+    if query.query_type == "GetCommandReceipt" {
+        let payload = parse_receipt_query(session, query.payload)?;
+        let command = payload.command_id;
+        if payload.result_ref.is_some() {
+            return Err(mysql_operation_unavailable().with_command_id(command));
+        }
+        let outcome = state
+            .store
+            .lock()
+            .await
+            .inspect_command_receipt(&session.actor_id, command)
+            .await
+            .map_err(|error| store_error_to_ipc_error(&error, Some(command)))?;
+        return receipt_inspection_response(query.request_id, command, outcome);
     }
-    if !query.payload.is_empty() {
-        return Err(invalid_projection());
-    }
-    let snapshot = state
-        .store
-        .lock()
-        .await
-        .list_projects_snapshot()
-        .await
-        .map_err(|error| store_error_to_ipc_error(&error, None))?;
-    let (result, cursor) = project_list_response(
-        snapshot,
-        query.project_id,
-        session.allowed_projects.as_ref(),
-    )?;
+    let map_error = |error: StoreError| store_error_to_ipc_error(&error, None);
+    let (result, cursor) = match query.query_type.as_str() {
+        "ListProjects" | "GetProject" if !query.payload.is_empty() => {
+            return Err(invalid_projection());
+        }
+        "ListProjects" => project_list_response(
+            state
+                .store
+                .lock()
+                .await
+                .list_projects_snapshot()
+                .await
+                .map_err(map_error)?,
+            query.project_id,
+            session.allowed_projects.as_ref(),
+        )?,
+        "GetProject" => {
+            let id = query.project_id.ok_or_else(invalid_projection)?;
+            projection_response(
+                state
+                    .store
+                    .lock()
+                    .await
+                    .get_project_snapshot(id)
+                    .await
+                    .map_err(map_error)?,
+            )?
+        }
+        _ => return Err(mysql_operation_unavailable()),
+    };
     Ok(QueryResponse {
         request_id: query.request_id,
         watermark: Some(cursor),
@@ -1293,11 +1372,10 @@ async fn query_terminal_acquisition_result(
     })
 }
 
-async fn query_command_receipt(
-    state: &Arc<DaemonRuntimeState>,
+fn parse_receipt_query(
     session: &AuthenticatedSession,
-    query: QueryEnvelope,
-) -> Result<QueryResponse, IpcError> {
+    payload: Map<String, Value>,
+) -> Result<ReceiptQueryPayload, IpcError> {
     // Le project_id de la requête est déclaré par le client, pas la provenance du reçu.
     // Sans provenance vérifiée par le Store, refuser aussi les reçus historiques.
     if session.allowed_projects.is_some() {
@@ -1306,15 +1384,22 @@ async fn query_command_receipt(
             "Provenance du reçu non vérifiée pour cette portée",
         ));
     }
-    let payload: ReceiptQueryPayload = serde_json::from_value(Value::Object(query.payload))
-        .map_err(|_| {
-            IpcError::new(
-                ErrorCode::InvalidArgument,
-                None,
-                "Payload GetCommandReceipt invalide",
-                RetryClass::Never,
-            )
-        })?;
+    serde_json::from_value(Value::Object(payload)).map_err(|_| {
+        IpcError::new(
+            ErrorCode::InvalidArgument,
+            None,
+            "Payload GetCommandReceipt invalide",
+            RetryClass::Never,
+        )
+    })
+}
+
+async fn query_command_receipt(
+    state: &Arc<DaemonRuntimeState>,
+    session: &AuthenticatedSession,
+    query: QueryEnvelope,
+) -> Result<QueryResponse, IpcError> {
+    let payload = parse_receipt_query(session, query.payload)?;
     let cmd_id = payload.command_id;
     if let Some(reference) = payload.result_ref {
         if reference.starts_with(
@@ -1361,6 +1446,14 @@ async fn query_command_receipt(
             })?
             .map_err(|e| store_error_to_ipc_error(&e, Some(cmd_id)))?;
 
+    receipt_inspection_response(query.request_id, cmd_id, outcome)
+}
+
+fn receipt_inspection_response(
+    request_id: unleash_domain::RequestId,
+    cmd_id: CommandId,
+    outcome: ReceiptInspectionOutcome,
+) -> Result<QueryResponse, IpcError> {
     match outcome {
         ReceiptInspectionOutcome::Full(inspection) => {
             let result = serde_json::to_value(inspection).map_err(|e| {
@@ -1370,7 +1463,7 @@ async fn query_command_receipt(
                 )
             })?;
             Ok(QueryResponse {
-                request_id: query.request_id,
+                request_id,
                 watermark: None,
                 result,
             })
@@ -1422,6 +1515,14 @@ fn is_provider_profile_command(command: &CommandEnvelope) -> bool {
     )
 }
 
+fn mutation_backpressure(command: CommandId) -> IpcError {
+    IpcError::from_reason(
+        ReasonCode::Backpressure,
+        "Nombre maximal de mutations IPC en vol atteint",
+    )
+    .with_command_id(command)
+}
+
 /// Retourne `true` si le hook `PostCommitAction::DropConnection` demande de couper la connexion sans réponse.
 #[expect(
     clippy::too_many_lines,
@@ -1449,11 +1550,7 @@ async fn handle_command_frame(
 
     // Backpressure immédiate côté serveur IPC avant attente
     let Ok(_in_flight_permit) = Arc::clone(&state.in_flight_mutations).try_acquire_owned() else {
-        let ipc = IpcError::from_reason(
-            ReasonCode::Backpressure,
-            "Nombre maximal de mutations IPC en vol atteint",
-        )
-        .with_command_id(cmd.command_id);
+        let ipc = mutation_backpressure(cmd.command_id);
         let _ = write_json_frame_timeout(stream, &ipc, RESPONSE_WRITE_TIMEOUT).await;
         return false;
     };
