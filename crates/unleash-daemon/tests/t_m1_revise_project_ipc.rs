@@ -427,7 +427,11 @@ async fn run_project_cli(binary: &Path, socket: &Path, arguments: &[&str]) -> Ou
         "capture incomplète: stdout {stdout_capture:?}, stderr {stderr_capture:?}\n{}",
         diagnostic()
     );
-    Output { status, stdout, stderr }
+    Output {
+        status,
+        stdout,
+        stderr,
+    }
 }
 
 fn describe_project_cli_output(stdout: &[u8], stderr: &[u8]) -> String {
