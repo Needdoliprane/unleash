@@ -897,12 +897,14 @@ fn t_f005_003_choice_waits_for_its_producer() {
                         "when": {"op": "exists", "path": "/results/develop/status"},
                         "then": then,
                     }],
-                    "otherwise": otherwise,
+                    "otherwise": {
+                        "id": "recover", "kind": "sequence", "steps": [otherwise],
+                    },
                 }],
             });
             *workflow
                 .pointer_mut("/budget/max_step_activations")
-                .unwrap() = json!(4);
+                .unwrap() = json!(5);
         },
     );
     let project = create.project_id.unwrap();
@@ -931,32 +933,38 @@ fn t_f005_003_choice_waits_for_its_producer() {
     plan.scope_id = project.to_string();
     plan.scope_revision = Revision::new(1);
     plan.contract_version_id = "contract-v1".to_owned();
-    plan.definition_node_id = "finish".to_owned();
-    plan.step_id = StepId::from_u128(0x5941);
-    plan.task_id = TaskId::from_u128(0x5942);
-    let mut request = fixture.envelope(24, RUN.as_uuid(), Revision::new(2), "ActivateWorkflowTask");
-    request.payload = serde_json::from_value(serde_json::to_value(&plan).unwrap()).unwrap();
-    let command = request.command_id;
+    for (number, node, step, task) in [
+        (24, "finish", 0x5941, 0x5942),
+        (25, "fallback", 0x5943, 0x5944),
+    ] {
+        plan.definition_node_id = node.to_owned();
+        plan.step_id = StepId::from_u128(step);
+        plan.task_id = TaskId::from_u128(task);
+        let mut request =
+            fixture.envelope(number, RUN.as_uuid(), Revision::new(2), "ActivateWorkflowTask");
+        request.payload = serde_json::from_value(serde_json::to_value(&plan).unwrap()).unwrap();
+        let command = request.command_id;
 
-    let before = choice_activation_state(&fixture.store, command);
-    assert_eq!(before.run, (2, 4, 2));
-    assert_eq!(
-        before
-            .tasks
-            .iter()
-            .map(|(_, node, task, step)| (node.as_str(), task.as_str(), step.as_str()))
-            .collect::<Vec<_>>(),
-        [("develop", "ready", "ready")],
-    );
-    assert!(!before.has_receipt);
+        let before = choice_activation_state(&fixture.store, command);
+        assert_eq!(before.run, (2, 5, 2));
+        assert_eq!(
+            before
+                .tasks
+                .iter()
+                .map(|(_, node, task, step)| (node.as_str(), task.as_str(), step.as_str()))
+                .collect::<Vec<_>>(),
+            [("develop", "ready", "ready")],
+        );
+        assert!(!before.has_receipt);
 
-    let result = fixture.store.activate_workflow_task(request);
-    let after = choice_activation_state(&fixture.store, command);
-    assert!(
-        matches!(&result, Err(StoreError::EvidenceUnavailable(_))),
-        "guard awaits a result from develop. Got {result:?}. Before {before:?}. After {after:?}",
-    );
-    assert_eq!(after, before);
+        let result = fixture.store.activate_workflow_task(request);
+        let after = choice_activation_state(&fixture.store, command);
+        assert!(
+            matches!(&result, Err(StoreError::EvidenceUnavailable(_))),
+            "guard awaits a result from develop before {node}. Got {result:?}. Before {before:?}. After {after:?}",
+        );
+        assert_eq!(after, before);
+    }
     fixture.store.shutdown().unwrap();
 }
 
