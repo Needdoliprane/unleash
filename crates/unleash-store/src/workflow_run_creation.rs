@@ -261,7 +261,15 @@ impl UnleashStore {
         envelope: &CommandEnvelope,
         caller: &CallerAuthority,
         request: &Request,
-    ) -> Result<(Inputs, RunPlan, DaemonEpoch, Option<RunPublicationProvenance>), StoreError> {
+    ) -> Result<
+        (
+            Inputs,
+            RunPlan,
+            DaemonEpoch,
+            Option<RunPublicationProvenance>,
+        ),
+        StoreError,
+    > {
         self.read_snapshot(|conn, _| {
             let daemon = read_daemon_state_conn(conn)?;
             let (project, mission_revision) = verify_target(

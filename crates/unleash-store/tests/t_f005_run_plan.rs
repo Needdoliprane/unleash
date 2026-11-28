@@ -91,7 +91,12 @@ fn publication_fixture(config: StoreConfig) -> (Fixture, CallerAuthority, Publis
         actor_id,
         role: CallerRole::HumanOperator,
     };
-    let mut create = fixture.envelope(30, DRAFT.as_uuid(), Revision::INITIAL, "CreateWorkflowDraft");
+    let mut create = fixture.envelope(
+        30,
+        DRAFT.as_uuid(),
+        Revision::INITIAL,
+        "CreateWorkflowDraft",
+    );
     let project = create.project_id.unwrap();
     let pins = publish_source_catalogue(&fixture, None);
     let definition = published_source_definition();
@@ -118,8 +123,12 @@ fn publication_fixture(config: StoreConfig) -> (Fixture, CallerAuthority, Publis
     .unwrap();
     retain_source_report(&fixture, project, &text, &normalized, manifest);
 
-    let mut publish =
-        fixture.envelope(32, DRAFT.as_uuid(), Revision::new(1), "PublishWorkflowVersion");
+    let mut publish = fixture.envelope(
+        32,
+        DRAFT.as_uuid(),
+        Revision::new(1),
+        "PublishWorkflowVersion",
+    );
     publish.payload = serde_json::from_value(json!({
         "draft_id": DRAFT, "draft_revision": 1, "validation_report_id": REPORT,
         "normalized_digest": digest, "workflow_id": LOGICAL_SOURCE, "expected_previous_version": 0,
@@ -171,7 +180,11 @@ fn published_source_definition() -> Value {
 }
 
 fn publish_source_catalogue(fixture: &Fixture, project: Option<ProjectId>) -> [Value; 3] {
-    let kind = if project.is_some() { "project" } else { "global" };
+    let kind = if project.is_some() {
+        "project"
+    } else {
+        "global"
+    };
     let owner = project.map_or_else(|| "global".to_owned(), |id| id.to_string());
     let scope = json!({"kind": kind, "owner_id": project});
     let skill_ref = json!({"id": "skill.publication", "version": 1, "scope": scope});
@@ -452,7 +465,9 @@ fn t_f005_create_run_publication_scope_is_project_local() {
     assert!(matches!(absent, StoreError::EvidenceUnavailable(_)));
     assert_no_run_effects(store, absent_run);
 
-    let refused = store.create_prepared_workflow_run(denied, caller).unwrap_err();
+    let refused = store
+        .create_prepared_workflow_run(denied, caller)
+        .unwrap_err();
     assert_eq!(refused.error_code(), absent.error_code());
     assert_eq!(refused.to_string(), absent.to_string());
     assert_no_run_effects(store, denied_run);

@@ -14,8 +14,7 @@ use uuid::Uuid;
 
 use crate::{
     StoreConfig, StoreError, objects::read_verified_object_bytes_conn,
-    workflow_activation::push_workflow_children,
-    workflow_publication::RunPublicationProvenance,
+    workflow_activation::push_workflow_children, workflow_publication::RunPublicationProvenance,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

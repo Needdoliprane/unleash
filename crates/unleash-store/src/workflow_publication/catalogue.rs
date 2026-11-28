@@ -14,7 +14,8 @@ use unleash_protocol::{
 
 use crate::workflow_activation::push_workflow_children;
 use crate::workflow_run_plan::{
-    RegistryScope, RegistryVersion, Role, VersionRef, read_document, registry_version, require_reference,
+    RegistryScope, RegistryVersion, Role, VersionRef, read_document, registry_version,
+    require_reference,
 };
 use crate::{StoreConfig, StoreError};
 
@@ -79,7 +80,10 @@ impl Manifest {
         bytes: &[u8],
         profile: WorkflowValidationProfile,
     ) -> Result<Self, StoreError> {
-        let manifest: Self = parse(bytes, "Format de manifeste de publication non pris en charge")?;
+        let manifest: Self = parse(
+            bytes,
+            "Format de manifeste de publication non pris en charge",
+        )?;
         if manifest.schema_version != 1 || !manifest.profiles.contains(&profile) {
             return Err(invalid("Le manifeste ne couvre pas le profil publié"));
         }
@@ -89,7 +93,9 @@ impl Manifest {
             .iter()
             .any(|entry| !seen.insert(entry.registry_version_id.as_str()))
         {
-            return Err(invalid("Une version de registre est répétée dans le manifeste"));
+            return Err(invalid(
+                "Une version de registre est répétée dans le manifeste",
+            ));
         }
         Ok(manifest)
     }

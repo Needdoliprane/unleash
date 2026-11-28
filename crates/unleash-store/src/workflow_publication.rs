@@ -149,7 +149,9 @@ pub(crate) fn revalidate_run_provenance(
         ));
     }
     if let Some(source) = current {
-        source.catalogue(conn, project)?.require_eligible(conn, project)?;
+        source
+            .catalogue(conn, project)?
+            .require_eligible(conn, project)?;
     }
     Ok(())
 }
