@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Lecture du reçu V030 exact et de ses blocs depuis un snapshot autorisé (REQ-KNOW-004/005).
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde_json::{Value, json};
 use unleash_domain::{ActorId, ProjectId, Sequence, Sha256Digest, StreamId};
 use unleash_protocol::{EventCursor, MAX_FRAME_BYTES};
@@ -239,21 +239,26 @@ fn read_receipt_evidence(
         ],
         |row| Ok(ReceiptEvidence {
             hash: row.get(0)?,
-            size_bytes: row.get(1)?,
+            size_bytes: read_unsigned_integer(row, 1)?,
             intent_id: row.get(2)?,
-            intent_revision: row.get(3)?,
+            intent_revision: read_unsigned_integer(row, 3)?,
             query_id: row.get(4)?,
-            scope_revision: row.get(5)?,
-            catalog_revision: row.get(6)?,
+            scope_revision: read_unsigned_integer(row, 5)?,
+            catalog_revision: read_unsigned_integer(row, 6)?,
             coverage_ref: row.get(7)?,
             principal_id: row.get(8)?,
             command_receipt_id: row.get(9)?,
-            query_sequence: row.get(10)?,
+            query_sequence: read_unsigned_integer(row, 10)?,
             stream_id: daemon.stream_id,
         }),
     )
     .optional()?
     .ok_or_else(hidden_receipt)
+}
+
+fn read_unsigned_integer(row: &Row<'_>, index: usize) -> rusqlite::Result<u64> {
+    let value: i64 = row.get(index)?;
+    u64::try_from(value).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(index, value))
 }
 
 fn read_receipt_content(
