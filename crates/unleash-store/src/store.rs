@@ -1411,11 +1411,12 @@ impl UnleashStore {
     /// Claims the native startup of one admitted invocation attempt.
     ///
     /// The invocation stays admitted and the held reservations are preserved.
-    /// The returned manifest was read from the private object store after commit.
-    /// Unavailable bytes preserve the claim for reconciliation.
+    /// The context manifest and any pinned workflow task inputs are read from
+    /// the private object store after commit. Unavailable bytes preserve the
+    /// claim for reconciliation.
     ///
     /// # Errors
-    /// Refuses a stale admission, non-live context, revoked scope or unavailable writer.
+    /// Refuses a stale admission, unavailable evidence, revoked scope or unavailable writer.
     pub fn claim_invocation_worker(
         &self,
         admission: crate::AdmissionCommit,
@@ -1424,15 +1425,7 @@ impl UnleashStore {
         let claim = self.execute_in_writer_tx(WriteCriticality::Critical, move |tx, now| {
             crate::admission::claim_worker_launch(tx, &config, now, &admission)
         })?;
-        let manifest = self.read_snapshot(|conn, _ctx| {
-            crate::objects::read_verified_evidence_bytes_bounded(
-                conn,
-                &self.config,
-                claim.context_manifest_digest,
-                unleash_protocol::MAX_FRAME_BYTES,
-            )
-        })?;
-        Ok((claim, manifest))
+        self.read_snapshot(|conn, _ctx| claim.read_context(conn, &self.config))
     }
 
     /// Commit the start of the exact prepared invocation and its attempted worker.
@@ -1446,6 +1439,7 @@ impl UnleashStore {
         identity: crate::WorkerProcessObservation,
     ) -> Result<unleash_protocol::EventCursor, StoreError> {
         let config = self.config.clone();
+        let preparation = preparation.without_workflow_task();
         self.execute_in_writer_tx(WriteCriticality::Critical, move |tx, now| {
             crate::admission::commit_worker_running(tx, &config, now, &preparation, &identity)
         })
@@ -1505,6 +1499,7 @@ impl UnleashStore {
         loss: crate::admission::WorkerContinuationLoss,
     ) -> Result<unleash_protocol::EventCursor, StoreError> {
         let config = self.config.clone();
+        let preparation = preparation.without_workflow_task();
         self.execute_in_writer_tx(WriteCriticality::Critical, move |tx, now| {
             crate::admission::record_worker_continuation_lost(
                 tx,

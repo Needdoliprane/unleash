@@ -69,6 +69,14 @@ Pour produire ce bundle, le harness lit la [politique modèle versionnée](../F0
 
 Le registre d’admission a trois propriétaires typés sous le même plafond : invocation agente, replay_worker et provider_probe. Le dernier sert à la configuration initiale sous [F012](../F012-model-api-router/interfaces.md), sans agent factice ni hiérarchie nouvelle. Les phases passives d’inspection ne démarrent aucune génération.
 
+## Préparation d’une tâche de workflow
+
+Pour une invocation admise qui provient d’une activation de workflow, le claim recoupe la tâche, l’étape, le run et les événements d’origine. La préparation relit les entrées littérales du nœud `execute_skill` dans la définition épinglée puis vérifiée par son digest. Elle conserve la clé du contrat engagé et les coordonnées exactes de la tentative. Les écritures du Store qui ne consomment que les coordonnées écartent les entrées.
+
+Le manifeste d’origine garde ses octets et son digest. Si la définition épinglée est indisponible après le claim, la réservation reste détenue pour réconciliation. Les invocations sans rattachement à un workflow gardent leur préparation habituelle. Le canal privé `unleash.agent-worker.v2` indique que le worker reçoit une tâche. Après l’engagement durable d’`InvocationStarted`, le contrôleur envoie la trame de permis V2 liée aux mêmes coordonnées. Son objet `workflow_task` contient `run_id`, `step_id`, `task_id`, `workflow_version_id`, `definition_hash`, `contract_version_id` et les entrées `inputs` de la tâche épinglée.
+
+L’ACK `activated` de V2 porte `workflow_task_digest`, l’empreinte SHA-256 du JSON canonique de la tâche reçue. Le contrôleur vérifie version, PID, coordonnées et empreinte. Un message hors contrat suit la réconciliation de l’activation. Les trames ordinaires conservent V1 et les mêmes champs. L’ACK confirme la remise des entrées. L’exécution du skill et la sortie métier gardent leur qualification propre.
+
 ## Collecte sur le canal du worker
 
 Après `Activated`, le contrôleur peut lire une trame privée de version 1, de type `output_candidate`. Elle porte la version, le PID, le binding exact de l’accusé et le JSON UTF-8 d’origine dans `output_json`. Le contrôleur borne la taille de la trame et compare son rattachement à l’enfant détenu. Il remet les octets et le curseur `InvocationStarted` au [Store de la tentative](../F005-workflow-engine/interfaces.md#collecte-dune-sortie-de-tentative).

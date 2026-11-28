@@ -67,7 +67,7 @@ pub use admission::{
     AdmissionEligibilityObservation, AdmissionOutcome, AdmissionSnapshotToken, AdmissionUnit,
     AdmissionUrgency, ExecutionAdmissionSnapshot, ExecutionCheckpointObservation,
     ExecutionCheckpointRequestRecord, ExecutionContinuation, WorkerLaunchPreparation,
-    WorkerProcessObservation,
+    WorkerProcessObservation, WorkerWorkflowTask,
 };
 pub use agent_creation::PreparedAgentCreation;
 pub use agent_from_task::AgentWorkflowPreparation;

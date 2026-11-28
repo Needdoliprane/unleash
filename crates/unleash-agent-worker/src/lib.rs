@@ -1,6 +1,10 @@
 //! Private inherited channel for an ephemeral invocation attempt.
 #![forbid(unsafe_code)]
 
+mod task;
+
+pub use task::{WorkerActivationReply, WorkerTask, WorkerTaskAcknowledgement, WorkerTaskPermit};
+
 use std::fmt;
 use std::io::{Read, Write};
 
@@ -18,6 +22,9 @@ pub enum WorkerWireVersion {
     /// Exact attempt and manifest binding.
     #[serde(rename = "unleash.agent-worker.v1")]
     V1,
+    /// The permit also carries the pinned workflow task.
+    #[serde(rename = "unleash.agent-worker.v2")]
+    V2,
 }
 
 /// Continuation coordinates the parent selects from the committed admission.
@@ -188,20 +195,45 @@ pub fn run_inherited_channel(
     };
     send(&mut writer, &reply)?;
 
-    let Some(permit) = receive::<WorkerPermit>(&mut reader)? else {
-        return Ok(());
+    let task_digest = match reply.wire_version {
+        WorkerWireVersion::V1 => {
+            let Some(permit) = receive::<WorkerPermit>(&mut reader)? else {
+                return Ok(());
+            };
+            require_matching_permit(&reply, permit.wire_version, &permit.binding)?;
+            None
+        }
+        WorkerWireVersion::V2 => {
+            let Some(permit) = task::receive_task_permit(&mut reader)? else {
+                return Ok(());
+            };
+            require_matching_permit(&reply, permit.wire_version, &permit.binding)?;
+            Some(permit.workflow_task.digest()?)
+        }
     };
-    if permit.wire_version != reply.wire_version || permit.binding != reply.binding {
-        return Err(WorkerChannelError::Permit);
-    }
     reply.kind = WorkerReplyKind::Activated;
-    send(&mut writer, &reply)?;
+    let acknowledgement = match task_digest {
+        Some(digest) => WorkerActivationReply::with_task(reply, digest),
+        None => WorkerActivationReply::Ordinary(reply),
+    };
+    send(&mut writer, &acknowledgement)?;
 
     if read_frame(&mut reader)
         .map_err(|_| WorkerChannelError::Frame)?
         .is_some()
     {
         return Err(WorkerChannelError::Message);
+    }
+    Ok(())
+}
+
+fn require_matching_permit(
+    reply: &WorkerReply,
+    version: WorkerWireVersion,
+    binding: &WorkerBinding,
+) -> Result<(), WorkerChannelError> {
+    if version != reply.wire_version || binding != &reply.binding {
+        return Err(WorkerChannelError::Permit);
     }
     Ok(())
 }
@@ -213,7 +245,7 @@ fn receive<T: DeserializeOwned>(reader: &mut impl Read) -> Result<Option<T>, Wor
         .transpose()
 }
 
-fn send(writer: &mut impl Write, reply: &WorkerReply) -> Result<(), WorkerChannelError> {
+fn send(writer: &mut impl Write, reply: &impl Serialize) -> Result<(), WorkerChannelError> {
     let frame = serde_json::to_vec(reply).map_err(|_| WorkerChannelError::Message)?;
     write_frame(writer, &frame).map_err(|_| WorkerChannelError::Frame)
 }
