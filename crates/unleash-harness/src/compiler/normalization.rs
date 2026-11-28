@@ -1,15 +1,19 @@
 //! Compilation mécanique du sous-ensemble séquentiel v1 (REQ-COMP-007).
 
+use std::fmt;
+
 use serde_json::{Number, Value};
 use thiserror::Error;
 use unleash_domain::Sha256Digest;
 
 use crate::ast::{
-    Binding, DecodeError, Definition, Node, NodeKind, NodeKindName, TaskType, decode,
+    Binding, DecodeError, Definition, Guard, GuardOp, Node, NodeKind, NodeKindName, TaskType,
+    decode,
 };
 use crate::profile::Profile;
-use crate::values::{Identifier, Version, VersionRef};
+use crate::values::{Identifier, Scalar, Version, VersionRef};
 
+use super::guard_paths::for_each_guard_path;
 use super::{
     LocalReferenceDiagnostic, ResultVisibilityDiagnostic, validate_local_references,
     validate_result_visibility,
@@ -30,7 +34,7 @@ pub struct CompilationBounds {
     pub max_concurrent_action_executions: u64,
 }
 
-/// Diagnostic localisé des passes structurelles du compilateur.
+/// Diagnostic localisé des passes du compilateur.
 #[derive(Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CompilationDiagnostic {
@@ -38,6 +42,27 @@ pub enum CompilationDiagnostic {
     LocalReference(LocalReferenceDiagnostic),
     /// Lecture de résultat hors de sa portée.
     ResultVisibility(ResultVisibilityDiagnostic),
+    /// Comparaison incompatible avec le type textuel d'un statut de résultat.
+    IncompatibleResultStatus {
+        /// JSON Pointer du champ `path` dans la garde source.
+        pointer: String,
+        /// Nœud qui produit le résultat lu.
+        producer: Identifier,
+        /// Comparaison appliquée au statut.
+        operator: GuardOp,
+    },
+}
+
+impl fmt::Display for CompilationDiagnostic {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let message = match self {
+            Self::LocalReference(_) | Self::ResultVisibility(_) => "référence ou portée invalide",
+            Self::IncompatibleResultStatus { .. } => {
+                "comparaison incompatible avec un statut de résultat textuel"
+            }
+        };
+        write!(formatter, "{message} ({self:?})")
+    }
 }
 
 /// Valeur par défaut ajoutée au document pendant la normalisation.
@@ -93,7 +118,7 @@ pub enum CompileWorkflowError {
         task_type: Option<TaskType>,
     },
     /// Premier diagnostic localisé produit par une passe du compilateur.
-    #[error("référence ou portée invalide ({0:?})")]
+    #[error("{0}")]
     Diagnostic(CompilationDiagnostic),
     /// Version exacte de rôle indisponible.
     #[error("version de rôle absente du catalogue ({0:?})")]
@@ -119,13 +144,14 @@ pub enum CompileWorkflowError {
 /// `task` de type `execute_skill` ou `integrate`.
 ///
 /// Chaque paire du catalogue fournit le document exact d'un rôle résolu et
-/// celui de son `entry_skill` qualifié. Le typage des valeurs, l'éligibilité
-/// du catalogue et les droits relèvent des autres passes de validation.
+/// celui de son `entry_skill` qualifié. Le typage des gardes couvre le statut
+/// natif des résultats. Le typage contractuel, l'éligibilité du catalogue et
+/// les droits relèvent des autres passes de validation.
 ///
 /// # Errors
 /// Retourne un refus typé pour une définition hors de ce sous-ensemble, une
-/// référence invalide, une entrée de catalogue indisponible ou incohérente,
-/// un dépassement de borne ou un échec de normalisation.
+/// référence ou un type de garde invalide, une entrée de catalogue indisponible
+/// ou incohérente, un dépassement de borne ou un échec de normalisation.
 pub fn compile_workflow(
     bytes: &[u8],
     catalogue: &[(Value, Value)],
@@ -153,6 +179,10 @@ pub fn compile_workflow(
         };
         resolve_role(role, catalogue)?;
     }
+    // Seuls les nœuds sequence/task sont admis ici. Leur garde est celle de fin.
+    if let Some(diagnostic) = first_incompatible_result_status(definition.success_when()) {
+        return Err(CompileWorkflowError::Diagnostic(diagnostic));
+    }
 
     // Le décodage strict a déjà contrôlé les clés et les limites structurelles.
     let document: Value = serde_json::from_slice(bytes)
@@ -174,6 +204,47 @@ pub fn compile_workflow(
         diagnostics_truncated: false,
         bounds,
     })
+}
+
+fn first_incompatible_result_status(guard: &Guard) -> Option<CompilationDiagnostic> {
+    let mut diagnostic = None;
+    for_each_guard_path(
+        guard,
+        "/completion/success_when",
+        &mut |guard, path, pointer| {
+            if diagnostic.is_some() {
+                return;
+            }
+            let Some((producer, "status")) = path
+                .as_str()
+                .strip_prefix("/results/")
+                .and_then(|suffix| suffix.split_once('/'))
+            else {
+                return;
+            };
+            let incompatible = match guard {
+                Guard::Eq { value, .. } | Guard::Ne { value, .. } => {
+                    !matches!(value, Scalar::Text(_))
+                }
+                Guard::In { values, .. } => {
+                    values.iter().any(|value| !matches!(value, Scalar::Text(_)))
+                }
+                Guard::Lt { .. } | Guard::Lte { .. } | Guard::Gt { .. } | Guard::Gte { .. } => true,
+                Guard::Exists { .. }
+                | Guard::All { .. }
+                | Guard::Any { .. }
+                | Guard::Not { .. } => false,
+            };
+            if incompatible && let Ok(producer) = producer.parse() {
+                diagnostic = Some(CompilationDiagnostic::IncompatibleResultStatus {
+                    pointer,
+                    producer,
+                    operator: guard.op(),
+                });
+            }
+        },
+    );
+    diagnostic
 }
 
 fn equivalent_definition(left: &Definition, right: &Definition) -> bool {

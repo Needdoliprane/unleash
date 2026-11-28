@@ -7,8 +7,8 @@
 
 use serde_json::{Value, json};
 use unleash_domain::Sha256Digest;
-use unleash_harness::ast::{NodeKind, decode};
-use unleash_harness::compiler::compile_workflow;
+use unleash_harness::ast::{GuardOp, NodeKind, decode};
+use unleash_harness::compiler::{CompilationDiagnostic, CompileWorkflowError, compile_workflow};
 use unleash_harness::contract::{SchemaCheck, SchemaVerdict, evaluate_schema_rule};
 use unleash_harness::profile::Profile;
 
@@ -36,11 +36,9 @@ fn catalogue_document(bytes: &[u8]) -> Value {
     serde_json::from_slice(bytes).expect("document du catalogue de fixture")
 }
 
-#[test]
-fn merge_only_normalization_ignores_object_key_order() {
-    assert_ne!(MERGE_ONLY, MERGE_ONLY_JCS);
+fn merge_only_catalogue() -> [(Value, Value); 2] {
     // Chaque entrée associe le rôle de la fixture à son entry_skill exact.
-    let catalogue = [
+    [
         (
             catalogue_document(include_bytes!("../../../.claude/examples/role.json")),
             catalogue_document(include_bytes!("../../../.claude/examples/skill.json")),
@@ -53,7 +51,13 @@ fn merge_only_normalization_ignores_object_key_order() {
                 "../../../.claude/examples/integration-skill.json"
             )),
         ),
-    ];
+    ]
+}
+
+#[test]
+fn merge_only_normalization_ignores_object_key_order() {
+    assert_ne!(MERGE_ONLY, MERGE_ONLY_JCS);
+    let catalogue = merge_only_catalogue();
     let original =
         compile_workflow(MERGE_ONLY, &catalogue).expect("compiler la fixture Dev → Merge");
     let reordered =
@@ -172,4 +176,85 @@ fn numeric_skill_input_preserves_value_across_json_spellings() {
         Sha256Digest::from_bytes(canonical.as_bytes())
     );
     assert_eq!(decimal_result, integer_result);
+}
+
+const MERGE_STATUS: &str = "/results/merge/status";
+
+fn merge_only_with_completion_guard(guard: Value) -> Vec<u8> {
+    let mut draft = catalogue_document(MERGE_ONLY);
+    *draft
+        .pointer_mut("/completion/success_when")
+        .expect("garde de fin de la fixture") = guard;
+    serde_json::to_vec(&draft).expect("brouillon avec garde de fin")
+}
+
+#[test]
+fn t_f006_004_compile_accepts_textual_result_status() {
+    let catalogue = merge_only_catalogue();
+    for guard in [
+        json!({"op": "eq", "path": MERGE_STATUS, "value": "succeeded"}),
+        json!({"op": "in", "path": MERGE_STATUS, "values": ["succeeded", "failed"]}),
+        json!({"op": "exists", "path": MERGE_STATUS}),
+    ] {
+        let compiled = compile_workflow(&merge_only_with_completion_guard(guard), &catalogue)
+            .expect("compiler la garde de statut textuel");
+        assert_eq!(compiled.profile, Profile::V1);
+        assert!(compiled.diagnostics.is_empty());
+    }
+}
+
+#[test]
+fn t_f006_004_compile_rejects_incompatible_result_status() {
+    let catalogue = merge_only_catalogue();
+    for (expected_pointer, expected_operator, guard) in [
+        (
+            "/completion/success_when/term/terms/0/path",
+            GuardOp::Eq,
+            json!({
+                "op": "not",
+                "term": {
+                    "op": "all",
+                    "terms": [{"op": "eq", "path": MERGE_STATUS, "value": 1}]
+                }
+            }),
+        ),
+        (
+            "/completion/success_when/path",
+            GuardOp::Lt,
+            json!({"op": "lt", "path": MERGE_STATUS, "value": 1}),
+        ),
+        (
+            "/completion/success_when/path",
+            GuardOp::Ne,
+            json!({"op": "ne", "path": MERGE_STATUS, "value": false}),
+        ),
+        (
+            "/completion/success_when/terms/1/path",
+            GuardOp::In,
+            json!({
+                "op": "any",
+                "terms": [
+                    {"op": "exists", "path": MERGE_STATUS},
+                    {"op": "in", "path": MERGE_STATUS, "values": [1, 2]}
+                ]
+            }),
+        ),
+    ] {
+        let result =
+            compile_workflow(&merge_only_with_completion_guard(guard), &catalogue).map(|_| ());
+        assert!(
+            matches!(
+                &result,
+                Err(CompileWorkflowError::Diagnostic(
+                    CompilationDiagnostic::IncompatibleResultStatus {
+                        pointer,
+                        producer,
+                        operator,
+                    },
+                )) if pointer == expected_pointer && producer.as_str() == "merge"
+                    && *operator == expected_operator
+            ),
+            "diagnostic attendu pour {expected_operator:?} à {expected_pointer}, reçu {result:?}"
+        );
+    }
 }
