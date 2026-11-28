@@ -222,7 +222,10 @@ fn assert_recovery_started(
     assert_eq!(event.event_type, "DaemonRecoveryStarted");
     assert_eq!(event.stream_id, after.stream_id);
     assert_eq!(event.sequence, after.sequence.next());
-    assert_eq!(event.aggregate_id, recovering.authority_generation.as_uuid());
+    assert_eq!(
+        event.aggregate_id,
+        recovering.authority_generation.as_uuid()
+    );
     assert_eq!(event.aggregate_revision, recovering.revision);
     assert_eq!(event.project_id, None);
     assert_eq!(event.command_id, None);
@@ -230,12 +233,21 @@ fn assert_recovery_started(
     assert_eq!(event.causation.id, instance.to_string());
     assert_eq!(event.correlation_id, event.event_id);
     assert_eq!(event.sensitivity, Sensitivity::Public);
-    assert_eq!(event.recorded_at.timestamp_millis(), recovering.started_at_ms.as_i64());
+    assert_eq!(
+        event.recorded_at.timestamp_millis(),
+        recovering.started_at_ms.as_i64()
+    );
     assert_eq!(
         event.payload,
         serde_json::Map::from_iter([
-            ("daemon_epoch".into(), Value::from(recovering.daemon_epoch.as_u64())),
-            ("daemon_instance_id".into(), Value::from(instance.to_string())),
+            (
+                "daemon_epoch".into(),
+                Value::from(recovering.daemon_epoch.as_u64())
+            ),
+            (
+                "daemon_instance_id".into(),
+                Value::from(instance.to_string())
+            ),
             ("previous_mode".into(), Value::from(before.mode.to_string())),
         ])
     );
@@ -275,7 +287,14 @@ async fn t_f002_mysql_daemon_recovery_entry_rolls_back_failed_append() {
         .unwrap();
     assert_eq!(previous_mode, before.mode);
     assert_eq!(recovering.daemon_epoch, before.daemon_epoch);
-    assert_recovery_started(&before, &recovering, &event, cursor, instance, "fixture-boot");
+    assert_recovery_started(
+        &before,
+        &recovering,
+        &event,
+        cursor,
+        instance,
+        "fixture-boot",
+    );
     store.shutdown().await.unwrap();
 }
 

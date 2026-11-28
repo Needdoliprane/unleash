@@ -3,8 +3,8 @@ use serde::Deserialize;
 use serde_json::Value;
 use sqlx::MySqlConnection;
 use unleash_domain::{
-    ActorId, AuthorityGeneration, ClockPort, CommandId, ProjectId, ReceiptId, Revision, Sha256Digest,
-    TimestampMs,
+    ActorId, AuthorityGeneration, ClockPort, CommandId, ProjectId, ReceiptId, Revision,
+    Sha256Digest, TimestampMs,
 };
 use unleash_protocol::{
     CommandReceipt, CommandReceiptInspection, EventCausation, EventCausationKind, EventCursor,

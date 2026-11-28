@@ -180,7 +180,8 @@ impl MySqlProjectStore {
         new_instance_id: DaemonInstanceId,
     ) -> Result<(DaemonStateRow, DaemonMode, EventEnvelope), StoreError> {
         self.write_transaction(async |connection, state| {
-            let outcome = recovery::enter(connection, state, boot_identity, new_instance_id).await?;
+            let outcome =
+                recovery::enter(connection, state, boot_identity, new_instance_id).await?;
             Ok((outcome, Some(CommitEffect::RecoveryEntry(new_instance_id))))
         })
         .await
@@ -230,7 +231,10 @@ impl MySqlProjectStore {
             Ok(outcome)
         })
         .await;
-        result.map_err(|_| self.writer_state.interruption("délai de transaction dépassé"))?
+        result.map_err(|_| {
+            self.writer_state
+                .interruption("délai de transaction dépassé")
+        })?
     }
 
     /// Inspects the command receipt for the exact actor and command.

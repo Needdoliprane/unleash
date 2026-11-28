@@ -5,7 +5,8 @@ use unleash_domain::{
     ClockPort, DaemonEpoch, DaemonInstanceId, DaemonMode, Revision, Sequence, TimestampMs,
 };
 use unleash_protocol::{
-    EventCausation, EventCausationKind, EventEnvelope, MAX_WIRE_REVISION, Sensitivity, canonical_sha256,
+    EventCausation, EventCausationKind, EventEnvelope, MAX_WIRE_REVISION, Sensitivity,
+    canonical_sha256,
 };
 
 use super::{LedgerState, advance_event_sequence, next_event_sequence, unavailable};
@@ -13,7 +14,18 @@ use crate::{DaemonStateRow, StoreError, SystemUtcClock};
 
 pub(super) const RECOVERY_STARTED: &str = "DaemonRecoveryStarted";
 
-type DaemonRow = (u32, String, u64, String, String, String, i64, String, u64, i64);
+type DaemonRow = (
+    u32,
+    String,
+    u64,
+    String,
+    String,
+    String,
+    i64,
+    String,
+    u64,
+    i64,
+);
 
 pub(super) async fn read_daemon_state(
     connection: &mut MySqlConnection,
@@ -26,7 +38,8 @@ pub(super) async fn read_daemon_state(
     .fetch_one(connection)
     .await
     .map_err(|_| unavailable("lecture de l'état daemon"))?;
-    let (owner_uid, authority, epoch, instance, boot, stream, version, mode, revision, started) = row;
+    let (owner_uid, authority, epoch, instance, boot, stream, version, mode, revision, started) =
+        row;
     let mode = match mode.as_str() {
         "ready" => DaemonMode::Ready,
         "recovering" => DaemonMode::Recovering,
@@ -81,7 +94,9 @@ pub(super) async fn enter(
     let previous_revision = state.revision;
     let previous_mode = state.mode;
     state.revision = state.revision.next();
-    if state.daemon_epoch.as_u64() > MAX_WIRE_REVISION || state.revision.as_u64() > MAX_WIRE_REVISION {
+    if state.daemon_epoch.as_u64() > MAX_WIRE_REVISION
+        || state.revision.as_u64() > MAX_WIRE_REVISION
+    {
         return Err(StoreError::InvariantViolation(
             "compteurs du daemon MySQL saturés".into(),
         ));
@@ -141,14 +156,21 @@ async fn recovery_started_event(
     let event_id = event_id.parse().map_err(|_| {
         StoreError::InvariantViolation("identifiant d'événement de reprise MySQL divergent".into())
     })?;
-    let timestamp = DateTime::<Utc>::from_timestamp_millis(state.started_at_ms.as_i64()).ok_or_else(
-        || StoreError::InvariantViolation("horodatage de reprise MySQL invalide".into()),
-    )?;
+    let timestamp = DateTime::<Utc>::from_timestamp_millis(state.started_at_ms.as_i64())
+        .ok_or_else(|| {
+            StoreError::InvariantViolation("horodatage de reprise MySQL invalide".into())
+        })?;
     let instance = state.daemon_instance_id.to_string();
     let payload = Map::from_iter([
-        ("daemon_epoch".into(), Value::from(state.daemon_epoch.as_u64())),
+        (
+            "daemon_epoch".into(),
+            Value::from(state.daemon_epoch.as_u64()),
+        ),
         ("daemon_instance_id".into(), Value::from(instance.clone())),
-        ("previous_mode".into(), Value::from(previous_mode.to_string())),
+        (
+            "previous_mode".into(),
+            Value::from(previous_mode.to_string()),
+        ),
     ]);
     Ok(EventEnvelope {
         event_id,
