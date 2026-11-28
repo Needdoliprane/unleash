@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
-use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, mpsc, watch};
+use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use unleash_browser::LocalInventorySearchPaths;
 use unleash_domain::{
     AuthorityGeneration, DaemonEpoch, DaemonInstanceId, DaemonMode, InvocationId, StreamId,
@@ -34,6 +34,7 @@ use crate::ipc::{
     DaemonRuntimeState, SocketAccess, SocketBackend, StopRequest, publish_committed_events_ordered,
     spawn_accept_loop, write_json_frame_timeout,
 };
+use crate::managed_workers::spawn_native_scheduler;
 use crate::recovery::classify_and_finish_recovery;
 use crate::subscriptions::SubscriptionHub;
 
@@ -161,6 +162,7 @@ impl DaemonRuntimeState {
         let activity = self.broker_activity.admit()?;
         let observation_store = Arc::clone(&self.store);
         let drain_started = self.subscribe_drain_started();
+        let worker_wake = self.native_scheduler_wake.clone();
         Some(tokio::task::spawn_blocking(move || {
             let _activity = activity;
             let _mutation_permit = mutation_permit;
@@ -170,12 +172,18 @@ impl DaemonRuntimeState {
                 return Ok(None);
             }
             let observation = store.observe_invocation_admission_eligibility(invocation);
-            if let Err(ref error) = observation {
-                tracing::warn!(
+            match &observation {
+                Ok(Some(_)) => {
+                    if let Some(wake) = worker_wake {
+                        wake.notify_one();
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => tracing::warn!(
                     %invocation,
                     reason = ?error.reason_code(),
                     "Observation d'éligibilité impossible après affectation"
-                );
+                ),
             }
             observation
         }))
@@ -323,7 +331,7 @@ impl DaemonHandle {
                 Arc::clone(&runtime.store),
                 pool,
                 token,
-                inputs,
+                crate::execution_scheduler::InvocationScheduling::Explicit(inputs),
                 packaged_worker,
                 runtime.subscribe_drain_started(),
             )
@@ -449,6 +457,15 @@ impl UnleashDaemon {
                 backend: config.storage_backend,
             });
         }
+        if config
+            .invocation_worker_executable
+            .as_ref()
+            .is_some_and(|path| !path.is_absolute())
+        {
+            return Err(DaemonError::InvalidConfiguration(
+                "Le chemin du worker d'invocation doit être absolu".to_owned(),
+            ));
+        }
 
         let cfg_data_root = config.data_root.clone();
         let cfg_rdv_dir = config.rendezvous_dir.clone();
@@ -572,6 +589,10 @@ impl UnleashDaemon {
         let (stopped_tx, stopped_rx) = watch::channel(None::<DrainReport>);
         let (drain_started_tx, _drain_started_rx) = watch::channel(false);
         let shared_mode = Arc::new(RwLock::new(DaemonMode::Recovering));
+        let native_scheduler_wake = config
+            .invocation_worker_executable
+            .as_ref()
+            .map(|_| Arc::new(Notify::new()));
 
         let state = Arc::new(DaemonRuntimeState {
             rendezvous_dir: rdv_dir.clone(),
@@ -579,6 +600,7 @@ impl UnleashDaemon {
             terminal_host_launcher: Arc::clone(&config.terminal_host_launcher),
             broker_activity: crate::broker_activity::BrokerActivity::new(),
             invocation_workers: crate::managed_workers::ManagedWorkers::default(),
+            native_scheduler_wake: native_scheduler_wake.clone(),
             store: Arc::clone(&store),
             authority_generation: recovery_row.authority_generation,
             daemon_epoch: recovery_row.daemon_epoch,
@@ -599,6 +621,10 @@ impl UnleashDaemon {
             stop_tx: stop_tx.clone(),
         });
 
+        let native_scheduler_handle = config
+            .invocation_worker_executable
+            .zip(native_scheduler_wake)
+            .map(|(executable, wake)| spawn_native_scheduler(Arc::clone(&state), executable, wake));
         let active_conns = Arc::new(Mutex::new(Vec::new()));
         let accept_handle = spawn_accept_loop(
             tokio_listener,
@@ -646,6 +672,7 @@ impl UnleashDaemon {
             accept_handle,
             active_conns,
             recovery_handle,
+            native_scheduler_handle,
         });
 
         let handle = DaemonHandle {
@@ -833,6 +860,9 @@ async fn finish_recovery_step(
         )
         .await;
     }
+    if row.mode == DaemonMode::Ready {
+        state.wake_native_scheduler();
+    }
     Ok(())
 }
 
@@ -850,6 +880,7 @@ struct DrainCoordinatorParams {
     accept_handle: tokio::task::JoinHandle<()>,
     active_conns: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     recovery_handle: Option<tokio::task::JoinHandle<()>>,
+    native_scheduler_handle: Option<tokio::task::JoinHandle<()>>,
 }
 
 #[derive(Debug)]
@@ -1123,6 +1154,7 @@ fn spawn_drain_coordinator(params: DrainCoordinatorParams) {
             accept: Some(params.accept_handle),
         };
         let mut recovery_opt = params.recovery_handle;
+        let mut native_scheduler = params.native_scheduler_handle;
         let mut stopped_report = None;
         let mut cleanup_failure: Option<String> = None;
 
@@ -1174,8 +1206,11 @@ fn spawn_drain_coordinator(params: DrainCoordinatorParams) {
                     state.broker_activity.close_and_wait().await;
                 }
                 let remaining = effective_drain_timeout.saturating_sub(drain_started_at.elapsed());
-                let workers_closed = if let Ok(closed) =
-                    tokio::time::timeout(remaining, state.invocation_workers.close_and_wait()).await
+                let workers_closed = if let Ok(closed) = tokio::time::timeout(
+                    remaining,
+                    close_invocation_workers(&state, &mut native_scheduler),
+                )
+                .await
                 {
                     closed
                 } else {
@@ -1185,7 +1220,7 @@ fn spawn_drain_coordinator(params: DrainCoordinatorParams) {
                         ))));
                         continue;
                     }
-                    state.invocation_workers.close_and_wait().await
+                    close_invocation_workers(&state, &mut native_scheduler).await
                 };
                 if !workers_closed {
                     let message = String::from(
@@ -1271,11 +1306,25 @@ fn spawn_drain_coordinator(params: DrainCoordinatorParams) {
         if let Some(state) = &resources.state {
             state.mark_draining();
             state.broker_activity.close_and_wait().await;
-            if !state.invocation_workers.close_and_wait().await {
+            if !close_invocation_workers(state, &mut native_scheduler).await {
                 std::future::pending::<()>().await;
             }
         }
     });
+}
+
+async fn close_invocation_workers(
+    state: &DaemonRuntimeState,
+    native_scheduler: &mut Option<tokio::task::JoinHandle<()>>,
+) -> bool {
+    if let Some(handle) = native_scheduler.as_mut() {
+        let joined = handle.await;
+        *native_scheduler = None;
+        if let Err(error) = joined {
+            tracing::warn!(%error, "Native invocation scheduler task did not finish normally");
+        }
+    }
+    state.invocation_workers.close_and_wait().await
 }
 
 async fn drain_connection_tasks(

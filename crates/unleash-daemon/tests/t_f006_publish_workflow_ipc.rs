@@ -1220,13 +1220,12 @@ async fn prepare_published_native_run(data: &Path, rendezvous: &Path) -> Prepare
 }
 
 async fn start_native_fixture_daemon(
-    config: DaemonConfig,
+    mut config: DaemonConfig,
     packaged_worker: Option<&Path>,
 ) -> (DaemonHandle, UnleashClient) {
     if let Some(executable) = packaged_worker {
-        // Le témoin rouge vérifie le paquet fourni avant le démarrage. Le daemon
-        // ne dispose pas encore d'un port de configuration pour cet exécutable.
         assert!(executable.is_absolute() && executable.is_file());
+        config.invocation_worker_executable = Some(executable.to_path_buf());
     }
     start_fixture_daemon(config).await
 }

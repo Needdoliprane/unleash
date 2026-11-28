@@ -12,6 +12,7 @@ use unleash_store::{
     AdmissionDecision, AdmissionOutcome, AdmissionSnapshotToken, AdmissionUnit, AdmissionUrgency,
     BudgetReservationRequest, ExecutionAdmissionSnapshot, StoreError, UnleashStore,
 };
+use uuid::Uuid;
 
 /// Trusted scheduling inputs prepared for an admission snapshot.
 #[derive(Debug, Default)]
@@ -22,6 +23,39 @@ pub struct ExecutionSchedulingInputs {
     pub checkpoint_eligibility: BTreeMap<ReservationId, CheckpointEligibility>,
     /// Observed monotonic duration of a pending request in the same authority epoch.
     pub checkpoint_elapsed: BTreeMap<(InvocationId, ReservationId), Duration>,
+}
+
+pub(crate) enum InvocationScheduling {
+    Explicit(ExecutionSchedulingInputs),
+    Native(BTreeMap<InvocationId, Uuid>),
+}
+
+pub(crate) struct NativeInvocationTurn {
+    pub(crate) pool: PoolId,
+    pub(crate) token: AdmissionSnapshotToken,
+    pub(crate) plans: BTreeMap<InvocationId, Uuid>,
+    pub(crate) may_refresh_evidence: bool,
+}
+
+impl NativeInvocationTurn {
+    pub(crate) fn prepare(store: &UnleashStore) -> Result<Option<Self>, StoreError> {
+        let pool = store.global_execution_pool_id()?;
+        let snapshot = store.execution_admission_snapshot(pool)?;
+        if snapshot.queued.is_empty() {
+            return Ok(None);
+        }
+        let may_refresh_evidence = snapshot.queued.iter().any(|candidate| {
+            matches!(candidate.unit, AdmissionUnit::Invocation(_))
+                && candidate.eligibility_evidence.is_none()
+        });
+        let plans = store.native_assignment_admissions(&snapshot)?;
+        Ok((may_refresh_evidence || !plans.is_empty()).then_some(Self {
+            pool,
+            token: snapshot.token,
+            plans,
+            may_refresh_evidence,
+        }))
+    }
 }
 
 /// Compute policy on the writer's current snapshot and commit one admission if possible.
@@ -41,7 +75,7 @@ pub fn schedule_execution(
     token: AdmissionSnapshotToken,
     inputs: ExecutionSchedulingInputs,
 ) -> Result<(AdmissionOutcome, Decision), StoreError> {
-    schedule_where(store, pool, token, inputs, |_| true)
+    schedule_where(store, pool, token, inputs, |_, _| true)
 }
 
 pub(crate) fn schedule_invocation_execution(
@@ -50,8 +84,34 @@ pub(crate) fn schedule_invocation_execution(
     token: AdmissionSnapshotToken,
     inputs: ExecutionSchedulingInputs,
 ) -> Result<(AdmissionOutcome, Decision), StoreError> {
-    schedule_where(store, pool, token, inputs, |unit| {
+    schedule_where(store, pool, token, inputs, |_, unit| {
         matches!(unit, AdmissionUnit::Invocation(_))
+    })
+}
+
+pub(crate) fn schedule_native_invocation_execution(
+    store: &UnleashStore,
+    pool: PoolId,
+    token: AdmissionSnapshotToken,
+    plans: BTreeMap<InvocationId, Uuid>,
+) -> Result<(AdmissionOutcome, Decision), StoreError> {
+    let inputs = ExecutionSchedulingInputs {
+        budgets: plans
+            .keys()
+            .map(|&id| (AdmissionUnit::Invocation(id), Vec::new()))
+            .collect(),
+        ..ExecutionSchedulingInputs::default()
+    };
+    schedule_where(store, pool, token, inputs, move |snapshot, unit| {
+        let AdmissionUnit::Invocation(id) = unit else {
+            return false;
+        };
+        let Some(&evidence) = plans.get(&id) else {
+            return false;
+        };
+        snapshot.queued.iter().any(|candidate| {
+            candidate.unit == unit && candidate.eligibility_evidence == Some(evidence)
+        })
     })
 }
 
@@ -60,7 +120,7 @@ fn schedule_where(
     pool: PoolId,
     token: AdmissionSnapshotToken,
     mut inputs: ExecutionSchedulingInputs,
-    owns: fn(AdmissionUnit) -> bool,
+    owns: impl FnOnce(&ExecutionAdmissionSnapshot, AdmissionUnit) -> bool + Send + 'static,
 ) -> Result<(AdmissionOutcome, Decision), StoreError> {
     store.commit_scheduled_execution_admission(pool, token, move |snapshot| {
         let decision = decide(snapshot, &inputs)?;
@@ -70,7 +130,7 @@ fn schedule_where(
             Decision::Admit(plan) => {
                 let unit = store_unit(plan.unit);
                 // Keep global ordering when this executor cannot run the selected unit.
-                if !owns(unit) {
+                if !owns(snapshot, unit) {
                     return Ok((AdmissionDecision::Wait, decision));
                 }
                 let budgets = inputs.budgets.remove(&unit).ok_or_else(|| {
