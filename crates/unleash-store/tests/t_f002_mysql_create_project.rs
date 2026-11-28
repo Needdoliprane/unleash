@@ -348,7 +348,8 @@ fn assert_initialized_principals(rows: &[FixturePrincipalRow], owner_uid: u32) {
             (local.as_str(), "user", local.as_str(), "active"),
         ]
     );
-    assert!(rows.windows(2).all(|pair| pair[0].4 == pair[1].4));
+    let created_at_ms = rows.first().unwrap().4;
+    assert!(rows.iter().all(|row| row.4 == created_at_ms));
 }
 
 async fn assert_principal_initialization_preserves_recovery(
