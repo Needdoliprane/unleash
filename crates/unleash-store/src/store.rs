@@ -88,7 +88,9 @@ use crate::writer::{
 
 fn readonly_open_preflight(config: &StoreConfig) -> Result<SchemaState, StoreError> {
     if config.max_supported_schema_version != CURRENT_SCHEMA_VERSION {
-        return Err(schema::unsupported_version(config.max_supported_schema_version));
+        return Err(schema::unsupported_version(
+            config.max_supported_schema_version,
+        ));
     }
     if !config.db_path.try_exists()? {
         return Ok(SchemaState::Empty);
@@ -639,13 +641,8 @@ impl UnleashStore {
             qualified_at_ms: now_ms,
         };
 
-        let (startup_auth, startup_epoch) = apply_startup_state(
-            &mut rw_conn,
-            &config,
-            &manifest,
-            schema_state,
-            now_ms,
-        )?;
+        let (startup_auth, startup_epoch) =
+            apply_startup_state(&mut rw_conn, &config, &manifest, schema_state, now_ms)?;
         enforce_db_sidecar_permissions(&config.db_path);
 
         let readers = ReaderRegistry::new();
