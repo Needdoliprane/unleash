@@ -8,7 +8,9 @@
 use serde_json::{Value, json};
 use unleash_domain::Sha256Digest;
 use unleash_harness::ast::{GuardOp, NodeKind, decode};
-use unleash_harness::compiler::{CompilationDiagnostic, CompileWorkflowError, compile_workflow};
+use unleash_harness::compiler::{
+    CompilationDiagnostic, CompileWorkflowError, ResultOutputType, compile_workflow,
+};
 use unleash_harness::contract::{SchemaCheck, SchemaVerdict, evaluate_schema_rule};
 use unleash_harness::profile::Profile;
 
@@ -262,42 +264,151 @@ fn t_f006_004_compile_rejects_incompatible_result_status() {
 #[test]
 fn t_f006_004_compile_contract_output_types_follow_the_last_sequence_child() {
     let mut catalogue = merge_only_catalogue();
-    let [_, (_, integration_skill)] = &mut catalogue;
-    let output_properties = integration_skill
-        .pointer_mut("/output_schema/properties")
-        .and_then(Value::as_object_mut)
-        .expect("propriétés de sortie du skill d'intégration");
-    assert!(
-        output_properties
-            .insert("verified_revision".to_owned(), json!({"type": "integer"}))
-            .is_none()
-    );
+    let [(_, developer_skill), (_, integration_skill)] = &mut catalogue;
+    for (skill, schema_type) in [(developer_skill, "string"), (integration_skill, "integer")] {
+        let output_properties = skill
+            .pointer_mut("/output_schema/properties")
+            .and_then(Value::as_object_mut)
+            .expect("propriétés de sortie du skill de fixture");
+        assert!(
+            output_properties
+                .insert("verified_revision".to_owned(), json!({"type": schema_type}))
+                .is_none()
+        );
+    }
     let original =
         compile_workflow(MERGE_ONLY, &catalogue).expect("conserver la garde booléenne historique");
     assert_eq!(original.normalized_bytes.as_slice(), MERGE_ONLY_JCS);
 
-    let paths = [
-        "/results/delivery/outputs/verified_revision",
-        "/results/merge/outputs/verified_revision",
-    ];
-    for path in paths {
+    let path = "/results/develop/outputs/verified_revision";
+    let draft = merge_only_with_completion_guard(json!({"op": "eq", "path": path, "value": "7"}));
+    compile_workflow(&draft, &catalogue).expect("compiler la chaîne déclarée par develop");
+    let draft = merge_only_with_completion_guard(json!({"op": "eq", "path": path, "value": 7}));
+    assert_incompatible_output(
+        &compile_workflow(&draft, &catalogue).map(|_| ()),
+        "/completion/success_when/path",
+        "develop",
+        GuardOp::Eq,
+        ResultOutputType::String,
+    );
+
+    for (producer, path) in [
+        ("delivery", "/results/delivery/outputs/verified_revision"),
+        ("merge", "/results/merge/outputs/verified_revision"),
+    ] {
         for op in ["lt", "eq"] {
             let draft =
                 merge_only_with_completion_guard(json!({"op": op, "path": path, "value": 7}));
             let result = compile_workflow(&draft, &catalogue).map(|_| ());
             assert!(result.is_ok(), "garde entière {op} à {path}, reçu {result:?}");
         }
-    }
 
-    let rejected = paths.map(|path| {
         let draft =
             merge_only_with_completion_guard(json!({"op": "eq", "path": path, "value": "7"}));
-        (path, compile_workflow(&draft, &catalogue).map(|_| ()))
-    });
+        assert_incompatible_output(
+            &compile_workflow(&draft, &catalogue).map(|_| ()),
+            "/completion/success_when/path",
+            producer,
+            GuardOp::Eq,
+            ResultOutputType::Integer,
+        );
+    }
+}
+
+fn assert_incompatible_output(
+    result: &Result<(), CompileWorkflowError>,
+    expected_pointer: &str,
+    expected_producer: &str,
+    expected_operator: GuardOp,
+    expected_type: ResultOutputType,
+) {
     assert!(
-        rejected
-            .iter()
-            .all(|(_, result)| matches!(result, Err(CompileWorkflowError::Diagnostic(_)))),
-        "diagnostic de type attendu pour chaque comparaison à une chaîne : {rejected:?}"
+        matches!(
+            result,
+            Err(CompileWorkflowError::Diagnostic(
+                CompilationDiagnostic::IncompatibleResultOutput {
+                    pointer,
+                    producer,
+                    operator,
+                    expected,
+                },
+            )) if pointer == expected_pointer
+                && producer.as_str() == expected_producer
+                && *operator == expected_operator
+                && *expected == expected_type
+        ),
+        "diagnostic {expected_type:?} pour {expected_producer} à {expected_pointer}, reçu {result:?}"
     );
+}
+
+#[test]
+fn t_f006_004_compile_contract_output_types_follow_nested_sequences_and_escaped_properties() {
+    let mut catalogue = merge_only_catalogue();
+    let [_, (_, integration_skill)] = &mut catalogue;
+    let properties = integration_skill
+        .pointer_mut("/output_schema/properties")
+        .and_then(Value::as_object_mut)
+        .expect("propriétés de sortie du skill d'intégration");
+    assert!(
+        properties
+            .insert(
+                "audit/result".to_owned(),
+                json!({"type": "object", "properties": {"tag~1": {"type": "null"}}}),
+            )
+            .is_none()
+    );
+    let mut draft = catalogue_document(MERGE_ONLY);
+    let steps = draft
+        .pointer_mut("/body/steps")
+        .and_then(Value::as_array_mut)
+        .expect("étapes de la fixture Dev → Merge");
+    let merge = steps.pop().expect("dernière étape de la fixture");
+    steps.push(json!({"id": "integration-phase", "kind": "sequence", "steps": [merge]}));
+
+    let mut compile = |guard| {
+        *draft
+            .pointer_mut("/completion/success_when")
+            .expect("garde de fin de la fixture") = guard;
+        let bytes = serde_json::to_vec(&draft).expect("sérialiser la séquence imbriquée");
+        compile_workflow(&bytes, &catalogue).map(|_| ())
+    };
+    let null_path = "/results/delivery/outputs/audit~1result/tag~01";
+    let bool_path = "/results/delivery/outputs/integrated";
+    let string_path = "/results/delivery/outputs/commit";
+    compile(json!({
+        "op": "all",
+        "terms": [
+            {"op": "exists", "path": null_path},
+            {"op": "eq", "path": null_path, "value": null},
+            {"op": "ne", "path": bool_path, "value": false},
+            {"op": "in", "path": string_path, "values": ["fixture-commit"]}
+        ]
+    }))
+    .expect("compiler les types déclarés de la séquence imbriquée");
+
+    for (guard, operator, expected) in [
+        (
+            json!({"op": "eq", "path": null_path, "value": "null"}),
+            GuardOp::Eq,
+            ResultOutputType::Null,
+        ),
+        (
+            json!({"op": "ne", "path": bool_path, "value": 0}),
+            GuardOp::Ne,
+            ResultOutputType::Boolean,
+        ),
+        (
+            json!({"op": "in", "path": string_path, "values": [false]}),
+            GuardOp::In,
+            ResultOutputType::String,
+        ),
+    ] {
+        assert_incompatible_output(
+            &compile(json!({"op": "not", "term": guard})),
+            "/completion/success_when/term/path",
+            "delivery",
+            operator,
+            expected,
+        );
+    }
 }
