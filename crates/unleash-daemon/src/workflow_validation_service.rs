@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Validation locale des brouillons v1 (REQ-COMP-002 et REQ-COMP-004).
+//! Validation locale des brouillons v1 (REQ-COMP-002, REQ-COMP-004 et REQ-COMP-007).
 
 use std::sync::Arc;
 
@@ -8,21 +8,25 @@ use serde_json::Value;
 use unleash_domain::{ProjectId, Revision, Sha256Digest};
 use unleash_harness::{
     ast::{Binding, decode},
-    compiler::{CompilationDiagnostic, CompileWorkflowError, compile_workflow},
+    compiler::{
+        CompilationBounds, CompilationDiagnostic, CompileWorkflowError, CompiledWorkflow,
+        compile_workflow,
+    },
     profile::Profile,
 };
 use unleash_protocol::{
     CommandEnvelope, ErrorCode, IpcError, ReasonCode, ReceiptState, RetryClass,
     ValidateWorkflowDraftPayload, WorkflowValidationProjection,
     workflow_validation::{
-        WorkflowCatalogueSnapshotRef, WorkflowDiagnosticSeverity, WorkflowValidationDiagnostic,
-        WorkflowValidationProfile, WorkflowValidationStatus,
+        WorkflowCatalogueSnapshotRef, WorkflowDiagnosticSeverity, WorkflowValidationBounds,
+        WorkflowValidationDiagnostic, WorkflowValidationProfile, WorkflowValidationStatus,
     },
 };
 use unleash_store::{
-    AggregateKind, CommandMutation, CommitCommandRequest, CommitOutcome, StoreError, UnleashStore,
-    WorkflowValidationRegistryEntry,
+    AggregateKind, CommandMutation, CommitCommandRequest, CommitOutcome, PrepareObjectRequest,
+    PreparedObjectHandle, StoreError, UnleashStore, WorkflowValidationRegistryEntry,
 };
+use uuid::Uuid;
 
 use crate::auth::AuthenticatedSession;
 use crate::error::store_error_to_ipc_error;
@@ -64,8 +68,8 @@ fn commit_blocking(
     if let Some(receipt) = replay()? {
         return Ok(CommitOutcome::IdempotentReplay(receipt));
     }
-    let mutation = match prepare_report(store, session, &envelope) {
-        Ok(mutation) => mutation,
+    let (mutation, normalized_object) = match prepare_report(store, session, &envelope) {
+        Ok(prepared) => prepared,
         Err(error) => {
             return replay()?.map_or(Err(error), |receipt| {
                 Ok(CommitOutcome::IdempotentReplay(receipt))
@@ -73,7 +77,7 @@ fn commit_blocking(
         }
     };
     let result_ref = format!("workflow-validation:{}", envelope.aggregate_id);
-    store.commit_command(CommitCommandRequest {
+    let request = CommitCommandRequest {
         actor_id: session.actor_id.clone(),
         envelope,
         target_aggregate: AggregateKind::WorkflowValidationReport,
@@ -86,14 +90,25 @@ fn commit_blocking(
         events: Vec::new(),
         capacity_reservations: Vec::new(),
         budget_reservations: Vec::new(),
-    })
+    };
+    let Some(normalized_object) = normalized_object else {
+        return store.commit_command(request);
+    };
+    // La poignée vient de notre préparation, jamais du payload ni d'une recherche par hash.
+    let pin = normalized_object.pin_id.clone();
+    let result =
+        store.record_workflow_validation_with_normalized_object(request, normalized_object);
+    if !matches!(result, Ok(CommitOutcome::Committed(_))) {
+        release_normalization_pin(store, &pin);
+    }
+    result
 }
 
 fn prepare_report(
     store: &UnleashStore,
     session: &AuthenticatedSession,
     envelope: &CommandEnvelope,
-) -> Result<CommandMutation, StoreError> {
+) -> Result<(CommandMutation, Option<PreparedObjectHandle>), StoreError> {
     let project = envelope
         .project_id
         .ok_or_else(|| invalid("ValidateWorkflowDraft requiert project_id"))?;
@@ -119,8 +134,7 @@ fn prepare_report(
     }
     let PreparedValidation {
         catalogue_manifest_jcs,
-        profile,
-        diagnostic,
+        outcome,
     } = prepare_validation(
         store,
         session,
@@ -129,7 +143,7 @@ fn prepare_report(
         &draft.text,
     )?;
 
-    let report = WorkflowValidationProjection {
+    let mut report = WorkflowValidationProjection {
         schema_version: 1,
         project_id: project,
         validation_report_id: envelope.aggregate_id,
@@ -141,24 +155,97 @@ fn prepare_report(
             digest: Sha256Digest::from_bytes(&catalogue_manifest_jcs),
         },
         compiler_version: env!("CARGO_PKG_VERSION").to_owned(),
-        workflow_profile: profile,
+        workflow_profile: None,
         status: WorkflowValidationStatus::Invalid,
-        diagnostics: vec![diagnostic],
+        diagnostics: Vec::new(),
         diagnostics_truncated: false,
         bounds: None,
         required_capabilities: None,
         normalized_digest: None,
     };
-    Ok(CommandMutation::RecordWorkflowValidation {
-        report: Box::new(report),
-        catalogue_manifest_jcs,
+    let normalized_object = match outcome {
+        ValidationOutcome::Invalid {
+            profile,
+            diagnostic,
+        } => {
+            report.workflow_profile = profile;
+            report.diagnostics.push(diagnostic);
+            None
+        }
+        ValidationOutcome::Valid(compiled) => {
+            report.workflow_profile = Some(WorkflowValidationProfile::V1);
+            report.status = WorkflowValidationStatus::Valid;
+            report.bounds = Some(report_bounds(&compiled.bounds)?);
+            report.required_capabilities = Some(Vec::new());
+            report.normalized_digest = Some(compiled.normalized_digest);
+            Some(prepare_normalized_object(
+                store,
+                report.validation_report_id,
+                &compiled,
+            )?)
+        }
+    };
+    Ok((
+        CommandMutation::RecordWorkflowValidation {
+            report: Box::new(report),
+            catalogue_manifest_jcs,
+        },
+        normalized_object,
+    ))
+}
+
+fn report_bounds(bounds: &CompilationBounds) -> Result<WorkflowValidationBounds, StoreError> {
+    let out_of_range = |_| {
+        StoreError::InvariantViolation("Bornes du compilateur hors du format de rapport".to_owned())
+    };
+    Ok(WorkflowValidationBounds {
+        activation_upper_bound: u32::try_from(bounds.activation_upper_bound)
+            .map_err(out_of_range)?,
+        max_step_activations: u32::try_from(bounds.max_step_activations).map_err(out_of_range)?,
+        max_agent_executions: u8::try_from(bounds.max_agent_executions).map_err(out_of_range)?,
+        max_concurrent_action_executions: u8::try_from(bounds.max_concurrent_action_executions)
+            .map_err(out_of_range)?,
     })
+}
+
+fn prepare_normalized_object(
+    store: &UnleashStore,
+    report_id: Uuid,
+    compiled: &CompiledWorkflow,
+) -> Result<PreparedObjectHandle, StoreError> {
+    let handle = store.prepare_object(PrepareObjectRequest {
+        object_hash: compiled.normalized_digest,
+        byte_length: u64::try_from(compiled.normalized_bytes.len()).map_err(|_| {
+            StoreError::InvariantViolation("Taille des octets normalisés hors limites".to_owned())
+        })?,
+        media_type: "application/json".to_owned(),
+        owner_kind: AggregateKind::WorkflowValidationReport.as_str().to_owned(),
+        owner_id: report_id.to_string(),
+    })?;
+    if let Err(error) = store.write_prepared_object_bytes(&handle, &compiled.normalized_bytes) {
+        release_normalization_pin(store, &handle.pin_id);
+        return Err(error);
+    }
+    Ok(handle)
+}
+
+fn release_normalization_pin(store: &UnleashStore, pin: &str) {
+    if let Err(error) = store.release_pin(pin) {
+        tracing::warn!(%error, "Libération du pin de préparation du rapport en attente");
+    }
 }
 
 struct PreparedValidation {
     catalogue_manifest_jcs: Vec<u8>,
-    profile: Option<WorkflowValidationProfile>,
-    diagnostic: WorkflowValidationDiagnostic,
+    outcome: ValidationOutcome,
+}
+
+enum ValidationOutcome {
+    Invalid {
+        profile: Option<WorkflowValidationProfile>,
+        diagnostic: WorkflowValidationDiagnostic,
+    },
+    Valid(CompiledWorkflow),
 }
 
 fn prepare_validation(
@@ -200,17 +287,19 @@ fn validate_syntax(
     };
     Ok(PreparedValidation {
         catalogue_manifest_jcs,
-        profile: None,
-        diagnostic: error_diagnostic(
-            "InvalidSyntax",
-            String::new(),
-            format!(
-                "Syntaxe JSON invalide à la ligne {}, colonne {}.",
-                error.line(),
-                error.column()
+        outcome: ValidationOutcome::Invalid {
+            profile: None,
+            diagnostic: error_diagnostic(
+                "InvalidSyntax",
+                String::new(),
+                format!(
+                    "Syntaxe JSON invalide à la ligne {}, colonne {}.",
+                    error.line(),
+                    error.column()
+                ),
+                None,
             ),
-            None,
-        ),
+        },
     })
 }
 
@@ -257,10 +346,21 @@ fn validate_output_types(
             producer,
             "La comparaison de la garde est incompatible avec le type déclaré de la sortie.",
         ),
-        Ok(_) => {
-            return Err(capability_unavailable(
-                "La validation des capacités nécessaires au workflow est indisponible",
-            ));
+        Ok(compiled) => {
+            let unavailable = || capability_unavailable("Besoins du workflow indéterminés");
+            if compiled.diagnostics_truncated
+                || !compiled.diagnostics.is_empty()
+                || !catalogue.supports_local_workflow(&definition)
+            {
+                return Err(unavailable());
+            }
+            let catalogue_manifest_jcs = catalogue
+                .manifest_with_local_contracts(store, entries)?
+                .ok_or_else(unavailable)?;
+            return Ok(PreparedValidation {
+                catalogue_manifest_jcs,
+                outcome: ValidationOutcome::Valid(compiled),
+            });
         }
         Err(_) => {
             return Err(capability_unavailable(
@@ -269,14 +369,16 @@ fn validate_output_types(
         }
     };
     Ok(PreparedValidation {
-        catalogue_manifest_jcs: catalogue.manifest_jcs,
-        profile: Some(WorkflowValidationProfile::V1),
-        diagnostic: error_diagnostic(
-            "IncompatibleOutput",
-            pointer,
-            message.to_owned(),
-            Some(vec![producer.as_str().to_owned()]),
-        ),
+        catalogue_manifest_jcs: catalogue.manifest()?,
+        outcome: ValidationOutcome::Invalid {
+            profile: Some(WorkflowValidationProfile::V1),
+            diagnostic: error_diagnostic(
+                "IncompatibleOutput",
+                pointer,
+                message.to_owned(),
+                Some(vec![producer.as_str().to_owned()]),
+            ),
+        },
     })
 }
 

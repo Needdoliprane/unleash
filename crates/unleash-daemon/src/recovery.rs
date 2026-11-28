@@ -11,9 +11,7 @@ use unleash_platform::{ProcessVerification, inspect_process_identity, verify_pro
 use unleash_protocol::{
     EventCausation, EventCausationKind, EventEnvelope, Sensitivity, canonical_sha256,
 };
-use unleash_store::{
-    DaemonStateRow, UnleashStore, WriteCriticality, ensure_global_execution_pool_tx,
-};
+use unleash_store::{DaemonStateRow, UnleashStore, WriteCriticality};
 use uuid::Uuid;
 
 use crate::error::DaemonError;
@@ -80,10 +78,6 @@ pub fn enter_recovering_and_emit_event(
 ///
 /// # Errors
 /// Retourne [`DaemonError`] en cas d'échec de réconciliation ou de transition domaine.
-#[expect(
-    clippy::too_many_lines,
-    reason = "Transaction atomique de classification des ressources et transition DaemonReady"
-)]
 pub fn classify_and_finish_recovery(
     store: &UnleashStore,
     previous_mode: DaemonMode,
@@ -99,7 +93,7 @@ pub fn classify_and_finish_recovery(
     let (row, emitted) = store.execute_in_writer_tx(
         WriteCriticality::Critical,
         move |tx, now_ms| {
-            let mut row = read_daemon_state_row_tx(tx)?;
+            let row = read_daemon_state_row_tx(tx)?;
             let mut emitted_events = Vec::new();
             let auth_str = row.authority_generation.to_string();
 
@@ -186,66 +180,16 @@ pub fn classify_and_finish_recovery(
                 )?;
             }
 
-            let target_mode = if previous_mode == DaemonMode::ReadOnlyRecovery {
-                DaemonMode::ReadOnlyRecovery
-            } else {
-                DaemonMode::Ready
-            };
-            let next_mode = unleash_domain::transition_daemon_mode(row.mode, target_mode)?;
-            let next_rev = row.revision.next();
-            if next_mode == DaemonMode::Ready {
-                emitted_events.extend(
-                    unleash_store::terminal_allocations::recover_undispatched_terminal_releases_tx(
-                        tx, &config, now_ms,
-                    )?,
-                );
-                ensure_global_execution_pool_tx(tx, id_gen.as_ref())?;
-            }
-
-            tx.execute(
-                "UPDATE daemon_state SET mode = ?1, revision = ?2 WHERE singleton = 1",
-                rusqlite::params![
-                    next_mode.to_string(),
-                    i64::try_from(next_rev.as_u64()).unwrap_or(1)
-                ],
-            )?;
-
-            let mut ready_payload = serde_json::Map::new();
-            ready_payload.insert(
-                String::from("mode"),
-                serde_json::Value::String(next_mode.to_string()),
-            );
-            ready_payload.insert(
-                String::from("daemon_epoch"),
-                serde_json::Value::from(row.daemon_epoch.as_u64()),
-            );
-            ready_payload.insert(
-                String::from("daemon_instance_id"),
-                serde_json::Value::String(row.daemon_instance_id.to_string()),
-            );
-
-            let ready_ev = insert_system_event_tx(
+            let (row, recovery_events) = UnleashStore::finish_daemon_recovery_tx(
                 tx,
+                &config,
+                row,
+                previous_mode,
                 ready_event_id,
-                row.stream_id,
-                "daemon",
-                row.authority_generation.as_uuid(),
-                next_rev,
-                0,
-                "DaemonReady",
-                None,
-                &format!("uid:{}", row.owner_uid),
                 started_event_id,
-                EventCausationKind::Event,
-                &started_event_id.to_string(),
-                ready_payload,
-                Sensitivity::Public,
                 now_ms,
             )?;
-            emitted_events.push(ready_ev);
-
-            row.mode = next_mode;
-            row.revision = next_rev;
+            emitted_events.extend(recovery_events);
             Ok((row, emitted_events))
         },
     )?;
