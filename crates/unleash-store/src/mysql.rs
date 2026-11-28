@@ -204,7 +204,15 @@ impl MySqlProjectStore {
     /// # Errors
     ///
     /// Refuses an absent or stale start event, a daemon outside recovery, and a failed write.
-    /// After an unconfirmed commit, reconcile the exact start and ready events on a new session.
+    /// An unconfirmed commit returns [`StoreError::RecoveryCompletionCommitOutcomeUnknown`].
+    ///
+    /// # Cancellation
+    ///
+    /// An interruption after the write starts and before issuing `COMMIT` leaves the session
+    /// unavailable. From the start of `COMMIT` until confirmation, the session retains both
+    /// event IDs. A failed confirmation returns the unknown outcome. After cancellation in
+    /// this phase, later reads and writes on the same session report that outcome. Reconcile
+    /// the exact events by reading the journal on a new session.
     pub async fn finish_daemon_recovery(
         &mut self,
         started_event_id: Uuid,
