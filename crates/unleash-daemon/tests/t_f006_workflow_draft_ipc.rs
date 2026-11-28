@@ -2,6 +2,7 @@
 //! T-F006-007 : relecture du rapport de validation et du digest normalisé retenu.
 //! T-F006-002/007 : validation d’un brouillon invalide avec réutilisation du catalogue.
 //! T-F006-004 : typage d’une garde liée à un catalogue projet publié.
+//! T-F006-009 vérifie la publication de la version exacte issue du rapport réel.
 
 #[expect(
     clippy::unwrap_used,
@@ -10,6 +11,7 @@
 #[path = "../../unleash-store/tests/support/workflow_run.rs"]
 mod workflow_run;
 
+use std::collections::HashSet;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::Duration;
@@ -18,7 +20,7 @@ use serde_json::{Map, Value, json};
 use unleash_client::{ClientConfig, ClientError, UnleashClient};
 use unleash_daemon::{DaemonConfig, DaemonHandle, DaemonStartOutcome, UnleashDaemon};
 use unleash_domain::{
-    ActorId, AgentLevel, CommandId, DraftId, ProjectId, RequestId, Revision, Sha256Digest,
+    ActorId, AgentLevel, CommandId, DraftId, ProjectId, RequestId, Revision, Sequence, Sha256Digest,
 };
 use unleash_platform::{current_boot_identity, effective_uid};
 use unleash_protocol::workflow_validation::{
@@ -26,13 +28,14 @@ use unleash_protocol::workflow_validation::{
     WorkflowValidationStatus,
 };
 use unleash_protocol::{
-    ClientKind, CommandEnvelope, CommandReceipt, ErrorCode, EventCausationKind, ProtocolVersion,
-    QueryEnvelope, QueryResponse, ReasonCode, ReceiptState, Sensitivity,
-    WorkflowValidationProjection, canonical_sha256, canonicalize_to_vec,
+    ClientKind, CommandEnvelope, CommandReceipt, CreateRunSource, ErrorCode, EventCausation,
+    EventCausationKind, ProtocolVersion, QueryEnvelope, QueryResponse, ReasonCode, ReceiptState,
+    Sensitivity, WorkflowValidationProjection, canonical_sha256, canonicalize_to_vec,
 };
 use unleash_store::{
-    AggregateKind, CommandMutation, CommitCommandRequest, EventAppendSpec, PrepareObjectRequest,
-    StoreConfig, UnleashStore, WorkflowValidationRegistryScope,
+    AggregateKind, CallerAuthority, CallerRole, CommandMutation, CommitCommandRequest,
+    EventAppendSpec, PrepareObjectRequest, ReadEventsOutcome, StoreConfig, UnleashStore,
+    WorkflowValidationRegistryScope,
 };
 use unleash_testkit::local_test_dir;
 
@@ -1040,13 +1043,141 @@ fn prepare_zero_capability_catalogue(
     (project, versions)
 }
 
+const VALIDATED_WORKFLOW_ID: &str = "workflow.merge-only";
+const VALIDATED_WORKFLOW_VERSION: u32 = 1;
+const PUBLISHED_VERSION_DRAFT: DraftId = DraftId::from_u128(0x6741);
+
+fn published_version_source(digest: Sha256Digest) -> CreateRunSource {
+    CreateRunSource::WorkflowVersion {
+        id: VALIDATED_WORKFLOW_ID.to_owned(),
+        version: VALIDATED_WORKFLOW_VERSION,
+        digest,
+    }
+}
+
+#[expect(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    reason = "Le témoin exige un reçu de publication issu du rapport engagé"
+)]
+async fn publish_validated_workflow(
+    client: &mut UnleashClient,
+    report: &WorkflowValidationProjection,
+) -> CommandReceipt {
+    let digest = report.normalized_digest.unwrap();
+    let mut publish: CommandEnvelope = serde_json::from_str(include_str!(
+        "../../../.claude/examples/ipc-publish-workflow-version.json"
+    ))
+    .unwrap();
+    publish.authority_generation = client.hello().authority_generation;
+    publish.project_id = Some(report.project_id);
+    publish.aggregate_id = report.draft_id.as_uuid();
+    publish.expected_revision = report.draft_revision;
+    publish.payload = serde_json::from_value(json!({
+        "draft_id": report.draft_id,
+        "draft_revision": report.draft_revision,
+        "validation_report_id": report.validation_report_id,
+        "normalized_digest": digest,
+        "workflow_id": VALIDATED_WORKFLOW_ID,
+        "expected_previous_version": 0,
+    }))
+    .unwrap();
+    let receipt = client
+        .send_command(&publish)
+        .await
+        .expect("Publier le rapport engagé par ValidateWorkflowDraft");
+    assert_eq!(receipt.state, ReceiptState::Completed);
+    assert_eq!(receipt.command_id, publish.command_id);
+    assert_eq!(receipt.aggregate_id, publish.aggregate_id);
+    let inspected = client
+        .get_command_receipt(RequestId::from_u128(0x6742), publish.command_id)
+        .await
+        .unwrap();
+    assert_eq!(inspected.receipt, receipt);
+    assert_eq!(inspected.authority_generation, publish.authority_generation);
+    receipt
+}
+
+#[expect(
+    clippy::panic,
+    clippy::unwrap_used,
+    reason = "Le Store rouvert doit exposer la version exacte et son événement de publication"
+)]
+fn assert_retained_publication(
+    store: &UnleashStore,
+    report: &WorkflowValidationProjection,
+    receipt: &CommandReceipt,
+    normalized: &[u8],
+) {
+    // La dérivation après réouverture exige encore la version publiée exacte.
+    let digest = report.normalized_digest.unwrap();
+    let source = published_version_source(digest);
+    let mut derive: CommandEnvelope = serde_json::from_str(include_str!(
+        "../../../.claude/examples/ipc-create-workflow-version-draft.json"
+    ))
+    .unwrap();
+    derive.authority_generation = store.active_authority_generation().unwrap();
+    derive.project_id = Some(report.project_id);
+    derive.aggregate_id = PUBLISHED_VERSION_DRAFT.as_uuid();
+    derive.payload = serde_json::from_value(json!({"source": source})).unwrap();
+    let caller = CallerAuthority {
+        actor_id: ActorId::new(format!("uid:{}", effective_uid())).unwrap(),
+        role: CallerRole::HumanOperator,
+    };
+    let projects = HashSet::from([report.project_id]);
+    let outcome = store
+        .create_workflow_draft_from_version(derive, caller, Some(&projects))
+        .unwrap();
+    assert_eq!(outcome.receipt().state, ReceiptState::Completed);
+
+    let snapshot = store
+        .get_derived_workflow_draft_snapshot(
+            PUBLISHED_VERSION_DRAFT,
+            report.project_id,
+            Some(&projects),
+        )
+        .unwrap();
+    assert_eq!(snapshot.value.source, source);
+    assert_eq!(snapshot.value.draft.project_id, report.project_id);
+    assert_eq!(snapshot.value.draft.draft_id, PUBLISHED_VERSION_DRAFT);
+    assert_eq!(snapshot.value.draft.revision, Revision::new(1));
+    assert_eq!(snapshot.value.draft.text_hash, digest);
+    assert_eq!(snapshot.value.draft.text.as_bytes(), normalized);
+
+    let cursor = receipt.event_cursor;
+    let before = Sequence::new(cursor.sequence.as_u64().checked_sub(1).unwrap());
+    let publication = store.read_events(cursor.stream_id, before, 1, None).unwrap();
+    let ReadEventsOutcome::Events { events, .. } = publication else {
+        panic!("Le flux du reçu de publication doit rester lisible");
+    };
+    let [event] = events.as_slice() else {
+        panic!("Le reçu doit pointer vers un événement durable de publication");
+    };
+    assert_eq!(event.event_type, "WorkflowVersionPublished");
+    assert_eq!(event.sequence, cursor.sequence);
+    assert_eq!(event.project_id, Some(report.project_id));
+    assert_eq!(event.command_id, Some(receipt.command_id));
+    assert_eq!(
+        event.causation,
+        EventCausation::from_command_receipt(receipt.receipt_id)
+    );
+    assert_eq!(event.payload.get("workflow_id"), Some(&json!(VALIDATED_WORKFLOW_ID)));
+    assert_eq!(event.payload.get("version"), Some(&json!(VALIDATED_WORKFLOW_VERSION)));
+    assert_eq!(event.payload.get("normalized_digest"), Some(&json!(digest)));
+    assert_eq!(
+        receipt.result_ref,
+        Some(format!("workflow-version:{}", event.aggregate_id))
+    );
+}
+
 #[expect(
     clippy::unwrap_used,
     reason = "Le rapport et ses octets doivent rester lisibles après réouverture du Store"
 )]
-fn read_retained_validation_objects(
+fn reopen_and_read_validated_workflow(
     config: StoreConfig,
     report: &WorkflowValidationProjection,
+    publication: &CommandReceipt,
 ) -> (Vec<u8>, Vec<u8>) {
     let store = UnleashStore::open(config).unwrap();
     let retained = store
@@ -1064,6 +1195,7 @@ fn read_retained_validation_objects(
             None,
         )
         .unwrap();
+    assert_retained_publication(&store, report, publication, &normalized);
     store.shutdown().unwrap();
     (normalized, manifest)
 }
@@ -1141,6 +1273,7 @@ async fn t_f006_007_validation_persists_valid_report_and_normalized_object() {
     assert!(!report.diagnostics_truncated);
     assert_eq!(report.normalized_digest, Some(normalized_digest));
 
+    let publication = publish_validated_workflow(&mut client, &report).await;
     drop(client);
     daemon
         .shutdown_graceful("F006 valid workflow retained")
@@ -1149,7 +1282,7 @@ async fn t_f006_007_validation_persists_valid_report_and_normalized_object() {
     drop(daemon);
     let reference = report.catalogue_snapshot_ref;
     let (normalized, manifest_bytes) = tokio::task::spawn_blocking(move || {
-        read_retained_validation_objects(store_config, &report)
+        reopen_and_read_validated_workflow(store_config, &report, &publication)
     })
     .await
     .unwrap();
