@@ -429,6 +429,7 @@ pub enum CommandMutation {
         target_state: GoalState,
     },
     /// Met à jour l'état d'une invocation.
+    /// La clôture exige d'engager aussi la sortie et les preuves.
     TransitionInvocation {
         /// Identifiant d'invocation.
         invocation_id: InvocationId,
@@ -2398,6 +2399,11 @@ fn apply_command_mutation(
                     expected_revision: expected_rev,
                     command_id: Some(cmd_id),
                 });
+            }
+            if *target_state == InvocationState::Completed {
+                return Err(StoreError::EvidenceUnavailable(
+                    "La clôture de l'invocation exige une sortie et des preuves durables".to_owned(),
+                ));
             }
             let next_rev = rev.saturating_add(1);
             let wr = wait_reason.map(|w| w.to_string());
