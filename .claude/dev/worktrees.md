@@ -32,10 +32,10 @@ Un refus de retrait reste une action ouverte avec le chemin ou la ref, le propri
 
 ## Caches
 
-- Réutiliser le cache compatible avec la plateforme, la version d’outil et les entrées de build. Les compilations et tests Rust s’exécutent dans Docker. Garder `CARGO_TARGET_DIR`, SQLite et les temporaires de test dans le conteneur selon les [règles Rust](../rules/rust.md#exécution-locale-dans-docker).
-- Garder les caches d’outil propres au projet sous `.claude/cache/<outil>/` ou dans le stockage interne prévu par l’outil. Pour un cache privé, consigner son emplacement, son propriétaire, son motif et son dernier consommateur. Un cache partagé exige un accès compatible avec les écrivains en cours.
+- Utiliser le [banc Docker partagé](../rules/rust.md#exécution-locale-dans-docker) en mode `shared`, avec la même image et les mêmes volumes d’un worktree à l’autre. Une incompatibilité de plateforme, toolchain ou profil se traite avec ROOT. Si elle exige un cache privé, inscrire le motif, le propriétaire et la condition de retrait dans le suivi du chantier.
+- Garder les caches d’outil sous `.claude/cache/<outil>/` ou dans le stockage interne de l’outil. Réutiliser le label de source de chaque chantier et son renderer avec `resync`. À la clôture, retirer la copie Docker du chantier une fois ses preuves et son SHA conservés.
 - Après le dernier usage, retirer les cibles et caches privés explicitement identifiés et reconstructibles. Pour un conteneur de test, vérifier son retrait et l’état de ses volumes éventuels. Conserver un cache partagé tant qu’un consommateur le requiert.
-- Avant nettoyage, vérifier le périmètre physique, le caractère reconstructible et l’absence de consommateur. Mesurer les octets récupérés quand ils sont observables. Reporter au suivi l’état et la condition de reprise pour une ressource inconnue ou encore utilisée.
+- Avant nettoyage, vérifier le périmètre physique, le caractère reconstructible et l’absence de consommateur. Pour le target commun, intervenir lorsque le banc est libre et retirer par petits lots les entrées incrémentales anciennes qualifiées. Garder les bibliothèques du registre, les compilations actives et les volumes durables. Vérifier ensuite une compilation et mesurer l’espace dans la VM Docker. Reporter au suivi l’état et la condition de reprise des ressources encore utilisées ou d’usage inconnu.
 
 ## Hors périmètre
 

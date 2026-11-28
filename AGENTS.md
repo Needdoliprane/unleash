@@ -82,6 +82,6 @@ push sur `main`, push forcé, tag, publication ou release ; appel payant à un m
 
 ## 10. Environnement de ce poste
 
-- **Rust local** exclusivement dans Docker selon les [règles Rust](.claude/rules/rust.md#exécution-locale-dans-docker). Les contrôles natifs macOS passent par un runner dédié.
+- **Builds et tests locaux** : utiliser le [banc Docker partagé](.claude/rules/rust.md#exécution-locale-dans-docker) pour Rust et le renderer, depuis chaque worktree. Les contrôles natifs macOS passent par un runner dédié.
 - Le dépôt est sur un **partage réseau SMB**. Conserver `git config core.fileMode false`.
 - Respecter les consignes shell globales de l'utilisateur lorsqu'elles existent (préfixe de commande imposé).

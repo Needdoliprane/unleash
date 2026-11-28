@@ -64,7 +64,11 @@ Le mandat tient dans un message utilisable à la reprise. Il précise :
 - **Périmètre** — chemin du checkout, branche et SHA de départ, fichiers
   attribués, autres writers concernés, lecture seule si applicable.
 - **Preuve** — commandes exactes, résultat attendu, emplacement des preuves
-  et limites de la fixture.
+  et limites de la fixture. Pour une exécution locale, donner la commande du
+  [banc Docker partagé](../rules/rust.md#exécution-locale-dans-docker), son
+  image, le label de source du chantier et le SHA attendu. Utiliser ce banc
+  aussi pour une reprise. Chaque agent confirme le SHA et le résultat lus
+  dans le journal Docker.
 - **Remise ou interruption** — SHA, changements en cours, commandes exécutées
   et résultat par critère, première action encore nécessaire.
 
@@ -149,6 +153,24 @@ En cas de correction de Louis, de preuve invalidée ou de blocage répété, il
 applique le [skill `retex`](../skills/retex/SKILL.md). Le journal
 cite l’effet mesuré de la correction et la leçon réutilisable, lorsqu’elle
 existe. La fiche du goal reste la référence pour l’état des lots.
+
+#### Alerte lorsqu’une intervention de Louis est nécessaire
+
+Dès qu’un blocage vérifié exige une action de Louis, ROOT envoie une alerte
+dédiée dans la conversation. Cette règle couvre notamment un serveur, Internet,
+Docker, le matériel, les accès et les décisions réservées à Louis. ROOT tente
+les remèdes autorisés à sa portée et alerte dès que le besoin est établi.
+
+Le titre est **Goal bloqué — intervention nécessaire** si aucune tâche du goal
+ne peut avancer, ou **[Jalon ou lot] bloqué — intervention nécessaire** si
+l’obstacle est localisé. Le message commence par **Je ne peux pas avancer sur
+[opérations bloquées] sans ton intervention.** Il donne ensuite le symptôme
+observé, les actions exactes attendues de Louis dans l’ordre, leur cible et le
+résultat à communiquer. ROOT indique ce qu’il vérifiera et reprendra dès ce
+résultat, ainsi que les travaux indépendants qui continuent.
+
+Reporter la demande dans la fiche et le journal du goal. Dès que le prérequis
+est satisfait, vérifier l’opération, annoncer la reprise et actualiser le suivi.
 
 ### 7. Clôture et rapport
 

@@ -38,7 +38,8 @@ Depuis tout worktree, le sélecteur `shared` désigne ces ressources Docker déj
 `create shared` réutilise le conteneur en marche avec sa configuration effective. Si le conteneur est arrêté ou sa configuration différente, l’appel échoue. Si le nom est libre, cette commande explicite le recrée avec l’image locale et les deux volumes existants. Les options CPU et mémoire s’appliquent à cette création. Chaque commande `shared` vérifie l’identifiant d’image, les deux montages de volumes en écriture et le registre de l’hôte en lecture seule.
 
 ```sh
-B=tools/bench/bench.sh
+root=$(dirname -- "$(git rev-parse --path-format=absolute --git-common-dir)")
+B="$root/tools/bench/bench.sh"
 sh "$B" create shared
 sh "$B" preflight shared
 UNLEASH_BENCH_SOURCE_SHA=$(git rev-parse --verify 'HEAD^{commit}') || exit 1
@@ -47,7 +48,7 @@ sh "$B" source shared "$label" "$UNLEASH_BENCH_SOURCE_SHA"
 sh "$B" cargo shared "$label" "$log" 900 fmt --all -- --check
 ```
 
-Choisir un label propre au chantier et un journal dans son pack de preuves. Après le commit suivant, actualiser `UNLEASH_BENCH_SOURCE_SHA` et employer `resync` sur le même label. Le placement et chaque contrôle prennent le même verrou. Entre ces deux appels, un autre appel peut obtenir le verrou. Le SHA attendu fait alors refuser un contrôle si la source a changé. ROOT coordonne `preflight`, les inspections par `shell` et le retrait du banc et des volumes après leur dernier usage.
+Choisir un label propre au chantier et un journal dans son pack de preuves. Après le commit suivant, actualiser `UNLEASH_BENCH_SOURCE_SHA` et employer `resync` sur le même label. Le transfert et chaque contrôle prennent le même verrou. Le SHA complet est obligatoire pour les contrôles `shared`. Il est comparé sous le verrou avant toute exécution. ROOT coordonne le prévol, les inspections par `shell` et le retrait des ressources après leur dernier usage.
 
 Pour `cargo`, `renderer` et `run`, `shared` applique `CARGO_INCREMENTAL=0`, `CARGO_PROFILE_TEST_DEBUG=0` et `CARGO_PROFILE_DEV_DEBUG=0`. Ces valeurs réutilisent les profils de campagne et évitent d’alimenter le cache incrémental. Une séance de diagnostic peut surcharger une valeur dans la commande invitée, par exemple `run shared "$label" "$log" 900 env CARGO_INCREMENTAL=1 cargo +1.94.1 check --locked --offline`.
 
@@ -136,7 +137,7 @@ sh tools/bench/bench.sh run <conteneur> <label> <journal>.log 5400 cargo +1.94.1
 | `UNLEASH_BENCH_TARGET_VOLUME` | Volume de compilation monté sur `/cargo-target`. Le sélecteur `shared` exige le volume commun. | Volume commun pour son conteneur, sinon `unleash-bench-<conteneur>-target` |
 | `UNLEASH_BENCH_LOCK_DIR` | Dossier du [verrou global des bancs](#verrou-global-des-bancs). | `.claude/cache/bench` du checkout racine |
 | `UNLEASH_BENCH_SOURCE_LABEL` | Source de `run`, `cargo` et `renderer` quand l’étape porte un autre nom que la source. | le nom de l’étape |
-| `UNLEASH_BENCH_SOURCE_SHA` | SHA Git complet attendu par `run`, `cargo` et `renderer`, relu sous le verrou avant la commande. | facultatif |
+| `UNLEASH_BENCH_SOURCE_SHA` | SHA Git complet attendu par `run`, `cargo` et `renderer`, relu sous le verrou avant la commande. | obligatoire avec `shared` |
 | `UNLEASH_BENCH_LOGS` | Dossier des journaux de `gates.sh`, un fichier `<label>-<contrôle>.log` par contrôle. | `.claude/cache/bench/logs` du dépôt |
 | `UNLEASH_BENCH_LOG_DIR` | Dossier des journaux de `bench-qualify.sh`. | `.claude/evidence/bench/qualify` du checkout racine |
 | `UNLEASH_BENCH_SHELL_LIMIT` | Délai de `shell`. | `900s` |
@@ -154,7 +155,7 @@ L’étiquette par défaut figure dans `build.sh` et dans `bench.sh`. Toute modi
 - Cargo s’exécute avec `--locked --offline`. `RUSTFLAGS=-D warnings` et `CI=1` sont fixés comme dans la CI ; `CARGO_TARGET_DIR=/cargo-target` et `CARGO_HOME=/cargo-home` vivent dans les volumes du conteneur, jamais sur le partage SMB.
 - Le banc refuse un conteneur arrêté, au réseau inattendu ou occupé, et signale une « issue inconnue » quand le processus invité n’a pas fini normalement. Attendre, réconcilier les effets déjà engagés, ne pas forcer.
 - Docker est partagé avec d’autres piles. Ne toucher qu’aux conteneurs et volumes créés pour son propre usage, et les retirer sans force en fin d’usage. Un volume de compilation partagé ne se retire pas avec le banc qui l’a monté.
-- Avant une longue série, exécuter chaque chemin du banc sur un cas réel et lire le résultat : `sh -n` et ShellCheck ne qualifient pas un script. Voir [RETEX-007](../../.claude/dev/retours-experience.md#retex-007--qualifier-un-script-de-banc-par-sa-première-exécution-réelle).
+- Avant une longue série, exécuter chaque chemin du banc sur un cas réel et lire le résultat : `sh -n` et ShellCheck ne qualifient pas un script. Voir [RETEX-009](../../.claude/dev/retours-experience.md#retex-009--qualifier-un-script-de-banc-par-sa-première-exécution-réelle).
 
 ## Relevé de l’avancement R7
 
@@ -180,7 +181,7 @@ Les bancs qui partagent un volume de compilation y déversent des binaires à ch
 
 Avec cette version de `bench.sh`, `source`, `source-package` et `resync` prennent aussi ce verrou sur le conteneur commun, qu’on l’appelle `shared` ou par son nom physique. Pour un script plus ancien ou un accès direct à Docker, ROOT enchaîne le transfert et le contrôle avant de laisser la place au consommateur suivant.
 
-Le verrou est un dossier `hold`, créé par `mkdir` sous `$UNLEASH_BENCH_LOCK_DIR`, qui contient l’identifiant de son propriétaire. Un contrôle qui attend affiche « Attente du verrou des bancs ». Il reprend le verrou d’un propriétaire disparu et abandonne au bout de quatre heures (code `3`). Le verrou est libéré à la fin du contrôle, y compris sur interruption.
+Le verrou est un dossier `hold`, créé par `mkdir` sous `$UNLEASH_BENCH_LOCK_DIR`, qui contient l’identifiant de son propriétaire. Un contrôle qui attend affiche « Attente du verrou des bancs » et abandonne au bout de quatre heures (code `3`). Le propriétaire libère le verrou à la sortie. Si son processus a disparu, ROOT vérifie les appels Docker et l’absence de contrôle actif avant de retirer le verrou abandonné. Les agents relancent ensuite leur commande sur le même SHA.
 
 Par défaut, le dossier du verrou est `.claude/cache/bench` du checkout racine du dépôt : il est commun à tous ses worktrees, donc à tous les bancs qui en sont issus. Deux clônes du dépôt ont deux verrous distincts ; leur donner le même `UNLEASH_BENCH_LOCK_DIR`.
 
@@ -190,7 +191,7 @@ Les artefacts des crates du dépôt portent le même nom d’un arbre à l’aut
 
 Sur un volume partagé entre arbres différents, les deux mécanismes sont nécessaires ensemble : le verrou empêche l’écrasement pendant un contrôle, la marque d’arbre empêche la réutilisation entre deux contrôles. Sans volume partagé, aucun des deux n’est nécessaire, mais chaque banc compile ses dépendances à froid.
 
-Un vert obtenu sur un volume partagé n’est accepté que si le journal du contrôle montre `Compiling unleash-<crate>` pour les crates concernés. Voir [RETEX-008](../../.claude/dev/retours-experience.md#retex-008--ne-pas-partager-un-volume-de-compilation-entre-arbres-différents-sans-verrou-ni-marque-darbre).
+Lors d’un changement d’arbre, vérifier que le journal montre `Compiling unleash-<crate>` pour les crates concernés. Pour un second contrôle sur le même arbre, la réutilisation des artefacts du même SHA est attendue. Voir [RETEX-010](../../.claude/dev/retours-experience.md#retex-010--ne-pas-partager-un-volume-de-compilation-entre-arbres-différents-sans-verrou-ni-marque-darbre).
 
 ## Codes de sortie de `bench.sh`
 

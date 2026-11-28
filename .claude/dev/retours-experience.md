@@ -44,7 +44,7 @@ Le banc Settings est resté muet avant les tests. Un échantillon a situé l’a
 
 Le banc ponctuel redirige esbuild et Rollup vers les distributions de la même version et écarte le watcher facultatif. Le build Vite se termine et Vitest exécute les quatre cas ciblés de validation de configuration. Les [règles du renderer](../rules/gui-renderer.md#contrôles-ponctuels-sur-smb) donnent la condition d’emploi. La [preuve RETEX-006](../state/goals/g0003-m2/journal.md#preuve-retex-006) indique la portée qualifiée.
 
-## RETEX-007 — Qualifier un script de banc par sa première exécution réelle
+## RETEX-009 — Qualifier un script de banc par sa première exécution réelle
 
 Le 24 novembre, le script de reprise du banc Docker s’est arrêté à son contrôle d’inactivité : `docker top -eo comm=` est refusé par le démon (« Couldn’t find PID field »), qui exige une colonne PID dès que des options `ps` sont fournies. Le script avait passé `sh -n` et ShellCheck, jamais son mode `run`. Quatre autres défauts des scripts du banc ne sont apparus qu’à l’exécution.
 
@@ -52,7 +52,7 @@ Le contrôle d’inactivité demande maintenant `-eo pid,comm`, en-tête ignoré
 
 Le même soir, une instance de `bench.sh` a rendu une erreur de syntaxe parce que son fichier avait été modifié en place pendant son exécution : le shell lit un script commande par commande. Les scripts de `tools/bench/` se relisent donc une fois en mémoire à leur lancement, chacun pour soi, y compris celui qu’un autre lance. Dans le banc, une instance en cours a fini avec son marqueur après une réécriture de `bench.sh`. Lancé dix fois, réécrit entre 100 et 500 ms : neuf contrôles normaux, contre six sorties à `0` sans contrôle et quatre erreurs de syntaxe sans la garde. Non couvert : une réécriture qui chevauche la lecture initiale ; réécrit 3 à 80 ms après le lancement, le script gardé a encore été faussé sept fois sur huit, dont quatre sans bruit.
 
-## RETEX-008 — Ne pas partager un volume de compilation entre arbres différents sans verrou ni marque d’arbre
+## RETEX-010 — Ne pas partager un volume de compilation entre arbres différents sans verrou ni marque d’arbre
 
 Le 25 novembre, pour éviter des compilations à froid sur un disque de VM lent, six bancs de rédacteurs ont monté le volume de compilation du banc M2. Les noms d’artefacts des crates du workspace ne dépendent pas du chemin des sources : un seul `libunleash_store-<hash>.rlib` servait plusieurs arbres, et la fraîcheur repose sur les dates. Un rédacteur a lié du code d’un autre arbre (erreurs `E0432` et `E0425`, journal `evidence/g0003-m2/settings-policy-20261125/red-existing-cbf99d4.log`) ; un autre a trouvé à l’emplacement partagé un `unleash-process-host` venu d’un banc voisin. Les contrôles obtenus sur ce volume de 00:17 à 01:09 UTC ne prouvent rien.
 
@@ -60,9 +60,9 @@ Le 25 novembre, pour éviter des compilations à froid sur un disque de VM lent,
 
 Second manquement, du même auteur : ce correctif a été déployé chez des rédacteurs actifs sans être qualifié par exécution réelle, à la différence du verrou. Deux défauts (délai du contrôle écrasé par `dock` ; sous-commande `renderer` en échec avant `pnpm`) ont été relevés par deux rédacteurs, puis corrigés et qualifiés. Un troisième correctif, préventif : une commande `pnpm` n’écrit pas la marque. Voir la preuve dans le [journal du programme](../state/goals/g0000-v1/journal.md), section « 25 novembre — deux défauts de l’outil de banc sur volume partagé, et première exécution de `cargo deny check` (00:45–01:15 UTC) ».
 
-## RETEX-009 — Aucun changement d’un script de banc sans qualification par exécution
+## RETEX-011 — Aucun changement d’un script de banc sans qualification par exécution
 
-Le 25 novembre, de 18:06 à 18:25 UTC, troisième manquement du même auteur à RETEX-007. Un correctif de `bench.sh` (révision exécutée écrite en tête de chaque journal) a été posé par renommage après un seul `sh -n`. Une apostrophe mal placée dans une chaîne `sh -c ‘…’` coupe cette chaîne sans faute de syntaxe pour le script extérieur : le script invité se réduisait au mot `source`. Tout contrôle de tous les rédacteurs — treize actifs — a rendu « Issue inconnue » : journal de six octets, sans marqueur, code 3. Un rédacteur l’a relevé au bout de treize minutes ; la correction tient en un caractère.
+Le 25 novembre, de 18:06 à 18:25 UTC, troisième manquement du même auteur à RETEX-009. Un correctif de `bench.sh` (révision exécutée écrite en tête de chaque journal) a été posé par renommage après un seul `sh -n`. Une apostrophe mal placée dans une chaîne `sh -c ‘…’` coupe cette chaîne sans faute de syntaxe pour le script extérieur : le script invité se réduisait au mot `source`. Tout contrôle de tous les rédacteurs — treize actifs — a rendu « Issue inconnue » : journal de six octets, sans marqueur, code 3. Un rédacteur l’a relevé au bout de treize minutes ; la correction tient en un caractère.
 
 La commande `bench-qualify.sh <conteneur> <étiquette-de-source>` vérifie la syntaxe et l’empreinte du banc, exige la réussite du prévol, puis lance une commande courte dans un banc réel. Le premier journal `evidence/g0000-v1/bench/20261124/logs/qualify-m2comp-20261125T182531Z.log` confirme la commande invitée et son terminal à 0. Son en-tête `commit=inconnu` invalide la qualification de la source. Le filtre précédent acceptait le préfixe seul. Le pipeline d’affichage du prévol pouvait aussi masquer le code d’échec.
 

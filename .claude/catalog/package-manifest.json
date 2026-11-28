@@ -14,7 +14,7 @@
     "cache/"
   ],
   "hash_algorithm": "sha256",
-  "source_tree_digest": "29d3ea443a007af9238da91297ab0019be55de496f063664ff2ea7b7c8def768",
+  "source_tree_digest": "741dc5b1be128fd8b0202f2e75674b0496f915f1ae28286257f9a5298449c1f2",
   "files": [
     {
       "path": "INDEX.md",
@@ -858,8 +858,8 @@
     },
     {
       "path": "dev/goal-protocol.md",
-      "sha256": "38643b3b675953ff4ecc22d7c07c373011fada1aea5d1047ab8430ac7608689b",
-      "bytes": 22022,
+      "sha256": "51dc8a976468615a3a7c35bea26e7c6fa51f842b819687208430716772354da7",
+      "bytes": 23437,
       "media_type": "text/markdown"
     },
     {
@@ -876,14 +876,14 @@
     },
     {
       "path": "dev/retours-experience.md",
-      "sha256": "6789723ae1243e63bb5fdd5d55bb1394e3cf353c86b01478497cb53aaffd2a4e",
+      "sha256": "b5169ca2b4f44dd12a615cc6bf6eb592ee0683f075cc31ceae6ed87601e09c8a",
       "bytes": 13403,
       "media_type": "text/markdown"
     },
     {
       "path": "dev/worktrees.md",
-      "sha256": "3d52ccea2b870dc2b62e460c3c9f452b51fda5006be1bb32073a437f3a9cbae1",
-      "bytes": 4793,
+      "sha256": "44f0cbbe516e74cec67d76ca3c3ed677518ffa36da6ec81241b23b03fc0af8dd",
+      "bytes": 5070,
       "media_type": "text/markdown"
     },
     {
@@ -1992,19 +1992,19 @@
     },
     {
       "path": "rules/gui-renderer.md",
-      "sha256": "e7918c88bfbd2a0c12b351ab15e74530423577d32890f35c514b8a4cde08d337",
-      "bytes": 3142,
+      "sha256": "01c5a794e2dc059110b5f654056d147ab28641f619efbcc407105a38018ec55a",
+      "bytes": 2922,
       "media_type": "text/markdown"
     },
     {
       "path": "rules/rust.md",
-      "sha256": "b06b52aa5e84cc6915980f8d681e917f5e6c05755b05db21f241b2b98a07d068",
-      "bytes": 9806,
+      "sha256": "65d057b0130ba4e430c8a8dfa6b769e1d873fd0436c705522bc084a98769eb38",
+      "bytes": 10339,
       "media_type": "text/markdown"
     },
     {
       "path": "rules/testing.md",
-      "sha256": "9c3d7bc0b43b47af8f4802f3f3391960665ec10d95943bad1d6f6218e476ce65",
+      "sha256": "8d400d4cfcb9990e0ecd23bc20b31f8c4982e5999d722c09623e24c65e082deb",
       "bytes": 6615,
       "media_type": "text/markdown"
     },
