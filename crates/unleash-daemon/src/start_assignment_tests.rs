@@ -3158,7 +3158,8 @@ async fn assert_pair_admission(
     assert_eq!(commit.unit, ready_unit);
     let store = Arc::clone(&route.daemon.test_runtime_state().store);
     let payload =
-        admitted_invocation_event_payload(Arc::clone(&store), ready.invocation, pool, &commit).await;
+        admitted_invocation_event_payload(Arc::clone(&store), ready.invocation, pool, &commit)
+            .await;
     assert_eq!(payload["eligibility_evidence_id"], json!(ready.evidence));
     assert_eq!(payload["lease_id"], json!(commit.lease.lease_id));
     assert_skipped_assignment_resources(store, older, ready.invocation, pool, &commit).await;
