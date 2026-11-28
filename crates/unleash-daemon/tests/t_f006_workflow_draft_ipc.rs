@@ -1094,12 +1094,15 @@ async fn t_f006_003_validation_persists_unknown_node_after_save() {
             .unwrap();
 
     let mut definition = canonical_workflow_fixture();
-    *definition.pointer_mut("/bindings/developer/role/version").unwrap() = json!(1);
+    *definition
+        .pointer_mut("/bindings/developer/role/version")
+        .unwrap() = json!(1);
     *definition.pointer_mut("/completion/success_when").unwrap() =
         json!({"op": "eq", "path": "/results/develop/status", "value": "succeeded"});
     let original_text = serde_json::to_string(&definition).unwrap();
-    *definition.pointer_mut("/completion/success_when/path").unwrap() =
-        json!("/results/missing-step/status");
+    *definition
+        .pointer_mut("/completion/success_when/path")
+        .unwrap() = json!("/results/missing-step/status");
     let saved_text = serde_json::to_string(&definition).unwrap();
     let saved_digest = Sha256Digest::from_bytes(saved_text.as_bytes());
 
