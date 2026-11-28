@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! T-F002-001 / AC-F002-001 / REQ-PERSIST-001.
+//! T-F002-009 / AC-F002-009 / REQ-PERSIST-009.
 #![expect(
     clippy::unwrap_used,
     clippy::panic,
@@ -18,13 +19,14 @@ use sqlx::mysql::{MySqlConnectOptions, MySqlSslMode};
 use sqlx::{Connection, MySqlConnection};
 use unleash_client::{ClientConfig, ClientError, UnleashClient};
 use unleash_domain::{
-    ActorId, CommandId, DaemonInstanceId, DaemonMode, ProjectId, RequestId, Revision, Sequence,
-    StreamId,
+    ActorId, AuthorityGeneration, CommandId, DaemonInstanceId, DaemonMode, ProjectId, RequestId,
+    Revision, Sequence, StopOutcome, StreamId,
 };
+use unleash_platform::{ADMIN_PROOF_FILENAME, SOCKET_FILENAME};
 use unleash_protocol::{
     ClientKind, CommandEnvelope, CommandReceipt, ErrorCode, EventCausation, EventCausationKind,
-    EventCursor, EventEnvelope, LineageStatus, ProtocolVersion, QueryEnvelope, ReasonCode,
-    ReceiptState, Sensitivity, SubscribeEventsFrame, SubscribeEventsRequest,
+    EventCursor, EventEnvelope, HelloResponse, LineageStatus, ProtocolVersion, QueryEnvelope,
+    ReasonCode, ReceiptState, Sensitivity, SubscribeEventsFrame, SubscribeEventsRequest,
 };
 use unleash_store::mysql::MySqlProjectStore;
 use unleash_store::{
@@ -90,21 +92,12 @@ async fn t_f002_mysql_daemon_create_project_receipt_survives_restart() {
     assert_eq!(hello.authority_generation, initial.authority_generation);
     assert_eq!(hello.stream_id, initial.stream_id);
     let project = ProjectId::from_u128(0xf002_1302);
-    let command = CommandEnvelope {
-        protocol_version: ProtocolVersion,
-        request_id: RequestId::from_u128(0xf002_1303),
+    let command = socket_project_command(
+        hello.authority_generation,
+        project,
         command_id,
-        authority_generation: hello.authority_generation,
-        actor_ref: None,
-        project_id: Some(project),
-        aggregate_id: project.as_uuid(),
-        expected_revision: Revision::INITIAL,
-        command_type: "CreateProject".into(),
-        payload: Map::from_iter([
-            ("name".into(), Value::from("Retained after restart")),
-            ("weight".into(), Value::from(3)),
-        ]),
-    };
+        RequestId::from_u128(0xf002_1303),
+    );
     let response = client.send_command(&command).await;
     drop(client);
     first.shutdown_graceful("restart fixture").await.unwrap();
@@ -120,30 +113,158 @@ async fn t_f002_mysql_daemon_create_project_receipt_survives_restart() {
 
     let (second, mut client) = start_ready_project_socket(config, options).await;
     assert_eq!(second.socket_path(), socket.as_path());
-    let restarted = client.hello();
-    assert_eq!(restarted.authority_generation, hello.authority_generation);
-    assert_eq!(restarted.stream_id, hello.stream_id);
-    assert_ne!(restarted.daemon_instance_id, hello.daemon_instance_id);
-    assert_eq!(restarted.daemon_epoch, hello.daemon_epoch.next());
+    assert_successor_lineage(&hello, client.hello());
     assert_recovered_project(&mut client, &command, project).await;
     drop(client);
     second.shutdown_graceful("fixture").await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires a fresh, disposable TLS-enabled MySQL 8.4 fixture"]
+async fn t_f002_mysql_daemon_rejects_parallel_writer_and_allows_successor() {
+    let (options, store, mut observer) = open_fixture().await;
+    store.shutdown().await.unwrap();
+    let primary = local_test_dir("f002-owner").unwrap();
+    let successor = local_test_dir("f002-next").unwrap();
+    let config = |root: &Path| DaemonConfig {
+        data_root: Some(root.join("data")),
+        rendezvous_dir: Some(root.join("rdv")),
+        storage_backend: StorageBackend::MySql,
+        ..DaemonConfig::default()
+    };
+    let next_config = config(successor.path());
+    let next_rdv = successor.path().join("rdv");
+    let (first, mut writer) =
+        start_ready_project_socket(config(primary.path()), options.clone()).await;
+    let first_hello = writer.hello().clone();
+    let (writer_id, writer_epoch) = fixture_writer(&mut observer).await;
+    assert!(writer_id.is_some());
+    assert_eq!(first.data_root(), primary.path().join("data").as_path());
+    assert_eq!(
+        first.socket_path(),
+        primary.path().join("rdv").join(SOCKET_FILENAME).as_path()
+    );
+    assert_no_endpoint(&next_rdv);
+
+    let refusal = tokio::time::timeout(
+        Duration::from_secs(5),
+        UnleashDaemon::start_mysql_fixture(next_config.clone(), options.clone()),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("the competing daemon did not refuse startup within five seconds"))
+    .unwrap_err();
+    assert!(
+        matches!(&refusal, DaemonError::Store(StoreError::StorageUnavailable(detail))
+            if detail == "MySQL autorité déjà détenue ou verrou indisponible"),
+        "expected the database writer lock to refuse the competing daemon, got {refusal}"
+    );
+    assert_no_endpoint(&next_rdv);
+    assert_eq!(
+        fixture_writer(&mut observer).await,
+        (writer_id, writer_epoch)
+    );
+
+    let project = ProjectId::from_u128(0xf002_1402);
+    let command = socket_project_command(
+        first_hello.authority_generation,
+        project,
+        CommandId::from_u128(0xf002_1401),
+        RequestId::from_u128(0xf002_1403),
+    );
+    let original_receipt = writer.send_command(&command).await.unwrap();
+    assert_eq!(original_receipt.state, ReceiptState::Accepted);
+    drop(writer);
+    let report = first.shutdown_graceful("writer succession").await.unwrap();
+    assert_eq!(report.outcome, StopOutcome::Complete);
+    assert_no_endpoint(first.rendezvous_dir());
+    assert_eq!(fixture_writer(&mut observer).await, (None, writer_epoch));
+    drop(first);
+
+    let (next, mut reader) = start_ready_project_socket(next_config, options).await;
+    assert_eq!(next.socket_path(), next_rdv.join(SOCKET_FILENAME).as_path());
+    assert_eq!(next.data_root(), successor.path().join("data").as_path());
+    assert_successor_lineage(&first_hello, reader.hello());
+    let (next_writer, next_writer_epoch) = fixture_writer(&mut observer).await;
+    assert!(next_writer.is_some());
+    assert_eq!(Some(next_writer_epoch), writer_epoch.checked_add(1));
+    let retained = assert_recovered_project(&mut reader, &command, project).await;
+    assert_eq!(retained, original_receipt);
+    drop(reader);
+    assert_eq!(
+        next.shutdown_graceful("fixture").await.unwrap().outcome,
+        StopOutcome::Complete
+    );
+    assert_no_endpoint(&next_rdv);
+    assert_eq!(
+        fixture_writer(&mut observer).await,
+        (None, next_writer_epoch)
+    );
+    observer.close().await.unwrap();
+}
+
+async fn fixture_writer(observer: &mut MySqlConnection) -> (Option<i64>, u64) {
+    let read = sqlx::query_as(
+        "SELECT CAST(IS_USED_LOCK(DATABASE()) AS SIGNED), writer_epoch
+         FROM mysql_project_ledger WHERE singleton = 1",
+    )
+    .fetch_one(observer);
+    tokio::time::timeout(Duration::from_secs(5), read)
+        .await
+        .unwrap_or_else(|_| panic!("timed out reading MySQL writer ownership"))
+        .unwrap()
+}
+
+fn assert_no_endpoint(rendezvous: &Path) {
+    assert!(!rendezvous.join(SOCKET_FILENAME).try_exists().unwrap());
+    assert!(!rendezvous.join(ADMIN_PROOF_FILENAME).try_exists().unwrap());
+}
+
+fn assert_successor_lineage(first: &HelloResponse, next: &HelloResponse) {
+    assert_eq!(next.authority_generation, first.authority_generation);
+    assert_eq!(next.stream_id, first.stream_id);
+    assert_ne!(next.daemon_instance_id, first.daemon_instance_id);
+    assert_eq!(next.daemon_epoch, first.daemon_epoch.next());
+}
+
+fn socket_project_command(
+    authority_generation: AuthorityGeneration,
+    project: ProjectId,
+    command_id: CommandId,
+    request_id: RequestId,
+) -> CommandEnvelope {
+    CommandEnvelope {
+        protocol_version: ProtocolVersion,
+        request_id,
+        command_id,
+        authority_generation,
+        actor_ref: None,
+        project_id: Some(project),
+        aggregate_id: project.as_uuid(),
+        expected_revision: Revision::INITIAL,
+        command_type: "CreateProject".into(),
+        payload: Map::from_iter([
+            ("name".into(), Value::from("Retained after restart")),
+            ("weight".into(), Value::from(3)),
+        ]),
+    }
 }
 
 async fn start_ready_project_socket(
     config: DaemonConfig,
     options: MySqlConnectOptions,
 ) -> (DaemonHandle, UnleashClient) {
-    let DaemonStartOutcome::Started(handle) = UnleashDaemon::start_mysql_fixture(config, options)
-        .await
-        .unwrap()
-    else {
-        panic!("the daemon must own the fixture socket");
-    };
-    tokio::time::timeout(Duration::from_secs(15), handle.wait_ready())
-        .await
-        .unwrap()
-        .unwrap();
+    let handle = tokio::time::timeout(Duration::from_secs(15), async {
+        let outcome = UnleashDaemon::start_mysql_fixture(config, options)
+            .await
+            .unwrap();
+        let DaemonStartOutcome::Started(handle) = outcome else {
+            panic!("the daemon must own the fixture socket");
+        };
+        handle.wait_ready().await.unwrap();
+        handle
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the MySQL fixture daemon did not reach Ready within 15 seconds"));
     assert_eq!(handle.mode(), DaemonMode::Ready);
     let client = UnleashClient::connect(ClientConfig::new(
         handle.socket_path().to_path_buf(),
@@ -159,7 +280,7 @@ async fn assert_recovered_project(
     client: &mut UnleashClient,
     command: &CommandEnvelope,
     project: ProjectId,
-) {
+) -> CommandReceipt {
     let inspection = client
         .get_command_receipt(RequestId::from_u128(0xf002_1304), command.command_id)
         .await
@@ -199,6 +320,7 @@ async fn assert_recovered_project(
     assert_eq!(watermark.stream_id, receipt.event_cursor.stream_id);
     assert!(watermark.sequence > receipt.event_cursor.sequence);
     assert_one_project_created(client, command, &receipt, watermark).await;
+    inspection.receipt
 }
 
 async fn assert_one_project_created(
