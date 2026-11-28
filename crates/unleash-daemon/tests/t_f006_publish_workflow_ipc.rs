@@ -887,7 +887,8 @@ enum FixtureSkillContract {
 }
 
 fn add_native_skill_metadata(skill: &mut Value, executor_version: u64) {
-    skill.as_object_mut()
+    skill
+        .as_object_mut()
         .expect("bundle de skill objet")
         .extend(fixture_payload(json!({
             "schema_version": "unleash.skill.v2",

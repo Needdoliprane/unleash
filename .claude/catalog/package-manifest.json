@@ -14,7 +14,7 @@
     "cache/"
   ],
   "hash_algorithm": "sha256",
-  "source_tree_digest": "0e87470ea2b714b44372f6b23e851ded69308423708479354463ac70bdb8654c",
+  "source_tree_digest": "fd22c7e75e79b8efed60acb64cfa86ff801c9ecdc025cb8683fa75b41dc98a67",
   "files": [
     {
       "path": "INDEX.md",
@@ -396,8 +396,8 @@
     },
     {
       "path": "architecture/skills-contract-model.md",
-      "sha256": "18d6c5daddbe78f08315034057f439666548b2d480a9192dabed0917f8037d05",
-      "bytes": 15915,
+      "sha256": "479ca9329a537d0b54f25c63a82f5e66a76e8718be33299573e6420b19cdae91",
+      "bytes": 17067,
       "media_type": "text/markdown"
     },
     {
@@ -1127,6 +1127,12 @@
       "media_type": "application/json"
     },
     {
+      "path": "examples/native-json-sha256-skill.json",
+      "sha256": "06fd7dbb1fe477252a0f14ffc79bbba899d5c854ebdcb75b895b8011f863ece8",
+      "bytes": 1517,
+      "media_type": "application/json"
+    },
+    {
       "path": "examples/role.json",
       "sha256": "742439c3a9ca7d94637f22bf85ba2923345afa34d30e5e96346cd55c4d4887fe",
       "bytes": 1974,
@@ -1164,8 +1170,8 @@
     },
     {
       "path": "examples/workflow-fixtures.md",
-      "sha256": "267c36db96b6af33a87d51c0d2b044cc2ff2616d211d9b11f97c7a194eedb639",
-      "bytes": 7448,
+      "sha256": "dcc6b87375f40dec379552c16bb310ca129ec467d2f14775ece4751703345ea0",
+      "bytes": 8449,
       "media_type": "text/markdown"
     },
     {
@@ -2094,8 +2100,8 @@
     },
     {
       "path": "schemas/README.md",
-      "sha256": "4e8ee1cb2eb098555666527b2fc3a5cf9b530288a0fcf3c75095c1ef85bdf842",
-      "bytes": 6953,
+      "sha256": "ca610e29f6befe24697ddf24b9cae618bf4f4b867a5fbae09f58d90763b83620",
+      "bytes": 7664,
       "media_type": "text/markdown"
     },
     {
@@ -2228,6 +2234,12 @@
       "path": "schemas/role.schema.json",
       "sha256": "30d68a395c7f73c083400d34c05b9719c1d563b4847344545b91d2b156fc3428",
       "bytes": 9109,
+      "media_type": "application/json"
+    },
+    {
+      "path": "schemas/skill-v2.schema.json",
+      "sha256": "a8f0a55b825dc34afc624509498cdc13bd4b9cf1031f62797ec760674c185fb6",
+      "bytes": 2647,
       "media_type": "application/json"
     },
     {
