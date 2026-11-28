@@ -168,31 +168,31 @@ set_source_dir() {
 # Verrou global des bancs : un seul contrôle (compilation puis exécution) à la fois sur le
 # volume de compilation partagé, pour que les binaires déversés (`unleashd`,
 # `unleash-process-host`) soient toujours ceux de l'arbre du banc qui exécute. Le verrou est un
-# dossier créé par `mkdir` (atomique) ; il est libéré à la fin du contrôle et repris si son
-# propriétaire n'existe plus.
+# dossier créé par `mkdir` (atomique). Seul le propriétaire le libère à la fin du contrôle.
 acquire_bench_lock() {
     [ -d "$lock_dir" ] || {
         printf 'Répertoire du verrou des bancs absent (%s).\n' "$lock_dir" >&2
         return 3
     }
     lock=$lock_dir/hold
-    n=0
+    deadline=
     until mkdir "$lock" 2>/dev/null; do
         owner=$(cat "$lock/pid" 2>/dev/null || true)
-        if [ -n "$owner" ] && ! kill -0 "$owner" 2>/dev/null; then
-            rm -f "$lock/pid"
-            rmdir "$lock" 2>/dev/null || true
-            continue
+        if [ -n "$owner" ] && ! kill -0 "$owner" 2>/dev/null &&
+            [ "$(cat "$lock/pid" 2>/dev/null || true)" = "$owner" ]; then
+            printf 'Verrou %s conservé. PID %s absent ou inaccessible, réconcilier le banc avant reprise.\n' "$lock" "$owner" >&2
+            return 3
         fi
-        n=$((n + 1))
-        if [ "$n" -eq 1 ]; then
+        now=$(date +%s)
+        if [ -z "$deadline" ]; then
+            deadline=$((now + 4 * 60 * 60))
             printf 'Attente du verrou des bancs : un seul contrôle à la fois sur le volume partagé.\n' >&2
         fi
-        if [ "$n" -gt 1440 ]; then
+        if [ "$now" -ge "$deadline" ]; then
             printf 'Verrou des bancs occupé depuis plus de quatre heures ; abandon.\n' >&2
             return 3
         fi
-        sleep 10
+        sleep 2
     done
     printf '%s\n' "$$" > "$lock/pid"
     lock_owned=true
@@ -562,6 +562,16 @@ if [ "$1" = shared ]; then
         printf '%s\n' 'shared exige son image et ses volumes communs. Pour un autre stockage, utiliser le nom explicite.' >&2
         exit 2
     fi
+    case $command in
+        run|cargo|renderer)
+            sha=${UNLEASH_BENCH_SOURCE_SHA:-}
+            case $sha in *[!0-9a-f]*) sha= ;; esac
+            case ${#sha} in
+                40|64) ;;
+                *) printf 'UNLEASH_BENCH_SOURCE_SHA doit être un SHA Git complet pour %s shared.\n' "$command" >&2; exit 2 ;;
+            esac
+            ;;
+    esac
 fi
 if [ -z "$bench_root" ]; then
     mkdir -p "$lock_root"
