@@ -1077,11 +1077,10 @@ async fn t_f006_007_validation_persists_valid_report_and_normalized_object() {
     let data = local_test_dir("f006-valid-data").unwrap();
     let store_config = validation_store_config(data.path());
     let publication_config = store_config.clone();
-    let (project, expected_versions) = tokio::task::spawn_blocking(move || {
-        prepare_zero_capability_catalogue(publication_config)
-    })
-    .await
-    .unwrap();
+    let (project, expected_versions) =
+        tokio::task::spawn_blocking(move || prepare_zero_capability_catalogue(publication_config))
+            .await
+            .unwrap();
 
     let mut definition: Value = serde_json::from_str(VALIDATION_TEXT).unwrap();
     let develop = definition.pointer("/body/steps/0").unwrap().clone();
@@ -1149,10 +1148,11 @@ async fn t_f006_007_validation_persists_valid_report_and_normalized_object() {
         .unwrap();
     drop(daemon);
     let reference = report.catalogue_snapshot_ref;
-    let (normalized, manifest_bytes) =
-        tokio::task::spawn_blocking(move || read_retained_validation_objects(store_config, &report))
-            .await
-            .unwrap();
+    let (normalized, manifest_bytes) = tokio::task::spawn_blocking(move || {
+        read_retained_validation_objects(store_config, &report)
+    })
+    .await
+    .unwrap();
     assert_eq!(normalized, canonical);
     assert_eq!(Sha256Digest::from_bytes(&manifest_bytes), reference.digest);
     let manifest: Value = serde_json::from_slice(&manifest_bytes).unwrap();

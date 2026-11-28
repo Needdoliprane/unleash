@@ -111,7 +111,10 @@ impl<'a> ResolvedCatalogue<'a> {
         else {
             return false;
         };
-        let Some(mut node) = definition.body().walk().find(|node| node.id().as_str() == node_id)
+        let Some(mut node) = definition
+            .body()
+            .walk()
+            .find(|node| node.id().as_str() == node_id)
         else {
             return false;
         };
@@ -143,9 +146,8 @@ impl<'a> ResolvedCatalogue<'a> {
 }
 
 fn supports_local_role_and_skill(role: &Value, skill: &Value) -> bool {
-    let explicit_empty = |value: Option<&Value>| {
-        value.and_then(Value::as_array).is_some_and(Vec::is_empty)
-    };
+    let explicit_empty =
+        |value: Option<&Value>| value.and_then(Value::as_array).is_some_and(Vec::is_empty);
     explicit_empty(role.get("requested_capabilities"))
         && explicit_empty(role.pointer("/model_policy/required_capabilities"))
         && role
@@ -209,7 +211,9 @@ fn is_supported_local_schema(schema: &Value) -> bool {
                 name.as_str(),
                 "type" | "properties" | "required" | "additionalProperties"
             )
-        }) && fields.get("additionalProperties").is_none_or(Value::is_boolean)
+        }) && fields
+            .get("additionalProperties")
+            .is_none_or(Value::is_boolean)
             && fields
                 .get("properties")
                 .and_then(Value::as_object)

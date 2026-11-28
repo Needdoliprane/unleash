@@ -174,7 +174,9 @@ fn prepare_report(
         }
         ValidationOutcome::Valid(compiled) => {
             if compiled.profile != Profile::V1 {
-                return Err(capability_unavailable("Le rapport valide exige le profil v1"));
+                return Err(capability_unavailable(
+                    "Le rapport valide exige le profil v1",
+                ));
             }
             report.workflow_profile = Some(WorkflowValidationProfile::V1);
             report.status = WorkflowValidationStatus::Valid;
@@ -202,7 +204,8 @@ fn report_bounds(bounds: &CompilationBounds) -> Result<WorkflowValidationBounds,
         StoreError::InvariantViolation("Bornes du compilateur hors du format de rapport".to_owned())
     };
     Ok(WorkflowValidationBounds {
-        activation_upper_bound: u32::try_from(bounds.activation_upper_bound).map_err(out_of_range)?,
+        activation_upper_bound: u32::try_from(bounds.activation_upper_bound)
+            .map_err(out_of_range)?,
         max_step_activations: u32::try_from(bounds.max_step_activations).map_err(out_of_range)?,
         max_agent_executions: u8::try_from(bounds.max_agent_executions).map_err(out_of_range)?,
         max_concurrent_action_executions: u8::try_from(bounds.max_concurrent_action_executions)
