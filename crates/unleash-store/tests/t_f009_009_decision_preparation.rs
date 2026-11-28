@@ -59,7 +59,9 @@ fn t_f009_009_refuses_decision_when_mode_changes_before_pin()
     assert_ne!(store.daemon_state()?.mode, DaemonMode::ReadOnlyRecovery);
 
     // Le premier UUID de la décision est demandé après son snapshot et avant le writer.
-    *ids.transition.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::downgrade(&store));
+    *ids.transition
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Some(Arc::downgrade(&store));
     let command_id = decision.command_id;
     let outcome = store.record_discovery_decision(decision, actor);
     assert_eq!(store.daemon_state()?.mode, DaemonMode::ReadOnlyRecovery);
