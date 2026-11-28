@@ -297,7 +297,8 @@ fn matches_expression(observed: &str, expected: &str) -> bool {
     // The 8.4 catalog can escape the delimiters themselves. Accept its exact two
     // renderings for these definitions without unescaping bytes inside other literals.
     match observed {
-        r"if(field(`state`,_utf8mb4\'held\',_utf8mb4\'suspect\',_utf8mb4\'reconciling\'),1,NULL)" => {
+        r"if(field(`state`,_utf8mb4\'held\',_utf8mb4\'suspect\',_utf8mb4\'reconciling\'),1,NULL)" =>
+        {
             return expected == ACTIVE_SLOT;
         }
         r"(`state` <> _utf8mb4\'\')" => return expected == STATE_PRESENT,
@@ -332,7 +333,10 @@ fn matches_expression(observed: &str, expected: &str) -> bool {
         }
     }
     canonical == expected
-        || canonical.strip_prefix('(').and_then(|s| s.strip_suffix(')')) == Some(expected)
+        || canonical
+            .strip_prefix('(')
+            .and_then(|s| s.strip_suffix(')'))
+            == Some(expected)
 }
 
 fn copy_literal(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, output: &mut String) -> bool {
@@ -385,7 +389,13 @@ mod tests {
             r"if(field(`state`,_utf8mb4\'held\',_utf8mb4\'suspect\',_utf8mb4\'reconciling\'),1,NULL)",
             "if(field(state,'held','suspect','reconciling'),1,null)"
         ));
-        assert!(matches_expression(r"(`state` <> _utf8mb4\'\')", "state<>''"));
-        assert!(!matches_expression(r"(`state` <> _utf8mb4\'_utf8mb4\')", "state<>''"));
+        assert!(matches_expression(
+            r"(`state` <> _utf8mb4\'\')",
+            "state<>''"
+        ));
+        assert!(!matches_expression(
+            r"(`state` <> _utf8mb4\'_utf8mb4\')",
+            "state<>''"
+        ));
     }
 }

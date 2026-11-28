@@ -707,12 +707,11 @@ async fn t_f002_mysql_v4_lease_migration_resumes_after_committed_ddl() {
         Err(StoreError::MigrationInterrupted { version: 5, .. })
     ));
     assert_eq!(read_v4_lease_fixture(&mut fixture).await, before);
-    let progress: u8 = sqlx::query_scalar(
-        "SELECT completed_steps FROM mysql_schema_migrations WHERE version = 5",
-    )
-    .fetch_one(&mut fixture)
-    .await
-    .unwrap();
+    let progress: u8 =
+        sqlx::query_scalar("SELECT completed_steps FROM mysql_schema_migrations WHERE version = 5")
+            .fetch_one(&mut fixture)
+            .await
+            .unwrap();
     assert_eq!(progress, 0);
     let physical: Vec<String> = sqlx::query_scalar(
         "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE()
@@ -761,8 +760,9 @@ async fn t_f002_mysql_v4_lease_migration_resumes_after_committed_ddl() {
     .fetch_one(&mut fixture)
     .await
     .unwrap();
-    let target = unleash_domain::Sha256Digest::from_bytes(format!("{V4_DDL}{migration}").as_bytes())
-        .as_prefixed_str();
+    let target =
+        unleash_domain::Sha256Digest::from_bytes(format!("{V4_DDL}{migration}").as_bytes())
+            .as_prefixed_str();
     assert_eq!(digest, target);
     assert_eq!(history, (V4_DIGEST.to_owned(), target, 2));
     migrated.shutdown().await.unwrap();
