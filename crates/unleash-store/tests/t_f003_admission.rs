@@ -1,19 +1,26 @@
-//! T-F003-003/004/005/006/009: admission `SQLite`, sans réseau ni modèle.
+//! T-F003-001/003/004/005/006/009: admission `SQLite`, sans réseau ni modèle.
 #![expect(
     clippy::unwrap_used,
     clippy::panic,
     reason = "Fixtures et assertions synthétiques de contrat, jamais du code produit"
 )]
 
+use serde_json::{Map, json};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Barrier};
-use unleash_domain::{InvocationId, Revision, Sha256Digest, WaitReason};
-use unleash_domain::{PoolId, ReservationId};
+use unleash_domain::{
+    ActorId, AttemptId, CommandId, InvocationId, InvocationState, PoolId, ProjectId, RequestId,
+    ReservationId, Revision, Sequence, Sha256Digest, WaitReason,
+};
+use unleash_protocol::{
+    CommandEnvelope, EventCausationKind, ProtocolVersion, ReceiptState, Sensitivity,
+};
 use unleash_store::{
     AdmissionCommit, AdmissionDecision, AdmissionEligibilityObservation, AdmissionOutcome,
-    AdmissionUnit, AdmissionUrgency, ExecutionCheckpointObservation, StoreError,
+    AdmissionUnit, AdmissionUrgency, AggregateKind, CommandMutation, CommitCommandRequest,
+    EventAppendSpec, ExecutionCheckpointObservation, ExecutionPoolParams, FenceAssertion,
+    ReadEventsOutcome, StoreConfig, StoreError, UnleashStore, WriteCriticality,
 };
-use unleash_store::{ExecutionPoolParams, StoreConfig, UnleashStore, WriteCriticality};
 use unleash_testkit::local_test_dir;
 use uuid::Uuid;
 
@@ -42,6 +49,142 @@ fn admit(store: &UnleashStore, object: Sha256Digest, n: u128) -> AdmissionCommit
         AdmissionOutcome::Admitted(commit) => *commit,
         other @ AdmissionOutcome::Unchanged => panic!("expected admission: {other:?}"),
     }
+}
+
+fn read_invocation_and_attempt(
+    store: &UnleashStore,
+    invocation: InvocationId,
+    attempt: AttemptId,
+) -> (String, i64, String) {
+    store
+        .read_snapshot(|conn, _| {
+            conn.query_row(
+                "SELECT i.state, i.revision, a.state FROM invocations i
+                 JOIN invocation_attempts a ON a.invocation_id=i.invocation_id
+                 WHERE i.invocation_id=?1 AND a.attempt_id=?2",
+                rusqlite::params![invocation.to_string(), attempt.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .map_err(StoreError::from)
+        })
+        .unwrap()
+}
+
+fn mark_fixture_invocation_running(
+    store: &UnleashStore,
+    invocation: InvocationId,
+    attempt: AttemptId,
+) {
+    let started = store
+        .execute_in_writer_tx(WriteCriticality::Critical, move |tx, _| {
+            let invocation_rows = tx.execute(
+                "UPDATE invocations SET state='running',revision=revision+1
+                 WHERE invocation_id=?1 AND state='admitted'",
+                [invocation.to_string()],
+            )?;
+            let attempt_rows = tx.execute(
+                "UPDATE invocation_attempts SET state='running'
+                 WHERE attempt_id=?1 AND invocation_id=?2 AND state='admitted'",
+                rusqlite::params![attempt.to_string(), invocation.to_string()],
+            )?;
+            Ok((invocation_rows, attempt_rows))
+        })
+        .unwrap();
+    assert_eq!(started, (1, 1));
+}
+
+#[test]
+fn t_f003_001_invocation_completion_requires_durable_output() {
+    let dir = local_test_dir("f003-completion-evidence").unwrap();
+    let store = UnleashStore::open(StoreConfig::new(dir.path())).unwrap();
+    let object = seed(&store, false);
+    let admission = admit(&store, object, 1);
+    let invocation = InvocationId::from_u128(1);
+    let attempt = admission.attempt_id.unwrap();
+    assert_eq!(admission.revision, Revision::new(1));
+    mark_fixture_invocation_running(&store, invocation, attempt);
+    let before = read_invocation_and_attempt(&store, invocation, attempt);
+    assert_eq!(before, ("running".to_owned(), 2, "running".to_owned()));
+    let pool = store.execution_pool_state(POOL).unwrap();
+    assert_eq!(pool.current_occupation, 1);
+    let read_journal = || {
+        store
+            .read_events(admission.event_cursor.stream_id, Sequence::new(0), 64, None)
+            .unwrap()
+    };
+    let journal = read_journal();
+    assert!(
+        matches!(&journal, ReadEventsOutcome::Events { cursor, .. }
+            if *cursor == admission.event_cursor)
+    );
+
+    let actor = ActorId::new("admission-bench").unwrap();
+    let command = CommandId::from_u128(0xf3001);
+    let project = ProjectId::from_uuid(PROJECT);
+    let fence = FenceAssertion {
+        lease_id: admission.lease.lease_id,
+        authority_generation: admission.lease.authority_generation,
+        daemon_epoch: admission.lease.daemon_epoch,
+        fence: admission.lease.fence,
+        owner_id: admission.lease.owner_id,
+    };
+    let result = store.commit_command(CommitCommandRequest {
+        actor_id: actor.clone(),
+        envelope: CommandEnvelope {
+            protocol_version: ProtocolVersion,
+            request_id: RequestId::from_u128(0xf3001),
+            command_id: command,
+            authority_generation: fence.authority_generation,
+            actor_ref: None,
+            project_id: Some(project),
+            aggregate_id: invocation.as_uuid(),
+            expected_revision: Revision::new(2),
+            command_type: "TransitionInvocation".to_owned(),
+            payload: Map::from_iter([("target_state".to_owned(), json!("completed"))]),
+        },
+        target_aggregate: AggregateKind::Invocation,
+        operation_id: None,
+        receipt_state: ReceiptState::Completed,
+        result_ref: None,
+        retention_days_override: None,
+        fence_assertion: Some(fence.clone()),
+        mutation: CommandMutation::TransitionInvocation {
+            invocation_id: invocation,
+            target_state: InvocationState::Completed,
+            wait_reason: None,
+        },
+        events: vec![EventAppendSpec {
+            event_type: "InvocationCompleted".to_owned(),
+            aggregate_type: AggregateKind::Invocation,
+            aggregate_id: invocation.as_uuid(),
+            aggregate_revision: Revision::new(3),
+            project_id: Some(project),
+            correlation_id: invocation.as_uuid(),
+            causation_kind: EventCausationKind::Command,
+            causation_id: None,
+            payload: Map::new(),
+            sensitivity: Sensitivity::Project,
+            outbox_destinations: vec![],
+        }],
+        capacity_reservations: vec![],
+        budget_reservations: vec![],
+    });
+    assert!(
+        matches!(&result, Err(StoreError::EvidenceUnavailable(_))),
+        "La clôture sans sortie ni preuve doit être refusée, reçu {result:?}"
+    );
+    assert_eq!(
+        read_invocation_and_attempt(&store, invocation, attempt),
+        before
+    );
+    assert_eq!(store.execution_pool_state(POOL).unwrap(), pool);
+    store.validate_lease_fence(&fence).unwrap();
+    assert_eq!(read_journal(), journal);
+    assert!(matches!(
+        store.inspect_command_receipt(&actor, command),
+        Err(StoreError::NotFound(_))
+    ));
+    store.shutdown().unwrap();
 }
 
 #[test]
