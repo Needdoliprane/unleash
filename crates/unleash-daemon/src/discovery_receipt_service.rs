@@ -67,7 +67,9 @@ impl ArtifactRef {
             .filter(|id| !id.is_nil() && id.to_string() == self.receipt_id)
             .ok_or_else(invalid_query)?;
         let digest = Sha256Digest::parse_hex(
-            self.digest.strip_prefix("sha256:").ok_or_else(invalid_query)?,
+            self.digest
+                .strip_prefix("sha256:")
+                .ok_or_else(invalid_query)?,
         )
         .map_err(|_| invalid_query())?;
         Ok(DiscoveryReceiptArtifact {
@@ -183,11 +185,14 @@ fn receipt_projection(project: ProjectId, field: &str, receipt: Value) -> Value 
         (field.to_owned(), receipt),
         ("current_freshness".to_owned(), json!("unknown")),
         ("use_state".to_owned(), json!("unused")),
-        ("history".to_owned(), json!({
-            "items": [],
-            "coverage": {"status": "incomplete"},
-            "next_cursor": null,
-        })),
+        (
+            "history".to_owned(),
+            json!({
+                "items": [],
+                "coverage": {"status": "incomplete"},
+                "next_cursor": null,
+            }),
+        ),
     ]))
 }
 

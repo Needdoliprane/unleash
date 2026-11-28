@@ -237,20 +237,22 @@ fn read_receipt_evidence(
             daemon.authority_generation.to_string(),
             daemon.stream_id.to_string(),
         ],
-        |row| Ok(ReceiptEvidence {
-            hash: row.get(0)?,
-            size_bytes: read_unsigned_integer(row, 1)?,
-            intent_id: row.get(2)?,
-            intent_revision: read_unsigned_integer(row, 3)?,
-            query_id: row.get(4)?,
-            scope_revision: read_unsigned_integer(row, 5)?,
-            catalog_revision: read_unsigned_integer(row, 6)?,
-            coverage_ref: row.get(7)?,
-            principal_id: row.get(8)?,
-            command_receipt_id: row.get(9)?,
-            query_sequence: read_unsigned_integer(row, 10)?,
-            stream_id: daemon.stream_id,
-        }),
+        |row| {
+            Ok(ReceiptEvidence {
+                hash: row.get(0)?,
+                size_bytes: read_unsigned_integer(row, 1)?,
+                intent_id: row.get(2)?,
+                intent_revision: read_unsigned_integer(row, 3)?,
+                query_id: row.get(4)?,
+                scope_revision: read_unsigned_integer(row, 5)?,
+                catalog_revision: read_unsigned_integer(row, 6)?,
+                coverage_ref: row.get(7)?,
+                principal_id: row.get(8)?,
+                command_receipt_id: row.get(9)?,
+                query_sequence: read_unsigned_integer(row, 10)?,
+                stream_id: daemon.stream_id,
+            })
+        },
     )
     .optional()?
     .ok_or_else(hidden_receipt)
@@ -298,10 +300,14 @@ fn read_receipt_content(
     ];
     let query_cursor = EventCursor::new(evidence.stream_id, Sequence::new(evidence.query_sequence));
     if bytes.len() != size
-        || !expected.iter().all(|(key, value)| receipt.get(*key) == Some(value))
+        || !expected
+            .iter()
+            .all(|(key, value)| receipt.get(*key) == Some(value))
         || receipt.pointer("/validation_basis/scope_ref") != Some(&json!(project))
-        || receipt.pointer("/validation_basis/scope_revision") != Some(&json!(evidence.scope_revision))
-        || receipt.pointer("/validation_basis/intent_revision") != Some(&json!(evidence.intent_revision))
+        || receipt.pointer("/validation_basis/scope_revision")
+            != Some(&json!(evidence.scope_revision))
+        || receipt.pointer("/validation_basis/intent_revision")
+            != Some(&json!(evidence.intent_revision))
         || receipt.pointer("/validation_basis/event_cursor") != Some(&json!(query_cursor))
     {
         return Err(hidden_receipt());

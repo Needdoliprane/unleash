@@ -592,7 +592,9 @@ async fn t_f009_005_reads_retained_discovery_receipt_in_blocks()
     assert_ne!(receipt_id, recorded.receipt_id.as_uuid());
     drop(decision);
     drop(client);
-    daemon.shutdown_graceful("F009 reçu à relire par blocs").await?;
+    daemon
+        .shutdown_graceful("F009 reçu à relire par blocs")
+        .await?;
     drop(daemon);
 
     let (retained, digest) = retained_discovery_artifact(data.path(), receipt_id)?;
@@ -651,13 +653,21 @@ async fn t_f009_005_reads_retained_discovery_receipt_in_blocks()
     let bytes = read_discovery_artifact(&mut client, project, artifact, &retained).await?;
     assert_eq!(bytes.len(), artifact_size);
     assert_eq!(Sha256Digest::from_bytes(&bytes), digest);
-    assert!(bytes == retained, "les octets relus diffèrent du fichier conservé");
+    assert!(
+        bytes == retained,
+        "les octets relus diffèrent du fichier conservé"
+    );
     let receipt: Value = serde_json::from_slice(&bytes)?;
-    assert!(canonicalize_to_vec(&receipt)? == bytes, "préimage RFC 8785 attendue");
+    assert!(
+        canonicalize_to_vec(&receipt)? == bytes,
+        "préimage RFC 8785 attendue"
+    );
     assert_eq!(receipt.get("receipt_id"), Some(&json!(receipt_id)));
     assert_eq!(receipt.get("query_ids"), Some(&json!([query_id])));
     drop(client);
-    daemon.shutdown_graceful("F009 artefact intégral relu").await?;
+    daemon
+        .shutdown_graceful("F009 artefact intégral relu")
+        .await?;
     Ok(())
 }
 
@@ -736,14 +746,16 @@ async fn read_discovery_artifact(
             _ => 1_048_576,
         };
         let (block, next) =
-            read_discovery_artifact_block(client, project, reference, retained, offset, limit).await?;
+            read_discovery_artifact_block(client, project, reference, retained, offset, limit)
+                .await?;
         reconstructed.extend(block);
         if next.is_none() {
             break;
         }
     }
     let (end, next) =
-        read_discovery_artifact_block(client, project, reference, retained, retained.len(), 1).await?;
+        read_discovery_artifact_block(client, project, reference, retained, retained.len(), 1)
+            .await?;
     assert!(end.is_empty());
     assert_eq!(next, None);
     Ok(reconstructed)
@@ -783,7 +795,9 @@ async fn read_discovery_artifact_block(
     let response = client.query(&request).await?;
     assert_eq!(response.request_id, request.request_id);
     assert!(response.watermark.is_some());
-    assert!(serde_json::to_vec(&response)?.len() <= usize::try_from(client.hello().max_frame_bytes)?);
+    assert!(
+        serde_json::to_vec(&response)?.len() <= usize::try_from(client.hello().max_frame_bytes)?
+    );
     let block: DiscoveryArtifactBlock = serde_json::from_value(response.result)?;
     assert_eq!(block.project_id, project);
     assert_eq!(&block.artifact_ref, reference);
@@ -809,7 +823,10 @@ async fn read_discovery_artifact_block(
         sha256: Sha256Digest::from_bytes(expected),
     }
     .decode_and_validate()?;
-    assert!(decoded.as_slice() == expected, "bloc différent à l'offset {offset}");
+    assert!(
+        decoded.as_slice() == expected,
+        "bloc différent à l'offset {offset}"
+    );
     assert_eq!(
         block.next_offset_bytes,
         (end < retained.len()).then_some(offset + decoded.len())
