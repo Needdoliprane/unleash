@@ -108,7 +108,8 @@ impl UnleashStore {
     /// The admission writer still verifies the snapshot and the selected plan.
     ///
     /// # Errors
-    /// Returns a typed conflict for a changed snapshot, or a Store read error.
+    /// Returns a typed conflict for changed inputs, [`StoreError::EvidenceUnavailable`]
+    /// for an expired snapshot, or a Store read error.
     pub fn native_assignment_admissions(
         &self,
         snapshot: &ExecutionAdmissionSnapshot,
@@ -117,6 +118,11 @@ impl UnleashStore {
         self.read_snapshot(|conn, _| {
             let daemon = require_turn_inputs(conn, snapshot.token)?;
             let now = config.clock.now_ms();
+            if snapshot.token.valid_until.is_some_and(|deadline| deadline <= now) {
+                return Err(StoreError::EvidenceUnavailable(
+                    "snapshot admission expiré avant la préparation du plan natif".into(),
+                ));
+            }
             let mut native = BTreeMap::new();
             for candidate in &snapshot.queued {
                 let (AdmissionUnit::Invocation(invocation), Some(evidence)) =

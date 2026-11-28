@@ -30,31 +30,42 @@ pub(crate) enum InvocationScheduling {
     Native(BTreeMap<InvocationId, Uuid>),
 }
 
-pub(crate) struct NativeInvocationTurn {
-    pub(crate) pool: PoolId,
-    pub(crate) token: AdmissionSnapshotToken,
-    pub(crate) plans: BTreeMap<InvocationId, Uuid>,
-    pub(crate) may_refresh_evidence: bool,
+pub(crate) enum NativeInvocationTurn {
+    Idle,
+    SnapshotExpired,
+    Prepared {
+        pool: PoolId,
+        token: AdmissionSnapshotToken,
+        plans: BTreeMap<InvocationId, Uuid>,
+        may_refresh_evidence: bool,
+    },
 }
 
 impl NativeInvocationTurn {
-    pub(crate) fn prepare(store: &UnleashStore) -> Result<Option<Self>, StoreError> {
+    pub(crate) fn prepare(store: &UnleashStore) -> Result<Self, StoreError> {
         let pool = store.global_execution_pool_id()?;
         let snapshot = store.execution_admission_snapshot(pool)?;
         if snapshot.queued.is_empty() {
-            return Ok(None);
+            return Ok(Self::Idle);
         }
+        let plans = match store.native_assignment_admissions(&snapshot) {
+            Ok(plans) => plans,
+            Err(StoreError::EvidenceUnavailable(_)) => return Ok(Self::SnapshotExpired),
+            Err(error) => return Err(error),
+        };
         let may_refresh_evidence = snapshot.queued.iter().any(|candidate| {
             matches!(candidate.unit, AdmissionUnit::Invocation(_))
                 && candidate.eligibility_evidence.is_none()
         });
-        let plans = store.native_assignment_admissions(&snapshot)?;
-        Ok((may_refresh_evidence || !plans.is_empty()).then_some(Self {
+        if plans.is_empty() && !may_refresh_evidence {
+            return Ok(Self::Idle);
+        }
+        Ok(Self::Prepared {
             pool,
             token: snapshot.token,
             plans,
             may_refresh_evidence,
-        }))
+        })
     }
 }
 
