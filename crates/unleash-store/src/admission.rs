@@ -864,9 +864,13 @@ where
         .iter()
         .find(|c| c.unit == unit)
         .ok_or_else(|| invalid("unité absente de la file courante"))?;
-    let evidence = candidate
-        .eligibility_evidence
-        .ok_or_else(|| invalid("éligibilité non observée"))?;
+    let evidence = candidate.eligibility_evidence.ok_or_else(|| {
+        if matches!(unit, AdmissionUnit::Invocation(_)) {
+            StoreError::EvidenceUnavailable("éligibilité de l'invocation non observée".to_owned())
+        } else {
+            invalid("éligibilité non observée")
+        }
+    })?;
     verify_current_eligibility(tx, candidate, &daemon, expected.inputs, evidence)?;
     if candidate.queued_at.is_none() {
         return Err(invalid("date de mise en file non attestée"));
@@ -879,6 +883,31 @@ where
     }
     validate_scope_and_subjects(tx, candidate.unit, candidate.project_id)?;
     validate_deltas(&snapshot, candidate, &deficit_deltas, consecutive_controls)?;
+    let now = if let AdmissionUnit::Invocation(invocation) = unit {
+        invocation_eligibility::require_budget_evidence(
+            tx,
+            config,
+            &daemon,
+            candidate,
+            expected.inputs,
+            (invocation, evidence),
+            &budgets,
+        )?;
+        let verified_at = config.clock.now_ms();
+        if verified_at < now
+            || expected
+                .valid_until
+                .is_some_and(|deadline| deadline <= verified_at)
+            || config
+                .clock_uncertain
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err(invalid("preuve d'admission expirée ou horloge incertaine"));
+        }
+        verified_at
+    } else {
+        now
+    };
     let lease = tx_acquire_lease(
         tx,
         &LeaseLineageCtx {

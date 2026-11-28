@@ -1,8 +1,9 @@
 //! Observe the durable inputs of an assignment with a zero-call local model policy.
 
-use std::{io::ErrorKind, sync::atomic::Ordering};
+use std::{collections::BTreeMap, io::ErrorKind, sync::atomic::Ordering};
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use serde::Serialize;
 use serde_json::{Value, json};
 use unleash_domain::{
     AdmissionClass, AuthorityGeneration, DaemonEpoch, DaemonMode, DataLocality, InvocationId,
@@ -10,27 +11,36 @@ use unleash_domain::{
 };
 use unleash_protocol::{
     ProviderAuthentication, ProviderPricing, ReasonCode, canonical_sha256, canonicalize_to_vec,
+    from_json_str_strict,
 };
 use uuid::Uuid;
 
 use super::{
     AdmissionCandidate, AdmissionEligibilityObservation, AdmissionUnit, AdmissionUrgency, integer,
-    record_eligibility, revision, unsigned, validate_candidate, validate_scope_and_subjects,
+    eligibility_binding, record_eligibility, revision, unsigned, validate_candidate,
+    validate_scope_and_subjects,
 };
 use crate::{
-    DaemonStateRow, ModelPolicyLimits, PrepareObjectRequest, PublishObjectReferenceRequest,
-    StoreConfig, StoreError, UnleashStore, WriteCriticality,
+    DaemonStateRow, ModelPolicyLimits, PrepareObjectRequest, PreparedObjectHandle,
+    PublishObjectReferenceRequest, StoreConfig, StoreError, UnleashStore, WriteCriticality,
+    budgets::BudgetReservationRequest,
     commands::{read_daemon_state_conn, read_daemon_state_tx},
     model_selection_bindings::{PreferredProfileRef, require_profile},
-    objects::{read_verified_object_bytes_conn, tx_publish_owned_reference},
+    objects::{
+        read_prepared_evidence_bytes_bounded, read_verified_evidence_bytes_bounded,
+        read_verified_object_bytes_conn, tx_publish_owned_reference,
+    },
     policies_secrets::{SubjectKind, ensure_subject_not_blocked_tx},
     role_model_policy::retained_bundle_policy_is_active,
     task_assignment::{configured_profile, read_document},
+    workflow_run_plan::{RunManifestTarget, VersionRef, load_run_manifest},
 };
 
 /// Principal registered by the daemon for assignment eligibility observations.
 pub const INVOCATION_ELIGIBILITY_OBSERVER_PRINCIPAL: &str = "system:invocation-eligibility";
 const MAX_OBSERVATION_SECONDS: u64 = 60;
+// The supported local documents are small JSON objects, also read under the writer.
+const MAX_EFFECT_DOCUMENT_BYTES: usize = 1_048_576;
 
 #[derive(PartialEq, Eq)]
 struct AssignmentPins {
@@ -42,12 +52,34 @@ struct AssignmentPins {
     profile_digest: String,
     policy_hash: String,
     actor_id: String,
+    effects: EffectTarget,
+}
+
+#[derive(PartialEq, Eq)]
+struct EffectTarget {
+    run_id: String,
+    mission_id: String,
+    workflow_version_id: String,
+    definition_hash: String,
+    plan_hash: String,
+    assignment_id: String,
+    role_version_id: String,
+    contract_version_id: String,
+}
+
+#[derive(PartialEq, Eq, Serialize)]
+struct EffectDocuments {
+    run_plan: Sha256Digest,
+    role: Sha256Digest,
+    skill: Sha256Digest,
+    contract: Sha256Digest,
 }
 
 struct VerifiedAssignment {
     pins: AssignmentPins,
     bundle: Value,
     profile: PreferredProfileRef,
+    effects: Option<EffectDocuments>,
     project: ProjectId,
     authority: AuthorityGeneration,
     epoch: DaemonEpoch,
@@ -60,7 +92,8 @@ impl UnleashStore {
     /// Observe the exact queued assignment and publish its evidence for the scheduler.
     ///
     /// Covers a retained local profile and a policy with zero model calls, tokens and cost.
-    /// Unknown inputs and unsupported policies leave the invocation queued.
+    /// The observation carries a billable effect inventory only for a supported, closed
+    /// set of retained assignment documents.
     ///
     /// # Errors
     /// Propagates unexpected store, CAS and serialization errors.
@@ -71,14 +104,11 @@ impl UnleashStore {
         let Some(initial) = read_assignment(self, invocation)? else {
             return Ok(None);
         };
-        let bytes = canonicalize_to_vec(&json!({
-            "schema_version": 1,
-            "invocation_id": invocation,
-            "effective_bundle_hash": initial.pins.bundle_hash,
-            "requested_model_profile_version_id": initial.pins.profile_version_ref,
-            "requested_model_profile_digest": initial.pins.profile_digest,
-            "allowed_model_policy_hash": initial.pins.policy_hash,
-        }))?;
+        let bytes = canonicalize_to_vec(&initial.pins.observation(
+            (initial.authority, initial.epoch),
+            invocation,
+            initial.effects.as_ref(),
+        ))?;
         let config = self.config().clone();
         let evidence_id = config.id_generator.new_uuid();
         let byte_length = u64::try_from(bytes.len())
@@ -99,6 +129,7 @@ impl UnleashStore {
             if initial.pins != verified.pins
                 || initial.authority != verified.authority
                 || initial.epoch != verified.epoch
+                || initial.effects != verified.effects
             {
                 return Ok(false);
             }
@@ -110,8 +141,9 @@ impl UnleashStore {
                 owner_id: evidence_id.to_string(),
                 source_field: "object_hash".to_owned(),
             };
+            let handle = prepared.clone();
             self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
-                verified.publish(tx, &config, now, &request, (invocation, evidence_id))
+                verified.publish(tx, &config, now, (&handle, &request), (invocation, evidence_id))
             })
         })();
         match published {
@@ -146,11 +178,14 @@ fn assignment_pins(
     Ok(conn
         .query_row(
             "SELECT i.revision,i.queued_at_ms,a.project_id,b.bundle_hash,
-                    b.requested_model_profile_version_id,p.config_digest,b.allowed_model_policy_hash,c.actor_id
+                    b.requested_model_profile_version_id,p.config_digest,b.allowed_model_policy_hash,c.actor_id,
+                    w.run_id,w.mission_id,w.workflow_version_id,wv.content_hash,w.effective_bundle_hash,
+                    ma.assignment_id,b.role_version_id,t.contract_version_id
                FROM invocations i
                JOIN tasks t ON t.task_id=i.task_id AND t.run_id=i.run_id AND t.step_id=i.step_id AND t.state='queued'
                JOIN step_instances s ON s.step_id=i.step_id AND s.run_id=i.run_id AND s.state='queued'
                JOIN workflow_runs w ON w.run_id=i.run_id AND w.mission_id=t.mission_id AND w.state='running'
+               JOIN workflow_versions wv ON wv.workflow_version_id=w.workflow_version_id
                JOIN missions m ON m.mission_id=t.mission_id AND m.owner_kind='user'
                               AND m.state IN ('ready','active')
                JOIN agents a ON a.agent_id=i.agent_id AND a.project_id=m.project_id
@@ -200,6 +235,16 @@ fn assignment_pins(
                     profile_digest: row.get(5)?,
                     policy_hash: row.get(6)?,
                     actor_id: row.get(7)?,
+                    effects: EffectTarget {
+                        run_id: row.get(8)?,
+                        mission_id: row.get(9)?,
+                        workflow_version_id: row.get(10)?,
+                        definition_hash: row.get(11)?,
+                        plan_hash: row.get(12)?,
+                        assignment_id: row.get(13)?,
+                        role_version_id: row.get(14)?,
+                        contract_version_id: row.get(15)?,
+                    },
                 })
             },
         )
@@ -292,11 +337,13 @@ fn read_assignment(
         {
             return Ok(None);
         }
+        let effects = pins.effects.documents(conn, config, &pins.project_id, &bundle)?;
         let window_ms = integer(limits.max_duration_seconds.min(MAX_OBSERVATION_SECONDS))? * 1000;
         Ok(Some(VerifiedAssignment {
             pins,
             bundle,
             profile,
+            effects,
             project,
             authority: daemon.authority_generation,
             epoch: daemon.daemon_epoch,
@@ -314,6 +361,432 @@ fn available_artifact<T>(result: Result<T, StoreError>) -> Result<Option<T>, Sto
         Err(StoreError::Io(error)) if error.kind() == ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     }
+}
+
+fn inventory_document(
+    conn: &Connection,
+    config: &StoreConfig,
+    digest: Sha256Digest,
+) -> Result<Option<Value>, StoreError> {
+    let bytes = available_artifact(read_verified_evidence_bytes_bounded(
+        conn,
+        config,
+        digest,
+        MAX_EFFECT_DOCUMENT_BYTES,
+    ))?;
+    Ok(bytes.and_then(|bytes| from_json_str_strict(std::str::from_utf8(&bytes).ok()?).ok()))
+}
+
+impl EffectTarget {
+    fn documents(
+        &self,
+        conn: &Connection,
+        config: &StoreConfig,
+        project: &str,
+        bundle: &Value,
+    ) -> Result<Option<EffectDocuments>, StoreError> {
+        if bundle["role_version_id"] != json!(self.role_version_id)
+            || bundle["contract_version_ids"] != json!([self.contract_version_id])
+        {
+            return Ok(None);
+        }
+        let (Ok(plan_hash), Ok(run), Ok(definition_hash)) = (
+            self.plan_hash.parse(),
+            self.run_id.parse(),
+            self.definition_hash.parse(),
+        ) else {
+            return Ok(None);
+        };
+        let plan = match load_run_manifest(
+            conn,
+            config,
+            &RunManifestTarget {
+                run,
+                mission: &self.mission_id,
+                version: &self.workflow_version_id,
+                definition_hash,
+                bundle_hash: plan_hash,
+            },
+        ) {
+            Err(StoreError::Protocol(_) | StoreError::InvalidArgument { .. }) => None,
+            result => available_artifact(result)?,
+        };
+        let Some(plan) = plan else {
+            return Ok(None);
+        };
+        let registry = plan.registry_versions();
+        let role_pin = RegistryLookup::Version(&self.role_version_id);
+        let Some((role, role_document)) =
+            registry_document((conn, config), &registry, ("role", project), role_pin)?
+        else {
+            return Ok(None);
+        };
+        if !role_is_local_and_closed(&role_document, &role, project)
+            || !self.retains_role(conn, role.digest)?
+        {
+            return Ok(None);
+        }
+        let Some(primary) = project_reference(&role_document["entry_skill"], project) else {
+            return Ok(None);
+        };
+        let Some(contract) = only_project_reference(&role_document["contracts"], project) else {
+            return Ok(None);
+        };
+        if role_document["skills"] != json!([role_document["entry_skill"]])
+            || bundle.pointer("/model_selection_binding/skill_ref")
+                != Some(&json!({
+                    "skill_id": primary.id, "skill_version": primary.version,
+                    "skill_scope": role_document["entry_skill"]["scope"],
+                }))
+        {
+            return Ok(None);
+        }
+        let Some((skill, skill_document)) = registry_document(
+            (conn, config),
+            &registry,
+            ("skill", project),
+            RegistryLookup::Reference(&primary),
+        )?
+        else {
+            return Ok(None);
+        };
+        let Some((profile, profile_document)) = registry_document(
+            (conn, config),
+            &registry,
+            ("contract", project),
+            RegistryLookup::Version(&self.contract_version_id),
+        )?
+        else {
+            return Ok(None);
+        };
+        if profile.entry_id != contract.id
+            || profile.version != i64::from(contract.version)
+            || !skill_and_contract_are_local(
+                &skill_document,
+                &skill,
+                (&profile_document, &contract),
+                project,
+            )?
+        {
+            return Ok(None);
+        }
+        Ok(Some(EffectDocuments {
+            run_plan: plan_hash,
+            role: role.digest,
+            skill: skill.digest,
+            contract: profile.digest,
+        }))
+    }
+
+    fn retains_role(&self, conn: &Connection, digest: Sha256Digest) -> Result<bool, StoreError> {
+        Ok(conn.query_row(
+            "SELECT COUNT(*)=1 AND MAX(object_hash)=?2 FROM object_references
+              WHERE owner_kind='mission_assignment' AND owner_id=?1
+                AND source_field='role_version_id' AND state='live'",
+            params![self.assignment_id, digest.to_string()],
+            |row| row.get(0),
+        )?)
+    }
+}
+
+struct RegistryPin {
+    entry_id: String,
+    version: i64,
+    digest: Sha256Digest,
+}
+
+enum RegistryLookup<'a> {
+    Version(&'a str),
+    Reference(&'a VersionRef),
+}
+
+fn registry_document(
+    (conn, config): (&Connection, &StoreConfig),
+    manifest: &BTreeMap<&str, Sha256Digest>,
+    (kind, project): (&str, &str),
+    lookup: RegistryLookup<'_>,
+) -> Result<Option<(RegistryPin, Value)>, StoreError> {
+    let (id, entry, version) = match lookup {
+        RegistryLookup::Version(id) => (Some(id), None, None),
+        RegistryLookup::Reference(reference) => {
+            (None, Some(reference.id.as_str()), Some(reference.version))
+        }
+    };
+    let row: Option<(String, String, i64, String)> = conn
+        .query_row(
+            "SELECT v.registry_version_id,v.entry_id,v.version,v.content_hash
+               FROM registry_versions v
+               JOIN registry_entries e USING(entry_kind,scope_kind,scope_owner_key,entry_id)
+              WHERE v.entry_kind=?1 AND v.scope_kind='project' AND v.scope_owner_key=?2
+                AND v.schema_version=1 AND v.publication_state IN ('published','deprecated')
+                AND e.state='active'
+                AND (?3 IS NULL OR v.registry_version_id=?3)
+                AND (?4 IS NULL OR (v.entry_id=?4 AND v.version=?5))
+                AND (SELECT COUNT(*)=1 AND MAX(r.object_hash)=v.content_hash
+                       FROM object_references r WHERE r.owner_kind='registry_version'
+                        AND r.owner_id=v.registry_version_id AND r.source_field='content_hash'
+                        AND r.state='live')",
+            params![kind, project, id, entry, version],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()?;
+    let Some((id, entry_id, version, digest)) = row else {
+        return Ok(None);
+    };
+    let Ok(digest) = digest.parse() else {
+        return Ok(None);
+    };
+    if manifest.get(id.as_str()) != Some(&digest) {
+        return Ok(None);
+    }
+    let Some(document) = inventory_document(conn, config, digest)? else {
+        return Ok(None);
+    };
+    Ok(Some((
+        RegistryPin {
+            entry_id,
+            version,
+            digest,
+        },
+        document,
+    )))
+}
+
+fn project_reference(document: &Value, project: &str) -> Option<VersionRef> {
+    if document["scope"] != json!({"kind":"project","owner_id":project}) {
+        return None;
+    }
+    serde_json::from_value(document.clone()).ok()
+}
+
+fn only_project_reference(document: &Value, project: &str) -> Option<VersionRef> {
+    let [reference] = document.as_array()?.as_slice() else {
+        return None;
+    };
+    project_reference(reference, project)
+}
+
+fn only_fields(document: &Value, fields: &[&str]) -> bool {
+    document
+        .as_object()
+        .is_some_and(|object| object.keys().all(|key| fields.contains(&key.as_str())))
+}
+
+// Only this closed local role and schema-validation contract have an established
+// empty inventory. Additional skills, capabilities, grants or validators need
+// their own effect classification and budget plan.
+fn role_is_local_and_closed(role: &Value, pin: &RegistryPin, project: &str) -> bool {
+    only_fields(
+        role,
+        &[
+            "schema_version",
+            "role_id",
+            "version",
+            "name",
+            "scope",
+            "level",
+            "objective",
+            "responsibilities",
+            "entry_skill",
+            "skills",
+            "contracts",
+            "model_policy",
+            "requested_capabilities",
+            "permission_constraints",
+            "scope_policy",
+            "context_policy",
+            "provenance",
+        ],
+    ) && role["schema_version"] == "unleash.role.v1"
+        && role["role_id"] == pin.entry_id
+        && role["version"] == pin.version
+        && role["scope"] == json!({"kind":"project","owner_id":project})
+        && role["level"] == "N"
+        && role["requested_capabilities"] == json!([])
+        && role["permission_constraints"] == json!({
+            "max_scope_kind": "project", "allow_cross_repository": false, "allow_delegation": false,
+        })
+        && role["scope_policy"] == json!({
+            "assignment_required": true, "paths_mode": "explicit", "worktree_required": false,
+        })
+}
+
+fn skill_and_contract_are_local(
+    skill: &Value,
+    pin: &RegistryPin,
+    (profile, reference): (&Value, &VersionRef),
+    project: &str,
+) -> Result<bool, StoreError> {
+    if !only_fields(
+        skill,
+        &[
+            "schema_version",
+            "skill_id",
+            "version",
+            "name",
+            "description",
+            "scope",
+            "instructions",
+            "input_schema",
+            "output_schema",
+            "requested_capabilities",
+            "tools",
+            "resources",
+            "acl",
+            "evaluation_policy",
+            "contract",
+            "contract_profile",
+            "provenance",
+        ],
+    ) || skill["schema_version"] != "unleash.skill.v1"
+        || skill["skill_id"] != pin.entry_id
+        || skill["version"] != pin.version
+        || skill["scope"] != json!({"kind":"project","owner_id":project})
+        || skill["requested_capabilities"] != json!([])
+        || skill["tools"] != json!([])
+        || skill["resources"] != json!([])
+        || skill["acl"] != json!({"read_scopes":["project"],"requested_grants":[]})
+        || skill["evaluation_policy"] != json!({"required_checks":["schema"],"judge_policy":"none"})
+        || skill
+            .get("contract_profile")
+            .is_some_and(|legacy| project_reference(legacy, project).as_ref() != Some(reference))
+    {
+        return Ok(false);
+    }
+    let contract = &skill["contract"];
+    if !only_fields(contract, &["contract_id", "version", "rules"])
+        || contract["contract_id"] != reference.id
+        || contract["version"] != reference.version
+    {
+        return Ok(false);
+    }
+    let Some([rule]) = contract["rules"].as_array().map(Vec::as_slice) else {
+        return Ok(false);
+    };
+    let Some(rule_id) = rule["id"].as_str().filter(|id| !id.is_empty()) else {
+        return Ok(false);
+    };
+    if !local_schema_rule(rule)
+        || !skill["input_schema"].is_object()
+        || !skill["output_schema"].is_object()
+    {
+        return Ok(false);
+    }
+    Ok(*profile == json!({
+        "schema_version": "unleash.contract-profile.v1",
+        "profile_id": reference.id,
+        "version": reference.version,
+        "canonicalization": "RFC8785",
+        "allowed_extension_validators": [],
+        "input_schema_sha256": canonical_sha256(&skill["input_schema"])?.hex(),
+        "output_schema_sha256": canonical_sha256(&skill["output_schema"])?.hex(),
+        "required_rules": [{"id": rule_id, "sha256": canonical_sha256(rule)?.hex()}],
+        "execution_versions": {
+            "compiler": {"id":"workflow-compiler","version":1},
+            "evaluator": {"id":"contract-evaluator","version":1},
+            "validator_catalog": {"id":"validator-catalog","version":1},
+        }
+    }))
+}
+
+fn local_schema_rule(rule: &Value) -> bool {
+    only_fields(
+        rule,
+        &["id", "validator", "phase", "severity", "on_unknown", "parameters"],
+    ) && rule["validator"] == "json_schema"
+        && matches!(
+            rule["phase"].as_str(),
+            Some("input" | "pre_action" | "post_action" | "completion")
+        )
+        && matches!(rule["severity"].as_str(), Some("required" | "informational"))
+        && matches!(rule["on_unknown"].as_str(), Some("block" | "fail"))
+        && matches!(rule["parameters"]["target"].as_str(), Some("input" | "output"))
+        && only_fields(&rule["parameters"], &["target"])
+}
+
+impl AssignmentPins {
+    fn observation(
+        &self,
+        (authority, epoch): (AuthorityGeneration, DaemonEpoch),
+        invocation: InvocationId,
+        effects: Option<&EffectDocuments>,
+    ) -> Value {
+        let mut document = json!({
+            "schema_version": 1,
+            "invocation_id": invocation,
+            "effective_bundle_hash": self.bundle_hash,
+            "requested_model_profile_version_id": self.profile_version_ref,
+            "requested_model_profile_digest": self.profile_digest,
+            "allowed_model_policy_hash": self.policy_hash,
+        });
+        if let Some(effects) = effects {
+            document["unit_revision"] = json!(self.unit_revision);
+            document["project_id"] = json!(self.project_id);
+            document["authority_generation"] = json!(authority);
+            document["daemon_epoch"] = json!(epoch);
+            document["effect_documents"] = json!(effects);
+            document["billable_effects"] = json!([]);
+        }
+        document
+    }
+}
+
+pub(super) fn require_budget_evidence(
+    tx: &Transaction<'_>,
+    config: &StoreConfig,
+    daemon: &DaemonStateRow,
+    candidate: &AdmissionCandidate,
+    source: Revision,
+    (invocation, evidence): (InvocationId, Uuid),
+    budgets: &[BudgetReservationRequest],
+) -> Result<(), StoreError> {
+    let unavailable = || {
+        StoreError::EvidenceUnavailable(
+            "no verified billable effect inventory for this assignment".to_owned(),
+        )
+    };
+    let proof: Option<String> = tx
+        .query_row(
+            "SELECT e.object_hash FROM evidence e
+               JOIN object_references r ON r.object_hash=e.object_hash AND r.owner_kind='evidence'
+                    AND r.owner_id=e.evidence_id AND r.source_field='object_hash' AND r.state='live'
+              WHERE e.evidence_id=?1 AND e.producer_id=?2 AND e.snapshot_ref=?3",
+            params![
+                evidence.to_string(),
+                INVOCATION_ELIGIBILITY_OBSERVER_PRINCIPAL,
+                eligibility_binding(candidate, daemon, source),
+            ],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let digest = proof
+        .ok_or_else(unavailable)?
+        .parse()
+        .map_err(|_| unavailable())?;
+    let observation = inventory_document(tx, config, digest)?.ok_or_else(unavailable)?;
+    if observation.get("billable_effects") != Some(&json!([])) || !budgets.is_empty() {
+        return Err(unavailable());
+    }
+    let pins = assignment_pins(tx, daemon, invocation)?.ok_or_else(unavailable)?;
+    if pins.unit_revision != integer(candidate.revision.as_u64())?
+        || candidate.project_id.map(|project| project.to_string()).as_ref() != Some(&pins.project_id)
+    {
+        return Err(unavailable());
+    }
+    let bundle = inventory_document(tx, config, pins.bundle_hash.parse()?)?.ok_or_else(unavailable)?;
+    let effects = pins
+        .effects
+        .documents(tx, config, &pins.project_id, &bundle)?
+        .ok_or_else(unavailable)?;
+    let expected = pins.observation(
+        (daemon.authority_generation, daemon.daemon_epoch),
+        invocation,
+        Some(&effects),
+    );
+    if observation != expected {
+        return Err(unavailable());
+    }
+    Ok(())
 }
 
 fn retained_profile_is_local(
@@ -346,7 +819,7 @@ impl VerifiedAssignment {
         tx: &Transaction<'_>,
         config: &StoreConfig,
         now: TimestampMs,
-        request: &PublishObjectReferenceRequest,
+        (handle, request): (&PreparedObjectHandle, &PublishObjectReferenceRequest),
         (invocation, evidence_id): (InvocationId, Uuid),
     ) -> Result<bool, StoreError> {
         let daemon = read_daemon_state_tx(tx)?;
@@ -361,6 +834,28 @@ impl VerifiedAssignment {
             || !self.may_observe(tx, &daemon, invocation, now)?
         {
             return Ok(false);
+        }
+        if let Some(effects) = &self.effects {
+            let bundle = inventory_document(tx, config, self.pins.bundle_hash.parse()?)?;
+            if bundle.as_ref() != Some(&self.bundle)
+                || self
+                    .pins
+                    .effects
+                    .documents(tx, config, &self.pins.project_id, &self.bundle)?
+                    .as_ref()
+                    != Some(effects)
+                || available_artifact(read_prepared_evidence_bytes_bounded(
+                    tx,
+                    config,
+                    handle,
+                    request,
+                    self.authority,
+                    MAX_EFFECT_DOCUMENT_BYTES,
+                ))?
+                .is_none()
+            {
+                return Ok(false);
+            }
         }
         let published_at = config.clock.now_ms();
         if published_at < now
