@@ -707,20 +707,7 @@ async fn t_f002_mysql_v4_lease_migration_resumes_after_committed_ddl() {
         Err(StoreError::MigrationInterrupted { version: 5, .. })
     ));
     assert_eq!(read_v4_lease_fixture(&mut fixture).await, before);
-    let progress: u8 =
-        sqlx::query_scalar("SELECT completed_steps FROM mysql_schema_migrations WHERE version = 5")
-            .fetch_one(&mut fixture)
-            .await
-            .unwrap();
-    assert_eq!(progress, 0);
-    let physical: Vec<String> = sqlx::query_scalar(
-        "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE()
-         AND TABLE_NAME IN ('resource_fences', 'resource_leases') ORDER BY TABLE_NAME",
-    )
-    .fetch_all(&mut fixture)
-    .await
-    .unwrap();
-    assert_eq!(physical, ["resource_fences"]);
+    assert_first_ddl_committed_before_progress(&mut fixture).await;
     sqlx::raw_sql("DROP TRIGGER f002_refuse_progress")
         .execute(&mut fixture)
         .await
@@ -766,6 +753,23 @@ async fn t_f002_mysql_v4_lease_migration_resumes_after_committed_ddl() {
     assert_eq!(digest, target);
     assert_eq!(history, (V4_DIGEST.to_owned(), target, 2));
     migrated.shutdown().await.unwrap();
+}
+
+async fn assert_first_ddl_committed_before_progress(fixture: &mut MySqlConnection) {
+    let progress: u8 =
+        sqlx::query_scalar("SELECT completed_steps FROM mysql_schema_migrations WHERE version = 5")
+            .fetch_one(&mut *fixture)
+            .await
+            .unwrap();
+    assert_eq!(progress, 0);
+    let physical: Vec<String> = sqlx::query_scalar(
+        "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE()
+         AND TABLE_NAME IN ('resource_fences', 'resource_leases') ORDER BY TABLE_NAME",
+    )
+    .fetch_all(fixture)
+    .await
+    .unwrap();
+    assert_eq!(physical, ["resource_fences"]);
 }
 
 async fn assert_functional_index_refused(
