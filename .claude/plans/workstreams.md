@@ -4,7 +4,7 @@ La répartition ci-dessous permet un développement parallèle après accord sur
 
 | Chantier | Features principales | Livrables de frontière | Relecteur contradicteur |
 | --- | --- | --- | --- |
-| Socle local | F001 F002 F018 | Identités, IPC, client partagé `unleash-client`, transactions, migrations, journal, recovery | Reliability + Security |
+| Socle local | F001 F002 F018 | Identités, IPC, client partagé `unleash-client`, initialisation du schéma, transactions, journal, reprise | Reliability + Security |
 | Exécution et modèles | F003 F011 F012 | Admission mixte 5/50, processus, API et trois profils locaux, qualification de capacités/localité, OOM et annulation | Rust + API + QA |
 | Procédures et équipes | F004 F005 F006 | AST v1/v1.1/v1.2, actions bornées, runs/joins, décisions de supervision publiées | Workflow + Multi-agent |
 | Automatisations réutilisables | F019, avec ports F011/F017 | Artefact/données immuables, module automation du moteur, BrowserPort, profils mediated/project_script, preuve sans modèle et reprise | Workflow + Security + QA |
@@ -25,11 +25,11 @@ F016 est transversal : chaque producteur doit publier des faits causaux et des r
 
 Le premier paquet partagé contient IDs, revisions, CommandEnvelope unleash.ipc.v2 (command_id, authority_generation), erreurs, pagination, event cursor, actor context et politique de compatibilité. Le second contient InvocationBundle, WorkflowRunRef, RoleBinding, ToolAction, EvidenceRef et unités d'admission agent_invocation/replay_worker/provider_probe. Le troisième contient SnapshotRef/DiscoveryReceipt, IntegrationCandidate et DocumentRevisionRef. R3–R5 ajoutent au même paquet versionné AutomationArtifact/DataRevision, origine/politique modèle, BrowserPort, tuple de qualification locale et outputs de checkpoint `safe_to_continue/effect_state/assertion_refs`. R6 y ajoute ModelOrigin/ProviderProbeContext, DiscoveryReceipt multi-origines/TypedSourceRef, attentes de test scellées et frames for_each v1.2. Les décisions `continue/reconcile/correct/escalate` restent bornées par ces contrats.
 
-Figer signifie publier une version discutée, des fixtures et des règles de changement ; cela ne signifie pas interdire toute évolution. Un changement incompatible doit annoncer ses consommateurs, migrations et tests. Les conventions de Rust restent dans [rust-workspace](../architecture/rust-workspace.md), le protocole dans [ipc-and-apis](../architecture/ipc-and-apis.md).
+Figer signifie publier une version discutée, des fixtures et des règles de changement ; cela ne signifie pas interdire toute évolution. Un changement incompatible identifie ses consommateurs, la révision de schéma et les tests sur base recréée. Les conventions de Rust restent dans [rust-workspace](../architecture/rust-workspace.md), le protocole dans [ipc-and-apis](../architecture/ipc-and-apis.md).
 
 ## Intégration des branches de développement
 
-Une équipe travaille sur un chantier cohérent, pas un fichier arbitraire. Elle publie intentions, interfaces affectées et base Git. Les modifications de protocole ou migration partagée ont un intégrateur désigné pour éviter que deux branches créent des versions de schéma concurrentes incompatibles. Les worktrees de développement vivent uniquement sous `.claude/worktrees/` ([worktrees](../dev/worktrees.md)) ; ils ne sont ni inventoriés ni exportés avec le dossier.
+Une équipe travaille sur un chantier cohérent, pas un fichier arbitraire. Elle publie intentions, interfaces affectées et base Git. Un intégrateur désigné coordonne les modifications du protocole et du schéma partagé avant leur reprise par les consommateurs. Les worktrees de développement vivent uniquement sous `.claude/worktrees/` ([worktrees](../dev/worktrees.md)) ; ils ne sont ni inventoriés ni exportés avec le dossier.
 
 Les critères de merge sont ceux de la [définition de terminé](../dev/definition-of-done.md) et du [protocole de goal](../dev/goal-protocol.md) acceptés en R7 pour le développement d’Unleash. Ce dossier recommande tests de domaine, compatibilité et revue pour ce projet, mais n’inscrit pas ces critères comme obligation universelle pour tous les workflows utilisateurs du futur produit.
 

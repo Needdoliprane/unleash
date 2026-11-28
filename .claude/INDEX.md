@@ -66,7 +66,9 @@ Révision consolidée R7 — 16 novembre 2026. Le [manifest courant](catalog/pac
 - [architecture/adr/ADR-17-local-model-providers.md](architecture/adr/ADR-17-local-model-providers.md) — ADR-17 — Fournisseurs de modèles locaux dans le Model Router
 - [architecture/adr/ADR-18-bounded-data-iteration.md](architecture/adr/ADR-18-bounded-data-iteration.md) — ADR-18 — Itération bornée sur données et diagnostic bloqué
 - [architecture/adr/ADR-19-design-package-ingestion.md](architecture/adr/ADR-19-design-package-ingestion.md) — ADR-19 — Paquet de conception contrôlable par une application
+<<<<<<< HEAD
 - [architecture/adr/ADR-20-contribution-signoff.md](architecture/adr/ADR-20-contribution-signoff.md) — ADR-20 — Mention Signed-off-by facultative
+- [architecture/adr/ADR-23-current-database-schema.md](architecture/adr/ADR-23-current-database-schema.md) — ADR-23 — Schéma de base courant avant la V1 publiable
 - [architecture/adr/README.md](architecture/adr/README.md) — Architecture Decision Records
 - [architecture/automation-artifact-model.md](architecture/automation-artifact-model.md) — Automatisations réutilisables — artefacts, données et exécutions
 - [architecture/automation-execution-profile.md](architecture/automation-execution-profile.md) — Profil d’exécution des automatismes — workflow v1.1
@@ -181,7 +183,8 @@ Révision consolidée R7 — 16 novembre 2026. Le [manifest courant](catalog/pac
 - [dev/goal-protocol.md](dev/goal-protocol.md) — Protocole `/goal` : développement autonome d'Unleash
 - [dev/m0-kickoff.md](dev/m0-kickoff.md) — Démarrage de la réalisation — jalon M0
 - [dev/model-routing.md](dev/model-routing.md) — Routage des modèles pour les agents de développement
-- [dev/worktrees.md](dev/worktrees.md) — Politique des worktrees de développement
+- [dev/retours-experience.md](dev/retours-experience.md) — Retours d’expérience Unleash
+- [dev/worktrees.md](dev/worktrees.md) — Cycle de vie des branches, worktrees et caches de développement
 
 ## examples
 
@@ -204,10 +207,27 @@ Révision consolidée R7 — 16 novembre 2026. Le [manifest courant](catalog/pac
 - [examples/integration-role.json](examples/integration-role.json)
 - [examples/integration-skill.json](examples/integration-skill.json)
 - [examples/ipc-command.json](examples/ipc-command.json)
+- [examples/ipc-create-workflow-text-draft.json](examples/ipc-create-workflow-text-draft.json)
+- [examples/ipc-create-workflow-version-draft.json](examples/ipc-create-workflow-version-draft.json)
+- [examples/ipc-get-workflow-draft-query.json](examples/ipc-get-workflow-draft-query.json)
+- [examples/ipc-get-workflow-text-draft-response.json](examples/ipc-get-workflow-text-draft-response.json)
+- [examples/ipc-get-workflow-validation-invalid-response.json](examples/ipc-get-workflow-validation-invalid-response.json)
+- [examples/ipc-get-workflow-validation-query.json](examples/ipc-get-workflow-validation-query.json)
+- [examples/ipc-get-workflow-validation-valid-response.json](examples/ipc-get-workflow-validation-valid-response.json)
+- [examples/ipc-list-runs-query.json](examples/ipc-list-runs-query.json)
+- [examples/ipc-list-runs-response.json](examples/ipc-list-runs-response.json)
+- [examples/ipc-provider-profile-list-response.json](examples/ipc-provider-profile-list-response.json)
+- [examples/ipc-publish-workflow-version.json](examples/ipc-publish-workflow-version.json)
+- [examples/ipc-read-settings-model-policies-response.json](examples/ipc-read-settings-model-policies-response.json)
+- [examples/ipc-save-workflow-draft.json](examples/ipc-save-workflow-draft.json)
+- [examples/ipc-set-model-policy-version.json](examples/ipc-set-model-policy-version.json)
+- [examples/ipc-set-model-selection-binding.json](examples/ipc-set-model-selection-binding.json)
 - [examples/ipc-set-policy-probe-mandate.json](examples/ipc-set-policy-probe-mandate.json)
+- [examples/ipc-validate-workflow-draft.json](examples/ipc-validate-workflow-draft.json)
 - [examples/leader-role.json](examples/leader-role.json)
 - [examples/leader-skill.json](examples/leader-skill.json)
 - [examples/merge-only-workflow.json](examples/merge-only-workflow.json)
+- [examples/native-json-sha256-skill.json](examples/native-json-sha256-skill.json)
 - [examples/role.json](examples/role.json)
 - [examples/skill.json](examples/skill.json)
 - [examples/test-execution-observation.json](examples/test-execution-observation.json)
@@ -410,6 +430,7 @@ Révision consolidée R7 — 16 novembre 2026. Le [manifest courant](catalog/pac
 - [schemas/ipc-subscribe-events.schema.json](schemas/ipc-subscribe-events.schema.json)
 - [schemas/operation-name.schema.json](schemas/operation-name.schema.json)
 - [schemas/role.schema.json](schemas/role.schema.json)
+- [schemas/skill-v2.schema.json](schemas/skill-v2.schema.json)
 - [schemas/skill.schema.json](schemas/skill.schema.json)
 - [schemas/test-execution-observation.schema.json](schemas/test-execution-observation.schema.json)
 - [schemas/workflow-v1.1.schema.json](schemas/workflow-v1.1.schema.json)
@@ -419,6 +440,7 @@ Révision consolidée R7 — 16 novembre 2026. Le [manifest courant](catalog/pac
 ## skills
 
 - [skills/goal/SKILL.md](skills/goal/SKILL.md) — /goal — agent root autonome
+- [skills/retex/SKILL.md](skills/retex/SKILL.md) — Retex
 
 ## specs
 

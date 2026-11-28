@@ -8,7 +8,7 @@
 | T-F002-002 → AC-F002-002 → EV-F002-002 | Matrice de builds approuvés/refusés, version/source_id/compile_options et configuration effective ; lecture retenue, pression WAL/file et export sous quota selon campagne ci-dessous ; mesures indépendantes des octets, transactions, admissions et receipts, puis reprise. |
 | T-F002-003 → AC-F002-003 → EV-F002-003 | Duplicate et reorder d'outbox, crash avant/après inbox ; compteur de mutation, reçu causal et dead-letter inspectable. |
 | T-F002-004 → AC-F002-004 → EV-F002-004 | Commande v2 avec réponse perdue puis restart de même lignée ; v1 refusée sans ajout automatique de lignée, champs réordonnés/digest changé, omission/invalidité authority_generation ; purge de réponse et retry sur tombstone ; restore puis reconnexion avec ancienne commande/révision redevenue égale ; identité canonique, refus avant lookup et zéro seconde mutation/effet. |
-| T-F002-005 → AC-F002-005 → EV-F002-005 | Interrompre chaque migration et ouvrir avec binaire ancien ; version/checksum et refus sans écriture. |
+| T-F002-005 → AC-F002-005 → EV-F002-005 | Créer le schéma complet sur base vide, engager une commande, fermer et retrouver son reçu au redémarrage. Soumettre un schéma incompatible et un schéma partiel. Comparer avant et après le refus le catalogue et le contenu de la base. Tester SQLite et tout moteur proposé à la configuration. |
 | T-F002-006 → AC-F002-006 → EV-F002-006 | Coupures pin/objet/rename/ref et C10a–d ; GC sélectionne H, producteur rattache H, GC reprend, puis ordre inverse ; crashes autour de deleting/unlink/synchronisation/tombstone ; pins suspects et recréation du hash dans un nouveau chemin ; aucun octet manquant derrière une référence publiée. |
 | T-F002-007 → AC-F002-007 → EV-F002-007 | Injecteur I/O ou filesystem de test pour FULL/IOERR, copies corrompues isolées ; erreurs et invariants du receipt. |
 | T-F002-008 → AC-F002-008 → EV-F002-008 | Barrières de réservations concurrentes et settle unknown ; sommes par compte, absence d'allocation partielle. |
@@ -27,7 +27,7 @@ Les variantes R7 restent **not_run** et ne créent aucun identifiant :
 - T-F002-003 : dead_letter après 8 échecs non transitoires, réarmement unique après changement de `consumer_version`, ligne inbox conservée moins de 7 jours après acked, reprise d'un curseur à 6 j 23 h et ResyncRequired au-delà de 7 jours ou après restore ([ADR-02](../../architecture/adr/ADR-02-event-architecture.md)).
 - T-F002-004 : même clé et même payload avec une autre expected_revision ou un autre aggregate_id donnent IdempotencyConflict, jamais l'ancien reçu.
 - T-F002-008 : réadmission d'une même invocation après waiting_durable ; nouvelle réservation, ligne released précédente conservée, aucune violation d'unicité.
-- T-F002-010 : sauvegarde `step(-1)` sous écriture concurrente, `integrity_check` et `foreign_key_check` de la copie avant complete, sauvegarde obligatoire avant migration, rotation 7+4 (Q-12) ; purge d'un événement référencé en tombstone, sans suppression physique de la ligne.
+- T-F002-010 couvre la sauvegarde `step(-1)` sous écriture concurrente, `integrity_check` et `foreign_key_check` avant complete, la sauvegarde préalable à `RestoreBackup` au même schéma, la rotation 7+4 (Q-12) et la conservation de la ligne comme tombstone lors de la purge d’un événement référencé.
 
 ## R6 — Pression WAL, lecteur retenu et quota d'export
 

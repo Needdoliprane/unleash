@@ -2,6 +2,12 @@
 
 Le [skill `retex`](../skills/retex/SKILL.md) utilise cette base pour retrouver les corrections qui s’appliquent au cas rencontré. À [G7](goal-protocol.md#7-clôture-et-rapport), `retro` reprend les mêmes entrées pour comparer leurs effets. Le journal du goal conserve les observations et la fiche donne l’état courant de la livraison.
 
+## RETEX-008 — Qualifier le schéma courant avant la V1
+
+Les travaux M2 et M3 avaient des critères de sortie pour la transition V021 et les montées de version MySQL. Le 28 novembre 2026, Louis demande de repartir d’une base vide à chaque changement de schéma de développement.
+
+[ADR-23](../architecture/adr/ADR-23-current-database-schema.md) remplace ces critères. Le contrôle utile de F002 porte sur la création à vide, la relecture d’un reçu après redémarrage au même schéma et le refus d’une base incompatible sans mutation. Les résultats des anciennes transitions restent datés dans les journaux.
+
 ## RETEX-001 — Raccorder le parcours avant de compter un lot clos
 
 Sur M2, les intégrations ont ajouté le démarrage du run, la création d’agent, des commandes de profils et la lecture de la préférence du skill. Le premier `AssignTask` vérifié consommait encore un bundle publié par le banc. Le suivi répétait `13/16` et détaillait les sous-lots sans identifier assez tôt le premier raccord qui permettrait d’accepter l’un des trois lots ouverts.
