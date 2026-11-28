@@ -741,7 +741,15 @@ fn t_f003_003_reopening_keeps_unproven_reservation_in_reconciliation() {
                         (SELECT COUNT(*) FROM execution_checkpoint_observations)
                  FROM capacity_reservations WHERE reservation_id=?1",
                 [reservation.to_string()],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
             )?)
         })
         .unwrap();

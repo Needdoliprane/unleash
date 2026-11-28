@@ -30,8 +30,9 @@ use unleash_protocol::{
 };
 use unleash_store::{
     AggregateKind, CallerAuthority, CommandMutation, CommitCommandRequest, CommitOutcome,
-    CutpointObserver, EventAppendSpec, PrepareObjectRequest, PreparedObjectHandle, ReadEventsOutcome,
-    ReceiptInspectionOutcome, StoreConfig, StoreCutpoint, StoreError, UnleashStore, WriteCriticality,
+    CutpointObserver, EventAppendSpec, PrepareObjectRequest, PreparedObjectHandle,
+    ReadEventsOutcome, ReceiptInspectionOutcome, StoreConfig, StoreCutpoint, StoreError,
+    UnleashStore, WriteCriticality,
 };
 use unleash_testkit::local_test_dir;
 
