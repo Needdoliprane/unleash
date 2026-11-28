@@ -80,6 +80,71 @@ impl ExecutorNeutralizer for Host100Neutralizer {
 }
 
 #[test]
+fn t_f002_010_refuses_a_backup_with_incompatible_catalogue_before_restore_writes()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = local_test_dir("f002-010-incompatible-backup")?;
+    let source = StoreConfig::new(dir.path().join("source"));
+    let target = StoreConfig::new(dir.path().join("target"));
+    let backup_dir = dir.path().join("backup");
+    let actor = ActorId::new("user:restore-fixture")?;
+    let command_id = CommandId::from_u128(1);
+
+    let store = UnleashStore::open(source.clone())?;
+    store.register_principal("fixture-restore", "user", actor.as_str())?;
+    store.prepare_backup(PrepareBackupRequest {
+        destination_dir: backup_dir.clone(),
+        retention_tier: BackupRetentionTier::Manual,
+        coverage: "db_and_objects".to_owned(),
+    })?;
+    let source_state = store.daemon_state()?;
+    store.shutdown()?;
+
+    assert!(UnleashStore::validate_backup(&backup_dir, &source)?.integrity_check_ok);
+    {
+        let snapshot = rusqlite::Connection::open(backup_dir.join("db.sqlite"))?;
+        snapshot.execute_batch("CREATE TABLE different_catalogue (id INTEGER PRIMARY KEY) STRICT;")?;
+    }
+    let source_bytes = std::fs::read(&source.db_path)?;
+    let target_root = target.data_root.clone();
+    assert!(!target_root.try_exists()?);
+
+    let result = UnleashStore::restore_backup(
+        RestoreBackupRequest {
+            backup_dir: backup_dir.clone(),
+            target_data_root: target_root.clone(),
+            command_id,
+            actor_id: actor.to_string(),
+            command_digest: unleash_protocol::canonical_sha256(&"restore-catalogue-fixture")?,
+            source_authority_generation: source_state.authority_generation,
+            source_db_unreadable: false,
+            source_db_path: Some(source.db_path.clone()),
+            source_artifacts_dir: Some(source.artifacts_dir.clone()),
+            neutralizer: Arc::new(EmptyExecutorNeutralizer),
+        },
+        target,
+    );
+
+    assert!(
+        matches!(result, Err(StoreError::SqliteSchemaMismatch(_))),
+        "le catalogue du snapshot doit être refusé : {result:?}"
+    );
+    assert!(!target_root.try_exists()?, "la cible doit rester absente");
+    assert!(std::fs::read(&source.db_path)? == source_bytes);
+    assert!(matches!(
+        UnleashStore::validate_backup(&backup_dir, &source),
+        Err(StoreError::SqliteSchemaMismatch(_))
+    ));
+    let reopened = UnleashStore::open(source)?;
+    assert_eq!(reopened.daemon_state()?, source_state);
+    assert!(matches!(
+        reopened.inspect_command_receipt(&actor, command_id),
+        Err(StoreError::NotFound(_))
+    ));
+    reopened.shutdown()?;
+    Ok(())
+}
+
+#[test]
 #[expect(
     clippy::too_many_lines,
     reason = "Suite bout-en-bout T-F002-010 : C11a..d, pins, rotation 7+4, restore hostile/corrompu, C11, inbox/budgets invocation et PurgeHistory"
