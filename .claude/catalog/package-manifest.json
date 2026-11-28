@@ -14,7 +14,7 @@
     "cache/"
   ],
   "hash_algorithm": "sha256",
-  "source_tree_digest": "63b4210a4e549d75a9eb2c1b23f8c2c2b9c0c48682be6be4d69b4fe3ef32d61f",
+  "source_tree_digest": "280c0a345b6ed882db103e1f8153a8ea71fb054f08eddc972a16c3d9aab4d43d",
   "files": [
     {
       "path": "INDEX.md",
@@ -287,14 +287,14 @@
       "media_type": "text/markdown"
     },
     {
-      "path": "architecture/adr/ADR-20-mysql-persistence.md",
-      "sha256": "8d34c7be020dd95a04eec1b8ce3608e5507b334b0f19f9cce41f60f25edf3c65",
-      "bytes": 5853,
+      "path": "architecture/adr/ADR-21-mysql-persistence.md",
+      "sha256": "ffae9820a6447152be59065ede6bc8701469413d8116d40c039a256557a7b005",
+      "bytes": 6262,
       "media_type": "text/markdown"
     },
     {
       "path": "architecture/adr/README.md",
-      "sha256": "5912adeafc441e53915d19dba5706ba6e9423dd2b1a19c2afc59761beddadc41",
+      "sha256": "577554d6532e886f649ab2fbcaab0a87da5bd11f1cb4197bbfe137bb0f1016bc",
       "bytes": 5317,
       "media_type": "text/markdown"
     },
@@ -402,8 +402,8 @@
     },
     {
       "path": "architecture/sqlite-design.md",
-      "sha256": "e5a82049e94bb33dc06fdacdd863d7e5c90e6bd28abb0b6542d1eb31353ee444",
-      "bytes": 78735,
+      "sha256": "82f11de7471d81e475c88e6670d9f10016e3bbd44e5a6b439f9580e18d1788a2",
+      "bytes": 79198,
       "media_type": "text/markdown"
     },
     {
@@ -738,7 +738,7 @@
     },
     {
       "path": "catalog/design-catalog.json",
-      "sha256": "6505fc8db613d21612916aab54006576eb0d106f9ea506344bfa59a80d12169c",
+      "sha256": "87e8a59606f834ce7da60aeed3751fc01e1715b6d01327cd82ed988bdce870d7",
       "bytes": 259834,
       "media_type": "application/json"
     },
@@ -882,8 +882,8 @@
     },
     {
       "path": "dev/retours-experience.md",
-      "sha256": "2ac719956d4b3aded3f4e29e815fcb076d413dd2098632fc3fa1430137d107f1",
-      "bytes": 7205,
+      "sha256": "5bdb1bbc561c2ac01938132716decefb8c04ae251362c2e6457bcfc8fa6f82e7",
+      "bytes": 7834,
       "media_type": "text/markdown"
     },
     {
@@ -1187,6 +1187,12 @@
       "media_type": "application/json"
     },
     {
+      "path": "examples/ipc-save-workflow-draft.json",
+      "sha256": "50a3569c2c48868acb45b9f65bce468a3ffbe6a8fad9d5bbb6a7ae6ff5023367",
+      "bytes": 501,
+      "media_type": "application/json"
+    },
+    {
       "path": "examples/ipc-set-model-policy-version.json",
       "sha256": "c59e9c3b3cc7720365774aa29d3de894fc5d04bd6d5fd5509c8865da075e3231",
       "bytes": 1172,
@@ -1374,8 +1380,8 @@
     },
     {
       "path": "features/F003-agent-runtime/interfaces.md",
-      "sha256": "c414fb0a21c9ac3d518d5a9824e470e7886590e4e57d2c135653189b0deb9e12",
-      "bytes": 10593,
+      "sha256": "2a3578364fa7b16c3f87526a335db14a2aa332a9f25a3938033e772cb03ccc03",
+      "bytes": 13057,
       "media_type": "text/markdown"
     },
     {
@@ -1458,8 +1464,8 @@
     },
     {
       "path": "features/F005-workflow-engine/interfaces.md",
-      "sha256": "9b8619696834e1946a3035ebebc584f8017c863cb2d405719b5d002996b78732",
-      "bytes": 12144,
+      "sha256": "b0bcb1068256a8c819af088aaa70c49babafa947bba33b76408c163bc065da7e",
+      "bytes": 13231,
       "media_type": "text/markdown"
     },
     {
@@ -1476,8 +1482,8 @@
     },
     {
       "path": "features/F005-workflow-engine/tests.md",
-      "sha256": "98da2ce7844cef396f9ad5c8acf478d061d8463ce66259dace542b2d2227a871",
-      "bytes": 4309,
+      "sha256": "579ab99941e9e1ef239c1d999924b90babe144e909f3ae062ce11502f3cb1b6f",
+      "bytes": 4906,
       "media_type": "text/markdown"
     },
     {
@@ -1500,8 +1506,8 @@
     },
     {
       "path": "features/F006-workflow-compiler/interfaces.md",
-      "sha256": "2e79d31fac694f95ab3e32f2eb4b01a562e032bcd524c5a5fa81cfc2565a2bc3",
-      "bytes": 14658,
+      "sha256": "8ae0c58fe8b41f71cae0b2e5d9cf79ebf5f40aba643aba4114d9b7c817192ae2",
+      "bytes": 16201,
       "media_type": "text/markdown"
     },
     {
@@ -2280,8 +2286,8 @@
     },
     {
       "path": "schemas/ipc-command.schema.json",
-      "sha256": "b4b5ef50e2578ae7982d0a0fe96ade2b98f9b9f7db9a007d7920d6bc688dd282",
-      "bytes": 46666,
+      "sha256": "de3fbfccdeeea987f08bdf5bd6255a7fbbebcaf8c7064ebfa014b455f3394bf9",
+      "bytes": 47341,
       "media_type": "application/json"
     },
     {

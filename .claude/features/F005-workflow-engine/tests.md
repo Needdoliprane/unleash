@@ -25,6 +25,10 @@ Vérifier aussi la page vide d’un projet autorisé, le refus d’un projet hor
 
 Le sous-cas Store de T-F005-001/009 matérialise une tâche depuis un run de fixture avec définition épinglée et objet retenu. Il vérifie étape, tâche, reçu et événement, le rejeu, le refus d'une source rattachée à une autre version, les bornes du nœud ainsi que l'annulation atomique avant commit. L'exécution du reducer et l'admission réelle ont leurs propres preuves.
 
+### Échec local d’entrée
+
+Le sous-cas Store de T-F005-002 démarre un body racine `fail` sur une version épinglée. Contrôler un débit d’une activation, l’état `failed`, les horodatages de début et de fin identiques, les deux événements ordonnés et le diagnostic exact. Les tables de tâches, d’invocations et d’échéances du run doivent être vides. Après réouverture, relire l’état et le flux, puis rejouer la commande et comparer le reçu et les événements. Les profils v1.1 et v1.2 exercent aussi cette entrée sous `forbidden`, avec des plafonds d’effets nuls.
+
 ### Cas R6 pour T-F005-003/006
 
 Le corpus inclut for_each v1.2 aux cardinalités 0,1,100,101,300,10 000 ; contrôle des bornes, portées et curseurs à chaque cutpoint. Un effet unknown en body ne fait pas avancer la ligne ; seule une route diagnostique effectivement atteignable peut agir sous blocage. Le ledger reste bloqué durant un choix et un avis continue non étayé. Les EV doivent montrer l’ordre de commits, les admissions réduites, la résolution puis seulement la continuation normale. Les versions v1/v1.1 conservent leurs fixtures et sémantique.

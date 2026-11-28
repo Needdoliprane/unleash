@@ -21,10 +21,10 @@ use crate::{DaemonConfig, DaemonHandle, DaemonStartOutcome, UnleashDaemon};
     reason = "Shared admission fixture also covers other executor kinds"
 )]
 #[path = "../../unleash-store/tests/common/admission_fixture.rs"]
-mod admission_fixture;
+pub(crate) mod admission_fixture;
 #[path = "../tests/support/worker_admission_fixture.rs"]
 #[allow(dead_code, reason = "Shared with the existing integration tests")]
-mod worker_admission_fixture;
+pub(crate) mod worker_admission_fixture;
 
 #[test]
 fn invocation_worker_turn_preserves_an_earlier_replay() {

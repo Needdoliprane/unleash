@@ -9,86 +9,17 @@ use crossterm::event::{Event, EventStream, KeyCode, KeyEvent, KeyModifiers};
 use futures_core::Stream;
 use ratatui::backend::Backend;
 use tokio::sync::mpsc;
-use unleash_client::{ClientConfig, ClientError, RunPageRequest, UnleashClient};
-use unleash_domain::{ProjectId, RequestId, RunId};
-use unleash_protocol::{EventCursor, OperationName, ProtocolVersion, QueryEnvelope, RunPage};
-use uuid::Uuid;
+use unleash_client::ClientConfig;
+use unleash_protocol::OperationName;
 
+pub use crate::backend::{BackendCommand, BackendUpdate, run_backend_io_worker};
+use crate::spaces::{self, KeyFlow};
 use crate::state::{
     ConnectionBanner, EVENT_PAGE_LIMIT, FocusPane, InputMode, MAX_NOTIFICATION_QUEUE, Space,
     TuiState,
 };
 use crate::terminal::{TerminalCapabilities, TerminalGuard, TerminalLifecycleError};
 use crate::ui::draw;
-
-/// Événement envoyé par la tâche I/O client vers la tâche unique de rendu TUI.
-#[derive(Debug, Clone)]
-pub enum BackendUpdate {
-    /// Connexion `Hello` réussie.
-    Connected {
-        /// Curseur courant initial si disponible.
-        cursor: Option<EventCursor>,
-    },
-    /// Réponse de requête reçue du daemon.
-    QueryResult {
-        /// Opération concernée.
-        operation: OperationName,
-        /// Résumé textuel borné.
-        summary: String,
-    },
-    /// Projets proposés à la sélection dans Workflows.
-    WorkflowProjects {
-        /// Projection du daemon et son watermark, ou cause du refus.
-        result: Result<(serde_json::Value, Option<EventCursor>), String>,
-    },
-    /// Réponse de pagination du projet sélectionné.
-    WorkflowPage {
-        /// Identité locale de la demande, pour écarter une réponse obsolète.
-        ticket: u64,
-        /// Page typée et son watermark, ou cause du refus.
-        result: Result<(RunPage, EventCursor), String>,
-    },
-    /// Version engagée du run ouvert dans Workflows.
-    WorkflowDetail {
-        /// Identité locale de la demande, pour écarter une réponse obsolète.
-        ticket: u64,
-        /// Version retournée par `GetRun` et son watermark, ou cause du refus.
-        result: Result<(String, EventCursor), String>,
-    },
-    /// Coupure ou erreur de transport sans arrêter la TUI ni ses brouillons locaux.
-    Disconnected {
-        /// Raison bornée.
-        reason: String,
-    },
-}
-
-/// Commande envoyée par le contrôleur TUI vers la tâche I/O `unleash-client`.
-#[derive(Debug, Clone)]
-pub enum BackendCommand {
-    /// Demande de lecture typée du catalogue.
-    ExecuteQuery {
-        /// Opération de lecture.
-        operation: OperationName,
-    },
-    /// Lecture d'une page des runs d'un projet.
-    ListRuns {
-        /// Projet de l'enveloppe.
-        project_id: ProjectId,
-        /// Curseur opaque de reprise, absent pour la première page.
-        cursor: Option<String>,
-        /// Identité locale à restituer avec la réponse.
-        ticket: u64,
-    },
-    /// Lecture du détail d'un run sélectionné.
-    GetRun {
-        /// Projet de l'enveloppe.
-        project_id: ProjectId,
-        /// Run sélectionné.
-        run_id: RunId,
-        /// Identité locale à restituer avec la réponse.
-        ticket: u64,
-    },
-}
 
 /// Traite un événement clavier/terminal/redimensionnement sur `TuiState` de manière déterministe
 /// (utilisé à la fois par la boucle interactive `run_tui` et par les tests `TestBackend`).
@@ -260,10 +191,7 @@ fn handle_navigation_key(
         state.palette_selected = 0;
         return;
     }
-    if state.active_space == Space::Workflows
-        && !state.fixture
-        && state.workflows.handle_key(key, backend_tx)
-    {
+    if !state.fixture && spaces::handle_navigation_key(state, key, backend_tx) == KeyFlow::Handled {
         return;
     }
 
@@ -387,16 +315,39 @@ fn toggle_selected_agent(state: &mut TuiState) {
     state.recompute_visible_agents();
 }
 
-/// Applique une mise à jour asynchrone reçue depuis `unleash-client`.
+/// Applique une mise à jour asynchrone reçue depuis `unleash-client`, sans canal de commandes.
 pub fn apply_backend_update(state: &mut TuiState, update: BackendUpdate) {
+    apply_backend_update_with_transport(state, update, None);
+}
+
+/// Projette une mise à jour dans l'espace concerné et conserve la connexion commune.
+pub fn apply_backend_update_with_transport(
+    state: &mut TuiState,
+    update: BackendUpdate,
+    backend_tx: Option<&mpsc::Sender<BackendCommand>>,
+) {
     let watermark = match update {
+        BackendUpdate::Lineage {
+            authority_generation,
+        } => {
+            state.authority_generation = Some(authority_generation);
+            None
+        }
         BackendUpdate::Connected { cursor } => {
             state.connection = ConnectionBanner::Connected { cursor };
             state.push_notification("Connexion IPC v2 établie avec le daemon");
-            None
-        }
-        BackendUpdate::QueryResult { operation, summary } => {
-            state.push_notification(&format!("{}: {summary}", operation.as_str()));
+            if !state.fixture
+                && spaces::emit(
+                    backend_tx,
+                    BackendCommand::ExecuteQuery {
+                        operation: OperationName::GetStateSnapshot,
+                    },
+                ) == spaces::Emission::QueueClosed
+            {
+                state.spaces.overview.read = spaces::overview::OverviewRead::Failed {
+                    detail: String::from("File I/O saturée ou fermée"),
+                };
+            }
             None
         }
         BackendUpdate::WorkflowProjects { result } => state.workflows.projects_read(result),
@@ -405,9 +356,14 @@ pub fn apply_backend_update(state: &mut TuiState, update: BackendUpdate) {
             state.workflows.detail_read(ticket, result)
         }
         BackendUpdate::Disconnected { reason } => {
+            state.authority_generation = None;
             state.workflows.disconnect(&reason);
             state.connection = ConnectionBanner::Disconnected { reason };
             state.push_notification("Transport daemon interrompu (brouillons préservés)");
+            None
+        }
+        other => {
+            spaces::apply_update(state, other, backend_tx);
             None
         }
     };
@@ -464,7 +420,7 @@ where
                 }
             }
             upd = recv_update(&mut upd_rx) => {
-                apply_backend_update(state, upd);
+                apply_backend_update_with_transport(state, upd, cmd_tx);
             }
         }
     }
@@ -517,130 +473,4 @@ pub fn render_once<B: Backend>(
 ) -> Result<(), B::Error> {
     terminal.draw(|frame| draw(frame, state))?;
     Ok(())
-}
-
-/// Worker I/O borné reliant la TUI à `UnleashClient` hors thread de rendu.
-pub async fn run_backend_io_worker(
-    client_config: Option<ClientConfig>,
-    mut cmd_rx: mpsc::Receiver<BackendCommand>,
-    upd_tx: mpsc::Sender<BackendUpdate>,
-) {
-    let Some(cfg) = client_config else {
-        tracing::debug!("Worker TUI démarré sans socket daemon configurée");
-        let _ = upd_tx
-            .send(BackendUpdate::Disconnected {
-                reason: String::from("Socket daemon non configuré"),
-            })
-            .await;
-        return;
-    };
-
-    let mut client = match UnleashClient::connect(cfg).await {
-        Ok(c) => {
-            tracing::info!(stream_id = %c.hello().stream_id, "Connexion IPC TUI établie");
-            let _ = upd_tx.send(BackendUpdate::Connected { cursor: None }).await;
-            c
-        }
-        Err(err) => {
-            tracing::warn!(error = %err, "Échec connexion IPC TUI");
-            let _ = upd_tx
-                .send(BackendUpdate::Disconnected {
-                    reason: err.to_string(),
-                })
-                .await;
-            return;
-        }
-    };
-
-    let mut seq = 1u128;
-    while let Some(cmd) = cmd_rx.recv().await {
-        seq = seq.saturating_add(1);
-        let request_id = RequestId::from_uuid(Uuid::from_u128(0x7000_0000 + seq));
-        let update = execute_read(&mut client, request_id, cmd).await;
-        if upd_tx.send(update).await.is_err() {
-            break;
-        }
-    }
-}
-
-async fn execute_read(
-    client: &mut UnleashClient,
-    request_id: RequestId,
-    command: BackendCommand,
-) -> BackendUpdate {
-    match command {
-        BackendCommand::ListRuns {
-            project_id,
-            cursor,
-            ticket,
-        } => {
-            let request = cursor
-                .as_deref()
-                .map_or_else(RunPageRequest::first, RunPageRequest::after);
-            let result = client.list_runs(request_id, project_id, &request).await;
-            workflow_read(result, |result| BackendUpdate::WorkflowPage {
-                ticket,
-                result,
-            })
-        }
-        BackendCommand::GetRun {
-            project_id,
-            run_id,
-            ticket,
-        } => {
-            let result = client.get_run(request_id, project_id, run_id).await;
-            workflow_read(result, |result| BackendUpdate::WorkflowDetail {
-                ticket,
-                result: result.and_then(|detail| {
-                    detail
-                        .workflow_version_id()
-                        .filter(|version| !version.is_empty())
-                        .map(|version| (version.to_owned(), detail.watermark))
-                        .ok_or_else(|| String::from("Version engagée absente du détail du run"))
-                }),
-            })
-        }
-        BackendCommand::ExecuteQuery { operation } => {
-            let query = QueryEnvelope {
-                protocol_version: ProtocolVersion,
-                request_id,
-                query_type: operation.as_str().to_owned(),
-                project_id: None,
-                payload: serde_json::Map::new(),
-            };
-            let response = client.query(&query).await;
-            if operation == OperationName::ListProjects {
-                return workflow_read(response, |result| BackendUpdate::WorkflowProjects {
-                    result: result.map(|response| (response.result, response.watermark)),
-                });
-            }
-            match response {
-                Ok(response) => {
-                    tracing::debug!(operation = operation.as_str(), "Requête TUI exécutée");
-                    BackendUpdate::QueryResult {
-                        operation,
-                        summary: format!("watermark={:?}", response.watermark),
-                    }
-                }
-                Err(error) => {
-                    tracing::warn!(operation = operation.as_str(), %error, "Erreur requête IPC TUI");
-                    BackendUpdate::Disconnected {
-                        reason: error.to_string(),
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn workflow_read<T>(
-    result: Result<T, ClientError>,
-    update: impl FnOnce(Result<T, String>) -> BackendUpdate,
-) -> BackendUpdate {
-    match result {
-        Err(error @ ClientError::Disconnected { .. }) => BackendUpdate::Disconnected {
-            reason: error.to_string(),
-        },
-        result => update(result.map_err(|error| error.to_string())),
-    }
 }

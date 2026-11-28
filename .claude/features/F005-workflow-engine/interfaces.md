@@ -29,7 +29,9 @@ Le parcours IPC de `CreateRun` pour une source `workflow_version` opérationnell
 
 Le parcours opérationnel de `StartRun` cible le run préparé et sa révision dans l’enveloppe, avec un payload vide. Le writer vérifie le projet actif, le mandat courant et le plan retenu. Il suit le premier enfant des séquences jusqu’à la tâche d’entrée et retient le contrat de son skill d’entrée dans le rôle fixé. L’activation initiale exige un budget d’activations positif et des durées bornées dans la définition publiée. Le run passe à `running` dans la même transaction que la tâche et son étape `ready`, les échéances du run et de l’étape, `RunStarted`, `NodeActivated`, l’outbox et le reçu. L’échéance de la tâche respecte aussi celle du run. Le rejeu rend le même reçu et une révision périmée laisse le run intact.
 
-Ce parcours couvre les workflows opérationnels avec une tâche d’entrée et des portées projet à la révision autorisée. Les choix, actions et branches initiales relèvent du reducer général. La consommation des échéances, la progression suivante, les sources automation et l’admission du worker restent à raccorder. Une réservation monétaire est attribuée par le writer à l’action et à la requête tarifée bornée avant leur dispatch.
+Un nœud `fail` à la racine de la définition épinglée engage le démarrage et l’échec non traité dans la même transaction. Le run termine `failed` à la nouvelle révision, avec le même instant de début et de fin et un débit d’une activation. Les registres de tâches, d’invocations et d’échéances restent vides pour ce run. Après `RunStarted`, `RunTerminated` conserve l’état et la fin du run, les empreintes engagées et le diagnostic du nœud (`definition_node_id`, `code`, `message`). Le reçu `completed` décrit l’engagement de cette commande et son rejeu rend le même reçu. Les profils v1.1 et v1.2 acceptent un plafond d’exécutions agentes nul pour cette entrée.
+
+Les choix, actions et branches initiales relèvent du reducer général. La consommation des échéances, la progression suivante, les sources automation et l’admission du worker restent à raccorder. Une réservation monétaire est attribuée par le writer à l’action et à la requête tarifée bornée avant leur dispatch.
 
 Le port interne de préparation d’un run opérationnel utilise une version de workflow publiée et un manifeste de scopes retenu par la mission à sa révision exacte. Le document de scopes V1 porte `schema_version`, `mission_id`, `mission_revision` et `scopes`. Chaque clé de `scopes` donne `scope_id` et `scope_revision`. La référence d’objet de la mission porte le champ `scope_manifest:<mission_revision>`. Le writer revalide cette révision et la référence avant le commit.
 
@@ -77,6 +79,16 @@ persistante ou vaut `[]` hors boucle. Le reçu référence `task:<task_id>`.
 Le rejeu exact relit le reçu. Une autre commande sur la même activation
 logique ne duplique pas la tâche. Affectation et admission suivent leurs
 propres transitions.
+
+### Collecte d'une sortie de tentative
+
+Le port interne de collecte conserve les octets originaux d'une sortie JSON
+bornée pour la tentative en cours. Le Store vérifie le curseur exact
+d'`InvocationStarted`, la révision et la réservation de cette tentative.
+Le rejeu des mêmes octets retourne le même digest. Une autre sortie pour
+cette tentative, ou un objet retenu sous un type incompatible, est refusé.
+La collecte seule laisse inchangés l'état de la tentative, l'état du run et
+la réservation.
 
 ### Snapshot de qualification
 

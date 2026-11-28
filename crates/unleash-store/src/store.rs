@@ -29,7 +29,7 @@ use crate::budgets::{
     tx_settle_action_budget, tx_upsert_budget_account,
 };
 use crate::commands::{
-    CommitCommandRequest, CommitOutcome, DaemonStateRow, ReceiptInspectionOutcome,
+    CommandMutation, CommitCommandRequest, CommitOutcome, DaemonStateRow, ReceiptInspectionOutcome,
     ReceiptPurgeReport, compute_validated_command_params, decode_command_envelope_json,
     read_command_receipt_inspection, read_daemon_state_conn, read_daemon_state_tx,
     tx_commit_command, tx_purge_expired_command_receipts,
@@ -285,6 +285,25 @@ fn apply_startup_state(
 
     tx.commit().map_err(StoreError::from_rusqlite)?;
     Ok((authority_generation, daemon_epoch))
+}
+
+fn tx_upsert_principal(
+    tx: &Transaction<'_>,
+    principal_id: &str,
+    principal_kind: &str,
+    actor_id: &str,
+    now_ms: TimestampMs,
+) -> Result<(), StoreError> {
+    tx.execute(
+        "INSERT INTO principals (principal_id, principal_kind, actor_id, state, created_at_ms)
+         VALUES (?1, ?2, ?3, 'active', ?4)
+         ON CONFLICT(principal_id) DO UPDATE SET
+           principal_kind = excluded.principal_kind,
+           actor_id = excluded.actor_id",
+        rusqlite::params![principal_id, principal_kind, actor_id, now_ms.as_i64()],
+    )
+    .map_err(StoreError::from_rusqlite)?;
+    Ok(())
 }
 
 impl UnleashStore {
@@ -812,6 +831,34 @@ impl UnleashStore {
         Ok(validated)
     }
 
+    fn lookup_command_replay(
+        &self,
+        request: &CommitCommandRequest,
+        digest: Sha256Digest,
+    ) -> Result<Option<CommitOutcome>, StoreError> {
+        self.read_snapshot(|conn, _| {
+            let daemon = read_daemon_state_conn(conn)?;
+            let receipt = crate::commands::classify_command_replay(
+                conn,
+                &daemon,
+                &request.actor_id,
+                &request.envelope,
+                digest,
+            )?;
+            Ok(receipt.map(CommitOutcome::IdempotentReplay))
+        })
+    }
+
+    fn replay_after_failed_verification(
+        &self,
+        request: &CommitCommandRequest,
+        digest: Sha256Digest,
+        error: StoreError,
+    ) -> Result<CommitOutcome, StoreError> {
+        // Une commande concurrente peut avoir été engagée pendant la vérification.
+        self.lookup_command_replay(request, digest)?.ok_or(error)
+    }
+
     // Replays read the authoritative receipt before verifying prepared content.
     // The writer repeats this classifier before applying a fresh mutation.
     fn preflight_published_command(
@@ -842,20 +889,8 @@ impl UnleashStore {
         {
             return Ok(None);
         }
-        let lookup = || {
-            self.read_snapshot(|conn, _| {
-                let daemon = read_daemon_state_conn(conn)?;
-                crate::commands::classify_command_replay(
-                    conn,
-                    &daemon,
-                    &request.actor_id,
-                    &request.envelope,
-                    digest,
-                )
-            })
-        };
-        if let Some(receipt) = lookup()? {
-            return Ok(Some(CommitOutcome::IdempotentReplay(receipt)));
+        if let Some(replay) = self.lookup_command_replay(request, digest)? {
+            return Ok(Some(replay));
         }
         let verified = if draft {
             crate::workflow_draft::derived::verify_published(self, request)
@@ -873,11 +908,9 @@ impl UnleashStore {
             crate::provider_profiles::verify_published(self, request)
         };
         if let Err(error) = verified {
-            // A concurrent writer may have committed while object verification failed.
-            if let Some(receipt) = lookup()? {
-                return Ok(Some(CommitOutcome::IdempotentReplay(receipt)));
-            }
-            return Err(error);
+            return self
+                .replay_after_failed_verification(request, digest, error)
+                .map(Some);
         }
         Ok(None)
     }
@@ -903,6 +936,18 @@ impl UnleashStore {
         let (digest, retention_days) = self.run_command_prechecks(&req)?;
         if let Some(replay) = self.preflight_published_command(&req, digest)? {
             return Ok(replay);
+        }
+        if let CommandMutation::RecordWorkflowValidationWithNormalizedObject {
+            normalized_object,
+            ..
+        } = &req.mutation
+            && let Err(error) = verify_object_file_before_publish(
+                &self.config,
+                &normalized_object.relative_path,
+                normalized_object.object_hash,
+            )
+        {
+            return self.replay_after_failed_verification(&req, digest, error);
         }
         let cfg = self.config.clone();
         let cutpoints = Arc::clone(&self.config.cutpoints);
@@ -936,6 +981,8 @@ impl UnleashStore {
 
     /// Variante asynchrone de [`Self::commit_command`] attendant sur `tokio::sync::oneshot`.
     ///
+    /// Les octets CAS normalisés sont vérifiés sur le pool bloquant avant la soumission au writer.
+    ///
     /// # Errors
     /// Identique à [`Self::commit_command`].
     pub async fn commit_command_async(
@@ -957,6 +1004,23 @@ impl UnleashStore {
         let (digest, retention_days) = self.run_command_prechecks(&req)?;
         if let Some(replay) = self.preflight_published_command(&req, digest)? {
             return Ok(replay);
+        }
+        if let CommandMutation::RecordWorkflowValidationWithNormalizedObject {
+            normalized_object,
+            ..
+        } = &req.mutation
+        {
+            let config = self.config.clone();
+            let path = normalized_object.relative_path.clone();
+            let hash = normalized_object.object_hash;
+            let verified = tokio::task::spawn_blocking(move || {
+                verify_object_file_before_publish(&config, &path, hash)
+            })
+            .await
+            .unwrap_or_else(|error| Err(StoreError::StorageUnavailable(error.to_string())));
+            if let Err(error) = verified {
+                return self.replay_after_failed_verification(&req, digest, error);
+            }
         }
         let cfg = self.config.clone();
         let cutpoints = Arc::clone(&self.config.cutpoints);
@@ -1366,11 +1430,12 @@ impl UnleashStore {
     /// Claims the native startup of one admitted invocation attempt.
     ///
     /// The invocation stays admitted and the held reservations are preserved.
-    /// The returned manifest was read from the private object store after commit.
-    /// Unavailable bytes preserve the claim for reconciliation.
+    /// The context manifest and any pinned workflow task inputs are read from
+    /// the private object store after commit. Unavailable bytes preserve the
+    /// claim for reconciliation.
     ///
     /// # Errors
-    /// Refuses a stale admission, non-live context, revoked scope or unavailable writer.
+    /// Refuses a stale admission, unavailable evidence, revoked scope or unavailable writer.
     pub fn claim_invocation_worker(
         &self,
         admission: crate::AdmissionCommit,
@@ -1379,15 +1444,7 @@ impl UnleashStore {
         let claim = self.execute_in_writer_tx(WriteCriticality::Critical, move |tx, now| {
             crate::admission::claim_worker_launch(tx, &config, now, &admission)
         })?;
-        let manifest = self.read_snapshot(|conn, _ctx| {
-            crate::objects::read_verified_evidence_bytes_bounded(
-                conn,
-                &self.config,
-                claim.context_manifest_digest,
-                unleash_protocol::MAX_FRAME_BYTES,
-            )
-        })?;
-        Ok((claim, manifest))
+        self.read_snapshot(|conn, _ctx| claim.read_context(conn, &self.config))
     }
 
     /// Commit the start of the exact prepared invocation and its attempted worker.
@@ -1401,6 +1458,7 @@ impl UnleashStore {
         identity: crate::WorkerProcessObservation,
     ) -> Result<unleash_protocol::EventCursor, StoreError> {
         let config = self.config.clone();
+        let preparation = preparation.without_workflow_task();
         self.execute_in_writer_tx(WriteCriticality::Critical, move |tx, now| {
             crate::admission::commit_worker_running(tx, &config, now, &preparation, &identity)
         })
@@ -1460,6 +1518,7 @@ impl UnleashStore {
         loss: crate::admission::WorkerContinuationLoss,
     ) -> Result<unleash_protocol::EventCursor, StoreError> {
         let config = self.config.clone();
+        let preparation = preparation.without_workflow_task();
         self.execute_in_writer_tx(WriteCriticality::Critical, move |tx, now| {
             crate::admission::record_worker_continuation_lost(
                 tx,
@@ -2097,6 +2156,25 @@ impl UnleashStore {
         })
     }
 
+    /// Initialise atomiquement le principal local et les observateurs internes avant la reprise.
+    ///
+    /// # Errors
+    /// Retourne [`StoreError`] si la transaction d'initialisation échoue.
+    pub fn initialize_daemon_principals(&self) -> Result<(), StoreError> {
+        let local_principal = format!("uid:{}", self.config.owner_uid);
+        self.writer
+            .submit_immediate_blocking(WriteCriticality::Normal, false, move |tx, now_ms| {
+                tx_upsert_principal(tx, &local_principal, "user", &local_principal, now_ms)?;
+                for observer in [
+                    crate::CONNECT_OBSERVER_PRINCIPAL,
+                    crate::INVENTORY_OBSERVER_PRINCIPAL,
+                ] {
+                    tx_upsert_principal(tx, observer, "system", observer, now_ms)?;
+                }
+                Ok(())
+            })
+    }
+
     /// Enregistre une entrée `principals` pour satisfaire les FKs lors des tests et de l'amorçage.
     ///
     /// # Errors
@@ -2112,16 +2190,7 @@ impl UnleashStore {
         let a_id = actor_id.to_owned();
         self.writer
             .submit_immediate_blocking(WriteCriticality::Normal, false, move |tx, now_ms| {
-                tx.execute(
-                    "INSERT INTO principals (principal_id, principal_kind, actor_id, state, created_at_ms)
-                     VALUES (?1, ?2, ?3, 'active', ?4)
-                     ON CONFLICT(principal_id) DO UPDATE SET
-                       principal_kind = excluded.principal_kind,
-                       actor_id = excluded.actor_id",
-                    rusqlite::params![p_id, p_kind, a_id, now_ms.as_i64()],
-                )
-                .map_err(StoreError::from_rusqlite)?;
-                Ok(())
+                tx_upsert_principal(tx, &p_id, &p_kind, &a_id, now_ms)
             })
     }
 

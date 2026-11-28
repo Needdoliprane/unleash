@@ -94,6 +94,8 @@ pub enum AggregateKind {
     WorkflowDraft,
     /// Rapport de validation immuable d'un brouillon de workflow.
     WorkflowValidationReport,
+    /// Version immuable publiée d'un workflow.
+    WorkflowVersion,
     /// Intention de travail déclarée avant une découverte (`work_intents`).
     DiscoveryIntent,
     /// Observation durable de la recherche (`discovery_queries`).
@@ -132,6 +134,7 @@ impl AggregateKind {
             Self::TerminalInputIntent => "terminal_input_intent",
             Self::WorkflowDraft => "workflow_draft",
             Self::WorkflowValidationReport => "workflow_validation_report",
+            Self::WorkflowVersion => "workflow_version",
             Self::DiscoveryIntent => "discovery_intent",
             Self::DiscoveryQuery => "discovery_query",
         }
@@ -343,14 +346,34 @@ pub enum CommandMutation {
         /// Octets UTF-8 exacts du texte, sans analyse ni normalisation.
         text_utf8: Vec<u8>,
     },
+    /// Avance la révision d'un brouillon manuel déjà retenu.
+    SaveWorkflowDraft {
+        /// Identité du brouillon, égale à l'agrégat de la commande.
+        draft_id: unleash_domain::DraftId,
+        /// Projet du brouillon.
+        project_id: ProjectId,
+        /// Nouveaux octets UTF-8 exacts, sans analyse ni normalisation.
+        text_utf8: Vec<u8>,
+    },
     /// Creates a draft that retains an exact, authorised published workflow version.
     CreateWorkflowDraftFromVersion(Box<crate::PreparedDerivedWorkflowDraft>),
+    /// Engage une version publiée et sa référence aux octets déjà validés.
+    PublishWorkflowVersion(Box<crate::PreparedWorkflowPublication>),
     /// Retient le rapport et son catalogue dans la transaction de son reçu.
     RecordWorkflowValidation {
         /// Rapport établi pour les octets exacts du brouillon.
         report: Box<unleash_protocol::WorkflowValidationProjection>,
         /// Octets canoniques RFC 8785 du catalogue choisi par le daemon.
         catalogue_manifest_jcs: Vec<u8>,
+    },
+    /// Retient aussi les octets normalisés d'un rapport valide sous sa référence CAS.
+    RecordWorkflowValidationWithNormalizedObject {
+        /// Rapport établi pour les octets exacts du brouillon.
+        report: Box<unleash_protocol::WorkflowValidationProjection>,
+        /// Octets canoniques RFC 8785 du catalogue choisi par le daemon.
+        catalogue_manifest_jcs: Vec<u8>,
+        /// Pin détenu par ce rapport sur l'incarnation exacte des octets normalisés.
+        normalized_object: crate::PreparedObjectHandle,
     },
     /// Fait transiter un `WorkflowRun` (`StartRun`, `PauseRun`, `ResumeRun`, `CancelRun`, etc.).
     TransitionWorkflowRun {
@@ -412,6 +435,7 @@ pub enum CommandMutation {
         target_state: GoalState,
     },
     /// Met à jour l'état d'une invocation.
+    /// La clôture exige d'engager aussi la sortie et les preuves.
     TransitionInvocation {
         /// Identifiant d'invocation.
         invocation_id: InvocationId,
@@ -991,6 +1015,7 @@ pub(crate) fn classify_command_replay(
             | crate::workflow_run_start::COMMAND
             | crate::task_assignment::COMMAND
             | crate::workflow_validation::COMMAND
+            | crate::workflow_publication::COMMAND
     ) || (envelope.command_type == "AcquireTerminal"
         && envelope.payload.contains_key("terminal_id"))
         || (envelope.command_type == crate::agent_creation::COMMAND
@@ -1054,6 +1079,7 @@ pub(crate) fn tx_commit_command(
     crate::workflow_run_start::validate_identity(req)?;
     crate::workflow_draft::validate_identity(req)?;
     crate::workflow_validation::validate_identity(req)?;
+    crate::workflow_publication::validate_identity(req)?;
     crate::discovery::validate_identity(req)?;
     crate::discovery::query::validate_identity(req)?;
     crate::mission_scope::validate_identity(req)?;
@@ -2200,10 +2226,38 @@ fn apply_command_mutation(
                 draft,
             )
         }
+        CommandMutation::SaveWorkflowDraft {
+            draft_id,
+            project_id,
+            text_utf8,
+        } => {
+            crate::workflow_draft::save_tx(tx, now_ms, envelope, *draft_id, *project_id, text_utf8)
+        }
+        CommandMutation::PublishWorkflowVersion(publication) => {
+            crate::workflow_publication::commit_tx(
+                tx,
+                (config, daemon, now_ms),
+                envelope,
+                publication,
+                generated_events,
+            )
+        }
         CommandMutation::RecordWorkflowValidation {
             report,
             catalogue_manifest_jcs,
         } => crate::workflow_validation::insert_tx(tx, envelope, report, catalogue_manifest_jcs),
+        CommandMutation::RecordWorkflowValidationWithNormalizedObject {
+            report,
+            catalogue_manifest_jcs,
+            normalized_object,
+        } => crate::workflow_validation::insert_with_normalized_object_tx(
+            tx,
+            (config, now_ms),
+            envelope,
+            report,
+            catalogue_manifest_jcs,
+            normalized_object,
+        ),
         CommandMutation::TransitionWorkflowRun {
             run_id,
             target_state,
@@ -2373,6 +2427,12 @@ fn apply_command_mutation(
                     expected_revision: expected_rev,
                     command_id: Some(cmd_id),
                 });
+            }
+            if *target_state == InvocationState::Completed {
+                return Err(StoreError::EvidenceUnavailable(
+                    "La clôture de l'invocation exige une sortie et des preuves durables"
+                        .to_owned(),
+                ));
             }
             let next_rev = rev.saturating_add(1);
             let wr = wait_reason.map(|w| w.to_string());

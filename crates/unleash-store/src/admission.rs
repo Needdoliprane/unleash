@@ -38,7 +38,9 @@ pub(crate) use worker::{
     WorkerContinuationLoss, claim_worker_launch, commit_worker_running,
     record_worker_continuation_lost,
 };
-pub use worker::{WorkerLaunchPreparation, WorkerProcessObservation};
+pub use worker::{
+    WorkerEntrySkill, WorkerLaunchPreparation, WorkerProcessObservation, WorkerWorkflowTask,
+};
 
 /// Unité réelle projetée de sa table d'origine, sans agent fictif pour un probe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]

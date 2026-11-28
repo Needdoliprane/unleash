@@ -18,11 +18,12 @@ use std::time::Duration;
 use serde_json::{Map, Value, json};
 use unleash_client::{ClientConfig, ClientError, UnleashClient};
 use unleash_daemon::{
-    DaemonConfig, DaemonError, DaemonStartOutcome, RecoveryGate, StoreOverrides, UnleashDaemon,
+    DaemonConfig, DaemonError, DaemonStartOutcome, RecoveryGate, StorageBackend, StoreOverrides,
+    UnleashDaemon,
 };
 use unleash_domain::{
     AccountId, ActionId, ActorId, CommandId, DaemonMode, IdGeneratorPort, MicrosAmount, ProjectId,
-    RequestId, Revision, Sha256Digest, StopOutcome,
+    RequestId, Revision, Sequence, Sha256Digest, StopOutcome,
 };
 use unleash_protocol::{
     ClientKind, CommandEnvelope, ErrorCode, ProtocolVersion, QueryEnvelope, ReasonCode,
@@ -30,7 +31,8 @@ use unleash_protocol::{
 };
 use unleash_store::{
     AcquireLeaseRequest, AggregateKind, BudgetScopeType, CommandMutation, CommitCommandRequest,
-    EventAppendSpec, SqliteBuildPolicy, StoreConfig, StoreError, UnleashStore, WriteCriticality,
+    EventAppendSpec, INVENTORY_OBSERVER_PRINCIPAL, ReadEventsOutcome, SqliteBuildPolicy,
+    StoreConfig, StoreError, UnleashStore, WriteCriticality,
 };
 use unleash_testkit::{DeterministicIdGenerator, local_test_dir};
 
@@ -455,4 +457,154 @@ async fn t_f001_006_allows_stop_daemon_during_recovering() {
         .expect("rapport d'arrêt attendu");
     assert_eq!(report.outcome, StopOutcome::Complete);
     assert!(!sock.exists());
+}
+
+#[tokio::test]
+async fn t_f002_001_explicit_mysql_does_not_open_sqlite() {
+    let rdv = local_test_dir("f002-store-rdv").unwrap();
+    std::fs::set_permissions(
+        rdv.path(),
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .unwrap();
+    let data = local_test_dir("f002-store-dat").unwrap();
+    let db_path = StoreConfig::new(data.path()).db_path;
+    let socket_path = rdv.path().join("daemon.sock");
+    let config = DaemonConfig {
+        data_root: Some(data.path().to_path_buf()),
+        rendezvous_dir: Some(rdv.path().to_path_buf()),
+        ..DaemonConfig::default()
+    };
+    let mysql = DaemonConfig {
+        storage_backend: StorageBackend::MySql,
+        ..config.clone()
+    };
+
+    let err = UnleashDaemon::start(mysql.clone()).await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            DaemonError::StorageBackendUnavailable {
+                backend: StorageBackend::MySql
+            }
+        ),
+        "erreur de stockage MySQL attendue, reçu {err:?}"
+    );
+    assert!(!db_path.try_exists().unwrap());
+    assert!(!socket_path.try_exists().unwrap());
+
+    let DaemonStartOutcome::Started(handle) = UnleashDaemon::start(config).await.unwrap() else {
+        panic!("démarrage SQLite attendu");
+    };
+    assert_eq!(handle.mode(), DaemonMode::Ready);
+    assert_eq!(handle.socket_path(), socket_path.as_path());
+    assert!(db_path.is_file());
+
+    let attach = UnleashDaemon::start(DaemonConfig {
+        attach_if_running: true,
+        ..mysql
+    })
+    .await;
+    handle.shutdown_graceful("fixture done").await.unwrap();
+    assert!(
+        matches!(
+            attach,
+            Err(DaemonError::StorageBackendUnavailable {
+                backend: StorageBackend::MySql
+            })
+        ),
+        "erreur de stockage MySQL attendue sur la racine SQLite active, reçu {attach:?}"
+    );
+}
+
+// T-F002-001 / AC-F002-001 / REQ-PERSIST-001
+#[tokio::test]
+async fn t_f002_001_startup_principals_are_atomic() {
+    let rdv = local_test_dir("f002-principals-rdv").unwrap();
+    std::fs::set_permissions(
+        rdv.path(),
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .unwrap();
+    let data = local_test_dir("f002-principals-data").unwrap();
+    let store_config = StoreConfig::new(data.path());
+
+    let read_principals = |store: &UnleashStore| {
+        store
+            .read_snapshot(|conn, _ctx| {
+                let mut statement = conn.prepare(
+                    "SELECT principal_id, principal_kind, actor_id, state, created_at_ms
+                     FROM principals ORDER BY principal_id",
+                )?;
+                let rows = statement.query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, i64>(4)?,
+                    ))
+                })?;
+                rows.collect::<Result<Vec<_>, _>>()
+                    .map_err(StoreError::from_rusqlite)
+            })
+            .unwrap()
+    };
+    let seed_config = store_config.clone();
+    let (initial_state, initial_principals) = tokio::task::spawn_blocking(move || {
+        let store = UnleashStore::open(seed_config).unwrap();
+        store
+            .register_principal(
+                "system:fixture-inventory-collision",
+                "system",
+                INVENTORY_OBSERVER_PRINCIPAL,
+            )
+            .unwrap();
+        let initial = (store.daemon_state().unwrap(), read_principals(&store));
+        store.shutdown().unwrap();
+        initial
+    })
+    .await
+    .unwrap();
+    assert_eq!(initial_principals.len(), 1);
+
+    let error = UnleashDaemon::start(DaemonConfig {
+        data_root: Some(data.path().to_path_buf()),
+        rendezvous_dir: Some(rdv.path().to_path_buf()),
+        ..DaemonConfig::default()
+    })
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            DaemonError::Store(StoreError::InvariantViolation(detail))
+                if detail.contains("principals.actor_id")
+        ),
+        "collision de l'acteur d'inventaire attendue, reçu {error:?}"
+    );
+    assert!(!rdv.path().join("daemon.sock").try_exists().unwrap());
+
+    let stream_id = initial_state.stream_id;
+    let (state, journal, principals) = tokio::task::spawn_blocking(move || {
+        let store = UnleashStore::open(store_config).unwrap();
+        let state = store.daemon_state().unwrap();
+        let journal = store
+            .read_events(stream_id, Sequence::new(0), 3, None)
+            .unwrap();
+        let principals = read_principals(&store);
+        store.shutdown().unwrap();
+        (state, journal, principals)
+    })
+    .await
+    .unwrap();
+    assert_eq!(state, initial_state);
+    assert!(
+        matches!(&journal, ReadEventsOutcome::Events { events, .. } if events.is_empty()),
+        "journal vide attendu avant DaemonRecoveryStarted, reçu {journal:?}"
+    );
+    assert_eq!(
+        principals, initial_principals,
+        "un démarrage refusé doit conserver exactement les principaux initiaux"
+    );
 }

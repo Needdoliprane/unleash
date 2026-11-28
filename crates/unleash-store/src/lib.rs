@@ -18,6 +18,7 @@ mod broker_writer;
 pub mod budgets;
 pub mod commands;
 pub mod config;
+mod daemon_recovery;
 mod discovery;
 pub mod error;
 pub mod events;
@@ -28,6 +29,8 @@ pub mod leases;
 pub mod migrations;
 mod mission_scope;
 mod model_selection_bindings;
+#[cfg(feature = "mysql")]
+pub mod mysql;
 pub mod objects;
 pub mod policies_secrets;
 pub mod projects_settings;
@@ -51,6 +54,7 @@ mod task_bundle;
 pub mod terminal_allocations;
 mod workflow_activation;
 mod workflow_draft;
+mod workflow_publication;
 mod workflow_run_creation;
 mod workflow_run_plan;
 mod workflow_run_projection;
@@ -64,8 +68,8 @@ pub use admission::{
     ActiveAdmission, AdmissionCandidate, AdmissionCommit, AdmissionDecision,
     AdmissionEligibilityObservation, AdmissionOutcome, AdmissionSnapshotToken, AdmissionUnit,
     AdmissionUrgency, ExecutionAdmissionSnapshot, ExecutionCheckpointObservation,
-    ExecutionCheckpointRequestRecord, ExecutionContinuation, WorkerLaunchPreparation,
-    WorkerProcessObservation,
+    ExecutionCheckpointRequestRecord, ExecutionContinuation, WorkerEntrySkill,
+    WorkerLaunchPreparation, WorkerProcessObservation, WorkerWorkflowTask,
 };
 pub use agent_creation::PreparedAgentCreation;
 pub use agent_from_task::AgentWorkflowPreparation;
@@ -97,6 +101,7 @@ pub use config::{
     NoopFaultInjector, SequentialUuidGenerator, StorageFaultInjector, StoreConfig, StoreCutpoint,
     SystemMonotonicClock, SystemUtcClock, WriteCriticality,
 };
+pub use daemon_recovery::{DaemonShutdownPhase, RecoveryProcessRow, RecoveryProcessVerdict};
 pub use error::StoreError;
 pub use events::{
     AffectedBackupEntry, DeadLetterItem, InboxApplyOutcome, MAX_OUTBOX_AGGREGATE_PARALLELISM,
@@ -202,6 +207,7 @@ pub use broker_phases::{
 
 pub use workflow_activation::WorkflowTaskActivationPlan;
 pub use workflow_draft::derived::{DerivedWorkflowDraftProjection, PreparedDerivedWorkflowDraft};
+pub use workflow_publication::PreparedWorkflowPublication;
 pub use workflow_run_creation::PreparedRunPublication;
 pub use workflow_run_projection::WorkflowRunProjection;
 pub use workflow_run_start::PreparedRunStart;

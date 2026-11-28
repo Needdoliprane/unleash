@@ -24,6 +24,7 @@ use crate::{
         verify_object_file_before_publish,
     },
     policies_secrets::{SubjectKind, ensure_subject_not_blocked_tx, require_human_decider},
+    workflow_publication::{self, RunPublicationProvenance},
     workflow_run_plan::{self, PlanSource, RunPlan, invalid},
 };
 
@@ -68,6 +69,8 @@ impl Request {
         &self,
         conn: &Connection,
         config: &StoreConfig,
+        schema_version: i64,
+        project: ProjectId,
         mission_revision: Revision,
     ) -> Result<Inputs, StoreError> {
         match self {
@@ -79,7 +82,13 @@ impl Request {
                     digest,
                 } = &request.source;
                 let workflow_version_id = workflow_run_plan::resolve_workflow_version(
-                    conn, config, id, *version, *digest,
+                    conn,
+                    config,
+                    schema_version,
+                    project,
+                    id,
+                    *version,
+                    *digest,
                 )?;
                 Ok(Inputs {
                     mission_id: request.mission_id,
@@ -112,15 +121,16 @@ pub struct PreparedRunPublication {
     inputs: Inputs,
     command_digest: Sha256Digest,
     plan: RunPlan,
+    source_provenance: Option<RunPublicationProvenance>,
     reference: PublishObjectReferenceRequest,
 }
 
 impl UnleashStore {
     /// Prepare a run from an exact published workflow and a revisioned mission scope document.
     ///
-    /// The Store resolves fixed slots from the visible published registry, retains
-    /// their versions, and keeps late slots unbound. Starting the run is a
-    /// separate transition.
+    /// Fixed slots use the catalogue retained by a revisioned publication.
+    /// Legacy workflow versions use the visible published registry. Late slots
+    /// stay unbound. Starting the run is a separate transition.
     ///
     /// # Errors
     /// Refuses an unavailable publication, inconsistent scope, ambiguous registry
@@ -136,7 +146,7 @@ impl UnleashStore {
         let request = decode_request(&envelope, &caller)?;
         let digest = compute_command_digest_v2(&envelope)?;
         let replay = || self.read_snapshot(|conn, _| replay(conn, &envelope, &caller, digest));
-        let (inputs, plan, epoch) = if let Some(receipt) = replay()? {
+        let (inputs, plan, epoch, source_provenance) = if let Some(receipt) = replay()? {
             return Ok(CommitOutcome::IdempotentReplay(receipt));
         } else {
             match self.resolve_run_plan(&envelope, &caller, &request) {
@@ -185,6 +195,7 @@ impl UnleashStore {
                         inputs,
                         command_digest: digest,
                         plan,
+                        source_provenance,
                         reference: PublishObjectReferenceRequest {
                             pin_id: handle.pin_id,
                             object_hash: hash,
@@ -250,7 +261,15 @@ impl UnleashStore {
         envelope: &CommandEnvelope,
         caller: &CallerAuthority,
         request: &Request,
-    ) -> Result<(Inputs, RunPlan, DaemonEpoch), StoreError> {
+    ) -> Result<
+        (
+            Inputs,
+            RunPlan,
+            DaemonEpoch,
+            Option<RunPublicationProvenance>,
+        ),
+        StoreError,
+    > {
         self.read_snapshot(|conn, _| {
             let daemon = read_daemon_state_conn(conn)?;
             let (project, mission_revision) = verify_target(
@@ -261,7 +280,19 @@ impl UnleashStore {
                 request.mission_id(),
                 request.expected_mission_revision(),
             )?;
-            let inputs = request.normalize(conn, self.config(), mission_revision)?;
+            let inputs = request.normalize(
+                conn,
+                self.config(),
+                daemon.schema_version,
+                project,
+                mission_revision,
+            )?;
+            let source_provenance = workflow_publication::read_run_provenance(
+                conn,
+                daemon.schema_version,
+                project,
+                &inputs.workflow_version_id,
+            )?;
             let plan = workflow_run_plan::resolve(
                 conn,
                 self.config(),
@@ -271,9 +302,10 @@ impl UnleashStore {
                     mission_revision: inputs.mission_revision,
                     workflow_version_id: &inputs.workflow_version_id,
                     scope_manifest_hash: inputs.scope_manifest_hash,
+                    publication: source_provenance.as_ref(),
                 },
             )?;
-            Ok((inputs, plan, daemon.daemon_epoch))
+            Ok((inputs, plan, daemon.daemon_epoch, source_provenance))
         })
     }
 }
@@ -420,6 +452,13 @@ pub(crate) fn commit_tx(
         SubjectKind::Actor,
         publication.caller.actor_id.as_str(),
         Some(project),
+    )?;
+    workflow_publication::revalidate_run_provenance(
+        tx,
+        daemon.schema_version,
+        project,
+        &inputs.workflow_version_id,
+        publication.source_provenance.as_ref(),
     )?;
     publication.plan.revalidate(tx)?;
     if let Some(predecessor) = inputs.predecessor_run_id {

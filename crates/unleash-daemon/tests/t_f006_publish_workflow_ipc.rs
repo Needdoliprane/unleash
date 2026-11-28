@@ -1,0 +1,1410 @@
+// SPDX-License-Identifier: Apache-2.0
+//! T-F006-009 / AC-F006-009 / REQ-COMP-009 — première publication révisionnée.
+//! T-F006-007 / REQ-COMP-007 — compilation sur un catalogue figé.
+
+#![expect(
+    clippy::expect_used,
+    reason = "Le témoin exige que les préconditions et les opérations de fixture réussissent"
+)]
+
+#[expect(
+    clippy::unwrap_used,
+    reason = "Les fixtures Store partagées exigent leurs données de préparation"
+)]
+#[path = "../../unleash-store/tests/support/workflow_run.rs"]
+mod workflow_run;
+
+use std::collections::HashSet;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+
+use serde_json::{Map, Value, json};
+use unleash_client::{ClientConfig, ClientError, UnleashClient};
+use unleash_daemon::{DaemonConfig, DaemonHandle, DaemonStartOutcome, UnleashDaemon};
+use unleash_domain::{
+    ActorId, AgentLevel, CommandId, DraftId, MissionId, ProjectId, RequestId, Revision, RunId,
+    Sequence, Sha256Digest,
+};
+use unleash_platform::{current_boot_identity, effective_uid};
+use unleash_protocol::workflow_validation::{
+    WorkflowCatalogueSnapshotRef, WorkflowValidationBounds, WorkflowValidationProfile,
+    WorkflowValidationStatus,
+};
+use unleash_protocol::{
+    ClientKind, CommandEnvelope, CommandReceipt, CreateRunSource, ErrorCode, EventCausation,
+    ProtocolVersion, QueryEnvelope, ReasonCode, ReceiptState, WorkflowValidationProjection,
+    canonical_sha256, canonicalize_to_vec,
+};
+use unleash_store::{
+    AggregateKind, CallerAuthority, CommandMutation, CommitCommandRequest, PrepareObjectRequest,
+    ReadEventsOutcome, StoreConfig, StoreError, UnleashStore, WriteCriticality,
+};
+use unleash_testkit::local_test_dir;
+use uuid::Uuid;
+
+const PROJECT: ProjectId = ProjectId::from_u128(0x6901);
+const DRAFT: DraftId = DraftId::from_u128(0x6902);
+const DERIVED_DRAFT: DraftId = DraftId::from_u128(0x6903);
+const REPORT: Uuid = Uuid::from_u128(0x6904);
+const WORKFLOW_ID: &str = "workflow.publication-fixture";
+const VERSION: u32 = 1;
+
+fn definition_fixture() -> Value {
+    // Le profil v1.1 autorise un workflow sans liaison de rôle ni opération.
+    json!({
+        "schema_version": WorkflowValidationProfile::V1_1,
+        "workflow_id": WORKFLOW_ID,
+        "version": VERSION,
+        "name": "Publication de fixture",
+        "description": "Définition locale sans lancement",
+        "model_policy": "forbidden",
+        "bindings": {},
+        "budget": {
+            "max_duration_seconds": 60,
+            "max_step_activations": 1,
+            "max_llm_calls": 0,
+            "max_output_tokens": 0,
+            "max_cost_microusd": 0,
+            "max_agent_executions": 0,
+            "max_concurrent_action_executions": 0
+        },
+        "body": {
+            "id": "stop",
+            "kind": "fail",
+            "code": "FIXTURE",
+            "message": "Fin locale de fixture"
+        },
+        "completion": { "success_when": { "op": "exists", "path": "/facts/done" } }
+    })
+}
+
+fn fixture_store_config(root: &Path) -> StoreConfig {
+    let mut config = StoreConfig::new(root);
+    config.owner_uid = effective_uid();
+    current_boot_identity()
+        .expect("identité de boot de la fixture")
+        .as_str()
+        .clone_into(&mut config.boot_identity);
+    config
+}
+
+fn fixture_payload(value: Value) -> Map<String, Value> {
+    serde_json::from_value(value).expect("payload objet de fixture")
+}
+
+fn seed_command(
+    store: &UnleashStore,
+    command: u128,
+    verb: &str,
+    aggregate_id: Uuid,
+    payload: Value,
+) -> CommandEnvelope {
+    CommandEnvelope {
+        protocol_version: ProtocolVersion,
+        request_id: RequestId::from_u128(command),
+        command_id: CommandId::from_u128(command),
+        authority_generation: store
+            .active_authority_generation()
+            .expect("lignée du Store"),
+        actor_ref: None,
+        project_id: Some(PROJECT),
+        aggregate_id,
+        expected_revision: Revision::INITIAL,
+        command_type: verb.to_owned(),
+        payload: fixture_payload(payload),
+    }
+}
+
+fn seed_request(
+    actor: &ActorId,
+    envelope: CommandEnvelope,
+    target_aggregate: AggregateKind,
+    mutation: CommandMutation,
+) -> CommitCommandRequest {
+    CommitCommandRequest {
+        actor_id: actor.clone(),
+        envelope,
+        target_aggregate,
+        operation_id: None,
+        receipt_state: ReceiptState::Completed,
+        result_ref: None,
+        retention_days_override: None,
+        fence_assertion: None,
+        mutation,
+        events: Vec::new(),
+        capacity_reservations: Vec::new(),
+        budget_reservations: Vec::new(),
+    }
+}
+
+fn seed_project(store: &UnleashStore, actor: &ActorId) {
+    let name = "F006 publication";
+    let create_project = seed_command(
+        store,
+        0x6910,
+        "CreateProject",
+        PROJECT.as_uuid(),
+        json!({"name": name, "weight": 1}),
+    );
+    store
+        .commit_command(seed_request(
+            actor,
+            create_project,
+            AggregateKind::Project,
+            CommandMutation::CreateProject {
+                project_id: PROJECT,
+                name: name.to_owned(),
+                weight: 1,
+            },
+        ))
+        .expect("projet de fixture engagé");
+}
+
+fn seed_project_and_draft(store: &UnleashStore, actor: &ActorId, text: &str) {
+    seed_project(store, actor);
+    let create_draft = seed_command(
+        store,
+        0x6911,
+        "CreateWorkflowDraft",
+        DRAFT.as_uuid(),
+        json!({"source": {"kind": "text", "text": text}}),
+    );
+    let outcome = store
+        .commit_command(seed_request(
+            actor,
+            create_draft,
+            AggregateKind::WorkflowDraft,
+            CommandMutation::CreateWorkflowDraft {
+                draft_id: DRAFT,
+                project_id: PROJECT,
+                text_utf8: text.as_bytes().to_vec(),
+            },
+        ))
+        .expect("brouillon de fixture engagé");
+    assert_eq!(outcome.receipt().new_revision, Revision::new(1));
+}
+
+fn seed_validated_draft(root: &Path, catalogue: &Value) -> (WorkflowValidationProjection, Vec<u8>) {
+    let store = UnleashStore::open(fixture_store_config(root)).expect("Store de fixture");
+    let actor = ActorId::new(format!("uid:{}", effective_uid())).expect("acteur local de fixture");
+    store
+        .register_principal(actor.as_str(), "user", actor.as_str())
+        .expect("principal local de fixture");
+    let definition = definition_fixture();
+    let text = serde_json::to_string_pretty(&definition).expect("texte du brouillon");
+    let normalized = canonicalize_to_vec(&definition).expect("définition normalisée JCS");
+    let decoded = unleash_harness::ast::decode(&normalized).expect("définition v1.1 décodable");
+    assert_eq!(decoded.workflow_id().as_str(), WORKFLOW_ID);
+    seed_project_and_draft(&store, &actor, &text);
+
+    // Le rapport valide est un résultat de fixture. Ce workflow n’épingle aucune dépendance.
+    let manifest = canonicalize_to_vec(catalogue).expect("manifeste JCS de fixture");
+    let digest = Sha256Digest::from_bytes(&normalized);
+    let report = WorkflowValidationProjection {
+        schema_version: 1,
+        project_id: PROJECT,
+        validation_report_id: REPORT,
+        draft_id: DRAFT,
+        draft_revision: Revision::new(1),
+        draft_digest: Sha256Digest::from_bytes(text.as_bytes()),
+        catalogue_snapshot_ref: WorkflowCatalogueSnapshotRef {
+            schema_version: 1,
+            digest: Sha256Digest::from_bytes(&manifest),
+        },
+        compiler_version: env!("CARGO_PKG_VERSION").to_owned(),
+        workflow_profile: Some(WorkflowValidationProfile::V1_1),
+        status: WorkflowValidationStatus::Valid,
+        diagnostics: Vec::new(),
+        diagnostics_truncated: false,
+        bounds: Some(WorkflowValidationBounds {
+            activation_upper_bound: 1,
+            max_step_activations: 1,
+            max_agent_executions: 0,
+            max_concurrent_action_executions: 0,
+        }),
+        required_capabilities: Some(Vec::new()),
+        normalized_digest: Some(digest),
+    };
+    assert_ne!(report.draft_digest, digest);
+    record_report_fixture(&store, &actor, 0x6912, &report, manifest, &normalized);
+    store.shutdown().expect("fermer le Store de préparation");
+    (report, normalized)
+}
+
+fn record_report_fixture(
+    store: &UnleashStore,
+    actor: &ActorId,
+    command_id: u128,
+    report: &WorkflowValidationProjection,
+    manifest: Vec<u8>,
+    normalized: &[u8],
+) {
+    let digest = report
+        .normalized_digest
+        .expect("digest normalisé de la fixture");
+    let report_id = report.validation_report_id;
+    let aggregate = AggregateKind::WorkflowValidationReport;
+    let prepared = store
+        .prepare_object(PrepareObjectRequest {
+            object_hash: digest,
+            byte_length: u64::try_from(normalized.len()).expect("longueur de fixture"),
+            media_type: "application/json".to_owned(),
+            owner_kind: aggregate.as_str().to_owned(),
+            owner_id: report_id.to_string(),
+        })
+        .expect("préparer les octets à retenir");
+    store
+        .write_prepared_object_bytes(&prepared, normalized)
+        .expect("écrire les octets normalisés");
+    let validate = seed_command(
+        store,
+        command_id,
+        "ValidateWorkflowDraft",
+        report_id,
+        json!({
+            "draft_id": report.draft_id,
+            "draft_revision": report.draft_revision,
+            "catalogue_snapshot_ref": null
+        }),
+    );
+    let result_ref = format!("workflow-validation:{report_id}");
+    let mut request = seed_request(
+        actor,
+        validate,
+        aggregate,
+        CommandMutation::RecordWorkflowValidation {
+            report: Box::new(report.clone()),
+            catalogue_manifest_jcs: manifest,
+        },
+    );
+    request.result_ref = Some(result_ref);
+    store
+        .record_workflow_validation_with_normalized_object(request, prepared)
+        .expect("engager le rapport et la référence CAS par le Store");
+}
+
+fn version_source(digest: Sha256Digest) -> CreateRunSource {
+    CreateRunSource::WorkflowVersion {
+        id: WORKFLOW_ID.to_owned(),
+        version: VERSION,
+        digest,
+    }
+}
+
+async fn publish_and_derive(
+    client: &mut UnleashClient,
+    report: &WorkflowValidationProjection,
+    digest: Sha256Digest,
+) -> Result<CommandReceipt, ClientError> {
+    let mut publish: CommandEnvelope = serde_json::from_str(include_str!(
+        "../../../.claude/examples/ipc-publish-workflow-version.json"
+    ))
+    .expect("exemple wire de publication");
+    publish.authority_generation = client.hello().authority_generation;
+    publish.project_id = Some(report.project_id);
+    publish.aggregate_id = report.draft_id.as_uuid();
+    publish.expected_revision = report.draft_revision;
+    publish.payload = fixture_payload(json!({
+        "draft_id": report.draft_id,
+        "draft_revision": report.draft_revision,
+        "validation_report_id": report.validation_report_id,
+        "normalized_digest": digest,
+        "workflow_id": WORKFLOW_ID,
+        "expected_previous_version": 0
+    }));
+
+    let published = client.send_command(&publish).await?;
+    assert_eq!(published.state, ReceiptState::Completed);
+    assert_eq!(published.command_id, publish.command_id);
+    assert_eq!(published.aggregate_id, publish.aggregate_id);
+    let publication_ref = published
+        .result_ref
+        .as_deref()
+        .expect("référence de version");
+    assert!(!publication_ref.is_empty());
+
+    let read = client
+        .get_command_receipt(RequestId::from_u128(0x6913), publish.command_id)
+        .await?;
+    assert_eq!(read.receipt, published);
+    assert_eq!(read.authority_generation, publish.authority_generation);
+
+    publish.request_id = RequestId::from_u128(0x6914);
+    assert_eq!(client.send_command(&publish).await?, published);
+
+    let mut stale = publish.clone();
+    stale.request_id = RequestId::from_u128(0x6915);
+    stale.command_id = CommandId::from_u128(0x6915);
+    let refused = client.send_command(&stale).await;
+    assert!(
+        matches!(&refused, Err(ClientError::Remote(error))
+            if error.code == ErrorCode::RevisionConflict
+                && error.reason_code == Some(ReasonCode::PublicationConflict)),
+        "une nouvelle commande avec l'ancien numéro doit être refusée : {refused:?}"
+    );
+
+    let mut changed = publish.clone();
+    changed.request_id = RequestId::from_u128(0x6916);
+    let _ = changed
+        .payload
+        .insert("expected_previous_version".to_owned(), 1.into());
+    let refused = client.send_command(&changed).await;
+    assert!(
+        matches!(&refused, Err(ClientError::Remote(error))
+            if error.code == ErrorCode::IdempotencyConflict),
+        "le reçu historique ne couvre pas une autre intention : {refused:?}"
+    );
+
+    let mut derive: CommandEnvelope = serde_json::from_str(include_str!(
+        "../../../.claude/examples/ipc-create-workflow-version-draft.json"
+    ))
+    .expect("exemple wire de dérivation");
+    derive.authority_generation = publish.authority_generation;
+    derive.project_id = publish.project_id;
+    derive.aggregate_id = DERIVED_DRAFT.as_uuid();
+    derive.payload = fixture_payload(json!({"source": version_source(digest)}));
+    let derived = client.send_command(&derive).await?;
+    assert_eq!(derived.state, ReceiptState::Completed);
+    assert_eq!(derived.aggregate_id, DERIVED_DRAFT.as_uuid());
+    assert_eq!(derived.new_revision, Revision::new(1));
+    Ok(published)
+}
+
+fn assert_published_bytes(
+    root: &Path,
+    digest: Sha256Digest,
+    normalized: &[u8],
+    published: &CommandReceipt,
+) {
+    let store = UnleashStore::open(fixture_store_config(root)).expect("rouvrir le Store");
+    let projects = HashSet::from([PROJECT]);
+    let snapshot = store
+        .get_derived_workflow_draft_snapshot(DERIVED_DRAFT, PROJECT, Some(&projects))
+        .expect("relire la version exacte depuis le brouillon dérivé");
+    assert_eq!(snapshot.value.source, version_source(digest));
+    assert_eq!(snapshot.value.draft.project_id, PROJECT);
+    assert_eq!(snapshot.value.draft.draft_id, DERIVED_DRAFT);
+    assert_eq!(snapshot.value.draft.revision, Revision::new(1));
+    assert_eq!(snapshot.value.draft.text_hash, digest);
+    assert_eq!(snapshot.value.draft.text.as_bytes(), normalized);
+    assert_eq!(snapshot.cursor.stream_id, published.event_cursor.stream_id);
+    assert!(snapshot.cursor.sequence >= published.event_cursor.sequence);
+    assert_publication_event(&store, published, digest);
+    store.shutdown().expect("fermer le Store de relecture");
+}
+
+#[expect(clippy::panic, reason = "Le témoin exige un seul événement engagé")]
+fn assert_publication_event(store: &UnleashStore, receipt: &CommandReceipt, digest: Sha256Digest) {
+    let events = store
+        .read_events(receipt.event_cursor.stream_id, Sequence::new(0), 32, None)
+        .expect("lecture du flux isolé de fixture");
+    let ReadEventsOutcome::Events { events, .. } = events else {
+        panic!("la fixture doit conserver son flux de publication");
+    };
+    let publications = events
+        .iter()
+        .filter(|event| event.event_type == "WorkflowVersionPublished")
+        .collect::<Vec<_>>();
+    let [event] = publications.as_slice() else {
+        panic!("une seule version publiée est attendue : {publications:?}");
+    };
+    assert_eq!(event.project_id, Some(PROJECT));
+    assert_eq!(event.command_id, Some(receipt.command_id));
+    assert_eq!(
+        event.causation,
+        EventCausation::from_command_receipt(receipt.receipt_id)
+    );
+    assert_eq!(event.sequence, receipt.event_cursor.sequence);
+    assert_eq!(event.payload.get("workflow_id"), Some(&json!(WORKFLOW_ID)));
+    assert_eq!(event.payload.get("version"), Some(&json!(VERSION)));
+    assert_eq!(event.payload.get("normalized_digest"), Some(&json!(digest)));
+    assert_eq!(
+        receipt.result_ref,
+        Some(format!("workflow-version:{}", event.aggregate_id))
+    );
+}
+
+#[expect(
+    clippy::panic,
+    reason = "Le témoin exige un daemon prêt sur son socket privé"
+)]
+async fn start_fixture_daemon(config: DaemonConfig) -> (DaemonHandle, UnleashClient) {
+    let DaemonStartOutcome::Started(daemon) = UnleashDaemon::start(config)
+        .await
+        .expect("démarrer le daemon de fixture")
+    else {
+        panic!("une instance de fixture prête est attendue");
+    };
+    let client = UnleashClient::connect(ClientConfig::new(
+        daemon.socket_path().to_owned(),
+        ClientKind::Cli,
+        "0.1.0",
+    ))
+    .await
+    .expect("ouvrir le socket de fixture");
+    (daemon, client)
+}
+
+async fn assert_publication(catalogue: Value) {
+    let rendezvous = local_test_dir("f006-publish-rdv").expect("répertoire de socket de fixture");
+    tokio::fs::set_permissions(rendezvous.path(), std::fs::Permissions::from_mode(0o700))
+        .await
+        .expect("protéger le répertoire de rendez-vous");
+    let data = local_test_dir("f006-publish-data").expect("données isolées de fixture");
+    let data_root = data.path().to_path_buf();
+    let seed_root = data_root.clone();
+    let (report, normalized) =
+        tokio::task::spawn_blocking(move || seed_validated_draft(&seed_root, &catalogue))
+            .await
+            .expect("préparation durable du brouillon et de son rapport");
+    let digest = Sha256Digest::from_bytes(&normalized);
+
+    let (daemon, mut client) = start_fixture_daemon(DaemonConfig {
+        data_root: Some(data_root.clone()),
+        rendezvous_dir: Some(rendezvous.path().to_path_buf()),
+        ..DaemonConfig::default()
+    })
+    .await;
+
+    let published = publish_and_derive(&mut client, &report, digest).await;
+    drop(client);
+    daemon
+        .shutdown_graceful("F006 publication")
+        .await
+        .expect("arrêter le daemon de fixture");
+    let published = published.expect("PublishWorkflowVersion engage la première version valide");
+
+    tokio::task::spawn_blocking(move || {
+        assert_published_bytes(&data_root, digest, &normalized, &published);
+    })
+    .await
+    .expect("vérification des octets publiés après réouverture");
+}
+
+#[tokio::test]
+async fn t_f006_009_publishes_the_exact_validated_version_and_reuses_its_receipt() {
+    assert_publication(json!({
+        "schema_version": 1,
+        "profiles": [WorkflowValidationProfile::V1_1],
+    }))
+    .await;
+}
+
+#[tokio::test]
+async fn t_f006_009_accepts_an_explicitly_empty_dependency_manifest() {
+    assert_publication(json!({
+        "schema_version": 1,
+        "profiles": [WorkflowValidationProfile::V1_1],
+        "versions": [],
+    }))
+    .await;
+}
+
+#[tokio::test]
+async fn t_f006_009_publishes_forbidden_v1_1_root_fail_for_create_run() {
+    let definition = forbidden_root_fail_definition();
+    let text = serde_json::to_string_pretty(&definition).expect("texte source du brouillon");
+    let draft_digest = Sha256Digest::from_bytes(text.as_bytes());
+    let normalized = canonicalize_to_vec(&definition).expect("octets JCS attendus");
+    let digest = Sha256Digest::from_bytes(&normalized);
+    assert_ne!(draft_digest, digest);
+    let decoded =
+        unleash_harness::ast::decode(&normalized).expect("définition v1.1 de fixture décodable");
+    assert_eq!(decoded.workflow_id().as_str(), WORKFLOW_ID);
+
+    let rendezvous = local_test_dir("f006-root-fail-rdv").expect("socket de fixture");
+    tokio::fs::set_permissions(rendezvous.path(), std::fs::Permissions::from_mode(0o700))
+        .await
+        .expect("protéger le rendez-vous de fixture");
+    let data = local_test_dir("f006-root-fail-data").expect("données de fixture");
+    let data_root = data.path().to_path_buf();
+    let seed_root = data_root.clone();
+    let mut create =
+        tokio::task::spawn_blocking(move || prepare_manual_draft_command(&seed_root, &text))
+            .await
+            .expect("préparer le projet de fixture");
+
+    let (daemon, mut client) = start_fixture_daemon(DaemonConfig {
+        data_root: Some(data_root.clone()),
+        rendezvous_dir: Some(rendezvous.path().to_path_buf()),
+        ..DaemonConfig::default()
+    })
+    .await;
+    create.authority_generation = client.hello().authority_generation;
+    let created = client
+        .send_command(&create)
+        .await
+        .expect("CreateWorkflowDraft engage le texte manuel");
+    assert_eq!(created.state, ReceiptState::Completed);
+    assert_eq!(created.aggregate_id, DRAFT.as_uuid());
+    assert_eq!(created.new_revision, Revision::new(1));
+
+    let report_id = Uuid::from_u128(0x69b1);
+    let report = validate_and_read_catalogue_report(&mut client, 0x69b1, report_id, None)
+        .await
+        .expect("ValidateWorkflowDraft valide le fail racine v1.1 sur catalogue vide");
+    assert_eq!(report.status, WorkflowValidationStatus::Valid);
+    assert_eq!(
+        report.workflow_profile,
+        Some(WorkflowValidationProfile::V1_1)
+    );
+    assert_eq!(report.project_id, PROJECT);
+    assert_eq!(report.validation_report_id, report_id);
+    assert_eq!(report.draft_id, DRAFT);
+    assert_eq!(report.draft_revision, created.new_revision);
+    assert_eq!(report.draft_digest, draft_digest);
+    assert_eq!(report.normalized_digest, Some(digest));
+    assert!(
+        report
+            .required_capabilities
+            .as_ref()
+            .is_some_and(Vec::is_empty)
+    );
+    assert_eq!(
+        report.bounds,
+        Some(WorkflowValidationBounds {
+            activation_upper_bound: 1,
+            max_step_activations: 1,
+            max_agent_executions: 0,
+            max_concurrent_action_executions: 0,
+        })
+    );
+    assert!(report.diagnostics.is_empty());
+
+    let frozen_report = validate_and_read_catalogue_report(
+        &mut client,
+        0x69b6,
+        Uuid::from_u128(0x69b6),
+        Some(report.catalogue_snapshot_ref),
+    )
+    .await
+    .expect("revalider avec le manifeste exact");
+    assert_eq!(
+        frozen_report,
+        WorkflowValidationProjection {
+            validation_report_id: Uuid::from_u128(0x69b6),
+            ..report.clone()
+        }
+    );
+
+    let published = publish_and_derive(&mut client, &report, digest)
+        .await
+        .expect("PublishWorkflowVersion engage la version v1.1 validée");
+    assert_run_starts_from_publication(&mut client, create, &published, digest).await;
+    drop(client);
+    daemon
+        .shutdown_graceful("F006 publication du fail racine")
+        .await
+        .expect("arrêter le daemon de fixture");
+
+    tokio::task::spawn_blocking(move || {
+        assert_retained_catalogue_has_no_dependencies(&data_root, report.catalogue_snapshot_ref);
+        assert_published_bytes(&data_root, digest, &normalized, &published);
+    })
+    .await
+    .expect("relire le catalogue et les octets publiés");
+}
+
+fn forbidden_root_fail_definition() -> Value {
+    let mut definition = definition_fixture();
+    let fields = definition.as_object_mut().expect("définition objet");
+    let _ = fields.insert(
+        "body".to_owned(),
+        json!({
+            "id": "root",
+            "kind": "fail",
+            "code": "FIXTURE_FAIL",
+            "message": "Échec local de fixture",
+        }),
+    );
+    let _ = fields.insert(
+        "completion".to_owned(),
+        json!({"success_when": {"op": "exists", "path": "/results/root/status"}}),
+    );
+    definition
+}
+
+fn prepare_manual_draft_command(root: &Path, text: &str) -> CommandEnvelope {
+    let store = UnleashStore::open(fixture_store_config(root)).expect("Store de fixture");
+    let actor = ActorId::new(format!("uid:{}", effective_uid())).expect("acteur local de fixture");
+    store
+        .register_principal(actor.as_str(), "user", actor.as_str())
+        .expect("principal local de fixture");
+    seed_project(&store, &actor);
+    assert!(
+        store
+            .read_workflow_validation_registry_entries(PROJECT)
+            .expect("registre du projet de fixture")
+            .is_empty()
+    );
+    let command = seed_command(
+        &store,
+        0x69b0,
+        "CreateWorkflowDraft",
+        DRAFT.as_uuid(),
+        json!({"source": {"kind": "text", "text": text}}),
+    );
+    store.shutdown().expect("fermer le Store de préparation");
+    command
+}
+
+fn assert_retained_catalogue_has_no_dependencies(
+    root: &Path,
+    reference: WorkflowCatalogueSnapshotRef,
+) {
+    let store = UnleashStore::open(fixture_store_config(root)).expect("Store de relecture");
+    let manifest = store
+        .read_workflow_validation_catalogue_manifest(PROJECT, reference, None)
+        .expect("catalogue du rapport durable");
+    assert_eq!(Sha256Digest::from_bytes(&manifest), reference.digest);
+    let manifest: Map<String, Value> =
+        serde_json::from_slice(&manifest).expect("manifeste objet de fixture");
+    assert_eq!(
+        manifest.get("profiles"),
+        Some(&json!(["unleash.workflow.v1", "unleash.workflow.v1.1"]))
+    );
+    if let Some(versions) = manifest.get("versions") {
+        assert_eq!(versions, &json!([]));
+    }
+    store.shutdown().expect("fermer le Store de relecture");
+}
+
+async fn assign_publication_fixture_mission(
+    client: &mut UnleashClient,
+    draft: &CommandEnvelope,
+) -> (MissionId, Sha256Digest) {
+    let mission = MissionId::from_u128(0x69b3);
+    let assign = CommandEnvelope {
+        request_id: RequestId::from_u128(0x69b3),
+        command_id: CommandId::from_u128(0x69b3),
+        aggregate_id: mission.as_uuid(),
+        command_type: "AssignMission".to_owned(),
+        payload: fixture_payload(json!({
+            "completion_policy": "mechanical",
+            "scopes": {"implementation": {"kind": "project", "revision": 1}},
+        })),
+        ..draft.clone()
+    };
+    let assigned = client
+        .send_command(&assign)
+        .await
+        .expect("AssignMission engage le mandat de fixture");
+    let scope: Sha256Digest = assigned
+        .result_ref
+        .as_deref()
+        .and_then(|reference| reference.strip_prefix("mission-scope:"))
+        .expect("référence du mandat engagé")
+        .parse()
+        .expect("empreinte du mandat");
+    (mission, scope)
+}
+
+async fn assert_run_starts_from_publication(
+    client: &mut UnleashClient,
+    draft: CommandEnvelope,
+    published: &CommandReceipt,
+    digest: Sha256Digest,
+) {
+    let (mission, scope) = assign_publication_fixture_mission(client, &draft).await;
+    let run = RunId::from_u128(0x69b4);
+    let create = CommandEnvelope {
+        request_id: RequestId::from_u128(0x69b4),
+        command_id: CommandId::from_u128(0x69b4),
+        aggregate_id: run.as_uuid(),
+        command_type: "CreateRun".to_owned(),
+        payload: fixture_payload(json!({
+            "mission_id": mission,
+            "source": version_source(digest),
+            "purpose": "operational",
+            "predecessor_run_id": null,
+            "selection_reason": "Préparer le run de la version locale publiée",
+            "scope_ref": scope,
+        })),
+        ..draft
+    };
+    let created = client
+        .send_command(&create)
+        .await
+        .expect("CreateRun prépare la version publiée");
+    assert_eq!(created.state, ReceiptState::Completed);
+    assert_eq!(created.aggregate_id, run.as_uuid());
+    assert_eq!(created.new_revision, Revision::new(1));
+    assert_eq!(created.result_ref, Some(format!("workflow-run:{run}")));
+    let query = QueryEnvelope {
+        protocol_version: ProtocolVersion,
+        request_id: RequestId::from_u128(0x69b5),
+        query_type: "GetRun".to_owned(),
+        project_id: create.project_id,
+        payload: fixture_payload(json!({"run_id": run})),
+    };
+    let read = client
+        .query(&query)
+        .await
+        .expect("GetRun relit le run préparé");
+    let cursor = read.watermark.expect("curseur du run préparé");
+    assert_eq!(cursor.stream_id, created.event_cursor.stream_id);
+    assert!(cursor.sequence >= created.event_cursor.sequence);
+    let version_id = published
+        .result_ref
+        .as_deref()
+        .and_then(|reference| reference.strip_prefix("workflow-version:"))
+        .expect("identité de la version publiée");
+    assert_eq!(read.result.get("run_id"), Some(&json!(run)));
+    assert_eq!(read.result.get("project_id"), Some(&json!(PROJECT)));
+    assert_eq!(read.result.get("mission_id"), Some(&json!(mission)));
+    assert_eq!(read.result.get("state"), Some(&json!("prepared")));
+    assert_eq!(
+        read.result.get("workflow_version_id"),
+        Some(&json!(version_id))
+    );
+    assert_eq!(read.result.get("definition_hash"), Some(&json!(digest)));
+
+    let start = CommandEnvelope {
+        request_id: RequestId::from_u128(0x69b8),
+        command_id: CommandId::from_u128(0x69b8),
+        expected_revision: created.new_revision,
+        command_type: "StartRun".to_owned(),
+        payload: Map::new(),
+        ..create
+    };
+    let started = client
+        .send_command(&start)
+        .await
+        .expect("démarrer le fail publié");
+    assert_eq!(started.state, ReceiptState::Completed);
+    assert_eq!(started.new_revision, Revision::new(2));
+    let failed = client
+        .query(&QueryEnvelope {
+            request_id: RequestId::from_u128(0x69b9),
+            ..query
+        })
+        .await
+        .expect("GetRun relit l’échec durable");
+    assert_eq!(failed.result.get("state"), Some(&json!("failed")));
+    assert_eq!(
+        failed.result.get("workflow_version_id"),
+        Some(&json!(version_id))
+    );
+    assert_eq!(failed.result.get("definition_hash"), Some(&json!(digest)));
+    assert_eq!(
+        client
+            .send_command(&start)
+            .await
+            .expect("rejouer le démarrage"),
+        started
+    );
+}
+
+// Le producteur de validation complet n'est pas requis pour exercer son manifeste retenu.
+fn definition_with_local_contract() -> Value {
+    let mut definition: Value = serde_json::from_str(include_str!(
+        "../../../.claude/examples/merge-only-workflow.json"
+    ))
+    .expect("workflow v1 de fixture");
+    let task = definition
+        .pointer("/body/steps/0")
+        .expect("tâche du workflow v1 de fixture")
+        .clone();
+    let fields = definition.as_object_mut().expect("définition objet");
+    let _ = fields.insert("workflow_id".to_owned(), WORKFLOW_ID.into());
+    let _ = fields.insert("body".to_owned(), task);
+    let _ = fields.insert(
+        "bindings".to_owned(),
+        json!({"developer": {"mode": "fixed", "role": {"id": "role.publication", "version": 2}}}),
+    );
+    let _ = fields.insert(
+        "completion".to_owned(),
+        json!({"success_when": {"op": "eq", "path": "/results/develop/outputs/ok", "value": true}}),
+    );
+    definition
+}
+
+fn fixture_contract_profile(version: u64) -> (Value, Value, Value, Value) {
+    let input = json!({
+        "type": "object",
+        "required": ["change_request", "base_snapshot"],
+        "properties": {"change_request": {"type": "string"}, "base_snapshot": {"type": "string"}}
+    });
+    let output = json!({
+        "type": "object",
+        "required": ["ok"],
+        "properties": {"ok": {"type": "boolean"}}
+    });
+    let rule = json!({
+        "id": "output-shape",
+        "validator": "json_schema",
+        "phase": "completion",
+        "severity": "required",
+        "on_unknown": "block",
+        "parameters": {"target": "output"}
+    });
+    let hash = |value: &Value| canonical_sha256(value).expect("empreinte RFC 8785").hex();
+    let profile = json!({
+        "schema_version": "unleash.contract-profile.v1",
+        "profile_id": "contract.publication",
+        "version": version,
+        "canonicalization": "RFC8785",
+        "input_schema_sha256": hash(&input),
+        "output_schema_sha256": hash(&output),
+        "required_rules": [{"id": "output-shape", "sha256": hash(&rule)}],
+        "allowed_extension_validators": [],
+        "execution_versions": {
+            "compiler": {"id": "workflow-compiler", "version": 1},
+            "evaluator": {"id": "contract-evaluator", "version": 1},
+            "validator_catalog": {"id": "validator-catalog", "version": 2}
+        }
+    });
+    let contract =
+        json!({"contract_id": "contract.publication", "version": version, "rules": [rule]});
+    (input, output, contract, profile)
+}
+
+#[derive(Clone, Copy)]
+enum FixtureSkillContract {
+    Embedded,
+    LegacyProfile,
+}
+
+fn publish_fixture_registry_pin(
+    fixture: &workflow_run::Fixture,
+    actor: &ActorId,
+    (kind, id): (&str, &str),
+    (key, version): (&str, u64),
+    (scope_kind, scope_owner, scope): (&str, &str, &Value),
+    document: &Value,
+) -> Value {
+    let seed_version = u32::try_from(version).unwrap_or(u32::MAX);
+    let digest = workflow_run::publish_scoped_fixture_version(
+        fixture,
+        actor.as_str(),
+        kind,
+        (scope_kind, scope_owner),
+        id,
+        (key, seed_version),
+        document,
+    );
+    if u64::from(seed_version) != version {
+        // Le helper partagé accepte u32. Ajuster ses métadonnées avant tout lecteur de la fixture.
+        let sqlite_version =
+            i64::try_from(version).expect("version de registre représentable dans SQLite");
+        let seed_key = key.to_owned();
+        let updated = fixture
+            .store
+            .execute_in_writer_tx(WriteCriticality::Normal, move |tx, _| {
+                Ok(tx.execute(
+                    "UPDATE registry_versions SET version = ?1
+                     WHERE registry_version_id = ?2 AND version = ?3",
+                    rusqlite::params![sqlite_version, seed_key, seed_version],
+                )?)
+            })
+            .expect("préparer la version de registre supérieure à u32");
+        assert_eq!(updated, 1);
+    }
+    json!({
+        "entry_kind": kind,
+        "entry_id": id,
+        "registry_version_id": key,
+        "version": version,
+        "scope": scope,
+        "content_hash": digest
+    })
+}
+
+fn publish_contract_fixture(
+    fixture: &workflow_run::Fixture,
+    actor: &ActorId,
+    entry_contract: FixtureSkillContract,
+    contract_version: u64,
+) -> (Value, Value, [Value; 2]) {
+    let owner = PROJECT.to_string();
+    let project = json!({"kind": "project", "owner_id": PROJECT});
+    let global = json!({"kind": "global", "owner_id": null});
+    let skill_ref = json!({"id": "skill.publication", "version": 2, "scope": project});
+    let contract_ref =
+        json!({"id": "contract.publication", "version": contract_version, "scope": global});
+    let role = json!({
+        "schema_version": "unleash.role.v1",
+        "role_id": "role.publication",
+        "version": 2,
+        "level": "N",
+        "scope": project,
+        "entry_skill": skill_ref,
+        "skills": [skill_ref],
+        "contracts": [contract_ref],
+        "requested_capabilities": [],
+        "model_policy": {"required_capabilities": [], "fallback_allowed": false},
+        "scope_policy": {"worktree_required": false}
+    });
+    let (input, output, contract, profile) = fixture_contract_profile(contract_version);
+    let (contract_field, descriptor) = match entry_contract {
+        FixtureSkillContract::Embedded => ("contract", contract),
+        FixtureSkillContract::LegacyProfile => ("contract_profile", contract_ref),
+    };
+    let skill = json!({
+        "schema_version": "unleash.skill.v1",
+        "skill_id": "skill.publication",
+        "version": 2,
+        "scope": project,
+        "input_schema": input,
+        "output_schema": output,
+        (contract_field): descriptor,
+        "requested_capabilities": [],
+        "tools": [],
+        "resources": [],
+        "acl": {"requested_grants": []},
+        "evaluation_policy": {"judge_policy": "none"}
+    });
+
+    let role = publish_fixture_registry_pin(
+        fixture,
+        actor,
+        ("role", "role.publication"),
+        ("publication-role-v2", 2),
+        ("project", owner.as_str(), &project),
+        &role,
+    );
+    let skill = publish_fixture_registry_pin(
+        fixture,
+        actor,
+        ("skill", "skill.publication"),
+        ("publication-skill-v2", 2),
+        ("project", owner.as_str(), &project),
+        &skill,
+    );
+    let global_key = format!("publication-contract-global-v{contract_version}");
+    let expected = publish_fixture_registry_pin(
+        fixture,
+        actor,
+        ("contract", "contract.publication"),
+        (&global_key, contract_version),
+        ("global", "global", &global),
+        &profile,
+    );
+    // Les mêmes octets sont publiés sous deux portées autorisées, avec deux clés distinctes.
+    let project_key = format!("publication-contract-project-v{contract_version}");
+    let homonym = publish_fixture_registry_pin(
+        fixture,
+        actor,
+        ("contract", "contract.publication"),
+        (&project_key, contract_version),
+        ("project", owner.as_str(), &project),
+        &profile,
+    );
+    assert_eq!(expected.get("content_hash"), homonym.get("content_hash"));
+    (role, skill, [expected, homonym])
+}
+
+fn publication_catalogue(versions: &[Value]) -> Vec<u8> {
+    canonicalize_to_vec(&json!({
+        "schema_version": 1,
+        "profiles": [WorkflowValidationProfile::V1],
+        "versions": versions,
+    }))
+    .expect("manifeste canonique de fixture")
+}
+
+fn submit_fixture_publication(
+    store: &UnleashStore,
+    caller: &CallerAuthority,
+    report: &WorkflowValidationProjection,
+    command_id: u128,
+) -> Result<CommandReceipt, StoreError> {
+    let mut command = seed_command(
+        store,
+        command_id,
+        "PublishWorkflowVersion",
+        report.draft_id.as_uuid(),
+        json!({
+            "draft_id": report.draft_id,
+            "draft_revision": report.draft_revision,
+            "validation_report_id": report.validation_report_id,
+            "normalized_digest": report.normalized_digest,
+            "workflow_id": WORKFLOW_ID,
+            "expected_previous_version": 0
+        }),
+    );
+    command.expected_revision = report.draft_revision;
+    let projects = HashSet::from([report.project_id]);
+    store
+        .publish_workflow_version(command, caller.clone(), Some(&projects))
+        .map(|outcome| outcome.receipt().clone())
+}
+
+fn seed_contract_draft(store: &UnleashStore, actor: &ActorId) -> (Sha256Digest, Vec<u8>) {
+    let definition = definition_with_local_contract();
+    let text = serde_json::to_string_pretty(&definition).expect("texte du workflow v1");
+    let normalized = canonicalize_to_vec(&definition).expect("octets JCS exacts");
+    let decoded = unleash_harness::ast::decode(&normalized).expect("workflow v1 de fixture valide");
+    assert_eq!(decoded.workflow_id().as_str(), WORKFLOW_ID);
+    seed_project_and_draft(store, actor, &text);
+    (Sha256Digest::from_bytes(text.as_bytes()), normalized)
+}
+
+fn contract_fixture_report(
+    draft_digest: Sha256Digest,
+    normalized: &[u8],
+    manifest: &[u8],
+) -> WorkflowValidationProjection {
+    WorkflowValidationProjection {
+        schema_version: 1,
+        project_id: PROJECT,
+        validation_report_id: REPORT,
+        draft_id: DRAFT,
+        draft_revision: Revision::new(1),
+        draft_digest,
+        catalogue_snapshot_ref: WorkflowCatalogueSnapshotRef {
+            schema_version: 1,
+            digest: Sha256Digest::from_bytes(manifest),
+        },
+        compiler_version: env!("CARGO_PKG_VERSION").to_owned(),
+        workflow_profile: Some(WorkflowValidationProfile::V1),
+        status: WorkflowValidationStatus::Valid,
+        diagnostics: Vec::new(),
+        diagnostics_truncated: false,
+        bounds: Some(WorkflowValidationBounds {
+            activation_upper_bound: 2,
+            max_step_activations: 100,
+            max_agent_executions: 5,
+            max_concurrent_action_executions: 0,
+        }),
+        required_capabilities: Some(Vec::new()),
+        normalized_digest: Some(Sha256Digest::from_bytes(normalized)),
+    }
+}
+
+#[test]
+fn t_f006_009_publishes_the_exact_contract_from_the_retained_catalogue() {
+    let data = local_test_dir("f006-publish-contract").expect("données SQLite de fixture");
+    let actor = ActorId::new(format!("uid:{}", effective_uid())).expect("acteur local de fixture");
+    let config = fixture_store_config(data.path());
+    let (fixture, _, caller) =
+        workflow_run::prepare(config, actor.clone(), AgentLevel::N, |_, _, _| {});
+    let store = &fixture.store;
+    let (draft_digest, normalized) = seed_contract_draft(store, &actor);
+    let (role, skill, [contract, homonym]) =
+        publish_contract_fixture(&fixture, &actor, FixtureSkillContract::Embedded, 2);
+    let exact = publication_catalogue(&[contract, role.clone(), skill.clone()]);
+    let wrong_scope = publication_catalogue(&[homonym, role, skill]);
+    let report = contract_fixture_report(draft_digest, &normalized, &exact);
+    let other_report = WorkflowValidationProjection {
+        validation_report_id: Uuid::from_u128(0x6924),
+        catalogue_snapshot_ref: WorkflowCatalogueSnapshotRef {
+            schema_version: 1,
+            digest: Sha256Digest::from_bytes(&wrong_scope),
+        },
+        ..report.clone()
+    };
+    record_report_fixture(
+        store,
+        &actor,
+        0x6921,
+        &other_report,
+        wrong_scope,
+        &normalized,
+    );
+    let refusal = submit_fixture_publication(store, &caller, &other_report, 0x6922);
+    assert!(
+        matches!(&refusal, Err(StoreError::EvidenceUnavailable(_))),
+        "le contrat homonyme est publié avec les mêmes octets, sous une autre portée : {refusal:?}"
+    );
+    assert!(matches!(
+        store.inspect_command_receipt(&actor, CommandId::from_u128(0x6922)),
+        Err(StoreError::NotFound(_))
+    ));
+
+    record_report_fixture(store, &actor, 0x6923, &report, exact, &normalized);
+    let published = submit_fixture_publication(store, &caller, &report, 0x6925)
+        .expect("le rôle, le skill d'entrée et le profil global épinglé sont exacts");
+    assert_eq!(published.state, ReceiptState::Completed);
+    assert_publication_event(store, &published, Sha256Digest::from_bytes(&normalized));
+    fixture
+        .store
+        .shutdown()
+        .expect("fermer le Store du témoin de catalogue");
+}
+
+#[test]
+fn t_f006_009_refuses_publication_without_the_role_contract_in_the_catalogue() {
+    let data = local_test_dir("f006-publish-missing-contract").expect("données SQLite de fixture");
+    let actor = ActorId::new(format!("uid:{}", effective_uid())).expect("acteur local de fixture");
+    let config = fixture_store_config(data.path());
+    let (fixture, _, caller) =
+        workflow_run::prepare(config, actor.clone(), AgentLevel::N, |_, _, _| {});
+    let store = &fixture.store;
+    let (draft_digest, normalized) = seed_contract_draft(store, &actor);
+    let (role, skill, _) =
+        publish_contract_fixture(&fixture, &actor, FixtureSkillContract::LegacyProfile, 2);
+    let manifest = publication_catalogue(&[role, skill]);
+    let report = contract_fixture_report(draft_digest, &normalized, &manifest);
+    record_report_fixture(store, &actor, 0x6931, &report, manifest, &normalized);
+
+    let command_id = 0x6932;
+    let refusal = submit_fixture_publication(store, &caller, &report, command_id);
+    assert!(
+        matches!(&refusal, Err(StoreError::EvidenceUnavailable(_))),
+        "le profil épinglé est publié mais absent du catalogue retenu : {refusal:?}"
+    );
+    assert!(matches!(
+        store.inspect_command_receipt(&actor, CommandId::from_u128(command_id)),
+        Err(StoreError::NotFound(_))
+    ));
+    let publications: i64 = store
+        .read_snapshot(|db, _| {
+            Ok(db.query_row(
+                "SELECT COUNT(*) FROM workflow_publication_versions WHERE workflow_id = ?1",
+                [WORKFLOW_ID],
+                |row| row.get(0),
+            )?)
+        })
+        .expect("relire les publications V028 de la fixture");
+    assert_eq!(publications, 0);
+    fixture
+        .store
+        .shutdown()
+        .expect("fermer le Store du témoin de refus");
+}
+
+struct FrozenCatalogueFixture {
+    draft_digest: Sha256Digest,
+    normalized_digest: Sha256Digest,
+    manifest: Vec<u8>,
+}
+
+fn seed_frozen_catalogue(config: StoreConfig, contract_version: u64) -> FrozenCatalogueFixture {
+    let actor = ActorId::new(format!("uid:{}", effective_uid())).expect("acteur local de fixture");
+    let (fixture, _, _) = workflow_run::prepare(config, actor.clone(), AgentLevel::N, |_, _, _| {});
+    let (draft_digest, normalized) = seed_contract_draft(&fixture.store, &actor);
+    let (role, skill, [contract, _]) = publish_contract_fixture(
+        &fixture,
+        &actor,
+        FixtureSkillContract::Embedded,
+        contract_version,
+    );
+    fixture
+        .store
+        .shutdown()
+        .expect("fermer le Store après publication du catalogue");
+    FrozenCatalogueFixture {
+        draft_digest,
+        normalized_digest: Sha256Digest::from_bytes(&normalized),
+        manifest: publication_catalogue(&[contract, role, skill]),
+    }
+}
+
+async fn validate_and_read_catalogue_report(
+    client: &mut UnleashClient,
+    id: u128,
+    report_id: Uuid,
+    catalogue: Option<WorkflowCatalogueSnapshotRef>,
+) -> Result<WorkflowValidationProjection, ClientError> {
+    let command = CommandEnvelope {
+        protocol_version: ProtocolVersion,
+        request_id: RequestId::from_u128(id),
+        command_id: CommandId::from_u128(id),
+        authority_generation: client.hello().authority_generation,
+        actor_ref: None,
+        project_id: Some(PROJECT),
+        aggregate_id: report_id,
+        expected_revision: Revision::INITIAL,
+        command_type: "ValidateWorkflowDraft".to_owned(),
+        payload: fixture_payload(json!({
+            "draft_id": DRAFT,
+            "draft_revision": Revision::new(1),
+            "catalogue_snapshot_ref": catalogue,
+        })),
+    };
+    let receipt = client.send_command(&command).await?;
+    assert_eq!(receipt.state, ReceiptState::Completed);
+    assert_eq!(receipt.command_id, command.command_id);
+    assert_eq!(receipt.aggregate_id, report_id);
+    assert_eq!(receipt.new_revision, Revision::new(1));
+    assert_eq!(
+        receipt.result_ref,
+        Some(format!("workflow-validation:{report_id}"))
+    );
+
+    let query = QueryEnvelope {
+        protocol_version: ProtocolVersion,
+        request_id: RequestId::from_u128(id + 1),
+        query_type: "GetWorkflowValidation".to_owned(),
+        project_id: command.project_id,
+        payload: fixture_payload(json!({ "validation_report_id": report_id })),
+    };
+    let response = client.query(&query).await?;
+    let cursor = response.watermark.expect("curseur de relecture du rapport");
+    assert_eq!(cursor.stream_id, receipt.event_cursor.stream_id);
+    assert!(cursor.sequence >= receipt.event_cursor.sequence);
+    Ok(serde_json::from_value(response.result).expect("rapport typé"))
+}
+
+fn assert_frozen_catalogue_manifest(
+    config: StoreConfig,
+    reference: WorkflowCatalogueSnapshotRef,
+    expected: &[u8],
+) {
+    let store = UnleashStore::open(config).expect("rouvrir le Store de validation");
+    let manifest = store
+        .read_workflow_validation_catalogue_manifest(PROJECT, reference, None)
+        .expect("relire le manifeste durable et ses trois pins");
+    assert_eq!(manifest.as_slice(), expected);
+    store.shutdown().expect("fermer le Store de relecture");
+}
+
+fn revoke_frozen_contract(config: StoreConfig, retained: &WorkflowValidationProjection) {
+    let store = UnleashStore::open(config).expect("rouvrir le Store de fixture");
+    let changed = store
+        .execute_in_writer_tx(WriteCriticality::Normal, |tx, _| {
+            Ok(tx.execute(
+                "UPDATE registry_versions SET publication_state = 'revoked'
+                 WHERE registry_version_id = ?1 AND publication_state = 'published'",
+                ["publication-contract-global-v2"],
+            )?)
+        })
+        .expect("révoquer le profil global épinglé");
+    assert_eq!(changed, 1);
+    let candidates = store
+        .read_workflow_validation_registry_entries(PROJECT)
+        .expect("relire les candidats encore éligibles");
+    assert!(
+        candidates
+            .iter()
+            .any(|entry| entry.registry_version_id.as_str() == "publication-contract-project-v2")
+    );
+    let snapshot = store
+        .get_workflow_validation_snapshot(retained.validation_report_id, PROJECT, None)
+        .expect("le rapport historique reste lisible après révocation");
+    assert_eq!(&snapshot.value, retained);
+    let manifest = store
+        .read_workflow_validation_catalogue_manifest(PROJECT, retained.catalogue_snapshot_ref, None)
+        .expect("le manifeste historique reste lisible après révocation");
+    assert_eq!(
+        Sha256Digest::from_bytes(&manifest),
+        retained.catalogue_snapshot_ref.digest
+    );
+    store.shutdown().expect("fermer le Store de fixture");
+}
+
+async fn assert_rejects_revoked_catalogue(
+    config: DaemonConfig,
+    store_config: StoreConfig,
+    retained: WorkflowValidationProjection,
+) {
+    let reference = retained.catalogue_snapshot_ref;
+    tokio::task::spawn_blocking(move || revoke_frozen_contract(store_config, &retained))
+        .await
+        .expect("révoquer une dépendance exacte entre les validations");
+
+    let (daemon, mut client) = start_fixture_daemon(config).await;
+    let command_id = 0x6945;
+    let refused = validate_and_read_catalogue_report(
+        &mut client,
+        command_id,
+        Uuid::from_u128(0x6947),
+        Some(reference),
+    )
+    .await;
+    let receipt = client
+        .get_command_receipt(
+            RequestId::from_u128(0x6948),
+            CommandId::from_u128(command_id),
+        )
+        .await;
+    drop(client);
+    daemon
+        .shutdown_graceful("F006 dépendance révoquée")
+        .await
+        .expect("arrêter le daemon après le refus de validation");
+    assert!(
+        matches!(&refused, Err(ClientError::Remote(error))
+            if error.reason_code == Some(ReasonCode::EvidenceUnavailable)),
+        "le catalogue retenu exige encore le profil global : {refused:?}"
+    );
+    assert!(
+        matches!(&receipt, Err(ClientError::Remote(error))
+            if error.code == ErrorCode::NotFoundOrHidden),
+        "un refus de catalogue ne doit pas engager de reçu : {receipt:?}"
+    );
+}
+
+#[tokio::test]
+async fn t_f006_007_revalidates_against_the_exact_frozen_catalogue() {
+    assert_frozen_catalogue(2, true).await;
+}
+
+#[tokio::test]
+async fn t_f006_007_revalidates_a_frozen_catalogue_with_a_registry_version_above_u32() {
+    assert_frozen_catalogue(u64::from(u32::MAX) + 1, false).await;
+}
+
+async fn assert_frozen_catalogue(contract_version: u64, check_revocation: bool) {
+    let rendezvous = local_test_dir("f006-frozen-rdv").expect("répertoire de socket de fixture");
+    tokio::fs::set_permissions(rendezvous.path(), std::fs::Permissions::from_mode(0o700))
+        .await
+        .expect("protéger le répertoire de rendez-vous");
+    let data = local_test_dir("f006-frozen-data").expect("données SQLite de fixture");
+    let store_config = fixture_store_config(data.path());
+    let seed_config = store_config.clone();
+    let fixture =
+        tokio::task::spawn_blocking(move || seed_frozen_catalogue(seed_config, contract_version))
+            .await
+            .expect("publier les dépendances locales et créer le brouillon");
+    let config = DaemonConfig {
+        data_root: Some(data.path().to_path_buf()),
+        rendezvous_dir: Some(rendezvous.path().to_path_buf()),
+        ..DaemonConfig::default()
+    };
+
+    let (daemon, mut client) = start_fixture_daemon(config.clone()).await;
+    let first = validate_and_read_catalogue_report(&mut client, 0x6940, REPORT, None).await;
+    drop(client);
+    daemon
+        .shutdown_graceful("F006 catalogue capturé")
+        .await
+        .expect("arrêter le daemon après la première validation");
+    drop(daemon);
+    let first = first.expect("valider le brouillon avec le catalogue local applicable");
+    assert_eq!(first.validation_report_id, REPORT);
+    assert_eq!(first.project_id, PROJECT);
+    assert_eq!(first.draft_id, DRAFT);
+    assert_eq!(first.draft_revision, Revision::new(1));
+    assert_eq!(first.draft_digest, fixture.draft_digest);
+    assert_eq!(first.status, WorkflowValidationStatus::Valid);
+    assert_eq!(first.workflow_profile, Some(WorkflowValidationProfile::V1));
+    assert_eq!(first.normalized_digest, Some(fixture.normalized_digest));
+    let reference = first.catalogue_snapshot_ref;
+    assert_eq!(
+        reference,
+        WorkflowCatalogueSnapshotRef {
+            schema_version: 1,
+            digest: Sha256Digest::from_bytes(&fixture.manifest),
+        }
+    );
+    let check_config = store_config.clone();
+    tokio::task::spawn_blocking(move || {
+        assert_frozen_catalogue_manifest(check_config, reference, &fixture.manifest);
+    })
+    .await
+    .expect("vérifier les trois pins exacts avant de reprendre le catalogue");
+
+    let (daemon, mut client) = start_fixture_daemon(config.clone()).await;
+    let second_id = Uuid::from_u128(0x6944);
+    let second =
+        validate_and_read_catalogue_report(&mut client, 0x6942, second_id, Some(reference)).await;
+    drop(client);
+    daemon
+        .shutdown_graceful("F006 catalogue réutilisé")
+        .await
+        .expect("arrêter le daemon après la validation avec référence");
+    drop(daemon);
+    let second = second.expect("valider la même révision avec le catalogue conservé");
+    assert_eq!(
+        second,
+        WorkflowValidationProjection {
+            validation_report_id: second_id,
+            ..first
+        }
+    );
+    if check_revocation {
+        assert_rejects_revoked_catalogue(config, store_config, second).await;
+    }
+}

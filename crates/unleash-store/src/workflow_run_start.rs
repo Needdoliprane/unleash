@@ -1,7 +1,7 @@
-//! Start an operational run from its retained plan and materialize its first task.
+//! Start an operational run from its retained plan.
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
-use serde_json::json;
+use serde_json::{Value, json};
 use unleash_domain::{
     DaemonEpoch, DaemonMode, Revision, RunEvent, RunId, Sha256Digest, StepId, TaskId, TimestampMs,
     transition_run,
@@ -21,7 +21,9 @@ use crate::{
     },
     policies_secrets::{SubjectKind, ensure_subject_not_blocked_tx, require_human_decider},
     workflow_activation::{insert_ready_task, node_activated_event},
-    workflow_run_plan::{self, EntryTask, RunManifestTarget, RunPlan, invalid},
+    workflow_run_plan::{
+        self, EntryTask, RunEntry, RunEntryKind, RunManifestTarget, RunPlan, invalid,
+    },
 };
 
 pub(crate) const COMMAND: &str = "StartRun";
@@ -47,14 +49,14 @@ pub struct PreparedRunStart {
     digest: Sha256Digest,
     run: StoredRun,
     plan: RunPlan,
-    entry: EntryTask,
+    entry: RunEntry,
 }
 
 impl UnleashStore {
-    /// Start a prepared operational workflow and persist the first ready task.
+    /// Start a prepared operational workflow and apply its initial transition.
     ///
-    /// The client supplies the run coordinate; the writer uses the exact
-    /// retained definition and selects the initial task from its entry node.
+    /// The client supplies the run coordinate. The retained definition selects
+    /// the first ready task or terminates the run on a root failure.
     /// # Errors
     /// Refuses invalid or stale commands, missing evidence, unavailable scopes
     /// and workflows whose entry needs a different reducer decision or exceeds
@@ -282,7 +284,7 @@ fn prepare_start(
     )?;
     require_revision(envelope, run.mission_revision, plan.mission_revision)?;
     plan.require_current_project_scopes(project, run.project_revision, envelope.command_id)?;
-    let entry = plan.entry_task(conn, config)?;
+    let entry = plan.start_entry(conn, config)?;
     Ok(PreparedRunStart {
         caller: caller.clone(),
         epoch: daemon.daemon_epoch,
@@ -325,12 +327,11 @@ pub(crate) fn commit_tx(
             "run coordinates changed before start".to_owned(),
         ));
     }
-    ensure_scope_not_frozen_tx(
-        tx,
-        Some(project),
-        Some(&prepared.entry.scope.scope_id),
-        Some(id),
-    )?;
+    let scope = match &prepared.entry.kind {
+        RunEntryKind::Task(task) => Some(task.scope.scope_id.as_str()),
+        RunEntryKind::Fail { .. } => None,
+    };
+    ensure_scope_not_frozen_tx(tx, Some(project), scope, Some(id))?;
     ensure_subject_not_blocked_tx(
         tx,
         SubjectKind::Actor,
@@ -357,7 +358,7 @@ fn record_start(
             "run start clock precedes preparation".to_owned(),
         ));
     }
-    let next = transition_run(run.state, RunEvent::StartRun)?;
+    let running = transition_run(run.state, RunEvent::StartRun)?;
     let revision_i64 = i64::try_from(run.revision.as_u64())
         .ok()
         .and_then(|value| value.checked_add(1))
@@ -369,6 +370,80 @@ fn record_start(
     if entry.activations > entry.max_step_activations {
         return Err(StoreError::WorkflowActivationBudgetExhausted);
     }
+    // REQ-WF-002: a root fail closes locally in the start transaction.
+    let (next, ended_at) = match &entry.kind {
+        RunEntryKind::Task(_) => (running, None),
+        RunEntryKind::Fail { .. } => (
+            transition_run(
+                running,
+                RunEvent::UnhandledFailure {
+                    activities_closed: true,
+                },
+            )?,
+            Some(now.as_i64()),
+        ),
+    };
+    tx.execute(
+        "UPDATE workflow_runs
+            SET state=?1,revision=?2,started_at_ms=?3,ended_at_ms=COALESCE(?4,ended_at_ms),
+                max_step_activations=?5,step_activations_used=?6
+          WHERE run_id=?7",
+        params![
+            next.to_string(),
+            revision_i64,
+            now.as_i64(),
+            ended_at,
+            entry.max_step_activations,
+            entry.activations,
+            id.to_string(),
+        ],
+    )?;
+    let due = deadline(now, entry.max_duration_seconds)?;
+    events.push(run_event(
+        "RunStarted",
+        envelope,
+        revision,
+        json!({
+            "run_id": id, "workflow_version_id": run.version,
+            "definition_hash": run.definition, "effective_bundle_hash": run.bundle,
+            "started_at_ms": now, "deadline_at_ms": due, "max_step_activations": entry.max_step_activations,
+        }),
+    )?);
+    let next_event = match &entry.kind {
+        RunEntryKind::Task(task) => {
+            record_first_task(tx, (config, now), envelope, start, task, revision, due)?
+        }
+        RunEntryKind::Fail {
+            node_id,
+            code,
+            message,
+        } => run_event(
+            "RunTerminated",
+            envelope,
+            revision,
+            json!({
+                "run_id": id, "workflow_version_id": run.version,
+                "definition_hash": run.definition, "effective_bundle_hash": run.bundle,
+                "state": next.to_string(), "ended_at_ms": now,
+                "definition_node_id": node_id, "code": code, "message": message,
+            }),
+        )?,
+    };
+    events.push(next_event);
+    Ok(revision)
+}
+
+fn record_first_task(
+    tx: &Transaction<'_>,
+    (config, now): (&StoreConfig, TimestampMs),
+    envelope: &CommandEnvelope,
+    start: &PreparedRunStart,
+    entry: &EntryTask,
+    revision: Revision,
+    due: i64,
+) -> Result<EventAppendSpec, StoreError> {
+    let run = &start.run;
+    let id = RunId::from_uuid(envelope.aggregate_id);
     let task = WorkflowTaskActivationPlan {
         daemon_epoch: start.epoch,
         definition_hash: run.definition,
@@ -382,26 +457,24 @@ fn record_start(
         scope_id: entry.scope.scope_id.clone(),
         scope_revision: entry.scope.scope_revision,
     };
-    tx.execute(
-        "UPDATE workflow_runs
-            SET state=?1,revision=?2,started_at_ms=?3,max_step_activations=?4,step_activations_used=?5
-          WHERE run_id=?6",
-        params![
-            next.to_string(),
-            revision_i64,
-            now.as_i64(),
-            entry.max_step_activations,
-            entry.activations,
-            id.to_string(),
-        ],
-    )?;
     insert_ready_task(tx, &task, id, &run.mission, "[]")?;
-    let due = deadline(now, entry.max_duration_seconds)?;
-    let step_due = deadline(now, entry.max_duration_seconds.min(entry.timeout_seconds))?;
+    let step_due = deadline(
+        now,
+        start.entry.max_duration_seconds.min(entry.timeout_seconds),
+    )?;
     arm_timer(tx, config, id, None, "run_deadline", due)?;
     arm_timer(tx, config, id, Some(task.step_id), "step_timeout", step_due)?;
-    events.push(EventAppendSpec {
-        event_type: "RunStarted".to_owned(),
+    node_activated_event(envelope, &run.version, revision, &task, &[])
+}
+
+fn run_event(
+    event_type: &str,
+    envelope: &CommandEnvelope,
+    revision: Revision,
+    payload: Value,
+) -> Result<EventAppendSpec, StoreError> {
+    Ok(EventAppendSpec {
+        event_type: event_type.to_owned(),
         aggregate_type: AggregateKind::WorkflowRun,
         aggregate_id: envelope.aggregate_id,
         aggregate_revision: revision,
@@ -409,22 +482,10 @@ fn record_start(
         correlation_id: envelope.command_id.as_uuid(),
         causation_kind: EventCausationKind::Command,
         causation_id: None,
-        payload: serde_json::from_value(json!({
-            "run_id": id, "workflow_version_id": run.version,
-            "definition_hash": run.definition, "effective_bundle_hash": run.bundle,
-            "started_at_ms": now, "deadline_at_ms": due, "max_step_activations": entry.max_step_activations,
-        }))?,
+        payload: serde_json::from_value(payload)?,
         sensitivity: Sensitivity::Project,
         outbox_destinations: vec!["clients".to_owned(), "harness".to_owned()],
-    });
-    events.push(node_activated_event(
-        envelope,
-        &run.version,
-        revision,
-        &task,
-        &[],
-    )?);
-    Ok(revision)
+    })
 }
 
 fn deadline(now: TimestampMs, seconds: u32) -> Result<i64, StoreError> {

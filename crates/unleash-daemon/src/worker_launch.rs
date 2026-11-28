@@ -1,23 +1,35 @@
 //! Preparation of an admitted worker, held on its private channel.
 
+use std::io;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
 use unleash_agent_worker::{
-    WorkerBinding, WorkerBootstrap, WorkerPermit, WorkerReply, WorkerReplyKind, WorkerWireVersion,
+    WorkerActivationReply, WorkerBinding, WorkerBootstrap, WorkerEntrySkill, WorkerOutputFrame,
+    WorkerPermit, WorkerReply, WorkerReplyKind, WorkerSkillDigests, WorkerSkillEntryKey,
+    WorkerSkillPermit, WorkerSkillVersionKey, WorkerTask, WorkerTaskPermit, WorkerWireVersion,
+};
+use unleash_domain::Sha256Digest;
+use unleash_harness::contract::{
+    SchemaCheck, SchemaRuleError, SchemaVerdict, evaluate_schema_rule,
 };
 use unleash_platform::{
     OsProcessIdentity, ProcessVerification, effective_uid, inspect_process_identity,
     verify_process_identity,
 };
-use unleash_protocol::{EventCursor, MAX_FRAME_BYTES, write_frame};
+use unleash_protocol::{EventCursor, MAX_FRAME_BYTES, parse_json_value_strict, write_frame};
 use unleash_store::{
     AdmissionCommit, StoreError, UnleashStore, WorkerLaunchPreparation, WorkerProcessObservation,
+    WorkflowValidationRegistryScope,
 };
+
+use crate::workflow_validation_catalogue::{local_contract_rules, matches_local_contract_profile};
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -57,6 +69,21 @@ pub enum WorkerLaunchError {
     /// A readiness frame did not describe this owned child.
     #[error("worker readiness unavailable")]
     Readiness,
+    /// The candidate frame could not be read or decoded.
+    #[error("worker output frame unavailable")]
+    OutputFrame,
+    /// The Store or its retention task was unavailable.
+    #[error("worker output persistence unavailable")]
+    OutputPersistence,
+    /// The Store refused to retain the candidate for this attempt.
+    #[error("worker output retention refused")]
+    OutputStore(#[source] StoreError),
+    /// The retained output or its pinned contract could not be verified.
+    #[error("worker output contract evidence unavailable")]
+    OutputContractEvidence(#[source] StoreError),
+    /// The pinned output rule could not be evaluated.
+    #[error("worker output schema unavailable")]
+    OutputSchema(#[source] SchemaRuleError),
     /// Startup or closure did not finish inside the controller's deadline.
     #[error("worker deadline exceeded")]
     Deadline,
@@ -124,31 +151,28 @@ impl PendingInvocationWorker {
         store: Arc<UnleashStore>,
         shutdown: impl Future<Output = ()>,
     ) -> Result<RunningInvocationWorker, WorkerLaunchError> {
-        let permit = match encode_frame(&WorkerPermit {
-            wire_version: WorkerWireVersion::V1,
-            binding: self.ready.binding.clone(),
-        }) {
-            Ok(permit) => permit,
-            Err(error) => return Err(self.close_and_report_failure(error).await),
-        };
         let identity = self.identity.clone();
         let preparation = self.preparation.clone();
+        let binding = self.ready.binding.clone();
         let observation = self.process_observation();
         let start_observation = observation.clone();
         let start_store = Arc::clone(&store);
         let start = tokio::task::spawn_blocking(move || {
+            let (permit, expected) = encode_worker_permit(&preparation, &binding)?;
             if !matches!(
                 verify_process_identity(&identity),
                 Ok(ProcessVerification::Match)
             ) {
                 return Err(WorkerLaunchError::Identity);
             }
-            Ok(start_store.commit_invocation_worker_running(preparation, start_observation)?)
+            let cursor =
+                start_store.commit_invocation_worker_running(preparation, start_observation)?;
+            Ok((cursor, permit, expected))
         })
         .await
         .unwrap_or(Err(WorkerLaunchError::NativeProcess));
-        let start_cursor = match start {
-            Ok(cursor) => cursor,
+        let (start_cursor, permit, expected) = match start {
+            Ok(started) => started,
             Err(error) => return Err(self.close_and_report_failure(error).await),
         };
 
@@ -156,19 +180,16 @@ impl PendingInvocationWorker {
             tokio::select! {
                 biased;
                 () = shutdown => None,
-                result = tokio::time::timeout(STARTUP_TIMEOUT, exchange_worker(&mut self.child, &permit)) => {
-                    result.ok().and_then(Result::ok)
-                }
+                result = tokio::time::timeout(
+                    STARTUP_TIMEOUT,
+                    exchange_worker::<WorkerActivationReply>(&mut self.child, &permit),
+                ) => result.ok().and_then(Result::ok),
             }
         } else {
             None
         };
-        let Some(acknowledgement) = reply.filter(|reply| {
-            reply.kind == WorkerReplyKind::Activated
-                && reply.wire_version == self.ready.wire_version
-                && reply.pid == self.ready.pid
-                && reply.binding == self.ready.binding
-        }) else {
+        let Some(acknowledgement) = reply.and_then(|reply| expected.confirm(reply, &self.ready))
+        else {
             let preparation = self.preparation.clone();
             let process_exit_observed = self.close_after_failed_activation().await;
             let written = tokio::task::spawn_blocking(move || {
@@ -264,6 +285,51 @@ impl RunningInvocationWorker {
         self.start_cursor
     }
 
+    /// Retain one candidate from the activated child and assess the pinned V3 output shape.
+    /// Draining may cancel the read before a complete frame has been accepted.
+    pub(crate) async fn collect_output_until_shutdown(
+        &mut self,
+        shutdown: impl Future<Output = ()>,
+    ) -> Result<Option<Sha256Digest>, WorkerLaunchError> {
+        let store = self
+            .store
+            .upgrade()
+            .ok_or(WorkerLaunchError::OutputPersistence)?;
+        let identity = self.pending.process_observation();
+        let stdout = self
+            .pending
+            .child
+            .stdout
+            .as_mut()
+            .ok_or(WorkerLaunchError::OutputFrame)?;
+        let candidate = collect_owned_invocation_output(
+            stdout,
+            &store,
+            &self.pending.preparation,
+            self.start_cursor,
+            &identity,
+            &self.acknowledgement,
+            shutdown,
+        )
+        .await?;
+        if let Some(digest) = candidate
+            && self.acknowledgement.wire_version == WorkerWireVersion::V3
+        {
+            let preparation = self.pending.preparation.clone();
+            let attempt_id = preparation.attempt_id;
+            let evaluated = tokio::task::spawn_blocking(move || {
+                evaluate_owned_invocation_output(&store, &preparation, digest)
+            })
+            .await;
+            if let Ok(Ok(verdict)) = evaluated {
+                tracing::info!(%attempt_id, ?verdict, "Worker output shape evaluated");
+            } else {
+                tracing::warn!(%attempt_id, "Worker output shape unavailable");
+            }
+        }
+        Ok(candidate)
+    }
+
     /// Close the current worker's controller and journal reconciliation for the
     /// exact running attempt. The lease and capacity remain held.
     ///
@@ -340,7 +406,9 @@ pub async fn prepare_invocation_worker(
         .kill_on_drop(true)
         .spawn()
         .map_err(|_| WorkerLaunchError::NativeProcess)?;
-    let (identity, ready) = match observe_ready(&mut child, &frame, &binding, &boot).await {
+    let version = worker_wire_version(&preparation);
+    let (identity, ready) = match observe_ready(&mut child, &frame, &binding, &boot, version).await
+    {
         Ok(observation) => observation,
         Err(error) => {
             // This is the child we own; close it before releasing the preparation task.
@@ -365,12 +433,13 @@ async fn observe_ready(
     frame: &[u8],
     binding: &WorkerBinding,
     boot: &str,
+    version: WorkerWireVersion,
 ) -> Result<(OsProcessIdentity, WorkerReply), WorkerLaunchError> {
     let pid = child.id().ok_or(WorkerLaunchError::NativeProcess)?;
-    let ready = tokio::time::timeout(STARTUP_TIMEOUT, exchange_worker(child, frame))
+    let ready: WorkerReply = tokio::time::timeout(STARTUP_TIMEOUT, exchange_worker(child, frame))
         .await
         .map_err(|_| WorkerLaunchError::Deadline)??;
-    if ready.wire_version != WorkerWireVersion::V1
+    if ready.wire_version != version
         || ready.kind != WorkerReplyKind::Ready
         || ready.pid != pid
         || &ready.binding != binding
@@ -392,6 +461,8 @@ async fn observe_ready(
 
 async fn reap_child(child: &mut Child) -> Result<std::process::ExitStatus, WorkerLaunchError> {
     drop(child.stdin.take());
+    // A cancelled output read can leave the child blocked in a pipe write.
+    drop(child.stdout.take());
     tokio::time::timeout(STARTUP_TIMEOUT, child.wait())
         .await
         .map_err(|_| WorkerLaunchError::Deadline)?
@@ -423,7 +494,7 @@ fn prepare_frame(
         scope_revision: preparation.scope_revision,
     };
     let bootstrap = WorkerBootstrap {
-        wire_version: WorkerWireVersion::V1,
+        wire_version: worker_wire_version(&preparation),
         binding: binding.clone(),
         manifest_json,
     };
@@ -434,6 +505,94 @@ fn prepare_frame(
     Ok((preparation, binding, frame))
 }
 
+fn worker_wire_version(preparation: &WorkerLaunchPreparation) -> WorkerWireVersion {
+    match preparation.workflow_task() {
+        Some(task) if task.entry_skill().is_some() => WorkerWireVersion::V3,
+        Some(_) => WorkerWireVersion::V2,
+        None => WorkerWireVersion::V1,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum WorkerPermitExpectation {
+    Legacy(Option<Sha256Digest>),
+    Skill(WorkerSkillDigests),
+}
+
+impl WorkerPermitExpectation {
+    fn confirm(self, reply: WorkerActivationReply, ready: &WorkerReply) -> Option<WorkerReply> {
+        match self {
+            Self::Legacy(task_digest) => reply.confirm(ready, task_digest),
+            Self::Skill(digests) => reply.confirm_skill(ready, digests),
+        }
+    }
+}
+
+fn encode_worker_permit(
+    preparation: &WorkerLaunchPreparation,
+    binding: &WorkerBinding,
+) -> Result<(Vec<u8>, WorkerPermitExpectation), WorkerLaunchError> {
+    let Some(task) = preparation.workflow_task() else {
+        let permit = WorkerPermit {
+            wire_version: WorkerWireVersion::V1,
+            binding: binding.clone(),
+        };
+        let frame = encode_frame(&permit)?;
+        return Ok((frame, WorkerPermitExpectation::Legacy(None)));
+    };
+    let inputs = task
+        .inputs()
+        .as_object()
+        .cloned()
+        .ok_or(WorkerLaunchError::Readiness)?;
+    let workflow_task = WorkerTask::new(
+        task.run_id(),
+        task.step_id(),
+        task.task_id(),
+        task.workflow_version_id(),
+        task.definition_hash(),
+        task.contract_version_id(),
+        inputs,
+    );
+    if let Some(skill) = task.entry_skill() {
+        let pin = skill.pin();
+        if pin.entry_kind != "skill" {
+            return Err(WorkerLaunchError::Readiness);
+        }
+        let project = match pin.scope {
+            WorkflowValidationRegistryScope::Global => None,
+            WorkflowValidationRegistryScope::Project(project) => Some(project),
+        };
+        let text = std::str::from_utf8(skill.bytes()).map_err(|_| WorkerLaunchError::Readiness)?;
+        let entry_skill = WorkerEntrySkill::new(
+            WorkerSkillEntryKey::try_from(pin.entry_id.as_str().to_owned())
+                .map_err(|_| WorkerLaunchError::Readiness)?,
+            WorkerSkillVersionKey::try_from(pin.registry_version_id.as_str().to_owned())
+                .map_err(|_| WorkerLaunchError::Readiness)?,
+            pin.version,
+            project,
+            pin.content_hash,
+            text,
+        );
+        let (permit, digests) = WorkerSkillPermit::new(binding.clone(), workflow_task, entry_skill)
+            .map_err(|_| WorkerLaunchError::Readiness)?;
+        let frame = encode_frame(&permit)?;
+        return Ok((frame, WorkerPermitExpectation::Skill(digests)));
+    }
+    let digest = workflow_task
+        .digest()
+        .map_err(|_| WorkerLaunchError::Readiness)?;
+    let permit = WorkerTaskPermit {
+        wire_version: WorkerWireVersion::V2,
+        binding: binding.clone(),
+        workflow_task,
+    };
+    Ok((
+        encode_frame(&permit)?,
+        WorkerPermitExpectation::Legacy(Some(digest)),
+    ))
+}
+
 fn encode_frame(message: &impl serde::Serialize) -> Result<Vec<u8>, WorkerLaunchError> {
     let payload = serde_json::to_vec(message).map_err(|_| WorkerLaunchError::Readiness)?;
     let mut frame = Vec::new();
@@ -441,10 +600,10 @@ fn encode_frame(message: &impl serde::Serialize) -> Result<Vec<u8>, WorkerLaunch
     Ok(frame)
 }
 
-async fn exchange_worker(
+async fn exchange_worker<T: DeserializeOwned>(
     child: &mut Child,
     frame: &[u8],
-) -> Result<WorkerReply, WorkerLaunchError> {
+) -> Result<T, WorkerLaunchError> {
     let stdin = child.stdin.as_mut().ok_or(WorkerLaunchError::Readiness)?;
     stdin
         .write_all(frame)
@@ -455,18 +614,135 @@ async fn exchange_worker(
         .await
         .map_err(|_| WorkerLaunchError::Readiness)?;
     let stdout = child.stdout.as_mut().ok_or(WorkerLaunchError::Readiness)?;
-    let length = stdout
-        .read_u32()
+    read_worker_frame(stdout)
         .await
-        .map_err(|_| WorkerLaunchError::Readiness)?;
-    let length = usize::try_from(length).map_err(|_| WorkerLaunchError::Readiness)?;
+        .map_err(|_| WorkerLaunchError::Readiness)?
+        .ok_or(WorkerLaunchError::Readiness)
+}
+
+async fn read_worker_frame<T: DeserializeOwned>(
+    reader: &mut (impl AsyncRead + Unpin),
+) -> io::Result<Option<T>> {
+    let mut header = [0; 4];
+    if reader.read(&mut header[..1]).await? == 0 {
+        return Ok(None);
+    }
+    reader.read_exact(&mut header[1..]).await?;
+    let length =
+        usize::try_from(u32::from_be_bytes(header)).map_err(|_| io::ErrorKind::InvalidData)?;
     if length > MAX_FRAME_BYTES {
-        return Err(WorkerLaunchError::Readiness);
+        return Err(io::ErrorKind::InvalidData.into());
     }
     let mut payload = vec![0; length];
-    stdout
-        .read_exact(&mut payload)
-        .await
-        .map_err(|_| WorkerLaunchError::Readiness)?;
-    serde_json::from_slice(&payload).map_err(|_| WorkerLaunchError::Readiness)
+    reader.read_exact(&mut payload).await?;
+    serde_json::from_slice(&payload)
+        .map(Some)
+        .map_err(|_| io::ErrorKind::InvalidData.into())
 }
+
+async fn collect_owned_invocation_output(
+    reader: &mut (impl AsyncRead + Unpin),
+    store: &Arc<UnleashStore>,
+    preparation: &WorkerLaunchPreparation,
+    start: EventCursor,
+    identity: &WorkerProcessObservation,
+    acknowledgement: &WorkerReply,
+    shutdown: impl Future<Output = ()>,
+) -> Result<Option<Sha256Digest>, WorkerLaunchError> {
+    let frame = tokio::select! {
+        biased;
+        () = shutdown => return Ok(None),
+        result = read_worker_frame(reader) => result.map_err(|_| WorkerLaunchError::OutputFrame)?,
+    };
+    let Some(WorkerOutputFrame::OutputCandidate {
+        wire_version,
+        pid,
+        binding,
+        output_json,
+    }) = frame
+    else {
+        return Ok(None);
+    };
+    if acknowledgement.kind != WorkerReplyKind::Activated
+        || wire_version != acknowledgement.wire_version
+        || pid != acknowledgement.pid
+        || binding != acknowledgement.binding
+    {
+        return Err(WorkerLaunchError::Identity);
+    }
+    let store = Arc::clone(store);
+    let preparation = preparation.clone();
+    let identity = identity.clone();
+    // The owned worker task joins this write before closing the channel.
+    tokio::task::spawn_blocking(move || {
+        store.record_invocation_output_candidate(
+            preparation,
+            start,
+            identity,
+            output_json.as_bytes(),
+        )
+    })
+    .await
+    .map_err(|_| WorkerLaunchError::OutputPersistence)?
+    .map(Some)
+    .map_err(WorkerLaunchError::OutputStore)
+}
+
+fn evaluate_owned_invocation_output(
+    store: &UnleashStore,
+    preparation: &WorkerLaunchPreparation,
+    digest: Sha256Digest,
+) -> Result<SchemaVerdict, WorkerLaunchError> {
+    let task = preparation
+        .workflow_task()
+        .ok_or_else(output_contract_unavailable)?;
+    let skill = task.entry_skill().ok_or_else(output_contract_unavailable)?;
+    let (candidate, pin, profile) = store
+        .read_invocation_output_contract_evidence(preparation, digest)
+        .map_err(WorkerLaunchError::OutputContractEvidence)?;
+    let skill = parse_worker_output_document(skill.bytes())?;
+    let rules = local_contract_rules(&skill, pin.entry_id.as_str(), pin.version)
+        .ok_or_else(output_contract_unavailable)?;
+    if !matches_local_contract_profile(&profile, pin.entry_id.as_str(), pin.version, &skill, rules)
+        .map_err(WorkerLaunchError::OutputContractEvidence)?
+    {
+        return Err(output_contract_unavailable());
+    }
+    // The pinned output schema defines the shape check after retention.
+    let input_schema = skill
+        .get("input_schema")
+        .ok_or_else(output_contract_unavailable)?;
+    let output_schema = skill
+        .get("output_schema")
+        .ok_or_else(output_contract_unavailable)?;
+    let instance = parse_worker_output_document(&candidate)?;
+    evaluate_schema_rule(
+        "json_schema",
+        &json!({"target": "output"}),
+        SchemaCheck {
+            schema: input_schema,
+            instance: task.inputs(),
+        },
+        SchemaCheck {
+            schema: output_schema,
+            instance: &instance,
+        },
+    )
+    .map_err(WorkerLaunchError::OutputSchema)
+}
+
+fn parse_worker_output_document(bytes: &[u8]) -> Result<Value, WorkerLaunchError> {
+    std::str::from_utf8(bytes)
+        .ok()
+        .and_then(|text| parse_json_value_strict(text).ok())
+        .ok_or_else(output_contract_unavailable)
+}
+
+fn output_contract_unavailable() -> WorkerLaunchError {
+    WorkerLaunchError::OutputContractEvidence(StoreError::EvidenceUnavailable(
+        "pinned worker output contract unavailable".into(),
+    ))
+}
+
+#[cfg(test)]
+mod tests;

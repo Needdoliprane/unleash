@@ -167,7 +167,7 @@ async fn run_worker(
         return pending.close().await;
     }
     let identity = pending.identity().clone();
-    let worker = match pending
+    let mut worker = match pending
         .activate_until_shutdown(Arc::clone(&store), wait_for_drain(&mut draining))
         .await
     {
@@ -175,6 +175,12 @@ async fn run_worker(
         Err(error) => return report_start_error(report, error),
     };
     report(Ok((worker.start_cursor(), identity)));
+    if let Err(error) = worker
+        .collect_output_until_shutdown(wait_for_drain(&mut draining))
+        .await
+    {
+        tracing::warn!(%error, "Collecting worker output candidate failed");
+    }
     wait_for_drain(&mut draining).await;
     let closed = worker.close().await;
     drop(store);

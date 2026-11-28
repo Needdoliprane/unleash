@@ -6,7 +6,7 @@ use crate::{StoreError, UnleashStore, workflow_run_plan::parse_hash};
 
 /// Logical identifier inside a qualified registry namespace.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RegistryEntryKey(String);
+pub struct RegistryEntryKey(pub(crate) String);
 
 impl RegistryEntryKey {
     /// Exact logical key from the registry.
@@ -18,7 +18,7 @@ impl RegistryEntryKey {
 
 /// Text identity of a persisted registry version.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RegistryVersionKey(String);
+pub struct RegistryVersionKey(pub(crate) String);
 
 impl RegistryVersionKey {
     /// Exact version key from the registry.

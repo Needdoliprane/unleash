@@ -98,13 +98,13 @@ pub(crate) fn record_worker_continuation_lost(
     Ok(cursor)
 }
 
-fn stale() -> StoreError {
+pub(super) fn stale() -> StoreError {
     StoreError::StaleFence {
         message: "démarrage ou propriétaire de tentative non attribuable".to_owned(),
     }
 }
 
-fn revisions(prepared: Revision) -> Result<(i64, i64), StoreError> {
+pub(super) fn revisions(prepared: Revision) -> Result<(i64, i64), StoreError> {
     let running = integer(prepared.as_u64())?
         .checked_add(1)
         .filter(|running| *running < MAX_WIRE_INTEGER)
@@ -112,7 +112,7 @@ fn revisions(prepared: Revision) -> Result<(i64, i64), StoreError> {
     Ok((running, running + 1))
 }
 
-fn start_project(
+pub(super) fn start_project(
     tx: &Transaction<'_>,
     preparation: &WorkerLaunchPreparation,
     start: EventCursor,
@@ -179,7 +179,7 @@ fn replay(
     Ok(Some(cursor))
 }
 
-fn require_owned_attempt(
+pub(super) fn require_owned_attempt(
     tx: &Transaction<'_>,
     daemon: &DaemonStateRow,
     preparation: &WorkerLaunchPreparation,

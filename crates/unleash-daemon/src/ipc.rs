@@ -501,6 +501,7 @@ async fn dispatch_query(
         "GetRun" => query_workflow_run(state, session, query).await,
         "ListRuns" => query_run_list(state, session, query).await,
         "GetWorkflowDraft" => query_workflow_draft(state, session, query).await,
+        "GetWorkflowValidation" => query_workflow_validation(state, session, query).await,
         "GetBackupManifest" => query_backup_manifest(state, session, query).await,
         "ReadTerminalLog" => crate::terminal_service::read_log(state, session, query).await,
         "GetProviderProfile" => {
@@ -629,6 +630,34 @@ async fn query_workflow_draft(
     })
     .await
     .map_err(|_| internal_ipc_error("Lecture du brouillon interrompue", None))?
+    .map_err(|error| store_error_to_ipc_error(&error, None))?;
+    let (result, cursor) = projection_response(projection)?;
+    Ok(QueryResponse {
+        request_id: query.request_id,
+        watermark: Some(cursor),
+        result,
+    })
+}
+
+async fn query_workflow_validation(
+    state: &Arc<DaemonRuntimeState>,
+    session: &AuthenticatedSession,
+    query: QueryEnvelope,
+) -> Result<QueryResponse, IpcError> {
+    let project = query.project_id.ok_or_else(invalid_projection)?;
+    let payload: unleash_protocol::GetWorkflowValidationPayload =
+        serde_json::from_value(Value::Object(query.payload)).map_err(|_| invalid_projection())?;
+    let store = Arc::clone(&state.store);
+    let allowed = session.allowed_projects.clone();
+    let projection = tokio::task::spawn_blocking(move || {
+        store.get_workflow_validation_snapshot(
+            payload.validation_report_id,
+            project,
+            allowed.as_ref(),
+        )
+    })
+    .await
+    .map_err(|_| internal_ipc_error("Lecture du rapport de validation interrompue", None))?
     .map_err(|error| store_error_to_ipc_error(&error, None))?;
     let (result, cursor) = projection_response(projection)?;
     Ok(QueryResponse {
@@ -1394,6 +1423,45 @@ async fn handle_command_frame(
                 return false;
             }
         }
+    } else if cmd.command_type == "CreateWorkflowDraft"
+        && cmd
+            .payload
+            .get("source")
+            .and_then(|source| source.get("kind"))
+            .and_then(Value::as_str)
+            == Some("workflow_version")
+    {
+        match commit_workflow_draft_from_version(Arc::clone(&state.store), session, cmd.clone())
+            .await
+        {
+            Ok(outcome) => (outcome, 0, None, None),
+            Err(ipc) => {
+                let _ = write_json_frame_timeout(stream, &ipc, RESPONSE_WRITE_TIMEOUT).await;
+                return false;
+            }
+        }
+    } else if cmd.command_type == "PublishWorkflowVersion" {
+        match commit_workflow_publication(Arc::clone(&state.store), session, cmd.clone()).await {
+            Ok(outcome) => (outcome, 1, None, None),
+            Err(ipc) => {
+                let _ = write_json_frame_timeout(stream, &ipc, RESPONSE_WRITE_TIMEOUT).await;
+                return false;
+            }
+        }
+    } else if cmd.command_type == "ValidateWorkflowDraft" {
+        match crate::workflow_validation_service::commit(
+            Arc::clone(&state.store),
+            session.clone(),
+            cmd.clone(),
+        )
+        .await
+        {
+            Ok(outcome) => (outcome, 0, None, None),
+            Err(ipc) => {
+                let _ = write_json_frame_timeout(stream, &ipc, RESPONSE_WRITE_TIMEOUT).await;
+                return false;
+            }
+        }
     } else if is_provider_profile_command(&cmd) {
         let committed = if cmd.command_type == "SetProviderProfile" {
             crate::provider_profile_service::commit(
@@ -1649,6 +1717,54 @@ async fn commit_workflow_run(
     .map_err(|error| store_error_to_ipc_error(&error, Some(id)))
 }
 
+async fn commit_workflow_draft_from_version(
+    store: Arc<UnleashStore>,
+    session: &AuthenticatedSession,
+    command: CommandEnvelope,
+) -> Result<CommitOutcome, IpcError> {
+    let id = command.command_id;
+    let caller = CallerAuthority {
+        actor_id: session.actor_id.clone(),
+        role: CallerRole::HumanOperator,
+    };
+    let allowed_projects = session.allowed_projects.clone();
+    tokio::task::spawn_blocking(move || {
+        store.create_workflow_draft_from_version(command, caller, allowed_projects.as_ref())
+    })
+    .await
+    .map_err(|error| {
+        internal_ipc_error(
+            &format!("Join error workflow draft command: {error}"),
+            Some(id),
+        )
+    })?
+    .map_err(|error| store_error_to_ipc_error(&error, Some(id)))
+}
+
+async fn commit_workflow_publication(
+    store: Arc<UnleashStore>,
+    session: &AuthenticatedSession,
+    command: CommandEnvelope,
+) -> Result<CommitOutcome, IpcError> {
+    let id = command.command_id;
+    let caller = CallerAuthority {
+        actor_id: session.actor_id.clone(),
+        role: CallerRole::HumanOperator,
+    };
+    let allowed_projects = session.allowed_projects.clone();
+    tokio::task::spawn_blocking(move || {
+        store.publish_workflow_version(command, caller, allowed_projects.as_ref())
+    })
+    .await
+    .map_err(|error| {
+        internal_ipc_error(
+            &format!("Join error workflow publication: {error}"),
+            Some(id),
+        )
+    })?
+    .map_err(|error| store_error_to_ipc_error(&error, Some(id)))
+}
+
 async fn reconcile_accepted_backup(
     state: &Arc<DaemonRuntimeState>,
     session: &AuthenticatedSession,
@@ -1797,7 +1913,7 @@ async fn prepare_command_request(
     validate_known_command_payload(&cmd)?;
     match cmd.command_type.as_str() {
         "CreateProject" => prepare_create_project(session, cmd),
-        "CreateWorkflowDraft" => prepare_create_workflow_draft(session, cmd),
+        "CreateWorkflowDraft" | "SaveWorkflowDraft" => prepare_manual_workflow_draft(session, cmd),
         "DeclareWorkIntent" => prepare_declare_work_intent(session, cmd),
         "DiscoverResources" => prepare_discover_resources(session, cmd),
         "ReviseProject" => prepare_revise_project(session, cmd),
@@ -2548,7 +2664,7 @@ fn prepare_create_project(
 }
 
 /// Retient un brouillon manuel : le texte est engagé tel quel, sans analyse ni normalisation.
-fn prepare_create_workflow_draft(
+fn prepare_manual_workflow_draft(
     session: &AuthenticatedSession,
     cmd: CommandEnvelope,
 ) -> Result<PreparedCommand, IpcError> {
@@ -2560,22 +2676,52 @@ fn prepare_create_workflow_draft(
     let draft = unleash_domain::DraftId::from_uuid(cmd.aggregate_id);
     let project = cmd
         .project_id
-        .ok_or_else(|| invalid("CreateWorkflowDraft requiert project_id".to_owned()))?;
+        .ok_or_else(|| invalid(format!("{} requiert project_id", cmd.command_type)))?;
     if draft.as_uuid().is_nil() {
-        return Err(invalid(
-            "CreateWorkflowDraft : aggregate_id doit être l'UUID non nul du brouillon".to_owned(),
-        ));
+        return Err(invalid(format!(
+            "{} : aggregate_id doit être l'UUID non nul du brouillon",
+            cmd.command_type
+        )));
     }
-    let payload: unleash_protocol::CreateWorkflowDraftPayload =
-        serde_json::from_value(Value::Object(cmd.payload.clone()))
-            .map_err(|_| invalid("Payload CreateWorkflowDraft invalide".to_owned()))?;
-    let unleash_protocol::WorkflowDraftSource::Text { text } = payload.source;
+    let creating = cmd.command_type == "CreateWorkflowDraft";
+    let payload = Value::Object(cmd.payload.clone());
+    let invalid_payload = |_| invalid(format!("Payload {} invalide", cmd.command_type));
+    let text = if creating {
+        let payload: unleash_protocol::CreateWorkflowDraftPayload =
+            serde_json::from_value(payload).map_err(invalid_payload)?;
+        let unleash_protocol::WorkflowDraftSource::Text { text } = payload.source;
+        text
+    } else {
+        if !(1..=unleash_protocol::MAX_WIRE_REVISION).contains(&cmd.expected_revision.as_u64()) {
+            return Err(invalid(
+                "SaveWorkflowDraft exige une révision positive dans la plage du protocole"
+                    .to_owned(),
+            ));
+        }
+        let payload: unleash_protocol::SaveWorkflowDraftPayload =
+            serde_json::from_value(payload).map_err(invalid_payload)?;
+        payload.text
+    };
     // REQ-COMP-010 : la borne compte les octets UTF-8 du texte décodé, pas les caractères.
     if text.len() > unleash_protocol::MAX_WORKFLOW_DRAFT_BYTES {
         return Err(invalid(
             "Texte du brouillon au-delà de 1 048 576 octets UTF-8".to_owned(),
         ));
     }
+    let text_utf8 = text.into_bytes();
+    let mutation = if creating {
+        CommandMutation::CreateWorkflowDraft {
+            draft_id: draft,
+            project_id: project,
+            text_utf8,
+        }
+    } else {
+        CommandMutation::SaveWorkflowDraft {
+            draft_id: draft,
+            project_id: project,
+            text_utf8,
+        }
+    };
     Ok(PreparedCommand {
         req: CommitCommandRequest {
             actor_id: session.actor_id.clone(),
@@ -2586,11 +2732,7 @@ fn prepare_create_workflow_draft(
             result_ref: None,
             retention_days_override: None,
             fence_assertion: None,
-            mutation: CommandMutation::CreateWorkflowDraft {
-                draft_id: draft,
-                project_id: project,
-                text_utf8: text.into_bytes(),
-            },
+            mutation,
             events: Vec::new(),
             capacity_reservations: Vec::new(),
             budget_reservations: Vec::new(),

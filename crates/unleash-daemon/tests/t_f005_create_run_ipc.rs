@@ -63,10 +63,17 @@ fn wire_run_fixture(
     customize: impl FnOnce(&mut Value),
 ) -> (workflow_run::Fixture, CommandEnvelope, Sha256Digest) {
     let actor = ActorId::new(format!("uid:{}", effective_uid())).unwrap();
-    let (fixture, mut envelope, _) =
+    let (fixture, envelope, _) =
         workflow_run::prepare(config, actor, role_level, |workflow, _, _| {
             customize(workflow);
         });
+    wire_seeded_run(fixture, envelope)
+}
+
+fn wire_seeded_run(
+    fixture: workflow_run::Fixture,
+    mut envelope: CommandEnvelope,
+) -> (workflow_run::Fixture, CommandEnvelope, Sha256Digest) {
     let hash: String = fixture
         .store
         .read_snapshot(|db, _| {

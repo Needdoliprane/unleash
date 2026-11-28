@@ -32,6 +32,8 @@ Le 23 novembre, ROOT a essayé plusieurs volumes avant de lire le journal de lan
 
 Sur la fixture Ollama de Q-19, le port était en écoute pendant la détection du GPU. La première sonde a interrompu ce démarrage. Après correction du banc, deux sondes ont expiré puis l’API a répondu sur le même PID, avant l’échéance de démarrage. Après un autre arrêt, la lecture du manifeste v2 a retrouvé l’import engagé et permis de reprendre avec le modèle existant. Voir la [reprise de la fixture Ollama](../state/goals/g0003-m2/journal.md#reprise-de-la-fixture-ollama).
 
+Sur M3, le premier essai de démarrage s’arrête avant compilation sur la résolution hors ligne de `sqlx`. Le `CARGO_HOME` par défaut ne permet pas d’extraire les archives du registre de remplacement dans son montage en lecture seule. Pour les arbres qui contiennent ce verrou Cargo, reprendre ensemble la configuration de source F002 et son `CARGO_HOME` de projet inscriptible dans Docker, y compris pour les tests SQLite. Le premier essai avec ce couple compile et atteint l’assertion de la régression sur `56f496d`. Le journal M3 consigne la commande et le résultat dans « Témoin d’initialisation du daemon ».
+
 ## RETEX-005 — Valider les expressions du workflow avant intégration
 
 La rétro G7 du cycle Settings a retrouvé trois conditions `jobs.*.if` invalides dans le workflow publié avec M1. Elles utilisaient `hashFiles`, disponible au niveau des étapes après le checkout.

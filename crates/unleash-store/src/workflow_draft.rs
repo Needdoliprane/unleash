@@ -8,7 +8,8 @@ use std::collections::HashSet;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use unleash_domain::{ActorId, CommandId, DraftId, ProjectId, Revision, Sha256Digest, TimestampMs};
 use unleash_protocol::{
-    CreateWorkflowDraftPayload, ReasonCode, WorkflowDraftProjection, WorkflowDraftSource,
+    CommandEnvelope, CreateWorkflowDraftPayload, MAX_WIRE_REVISION, MAX_WORKFLOW_DRAFT_BYTES,
+    ReasonCode, SaveWorkflowDraftPayload, WorkflowDraftProjection, WorkflowDraftSource,
 };
 
 use crate::StoreError;
@@ -17,38 +18,54 @@ use crate::commands::{AggregateKind, CommandMutation, CommitCommandRequest};
 pub(crate) mod derived;
 
 const CREATE: &str = "CreateWorkflowDraft";
+const SAVE: &str = "SaveWorkflowDraft";
 
 /// Checks that the prepared mutation retains the draft identified by the command.
 pub(crate) fn validate_identity(req: &CommitCommandRequest) -> Result<(), StoreError> {
-    if let CommandMutation::CreateWorkflowDraftFromVersion(prepared) = &req.mutation {
-        return prepared.validate_identity(req);
-    }
     let envelope = &req.envelope;
-    let CommandMutation::CreateWorkflowDraft {
-        draft_id,
-        project_id,
-        text_utf8,
-    } = &req.mutation
-    else {
-        return if envelope.command_type == CREATE {
-            Err(inconsistent_draft())
-        } else {
-            Ok(())
-        };
+    let (operation, draft_id, project_id, text_utf8) = match &req.mutation {
+        CommandMutation::CreateWorkflowDraftFromVersion(prepared) => {
+            return prepared.validate_identity(req);
+        }
+        CommandMutation::CreateWorkflowDraft {
+            draft_id,
+            project_id,
+            text_utf8,
+        } => (CREATE, draft_id, project_id, text_utf8),
+        CommandMutation::SaveWorkflowDraft {
+            draft_id,
+            project_id,
+            text_utf8,
+        } => (SAVE, draft_id, project_id, text_utf8),
+        _ if matches!(envelope.command_type.as_str(), CREATE | SAVE) => {
+            return Err(inconsistent_draft());
+        }
+        _ => return Ok(()),
     };
 
-    if envelope.command_type != CREATE
+    if envelope.command_type != operation
         || envelope.aggregate_id != draft_id.as_uuid()
         || envelope.project_id != Some(*project_id)
         || req.target_aggregate != AggregateKind::WorkflowDraft
+        || text_utf8.len() > MAX_WORKFLOW_DRAFT_BYTES
+        || (operation == SAVE
+            && (draft_id.as_uuid().is_nil()
+                || !(1..=MAX_WIRE_REVISION).contains(&envelope.expected_revision.as_u64())))
     {
         return Err(inconsistent_draft());
     }
 
-    let payload: CreateWorkflowDraftPayload =
-        serde_json::from_value(serde_json::Value::Object(envelope.payload.clone()))
-            .map_err(|_| inconsistent_draft())?;
-    let WorkflowDraftSource::Text { text } = payload.source;
+    let payload = serde_json::Value::Object(envelope.payload.clone());
+    let text = if operation == CREATE {
+        let payload: CreateWorkflowDraftPayload =
+            serde_json::from_value(payload).map_err(|_| inconsistent_draft())?;
+        let WorkflowDraftSource::Text { text } = payload.source;
+        text
+    } else {
+        let payload: SaveWorkflowDraftPayload =
+            serde_json::from_value(payload).map_err(|_| inconsistent_draft())?;
+        payload.text
+    };
     if text.as_bytes() != text_utf8 {
         return Err(inconsistent_draft());
     }
@@ -116,6 +133,63 @@ pub(crate) fn insert_tx(
     Ok(Revision::new(1))
 }
 
+/// Retient la nouvelle tête du brouillon et ses octets dans la transaction du reçu.
+/// Les rapports existants restent attachés à leur révision et à leur digest.
+pub(crate) fn save_tx(
+    tx: &Transaction<'_>,
+    now_ms: TimestampMs,
+    envelope: &CommandEnvelope,
+    draft: DraftId,
+    project: ProjectId,
+    text_utf8: &[u8],
+) -> Result<Revision, StoreError> {
+    let draft = draft.to_string();
+    let project = project.to_string();
+    let revision: i64 = tx
+        .query_row(
+            "SELECT revision FROM workflow_drafts WHERE draft_id=?1 AND project_id=?2",
+            params![draft, project],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or_else(draft_not_found)?;
+    let current_revision = decode_revision(revision)?;
+    if current_revision != envelope.expected_revision {
+        return Err(StoreError::RevisionConflict {
+            current_revision,
+            expected_revision: envelope.expected_revision,
+            command_id: Some(envelope.command_id),
+        });
+    }
+    if current_revision.as_u64() >= MAX_WIRE_REVISION {
+        return Err(StoreError::InvalidArgument {
+            reason: None,
+            message: "Le brouillon a atteint la révision maximale du protocole".to_owned(),
+        });
+    }
+    let next = revision + 1;
+    let hash = Sha256Digest::from_bytes(text_utf8).to_string();
+    let updated = tx.execute(
+        "UPDATE workflow_drafts SET text_utf8=?3,text_hash=?4,revision=?5,updated_at_ms=?6
+         WHERE draft_id=?1 AND project_id=?2 AND revision=?7",
+        params![
+            draft,
+            project,
+            text_utf8,
+            hash,
+            next,
+            now_ms.as_i64(),
+            revision
+        ],
+    )?;
+    if updated != 1 {
+        return Err(StoreError::InvariantViolation(
+            "mise à jour de brouillon sans ligne correspondante".to_owned(),
+        ));
+    }
+    decode_revision(next)
+}
+
 fn ensure_creatable(
     tx: &Transaction<'_>,
     schema_version: i64,
@@ -152,7 +226,7 @@ fn ensure_creatable(
     Ok(())
 }
 
-fn require_project_access(
+pub(crate) fn require_project_access(
     project: ProjectId,
     allowed_projects: Option<&HashSet<ProjectId>>,
     operation: &str,
@@ -191,11 +265,7 @@ pub(crate) fn get_conn(
             },
         )
         .optional()?;
-    let Some((revision, text_hash, text_utf8)) = found else {
-        return Err(StoreError::NotFound(
-            "Brouillon introuvable dans le projet demandé".to_owned(),
-        ));
-    };
+    let (revision, text_hash, text_utf8) = found.ok_or_else(draft_not_found)?;
     // Le texte rendu et son empreinte sont relus ensemble : ils décrivent la même révision.
     let retained = Sha256Digest::from_bytes(&text_utf8);
     let text_hash: Sha256Digest = text_hash.parse().map_err(|error| {
@@ -209,14 +279,21 @@ pub(crate) fn get_conn(
     let text = String::from_utf8(text_utf8).map_err(|_| {
         StoreError::InvariantViolation("texte de brouillon stocké non UTF-8".to_owned())
     })?;
-    let revision = u64::try_from(revision).map_err(|_| {
-        StoreError::InvariantViolation("révision de brouillon stockée négative".to_owned())
-    })?;
     Ok(WorkflowDraftProjection {
         project_id: project,
         draft_id: draft,
-        revision: Revision::new(revision),
+        revision: decode_revision(revision)?,
         text,
         text_hash: retained,
+    })
+}
+
+fn draft_not_found() -> StoreError {
+    StoreError::NotFound("Brouillon introuvable dans le projet demandé".to_owned())
+}
+
+fn decode_revision(revision: i64) -> Result<Revision, StoreError> {
+    u64::try_from(revision).map(Revision::new).map_err(|_| {
+        StoreError::InvariantViolation("révision de brouillon stockée négative".to_owned())
     })
 }

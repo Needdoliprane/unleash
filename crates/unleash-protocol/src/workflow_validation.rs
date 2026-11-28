@@ -404,7 +404,9 @@ fn positive_revision<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Revis
     Ok(revision)
 }
 
-fn wire_sha256<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Sha256Digest, D::Error> {
+pub(crate) fn wire_sha256<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Sha256Digest, D::Error> {
     let prefixed = String::deserialize(deserializer)?;
     let hex = prefixed
         .strip_prefix("sha256:")
