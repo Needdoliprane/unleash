@@ -133,7 +133,10 @@ fn t_f005_001_delivers_pinned_task_after_activation() {
     assert_ordinary_worker_protocol();
 
     let directory = local_test_dir("worker-pinned-task").unwrap();
-    let store = UnleashStore::open(StoreConfig::new(directory.path())).unwrap();
+    let mut config = StoreConfig::new(directory.path());
+    // The storage floor is exercised separately by the Store tests.
+    config.min_free_space_bytes = 64 * 1024 * 1024;
+    let store = UnleashStore::open(config).unwrap();
     let actor = ActorId::new("user:worker-task-fixture").unwrap();
     let fixture = Fixture::on_store(store, "worker-task-fixture", actor, true);
     let admission = admit_task_fixture(&fixture);
