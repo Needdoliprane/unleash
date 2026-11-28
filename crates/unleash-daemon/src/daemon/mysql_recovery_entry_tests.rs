@@ -137,7 +137,7 @@ async fn t_f002_mysql_daemon_rejects_parallel_writer_and_allows_successor() {
     let (first, mut writer) =
         start_ready_project_socket(config(primary.path()), options.clone()).await;
     let first_hello = writer.hello().clone();
-    let (writer_id, fence) = fixture_writer(&mut observer).await;
+    let (writer_id, writer_epoch) = fixture_writer(&mut observer).await;
     assert!(writer_id.is_some());
     assert_eq!(first.data_root(), primary.path().join("data").as_path());
     assert_eq!(
@@ -159,7 +159,10 @@ async fn t_f002_mysql_daemon_rejects_parallel_writer_and_allows_successor() {
         "expected the database writer lock to refuse the competing daemon, got {refusal}"
     );
     assert_no_endpoint(&next_rdv);
-    assert_eq!(fixture_writer(&mut observer).await, (writer_id, fence));
+    assert_eq!(
+        fixture_writer(&mut observer).await,
+        (writer_id, writer_epoch)
+    );
 
     let project = ProjectId::from_u128(0xf002_1402);
     let command = socket_project_command(
@@ -174,16 +177,16 @@ async fn t_f002_mysql_daemon_rejects_parallel_writer_and_allows_successor() {
     let report = first.shutdown_graceful("writer succession").await.unwrap();
     assert_eq!(report.outcome, StopOutcome::Complete);
     assert_no_endpoint(first.rendezvous_dir());
-    assert_eq!(fixture_writer(&mut observer).await, (None, fence));
+    assert_eq!(fixture_writer(&mut observer).await, (None, writer_epoch));
     drop(first);
 
     let (next, mut reader) = start_ready_project_socket(next_config, options).await;
     assert_eq!(next.socket_path(), next_rdv.join(SOCKET_FILENAME).as_path());
     assert_eq!(next.data_root(), successor.path().join("data").as_path());
     assert_successor_lineage(&first_hello, reader.hello());
-    let (next_writer, next_fence) = fixture_writer(&mut observer).await;
+    let (next_writer, next_writer_epoch) = fixture_writer(&mut observer).await;
     assert!(next_writer.is_some());
-    assert_eq!(Some(next_fence), fence.checked_add(1));
+    assert_eq!(Some(next_writer_epoch), writer_epoch.checked_add(1));
     let retained = assert_recovered_project(&mut reader, &command, project).await;
     assert_eq!(retained, original_receipt);
     drop(reader);
@@ -192,18 +195,23 @@ async fn t_f002_mysql_daemon_rejects_parallel_writer_and_allows_successor() {
         StopOutcome::Complete
     );
     assert_no_endpoint(&next_rdv);
-    assert_eq!(fixture_writer(&mut observer).await, (None, next_fence));
+    assert_eq!(
+        fixture_writer(&mut observer).await,
+        (None, next_writer_epoch)
+    );
     observer.close().await.unwrap();
 }
 
 async fn fixture_writer(observer: &mut MySqlConnection) -> (Option<i64>, u64) {
-    sqlx::query_as(
+    let read = sqlx::query_as(
         "SELECT CAST(IS_USED_LOCK(DATABASE()) AS SIGNED), writer_epoch
          FROM mysql_project_ledger WHERE singleton = 1",
     )
-    .fetch_one(observer)
-    .await
-    .unwrap()
+    .fetch_one(observer);
+    tokio::time::timeout(Duration::from_secs(5), read)
+        .await
+        .unwrap_or_else(|_| panic!("timed out reading MySQL writer ownership"))
+        .unwrap()
 }
 
 fn assert_no_endpoint(rendezvous: &Path) {
@@ -245,16 +253,18 @@ async fn start_ready_project_socket(
     config: DaemonConfig,
     options: MySqlConnectOptions,
 ) -> (DaemonHandle, UnleashClient) {
-    let DaemonStartOutcome::Started(handle) = UnleashDaemon::start_mysql_fixture(config, options)
-        .await
-        .unwrap()
-    else {
-        panic!("the daemon must own the fixture socket");
-    };
-    tokio::time::timeout(Duration::from_secs(15), handle.wait_ready())
-        .await
-        .unwrap()
-        .unwrap();
+    let handle = tokio::time::timeout(Duration::from_secs(15), async {
+        let outcome = UnleashDaemon::start_mysql_fixture(config, options)
+            .await
+            .unwrap();
+        let DaemonStartOutcome::Started(handle) = outcome else {
+            panic!("the daemon must own the fixture socket");
+        };
+        handle.wait_ready().await.unwrap();
+        handle
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the MySQL fixture daemon did not reach Ready within 15 seconds"));
     assert_eq!(handle.mode(), DaemonMode::Ready);
     let client = UnleashClient::connect(ClientConfig::new(
         handle.socket_path().to_path_buf(),
