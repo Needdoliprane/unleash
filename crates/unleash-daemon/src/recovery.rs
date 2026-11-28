@@ -203,35 +203,16 @@ pub fn classify_and_finish_recovery(
 fn inspect_live_processes_read_only(
     store: &UnleashStore,
 ) -> Result<Vec<(String, &'static str)>, DaemonError> {
-    let entries = store.read_snapshot(|conn, _ctx| {
-        let mut stmt = conn.prepare(
-            "SELECT process_id, pid, boot_identity, start_identity, owner_uid
-             FROM processes WHERE state = 'live'",
-        )?;
-        let rows = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, Option<i64>>(1)?,
-                r.get::<_, Option<String>>(2)?,
-                r.get::<_, Option<String>>(3)?,
-                r.get::<_, i64>(4)?,
-            ))
-        })?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r?);
-        }
-        Ok(out)
-    })?;
+    let entries = store.read_live_processes_for_recovery()?;
 
     let mut verdicts = Vec::with_capacity(entries.len());
-    for (proc_id, pid_opt, boot_opt, start_opt, owner_uid_i64) in entries {
-        let state = match (pid_opt, boot_opt, start_opt) {
+    for entry in entries {
+        let state = match (entry.pid, entry.boot_identity, entry.start_identity) {
             (Some(pid_i64), Some(boot), Some(start)) if pid_i64 > 0 => {
                 let pid = u32::try_from(pid_i64).unwrap_or(0);
                 match inspect_process_identity(pid) {
                     Ok(observed) => {
-                        let expected_uid = u32::try_from(owner_uid_i64).unwrap_or(0);
+                        let expected_uid = u32::try_from(entry.owner_uid).unwrap_or(0);
                         let expected = unleash_platform::OsProcessIdentity {
                             pid,
                             pgid: observed.pgid,
@@ -255,7 +236,7 @@ fn inspect_live_processes_read_only(
             }
             _ => "suspect",
         };
-        verdicts.push((proc_id, state));
+        verdicts.push((entry.process_id, state));
     }
     Ok(verdicts)
 }

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Persistance de l'entrée et de la fin de la récupération du daemon.
+//! Persistance de la récupération du daemon.
 
 use chrono::{DateTime, Utc};
 use rusqlite::{Transaction, params};
@@ -19,7 +19,46 @@ use crate::{
 const RECOVERY_STARTED_EVENT: &str = "DaemonRecoveryStarted";
 const RECOVERY_READY_EVENT: &str = "DaemonReady";
 
+/// Identité persistée d'un processus à vérifier pendant la récupération.
+#[derive(Debug)]
+pub struct RecoveryProcessRow {
+    /// Identifiant de la ligne du processus.
+    pub process_id: String,
+    /// PID enregistré, si disponible.
+    pub pid: Option<i64>,
+    /// Identité de démarrage de l'OS enregistrée, si disponible.
+    pub boot_identity: Option<String>,
+    /// Identité de lancement du processus enregistrée, si disponible.
+    pub start_identity: Option<String>,
+    /// UID enregistré sous sa représentation SQLite.
+    pub owner_uid: i64,
+}
+
 impl UnleashStore {
+    /// Lit les processus enregistrés comme `live` dans un snapshot du Store.
+    ///
+    /// # Errors
+    /// Retourne une erreur si le snapshot ou le décodage d'une ligne échoue.
+    pub fn read_live_processes_for_recovery(&self) -> Result<Vec<RecoveryProcessRow>, StoreError> {
+        self.read_snapshot(|conn, _ctx| {
+            let mut stmt = conn.prepare(
+                "SELECT process_id, pid, boot_identity, start_identity, owner_uid
+                 FROM processes WHERE state = 'live'",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok(RecoveryProcessRow {
+                    process_id: row.get(0)?,
+                    pid: row.get(1)?,
+                    boot_identity: row.get(2)?,
+                    start_identity: row.get(3)?,
+                    owner_uid: row.get(4)?,
+                })
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(StoreError::from_rusqlite)
+        })
+    }
+
     /// Engage l'entrée en récupération et son événement dans la même transaction.
     ///
     /// Retourne l'état engagé, le mode précédent et l'événement avec son curseur.
