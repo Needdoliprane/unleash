@@ -1371,36 +1371,43 @@ fn t_f005_004_debits_later_tasks_once_and_refuses_exhaustion_after_reopen() {
 }
 
 #[test]
-fn t_f002_005_preserves_legacy_run_and_refuses_activation_with_unknown_budget() {
-    use unleash_store::{BackupRetentionTier, PrepareBackupRequest};
-
-    let directory = local_test_dir("f005-budget-v019").unwrap();
-    let mut previous = StoreConfig::new(directory.path());
-    previous.max_supported_schema_version = 19;
+fn t_f005_004_refuses_activation_with_unknown_budget_after_reopen() {
+    let directory = local_test_dir("f005-budget-unknown").unwrap();
+    let config = StoreConfig::new(directory.path());
     let actor = ActorId::new(OWNER).unwrap();
-    let fixture = Fixture::on_store(UnleashStore::open(previous).unwrap(), OWNER, actor, true);
+    let store = UnleashStore::open(config.clone()).unwrap();
+    let fixture = Fixture::on_store(store, OWNER, actor, true);
     let run = fixture.run;
     let plan = fixture.activation(26, 2, &fixture.plan);
-    let backup = fixture
+    let updated = fixture
         .store
-        .prepare_backup(PrepareBackupRequest {
-            destination_dir: directory.path().join("v019-backup"),
-            retention_tier: BackupRetentionTier::Manual,
-            coverage: "db_and_objects".to_owned(),
+        .execute_in_writer_tx(WriteCriticality::Normal, move |tx, _| {
+            Ok(tx.execute(
+                "UPDATE workflow_runs SET max_step_activations=NULL,step_activations_used=NULL
+                 WHERE run_id=?1 AND max_step_activations IS NOT NULL AND step_activations_used=0",
+                [run.to_string()],
+            )?)
         })
         .unwrap();
+    assert_eq!(updated, 1);
     fixture.store.shutdown().unwrap();
 
-    let mut config = StoreConfig::new(directory.path());
-    config.max_supported_schema_version = 20;
-    let store = UnleashStore::open_with_migration_backup(config, Some(backup.backup_id)).unwrap();
-    assert_eq!(store.daemon_state().unwrap().schema_version, 20);
+    let store = UnleashStore::open(config).unwrap();
+    assert_eq!(
+        store.daemon_state().unwrap().schema_version,
+        unleash_store::CURRENT_SCHEMA_VERSION
+    );
     let inspect = || {
         store
             .read_snapshot(|db, _| {
                 Ok(db.query_row(
-                    "SELECT state,revision,max_step_activations,step_activations_used
-               FROM workflow_runs WHERE run_id=?1",
+                    "SELECT state,revision,max_step_activations,step_activations_used,
+                            (SELECT count(*) FROM tasks WHERE run_id=?1),
+                            (SELECT count(*) FROM command_receipts
+                             WHERE aggregate_id=?1 AND command_type='ActivateWorkflowTask'),
+                            (SELECT count(*) FROM events
+                             WHERE aggregate_id=?1 AND event_type='NodeActivated')
+                     FROM workflow_runs WHERE run_id=?1",
                     [run.to_string()],
                     |row| {
                         Ok((
@@ -1408,17 +1415,22 @@ fn t_f002_005_preserves_legacy_run_and_refuses_activation_with_unknown_budget() 
                             row.get::<_, i64>(1)?,
                             row.get::<_, Option<i64>>(2)?,
                             row.get::<_, Option<i64>>(3)?,
+                            row.get::<_, i64>(4)?,
+                            row.get::<_, i64>(5)?,
+                            row.get::<_, i64>(6)?,
                         ))
                     },
                 )?)
             })
             .unwrap()
     };
-    assert_eq!(inspect(), ("running".to_owned(), 2, None, None));
+    let before = inspect();
+    assert_eq!(before, ("running".to_owned(), 2, None, None, 0, 0, 0));
     assert!(matches!(
         store.activate_workflow_task(plan),
-        Err(StoreError::EvidenceUnavailable(_))
+        Err(StoreError::EvidenceUnavailable(message))
+            if message == "workflow activation budget is unavailable for this run"
     ));
-    assert_eq!(inspect(), ("running".to_owned(), 2, None, None));
+    assert_eq!(inspect(), before);
     store.shutdown().unwrap();
 }
