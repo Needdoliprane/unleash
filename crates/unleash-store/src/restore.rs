@@ -721,19 +721,17 @@ enum SourceTrackOutcome {
     FallbackUnwritableManifest,
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "Suivi transactionnel de restore_requests en base source avec repli manifeste 0600"
-)]
-fn ensure_source_restore_tracking(
-    src_db: &Path,
-    req: &RestoreBackupRequest,
-    backup_id: BackupId,
-    restore_id: RestoreId,
-    receipt_id: ReceiptId,
-    now_ms: TimestampMs,
-) -> Result<SourceTrackOutcome, StoreError> {
-    let mut conn = match Connection::open_with_flags(
+fn open_restore_source(req: &RestoreBackupRequest) -> Result<Option<Connection>, StoreError> {
+    if req.source_db_unreadable {
+        return Ok(None);
+    }
+    let Some(src_db) = req.source_db_path.as_deref() else {
+        return Err(StoreError::InvalidArgument {
+            reason: None,
+            message: "source_db_path requis quand source_db_unreadable = false".to_owned(),
+        });
+    };
+    let conn = match Connection::open_with_flags(
         src_db,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     ) {
@@ -745,7 +743,7 @@ fn ensure_source_restore_tracking(
                 StoreError::StorageCorrupt(_) | StoreError::StorageUnavailable(_)
             ) && src_db.exists()
             {
-                return Ok(SourceTrackOutcome::FallbackUnwritableManifest);
+                return Ok(None);
             }
             return Err(mapped);
         }
@@ -753,10 +751,29 @@ fn ensure_source_restore_tracking(
     if let Err(err) = conn.busy_timeout(std::time::Duration::from_millis(5_000)) {
         let mapped = StoreError::from_rusqlite(err);
         if matches!(mapped, StoreError::StorageCorrupt(_)) {
-            return Ok(SourceTrackOutcome::FallbackUnwritableManifest);
+            return Ok(None);
         }
         return Err(mapped);
     }
+    match schema::require_current(&conn) {
+        Ok(_) => Ok(Some(conn)),
+        Err(StoreError::StorageCorrupt(_) | StoreError::StorageUnavailable(_)) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "Suivi transactionnel de restore_requests en base source avec repli manifeste 0600"
+)]
+fn ensure_source_restore_tracking(
+    conn: &mut Connection,
+    req: &RestoreBackupRequest,
+    backup_id: BackupId,
+    restore_id: RestoreId,
+    receipt_id: ReceiptId,
+    now_ms: TimestampMs,
+) -> Result<SourceTrackOutcome, StoreError> {
     conn.pragma_update(None, "foreign_keys", "ON")
         .map_err(StoreError::from_rusqlite)?;
 
@@ -1975,6 +1992,7 @@ pub(crate) fn execute_restore_backup(
         });
     }
 
+    let source_connection = open_restore_source(req)?;
     let now_ms = target_config.clock.now_ms();
     let existing_target_manifest = read_maintenance_manifest(&target_config.maintenance_dir)?;
     let src_maint_dir_opt = req
@@ -2054,18 +2072,10 @@ pub(crate) fn execute_restore_backup(
     )
     .entered();
 
-    let use_manifest_fallback = if req.source_db_unreadable {
-        true
-    } else {
-        let Some(src_db) = req.source_db_path.as_ref() else {
-            return Err(StoreError::InvalidArgument {
-                reason: None,
-                message: "source_db_path requis quand source_db_unreadable = false".to_owned(),
-            });
-        };
+    let use_manifest_fallback = if let Some(mut connection) = source_connection {
         matches!(
             ensure_source_restore_tracking(
-                src_db,
+                &mut connection,
                 req,
                 val.backup_id,
                 restore_id,
@@ -2074,6 +2084,8 @@ pub(crate) fn execute_restore_backup(
             )?,
             SourceTrackOutcome::FallbackUnwritableManifest
         )
+    } else {
+        true
     };
 
     let current_entry = MaintenanceManifestEntry {
