@@ -1,11 +1,11 @@
 //! Sources publiées communes aux bancs Store et IPC du run.
 
-#[expect(
+#[allow(
     dead_code,
-    reason = "La fixture de workflow est partagée par plusieurs suites"
+    reason = "Les suites qui partagent cette fixture en utilisent des parties différentes"
 )]
 #[path = "workflow_task.rs"]
-mod workflow_task;
+pub(crate) mod workflow_task;
 
 use serde_json::{Value, json};
 use unleash_domain::{ActorId, AgentLevel, ProjectId, Revision, RunId, Sha256Digest};
@@ -97,7 +97,14 @@ pub(crate) fn prepare_with_entry_documents(
         "version": 1, "scope": role_scope,
     });
     customize_entry_documents(&mut skill, &mut profile);
-    publish_fixture_version(&fixture, &principal, "skill", "skill.fixture", "skill-v1", &skill);
+    publish_fixture_version(
+        &fixture,
+        &principal,
+        "skill",
+        "skill.fixture",
+        "skill-v1",
+        &skill,
+    );
     publish_fixture_version(
         &fixture,
         &principal,

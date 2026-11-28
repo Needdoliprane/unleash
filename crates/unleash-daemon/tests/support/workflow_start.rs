@@ -5,7 +5,9 @@ use std::{os::unix::fs::PermissionsExt, path::Path};
 use serde_json::{Map, Value, json};
 use unleash_client::ClientError;
 use unleash_daemon::DaemonConfig;
-use unleash_domain::{ActorId, AgentLevel, CommandId, ReceiptId, RequestId, Revision, Sha256Digest};
+use unleash_domain::{
+    ActorId, AgentLevel, CommandId, ReceiptId, RequestId, Revision, Sha256Digest,
+};
 use unleash_protocol::{CommandEnvelope, ErrorCode, ReasonCode, ReceiptState, canonical_sha256};
 use unleash_store::{StoreConfig, UnleashStore};
 
@@ -110,7 +112,8 @@ async fn t_f005_004_starts_with_canonical_entry_skill_and_recovers_once() {
                 });
             },
             |legacy_skill, legacy_profile| {
-                skill.get_mut("scope")
+                skill
+                    .get_mut("scope")
                     .unwrap()
                     .clone_from(legacy_skill.get("scope").unwrap());
                 *legacy_skill = skill;
@@ -140,7 +143,9 @@ async fn assert_exact_budget_start(
     let prepared = client.query(&query).await.unwrap();
     if let Some(profile_hash) = expected_profile {
         assert_eq!(
-            prepared.result.pointer("/plan/bindings/developer/contracts"),
+            prepared
+                .result
+                .pointer("/plan/bindings/developer/contracts"),
             Some(&json!([{
                 "registry_version_id": "contract-v1",
                 "content_hash": profile_hash,

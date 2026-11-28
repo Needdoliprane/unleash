@@ -9,9 +9,6 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-#[path = "support/workflow_task.rs"]
-mod workflow_task;
-
 #[expect(
     dead_code,
     reason = "This suite uses the shared run fixture with custom entry documents"
@@ -28,7 +25,7 @@ use unleash_store::{
 };
 use unleash_testkit::local_test_dir;
 use uuid::Uuid;
-use workflow_task::{Fixture, VERSION, initial_context_fixture};
+use workflow_run::workflow_task::{Fixture, VERSION, initial_context_fixture};
 
 #[derive(Default)]
 struct ActivationCommitCutpoint(AtomicBool);
@@ -141,7 +138,8 @@ fn t_f005_004_starts_with_the_pinned_canonical_entry_contract() {
                 json!({"scope_id": project, "scope_revision": 1});
         },
         |legacy_skill, legacy_profile| {
-            skill.get_mut("scope")
+            skill
+                .get_mut("scope")
                 .unwrap()
                 .clone_from(legacy_skill.get("scope").unwrap());
             *legacy_skill = skill;
