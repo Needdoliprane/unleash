@@ -143,7 +143,10 @@ fn t_f015_002_op_watch_interrupts_under_output_backpressure() -> Result<(), Box<
     let mut prefix = [0];
     output.get_mut().read_exact(&mut prefix)?;
     assert_eq!(prefix, [b'{']);
-    assert!(watch.0.try_wait()?.is_none(), "la CLI doit encore être active");
+    assert!(
+        watch.0.try_wait()?.is_none(),
+        "la CLI doit encore être active"
+    );
     assert!(
         Command::new("/bin/kill")
             .args(["-TERM", &watch.0.id().to_string()])
@@ -219,7 +222,10 @@ fn t_f015_002_op_watch_resumes_nonblocking_stdout() -> Result<(), Box<dyn Error>
 
     let mut line = String::from("{");
     output.read_line(&mut line)?;
-    assert!(line.ends_with('\n'), "la ligne en attente doit reprendre et se terminer");
+    assert!(
+        line.ends_with('\n'),
+        "la ligne en attente doit reprendre et se terminer"
+    );
     let delivered: Value = serde_json::from_str(&line)?;
     let cursor = EventCursor::new(daemon.stream_id(), Sequence::new(sequence));
     assert_eq!(delivered.get("kind"), Some(&json!("event")));

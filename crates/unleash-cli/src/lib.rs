@@ -34,7 +34,6 @@ use unleash_protocol::{
 use uuid::Uuid;
 
 pub mod configuration;
-pub mod op;
 pub mod provider;
 pub mod terminal;
 
@@ -107,10 +106,6 @@ pub enum CliError {
     #[error("Argument CLI invalide : {0}")]
     InvalidArgument(String),
 
-    /// La sous-commande `op` gère ses propres flux et son code de sortie dans le binaire.
-    #[error("La commande `op` doit être exécutée par le binaire `unleash`")]
-    OpRequiresBinary,
-
     /// Erreur de sérialisation JSON.
     #[error("Erreur JSON CLI : {0}")]
     Json(#[from] serde_json::Error),
@@ -168,12 +163,6 @@ pub enum Commands {
         /// Référence exacte `result_ref` du reçu d’acquisition de terminal.
         #[arg(long, requires = "project_id")]
         result_ref: Option<String>,
-    },
-    /// Exécute une opération du catalogue IPC ou suit le flux d'événements.
-    Op {
-        /// Action à exécuter.
-        #[command(subcommand)]
-        action: op::OpCommand,
     },
     /// Gestion des projets.
     Project {
@@ -388,11 +377,7 @@ pub enum DaemonCommand {
 ///
 /// # Errors
 /// Retourne [`CliError`] en cas d'erreur de transport, protocole ou argument.
-/// Les commandes `op` sont traitées par [`op::delegate`] dans le binaire.
 pub async fn run_cli(cli: &Cli) -> Result<Value, CliError> {
-    if matches!(&cli.command, Commands::Op { .. }) {
-        return Err(CliError::OpRequiresBinary);
-    }
     let explicit_socket = cli.socket.clone();
     let socket_path =
         tokio::task::spawn_blocking(move || resolve_socket_path(explicit_socket.as_deref()))
@@ -468,7 +453,6 @@ pub async fn run_cli(cli: &Cli) -> Result<Value, CliError> {
         Commands::Mission { action } => run_mission_command(&mut client, action).await,
         Commands::Daemon { action } => run_daemon_command(&mut client, action).await,
         Commands::Tui { .. } => Ok(json!({ "status": "exited" })),
-        Commands::Op { .. } => Err(CliError::OpRequiresBinary),
     }
 }
 

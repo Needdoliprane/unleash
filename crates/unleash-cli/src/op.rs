@@ -8,8 +8,9 @@
 //!   champ pour champ, et aucune opération n'est filtrée localement.
 //! - `stdout` ne porte que des données : un document JSON par commande, une ligne NDJSON par
 //!   enregistrement de `watch`. `stderr` porte les diagnostics, un objet JSON par ligne.
-//! - [`crate::run_cli`] ne traite pas `op` : le binaire délègue par [`delegate`], seul
-//!   propriétaire des flux et du code de sortie.
+//! - Le binaire possède les flux et quitte au retour de [`delegate`].
+//! - Un signal restitue le dernier curseur confirmé. Une ligne terminée en concurrence avec
+//!   le signal peut être rejouée si son accusé n'est pas encore observable.
 
 use std::collections::{HashSet, VecDeque, hash_map::RandomState};
 use std::fs::File;
@@ -20,14 +21,17 @@ use std::process::ExitCode;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use clap::{Args, Subcommand};
+use clap::{ArgMatches, Args, FromArgMatches, Subcommand};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{FileType, fstat};
+use rustix::io::Errno;
 use serde_json::{Map, Value, json};
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, Stderr, Stdout, stderr, stdout};
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
+use unleash_cli::resolve_socket_path;
 use unleash_client::{ClientConfig, ClientError, UnleashClient};
 use unleash_domain::{AuthorityGeneration, CommandId, ProjectId, RequestId, Revision};
 use unleash_protocol::{
@@ -37,12 +41,15 @@ use unleash_protocol::{
 };
 use uuid::Uuid;
 
-use crate::{Cli, Commands, next_uuid, resolve_socket_path};
-
 /// Taille de lot demandée à `SubscribeEvents`.
 const WATCH_BATCH_LIMIT: u32 = 128;
 /// Borne chaque écriture native avant de vérifier de nouveau si la ligne est attendue.
 const WATCH_WRITE_BYTES: usize = 16 * 1024;
+/// Intervalle entre deux vérifications de l'accusé sur une sortie non bloquante saturée.
+const WATCH_WRITE_READY_WAIT: Timespec = Timespec {
+    tv_sec: 0,
+    tv_nsec: 20_000_000,
+};
 /// Fenêtre de déduplication des identifiants d'événements déjà rendus.
 const DEDUPLICATION_WINDOW: usize = 4096;
 /// Intervalle entre deux inspections de reçu pendant `--wait`.
@@ -50,8 +57,7 @@ const RECEIPT_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Code de sortie de `unleash op` (contrat non interactif de F015, README de la crate).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum OpExit {
+enum OpExit {
     /// Lecture réussie, ou acceptation explicite d'une commande (`state=accepted`).
     Success = 0,
     /// Sortie de données impossible à écrire.
@@ -80,8 +86,7 @@ impl From<OpExit> for ExitCode {
 
 /// Échec d'une exécution `unleash op`.
 #[derive(Debug, Error)]
-#[non_exhaustive]
-pub enum OpError {
+enum OpError {
     /// Argument local invalide, refusé avant tout échange avec le daemon.
     #[error("Argument `unleash op` invalide : {0}")]
     Argument(String),
@@ -306,6 +311,14 @@ fn write_watch_line(out: &mut File, line: &WatchLine) -> io::Result<()> {
             Ok(0) => return Err(ErrorKind::WriteZero.into()),
             Ok(count) => remaining = remaining.split_at(count).1,
             Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                let mut descriptors = [PollFd::new(out, PollFlags::OUT)];
+                if let Err(error) = poll(&mut descriptors, Some(&WATCH_WRITE_READY_WAIT))
+                    && error != Errno::INTR
+                {
+                    return Err(error.into());
+                }
+            }
             Err(error) => return Err(error),
         }
     }
@@ -385,9 +398,19 @@ impl Seen {
     }
 }
 
+#[derive(Subcommand)]
+enum OpEntry {
+    /// Exécute une opération du catalogue IPC ou suit le flux d'événements.
+    Op {
+        /// Action à exécuter.
+        #[command(subcommand)]
+        action: OpCommand,
+    },
+}
+
 /// Sous-commandes de `unleash op`.
 #[derive(Debug, Clone, Subcommand)]
-pub enum OpCommand {
+enum OpCommand {
     /// Envoie une lecture et rend sa réponse.
     Query {
         /// Nom canonique de l'opération de lecture (ex. `GetProject`).
@@ -422,51 +445,55 @@ pub enum OpCommand {
 
 /// Cible et identité d'une commande `unleash op command`.
 #[derive(Debug, Clone, Args)]
-pub struct CommandOptions {
+struct CommandOptions {
     /// Agrégat ciblé par la commande.
     #[arg(long)]
-    pub aggregate: Uuid,
+    aggregate: Uuid,
     /// Révision attendue de l'agrégat (0 pour une création).
     #[arg(long)]
-    pub expected_revision: u64,
+    expected_revision: u64,
     /// Projet porté par l'enveloppe.
     #[arg(long)]
-    pub project: Option<Uuid>,
+    project: Option<Uuid>,
     /// Objet JSON lu dans `@fichier`.
     #[arg(long)]
-    pub payload: Option<String>,
+    payload: Option<String>,
     /// Clé d'idempotence à fournir avec sa lignée d'origine. Générée si omise.
     #[arg(long)]
-    pub command_id: Option<Uuid>,
+    command_id: Option<Uuid>,
     /// Lignée d'origine d'une commande rejouée ; jamais recopiée depuis `Hello`.
     #[arg(long, requires = "command_id")]
-    pub authority_generation: Option<Uuid>,
+    authority_generation: Option<Uuid>,
     /// Suit la commande jusqu'à un état terminal, une erreur ou le délai `--timeout-ms`.
     #[arg(long)]
-    pub wait: bool,
+    wait: bool,
+}
+
+pub(super) fn with_subcommand(command: clap::Command) -> clap::Command {
+    OpEntry::augment_subcommands(command)
 }
 
 /// Exécute `unleash op` quand c'est la commande demandée et rend son code de sortie.
 ///
-/// Toute autre commande rend `None` et reste traitée par [`crate::run_cli`].
-pub async fn delegate(cli: &Cli) -> Option<ExitCode> {
-    let Commands::Op { action } = &cli.command else {
+/// Toute autre commande reste traitée par [`unleash_cli::run_cli`].
+pub(super) async fn delegate(arguments: &mut ArgMatches) -> Option<ExitCode> {
+    if !OpEntry::has_subcommand(arguments.subcommand_name()?) {
         return None;
-    };
-    let timeout = Duration::from_millis(cli.timeout_ms.max(100));
+    }
+    let OpEntry::Op { action } =
+        OpEntry::from_arg_matches_mut(arguments).unwrap_or_else(|error| error.exit());
+    let socket = arguments.get_one::<PathBuf>("socket").map(PathBuf::as_path);
+    let timeout_ms = arguments
+        .get_one::<u64>("timeout_ms")
+        .copied()
+        .unwrap_or_default();
+    let timeout = Duration::from_millis(timeout_ms.max(100));
     let mut streams = Streams {
         out: DataOutput::Standard(stdout()),
         err: stderr(),
     };
     let mut context = Context::default();
-    let outcome = run(
-        cli.socket.as_deref(),
-        timeout,
-        action,
-        &mut streams,
-        &mut context,
-    )
-    .await;
+    let outcome = run(socket, timeout, &action, &mut streams, &mut context).await;
     let watch_interrupted = matches!(&outcome, Ok(OpExit::Success));
     let exit = match outcome {
         Ok(code) => code.into(),
@@ -668,7 +695,7 @@ async fn query(
     project: Option<Uuid>,
     payload: Map<String, Value>,
 ) -> Result<OpExit, OpError> {
-    let request_id = RequestId::from_uuid(next_uuid());
+    let request_id = RequestId::from_uuid(Uuid::new_v4());
     context.request_id = Some(request_id);
     let envelope = QueryEnvelope {
         protocol_version: ProtocolVersion,
@@ -699,7 +726,7 @@ async fn receipt(
     context: &mut Context,
     command_id: CommandId,
 ) -> Result<OpExit, OpError> {
-    let request_id = RequestId::from_uuid(next_uuid());
+    let request_id = RequestId::from_uuid(Uuid::new_v4());
     context.request_id = Some(request_id);
     let inspection = client
         .get_command_receipt(request_id, command_id)
@@ -726,13 +753,13 @@ async fn command(
 ) -> Result<OpExit, OpError> {
     let (command_id, authority_generation) = request.explicit_identity.unwrap_or_else(|| {
         (
-            CommandId::from_uuid(next_uuid()),
+            CommandId::from_uuid(Uuid::new_v4()),
             client.hello().authority_generation,
         )
     });
     let envelope = CommandEnvelope {
         protocol_version: ProtocolVersion,
-        request_id: RequestId::from_uuid(next_uuid()),
+        request_id: RequestId::from_uuid(Uuid::new_v4()),
         command_id,
         authority_generation,
         actor_ref: None,
@@ -805,7 +832,7 @@ async fn follow(
 ) -> Followed {
     let deadline = Instant::now() + timeout;
     loop {
-        let request_id = RequestId::from_uuid(next_uuid());
+        let request_id = RequestId::from_uuid(Uuid::new_v4());
         let inspection =
             tokio::time::timeout_at(deadline, client.get_command_receipt(request_id, command_id))
                 .await;
@@ -833,7 +860,10 @@ async fn wait_signal(signal: Option<&mut Signal>) {
     }
 }
 
-async fn watch_signal(interrupt: &mut Option<Signal>, terminate: &mut Option<Signal>) -> &'static str {
+async fn watch_signal(
+    interrupt: &mut Option<Signal>,
+    terminate: &mut Option<Signal>,
+) -> &'static str {
     tokio::select! {
         () = wait_signal(interrupt.as_mut()) => "interrupt",
         () = wait_signal(terminate.as_mut()) => "terminate",
@@ -912,7 +942,7 @@ async fn watch(
     let start = if let Some(cursor) = after {
         cursor
     } else {
-        let request_id = RequestId::from_uuid(next_uuid());
+        let request_id = RequestId::from_uuid(Uuid::new_v4());
         context.request_id = Some(request_id);
         client
             .get_state_snapshot(request_id, None, Map::new())
