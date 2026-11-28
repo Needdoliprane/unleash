@@ -5,17 +5,226 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use unleash_harness::values::{Identifier, Version, VersionRef};
+use unleash_harness::{
+    ast::{Binding, Definition, Guard, NodeKind, TaskNode, TaskType},
+    contract::{SchemaCheck, SchemaVerdict, evaluate_schema_rule},
+    values::{Identifier, Version, VersionRef},
+};
 use unleash_protocol::{
-    canonicalize_to_vec, parse_json_value_strict, workflow_validation::WorkflowValidationProfile,
+    canonical_sha256, canonicalize_to_vec, parse_json_value_strict,
+    workflow_validation::WorkflowValidationProfile,
 };
 use unleash_store::{
     StoreError, UnleashStore, WorkflowValidationRegistryEntry, WorkflowValidationRegistryScope,
 };
 
-pub(super) struct ResolvedCatalogue {
-    pub(super) manifest_jcs: Vec<u8>,
+pub(super) struct ResolvedCatalogue<'a> {
+    versions: BTreeMap<&'a str, &'a WorkflowValidationRegistryEntry>,
     pub(super) documents: Vec<(Value, Value)>,
+}
+
+impl<'a> ResolvedCatalogue<'a> {
+    pub(super) fn manifest(&self) -> Result<Vec<u8>, StoreError> {
+        manifest_for_versions(self.versions.values().copied())
+    }
+
+    pub(super) fn manifest_with_local_contracts(
+        &self,
+        store: &UnleashStore,
+        entries: &'a [WorkflowValidationRegistryEntry],
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        let mut versions = self.versions.clone();
+        for (role, skill) in &self.documents {
+            let Some((reference, rules)) = local_contract_reference(role, skill) else {
+                return Ok(None);
+            };
+            let Ok(entry) = select_entry(
+                entries,
+                "contract",
+                reference.id.as_str(),
+                reference.version.get(),
+                Some(&reference.scope),
+            ) else {
+                return Ok(None);
+            };
+            let profile = read_registry_json(store, entry)?;
+            if !matches_local_contract_profile(&profile, &reference, skill, rules)? {
+                return Ok(None);
+            }
+            let _ = versions.insert(entry.registry_version_id.as_str(), entry);
+        }
+        manifest_for_versions(versions.into_values()).map(Some)
+    }
+
+    pub(super) fn supports_local_workflow(&self, definition: &Definition) -> bool {
+        self.documents
+            .iter()
+            .all(|(role, skill)| supports_local_role_and_skill(role, skill))
+            && definition.body().walk().all(|node| match node.kind() {
+                NodeKind::Sequence(_) => true,
+                NodeKind::Task(task) => {
+                    task.task_type() == TaskType::ExecuteSkill
+                        && self
+                            .skill_for_task(definition, task)
+                            .is_some_and(|skill| accepts_local_input_and_output(task, skill))
+                }
+                _ => false,
+            })
+            && self.has_typed_result_paths(definition, definition.success_when())
+    }
+
+    fn skill_for_task(&self, definition: &Definition, task: &TaskNode) -> Option<&Value> {
+        let Binding::Fixed { role } = definition.binding(task.binding())? else {
+            return None;
+        };
+        self.documents
+            .iter()
+            .find(|(candidate, _)| {
+                candidate.get("role_id").and_then(Value::as_str) == Some(role.id.as_str())
+                    && candidate.get("version").and_then(Value::as_u64) == Some(role.version.get())
+            })
+            .map(|(_, skill)| skill)
+    }
+
+    fn has_typed_result_paths(&self, definition: &Definition, guard: &Guard) -> bool {
+        match guard {
+            Guard::Eq { path, .. }
+            | Guard::Ne { path, .. }
+            | Guard::Lt { path, .. }
+            | Guard::Lte { path, .. }
+            | Guard::Gt { path, .. }
+            | Guard::Gte { path, .. }
+            | Guard::In { path, .. }
+            | Guard::Exists { path } => self.result_path_is_typed(definition, path.as_str()),
+            Guard::All { terms } | Guard::Any { terms } => terms
+                .iter()
+                .all(|term| self.has_typed_result_paths(definition, term)),
+            Guard::Not { term } => self.has_typed_result_paths(definition, term),
+        }
+    }
+
+    fn result_path_is_typed(&self, definition: &Definition, path: &str) -> bool {
+        // Les comparaisons sont déjà vérifiées par Harness lorsque le type est connu.
+        let mut parts = path.split('/').skip(1);
+        let (Some("results"), Some(node_id), Some(field)) =
+            (parts.next(), parts.next(), parts.next())
+        else {
+            return false;
+        };
+        let Some(mut node) = definition.body().walk().find(|node| node.id().as_str() == node_id)
+        else {
+            return false;
+        };
+        if field == "status" {
+            return parts.next().is_none();
+        }
+        if field != "outputs" {
+            return false;
+        }
+        while let NodeKind::Sequence(sequence) = node.kind() {
+            let Some(last) = sequence.steps().last() else {
+                return false;
+            };
+            node = last;
+        }
+        let NodeKind::Task(task) = node.kind() else {
+            return false;
+        };
+        self.skill_for_task(definition, task)
+            .and_then(|skill| skill.get("output_schema"))
+            .and_then(|schema| {
+                parts.try_fold(schema, |schema, field| {
+                    let field = field.replace("~1", "/").replace("~0", "~");
+                    schema.get("properties")?.get(field)
+                })
+            })
+            .is_some_and(is_supported_scalar_schema)
+    }
+}
+
+fn supports_local_role_and_skill(role: &Value, skill: &Value) -> bool {
+    let explicit_empty = |value: Option<&Value>| {
+        value.and_then(Value::as_array).is_some_and(Vec::is_empty)
+    };
+    explicit_empty(role.get("requested_capabilities"))
+        && explicit_empty(role.pointer("/model_policy/required_capabilities"))
+        && role
+            .pointer("/model_policy/fallback_allowed")
+            .and_then(Value::as_bool)
+            == Some(false)
+        && role
+            .pointer("/scope_policy/worktree_required")
+            .and_then(Value::as_bool)
+            == Some(false)
+        && explicit_empty(skill.get("requested_capabilities"))
+        && explicit_empty(skill.get("tools"))
+        && explicit_empty(skill.get("resources"))
+        && explicit_empty(skill.pointer("/acl/requested_grants"))
+        && skill
+            .pointer("/evaluation_policy/judge_policy")
+            .and_then(Value::as_str)
+            == Some("none")
+        && matches!(
+            role.get("skills").and_then(Value::as_array).map(Vec::as_slice),
+            Some([skill]) if Some(skill) == role.get("entry_skill")
+        )
+}
+
+fn accepts_local_input_and_output(task: &TaskNode, skill: &Value) -> bool {
+    let (Some(input_schema), Some(output_schema)) =
+        (skill.get("input_schema"), skill.get("output_schema"))
+    else {
+        return false;
+    };
+    if output_schema.get("type").and_then(Value::as_str) != Some("object")
+        || !is_supported_local_schema(output_schema)
+    {
+        return false;
+    }
+    let Ok(inputs) = serde_json::to_value(task.inputs()) else {
+        return false;
+    };
+    let input = SchemaCheck {
+        schema: input_schema,
+        instance: &inputs,
+    };
+    let output = SchemaCheck {
+        schema: output_schema,
+        instance: &Value::Null,
+    };
+    // Le contrôle hors ligne vérifie aussi la structure du schéma de sortie.
+    matches!(
+        evaluate_schema_rule("json_schema", &json!({"target": "input"}), input, output),
+        Ok(SchemaVerdict::Pass)
+    ) && evaluate_schema_rule("json_schema", &json!({"target": "output"}), input, output).is_ok()
+}
+
+fn is_supported_local_schema(schema: &Value) -> bool {
+    if schema.get("type").and_then(Value::as_str) != Some("object") {
+        return is_supported_scalar_schema(schema);
+    }
+    schema.as_object().is_some_and(|fields| {
+        fields.keys().all(|name| {
+            matches!(
+                name.as_str(),
+                "type" | "properties" | "required" | "additionalProperties"
+            )
+        }) && fields.get("additionalProperties").is_none_or(Value::is_boolean)
+            && fields
+                .get("properties")
+                .and_then(Value::as_object)
+                .is_some_and(|properties| properties.values().all(is_supported_local_schema))
+    })
+}
+
+fn is_supported_scalar_schema(schema: &Value) -> bool {
+    schema.as_object().is_some_and(|fields| {
+        fields.len() == 1
+            && matches!(
+                fields.get("type").and_then(Value::as_str),
+                Some("integer" | "boolean" | "string" | "null")
+            )
+    })
 }
 
 #[derive(Serialize)]
@@ -28,7 +237,7 @@ struct CatalogueManifest {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct EntrySkillReference {
+struct QualifiedRegistryReference {
     id: Identifier,
     version: Version,
     scope: Value,
@@ -38,11 +247,11 @@ pub(super) fn empty_manifest() -> Result<Vec<u8>, StoreError> {
     encode_manifest(Vec::new())
 }
 
-pub(super) fn resolve_local<'a>(
+pub(super) fn resolve_local<'entries, 'roles>(
     store: &UnleashStore,
-    entries: &[WorkflowValidationRegistryEntry],
-    roles: impl IntoIterator<Item = &'a VersionRef>,
-) -> Result<ResolvedCatalogue, StoreError> {
+    entries: &'entries [WorkflowValidationRegistryEntry],
+    roles: impl IntoIterator<Item = &'roles VersionRef>,
+) -> Result<ResolvedCatalogue<'entries>, StoreError> {
     let roles: BTreeSet<_> = roles
         .into_iter()
         .map(|role| (role.id.as_str(), role.version.get()))
@@ -65,8 +274,17 @@ pub(super) fn resolve_local<'a>(
         let _ = selected.insert(skill.registry_version_id.as_str(), skill);
         documents.push((role_document, skill_document));
     }
-    let versions = selected
-        .into_values()
+    Ok(ResolvedCatalogue {
+        versions: selected,
+        documents,
+    })
+}
+
+fn manifest_for_versions<'a>(
+    versions: impl IntoIterator<Item = &'a WorkflowValidationRegistryEntry>,
+) -> Result<Vec<u8>, StoreError> {
+    let entries = versions
+        .into_iter()
         .map(|entry| {
             json!({
                 "entry_kind": entry.entry_kind.as_str(),
@@ -78,10 +296,7 @@ pub(super) fn resolve_local<'a>(
             })
         })
         .collect();
-    Ok(ResolvedCatalogue {
-        manifest_jcs: encode_manifest(versions)?,
-        documents,
-    })
+    encode_manifest(entries)
 }
 
 fn select_entry<'a>(
@@ -111,44 +326,151 @@ fn read_document(
     schema_version: &str,
     identity_field: &str,
 ) -> Result<Value, StoreError> {
-    let incompatible = || {
-        StoreError::EvidenceUnavailable(format!(
-            "Document publié {} {}@{} incohérent avec sa version de registre",
-            entry.entry_kind,
-            entry.entry_id.as_str(),
-            entry.version
-        ))
-    };
-    let bytes = store.read_verified_object_bytes(entry.content_hash)?;
-    let Some(document) = std::str::from_utf8(&bytes)
-        .ok()
-        .and_then(|text| parse_json_value_strict(text).ok())
-    else {
-        return Err(incompatible());
-    };
+    let document = read_registry_json(store, entry)?;
     if document.get("schema_version").and_then(Value::as_str) != Some(schema_version)
         || document.get(identity_field).and_then(Value::as_str) != Some(entry.entry_id.as_str())
         || document.get("version").and_then(Value::as_u64) != Some(entry.version)
         || document.get("scope") != Some(&scope_value(entry.scope))
     {
-        return Err(incompatible());
+        return Err(incompatible_document(entry));
     }
     Ok(document)
 }
 
-fn entry_skill_reference(role: &Value) -> Result<EntrySkillReference, StoreError> {
+fn read_registry_json(
+    store: &UnleashStore,
+    entry: &WorkflowValidationRegistryEntry,
+) -> Result<Value, StoreError> {
+    let bytes = store.read_verified_object_bytes(entry.content_hash)?;
+    std::str::from_utf8(&bytes)
+        .ok()
+        .and_then(|text| parse_json_value_strict(text).ok())
+        .ok_or_else(|| incompatible_document(entry))
+}
+
+fn incompatible_document(entry: &WorkflowValidationRegistryEntry) -> StoreError {
+    StoreError::EvidenceUnavailable(format!(
+        "Document publié {} {}@{} incohérent avec sa version de registre",
+        entry.entry_kind,
+        entry.entry_id.as_str(),
+        entry.version
+    ))
+}
+
+fn entry_skill_reference(role: &Value) -> Result<QualifiedRegistryReference, StoreError> {
     role.get("entry_skill")
         .filter(|reference| {
             role.get("skills")
                 .and_then(Value::as_array)
                 .is_some_and(|skills| skills.contains(reference))
         })
-        .and_then(|reference| EntrySkillReference::deserialize(reference).ok())
+        .and_then(|reference| QualifiedRegistryReference::deserialize(reference).ok())
         .ok_or_else(|| {
             StoreError::EvidenceUnavailable(
                 "Le rôle publié doit identifier son skill d’entrée exact dans skills".to_owned(),
             )
         })
+}
+
+fn local_contract_reference<'a>(
+    role: &Value,
+    skill: &'a Value,
+) -> Option<(QualifiedRegistryReference, &'a [Value])> {
+    let [reference] = role.get("contracts")?.as_array()?.as_slice() else {
+        return None;
+    };
+    let reference = QualifiedRegistryReference::deserialize(reference).ok()?;
+    let contract = skill.get("contract")?.as_object()?;
+    if skill.get("contract_profile").is_some()
+        || contract.len() != 3
+        || contract.get("contract_id")?.as_str()? != reference.id.as_str()
+        || contract.get("version")?.as_u64()? != reference.version.get()
+    {
+        return None;
+    }
+    let rules = contract.get("rules")?.as_array()?;
+    if rules.is_empty() || rules.len() > 128 {
+        return None;
+    }
+    let mut ids = BTreeSet::new();
+    for rule in rules {
+        if !ids.insert(local_schema_rule_id(rule)?) {
+            return None;
+        }
+    }
+    Some((reference, rules))
+}
+
+fn local_schema_rule_id(rule: &Value) -> Option<&str> {
+    let fields = rule.as_object()?;
+    let parameters = fields.get("parameters")?.as_object()?;
+    if fields.len() != 6
+        || fields.get("validator")?.as_str()? != "json_schema"
+        || fields.get("severity")?.as_str()? != "required"
+        || !matches!(fields.get("on_unknown")?.as_str()?, "block" | "fail")
+        || parameters.len() != 1
+        || !matches!(
+            (
+                fields.get("phase")?.as_str()?,
+                parameters.get("target")?.as_str()?
+            ),
+            ("input", "input") | ("completion", "output")
+        )
+    {
+        return None;
+    }
+    let id = fields.get("id")?.as_str()?;
+    id.parse::<Identifier>().ok().map(|_| id)
+}
+
+fn matches_local_contract_profile(
+    profile: &Value,
+    reference: &QualifiedRegistryReference,
+    skill: &Value,
+    rules: &[Value],
+) -> Result<bool, StoreError> {
+    let Some(version @ (1 | 2)) = profile
+        .pointer("/execution_versions/validator_catalog/version")
+        .and_then(Value::as_u64)
+    else {
+        return Ok(false);
+    };
+    let (Some(input_schema), Some(output_schema)) =
+        (skill.get("input_schema"), skill.get("output_schema"))
+    else {
+        return Ok(false);
+    };
+    let required = rules
+        .iter()
+        .map(|rule| {
+            let sha256 = canonical_sha256(rule)?.hex();
+            Ok(json!({"id": rule.get("id"), "sha256": sha256}))
+        })
+        .collect::<Result<Vec<_>, unleash_protocol::ProtocolError>>()?;
+    let Some(profile_rules) = profile.get("required_rules").and_then(Value::as_array) else {
+        return Ok(false);
+    };
+    if required.len() != profile_rules.len()
+        || !required.iter().all(|rule| profile_rules.contains(rule))
+    {
+        return Ok(false);
+    }
+    let expected = json!({
+        "schema_version": "unleash.contract-profile.v1",
+        "profile_id": reference.id.as_str(),
+        "version": reference.version.get(),
+        "canonicalization": "RFC8785",
+        "input_schema_sha256": canonical_sha256(input_schema)?.hex(),
+        "output_schema_sha256": canonical_sha256(output_schema)?.hex(),
+        "required_rules": profile_rules,
+        "allowed_extension_validators": [],
+        "execution_versions": {
+            "compiler": {"id": "workflow-compiler", "version": 1},
+            "evaluator": {"id": "contract-evaluator", "version": 1},
+            "validator_catalog": {"id": "validator-catalog", "version": version},
+        },
+    });
+    Ok(profile == &expected)
 }
 
 fn scope_value(scope: WorkflowValidationRegistryScope) -> Value {
