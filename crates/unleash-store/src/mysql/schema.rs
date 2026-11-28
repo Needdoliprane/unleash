@@ -20,6 +20,8 @@ const SCHEMA: &str = include_str!("schema.sql");
 const CATALOG_TABLE_COUNT: u16 = 10;
 const CATALOG_DIGEST: &str =
     "sha256:7dc662d883c19c224b149330daaa1da56e5b23cacfd1d27a3a359af3709c8e31";
+// Process at most 64 KiB per SHOW CREATE TABLE definition after SQLx decodes the row.
+const MAX_TABLE_DDL_BYTES: usize = 64 * 1024;
 
 pub(super) async fn open(
     options: MySqlConnectOptions,
@@ -150,6 +152,9 @@ async fn verify_catalog(
             .fetch_one(&mut *connection)
             .await
             .map_err(|_| unavailable("lecture de la définition des tables"))?;
+        if ddl.len() > MAX_TABLE_DDL_BYTES {
+            return Err(incompatible("taille du catalogue"));
+        }
         if reported_name != *name {
             return Err(incompatible("nom de table du catalogue"));
         }
