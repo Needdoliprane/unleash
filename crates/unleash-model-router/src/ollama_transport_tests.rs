@@ -206,6 +206,14 @@ impl Observed {
         })
     }
 
+    fn with_client_shutdown(client_shutdown: watch::Receiver<bool>) -> Self {
+        Self {
+            adopted: true,
+            client_shutdown: Some(client_shutdown),
+            ..Self::default()
+        }
+    }
+
     fn len(&self) -> Result<usize, TestError> {
         Ok(self
             .observations
@@ -365,11 +373,7 @@ async fn t_f012_015_managed_probe_transfers_the_admitted_body_once() -> TestResu
     let response = format!("{PROGRESS}{END}");
     let reply = ok(&response);
     let (shutdown, client_shutdown) = watch::channel(false);
-    let observed = Observed {
-        adopted: true,
-        client_shutdown: Some(client_shutdown),
-        ..Observed::default()
-    };
+    let observed = Observed::with_client_shutdown(client_shutdown);
     let channel = Box::pin(async move { Ok((client, shutdown)) });
     let timer = Arc::new(ManualClockTimer::new(harness.clock.as_ref().clone()));
     let (execution, wire_request) = tokio::join!(
