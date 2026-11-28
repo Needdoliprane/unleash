@@ -14,7 +14,7 @@
     "cache/"
   ],
   "hash_algorithm": "sha256",
-  "source_tree_digest": "280c0a345b6ed882db103e1f8153a8ea71fb054f08eddc972a16c3d9aab4d43d",
+  "source_tree_digest": "ae4ecc1c6198beb6dcef2f4d7f42b2a0ffce91c2326b71f15fe4fc27b20c7337",
   "files": [
     {
       "path": "INDEX.md",
@@ -402,8 +402,8 @@
     },
     {
       "path": "architecture/sqlite-design.md",
-      "sha256": "82f11de7471d81e475c88e6670d9f10016e3bbd44e5a6b439f9580e18d1788a2",
-      "bytes": 79198,
+      "sha256": "3f33750a969698a3cb01dd2e25e299ce36073a32719bd32263b896f87c47282a",
+      "bytes": 79603,
       "media_type": "text/markdown"
     },
     {
@@ -1632,8 +1632,8 @@
     },
     {
       "path": "features/F009-knowledge-engine/interfaces.md",
-      "sha256": "9373a25d305ef01920698e997d8f59b318b45bdf2c5bf9c9613b2ff979d27004",
-      "bytes": 25360,
+      "sha256": "a1374a742516156c4624981cd6f6ecc039e1c49183dc8ab7ad14f778919b3beb",
+      "bytes": 25607,
       "media_type": "text/markdown"
     },
     {
@@ -2490,8 +2490,8 @@
     },
     {
       "path": "specs/shared-knowledge.md",
-      "sha256": "ccd7d21b4fe1971b25674d20bd450b44dc0e892c3cc39a1128717c43846ce2ed",
-      "bytes": 24523,
+      "sha256": "d4c4ebc3616e024ce8a21679d40ada9307e2d49fe953f26e29fac52a2e98a1a4",
+      "bytes": 25038,
       "media_type": "text/markdown"
     },
     {

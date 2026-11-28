@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! T-F009-009 : la transition en reprise lecture seule précède la préparation CAS.
 
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::thread::{self, ThreadId};
 
 use serde_json::{Value, json};
@@ -27,13 +27,14 @@ struct RecoveryOnDecisionId {
 impl IdGeneratorPort for RecoveryOnDecisionId {
     fn new_uuid(&self) -> Uuid {
         if thread::current().id() == self.caller {
-            let store = self.transition.lock().expect("garde de la fixture").take();
-            if let Some(store) = store {
-                store
-                    .upgrade()
-                    .expect("Store de la fixture vivant")
-                    .enter_read_only_recovery()
-                    .expect("transition sérialisée avant le pin");
+            let target = self
+                .transition
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            if let Some(store) = target.and_then(|target| target.upgrade()) {
+                let transition = store.enter_read_only_recovery();
+                assert!(transition.is_ok(), "transition avant le pin {transition:?}");
             }
         }
         self.ids.new_uuid()
@@ -58,7 +59,7 @@ fn t_f009_009_refuses_decision_when_mode_changes_before_pin()
     assert_ne!(store.daemon_state()?.mode, DaemonMode::ReadOnlyRecovery);
 
     // Le premier UUID de la décision est demandé après son snapshot et avant le writer.
-    *ids.transition.lock().expect("garde de la fixture") = Some(Arc::downgrade(&store));
+    *ids.transition.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::downgrade(&store));
     let command_id = decision.command_id;
     let outcome = store.record_discovery_decision(decision, actor);
     assert_eq!(store.daemon_state()?.mode, DaemonMode::ReadOnlyRecovery);
@@ -157,16 +158,7 @@ fn observed_creation_decision(
     )?;
     let intent_revision = intent.receipt().new_revision;
     let query_id = Uuid::from_u128(0xf009_9041);
-    let query_payload = json!({
-        "intent_id": intent_id, "intent_revision": intent_revision,
-        "resource_kinds": ["technical_resource"], "query": "procédure locale documentée",
-        "scope": {
-            "project_id": project, "repo_ids": [], "source_binding_ids": [],
-            "registry_scopes": ["project"],
-        },
-        "consumer_context_ref": null, "include_unmerged": false,
-        "required_freshness": "current", "limit": 20,
-    });
+    let query_payload = project_registry_query(project, intent_id, intent_revision);
     let search = commit_fixture_command(
         store,
         actor,
@@ -205,6 +197,19 @@ fn observed_creation_decision(
         }),
     )
     .map_err(Into::into)
+}
+
+fn project_registry_query(project: ProjectId, intent_id: Uuid, intent_revision: Revision) -> Value {
+    json!({
+        "intent_id": intent_id, "intent_revision": intent_revision,
+        "resource_kinds": ["technical_resource"], "query": "procédure locale documentée",
+        "scope": {
+            "project_id": project, "repo_ids": [], "source_binding_ids": [],
+            "registry_scopes": ["project"],
+        },
+        "consumer_context_ref": null, "include_unmerged": false,
+        "required_freshness": "current", "limit": 20,
+    })
 }
 
 fn commit_fixture_command(

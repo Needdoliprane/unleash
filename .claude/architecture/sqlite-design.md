@@ -277,6 +277,8 @@ Skill Registry et Role Registry restent distincts dans le domaine, les commandes
 
 Aucune clé d'unicité ne contient de NULL, car SQLite tient deux NULL pour distincts. Les reçus de découverte restent la propriété de F009 (`discovery_receipts`, `discovery_uses`) ; aucune table `reuse_decision` n'existe. Le `namespace_ref` d'un TypedSourceRef `registry_version` vaut `scope_owner_key`.
 
+V030 rattache `discovery_receipt_details` à `discovery_receipts.discovery_receipt_id`. Cette clé porte également la référence historique depuis `registry_versions`. Le writer publie ensemble le reçu, ses détails, la référence CAS, l'événement de décision et le reçu de commande. Pour une nouvelle décision, la transaction de préparation du pin commence par la garde de lignée et de mode.
+
 ## Retrait du contrôle terminal V018
 
 La migration V018 est additive après le préfixe V001–V017 conservé à l'octet.
