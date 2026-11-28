@@ -37,8 +37,14 @@ const PROFILE: Uuid = Uuid::from_u128(0x5982);
 const MANIFEST: Uuid = Uuid::from_u128(0x5983);
 const ROLE_WITH_POLICY: &str = "role.pinned-model-policy";
 const ROLE_WITH_POLICY_VERSION: &str = "role-pinned-model-policy-v1";
+const FIXTURE_SKILL: &str = "skill.fixture";
+const LOCAL_CHECK_SKILL: &str = "skill.fixture.local-check";
 
-fn seed(data: &Path, policy_id: Option<&str>) -> (CommandEnvelope, CallerAuthority) {
+fn seed(
+    data: &Path,
+    policy_id: Option<&str>,
+    skill_id: &str,
+) -> (CommandEnvelope, CallerAuthority) {
     let mut config = StoreConfig::new(data);
     config.owner_uid = effective_uid();
     current_boot_identity()
@@ -55,33 +61,63 @@ fn seed(data: &Path, policy_id: Option<&str>) -> (CommandEnvelope, CallerAuthori
                 *workflow.pointer_mut("/bindings/developer/role/id").unwrap() =
                     json!(ROLE_WITH_POLICY);
             }
+            if skill_id == LOCAL_CHECK_SKILL {
+                workflow["bindings"] = json!({"developer":workflow["bindings"]["developer"]});
+                workflow["body"]["inputs"] = json!({});
+                workflow["completion"]["success_when"] =
+                    json!({"op":"eq","path":"/results/develop/outputs/checked","value":true});
+            }
         },
     );
     if let Some(policy_id) = policy_id {
         let scope = json!({"kind":"project", "owner_id":command.project_id.unwrap()});
-        let entry_skill = json!({"id":"skill.fixture", "version":1, "scope":scope});
+        let entry_skill = json!({"id":skill_id, "version":1, "scope":scope});
         let contract = json!({"id":"contract.fixture", "version":1, "scope":scope});
+        let mut role = json!({
+            "schema_version":"unleash.role.v1",
+            "role_id":ROLE_WITH_POLICY,
+            "version":1,
+            "level":"N",
+            "scope":scope,
+            "entry_skill":entry_skill,
+            "skills":[entry_skill],
+            "contracts":[contract],
+            "model_policy":{
+                "policy_ref":{"id":policy_id, "version":1},
+                "required_capabilities":["text"],
+                "fallback_allowed":false
+            }
+        });
+        if skill_id == LOCAL_CHECK_SKILL {
+            let principal = caller.actor_id.as_str();
+            role["contracts"] = json!([publish_local_check_skill(&fixture, principal, &scope)]);
+            role["name"] = json!("Local check");
+            role["objective"] = json!("Check the local result.");
+            role["responsibilities"] = json!(["Validate the result schema."]);
+            role["requested_capabilities"] = json!([]);
+            role["model_policy"]["required_capabilities"] = json!([]);
+            role["permission_constraints"] = json!({
+                "max_scope_kind":"project","allow_cross_repository":false,"allow_delegation":false
+            });
+            role["scope_policy"] = json!({
+                "assignment_required":true,"paths_mode":"explicit","worktree_required":false
+            });
+            role["context_policy"] = json!({
+                "allowed_sources":["mission"],"max_input_tokens":32,"include_private_reasoning":false
+            });
+            role["provenance"] = json!({
+                "author":principal,
+                "discovery_receipt_id":format!("{ROLE_WITH_POLICY_VERSION}-discovery"),
+                "derived_from":[]
+            });
+        }
         workflow_run::publish_fixture_version(
             &fixture,
             caller.actor_id.as_str(),
             "role",
             ROLE_WITH_POLICY,
             ROLE_WITH_POLICY_VERSION,
-            &json!({
-                "schema_version":"unleash.role.v1",
-                "role_id":ROLE_WITH_POLICY,
-                "version":1,
-                "level":"N",
-                "scope":scope,
-                "entry_skill":entry_skill,
-                "skills":[entry_skill],
-                "contracts":[contract],
-                "model_policy":{
-                    "policy_ref":{"id":policy_id, "version":1},
-                    "required_capabilities":["text"],
-                    "fallback_allowed":false
-                }
-            }),
+            &role,
         );
     }
     let definition: String = fixture
@@ -103,6 +139,64 @@ fn seed(data: &Path, policy_id: Option<&str>) -> (CommandEnvelope, CallerAuthori
     .unwrap();
     fixture.store.shutdown().unwrap();
     (command, caller)
+}
+
+fn publish_local_check_skill(
+    fixture: &workflow_run::Fixture,
+    principal: &str,
+    scope: &Value,
+) -> Value {
+    const CONTRACT: &str = "contract.fixture.local-check";
+    let reference = json!({"id":CONTRACT,"version":1,"scope":scope});
+    let input = json!({"type":"object","properties":{},"additionalProperties":false});
+    let output = json!({
+        "type":"object","properties":{"checked":{"type":"boolean"}},
+        "required":["checked"],"additionalProperties":false
+    });
+    let rule = json!({
+        "id":"output-shape","validator":"json_schema","phase":"completion",
+        "severity":"required","on_unknown":"block","parameters":{"target":"output"}
+    });
+    workflow_run::publish_fixture_version(
+        fixture,
+        principal,
+        "contract",
+        CONTRACT,
+        "local-check-contract-v1",
+        &json!({
+            "schema_version":"unleash.contract-profile.v1","profile_id":CONTRACT,"version":1,
+            "canonicalization":"RFC8785","allowed_extension_validators":[],
+            "input_schema_sha256":canonical_sha256(&input).unwrap().hex(),
+            "output_schema_sha256":canonical_sha256(&output).unwrap().hex(),
+            "required_rules":[{"id":"output-shape",
+                "sha256":canonical_sha256(&rule).unwrap().hex()}],
+            "execution_versions":{
+                "compiler":{"id":"workflow-compiler","version":1},
+                "evaluator":{"id":"contract-evaluator","version":1},
+                "validator_catalog":{"id":"validator-catalog","version":1}
+            }
+        }),
+    );
+    workflow_run::publish_fixture_version(
+        fixture,
+        principal,
+        "skill",
+        LOCAL_CHECK_SKILL,
+        "local-check-skill-v1",
+        &json!({
+            "schema_version":"unleash.skill.v1","skill_id":LOCAL_CHECK_SKILL,"version":1,
+            "scope":scope,"name":"Local check","description":"Check a local JSON result.",
+            "instructions":"Return the checked flag.","input_schema":input,"output_schema":output,
+            "requested_capabilities":[],"tools":[],"resources":[],
+            "acl":{"read_scopes":["project"],"requested_grants":[]},
+            "evaluation_policy":{"required_checks":["schema"],"judge_policy":"none"},
+            "contract_profile":reference,
+            "contract":{"contract_id":CONTRACT,"version":1,"rules":[rule]},
+            "provenance":{"author":principal,"source_uri":null,"license":"Apache-2.0",
+                "discovery_receipt_id":"local-check-skill-v1-discovery","derived_from":[]}
+        }),
+    );
+    reference
 }
 
 fn command(
@@ -196,6 +290,7 @@ struct Route {
     client: UnleashClient,
     assign: CommandEnvelope,
     caller: CallerAuthority,
+    skill_id: &'static str,
 }
 
 async fn route() -> Route {
@@ -203,12 +298,13 @@ async fn route() -> Route {
 }
 
 async fn route_with_role_policy(policy_id: Option<&'static str>) -> Route {
-    route_with_role_policy_and_config(policy_id, DaemonConfig::default()).await
+    assignment_route(policy_id, DaemonConfig::default(), FIXTURE_SKILL).await
 }
 
-async fn route_with_role_policy_and_config(
+async fn assignment_route(
     policy_id: Option<&'static str>,
     mut config: DaemonConfig,
+    skill_id: &'static str,
 ) -> Route {
     let data = unleash_testkit::local_test_dir("f003-bundle-data").unwrap();
     let rendezvous = unleash_testkit::local_test_dir("f003-bundle-rdv").unwrap();
@@ -216,9 +312,10 @@ async fn route_with_role_policy_and_config(
     config.data_root = Some(data.path().to_owned());
     config.rendezvous_dir = Some(rendezvous.path().to_owned());
     let seed_dir = data.path().to_owned();
-    let (mut create, caller) = tokio::task::spawn_blocking(move || seed(&seed_dir, policy_id))
-        .await
-        .unwrap();
+    let (mut create, caller) =
+        tokio::task::spawn_blocking(move || seed(&seed_dir, policy_id, skill_id))
+            .await
+            .unwrap();
     let (daemon, mut client) = start(config.clone()).await;
     prepare_task(&mut client, &mut create).await;
     configure_profile(&mut client, &create, PROFILE, 0).await;
@@ -261,6 +358,7 @@ async fn route_with_role_policy_and_config(
         client,
         assign,
         caller,
+        skill_id,
     }
 }
 
@@ -1233,7 +1331,7 @@ async fn select_assignment_profile(route: &mut Route, id: u128, revision: u64, p
             "patch":{"model_selection_binding":{
                 "operation":"upsert",
                 "configuration_scope":scope,
-                "skill_ref":{"skill_id":"skill.fixture","skill_version":1,"skill_scope":scope},
+                "skill_ref":{"skill_id":route.skill_id,"skill_version":1,"skill_scope":scope},
                 "preferred_profile_ref":profile
             }}
         }),
@@ -2103,7 +2201,7 @@ async fn t_f003_005_assignment_observation_holds_its_ipc_mutation_permit() {
         },
         ..DaemonConfig::default()
     };
-    let mut route = route_with_role_policy_and_config(Some(POLICY), config).await;
+    let mut route = assignment_route(Some(POLICY), config, FIXTURE_SKILL).await;
     let preferred = configured_profile_reference(&mut route.client, &route.assign, PROFILE).await;
     select_assignment_profile(&mut route, 0x5f03_0040, 0, &preferred).await;
     publish_policy_version(
@@ -2235,13 +2333,8 @@ async fn t_f003_005_observes_eligibility_of_the_exact_queued_assignment() {
     assert_eq!(confirmed.revision, initial.revision);
     assert_eq!(confirmed.eligibility_evidence, Some(evidence));
     assert!(after.token.observations.as_u64() > blocked.token.observations.as_u64());
-    let binding = format!(
-        "execution-eligibility:v1:agent_invocation:{id}:{}:{}:{}:{}",
-        confirmed.revision, after.authority_generation, after.daemon_epoch, after.source_revision
-    );
-    let object_hash = eligibility_object_hash(&store, evidence, &binding);
     drop(store);
-    let proof = stored_document(&route.daemon, &object_hash).await;
+    let proof = eligibility_document(&route.daemon, &after, id, evidence).await;
     assert_eq!(proof["invocation_id"], json!(id));
     assert_eq!(proof["effective_bundle_hash"], json!(bundle_hash));
     for field in [
@@ -2387,8 +2480,27 @@ async fn queued_observation_snapshot(
     .unwrap()
 }
 
-fn eligibility_object_hash(store: &UnleashStore, evidence: Uuid, binding: &str) -> String {
-    store
+async fn eligibility_document(
+    daemon: &DaemonHandle,
+    snapshot: &unleash_store::ExecutionAdmissionSnapshot,
+    id: InvocationId,
+    evidence: Uuid,
+) -> Value {
+    let candidate = snapshot
+        .queued
+        .iter()
+        .find(|candidate| candidate.unit == unleash_store::AdmissionUnit::Invocation(id))
+        .unwrap();
+    let binding = format!(
+        "execution-eligibility:v1:agent_invocation:{id}:{}:{}:{}:{}",
+        candidate.revision,
+        snapshot.authority_generation,
+        snapshot.daemon_epoch,
+        snapshot.source_revision
+    );
+    let hash: String = daemon
+        .test_runtime_state()
+        .store
         .read_snapshot(|db, _| {
             Ok(db.query_row(
                 "SELECT e.object_hash FROM evidence e
@@ -2401,7 +2513,36 @@ fn eligibility_object_hash(store: &UnleashStore, evidence: Uuid, binding: &str) 
                 |row| row.get(0),
             )?)
         })
-        .unwrap()
+        .unwrap();
+    stored_document(daemon, &hash).await
+}
+
+async fn assert_empty_effect_observation(
+    route: &Route,
+    snapshot: &unleash_store::ExecutionAdmissionSnapshot,
+    id: InvocationId,
+    evidence: Uuid,
+    bundle_hash: &str,
+) {
+    let bundle = stored_document(&route.daemon, bundle_hash).await;
+    let project = route.assign.project_id.unwrap();
+    assert_eq!(
+        bundle["model_selection_binding"]["skill_ref"],
+        json!({"skill_id":LOCAL_CHECK_SKILL,"skill_version":1,
+            "skill_scope":{"kind":"project","owner_id":project}})
+    );
+    assert_eq!(
+        bundle["contract_version_ids"],
+        json!(["local-check-contract-v1"])
+    );
+    let proof = eligibility_document(&route.daemon, snapshot, id, evidence).await;
+    assert_eq!(proof["invocation_id"], json!(id));
+    assert_eq!(proof["effective_bundle_hash"], json!(bundle_hash));
+    assert_eq!(
+        proof.get("billable_effects"),
+        Some(&json!([])),
+        "the retained observation must attest the empty billable effect list"
+    );
 }
 
 // T-F003-005 — Tour nominal avec une observation d'éligibilité synthétique.
@@ -2466,7 +2607,8 @@ async fn t_f003_005_daemon_turn_admits_ipc_observed_assignment() {
 
     const POLICY: &str = "policy.observed-admission-turn";
     const OBSERVATION_TIMEOUT: Duration = Duration::from_secs(3);
-    let mut route = route_with_role_policy(Some(POLICY)).await;
+    let mut route =
+        assignment_route(Some(POLICY), DaemonConfig::default(), LOCAL_CHECK_SKILL).await;
     let preferred = configured_profile_reference(&mut route.client, &route.assign, PROFILE).await;
     select_assignment_profile(&mut route, 0x5f03_0050, 0, &preferred).await;
     publish_policy_version(
@@ -2510,7 +2652,8 @@ async fn t_f003_005_daemon_turn_admits_ipc_observed_assignment() {
     assert!(!snapshot.pool.admissions_frozen);
     assert!(snapshot.pool.current_occupation < snapshot.pool.effective_limit);
 
-    // The fixture permits no model calls and prepares no billable action.
+    let bundle_hash = queued["effective_bundle_hash"].as_str().unwrap();
+    assert_empty_effect_observation(&route, &snapshot, id, evidence, bundle_hash).await;
     let mut inputs = ExecutionSchedulingInputs::default();
     inputs.budgets.insert(unit, Vec::new());
     let outcome = route
