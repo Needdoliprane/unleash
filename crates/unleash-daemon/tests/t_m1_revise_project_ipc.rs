@@ -21,8 +21,8 @@ use unleash_daemon::{
 };
 use unleash_domain::{CommandId, ProjectId, RequestId, Revision, Sequence};
 use unleash_protocol::{
-    ClientKind, CommandEnvelope, ErrorCode, LineageStatus, ProtocolVersion, QueryEnvelope,
-    SubscribeEventsFrame, SubscribeEventsRequest,
+    ClientKind, CommandEnvelope, ErrorCode, EventCausationKind, LineageStatus, ProtocolVersion,
+    QueryEnvelope, SubscribeEventsFrame, SubscribeEventsRequest,
 };
 use unleash_testkit::local_test_dir;
 
@@ -209,6 +209,8 @@ async fn t_f001_005_create_project_receipt_survives_restart() {
     let lineage = client.hello().authority_generation;
     let stream_id = client.hello().stream_id;
     let first_instance = client.hello().daemon_instance_id;
+    let first_epoch = client.hello().daemon_epoch;
+    assert_eq!(first_epoch.as_u64(), 1);
     let project_id = ProjectId::from_u128(0x71);
     let mut command = CommandEnvelope {
         protocol_version: ProtocolVersion,
@@ -234,7 +236,10 @@ async fn t_f001_005_create_project_receipt_survives_restart() {
     let (handle, mut client) = start_project_daemon(config).await;
     assert_eq!(client.hello().authority_generation, lineage);
     assert_eq!(client.hello().stream_id, stream_id);
-    assert_ne!(client.hello().daemon_instance_id, first_instance);
+    let restarted_instance = client.hello().daemon_instance_id;
+    let restarted_epoch = client.hello().daemon_epoch;
+    assert_ne!(restarted_instance, first_instance);
+    assert_eq!(restarted_epoch, first_epoch.next());
     let inspection = client
         .get_command_receipt(RequestId::from_u128(2), command_id)
         .await
@@ -276,8 +281,9 @@ async fn t_f001_005_create_project_receipt_survives_restart() {
         .await
         .unwrap();
     // Lire le journal jusqu'au watermark, y compris les événements de reprise sans projet.
-    let created_ids = tokio::time::timeout(Duration::from_secs(5), async {
+    let (created_ids, recovery_events) = tokio::time::timeout(Duration::from_secs(5), async {
         let mut created_ids = BTreeSet::new();
+        let mut recovery_events = Vec::new();
         loop {
             let frame = subscription.next_frame().await.unwrap().unwrap();
             let SubscribeEventsFrame::Events { events, cursor } = frame else {
@@ -292,16 +298,77 @@ async fn t_f001_005_create_project_receipt_survives_restart() {
                     assert_eq!(event.command_id, Some(command_id));
                     assert_eq!(event.sequence, receipt.event_cursor.sequence);
                     created_ids.insert(event.event_id);
+                } else if matches!(
+                    event.event_type.as_str(),
+                    "DaemonRecoveryStarted" | "DaemonReady"
+                ) {
+                    recovery_events.push(event);
                 }
             }
             if cursor.sequence >= watermark.sequence {
-                break created_ids;
+                break (created_ids, recovery_events);
             }
         }
     })
     .await
     .expect("le rejeu atteint le watermark de GetProject");
     assert_eq!(created_ids.len(), 1);
+    let [first_started, first_ready, restart_started, restart_ready] = recovery_events.as_slice()
+    else {
+        panic!("deux paires d'événements de reprise attendues : {recovery_events:?}");
+    };
+    for (started, ready, epoch, instance, previous_mode) in [
+        (
+            first_started,
+            first_ready,
+            first_epoch,
+            first_instance,
+            "ready",
+        ),
+        (
+            restart_started,
+            restart_ready,
+            restarted_epoch,
+            restarted_instance,
+            "stopped",
+        ),
+    ] {
+        assert_eq!(started.event_type, "DaemonRecoveryStarted");
+        assert_eq!(ready.event_type, "DaemonReady");
+        assert!(started.sequence < ready.sequence);
+        assert_eq!(ready.aggregate_revision, started.aggregate_revision.next());
+
+        for event in [started, ready] {
+            assert_eq!(event.stream_id, stream_id);
+            assert!(event.sequence <= watermark.sequence);
+            assert_eq!(event.aggregate_id, lineage.as_uuid());
+            assert!(event.project_id.is_none());
+            assert!(event.command_id.is_none());
+            assert_eq!(
+                event.payload.get("daemon_epoch"),
+                Some(&json!(epoch.as_u64()))
+            );
+            assert_eq!(
+                event.payload.get("daemon_instance_id"),
+                Some(&json!(instance))
+            );
+        }
+
+        assert_eq!(started.causation.kind, EventCausationKind::External);
+        assert_eq!(started.causation.id, instance.to_string());
+        assert_eq!(started.correlation_id, started.event_id);
+        assert_eq!(
+            started.payload.get("previous_mode"),
+            Some(&json!(previous_mode))
+        );
+
+        assert_eq!(ready.causation.kind, EventCausationKind::Event);
+        assert_eq!(ready.causation.id, started.event_id.to_string());
+        assert_eq!(ready.correlation_id, started.event_id);
+        assert_eq!(ready.payload.get("mode"), Some(&json!("ready")));
+    }
+    assert!(first_ready.sequence < receipt.event_cursor.sequence);
+    assert!(receipt.event_cursor.sequence < restart_started.sequence);
     drop(subscription);
     drop(client);
     handle.shutdown_graceful("test").await.unwrap();
