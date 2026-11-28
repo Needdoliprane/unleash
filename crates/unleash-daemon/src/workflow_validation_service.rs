@@ -173,11 +173,6 @@ fn prepare_report(
             None
         }
         ValidationOutcome::Valid(compiled) => {
-            if compiled.profile != Profile::V1 {
-                return Err(capability_unavailable(
-                    "Le rapport valide exige le profil v1",
-                ));
-            }
             report.workflow_profile = Some(WorkflowValidationProfile::V1);
             report.status = WorkflowValidationStatus::Valid;
             report.bounds = Some(report_bounds(&compiled.bounds)?);
