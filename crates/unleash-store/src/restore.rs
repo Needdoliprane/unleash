@@ -961,8 +961,9 @@ fn ensure_source_restore_tracking(
     )
     .map_err(StoreError::from_rusqlite)?;
 
-    tx.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;
     tx.commit().map_err(StoreError::from_rusqlite)?;
+    // Le suivi est engagé. Le checkpoint à la fermeture peut être différé.
+    let _ = conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false);
     Ok(SourceTrackOutcome::TrackedInDb)
 }
 
