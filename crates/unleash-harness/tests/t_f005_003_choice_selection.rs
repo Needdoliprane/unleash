@@ -58,7 +58,7 @@ fn choice_fixture(names: &[&str]) -> Result<Definition, Box<dyn std::error::Erro
 fn assert_selection<'a>(
     choice: &'a ChoiceNode,
     projection: &Value,
-    expected: Result<ChoiceSelection<'a>, GuardTypeError>,
+    expected: &Result<ChoiceSelection<'a>, GuardTypeError>,
     expected_reads: &[&str],
 ) {
     let reads = RefCell::new(Vec::new());
@@ -69,7 +69,7 @@ fn assert_selection<'a>(
             .map_or(ProjectionRead::Unknown, ProjectionRead::Present)
     });
 
-    assert_eq!(selection, expected, "sélection sur {projection}");
+    assert_eq!(&selection, expected, "sélection sur {projection}");
     assert_eq!(
         reads.into_inner(),
         expected_reads,
@@ -98,43 +98,43 @@ fn t_f005_003_choice_selection() -> Result<(), Box<dyn std::error::Error>> {
     assert_selection(
         three,
         &json!({"facts": {"first": 0, "second": 1, "third": 1}}),
-        Ok(Selected(second_of_three)),
+        &Ok(Selected(second_of_three)),
         &two_reads,
     );
     assert_selection(
         two,
         &json!({"facts": {"second": 1}}),
-        Ok(Suspended),
+        &Ok(Suspended),
         &first_read,
     );
     assert_selection(
         two,
         &json!({"facts": {"first": 0, "second": 1}}),
-        Ok(Selected(second)),
+        &Ok(Selected(second)),
         &two_reads,
     );
     assert_selection(
         two,
         &json!({"facts": {"first": 1}}),
-        Ok(Selected(first)),
+        &Ok(Selected(first)),
         &first_read,
     );
     assert_selection(
         two,
         &json!({"facts": {"first": 0, "second": 0}}),
-        Ok(Selected(two.otherwise())),
+        &Ok(Selected(two.otherwise())),
         &two_reads,
     );
     assert_selection(
         two,
         &json!({"facts": {"first": 0}}),
-        Ok(Suspended),
+        &Ok(Suspended),
         &two_reads,
     );
     assert_selection(
         three,
         &json!({"facts": {"first": 0, "second": "1", "third": 1}}),
-        Err(GuardTypeError {
+        &Err(GuardTypeError {
             path: "/facts/second".parse()?,
             operator: GuardOp::Gte,
         }),
