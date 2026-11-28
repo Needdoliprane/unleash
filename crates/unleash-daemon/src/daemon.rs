@@ -31,11 +31,14 @@ use crate::ipc::{
     DaemonRuntimeState, StopRequest, publish_committed_events_ordered, spawn_accept_loop,
     write_json_frame_timeout,
 };
-use crate::recovery::{classify_and_finish_recovery, enter_recovering_and_emit_event};
+use crate::recovery::classify_and_finish_recovery;
 use crate::subscriptions::SubscriptionHub;
 
 #[cfg(all(test, feature = "mysql"))]
 mod mysql_recovery_entry_tests;
+mod recovery_entry;
+
+use recovery_entry::{RecoveryEntryStore, prepare_daemon_recovery};
 
 const PROBE_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -491,20 +494,34 @@ impl UnleashDaemon {
             }
         };
 
-        let store_init_res = tokio::task::spawn_blocking(move || -> Result<_, DaemonError> {
-            opened.initialize_daemon_principals()?;
-            let new_inst = DaemonInstanceId::from_uuid(opened.config().id_generator.new_uuid());
-            let (row, prev_mode, started_ev) =
-                enter_recovering_and_emit_event(&opened, &boot_id, new_inst)?;
-            Ok((Arc::new(opened), row, prev_mode, started_ev))
+        let store = Arc::new(opened);
+        // Une préparation engagée poursuit ses deux opérations si l'appelant cesse d'attendre.
+        // Dans ce cas, le garde ferme le writer hors du thread async après son dernier emprunt.
+        let mut owner = StoreShutdownJob {
+            store: Some(Arc::clone(&store)),
+            lock: None,
+        };
+        let preparing = Arc::clone(&store);
+        let (lock, store_init_res) = tokio::spawn(async move {
+            let entry =
+                prepare_daemon_recovery(RecoveryEntryStore::Sqlite(&preparing), &boot_id).await;
+            (lock, entry)
         })
         .await
-        .map_err(|e| DaemonError::InvalidConfiguration(format!("Join error store init: {e}")))?;
+        .map_err(recovery_entry::join_error)?;
 
-        let (store, recovery_row, prev_mode, started_ev) = match store_init_res {
-            Ok(tuple) => tuple,
+        let (recovery_row, prev_mode, started_ev) = match store_init_res {
+            Ok(entry) => {
+                drop(owner.store.take());
+                entry
+            }
             Err(err) => {
-                let _ = tokio::task::spawn_blocking(move || drop(lock)).await;
+                drop(store);
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = owner.run();
+                    drop(lock);
+                })
+                .await;
                 return Err(err);
             }
         };

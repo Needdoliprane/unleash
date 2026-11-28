@@ -19,7 +19,7 @@ use unleash_store::{
     ReadEventsOutcome, StoreError,
 };
 
-use super::prepare_daemon_recovery;
+use super::recovery_entry::{RecoveryEntryStore, prepare_daemon_recovery};
 use crate::error::DaemonError;
 
 #[tokio::test]
@@ -31,10 +31,15 @@ async fn t_f002_mysql_daemon_recovery_entry_survives_restart() {
     assert!(read_principals(&mut observer).await.is_empty());
 
     let first_instance = DaemonInstanceId::from_u128(0xf002_1101);
-    let (first, previous, first_event) =
-        prepare_daemon_recovery(&mut store, "fixture-boot", first_instance)
-            .await
-            .unwrap();
+    let (first, previous, first_event) = prepare_daemon_recovery(
+        RecoveryEntryStore::MySql {
+            store: &mut store,
+            instance: first_instance,
+        },
+        "fixture-boot",
+    )
+    .await
+    .unwrap();
     assert_eq!(previous, initial.mode);
     assert_eq!(first.daemon_epoch, initial.daemon_epoch);
     assert_started(
@@ -61,10 +66,15 @@ async fn t_f002_mysql_daemon_recovery_entry_survives_restart() {
     assert_eq!(read_principals(&mut observer).await, principals);
 
     let second_instance = DaemonInstanceId::from_u128(0xf002_1102);
-    let (second, previous, second_event) =
-        prepare_daemon_recovery(&mut reopened, "fixture-boot", second_instance)
-            .await
-            .unwrap();
+    let (second, previous, second_event) = prepare_daemon_recovery(
+        RecoveryEntryStore::MySql {
+            store: &mut reopened,
+            instance: second_instance,
+        },
+        "fixture-boot",
+    )
+    .await
+    .unwrap();
     assert_eq!(previous, DaemonMode::Recovering);
     assert_eq!(second.daemon_epoch, first.daemon_epoch.next());
     assert_started(
@@ -110,9 +120,11 @@ async fn t_f002_mysql_daemon_principal_collision_prevents_recovery_entry() {
     assert_eq!(seeded.len(), 1);
 
     let result = prepare_daemon_recovery(
-        &mut store,
+        RecoveryEntryStore::MySql {
+            store: &mut store,
+            instance: DaemonInstanceId::from_u128(0xf002_1103),
+        },
         "fixture-boot",
-        DaemonInstanceId::from_u128(0xf002_1103),
     )
     .await;
     assert!(matches!(
