@@ -41,14 +41,14 @@ use unleash_testkit::{
 mod workflow_task;
 
 // REQ-MODEL-005 relies on durable authorization of a model action tied to the
-// admitted workflow attempt before the transport can observe a result.
-#[tokio::test]
-async fn admitted_workflow_attempt_keeps_model_authorization_event_after_restart() {
+// running workflow attempt before the transport can observe a result.
+#[test]
+fn admitted_workflow_attempt_keeps_model_authorization_event_after_restart() {
     use std::collections::BTreeMap;
     use unleash_domain::ActionState;
     use unleash_store::{
         AdmissionDecision, AdmissionEligibilityObservation, AdmissionOutcome, AdmissionUnit,
-        AdmissionUrgency, ExecutionPoolParams, FenceAssertion,
+        AdmissionUrgency, ExecutionPoolParams, FenceAssertion, WorkerProcessObservation,
     };
 
     let directory = local_test_dir("f012-workflow-model-authorization").unwrap();
@@ -58,7 +58,7 @@ async fn admitted_workflow_attempt_keeps_model_authorization_event_after_restart
     config.clock = clock.clone();
     config.id_generator = ids.clone();
     let action_id = ids.new_action_id();
-    let (store, intent, authority) = tokio::task::spawn_blocking(move || {
+    let (store, intent, authority) = {
         let store = UnleashStore::open(config).unwrap();
         let owner = ActorId::new("workflow-model-owner").unwrap();
         let fixture = workflow_task::Fixture::on_store(store, owner.as_str(), owner.clone(), true);
@@ -119,8 +119,44 @@ async fn admitted_workflow_attempt_keeps_model_authorization_event_after_restart
         else {
             panic!("the workflow invocation must be durably admitted");
         };
-        let lease = admission.lease;
+        let lease = admission.lease.clone();
         let attempt_id = admission.attempt_id.unwrap();
+        let admitted = read_exact_broker_test_event(&fixture.store, admission.event_cursor);
+        assert_eq!(admitted.event_type, "InvocationAdmitted");
+        assert_eq!(admitted.aggregate_id, invocation_id.as_uuid());
+        assert_eq!(admitted.actor_ref, observer);
+
+        let daemon = fixture.store.daemon_state().unwrap();
+        let (preparation, _) = fixture.store.claim_invocation_worker(*admission).unwrap();
+        assert_eq!(preparation.invocation_id, invocation_id);
+        assert_eq!(preparation.attempt_id, attempt_id);
+        let start_cursor = fixture
+            .store
+            .commit_invocation_worker_running(
+                preparation,
+                WorkerProcessObservation {
+                    pid: 70_012,
+                    owner_uid: daemon.owner_uid,
+                    boot_identity: daemon.boot_identity,
+                    start_identity: "workflow-model-worker-fixture-start".to_owned(),
+                },
+            )
+            .unwrap();
+        let started = read_exact_broker_test_event(&fixture.store, start_cursor);
+        assert_eq!(started.event_type, "InvocationStarted");
+        assert_eq!(started.stream_id, admitted.stream_id);
+        assert!(started.sequence > admitted.sequence);
+        assert_eq!(started.aggregate_id, invocation_id.as_uuid());
+        assert_eq!(started.project_id, project_id);
+        assert_eq!(started.actor_ref, observer);
+        assert_eq!(
+            started.payload.get("attempt_id"),
+            Some(&serde_json::json!(attempt_id))
+        );
+        assert_eq!(
+            started.payload.get("lease_id"),
+            Some(&serde_json::json!(lease.lease_id))
+        );
         fixture
             .store
             .validate_lease_fence(&FenceAssertion {
@@ -139,13 +175,15 @@ async fn admitted_workflow_attempt_keeps_model_authorization_event_after_restart
         let [attempt] = invocation.attempts.as_slice() else {
             panic!("one durable workflow attempt was expected");
         };
+        assert_eq!(invocation.state, "running");
         assert_eq!(attempt.attempt_id, attempt_id);
-        assert_eq!(attempt.state, "admitted");
-
-        let committed = read_exact_broker_test_event(&fixture.store, admission.event_cursor);
-        assert_eq!(committed.event_type, "InvocationAdmitted");
-        assert_eq!(committed.aggregate_id, invocation_id.as_uuid());
-        assert_eq!(committed.actor_ref, observer);
+        assert_eq!(attempt.state, "running");
+        assert_eq!(attempt.authority_generation, lease.authority_generation);
+        assert_eq!(
+            attempt.daemon_epoch,
+            i64::try_from(lease.daemon_epoch.as_u64()).unwrap()
+        );
+        assert_eq!(attempt.fence, i64::try_from(lease.fence.as_u64()).unwrap());
 
         let verb = "model.responses.stream";
         let scope_revision = fixture.plan.scope_revision;
@@ -175,8 +213,8 @@ async fn admitted_workflow_attempt_keeps_model_authorization_event_after_restart
         let intent = ActionIntent {
             action_id,
             subject: ActionSubject::new_invocation(
-                ActorId::new(&committed.actor_ref).unwrap(),
-                format!("event:{}", committed.event_id),
+                ActorId::new(&started.actor_ref).unwrap(),
+                format!("event:{}", started.event_id),
                 invocation_id,
                 attempt_id,
                 Some(invocation.agent_id),
@@ -217,9 +255,7 @@ async fn admitted_workflow_attempt_keeps_model_authorization_event_after_restart
             provenance: ActionProvenance::EngineInternal,
         };
         (Arc::new(fixture.store), intent, authority)
-    })
-    .await
-    .unwrap();
+    };
 
     let invocation_id = intent.subject.invocation_id().unwrap();
     let attempt_id = intent.subject.attempt_id().unwrap();
@@ -235,61 +271,61 @@ async fn admitted_workflow_attempt_keeps_model_authorization_event_after_restart
         BrokerConfig::for_test(fence),
         Arc::new(SqliteBrokerJournal::for_store_test(Arc::clone(&store))),
     );
-    let outcome = broker
-        .authorize_action(intent, &authority)
-        .await
-        .expect("a model action from the admitted attempt must reach durable authorization");
-    assert!(matches!(outcome, AuthorizationOutcome::Authorized(_)));
+    // The Store's blocking shutdown must run outside Tokio, including on assertion failure.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let outcome = runtime.block_on(broker.authorize_action(intent, &authority));
     drop(broker);
+    drop(runtime);
+    let outcome = outcome.expect("the running attempt must reach durable model authorization");
+    assert!(matches!(outcome, AuthorizationOutcome::Authorized(_)));
 
-    tokio::task::spawn_blocking(move || {
-        let before = store.inspect_broker_action(action_id).unwrap().unwrap();
-        assert_eq!(before.state, ActionState::Authorized);
-        assert_eq!(before.fence, fence);
-        assert_eq!(before.dispatch_id, None);
-        let authorized = read_exact_broker_test_event(&store, before.last_event_cursor);
-        assert_eq!(authorized.event_type, "ActionAuthorized");
-        assert_eq!(authorized.aggregate_id, action_id.as_uuid());
+    let before = store.inspect_broker_action(action_id).unwrap().unwrap();
+    assert_eq!(before.state, ActionState::Authorized);
+    assert_eq!(before.fence, fence);
+    assert_eq!(before.dispatch_id, None);
+    let authorized = read_exact_broker_test_event(&store, before.last_event_cursor);
+    assert_eq!(authorized.event_type, "ActionAuthorized");
+    assert_eq!(authorized.aggregate_id, action_id.as_uuid());
 
-        let reopened = Arc::try_unwrap(store)
-            .unwrap()
-            .restart_same_lineage()
-            .unwrap();
-        reopened
-            .reconcile_recovered_actions_after_restart()
-            .unwrap();
-        let after = reopened.inspect_broker_action(action_id).unwrap().unwrap();
-        assert_eq!(after.intent_digest, before.intent_digest);
-        assert_eq!(after.fence, fence);
-        assert_eq!(after.dispatch_id, None);
-        assert_eq!(
-            read_exact_broker_test_event(&reopened, before.last_event_cursor),
-            authorized
-        );
+    let reopened = Arc::try_unwrap(store)
+        .unwrap()
+        .restart_same_lineage()
+        .unwrap();
+    reopened
+        .reconcile_recovered_actions_after_restart()
+        .unwrap();
+    let after = reopened.inspect_broker_action(action_id).unwrap().unwrap();
+    assert_eq!(after.intent_digest, before.intent_digest);
+    assert_eq!(after.fence, fence);
+    assert_eq!(after.dispatch_id, None);
+    assert_eq!(
+        read_exact_broker_test_event(&reopened, before.last_event_cursor),
+        authorized
+    );
 
-        // The persisted origin is part of the SQLite contract even when the
-        // broker snapshot only exposes its digest.
-        let origin: (String, String, String) = reopened
-            .read_snapshot(|conn, _| {
-                conn.query_row(
-                    "SELECT origin_kind, invocation_id, attempt_id FROM actions WHERE action_id=?1",
-                    [action_id.to_string()],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                )
-                .map_err(StoreError::from_rusqlite)
-            })
-            .unwrap();
-        assert_eq!(
-            origin,
-            (
-                "invocation".to_owned(),
-                invocation_id.to_string(),
-                attempt_id.to_string()
+    // The persisted origin is part of the SQLite contract even when the
+    // broker snapshot only exposes its digest.
+    let origin: (String, String, String) = reopened
+        .read_snapshot(|conn, _| {
+            conn.query_row(
+                "SELECT origin_kind, invocation_id, attempt_id FROM actions WHERE action_id=?1",
+                [action_id.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
-        );
-    })
-    .await
-    .unwrap();
+            .map_err(StoreError::from_rusqlite)
+        })
+        .unwrap();
+    assert_eq!(
+        origin,
+        (
+            "invocation".to_owned(),
+            invocation_id.to_string(),
+            attempt_id.to_string()
+        )
+    );
 }
 
 fn read_exact_broker_test_event(store: &UnleashStore, cursor: EventCursor) -> EventEnvelope {
