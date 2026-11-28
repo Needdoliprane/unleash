@@ -119,6 +119,65 @@ fn t_f005_001_worker_refuses_pinned_skill_for_another_attempt() {
     assert!(matches!(result, Err(WorkerChannelError::Permit)));
 }
 
+#[test]
+fn t_f005_001_worker_requires_objects_in_v3_skill_permit() {
+    let binding = binding();
+    let pin = skill_pin();
+    let nominal = permit(&binding, &task(), &pin, SKILL_JSON);
+    let positional_permit = positional_fields(
+        &nominal,
+        &["wire_version", "binding", "workflow_task", "entry_skill"],
+    );
+    let mut positional_skill = nominal.clone();
+    *positional_skill.get_mut("entry_skill").unwrap() = positional_fields(
+        nominal.get("entry_skill").unwrap(),
+        &["pin", "bundle_json"],
+    );
+    let mut positional_pin = nominal;
+    *positional_pin.pointer_mut("/entry_skill/pin").unwrap() = positional_fields(
+        &pin,
+        &[
+            "entry_kind",
+            "entry_id",
+            "scope",
+            "version",
+            "registry_version_id",
+            "content_hash",
+            "byte_length",
+        ],
+    );
+
+    let expected_replies = [ready(&binding)];
+    let failures: Vec<_> = [
+        ("permit", positional_permit),
+        ("entry_skill", positional_skill),
+        ("entry_skill.pin", positional_pin),
+    ]
+    .into_iter()
+    .filter_map(|(level, request)| {
+        let (result, replies) = transcript(&binding, &request);
+        if matches!(&result, Err(WorkerChannelError::Message)) && replies == expected_replies {
+            None
+        } else {
+            Some((level, result, replies))
+        }
+    })
+    .collect();
+    assert!(
+        failures.is_empty(),
+        "each V3 object must reject positional values after Ready: {failures:?}"
+    );
+}
+
+fn positional_fields(object: &Value, fields: &[&str]) -> Value {
+    Value::Array(
+        fields
+            .iter()
+            .map(|field| object.get(*field).unwrap().clone())
+            .collect(),
+    )
+}
+
 fn binding() -> WorkerBinding {
     WorkerBinding {
         invocation_id: InvocationId::from_u128(1),
