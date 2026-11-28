@@ -99,26 +99,28 @@ where
 
     // An unowned or waiting candidate never becomes visible to another executor.
     tx.execute_batch("SAVEPOINT managed_generation_admission")?;
+    let public_source = crate::admission::revision(tx)?;
     if clear_placement_wait(tx, fact.probe_id)? != 1 {
         return Err(unavailable("le probe n'attend plus son placement"));
     }
-    observe_eligibility(
-        tx,
-        config,
-        now,
-        &resolved.profile,
-        fact.server.key()?,
-        &fact,
-        hash,
-    )?;
-    let snapshot = crate::admission::read_snapshot(tx, config, pool, now)?;
     let unit = AdmissionUnit::Probe(fact.probe_id);
-    let (outcome, report) = crate::admission::commit(
+    let (outcome, report) = crate::admission::commit_presented_probe(
         tx,
         config,
         now,
         pool,
-        snapshot.token,
+        (fact.probe_id, public_source),
+        |snapshot| {
+            observe_eligibility(
+                tx,
+                config,
+                now,
+                &resolved.profile,
+                fact.server.key()?,
+                (&fact, hash),
+                snapshot,
+            )
+        },
         |current| {
             let (decision, report) = decide(current, unit)?;
             if matches!(&decision, AdmissionDecision::Admit { unit: selected, .. } if *selected != unit)

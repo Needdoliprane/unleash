@@ -371,7 +371,7 @@ fn class(raw: &str) -> Result<AdmissionClass, StoreError> {
     }
 }
 
-fn revision(conn: &Connection) -> Result<Revision, StoreError> {
+pub(crate) fn revision(conn: &Connection) -> Result<Revision, StoreError> {
     let value: i64 = conn.query_row(
         "SELECT revision FROM admission_source_clock WHERE singleton=1",
         [],
@@ -484,16 +484,49 @@ fn verify_current_eligibility(
     Err(invalid("références de l'affectation non retenues"))
 }
 
+fn load_candidate_eligibility(
+    conn: &Connection,
+    candidate: &mut AdmissionCandidate,
+    daemon: &DaemonStateRow,
+    source: Revision,
+    now: TimestampMs,
+) -> Result<(), StoreError> {
+    let binding = eligibility_binding(candidate.unit, candidate.revision, daemon, source);
+    let Some(observation) = current_eligibility(conn, &binding, now)? else {
+        return Ok(());
+    };
+    match verify_current_eligibility(conn, candidate, daemon, source, observation.evidence) {
+        Ok(()) => {
+            candidate.eligibility_evidence = Some(observation.evidence);
+            candidate.eligibility_valid_until = Some(observation.valid_until);
+            candidate.urgency = observation.urgency;
+            Ok(())
+        }
+        Err(StoreError::InvalidArgument { .. }) => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
 /// Projection interne réutilisée dans une lecture et dans le writer.
-#[expect(
-    clippy::too_many_lines,
-    reason = "Projection cohérente des trois files, des propriétaires et de l'état d'équité"
-)]
 pub(crate) fn read_snapshot(
     conn: &Connection,
     config: &StoreConfig,
     pool_id: PoolId,
     now: TimestampMs,
+) -> Result<ExecutionAdmissionSnapshot, StoreError> {
+    read_queue_snapshot(conn, config, pool_id, now, None)
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "Projection cohérente des trois files, des propriétaires et de l'état d'équité"
+)]
+fn read_queue_snapshot(
+    conn: &Connection,
+    config: &StoreConfig,
+    pool_id: PoolId,
+    now: TimestampMs,
+    presented_probe: Option<(ProviderProbeId, Revision)>,
 ) -> Result<ExecutionAdmissionSnapshot, StoreError> {
     let daemon = read_daemon_state_conn(conn)?;
     let pool = tx_read_execution_pool(conn, pool_id)?;
@@ -564,25 +597,14 @@ pub(crate) fn read_snapshot(
             // The same resolver supplies queued and active scope projections.
             candidate.project_id = project_for(conn, unit)?;
         }
-        let binding = eligibility_binding(unit, candidate.revision, &daemon, source_revision);
-        if let Some(observation) = current_eligibility(conn, &binding, now)? {
-            match verify_current_eligibility(
-                conn,
-                &candidate,
-                &daemon,
-                source_revision,
-                observation.evidence,
-            ) {
-                Ok(()) => {}
-                Err(StoreError::InvalidArgument { .. }) => {
-                    queued.push(candidate);
-                    continue;
-                }
-                Err(error) => return Err(error),
-            }
-            candidate.eligibility_evidence = Some(observation.evidence);
-            candidate.eligibility_valid_until = Some(observation.valid_until);
-            candidate.urgency = observation.urgency;
+        // The presented probe gets its own observation after this queue is read.
+        let observed_source = match presented_probe {
+            Some((probe, _)) if unit == AdmissionUnit::Probe(probe) => None,
+            Some((_, public_source)) => Some(public_source),
+            None => Some(source_revision),
+        };
+        if let Some(source) = observed_source {
+            load_candidate_eligibility(conn, &mut candidate, &daemon, source, now)?;
         }
         queued.push(candidate);
     }
@@ -840,10 +862,6 @@ where
     commit_with_budget_policy(tx, config, now, pool_id, expected, None, decide)
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "Séquence indivisible CAS, tentative, lease, réservations, équité et journal"
-)]
 pub(crate) fn commit_with_budget_policy<F, R>(
     tx: &Transaction<'_>,
     config: &StoreConfig,
@@ -856,6 +874,68 @@ pub(crate) fn commit_with_budget_policy<F, R>(
 where
     F: FnOnce(&ExecutionAdmissionSnapshot) -> Result<(AdmissionDecision, R), StoreError>,
 {
+    let daemon = admission_authority(tx, config, expected)?;
+    let mut snapshot = read_snapshot(tx, config, pool_id, now)?;
+    if snapshot.token != expected {
+        return Err(StoreError::RevisionConflict {
+            current_revision: snapshot.source_revision,
+            expected_revision: expected.inputs,
+            command_id: None,
+        });
+    }
+    commit_selection(
+        tx,
+        config,
+        now,
+        &daemon,
+        &mut snapshot,
+        scheduled_inventories,
+        decide,
+    )
+}
+
+/// Rank a privately presented probe alongside the observations of the unchanged peers.
+pub(crate) fn commit_presented_probe<F, R>(
+    tx: &Transaction<'_>,
+    config: &StoreConfig,
+    now: TimestampMs,
+    pool_id: PoolId,
+    (probe, public_source): (ProviderProbeId, Revision),
+    observe: impl FnOnce(&ExecutionAdmissionSnapshot) -> Result<(), StoreError>,
+    decide: F,
+) -> Result<(AdmissionOutcome, R), StoreError>
+where
+    F: FnOnce(&ExecutionAdmissionSnapshot) -> Result<(AdmissionDecision, R), StoreError>,
+{
+    let presented = Some((probe, public_source));
+    let mut snapshot = read_queue_snapshot(tx, config, pool_id, now, presented)?;
+    if snapshot.source_revision != public_source.next() {
+        return Err(invalid("révision inattendue après présentation du probe"));
+    }
+    observe(&snapshot)?;
+    if revision(tx)? != snapshot.source_revision {
+        return Err(invalid("sources modifiées pendant l'observation du probe"));
+    }
+    let candidate = snapshot
+        .queued
+        .iter_mut()
+        .find(|candidate| candidate.unit == AdmissionUnit::Probe(probe))
+        .ok_or_else(|| invalid("probe présenté absent de la file"))?;
+    let daemon = admission_authority(tx, config, snapshot.token)?;
+    load_candidate_eligibility(tx, candidate, &daemon, snapshot.source_revision, now)?;
+    if let Some(until) = candidate.eligibility_valid_until {
+        let prior = snapshot.token.valid_until.unwrap_or(until);
+        snapshot.token.valid_until = Some(prior.min(until));
+    }
+    snapshot.token.observations = observation_revision(tx)?;
+    commit_selection(tx, config, now, &daemon, &mut snapshot, None, decide)
+}
+
+fn admission_authority(
+    tx: &Transaction<'_>,
+    config: &StoreConfig,
+    expected: AdmissionSnapshotToken,
+) -> Result<DaemonStateRow, StoreError> {
     if config
         .clock_uncertain
         .load(std::sync::atomic::Ordering::Acquire)
@@ -870,19 +950,32 @@ where
         expected.authority_generation,
         expected.daemon_epoch,
     )?;
-    let mut snapshot = read_snapshot(tx, config, pool_id, now)?;
-    if snapshot.token != expected {
-        return Err(StoreError::RevisionConflict {
-            current_revision: snapshot.source_revision,
-            expected_revision: expected.inputs,
-            command_id: None,
-        });
-    }
+    Ok(daemon)
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "Séquence indivisible CAS, tentative, lease, réservations, équité et journal"
+)]
+fn commit_selection<F, R>(
+    tx: &Transaction<'_>,
+    config: &StoreConfig,
+    now: TimestampMs,
+    daemon: &DaemonStateRow,
+    snapshot: &mut ExecutionAdmissionSnapshot,
+    scheduled_inventories: Option<&ScheduledAssignmentInventories>,
+    decide: F,
+) -> Result<(AdmissionOutcome, R), StoreError>
+where
+    F: FnOnce(&ExecutionAdmissionSnapshot) -> Result<(AdmissionDecision, R), StoreError>,
+{
+    let expected = snapshot.token;
+    let pool_id = snapshot.pool.pool_id;
     let all_lack_inventory = match scheduled_inventories {
-        Some(inventories) => inventories.apply(tx, &daemon, now, &mut snapshot)?,
+        Some(inventories) => inventories.apply(tx, daemon, now, snapshot)?,
         None => false,
     };
-    let (decision, report) = decide(&snapshot)?;
+    let (decision, report) = decide(snapshot)?;
     let decided_at = config.clock.now_ms();
     if decided_at < now
         || config
@@ -930,23 +1023,23 @@ where
             invalid("éligibilité non observée")
         }
     })?;
-    verify_current_eligibility(tx, candidate, &daemon, expected.inputs, evidence)?;
+    verify_current_eligibility(tx, candidate, daemon, expected.inputs, evidence)?;
     if candidate.queued_at.is_none() {
         return Err(invalid("date de mise en file non attestée"));
     }
-    validate_candidate(tx, candidate, &daemon, now)?;
+    validate_candidate(tx, candidate, daemon, now)?;
     if let AdmissionUnit::Probe(probe) = unit
         && !crate::provider_probe_connect::validate_admission_budgets(tx, probe, &budgets)?
     {
         crate::provider_probes::validate_admission_budgets(tx, probe, &budgets)?;
     }
     validate_scope_and_subjects(tx, candidate.unit, candidate.project_id)?;
-    validate_deltas(&snapshot, candidate, &deficit_deltas, consecutive_controls)?;
+    validate_deltas(snapshot, candidate, &deficit_deltas, consecutive_controls)?;
     let now = if let Some(invocation) = assigned_invocation {
         invocation_eligibility::require_budget_evidence(
             tx,
             config,
-            &daemon,
+            daemon,
             candidate,
             expected.inputs,
             (invocation, evidence),
@@ -1061,7 +1154,7 @@ where
     let cursor = append_event(
         tx,
         config,
-        &daemon,
+        daemon,
         now,
         unit,
         next,
