@@ -106,9 +106,8 @@ impl WorkflowTaskBinding {
             self.coordinates.definition,
             MAX_FRAME_BYTES,
         )?;
-        let unavailable = || {
-            StoreError::EvidenceUnavailable("pinned task inputs unavailable".to_owned())
-        };
+        let unavailable =
+            || StoreError::EvidenceUnavailable("pinned task inputs unavailable".to_owned());
         let source = std::str::from_utf8(&bytes).map_err(|_| unavailable())?;
         let definition: Value = from_json_str_strict(source).map_err(|_| unavailable())?;
         let node = verify_task_node(&definition, &self.node_id, self.step_attempt)?;

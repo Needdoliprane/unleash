@@ -19,15 +19,15 @@ mod workflow_run;
 
 use serde_json::{Value, json};
 use unleash_domain::{
-    ActorId, AgentLevel, AttemptId, InvocationId, RequestId, Revision, Sha256Digest, StepId, TaskId,
-    TimestampMs,
+    ActorId, AgentLevel, AttemptId, InvocationId, RequestId, Revision, Sha256Digest, StepId,
+    TaskId, TimestampMs,
 };
 use unleash_protocol::{ReceiptState, canonical_sha256, canonicalize_to_vec};
 use unleash_store::{
     AdmissionCommit, AdmissionDecision, AdmissionEligibilityObservation, AdmissionOutcome,
     AdmissionUnit, AdmissionUrgency, CommitOutcome, CutpointObserver, ExecutionPoolParams,
-    InitialContextPlan, PreparedTaskAssignment, StoreConfig, StoreCutpoint, StoreError, UnleashStore,
-    WriteCriticality,
+    InitialContextPlan, PreparedTaskAssignment, StoreConfig, StoreCutpoint, StoreError,
+    UnleashStore, WriteCriticality,
 };
 use unleash_testkit::local_test_dir;
 use uuid::Uuid;
@@ -688,8 +688,9 @@ fn t_f005_001_prepares_the_pinned_task_for_its_admitted_attempt() {
     let pool = store.global_execution_pool_id().unwrap();
     let before_claim = store.execution_admission_snapshot(pool).unwrap();
     assert_eq!(before_claim.pool.current_occupation, 1);
-    assert_eq!(before_claim.active[0].reservation_id, admission.reservation_id);
-    assert_eq!(before_claim.active[0].unit, admission.unit);
+    let active = before_claim.active.first().unwrap();
+    assert_eq!(active.reservation_id, admission.reservation_id);
+    assert_eq!(active.unit, admission.unit);
 
     let attempt = admission.attempt_id.unwrap();
     let mut wrong_attempt = admission.clone();
