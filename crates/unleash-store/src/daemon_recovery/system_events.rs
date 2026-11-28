@@ -17,7 +17,7 @@ use crate::StoreError;
     clippy::too_many_arguments,
     reason = "Insertion directe dans events satisfaisant toutes les colonnes STRICT du schéma"
 )]
-pub fn insert_system_event_tx(
+pub(super) fn insert_system_event_tx(
     tx: &rusqlite::Transaction<'_>,
     event_id: Uuid,
     stream_id: unleash_domain::StreamId,

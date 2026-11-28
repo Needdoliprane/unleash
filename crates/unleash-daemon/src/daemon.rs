@@ -10,10 +10,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore, mpsc, watch};
 use unleash_browser::LocalInventorySearchPaths;
-use unleash_domain::{
-    AuthorityGeneration, DaemonEpoch, DaemonInstanceId, DaemonMode, Revision, StreamId,
-    transition_daemon_mode,
-};
+use unleash_domain::{AuthorityGeneration, DaemonEpoch, DaemonInstanceId, DaemonMode, StreamId};
 use unleash_platform::{
     ADMIN_PROOF_FILENAME, AuthorityLock, PlatformError, PlatformPaths, assert_not_under_claude,
     bind_private_unix_listener, canonical_rendezvous_dir, current_boot_identity, effective_uid,
@@ -21,10 +18,10 @@ use unleash_platform::{
     write_private_file_atomic,
 };
 use unleash_protocol::{
-    AdminProof, ClientKind, EventCausationKind, EventEnvelope, HelloRequest, HelloResponse,
-    MAX_FRAME_BYTES, ProtocolVersion, Sensitivity, from_json_str_strict,
+    AdminProof, ClientKind, EventEnvelope, HelloRequest, HelloResponse, MAX_FRAME_BYTES,
+    ProtocolVersion, from_json_str_strict,
 };
-use unleash_store::{StoreConfig, UnleashStore, WriteCriticality};
+use unleash_store::{DaemonShutdownPhase, StoreConfig, UnleashStore};
 
 use crate::auth::AdministrativeAuthVerifier;
 use crate::config::DaemonConfig;
@@ -34,10 +31,7 @@ use crate::ipc::{
     DaemonRuntimeState, StopRequest, publish_committed_events_ordered, spawn_accept_loop,
     write_json_frame_timeout,
 };
-use crate::recovery::{
-    classify_and_finish_recovery, enter_recovering_and_emit_event, insert_system_event_tx,
-    read_daemon_state_row_tx,
-};
+use crate::recovery::{classify_and_finish_recovery, enter_recovering_and_emit_event};
 use crate::subscriptions::SubscriptionHub;
 
 const PROBE_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -1215,13 +1209,8 @@ async fn execute_drain_and_stop(
         String::from("reason"),
         serde_json::Value::String(reason.to_owned()),
     );
-    if let Some(ev) = persist_daemon_mode_event(
-        store,
-        DaemonMode::Draining,
-        "DaemonStopRequested",
-        req_payload,
-    )
-    .await?
+    if let Some(ev) =
+        persist_daemon_shutdown_phase(store, DaemonShutdownPhase::Draining, req_payload).await?
     {
         let end_seq = ev.sequence.as_u64();
         let sid = ev.stream_id;
@@ -1255,7 +1244,7 @@ async fn execute_drain_and_stop(
         serde_json::Value::String(reason.to_owned()),
     );
     if let Some(ev) =
-        persist_daemon_mode_event(store, DaemonMode::Stopped, "DaemonStopped", stop_payload).await?
+        persist_daemon_shutdown_phase(store, DaemonShutdownPhase::Stopped, stop_payload).await?
     {
         let end_seq = ev.sequence.as_u64();
         let sid = ev.stream_id;
@@ -1265,63 +1254,17 @@ async fn execute_drain_and_stop(
     Ok(report)
 }
 
-async fn persist_daemon_mode_event(
+async fn persist_daemon_shutdown_phase(
     store: &Arc<UnleashStore>,
-    target_mode: DaemonMode,
-    event_type: &'static str,
+    phase: DaemonShutdownPhase,
     payload: serde_json::Map<String, serde_json::Value>,
 ) -> Result<Option<EventEnvelope>, DaemonError> {
     let store_ref = Arc::clone(store);
-    tokio::task::spawn_blocking(move || -> Result<Option<EventEnvelope>, DaemonError> {
-        let id_gen = Arc::clone(&store_ref.config().id_generator);
-        let ev_id = id_gen.new_uuid();
-        store_ref
-            .execute_in_writer_tx(WriteCriticality::Critical, move |tx, now_ms| {
-                let row = read_daemon_state_row_tx(tx)?;
-                let skip = match target_mode {
-                    DaemonMode::Draining => {
-                        matches!(row.mode, DaemonMode::Draining | DaemonMode::Stopped)
-                    }
-                    DaemonMode::Stopped => row.mode == DaemonMode::Stopped,
-                    _ => false,
-                };
-                if skip {
-                    return Ok(None);
-                }
-                let next_mode = transition_daemon_mode(row.mode, target_mode)?;
-                let next_rev: Revision = row.revision.next();
-                tx.execute(
-                    "UPDATE daemon_state SET mode = ?1, revision = ?2 WHERE singleton = 1",
-                    rusqlite::params![
-                        next_mode.to_string(),
-                        i64::try_from(next_rev.as_u64()).unwrap_or(1)
-                    ],
-                )?;
-
-                let ev = insert_system_event_tx(
-                    tx,
-                    ev_id,
-                    row.stream_id,
-                    "daemon",
-                    row.authority_generation.as_uuid(),
-                    next_rev,
-                    0,
-                    event_type,
-                    None,
-                    &format!("uid:{}", row.owner_uid),
-                    ev_id,
-                    EventCausationKind::External,
-                    "daemon_shutdown",
-                    payload,
-                    Sensitivity::Public,
-                    now_ms,
-                )?;
-                Ok(Some(ev))
-            })
-            .map_err(DaemonError::from)
-    })
-    .await
-    .map_err(|e| DaemonError::InvalidConfiguration(format!("Join error {event_type}: {e}")))?
+    let event_type = phase.event_type();
+    tokio::task::spawn_blocking(move || store_ref.persist_daemon_shutdown_phase(phase, payload))
+        .await
+        .map_err(|e| DaemonError::InvalidConfiguration(format!("Join error {event_type}: {e}")))?
+        .map_err(DaemonError::from)
 }
 
 fn apply_store_overrides(cfg: &mut StoreConfig, daemon_cfg: &DaemonConfig) {

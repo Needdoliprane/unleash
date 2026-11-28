@@ -97,9 +97,7 @@ pub use config::{
     NoopFaultInjector, SequentialUuidGenerator, StorageFaultInjector, StoreConfig, StoreCutpoint,
     SystemMonotonicClock, SystemUtcClock, WriteCriticality,
 };
-#[doc(hidden)]
-pub use daemon_recovery::insert_system_event_tx;
-pub use daemon_recovery::{RecoveryProcessRow, RecoveryProcessVerdict};
+pub use daemon_recovery::{DaemonShutdownPhase, RecoveryProcessRow, RecoveryProcessVerdict};
 pub use error::StoreError;
 pub use events::{
     AffectedBackupEntry, DeadLetterItem, InboxApplyOutcome, MAX_OUTBOX_AGGREGATE_PARALLELISM,

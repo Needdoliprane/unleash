@@ -21,10 +21,30 @@ mod invocations;
 mod system_events;
 
 pub use classification::RecoveryProcessVerdict;
-pub use system_events::insert_system_event_tx;
+use system_events::insert_system_event_tx;
 
 const RECOVERY_STARTED_EVENT: &str = "DaemonRecoveryStarted";
 const RECOVERY_READY_EVENT: &str = "DaemonReady";
+
+/// Phase d'arrêt persistée dans le journal du daemon.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DaemonShutdownPhase {
+    /// Début du drainage des exécuteurs.
+    Draining,
+    /// Fin du drainage et arrêt du daemon.
+    Stopped,
+}
+
+impl DaemonShutdownPhase {
+    /// Type de l'événement durable de cette phase.
+    #[must_use]
+    pub const fn event_type(self) -> &'static str {
+        match self {
+            Self::Draining => "DaemonStopRequested",
+            Self::Stopped => "DaemonStopped",
+        }
+    }
+}
 
 /// Identité persistée d'un processus à vérifier pendant la récupération.
 #[derive(Debug)]
@@ -124,6 +144,58 @@ impl UnleashStore {
                 row.started_at_ms,
             )?;
             Ok((row, previous_mode, event))
+        })
+    }
+
+    /// Engage le mode et l'événement de la phase d'arrêt dans la même transaction.
+    /// Renvoie `None` si la phase est déjà engagée ou si le daemon est arrêté.
+    ///
+    /// # Errors
+    /// Retourne une erreur si la transition ou l'engagement échoue.
+    pub fn persist_daemon_shutdown_phase(
+        &self,
+        phase: DaemonShutdownPhase,
+        payload: Map<String, Value>,
+    ) -> Result<Option<EventEnvelope>, StoreError> {
+        let target_mode = match phase {
+            DaemonShutdownPhase::Draining => DaemonMode::Draining,
+            DaemonShutdownPhase::Stopped => DaemonMode::Stopped,
+        };
+        let event_id = self.config().id_generator.new_uuid();
+        self.execute_in_writer_tx(WriteCriticality::Critical, move |tx, now_ms| {
+            let row = read_daemon_state_tx(tx)?;
+            if row.mode == target_mode || row.mode == DaemonMode::Stopped {
+                return Ok(None);
+            }
+            let next_mode = transition_daemon_mode(row.mode, target_mode)?;
+            let next_revision = row.revision.next();
+            tx.execute(
+                "UPDATE daemon_state SET mode = ?1, revision = ?2 WHERE singleton = 1",
+                params![
+                    next_mode.to_string(),
+                    i64::try_from(next_revision.as_u64()).unwrap_or(1)
+                ],
+            )?;
+
+            let event = insert_system_event_tx(
+                tx,
+                event_id,
+                row.stream_id,
+                "daemon",
+                row.authority_generation.as_uuid(),
+                next_revision,
+                0,
+                phase.event_type(),
+                None,
+                &format!("uid:{}", row.owner_uid),
+                event_id,
+                EventCausationKind::External,
+                "daemon_shutdown",
+                payload,
+                Sensitivity::Public,
+                now_ms,
+            )?;
+            Ok(Some(event))
         })
     }
 

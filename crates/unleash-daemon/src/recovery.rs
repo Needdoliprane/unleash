@@ -4,17 +4,14 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use rusqlite::TransactionBehavior;
 use tokio::sync::Notify;
-use unleash_domain::{DaemonEpoch, DaemonInstanceId, DaemonMode, Revision, TimestampMs};
+use unleash_domain::{DaemonInstanceId, DaemonMode};
 use unleash_platform::{ProcessVerification, inspect_process_identity, verify_process_identity};
 use unleash_protocol::EventEnvelope;
 use unleash_store::{DaemonStateRow, RecoveryProcessVerdict, UnleashStore};
 use uuid::Uuid;
 
 use crate::error::DaemonError;
-
-pub(crate) use unleash_store::insert_system_event_tx;
 
 /// Barrière déterministe injectable permettant aux tests d'observer le daemon en mode `recovering`
 /// sans aucun `sleep` de synchronisation (`T-F001-006`).
@@ -135,69 +132,6 @@ fn inspect_live_processes_read_only(
     Ok(verdicts)
 }
 
-pub(crate) fn read_daemon_state_row_tx(
-    tx: &rusqlite::Transaction<'_>,
-) -> Result<DaemonStateRow, unleash_store::StoreError> {
-    tx.query_row(
-        "SELECT owner_uid, authority_generation, daemon_epoch, daemon_instance_id, boot_identity,
-                stream_id, schema_version, mode, revision, started_at_ms
-         FROM daemon_state WHERE singleton = 1",
-        [],
-        |r| {
-            let owner_uid_i64: i64 = r.get(0)?;
-            let auth_str: String = r.get(1)?;
-            let epoch_i64: i64 = r.get(2)?;
-            let inst_str: String = r.get(3)?;
-            let boot_id: String = r.get(4)?;
-            let stream_str: String = r.get(5)?;
-            let schema_ver: i64 = r.get(6)?;
-            let mode_str: String = r.get(7)?;
-            let rev_i64: i64 = r.get(8)?;
-            let started_i64: i64 = r.get(9)?;
-
-            let auth = auth_str
-                .parse()
-                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
-            let inst = inst_str
-                .parse()
-                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
-            let stream_id = stream_str
-                .parse()
-                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
-            let mode = match mode_str.as_str() {
-                "starting" => DaemonMode::Starting,
-                "recovering" => DaemonMode::Recovering,
-                "ready" => DaemonMode::Ready,
-                "degraded" => DaemonMode::Degraded,
-                "read_only_recovery" => DaemonMode::ReadOnlyRecovery,
-                "draining" => DaemonMode::Draining,
-                "stopped" => DaemonMode::Stopped,
-                _ => {
-                    return Err(rusqlite::Error::InvalidColumnType(
-                        7,
-                        String::from("mode"),
-                        rusqlite::types::Type::Text,
-                    ));
-                }
-            };
-
-            Ok(DaemonStateRow {
-                owner_uid: u32::try_from(owner_uid_i64).unwrap_or(0),
-                authority_generation: auth,
-                daemon_epoch: DaemonEpoch::new(u64::try_from(epoch_i64).unwrap_or(1)),
-                daemon_instance_id: inst,
-                boot_identity: boot_id,
-                stream_id,
-                schema_version: schema_ver,
-                mode,
-                revision: Revision::new(u64::try_from(rev_i64).unwrap_or(0)),
-                started_at_ms: TimestampMs::new(started_i64),
-            })
-        },
-    )
-    .map_err(unleash_store::StoreError::from_rusqlite)
-}
-
 /// Vérifie s'il reste des actions en vol non résolues (distinctes de `outcome_unknown` déjà classifiées).
 ///
 /// # Errors
@@ -216,9 +150,3 @@ pub fn has_unresolved_inflight_actions(store: &UnleashStore) -> Result<Vec<Strin
     })?;
     Ok(rows)
 }
-
-#[allow(
-    dead_code,
-    reason = "TransactionBehavior import kept for clarity if extended"
-)]
-const _: TransactionBehavior = TransactionBehavior::Immediate;
