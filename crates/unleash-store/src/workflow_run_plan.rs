@@ -1003,7 +1003,6 @@ struct StartBudget {
 
 #[derive(Deserialize)]
 struct EntrySkill {
-    schema_version: String,
     #[serde(default, deserialize_with = "present_contract_reference")]
     contract: Option<SkillContractReference>,
     #[serde(default, deserialize_with = "present_contract_reference")]
@@ -1036,9 +1035,6 @@ impl EntrySkill {
         conn: &Connection,
         contracts: &[RegistryVersion],
     ) -> Result<String, StoreError> {
-        if self.schema_version != "unleash.skill.v1" {
-            return Err(invalid("unsupported entry skill definition"));
-        }
         let Some(contract) = self.contract else {
             let profile = self
                 .contract_profile
@@ -1174,6 +1170,9 @@ impl RunPlan {
         let document: Value = read_document(conn, config, entry_skill.content_hash)?;
         if !document.is_object() {
             return Err(invalid("entry skill definition must be an object"));
+        }
+        if !is_supported_skill_format(&document) {
+            return Err(invalid("unsupported entry skill definition"));
         }
         let skill = EntrySkill::deserialize(document).map_err(ProtocolError::Json)?;
         let contract = skill.retained_contract(conn, contracts)?;
