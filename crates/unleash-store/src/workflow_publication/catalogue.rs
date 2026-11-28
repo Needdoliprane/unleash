@@ -259,9 +259,6 @@ fn resolve_bindings(
     entries: &BTreeMap<&str, &ManifestEntry>,
     definition: &Definition,
 ) -> Result<BTreeMap<String, PinnedDependency>, StoreError> {
-    let includes_contracts = entries
-        .values()
-        .any(|entry| entry.entry_kind == RegistryKind::Contract);
     let mut selected = BTreeMap::new();
     for binding in definition.bindings.values() {
         let Binding::Fixed { role } = binding else {
@@ -284,7 +281,7 @@ fn resolve_bindings(
             || document.version != entry.version
             || document.scope != entry.scope
             || document.entry_skill.scope.is_none()
-            || !document.skills.contains(&document.entry_skill)
+            || document.skills.as_slice() != std::slice::from_ref(&document.entry_skill)
         {
             return Err(unavailable_dependency());
         }
@@ -306,22 +303,16 @@ fn resolve_bindings(
             return Err(unavailable_dependency());
         }
 
-        match skill_document.get("contract") {
-            Some(contract) => {
-                if skill_document.get("contract_profile").is_some() {
-                    return Err(invalid("Références de contrat de skill incompatibles"));
-                }
-                let profile =
-                    resolve_contract((conn, config), project, entries, &role_document, contract)?;
-                let _ = selected.insert(profile.entry.registry_version_id.clone(), profile);
-            }
-            None if includes_contracts => {
-                return Err(invalid(
-                    "Le skill historique ne désigne pas ce profil de contrat",
-                ));
-            }
-            None => {}
+        // Ce profil de validation retient le skill d'entrée et son unique profil.
+        // Une version V028 doit fournir les mêmes pins à la préparation du run.
+        let contract = skill_document
+            .get("contract")
+            .ok_or_else(unavailable_dependency)?;
+        if skill_document.get("contract_profile").is_some() {
+            return Err(invalid("Références de contrat de skill incompatibles"));
         }
+        let profile = resolve_contract((conn, config), project, entries, &role_document, contract)?;
+        let _ = selected.insert(profile.entry.registry_version_id.clone(), profile);
         let _ = selected.insert(entry.registry_version_id.clone(), dependency);
         let _ = selected.insert(skill.entry.registry_version_id.clone(), skill);
     }
