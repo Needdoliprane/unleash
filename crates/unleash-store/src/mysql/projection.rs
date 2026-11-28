@@ -5,7 +5,11 @@ use unleash_domain::{
 };
 use unleash_protocol::{EventCausation, EventCausationKind, EventCursor, EventEnvelope};
 
-use super::{LedgerState, command, read_state, recovery::RECOVERY_STARTED, unavailable};
+use super::{
+    LedgerState, command, read_state,
+    recovery::{RECOVERY_READY, RECOVERY_STARTED},
+    unavailable,
+};
 use crate::{
     EVENT_AND_INBOX_MIN_RETENTION_MS, ProjectRecord, ReadEventsOutcome, ReceiptInspectionOutcome,
     SnapshotProjection, StoreError, SystemUtcClock,
@@ -15,6 +19,8 @@ type EventRow = (
     u64,
     String,
     String,
+    Option<String>,
+    Option<String>,
     Option<String>,
     Option<String>,
     Option<String>,
@@ -137,10 +143,15 @@ async fn read_page(
         }
     }
     let rows: Vec<EventRow> = sqlx::query_as(
-        "SELECT sequence_number, event_id, event_type, project_id, command_id,
-                causation_receipt_id, causation_instance_id, envelope_json
-         FROM events WHERE stream_id = ? AND sequence_number > ?
-         ORDER BY sequence_number ASC LIMIT ?",
+        "SELECT journal.sequence_number, journal.event_id, journal.event_type, journal.project_id,
+                journal.command_id, journal.causation_receipt_id, journal.causation_instance_id,
+                journal.causation_event_id, parent.event_type, journal.envelope_json
+         FROM events AS journal
+         LEFT JOIN events AS parent ON parent.stream_id = journal.stream_id
+               AND parent.event_id = journal.causation_event_id
+               AND parent.sequence_number < journal.sequence_number
+         WHERE journal.stream_id = ? AND journal.sequence_number > ?
+         ORDER BY journal.sequence_number ASC LIMIT ?",
     )
     .bind(&stream_key)
     .bind(after.as_u64())
@@ -159,16 +170,25 @@ async fn read_page(
 }
 
 fn decode_event(row: EventRow, state: &LedgerState) -> Result<EventEnvelope, StoreError> {
-    let (sequence, id, kind, project, command, receipt, instance, json) = row;
+    let (sequence, id, kind, project, command, receipt, instance, parent, parent_type, json) =
+        row;
     let event: EventEnvelope = serde_json::from_str(&json)?;
-    let cause = match (kind.as_str(), receipt, instance) {
-        ("ProjectCreated", Some(receipt), None) => {
+    let cause = match (kind.as_str(), receipt, instance, parent, parent_type.as_deref()) {
+        ("ProjectCreated", Some(receipt), None, None, None) => {
             Some(EventCausation::from_command_receipt(receipt.parse()?))
         }
-        (RECOVERY_STARTED, None, Some(instance)) => Some(EventCausation {
+        (RECOVERY_STARTED, None, Some(instance), None, None) => Some(EventCausation {
             kind: EventCausationKind::External,
             id: instance.parse::<DaemonInstanceId>()?.to_string(),
         }),
+        (RECOVERY_READY, None, None, Some(parent), Some(RECOVERY_STARTED))
+            if event.correlation_id.to_string() == parent =>
+        {
+            Some(EventCausation {
+                kind: EventCausationKind::Event,
+                id: parent,
+            })
+        }
         _ => None,
     };
     let project = project.map(|id| id.parse::<ProjectId>()).transpose()?;

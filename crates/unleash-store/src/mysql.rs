@@ -1,8 +1,8 @@
 //! Experimental `MySQL` store on a dedicated fixture schema.
 //!
-//! One server session owns the writer epoch for project creation, daemon recovery entry,
-//! and their readback in a common authority stream. Schema version 2 requires a fresh
-//! fixture if the earlier experimental layout was used.
+//! One server session owns the writer epoch for project creation, daemon recovery
+//! transitions, and their readback in a common authority stream. Schema version 3
+//! requires a fresh fixture if an earlier experimental layout was used.
 //! Each operation has a five-second monotonic I/O budget. An interrupted operation
 //! leaves the session unavailable until it is closed.
 
@@ -21,6 +21,7 @@ use unleash_domain::{
     StreamId, TimestampMs,
 };
 use unleash_protocol::{EventCursor, EventEnvelope, MAX_WIRE_REVISION};
+use uuid::Uuid;
 
 use crate::{
     CommitCommandRequest, CommitOutcome, CutpointObserver, DaemonStateRow, ProjectRecord,
@@ -47,6 +48,10 @@ enum WriterState {
 enum CommitEffect {
     Command(CommandId),
     RecoveryEntry(DaemonInstanceId),
+    RecoveryCompletion {
+        started_event_id: Uuid,
+        ready_event_id: Uuid,
+    },
 }
 
 impl WriterState {
@@ -66,6 +71,13 @@ impl WriterState {
             Self::CommitUnknown(CommitEffect::RecoveryEntry(daemon_instance_id)) => {
                 StoreError::RecoveryEntryCommitOutcomeUnknown { daemon_instance_id }
             }
+            Self::CommitUnknown(CommitEffect::RecoveryCompletion {
+                started_event_id,
+                ready_event_id,
+            }) => StoreError::RecoveryCompletionCommitOutcomeUnknown {
+                started_event_id,
+                ready_event_id,
+            },
             Self::Ready | Self::Unavailable => unavailable(operation),
         }
     }
@@ -183,6 +195,27 @@ impl MySqlProjectStore {
             let outcome =
                 recovery::enter(connection, state, boot_identity, new_instance_id).await?;
             Ok((outcome, Some(CommitEffect::RecoveryEntry(new_instance_id))))
+        })
+        .await
+    }
+
+    /// Commits `Ready` and its `DaemonReady` event from the durable start of the current recovery.
+    ///
+    /// # Errors
+    ///
+    /// Refuses an absent or stale start event, a daemon outside recovery, and a failed write.
+    /// After an unconfirmed commit, reconcile the exact start and ready events on a new session.
+    pub async fn finish_daemon_recovery(
+        &mut self,
+        started_event_id: Uuid,
+    ) -> Result<(DaemonStateRow, EventEnvelope), StoreError> {
+        self.write_transaction(async |connection, state| {
+            let outcome = recovery::finish(connection, state, started_event_id).await?;
+            let effect = CommitEffect::RecoveryCompletion {
+                started_event_id,
+                ready_event_id: outcome.1.event_id,
+            };
+            Ok((outcome, Some(effect)))
         })
         .await
     }
