@@ -17,6 +17,10 @@ use crate::workflow_run_plan::{
     RegistryScope, RegistryVersion, Role, VersionRef, read_document, registry_version,
     require_reference,
 };
+use crate::workflow_validation_registry::{
+    RegistryEntryKey, RegistryVersionKey, WorkflowValidationRegistryEntry,
+    WorkflowValidationRegistryScope,
+};
 use crate::{StoreConfig, StoreError};
 
 use super::invalid;
@@ -76,7 +80,7 @@ struct ManifestEntry {
 }
 
 impl Manifest {
-    pub(super) fn decode(
+    pub(crate) fn decode(
         bytes: &[u8],
         profile: WorkflowValidationProfile,
     ) -> Result<Self, StoreError> {
@@ -122,7 +126,7 @@ impl Manifest {
         entry.eligible_version(conn, project)
     }
 
-    pub(super) fn require_eligible(
+    pub(crate) fn require_eligible(
         &self,
         conn: &Connection,
         project: ProjectId,
@@ -131,6 +135,32 @@ impl Manifest {
             entry.eligible_version(conn, project)?;
         }
         Ok(())
+    }
+
+    pub(crate) fn eligible_registry_entries(
+        &self,
+        conn: &Connection,
+        project: ProjectId,
+    ) -> Result<Vec<WorkflowValidationRegistryEntry>, StoreError> {
+        self.versions
+            .iter()
+            .map(|entry| {
+                let current = entry.eligible_version(conn, project)?;
+                let scope = match current.scope.kind.as_str() {
+                    "global" => WorkflowValidationRegistryScope::Global,
+                    "project" => WorkflowValidationRegistryScope::Project(project),
+                    _ => return Err(unavailable_dependency()),
+                };
+                Ok(WorkflowValidationRegistryEntry {
+                    entry_kind: entry.entry_kind.as_str().to_owned(),
+                    scope,
+                    entry_id: RegistryEntryKey(entry.entry_id.clone()),
+                    version: u64::from(entry.version),
+                    registry_version_id: RegistryVersionKey(current.id),
+                    content_hash: current.content_hash,
+                })
+            })
+            .collect()
     }
 }
 

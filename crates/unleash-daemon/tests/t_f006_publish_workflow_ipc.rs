@@ -36,7 +36,7 @@ use unleash_protocol::{
 };
 use unleash_store::{
     AggregateKind, CallerAuthority, CommandMutation, CommitCommandRequest, PrepareObjectRequest,
-    ReadEventsOutcome, StoreConfig, StoreError, UnleashStore,
+    ReadEventsOutcome, StoreConfig, StoreError, UnleashStore, WriteCriticality,
 };
 use unleash_testkit::local_test_dir;
 use uuid::Uuid;
@@ -916,6 +916,79 @@ fn assert_frozen_catalogue_manifest(
     store.shutdown().expect("fermer le Store de relecture");
 }
 
+fn revoke_frozen_contract(config: StoreConfig, retained: &WorkflowValidationProjection) {
+    let store = UnleashStore::open(config).expect("rouvrir le Store de fixture");
+    let changed = store
+        .execute_in_writer_tx(WriteCriticality::Normal, |tx, _| {
+            Ok(tx.execute(
+                "UPDATE registry_versions SET publication_state = 'revoked'
+                 WHERE registry_version_id = ?1 AND publication_state = 'published'",
+                ["publication-contract-global-v2"],
+            )?)
+        })
+        .expect("révoquer le profil global épinglé");
+    assert_eq!(changed, 1);
+    let candidates = store
+        .read_workflow_validation_registry_entries(PROJECT)
+        .expect("relire les candidats encore éligibles");
+    assert!(
+        candidates
+            .iter()
+            .any(|entry| entry.registry_version_id.as_str() == "publication-contract-project-v2")
+    );
+    let snapshot = store
+        .get_workflow_validation_snapshot(retained.validation_report_id, PROJECT, None)
+        .expect("le rapport historique reste lisible après révocation");
+    assert_eq!(&snapshot.value, retained);
+    let manifest = store
+        .read_workflow_validation_catalogue_manifest(PROJECT, retained.catalogue_snapshot_ref, None)
+        .expect("le manifeste historique reste lisible après révocation");
+    assert_eq!(
+        Sha256Digest::from_bytes(&manifest),
+        retained.catalogue_snapshot_ref.digest
+    );
+    store.shutdown().expect("fermer le Store de fixture");
+}
+
+async fn assert_rejects_revoked_catalogue(
+    config: DaemonConfig,
+    store_config: StoreConfig,
+    retained: WorkflowValidationProjection,
+) {
+    let reference = retained.catalogue_snapshot_ref;
+    tokio::task::spawn_blocking(move || revoke_frozen_contract(store_config, &retained))
+        .await
+        .expect("révoquer une dépendance exacte entre les validations");
+
+    let (daemon, mut client) = start_fixture_daemon(config).await;
+    let command_id = 0x6945;
+    let refused = validate_and_read_catalogue_report(
+        &mut client,
+        command_id,
+        Uuid::from_u128(0x6947),
+        Some(reference),
+    )
+    .await;
+    let receipt = client
+        .get_command_receipt(RequestId::from_u128(0x6948), CommandId::from_u128(command_id))
+        .await;
+    drop(client);
+    daemon
+        .shutdown_graceful("F006 dépendance révoquée")
+        .await
+        .expect("arrêter le daemon après le refus de validation");
+    assert!(
+        matches!(&refused, Err(ClientError::Remote(error))
+            if error.reason_code == Some(ReasonCode::EvidenceUnavailable)),
+        "le catalogue retenu exige encore le profil global : {refused:?}"
+    );
+    assert!(
+        matches!(&receipt, Err(ClientError::Remote(error))
+            if error.code == ErrorCode::NotFoundOrHidden),
+        "un refus de catalogue ne doit pas engager de reçu : {receipt:?}"
+    );
+}
+
 #[tokio::test]
 async fn t_f006_007_revalidates_against_the_exact_frozen_catalogue() {
     let rendezvous = local_test_dir("f006-frozen-rdv").expect("répertoire de socket de fixture");
@@ -959,13 +1032,14 @@ async fn t_f006_007_revalidates_against_the_exact_frozen_catalogue() {
             digest: Sha256Digest::from_bytes(&fixture.manifest),
         }
     );
+    let check_config = store_config.clone();
     tokio::task::spawn_blocking(move || {
-        assert_frozen_catalogue_manifest(store_config, reference, &fixture.manifest);
+        assert_frozen_catalogue_manifest(check_config, reference, &fixture.manifest);
     })
     .await
     .expect("vérifier les trois pins exacts avant de reprendre le catalogue");
 
-    let (daemon, mut client) = start_fixture_daemon(config).await;
+    let (daemon, mut client) = start_fixture_daemon(config.clone()).await;
     let second_id = Uuid::from_u128(0x6944);
     let second =
         validate_and_read_catalogue_report(&mut client, 0x6942, second_id, Some(reference)).await;
@@ -974,6 +1048,7 @@ async fn t_f006_007_revalidates_against_the_exact_frozen_catalogue() {
         .shutdown_graceful("F006 catalogue réutilisé")
         .await
         .expect("arrêter le daemon après la validation avec référence");
+    drop(daemon);
     let second = second.expect("valider la même révision avec le catalogue conservé");
     assert_eq!(
         second,
@@ -982,4 +1057,5 @@ async fn t_f006_007_revalidates_against_the_exact_frozen_catalogue() {
             ..first
         }
     );
+    assert_rejects_revoked_catalogue(config, store_config, second).await;
 }

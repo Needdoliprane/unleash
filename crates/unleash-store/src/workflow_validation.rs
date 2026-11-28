@@ -9,7 +9,9 @@ use unleash_protocol::{
     CommandEnvelope, CommandReceipt, ReasonCode, ReceiptState, ValidateWorkflowDraftPayload,
     WorkflowValidationProjection, canonicalize_to_vec, compute_command_digest_v2,
     parse_json_value_strict,
-    workflow_validation::{WorkflowCatalogueSnapshotRef, WorkflowValidationStatus},
+    workflow_validation::{
+        WorkflowCatalogueSnapshotRef, WorkflowValidationProfile, WorkflowValidationStatus,
+    },
 };
 use uuid::Uuid;
 
@@ -21,7 +23,11 @@ use crate::objects::{
     PreparedObjectHandle, PublishObjectReferenceRequest, has_owned_preparation_pin,
     object_relative_path, read_object_record_conn, tx_publish_object_reference,
 };
-use crate::{SnapshotProjection, StoreConfig, StoreError, UnleashStore, workflow_draft};
+use crate::workflow_publication::Manifest;
+use crate::{
+    SnapshotProjection, StoreConfig, StoreError, UnleashStore, WorkflowValidationRegistryEntry,
+    workflow_draft,
+};
 
 pub(crate) const COMMAND: &str = "ValidateWorkflowDraft";
 pub(crate) const NORMALIZED_FIELD: &str = "normalized_digest";
@@ -129,13 +135,19 @@ pub(crate) fn insert_tx(
     if Sha256Digest::from_bytes(manifest_jcs) != catalogue.digest {
         return Err(invalid("Empreinte du manifeste de catalogue incohérente"));
     }
+    let may_retain = payload.catalogue_snapshot_ref.is_none();
     retain_manifest_tx(
         tx,
         report.project_id,
         catalogue.digest,
         manifest_jcs,
-        payload.catalogue_snapshot_ref.is_none(),
+        may_retain,
     )?;
+    if !may_retain {
+        // Une dépendance peut perdre son éligibilité pendant la compilation.
+        let profile = report.workflow_profile.unwrap_or(WorkflowValidationProfile::V1);
+        Manifest::decode(manifest_jcs, profile)?.require_eligible(tx, report.project_id)?;
+    }
 
     let inserted = tx.execute(
         "INSERT INTO workflow_validation_reports
@@ -357,12 +369,40 @@ impl UnleashStore {
         catalogue: WorkflowCatalogueSnapshotRef,
         allowed_projects: Option<&HashSet<ProjectId>>,
     ) -> Result<Vec<u8>, StoreError> {
-        authorize_project(project, allowed_projects)?;
-        if catalogue.schema_version != 1 {
-            return Err(invalid("Version de référence de catalogue inconnue"));
-        }
+        authorize_catalogue(project, catalogue, allowed_projects)?;
         self.read_snapshot(|conn, _| read_manifest_conn(conn, project, catalogue.digest))
     }
+
+    /// Résout les seules versions éligibles d'un catalogue v1 retenu pour la compilation.
+    /// Retourne le manifeste exact et ses entrées dans un même snapshot.
+    /// # Errors
+    /// Refuse une référence hors portée, un manifeste invalide ou une dépendance indisponible.
+    pub fn resolve_workflow_validation_catalogue(
+        &self,
+        project: ProjectId,
+        catalogue: WorkflowCatalogueSnapshotRef,
+        allowed_projects: Option<&HashSet<ProjectId>>,
+    ) -> Result<(Vec<u8>, Vec<WorkflowValidationRegistryEntry>), StoreError> {
+        authorize_catalogue(project, catalogue, allowed_projects)?;
+        self.read_snapshot(|conn, _| {
+            let manifest = read_manifest_conn(conn, project, catalogue.digest)?;
+            let entries = Manifest::decode(&manifest, WorkflowValidationProfile::V1)?
+                .eligible_registry_entries(conn, project)?;
+            Ok((manifest, entries))
+        })
+    }
+}
+
+fn authorize_catalogue(
+    project: ProjectId,
+    catalogue: WorkflowCatalogueSnapshotRef,
+    allowed_projects: Option<&HashSet<ProjectId>>,
+) -> Result<(), StoreError> {
+    authorize_project(project, allowed_projects)?;
+    if catalogue.schema_version != 1 {
+        return Err(invalid("Version de référence de catalogue inconnue"));
+    }
+    Ok(())
 }
 
 fn authorize_project(

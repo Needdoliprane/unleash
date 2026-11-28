@@ -4,6 +4,8 @@
 mod catalogue;
 mod history;
 
+pub(crate) use catalogue::Manifest;
+
 use std::collections::HashSet;
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};

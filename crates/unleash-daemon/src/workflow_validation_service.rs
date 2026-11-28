@@ -256,23 +256,21 @@ fn prepare_validation(
     text: &str,
 ) -> Result<PreparedValidation, StoreError> {
     if let Some(reference) = reference {
-        let retained = store.read_workflow_validation_catalogue_manifest(
+        let (retained, entries) = store.resolve_workflow_validation_catalogue(
             project,
             reference,
             session.allowed_projects.as_ref(),
         )?;
-        if retained != empty_manifest()? {
-            return Err(capability_unavailable(
-                "Le manifeste retenu ne correspond pas au catalogue v1 vide pris en charge",
-            ));
+        if entries.is_empty() {
+            return validate_syntax(text, retained);
         }
-        return validate_syntax(text, retained);
+        return validate_output_types(store, &entries, text, Some(retained));
     }
     let entries = store.read_workflow_validation_registry_entries(project)?;
     if entries.is_empty() {
         return validate_syntax(text, empty_manifest()?);
     }
-    validate_output_types(store, &entries, text)
+    validate_output_types(store, &entries, text, None)
 }
 
 fn validate_syntax(
@@ -307,6 +305,7 @@ fn validate_output_types(
     store: &UnleashStore,
     entries: &[WorkflowValidationRegistryEntry],
     text: &str,
+    retained_manifest: Option<Vec<u8>>,
 ) -> Result<PreparedValidation, StoreError> {
     let bytes = text.as_bytes();
     let definition = decode(bytes).map_err(|_| {
@@ -358,7 +357,7 @@ fn validate_output_types(
                 .manifest_with_local_contracts(store, entries)?
                 .ok_or_else(unavailable)?;
             return Ok(PreparedValidation {
-                catalogue_manifest_jcs,
+                catalogue_manifest_jcs: retained_manifest.unwrap_or(catalogue_manifest_jcs),
                 outcome: ValidationOutcome::Valid(compiled),
             });
         }
@@ -369,7 +368,7 @@ fn validate_output_types(
         }
     };
     Ok(PreparedValidation {
-        catalogue_manifest_jcs: catalogue.manifest()?,
+        catalogue_manifest_jcs: retained_manifest.map_or_else(|| catalogue.manifest(), Ok)?,
         outcome: ValidationOutcome::Invalid {
             profile: Some(WorkflowValidationProfile::V1),
             diagnostic: error_diagnostic(
