@@ -15,7 +15,7 @@ Cette stratégie concerne l'ingénierie d'Unleash. Elle n'impose pas une étape 
 | Domaine pur | Transitions, contrats, budgets, versions, causalité | État attendu et invariants après chaque préfixe ; aucune I/O. |
 | Propriétés génératives | Suites de commandes, retries, annulations et forks | Contre-exemple minimal conservé ; succès fini non preuve universelle. |
 | Concurrence instrumentée | Petites primitives partagées et admission modèle | [Loom](https://docs.rs/loom/latest/loom/) sur types instrumentés ; ne couvre pas automatiquement OS/SQLite. |
-| Stockage réel | Contraintes, WAL, migrations, outbox/inbox | Base SQLite qualifiée, état SQL et journal ; environnement de durabilité déclaré. |
+| Stockage réel | Création à vide, contraintes, WAL, outbox/inbox | Base SQLite qualifiée, état SQL et journal ; environnement de durabilité déclaré. |
 | Intégration processus | Hosts, PTY, signaux, ports, arrêt/reprise | Fixtures Rust et inventaire OS ; macOS et Linux réellement exercés. |
 | Adaptateurs | APIs modèles, Git, connecteurs et sécurité | Fixtures contractuelles puis intégration réelle versionnée ; mock ≠ compatibilité réelle. |
 | Clients | GUI/CLI/TUI et reconnexion | Même backend/watermark, actions observées et erreurs visibles. |

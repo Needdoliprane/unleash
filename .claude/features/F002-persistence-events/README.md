@@ -8,7 +8,7 @@ La base conserve les activités observées, décisions et versions. Git reste l'
 
 ## Périmètre V1
 
-Writer Rust propriétaire, SQLite local WAL qualifié, migrations, commandes idempotentes liées à leur lignée d'origine, tombstones de clés, événements, outbox/inbox, réservations atomiques, leases/fences, preuves, objets sous pins et collecte exclusive, sauvegardes et erreurs de stockage sont inclus. L'ensemble couvre tous les projets d'un utilisateur, sans Redis par défaut. Les données vivent dans les racines runtime, jamais dans `.claude/`.
+Writer Rust propriétaire, SQLite local WAL qualifié, création du schéma courant, commandes idempotentes liées à leur lignée d'origine, tombstones de clés, événements, outbox/inbox, réservations atomiques, leases/fences, preuves, objets sous pins et collecte exclusive, sauvegardes et erreurs de stockage sont inclus. L'ensemble couvre tous les projets d'un utilisateur, sans Redis par défaut. Les données vivent dans les racines runtime, jamais dans `.claude/`. Les évolutions pré-V1 suivent [ADR-23](../../architecture/adr/ADR-23-current-database-schema.md).
 
 Les [sources systèmes](../../research/systems-sources.md) identifient les versions observées et leurs limites. Le [schéma canonique](../../architecture/sqlite-design.md) définit tables et contraintes ; [storage-model.md](../../architecture/storage-model.md) définit les identités et autorités. Les fonctionnalités métiers conservent leurs propres contrats tout en utilisant cette transaction commune.
 
