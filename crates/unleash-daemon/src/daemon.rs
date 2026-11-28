@@ -358,13 +358,13 @@ fn resolve_paths_and_acquire_lock_blocking(
 }
 
 pub(crate) fn prepare_socket_listener_blocking(
-    lock: AuthorityLock,
-) -> Result<(AuthorityLock, std::os::unix::net::UnixListener, PathBuf), DaemonError> {
+    lock: &AuthorityLock,
+) -> Result<(std::os::unix::net::UnixListener, PathBuf), DaemonError> {
     lock.remove_stale_socket()?;
     let socket_path = lock.socket_path().to_path_buf();
     let std_listener = bind_private_unix_listener(&socket_path)?;
     std_listener.set_nonblocking(true)?;
-    Ok((lock, std_listener, socket_path))
+    Ok((std_listener, socket_path))
 }
 
 /// Orchestrateur principal du daemon utilisateur Unleash.
@@ -496,67 +496,19 @@ impl UnleashDaemon {
             }
         };
 
-        let (store, lock, (recovery_row, prev_mode, started_ev)) =
-            prepare_local_recovery(Arc::new(opened), lock, boot_id).await?;
-
-        // La preuve est renouvelée sous verrou et avant toute ouverture du socket.
-        let proof_dir = rdv_dir.clone();
-        let proof_result = tokio::task::spawn_blocking(move || install_admin_proof(&proof_dir))
-            .await
-            .map_err(|_| {
-                DaemonError::InvalidConfiguration(String::from(
-                    "Génération du credential interrompue",
-                ))
-            })
-            .and_then(std::convert::identity);
-        let admin_proof = match proof_result {
-            Ok(proof) => proof,
-            Err(err) => {
-                let _ = tokio::task::spawn_blocking(move || {
-                    drop(store);
-                    drop(lock);
-                })
-                .await;
-                return Err(err);
-            }
-        };
+        let LocalStartup {
+            store,
+            lock,
+            recovery: (recovery_row, prev_mode, started_ev),
+            admin_proof,
+            listener: tokio_listener,
+            socket_path,
+        } = prepare_local_recovery(Arc::new(opened), lock, boot_id, rdv_dir.clone()).await?;
         let auth_verifier: Arc<dyn crate::auth::AuthVerifierPort> =
             Arc::new(AdministrativeAuthVerifier {
                 inner: Arc::clone(&config.auth_verifier),
                 expected: admin_proof.clone(),
             });
-
-        // 5. Nettoyage éventuel de socket orphelin et ouverture socket Unix privé (`0600`)
-        let store_for_cleanup = Arc::clone(&store);
-        let socket_prep = tokio::task::spawn_blocking(move || {
-            let res = prepare_socket_listener_blocking(lock);
-            if res.is_err() {
-                drop(store_for_cleanup);
-            }
-            res
-        })
-        .await
-        .map_err(|e| DaemonError::InvalidConfiguration(format!("Join error socket bind: {e}")))?;
-
-        let (lock, std_listener, socket_path) = match socket_prep {
-            Ok(ok) => ok,
-            Err(err) => {
-                let _ = tokio::task::spawn_blocking(move || drop(store)).await;
-                return Err(err);
-            }
-        };
-
-        let tokio_listener = match tokio::net::UnixListener::from_std(std_listener) {
-            Ok(l) => l,
-            Err(err) => {
-                let _ = tokio::task::spawn_blocking(move || {
-                    drop(store);
-                    drop(lock);
-                })
-                .await;
-                return Err(DaemonError::Io(err));
-            }
-        };
 
         let browser_search_paths =
             config
@@ -685,34 +637,78 @@ impl UnleashDaemon {
     }
 }
 
+struct LocalStartup {
+    store: Arc<UnleashStore>,
+    lock: Arc<Mutex<AuthorityLock>>,
+    recovery: (DaemonStateRow, DaemonMode, EventEnvelope),
+    admin_proof: AdminProof,
+    listener: tokio::net::UnixListener,
+    socket_path: PathBuf,
+}
+
 async fn prepare_local_recovery(
     store: Arc<UnleashStore>,
     lock: AuthorityLock,
     boot_id: String,
-) -> Result<(Arc<UnleashStore>, AuthorityLock, (DaemonStateRow, DaemonMode, EventEnvelope)), DaemonError> {
+    rdv_dir: PathBuf,
+) -> Result<LocalStartup, DaemonError> {
+    let lock = Arc::new(Mutex::new(lock));
     let mut owner = StoreShutdownJob {
         store: Some(Arc::clone(&store)),
-        lock: None,
+        lock: Some(Arc::clone(&lock)),
     };
-    let preparing = Arc::clone(&store);
-    let (lock, result) = tokio::spawn(async move {
-        let entry = prepare_daemon_recovery(RecoveryEntryStore::Sqlite(&preparing), &boot_id).await;
-        (lock, entry)
-    })
-    .await
-    .map_err(recovery_entry::join_error)?;
+    let result = async {
+        let preparing = Arc::clone(&store);
+        let recovery = tokio::spawn(async move {
+            prepare_daemon_recovery(RecoveryEntryStore::Sqlite(&preparing), &boot_id).await
+        })
+        .await
+        .map_err(|error| recovery_entry::join_error(&error))??;
+
+        let proof_lock = Arc::clone(&lock);
+        let admin_proof = tokio::task::spawn_blocking(move || {
+            let _held = proof_lock.lock().unwrap_or_else(PoisonError::into_inner);
+            install_admin_proof(&rdv_dir)
+        })
+        .await
+        .map_err(|_| {
+            DaemonError::InvalidConfiguration("Génération du credential interrompue".into())
+        })??;
+
+        let socket_lock = Arc::clone(&lock);
+        let (listener, socket_path) = tokio::task::spawn_blocking(move || {
+            let held = socket_lock.lock().unwrap_or_else(PoisonError::into_inner);
+            prepare_socket_listener_blocking(&held)
+        })
+        .await
+        .map_err(|error| {
+            DaemonError::InvalidConfiguration(format!("Join error socket bind: {error}"))
+        })??;
+        let listener = tokio::net::UnixListener::from_std(listener)?;
+        Ok((recovery, admin_proof, listener, socket_path))
+    }
+    .await;
+
     match result {
-        Ok(entry) => {
+        Ok((recovery, admin_proof, listener, socket_path)) => {
+            // La préparation du socket est acquise ; le coordinateur reprend le Store et son verrou.
             drop(owner.store.take());
-            Ok((store, lock, entry))
+            Ok(LocalStartup {
+                store,
+                lock,
+                recovery,
+                admin_proof,
+                listener,
+                socket_path,
+            })
         }
         Err(error) => {
             drop(store);
-            let _ = tokio::task::spawn_blocking(move || {
-                let _ = owner.run();
-                drop(lock);
-            })
-            .await;
+            tokio::task::spawn_blocking(move || owner.run())
+                .await
+                .map_err(|join| {
+                    DaemonError::InvalidConfiguration(format!("Join error startup store cleanup: {join}"))
+                })??;
             Err(error)
         }
     }
@@ -749,7 +745,7 @@ struct DrainCoordinatorParams {
     stopped_tx: watch::Sender<Option<DrainReport>>,
     state: Arc<DaemonRuntimeState>,
     store: Arc<UnleashStore>,
-    lock: AuthorityLock,
+    lock: Arc<Mutex<AuthorityLock>>,
     socket_path: PathBuf,
     rdv_dir: PathBuf,
     admin_proof: AdminProof,
@@ -1020,7 +1016,7 @@ fn spawn_drain_coordinator(params: DrainCoordinatorParams) {
         let mut resources = ShutdownResources {
             state: Some(params.state),
             store: Some(params.store),
-            lock: Some(Arc::new(Mutex::new(params.lock))),
+            lock: Some(params.lock),
             accept: Some(params.accept_handle),
         };
         let mut recovery_opt = params.recovery_handle;

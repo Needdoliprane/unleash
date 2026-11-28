@@ -19,7 +19,7 @@ pub(super) enum RecoveryEntryStore<'a> {
     },
 }
 
-pub(super) fn join_error(error: tokio::task::JoinError) -> DaemonError {
+pub(super) fn join_error(error: &tokio::task::JoinError) -> DaemonError {
     DaemonError::InvalidConfiguration(format!("Join error store init: {error}"))
 }
 
@@ -32,7 +32,7 @@ pub(super) async fn prepare_daemon_recovery(
             let store = Arc::clone(store);
             tokio::task::spawn_blocking(move || store.initialize_daemon_principals())
                 .await
-                .map_err(join_error)??;
+                .map_err(|error| join_error(&error))??;
         }
         #[cfg(all(test, feature = "mysql"))]
         RecoveryEntryStore::MySql { store, .. } => store.initialize_daemon_principals().await?,
@@ -47,7 +47,7 @@ pub(super) async fn prepare_daemon_recovery(
                 enter_recovering_and_emit_event(&store, &boot_identity, instance)
             })
             .await
-            .map_err(join_error)?
+            .map_err(|error| join_error(&error))?
         }
         #[cfg(all(test, feature = "mysql"))]
         RecoveryEntryStore::MySql { store, instance } => store

@@ -1,11 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 //! T-F002-001 / REQ-PERSIST-001.
-#![expect(clippy::unwrap_used, clippy::panic, reason = "Fixture setup and assertions")]
+#![expect(
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "Fixture setup and assertions"
+)]
 
-use super::{Arc, AuthorityLock, DaemonMode, Duration, PlatformError, StoreConfig, UnleashStore};
-use super::prepare_local_recovery;
-use unleash_store::WriteCriticality;
+use std::sync::Arc;
+use std::time::Duration;
+
+use unleash_domain::DaemonMode;
+use unleash_platform::{AuthorityLock, PlatformError};
+use unleash_store::{StoreConfig, UnleashStore, WriteCriticality};
 use unleash_testkit::local_test_dir;
+
+use super::prepare_local_recovery;
 
 #[tokio::test(flavor = "current_thread")]
 async fn cancelled_startup_retains_authority_until_store_closes() {
@@ -32,12 +41,16 @@ async fn cancelled_startup_retains_authority_until_store_closes() {
             Ok(())
         })
     });
-    tokio::time::timeout(limit, entered_rx).await.unwrap().unwrap();
+    tokio::time::timeout(limit, entered_rx)
+        .await
+        .unwrap()
+        .unwrap();
 
     let mut startup = Box::pin(prepare_local_recovery(
         Arc::clone(&retained),
         lock,
         "fixture-cancelled-startup".into(),
+        rendezvous.clone(),
     ));
     tokio::select! {
         biased;
@@ -46,7 +59,11 @@ async fn cancelled_startup_retains_authority_until_store_closes() {
     }
     drop(startup);
     release_tx.send(()).unwrap();
-    tokio::time::timeout(limit, gate).await.unwrap().unwrap().unwrap();
+    tokio::time::timeout(limit, gate)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
 
     // The current-thread runtime has finished the detached preparation once its Store
     // reference is gone. Only the fixture and the closing owner can still hold it.
@@ -66,7 +83,8 @@ async fn cancelled_startup_retains_authority_until_store_closes() {
     assert_eq!(state.boot_identity, "fixture-cancelled-startup");
     let protected = matches!(
         AuthorityLock::acquire_in(&rendezvous, &data),
-        Err(PlatformError::DaemonAlreadyRunning { .. } | PlatformError::AuthorityAlreadyActive { .. })
+        Err(PlatformError::DaemonAlreadyRunning { .. }
+            | PlatformError::AuthorityAlreadyActive { .. })
     );
     drop(retained);
 
@@ -87,5 +105,8 @@ async fn cancelled_startup_retains_authority_until_store_closes() {
     })
     .await
     .unwrap();
-    assert!(protected, "startup released authority while the Store was retained");
+    assert!(
+        protected,
+        "startup released authority while the Store was retained"
+    );
 }
