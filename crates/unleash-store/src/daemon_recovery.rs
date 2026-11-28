@@ -1,20 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Persistance de l'entrée du daemon en mode de récupération.
+//! Persistance de l'entrée et de la fin de la récupération du daemon.
 
 use chrono::{DateTime, Utc};
 use rusqlite::{Transaction, params};
 use serde_json::{Map, Value};
-use unleash_domain::{DaemonInstanceId, DaemonMode, Sequence};
+use unleash_domain::{DaemonInstanceId, DaemonMode, Sequence, TimestampMs, transition_daemon_mode};
 use unleash_protocol::{
     EventCausation, EventCausationKind, EventEnvelope, Sensitivity, canonical_sha256,
 };
 use uuid::Uuid;
 
 use crate::{
-    DaemonStateRow, StoreError, UnleashStore, WriteCriticality, commands::read_daemon_state_tx,
+    DaemonStateRow, StoreConfig, StoreError, UnleashStore, WriteCriticality,
+    commands::read_daemon_state_tx, ensure_global_execution_pool_tx,
+    terminal_allocations::recover_undispatched_terminal_releases_tx,
 };
 
 const RECOVERY_STARTED_EVENT: &str = "DaemonRecoveryStarted";
+const RECOVERY_READY_EVENT: &str = "DaemonReady";
 
 impl UnleashStore {
     /// Engage l'entrée en récupération et son événement dans la même transaction.
@@ -67,35 +70,125 @@ impl UnleashStore {
                     now_ms.as_i64(),
                 ],
             )?;
-            let event = append_recovery_started_event(tx, &row, previous_mode, event_id)?;
+            let event = append_recovery_event(
+                tx,
+                &row,
+                event_id,
+                RecoveryEvent::Started { previous_mode },
+                row.started_at_ms,
+            )?;
             Ok((row, previous_mode, event))
         })
     }
+
+    /// Termine la récupération dans la transaction de classification en cours.
+    /// Prend l'état lu dans cette transaction et retourne l'état résultant
+    /// ainsi que les événements dans leur ordre d'insertion.
+    ///
+    /// # Errors
+    /// Retourne une erreur si la transition ou la persistance échoue. L'appelant
+    /// doit propager cette erreur pour annuler la transaction de classification.
+    pub fn finish_daemon_recovery_tx(
+        tx: &Transaction<'_>,
+        config: &StoreConfig,
+        mut row: DaemonStateRow,
+        previous_mode: DaemonMode,
+        ready_event_id: Uuid,
+        started_event_id: Uuid,
+        now_ms: TimestampMs,
+    ) -> Result<(DaemonStateRow, Vec<EventEnvelope>), StoreError> {
+        let target_mode = if previous_mode == DaemonMode::ReadOnlyRecovery {
+            DaemonMode::ReadOnlyRecovery
+        } else {
+            DaemonMode::Ready
+        };
+        let next_mode = transition_daemon_mode(row.mode, target_mode)?;
+        let next_revision = row.revision.next();
+
+        let mut events = Vec::new();
+        if next_mode == DaemonMode::Ready {
+            events = recover_undispatched_terminal_releases_tx(tx, config, now_ms)?;
+            ensure_global_execution_pool_tx(tx, config.id_generator.as_ref())?;
+        }
+
+        tx.execute(
+            "UPDATE daemon_state SET mode = ?1, revision = ?2 WHERE singleton = 1",
+            params![
+                next_mode.to_string(),
+                i64::try_from(next_revision.as_u64()).unwrap_or(1)
+            ],
+        )?;
+
+        row.mode = next_mode;
+        row.revision = next_revision;
+        events.push(append_recovery_event(
+            tx,
+            &row,
+            ready_event_id,
+            RecoveryEvent::Ready { started_event_id },
+            now_ms,
+        )?);
+        Ok((row, events))
+    }
 }
 
-fn append_recovery_started_event(
+#[derive(Clone, Copy)]
+enum RecoveryEvent {
+    Started { previous_mode: DaemonMode },
+    Ready { started_event_id: Uuid },
+}
+
+fn append_recovery_event(
     tx: &Transaction<'_>,
     row: &DaemonStateRow,
-    previous_mode: DaemonMode,
     event_id: Uuid,
+    event: RecoveryEvent,
+    now_ms: TimestampMs,
 ) -> Result<EventEnvelope, StoreError> {
     let instance_id = row.daemon_instance_id.to_string();
     let aggregate_id = row.authority_generation.as_uuid();
     let actor_ref = format!("uid:{}", row.owner_uid);
-    let payload = Map::from_iter([
-        (
-            "daemon_epoch".to_owned(),
-            Value::from(row.daemon_epoch.as_u64()),
+    let epoch_entry = (
+        "daemon_epoch".to_owned(),
+        Value::from(row.daemon_epoch.as_u64()),
+    );
+    let instance_entry = (
+        "daemon_instance_id".to_owned(),
+        Value::String(instance_id.clone()),
+    );
+    let (event_type, payload, causation, sql_causation_kind, correlation_id) = match event {
+        RecoveryEvent::Started { previous_mode } => (
+            RECOVERY_STARTED_EVENT,
+            Map::from_iter([
+                epoch_entry,
+                instance_entry,
+                (
+                    "previous_mode".to_owned(),
+                    Value::String(previous_mode.to_string()),
+                ),
+            ]),
+            EventCausation {
+                kind: EventCausationKind::External,
+                id: instance_id,
+            },
+            "external",
+            event_id,
         ),
-        (
-            "daemon_instance_id".to_owned(),
-            Value::String(instance_id.clone()),
+        RecoveryEvent::Ready { started_event_id } => (
+            RECOVERY_READY_EVENT,
+            Map::from_iter([
+                ("mode".to_owned(), Value::String(row.mode.to_string())),
+                epoch_entry,
+                instance_entry,
+            ]),
+            EventCausation {
+                kind: EventCausationKind::Event,
+                id: started_event_id.to_string(),
+            },
+            "event",
+            started_event_id,
         ),
-        (
-            "previous_mode".to_owned(),
-            Value::String(previous_mode.to_string()),
-        ),
-    ]);
+    };
     let payload_json = serde_json::to_string(&payload)?;
     let payload_hash = canonical_sha256(&payload)?;
 
@@ -106,28 +199,30 @@ fn append_recovery_started_event(
           payload_json, payload_state, payload_hash, sensitivity, command_actor_id, command_id,
           causation_kind, causation_id, causation_receipt_id, correlation_id)
          VALUES (?1, ?2, 'daemon', ?3, ?4, 0, ?5, 1, NULL, ?6, ?6, ?7, ?7,
-                 ?8, 'full', ?9, 'public', NULL, NULL, 'external', ?10, NULL, ?1)",
+                 ?8, 'full', ?9, 'public', NULL, NULL, ?10, ?11, NULL, ?12)",
         params![
             event_id.to_string(),
             row.stream_id.to_string(),
             aggregate_id.to_string(),
             i64::try_from(row.revision.as_u64()).unwrap_or(1),
-            RECOVERY_STARTED_EVENT,
+            event_type,
             actor_ref,
-            row.started_at_ms.as_i64(),
+            now_ms.as_i64(),
             payload_json,
             payload_hash.as_prefixed_str(),
-            instance_id,
+            sql_causation_kind,
+            causation.id,
+            correlation_id.to_string(),
         ],
     )?;
     let sequence = Sequence::new(u64::try_from(tx.last_insert_rowid()).unwrap_or(1));
-    let timestamp = DateTime::<Utc>::from_timestamp_millis(row.started_at_ms.as_i64())
-        .unwrap_or(DateTime::UNIX_EPOCH);
+    let timestamp =
+        DateTime::<Utc>::from_timestamp_millis(now_ms.as_i64()).unwrap_or(DateTime::UNIX_EPOCH);
     Ok(EventEnvelope {
         event_id,
         stream_id: row.stream_id,
         sequence,
-        event_type: RECOVERY_STARTED_EVENT.to_owned(),
+        event_type: event_type.to_owned(),
         schema_version: 1,
         occurred_at: timestamp,
         recorded_at: timestamp,
@@ -135,11 +230,8 @@ fn append_recovery_started_event(
         aggregate_id,
         aggregate_revision: row.revision,
         actor_ref,
-        correlation_id: event_id,
-        causation: EventCausation {
-            kind: EventCausationKind::External,
-            id: instance_id,
-        },
+        correlation_id,
+        causation,
         command_id: None,
         payload_hash,
         payload,
