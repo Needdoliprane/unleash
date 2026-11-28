@@ -11,7 +11,7 @@ use unleash_domain::{ProjectId, Revision, TimestampMs};
 use unleash_protocol::{
     CommandEnvelope, EventCausationKind, PublishWorkflowVersionPayload, ReasonCode, ReceiptState,
     Sensitivity, WorkflowValidationProjection, compute_command_digest_v2,
-    workflow_validation::{WorkflowValidationProfile, WorkflowValidationStatus},
+    workflow_validation::WorkflowValidationStatus,
 };
 use uuid::Uuid;
 
