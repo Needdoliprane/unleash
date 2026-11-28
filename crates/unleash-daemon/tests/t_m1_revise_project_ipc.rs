@@ -8,6 +8,8 @@
 )]
 use std::collections::BTreeSet;
 use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Output, Stdio};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -22,7 +24,7 @@ use unleash_daemon::{
 use unleash_domain::{CommandId, ProjectId, RequestId, Revision, Sequence};
 use unleash_protocol::{
     ClientKind, CommandEnvelope, ErrorCode, EventCausationKind, LineageStatus, ProtocolVersion,
-    QueryEnvelope, SubscribeEventsFrame, SubscribeEventsRequest,
+    QueryEnvelope, ReceiptState, SubscribeEventsFrame, SubscribeEventsRequest,
 };
 use unleash_testkit::local_test_dir;
 
@@ -372,4 +374,197 @@ async fn t_f001_005_create_project_receipt_survives_restart() {
     drop(subscription);
     drop(client);
     handle.shutdown_graceful("test").await.unwrap();
+}
+
+async fn run_project_cli(binary: &Path, socket: &Path, arguments: &[&str]) -> Output {
+    let mut invocation = tokio::process::Command::new(binary);
+    invocation
+        .arg("--socket")
+        .arg(socket)
+        .args(["--timeout-ms", "3000"])
+        .args(arguments)
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+    tokio::time::timeout(Duration::from_secs(10), invocation.output())
+        .await
+        .expect("la CLI de fixture doit quitter dans le délai du test")
+        .expect("lancement du binaire CLI du même arbre")
+}
+
+// T-F015-003 / AC-F015-003 / REQ-CLI-003 : rattacher le rejeu CLI au vrai ledger SQLite.
+#[tokio::test]
+#[ignore = "fournir UNLEASH_TEST_CLI_BIN construit depuis le même arbre que le daemon"]
+async fn t_f015_003_cli_replays_create_project_after_lost_reply() {
+    let binary = PathBuf::from(
+        std::env::var_os("UNLEASH_TEST_CLI_BIN").expect("chemin absolu du binaire CLI de fixture"),
+    );
+    assert!(binary.is_absolute() && binary.is_file());
+
+    let rdv = local_test_dir("f015-replay-rdv").unwrap();
+    tokio::fs::set_permissions(rdv.path(), std::fs::Permissions::from_mode(0o700))
+        .await
+        .unwrap();
+    let data = local_test_dir("f015-replay-data").unwrap();
+    let request = local_test_dir("f015-replay-request").unwrap();
+    let payload = request.path().join("create-project.json");
+    tokio::fs::write(&payload, br#"{"name":"Projet CLI durable","weight":1}"#)
+        .await
+        .unwrap();
+    let config = DaemonConfig {
+        data_root: Some(data.path().to_path_buf()),
+        rendezvous_dir: Some(rdv.path().to_path_buf()),
+        ..DaemonConfig::default()
+    };
+    let project_id = ProjectId::from_u128(0xf015_0301);
+    let command_id = CommandId::from_u128(0xf015_0302);
+    let hook = Arc::new(DropProjectReply {
+        command_id,
+        armed: AtomicBool::new(true),
+    });
+    let (handle, initial_client) = start_project_daemon(DaemonConfig {
+        post_commit_hook: Some(hook.clone()),
+        ..config.clone()
+    })
+    .await;
+    let hello = initial_client.hello();
+    let (lineage, stream_id) = (hello.authority_generation, hello.stream_id);
+    let (first_instance, first_epoch) = (hello.daemon_instance_id, hello.daemon_epoch);
+    drop(initial_client);
+    let project = project_id.to_string();
+    let command = command_id.to_string();
+    let generation = lineage.to_string();
+    let payload_argument = format!("@{}", payload.display());
+    let arguments = [
+        "op",
+        "command",
+        "CreateProject",
+        "--project",
+        &project,
+        "--aggregate",
+        &project,
+        "--expected-revision",
+        "0",
+        "--payload",
+        &payload_argument,
+        "--command-id",
+        &command,
+        "--authority-generation",
+        &generation,
+    ];
+
+    let first = run_project_cli(&binary, handle.socket_path(), &arguments).await;
+    assert_eq!(
+        first.status.code(),
+        Some(7),
+        "issue de la commande attendue : {}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert!(first.stdout.is_empty());
+    let uncertain: Value = serde_json::from_slice(&first.stderr).unwrap();
+    assert_eq!(uncertain.get("exit_code"), Some(&json!(7)));
+    assert_eq!(uncertain.get("operation"), Some(&json!("CreateProject")));
+    assert!(uncertain.get("receipt").is_none());
+    assert!(
+        uncertain
+            .get("error")
+            .and_then(Value::as_str)
+            .is_some_and(|message| message.contains(command.as_str()))
+    );
+    let first_request: RequestId =
+        serde_json::from_value(uncertain.get("request_id").unwrap().clone()).unwrap();
+    assert!(!hook.armed.load(Ordering::Acquire));
+    handle.shutdown_graceful("restart CLI fixture").await.unwrap();
+    drop(handle);
+
+    let (handle, mut reader) = start_project_daemon(config).await;
+    let hello = reader.hello();
+    assert_eq!(hello.authority_generation, lineage);
+    assert_eq!(hello.stream_id, stream_id);
+    assert_ne!(hello.daemon_instance_id, first_instance);
+    assert_eq!(hello.daemon_epoch, first_epoch.next());
+    let inspection = reader
+        .get_command_receipt(RequestId::from_u128(1), command_id)
+        .await
+        .unwrap();
+    assert_eq!(inspection.lineage_status, LineageStatus::Current);
+    assert_eq!(inspection.authority_generation, lineage);
+    let receipt = inspection.receipt;
+    assert_eq!(receipt.command_id, command_id);
+    assert_eq!(receipt.aggregate_id, project_id.as_uuid());
+    assert_eq!(receipt.new_revision, Revision::new(1));
+    assert_eq!(receipt.state, ReceiptState::Completed);
+    assert_eq!(receipt.event_cursor.stream_id, stream_id);
+
+    let replay = run_project_cli(&binary, handle.socket_path(), &arguments).await;
+    assert_eq!(
+        replay.status.code(),
+        Some(0),
+        "rejeu CLI attendu : {}",
+        String::from_utf8_lossy(&replay.stderr)
+    );
+    assert!(replay.stderr.is_empty());
+    let output: Value = serde_json::from_slice(&replay.stdout).unwrap();
+    assert_eq!(output.get("command_id"), Some(&json!(command_id)));
+    assert_eq!(output.get("authority_generation"), Some(&json!(lineage)));
+    assert_eq!(output.get("receipt"), Some(&json!(receipt)));
+    let replay_request: RequestId =
+        serde_json::from_value(output.get("request_id").unwrap().clone()).unwrap();
+    assert_ne!(first_request, replay_request);
+
+    let snapshot = reader
+        .query(&QueryEnvelope {
+            protocol_version: ProtocolVersion,
+            request_id: RequestId::from_u128(2),
+            query_type: "GetProject".into(),
+            project_id: Some(project_id),
+            payload: Map::new(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(snapshot.result.get("project_id"), Some(&json!(project_id)));
+    assert_eq!(snapshot.result.get("name"), Some(&json!("Projet CLI durable")));
+    assert_eq!(snapshot.result.get("revision"), Some(&json!(1)));
+    let watermark = snapshot.watermark.expect("watermark de GetProject");
+    assert_eq!(watermark.stream_id, stream_id);
+    assert!(watermark.sequence >= receipt.event_cursor.sequence);
+
+    let mut subscription = reader
+        .subscribe_events(&SubscribeEventsRequest {
+            stream_id,
+            after_sequence: Sequence::new(0),
+            project_id: None,
+            aggregate_id: None,
+            batch_limit: 16,
+        })
+        .await
+        .unwrap();
+    let created = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut count = 0;
+        loop {
+            let frame = subscription.next_frame().await.unwrap().unwrap();
+            let SubscribeEventsFrame::Events { events, cursor } = frame else {
+                panic!("rejeu du journal attendu, reçu {frame:?}");
+            };
+            assert_eq!(cursor.stream_id, stream_id);
+            for event in events {
+                if event.event_type == "ProjectCreated" && event.sequence <= watermark.sequence {
+                    assert_eq!(event.project_id, Some(project_id));
+                    assert_eq!(event.aggregate_id, project_id.as_uuid());
+                    assert_eq!(event.aggregate_revision, Revision::new(1));
+                    assert_eq!(event.command_id, Some(command_id));
+                    assert_eq!(event.sequence, receipt.event_cursor.sequence);
+                    count += 1;
+                }
+            }
+            if cursor.sequence >= watermark.sequence {
+                break count;
+            }
+        }
+    })
+    .await
+    .expect("le journal doit atteindre le watermark de GetProject");
+    assert_eq!(created, 1);
+    drop(subscription);
+    drop(reader);
+    handle.shutdown_graceful("test CLI replay").await.unwrap();
 }
