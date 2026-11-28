@@ -313,3 +313,26 @@ fn mismatch(shape: &TableShape, part: &str) -> StoreError {
         detail: format!("structure de {} divergente ({part})", shape.name),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::matches_expression;
+
+    #[test]
+    fn mysql_expression_preserves_literal_bytes() {
+        assert!(matches_expression(
+            "if(field(`state`,_utf8mb4'held',_utf8mb4'suspect',_utf8mb4'reconciling'),1,NULL)",
+            "if(field(state,'held','suspect','reconciling'),1,null)"
+        ));
+        let observed = "(`state` = _utf8mb4'held_utf8mb4')";
+        assert!(
+            !matches_expression(observed, "state='held'"),
+            "different SQL literal values must remain different"
+        );
+        assert!(matches_expression(observed, "state='held_utf8mb4'"));
+        assert!(matches_expression(
+            r"(`state` = _utf8mb4'Hold\' A'' B_été')",
+            r"state='Hold\' A'' B_été'"
+        ));
+    }
+}
