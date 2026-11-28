@@ -593,6 +593,7 @@ pub(crate) struct TaskWorkerRole {
     pub(crate) content_hash: Sha256Digest,
     primary_skill: VersionRef,
     pinned_skill: RegistryVersion,
+    pinned_contract: RegistryVersion,
 }
 
 impl TaskWorkerRole {
@@ -690,6 +691,47 @@ impl TaskWorkerRole {
             content_hash: pinned.content_hash,
         })
     }
+
+    pub(crate) fn read_pinned_entry_contract(
+        &self,
+        conn: &Connection,
+        config: &StoreConfig,
+        project: ProjectId,
+    ) -> Result<(WorkflowValidationRegistryEntry, Value), StoreError> {
+        let pinned = &self.pinned_contract;
+        let unavailable =
+            || StoreError::EvidenceUnavailable("pinned entry contract unavailable".to_owned());
+        let owner = pinned.scope.owner().ok_or_else(unavailable)?;
+        let scope = match pinned.scope.kind.as_str() {
+            "global" if owner == "global" => WorkflowValidationRegistryScope::Global,
+            "project" if owner == project.to_string() => {
+                WorkflowValidationRegistryScope::Project(project)
+            }
+            _ => return Err(unavailable()),
+        };
+        require_registry_version(conn, &pinned.id, pinned.content_hash, true)?;
+        let (entry_id, version): (String, i64) = conn
+            .query_row(
+                "SELECT entry_id, version FROM registry_versions
+                  WHERE registry_version_id=?1 AND entry_kind='contract'
+                    AND scope_kind=?2 AND scope_owner_key=?3",
+                params![pinned.id, pinned.scope.kind, owner],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?
+            .ok_or_else(unavailable)?;
+        let version = u64::try_from(version).map_err(|_| unavailable())?;
+        let profile = read_worker_document(conn, config, pinned.content_hash)?;
+        let entry = WorkflowValidationRegistryEntry {
+            entry_kind: "contract".to_owned(),
+            scope,
+            entry_id: RegistryEntryKey(entry_id),
+            version,
+            registry_version_id: RegistryVersionKey(pinned.id.clone()),
+            content_hash: pinned.content_hash,
+        };
+        Ok((entry, profile))
+    }
 }
 
 impl RunPlan {
@@ -731,7 +773,7 @@ impl RunPlan {
         contract: &str,
         read: impl FnOnce(Sha256Digest) -> Result<Role, StoreError>,
     ) -> Result<TaskWorkerRole, StoreError> {
-        let (role, entry_skill) =
+        let (role, entry_skill, contract) =
             self.bound_role(task, &scope.scope_id, scope.scope_revision, contract)?;
         let document = read(role.content_hash)?;
         Ok(TaskWorkerRole {
@@ -739,6 +781,7 @@ impl RunPlan {
             content_hash: role.content_hash,
             primary_skill: document.entry_skill,
             pinned_skill: entry_skill.clone(),
+            pinned_contract: contract.clone(),
         })
     }
 
@@ -748,7 +791,7 @@ impl RunPlan {
         scope_id: &str,
         scope_revision: Revision,
         contract: &str,
-    ) -> Result<(&RegistryVersion, &RegistryVersion), StoreError> {
+    ) -> Result<(&RegistryVersion, &RegistryVersion, &RegistryVersion), StoreError> {
         let scope = task
             .get("scope_key")
             .and_then(Value::as_str)
@@ -771,12 +814,13 @@ impl RunPlan {
         else {
             return Err(invalid("the workflow task slot is not bound"));
         };
-        if !contracts.iter().any(|version| version.id == contract) {
-            return Err(invalid(
-                "task coordinates do not match a contract pinned to its slot",
-            ));
-        }
-        Ok((role, entry_skill))
+        let contract = contracts
+            .iter()
+            .find(|version| version.id == contract)
+            .ok_or_else(|| {
+                invalid("task coordinates do not match a contract pinned to its slot")
+            })?;
+        Ok((role, entry_skill, contract))
     }
 }
 

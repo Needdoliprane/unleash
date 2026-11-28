@@ -5,12 +5,13 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use unleash_agent_worker::{
-    WorkerActivationReply, WorkerBinding, WorkerChannelError, WorkerReply, WorkerReplyKind,
-    WorkerWireVersion, run_inherited_channel,
+    WorkerActivationReply, WorkerBinding, WorkerChannelError, WorkerOutputFrame, WorkerReply,
+    WorkerReplyKind, WorkerWireVersion, run_inherited_channel,
 };
 use unleash_domain::{
     ActorId, AgentLevel, AttemptId, InvocationId, ProjectId, Revision, Sha256Digest,
 };
+use unleash_harness::contract::SchemaVerdict;
 use unleash_protocol::{
     CommandEnvelope, EventCursor, ReceiptState, canonical_sha256, canonicalize_to_vec, read_frame,
 };
@@ -26,7 +27,7 @@ use uuid::Uuid;
 
 use super::{
     WorkerLaunchError, WorkerPermitExpectation, collect_owned_invocation_output, encode_frame,
-    encode_worker_permit, prepare_frame,
+    encode_worker_permit, evaluate_owned_invocation_output, prepare_frame,
 };
 use crate::worker_shutdown_tests::{
     admission_fixture::{POOL, observe},
@@ -231,7 +232,8 @@ fn t_f005_001_delivers_pinned_skill_after_activation() {
     let mut config = StoreConfig::new(directory.path());
     // The storage floor is exercised separately by the Store tests.
     config.min_free_space_bytes = 64 * 1024 * 1024;
-    let (fixture, project, skill_json, admission) = prepare_skill_activation(config);
+    let (fixture, project, skill_json, admission) =
+        prepare_skill_activation(config, |_| {}, |_, _| {});
     let store = &fixture.store;
     let attempt = admission.attempt_id.unwrap();
     let (preparation, binding, bootstrap) = prepare_frame(store, admission).unwrap();
@@ -294,6 +296,193 @@ fn t_f005_001_delivers_pinned_skill_after_activation() {
     fixture.store.shutdown().unwrap();
 }
 
+#[test]
+fn t_f005_001_retains_and_checks_v3_skill_output() {
+    let rule = fixture_schema_rule("output-shape", "completion", "output");
+    assert_fixture_skill_output(
+        &rule,
+        |length| json!(length),
+        r#"{"length":3}"#,
+        SchemaVerdict::Pass,
+    );
+    assert_fixture_skill_output(
+        &rule,
+        |length| json!(length.to_string()),
+        r#"{"length":"3"}"#,
+        SchemaVerdict::Fail,
+    );
+}
+
+#[test]
+fn t_f005_001_checks_v3_output_shape_with_an_input_only_contract() {
+    let rule = fixture_schema_rule("input-shape", "input", "input");
+    assert_fixture_skill_output(
+        &rule,
+        |length| json!(length.to_string()),
+        r#"{"length":"3"}"#,
+        SchemaVerdict::Fail,
+    );
+}
+
+fn fixture_schema_rule(id: &str, phase: &str, target: &str) -> Value {
+    json!({
+        "id": id, "validator": "json_schema", "phase": phase,
+        "severity": "required", "on_unknown": "block", "parameters": {"target": target}
+    })
+}
+
+fn assert_fixture_skill_output(
+    rule: &Value,
+    encode_length: impl FnOnce(usize) -> Value,
+    expected_json: &str,
+    expected_verdict: SchemaVerdict,
+) {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let directory = local_test_dir("worker-skill-output").unwrap();
+    let mut config = StoreConfig::new(directory.path());
+    config.min_free_space_bytes = 64 * 1024 * 1024;
+    let (fixture, project, skill_json, admission) = prepare_skill_activation(
+        config,
+        |workflow| workflow["body"]["inputs"] = json!({"text": "abc"}),
+        |skill, profile| configure_fixture_output_contract(skill, profile, rule),
+    );
+    let store = Arc::new(fixture.store);
+    let attempt = admission.attempt_id.unwrap();
+    let (preparation, binding, bootstrap) = prepare_frame(&store, admission).unwrap();
+    let (permit, expectation) = encode_worker_permit(&preparation, &binding).unwrap();
+    let identity = fixture_process_observation(&store);
+    let start = store
+        .commit_invocation_worker_running(preparation.clone(), identity.clone())
+        .unwrap();
+    let (result, replies) = run_fixture_worker(&bootstrap, &permit);
+    assert!(result.is_ok(), "skill permit refused: {result:?}");
+    let ready: WorkerReply = serde_json::from_value(replies.first().unwrap().clone()).unwrap();
+    let reply = serde_json::from_value(replies.get(1).unwrap().clone()).unwrap();
+    let activated = expectation.confirm(reply, &ready).unwrap();
+    assert_eq!(activated.wire_version, WorkerWireVersion::V3);
+    assert_eq!(activated.binding, binding);
+    assert_eq!(activated.binding.attempt_id, attempt);
+    assert_eq!(activated.pid, identity.pid);
+
+    let received = read_worker_message(&permit);
+    assert_eq!(
+        received["entry_skill"]["pin"]["registry_version_id"],
+        "skill-v1"
+    );
+    assert_eq!(
+        received["entry_skill"]["bundle_json"].as_str(),
+        Some(skill_json.as_str())
+    );
+    assert_fixture_output_contract(&store, project, &received, rule);
+    let input = &received["workflow_task"]["inputs"];
+    assert_eq!(input, &json!({"text": "abc"}));
+    // The fixture produces a result for the confirmed permit on the inherited channel.
+    let length = input["text"].as_str().unwrap().len();
+    let output_json = json!({"length": encode_length(length)}).to_string();
+    let frame = encode_frame(&WorkerOutputFrame::OutputCandidate {
+        wire_version: activated.wire_version,
+        pid: activated.pid,
+        binding: activated.binding.clone(),
+        output_json,
+    })
+    .unwrap();
+
+    let before = read_attempt_state(&store, &activated.binding);
+    let digest = runtime
+        .block_on(collect_owned_invocation_output(
+            &mut frame.as_slice(),
+            &store,
+            &preparation,
+            start,
+            &identity,
+            &activated,
+            std::future::pending(),
+        ))
+        .unwrap()
+        .unwrap();
+    assert_eq!(digest, Sha256Digest::from_bytes(expected_json.as_bytes()));
+    let retained = store.read_invocation_output_candidate(attempt).unwrap();
+    assert_eq!(retained.as_deref(), Some(expected_json.as_bytes()));
+    assert_eq!(
+        evaluate_owned_invocation_output(&store, &preparation, digest).unwrap(),
+        expected_verdict
+    );
+    assert_eq!(read_attempt_state(&store, &activated.binding), before);
+    Arc::into_inner(store).unwrap().shutdown().unwrap();
+}
+
+fn configure_fixture_output_contract(skill: &mut Value, profile: &mut Value, rule: &Value) {
+    let input = json!({
+        "type": "object",
+        "required": ["text"],
+        "properties": {"text": {"type": "string"}},
+        "additionalProperties": false
+    });
+    let output = json!({
+        "type": "object",
+        "required": ["length"],
+        "properties": {"length": {"type": "integer"}},
+        "additionalProperties": false
+    });
+    *profile = json!({
+        "schema_version": "unleash.contract-profile.v1",
+        "profile_id": "contract.fixture",
+        "version": 1,
+        "canonicalization": "RFC8785",
+        "input_schema_sha256": canonical_sha256(&input).unwrap().hex(),
+        "output_schema_sha256": canonical_sha256(&output).unwrap().hex(),
+        "required_rules": [{"id": rule["id"], "sha256": canonical_sha256(rule).unwrap().hex()}],
+        "allowed_extension_validators": [],
+        "execution_versions": {
+            "compiler": {"id": "workflow-compiler", "version": 1},
+            "evaluator": {"id": "contract-evaluator", "version": 1},
+            "validator_catalog": {"id": "validator-catalog", "version": 2}
+        }
+    });
+    let _ = skill.as_object_mut().unwrap().remove("contract_profile");
+    skill["input_schema"] = input;
+    skill["output_schema"] = output;
+    skill["contract"] = json!({"contract_id": "contract.fixture", "version": 1, "rules": [rule]});
+}
+
+fn assert_fixture_output_contract(
+    store: &UnleashStore,
+    project: ProjectId,
+    permit: &Value,
+    rule: &Value,
+) {
+    let contract = permit["workflow_task"]["contract_version_id"]
+        .as_str()
+        .unwrap();
+    assert_eq!(contract, "contract-v1");
+    let pin = store
+        .read_workflow_validation_registry_entries(project)
+        .unwrap()
+        .into_iter()
+        .find(|entry| {
+            entry.entry_kind == "contract" && entry.registry_version_id.as_str() == contract
+        })
+        .unwrap();
+    assert_eq!(pin.scope, WorkflowValidationRegistryScope::Project(project));
+    assert_eq!(pin.version, 1);
+    let bytes = store.read_verified_object_bytes(pin.content_hash).unwrap();
+    let profile: Value = serde_json::from_slice(&bytes).unwrap();
+    let skill: Value =
+        serde_json::from_str(permit["entry_skill"]["bundle_json"].as_str().unwrap()).unwrap();
+    assert_eq!(skill["contract"]["rules"], json!([rule]));
+    let schema_digest = canonical_sha256(&skill["output_schema"]).unwrap().hex();
+    let rule_digest = canonical_sha256(&skill["contract"]["rules"][0])
+        .unwrap()
+        .hex();
+    assert_eq!(profile["output_schema_sha256"], json!(schema_digest));
+    assert_eq!(
+        profile["required_rules"],
+        json!([{"id": rule["id"], "sha256": rule_digest}])
+    );
+}
+
 fn worker_task_document(task: &WorkerWorkflowTask) -> Value {
     json!({
         "run_id": task.run_id(),
@@ -306,17 +495,23 @@ fn worker_task_document(task: &WorkerWorkflowTask) -> Value {
     })
 }
 
-fn prepare_skill_activation(config: StoreConfig) -> (Fixture, ProjectId, String, AdmissionCommit) {
+fn prepare_skill_activation(
+    config: StoreConfig,
+    customize_workflow: impl FnOnce(&mut Value),
+    customize_contract: impl FnOnce(&mut Value, &mut Value),
+) -> (Fixture, ProjectId, String, AdmissionCommit) {
     let mut skill = Value::Null;
     let (fixture, create, caller) = workflow_run::prepare_with_entry_documents(
         config,
         ActorId::new("user:worker-skill-fixture").unwrap(),
         AgentLevel::N,
-        |_, scopes, project| {
+        |workflow, scopes, project| {
+            customize_workflow(workflow);
             *scopes.pointer_mut("/scopes/implementation").unwrap() =
                 json!({"scope_id": project, "scope_revision": 1});
         },
-        |entry, _| {
+        |entry, profile| {
+            customize_contract(entry, profile);
             entry["name"] = json!("Résumer le texte d’été");
             skill.clone_from(entry);
         },
@@ -572,16 +767,19 @@ fn register_later_task_definition(fixture: &Fixture) {
 }
 
 fn commit_fixture_start(store: &UnleashStore, preparation: WorkerLaunchPreparation) -> EventCursor {
+    store
+        .commit_invocation_worker_running(preparation, fixture_process_observation(store))
+        .unwrap()
+}
+
+fn fixture_process_observation(store: &UnleashStore) -> WorkerProcessObservation {
     let daemon = store.daemon_state().unwrap();
-    let identity = WorkerProcessObservation {
+    WorkerProcessObservation {
         pid: std::process::id(),
         owner_uid: daemon.owner_uid,
         boot_identity: daemon.boot_identity,
         start_identity: "worker-task-fixture".to_owned(),
-    };
-    store
-        .commit_invocation_worker_running(preparation, identity)
-        .unwrap()
+    }
 }
 
 fn assert_ordinary_worker_protocol() {

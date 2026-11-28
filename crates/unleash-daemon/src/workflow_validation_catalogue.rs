@@ -49,7 +49,13 @@ impl<'a> ResolvedCatalogue<'a> {
                 return Ok(None);
             };
             let profile = read_registry_json(store, entry)?;
-            if !matches_local_contract_profile(&profile, &reference, skill, rules)? {
+            if !matches_local_contract_profile(
+                &profile,
+                reference.id.as_str(),
+                reference.version.get(),
+                skill,
+                rules,
+            )? {
                 return Ok(None);
             }
             let _ = versions.insert(entry.registry_version_id.as_str(), entry);
@@ -397,11 +403,20 @@ fn local_contract_reference<'a>(
         return None;
     };
     let reference = QualifiedRegistryReference::deserialize(reference).ok()?;
+    let rules = local_contract_rules(skill, reference.id.as_str(), reference.version.get())?;
+    Some((reference, rules))
+}
+
+pub(super) fn local_contract_rules<'a>(
+    skill: &'a Value,
+    profile_id: &str,
+    profile_version: u64,
+) -> Option<&'a [Value]> {
     let contract = skill.get("contract")?.as_object()?;
     if skill.get("contract_profile").is_some()
         || contract.len() != 3
-        || contract.get("contract_id")?.as_str()? != reference.id.as_str()
-        || contract.get("version")?.as_u64()? != reference.version.get()
+        || contract.get("contract_id")?.as_str()? != profile_id
+        || contract.get("version")?.as_u64()? != profile_version
     {
         return None;
     }
@@ -415,7 +430,7 @@ fn local_contract_reference<'a>(
             return None;
         }
     }
-    Some((reference, rules))
+    Some(rules)
 }
 
 fn local_schema_rule_id(rule: &Value) -> Option<&str> {
@@ -440,9 +455,10 @@ fn local_schema_rule_id(rule: &Value) -> Option<&str> {
     id.parse::<Identifier>().ok().map(|_| id)
 }
 
-fn matches_local_contract_profile(
+pub(super) fn matches_local_contract_profile(
     profile: &Value,
-    reference: &QualifiedRegistryReference,
+    profile_id: &str,
+    profile_version: u64,
     skill: &Value,
     rules: &[Value],
 ) -> Result<bool, StoreError> {
@@ -474,8 +490,8 @@ fn matches_local_contract_profile(
     }
     let expected = json!({
         "schema_version": "unleash.contract-profile.v1",
-        "profile_id": reference.id.as_str(),
-        "version": reference.version.get(),
+        "profile_id": profile_id,
+        "version": profile_version,
         "canonicalization": "RFC8785",
         "input_schema_sha256": canonical_sha256(input_schema)?.hex(),
         "output_schema_sha256": canonical_sha256(output_schema)?.hex(),

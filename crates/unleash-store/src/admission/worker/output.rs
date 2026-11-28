@@ -1,7 +1,8 @@
 //! Observe exact task output from the current owned invocation attempt.
 
 use rusqlite::{Connection, Transaction, params};
-use unleash_domain::{AttemptId, DaemonMode, Sha256Digest};
+use serde_json::Value;
+use unleash_domain::{AttemptId, DaemonMode, InvocationId, Sha256Digest};
 use unleash_protocol::{EventCursor, MAX_FRAME_BYTES, parse_json_value_strict};
 
 use crate::commands::{DaemonStateRow, read_daemon_state_conn, read_daemon_state_tx};
@@ -10,11 +11,11 @@ use crate::objects::{
     read_prepared_evidence_bytes_bounded, read_verified_evidence_bytes_bounded,
     tx_publish_object_reference,
 };
-use crate::{StoreError, UnleashStore, WriteCriticality};
+use crate::{StoreError, UnleashStore, WorkflowValidationRegistryEntry, WriteCriticality};
 
 use super::super::{check_incarnation, invalid, validate_scope_and_subjects};
 use super::continuation::{require_owned_attempt, revisions, stale, start_project};
-use super::{WorkerLaunchPreparation, WorkerProcessObservation};
+use super::{WorkerLaunchPreparation, WorkerProcessObservation, workflow_task};
 
 const ATTEMPT_OWNER: &str = "invocation_attempt";
 const OUTPUT_FIELD: &str = "output_candidate";
@@ -121,28 +122,75 @@ impl UnleashStore {
         attempt: AttemptId,
     ) -> Result<Option<Vec<u8>>, StoreError> {
         self.read_snapshot(|conn, _ctx| {
-            let in_lineage: bool = conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM invocation_attempts a
-                 JOIN daemon_state d ON d.singleton=1 AND d.authority_generation=a.authority_generation
-                 WHERE a.attempt_id=?1)",
-                [attempt.to_string()],
-                |row| row.get(0),
-            )?;
-            if !in_lineage {
-                return Ok(None);
-            }
-            let Some((digest, state)) = output_reference(conn, attempt)? else {
-                return Ok(None);
-            };
-            if state != "live" {
-                return Err(StoreError::EvidenceUnavailable(
-                    "sortie de tentative purgée".to_owned(),
-                ));
-            }
-            read_verified_evidence_bytes_bounded(conn, self.config(), digest, MAX_FRAME_BYTES)
-                .map(Some)
+            retained_output_digest(conn, attempt, None)?
+                .map(|digest| {
+                    read_verified_evidence_bytes_bounded(
+                        conn,
+                        self.config(),
+                        digest,
+                        MAX_FRAME_BYTES,
+                    )
+                })
+                .transpose()
         })
     }
+
+    /// Lit dans un même snapshot le candidat exact, le pin du contrat et son profil.
+    /// Le skill déjà remis au worker est revérifié dans le plan engagé.
+    ///
+    /// # Errors
+    /// Refuse une observation différente ou toute référence du plan devenue indisponible.
+    pub fn read_invocation_output_contract_evidence(
+        &self,
+        preparation: &WorkerLaunchPreparation,
+        digest: Sha256Digest,
+    ) -> Result<(Vec<u8>, WorkflowValidationRegistryEntry, Value), StoreError> {
+        let unavailable =
+            || StoreError::EvidenceUnavailable("pinned worker output evidence unavailable".into());
+        let task = preparation.workflow_task().ok_or_else(unavailable)?;
+        self.read_snapshot(|conn, _ctx| {
+            let retained = retained_output_digest(
+                conn,
+                preparation.attempt_id,
+                Some(preparation.invocation_id),
+            )?;
+            if retained != Some(digest) {
+                return Err(unavailable());
+            }
+            let bytes =
+                read_verified_evidence_bytes_bounded(conn, self.config(), digest, MAX_FRAME_BYTES)?;
+            let binding = workflow_task::read_binding(conn, preparation.invocation_id)?
+                .ok_or_else(unavailable)?;
+            let (pin, profile) = binding.read_output_contract(conn, self.config(), task)?;
+            Ok((bytes, pin, profile))
+        })
+    }
+}
+
+fn retained_output_digest(
+    conn: &Connection,
+    attempt: AttemptId,
+    invocation: Option<InvocationId>,
+) -> Result<Option<Sha256Digest>, StoreError> {
+    let in_lineage: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM invocation_attempts a
+         JOIN daemon_state d ON d.singleton=1 AND d.authority_generation=a.authority_generation
+         WHERE a.attempt_id=?1 AND (?2 IS NULL OR a.invocation_id=?2))",
+        params![attempt.to_string(), invocation.map(|id| id.to_string())],
+        |row| row.get(0),
+    )?;
+    if !in_lineage {
+        return Ok(None);
+    }
+    let Some((digest, state)) = output_reference(conn, attempt)? else {
+        return Ok(None);
+    };
+    if state != "live" {
+        return Err(StoreError::EvidenceUnavailable(
+            "sortie de tentative purgée".to_owned(),
+        ));
+    }
+    Ok(Some(digest))
 }
 
 fn require_current_start(

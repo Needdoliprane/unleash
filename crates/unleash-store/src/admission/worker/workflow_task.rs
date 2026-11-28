@@ -10,8 +10,8 @@ use unleash_protocol::{MAX_FRAME_BYTES, from_json_str_strict};
 use crate::objects::read_verified_evidence_bytes_bounded;
 use crate::workflow_activation::verify_task_node;
 use crate::workflow_run_plan::{
-    ExecutionScope, RunManifestTarget, has_committed_plan, load_worker_run_manifest, parse_hash,
-    require_reference,
+    ExecutionScope, RunManifestTarget, TaskWorkerRole, has_committed_plan,
+    load_worker_run_manifest, parse_hash, require_reference,
 };
 use crate::{StoreConfig, StoreError, WorkflowValidationRegistryEntry};
 
@@ -101,6 +101,7 @@ impl fmt::Debug for WorkerWorkflowTask {
     }
 }
 
+#[derive(PartialEq, Eq)]
 struct TaskCoordinates {
     run: RunId,
     step: StepId,
@@ -127,12 +128,12 @@ struct CommittedTaskPlan {
 }
 
 impl CommittedTaskPlan {
-    fn read_entry_skill(
-        self,
+    fn resolve_role(
+        &self,
         (conn, config): (&Connection, &StoreConfig),
         coordinates: &TaskCoordinates,
         node: &Value,
-    ) -> Result<WorkerEntrySkill, StoreError> {
+    ) -> Result<TaskWorkerRole, StoreError> {
         let plan = load_worker_run_manifest(
             conn,
             config,
@@ -149,15 +150,24 @@ impl CommittedTaskPlan {
                 "invalid retained workflow task scope revision".to_owned(),
             )
         })?;
-        let role = plan.resolve_claimed_worker_role(
+        plan.resolve_claimed_worker_role(
             (conn, config),
             node,
             &ExecutionScope {
-                scope_id: self.scope_id,
+                scope_id: self.scope_id.clone(),
                 scope_revision: Revision::new(scope_revision),
             },
             &coordinates.contract_version,
-        )?;
+        )
+    }
+
+    fn read_entry_skill(
+        &self,
+        (conn, config): (&Connection, &StoreConfig),
+        coordinates: &TaskCoordinates,
+        node: &Value,
+    ) -> Result<WorkerEntrySkill, StoreError> {
+        let role = self.resolve_role((conn, config), coordinates, node)?;
         let pin = role.pinned_entry_skill(conn, self.project_id.parse()?, &self.role_version_id)?;
         let bytes =
             read_verified_evidence_bytes_bounded(conn, config, pin.content_hash, MAX_FRAME_BYTES)?;
@@ -183,17 +193,9 @@ impl WorkflowTaskBinding {
         conn: &Connection,
         config: &StoreConfig,
     ) -> Result<WorkerWorkflowTask, StoreError> {
-        self.coordinates.require_definition(conn)?;
-        let bytes = read_verified_evidence_bytes_bounded(
-            conn,
-            config,
-            self.coordinates.definition,
-            MAX_FRAME_BYTES,
-        )?;
+        let definition = self.read_definition(conn, config)?;
         let unavailable =
             || StoreError::EvidenceUnavailable("pinned task inputs unavailable".to_owned());
-        let source = std::str::from_utf8(&bytes).map_err(|_| unavailable())?;
-        let definition: Value = from_json_str_strict(source).map_err(|_| unavailable())?;
         let node = verify_task_node(&definition, &self.node_id, self.step_attempt)?;
         let inputs = node
             .get("inputs")
@@ -209,6 +211,54 @@ impl WorkflowTaskBinding {
             inputs,
             entry_skill,
         })
+    }
+
+    pub(super) fn read_output_contract(
+        self,
+        conn: &Connection,
+        config: &StoreConfig,
+        task: &WorkerWorkflowTask,
+    ) -> Result<(WorkflowValidationRegistryEntry, Value), StoreError> {
+        let unavailable =
+            || StoreError::EvidenceUnavailable("pinned worker output contract unavailable".into());
+        if self.coordinates != task.coordinates {
+            return Err(unavailable());
+        }
+        let definition = self.read_definition(conn, config)?;
+        let node = verify_task_node(&definition, &self.node_id, self.step_attempt)?;
+        let plan = self.committed_plan.ok_or_else(unavailable)?;
+        let project = plan.project_id.parse()?;
+        let role = plan.resolve_role((conn, config), &self.coordinates, node)?;
+        let contract = role.read_pinned_entry_contract(conn, config, project)?;
+        let pin = role.pinned_entry_skill(conn, project, &plan.role_version_id)?;
+        let skill = task.entry_skill().ok_or_else(unavailable)?;
+        if skill.pin() != &pin {
+            return Err(unavailable());
+        }
+        let bytes =
+            read_verified_evidence_bytes_bounded(conn, config, pin.content_hash, MAX_FRAME_BYTES)?;
+        if bytes.as_slice() != skill.bytes() {
+            return Err(unavailable());
+        }
+        Ok(contract)
+    }
+
+    fn read_definition(
+        &self,
+        conn: &Connection,
+        config: &StoreConfig,
+    ) -> Result<Value, StoreError> {
+        self.coordinates.require_definition(conn)?;
+        let bytes = read_verified_evidence_bytes_bounded(
+            conn,
+            config,
+            self.coordinates.definition,
+            MAX_FRAME_BYTES,
+        )?;
+        let unavailable =
+            || StoreError::EvidenceUnavailable("pinned task inputs unavailable".to_owned());
+        let source = std::str::from_utf8(&bytes).map_err(|_| unavailable())?;
+        from_json_str_strict(source).map_err(|_| unavailable())
     }
 }
 
