@@ -99,6 +99,8 @@ pub struct DaemonConfig {
     pub store_overrides: StoreOverrides,
     /// Contrôleur des exécuteurs persistants et du drainage.
     pub executor_controller: Arc<dyn ExecutorDrainPort>,
+    /// Binaire du paquet choisi par le bootstrap de confiance pour les skills Rust natifs.
+    pub invocation_worker_executable: Option<PathBuf>,
     /// Trusted Rust launch port, invoked only after the durable effect permit.
     /// It has no IPC or environment-controlled selection path.
     pub terminal_host_launcher: Arc<dyn TerminalHostLauncher>,
@@ -140,6 +142,7 @@ impl Default for DaemonConfig {
             attach_if_running: false,
             store_overrides: StoreOverrides::default(),
             executor_controller: Arc::new(RendezvousExecutorController),
+            invocation_worker_executable: None,
             terminal_host_launcher: Arc::new(PackagedTerminalHostLauncher),
             auth_verifier: Arc::new(PeerUidAuthVerifier),
             recovery_gate: None,

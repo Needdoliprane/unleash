@@ -190,6 +190,7 @@ pub(crate) struct DaemonRuntimeState {
     pub(crate) terminal_host_launcher: Arc<dyn crate::terminal_host_launcher::TerminalHostLauncher>,
     pub(crate) broker_activity: Arc<crate::broker_activity::BrokerActivity>,
     pub(crate) invocation_workers: crate::managed_workers::ManagedWorkers,
+    pub(crate) native_scheduler_wake: Option<Arc<Notify>>,
     pub(crate) store: Arc<UnleashStore>,
     pub(crate) authority_generation: AuthorityGeneration,
     pub(crate) daemon_epoch: DaemonEpoch,
@@ -225,6 +226,12 @@ impl DaemonRuntimeState {
 
     pub(crate) fn subscribe_drain_started(&self) -> watch::Receiver<bool> {
         self.drain_started_tx.subscribe()
+    }
+
+    pub(crate) fn wake_native_scheduler(&self) {
+        if let Some(wake) = &self.native_scheduler_wake {
+            wake.notify_one();
+        }
     }
 
     pub(crate) fn is_accepting(&self) -> bool {
@@ -1804,10 +1811,9 @@ async fn handle_command_frame(
         publish_committed_events_for_command(state, &receipt, num_events).await;
     }
 
-    let _assignment_reply_permit = if newly_committed
-        && cmd.command_type == "AssignTask"
-        && receipt.state == ReceiptState::Accepted
-    {
+    let assignment_accepted =
+        cmd.command_type == "AssignTask" && receipt.state == ReceiptState::Accepted;
+    let _assignment_reply_permit = if newly_committed && assignment_accepted {
         // The IPC reply and its observation share the mutation's original permit.
         let permit = Arc::new(in_flight_permit);
         if let Some(invocation) = receipt
@@ -1825,6 +1831,9 @@ async fn handle_command_frame(
         }
         Some(permit)
     } else {
+        if assignment_accepted {
+            state.wake_native_scheduler();
+        }
         None
     };
 

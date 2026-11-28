@@ -103,6 +103,67 @@ struct PublishedAssignment {
 }
 
 impl UnleashStore {
+    /// Prepare native entry-skill plans from exact, current assignment observations.
+    /// Entries without a retained zero-call plan for the supported native skill are absent.
+    /// The admission writer still verifies the snapshot and the selected plan.
+    ///
+    /// # Errors
+    /// Returns a typed conflict for changed inputs, [`StoreError::EvidenceUnavailable`]
+    /// for an expired snapshot, or a Store read error.
+    pub fn native_assignment_admissions(
+        &self,
+        snapshot: &ExecutionAdmissionSnapshot,
+    ) -> Result<BTreeMap<InvocationId, Uuid>, StoreError> {
+        let config = self.config();
+        self.read_snapshot(|conn, _| {
+            let daemon = require_turn_inputs(conn, snapshot.token)?;
+            let now = config.clock.now_ms();
+            if snapshot
+                .token
+                .valid_until
+                .is_some_and(|deadline| deadline <= now)
+            {
+                return Err(StoreError::EvidenceUnavailable(
+                    "snapshot admission expiré avant la préparation du plan natif".into(),
+                ));
+            }
+            let mut native = BTreeMap::new();
+            for candidate in &snapshot.queued {
+                let (AdmissionUnit::Invocation(invocation), Some(evidence)) =
+                    (candidate.unit, candidate.eligibility_evidence)
+                else {
+                    continue;
+                };
+                let binding = eligibility_binding(
+                    candidate.unit,
+                    candidate.revision,
+                    &daemon,
+                    snapshot.token.inputs,
+                );
+                if current_eligibility(conn, &binding, now)?
+                    .is_none_or(|current| current.evidence != evidence)
+                {
+                    continue;
+                }
+                let Some(digest) = retained_observation_digest(conn, evidence, &binding)? else {
+                    continue;
+                };
+                let Some((_, effects)) =
+                    observed_effect_documents(conn, config, &daemon, invocation, digest)?
+                else {
+                    continue;
+                };
+                let Some(skill) = inventory_document(conn, config, effects.skill)? else {
+                    continue;
+                };
+                if skill.get("native_executor").is_some() && is_supported_skill_format(&skill) {
+                    native.insert(invocation, evidence);
+                }
+            }
+            Ok(native)
+        })
+    }
+
     /// Observe the exact queued assignment and publish its evidence for the scheduler.
     ///
     /// Covers a retained local profile and a policy with zero model calls, tokens and cost.
@@ -1078,7 +1139,8 @@ impl ScheduledAssignmentInventories {
             };
             let digest = retained_observation_digest(conn, current.evidence, &binding)?;
             let run_manifest = match digest {
-                Some(hash) => observed_run_manifest(conn, config, &daemon, invocation, hash)?,
+                Some(hash) => observed_effect_documents(conn, config, &daemon, invocation, hash)?
+                    .map(|(run, effects)| (run, effects.run_plan)),
                 None => None,
             };
             inventories.insert(
@@ -1153,13 +1215,13 @@ impl ScheduledAssignmentInventories {
     }
 }
 
-fn observed_run_manifest(
+fn observed_effect_documents(
     conn: &Connection,
     config: &StoreConfig,
     daemon: &DaemonStateRow,
     invocation: InvocationId,
     digest: Sha256Digest,
-) -> Result<Option<(RunId, Sha256Digest)>, StoreError> {
+) -> Result<Option<(RunId, EffectDocuments)>, StoreError> {
     let Some(document) = inventory_document(conn, config, digest)? else {
         return Ok(None);
     };
@@ -1181,7 +1243,7 @@ fn observed_run_manifest(
         return Ok(None);
     }
     let run = pins.effects.run_id.parse().ok();
-    Ok(run.map(|run| (run, effects.run_plan)))
+    Ok(run.map(|run| (run, effects)))
 }
 
 pub(super) fn require_budget_evidence(

@@ -1,18 +1,29 @@
 //! Owns invocation workers admitted by the daemon until their controller is closed.
 
 use std::future::Future;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
-use tokio::sync::{Mutex, oneshot, watch};
-use tokio::task::{JoinError, JoinSet};
-use unleash_domain::PoolId;
+use tokio::sync::{Mutex, Notify, oneshot, watch};
+use tokio::task::{JoinError, JoinHandle, JoinSet};
+use unleash_domain::{DaemonMode, PoolId};
 use unleash_platform::OsProcessIdentity;
 use unleash_protocol::EventCursor;
-use unleash_store::{AdmissionCommit, AdmissionOutcome, AdmissionSnapshotToken, UnleashStore};
+use unleash_store::{
+    AdmissionCommit, AdmissionOutcome, AdmissionSnapshotToken, StoreError, UnleashStore,
+};
 
-use crate::execution_scheduler::{ExecutionSchedulingInputs, schedule_invocation_execution};
+use crate::execution_scheduler::{
+    InvocationScheduling, NativeInvocationTurn, schedule_invocation_execution,
+    schedule_native_invocation_execution,
+};
+use crate::ipc::{DaemonRuntimeState, publish_committed_events_ordered};
 use crate::worker_launch::{InvocationWorkerStep, WorkerLaunchError, prepare_invocation_worker};
+
+const MAX_NATIVE_TURN_READS: usize = 4;
+const NATIVE_TURN_RETRY_DELAY: Duration = Duration::from_millis(50);
 
 #[derive(Default)]
 pub(crate) struct ManagedWorkers(Mutex<WorkerTasks>);
@@ -65,7 +76,7 @@ impl ManagedWorkers {
         store: Arc<UnleashStore>,
         pool: PoolId,
         token: AdmissionSnapshotToken,
-        inputs: ExecutionSchedulingInputs,
+        scheduling: InvocationScheduling,
         executable: &Path,
         draining: watch::Receiver<bool>,
     ) -> Result<InvocationWorkerStep, WorkerLaunchError> {
@@ -77,8 +88,13 @@ impl ManagedWorkers {
                 return Ok(());
             }
             let scheduler_store = Arc::clone(&store);
-            let scheduled = tokio::task::spawn_blocking(move || {
-                schedule_invocation_execution(&scheduler_store, pool, token, inputs)
+            let scheduled = tokio::task::spawn_blocking(move || match scheduling {
+                InvocationScheduling::Explicit(inputs) => {
+                    schedule_invocation_execution(&scheduler_store, pool, token, inputs)
+                }
+                InvocationScheduling::Native(plans) => {
+                    schedule_native_invocation_execution(&scheduler_store, pool, token, plans)
+                }
             })
             .await;
             let admission = match scheduled {
@@ -146,6 +162,135 @@ impl ManagedWorkers {
     }
 }
 
+struct NativeSchedulingRetry {
+    deferred: Option<AdmissionSnapshotToken>,
+}
+
+pub(crate) fn spawn_native_scheduler(
+    state: Arc<DaemonRuntimeState>,
+    executable: PathBuf,
+    wake: Arc<Notify>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut draining = state.subscribe_drain_started();
+        let mut journal = state.subscriptions.observe_internal();
+        let mut retry: Option<NativeSchedulingRetry> = None;
+        loop {
+            tokio::select! {
+                biased;
+                () = wait_for_drain(&mut draining) => return,
+                () = wake.notified() => {},
+                change = journal.changed() => {
+                    if change.is_err() {
+                        // A full notification channel is recoverable from the next snapshot.
+                        journal = state.subscriptions.observe_internal();
+                    }
+                }
+                () = tokio::time::sleep(NATIVE_TURN_RETRY_DELAY), if retry.is_some() => {},
+            }
+            let deferred = retry.take().and_then(|retry| retry.deferred);
+            if state.current_mode() == DaemonMode::Ready {
+                retry = drive_native_scheduler(&state, &executable, &draining, deferred).await;
+            }
+        }
+    })
+}
+
+async fn drive_native_scheduler(
+    state: &DaemonRuntimeState,
+    executable: &Path,
+    draining: &watch::Receiver<bool>,
+    mut deferred: Option<AdmissionSnapshotToken>,
+) -> Option<NativeSchedulingRetry> {
+    for _ in 0..MAX_NATIVE_TURN_READS {
+        if *draining.borrow() {
+            return None;
+        }
+        let store = Arc::clone(&state.store);
+        let prepared = tokio::task::spawn_blocking(move || NativeInvocationTurn::prepare(&store));
+        let (pool, token, plans, may_refresh_evidence) = match prepared.await {
+            Ok(Ok(NativeInvocationTurn::Prepared {
+                pool,
+                token,
+                plans,
+                may_refresh_evidence,
+            })) if Some(token) != deferred => (pool, token, plans, may_refresh_evidence),
+            Ok(
+                Ok(NativeInvocationTurn::SnapshotExpired)
+                | Err(StoreError::RevisionConflict { .. }),
+            ) => continue,
+            Ok(Ok(_)) => return None,
+            Ok(Err(error)) => {
+                tracing::warn!(code = %error.error_code(), "Native scheduling snapshot unavailable");
+                return None;
+            }
+            Err(error) => {
+                tracing::warn!(%error, "Native scheduling snapshot task failed");
+                return None;
+            }
+        };
+        if !tokio::fs::metadata(executable)
+            .await
+            .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+        {
+            tracing::warn!("Packaged invocation worker is unavailable");
+            return None;
+        }
+        let result = state
+            .invocation_workers
+            .schedule(
+                Arc::clone(&state.store),
+                pool,
+                token,
+                InvocationScheduling::Native(plans),
+                executable,
+                draining.clone(),
+            )
+            .await;
+        match result {
+            Ok(InvocationWorkerStep::Admitted { admission, start }) => {
+                publish_worker_start(state, &admission, start).await;
+                return None;
+            }
+            Ok(InvocationWorkerStep::Deferred(_)) if may_refresh_evidence => {
+                // The scheduling writer may have refreshed queued observations.
+                // Re-elect only if the next snapshot actually changed.
+                deferred = Some(token);
+            }
+            Ok(InvocationWorkerStep::Deferred(_)) | Err(WorkerLaunchError::Draining) => {
+                return None;
+            }
+            Err(WorkerLaunchError::Admission(StoreError::RevisionConflict { .. })) => {}
+            Err(error) => {
+                tracing::debug!(%error, "Native scheduling turn deferred");
+                return None;
+            }
+        }
+    }
+    // Publishing assignment observations can change the snapshot without a journal wakeup.
+    Some(NativeSchedulingRetry { deferred })
+}
+
+async fn publish_worker_start(
+    state: &DaemonRuntimeState,
+    admission: &AdmissionCommit,
+    start: Result<Started, WorkerLaunchError>,
+) {
+    let cursor = match start {
+        Ok((cursor, _)) => cursor,
+        Err(error) => {
+            tracing::warn!(unit = %admission.unit.id(), %error, "Native worker start unconfirmed");
+            match error {
+                WorkerLaunchError::ContinuationUnknown { start_cursor }
+                | WorkerLaunchError::ContinuationNotRecorded { start_cursor } => start_cursor,
+                _ => admission.event_cursor,
+            }
+        }
+    };
+    publish_committed_events_ordered(state, cursor.stream_id, cursor.sequence.as_u64(), 1, &[])
+        .await;
+}
+
 async fn run_worker(
     store: Arc<UnleashStore>,
     admission: AdmissionCommit,
@@ -211,7 +356,6 @@ fn report_start_error(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     #[tokio::test]
     async fn timing_out_drain_does_not_discard_an_owned_task() {
