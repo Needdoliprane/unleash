@@ -21,7 +21,7 @@ use unleash_protocol::{
     AdminProof, ClientKind, EventEnvelope, HelloRequest, HelloResponse, MAX_FRAME_BYTES,
     ProtocolVersion, from_json_str_strict,
 };
-use unleash_store::{DaemonShutdownPhase, StoreConfig, UnleashStore};
+use unleash_store::{DaemonShutdownPhase, DaemonStateRow, StoreConfig, UnleashStore};
 
 use crate::auth::AdministrativeAuthVerifier;
 use crate::config::{DaemonConfig, StorageBackend};
@@ -37,6 +37,8 @@ use crate::subscriptions::SubscriptionHub;
 #[cfg(all(test, feature = "mysql"))]
 mod mysql_recovery_entry_tests;
 mod recovery_entry;
+#[cfg(test)]
+mod startup_ownership_tests;
 
 use recovery_entry::{RecoveryEntryStore, prepare_daemon_recovery};
 
@@ -494,37 +496,8 @@ impl UnleashDaemon {
             }
         };
 
-        let store = Arc::new(opened);
-        // Une préparation engagée poursuit ses deux opérations si l'appelant cesse d'attendre.
-        // Dans ce cas, le garde ferme le writer hors du thread async après son dernier emprunt.
-        let mut owner = StoreShutdownJob {
-            store: Some(Arc::clone(&store)),
-            lock: None,
-        };
-        let preparing = Arc::clone(&store);
-        let (lock, store_init_res) = tokio::spawn(async move {
-            let entry =
-                prepare_daemon_recovery(RecoveryEntryStore::Sqlite(&preparing), &boot_id).await;
-            (lock, entry)
-        })
-        .await
-        .map_err(recovery_entry::join_error)?;
-
-        let (recovery_row, prev_mode, started_ev) = match store_init_res {
-            Ok(entry) => {
-                drop(owner.store.take());
-                entry
-            }
-            Err(err) => {
-                drop(store);
-                let _ = tokio::task::spawn_blocking(move || {
-                    let _ = owner.run();
-                    drop(lock);
-                })
-                .await;
-                return Err(err);
-            }
-        };
+        let (store, lock, (recovery_row, prev_mode, started_ev)) =
+            prepare_local_recovery(Arc::new(opened), lock, boot_id).await?;
 
         // La preuve est renouvelée sous verrou et avant toute ouverture du socket.
         let proof_dir = rdv_dir.clone();
@@ -708,6 +681,39 @@ impl UnleashDaemon {
                     Err(err)
                 }
             }
+        }
+    }
+}
+
+async fn prepare_local_recovery(
+    store: Arc<UnleashStore>,
+    lock: AuthorityLock,
+    boot_id: String,
+) -> Result<(Arc<UnleashStore>, AuthorityLock, (DaemonStateRow, DaemonMode, EventEnvelope)), DaemonError> {
+    let mut owner = StoreShutdownJob {
+        store: Some(Arc::clone(&store)),
+        lock: None,
+    };
+    let preparing = Arc::clone(&store);
+    let (lock, result) = tokio::spawn(async move {
+        let entry = prepare_daemon_recovery(RecoveryEntryStore::Sqlite(&preparing), &boot_id).await;
+        (lock, entry)
+    })
+    .await
+    .map_err(recovery_entry::join_error)?;
+    match result {
+        Ok(entry) => {
+            drop(owner.store.take());
+            Ok((store, lock, entry))
+        }
+        Err(error) => {
+            drop(store);
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = owner.run();
+                drop(lock);
+            })
+            .await;
+            Err(error)
         }
     }
 }
