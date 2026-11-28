@@ -21,8 +21,8 @@ use unleash_protocol::{
 };
 use unleash_store::mysql::MySqlProjectStore;
 use unleash_store::{
-    AggregateKind, CommandMutation, CommitCommandRequest, CommitOutcome, CutpointObserver,
-    CONNECT_OBSERVER_PRINCIPAL, DaemonStateRow, EventAppendSpec, INVENTORY_OBSERVER_PRINCIPAL,
+    AggregateKind, CONNECT_OBSERVER_PRINCIPAL, CommandMutation, CommitCommandRequest,
+    CommitOutcome, CutpointObserver, DaemonStateRow, EventAppendSpec, INVENTORY_OBSERVER_PRINCIPAL,
     NoopCutpointObserver, ReadEventsOutcome, ReceiptInspectionOutcome, StoreCutpoint, StoreError,
 };
 
@@ -239,14 +239,20 @@ async fn t_f002_mysql_daemon_principals_are_atomic() {
         "active".to_owned(),
         FIXTURE_CREATED_AT_MS,
     )];
-    assert_eq!(read_fixture_principals(&mut fixture).await, initial_principals);
+    assert_eq!(
+        read_fixture_principals(&mut fixture).await,
+        initial_principals
+    );
 
     let refused = store.initialize_daemon_principals().await;
     assert!(
         matches!(refused, Err(StoreError::InvariantViolation(_))),
         "expected an inventory actor collision, got {refused:?}"
     );
-    assert_eq!(read_fixture_principals(&mut fixture).await, initial_principals);
+    assert_eq!(
+        read_fixture_principals(&mut fixture).await,
+        initial_principals
+    );
     assert_principal_initialization_preserves_recovery(&mut store, &initial_state).await;
 
     let removed = sqlx::query("DELETE FROM principals WHERE principal_id = ? AND actor_id = ?")
