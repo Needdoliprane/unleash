@@ -22,14 +22,14 @@ use unleash_domain::{
     ActorId, AgentLevel, AttemptId, InvocationId, ProjectId, RequestId, Revision, Sha256Digest,
     StepId, TaskId, TimestampMs,
 };
-use unleash_protocol::{ReceiptState, canonical_sha256, canonicalize_to_vec};
+use unleash_protocol::{MAX_FRAME_BYTES, ReceiptState, canonical_sha256, canonicalize_to_vec};
 use unleash_store::{
     AdmissionCommit, AdmissionDecision, AdmissionEligibilityObservation, AdmissionOutcome,
     AdmissionUnit, AdmissionUrgency, AggregateKind, CallerAuthority, CommandMutation,
     CommitCommandRequest, CommitOutcome, ConfiguredProviderProfile, CutpointObserver,
-    ExecutionPoolParams, InitialContextPlan, PreparedTaskAssignment, ProviderProfileConfiguration,
-    ProviderProfilePreparation, StoreConfig, StoreCutpoint, StoreError, UnleashStore,
-    WorkflowValidationRegistryScope, WriteCriticality,
+    ExecutionPoolParams, InitialContextPlan, PreparedAgentCreation, PreparedTaskAssignment,
+    ProviderProfileConfiguration, ProviderProfilePreparation, StoreConfig, StoreCutpoint, StoreError,
+    UnleashStore, WorkflowValidationRegistryScope, WriteCriticality,
 };
 use unleash_testkit::local_test_dir;
 use uuid::Uuid;
@@ -734,8 +734,10 @@ fn t_f005_001_prepares_the_pinned_task_for_its_admitted_attempt() {
 fn t_f005_001_resolves_the_committed_entry_skill_for_the_worker() {
     for entry_skill_available in [true, false] {
         let directory = local_test_dir("f005-entry-skill-claim").unwrap();
-        let (fixture, project, skill_bytes, admission) =
-            admit_task_with_published_entry_skill(StoreConfig::new(directory.path()));
+        let (fixture, project, skill_bytes, admission) = admit_task_with_published_entry_skill(
+            StoreConfig::new(directory.path()),
+            AgentLevel::N,
+        );
         let store = &fixture.store;
         let pool = store.global_execution_pool_id().unwrap();
         let before = store.execution_admission_snapshot(pool).unwrap();
@@ -793,14 +795,101 @@ fn t_f005_001_resolves_the_committed_entry_skill_for_the_worker() {
     }
 }
 
+#[test]
+fn t_f005_001_worker_claim_keeps_a_prepared_legacy_assignment() {
+    let directory = local_test_dir("f005-legacy-role-claim").unwrap();
+    let (fixture, _, skill_bytes, admission) = admit_task_with_published_entry_skill(
+        StoreConfig::new(directory.path()),
+        AgentLevel::NPlus1,
+    );
+    let store = &fixture.store;
+    let pool = store.global_execution_pool_id().unwrap();
+    let before = store.execution_admission_snapshot(pool).unwrap();
+    assert_eq!(before.pool.current_occupation, 1);
+    assert_eq!(
+        before.active.first().unwrap().reservation_id,
+        admission.reservation_id
+    );
+
+    let attempt = admission.attempt_id.unwrap();
+    let (preparation, _) = store.claim_invocation_worker(admission).unwrap();
+    assert_eq!(preparation.attempt_id, attempt);
+    let skill = preparation.workflow_task().unwrap().entry_skill().unwrap();
+    assert_eq!(skill.pin().registry_version_id.as_str(), "skill-v1");
+    assert_eq!(skill.bytes(), skill_bytes.as_slice());
+    let after = store.execution_admission_snapshot(pool).unwrap();
+    assert_eq!(after.active, before.active);
+    fixture.store.shutdown().unwrap();
+}
+
+#[test]
+fn t_f005_001_worker_claim_bounds_the_retained_plan() {
+    assert_worker_claim_rejects_oversized_object(
+        "workflow_run",
+        workflow_run::RUN.to_string(),
+        "effective_bundle_hash",
+    );
+}
+
+#[test]
+fn t_f005_001_worker_claim_bounds_the_retained_role() {
+    assert_worker_claim_rejects_oversized_object(
+        "registry_version",
+        "role-v1".to_owned(),
+        "content_hash",
+    );
+}
+
+fn assert_worker_claim_rejects_oversized_object(
+    owner_kind: &'static str,
+    owner_id: String,
+    source_field: &'static str,
+) {
+    let directory = local_test_dir("f005-worker-claim-bound").unwrap();
+    let (fixture, _, _, admission) = admit_task_with_published_entry_skill(
+        StoreConfig::new(directory.path()),
+        AgentLevel::N,
+    );
+    let store = &fixture.store;
+    let pool = store.global_execution_pool_id().unwrap();
+    let before = store.execution_admission_snapshot(pool).unwrap();
+    assert_eq!(before.pool.current_occupation, 1);
+    assert_eq!(
+        before.active.first().unwrap().reservation_id,
+        admission.reservation_id
+    );
+    // Keep the exact digest and file in place. The retained length alone exceeds the bound.
+    let oversized = i64::try_from(MAX_FRAME_BYTES).unwrap() + 1;
+    let changed = store
+        .execute_in_writer_tx(WriteCriticality::Normal, move |tx, _| {
+            Ok(tx.execute(
+                "UPDATE object_records SET byte_length=?1 WHERE object_hash IN (
+                     SELECT object_hash FROM object_references
+                      WHERE owner_kind=?2 AND owner_id=?3 AND source_field=?4 AND state='live'
+                 )",
+                rusqlite::params![oversized, owner_kind, owner_id, source_field],
+            )?)
+        })
+        .unwrap();
+    assert_eq!(changed, 1);
+    assert!(matches!(
+        store.claim_invocation_worker(admission),
+        Err(StoreError::EvidenceUnavailable(_))
+    ));
+    let after = store.execution_admission_snapshot(pool).unwrap();
+    assert_eq!(after.active, before.active);
+    fixture.store.shutdown().unwrap();
+}
+
 fn admit_task_with_published_entry_skill(
     config: StoreConfig,
+    role_level: AgentLevel,
 ) -> (Fixture, ProjectId, Vec<u8>, AdmissionCommit) {
     let mut skill = Value::Null;
     let (fixture, create, caller) = workflow_run::prepare_with_entry_documents(
         config,
         ActorId::new("user:fixture-owner").unwrap(),
-        AgentLevel::N,
+        role_level,
         |_, scope, project| {
             *scope.pointer_mut("/scopes/implementation").unwrap() =
                 json!({"scope_id": project, "scope_revision": 1});
@@ -834,7 +923,7 @@ fn admit_task_with_published_entry_skill(
             caller.clone(),
         )
         .unwrap();
-    let invocation = queue_published_entry_task(&fixture, &caller);
+    let invocation = queue_published_entry_task(&fixture, &caller, role_level);
     let admission = admit_workflow_invocation(&fixture, invocation);
 
     skill["version"] = json!(2);
@@ -851,7 +940,11 @@ fn admit_task_with_published_entry_skill(
     (fixture, project, skill_bytes, admission)
 }
 
-fn queue_published_entry_task(fixture: &Fixture, caller: &CallerAuthority) -> InvocationId {
+fn queue_published_entry_task(
+    fixture: &Fixture,
+    caller: &CallerAuthority,
+    role_level: AgentLevel,
+) -> InvocationId {
     let store = &fixture.store;
     let run = workflow_run::RUN;
     let (task, step, scope, trigger): (String, String, String, String) = store
@@ -868,12 +961,7 @@ fn queue_published_entry_task(fixture: &Fixture, caller: &CallerAuthority) -> In
         })
         .unwrap();
     let agent = Uuid::from_u128(0x5102);
-    let mut create = fixture.envelope(24, agent, Revision::INITIAL, "CreateAgent");
-    create.payload = serde_json::from_value(json!({
-        "mission_id": fixture.mission, "mission_revision": 1, "task_id": task, "task_revision": 1
-    }))
-    .unwrap();
-    store.create_agent_from_task(create, caller.clone()).unwrap();
+    create_entry_task_agent(fixture, caller, agent, task.parse().unwrap(), &scope, role_level);
     let (assignment, session): (String, String) = store
         .read_snapshot(|db, _| {
             Ok(db.query_row(
@@ -913,6 +1001,9 @@ fn queue_published_entry_task(fixture: &Fixture, caller: &CallerAuthority) -> In
     };
     let mut assign = fixture.envelope(26, task.parse().unwrap(), Revision::new(1), "AssignTask");
     assign.payload.insert("agent_id".to_owned(), json!(agent));
+    if role_level != AgentLevel::N {
+        assert_requires_level_n(store.resolve_task_skill_model_binding(&assign, caller));
+    }
     store
         .publish_effective_task_bundle(assign.clone(), caller.clone(), preparation, &bundle)
         .unwrap();
@@ -923,6 +1014,57 @@ fn queue_published_entry_task(fixture: &Fixture, caller: &CallerAuthority) -> In
         Some(format!("invocation:{invocation}").as_str())
     );
     invocation
+}
+
+fn create_entry_task_agent(
+    fixture: &Fixture,
+    caller: &CallerAuthority,
+    agent: Uuid,
+    task: TaskId,
+    scope: &str,
+    role_level: AgentLevel,
+) {
+    let store = &fixture.store;
+    let mut create = fixture.envelope(24, agent, Revision::INITIAL, "CreateAgent");
+    create.payload = serde_json::from_value(json!({
+        "mission_id": fixture.mission, "mission_revision": 1, "task_id": task, "task_revision": 1
+    }))
+    .unwrap();
+    if role_level == AgentLevel::N {
+        store.create_agent_from_task(create, caller.clone()).unwrap();
+        return;
+    }
+    assert_requires_level_n(store.create_agent_from_task(create.clone(), caller.clone()));
+
+    // Exercise the existing prepared assignment port with the same retained role.
+    let role = store
+        .read_workflow_validation_registry_entries(create.project_id.unwrap())
+        .unwrap()
+        .into_iter()
+        .find(|entry| entry.registry_version_id.as_str() == "role-v1")
+        .unwrap();
+    let plan = PreparedAgentCreation {
+        daemon_epoch: store.daemon_state().unwrap().daemon_epoch,
+        assignment_id: Uuid::from_u128(0x5105),
+        mission_id: fixture.mission,
+        mission_revision: Revision::new(1),
+        task_id: task,
+        task_revision: Revision::new(1),
+        scope_id: scope.to_owned(),
+        scope_revision: Revision::new(1),
+        role_version_id: role.registry_version_id.as_str().to_owned(),
+        role_content_hash: role.content_hash,
+    };
+    create.payload = serde_json::from_value(serde_json::to_value(plan).unwrap()).unwrap();
+    store.create_assigned_agent(create, caller.clone()).unwrap();
+}
+
+fn assert_requires_level_n<T>(result: Result<T, StoreError>) {
+    assert!(matches!(
+        result,
+        Err(StoreError::InvalidArgument { message, .. })
+            if message == "task agent requires a retained role at level N"
+    ));
 }
 
 fn configured_entry_task_profile(
