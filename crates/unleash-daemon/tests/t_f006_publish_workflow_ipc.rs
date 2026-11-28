@@ -2508,13 +2508,179 @@ async fn t_f008_006_persists_entry_rule_verdict_on_start_run() {
     );
 }
 
-#[expect(clippy::panic, reason = "Le témoin exige le rejeu du flux courant")]
+// T-F008-006 / REQ-CONTRACT-001/006 — verdict de clôture sur la sortie d'une tentative native.
+#[tokio::test]
+#[ignore = "requires the packaged Rust worker via UNLEASH_TEST_AGENT_WORKER_BIN"]
+async fn t_f008_006_persists_completion_rule_verdict_for_native_output() {
+    let executable = PathBuf::from(
+        std::env::var_os("UNLEASH_TEST_AGENT_WORKER_BIN").expect("chemin du worker Rust du banc"),
+    );
+    let rendezvous = local_test_dir("f008-output-rdv").expect("socket de fixture");
+    let data = local_test_dir("f008-output-data").expect("données de fixture");
+    let store_config = fixture_store_config(data.path());
+    let mut run = prepare_published_native_contract(
+        data.path(),
+        rendezvous.path(),
+        FixtureSkillContract::NativeInputAndOutput,
+        Some(&executable),
+    )
+    .await;
+    let run_id = RunId::from_uuid(run.create.aggregate_id);
+    let epoch = run.client.hello().daemon_epoch;
+    let assignment = assign_native_entry_task(&mut run)
+        .await
+        .expect("AssignTask");
+    let outcome = observe_automatic_native_output(&run.client, &store_config, &assignment).await;
+    drop(run.client);
+    run.daemon
+        .shutdown_graceful("F008 après remise de la sortie native")
+        .await
+        .expect("arrêter le daemon après remise de la sortie");
+    drop(run.daemon);
+    let (attempt, digest) = outcome.expect("observer la sortie du vrai worker sur sa tentative");
+
+    let (daemon, mut client) = start_native_fixture_daemon(run.config, Some(&executable)).await;
+    assert!(client.hello().daemon_epoch.as_u64() > epoch.as_u64());
+    let replay = client.send_command(&assignment.command).await;
+    let detail = client
+        .get_run(RequestId::from_u128(0x69f3), PROJECT, run_id)
+        .await
+        .expect("relire le run après redémarrage");
+    let events = read_publication_events(&client, run.receipt.event_cursor, detail.watermark).await;
+    drop(client);
+    daemon
+        .shutdown_graceful("F008 après relecture de la clôture")
+        .await
+        .expect("arrêter le daemon de relecture");
+    drop(daemon);
+    assert_eq!(replay.expect("rejouer AssignTask"), assignment.receipt);
+
+    let assignment = tokio::task::spawn_blocking(move || {
+        let store = UnleashStore::open(store_config).expect("rouvrir le Store après le rejeu");
+        assert_native_attempt_output(&store, &assignment, attempt, digest);
+        store.shutdown().expect("fermer le Store de relecture");
+        assignment
+    })
+    .await
+    .expect("relire les octets exacts de la tentative après redémarrage");
+    assert_native_output_contract_verdict(
+        &events,
+        run_id,
+        &run.projection,
+        &assignment,
+        attempt,
+        digest,
+    );
+}
+
+fn assert_native_output_contract_verdict(
+    events: &[EventEnvelope],
+    run: RunId,
+    prepared_run: &Value,
+    assignment: &NativeAssignment,
+    attempt: AttemptId,
+    output_sha256: Sha256Digest,
+) {
+    let started = events
+        .iter()
+        .find(|event| {
+            event.event_type == "InvocationStarted"
+                && event.aggregate_id == assignment.invocation.as_uuid()
+        })
+        .expect("relire le démarrage de la tentative après redémarrage");
+    assert_eq!(started.payload.get("attempt_id"), Some(&json!(attempt)));
+
+    let mut verdicts = events
+        .iter()
+        .filter(|event| event.event_type == "ContractEvaluated");
+    let entry = verdicts.next().expect("verdict d'entrée durable absent");
+    assert_eq!(entry.aggregate_id, run.as_uuid());
+    assert_eq!(entry.payload.get("phase"), Some(&json!("input")));
+    assert_eq!(entry.payload.get("verdict"), Some(&json!("pass")));
+    let completion = verdicts
+        .next()
+        .expect("verdict de clôture durable absent après la remise et le redémarrage");
+    assert!(
+        verdicts.next().is_none(),
+        "un seul verdict par phase attendu"
+    );
+    assert_eq!(completion.aggregate_id, run.as_uuid());
+    assert_eq!(completion.project_id, Some(PROJECT));
+    assert!(entry.sequence < started.sequence && started.sequence < completion.sequence);
+
+    let payload = &completion.payload;
+    assert_eq!(payload.get("phase"), Some(&json!("completion")));
+    assert_eq!(payload.get("definition_node_id"), Some(&json!("develop")));
+    assert_eq!(payload.get("task_id"), Some(&json!(assignment.task)));
+    assert_eq!(
+        payload.get("invocation_id"),
+        Some(&json!(assignment.invocation))
+    );
+    assert_eq!(payload.get("attempt_id"), Some(&json!(attempt)));
+    assert_eq!(
+        payload.get("evaluated_subject_revision"),
+        Some(&json!(started.aggregate_revision))
+    );
+    assert_eq!(payload.get("output_sha256"), Some(&json!(output_sha256)));
+    assert_eq!(payload.get("verdict"), Some(&json!("pass")));
+    for field in [
+        "workflow_version_id",
+        "definition_hash",
+        "effective_bundle_hash",
+    ] {
+        assert_eq!(payload.get(field), prepared_run.get(field), "{field}");
+    }
+    assert_eq!(
+        payload.get("contract_ref"),
+        prepared_run.pointer("/plan/bindings/developer/contracts/0")
+    );
+
+    let (_, _, contract, profile) =
+        fixture_contract_profile(2, FixtureSkillContract::NativeInputAndOutput);
+    assert_eq!(
+        payload.get("execution_versions"),
+        profile.get("execution_versions")
+    );
+    let published_rule = contract
+        .get("rules")
+        .and_then(Value::as_array)
+        .and_then(|rules| {
+            rules
+                .iter()
+                .find(|rule| rule.get("id").and_then(Value::as_str) == Some("output-shape"))
+        })
+        .expect("règle de clôture publiée");
+    let rule_sha256 = canonical_sha256(published_rule).expect("empreinte de la règle publiée");
+    let results = payload
+        .get("rule_results")
+        .and_then(Value::as_array)
+        .expect("résultat des règles de clôture");
+    assert_eq!(results.len(), 1, "seule la règle de clôture est évaluée");
+    let rule = results.first().expect("résultat de la règle de clôture");
+    assert_eq!(rule.get("rule_id"), Some(&json!("output-shape")));
+    assert_eq!(rule.get("rule_sha256"), Some(&json!(rule_sha256)));
+    assert_eq!(rule.get("validator"), Some(&json!("json_schema")));
+    assert_eq!(rule.get("status"), Some(&json!("pass")));
+}
+
 async fn read_run_events(
     client: &UnleashClient,
     prepared: &CommandReceipt,
     through: EventCursor,
 ) -> Vec<EventEnvelope> {
-    let from = prepared.event_cursor;
+    read_publication_events(client, prepared.event_cursor, through)
+        .await
+        .into_iter()
+        .filter(|event| event.aggregate_id == prepared.aggregate_id)
+        .collect()
+}
+
+#[expect(clippy::panic, reason = "Le témoin exige le rejeu du flux courant")]
+async fn read_publication_events(
+    client: &UnleashClient,
+    from: EventCursor,
+    through: EventCursor,
+) -> Vec<EventEnvelope> {
     assert_eq!(from.stream_id, through.stream_id);
     // Garder les événements de cycle de vie du daemon pour atteindre le watermark global.
     let mut stream = client
@@ -2535,9 +2701,11 @@ async fn read_run_events(
                 panic!("rejeu du journal attendu, reçu {frame:?}");
             };
             assert_eq!(cursor.stream_id, through.stream_id);
-            result.extend(events.into_iter().filter(|event| {
-                event.aggregate_id == prepared.aggregate_id && event.sequence <= through.sequence
-            }));
+            result.extend(
+                events
+                    .into_iter()
+                    .filter(|event| event.sequence <= through.sequence),
+            );
             if cursor.sequence >= through.sequence {
                 return result;
             }
