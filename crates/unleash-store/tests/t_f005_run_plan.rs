@@ -940,8 +940,12 @@ fn t_f005_003_choice_waits_for_its_producer() {
         plan.definition_node_id = node.to_owned();
         plan.step_id = StepId::from_u128(step);
         plan.task_id = TaskId::from_u128(task);
-        let mut request =
-            fixture.envelope(number, RUN.as_uuid(), Revision::new(2), "ActivateWorkflowTask");
+        let mut request = fixture.envelope(
+            number,
+            RUN.as_uuid(),
+            Revision::new(2),
+            "ActivateWorkflowTask",
+        );
         request.payload = serde_json::from_value(serde_json::to_value(&plan).unwrap()).unwrap();
         let command = request.command_id;
 
