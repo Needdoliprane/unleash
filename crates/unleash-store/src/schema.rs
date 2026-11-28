@@ -57,6 +57,13 @@ pub(crate) fn inspect(conn: &Connection) -> Result<SchemaState, StoreError> {
     Ok(SchemaState::Current)
 }
 
+pub(crate) fn require_current(conn: &Connection) -> Result<i64, StoreError> {
+    match inspect(conn)? {
+        SchemaState::Empty => Err(unsupported_version(0)),
+        SchemaState::Current => Ok(CURRENT_SCHEMA_VERSION),
+    }
+}
+
 pub(crate) fn initialize(
     tx: &Transaction<'_>,
     cutpoints: &dyn CutpointObserver,

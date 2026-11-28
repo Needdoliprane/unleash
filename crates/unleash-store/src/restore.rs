@@ -20,9 +20,9 @@ use crate::fs_sync::{
     open_private_file, read_private_file_bounded, set_dir_permissions_0700, set_path_permissions,
     sync_parent_dir, write_atomic_durable,
 };
-use crate::migrations::{CURRENT_SCHEMA_VERSION, apply_pending_migrations_for_restore};
 use crate::objects::{object_relative_path, safe_artifact_path};
 use crate::qualification::{apply_and_verify_writer_pragmas, inspect_and_verify_build};
+use crate::schema::{self, CURRENT_SCHEMA_VERSION};
 
 /// État d'une demande de restauration dans `restore_requests` ou le manifeste privé.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1930,7 +1930,14 @@ pub(crate) fn execute_restore_backup(
     req: &RestoreBackupRequest,
     target_config: &StoreConfig,
 ) -> Result<RestoreActivationResult, StoreError> {
-    // Une destination déjà activée est une autorité nouvelle : refuser l'ancienne commande avant tout lookup/allocation.
+    if target_config.max_supported_schema_version != CURRENT_SCHEMA_VERSION {
+        return Err(schema::unsupported_version(
+            target_config.max_supported_schema_version,
+        ));
+    }
+    let val = validate_backup_dir(&req.backup_dir, target_config)?;
+
+    // Refuser l'ancienne lignée avant toute recherche de reçu ou allocation.
     if target_config.db_path.exists() {
         let connection =
             Connection::open_with_flags(&target_config.db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
@@ -1954,7 +1961,6 @@ pub(crate) fn execute_restore_backup(
             }
         }
     }
-    let val = validate_backup_dir(&req.backup_dir, target_config)?;
     if req.target_data_root == req.backup_dir {
         return Err(StoreError::InvalidArgument {
             reason: None,
@@ -2271,15 +2277,9 @@ pub(crate) fn execute_restore_backup(
     )
     .map_err(StoreError::from_rusqlite)?;
     inspect_and_verify_build(&target_conn, &target_config.build_policy)?;
+    // L'activation porte sur le fichier copié, ouvert séparément du snapshot validé.
+    let target_schema_ver = schema::require_current(&target_conn)?;
     let _ = apply_and_verify_writer_pragmas(&target_conn, target_config.busy_timeout_ms)?;
-    let mig_report = apply_pending_migrations_for_restore(
-        &mut target_conn,
-        target_config.max_supported_schema_version,
-        val.backup_id,
-        now_ms,
-        target_config.cutpoints.as_ref(),
-    )?;
-    let target_schema_ver = mig_report.current_version.clamp(1, CURRENT_SCHEMA_VERSION);
 
     let tx = target_conn
         .transaction_with_behavior(TransactionBehavior::Immediate)

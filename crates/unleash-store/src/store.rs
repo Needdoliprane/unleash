@@ -1984,11 +1984,12 @@ impl UnleashStore {
         )
     }
 
-    /// Valide une sauvegarde existante (`ValidateBackup` : manifeste `complete`, `integrity_check`,
-    /// `foreign_key_check` et recalcul SHA-256 de chaque fichier d'objet).
+    /// Valide le manifeste `complete`, le schéma `SQLite` courant, l'intégrité de la base et le
+    /// SHA-256 de chaque fichier d'objet (`ValidateBackup`).
     ///
     /// # Errors
-    /// Retourne [`StoreError::RestoreIncomplete`] ou [`StoreError::EvidenceUnavailable`] en cas de défaut.
+    /// Retourne une erreur de schéma pour un snapshot incompatible, ou une erreur de stockage
+    /// ou de preuve si le contenu de la sauvegarde est incomplet ou altéré.
     pub fn validate_backup(
         backup_dir: &Path,
         config: &StoreConfig,
@@ -2014,8 +2015,8 @@ impl UnleashStore {
     /// Exécute le protocole offline conservateur de restauration (`RestoreBackup`).
     ///
     /// # Errors
-    /// Retourne [`StoreError::RestorationBlocked`] si un ancien exécuteur n'est pas neutralisé ou
-    /// [`StoreError::RestoreIncomplete`] si la sauvegarde est invalide.
+    /// Retourne une erreur de validation avant toute écriture si la sauvegarde est invalide,
+    /// ou [`StoreError::RestorationBlocked`] si un ancien exécuteur n'est pas neutralisé.
     #[expect(
         clippy::needless_pass_by_value,
         reason = "API publique de bascule offline : consomme RestoreBackupRequest et StoreConfig cible"
