@@ -132,6 +132,7 @@ impl UnleashStore {
     }
 }
 
+#[derive(Clone, Copy)]
 enum RecoveryEvent {
     Started { previous_mode: DaemonMode },
     Ready { started_event_id: Uuid },
@@ -215,8 +216,8 @@ fn append_recovery_event(
         ],
     )?;
     let sequence = Sequence::new(u64::try_from(tx.last_insert_rowid()).unwrap_or(1));
-    let timestamp = DateTime::<Utc>::from_timestamp_millis(now_ms.as_i64())
-        .unwrap_or(DateTime::UNIX_EPOCH);
+    let timestamp =
+        DateTime::<Utc>::from_timestamp_millis(now_ms.as_i64()).unwrap_or(DateTime::UNIX_EPOCH);
     Ok(EventEnvelope {
         event_id,
         stream_id: row.stream_id,
