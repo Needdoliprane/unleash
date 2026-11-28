@@ -875,8 +875,12 @@ fn seed_frozen_catalogue(config: StoreConfig, contract_version: u64) -> FrozenCa
     let actor = ActorId::new(format!("uid:{}", effective_uid())).expect("acteur local de fixture");
     let (fixture, _, _) = workflow_run::prepare(config, actor.clone(), AgentLevel::N, |_, _, _| {});
     let (draft_digest, normalized) = seed_contract_draft(&fixture.store, &actor);
-    let (role, skill, [contract, _]) =
-        publish_contract_fixture(&fixture, &actor, FixtureSkillContract::Embedded, contract_version);
+    let (role, skill, [contract, _]) = publish_contract_fixture(
+        &fixture,
+        &actor,
+        FixtureSkillContract::Embedded,
+        contract_version,
+    );
     fixture
         .store
         .shutdown()
