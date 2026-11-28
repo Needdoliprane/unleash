@@ -211,7 +211,7 @@ pub enum StoreCutpoint {
     C10cAfterDeletingIntent,
     /// Après `unlink` et `sync_dir`, avant `tombstone/completed` (`C10d`).
     C10dAfterUnlinkSyncBeforeTombstone,
-    /// Pendant une migration de schéma (`C11`).
+    /// Après création du schéma `SQLite` neuf, avant son engagement (`C11`).
     C11MigrationInProgress,
     /// Après acquisition de `backup_barrier` durable (`C11a`).
     C11aAfterBackupBarrier,
@@ -386,7 +386,7 @@ pub struct StoreConfig {
     pub default_receipt_retention_days: u32,
     /// Horloge incertaine suspendant les purges automatiques.
     pub clock_uncertain: Arc<AtomicBool>,
-    /// Version maximale de schéma supportée par ce binaire (pour tester les anciens binaires).
+    /// Version attendue par les anciennes fixtures. Seul le schéma courant est accepté.
     pub max_supported_schema_version: i64,
     /// Politique de qualification du build `SQLite`.
     pub build_policy: SqliteBuildPolicy,
@@ -448,7 +448,7 @@ impl StoreConfig {
             min_free_space_bytes: DEFAULT_MIN_FREE_SPACE_BYTES,
             default_receipt_retention_days: DEFAULT_RECEIPT_RETENTION_DAYS,
             clock_uncertain: Arc::new(AtomicBool::new(false)),
-            max_supported_schema_version: crate::migrations::CURRENT_SCHEMA_VERSION,
+            max_supported_schema_version: crate::schema::CURRENT_SCHEMA_VERSION,
             build_policy: SqliteBuildPolicy::default(),
             clock: Arc::new(SystemUtcClock),
             monotonic_clock: Arc::new(SystemMonotonicClock::new()),
