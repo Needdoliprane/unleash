@@ -14,6 +14,7 @@ use unleash_protocol::{ErrorCode, MAX_FRAME_BYTES, ReasonCode, RetryClass};
 
 const COMMAND_ID: &str = "11111111-2222-4333-8444-555555555555";
 const AGGREGATE: &str = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+const PAUSE_PAYLOAD: &str = r#"{"reason":"résumé éclairé\nseconde ligne","weight":3}"#;
 
 // T-F015-003 / AC-F015-003 / REQ-CLI-003 — même command_id, même charge utile :
 // un seul effet, le même reçu ; l'acceptation reste distincte du travail terminé.
@@ -21,11 +22,7 @@ const AGGREGATE: &str = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
 fn t_f015_003_op_replays_same_command_id() {
     let daemon = TestDaemon::start();
     let payload = daemon.dir().join("payload.json");
-    fs::write(
-        &payload,
-        r#"{"reason":"résumé éclairé\nseconde ligne","weight":3}"#,
-    )
-    .unwrap();
+    fs::write(&payload, PAUSE_PAYLOAD).unwrap();
     let payload_argument = format!("@{}", payload.display());
     let authority_generation = daemon.authority_generation().to_string();
     let arguments = [
@@ -65,7 +62,9 @@ fn t_f015_003_op_replays_same_command_id() {
         Some(COMMAND_ID)
     );
     assert_eq!(
-        first_document.pointer("/receipt/state").and_then(Value::as_str),
+        first_document
+            .pointer("/receipt/state")
+            .and_then(Value::as_str),
         Some("accepted"),
         "une acceptation explicite n'est pas un travail terminé"
     );

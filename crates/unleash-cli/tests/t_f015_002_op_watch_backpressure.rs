@@ -231,14 +231,19 @@ fn t_f015_002_op_watch_resumes_nonblocking_stdout() -> Result<(), Box<dyn Error>
     assert_eq!(delivered.get("kind"), Some(&json!("event")));
     assert_eq!(delivered.get("cursor"), Some(&json!(cursor)));
     assert!(
-        delivered.pointer("/event/payload/text").and_then(Value::as_str) == Some(payload.as_str()),
+        delivered
+            .pointer("/event/payload/text")
+            .and_then(Value::as_str)
+            == Some(payload.as_str()),
         "la ligne reprise doit porter les octets de l'événement d'origine"
     );
 
     drop(output);
     daemon.emit_event("WatchFixture", json!({"text": "sortie fermée"}));
     assert_eq!(
-        watch.wait_for_exit("la fermeture de stdout doit terminer watch")?.code(),
+        watch
+            .wait_for_exit("la fermeture de stdout doit terminer watch")?
+            .code(),
         Some(0)
     );
     assert_eq!(fcntl_getfl(&writer)?, writer_flags);
