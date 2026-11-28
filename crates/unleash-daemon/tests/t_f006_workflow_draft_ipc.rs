@@ -1077,6 +1077,112 @@ async fn t_f006_validation_compiles_against_published_catalogue() {
     }
 }
 
+// T-F006-003 / REQ-COMP-003 / REQ-COMP-010 : diagnostic local de la révision sauvegardée.
+#[tokio::test]
+async fn t_f006_003_validation_persists_unknown_node_after_save() {
+    const DAEMON_TIMEOUT: Duration = Duration::from_secs(15);
+
+    let rendezvous = local_test_dir("f006-unknown-node-rdv").unwrap();
+    tokio::fs::set_permissions(rendezvous.path(), std::fs::Permissions::from_mode(0o700))
+        .await
+        .unwrap();
+    let data = local_test_dir("f006-unknown-node-data").unwrap();
+    let publication = validation_store_config(data.path());
+    let (project, _) =
+        tokio::task::spawn_blocking(move || prepare_published_validation_catalogue(publication))
+            .await
+            .unwrap();
+
+    let mut definition = canonical_workflow_fixture();
+    *definition.pointer_mut("/bindings/developer/role/version").unwrap() = json!(1);
+    *definition.pointer_mut("/completion/success_when").unwrap() =
+        json!({"op": "eq", "path": "/results/develop/status", "value": "succeeded"});
+    let original_text = serde_json::to_string(&definition).unwrap();
+    *definition.pointer_mut("/completion/success_when/path").unwrap() =
+        json!("/results/missing-step/status");
+    let saved_text = serde_json::to_string(&definition).unwrap();
+    let saved_digest = Sha256Digest::from_bytes(saved_text.as_bytes());
+
+    let config = DaemonConfig {
+        data_root: Some(data.path().to_path_buf()),
+        rendezvous_dir: Some(rendezvous.path().to_path_buf()),
+        ..DaemonConfig::default()
+    };
+    let start_daemon = || tokio::time::timeout(DAEMON_TIMEOUT, start(config.clone()));
+    let (daemon, mut client) = start_daemon().await.unwrap();
+    let lineage = client.hello().authority_generation;
+    let draft = create_validation_text_draft(&mut client, project, &original_text).await;
+    let save = CommandEnvelope {
+        protocol_version: ProtocolVersion,
+        request_id: RequestId::from_u128(0x6731),
+        command_id: CommandId::from_u128(0x6731),
+        authority_generation: lineage,
+        actor_ref: None,
+        project_id: Some(project),
+        aggregate_id: draft.aggregate_id,
+        expected_revision: draft.new_revision,
+        command_type: "SaveWorkflowDraft".to_owned(),
+        payload: Map::from_iter([("text".to_owned(), json!(&saved_text))]),
+    };
+    let saved = client.send_command(&save).await.unwrap();
+    assert_eq!(saved.state, ReceiptState::Completed);
+    assert_eq!(saved.new_revision, Revision::new(2));
+
+    let validate = CommandEnvelope {
+        request_id: RequestId::from_u128(0x6732),
+        command_id: CommandId::from_u128(0x6732),
+        aggregate_id: uuid::Uuid::from_u128(0x6732),
+        expected_revision: Revision::INITIAL,
+        command_type: "ValidateWorkflowDraft".to_owned(),
+        payload: Map::from_iter([
+            ("draft_id".to_owned(), json!(draft.aggregate_id)),
+            ("draft_revision".to_owned(), json!(saved.new_revision)),
+            ("catalogue_snapshot_ref".to_owned(), Value::Null),
+        ]),
+        ..save
+    };
+    let mut query = validation_report_query(project, validate.aggregate_id, 0x6733);
+    let response = validate_and_read_report(&mut client, &validate, &query).await;
+    let cursor = response.watermark.unwrap();
+    let report: WorkflowValidationProjection = serde_json::from_value(response.result).unwrap();
+    assert_eq!(report.validation_report_id, validate.aggregate_id);
+    assert_eq!(report.project_id, project);
+    assert_eq!(report.draft_id.as_uuid(), draft.aggregate_id);
+    assert_eq!(report.draft_revision, saved.new_revision);
+    assert_eq!(report.draft_digest, saved_digest);
+    assert_eq!(report.status, WorkflowValidationStatus::Invalid);
+    assert!(report.normalized_digest.is_none());
+    assert!(!report.diagnostics_truncated);
+    assert_eq!(report.diagnostics.len(), 1);
+    let diagnostic = report.diagnostics.first().unwrap();
+    assert_eq!(diagnostic.code, "UnknownNode");
+    assert_eq!(diagnostic.severity, WorkflowDiagnosticSeverity::Error);
+    assert_eq!(diagnostic.pointer, "/completion/success_when/path");
+    let related = diagnostic.related_node_ids.as_deref().unwrap();
+    assert_eq!(related, ["missing-step".to_owned()].as_slice());
+
+    drop(client);
+    tokio::time::timeout(DAEMON_TIMEOUT, daemon.shutdown_graceful("restart F006"))
+        .await
+        .unwrap()
+        .unwrap();
+    drop(daemon);
+    let (daemon, mut client) = start_daemon().await.unwrap();
+    assert_eq!(client.hello().authority_generation, lineage);
+    query.request_id = RequestId::from_u128(0x6734);
+    let response = client.query(&query).await.unwrap();
+    let reopened: WorkflowValidationProjection = serde_json::from_value(response.result).unwrap();
+    assert_eq!(reopened, report);
+    let reopened_cursor = response.watermark.unwrap();
+    assert_eq!(reopened_cursor.stream_id, cursor.stream_id);
+    assert!(reopened_cursor.sequence >= cursor.sequence);
+    drop(client);
+    tokio::time::timeout(DAEMON_TIMEOUT, daemon.shutdown_graceful("stop F006"))
+        .await
+        .unwrap()
+        .unwrap();
+}
+
 #[expect(
     clippy::unwrap_used,
     reason = "Le profil et la règle de la fixture doivent être canoniques"
