@@ -747,10 +747,29 @@ async fn acquire_git_fixture_lease(
 }
 
 // T-F010-006 / REQ-GIT-005, REQ-GIT-006 — le writer revalide le bail au dispatch.
-#[tokio::test]
-async fn t_f010_006_dispatch_requires_current_ref_lease() {
+#[test]
+fn t_f010_006_dispatch_requires_current_ref_lease() {
     let dir = local_test_dir("f010-dispatch-lease").unwrap();
-    let fixture = open_git_journal_fixture(dir.path(), 0xf010_0006).await;
+    // La fermeture du writer est bloquante. La fixture survit au runtime même en cas de panique.
+    let fixture;
+    let (released_action, lease, receipt) = {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        fixture = runtime.block_on(open_git_journal_fixture(dir.path(), 0xf010_0006));
+        runtime.block_on(dispatch_after_ref_lease_reassignment(&fixture))
+    };
+    let reopened = Arc::try_unwrap(fixture.store)
+        .unwrap()
+        .restart_same_lineage()
+        .unwrap();
+    assert_reopened_ref_dispatch(&reopened, released_action, &lease, &receipt);
+}
+
+async fn dispatch_after_ref_lease_reassignment(
+    fixture: &GitJournalFixture,
+) -> (ActionId, ResourceLeaseRecord, ActionReceipt) {
     let mut action_a = fixture.intent.clone();
     let mut action_b = fixture.intent.clone();
     action_b.action_id = fixture.ids.new_action_id();
@@ -825,17 +844,7 @@ async fn t_f010_006_dispatch_requires_current_ref_lease() {
         receipt.output_digest,
         Some(Sha256Digest::from_bytes(GIT_VERB.as_bytes()))
     );
-    drop(broker);
-    drop(journal);
-    tokio::task::spawn_blocking(move || {
-        let reopened = Arc::try_unwrap(fixture.store)
-            .unwrap()
-            .restart_same_lineage()
-            .unwrap();
-        assert_reopened_ref_dispatch(&reopened, decision_a.action_id, &lease_b, &receipt);
-    })
-    .await
-    .unwrap();
+    (decision_a.action_id, lease_b, receipt)
 }
 
 fn assert_reopened_ref_dispatch(
