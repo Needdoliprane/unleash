@@ -19,15 +19,17 @@ mod workflow_run;
 
 use serde_json::{Value, json};
 use unleash_domain::{
-    ActorId, AgentLevel, AttemptId, InvocationId, RequestId, Revision, Sha256Digest, StepId,
-    TaskId, TimestampMs,
+    ActorId, AgentLevel, AttemptId, InvocationId, ProjectId, RequestId, Revision, Sha256Digest,
+    StepId, TaskId, TimestampMs,
 };
 use unleash_protocol::{ReceiptState, canonical_sha256, canonicalize_to_vec};
 use unleash_store::{
     AdmissionCommit, AdmissionDecision, AdmissionEligibilityObservation, AdmissionOutcome,
-    AdmissionUnit, AdmissionUrgency, CommitOutcome, CutpointObserver, ExecutionPoolParams,
-    InitialContextPlan, PreparedTaskAssignment, StoreConfig, StoreCutpoint, StoreError,
-    UnleashStore, WriteCriticality,
+    AdmissionUnit, AdmissionUrgency, AggregateKind, CallerAuthority, CommandMutation,
+    CommitCommandRequest, CommitOutcome, ConfiguredProviderProfile, CutpointObserver,
+    ExecutionPoolParams, InitialContextPlan, PreparedTaskAssignment, ProviderProfileConfiguration,
+    ProviderProfilePreparation, StoreConfig, StoreCutpoint, StoreError, UnleashStore,
+    WorkflowValidationRegistryScope, WriteCriticality,
 };
 use unleash_testkit::local_test_dir;
 use uuid::Uuid;
@@ -725,6 +727,265 @@ fn t_f005_001_prepares_the_pinned_task_for_its_admitted_attempt() {
     let after_claim = store.execution_admission_snapshot(pool).unwrap();
     assert_eq!(after_claim.pool.current_occupation, 1);
     assert_eq!(after_claim.active, before_claim.active);
+}
+
+#[test]
+fn t_f005_001_resolves_the_committed_entry_skill_for_the_worker() {
+    for entry_skill_available in [true, false] {
+        let directory = local_test_dir("f005-entry-skill-claim").unwrap();
+        let (fixture, project, skill_bytes, admission) =
+            admit_task_with_published_entry_skill(StoreConfig::new(directory.path()));
+        let store = &fixture.store;
+        let pool = store.global_execution_pool_id().unwrap();
+        let before = store.execution_admission_snapshot(pool).unwrap();
+        assert_eq!(before.pool.current_occupation, 1);
+        assert_eq!(before.active[0].reservation_id, admission.reservation_id);
+        assert_eq!(before.active[0].unit, admission.unit);
+        let expected_hash = Sha256Digest::from_bytes(&skill_bytes);
+
+        if entry_skill_available {
+            let attempt = admission.attempt_id.unwrap();
+            let (preparation, _) = store.claim_invocation_worker(admission).unwrap();
+            assert_eq!(preparation.attempt_id, attempt);
+            let task = preparation.workflow_task().unwrap();
+            assert_eq!(task.run_id(), workflow_run::RUN);
+            let entry_skill = task.entry_skill().unwrap();
+            let pin = entry_skill.pin();
+            assert_eq!(pin.entry_kind, "skill");
+            assert_eq!(pin.entry_id.as_str(), "skill.fixture");
+            assert_eq!(pin.scope, WorkflowValidationRegistryScope::Project(project));
+            assert_eq!(pin.version, 1);
+            assert_eq!(pin.registry_version_id.as_str(), "skill-v1");
+            assert_eq!(pin.content_hash, expected_hash);
+            assert_eq!(entry_skill.bytes(), skill_bytes.as_slice());
+        } else {
+            let reference =
+                fixture.retain_object(&skill_bytes, "registry_version", "skill-v1", "content_hash");
+            assert_eq!(
+                store
+                    .retire_owned_object_reference(reference, "fixture: retained skill unavailable")
+                    .unwrap(),
+                1
+            );
+            assert_eq!(
+                store.read_verified_object_bytes(expected_hash).unwrap(),
+                skill_bytes
+            );
+            assert!(
+                store
+                    .read_workflow_validation_registry_entries(project)
+                    .unwrap()
+                    .iter()
+                    .any(|entry| entry.registry_version_id.as_str() == "skill-v2")
+            );
+            assert!(matches!(
+                store.claim_invocation_worker(admission),
+                Err(StoreError::EvidenceUnavailable(_))
+            ));
+        }
+
+        let after = store.execution_admission_snapshot(pool).unwrap();
+        assert_eq!(after.pool.current_occupation, 1);
+        assert_eq!(after.active, before.active);
+        fixture.store.shutdown().unwrap();
+    }
+}
+
+fn admit_task_with_published_entry_skill(
+    config: StoreConfig,
+) -> (Fixture, ProjectId, Vec<u8>, AdmissionCommit) {
+    let mut skill = Value::Null;
+    let (fixture, create, caller) = workflow_run::prepare_with_entry_documents(
+        config,
+        ActorId::new("user:fixture-owner").unwrap(),
+        AgentLevel::N,
+        |_, scope, project| {
+            *scope.pointer_mut("/scopes/implementation").unwrap() =
+                json!({"scope_id": project, "scope_revision": 1});
+        },
+        |published_skill, _| skill.clone_from(published_skill),
+    );
+    let store = &fixture.store;
+    let run = workflow_run::RUN;
+    let project = create.project_id.unwrap();
+    let skill_bytes = canonicalize_to_vec(&skill).unwrap();
+    store
+        .create_prepared_workflow_run(create, caller.clone())
+        .unwrap();
+    let plan = store
+        .get_run_snapshot(run, project, None)
+        .unwrap()
+        .value
+        .plan
+        .unwrap();
+    assert_eq!(
+        plan.pointer("/bindings/developer/entry_skill"),
+        Some(&json!({
+            "registry_version_id": "skill-v1",
+            "content_hash": Sha256Digest::from_bytes(&skill_bytes),
+            "scope": {"kind": "project", "owner_id": project}
+        }))
+    );
+    store
+        .start_prepared_workflow_run(
+            fixture.envelope(23, run.as_uuid(), Revision::new(1), "StartRun"),
+            caller.clone(),
+        )
+        .unwrap();
+    let invocation = queue_published_entry_task(&fixture, &caller);
+    let admission = admit_workflow_invocation(&fixture, invocation);
+
+    skill["version"] = json!(2);
+    let later_hash = workflow_run::publish_scoped_fixture_version(
+        &fixture,
+        caller.actor_id.as_str(),
+        "skill",
+        ("project", &project.to_string()),
+        "skill.fixture",
+        ("skill-v2", 2),
+        &skill,
+    );
+    assert_ne!(later_hash, Sha256Digest::from_bytes(&skill_bytes));
+    (fixture, project, skill_bytes, admission)
+}
+
+fn queue_published_entry_task(fixture: &Fixture, caller: &CallerAuthority) -> InvocationId {
+    let store = &fixture.store;
+    let run = workflow_run::RUN;
+    let (task, step, scope, trigger): (String, String, String, String) = store
+        .read_snapshot(|db, _| {
+            Ok(db.query_row(
+                "SELECT t.task_id,t.step_id,t.scope_id,e.event_id
+                   FROM tasks t JOIN events e ON e.aggregate_id=t.run_id
+                    AND e.event_type='NodeActivated'
+                    AND json_extract(e.payload_json,'$.task_id')=t.task_id
+                  WHERE t.run_id=?1",
+                [run.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )?)
+        })
+        .unwrap();
+    let agent = Uuid::from_u128(0x5102);
+    let mut create = fixture.envelope(24, agent, Revision::INITIAL, "CreateAgent");
+    create.payload = serde_json::from_value(json!({
+        "mission_id": fixture.mission, "mission_revision": 1, "task_id": task, "task_revision": 1
+    }))
+    .unwrap();
+    store.create_agent_from_task(create, caller.clone()).unwrap();
+    let (assignment, session): (String, String) = store
+        .read_snapshot(|db, _| {
+            Ok(db.query_row(
+                "SELECT a.assignment_id,s.session_id
+                   FROM mission_assignments a JOIN sessions s ON s.agent_id=a.agent_id
+                  WHERE a.mission_id=?1 AND a.agent_id=?2 AND a.role_version_id='role-v1'",
+                [fixture.mission.to_string(), agent.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?)
+        })
+        .unwrap();
+    let profile = configured_entry_task_profile(fixture, caller);
+    let (context_plan, context) = initial_context_fixture(store, &session, &[]);
+    store
+        .publish_initial_context(context_plan, &context, vec![])
+        .unwrap();
+    let policy_hash = Sha256Digest::from_bytes(b"entry task fixture model policy");
+    let bundle = json!({
+        "schema_version": 1, "agent_id": agent, "session_id": session, "trigger_event_id": trigger,
+        "mission_id": fixture.mission, "run_id": run, "step_id": step, "task_id": task,
+        "role_version_id": "role-v1", "workflow_version_id": workflow_run::PUBLISHED,
+        "contract_version_ids": ["contract-v1"],
+        "requested_model_profile_version_id": profile.profile_version_ref,
+        "requested_model_profile_digest": profile.configuration_digest,
+        "allowed_model_policy_hash": policy_hash, "scope_id": scope, "scope_revision": 1,
+        "initial_context_manifest_id": context_plan.manifest_id,
+    });
+    let invocation = InvocationId::from_u128(0x5103);
+    let preparation = PreparedTaskAssignment {
+        daemon_epoch: context_plan.daemon_epoch,
+        assignment_id: assignment.parse().unwrap(),
+        assignment_epoch: 1,
+        assignment_revision: Revision::new(1),
+        trigger_event_id: trigger.parse().unwrap(),
+        effective_bundle_hash: canonical_sha256(&bundle).unwrap(),
+        invocation_id: invocation,
+    };
+    let mut assign = fixture.envelope(26, task.parse().unwrap(), Revision::new(1), "AssignTask");
+    assign.payload.insert("agent_id".to_owned(), json!(agent));
+    store
+        .publish_effective_task_bundle(assign.clone(), caller.clone(), preparation, &bundle)
+        .unwrap();
+    let assigned = store.assign_published_task(assign, caller.clone()).unwrap();
+    assert!(matches!(assigned, CommitOutcome::Committed(_)));
+    assert_eq!(
+        assigned.receipt().result_ref.as_deref(),
+        Some(format!("invocation:{invocation}").as_str())
+    );
+    invocation
+}
+
+fn configured_entry_task_profile(
+    fixture: &Fixture,
+    caller: &CallerAuthority,
+) -> ConfiguredProviderProfile {
+    let profile_id = Uuid::from_u128(0x5104);
+    let mut envelope = fixture.envelope(25, profile_id, Revision::INITIAL, "SetProviderProfile");
+    envelope.actor_ref = Some(caller.actor_id.to_string());
+    envelope.payload = serde_json::from_value(json!({
+        "provider_kind": "lmstudio",
+        "dialect": {"kind": "openai_chat_completions", "version": 1},
+        "endpoint": "http://127.0.0.1:9/v1", "model": "entry-task-fixture",
+        "locality": "local_only", "server_management": "user_managed", "auth": {"kind": "none"},
+        "pricing": {"kind": "none_local"}, "declared_capabilities": ["text"],
+        "limits": {"max_inflight": 1, "connect_timeout_ms": 2000, "queue_timeout_ms": 1000,
+                   "load_timeout_ms": 180_000, "first_token_timeout_ms": 60_000,
+                   "generation_timeout_ms": 300_000}
+    }))
+    .unwrap();
+    let configuration = ProviderProfileConfiguration {
+        schema_version: 1,
+        profile_id,
+        profile_version: 1,
+        project_id: envelope.project_id,
+        payload: serde_json::from_value(Value::Object(envelope.payload.clone())).unwrap(),
+        secret_binding: None,
+        catalog_binding: None,
+    };
+    let bytes = canonicalize_to_vec(&configuration).unwrap();
+    fixture.retain_object(
+        &bytes,
+        "entry_task_fixture",
+        &profile_id.to_string(),
+        "configuration",
+    );
+    fixture
+        .store
+        .commit_command(CommitCommandRequest {
+            actor_id: caller.actor_id.clone(),
+            envelope,
+            target_aggregate: AggregateKind::ProviderProfile,
+            operation_id: None,
+            receipt_state: ReceiptState::Completed,
+            result_ref: None,
+            retention_days_override: None,
+            fence_assertion: None,
+            mutation: CommandMutation::SetProviderProfile {
+                caller: caller.clone(),
+                preparation: Box::new(ProviderProfilePreparation {
+                    configuration,
+                    content_object_hash: Sha256Digest::from_bytes(&bytes),
+                }),
+            },
+            events: vec![],
+            capacity_reservations: vec![],
+            budget_reservations: vec![],
+        })
+        .unwrap();
+    fixture
+        .store
+        .resolve_provider_profile_snapshot(profile_id, 1)
+        .unwrap()
+        .value
+        .unwrap()
 }
 
 #[test]
