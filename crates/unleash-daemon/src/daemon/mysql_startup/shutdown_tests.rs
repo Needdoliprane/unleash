@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 //! T-F002-001 / REQ-PERSIST-001. Shutdown deadlines and ownership of admitted connections.
-#![expect(clippy::unwrap_used, reason = "Fixture setup and assertions")]
 
 use std::future::{Future, poll_fn};
 use std::path::{Path, PathBuf};

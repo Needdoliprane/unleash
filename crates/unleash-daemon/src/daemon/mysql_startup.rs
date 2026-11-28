@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Private startup for the qualified MySQL fixture. The session stays with its socket owner.
+//! Private startup for the qualified `MySQL` fixture. The session stays with its socket owner.
 
 #[cfg(test)]
 mod shutdown_tests;

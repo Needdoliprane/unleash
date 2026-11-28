@@ -29,16 +29,14 @@ use super::{
     WorkerLaunchError, WorkerPermitExpectation, collect_owned_invocation_output, encode_frame,
     encode_worker_permit, evaluate_owned_invocation_output, prepare_frame,
 };
+use crate::start_assignment_tests::workflow_run::{
+    self,
+    workflow_task::{Fixture, VERSION, initial_context_fixture},
+};
 use crate::worker_shutdown_tests::{
     admission_fixture::{POOL, observe},
     worker_admission_fixture::admit_worker_fixture,
 };
-
-#[allow(dead_code, reason = "Shared with the Store and IPC workflow fixtures")]
-#[path = "../../../unleash-store/tests/support/workflow_run.rs"]
-mod workflow_run;
-
-use workflow_run::workflow_task::{Fixture, VERSION, initial_context_fixture};
 
 const OUTPUT_JSON: &str = " {\r\n  \"bulk\": true,\r\n  \"nom\": \"été\"\r\n}\r\n";
 
@@ -193,7 +191,10 @@ fn t_f005_001_delivers_pinned_task_after_activation() {
     assert!(result.is_ok(), "task permit refused: {result:?}");
     let ready = worker_reply(version, "ready", &binding);
     let mut activated = worker_reply(version, "activated", &binding);
-    activated["workflow_task_digest"] = json!(expected_digest);
+    activated
+        .as_object_mut()
+        .unwrap()
+        .insert("workflow_task_digest".into(), json!(expected_digest));
     assert_eq!(replies, vec![ready.clone(), activated]);
     assert_worker_confirmation(&replies, expectation);
 
@@ -209,7 +210,10 @@ fn t_f005_001_delivers_pinned_task_after_activation() {
     assert_eq!(replies, vec![ready.clone()]);
 
     let mut unrecognized_work = work;
-    unrecognized_work["latest_version"] = json!(true);
+    unrecognized_work
+        .as_object_mut()
+        .unwrap()
+        .insert("latest_version".into(), json!(true));
     let (invalid, replies) = run_fixture_worker(
         &bootstrap,
         &task_permit(version, &binding, &unrecognized_work),
@@ -286,8 +290,15 @@ fn t_f005_001_delivers_pinned_skill_after_activation() {
     let (result, replies) = run_fixture_worker(&bootstrap, &permit);
     assert!(result.is_ok(), "skill permit refused: {result:?}");
     let mut activated = worker_reply(version, "activated", &binding);
-    activated["workflow_task_digest"] = json!(canonical_sha256(&work).unwrap());
-    activated["entry_skill_pin_digest"] = json!(canonical_sha256(&expected_pin).unwrap());
+    let fields = activated.as_object_mut().unwrap();
+    fields.insert(
+        "workflow_task_digest".into(),
+        json!(canonical_sha256(&work).unwrap()),
+    );
+    fields.insert(
+        "entry_skill_pin_digest".into(),
+        json!(canonical_sha256(&expected_pin).unwrap()),
+    );
     assert_eq!(
         replies,
         [worker_reply(version, "ready", &binding), activated]
@@ -345,7 +356,13 @@ fn assert_fixture_skill_output(
     config.min_free_space_bytes = 64 * 1024 * 1024;
     let (fixture, project, skill_json, admission) = prepare_skill_activation(
         config,
-        |workflow| workflow["body"]["inputs"] = json!({"text": "abc"}),
+        |workflow| {
+            workflow
+                .get_mut("body")
+                .and_then(Value::as_object_mut)
+                .unwrap()
+                .insert("inputs".into(), json!({"text": "abc"}));
+        },
         |skill, profile| configure_fixture_output_contract(skill, profile, rule),
     );
     let store = Arc::new(fixture.store);
@@ -368,18 +385,22 @@ fn assert_fixture_skill_output(
 
     let received = read_worker_message(&permit);
     assert_eq!(
-        received["entry_skill"]["pin"]["registry_version_id"],
-        "skill-v1"
+        received
+            .pointer("/entry_skill/pin/registry_version_id")
+            .and_then(Value::as_str),
+        Some("skill-v1")
     );
     assert_eq!(
-        received["entry_skill"]["bundle_json"].as_str(),
+        received
+            .pointer("/entry_skill/bundle_json")
+            .and_then(Value::as_str),
         Some(skill_json.as_str())
     );
     assert_fixture_output_contract(&store, project, &received, rule);
-    let input = &received["workflow_task"]["inputs"];
+    let input = received.pointer("/workflow_task/inputs").unwrap();
     assert_eq!(input, &json!({"text": "abc"}));
     // The fixture produces a result for the confirmed permit on the inherited channel.
-    let length = input["text"].as_str().unwrap().len();
+    let length = input.get("text").and_then(Value::as_str).unwrap().len();
     let output_json = json!({"length": encode_length(length)}).to_string();
     let frame = encode_frame(&WorkerOutputFrame::OutputCandidate {
         wire_version: activated.wire_version,
@@ -433,7 +454,10 @@ fn configure_fixture_output_contract(skill: &mut Value, profile: &mut Value, rul
         "canonicalization": "RFC8785",
         "input_schema_sha256": canonical_sha256(&input).unwrap().hex(),
         "output_schema_sha256": canonical_sha256(&output).unwrap().hex(),
-        "required_rules": [{"id": rule["id"], "sha256": canonical_sha256(rule).unwrap().hex()}],
+        "required_rules": [{
+            "id": rule.get("id").unwrap(),
+            "sha256": canonical_sha256(rule).unwrap().hex()
+        }],
         "allowed_extension_validators": [],
         "execution_versions": {
             "compiler": {"id": "workflow-compiler", "version": 1},
@@ -441,10 +465,14 @@ fn configure_fixture_output_contract(skill: &mut Value, profile: &mut Value, rul
             "validator_catalog": {"id": "validator-catalog", "version": 2}
         }
     });
-    let _ = skill.as_object_mut().unwrap().remove("contract_profile");
-    skill["input_schema"] = input;
-    skill["output_schema"] = output;
-    skill["contract"] = json!({"contract_id": "contract.fixture", "version": 1, "rules": [rule]});
+    let fields = skill.as_object_mut().unwrap();
+    let _ = fields.remove("contract_profile");
+    fields.insert("input_schema".into(), input);
+    fields.insert("output_schema".into(), output);
+    fields.insert(
+        "contract".into(),
+        json!({"contract_id": "contract.fixture", "version": 1, "rules": [rule]}),
+    );
 }
 
 fn assert_fixture_output_contract(
@@ -453,8 +481,9 @@ fn assert_fixture_output_contract(
     permit: &Value,
     rule: &Value,
 ) {
-    let contract = permit["workflow_task"]["contract_version_id"]
-        .as_str()
+    let contract = permit
+        .pointer("/workflow_task/contract_version_id")
+        .and_then(Value::as_str)
         .unwrap();
     assert_eq!(contract, "contract-v1");
     let pin = store
@@ -469,17 +498,24 @@ fn assert_fixture_output_contract(
     assert_eq!(pin.version, 1);
     let bytes = store.read_verified_object_bytes(pin.content_hash).unwrap();
     let profile: Value = serde_json::from_slice(&bytes).unwrap();
-    let skill: Value =
-        serde_json::from_str(permit["entry_skill"]["bundle_json"].as_str().unwrap()).unwrap();
-    assert_eq!(skill["contract"]["rules"], json!([rule]));
-    let schema_digest = canonical_sha256(&skill["output_schema"]).unwrap().hex();
-    let rule_digest = canonical_sha256(&skill["contract"]["rules"][0])
+    let bundle = permit
+        .pointer("/entry_skill/bundle_json")
+        .and_then(Value::as_str)
+        .unwrap();
+    let skill: Value = serde_json::from_str(bundle).unwrap();
+    let rules = skill.pointer("/contract/rules").unwrap();
+    assert_eq!(rules, &json!([rule]));
+    let schema_digest = canonical_sha256(skill.get("output_schema").unwrap())
         .unwrap()
         .hex();
-    assert_eq!(profile["output_schema_sha256"], json!(schema_digest));
+    let rule_digest = canonical_sha256(rules.get(0).unwrap()).unwrap().hex();
     assert_eq!(
-        profile["required_rules"],
-        json!([{"id": rule["id"], "sha256": rule_digest}])
+        profile.get("output_schema_sha256"),
+        Some(&json!(schema_digest))
+    );
+    assert_eq!(
+        profile.get("required_rules"),
+        Some(&json!([{"id": rule.get("id").unwrap(), "sha256": rule_digest}]))
     );
 }
 
@@ -512,7 +548,10 @@ fn prepare_skill_activation(
         },
         |entry, profile| {
             customize_contract(entry, profile);
-            entry["name"] = json!("Résumer le texte d’été");
+            entry
+                .as_object_mut()
+                .unwrap()
+                .insert("name".into(), json!("Résumer le texte d’été"));
             skill.clone_from(entry);
         },
     );
@@ -537,7 +576,7 @@ fn prepare_skill_activation(
     let assign = publish_skill_task_bundle(&fixture, &caller);
     let admission = assign_and_admit_task(&fixture, assign, caller.clone());
 
-    skill["version"] = json!(2);
+    skill.as_object_mut().unwrap().insert("version".into(), json!(2));
     let later_hash = workflow_run::publish_scoped_fixture_version(
         &fixture,
         caller.actor_id.as_str(),
@@ -754,7 +793,7 @@ fn register_later_task_definition(fixture: &Fixture) {
         .read_verified_object_bytes(fixture.plan.definition_hash)
         .unwrap();
     let mut v2: Value = serde_json::from_slice(&v1).unwrap();
-    v2["version"] = json!(2);
+    v2.as_object_mut().unwrap().insert("version".into(), json!(2));
     *v2.pointer_mut("/body/steps/0/inputs/base_snapshot")
         .unwrap() = json!("fixture-snapshot-v2");
     let bytes = canonicalize_to_vec(&v2).unwrap();

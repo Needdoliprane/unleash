@@ -1,10 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 //! T-F002-001 / REQ-PERSIST-001.
-#![expect(
-    clippy::unwrap_used,
-    clippy::panic,
-    reason = "Fixture setup and assertions"
-)]
 
 use std::path::Path;
 use std::sync::{Arc, Weak};
