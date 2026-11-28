@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Validation locale des brouillons (REQ-COMP-002, REQ-COMP-004 et REQ-COMP-007).
+//! Validation locale des brouillons (REQ-COMP-002, REQ-COMP-003, REQ-COMP-004, REQ-COMP-007).
 
 use std::sync::Arc;
 
@@ -10,7 +10,7 @@ use unleash_harness::{
     ast::{Binding, Definition, decode},
     compiler::{
         CompilationBounds, CompilationDiagnostic, CompileWorkflowError, CompiledWorkflow,
-        compile_workflow,
+        LocalReferenceDiagnostic, LocalReferenceProblem, compile_workflow,
     },
     profile::Profile,
 };
@@ -288,7 +288,7 @@ fn prepare_validation(
     let definition = definition.map_err(|_| {
         capability_unavailable("La validation sur catalogue exige une définition décodable")
     })?;
-    validate_output_types(store, &entries, bytes, &definition, retained)
+    validate_with_catalogue(store, &entries, bytes, &definition, retained)
 }
 
 fn validate_syntax(
@@ -319,7 +319,7 @@ fn validate_syntax(
     })
 }
 
-fn validate_output_types(
+fn validate_with_catalogue(
     store: &UnleashStore,
     entries: &[WorkflowValidationRegistryEntry],
     bytes: &[u8],
@@ -360,14 +360,26 @@ fn validate_output_types(
         })
         .collect::<Result<Vec<_>, _>>()?;
     let catalogue = resolve_local(store, entries, roles)?;
-    let (pointer, producer, message) = match compile_workflow(bytes, &catalogue.documents) {
+    let (code, pointer, node_id, message) = match compile_workflow(bytes, &catalogue.documents) {
+        Err(CompileWorkflowError::Diagnostic(CompilationDiagnostic::LocalReference(
+            LocalReferenceDiagnostic {
+                pointer,
+                problem: LocalReferenceProblem::UnknownNode { node_id, .. },
+            },
+        ))) => (
+            "UnknownNode",
+            pointer,
+            node_id,
+            "Le nœud référencé est absent de la définition.",
+        ),
         Err(CompileWorkflowError::Diagnostic(
             CompilationDiagnostic::IncompatibleResultStatus {
                 pointer, producer, ..
             },
         )) => (
+            "IncompatibleOutput",
             pointer,
-            producer,
+            producer.as_str().to_owned(),
             "La comparaison de la garde est incompatible avec le statut textuel.",
         ),
         Err(CompileWorkflowError::Diagnostic(
@@ -375,8 +387,9 @@ fn validate_output_types(
                 pointer, producer, ..
             },
         )) => (
+            "IncompatibleOutput",
             pointer,
-            producer,
+            producer.as_str().to_owned(),
             "La comparaison de la garde est incompatible avec le type déclaré de la sortie.",
         ),
         Ok(compiled) => {
@@ -401,16 +414,13 @@ fn validate_output_types(
             ));
         }
     };
+    // Un segment de pointeur peut être vide, contrairement à un identifiant associé.
+    let related_node_ids = (!node_id.is_empty()).then(|| vec![node_id]);
     Ok(PreparedValidation {
         catalogue_manifest_jcs: manifest_override.map_or_else(|| catalogue.manifest(), Ok)?,
         outcome: ValidationOutcome::Invalid {
             profile: Some(report_profile(profile)),
-            diagnostic: error_diagnostic(
-                "IncompatibleOutput",
-                pointer,
-                message.to_owned(),
-                Some(vec![producer.as_str().to_owned()]),
-            ),
+            diagnostic: error_diagnostic(code, pointer, message.to_owned(), related_node_ids),
         },
     })
 }
