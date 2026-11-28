@@ -10,12 +10,12 @@ use unleash_domain::{
 };
 use unleash_platform::{current_boot_identity, effective_uid};
 use unleash_protocol::{
-    ClientKind, CommandEnvelope, ErrorCode, ProtocolVersion, QueryEnvelope, ReasonCode,
-    ReceiptState, canonical_sha256,
+    ClientKind, CommandEnvelope, CommandReceipt, ErrorCode, ProtocolVersion, QueryEnvelope,
+    ReasonCode, ReceiptState, canonical_sha256,
 };
 use unleash_store::{
-    CallerAuthority, InitialContextPlan, PreparedTaskAssignment, StoreConfig, StoreError,
-    UnleashStore,
+    AdmissionSnapshotToken, CallerAuthority, InitialContextPlan, PreparedTaskAssignment,
+    StoreConfig, StoreError, UnleashStore,
 };
 use unleash_testkit::ManualClock;
 use uuid::Uuid;
@@ -252,10 +252,13 @@ struct Route {
 }
 
 async fn route() -> Route {
-    assignment_route(None).await.0
+    assignment_route(None, false).await.0
 }
 
-async fn assignment_route(clock: Option<ManualClock>) -> (Route, Option<CommandEnvelope>) {
+async fn assignment_route(
+    clock: Option<ManualClock>,
+    closed_role: bool,
+) -> (Route, Option<CommandEnvelope>) {
     let data = unleash_testkit::local_test_dir("f003-bundle-data").unwrap();
     let rendezvous = unleash_testkit::local_test_dir("f003-bundle-rdv").unwrap();
     std::fs::set_permissions(rendezvous.path(), PermissionsExt::from_mode(0o700)).unwrap();
@@ -270,7 +273,7 @@ async fn assignment_route(clock: Option<ManualClock>) -> (Route, Option<CommandE
         seed_config.clock = Arc::new(clock);
         config.store_overrides.clock = Some(Arc::clone(&seed_config.clock));
     }
-    let (mut create, caller) = tokio::task::spawn_blocking(move || seed(seed_config, prepare_pair))
+    let (mut create, caller) = tokio::task::spawn_blocking(move || seed(seed_config, closed_role))
         .await
         .unwrap();
     let (daemon, mut client) = start(config.clone()).await;
@@ -365,7 +368,7 @@ struct Facts {
     trigger: Uuid,
 }
 
-async fn publish_pair_policy(route: &mut Route) {
+async fn publish_local_check_policy(route: &mut Route) {
     let profile = configured_profile_reference(&mut route.client, &route.assign, PROFILE).await;
     let project = route.assign.project_id.unwrap();
     let scope = json!({"kind":"project","owner_id":project});
@@ -396,10 +399,11 @@ async fn publish_pair_policy(route: &mut Route) {
 }
 
 struct AttestedAssignment {
+    receipt: CommandReceipt,
     invocation: InvocationId,
     bundle: Sha256Digest,
     evidence: Uuid,
-    source: Revision,
+    token: AdmissionSnapshotToken,
     queued_at: TimestampMs,
     valid_until: TimestampMs,
 }
@@ -450,10 +454,11 @@ async fn assign_and_wait_for_attestation(
             .eligibility_evidence
             .expect("each AssignTask must independently publish its own evidence");
         let assignment = AttestedAssignment {
+            receipt,
             invocation,
             bundle: assigned.effective_bundle_hash,
             evidence,
-            source: snapshot.source_revision,
+            token: snapshot.token,
             queued_at: candidate.queued_at.unwrap(),
             valid_until: candidate.eligibility_valid_until.unwrap(),
         };
@@ -484,6 +489,10 @@ fn assert_assignment_attestation(store: &UnleashStore, assignment: &AttestedAssi
     assert_eq!(proof["invocation_id"], json!(assignment.invocation));
     assert_eq!(proof["effective_bundle_hash"], json!(assignment.bundle));
     assert_eq!(proof["billable_effects"], json!([]));
+    assert_eq!(
+        proof.get("daemon_epoch"),
+        Some(&json!(store.daemon_state().unwrap().daemon_epoch))
+    );
 }
 
 fn admitted_assignment_evidence(
@@ -522,8 +531,8 @@ async fn t_f003_005_independent_assignments_remain_eligible_with_their_own_attes
     use unleash_store::{AdmissionOutcome, AdmissionUnit};
 
     let clock = ManualClock::default();
-    let (mut route, companion) = assignment_route(Some(clock.clone())).await;
-    publish_pair_policy(&mut route).await;
+    let (mut route, companion) = assignment_route(Some(clock.clone()), true).await;
+    publish_local_check_policy(&mut route).await;
     let first_command = route.assign.clone();
     let older = assign_and_wait_for_attestation(&mut route, &first_command).await;
     clock.advance_ms(1);
@@ -531,7 +540,7 @@ async fn t_f003_005_independent_assignments_remain_eligible_with_their_own_attes
     assert_ne!(older.invocation, newer.invocation);
     assert_ne!(older.bundle, newer.bundle);
     assert_ne!(older.evidence, newer.evidence);
-    assert!(older.source < newer.source);
+    assert!(older.token.inputs < newer.token.inputs);
     assert!(older.queued_at < newer.queued_at && newer.queued_at < older.valid_until);
 
     let store = Arc::clone(&route.daemon.test_runtime_state().store);
@@ -577,8 +586,8 @@ async fn t_f003_005_queued_assignment_renews_its_expired_attestation_before_admi
     use unleash_store::{AdmissionOutcome, AdmissionUnit};
 
     let clock = ManualClock::default();
-    let (mut route, _) = assignment_route(Some(clock.clone())).await;
-    publish_pair_policy(&mut route).await;
+    let (mut route, _) = assignment_route(Some(clock.clone()), true).await;
+    publish_local_check_policy(&mut route).await;
     let command = route.assign.clone();
     let assignment = assign_and_wait_for_attestation(&mut route, &command).await;
     clock.advance_ms(60_001);
@@ -652,11 +661,10 @@ fn facts(store: &UnleashStore, command: &CommandEnvelope) -> Facts {
         .unwrap()
 }
 
-fn publish_bundle(
+fn publish_bundle_with_mismatched_profile(
     store: &UnleashStore,
     assign: CommandEnvelope,
     caller: CallerAuthority,
-    available_profile: bool,
 ) -> Result<Sha256Digest, StoreError> {
     let facts = facts(store, &assign);
     let daemon = store.daemon_state()?;
@@ -664,7 +672,6 @@ fn publish_bundle(
         .resolve_provider_profile_snapshot(PROFILE, 1)?
         .value
         .unwrap();
-    let profile_digest = profile.configuration_digest;
     let policy =
         json!({"model_policy":"allowed_bounded","locality":"local_only","fallback_allowed":false});
     let context = json!({
@@ -680,11 +687,7 @@ fn publish_bundle(
         &context,
         vec![],
     )?;
-    let presented_digest = if available_profile {
-        profile_digest
-    } else {
-        Sha256Digest::from_bytes(b"other fixture version")
-    };
+    let presented_digest = Sha256Digest::from_bytes(b"other fixture version");
     let bundle = json!({
         "schema_version":1,"agent_id":WORKER,"session_id":facts.session,
         "trigger_event_id":facts.trigger,"mission_id":MISSION,"run_id":workflow_run::RUN,
@@ -711,13 +714,15 @@ fn publish_bundle(
     )
 }
 
-async fn publish(route: &Route, available_profile: bool) -> Result<Sha256Digest, StoreError> {
+async fn publish_mismatched_bundle(route: &Route) -> Result<Sha256Digest, StoreError> {
     let store = Arc::clone(&route.daemon.test_runtime_state().store);
     let assign = route.assign.clone();
     let caller = route.caller.clone();
-    tokio::task::spawn_blocking(move || publish_bundle(&store, assign, caller, available_profile))
-        .await
-        .unwrap()
+    tokio::task::spawn_blocking(move || {
+        publish_bundle_with_mismatched_profile(&store, assign, caller)
+    })
+    .await
+    .unwrap()
 }
 
 async fn configured_profile_reference(
@@ -988,30 +993,27 @@ async fn user_preferences_resolve_exact_skill_and_profile_namespaces_independent
         .unwrap();
 }
 
-// T-F003-002 — Bundle épinglé et mise en file. L'observation d'admission est synthétique.
+// T-F003-002 — Le reçu et le bundle survivent à la reprise. La preuve appartient à son époque.
 #[tokio::test]
 async fn queues_the_first_task_from_start_run_and_recovers_its_receipt() {
-    let mut route = route().await;
-    let hash = publish(&route, true).await.unwrap();
+    let (mut route, _) = assignment_route(None, true).await;
+    publish_local_check_policy(&mut route).await;
     configure_profile(&mut route.client, &route.assign, PROFILE, 1).await;
-    let receipt = route.client.send_command(&route.assign).await.unwrap();
-    assert_eq!(receipt.state, ReceiptState::Accepted);
-    let result = receipt
-        .result_ref
-        .as_deref()
-        .unwrap()
-        .strip_prefix("invocation:")
-        .unwrap();
+    let assign = route.assign.clone();
+    let assignment = assign_and_wait_for_attestation(&mut route, &assign).await;
     let query = QueryEnvelope {
         protocol_version: ProtocolVersion,
         request_id: RequestId::from_u128(0x5990),
         query_type: "GetInvocation".to_owned(),
         project_id: route.assign.project_id,
-        payload: serde_json::from_value(json!({"invocation_id":result})).unwrap(),
+        payload: serde_json::from_value(json!({"invocation_id":assignment.invocation})).unwrap(),
     };
     let queued = route.client.query(&query).await.unwrap().result;
     assert_eq!(queued.get("state"), Some(&json!("queued")));
-    assert_eq!(queued.get("effective_bundle_hash"), Some(&json!(hash)));
+    assert_eq!(
+        queued.get("effective_bundle_hash"),
+        Some(&json!(assignment.bundle))
+    );
     let first_epoch = route.daemon.daemon_epoch();
     drop(route.client);
     route
@@ -1023,12 +1025,14 @@ async fn queues_the_first_task_from_start_run_and_recovers_its_receipt() {
     let (daemon, mut client) = start(route.config).await;
     assert!(daemon.daemon_epoch().as_u64() > first_epoch.as_u64());
     route.assign.request_id = RequestId::from_u128(0x5991);
-    assert_eq!(client.send_command(&route.assign).await.unwrap(), receipt);
+    assert_eq!(
+        client.send_command(&route.assign).await.unwrap(),
+        assignment.receipt
+    );
     assert_eq!(client.query(&query).await.unwrap().result, queued);
     let store = Arc::clone(&daemon.test_runtime_state().store);
-    let invocation = result.to_owned();
     tokio::task::spawn_blocking(move || {
-        assert_queue_and_profile(&store, &route.assign, &invocation);
+        assert_queue_and_profile(&store, &route.assign, &assignment);
     })
     .await
     .unwrap();
@@ -1039,9 +1043,11 @@ async fn queues_the_first_task_from_start_run_and_recovers_its_receipt() {
         .unwrap();
 }
 
-fn assert_queue_and_profile(store: &UnleashStore, command: &CommandEnvelope, invocation: &str) {
-    use unleash_store::{AdmissionOutcome, AdmissionUnit};
-
+fn assert_queue_and_profile(
+    store: &UnleashStore,
+    command: &CommandEnvelope,
+    assignment: &AttestedAssignment,
+) {
     let profile = store
         .resolve_provider_profile_snapshot(PROFILE, 1)
         .unwrap()
@@ -1053,55 +1059,38 @@ fn assert_queue_and_profile(store: &UnleashStore, command: &CommandEnvelope, inv
         .value
         .unwrap();
     assert_ne!(profile.configuration_digest, latest.configuration_digest);
-    let counts = store
+    let counts: (i64, i64, i64) = store
         .read_snapshot(|db, _| {
             Ok(db.query_row(
                 "SELECT (SELECT COUNT(*) FROM invocations WHERE task_id=?1 AND state='queued'),
                     (SELECT COUNT(*) FROM object_references WHERE owner_kind='invocation'
                        AND owner_id=?2 AND source_field='requested_model_profile_version_id'
-                       AND object_hash=?3 AND state='live')",
+                       AND object_hash=?3 AND state='live'),
+                    (SELECT COUNT(*) FROM object_references WHERE owner_kind='task'
+                       AND owner_id=?1 AND source_field GLOB 'effective_bundle/*'
+                       AND object_hash=?4 AND state='live')",
                 rusqlite::params![
                     command.aggregate_id.to_string(),
-                    invocation,
-                    profile.configuration_digest.to_string()
+                    assignment.invocation.to_string(),
+                    profile.configuration_digest.to_string(),
+                    assignment.bundle.to_string()
                 ],
-                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )?)
         })
         .unwrap();
-    assert_eq!(counts, (1, 1));
-
-    let id: InvocationId = invocation.parse().unwrap();
-    let pool = store.global_execution_pool_id().unwrap();
-    let snapshot = store.execution_admission_snapshot(pool).unwrap();
-    assert!(snapshot.queued.iter().any(|candidate| {
-        candidate.unit == AdmissionUnit::Invocation(id) && candidate.eligibility_evidence.is_none()
-    }));
-    let (outcome, _) = crate::execution_scheduler::schedule_execution(
-        store,
-        pool,
-        snapshot.token,
-        crate::execution_scheduler::ExecutionSchedulingInputs::default(),
-    )
-    .unwrap();
-    assert!(matches!(outcome, AdmissionOutcome::Unchanged));
-    assert_eq!(
-        store.execution_pool_state(pool).unwrap().current_occupation,
-        0
-    );
-    admit_with_test_observation(store, pool, id);
+    assert_eq!(counts, (1, 1, 1));
+    assert_recovered_admission(store, assignment);
 }
 
-// The fixture supplies eligibility on the real queued invocation. The
-// scheduler and reservation below are the product's normal writer path.
-fn admit_with_test_observation(
+fn record_unqualified_observation(
     store: &UnleashStore,
     pool: unleash_domain::PoolId,
     id: InvocationId,
-) {
+) -> Uuid {
     use unleash_store::{
-        AdmissionEligibilityObservation, AdmissionOutcome, AdmissionUnit, AdmissionUrgency,
-        PrepareObjectRequest, PublishObjectReferenceRequest, WriteCriticality,
+        AdmissionEligibilityObservation, AdmissionUnit, AdmissionUrgency, PrepareObjectRequest,
+        PublishObjectReferenceRequest, WriteCriticality,
     };
     const OBSERVER: &str = "start-assignment-fixture-observer";
     let unit = AdmissionUnit::Invocation(id);
@@ -1161,13 +1150,57 @@ fn admit_with_test_observation(
             urgency: AdmissionUrgency::Ordinary,
         })
         .unwrap();
+    evidence_id
+}
+
+fn assert_recovered_admission(store: &UnleashStore, assignment: &AttestedAssignment) {
+    use crate::execution_scheduler::{ExecutionSchedulingInputs, schedule_execution};
+    use unleash_store::{AdmissionOutcome, AdmissionUnit};
+
+    let pool = store.global_execution_pool_id().unwrap();
+    let unit = AdmissionUnit::Invocation(assignment.invocation);
+    let schedule = |token| {
+        let mut inputs = ExecutionSchedulingInputs::default();
+        inputs.budgets.insert(unit, Vec::new());
+        schedule_execution(store, pool, token, inputs)
+    };
+    let snapshot = store.execution_admission_snapshot(pool).unwrap();
+    assert!(snapshot.queued.iter().any(|candidate| {
+        candidate.unit == unit && candidate.eligibility_evidence.is_none()
+    }));
+    assert!(matches!(
+        schedule(assignment.token),
+        Err(StoreError::StaleFence { .. })
+    ));
+    let unqualified = record_unqualified_observation(store, pool, assignment.invocation);
     let observed = store.execution_admission_snapshot(pool).unwrap();
-    let mut inputs = crate::execution_scheduler::ExecutionSchedulingInputs::default();
-    inputs.budgets.insert(unit, Vec::new());
-    let (admitted, _) =
-        crate::execution_scheduler::schedule_execution(store, pool, observed.token, inputs)
-            .unwrap();
-    assert!(matches!(admitted, AdmissionOutcome::Admitted(commit) if commit.unit==unit));
+    assert!(observed.queued.iter().any(|candidate| {
+        candidate.unit == unit && candidate.eligibility_evidence == Some(unqualified)
+    }));
+    assert!(
+        matches!(schedule(observed.token), Err(StoreError::EvidenceUnavailable(reason))
+            if reason == "no verified billable effect inventory for this assignment")
+    );
+    assert_eq!(
+        store.execution_pool_state(pool).unwrap().current_occupation,
+        0
+    );
+
+    let current = store
+        .observe_invocation_admission_eligibility(assignment.invocation)
+        .unwrap()
+        .expect("the restarted observer must attest the pinned assignment");
+    assert_ne!(current, assignment.evidence);
+    assert_ne!(current, unqualified);
+    let observed = store.execution_admission_snapshot(pool).unwrap();
+    let (AdmissionOutcome::Admitted(commit), _) = schedule(observed.token).unwrap() else {
+        panic!("expected the reobserved assignment to be admitted");
+    };
+    assert_eq!(commit.unit, unit);
+    assert_eq!(
+        admitted_assignment_evidence(store, assignment, commit.event_cursor),
+        current
+    );
     let after = store.execution_admission_snapshot(pool).unwrap();
     assert_eq!(after.pool.current_occupation, 1);
     assert_eq!(
@@ -1178,13 +1211,7 @@ fn admit_with_test_observation(
             .count(),
         1
     );
-    let (repeated, _) = crate::execution_scheduler::schedule_execution(
-        store,
-        pool,
-        after.token,
-        crate::execution_scheduler::ExecutionSchedulingInputs::default(),
-    )
-    .unwrap();
+    let (repeated, _) = schedule(after.token).unwrap();
     assert!(matches!(repeated, AdmissionOutcome::Unchanged));
     assert_eq!(
         store.execution_pool_state(pool).unwrap().current_occupation,
@@ -1196,7 +1223,7 @@ fn admit_with_test_observation(
 #[tokio::test]
 async fn refuses_a_bundle_profile_digest_that_differs_from_its_configured_version() {
     let route = route().await;
-    let result = publish(&route, false).await;
+    let result = publish_mismatched_bundle(&route).await;
     assert!(
         matches!(result, Err(StoreError::EvidenceUnavailable(message))
         if message == "configured task profile digest differs from its selected version")
