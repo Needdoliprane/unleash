@@ -136,7 +136,10 @@ fn t_f006_007_normalizes_forbidden_v1_1_root_fail() {
         .expect("compiler le même fail aux clés triées");
     assert_eq!(compiled, canonical);
     assert_eq!(compiled.profile, Profile::V1_1);
-    assert_eq!(compiled.normalized_bytes.as_slice(), FORBIDDEN_ROOT_FAIL_JCS);
+    assert_eq!(
+        compiled.normalized_bytes.as_slice(),
+        FORBIDDEN_ROOT_FAIL_JCS
+    );
     assert_eq!(
         compiled.normalized_digest,
         Sha256Digest::from_bytes(FORBIDDEN_ROOT_FAIL_JCS)

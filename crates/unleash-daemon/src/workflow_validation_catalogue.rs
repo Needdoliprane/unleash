@@ -256,7 +256,10 @@ pub(super) fn empty_manifest() -> Result<Vec<u8>, StoreError> {
 pub(super) fn empty_failure_manifest() -> Result<Vec<u8>, StoreError> {
     // La relecture du snapshot utilise le profil de base avant celui du rapport.
     encode_manifest(
-        &[WorkflowValidationProfile::V1, WorkflowValidationProfile::V1_1],
+        &[
+            WorkflowValidationProfile::V1,
+            WorkflowValidationProfile::V1_1,
+        ],
         Vec::new(),
     )
 }

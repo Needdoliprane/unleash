@@ -558,7 +558,10 @@ async fn t_f006_009_publishes_forbidden_v1_1_root_fail_for_create_run() {
         .await
         .expect("ValidateWorkflowDraft valide le fail racine v1.1 sur catalogue vide");
     assert_eq!(report.status, WorkflowValidationStatus::Valid);
-    assert_eq!(report.workflow_profile, Some(WorkflowValidationProfile::V1_1));
+    assert_eq!(
+        report.workflow_profile,
+        Some(WorkflowValidationProfile::V1_1)
+    );
     assert_eq!(report.project_id, PROJECT);
     assert_eq!(report.validation_report_id, report_id);
     assert_eq!(report.draft_id, DRAFT);
@@ -721,7 +724,10 @@ async fn assert_run_starts_from_publication(
         project_id: create.project_id,
         payload: fixture_payload(json!({"run_id": run})),
     };
-    let read = client.query(&query).await.expect("GetRun relit le run préparé");
+    let read = client
+        .query(&query)
+        .await
+        .expect("GetRun relit le run préparé");
     let cursor = read.watermark.expect("curseur du run préparé");
     assert_eq!(cursor.stream_id, created.event_cursor.stream_id);
     assert!(cursor.sequence >= created.event_cursor.sequence);
@@ -748,7 +754,10 @@ async fn assert_run_starts_from_publication(
         payload: Map::new(),
         ..create
     };
-    let started = client.send_command(&start).await.expect("démarrer le fail publié");
+    let started = client
+        .send_command(&start)
+        .await
+        .expect("démarrer le fail publié");
     assert_eq!(started.state, ReceiptState::Completed);
     assert_eq!(started.new_revision, Revision::new(2));
     let failed = client
@@ -759,9 +768,18 @@ async fn assert_run_starts_from_publication(
         .await
         .expect("GetRun relit l’échec durable");
     assert_eq!(failed.result.get("state"), Some(&json!("failed")));
-    assert_eq!(failed.result.get("workflow_version_id"), Some(&json!(version_id)));
+    assert_eq!(
+        failed.result.get("workflow_version_id"),
+        Some(&json!(version_id))
+    );
     assert_eq!(failed.result.get("definition_hash"), Some(&json!(digest)));
-    assert_eq!(client.send_command(&start).await.expect("rejouer le démarrage"), started);
+    assert_eq!(
+        client
+            .send_command(&start)
+            .await
+            .expect("rejouer le démarrage"),
+        started
+    );
 }
 
 // Le producteur de validation complet n'est pas requis pour exercer son manifeste retenu.

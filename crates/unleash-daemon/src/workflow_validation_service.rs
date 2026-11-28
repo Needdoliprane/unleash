@@ -271,7 +271,10 @@ fn prepare_validation(
         )?;
         (Some(manifest), entries)
     } else {
-        (None, store.read_workflow_validation_registry_entries(project)?)
+        (
+            None,
+            store.read_workflow_validation_registry_entries(project)?,
+        )
     };
     let bytes = text.as_bytes();
     let definition = decode(bytes);
@@ -335,7 +338,10 @@ fn validate_output_types(
     }
     let manifest_override = if profile == Profile::V1_1 {
         let manifest = empty_failure_manifest()?;
-        if retained_manifest.as_ref().is_some_and(|retained| retained != &manifest) {
+        if retained_manifest
+            .as_ref()
+            .is_some_and(|retained| retained != &manifest)
+        {
             return Err(StoreError::EvidenceUnavailable(
                 "Le catalogue retenu ne correspond pas aux dépendances du workflow".to_owned(),
             ));
