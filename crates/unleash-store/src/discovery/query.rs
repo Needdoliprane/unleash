@@ -9,7 +9,8 @@ use unleash_domain::{
 };
 use unleash_protocol::{
     CommandEnvelope, DiscoverResourcesPayload, DiscoveryResourceKind, EventCausationKind,
-    ReasonCode, ReceiptState, RegistryScope, Sensitivity, discovery_query_result_ref,
+    ReasonCode, ReceiptState, RegistryScope, Sensitivity, canonicalize_to_string,
+    discovery_query_result_ref,
 };
 use uuid::Uuid;
 
@@ -19,9 +20,11 @@ use crate::commands::{
     ensure_creation_rev, read_daemon_state_conn,
 };
 use crate::error::StoreError;
+use crate::policies_secrets::{SubjectKind, ensure_subject_not_blocked_tx};
 use crate::{SnapshotProjection, UnleashStore};
 
 pub(crate) const SCHEMA_VERSION: i64 = 27;
+pub(crate) const ACCESS_OBSERVATION_SCHEMA_VERSION: i64 = 29;
 const COMMAND: &str = "DiscoverResources";
 const ENTRY_KIND: &str = DiscoveryResourceKind::TechnicalResource.as_str();
 const SCOPE_KIND: &str = "project";
@@ -123,7 +126,7 @@ pub(crate) fn validate_identity(req: &CommitCommandRequest) -> Result<(), StoreE
     Ok(())
 }
 
-/// Visite le registre et conserve sa page dans la transaction du reçu et de l'événement.
+/// Engage la visite et l'observation des droits avec le reçu et l'événement.
 pub(crate) fn commit_tx(
     tx: &Transaction<'_>,
     daemon: &DaemonStateRow,
@@ -133,9 +136,9 @@ pub(crate) fn commit_tx(
     actor: &ActorId,
     payload: &DiscoverResourcesPayload,
 ) -> Result<EventAppendSpec, StoreError> {
-    if daemon.schema_version < SCHEMA_VERSION {
+    if daemon.schema_version < ACCESS_OBSERVATION_SCHEMA_VERSION {
         return Err(StoreError::RecoveryInProgress(
-            "La recherche de ressources requiert la migration V027".to_owned(),
+            "La recherche de ressources requiert la migration V029".to_owned(),
         ));
     }
     ensure_creation_rev(envelope.expected_revision, envelope.command_id)?;
@@ -145,6 +148,7 @@ pub(crate) fn commit_tx(
     let visit = read_visit_scope(tx, envelope, payload, &authority, actor)?;
     require_supported_scope(payload)?;
     require_new_query(tx, envelope, &project_key, &visit.principal_id, &authority)?;
+    ensure_subject_not_blocked_tx(tx, SubjectKind::Actor, actor.as_str(), Some(project))?;
     let catalog_revision = visit_empty_registry(tx, &project_key)?;
     let observed_at = DateTime::<Utc>::from_timestamp_millis(now_ms.as_i64())
         .ok_or_else(|| StoreError::InvariantViolation("Date de visite invalide".to_owned()))?;
@@ -201,6 +205,7 @@ pub(crate) fn commit_tx(
             now_ms.as_i64(),
         ],
     )?;
+    retain_actor_access_observation(tx, query_id, actor, &project_key)?;
     Ok(EventAppendSpec {
         event_type: "DiscoveryQueryRecorded".to_owned(),
         aggregate_type: AggregateKind::DiscoveryQuery,
@@ -220,6 +225,40 @@ pub(crate) fn commit_tx(
         sensitivity: Sensitivity::Project,
         outbox_destinations: Vec::new(),
     })
+}
+
+fn retain_actor_access_observation(
+    tx: &Transaction<'_>,
+    query_id: Uuid,
+    actor: &ActorId,
+    project_key: &str,
+) -> Result<(), StoreError> {
+    // Les portées sont celles de la garde d'acteur vérifiée dans cette transaction.
+    let mut statement = tx.prepare(
+        "SELECT scope_kind, scope_id, revision FROM subject_suspensions
+         WHERE subject_kind=?1 AND subject_id=?2
+           AND (scope_kind='global' OR (scope_kind='project' AND scope_id=?3))
+         ORDER BY scope_kind, scope_id",
+    )?;
+    let revisions = statement
+        .query_map(
+            params![SubjectKind::Actor.as_str(), actor.as_str(), project_key],
+            |row| {
+                Ok(json!({
+                    "scope_kind": row.get::<_, String>(0)?,
+                    "scope_id": row.get::<_, String>(1)?,
+                    "revision": row.get::<_, i64>(2)?,
+                }))
+            },
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let revisions_json = canonicalize_to_string(&revisions)?;
+    tx.execute(
+        "INSERT INTO discovery_query_access_observations (query_id, actor_suspensions_json)
+         VALUES (?1, ?2)",
+        params![query_id.to_string(), revisions_json],
+    )?;
+    Ok(())
 }
 
 struct VisitScope {
