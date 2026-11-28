@@ -119,18 +119,23 @@ impl FixtureAuthority {
         // The live session owns MySQL's writer lock. An uncertain unlink must
         // retain it alongside the OS authority until the process exits.
         let store = ManuallyDrop::new(store);
-        if let Some((socket, proof)) = endpoint {
-            let directory = self.directory.clone();
-            tokio::task::spawn_blocking(move || {
-                remove_socket_and_proof(&socket, &directory, &proof)
-            })
-            .await
-            .map_err(|error| {
-                DaemonError::InvalidConfiguration(format!("Retrait du socket MySQL : {error}"))
-            })??;
+        if let Some(endpoint) = endpoint {
+            self.remove_endpoint(endpoint).await?;
         }
         ManuallyDrop::into_inner(store).shutdown().await?;
         self.release().await
+    }
+
+    async fn remove_endpoint(
+        &self,
+        (socket, proof): (PathBuf, AdminProof),
+    ) -> Result<(), DaemonError> {
+        let directory = self.directory.clone();
+        tokio::task::spawn_blocking(move || remove_socket_and_proof(&socket, &directory, &proof))
+            .await
+            .map_err(|error| {
+                DaemonError::InvalidConfiguration(format!("Retrait du socket MySQL : {error}"))
+            })?
     }
 
     async fn release(self) -> Result<(), DaemonError> {
@@ -285,6 +290,45 @@ struct RunningFixture {
     controller: Arc<dyn ExecutorDrainPort>,
 }
 
+struct ShutdownFailure {
+    error: DaemonError,
+    owner: Option<Box<RunningFixture>>,
+}
+
+impl From<DaemonError> for ShutdownFailure {
+    fn from(error: DaemonError) -> Self {
+        Self { error, owner: None }
+    }
+}
+
+impl ShutdownFailure {
+    async fn notify_waiters(
+        self,
+        mut requests: mpsc::Receiver<StopRequest>,
+        ack: Option<oneshot::Sender<Result<DrainReport, DaemonError>>>,
+    ) {
+        tracing::error!(error = %self.error, "Erreur à l'arrêt du socket MySQL");
+        let message = match &self.error {
+            DaemonError::InvalidConfiguration(message) => message.clone(),
+            error => error.to_string(),
+        };
+        let retained = self.owner.map(ManuallyDrop::new);
+        if let Some(ack) = ack {
+            let _ = ack.send(Err(self.error));
+        }
+        while let Some(request) = requests.recv().await {
+            if let Some(ack) = request.ack {
+                let _ = ack.send(Err(DaemonError::InvalidConfiguration(message.clone())));
+            }
+        }
+        if let Some(owner) = retained {
+            // The last caller leaving cannot resolve an unknown controller or unlink outcome.
+            std::future::pending::<()>().await;
+            drop(ManuallyDrop::into_inner(owner));
+        }
+    }
+}
+
 impl RunningFixture {
     async fn wait_for_stop(
         self,
@@ -321,46 +365,85 @@ impl RunningFixture {
                 }
             },
         };
-        match &result {
+        match result {
             Ok(report) => {
                 let _ = stopped.send_replace(Some(report.clone()));
+                if let Some(ack) = ack {
+                    let _ = ack.send(Ok(report));
+                }
             }
-            Err(error) => tracing::error!(%error, "Nettoyage du socket MySQL incomplet"),
-        }
-        if let Some(ack) = ack {
-            let _ = ack.send(result);
+            Err(failure) => {
+                drop(stopped);
+                failure.notify_waiters(requests, ack).await;
+            }
         }
     }
 
-    async fn shutdown(self, deadline: Instant) -> Result<DrainReport, DaemonError> {
+    async fn drain(
+        &mut self,
+        deadline: Instant,
+    ) -> Result<(DrainReport, Option<DaemonError>), DaemonError> {
         *self.mode.write().unwrap_or_else(PoisonError::into_inner) = DaemonMode::Draining;
         self.state.access.stop_accepting();
-        self.accept.await.map_err(|error| {
+        let mut join_error = (&mut self.accept).await.err().map(|error| {
             DaemonError::InvalidConfiguration(format!("Arrêt acceptation MySQL : {error}"))
-        })?;
-        drain_connection_tasks(&self.connections, None)
-            .await
-            .map_err(|error| match error {
-                ShutdownCleanupError::Failed(error) => error,
-                ShutdownCleanupError::Pending(message) => {
-                    DaemonError::InvalidConfiguration(message.into())
+        });
+        loop {
+            // A failed join consumes that terminal task and restores every remaining handle.
+            match drain_connection_tasks(&self.connections, None).await {
+                Ok(()) => break,
+                Err(ShutdownCleanupError::Failed(error)) => {
+                    tracing::warn!(%error, "Connexion IPC MySQL interrompue");
+                    let _ = join_error.get_or_insert(error);
                 }
-            })?;
+                Err(ShutdownCleanupError::Pending(_)) => tokio::task::yield_now().await,
+            }
+        }
         let directory = self.authority.directory.clone();
-        let controller = self.controller;
+        let controller = Arc::clone(&self.controller);
         let report = tokio::task::spawn_blocking(move || {
             let remaining = deadline.saturating_duration_since(Instant::now());
             controller.drain_on_stop(&directory, remaining)
         })
         .await
         .map_err(|error| DaemonError::InvalidConfiguration(format!("Drain MySQL : {error}")))?;
-        let state = Arc::try_unwrap(self.state).map_err(|_| {
-            DaemonError::InvalidConfiguration("Session MySQL encore détenue à l'arrêt".into())
-        })?;
-        self.authority
-            .close_session(state.store.into_inner(), Some(self.endpoint))
-            .await?;
-        *self.mode.write().unwrap_or_else(PoisonError::into_inner) = DaemonMode::Stopped;
-        Ok(report)
+        Ok((report, join_error))
+    }
+
+    async fn shutdown(self, deadline: Instant) -> Result<DrainReport, ShutdownFailure> {
+        // Cancellation while the controller is outstanding keeps both writer locks.
+        let mut owner = ManuallyDrop::new(self);
+        let drained = owner.drain(deadline).await;
+        let mut owner = ManuallyDrop::into_inner(owner);
+        let (report, join_error) = match drained {
+            Ok(drained) => drained,
+            Err(error) => return Err(owner.retained_failure(error)),
+        };
+        let state = match Arc::try_unwrap(owner.state) {
+            Ok(state) => state,
+            Err(state) => {
+                owner.state = state;
+                return Err(owner.retained_failure(DaemonError::InvalidConfiguration(
+                    "Session MySQL encore détenue à l'arrêt".into(),
+                )));
+            }
+        };
+        // Keep the exclusive Store alive until removal is confirmed, including on cancellation.
+        let state = ManuallyDrop::new(state);
+        if let Err(error) = owner.authority.remove_endpoint(owner.endpoint.clone()).await {
+            owner.state = Arc::new(ManuallyDrop::into_inner(state));
+            return Err(owner.retained_failure(error));
+        }
+        let store = ManuallyDrop::into_inner(state).store.into_inner();
+        owner.authority.close_session(store, None).await?;
+        *owner.mode.write().unwrap_or_else(PoisonError::into_inner) = DaemonMode::Stopped;
+        join_error.map_or(Ok(report), |error| Err(error.into()))
+    }
+
+    fn retained_failure(self, error: DaemonError) -> ShutdownFailure {
+        ShutdownFailure {
+            error,
+            owner: Some(Box::new(self)),
+        }
     }
 }

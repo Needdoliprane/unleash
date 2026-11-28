@@ -110,16 +110,47 @@ impl MySqlProjectStore {
         })
     }
 
-    /// Closes the session and releases its writer lock.
+    /// Confirms release of the writer lock on its owning session, then closes it.
     ///
     /// # Errors
     ///
-    /// Returns a storage error if the session cannot be closed cleanly.
-    pub async fn shutdown(self) -> Result<(), StoreError> {
-        timeout(IO_BUDGET, self.connection.close())
+    /// Returns a storage error if the server does not acknowledge the release or the close fails.
+    ///
+    /// # Cancellation
+    ///
+    /// A caller interrupted during shutdown has an unconfirmed writer handoff.
+    pub async fn shutdown(mut self) -> Result<(), StoreError> {
+        timeout(IO_BUDGET, async {
+            let release = self.release_writer_lock().await;
+            let close = self
+                .connection
+                .close()
+                .await
+                .map_err(|_| unavailable("fermeture de session"));
+            release.and(close)
+        })
+        .await
+        .map_err(|_| unavailable("délai de fermeture de session dépassé"))?
+    }
+
+    async fn release_writer_lock(&mut self) -> Result<(), StoreError> {
+        if !matches!(self.writer_state, WriterState::Ready) {
+            // An interrupted session may still have an open transaction under this lock.
+            sqlx::query("ROLLBACK")
+                .execute(&mut self.connection)
+                .await
+                .map_err(|_| unavailable("annulation de transaction à la fermeture"))?;
+        }
+        let released: Option<i64> = sqlx::query_scalar("SELECT CAST(RELEASE_LOCK(?) AS SIGNED)")
+            .bind(&self.lock_name)
+            .fetch_one(&mut self.connection)
             .await
-            .map_err(|_| unavailable("délai de fermeture de session dépassé"))?
-            .map_err(|_| unavailable("fermeture de session"))
+            .map_err(|_| unavailable("libération du verrou d'autorité"))?;
+        if released == Some(1) {
+            Ok(())
+        } else {
+            Err(unavailable("libération du verrou d'autorité non confirmée"))
+        }
     }
 
     /// Reads the current lineage from the fixture.
