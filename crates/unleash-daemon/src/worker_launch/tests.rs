@@ -308,6 +308,68 @@ fn t_f005_001_delivers_pinned_skill_after_activation() {
 }
 
 #[test]
+fn t_f005_001_delivers_native_skill_on_the_v4_worker_channel() {
+    const WIRE_VERSION: &str = "unleash.agent-worker.v4";
+    const OUTPUT: &str =
+        r#"{"sha256":"sha256:abaa47f5ad3f64724ed045d310d2014af03eecd815771656b85c7f7d76d1accf"}"#;
+    let directory = local_test_dir("worker-native-skill-wire").unwrap();
+    let mut config = StoreConfig::new(directory.path());
+    config.min_free_space_bytes = 64 * 1024 * 1024;
+    let (fixture, _, skill_json, admission) =
+        prepare_skill_activation(config, |_| {}, configure_native_skill);
+    let (preparation, binding, bootstrap) = prepare_frame(&fixture.store, admission).unwrap();
+    let (permit, expectation) = encode_worker_permit(&preparation, &binding).unwrap();
+    commit_fixture_start(&fixture.store, preparation);
+
+    assert_eq!(
+        read_worker_message(&bootstrap).get("wire_version"),
+        Some(&json!(WIRE_VERSION)),
+        "the pinned native skill selects the V4 bootstrap"
+    );
+    let sent = read_worker_message(&permit);
+    assert_eq!(sent.get("wire_version"), Some(&json!(WIRE_VERSION)));
+    assert_eq!(
+        sent.pointer("/entry_skill/bundle_json")
+            .and_then(Value::as_str),
+        Some(skill_json.as_str())
+    );
+    let (result, replies) = run_fixture_worker(&bootstrap, &permit);
+    assert!(result.is_ok(), "native permit refused: {result:?}");
+    assert_eq!(replies.len(), 3);
+    assert_eq!(
+        replies.first(),
+        Some(&worker_reply(WIRE_VERSION, "ready", &binding))
+    );
+    assert_skill_confirmation(&replies, expectation);
+    assert_eq!(
+        replies.get(2),
+        Some(&json!({
+            "kind": "output_candidate", "wire_version": WIRE_VERSION, "pid": std::process::id(),
+            "binding": binding, "output_json": OUTPUT
+        }))
+    );
+    fixture.store.shutdown().unwrap();
+}
+
+fn configure_native_skill(skill: &mut Value, profile: &mut Value) {
+    let mut native: Value = serde_json::from_str(include_str!(
+        "../../../../.claude/examples/native-json-sha256-skill.json"
+    ))
+    .unwrap();
+    for key in ["skill_id", "version", "scope"] {
+        native
+            .as_object_mut()
+            .unwrap()
+            .insert(key.into(), skill.get(key).unwrap().clone());
+    }
+    let rule = native.pointer("/contract/rules/0").unwrap().clone();
+    let input = native.get("input_schema").unwrap().clone();
+    let output = native.get("output_schema").unwrap().clone();
+    configure_fixture_contract_schemas(&mut native, profile, &rule, input, output);
+    *skill = native;
+}
+
+#[test]
 fn t_f005_001_retains_and_checks_v3_skill_output() {
     let rule = fixture_schema_rule("output-shape", "completion", "output");
     assert_fixture_skill_output(
@@ -447,6 +509,16 @@ fn configure_fixture_output_contract(skill: &mut Value, profile: &mut Value, rul
         "properties": {"length": {"type": "integer"}},
         "additionalProperties": false
     });
+    configure_fixture_contract_schemas(skill, profile, rule, input, output);
+}
+
+fn configure_fixture_contract_schemas(
+    skill: &mut Value,
+    profile: &mut Value,
+    rule: &Value,
+    input: Value,
+    output: Value,
+) {
     *profile = json!({
         "schema_version": "unleash.contract-profile.v1",
         "profile_id": "contract.fixture",
