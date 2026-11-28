@@ -22,7 +22,8 @@ use serde_json::{Map, Value, json};
 use unleash_client::{ClientConfig, ClientError, UnleashClient};
 use unleash_daemon::{DaemonConfig, DaemonHandle, DaemonStartOutcome, UnleashDaemon};
 use unleash_domain::{
-    ActorId, AgentLevel, CommandId, DraftId, ProjectId, RequestId, Revision, Sequence, Sha256Digest,
+    ActorId, AgentLevel, CommandId, DraftId, MissionId, ProjectId, RequestId, Revision, RunId,
+    Sequence, Sha256Digest,
 };
 use unleash_platform::{current_boot_identity, effective_uid};
 use unleash_protocol::workflow_validation::{
@@ -136,7 +137,7 @@ fn seed_request(
     }
 }
 
-fn seed_project_and_draft(store: &UnleashStore, actor: &ActorId, text: &str) {
+fn seed_project(store: &UnleashStore, actor: &ActorId) {
     let name = "F006 publication";
     let create_project = seed_command(
         store,
@@ -157,7 +158,10 @@ fn seed_project_and_draft(store: &UnleashStore, actor: &ActorId, text: &str) {
             },
         ))
         .expect("projet de fixture engagé");
+}
 
+fn seed_project_and_draft(store: &UnleashStore, actor: &ActorId, text: &str) {
+    seed_project(store, actor);
     let create_draft = seed_command(
         store,
         0x6911,
@@ -494,6 +498,229 @@ async fn t_f006_009_accepts_an_explicitly_empty_dependency_manifest() {
         "versions": [],
     }))
     .await;
+}
+
+#[tokio::test]
+async fn t_f006_009_publishes_forbidden_v1_1_root_fail_for_create_run() {
+    let mut definition = definition_fixture();
+    let fields = definition.as_object_mut().expect("définition objet");
+    let _ = fields.insert(
+        "body".to_owned(),
+        json!({
+            "id": "root",
+            "kind": "fail",
+            "code": "FIXTURE_FAIL",
+            "message": "Échec local de fixture",
+        }),
+    );
+    let _ = fields.insert(
+        "completion".to_owned(),
+        json!({"success_when": {"op": "exists", "path": "/results/root/status"}}),
+    );
+    let text = serde_json::to_string_pretty(&definition).expect("texte source du brouillon");
+    let draft_digest = Sha256Digest::from_bytes(text.as_bytes());
+    let normalized = canonicalize_to_vec(&definition).expect("octets JCS attendus");
+    let digest = Sha256Digest::from_bytes(&normalized);
+    assert_ne!(draft_digest, digest);
+    let decoded =
+        unleash_harness::ast::decode(&normalized).expect("définition v1.1 de fixture décodable");
+    assert_eq!(decoded.workflow_id().as_str(), WORKFLOW_ID);
+
+    let rendezvous = local_test_dir("f006-root-fail-rdv").expect("socket de fixture");
+    tokio::fs::set_permissions(rendezvous.path(), std::fs::Permissions::from_mode(0o700))
+        .await
+        .expect("protéger le rendez-vous de fixture");
+    let data = local_test_dir("f006-root-fail-data").expect("données de fixture");
+    let data_root = data.path().to_path_buf();
+    let seed_root = data_root.clone();
+    let mut create =
+        tokio::task::spawn_blocking(move || prepare_manual_draft_command(&seed_root, &text))
+            .await
+            .expect("préparer le projet de fixture");
+
+    let (daemon, mut client) = start_fixture_daemon(DaemonConfig {
+        data_root: Some(data_root.clone()),
+        rendezvous_dir: Some(rendezvous.path().to_path_buf()),
+        ..DaemonConfig::default()
+    })
+    .await;
+    create.authority_generation = client.hello().authority_generation;
+    let created = client
+        .send_command(&create)
+        .await
+        .expect("CreateWorkflowDraft engage le texte manuel");
+    assert_eq!(created.state, ReceiptState::Completed);
+    assert_eq!(created.aggregate_id, DRAFT.as_uuid());
+    assert_eq!(created.new_revision, Revision::new(1));
+
+    let report_id = Uuid::from_u128(0x69b1);
+    let report = validate_and_read_catalogue_report(&mut client, 0x69b1, report_id, None)
+        .await
+        .expect("ValidateWorkflowDraft valide le fail racine v1.1 sur catalogue vide");
+    assert_eq!(report.status, WorkflowValidationStatus::Valid);
+    assert_eq!(report.workflow_profile, Some(WorkflowValidationProfile::V1_1));
+    assert_eq!(report.project_id, PROJECT);
+    assert_eq!(report.validation_report_id, report_id);
+    assert_eq!(report.draft_id, DRAFT);
+    assert_eq!(report.draft_revision, created.new_revision);
+    assert_eq!(report.draft_digest, draft_digest);
+    assert_eq!(report.normalized_digest, Some(digest));
+    assert!(
+        report
+            .required_capabilities
+            .as_ref()
+            .is_some_and(Vec::is_empty)
+    );
+    assert_eq!(
+        report.bounds,
+        Some(WorkflowValidationBounds {
+            activation_upper_bound: 1,
+            max_step_activations: 1,
+            max_agent_executions: 0,
+            max_concurrent_action_executions: 0,
+        })
+    );
+    assert!(report.diagnostics.is_empty());
+
+    let published = publish_and_derive(&mut client, &report, digest)
+        .await
+        .expect("PublishWorkflowVersion engage la version v1.1 validée");
+    assert_prepared_run_pins_publication(&mut client, create, &published, digest).await;
+    drop(client);
+    daemon
+        .shutdown_graceful("F006 publication du fail racine")
+        .await
+        .expect("arrêter le daemon de fixture");
+
+    tokio::task::spawn_blocking(move || {
+        assert_retained_catalogue_has_no_dependencies(&data_root, report.catalogue_snapshot_ref);
+        assert_published_bytes(&data_root, digest, &normalized, &published);
+    })
+    .await
+    .expect("relire le catalogue et les octets publiés");
+}
+
+fn prepare_manual_draft_command(root: &Path, text: &str) -> CommandEnvelope {
+    let store = UnleashStore::open(fixture_store_config(root)).expect("Store de fixture");
+    let actor = ActorId::new(format!("uid:{}", effective_uid())).expect("acteur local de fixture");
+    store
+        .register_principal(actor.as_str(), "user", actor.as_str())
+        .expect("principal local de fixture");
+    seed_project(&store, &actor);
+    assert!(
+        store
+            .read_workflow_validation_registry_entries(PROJECT)
+            .expect("registre du projet de fixture")
+            .is_empty()
+    );
+    let command = seed_command(
+        &store,
+        0x69b0,
+        "CreateWorkflowDraft",
+        DRAFT.as_uuid(),
+        json!({"source": {"kind": "text", "text": text}}),
+    );
+    store.shutdown().expect("fermer le Store de préparation");
+    command
+}
+
+fn assert_retained_catalogue_has_no_dependencies(
+    root: &Path,
+    reference: WorkflowCatalogueSnapshotRef,
+) {
+    let store = UnleashStore::open(fixture_store_config(root)).expect("Store de relecture");
+    let manifest = store
+        .read_workflow_validation_catalogue_manifest(PROJECT, reference, None)
+        .expect("catalogue du rapport durable");
+    assert_eq!(Sha256Digest::from_bytes(&manifest), reference.digest);
+    let manifest: Map<String, Value> =
+        serde_json::from_slice(&manifest).expect("manifeste objet de fixture");
+    if let Some(versions) = manifest.get("versions") {
+        assert_eq!(versions, &json!([]));
+    }
+    store.shutdown().expect("fermer le Store de relecture");
+}
+
+async fn assert_prepared_run_pins_publication(
+    client: &mut UnleashClient,
+    draft: CommandEnvelope,
+    published: &CommandReceipt,
+    digest: Sha256Digest,
+) {
+    let mission = MissionId::from_u128(0x69b3);
+    let assign = CommandEnvelope {
+        request_id: RequestId::from_u128(0x69b3),
+        command_id: CommandId::from_u128(0x69b3),
+        aggregate_id: mission.as_uuid(),
+        command_type: "AssignMission".to_owned(),
+        payload: fixture_payload(json!({
+            "completion_policy": "mechanical",
+            "scopes": {"implementation": {"kind": "project", "revision": 1}},
+        })),
+        ..draft.clone()
+    };
+    let assigned = client
+        .send_command(&assign)
+        .await
+        .expect("AssignMission engage le mandat de fixture");
+    let scope: Sha256Digest = assigned
+        .result_ref
+        .as_deref()
+        .and_then(|reference| reference.strip_prefix("mission-scope:"))
+        .expect("référence du mandat engagé")
+        .parse()
+        .expect("empreinte du mandat");
+    let run = RunId::from_u128(0x69b4);
+    let create = CommandEnvelope {
+        request_id: RequestId::from_u128(0x69b4),
+        command_id: CommandId::from_u128(0x69b4),
+        aggregate_id: run.as_uuid(),
+        command_type: "CreateRun".to_owned(),
+        payload: fixture_payload(json!({
+            "mission_id": mission,
+            "source": version_source(digest),
+            "purpose": "operational",
+            "predecessor_run_id": null,
+            "selection_reason": "Préparer le run de la version locale publiée",
+            "scope_ref": scope,
+        })),
+        ..draft
+    };
+    let created = client
+        .send_command(&create)
+        .await
+        .expect("CreateRun prépare la version publiée");
+    assert_eq!(created.state, ReceiptState::Completed);
+    assert_eq!(created.aggregate_id, run.as_uuid());
+    assert_eq!(created.new_revision, Revision::new(1));
+    assert_eq!(created.result_ref, Some(format!("workflow-run:{run}")));
+    let read = client
+        .query(&QueryEnvelope {
+            protocol_version: ProtocolVersion,
+            request_id: RequestId::from_u128(0x69b5),
+            query_type: "GetRun".to_owned(),
+            project_id: create.project_id,
+            payload: fixture_payload(json!({"run_id": run})),
+        })
+        .await
+        .expect("GetRun relit le run préparé");
+    let cursor = read.watermark.expect("curseur du run préparé");
+    assert_eq!(cursor.stream_id, created.event_cursor.stream_id);
+    assert!(cursor.sequence >= created.event_cursor.sequence);
+    let version_id = published
+        .result_ref
+        .as_deref()
+        .and_then(|reference| reference.strip_prefix("workflow-version:"))
+        .expect("identité de la version publiée");
+    assert_eq!(read.result.get("run_id"), Some(&json!(run)));
+    assert_eq!(read.result.get("project_id"), Some(&json!(PROJECT)));
+    assert_eq!(read.result.get("mission_id"), Some(&json!(mission)));
+    assert_eq!(read.result.get("state"), Some(&json!("prepared")));
+    assert_eq!(
+        read.result.get("workflow_version_id"),
+        Some(&json!(version_id))
+    );
+    assert_eq!(read.result.get("definition_hash"), Some(&json!(digest)));
 }
 
 // Le producteur de validation complet n'est pas requis pour exercer son manifeste retenu.
