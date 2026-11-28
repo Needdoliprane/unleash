@@ -240,14 +240,18 @@ fn validate_output_types(
     let catalogue = resolve_local(store, entries, roles)?;
     let (pointer, producer, message) = match compile_workflow(bytes, &catalogue.documents) {
         Err(CompileWorkflowError::Diagnostic(
-            CompilationDiagnostic::IncompatibleResultStatus { pointer, producer, .. },
+            CompilationDiagnostic::IncompatibleResultStatus {
+                pointer, producer, ..
+            },
         )) => (
             pointer,
             producer,
             "La comparaison de la garde est incompatible avec le statut textuel.",
         ),
         Err(CompileWorkflowError::Diagnostic(
-            CompilationDiagnostic::IncompatibleResultOutput { pointer, producer, .. },
+            CompilationDiagnostic::IncompatibleResultOutput {
+                pointer, producer, ..
+            },
         )) => (
             pointer,
             producer,
