@@ -849,16 +849,17 @@ fn fixture_contract_profile(
         "required": ["change_request", "base_snapshot"],
         "properties": {"change_request": {"type": "string"}, "base_snapshot": {"type": "string"}}
     });
-    let (output_field, output_type) = match entry_contract {
-        FixtureSkillContract::NativeJsonSha256(_) => ("sha256", "string"),
-        FixtureSkillContract::Embedded | FixtureSkillContract::LegacyProfile => ("ok", "boolean"),
+    let (output_field, output_type) = if entry_contract.native_executor().is_some() {
+        ("sha256", "string")
+    } else {
+        ("ok", "boolean")
     };
     let output = json!({
         "type": "object",
         "required": [output_field],
         "properties": {(output_field): {"type": output_type}}
     });
-    let rule = json!({
+    let output_rule = json!({
         "id": "output-shape",
         "validator": "json_schema",
         "phase": "completion",
@@ -866,7 +867,20 @@ fn fixture_contract_profile(
         "on_unknown": "block",
         "parameters": {"target": "output"}
     });
+    let mut rules = Vec::new();
+    if matches!(entry_contract, FixtureSkillContract::NativeInputAndOutput) {
+        rules.push(json!({
+            "id": "input-shape", "validator": "json_schema", "phase": "input",
+            "severity": "required", "on_unknown": "fail", "parameters": {"target": "input"}
+        }));
+    }
+    rules.push(output_rule);
     let hash = |value: &Value| canonical_sha256(value).expect("empreinte RFC 8785").hex();
+    let required: Vec<_> = rules
+        .iter()
+        .rev()
+        .map(|rule| json!({"id": rule.get("id").expect("règle nommée"), "sha256": hash(rule)}))
+        .collect();
     let profile = json!({
         "schema_version": "unleash.contract-profile.v1",
         "profile_id": "contract.publication",
@@ -874,7 +888,7 @@ fn fixture_contract_profile(
         "canonicalization": "RFC8785",
         "input_schema_sha256": hash(&input),
         "output_schema_sha256": hash(&output),
-        "required_rules": [{"id": "output-shape", "sha256": hash(&rule)}],
+        "required_rules": required,
         "allowed_extension_validators": [],
         "execution_versions": {
             "compiler": {"id": "workflow-compiler", "version": 1},
@@ -883,7 +897,7 @@ fn fixture_contract_profile(
         }
     });
     let contract =
-        json!({"contract_id": "contract.publication", "version": version, "rules": [rule]});
+        json!({"contract_id": "contract.publication", "version": version, "rules": rules});
     (input, output, contract, profile)
 }
 
@@ -892,6 +906,17 @@ enum FixtureSkillContract {
     Embedded,
     LegacyProfile,
     NativeJsonSha256(u64),
+    NativeInputAndOutput,
+}
+
+impl FixtureSkillContract {
+    fn native_executor(self) -> Option<u64> {
+        match self {
+            Self::NativeJsonSha256(version) => Some(version),
+            Self::NativeInputAndOutput => Some(1),
+            Self::Embedded | Self::LegacyProfile => None,
+        }
+    }
 }
 
 fn add_native_role_metadata(role: &mut Value, actor: &ActorId) {
@@ -1016,10 +1041,8 @@ fn publish_contract_fixture(
     let (input, output, contract, profile) =
         fixture_contract_profile(contract_version, entry_contract);
     let (contract_field, descriptor) = match entry_contract {
-        FixtureSkillContract::Embedded | FixtureSkillContract::NativeJsonSha256(_) => {
-            ("contract", contract)
-        }
         FixtureSkillContract::LegacyProfile => ("contract_profile", contract_ref),
+        _ => ("contract", contract),
     };
     let mut skill = json!({
         "schema_version": "unleash.skill.v1",
@@ -1035,7 +1058,7 @@ fn publish_contract_fixture(
         "acl": {"requested_grants": []},
         "evaluation_policy": {"judge_policy": "none"}
     });
-    if let FixtureSkillContract::NativeJsonSha256(executor_version) = entry_contract {
+    if let Some(executor_version) = entry_contract.native_executor() {
         add_native_role_metadata(&mut role, actor);
         add_native_skill_metadata(&mut skill, executor_version);
     }
@@ -1094,14 +1117,17 @@ struct NativePublication {
     catalogue: [Value; 3],
 }
 
-fn seed_native_publication(config: StoreConfig, executor_version: u64) -> NativePublication {
+fn seed_native_publication(
+    config: StoreConfig,
+    entry_contract: FixtureSkillContract,
+) -> NativePublication {
     let actor = ActorId::new(format!("uid:{}", effective_uid())).expect("acteur local de fixture");
     let (fixture, _, _) = workflow_run::prepare(config, actor.clone(), AgentLevel::N, |_, _, _| {});
     seed_project(&fixture.store, &actor);
     let (role, skill, [profile, _]) = publish_contract_fixture(
         &fixture,
         &actor,
-        FixtureSkillContract::NativeJsonSha256(executor_version),
+        entry_contract,
         2,
     );
     let mut definition = definition_with_local_contract();
@@ -1142,7 +1168,7 @@ fn seed_native_publication(config: StoreConfig, executor_version: u64) -> Native
 async fn validate_native_publication(
     data: &Path,
     rendezvous: &Path,
-    executor_version: u64,
+    entry_contract: FixtureSkillContract,
 ) -> (
     DaemonConfig,
     NativePublication,
@@ -1153,7 +1179,7 @@ async fn validate_native_publication(
         .expect("protéger le rendez-vous de fixture");
     let seed_config = fixture_store_config(data);
     let mut fixture =
-        tokio::task::spawn_blocking(move || seed_native_publication(seed_config, executor_version))
+        tokio::task::spawn_blocking(move || seed_native_publication(seed_config, entry_contract))
             .await
             .expect("préparer le catalogue et le texte natif");
     let config = DaemonConfig {
@@ -1187,7 +1213,17 @@ struct PreparedNativeRun {
 }
 
 async fn prepare_published_native_run(data: &Path, rendezvous: &Path) -> PreparedNativeRun {
-    let (config, fixture, report) = validate_native_publication(data, rendezvous, 1).await;
+    prepare_published_native_contract(data, rendezvous, FixtureSkillContract::NativeJsonSha256(1))
+        .await
+}
+
+async fn prepare_published_native_contract(
+    data: &Path,
+    rendezvous: &Path,
+    entry_contract: FixtureSkillContract,
+) -> PreparedNativeRun {
+    let (config, fixture, report) =
+        validate_native_publication(data, rendezvous, entry_contract).await;
     let NativePublication {
         mut draft,
         digest,
@@ -1462,9 +1498,106 @@ async fn t_f005_001_executes_the_pinned_native_skill_on_its_admitted_attempt() {
     .expect("relire le candidat de sortie natif après arrêt");
 }
 
+// T-F005-001 / REQ-WF-001 / REQ-AGENT-005 — observer l’inventaire avant tout lancement.
+#[tokio::test]
+async fn t_f005_001_attests_the_native_input_and_output_rules_before_admission() {
+    let rendezvous = local_test_dir("f005-rules-rdv").expect("socket de fixture");
+    let data = local_test_dir("f005-rules-data").expect("données de fixture");
+    let config = fixture_store_config(data.path());
+    let mut run = prepare_published_native_contract(
+        data.path(),
+        rendezvous.path(),
+        FixtureSkillContract::NativeInputAndOutput,
+    )
+    .await;
+    let assignment = assign_native_entry_task(&mut run).await.expect("AssignTask");
+    let invocation = assignment.invocation;
+    let bundle = assignment.bundle;
+    let read_config = config.clone();
+    let hash =
+        tokio::task::spawn_blocking(move || native_observation_hash(&read_config, &assignment))
+            .await
+            .expect("attendre l’observation native");
+    drop(run.client);
+    run.daemon
+        .shutdown_graceful("F005 inventaire des règles locales")
+        .await
+        .expect("arrêter le daemon après observation");
+    drop(run.daemon);
+
+    let hash = hash.expect("l'observateur doit publier sa décision pour l'affectation");
+    let proof: Value = tokio::task::spawn_blocking(move || {
+        let store = UnleashStore::open(config).expect("rouvrir le Store de l’observation");
+        let bytes = store
+            .read_verified_object_bytes(hash)
+            .expect("relire la preuve CAS");
+        store.shutdown().expect("fermer le Store");
+        serde_json::from_slice(&bytes).expect("décoder l’observation publiée")
+    })
+    .await
+    .expect("relire l’inventaire avant admission");
+    assert_eq!(proof.get("invocation_id"), Some(&json!(invocation)));
+    assert_eq!(proof.get("effective_bundle_hash"), Some(&json!(bundle)));
+    assert_eq!(
+        proof.get("billable_effects"),
+        Some(&json!([])),
+        "les deux règles locales épinglées doivent produire un inventaire vide avant admission"
+    );
+    for (field, path) in [
+        ("run_plan", "/effective_bundle_hash"),
+        ("role", "/plan/bindings/developer/role/content_hash"),
+        ("skill", "/plan/bindings/developer/entry_skill/content_hash"),
+        (
+            "contract",
+            "/plan/bindings/developer/contracts/0/content_hash",
+        ),
+    ] {
+        assert_eq!(
+            proof.get("effect_documents").and_then(|pins| pins.get(field)),
+            Some(run.projection.pointer(path).expect("document épinglé dans le run")),
+            "{field}"
+        );
+    }
+}
+
+fn native_observation_hash(
+    config: &StoreConfig,
+    assignment: &NativeAssignment,
+) -> Result<Sha256Digest, String> {
+    let (_, token) = wait_for_native_turn_coordinates(config, assignment)?;
+    let unit = AdmissionUnit::Invocation(assignment.invocation);
+    let binding = format!(
+        "execution-eligibility:v1:{}:{}:{}:{}:{}:{}",
+        unit.kind(),
+        assignment.invocation,
+        assignment.revision,
+        token.authority_generation,
+        token.daemon_epoch,
+        token.inputs
+    );
+    let db = Connection::open_with_flags(&config.db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .expect("lire la décision de l’observateur");
+    let hash: String = db
+        .query_row(
+            "SELECT e.object_hash FROM admission_eligibility_observations a
+             JOIN evidence e USING(evidence_id)
+             JOIN object_references r ON r.owner_kind='evidence' AND r.owner_id=e.evidence_id
+                 AND r.source_field='object_hash' AND r.object_hash=e.object_hash AND r.state='live'
+             WHERE e.snapshot_ref=?1 AND e.producer_id=?2 AND e.kind='observation'
+                 AND e.schema_version=1 AND e.availability='available'
+             ORDER BY a.observation_seq DESC LIMIT 1",
+            rusqlite::params![binding, INVOCATION_ELIGIBILITY_OBSERVER_PRINCIPAL],
+            |row| row.get(0),
+        )
+        .map_err(|error| format!("observation de l’affectation indisponible ({error})"))?;
+    hash.parse()
+        .map_err(|error| format!("empreinte de l’observation invalide ({error})"))
+}
+
 struct NativeAssignment {
     task: Uuid,
     invocation: InvocationId,
+    revision: Revision,
     bundle: Sha256Digest,
 }
 
@@ -1638,6 +1771,7 @@ async fn assign_native_entry_task(run: &mut PreparedNativeRun) -> Result<NativeA
     Ok(NativeAssignment {
         task,
         invocation,
+        revision: queued.aggregate_revision,
         bundle,
     })
 }
@@ -1848,7 +1982,12 @@ fn wait_for_native_output(
 async fn t_f006_009_refuses_an_unknown_native_skill_executor_version() {
     let rendezvous = local_test_dir("f006-native-rdv").expect("socket de fixture");
     let data = local_test_dir("f006-native-data").expect("données de fixture");
-    let (_, _, report) = validate_native_publication(data.path(), rendezvous.path(), 2).await;
+    let (_, _, report) = validate_native_publication(
+        data.path(),
+        rendezvous.path(),
+        FixtureSkillContract::NativeJsonSha256(2),
+    )
+    .await;
     assert!(
         matches!(&report, Err(ClientError::Remote(error))
             if error.code == ErrorCode::ContractViolation
