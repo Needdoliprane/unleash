@@ -7,8 +7,10 @@ use crate::{StoreError, SystemUtcClock};
 
 #[path = "v5_recovery_leases.rs"]
 mod v5;
+#[path = "v6_recovery_actions.rs"]
+mod v6;
 
-const VERSION: i64 = v5::VERSION;
+const VERSION: i64 = v6::VERSION;
 const V4_SCHEMA: &str = include_str!("schema.sql");
 const V4_TABLES: [&str; 5] = [
     "command_receipts",
@@ -96,6 +98,15 @@ async fn prepare_schema(connection: &mut MySqlConnection) -> Result<u64, StoreEr
         .as_bytes(),
     )
     .as_prefixed_str();
+    let v6_digest = Sha256Digest::from_bytes(
+        concat!(
+            include_str!("schema.sql"),
+            include_str!("v5_recovery_leases.sql"),
+            include_str!("v6_recovery_actions.sql")
+        )
+        .as_bytes(),
+    )
+    .as_prefixed_str();
     if tables.is_empty() {
         create_v4(connection, &v4_digest).await?;
     } else if !V4_TABLES
@@ -103,7 +114,9 @@ async fn prepare_schema(connection: &mut MySqlConnection) -> Result<u64, StoreEr
         .all(|base| tables.iter().any(|(name, _)| name.as_str() == *base))
         || tables.iter().any(|(name, engine)| {
             engine != "InnoDB"
-                || !(V4_TABLES.contains(&name.as_str()) || v5::TABLES.contains(&name.as_str()))
+                || !(V4_TABLES.contains(&name.as_str())
+                    || v5::TABLES.contains(&name.as_str())
+                    || v6::TABLES.contains(&name.as_str()))
         })
     {
         return Err(interrupted());
@@ -118,7 +131,8 @@ async fn prepare_schema(connection: &mut MySqlConnection) -> Result<u64, StoreEr
     .ok_or_else(interrupted)?;
     let expected = match version {
         4 => &v4_digest,
-        VERSION => &v5_digest,
+        v5::VERSION => &v5_digest,
+        VERSION => &v6_digest,
         _ => {
             return Err(StoreError::UnsupportedSchemaVersion {
                 found: version,
@@ -133,10 +147,17 @@ async fn prepare_schema(connection: &mut MySqlConnection) -> Result<u64, StoreEr
             actual: "divergent".into(),
         });
     }
+    if version == 4 {
+        if tables.iter().any(|(name, _)| v6::TABLES.contains(&name.as_str())) {
+            return Err(interrupted());
+        }
+        v6::verify_legacy_events(connection).await?;
+    }
     let next = epoch
         .checked_add(1)
         .ok_or_else(|| unavailable("époque saturée"))?;
     v5::qualify(connection, &tables, version, &v4_digest, &v5_digest, epoch).await?;
+    v6::qualify(connection, &tables, version, &v5_digest, &v6_digest, epoch).await?;
     let update = sqlx::query(
         "UPDATE mysql_project_ledger SET writer_epoch = ?
          WHERE singleton = 1 AND writer_epoch = ? AND schema_version = ? AND schema_digest = ?",
@@ -144,7 +165,7 @@ async fn prepare_schema(connection: &mut MySqlConnection) -> Result<u64, StoreEr
     .bind(next)
     .bind(epoch)
     .bind(VERSION)
-    .bind(v5_digest)
+    .bind(v6_digest)
     .execute(connection)
     .await
     .map_err(|_| unavailable("engagement de l'époque"))?;
