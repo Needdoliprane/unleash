@@ -1124,12 +1124,7 @@ fn seed_native_publication(
     let actor = ActorId::new(format!("uid:{}", effective_uid())).expect("acteur local de fixture");
     let (fixture, _, _) = workflow_run::prepare(config, actor.clone(), AgentLevel::N, |_, _, _| {});
     seed_project(&fixture.store, &actor);
-    let (role, skill, [profile, _]) = publish_contract_fixture(
-        &fixture,
-        &actor,
-        entry_contract,
-        2,
-    );
+    let (role, skill, [profile, _]) = publish_contract_fixture(&fixture, &actor, entry_contract, 2);
     let mut definition = definition_with_local_contract();
     assert_eq!(definition.pointer("/body/id"), Some(&json!("develop")));
     assert_eq!(
@@ -1510,7 +1505,9 @@ async fn t_f005_001_attests_the_native_input_and_output_rules_before_admission()
         FixtureSkillContract::NativeInputAndOutput,
     )
     .await;
-    let assignment = assign_native_entry_task(&mut run).await.expect("AssignTask");
+    let assignment = assign_native_entry_task(&mut run)
+        .await
+        .expect("AssignTask");
     let invocation = assignment.invocation;
     let bundle = assignment.bundle;
     let read_config = config.clone();
@@ -1553,8 +1550,14 @@ async fn t_f005_001_attests_the_native_input_and_output_rules_before_admission()
         ),
     ] {
         assert_eq!(
-            proof.get("effect_documents").and_then(|pins| pins.get(field)),
-            Some(run.projection.pointer(path).expect("document épinglé dans le run")),
+            proof
+                .get("effect_documents")
+                .and_then(|pins| pins.get(field)),
+            Some(
+                run.projection
+                    .pointer(path)
+                    .expect("document épinglé dans le run")
+            ),
             "{field}"
         );
     }
@@ -1753,9 +1756,13 @@ async fn assign_native_entry_task(run: &mut PreparedNativeRun) -> Result<NativeA
         .expect("invocation du reçu AssignTask")
         .parse()
         .expect("identité de l’invocation");
-    let queued =
-        native_receipt_event(&run.client, &assigned, invocation.as_uuid(), "InvocationQueued")
-            .await?;
+    let queued = native_receipt_event(
+        &run.client,
+        &assigned,
+        invocation.as_uuid(),
+        "InvocationQueued",
+    )
+    .await?;
     assert_eq!(queued.payload.get("task_id"), Some(&json!(task)));
     assert_eq!(
         queued.payload.get("trigger_event_id"),
@@ -1841,7 +1848,9 @@ async fn execute_published_native_task(
             error => format!("ordonnancement du worker : {error:?}"),
         })?;
     let InvocationWorkerStep::Admitted { admission, start } = turn else {
-        return Err(format!("invocation attendue {invocation}, décision {turn:?}"));
+        return Err(format!(
+            "invocation attendue {invocation}, décision {turn:?}"
+        ));
     };
     assert_eq!(admission.unit, unit);
     let attempt = admission.attempt_id.expect("tentative réservée");
@@ -1851,12 +1860,13 @@ async fn execute_published_native_task(
     assert!(cursor.sequence > admission.event_cursor.sequence);
     assert!(identity.pid > 0);
     let database = config.db_path.clone();
-    let digest = tokio::task::spawn_blocking(move || {
-        wait_for_native_output(&database, invocation, attempt)
-    })
-    .await
-    .expect("observer la référence de sortie de la tentative")
-    .ok_or_else(|| format!("aucun candidat pour l’invocation {invocation}, tentative {attempt}"))?;
+    let digest =
+        tokio::task::spawn_blocking(move || wait_for_native_output(&database, invocation, attempt))
+            .await
+            .expect("observer la référence de sortie de la tentative")
+            .ok_or_else(|| {
+                format!("aucun candidat pour l’invocation {invocation}, tentative {attempt}")
+            })?;
     Ok((attempt, digest))
 }
 
@@ -1872,7 +1882,9 @@ fn wait_for_native_turn_coordinates(
         let (pool, token) = native_turn_coordinates(&db, assignment)?;
         if let Some(expiry) = token.valid_until {
             if expiry <= config.clock.now_ms() {
-                return Err(format!("observation d’éligibilité expirée pour {invocation}"));
+                return Err(format!(
+                    "observation d’éligibilité expirée pour {invocation}"
+                ));
             }
             return Ok((pool, token));
         }

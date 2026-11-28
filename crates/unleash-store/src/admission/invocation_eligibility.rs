@@ -442,7 +442,8 @@ impl EffectTarget {
                 bundle_hash: plan_hash,
             },
             MAX_EFFECT_DOCUMENT_BYTES,
-        ))? else {
+        ))?
+        else {
             return Ok(None);
         };
         let registry = plan.registry_versions();
@@ -686,7 +687,10 @@ fn skill_and_contract_are_local(
     reference: &VersionRef,
 ) -> Result<bool, StoreError> {
     let executor = skill.get("native_executor");
-    let catalogue_version = match (skill.get("schema_version").and_then(Value::as_str), executor) {
+    let catalogue_version = match (
+        skill.get("schema_version").and_then(Value::as_str),
+        executor,
+    ) {
         (Some("unleash.skill.v1"), None) => 1,
         (Some("unleash.skill.v2"), Some(_)) => 2,
         _ => return Ok(false),
@@ -1304,11 +1308,23 @@ mod tests {
         let repeated_pin = pin(&repeated_id)?;
         let duplicate_rules = [input.clone(), repeated_id];
         let duplicate_pins = [input_pin.clone(), repeated_pin];
-        assert!(!schema_rule_pins_match(&duplicate_rules, &duplicate_pins, true)?);
+        assert!(!schema_rule_pins_match(
+            &duplicate_rules,
+            &duplicate_pins,
+            true
+        )?);
         let wrong_digest = json!({"id":"output-shape", "sha256":canonical_sha256(&input)?.hex()});
         let valid = [input, output];
-        assert!(!schema_rule_pins_match(&valid, &[input_pin.clone(), wrong_digest], true)?);
-        assert!(!schema_rule_pins_match(&valid, &[input_pin.clone(), input_pin], true)?);
+        assert!(!schema_rule_pins_match(
+            &valid,
+            &[input_pin.clone(), wrong_digest],
+            true
+        )?);
+        assert!(!schema_rule_pins_match(
+            &valid,
+            &[input_pin.clone(), input_pin],
+            true
+        )?);
         Ok(())
     }
 }
