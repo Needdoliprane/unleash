@@ -464,17 +464,9 @@ impl UnleashDaemon {
         apply_store_overrides(&mut store_cfg, &config);
 
         let diagnostic_config = store_cfg.clone();
-        let store_open_res = tokio::task::spawn_blocking(move || -> Result<_, DaemonError> {
-            let boot_id = current_boot_identity()?.as_str().to_owned();
-            store_cfg.owner_uid = effective_uid();
-            store_cfg.boot_identity.clone_from(&boot_id);
-            let opened = UnleashStore::open_classified(store_cfg);
-            Ok((opened, boot_id))
-        })
-        .await
-        .map_err(|e| DaemonError::InvalidConfiguration(format!("Join error store open: {e}")))?;
-
-        let (opened, boot_id) = store_open_res?;
+        let (lock, opened, boot_id) =
+            open_local_store(lock, store_cfg, |cfg| UnleashStore::open_classified(cfg).map(Arc::new))
+                .await?;
         let opened = match opened {
             Ok(opened) => opened,
             Err(unleash_store::StoreOpenFailure {
@@ -503,7 +495,7 @@ impl UnleashDaemon {
             admin_proof,
             listener: tokio_listener,
             socket_path,
-        } = prepare_local_recovery(Arc::new(opened), lock, boot_id, rdv_dir.clone()).await?;
+        } = prepare_local_recovery(opened, lock, boot_id, rdv_dir.clone()).await?;
         let auth_verifier: Arc<dyn crate::auth::AuthVerifierPort> =
             Arc::new(AdministrativeAuthVerifier {
                 inner: Arc::clone(&config.auth_verifier),
@@ -635,6 +627,27 @@ impl UnleashDaemon {
             }
         }
     }
+}
+
+async fn open_local_store(
+    lock: AuthorityLock,
+    mut config: StoreConfig,
+    open: impl FnOnce(StoreConfig) -> Result<Arc<UnleashStore>, unleash_store::StoreOpenFailure>
+    + Send
+    + 'static,
+) -> Result<
+    (AuthorityLock, Result<Arc<UnleashStore>, unleash_store::StoreOpenFailure>, String),
+    DaemonError,
+> {
+    let (opened, boot_id) = tokio::task::spawn_blocking(move || -> Result<_, DaemonError> {
+        let boot_id = current_boot_identity()?.as_str().to_owned();
+        config.owner_uid = effective_uid();
+        config.boot_identity.clone_from(&boot_id);
+        Ok((open(config), boot_id))
+    })
+    .await
+    .map_err(|e| DaemonError::InvalidConfiguration(format!("Join error store open: {e}")))??;
+    Ok((lock, opened, boot_id))
 }
 
 struct LocalStartup {
