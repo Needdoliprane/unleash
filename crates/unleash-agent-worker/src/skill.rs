@@ -43,13 +43,59 @@ struct EntrySkillFields {
 #[serde(deny_unknown_fields)]
 struct EntrySkillPin {
     entry_kind: EntrySkillKind,
-    entry_id: String,
+    entry_id: WorkerSkillEntryKey,
     scope: EntrySkillScope,
     version: u64,
-    registry_version_id: String,
+    registry_version_id: WorkerSkillVersionKey,
     #[serde(deserialize_with = "canonical_digest")]
     content_hash: Sha256Digest,
     byte_length: usize,
+}
+
+/// Logical identifier of the entry skill in its registry scope.
+#[derive(Debug, Serialize)]
+#[serde(transparent)]
+pub struct WorkerSkillEntryKey(String);
+
+impl TryFrom<String> for WorkerSkillEntryKey {
+    type Error = WorkerChannelError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        if valid_skill_id(&value) {
+            Ok(Self(value))
+        } else {
+            Err(WorkerChannelError::Message)
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for WorkerSkillEntryKey {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::try_from(String::deserialize(deserializer)?).map_err(de::Error::custom)
+    }
+}
+
+/// Opaque key of the published registry version carrying the entry skill.
+#[derive(Debug, Serialize)]
+#[serde(transparent)]
+pub struct WorkerSkillVersionKey(String);
+
+impl TryFrom<String> for WorkerSkillVersionKey {
+    type Error = WorkerChannelError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        if value.trim().is_empty() {
+            Err(WorkerChannelError::Message)
+        } else {
+            Ok(Self(value))
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for WorkerSkillVersionKey {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::try_from(String::deserialize(deserializer)?).map_err(de::Error::custom)
+    }
 }
 
 // Require objects at the V3-specific levels before applying the derived field checks.
@@ -197,8 +243,8 @@ impl WorkerEntrySkill {
     /// Preserve the publication identifiers and exact JSON text for permit preparation.
     /// A project owner qualifies its scope. An absent owner selects the global scope.
     pub fn new(
-        entry_id: &str,
-        registry_version_id: &str,
+        entry_id: WorkerSkillEntryKey,
+        registry_version_id: WorkerSkillVersionKey,
         version: u64,
         project: Option<ProjectId>,
         content_hash: Sha256Digest,
@@ -211,10 +257,10 @@ impl WorkerEntrySkill {
         Self(EntrySkillFields {
             pin: WireObject(EntrySkillPin {
                 entry_kind: EntrySkillKind::Skill,
-                entry_id: entry_id.to_owned(),
+                entry_id,
                 scope,
                 version,
-                registry_version_id: registry_version_id.to_owned(),
+                registry_version_id,
                 content_hash,
                 byte_length: bundle_json.len(),
             }),
@@ -232,9 +278,7 @@ impl EntrySkillFields {
             EntrySkillScope::Project { owner_id } if owner_id.as_uuid().is_nil()
         );
         if invalid_scope
-            || !valid_skill_id(&pin.entry_id)
             || !(1..=MAX_SKILL_VERSION).contains(&pin.version)
-            || pin.registry_version_id.trim().is_empty()
             || bytes.is_empty()
             || pin.byte_length != bytes.len()
             || pin.content_hash != Sha256Digest::from_bytes(bytes)

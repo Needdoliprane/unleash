@@ -11,8 +11,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
 use unleash_agent_worker::{
     WorkerActivationReply, WorkerBinding, WorkerBootstrap, WorkerEntrySkill, WorkerOutputFrame,
-    WorkerPermit, WorkerReply, WorkerReplyKind, WorkerSkillDigests, WorkerSkillPermit, WorkerTask,
-    WorkerTaskPermit, WorkerWireVersion,
+    WorkerPermit, WorkerReply, WorkerReplyKind, WorkerSkillDigests, WorkerSkillEntryKey,
+    WorkerSkillPermit, WorkerSkillVersionKey, WorkerTask, WorkerTaskPermit, WorkerWireVersion,
 };
 use unleash_domain::Sha256Digest;
 use unleash_platform::{
@@ -537,8 +537,10 @@ fn encode_worker_permit(
         };
         let text = std::str::from_utf8(skill.bytes()).map_err(|_| WorkerLaunchError::Readiness)?;
         let entry_skill = WorkerEntrySkill::new(
-            pin.entry_id.as_str(),
-            pin.registry_version_id.as_str(),
+            WorkerSkillEntryKey::try_from(pin.entry_id.as_str().to_owned())
+                .map_err(|_| WorkerLaunchError::Readiness)?,
+            WorkerSkillVersionKey::try_from(pin.registry_version_id.as_str().to_owned())
+                .map_err(|_| WorkerLaunchError::Readiness)?,
             pin.version,
             project,
             pin.content_hash,
@@ -549,7 +551,9 @@ fn encode_worker_permit(
         let frame = encode_frame(&permit)?;
         return Ok((frame, WorkerPermitExpectation::Skill(digests)));
     }
-    let digest = workflow_task.digest().map_err(|_| WorkerLaunchError::Readiness)?;
+    let digest = workflow_task
+        .digest()
+        .map_err(|_| WorkerLaunchError::Readiness)?;
     let permit = WorkerTaskPermit {
         wire_version: WorkerWireVersion::V2,
         binding: binding.clone(),

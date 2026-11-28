@@ -286,7 +286,10 @@ fn t_f005_001_delivers_pinned_skill_after_activation() {
     let mut activated = worker_reply(version, "activated", &binding);
     activated["workflow_task_digest"] = json!(canonical_sha256(&work).unwrap());
     activated["entry_skill_pin_digest"] = json!(canonical_sha256(&expected_pin).unwrap());
-    assert_eq!(replies, [worker_reply(version, "ready", &binding), activated]);
+    assert_eq!(
+        replies,
+        [worker_reply(version, "ready", &binding), activated]
+    );
     assert_skill_confirmation(&replies, expectation);
     fixture.store.shutdown().unwrap();
 }
@@ -327,7 +330,12 @@ fn prepare_skill_activation(config: StoreConfig) -> (Fixture, ProjectId, String,
     fixture
         .store
         .start_prepared_workflow_run(
-            fixture.envelope(23, workflow_run::RUN.as_uuid(), Revision::new(1), "StartRun"),
+            fixture.envelope(
+                23,
+                workflow_run::RUN.as_uuid(),
+                Revision::new(1),
+                "StartRun",
+            ),
             caller.clone(),
         )
         .unwrap();
@@ -345,7 +353,12 @@ fn prepare_skill_activation(config: StoreConfig) -> (Fixture, ProjectId, String,
         &skill,
     );
     assert_ne!(later_hash, Sha256Digest::from_bytes(&skill_bytes));
-    (fixture, project, String::from_utf8(skill_bytes).unwrap(), admission)
+    (
+        fixture,
+        project,
+        String::from_utf8(skill_bytes).unwrap(),
+        admission,
+    )
 }
 
 fn publish_skill_task_bundle(fixture: &Fixture, caller: &CallerAuthority) -> CommandEnvelope {

@@ -5,7 +5,8 @@ mod skill;
 mod task;
 
 pub use skill::{
-    WorkerEntrySkill, WorkerSkillAcknowledgement, WorkerSkillDigests, WorkerSkillPermit,
+    WorkerEntrySkill, WorkerSkillAcknowledgement, WorkerSkillDigests, WorkerSkillEntryKey,
+    WorkerSkillPermit, WorkerSkillVersionKey,
 };
 pub use task::{WorkerActivationReply, WorkerTask, WorkerTaskAcknowledgement, WorkerTaskPermit};
 
