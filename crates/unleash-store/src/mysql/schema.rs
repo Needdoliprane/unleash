@@ -5,12 +5,13 @@ use unleash_domain::{ClockPort, Sha256Digest};
 use super::unavailable;
 use crate::{StoreError, SystemUtcClock};
 
-const VERSION: i64 = 3;
+const VERSION: i64 = 4;
 const SCHEMA: &str = include_str!("schema.sql");
-const TABLES: [&str; 4] = [
+const TABLES: [&str; 5] = [
     "command_receipts",
     "events",
     "mysql_project_ledger",
+    "principals",
     "projects",
 ];
 

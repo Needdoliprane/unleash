@@ -1,12 +1,13 @@
 //! Experimental `MySQL` store on a dedicated fixture schema.
 //!
-//! One server session owns the writer epoch for project creation, daemon recovery
-//! transitions, and their readback in a common authority stream. Schema version 3
-//! requires a fresh fixture if an earlier experimental layout was used.
+//! One server session owns the writer epoch for principal initialization, project
+//! creation, daemon recovery, and readback in a common authority stream. Schema
+//! version 4 requires a fresh fixture if an earlier experimental layout was used.
 //! Each operation has a five-second monotonic I/O budget. An interrupted operation
 //! leaves the session unavailable until it is closed.
 
 mod command;
+mod principals;
 mod projection;
 mod recovery;
 mod schema;
@@ -47,6 +48,7 @@ enum WriterState {
 
 enum CommitEffect {
     Command(CommandId),
+    PrincipalInitialization,
     RecoveryEntry(DaemonInstanceId),
     RecoveryCompletion {
         started_event_id: Uuid,
@@ -67,6 +69,9 @@ impl WriterState {
         match *self {
             Self::CommitUnknown(CommitEffect::Command(command_id)) => {
                 StoreError::CommandCommitOutcomeUnknown { command_id }
+            }
+            Self::CommitUnknown(CommitEffect::PrincipalInitialization) => {
+                StoreError::PrincipalInitializationCommitOutcomeUnknown
             }
             Self::CommitUnknown(CommitEffect::RecoveryEntry(daemon_instance_id)) => {
                 StoreError::RecoveryEntryCommitOutcomeUnknown { daemon_instance_id }
@@ -173,6 +178,27 @@ impl MySqlProjectStore {
             "délai de lecture de l'état daemon dépassé",
             recovery::read_daemon_state(&mut self.connection),
         )
+        .await
+    }
+
+    /// Initializes the durable owner's principal and the two internal observer principals.
+    ///
+    /// The three rows commit together. Existing rows retain their state and creation time.
+    ///
+    /// # Errors
+    /// An actor already bound to another principal returns [`StoreError::InvariantViolation`]
+    /// and rolls back all three registrations. An unconfirmed commit returns
+    /// [`StoreError::PrincipalInitializationCommitOutcomeUnknown`].
+    ///
+    /// # Cancellation
+    /// Interruption after the write starts and before `COMMIT` leaves this session unavailable.
+    /// Once commit starts, an interrupted operation leaves the unknown outcome latched on the
+    /// session. Reconcile the retained principals on a new session before proceeding.
+    pub async fn initialize_daemon_principals(&mut self) -> Result<(), StoreError> {
+        self.write_transaction(async |connection, state| {
+            principals::initialize(connection, state.owner_uid).await?;
+            Ok(((), Some(CommitEffect::PrincipalInitialization)))
+        })
         .await
     }
 
@@ -360,6 +386,7 @@ struct LedgerState {
     authority_generation: AuthorityGeneration,
     epoch: u64,
     cursor: EventCursor,
+    owner_uid: u32,
 }
 
 async fn read_state(
@@ -367,20 +394,22 @@ async fn read_state(
     for_update: bool,
 ) -> Result<LedgerState, StoreError> {
     let query = if for_update {
-        "SELECT authority_generation, writer_epoch, stream_id, last_sequence
+        "SELECT authority_generation, writer_epoch, stream_id, last_sequence, owner_uid
          FROM mysql_project_ledger WHERE singleton = 1 FOR UPDATE"
     } else {
-        "SELECT authority_generation, writer_epoch, stream_id, last_sequence
+        "SELECT authority_generation, writer_epoch, stream_id, last_sequence, owner_uid
          FROM mysql_project_ledger WHERE singleton = 1"
     };
-    let (authority, epoch, stream, sequence): (String, u64, String, u64) = sqlx::query_as(query)
-        .fetch_one(connection)
-        .await
-        .map_err(|_| unavailable("lecture de l'autorité"))?;
+    let (authority, epoch, stream, sequence, owner_uid): (String, u64, String, u64, u32) =
+        sqlx::query_as(query)
+            .fetch_one(connection)
+            .await
+            .map_err(|_| unavailable("lecture de l'autorité"))?;
     Ok(LedgerState {
         authority_generation: authority.parse()?,
         epoch,
         cursor: EventCursor::new(stream.parse()?, Sequence::new(sequence)),
+        owner_uid,
     })
 }
 
@@ -448,6 +477,7 @@ mod tests {
 
     use tokio::time::timeout;
     use unleash_domain::DaemonInstanceId;
+    use unleash_protocol::{ErrorCode, RetryClass};
 
     use super::{CommitEffect, StoreError, WriterState, read_with_deadline};
 
@@ -487,5 +517,21 @@ mod tests {
             WriterState::Unavailable.interruption("délai de transaction dépassé"),
             StoreError::StorageUnavailable(_)
         ));
+    }
+
+    #[test]
+    fn unconfirmed_principal_initialization_bars_the_session_without_retry() {
+        let state = WriterState::CommitUnknown(CommitEffect::PrincipalInitialization);
+        assert!(matches!(
+            state.ensure_ready(),
+            Err(StoreError::PrincipalInitializationCommitOutcomeUnknown)
+        ));
+        let ipc = state
+            .interruption("délai de transaction dépassé")
+            .to_ipc_error();
+        assert_eq!(ipc.code, ErrorCode::OutcomeUnknown);
+        assert_eq!(ipc.retry_class, RetryClass::Never);
+        assert_eq!(ipc.reason_code, None);
+        assert_eq!(ipc.command_id, None);
     }
 }

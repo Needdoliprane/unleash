@@ -58,6 +58,10 @@ pub enum StoreError {
         command_id: CommandId,
     },
 
+    /// Le stockage n'a pas confirmé le commit d'initialisation des principaux du daemon.
+    #[error("Issue du commit d'initialisation des principaux du daemon inconnue")]
+    PrincipalInitializationCommitOutcomeUnknown,
+
     /// Le stockage n'a pas confirmé le commit d'une entrée en récupération.
     #[error("Issue du commit de reprise inconnue pour l'instance {daemon_instance_id}")]
     RecoveryEntryCommitOutcomeUnknown {
@@ -450,6 +454,7 @@ impl StoreError {
             } => r.error_code(),
 
             Self::CommandCommitOutcomeUnknown { .. }
+            | Self::PrincipalInitializationCommitOutcomeUnknown
             | Self::RecoveryEntryCommitOutcomeUnknown { .. }
             | Self::RecoveryCompletionCommitOutcomeUnknown { .. }
             | Self::ActionOutcomeUnknown { .. } => ErrorCode::OutcomeUnknown,
