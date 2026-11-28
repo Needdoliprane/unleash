@@ -298,19 +298,41 @@ fn t_f005_001_delivers_pinned_skill_after_activation() {
 
 #[test]
 fn t_f005_001_retains_and_checks_v3_skill_output() {
+    let rule = fixture_schema_rule("output-shape", "completion", "output");
     assert_fixture_skill_output(
+        &rule,
         |length| json!(length),
         r#"{"length":3}"#,
         SchemaVerdict::Pass,
     );
     assert_fixture_skill_output(
+        &rule,
         |length| json!(length.to_string()),
         r#"{"length":"3"}"#,
         SchemaVerdict::Fail,
     );
 }
 
+#[test]
+fn t_f005_001_checks_v3_output_shape_with_an_input_only_contract() {
+    let rule = fixture_schema_rule("input-shape", "input", "input");
+    assert_fixture_skill_output(
+        &rule,
+        |length| json!(length.to_string()),
+        r#"{"length":"3"}"#,
+        SchemaVerdict::Fail,
+    );
+}
+
+fn fixture_schema_rule(id: &str, phase: &str, target: &str) -> Value {
+    json!({
+        "id": id, "validator": "json_schema", "phase": phase,
+        "severity": "required", "on_unknown": "block", "parameters": {"target": target}
+    })
+}
+
 fn assert_fixture_skill_output(
+    rule: &Value,
     encode_length: impl FnOnce(usize) -> Value,
     expected_json: &str,
     expected_verdict: SchemaVerdict,
@@ -324,7 +346,7 @@ fn assert_fixture_skill_output(
     let (fixture, project, skill_json, admission) = prepare_skill_activation(
         config,
         |workflow| workflow["body"]["inputs"] = json!({"text": "abc"}),
-        configure_fixture_output_contract,
+        |skill, profile| configure_fixture_output_contract(skill, profile, rule),
     );
     let store = Arc::new(fixture.store);
     let attempt = admission.attempt_id.unwrap();
@@ -353,7 +375,7 @@ fn assert_fixture_skill_output(
         received["entry_skill"]["bundle_json"].as_str(),
         Some(skill_json.as_str())
     );
-    assert_fixture_output_contract(&store, project, &received);
+    assert_fixture_output_contract(&store, project, &received, rule);
     let input = &received["workflow_task"]["inputs"];
     assert_eq!(input, &json!({"text": "abc"}));
     // The fixture produces a result for the confirmed permit on the inherited channel.
@@ -391,7 +413,7 @@ fn assert_fixture_skill_output(
     Arc::into_inner(store).unwrap().shutdown().unwrap();
 }
 
-fn configure_fixture_output_contract(skill: &mut Value, profile: &mut Value) {
+fn configure_fixture_output_contract(skill: &mut Value, profile: &mut Value, rule: &Value) {
     let input = json!({
         "type": "object",
         "required": ["text"],
@@ -404,10 +426,6 @@ fn configure_fixture_output_contract(skill: &mut Value, profile: &mut Value) {
         "properties": {"length": {"type": "integer"}},
         "additionalProperties": false
     });
-    let rule = json!({
-        "id": "output-shape", "validator": "json_schema", "phase": "completion",
-        "severity": "required", "on_unknown": "block", "parameters": {"target": "output"}
-    });
     *profile = json!({
         "schema_version": "unleash.contract-profile.v1",
         "profile_id": "contract.fixture",
@@ -415,7 +433,7 @@ fn configure_fixture_output_contract(skill: &mut Value, profile: &mut Value) {
         "canonicalization": "RFC8785",
         "input_schema_sha256": canonical_sha256(&input).unwrap().hex(),
         "output_schema_sha256": canonical_sha256(&output).unwrap().hex(),
-        "required_rules": [{"id": "output-shape", "sha256": canonical_sha256(&rule).unwrap().hex()}],
+        "required_rules": [{"id": rule["id"], "sha256": canonical_sha256(rule).unwrap().hex()}],
         "allowed_extension_validators": [],
         "execution_versions": {
             "compiler": {"id": "workflow-compiler", "version": 1},
@@ -429,7 +447,12 @@ fn configure_fixture_output_contract(skill: &mut Value, profile: &mut Value) {
     skill["contract"] = json!({"contract_id": "contract.fixture", "version": 1, "rules": [rule]});
 }
 
-fn assert_fixture_output_contract(store: &UnleashStore, project: ProjectId, permit: &Value) {
+fn assert_fixture_output_contract(
+    store: &UnleashStore,
+    project: ProjectId,
+    permit: &Value,
+    rule: &Value,
+) {
     let contract = permit["workflow_task"]["contract_version_id"]
         .as_str()
         .unwrap();
@@ -448,6 +471,7 @@ fn assert_fixture_output_contract(store: &UnleashStore, project: ProjectId, perm
     let profile: Value = serde_json::from_slice(&bytes).unwrap();
     let skill: Value =
         serde_json::from_str(permit["entry_skill"]["bundle_json"].as_str().unwrap()).unwrap();
+    assert_eq!(skill["contract"]["rules"], json!([rule]));
     let schema_digest = canonical_sha256(&skill["output_schema"]).unwrap().hex();
     let rule_digest = canonical_sha256(&skill["contract"]["rules"][0])
         .unwrap()
@@ -455,7 +479,7 @@ fn assert_fixture_output_contract(store: &UnleashStore, project: ProjectId, perm
     assert_eq!(profile["output_schema_sha256"], json!(schema_digest));
     assert_eq!(
         profile["required_rules"],
-        json!([{"id": "output-shape", "sha256": rule_digest}])
+        json!([{"id": rule["id"], "sha256": rule_digest}])
     );
 }
 
