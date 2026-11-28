@@ -6,21 +6,176 @@
     reason = "Fixture setup and assertions"
 )]
 
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
+use serde_json::{Map, Value};
 use sqlx::mysql::{MySqlConnectOptions, MySqlSslMode};
 use sqlx::{Connection, MySqlConnection};
-use unleash_domain::{DaemonInstanceId, DaemonMode, Sequence, StreamId};
-use unleash_protocol::{EventCursor, EventEnvelope};
+use unleash_client::{ClientConfig, UnleashClient};
+use unleash_domain::{
+    ActorId, CommandId, DaemonInstanceId, DaemonMode, ProjectId, RequestId, Revision, Sequence,
+    StreamId,
+};
+use unleash_protocol::{
+    ClientKind, CommandEnvelope, EventCausationKind, EventCursor, EventEnvelope, ProtocolVersion,
+    QueryEnvelope, ReceiptState, Sensitivity,
+};
 use unleash_store::mysql::MySqlProjectStore;
 use unleash_store::{
-    CONNECT_OBSERVER_PRINCIPAL, DaemonStateRow, INVENTORY_OBSERVER_PRINCIPAL, NoopCutpointObserver,
-    ReadEventsOutcome, StoreError,
+    AggregateKind, CONNECT_OBSERVER_PRINCIPAL, CommandMutation, CommitCommandRequest,
+    CommitOutcome, DaemonStateRow, EventAppendSpec, INVENTORY_OBSERVER_PRINCIPAL,
+    NoopCutpointObserver, ProjectRecord, ReadEventsOutcome, SnapshotProjection, StoreError,
 };
+use unleash_testkit::local_test_dir;
 
 use super::recovery_entry::{RecoveryEntryStore, prepare_daemon_recovery};
-use crate::error::DaemonError;
+use crate::{DaemonConfig, DaemonError, DaemonStartOutcome, StorageBackend, UnleashDaemon};
+
+#[tokio::test]
+#[ignore = "requires a fresh, disposable TLS-enabled MySQL 8.4 fixture"]
+async fn t_f002_mysql_daemon_lists_projects_on_socket_after_ready() {
+    let (options, mut store, mut observer) = open_fixture().await;
+    let initial = store.daemon_state().await.unwrap();
+    let project = seed_socket_project(&mut store, &initial).await;
+    store.shutdown().await.unwrap();
+
+    let rdv = local_test_dir("f002-mysql-rdv").unwrap();
+    std::fs::set_permissions(rdv.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let data = local_test_dir("f002-mysql-data").unwrap();
+    let config = DaemonConfig {
+        data_root: Some(data.path().to_path_buf()),
+        rendezvous_dir: Some(rdv.path().to_path_buf()),
+        storage_backend: StorageBackend::MySql,
+        ..DaemonConfig::default()
+    };
+    let DaemonStartOutcome::Started(handle) = UnleashDaemon::start_mysql_fixture(config, options)
+        .await
+        .unwrap()
+    else {
+        panic!("a new MySQL daemon must own the fixture socket");
+    };
+    tokio::time::timeout(Duration::from_secs(15), handle.wait_ready())
+        .await
+        .unwrap_or_else(|_| panic!("the MySQL daemon did not signal Ready"))
+        .unwrap();
+    assert_eq!(handle.mode(), DaemonMode::Ready);
+
+    let (epoch, instance, sequence): (u64, String, u64) = sqlx::query_as(
+        "SELECT ledger.daemon_epoch, ledger.daemon_instance_id, ready.sequence_number
+         FROM mysql_project_ledger AS ledger
+         JOIN events AS ready ON ready.stream_id = ledger.stream_id
+              AND ready.sequence_number = ledger.last_sequence
+         JOIN events AS started ON started.stream_id = ready.stream_id
+              AND started.event_id = ready.causation_event_id
+              AND started.causation_instance_id = ledger.daemon_instance_id
+         WHERE ledger.singleton = 1 AND ledger.authority_generation = ? AND ledger.stream_id = ?
+           AND ledger.daemon_mode = 'ready' AND ready.event_type = 'DaemonReady'
+           AND started.event_type = 'DaemonRecoveryStarted' AND started.sequence_number > ?",
+    )
+    .bind(initial.authority_generation.to_string())
+    .bind(initial.stream_id.to_string())
+    .bind(project.cursor.sequence.as_u64())
+    .fetch_one(&mut observer)
+    .await
+    .unwrap_or_else(|_| panic!("expected the recovery's Ready event at the MySQL watermark"));
+    let ready_cursor = EventCursor::new(initial.stream_id, Sequence::new(sequence));
+
+    let mut client = UnleashClient::connect(ClientConfig::new(
+        handle.socket_path().to_path_buf(),
+        ClientKind::Cli,
+        "f002-mysql-fixture",
+    ))
+    .await
+    .unwrap();
+    let hello = client.hello();
+    assert_eq!(hello.authority_generation, initial.authority_generation);
+    assert_eq!(hello.stream_id, initial.stream_id);
+    assert_eq!(hello.daemon_epoch.as_u64(), epoch);
+    assert_eq!(hello.daemon_instance_id.to_string(), instance);
+    let list = client
+        .query(&QueryEnvelope {
+            protocol_version: ProtocolVersion,
+            request_id: RequestId::from_u128(0xf002_1204),
+            query_type: "ListProjects".into(),
+            project_id: None,
+            payload: Map::new(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(list.result, serde_json::json!([project.value]));
+    assert_eq!(list.watermark, Some(ready_cursor));
+    drop(client);
+    handle.shutdown_graceful("fixture").await.unwrap();
+    observer.close().await.unwrap();
+}
+
+async fn seed_socket_project(
+    store: &mut MySqlProjectStore,
+    state: &DaemonStateRow,
+) -> SnapshotProjection<ProjectRecord> {
+    let project_id = ProjectId::from_u128(0xf002_1201);
+    let request_id = RequestId::from_u128(0xf002_1202);
+    let name = "Retained socket project";
+    let weight = 4;
+    let payload = Map::from_iter([
+        ("name".into(), Value::from(name)),
+        ("weight".into(), Value::from(weight)),
+    ]);
+    let request = CommitCommandRequest {
+        actor_id: ActorId::new(format!("uid:{}", state.owner_uid)).unwrap(),
+        envelope: CommandEnvelope {
+            protocol_version: ProtocolVersion,
+            request_id,
+            command_id: CommandId::from_u128(0xf002_1203),
+            authority_generation: state.authority_generation,
+            actor_ref: None,
+            project_id: Some(project_id),
+            aggregate_id: project_id.as_uuid(),
+            expected_revision: Revision::INITIAL,
+            command_type: "CreateProject".into(),
+            payload: payload.clone(),
+        },
+        target_aggregate: AggregateKind::Project,
+        operation_id: None,
+        receipt_state: ReceiptState::Accepted,
+        result_ref: None,
+        retention_days_override: None,
+        fence_assertion: None,
+        mutation: CommandMutation::CreateProject {
+            project_id,
+            name: name.into(),
+            weight,
+        },
+        events: vec![EventAppendSpec {
+            event_type: "ProjectCreated".into(),
+            aggregate_type: AggregateKind::Project,
+            aggregate_id: project_id.as_uuid(),
+            aggregate_revision: Revision::new(1),
+            project_id: Some(project_id),
+            correlation_id: request_id.as_uuid(),
+            causation_kind: EventCausationKind::Command,
+            causation_id: None,
+            payload,
+            sensitivity: Sensitivity::Project,
+            outbox_destinations: Vec::new(),
+        }],
+        capacity_reservations: Vec::new(),
+        budget_reservations: Vec::new(),
+    };
+    let CommitOutcome::Committed(receipt) = store.commit_command(request).await.unwrap() else {
+        panic!("the fresh MySQL fixture must commit the project");
+    };
+    let project = store.get_project_snapshot(project_id).await.unwrap();
+    assert_eq!(project.value.project_id, project_id);
+    assert_eq!(project.value.name, name);
+    assert_eq!(project.value.weight, weight);
+    assert_eq!(project.value.revision, receipt.new_revision);
+    assert_eq!(project.cursor, receipt.event_cursor);
+    project
+}
 
 #[tokio::test]
 #[ignore = "requires a fresh, disposable TLS-enabled MySQL 8.4 fixture"]
