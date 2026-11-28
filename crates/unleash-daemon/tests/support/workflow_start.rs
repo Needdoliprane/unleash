@@ -5,12 +5,13 @@ use std::{os::unix::fs::PermissionsExt, path::Path};
 use serde_json::{Map, Value, json};
 use unleash_client::ClientError;
 use unleash_daemon::DaemonConfig;
-use unleash_domain::{AgentLevel, CommandId, ReceiptId, RequestId, Revision};
-use unleash_protocol::{CommandEnvelope, ErrorCode, ReasonCode, ReceiptState};
+use unleash_domain::{ActorId, AgentLevel, CommandId, ReceiptId, RequestId, Revision, Sha256Digest};
+use unleash_protocol::{CommandEnvelope, ErrorCode, ReasonCode, ReceiptState, canonical_sha256};
 use unleash_store::{StoreConfig, UnleashStore};
 
 use super::{
     RUN, local_store_config, publish_mandate, scoped_run_query, start, wire_command_with_workflow,
+    wire_seeded_run, workflow_run,
 };
 
 pub(super) async fn fixture(
@@ -19,14 +20,23 @@ pub(super) async fn fixture(
     role_level: AgentLevel,
     customize: impl FnOnce(&mut Value) + Send + 'static,
 ) -> (StoreConfig, DaemonConfig, CommandEnvelope) {
+    fixture_with_seed(data, rendezvous, move |seed| {
+        wire_command_with_workflow(seed, role_level, customize).0
+    })
+    .await
+}
+
+async fn fixture_with_seed(
+    data: &Path,
+    rendezvous: &Path,
+    prepare: impl FnOnce(StoreConfig) -> CommandEnvelope + Send + 'static,
+) -> (StoreConfig, DaemonConfig, CommandEnvelope) {
     std::fs::set_permissions(rendezvous, PermissionsExt::from_mode(0o700)).unwrap();
     let store = local_store_config(data);
     let seed = store.clone();
-    let (create, _) = tokio::task::spawn_blocking(move || {
-        wire_command_with_workflow(seed, role_level, customize)
-    })
-    .await
-    .unwrap();
+    let create = tokio::task::spawn_blocking(move || prepare(seed))
+        .await
+        .unwrap();
     let config = DaemonConfig {
         data_root: Some(data.to_owned()),
         rendezvous_dir: Some(rendezvous.to_owned()),
@@ -60,11 +70,67 @@ fn sequence_at_budget(workflow: &mut Value, activation_limit: u32) {
 async fn t_f005_004_starts_at_exact_activation_budget_and_recovers_once() {
     let data = unleash_testkit::local_test_dir("f005-start-data").unwrap();
     let rendezvous = unleash_testkit::local_test_dir("f005-start-rdv").unwrap();
-    let (store, config, mut create) =
+    let (store, config, create) =
         fixture(data.path(), rendezvous.path(), AgentLevel::N, |workflow| {
             sequence_at_budget(workflow, 2);
         })
         .await;
+    assert_exact_budget_start(store, config, create, None).await;
+}
+
+#[tokio::test]
+async fn t_f005_004_starts_with_canonical_entry_skill_and_recovers_once() {
+    let data = unleash_testkit::local_test_dir("f005-canonical-skill-data").unwrap();
+    let rendezvous = unleash_testkit::local_test_dir("f005-canonical-skill-rdv").unwrap();
+    let mut skill: Value = serde_json::from_str(include_str!(
+        "../../../../.claude/examples/integration-skill.json"
+    ))
+    .unwrap();
+    let mut profile: Value = serde_json::from_str(include_str!(
+        "../../../../.claude/examples/contract-profile.json"
+    ))
+    .unwrap();
+    *skill.get_mut("skill_id").unwrap() = json!("skill.fixture");
+    *skill.pointer_mut("/contract/contract_id").unwrap() = json!("contract.fixture");
+    *skill.pointer_mut("/acl/read_scopes").unwrap() = json!(["project"]);
+    *profile.get_mut("profile_id").unwrap() = json!("contract.fixture");
+    let profile_hash = canonical_sha256(&profile).unwrap();
+
+    let (store, config, create) = fixture_with_seed(data.path(), rendezvous.path(), move |seed| {
+        let actor = ActorId::new(format!("uid:{}", seed.owner_uid)).unwrap();
+        let (fixture, envelope, _) = workflow_run::prepare_with_entry_documents(
+            seed,
+            actor,
+            AgentLevel::N,
+            |workflow, _, _| {
+                sequence_at_budget(workflow, 2);
+                *workflow.pointer_mut("/body/steps/0/inputs").unwrap() = json!({
+                    "source_missions": ["fixture-source"],
+                    "target_ref": "refs/heads/fixture",
+                });
+            },
+            |legacy_skill, legacy_profile| {
+                skill.get_mut("scope")
+                    .unwrap()
+                    .clone_from(legacy_skill.get("scope").unwrap());
+                *legacy_skill = skill;
+                *legacy_profile = profile;
+            },
+        );
+        let (fixture, create, _) = wire_seeded_run(fixture, envelope);
+        fixture.store.shutdown().unwrap();
+        create
+    })
+    .await;
+    assert_exact_budget_start(store, config, create, Some(profile_hash)).await;
+}
+
+async fn assert_exact_budget_start(
+    store: StoreConfig,
+    config: DaemonConfig,
+    mut create: CommandEnvelope,
+    expected_profile: Option<Sha256Digest>,
+) {
     let (daemon, mut client) = start(config.clone()).await;
     let initial_epoch = client.hello().daemon_epoch;
     publish_mandate(&mut client, &mut create).await;
@@ -72,6 +138,16 @@ async fn t_f005_004_starts_at_exact_activation_budget_and_recovers_once() {
 
     let query = scoped_run_query(&create);
     let prepared = client.query(&query).await.unwrap();
+    if let Some(profile_hash) = expected_profile {
+        assert_eq!(
+            prepared.result.pointer("/plan/bindings/developer/contracts"),
+            Some(&json!([{
+                "registry_version_id": "contract-v1",
+                "content_hash": profile_hash,
+                "scope": {"kind": "project", "owner_id": create.project_id.unwrap()}
+            }]))
+        );
+    }
     let mut command = start_command(&create);
     let receipt = client.send_command(&command).await.unwrap();
     assert_eq!(receipt.state, ReceiptState::Completed);

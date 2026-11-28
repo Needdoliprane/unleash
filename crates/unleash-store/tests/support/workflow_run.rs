@@ -23,6 +23,16 @@ pub(crate) fn prepare(
     role_level: AgentLevel,
     customize: impl FnOnce(&mut Value, &mut Value, ProjectId),
 ) -> (Fixture, CommandEnvelope, CallerAuthority) {
+    prepare_with_entry_documents(config, actor, role_level, customize, |_, _| {})
+}
+
+pub(crate) fn prepare_with_entry_documents(
+    config: StoreConfig,
+    actor: ActorId,
+    role_level: AgentLevel,
+    customize: impl FnOnce(&mut Value, &mut Value, ProjectId),
+    customize_entry_documents: impl FnOnce(&mut Value, &mut Value),
+) -> (Fixture, CommandEnvelope, CallerAuthority) {
     let store = UnleashStore::open(config).unwrap();
     let principal = actor.to_string();
     let fixture = Fixture::on_store(store, &principal, actor.clone(), true);
@@ -78,27 +88,23 @@ pub(crate) fn prepare(
             "scope": role_scope, "entry_skill": skill_ref, "skills": [skill_ref], "contracts": [contract_ref],
         }),
     );
-    publish_fixture_version(
-        &fixture,
-        &principal,
-        "skill",
-        "skill.fixture",
-        "skill-v1",
-        &json!({
-            "schema_version": "unleash.skill.v1", "skill_id": "skill.fixture", "version": 1,
-            "scope": role_scope, "contract_profile": contract_ref,
-        }),
-    );
+    let mut skill = json!({
+        "schema_version": "unleash.skill.v1", "skill_id": "skill.fixture", "version": 1,
+        "scope": role_scope, "contract_profile": contract_ref,
+    });
+    let mut profile = json!({
+        "schema_version": "unleash.contract-profile.v1", "profile_id": "contract.fixture",
+        "version": 1, "scope": role_scope,
+    });
+    customize_entry_documents(&mut skill, &mut profile);
+    publish_fixture_version(&fixture, &principal, "skill", "skill.fixture", "skill-v1", &skill);
     publish_fixture_version(
         &fixture,
         &principal,
         "contract",
         "contract.fixture",
         "contract-v1",
-        &json!({
-            "schema_version": "unleash.contract-profile.v1", "profile_id": "contract.fixture",
-            "version": 1, "scope": role_scope,
-        }),
+        &profile,
     );
     command.payload = serde_json::from_value(json!({
         "mission_id": fixture.mission,
