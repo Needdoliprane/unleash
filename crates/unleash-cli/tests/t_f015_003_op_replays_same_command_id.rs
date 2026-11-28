@@ -9,6 +9,8 @@ mod op_harness;
 use std::fs;
 
 use op_harness::{TestDaemon, run_unleash, single_document};
+use serde_json::json;
+use unleash_protocol::{ErrorCode, MAX_FRAME_BYTES, ReasonCode, RetryClass};
 
 const COMMAND_ID: &str = "11111111-2222-4333-8444-555555555555";
 const AGGREGATE: &str = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
@@ -25,6 +27,7 @@ fn t_f015_003_op_replays_same_command_id() {
     )
     .unwrap();
     let payload_argument = format!("@{}", payload.display());
+    let authority_generation = daemon.authority_generation().to_string();
     let arguments = [
         "op",
         "command",
@@ -37,6 +40,8 @@ fn t_f015_003_op_replays_same_command_id() {
         &payload_argument,
         "--command-id",
         COMMAND_ID,
+        "--authority-generation",
+        &authority_generation,
     ];
 
     let first = run_unleash(daemon.socket_path(), &arguments);
@@ -101,11 +106,107 @@ fn t_f015_003_op_replays_same_command_id() {
     assert_eq!(first_frame.authority_generation, daemon.authority_generation());
     assert_eq!(first_frame.actor_ref, None);
     assert_ne!(first_frame.request_id, second_frame.request_id);
+    assert_eq!(first_frame.protocol_version, second_frame.protocol_version);
     assert_eq!(first_frame.command_id, second_frame.command_id);
     assert_eq!(first_frame.authority_generation, second_frame.authority_generation);
+    assert_eq!(first_frame.actor_ref, second_frame.actor_ref);
     assert_eq!(first_frame.command_type, second_frame.command_type);
     assert_eq!(first_frame.aggregate_id, second_frame.aggregate_id);
     assert_eq!(first_frame.expected_revision, second_frame.expected_revision);
     assert_eq!(first_frame.project_id, second_frame.project_id);
+    assert_eq!(
+        serde_json::to_value(&first_frame.payload).unwrap(),
+        json!({"reason": "résumé éclairé\nseconde ligne", "weight": 3})
+    );
     assert_eq!(first_frame.payload, second_frame.payload);
+}
+
+// T-F015-003 — la lignée de Hello ne remplace jamais la lignée de l'intention.
+#[test]
+fn t_f015_003_op_refuses_replay_without_original_authority() {
+    let daemon = TestDaemon::start();
+    let original = daemon.authority_generation();
+    let original_text = original.to_string();
+    let arguments = [
+        "op",
+        "command",
+        "PauseMission",
+        "--aggregate",
+        AGGREGATE,
+        "--expected-revision",
+        "3",
+        "--command-id",
+        COMMAND_ID,
+    ];
+    let with_lineage = [
+        arguments.as_slice(),
+        &["--authority-generation", original_text.as_str()],
+    ]
+    .concat();
+    let first = run_unleash(daemon.socket_path(), &with_lineage);
+    assert_eq!(first.code, Some(0), "{:?}", first.stderr);
+    assert_eq!(daemon.commands().len(), 1);
+    assert_eq!(daemon.effects(), 1);
+
+    let (restored, _) = daemon.restore();
+    assert_ne!(restored, original);
+    let replay = run_unleash(daemon.socket_path(), &arguments);
+    assert_eq!(
+        daemon.commands().len(),
+        1,
+        "le rejeu sans lignée doit être refusé avant envoi"
+    );
+    assert_eq!(replay.code, Some(2), "{:?}", replay.stderr);
+    assert!(replay.stdout.is_empty());
+    assert!(replay.stderr.contains("--authority-generation"));
+
+    let stale = run_unleash(daemon.socket_path(), &with_lineage);
+    assert_eq!(stale.code, Some(4), "{:?}", stale.stderr);
+    assert!(stale.stdout.is_empty());
+    let refusal = single_document(&stale.stderr);
+    assert_eq!(refusal["code"], json!(ErrorCode::StaleFence));
+    assert_eq!(
+        refusal["reason_code"],
+        json!(ReasonCode::StaleAuthorityGeneration)
+    );
+    assert_eq!(refusal["retry_class"], json!(RetryClass::Never));
+    assert_eq!(refusal["command_id"], json!(COMMAND_ID));
+    let commands = daemon.commands();
+    assert_eq!(commands.len(), 2);
+    assert_eq!(commands.last().unwrap().authority_generation, original);
+    assert_eq!(daemon.effects(), 1);
+    assert_eq!(daemon.receipts().len(), 1);
+}
+
+// T-F015-002 — la taille du fichier borne la lecture, même pour un petit objet JSON.
+#[test]
+fn t_f015_002_op_refuses_payload_over_frame_limit() {
+    let daemon = TestDaemon::start();
+    let payload = daemon.dir().join("oversized.json");
+    let mut contents = b"{}".to_vec();
+    contents.resize(MAX_FRAME_BYTES + 1, b' ');
+    fs::write(&payload, contents).unwrap();
+    let payload_argument = format!("@{}", payload.display());
+
+    let invocation = run_unleash(
+        daemon.socket_path(),
+        &[
+            "op",
+            "command",
+            "PauseMission",
+            "--aggregate",
+            AGGREGATE,
+            "--expected-revision",
+            "3",
+            "--payload",
+            &payload_argument,
+        ],
+    );
+    assert!(
+        daemon.commands().is_empty(),
+        "le fichier dépasse la limite avant tout envoi"
+    );
+    assert_eq!(invocation.code, Some(2), "{:?}", invocation.stderr);
+    assert!(invocation.stdout.is_empty());
+    assert_eq!(daemon.effects(), 0);
 }
