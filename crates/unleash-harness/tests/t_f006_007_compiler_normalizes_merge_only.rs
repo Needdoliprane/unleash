@@ -7,8 +7,8 @@
 
 use serde_json::{Value, json};
 use unleash_domain::Sha256Digest;
-use unleash_harness::ast::{NodeKind, decode};
-use unleash_harness::compiler::{CompileWorkflowError, compile_workflow};
+use unleash_harness::ast::{GuardOp, NodeKind, decode};
+use unleash_harness::compiler::{CompilationDiagnostic, CompileWorkflowError, compile_workflow};
 use unleash_harness::contract::{SchemaCheck, SchemaVerdict, evaluate_schema_rule};
 use unleash_harness::profile::Profile;
 
@@ -194,6 +194,7 @@ fn t_f006_004_compile_accepts_textual_result_status() {
     for guard in [
         json!({"op": "eq", "path": MERGE_STATUS, "value": "succeeded"}),
         json!({"op": "in", "path": MERGE_STATUS, "values": ["succeeded", "failed"]}),
+        json!({"op": "exists", "path": MERGE_STATUS}),
     ] {
         let compiled = compile_workflow(&merge_only_with_completion_guard(guard), &catalogue)
             .expect("compiler la garde de statut textuel");
@@ -205,9 +206,10 @@ fn t_f006_004_compile_accepts_textual_result_status() {
 #[test]
 fn t_f006_004_compile_rejects_incompatible_result_status() {
     let catalogue = merge_only_catalogue();
-    let results = [
+    for (expected_pointer, expected_operator, guard) in [
         (
-            "eq imbriqué",
+            "/completion/success_when/term/terms/0/path",
+            GuardOp::Eq,
             json!({
                 "op": "not",
                 "term": {
@@ -216,17 +218,43 @@ fn t_f006_004_compile_rejects_incompatible_result_status() {
                 }
             }),
         ),
-        ("lt", json!({"op": "lt", "path": MERGE_STATUS, "value": 1})),
-    ]
-    .map(|(case, guard)| {
+        (
+            "/completion/success_when/path",
+            GuardOp::Lt,
+            json!({"op": "lt", "path": MERGE_STATUS, "value": 1}),
+        ),
+        (
+            "/completion/success_when/path",
+            GuardOp::Ne,
+            json!({"op": "ne", "path": MERGE_STATUS, "value": false}),
+        ),
+        (
+            "/completion/success_when/terms/1/path",
+            GuardOp::In,
+            json!({
+                "op": "any",
+                "terms": [
+                    {"op": "exists", "path": MERGE_STATUS},
+                    {"op": "in", "path": MERGE_STATUS, "values": [1, 2]}
+                ]
+            }),
+        ),
+    ] {
         let result =
             compile_workflow(&merge_only_with_completion_guard(guard), &catalogue).map(|_| ());
-        (case, result)
-    });
-    assert!(
-        results
-            .iter()
-            .all(|(_, result)| matches!(result, Err(CompileWorkflowError::Diagnostic(_)))),
-        "diagnostic sémantique attendu pour chaque comparaison du statut : {results:?}"
-    );
+        assert!(
+            matches!(
+                &result,
+                Err(CompileWorkflowError::Diagnostic(
+                    CompilationDiagnostic::IncompatibleResultStatus {
+                        pointer,
+                        producer,
+                        operator,
+                    },
+                )) if pointer == expected_pointer && producer == "merge"
+                    && *operator == expected_operator
+            ),
+            "diagnostic attendu pour {expected_operator:?} à {expected_pointer}, reçu {result:?}"
+        );
+    }
 }

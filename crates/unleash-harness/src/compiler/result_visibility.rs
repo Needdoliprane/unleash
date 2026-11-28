@@ -5,6 +5,8 @@ use std::collections::BTreeMap;
 use crate::ast::{ActionInput, Definition, Guard, Node, NodeKind};
 use crate::values::{Identifier, ProjectionPath, Root};
 
+use super::guard_paths::for_each_guard_path;
+
 /// Diagnostic de portée d'une lecture de résultat ou de donnée d'itération.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ResultVisibilityDiagnostic {
@@ -154,22 +156,7 @@ impl<'a> Analysis<'a> {
     }
 
     fn guard(&mut self, guard: &'a Guard, pointer: &str) {
-        match guard {
-            Guard::Eq { path, .. }
-            | Guard::Ne { path, .. }
-            | Guard::Lt { path, .. }
-            | Guard::Lte { path, .. }
-            | Guard::Gt { path, .. }
-            | Guard::Gte { path, .. }
-            | Guard::In { path, .. }
-            | Guard::Exists { path } => self.path(path, format!("{pointer}/path")),
-            Guard::All { terms } | Guard::Any { terms } => {
-                for (index, term) in terms.iter().enumerate() {
-                    self.guard(term, &format!("{pointer}/terms/{index}"));
-                }
-            }
-            Guard::Not { term } => self.guard(term, &format!("{pointer}/term")),
-        }
+        for_each_guard_path(guard, pointer, &mut |_, path, pointer| self.path(path, pointer));
     }
 
     fn path(&mut self, path: &'a ProjectionPath, pointer: String) {
