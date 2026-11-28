@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use unleash_domain::skill::is_supported_skill_format;
 use unleash_harness::{
     ast::{Binding, Definition, Guard, NodeKind, TaskNode, TaskType},
     contract::{SchemaCheck, SchemaVerdict, evaluate_schema_rule},
@@ -283,7 +284,7 @@ pub(super) fn resolve_local<'entries, 'roles>(
     let mut selected = BTreeMap::new();
     for (id, version) in roles {
         let role = select_entry(entries, "role", id, version, None)?;
-        let role_document = read_document(store, role, "unleash.role.v1", "role_id")?;
+        let role_document = read_document(store, role)?;
         let entry_skill = entry_skill_reference(&role_document)?;
         let skill = select_entry(
             entries,
@@ -292,7 +293,7 @@ pub(super) fn resolve_local<'entries, 'roles>(
             entry_skill.version.get(),
             Some(&entry_skill.scope),
         )?;
-        let skill_document = read_document(store, skill, "unleash.skill.v1", "skill_id")?;
+        let skill_document = read_document(store, skill)?;
         let _ = selected.insert(role.registry_version_id.as_str(), role);
         let _ = selected.insert(skill.registry_version_id.as_str(), skill);
         documents.push((role_document, skill_document));
@@ -346,12 +347,15 @@ fn select_entry<'a>(
 fn read_document(
     store: &UnleashStore,
     entry: &WorkflowValidationRegistryEntry,
-    schema_version: &str,
-    identity_field: &str,
 ) -> Result<Value, StoreError> {
     let document = read_registry_json(store, entry)?;
-    if document.get("schema_version").and_then(Value::as_str) != Some(schema_version)
-        || document.get(identity_field).and_then(Value::as_str) != Some(entry.entry_id.as_str())
+    let schema = document.get("schema_version").and_then(Value::as_str);
+    let identity_field = match entry.entry_kind.as_str() {
+        "role" if schema == Some("unleash.role.v1") => "role_id",
+        "skill" if is_supported_skill_format(&document) => "skill_id",
+        _ => return Err(incompatible_document(entry)),
+    };
+    if document.get(identity_field).and_then(Value::as_str) != Some(entry.entry_id.as_str())
         || document.get("version").and_then(Value::as_u64) != Some(entry.version)
         || document.get("scope") != Some(&scope_value(entry.scope))
     {

@@ -4,7 +4,7 @@ use std::{collections::BTreeMap, fmt};
 
 use serde_json::{Number, Value};
 use thiserror::Error;
-use unleash_domain::Sha256Digest;
+use unleash_domain::{Sha256Digest, skill::is_supported_skill_format};
 
 use crate::ast::{
     Binding, DecodeError, Definition, GuardOp, ModelPolicy, Node, NodeKind, NodeKindName, TaskType,
@@ -398,7 +398,7 @@ fn entry_skill_matches(role: &Value, skill: &Value) -> bool {
         return false;
     };
     role.get("schema_version").and_then(Value::as_str) == Some("unleash.role.v1")
-        && skill.get("schema_version").and_then(Value::as_str) == Some("unleash.skill.v1")
+        && is_supported_skill_format(skill)
         && id.parse::<Identifier>().is_ok()
         && Version::new(version).is_ok()
         && skill.get("skill_id").and_then(Value::as_str) == Some(id)

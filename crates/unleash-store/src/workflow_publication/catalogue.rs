@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use rusqlite::Connection;
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Value;
-use unleash_domain::{ProjectId, Sha256Digest};
+use unleash_domain::{ProjectId, Sha256Digest, skill::is_supported_skill_format};
 use unleash_protocol::{
     PublishWorkflowVersionPayload, from_json_str_strict,
     workflow_validation::WorkflowValidationProfile,
@@ -206,7 +206,6 @@ impl ManifestEntry {
 
 #[derive(Deserialize)]
 struct SkillIdentity {
-    schema_version: String,
     skill_id: String,
     version: u32,
     scope: RegistryScope,
@@ -331,7 +330,7 @@ fn resolve_bindings(
         )?;
         let skill_document: Value = read_document(conn, config, skill.entry.content_hash)?;
         let identity = SkillIdentity::deserialize(&skill_document)?;
-        if identity.schema_version != "unleash.skill.v1"
+        if !is_supported_skill_format(&skill_document)
             || identity.skill_id != skill.entry.entry_id
             || u64::from(identity.version) != skill.entry.version
             || identity.scope != skill.entry.scope

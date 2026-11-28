@@ -842,7 +842,7 @@ fn fixture_contract_profile(
         "properties": {"change_request": {"type": "string"}, "base_snapshot": {"type": "string"}}
     });
     let (output_field, output_type) = match entry_contract {
-        FixtureSkillContract::NativeJsonSha256 => ("sha256", "string"),
+        FixtureSkillContract::NativeJsonSha256(_) => ("sha256", "string"),
         FixtureSkillContract::Embedded | FixtureSkillContract::LegacyProfile => ("ok", "boolean"),
     };
     let output = json!({
@@ -883,10 +883,10 @@ fn fixture_contract_profile(
 enum FixtureSkillContract {
     Embedded,
     LegacyProfile,
-    NativeJsonSha256,
+    NativeJsonSha256(u64),
 }
 
-fn add_native_skill_metadata(skill: &mut Value) {
+fn add_native_skill_metadata(skill: &mut Value, executor_version: u64) {
     skill.as_object_mut()
         .expect("bundle de skill objet")
         .extend(fixture_payload(json!({
@@ -894,7 +894,7 @@ fn add_native_skill_metadata(skill: &mut Value) {
             "name": "Empreinte JSON",
             "description": "Empreinte des entrées de la tâche",
             "instructions": "Calculer le SHA-256 du JSON canonique des entrées.",
-            "native_executor": {"kind": "json_sha256", "version": 1},
+            "native_executor": {"kind": "json_sha256", "version": executor_version},
             "acl": {"read_scopes": ["project"], "requested_grants": []},
             "evaluation_policy": {"required_checks": ["schema"], "judge_policy": "none"},
             "provenance": {
@@ -980,7 +980,7 @@ fn publish_contract_fixture(
     let (input, output, contract, profile) =
         fixture_contract_profile(contract_version, entry_contract);
     let (contract_field, descriptor) = match entry_contract {
-        FixtureSkillContract::Embedded | FixtureSkillContract::NativeJsonSha256 => {
+        FixtureSkillContract::Embedded | FixtureSkillContract::NativeJsonSha256(_) => {
             ("contract", contract)
         }
         FixtureSkillContract::LegacyProfile => ("contract_profile", contract_ref),
@@ -999,8 +999,8 @@ fn publish_contract_fixture(
         "acl": {"requested_grants": []},
         "evaluation_policy": {"judge_policy": "none"}
     });
-    if matches!(entry_contract, FixtureSkillContract::NativeJsonSha256) {
-        add_native_skill_metadata(&mut skill);
+    if let FixtureSkillContract::NativeJsonSha256(executor_version) = entry_contract {
+        add_native_skill_metadata(&mut skill, executor_version);
     }
 
     let role = publish_fixture_registry_pin(
@@ -1057,12 +1057,16 @@ struct NativePublication {
     catalogue: [Value; 3],
 }
 
-fn seed_native_publication(config: StoreConfig) -> NativePublication {
+fn seed_native_publication(config: StoreConfig, executor_version: u64) -> NativePublication {
     let actor = ActorId::new(format!("uid:{}", effective_uid())).expect("acteur local de fixture");
     let (fixture, _, _) = workflow_run::prepare(config, actor.clone(), AgentLevel::N, |_, _, _| {});
     seed_project(&fixture.store, &actor);
-    let (role, skill, [profile, _]) =
-        publish_contract_fixture(&fixture, &actor, FixtureSkillContract::NativeJsonSha256, 2);
+    let (role, skill, [profile, _]) = publish_contract_fixture(
+        &fixture,
+        &actor,
+        FixtureSkillContract::NativeJsonSha256(executor_version),
+        2,
+    );
     let mut definition = definition_with_local_contract();
     assert_eq!(
         definition.pointer("/body/task_type"),
@@ -1093,31 +1097,32 @@ fn seed_native_publication(config: StoreConfig) -> NativePublication {
     }
 }
 
-#[tokio::test]
-async fn t_f006_009_publishes_a_workflow_with_a_pinned_native_skill() {
-    let rendezvous = local_test_dir("f006-native-rdv").expect("socket de fixture");
-    tokio::fs::set_permissions(rendezvous.path(), std::fs::Permissions::from_mode(0o700))
+async fn validate_native_publication(
+    data: &Path,
+    rendezvous: &Path,
+    executor_version: u64,
+) -> (
+    DaemonConfig,
+    NativePublication,
+    Result<WorkflowValidationProjection, ClientError>,
+) {
+    tokio::fs::set_permissions(rendezvous, std::fs::Permissions::from_mode(0o700))
         .await
         .expect("protéger le rendez-vous de fixture");
-    let data = local_test_dir("f006-native-data").expect("données de fixture");
-    let store_config = fixture_store_config(data.path());
-    let seed_config = store_config.clone();
-    let NativePublication {
-        mut draft,
-        digest,
-        catalogue,
-    } = tokio::task::spawn_blocking(move || seed_native_publication(seed_config))
-        .await
-        .expect("préparer le catalogue et le texte natif");
+    let seed_config = fixture_store_config(data);
+    let mut fixture =
+        tokio::task::spawn_blocking(move || seed_native_publication(seed_config, executor_version))
+            .await
+            .expect("préparer le catalogue et le texte natif");
     let config = DaemonConfig {
-        data_root: Some(data.path().to_path_buf()),
-        rendezvous_dir: Some(rendezvous.path().to_path_buf()),
+        data_root: Some(data.to_path_buf()),
+        rendezvous_dir: Some(rendezvous.to_path_buf()),
         ..DaemonConfig::default()
     };
     let (daemon, mut client) = start_fixture_daemon(config.clone()).await;
-    draft.authority_generation = client.hello().authority_generation;
+    fixture.draft.authority_generation = client.hello().authority_generation;
     let created = client
-        .send_command(&draft)
+        .send_command(&fixture.draft)
         .await
         .expect("créer le brouillon");
     assert_eq!(created.state, ReceiptState::Completed);
@@ -1128,8 +1133,20 @@ async fn t_f006_009_publishes_a_workflow_with_a_pinned_native_skill() {
         .shutdown_graceful("F006 validation du skill natif")
         .await
         .expect("arrêter le daemon après validation");
-    drop(daemon);
+    (config, fixture, report)
+}
 
+#[tokio::test]
+async fn t_f006_009_publishes_a_workflow_with_a_pinned_native_skill() {
+    let rendezvous = local_test_dir("f006-native-rdv").expect("socket de fixture");
+    let data = local_test_dir("f006-native-data").expect("données de fixture");
+    let (config, fixture, report) =
+        validate_native_publication(data.path(), rendezvous.path(), 1).await;
+    let NativePublication {
+        mut draft,
+        digest,
+        catalogue,
+    } = fixture;
     let report = report.expect("ValidateWorkflowDraft accepte le bundle natif épinglé");
     assert_eq!(
         report.status,
@@ -1138,7 +1155,7 @@ async fn t_f006_009_publishes_a_workflow_with_a_pinned_native_skill() {
         report.diagnostics
     );
     assert_eq!(report.draft_id, DRAFT);
-    assert_eq!(report.draft_revision, created.new_revision);
+    assert_eq!(report.draft_revision, Revision::new(1));
     assert_eq!(report.normalized_digest, Some(digest));
     let manifest = publication_catalogue(&catalogue);
     let reference = report.catalogue_snapshot_ref;
@@ -1149,6 +1166,7 @@ async fn t_f006_009_publishes_a_workflow_with_a_pinned_native_skill() {
             digest: Sha256Digest::from_bytes(&manifest),
         }
     );
+    let store_config = fixture_store_config(data.path());
     tokio::task::spawn_blocking(move || {
         assert_frozen_catalogue_manifest(store_config, reference, &manifest);
     })
@@ -1183,6 +1201,19 @@ async fn t_f006_009_publishes_a_workflow_with_a_pinned_native_skill() {
     assert_eq!(detail.workflow_version_id(), Some(version_id));
     assert_eq!(detail.result.get("definition_hash"), Some(&json!(digest)));
     assert_native_run_pins(&detail.result, &catalogue);
+}
+
+#[tokio::test]
+async fn t_f006_009_refuses_an_unknown_native_skill_executor_version() {
+    let rendezvous = local_test_dir("f006-native-rdv").expect("socket de fixture");
+    let data = local_test_dir("f006-native-data").expect("données de fixture");
+    let (_, _, report) = validate_native_publication(data.path(), rendezvous.path(), 2).await;
+    assert!(
+        matches!(&report, Err(ClientError::Remote(error))
+            if error.code == ErrorCode::ContractViolation
+                && error.reason_code == Some(ReasonCode::EvidenceUnavailable)),
+        "le catalogue contient un exécuteur natif inconnu : {report:?}"
+    );
 }
 
 fn assert_native_run_pins(run: &Value, [profile, role, skill]: &[Value; 3]) {

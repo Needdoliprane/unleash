@@ -20,6 +20,7 @@ pub mod errors;
 pub mod fences;
 pub mod ids;
 pub mod ports;
+pub mod skill;
 pub mod states;
 
 pub use errors::{DomainTransitionError, FenceError, IdValidationError};
