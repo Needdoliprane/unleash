@@ -7,8 +7,8 @@ use serde::de::IgnoredAny;
 use serde_json::{Value, json};
 use unleash_domain::{ProjectId, Revision, Sha256Digest};
 use unleash_protocol::{
-    CommandEnvelope, ErrorCode, IpcError, ReceiptState, RetryClass, ValidateWorkflowDraftPayload,
-    WorkflowValidationProjection, canonicalize_to_vec,
+    CommandEnvelope, ErrorCode, IpcError, ReasonCode, ReceiptState, RetryClass,
+    ValidateWorkflowDraftPayload, WorkflowValidationProjection, canonicalize_to_vec,
     workflow_validation::{
         WorkflowCatalogueSnapshotRef, WorkflowDiagnosticSeverity, WorkflowValidationDiagnostic,
         WorkflowValidationProfile, WorkflowValidationStatus,
@@ -114,8 +114,8 @@ fn prepare_report(
         resolve_catalogue(store, session, project, payload.catalogue_snapshot_ref)?;
     // La passe syntaxique lit tout le JSON sans convertir ses valeurs ni valider le DSL.
     let Err(error) = serde_json::from_str::<IgnoredAny>(&draft.text) else {
-        return Err(StoreError::Unauthorized(
-            "Les passes de validation du workflow après lecture JSON sont indisponibles".to_owned(),
+        return Err(capability_unavailable(
+            "Les passes de validation du workflow après lecture JSON sont indisponibles",
         ));
     };
 
@@ -176,9 +176,8 @@ fn resolve_catalogue(
             session.allowed_projects.as_ref(),
         )?;
         if retained != supported {
-            return Err(StoreError::Unauthorized(
-                "Le manifeste retenu ne correspond pas au catalogue v1 vide pris en charge"
-                    .to_owned(),
+            return Err(capability_unavailable(
+                "Le manifeste retenu ne correspond pas au catalogue v1 vide pris en charge",
             ));
         }
         return Ok(retained);
@@ -187,11 +186,18 @@ fn resolve_catalogue(
         .read_workflow_validation_registry_entries(project)?
         .is_empty()
     {
-        return Err(StoreError::Unauthorized(
-            "La résolution des entrées du registre de validation est indisponible".to_owned(),
+        return Err(capability_unavailable(
+            "La résolution des entrées du registre de validation est indisponible",
         ));
     }
     Ok(supported)
+}
+
+fn capability_unavailable(message: &str) -> StoreError {
+    StoreError::CapabilityDenied {
+        reason: ReasonCode::CapabilityUnavailable,
+        message: message.to_owned(),
+    }
 }
 
 fn invalid(message: &str) -> StoreError {
