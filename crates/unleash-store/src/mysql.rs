@@ -1,8 +1,8 @@
 //! Experimental `MySQL` store on a dedicated fixture schema.
 //!
 //! One server session owns the writer epoch for principal initialization, project
-//! creation, daemon recovery, and readback in a common authority stream. Schema
-//! version 5 upgrades a qualified V4 fixture and journals the creation of its lease tables.
+//! creation, daemon recovery, and readback in a common authority stream. A new database
+//! receives the current schema. An existing database must match its identity and catalog.
 //! Each operation has a five-second monotonic I/O budget. An interrupted operation
 //! leaves the session unavailable until it is closed.
 
