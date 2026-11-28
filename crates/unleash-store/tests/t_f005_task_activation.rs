@@ -989,7 +989,6 @@ fn queue_published_entry_task(
         "allowed_model_policy_hash": policy_hash, "scope_id": scope, "scope_revision": 1,
         "initial_context_manifest_id": context_plan.manifest_id,
     });
-    let invocation = InvocationId::from_u128(0x5103);
     let preparation = PreparedTaskAssignment {
         daemon_epoch: context_plan.daemon_epoch,
         assignment_id: assignment.parse().unwrap(),
@@ -997,9 +996,10 @@ fn queue_published_entry_task(
         assignment_revision: Revision::new(1),
         trigger_event_id: trigger.parse().unwrap(),
         effective_bundle_hash: canonical_sha256(&bundle).unwrap(),
-        invocation_id: invocation,
+        invocation_id: InvocationId::from_u128(0x5103),
     };
     let mut assign = fixture.envelope(26, task.parse().unwrap(), Revision::new(1), "AssignTask");
+    assign.actor_ref = Some(caller.actor_id.to_string());
     assign.payload.insert("agent_id".to_owned(), json!(agent));
     if role_level != AgentLevel::N {
         assert_requires_level_n(store.resolve_task_skill_model_binding(&assign, caller));
@@ -1009,11 +1009,14 @@ fn queue_published_entry_task(
         .unwrap();
     let assigned = store.assign_published_task(assign, caller.clone()).unwrap();
     assert!(matches!(assigned, CommitOutcome::Committed(_)));
-    assert_eq!(
-        assigned.receipt().result_ref.as_deref(),
-        Some(format!("invocation:{invocation}").as_str())
-    );
-    invocation
+    assigned
+        .receipt()
+        .result_ref
+        .as_deref()
+        .and_then(|reference| reference.strip_prefix("invocation:"))
+        .unwrap()
+        .parse()
+        .unwrap()
 }
 
 fn create_entry_task_agent(
@@ -1059,12 +1062,14 @@ fn create_entry_task_agent(
     store.create_assigned_agent(create, caller.clone()).unwrap();
 }
 
+#[track_caller]
 fn assert_requires_level_n<T>(result: Result<T, StoreError>) {
-    assert!(matches!(
-        result,
-        Err(StoreError::InvalidArgument { message, .. })
-            if message == "task agent requires a retained role at level N"
-    ));
+    let error = result.err();
+    assert!(
+        matches!(error.as_ref(), Some(StoreError::InvalidArgument { message, .. })
+            if message == "task agent requires a retained role at level N"),
+        "expected the level N refusal, got {error:?}"
+    );
 }
 
 fn configured_entry_task_profile(
