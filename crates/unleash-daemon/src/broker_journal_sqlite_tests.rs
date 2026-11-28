@@ -7,34 +7,306 @@
     clippy::indexing_slicing
 )]
 use super::SqliteBrokerJournal;
+use crate::auth::{AuthenticatedSession, Capability};
 use rusqlite::OptionalExtension;
+use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use std::time::Duration;
+use unleash_action_broker::journal::PendingAuthorization;
 use unleash_action_broker::{
     ActionBroker, ActionBrokerError, ActionExecutionFailure, ActionExecutionResult,
     ActionExecutorPort, ActionIntent, ActionProvenance, ActionSubject, AuthorityLayer,
-    AuthorizationDecision, AuthorizationOutcome, BoxFuture, BrokerConfig, BrokerJournalEntry,
-    BrokerJournalError, BrokerJournalPort, EffectsClass, IsolationMode, IsolationRequirements,
-    LocalAuthorityFallbackPolicy, NormalizedResourceRef, ResolvedSecret, ScopeKind,
-    compute_effective_authority,
+    AuthorizationCause, AuthorizationDecision, AuthorizationEvaluation, AuthorizationOutcome,
+    BoxFuture, BrokerConfig, BrokerJournalEntry, BrokerJournalError, BrokerJournalPort, EffectsClass,
+    IsolationMode, IsolationRequirements, LocalAuthorityFallbackPolicy, NormalizedResourceRef,
+    ResolvedSecret, ScopeKind, compute_effective_authority,
 };
 use unleash_domain::{
-    ActorId, DataLocality, DispatchId, Fence, IdGeneratorPort, LineageFence, ModelPolicy,
+    ActionId, ActionState, ActorId, AuthorizationEvaluationId, CommandId, DataLocality, DispatchId,
+    Fence, IdGeneratorPort, LineageFence, MicrosAmount, ModelPolicy, ProviderProbeId,
     ReconcileStrategy, RequestId, Revision, Sha256Digest, TimestampMs,
 };
-use unleash_protocol::{CommandEnvelope, ProtocolVersion, ReceiptState};
+use unleash_protocol::{
+    ClientKind, CommandEnvelope, ProtocolVersion, ProviderTestLimits, ProviderTestPhase,
+    ReceiptState,
+};
 use unleash_store::{
-    AggregateKind, CallerAuthority, CallerRole, CommandMutation, CommitCommandRequest,
-    SettingsPatch, SettingsScopeKind, StoreConfig, StoreError, UnleashStore,
+    AggregateKind, BrokerPhaseRequest, CallerAuthority, CallerRole, CommandMutation,
+    CommitCommandRequest, PolicyIsolationMode, PolicyScopeKind, ProviderProbeMandateChange,
+    ProviderProbeMandateIssue, SettingsPatch, SettingsScopeKind, StoreConfig, StoreError,
+    UnleashStore,
 };
 use unleash_testkit::{
     BrokerExecutionSpy, DeterministicIdGenerator, ManualClock, ManualClockTimer,
     SecretResolutionSpy, TestIsolationProbe, local_test_dir,
 };
+use uuid::Uuid;
+
+// T-F012-015 / REQ-MODEL-013 / REQ-MODEL-015
+#[test]
+fn t_f012_015_sqlite_journal_loads_the_exact_pending_generation_authorization() {
+    let directory = local_test_dir("f012-sqlite-authorizing").unwrap();
+    let mut config = StoreConfig::new(directory.path());
+    config.clock = Arc::new(ManualClock::new(10_000));
+    let store = Arc::new(UnleashStore::open(config).unwrap());
+    // Keep the Store's synchronous operations and its last drop outside Tokio.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let pending = prepare_pending_generation(&runtime, &store);
+    let action = pending.intent.action_id;
+    let before = store.inspect_broker_action(action).unwrap().unwrap();
+    assert_eq!(before.state, ActionState::Authorizing);
+    assert_eq!(before.evaluation_id, pending.evaluation.evaluation_id);
+    assert!(before.dispatch_id.is_none());
+    assert_eq!(broker_phase_count(&store, action), 1);
+
+    let journal = SqliteBrokerJournal::for_store_test(Arc::clone(&store));
+    let absent = ActionId::from_u128(0xf012_157f);
+    assert!(
+        runtime
+            .block_on(journal.load_pending_authorization(absent))
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        runtime.block_on(journal.load_pending_authorization(action)),
+        Ok(Some(pending.clone())),
+        "the new journal must load the prepared evaluation and its exact intention"
+    );
+    assert_eq!(store.inspect_broker_action(action).unwrap(), Some(before));
+    assert_eq!(broker_phase_count(&store, action), 1);
+
+    runtime
+        .block_on(journal.append(&BrokerJournalEntry::Authorization {
+            evaluation: pending.evaluation,
+            cause: AuthorizationCause::Evaluation,
+            intent: pending.intent,
+            outcome: Err(ActionBrokerError::PolicyDenied {
+                reason: "synthetic refusal".into(),
+                limiting_authorities: vec![],
+            }),
+            retry_not_before_ms: None,
+        }))
+        .unwrap();
+    let denied = store.inspect_broker_action(action).unwrap().unwrap();
+    assert_eq!(denied.state, ActionState::Denied);
+    assert!(denied.dispatch_id.is_none());
+    assert_eq!(broker_phase_count(&store, action), 2);
+
+    let rebuilt = SqliteBrokerJournal::for_store_test(Arc::clone(&store));
+    assert!(
+        runtime
+            .block_on(rebuilt.load_pending_authorization(action))
+            .is_err(),
+        "a decided action is known and cannot be resumed as an absent action"
+    );
+    assert_eq!(store.inspect_broker_action(action).unwrap(), Some(denied));
+    assert_eq!(broker_phase_count(&store, action), 2);
+}
+
+fn broker_phase_count(store: &UnleashStore, action: ActionId) -> i64 {
+    store
+        .read_snapshot(|conn, _| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM broker_phase_records WHERE action_id=?1",
+                [action.to_string()],
+                |row| row.get(0),
+            )
+            .map_err(StoreError::from_rusqlite)
+        })
+        .unwrap()
+}
+
+fn prepare_pending_generation(
+    runtime: &tokio::runtime::Runtime,
+    store: &Arc<UnleashStore>,
+) -> PendingAuthorization {
+    let caller = CallerAuthority {
+        actor_id: ActorId::new("user:sqlite-generation-fixture").unwrap(),
+        role: CallerRole::HumanOperator,
+    };
+    let authority = store.active_authority_generation().unwrap();
+    let profile_id = Uuid::from_u128(0xf012_0519);
+    let envelope = |id, aggregate_id, command_type: &str, payload: Value| {
+        let Value::Object(payload) = payload else {
+            panic!("fixture payload must be an object");
+        };
+        CommandEnvelope {
+            protocol_version: ProtocolVersion,
+            request_id: RequestId::from_u128(id),
+            command_id: CommandId::from_u128(id),
+            authority_generation: authority,
+            actor_ref: Some(caller.actor_id.to_string()),
+            project_id: None,
+            aggregate_id,
+            expected_revision: Revision::INITIAL,
+            command_type: command_type.into(),
+            payload,
+        }
+    };
+    let session = AuthenticatedSession {
+        peer_creds: unleash_platform::PeerCredentials {
+            uid: store.config().owner_uid,
+            gid: 0,
+            pid: None,
+        },
+        client_kind: ClientKind::Cli,
+        actor_ref: caller.actor_id.to_string(),
+        actor_id: caller.actor_id.clone(),
+        capabilities: [Capability::Administer].into(),
+        allowed_projects: None,
+    };
+    let configure = envelope(
+        1,
+        profile_id,
+        "SetProviderProfile",
+        json!({
+            "provider_kind":"ollama", "dialect":{"kind":"ollama_chat","version":1},
+            "endpoint":"http://127.0.0.1:11434", "model":"inert-fixture", "locality":"local_only",
+            "server_management":"unleash_managed", "auth":{"kind":"none"},
+            "declared_capabilities":["text"],
+            "limits":{"max_inflight":1,"connect_timeout_ms":1000,"queue_timeout_ms":1000,
+                "load_timeout_ms":5000,"first_token_timeout_ms":2000,"generation_timeout_ms":2000},
+            "pricing":{"kind":"none_local"},
+        }),
+    );
+    runtime
+        .block_on(crate::provider_profile_service::commit(
+            Arc::clone(store),
+            session,
+            configure,
+        ))
+        .unwrap();
+
+    let limits = ProviderTestLimits::new(5_000, 1, 1, MicrosAmount::ZERO);
+    let grant = ProviderProbeMandateChange::Issue(ProviderProbeMandateIssue {
+        principal_id: caller.actor_id.clone(),
+        profile_id,
+        profile_version: 1,
+        phase: ProviderTestPhase::GenerationProbe,
+        locality: DataLocality::LocalOnly,
+        capability_set: vec!["text".into()],
+        limits: limits.clone(),
+        expires_at_ms: TimestampMs::new(store.config().clock.now_ms().as_i64() + 60_000),
+    });
+    let mandate = store
+        .commit_command(CommitCommandRequest {
+            actor_id: caller.actor_id.clone(),
+            envelope: envelope(
+                2,
+                authority.as_uuid(),
+                "SetPolicy",
+                json!({
+                    "scope_kind":"global", "scope_id":"global", "isolation_mode":"standard",
+                    "policy_version":"fixture", "reason":"synthetic generation",
+                    "provider_probe_mandate":grant,
+                }),
+            ),
+            target_aggregate: AggregateKind::SecurityPolicy,
+            operation_id: None,
+            receipt_state: ReceiptState::Completed,
+            result_ref: None,
+            retention_days_override: None,
+            fence_assertion: None,
+            mutation: CommandMutation::SetPolicyWithProviderProbeMandate {
+                scope_kind: PolicyScopeKind::Global,
+                scope_id: "global".into(),
+                isolation_mode: PolicyIsolationMode::Standard,
+                policy_version: "fixture".into(),
+                reason: "synthetic generation".into(),
+                caller: caller.clone(),
+                mandate: grant,
+            },
+            events: vec![],
+            capacity_reservations: vec![],
+            budget_reservations: vec![],
+        })
+        .unwrap()
+        .receipt()
+        .receipt_id;
+    let command = envelope(
+        3,
+        Uuid::from_u128(0xf012_051a),
+        "TestProviderProfile",
+        json!({
+            "profile_id":profile_id,"profile_version":1,"phase":"generation_probe",
+            "locality":"local_only","capability_set":["text"],"limits":limits,"mandate_ref":mandate,
+        }),
+    );
+    store
+        .commit_provider_generation_preparation(&command, &caller)
+        .unwrap();
+    commit_generation_authorizing(store, &caller, &command)
+}
+
+fn commit_generation_authorizing(
+    store: &UnleashStore,
+    caller: &CallerAuthority,
+    command: &CommandEnvelope,
+) -> PendingAuthorization {
+    let record = store
+        .inspect_provider_probe(ProviderProbeId::from_uuid(command.aggregate_id))
+        .unwrap()
+        .unwrap();
+    let context = &record.context;
+    let pending = PendingAuthorization {
+        evaluation: AuthorizationEvaluation {
+            evaluation_id: AuthorizationEvaluationId::from_u128(0xf012_1500),
+            previous_evaluation_id: None,
+        },
+        intent: ActionIntent {
+            action_id: context.action_id,
+            subject: ActionSubject::new_control_plane(
+                context.principal_id.clone(),
+                format!("receipt:{}", context.command_receipt_id),
+            )
+            .unwrap(),
+            project_id: context.project_id,
+            verb: unleash_store::PROVIDER_PROBE_VERB.into(),
+            resource_refs: serde_json::from_value(record.resource_refs()).unwrap(),
+            payload_digest: record.payload_digest(),
+            reconcile_strategy: ReconcileStrategy::ObserveThenDecide,
+            effects_class: EffectsClass::ModelDispatch,
+            scope_revision: context.scope_revision,
+            policy_revision: context.policy_revision,
+            lineage_fence: LineageFence::new(
+                context.authority_generation,
+                context.daemon_epoch,
+                Fence::ZERO,
+            ),
+            action_deadline: context.deadline,
+            isolation_requirements: IsolationRequirements::standard_unconfined(),
+            secret_refs: vec![],
+            provenance: ActionProvenance::EngineInternal,
+        },
+    };
+    let (evaluation, _, phase) = super::project(&BrokerJournalEntry::Authorizing {
+        evaluation: pending.evaluation.clone(),
+        intent: pending.intent.clone(),
+    })
+    .unwrap();
+    let committed = store
+        .commit_provider_generation_authorizing(command, caller, |current, isolation| {
+            assert_eq!(current, &record);
+            assert_eq!(isolation, PolicyIsolationMode::Standard);
+            Ok(BrokerPhaseRequest {
+                authority_generation: context.authority_generation,
+                expected_revision: Revision::INITIAL,
+                evaluation,
+                phase,
+            })
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(committed.action_id, context.action_id);
+    pending
+}
 
 #[derive(Default)]
 struct PauseAfterIntent {
