@@ -5,8 +5,12 @@ use std::sync::{Arc, Mutex, Weak};
 use std::thread::{self, ThreadId};
 
 use serde_json::{Value, json};
-use unleash_domain::{ActorId, CommandId, DaemonMode, IdGeneratorPort, ProjectId, RequestId, Revision};
-use unleash_protocol::{CommandEnvelope, ProtocolVersion, ReceiptState, discovery_query_result_ref};
+use unleash_domain::{
+    ActorId, CommandId, DaemonMode, IdGeneratorPort, ProjectId, RequestId, Revision,
+};
+use unleash_protocol::{
+    CommandEnvelope, ProtocolVersion, ReceiptState, discovery_query_result_ref,
+};
 use unleash_store::{
     AggregateKind, CommandMutation, CommitCommandRequest, CommitOutcome, StoreConfig, StoreError,
     UnleashStore,
@@ -176,8 +180,12 @@ fn observed_creation_decision(
         CommandMutation::DiscoverResources(Box::new(serde_json::from_value(query_payload)?)),
         Some(discovery_query_result_ref(query_id)),
     )?;
-    let page =
-        store.inspect_discovery_query_result(actor, search.receipt().command_id, query_id, project)?;
+    let page = store.inspect_discovery_query_result(
+        actor,
+        search.receipt().command_id,
+        query_id,
+        project,
+    )?;
     assert_eq!(page.value.get("results"), Some(&json!([])));
     let catalog_revision = page
         .value

@@ -576,7 +576,9 @@ async fn t_f009_009_refuses_a_decision_after_project_catalog_advances()
     let (query_id, catalog_revision) =
         read_empty_registry_page(&mut client, project, &intent, &search, &scope).await?;
     drop(client);
-    daemon.shutdown_graceful("F009 preuve initiale engagée").await?;
+    daemon
+        .shutdown_graceful("F009 preuve initiale engagée")
+        .await?;
     drop(daemon);
 
     populate_project_registry(data.path(), project).await?;
@@ -594,7 +596,9 @@ async fn t_f009_009_refuses_a_decision_after_project_catalog_advances()
         "RECEIPT_STALE attendu après changement du catalogue, obtenu {outcome:?}"
     );
     drop(client);
-    daemon.shutdown_graceful("F009 décision périmée refusée").await?;
+    daemon
+        .shutdown_graceful("F009 décision périmée refusée")
+        .await?;
     drop(daemon);
 
     let db = rusqlite::Connection::open_with_flags(
@@ -717,10 +721,19 @@ fn assert_retained_decision(
     assert_eq!(Sha256Digest::from_bytes(&bytes).as_prefixed_str(), digest);
     let artifact: Value = serde_json::from_slice(&bytes)?;
     assert_eq!(unleash_protocol::canonicalize_to_vec(&artifact)?, bytes);
-    assert_eq!(artifact.get("receipt_id"), Some(&json!(discovery_receipt_id)));
+    assert_eq!(
+        artifact.get("receipt_id"),
+        Some(&json!(discovery_receipt_id))
+    );
     assert_eq!(artifact.get("intent_id"), Some(&json!(intent.aggregate_id)));
-    assert_eq!(artifact.get("query_ids"), Some(&json!([search.aggregate_id])));
-    assert_eq!(artifact.get("catalog_revision"), Some(&json!(catalog_revision)));
+    assert_eq!(
+        artifact.get("query_ids"),
+        Some(&json!([search.aggregate_id]))
+    );
+    assert_eq!(
+        artifact.get("catalog_revision"),
+        Some(&json!(catalog_revision))
+    );
     assert_eq!(artifact.get("source_refs"), Some(&json!([])));
     assert_eq!(
         artifact.get("origin"),
@@ -744,7 +757,10 @@ fn assert_decision_validation_basis(
     let basis = artifact
         .get("validation_basis")
         .ok_or("base de validation attendue")?;
-    assert_eq!(basis.get("intent_revision"), Some(&json!(intent.new_revision)));
+    assert_eq!(
+        basis.get("intent_revision"),
+        Some(&json!(intent.new_revision))
+    );
     assert_eq!(basis.get("scope_ref"), Some(&json!(project)));
     assert_eq!(basis.get("scope_revision"), Some(&json!(scope_revision)));
     assert_eq!(basis.get("event_cursor"), Some(&json!(search.event_cursor)));
@@ -754,7 +770,9 @@ fn assert_decision_validation_basis(
     );
     assert_eq!(
         basis.get("validator_version"),
-        Some(&json!("discovery-validator:project-registry-pre-creation@1")),
+        Some(&json!(
+            "discovery-validator:project-registry-pre-creation@1"
+        )),
     );
     assert_eq!(basis.get("max_age_ms"), Some(&json!(300_000)));
     let valid_until = basis

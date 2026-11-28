@@ -236,7 +236,10 @@ fn retain_actor_access_observation(
     tx.execute(
         "INSERT INTO discovery_query_access_observations (query_id, actor_suspensions_json)
          VALUES (?1, ?2)",
-        params![query_id.to_string(), read_actor_access_observation(tx, actor, project_key)?],
+        params![
+            query_id.to_string(),
+            read_actor_access_observation(tx, actor, project_key)?
+        ],
     )?;
     Ok(())
 }
@@ -370,7 +373,10 @@ fn require_supported_scope(payload: &DiscoverResourcesPayload) -> Result<(), Sto
     Ok(())
 }
 
-pub(super) fn visit_empty_registry(conn: &Connection, project_key: &str) -> Result<i64, StoreError> {
+pub(super) fn visit_empty_registry(
+    conn: &Connection,
+    project_key: &str,
+) -> Result<i64, StoreError> {
     let populated: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM registry_entries
          WHERE entry_kind=?1 AND scope_kind=?2 AND scope_owner_key=?3)",

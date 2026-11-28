@@ -41,8 +41,7 @@ pub use codec::{FrameBuffer, MAX_FRAME_BYTES, read_frame, write_frame};
 pub use discovery::{
     DeclareWorkIntentPayload, DiscoverResourcesPayload, DiscoveryPayloadError,
     DiscoveryResourceKind, DiscoveryScope, RecordDiscoveryDecisionPayload, RegistryScope,
-    RequiredFreshness,
-    discovery_query_result_ref,
+    RequiredFreshness, discovery_query_result_ref,
 };
 pub use envelopes::{
     AdminProof, AssignTaskPayload, ClientKind, ClientUploadSegment, CommandEnvelope,

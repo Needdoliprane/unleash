@@ -230,11 +230,22 @@ pub fn authorize_command(
         | "RequestBackup"
         | "SetProviderProfile"
         | "TestProviderProfile" => Capability::Administer,
-        "AssignMission" | "AssignTask" | "CreateAgent" | "CreateRun" | "StartRun"
-        | "DeclareWorkIntent" | "DiscoverResources" | "RecordDiscoveryDecision" | "PauseMission"
+        "AssignMission"
+        | "AssignTask"
+        | "CreateAgent"
+        | "CreateRun"
+        | "StartRun"
+        | "DeclareWorkIntent"
+        | "DiscoverResources"
+        | "RecordDiscoveryDecision"
+        | "PauseMission"
         | "ResumeMission"
-        | "CancelMission" | "AcquireTerminal" | "SendTerminalInput" | "ResizeTerminal"
-        | "ReleaseTerminal" | "ReconcileProcess" => Capability::ManageMissions,
+        | "CancelMission"
+        | "AcquireTerminal"
+        | "SendTerminalInput"
+        | "ResizeTerminal"
+        | "ReleaseTerminal"
+        | "ReconcileProcess" => Capability::ManageMissions,
         "StopDaemon" => Capability::StopDaemon,
         "RecordClaim" | "RecordObservation" | "RecordJudgment" => Capability::WorkerReport,
         _ => {

@@ -273,7 +273,11 @@ pub(crate) fn commit_tx(
         return Err(stale_evidence());
     }
     require_new_decision(tx, envelope, input.project, &evidence.principal_id)?;
-    require_valid_at(prepared.validation.checked_at, prepared.validation.valid_until, now)?;
+    require_valid_at(
+        prepared.validation.checked_at,
+        prepared.validation.valid_until,
+        now,
+    )?;
     publish_receipt_object(tx, config, daemon, now, prepared)?;
     tx.execute(
         "INSERT INTO discovery_receipts
@@ -315,7 +319,10 @@ pub(crate) fn commit_tx(
             ("receipt_id".to_owned(), json!(prepared.receipt_id)),
             ("intent_id".to_owned(), json!(input.payload.intent_id)),
             ("query_id".to_owned(), json!(input.payload.query_id)),
-            ("catalog_revision".to_owned(), json!(evidence.catalog_revision)),
+            (
+                "catalog_revision".to_owned(),
+                json!(evidence.catalog_revision),
+            ),
         ]),
         sensitivity: Sensitivity::Project,
         outbox_destinations: Vec::new(),
@@ -330,8 +337,7 @@ fn read_evidence(
 ) -> Result<Evidence, StoreError> {
     let payload = &input.payload;
     let project_key = input.project.to_string();
-    let intent_revision =
-        i64::try_from(payload.intent_revision).map_err(|_| invalid_decision())?;
+    let intent_revision = i64::try_from(payload.intent_revision).map_err(|_| invalid_decision())?;
     let evidence = conn
         .query_row(
             "SELECT p.principal_id, q.project_revision, s.revision, q.catalog_revision,
@@ -473,9 +479,8 @@ fn receipt_json(
     command_receipt_id: ReceiptId,
 ) -> Result<Value, StoreError> {
     let evidence = &validation.evidence;
-    let query_sequence = Sequence::new(
-        u64::try_from(evidence.query_sequence).map_err(|_| inconsistent_evidence())?,
-    );
+    let query_sequence =
+        Sequence::new(u64::try_from(evidence.query_sequence).map_err(|_| inconsistent_evidence())?);
     if query_sequence == Sequence::new(0) || cursor.sequence < query_sequence {
         return Err(inconsistent_evidence());
     }
@@ -557,8 +562,9 @@ fn observation_expiry(
     let observation_limit = observed_at_ms
         .checked_add(MAX_AGE_MS)
         .ok_or_else(inconsistent_evidence)?;
-    let limit =
-        deadline_at_ms.map_or(observation_limit, |deadline| observation_limit.min(deadline));
+    let limit = deadline_at_ms.map_or(observation_limit, |deadline| {
+        observation_limit.min(deadline)
+    });
     Ok(TimestampMs::new(limit))
 }
 

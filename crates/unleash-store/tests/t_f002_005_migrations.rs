@@ -844,7 +844,8 @@ fn post_v021_migration_checksums() -> [(i64, String); 9] {
     let version_drafts_sql = include_bytes!("../src/migrations/v025_workflow_version_drafts.sql");
     let work_intents_sql = include_bytes!("../src/migrations/v026_work_intents.sql");
     let discovery_sql = include_bytes!("../src/migrations/v027_discovery_queries.sql");
-    let publication_sql = include_bytes!("../src/migrations/v028_workflow_publication_versions.sql");
+    let publication_sql =
+        include_bytes!("../src/migrations/v028_workflow_publication_versions.sql");
     let access_observation_sql =
         include_bytes!("../src/migrations/v029_discovery_query_access_observations.sql");
     let decision_sql = include_bytes!("../src/migrations/v030_discovery_decisions.sql");
@@ -931,7 +932,10 @@ fn migration_v021_to_current_records_backup_and_draft_migrations()
     assert_eq!(upgraded.daemon_state()?.schema_version, 30);
     expected_checksums.extend(post_v021_migration_checksums());
     assert_eq!(migration_checksums(&upgraded)?, expected_checksums);
-    assert_eq!(retained_legacy_discovery_receipt(&upgraded)?, legacy_receipt);
+    assert_eq!(
+        retained_legacy_discovery_receipt(&upgraded)?,
+        legacy_receipt
+    );
     assert_eq!(
         upgraded
             .read_snapshot(|db, _| scalar(db, "SELECT COUNT(*) FROM discovery_receipt_details"))?,
