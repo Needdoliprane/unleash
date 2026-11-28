@@ -10,7 +10,7 @@ use unleash_protocol::{MAX_FRAME_BYTES, from_json_str_strict};
 use crate::objects::read_verified_evidence_bytes_bounded;
 use crate::workflow_activation::verify_task_node;
 use crate::workflow_run_plan::{
-    ExecutionScope, RunManifestTarget, has_committed_plan, load_run_manifest, parse_hash,
+    ExecutionScope, RunManifestTarget, has_committed_plan, load_worker_run_manifest, parse_hash,
     require_reference,
 };
 use crate::{StoreConfig, StoreError, WorkflowValidationRegistryEntry};
@@ -133,7 +133,7 @@ impl CommittedTaskPlan {
         coordinates: &TaskCoordinates,
         node: &Value,
     ) -> Result<WorkerEntrySkill, StoreError> {
-        let plan = load_run_manifest(
+        let plan = load_worker_run_manifest(
             conn,
             config,
             &RunManifestTarget {
@@ -147,7 +147,7 @@ impl CommittedTaskPlan {
         let scope_revision = u64::try_from(self.scope_revision).map_err(|_| {
             StoreError::InvariantViolation("invalid retained workflow task scope revision".to_owned())
         })?;
-        let role = plan.resolve_worker_role_for_node(
+        let role = plan.resolve_claimed_worker_role(
             (conn, config),
             node,
             &ExecutionScope {
