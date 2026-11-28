@@ -326,6 +326,9 @@ pub struct SettingsRecord {
     /// Historique des préférences de modèle du scope, versions retirées comprises.
     #[serde(default)]
     pub model_selection_bindings: Vec<crate::ModelSelectionBinding>,
+    /// Historique des politiques de modèle du scope, versions révoquées comprises.
+    #[serde(default)]
+    pub model_policy_versions: Vec<crate::ModelPolicyVersion>,
     /// Champs typés additionnels.
     pub extra_typed: Map<String, Value>,
     /// Date de dernière mise à jour.
@@ -791,6 +794,7 @@ fn parse_settings_row(
         String,
         String,
         String,
+        String,
         i64,
         String,
     ),
@@ -803,6 +807,7 @@ fn parse_settings_row(
         pending_eff_opt,
         analyzers_s,
         bindings_s,
+        policies_s,
         extra_s,
         updated_at,
         updated_by_actor,
@@ -837,18 +842,35 @@ fn parse_settings_row(
         pending_retention,
         analyzer_paths,
         model_selection_bindings: serde_json::from_str(&bindings_s)?,
+        model_policy_versions: crate::model_policy_versions::parse(&policies_s)?,
         extra_typed,
         updated_at_ms: TimestampMs::new(updated_at),
         updated_by_actor,
     })
 }
 
+/// Lit les paramètres typés d'une portée, en synthétisant les défauts Q-15/Q-12 si vierge.
+///
+/// La requête ne lit que les colonnes que porte le schéma de la connexion : l'historique des
+/// politiques de modèle (REQ-MODEL-002) n'existe qu'à partir de V021 et se lit vide avant.
+///
+/// # Errors
+/// Retourne [`StoreError`] si la version de schéma, la ligne ou ses colonnes sont illisibles.
 pub(crate) fn read_settings_conn(
     conn: &Connection,
     now_ms: TimestampMs,
     scope_kind: SettingsScopeKind,
     scope_id: &str,
 ) -> Result<SettingsRecord, StoreError> {
+    let policy_history = crate::model_policy_versions::history_column(conn)?;
+    let sql = format!(
+        "SELECT revision, execution_pool_json, retention_policy_json,
+                pending_retention_policy_json, pending_effective_at_ms,
+                analyzer_paths_json, model_selection_bindings_json,
+                {policy_history}, extra_typed_json,
+                updated_at_ms, updated_by_actor
+         FROM settings WHERE scope_kind = ?1 AND scope_id = ?2"
+    );
     #[expect(
         clippy::type_complexity,
         reason = "Tuple SQLite temporaire projeté en SettingsRecord"
@@ -862,15 +884,12 @@ pub(crate) fn read_settings_conn(
         String,
         String,
         String,
+        String,
         i64,
         String,
     )> = conn
         .query_row(
-            "SELECT revision, execution_pool_json, retention_policy_json,
-                    pending_retention_policy_json, pending_effective_at_ms,
-                    analyzer_paths_json, model_selection_bindings_json, extra_typed_json,
-                    updated_at_ms, updated_by_actor
-             FROM settings WHERE scope_kind = ?1 AND scope_id = ?2",
+            &sql,
             rusqlite::params![scope_kind.as_str(), scope_id],
             |r| {
                 Ok((
@@ -884,6 +903,7 @@ pub(crate) fn read_settings_conn(
                     r.get(7)?,
                     r.get(8)?,
                     r.get(9)?,
+                    r.get(10)?,
                 ))
             },
         )
@@ -901,6 +921,7 @@ pub(crate) fn read_settings_conn(
             pending_retention: None,
             analyzer_paths: vec![],
             model_selection_bindings: vec![],
+            model_policy_versions: vec![],
             extra_typed: Map::new(),
             updated_at_ms: TimestampMs::new(0),
             updated_by_actor: "system".to_owned(),
@@ -1177,4 +1198,211 @@ pub(crate) fn tx_set_settings(
 
     let _ = ReasonCode::ControlReserveIncoherent;
     Ok(Revision::new(next_rev))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        CallerAuthority, CallerRole, ModelPolicyVersionChange, StoreConfig, StoreError,
+        UnleashStore, WriteCriticality,
+    };
+    use serde_json::json;
+    use unleash_domain::{ActorId, CommandId, ReceiptId, RequestId, Revision};
+    use unleash_protocol::{CommandEnvelope, ProtocolVersion, ReasonCode};
+
+    /// T-F012-002 / AC-F012-002 / REQ-MODEL-002 : les réglages se lisent sur tout schéma qui porte
+    /// `settings`, de V003 à la version courante. L'historique des politiques de modèle, dont la
+    /// colonne naît en V021, y est vide tant que le schéma ne la porte pas.
+    #[test]
+    fn t_f012_002_reads_settings_on_every_schema_with_an_empty_policy_history_before_v021() {
+        // Métadonnées libres héritées : elles ne constituent pas une autorité de modèle.
+        let legacy = r#"{"model_policy_versions":[{"policy_id":"legacy-metadata"}]}"#;
+        for schema in 3..=crate::migrations::CURRENT_SCHEMA_VERSION {
+            let directory = unleash_testkit::local_test_dir("f012-settings-history").unwrap();
+            let mut config = StoreConfig::new(directory.path());
+            config.max_supported_schema_version = schema;
+            let store = UnleashStore::open(config).unwrap();
+            assert_eq!(store.daemon_state().unwrap().schema_version, schema);
+            store
+                .execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+                    tx.execute(
+                        "INSERT INTO settings (scope_kind, scope_id, revision, execution_pool_json,
+                             retention_policy_json, extra_typed_json, updated_at_ms, updated_by_actor)
+                         VALUES ('user', 'default', 7, ?1, ?2, ?3, ?4, 'fixture')",
+                        rusqlite::params![
+                            serde_json::to_string(&ExecutionPoolSettings::default())?,
+                            serde_json::to_string(&RetentionPolicySettings::default())?,
+                            legacy,
+                            now.as_i64(),
+                        ],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+
+            let settings = store
+                .read_settings(SettingsScopeKind::User, "default")
+                .unwrap_or_else(|error| panic!("schéma V{schema:03} : {error}"));
+            assert_eq!(settings.revision, Revision::new(7), "schéma V{schema:03}");
+            assert_eq!(
+                settings.extra_typed,
+                serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(legacy).unwrap(),
+                "schéma V{schema:03}"
+            );
+            assert!(
+                settings.model_policy_versions.is_empty(),
+                "schéma V{schema:03}"
+            );
+            store.shutdown().unwrap();
+        }
+    }
+
+    /// Dernier schéma qui ne porte pas `settings.model_policy_history_json`.
+    const BEFORE_HISTORY: i64 = crate::model_policy_versions::HISTORY_SCHEMA_VERSION - 1;
+
+    /// Ouvre un magasin sur le schéma `schema`, y engage une ligne de réglages `user/default`
+    /// (révision 7), exécute `test`, puis ferme le magasin.
+    fn with_settings_on_schema<R>(schema: i64, test: impl FnOnce(&UnleashStore) -> R) -> R {
+        let directory = unleash_testkit::local_test_dir("f012-policy-history").unwrap();
+        let mut config = StoreConfig::new(directory.path());
+        config.max_supported_schema_version = schema;
+        let store = UnleashStore::open(config).unwrap();
+        assert_eq!(store.daemon_state().unwrap().schema_version, schema);
+        store
+            .execute_in_writer_tx(WriteCriticality::Normal, |tx, now| {
+                tx.execute(
+                    "INSERT INTO settings (scope_kind, scope_id, revision, execution_pool_json,
+                         retention_policy_json, extra_typed_json, updated_at_ms, updated_by_actor)
+                         VALUES ('user', 'default', 7, ?1, ?2, '{}', ?3, 'fixture')",
+                    rusqlite::params![
+                        serde_json::to_string(&ExecutionPoolSettings::default())?,
+                        serde_json::to_string(&RetentionPolicySettings::default())?,
+                        now.as_i64(),
+                    ],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let outcome = test(&store);
+        store.shutdown().unwrap();
+        outcome
+    }
+
+    /// Engage `change` dans l'historique de `user/default` comme le fait une commande
+    /// `SetSettings` d'un décideur humain, dans une transaction du writer.
+    fn append_policy_fact(
+        store: &UnleashStore,
+        change: ModelPolicyVersionChange,
+    ) -> Result<(), StoreError> {
+        use crate::model_policy_versions::PolicyEdit;
+
+        let actor = ActorId::new("user:policy.fixture").unwrap();
+        let caller = CallerAuthority {
+            actor_id: actor.clone(),
+            role: CallerRole::HumanOperator,
+        };
+        let generation = store.active_authority_generation().unwrap();
+        let envelope = CommandEnvelope {
+            protocol_version: ProtocolVersion,
+            request_id: RequestId::from_u128(0xF012_0021),
+            command_id: CommandId::from_u128(0xF012_0021),
+            authority_generation: generation,
+            actor_ref: Some(actor.to_string()),
+            project_id: None,
+            aggregate_id: generation.as_uuid(),
+            expected_revision: Revision::new(7),
+            command_type: "SetSettings".to_owned(),
+            payload: serde_json::Map::new(),
+        };
+        store.execute_in_writer_tx(WriteCriticality::Normal, move |tx, _| {
+            crate::model_policy_versions::append_tx(
+                tx,
+                (SettingsScopeKind::User, "default"),
+                PolicyEdit {
+                    command: &envelope,
+                    caller: &caller,
+                    receipt_id: ReceiptId::from_u128(0xF012_0022),
+                },
+                &change,
+            )
+        })
+    }
+
+    fn is_conflict(refused: &Result<(), StoreError>) -> bool {
+        matches!(
+            refused,
+            Err(StoreError::ContractViolation {
+                reason: Some(ReasonCode::ModelConfigurationConflict),
+                ..
+            })
+        )
+    }
+
+    fn is_contract_refusal(refused: &Result<(), StoreError>) -> bool {
+        matches!(
+            refused,
+            Err(StoreError::ContractViolation { reason: None, .. })
+        )
+    }
+
+    /// T-F012-002 / AC-F012-002 / REQ-MODEL-002 : avant V021, l'historique des politiques de modèle
+    /// se lit vide — une révocation y est refusée comme sur un historique V021 vierge — au lieu
+    /// d'échouer sur une colonne que le schéma ne porte pas.
+    #[test]
+    fn t_f012_002_model_policy_history_reads_empty_before_v021() {
+        let patch = json!({"operation": "revoke", "policy_id": "policy.fixture", "version": 1});
+        let revoke: ModelPolicyVersionChange = serde_json::from_value(patch).unwrap();
+        for schema in [BEFORE_HISTORY, BEFORE_HISTORY + 1] {
+            with_settings_on_schema(schema, |store| {
+                let refused = append_policy_fact(store, revoke.clone());
+                assert!(is_conflict(&refused), "schéma V{schema:03} : {refused:?}");
+            });
+        }
+    }
+
+    /// T-F012-002 / AC-F012-002 / REQ-MODEL-002 : avant V021, un fait de politique de modèle ne peut
+    /// pas être engagé — refus typé avant tout effet, jamais un succès sans historique ; depuis
+    /// V021, il s'engage et se relit.
+    #[test]
+    fn t_f012_002_model_policy_fact_is_refused_before_v021_and_engaged_since() {
+        let patch = json!({
+            "operation": "publish",
+            "policy_id": "policy.fixture",
+            "allowed_profiles": [],
+            "allowed_capabilities": ["text"],
+            "fallback_profiles": [],
+            "limits": {
+                "max_llm_calls": 1,
+                "max_output_tokens": 128,
+                "max_cost_microusd": 10000,
+                "max_duration_seconds": 60
+            }
+        });
+        let publish: ModelPolicyVersionChange = serde_json::from_value(patch).unwrap();
+
+        with_settings_on_schema(BEFORE_HISTORY, |store| {
+            let refused = append_policy_fact(store, publish.clone());
+            assert!(is_contract_refusal(&refused), "{refused:?}");
+            let settings = store
+                .read_settings(SettingsScopeKind::User, "default")
+                .unwrap();
+            assert_eq!(settings.revision, Revision::new(7));
+            assert!(settings.model_policy_versions.is_empty());
+        });
+
+        with_settings_on_schema(BEFORE_HISTORY + 1, |store| {
+            append_policy_fact(store, publish.clone()).unwrap();
+            let settings = store
+                .read_settings(SettingsScopeKind::User, "default")
+                .unwrap();
+            let versions = serde_json::to_value(&settings.model_policy_versions).unwrap();
+            assert_eq!(versions.as_array().map(Vec::len), Some(1));
+            assert_eq!(
+                versions.pointer("/0/policy_id"),
+                Some(&json!("policy.fixture"))
+            );
+            assert_eq!(versions.pointer("/0/version"), Some(&json!(1)));
+        });
+    }
 }

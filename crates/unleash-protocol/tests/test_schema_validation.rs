@@ -42,12 +42,44 @@ fn load_schema(rel_path: &str) -> Value {
     serde_json::from_str(&content).expect("Schéma JSON valide")
 }
 
-fn build_validator(rel_path: &str) -> jsonschema::Validator {
-    let schema = load_schema(rel_path);
+/// Construit le validateur d'un schéma du dossier en inscrivant au registre tous les schémas
+/// qui portent un `$id` : les `$ref` croisés entre documents (d'`ipc-query-response` vers
+/// `ipc-command`, par exemple) se résolvent comme dans le contrat, sans inscription manuelle.
+fn validator_for_dossier(schema: &Value) -> jsonschema::Validator {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(".claude/schemas");
+    let mut paths: Vec<_> = fs::read_dir(&dir)
+        .unwrap_or_else(|e| panic!("Impossible de lire le dossier des schémas : {e}"))
+        .map(|entry| entry.expect("entrée du dossier des schémas").path())
+        .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("json"))
+        .collect();
+    paths.sort();
+    let mut registry = referencing::Registry::new();
+    for path in paths {
+        let content = fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("Impossible de lire le schéma {}: {e}", path.display()));
+        let Ok(document) = serde_json::from_str::<Value>(&content) else {
+            continue;
+        };
+        let Some(id) = document["$id"].as_str().map(ToOwned::to_owned) else {
+            continue;
+        };
+        registry = registry
+            .add(id, document)
+            .unwrap_or_else(|e| panic!("Schéma {} non enregistrable : {e}", path.display()));
+    }
+    let registry = registry.prepare().expect("Registre des schémas");
     jsonschema::options()
         .should_validate_formats(true)
-        .build(&schema)
-        .unwrap_or_else(|e| panic!("Validateur {rel_path}: {e}"))
+        .with_registry(&registry)
+        .build(schema)
+        .unwrap_or_else(|e| panic!("Validateur du dossier : {e}"))
+}
+
+fn build_validator(rel_path: &str) -> jsonschema::Validator {
+    let schema = load_schema(rel_path);
+    validator_for_dossier(&schema)
 }
 
 fn ipc_command_fixture() -> String {
@@ -90,6 +122,225 @@ fn validates_the_exact_skill_model_preference_patch() {
     remove.pointer_mut(binding_path).unwrap()["preferred_profile_ref"] =
         upsert.pointer(binding_path).unwrap()["preferred_profile_ref"].clone();
     assert!(!validator.is_valid(&remove));
+}
+
+// T-F012-002 — Le patch de politique modèle et son historique sont fermés et conformes au
+// contrat IPC (REQ-MODEL-002).
+#[test]
+fn validates_the_model_policy_version_patch_and_history() {
+    let commands = build_validator("ipc-command.schema.json");
+    let publish: Value = serde_json::from_str(include_str!(
+        "../../../.claude/examples/ipc-set-model-policy-version.json"
+    ))
+    .unwrap();
+    assert!(commands.is_valid(&publish));
+    let path = "/payload/patch/model_policy_version";
+
+    let mut revoke = publish.clone();
+    let change = revoke.pointer_mut(path).unwrap();
+    change["operation"] = json!("revoke");
+    change["version"] = json!(1);
+    let fields = change.as_object_mut().unwrap();
+    for field in [
+        "allowed_profiles",
+        "allowed_capabilities",
+        "fallback_profiles",
+        "limits",
+    ] {
+        fields.remove(field);
+    }
+    assert!(commands.is_valid(&revoke));
+
+    let replaced = |base: &Value, pointer: &str, value: &Value| {
+        let mut envelope = base.clone();
+        envelope.pointer_mut(pointer).unwrap().clone_from(value);
+        envelope
+    };
+    let removed = |base: &Value, parent: &str, field: &str| {
+        let mut envelope = base.clone();
+        envelope
+            .pointer_mut(parent)
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove(field);
+        envelope
+    };
+    let inserted = |base: &Value, parent: &str, field: &str, value: &Value| {
+        let mut envelope = base.clone();
+        envelope
+            .pointer_mut(parent)
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .insert(field.to_owned(), value.clone());
+        envelope
+    };
+    let mut user = publish.clone();
+    user["project_id"] = Value::Null;
+    user["payload"]["scope_kind"] = json!("user");
+    user["payload"]["scope_id"] = json!("default");
+    assert!(commands.is_valid(&user), "la portée utilisateur est admise");
+    let mut extra_setting = publish.clone();
+    extra_setting["payload"]["patch"]["extra_typed"] = json!({"option": true});
+
+    let refused: Vec<(&str, Value)> = vec![
+        (
+            "profil sans version positive",
+            replaced(
+                &publish,
+                &format!("{path}/allowed_profiles/0/profile_version"),
+                &json!(0),
+            ),
+        ),
+        (
+            "digest mal formé",
+            replaced(
+                &publish,
+                &format!("{path}/allowed_profiles/0/digest"),
+                &json!("sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+            ),
+        ),
+        (
+            "budget négatif",
+            replaced(
+                &publish,
+                &format!("{path}/limits/max_cost_microusd"),
+                &json!(-1),
+            ),
+        ),
+        (
+            "durée nulle",
+            replaced(
+                &publish,
+                &format!("{path}/limits/max_duration_seconds"),
+                &json!(0),
+            ),
+        ),
+        (
+            "version fournie à la publication",
+            inserted(&publish, path, "version", &json!(1)),
+        ),
+        (
+            "identité fournie à la publication",
+            inserted(&publish, path, "principal_id", &json!("caller")),
+        ),
+        (
+            "révocation contenant des paramètres de publication",
+            inserted(&revoke, path, "limits", &json!({"max_llm_calls": 1})),
+        ),
+        ("révocation sans version", removed(&revoke, path, "version")),
+        (
+            "plafond manquant",
+            removed(&publish, &format!("{path}/limits"), "max_cost_microusd"),
+        ),
+        ("réglage inconnu aux côtés de la politique", extra_setting),
+        (
+            "portée projet sans projet",
+            replaced(&publish, "/project_id", &Value::Null),
+        ),
+        (
+            "portée utilisateur sous un projet",
+            replaced(&user, "/project_id", &publish["project_id"]),
+        ),
+        (
+            "portée utilisateur hors du réglage par défaut",
+            replaced(&user, "/payload/scope_id", &json!("other")),
+        ),
+    ];
+    for (label, envelope) in refused {
+        assert!(!commands.is_valid(&envelope), "accepté : {label}");
+    }
+
+    let response_schema = load_schema("ipc-query-response.schema.json");
+    let schema_id = response_schema["$id"].as_str().unwrap().to_owned();
+    let validator = validator_for_dossier(&json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$ref": format!("{schema_id}#/$defs/read_settings_model_policies_response")
+    }));
+    let fixture =
+        include_str!("../../../.claude/examples/ipc-read-settings-model-policies-response.json");
+    let expected: Value = serde_json::from_str(fixture).unwrap();
+    let decoded: QueryResponse = from_json_str_strict(fixture).unwrap();
+    assert_eq!(serde_json::to_value(&decoded).unwrap(), expected);
+    assert!(validator.is_valid(&expected));
+
+    // La fixture porte les deux états : version révoquée et version active.
+    let versions = "/result/model_policy_versions";
+    let entries = expected.pointer(versions).unwrap().as_array().unwrap();
+    assert_eq!(
+        entries[0]["revocation"]["command_receipt_id"],
+        json!("10000000-0000-4000-8000-000000000029")
+    );
+    assert!(entries[1]["revocation"].is_null());
+    let mut empty = expected.clone();
+    empty["result"]["model_policy_versions"] = json!([]);
+    empty["result"]["revision"] = json!(0);
+    assert!(validator.is_valid(&empty), "liste vide avant publication");
+    let mut default_scope = expected.clone();
+    default_scope["result"]["scope_kind"] = json!("user");
+    default_scope["result"]["scope_id"] = json!("default");
+    assert!(validator.is_valid(&default_scope), "portée utilisateur");
+    let mut accompanied = expected.clone();
+    accompanied["result"]["execution_pool"] = json!({"max_active_executions": 5});
+    accompanied["result"]["retention_policy"] = json!({});
+    assert!(
+        validator.is_valid(&accompanied),
+        "autres champs de Settings"
+    );
+
+    let mut without_watermark = expected.clone();
+    without_watermark
+        .as_object_mut()
+        .unwrap()
+        .remove("watermark");
+    let mut extra_entry = expected.clone();
+    extra_entry.pointer_mut(versions).unwrap()[1]["state"] = json!("active");
+    let invalid_history: Vec<(&str, Value)> = vec![
+        ("résultat sans watermark", without_watermark),
+        (
+            "entrée sans reçu de publication",
+            removed(&expected, &format!("{versions}/1"), "command_receipt_id"),
+        ),
+        (
+            "révocation sans son propre reçu",
+            removed(
+                &expected,
+                &format!("{versions}/0/revocation"),
+                "command_receipt_id",
+            ),
+        ),
+        (
+            "entrée sans référence de version",
+            removed(&expected, &format!("{versions}/1"), "policy_version_ref"),
+        ),
+        ("champ inconnu dans une entrée", extra_entry),
+        (
+            "référence de version mal formée",
+            replaced(
+                &expected,
+                &format!("{versions}/1/policy_version_ref"),
+                &json!(
+                    "model-policy:policy.fixture:02:sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+                ),
+            ),
+        ),
+        (
+            "version nulle dans l'historique",
+            replaced(&expected, &format!("{versions}/1/version"), &json!(0)),
+        ),
+        (
+            "portée projet sans identité",
+            replaced(&expected, "/result/scope_id", &json!("not-a-project")),
+        ),
+        (
+            "portée utilisateur hors du réglage par défaut",
+            replaced(&default_scope, "/result/scope_id", &json!("other")),
+        ),
+    ];
+    for (label, response) in invalid_history {
+        assert!(!validator.is_valid(&response), "accepté : {label}");
+    }
 }
 
 // REQ-AGENT-002: la provenance du bundle est résolue par le serveur.
@@ -817,6 +1068,60 @@ fn test_validate_event_schema() {
     }
 }
 
+fn managed_generation_preparation_refusal_event() -> EventEnvelope {
+    let mut event = sample_event_envelope();
+    event.event_type = "ProviderProbeGenerationPreparationRefused".to_string();
+    event.actor_ref = "user:generation-fixture".to_string();
+    event.correlation_id = event.aggregate_id;
+    event.causation = EventCausation {
+        kind: unleash_protocol::EventCausationKind::Action,
+        id: event.aggregate_id.to_string(),
+    };
+    event.command_id = None;
+    event.sensitivity = Sensitivity::Restricted;
+    event.payload = json_obj(json!({
+        "schema_version": 1,
+        "probe_id": "00000000-0000-4000-8000-000000000023",
+        "action_id": event.aggregate_id,
+        "evaluation_id": "00000000-0000-4000-8000-000000000024",
+        "intent_digest": Sha256Digest::from_bytes(b"fixture intent"),
+        "request_digest": Sha256Digest::from_bytes(b"fixture admitted request"),
+        "disposition_digest": Sha256Digest::from_bytes(b"fixture definitive preparation refusal"),
+        "reservation_id": "00000000-0000-4000-8000-000000000025",
+        "lease_id": "00000000-0000-4000-8000-000000000026",
+        "fence": 1
+    }));
+    event.payload_hash = unleash_protocol::canonical_sha256(&event.payload).unwrap();
+    event
+}
+
+#[test]
+fn validates_managed_generation_preparation_refusal_schema() {
+    let validator = build_validator("event.schema.json");
+    let event = managed_generation_preparation_refusal_event();
+    let value = serde_json::to_value(&event).unwrap();
+    assert!(validator.is_valid(&value));
+    let decoded: EventEnvelope =
+        from_json_str_strict(&serde_json::to_string(&event).unwrap()).unwrap();
+    assert_eq!(decoded, event);
+}
+
+#[test]
+fn rejects_dispatch_id_in_managed_generation_preparation_refusal_schema() {
+    let validator = build_validator("event.schema.json");
+    let mut event = managed_generation_preparation_refusal_event();
+    event.payload.insert(
+        "dispatch_id".to_string(),
+        json!("00000000-0000-4000-8000-000000000027"),
+    );
+    event.payload_hash = unleash_protocol::canonical_sha256(&event.payload).unwrap();
+    let value = serde_json::to_value(event).unwrap();
+    assert!(
+        !validator.is_valid(&value),
+        "un refus définitif de préparation doit exclure tout identifiant de dispatch"
+    );
+}
+
 #[test]
 fn test_validate_ipc_query_schemas() {
     let query_validator = build_validator("ipc-query.schema.json");
@@ -930,19 +1235,10 @@ fn test_validate_list_provider_profiles_contract() {
 
     let response_schema = load_schema("ipc-query-response.schema.json");
     let schema_id = response_schema["$id"].as_str().unwrap().to_owned();
-    let registry = referencing::Registry::new()
-        .add(schema_id.as_str(), response_schema)
-        .unwrap()
-        .prepare()
-        .unwrap();
-    let validator = jsonschema::options()
-        .should_validate_formats(true)
-        .with_registry(&registry)
-        .build(&json!({
-            "$schema": "https://json-schema.org/draft/2020-12/schema",
-            "$ref": format!("{schema_id}#/$defs/provider_profile_list_response")
-        }))
-        .unwrap();
+    let validator = validator_for_dossier(&json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$ref": format!("{schema_id}#/$defs/provider_profile_list_response")
+    }));
     let fixture = include_str!("../../../.claude/examples/ipc-provider-profile-list-response.json");
     let expected: Value = serde_json::from_str(fixture).unwrap();
     let decoded: QueryResponse = from_json_str_strict(fixture).unwrap();
@@ -1065,20 +1361,9 @@ fn test_validate_ipc_hello_schema() {
 #[test]
 fn test_validate_ipc_subscribe_events_schema() {
     let schema = load_schema("ipc-subscribe-events.schema.json");
-    let event_schema = load_schema("event.schema.json");
 
-    // Construire le validateur en enregistrant event.schema.json sous son URN dans le registry local
-    let registry = referencing::Registry::new()
-        .add("urn:ovpt:unleash:event:1", event_schema)
-        .expect("Ajout event.schema.json au registry")
-        .prepare()
-        .expect("Préparation du registry");
-
-    let validator = jsonschema::options()
-        .should_validate_formats(true)
-        .with_registry(&registry)
-        .build(&schema)
-        .expect("Validateur ipc-subscribe-events avec schéma event lié");
+    // Le registre du dossier lie event.schema.json sous son URN.
+    let validator = validator_for_dossier(&schema);
 
     let stream_id = StreamId::from_uuid(uuid::uuid!("00000000-0000-4000-8000-000000000006"));
     let sub_req = SubscribeEventsRequest {

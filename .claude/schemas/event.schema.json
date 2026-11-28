@@ -102,6 +102,29 @@
       }
     },
     {
+      "if": { "properties": { "event_type": { "const": "ActionDispatchCommitted" } } },
+      "then": {
+        "properties": {
+          "payload": {
+            "properties": {
+              "managed_generation": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["action_id", "transport_digest", "admission_digest", "placement_digest", "body_digest"],
+                "properties": {
+                  "action_id": { "type": "string", "format": "uuid" },
+                  "transport_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+                  "admission_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+                  "placement_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+                  "body_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
       "if": { "properties": { "event_type": { "const": "ActionObserved" } } },
       "then": {
         "properties": {
@@ -128,8 +151,76 @@
                   "lease_expires_at": { "type": "integer" }
                 }
               },
-              "terminal_release": { "$ref": "#/$defs/terminal_release_result" }
-            }
+              "terminal_release": { "$ref": "#/$defs/terminal_release_result" },
+              "provider_service_launch": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["context_digest", "environment_digest", "confinement_digest", "host", "child"],
+                "properties": {
+                  "context_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+                  "environment_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+                  "confinement_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+                  "host": { "$ref": "#/$defs/provider_service_process_identity" },
+                  "child": { "$ref": "#/$defs/provider_service_process_identity" }
+                }
+              },
+              "provider_service_launch_refusal": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["schema_version", "context_digest", "cause"],
+                "properties": {
+                  "schema_version": { "const": 1 },
+                  "context_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+                  "cause": {
+                    "enum": ["stale_permit", "bootstrap_mismatch", "runtime_in_use", "random_unavailable", "launch_unavailable"]
+                  }
+                }
+              },
+              "managed_generation_observation": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["schema_version", "action_id", "dispatch_id", "request_digest", "response_digest", "outcome_digest", "observed_at_ms"],
+                "properties": {
+                  "schema_version": { "const": 1 },
+                  "action_id": { "type": "string", "format": "uuid" },
+                  "dispatch_id": { "type": "string", "format": "uuid" },
+                  "request_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+                  "response_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+                  "outcome_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+                  "observed_at_ms": { "type": "integer" }
+                }
+              }
+            },
+            "if": { "required": ["provider_service_launch"] },
+            "then": {
+              "required": ["state", "output_digest"],
+              "properties": {
+                "state": { "const": "observed_success" },
+                "output_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }
+              }
+            },
+            "allOf": [
+              {
+                "if": { "required": ["provider_service_launch_refusal"] },
+                "then": {
+                  "required": ["state", "output_digest"],
+                  "properties": {
+                    "state": { "const": "observed_failure" },
+                    "output_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }
+                  }
+                }
+              },
+              {
+                "if": { "required": ["managed_generation_observation"] },
+                "then": {
+                  "required": ["state", "output_digest"],
+                  "properties": {
+                    "state": { "const": "observed_success" },
+                    "output_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }
+                  }
+                }
+              }
+            ]
           }
         }
       }
@@ -177,6 +268,35 @@
                   "evaluation_id": { "type": "string", "format": "uuid" },
                   "intent_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
                   "reason": { "enum": ["policy_changed", "authorization_denied"] },
+                  "disposition_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+                  "reservation_id": { "type": "string", "format": "uuid" },
+                  "lease_id": { "type": "string", "format": "uuid" },
+                  "fence": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 }
+                }
+              },
+              { "const": { "tombstoned": true } }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "event_type": { "const": "ProviderProbeGenerationPreparationRefused" } } },
+      "then": {
+        "properties": {
+          "payload": {
+            "oneOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["schema_version", "probe_id", "action_id", "evaluation_id", "intent_digest", "request_digest", "disposition_digest", "reservation_id", "lease_id", "fence"],
+                "properties": {
+                  "schema_version": { "const": 1 },
+                  "probe_id": { "type": "string", "format": "uuid" },
+                  "action_id": { "type": "string", "format": "uuid" },
+                  "evaluation_id": { "type": "string", "format": "uuid" },
+                  "intent_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+                  "request_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
                   "disposition_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
                   "reservation_id": { "type": "string", "format": "uuid" },
                   "lease_id": { "type": "string", "format": "uuid" },
@@ -300,6 +420,18 @@
     }
   },
   "$defs": {
+    "provider_service_process_identity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["pid", "pgid", "owner_uid", "boot_identity", "start_identity"],
+      "properties": {
+        "pid": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
+        "pgid": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
+        "owner_uid": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+        "boot_identity": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "start_identity": { "type": "string", "minLength": 1, "maxLength": 256 }
+      }
+    },
     "terminal_release_result": {
       "type": "object",
       "additionalProperties": false,

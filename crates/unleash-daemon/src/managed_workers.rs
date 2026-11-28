@@ -9,6 +9,7 @@ use tokio::task::{JoinError, JoinSet};
 use unleash_domain::PoolId;
 use unleash_platform::OsProcessIdentity;
 use unleash_protocol::EventCursor;
+use unleash_scheduler::Decision;
 use unleash_store::{AdmissionCommit, AdmissionOutcome, AdmissionSnapshotToken, UnleashStore};
 
 use crate::execution_scheduler::{ExecutionSchedulingInputs, schedule_invocation_execution};
@@ -72,27 +73,15 @@ impl ManagedWorkers {
         let gate = draining.clone();
         let executable = executable.to_path_buf();
         self.track(&gate, move |reply| async move {
-            if *draining.borrow() {
-                let _ = reply.send(Err(WorkerLaunchError::Draining));
-                return Ok(());
-            }
-            let scheduler_store = Arc::clone(&store);
-            let scheduled = tokio::task::spawn_blocking(move || {
-                schedule_invocation_execution(&scheduler_store, pool, token, inputs)
-            })
-            .await;
-            let admission = match scheduled {
-                Ok(Ok((AdmissionOutcome::Admitted(admission), _))) => admission,
-                Ok(Ok((AdmissionOutcome::Unchanged, decision))) => {
+            let turn = commit_admission_turn(&store, pool, token, inputs, &draining).await;
+            let admission = match turn {
+                Ok((AdmissionOutcome::Admitted(admission), _)) => admission,
+                Ok((AdmissionOutcome::Unchanged, decision)) => {
                     let _ = reply.send(Ok(InvocationWorkerStep::Deferred(decision)));
                     return Ok(());
                 }
-                Ok(Err(error)) => {
-                    let _ = reply.send(Err(error.into()));
-                    return Ok(());
-                }
-                Err(_) => {
-                    let _ = reply.send(Err(WorkerLaunchError::NativeProcess));
+                Err(error) => {
+                    let _ = reply.send(Err(error));
                     return Ok(());
                 }
             };
@@ -106,6 +95,24 @@ impl ManagedWorkers {
                 },
             )
             .await
+        })
+        .await?
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn run_admission_turn(
+        &self,
+        store: Arc<UnleashStore>,
+        pool: PoolId,
+        token: AdmissionSnapshotToken,
+        inputs: ExecutionSchedulingInputs,
+        draining: watch::Receiver<bool>,
+    ) -> Result<AdmissionOutcome, WorkerLaunchError> {
+        let gate = draining.clone();
+        self.track(&gate, move |reply| async move {
+            let turn = commit_admission_turn(&store, pool, token, inputs, &draining).await;
+            let _ = reply.send(turn.map(|(outcome, _)| outcome));
+            Ok(())
         })
         .await?
     }
@@ -144,6 +151,24 @@ impl ManagedWorkers {
         }
         !workers.cleanup_unconfirmed
     }
+}
+
+// The tracked task owns the turn through the writer reply, including during drain.
+async fn commit_admission_turn(
+    store: &Arc<UnleashStore>,
+    pool: PoolId,
+    token: AdmissionSnapshotToken,
+    inputs: ExecutionSchedulingInputs,
+    draining: &watch::Receiver<bool>,
+) -> Result<(AdmissionOutcome, Decision), WorkerLaunchError> {
+    if *draining.borrow() {
+        return Err(WorkerLaunchError::Draining);
+    }
+    let store = Arc::clone(store);
+    tokio::task::spawn_blocking(move || schedule_invocation_execution(&store, pool, token, inputs))
+        .await
+        .map_err(|_| WorkerLaunchError::NativeProcess)?
+        .map_err(WorkerLaunchError::from)
 }
 
 async fn run_worker(

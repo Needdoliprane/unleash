@@ -313,6 +313,12 @@ fn migration_v020_to_v021_preserves_settings_without_granting_model_authority()
     })?;
     let before = store.read_settings(SettingsScopeKind::User, "default")?;
     assert!(!has_model_policy_history_column(&store)?);
+    assert!(before.model_policy_versions.is_empty());
+    assert_eq!(
+        before.extra_typed.get("model_policy_versions"),
+        Some(&serde_json::json!([{"policy_id": "legacy-metadata"}]))
+    );
+    assert!(before.model_selection_bindings.is_empty());
     let mut expected_checksums = migration_checksums(&store)?;
     assert_eq!(expected_checksums.len(), 20);
     let backup = store.prepare_backup(PrepareBackupRequest {

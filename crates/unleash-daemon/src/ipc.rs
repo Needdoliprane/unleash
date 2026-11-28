@@ -133,6 +133,8 @@ pub(crate) struct DaemonRuntimeState {
     pub(crate) terminal_host_launcher: Arc<dyn crate::terminal_host_launcher::TerminalHostLauncher>,
     pub(crate) broker_activity: Arc<crate::broker_activity::BrokerActivity>,
     pub(crate) invocation_workers: crate::managed_workers::ManagedWorkers,
+    pub(crate) provider_service_hosts:
+        crate::provider_service_evaluation::ManagedProviderServiceHosts,
     pub(crate) store: Arc<UnleashStore>,
     pub(crate) authority_generation: AuthorityGeneration,
     pub(crate) daemon_epoch: DaemonEpoch,
@@ -1448,7 +1450,7 @@ async fn handle_command_frame(
     }
 
     // Backpressure immédiate côté serveur IPC avant attente
-    let Ok(_in_flight_permit) = Arc::clone(&state.in_flight_mutations).try_acquire_owned() else {
+    let Ok(in_flight_permit) = Arc::clone(&state.in_flight_mutations).try_acquire_owned() else {
         let ipc = IpcError::from_reason(
             ReasonCode::Backpressure,
             "Nombre maximal de mutations IPC en vol atteint",
@@ -1561,12 +1563,6 @@ async fn handle_command_frame(
                 return false;
             }
         };
-        if cmd.command_type == "TestProviderProfile"
-            && cmd.payload.get("phase").and_then(serde_json::Value::as_str)
-                == Some("generation_probe")
-        {
-            crate::provider_probe_generation_service::start(state, session, &cmd);
-        }
         (outcome, 1, None, None)
     } else {
         let mut prepared = match prepare_command_request(state, session, cmd.clone()).await {
@@ -1661,6 +1657,40 @@ async fn handle_command_frame(
     if newly_committed || is_provider_profile_command(&cmd) {
         publish_committed_events_for_command(state, &receipt, num_events).await;
     }
+
+    // On replay, the Store checks whether the generation is still waiting for placement.
+    let starts_generation = cmd.command_type == "TestProviderProfile"
+        && cmd.payload.get("phase").and_then(Value::as_str) == Some("generation_probe");
+    let observes_assignment = newly_committed
+        && cmd.command_type == "AssignTask"
+        && receipt.state == ReceiptState::Accepted;
+    let _background_reply_permit = if starts_generation || observes_assignment {
+        // The response and the background job share the original permit.
+        let permit = Arc::new(in_flight_permit);
+        if starts_generation {
+            crate::provider_probe_generation_service::start(
+                state,
+                session,
+                &cmd,
+                Arc::clone(&permit),
+            );
+        } else if let Some(invocation) = receipt
+            .result_ref
+            .as_deref()
+            .and_then(|reference| reference.strip_prefix("invocation:"))
+            .and_then(|id| id.parse().ok())
+        {
+            drop(state.start_invocation_eligibility_observation(invocation, Arc::clone(&permit)));
+        } else {
+            tracing::warn!(
+                command_id = %receipt.command_id,
+                "Référence d'invocation absente du reçu d'affectation"
+            );
+        }
+        Some(permit)
+    } else {
+        None
+    };
 
     if cmd.command_type == "RequestBackup" {
         crate::backup_service::start(state, unleash_domain::BackupId::from_uuid(cmd.aggregate_id));
@@ -2016,7 +2046,7 @@ async fn prepare_command_request(
             )
             .await?
                 && let CommandMutation::SetSettings { patch, .. }
-                | CommandMutation::SetSettingsWithModelSelectionBinding { patch, .. } =
+                | CommandMutation::SetSettingsWithModelConfiguration { patch, .. } =
                     &mut prepared.req.mutation
             {
                 patch.extra_typed.get_or_insert_with(Map::new).insert(
@@ -2476,27 +2506,33 @@ fn prepare_admin_command(
                 .map(serde_json::from_value)
                 .transpose()
                 .map_err(|_| invalid())?;
-            if binding.is_some() {
+            // Patch fermé (REQ-MODEL-002) : version, auteur et reçu ne viennent jamais du client.
+            let policy: Option<unleash_store::ModelPolicyVersionChange> = fields
+                .remove("model_policy_version")
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|_| invalid())?;
+            if binding.is_some() || policy.is_some() {
                 fields
                     .entry("confirm_retention_shortening")
                     .or_insert(Value::Bool(false));
             }
             let patch = strict_settings_patch(patch).ok_or_else(invalid)?;
-            let mutation = if let Some(binding) = binding {
-                CommandMutation::SetSettingsWithModelSelectionBinding {
+            let mutation = match (binding, policy) {
+                (None, None) => CommandMutation::SetSettings {
                     scope_kind: payload.scope_kind,
                     scope_id: payload.scope_id,
                     caller,
                     patch,
-                    binding: Box::new(binding),
-                }
-            } else {
-                CommandMutation::SetSettings {
+                },
+                (binding, policy) => CommandMutation::SetSettingsWithModelConfiguration {
                     scope_kind: payload.scope_kind,
                     scope_id: payload.scope_id,
                     caller,
                     patch,
-                }
+                    binding: binding.map(Box::new),
+                    policy: policy.map(Box::new),
+                },
             };
             (AggregateKind::Settings, mutation)
         }

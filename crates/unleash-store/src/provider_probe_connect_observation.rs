@@ -10,7 +10,8 @@ use crate::{ExecutionContinuation, StoreError, UnleashStore, WriteCriticality};
 use rusqlite::{Transaction, params};
 use serde::{Deserialize, Serialize};
 use unleash_domain::{
-    ActionId, ActionState, ActorId, DispatchId, LineageFence, Sha256Digest, TimestampMs,
+    ActionId, ActionState, ActorId, AuthorityGeneration, DaemonEpoch, DispatchId, LineageFence,
+    ProviderProbeId, Sha256Digest, TimestampMs,
 };
 use unleash_protocol::canonical_sha256;
 
@@ -269,8 +270,25 @@ pub(crate) fn validate_continuation(
     continuation: &ExecutionContinuation,
     require_live_ttl: bool,
 ) -> Result<(), StoreError> {
-    let c = &record.context;
-    if continuation.unit != crate::AdmissionUnit::Probe(c.probe_id)
+    validate_probe_continuation(
+        tx,
+        daemon,
+        now,
+        record.context.probe_id,
+        continuation,
+        require_live_ttl,
+    )
+}
+
+pub(crate) fn validate_probe_continuation(
+    tx: &Transaction<'_>,
+    daemon: &crate::DaemonStateRow,
+    now: TimestampMs,
+    probe: ProviderProbeId,
+    continuation: &ExecutionContinuation,
+    require_live_ttl: bool,
+) -> Result<(), StoreError> {
+    if continuation.unit != crate::AdmissionUnit::Probe(probe)
         || continuation.authority_generation != daemon.authority_generation
         || continuation.daemon_epoch != daemon.daemon_epoch
         || continuation.fence.as_u64() == 0
@@ -280,7 +298,7 @@ pub(crate) fn validate_continuation(
     }
     let valid:bool=tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM capacity_reservations r JOIN execution_reservation_owners o ON o.reservation_id=r.reservation_id JOIN capacity_pools pool ON pool.pool_id=r.pool_id JOIN provider_probes p ON p.probe_id=o.provider_probe_id JOIN resource_leases l ON l.lease_id=?2 WHERE r.reservation_id=?1 AND o.provider_probe_id=?3 AND r.owner_type='provider_probe' AND r.owner_id=p.probe_id AND r.amount=1 AND r.state IN ('held','reconciling') AND pool.pool_kind='execution' AND pool.scope_key='global' AND r.authority_generation=?4 AND r.daemon_epoch=?5 AND l.resource_kind='execution' AND l.resource_key='provider_probe:'||p.probe_id AND l.owner_type='provider_probe' AND l.owner_id=p.probe_id AND l.authority_generation=?4 AND l.daemon_epoch=?5 AND l.fence=?6 AND l.boot_identity=?7 AND l.state='held' AND (?8=0 OR l.expires_at_ms>?9) AND p.fence=?6 AND p.authority_generation=?4 AND p.daemon_epoch=?5 AND p.revision=?10 AND p.state IN ('admitted','running'))",
-        params![continuation.reservation_id.to_string(),continuation.lease_id.to_string(),c.probe_id.to_string(),daemon.authority_generation.to_string(),integer(daemon.daemon_epoch.as_u64())?,integer(continuation.fence.as_u64())?,daemon.boot_identity,require_live_ttl,now.as_i64(),integer(continuation.unit_revision.as_u64())?],|row|row.get(0),
+        params![continuation.reservation_id.to_string(),continuation.lease_id.to_string(),probe.to_string(),daemon.authority_generation.to_string(),integer(daemon.daemon_epoch.as_u64())?,integer(continuation.fence.as_u64())?,daemon.boot_identity,require_live_ttl,now.as_i64(),integer(continuation.unit_revision.as_u64())?],|row|row.get(0),
     )?;
     if !valid {
         return Err(invalid("réservation ou bail natif non exact"));
@@ -716,12 +734,13 @@ pub(crate) fn finish_completion(
             "action_observed_event_id":event_id,"continuation":continuation,
         }))?;
         tx.execute("INSERT INTO evidence(evidence_id,kind,action_id,snapshot_ref,object_hash,producer_id,observed_at_ms,schema_version,availability) VALUES(?1,'observation',?2,?3,?4,?5,?6,1,'available')",params![config.id_generator.new_uuid().to_string(),context.action_id.to_string(),format!("provider-{phase}-disposition:v1:{disposition}:{event_id}"),fact.hash.to_string(),producer,completion.observed_at.as_i64()])?;
-        transition_probe(tx, context, continuation, "ended")?;
-        crate::leases::tx_release_lease(tx, continuation.lease_id)?;
-        crate::budgets::tx_release_capacity_reservation_verified(
+        finish_probe_execution(
             tx,
             now,
-            continuation.reservation_id,
+            context.probe_id,
+            context.authority_generation,
+            context.daemon_epoch,
+            continuation,
         )?;
     } else {
         // An uncertain outcome is recorded but never treated as physical stop.
@@ -741,7 +760,51 @@ pub(crate) fn transition_probe(
     continuation: &ExecutionContinuation,
     state: &str,
 ) -> Result<(), StoreError> {
-    let changed=tx.execute("UPDATE provider_probes SET state=?2,wait_reason=NULL,revision=revision+1 WHERE probe_id=?1 AND revision=?3 AND authority_generation=?4 AND daemon_epoch=?5 AND fence=?6 AND state IN ('admitted','running')",params![context.probe_id.to_string(),state,integer(continuation.unit_revision.as_u64())?,context.authority_generation.to_string(),integer(context.daemon_epoch.as_u64())?,integer(continuation.fence.as_u64())?])?;
+    transition_probe_row(
+        tx,
+        context.probe_id,
+        context.authority_generation,
+        context.daemon_epoch,
+        continuation,
+        state,
+    )
+}
+
+/// Release the exact continuation after its successful native observation has been verified.
+pub(crate) fn finish_probe_execution(
+    tx: &Transaction<'_>,
+    now: TimestampMs,
+    probe: ProviderProbeId,
+    authority: AuthorityGeneration,
+    epoch: DaemonEpoch,
+    continuation: &ExecutionContinuation,
+) -> Result<(), StoreError> {
+    transition_probe_row(tx, probe, authority, epoch, continuation, "ended")?;
+    crate::leases::tx_release_lease(tx, continuation.lease_id)?;
+    crate::budgets::tx_release_capacity_reservation_verified(tx, now, continuation.reservation_id)
+}
+
+fn transition_probe_row(
+    tx: &Transaction<'_>,
+    probe: ProviderProbeId,
+    authority: AuthorityGeneration,
+    epoch: DaemonEpoch,
+    continuation: &ExecutionContinuation,
+    state: &str,
+) -> Result<(), StoreError> {
+    let changed = tx.execute(
+        "UPDATE provider_probes SET state=?2,wait_reason=NULL,revision=revision+1
+         WHERE probe_id=?1 AND revision=?3 AND authority_generation=?4 AND daemon_epoch=?5
+           AND fence=?6 AND state IN ('admitted','running')",
+        params![
+            probe.to_string(),
+            state,
+            integer(continuation.unit_revision.as_u64())?,
+            authority.to_string(),
+            integer(epoch.as_u64())?,
+            integer(continuation.fence.as_u64())?,
+        ],
+    )?;
     if changed != 1 {
         return Err(invalid("unité native modifiée avant disposition"));
     }

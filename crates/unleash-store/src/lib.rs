@@ -24,9 +24,11 @@ pub mod events;
 pub mod fs_sync;
 mod initial_context;
 mod invocation_projection;
+mod invocation_queue;
 pub mod leases;
 pub mod migrations;
 mod mission_scope;
+mod model_policy_versions;
 mod model_selection_bindings;
 #[cfg(feature = "mysql")]
 pub mod mysql;
@@ -47,6 +49,7 @@ mod provider_service_launch;
 pub mod qualification;
 pub mod recovery_ops;
 pub mod restore;
+mod role_model_policy;
 pub mod store;
 mod task_assignment;
 mod task_bundle;
@@ -108,9 +111,14 @@ pub use events::{
 };
 pub use initial_context::InitialContextPlan;
 pub use invocation_projection::{InvocationAttemptProjection, InvocationProjection};
+pub use invocation_queue::InvocationQueuePlan;
 pub use leases::{AcquireLeaseRequest, FenceAssertion, LeaseState, ResourceLeaseRecord};
 pub use migrations::{CURRENT_SCHEMA_VERSION, MigrationRecord, MigrationReport, MigrationState};
 pub use mission_scope::PreparedMissionScope;
+pub use model_policy_versions::{
+    ModelPolicyId, ModelPolicyLimits, ModelPolicyRevocation, ModelPolicyVersion,
+    ModelPolicyVersionChange,
+};
 pub use model_selection_bindings::{ModelSelectionBinding, ModelSelectionBindingChange};
 pub use objects::{
     DeletionIntent, ObjectReconciliationReport, ObjectRecordView, ObjectState, PinKind, PinState,
@@ -140,6 +148,15 @@ pub use provider_probe_connect_observation::{
     CommitProviderConnectObservation, ConnectCertificateValidation, ProviderConnectObservation,
 };
 pub use provider_probe_generation::AuthenticatedGenerationPreparation;
+pub use provider_probe_generation::authorizing::ManagedGenerationAuthorizing;
+pub use provider_probe_generation::dispatch::{
+    ManagedGenerationDispatchPermit, ManagedGenerationObservation, ManagedOllamaTransport,
+};
+pub use provider_probe_generation::disposition::ManagedGenerationPreparationRefusal;
+pub use provider_probe_generation::placement::{
+    AdmittedOllamaChatInputs, ManagedGenerationAdmission, ManagedProviderListener,
+    PLACEMENT_OBSERVER_PRINCIPAL,
+};
 pub use provider_probe_inventory::{
     ClaimProviderProbeInventoryRequest, InventoryTransportLimits, ProviderProbeInventoryClaim,
     ProviderProbeInventoryClaimOutcome, ProviderProbeInventoryPreparation,
@@ -167,7 +184,10 @@ pub use provider_profiles::{
     ProviderSecretBinding,
 };
 pub use provider_service_launch::{
-    ProviderServiceBackend, ProviderServiceLaunchContext, ProviderServiceLaunchPlan,
+    AttestedProviderServiceLaunch, ProviderServiceBackend, ProviderServiceLaunchAttestation,
+    ProviderServiceLaunchContext, ProviderServiceLaunchFingerprint, ProviderServiceLaunchOutcome,
+    ProviderServiceLaunchPermit, ProviderServiceLaunchPlan, ProviderServiceLaunchRefusal,
+    ProviderServiceLaunchRefusalRecord, ProviderServiceProcessIdentity,
 };
 pub use qualification::{
     APPROVED_BACKPORT_VERSIONS, EffectivePragmaProfile, MIN_QUALIFIED_SQLITE_VERSION,

@@ -4982,12 +4982,32 @@
       ]
     },
     {
-      "id": "ADR-21",
-      "status": "proposed",
-      "title": "ADR-21 — Stockage d’autorité sur un serveur MySQL",
+      "id": "ADR-20",
+      "status": "accepted",
+      "title": "ADR-20 — Mention Signed-off-by facultative",
       "source": {
-        "path": "architecture/adr/ADR-21-mysql-persistence.md",
+        "path": "architecture/adr/ADR-20-contribution-signoff.md",
+        "subject": "ADR-20"
+      },
+      "related_ids": []
+    },
+    {
+      "id": "ADR-21",
+      "status": "accepted",
+      "title": "ADR-21 — Mentions SPDX des migrations SQLite historiques",
+      "source": {
+        "path": "architecture/adr/ADR-21-frozen-migration-spdx.md",
         "subject": "ADR-21"
+      },
+      "related_ids": []
+    },
+    {
+      "id": "ADR-22",
+      "status": "proposed",
+      "title": "ADR-22 — Stockage d’autorité sur un serveur MySQL",
+      "source": {
+        "path": "architecture/adr/ADR-22-mysql-persistence.md",
+        "subject": "ADR-22"
       },
       "related_ids": []
     }
@@ -5288,9 +5308,9 @@
         "path": "brief/open-questions.md",
         "subject": "Q-06"
       },
-      "question": "Résolue R7 : licence open source et politique de marque",
-      "recommendation": "Apache-2.0 pour tout le dépôt ; noms OVPT et Unleash non concédés ; recherche d'antériorité du nom avant publication ; [ADR-14](../architecture/adr/ADR-14-local-data-oss.md)",
-      "owner_gate": "Arbitrage délégué R7 / EXT-OSS : raison sociale, adresse de sécurité, antériorité"
+      "question": "Résolue en R7. Licence open source, politique de marque et contributions",
+      "recommendation": "Apache-2.0 pour les contenus d’OVPT Unleash. Les contenus tiers conservent les licences référencées dans `NOTICE`. Noms OVPT et Unleash réservés. Recherche d’antériorité du nom avant publication. Mention `Signed-off-by` facultative. [ADR-14](../architecture/adr/ADR-14-local-data-oss.md), [ADR-20](../architecture/adr/ADR-20-contribution-signoff.md) et [ADR-21](../architecture/adr/ADR-21-frozen-migration-spdx.md)",
+      "owner_gate": "Arbitrage R7 et décision de Louis du 25 novembre 2026. EXT-OSS pour la raison sociale, l’adresse de sécurité et l’antériorité"
     },
     {
       "id": "Q-07",

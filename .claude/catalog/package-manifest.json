@@ -14,12 +14,12 @@
     "cache/"
   ],
   "hash_algorithm": "sha256",
-  "source_tree_digest": "fd22c7e75e79b8efed60acb64cfa86ff801c9ecdc025cb8683fa75b41dc98a67",
+  "source_tree_digest": "dda185ac32414f2e4808af8d0e5886a5dedebe32b35935c7b4a9391a76a3c93e",
   "files": [
     {
       "path": "INDEX.md",
-      "sha256": "000f8b010946929f0bbf38aecbb9a1e21d3d89edc4c504cf76255751cf8842de",
-      "bytes": 46672,
+      "sha256": "62d5358d85a8765be47f76c8dab1071b73bd62f534a5a57785b0720c99c5e616",
+      "bytes": 47571,
       "media_type": "text/markdown"
     },
     {
@@ -252,8 +252,8 @@
     },
     {
       "path": "architecture/adr/ADR-14-local-data-oss.md",
-      "sha256": "feca3e331987b9781b3ad5df5bcb01bacc9492b625d1312cfd0835d0d8ca138f",
-      "bytes": 8347,
+      "sha256": "3d67334a8dbe0f2cafb4d8838536f47df603cb63fa1ac466308ada088138180c",
+      "bytes": 8740,
       "media_type": "text/markdown"
     },
     {
@@ -287,15 +287,27 @@
       "media_type": "text/markdown"
     },
     {
-      "path": "architecture/adr/ADR-21-mysql-persistence.md",
-      "sha256": "ffae9820a6447152be59065ede6bc8701469413d8116d40c039a256557a7b005",
+      "path": "architecture/adr/ADR-20-contribution-signoff.md",
+      "sha256": "f31af798bcabf9ce4883f246c26aeeb09533bf2380b0b7a54f814953780042fa",
+      "bytes": 805,
+      "media_type": "text/markdown"
+    },
+    {
+      "path": "architecture/adr/ADR-21-frozen-migration-spdx.md",
+      "sha256": "95754ba2512b445fd405fd23a8a70fec02f1242260074a1d947fbf63d8aa5c96",
+      "bytes": 1643,
+      "media_type": "text/markdown"
+    },
+    {
+      "path": "architecture/adr/ADR-22-mysql-persistence.md",
+      "sha256": "89ec621a59b5466c379de9b65ee363f21ce50093cc79c8c5c0d3db8a83c90115",
       "bytes": 6262,
       "media_type": "text/markdown"
     },
     {
       "path": "architecture/adr/README.md",
-      "sha256": "577554d6532e886f649ab2fbcaab0a87da5bd11f1cb4197bbfe137bb0f1016bc",
-      "bytes": 5317,
+      "sha256": "fda39b6f8028e38e3152b6c0defe027de4c54994e4f21c6eebe58cb670b4cbc4",
+      "bytes": 5130,
       "media_type": "text/markdown"
     },
     {
@@ -372,8 +384,8 @@
     },
     {
       "path": "architecture/runtime-lifecycle.md",
-      "sha256": "c8f45af2ab1a811389c98a36c0d2005d76731e9a86b2dcd20bf650cc3aa3f212",
-      "bytes": 15842,
+      "sha256": "68e04a92d80283f47f8fa8cfc65ed4954045b81f9dabf3201171c75fe9ac4794",
+      "bytes": 17107,
       "media_type": "text/markdown"
     },
     {
@@ -402,8 +414,8 @@
     },
     {
       "path": "architecture/sqlite-design.md",
-      "sha256": "82f11de7471d81e475c88e6670d9f10016e3bbd44e5a6b439f9580e18d1788a2",
-      "bytes": 79198,
+      "sha256": "c4d2247085eb1425ba9022e7e5220e704b988133569ebc0db90b071162c27701",
+      "bytes": 84887,
       "media_type": "text/markdown"
     },
     {
@@ -690,8 +702,8 @@
     },
     {
       "path": "brief/open-questions.md",
-      "sha256": "297a20dbaf39e90c63ff14930d0b0988d7784514599d03cff10ff87bc181fa50",
-      "bytes": 9764,
+      "sha256": "84f19cc135e3ceed578e9116dc4a9a19eb3dfcb0a7f874c3886ca9bf7bd76250",
+      "bytes": 10073,
       "media_type": "text/markdown"
     },
     {
@@ -720,8 +732,8 @@
     },
     {
       "path": "brief/revision-2026-11-16-r7.md",
-      "sha256": "8050a08fed0b727a47e816c1ba8783c5f148fd1a072bbb55a3aa70f75044bdf4",
-      "bytes": 11626,
+      "sha256": "b700bc60b7c65658518325623c1a1701dc5293362c2fd46d6cec8c0cbeab47e7",
+      "bytes": 11668,
       "media_type": "text/markdown"
     },
     {
@@ -738,8 +750,8 @@
     },
     {
       "path": "catalog/design-catalog.json",
-      "sha256": "87e8a59606f834ce7da60aeed3751fc01e1715b6d01327cd82ed988bdce870d7",
-      "bytes": 259834,
+      "sha256": "bef63f349f94a64c0dab9bb286a7d9aed6ce30f7a97cd9331b9be51b4e8c2782",
+      "bytes": 260702,
       "media_type": "application/json"
     },
     {
@@ -1656,8 +1668,8 @@
     },
     {
       "path": "features/F012-model-api-router/interfaces.md",
-      "sha256": "fd37feb9b89964bb06b431f660032d4c9661bfabca2597d6de2d5e42541a2e83",
-      "bytes": 42346,
+      "sha256": "4354c95ce4537cda6ad83cf69fb46921231d9958d732d131ff817d7d668129ef",
+      "bytes": 44450,
       "media_type": "text/markdown"
     },
     {
@@ -1668,8 +1680,8 @@
     },
     {
       "path": "features/F012-model-api-router/technical-design.md",
-      "sha256": "3954281050233639413d62f93a294d3755c9c2964242b796520255060584c9eb",
-      "bytes": 19343,
+      "sha256": "3c065ff3654d7122e2c5f3a6322459268eccf8a0f2f9b0a2aa681f75a47ba5bb",
+      "bytes": 22665,
       "media_type": "text/markdown"
     },
     {
@@ -1884,8 +1896,8 @@
     },
     {
       "path": "features/F017-ai-guard-integration/tests.md",
-      "sha256": "1749f87659d63b7dde7b2dfb0e69b7961a753d1bb36f488eb1d72024aac5434a",
-      "bytes": 4626,
+      "sha256": "3998abca1efe8e96b2ea41d1a93148fd767c320f9bd077cb64d7c3303f6988f4",
+      "bytes": 5456,
       "media_type": "text/markdown"
     },
     {
@@ -1908,8 +1920,8 @@
     },
     {
       "path": "features/F018-reliability-recovery/interfaces.md",
-      "sha256": "b73cb3266a6664a193e7fe0d39b5a4ea525f8baef0afd340c21748a4a2e5a28d",
-      "bytes": 8934,
+      "sha256": "df82b3be6a10f13a71f3a424f401e0c80178c8be299dd2b364b780bc61ea4011",
+      "bytes": 9291,
       "media_type": "text/markdown"
     },
     {
@@ -1992,8 +2004,8 @@
     },
     {
       "path": "plans/readiness-checklist.md",
-      "sha256": "4835cd3bc5800f7dd310461747e9880cce515ccbb5fd48d592e3decf7c53d6f4",
-      "bytes": 10929,
+      "sha256": "59ab8445ca69a52747ba616cde5bdca329356e2d9c4877c254fad1e66f9a7ee4",
+      "bytes": 11190,
       "media_type": "text/markdown"
     },
     {
@@ -2160,8 +2172,8 @@
     },
     {
       "path": "schemas/event.schema.json",
-      "sha256": "edce6c09345b7cd58ffc3ea7e92f9275be3f4b7d445ce6a874d3961cdd881e15",
-      "bytes": 11934,
+      "sha256": "41c4f03b60f6edbcfc1b2116c24091d0ba821e475ed7b128725ada9403472999",
+      "bytes": 18442,
       "media_type": "application/json"
     },
     {
@@ -2364,8 +2376,8 @@
     },
     {
       "path": "specs/product-requirements.md",
-      "sha256": "14118aa95b0a074231c698097f8423b20c7ae0bcfff2912a5561df61e381d2bf",
-      "bytes": 5704,
+      "sha256": "601d0a935ed33b21136cdc89e3a6e383d529b29aa0f7ccb4cd5dc1e3d9d0e818",
+      "bytes": 5797,
       "media_type": "text/markdown"
     },
     {

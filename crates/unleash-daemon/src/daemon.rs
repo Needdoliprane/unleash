@@ -7,21 +7,23 @@ use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
-use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc, watch};
+use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use unleash_browser::LocalInventorySearchPaths;
-use unleash_domain::{AuthorityGeneration, DaemonEpoch, DaemonInstanceId, DaemonMode, StreamId};
+use unleash_domain::{
+    AuthorityGeneration, DaemonEpoch, DaemonInstanceId, DaemonMode, InvocationId, StreamId,
+};
 use unleash_platform::{
     ADMIN_PROOF_FILENAME, AuthorityLock, PlatformError, PlatformPaths, assert_not_under_claude,
-    bind_private_unix_listener, canonical_rendezvous_dir, current_boot_identity, effective_uid,
-    read_admin_credential, validate_rendezvous_dir, validate_socket_file, verify_same_uid_peer,
-    write_private_file_atomic,
+    bind_private_unix_listener, current_boot_identity, effective_uid,
+    prepare_canonical_rendezvous_dir, read_admin_credential, validate_rendezvous_dir,
+    validate_socket_file, verify_same_uid_peer, write_private_file_atomic,
 };
 use unleash_protocol::{
     AdminProof, ClientKind, EventEnvelope, HelloRequest, HelloResponse, MAX_FRAME_BYTES,
     ProtocolVersion, from_json_str_strict,
 };
 use unleash_store::{
-    DaemonShutdownPhase, DaemonStateRow, StoreConfig, StoreOpenFailure, UnleashStore,
+    DaemonShutdownPhase, DaemonStateRow, StoreConfig, StoreError, StoreOpenFailure, UnleashStore,
 };
 
 use crate::auth::AdministrativeAuthVerifier;
@@ -147,6 +149,49 @@ enum WorkerRuntime {
     MySql,
 }
 
+impl WorkerRuntime {
+    fn upgrade(&self) -> Option<Arc<DaemonRuntimeState>> {
+        match self {
+            Self::Sqlite(runtime) => runtime.upgrade(),
+            #[cfg(all(test, feature = "mysql"))]
+            Self::MySql => None,
+        }
+    }
+}
+
+impl DaemonRuntimeState {
+    pub(crate) fn start_invocation_eligibility_observation(
+        &self,
+        invocation: InvocationId,
+        mutation_permit: Arc<OwnedSemaphorePermit>,
+    ) -> Option<tokio::task::JoinHandle<Result<Option<uuid::Uuid>, StoreError>>> {
+        if self.current_mode() != DaemonMode::Ready {
+            return None;
+        }
+        let activity = self.broker_activity.admit()?;
+        let observation_store = Arc::clone(&self.store);
+        let drain_started = self.subscribe_drain_started();
+        Some(tokio::task::spawn_blocking(move || {
+            let _activity = activity;
+            let _mutation_permit = mutation_permit;
+            // Release the Store before the activity guard wakes the shutdown coordinator.
+            let store = observation_store;
+            if *drain_started.borrow() {
+                return Ok(None);
+            }
+            let observation = store.observe_invocation_admission_eligibility(invocation);
+            if let Err(ref error) = observation {
+                tracing::warn!(
+                    %invocation,
+                    reason = ?error.reason_code(),
+                    "Observation d'éligibilité impossible après affectation"
+                );
+            }
+            observation
+        }))
+    }
+}
+
 impl DaemonHandle {
     fn worker_runtime(
         &self,
@@ -161,6 +206,92 @@ impl DaemonHandle {
             )
             .into()),
         }
+    }
+
+    /// Observe the owned service's current listener and adopt it for an authenticated generation probe.
+    ///
+    /// # Errors
+    /// Refuses missing ownership, mismatched launch or profile, and stale probe or listener evidence.
+    pub async fn adopt_managed_provider_generation_placement(
+        &self,
+        command: unleash_protocol::CommandEnvelope,
+        caller: unleash_store::CallerAuthority,
+        dispatch: unleash_domain::DispatchId,
+    ) -> Result<uuid::Uuid, crate::provider_service_evaluation::ProviderServiceLaunchError> {
+        use crate::provider_service_evaluation::ProviderServiceLaunchError;
+        let state = self
+            .runtime
+            .upgrade()
+            .ok_or(ProviderServiceLaunchError::Draining)?;
+        let activity = state
+            .broker_activity
+            .admit()
+            .ok_or(ProviderServiceLaunchError::Draining)?;
+        tokio::task::spawn_blocking(move || {
+            let _activity = activity;
+            let listener = state
+                .provider_service_hosts
+                .observe_listener(&state.store, dispatch)?;
+            Ok(state
+                .store
+                .adopt_managed_provider_generation_placement(&command, &caller, listener)?)
+        })
+        .await?
+    }
+
+    /// Hand a prepared service dispatch to the daemon's owned process controller.
+    ///
+    /// A durable unknown disposition is returned as such. The controller retains the
+    /// process-host after a spawn even if observation or publication fails.
+    ///
+    /// # Errors
+    /// The daemon stopped accepting work or could not durably record the disposition.
+    pub async fn launch_prepared_provider_service(
+        &self,
+        envelope: unleash_protocol::CommandEnvelope,
+        caller: unleash_store::CallerAuthority,
+        bootstrap: unleash_process_host::HostBootstrapSpec,
+        permit: unleash_store::ProviderServiceLaunchPermit,
+    ) -> Result<
+        crate::provider_service_evaluation::ManagedProviderServiceLaunch,
+        crate::provider_service_evaluation::ProviderServiceLaunchError,
+    > {
+        use crate::provider_service_evaluation::ProviderServiceLaunchError;
+        let state = self
+            .runtime
+            .upgrade()
+            .ok_or(ProviderServiceLaunchError::Draining)?;
+        let activity = state
+            .broker_activity
+            .admit()
+            .ok_or(ProviderServiceLaunchError::Draining)?;
+        tokio::spawn(async move {
+            let writer_state = Arc::clone(&state);
+            let outcome = tokio::task::spawn_blocking(move || {
+                let result = writer_state.provider_service_hosts.launch(
+                    &writer_state.store,
+                    &envelope,
+                    &caller,
+                    bootstrap,
+                    permit,
+                );
+                (result, activity)
+            })
+            .await?;
+            let (result, _activity) = outcome;
+            let result = result?;
+            let cursor = result.commit.event_cursor;
+            crate::ipc::publish_committed_events_ordered(
+                &state,
+                cursor.stream_id,
+                cursor.sequence.as_u64(),
+                1,
+                &[],
+            )
+            .await;
+            Ok(result)
+        })
+        .await?
     }
 
     #[cfg(test)]
@@ -295,6 +426,49 @@ impl DaemonHandle {
             .await
     }
 
+    /// Runs the tracked admission turn up to its durable result for in-process tests.
+    #[cfg(test)]
+    pub(crate) async fn run_invocation_admission_turn(
+        &self,
+        pool: unleash_domain::PoolId,
+        token: unleash_store::AdmissionSnapshotToken,
+        inputs: crate::execution_scheduler::ExecutionSchedulingInputs,
+    ) -> Result<unleash_store::AdmissionOutcome, crate::worker_launch::WorkerLaunchError> {
+        let runtime = self.worker_runtime()?;
+        runtime
+            .invocation_workers
+            .run_admission_turn(
+                Arc::clone(&runtime.store),
+                pool,
+                token,
+                inputs,
+                runtime.subscribe_drain_started(),
+            )
+            .await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn observe_invocation_admission_eligibility(
+        &self,
+        invocation: InvocationId,
+    ) -> Result<Option<uuid::Uuid>, StoreError> {
+        let Some(runtime) = self.runtime.upgrade() else {
+            return Ok(None);
+        };
+        let permit = Arc::clone(&runtime.in_flight_mutations)
+            .try_acquire_owned()
+            .map_err(|error| StoreError::StorageUnavailable(error.to_string()))?;
+        let observation =
+            runtime.start_invocation_eligibility_observation(invocation, Arc::new(permit));
+        drop(runtime);
+        let Some(observation) = observation else {
+            return Ok(None);
+        };
+        observation
+            .await
+            .map_err(|error| StoreError::StorageUnavailable(error.to_string()))?
+    }
+
     /// Déclenche un arrêt contrôlé et attend le rapport final de drainage.
     ///
     /// # Errors
@@ -367,8 +541,12 @@ fn resolve_paths_and_acquire_lock_blocking(
     assert_not_under_claude(&data_root)?;
 
     let rdv_dir = match explicit_rdv_dir {
+        // Chemin explicite (`--rendezvous-dir`, tests et isolement) : créateur, inchangé.
         Some(p) => p,
-        None => canonical_rendezvous_dir()?,
+        // Chemin canonique par défaut : un seul candidat par OS, dérivé de l'UID effectif sans
+        // lire l'état du disque. Sous Linux, la racine runtime doit préexister et être qualifiée,
+        // sinon refus avant toute création (`REQ-CORE-001`).
+        None => prepare_canonical_rendezvous_dir()?,
     };
     assert_not_under_claude(&rdv_dir)?;
 
@@ -544,6 +722,10 @@ impl UnleashDaemon {
             terminal_host_launcher: Arc::clone(&config.terminal_host_launcher),
             broker_activity: crate::broker_activity::BrokerActivity::new(),
             invocation_workers: crate::managed_workers::ManagedWorkers::default(),
+            provider_service_hosts:
+                crate::provider_service_evaluation::ManagedProviderServiceHosts::new(
+                    rdv_dir.clone(),
+                ),
             store: Arc::clone(&store),
             authority_generation: recovery_row.authority_generation,
             daemon_epoch: recovery_row.daemon_epoch,

@@ -1,4 +1,4 @@
-# ADR-21 — Stockage d’autorité sur un serveur MySQL
+# ADR-22 — Stockage d’autorité sur un serveur MySQL
 
 **Statut : proposé le 27 novembre 2026.** Louis demande de pouvoir configurer un serveur MySQL distant centralisé. SQLite reste le moteur local par défaut, conformément à INV-033. Cette proposition prépare une supersession partielle d’ADR-01 et du profil de stockage d’ADR-14. Les profils SQLite et MySQL conservent la même interface de daemon.
 

@@ -133,7 +133,7 @@ Les budgets global, projet et fournisseur sont réservés dans la même transact
 | `object_pins` | `pin_id`, `pin_kind`, `object_hash?`, `object_generation INTEGER?`, `owner_kind`, `owner_id`, `authority_generation`, `state`, `created_at_ms`, `released_at_ms?` | PK pin ; FK objet si non nul ; kinds preparation/read/backup/backup_barrier ; hash/génération tous deux nuls seulement pour backup_barrier ; états held/reconciling/released ; acquisition/release par writer ; un pin suspect reste protecteur jusqu'à réconciliation du propriétaire. |
 | `object_deletions` | `delete_operation_id`, `object_hash`, `object_generation INTEGER`, `relative_path`, `reason`, `decision_receipt_id?`, `state`, `created_at_ms`, `completed_at_ms?` | PK opération ; UNIQUE `(object_hash,object_generation)` ; FK objet/receipt éventuel ; états prepared/unlinked/completed ; chemin d'incarnation figé ; prepared committé avant unlink, completed après synchronisation qualifiée et tombstone atomique. |
 | `backup_jobs` | `backup_id`, `state`, `source_authority_generation`, `snapshot_stream_id?`, `snapshot_sequence INTEGER?`, `manifest_object_hash?`, `coverage`, `revision INTEGER` | PK backup ; états preparing/copying/verifying/complete/aborted ; barrière globale durable avant copie DB, pins d'objets avant copie d'octets ; couverture et manifeste exacts exigés pour complete. |
-| `backup_requests` | `backup_id`, `receipt_id`, `action_id`, `actor_id`, `principal_id`, `authority_generation`, `daemon_epoch`, révisions, digest du payload, destination, `dispatch_id?`, `barrier_pin_id?`, état, `block_reason?`, manifeste/digest éventuels | V006 réserve l’action et lie le job au reçu dans la transaction de la commande. Le claim unique précède l’évaluation. La consommation compare le marqueur et la lignée courante et engage la barrière. La complétion du job et le digest du manifeste s’engagent ensemble. V007 ajoute les motifs fermés de blocage avant le marqueur. |
+| `backup_requests` | `backup_id`, `receipt_id`, `action_id`, `actor_id`, `principal_id`, `authority_generation`, `daemon_epoch`, révisions, digest du payload, destination, `dispatch_id?`, `barrier_pin_id?`, état, `block_reason?`, manifeste/digest éventuels | V006 réserve l’action et lie le job au reçu dans la transaction de la commande. Le claim unique précède l’évaluation. La consommation compare le marqueur et la lignée courante et engage la barrière. La complétion du job et le digest du manifeste s’engagent ensemble. V007 ajoute les motifs fermés de blocage avant le marqueur ; V022 reconstruit la table pour étendre cet ensemble fermé, contrainte CHECK comprise, à `policy_changed` et `preflight_failed`, sans perdre une demande. |
 | `restore_requests` | `restore_id`, `command_receipt_id`, `backup_id`, `source_authority_generation`, `state`, `blocked_reason?`, `capsule_object_hash?`, `revision INTEGER` | PK restore ; FK receipt/backup ; base de la lignée source ; si celle-ci est illisible ou non inscriptible, les mêmes champs sont écrits dans le manifeste privé de maintenance hors base ([failure-recovery](failure-recovery.md#disque-plein-corruption-et-restauration)), sans ligne SQL ; états requested/neutralizing/capsule_ready/blocked/handed_over/aborted ; RestorationBlocked y est persisté sans lignée cible ni capsule ; la capsule reprend restore_id et receipt pour l'inspection après bascule. |
 | `restore_imports` | `restore_id`, `backup_id`, `source_authority_generation`, `target_authority_generation`, `capsule_object_hash`, `coverage`, `state`, `revision INTEGER` | PK restore ; base restaurée ; restore_id et receipt recopiés depuis la capsule, qu'ils viennent de `restore_requests` ou du manifeste privé de maintenance ; cible différente de source ; FK capsule durable épinglée ; coverage complete/partial/unknown, state prepared/activated ; aucune ligne pour une restauration bloquée avant capsule ; capsule contient le delta d'effets/receipts/budgets et des consommations inbox depuis le snapshot et les périmètres gelés, jamais un nouveau dispatch. |
 | `recovery_scope_dispositions` | `scope_id`, `restore_id`, `decision_receipt_id`, `decided_by_actor`, `decision_json`, `created_at_ms` | PK `(scope_id, restore_id)`. Le reçu, l’acteur et la restauration appartiennent à la lignée active. La décision explicite conserve son motif, sa politique et sa révision, les références de preuve et l’impact sur les dépendances et le budget. La classification d’une action conserve le gel. La disposition d’un scope ne prouve aucun effet. |
@@ -262,6 +262,14 @@ Cette preuve locale utilise le JSON canonique et le `payload_hash` de `events`, 
 
 La projection du dernier probe reconnaît ce refus par son événement causal et ses états terminaux. Elle ne cherche pas d’objet natif inexistant, ne rend pas `connected` et ne reprend pas un ancien succès. Un succès de transport reste soumis à son propre fait natif et à la disposition vérifiée après fermeture ; le refus préalable n’autorise aucune réconciliation d’un effet engagé ou inconnu.
 
+### Disposition de génération managée sans dispatch
+
+Le writer exige la capacité opaque émise à l’admission originale du probe et la preuve typée du constructeur interne, obtenue avant l’appel à `ActionBroker::execute_authorized`. Il recoupe la preuve avec le digest de la requête managée retenue à l’admission, l’intention, l’action à sa révision exacte et la décision durable `Authorized` de cette évaluation. Une erreur générique de transport ou une déclaration de l’appelant ne vaut pas preuve d’un échec définitif de construction. [Contrat F012](../features/F012-model-api-router/interfaces.md#providerprobecontext-sans-agent--r6)
+
+Dans la même transaction, le writer vérifie le contexte et le reçu du probe, l’acteur et le principal, l’incarnation, l’admission, le placement retenu, les fences d’action et de ressource, le bail et la réservation détenus et les échéances applicables. L’action doit être dépourvue de marqueur dans `action_dispatches`, `broker_dispatches` et `broker_phase_records` pour les phases de dispatch ou d’observation. La transaction passe l’action à `denied` et le probe à `ended`, libère le bail et la réservation exacts et engage l’événement restreint `ProviderProbeGenerationPreparationRefused` et son outbox. L’état terminal interdit un dispatch ultérieur de la même action. Aucun résultat ou objet d’observation native ne provient de cette disposition.
+
+Le digest de disposition couvre le même contexte authentifié, la capacité originale, la décision durable, la requête admise et la preuve du constructeur. Le rejeu avec cette capacité et la même preuve vérifie la lignée, l’époque, l’en-tête causal et le `payload_hash` canonique avant les contrôles d’état et de TTL devenus faux après cette fin. Il rend le même curseur sans nouvelle libération, y compris après tombstone Q12. La réservation reste détenue si l’identité diverge, si un dispatch existe ou si un effet reste possible.
+
 ## Registres versionnés R7
 
 Skill Registry et Role Registry restent distincts dans le domaine, les commandes, les événements et les écrans ; ils partagent ce stockage versionné adressé par contenu ([ADR-06](adr/ADR-06-skill-role-registry.md)). Une entrée est identifiée par `(entry_kind, scope_kind, scope_owner_key, entry_id)` ; les tables filles la référencent par cette FK composite.
@@ -324,9 +332,59 @@ profil Ollama géré par Unleash, sa destination locale, l’autorité courante,
 le plan natif explicite et les identités réservées. Le lien au reçu est une clé
 étrangère différable. Un rejeu exact retrouve le même reçu et les mêmes
 identités. La préparation ne crée ni action broker, ni ligne de processus,
-ni réservation d’admission. Le broker refuse le verbe de lancement et
-l’utilisation du reçu, de l’événement de préparation ou de l’identité
-d’action pour un autre effet.
+ni réservation d’admission. Seul le port dédié du writer peut ouvrir la
+première phase `Authorizing` du lancement. Dans la même transaction, il
+vérifie la commande et son reçu d’origine, revalide le contexte, puis
+engage une intention `process_exec` liée au digest du contexte et au
+confinement Strict. Le journal dédié peut ensuite engager le résultat
+de cette même évaluation. Le writer exige le digest de l'intention et
+la politique encore applicable. Un rejeu exact restitue le même curseur.
+Le writer générique refuse le verbe et l'utilisation du reçu, de
+l'événement de préparation ou de l'identité d'action pour tout autre effet.
+Le port d'évaluation s'arrête au résultat durable. Un port de lancement
+distinct revalide en transaction la préparation, les empreintes du
+bootstrap observé et la décision exacte. Il engage le marqueur,
+`ActionDispatchCommitted` et l'outbox avant de rendre un permis à usage
+unique, borné par le plan et la décision. Après un commit dont la remise
+est perdue, le marqueur impose une réconciliation et interdit un second
+permis. Il ne contient aucune preuve de processus démarré.
+
+Le contrôleur garde l’hôte démarré avant d’enregistrer son observation.
+Le port dédié vérifie le marqueur, l’incarnation et les empreintes attestées.
+L’empreinte de l’attestation est l’`output_digest` du reçu local. Le document
+et les identités natives du host et de son enfant figurent dans le champ
+`provider_service_launch` de l’événement `ActionObserved`. Le writer engage
+la phase, le résultat du dispatch, l’événement et son outbox ensemble.
+Sans attestation, il engage `OutcomeUnknown` et conserve le marqueur.
+Un rejeu exact retrouve le curseur d’origine. Seul le port dédié engage
+cette observation. Le placement réseau et l’identité du pair lors d’un
+envoi ultérieur exigent leurs propres preuves.
+
+Un échec certain survenu avant tout processus fils est un refus net, jamais
+une issue inconnue. Le contrôleur établit qu’aucun hôte n’a été démarré :
+permis périmé ou refusé par le writer, bootstrap divergent du plan,
+répertoire de rendez-vous occupé ou refusé, aléa indisponible, préparation
+du répertoire d’exécution ou `spawn` impossible. Le port dédié engage alors
+`ObservedFailure` sans effet, avec une cause fermée : `stale_permit`,
+`bootstrap_mismatch`, `runtime_in_use`, `random_unavailable` ou
+`launch_unavailable`. L’enregistrement `provider_service_launch_refusal` de
+l’événement `ActionObserved` porte le numéro de schéma, l’empreinte de la
+préparation et la cause ; son empreinte canonique est l’`output_digest`.
+Aucune attestation ne l’accompagne. Une horloge incertaine n’empêche pas ce
+refus. Un rejeu exact restitue le même curseur ; une autre cause, une
+attestation ou une issue inconnue ne remplacent pas le refus engagé.
+
+L’observation d’une génération managée relève de son port dédié, ouvert par
+le permis de transport. Le writer relie le reçu au marqueur durable du
+dispatch `unleash-ollama-chat`. Un succès exige le fait natif exact de ce
+dispatch : version, action, dispatch, requête autorisée, corps reçu,
+résultat observé et date d’observation. Ce fait figure dans le champ
+`managed_generation_observation` de l’événement `ActionObserved` ;
+l’empreinte canonique du résultat observé est l’`output_digest`. Une issue
+inconnue ne porte ni fait ni empreinte. Tout autre état est refusé. Le port
+générique reste fermé à ce dispatch et le port dédié ne sert aucun autre.
+Un rejeu exact restitue le curseur d’origine. Cette observation ne libère
+à elle seule aucune réservation.
 
 | Table | Colonnes minimales | Contraintes |
 |---|---|---|

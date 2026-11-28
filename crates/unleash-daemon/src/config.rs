@@ -77,7 +77,9 @@ pub enum StorageBackend {
 pub struct DaemonConfig {
     /// Racine de données explicite (défaut : `PlatformPaths::resolve()?.data_dir`).
     pub data_root: Option<PathBuf>,
-    /// Répertoire de rendez-vous explicite (défaut : `canonical_rendezvous_dir()`).
+    /// Répertoire de rendez-vous explicite, créateur (tests et isolement). Par défaut, le
+    /// rendez-vous canonique de l'UID effectif, préparé par `prepare_canonical_rendezvous_dir()` :
+    /// sous Linux, sa racine runtime doit préexister, sinon le démarrage échoue avant toute création.
     pub rendezvous_dir: Option<PathBuf>,
     /// Moteur choisi par l'appelant avant l'ouverture de l'autorité.
     pub storage_backend: StorageBackend,

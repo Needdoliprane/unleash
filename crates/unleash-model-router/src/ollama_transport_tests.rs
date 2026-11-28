@@ -1,0 +1,524 @@
+//! T-F012-015 et T-F012-016 : transport Ollama et délais de génération.
+//!
+//! L'échange HTTP est exercé sur un canal établi, substitué au socket loopback
+//! vérifié (cette vérification native est couverte sur macOS par
+//! `inventory_transport_tests`). Horloge contrôlée : aucun sommeil, aucun
+//! serveur Ollama ni modèle réel, mémoire seulement.
+
+use std::error::Error;
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+use tokio::sync::watch;
+use unleash_action_broker::{ActionState, BoxFuture, BrokerAuditEvent, EffectsClass};
+use unleash_domain::{ClockPort, ModelPolicy, Sha256Digest, TimestampMs};
+use unleash_platform::{BootIdentity, IdentityBackend, OsProcessIdentity, StartIdentity};
+use unleash_protocol::provider_probe::OllamaChatPlacement;
+use unleash_testkit::{ManualClock, ManualClockTimer};
+
+use crate::connect_transport::OwnedLoopbackPeer;
+use crate::inventory_transport_tests::{Harness, authority_for, inventory_profile};
+use crate::ollama::OllamaOutcome;
+use crate::ollama_transport::{
+    FrozenOllamaChatRequest, OLLAMA_CHAT_VERB, OllamaChatError, OllamaChatExecution,
+    OllamaChatLimits, OllamaChatObservation, OllamaChatObservationPort, execute_fixture,
+    execute_managed_fixture,
+};
+use crate::transport::BrokerDispatch;
+
+type TestError = Box<dyn Error>;
+type TestResult = Result<(), TestError>;
+
+const MODEL: &str = "synthetic-model";
+const ENDPOINT: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 11434);
+/// Délai de connexion de la fixture.
+const CONNECT_MS: u64 = 1_000;
+/// Délai de génération de la fixture.
+const GENERATION_MS: u64 = 2_000;
+/// Durée de vie de l'autorisation dans le harnais partagé (`action_deadline`).
+const AUTHORITY_MS: u64 = 60_000;
+const LIMITS: OllamaChatLimits = OllamaChatLimits {
+    connect_ms: CONNECT_MS,
+    total_ms: GENERATION_MS,
+    output_tokens: 8,
+};
+const PROGRESS: &str = concat!(
+    r#"{"model":"synthetic-model","created_at":"2026-11-20T00:00:00Z","message":{"role":"assistant","content":"Answer"},"done":false}"#,
+    "\n",
+);
+const END: &str = concat!(
+    r#"{"model":"synthetic-model","created_at":"2026-11-20T00:00:01Z","message":{"role":"assistant","content":"!"},"done":true,"done_reason":"stop","eval_count":2}"#,
+    "\n",
+);
+
+/// Garde de progression de la fixture ; jamais atteinte par un test conforme.
+const GUARD: Duration = Duration::from_secs(5);
+
+/// Réponse du double de serveur : temps simulé écoulé pendant que la génération
+/// est en cours, puis octets complets envoyés au transport.
+struct Reply {
+    elapsed_ms: u64,
+    tokio_delay: Duration,
+    wire: Vec<u8>,
+}
+
+impl Reply {
+    fn after(elapsed_ms: u64, wire: Vec<u8>) -> Self {
+        Self {
+            elapsed_ms,
+            tokio_delay: Duration::ZERO,
+            wire,
+        }
+    }
+
+    fn after_simulated_wait(elapsed_ms: u64, wire: Vec<u8>) -> Self {
+        Self {
+            elapsed_ms,
+            tokio_delay: Duration::from_millis(elapsed_ms),
+            wire,
+        }
+    }
+}
+
+fn ok(body: &str) -> Vec<u8> {
+    let mut wire = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    wire.extend_from_slice(body.as_bytes());
+    wire
+}
+
+/// Fraîcheur publiée par le writer pour un placement géré.
+#[derive(Clone, Copy)]
+struct Freshness(u64);
+
+fn admitted_request(
+    process: OsProcessIdentity,
+    now: TimestampMs,
+    freshness: Freshness,
+    limits: OllamaChatLimits,
+) -> Result<(FrozenOllamaChatRequest, Vec<u8>), TestError> {
+    let placement = OllamaChatPlacement {
+        endpoint: format!("http://{ENDPOINT}/api/chat"),
+        boot_identity: process.boot_identity.as_str().to_owned(),
+        process_id: process.pid,
+        process_start_identity: process.start_identity.as_str().to_owned(),
+        evidence_digest: Sha256Digest::from_bytes(b"placement fixture"),
+        admission_digest: Sha256Digest::from_bytes(b"admission fixture"),
+        valid_until_ms: TimestampMs::new(
+            now.as_i64() + i64::try_from(freshness.0).map_err(|_| "fixture freshness overflow")?,
+        ),
+    };
+    let body = unleash_protocol::canonicalize_to_vec(&serde_json::json!({
+        "model":MODEL,"messages":[{"role":"user","content":"Fixture prompt"}],
+        "stream":true,"options":{"num_predict":8},"tools":[]
+    }))?;
+    let request = FrozenOllamaChatRequest::from_admitted_body(
+        &placement,
+        inventory_profile()?,
+        OwnedLoopbackPeer::new(ENDPOINT, process)?,
+        MODEL,
+        limits,
+        body.clone(),
+        Sha256Digest::from_bytes(&body),
+    )?;
+    Ok((request, body))
+}
+
+async fn read_request(stream: &mut DuplexStream) -> io::Result<Vec<u8>> {
+    let mut head = Vec::new();
+    loop {
+        let byte = tokio::time::timeout(GUARD, stream.read_u8()).await??;
+        head.push(byte);
+        if head.ends_with(b"\r\n\r\n") {
+            break;
+        }
+        if head.len() > 16_384 {
+            return Err(io::Error::other("fixture request head exceeded bound"));
+        }
+    }
+    let text = std::str::from_utf8(&head).map_err(|_| io::ErrorKind::InvalidData)?;
+    let length = text
+        .lines()
+        .find_map(|line| {
+            line.split_once(':')
+                .filter(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+        })
+        .ok_or_else(|| io::Error::other("fixture content-length missing"))?;
+    if length > 1 << 20 {
+        return Err(io::Error::other("fixture request body exceeded bound"));
+    }
+    let mut body = vec![0; length];
+    tokio::time::timeout(GUARD, stream.read_exact(&mut body)).await??;
+    head.extend_from_slice(&body);
+    Ok(head)
+}
+
+/// Reçoit une requête, fait avancer le temps simulé de `elapsed_ms`, puis
+/// répond. Une fermeture précoce du transport n'est pas une erreur de fixture.
+async fn serve(
+    mut stream: DuplexStream,
+    reply: Reply,
+    clock: Arc<ManualClock>,
+) -> io::Result<Vec<u8>> {
+    let request = read_request(&mut stream).await?;
+    if !reply.tokio_delay.is_zero() {
+        tokio::time::sleep(reply.tokio_delay).await;
+    }
+    clock.advance_ms(reply.elapsed_ms);
+    let _written = stream.write_all(&reply.wire).await;
+    let _closed = stream.shutdown().await;
+    Ok(request)
+}
+
+/// Répond à une requête de probe, puis vérifie la fin du flux client.
+async fn serve_once(mut stream: DuplexStream, reply: &[u8]) -> io::Result<Vec<u8>> {
+    let request = read_request(&mut stream).await?;
+    stream.write_all(reply).await?;
+    stream.shutdown().await?;
+    let mut extra = [0];
+    let trailing = tokio::time::timeout(GUARD, stream.read(&mut extra)).await??;
+    assert_eq!(
+        trailing, 0,
+        "only one request may cross the managed channel"
+    );
+    Ok(request)
+}
+
+#[derive(Default)]
+struct Observed {
+    adopted: bool,
+    observations: Mutex<Vec<(OllamaChatObservation, serde_json::Value)>>,
+    client_shutdown: Option<watch::Receiver<bool>>,
+}
+
+impl Observed {
+    fn new(adopted: bool) -> Arc<Self> {
+        Arc::new(Self {
+            adopted,
+            ..Self::default()
+        })
+    }
+
+    fn with_client_shutdown(client_shutdown: watch::Receiver<bool>) -> Self {
+        Self {
+            adopted: true,
+            client_shutdown: Some(client_shutdown),
+            ..Self::default()
+        }
+    }
+
+    fn len(&self) -> Result<usize, TestError> {
+        Ok(self
+            .observations
+            .lock()
+            .map_err(|_| "observation lock")?
+            .len())
+    }
+}
+
+impl OllamaChatObservationPort for Observed {
+    fn persist<'a>(
+        &'a self,
+        observation: &'a OllamaChatObservation,
+        outcome: &'a OllamaOutcome,
+    ) -> BoxFuture<'a, Result<(), OllamaChatError>> {
+        if let Some(shutdown) = &self.client_shutdown {
+            assert!(*shutdown.borrow(), "write shutdown missing at persist");
+            assert!(
+                shutdown.has_changed().is_err(),
+                "the client channel must be dropped before persist"
+            );
+        }
+        Box::pin(async move {
+            let normalized =
+                serde_json::to_value(outcome).map_err(|_| OllamaChatError::DigestUnavailable)?;
+            self.observations
+                .lock()
+                .map_err(|_| OllamaChatError::Unavailable)?
+                .push((observation.clone(), normalized));
+            if self.adopted {
+                Ok(())
+            } else {
+                Err(OllamaChatError::Unavailable)
+            }
+        })
+    }
+}
+
+struct Exchange {
+    execution: OllamaChatExecution,
+    state: ActionState,
+    observed: Arc<Observed>,
+    /// Requête exacte reçue par le double de serveur.
+    request: Vec<u8>,
+}
+
+async fn exchange(
+    freshness: Freshness,
+    limits: OllamaChatLimits,
+    reply: Reply,
+    observed: Arc<Observed>,
+) -> Result<Exchange, TestError> {
+    exchange_with_connection_delay(freshness, limits, reply, observed, 0).await
+}
+
+async fn exchange_with_connection_delay(
+    freshness: Freshness,
+    limits: OllamaChatLimits,
+    reply: Reply,
+    observed: Arc<Observed>,
+    connection_ms: u64,
+) -> Result<Exchange, TestError> {
+    let harness = Harness::with_authority(authority_for(
+        EffectsClass::ModelDispatch,
+        OLLAMA_CHAT_VERB,
+        ModelPolicy::AllowedBounded,
+    ));
+    let process = unleash_platform::inspect_process_identity(std::process::id())?;
+    let (request, _) = admitted_request(process, harness.clock.now_ms(), freshness, limits)?;
+    let (action, decision) = harness
+        .authorize_effect(
+            OLLAMA_CHAT_VERB,
+            EffectsClass::ModelDispatch,
+            request.resources(),
+            request.payload_digest(),
+        )
+        .await?;
+    let (client, server) = tokio::io::duplex(1 << 20);
+    let fixture = tokio::spawn(serve(server, reply, harness.clock.clone()));
+    let dispatch = BrokerDispatch {
+        broker: &harness.broker,
+        action,
+        decision: &decision.decision_ref,
+        fence: harness.fence,
+        authority: &harness.authority,
+        clock: harness.clock.clone(),
+        secrets: &harness.secrets,
+    };
+    let timer = Arc::new(ManualClockTimer::new(harness.clock.as_ref().clone()));
+    let clock = harness.clock.clone();
+    let channel = Box::pin(async move {
+        if connection_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(connection_ms)).await;
+            clock.advance_ms(connection_ms);
+        }
+        Ok((client, watch::channel(false).0))
+    });
+    let execution = execute_fixture(request, dispatch, observed.as_ref(), channel, timer).await?;
+    let request = fixture.await??;
+    let state = harness
+        .broker
+        .action_state(action)
+        .ok_or("broker action missing")?;
+    harness.assert_one_dispatch_no_secret();
+    Ok(Exchange {
+        execution,
+        state,
+        observed,
+        request,
+    })
+}
+
+// T-F012-015 / AC-F012-015 / REQ-MODEL-015
+#[tokio::test]
+async fn t_f012_015_managed_probe_transfers_the_admitted_body_once() -> TestResult {
+    let verb = "model.provider_probe";
+    let harness = Harness::with_authority(authority_for(
+        EffectsClass::ModelDispatch,
+        verb,
+        ModelPolicy::AllowedBounded,
+    ));
+    let process = OsProcessIdentity {
+        pid: 301,
+        pgid: 301,
+        owner_uid: 501,
+        boot_identity: BootIdentity::new("fixture-boot")?,
+        start_identity: StartIdentity::new("fixture-start")?,
+        backend: IdentityBackend::LinuxProcfs,
+    };
+    let (request, body) = admitted_request(
+        process,
+        harness.clock.now_ms(),
+        Freshness(CONNECT_MS),
+        LIMITS,
+    )?;
+    let body_digest = Sha256Digest::from_bytes(&body);
+    let transport_digest = request.payload_digest();
+    assert_ne!(body_digest, transport_digest);
+    let (action, decision) = harness
+        .authorize_effect(
+            verb,
+            EffectsClass::ModelDispatch,
+            request.resources(),
+            body_digest,
+        )
+        .await?;
+    let dispatch = BrokerDispatch {
+        broker: &harness.broker,
+        action,
+        decision: &decision.decision_ref,
+        fence: harness.fence,
+        authority: &harness.authority,
+        clock: harness.clock.clone(),
+        secrets: &harness.secrets,
+    };
+    let (client, server) = tokio::io::duplex(1 << 20);
+    let response = format!("{PROGRESS}{END}");
+    let reply = ok(&response);
+    let (shutdown, client_shutdown) = watch::channel(false);
+    let observed = Observed::with_client_shutdown(client_shutdown);
+    let channel = Box::pin(async move { Ok((client, shutdown)) });
+    let timer = Arc::new(ManualClockTimer::new(harness.clock.as_ref().clone()));
+    let (execution, wire_request) = tokio::join!(
+        execute_managed_fixture(
+            request,
+            dispatch,
+            &observed,
+            |committed| {
+                assert_eq!(committed.action_id(), action);
+                assert_eq!(committed.request_digest(), transport_digest);
+                assert!(harness.broker.audit_events().iter().any(|event| {
+                    matches!(event, BrokerAuditEvent::ActionDispatchCommitted {
+                        action_id, dispatch_id, ..
+                    } if *action_id == action && *dispatch_id == committed.dispatch_id())
+                }));
+                Ok(())
+            },
+            channel,
+            timer,
+        ),
+        serve_once(server, &reply),
+    );
+    assert!(
+        execution.is_ok(),
+        "authorized managed probe should reach the transport: {:?}",
+        execution.as_ref().err()
+    );
+    let execution = execution?;
+    let receipt = execution.receipt?;
+    assert_eq!(receipt.state, ActionState::ObservedSuccess);
+    assert!(execution.result.is_some());
+    harness.assert_one_dispatch_no_secret();
+
+    let wire_request = wire_request?;
+    let (_, wire_body) = std::str::from_utf8(&wire_request)?
+        .split_once("\r\n\r\n")
+        .ok_or("HTTP request body missing")?;
+    assert_eq!(wire_body.as_bytes(), body.as_slice());
+    let facts = observed
+        .observations
+        .lock()
+        .map_err(|_| "observation lock")?;
+    let [(native, _)] = facts.as_slice() else {
+        return Err("expected one adopted native observation".into());
+    };
+    assert_eq!(native.action_id, action);
+    assert_eq!(native.dispatch_id, receipt.dispatch_id);
+    assert_eq!(native.request_digest, transport_digest);
+    assert_eq!(
+        native.response_digest,
+        Sha256Digest::from_bytes(response.as_bytes())
+    );
+    assert_eq!(Some(native.outcome_digest), receipt.output_digest);
+    Ok(())
+}
+
+// T-F012-016 / AC-F012-016 / REQ-MODEL-016
+#[tokio::test]
+async fn t_f012_016_ollama_chat_generation_outlasting_the_connect_deadline_completes() -> TestResult
+{
+    // Le writer publie la fraîcheur d'un placement géré pour le seul délai de
+    // connexion. La génération dépasse ce délai et reste dans le sien.
+    let run = exchange(
+        Freshness(CONNECT_MS),
+        LIMITS,
+        Reply::after(CONNECT_MS + 500, ok(&format!("{PROGRESS}{END}"))),
+        Observed::new(true),
+    )
+    .await?;
+    assert_eq!(run.state, ActionState::ObservedSuccess);
+    let result = run.execution.result.ok_or("observed result unavailable")?;
+    assert!(matches!(
+        result.outcome,
+        OllamaOutcome::Completed { text, .. } if text == "Answer!"
+    ));
+    assert_eq!(run.observed.len()?, 1);
+    let request = std::str::from_utf8(&run.request)?;
+    assert!(request.starts_with("POST /api/chat HTTP/1.1\r\n"));
+    assert!(request.contains("\"content\":\"Fixture prompt\""));
+    Ok(())
+}
+
+// T-F012-016 / AC-F012-016 / REQ-MODEL-016
+#[tokio::test(start_paused = true)]
+async fn t_f012_016_ollama_chat_slow_channel_preserves_generation_budget() -> TestResult {
+    // 600 ms de connexion puis 1 600 ms de génération : la durée totale dépasse
+    // 2 000 ms, mais chaque phase tient dans sa propre fenêtre et l'autorité reste valide.
+    let run = exchange_with_connection_delay(
+        Freshness(CONNECT_MS),
+        LIMITS,
+        Reply::after_simulated_wait(1_600, ok(&format!("{PROGRESS}{END}"))),
+        Observed::new(true),
+        600,
+    )
+    .await?;
+    assert_eq!(run.state, ActionState::ObservedSuccess);
+    let result = run
+        .execution
+        .result
+        .ok_or("observed result unavailable after slow connection")?;
+    assert!(matches!(
+        result.outcome,
+        OllamaOutcome::Completed { text, .. } if text == "Answer!"
+    ));
+    assert_eq!(run.observed.len()?, 1);
+    let request = std::str::from_utf8(&run.request)?;
+    assert!(request.starts_with("POST /api/chat HTTP/1.1\r\n"));
+    assert!(request.contains("\"content\":\"Fixture prompt\""));
+    Ok(())
+}
+
+// T-F012-016 / AC-F012-016 / REQ-MODEL-016
+#[tokio::test]
+async fn t_f012_016_ollama_chat_generation_past_its_deadline_stays_unknown() -> TestResult {
+    // Le placement reste frais : seul le délai de génération est dépassé.
+    let run = exchange(
+        Freshness(2 * AUTHORITY_MS),
+        LIMITS,
+        Reply::after(GENERATION_MS + 1, ok(&format!("{PROGRESS}{END}"))),
+        Observed::new(true),
+    )
+    .await?;
+    assert_eq!(run.state, ActionState::OutcomeUnknown);
+    assert!(run.execution.result.is_none());
+    assert_eq!(run.observed.len()?, 0);
+    Ok(())
+}
+
+// T-F012-016 / AC-F012-016 / REQ-MODEL-007
+#[tokio::test]
+async fn t_f012_016_ollama_chat_authority_expiring_during_generation_stays_unknown() -> TestResult {
+    // Le placement et le délai de génération couvrent l'échange ; l'autorisation
+    // du dispatch, elle, expire pendant la génération.
+    let run = exchange(
+        Freshness(2 * AUTHORITY_MS),
+        OllamaChatLimits {
+            total_ms: 2 * AUTHORITY_MS,
+            ..LIMITS
+        },
+        Reply::after(AUTHORITY_MS + 1, ok(&format!("{PROGRESS}{END}"))),
+        Observed::new(true),
+    )
+    .await?;
+    assert_eq!(run.state, ActionState::OutcomeUnknown);
+    assert!(run.execution.result.is_none());
+    assert_eq!(run.observed.len()?, 0);
+    Ok(())
+}

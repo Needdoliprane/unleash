@@ -1953,6 +1953,9 @@ impl ActionBroker {
     /// Évalue une [`ActionIntent`] contre l'autorité effective, le statut sujet, l'isolation et
     /// [`GuardPort`] (si configuré et `effects_class != LocalRead`).
     ///
+    /// Une phase `Authorizing` attestée par le journal conserve son identifiant
+    /// d'évaluation et exige la même intention complète avant tout calcul de décision.
+    ///
     /// Aucune transaction de stockage ou verrou n'est maintenu pendant l'appel réseau [`GuardPort`].
     ///
     /// # Errors
@@ -1969,17 +1972,45 @@ impl ActionBroker {
         authority: &EffectiveAuthority,
     ) -> Result<AuthorizationOutcome, ActionBrokerError> {
         let action_id = intent.action_id;
-        let evaluation = {
+        let load_from_journal = {
             let mut st = self.lock_state();
             if let Some(snapshot) = &st.initial_policy {
                 validate_initial_policy_intent(snapshot, &intent)?;
             }
-            if st.authorizations_in_progress.contains(&action_id) {
+            if !st.authorizations_in_progress.insert(action_id) {
                 return Err(ActionBrokerError::ContractViolation {
                     reason: "Action authorization already in progress".into(),
                     terminal_immutable: false,
                 });
             }
+            !st.evaluations.contains_key(&action_id)
+        };
+        let _pending = PendingJournal {
+            broker: self,
+            action_id,
+            phase: PendingJournalPhase::Authorization,
+        };
+        let loaded = if load_from_journal {
+            self.journal
+                .load_pending_authorization(action_id)
+                .await
+                .map_err(|_| ActionBrokerError::ContractViolation {
+                    reason: "Pending authorization journal read unavailable".into(),
+                    terminal_immutable: false,
+                })?
+        } else {
+            None
+        };
+        if let Some(pending) = &loaded
+            && pending.intent != intent
+        {
+            return Err(ActionBrokerError::ContractViolation {
+                reason: "Journaled authorization intent differs from the requested intent".into(),
+                terminal_immutable: false,
+            });
+        }
+        let evaluation = {
+            let mut st = self.lock_state();
             let previous_id = if let Some(attempt) = st.evaluations.get(&action_id) {
                 if attempt.intent != intent {
                     return Err(ActionBrokerError::ContractViolation {
@@ -2021,16 +2052,20 @@ impl ActionBroker {
                 .get(&action_id)
                 .is_some_and(|attempt| !attempt.result_committed);
             if !resume {
-                let context = AuthorizationEvaluation {
-                    evaluation_id: AuthorizationEvaluationId::from_uuid(self.ids.new_uuid()),
-                    previous_evaluation_id: previous_id,
-                };
+                let intent_committed = loaded.is_some();
+                let context = loaded.map_or_else(
+                    || AuthorizationEvaluation {
+                        evaluation_id: AuthorizationEvaluationId::from_uuid(self.ids.new_uuid()),
+                        previous_evaluation_id: previous_id,
+                    },
+                    |pending| pending.evaluation,
+                );
                 st.evaluations.insert(
                     action_id,
                     EvaluationAttempt {
                         context,
                         intent: intent.clone(),
-                        intent_committed: false,
+                        intent_committed,
                         evaluating: false,
                         result: None,
                         result_entry: None,
@@ -2040,20 +2075,12 @@ impl ActionBroker {
                     },
                 );
             }
-            let context = st
-                .evaluations
+            st.evaluations
                 .get(&action_id)
                 .map(|attempt| attempt.context.clone())
                 .ok_or_else(|| ActionBrokerError::NotFound {
                     resource: action_id.to_string(),
-                })?;
-            st.authorizations_in_progress.insert(action_id);
-            context
-        };
-        let _pending = PendingJournal {
-            broker: self,
-            action_id,
-            phase: PendingJournalPhase::Authorization,
+                })?
         };
         let intent_committed = self
             .lock_state()
