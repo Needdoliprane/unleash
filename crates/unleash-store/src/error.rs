@@ -2,7 +2,8 @@
 
 use thiserror::Error;
 use unleash_domain::{
-    ActionId, AuthorityGeneration, CommandId, ReceiptId, Revision, Sha256Digest, StreamId,
+    ActionId, AuthorityGeneration, CommandId, DaemonInstanceId, ReceiptId, Revision, Sha256Digest,
+    StreamId,
 };
 use unleash_protocol::{ErrorCode, EventCursor, IpcError, ReasonCode, RetryClass};
 
@@ -54,6 +55,13 @@ pub enum StoreError {
     CommandCommitOutcomeUnknown {
         /// Commande dont le reçu doit être recherché avant toute nouvelle décision.
         command_id: CommandId,
+    },
+
+    /// Le stockage n'a pas confirmé le commit d'une entrée en récupération.
+    #[error("Issue du commit de reprise inconnue pour l'instance {daemon_instance_id}")]
+    RecoveryEntryCommitOutcomeUnknown {
+        /// Instance dont l'entrée doit être réconciliée avec l'état et le journal durables.
+        daemon_instance_id: DaemonInstanceId,
     },
 
     /// Corruption détectée (`SQLITE_CORRUPT`, `SQLITE_NOTADB`, échec `integrity_check`).
@@ -429,9 +437,9 @@ impl StoreError {
                 reason: Some(r), ..
             } => r.error_code(),
 
-            Self::CommandCommitOutcomeUnknown { .. } | Self::ActionOutcomeUnknown { .. } => {
-                ErrorCode::OutcomeUnknown
-            }
+            Self::CommandCommitOutcomeUnknown { .. }
+            | Self::RecoveryEntryCommitOutcomeUnknown { .. }
+            | Self::ActionOutcomeUnknown { .. } => ErrorCode::OutcomeUnknown,
 
             Self::Unauthorized(_) | Self::IdentityUnverified(_) => ErrorCode::CapabilityDenied,
             Self::CapabilityDenied { reason, .. } => reason.error_code(),
@@ -756,5 +764,17 @@ mod tests {
         assert_eq!(ipc.code, ErrorCode::OutcomeUnknown);
         assert_eq!(ipc.command_id, Some(command_id));
         assert_eq!(error.retry_class(), RetryClass::Never);
+    }
+
+    #[test]
+    fn recovery_entry_commit_uncertainty_disables_retry() {
+        let daemon_instance_id = DaemonInstanceId::from_u128(7);
+        let error = StoreError::RecoveryEntryCommitOutcomeUnknown { daemon_instance_id };
+        let ipc = error.to_ipc_error();
+        assert_eq!(ipc.code, ErrorCode::OutcomeUnknown);
+        assert_eq!(ipc.retry_class, RetryClass::Never);
+        assert_eq!(ipc.reason_code, None);
+        assert_eq!(ipc.command_id, None);
+        assert!(ipc.message.contains(&daemon_instance_id.to_string()));
     }
 }

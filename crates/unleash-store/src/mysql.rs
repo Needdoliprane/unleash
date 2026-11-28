@@ -46,7 +46,7 @@ enum WriterState {
 
 enum CommitEffect {
     Command(CommandId),
-    RecoveryEntry,
+    RecoveryEntry(DaemonInstanceId),
 }
 
 impl WriterState {
@@ -63,8 +63,8 @@ impl WriterState {
             Self::CommitUnknown(CommitEffect::Command(command_id)) => {
                 StoreError::CommandCommitOutcomeUnknown { command_id }
             }
-            Self::CommitUnknown(CommitEffect::RecoveryEntry) => {
-                unavailable("issue de l'engagement de récupération inconnue")
+            Self::CommitUnknown(CommitEffect::RecoveryEntry(daemon_instance_id)) => {
+                StoreError::RecoveryEntryCommitOutcomeUnknown { daemon_instance_id }
             }
             Self::Ready | Self::Unavailable => unavailable(operation),
         }
@@ -171,8 +171,9 @@ impl MySqlProjectStore {
     /// # Errors
     ///
     /// Returns a storage error if the entry cannot be committed or verified.
-    /// An unconfirmed commit makes this session unusable. Reconcile the instance
-    /// against the durable state and journal on a new connection before any retry.
+    /// An unconfirmed commit returns [`StoreError::RecoveryEntryCommitOutcomeUnknown`]
+    /// and makes this session unusable. Reconcile the instance against the durable
+    /// state and journal on a new connection before any retry.
     pub async fn enter_daemon_recovery(
         &mut self,
         boot_identity: &str,
@@ -180,7 +181,7 @@ impl MySqlProjectStore {
     ) -> Result<(DaemonStateRow, DaemonMode, EventEnvelope), StoreError> {
         self.write_transaction(async |connection, state| {
             let outcome = recovery::enter(connection, state, boot_identity, new_instance_id).await?;
-            Ok((outcome, Some(CommitEffect::RecoveryEntry)))
+            Ok((outcome, Some(CommitEffect::RecoveryEntry(new_instance_id))))
         })
         .await
     }
@@ -401,8 +402,9 @@ mod tests {
     use std::{future::pending, time::Duration};
 
     use tokio::time::timeout;
+    use unleash_domain::DaemonInstanceId;
 
-    use super::{StoreError, WriterState, read_with_deadline};
+    use super::{CommitEffect, StoreError, WriterState, read_with_deadline};
 
     #[tokio::test]
     async fn cancelled_read_leaves_the_session_unavailable() {
@@ -414,5 +416,31 @@ mod tests {
         );
         assert!(timeout(Duration::ZERO, read).await.is_err());
         assert!(matches!(state, WriterState::Unavailable));
+    }
+
+    #[test]
+    fn blocked_recovery_session_keeps_the_unconfirmed_instance() {
+        let instance = DaemonInstanceId::from_u128(8);
+        let state = WriterState::CommitUnknown(CommitEffect::RecoveryEntry(instance));
+
+        for error in [
+            state.interruption("fermeture de transaction"),
+            state.interruption("délai de transaction dépassé"),
+        ] {
+            assert!(matches!(
+                error,
+                StoreError::RecoveryEntryCommitOutcomeUnknown { daemon_instance_id }
+                    if daemon_instance_id == instance
+            ));
+        }
+        assert!(matches!(
+            state.ensure_ready(),
+            Err(StoreError::RecoveryEntryCommitOutcomeUnknown { daemon_instance_id })
+                if daemon_instance_id == instance
+        ));
+        assert!(matches!(
+            WriterState::Unavailable.interruption("délai de transaction dépassé"),
+            StoreError::StorageUnavailable(_)
+        ));
     }
 }
