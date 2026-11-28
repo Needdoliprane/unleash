@@ -3,14 +3,14 @@
 use std::fmt;
 use std::io::Read;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 use unleash_domain::{RunId, Sha256Digest, StepId, TaskId};
 use unleash_protocol::{canonical_sha256, from_json_str_strict, read_frame};
 
 use super::{WorkerBinding, WorkerChannelError, WorkerReply, WorkerReplyKind, WorkerWireVersion};
 
-/// Immutable task input supplied with a V2 permit.
+/// Immutable task input supplied with a workflow permit.
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkerTask {
@@ -148,9 +148,9 @@ impl WorkerActivationReply {
     }
 }
 
-pub(super) fn receive_task_permit(
+pub(super) fn receive_permit<T: DeserializeOwned>(
     reader: &mut impl Read,
-) -> Result<Option<WorkerTaskPermit>, WorkerChannelError> {
+) -> Result<Option<T>, WorkerChannelError> {
     let Some(frame) = read_frame(reader).map_err(|_| WorkerChannelError::Frame)? else {
         return Ok(None);
     };
