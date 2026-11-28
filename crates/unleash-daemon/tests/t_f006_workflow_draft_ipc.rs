@@ -1607,9 +1607,7 @@ fn assert_losing_validation_retained(
                     project.to_string(),
                     losing.digest.to_string(),
                 ],
-                |row| {
-                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-                },
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )?)
         })
         .unwrap();
@@ -1723,7 +1721,10 @@ async fn submit_concurrent_publications(
     right: PublicationCandidate,
 ) -> (PublicationCandidate, PublicationCandidate, CommandReceipt) {
     assert_ne!(left.digest, right.digest);
-    assert_ne!(left.report.validation_report_id, right.report.validation_report_id);
+    assert_ne!(
+        left.report.validation_report_id,
+        right.report.validation_report_id
+    );
     assert_ne!(left.command.aggregate_id, right.command.aggregate_id);
     assert_ne!(left.command.command_id, right.command.command_id);
 
@@ -1817,7 +1818,10 @@ async fn replay_and_read_publication(
     };
 
     let before = read_rows().await.unwrap();
-    assert_eq!(&client.send_command(&winner.command).await.unwrap(), receipt);
+    assert_eq!(
+        &client.send_command(&winner.command).await.unwrap(),
+        receipt
+    );
     assert_eq!(read_rows().await.unwrap(), before);
     before
 }
@@ -1896,12 +1900,7 @@ async fn t_f006_009_concurrent_publication_preserves_the_running_version() {
     drop(daemon);
 
     tokio::task::spawn_blocking(move || {
-        assert_publication_race_retained(
-            store_config,
-            (&previous, &v1),
-            (&winner, &v2),
-            &loser,
-        );
+        assert_publication_race_retained(store_config, (&previous, &v1), (&winner, &v2), &loser);
     })
     .await
     .unwrap();
