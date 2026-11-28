@@ -771,7 +771,7 @@ impl BrokerJournalPort for FaultJournal {
             if matches!(entry, BrokerJournalEntry::Dispatch { .. }) {
                 *self.dispatch.lock().unwrap() = Some(entry.clone());
                 if self.loss == Loss::BeforeDispatch && !self.fired.swap(true, Ordering::SeqCst) {
-                    return Err(BrokerJournalError);
+                    return Err(BrokerJournalError::Unconfirmed);
                 }
             }
             self.inner.append(entry).await?;
@@ -781,7 +781,7 @@ impl BrokerJournalPort for FaultJournal {
                     && matches!(entry, BrokerJournalEntry::Observation { .. })))
                 && !self.fired.swap(true, Ordering::SeqCst)
             {
-                return Err(BrokerJournalError);
+                return Err(BrokerJournalError::Unconfirmed);
             }
             Ok(())
         })

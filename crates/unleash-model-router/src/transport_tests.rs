@@ -327,7 +327,7 @@ impl BrokerJournalPort for FixtureJournal {
             if matches!(self.0, JournalMode::RejectObservation)
                 && matches!(entry, BrokerJournalEntry::Observation { .. })
             {
-                Err(BrokerJournalError)
+                Err(BrokerJournalError::Unconfirmed)
             } else {
                 Ok(())
             }

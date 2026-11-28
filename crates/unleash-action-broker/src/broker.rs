@@ -37,13 +37,27 @@ use crate::guard_port::{
 };
 use crate::isolation::{IsolationMode, IsolationProbePort, verify_isolation_requirements};
 use crate::journal::{
-    AuthorizationCause, AuthorizationEvaluation, BrokerJournalEntry, BrokerJournalPort,
-    ObservationCause, TestMemoryJournal,
+    AuthorizationCause, AuthorizationEvaluation, BrokerJournalEntry, BrokerJournalError,
+    BrokerJournalPort, ObservationCause, TestMemoryJournal,
 };
 use crate::retention::redact_canaries;
 use crate::secrets::{AuthorizedSecretAccess, ResolvedSecret, SecretStore};
 
 const AUTHORIZATION_RETRY_BACKOFF: Duration = Duration::from_secs(1);
+
+fn authorization_journal_error(
+    error: &BrokerJournalError,
+    unconfirmed_reason: &str,
+) -> ActionBrokerError {
+    let reason = match error {
+        BrokerJournalError::Unconfirmed => unconfirmed_reason.to_owned(),
+        BrokerJournalError::InvocationStartEvidenceUnavailable => error.to_string(),
+    };
+    ActionBrokerError::ContractViolation {
+        reason,
+        terminal_immutable: false,
+    }
+}
 
 /// Capacité administrative vérifiée pour les opérations de gouvernance F017 (`REQ-SEC-004`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -2065,12 +2079,11 @@ impl ActionBroker {
                 evaluation: evaluation.clone(),
                 intent: intent.clone(),
             };
-            self.journal.append(&entry).await.map_err(|_| {
-                ActionBrokerError::ContractViolation {
-                    reason: "Authorizing journal commit uncertain; retain evaluation identity"
-                        .into(),
-                    terminal_immutable: false,
-                }
+            self.journal.append(&entry).await.map_err(|error| {
+                authorization_journal_error(
+                    &error,
+                    "Authorizing journal commit uncertain; retain evaluation identity",
+                )
             })?;
             if let Some(attempt) = self.lock_state().evaluations.get_mut(&action_id) {
                 attempt.intent_committed = true;
@@ -2109,10 +2122,11 @@ impl ActionBroker {
         self.journal
             .append(&entry)
             .await
-            .map_err(|_| ActionBrokerError::ContractViolation {
-                reason: "Authorization journal commit uncertain; replay the exact recorded result"
-                    .into(),
-                terminal_immutable: false,
+            .map_err(|error| {
+                authorization_journal_error(
+                    &error,
+                    "Authorization journal commit uncertain; replay the exact recorded result",
+                )
             })?;
         let BrokerJournalEntry::Authorization { outcome, .. } = entry else {
             return Err(ActionBrokerError::ContractViolation {

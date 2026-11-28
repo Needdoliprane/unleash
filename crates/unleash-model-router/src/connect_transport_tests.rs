@@ -152,7 +152,7 @@ impl BrokerJournalPort for Journal {
                     .as_ref()
                     .is_some_and(|count| count.load(Ordering::SeqCst) != 1)
             {
-                return Err(BrokerJournalError);
+                return Err(BrokerJournalError::Unconfirmed);
             }
             if matches!(entry, BrokerJournalEntry::Dispatch { .. }) {
                 self.dispatches.fetch_add(1, Ordering::SeqCst);

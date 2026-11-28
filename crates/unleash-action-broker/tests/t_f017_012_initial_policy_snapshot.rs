@@ -29,7 +29,7 @@ impl BrokerJournalPort for Journal {
         Box::pin(async move {
             self.0
                 .lock()
-                .map_err(|_| BrokerJournalError)?
+                .map_err(|_| BrokerJournalError::Unconfirmed)?
                 .push(match entry {
                     BrokerJournalEntry::Authorizing { .. } => "authorizing",
                     BrokerJournalEntry::Authorization { .. } => "authorization",

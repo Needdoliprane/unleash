@@ -157,7 +157,7 @@ impl BrokerJournalPort for StrictEvaluationJournal {
             .reject_authorization_before_commit
             .swap(false, std::sync::atomic::Ordering::SeqCst)
         {
-            return Box::pin(async { Err(BrokerJournalError) });
+            return Box::pin(async { Err(BrokerJournalError::Unconfirmed) });
         }
         let mut committed = self.committed.lock().unwrap();
         if let Some(previous) = committed
@@ -165,7 +165,7 @@ impl BrokerJournalPort for StrictEvaluationJournal {
             .find(|previous| same_journal_slot(previous, entry))
         {
             if previous != entry || matches!(entry, BrokerJournalEntry::Dispatch { .. }) {
-                return Box::pin(async { Err(BrokerJournalError) });
+                return Box::pin(async { Err(BrokerJournalError::Unconfirmed) });
             }
         } else {
             committed.push(entry.clone());
@@ -212,7 +212,7 @@ impl BrokerJournalPort for StrictEvaluationJournal {
                 self.authorization_gate.notified().await;
             }
             if lost {
-                Err(BrokerJournalError)
+                Err(BrokerJournalError::Unconfirmed)
             } else {
                 Ok(())
             }
@@ -1034,7 +1034,7 @@ impl BrokerJournalPort for LostDispatchAcknowledgement {
             }
             *self.attempts.lock().unwrap() += 1;
             // First commit lost its acknowledgement; an exact duplicate is also refused.
-            return Box::pin(async { Err(BrokerJournalError) });
+            return Box::pin(async { Err(BrokerJournalError::Unconfirmed) });
         }
         Box::pin(async { Ok(()) })
     }
@@ -1101,7 +1101,7 @@ impl BrokerJournalPort for JournalDouble {
                 std::future::pending::<()>().await;
             }
             if self.fail_on == Some(name) {
-                Err(BrokerJournalError)
+                Err(BrokerJournalError::Unconfirmed)
             } else {
                 Ok(())
             }

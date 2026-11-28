@@ -112,10 +112,17 @@ pub enum BrokerJournalEntry {
     },
 }
 
-/// Failure to durably commit a broker phase. Details must already exclude secrets.
+/// Result of a failed broker journal append. Error text is closed and excludes secrets.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("Broker journal unavailable")]
-pub struct BrokerJournalError;
+pub enum BrokerJournalError {
+    /// The adapter could not confirm this phase. Retain its exact identity for recovery.
+    #[error("Broker journal unavailable")]
+    Unconfirmed,
+    /// The invocation start evidence was unavailable at the adapter's pre-write check
+    /// for an authorization phase.
+    #[error("Invocation start evidence unavailable")]
+    InvocationStartEvidenceUnavailable,
+}
 
 /// Store port. `Ok` means the phase and its causal event are durably committed atomically.
 ///

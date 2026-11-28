@@ -5,6 +5,7 @@
 
 use crate::ipc::{DaemonRuntimeState, publish_committed_events_ordered};
 use std::sync::{Arc, Weak};
+use unleash_action_broker::BrokerJournalError::{InvocationStartEvidenceUnavailable, Unconfirmed};
 use unleash_action_broker::{
     ActionBrokerError, ActionIntent, ActionProvenance, AuthorizationCause, AuthorizationDecision,
     AuthorizationOutcome, BoxFuture, BrokerJournalEntry, BrokerJournalError, BrokerJournalPort,
@@ -16,7 +17,7 @@ use unleash_store::{
     BrokerActionReceipt, BrokerAuthorizationCause, BrokerAuthorizationDecision,
     BrokerAuthorizationFailure, BrokerAuthorizationOutcome, BrokerCause, BrokerEvaluation,
     BrokerExecutor, BrokerIntent, BrokerObservationCause, BrokerPhase, BrokerPhaseRequest,
-    UnleashStore,
+    StoreError, UnleashStore,
 };
 
 type TerminalLaunchObservationSlot =
@@ -138,24 +139,24 @@ fn intention(intent: &ActionIntent) -> Result<BrokerIntent, BrokerJournalError> 
     if !matches!(intent.provenance, ActionProvenance::EngineInternal)
         || !intent.secret_refs.is_empty()
     {
-        return Err(BrokerJournalError);
+        return Err(Unconfirmed);
     }
     let principal_id = intent.subject.principal_id().clone();
     let cause_ref = intent.subject.cause_ref();
     let cause = if let Some(id) = cause_ref.strip_prefix("receipt:") {
-        let receipt_id: ReceiptId = id.parse().map_err(|_| BrokerJournalError)?;
+        let receipt_id: ReceiptId = id.parse().map_err(|_| Unconfirmed)?;
         if format!("receipt:{receipt_id}") != cause_ref {
-            return Err(BrokerJournalError);
+            return Err(Unconfirmed);
         }
         BrokerCause::CommandReceipt { receipt_id }
     } else if let Some(id) = cause_ref.strip_prefix("event:") {
-        let event_id = uuid::Uuid::parse_str(id).map_err(|_| BrokerJournalError)?;
+        let event_id = uuid::Uuid::parse_str(id).map_err(|_| Unconfirmed)?;
         if format!("event:{event_id}") != cause_ref {
-            return Err(BrokerJournalError);
+            return Err(Unconfirmed);
         }
         BrokerCause::Event { event_id }
     } else {
-        return Err(BrokerJournalError);
+        return Err(Unconfirmed);
     };
     let origin = match intent.subject.kind() {
         SubjectKind::ControlPlane => ActionOrigin::ControlPlane {
@@ -167,15 +168,15 @@ fn intention(intent: &ActionIntent) -> Result<BrokerIntent, BrokerJournalError> 
                 && matches!(&cause, BrokerCause::Event { .. }) =>
         {
             ActionOrigin::Invocation {
-                invocation_id: intent.subject.invocation_id().ok_or(BrokerJournalError)?,
-                attempt_id: intent.subject.attempt_id().ok_or(BrokerJournalError)?,
+                invocation_id: intent.subject.invocation_id().ok_or(Unconfirmed)?,
+                attempt_id: intent.subject.attempt_id().ok_or(Unconfirmed)?,
             }
         }
-        SubjectKind::Invocation | SubjectKind::Replay => return Err(BrokerJournalError),
+        SubjectKind::Invocation | SubjectKind::Replay => return Err(Unconfirmed),
     };
-    let value = serde_json::to_value(intent).map_err(|_| BrokerJournalError)?;
-    let intent_digest = canonical_sha256(&value).map_err(|_| BrokerJournalError)?;
-    let manifest = value.as_object().cloned().ok_or(BrokerJournalError)?;
+    let value = serde_json::to_value(intent).map_err(|_| Unconfirmed)?;
+    let intent_digest = canonical_sha256(&value).map_err(|_| Unconfirmed)?;
+    let manifest = value.as_object().cloned().ok_or(Unconfirmed)?;
     Ok(BrokerIntent {
         action_id: intent.action_id,
         origin,
@@ -218,7 +219,7 @@ pub(crate) fn decision(
             .iter()
             .map(serde_json::to_value)
             .collect::<Result<_, _>>()
-            .map_err(|_| BrokerJournalError)?,
+            .map_err(|_| Unconfirmed)?,
         fallback_policy_ref: d.fallback_policy_ref.clone(),
         from_cache: d.from_cache,
         executor: match d.executor {
@@ -269,7 +270,7 @@ pub(crate) fn project(
             BrokerJournalEntry::Dispatch { .. } | BrokerJournalEntry::Observation { .. }
         )
     {
-        return Err(BrokerJournalError);
+        return Err(Unconfirmed);
     }
     let phase = match entry {
         BrokerJournalEntry::Authorizing { .. } => BrokerPhase::Authorizing {
@@ -282,19 +283,19 @@ pub(crate) fn project(
             ..
         } => {
             if !matches!(cause, AuthorizationCause::Evaluation) {
-                return Err(BrokerJournalError);
+                return Err(Unconfirmed);
             }
             if retry_not_before_ms.is_some()
                 != matches!(outcome, Err(ActionBrokerError::GuardUnavailable { .. }))
             {
-                return Err(BrokerJournalError);
+                return Err(Unconfirmed);
             }
             let outcome = match outcome {
                 Ok(AuthorizationOutcome::Authorized(d)) => {
                     if d.action_id != intent.action_id
                         || d.evaluation_id != evaluation.evaluation_id
                     {
-                        return Err(BrokerJournalError);
+                        return Err(Unconfirmed);
                     }
                     BrokerAuthorizationOutcome::Authorized {
                         decision: decision(d)?,
@@ -309,7 +310,7 @@ pub(crate) fn project(
                 }) => {
                     if *action_id != intent.action_id || *evaluation_id != evaluation.evaluation_id
                     {
-                        return Err(BrokerJournalError);
+                        return Err(Unconfirmed);
                     }
                     BrokerAuthorizationOutcome::ApprovalRequired {
                         action_id: *action_id,
@@ -345,7 +346,7 @@ pub(crate) fn project(
                 || d.evaluation_id != evaluation.evaluation_id
                 || *fence != intent.lineage_fence
             {
-                return Err(BrokerJournalError);
+                return Err(Unconfirmed);
             }
             BrokerPhase::Dispatch {
                 action_id: intent.action_id,
@@ -367,7 +368,7 @@ pub(crate) fn project(
                 || receipt.action_id != intent.action_id
                 || receipt.evaluation_id != evaluation.evaluation_id
             {
-                return Err(BrokerJournalError);
+                return Err(Unconfirmed);
             }
             BrokerPhase::Observation {
                 action_id: intent.action_id,
@@ -404,6 +405,18 @@ fn commit_journal_phase(
         BrokerPhase::Dispatch { .. } => "dispatch",
         BrokerPhase::Observation { .. } => "observation",
     };
+    let checks_invocation_start = matches!(
+        &request.phase,
+        BrokerPhase::Authorizing {
+            intent: BrokerIntent {
+                origin: ActionOrigin::Invocation { .. },
+                ..
+            }
+        } | BrokerPhase::Authorization {
+            cause: BrokerAuthorizationCause::Evaluation,
+            ..
+        }
+    );
     let successful_observation = matches!(
         &request.phase,
         BrokerPhase::Observation { receipt, .. }
@@ -446,7 +459,18 @@ fn commit_journal_phase(
             reason = ?error.reason_code(),
             "Broker durable phase refused"
         );
-        BrokerJournalError
+        // This exact Store diagnostic comes from the invocation proof check before writes.
+        if checks_invocation_start
+            && matches!(
+                &error,
+                StoreError::EvidenceUnavailable(reason)
+                    if reason == "démarrage de tentative modèle non attribuable"
+            )
+        {
+            InvocationStartEvidenceUnavailable
+        } else {
+            Unconfirmed
+        }
     })
 }
 
@@ -468,10 +492,10 @@ impl BrokerJournalPort for SqliteBrokerJournal {
                 Some(runtime) => Some(Arc::new(
                     runtime
                         .upgrade()
-                        .ok_or(BrokerJournalError)?
+                        .ok_or(Unconfirmed)?
                         .broker_activity
                         .admit()
-                        .ok_or(BrokerJournalError)?,
+                        .ok_or(Unconfirmed)?,
                 )),
                 None => None,
             };
@@ -487,7 +511,7 @@ impl BrokerJournalPort for SqliteBrokerJournal {
                     let dispatch = matches!(phase, BrokerPhase::Dispatch { .. });
                     let expected_revision = store
                         .inspect_broker_action(intent.action_id)
-                        .map_err(|_| BrokerJournalError)?
+                        .map_err(|_| Unconfirmed)?
                         .map_or(Revision::INITIAL, |snapshot| snapshot.revision);
                     let request = BrokerPhaseRequest {
                         authority_generation: intent.lineage_fence.authority_generation,
@@ -508,6 +532,9 @@ impl BrokerJournalPort for SqliteBrokerJournal {
                 })
                 .await;
                 let Ok(Ok((commit, dispatch, action_id))) = result else {
+                    if let Ok(Err(InvocationStartEvidenceUnavailable)) = result {
+                        return Err(InvocationStartEvidenceUnavailable);
+                    }
                     // Une erreur peut suivre un commit. La lecture ne confirme
                     // pas la phase demandée : elle permet seulement de publier
                     // un curseur effectivement engagé, puis l'erreur demeure.
@@ -531,17 +558,17 @@ impl BrokerJournalPort for SqliteBrokerJournal {
                             .await;
                         }
                     }
-                    return Err(BrokerJournalError);
+                    return Err(Unconfirmed);
                 };
                 if commit.action_id != action_id {
-                    return Err(BrokerJournalError);
+                    return Err(Unconfirmed);
                 }
                 if let Some(runtime) = runtime {
                     let Some(runtime) = runtime.upgrade() else {
-                        return Err(BrokerJournalError);
+                        return Err(Unconfirmed);
                     };
                     if commit.event_cursor.stream_id != runtime.stream_id {
-                        return Err(BrokerJournalError);
+                        return Err(Unconfirmed);
                     }
                     publish_committed_events_ordered(
                         &runtime,
@@ -553,12 +580,12 @@ impl BrokerJournalPort for SqliteBrokerJournal {
                     .await;
                 }
                 if dispatch && commit.replayed {
-                    return Err(BrokerJournalError);
+                    return Err(Unconfirmed);
                 }
                 Ok(())
             })
             .await
-            .map_err(|_| BrokerJournalError)?
+            .map_err(|_| Unconfirmed)?
         })
     }
 }
