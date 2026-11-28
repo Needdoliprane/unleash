@@ -1,8 +1,11 @@
 //! REQ-PERSIST-005 : un schéma incompatible est refusé à l'ouverture.
 
+use std::collections::BTreeSet;
 use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags};
 use unleash_store::{
     CURRENT_SCHEMA_VERSION, CutpointObserver, StoreConfig, StoreCutpoint, StoreError,
@@ -102,14 +105,87 @@ fn t_f002_005_refuses_a_changed_catalogue_with_current_marker() {
             .unwrap();
     }
     let bytes = fs::read(&config.db_path).unwrap();
-    let entry_count = fs::read_dir(directory.path()).unwrap().count();
+    let entries = directory_entries(directory.path());
+    let wal = sidecar(&config.db_path, "-wal");
+    assert!(!wal.try_exists().unwrap());
 
     let failure = UnleashStore::open_classified(config.clone()).unwrap_err();
 
     assert_eq!(failure.stage, StoreOpenStage::ReadOnlyPreflight);
     assert!(matches!(failure.error, StoreError::SqliteSchemaMismatch(_)));
     assert_eq!(fs::read(&config.db_path).unwrap(), bytes);
-    assert_eq!(fs::read_dir(directory.path()).unwrap().count(), entry_count);
+    if wal.try_exists().unwrap() {
+        assert!(fs::read(wal).unwrap().is_empty());
+    }
+    assert_only_native_sidecars_added(&config, entries);
+}
+
+#[test]
+fn t_f002_005_rejects_catalogue_changes_committed_only_to_the_wal() {
+    let directory = local_test_dir("f002-005-uncheckpointed-wal").unwrap();
+    let source = StoreConfig::new(directory.path().join("source"));
+    UnleashStore::open(source.clone())
+        .unwrap()
+        .shutdown()
+        .unwrap();
+    let db_bytes = fs::read(&source.db_path).unwrap();
+    {
+        let connection = Connection::open(&source.db_path).unwrap();
+        assert!(
+            connection
+                .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+                .unwrap()
+        );
+        connection
+            .execute_batch(
+                "PRAGMA wal_autocheckpoint = 0;
+                 CREATE TABLE wal_only_table (id INTEGER PRIMARY KEY) STRICT;",
+            )
+            .unwrap();
+    }
+    assert_eq!(fs::read(&source.db_path).unwrap(), db_bytes);
+    let wal_bytes = fs::read(sidecar(&source.db_path, "-wal")).unwrap();
+    assert!(!wal_bytes.is_empty());
+
+    // Un instantané de fixture conserve le WAL durable et omet son index transitoire.
+    let config = StoreConfig::new(directory.path().join("restart"));
+    fs::create_dir(&config.data_root).unwrap();
+    let wal = sidecar(&config.db_path, "-wal");
+    fs::write(&config.db_path, &db_bytes).unwrap();
+    fs::write(&wal, &wal_bytes).unwrap();
+    let entries = directory_entries(&config.data_root);
+
+    let failure = UnleashStore::open_classified(config.clone()).unwrap_err();
+
+    assert_eq!(failure.stage, StoreOpenStage::ReadOnlyPreflight);
+    assert!(matches!(failure.error, StoreError::SqliteSchemaMismatch(_)));
+    assert_eq!(fs::read(&config.db_path).unwrap(), db_bytes);
+    assert_eq!(fs::read(wal).unwrap(), wal_bytes);
+    assert_only_native_sidecars_added(&config, entries);
+}
+
+fn directory_entries(path: &Path) -> BTreeSet<PathBuf> {
+    fs::read_dir(path)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect()
+}
+
+fn sidecar(db_path: &Path, suffix: &str) -> PathBuf {
+    let mut name = db_path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+fn assert_only_native_sidecars_added(config: &StoreConfig, mut expected: BTreeSet<PathBuf>) {
+    for suffix in ["-wal", "-shm"] {
+        let path = sidecar(&config.db_path, suffix);
+        if path.try_exists().unwrap() {
+            assert!(fs::symlink_metadata(&path).unwrap().is_file());
+            expected.insert(path);
+        }
+    }
+    assert_eq!(directory_entries(&config.data_root), expected);
 }
 
 struct InterruptInitialization;
