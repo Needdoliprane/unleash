@@ -13,6 +13,7 @@ use super::{
     read_daemon_state_conn, read_verified_evidence_bytes_bounded, unavailable,
     verify_live_generation, verify_observation,
 };
+use crate::admission::ScheduledAssignmentInventories;
 use crate::provider_probe_generation::disposition::OriginalGenerationAdmission;
 use crate::{
     AdmissionCommit, AdmissionDecision, AdmissionOutcome, AdmissionUnit, CallerAuthority,
@@ -76,7 +77,7 @@ fn handoff<F, R>(
     now: TimestampMs,
     command: &CommandEnvelope,
     caller: &CallerAuthority,
-    evidence: Uuid,
+    (evidence, inventories): (Uuid, &ScheduledAssignmentInventories),
     decide: F,
 ) -> Result<(Option<ManagedGenerationAdmission>, R), StoreError>
 where
@@ -89,6 +90,7 @@ where
         return Err(unavailable("horloge du placement incertaine"));
     }
     let daemon = read_daemon_state_conn(tx)?;
+    inventories.require_public_inputs(tx, &daemon, now)?;
     let record = read_bound_record(tx, &daemon, command, caller)?;
     let resolved = verify_live_generation(tx, &daemon, now, command, caller, &record)?;
     let (fact, hash) = read_staged_fact(tx, config, &record, evidence)?;
@@ -99,7 +101,6 @@ where
 
     // An unowned or waiting candidate never becomes visible to another executor.
     tx.execute_batch("SAVEPOINT managed_generation_admission")?;
-    let public_source = crate::admission::revision(tx)?;
     if clear_placement_wait(tx, fact.probe_id)? != 1 {
         return Err(unavailable("le probe n'attend plus son placement"));
     }
@@ -109,7 +110,7 @@ where
         config,
         now,
         pool,
-        (fact.probe_id, public_source),
+        (fact.probe_id, inventories),
         |snapshot| {
             observe_eligibility(
                 tx,
@@ -176,11 +177,22 @@ impl UnleashStore {
         R: Send + 'static,
     {
         crate::provider_profile_validation::validate_envelope_identity(command, caller)?;
+        let inventories = self.read_snapshot(|conn, _| {
+            ScheduledAssignmentInventories::prepare_current(conn, self.config())
+        })?;
         let command = command.clone();
         let caller = caller.clone();
         let config = self.config().clone();
         self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
-            handoff(tx, &config, now, &command, &caller, evidence, decide)
+            handoff(
+                tx,
+                &config,
+                now,
+                &command,
+                &caller,
+                (evidence, &inventories),
+                decide,
+            )
         })
     }
 }

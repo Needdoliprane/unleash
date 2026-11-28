@@ -371,7 +371,7 @@ fn class(raw: &str) -> Result<AdmissionClass, StoreError> {
     }
 }
 
-pub(crate) fn revision(conn: &Connection) -> Result<Revision, StoreError> {
+fn revision(conn: &Connection) -> Result<Revision, StoreError> {
     let value: i64 = conn.query_row(
         "SELECT revision FROM admission_source_clock WHERE singleton=1",
         [],
@@ -900,13 +900,14 @@ pub(crate) fn commit_presented_probe<F, R>(
     config: &StoreConfig,
     now: TimestampMs,
     pool_id: PoolId,
-    (probe, public_source): (ProviderProbeId, Revision),
+    (probe, inventories): (ProviderProbeId, &ScheduledAssignmentInventories),
     observe: impl FnOnce(&ExecutionAdmissionSnapshot) -> Result<(), StoreError>,
     decide: F,
 ) -> Result<(AdmissionOutcome, R), StoreError>
 where
     F: FnOnce(&ExecutionAdmissionSnapshot) -> Result<(AdmissionDecision, R), StoreError>,
 {
+    let public_source = inventories.public_source;
     let presented = Some((probe, public_source));
     let mut snapshot = read_queue_snapshot(tx, config, pool_id, now, presented)?;
     if snapshot.source_revision != public_source.next() {
@@ -928,6 +929,8 @@ where
         snapshot.token.valid_until = Some(prior.min(until));
     }
     snapshot.token.observations = observation_revision(tx)?;
+    // Peer assignments participate only with their verified inventory. This executor owns the probe.
+    inventories.apply(tx, &daemon, now, &mut snapshot)?;
     commit_selection(tx, config, now, &daemon, &mut snapshot, None, decide)
 }
 

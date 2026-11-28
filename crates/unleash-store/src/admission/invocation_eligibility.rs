@@ -846,8 +846,28 @@ struct PreparedInventory {
 
 /// Inventory declarations read from the retained observations of a scheduling turn.
 pub(crate) struct ScheduledAssignmentInventories {
+    authority_generation: AuthorityGeneration,
+    daemon_epoch: DaemonEpoch,
+    pub(super) public_source: Revision,
+    public_observations: Revision,
     prepared_at: TimestampMs,
     observations: BTreeMap<InvocationId, PreparedInventory>,
+}
+
+fn require_public_revisions(
+    conn: &Connection,
+    source: Revision,
+    observations: Revision,
+) -> Result<(), StoreError> {
+    let current = revision(conn)?;
+    if current != source || observation_revision(conn)? != observations {
+        return Err(StoreError::RevisionConflict {
+            current_revision: current,
+            expected_revision: source,
+            command_id: None,
+        });
+    }
+    Ok(())
 }
 
 impl ScheduledAssignmentInventories {
@@ -864,14 +884,35 @@ impl ScheduledAssignmentInventories {
             expected.authority_generation,
             expected.daemon_epoch,
         )?;
+        require_public_revisions(conn, expected.inputs, expected.observations)?;
+        Self::read_observations(
+            conn,
+            config,
+            &daemon,
+            expected.inputs,
+            expected.observations,
+        )
+    }
+
+    /// Capture the public inputs and their assignment observations in the same reader transaction.
+    pub(crate) fn prepare_current(
+        conn: &Connection,
+        config: &StoreConfig,
+    ) -> Result<Self, StoreError> {
+        let daemon = read_daemon_state_conn(conn)?;
+        check_lineage(&daemon, daemon.authority_generation, daemon.daemon_epoch)?;
         let source = revision(conn)?;
-        if source != expected.inputs || observation_revision(conn)? != expected.observations {
-            return Err(StoreError::RevisionConflict {
-                current_revision: source,
-                expected_revision: expected.inputs,
-                command_id: None,
-            });
-        }
+        let observations = observation_revision(conn)?;
+        Self::read_observations(conn, config, &daemon, source, observations)
+    }
+
+    fn read_observations(
+        conn: &Connection,
+        config: &StoreConfig,
+        daemon: &DaemonStateRow,
+        source: Revision,
+        public_observations: Revision,
+    ) -> Result<Self, StoreError> {
         let now = config.clock.now_ms();
         let mut statement = conn.prepare(
             "SELECT invocation_id,revision FROM invocations
@@ -883,13 +924,13 @@ impl ScheduledAssignmentInventories {
             let invocation: InvocationId = row.get::<_, String>(0)?.parse()?;
             let unit = AdmissionUnit::Invocation(invocation);
             let unit_revision = Revision::new(unsigned(row.get(1)?)?);
-            let binding = eligibility_binding(unit, unit_revision, &daemon, source);
+            let binding = eligibility_binding(unit, unit_revision, daemon, source);
             let Some(current) = current_eligibility(conn, &binding, now)? else {
                 continue;
             };
             let digest = retained_observation_digest(conn, current.evidence, &binding)?;
             let run_manifest = match digest {
-                Some(hash) => observed_run_manifest(conn, config, &daemon, invocation, hash)?,
+                Some(hash) => observed_run_manifest(conn, config, daemon, invocation, hash)?,
                 None => None,
             };
             inventories.insert(
@@ -902,9 +943,34 @@ impl ScheduledAssignmentInventories {
             );
         }
         Ok(Self {
+            authority_generation: daemon.authority_generation,
+            daemon_epoch: daemon.daemon_epoch,
+            public_source: source,
+            public_observations,
             prepared_at: now,
             observations: inventories,
         })
+    }
+
+    /// Check the public queue before presenting a probe advances its input and observation clocks.
+    pub(crate) fn require_public_inputs(
+        &self,
+        tx: &Transaction<'_>,
+        daemon: &DaemonStateRow,
+        now: TimestampMs,
+    ) -> Result<(), StoreError> {
+        check_lineage(daemon, self.authority_generation, self.daemon_epoch)?;
+        require_public_revisions(tx, self.public_source, self.public_observations)?;
+        self.require_prepared_time(now)
+    }
+
+    fn require_prepared_time(&self, now: TimestampMs) -> Result<(), StoreError> {
+        if now < self.prepared_at {
+            return Err(super::invalid(
+                "horloge admission antérieure à la préparation",
+            ));
+        }
+        Ok(())
     }
 
     /// Filter the policy and fairness view together after the raw token matches.
@@ -917,11 +983,7 @@ impl ScheduledAssignmentInventories {
         now: TimestampMs,
         snapshot: &mut ExecutionAdmissionSnapshot,
     ) -> Result<bool, StoreError> {
-        if now < self.prepared_at {
-            return Err(super::invalid(
-                "horloge admission antérieure à la préparation",
-            ));
-        }
+        self.require_prepared_time(now)?;
         let mut excluded = false;
         for candidate in &mut snapshot.queued {
             let (AdmissionUnit::Invocation(invocation), Some(evidence)) =
@@ -938,7 +1000,7 @@ impl ScheduledAssignmentInventories {
                 candidate.unit,
                 candidate.revision,
                 daemon,
-                snapshot.source_revision,
+                self.public_source,
             );
             let digest = retained_observation_digest(tx, evidence, &binding)?;
             if prepared.evidence != evidence || prepared.digest != digest {
