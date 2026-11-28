@@ -208,9 +208,11 @@ fn decode_event(row: EventRow, state: &LedgerState) -> Result<EventEnvelope, Sto
             id: instance.parse::<DaemonInstanceId>()?.to_string(),
         }),
         (RECOVERY_READY, None, None, Some(parent), Some(RECOVERY_STARTED)) => {
-            let (Some(sequence), Some(instance), Some(document)) =
-                (parent_sequence, parent_instance.as_deref(), parent_json.as_deref())
-            else {
+            let (Some(sequence), Some(instance), Some(document)) = (
+                parent_sequence,
+                parent_instance.as_deref(),
+                parent_json.as_deref(),
+            ) else {
                 return Err(recovery_parent_mismatch());
             };
             verify_recovery_parent(&event, &parent, sequence, instance, document)?;

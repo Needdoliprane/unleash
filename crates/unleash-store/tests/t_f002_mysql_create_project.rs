@@ -414,7 +414,10 @@ async fn t_f002_mysql_daemon_recovery_completion_rejects_stale_start() {
         before
     );
 
-    let (finished, ready) = store.finish_daemon_recovery(started.event_id).await.unwrap();
+    let (finished, ready) = store
+        .finish_daemon_recovery(started.event_id)
+        .await
+        .unwrap();
     assert_eq!(
         finished,
         DaemonStateRow {
@@ -450,7 +453,10 @@ async fn t_f002_mysql_read_events_rejects_daemon_ready_with_stale_start() {
         .await
         .unwrap();
     let (previous, _, started) = record_two_recovery_starts(&mut store).await;
-    let (_, mut ready) = store.finish_daemon_recovery(started.event_id).await.unwrap();
+    let (_, mut ready) = store
+        .finish_daemon_recovery(started.event_id)
+        .await
+        .unwrap();
     let stream = started.stream_id;
     assert_eq!(
         store
@@ -492,7 +498,9 @@ async fn t_f002_mysql_read_events_rejects_daemon_ready_with_stale_start() {
     let mut reopened = MySqlProjectStore::connect(options, Arc::new(NoopCutpointObserver))
         .await
         .unwrap();
-    let result = reopened.read_events(stream, started.sequence, 1, None).await;
+    let result = reopened
+        .read_events(stream, started.sequence, 1, None)
+        .await;
     assert!(
         matches!(result, Err(StoreError::InvariantViolation(_))),
         "expected a journal invariant error for the divergent parent, got {result:?}"
@@ -504,11 +512,17 @@ async fn record_two_recovery_starts(
     store: &mut MySqlProjectStore,
 ) -> (EventEnvelope, DaemonStateRow, EventEnvelope) {
     let (first, _, previous) = store
-        .enter_daemon_recovery("fixture-boot-previous", DaemonInstanceId::from_u128(0xf002_0405))
+        .enter_daemon_recovery(
+            "fixture-boot-previous",
+            DaemonInstanceId::from_u128(0xf002_0405),
+        )
         .await
         .unwrap();
     let (current, previous_mode, started) = store
-        .enter_daemon_recovery("fixture-boot-current", DaemonInstanceId::from_u128(0xf002_0406))
+        .enter_daemon_recovery(
+            "fixture-boot-current",
+            DaemonInstanceId::from_u128(0xf002_0406),
+        )
         .await
         .unwrap();
     assert_eq!(previous_mode, DaemonMode::Recovering);
