@@ -102,7 +102,8 @@ fn t_f002_010_refuses_a_backup_with_incompatible_catalogue_before_restore_writes
     assert!(UnleashStore::validate_backup(&backup_dir, &source)?.integrity_check_ok);
     {
         let snapshot = rusqlite::Connection::open(backup_dir.join("db.sqlite"))?;
-        snapshot.execute_batch("CREATE TABLE different_catalogue (id INTEGER PRIMARY KEY) STRICT;")?;
+        snapshot
+            .execute_batch("CREATE TABLE different_catalogue (id INTEGER PRIMARY KEY) STRICT;")?;
     }
     let source_bytes = std::fs::read(&source.db_path)?;
     let target_root = target.data_root.clone();
