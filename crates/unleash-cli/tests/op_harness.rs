@@ -42,14 +42,14 @@ const MAX_BATCH_LIMIT: u32 = 10_000;
 
 /// Reçu fictif : seule source de la crate pour un horodatage `DateTime<Utc>`.
 const SAMPLE_RECEIPT: &str = r#"{
-    "receipt_id": "00000000-4000-8000-0000000000000ec1",
-    "command_id": "00000000-4000-8000-0000000000000c01",
+    "receipt_id": "00000000-4000-8000-0000-000000000ec1",
+    "command_id": "00000000-4000-8000-0000-000000000c01",
     "accepted_at": "2026-11-25T12:00:00Z",
-    "aggregate_id": "00000000-4000-8000-0000000000000a01",
+    "aggregate_id": "00000000-4000-8000-0000-000000000a01",
     "new_revision": 1,
     "operation_id": null,
     "state": "accepted",
-    "event_cursor": {"stream_id": "00000000-4000-8000-000000000000057e", "sequence": 1}
+    "event_cursor": {"stream_id": "00000000-4000-8000-0000-00000000057e", "sequence": 1}
 }"#;
 
 /// Identifiant de forme UUID v4, déterministe pour un numéro donné.
