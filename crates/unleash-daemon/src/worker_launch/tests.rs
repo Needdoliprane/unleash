@@ -63,6 +63,7 @@ async fn t_f003_001_collects_owned_invocation_output() {
         start,
         &identity,
         &activated,
+        std::future::pending(),
     )
     .await;
     assert!(
@@ -80,6 +81,7 @@ async fn t_f003_001_collects_owned_invocation_output() {
         start,
         &identity,
         &activated,
+        std::future::pending(),
     )
     .await
     .unwrap();

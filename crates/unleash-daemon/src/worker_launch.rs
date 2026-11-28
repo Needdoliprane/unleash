@@ -1,15 +1,19 @@
 //! Preparation of an admitted worker, held on its private channel.
 
+use std::io;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use serde::de::DeserializeOwned;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
 use unleash_agent_worker::{
-    WorkerBinding, WorkerBootstrap, WorkerPermit, WorkerReply, WorkerReplyKind, WorkerWireVersion,
+    WorkerBinding, WorkerBootstrap, WorkerOutputFrame, WorkerPermit, WorkerReply, WorkerReplyKind,
+    WorkerWireVersion,
 };
+use unleash_domain::Sha256Digest;
 use unleash_platform::{
     OsProcessIdentity, ProcessVerification, effective_uid, inspect_process_identity,
     verify_process_identity,
@@ -57,6 +61,15 @@ pub enum WorkerLaunchError {
     /// A readiness frame did not describe this owned child.
     #[error("worker readiness unavailable")]
     Readiness,
+    /// The candidate frame could not be read or decoded.
+    #[error("worker output frame unavailable")]
+    OutputFrame,
+    /// The Store or its retention task was unavailable.
+    #[error("worker output persistence unavailable")]
+    OutputPersistence,
+    /// The Store refused to retain the candidate for this attempt.
+    #[error("worker output retention refused")]
+    OutputStore(#[source] StoreError),
     /// Startup or closure did not finish inside the controller's deadline.
     #[error("worker deadline exceeded")]
     Deadline,
@@ -264,6 +277,35 @@ impl RunningInvocationWorker {
         self.start_cursor
     }
 
+    /// Read one candidate from the activated child and await its Store write.
+    /// Draining may cancel the read before a complete frame has been accepted.
+    pub(crate) async fn collect_output_until_shutdown(
+        &mut self,
+        shutdown: impl Future<Output = ()>,
+    ) -> Result<Option<Sha256Digest>, WorkerLaunchError> {
+        let store = self
+            .store
+            .upgrade()
+            .ok_or(WorkerLaunchError::OutputPersistence)?;
+        let identity = self.pending.process_observation();
+        let stdout = self
+            .pending
+            .child
+            .stdout
+            .as_mut()
+            .ok_or(WorkerLaunchError::OutputFrame)?;
+        collect_owned_invocation_output(
+            stdout,
+            &store,
+            &self.pending.preparation,
+            self.start_cursor,
+            &identity,
+            &self.acknowledgement,
+            shutdown,
+        )
+        .await
+    }
+
     /// Close the current worker's controller and journal reconciliation for the
     /// exact running attempt. The lease and capacity remain held.
     ///
@@ -455,20 +497,78 @@ async fn exchange_worker(
         .await
         .map_err(|_| WorkerLaunchError::Readiness)?;
     let stdout = child.stdout.as_mut().ok_or(WorkerLaunchError::Readiness)?;
-    let length = stdout
-        .read_u32()
+    read_worker_frame(stdout)
         .await
-        .map_err(|_| WorkerLaunchError::Readiness)?;
-    let length = usize::try_from(length).map_err(|_| WorkerLaunchError::Readiness)?;
+        .map_err(|_| WorkerLaunchError::Readiness)?
+        .ok_or(WorkerLaunchError::Readiness)
+}
+
+async fn read_worker_frame<T: DeserializeOwned>(
+    reader: &mut (impl AsyncRead + Unpin),
+) -> io::Result<Option<T>> {
+    let mut header = [0; 4];
+    if reader.read(&mut header[..1]).await? == 0 {
+        return Ok(None);
+    }
+    reader.read_exact(&mut header[1..]).await?;
+    let length =
+        usize::try_from(u32::from_be_bytes(header)).map_err(|_| io::ErrorKind::InvalidData)?;
     if length > MAX_FRAME_BYTES {
-        return Err(WorkerLaunchError::Readiness);
+        return Err(io::ErrorKind::InvalidData.into());
     }
     let mut payload = vec![0; length];
-    stdout
-        .read_exact(&mut payload)
-        .await
-        .map_err(|_| WorkerLaunchError::Readiness)?;
-    serde_json::from_slice(&payload).map_err(|_| WorkerLaunchError::Readiness)
+    reader.read_exact(&mut payload).await?;
+    serde_json::from_slice(&payload)
+        .map(Some)
+        .map_err(|_| io::ErrorKind::InvalidData.into())
+}
+
+async fn collect_owned_invocation_output(
+    reader: &mut (impl AsyncRead + Unpin),
+    store: &Arc<UnleashStore>,
+    preparation: &WorkerLaunchPreparation,
+    start: EventCursor,
+    identity: &WorkerProcessObservation,
+    acknowledgement: &WorkerReply,
+    shutdown: impl Future<Output = ()>,
+) -> Result<Option<Sha256Digest>, WorkerLaunchError> {
+    let frame = tokio::select! {
+        biased;
+        () = shutdown => return Ok(None),
+        result = read_worker_frame(reader) => result.map_err(|_| WorkerLaunchError::OutputFrame)?,
+    };
+    let Some(WorkerOutputFrame::OutputCandidate {
+        wire_version,
+        pid,
+        binding,
+        output_json,
+    }) = frame
+    else {
+        return Ok(None);
+    };
+    if acknowledgement.kind != WorkerReplyKind::Activated
+        || wire_version != acknowledgement.wire_version
+        || pid != acknowledgement.pid
+        || binding != acknowledgement.binding
+    {
+        return Err(WorkerLaunchError::Identity);
+    }
+    let store = Arc::clone(store);
+    let preparation = preparation.clone();
+    let identity = identity.clone();
+    // The owned worker task joins this write before closing the channel.
+    tokio::task::spawn_blocking(move || {
+        store.record_invocation_output_candidate(
+            preparation,
+            start,
+            identity,
+            output_json.as_bytes(),
+        )
+    })
+    .await
+    .map_err(|_| WorkerLaunchError::OutputPersistence)?
+    .map(Some)
+    .map_err(WorkerLaunchError::OutputStore)
 }
 
 #[cfg(test)]

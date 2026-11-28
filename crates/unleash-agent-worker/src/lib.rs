@@ -97,6 +97,23 @@ pub struct WorkerReply {
     pub binding: WorkerBinding,
 }
 
+/// A result sent by the worker on its private channel after activation.
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum WorkerOutputFrame {
+    /// A candidate result for the acknowledged attempt.
+    OutputCandidate {
+        /// Negotiated worker channel version.
+        wire_version: WorkerWireVersion,
+        /// Same PID as the observed activation.
+        pid: u32,
+        /// Same coordinates as the observed activation.
+        binding: WorkerBinding,
+        /// Original UTF-8 JSON bytes, carried as a string to preserve their spelling.
+        output_json: String,
+    },
+}
+
 /// Errors are deliberately independent of manifest and incoming frame contents.
 #[derive(Debug, thiserror::Error)]
 pub enum WorkerChannelError {
