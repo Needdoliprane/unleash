@@ -1440,7 +1440,10 @@ async fn prepare_publication_candidate(
     assert_eq!(report.validation_report_id, validate.aggregate_id);
     assert_eq!(report.draft_id.as_uuid(), create.aggregate_id);
     assert_eq!(report.draft_revision, draft.new_revision);
-    assert_eq!(report.draft_digest, Sha256Digest::from_bytes(text.as_bytes()));
+    assert_eq!(
+        report.draft_digest,
+        Sha256Digest::from_bytes(text.as_bytes())
+    );
     assert_eq!(report.status, WorkflowValidationStatus::Valid);
     assert_eq!(report.normalized_digest, Some(digest));
     let mut command = publication_command(client, &report, expected_previous_version);
@@ -1552,7 +1555,9 @@ async fn start_run_on_first_publication(
     let started = client.send_command(&start).await.unwrap();
     assert_eq!(started.state, ReceiptState::Completed);
     assert_eq!(started.new_revision, Revision::new(2));
-    let run = read_publication_race_run(client, project, 0x67a3).await.result;
+    let run = read_publication_race_run(client, project, 0x67a3)
+        .await
+        .result;
     assert_eq!(run.get("run_id"), Some(&json!(PUBLICATION_RACE_RUN)));
     assert_eq!(run.get("project_id"), Some(&json!(project)));
     assert_eq!(run.get("state"), Some(&json!("running")));
@@ -1591,7 +1596,13 @@ fn assert_publication_race_retained(
                  WHERE v.publication_project_id = ?1 AND p.workflow_id = ?2 ORDER BY p.version",
             )?;
             let rows = query.query_map([project_key.as_str(), VALIDATED_WORKFLOW_ID], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
             })?;
             Ok(rows.collect::<Result<_, _>>()?)
         })
@@ -1732,9 +1743,13 @@ async fn t_f006_009_concurrent_publication_preserves_the_running_version() {
     .await
     .unwrap();
     *definition.get_mut("version").unwrap() = json!(2);
-    *definition.pointer_mut("/body/inputs/change_request").unwrap() = json!("Candidate v2 A");
+    *definition
+        .pointer_mut("/body/inputs/change_request")
+        .unwrap() = json!("Candidate v2 A");
     let left = prepare_publication_candidate(&mut first, project, &definition, 0x67c0, 1).await;
-    *definition.pointer_mut("/body/inputs/change_request").unwrap() = json!("Candidate v2 B");
+    *definition
+        .pointer_mut("/body/inputs/change_request")
+        .unwrap() = json!("Candidate v2 B");
     let right = prepare_publication_candidate(&mut second, project, &definition, 0x67d0, 1).await;
     let (winner, loser, v2) =
         submit_concurrent_publications(&mut first, &mut second, left, right).await;
