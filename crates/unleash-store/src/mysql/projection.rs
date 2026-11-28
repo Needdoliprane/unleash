@@ -83,22 +83,68 @@ pub(super) async fn get_project(
         .await
         .map_err(|_| unavailable("fermeture du snapshot du projet"))?;
     Ok(SnapshotProjection {
-        value: ProjectRecord {
-            project_id: id,
-            name,
-            description: String::new(),
-            weight,
-            state: "active".into(),
-            primary_root_path: None,
-            sources: Vec::new(),
-            repositories: Vec::new(),
-            settings_json: serde_json::json!({}),
-            revision: Revision::new(revision),
-            created_at_ms: TimestampMs::new(created_at),
-            updated_at_ms: TimestampMs::new(updated_at),
-        },
+        value: project_record(id, name, weight, revision, created_at, updated_at),
         cursor: state.cursor,
     })
+}
+
+pub(super) async fn list_projects(
+    connection: &mut MySqlConnection,
+) -> Result<SnapshotProjection<Vec<ProjectRecord>>, StoreError> {
+    let mut tx = connection
+        .begin()
+        .await
+        .map_err(|_| unavailable("snapshot des projets"))?;
+    let state = read_state(&mut tx, false).await?;
+    let rows: Vec<(String, String, i64, u64, i64, i64)> = sqlx::query_as(
+        "SELECT project_id, name, weight, revision, created_at_ms, updated_at_ms FROM projects
+         ORDER BY created_at_ms ASC, project_id ASC",
+    )
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(|_| unavailable("lecture des projets"))?;
+    let mut projects = Vec::with_capacity(rows.len());
+    for (id, name, weight, revision, created_at, updated_at) in rows {
+        projects.push(project_record(
+            id.parse()?,
+            name,
+            weight,
+            revision,
+            created_at,
+            updated_at,
+        ));
+    }
+    tx.commit()
+        .await
+        .map_err(|_| unavailable("fermeture du snapshot des projets"))?;
+    Ok(SnapshotProjection {
+        value: projects,
+        cursor: state.cursor,
+    })
+}
+
+fn project_record(
+    id: ProjectId,
+    name: String,
+    weight: i64,
+    revision: u64,
+    created_at: i64,
+    updated_at: i64,
+) -> ProjectRecord {
+    ProjectRecord {
+        project_id: id,
+        name,
+        description: String::new(),
+        weight,
+        state: "active".into(),
+        primary_root_path: None,
+        sources: Vec::new(),
+        repositories: Vec::new(),
+        settings_json: serde_json::json!({}),
+        revision: Revision::new(revision),
+        created_at_ms: TimestampMs::new(created_at),
+        updated_at_ms: TimestampMs::new(updated_at),
+    }
 }
 
 pub(super) async fn read_events(
