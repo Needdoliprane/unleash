@@ -113,10 +113,8 @@ fn t_f003_001_invocation_completion_requires_durable_output() {
             .unwrap()
     };
     let journal = read_journal();
-    assert!(
-        matches!(&journal, ReadEventsOutcome::Events { cursor, .. }
-            if *cursor == admission.event_cursor)
-    );
+    assert!(matches!(&journal, ReadEventsOutcome::Events { cursor, .. }
+            if *cursor == admission.event_cursor));
 
     let actor = ActorId::new("admission-bench").unwrap();
     let command = CommandId::from_u128(0xf3001);

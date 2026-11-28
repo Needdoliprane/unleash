@@ -2402,7 +2402,8 @@ fn apply_command_mutation(
             }
             if *target_state == InvocationState::Completed {
                 return Err(StoreError::EvidenceUnavailable(
-                    "La clôture de l'invocation exige une sortie et des preuves durables".to_owned(),
+                    "La clôture de l'invocation exige une sortie et des preuves durables"
+                        .to_owned(),
                 ));
             }
             let next_rev = rev.saturating_add(1);
