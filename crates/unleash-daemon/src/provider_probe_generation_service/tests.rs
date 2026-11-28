@@ -12,7 +12,9 @@ use crate::auth::{AuthenticatedSession, Capability};
 use crate::broker_activity::BrokerActivity;
 use crate::ipc::DaemonRuntimeState;
 use crate::provider_service_evaluation::{ManagedProviderServiceHosts, ProviderServiceLaunchError};
+use crate::start_assignment_tests::workflow_run::Fixture;
 use crate::subscriptions::{InternalEventSubscription, SubscriptionHub};
+use crate::worker_shutdown_tests::admission_fixture;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::{
@@ -67,16 +69,6 @@ use unleash_store::{
 };
 use unleash_testkit::{ManualClock, local_test_dir};
 use uuid::Uuid;
-
-#[expect(
-    dead_code,
-    clippy::unwrap_used,
-    reason = "The shared test fixture also covers executor kinds absent from this mixed queue"
-)]
-#[path = "../../../unleash-store/tests/common/admission_fixture.rs"]
-mod admission_fixture;
-#[path = "../../../unleash-store/tests/support/workflow_task.rs"]
-mod workflow_task;
 
 const PROFILE_ID: Uuid = Uuid::from_u128(0xf012_0519);
 const OLLAMA_CHAT_OUTCOME_UNKNOWN: &str = "ollama_chat_outcome_unknown";
@@ -513,7 +505,7 @@ fn stage_with_unattested_assignment() -> TestResult<(StagedGenerationFixture, In
     let mut environment = GenerationEnvironment::new()?;
     let store = Arc::try_unwrap(environment.store).map_err(|_| "fixture store is still shared")?;
     let actor = ActorId::new("user:unattested-workflow-fixture")?;
-    let workflow = workflow_task::Fixture::on_store(store, actor.as_str(), actor.clone(), true);
+    let workflow = Fixture::on_store(store, actor.as_str(), actor.clone(), true);
     let (command, caller, preparation) = workflow.prepared_assignment();
     let invocation = preparation.invocation_id;
     assert!(matches!(

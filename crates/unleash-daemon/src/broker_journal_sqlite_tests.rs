@@ -7,6 +7,7 @@
     clippy::indexing_slicing
 )]
 use super::SqliteBrokerJournal;
+use crate::start_assignment_tests::workflow_run::Fixture;
 use rusqlite::OptionalExtension;
 use std::collections::BTreeSet;
 use std::sync::{
@@ -38,13 +39,6 @@ use unleash_testkit::{
     SecretResolutionSpy, TestIsolationProbe, local_test_dir,
 };
 
-#[allow(
-    dead_code,
-    reason = "Shared workflow fixture also covers other task operations"
-)]
-#[path = "../../unleash-store/tests/support/workflow_task.rs"]
-mod workflow_task;
-
 // REQ-MODEL-005 relies on durable authorization of a model action tied to the
 // running workflow attempt before the transport can observe a result.
 #[test]
@@ -69,7 +63,7 @@ fn admitted_workflow_attempt_keeps_model_authorization_event_after_restart() {
     let (store, intent, authority, admitted_event_id, started_event_id, lease_id) = {
         let store = UnleashStore::open(config).unwrap();
         let owner = ActorId::new("workflow-model-owner").unwrap();
-        let fixture = workflow_task::Fixture::on_store(store, owner.as_str(), owner.clone(), true);
+        let fixture = Fixture::on_store(store, owner.as_str(), owner.clone(), true);
         let (command, caller, assignment) = fixture.prepared_assignment();
         let invocation_id = assignment.invocation_id;
         let unit = AdmissionUnit::Invocation(invocation_id);

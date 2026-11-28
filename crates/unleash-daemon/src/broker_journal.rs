@@ -390,6 +390,20 @@ pub(crate) fn project(
     ))
 }
 
+fn phase_request(
+    intent: &BrokerIntent,
+    evaluation: BrokerEvaluation,
+    phase: BrokerPhase,
+    expected_revision: Revision,
+) -> BrokerPhaseRequest {
+    BrokerPhaseRequest {
+        authority_generation: intent.lineage_fence.authority_generation,
+        expected_revision,
+        evaluation,
+        phase,
+    }
+}
+
 fn commit_journal_phase(
     store: &UnleashStore,
     request: BrokerPhaseRequest,
@@ -507,12 +521,7 @@ impl BrokerJournalPort for SqliteBrokerJournal {
                         .inspect_broker_action(intent.action_id)
                         .map_err(|_| Unconfirmed)?
                         .map_or(Revision::INITIAL, |snapshot| snapshot.revision);
-                    let request = BrokerPhaseRequest {
-                        authority_generation: intent.lineage_fence.authority_generation,
-                        expected_revision,
-                        evaluation,
-                        phase,
-                    };
+                    let request = phase_request(&intent, evaluation, phase, expected_revision);
                     let commit = commit_journal_phase(
                         &store,
                         request,
