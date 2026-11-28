@@ -5,7 +5,7 @@ use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::{Map, Value, json};
 use unleash_domain::{
-    ActorId, DaemonEpoch, ProjectId, ReceiptId, Sequence, Sha256Digest, TimestampMs,
+    ActorId, DaemonEpoch, ProjectId, ReceiptId, Sequence, Sha256Digest, StreamId, TimestampMs,
 };
 use unleash_protocol::{
     CommandEnvelope, EventCausationKind, EventCursor, ReasonCode, ReceiptState,
@@ -197,13 +197,23 @@ impl UnleashStore {
         )?;
         let bytes = canonicalize_to_vec(&receipt)?;
         let byte_length = u64::try_from(bytes.len()).map_err(|_| inconsistent_evidence())?;
-        let object = self.prepare_object(PrepareObjectRequest {
-            object_hash: Sha256Digest::from_bytes(&bytes),
-            byte_length,
-            media_type: MEDIA_TYPE.to_owned(),
-            owner_kind: AggregateKind::DiscoveryReceipt.as_str().to_owned(),
-            owner_id: receipt_id.to_string(),
-        })?;
+        let command = envelope.clone();
+        let stream_id = snapshot.cursor.stream_id;
+        let daemon_epoch = snapshot.value.daemon_epoch;
+        let object = self.prepare_object_with_guard(
+            PrepareObjectRequest {
+                object_hash: Sha256Digest::from_bytes(&bytes),
+                byte_length,
+                media_type: MEDIA_TYPE.to_owned(),
+                owner_kind: AggregateKind::DiscoveryReceipt.as_str().to_owned(),
+                owner_id: receipt_id.to_string(),
+            },
+            move |daemon| {
+                ensure_command_lineage(daemon, &command)?;
+                ensure_command_write_mode(daemon)?;
+                require_snapshot_lineage(daemon, stream_id, daemon_epoch)
+            },
+        )?;
         if let Err(error) = self.write_prepared_object_bytes(&object, &bytes) {
             release_preparation_pin(self, &object.pin_id);
             return Err(error);
@@ -248,12 +258,14 @@ pub(crate) fn commit_tx(
     prepared: &PreparedDiscoveryDecision,
 ) -> Result<EventAppendSpec, StoreError> {
     require_schema(daemon)?;
-    if prepared.command_receipt_id != command_receipt_id
-        || prepared.cursor.stream_id != daemon.stream_id
-        || prepared.validation.daemon_epoch != daemon.daemon_epoch
-    {
+    if prepared.command_receipt_id != command_receipt_id {
         return Err(stale_evidence());
     }
+    require_snapshot_lineage(
+        daemon,
+        prepared.cursor.stream_id,
+        prepared.validation.daemon_epoch,
+    )?;
     let input = &prepared.input;
     ensure_subject_not_blocked_tx(tx, SubjectKind::Actor, actor.as_str(), Some(input.project))?;
     let evidence = read_evidence(tx, daemon, actor, input)?;
@@ -572,6 +584,17 @@ fn require_valid_at(
 
 fn timestamp(value: TimestampMs) -> Result<DateTime<Utc>, StoreError> {
     DateTime::from_timestamp_millis(value.as_i64()).ok_or_else(inconsistent_evidence)
+}
+
+fn require_snapshot_lineage(
+    daemon: &DaemonStateRow,
+    stream_id: StreamId,
+    daemon_epoch: DaemonEpoch,
+) -> Result<(), StoreError> {
+    if daemon.stream_id != stream_id || daemon.daemon_epoch != daemon_epoch {
+        return Err(stale_evidence());
+    }
+    Ok(())
 }
 
 fn require_schema(daemon: &DaemonStateRow) -> Result<(), StoreError> {

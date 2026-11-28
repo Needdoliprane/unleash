@@ -1750,12 +1750,22 @@ impl UnleashStore {
         &self,
         req: PrepareObjectRequest,
     ) -> Result<PreparedObjectHandle, StoreError> {
+        self.prepare_object_with_guard(req, |_| Ok(()))
+    }
+
+    /// Évalue la garde dans la même transaction d'écriture que le pin.
+    pub(crate) fn prepare_object_with_guard(
+        &self,
+        req: PrepareObjectRequest,
+        guard: impl FnOnce(&DaemonStateRow) -> Result<(), StoreError> + Send + 'static,
+    ) -> Result<PreparedObjectHandle, StoreError> {
         let cfg = self.config.clone();
         let handle = self.writer.submit_immediate_blocking(
             WriteCriticality::Normal,
             false,
             move |tx, now_ms| {
                 let d = read_daemon_state_tx(tx)?;
+                guard(&d)?;
                 tx_prepare_object(tx, &cfg, d.authority_generation, now_ms, &req)
             },
         )?;
