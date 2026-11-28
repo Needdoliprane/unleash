@@ -62,8 +62,8 @@ use unleash_store::{
     PLACEMENT_OBSERVER_PRINCIPAL, PolicyIsolationMode, PolicyScopeKind, PrepareObjectRequest,
     ProviderProbeMandateChange, ProviderProbeMandateIssue, ProviderServiceLaunchAttestation,
     ProviderServiceLaunchFingerprint, ProviderServiceLaunchOutcome, ProviderServiceProcessIdentity,
-    PublishObjectReferenceRequest, ReadEventsOutcome, SettingsPatch, SettingsScopeKind, StoreConfig,
-    StoreError, UnleashStore, WriteCriticality,
+    PublishObjectReferenceRequest, ReadEventsOutcome, SettingsPatch, SettingsScopeKind,
+    StoreConfig, StoreError, UnleashStore, WriteCriticality,
 };
 use unleash_testkit::{ManualClock, local_test_dir};
 use uuid::Uuid;
