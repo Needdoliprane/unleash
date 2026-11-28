@@ -583,23 +583,24 @@ fn publish_contract_fixture(
         "scope_policy": {"worktree_required": false}
     });
     let (input, output, contract, profile) = fixture_contract_profile();
-    let mut skill = json!({
+    let (contract_field, descriptor) = match entry_contract {
+        FixtureSkillContract::Embedded => ("contract", contract),
+        FixtureSkillContract::LegacyProfile => ("contract_profile", contract_ref),
+    };
+    let skill = json!({
         "schema_version": "unleash.skill.v1",
         "skill_id": "skill.publication",
         "version": 2,
         "scope": project,
         "input_schema": input,
         "output_schema": output,
+        (contract_field): descriptor,
         "requested_capabilities": [],
         "tools": [],
         "resources": [],
         "acl": {"requested_grants": []},
         "evaluation_policy": {"judge_policy": "none"}
     });
-    match entry_contract {
-        FixtureSkillContract::Embedded => skill["contract"] = contract,
-        FixtureSkillContract::LegacyProfile => skill["contract_profile"] = contract_ref,
-    }
 
     let publish = |kind: &str,
                    id: &str,
