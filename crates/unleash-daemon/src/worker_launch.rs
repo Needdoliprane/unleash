@@ -7,7 +7,7 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use serde::de::DeserializeOwned;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
 use unleash_agent_worker::{
@@ -708,11 +708,7 @@ fn evaluate_owned_invocation_output(
     {
         return Err(output_contract_unavailable());
     }
-    let rule = rules
-        .iter()
-        .find(|rule| rule.get("phase").and_then(Value::as_str) == Some("completion"))
-        .ok_or_else(output_contract_unavailable)?;
-    // Every supported completion rule applies json_schema to the same output schema.
+    // The pinned output schema defines the shape check after retention.
     let input_schema = skill
         .get("input_schema")
         .ok_or_else(output_contract_unavailable)?;
@@ -721,11 +717,8 @@ fn evaluate_owned_invocation_output(
         .ok_or_else(output_contract_unavailable)?;
     let instance = parse_worker_output_document(&candidate)?;
     evaluate_schema_rule(
-        rule.get("validator")
-            .and_then(Value::as_str)
-            .ok_or_else(output_contract_unavailable)?,
-        rule.get("parameters")
-            .ok_or_else(output_contract_unavailable)?,
+        "json_schema",
+        &json!({"target": "output"}),
         SchemaCheck {
             schema: input_schema,
             instance: task.inputs(),
