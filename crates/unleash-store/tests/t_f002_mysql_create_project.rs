@@ -217,10 +217,18 @@ async fn t_f002_mysql_daemon_principals_are_atomic() {
     let mut store = MySqlProjectStore::connect(options.clone(), Arc::new(NoopCutpointObserver))
         .await
         .unwrap();
-    let initial_state = store.daemon_state().await.unwrap();
     let mut fixture = MySqlConnection::connect_with(&options)
         .await
         .unwrap_or_else(|_| panic!("failed to connect to the principals fixture"));
+    let owner_uid = store.daemon_state().await.unwrap().owner_uid.wrapping_add(1);
+    let owner = sqlx::query("UPDATE mysql_project_ledger SET owner_uid = ? WHERE singleton = 1")
+        .bind(owner_uid)
+        .execute(&mut fixture)
+        .await
+        .unwrap_or_else(|_| panic!("failed to set the principals fixture owner"));
+    assert_eq!(owner.rows_affected(), 1);
+    let initial_state = store.daemon_state().await.unwrap();
+    assert_eq!(initial_state.owner_uid, owner_uid);
     let seeded = sqlx::query(
         "INSERT INTO principals (principal_id, principal_kind, actor_id, state, created_at_ms)
          VALUES (?, 'system', ?, 'active', ?)",
@@ -263,8 +271,24 @@ async fn t_f002_mysql_daemon_principals_are_atomic() {
         .unwrap_or_else(|_| panic!("failed to remove the principals fixture row"));
     assert_eq!(removed.rows_affected(), 1);
     store.initialize_daemon_principals().await.unwrap();
-    let initialized = read_fixture_principals(&mut fixture).await;
+    let mut initialized = read_fixture_principals(&mut fixture).await;
     assert_initialized_principals(&initialized, initial_state.owner_uid);
+
+    let deactivated = sqlx::query(
+        "UPDATE principals SET state = 'inactive', created_at_ms = ? WHERE principal_id = ?",
+    )
+    .bind(FIXTURE_CREATED_AT_MS)
+    .bind(CONNECT_OBSERVER_PRINCIPAL)
+    .execute(&mut fixture)
+    .await
+    .unwrap_or_else(|_| panic!("failed to update the principals fixture"));
+    assert_eq!(deactivated.rows_affected(), 1);
+    let observer = initialized
+        .iter_mut()
+        .find(|(id, ..)| id == CONNECT_OBSERVER_PRINCIPAL)
+        .unwrap();
+    observer.3 = "inactive".to_owned();
+    observer.4 = FIXTURE_CREATED_AT_MS;
     store.shutdown().await.unwrap();
 
     let mut reopened = MySqlProjectStore::connect(options, Arc::new(NoopCutpointObserver))
@@ -319,6 +343,7 @@ fn assert_initialized_principals(rows: &[FixturePrincipalRow], owner_uid: u32) {
             (local.as_str(), "user", local.as_str(), "active"),
         ]
     );
+    assert!(rows.windows(2).all(|pair| pair[0].4 == pair[1].4));
 }
 
 async fn assert_principal_initialization_preserves_recovery(
