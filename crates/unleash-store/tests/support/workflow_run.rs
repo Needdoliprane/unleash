@@ -1,6 +1,6 @@
 //! Sources publiées communes aux bancs Store et IPC du run.
 
-#[expect(
+#[allow(
     dead_code,
     reason = "La fixture de workflow est partagée par plusieurs suites"
 )]
