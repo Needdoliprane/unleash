@@ -156,7 +156,9 @@ impl<'a> Analysis<'a> {
     }
 
     fn guard(&mut self, guard: &'a Guard, pointer: &str) {
-        for_each_guard_path(guard, pointer, &mut |_, path, pointer| self.path(path, pointer));
+        for_each_guard_path(guard, pointer, &mut |_, path, pointer| {
+            self.path(path, pointer)
+        });
     }
 
     fn path(&mut self, path: &'a ProjectionPath, pointer: String) {

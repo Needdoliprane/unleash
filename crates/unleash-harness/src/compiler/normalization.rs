@@ -5,7 +5,8 @@ use thiserror::Error;
 use unleash_domain::Sha256Digest;
 
 use crate::ast::{
-    Binding, DecodeError, Definition, Guard, GuardOp, Node, NodeKind, NodeKindName, TaskType, decode,
+    Binding, DecodeError, Definition, Guard, GuardOp, Node, NodeKind, NodeKindName, TaskType,
+    decode,
 };
 use crate::profile::Profile;
 use crate::values::{Identifier, Scalar, Version, VersionRef};
@@ -215,9 +216,10 @@ fn first_incompatible_result_status(guard: &Guard) -> Option<CompilationDiagnost
                     values.iter().any(|value| !matches!(value, Scalar::Text(_)))
                 }
                 Guard::Lt { .. } | Guard::Lte { .. } | Guard::Gt { .. } | Guard::Gte { .. } => true,
-                Guard::Exists { .. } | Guard::All { .. } | Guard::Any { .. } | Guard::Not { .. } => {
-                    false
-                }
+                Guard::Exists { .. }
+                | Guard::All { .. }
+                | Guard::Any { .. }
+                | Guard::Not { .. } => false,
             };
             if incompatible {
                 diagnostic = Some(CompilationDiagnostic::IncompatibleResultStatus {
