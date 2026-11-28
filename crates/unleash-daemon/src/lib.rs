@@ -43,6 +43,8 @@ mod terminal_service;
 pub mod worker_launch;
 #[cfg(test)]
 mod worker_shutdown_tests;
+mod workflow_validation_catalogue;
+mod workflow_validation_service;
 
 pub use auth::{AuthVerifierPort, AuthenticatedSession, Capability, PeerUidAuthVerifier};
 pub use config::{DaemonConfig, PostCommitAction, PostCommitHook, StoreOverrides};

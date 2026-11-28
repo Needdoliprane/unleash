@@ -4,16 +4,18 @@ use std::collections::HashSet;
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::Value;
-use unleash_domain::{ProjectId, Revision, Sha256Digest, TimestampMs};
+use unleash_domain::{ActorId, ProjectId, Revision, Sha256Digest, TimestampMs};
 use unleash_protocol::{
-    CommandEnvelope, ReasonCode, ReceiptState, ValidateWorkflowDraftPayload,
-    WorkflowValidationProjection, canonicalize_to_vec, parse_json_value_strict,
+    CommandEnvelope, CommandReceipt, ReasonCode, ReceiptState, ValidateWorkflowDraftPayload,
+    WorkflowValidationProjection, canonicalize_to_vec, compute_command_digest_v2,
+    parse_json_value_strict,
     workflow_validation::{WorkflowCatalogueSnapshotRef, WorkflowValidationStatus},
 };
 use uuid::Uuid;
 
 use crate::commands::{
-    AggregateKind, CommandMutation, CommitCommandRequest, CommitOutcome, ensure_creation_rev,
+    AggregateKind, CommandMutation, CommitCommandRequest, CommitOutcome, classify_command_replay,
+    ensure_creation_rev, read_daemon_state_conn,
 };
 use crate::objects::{
     PreparedObjectHandle, PublishObjectReferenceRequest, has_owned_preparation_pin,
@@ -277,6 +279,31 @@ fn read_report_conn(
 }
 
 impl UnleashStore {
+    /// Recherche le reçu exact d'une validation avant la lecture du brouillon ou du catalogue.
+    /// `actor` et `allowed_projects` proviennent de la session autorisée par le daemon.
+    /// # Errors
+    /// Refuse une identité ou une portée incohérente, une lignée périmée, un autre digest
+    /// pour la même clé de commande ou une réponse tombstonée.
+    pub fn lookup_workflow_validation_command(
+        &self,
+        envelope: &CommandEnvelope,
+        actor: &ActorId,
+        allowed_projects: Option<&HashSet<ProjectId>>,
+    ) -> Result<Option<CommandReceipt>, StoreError> {
+        let project = envelope
+            .project_id
+            .ok_or_else(|| invalid("ValidateWorkflowDraft requiert project_id"))?;
+        authorize_project(project, allowed_projects)?;
+        if envelope.command_type != COMMAND || envelope.aggregate_id.is_nil() {
+            return Err(invalid("Identité de commande de validation incohérente"));
+        }
+        let digest = compute_command_digest_v2(envelope)?;
+        self.read_snapshot(|conn, _| {
+            let daemon = read_daemon_state_conn(conn)?;
+            classify_command_replay(conn, &daemon, actor, envelope, digest)
+        })
+    }
+
     /// Retient le rapport valide, les octets CAS préparés et le reçu dans une seule transaction.
     ///
     /// Le producteur prépare le pin pour le type `WorkflowValidationReport` et l'UUID du
