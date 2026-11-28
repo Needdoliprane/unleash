@@ -924,7 +924,7 @@ fn admit_task_with_published_entry_skill(
     let invocation = queue_published_entry_task(&fixture, &caller, role_level);
     let admission = admit_workflow_invocation(&fixture, invocation);
 
-    skill["version"] = json!(2);
+    *skill.get_mut("version").unwrap() = json!(2);
     let later_hash = workflow_run::publish_scoped_fixture_version(
         &fixture,
         caller.actor_id.as_str(),
