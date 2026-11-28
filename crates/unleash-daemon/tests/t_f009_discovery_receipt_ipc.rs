@@ -13,8 +13,8 @@ use unleash_protocol::{
     QueryEnvelope, ReasonCode, ReceiptState, canonicalize_to_vec,
 };
 use unleash_store::{
-    AggregateKind, CallerAuthority, CallerRole, CommandMutation, CommitCommandRequest, StoreConfig,
-    StoreError, SubjectKind, SubjectStatus, UnleashStore, WriteCriticality,
+    AggregateKind, CallerAuthority, CallerRole, CommandMutation, CommitCommandRequest, CommitOutcome,
+    StoreConfig, StoreError, SubjectKind, SubjectStatus, UnleashStore, WriteCriticality,
 };
 use unleash_testkit::local_test_dir;
 use uuid::Uuid;
@@ -665,6 +665,112 @@ async fn t_f009_005_reads_retained_discovery_receipt_in_blocks()
     Ok(())
 }
 
+// T-F009-005 / REQ-KNOW-004. Les deux lectures utilisent le même Store.
+#[tokio::test]
+async fn t_f009_005_hides_next_receipt_block_after_project_suspension()
+-> Result<(), Box<dyn std::error::Error>> {
+    let data = local_test_dir("f009-receipt-scope")?;
+    let rendezvous = local_test_dir("f009-receipt-scope-rdv")?;
+    let config = discovery_config(data.path(), rendezvous.path())?;
+    let project = ProjectId::from_u128(0xf009_9010);
+    let (daemon, mut client) = start(config).await;
+    let intent = declare_registry_intent(&mut client, project).await?;
+    let (discover, scope) = discover_project_registry(&client, project, &intent);
+    let search = client.send_command(&discover).await?;
+    assert_eq!(search.state, ReceiptState::Completed);
+    let (query_id, catalog_revision) =
+        read_empty_registry_page(&mut client, project, &intent, &search, &scope).await?;
+    let decision = creation_decision(&client, project, &intent, query_id, catalog_revision);
+    let recorded = client.send_command(&decision).await?;
+    assert_eq!(recorded.state, ReceiptState::Completed);
+    assert_eq!(recorded.aggregate_id, decision.aggregate_id);
+    let receipt_id: Uuid = recorded
+        .result_ref
+        .as_deref()
+        .ok_or("UUID F009 attendu")?
+        .parse()?;
+    drop(client);
+    daemon
+        .shutdown_graceful("F009 reçu créé avant restriction")
+        .await?;
+    drop(daemon);
+
+    let store_config = StoreConfig::new(data.path());
+    let operator = ActorId::new("fixture:f009-receipt-scope-operator")?;
+    tokio::task::spawn_blocking(move || {
+        let store = UnleashStore::open(store_config)?;
+        let result = assert_receipt_hidden_after_suspension(
+            &store,
+            project,
+            intent.aggregate_id,
+            receipt_id,
+            operator,
+        );
+        store.shutdown()?;
+        result
+    })
+    .await??;
+    Ok(())
+}
+
+fn assert_receipt_hidden_after_suspension(
+    store: &UnleashStore,
+    project: ProjectId,
+    intent_id: Uuid,
+    receipt_id: Uuid,
+    operator: ActorId,
+) -> Result<(), StoreError> {
+    let (actor, caller) = discovery_scope_actors(store, project, intent_id, operator)?;
+    let artifact = store
+        .get_discovery_receipt_snapshot(&actor, project, &receipt_id.to_string())?
+        .value
+        .artifact;
+    let first = store
+        .read_discovery_receipt_block_snapshot(&actor, project, artifact, 0, 1)?
+        .value;
+    assert_eq!(first.bytes.as_slice(), b"{");
+    let next_offset = first
+        .next_offset_bytes
+        .ok_or_else(|| StoreError::InvariantViolation("Offset suivant attendu".to_owned()))?;
+    assert_eq!(next_offset, 1);
+
+    let outcome = change_actor_scope(
+        store,
+        &caller,
+        actor.as_str(),
+        Some(project),
+        0xf009_9070,
+        ActorScopeTransition::Suspend,
+    )?;
+    let CommitOutcome::Committed(suspension) = outcome else {
+        return Err(StoreError::InvariantViolation(
+            "Nouveau reçu de suspension attendu".to_owned(),
+        ));
+    };
+    assert_eq!(suspension.state, ReceiptState::Completed);
+    let state = store
+        .get_subject_suspension(
+            SubjectKind::Actor,
+            actor.as_str(),
+            "project",
+            &project.to_string(),
+        )?
+        .ok_or_else(|| {
+            StoreError::InvariantViolation("Suspension du projet introuvable".to_owned())
+        })?;
+    assert_eq!(state.status, SubjectStatus::Suspended);
+    assert_eq!(state.revision, suspension.new_revision);
+    assert_eq!(state.acted_by_actor, caller.actor_id.as_str());
+
+    let second =
+        store.read_discovery_receipt_block_snapshot(&actor, project, artifact, next_offset, 1);
+    assert!(
+        matches!(&second, Err(StoreError::NotFound(_))),
+        "le bloc suivant doit être masqué, résultat {second:?}"
+    );
+    Ok(())
+}
+
 fn assert_canonical_discovery_receipt(
     bytes: &[u8],
     receipt_id: Uuid,
@@ -1199,6 +1305,19 @@ fn restore_discovery_actor_access(
     intent_id: Uuid,
     operator: ActorId,
 ) -> Result<Value, StoreError> {
+    let (actor, caller) = discovery_scope_actors(store, project, intent_id, operator)?;
+    let project_scope =
+        restore_actor_scope(store, &caller, actor.as_str(), Some(project), 0xf009_6070)?;
+    let global_scope = restore_actor_scope(store, &caller, actor.as_str(), None, 0xf009_6080)?;
+    Ok(json!([global_scope, project_scope]))
+}
+
+fn discovery_scope_actors(
+    store: &UnleashStore,
+    project: ProjectId,
+    intent_id: Uuid,
+    operator: ActorId,
+) -> Result<(ActorId, CallerAuthority), StoreError> {
     let subject_id: String = store.read_snapshot(|conn, _| {
         conn.query_row(
             "SELECT p.actor_id FROM work_intents i
@@ -1209,17 +1328,16 @@ fn restore_discovery_actor_access(
         )
         .map_err(StoreError::from)
     })?;
-    assert_ne!(subject_id, operator.as_str());
+    let actor =
+        ActorId::new(subject_id).map_err(|error| StoreError::InvariantViolation(error.to_string()))?;
+    assert_ne!(actor, operator);
     store.register_principal(operator.as_str(), "user", operator.as_str())?;
     let caller = CallerAuthority {
         actor_id: operator,
         role: CallerRole::HumanOperator,
     };
 
-    let project_scope =
-        restore_actor_scope(store, &caller, &subject_id, Some(project), 0xf009_6070)?;
-    let global_scope = restore_actor_scope(store, &caller, &subject_id, None, 0xf009_6080)?;
-    Ok(json!([global_scope, project_scope]))
+    Ok((actor, caller))
 }
 
 fn restore_actor_scope(
@@ -1229,66 +1347,23 @@ fn restore_actor_scope(
     project: Option<ProjectId>,
     command_base: u128,
 ) -> Result<Value, StoreError> {
-    let (scope_kind, scope_id) = match project {
-        Some(project) => ("project", project.to_string()),
-        None => ("global", "global".to_owned()),
-    };
-    let authority_generation = store.active_authority_generation()?;
-    let aggregate_id = Uuid::from_u128(command_base + 2);
-    let commit = |command_type: &str, id, expected_revision, mutation| {
-        store.commit_command(CommitCommandRequest {
-            actor_id: caller.actor_id.clone(),
-            envelope: CommandEnvelope {
-                protocol_version: ProtocolVersion,
-                request_id: RequestId::from_u128(id),
-                command_id: CommandId::from_u128(id),
-                authority_generation,
-                actor_ref: Some(caller.actor_id.as_str().to_owned()),
-                project_id: project,
-                aggregate_id,
-                expected_revision,
-                command_type: command_type.to_owned(),
-                payload: serde_json::Map::new(),
-            },
-            target_aggregate: AggregateKind::SubjectSuspension,
-            operation_id: None,
-            receipt_state: ReceiptState::Completed,
-            result_ref: None,
-            retention_days_override: None,
-            fence_assertion: None,
-            mutation,
-            events: Vec::new(),
-            capacity_reservations: Vec::new(),
-            budget_reservations: Vec::new(),
-        })
-    };
-    let suspended = commit(
-        "SuspendSubject",
+    let suspended = change_actor_scope(
+        store,
+        caller,
+        subject_id,
+        project,
         command_base,
-        Revision::INITIAL,
-        CommandMutation::SuspendSubject {
-            subject_kind: SubjectKind::Actor,
-            subject_id: subject_id.to_owned(),
-            scope_kind: scope_kind.to_owned(),
-            scope_id: scope_id.clone(),
-            reason: "Suspension de la fixture F009".to_owned(),
-            caller: caller.clone(),
-            guard_propagated: false,
-        },
+        ActorScopeTransition::Suspend,
     )?;
-    let resumed = commit(
-        "ResumeSubject",
-        command_base + 1,
-        suspended.receipt().new_revision,
-        CommandMutation::ResumeSubject {
-            subject_kind: SubjectKind::Actor,
-            subject_id: subject_id.to_owned(),
-            scope_kind: scope_kind.to_owned(),
-            scope_id: scope_id.clone(),
-            reason: "Rétablissement de la fixture F009".to_owned(),
-            caller: caller.clone(),
-        },
+    let resumed = change_actor_scope(
+        store,
+        caller,
+        subject_id,
+        project,
+        command_base,
+        ActorScopeTransition::Resume(suspended.receipt().new_revision),
     )?;
+    let (scope_kind, scope_id) = actor_scope(project);
     let restored = store
         .get_subject_suspension(SubjectKind::Actor, subject_id, scope_kind, &scope_id)?
         .ok_or_else(|| StoreError::InvariantViolation("Sujet rétabli introuvable".to_owned()))?;
@@ -1300,4 +1375,84 @@ fn restore_actor_scope(
         "scope_id": scope_id,
         "scope_kind": scope_kind,
     }))
+}
+
+fn actor_scope(project: Option<ProjectId>) -> (&'static str, String) {
+    match project {
+        Some(project) => ("project", project.to_string()),
+        None => ("global", "global".to_owned()),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ActorScopeTransition {
+    Suspend,
+    Resume(Revision),
+}
+
+fn change_actor_scope(
+    store: &UnleashStore,
+    caller: &CallerAuthority,
+    subject_id: &str,
+    project: Option<ProjectId>,
+    command_base: u128,
+    transition: ActorScopeTransition,
+) -> Result<CommitOutcome, StoreError> {
+    let (scope_kind, scope_id) = actor_scope(project);
+    let (command_type, id, expected_revision, mutation) = match transition {
+        ActorScopeTransition::Suspend => (
+            "SuspendSubject",
+            command_base,
+            Revision::INITIAL,
+            CommandMutation::SuspendSubject {
+                subject_kind: SubjectKind::Actor,
+                subject_id: subject_id.to_owned(),
+                scope_kind: scope_kind.to_owned(),
+                scope_id,
+                reason: "Suspension de la fixture F009".to_owned(),
+                caller: caller.clone(),
+                guard_propagated: false,
+            },
+        ),
+        ActorScopeTransition::Resume(expected_revision) => (
+            "ResumeSubject",
+            command_base + 1,
+            expected_revision,
+            CommandMutation::ResumeSubject {
+                subject_kind: SubjectKind::Actor,
+                subject_id: subject_id.to_owned(),
+                scope_kind: scope_kind.to_owned(),
+                scope_id,
+                reason: "Rétablissement de la fixture F009".to_owned(),
+                caller: caller.clone(),
+            },
+        ),
+    };
+    let authority_generation = store.active_authority_generation()?;
+    let aggregate_id = Uuid::from_u128(command_base + 2);
+    store.commit_command(CommitCommandRequest {
+        actor_id: caller.actor_id.clone(),
+        envelope: CommandEnvelope {
+            protocol_version: ProtocolVersion,
+            request_id: RequestId::from_u128(id),
+            command_id: CommandId::from_u128(id),
+            authority_generation,
+            actor_ref: Some(caller.actor_id.as_str().to_owned()),
+            project_id: project,
+            aggregate_id,
+            expected_revision,
+            command_type: command_type.to_owned(),
+            payload: serde_json::Map::new(),
+        },
+        target_aggregate: AggregateKind::SubjectSuspension,
+        operation_id: None,
+        receipt_state: ReceiptState::Completed,
+        result_ref: None,
+        retention_days_override: None,
+        fence_assertion: None,
+        mutation,
+        events: Vec::new(),
+        capacity_reservations: Vec::new(),
+        budget_reservations: Vec::new(),
+    })
 }
