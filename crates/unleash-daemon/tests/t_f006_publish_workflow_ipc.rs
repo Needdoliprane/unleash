@@ -553,10 +553,17 @@ fn fixture_contract_profile() -> (Value, Value, Value, Value) {
     (input, output, contract, profile)
 }
 
+#[derive(Clone, Copy)]
+enum FixtureSkillContract {
+    Embedded,
+    LegacyProfile,
+}
+
 fn publish_contract_fixture(
     fixture: &workflow_run::Fixture,
     actor: &ActorId,
-) -> (Vec<u8>, Vec<u8>) {
+    entry_contract: FixtureSkillContract,
+) -> (Value, Value, [Value; 2]) {
     let owner = PROJECT.to_string();
     let project = json!({"kind": "project", "owner_id": PROJECT});
     let global = json!({"kind": "global", "owner_id": null});
@@ -576,20 +583,23 @@ fn publish_contract_fixture(
         "scope_policy": {"worktree_required": false}
     });
     let (input, output, contract, profile) = fixture_contract_profile();
-    let skill = json!({
+    let mut skill = json!({
         "schema_version": "unleash.skill.v1",
         "skill_id": "skill.publication",
         "version": 2,
         "scope": project,
         "input_schema": input,
         "output_schema": output,
-        "contract": contract,
         "requested_capabilities": [],
         "tools": [],
         "resources": [],
         "acl": {"requested_grants": []},
         "evaluation_policy": {"judge_policy": "none"}
     });
+    match entry_contract {
+        FixtureSkillContract::Embedded => skill["contract"] = contract,
+        FixtureSkillContract::LegacyProfile => skill["contract_profile"] = contract_ref,
+    }
 
     let publish = |kind: &str,
                    id: &str,
@@ -644,15 +654,16 @@ fn publish_contract_fixture(
         &profile,
     );
     assert_eq!(expected.get("content_hash"), homonym.get("content_hash"));
-    let manifest = |contract| {
-        canonicalize_to_vec(&json!({
-            "schema_version": 1,
-            "profiles": [WorkflowValidationProfile::V1],
-            "versions": [contract, role, skill],
-        }))
-        .expect("manifeste canonique de fixture")
-    };
-    (manifest(expected), manifest(homonym))
+    (role, skill, [expected, homonym])
+}
+
+fn publication_catalogue(versions: &[Value]) -> Vec<u8> {
+    canonicalize_to_vec(&json!({
+        "schema_version": 1,
+        "profiles": [WorkflowValidationProfile::V1],
+        "versions": versions,
+    }))
+    .expect("manifeste canonique de fixture")
 }
 
 fn submit_fixture_publication(
@@ -682,33 +693,31 @@ fn submit_fixture_publication(
         .map(|outcome| outcome.receipt().clone())
 }
 
-#[test]
-fn t_f006_009_publishes_the_exact_contract_from_the_retained_catalogue() {
-    let data = local_test_dir("f006-publish-contract").expect("données SQLite de fixture");
-    let actor = ActorId::new(format!("uid:{}", effective_uid())).expect("acteur local de fixture");
-    let config = fixture_store_config(data.path());
-    let (fixture, _, caller) =
-        workflow_run::prepare(config, actor.clone(), AgentLevel::N, |_, _, _| {});
-    let store = &fixture.store;
+fn seed_contract_draft(store: &UnleashStore, actor: &ActorId) -> (Sha256Digest, Vec<u8>) {
     let definition = definition_with_local_contract();
     let text = serde_json::to_string_pretty(&definition).expect("texte du workflow v1");
     let normalized = canonicalize_to_vec(&definition).expect("octets JCS exacts");
     let decoded = unleash_harness::ast::decode(&normalized).expect("workflow v1 de fixture valide");
     assert_eq!(decoded.workflow_id().as_str(), WORKFLOW_ID);
-    seed_project_and_draft(store, &actor, &text);
-    let (exact, wrong_scope) = publish_contract_fixture(&fixture, &actor);
+    seed_project_and_draft(store, actor, &text);
+    (Sha256Digest::from_bytes(text.as_bytes()), normalized)
+}
 
-    let digest = Sha256Digest::from_bytes(&normalized);
-    let report = WorkflowValidationProjection {
+fn contract_fixture_report(
+    draft_digest: Sha256Digest,
+    normalized: &[u8],
+    manifest: &[u8],
+) -> WorkflowValidationProjection {
+    WorkflowValidationProjection {
         schema_version: 1,
         project_id: PROJECT,
         validation_report_id: REPORT,
         draft_id: DRAFT,
         draft_revision: Revision::new(1),
-        draft_digest: Sha256Digest::from_bytes(text.as_bytes()),
+        draft_digest,
         catalogue_snapshot_ref: WorkflowCatalogueSnapshotRef {
             schema_version: 1,
-            digest: Sha256Digest::from_bytes(&exact),
+            digest: Sha256Digest::from_bytes(manifest),
         },
         compiler_version: env!("CARGO_PKG_VERSION").to_owned(),
         workflow_profile: Some(WorkflowValidationProfile::V1),
@@ -722,8 +731,24 @@ fn t_f006_009_publishes_the_exact_contract_from_the_retained_catalogue() {
             max_concurrent_action_executions: 0,
         }),
         required_capabilities: Some(Vec::new()),
-        normalized_digest: Some(digest),
-    };
+        normalized_digest: Some(Sha256Digest::from_bytes(normalized)),
+    }
+}
+
+#[test]
+fn t_f006_009_publishes_the_exact_contract_from_the_retained_catalogue() {
+    let data = local_test_dir("f006-publish-contract").expect("données SQLite de fixture");
+    let actor = ActorId::new(format!("uid:{}", effective_uid())).expect("acteur local de fixture");
+    let config = fixture_store_config(data.path());
+    let (fixture, _, caller) =
+        workflow_run::prepare(config, actor.clone(), AgentLevel::N, |_, _, _| {});
+    let store = &fixture.store;
+    let (draft_digest, normalized) = seed_contract_draft(store, &actor);
+    let (role, skill, [contract, homonym]) =
+        publish_contract_fixture(&fixture, &actor, FixtureSkillContract::Embedded);
+    let exact = publication_catalogue(&[contract, role.clone(), skill.clone()]);
+    let wrong_scope = publication_catalogue(&[homonym, role, skill]);
+    let report = contract_fixture_report(draft_digest, &normalized, &exact);
     let other_report = WorkflowValidationProjection {
         validation_report_id: Uuid::from_u128(0x6924),
         catalogue_snapshot_ref: WorkflowCatalogueSnapshotRef {
@@ -754,9 +779,50 @@ fn t_f006_009_publishes_the_exact_contract_from_the_retained_catalogue() {
     let published = submit_fixture_publication(store, &caller, &report, 0x6925)
         .expect("le rôle, le skill d'entrée et le profil global épinglé sont exacts");
     assert_eq!(published.state, ReceiptState::Completed);
-    assert_publication_event(store, &published, digest);
+    assert_publication_event(store, &published, Sha256Digest::from_bytes(&normalized));
     fixture
         .store
         .shutdown()
         .expect("fermer le Store du témoin de catalogue");
+}
+
+#[test]
+fn t_f006_009_refuses_publication_without_the_role_contract_in_the_catalogue() {
+    let data = local_test_dir("f006-publish-missing-contract").expect("données SQLite de fixture");
+    let actor = ActorId::new(format!("uid:{}", effective_uid())).expect("acteur local de fixture");
+    let config = fixture_store_config(data.path());
+    let (fixture, _, caller) =
+        workflow_run::prepare(config, actor.clone(), AgentLevel::N, |_, _, _| {});
+    let store = &fixture.store;
+    let (draft_digest, normalized) = seed_contract_draft(store, &actor);
+    let (role, skill, _) =
+        publish_contract_fixture(&fixture, &actor, FixtureSkillContract::LegacyProfile);
+    let manifest = publication_catalogue(&[role, skill]);
+    let report = contract_fixture_report(draft_digest, &normalized, &manifest);
+    record_report_fixture(store, &actor, 0x6931, &report, manifest, &normalized);
+
+    let command_id = 0x6932;
+    let refusal = submit_fixture_publication(store, &caller, &report, command_id);
+    assert!(
+        matches!(&refusal, Err(StoreError::EvidenceUnavailable(_))),
+        "le profil épinglé est publié mais absent du catalogue retenu : {refusal:?}"
+    );
+    assert!(matches!(
+        store.inspect_command_receipt(&actor, CommandId::from_u128(command_id)),
+        Err(StoreError::NotFound(_))
+    ));
+    let publications: i64 = store
+        .read_snapshot(|db, _| {
+            Ok(db.query_row(
+                "SELECT COUNT(*) FROM workflow_publication_versions WHERE workflow_id = ?1",
+                [WORKFLOW_ID],
+                |row| row.get(0),
+            )?)
+        })
+        .expect("relire les publications V028 de la fixture");
+    assert_eq!(publications, 0);
+    fixture
+        .store
+        .shutdown()
+        .expect("fermer le Store du témoin de refus");
 }
