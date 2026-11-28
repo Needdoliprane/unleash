@@ -129,10 +129,8 @@ fn t_f005_001_worker_requires_objects_in_v3_skill_permit() {
         &["wire_version", "binding", "workflow_task", "entry_skill"],
     );
     let mut positional_skill = nominal.clone();
-    *positional_skill.get_mut("entry_skill").unwrap() = positional_fields(
-        nominal.get("entry_skill").unwrap(),
-        &["pin", "bundle_json"],
-    );
+    *positional_skill.get_mut("entry_skill").unwrap() =
+        positional_fields(nominal.get("entry_skill").unwrap(), &["pin", "bundle_json"]);
     let mut positional_pin = nominal;
     *positional_pin.pointer_mut("/entry_skill/pin").unwrap() = positional_fields(
         &pin,
