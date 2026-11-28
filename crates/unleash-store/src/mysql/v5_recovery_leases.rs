@@ -35,7 +35,7 @@ pub(super) async fn qualify(
         .map(str::trim)
         .filter(|statement| !statement.is_empty())
         .collect();
-    let [journal_ddl, fences_ddl, leases_ddl] = definitions.as_slice() else {
+    let &[journal_ddl, fences_ddl, leases_ddl] = definitions.as_slice() else {
         return Err(interrupted());
     };
     if !journal {
@@ -114,7 +114,10 @@ pub(super) async fn qualify(
     Ok(())
 }
 
-async fn create_table(connection: &mut MySqlConnection, ddl: &str) -> Result<(), StoreError> {
+async fn create_table(
+    connection: &mut MySqlConnection,
+    ddl: &'static str,
+) -> Result<(), StoreError> {
     sqlx::raw_sql(ddl)
         .execute(connection)
         .await
