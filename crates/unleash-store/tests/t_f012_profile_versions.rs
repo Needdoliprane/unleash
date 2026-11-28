@@ -1691,8 +1691,8 @@ fn seed_opaque_profile(store: &UnleashStore) {
 fn opaque_profile_row(store: &UnleashStore) -> Vec<rusqlite::types::Value> {
     store
         .read_snapshot(|conn, _| {
-            let mut statement = conn
-                .prepare("SELECT * FROM provider_profiles WHERE profile_version_ref = ?1")?;
+            let mut statement =
+                conn.prepare("SELECT * FROM provider_profiles WHERE profile_version_ref = ?1")?;
             let count = statement.column_count();
             Ok(statement.query_row([OPAQUE_PROFILE_REF], |row| {
                 (0..count)
@@ -1781,7 +1781,10 @@ fn t_f012_002_current_schema_retains_opaque_profile_and_probe_links_after_reopen
         context_before.context.profile.profile_version_ref,
         OPAQUE_PROFILE_REF
     );
-    assert_eq!(context_before.context.preparation.requested_profile_id, "historical-id");
+    assert_eq!(
+        context_before.context.preparation.requested_profile_id,
+        "historical-id"
+    );
     let before = opaque_profile_row(&store);
     store.shutdown().unwrap();
     let store = UnleashStore::open(config).unwrap();
