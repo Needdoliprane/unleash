@@ -3,25 +3,26 @@
 
 use std::future::{Future, poll_fn};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::Duration;
 
 use sqlx::{Connection, MySqlConnection};
 use tokio::net::UnixListener;
-use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Instant, timeout};
-use unleash_domain::StopOutcome;
+use unleash_client::{ClientConfig, EventStreamReader};
+use unleash_domain::{Sequence, StopOutcome};
 use unleash_platform::{ADMIN_PROOF_FILENAME, AuthorityLock, PlatformError};
+use unleash_protocol::{ClientKind, SubscribeEventsRequest};
 use unleash_store::NoopCutpointObserver;
 use unleash_store::mysql::MySqlProjectStore;
 use unleash_testkit::local_test_dir;
 
 use super::{FixtureAuthority, RunningFixture, recover};
-use crate::auth::AdministrativeAuthVerifier;
 use crate::daemon::mysql_recovery_entry_tests::open_fixture;
 use crate::executors::{DrainReport, ExecutorDrainPort, RendezvousExecutorController};
-use crate::ipc::{MySqlSocketState, SocketAccess, SocketBackend, StopRequest, spawn_accept_loop};
+use crate::ipc::{MySqlSocketState, SocketBackend, StopRequest, spawn_accept_loop};
 use crate::{DaemonConfig, DaemonError, StorageBackend};
 
 const BUDGET: Duration = Duration::from_millis(40);
@@ -56,17 +57,9 @@ async fn fixture_owner(config: DaemonConfig, mut store: MySqlProjectStore) -> Ru
     let ready = recover(&mut store, &authority.boot, &config, &mut reply)
         .await
         .unwrap();
-    let mode = Arc::new(RwLock::new(ready.mode));
     let (listener, socket, proof) = authority.publish().await.unwrap();
-    let verifier = Arc::new(AdministrativeAuthVerifier {
-        inner: config.auth_verifier,
-        expected: proof.clone(),
-    });
-    let state = Arc::new(MySqlSocketState {
-        access: SocketAccess::new(verifier, config.max_connections),
-        ready,
-        store: AsyncMutex::new(store),
-    });
+    let state = Arc::new(MySqlSocketState::new(&config, &proof, ready, store));
+    let mode = Arc::clone(&state.mode);
     let connections = Arc::new(Mutex::new(Vec::new()));
     let accept = spawn_accept_loop(
         UnixListener::from_std(listener).unwrap(),
@@ -210,6 +203,103 @@ async fn t_f002_mysql_shutdown_bounds_queued_list_and_retains_authority() {
             "executor drain received a fresh budget after expiry"
         );
     }
+}
+
+#[tokio::test]
+#[ignore = "requires a fresh, disposable TLS-enabled MySQL 8.4 fixture"]
+async fn t_f002_mysql_shutdown_cancels_queued_subscription_page() {
+    let directory = local_test_dir("f002-mysql-page").unwrap();
+    let data = directory.path().join("data");
+    let rendezvous = directory.path().join("rdv");
+    let config = DaemonConfig {
+        data_root: Some(data.clone()),
+        rendezvous_dir: Some(rendezvous.clone()),
+        storage_backend: StorageBackend::MySql,
+        ..DaemonConfig::default()
+    };
+    let (_, store, mut observer) = open_fixture().await;
+    let initial_writer = mysql_lock_owner(&mut observer).await.unwrap();
+    let owner = fixture_owner(config, store).await;
+    let socket = owner.endpoint.0.clone();
+    let proof = rendezvous.join(ADMIN_PROOF_FILENAME);
+    let release = queue_project_list(&owner).await;
+    let mut reader = EventStreamReader::subscribe(
+        &ClientConfig::new(socket.clone(), ClientKind::Cli, "f002-mysql-fixture"),
+        &SubscribeEventsRequest {
+            stream_id: owner.state.ready.stream_id,
+            after_sequence: Sequence::new(0),
+            project_id: None,
+            aggregate_id: None,
+            batch_limit: 1,
+        },
+    )
+    .await
+    .unwrap();
+    // On this current-thread runtime the server registers, then polls the first
+    // page against the held Store before yielding back to the fixture.
+    timeout(WATCHDOG, async {
+        while !owner.state.subscriptions.has_subscribers() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let (requests, receiver) = mpsc::channel(1);
+    let (ack, reply) = oneshot::channel();
+    let (stopped, report) = watch::channel(None);
+    requests
+        .send(StopRequest {
+            reason: "queued subscription page".into(),
+            drain_timeout_override: None,
+            ack: Some(ack),
+        })
+        .await
+        .unwrap();
+    drop(requests);
+    let coordinator = tokio::spawn(owner.wait_for_stop(receiver, stopped, BUDGET));
+    let mut read = std::pin::pin!(reader.next_frame());
+    let early = timeout(Duration::from_millis(500), &mut read).await;
+    let shutdown = timeout(WATCHDOG, reply).await.unwrap().unwrap();
+    let reported_early = report.borrow().is_some();
+    let endpoint_held = socket.exists() && proof.exists();
+    let os_held = matches!(
+        AuthorityLock::acquire_in(&rendezvous, &data),
+        Err(PlatformError::DaemonAlreadyRunning { .. }
+            | PlatformError::AuthorityAlreadyActive { .. })
+    );
+    let writer_while_held = mysql_lock_owner(&mut observer).await;
+
+    release.send(()).unwrap();
+    let (finished_while_held, frame) = match early {
+        Ok(frame) => (true, frame),
+        Err(_) => (false, timeout(WATCHDOG, read).await.unwrap()),
+    };
+    timeout(WATCHDOG, coordinator).await.unwrap().unwrap();
+    let writer_after_cleanup = mysql_lock_owner(&mut observer).await;
+    observer.close().await.unwrap();
+
+    assert!(
+        finished_while_held,
+        "queued subscription page outlived shutdown while the Store mutex was held"
+    );
+    assert!(matches!(frame, Ok(None)), "queued page produced {frame:?}");
+    assert!(matches!(
+        shutdown,
+        Err(DaemonError::InvalidConfiguration(_))
+    ));
+    assert!(!reported_early);
+    assert!(endpoint_held);
+    assert!(os_held);
+    assert_eq!(writer_while_held, Some(initial_writer));
+    assert_eq!(
+        report.borrow().as_ref().unwrap().outcome,
+        StopOutcome::Complete
+    );
+    assert!(!socket.exists() && !proof.exists());
+    assert_eq!(writer_after_cleanup, None);
+    let mut next = AuthorityLock::acquire_in(&rendezvous, &data).unwrap();
+    next.release().unwrap();
 }
 
 async fn queue_interrupted_and_held(

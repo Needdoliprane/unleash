@@ -12,14 +12,17 @@ use std::time::Duration;
 
 use sqlx::mysql::MySqlConnectOptions;
 use tokio::net::UnixListener;
-use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot, watch};
+use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
-use unleash_domain::{DaemonInstanceId, DaemonMode, IdGeneratorPort};
+use unleash_domain::{DaemonInstanceId, DaemonMode, IdGeneratorPort, Sequence};
 use unleash_platform::{AuthorityLock, current_boot_identity, effective_uid};
-use unleash_protocol::AdminProof;
+use unleash_protocol::{AdminProof, IpcError};
 use unleash_store::mysql::MySqlProjectStore;
-use unleash_store::{DaemonStateRow, NoopCutpointObserver, SequentialUuidGenerator, StoreError};
+use unleash_store::{
+    CommitCommandRequest, CommitOutcome, DaemonStateRow, NoopCutpointObserver, ReadEventsOutcome,
+    SequentialUuidGenerator, StoreError,
+};
 
 use super::recovery_entry::{RecoveryEntryStore, prepare_daemon_recovery};
 use super::{
@@ -28,11 +31,82 @@ use super::{
     remove_socket_and_proof, resolve_paths_and_acquire_lock_blocking,
 };
 use crate::auth::AdministrativeAuthVerifier;
+use crate::error::store_error_to_ipc_error;
 use crate::executors::{DrainReport, ExecutorDrainPort};
 use crate::ipc::{MySqlSocketState, SocketAccess, SocketBackend, StopRequest, spawn_accept_loop};
-use crate::{DaemonConfig, DaemonError, StorageBackend};
+use crate::{DaemonConfig, DaemonError, StorageBackend, SubscriptionHub};
 
 type StartupReply = oneshot::Sender<Result<DaemonStartOutcome, DaemonError>>;
+
+impl MySqlSocketState {
+    fn new(
+        config: &DaemonConfig,
+        proof: &AdminProof,
+        ready: DaemonStateRow,
+        store: MySqlProjectStore,
+    ) -> Self {
+        let verifier = Arc::new(AdministrativeAuthVerifier {
+            inner: Arc::clone(&config.auth_verifier),
+            expected: proof.clone(),
+        });
+        Self {
+            access: SocketAccess::new(verifier, config.max_connections),
+            mode: Arc::new(RwLock::new(ready.mode)),
+            ready,
+            store: AsyncMutex::new(store),
+            post_commit_hook: config.post_commit_hook.clone(),
+            in_flight_mutations: Semaphore::new(config.max_in_flight_mutations.max(1)),
+            subscriptions: SubscriptionHub::new(config.subscriber_queue_capacity),
+            subscriber_write_timeout: config.subscriber_write_timeout,
+        }
+    }
+
+    /// Commits a creation and publishes its retained event to active subscribers.
+    ///
+    /// # Cancellation
+    /// The socket owner drains this task before releasing the session. A client
+    /// that loses its reply can inspect the receipt with the original command ID.
+    pub(crate) async fn commit_project(
+        &self,
+        request: CommitCommandRequest,
+    ) -> Result<CommitOutcome, IpcError> {
+        let command = request.envelope.command_id;
+        // Keep commits and notifications ordered on the single writer. A subscriber
+        // registering after publication reads the same event during catch-up.
+        let mut store = self
+            .store_for_request()
+            .await
+            .map_err(|error| error.with_command_id(command))?;
+        let outcome = store
+            .commit_command(request)
+            .await
+            .map_err(|error| store_error_to_ipc_error(&error, Some(command)))?;
+        if let CommitOutcome::Committed(receipt) = &outcome
+            && self.subscriptions.has_subscribers()
+            && self.access.is_accepting()
+        {
+            let target = receipt.event_cursor;
+            let after = Sequence::new(target.sequence.as_u64().saturating_sub(1));
+            if let Ok(ReadEventsOutcome::Events { events, cursor }) =
+                store.read_events(target.stream_id, after, 1, None).await
+                && cursor == target
+                && let [event] = events.as_slice()
+                && event.command_id == Some(receipt.command_id)
+                && event.aggregate_id == receipt.aggregate_id
+            {
+                self.subscriptions.publish_events(&events);
+            } else {
+                // The receipt is committed. Subscribers can resume from their last cursor.
+                tracing::warn!(
+                    command_id = %receipt.command_id,
+                    "Relecture de l'événement MySQL indisponible pour les abonnés"
+                );
+                self.subscriptions.close_all();
+            }
+        }
+        Ok(outcome)
+    }
+}
 
 impl UnleashDaemon {
     /// Starts the private socket only after the fixture Store has committed recovery.
@@ -230,11 +304,8 @@ async fn start_owned(
             return Err(error.into());
         }
     };
-    let verifier = Arc::new(AdministrativeAuthVerifier {
-        inner: config.auth_verifier,
-        expected: proof.clone(),
-    });
-    let mode = Arc::new(RwLock::new(ready.mode));
+    let state = Arc::new(MySqlSocketState::new(&config, &proof, ready, store));
+    let mode = Arc::clone(&state.mode);
     let (_ready_tx, ready_rx) = watch::channel(Some(Ok(())));
     let (stopped_tx, stopped_rx) = watch::channel(None);
     let (stop_tx, stop_rx) = mpsc::channel(4);
@@ -243,20 +314,15 @@ async fn start_owned(
         socket_path: socket_path.clone(),
         data_root: authority.data_root.clone(),
         rendezvous_dir: authority.directory.clone(),
-        authority_generation: ready.authority_generation,
-        daemon_epoch: ready.daemon_epoch,
-        daemon_instance_id: ready.daemon_instance_id,
-        stream_id: ready.stream_id,
+        authority_generation: state.ready.authority_generation,
+        daemon_epoch: state.ready.daemon_epoch,
+        daemon_instance_id: state.ready.daemon_instance_id,
+        stream_id: state.ready.stream_id,
         mode: Arc::clone(&mode),
         ready_rx,
         stopped_rx,
         stop_tx,
     };
-    let state = Arc::new(MySqlSocketState {
-        access: SocketAccess::new(verifier, config.max_connections),
-        ready,
-        store: AsyncMutex::new(store),
-    });
     let connections = Arc::new(Mutex::new(Vec::new()));
     let accept = spawn_accept_loop(
         listener,
@@ -379,8 +445,9 @@ impl RunningFixture {
         &mut self,
         deadline: Instant,
     ) -> Result<(DrainReport, Option<DaemonError>), DaemonError> {
-        *self.mode.write().unwrap_or_else(PoisonError::into_inner) = DaemonMode::Draining;
         self.state.access.stop_accepting();
+        *self.mode.write().unwrap_or_else(PoisonError::into_inner) = DaemonMode::Draining;
+        self.state.subscriptions.close_all();
         let mut join_error = (&mut self.accept).await.err().map(|error| {
             DaemonError::InvalidConfiguration(format!("Arrêt acceptation MySQL : {error}"))
         });
