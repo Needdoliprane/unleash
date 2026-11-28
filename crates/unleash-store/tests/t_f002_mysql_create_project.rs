@@ -220,7 +220,12 @@ async fn t_f002_mysql_daemon_principals_are_atomic() {
     let mut fixture = MySqlConnection::connect_with(&options)
         .await
         .unwrap_or_else(|_| panic!("failed to connect to the principals fixture"));
-    let owner_uid = store.daemon_state().await.unwrap().owner_uid.wrapping_add(1);
+    let owner_uid = store
+        .daemon_state()
+        .await
+        .unwrap()
+        .owner_uid
+        .wrapping_add(1);
     let owner = sqlx::query("UPDATE mysql_project_ledger SET owner_uid = ? WHERE singleton = 1")
         .bind(owner_uid)
         .execute(&mut fixture)
