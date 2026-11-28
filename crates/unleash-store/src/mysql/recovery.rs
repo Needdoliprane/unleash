@@ -2,8 +2,8 @@ use chrono::{DateTime, Utc};
 use serde_json::{Map, Value};
 use sqlx::MySqlConnection;
 use unleash_domain::{
-    ClockPort, DaemonEpoch, DaemonInstanceId, DaemonMode, Revision, Sequence, TimestampMs,
-    transition_daemon_mode,
+    ActionId, ClockPort, DaemonEpoch, DaemonInstanceId, DaemonMode, Revision, Sequence,
+    TimestampMs, transition_daemon_mode,
 };
 use unleash_protocol::{
     EventCausation, EventCausationKind, EventEnvelope, MAX_WIRE_REVISION, Sensitivity,
@@ -16,10 +16,20 @@ use crate::{DaemonStateRow, StoreError, SystemUtcClock};
 
 pub(super) const RECOVERY_STARTED: &str = "DaemonRecoveryStarted";
 pub(super) const RECOVERY_READY: &str = "DaemonReady";
+pub(super) const ACTION_UNKNOWN: &str = "ActionOutcomeUnknown";
 
 enum RecoveryEvent {
-    Started { previous_mode: DaemonMode },
-    Ready { started_event_id: Uuid },
+    Started {
+        previous_mode: DaemonMode,
+    },
+    Ready {
+        started_event_id: Uuid,
+    },
+    ActionUnknown {
+        started_event_id: Uuid,
+        action_id: ActionId,
+        revision: Revision,
+    },
 }
 
 type DaemonRow = (
@@ -124,17 +134,9 @@ pub(super) async fn finish(
         });
     }
     require_current_start(connection, ledger, &state, started_event_id).await?;
-    let sequence = next_event_sequence(ledger.cursor.sequence)?;
     let previous_revision = advance_daemon_revision(&mut state)?;
     state.mode = transition_daemon_mode(state.mode, DaemonMode::Ready)?;
-    let event = recovery_event(
-        connection,
-        &state,
-        RecoveryEvent::Ready { started_event_id },
-        sequence,
-        SystemUtcClock.now_ms(),
-    )
-    .await?;
+    let now = SystemUtcClock.now_ms();
     sqlx::query(
         "UPDATE resource_leases SET state = 'suspect'
          WHERE authority_generation = ? AND state = 'held'",
@@ -143,8 +145,89 @@ pub(super) async fn finish(
     .execute(&mut *connection)
     .await
     .map_err(|_| unavailable("classification des baux en reprise"))?;
-    persist_transition(connection, ledger, &state, previous_revision, &event).await?;
+    let progress = classify_actions(connection, ledger, &state, started_event_id, now).await?;
+    let event = recovery_event(
+        connection,
+        &state,
+        RecoveryEvent::Ready { started_event_id },
+        next_event_sequence(progress.cursor.sequence)?,
+        now,
+    )
+    .await?;
+    persist_transition(connection, &progress, &state, previous_revision, &event).await?;
     Ok((state, event))
+}
+
+async fn classify_actions(
+    connection: &mut MySqlConnection,
+    ledger: &LedgerState,
+    state: &DaemonStateRow,
+    started_event_id: Uuid,
+    now: TimestampMs,
+) -> Result<LedgerState, StoreError> {
+    let authority = state.authority_generation.to_string();
+    let interrupted: Vec<(String, String, u64)> = sqlx::query_as(
+        "SELECT action_id, state, revision FROM actions WHERE authority_generation = ?
+         AND state IN ('dispatching','in_flight','cancel_requested') ORDER BY action_id FOR UPDATE",
+    )
+    .bind(&authority)
+    .fetch_all(&mut *connection)
+    .await
+    .map_err(|_| unavailable("lecture des actions interrompues"))?;
+    let mut progress = LedgerState {
+        cursor: ledger.cursor,
+        ..*ledger
+    };
+    for (id, previous_state, previous_revision) in interrupted {
+        let action_id: ActionId = id.parse()?;
+        if action_id.to_string() != id || previous_revision >= MAX_WIRE_REVISION {
+            return Err(StoreError::InvariantViolation(
+                "identité ou révision d'action MySQL invalide".into(),
+            ));
+        }
+        let revision = Revision::new(previous_revision + 1);
+        let updated = sqlx::query(
+            "UPDATE actions SET state = 'outcome_unknown', revision = ?
+             WHERE authority_generation = ? AND action_id = ? AND state = ? AND revision = ?",
+        )
+        .bind(revision.as_u64())
+        .bind(&authority)
+        .bind(&id)
+        .bind(previous_state)
+        .bind(previous_revision)
+        .execute(&mut *connection)
+        .await
+        .map_err(|_| unavailable("classification d'une action interrompue"))?;
+        if updated.rows_affected() != 1 {
+            return Err(StoreError::StaleFence {
+                message: "état ou révision de l'action MySQL divergents".into(),
+            });
+        }
+        sqlx::query(
+            "UPDATE budget_reservations SET state = 'unknown' WHERE action_id = ? AND state = 'held'",
+        )
+        .bind(&id)
+        .execute(&mut *connection)
+        .await
+        .map_err(|_| unavailable("classification des réservations de l'action"))?;
+        let sequence = next_event_sequence(progress.cursor.sequence)?;
+        let event = recovery_event(
+            connection,
+            state,
+            RecoveryEvent::ActionUnknown {
+                started_event_id,
+                action_id,
+                revision,
+            },
+            sequence,
+            now,
+        )
+        .await?;
+        append_event(connection, &event).await?;
+        advance_event_sequence(connection, &progress, sequence).await?;
+        progress.cursor.sequence = sequence;
+    }
+    Ok(progress)
 }
 
 async fn read_locked_daemon_state(
@@ -168,8 +251,8 @@ async fn require_current_start(
     state: &DaemonStateRow,
     started_event_id: Uuid,
 ) -> Result<(), StoreError> {
-    let row: Option<(u64, String, String)> = sqlx::query_as(
-        "SELECT sequence_number, causation_instance_id, envelope_json
+    let row: Option<(u64, String, String, i64)> = sqlx::query_as(
+        "SELECT sequence_number, causation_instance_id, envelope_json, recorded_at_ms
          FROM events WHERE stream_id = ? AND event_id = ? AND event_type = ?",
     )
     .bind(state.stream_id.to_string())
@@ -178,40 +261,64 @@ async fn require_current_start(
     .fetch_optional(connection)
     .await
     .map_err(|_| unavailable("lecture du début de reprise"))?;
-    let (sequence, instance, envelope) = row.ok_or_else(|| {
+    let (sequence, instance, envelope, recorded_at_ms) = row.ok_or_else(|| {
         StoreError::NotFound("début de reprise MySQL dans le flux courant".into())
     })?;
     let started: EventEnvelope = serde_json::from_str(&envelope).map_err(|_| {
         StoreError::InvariantViolation("événement de début de reprise MySQL invalide".into())
     })?;
     let current_instance = state.daemon_instance_id.to_string();
-    let payload_instance = started
-        .payload
-        .get("daemon_instance_id")
-        .and_then(Value::as_str);
     let payload_epoch = started.payload.get("daemon_epoch").and_then(Value::as_u64);
     if started.event_id != started_event_id
         || started.stream_id != state.stream_id
         || started.sequence.as_u64() != sequence
         || started.sequence > ledger.cursor.sequence
-        || started.event_type != RECOVERY_STARTED
         || started.aggregate_id != state.authority_generation.as_uuid()
         || started.aggregate_revision != state.revision
-        || started.project_id.is_some()
-        || started.command_id.is_some()
-        || started.causation.kind != EventCausationKind::External
         || started.causation.id != instance
-        || started.correlation_id != started_event_id
         || instance != current_instance
-        || payload_instance != Some(current_instance.as_str())
         || payload_epoch != Some(state.daemon_epoch.as_u64())
-        || started.recorded_at.timestamp_millis() != state.started_at_ms.as_i64()
+        || recorded_at_ms != state.started_at_ms.as_i64()
+        || started.recorded_at.timestamp_millis() != recorded_at_ms
+        || !valid_started_envelope(&started, state.owner_uid)?
     {
         return Err(StoreError::StaleFence {
             message: "début de reprise MySQL différent de l'état courant".into(),
         });
     }
     Ok(())
+}
+
+pub(super) fn valid_started_envelope(
+    event: &EventEnvelope,
+    owner_uid: u32,
+) -> Result<bool, StoreError> {
+    Ok(event.event_type == RECOVERY_STARTED
+        && event.schema_version == 1
+        && event.sensitivity == Sensitivity::Public
+        && event.project_id.is_none()
+        && event.command_id.is_none()
+        && event.actor_ref == format!("uid:{owner_uid}")
+        && event.correlation_id == event.event_id
+        && event.causation.kind == EventCausationKind::External
+        && event.recorded_at == event.occurred_at
+        && (1..=MAX_WIRE_REVISION).contains(&event.aggregate_revision.as_u64())
+        && event.payload.len() == 3
+        && matches!(
+            event.payload.get("previous_mode").and_then(Value::as_str),
+            Some("ready" | "recovering")
+        )
+        && event
+            .payload
+            .get("daemon_epoch")
+            .and_then(Value::as_u64)
+            .is_some_and(|epoch| (1..=MAX_WIRE_REVISION).contains(&epoch))
+        && event
+            .payload
+            .get("daemon_instance_id")
+            .and_then(Value::as_str)
+            == Some(event.causation.id.as_str())
+        && event.payload_hash == canonical_sha256(&event.payload)?)
 }
 
 fn advance_daemon_revision(state: &mut DaemonStateRow) -> Result<Revision, StoreError> {
@@ -276,35 +383,50 @@ async fn recovery_event(
     let timestamp = DateTime::<Utc>::from_timestamp_millis(now.as_i64()).ok_or_else(|| {
         StoreError::InvariantViolation("horodatage de reprise MySQL invalide".into())
     })?;
-    let instance = state.daemon_instance_id.to_string();
-    let (event_type, correlation_id, causation, (phase_key, phase_value)) = match event {
+    let (aggregate_id, aggregate_revision, sensitivity) = match &event {
+        RecoveryEvent::ActionUnknown {
+            action_id,
+            revision,
+            ..
+        } => (action_id.as_uuid(), *revision, Sensitivity::Project),
+        RecoveryEvent::Started { .. } | RecoveryEvent::Ready { .. } => (
+            state.authority_generation.as_uuid(),
+            state.revision,
+            Sensitivity::Public,
+        ),
+    };
+    let (event_type, parent, payload) = match event {
         RecoveryEvent::Started { previous_mode } => (
             RECOVERY_STARTED,
-            event_id,
-            EventCausation {
-                kind: EventCausationKind::External,
-                id: instance.clone(),
-            },
-            ("previous_mode", previous_mode.to_string()),
+            None,
+            daemon_payload(state, "previous_mode", previous_mode),
         ),
         RecoveryEvent::Ready { started_event_id } => (
             RECOVERY_READY,
+            Some(started_event_id),
+            daemon_payload(state, "mode", state.mode),
+        ),
+        RecoveryEvent::ActionUnknown {
             started_event_id,
-            EventCausation {
-                kind: EventCausationKind::Event,
-                id: started_event_id.to_string(),
-            },
-            ("mode", state.mode.to_string()),
+            action_id,
+            ..
+        } => (
+            ACTION_UNKNOWN,
+            Some(started_event_id),
+            action_payload(action_id),
         ),
     };
-    let payload = Map::from_iter([
-        (
-            "daemon_epoch".into(),
-            Value::from(state.daemon_epoch.as_u64()),
-        ),
-        ("daemon_instance_id".into(), Value::from(instance)),
-        (phase_key.into(), Value::from(phase_value)),
-    ]);
+    let causation = if let Some(started_event_id) = parent {
+        EventCausation {
+            kind: EventCausationKind::Event,
+            id: started_event_id.to_string(),
+        }
+    } else {
+        EventCausation {
+            kind: EventCausationKind::External,
+            id: state.daemon_instance_id.to_string(),
+        }
+    };
     Ok(EventEnvelope {
         event_id,
         stream_id: state.stream_id,
@@ -314,16 +436,40 @@ async fn recovery_event(
         occurred_at: timestamp,
         recorded_at: timestamp,
         project_id: None,
-        aggregate_id: state.authority_generation.as_uuid(),
-        aggregate_revision: state.revision,
+        aggregate_id,
+        aggregate_revision,
         actor_ref: format!("uid:{}", state.owner_uid),
-        correlation_id,
+        correlation_id: parent.unwrap_or(event_id),
         causation,
         command_id: None,
         payload_hash: canonical_sha256(&payload)?,
         payload,
-        sensitivity: Sensitivity::Public,
+        sensitivity,
     })
+}
+
+fn daemon_payload(state: &DaemonStateRow, mode_key: &str, mode: DaemonMode) -> Map<String, Value> {
+    Map::from_iter([
+        (
+            "daemon_epoch".into(),
+            Value::from(state.daemon_epoch.as_u64()),
+        ),
+        (
+            "daemon_instance_id".into(),
+            Value::from(state.daemon_instance_id.to_string()),
+        ),
+        (mode_key.into(), Value::from(mode.to_string())),
+    ])
+}
+
+pub(super) fn action_payload(id: ActionId) -> Map<String, Value> {
+    Map::from_iter([
+        ("action_id".into(), Value::from(id.to_string())),
+        (
+            "reason".into(),
+            Value::from("daemon_recovery_classification"),
+        ),
+    ])
 }
 
 async fn append_event(

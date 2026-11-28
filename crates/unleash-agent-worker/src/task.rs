@@ -63,6 +63,10 @@ impl WorkerTask {
         }
         canonical_sha256(self).map_err(|_| WorkerChannelError::Message)
     }
+
+    pub(super) fn inputs_digest(&self) -> Result<Sha256Digest, WorkerChannelError> {
+        canonical_sha256(&self.inputs).map_err(|_| WorkerChannelError::Message)
+    }
 }
 
 impl fmt::Debug for WorkerTask {
@@ -98,7 +102,7 @@ pub struct WorkerTaskAcknowledgement {
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum WorkerActivationReply {
-    /// V3 activation and digests of the received task and entry skill pin.
+    /// Activation and digests of the received task and entry skill pin.
     Skill(WorkerSkillAcknowledgement),
     /// V2 activation and digest of the work actually received.
     Task(WorkerTaskAcknowledgement),
@@ -148,7 +152,7 @@ impl WorkerActivationReply {
         }
     }
 
-    /// Confirm V3 activation against both digests from the permit that was sent.
+    /// Confirm V3 or V4 skill activation against both digests from the permit that was sent.
     pub fn confirm_skill(
         self,
         ready: &WorkerReply,

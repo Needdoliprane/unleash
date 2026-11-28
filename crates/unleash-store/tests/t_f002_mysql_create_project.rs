@@ -5,6 +5,7 @@
     reason = "Fixture setup and test assertions"
 )]
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -12,8 +13,8 @@ use serde_json::Value;
 use sqlx::mysql::{MySqlConnectOptions, MySqlSslMode};
 use sqlx::{Connection, MySqlConnection};
 use unleash_domain::{
-    ActorId, AuthorityGeneration, CommandId, DaemonEpoch, DaemonInstanceId, DaemonMode, LeaseId,
-    ProjectId, RequestId, Revision, Sequence,
+    AccountId, ActionId, ActorId, AuthorityGeneration, CommandId, DaemonEpoch, DaemonInstanceId,
+    DaemonMode, LeaseId, ProjectId, RequestId, ReservationId, Revision, Sequence, Sha256Digest,
 };
 use unleash_protocol::{
     CommandEnvelope, EventCausation, EventCausationKind, EventCursor, EventEnvelope, LineageStatus,
@@ -117,6 +118,85 @@ async fn t_f002_mysql_create_project() {
 
     assert_failed_append_rolls_back(&mut store, &options, lineage, cursor).await;
     store.shutdown().await.unwrap();
+}
+
+/// T-F002-001 / REQ-PERSIST-001.
+#[tokio::test]
+#[ignore = "requires a disposable TLS-enabled MySQL 8.4 fixture"]
+async fn t_f002_mysql_lists_projects_in_one_snapshot_after_reopen() {
+    const EARLY_MS: i64 = 1_700_000_000_000;
+    const TIED_MS: i64 = EARLY_MS + 1;
+
+    let options = fixture_options();
+    let mut store = MySqlProjectStore::connect(options.clone(), Arc::new(NoopCutpointObserver))
+        .await
+        .unwrap();
+    let state = store.daemon_state().await.unwrap();
+    let mut cursor = EventCursor::new(state.stream_id, Sequence::new(0));
+    let empty = store.list_projects_snapshot().await.unwrap();
+    assert!(empty.value.is_empty());
+    assert_eq!(empty.cursor, cursor);
+
+    let mut expected = Vec::new();
+    for (slot, name) in [(2, "Zulu"), (1, "Alpha"), (3, "Bravo")] {
+        let request = project_request(state.authority_generation, slot, name);
+        let project_id = request.envelope.project_id.unwrap();
+        let CommitOutcome::Committed(receipt) = store.commit_command(request).await.unwrap() else {
+            panic!("a new project must return a committed receipt");
+        };
+        assert_eq!(
+            receipt.event_cursor,
+            EventCursor::new(cursor.stream_id, cursor.sequence.next())
+        );
+        cursor = receipt.event_cursor;
+        let project = store.get_project_snapshot(project_id).await.unwrap().value;
+        assert_eq!(project.project_id, project_id);
+        assert_eq!(project.name, name);
+        assert_eq!(project.weight, 1);
+        assert_eq!(project.revision, receipt.new_revision);
+        expected.push(project);
+    }
+    let [zulu, alpha, bravo] = expected.as_slice() else {
+        panic!("three project records expected");
+    };
+    assert!(alpha.project_id < zulu.project_id && zulu.project_id < bravo.project_id);
+    let fixed_order = [
+        (bravo.project_id, EARLY_MS),
+        (alpha.project_id, TIED_MS),
+        (zulu.project_id, TIED_MS),
+    ];
+    expected.sort_by_key(|project| (project.created_at_ms, project.project_id));
+    store.shutdown().await.unwrap();
+
+    let mut reopened = MySqlProjectStore::connect(options.clone(), Arc::new(NoopCutpointObserver))
+        .await
+        .unwrap();
+    let listed = reopened.list_projects_snapshot().await.unwrap();
+    assert_eq!(listed.value, expected);
+    assert_eq!(listed.cursor, cursor);
+
+    let mut fixture = MySqlConnection::connect_with(&options)
+        .await
+        .unwrap_or_else(|_| panic!("failed to connect to the project ordering fixture"));
+    for (project_id, created_at_ms) in fixed_order {
+        let changed = sqlx::query("UPDATE projects SET created_at_ms = ? WHERE project_id = ?")
+            .bind(created_at_ms)
+            .bind(project_id.to_string())
+            .execute(&mut fixture)
+            .await
+            .unwrap();
+        assert_eq!(changed.rows_affected(), 1);
+    }
+    fixture.close().await.unwrap();
+    let ordered = reopened.list_projects_snapshot().await.unwrap();
+    let keys: Vec<_> = ordered
+        .value
+        .iter()
+        .map(|project| (project.project_id, project.created_at_ms.as_i64()))
+        .collect();
+    assert_eq!(keys, fixed_order);
+    assert_eq!(ordered.cursor, cursor);
+    reopened.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -657,6 +737,421 @@ async fn finish_lease_recovery(
 /// T-F002-001 / AC-F002-001 / REQ-PERSIST-001.
 #[tokio::test]
 #[ignore = "requires a disposable TLS-enabled MySQL 8.4 fixture"]
+async fn t_f002_mysql_recovery_classifies_actions_and_reservations_atomically() {
+    let options = fixture_options();
+    let mut store = MySqlProjectStore::connect(options.clone(), Arc::new(NoopCutpointObserver))
+        .await
+        .unwrap();
+    let mut fixture = MySqlConnection::connect_with(&options)
+        .await
+        .unwrap_or_else(|_| panic!("failed to connect to the action fixture"));
+    let tables: Vec<String> = sqlx::query_scalar(
+        "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE()
+         AND TABLE_NAME IN ('actions', 'budget_accounts', 'budget_reservations') ORDER BY TABLE_NAME",
+    )
+    .fetch_all(&mut fixture)
+    .await
+    .unwrap();
+    assert_eq!(
+        tables,
+        ["actions", "budget_accounts", "budget_reservations"],
+        "the qualified MySQL schema must retain actions, budget accounts, and reservations"
+    );
+    store.initialize_daemon_principals().await.unwrap();
+    let (_, _, initial_start) = store
+        .enter_daemon_recovery("actions-boot-a", DaemonInstanceId::from_u128(0xf002_0a10))
+        .await
+        .unwrap();
+    let (previous, baseline) = store
+        .finish_daemon_recovery(initial_start.event_id)
+        .await
+        .unwrap();
+    seed_recovery_actions(&mut fixture, &previous).await;
+    seed_action_budgets(&mut fixture).await;
+    let mut expected = read_action_recovery_rows(&mut fixture).await;
+
+    let instance = DaemonInstanceId::from_u128(0xf002_0a11);
+    let (recovering, previous_mode, started) = store
+        .enter_daemon_recovery("actions-boot-b", instance)
+        .await
+        .unwrap();
+    assert_eq!(previous_mode, DaemonMode::Ready);
+    assert_eq!(recovering.daemon_epoch, previous.daemon_epoch.next());
+    assert_recovery_started(
+        &previous,
+        &recovering,
+        &started,
+        EventCursor::new(baseline.stream_id, baseline.sequence),
+        instance,
+        "actions-boot-b",
+    );
+    assert_rejected_ready_preserves_actions(
+        &mut store,
+        &mut fixture,
+        &recovering,
+        &started,
+        &expected,
+    )
+    .await;
+
+    let (finished, ready) = store
+        .finish_daemon_recovery(started.event_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        finished,
+        DaemonStateRow {
+            mode: DaemonMode::Ready,
+            revision: recovering.revision.next(),
+            ..recovering
+        }
+    );
+    expect_classified_action_rows(&mut expected);
+    assert_eq!(
+        read_action_recovery_rows(&mut fixture).await,
+        expected,
+        "DaemonReady must classify only interrupted actions and their held reservations"
+    );
+    let page = action_recovery_page(&mut store, &started).await;
+    assert_action_recovery_events(&page, &started, &ready, &finished);
+    store.shutdown().await.unwrap();
+
+    let mut reopened = MySqlProjectStore::connect(options, Arc::new(NoopCutpointObserver))
+        .await
+        .unwrap();
+    assert_eq!(reopened.daemon_state().await.unwrap(), finished);
+    assert_eq!(action_recovery_page(&mut reopened, &started).await, page);
+    assert_eq!(read_action_recovery_rows(&mut fixture).await, expected);
+    assert_second_action_recovery(&mut reopened, &finished, &started, &ready, page).await;
+    assert_eq!(read_action_recovery_rows(&mut fixture).await, expected);
+    reopened.shutdown().await.unwrap();
+}
+
+async fn assert_second_action_recovery(
+    reopened: &mut MySqlProjectStore,
+    finished: &DaemonStateRow,
+    started: &EventEnvelope,
+    ready: &EventEnvelope,
+    first_page: ReadEventsOutcome,
+) {
+    let (next, mode, restarted) = reopened
+        .enter_daemon_recovery("actions-boot-c", DaemonInstanceId::from_u128(0xf002_0a12))
+        .await
+        .unwrap();
+    assert_eq!(mode, DaemonMode::Ready);
+    assert_eq!(next.daemon_epoch, finished.daemon_epoch.next());
+    assert_eq!(restarted.sequence, ready.sequence.next());
+    let (done, again) = reopened
+        .finish_daemon_recovery(restarted.event_id)
+        .await
+        .unwrap();
+    assert_eq!(done.mode, DaemonMode::Ready);
+    assert_eq!(again.event_type, "DaemonReady");
+    assert_eq!(again.sequence, restarted.sequence.next());
+    assert_eq!(again.correlation_id, restarted.event_id);
+    assert_eq!(again.causation.kind, EventCausationKind::Event);
+    assert_eq!(again.causation.id, restarted.event_id.to_string());
+    let ReadEventsOutcome::Events { mut events, .. } = first_page else {
+        panic!("expected the original classification journal");
+    };
+    let cursor = EventCursor::new(ready.stream_id, again.sequence);
+    events.extend([restarted, again]);
+    assert_eq!(
+        action_recovery_page(reopened, started).await,
+        ReadEventsOutcome::Events { events, cursor }
+    );
+}
+
+const INTERRUPTED_ACTIONS: [(u128, &str, u64); 3] = [
+    (1, "dispatching", 5),
+    (2, "in_flight", 7),
+    (3, "cancel_requested", 9),
+];
+
+fn recovery_action_id(slot: u128) -> ActionId {
+    ActionId::from_u128(0xf002_0a00 + slot)
+}
+
+fn recovery_reservation_id(slot: u128) -> ReservationId {
+    ReservationId::from_u128(0xf002_0c00 + slot)
+}
+
+async fn seed_recovery_actions(fixture: &mut MySqlConnection, previous: &DaemonStateRow) {
+    let current = previous.authority_generation;
+    let foreign = AuthorityGeneration::from_u128(0xf002_0a20);
+    assert_ne!(foreign, current);
+    let principal = format!("uid:{}", previous.owner_uid);
+    let hash = Sha256Digest::from_bytes(b"fixture-action").as_prefixed_str();
+    let interrupted = INTERRUPTED_ACTIONS.map(|(slot, state, rev)| (slot, state, rev, current));
+    for (slot, state, revision, authority) in interrupted.into_iter().chain([
+        (4, "in_flight", 11, foreign),
+        (5, "outcome_unknown", 13, current),
+    ]) {
+        let inserted = sqlx::query(
+            "INSERT INTO actions
+             (action_id, origin_kind, control_principal_id, action_type, payload_hash,
+              policy_revision, authority_generation, daemon_epoch, fence, state,
+              reconcile_strategy, revision, created_at_ms)
+             VALUES (?, 'control_plane', ?, 'fixture_observation', ?, 1, ?, ?, 1, ?,
+                     'observe_then_decide', ?, ?)",
+        )
+        .bind(recovery_action_id(slot).to_string())
+        .bind(&principal)
+        .bind(&hash)
+        .bind(authority.to_string())
+        .bind(previous.daemon_epoch.as_u64())
+        .bind(state)
+        .bind(revision)
+        .bind(previous.started_at_ms.as_i64())
+        .execute(&mut *fixture)
+        .await
+        .unwrap();
+        assert_eq!(inserted.rows_affected(), 1);
+    }
+}
+
+async fn seed_action_budgets(fixture: &mut MySqlConnection) {
+    let global = AccountId::from_u128(0xf002_0b01);
+    let provider = AccountId::from_u128(0xf002_0b02);
+    for (account, scope, key, spent, reserved) in [
+        (global, "global", "global", 80_u64, 880_u64),
+        (provider, "provider", "fixture-provider", 30, 840),
+    ] {
+        let inserted = sqlx::query(
+            "INSERT INTO budget_accounts
+             (account_id, scope_type, scope_id, currency, limit_micros, spent_micros, reserved_micros, revision)
+             VALUES (?, ?, ?, 'USD', 5000, ?, ?, 3)",
+        )
+        .bind(account.to_string())
+        .bind(scope)
+        .bind(key)
+        .bind(spent)
+        .bind(reserved)
+        .execute(&mut *fixture)
+        .await
+        .unwrap();
+        assert_eq!(inserted.rows_affected(), 1);
+    }
+    let hash = Sha256Digest::from_bytes(b"fixture-reservation").as_prefixed_str();
+    for (slot, action, account, amount, settled, state) in [
+        (1, 1, global, 110_u64, None, "held"),
+        (2, 2, global, 220, None, "held"),
+        (3, 3, provider, 330, None, "held"),
+        (4, 4, provider, 440, None, "held"),
+        (5, 5, global, 550, None, "unknown"),
+        (6, 1, provider, 40, Some(30_u64), "settled"),
+        (7, 2, provider, 70, None, "held"),
+    ] {
+        let inserted = sqlx::query(
+            "INSERT INTO budget_reservations
+             (reservation_id, account_id, action_id, reserved_micros, settled_micros, state,
+              pricing_version, max_request_hash) VALUES (?, ?, ?, ?, ?, ?, 'fixture-v1', ?)",
+        )
+        .bind(recovery_reservation_id(slot).to_string())
+        .bind(account.to_string())
+        .bind(recovery_action_id(action).to_string())
+        .bind(amount)
+        .bind(settled)
+        .bind(state)
+        .bind(&hash)
+        .execute(&mut *fixture)
+        .await
+        .unwrap();
+        assert_eq!(inserted.rows_affected(), 1);
+    }
+}
+
+type ActionRecoveryRow = (String, String, u64, u64, String, u64);
+type ReservationRecoveryRow = (
+    String,
+    String,
+    String,
+    u64,
+    Option<u64>,
+    String,
+    String,
+    String,
+);
+type AccountRecoveryRow = (String, String, String, String, u64, u64, u64, u64);
+
+#[derive(Debug, PartialEq, Eq)]
+struct ActionRecoveryRows {
+    actions: Vec<ActionRecoveryRow>,
+    reservations: Vec<ReservationRecoveryRow>,
+    accounts: Vec<AccountRecoveryRow>,
+}
+
+async fn read_action_recovery_rows(fixture: &mut MySqlConnection) -> ActionRecoveryRows {
+    let actions = sqlx::query_as(
+        "SELECT action_id, authority_generation, CAST(daemon_epoch AS UNSIGNED), CAST(fence AS UNSIGNED),
+                state, CAST(revision AS UNSIGNED) FROM actions ORDER BY action_id",
+    )
+    .fetch_all(&mut *fixture)
+    .await
+    .unwrap();
+    let reservations = sqlx::query_as(
+        "SELECT reservation_id, action_id, account_id, CAST(reserved_micros AS UNSIGNED),
+                CAST(settled_micros AS UNSIGNED), state, pricing_version, max_request_hash
+         FROM budget_reservations ORDER BY reservation_id",
+    )
+    .fetch_all(&mut *fixture)
+    .await
+    .unwrap();
+    let accounts = sqlx::query_as(
+        "SELECT account_id, scope_type, scope_id, currency, CAST(limit_micros AS UNSIGNED),
+                CAST(spent_micros AS UNSIGNED), CAST(reserved_micros AS UNSIGNED), CAST(revision AS UNSIGNED)
+         FROM budget_accounts ORDER BY account_id",
+    )
+    .fetch_all(fixture)
+    .await
+    .unwrap();
+    ActionRecoveryRows {
+        actions,
+        reservations,
+        accounts,
+    }
+}
+
+fn expect_classified_action_rows(rows: &mut ActionRecoveryRows) {
+    assert_eq!(rows.actions.len(), 5);
+    assert_eq!(rows.reservations.len(), 7);
+    assert_eq!(rows.accounts.len(), 2);
+    for (slot, initial, revision) in INTERRUPTED_ACTIONS {
+        let action_id = recovery_action_id(slot).to_string();
+        let (_, _, _, _, state, stored_revision) = rows
+            .actions
+            .iter_mut()
+            .find(|(id, ..)| id == &action_id)
+            .unwrap();
+        assert_eq!(state.as_str(), initial);
+        assert_eq!(*stored_revision, revision);
+        "outcome_unknown".clone_into(state);
+        *stored_revision = revision + 1;
+    }
+    for (slot, action) in [(1, 1), (2, 2), (3, 3), (7, 2)] {
+        let reservation_id = recovery_reservation_id(slot).to_string();
+        let (_, reserved_action, _, _, _, state, _, _) = rows
+            .reservations
+            .iter_mut()
+            .find(|(id, ..)| id == &reservation_id)
+            .unwrap();
+        assert_eq!(
+            reserved_action.as_str(),
+            recovery_action_id(action).to_string()
+        );
+        assert_eq!(state.as_str(), "held");
+        "unknown".clone_into(state);
+    }
+}
+
+async fn assert_rejected_ready_preserves_actions(
+    store: &mut MySqlProjectStore,
+    fixture: &mut MySqlConnection,
+    recovering: &DaemonStateRow,
+    started: &EventEnvelope,
+    before: &ActionRecoveryRows,
+) {
+    sqlx::raw_sql(
+        "CREATE TRIGGER f002_reject_ready BEFORE INSERT ON events FOR EACH ROW
+         BEGIN IF NEW.event_type = 'DaemonReady' THEN
+             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'f002 ready fixture refusal';
+         END IF; END",
+    )
+    .execute(&mut *fixture)
+    .await
+    .unwrap();
+    let refused = store.finish_daemon_recovery(started.event_id).await;
+    sqlx::raw_sql("DROP TRIGGER f002_reject_ready")
+        .execute(&mut *fixture)
+        .await
+        .unwrap();
+    assert!(matches!(refused, Err(StoreError::StorageUnavailable(_))));
+    assert_eq!(store.daemon_state().await.unwrap(), *recovering);
+    assert_eq!(read_action_recovery_rows(fixture).await, *before);
+    assert_eq!(
+        action_recovery_page(store, started).await,
+        ReadEventsOutcome::Events {
+            events: Vec::new(),
+            cursor: EventCursor::new(started.stream_id, started.sequence),
+        }
+    );
+}
+
+async fn action_recovery_page(
+    store: &mut MySqlProjectStore,
+    after: &EventEnvelope,
+) -> ReadEventsOutcome {
+    store
+        .read_events(after.stream_id, after.sequence, 8, None)
+        .await
+        .unwrap()
+}
+
+fn assert_action_recovery_events(
+    page: &ReadEventsOutcome,
+    started: &EventEnvelope,
+    ready: &EventEnvelope,
+    finished: &DaemonStateRow,
+) {
+    let ReadEventsOutcome::Events { events, cursor } = page else {
+        panic!("expected a replay of the action classification");
+    };
+    let [first, second, third, last] = events.as_slice() else {
+        panic!("expected three classified actions followed by DaemonReady");
+    };
+    assert_eq!(last, ready);
+    assert_eq!(ready.event_type, "DaemonReady");
+    assert_eq!(ready.aggregate_id, finished.authority_generation.as_uuid());
+    assert_eq!(ready.aggregate_revision, finished.revision);
+    assert_eq!(*cursor, EventCursor::new(started.stream_id, ready.sequence));
+    let mut sequence = started.sequence;
+    let actor = format!("uid:{}", finished.owner_uid);
+    for event in events {
+        sequence = sequence.next();
+        assert_eq!(event.sequence, sequence);
+        assert_eq!(event.stream_id, started.stream_id);
+        assert_eq!(event.correlation_id, started.event_id);
+        assert_eq!(event.causation.kind, EventCausationKind::Event);
+        assert_eq!(event.causation.id, started.event_id.to_string());
+        assert_eq!(event.actor_ref, actor);
+        assert_eq!(event.project_id, None);
+        assert_eq!(event.command_id, None);
+    }
+    let mut required: BTreeMap<_, _> = INTERRUPTED_ACTIONS
+        .map(|(slot, _, rev)| (recovery_action_id(slot).as_uuid(), Revision::new(rev + 1)))
+        .into_iter()
+        .collect();
+    for event in [first, second, third] {
+        assert_eq!(event.event_type, "ActionOutcomeUnknown");
+        assert_eq!(
+            required.remove(&event.aggregate_id),
+            Some(event.aggregate_revision)
+        );
+        assert_eq!(event.sensitivity, Sensitivity::Project);
+        assert_eq!(
+            event.payload,
+            serde_json::Map::from_iter([
+                (
+                    "action_id".into(),
+                    Value::from(event.aggregate_id.to_string())
+                ),
+                (
+                    "reason".into(),
+                    Value::from("daemon_recovery_classification")
+                ),
+            ])
+        );
+        assert_eq!(
+            event.payload_hash,
+            unleash_protocol::canonical_sha256(&event.payload).unwrap()
+        );
+    }
+    assert!(required.is_empty());
+}
+
+/// T-F002-001 / AC-F002-001 / REQ-PERSIST-001.
+#[tokio::test]
+#[ignore = "requires a disposable TLS-enabled MySQL 8.4 fixture"]
 async fn t_f002_mysql_v4_lease_migration_resumes_after_committed_ddl() {
     const V4_DIGEST: &str =
         "sha256:4d8e1a3a0dd0d9cf46b9351be723c66a672c49682905c56ae0c2422d671be355";
@@ -684,6 +1179,7 @@ async fn t_f002_mysql_v4_lease_migration_resumes_after_committed_ddl() {
     .execute(&mut fixture)
     .await
     .unwrap();
+    let legacy = seed_v4_recovery_event(&mut fixture).await;
     let before = read_v4_lease_fixture(&mut fixture).await;
 
     // Resume the durable cut just after journal creation. Refuse the first progress
@@ -731,28 +1227,208 @@ async fn t_f002_mysql_v4_lease_migration_resumes_after_committed_ddl() {
 
     assert_functional_index_refused(&mut fixture, &options).await;
     assert_eq!(read_v4_lease_fixture(&mut fixture).await, before);
+    assert_v4_history_survives_v6(&mut fixture, options, &before, legacy).await;
+}
 
-    let mut migrated = MySqlProjectStore::connect(options, Arc::new(NoopCutpointObserver))
-        .await
-        .unwrap();
-    assert_eq!(migrated.daemon_state().await.unwrap().schema_version, 5);
-    let (version, digest, epoch, retained, principal) = read_v4_lease_fixture(&mut fixture).await;
-    assert_eq!(version, 5);
-    assert_eq!(epoch, 12);
+async fn assert_v4_history_survives_v6(
+    fixture: &mut MySqlConnection,
+    options: MySqlConnectOptions,
+    before: &(i64, String, u64, RetainedV4Daemon, FixturePrincipalRow),
+    legacy: EventEnvelope,
+) {
+    let v5_ddl = concat!(
+        include_str!("../src/mysql/schema.sql"),
+        include_str!("../src/mysql/v5_recovery_leases.sql")
+    );
+    let v5_digest = Sha256Digest::from_bytes(v5_ddl.as_bytes()).as_prefixed_str();
+    let v6_ddl = include_str!("../src/mysql/v6_recovery_actions.sql");
+    let v6_digest =
+        Sha256Digest::from_bytes(format!("{v5_ddl}{v6_ddl}").as_bytes()).as_prefixed_str();
+    assert_v6_event_ddl_cut(fixture, &options, &v5_digest, &v6_digest).await;
+    let (version, digest, epoch, retained, principal) = read_v4_lease_fixture(fixture).await;
+    assert_eq!((version, digest, epoch), (5, v5_digest.clone(), 11));
     assert_eq!(retained, before.3);
     assert_eq!(principal, before.4);
     let history: (String, String, u8) = sqlx::query_as(
         "SELECT source_digest, target_digest, completed_steps FROM mysql_schema_migrations WHERE version = 5",
     )
-    .fetch_one(&mut fixture)
+    .fetch_one(&mut *fixture)
     .await
     .unwrap();
-    let target =
-        unleash_domain::Sha256Digest::from_bytes(format!("{V4_DDL}{migration}").as_bytes())
-            .as_prefixed_str();
-    assert_eq!(digest, target);
-    assert_eq!(history, (V4_DIGEST.to_owned(), target, 2));
+    assert_eq!(history, (before.1.clone(), v5_digest.clone(), 2));
+    let mut migrated = MySqlProjectStore::connect(options, Arc::new(NoopCutpointObserver))
+        .await
+        .unwrap();
+    assert_eq!(migrated.daemon_state().await.unwrap().schema_version, 6);
+    let (version, digest, epoch, retained, principal) = read_v4_lease_fixture(fixture).await;
+    assert_eq!((version, digest, epoch), (6, v6_digest.clone(), 12));
+    assert_eq!(retained, before.3);
+    assert_eq!(principal, before.4);
+    assert_eq!(read_v6_history(fixture).await, (v5_digest, v6_digest, 4));
+    assert_v6_legacy_event(&mut migrated, fixture, legacy).await;
     migrated.shutdown().await.unwrap();
+}
+
+async fn seed_v4_recovery_event(fixture: &mut MySqlConnection) -> EventEnvelope {
+    let (authority, stream, _, uid, epoch, instance, _, _, _, at) =
+        read_v4_lease_fixture(fixture).await.3;
+    let id = uuid::Uuid::from_u128(0xf002_0d01);
+    let timestamp = chrono::DateTime::from_timestamp_millis(at).unwrap();
+    let payload = serde_json::Map::from_iter([
+        ("previous_mode".into(), Value::from("ready")),
+        ("daemon_epoch".into(), Value::from(epoch)),
+        ("daemon_instance_id".into(), Value::from(instance.clone())),
+    ]);
+    let event = EventEnvelope {
+        event_id: id,
+        stream_id: stream.parse().unwrap(),
+        sequence: Sequence::new(1),
+        event_type: "DaemonRecoveryStarted".into(),
+        schema_version: 1,
+        occurred_at: timestamp,
+        recorded_at: timestamp,
+        project_id: None,
+        aggregate_id: authority.parse().unwrap(),
+        aggregate_revision: Revision::new(1),
+        actor_ref: format!("uid:{uid}"),
+        correlation_id: id,
+        causation: EventCausation {
+            kind: EventCausationKind::External,
+            id: instance.clone(),
+        },
+        command_id: None,
+        payload_hash: unleash_protocol::canonical_sha256(&payload).unwrap(),
+        payload,
+        sensitivity: Sensitivity::Public,
+    };
+    sqlx::query(
+        "INSERT INTO events (stream_id, sequence_number, event_id, event_type, causation_instance_id,
+         recorded_at_ms, envelope_json) VALUES (?, 1, ?, 'DaemonRecoveryStarted', ?, ?, ?)",
+    )
+    .bind(stream)
+    .bind(id.to_string())
+    .bind(instance)
+    .bind(at)
+    .bind(serde_json::to_string(&event).unwrap())
+    .execute(&mut *fixture)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE mysql_project_ledger SET last_sequence = 1, daemon_revision = 1, daemon_mode = 'recovering'")
+        .execute(fixture)
+        .await
+        .unwrap();
+    event
+}
+
+async fn assert_v6_legacy_event(
+    store: &mut MySqlProjectStore,
+    fixture: &mut MySqlConnection,
+    legacy: EventEnvelope,
+) {
+    let (_, ready) = store.finish_daemon_recovery(legacy.event_id).await.unwrap();
+    assert_eq!(
+        store
+            .read_events(legacy.stream_id, Sequence::new(0), 3, None)
+            .await
+            .unwrap(),
+        ReadEventsOutcome::Events {
+            cursor: EventCursor::new(ready.stream_id, ready.sequence),
+            events: vec![legacy, ready.clone()],
+        }
+    );
+    let copy = "INSERT INTO events (stream_id, sequence_number, event_id, event_type,
+                causation_event_id, recorded_at_ms, envelope_json)
+                SELECT stream_id, sequence_number + 1, ?, ?, ?, recorded_at_ms, envelope_json
+                FROM events WHERE event_id = ?";
+    let duplicate = sqlx::query(copy)
+        .bind(uuid::Uuid::from_u128(0xf002_0d02).to_string())
+        .bind("DaemonReady")
+        .bind(&ready.causation.id)
+        .bind(ready.event_id.to_string())
+        .execute(&mut *fixture)
+        .await
+        .unwrap_err();
+    assert!(
+        duplicate
+            .as_database_error()
+            .is_some_and(sqlx::error::DatabaseError::is_unique_violation)
+    );
+    let wrong_parent = sqlx::query(copy)
+        .bind(uuid::Uuid::from_u128(0xf002_0d03).to_string())
+        .bind("ActionOutcomeUnknown")
+        .bind(ready.event_id.to_string())
+        .bind(ready.event_id.to_string())
+        .execute(fixture)
+        .await
+        .unwrap_err();
+    assert!(
+        wrong_parent
+            .as_database_error()
+            .is_some_and(sqlx::error::DatabaseError::is_foreign_key_violation)
+    );
+}
+
+async fn read_v6_history(fixture: &mut MySqlConnection) -> (String, String, u8) {
+    sqlx::query_as(
+        "SELECT source_digest, target_digest, completed_steps FROM mysql_schema_migrations WHERE version = 6",
+    )
+    .fetch_one(fixture)
+    .await
+    .unwrap()
+}
+
+async fn assert_v6_event_ddl_cut(
+    fixture: &mut MySqlConnection,
+    options: &MySqlConnectOptions,
+    source: &str,
+    target: &str,
+) {
+    sqlx::raw_sql(
+        "CREATE TRIGGER f002_pause_event_ddl BEFORE UPDATE ON mysql_schema_migrations FOR EACH ROW
+         BEGIN IF NEW.version = 6 AND NEW.completed_steps = 4 THEN
+             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'fixture paused after event DDL';
+         END IF; END",
+    )
+    .execute(&mut *fixture)
+    .await
+    .unwrap();
+    let refused = MySqlProjectStore::connect(options.clone(), Arc::new(NoopCutpointObserver)).await;
+    assert!(matches!(
+        refused,
+        Err(StoreError::MigrationInterrupted { version: 6, detail })
+            if detail == "enregistrement de l'étape V6"
+    ));
+    let progress = (source.to_owned(), target.to_owned(), 3);
+    assert_eq!(read_v6_history(fixture).await, progress);
+    let slot: String = sqlx::query_scalar(
+        "SELECT EXTRA FROM information_schema.COLUMNS
+         WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'events' AND COLUMN_NAME = 'ready_slot'",
+    )
+    .fetch_one(&mut *fixture)
+    .await
+    .unwrap();
+    assert_eq!(slot, "STORED GENERATED");
+    sqlx::raw_sql("DROP TRIGGER f002_pause_event_ddl")
+        .execute(&mut *fixture)
+        .await
+        .unwrap();
+    sqlx::raw_sql("ALTER TABLE budget_accounts DROP INDEX budget_scope")
+        .execute(&mut *fixture)
+        .await
+        .unwrap();
+    let refused = MySqlProjectStore::connect(options.clone(), Arc::new(NoopCutpointObserver)).await;
+    assert!(matches!(
+        refused,
+        Err(StoreError::MigrationInterrupted { version: 6, detail })
+            if detail == "structure de budget_accounts divergente (index)"
+    ));
+    assert_eq!(read_v6_history(fixture).await, progress);
+    sqlx::raw_sql(
+        "ALTER TABLE budget_accounts ADD UNIQUE KEY budget_scope (scope_type, scope_digest, currency_digest)",
+    )
+    .execute(fixture)
+    .await
+    .unwrap();
 }
 
 async fn assert_first_ddl_committed_before_progress(fixture: &mut MySqlConnection) {
@@ -1060,6 +1736,68 @@ async fn t_f002_mysql_read_events_rejects_daemon_ready_with_stale_start() {
         "expected a journal invariant error for the divergent parent, got {result:?}"
     );
     reopened.shutdown().await.unwrap();
+}
+
+/// T-F002-001 / AC-F002-001 / REQ-PERSIST-001.
+#[tokio::test]
+#[ignore = "requires a disposable TLS-enabled MySQL 8.4 fixture"]
+async fn t_f002_mysql_read_events_rejects_recovery_child_with_divergent_parent_time() {
+    let options = fixture_options();
+    let mut store = MySqlProjectStore::connect(options.clone(), Arc::new(NoopCutpointObserver))
+        .await
+        .unwrap();
+    let (_, _, started) = store
+        .enter_daemon_recovery(
+            "fixture-boot-parent-time",
+            DaemonInstanceId::from_u128(0xf002_0e01),
+        )
+        .await
+        .unwrap();
+    let (_, ready) = store
+        .finish_daemon_recovery(started.event_id)
+        .await
+        .unwrap();
+    let stream = started.stream_id;
+    assert_eq!(
+        store
+            .read_events(stream, started.sequence, 1, None)
+            .await
+            .unwrap(),
+        ReadEventsOutcome::Events {
+            cursor: EventCursor::new(stream, ready.sequence),
+            events: vec![ready],
+        }
+    );
+    store.shutdown().await.unwrap();
+
+    let mut fixture = MySqlConnection::connect_with(&options)
+        .await
+        .unwrap_or_else(|_| panic!("failed to connect to the journal fixture"));
+    let changed = sqlx::query(
+        "UPDATE events SET recorded_at_ms = recorded_at_ms + 1
+         WHERE stream_id = ? AND event_id = ? AND event_type = 'DaemonRecoveryStarted'
+           AND recorded_at_ms = ?",
+    )
+    .bind(stream.to_string())
+    .bind(started.event_id.to_string())
+    .bind(started.recorded_at.timestamp_millis())
+    .execute(&mut fixture)
+    .await
+    .unwrap();
+    assert_eq!(changed.rows_affected(), 1);
+    fixture.close().await.unwrap();
+
+    let mut reopened = MySqlProjectStore::connect(options, Arc::new(NoopCutpointObserver))
+        .await
+        .unwrap();
+    let result = reopened
+        .read_events(stream, started.sequence, 1, None)
+        .await;
+    reopened.shutdown().await.unwrap();
+    assert!(
+        matches!(result, Err(StoreError::InvariantViolation(_))),
+        "the child page must reject the divergent parent timestamp, got {result:?}"
+    );
 }
 
 async fn record_two_recovery_starts(

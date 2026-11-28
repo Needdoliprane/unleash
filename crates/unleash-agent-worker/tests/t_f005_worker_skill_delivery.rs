@@ -1,6 +1,11 @@
 //! T-F005-001: deliver an exact entry skill through the private worker channel.
 #![expect(clippy::unwrap_used, reason = "In-memory worker transcript assertions")]
 
+use std::{
+    cell::Cell,
+    io::{self, Read, Write},
+};
+
 use serde_json::{Map, Value, json};
 use unleash_agent_worker::{WorkerBinding, WorkerChannelError, WorkerTask, run_inherited_channel};
 use unleash_domain::{
@@ -56,16 +61,16 @@ const SKILL_JSON: &str = r#" {
 fn t_f005_001_worker_acknowledges_pinned_skill_bytes() {
     let binding = binding();
     let task = task();
-    let pin = skill_pin();
-    let permit = permit(&binding, &task, &pin, SKILL_JSON);
+    let pin = skill_pin(SKILL_JSON);
+    let permit = permit(WIRE_VERSION, &binding, &task, &pin, SKILL_JSON);
 
-    let (result, replies) = transcript(&binding, &permit);
+    let (result, replies) = transcript(WIRE_VERSION, &binding, &permit);
 
     assert!(result.is_ok(), "V3 skill permit refused: {result:?}");
     assert_eq!(
         replies,
         [
-            ready(&binding),
+            ready(WIRE_VERSION, &binding),
             json!({
                 "wire_version": WIRE_VERSION,
                 "kind": "activated",
@@ -79,10 +84,86 @@ fn t_f005_001_worker_acknowledges_pinned_skill_bytes() {
 }
 
 #[test]
+fn t_f005_001_worker_computes_pinned_native_json_digest() {
+    const NATIVE_WIRE_VERSION: &str = "unleash.agent-worker.v4";
+    const EXPECTED_OUTPUT: &str =
+        r#"{"sha256":"sha256:afef793fc69ce78450c4c66b8d52dd7c7779bfa4871c521469741f22d5dde564"}"#;
+
+    let binding = binding();
+    let task = task_with_inputs(Map::from_iter([("value".to_owned(), json!("abc"))]));
+    let mut skill: Map<String, Value> = serde_json::from_str(SKILL_JSON).unwrap();
+    skill.insert("schema_version".to_owned(), json!("unleash.skill.v2"));
+    skill.insert(
+        "instructions".to_owned(),
+        json!("Calculer le SHA-256 du JSON canonique des entrées."),
+    );
+    skill.insert(
+        "native_executor".to_owned(),
+        json!({"kind": "json_sha256", "version": 1}),
+    );
+    let bundle = serde_json::to_string_pretty(&skill).unwrap();
+    let pin = skill_pin(&bundle);
+    let permit = permit(NATIVE_WIRE_VERSION, &binding, &task, &pin, &bundle);
+
+    let (result, replies) = transcript(NATIVE_WIRE_VERSION, &binding, &permit);
+
+    assert!(result.is_ok(), "V4 native skill permit refused: {result:?}");
+    assert_eq!(
+        replies,
+        [
+            ready(NATIVE_WIRE_VERSION, &binding),
+            json!({
+                "wire_version": NATIVE_WIRE_VERSION,
+                "kind": "activated",
+                "pid": std::process::id(),
+                "binding": binding,
+                "workflow_task_digest": canonical_sha256(&task).unwrap(),
+                "entry_skill_pin_digest": canonical_sha256(&pin).unwrap(),
+            }),
+            json!({
+                "wire_version": NATIVE_WIRE_VERSION,
+                "kind": "output_candidate",
+                "pid": std::process::id(),
+                "binding": binding,
+                "output_json": EXPECTED_OUTPUT,
+            }),
+        ],
+    );
+}
+
+#[test]
+fn t_f005_001_worker_refuses_unknown_native_executor_version() {
+    const NATIVE_WIRE_VERSION: &str = "unleash.agent-worker.v4";
+    let binding = binding();
+    let task = task_with_inputs(Map::from_iter([("value".to_owned(), json!("abc"))]));
+    let mut skill: Map<String, Value> = serde_json::from_str(SKILL_JSON).unwrap();
+    skill.insert("schema_version".to_owned(), json!("unleash.skill.v2"));
+    skill.insert(
+        "instructions".to_owned(),
+        json!("Calculer le SHA-256 du JSON canonique des entrées."),
+    );
+    skill.insert(
+        "native_executor".to_owned(),
+        json!({"kind": "json_sha256", "version": 2}),
+    );
+    let bundle = serde_json::to_string_pretty(&skill).unwrap();
+    let pin = skill_pin(&bundle);
+    let permit = permit(NATIVE_WIRE_VERSION, &binding, &task, &pin, &bundle);
+
+    let (result, replies) = transcript(NATIVE_WIRE_VERSION, &binding, &permit);
+
+    assert!(
+        matches!(&result, Err(WorkerChannelError::Message)),
+        "unknown native executor version must be refused: {result:?}"
+    );
+    assert_eq!(replies, [ready(NATIVE_WIRE_VERSION, &binding)]);
+}
+
+#[test]
 fn t_f005_001_worker_refuses_inconsistent_pinned_skill_bytes() {
     let binding = binding();
     let task = task();
-    let pin = skill_pin();
+    let pin = skill_pin(SKILL_JSON);
     // A different spelling of the same JSON object must fail the raw-byte check.
     let modified = SKILL_JSON.replacen(" {", "\t{", 1);
     assert_eq!(modified.len(), SKILL_JSON.len());
@@ -94,14 +175,17 @@ fn t_f005_001_worker_refuses_inconsistent_pinned_skill_bytes() {
     *wrong_length.get_mut("byte_length").unwrap() = json!(SKILL_JSON.chars().count());
 
     for (case, permit) in [
-        ("modified bytes", permit(&binding, &task, &pin, &modified)),
+        (
+            "modified bytes",
+            permit(WIRE_VERSION, &binding, &task, &pin, &modified),
+        ),
         (
             "wrong byte length",
-            permit(&binding, &task, &wrong_length, SKILL_JSON),
+            permit(WIRE_VERSION, &binding, &task, &wrong_length, SKILL_JSON),
         ),
     ] {
-        let (result, replies) = transcript(&binding, &permit);
-        assert_eq!(replies, [ready(&binding)], "{case}");
+        let (result, replies) = transcript(WIRE_VERSION, &binding, &permit);
+        assert_eq!(replies, [ready(WIRE_VERSION, &binding)], "{case}");
         assert!(result.is_err(), "{case} must be refused");
     }
 }
@@ -111,19 +195,20 @@ fn t_f005_001_worker_refuses_pinned_skill_for_another_attempt() {
     let binding = binding();
     let mut other = binding.clone();
     other.attempt_id = AttemptId::from_u128(13);
-    let permit = permit(&other, &task(), &skill_pin(), SKILL_JSON);
+    let pin = skill_pin(SKILL_JSON);
+    let permit = permit(WIRE_VERSION, &other, &task(), &pin, SKILL_JSON);
 
-    let (result, replies) = transcript(&binding, &permit);
+    let (result, replies) = transcript(WIRE_VERSION, &binding, &permit);
 
-    assert_eq!(replies, [ready(&binding)]);
+    assert_eq!(replies, [ready(WIRE_VERSION, &binding)]);
     assert!(matches!(result, Err(WorkerChannelError::Permit)));
 }
 
 #[test]
 fn t_f005_001_worker_requires_objects_in_v3_skill_permit() {
     let binding = binding();
-    let pin = skill_pin();
-    let nominal = permit(&binding, &task(), &pin, SKILL_JSON);
+    let pin = skill_pin(SKILL_JSON);
+    let nominal = permit(WIRE_VERSION, &binding, &task(), &pin, SKILL_JSON);
     let positional_permit = positional_fields(
         &nominal,
         &["wire_version", "binding", "workflow_task", "entry_skill"],
@@ -145,7 +230,7 @@ fn t_f005_001_worker_requires_objects_in_v3_skill_permit() {
         ],
     );
 
-    let expected_replies = [ready(&binding)];
+    let expected_replies = [ready(WIRE_VERSION, &binding)];
     let failures: Vec<_> = [
         ("permit", positional_permit),
         ("entry_skill", positional_skill),
@@ -153,7 +238,7 @@ fn t_f005_001_worker_requires_objects_in_v3_skill_permit() {
     ]
     .into_iter()
     .filter_map(|(level, request)| {
-        let (result, replies) = transcript(&binding, &request);
+        let (result, replies) = transcript(WIRE_VERSION, &binding, &request);
         if matches!(&result, Err(WorkerChannelError::Message)) && replies == expected_replies {
             None
         } else {
@@ -195,6 +280,10 @@ fn binding() -> WorkerBinding {
 }
 
 fn task() -> WorkerTask {
+    task_with_inputs(Map::from_iter([("text".to_owned(), json!("été"))]))
+}
+
+fn task_with_inputs(inputs: Map<String, Value>) -> WorkerTask {
     WorkerTask::new(
         RunId::from_u128(9),
         StepId::from_u128(10),
@@ -202,34 +291,40 @@ fn task() -> WorkerTask {
         "workflow.fixture:v1",
         Sha256Digest::from_bytes(b"fixture workflow definition"),
         "contract.fixture:v1",
-        Map::from_iter([("text".to_owned(), json!("été"))]),
+        inputs,
     )
 }
 
-fn skill_pin() -> Value {
+fn skill_pin(bundle_json: &str) -> Value {
     json!({
         "entry_kind": "skill",
         "entry_id": "skill.fixture",
         "scope": {"kind": "project", "owner_id": PROJECT_ID},
         "version": 1,
         "registry_version_id": "skill-v1",
-        "content_hash": Sha256Digest::from_bytes(SKILL_JSON.as_bytes()),
-        "byte_length": SKILL_JSON.len(),
+        "content_hash": Sha256Digest::from_bytes(bundle_json.as_bytes()),
+        "byte_length": bundle_json.len(),
     })
 }
 
-fn permit(binding: &WorkerBinding, task: &WorkerTask, pin: &Value, bundle_json: &str) -> Value {
+fn permit(
+    wire_version: &str,
+    binding: &WorkerBinding,
+    task: &WorkerTask,
+    pin: &Value,
+    bundle_json: &str,
+) -> Value {
     json!({
-        "wire_version": WIRE_VERSION,
+        "wire_version": wire_version,
         "binding": binding,
         "workflow_task": task,
         "entry_skill": {"pin": pin, "bundle_json": bundle_json},
     })
 }
 
-fn ready(binding: &WorkerBinding) -> Value {
+fn ready(wire_version: &str, binding: &WorkerBinding) -> Value {
     json!({
-        "wire_version": WIRE_VERSION,
+        "wire_version": wire_version,
         "kind": "ready",
         "pid": std::process::id(),
         "binding": binding,
@@ -237,11 +332,12 @@ fn ready(binding: &WorkerBinding) -> Value {
 }
 
 fn transcript(
+    wire_version: &str,
     binding: &WorkerBinding,
     permit: &Value,
 ) -> (Result<(), WorkerChannelError>, Vec<Value>) {
     let bootstrap = json!({
-        "wire_version": WIRE_VERSION,
+        "wire_version": wire_version,
         "binding": binding,
         "manifest_json": MANIFEST_JSON,
     });
@@ -249,12 +345,48 @@ fn transcript(
     for message in [&bootstrap, permit] {
         write_frame(&mut input, &serde_json::to_vec(message).unwrap()).unwrap();
     }
-    let mut output = Vec::new();
-    let result = run_inherited_channel(input.as_slice(), &mut output);
-    let mut reader = output.as_slice();
+    let eof = Cell::new(false);
+    let input = input.as_slice().chain(ControllerEof(&eof));
+    let mut output = RepliesWhileOpen {
+        bytes: Vec::new(),
+        eof: &eof,
+    };
+    let result = run_inherited_channel(input, &mut output);
+    let mut reader = output.bytes.as_slice();
     let mut replies = Vec::new();
     while let Some(frame) = read_frame(&mut reader).unwrap() {
         replies.push(serde_json::from_slice(&frame).unwrap());
     }
     (result, replies)
+}
+
+// Mark the first read past the permit so a reply produced only on EOF is observable.
+struct ControllerEof<'a>(&'a Cell<bool>);
+
+impl Read for ControllerEof<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if !buffer.is_empty() {
+            self.0.set(true);
+        }
+        Ok(0)
+    }
+}
+
+struct RepliesWhileOpen<'a> {
+    bytes: Vec<u8>,
+    eof: &'a Cell<bool>,
+}
+
+impl Write for RepliesWhileOpen<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        assert!(
+            bytes.is_empty() || !self.eof.get(),
+            "worker emitted a reply after controller EOF"
+        );
+        self.bytes.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.bytes.flush()
+    }
 }
