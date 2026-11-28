@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use unleash_agent_worker::{
-    WorkerBinding, WorkerChannelError, WorkerPermit, WorkerReply, WorkerReplyKind, WorkerWireVersion,
-    run_inherited_channel,
+    WorkerActivationReply, WorkerBinding, WorkerChannelError, WorkerReply, WorkerReplyKind,
+    WorkerWireVersion, run_inherited_channel,
 };
 use unleash_domain::{ActorId, AttemptId, Sha256Digest};
 use unleash_protocol::{EventCursor, canonical_sha256, canonicalize_to_vec, read_frame};
@@ -17,7 +17,10 @@ use unleash_store::{
 };
 use unleash_testkit::local_test_dir;
 
-use super::{WorkerLaunchError, collect_owned_invocation_output, encode_frame, prepare_frame};
+use super::{
+    WorkerLaunchError, collect_owned_invocation_output, encode_frame, encode_worker_permit,
+    prepare_frame,
+};
 use crate::worker_shutdown_tests::{
     admission_fixture::{POOL, observe},
     worker_admission_fixture::admit_worker_fixture,
@@ -170,6 +173,9 @@ fn t_f005_001_delivers_pinned_task_after_activation() {
         })
     );
 
+    let (permit, digest) = encode_worker_permit(&preparation, &binding).unwrap();
+    let expected_digest = canonical_sha256(&work).unwrap();
+    assert_eq!(digest, Some(expected_digest));
     let prepared = preparation.event_cursor;
     let started = commit_fixture_start(store, preparation);
     assert_eq!(started.stream_id, prepared.stream_id);
@@ -180,13 +186,13 @@ fn t_f005_001_delivers_pinned_task_after_activation() {
     assert_eq!(before.reservation, "held");
 
     let version = "unleash.agent-worker.v2";
-    let permit = task_permit(version, &binding, &work);
     let (result, replies) = run_fixture_worker(&bootstrap, &permit);
     assert!(result.is_ok(), "task permit refused: {result:?}");
     let ready = worker_reply(version, "ready", &binding);
     let mut activated = worker_reply(version, "activated", &binding);
-    activated["workflow_task_digest"] = json!(canonical_sha256(&work).unwrap());
+    activated["workflow_task_digest"] = json!(expected_digest);
     assert_eq!(replies, vec![ready.clone(), activated]);
+    assert_worker_confirmation(&replies, digest);
 
     let (without_permit, replies) = run_fixture_worker(&bootstrap, &[]);
     assert!(without_permit.is_ok());
@@ -197,6 +203,13 @@ fn t_f005_001_delivers_pinned_task_after_activation() {
     assert_ne!(other.attempt_id, binding.attempt_id);
     let (refused, replies) = run_fixture_worker(&bootstrap, &task_permit(version, &other, &work));
     assert!(matches!(refused, Err(WorkerChannelError::Permit)));
+    assert_eq!(replies, vec![ready.clone()]);
+
+    let mut unrecognized_work = work;
+    unrecognized_work["latest_version"] = json!(true);
+    let (invalid, replies) =
+        run_fixture_worker(&bootstrap, &task_permit(version, &binding, &unrecognized_work));
+    assert!(matches!(invalid, Err(WorkerChannelError::Message)));
     assert_eq!(replies, vec![ready]);
     assert_eq!(read_attempt_state(store, &binding), before);
     assert!(
@@ -295,12 +308,9 @@ fn assert_ordinary_worker_protocol() {
     let (admission, _) = admit_worker_fixture(&store);
     let (preparation, binding, bootstrap) = prepare_frame(&store, admission).unwrap();
     assert!(preparation.workflow_task().is_none());
+    let (permit, digest) = encode_worker_permit(&preparation, &binding).unwrap();
+    assert!(digest.is_none());
     commit_fixture_start(&store, preparation);
-    let permit = encode_frame(&WorkerPermit {
-        wire_version: WorkerWireVersion::V1,
-        binding: binding.clone(),
-    })
-    .unwrap();
     let (result, replies) = run_fixture_worker(&bootstrap, &permit);
     assert!(result.is_ok());
     let version = "unleash.agent-worker.v1";
@@ -311,7 +321,21 @@ fn assert_ordinary_worker_protocol() {
             worker_reply(version, "activated", &binding),
         ]
     );
+    assert_worker_confirmation(&replies, digest);
     store.shutdown().unwrap();
+}
+
+fn assert_worker_confirmation(replies: &[Value], expected: Option<Sha256Digest>) {
+    let ready: WorkerReply = serde_json::from_value(replies.first().unwrap().clone()).unwrap();
+    let read_acknowledgement = || {
+        serde_json::from_value::<WorkerActivationReply>(replies.get(1).unwrap().clone()).unwrap()
+    };
+    let confirmed = read_acknowledgement().confirm(&ready, expected).unwrap();
+    assert_eq!(confirmed.binding, ready.binding);
+    if expected.is_some() {
+        let other = Sha256Digest::from_bytes(b"some other workflow task");
+        assert!(read_acknowledgement().confirm(&ready, Some(other)).is_none());
+    }
 }
 
 fn task_permit(version: &str, binding: &WorkerBinding, work: &Value) -> Vec<u8> {

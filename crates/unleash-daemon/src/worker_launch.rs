@@ -10,8 +10,8 @@ use serde::de::DeserializeOwned;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
 use unleash_agent_worker::{
-    WorkerBinding, WorkerBootstrap, WorkerOutputFrame, WorkerPermit, WorkerReply, WorkerReplyKind,
-    WorkerWireVersion,
+    WorkerActivationReply, WorkerBinding, WorkerBootstrap, WorkerOutputFrame, WorkerPermit,
+    WorkerReply, WorkerReplyKind, WorkerTask, WorkerTaskPermit, WorkerWireVersion,
 };
 use unleash_domain::Sha256Digest;
 use unleash_platform::{
@@ -137,31 +137,27 @@ impl PendingInvocationWorker {
         store: Arc<UnleashStore>,
         shutdown: impl Future<Output = ()>,
     ) -> Result<RunningInvocationWorker, WorkerLaunchError> {
-        let permit = match encode_frame(&WorkerPermit {
-            wire_version: WorkerWireVersion::V1,
-            binding: self.ready.binding.clone(),
-        }) {
-            Ok(permit) => permit,
-            Err(error) => return Err(self.close_and_report_failure(error).await),
-        };
         let identity = self.identity.clone();
         let preparation = self.preparation.clone();
+        let binding = self.ready.binding.clone();
         let observation = self.process_observation();
         let start_observation = observation.clone();
         let start_store = Arc::clone(&store);
         let start = tokio::task::spawn_blocking(move || {
+            let (permit, task_digest) = encode_worker_permit(&preparation, &binding)?;
             if !matches!(
                 verify_process_identity(&identity),
                 Ok(ProcessVerification::Match)
             ) {
                 return Err(WorkerLaunchError::Identity);
             }
-            Ok(start_store.commit_invocation_worker_running(preparation, start_observation)?)
+            let cursor = start_store.commit_invocation_worker_running(preparation, start_observation)?;
+            Ok((cursor, permit, task_digest))
         })
         .await
         .unwrap_or(Err(WorkerLaunchError::NativeProcess));
-        let start_cursor = match start {
-            Ok(cursor) => cursor,
+        let (start_cursor, permit, task_digest) = match start {
+            Ok(started) => started,
             Err(error) => return Err(self.close_and_report_failure(error).await),
         };
 
@@ -169,19 +165,17 @@ impl PendingInvocationWorker {
             tokio::select! {
                 biased;
                 () = shutdown => None,
-                result = tokio::time::timeout(STARTUP_TIMEOUT, exchange_worker(&mut self.child, &permit)) => {
-                    result.ok().and_then(Result::ok)
-                }
+                result = tokio::time::timeout(
+                    STARTUP_TIMEOUT,
+                    exchange_worker::<WorkerActivationReply>(&mut self.child, &permit),
+                ) => result.ok().and_then(Result::ok),
             }
         } else {
             None
         };
-        let Some(acknowledgement) = reply.filter(|reply| {
-            reply.kind == WorkerReplyKind::Activated
-                && reply.wire_version == self.ready.wire_version
-                && reply.pid == self.ready.pid
-                && reply.binding == self.ready.binding
-        }) else {
+        let Some(acknowledgement) =
+            reply.and_then(|reply| reply.confirm(&self.ready, task_digest))
+        else {
             let preparation = self.preparation.clone();
             let process_exit_observed = self.close_after_failed_activation().await;
             let written = tokio::task::spawn_blocking(move || {
@@ -382,7 +376,8 @@ pub async fn prepare_invocation_worker(
         .kill_on_drop(true)
         .spawn()
         .map_err(|_| WorkerLaunchError::NativeProcess)?;
-    let (identity, ready) = match observe_ready(&mut child, &frame, &binding, &boot).await {
+    let version = worker_wire_version(&preparation);
+    let (identity, ready) = match observe_ready(&mut child, &frame, &binding, &boot, version).await {
         Ok(observation) => observation,
         Err(error) => {
             // This is the child we own; close it before releasing the preparation task.
@@ -407,12 +402,13 @@ async fn observe_ready(
     frame: &[u8],
     binding: &WorkerBinding,
     boot: &str,
+    version: WorkerWireVersion,
 ) -> Result<(OsProcessIdentity, WorkerReply), WorkerLaunchError> {
     let pid = child.id().ok_or(WorkerLaunchError::NativeProcess)?;
-    let ready = tokio::time::timeout(STARTUP_TIMEOUT, exchange_worker(child, frame))
+    let ready: WorkerReply = tokio::time::timeout(STARTUP_TIMEOUT, exchange_worker(child, frame))
         .await
         .map_err(|_| WorkerLaunchError::Deadline)??;
-    if ready.wire_version != WorkerWireVersion::V1
+    if ready.wire_version != version
         || ready.kind != WorkerReplyKind::Ready
         || ready.pid != pid
         || &ready.binding != binding
@@ -467,7 +463,7 @@ fn prepare_frame(
         scope_revision: preparation.scope_revision,
     };
     let bootstrap = WorkerBootstrap {
-        wire_version: WorkerWireVersion::V1,
+        wire_version: worker_wire_version(&preparation),
         binding: binding.clone(),
         manifest_json,
     };
@@ -478,6 +474,48 @@ fn prepare_frame(
     Ok((preparation, binding, frame))
 }
 
+fn worker_wire_version(preparation: &WorkerLaunchPreparation) -> WorkerWireVersion {
+    if preparation.workflow_task().is_some() {
+        WorkerWireVersion::V2
+    } else {
+        WorkerWireVersion::V1
+    }
+}
+
+fn encode_worker_permit(
+    preparation: &WorkerLaunchPreparation,
+    binding: &WorkerBinding,
+) -> Result<(Vec<u8>, Option<Sha256Digest>), WorkerLaunchError> {
+    let Some(task) = preparation.workflow_task() else {
+        let permit = WorkerPermit {
+            wire_version: WorkerWireVersion::V1,
+            binding: binding.clone(),
+        };
+        return Ok((encode_frame(&permit)?, None));
+    };
+    let inputs = task
+        .inputs()
+        .as_object()
+        .cloned()
+        .ok_or(WorkerLaunchError::Readiness)?;
+    let task = WorkerTask::new(
+        task.run_id(),
+        task.step_id(),
+        task.task_id(),
+        task.workflow_version_id(),
+        task.definition_hash(),
+        task.contract_version_id(),
+        inputs,
+    );
+    let digest = task.digest().map_err(|_| WorkerLaunchError::Readiness)?;
+    let permit = WorkerTaskPermit {
+        wire_version: WorkerWireVersion::V2,
+        binding: binding.clone(),
+        workflow_task: task,
+    };
+    Ok((encode_frame(&permit)?, Some(digest)))
+}
+
 fn encode_frame(message: &impl serde::Serialize) -> Result<Vec<u8>, WorkerLaunchError> {
     let payload = serde_json::to_vec(message).map_err(|_| WorkerLaunchError::Readiness)?;
     let mut frame = Vec::new();
@@ -485,10 +523,10 @@ fn encode_frame(message: &impl serde::Serialize) -> Result<Vec<u8>, WorkerLaunch
     Ok(frame)
 }
 
-async fn exchange_worker(
+async fn exchange_worker<T: DeserializeOwned>(
     child: &mut Child,
     frame: &[u8],
-) -> Result<WorkerReply, WorkerLaunchError> {
+) -> Result<T, WorkerLaunchError> {
     let stdin = child.stdin.as_mut().ok_or(WorkerLaunchError::Readiness)?;
     stdin
         .write_all(frame)
