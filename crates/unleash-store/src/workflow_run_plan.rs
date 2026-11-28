@@ -3,10 +3,13 @@
 use std::collections::BTreeMap;
 
 use rusqlite::{Connection, OptionalExtension, params};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use serde_json::Value;
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{DeserializeOwned, IgnoredAny},
+};
+use serde_json::{Map, Value};
 use unleash_domain::{MissionId, ProjectId, Revision, Sha256Digest};
-use unleash_protocol::{ReasonCode, from_json_str_strict};
+use unleash_protocol::{ProtocolError, ReasonCode, from_json_str_strict};
 use uuid::Uuid;
 
 use crate::{
@@ -763,7 +766,61 @@ struct StartBudget {
 #[derive(Deserialize)]
 struct EntrySkill {
     schema_version: String,
-    contract_profile: VersionRef,
+    #[serde(default, deserialize_with = "present_contract_reference")]
+    contract: Option<SkillContractReference>,
+    #[serde(default, deserialize_with = "present_contract_reference")]
+    contract_profile: Option<VersionRef>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SkillContractReference {
+    contract_id: String,
+    version: u32,
+    #[serde(rename = "rules")]
+    _rules: Vec<IgnoredAny>,
+}
+
+fn present_contract_reference<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned,
+{
+    let object = Map::<String, Value>::deserialize(deserializer)?;
+    T::deserialize(Value::Object(object))
+        .map(Some)
+        .map_err(serde::de::Error::custom)
+}
+
+impl EntrySkill {
+    fn retained_contract(
+        self,
+        conn: &Connection,
+        contracts: &[RegistryVersion],
+    ) -> Result<String, StoreError> {
+        if self.schema_version != "unleash.skill.v1" {
+            return Err(invalid("unsupported entry skill definition"));
+        }
+        let Some(contract) = self.contract else {
+            let profile = self
+                .contract_profile
+                .ok_or_else(|| invalid("missing entry skill contract reference"))?;
+            return retained_entry_contract(conn, contracts, &profile);
+        };
+        // The role's retained versions provide the scope of a canonical reference.
+        let requested = VersionRef {
+            id: contract.contract_id,
+            version: contract.version,
+            scope: None,
+        };
+        let selected = retained_entry_contract(conn, contracts, &requested)?;
+        if let Some(profile) = self.contract_profile
+            && retained_entry_contract(conn, contracts, &profile)? != selected
+        {
+            return Err(invalid("entry skill contract references are inconsistent"));
+        }
+        Ok(selected)
+    }
 }
 
 impl RunPlan {
@@ -838,11 +895,12 @@ impl RunPlan {
                 "entry task slot is unbound".to_owned(),
             ));
         };
-        let skill: EntrySkill = read_document(conn, config, entry_skill.content_hash)?;
-        if skill.schema_version != "unleash.skill.v1" {
-            return Err(invalid("unsupported entry skill definition"));
+        let document: Value = read_document(conn, config, entry_skill.content_hash)?;
+        if !document.is_object() {
+            return Err(invalid("entry skill definition must be an object"));
         }
-        let contract = retained_entry_contract(conn, contracts, &skill.contract_profile)?;
+        let skill = EntrySkill::deserialize(document).map_err(ProtocolError::Json)?;
+        let contract = skill.retained_contract(conn, contracts)?;
         Ok(EntryTask {
             node_id: node_id.to_owned(),
             scope: scope.clone(),
