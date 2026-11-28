@@ -127,7 +127,7 @@ async fn assert_failed_append_rolls_back(
     let mut fixture = MySqlConnection::connect_with(options)
         .await
         .unwrap_or_else(|_| panic!("failed to connect to the journal fixture"));
-    sqlx::query(
+    sqlx::raw_sql(
         "CREATE TRIGGER f002_reject_test_event BEFORE INSERT ON events
          FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'f002 journal fixture refusal'",
     )
@@ -142,7 +142,7 @@ async fn assert_failed_append_rolls_back(
     let project = store.get_project_snapshot(project_id).await;
     let receipt = store.inspect_command_receipt(&request.actor_id, command_id).await;
     let events = store.read_events(cursor.stream_id, cursor.sequence, 16, None).await;
-    sqlx::query("DROP TRIGGER f002_reject_test_event")
+    sqlx::raw_sql("DROP TRIGGER f002_reject_test_event")
         .execute(&mut fixture)
         .await
         .unwrap_or_else(|_| panic!("failed to remove the journal fixture trigger"));
