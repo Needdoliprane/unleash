@@ -223,7 +223,10 @@ fn t_f002_010_refuses_a_readable_source_with_incompatible_catalogue()
         std::fs::read(&restarted.db_path)? == source_bytes,
         "le refus a modifié le fichier principal de la source"
     );
-    assert!(std::fs::read(wal)? == wal_bytes, "le refus a modifié le WAL");
+    assert!(
+        std::fs::read(wal)? == wal_bytes,
+        "le refus a modifié le WAL"
+    );
     assert!(!target_root.try_exists()?, "la cible doit rester absente");
     Ok(())
 }
