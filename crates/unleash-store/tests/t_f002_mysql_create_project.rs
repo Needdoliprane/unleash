@@ -1643,6 +1643,66 @@ async fn t_f002_mysql_read_events_rejects_daemon_ready_with_stale_start() {
     reopened.shutdown().await.unwrap();
 }
 
+/// T-F002-001 / AC-F002-001 / REQ-PERSIST-001.
+#[tokio::test]
+#[ignore = "requires a disposable TLS-enabled MySQL 8.4 fixture"]
+async fn t_f002_mysql_read_events_rejects_recovery_child_with_divergent_parent_time() {
+    let options = fixture_options();
+    let mut store = MySqlProjectStore::connect(options.clone(), Arc::new(NoopCutpointObserver))
+        .await
+        .unwrap();
+    let (_, _, started) = store
+        .enter_daemon_recovery(
+            "fixture-boot-parent-time",
+            DaemonInstanceId::from_u128(0xf002_0e01),
+        )
+        .await
+        .unwrap();
+    let (_, ready) = store
+        .finish_daemon_recovery(started.event_id)
+        .await
+        .unwrap();
+    let stream = started.stream_id;
+    assert_eq!(
+        store
+            .read_events(stream, started.sequence, 1, None)
+            .await
+            .unwrap(),
+        ReadEventsOutcome::Events {
+            cursor: EventCursor::new(stream, ready.sequence),
+            events: vec![ready],
+        }
+    );
+    store.shutdown().await.unwrap();
+
+    let mut fixture = MySqlConnection::connect_with(&options)
+        .await
+        .unwrap_or_else(|_| panic!("failed to connect to the journal fixture"));
+    let changed = sqlx::query(
+        "UPDATE events SET recorded_at_ms = recorded_at_ms + 1
+         WHERE stream_id = ? AND event_id = ? AND event_type = 'DaemonRecoveryStarted'
+           AND recorded_at_ms = ?",
+    )
+    .bind(stream.to_string())
+    .bind(started.event_id.to_string())
+    .bind(started.recorded_at.timestamp_millis())
+    .execute(&mut fixture)
+    .await
+    .unwrap();
+    assert_eq!(changed.rows_affected(), 1);
+    fixture.close().await.unwrap();
+
+    let mut reopened = MySqlProjectStore::connect(options, Arc::new(NoopCutpointObserver))
+        .await
+        .unwrap();
+    let result = reopened.read_events(stream, started.sequence, 1, None).await;
+    reopened.shutdown().await.unwrap();
+    assert!(
+        matches!(result, Err(StoreError::InvariantViolation(_))),
+        "the child page must reject the divergent parent timestamp, got {result:?}"
+    );
+}
+
 async fn record_two_recovery_starts(
     store: &mut MySqlProjectStore,
 ) -> (EventEnvelope, DaemonStateRow, EventEnvelope) {
