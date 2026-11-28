@@ -298,7 +298,8 @@ async fn t_f002_mysql_initializes_and_reopens_current_schema() {
         let state = store.daemon_state().await.unwrap();
         let request = project_request(state.authority_generation, 30, "Current schema project");
         let project = request.envelope.project_id.unwrap();
-        let CommitOutcome::Committed(receipt) = store.commit_command(request.clone()).await.unwrap()
+        let CommitOutcome::Committed(receipt) =
+            store.commit_command(request.clone()).await.unwrap()
         else {
             panic!("expected a committed project before reopening the current schema");
         };
