@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Validation locale des brouillons v1 (REQ-COMP-002, REQ-COMP-004 et REQ-COMP-007).
+//! Validation locale des brouillons (REQ-COMP-002, REQ-COMP-004 et REQ-COMP-007).
 
 use std::sync::Arc;
 
@@ -7,7 +7,7 @@ use serde::de::IgnoredAny;
 use serde_json::Value;
 use unleash_domain::{ProjectId, Revision, Sha256Digest};
 use unleash_harness::{
-    ast::{Binding, decode},
+    ast::{Binding, Definition, decode},
     compiler::{
         CompilationBounds, CompilationDiagnostic, CompileWorkflowError, CompiledWorkflow,
         compile_workflow,
@@ -30,7 +30,7 @@ use uuid::Uuid;
 
 use crate::auth::AuthenticatedSession;
 use crate::error::store_error_to_ipc_error;
-use crate::workflow_validation_catalogue::{empty_manifest, resolve_local};
+use crate::workflow_validation_catalogue::{empty_failure_manifest, empty_manifest, resolve_local};
 
 /// Engage le rapport ou rejoue son reçu dans la portée de la session autorisée.
 pub(crate) async fn commit(
@@ -173,7 +173,7 @@ fn prepare_report(
             None
         }
         ValidationOutcome::Valid(compiled) => {
-            report.workflow_profile = Some(WorkflowValidationProfile::V1);
+            report.workflow_profile = Some(report_profile(compiled.profile));
             report.status = WorkflowValidationStatus::Valid;
             report.bounds = Some(report_bounds(&compiled.bounds)?);
             report.required_capabilities = Some(Vec::new());
@@ -192,6 +192,14 @@ fn prepare_report(
         },
         normalized_object,
     ))
+}
+
+fn report_profile(profile: Profile) -> WorkflowValidationProfile {
+    match profile {
+        Profile::V1 => WorkflowValidationProfile::V1,
+        Profile::V1_1 => WorkflowValidationProfile::V1_1,
+        Profile::V1_2 => WorkflowValidationProfile::V1_2,
+    }
 }
 
 fn report_bounds(bounds: &CompilationBounds) -> Result<WorkflowValidationBounds, StoreError> {
@@ -255,22 +263,29 @@ fn prepare_validation(
     reference: Option<WorkflowCatalogueSnapshotRef>,
     text: &str,
 ) -> Result<PreparedValidation, StoreError> {
-    if let Some(reference) = reference {
-        let (retained, entries) = store.resolve_workflow_validation_catalogue(
+    let (retained, entries) = if let Some(reference) = reference {
+        let (manifest, entries) = store.resolve_workflow_validation_catalogue(
             project,
             reference,
             session.allowed_projects.as_ref(),
         )?;
-        if entries.is_empty() {
-            return validate_syntax(text, retained);
-        }
-        return validate_output_types(store, &entries, text, Some(retained));
+        (Some(manifest), entries)
+    } else {
+        (None, store.read_workflow_validation_registry_entries(project)?)
+    };
+    let bytes = text.as_bytes();
+    let definition = decode(bytes);
+    if entries.is_empty()
+        && !definition
+            .as_ref()
+            .is_ok_and(|definition| definition.profile() == Profile::V1_1)
+    {
+        return validate_syntax(text, retained.map_or_else(empty_manifest, Ok)?);
     }
-    let entries = store.read_workflow_validation_registry_entries(project)?;
-    if entries.is_empty() {
-        return validate_syntax(text, empty_manifest()?);
-    }
-    validate_output_types(store, &entries, text, None)
+    let definition = definition.map_err(|_| {
+        capability_unavailable("La validation sur catalogue exige une définition décodable")
+    })?;
+    validate_output_types(store, &entries, bytes, &definition, retained)
 }
 
 fn validate_syntax(
@@ -304,18 +319,31 @@ fn validate_syntax(
 fn validate_output_types(
     store: &UnleashStore,
     entries: &[WorkflowValidationRegistryEntry],
-    text: &str,
+    bytes: &[u8],
+    definition: &Definition,
     retained_manifest: Option<Vec<u8>>,
 ) -> Result<PreparedValidation, StoreError> {
-    let bytes = text.as_bytes();
-    let definition = decode(bytes).map_err(|_| {
-        capability_unavailable("La validation sur catalogue exige une définition v1 décodable")
-    })?;
-    if definition.profile() != Profile::V1 {
-        return Err(capability_unavailable(
-            "La validation sur catalogue est disponible pour le profil v1",
-        ));
+    let profile = definition.profile();
+    match profile {
+        Profile::V1 => {}
+        Profile::V1_1 if definition.bindings().next().is_none() => {}
+        _ => {
+            return Err(capability_unavailable(
+                "La validation sur catalogue est indisponible pour cette définition",
+            ));
+        }
     }
+    let manifest_override = if profile == Profile::V1_1 {
+        let manifest = empty_failure_manifest()?;
+        if retained_manifest.as_ref().is_some_and(|retained| retained != &manifest) {
+            return Err(StoreError::EvidenceUnavailable(
+                "Le catalogue retenu ne correspond pas aux dépendances du workflow".to_owned(),
+            ));
+        }
+        Some(manifest)
+    } else {
+        retained_manifest
+    };
     let roles = definition
         .bindings()
         .map(|(_, binding)| match binding {
@@ -349,7 +377,7 @@ fn validate_output_types(
             let unavailable = || capability_unavailable("Besoins du workflow indéterminés");
             if compiled.diagnostics_truncated
                 || !compiled.diagnostics.is_empty()
-                || !catalogue.supports_local_workflow(&definition)
+                || !catalogue.supports_local_workflow(definition)
             {
                 return Err(unavailable());
             }
@@ -357,7 +385,7 @@ fn validate_output_types(
                 .manifest_with_local_contracts(store, entries)?
                 .ok_or_else(unavailable)?;
             return Ok(PreparedValidation {
-                catalogue_manifest_jcs: retained_manifest.unwrap_or(catalogue_manifest_jcs),
+                catalogue_manifest_jcs: manifest_override.unwrap_or(catalogue_manifest_jcs),
                 outcome: ValidationOutcome::Valid(compiled),
             });
         }
@@ -368,9 +396,9 @@ fn validate_output_types(
         }
     };
     Ok(PreparedValidation {
-        catalogue_manifest_jcs: retained_manifest.map_or_else(|| catalogue.manifest(), Ok)?,
+        catalogue_manifest_jcs: manifest_override.map_or_else(|| catalogue.manifest(), Ok)?,
         outcome: ValidationOutcome::Invalid {
-            profile: Some(WorkflowValidationProfile::V1),
+            profile: Some(report_profile(profile)),
             diagnostic: error_diagnostic(
                 "IncompatibleOutput",
                 pointer,

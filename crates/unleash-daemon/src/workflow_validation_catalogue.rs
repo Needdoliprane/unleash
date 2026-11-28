@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use unleash_harness::{
     ast::{Binding, Definition, Guard, NodeKind, TaskNode, TaskType},
     contract::{SchemaCheck, SchemaVerdict, evaluate_schema_rule},
+    profile::Profile,
     values::{Identifier, Version, VersionRef},
 };
 use unleash_protocol::{
@@ -62,6 +63,7 @@ impl<'a> ResolvedCatalogue<'a> {
             .all(|(role, skill)| supports_local_role_and_skill(role, skill))
             && definition.body().walk().all(|node| match node.kind() {
                 NodeKind::Sequence(_) => true,
+                NodeKind::Fail(_) => definition.profile() == Profile::V1_1,
                 NodeKind::Task(task) => {
                     task.task_type() == TaskType::ExecuteSkill
                         && self
@@ -232,9 +234,9 @@ fn is_supported_scalar_schema(schema: &Value) -> bool {
 }
 
 #[derive(Serialize)]
-struct CatalogueManifest {
+struct CatalogueManifest<'a> {
     schema_version: u8,
-    profiles: [WorkflowValidationProfile; 1],
+    profiles: &'a [WorkflowValidationProfile],
     #[serde(skip_serializing_if = "Vec::is_empty")]
     versions: Vec<Value>,
 }
@@ -248,7 +250,15 @@ struct QualifiedRegistryReference {
 }
 
 pub(super) fn empty_manifest() -> Result<Vec<u8>, StoreError> {
-    encode_manifest(Vec::new())
+    encode_manifest(&[WorkflowValidationProfile::V1], Vec::new())
+}
+
+pub(super) fn empty_failure_manifest() -> Result<Vec<u8>, StoreError> {
+    // La relecture du snapshot utilise le profil de base avant celui du rapport.
+    encode_manifest(
+        &[WorkflowValidationProfile::V1, WorkflowValidationProfile::V1_1],
+        Vec::new(),
+    )
 }
 
 pub(super) fn resolve_local<'entries, 'roles>(
@@ -300,7 +310,7 @@ fn manifest_for_versions<'a>(
             })
         })
         .collect();
-    encode_manifest(entries)
+    encode_manifest(&[WorkflowValidationProfile::V1], entries)
 }
 
 fn select_entry<'a>(
@@ -486,10 +496,13 @@ fn scope_value(scope: WorkflowValidationRegistryScope) -> Value {
     }
 }
 
-fn encode_manifest(versions: Vec<Value>) -> Result<Vec<u8>, StoreError> {
+fn encode_manifest(
+    profiles: &[WorkflowValidationProfile],
+    versions: Vec<Value>,
+) -> Result<Vec<u8>, StoreError> {
     Ok(canonicalize_to_vec(&CatalogueManifest {
         schema_version: 1,
-        profiles: [WorkflowValidationProfile::V1],
+        profiles,
         versions,
     })?)
 }

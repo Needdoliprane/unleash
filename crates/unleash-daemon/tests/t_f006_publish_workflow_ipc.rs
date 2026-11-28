@@ -582,10 +582,26 @@ async fn t_f006_009_publishes_forbidden_v1_1_root_fail_for_create_run() {
     );
     assert!(report.diagnostics.is_empty());
 
+    let frozen_report = validate_and_read_catalogue_report(
+        &mut client,
+        0x69b6,
+        Uuid::from_u128(0x69b6),
+        Some(report.catalogue_snapshot_ref),
+    )
+    .await
+    .expect("revalider avec le manifeste exact");
+    assert_eq!(
+        frozen_report,
+        WorkflowValidationProjection {
+            validation_report_id: Uuid::from_u128(0x69b6),
+            ..report.clone()
+        }
+    );
+
     let published = publish_and_derive(&mut client, &report, digest)
         .await
         .expect("PublishWorkflowVersion engage la version v1.1 validée");
-    assert_prepared_run_pins_publication(&mut client, create, &published, digest).await;
+    assert_run_starts_from_publication(&mut client, create, &published, digest).await;
     drop(client);
     daemon
         .shutdown_graceful("F006 publication du fail racine")
@@ -635,13 +651,17 @@ fn assert_retained_catalogue_has_no_dependencies(
     assert_eq!(Sha256Digest::from_bytes(&manifest), reference.digest);
     let manifest: Map<String, Value> =
         serde_json::from_slice(&manifest).expect("manifeste objet de fixture");
+    assert_eq!(
+        manifest.get("profiles"),
+        Some(&json!(["unleash.workflow.v1", "unleash.workflow.v1.1"]))
+    );
     if let Some(versions) = manifest.get("versions") {
         assert_eq!(versions, &json!([]));
     }
     store.shutdown().expect("fermer le Store de relecture");
 }
 
-async fn assert_prepared_run_pins_publication(
+async fn assert_run_starts_from_publication(
     client: &mut UnleashClient,
     draft: CommandEnvelope,
     published: &CommandReceipt,
@@ -694,16 +714,14 @@ async fn assert_prepared_run_pins_publication(
     assert_eq!(created.aggregate_id, run.as_uuid());
     assert_eq!(created.new_revision, Revision::new(1));
     assert_eq!(created.result_ref, Some(format!("workflow-run:{run}")));
-    let read = client
-        .query(&QueryEnvelope {
-            protocol_version: ProtocolVersion,
-            request_id: RequestId::from_u128(0x69b5),
-            query_type: "GetRun".to_owned(),
-            project_id: create.project_id,
-            payload: fixture_payload(json!({"run_id": run})),
-        })
-        .await
-        .expect("GetRun relit le run préparé");
+    let query = QueryEnvelope {
+        protocol_version: ProtocolVersion,
+        request_id: RequestId::from_u128(0x69b5),
+        query_type: "GetRun".to_owned(),
+        project_id: create.project_id,
+        payload: fixture_payload(json!({"run_id": run})),
+    };
+    let read = client.query(&query).await.expect("GetRun relit le run préparé");
     let cursor = read.watermark.expect("curseur du run préparé");
     assert_eq!(cursor.stream_id, created.event_cursor.stream_id);
     assert!(cursor.sequence >= created.event_cursor.sequence);
@@ -721,6 +739,29 @@ async fn assert_prepared_run_pins_publication(
         Some(&json!(version_id))
     );
     assert_eq!(read.result.get("definition_hash"), Some(&json!(digest)));
+
+    let start = CommandEnvelope {
+        request_id: RequestId::from_u128(0x69b8),
+        command_id: CommandId::from_u128(0x69b8),
+        expected_revision: created.new_revision,
+        command_type: "StartRun".to_owned(),
+        payload: Map::new(),
+        ..create
+    };
+    let started = client.send_command(&start).await.expect("démarrer le fail publié");
+    assert_eq!(started.state, ReceiptState::Completed);
+    assert_eq!(started.new_revision, Revision::new(2));
+    let failed = client
+        .query(&QueryEnvelope {
+            request_id: RequestId::from_u128(0x69b9),
+            ..query
+        })
+        .await
+        .expect("GetRun relit l’échec durable");
+    assert_eq!(failed.result.get("state"), Some(&json!("failed")));
+    assert_eq!(failed.result.get("workflow_version_id"), Some(&json!(version_id)));
+    assert_eq!(failed.result.get("definition_hash"), Some(&json!(digest)));
+    assert_eq!(client.send_command(&start).await.expect("rejouer le démarrage"), started);
 }
 
 // Le producteur de validation complet n'est pas requis pour exercer son manifeste retenu.
