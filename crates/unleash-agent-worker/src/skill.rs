@@ -3,8 +3,8 @@
 use std::{fmt, io::Write, marker::PhantomData};
 
 use serde::{Deserialize, Deserializer, Serialize, de};
-use serde_json::{Value, json};
-use unleash_domain::{ProjectId, Sha256Digest};
+use serde_json::json;
+use unleash_domain::{ProjectId, Sha256Digest, skill::is_supported_skill_format};
 use unleash_protocol::{canonical_sha256, parse_json_value_strict};
 
 use super::{
@@ -15,6 +15,25 @@ use super::{
 // Registry version numbers use the JSON safe integer range in skill.schema.json.
 const MAX_SKILL_VERSION: u64 = (1 << 53) - 1;
 const MAX_SKILL_ID_BYTES: usize = 128;
+
+impl WorkerWireVersion {
+    /// Select the private skill protocol from the original bytes of a pinned bundle.
+    ///
+    /// # Errors
+    /// Refuses malformed JSON, unknown skill formats and unsupported native executors.
+    pub fn for_pinned_skill(bytes: &[u8]) -> Result<Self, WorkerChannelError> {
+        let text = std::str::from_utf8(bytes).map_err(|_| WorkerChannelError::Message)?;
+        let bundle = parse_json_value_strict(text).map_err(|_| WorkerChannelError::Message)?;
+        if !is_supported_skill_format(&bundle) {
+            return Err(WorkerChannelError::Message);
+        }
+        Ok(if bundle.get("native_executor").is_some() {
+            Self::V4
+        } else {
+            Self::V3
+        })
+    }
+}
 
 /// Permit carrying the pinned task and its exact entry skill.
 #[derive(Deserialize, Serialize)]
@@ -198,8 +217,26 @@ impl WorkerSkillPermit {
         workflow_task: WorkerTask,
         entry_skill: WorkerEntrySkill,
     ) -> Result<(Self, WorkerSkillDigests), WorkerChannelError> {
+        Self::for_wire_version(WorkerWireVersion::V3, binding, workflow_task, entry_skill)
+    }
+
+    /// Prepare the skill permit for the version confirmed by the ready worker.
+    ///
+    /// # Errors
+    /// Refuses versions other than V3 or V4, invalid pins and an unsupported V4 executor.
+    pub fn for_wire_version(
+        wire_version: WorkerWireVersion,
+        binding: WorkerBinding,
+        workflow_task: WorkerTask,
+        entry_skill: WorkerEntrySkill,
+    ) -> Result<(Self, WorkerSkillDigests), WorkerChannelError> {
+        match wire_version {
+            WorkerWireVersion::V3 => {}
+            WorkerWireVersion::V4 => entry_skill.0.require_json_sha256_executor()?,
+            WorkerWireVersion::V1 | WorkerWireVersion::V2 => return Err(WorkerChannelError::Permit),
+        }
         let fields = SkillPermitFields {
-            wire_version: WorkerWireVersion::V3,
+            wire_version,
             binding,
             workflow_task,
             entry_skill: WireObject(entry_skill.0),
@@ -293,12 +330,8 @@ impl WorkerEntrySkill {
 
 impl EntrySkillFields {
     fn require_json_sha256_executor(&self) -> Result<(), WorkerChannelError> {
-        let bundle =
-            parse_json_value_strict(&self.bundle_json).map_err(|_| WorkerChannelError::Message)?;
-        let executor = json!({"kind": "json_sha256", "version": 1});
-        if bundle.get("schema_version").and_then(Value::as_str) == Some("unleash.skill.v2")
-            && bundle.get("native_executor") == Some(&executor)
-        {
+        let version = WorkerWireVersion::for_pinned_skill(self.bundle_json.as_bytes())?;
+        if version == WorkerWireVersion::V4 {
             Ok(())
         } else {
             Err(WorkerChannelError::Message)

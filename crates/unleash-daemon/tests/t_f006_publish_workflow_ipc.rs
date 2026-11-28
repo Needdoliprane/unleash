@@ -17,14 +17,18 @@ mod workflow_run;
 
 use std::collections::HashSet;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde_json::{Map, Value, json};
 use unleash_client::{ClientConfig, ClientError, UnleashClient};
+use unleash_daemon::execution_scheduler::ExecutionSchedulingInputs;
+use unleash_daemon::worker_launch::{InvocationWorkerStep, WorkerLaunchError};
 use unleash_daemon::{DaemonConfig, DaemonHandle, DaemonStartOutcome, UnleashDaemon};
 use unleash_domain::{
-    ActorId, AgentLevel, CommandId, DraftId, MissionId, ProjectId, RequestId, Revision, RunId,
-    Sequence, Sha256Digest,
+    ActorId, AgentId, AgentLevel, AttemptId, CommandId, DraftId, InvocationId, MissionId, PoolId,
+    ProjectId, RequestId, Revision, RunId, Sequence, Sha256Digest, TimestampMs,
 };
 use unleash_platform::{current_boot_identity, effective_uid};
 use unleash_protocol::workflow_validation::{
@@ -33,12 +37,14 @@ use unleash_protocol::workflow_validation::{
 };
 use unleash_protocol::{
     ClientKind, CommandEnvelope, CommandReceipt, CreateRunSource, ErrorCode, EventCausation,
-    ProtocolVersion, QueryEnvelope, ReasonCode, ReceiptState, WorkflowValidationProjection,
-    canonical_sha256, canonicalize_to_vec,
+    EventEnvelope, ProtocolVersion, QueryEnvelope, ReasonCode, ReceiptState, SubscribeEventsFrame,
+    SubscribeEventsRequest, WorkflowValidationProjection, canonical_sha256, canonicalize_to_vec,
 };
+use unleash_store::admission::INVOCATION_ELIGIBILITY_OBSERVER_PRINCIPAL;
 use unleash_store::{
-    AggregateKind, CallerAuthority, CommandMutation, CommitCommandRequest, PrepareObjectRequest,
-    ReadEventsOutcome, StoreConfig, StoreError, UnleashStore, WriteCriticality,
+    AdmissionSnapshotToken, AdmissionUnit, AggregateKind, CallerAuthority, CommandMutation,
+    CommitCommandRequest, PrepareObjectRequest, ReadEventsOutcome, StoreConfig, StoreError,
+    UnleashStore, WriteCriticality,
 };
 use unleash_testkit::local_test_dir;
 use uuid::Uuid;
@@ -49,6 +55,7 @@ const DERIVED_DRAFT: DraftId = DraftId::from_u128(0x6903);
 const REPORT: Uuid = Uuid::from_u128(0x6904);
 const WORKFLOW_ID: &str = "workflow.publication-fixture";
 const VERSION: u32 = 1;
+const NATIVE_MODEL_POLICY_ID: &str = "policy.native-json";
 
 fn definition_fixture() -> Value {
     // Le profil v1.1 autorise un workflow sans liaison de rôle ni opération.
@@ -842,16 +849,17 @@ fn fixture_contract_profile(
         "required": ["change_request", "base_snapshot"],
         "properties": {"change_request": {"type": "string"}, "base_snapshot": {"type": "string"}}
     });
-    let (output_field, output_type) = match entry_contract {
-        FixtureSkillContract::NativeJsonSha256(_) => ("sha256", "string"),
-        FixtureSkillContract::Embedded | FixtureSkillContract::LegacyProfile => ("ok", "boolean"),
+    let (output_field, output_type) = if entry_contract.native_executor().is_some() {
+        ("sha256", "string")
+    } else {
+        ("ok", "boolean")
     };
     let output = json!({
         "type": "object",
         "required": [output_field],
         "properties": {(output_field): {"type": output_type}}
     });
-    let rule = json!({
+    let output_rule = json!({
         "id": "output-shape",
         "validator": "json_schema",
         "phase": "completion",
@@ -859,7 +867,20 @@ fn fixture_contract_profile(
         "on_unknown": "block",
         "parameters": {"target": "output"}
     });
+    let mut rules = Vec::new();
+    if matches!(entry_contract, FixtureSkillContract::NativeInputAndOutput) {
+        rules.push(json!({
+            "id": "input-shape", "validator": "json_schema", "phase": "input",
+            "severity": "required", "on_unknown": "fail", "parameters": {"target": "input"}
+        }));
+    }
+    rules.push(output_rule);
     let hash = |value: &Value| canonical_sha256(value).expect("empreinte RFC 8785").hex();
+    let required: Vec<_> = rules
+        .iter()
+        .rev()
+        .map(|rule| json!({"id": rule.get("id").expect("règle nommée"), "sha256": hash(rule)}))
+        .collect();
     let profile = json!({
         "schema_version": "unleash.contract-profile.v1",
         "profile_id": "contract.publication",
@@ -867,7 +888,7 @@ fn fixture_contract_profile(
         "canonicalization": "RFC8785",
         "input_schema_sha256": hash(&input),
         "output_schema_sha256": hash(&output),
-        "required_rules": [{"id": "output-shape", "sha256": hash(&rule)}],
+        "required_rules": required,
         "allowed_extension_validators": [],
         "execution_versions": {
             "compiler": {"id": "workflow-compiler", "version": 1},
@@ -876,7 +897,7 @@ fn fixture_contract_profile(
         }
     });
     let contract =
-        json!({"contract_id": "contract.publication", "version": version, "rules": [rule]});
+        json!({"contract_id": "contract.publication", "version": version, "rules": rules});
     (input, output, contract, profile)
 }
 
@@ -885,6 +906,44 @@ enum FixtureSkillContract {
     Embedded,
     LegacyProfile,
     NativeJsonSha256(u64),
+    NativeInputAndOutput,
+}
+
+impl FixtureSkillContract {
+    fn native_executor(self) -> Option<u64> {
+        match self {
+            Self::NativeJsonSha256(version) => Some(version),
+            Self::NativeInputAndOutput => Some(1),
+            Self::Embedded | Self::LegacyProfile => None,
+        }
+    }
+}
+
+fn add_native_role_metadata(role: &mut Value, actor: &ActorId) {
+    role.as_object_mut()
+        .expect("rôle natif de fixture")
+        .extend(fixture_payload(json!({
+            "name": "Empreinte JSON",
+            "objective": "Calculer l’empreinte des entrées de la tâche.",
+            "responsibilities": ["Rendre une empreinte conforme au contrat."],
+            "model_policy": {
+                "policy_ref": {"id": NATIVE_MODEL_POLICY_ID, "version": 1},
+                "required_capabilities": [], "fallback_allowed": false
+            },
+            "permission_constraints": {
+                "max_scope_kind": "project", "allow_cross_repository": false, "allow_delegation": false
+            },
+            "scope_policy": {
+                "assignment_required": true, "paths_mode": "explicit", "worktree_required": false
+            },
+            "context_policy": {
+                "allowed_sources": ["mission"], "max_input_tokens": 32, "include_private_reasoning": false
+            },
+            "provenance": {
+                "author": actor.as_str(),
+                "discovery_receipt_id": "publication-role-v2-discovery", "derived_from": []
+            }
+        })));
 }
 
 fn add_native_skill_metadata(skill: &mut Value, executor_version: u64) {
@@ -966,7 +1025,7 @@ fn publish_contract_fixture(
     let skill_ref = json!({"id": "skill.publication", "version": 2, "scope": project});
     let contract_ref =
         json!({"id": "contract.publication", "version": contract_version, "scope": global});
-    let role = json!({
+    let mut role = json!({
         "schema_version": "unleash.role.v1",
         "role_id": "role.publication",
         "version": 2,
@@ -982,10 +1041,8 @@ fn publish_contract_fixture(
     let (input, output, contract, profile) =
         fixture_contract_profile(contract_version, entry_contract);
     let (contract_field, descriptor) = match entry_contract {
-        FixtureSkillContract::Embedded | FixtureSkillContract::NativeJsonSha256(_) => {
-            ("contract", contract)
-        }
         FixtureSkillContract::LegacyProfile => ("contract_profile", contract_ref),
+        _ => ("contract", contract),
     };
     let mut skill = json!({
         "schema_version": "unleash.skill.v1",
@@ -1001,7 +1058,8 @@ fn publish_contract_fixture(
         "acl": {"requested_grants": []},
         "evaluation_policy": {"judge_policy": "none"}
     });
-    if let FixtureSkillContract::NativeJsonSha256(executor_version) = entry_contract {
+    if let Some(executor_version) = entry_contract.native_executor() {
+        add_native_role_metadata(&mut role, actor);
         add_native_skill_metadata(&mut skill, executor_version);
     }
 
@@ -1059,14 +1117,17 @@ struct NativePublication {
     catalogue: [Value; 3],
 }
 
-fn seed_native_publication(config: StoreConfig, executor_version: u64) -> NativePublication {
+fn seed_native_publication(
+    config: StoreConfig,
+    entry_contract: FixtureSkillContract,
+) -> NativePublication {
     let actor = ActorId::new(format!("uid:{}", effective_uid())).expect("acteur local de fixture");
     let (fixture, _, _) = workflow_run::prepare(config, actor.clone(), AgentLevel::N, |_, _, _| {});
     seed_project(&fixture.store, &actor);
     let (role, skill, [profile, _]) = publish_contract_fixture(
         &fixture,
         &actor,
-        FixtureSkillContract::NativeJsonSha256(executor_version),
+        entry_contract,
         2,
     );
     let mut definition = definition_with_local_contract();
@@ -1107,7 +1168,7 @@ fn seed_native_publication(config: StoreConfig, executor_version: u64) -> Native
 async fn validate_native_publication(
     data: &Path,
     rendezvous: &Path,
-    executor_version: u64,
+    entry_contract: FixtureSkillContract,
 ) -> (
     DaemonConfig,
     NativePublication,
@@ -1118,7 +1179,7 @@ async fn validate_native_publication(
         .expect("protéger le rendez-vous de fixture");
     let seed_config = fixture_store_config(data);
     let mut fixture =
-        tokio::task::spawn_blocking(move || seed_native_publication(seed_config, executor_version))
+        tokio::task::spawn_blocking(move || seed_native_publication(seed_config, entry_contract))
             .await
             .expect("préparer le catalogue et le texte natif");
     let config = DaemonConfig {
@@ -1152,7 +1213,17 @@ struct PreparedNativeRun {
 }
 
 async fn prepare_published_native_run(data: &Path, rendezvous: &Path) -> PreparedNativeRun {
-    let (config, fixture, report) = validate_native_publication(data, rendezvous, 1).await;
+    prepare_published_native_contract(data, rendezvous, FixtureSkillContract::NativeJsonSha256(1))
+        .await
+}
+
+async fn prepare_published_native_contract(
+    data: &Path,
+    rendezvous: &Path,
+    entry_contract: FixtureSkillContract,
+) -> PreparedNativeRun {
+    let (config, fixture, report) =
+        validate_native_publication(data, rendezvous, entry_contract).await;
     let NativePublication {
         mut draft,
         digest,
@@ -1385,11 +1456,538 @@ fn assert_native_start_activation(
     store.shutdown().expect("fermer le Store de relecture");
 }
 
+// T-F005-001 / REQ-WF-001 : la sortie doit provenir de la tentative réellement lancée.
+#[tokio::test]
+#[ignore = "requires the packaged Rust worker via UNLEASH_TEST_AGENT_WORKER_BIN"]
+async fn t_f005_001_executes_the_pinned_native_skill_on_its_admitted_attempt() {
+    let executable = PathBuf::from(
+        std::env::var_os("UNLEASH_TEST_AGENT_WORKER_BIN").expect("chemin du worker Rust du banc"),
+    );
+    assert!(executable.is_absolute() && executable.is_file());
+    let rendezvous = local_test_dir("f005-worker-rdv").expect("socket de fixture");
+    let data = local_test_dir("f005-worker-data").expect("données de fixture");
+    let config = fixture_store_config(data.path());
+    let mut run = prepare_published_native_run(data.path(), rendezvous.path()).await;
+    let outcome = execute_published_native_task(&mut run, &config, &executable).await;
+    drop(run.client);
+    run.daemon
+        .shutdown_graceful("F005 exécution du skill natif")
+        .await
+        .expect("drainer le worker et arrêter le daemon");
+    drop(run.daemon);
+
+    let (attempt, digest) = outcome.expect("produire et attribuer la sortie du skill natif");
+    tokio::task::spawn_blocking(move || {
+        // RFC 8785 des entrées base_snapshot et change_request de merge-only-workflow.json.
+        let expected =
+            br#"{"sha256":"sha256:abaa47f5ad3f64724ed045d310d2014af03eecd815771656b85c7f7d76d1accf"}"#;
+        let store = UnleashStore::open(config).expect("rouvrir le Store de la tentative");
+        let retained = store
+            .read_invocation_output_candidate(attempt)
+            .expect("vérifier les octets du candidat dans le CAS")
+            .expect("candidat persistant pour cette tentative");
+        assert_eq!(retained.as_slice(), expected.as_slice());
+        assert_eq!(
+            digest.as_prefixed_str(),
+            "sha256:b2d683481d33f606056c6643e5256c6a2eb8ac721aa498bb757a43bdfbdbaff1"
+        );
+        assert_eq!(Sha256Digest::from_bytes(&retained), digest);
+        store.shutdown().expect("fermer le Store de relecture");
+    })
+    .await
+    .expect("relire le candidat de sortie natif après arrêt");
+}
+
+// T-F005-001 / REQ-WF-001 / REQ-AGENT-005 — observer l’inventaire avant tout lancement.
+#[tokio::test]
+async fn t_f005_001_attests_the_native_input_and_output_rules_before_admission() {
+    let rendezvous = local_test_dir("f005-rules-rdv").expect("socket de fixture");
+    let data = local_test_dir("f005-rules-data").expect("données de fixture");
+    let config = fixture_store_config(data.path());
+    let mut run = prepare_published_native_contract(
+        data.path(),
+        rendezvous.path(),
+        FixtureSkillContract::NativeInputAndOutput,
+    )
+    .await;
+    let assignment = assign_native_entry_task(&mut run).await.expect("AssignTask");
+    let invocation = assignment.invocation;
+    let bundle = assignment.bundle;
+    let read_config = config.clone();
+    let hash =
+        tokio::task::spawn_blocking(move || native_observation_hash(&read_config, &assignment))
+            .await
+            .expect("attendre l’observation native");
+    drop(run.client);
+    run.daemon
+        .shutdown_graceful("F005 inventaire des règles locales")
+        .await
+        .expect("arrêter le daemon après observation");
+    drop(run.daemon);
+
+    let hash = hash.expect("l'observateur doit publier sa décision pour l'affectation");
+    let proof: Value = tokio::task::spawn_blocking(move || {
+        let store = UnleashStore::open(config).expect("rouvrir le Store de l’observation");
+        let bytes = store
+            .read_verified_object_bytes(hash)
+            .expect("relire la preuve CAS");
+        store.shutdown().expect("fermer le Store");
+        serde_json::from_slice(&bytes).expect("décoder l’observation publiée")
+    })
+    .await
+    .expect("relire l’inventaire avant admission");
+    assert_eq!(proof.get("invocation_id"), Some(&json!(invocation)));
+    assert_eq!(proof.get("effective_bundle_hash"), Some(&json!(bundle)));
+    assert_eq!(
+        proof.get("billable_effects"),
+        Some(&json!([])),
+        "les deux règles locales épinglées doivent produire un inventaire vide avant admission"
+    );
+    for (field, path) in [
+        ("run_plan", "/effective_bundle_hash"),
+        ("role", "/plan/bindings/developer/role/content_hash"),
+        ("skill", "/plan/bindings/developer/entry_skill/content_hash"),
+        (
+            "contract",
+            "/plan/bindings/developer/contracts/0/content_hash",
+        ),
+    ] {
+        assert_eq!(
+            proof.get("effect_documents").and_then(|pins| pins.get(field)),
+            Some(run.projection.pointer(path).expect("document épinglé dans le run")),
+            "{field}"
+        );
+    }
+}
+
+fn native_observation_hash(
+    config: &StoreConfig,
+    assignment: &NativeAssignment,
+) -> Result<Sha256Digest, String> {
+    let (_, token) = wait_for_native_turn_coordinates(config, assignment)?;
+    let unit = AdmissionUnit::Invocation(assignment.invocation);
+    let binding = format!(
+        "execution-eligibility:v1:{}:{}:{}:{}:{}:{}",
+        unit.kind(),
+        assignment.invocation,
+        assignment.revision,
+        token.authority_generation,
+        token.daemon_epoch,
+        token.inputs
+    );
+    let db = Connection::open_with_flags(&config.db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .expect("lire la décision de l’observateur");
+    let hash: String = db
+        .query_row(
+            "SELECT e.object_hash FROM admission_eligibility_observations a
+             JOIN evidence e USING(evidence_id)
+             JOIN object_references r ON r.owner_kind='evidence' AND r.owner_id=e.evidence_id
+                 AND r.source_field='object_hash' AND r.object_hash=e.object_hash AND r.state='live'
+             WHERE e.snapshot_ref=?1 AND e.producer_id=?2 AND e.kind='observation'
+                 AND e.schema_version=1 AND e.availability='available'
+             ORDER BY a.observation_seq DESC LIMIT 1",
+            rusqlite::params![binding, INVOCATION_ELIGIBILITY_OBSERVER_PRINCIPAL],
+            |row| row.get(0),
+        )
+        .map_err(|error| format!("observation de l’affectation indisponible ({error})"))?;
+    hash.parse()
+        .map_err(|error| format!("empreinte de l’observation invalide ({error})"))
+}
+
+struct NativeAssignment {
+    task: Uuid,
+    invocation: InvocationId,
+    revision: Revision,
+    bundle: Sha256Digest,
+}
+
+impl PreparedNativeRun {
+    async fn command(
+        &mut self,
+        id: u128,
+        verb: &str,
+        aggregate_id: Uuid,
+        expected_revision: Revision,
+        payload: Value,
+    ) -> Result<CommandReceipt, String> {
+        self.client
+            .send_command(&CommandEnvelope {
+                request_id: RequestId::from_u128(id),
+                command_id: CommandId::from_u128(id),
+                command_type: verb.to_owned(),
+                aggregate_id,
+                expected_revision,
+                payload: fixture_payload(payload),
+                ..self.create.clone()
+            })
+            .await
+            .map_err(|error| format!("{verb}: {error:?}"))
+    }
+}
+
+// La sélection épingle le profil configuré. La politique du calcul natif lui accorde zéro appel modèle.
+async fn configure_native_assignment_policy(run: &mut PreparedNativeRun) -> Result<(), String> {
+    let profile_id = Uuid::from_u128(0x69e3);
+    let configured = run
+        .command(
+            0x69e3,
+            "SetProviderProfile",
+            profile_id,
+            Revision::INITIAL,
+            json!({
+                "provider_kind": "lmstudio", "dialect": {"kind": "openai_chat_completions", "version": 1},
+                "endpoint": "http://127.0.0.1:9/v1", "model": "workflow-native-fixture",
+                "locality": "local_only", "server_management": "user_managed",
+                "auth": {"kind": "none"}, "pricing": {"kind": "none_local"},
+                "limits": {
+                    "max_inflight": 1, "connect_timeout_ms": 2000, "queue_timeout_ms": 1000,
+                    "load_timeout_ms": 180_000, "first_token_timeout_ms": 60_000, "generation_timeout_ms": 300_000
+                },
+                "declared_capabilities": ["text"]
+            }),
+        )
+        .await?;
+    assert_eq!(configured.new_revision, Revision::new(1));
+    let profile = run
+        .client
+        .query(&QueryEnvelope {
+            protocol_version: ProtocolVersion,
+            request_id: RequestId::from_u128(0x69e4),
+            query_type: "GetProviderProfile".to_owned(),
+            project_id: Some(PROJECT),
+            payload: fixture_payload(json!({"profile_id": profile_id, "profile_version": 1})),
+        })
+        .await
+        .map_err(|error| format!("GetProviderProfile: {error:?}"))?
+        .result;
+    assert_eq!(profile.get("profile_id"), Some(&json!(profile_id)));
+    assert_eq!(profile.get("profile_version"), Some(&json!(1)));
+    let digest: Sha256Digest = profile
+        .get("configuration_digest")
+        .and_then(Value::as_str)
+        .expect("empreinte du profil configuré")
+        .parse()
+        .expect("SHA-256 du profil configuré");
+    let reference = json!({"profile_id": profile_id, "profile_version": 1, "digest": digest});
+    let scope = json!({"kind": "project", "owner_id": PROJECT});
+    let settings = run
+        .command(
+            0x69e5,
+            "SetSettings",
+            PROJECT.as_uuid(),
+            Revision::INITIAL,
+            json!({"scope_kind": "project", "scope_id": PROJECT, "patch": {
+                "model_selection_binding": {
+                    "operation": "upsert", "configuration_scope": scope,
+                    "skill_ref": {"skill_id": "skill.publication", "skill_version": 2, "skill_scope": scope},
+                    "preferred_profile_ref": reference
+                },
+                "model_policy_version": {
+                    "operation": "publish", "policy_id": NATIVE_MODEL_POLICY_ID,
+                    "allowed_profiles": [reference], "allowed_capabilities": [], "fallback_profiles": [],
+                    "limits": {
+                        "max_llm_calls": 0, "max_output_tokens": 0,
+                        "max_cost_microusd": 0, "max_duration_seconds": 60
+                    }
+                }
+            }}),
+        )
+        .await?;
+    assert_eq!(settings.new_revision, Revision::new(1));
+    Ok(())
+}
+
+async fn assign_native_entry_task(run: &mut PreparedNativeRun) -> Result<NativeAssignment, String> {
+    let run_id = run.create.aggregate_id;
+    let started = run
+        .command(
+            0x69e0,
+            "StartRun",
+            run_id,
+            run.receipt.new_revision,
+            json!({}),
+        )
+        .await?;
+    assert_eq!(started.state, ReceiptState::Completed);
+    let node = native_receipt_event(&run.client, &started, run_id, "NodeActivated").await?;
+    assert_eq!(
+        node.payload.get("definition_node_id"),
+        Some(&json!("develop"))
+    );
+    let task: Uuid = node
+        .payload
+        .get("task_id")
+        .and_then(Value::as_str)
+        .expect("tâche activée")
+        .parse()
+        .expect("identité de la tâche");
+    let agent = AgentId::from_u128(0x69e1);
+    let created = run
+        .command(
+            0x69e1,
+            "CreateAgent",
+            agent.as_uuid(),
+            Revision::INITIAL,
+            json!({
+                "mission_id": run.projection.get("mission_id").expect("mission du run"),
+                "mission_revision": 1, "task_id": task, "task_revision": 1,
+            }),
+        )
+        .await?;
+    assert_eq!(created.state, ReceiptState::Completed);
+    configure_native_assignment_policy(run).await?;
+    let assigned = run
+        .command(
+            0x69e2,
+            "AssignTask",
+            task,
+            Revision::new(1),
+            json!({"agent_id": agent}),
+        )
+        .await?;
+    assert_eq!(assigned.state, ReceiptState::Accepted);
+    let invocation: InvocationId = assigned
+        .result_ref
+        .as_deref()
+        .and_then(|reference| reference.strip_prefix("invocation:"))
+        .expect("invocation du reçu AssignTask")
+        .parse()
+        .expect("identité de l’invocation");
+    let queued =
+        native_receipt_event(&run.client, &assigned, invocation.as_uuid(), "InvocationQueued")
+            .await?;
+    assert_eq!(queued.payload.get("task_id"), Some(&json!(task)));
+    assert_eq!(
+        queued.payload.get("trigger_event_id"),
+        Some(&json!(node.event_id))
+    );
+    let bundle = queued
+        .payload
+        .get("effective_bundle_hash")
+        .and_then(Value::as_str)
+        .expect("bundle engagé à la mise en file")
+        .parse()
+        .expect("empreinte du bundle");
+    Ok(NativeAssignment {
+        task,
+        invocation,
+        revision: queued.aggregate_revision,
+        bundle,
+    })
+}
+
+async fn native_receipt_event(
+    client: &UnleashClient,
+    receipt: &CommandReceipt,
+    aggregate: Uuid,
+    kind: &str,
+) -> Result<EventEnvelope, String> {
+    let mut stream = client
+        .subscribe_events(&SubscribeEventsRequest {
+            stream_id: receipt.event_cursor.stream_id,
+            after_sequence: Sequence::new(receipt.event_cursor.sequence.as_u64() - 1),
+            project_id: Some(PROJECT),
+            aggregate_id: Some(aggregate),
+            batch_limit: 16,
+        })
+        .await
+        .expect("suivre le dernier événement du reçu");
+    let frame = tokio::time::timeout(Duration::from_secs(5), stream.next_frame())
+        .await
+        .expect("événement engagé dans le délai de la fixture")
+        .expect("lire le flux IPC")
+        .expect("flux du daemon ouvert");
+    let SubscribeEventsFrame::Events { events, .. } = frame else {
+        return Err(format!("le flux exige une resynchronisation pour {kind}"));
+    };
+    events
+        .into_iter()
+        .find(|event| {
+            event.event_type == kind
+                && event.command_id == Some(receipt.command_id)
+                && event.aggregate_id == aggregate
+                && event.sequence == receipt.event_cursor.sequence
+        })
+        .ok_or_else(|| format!("événement {kind} absent au curseur du reçu"))
+}
+
+async fn execute_published_native_task(
+    run: &mut PreparedNativeRun,
+    config: &StoreConfig,
+    executable: &Path,
+) -> Result<(AttemptId, Sha256Digest), String> {
+    let assignment = assign_native_entry_task(run).await?;
+    let invocation = assignment.invocation;
+    let read_config = config.clone();
+    let (pool, token) = tokio::task::spawn_blocking(move || {
+        wait_for_native_turn_coordinates(&read_config, &assignment)
+    })
+    .await
+    .expect("lire les coordonnées du tour")?;
+    let unit = AdmissionUnit::Invocation(invocation);
+    let mut inputs = ExecutionSchedulingInputs::default();
+    inputs.budgets.insert(unit, Vec::new());
+    let turn = run
+        .daemon
+        .schedule_invocation_worker(pool, token, inputs, executable)
+        .await
+        .map_err(|error| match error {
+            WorkerLaunchError::Admission(error @ StoreError::EvidenceUnavailable(_)) => {
+                format!("preuve d’admission indisponible pour {invocation} ({error:?})")
+            }
+            WorkerLaunchError::Admission(error @ StoreError::RevisionConflict { .. }) => {
+                format!("jeton du tour périmé après observation de {invocation} ({error:?})")
+            }
+            error => format!("ordonnancement du worker : {error:?}"),
+        })?;
+    let InvocationWorkerStep::Admitted { admission, start } = turn else {
+        return Err(format!("invocation attendue {invocation}, décision {turn:?}"));
+    };
+    assert_eq!(admission.unit, unit);
+    let attempt = admission.attempt_id.expect("tentative réservée");
+    let (cursor, identity) =
+        start.map_err(|error| format!("démarrage du worker Rust : {error:?}"))?;
+    assert_eq!(cursor.stream_id, admission.event_cursor.stream_id);
+    assert!(cursor.sequence > admission.event_cursor.sequence);
+    assert!(identity.pid > 0);
+    let database = config.db_path.clone();
+    let digest = tokio::task::spawn_blocking(move || {
+        wait_for_native_output(&database, invocation, attempt)
+    })
+    .await
+    .expect("observer la référence de sortie de la tentative")
+    .ok_or_else(|| format!("aucun candidat pour l’invocation {invocation}, tentative {attempt}"))?;
+    Ok((attempt, digest))
+}
+
+fn wait_for_native_turn_coordinates(
+    config: &StoreConfig,
+    assignment: &NativeAssignment,
+) -> Result<(PoolId, AdmissionSnapshotToken), String> {
+    let db = Connection::open_with_flags(&config.db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .expect("lire la file du daemon");
+    let invocation = assignment.invocation;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let (pool, token) = native_turn_coordinates(&db, assignment)?;
+        if let Some(expiry) = token.valid_until {
+            if expiry <= config.clock.now_ms() {
+                return Err(format!("observation d’éligibilité expirée pour {invocation}"));
+            }
+            return Ok((pool, token));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(format!(
+                "aucune observation d’éligibilité disponible pour {invocation} et son bundle {} \
+                 après 5 s (entrées {}, observations {})",
+                assignment.bundle, token.inputs, token.observations
+            ));
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(20)));
+    }
+}
+
+fn native_turn_coordinates(
+    db: &Connection,
+    assignment: &NativeAssignment,
+) -> Result<(PoolId, AdmissionSnapshotToken), String> {
+    // Lire la dernière décision et son jeton dans le même instantané SQLite.
+    let invocation = assignment.invocation;
+    let (pool, generation, epoch, inputs, observations, expiry) = db
+        .query_row(
+            "SELECT p.pool_id,d.authority_generation,d.daemon_epoch,s.revision,o.revision,
+                    (SELECT CASE WHEN e.producer_id=?5 AND e.kind='observation'
+                                  AND e.schema_version=1 AND e.availability='available'
+                                 THEN a.valid_until_ms END
+                     FROM admission_eligibility_observations a
+                     JOIN evidence e USING(evidence_id) WHERE e.snapshot_ref=printf(
+                       'execution-eligibility:v1:%s:%s:%d:%s:%d:%d',?4,i.invocation_id,i.revision,
+                       d.authority_generation,d.daemon_epoch,s.revision)
+                     ORDER BY a.observation_seq DESC LIMIT 1)
+             FROM capacity_pools p, daemon_state d, admission_source_clock s, admission_observation_clock o,
+                  invocations i
+             WHERE p.pool_kind='execution' AND p.scope_key='global' AND p.unit='slot'
+               AND d.singleton=1 AND s.singleton=1 AND o.singleton=1
+               AND i.invocation_id=?1 AND i.task_id=?2 AND i.state='queued' AND i.effective_bundle_hash=?3
+               AND EXISTS(SELECT 1 FROM object_references WHERE owner_kind='task' AND owner_id=?2
+                   AND source_field GLOB 'effective_bundle/*' AND state='live' AND object_hash=?3)",
+            rusqlite::params![
+                invocation.to_string(),
+                assignment.task.to_string(),
+                assignment.bundle.as_prefixed_str(),
+                AdmissionUnit::Invocation(invocation).kind(),
+                INVOCATION_ELIGIBILITY_OBSERVER_PRINCIPAL,
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, Option<i64>>(5)?,
+                ))
+            },
+        )
+        .optional()
+        .expect("lire l’affectation et son observation")
+        .ok_or_else(|| format!("affectation en file ou bundle vivant absent pour {invocation}"))?;
+    let epoch = u64::try_from(epoch).expect("époque du daemon négative");
+    let inputs = u64::try_from(inputs).expect("révision des entrées négative");
+    let observations = u64::try_from(observations).expect("révision des observations négative");
+    Ok((
+        pool.parse().expect("pool global"),
+        AdmissionSnapshotToken {
+            authority_generation: generation.parse().expect("lignée courante"),
+            daemon_epoch: unleash_domain::DaemonEpoch::new(epoch),
+            inputs: Revision::new(inputs),
+            observations: Revision::new(observations),
+            valid_until: expiry.map(TimestampMs::new),
+        },
+    ))
+}
+
+fn wait_for_native_output(
+    database: &Path,
+    invocation: InvocationId,
+    attempt: AttemptId,
+) -> Option<Sha256Digest> {
+    let db = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .expect("observer la tentative dans le Store actif");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let hash: Option<String> = db
+            .query_row(
+                "SELECT r.object_hash FROM invocation_attempts a JOIN object_references r
+                 ON r.owner_kind='invocation_attempt' AND r.owner_id=a.attempt_id
+                 WHERE a.invocation_id=?1 AND a.attempt_id=?2 AND r.source_field='output_candidate'
+                   AND r.state='live'",
+                rusqlite::params![invocation.to_string(), attempt.to_string()],
+                |row| row.get(0),
+            )
+            .optional()
+            .expect("lire la référence du candidat");
+        if let Some(hash) = hash {
+            return Some(hash.parse().expect("empreinte du candidat"));
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
 #[tokio::test]
 async fn t_f006_009_refuses_an_unknown_native_skill_executor_version() {
     let rendezvous = local_test_dir("f006-native-rdv").expect("socket de fixture");
     let data = local_test_dir("f006-native-data").expect("données de fixture");
-    let (_, _, report) = validate_native_publication(data.path(), rendezvous.path(), 2).await;
+    let (_, _, report) = validate_native_publication(
+        data.path(),
+        rendezvous.path(),
+        FixtureSkillContract::NativeJsonSha256(2),
+    )
+    .await;
     assert!(
         matches!(&report, Err(ClientError::Remote(error))
             if error.code == ErrorCode::ContractViolation

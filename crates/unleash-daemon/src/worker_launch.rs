@@ -154,11 +154,12 @@ impl PendingInvocationWorker {
         let identity = self.identity.clone();
         let preparation = self.preparation.clone();
         let binding = self.ready.binding.clone();
+        let wire_version = self.ready.wire_version;
         let observation = self.process_observation();
         let start_observation = observation.clone();
         let start_store = Arc::clone(&store);
         let start = tokio::task::spawn_blocking(move || {
-            let (permit, expected) = encode_worker_permit(&preparation, &binding)?;
+            let (permit, expected) = encode_worker_permit(&preparation, &binding, wire_version)?;
             if !matches!(
                 verify_process_identity(&identity),
                 Ok(ProcessVerification::Match)
@@ -285,7 +286,7 @@ impl RunningInvocationWorker {
         self.start_cursor
     }
 
-    /// Retain one candidate from the activated child and assess the pinned V3 output shape.
+    /// Retain one candidate from the activated child and assess the pinned skill output shape.
     /// Draining may cancel the read before a complete frame has been accepted.
     pub(crate) async fn collect_output_until_shutdown(
         &mut self,
@@ -313,7 +314,10 @@ impl RunningInvocationWorker {
         )
         .await?;
         if let Some(digest) = candidate
-            && self.acknowledgement.wire_version == WorkerWireVersion::V3
+            && matches!(
+                self.acknowledgement.wire_version,
+                WorkerWireVersion::V3 | WorkerWireVersion::V4
+            )
         {
             let preparation = self.pending.preparation.clone();
             let attempt_id = preparation.attempt_id;
@@ -394,10 +398,17 @@ pub async fn prepare_invocation_worker(
         return Err(WorkerLaunchError::NativeProcess);
     }
     let boot = admission.lease.boot_identity.clone();
-    let (preparation, binding, frame) =
-        tokio::task::spawn_blocking(move || prepare_frame(&store, admission))
-            .await
-            .map_err(|_| WorkerLaunchError::NativeProcess)??;
+    let (
+        preparation,
+        WorkerBootstrap {
+            wire_version: version,
+            binding,
+            ..
+        },
+        frame,
+    ) = tokio::task::spawn_blocking(move || prepare_frame(&store, admission))
+        .await
+        .map_err(|_| WorkerLaunchError::NativeProcess)??;
     let mut child = Command::new(executable)
         .env_clear()
         .stdin(Stdio::piped())
@@ -406,7 +417,6 @@ pub async fn prepare_invocation_worker(
         .kill_on_drop(true)
         .spawn()
         .map_err(|_| WorkerLaunchError::NativeProcess)?;
-    let version = worker_wire_version(&preparation);
     let (identity, ready) = match observe_ready(&mut child, &frame, &binding, &boot, version).await
     {
         Ok(observation) => observation,
@@ -472,7 +482,7 @@ async fn reap_child(child: &mut Child) -> Result<std::process::ExitStatus, Worke
 fn prepare_frame(
     store: &UnleashStore,
     admission: AdmissionCommit,
-) -> Result<(WorkerLaunchPreparation, WorkerBinding, Vec<u8>), WorkerLaunchError> {
+) -> Result<(WorkerLaunchPreparation, WorkerBootstrap, Vec<u8>), WorkerLaunchError> {
     let lease = admission.lease.clone();
     let reservation = admission.reservation_id;
     let (preparation, manifest) = store.claim_invocation_worker(admission)?;
@@ -494,23 +504,27 @@ fn prepare_frame(
         scope_revision: preparation.scope_revision,
     };
     let bootstrap = WorkerBootstrap {
-        wire_version: worker_wire_version(&preparation),
-        binding: binding.clone(),
+        wire_version: worker_wire_version(&preparation)?,
+        binding,
         manifest_json,
     };
     bootstrap
         .verify()
         .map_err(|_| WorkerLaunchError::Manifest)?;
     let frame = encode_frame(&bootstrap).map_err(|_| WorkerLaunchError::Manifest)?;
-    Ok((preparation, binding, frame))
+    Ok((preparation, bootstrap, frame))
 }
 
-fn worker_wire_version(preparation: &WorkerLaunchPreparation) -> WorkerWireVersion {
-    match preparation.workflow_task() {
-        Some(task) if task.entry_skill().is_some() => WorkerWireVersion::V3,
-        Some(_) => WorkerWireVersion::V2,
-        None => WorkerWireVersion::V1,
-    }
+fn worker_wire_version(
+    preparation: &WorkerLaunchPreparation,
+) -> Result<WorkerWireVersion, WorkerLaunchError> {
+    let Some(task) = preparation.workflow_task() else {
+        return Ok(WorkerWireVersion::V1);
+    };
+    let Some(skill) = task.entry_skill() else {
+        return Ok(WorkerWireVersion::V2);
+    };
+    WorkerWireVersion::for_pinned_skill(skill.bytes()).map_err(|_| WorkerLaunchError::Readiness)
 }
 
 #[derive(Clone, Copy)]
@@ -531,10 +545,11 @@ impl WorkerPermitExpectation {
 fn encode_worker_permit(
     preparation: &WorkerLaunchPreparation,
     binding: &WorkerBinding,
+    wire_version: WorkerWireVersion,
 ) -> Result<(Vec<u8>, WorkerPermitExpectation), WorkerLaunchError> {
     let Some(task) = preparation.workflow_task() else {
         let permit = WorkerPermit {
-            wire_version: WorkerWireVersion::V1,
+            wire_version,
             binding: binding.clone(),
         };
         let frame = encode_frame(&permit)?;
@@ -574,8 +589,13 @@ fn encode_worker_permit(
             pin.content_hash,
             text,
         );
-        let (permit, digests) = WorkerSkillPermit::new(binding.clone(), workflow_task, entry_skill)
-            .map_err(|_| WorkerLaunchError::Readiness)?;
+        let (permit, digests) = WorkerSkillPermit::for_wire_version(
+            wire_version,
+            binding.clone(),
+            workflow_task,
+            entry_skill,
+        )
+        .map_err(|_| WorkerLaunchError::Readiness)?;
         let frame = encode_frame(&permit)?;
         return Ok((frame, WorkerPermitExpectation::Skill(digests)));
     }
@@ -583,7 +603,7 @@ fn encode_worker_permit(
         .digest()
         .map_err(|_| WorkerLaunchError::Readiness)?;
     let permit = WorkerTaskPermit {
-        wire_version: WorkerWireVersion::V2,
+        wire_version,
         binding: binding.clone(),
         workflow_task,
     };
