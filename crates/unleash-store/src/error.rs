@@ -2,7 +2,8 @@
 
 use thiserror::Error;
 use unleash_domain::{
-    ActionId, AuthorityGeneration, CommandId, ReceiptId, Revision, Sha256Digest, StreamId,
+    ActionId, AuthorityGeneration, CommandId, DaemonInstanceId, ReceiptId, Revision, Sha256Digest,
+    StreamId,
 };
 use unleash_protocol::{ErrorCode, EventCursor, IpcError, ReasonCode, RetryClass};
 
@@ -48,6 +49,20 @@ pub enum StoreError {
     /// Erreur d'I/O stockage (`SQLITE_IOERR`) ou canal writer fermé.
     #[error("Stockage indisponible (SQLITE_IOERR) : {0}")]
     StorageUnavailable(String),
+
+    /// Le stockage n'a pas confirmé l'issue d'un commit de commande.
+    #[error("Issue du commit de la commande {command_id} inconnue")]
+    CommandCommitOutcomeUnknown {
+        /// Commande dont le reçu doit être recherché avant toute nouvelle décision.
+        command_id: CommandId,
+    },
+
+    /// Le stockage n'a pas confirmé le commit d'une entrée en récupération.
+    #[error("Issue du commit de reprise inconnue pour l'instance {daemon_instance_id}")]
+    RecoveryEntryCommitOutcomeUnknown {
+        /// Instance dont l'entrée doit être réconciliée avec l'état et le journal durables.
+        daemon_instance_id: DaemonInstanceId,
+    },
 
     /// Corruption détectée (`SQLITE_CORRUPT`, `SQLITE_NOTADB`, échec `integrity_check`).
     #[error("Corruption de stockage détectée : {0}")]
@@ -422,7 +437,9 @@ impl StoreError {
                 reason: Some(r), ..
             } => r.error_code(),
 
-            Self::ActionOutcomeUnknown { .. } => ErrorCode::OutcomeUnknown,
+            Self::CommandCommitOutcomeUnknown { .. }
+            | Self::RecoveryEntryCommitOutcomeUnknown { .. }
+            | Self::ActionOutcomeUnknown { .. } => ErrorCode::OutcomeUnknown,
 
             Self::Unauthorized(_) | Self::IdentityUnverified(_) => ErrorCode::CapabilityDenied,
             Self::CapabilityDenied { reason, .. } => reason.error_code(),
@@ -533,6 +550,7 @@ impl StoreError {
                 err = err.with_command_id(*cmd);
             }
             Self::IdempotencyConflict { command_id }
+            | Self::CommandCommitOutcomeUnknown { command_id }
             | Self::IdempotencyWindowExpired { command_id, .. } => {
                 err = err.with_command_id(*command_id);
             }
@@ -736,5 +754,27 @@ mod tests {
                 assert_eq!(ipc.reason_code, Some(rc));
             }
         }
+    }
+
+    #[test]
+    fn command_commit_uncertainty_disables_retry() {
+        let command_id = CommandId::from_u128(6);
+        let error = StoreError::CommandCommitOutcomeUnknown { command_id };
+        let ipc = error.to_ipc_error();
+        assert_eq!(ipc.code, ErrorCode::OutcomeUnknown);
+        assert_eq!(ipc.command_id, Some(command_id));
+        assert_eq!(error.retry_class(), RetryClass::Never);
+    }
+
+    #[test]
+    fn recovery_entry_commit_uncertainty_disables_retry() {
+        let daemon_instance_id = DaemonInstanceId::from_u128(7);
+        let error = StoreError::RecoveryEntryCommitOutcomeUnknown { daemon_instance_id };
+        let ipc = error.to_ipc_error();
+        assert_eq!(ipc.code, ErrorCode::OutcomeUnknown);
+        assert_eq!(ipc.retry_class, RetryClass::Never);
+        assert_eq!(ipc.reason_code, None);
+        assert_eq!(ipc.command_id, None);
+        assert!(ipc.message.contains(&daemon_instance_id.to_string()));
     }
 }
