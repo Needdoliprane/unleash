@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! T-F006-009 / AC-F006-009 / REQ-COMP-009 — première publication révisionnée.
 //! T-F006-007 / REQ-COMP-007 — compilation sur un catalogue figé.
+//! T-F005-001 / REQ-WF-001 — démarrage d'un run publié avec son skill natif épinglé.
 
 #![expect(
     clippy::expect_used,
@@ -707,29 +708,8 @@ async fn assert_run_starts_from_publication(
 ) {
     let (mission, scope) = assign_publication_fixture_mission(client, &draft).await;
     let run = RunId::from_u128(0x69b4);
-    let create = CommandEnvelope {
-        request_id: RequestId::from_u128(0x69b4),
-        command_id: CommandId::from_u128(0x69b4),
-        aggregate_id: run.as_uuid(),
-        command_type: "CreateRun".to_owned(),
-        payload: fixture_payload(json!({
-            "mission_id": mission,
-            "source": version_source(digest),
-            "purpose": "operational",
-            "predecessor_run_id": null,
-            "selection_reason": "Préparer le run de la version locale publiée",
-            "scope_ref": scope,
-        })),
-        ..draft
-    };
-    let created = client
-        .send_command(&create)
-        .await
-        .expect("CreateRun prépare la version publiée");
-    assert_eq!(created.state, ReceiptState::Completed);
-    assert_eq!(created.aggregate_id, run.as_uuid());
-    assert_eq!(created.new_revision, Revision::new(1));
-    assert_eq!(created.result_ref, Some(format!("workflow-run:{run}")));
+    let (create, created) =
+        create_publication_run(client, draft, run, mission, scope, digest).await;
     let query = QueryEnvelope {
         protocol_version: ProtocolVersion,
         request_id: RequestId::from_u128(0x69b5),
@@ -795,6 +775,40 @@ async fn assert_run_starts_from_publication(
     );
 }
 
+async fn create_publication_run(
+    client: &mut UnleashClient,
+    draft: CommandEnvelope,
+    run: RunId,
+    mission: MissionId,
+    scope: Sha256Digest,
+    digest: Sha256Digest,
+) -> (CommandEnvelope, CommandReceipt) {
+    let create = CommandEnvelope {
+        request_id: RequestId::from_uuid(run.as_uuid()),
+        command_id: CommandId::from_uuid(run.as_uuid()),
+        aggregate_id: run.as_uuid(),
+        command_type: "CreateRun".to_owned(),
+        payload: fixture_payload(json!({
+            "mission_id": mission,
+            "source": version_source(digest),
+            "purpose": "operational",
+            "predecessor_run_id": null,
+            "selection_reason": "Préparer le run de la version locale publiée",
+            "scope_ref": scope,
+        })),
+        ..draft
+    };
+    let created = client
+        .send_command(&create)
+        .await
+        .expect("CreateRun prépare la version publiée");
+    assert_eq!(created.state, ReceiptState::Completed);
+    assert_eq!(created.aggregate_id, run.as_uuid());
+    assert_eq!(created.new_revision, Revision::new(1));
+    assert_eq!(created.result_ref, Some(format!("workflow-run:{run}")));
+    (create, created)
+}
+
 // Le producteur de validation complet n'est pas requis pour exercer son manifeste retenu.
 fn definition_with_local_contract() -> Value {
     let mut definition: Value = serde_json::from_str(include_str!(
@@ -819,16 +833,23 @@ fn definition_with_local_contract() -> Value {
     definition
 }
 
-fn fixture_contract_profile(version: u64) -> (Value, Value, Value, Value) {
+fn fixture_contract_profile(
+    version: u64,
+    entry_contract: FixtureSkillContract,
+) -> (Value, Value, Value, Value) {
     let input = json!({
         "type": "object",
         "required": ["change_request", "base_snapshot"],
         "properties": {"change_request": {"type": "string"}, "base_snapshot": {"type": "string"}}
     });
+    let (output_field, output_type) = match entry_contract {
+        FixtureSkillContract::NativeJsonSha256(_) => ("sha256", "string"),
+        FixtureSkillContract::Embedded | FixtureSkillContract::LegacyProfile => ("ok", "boolean"),
+    };
     let output = json!({
         "type": "object",
-        "required": ["ok"],
-        "properties": {"ok": {"type": "boolean"}}
+        "required": [output_field],
+        "properties": {(output_field): {"type": output_type}}
     });
     let rule = json!({
         "id": "output-shape",
@@ -863,6 +884,29 @@ fn fixture_contract_profile(version: u64) -> (Value, Value, Value, Value) {
 enum FixtureSkillContract {
     Embedded,
     LegacyProfile,
+    NativeJsonSha256(u64),
+}
+
+fn add_native_skill_metadata(skill: &mut Value, executor_version: u64) {
+    skill
+        .as_object_mut()
+        .expect("bundle de skill objet")
+        .extend(fixture_payload(json!({
+            "schema_version": "unleash.skill.v2",
+            "name": "Empreinte JSON",
+            "description": "Empreinte des entrées de la tâche",
+            "instructions": "Calculer le SHA-256 du JSON canonique des entrées.",
+            "native_executor": {"kind": "json_sha256", "version": executor_version},
+            "acl": {"read_scopes": ["project"], "requested_grants": []},
+            "evaluation_policy": {"required_checks": ["schema"], "judge_policy": "none"},
+            "provenance": {
+                "author": "fixture",
+                "source_uri": null,
+                "license": "Apache-2.0",
+                "discovery_receipt_id": "publication-skill-v2-discovery",
+                "derived_from": []
+            }
+        })));
 }
 
 fn publish_fixture_registry_pin(
@@ -935,12 +979,15 @@ fn publish_contract_fixture(
         "model_policy": {"required_capabilities": [], "fallback_allowed": false},
         "scope_policy": {"worktree_required": false}
     });
-    let (input, output, contract, profile) = fixture_contract_profile(contract_version);
+    let (input, output, contract, profile) =
+        fixture_contract_profile(contract_version, entry_contract);
     let (contract_field, descriptor) = match entry_contract {
-        FixtureSkillContract::Embedded => ("contract", contract),
+        FixtureSkillContract::Embedded | FixtureSkillContract::NativeJsonSha256(_) => {
+            ("contract", contract)
+        }
         FixtureSkillContract::LegacyProfile => ("contract_profile", contract_ref),
     };
-    let skill = json!({
+    let mut skill = json!({
         "schema_version": "unleash.skill.v1",
         "skill_id": "skill.publication",
         "version": 2,
@@ -954,6 +1001,9 @@ fn publish_contract_fixture(
         "acl": {"requested_grants": []},
         "evaluation_policy": {"judge_policy": "none"}
     });
+    if let FixtureSkillContract::NativeJsonSha256(executor_version) = entry_contract {
+        add_native_skill_metadata(&mut skill, executor_version);
+    }
 
     let role = publish_fixture_registry_pin(
         fixture,
@@ -1001,6 +1051,375 @@ fn publication_catalogue(versions: &[Value]) -> Vec<u8> {
         "versions": versions,
     }))
     .expect("manifeste canonique de fixture")
+}
+
+struct NativePublication {
+    draft: CommandEnvelope,
+    digest: Sha256Digest,
+    catalogue: [Value; 3],
+}
+
+fn seed_native_publication(config: StoreConfig, executor_version: u64) -> NativePublication {
+    let actor = ActorId::new(format!("uid:{}", effective_uid())).expect("acteur local de fixture");
+    let (fixture, _, _) = workflow_run::prepare(config, actor.clone(), AgentLevel::N, |_, _, _| {});
+    seed_project(&fixture.store, &actor);
+    let (role, skill, [profile, _]) = publish_contract_fixture(
+        &fixture,
+        &actor,
+        FixtureSkillContract::NativeJsonSha256(executor_version),
+        2,
+    );
+    let mut definition = definition_with_local_contract();
+    assert_eq!(definition.pointer("/body/id"), Some(&json!("develop")));
+    assert_eq!(
+        definition.pointer("/body/binding"),
+        Some(&json!("developer"))
+    );
+    assert_eq!(
+        definition.pointer("/body/task_type"),
+        Some(&json!("execute_skill"))
+    );
+    let completion = definition
+        .get_mut("completion")
+        .expect("condition du workflow");
+    *completion =
+        json!({"success_when": {"op": "exists", "path": "/results/develop/outputs/sha256"}});
+    let digest = canonical_sha256(&definition).expect("empreinte de la définition");
+    let text = serde_json::to_string_pretty(&definition).expect("source du brouillon natif");
+    let draft = seed_command(
+        &fixture.store,
+        0x69c0,
+        "CreateWorkflowDraft",
+        DRAFT.as_uuid(),
+        json!({"source": {"kind": "text", "text": text}}),
+    );
+    fixture
+        .store
+        .shutdown()
+        .expect("fermer le Store de préparation");
+    NativePublication {
+        draft,
+        digest,
+        catalogue: [profile, role, skill],
+    }
+}
+
+async fn validate_native_publication(
+    data: &Path,
+    rendezvous: &Path,
+    executor_version: u64,
+) -> (
+    DaemonConfig,
+    NativePublication,
+    Result<WorkflowValidationProjection, ClientError>,
+) {
+    tokio::fs::set_permissions(rendezvous, std::fs::Permissions::from_mode(0o700))
+        .await
+        .expect("protéger le rendez-vous de fixture");
+    let seed_config = fixture_store_config(data);
+    let mut fixture =
+        tokio::task::spawn_blocking(move || seed_native_publication(seed_config, executor_version))
+            .await
+            .expect("préparer le catalogue et le texte natif");
+    let config = DaemonConfig {
+        data_root: Some(data.to_path_buf()),
+        rendezvous_dir: Some(rendezvous.to_path_buf()),
+        ..DaemonConfig::default()
+    };
+    let (daemon, mut client) = start_fixture_daemon(config.clone()).await;
+    fixture.draft.authority_generation = client.hello().authority_generation;
+    let created = client
+        .send_command(&fixture.draft)
+        .await
+        .expect("créer le brouillon");
+    assert_eq!(created.state, ReceiptState::Completed);
+    assert_eq!(created.new_revision, Revision::new(1));
+    let report = validate_and_read_catalogue_report(&mut client, 0x69c1, REPORT, None).await;
+    drop(client);
+    daemon
+        .shutdown_graceful("F006 validation du skill natif")
+        .await
+        .expect("arrêter le daemon après validation");
+    (config, fixture, report)
+}
+
+struct PreparedNativeRun {
+    daemon: DaemonHandle,
+    client: UnleashClient,
+    create: CommandEnvelope,
+    receipt: CommandReceipt,
+    projection: Value,
+}
+
+async fn prepare_published_native_run(data: &Path, rendezvous: &Path) -> PreparedNativeRun {
+    let (config, fixture, report) = validate_native_publication(data, rendezvous, 1).await;
+    let NativePublication {
+        mut draft,
+        digest,
+        catalogue,
+    } = fixture;
+    let report = report.expect("ValidateWorkflowDraft accepte le bundle natif épinglé");
+    assert_eq!(
+        report.status,
+        WorkflowValidationStatus::Valid,
+        "{:?}",
+        report.diagnostics
+    );
+    assert_eq!(report.draft_id, DRAFT);
+    assert_eq!(report.draft_revision, Revision::new(1));
+    assert_eq!(report.normalized_digest, Some(digest));
+    let manifest = publication_catalogue(&catalogue);
+    let reference = report.catalogue_snapshot_ref;
+    assert_eq!(
+        reference,
+        WorkflowCatalogueSnapshotRef {
+            schema_version: 1,
+            digest: Sha256Digest::from_bytes(&manifest),
+        }
+    );
+    let store_config = fixture_store_config(data);
+    tokio::task::spawn_blocking(move || {
+        assert_frozen_catalogue_manifest(store_config, reference, &manifest);
+    })
+    .await
+    .expect("relire les pins exacts du catalogue de validation");
+
+    let (daemon, mut client) = start_fixture_daemon(config).await;
+    let published = publish_and_derive(&mut client, &report, digest)
+        .await
+        .expect("PublishWorkflowVersion engage le workflow natif validé");
+    draft.authority_generation = client.hello().authority_generation;
+    let (mission, scope) = assign_publication_fixture_mission(&mut client, &draft).await;
+    let run = RunId::from_u128(0x69c4);
+    let (create, prepared) =
+        create_publication_run(&mut client, draft, run, mission, scope, digest).await;
+    let detail = client
+        .get_run(RequestId::from_u128(0x69c5), PROJECT, run)
+        .await
+        .expect("GetRun relit le plan natif épinglé");
+    assert_eq!(detail.state(), Some("prepared"));
+    assert_eq!(detail.watermark.stream_id, prepared.event_cursor.stream_id);
+    assert!(detail.watermark.sequence >= prepared.event_cursor.sequence);
+    let version_id = published
+        .result_ref
+        .as_deref()
+        .and_then(|value| value.strip_prefix("workflow-version:"))
+        .expect("identité de la version publiée");
+    assert_eq!(detail.workflow_version_id(), Some(version_id));
+    assert_eq!(detail.result.get("definition_hash"), Some(&json!(digest)));
+    assert_native_run_pins(&detail.result, &catalogue);
+    PreparedNativeRun {
+        daemon,
+        client,
+        create,
+        receipt: prepared,
+        projection: detail.result,
+    }
+}
+
+#[tokio::test]
+async fn t_f006_009_publishes_a_workflow_with_a_pinned_native_skill() {
+    let rendezvous = local_test_dir("f006-native-rdv").expect("socket de fixture");
+    let data = local_test_dir("f006-native-data").expect("données de fixture");
+    let prepared = prepare_published_native_run(data.path(), rendezvous.path()).await;
+    drop(prepared.client);
+    prepared
+        .daemon
+        .shutdown_graceful("F006 publication du skill natif")
+        .await
+        .expect("arrêter le daemon de publication");
+}
+
+#[tokio::test]
+async fn t_f005_001_starts_a_run_with_a_pinned_native_skill() {
+    let rendezvous = local_test_dir("f005-native-rdv").expect("socket de fixture");
+    let data = local_test_dir("f005-native-data").expect("données de fixture");
+    let PreparedNativeRun {
+        daemon,
+        mut client,
+        create,
+        receipt: prepared,
+        projection,
+    } = prepare_published_native_run(data.path(), rendezvous.path()).await;
+    let run = RunId::from_uuid(create.aggregate_id);
+    let start = CommandEnvelope {
+        request_id: RequestId::from_u128(0x69d0),
+        command_id: CommandId::from_u128(0x69d0),
+        command_type: "StartRun".to_owned(),
+        expected_revision: prepared.new_revision,
+        payload: Map::new(),
+        ..create
+    };
+    let started = client.send_command(&start).await;
+    let retained = client
+        .get_command_receipt(RequestId::from_u128(0x69d1), start.command_id)
+        .await;
+    let running = client
+        .get_run(RequestId::from_u128(0x69d2), PROJECT, run)
+        .await;
+    drop(client);
+    daemon
+        .shutdown_graceful("F005 démarrage du skill natif")
+        .await
+        .expect("arrêter le daemon après StartRun");
+    drop(daemon);
+
+    let started = started.expect("StartRun doit activer la tâche au skill natif épinglé");
+    assert_eq!(started.command_id, start.command_id);
+    assert_eq!(started.aggregate_id, run.as_uuid());
+    assert_eq!(started.state, ReceiptState::Completed);
+    assert_eq!(started.new_revision, Revision::new(2));
+    assert_eq!(started.result_ref, Some(format!("workflow-run:{run}")));
+    let retained = retained.expect("relire le reçu de démarrage");
+    assert_eq!(retained.authority_generation, start.authority_generation);
+    assert_eq!(retained.receipt, started);
+    let running = running.expect("GetRun relit le run démarré");
+    assert_eq!(running.state(), Some("running"));
+    assert_eq!(running.revision(), Some(2));
+    assert_eq!(running.watermark.stream_id, started.event_cursor.stream_id);
+    assert!(running.watermark.sequence >= started.event_cursor.sequence);
+    for field in [
+        "workflow_version_id",
+        "definition_hash",
+        "effective_bundle_hash",
+        "plan",
+    ] {
+        assert_eq!(running.result.get(field), projection.get(field), "{field}");
+    }
+    let config = fixture_store_config(data.path());
+    tokio::task::spawn_blocking(move || {
+        assert_native_start_activation(config, &prepared, &started, &projection);
+    })
+    .await
+    .expect("relire la tâche et son activation engagées");
+}
+
+#[expect(
+    clippy::panic,
+    reason = "La fixture doit conserver le journal du démarrage"
+)]
+fn assert_native_start_activation(
+    config: StoreConfig,
+    prepared: &CommandReceipt,
+    receipt: &CommandReceipt,
+    projection: &Value,
+) {
+    let store = UnleashStore::open(config).expect("rouvrir le Store du run démarré");
+    let cursor = prepared.event_cursor;
+    assert_eq!(cursor.stream_id, receipt.event_cursor.stream_id);
+    let ReadEventsOutcome::Events { events, .. } = store
+        .read_events(cursor.stream_id, cursor.sequence, 32, None)
+        .expect("relire les événements depuis la préparation du run")
+    else {
+        panic!("le curseur du run préparé doit être lisible");
+    };
+    let mut events = events.iter().filter(|event| {
+        event.command_id == Some(receipt.command_id)
+            && matches!(event.event_type.as_str(), "RunStarted" | "NodeActivated")
+    });
+    let start = events.next().expect("événement de démarrage");
+    let node = events.next().expect("événement d'activation de la tâche");
+    assert!(events.next().is_none());
+    assert_eq!(start.event_type, "RunStarted");
+    assert_eq!(node.event_type, "NodeActivated");
+    assert!(start.sequence < node.sequence && node.sequence <= receipt.event_cursor.sequence);
+    for event in [start, node] {
+        assert_eq!(event.project_id, Some(PROJECT));
+        assert_eq!(event.aggregate_id, receipt.aggregate_id);
+        assert_eq!(event.aggregate_revision, receipt.new_revision);
+        assert_eq!(
+            event.causation,
+            EventCausation::from_command_receipt(receipt.receipt_id)
+        );
+        for field in ["workflow_version_id", "definition_hash"] {
+            assert_eq!(event.payload.get(field), projection.get(field), "{field}");
+        }
+    }
+    assert_eq!(
+        start.payload.get("effective_bundle_hash"),
+        projection.get("effective_bundle_hash")
+    );
+    assert_eq!(
+        node.payload.get("definition_node_id"),
+        Some(&json!("develop"))
+    );
+    assert_eq!(node.payload.get("step_attempt"), Some(&json!(1)));
+    assert_eq!(node.payload.get("state"), Some(&json!("ready")));
+    let task = node
+        .payload
+        .get("task_id")
+        .and_then(Value::as_str)
+        .expect("tâche activée");
+    let step = node
+        .payload
+        .get("step_id")
+        .and_then(Value::as_str)
+        .expect("étape activée");
+    let profile = projection
+        .pointer("/plan/bindings/developer/contracts/0")
+        .expect("profil épinglé avec le skill d'entrée");
+    let effects: (i64, i64, i64) = store
+        .read_snapshot(|db, _| {
+            Ok(db.query_row(
+                "SELECT (SELECT COUNT(*) FROM step_instances WHERE run_id=?1), COUNT(*),
+                        COUNT(*) FILTER (WHERE t.task_id=?2 AND s.step_id=?3
+                          AND s.definition_node_id='develop' AND s.step_attempt=1
+                          AND s.state='ready' AND t.state='ready' AND t.scope_id=?4
+                          AND t.scope_revision=1 AND t.contract_version_id=?5 AND p.content_hash=?6)
+                 FROM tasks t LEFT JOIN step_instances s ON s.run_id=t.run_id AND s.step_id=t.step_id
+                 LEFT JOIN registry_versions p ON p.registry_version_id=t.contract_version_id
+                 WHERE t.run_id=?1",
+                rusqlite::params![
+                    receipt.aggregate_id.to_string(),
+                    task,
+                    step,
+                    PROJECT.to_string(),
+                    profile.get("registry_version_id").and_then(Value::as_str),
+                    profile.get("content_hash").and_then(Value::as_str),
+                ],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?)
+        })
+        .expect("relire la tâche avec la portée et le contrat du plan");
+    assert_eq!(effects, (1, 1, 1), "une étape, une tâche, un profil exact");
+    store.shutdown().expect("fermer le Store de relecture");
+}
+
+#[tokio::test]
+async fn t_f006_009_refuses_an_unknown_native_skill_executor_version() {
+    let rendezvous = local_test_dir("f006-native-rdv").expect("socket de fixture");
+    let data = local_test_dir("f006-native-data").expect("données de fixture");
+    let (_, _, report) = validate_native_publication(data.path(), rendezvous.path(), 2).await;
+    assert!(
+        matches!(&report, Err(ClientError::Remote(error))
+            if error.code == ErrorCode::ContractViolation
+                && error.reason_code == Some(ReasonCode::EvidenceUnavailable)),
+        "le catalogue contient un exécuteur natif inconnu : {report:?}"
+    );
+}
+
+fn assert_native_run_pins(run: &Value, [profile, role, skill]: &[Value; 3]) {
+    let plan = run.get("plan").expect("plan conservé par le run");
+    let digest = canonical_sha256(plan).expect("empreinte du plan natif relu");
+    assert_eq!(run.get("effective_bundle_hash"), Some(&json!(digest)));
+    let pin = |entry: &Value, scope: &Value| {
+        json!({
+            "registry_version_id": entry.get("registry_version_id").expect("version de fixture"),
+            "content_hash": entry.get("content_hash").expect("empreinte des octets de fixture"),
+            "scope": scope,
+        })
+    };
+    let project = json!({"kind": "project", "owner_id": PROJECT});
+    let role = pin(role, &project);
+    let skill = pin(skill, &project);
+    let profile = pin(profile, &json!({"kind": "global"}));
+    assert_eq!(
+        plan.pointer("/bindings/developer"),
+        Some(&json!({
+            "state": "bound", "role": role, "entry_skill": skill,
+            "skills": [skill], "contracts": [profile]
+        }))
+    );
 }
 
 fn submit_fixture_publication(

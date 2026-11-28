@@ -20,6 +20,12 @@ Un digest se compare après normalisation vers le couple (algorithme, octets) : 
 
 Le profil de validation active explicitement les formats UUID/date-time ; JSON Schema n'impose pas à tous les validateurs de les vérifier. Détecter aussi les clés dupliquées pendant décodage, avant un parseur qui les écraserait. Interdire résolution réseau de $ref ; résoudre uniquement le catalogue local versionné autorisé.
 
+## Bundle de skill v2
+
+Le registre local résout `urn:ovpt:unleash:skill:2`. Le schéma partage avec V1 les propriétés du bundle, dont le contrat et l'ACL. Il exige le descripteur fermé `native_executor` contenant `kind: "json_sha256"` et `version: 1`. JSON Schema vérifie la valeur numérique. Dans les octets épinglés, le lecteur Rust attend le littéral entier `1`. [Schéma V2](skill-v2.schema.json)
+
+Le champ `resources[].sha256` de V2 s'écrit `sha256:` suivi de 64 chiffres hexadécimaux minuscules. V1 encode ce champ sur 64 chiffres hexadécimaux nus. Le profil local de publication exige `resources: []`. [Schéma V1](skill.schema.json), [exemple V2](../examples/native-json-sha256-skill.json)
+
 ## Limites qui doivent rester visibles
 
 Un schéma valide ne prouve pas l'existence d'un role_ref, l'autorité d'un actor_ref, la fraîcheur d'un snapshot, le respect d'un plafond ou la véracité d'une claim. Les passes de domaine comparent digests exacts, grants, versions et états. Une chaîne dans un champ description ne crée aucune règle exécutable.

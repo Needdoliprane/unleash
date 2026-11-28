@@ -8,7 +8,9 @@ use serde::{
     de::{DeserializeOwned, IgnoredAny},
 };
 use serde_json::{Map, Value};
-use unleash_domain::{MissionId, ProjectId, Revision, Sha256Digest};
+use unleash_domain::{
+    MissionId, ProjectId, Revision, Sha256Digest, skill::is_supported_skill_format,
+};
 use unleash_protocol::{MAX_FRAME_BYTES, ProtocolError, ReasonCode, from_json_str_strict};
 use uuid::Uuid;
 
@@ -202,7 +204,9 @@ pub(crate) fn resolve(
     let mut bindings = BTreeMap::new();
     for (id, slot) in workflow.bindings {
         let binding = match slot {
-            Slot::Fixed { role } => resolve_role(conn, config, &role, &resolve_version)?,
+            Slot::Fixed { role } => {
+                resolve_role(conn, config, &role, &resolve_version, catalogue.is_some())?
+            }
             Slot::Late {
                 level,
                 capability_ceiling,
@@ -258,6 +262,7 @@ fn resolve_role(
     config: &StoreConfig,
     requested: &VersionRef,
     resolve_version: &impl Fn(&str, &VersionRef) -> Result<RegistryVersion, StoreError>,
+    from_publication: bool,
 ) -> Result<RunBinding, StoreError> {
     let role = resolve_version("role", requested)?;
     let document: Role = read_document(conn, config, role.content_hash)?;
@@ -285,7 +290,13 @@ fn resolve_role(
         .map(|reference| resolve_version("contract", reference))
         .collect::<Result<Vec<_>, _>>()?;
     for version in skills.iter().chain(&contracts) {
-        read_verified_object_bytes_conn(conn, config, version.content_hash)?;
+        let bytes = read_verified_object_bytes_conn(conn, config, version.content_hash)?;
+        if from_publication && version == &entry_skill {
+            let skill: Value = decode_document(&bytes)?;
+            if !is_supported_skill_format(&skill) {
+                return Err(invalid("unsupported published entry skill definition"));
+            }
+        }
     }
     Ok(RunBinding::Bound {
         role,
@@ -992,7 +1003,6 @@ struct StartBudget {
 
 #[derive(Deserialize)]
 struct EntrySkill {
-    schema_version: String,
     #[serde(default, deserialize_with = "present_contract_reference")]
     contract: Option<SkillContractReference>,
     #[serde(default, deserialize_with = "present_contract_reference")]
@@ -1025,9 +1035,6 @@ impl EntrySkill {
         conn: &Connection,
         contracts: &[RegistryVersion],
     ) -> Result<String, StoreError> {
-        if self.schema_version != "unleash.skill.v1" {
-            return Err(invalid("unsupported entry skill definition"));
-        }
         let Some(contract) = self.contract else {
             let profile = self
                 .contract_profile
@@ -1163,6 +1170,9 @@ impl RunPlan {
         let document: Value = read_document(conn, config, entry_skill.content_hash)?;
         if !document.is_object() {
             return Err(invalid("entry skill definition must be an object"));
+        }
+        if !is_supported_skill_format(&document) {
+            return Err(invalid("unsupported entry skill definition"));
         }
         let skill = EntrySkill::deserialize(document).map_err(ProtocolError::Json)?;
         let contract = skill.retained_contract(conn, contracts)?;

@@ -9,7 +9,8 @@ use tokio::sync::mpsc;
 use unleash_client::{ClientConfig, ClientError, RunDetail, RunPageRequest, UnleashClient};
 use unleash_daemon::DaemonConfig;
 use unleash_domain::{
-    AgentLevel, MissionId, ProjectId, RequestId, Revision, RunId, RunState, Sha256Digest,
+    AgentLevel, AuthorityGeneration, MissionId, ProjectId, RequestId, Revision, RunId, RunState,
+    Sha256Digest,
 };
 use unleash_gui::{GuiAppState, GuiQueryInput};
 use unleash_platform::effective_uid;
@@ -172,7 +173,14 @@ async fn t_f005_001_discovers_project_runs_and_opens_the_pinned_version() {
 
     let socket = daemon.socket_path();
     let selected = read_pinned_run_from_gui(socket, project, &after).await;
-    read_pinned_run_from_tui(socket, project, &selected, after.watermark).await;
+    read_pinned_run_from_tui(
+        socket,
+        project,
+        &selected,
+        after.watermark,
+        client.hello().authority_generation,
+    )
+    .await;
 
     drop(client);
     daemon.shutdown_graceful("run list verified").await.unwrap();
@@ -312,6 +320,7 @@ async fn read_pinned_run_from_tui(
     project: ProjectId,
     expected: &RunListEntry,
     watermark: EventCursor,
+    expected_generation: AuthorityGeneration,
 ) {
     let config = ClientConfig::new(socket.to_owned(), ClientKind::Tui, "0.1.0")
         .with_timeouts(CLIENT_READ_TIMEOUT, CLIENT_READ_TIMEOUT);
@@ -326,6 +335,15 @@ async fn read_pinned_run_from_tui(
         matches!(update, BackendUpdate::Connected { .. }),
         "{update:?}"
     );
+    apply_backend_update(&mut state, update);
+    let update = next_tui_update(&mut updates, "Lineage").await;
+    let BackendUpdate::Lineage {
+        authority_generation,
+    } = &update
+    else {
+        panic!("TUI Hello must announce the authority generation: {update:?}");
+    };
+    assert_eq!(*authority_generation, expected_generation);
     apply_backend_update(&mut state, update);
     handle_terminal_event(&mut state, key(KeyCode::Char('5')), Some(&commands));
 

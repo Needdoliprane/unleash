@@ -1,0 +1,63 @@
+{
+  "schema_version": "unleash.skill.v2",
+  "skill_id": "skill.publication",
+  "version": 2,
+  "name": "Empreinte JSON",
+  "description": "Empreinte des entrées de la tâche",
+  "scope": {
+    "kind": "project",
+    "owner_id": "00000000-0000-0000-0000-000000006901"
+  },
+  "instructions": "Calculer le SHA-256 du JSON canonique des entrées.",
+  "native_executor": {
+    "kind": "json_sha256",
+    "version": 1
+  },
+  "input_schema": {
+    "type": "object",
+    "required": ["change_request", "base_snapshot"],
+    "properties": {
+      "change_request": { "type": "string" },
+      "base_snapshot": { "type": "string" }
+    }
+  },
+  "output_schema": {
+    "type": "object",
+    "required": ["sha256"],
+    "properties": {
+      "sha256": { "type": "string" }
+    }
+  },
+  "requested_capabilities": [],
+  "tools": [],
+  "contract": {
+    "contract_id": "contract.publication",
+    "version": 2,
+    "rules": [
+      {
+        "id": "output-shape",
+        "validator": "json_schema",
+        "phase": "completion",
+        "severity": "required",
+        "on_unknown": "block",
+        "parameters": { "target": "output" }
+      }
+    ]
+  },
+  "resources": [],
+  "acl": {
+    "read_scopes": ["project"],
+    "requested_grants": []
+  },
+  "provenance": {
+    "author": "fixture",
+    "source_uri": null,
+    "license": "Apache-2.0",
+    "discovery_receipt_id": "publication-skill-v2-discovery",
+    "derived_from": []
+  },
+  "evaluation_policy": {
+    "required_checks": ["schema"],
+    "judge_policy": "none"
+  }
+}
