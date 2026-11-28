@@ -5971,6 +5971,7 @@ dependencies = [
  "unleash-client",
  "unleash-domain",
  "unleash-gui",
+ "unleash-harness",
  "unleash-model-router",
  "unleash-platform",
  "unleash-process-host",
