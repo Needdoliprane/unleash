@@ -926,18 +926,23 @@ impl RunPlan {
                 .ok_or_else(|| invalid("missing run budget"))?,
         )
         .map_err(|_| invalid("invalid retained run budget"))?;
+        let root_failure = workflow.pointer("/body/kind").and_then(Value::as_str) == Some("fail");
+        let profile = workflow.get("schema_version").and_then(Value::as_str);
+        let allows_zero_agents =
+            root_failure && matches!(profile, Some("unleash.workflow.v1.1" | "unleash.workflow.v1.2"));
         if !(1..=2_592_000).contains(&budget.duration_seconds)
             || !(1..=100_000).contains(&budget.step_activations)
-            || !(1..=50).contains(&budget.agent_executions)
+            || budget.agent_executions > 50
+            || (budget.agent_executions == 0 && !allows_zero_agents)
         {
             return Err(invalid("the retained budget cannot admit an initial task"));
         }
         let body = workflow
             .get("body")
             .ok_or_else(|| invalid("missing workflow body"))?;
-        let (kind, activations) = if body.get("kind").and_then(Value::as_str) == Some("fail") {
+        let (kind, activations) = if root_failure {
             if !matches!(
-                workflow.get("schema_version").and_then(Value::as_str),
+                profile,
                 Some("unleash.workflow.v1" | "unleash.workflow.v1.1" | "unleash.workflow.v1.2")
             ) {
                 return Err(invalid("unsupported workflow definition"));
