@@ -12,8 +12,8 @@ use serde_json::Value;
 use sqlx::mysql::{MySqlConnectOptions, MySqlSslMode};
 use sqlx::{Connection, MySqlConnection};
 use unleash_domain::{
-    ActorId, AuthorityGeneration, CommandId, DaemonEpoch, DaemonInstanceId, DaemonMode, ProjectId,
-    RequestId, Revision, Sequence,
+    ActorId, AuthorityGeneration, CommandId, DaemonEpoch, DaemonInstanceId, DaemonMode, LeaseId,
+    ProjectId, RequestId, Revision, Sequence,
 };
 use unleash_protocol::{
     CommandEnvelope, EventCausation, EventCausationKind, EventCursor, EventEnvelope, LineageStatus,
@@ -542,6 +542,396 @@ async fn t_f002_mysql_daemon_recovery_completion() {
         expected_page
     );
     reopened.shutdown().await.unwrap();
+}
+
+/// T-F002-001 / AC-F002-001 / REQ-PERSIST-001.
+#[tokio::test]
+#[ignore = "requires a disposable TLS-enabled MySQL 8.4 fixture"]
+async fn t_f002_mysql_recovery_classifies_leases_atomically() {
+    let options = fixture_options();
+    let mut store = MySqlProjectStore::connect(options.clone(), Arc::new(NoopCutpointObserver))
+        .await
+        .unwrap();
+    let mut observer = MySqlConnection::connect_with(&options)
+        .await
+        .unwrap_or_else(|_| panic!("failed to connect to the lease fixture"));
+    let tables: Vec<String> = sqlx::query_scalar(
+        "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE()
+         AND TABLE_NAME IN ('resource_fences', 'resource_leases') ORDER BY TABLE_NAME",
+    )
+    .fetch_all(&mut observer)
+    .await
+    .unwrap();
+    assert_eq!(
+        tables,
+        ["resource_fences", "resource_leases"],
+        "the qualified MySQL schema must retain leases and fences"
+    );
+    let (_, _, initial_start) = store
+        .enter_daemon_recovery("lease-boot-a", DaemonInstanceId::from_u128(0xf002_0910))
+        .await
+        .unwrap();
+    let (previous, baseline) = finish_lease_recovery(&mut store, &initial_start).await;
+    seed_recovery_leases(&mut observer, &previous).await;
+    let mut expected = read_recovery_leases(&mut observer).await;
+    assert_eq!(expected.states, ["held", "released", "held"]);
+    assert_eq!(expected.fences.len(), 3);
+
+    let (recovering, _, started) = store
+        .enter_daemon_recovery("lease-boot-b", DaemonInstanceId::from_u128(0xf002_0911))
+        .await
+        .unwrap();
+    assert_eq!(recovering.mode, DaemonMode::Recovering);
+    assert_eq!(recovering.daemon_epoch, previous.daemon_epoch.next());
+    assert_eq!(started.sequence, baseline.sequence.next());
+    let mut trigger = install_failed_append_trigger(&options).await;
+    let refused = store.finish_daemon_recovery(started.event_id).await;
+    remove_failed_append_trigger(&mut trigger).await;
+    assert!(matches!(refused, Err(StoreError::StorageUnavailable(_))));
+    assert_eq!(store.daemon_state().await.unwrap(), recovering);
+    assert_eq!(read_recovery_leases(&mut observer).await, expected);
+    assert_eq!(
+        store
+            .read_events(started.stream_id, started.sequence, 2, None)
+            .await
+            .unwrap(),
+        ReadEventsOutcome::Events {
+            events: Vec::new(),
+            cursor: EventCursor::new(started.stream_id, started.sequence),
+        }
+    );
+
+    let (finished, ready) = finish_lease_recovery(&mut store, &started).await;
+    "suspect".clone_into(expected.states.first_mut().unwrap());
+    assert_eq!(
+        read_recovery_leases(&mut observer).await,
+        expected,
+        "DaemonReady must classify only the current authority's held lease"
+    );
+    store.shutdown().await.unwrap();
+    let mut reopened = MySqlProjectStore::connect(options, Arc::new(NoopCutpointObserver))
+        .await
+        .unwrap();
+    assert_eq!(reopened.daemon_state().await.unwrap(), finished);
+    assert_eq!(read_recovery_leases(&mut observer).await, expected);
+
+    let (next, _, restarted) = reopened
+        .enter_daemon_recovery("lease-boot-c", DaemonInstanceId::from_u128(0xf002_0912))
+        .await
+        .unwrap();
+    assert_eq!(next.daemon_epoch, finished.daemon_epoch.next());
+    assert_eq!(restarted.sequence, ready.sequence.next());
+    let (_, again) = finish_lease_recovery(&mut reopened, &restarted).await;
+    assert_eq!(read_recovery_leases(&mut observer).await, expected);
+    assert_eq!(
+        reopened
+            .read_events(baseline.stream_id, baseline.sequence, 5, None)
+            .await
+            .unwrap(),
+        ReadEventsOutcome::Events {
+            cursor: EventCursor::new(baseline.stream_id, again.sequence),
+            events: vec![started, ready, restarted, again],
+        }
+    );
+    reopened.shutdown().await.unwrap();
+}
+
+async fn finish_lease_recovery(
+    store: &mut MySqlProjectStore,
+    started: &EventEnvelope,
+) -> (DaemonStateRow, EventEnvelope) {
+    let (finished, ready) = store
+        .finish_daemon_recovery(started.event_id)
+        .await
+        .unwrap();
+    assert_eq!(finished.mode, DaemonMode::Ready);
+    assert_eq!(ready.event_type, "DaemonReady");
+    assert_eq!(ready.stream_id, started.stream_id);
+    assert_eq!(ready.sequence, started.sequence.next());
+    assert_eq!(ready.correlation_id, started.event_id);
+    assert_eq!(ready.causation.kind, EventCausationKind::Event);
+    assert_eq!(ready.causation.id, started.event_id.to_string());
+    (finished, ready)
+}
+
+/// T-F002-001 / AC-F002-001 / REQ-PERSIST-001.
+#[tokio::test]
+#[ignore = "requires a disposable TLS-enabled MySQL 8.4 fixture"]
+async fn t_f002_mysql_v4_lease_migration_resumes_after_committed_ddl() {
+    const V4_DIGEST: &str =
+        "sha256:4d8e1a3a0dd0d9cf46b9351be723c66a672c49682905c56ae0c2422d671be355";
+    const V4_DDL: &str = include_str!("../src/mysql/schema.sql");
+    let options = fixture_options();
+    let mut fixture = MySqlConnection::connect_with(&options)
+        .await
+        .unwrap_or_else(|_| panic!("failed to connect to the migration fixture"));
+    assert_eq!(
+        unleash_domain::Sha256Digest::from_bytes(V4_DDL.as_bytes()).as_prefixed_str(),
+        V4_DIGEST
+    );
+    sqlx::raw_sql(V4_DDL).execute(&mut fixture).await.unwrap();
+    sqlx::query(
+        "INSERT INTO mysql_project_ledger VALUES
+         (1, 4, ?, UUID(), UUID(), 11, 0, 702, 1, UUID(), 'fixture-v4-boot', 'ready', 0, 1700000000000)",
+    )
+    .bind(V4_DIGEST)
+    .execute(&mut fixture)
+    .await
+    .unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO principals VALUES ('legacy-worker', 'service', 'legacy-actor', 'inactive', 1700000000001)",
+    )
+    .execute(&mut fixture)
+    .await
+    .unwrap();
+    let before = read_v4_lease_fixture(&mut fixture).await;
+
+    // Resume the durable cut just after journal creation. Refuse the first progress
+    // update so the first InnoDB table exists while the ledger still advertises V4.
+    let migration = include_str!("../src/mysql/v5_recovery_leases.sql");
+    let journal_ddl = migration.split(';').next().unwrap();
+    sqlx::raw_sql(journal_ddl)
+        .execute(&mut fixture)
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        "CREATE TRIGGER f002_refuse_progress BEFORE UPDATE ON mysql_schema_migrations
+         FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'fixture paused migration'",
+    )
+    .execute(&mut fixture)
+    .await
+    .unwrap();
+    let partial = MySqlProjectStore::connect(options.clone(), Arc::new(NoopCutpointObserver)).await;
+    assert!(matches!(
+        partial,
+        Err(StoreError::MigrationInterrupted { version: 5, .. })
+    ));
+    assert_eq!(read_v4_lease_fixture(&mut fixture).await, before);
+    assert_first_ddl_committed_before_progress(&mut fixture).await;
+    sqlx::raw_sql("DROP TRIGGER f002_refuse_progress")
+        .execute(&mut fixture)
+        .await
+        .unwrap();
+
+    sqlx::raw_sql("ALTER TABLE resource_fences MODIFY last_fence BIGINT NOT NULL")
+        .execute(&mut fixture)
+        .await
+        .unwrap();
+    let divergent =
+        MySqlProjectStore::connect(options.clone(), Arc::new(NoopCutpointObserver)).await;
+    assert!(matches!(
+        divergent,
+        Err(StoreError::MigrationInterrupted { version: 5, .. })
+    ));
+    assert_eq!(read_v4_lease_fixture(&mut fixture).await, before);
+    sqlx::raw_sql("ALTER TABLE resource_fences MODIFY last_fence BIGINT UNSIGNED NOT NULL")
+        .execute(&mut fixture)
+        .await
+        .unwrap();
+
+    assert_functional_index_refused(&mut fixture, &options).await;
+    assert_eq!(read_v4_lease_fixture(&mut fixture).await, before);
+
+    let mut migrated = MySqlProjectStore::connect(options, Arc::new(NoopCutpointObserver))
+        .await
+        .unwrap();
+    assert_eq!(migrated.daemon_state().await.unwrap().schema_version, 5);
+    let (version, digest, epoch, retained, principal) = read_v4_lease_fixture(&mut fixture).await;
+    assert_eq!(version, 5);
+    assert_eq!(epoch, 12);
+    assert_eq!(retained, before.3);
+    assert_eq!(principal, before.4);
+    let history: (String, String, u8) = sqlx::query_as(
+        "SELECT source_digest, target_digest, completed_steps FROM mysql_schema_migrations WHERE version = 5",
+    )
+    .fetch_one(&mut fixture)
+    .await
+    .unwrap();
+    let target =
+        unleash_domain::Sha256Digest::from_bytes(format!("{V4_DDL}{migration}").as_bytes())
+            .as_prefixed_str();
+    assert_eq!(digest, target);
+    assert_eq!(history, (V4_DIGEST.to_owned(), target, 2));
+    migrated.shutdown().await.unwrap();
+}
+
+async fn assert_first_ddl_committed_before_progress(fixture: &mut MySqlConnection) {
+    let progress: u8 =
+        sqlx::query_scalar("SELECT completed_steps FROM mysql_schema_migrations WHERE version = 5")
+            .fetch_one(&mut *fixture)
+            .await
+            .unwrap();
+    assert_eq!(progress, 0);
+    let physical: Vec<String> = sqlx::query_scalar(
+        "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE()
+         AND TABLE_NAME IN ('resource_fences', 'resource_leases') ORDER BY TABLE_NAME",
+    )
+    .fetch_all(fixture)
+    .await
+    .unwrap();
+    assert_eq!(physical, ["resource_fences"]);
+}
+
+async fn assert_functional_index_refused(
+    fixture: &mut MySqlConnection,
+    options: &MySqlConnectOptions,
+) {
+    // MySQL represents a functional index part with a NULL COLUMN_NAME.
+    sqlx::raw_sql(
+        "ALTER TABLE resource_fences DROP INDEX fence_identity,
+         ADD UNIQUE INDEX fence_identity (authority_generation, kind_digest, key_digest, (last_fence + 1))",
+    )
+    .execute(&mut *fixture)
+    .await
+    .unwrap();
+    let extra_part =
+        MySqlProjectStore::connect(options.clone(), Arc::new(NoopCutpointObserver)).await;
+    assert!(matches!(
+        extra_part,
+        Err(StoreError::MigrationInterrupted { version: 5, detail })
+            if detail == "structure de resource_fences divergente (index)"
+    ));
+    sqlx::raw_sql(
+        "ALTER TABLE resource_fences DROP INDEX fence_identity,
+         ADD UNIQUE INDEX fence_identity (authority_generation, kind_digest, key_digest)",
+    )
+    .execute(fixture)
+    .await
+    .unwrap();
+}
+
+type RetainedV4Daemon = (
+    String,
+    String,
+    u64,
+    u32,
+    u64,
+    String,
+    String,
+    String,
+    u64,
+    i64,
+);
+
+async fn read_v4_lease_fixture(
+    fixture: &mut MySqlConnection,
+) -> (i64, String, u64, RetainedV4Daemon, FixturePrincipalRow) {
+    let (version, digest, epoch) = sqlx::query_as(
+        "SELECT schema_version, schema_digest, writer_epoch FROM mysql_project_ledger WHERE singleton = 1",
+    )
+    .fetch_one(&mut *fixture)
+    .await
+    .unwrap();
+    let daemon = sqlx::query_as(
+        "SELECT authority_generation, stream_id, last_sequence, owner_uid, daemon_epoch, daemon_instance_id,
+                boot_identity, daemon_mode, daemon_revision, daemon_started_at_ms
+         FROM mysql_project_ledger WHERE singleton = 1",
+    )
+    .fetch_one(&mut *fixture)
+    .await
+    .unwrap();
+    let principal = sqlx::query_as(
+        "SELECT principal_id, principal_kind, actor_id, state, created_at_ms FROM principals WHERE principal_id = 'legacy-worker'",
+    )
+    .fetch_one(fixture)
+    .await
+    .unwrap();
+    (version, digest, epoch, daemon, principal)
+}
+
+async fn seed_recovery_leases(observer: &mut MySqlConnection, previous: &DaemonStateRow) {
+    const TTL_MS: i64 = 86_400_000;
+    let current = previous.authority_generation;
+    let foreign = AuthorityGeneration::from_u128(0xf002_0920);
+    let expiry = previous.started_at_ms.as_i64().checked_add(TTL_MS).unwrap();
+    assert_ne!(current, foreign);
+    for (id, authority, key, state, fence, last_fence) in [
+        (0xf002_0921, current, "shared", "held", 7_u64, 7_u64),
+        (0xf002_0922, current, "released", "released", 13, 17),
+        (0xf002_0923, foreign, "shared", "held", 29, 29),
+    ] {
+        let inserted = sqlx::query(
+            "INSERT INTO resource_fences (authority_generation, resource_kind, resource_key, last_fence)
+             VALUES (?, 'worktree', ?, ?)",
+        )
+        .bind(authority.to_string())
+        .bind(key)
+        .bind(last_fence)
+        .execute(&mut *observer)
+        .await
+        .unwrap_or_else(|_| panic!("failed to seed a durable resource fence"));
+        assert_eq!(inserted.rows_affected(), 1);
+        let inserted = sqlx::query(
+            "INSERT INTO resource_leases
+             (lease_id, authority_generation, resource_kind, resource_key, owner_type, owner_id,
+              daemon_epoch, fence, boot_identity, ttl_ms, last_heartbeat_seq, expires_at_ms, state)
+             VALUES (?, ?, 'worktree', ?, 'worker', ?, ?, ?, ?, ?, 2, ?, ?)",
+        )
+        .bind(LeaseId::from_u128(id).to_string())
+        .bind(authority.to_string())
+        .bind(key)
+        .bind(format!("worker-{fence}"))
+        .bind(previous.daemon_epoch.as_u64())
+        .bind(fence)
+        .bind(&previous.boot_identity)
+        .bind(TTL_MS)
+        .bind(expiry)
+        .bind(state)
+        .execute(&mut *observer)
+        .await
+        .unwrap_or_else(|_| panic!("failed to seed a durable resource lease"));
+        assert_eq!(inserted.rows_affected(), 1);
+    }
+}
+
+type LeaseMetadata = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    u64,
+    u64,
+    String,
+    u64,
+    u64,
+    i64,
+);
+
+#[derive(Debug, PartialEq, Eq)]
+struct RecoveryLeaseRows {
+    states: Vec<String>,
+    leases: Vec<LeaseMetadata>,
+    fences: Vec<(String, String, String, u64)>,
+}
+
+async fn read_recovery_leases(observer: &mut MySqlConnection) -> RecoveryLeaseRows {
+    let states = sqlx::query_scalar("SELECT state FROM resource_leases ORDER BY lease_id")
+        .fetch_all(&mut *observer)
+        .await
+        .unwrap();
+    let leases = sqlx::query_as(
+        "SELECT lease_id, authority_generation, resource_kind, resource_key, owner_type, owner_id,
+                CAST(daemon_epoch AS UNSIGNED), CAST(fence AS UNSIGNED), boot_identity,
+                CAST(ttl_ms AS UNSIGNED), CAST(last_heartbeat_seq AS UNSIGNED),
+                CAST(expires_at_ms AS SIGNED) FROM resource_leases ORDER BY lease_id",
+    )
+    .fetch_all(&mut *observer)
+    .await
+    .unwrap();
+    let fences = sqlx::query_as(
+        "SELECT authority_generation, resource_kind, resource_key, CAST(last_fence AS UNSIGNED)
+         FROM resource_fences ORDER BY authority_generation, resource_kind, resource_key",
+    )
+    .fetch_all(observer)
+    .await
+    .unwrap();
+    RecoveryLeaseRows {
+        states,
+        leases,
+        fences,
+    }
 }
 
 /// T-F002-001 / AC-F002-001 / REQ-PERSIST-001.

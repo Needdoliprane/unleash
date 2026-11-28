@@ -5,9 +5,12 @@ use unleash_domain::{ClockPort, Sha256Digest};
 use super::unavailable;
 use crate::{StoreError, SystemUtcClock};
 
-const VERSION: i64 = 4;
-const SCHEMA: &str = include_str!("schema.sql");
-const TABLES: [&str; 5] = [
+#[path = "v5_recovery_leases.rs"]
+mod v5;
+
+const VERSION: i64 = v5::VERSION;
+const V4_SCHEMA: &str = include_str!("schema.sql");
+const V4_TABLES: [&str; 5] = [
     "command_receipts",
     "events",
     "mysql_project_ledger",
@@ -84,34 +87,24 @@ async fn prepare_schema(connection: &mut MySqlConnection) -> Result<u64, StoreEr
     .fetch_all(&mut *connection)
     .await
     .map_err(|_| unavailable("inventaire du schéma"))?;
-    let expected = Sha256Digest::from_bytes(SCHEMA.as_bytes()).as_prefixed_str();
-    if tables.is_empty() {
-        sqlx::raw_sql(SCHEMA)
-            .execute(&mut *connection)
-            .await
-            .map_err(|_| interrupted())?;
-        #[cfg(unix)]
-        let owner_uid = rustix::process::geteuid().as_raw();
-        #[cfg(not(unix))]
-        let owner_uid = 0_u32;
-        sqlx::query(
-            "INSERT INTO mysql_project_ledger
-             (singleton, schema_version, schema_digest, authority_generation,
-              stream_id, writer_epoch, last_sequence, owner_uid, daemon_epoch,
-              daemon_instance_id, boot_identity, daemon_mode, daemon_revision, daemon_started_at_ms)
-             VALUES (1, ?, ?, UUID(), UUID(), 0, 0, ?, 1, UUID(), UUID(), 'ready', 0, ?)",
+    let v4_digest = Sha256Digest::from_bytes(V4_SCHEMA.as_bytes()).as_prefixed_str();
+    let v5_digest = Sha256Digest::from_bytes(
+        concat!(
+            include_str!("schema.sql"),
+            include_str!("v5_recovery_leases.sql")
         )
-        .bind(VERSION)
-        .bind(&expected)
-        .bind(owner_uid)
-        .bind(SystemUtcClock.now_ms().as_i64())
-        .execute(&mut *connection)
-        .await
-        .map_err(|_| interrupted())?;
-    } else if !tables
+        .as_bytes(),
+    )
+    .as_prefixed_str();
+    if tables.is_empty() {
+        create_v4(connection, &v4_digest).await?;
+    } else if !V4_TABLES
         .iter()
-        .map(|(name, engine)| (name.as_str(), engine.as_str()))
-        .eq(TABLES.into_iter().map(|name| (name, "InnoDB")))
+        .all(|base| tables.iter().any(|(name, _)| name.as_str() == *base))
+        || tables.iter().any(|(name, engine)| {
+            engine != "InnoDB"
+                || !(V4_TABLES.contains(&name.as_str()) || v5::TABLES.contains(&name.as_str()))
+        })
     {
         return Err(interrupted());
     }
@@ -123,28 +116,35 @@ async fn prepare_schema(connection: &mut MySqlConnection) -> Result<u64, StoreEr
     .await
     .map_err(|_| unavailable("lecture du registre de schéma"))?
     .ok_or_else(interrupted)?;
-    // Earlier experimental layouts are refused before taking a writer epoch.
-    if version != VERSION {
-        return Err(StoreError::UnsupportedSchemaVersion {
-            found: version,
-            supported_max: VERSION,
-        });
-    }
-    if digest != expected {
+    let expected = match version {
+        4 => &v4_digest,
+        VERSION => &v5_digest,
+        _ => {
+            return Err(StoreError::UnsupportedSchemaVersion {
+                found: version,
+                supported_max: VERSION,
+            });
+        }
+    };
+    if &digest != expected {
         return Err(StoreError::MigrationChecksumMismatch {
             version,
-            expected,
+            expected: expected.clone(),
             actual: "divergent".into(),
         });
     }
     let next = epoch
         .checked_add(1)
         .ok_or_else(|| unavailable("époque saturée"))?;
+    v5::qualify(connection, &tables, version, &v4_digest, &v5_digest, epoch).await?;
     let update = sqlx::query(
-        "UPDATE mysql_project_ledger SET writer_epoch = ? WHERE singleton = 1 AND writer_epoch = ?",
+        "UPDATE mysql_project_ledger SET writer_epoch = ?
+         WHERE singleton = 1 AND writer_epoch = ? AND schema_version = ? AND schema_digest = ?",
     )
     .bind(next)
     .bind(epoch)
+    .bind(VERSION)
+    .bind(v5_digest)
     .execute(connection)
     .await
     .map_err(|_| unavailable("engagement de l'époque"))?;
@@ -154,6 +154,31 @@ async fn prepare_schema(connection: &mut MySqlConnection) -> Result<u64, StoreEr
         });
     }
     Ok(next)
+}
+
+async fn create_v4(connection: &mut MySqlConnection, digest: &str) -> Result<(), StoreError> {
+    sqlx::raw_sql(V4_SCHEMA)
+        .execute(&mut *connection)
+        .await
+        .map_err(|_| interrupted())?;
+    #[cfg(unix)]
+    let owner_uid = rustix::process::geteuid().as_raw();
+    #[cfg(not(unix))]
+    let owner_uid = 0_u32;
+    sqlx::query(
+        "INSERT INTO mysql_project_ledger
+         (singleton, schema_version, schema_digest, authority_generation,
+          stream_id, writer_epoch, last_sequence, owner_uid, daemon_epoch,
+          daemon_instance_id, boot_identity, daemon_mode, daemon_revision, daemon_started_at_ms)
+         VALUES (1, 4, ?, UUID(), UUID(), 0, 0, ?, 1, UUID(), UUID(), 'ready', 0, ?)",
+    )
+    .bind(digest)
+    .bind(owner_uid)
+    .bind(SystemUtcClock.now_ms().as_i64())
+    .execute(connection)
+    .await
+    .map_err(|_| interrupted())?;
+    Ok(())
 }
 
 fn interrupted() -> StoreError {
