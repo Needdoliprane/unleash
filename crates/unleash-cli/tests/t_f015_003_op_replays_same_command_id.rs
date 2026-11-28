@@ -9,7 +9,7 @@ mod op_harness;
 use std::fs;
 
 use op_harness::{TestDaemon, run_unleash, single_document};
-use serde_json::json;
+use serde_json::{Value, json};
 use unleash_protocol::{ErrorCode, MAX_FRAME_BYTES, ReasonCode, RetryClass};
 
 const COMMAND_ID: &str = "11111111-2222-4333-8444-555555555555";
@@ -59,11 +59,13 @@ fn t_f015_003_op_replays_same_command_id() {
     );
     let first_document = single_document(&first.stdout);
     assert_eq!(
-        first_document["receipt"]["command_id"].as_str(),
+        first_document
+            .pointer("/receipt/command_id")
+            .and_then(Value::as_str),
         Some(COMMAND_ID)
     );
     assert_eq!(
-        first_document["receipt"]["state"].as_str(),
+        first_document.pointer("/receipt/state").and_then(Value::as_str),
         Some("accepted"),
         "une acceptation explicite n'est pas un travail terminé"
     );
@@ -80,11 +82,13 @@ fn t_f015_003_op_replays_same_command_id() {
 
     // Le reçu original est rendu à l'identique ; seules les transmissions diffèrent.
     assert_eq!(
-        first_document["receipt"], second_document["receipt"],
+        first_document.get("receipt"),
+        second_document.get("receipt"),
         "le rejeu doit rendre le reçu original"
     );
     assert_ne!(
-        first_document["request_id"], second_document["request_id"],
+        first_document.get("request_id"),
+        second_document.get("request_id"),
         "chaque transmission porte son propre request_id"
     );
 
@@ -170,13 +174,13 @@ fn t_f015_003_op_refuses_replay_without_original_authority() {
     assert_eq!(stale.code, Some(4), "{:?}", stale.stderr);
     assert!(stale.stdout.is_empty());
     let refusal = single_document(&stale.stderr);
-    assert_eq!(refusal["code"], json!(ErrorCode::StaleFence));
+    assert_eq!(refusal.get("code"), Some(&json!(ErrorCode::StaleFence)));
     assert_eq!(
-        refusal["reason_code"],
-        json!(ReasonCode::StaleAuthorityGeneration)
+        refusal.get("reason_code"),
+        Some(&json!(ReasonCode::StaleAuthorityGeneration))
     );
-    assert_eq!(refusal["retry_class"], json!(RetryClass::Never));
-    assert_eq!(refusal["command_id"], json!(COMMAND_ID));
+    assert_eq!(refusal.get("retry_class"), Some(&json!(RetryClass::Never)));
+    assert_eq!(refusal.get("command_id"), Some(&json!(COMMAND_ID)));
     let commands = daemon.commands();
     assert_eq!(commands.len(), 2);
     assert_eq!(commands.last().unwrap().authority_generation, original);

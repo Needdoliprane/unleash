@@ -164,7 +164,11 @@ impl ServerState {
             ))),
             command_id: None,
             payload_hash: Sha256Digest::from_bytes(format!("{event_type}:{sequence}").as_bytes()),
-            payload: payload.as_object().cloned().unwrap_or_default(),
+            payload: if let Value::Object(fields) = payload {
+                fields
+            } else {
+                serde_json::Map::new()
+            },
             sensitivity: Sensitivity::Project,
         });
     }
