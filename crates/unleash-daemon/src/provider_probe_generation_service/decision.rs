@@ -701,7 +701,7 @@ fn project_generation_entry(
         || receipt.remote_audit_unavailable
         || reason.as_str() != OLLAMA_CHAT_OUTCOME_UNKNOWN
     {
-        return Err(BrokerJournalError);
+        return Err(BrokerJournalError::Unconfirmed);
     }
 
     // REQ-MODEL-015: validate the receipt through the shared projection, then restore
@@ -720,7 +720,7 @@ fn project_generation_entry(
         ..
     } = &mut phase
     else {
-        return Err(BrokerJournalError);
+        return Err(BrokerJournalError::Unconfirmed);
     };
     *stored_reason = Some(reason.clone());
     Ok((evaluation, intent, phase))
@@ -738,7 +738,7 @@ fn commit_generation_phase(
     let mut continuation = handoff
         .continuation
         .lock()
-        .map_err(|_| BrokerJournalError)?;
+        .map_err(|_| BrokerJournalError::Unconfirmed)?;
     let request = |phase, expected_revision| BrokerPhaseRequest {
         authority_generation,
         expected_revision,
@@ -754,13 +754,13 @@ fn commit_generation_phase(
             }),
         BrokerPhase::Dispatch { .. } => {
             if continuation.dispatch.is_some() {
-                return Err(BrokerJournalError);
+                return Err(BrokerJournalError::Unconfirmed);
             }
-            let revision = continuation.decision_revision.ok_or(BrokerJournalError)?;
+            let revision = continuation.decision_revision.ok_or(BrokerJournalError::Unconfirmed)?;
             let transport = admission
                 .inputs
                 .managed_transport
-                .ok_or(BrokerJournalError)?;
+                .ok_or(BrokerJournalError::Unconfirmed)?;
             store
                 .commit_managed_generation_dispatch(
                     &admission.commit,
@@ -779,14 +779,14 @@ fn commit_generation_phase(
             let Some(GenerationDispatch::Claimed { permit, native }) =
                 continuation.dispatch.as_ref()
             else {
-                return Err(BrokerJournalError);
+                return Err(BrokerJournalError::Unconfirmed);
             };
             // Keep the permit and staged fact for reconciliation if the writer fails.
             // Only a successful receipt can attach the fact to the durable observation.
             let native_for_commit = match (receipt.state, reason.as_deref(), native) {
                 (ActionState::ObservedSuccess, None, Some(fact)) => Some(fact.clone()),
                 (ActionState::OutcomeUnknown, Some(OLLAMA_CHAT_OUTCOME_UNKNOWN), _) => None,
-                _ => return Err(BrokerJournalError),
+                _ => return Err(BrokerJournalError::Unconfirmed),
             };
             store
                 .commit_managed_generation_observation(
@@ -796,7 +796,7 @@ fn commit_generation_phase(
                 )
                 .map(|commit| commit.event_cursor)
         }
-        BrokerPhase::Authorizing { .. } => return Err(BrokerJournalError),
+        BrokerPhase::Authorizing { .. } => return Err(BrokerJournalError::Unconfirmed),
     };
     result.map_err(|error| {
         tracing::warn!(
@@ -804,7 +804,7 @@ fn commit_generation_phase(
             reason = ?error.reason_code(),
             "Acquittement de phase de génération indisponible",
         );
-        BrokerJournalError
+        BrokerJournalError::Unconfirmed
     })
 }
 
@@ -815,7 +815,7 @@ impl BrokerJournalPort for GenerationDecisionJournal {
     ) -> BoxFuture<'_, Result<Option<PendingAuthorization>, BrokerJournalError>> {
         Box::pin(async move {
             if action_id != self.pending.intent.action_id {
-                return Err(BrokerJournalError);
+                return Err(BrokerJournalError::Unconfirmed);
             }
             Ok(Some(self.pending.clone()))
         })
@@ -835,7 +835,7 @@ impl BrokerJournalPort for GenerationDecisionJournal {
             ) || evaluation != self.original.evaluation()
                 || &intent != self.original.intent()
             {
-                return Err(BrokerJournalError);
+                return Err(BrokerJournalError::Unconfirmed);
             }
             let authority_generation = intent.lineage_fence.authority_generation;
             let store = Arc::clone(&self.store);
@@ -859,12 +859,12 @@ impl BrokerJournalPort for GenerationDecisionJournal {
                     )
                 })
                 .await
-                .map_err(|_| BrokerJournalError)??;
+                .map_err(|_| BrokerJournalError::Unconfirmed)??;
                 activity.publish(cursor).await;
                 Ok(())
             })
             .await
-            .map_err(|_| BrokerJournalError)?
+            .map_err(|_| BrokerJournalError::Unconfirmed)?
         })
     }
 }
