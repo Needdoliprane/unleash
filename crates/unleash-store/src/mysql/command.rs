@@ -207,7 +207,15 @@ async fn create_project(
         payload: project.event.payload.clone(),
         sensitivity: Sensitivity::Project,
     };
-    persist_decision(connection, state, &request.actor_id, project, &receipt, &event).await?;
+    persist_decision(
+        connection,
+        state,
+        &request.actor_id,
+        project,
+        &receipt,
+        &event,
+    )
+    .await?;
     Ok(receipt)
 }
 
@@ -215,7 +223,9 @@ fn next_event_sequence(current: Sequence) -> Result<Sequence, StoreError> {
     let current = current.as_u64();
     // Event envelopes use the same exact JSON integer limit as wire revisions.
     if current >= MAX_WIRE_REVISION {
-        return Err(StoreError::InvariantViolation("séquence MySQL saturée".into()));
+        return Err(StoreError::InvariantViolation(
+            "séquence MySQL saturée".into(),
+        ));
     }
     Ok(Sequence::new(current + 1))
 }
@@ -339,7 +349,10 @@ impl RetainedReceipt {
             };
         }
         ReceiptInspectionOutcome::Full(CommandReceiptInspection {
-            provenance_ref: Some(format!("mysql:command_receipts:{}", self.receipt.receipt_id)),
+            provenance_ref: Some(format!(
+                "mysql:command_receipts:{}",
+                self.receipt.receipt_id
+            )),
             receipt: self.receipt,
             authority_generation: self.authority,
             lineage_status,

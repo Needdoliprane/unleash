@@ -1,4 +1,4 @@
-//! REQ-PERSIST-001 / T-F001-005. MySQL 8.4 transaction test on a disposable schema.
+//! REQ-PERSIST-001 / T-F001-005. `MySQL` 8.4 transaction test on a disposable schema.
 #![expect(
     clippy::unwrap_used,
     clippy::panic,
@@ -140,8 +140,12 @@ async fn assert_failed_append_rolls_back(
     let command_id = request.envelope.command_id;
     let failed = store.commit_command(request.clone()).await;
     let project = store.get_project_snapshot(project_id).await;
-    let receipt = store.inspect_command_receipt(&request.actor_id, command_id).await;
-    let events = store.read_events(cursor.stream_id, cursor.sequence, 16, None).await;
+    let receipt = store
+        .inspect_command_receipt(&request.actor_id, command_id)
+        .await;
+    let events = store
+        .read_events(cursor.stream_id, cursor.sequence, 16, None)
+        .await;
     sqlx::raw_sql("DROP TRIGGER f002_reject_test_event")
         .execute(&mut fixture)
         .await
@@ -168,10 +172,10 @@ async fn assert_failed_append_rolls_back(
 }
 
 fn fixture_options() -> MySqlConnectOptions {
-    let url = std::env::var("UNLEASH_TEST_MYSQL_URL")
-        .unwrap_or_else(|_| panic!("fixture URL required"));
-    let ca = std::env::var_os("UNLEASH_TEST_MYSQL_CA")
-        .unwrap_or_else(|| panic!("fixture CA required"));
+    let url =
+        std::env::var("UNLEASH_TEST_MYSQL_URL").unwrap_or_else(|_| panic!("fixture URL required"));
+    let ca =
+        std::env::var_os("UNLEASH_TEST_MYSQL_CA").unwrap_or_else(|| panic!("fixture CA required"));
     let options = url
         .parse::<MySqlConnectOptions>()
         .unwrap_or_else(|_| panic!("invalid MySQL fixture URL"));

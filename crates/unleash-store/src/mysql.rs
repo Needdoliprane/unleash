@@ -223,7 +223,13 @@ impl MySqlProjectStore {
         read_with_deadline(
             &mut self.writer_state,
             "délai de lecture du journal dépassé",
-            projection::read_events(&mut self.connection, stream, after, limit, cursor_recorded_at),
+            projection::read_events(
+                &mut self.connection,
+                stream,
+                after,
+                limit,
+                cursor_recorded_at,
+            ),
         )
         .await
     }
@@ -262,11 +268,10 @@ async fn read_state(
         "SELECT authority_generation, writer_epoch, stream_id, last_sequence
          FROM mysql_project_ledger WHERE singleton = 1"
     };
-    let (authority, epoch, stream, sequence): (String, u64, String, u64) =
-        sqlx::query_as(query)
-            .fetch_one(connection)
-            .await
-            .map_err(|_| unavailable("lecture de l'autorité"))?;
+    let (authority, epoch, stream, sequence): (String, u64, String, u64) = sqlx::query_as(query)
+        .fetch_one(connection)
+        .await
+        .map_err(|_| unavailable("lecture de l'autorité"))?;
     Ok(LedgerState {
         authority_generation: authority.parse()?,
         epoch,
@@ -279,13 +284,12 @@ async fn lock_state(
     lock_name: &str,
     epoch: u64,
 ) -> Result<LedgerState, StoreError> {
-    let held: i64 = sqlx::query_scalar(
-        "SELECT CAST(COALESCE(IS_USED_LOCK(?) = CONNECTION_ID(), 0) AS SIGNED)",
-    )
-    .bind(lock_name)
-    .fetch_one(&mut *connection)
-    .await
-    .map_err(|_| unavailable("contrôle du verrou d'autorité"))?;
+    let held: i64 =
+        sqlx::query_scalar("SELECT CAST(COALESCE(IS_USED_LOCK(?) = CONNECTION_ID(), 0) AS SIGNED)")
+            .bind(lock_name)
+            .fetch_one(&mut *connection)
+            .await
+            .map_err(|_| unavailable("contrôle du verrou d'autorité"))?;
     let state = read_state(connection, true).await?;
     if held != 1 || state.epoch != epoch {
         return Err(StoreError::StaleFence {

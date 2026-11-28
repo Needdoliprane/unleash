@@ -105,7 +105,10 @@ async fn read_page(
     let now = SystemUtcClock.now_ms().as_i64();
     let is_old = |recorded: i64| now.saturating_sub(recorded) > EVENT_AND_INBOX_MIN_RETENTION_MS;
     if cursor_recorded_at.is_some_and(|timestamp| is_old(timestamp.as_i64())) {
-        return Ok(resync(watermark, "curseur antérieur à la fenêtre garantie de 7 jours"));
+        return Ok(resync(
+            watermark,
+            "curseur antérieur à la fenêtre garantie de 7 jours",
+        ));
     }
     let stream_key = stream.to_string();
     if after.as_u64() > 0 {
