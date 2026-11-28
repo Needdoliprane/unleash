@@ -145,6 +145,8 @@ pub enum BrokerJournalError {
 pub trait BrokerJournalPort: Send + Sync {
     /// Atomically persist the phase. An error prevents any following secret resolution/dispatch;
     /// an observation error after dispatch leaves an uncertain action for recovery.
+    /// [`BrokerJournalError::InvocationStartEvidenceUnavailable`] requires a verified refusal
+    /// before the phase writes. An error after commit returns [`BrokerJournalError::Unconfirmed`].
     fn append<'a>(
         &'a self,
         entry: &'a BrokerJournalEntry,

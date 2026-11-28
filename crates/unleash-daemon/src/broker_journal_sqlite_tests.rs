@@ -300,12 +300,18 @@ fn admitted_workflow_attempt_keeps_model_authorization_event_after_restart() {
         .build()
         .unwrap();
     // Admission belongs to the same actor and attempt, but cannot prove its start.
-    let Err(ActionBrokerError::ContractViolation { reason, .. }) =
-        runtime.block_on(broker.authorize_action(unstarted, &authority))
-    else {
-        panic!("the admission event must be refused as start evidence");
-    };
-    assert_eq!(reason, "Invocation start evidence unavailable");
+    let refusal = runtime
+        .block_on(broker.authorize_action(unstarted, &authority))
+        .expect_err("the admission event must be refused as start evidence");
+    assert_eq!(
+        refusal,
+        ActionBrokerError::InvocationStartEvidenceUnavailable
+    );
+    assert_eq!(refusal.to_string(), "Invocation start evidence unavailable");
+    assert_eq!(
+        refusal.reason_code(),
+        Some(unleash_protocol::ReasonCode::EvidenceUnavailable)
+    );
     let wrote_refused_authorization: bool = store
         .read_snapshot(|conn, _| {
             conn.query_row(
@@ -319,9 +325,8 @@ fn admitted_workflow_attempt_keeps_model_authorization_event_after_restart() {
         .unwrap();
     assert!(!wrote_refused_authorization);
 
-    *pause.fail_after_commit.lock().unwrap() = Some(StoreError::EvidenceUnavailable(
-        "démarrage de tentative modèle non attribuable".to_owned(),
-    ));
+    // The observer returns the same type after the phase is already durable.
+    *pause.fail_after_commit.lock().unwrap() = Some(StoreError::InvocationStartEvidenceUnavailable);
     let unconfirmed = runtime.block_on(broker.authorize_action(intent.clone(), &authority));
     let authorizing = store.inspect_broker_action(action_id).unwrap().unwrap();
     assert_eq!(authorizing.state, ActionState::Authorizing);

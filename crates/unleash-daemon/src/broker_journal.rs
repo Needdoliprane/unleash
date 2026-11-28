@@ -459,17 +459,11 @@ fn commit_journal_phase(
             reason = ?error.reason_code(),
             "Broker durable phase refused"
         );
-        // This exact Store diagnostic comes from the invocation proof check before writes.
-        if checks_invocation_start
-            && matches!(
-                &error,
-                StoreError::EvidenceUnavailable(reason)
-                    if reason == "démarrage de tentative modèle non attribuable"
-            )
-        {
-            InvocationStartEvidenceUnavailable
-        } else {
-            Unconfirmed
+        match error {
+            StoreError::InvocationStartEvidenceUnavailable if checks_invocation_start => {
+                InvocationStartEvidenceUnavailable
+            }
+            _ => Unconfirmed,
         }
     })
 }

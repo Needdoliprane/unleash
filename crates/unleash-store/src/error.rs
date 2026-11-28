@@ -199,6 +199,10 @@ pub enum StoreError {
     #[error("Preuve ou objet indisponible : {0}")]
     EvidenceUnavailable(String),
 
+    /// Aucune preuve exacte de démarrage d'invocation avant l'écriture de la phase broker.
+    #[error("Preuve ou objet indisponible : démarrage de tentative modèle non attribuable")]
+    InvocationStartEvidenceUnavailable,
+
     /// Flux d'événements ou curseur obsolète nécessitant une resynchronisation par snapshot.
     #[error("Resynchronisation requise sur le flux {stream_id} : {reason}")]
     ResyncRequired {
@@ -408,6 +412,7 @@ impl StoreError {
             | Self::ObjectReferenced { .. }
             | Self::RestoreIncomplete(_)
             | Self::EvidenceUnavailable(_)
+            | Self::InvocationStartEvidenceUnavailable
             | Self::MigrationBackupRequired
             | Self::ContractViolation { reason: None, .. }
             | Self::Domain(_) => ErrorCode::ContractViolation,
@@ -482,7 +487,9 @@ impl StoreError {
             Self::RestoreIncomplete(_) | Self::MigrationBackupRequired => {
                 Some(ReasonCode::RestoreIncomplete)
             }
-            Self::EvidenceUnavailable(_) => Some(ReasonCode::EvidenceUnavailable),
+            Self::EvidenceUnavailable(_) | Self::InvocationStartEvidenceUnavailable => {
+                Some(ReasonCode::EvidenceUnavailable)
+            }
             Self::Unauthorized(_) => Some(ReasonCode::OperationNotAuthorized),
             Self::IdentityUnverified(_) => Some(ReasonCode::IdentityUnverified),
             Self::CapabilityDenied { reason, .. } => Some(*reason),
@@ -682,6 +689,7 @@ mod tests {
             StoreError::RestoreIncomplete("incomplete".to_owned()),
             StoreError::MigrationBackupRequired,
             StoreError::EvidenceUnavailable("ev".to_owned()),
+            StoreError::InvocationStartEvidenceUnavailable,
             StoreError::ResyncRequired {
                 stream_id: stream,
                 watermark: cursor,

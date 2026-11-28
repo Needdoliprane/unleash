@@ -49,13 +49,14 @@ fn authorization_journal_error(
     error: &BrokerJournalError,
     unconfirmed_reason: &str,
 ) -> ActionBrokerError {
-    let reason = match error {
-        BrokerJournalError::Unconfirmed => unconfirmed_reason.to_owned(),
-        BrokerJournalError::InvocationStartEvidenceUnavailable => error.to_string(),
-    };
-    ActionBrokerError::ContractViolation {
-        reason,
-        terminal_immutable: false,
+    match error {
+        BrokerJournalError::Unconfirmed => ActionBrokerError::ContractViolation {
+            reason: unconfirmed_reason.to_owned(),
+            terminal_immutable: false,
+        },
+        BrokerJournalError::InvocationStartEvidenceUnavailable => {
+            ActionBrokerError::InvocationStartEvidenceUnavailable
+        }
     }
 }
 

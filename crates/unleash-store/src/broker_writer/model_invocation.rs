@@ -194,11 +194,7 @@ pub(super) fn validate_running(
             },
         )
         .optional()?
-        .ok_or_else(|| {
-            StoreError::EvidenceUnavailable(
-                "démarrage de tentative modèle non attribuable".to_owned(),
-            )
-        })?;
+        .ok_or(StoreError::InvocationStartEvidenceUnavailable)?;
     let payload: Value = serde_json::from_str(&start.payload)?;
     if canonical_sha256(&payload)?.as_prefixed_str() != start.payload_hash {
         return Err(invalid("empreinte du démarrage de tentative divergente"));
