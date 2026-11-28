@@ -100,6 +100,8 @@ pub enum AggregateKind {
     DiscoveryIntent,
     /// Observation durable de la recherche (`discovery_queries`).
     DiscoveryQuery,
+    /// Reçu de décision de découverte.
+    DiscoveryReceipt,
 }
 
 impl AggregateKind {
@@ -137,6 +139,7 @@ impl AggregateKind {
             Self::WorkflowVersion => "workflow_version",
             Self::DiscoveryIntent => "discovery_intent",
             Self::DiscoveryQuery => "discovery_query",
+            Self::DiscoveryReceipt => "discovery_receipt",
         }
     }
 }
@@ -699,6 +702,8 @@ pub enum CommandMutation {
     DeclareWorkIntent(Box<DeclareWorkIntentPayload>),
     /// Observe et conserve une page de découverte pour une intention déclarée.
     DiscoverResources(Box<DiscoverResourcesPayload>),
+    /// Engagement d'une décision et de ses octets préparés par le Store.
+    RecordDiscoveryDecision(Box<crate::discovery::decision::PreparedDiscoveryDecision>),
 }
 
 /// Événement à journaliser dans la même transaction que la mutation.
@@ -1016,6 +1021,7 @@ pub(crate) fn classify_command_replay(
             | crate::task_assignment::COMMAND
             | crate::workflow_validation::COMMAND
             | crate::workflow_publication::COMMAND
+            | crate::discovery::decision::COMMAND
     ) || (envelope.command_type == "AcquireTerminal"
         && envelope.payload.contains_key("terminal_id"))
         || (envelope.command_type == crate::agent_creation::COMMAND
@@ -1082,6 +1088,7 @@ pub(crate) fn tx_commit_command(
     crate::workflow_publication::validate_identity(req)?;
     crate::discovery::validate_identity(req)?;
     crate::discovery::query::validate_identity(req)?;
+    crate::discovery::decision::validate_identity(req)?;
     crate::mission_scope::validate_identity(req)?;
     crate::terminal_allocations::validate_command(tx, req)?;
 
@@ -1127,7 +1134,10 @@ pub(crate) fn tx_commit_command(
         )?;
     }
 
-    let receipt_id = ReceiptId::from_uuid(config.id_generator.new_uuid());
+    let receipt_id = match &req.mutation {
+        CommandMutation::RecordDiscoveryDecision(prepared) => prepared.command_receipt_id(),
+        _ => ReceiptId::from_uuid(config.id_generator.new_uuid()),
+    };
     let receipt_id_str = receipt_id.to_string();
     let expected_rev = req.envelope.expected_revision;
     let mut generated_events = Vec::new();
@@ -1780,6 +1790,19 @@ fn apply_command_mutation(
         CommandMutation::DiscoverResources(payload) => {
             let event = crate::discovery::query::commit_tx(
                 tx, daemon, now_ms, receipt_id, envelope, actor_id, payload,
+            )?;
+            let revision = event.aggregate_revision;
+            generated_events.push(event);
+            Ok(revision)
+        }
+        CommandMutation::RecordDiscoveryDecision(prepared) => {
+            let event = crate::discovery::decision::commit_tx(
+                tx,
+                (config, daemon, now_ms),
+                receipt_id,
+                envelope,
+                actor_id,
+                prepared,
             )?;
             let revision = event.aggregate_revision;
             generated_events.push(event);

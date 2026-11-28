@@ -11,7 +11,7 @@ use crate::error::StoreError;
 pub(crate) const WORKFLOW_PUBLICATION_SCHEMA_VERSION: i64 = 28;
 
 /// Version courante maximale du schéma gérée par cette version de `unleash-store`.
-pub const CURRENT_SCHEMA_VERSION: i64 = crate::discovery::query::ACCESS_OBSERVATION_SCHEMA_VERSION;
+pub const CURRENT_SCHEMA_VERSION: i64 = crate::discovery::decision::SCHEMA_VERSION;
 
 /// État persisté d'une migration dans `schema_migrations`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -215,6 +215,11 @@ const MIGRATIONS: &[MigrationDef] = &[
         version: crate::discovery::query::ACCESS_OBSERVATION_SCHEMA_VERSION,
         name: "v029_discovery_query_access_observations",
         sql: include_str!("migrations/v029_discovery_query_access_observations.sql"),
+    },
+    MigrationDef {
+        version: crate::discovery::decision::SCHEMA_VERSION,
+        name: "v030_discovery_decisions",
+        sql: include_str!("migrations/v030_discovery_decisions.sql"),
     },
 ];
 

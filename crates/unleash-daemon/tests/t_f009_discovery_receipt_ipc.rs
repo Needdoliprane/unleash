@@ -6,7 +6,7 @@ use std::path::Path;
 use serde_json::{Value, json};
 use unleash_client::{ClientConfig, ClientError, UnleashClient};
 use unleash_daemon::{DaemonConfig, DaemonHandle, DaemonStartOutcome, UnleashDaemon};
-use unleash_domain::{ActorId, CommandId, ProjectId, RequestId, Revision};
+use unleash_domain::{ActorId, CommandId, ProjectId, RequestId, Revision, Sha256Digest};
 use unleash_protocol::{
     ClientKind, CommandEnvelope, CommandReceipt, ErrorCode, ProtocolVersion, QueryEnvelope,
     ReasonCode, ReceiptState,
@@ -547,7 +547,132 @@ async fn t_f009_009_records_and_replays_a_creation_decision()
     let replay = client.send_command(&decision).await;
     drop(client);
     daemon.shutdown_graceful("F009 décision rejouée").await?;
+    drop(daemon);
     assert_eq!(replay?, receipt);
+    assert_retained_decision(
+        data.path(),
+        project,
+        &intent,
+        &search,
+        &receipt,
+        discovery_receipt_id,
+        catalog_revision,
+    )
+}
+
+fn assert_retained_decision(
+    data: &Path,
+    project: ProjectId,
+    intent: &CommandReceipt,
+    search: &CommandReceipt,
+    receipt: &CommandReceipt,
+    discovery_receipt_id: Uuid,
+    catalog_revision: u64,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let config = StoreConfig::new(data);
+    let db = rusqlite::Connection::open_with_flags(
+        config.db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    let (digest, relative_path, size, principal, scope_revision, decision_count, event_count) =
+        db.query_row(
+            "SELECT d.content_object_hash, o.relative_path, o.byte_length,
+                    p.principal_id, q.project_revision,
+                    (SELECT COUNT(*) FROM discovery_receipts),
+                    (SELECT COUNT(*) FROM events WHERE event_type='DiscoveryReceiptRecorded')
+             FROM discovery_receipts d
+             JOIN discovery_queries q ON q.query_id=d.query_id AND q.project_id=d.project_id
+             JOIN principals p ON p.principal_id=d.owner_principal_id
+             JOIN command_receipts r ON r.receipt_id=d.command_receipt_id
+                  AND r.authority_generation=d.authority_generation AND r.actor_id=p.actor_id
+                  AND r.aggregate_id=d.decision_id AND r.state='completed'
+             JOIN events e ON e.sequence=r.last_event_seq AND e.stream_id=?4
+                  AND e.event_type='DiscoveryReceiptRecorded' AND e.aggregate_id=d.decision_id
+                  AND e.project_id=d.project_id AND e.causation_kind='command'
+                  AND e.causation_id=r.receipt_id AND e.causation_receipt_id=r.receipt_id
+                  AND e.command_id=r.command_id AND e.actor_id=r.actor_id
+             JOIN object_records o ON o.object_hash=d.content_object_hash
+                  AND o.object_generation=d.object_generation AND o.state='live'
+                  AND o.media_type='application/json'
+             JOIN object_references f ON f.object_hash=o.object_hash AND f.state='live'
+                  AND f.owner_kind='discovery_receipt' AND f.owner_id=d.receipt_id
+                  AND f.source_field='content_object_hash'
+             WHERE d.receipt_id=?1 AND r.receipt_id=?2 AND r.command_id=?3 AND e.sequence=?5
+               AND d.project_id=?6 AND q.query_id=?7",
+            rusqlite::params![
+                discovery_receipt_id.to_string(),
+                receipt.receipt_id.to_string(),
+                receipt.command_id.to_string(),
+                receipt.event_cursor.stream_id.to_string(),
+                i64::try_from(receipt.event_cursor.sequence.as_u64())?,
+                project.to_string(),
+                search.aggregate_id.to_string(),
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, i64>(5)?,
+                    row.get::<_, i64>(6)?,
+                ))
+            },
+        )?;
+    assert_eq!((decision_count, event_count), (1, 1));
+    let bytes = std::fs::read(config.artifacts_dir.join(relative_path))?;
+    assert_eq!(bytes.len(), usize::try_from(size)?);
+    assert_eq!(Sha256Digest::from_bytes(&bytes).as_prefixed_str(), digest);
+    let artifact: Value = serde_json::from_slice(&bytes)?;
+    assert_eq!(unleash_protocol::canonicalize_to_vec(&artifact)?, bytes);
+    assert_eq!(artifact.get("receipt_id"), Some(&json!(discovery_receipt_id)));
+    assert_eq!(artifact.get("intent_id"), Some(&json!(intent.aggregate_id)));
+    assert_eq!(artifact.get("query_ids"), Some(&json!([search.aggregate_id])));
+    assert_eq!(artifact.get("catalog_revision"), Some(&json!(catalog_revision)));
+    assert_eq!(artifact.get("source_refs"), Some(&json!([])));
+    assert_eq!(
+        artifact.get("origin"),
+        Some(&json!({
+            "origin_kind": "control_plane",
+            "principal_id": principal,
+            "control_principal_id": principal,
+            "cause": { "kind": "command_receipt", "id": receipt.receipt_id },
+        })),
+    );
+    assert_decision_validation_basis(&artifact, intent, search, project, scope_revision)
+}
+
+fn assert_decision_validation_basis(
+    artifact: &Value,
+    intent: &CommandReceipt,
+    search: &CommandReceipt,
+    project: ProjectId,
+    scope_revision: i64,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let basis = artifact
+        .get("validation_basis")
+        .ok_or("base de validation attendue")?;
+    assert_eq!(basis.get("intent_revision"), Some(&json!(intent.new_revision)));
+    assert_eq!(basis.get("scope_ref"), Some(&json!(project)));
+    assert_eq!(basis.get("scope_revision"), Some(&json!(scope_revision)));
+    assert_eq!(
+        basis.get("policy_version_ref"),
+        Some(&json!("discovery-policy:project-registry-pre-creation@1")),
+    );
+    assert_eq!(
+        basis.get("validator_version"),
+        Some(&json!("discovery-validator:project-registry-pre-creation@1")),
+    );
+    assert_eq!(basis.get("max_age_ms"), Some(&json!(300_000)));
+    let valid_until = basis
+        .get("valid_until")
+        .and_then(Value::as_str)
+        .ok_or("échéance de la preuve attendue")?;
+    assert_eq!(
+        chrono::DateTime::parse_from_rfc3339(valid_until)?.timestamp_millis(),
+        search.accepted_at.timestamp_millis() + 300_000,
+    );
     Ok(())
 }
 

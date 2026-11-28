@@ -830,6 +830,7 @@ fn migration_v021_to_current_records_backup_and_draft_migrations()
         (27, "v027_discovery_queries"),
         (28, "v028_workflow_publication_versions"),
         (29, "v029_discovery_query_access_observations"),
+        (30, "v030_discovery_decisions"),
     ]
     .into_iter()
     .map(|(version, name)| {
@@ -843,9 +844,9 @@ fn migration_v021_to_current_records_backup_and_draft_migrations()
     .collect::<Vec<_>>();
     assert_eq!(
         applied, expected,
-        "le registre doit retenir V022 à V029 avec la sauvegarde V021",
+        "le registre doit retenir V022 à V030 avec la sauvegarde V021",
     );
-    assert_eq!(upgraded.daemon_state()?.schema_version, 29);
+    assert_eq!(upgraded.daemon_state()?.schema_version, 30);
     let backup_sql = include_bytes!("../src/migrations/v022_backup_block_reasons.sql");
     let validation_sql = include_bytes!("../src/migrations/v024_workflow_validation.sql");
     let version_drafts_sql = include_bytes!("../src/migrations/v025_workflow_version_drafts.sql");
@@ -855,6 +856,7 @@ fn migration_v021_to_current_records_backup_and_draft_migrations()
         include_bytes!("../src/migrations/v028_workflow_publication_versions.sql");
     let access_observation_sql =
         include_bytes!("../src/migrations/v029_discovery_query_access_observations.sql");
+    let decision_sql = include_bytes!("../src/migrations/v030_discovery_decisions.sql");
     expected_checksums.extend([
         (22, Sha256Digest::from_bytes(backup_sql).to_string()),
         (23, DRAFT_CHECKSUM.to_owned()),
@@ -867,6 +869,7 @@ fn migration_v021_to_current_records_backup_and_draft_migrations()
             29,
             Sha256Digest::from_bytes(access_observation_sql).to_string(),
         ),
+        (30, Sha256Digest::from_bytes(decision_sql).to_string()),
     ]);
     assert_eq!(migration_checksums(&upgraded)?, expected_checksums);
     assert_eq!(

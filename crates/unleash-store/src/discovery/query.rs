@@ -2,7 +2,7 @@
 //! Engagement et relecture d'une observation du registre technique d'un projet (REQ-KNOW-005).
 
 use chrono::{DateTime, Utc};
-use rusqlite::{OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::{Map, Value, json};
 use unleash_domain::{
     ActorId, CommandId, ProjectId, ReceiptId, Revision, Sha256Digest, TimestampMs,
@@ -233,8 +233,21 @@ fn retain_actor_access_observation(
     actor: &ActorId,
     project_key: &str,
 ) -> Result<(), StoreError> {
-    // Les portées sont celles de la garde d'acteur vérifiée dans cette transaction.
-    let mut statement = tx.prepare(
+    tx.execute(
+        "INSERT INTO discovery_query_access_observations (query_id, actor_suspensions_json)
+         VALUES (?1, ?2)",
+        params![query_id.to_string(), read_actor_access_observation(tx, actor, project_key)?],
+    )?;
+    Ok(())
+}
+
+pub(super) fn read_actor_access_observation(
+    conn: &Connection,
+    actor: &ActorId,
+    project_key: &str,
+) -> Result<String, StoreError> {
+    // Les portées sont celles de la garde d'acteur.
+    let mut statement = conn.prepare(
         "SELECT scope_kind, scope_id, revision FROM subject_suspensions
          WHERE subject_kind=?1 AND subject_id=?2
            AND (scope_kind='global' OR (scope_kind='project' AND scope_id=?3))
@@ -252,13 +265,7 @@ fn retain_actor_access_observation(
             },
         )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let revisions_json = canonicalize_to_string(&revisions)?;
-    tx.execute(
-        "INSERT INTO discovery_query_access_observations (query_id, actor_suspensions_json)
-         VALUES (?1, ?2)",
-        params![query_id.to_string(), revisions_json],
-    )?;
-    Ok(())
+    Ok(canonicalize_to_string(&revisions)?)
 }
 
 struct VisitScope {
@@ -363,8 +370,8 @@ fn require_supported_scope(payload: &DiscoverResourcesPayload) -> Result<(), Sto
     Ok(())
 }
 
-fn visit_empty_registry(tx: &Transaction<'_>, project_key: &str) -> Result<i64, StoreError> {
-    let populated: bool = tx.query_row(
+pub(super) fn visit_empty_registry(conn: &Connection, project_key: &str) -> Result<i64, StoreError> {
+    let populated: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM registry_entries
          WHERE entry_kind=?1 AND scope_kind=?2 AND scope_owner_key=?3)",
         params![ENTRY_KIND, SCOPE_KIND, project_key],

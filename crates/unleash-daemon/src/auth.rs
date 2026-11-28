@@ -231,7 +231,8 @@ pub fn authorize_command(
         | "SetProviderProfile"
         | "TestProviderProfile" => Capability::Administer,
         "AssignMission" | "AssignTask" | "CreateAgent" | "CreateRun" | "StartRun"
-        | "DeclareWorkIntent" | "DiscoverResources" | "PauseMission" | "ResumeMission"
+        | "DeclareWorkIntent" | "DiscoverResources" | "RecordDiscoveryDecision" | "PauseMission"
+        | "ResumeMission"
         | "CancelMission" | "AcquireTerminal" | "SendTerminalInput" | "ResizeTerminal"
         | "ReleaseTerminal" | "ReconcileProcess" => Capability::ManageMissions,
         "StopDaemon" => Capability::StopDaemon,

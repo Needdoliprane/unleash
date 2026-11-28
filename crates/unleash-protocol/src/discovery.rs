@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Charges utiles fermées de la déclaration d'intention et de la recherche (REQ-KNOW-005).
+//! Charges utiles fermées de l'intention, de la recherche et de la décision (REQ-KNOW-005/009).
 
 use std::{collections::HashSet, hash::Hash};
 
@@ -99,6 +99,12 @@ pub enum DiscoveryPayloadError {
     /// Le curseur ne respecte pas la forme opaque du protocole.
     #[error("le curseur de découverte est mal formé")]
     MalformedCursor,
+    /// La décision ne désigne pas une recherche et une révision de catalogue valides.
+    #[error("les coordonnées de la recherche ou du catalogue sont invalides")]
+    InvalidDecisionCoordinates,
+    /// La décision sort du profil de création actuellement pris en charge.
+    #[error("seul le profil pre_creation/create/new sur une recherche est pris en charge")]
+    UnsupportedDecision,
 }
 
 /// Registre demandé dans la portée d'une recherche.
@@ -255,6 +261,85 @@ impl TryFrom<WireObject<RawDiscoverResources>> for DiscoverResourcesPayload {
             required_freshness: raw.required_freshness,
             limit: raw.limit,
             opaque_cursor: raw.opaque_cursor,
+        })
+    }
+}
+
+/// Charge utile du profil initial de `RecordDiscoveryDecision`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[non_exhaustive]
+#[serde(try_from = "WireObject<RawRecordDiscoveryDecision>")]
+pub struct RecordDiscoveryDecisionPayload {
+    /// Intention utilisée par la recherche.
+    pub intent_id: Uuid,
+    /// Révision engagée de l'intention.
+    pub intent_revision: u64,
+    /// Unique recherche du registre technique de projet.
+    pub query_id: Uuid,
+    /// Motif non blanc de la décision du demandeur.
+    pub justification: String,
+    /// Révision attendue du catalogue observé.
+    pub expected_catalog_revision: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRecordDiscoveryDecision {
+    intent_id: Uuid,
+    intent_revision: u64,
+    query_ids: [Uuid; 1],
+    purpose: String,
+    decision: String,
+    strategy: String,
+    candidate_ids: Vec<String>,
+    justification: String,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    target_resource_id: Option<String>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    target_version_ref: Option<String>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    supersedes_receipt_id: Option<Uuid>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    creation_use_id: Option<String>,
+    expected_catalog_revision: u64,
+}
+
+impl TryFrom<WireObject<RawRecordDiscoveryDecision>> for RecordDiscoveryDecisionPayload {
+    type Error = DiscoveryPayloadError;
+
+    fn try_from(
+        WireObject(raw): WireObject<RawRecordDiscoveryDecision>,
+    ) -> Result<Self, Self::Error> {
+        let [query_id] = raw.query_ids;
+        if raw.intent_id.is_nil() || !(1..=MAX_WIRE_REVISION).contains(&raw.intent_revision) {
+            return Err(DiscoveryPayloadError::InvalidIntentRevision);
+        }
+        if query_id.is_nil()
+            || query_id == raw.intent_id
+            || raw.expected_catalog_revision > MAX_WIRE_REVISION
+        {
+            return Err(DiscoveryPayloadError::InvalidDecisionCoordinates);
+        }
+        if raw.justification.trim().is_empty() {
+            return Err(DiscoveryPayloadError::BlankText);
+        }
+        if raw.purpose != "pre_creation"
+            || raw.decision != "create"
+            || raw.strategy != "new"
+            || !raw.candidate_ids.is_empty()
+            || raw.target_resource_id.is_some()
+            || raw.target_version_ref.is_some()
+            || raw.supersedes_receipt_id.is_some()
+            || raw.creation_use_id.is_some()
+        {
+            return Err(DiscoveryPayloadError::UnsupportedDecision);
+        }
+        Ok(Self {
+            intent_id: raw.intent_id,
+            intent_revision: raw.intent_revision,
+            query_id,
+            justification: raw.justification,
+            expected_catalog_revision: raw.expected_catalog_revision,
         })
     }
 }

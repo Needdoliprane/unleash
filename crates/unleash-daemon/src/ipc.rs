@@ -1462,6 +1462,14 @@ async fn handle_command_frame(
                 return false;
             }
         }
+    } else if cmd.command_type == "RecordDiscoveryDecision" {
+        match commit_discovery_decision(Arc::clone(&state.store), session, cmd.clone()).await {
+            Ok(outcome) => (outcome, 1, None, None),
+            Err(ipc) => {
+                let _ = write_json_frame_timeout(stream, &ipc, RESPONSE_WRITE_TIMEOUT).await;
+                return false;
+            }
+        }
     } else if is_provider_profile_command(&cmd) {
         let committed = if cmd.command_type == "SetProviderProfile" {
             crate::provider_profile_service::commit(
@@ -2783,6 +2791,27 @@ fn prepare_declare_work_intent(
         stop_reason: None,
         stop_drain_timeout: None,
     })
+}
+
+async fn commit_discovery_decision(
+    store: Arc<UnleashStore>,
+    session: &AuthenticatedSession,
+    command: CommandEnvelope,
+) -> Result<CommitOutcome, IpcError> {
+    let command_id = command.command_id;
+    let actor = session.actor_id.clone();
+    tokio::task::spawn_blocking(move || store.record_discovery_decision(command, actor))
+        .await
+        .map_err(|_| {
+            IpcError::new(
+                ErrorCode::InternalFailure,
+                None,
+                "Engagement interrompu, inspecter le reçu de décision de découverte",
+                RetryClass::AfterReconciliation,
+            )
+            .with_command_id(command_id)
+        })?
+        .map_err(|error| store_error_to_ipc_error(&error, Some(command_id)))
 }
 
 fn prepare_discover_resources(
