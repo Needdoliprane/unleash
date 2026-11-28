@@ -286,7 +286,7 @@ pub enum StoreError {
         supported_max: i64,
     },
 
-    /// Format ou catalogue SQLite différent du schéma livré.
+    /// Format ou catalogue `SQLite` différent du schéma livré.
     #[error("Schéma SQLite incompatible : {0}")]
     SqliteSchemaMismatch(&'static str),
 

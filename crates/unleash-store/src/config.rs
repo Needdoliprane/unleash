@@ -211,7 +211,7 @@ pub enum StoreCutpoint {
     C10cAfterDeletingIntent,
     /// Après `unlink` et `sync_dir`, avant `tombstone/completed` (`C10d`).
     C10dAfterUnlinkSyncBeforeTombstone,
-    /// Après création du schéma SQLite neuf, avant son engagement (`C11`).
+    /// Après création du schéma `SQLite` neuf, avant son engagement (`C11`).
     C11MigrationInProgress,
     /// Après acquisition de `backup_barrier` durable (`C11a`).
     C11aAfterBackupBarrier,

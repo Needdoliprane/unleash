@@ -566,7 +566,7 @@ impl UnleashStore {
             cursor: projection.cursor,
         })
     }
-    /// Crée le schéma SQLite courant sur une base vide, ou ouvre ce schéma existant.
+    /// Crée le schéma `SQLite` courant sur une base vide, ou ouvre ce schéma existant.
     ///
     /// # Errors
     /// Retourne [`StoreError`] si la qualification échoue ou si le schéma est incompatible.
