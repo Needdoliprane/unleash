@@ -1530,7 +1530,8 @@ async fn t_f005_001_starts_the_worker_after_socket_assignment() {
         .await
         .expect("arrêter le daemon après l'observation du worker");
     drop(run.daemon);
-    let (attempt, digest) = outcome.expect("exécuter le skill natif après AssignTask sur le socket");
+    let (attempt, digest) =
+        outcome.expect("exécuter le skill natif après AssignTask sur le socket");
 
     let (daemon, mut client) = start_native_fixture_daemon(run.config, Some(&executable)).await;
     assert!(client.hello().daemon_epoch.as_u64() > epoch.as_u64());
@@ -1929,10 +1930,9 @@ async fn started_native_attempt(
         let SubscribeEventsFrame::Events { events, .. } = frame else {
             return Err("le flux exige une resynchronisation avant le démarrage".to_owned());
         };
-        if let Some(started) = events
-            .into_iter()
-            .find(|event| event.event_type == "InvocationStarted" && event.aggregate_id == invocation)
-        {
+        if let Some(started) = events.into_iter().find(|event| {
+            event.event_type == "InvocationStarted" && event.aggregate_id == invocation
+        }) {
             let pid = started
                 .payload
                 .get("process_identity")

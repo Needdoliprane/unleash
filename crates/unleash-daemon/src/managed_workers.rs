@@ -212,9 +212,10 @@ async fn drive_native_scheduler(
                 return;
             }
         };
-        if !tokio::fs::metadata(executable).await.is_ok_and(|metadata| {
-            metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
-        }) {
+        if !tokio::fs::metadata(executable)
+            .await
+            .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+        {
             tracing::warn!("Packaged invocation worker is unavailable");
             return;
         }
@@ -265,7 +266,8 @@ async fn publish_worker_start(
             }
         }
     };
-    publish_committed_events_ordered(state, cursor.stream_id, cursor.sequence.as_u64(), 1, &[]).await;
+    publish_committed_events_ordered(state, cursor.stream_id, cursor.sequence.as_u64(), 1, &[])
+        .await;
 }
 
 async fn run_worker(
