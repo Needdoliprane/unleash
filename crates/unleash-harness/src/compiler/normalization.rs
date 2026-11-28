@@ -1,4 +1,4 @@
-//! Compilation mécanique du sous-ensemble séquentiel v1 (REQ-COMP-007).
+//! Compilation mécanique de la séquence v1 et de l'échec local v1.1 (REQ-COMP-007).
 
 use std::{collections::BTreeMap, fmt};
 
@@ -7,10 +7,11 @@ use thiserror::Error;
 use unleash_domain::Sha256Digest;
 
 use crate::ast::{
-    Binding, DecodeError, Definition, GuardOp, Node, NodeKind, NodeKindName, TaskType, decode,
+    Binding, DecodeError, Definition, GuardOp, ModelPolicy, Node, NodeKind, NodeKindName, TaskType,
+    decode,
 };
 use crate::profile::Profile;
-use crate::values::{Identifier, Version, VersionRef};
+use crate::values::{Counter, Identifier, Version, VersionRef};
 
 use super::result_types::{ResultOutputType, first_incompatible_result_guard};
 use super::{
@@ -23,7 +24,7 @@ const MAX_ACTIVATION_BOUND: u64 = 100_000;
 /// Bornes statiques et plafonds du budget déclaré.
 #[derive(Debug, PartialEq, Eq)]
 pub struct CompilationBounds {
-    /// Borne calculée en comptant les blocs et les tentatives de tâche.
+    /// Borne calculée pour les blocs, tentatives de tâche et échecs locaux.
     pub activation_upper_bound: u64,
     /// Budget cumulé d'activations déclaré pour le run.
     pub max_step_activations: u64,
@@ -155,6 +156,7 @@ pub enum CompileWorkflowError {
 
 /// Normalise une définition v1 à liaisons fixes et à nœuds `sequence` ou
 /// `task` de type `execute_skill` ou `integrate`.
+/// Admet aussi un `fail` racine v1.1 sans liaison sous `model_policy: forbidden`.
 ///
 /// Chaque paire du catalogue fournit le document exact d'un rôle résolu et
 /// celui de son `entry_skill` qualifié. La garde de fin est contrôlée pour
@@ -173,10 +175,18 @@ pub fn compile_workflow(
     catalogue: &[(Value, Value)],
 ) -> Result<CompiledWorkflow, CompileWorkflowError> {
     let definition = decode(bytes)?;
-    if definition.profile() != Profile::V1 {
-        return Err(CompileWorkflowError::UnsupportedProfile(
-            definition.profile(),
-        ));
+    let profile = definition.profile();
+    let supported = match profile {
+        Profile::V1 => true,
+        Profile::V1_1 => {
+            matches!(definition.body().kind(), NodeKind::Fail(_))
+                && definition.model_policy() == Some(ModelPolicy::Forbidden)
+                && definition.bindings().next().is_none()
+        }
+        Profile::V1_2 => false,
+    };
+    if !supported {
+        return Err(CompileWorkflowError::UnsupportedProfile(profile));
     }
     if let Some(diagnostic) = validate_local_references(&definition).into_iter().next() {
         return Err(CompileWorkflowError::Diagnostic(
@@ -199,7 +209,7 @@ pub fn compile_workflow(
             let _ = binding_schemas.insert(slot.as_str(), schema);
         }
     }
-    // Seuls les nœuds sequence/task sont admis ici. Leur garde est celle de fin.
+    // Dans ce sous-ensemble, la seule garde est celle de fin.
     if let Some(diagnostic) = first_incompatible_result_guard(&definition, &binding_schemas) {
         return Err(CompileWorkflowError::Diagnostic(diagnostic));
     }
@@ -216,7 +226,7 @@ pub fn compile_workflow(
     }
     let normalized_digest = Sha256Digest::from_bytes(&normalized_bytes);
     Ok(CompiledWorkflow {
-        profile: definition.profile(),
+        profile,
         normalized_bytes,
         normalized_digest,
         normalization_diff: Vec::new(),
@@ -266,6 +276,7 @@ fn equivalent_node(left: &Node, right: &Node) -> bool {
                             .is_some_and(|other| equivalent_literal(value, other))
                     })
             }
+            (NodeKind::Fail(left), NodeKind::Fail(right)) => left == right,
             _ => false,
         }
 }
@@ -322,6 +333,7 @@ fn compilation_bounds(definition: &Definition) -> Result<CompilationBounds, Comp
     let activation_upper_bound = definition.body().walk().try_fold(0_u64, |total, node| {
         let activations = match node.kind() {
             NodeKind::Sequence(_) => 1,
+            NodeKind::Fail(_) if definition.profile() == Profile::V1_1 => 1,
             NodeKind::Task(task)
                 if matches!(
                     task.task_type(),
@@ -348,7 +360,9 @@ fn compilation_bounds(definition: &Definition) -> Result<CompilationBounds, Comp
         activation_upper_bound,
         max_step_activations: budget.max_step_activations().get(),
         max_agent_executions: budget.max_agent_executions().get(),
-        max_concurrent_action_executions: 0,
+        max_concurrent_action_executions: budget
+            .max_concurrent_action_executions()
+            .map_or(0, Counter::get),
     })
 }
 
