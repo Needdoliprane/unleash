@@ -29,6 +29,14 @@ pub struct CreateWorkflowDraftPayload {
     pub source: WorkflowDraftSource,
 }
 
+/// Closed argument object of `SaveWorkflowDraft` for a manual draft.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SaveWorkflowDraftPayload {
+    /// Replacement text retained exactly as received, including empty or invalid drafts.
+    pub text: String,
+}
+
 /// Closed argument object of `GetWorkflowDraft`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
