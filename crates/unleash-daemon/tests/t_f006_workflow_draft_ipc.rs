@@ -1043,7 +1043,7 @@ fn prepare_zero_capability_catalogue(
     (project, versions)
 }
 
-const VALIDATED_WORKFLOW_ID: &str = "workflow.merge-only";
+const VALIDATED_WORKFLOW_ID: &str = "workflow.fixture-published-draft";
 const VALIDATED_WORKFLOW_VERSION: u32 = 1;
 const PUBLISHED_VERSION_DRAFT: DraftId = DraftId::from_u128(0x6741);
 
@@ -1223,6 +1223,7 @@ async fn t_f006_007_validation_persists_valid_report_and_normalized_object() {
             .unwrap();
 
     let mut definition: Value = serde_json::from_str(VALIDATION_TEXT).unwrap();
+    *definition.get_mut("workflow_id").unwrap() = json!(VALIDATED_WORKFLOW_ID);
     let develop = definition.pointer("/body/steps/0").unwrap().clone();
     *definition.get_mut("body").unwrap() = develop;
     *definition.get_mut("bindings").unwrap() = json!({
