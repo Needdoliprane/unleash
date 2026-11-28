@@ -148,6 +148,14 @@ fn t_f002_010_refuses_a_backup_with_incompatible_catalogue_before_restore_writes
 #[test]
 fn t_f002_010_refuses_a_readable_source_with_incompatible_catalogue()
 -> Result<(), Box<dyn std::error::Error>> {
+    use rusqlite::config::DbConfig;
+
+    fn wal_path(db: &std::path::Path) -> std::path::PathBuf {
+        let mut path = db.as_os_str().to_owned();
+        path.push("-wal");
+        path.into()
+    }
+
     let dir = local_test_dir("f002-010-incompatible-source")?;
     let source = StoreConfig::new(dir.path().join("source"));
     let target_root = dir.path().join("target");
@@ -163,9 +171,14 @@ fn t_f002_010_refuses_a_readable_source_with_incompatible_catalogue()
     })?;
     store.shutdown()?;
 
+    let source_bytes = std::fs::read(&source.db_path)?;
     {
         let conn = rusqlite::Connection::open(&source.db_path)?;
-        conn.execute_batch("CREATE TABLE different_source (id INTEGER PRIMARY KEY) STRICT;")?;
+        assert!(conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?);
+        conn.execute_batch(
+            "PRAGMA wal_autocheckpoint = 0;
+             CREATE TABLE different_source (id INTEGER PRIMARY KEY) STRICT;",
+        )?;
         let authority: String = conn.query_row(
             "SELECT authority_generation FROM daemon_state WHERE singleton = 1",
             [],
@@ -173,8 +186,17 @@ fn t_f002_010_refuses_a_readable_source_with_incompatible_catalogue()
         )?;
         assert_eq!(authority, manifest.source_authority_generation.to_string());
     }
+    assert!(std::fs::read(&source.db_path)? == source_bytes);
+    let wal_bytes = std::fs::read(wal_path(&source.db_path))?;
+    assert!(!wal_bytes.is_empty());
     assert!(UnleashStore::validate_backup(&backup_dir, &source)?.integrity_check_ok);
-    let source_bytes = std::fs::read(&source.db_path)?;
+
+    // Reproduire une reprise avec les seuls fichiers durables du catalogue source.
+    let restarted = StoreConfig::new(dir.path().join("restarted-source"));
+    let wal = wal_path(&restarted.db_path);
+    std::fs::create_dir(&restarted.data_root)?;
+    std::fs::write(&restarted.db_path, &source_bytes)?;
+    std::fs::write(&wal, &wal_bytes)?;
     assert!(!target_root.try_exists()?);
 
     let result = UnleashStore::restore_backup(
@@ -186,7 +208,7 @@ fn t_f002_010_refuses_a_readable_source_with_incompatible_catalogue()
             command_digest: unleash_protocol::canonical_sha256(&"restore-source-catalogue")?,
             source_authority_generation: manifest.source_authority_generation,
             source_db_unreadable: false,
-            source_db_path: Some(source.db_path.clone()),
+            source_db_path: Some(restarted.db_path.clone()),
             source_artifacts_dir: Some(source.artifacts_dir),
             neutralizer: Arc::new(EmptyExecutorNeutralizer),
         },
@@ -197,7 +219,11 @@ fn t_f002_010_refuses_a_readable_source_with_incompatible_catalogue()
         matches!(result, Err(StoreError::SqliteSchemaMismatch(_))),
         "la restauration de la source lisible au catalogue divergent a renvoyé {result:?}"
     );
-    assert!(std::fs::read(&source.db_path)? == source_bytes);
+    assert!(
+        std::fs::read(&restarted.db_path)? == source_bytes,
+        "le refus a modifié le fichier principal de la source"
+    );
+    assert!(std::fs::read(wal)? == wal_bytes, "le refus a modifié le WAL");
     assert!(!target_root.try_exists()?, "la cible doit rester absente");
     Ok(())
 }
