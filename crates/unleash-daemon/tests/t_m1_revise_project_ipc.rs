@@ -17,6 +17,8 @@ use std::sync::{
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
+use tokio::io::AsyncReadExt;
+use tokio::time::timeout;
 use unleash_client::{ClientConfig, ClientError, UnleashClient};
 use unleash_daemon::{
     DaemonConfig, DaemonHandle, DaemonStartOutcome, PostCommitAction, PostCommitHook, UnleashDaemon,
@@ -377,24 +379,71 @@ async fn t_f001_005_create_project_receipt_survives_restart() {
 }
 
 async fn run_project_cli(binary: &Path, socket: &Path, arguments: &[&str]) -> Output {
-    let mut invocation = tokio::process::Command::new(binary);
-    invocation
+    const RUN_TIMEOUT: Duration = Duration::from_secs(10);
+    const REAP_TIMEOUT: Duration = Duration::from_secs(5);
+
+    let mut child = tokio::process::Command::new(binary)
         .arg("--socket")
         .arg(socket)
         .args(["--timeout-ms", "3000"])
         .args(arguments)
         .stdin(Stdio::null())
-        .kill_on_drop(true);
-    tokio::time::timeout(Duration::from_secs(10), invocation.output())
-        .await
-        .expect("la CLI de fixture doit quitter dans le délai du test")
-        .expect("lancement du binaire CLI du même arbre")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("lancement du binaire CLI du même arbre");
+    let mut stdout_pipe = child.stdout.take().expect("pipe stdout de la CLI");
+    let mut stderr_pipe = child.stderr.take().expect("pipe stderr de la CLI");
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let wait = async {
+        if let Ok(status) = timeout(RUN_TIMEOUT, child.wait()).await {
+            return status.map(|status| (status, false));
+        }
+        child.start_kill()?;
+        timeout(REAP_TIMEOUT, child.wait())
+            .await
+            .map_err(std::io::Error::other)?
+            .map(|status| (status, true))
+    };
+    // Les lectures restent actives pendant l'attente et la récolte du fils.
+    let capture_timeout = RUN_TIMEOUT + REAP_TIMEOUT;
+    let (status, stdout_capture, stderr_capture) = tokio::join!(
+        wait,
+        timeout(capture_timeout, stdout_pipe.read_to_end(&mut stdout)),
+        timeout(capture_timeout, stderr_pipe.read_to_end(&mut stderr)),
+    );
+    let diagnostic = || describe_project_cli_output(&stdout, &stderr);
+    let (status, timed_out) = status
+        .unwrap_or_else(|error| panic!("attente ou récolte de la CLI: {error}\n{}", diagnostic()));
+    assert!(
+        !timed_out,
+        "la CLI a dépassé le délai du test et a été récoltée ({status})\n{}",
+        diagnostic()
+    );
+    assert!(
+        matches!(stdout_capture, Ok(Ok(_))) && matches!(stderr_capture, Ok(Ok(_))),
+        "capture incomplète: stdout {stdout_capture:?}, stderr {stderr_capture:?}\n{}",
+        diagnostic()
+    );
+    Output { status, stdout, stderr }
+}
+
+fn describe_project_cli_output(stdout: &[u8], stderr: &[u8]) -> String {
+    format!(
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(stdout),
+        String::from_utf8_lossy(stderr)
+    )
 }
 
 // T-F015-003 / AC-F015-003 / REQ-CLI-003 : rattacher le rejeu CLI au vrai ledger SQLite.
 #[tokio::test]
 #[ignore = "fournir UNLEASH_TEST_CLI_BIN construit depuis le même arbre que le daemon"]
 async fn t_f015_003_cli_replays_create_project_after_lost_reply() {
+    const DAEMON_STEP_TIMEOUT: Duration = Duration::from_secs(15);
+
     let binary = PathBuf::from(
         std::env::var_os("UNLEASH_TEST_CLI_BIN").expect("chemin absolu du binaire CLI de fixture"),
     );
@@ -421,11 +470,15 @@ async fn t_f015_003_cli_replays_create_project_after_lost_reply() {
         command_id,
         armed: AtomicBool::new(true),
     });
-    let (handle, initial_client) = start_project_daemon(DaemonConfig {
-        post_commit_hook: Some(hook.clone()),
-        ..config.clone()
-    })
-    .await;
+    let (handle, initial_client) = timeout(
+        DAEMON_STEP_TIMEOUT,
+        start_project_daemon(DaemonConfig {
+            post_commit_hook: Some(hook.clone()),
+            ..config.clone()
+        }),
+    )
+    .await
+    .expect("délai de démarrage de la fixture CLI");
     let hello = initial_client.hello();
     let (lineage, stream_id) = (hello.authority_generation, hello.stream_id);
     let (first_instance, first_epoch) = (hello.daemon_instance_id, hello.daemon_epoch);
@@ -456,8 +509,8 @@ async fn t_f015_003_cli_replays_create_project_after_lost_reply() {
     assert_eq!(
         first.status.code(),
         Some(7),
-        "issue de la commande attendue : {}",
-        String::from_utf8_lossy(&first.stderr)
+        "issue de la commande attendue\n{}",
+        describe_project_cli_output(&first.stdout, &first.stderr)
     );
     assert!(first.stdout.is_empty());
     let uncertain: Value = serde_json::from_slice(&first.stderr).unwrap();
@@ -473,10 +526,18 @@ async fn t_f015_003_cli_replays_create_project_after_lost_reply() {
     let first_request: RequestId =
         serde_json::from_value(uncertain.get("request_id").unwrap().clone()).unwrap();
     assert!(!hook.armed.load(Ordering::Acquire));
-    handle.shutdown_graceful("restart CLI fixture").await.unwrap();
+    timeout(
+        DAEMON_STEP_TIMEOUT,
+        handle.shutdown_graceful("restart CLI fixture"),
+    )
+    .await
+    .expect("délai d'arrêt avant réouverture de la fixture CLI")
+    .unwrap();
     drop(handle);
 
-    let (handle, mut reader) = start_project_daemon(config).await;
+    let (handle, mut reader) = timeout(DAEMON_STEP_TIMEOUT, start_project_daemon(config))
+        .await
+        .expect("délai de réouverture de la fixture CLI");
     let hello = reader.hello();
     assert_eq!(hello.authority_generation, lineage);
     assert_eq!(hello.stream_id, stream_id);
@@ -499,8 +560,8 @@ async fn t_f015_003_cli_replays_create_project_after_lost_reply() {
     assert_eq!(
         replay.status.code(),
         Some(0),
-        "rejeu CLI attendu : {}",
-        String::from_utf8_lossy(&replay.stderr)
+        "rejeu CLI attendu\n{}",
+        describe_project_cli_output(&replay.stdout, &replay.stderr)
     );
     assert!(replay.stderr.is_empty());
     let output: Value = serde_json::from_slice(&replay.stdout).unwrap();
@@ -522,7 +583,10 @@ async fn t_f015_003_cli_replays_create_project_after_lost_reply() {
         .await
         .unwrap();
     assert_eq!(snapshot.result.get("project_id"), Some(&json!(project_id)));
-    assert_eq!(snapshot.result.get("name"), Some(&json!("Projet CLI durable")));
+    assert_eq!(
+        snapshot.result.get("name"),
+        Some(&json!("Projet CLI durable"))
+    );
     assert_eq!(snapshot.result.get("revision"), Some(&json!(1)));
     let watermark = snapshot.watermark.expect("watermark de GetProject");
     assert_eq!(watermark.stream_id, stream_id);
@@ -566,5 +630,11 @@ async fn t_f015_003_cli_replays_create_project_after_lost_reply() {
     assert_eq!(created, 1);
     drop(subscription);
     drop(reader);
-    handle.shutdown_graceful("test CLI replay").await.unwrap();
+    timeout(
+        DAEMON_STEP_TIMEOUT,
+        handle.shutdown_graceful("test CLI replay"),
+    )
+    .await
+    .expect("délai d'arrêt final de la fixture CLI")
+    .unwrap();
 }
