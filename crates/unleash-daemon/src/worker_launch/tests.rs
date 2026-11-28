@@ -449,7 +449,9 @@ fn assert_fixture_output_contract(store: &UnleashStore, project: ProjectId, perm
     let skill: Value =
         serde_json::from_str(permit["entry_skill"]["bundle_json"].as_str().unwrap()).unwrap();
     let schema_digest = canonical_sha256(&skill["output_schema"]).unwrap().hex();
-    let rule_digest = canonical_sha256(&skill["contract"]["rules"][0]).unwrap().hex();
+    let rule_digest = canonical_sha256(&skill["contract"]["rules"][0])
+        .unwrap()
+        .hex();
     assert_eq!(profile["output_schema_sha256"], json!(schema_digest));
     assert_eq!(
         profile["required_rules"],

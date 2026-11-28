@@ -145,9 +145,8 @@ impl UnleashStore {
         preparation: &WorkerLaunchPreparation,
         digest: Sha256Digest,
     ) -> Result<(Vec<u8>, WorkflowValidationRegistryEntry, Value), StoreError> {
-        let unavailable = || {
-            StoreError::EvidenceUnavailable("pinned worker output evidence unavailable".into())
-        };
+        let unavailable =
+            || StoreError::EvidenceUnavailable("pinned worker output evidence unavailable".into());
         let task = preparation.workflow_task().ok_or_else(unavailable)?;
         self.read_snapshot(|conn, _ctx| {
             let retained = retained_output_digest(

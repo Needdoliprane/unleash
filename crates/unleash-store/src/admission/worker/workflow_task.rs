@@ -10,8 +10,8 @@ use unleash_protocol::{MAX_FRAME_BYTES, from_json_str_strict};
 use crate::objects::read_verified_evidence_bytes_bounded;
 use crate::workflow_activation::verify_task_node;
 use crate::workflow_run_plan::{
-    ExecutionScope, RunManifestTarget, TaskWorkerRole, has_committed_plan, load_worker_run_manifest,
-    parse_hash, require_reference,
+    ExecutionScope, RunManifestTarget, TaskWorkerRole, has_committed_plan,
+    load_worker_run_manifest, parse_hash, require_reference,
 };
 use crate::{StoreConfig, StoreError, WorkflowValidationRegistryEntry};
 
@@ -219,9 +219,8 @@ impl WorkflowTaskBinding {
         config: &StoreConfig,
         task: &WorkerWorkflowTask,
     ) -> Result<(WorkflowValidationRegistryEntry, Value), StoreError> {
-        let unavailable = || {
-            StoreError::EvidenceUnavailable("pinned worker output contract unavailable".into())
-        };
+        let unavailable =
+            || StoreError::EvidenceUnavailable("pinned worker output contract unavailable".into());
         if self.coordinates != task.coordinates {
             return Err(unavailable());
         }
@@ -244,7 +243,11 @@ impl WorkflowTaskBinding {
         Ok(contract)
     }
 
-    fn read_definition(&self, conn: &Connection, config: &StoreConfig) -> Result<Value, StoreError> {
+    fn read_definition(
+        &self,
+        conn: &Connection,
+        config: &StoreConfig,
+    ) -> Result<Value, StoreError> {
         self.coordinates.require_definition(conn)?;
         let bytes = read_verified_evidence_bytes_bounded(
             conn,

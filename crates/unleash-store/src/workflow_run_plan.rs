@@ -817,7 +817,9 @@ impl RunPlan {
         let contract = contracts
             .iter()
             .find(|version| version.id == contract)
-            .ok_or_else(|| invalid("task coordinates do not match a contract pinned to its slot"))?;
+            .ok_or_else(|| {
+                invalid("task coordinates do not match a contract pinned to its slot")
+            })?;
         Ok((role, entry_skill, contract))
     }
 }

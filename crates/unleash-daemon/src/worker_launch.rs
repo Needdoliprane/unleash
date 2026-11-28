@@ -16,7 +16,9 @@ use unleash_agent_worker::{
     WorkerSkillPermit, WorkerSkillVersionKey, WorkerTask, WorkerTaskPermit, WorkerWireVersion,
 };
 use unleash_domain::Sha256Digest;
-use unleash_harness::contract::{SchemaCheck, SchemaRuleError, SchemaVerdict, evaluate_schema_rule};
+use unleash_harness::contract::{
+    SchemaCheck, SchemaRuleError, SchemaVerdict, evaluate_schema_rule,
+};
 use unleash_platform::{
     OsProcessIdentity, ProcessVerification, effective_uid, inspect_process_identity,
     verify_process_identity,
@@ -701,14 +703,8 @@ fn evaluate_owned_invocation_output(
     let skill = parse_worker_output_document(skill.bytes())?;
     let rules = local_contract_rules(&skill, pin.entry_id.as_str(), pin.version)
         .ok_or_else(output_contract_unavailable)?;
-    if !matches_local_contract_profile(
-        &profile,
-        pin.entry_id.as_str(),
-        pin.version,
-        &skill,
-        rules,
-    )
-    .map_err(WorkerLaunchError::OutputContractEvidence)?
+    if !matches_local_contract_profile(&profile, pin.entry_id.as_str(), pin.version, &skill, rules)
+        .map_err(WorkerLaunchError::OutputContractEvidence)?
     {
         return Err(output_contract_unavailable());
     }
