@@ -171,7 +171,10 @@ fn t_f002_010_refuses_an_existing_target_with_incompatible_catalogue()
     let set_authority = "UPDATE daemon_state SET authority_generation = ?1 WHERE singleton = 1";
     {
         let conn = rusqlite::Connection::open(&target.db_path)?;
-        assert_eq!(conn.execute(set_authority, [other_authority.to_string()])?, 1);
+        assert_eq!(
+            conn.execute(set_authority, [other_authority.to_string()])?,
+            1
+        );
     }
     let current_target_bytes = std::fs::read(&target.db_path)?;
     let command_id = CommandId::from_u128(1);
@@ -201,7 +204,10 @@ fn t_f002_010_refuses_an_existing_target_with_incompatible_catalogue()
 
     {
         let conn = rusqlite::Connection::open(&target.db_path)?;
-        assert_eq!(conn.execute(set_authority, [source_authority.to_string()])?, 1);
+        assert_eq!(
+            conn.execute(set_authority, [source_authority.to_string()])?,
+            1
+        );
         conn.execute_batch("CREATE TABLE different_target (id INTEGER PRIMARY KEY) STRICT;")?;
     }
     let incompatible_target_bytes = std::fs::read(&target.db_path)?;
