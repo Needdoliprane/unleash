@@ -382,7 +382,7 @@ impl UnleashDaemon {
     ///
     /// # Cancellation
     ///
-    /// La tâche d'ouverture SQLite possède le verrou dès son lancement. Si
+    /// La tâche d'ouverture `SQLite` possède le verrou dès son lancement. Si
     /// l'appelant abandonne l'ouverture ou la préparation de la reprise, le garde
     /// attend la fin des emprunts du Store puis ferme son writer sur un thread
     /// bloquant. Il libère le verrou une fois la fermeture confirmée.
