@@ -480,3 +480,134 @@ async fn t_f009_005_reads_the_committed_discovery_page_after_restart()
     ));
     Ok(())
 }
+
+// T-F009-008 / T-F009-009 / REQ-KNOW-008 / REQ-KNOW-009
+#[tokio::test]
+async fn t_f009_009_records_and_replays_a_creation_decision()
+-> Result<(), Box<dyn std::error::Error>> {
+    let data = local_test_dir("f009-decision-data")?;
+    let rendezvous = local_test_dir("f009-decision-rdv")?;
+    let config = discovery_config(data.path(), rendezvous.path())?;
+    let project = ProjectId::from_u128(0xf009_5010);
+    let (daemon, mut client) = start(config.clone()).await;
+    let intent = declare_registry_intent(&mut client, project).await?;
+    let (discover, scope) = discover_project_registry(&client, project, &intent);
+    let search = client.send_command(&discover).await?;
+    assert_eq!(search.state, ReceiptState::Completed);
+    assert_eq!(search.command_id, discover.command_id);
+    assert_eq!(search.aggregate_id, discover.aggregate_id);
+    let (query_id, catalog_revision) =
+        read_empty_registry_page(&mut client, project, &intent, &search, &scope).await?;
+
+    let mut decision = command(
+        &client,
+        project,
+        0xf009_5060,
+        Uuid::from_u128(0xf009_5061),
+        "RecordDiscoveryDecision",
+        json!({
+            "intent_id": intent.aggregate_id,
+            "intent_revision": intent.new_revision,
+            "query_ids": [query_id],
+            "purpose": "pre_creation",
+            "decision": "create",
+            "strategy": "new",
+            "candidate_ids": [],
+            "justification": "Aucune ressource pertinente dans le registre du projet.",
+            "target_resource_id": null,
+            "target_version_ref": null,
+            "supersedes_receipt_id": null,
+            "creation_use_id": null,
+            "expected_catalog_revision": catalog_revision,
+        }),
+    );
+    let recorded = client.send_command(&decision).await;
+    drop(client);
+    daemon.shutdown_graceful("F009 décision soumise").await?;
+    drop(daemon);
+
+    let receipt = recorded?;
+    assert_eq!(receipt.state, ReceiptState::Completed);
+    assert_eq!(receipt.command_id, decision.command_id);
+    assert_eq!(receipt.aggregate_id, decision.aggregate_id);
+    assert_eq!(receipt.new_revision, Revision::new(1));
+    let discovery_receipt_id: Uuid = receipt
+        .result_ref
+        .as_deref()
+        .ok_or("UUID du reçu de découverte attendu")?
+        .parse()?;
+    assert!(!discovery_receipt_id.is_nil());
+    assert_ne!(discovery_receipt_id, receipt.receipt_id.as_uuid());
+
+    let (daemon, mut client) = start(config).await;
+    decision.request_id = RequestId::from_u128(0xf009_5062);
+    let replay = client.send_command(&decision).await;
+    drop(client);
+    daemon.shutdown_graceful("F009 décision rejouée").await?;
+    assert_eq!(replay?, receipt);
+    Ok(())
+}
+
+async fn read_empty_registry_page(
+    client: &mut UnleashClient,
+    project: ProjectId,
+    intent: &CommandReceipt,
+    search: &CommandReceipt,
+    scope: &Value,
+) -> Result<(Uuid, u64), Box<dyn std::error::Error>> {
+    let result_ref = format!("discovery-query:{}", search.aggregate_id);
+    assert_eq!(search.result_ref.as_deref(), Some(result_ref.as_str()));
+    let query = QueryEnvelope {
+        protocol_version: ProtocolVersion,
+        request_id: RequestId::from_u128(0xf009_5050),
+        query_type: "GetCommandReceipt".to_owned(),
+        project_id: Some(project),
+        payload: serde_json::Map::from_iter([
+            ("command_id".to_owned(), json!(search.command_id)),
+            ("result_ref".to_owned(), json!(result_ref)),
+        ]),
+    };
+    let response = client.query(&query).await?;
+    assert_eq!(response.request_id, query.request_id);
+    let watermark = response.watermark.ok_or("watermark de page attendu")?;
+    assert_eq!(watermark.stream_id, search.event_cursor.stream_id);
+    assert!(watermark.sequence >= search.event_cursor.sequence);
+
+    let page = response.result;
+    assert_eq!(page["project_id"], json!(project));
+    assert_eq!(page["intent_id"], json!(intent.aggregate_id));
+    assert_eq!(page["intent_revision"], json!(intent.new_revision));
+    assert_eq!(page["command_id"], json!(search.command_id));
+    assert_eq!(page["result_ref"], json!(result_ref));
+    assert_eq!(page["results"], json!([]));
+    assert_eq!(page.get("next_cursor"), Some(&Value::Null));
+    let observed_at = page
+        .pointer("/coverage/registry_observations/0/observed_at")
+        .and_then(Value::as_str)
+        .ok_or("visite datée du registre projet attendue")?;
+    assert_eq!(
+        chrono::DateTime::parse_from_rfc3339(observed_at)?.timestamp_millis(),
+        search.accepted_at.timestamp_millis(),
+    );
+    assert_eq!(
+        page["coverage"],
+        json!({
+            "status": "complete",
+            "scope": scope,
+            "limitations": [],
+            "registry_observations": [{
+                "entry_kind": "technical_resource",
+                "scope_kind": "project",
+                "scope_owner_key": project,
+                "observed_at": observed_at,
+            }],
+        }),
+    );
+
+    let query_id: Uuid = serde_json::from_value(page["query_id"].clone())?;
+    assert_eq!(query_id, search.aggregate_id);
+    let catalog_revision = page["catalog_revision"]
+        .as_u64()
+        .ok_or("révision de catalogue attendue")?;
+    Ok((query_id, catalog_revision))
+}
