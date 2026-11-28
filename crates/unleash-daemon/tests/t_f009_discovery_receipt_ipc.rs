@@ -6,12 +6,15 @@ use std::path::Path;
 use serde_json::{Value, json};
 use unleash_client::{ClientConfig, ClientError, UnleashClient};
 use unleash_daemon::{DaemonConfig, DaemonHandle, DaemonStartOutcome, UnleashDaemon};
-use unleash_domain::{CommandId, ProjectId, RequestId, Revision};
+use unleash_domain::{ActorId, CommandId, ProjectId, RequestId, Revision};
 use unleash_protocol::{
     ClientKind, CommandEnvelope, CommandReceipt, ErrorCode, ProtocolVersion, QueryEnvelope,
     ReasonCode, ReceiptState,
 };
-use unleash_store::{StoreConfig, StoreError, UnleashStore, WriteCriticality};
+use unleash_store::{
+    AggregateKind, CallerAuthority, CallerRole, CommandMutation, CommitCommandRequest, StoreConfig,
+    StoreError, SubjectKind, SubjectStatus, UnleashStore, WriteCriticality,
+};
 use unleash_testkit::local_test_dir;
 use uuid::Uuid;
 
@@ -610,4 +613,167 @@ async fn read_empty_registry_page(
         .as_u64()
         .ok_or("révision de catalogue attendue")?;
     Ok((query_id, catalog_revision))
+}
+
+// T-F009-005 / T-F009-009 / REQ-KNOW-005 / REQ-KNOW-009
+#[tokio::test]
+async fn t_f009_005_retains_actor_access_observation_for_a_discovery_query()
+-> Result<(), Box<dyn std::error::Error>> {
+    let data = local_test_dir("f009-access-data")?;
+    let rendezvous = local_test_dir("f009-access-rdv")?;
+    let config = discovery_config(data.path(), rendezvous.path())?;
+    let project = ProjectId::from_u128(0xf009_6010);
+    let (daemon, mut client) = start(config.clone()).await;
+    let intent = declare_registry_intent(&mut client, project).await?;
+    drop(client);
+    daemon.shutdown_graceful("F009 intention déclarée").await?;
+    drop(daemon);
+
+    let store_config = StoreConfig::new(data.path());
+    let db_path = store_config.db_path.clone();
+    let intent_id = intent.aggregate_id;
+    let operator = ActorId::new("fixture:f009-access-operator")?;
+    let expected = tokio::task::spawn_blocking(move || {
+        let store = UnleashStore::open(store_config)?;
+        let observation = restore_discovery_actor_access(&store, project, intent_id, operator);
+        store.shutdown()?;
+        observation
+    })
+    .await??;
+
+    let (daemon, mut client) = start(config).await;
+    let (discover, scope) = discover_project_registry(&client, project, &intent);
+    let search = client.send_command(&discover).await?;
+    assert_eq!(search.state, ReceiptState::Completed);
+    assert_eq!(search.command_id, discover.command_id);
+    assert_eq!(search.aggregate_id, discover.aggregate_id);
+    let (query_id, _) =
+        read_empty_registry_page(&mut client, project, &intent, &search, &scope).await?;
+    drop(client);
+    daemon.shutdown_graceful("F009 recherche engagée").await?;
+    drop(daemon);
+
+    let db = rusqlite::Connection::open_with_flags(
+        db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    let (observation, count): (String, i64) = db.query_row(
+        "SELECT actor_suspensions_json,
+                (SELECT COUNT(*) FROM discovery_query_access_observations)
+         FROM discovery_query_access_observations WHERE query_id=?1",
+        [query_id.to_string()],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    assert_eq!(count, 1);
+    assert_eq!(observation, serde_json::to_string(&expected)?);
+    Ok(())
+}
+
+fn restore_discovery_actor_access(
+    store: &UnleashStore,
+    project: ProjectId,
+    intent_id: Uuid,
+    operator: ActorId,
+) -> Result<Value, StoreError> {
+    let subject_id: String = store.read_snapshot(|conn, _| {
+        conn.query_row(
+            "SELECT p.actor_id FROM work_intents i
+             JOIN principals p ON p.principal_id=i.owner_principal_id
+             WHERE i.intent_id=?1 AND i.project_id=?2 AND p.state='active'",
+            rusqlite::params![intent_id.to_string(), project.to_string()],
+            |row| row.get(0),
+        )
+        .map_err(StoreError::from)
+    })?;
+    assert_ne!(subject_id, operator.as_str());
+    store.register_principal(operator.as_str(), "user", operator.as_str())?;
+    let caller = CallerAuthority {
+        actor_id: operator,
+        role: CallerRole::HumanOperator,
+    };
+
+    let project_scope =
+        restore_actor_scope(store, &caller, &subject_id, Some(project), 0xf009_6070)?;
+    let global_scope = restore_actor_scope(store, &caller, &subject_id, None, 0xf009_6080)?;
+    Ok(json!([global_scope, project_scope]))
+}
+
+fn restore_actor_scope(
+    store: &UnleashStore,
+    caller: &CallerAuthority,
+    subject_id: &str,
+    project: Option<ProjectId>,
+    command_base: u128,
+) -> Result<Value, StoreError> {
+    let (scope_kind, scope_id) = match project {
+        Some(project) => ("project", project.to_string()),
+        None => ("global", "global".to_owned()),
+    };
+    let authority_generation = store.active_authority_generation()?;
+    let aggregate_id = Uuid::from_u128(command_base + 2);
+    let commit = |command_type: &str, id, expected_revision, mutation| {
+        store.commit_command(CommitCommandRequest {
+            actor_id: caller.actor_id.clone(),
+            envelope: CommandEnvelope {
+                protocol_version: ProtocolVersion,
+                request_id: RequestId::from_u128(id),
+                command_id: CommandId::from_u128(id),
+                authority_generation,
+                actor_ref: Some(caller.actor_id.as_str().to_owned()),
+                project_id: project,
+                aggregate_id,
+                expected_revision,
+                command_type: command_type.to_owned(),
+                payload: serde_json::Map::new(),
+            },
+            target_aggregate: AggregateKind::SubjectSuspension,
+            operation_id: None,
+            receipt_state: ReceiptState::Completed,
+            result_ref: None,
+            retention_days_override: None,
+            fence_assertion: None,
+            mutation,
+            events: Vec::new(),
+            capacity_reservations: Vec::new(),
+            budget_reservations: Vec::new(),
+        })
+    };
+    let suspended = commit(
+        "SuspendSubject",
+        command_base,
+        Revision::INITIAL,
+        CommandMutation::SuspendSubject {
+            subject_kind: SubjectKind::Actor,
+            subject_id: subject_id.to_owned(),
+            scope_kind: scope_kind.to_owned(),
+            scope_id: scope_id.clone(),
+            reason: "Suspension de la fixture F009".to_owned(),
+            caller: caller.clone(),
+            guard_propagated: false,
+        },
+    )?;
+    let resumed = commit(
+        "ResumeSubject",
+        command_base + 1,
+        suspended.receipt().new_revision,
+        CommandMutation::ResumeSubject {
+            subject_kind: SubjectKind::Actor,
+            subject_id: subject_id.to_owned(),
+            scope_kind: scope_kind.to_owned(),
+            scope_id: scope_id.clone(),
+            reason: "Rétablissement de la fixture F009".to_owned(),
+            caller: caller.clone(),
+        },
+    )?;
+    let restored = store
+        .get_subject_suspension(SubjectKind::Actor, subject_id, scope_kind, &scope_id)?
+        .ok_or_else(|| StoreError::InvariantViolation("Sujet rétabli introuvable".to_owned()))?;
+    assert_eq!(restored.status, SubjectStatus::Active);
+    assert_eq!(restored.revision, resumed.receipt().new_revision);
+    assert!(restored.revision > suspended.receipt().new_revision);
+    Ok(json!({
+        "revision": restored.revision,
+        "scope_id": scope_id,
+        "scope_kind": scope_kind,
+    }))
 }
