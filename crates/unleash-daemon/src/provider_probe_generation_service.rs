@@ -5,7 +5,7 @@ use crate::ipc::{DaemonRuntimeState, publish_committed_events_ordered};
 use std::sync::Arc;
 use unleash_action_broker::{
     ActionIntent, ActionProvenance, ActionSubject, AuthorizationEvaluation, BrokerJournalEntry,
-    EffectsClass, IsolationRequirements, NormalizedResourceRef,
+    EffectsClass, IsolationRequirements,
 };
 use unleash_domain::{AuthorizationEvaluationId, Fence, LineageFence, ReconcileStrategy, Revision};
 use unleash_protocol::CommandEnvelope;
@@ -32,11 +32,7 @@ fn authorizing(
         .map_err(|_| unavailable())?,
         project_id: context.project_id,
         verb: unleash_store::PROVIDER_PROBE_VERB.into(),
-        resource_refs: vec![NormalizedResourceRef::ModelTarget {
-            provider: context.profile.provider_id.clone(),
-            model_id: context.preparation.resolved_model_id.clone(),
-            locality: context.profile.declared_locality,
-        }],
+        resource_refs: serde_json::from_value(record.resource_refs()).map_err(|_| unavailable())?,
         payload_digest: record.payload_digest(),
         reconcile_strategy: ReconcileStrategy::ObserveThenDecide,
         effects_class: EffectsClass::ModelDispatch,
