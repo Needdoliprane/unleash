@@ -2,7 +2,7 @@
 
 use crate::{
     ast::{ChoiceNode, Node},
-    engine::guard::{GuardTypeError, ProjectionRead},
+    engine::guard::{GuardTruth, GuardTypeError, ProjectionRead, evaluate_guard},
     values::ProjectionPath,
 };
 
@@ -17,12 +17,21 @@ pub enum ChoiceSelection<'a> {
 
 /// Sélectionne une branche à partir de la projection locale du choix (REQ-WF-003).
 ///
+/// Les cas sont examinés dans l'ordre publié. Une garde inconnue suspend le choix.
+/// La branche par défaut est retenue après des gardes toutes fausses.
+///
 /// # Errors
 /// Propage l'erreur de type d'une garde évaluée.
 pub fn select_choice<'choice, 'projection>(
     choice: &'choice ChoiceNode,
-    _read: &impl Fn(&ProjectionPath) -> ProjectionRead<'projection>,
+    read: &impl Fn(&ProjectionPath) -> ProjectionRead<'projection>,
 ) -> Result<ChoiceSelection<'choice>, GuardTypeError> {
-    // Corps provisoire pour observer le premier échec du témoin de sélection.
+    for case in choice.cases() {
+        match evaluate_guard(case.when(), read)? {
+            GuardTruth::True => return Ok(ChoiceSelection::Selected(case.then())),
+            GuardTruth::False => {}
+            GuardTruth::Unknown => return Ok(ChoiceSelection::Suspended),
+        }
+    }
     Ok(ChoiceSelection::Selected(choice.otherwise()))
 }
