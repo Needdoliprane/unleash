@@ -955,6 +955,15 @@ fn t_f005_002_retains_local_failure_without_tasks_after_reopen() {
 
 #[test]
 fn t_f005_002_model_forbidden_local_failure_uses_no_agent_budget() {
+    assert_model_forbidden_local_failure("unleash.workflow.v1.1");
+}
+
+#[test]
+fn t_f005_002_v12_model_forbidden_local_failure_uses_no_agent_budget() {
+    assert_model_forbidden_local_failure("unleash.workflow.v1.2");
+}
+
+fn assert_model_forbidden_local_failure(schema_version: &str) {
     let directory = local_test_dir("f005-model-forbidden-local-failure").unwrap();
     let (fixture, create, caller) = workflow_run::prepare(
         StoreConfig::new(directory.path()),
@@ -966,7 +975,7 @@ fn t_f005_002_model_forbidden_local_failure_uses_no_agent_budget() {
                 "scope_revision": 1,
             });
             let fields = workflow.as_object_mut().unwrap();
-            fields.insert("schema_version".to_owned(), json!("unleash.workflow.v1.1"));
+            fields.insert("schema_version".to_owned(), json!(schema_version));
             fields.insert("model_policy".to_owned(), json!("forbidden"));
             fields.insert("bindings".to_owned(), json!({}));
             fields.insert(
@@ -1017,6 +1026,7 @@ fn t_f005_002_model_forbidden_local_failure_uses_no_agent_budget() {
     assert_local_failure(&fixture.store, &prepared);
 
     let events = local_failure_run_events(&fixture.store, prepared.cursor);
+    assert_eq!(events.len(), 2);
     let started = events.first().unwrap();
     assert_eq!(started.event_type, "RunStarted");
     assert_eq!(started.payload.get("max_step_activations"), Some(&json!(1)));
