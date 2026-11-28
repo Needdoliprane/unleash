@@ -1,21 +1,22 @@
-//! Verified receipt of a pinned entry skill on the V3 worker channel.
+//! Pinned entry skill receipt and native execution on the private worker channel.
 
-use std::{fmt, marker::PhantomData};
+use std::{fmt, io::Write, marker::PhantomData};
 
 use serde::{Deserialize, Deserializer, Serialize, de};
+use serde_json::{Value, json};
 use unleash_domain::{ProjectId, Sha256Digest};
-use unleash_protocol::canonical_sha256;
+use unleash_protocol::{canonical_sha256, parse_json_value_strict};
 
 use super::{
-    WorkerBinding, WorkerChannelError, WorkerReply, WorkerReplyKind, WorkerTask, WorkerWireVersion,
-    require_matching_permit,
+    WorkerBinding, WorkerChannelError, WorkerOutputFrame, WorkerReply, WorkerReplyKind, WorkerTask,
+    WorkerWireVersion, require_matching_permit, send,
 };
 
 // Registry version numbers use the JSON safe integer range in skill.schema.json.
 const MAX_SKILL_VERSION: u64 = (1 << 53) - 1;
 const MAX_SKILL_ID_BYTES: usize = 128;
 
-/// V3 permit carrying the pinned task and its exact entry skill.
+/// Permit carrying the pinned task and its exact entry skill.
 #[derive(Deserialize, Serialize)]
 #[serde(transparent)]
 pub struct WorkerSkillPermit(WireObject<SkillPermitFields>);
@@ -29,7 +30,7 @@ struct SkillPermitFields {
     entry_skill: WireObject<EntrySkillFields>,
 }
 
-/// Retained publication coordinates and original UTF-8 text for a V3 permit.
+/// Retained publication coordinates and original UTF-8 text for a skill permit.
 pub struct WorkerEntrySkill(EntrySkillFields);
 
 #[derive(Deserialize, Serialize)]
@@ -98,7 +99,7 @@ impl<'de> Deserialize<'de> for WorkerSkillVersionKey {
     }
 }
 
-// Require objects at the V3-specific levels before applying the derived field checks.
+// Require objects in the skill permit before applying the derived field checks.
 #[derive(Debug, Serialize)]
 #[serde(transparent)]
 struct WireObject<T>(T);
@@ -137,14 +138,14 @@ enum EntrySkillScope {
     Project { owner_id: ProjectId },
 }
 
-/// Both digests expected from the worker after receiving the exact V3 permit.
+/// Both digests expected from the worker after receiving the exact skill permit.
 #[derive(Clone, Copy, Debug)]
 pub struct WorkerSkillDigests {
     workflow_task: Sha256Digest,
     entry_skill_pin: Sha256Digest,
 }
 
-/// Activation acknowledgement for a V3 task and entry skill.
+/// Activation acknowledgement for a pinned task and entry skill.
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(transparent)]
 pub struct WorkerSkillAcknowledgement(WireObject<SkillAcknowledgementFields>);
@@ -175,7 +176,11 @@ impl WorkerSkillAcknowledgement {
             pid: fields.pid,
             binding: fields.binding.0,
         };
-        (reply.wire_version == WorkerWireVersion::V3
+        let accepts_skill_permit = matches!(
+            reply.wire_version,
+            WorkerWireVersion::V3 | WorkerWireVersion::V4
+        );
+        (accepts_skill_permit
             && reply.confirms_ready(ready)
             && fields.workflow_task_digest == expected.workflow_task
             && fields.entry_skill_pin_digest == expected.entry_skill_pin)
@@ -212,22 +217,39 @@ impl WorkerSkillPermit {
         })
     }
 
-    pub(super) fn acknowledge(
+    pub(super) fn activate(
         &self,
         ready: WorkerReply,
-    ) -> Result<WorkerSkillAcknowledgement, WorkerChannelError> {
+        writer: &mut impl Write,
+    ) -> Result<(), WorkerChannelError> {
         let WireObject(fields) = &self.0;
         require_matching_permit(&ready, fields.wire_version, &fields.binding)?;
         let digests = self.digests()?;
-        let acknowledgement = SkillAcknowledgementFields {
+        let native = ready.wire_version == WorkerWireVersion::V4;
+        if native {
+            fields.entry_skill.0.require_json_sha256_executor()?;
+        }
+        let acknowledgement = WorkerSkillAcknowledgement(WireObject(SkillAcknowledgementFields {
             wire_version: ready.wire_version,
             kind: WorkerReplyKind::Activated,
             pid: ready.pid,
             binding: WireObject(ready.binding),
             workflow_task_digest: digests.workflow_task,
             entry_skill_pin_digest: digests.entry_skill_pin,
-        };
-        Ok(WorkerSkillAcknowledgement(WireObject(acknowledgement)))
+        }));
+        send(writer, &acknowledgement)?;
+        if native {
+            let WireObject(activated) = acknowledgement.0;
+            let digest = fields.workflow_task.inputs_digest()?;
+            let candidate = WorkerOutputFrame::OutputCandidate {
+                wire_version: activated.wire_version,
+                pid: activated.pid,
+                binding: activated.binding.0,
+                output_json: json!({"sha256": digest}).to_string(),
+            };
+            send(writer, &candidate)?;
+        }
+        Ok(())
     }
 }
 
@@ -270,6 +292,19 @@ impl WorkerEntrySkill {
 }
 
 impl EntrySkillFields {
+    fn require_json_sha256_executor(&self) -> Result<(), WorkerChannelError> {
+        let bundle =
+            parse_json_value_strict(&self.bundle_json).map_err(|_| WorkerChannelError::Message)?;
+        let executor = json!({"kind": "json_sha256", "version": 1});
+        if bundle.get("schema_version").and_then(Value::as_str) == Some("unleash.skill.v2")
+            && bundle.get("native_executor") == Some(&executor)
+        {
+            Ok(())
+        } else {
+            Err(WorkerChannelError::Message)
+        }
+    }
+
     fn verified_pin_digest(&self) -> Result<Sha256Digest, WorkerChannelError> {
         let pin = &self.pin.0;
         let bytes = self.bundle_json.as_bytes();

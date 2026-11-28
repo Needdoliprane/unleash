@@ -33,6 +33,9 @@ pub enum WorkerWireVersion {
     /// The permit also carries the pinned entry skill and its original bytes.
     #[serde(rename = "unleash.agent-worker.v3")]
     V3,
+    /// The pinned entry skill selects a native executor that produces one output candidate.
+    #[serde(rename = "unleash.agent-worker.v4")]
+    V4,
 }
 
 /// Continuation coordinates the parent selects from the committed admission.
@@ -234,12 +237,11 @@ pub fn run_inherited_channel(
                 &WorkerActivationReply::with_task(reply, digest),
             )?;
         }
-        WorkerWireVersion::V3 => {
+        WorkerWireVersion::V3 | WorkerWireVersion::V4 => {
             let Some(permit) = task::receive_permit::<WorkerSkillPermit>(&mut reader)? else {
                 return Ok(());
             };
-            let acknowledgement = permit.acknowledge(reply)?;
-            send(&mut writer, &acknowledgement)?;
+            permit.activate(reply, &mut writer)?;
         }
     }
 
