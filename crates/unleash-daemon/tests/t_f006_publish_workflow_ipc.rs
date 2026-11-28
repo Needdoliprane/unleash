@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! T-F006-009 / AC-F006-009 / REQ-COMP-009 — première publication révisionnée.
 //! T-F006-007 / REQ-COMP-007 — compilation sur un catalogue figé.
+//! T-F005-001 / REQ-WF-001 — démarrage d'un run publié avec son skill natif épinglé.
 
 #![expect(
     clippy::expect_used,
@@ -1069,6 +1070,11 @@ fn seed_native_publication(config: StoreConfig, executor_version: u64) -> Native
         2,
     );
     let mut definition = definition_with_local_contract();
+    assert_eq!(definition.pointer("/body/id"), Some(&json!("develop")));
+    assert_eq!(
+        definition.pointer("/body/binding"),
+        Some(&json!("developer"))
+    );
     assert_eq!(
         definition.pointer("/body/task_type"),
         Some(&json!("execute_skill"))
@@ -1137,12 +1143,16 @@ async fn validate_native_publication(
     (config, fixture, report)
 }
 
-#[tokio::test]
-async fn t_f006_009_publishes_a_workflow_with_a_pinned_native_skill() {
-    let rendezvous = local_test_dir("f006-native-rdv").expect("socket de fixture");
-    let data = local_test_dir("f006-native-data").expect("données de fixture");
-    let (config, fixture, report) =
-        validate_native_publication(data.path(), rendezvous.path(), 1).await;
+struct PreparedNativeRun {
+    daemon: DaemonHandle,
+    client: UnleashClient,
+    create: CommandEnvelope,
+    receipt: CommandReceipt,
+    projection: Value,
+}
+
+async fn prepare_published_native_run(data: &Path, rendezvous: &Path) -> PreparedNativeRun {
+    let (config, fixture, report) = validate_native_publication(data, rendezvous, 1).await;
     let NativePublication {
         mut draft,
         digest,
@@ -1167,7 +1177,7 @@ async fn t_f006_009_publishes_a_workflow_with_a_pinned_native_skill() {
             digest: Sha256Digest::from_bytes(&manifest),
         }
     );
-    let store_config = fixture_store_config(data.path());
+    let store_config = fixture_store_config(data);
     tokio::task::spawn_blocking(move || {
         assert_frozen_catalogue_manifest(store_config, reference, &manifest);
     })
@@ -1181,17 +1191,13 @@ async fn t_f006_009_publishes_a_workflow_with_a_pinned_native_skill() {
     draft.authority_generation = client.hello().authority_generation;
     let (mission, scope) = assign_publication_fixture_mission(&mut client, &draft).await;
     let run = RunId::from_u128(0x69c4);
-    let (_, prepared) =
+    let (create, prepared) =
         create_publication_run(&mut client, draft, run, mission, scope, digest).await;
     let detail = client
         .get_run(RequestId::from_u128(0x69c5), PROJECT, run)
-        .await;
-    drop(client);
-    daemon
-        .shutdown_graceful("F006 publication du skill natif")
         .await
-        .expect("arrêter le daemon de publication");
-    let detail = detail.expect("GetRun relit le plan natif épinglé");
+        .expect("GetRun relit le plan natif épinglé");
+    assert_eq!(detail.state(), Some("prepared"));
     assert_eq!(detail.watermark.stream_id, prepared.event_cursor.stream_id);
     assert!(detail.watermark.sequence >= prepared.event_cursor.sequence);
     let version_id = published
@@ -1202,6 +1208,181 @@ async fn t_f006_009_publishes_a_workflow_with_a_pinned_native_skill() {
     assert_eq!(detail.workflow_version_id(), Some(version_id));
     assert_eq!(detail.result.get("definition_hash"), Some(&json!(digest)));
     assert_native_run_pins(&detail.result, &catalogue);
+    PreparedNativeRun {
+        daemon,
+        client,
+        create,
+        receipt: prepared,
+        projection: detail.result,
+    }
+}
+
+#[tokio::test]
+async fn t_f006_009_publishes_a_workflow_with_a_pinned_native_skill() {
+    let rendezvous = local_test_dir("f006-native-rdv").expect("socket de fixture");
+    let data = local_test_dir("f006-native-data").expect("données de fixture");
+    let prepared = prepare_published_native_run(data.path(), rendezvous.path()).await;
+    drop(prepared.client);
+    prepared
+        .daemon
+        .shutdown_graceful("F006 publication du skill natif")
+        .await
+        .expect("arrêter le daemon de publication");
+}
+
+#[tokio::test]
+async fn t_f005_001_starts_a_run_with_a_pinned_native_skill() {
+    let rendezvous = local_test_dir("f005-native-rdv").expect("socket de fixture");
+    let data = local_test_dir("f005-native-data").expect("données de fixture");
+    let PreparedNativeRun {
+        daemon,
+        mut client,
+        create,
+        receipt: prepared,
+        projection,
+    } = prepare_published_native_run(data.path(), rendezvous.path()).await;
+    let run = RunId::from_uuid(create.aggregate_id);
+    let start = CommandEnvelope {
+        request_id: RequestId::from_u128(0x69d0),
+        command_id: CommandId::from_u128(0x69d0),
+        command_type: "StartRun".to_owned(),
+        expected_revision: prepared.new_revision,
+        payload: Map::new(),
+        ..create
+    };
+    let started = client.send_command(&start).await;
+    let retained = client
+        .get_command_receipt(RequestId::from_u128(0x69d1), start.command_id)
+        .await;
+    let running = client
+        .get_run(RequestId::from_u128(0x69d2), PROJECT, run)
+        .await;
+    drop(client);
+    daemon
+        .shutdown_graceful("F005 démarrage du skill natif")
+        .await
+        .expect("arrêter le daemon après StartRun");
+    drop(daemon);
+
+    let started = started.expect("StartRun doit activer la tâche au skill natif épinglé");
+    assert_eq!(started.command_id, start.command_id);
+    assert_eq!(started.aggregate_id, run.as_uuid());
+    assert_eq!(started.state, ReceiptState::Completed);
+    assert_eq!(started.new_revision, Revision::new(2));
+    assert_eq!(started.result_ref, Some(format!("workflow-run:{run}")));
+    let retained = retained.expect("relire le reçu de démarrage");
+    assert_eq!(retained.authority_generation, start.authority_generation);
+    assert_eq!(retained.receipt, started);
+    let running = running.expect("GetRun relit le run démarré");
+    assert_eq!(running.state(), Some("running"));
+    assert_eq!(running.revision(), Some(2));
+    assert_eq!(running.watermark.stream_id, started.event_cursor.stream_id);
+    assert!(running.watermark.sequence >= started.event_cursor.sequence);
+    for field in [
+        "workflow_version_id",
+        "definition_hash",
+        "effective_bundle_hash",
+        "plan",
+    ] {
+        assert_eq!(running.result.get(field), projection.get(field), "{field}");
+    }
+    let config = fixture_store_config(data.path());
+    tokio::task::spawn_blocking(move || {
+        assert_native_start_activation(config, &prepared, &started, &projection);
+    })
+    .await
+    .expect("relire la tâche et son activation engagées");
+}
+
+#[expect(
+    clippy::panic,
+    reason = "La fixture doit conserver le journal du démarrage"
+)]
+fn assert_native_start_activation(
+    config: StoreConfig,
+    prepared: &CommandReceipt,
+    receipt: &CommandReceipt,
+    projection: &Value,
+) {
+    let store = UnleashStore::open(config).expect("rouvrir le Store du run démarré");
+    let cursor = prepared.event_cursor;
+    assert_eq!(cursor.stream_id, receipt.event_cursor.stream_id);
+    let ReadEventsOutcome::Events { events, .. } = store
+        .read_events(cursor.stream_id, cursor.sequence, 32, None)
+        .expect("relire les événements depuis la préparation du run")
+    else {
+        panic!("le curseur du run préparé doit être lisible");
+    };
+    let mut events = events.iter().filter(|event| {
+        event.command_id == Some(receipt.command_id)
+            && matches!(event.event_type.as_str(), "RunStarted" | "NodeActivated")
+    });
+    let start = events.next().expect("événement de démarrage");
+    let node = events.next().expect("événement d'activation de la tâche");
+    assert!(events.next().is_none());
+    assert_eq!(start.event_type, "RunStarted");
+    assert_eq!(node.event_type, "NodeActivated");
+    assert!(start.sequence < node.sequence && node.sequence <= receipt.event_cursor.sequence);
+    for event in [start, node] {
+        assert_eq!(event.project_id, Some(PROJECT));
+        assert_eq!(event.aggregate_id, receipt.aggregate_id);
+        assert_eq!(event.aggregate_revision, receipt.new_revision);
+        assert_eq!(
+            event.causation,
+            EventCausation::from_command_receipt(receipt.receipt_id)
+        );
+        for field in ["workflow_version_id", "definition_hash"] {
+            assert_eq!(event.payload.get(field), projection.get(field), "{field}");
+        }
+    }
+    assert_eq!(
+        start.payload.get("effective_bundle_hash"),
+        projection.get("effective_bundle_hash")
+    );
+    assert_eq!(
+        node.payload.get("definition_node_id"),
+        Some(&json!("develop"))
+    );
+    assert_eq!(node.payload.get("step_attempt"), Some(&json!(1)));
+    assert_eq!(node.payload.get("state"), Some(&json!("ready")));
+    let task = node
+        .payload
+        .get("task_id")
+        .and_then(Value::as_str)
+        .expect("tâche activée");
+    let step = node
+        .payload
+        .get("step_id")
+        .and_then(Value::as_str)
+        .expect("étape activée");
+    let profile = projection
+        .pointer("/plan/bindings/developer/contracts/0")
+        .expect("profil épinglé avec le skill d'entrée");
+    let effects: (i64, i64, i64) = store
+        .read_snapshot(|db, _| {
+            Ok(db.query_row(
+                "SELECT (SELECT COUNT(*) FROM step_instances WHERE run_id=?1), COUNT(*),
+                        COUNT(*) FILTER (WHERE t.task_id=?2 AND s.step_id=?3
+                          AND s.definition_node_id='develop' AND s.step_attempt=1
+                          AND s.state='ready' AND t.state='ready' AND t.scope_id=?4
+                          AND t.scope_revision=1 AND t.contract_version_id=?5 AND p.content_hash=?6)
+                 FROM tasks t LEFT JOIN step_instances s ON s.run_id=t.run_id AND s.step_id=t.step_id
+                 LEFT JOIN registry_versions p ON p.registry_version_id=t.contract_version_id
+                 WHERE t.run_id=?1",
+                rusqlite::params![
+                    receipt.aggregate_id.to_string(),
+                    task,
+                    step,
+                    PROJECT.to_string(),
+                    profile.get("registry_version_id").and_then(Value::as_str),
+                    profile.get("content_hash").and_then(Value::as_str),
+                ],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?)
+        })
+        .expect("relire la tâche avec la portée et le contrat du plan");
+    assert_eq!(effects, (1, 1, 1), "une étape, une tâche, un profil exact");
+    store.shutdown().expect("fermer le Store de relecture");
 }
 
 #[tokio::test]
