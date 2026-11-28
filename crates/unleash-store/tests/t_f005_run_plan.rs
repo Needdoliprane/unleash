@@ -870,6 +870,246 @@ fn t_f005_activation_uses_the_scope_and_contract_pinned_to_its_slot() {
 }
 
 #[test]
+fn t_f005_002_retains_local_failure_without_tasks_after_reopen() {
+    use unleash_domain::RequestId;
+    use unleash_protocol::EventCausation;
+
+    const CODE: &str = "LOCAL_RULE_FAILED";
+    const MESSAGE: &str = "Fixture stopped by its local rule";
+
+    let directory = local_test_dir("f005-local-failure-at-start").unwrap();
+    let (fixture, create, caller) = workflow_run::prepare(
+        StoreConfig::new(directory.path()),
+        ActorId::new(OWNER).unwrap(),
+        AgentLevel::N,
+        |workflow, scope, project| {
+            *scope.pointer_mut("/scopes/implementation").unwrap() = json!({
+                "scope_id": project,
+                "scope_revision": 1,
+            });
+            *workflow.get_mut("body").unwrap() = json!({
+                "id": "local-fail", "kind": "fail", "code": CODE, "message": MESSAGE,
+            });
+            *workflow.pointer_mut("/completion/success_when").unwrap() = json!({
+                "op": "exists", "path": "/results/local-fail/status",
+            });
+        },
+    );
+    let project = create.project_id.unwrap();
+    fixture
+        .store
+        .create_prepared_workflow_run(create, caller.clone())
+        .unwrap();
+    let prepared = fixture.store.get_run_snapshot(RUN, project, None).unwrap();
+    assert_eq!(prepared.value.state, "prepared");
+    assert_eq!(prepared.value.revision, 1);
+    assert_eq!(prepared.value.workflow_version_id, PUBLISHED);
+
+    let mut start = fixture.envelope(23, RUN.as_uuid(), Revision::new(1), "StartRun");
+    let committed = fixture
+        .store
+        .start_prepared_workflow_run(start.clone(), caller.clone())
+        .unwrap();
+    assert!(matches!(committed, CommitOutcome::Committed(_)));
+    let receipt = committed.receipt();
+    assert_eq!(receipt.state, ReceiptState::Completed);
+    assert_eq!(receipt.new_revision, Revision::new(2));
+    assert_local_failure(&fixture.store, &prepared);
+
+    let events = local_failure_run_events(&fixture.store, prepared.cursor);
+    let [started, terminated] = events.as_slice() else {
+        panic!("expected start and termination in the run journal, got {events:?}");
+    };
+    assert_eq!(started.event_type, "RunStarted");
+    assert_eq!(terminated.event_type, "RunTerminated");
+    assert!(started.sequence < terminated.sequence);
+    let cause = EventCausation::from_command_receipt(receipt.receipt_id);
+    for event in [started, terminated] {
+        assert_eq!(event.stream_id, prepared.cursor.stream_id);
+        assert_eq!(event.aggregate_revision, receipt.new_revision);
+        assert_eq!(event.causation, cause);
+    }
+    assert_eq!(
+        started.payload.get("definition_hash"),
+        Some(&json!(prepared.value.definition_hash)),
+    );
+    assert_eq!(
+        terminated.payload.get("definition_node_id"),
+        Some(&json!("local-fail")),
+    );
+    assert_eq!(terminated.payload.get("code"), Some(&json!(CODE)));
+    assert_eq!(terminated.payload.get("message"), Some(&json!(MESSAGE)));
+
+    let store = fixture.store.restart_same_lineage().unwrap();
+    assert_local_failure(&store, &prepared);
+    assert_eq!(local_failure_run_events(&store, prepared.cursor), events);
+
+    start.request_id = RequestId::from_u128(0x5950);
+    let replay = store.start_prepared_workflow_run(start, caller).unwrap();
+    assert!(matches!(replay, CommitOutcome::IdempotentReplay(_)));
+    assert_eq!(replay.receipt(), receipt);
+    assert_local_failure(&store, &prepared);
+    assert_eq!(local_failure_run_events(&store, prepared.cursor), events);
+    store.shutdown().unwrap();
+}
+
+#[test]
+fn t_f005_002_model_forbidden_local_failure_uses_no_agent_budget() {
+    assert_model_forbidden_local_failure("unleash.workflow.v1.1");
+}
+
+#[test]
+fn t_f005_002_v12_model_forbidden_local_failure_uses_no_agent_budget() {
+    assert_model_forbidden_local_failure("unleash.workflow.v1.2");
+}
+
+fn assert_model_forbidden_local_failure(schema_version: &str) {
+    let directory = local_test_dir("f005-model-forbidden-local-failure").unwrap();
+    let (fixture, create, caller) = workflow_run::prepare(
+        StoreConfig::new(directory.path()),
+        ActorId::new(OWNER).unwrap(),
+        AgentLevel::N,
+        |workflow, scope, project| {
+            *scope.pointer_mut("/scopes/implementation").unwrap() = json!({
+                "scope_id": project,
+                "scope_revision": 1,
+            });
+            let fields = workflow.as_object_mut().unwrap();
+            fields.insert("schema_version".to_owned(), json!(schema_version));
+            fields.insert("model_policy".to_owned(), json!("forbidden"));
+            fields.insert("bindings".to_owned(), json!({}));
+            fields.insert(
+                "budget".to_owned(),
+                json!({
+                    "max_duration_seconds": 1,
+                    "max_step_activations": 1,
+                    "max_llm_calls": 0,
+                    "max_output_tokens": 0,
+                    "max_cost_microusd": 0,
+                    "max_agent_executions": 0,
+                    "max_concurrent_action_executions": 0,
+                }),
+            );
+            fields.insert(
+                "body".to_owned(),
+                json!({
+                    "id": "local-fail",
+                    "kind": "fail",
+                    "code": "LOCAL_RULE_FAILED",
+                    "message": "Fixture stopped without an agent",
+                }),
+            );
+            *workflow.pointer_mut("/completion/success_when").unwrap() = json!({
+                "op": "exists", "path": "/results/local-fail/status",
+            });
+        },
+    );
+    let project = create.project_id.unwrap();
+    fixture
+        .store
+        .create_prepared_workflow_run(create, caller.clone())
+        .unwrap();
+    let prepared = fixture.store.get_run_snapshot(RUN, project, None).unwrap();
+    assert_eq!(prepared.value.state, "prepared");
+    assert_eq!(prepared.value.revision, 1);
+
+    let committed = fixture
+        .store
+        .start_prepared_workflow_run(
+            fixture.envelope(23, RUN.as_uuid(), Revision::new(1), "StartRun"),
+            caller,
+        )
+        .unwrap();
+    assert!(matches!(committed, CommitOutcome::Committed(_)));
+    assert_eq!(committed.receipt().state, ReceiptState::Completed);
+    assert_eq!(committed.receipt().new_revision, Revision::new(2));
+    assert_local_failure(&fixture.store, &prepared);
+
+    let events = local_failure_run_events(&fixture.store, prepared.cursor);
+    assert_eq!(events.len(), 2);
+    let started = events.first().unwrap();
+    assert_eq!(started.event_type, "RunStarted");
+    assert_eq!(started.payload.get("max_step_activations"), Some(&json!(1)));
+    let started_at = started
+        .payload
+        .get("started_at_ms")
+        .unwrap()
+        .as_i64()
+        .unwrap();
+    let due_at = started
+        .payload
+        .get("deadline_at_ms")
+        .unwrap()
+        .as_i64()
+        .unwrap();
+    assert_eq!(due_at - started_at, 1_000);
+    fixture.store.shutdown().unwrap();
+}
+
+fn assert_local_failure(
+    store: &UnleashStore,
+    prepared: &unleash_store::SnapshotProjection<unleash_store::WorkflowRunProjection>,
+) {
+    let pinned = &prepared.value;
+    let failed = store
+        .get_run_snapshot(RUN, pinned.project_id, None)
+        .unwrap();
+    assert_eq!(failed.value.state, "failed");
+    assert_eq!(failed.value.revision, 2);
+    assert_eq!(failed.value.workflow_version_id, pinned.workflow_version_id);
+    assert_eq!(failed.value.definition_hash, pinned.definition_hash);
+    assert_eq!(
+        failed.value.effective_bundle_hash,
+        pinned.effective_bundle_hash
+    );
+    assert_eq!(failed.cursor.stream_id, prepared.cursor.stream_id);
+
+    let effects: (i64, bool, i64, i64, i64) = store
+        .read_snapshot(|db, _| {
+            Ok(db.query_row(
+                "SELECT step_activations_used,
+                    ended_at_ms IS NOT NULL AND started_at_ms=ended_at_ms,
+                    (SELECT count(*) FROM tasks WHERE run_id=?1),
+                    (SELECT count(*) FROM invocations WHERE run_id=?1),
+                    (SELECT count(*) FROM workflow_timers WHERE run_id=?1)
+                 FROM workflow_runs WHERE run_id=?1",
+                [RUN.to_string()],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )?)
+        })
+        .unwrap();
+    assert_eq!(effects, (1, true, 0, 0, 0));
+}
+
+#[expect(
+    clippy::panic,
+    reason = "An unservable retained cursor must fail the fixture with its journal outcome"
+)]
+fn local_failure_run_events(
+    store: &UnleashStore,
+    after: unleash_protocol::EventCursor,
+) -> Vec<unleash_protocol::EventEnvelope> {
+    let journal = store
+        .read_events(after.stream_id, after.sequence, 64, None)
+        .unwrap();
+    let unleash_store::ReadEventsOutcome::Events { events, .. } = journal else {
+        panic!("the same lineage should serve the retained cursor, got {journal:?}");
+    };
+    events
+        .into_iter()
+        .filter(|event| event.aggregate_id == RUN.as_uuid())
+        .collect()
+}
+
+#[test]
 fn t_f005_003_choice_waits_for_its_producer() {
     use unleash_domain::{StepId, TaskId};
 

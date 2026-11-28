@@ -790,15 +790,30 @@ impl RunPlan {
     }
 }
 
-/// Resolved input of the first task, derived entirely from the retained run plan.
+/// Initial transition and budget resolved against the retained definition.
+#[derive(Debug, Clone)]
+pub(crate) struct RunEntry {
+    pub kind: RunEntryKind,
+    pub max_duration_seconds: u32,
+    pub max_step_activations: u32,
+    pub activations: u32,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum RunEntryKind {
+    Task(EntryTask),
+    Fail {
+        node_id: String,
+        code: String,
+        message: String,
+    },
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct EntryTask {
     pub node_id: String,
     pub scope: ExecutionScope,
     pub contract_version_id: String,
-    pub max_duration_seconds: u32,
-    pub max_step_activations: u32,
-    pub activations: u32,
     pub timeout_seconds: u32,
 }
 
@@ -897,11 +912,11 @@ impl RunPlan {
         Ok(())
     }
 
-    pub(crate) fn entry_task(
+    pub(crate) fn start_entry(
         &self,
         conn: &Connection,
         config: &StoreConfig,
-    ) -> Result<EntryTask, StoreError> {
+    ) -> Result<RunEntry, StoreError> {
         self.revalidate_start(conn)?;
         let workflow: Value = read_document(conn, config, self.definition_hash)?;
         let budget: StartBudget = serde_json::from_value(
@@ -911,14 +926,52 @@ impl RunPlan {
                 .ok_or_else(|| invalid("missing run budget"))?,
         )
         .map_err(|_| invalid("invalid retained run budget"))?;
+        let root_failure = workflow.pointer("/body/kind").and_then(Value::as_str) == Some("fail");
+        let profile = workflow.get("schema_version").and_then(Value::as_str);
+        let allows_zero_agents = root_failure
+            && matches!(
+                profile,
+                Some("unleash.workflow.v1.1" | "unleash.workflow.v1.2")
+            );
         if !(1..=2_592_000).contains(&budget.duration_seconds)
             || !(1..=100_000).contains(&budget.step_activations)
-            || !(1..=50).contains(&budget.agent_executions)
+            || budget.agent_executions > 50
+            || (budget.agent_executions == 0 && !allows_zero_agents)
         {
             return Err(invalid("the retained budget cannot admit an initial task"));
         }
-        let (node_id, activations) = entry_task_path(&workflow)?;
-        let task = crate::workflow_activation::verify_task_node(&workflow, node_id, 1)?;
+        let body = workflow
+            .get("body")
+            .ok_or_else(|| invalid("missing workflow body"))?;
+        let (kind, activations) = if root_failure {
+            if !matches!(
+                profile,
+                Some("unleash.workflow.v1" | "unleash.workflow.v1.1" | "unleash.workflow.v1.2")
+            ) {
+                return Err(invalid("unsupported workflow definition"));
+            }
+            (entry_failure(body)?, 1)
+        } else {
+            let (node_id, activations) = entry_task_path(body)?;
+            let task = self.entry_task(conn, config, &workflow, node_id)?;
+            (RunEntryKind::Task(task), activations)
+        };
+        Ok(RunEntry {
+            kind,
+            max_duration_seconds: budget.duration_seconds,
+            max_step_activations: budget.step_activations,
+            activations,
+        })
+    }
+
+    fn entry_task(
+        &self,
+        conn: &Connection,
+        config: &StoreConfig,
+        workflow: &Value,
+        node_id: &str,
+    ) -> Result<EntryTask, StoreError> {
+        let task = crate::workflow_activation::verify_task_node(workflow, node_id, 1)?;
         let timeout_seconds = task
             .get("timeout_seconds")
             .and_then(Value::as_u64)
@@ -954,9 +1007,6 @@ impl RunPlan {
             node_id: node_id.to_owned(),
             scope: scope.clone(),
             contract_version_id: contract,
-            max_duration_seconds: budget.duration_seconds,
-            max_step_activations: budget.step_activations,
-            activations,
             timeout_seconds,
         })
     }
@@ -999,10 +1049,7 @@ fn retained_entry_contract(
     })
 }
 
-fn entry_task_path(workflow: &Value) -> Result<(&str, u32), StoreError> {
-    let mut node = workflow
-        .get("body")
-        .ok_or_else(|| invalid("missing workflow body"))?;
+fn entry_task_path(mut node: &Value) -> Result<(&str, u32), StoreError> {
     let mut activations = 1;
     while node.get("kind").and_then(Value::as_str) == Some("sequence") {
         activations += 1;
@@ -1023,6 +1070,38 @@ fn entry_task_path(workflow: &Value) -> Result<(&str, u32), StoreError> {
         .filter(|id| !id.trim().is_empty())
         .ok_or_else(|| invalid("missing entry task identity"))?;
     Ok((node_id, activations))
+}
+
+fn entry_failure(node: &Value) -> Result<RunEntryKind, StoreError> {
+    let field = |name| node.get(name).and_then(Value::as_str);
+    let (Some(node_id), Some(code), Some(message)) = (field("id"), field("code"), field("message"))
+    else {
+        return Err(invalid("invalid retained root failure"));
+    };
+    let valid_node_id = node_id.len() <= 128
+        && node_id.split(['.', '_', '-']).all(|segment| {
+            !segment.is_empty()
+                && segment
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+        });
+    let valid_code = (2..=96).contains(&code.len())
+        && code.starts_with(|first: char| first.is_ascii_uppercase())
+        && code
+            .bytes()
+            .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_');
+    if node.as_object().is_none_or(|fields| fields.len() != 4)
+        || !valid_node_id
+        || !valid_code
+        || !(1..=2048).contains(&message.chars().take(2049).count())
+    {
+        return Err(invalid("invalid retained root failure"));
+    }
+    Ok(RunEntryKind::Fail {
+        node_id: node_id.to_owned(),
+        code: code.to_owned(),
+        message: message.to_owned(),
+    })
 }
 
 pub(crate) fn invalid(message: &str) -> StoreError {
