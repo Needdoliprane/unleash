@@ -2970,10 +2970,9 @@ async fn t_f003_005_daemon_turn_skips_unattested_assignment_for_ready_assignment
     let ready: InvocationId = ready.parse().unwrap();
     let older_unit = AdmissionUnit::Invocation(older);
     let ready_unit = AdmissionUnit::Invocation(ready);
-    let store = Arc::clone(&route.daemon.test_runtime_state().store);
     let before = queued_observation_snapshot(&route.daemon, older).await;
     let pool = before.pool.pool_id;
-    let observed_store = Arc::clone(&store);
+    let observed_store = Arc::clone(&route.daemon.test_runtime_state().store);
     let snapshot = tokio::task::spawn_blocking(move || {
         let after_older = observe_queued_assignment(&observed_store, &before, older);
         let after_ready = observe_queued_assignment(&observed_store, &after_older, ready);
@@ -3028,6 +3027,7 @@ async fn t_f003_005_daemon_turn_skips_unattested_assignment_for_ready_assignment
         panic!("the turn must admit the later assignment with evidence: {outcome:?}");
     };
     assert_eq!(commit.unit, ready_unit);
+    let store = Arc::clone(&route.daemon.test_runtime_state().store);
     let payload = admitted_invocation_event_payload(Arc::clone(&store), ready, pool, &commit).await;
     assert_eq!(payload["eligibility_evidence_id"], json!(ready_evidence));
     assert_eq!(payload["lease_id"], json!(commit.lease.lease_id));
