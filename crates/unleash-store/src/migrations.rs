@@ -8,8 +8,10 @@ use unleash_domain::{BackupId, TimestampMs};
 use crate::config::{CutpointObserver, StoreCutpoint};
 use crate::error::StoreError;
 
+pub(crate) const WORKFLOW_PUBLICATION_SCHEMA_VERSION: i64 = 28;
+
 /// Version courante maximale du schéma gérée par cette version de `unleash-store`.
-pub const CURRENT_SCHEMA_VERSION: i64 = 25;
+pub const CURRENT_SCHEMA_VERSION: i64 = WORKFLOW_PUBLICATION_SCHEMA_VERSION;
 
 /// État persisté d'une migration dans `schema_migrations`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -193,6 +195,11 @@ const MIGRATIONS: &[MigrationDef] = &[
         version: 25,
         name: "v025_workflow_version_drafts",
         sql: include_str!("migrations/v025_workflow_version_drafts.sql"),
+    },
+    MigrationDef {
+        version: WORKFLOW_PUBLICATION_SCHEMA_VERSION,
+        name: "v028_workflow_publication_versions",
+        sql: include_str!("migrations/v028_workflow_publication_versions.sql"),
     },
 ];
 
@@ -1146,6 +1153,10 @@ fn apply_pending_migrations_inner(
             }
         }
 
+        if def.version == WORKFLOW_PUBLICATION_SCHEMA_VERSION {
+            require_workflow_publication_predecessors(&tx)?;
+        }
+
         tx.execute_batch(def.sql)
             .map_err(StoreError::from_rusqlite)?;
 
@@ -1205,6 +1216,21 @@ fn apply_pending_migrations_inner(
         current_version: current.max(target),
         newly_applied,
     })
+}
+
+fn require_workflow_publication_predecessors(conn: &Connection) -> Result<(), StoreError> {
+    let ready: bool = conn.query_row(
+        "SELECT COUNT(*)=2 FROM schema_migrations
+          WHERE version IN (26,27) AND state='applied'",
+        [],
+        |row| row.get(0),
+    )?;
+    if !ready {
+        return Err(StoreError::InvariantViolation(
+            "V028 requiert les migrations V026 et V027 appliquées".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 const V001_SQL: &str = r"
