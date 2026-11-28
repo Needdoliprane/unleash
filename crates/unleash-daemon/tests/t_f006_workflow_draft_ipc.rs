@@ -3,6 +3,10 @@
 //! T-F006-002/007 : validation d’un brouillon invalide avec réutilisation du catalogue.
 //! T-F006-004 : typage d’une garde liée à un catalogue projet publié.
 
+#[expect(
+    clippy::unwrap_used,
+    reason = "Les fixtures Store partagées exigent leurs données de préparation"
+)]
 #[path = "../../unleash-store/tests/support/workflow_run.rs"]
 mod workflow_run;
 
@@ -569,10 +573,6 @@ async fn validate_and_read_report(
 }
 
 #[tokio::test]
-#[expect(
-    clippy::unwrap_used,
-    reason = "Le témoin vérifie les réponses IPC sur un projet local isolé"
-)]
 async fn t_f006_007_validation_persists_invalid_draft_and_reuses_exact_catalogue() {
     const INVALID_TEXT: &str = "{\n  \"schema_version\": \"unleash.workflow.v1\"";
     let syntax_error = serde_json::from_str::<Value>(INVALID_TEXT).unwrap_err();
@@ -680,10 +680,6 @@ async fn t_f006_007_validation_persists_invalid_draft_and_reuses_exact_catalogue
 }
 
 #[tokio::test]
-#[expect(
-    clippy::unwrap_used,
-    reason = "Le projet et le brouillon JSON sont des prérequis de la fixture IPC"
-)]
 async fn t_f006_validation_reports_unavailable_semantic_pass() {
     let rendezvous = local_test_dir("f006-semantic-rdv").unwrap();
     tokio::fs::set_permissions(rendezvous.path(), std::fs::Permissions::from_mode(0o700))
@@ -792,10 +788,6 @@ fn manifest_contains_version(manifest: &Value, revision: &str, digest: &str) -> 
 }
 
 #[tokio::test]
-#[expect(
-    clippy::unwrap_used,
-    reason = "Le témoin relit le rapport IPC et le manifeste durable de la fixture publiée"
-)]
 async fn t_f006_validation_compiles_against_published_catalogue() {
     let rendezvous = local_test_dir("f006-compiler-rdv").unwrap();
     tokio::fs::set_permissions(rendezvous.path(), std::fs::Permissions::from_mode(0o700))
