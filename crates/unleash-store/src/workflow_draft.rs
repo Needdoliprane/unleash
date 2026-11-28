@@ -8,8 +8,8 @@ use std::collections::HashSet;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use unleash_domain::{ActorId, CommandId, DraftId, ProjectId, Revision, Sha256Digest, TimestampMs};
 use unleash_protocol::{
-    CommandEnvelope, CreateWorkflowDraftPayload, MAX_WORKFLOW_DRAFT_BYTES, ReasonCode,
-    SaveWorkflowDraftPayload, WorkflowDraftProjection, WorkflowDraftSource,
+    CommandEnvelope, CreateWorkflowDraftPayload, MAX_WIRE_REVISION, MAX_WORKFLOW_DRAFT_BYTES,
+    ReasonCode, SaveWorkflowDraftPayload, WorkflowDraftProjection, WorkflowDraftSource,
 };
 
 use crate::StoreError;
@@ -49,7 +49,8 @@ pub(crate) fn validate_identity(req: &CommitCommandRequest) -> Result<(), StoreE
         || req.target_aggregate != AggregateKind::WorkflowDraft
         || text_utf8.len() > MAX_WORKFLOW_DRAFT_BYTES
         || (operation == SAVE
-            && (draft_id.as_uuid().is_nil() || envelope.expected_revision == Revision::INITIAL))
+            && (draft_id.as_uuid().is_nil()
+                || !(1..=MAX_WIRE_REVISION).contains(&envelope.expected_revision.as_u64())))
     {
         return Err(inconsistent_draft());
     }
@@ -160,11 +161,13 @@ pub(crate) fn save_tx(
             command_id: Some(envelope.command_id),
         });
     }
-    let next = revision.checked_add(1).ok_or_else(|| {
-        StoreError::InvariantViolation(
-            "révision de brouillon au-delà de la plage SQLite".to_owned(),
-        )
-    })?;
+    if current_revision.as_u64() >= MAX_WIRE_REVISION {
+        return Err(StoreError::InvalidArgument {
+            reason: None,
+            message: "Le brouillon a atteint la révision maximale du protocole".to_owned(),
+        });
+    }
+    let next = revision + 1;
     let hash = Sha256Digest::from_bytes(text_utf8).to_string();
     let updated = tx.execute(
         "UPDATE workflow_drafts SET text_utf8=?3,text_hash=?4,revision=?5,updated_at_ms=?6

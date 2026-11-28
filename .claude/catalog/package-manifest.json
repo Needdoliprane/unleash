@@ -14,7 +14,7 @@
     "cache/"
   ],
   "hash_algorithm": "sha256",
-  "source_tree_digest": "34c31bb70fb99ecad007690691073cb81b067edcfe4357ebc1e35a2cac150c6e",
+  "source_tree_digest": "9815d3643e8e633a15cf3a44b846d6d2fec92e8dc934c1de2e776be28abd542f",
   "files": [
     {
       "path": "INDEX.md",
@@ -1398,8 +1398,8 @@
     },
     {
       "path": "features/F006-workflow-compiler/interfaces.md",
-      "sha256": "2106c28e06b57fa07ee0b944639f6dd9aa6f77ffd462e73a4278233016c6cc4e",
-      "bytes": 12650,
+      "sha256": "a8da69fa44455512542d8a669cdeb8a62886c1910cb9c770caf053a234ced978",
+      "bytes": 12793,
       "media_type": "text/markdown"
     },
     {

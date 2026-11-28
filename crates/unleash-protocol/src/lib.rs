@@ -60,6 +60,7 @@ pub use provider_profile::{
 };
 pub use strict_json::{from_json_str_strict, parse_json_value_strict};
 pub use ts_export::{generate_all_ts_files, write_ts_bindings};
+pub use wire_object::MAX_WIRE_REVISION;
 pub use workflow_draft::{
     CreateWorkflowDraftPayload, GetWorkflowDraftPayload, MAX_WORKFLOW_DRAFT_BYTES,
     SaveWorkflowDraftPayload, WorkflowDraftProjection, WorkflowDraftSource,
