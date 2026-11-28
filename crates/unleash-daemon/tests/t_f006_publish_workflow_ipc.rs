@@ -1546,20 +1546,156 @@ async fn t_f005_001_starts_the_worker_after_socket_assignment() {
 
     tokio::task::spawn_blocking(move || {
         let store = UnleashStore::open(store_config).expect("rouvrir le Store après le rejeu");
-        let invocation = store
-            .get_invocation_snapshot(assignment.invocation, Some(PROJECT), None, 0, 2)
-            .expect("relire l'invocation et ses tentatives")
-            .value;
-        assert_eq!(invocation.effective_bundle_hash, assignment.bundle);
-        assert_eq!(invocation.attempts.len(), 1);
-        let persisted = invocation.attempts.first().expect("tentative persistante");
-        assert_eq!(persisted.attempt_id, attempt);
-        assert_eq!(persisted.ordinal, 1);
-        assert_retained_native_output(&store, attempt, digest);
+        assert_native_attempt_output(&store, &assignment, attempt, digest);
         store.shutdown().expect("fermer le Store de relecture");
     })
     .await
     .expect("relire l'unique tentative et son candidat après redémarrage et rejeu");
+}
+
+// T-F005-009 / REQ-WF-009 — le passage à Ready reprend les affectations en file.
+#[tokio::test]
+#[ignore = "requires the packaged Rust worker via UNLEASH_TEST_AGENT_WORKER_BIN"]
+async fn t_f005_009_starts_queued_native_workers_after_ready_without_another_command() {
+    let executable = PathBuf::from(
+        std::env::var_os("UNLEASH_TEST_AGENT_WORKER_BIN").expect("chemin du worker Rust du banc"),
+    );
+    let rendezvous = local_test_dir("f005-resume-rdv").expect("socket de fixture");
+    let data = local_test_dir("f005-resume-data").expect("données de fixture");
+    let store_config = fixture_store_config(data.path());
+    let mut run = prepare_published_native_run(data.path(), rendezvous.path()).await;
+    let assignments = queue_native_assignments_without_worker(&mut run).await;
+    let epoch = run.client.hello().daemon_epoch;
+    drop(run.client);
+    run.daemon
+        .shutdown_graceful("F005 avant reprise de la file native")
+        .await
+        .expect("arrêter le daemon sans worker configuré");
+    drop(run.daemon);
+
+    let seed_config = store_config.clone();
+    let assignments = tokio::task::spawn_blocking(move || {
+        assert_queued_native_assignments(seed_config, &assignments);
+        assignments
+    })
+    .await
+    .expect("relire les quatre affectations en file avant reprise");
+    let (daemon, client) = start_native_fixture_daemon(run.config, Some(&executable)).await;
+    assert!(client.hello().daemon_epoch.as_u64() > epoch.as_u64());
+    let outcome = observe_recovered_native_outputs(&client, &store_config, assignments).await;
+    drop(client);
+    daemon
+        .shutdown_graceful("F005 après observation de la reprise")
+        .await
+        .expect("arrêter les workers après observation");
+    drop(daemon);
+
+    let outputs = outcome.expect("reprendre la file native sans nouvelle commande après Ready");
+    tokio::task::spawn_blocking(move || {
+        let store = UnleashStore::open(store_config).expect("rouvrir le Store après reprise");
+        for (assignment, attempt, digest) in outputs {
+            assert_native_attempt_output(&store, &assignment, attempt, digest);
+        }
+        store.shutdown().expect("fermer le Store de relecture");
+    })
+    .await
+    .expect("relire chaque tentative et sa sortie après reprise");
+}
+
+async fn queue_native_assignments_without_worker(
+    run: &mut PreparedNativeRun,
+) -> Vec<NativeAssignment> {
+    let mut assignments = vec![
+        assign_native_entry_task(run)
+            .await
+            .expect("première affectation native"),
+    ];
+    // Chaque preuve de la nouvelle époque a des octets distincts. Quatre
+    // affectations dépassent deux tranches de quatre lectures de la file.
+    for id in [0x6a00, 0x6a10, 0x6a20] {
+        let create = run.command_envelope(
+            id,
+            "CreateRun",
+            Uuid::from_u128(id),
+            Revision::INITIAL,
+            Value::Object(run.create.payload.clone()),
+        );
+        let created = run
+            .client
+            .send_command(&create)
+            .await
+            .expect("préparer un autre run natif épinglé");
+        assert_eq!(created.state, ReceiptState::Completed);
+        assignments.push(
+            assign_native_task_for_run(run, &create, created.new_revision, id + 1, false)
+                .await
+                .expect("mettre une autre affectation native en file"),
+        );
+    }
+    assignments
+}
+
+fn assert_queued_native_assignments(config: StoreConfig, assignments: &[NativeAssignment]) {
+    let store = UnleashStore::open(config).expect("rouvrir le Store de la file native");
+    let pool = store.global_execution_pool_id().expect("pool d'exécution");
+    let snapshot = store
+        .execution_admission_snapshot(pool)
+        .expect("relire la file et les places libres du pool");
+    assert_eq!(snapshot.pool.current_occupation, 0);
+    assert!(snapshot.pool.effective_limit >= 4);
+    assert_eq!(snapshot.queued.len(), assignments.len());
+    for assignment in assignments {
+        let invocation = store
+            .get_invocation_snapshot(assignment.invocation, Some(PROJECT), None, 0, 2)
+            .expect("relire une affectation en file")
+            .value;
+        assert_eq!(invocation.state, "queued");
+        assert_eq!(invocation.effective_bundle_hash, assignment.bundle);
+        assert!(invocation.attempts.is_empty());
+    }
+    store.shutdown().expect("fermer le Store avant reprise");
+}
+
+async fn observe_recovered_native_outputs(
+    client: &UnleashClient,
+    config: &StoreConfig,
+    assignments: Vec<NativeAssignment>,
+) -> Result<Vec<(NativeAssignment, AttemptId, Sha256Digest)>, String> {
+    let mut outputs = Vec::with_capacity(assignments.len());
+    for assignment in assignments {
+        let attempt = tokio::time::timeout(
+            Duration::from_secs(5),
+            started_native_attempt(client, &assignment),
+        )
+        .await
+        .map_err(|_| {
+            format!(
+                "aucune tentative native au démarrage pour l'affectation {}",
+                assignment.invocation
+            )
+        })??;
+        let digest = await_native_output(config, assignment.invocation, attempt).await?;
+        outputs.push((assignment, attempt, digest));
+    }
+    Ok(outputs)
+}
+
+fn assert_native_attempt_output(
+    store: &UnleashStore,
+    assignment: &NativeAssignment,
+    attempt: AttemptId,
+    digest: Sha256Digest,
+) {
+    let invocation = store
+        .get_invocation_snapshot(assignment.invocation, Some(PROJECT), None, 0, 2)
+        .expect("relire l'invocation et ses tentatives")
+        .value;
+    assert_eq!(invocation.effective_bundle_hash, assignment.bundle);
+    assert_eq!(invocation.attempts.len(), 1);
+    let persisted = invocation.attempts.first().expect("tentative persistante");
+    assert_eq!(persisted.attempt_id, attempt);
+    assert_eq!(persisted.ordinal, 1);
+    assert_retained_native_output(store, attempt, digest);
 }
 
 fn assert_retained_native_output(store: &UnleashStore, attempt: AttemptId, digest: Sha256Digest) {
@@ -1801,15 +1937,21 @@ async fn configure_native_assignment_policy(run: &mut PreparedNativeRun) -> Resu
 }
 
 async fn assign_native_entry_task(run: &mut PreparedNativeRun) -> Result<NativeAssignment, String> {
-    let run_id = run.create.aggregate_id;
+    let create = run.create.clone();
+    let revision = run.receipt.new_revision;
+    assign_native_task_for_run(run, &create, revision, 0x69e0, true).await
+}
+
+async fn assign_native_task_for_run(
+    run: &mut PreparedNativeRun,
+    create: &CommandEnvelope,
+    revision: Revision,
+    command_id: u128,
+    configure_policy: bool,
+) -> Result<NativeAssignment, String> {
+    let run_id = create.aggregate_id;
     let started = run
-        .command(
-            0x69e0,
-            "StartRun",
-            run_id,
-            run.receipt.new_revision,
-            json!({}),
-        )
+        .command(command_id, "StartRun", run_id, revision, json!({}))
         .await?;
     assert_eq!(started.state, ReceiptState::Completed);
     let node = native_receipt_event(&run.client, &started, run_id, "NodeActivated").await?;
@@ -1824,23 +1966,26 @@ async fn assign_native_entry_task(run: &mut PreparedNativeRun) -> Result<NativeA
         .expect("tâche activée")
         .parse()
         .expect("identité de la tâche");
-    let agent = AgentId::from_u128(0x69e1);
+    let agent = AgentId::from_u128(command_id + 1);
+    let mission = create.payload.get("mission_id").expect("mission du run");
     let created = run
         .command(
-            0x69e1,
+            command_id + 1,
             "CreateAgent",
             agent.as_uuid(),
             Revision::INITIAL,
             json!({
-                "mission_id": run.projection.get("mission_id").expect("mission du run"),
+                "mission_id": mission,
                 "mission_revision": 1, "task_id": task, "task_revision": 1,
             }),
         )
         .await?;
     assert_eq!(created.state, ReceiptState::Completed);
-    configure_native_assignment_policy(run).await?;
+    if configure_policy {
+        configure_native_assignment_policy(run).await?;
+    }
     let command = run.command_envelope(
-        0x69e2,
+        command_id + 2,
         "AssignTask",
         task,
         Revision::new(1),
