@@ -716,6 +716,7 @@ fn t_f005_001_prepares_the_pinned_task_for_its_admitted_attempt() {
     assert_eq!(task.workflow_version_id(), VERSION);
     assert_eq!(task.definition_hash(), fixture.plan.definition_hash);
     assert_eq!(task.contract_version_id(), fixture.plan.contract_version_id);
+    assert!(task.entry_skill().is_none());
     assert_eq!(
         task.inputs(),
         &json!({
@@ -739,8 +740,9 @@ fn t_f005_001_resolves_the_committed_entry_skill_for_the_worker() {
         let pool = store.global_execution_pool_id().unwrap();
         let before = store.execution_admission_snapshot(pool).unwrap();
         assert_eq!(before.pool.current_occupation, 1);
-        assert_eq!(before.active[0].reservation_id, admission.reservation_id);
-        assert_eq!(before.active[0].unit, admission.unit);
+        let active = before.active.first().unwrap();
+        assert_eq!(active.reservation_id, admission.reservation_id);
+        assert_eq!(active.unit, admission.unit);
         let expected_hash = Sha256Digest::from_bytes(&skill_bytes);
 
         if entry_skill_available {

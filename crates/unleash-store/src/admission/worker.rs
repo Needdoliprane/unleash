@@ -4,7 +4,7 @@ mod continuation;
 mod output;
 mod workflow_task;
 pub(crate) use continuation::{WorkerContinuationLoss, record_worker_continuation_lost};
-pub use workflow_task::WorkerWorkflowTask;
+pub use workflow_task::{WorkerEntrySkill, WorkerWorkflowTask};
 
 use std::sync::Arc;
 

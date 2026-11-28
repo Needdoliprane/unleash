@@ -1,21 +1,25 @@
-//! Literal task inputs from the workflow version retained by an admitted invocation.
+//! Literal inputs and entry skill retained for an admitted workflow task.
 
 use std::fmt;
 
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::Value;
-use unleash_domain::{InvocationId, RunId, Sha256Digest, StepId, TaskId};
+use unleash_domain::{InvocationId, Revision, RunId, Sha256Digest, StepId, TaskId};
 use unleash_protocol::{MAX_FRAME_BYTES, from_json_str_strict};
 
 use crate::objects::read_verified_evidence_bytes_bounded;
 use crate::workflow_activation::verify_task_node;
-use crate::workflow_run_plan::{parse_hash, require_reference};
-use crate::{StoreConfig, StoreError};
+use crate::workflow_run_plan::{
+    ExecutionScope, RunManifestTarget, has_committed_plan, load_run_manifest, parse_hash,
+    require_reference,
+};
+use crate::{StoreConfig, StoreError, WorkflowValidationRegistryEntry};
 
 /// Exact workflow task and literal inputs of an admitted invocation (REQ-WF-001/002).
 pub struct WorkerWorkflowTask {
     coordinates: TaskCoordinates,
     inputs: Value,
+    entry_skill: Option<WorkerEntrySkill>,
 }
 
 impl WorkerWorkflowTask {
@@ -53,6 +57,37 @@ impl WorkerWorkflowTask {
     pub const fn inputs(&self) -> &Value {
         &self.inputs
     }
+
+    /// Entry skill retained by the committed plan, when the task has such a plan.
+    pub const fn entry_skill(&self) -> Option<&WorkerEntrySkill> {
+        self.entry_skill.as_ref()
+    }
+}
+
+/// Qualified publication and exact bundle bytes selected for a worker task.
+pub struct WorkerEntrySkill {
+    pin: WorkflowValidationRegistryEntry,
+    bytes: Vec<u8>,
+}
+
+impl WorkerEntrySkill {
+    /// Exact registry identity and verified digest of this skill version.
+    pub const fn pin(&self) -> &WorkflowValidationRegistryEntry {
+        &self.pin
+    }
+
+    /// Bytes read from the live object owned by the pinned skill version.
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl fmt::Debug for WorkerEntrySkill {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("WorkerEntrySkill")
+            .finish_non_exhaustive()
+    }
 }
 
 impl fmt::Debug for WorkerWorkflowTask {
@@ -79,6 +114,53 @@ pub(super) struct WorkflowTaskBinding {
     coordinates: TaskCoordinates,
     node_id: String,
     step_attempt: u32,
+    committed_plan: Option<CommittedTaskPlan>,
+}
+
+struct CommittedTaskPlan {
+    mission_id: String,
+    project_id: String,
+    bundle_hash: String,
+    scope_id: String,
+    scope_revision: i64,
+    role_version_id: String,
+}
+
+impl CommittedTaskPlan {
+    fn read_entry_skill(
+        self,
+        (conn, config): (&Connection, &StoreConfig),
+        coordinates: &TaskCoordinates,
+        node: &Value,
+    ) -> Result<WorkerEntrySkill, StoreError> {
+        let plan = load_run_manifest(
+            conn,
+            config,
+            &RunManifestTarget {
+                run: coordinates.run,
+                mission: &self.mission_id,
+                version: &coordinates.workflow_version,
+                definition_hash: coordinates.definition,
+                bundle_hash: parse_hash(&self.bundle_hash)?,
+            },
+        )?;
+        let scope_revision = u64::try_from(self.scope_revision).map_err(|_| {
+            StoreError::InvariantViolation("invalid retained workflow task scope revision".to_owned())
+        })?;
+        let role = plan.resolve_worker_role_for_node(
+            (conn, config),
+            node,
+            &ExecutionScope {
+                scope_id: self.scope_id,
+                scope_revision: Revision::new(scope_revision),
+            },
+            &coordinates.contract_version,
+        )?;
+        let pin = role.pinned_entry_skill(conn, self.project_id.parse()?, &self.role_version_id)?;
+        let bytes =
+            read_verified_evidence_bytes_bounded(conn, config, pin.content_hash, MAX_FRAME_BYTES)?;
+        Ok(WorkerEntrySkill { pin, bytes })
+    }
 }
 
 impl TaskCoordinates {
@@ -116,9 +198,14 @@ impl WorkflowTaskBinding {
             .filter(|inputs| inputs.is_object())
             .cloned()
             .ok_or_else(unavailable)?;
+        let entry_skill = self
+            .committed_plan
+            .map(|plan| plan.read_entry_skill((conn, config), &self.coordinates, node))
+            .transpose()?;
         Ok(WorkerWorkflowTask {
             coordinates: self.coordinates,
             inputs,
+            entry_skill,
         })
     }
 }
@@ -140,10 +227,13 @@ pub(super) fn read_binding(
 
     // The queue event ties the invocation to its assigned task. The activation
     // supplies the original definition digest, even after a new publication.
-    let (run, step, task, version, definition, contract, node_id, step_attempt) = conn
+    // Retain the plan hash and assigned role for verification after the claim.
+    let (run, step, task, version, definition, contract, node_id, step_attempt, plan) = conn
         .query_row(
             "SELECT r.run_id,s.step_id,t.task_id,v.workflow_version_id,v.content_hash,
-                    t.contract_version_id,s.definition_node_id,s.step_attempt
+                    t.contract_version_id,s.definition_node_id,s.step_attempt,
+                    r.mission_id,m.project_id,r.effective_bundle_hash,
+                    t.scope_id,t.scope_revision,b.role_version_id
                FROM invocations i
                JOIN tasks t ON t.task_id=i.task_id AND t.run_id=i.run_id AND t.step_id=i.step_id
                JOIN step_instances s ON s.step_id=t.step_id AND s.run_id=t.run_id
@@ -188,6 +278,14 @@ pub(super) fn read_binding(
                     row.get::<_, String>(5)?,
                     row.get::<_, String>(6)?,
                     row.get::<_, u32>(7)?,
+                    CommittedTaskPlan {
+                        mission_id: row.get(8)?,
+                        project_id: row.get(9)?,
+                        bundle_hash: row.get(10)?,
+                        scope_id: row.get(11)?,
+                        scope_revision: row.get(12)?,
+                        role_version_id: row.get(13)?,
+                    },
                 ))
             },
         )
@@ -204,9 +302,11 @@ pub(super) fn read_binding(
         contract_version: contract,
     };
     coordinates.require_definition(conn)?;
+    let committed_plan = has_committed_plan(conn, &run)?.then_some(plan);
     Ok(Some(WorkflowTaskBinding {
         coordinates,
         node_id,
         step_attempt,
+        committed_plan,
     }))
 }
