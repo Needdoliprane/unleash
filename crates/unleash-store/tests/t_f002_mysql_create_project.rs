@@ -147,7 +147,10 @@ async fn t_f002_mysql_store_rejects_parallel_writer() {
     assert_eq!(receipt.aggregate_id, project.as_uuid());
     assert_eq!(receipt.new_revision, Revision::new(1));
     assert_eq!(receipt.state, ReceiptState::Accepted);
-    let initial_read = owner.inspect_command_receipt(&actor, command).await.unwrap();
+    let initial_read = owner
+        .inspect_command_receipt(&actor, command)
+        .await
+        .unwrap();
     let ReceiptInspectionOutcome::Full(inspection) = &initial_read else {
         panic!("the current writer must be able to read the committed receipt");
     };
@@ -182,9 +185,15 @@ async fn t_f002_mysql_store_rejects_parallel_writer() {
     let mut successor = MySqlProjectStore::connect(options, Arc::new(NoopCutpointObserver))
         .await
         .unwrap();
-    assert_eq!(successor.active_authority_generation().await.unwrap(), lineage);
     assert_eq!(
-        successor.inspect_command_receipt(&actor, command).await.unwrap(),
+        successor.active_authority_generation().await.unwrap(),
+        lineage
+    );
+    assert_eq!(
+        successor
+            .inspect_command_receipt(&actor, command)
+            .await
+            .unwrap(),
         initial_read
     );
     assert_eq!(
