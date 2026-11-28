@@ -54,6 +54,7 @@ const DERIVED_DRAFT: DraftId = DraftId::from_u128(0x6903);
 const REPORT: Uuid = Uuid::from_u128(0x6904);
 const WORKFLOW_ID: &str = "workflow.publication-fixture";
 const VERSION: u32 = 1;
+const NATIVE_MODEL_POLICY_ID: &str = "policy.native-json";
 
 fn definition_fixture() -> Value {
     // Le profil v1.1 autorise un workflow sans liaison de rôle ni opération.
@@ -892,6 +893,33 @@ enum FixtureSkillContract {
     NativeJsonSha256(u64),
 }
 
+fn add_native_role_metadata(role: &mut Value, actor: &ActorId) {
+    role.as_object_mut()
+        .expect("rôle natif de fixture")
+        .extend(fixture_payload(json!({
+            "name": "Empreinte JSON",
+            "objective": "Calculer l’empreinte des entrées de la tâche.",
+            "responsibilities": ["Rendre une empreinte conforme au contrat."],
+            "model_policy": {
+                "policy_ref": {"id": NATIVE_MODEL_POLICY_ID, "version": 1},
+                "required_capabilities": [], "fallback_allowed": false
+            },
+            "permission_constraints": {
+                "max_scope_kind": "project", "allow_cross_repository": false, "allow_delegation": false
+            },
+            "scope_policy": {
+                "assignment_required": true, "paths_mode": "explicit", "worktree_required": false
+            },
+            "context_policy": {
+                "allowed_sources": ["mission"], "max_input_tokens": 32, "include_private_reasoning": false
+            },
+            "provenance": {
+                "author": actor.as_str(),
+                "discovery_receipt_id": "publication-role-v2-discovery", "derived_from": []
+            }
+        })));
+}
+
 fn add_native_skill_metadata(skill: &mut Value, executor_version: u64) {
     skill
         .as_object_mut()
@@ -971,7 +999,7 @@ fn publish_contract_fixture(
     let skill_ref = json!({"id": "skill.publication", "version": 2, "scope": project});
     let contract_ref =
         json!({"id": "contract.publication", "version": contract_version, "scope": global});
-    let role = json!({
+    let mut role = json!({
         "schema_version": "unleash.role.v1",
         "role_id": "role.publication",
         "version": 2,
@@ -1007,6 +1035,7 @@ fn publish_contract_fixture(
         "evaluation_policy": {"judge_policy": "none"}
     });
     if let FixtureSkillContract::NativeJsonSha256(executor_version) = entry_contract {
+        add_native_role_metadata(&mut role, actor);
         add_native_skill_metadata(&mut skill, executor_version);
     }
 
@@ -1462,6 +1491,78 @@ impl PreparedNativeRun {
     }
 }
 
+// La sélection épingle le profil configuré. La politique du calcul natif lui accorde zéro appel modèle.
+async fn configure_native_assignment_policy(run: &mut PreparedNativeRun) -> Result<(), String> {
+    let profile_id = Uuid::from_u128(0x69e3);
+    let configured = run
+        .command(
+            0x69e3,
+            "SetProviderProfile",
+            profile_id,
+            Revision::INITIAL,
+            json!({
+                "provider_kind": "lmstudio", "dialect": {"kind": "openai_chat_completions", "version": 1},
+                "endpoint": "http://127.0.0.1:9/v1", "model": "workflow-native-fixture",
+                "locality": "local_only", "server_management": "user_managed",
+                "auth": {"kind": "none"}, "pricing": {"kind": "none_local"},
+                "limits": {
+                    "max_inflight": 1, "connect_timeout_ms": 2000, "queue_timeout_ms": 1000,
+                    "load_timeout_ms": 180_000, "first_token_timeout_ms": 60_000, "generation_timeout_ms": 300_000
+                },
+                "declared_capabilities": ["text"]
+            }),
+        )
+        .await?;
+    assert_eq!(configured.new_revision, Revision::new(1));
+    let profile = run
+        .client
+        .query(&QueryEnvelope {
+            protocol_version: ProtocolVersion,
+            request_id: RequestId::from_u128(0x69e4),
+            query_type: "GetProviderProfile".to_owned(),
+            project_id: Some(PROJECT),
+            payload: fixture_payload(json!({"profile_id": profile_id, "profile_version": 1})),
+        })
+        .await
+        .map_err(|error| format!("GetProviderProfile: {error:?}"))?
+        .result;
+    assert_eq!(profile.get("profile_id"), Some(&json!(profile_id)));
+    assert_eq!(profile.get("profile_version"), Some(&json!(1)));
+    let digest: Sha256Digest = profile
+        .get("configuration_digest")
+        .and_then(Value::as_str)
+        .expect("empreinte du profil configuré")
+        .parse()
+        .expect("SHA-256 du profil configuré");
+    let reference = json!({"profile_id": profile_id, "profile_version": 1, "digest": digest});
+    let scope = json!({"kind": "project", "owner_id": PROJECT});
+    let settings = run
+        .command(
+            0x69e5,
+            "SetSettings",
+            PROJECT.as_uuid(),
+            Revision::INITIAL,
+            json!({"scope_kind": "project", "scope_id": PROJECT, "patch": {
+                "model_selection_binding": {
+                    "operation": "upsert", "configuration_scope": scope,
+                    "skill_ref": {"skill_id": "skill.publication", "skill_version": 2, "skill_scope": scope},
+                    "preferred_profile_ref": reference
+                },
+                "model_policy_version": {
+                    "operation": "publish", "policy_id": NATIVE_MODEL_POLICY_ID,
+                    "allowed_profiles": [reference], "allowed_capabilities": [], "fallback_profiles": [],
+                    "limits": {
+                        "max_llm_calls": 0, "max_output_tokens": 0,
+                        "max_cost_microusd": 0, "max_duration_seconds": 60
+                    }
+                }
+            }}),
+        )
+        .await?;
+    assert_eq!(settings.new_revision, Revision::new(1));
+    Ok(())
+}
+
 async fn assign_native_entry_task(run: &mut PreparedNativeRun) -> Result<NativeAssignment, String> {
     let run_id = run.create.aggregate_id;
     let started = run
@@ -1500,6 +1601,7 @@ async fn assign_native_entry_task(run: &mut PreparedNativeRun) -> Result<NativeA
         )
         .await?;
     assert_eq!(created.state, ReceiptState::Completed);
+    configure_native_assignment_policy(run).await?;
     let assigned = run
         .command(
             0x69e2,
