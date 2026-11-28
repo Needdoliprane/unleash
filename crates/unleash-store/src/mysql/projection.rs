@@ -34,6 +34,7 @@ type EventRow = (
     Option<u64>,
     Option<String>,
     Option<String>,
+    Option<i64>,
     String,
     Option<u64>,
     i64,
@@ -157,8 +158,8 @@ async fn read_page(
         "SELECT journal.sequence_number, journal.event_id, journal.event_type, journal.project_id,
                 journal.command_id, journal.causation_receipt_id, journal.causation_instance_id,
                 journal.causation_event_id, parent.event_type, parent.sequence_number,
-                parent.causation_instance_id, parent.envelope_json, journal.envelope_json,
-                classified.revision, journal.recorded_at_ms
+                parent.causation_instance_id, parent.envelope_json, parent.recorded_at_ms,
+                journal.envelope_json, classified.revision, journal.recorded_at_ms
          FROM events AS journal
          LEFT JOIN events AS parent ON parent.stream_id = journal.stream_id
                AND parent.event_id = journal.causation_event_id
@@ -210,6 +211,7 @@ fn decode_event(row: EventRow, state: &LedgerState) -> Result<EventEnvelope, Sto
         parent_sequence,
         parent_instance,
         parent_json,
+        parent_recorded_at_ms,
         json,
         action_revision,
         recorded_at_ms,
@@ -226,8 +228,7 @@ fn decode_event(row: EventRow, state: &LedgerState) -> Result<EventEnvelope, Sto
             Some(EventCausation::from_command_receipt(receipt.parse()?))
         }
         (RECOVERY_STARTED, None, Some(instance), None, None)
-            if valid_started_envelope(&event, state.owner_uid)?
-                && event.recorded_at.timestamp_millis() == recorded_at_ms =>
+            if valid_stored_start(&event, state.owner_uid, recorded_at_ms)? =>
         {
             Some(EventCausation {
                 kind: EventCausationKind::External,
@@ -235,14 +236,17 @@ fn decode_event(row: EventRow, state: &LedgerState) -> Result<EventEnvelope, Sto
             })
         }
         (RECOVERY_READY | ACTION_UNKNOWN, None, None, Some(parent), Some(RECOVERY_STARTED)) => {
-            let (Some(sequence), Some(instance), Some(document)) = (
+            let (Some(sequence), Some(instance), Some(document), Some(parent_time_ms)) = (
                 parent_sequence,
                 parent_instance.as_deref(),
                 parent_json.as_deref(),
+                parent_recorded_at_ms,
             ) else {
                 return Err(recovery_parent_mismatch());
             };
-            verify_recovery_parent(&event, &parent, sequence, instance, document, state)?;
+            verify_recovery_parent(
+                &event, &parent, sequence, instance, document, parent_time_ms, state,
+            )?;
             Some(EventCausation {
                 kind: EventCausationKind::Event,
                 id: parent,
@@ -312,12 +316,22 @@ fn verified_action(
     Ok(action_id)
 }
 
+fn valid_stored_start(
+    event: &EventEnvelope,
+    owner_uid: u32,
+    recorded_at_ms: i64,
+) -> Result<bool, StoreError> {
+    Ok(event.recorded_at.timestamp_millis() == recorded_at_ms
+        && valid_started_envelope(event, owner_uid)?)
+}
+
 fn verify_recovery_parent(
     child: &EventEnvelope,
     parent_id: &str,
     parent_sequence: u64,
     parent_instance: &str,
     parent_document: &str,
+    parent_recorded_at_ms: i64,
     state: &LedgerState,
 ) -> Result<(), StoreError> {
     let started: EventEnvelope =
@@ -333,7 +347,7 @@ fn verify_recovery_parent(
         || started.sequence >= child.sequence
         || started.aggregate_id != state.authority_generation.as_uuid()
         || started.causation.id != instance
-        || !valid_started_envelope(&started, state.owner_uid)?
+        || !valid_stored_start(&started, state.owner_uid, parent_recorded_at_ms)?
     {
         return Err(recovery_parent_mismatch());
     }
@@ -436,7 +450,7 @@ mod tests {
             owner_uid: 12,
         };
         let (mut started, mut child) = retained_events(&state, action, instance, start_id)?;
-        let read = |parent: &EventEnvelope, event: &EventEnvelope, durable_revision| {
+        let read = |parent: &EventEnvelope, event: &EventEnvelope, durable_revision, parent_time| {
             decode_event(
                 (
                     4,
@@ -451,6 +465,7 @@ mod tests {
                     Some(3),
                     Some(instance.to_string()),
                     Some(serde_json::to_string(parent)?),
+                    Some(parent_time),
                     serde_json::to_string(event)?,
                     durable_revision,
                     0,
@@ -458,26 +473,30 @@ mod tests {
                 &state,
             )
         };
-        assert_eq!(read(&started, &child, Some(7))?, child);
+        assert_eq!(read(&started, &child, Some(7), 0)?, child);
         assert!(matches!(
-            read(&started, &child, None),
+            read(&started, &child, Some(7), 1),
+            Err(StoreError::InvariantViolation(_))
+        ));
+        assert!(matches!(
+            read(&started, &child, None, 0),
             Err(StoreError::InvariantViolation(_))
         ));
         child.payload_hash = Sha256Digest::from_bytes(b"other");
         assert!(matches!(
-            read(&started, &child, Some(7)),
+            read(&started, &child, Some(7), 0),
             Err(StoreError::InvariantViolation(_))
         ));
         child.payload_hash = canonical_sha256(&child.payload)?;
         child.aggregate_id = start_id;
         assert!(matches!(
-            read(&started, &child, Some(7)),
+            read(&started, &child, Some(7), 0),
             Err(StoreError::InvariantViolation(_))
         ));
         child.aggregate_id = action.as_uuid();
         started.aggregate_id = AuthorityGeneration::from_u128(14).as_uuid();
         assert!(matches!(
-            read(&started, &child, Some(7)),
+            read(&started, &child, Some(7), 0),
             Err(StoreError::InvariantViolation(_))
         ));
         Ok(())
