@@ -953,6 +953,79 @@ fn t_f005_002_retains_local_failure_without_tasks_after_reopen() {
     store.shutdown().unwrap();
 }
 
+#[test]
+fn t_f005_002_model_forbidden_local_failure_uses_no_agent_budget() {
+    let directory = local_test_dir("f005-model-forbidden-local-failure").unwrap();
+    let (fixture, create, caller) = workflow_run::prepare(
+        StoreConfig::new(directory.path()),
+        ActorId::new(OWNER).unwrap(),
+        AgentLevel::N,
+        |workflow, scope, project| {
+            *scope.pointer_mut("/scopes/implementation").unwrap() = json!({
+                "scope_id": project,
+                "scope_revision": 1,
+            });
+            let fields = workflow.as_object_mut().unwrap();
+            fields.insert("schema_version".to_owned(), json!("unleash.workflow.v1.1"));
+            fields.insert("model_policy".to_owned(), json!("forbidden"));
+            fields.insert("bindings".to_owned(), json!({}));
+            fields.insert(
+                "budget".to_owned(),
+                json!({
+                    "max_duration_seconds": 1,
+                    "max_step_activations": 1,
+                    "max_llm_calls": 0,
+                    "max_output_tokens": 0,
+                    "max_cost_microusd": 0,
+                    "max_agent_executions": 0,
+                    "max_concurrent_action_executions": 0,
+                }),
+            );
+            fields.insert(
+                "body".to_owned(),
+                json!({
+                    "id": "local-fail",
+                    "kind": "fail",
+                    "code": "LOCAL_RULE_FAILED",
+                    "message": "Fixture stopped without an agent",
+                }),
+            );
+            *workflow.pointer_mut("/completion/success_when").unwrap() = json!({
+                "op": "exists", "path": "/results/local-fail/status",
+            });
+        },
+    );
+    let project = create.project_id.unwrap();
+    fixture
+        .store
+        .create_prepared_workflow_run(create, caller.clone())
+        .unwrap();
+    let prepared = fixture.store.get_run_snapshot(RUN, project, None).unwrap();
+    assert_eq!(prepared.value.state, "prepared");
+    assert_eq!(prepared.value.revision, 1);
+
+    let committed = fixture
+        .store
+        .start_prepared_workflow_run(
+            fixture.envelope(23, RUN.as_uuid(), Revision::new(1), "StartRun"),
+            caller,
+        )
+        .unwrap();
+    assert!(matches!(committed, CommitOutcome::Committed(_)));
+    assert_eq!(committed.receipt().state, ReceiptState::Completed);
+    assert_eq!(committed.receipt().new_revision, Revision::new(2));
+    assert_local_failure(&fixture.store, &prepared);
+
+    let events = local_failure_run_events(&fixture.store, prepared.cursor);
+    let started = events.first().unwrap();
+    assert_eq!(started.event_type, "RunStarted");
+    assert_eq!(started.payload.get("max_step_activations"), Some(&json!(1)));
+    let started_at = started.payload.get("started_at_ms").unwrap().as_i64().unwrap();
+    let due_at = started.payload.get("deadline_at_ms").unwrap().as_i64().unwrap();
+    assert_eq!(due_at - started_at, 1_000);
+    fixture.store.shutdown().unwrap();
+}
+
 fn assert_local_failure(
     store: &UnleashStore,
     prepared: &unleash_store::SnapshotProjection<unleash_store::WorkflowRunProjection>,
@@ -966,21 +1039,27 @@ fn assert_local_failure(
     assert_eq!(failed.value.effective_bundle_hash, pinned.effective_bundle_hash);
     assert_eq!(failed.cursor.stream_id, prepared.cursor.stream_id);
 
-    let effects: (i64, bool, i64, i64) = store
+    let effects: (i64, bool, i64, i64, i64) = store
         .read_snapshot(|db, _| {
             Ok(db.query_row(
-                "SELECT step_activations_used,ended_at_ms IS NOT NULL,
+                "SELECT step_activations_used,
+                    ended_at_ms IS NOT NULL AND started_at_ms=ended_at_ms,
                     (SELECT count(*) FROM tasks WHERE run_id=?1),
-                    (SELECT count(*) FROM invocations WHERE run_id=?1)
+                    (SELECT count(*) FROM invocations WHERE run_id=?1),
+                    (SELECT count(*) FROM workflow_timers WHERE run_id=?1)
                  FROM workflow_runs WHERE run_id=?1",
                 [RUN.to_string()],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
             )?)
         })
         .unwrap();
-    assert_eq!(effects, (1, true, 0, 0));
+    assert_eq!(effects, (1, true, 0, 0, 0));
 }
 
+#[expect(
+    clippy::panic,
+    reason = "An unservable retained cursor must fail the fixture with its journal outcome"
+)]
 fn local_failure_run_events(
     store: &UnleashStore,
     after: unleash_protocol::EventCursor,
