@@ -11,6 +11,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
+#[cfg(all(test, feature = "mysql"))]
+use tokio::sync::MutexGuard;
 use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore, mpsc, oneshot, watch};
 use unleash_browser::LocalInventorySearchPaths;
 use unleash_domain::{
@@ -25,6 +27,8 @@ use unleash_protocol::{
     QueryEnvelope, QueryResponse, ReasonCode, ReceiptState, RetryClass, Sensitivity,
     SubscribeEventsRequest, from_json_str_strict, parse_json_value_strict,
 };
+#[cfg(all(test, feature = "mysql"))]
+use unleash_store::mysql::MySqlProjectStore;
 use unleash_store::{
     AggregateKind, AlertSeverity, CallerAuthority, CallerRole, CommandMutation,
     CommitCommandRequest, CommitOutcome, EventAppendSpec, NewAlertSpec, ReadEventsOutcome,
@@ -89,11 +93,54 @@ pub(crate) struct MySqlSocketState {
     pub(crate) access: SocketAccess,
     pub(crate) ready: unleash_store::DaemonStateRow,
     pub(crate) mode: Arc<RwLock<DaemonMode>>,
-    pub(crate) store: AsyncMutex<unleash_store::mysql::MySqlProjectStore>,
+    pub(crate) store: AsyncMutex<MySqlProjectStore>,
     pub(crate) post_commit_hook: Option<Arc<dyn PostCommitHook>>,
     pub(crate) in_flight_mutations: Semaphore,
     pub(crate) subscriptions: Arc<SubscriptionHub>,
     pub(crate) subscriber_write_timeout: Duration,
+}
+
+#[cfg(all(test, feature = "mysql"))]
+impl MySqlSocketState {
+    /// A closed socket ends the queue wait. The deadline bounds contention before admission.
+    ///
+    /// # Errors
+    /// Returns `BACKPRESSURE` when waiting for the writer exceeds the Store timeout.
+    ///
+    /// # Cancellation
+    /// Dropping this future leaves the queue. The returned guard belongs to the admitted task.
+    pub(crate) async fn wait_for_store(
+        &self,
+    ) -> Result<Option<MutexGuard<'_, MySqlProjectStore>>, IpcError> {
+        let result = tokio::select! {
+            biased;
+            () = wait_for_shutdown(&self.access.accepting, &self.access.shutdown) => return Ok(None),
+            () = tokio::time::sleep(unleash_store::DEFAULT_READ_TIMEOUT) => Err(IpcError::from_reason(
+                ReasonCode::Backpressure,
+                "Délai d'attente d'accès au Store MySQL dépassé",
+            )),
+            guard = self.store.lock() => Ok(guard),
+        };
+        // Closure can race with a ready mutex. The last check is the admission point.
+        if self.access.is_accepting() {
+            result.map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub(crate) async fn store_for_request(
+        &self,
+    ) -> Result<MutexGuard<'_, MySqlProjectStore>, IpcError> {
+        self.wait_for_store().await?.ok_or_else(|| {
+            IpcError::new(
+                ErrorCode::ResourceBusy,
+                None,
+                "Arrêt du daemon en cours",
+                RetryClass::Never,
+            )
+        })
+    }
 }
 
 #[derive(Clone)]
@@ -924,10 +971,7 @@ async fn handle_mysql_command(
             .try_acquire()
             .map_err(|_| mutation_backpressure(cmd.command_id))?;
         let prepared = prepare_create_project(session, cmd.clone())?;
-        state
-            .commit_project(prepared.req)
-            .await
-            .map_err(|error| store_error_to_ipc_error(&error, Some(cmd.command_id)))
+        state.commit_project(prepared.req).await
     }
     .await;
     match commit {
@@ -961,9 +1005,9 @@ async fn query_mysql_projects(
             return Err(mysql_operation_unavailable().with_command_id(command));
         }
         let outcome = state
-            .store
-            .lock()
+            .store_for_request()
             .await
+            .map_err(|error| error.with_command_id(command))?
             .inspect_command_receipt(&session.actor_id, command)
             .await
             .map_err(|error| store_error_to_ipc_error(&error, Some(command)))?;
@@ -976,9 +1020,8 @@ async fn query_mysql_projects(
         }
         "ListProjects" => project_list_response(
             state
-                .store
-                .lock()
-                .await
+                .store_for_request()
+                .await?
                 .list_projects_snapshot()
                 .await
                 .map_err(map_error)?,
@@ -989,9 +1032,8 @@ async fn query_mysql_projects(
             let id = query.project_id.ok_or_else(invalid_projection)?;
             projection_response(
                 state
-                    .store
-                    .lock()
-                    .await
+                    .store_for_request()
+                    .await?
                     .get_project_snapshot(id)
                     .await
                     .map_err(map_error)?,

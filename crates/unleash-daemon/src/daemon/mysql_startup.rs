@@ -17,7 +17,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use unleash_domain::{DaemonInstanceId, DaemonMode, IdGeneratorPort, Sequence};
 use unleash_platform::{AuthorityLock, current_boot_identity, effective_uid};
-use unleash_protocol::AdminProof;
+use unleash_protocol::{AdminProof, IpcError};
 use unleash_store::mysql::MySqlProjectStore;
 use unleash_store::{
     CommitCommandRequest, CommitOutcome, DaemonStateRow, NoopCutpointObserver, ReadEventsOutcome,
@@ -31,6 +31,7 @@ use super::{
     remove_socket_and_proof, resolve_paths_and_acquire_lock_blocking,
 };
 use crate::auth::AdministrativeAuthVerifier;
+use crate::error::store_error_to_ipc_error;
 use crate::executors::{DrainReport, ExecutorDrainPort};
 use crate::ipc::{MySqlSocketState, SocketAccess, SocketBackend, StopRequest, spawn_accept_loop};
 use crate::{DaemonConfig, DaemonError, StorageBackend, SubscriptionHub};
@@ -68,13 +69,21 @@ impl MySqlSocketState {
     pub(crate) async fn commit_project(
         &self,
         request: CommitCommandRequest,
-    ) -> Result<CommitOutcome, StoreError> {
+    ) -> Result<CommitOutcome, IpcError> {
+        let command = request.envelope.command_id;
         // Keep commits and notifications ordered on the single writer. A subscriber
         // registering after publication reads the same event during catch-up.
-        let mut store = self.store.lock().await;
-        let outcome = store.commit_command(request).await?;
+        let mut store = self
+            .store_for_request()
+            .await
+            .map_err(|error| error.with_command_id(command))?;
+        let outcome = store
+            .commit_command(request)
+            .await
+            .map_err(|error| store_error_to_ipc_error(&error, Some(command)))?;
         if let CommitOutcome::Committed(receipt) = &outcome
             && self.subscriptions.has_subscribers()
+            && self.access.is_accepting()
         {
             let target = receipt.event_cursor;
             let after = Sequence::new(target.sequence.as_u64().saturating_sub(1));
@@ -436,8 +445,8 @@ impl RunningFixture {
         &mut self,
         deadline: Instant,
     ) -> Result<(DrainReport, Option<DaemonError>), DaemonError> {
-        *self.mode.write().unwrap_or_else(PoisonError::into_inner) = DaemonMode::Draining;
         self.state.access.stop_accepting();
+        *self.mode.write().unwrap_or_else(PoisonError::into_inner) = DaemonMode::Draining;
         self.state.subscriptions.close_all();
         let mut join_error = (&mut self.accept).await.err().map(|error| {
             DaemonError::InvalidConfiguration(format!("Arrêt acceptation MySQL : {error}"))

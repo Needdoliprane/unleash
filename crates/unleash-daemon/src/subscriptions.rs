@@ -14,7 +14,7 @@ use unleash_protocol::{
     ErrorCode, EventCursor, EventEnvelope, IpcError, RetryClass, SubscribeEventsFrame,
     SubscribeEventsRequest,
 };
-use unleash_store::{ReadEventsOutcome, StoreError, UnleashStore};
+use unleash_store::{ReadEventsOutcome, UnleashStore};
 
 use crate::ipc::write_json_frame_timeout;
 
@@ -180,39 +180,29 @@ pub(crate) enum SubscriptionJournal<'a> {
 }
 
 impl SubscriptionJournal<'_> {
-    fn is_accepting(&self) -> bool {
-        match self {
-            Self::Sqlite(_) => true,
-            #[cfg(all(test, feature = "mysql"))]
-            Self::MySql(state) => state.access.is_accepting(),
-        }
-    }
-
-    // None preserves the end of the stream when its SQLite reader task is lost.
+    // A lost SQLite reader or a MySQL socket draining before admission ends the stream.
     async fn read_page(
         &self,
         stream: StreamId,
         after: u64,
         limit: u32,
-    ) -> Option<Result<ReadEventsOutcome, StoreError>> {
+    ) -> Option<Result<ReadEventsOutcome, IpcError>> {
         let after = Sequence::new(after);
-        match self {
+        let result = match self {
             Self::Sqlite(store) => {
                 let store = Arc::clone(store);
                 tokio::task::spawn_blocking(move || store.read_events(stream, after, limit, None))
                     .await
-                    .ok()
+                    .ok()?
             }
             #[cfg(all(test, feature = "mysql"))]
-            Self::MySql(state) => Some(
-                state
-                    .store
-                    .lock()
-                    .await
-                    .read_events(stream, after, limit, None)
-                    .await,
-            ),
-        }
+            Self::MySql(state) => match state.wait_for_store().await {
+                Ok(Some(mut store)) => store.read_events(stream, after, limit, None).await,
+                Ok(None) => return None,
+                Err(error) => return Some(Err(error)),
+            },
+        };
+        Some(result.map_err(|error| error.to_ipc_error()))
     }
 }
 
@@ -292,17 +282,12 @@ async fn catch_up_replay<S: std::hash::BuildHasher>(
     let batch_limit = req.batch_limit;
 
     loop {
-        // Registration precedes this check so a concurrent shutdown also wakes an idle reader.
-        if !journal.is_accepting() {
-            return None;
-        }
         let outcome = match journal
             .read_page(req.stream_id, sent_after, batch_limit)
             .await?
         {
             Ok(outcome) => outcome,
-            Err(err) => {
-                let ipc = err.to_ipc_error();
+            Err(ipc) => {
                 let _ = write_json_frame_timeout(stream, &ipc, write_timeout).await;
                 return None;
             }
