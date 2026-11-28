@@ -1,6 +1,11 @@
 //! T-F006-010 : conservation d’un brouillon texte par le parcours IPC public.
 //! T-F006-007 : relecture du rapport de validation et du digest normalisé retenu.
 //! T-F006-002/007 : validation d’un brouillon invalide avec réutilisation du catalogue.
+//! T-F006-004 : typage d’une garde liée à un catalogue projet publié.
+
+#[path = "../../unleash-store/tests/support/workflow_run.rs"]
+mod workflow_run;
+
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::Duration;
@@ -8,7 +13,9 @@ use std::time::Duration;
 use serde_json::{Map, Value, json};
 use unleash_client::{ClientConfig, ClientError, UnleashClient};
 use unleash_daemon::{DaemonConfig, DaemonHandle, DaemonStartOutcome, UnleashDaemon};
-use unleash_domain::{ActorId, CommandId, DraftId, ProjectId, RequestId, Revision, Sha256Digest};
+use unleash_domain::{
+    ActorId, AgentLevel, CommandId, DraftId, ProjectId, RequestId, Revision, Sha256Digest,
+};
 use unleash_platform::{current_boot_identity, effective_uid};
 use unleash_protocol::workflow_validation::{WorkflowDiagnosticSeverity, WorkflowValidationStatus};
 use unleash_protocol::{
@@ -18,7 +25,7 @@ use unleash_protocol::{
 };
 use unleash_store::{
     AggregateKind, CommandMutation, CommitCommandRequest, EventAppendSpec, PrepareObjectRequest,
-    StoreConfig, UnleashStore,
+    StoreConfig, UnleashStore, WorkflowValidationRegistryScope,
 };
 use unleash_testkit::local_test_dir;
 
@@ -341,6 +348,20 @@ fn normalized_validation_fixture(
 
 #[expect(
     clippy::unwrap_used,
+    reason = "La fixture SQLite reprend l’identité locale du daemon de test"
+)]
+fn validation_store_config(data_root: &Path) -> StoreConfig {
+    let mut config = StoreConfig::new(data_root);
+    config.owner_uid = effective_uid();
+    current_boot_identity()
+        .unwrap()
+        .as_str()
+        .clone_into(&mut config.boot_identity);
+    config
+}
+
+#[expect(
+    clippy::unwrap_used,
     reason = "Le banc engage un rapport et vérifie le CAS avant toute relecture IPC"
 )]
 fn commit_normalized_validation_fixture(
@@ -348,13 +369,7 @@ fn commit_normalized_validation_fixture(
     project: ProjectId,
     draft_id: DraftId,
 ) -> (Value, CommandReceipt) {
-    let mut config = StoreConfig::new(data_root);
-    config.owner_uid = effective_uid();
-    current_boot_identity()
-        .unwrap()
-        .as_str()
-        .clone_into(&mut config.boot_identity);
-    let store = UnleashStore::open(config).unwrap();
+    let store = UnleashStore::open(validation_store_config(data_root)).unwrap();
 
     let (report, normalized, manifest) = normalized_validation_fixture(project, draft_id);
     let normalized_digest = report.normalized_digest.unwrap();
@@ -536,7 +551,7 @@ async fn validate_and_read_report(
     let receipt = client
         .send_command(validate)
         .await
-        .expect("ValidateWorkflowDraft doit engager le rapport du brouillon JSON incomplet");
+        .expect("ValidateWorkflowDraft doit engager le rapport du brouillon invalide");
     assert_eq!(receipt.state, ReceiptState::Completed);
     assert_eq!(receipt.command_id, validate.command_id);
     assert_eq!(receipt.aggregate_id, validate.aggregate_id);
@@ -723,4 +738,158 @@ async fn t_f006_validation_reports_unavailable_semantic_pass() {
         ),
         "Le JSON bien formé doit recevoir CapabilityDenied/CAPABILITY_UNAVAILABLE, reçu {refused:?}"
     );
+}
+
+#[expect(
+    clippy::unwrap_used,
+    reason = "Le rôle et son skill exact doivent être publiés dans le projet de la fixture"
+)]
+fn prepare_published_validation_catalogue(
+    config: StoreConfig,
+) -> (ProjectId, [(&'static str, Sha256Digest); 2]) {
+    let actor = ActorId::new(format!("uid:{}", effective_uid())).unwrap();
+    let (fixture, command, _) = workflow_run::prepare(config, actor, AgentLevel::N, |_, _, _| {});
+    let project = command.project_id.unwrap();
+    let entries = fixture
+        .store
+        .read_workflow_validation_registry_entries(project)
+        .unwrap();
+    let expected = [
+        ("role", "role.fixture", "role-v1"),
+        ("skill", "skill.fixture", "skill-v1"),
+    ]
+    .map(|(kind, id, revision)| {
+        let entry = entries
+            .iter()
+            .find(|entry| {
+                entry.entry_kind == kind
+                    && entry.scope == WorkflowValidationRegistryScope::Project(project)
+                    && entry.entry_id.as_str() == id
+                    && entry.version == 1
+                    && entry.registry_version_id.as_str() == revision
+            })
+            .unwrap();
+        (revision, entry.content_hash)
+    });
+    fixture.store.shutdown().unwrap();
+    (project, expected)
+}
+
+fn manifest_contains_version(manifest: &Value, revision: &str, digest: &str) -> bool {
+    match manifest {
+        Value::Object(entry) => {
+            let has_value = |expected| entry.values().any(|value| value.as_str() == Some(expected));
+            (has_value(revision) && has_value(digest))
+                || entry
+                    .values()
+                    .any(|child| manifest_contains_version(child, revision, digest))
+        }
+        Value::Array(entries) => entries
+            .iter()
+            .any(|entry| manifest_contains_version(entry, revision, digest)),
+        _ => false,
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::unwrap_used,
+    reason = "Le témoin relit le rapport IPC et le manifeste durable de la fixture publiée"
+)]
+async fn t_f006_validation_compiles_against_published_catalogue() {
+    let rendezvous = local_test_dir("f006-compiler-rdv").unwrap();
+    tokio::fs::set_permissions(rendezvous.path(), std::fs::Permissions::from_mode(0o700))
+        .await
+        .unwrap();
+    let data = local_test_dir("f006-compiler-data").unwrap();
+    let store_config = validation_store_config(data.path());
+    let publication_config = store_config.clone();
+    let (project, expected_versions) = tokio::task::spawn_blocking(move || {
+        prepare_published_validation_catalogue(publication_config)
+    })
+    .await
+    .unwrap();
+
+    let mut definition: Value = serde_json::from_str(VALIDATION_TEXT).unwrap();
+    let develop = definition.pointer("/body/steps/0").unwrap().clone();
+    *definition.get_mut("body").unwrap() = develop;
+    *definition.get_mut("bindings").unwrap() = json!({
+        "developer": {"mode": "fixed", "role": {"id": "role.fixture", "version": 1}}
+    });
+    *definition.pointer_mut("/completion/success_when").unwrap() =
+        json!({"op": "eq", "path": "/results/develop/status", "value": 1});
+    let draft_text = serde_json::to_string(&definition).unwrap();
+
+    let (daemon, mut client) = start(DaemonConfig {
+        data_root: Some(data.path().to_path_buf()),
+        rendezvous_dir: Some(rendezvous.path().to_path_buf()),
+        ..DaemonConfig::default()
+    })
+    .await;
+    let draft = create_validation_text_draft(&mut client, project, &draft_text).await;
+    let mut validate: CommandEnvelope = serde_json::from_str(include_str!(
+        "../../../.claude/examples/ipc-validate-workflow-draft.json"
+    ))
+    .unwrap();
+    validate.authority_generation = client.hello().authority_generation;
+    validate.project_id = Some(project);
+    validate.payload = serde_json::from_value(json!({
+        "draft_id": draft.aggregate_id,
+        "draft_revision": draft.new_revision,
+        "catalogue_snapshot_ref": null,
+    }))
+    .unwrap();
+    let query = validation_report_query(project, validate.aggregate_id, 0x6730);
+    let response = validate_and_read_report(&mut client, &validate, &query).await;
+    let report: WorkflowValidationProjection = serde_json::from_value(response.result).unwrap();
+
+    assert_eq!(report.validation_report_id, validate.aggregate_id);
+    assert_eq!(report.project_id, project);
+    assert_eq!(report.draft_id, DraftId::from_uuid(draft.aggregate_id));
+    assert_eq!(report.draft_revision, draft.new_revision);
+    assert_eq!(
+        report.draft_digest,
+        Sha256Digest::from_bytes(draft_text.as_bytes())
+    );
+    assert_eq!(report.status, WorkflowValidationStatus::Invalid);
+    assert!(report.normalized_digest.is_none());
+    assert!(
+        report.diagnostics.iter().any(|diagnostic| {
+            diagnostic.code == "IncompatibleOutput"
+                && diagnostic.severity == WorkflowDiagnosticSeverity::Error
+                && diagnostic.pointer == "/completion/success_when/path"
+        }),
+        "Le compilateur doit refuser la comparaison du statut textuel à un entier, reçu {report:?}"
+    );
+
+    drop(client);
+    daemon
+        .shutdown_graceful("F006 compiler catalogue retained")
+        .await
+        .unwrap();
+    drop(daemon);
+    let reference = report.catalogue_snapshot_ref;
+    let manifest_bytes = tokio::task::spawn_blocking(move || {
+        let store = UnleashStore::open(store_config).unwrap();
+        let retained = store
+            .get_workflow_validation_snapshot(report.validation_report_id, project, None)
+            .unwrap()
+            .value;
+        assert_eq!(retained, report);
+        let manifest = store
+            .read_workflow_validation_catalogue_manifest(project, reference, None)
+            .unwrap();
+        store.shutdown().unwrap();
+        manifest
+    })
+    .await
+    .unwrap();
+    assert_eq!(Sha256Digest::from_bytes(&manifest_bytes), reference.digest);
+    let manifest: Value = serde_json::from_slice(&manifest_bytes).unwrap();
+    for (revision, digest) in expected_versions {
+        assert!(
+            manifest_contains_version(&manifest, revision, digest.as_prefixed_str()),
+            "Couple durable {revision} / {digest} absent du manifeste {manifest}"
+        );
+    }
 }
