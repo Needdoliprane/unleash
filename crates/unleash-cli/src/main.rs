@@ -7,10 +7,12 @@
 use std::io::Write;
 use std::process::ExitCode;
 
-use clap::Parser;
+use clap::{CommandFactory, FromArgMatches};
 use serde_json::{Value, json};
 use unleash_cli::{Cli, CliError, Commands, run_cli};
 use unleash_client::ClientError;
+
+mod op;
 
 fn error_json(error: &CliError) -> Value {
     let mut payload = match error {
@@ -59,7 +61,11 @@ fn error_json(error: &CliError) -> Value {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let mut arguments = op::with_subcommand(Cli::command()).get_matches();
+    if let Some(code) = op::delegate(&mut arguments).await {
+        return code;
+    }
+    let cli = Cli::from_arg_matches_mut(&mut arguments).unwrap_or_else(|error| error.exit());
     let emit_json = cli.json;
     match run_cli(&cli).await {
         Ok(val) => {
