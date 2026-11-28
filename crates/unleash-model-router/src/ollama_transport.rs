@@ -555,7 +555,7 @@ impl Executor<'_> {
         dispatch_id: DispatchId,
         can_send: &(dyn Fn() -> bool + Sync),
         live: &(dyn Fn() -> bool + Sync),
-        channel: &mut Channel,
+        mut channel: Channel,
         mut decoder: OllamaStream,
     ) -> Result<OllamaChatResult, OllamaChatError> {
         let head = format!(
@@ -572,13 +572,14 @@ impl Executor<'_> {
             .write_all(&wire)
             .await
             .map_err(|_| OllamaChatError::Unavailable)?;
-        let bytes = read_ndjson_body(&mut *channel, OLLAMA_CHAT_MAX_RESPONSE_BYTES)
+        let bytes = read_ndjson_body(&mut channel, OLLAMA_CHAT_MAX_RESPONSE_BYTES)
             .await
             .map_err(|_| OllamaChatError::Unavailable)?;
         channel
             .shutdown()
             .await
             .map_err(|_| OllamaChatError::Unavailable)?;
+        drop(channel);
         decoder
             .push(&bytes)
             .map_err(|_| OllamaChatError::Unavailable)?;
@@ -624,7 +625,7 @@ impl Executor<'_> {
         let connect_deadline =
             authority_deadline.min(Instant::now() + Duration::from_millis(self.request.connect_ms));
         let can_send = || self.live(intent, decision) && Instant::now() < connect_deadline;
-        let mut channel = self.channel(connect_deadline, &can_send).await?;
+        let channel = self.channel(connect_deadline, &can_send).await?;
 
         // REQ-MODEL-016 : le canal qualifié ouvre le budget propre à la génération.
         let generation_start = Instant::now();
@@ -638,7 +639,7 @@ impl Executor<'_> {
             .ok_or(OllamaChatError::Unavailable)?
             .min(authority_deadline);
         let generate = || self.authorized(intent, decision) && Instant::now() < generation_deadline;
-        let transfer = self.transfer(dispatch_id, &can_send, &generate, &mut channel, decoder);
+        let transfer = self.transfer(dispatch_id, &can_send, &generate, channel, decoder);
         let observed = tokio::select! {
             biased;
             () = self.timer.sleep(generation_window) => return Err(OllamaChatError::Unavailable),
