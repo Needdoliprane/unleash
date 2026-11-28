@@ -1646,14 +1646,17 @@ fn native_turn_coordinates(
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
                     row.get::<_, Option<i64>>(5)?,
                 ))
             },
         )
         .expect("invocation en file avec le bundle vivant de la tâche");
+    let epoch = u64::try_from(epoch).expect("époque du daemon négative");
+    let inputs = u64::try_from(inputs).expect("révision des entrées négative");
+    let observations = u64::try_from(observations).expect("révision des observations négative");
     let now = config.clock.now_ms();
     (
         pool.parse().expect("pool global"),
