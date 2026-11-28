@@ -339,6 +339,23 @@ impl MySqlProjectStore {
         .await
     }
 
+    /// Reads all projects and the journal watermark in one snapshot.
+    /// Projects are ordered by creation time, then by project ID.
+    ///
+    /// # Errors
+    ///
+    /// Returns a storage error if the snapshot cannot be read.
+    pub async fn list_projects_snapshot(
+        &mut self,
+    ) -> Result<SnapshotProjection<Vec<ProjectRecord>>, StoreError> {
+        read_with_deadline(
+            &mut self.writer_state,
+            "délai de lecture des projets dépassé",
+            projection::list_projects(&mut self.connection),
+        )
+        .await
+    }
+
     /// Reads a page of the retained journal for the requested stream and cursor.
     ///
     /// # Errors
