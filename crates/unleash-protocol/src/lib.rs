@@ -28,6 +28,7 @@ pub mod strict_json;
 pub mod ts_export;
 mod wire_object;
 pub mod workflow_draft;
+pub mod workflow_publication;
 pub mod workflow_run;
 pub mod workflow_validation;
 
@@ -62,6 +63,9 @@ pub use ts_export::{generate_all_ts_files, write_ts_bindings};
 pub use workflow_draft::{
     CreateWorkflowDraftPayload, GetWorkflowDraftPayload, MAX_WORKFLOW_DRAFT_BYTES,
     WorkflowDraftProjection, WorkflowDraftSource,
+};
+pub use workflow_publication::{
+    MAX_WORKFLOW_ID_LEN, PublishWorkflowVersionError, PublishWorkflowVersionPayload,
 };
 pub use workflow_run::{
     CreateRunPayload, CreateRunPurpose, CreateRunSource, DEFAULT_RUN_PAGE_SIZE, GetRunPayload,
