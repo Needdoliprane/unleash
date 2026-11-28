@@ -9,12 +9,15 @@ use serde::{
 };
 use serde_json::{Map, Value};
 use unleash_domain::{MissionId, ProjectId, Revision, Sha256Digest};
-use unleash_protocol::{ProtocolError, ReasonCode, from_json_str_strict};
+use unleash_protocol::{MAX_FRAME_BYTES, ProtocolError, ReasonCode, from_json_str_strict};
 use uuid::Uuid;
 
 use crate::{
-    StoreConfig, StoreError, objects::read_verified_object_bytes_conn,
-    workflow_activation::push_workflow_children, workflow_publication::RunPublicationProvenance,
+    RegistryEntryKey, RegistryVersionKey, StoreConfig, StoreError, WorkflowValidationRegistryEntry,
+    WorkflowValidationRegistryScope,
+    objects::{read_verified_evidence_bytes_bounded, read_verified_object_bytes_conn},
+    workflow_activation::push_workflow_children,
+    workflow_publication::RunPublicationProvenance,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -475,8 +478,21 @@ pub(crate) fn read_document<T: DeserializeOwned>(
     hash: Sha256Digest,
 ) -> Result<T, StoreError> {
     let bytes = read_verified_object_bytes_conn(conn, config, hash)?;
+    decode_document(&bytes)
+}
+
+fn read_worker_document<T: DeserializeOwned>(
+    conn: &Connection,
+    config: &StoreConfig,
+    hash: Sha256Digest,
+) -> Result<T, StoreError> {
+    let bytes = read_verified_evidence_bytes_bounded(conn, config, hash, MAX_FRAME_BYTES)?;
+    decode_document(&bytes)
+}
+
+fn decode_document<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, StoreError> {
     let json =
-        std::str::from_utf8(&bytes).map_err(|_| invalid("published document must be UTF-8"))?;
+        std::str::from_utf8(bytes).map_err(|_| invalid("published document must be UTF-8"))?;
     Ok(from_json_str_strict(json)?)
 }
 
@@ -516,8 +532,26 @@ pub(crate) fn load_run_manifest(
     config: &StoreConfig,
     target: &RunManifestTarget<'_>,
 ) -> Result<RunPlan, StoreError> {
+    load_retained_manifest(conn, target, |hash| read_document(conn, config, hash))
+}
+
+pub(crate) fn load_worker_run_manifest(
+    conn: &Connection,
+    config: &StoreConfig,
+    target: &RunManifestTarget<'_>,
+) -> Result<RunPlan, StoreError> {
+    load_retained_manifest(conn, target, |hash| {
+        read_worker_document(conn, config, hash)
+    })
+}
+
+fn load_retained_manifest(
+    conn: &Connection,
+    target: &RunManifestTarget<'_>,
+    read: impl FnOnce(Sha256Digest) -> Result<RunPlan, StoreError>,
+) -> Result<RunPlan, StoreError> {
     require_run_manifest(conn, &target.run.to_string(), target.bundle_hash)?;
-    let plan: RunPlan = read_document(conn, config, target.bundle_hash)?;
+    let plan = read(target.bundle_hash)?;
     verify_manifest_coordinates(
         &plan,
         target.mission,
@@ -562,18 +596,26 @@ pub(crate) struct TaskWorkerRole {
 }
 
 impl TaskWorkerRole {
+    fn require_assigned_role(
+        &self,
+        conn: &Connection,
+        assigned_role_version: &str,
+    ) -> Result<(), StoreError> {
+        if self.version_id != assigned_role_version {
+            return Err(StoreError::EvidenceUnavailable(
+                "assignment role differs from the role pinned to the task".to_owned(),
+            ));
+        }
+        require_registry_version(conn, &self.version_id, self.content_hash, true)
+    }
+
     pub(crate) fn assigned_primary_skill(
         self,
         conn: &Connection,
         assignment: Uuid,
         assigned_role_version: &str,
     ) -> Result<VersionRef, StoreError> {
-        if self.version_id != assigned_role_version {
-            return Err(StoreError::EvidenceUnavailable(
-                "assignment role differs from the role pinned to the task".to_owned(),
-            ));
-        }
-        require_registry_version(conn, &self.version_id, self.content_hash, true)?;
+        self.require_assigned_role(conn, assigned_role_version)?;
         require_reference(
             conn,
             "mission_assignment",
@@ -596,6 +638,58 @@ impl TaskWorkerRole {
         })?;
         Ok(self.primary_skill)
     }
+
+    pub(crate) fn pinned_entry_skill(
+        self,
+        conn: &Connection,
+        project: ProjectId,
+        assigned_role_version: &str,
+    ) -> Result<WorkflowValidationRegistryEntry, StoreError> {
+        self.require_assigned_role(conn, assigned_role_version)?;
+        let pinned = self.pinned_skill;
+        let requested = self.primary_skill;
+        let unavailable = || {
+            StoreError::EvidenceUnavailable("pinned entry skill identity unavailable".to_owned())
+        };
+        let owner = pinned.scope.owner().ok_or_else(unavailable)?;
+        let scope = match pinned.scope.kind.as_str() {
+            "global" if owner == "global" => WorkflowValidationRegistryScope::Global,
+            "project" if owner == project.to_string() => {
+                WorkflowValidationRegistryScope::Project(project)
+            }
+            _ => return Err(unavailable()),
+        };
+        if requested.scope.as_ref().is_some_and(|requested_scope| {
+            requested_scope.kind != pinned.scope.kind || requested_scope.owner() != Some(owner)
+        }) {
+            return Err(unavailable());
+        }
+        require_registry_version(conn, &pinned.id, pinned.content_hash, true)?;
+        let exact: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM registry_versions
+              WHERE registry_version_id=?1 AND entry_kind='skill' AND entry_id=?2
+                AND version=?3 AND scope_kind=?4 AND scope_owner_key=?5)",
+            params![
+                pinned.id,
+                requested.id,
+                requested.version,
+                pinned.scope.kind,
+                owner
+            ],
+            |row| row.get(0),
+        )?;
+        if !exact {
+            return Err(unavailable());
+        }
+        Ok(WorkflowValidationRegistryEntry {
+            entry_kind: "skill".to_owned(),
+            scope,
+            entry_id: RegistryEntryKey(requested.id),
+            version: u64::from(requested.version),
+            registry_version_id: RegistryVersionKey(pinned.id),
+            content_hash: pinned.content_hash,
+        })
+    }
 }
 
 impl RunPlan {
@@ -609,12 +703,37 @@ impl RunPlan {
     ) -> Result<TaskWorkerRole, StoreError> {
         let definition: Value = read_document(conn, config, self.definition_hash)?;
         let task = crate::workflow_activation::verify_task_node(&definition, node_id, attempt)?;
+        self.resolve_bound_worker_role(task, scope, contract, |hash| {
+            let document: Role = read_document(conn, config, hash)?;
+            if !matches!(document.level, Some(WorkflowLevel::N)) {
+                return Err(invalid("task agent requires a retained role at level N"));
+            }
+            Ok(document)
+        })
+    }
+
+    pub(crate) fn resolve_claimed_worker_role(
+        &self,
+        (conn, config): (&Connection, &StoreConfig),
+        task: &Value,
+        scope: &ExecutionScope,
+        contract: &str,
+    ) -> Result<TaskWorkerRole, StoreError> {
+        self.resolve_bound_worker_role(task, scope, contract, |hash| {
+            read_worker_document(conn, config, hash)
+        })
+    }
+
+    fn resolve_bound_worker_role(
+        &self,
+        task: &Value,
+        scope: &ExecutionScope,
+        contract: &str,
+        read: impl FnOnce(Sha256Digest) -> Result<Role, StoreError>,
+    ) -> Result<TaskWorkerRole, StoreError> {
         let (role, entry_skill) =
             self.bound_role(task, &scope.scope_id, scope.scope_revision, contract)?;
-        let document: Role = read_document(conn, config, role.content_hash)?;
-        if !matches!(document.level, Some(WorkflowLevel::N)) {
-            return Err(invalid("task agent requires a retained role at level N"));
-        }
+        let document = read(role.content_hash)?;
         Ok(TaskWorkerRole {
             version_id: role.id.clone(),
             content_hash: role.content_hash,
