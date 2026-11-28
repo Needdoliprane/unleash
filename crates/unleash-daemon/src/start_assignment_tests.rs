@@ -1165,9 +1165,11 @@ fn assert_recovered_admission(store: &UnleashStore, assignment: &AttestedAssignm
         schedule_execution(store, pool, token, inputs)
     };
     let snapshot = store.execution_admission_snapshot(pool).unwrap();
-    assert!(snapshot.queued.iter().any(|candidate| {
-        candidate.unit == unit && candidate.eligibility_evidence.is_none()
-    }));
+    assert!(
+        snapshot.queued.iter().any(|candidate| {
+            candidate.unit == unit && candidate.eligibility_evidence.is_none()
+        })
+    );
     assert!(matches!(
         schedule(assignment.token),
         Err(StoreError::StaleFence { .. })

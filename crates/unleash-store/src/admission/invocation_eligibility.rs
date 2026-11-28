@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use unleash_domain::{
     AdmissionClass, AuthorityGeneration, DaemonEpoch, DaemonMode, DataLocality, InvocationId,
-    PoolId, ProjectId, Revision, RunId, Sha256Digest, TimestampMs, skill::is_supported_skill_format,
+    PoolId, ProjectId, Revision, RunId, Sha256Digest, TimestampMs,
+    skill::is_supported_skill_format,
 };
 use unleash_protocol::{
     ProviderAuthentication, ProviderPricing, ReasonCode, canonical_sha256, canonicalize_to_vec,
@@ -176,7 +177,9 @@ impl UnleashStore {
                 if let Some(turn) = turn {
                     require_turn_inputs(tx, turn)?;
                     if turn.valid_until.is_some_and(|deadline| now >= deadline) {
-                        return Err(super::invalid("snapshot admission expiré avant observation"));
+                        return Err(super::invalid(
+                            "snapshot admission expiré avant observation",
+                        ));
                     }
                 }
                 if !verified.publish(
@@ -248,7 +251,9 @@ impl UnleashStore {
             }
             renewed.observations = published.observations;
             let deadline = published.valid_until;
-            let earliest = renewed.valid_until.map_or(deadline, |old| old.min(deadline));
+            let earliest = renewed
+                .valid_until
+                .map_or(deadline, |old| old.min(deadline));
             renewed.valid_until = Some(earliest);
         }
         if renewed == expected {
