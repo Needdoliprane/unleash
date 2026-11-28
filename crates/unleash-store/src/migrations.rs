@@ -197,6 +197,16 @@ const MIGRATIONS: &[MigrationDef] = &[
         sql: include_str!("migrations/v025_workflow_version_drafts.sql"),
     },
     MigrationDef {
+        version: 26,
+        name: "v026_work_intents",
+        sql: include_str!("migrations/v026_work_intents.sql"),
+    },
+    MigrationDef {
+        version: 27,
+        name: "v027_discovery_queries",
+        sql: include_str!("migrations/v027_discovery_queries.sql"),
+    },
+    MigrationDef {
         version: WORKFLOW_PUBLICATION_SCHEMA_VERSION,
         name: "v028_workflow_publication_versions",
         sql: include_str!("migrations/v028_workflow_publication_versions.sql"),
