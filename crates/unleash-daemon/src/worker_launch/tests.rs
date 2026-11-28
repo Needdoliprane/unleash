@@ -289,7 +289,9 @@ fn commit_fixture_start(store: &UnleashStore, preparation: WorkerLaunchPreparati
 
 fn assert_ordinary_worker_protocol() {
     let directory = local_test_dir("worker-ordinary-permit").unwrap();
-    let store = UnleashStore::open(StoreConfig::new(directory.path())).unwrap();
+    let mut config = StoreConfig::new(directory.path());
+    config.min_free_space_bytes = 64 * 1024 * 1024;
+    let store = UnleashStore::open(config).unwrap();
     let (admission, _) = admit_worker_fixture(&store);
     let (preparation, binding, bootstrap) = prepare_frame(&store, admission).unwrap();
     assert!(preparation.workflow_task().is_none());
