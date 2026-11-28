@@ -292,6 +292,88 @@ async fn t_f002_mysql_daemon_recovery_entry() {
     store.shutdown().await.unwrap();
 }
 
+#[tokio::test]
+#[ignore = "requires a disposable TLS-enabled MySQL 8.4 fixture"]
+async fn t_f002_mysql_daemon_recovery_completion() {
+    let options = fixture_options();
+    let mut store = MySqlProjectStore::connect(options.clone(), Arc::new(NoopCutpointObserver))
+        .await
+        .unwrap();
+    let before = store.daemon_state().await.unwrap();
+    let instance = DaemonInstanceId::from_u128(0xf002_0404);
+    let boot = "fixture-boot-ready";
+    let (recovering, previous_mode, started) =
+        store.enter_daemon_recovery(boot, instance).await.unwrap();
+    assert_eq!(previous_mode, before.mode);
+    let beginning = EventCursor::new(before.stream_id, Sequence::new(0));
+    let started_cursor =
+        assert_recovery_started(&before, &recovering, &started, beginning, instance, boot);
+
+    let (finished, ready): (DaemonStateRow, EventEnvelope) =
+        store.finish_daemon_recovery(started.event_id).await.unwrap();
+    let expected_state = DaemonStateRow {
+        mode: DaemonMode::Ready,
+        revision: recovering.revision.next(),
+        ..recovering
+    };
+    assert_eq!(finished, expected_state);
+    assert_eq!(store.daemon_state().await.unwrap(), expected_state);
+
+    assert_eq!(ready.event_type, "DaemonReady");
+    assert_eq!(ready.stream_id, started_cursor.stream_id);
+    assert_eq!(ready.sequence, started_cursor.sequence.next());
+    assert_eq!(ready.aggregate_id, started.aggregate_id);
+    assert_eq!(ready.aggregate_revision, expected_state.revision);
+    assert_eq!(ready.project_id, None);
+    assert_eq!(ready.command_id, None);
+    assert_eq!(ready.causation.kind, EventCausationKind::Event);
+    assert_eq!(ready.causation.id, started.event_id.to_string());
+    assert_eq!(ready.correlation_id, started.event_id);
+    assert_eq!(ready.sensitivity, Sensitivity::Public);
+    assert_eq!(
+        ready.payload,
+        serde_json::Map::from_iter([
+            ("mode".into(), Value::from("ready")),
+            (
+                "daemon_epoch".into(),
+                Value::from(expected_state.daemon_epoch.as_u64()),
+            ),
+            ("daemon_instance_id".into(), Value::from(instance.to_string())),
+        ])
+    );
+
+    let cursor = EventCursor::new(ready.stream_id, ready.sequence);
+    let expected_page = ReadEventsOutcome::Events {
+        events: vec![started, ready],
+        cursor,
+    };
+    assert_eq!(
+        store
+            .read_events(beginning.stream_id, beginning.sequence, 3, None)
+            .await
+            .unwrap(),
+        expected_page
+    );
+    store.shutdown().await.unwrap();
+
+    let mut reopened = MySqlProjectStore::connect(options, Arc::new(NoopCutpointObserver))
+        .await
+        .unwrap();
+    assert_eq!(reopened.daemon_state().await.unwrap(), expected_state);
+    assert_eq!(
+        reopened.active_authority_generation().await.unwrap(),
+        expected_state.authority_generation
+    );
+    assert_eq!(
+        reopened
+            .read_events(beginning.stream_id, beginning.sequence, 3, None)
+            .await
+            .unwrap(),
+        expected_page
+    );
+    reopened.shutdown().await.unwrap();
+}
+
 fn assert_recovery_started(
     before: &DaemonStateRow,
     recovering: &DaemonStateRow,
