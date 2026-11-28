@@ -124,6 +124,9 @@ async fn t_f002_mysql_create_project() {
 #[tokio::test]
 #[ignore = "requires a disposable TLS-enabled MySQL 8.4 fixture"]
 async fn t_f002_mysql_lists_projects_in_one_snapshot_after_reopen() {
+    const EARLY_MS: i64 = 1_700_000_000_000;
+    const TIED_MS: i64 = EARLY_MS + 1;
+
     let options = fixture_options();
     let mut store = MySqlProjectStore::connect(options.clone(), Arc::new(NoopCutpointObserver))
         .await
@@ -135,7 +138,7 @@ async fn t_f002_mysql_lists_projects_in_one_snapshot_after_reopen() {
     assert_eq!(empty.cursor, cursor);
 
     let mut expected = Vec::new();
-    for (slot, name) in [(2, "Zulu"), (1, "Alpha")] {
+    for (slot, name) in [(2, "Zulu"), (1, "Alpha"), (3, "Bravo")] {
         let request = project_request(state.authority_generation, slot, name);
         let project_id = request.envelope.project_id.unwrap();
         let CommitOutcome::Committed(receipt) = store.commit_command(request).await.unwrap() else {
@@ -153,15 +156,46 @@ async fn t_f002_mysql_lists_projects_in_one_snapshot_after_reopen() {
         assert_eq!(project.revision, receipt.new_revision);
         expected.push(project);
     }
+    let [zulu, alpha, bravo] = expected.as_slice() else {
+        panic!("three project records expected");
+    };
+    assert!(alpha.project_id < zulu.project_id && zulu.project_id < bravo.project_id);
+    let fixed_order = [
+        (bravo.project_id, EARLY_MS),
+        (alpha.project_id, TIED_MS),
+        (zulu.project_id, TIED_MS),
+    ];
     expected.sort_by_key(|project| (project.created_at_ms, project.project_id));
     store.shutdown().await.unwrap();
 
-    let mut reopened = MySqlProjectStore::connect(options, Arc::new(NoopCutpointObserver))
+    let mut reopened = MySqlProjectStore::connect(options.clone(), Arc::new(NoopCutpointObserver))
         .await
         .unwrap();
     let listed = reopened.list_projects_snapshot().await.unwrap();
     assert_eq!(listed.value, expected);
     assert_eq!(listed.cursor, cursor);
+
+    let mut fixture = MySqlConnection::connect_with(&options)
+        .await
+        .unwrap_or_else(|_| panic!("failed to connect to the project ordering fixture"));
+    for (project_id, created_at_ms) in fixed_order {
+        let changed = sqlx::query("UPDATE projects SET created_at_ms = ? WHERE project_id = ?")
+            .bind(created_at_ms)
+            .bind(project_id.to_string())
+            .execute(&mut fixture)
+            .await
+            .unwrap();
+        assert_eq!(changed.rows_affected(), 1);
+    }
+    fixture.close().await.unwrap();
+    let ordered = reopened.list_projects_snapshot().await.unwrap();
+    let keys: Vec<_> = ordered
+        .value
+        .iter()
+        .map(|project| (project.project_id, project.created_at_ms.as_i64()))
+        .collect();
+    assert_eq!(keys, fixed_order);
+    assert_eq!(ordered.cursor, cursor);
     reopened.shutdown().await.unwrap();
 }
 
