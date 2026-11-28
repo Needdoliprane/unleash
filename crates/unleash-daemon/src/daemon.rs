@@ -21,7 +21,9 @@ use unleash_protocol::{
     AdminProof, ClientKind, EventEnvelope, HelloRequest, HelloResponse, MAX_FRAME_BYTES,
     ProtocolVersion, from_json_str_strict,
 };
-use unleash_store::{DaemonShutdownPhase, DaemonStateRow, StoreConfig, UnleashStore};
+use unleash_store::{
+    DaemonShutdownPhase, DaemonStateRow, StoreConfig, StoreOpenFailure, UnleashStore,
+};
 
 use crate::auth::AdministrativeAuthVerifier;
 use crate::config::{DaemonConfig, StorageBackend};
@@ -377,6 +379,13 @@ impl UnleashDaemon {
     /// # Errors
     /// Retourne [`DaemonError`] si le moteur est indisponible, si le verrou OS échoue,
     /// si `data_root` touche `.claude/` ou si le store échoue.
+    ///
+    /// # Cancellation
+    ///
+    /// La tâche d'ouverture SQLite possède le verrou dès son lancement. Si
+    /// l'appelant abandonne l'ouverture ou la préparation de la reprise, le garde
+    /// attend la fin des emprunts du Store puis ferme son writer sur un thread
+    /// bloquant. Il libère le verrou une fois la fermeture confirmée.
     #[expect(
         clippy::too_many_lines,
         reason = "Séquence ordonnée de démarrage : chemins, verrou OS, store SQLite, recovery, socket IPC"
@@ -464,15 +473,13 @@ impl UnleashDaemon {
         apply_store_overrides(&mut store_cfg, &config);
 
         let diagnostic_config = store_cfg.clone();
-        let (lock, opened, boot_id) =
-            open_local_store(lock, store_cfg, |cfg| UnleashStore::open_classified(cfg).map(Arc::new))
-                .await?;
-        let opened = match opened {
-            Ok(opened) => opened,
-            Err(unleash_store::StoreOpenFailure {
-                stage: unleash_store::StoreOpenStage::ReadOnlyPreflight,
-                error: unleash_store::StoreError::StorageCorrupt(_),
-            }) => {
+        let opened = open_local_store(lock, store_cfg, |cfg| {
+            UnleashStore::open_classified(cfg).map(Arc::new)
+        })
+        .await?;
+        let (opened, boot_id) = match opened {
+            LocalStoreOpen::Writable(opened, boot_id) => (opened, boot_id),
+            LocalStoreOpen::Diagnostic(lock) => {
                 let handle = crate::diagnostic::start(
                     lock,
                     rdv_dir,
@@ -481,10 +488,6 @@ impl UnleashDaemon {
                 )
                 .await?;
                 return Ok(DaemonStartOutcome::Diagnostic(handle));
-            }
-            Err(failure) => {
-                let _ = tokio::task::spawn_blocking(move || drop(lock)).await;
-                return Err(DaemonError::Store(failure.error));
             }
         };
 
@@ -495,7 +498,7 @@ impl UnleashDaemon {
             admin_proof,
             listener: tokio_listener,
             socket_path,
-        } = prepare_local_recovery(opened, lock, boot_id, rdv_dir.clone()).await?;
+        } = prepare_local_recovery(opened, boot_id, rdv_dir.clone()).await?;
         let auth_verifier: Arc<dyn crate::auth::AuthVerifierPort> =
             Arc::new(AdministrativeAuthVerifier {
                 inner: Arc::clone(&config.auth_verifier),
@@ -629,25 +632,61 @@ impl UnleashDaemon {
     }
 }
 
-async fn open_local_store(
+enum LocalStoreOpen {
+    Writable(OpenedLocalStore, String),
+    Diagnostic(AuthorityLock),
+}
+
+struct OpenedLocalStore {
+    store: Arc<UnleashStore>,
+    lock: Arc<Mutex<AuthorityLock>>,
+    // Dropped after both references above if the blocking opener's result is abandoned.
+    owner: StoreShutdownJob,
+}
+
+impl OpenedLocalStore {
+    fn new(store: Arc<UnleashStore>, lock: AuthorityLock) -> Self {
+        let lock = Arc::new(Mutex::new(lock));
+        let owner = StoreShutdownJob {
+            store: Some(Arc::clone(&store)),
+            lock: Some(Arc::clone(&lock)),
+        };
+        Self { store, lock, owner }
+    }
+
+    fn close(self) -> Result<(), unleash_store::StoreError> {
+        drop(self.store);
+        drop(self.lock);
+        self.owner.run()
+    }
+}
+
+async fn open_local_store<F>(
     lock: AuthorityLock,
     mut config: StoreConfig,
-    open: impl FnOnce(StoreConfig) -> Result<Arc<UnleashStore>, unleash_store::StoreOpenFailure>
-    + Send
-    + 'static,
-) -> Result<
-    (AuthorityLock, Result<Arc<UnleashStore>, unleash_store::StoreOpenFailure>, String),
-    DaemonError,
-> {
-    let (opened, boot_id) = tokio::task::spawn_blocking(move || -> Result<_, DaemonError> {
+    open: F,
+) -> Result<LocalStoreOpen, DaemonError>
+where
+    F: FnOnce(StoreConfig) -> Result<Arc<UnleashStore>, StoreOpenFailure> + Send + 'static,
+{
+    tokio::task::spawn_blocking(move || {
         let boot_id = current_boot_identity()?.as_str().to_owned();
         config.owner_uid = effective_uid();
         config.boot_identity.clone_from(&boot_id);
-        Ok((open(config), boot_id))
+        match open(config) {
+            Ok(store) => {
+                let opened = OpenedLocalStore::new(store, lock);
+                Ok(LocalStoreOpen::Writable(opened, boot_id))
+            }
+            Err(StoreOpenFailure {
+                stage: unleash_store::StoreOpenStage::ReadOnlyPreflight,
+                error: unleash_store::StoreError::StorageCorrupt(_),
+            }) => Ok(LocalStoreOpen::Diagnostic(lock)),
+            Err(failure) => Err(DaemonError::Store(failure.error)),
+        }
     })
     .await
-    .map_err(|e| DaemonError::InvalidConfiguration(format!("Join error store open: {e}")))??;
-    Ok((lock, opened, boot_id))
+    .map_err(|e| DaemonError::InvalidConfiguration(format!("Join error store open: {e}")))?
 }
 
 struct LocalStartup {
@@ -660,25 +699,19 @@ struct LocalStartup {
 }
 
 async fn prepare_local_recovery(
-    store: Arc<UnleashStore>,
-    lock: AuthorityLock,
+    mut opened: OpenedLocalStore,
     boot_id: String,
     rdv_dir: PathBuf,
 ) -> Result<LocalStartup, DaemonError> {
-    let lock = Arc::new(Mutex::new(lock));
-    let mut owner = StoreShutdownJob {
-        store: Some(Arc::clone(&store)),
-        lock: Some(Arc::clone(&lock)),
-    };
     let result = async {
-        let preparing = Arc::clone(&store);
+        let preparing = Arc::clone(&opened.store);
         let recovery = tokio::spawn(async move {
             prepare_daemon_recovery(RecoveryEntryStore::Sqlite(&preparing), &boot_id).await
         })
         .await
         .map_err(|error| recovery_entry::join_error(&error))??;
 
-        let proof_lock = Arc::clone(&lock);
+        let proof_lock = Arc::clone(&opened.lock);
         let admin_proof = tokio::task::spawn_blocking(move || {
             let _held = proof_lock.lock().unwrap_or_else(PoisonError::into_inner);
             install_admin_proof(&rdv_dir)
@@ -688,7 +721,7 @@ async fn prepare_local_recovery(
             DaemonError::InvalidConfiguration("Génération du credential interrompue".into())
         })??;
 
-        let socket_lock = Arc::clone(&lock);
+        let socket_lock = Arc::clone(&opened.lock);
         let (listener, socket_path) = tokio::task::spawn_blocking(move || {
             let held = socket_lock.lock().unwrap_or_else(PoisonError::into_inner);
             prepare_socket_listener_blocking(&held)
@@ -705,10 +738,10 @@ async fn prepare_local_recovery(
     match result {
         Ok((recovery, admin_proof, listener, socket_path)) => {
             // La préparation du socket est acquise ; le coordinateur reprend le Store et son verrou.
-            drop(owner.store.take());
+            drop(opened.owner.store.take());
             Ok(LocalStartup {
-                store,
-                lock,
+                store: opened.store,
+                lock: opened.lock,
                 recovery,
                 admin_proof,
                 listener,
@@ -716,11 +749,12 @@ async fn prepare_local_recovery(
             })
         }
         Err(error) => {
-            drop(store);
-            tokio::task::spawn_blocking(move || owner.run())
+            tokio::task::spawn_blocking(move || opened.close())
                 .await
                 .map_err(|join| {
-                    DaemonError::InvalidConfiguration(format!("Join error startup store cleanup: {join}"))
+                    DaemonError::InvalidConfiguration(format!(
+                        "Join error startup store cleanup: {join}"
+                    ))
                 })??;
             Err(error)
         }
