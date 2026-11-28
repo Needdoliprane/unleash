@@ -61,7 +61,7 @@ impl RecoveryGate {
 }
 
 /// Fait entrer atomiquement le daemon en mode `recovering`, incrémente `daemon_epoch` si
-/// ce n'est pas le tout premier démarrage, crée un `daemon_instance_id` et journalise `DaemonRecoveryStarted`.
+/// ce n'est pas le tout premier démarrage, enregistre l'instance et journalise `DaemonRecoveryStarted`.
 ///
 /// # Errors
 /// Retourne [`DaemonError::Store`] si la transaction échoue.
@@ -70,89 +70,9 @@ pub fn enter_recovering_and_emit_event(
     boot_identity: &str,
     new_instance_id: DaemonInstanceId,
 ) -> Result<(DaemonStateRow, DaemonMode, EventEnvelope), DaemonError> {
-    let boot_owned = boot_identity.to_owned();
-    let id_gen = Arc::clone(&store.config().id_generator);
-    let event_uuid = id_gen.new_uuid();
-
-    let (row, prev_mode, env) =
-        store.execute_in_writer_tx(WriteCriticality::Critical, move |tx, now_ms| {
-            let mut row = read_daemon_state_row_tx(tx)?;
-            let prior_recovery_count: i64 = tx.query_row(
-                "SELECT COUNT(*) FROM events WHERE event_type = 'DaemonRecoveryStarted'",
-                [],
-                |r| r.get(0),
-            )?;
-
-            let prev_mode = row.mode;
-            let next_epoch = if prior_recovery_count > 0 {
-                row.daemon_epoch.next()
-            } else {
-                row.daemon_epoch
-            };
-            let next_rev = row.revision.next();
-
-            tx.execute(
-                "UPDATE daemon_state
-                 SET daemon_epoch = ?1,
-                     daemon_instance_id = ?2,
-                     boot_identity = ?3,
-                     mode = 'recovering',
-                     revision = ?4,
-                     started_at_ms = ?5
-                 WHERE singleton = 1",
-                rusqlite::params![
-                    i64::try_from(next_epoch.as_u64()).unwrap_or(1),
-                    new_instance_id.to_string(),
-                    boot_owned,
-                    i64::try_from(next_rev.as_u64()).unwrap_or(1),
-                    now_ms.as_i64(),
-                ],
-            )?;
-
-            let mut payload = serde_json::Map::new();
-            payload.insert(
-                String::from("daemon_epoch"),
-                serde_json::Value::from(next_epoch.as_u64()),
-            );
-            payload.insert(
-                String::from("daemon_instance_id"),
-                serde_json::Value::String(new_instance_id.to_string()),
-            );
-            payload.insert(
-                String::from("previous_mode"),
-                serde_json::Value::String(prev_mode.to_string()),
-            );
-
-            let env = insert_system_event_tx(
-                tx,
-                event_uuid,
-                row.stream_id,
-                "daemon",
-                row.authority_generation.as_uuid(),
-                next_rev,
-                0,
-                "DaemonRecoveryStarted",
-                None,
-                &format!("uid:{}", row.owner_uid),
-                event_uuid,
-                EventCausationKind::External,
-                &new_instance_id.to_string(),
-                payload,
-                Sensitivity::Public,
-                now_ms,
-            )?;
-
-            row.daemon_epoch = next_epoch;
-            row.daemon_instance_id = new_instance_id;
-            row.boot_identity = boot_owned;
-            row.mode = DaemonMode::Recovering;
-            row.revision = next_rev;
-            row.started_at_ms = now_ms;
-
-            Ok((row, prev_mode, env))
-        })?;
-
-    Ok((row, prev_mode, env))
+    store
+        .enter_daemon_recovery(boot_identity, new_instance_id)
+        .map_err(DaemonError::Store)
 }
 
 /// Classifie les baux, actions en vol, invocations et processus après redémarrage puis
