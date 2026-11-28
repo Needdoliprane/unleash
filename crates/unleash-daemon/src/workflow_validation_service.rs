@@ -1,14 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Validation syntaxique locale des brouillons avec le catalogue v1 vide (REQ-COMP-002).
+//! Validation locale des brouillons v1 (REQ-COMP-002 et REQ-COMP-004).
 
 use std::sync::Arc;
 
 use serde::de::IgnoredAny;
-use serde_json::{Value, json};
+use serde_json::Value;
 use unleash_domain::{ProjectId, Revision, Sha256Digest};
+use unleash_harness::{
+    ast::{Binding, decode},
+    compiler::{CompilationDiagnostic, CompileWorkflowError, compile_workflow},
+    profile::Profile,
+};
 use unleash_protocol::{
     CommandEnvelope, ErrorCode, IpcError, ReasonCode, ReceiptState, RetryClass,
-    ValidateWorkflowDraftPayload, WorkflowValidationProjection, canonicalize_to_vec,
+    ValidateWorkflowDraftPayload, WorkflowValidationProjection,
     workflow_validation::{
         WorkflowCatalogueSnapshotRef, WorkflowDiagnosticSeverity, WorkflowValidationDiagnostic,
         WorkflowValidationProfile, WorkflowValidationStatus,
@@ -16,12 +21,14 @@ use unleash_protocol::{
 };
 use unleash_store::{
     AggregateKind, CommandMutation, CommitCommandRequest, CommitOutcome, StoreError, UnleashStore,
+    WorkflowValidationRegistryEntry,
 };
 
 use crate::auth::AuthenticatedSession;
 use crate::error::store_error_to_ipc_error;
+use crate::workflow_validation_catalogue::{empty_manifest, resolve_local};
 
-/// Engage un rapport syntaxique ou rejoue le reçu dans la portée de la session autorisée.
+/// Engage le rapport ou rejoue son reçu dans la portée de la session autorisée.
 pub(crate) async fn commit(
     store: Arc<UnleashStore>,
     session: AuthenticatedSession,
@@ -110,14 +117,17 @@ fn prepare_report(
             command_id: Some(envelope.command_id),
         });
     }
-    let catalogue_manifest_jcs =
-        resolve_catalogue(store, session, project, payload.catalogue_snapshot_ref)?;
-    // La passe syntaxique lit tout le JSON sans convertir ses valeurs ni valider le DSL.
-    let Err(error) = serde_json::from_str::<IgnoredAny>(&draft.text) else {
-        return Err(capability_unavailable(
-            "Les passes de validation du workflow après lecture JSON sont indisponibles",
-        ));
-    };
+    let PreparedValidation {
+        catalogue_manifest_jcs,
+        profile,
+        diagnostic,
+    } = prepare_validation(
+        store,
+        session,
+        project,
+        payload.catalogue_snapshot_ref,
+        &draft.text,
+    )?;
 
     let report = WorkflowValidationProjection {
         schema_version: 1,
@@ -131,22 +141,9 @@ fn prepare_report(
             digest: Sha256Digest::from_bytes(&catalogue_manifest_jcs),
         },
         compiler_version: env!("CARGO_PKG_VERSION").to_owned(),
-        workflow_profile: None,
+        workflow_profile: profile,
         status: WorkflowValidationStatus::Invalid,
-        diagnostics: vec![WorkflowValidationDiagnostic {
-            code: "InvalidSyntax".to_owned(),
-            severity: WorkflowDiagnosticSeverity::Error,
-            pointer: String::new(),
-            message: format!(
-                "Syntaxe JSON invalide à la ligne {}, colonne {}.",
-                error.line(),
-                error.column()
-            ),
-            rule: None,
-            source_span_ref: None,
-            related_node_ids: None,
-            suggestion: None,
-        }],
+        diagnostics: vec![diagnostic],
         diagnostics_truncated: false,
         bounds: None,
         required_capabilities: None,
@@ -158,39 +155,143 @@ fn prepare_report(
     })
 }
 
-fn resolve_catalogue(
+struct PreparedValidation {
+    catalogue_manifest_jcs: Vec<u8>,
+    profile: Option<WorkflowValidationProfile>,
+    diagnostic: WorkflowValidationDiagnostic,
+}
+
+fn prepare_validation(
     store: &UnleashStore,
     session: &AuthenticatedSession,
     project: ProjectId,
     reference: Option<WorkflowCatalogueSnapshotRef>,
-) -> Result<Vec<u8>, StoreError> {
-    // Ce manifeste v1 n'épingle aucune référence de registre ou d'opération.
-    let supported = canonicalize_to_vec(&json!({
-        "schema_version": 1,
-        "profiles": [WorkflowValidationProfile::V1],
-    }))?;
+    text: &str,
+) -> Result<PreparedValidation, StoreError> {
     if let Some(reference) = reference {
         let retained = store.read_workflow_validation_catalogue_manifest(
             project,
             reference,
             session.allowed_projects.as_ref(),
         )?;
-        if retained != supported {
+        if retained != empty_manifest()? {
             return Err(capability_unavailable(
                 "Le manifeste retenu ne correspond pas au catalogue v1 vide pris en charge",
             ));
         }
-        return Ok(retained);
+        return validate_syntax(text, retained);
     }
-    if !store
-        .read_workflow_validation_registry_entries(project)?
-        .is_empty()
-    {
+    let entries = store.read_workflow_validation_registry_entries(project)?;
+    if entries.is_empty() {
+        return validate_syntax(text, empty_manifest()?);
+    }
+    validate_output_types(store, &entries, text)
+}
+
+fn validate_syntax(
+    text: &str,
+    catalogue_manifest_jcs: Vec<u8>,
+) -> Result<PreparedValidation, StoreError> {
+    // La passe syntaxique lit tout le JSON sans convertir ses valeurs ni valider le DSL.
+    let Err(error) = serde_json::from_str::<IgnoredAny>(text) else {
         return Err(capability_unavailable(
-            "La résolution des entrées du registre de validation est indisponible",
+            "Les passes de validation du workflow après lecture JSON sont indisponibles",
+        ));
+    };
+    Ok(PreparedValidation {
+        catalogue_manifest_jcs,
+        profile: None,
+        diagnostic: error_diagnostic(
+            "InvalidSyntax",
+            String::new(),
+            format!(
+                "Syntaxe JSON invalide à la ligne {}, colonne {}.",
+                error.line(),
+                error.column()
+            ),
+            None,
+        ),
+    })
+}
+
+fn validate_output_types(
+    store: &UnleashStore,
+    entries: &[WorkflowValidationRegistryEntry],
+    text: &str,
+) -> Result<PreparedValidation, StoreError> {
+    let bytes = text.as_bytes();
+    let definition = decode(bytes).map_err(|_| {
+        capability_unavailable("La validation sur catalogue exige une définition v1 décodable")
+    })?;
+    if definition.profile() != Profile::V1 {
+        return Err(capability_unavailable(
+            "La validation sur catalogue est disponible pour le profil v1",
         ));
     }
-    Ok(supported)
+    let roles = definition
+        .bindings()
+        .map(|(_, binding)| match binding {
+            Binding::Fixed { role } => Ok(role),
+            Binding::Late { .. } => Err(capability_unavailable(
+                "La résolution des liaisons tardives est indisponible",
+            )),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let catalogue = resolve_local(store, entries, roles)?;
+    let (pointer, producer, message) = match compile_workflow(bytes, &catalogue.documents) {
+        Err(CompileWorkflowError::Diagnostic(
+            CompilationDiagnostic::IncompatibleResultStatus { pointer, producer, .. },
+        )) => (
+            pointer,
+            producer,
+            "La comparaison de la garde est incompatible avec le statut textuel.",
+        ),
+        Err(CompileWorkflowError::Diagnostic(
+            CompilationDiagnostic::IncompatibleResultOutput { pointer, producer, .. },
+        )) => (
+            pointer,
+            producer,
+            "La comparaison de la garde est incompatible avec le type déclaré de la sortie.",
+        ),
+        Ok(_) => {
+            return Err(capability_unavailable(
+                "La validation des capacités nécessaires au workflow est indisponible",
+            ));
+        }
+        Err(_) => {
+            return Err(capability_unavailable(
+                "La passe de validation requise pour ce workflow est indisponible",
+            ));
+        }
+    };
+    Ok(PreparedValidation {
+        catalogue_manifest_jcs: catalogue.manifest_jcs,
+        profile: Some(WorkflowValidationProfile::V1),
+        diagnostic: error_diagnostic(
+            "IncompatibleOutput",
+            pointer,
+            message.to_owned(),
+            Some(vec![producer.as_str().to_owned()]),
+        ),
+    })
+}
+
+fn error_diagnostic(
+    code: &str,
+    pointer: String,
+    message: String,
+    related_node_ids: Option<Vec<String>>,
+) -> WorkflowValidationDiagnostic {
+    WorkflowValidationDiagnostic {
+        code: code.to_owned(),
+        severity: WorkflowDiagnosticSeverity::Error,
+        pointer,
+        message,
+        rule: None,
+        source_span_ref: None,
+        related_node_ids,
+        suggestion: None,
+    }
 }
 
 fn capability_unavailable(message: &str) -> StoreError {
