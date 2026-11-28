@@ -7,8 +7,10 @@
 
 use serde_json::{Value, json};
 use unleash_domain::Sha256Digest;
-use unleash_harness::ast::{NodeKind, decode};
-use unleash_harness::compiler::compile_workflow;
+use unleash_harness::ast::{GuardOp, NodeKind, decode};
+use unleash_harness::compiler::{
+    CompilationDiagnostic, CompileWorkflowError, ResultOutputType, compile_workflow,
+};
 use unleash_harness::contract::{SchemaCheck, SchemaVerdict, evaluate_schema_rule};
 use unleash_harness::profile::Profile;
 
@@ -36,11 +38,9 @@ fn catalogue_document(bytes: &[u8]) -> Value {
     serde_json::from_slice(bytes).expect("document du catalogue de fixture")
 }
 
-#[test]
-fn merge_only_normalization_ignores_object_key_order() {
-    assert_ne!(MERGE_ONLY, MERGE_ONLY_JCS);
+fn merge_only_catalogue() -> [(Value, Value); 2] {
     // Chaque entrée associe le rôle de la fixture à son entry_skill exact.
-    let catalogue = [
+    [
         (
             catalogue_document(include_bytes!("../../../.claude/examples/role.json")),
             catalogue_document(include_bytes!("../../../.claude/examples/skill.json")),
@@ -53,7 +53,13 @@ fn merge_only_normalization_ignores_object_key_order() {
                 "../../../.claude/examples/integration-skill.json"
             )),
         ),
-    ];
+    ]
+}
+
+#[test]
+fn merge_only_normalization_ignores_object_key_order() {
+    assert_ne!(MERGE_ONLY, MERGE_ONLY_JCS);
+    let catalogue = merge_only_catalogue();
     let original =
         compile_workflow(MERGE_ONLY, &catalogue).expect("compiler la fixture Dev → Merge");
     let reordered =
@@ -172,4 +178,240 @@ fn numeric_skill_input_preserves_value_across_json_spellings() {
         Sha256Digest::from_bytes(canonical.as_bytes())
     );
     assert_eq!(decimal_result, integer_result);
+}
+
+const MERGE_STATUS: &str = "/results/merge/status";
+
+fn merge_only_with_completion_guard(guard: Value) -> Vec<u8> {
+    let mut draft = catalogue_document(MERGE_ONLY);
+    *draft
+        .pointer_mut("/completion/success_when")
+        .expect("garde de fin de la fixture") = guard;
+    serde_json::to_vec(&draft).expect("brouillon avec garde de fin")
+}
+
+#[test]
+fn t_f006_004_compile_accepts_textual_result_status() {
+    let catalogue = merge_only_catalogue();
+    for guard in [
+        json!({"op": "eq", "path": MERGE_STATUS, "value": "succeeded"}),
+        json!({"op": "in", "path": MERGE_STATUS, "values": ["succeeded", "failed"]}),
+        json!({"op": "exists", "path": MERGE_STATUS}),
+    ] {
+        let compiled = compile_workflow(&merge_only_with_completion_guard(guard), &catalogue)
+            .expect("compiler la garde de statut textuel");
+        assert_eq!(compiled.profile, Profile::V1);
+        assert!(compiled.diagnostics.is_empty());
+    }
+}
+
+#[test]
+fn t_f006_004_compile_rejects_incompatible_result_status() {
+    let catalogue = merge_only_catalogue();
+    for (expected_pointer, expected_operator, guard) in [
+        (
+            "/completion/success_when/term/terms/0/path",
+            GuardOp::Eq,
+            json!({
+                "op": "not",
+                "term": {
+                    "op": "all",
+                    "terms": [{"op": "eq", "path": MERGE_STATUS, "value": 1}]
+                }
+            }),
+        ),
+        (
+            "/completion/success_when/path",
+            GuardOp::Lt,
+            json!({"op": "lt", "path": MERGE_STATUS, "value": 1}),
+        ),
+        (
+            "/completion/success_when/path",
+            GuardOp::Ne,
+            json!({"op": "ne", "path": MERGE_STATUS, "value": false}),
+        ),
+        (
+            "/completion/success_when/terms/1/path",
+            GuardOp::In,
+            json!({
+                "op": "any",
+                "terms": [
+                    {"op": "exists", "path": MERGE_STATUS},
+                    {"op": "in", "path": MERGE_STATUS, "values": [1, 2]}
+                ]
+            }),
+        ),
+    ] {
+        let result =
+            compile_workflow(&merge_only_with_completion_guard(guard), &catalogue).map(|_| ());
+        assert!(
+            matches!(
+                &result,
+                Err(CompileWorkflowError::Diagnostic(
+                    CompilationDiagnostic::IncompatibleResultStatus {
+                        pointer,
+                        producer,
+                        operator,
+                    },
+                )) if pointer == expected_pointer && producer.as_str() == "merge"
+                    && *operator == expected_operator
+            ),
+            "diagnostic attendu pour {expected_operator:?} à {expected_pointer}, reçu {result:?}"
+        );
+    }
+}
+
+#[test]
+fn t_f006_004_compile_contract_output_types_follow_the_last_sequence_child() {
+    let mut catalogue = merge_only_catalogue();
+    let [(_, developer_skill), (_, integration_skill)] = &mut catalogue;
+    for (skill, schema_type) in [(developer_skill, "string"), (integration_skill, "integer")] {
+        let output_properties = skill
+            .pointer_mut("/output_schema/properties")
+            .and_then(Value::as_object_mut)
+            .expect("propriétés de sortie du skill de fixture");
+        assert!(
+            output_properties
+                .insert("verified_revision".to_owned(), json!({"type": schema_type}))
+                .is_none()
+        );
+    }
+    let original =
+        compile_workflow(MERGE_ONLY, &catalogue).expect("conserver la garde booléenne historique");
+    assert_eq!(original.normalized_bytes.as_slice(), MERGE_ONLY_JCS);
+
+    let path = "/results/develop/outputs/verified_revision";
+    let draft = merge_only_with_completion_guard(json!({"op": "eq", "path": path, "value": "7"}));
+    compile_workflow(&draft, &catalogue).expect("compiler la chaîne déclarée par develop");
+    let draft = merge_only_with_completion_guard(json!({"op": "eq", "path": path, "value": 7}));
+    assert_incompatible_output(
+        &compile_workflow(&draft, &catalogue).map(|_| ()),
+        "/completion/success_when/path",
+        "develop",
+        GuardOp::Eq,
+        ResultOutputType::String,
+    );
+
+    for (producer, path) in [
+        ("delivery", "/results/delivery/outputs/verified_revision"),
+        ("merge", "/results/merge/outputs/verified_revision"),
+    ] {
+        for op in ["lt", "eq"] {
+            let draft =
+                merge_only_with_completion_guard(json!({"op": op, "path": path, "value": 7}));
+            let result = compile_workflow(&draft, &catalogue).map(|_| ());
+            assert!(
+                result.is_ok(),
+                "garde entière {op} à {path}, reçu {result:?}"
+            );
+        }
+
+        let draft =
+            merge_only_with_completion_guard(json!({"op": "eq", "path": path, "value": "7"}));
+        assert_incompatible_output(
+            &compile_workflow(&draft, &catalogue).map(|_| ()),
+            "/completion/success_when/path",
+            producer,
+            GuardOp::Eq,
+            ResultOutputType::Integer,
+        );
+    }
+}
+
+fn assert_incompatible_output(
+    result: &Result<(), CompileWorkflowError>,
+    expected_pointer: &str,
+    expected_producer: &str,
+    expected_operator: GuardOp,
+    expected_type: ResultOutputType,
+) {
+    assert!(
+        matches!(
+            result,
+            Err(CompileWorkflowError::Diagnostic(
+                CompilationDiagnostic::IncompatibleResultOutput {
+                    pointer,
+                    producer,
+                    operator,
+                    expected,
+                },
+            )) if pointer == expected_pointer
+                && producer.as_str() == expected_producer
+                && *operator == expected_operator
+                && *expected == expected_type
+        ),
+        "diagnostic {expected_type:?} pour {expected_producer} à {expected_pointer}, reçu {result:?}"
+    );
+}
+
+#[test]
+fn t_f006_004_compile_contract_output_types_follow_nested_sequences_and_escaped_properties() {
+    let mut catalogue = merge_only_catalogue();
+    let [_, (_, integration_skill)] = &mut catalogue;
+    let properties = integration_skill
+        .pointer_mut("/output_schema/properties")
+        .and_then(Value::as_object_mut)
+        .expect("propriétés de sortie du skill d'intégration");
+    assert!(
+        properties
+            .insert(
+                "audit/result".to_owned(),
+                json!({"type": "object", "properties": {"tag~1": {"type": "null"}}}),
+            )
+            .is_none()
+    );
+    let mut draft = catalogue_document(MERGE_ONLY);
+    let steps = draft
+        .pointer_mut("/body/steps")
+        .and_then(Value::as_array_mut)
+        .expect("étapes de la fixture Dev → Merge");
+    let merge = steps.pop().expect("dernière étape de la fixture");
+    steps.push(json!({"id": "integration-phase", "kind": "sequence", "steps": [merge]}));
+
+    let mut compile = |guard| {
+        *draft
+            .pointer_mut("/completion/success_when")
+            .expect("garde de fin de la fixture") = guard;
+        let bytes = serde_json::to_vec(&draft).expect("sérialiser la séquence imbriquée");
+        compile_workflow(&bytes, &catalogue).map(|_| ())
+    };
+    let null_path = "/results/delivery/outputs/audit~1result/tag~01";
+    let bool_path = "/results/delivery/outputs/integrated";
+    let string_path = "/results/delivery/outputs/commit";
+    compile(json!({
+        "op": "all",
+        "terms": [
+            {"op": "exists", "path": null_path},
+            {"op": "eq", "path": null_path, "value": null},
+            {"op": "ne", "path": bool_path, "value": false},
+            {"op": "in", "path": string_path, "values": ["fixture-commit"]}
+        ]
+    }))
+    .expect("compiler les types déclarés de la séquence imbriquée");
+
+    for (guard, operator, expected) in [
+        (
+            json!({"op": "eq", "path": null_path, "value": "null"}),
+            GuardOp::Eq,
+            ResultOutputType::Null,
+        ),
+        (
+            json!({"op": "ne", "path": bool_path, "value": 0}),
+            GuardOp::Ne,
+            ResultOutputType::Boolean,
+        ),
+        (
+            json!({"op": "in", "path": string_path, "values": [false]}),
+            GuardOp::In,
+            ResultOutputType::String,
+        ),
+    ] {
+        assert_incompatible_output(
+            &compile(json!({"op": "not", "term": guard})),
+            "/completion/success_when/term/path",
+            "delivery",
+            operator,
+            expected,
+        );
+    }
 }

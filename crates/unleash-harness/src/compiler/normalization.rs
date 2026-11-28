@@ -1,15 +1,18 @@
 //! Compilation mécanique du sous-ensemble séquentiel v1 (REQ-COMP-007).
 
+use std::{collections::BTreeMap, fmt};
+
 use serde_json::{Number, Value};
 use thiserror::Error;
 use unleash_domain::Sha256Digest;
 
 use crate::ast::{
-    Binding, DecodeError, Definition, Node, NodeKind, NodeKindName, TaskType, decode,
+    Binding, DecodeError, Definition, GuardOp, Node, NodeKind, NodeKindName, TaskType, decode,
 };
 use crate::profile::Profile;
 use crate::values::{Identifier, Version, VersionRef};
 
+use super::result_types::{ResultOutputType, first_incompatible_result_guard};
 use super::{
     LocalReferenceDiagnostic, ResultVisibilityDiagnostic, validate_local_references,
     validate_result_visibility,
@@ -30,7 +33,7 @@ pub struct CompilationBounds {
     pub max_concurrent_action_executions: u64,
 }
 
-/// Diagnostic localisé des passes structurelles du compilateur.
+/// Diagnostic localisé des passes du compilateur.
 #[derive(Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CompilationDiagnostic {
@@ -38,6 +41,41 @@ pub enum CompilationDiagnostic {
     LocalReference(LocalReferenceDiagnostic),
     /// Lecture de résultat hors de sa portée.
     ResultVisibility(ResultVisibilityDiagnostic),
+    /// Comparaison incompatible avec le type textuel d'un statut de résultat.
+    IncompatibleResultStatus {
+        /// JSON Pointer du champ `path` dans la garde source.
+        pointer: String,
+        /// Nœud qui produit le résultat lu.
+        producer: Identifier,
+        /// Comparaison appliquée au statut.
+        operator: GuardOp,
+    },
+    /// Comparaison incompatible avec un type de sortie déclaré par le skill d'entrée.
+    IncompatibleResultOutput {
+        /// JSON Pointer du champ `path` dans la garde source.
+        pointer: String,
+        /// Nœud dont la garde lit le résultat.
+        producer: Identifier,
+        /// Comparaison appliquée à la sortie.
+        operator: GuardOp,
+        /// Type déclaré pour la valeur lue.
+        expected: ResultOutputType,
+    },
+}
+
+impl fmt::Display for CompilationDiagnostic {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let message = match self {
+            Self::LocalReference(_) | Self::ResultVisibility(_) => "référence ou portée invalide",
+            Self::IncompatibleResultStatus { .. } => {
+                "comparaison incompatible avec un statut de résultat textuel"
+            }
+            Self::IncompatibleResultOutput { .. } => {
+                "comparaison incompatible avec le type déclaré de la sortie"
+            }
+        };
+        write!(formatter, "{message} ({self:?})")
+    }
 }
 
 /// Valeur par défaut ajoutée au document pendant la normalisation.
@@ -93,7 +131,7 @@ pub enum CompileWorkflowError {
         task_type: Option<TaskType>,
     },
     /// Premier diagnostic localisé produit par une passe du compilateur.
-    #[error("référence ou portée invalide ({0:?})")]
+    #[error("{0}")]
     Diagnostic(CompilationDiagnostic),
     /// Version exacte de rôle indisponible.
     #[error("version de rôle absente du catalogue ({0:?})")]
@@ -119,13 +157,17 @@ pub enum CompileWorkflowError {
 /// `task` de type `execute_skill` ou `integrate`.
 ///
 /// Chaque paire du catalogue fournit le document exact d'un rôle résolu et
-/// celui de son `entry_skill` qualifié. Le typage des valeurs, l'éligibilité
-/// du catalogue et les droits relèvent des autres passes de validation.
+/// celui de son `entry_skill` qualifié. La garde de fin est contrôlée pour
+/// le statut natif et les types de sortie explicites `integer`, `boolean`,
+/// `string` et `null`. Une séquence exporte le schéma de son dernier enfant.
+/// Ce contrôle parcourt les propriétés déclarées des objets explicitement
+/// typés. Les types issus de références ou de compositions, l'éligibilité
+/// du catalogue et les droits relèvent d'autres passes.
 ///
 /// # Errors
 /// Retourne un refus typé pour une définition hors de ce sous-ensemble, une
-/// référence invalide, une entrée de catalogue indisponible ou incohérente,
-/// un dépassement de borne ou un échec de normalisation.
+/// référence ou un type de garde invalide, une entrée de catalogue indisponible
+/// ou incohérente, un dépassement de borne ou un échec de normalisation.
 pub fn compile_workflow(
     bytes: &[u8],
     catalogue: &[(Value, Value)],
@@ -147,11 +189,19 @@ pub fn compile_workflow(
         ));
     }
     let bounds = compilation_bounds(&definition)?;
+    let mut binding_schemas = BTreeMap::new();
     for (slot, binding) in definition.bindings() {
         let Binding::Fixed { role } = binding else {
             return Err(CompileWorkflowError::UnsupportedLateBinding(slot.clone()));
         };
-        resolve_role(role, catalogue)?;
+        let skill = resolve_role(role, catalogue)?;
+        if let Some(schema) = skill.get("output_schema") {
+            let _ = binding_schemas.insert(slot.as_str(), schema);
+        }
+    }
+    // Seuls les nœuds sequence/task sont admis ici. Leur garde est celle de fin.
+    if let Some(diagnostic) = first_incompatible_result_guard(&definition, &binding_schemas) {
+        return Err(CompileWorkflowError::Diagnostic(diagnostic));
     }
 
     // Le décodage strict a déjà contrôlé les clés et les limites structurelles.
@@ -302,10 +352,10 @@ fn compilation_bounds(definition: &Definition) -> Result<CompilationBounds, Comp
     })
 }
 
-fn resolve_role(
+fn resolve_role<'a>(
     role: &VersionRef,
-    catalogue: &[(Value, Value)],
-) -> Result<(), CompileWorkflowError> {
+    catalogue: &'a [(Value, Value)],
+) -> Result<&'a Value, CompileWorkflowError> {
     let mut candidates = catalogue.iter().filter(|(document, _)| {
         document.get("role_id").and_then(Value::as_str) == Some(role.id.as_str())
             && document.get("version").and_then(Value::as_u64) == Some(role.version.get())
@@ -319,7 +369,7 @@ fn resolve_role(
     if !entry_skill_matches(role_document, skill) {
         return Err(CompileWorkflowError::CatalogueMismatch(role.clone()));
     }
-    Ok(())
+    Ok(skill)
 }
 
 fn entry_skill_matches(role: &Value, skill: &Value) -> bool {
