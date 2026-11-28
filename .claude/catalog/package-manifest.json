@@ -14,7 +14,7 @@
     "cache/"
   ],
   "hash_algorithm": "sha256",
-  "source_tree_digest": "cdec0b4a0f9e3c047a8eeec434ba0ae6d92f3acf9b69d9c14c7d865213ce661f",
+  "source_tree_digest": "36b3818bea18f687ede6bae06c6c7f96303e2ac196251a28e1cc143ed5595526",
   "files": [
     {
       "path": "INDEX.md",
@@ -288,8 +288,8 @@
     },
     {
       "path": "architecture/adr/ADR-20-mysql-persistence.md",
-      "sha256": "8d34c7be020dd95a04eec1b8ce3608e5507b334b0f19f9cce41f60f25edf3c65",
-      "bytes": 5853,
+      "sha256": "9f04fd0806a790c1835b8abd8834fc83fa318b7415ca995b6df8072ba5f49f18",
+      "bytes": 6262,
       "media_type": "text/markdown"
     },
     {
