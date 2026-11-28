@@ -28,8 +28,9 @@ use unleash_action_broker::{
 };
 use unleash_browser::LocalInventorySearchPaths;
 use unleash_domain::{
-    ActionId, ActionState, ActorId, CommandId, DataLocality, DispatchId, MicrosAmount,
-    ProviderProbeId, ReceiptId, RequestId, ReservationId, Revision, Sha256Digest, TimestampMs,
+    ActionId, ActionState, ActorId, AdmissionClass, CommandId, DataLocality, DispatchId,
+    InvocationId, MicrosAmount, PoolId, ProviderProbeId, ReceiptId, RequestId, ReservationId,
+    Revision, Sha256Digest, TimestampMs,
 };
 use unleash_model_router::{
     ollama::{OllamaOutcome, OllamaStream},
@@ -50,19 +51,30 @@ use unleash_protocol::{
         owned_loopback_request_digest,
     },
 };
+use unleash_scheduler::{Decision, ExecutionUnit};
 use unleash_store::{
-    AdmissionCommit, AdmissionUnit, AggregateKind, BrokerActionReceipt, BrokerActionSnapshot,
-    BrokerAuthorizationCause, BrokerAuthorizationDecision, BrokerAuthorizationOutcome,
-    BrokerEvaluation, BrokerExecutor, BrokerPhase, BrokerPhaseRequest, CallerAuthority, CallerRole,
-    CommandMutation, CommitCommandRequest, ExecutionPoolSettings, LocalValidationStatus,
-    ManagedGenerationAdmission, ManagedGenerationObservation, ManagedProviderListener,
-    PLACEMENT_OBSERVER_PRINCIPAL, PolicyIsolationMode, PolicyScopeKind, ProviderProbeMandateChange,
+    AdmissionCommit, AdmissionEligibilityObservation, AdmissionUnit, AdmissionUrgency,
+    AggregateKind, BrokerActionReceipt, BrokerActionSnapshot, BrokerAuthorizationCause,
+    BrokerAuthorizationDecision, BrokerAuthorizationOutcome, BrokerEvaluation, BrokerExecutor,
+    BrokerPhase, BrokerPhaseRequest, CallerAuthority, CallerRole, CommandMutation,
+    CommitCommandRequest, ExecutionPoolSettings, LocalValidationStatus, ManagedGenerationAdmission,
+    ManagedGenerationObservation, ManagedProviderListener, PLACEMENT_OBSERVER_PRINCIPAL,
+    PolicyIsolationMode, PolicyScopeKind, PrepareObjectRequest, ProviderProbeMandateChange,
     ProviderProbeMandateIssue, ProviderServiceLaunchAttestation, ProviderServiceLaunchFingerprint,
-    ProviderServiceLaunchOutcome, ProviderServiceProcessIdentity, ReadEventsOutcome, SettingsPatch,
-    SettingsScopeKind, StoreConfig, StoreError, UnleashStore,
+    ProviderServiceLaunchOutcome, ProviderServiceProcessIdentity, PublishObjectReferenceRequest,
+    ReadEventsOutcome, SettingsPatch, SettingsScopeKind, StoreConfig, StoreError, UnleashStore,
+    WriteCriticality,
 };
 use unleash_testkit::{ManualClock, local_test_dir};
 use uuid::Uuid;
+
+#[expect(
+    dead_code,
+    clippy::unwrap_used,
+    reason = "The shared test fixture also covers executor kinds absent from this mixed queue"
+)]
+#[path = "../../../unleash-store/tests/common/admission_fixture.rs"]
+mod admission_fixture;
 
 const PROFILE_ID: Uuid = Uuid::from_u128(0xf012_0519);
 const OLLAMA_CHAT_OUTCOME_UNKNOWN: &str = "ollama_chat_outcome_unknown";
@@ -351,6 +363,157 @@ fn t_f012_015_staged_generation_is_admitted_and_read_back() -> TestResult {
     assert_probe_reservation_released(store, probe)?;
     assert!(store.execution_admission_snapshot(pool)?.active.is_empty());
     Ok(())
+}
+
+// T-F012-015 / AC-F012-015 / REQ-MODEL-015
+#[test]
+fn t_f012_managed_generation_keeps_higher_priority_candidate_in_mixed_queue() -> TestResult {
+    let fixture = StagedGenerationFixture::new()?;
+    let store = &fixture.store;
+    let probe = ProviderProbeId::from_uuid(fixture.command.aggregate_id);
+    let pool = store.global_execution_pool_id()?;
+    let (control, evidence) = observe_mixed_queue_control(store, pool)?;
+    let before = store.execution_admission_snapshot(pool)?;
+    let [candidate] = before.queued.as_slice() else {
+        return Err("only the control invocation should be visible before the handoff".into());
+    };
+    assert_eq!(candidate.unit, AdmissionUnit::Invocation(control));
+    assert_eq!(candidate.class, AdmissionClass::Control);
+    assert_eq!(candidate.eligibility_evidence, Some(evidence));
+    assert_eq!(before.consecutive_controls, 0);
+    assert!(!before.pool.admissions_frozen);
+    assert_eq!(before.pool.current_occupation, 0);
+    let waiting = mixed_queue_probe_state(store, probe)?;
+    assert_eq!(waiting.0, "queued");
+    assert_eq!(
+        waiting.1.as_deref(),
+        Some("provider_probe_transport_unqualified")
+    );
+    assert_eq!(waiting.2, 0);
+
+    let (admission, decision) = crate::execution_scheduler::schedule_managed_generation(
+        store,
+        &fixture.command,
+        &fixture.caller,
+        fixture.evidence,
+    )?;
+    assert!(
+        admission.is_none(),
+        "staged generation should yield to the observed control: {decision:?}"
+    );
+    let Decision::Admit(plan) = decision else {
+        return Err(format!("expected a control admission decision, got {decision:?}").into());
+    };
+    assert_eq!(plan.unit, ExecutionUnit::Control(control));
+    // One control turn with work pending proves the staged probe participated.
+    assert_eq!(plan.consecutive_controls_with_work, 1);
+
+    let after = store.execution_admission_snapshot(pool)?;
+    assert_eq!(after.token, before.token);
+    assert_eq!(after.queued, before.queued);
+    assert_eq!(after.consecutive_controls, 0);
+    assert_eq!(after.pool.current_occupation, 0);
+    assert!(after.active.is_empty());
+    assert_eq!(mixed_queue_probe_state(store, probe)?, waiting);
+    let effects: (i64, i64, i64, i64) = store.read_snapshot(|conn, _| {
+        Ok(conn.query_row(
+            "SELECT (SELECT count(*) FROM resource_leases WHERE resource_kind='execution'),
+                    (SELECT count(*) FROM capacity_reservations WHERE pool_id=?1),
+                    (SELECT count(*) FROM invocation_attempts),
+                    (SELECT count(*) FROM events
+                     WHERE event_type IN ('ProviderProbeAdmitted','InvocationAdmitted'))",
+            [pool.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )?)
+    })?;
+    assert_eq!(effects, (0, 0, 0, 0));
+    Ok(())
+}
+
+fn observe_mixed_queue_control(
+    store: &UnleashStore,
+    pool: PoolId,
+) -> TestResult<(InvocationId, Uuid)> {
+    const CONTROL_INVOCATION: u128 = 7;
+    const OBSERVER: &str = "admission-bench";
+
+    let control = InvocationId::from_u128(CONTROL_INVOCATION);
+    let evidence = admission_fixture::next_evidence();
+    let bytes = canonicalize_to_vec(&json!({
+        "schema_version": 1,
+        "invocation_id": control,
+        "executor": "fixture"
+    }))?;
+    let object_hash = Sha256Digest::from_bytes(&bytes);
+    let handle = store.prepare_object(PrepareObjectRequest {
+        object_hash,
+        byte_length: u64::try_from(bytes.len())?,
+        media_type: "application/json".to_owned(),
+        owner_kind: "evidence".to_owned(),
+        owner_id: evidence.to_string(),
+    })?;
+    store.write_prepared_object_bytes(&handle, &bytes)?;
+    store.publish_object_reference(PublishObjectReferenceRequest {
+        pin_id: handle.pin_id,
+        object_hash,
+        object_generation: handle.object_generation,
+        owner_kind: "evidence".to_owned(),
+        owner_id: evidence.to_string(),
+        source_field: "object_hash".to_owned(),
+    })?;
+    store.register_principal(OBSERVER, "system", "test:admission-bench")?;
+    let daemon = store.daemon_state()?;
+    store.execute_in_writer_tx(WriteCriticality::Critical, move |tx, now| {
+        tx.execute(
+            "INSERT INTO projects(project_id,name,weight,state,revision,created_at_ms)
+             VALUES (?1,'fixture',1,'active',0,?2)",
+            rusqlite::params![admission_fixture::PROJECT.to_string(), now.as_i64()],
+        )?;
+        admission_fixture::seed_invocation(
+            tx,
+            CONTROL_INVOCATION,
+            admission_fixture::PROJECT,
+            true,
+            object_hash,
+            &daemon,
+            now,
+        )
+    })?;
+    let snapshot = store.execution_admission_snapshot(pool)?;
+    let unit = AdmissionUnit::Invocation(control);
+    let candidate = snapshot
+        .queued
+        .iter()
+        .find(|candidate| candidate.unit == unit)
+        .ok_or("fixture control invocation is missing from the queue")?;
+    store.record_admission_eligibility(AdmissionEligibilityObservation {
+        evidence_id: evidence,
+        observer_principal_id: OBSERVER.to_owned(),
+        object_hash,
+        unit,
+        unit_revision: candidate.revision,
+        urgency: AdmissionUrgency::Ordinary,
+        source_revision: snapshot.source_revision,
+        authority_generation: snapshot.authority_generation,
+        daemon_epoch: snapshot.daemon_epoch,
+        valid_until: TimestampMs::new(store.config().clock.now_ms().as_i64() + 60_000),
+    })?;
+    Ok((control, evidence))
+}
+
+fn mixed_queue_probe_state(
+    store: &UnleashStore,
+    probe: ProviderProbeId,
+) -> TestResult<(String, Option<String>, i64, i64)> {
+    store
+        .read_snapshot(|conn, _| {
+            Ok(conn.query_row(
+                "SELECT state, wait_reason, fence, revision FROM provider_probes WHERE probe_id=?1",
+                [probe.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )?)
+        })
+        .map_err(Into::into)
 }
 
 #[test]
