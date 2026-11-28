@@ -14,7 +14,7 @@ use unleash_protocol::{
 
 use crate::workflow_activation::push_workflow_children;
 use crate::workflow_run_plan::{
-    RegistryScope, Role, VersionRef, read_document, registry_version, require_reference,
+    RegistryScope, RegistryVersion, Role, VersionRef, read_document, registry_version, require_reference,
 };
 use crate::{StoreConfig, StoreError};
 
