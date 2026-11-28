@@ -1150,7 +1150,7 @@ mod tests {
         scan.push(b"100644 49412001df8ca2164f25d9d3d2ac39a061cc024f 0\ta.txt\x00160")
             .unwrap();
         assert!(!scan.found());
-        scan.push(b"0000 49412001df8ca2164f25d9d3d2ac39a061cc024f 1\tvendor/lib\0")
+        scan.push(b"000 49412001df8ca2164f25d9d3d2ac39a061cc024f 1\tvendor/lib\0")
             .unwrap();
         assert!(scan.found());
 
