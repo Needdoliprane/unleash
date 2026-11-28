@@ -743,6 +743,9 @@ async fn t_f002_mysql_v4_lease_migration_resumes_after_committed_ddl() {
         .await
         .unwrap();
 
+    assert_functional_index_refused(&mut fixture, &options).await;
+    assert_eq!(read_v4_lease_fixture(&mut fixture).await, before);
+
     let mut migrated = MySqlProjectStore::connect(options, Arc::new(NoopCutpointObserver))
         .await
         .unwrap();
@@ -763,6 +766,34 @@ async fn t_f002_mysql_v4_lease_migration_resumes_after_committed_ddl() {
     assert_eq!(digest, target);
     assert_eq!(history, (V4_DIGEST.to_owned(), target, 2));
     migrated.shutdown().await.unwrap();
+}
+
+async fn assert_functional_index_refused(
+    fixture: &mut MySqlConnection,
+    options: &MySqlConnectOptions,
+) {
+    // MySQL represents a functional index part with a NULL COLUMN_NAME.
+    sqlx::raw_sql(
+        "ALTER TABLE resource_fences DROP INDEX fence_identity,
+         ADD UNIQUE INDEX fence_identity (authority_generation, kind_digest, key_digest, (last_fence + 1))",
+    )
+    .execute(&mut *fixture)
+    .await
+    .unwrap();
+    let extra_part =
+        MySqlProjectStore::connect(options.clone(), Arc::new(NoopCutpointObserver)).await;
+    assert!(matches!(
+        extra_part,
+        Err(StoreError::MigrationInterrupted { version: 5, detail })
+            if detail == "structure de resource_fences divergente (index)"
+    ));
+    sqlx::raw_sql(
+        "ALTER TABLE resource_fences DROP INDEX fence_identity,
+         ADD UNIQUE INDEX fence_identity (authority_generation, kind_digest, key_digest)",
+    )
+    .execute(fixture)
+    .await
+    .unwrap();
 }
 
 type RetainedV4Daemon = (

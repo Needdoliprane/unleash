@@ -2,7 +2,7 @@
 //!
 //! One server session owns the writer epoch for principal initialization, project
 //! creation, daemon recovery, and readback in a common authority stream. Schema
-//! version 4 requires a fresh fixture if an earlier experimental layout was used.
+//! version 5 upgrades a qualified V4 fixture and journals the creation of its lease tables.
 //! Each operation has a five-second monotonic I/O budget. An interrupted operation
 //! leaves the session unavailable until it is closed.
 

@@ -13,6 +13,8 @@ pub(super) const TABLES: [&str; 3] = [
     "resource_leases",
 ];
 const MIGRATION: &str = include_str!("v5_recovery_leases.sql");
+const ACTIVE_SLOT: &str = "if(field(state,'held','suspect','reconciling'),1,null)";
+const STATE_PRESENT: &str = "state<>''";
 
 pub(super) async fn qualify(
     connection: &mut MySqlConnection,
@@ -141,7 +143,7 @@ const JOURNAL: TableShape = TableShape {
         "target_digest char(71)! ascii_bin",
         "completed_steps tinyint unsigned!",
     ],
-    indexes: &["PRIMARY:0:version"],
+    indexes: &["PRIMARY:0:1:version"],
     expressions: &[],
     references: &[],
 };
@@ -158,8 +160,10 @@ const FENCES: TableShape = TableShape {
         "key_digest binary(32)? STORED GENERATED",
     ],
     indexes: &[
-        "PRIMARY:0:fence_row_id",
-        "fence_identity:0:authority_generation,kind_digest,key_digest",
+        "PRIMARY:0:1:fence_row_id",
+        "fence_identity:0:1:authority_generation",
+        "fence_identity:0:2:kind_digest",
+        "fence_identity:0:3:key_digest",
     ],
     expressions: &[
         ("key_digest", "unhex(sha2(resource_key,256))"),
@@ -189,17 +193,17 @@ const LEASES: TableShape = TableShape {
         "active_slot tinyint? STORED GENERATED",
     ],
     indexes: &[
-        "PRIMARY:0:lease_id",
-        "one_active_lease:0:authority_generation,kind_digest,key_digest,active_slot",
+        "PRIMARY:0:1:lease_id",
+        "one_active_lease:0:1:authority_generation",
+        "one_active_lease:0:2:kind_digest",
+        "one_active_lease:0:3:key_digest",
+        "one_active_lease:0:4:active_slot",
     ],
     expressions: &[
-        (
-            "active_slot",
-            "if(field(state,'held','suspect','reconciling'),1,null)",
-        ),
+        ("active_slot", ACTIVE_SLOT),
         ("key_digest", "unhex(sha2(resource_key,256))"),
         ("kind_digest", "unhex(sha2(resource_kind,256))"),
-        ("lease_state_present", "state<>''"),
+        ("lease_state_present", STATE_PRESENT),
         ("lease_ttl_positive", "ttl_ms>0"),
     ],
     references: &[
@@ -229,11 +233,12 @@ async fn verify_table(
         return Err(mismatch(shape, "colonnes"));
     }
     let indexes: Vec<String> = sqlx::query_scalar(
-        "SELECT CONCAT(INDEX_NAME, ':', NON_UNIQUE, ':', GROUP_CONCAT(
-                 IF(SUB_PART IS NULL AND COLLATION = 'A' AND INDEX_TYPE = 'BTREE'
-                    AND IS_VISIBLE = 'YES', COLUMN_NAME, '!') ORDER BY SEQ_IN_INDEX))
-         FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?
-         GROUP BY INDEX_NAME, NON_UNIQUE ORDER BY BINARY INDEX_NAME",
+        "SELECT CONCAT(s.INDEX_NAME, ':', s.NON_UNIQUE, ':', s.SEQ_IN_INDEX, ':',
+                 IF(s.EXPRESSION IS NULL AND s.COLUMN_NAME IS NOT NULL AND s.SUB_PART IS NULL
+                    AND s.COLLATION = 'A' AND s.INDEX_TYPE = 'BTREE' AND s.IS_VISIBLE = 'YES',
+                    s.COLUMN_NAME, '!'))
+         FROM information_schema.STATISTICS s WHERE s.TABLE_SCHEMA = DATABASE() AND s.TABLE_NAME = ?
+         ORDER BY BINARY s.INDEX_NAME, s.SEQ_IN_INDEX",
     )
     .bind(shape.name)
     .fetch_all(&mut *connection)
@@ -289,6 +294,15 @@ async fn verify_table(
 }
 
 fn matches_expression(observed: &str, expected: &str) -> bool {
+    // The 8.4 catalog can escape the delimiters themselves. Accept its exact two
+    // renderings for these definitions without unescaping bytes inside other literals.
+    match observed {
+        r"if(field(`state`,_utf8mb4\'held\',_utf8mb4\'suspect\',_utf8mb4\'reconciling\'),1,NULL)" => {
+            return expected == ACTIVE_SLOT;
+        }
+        r"(`state` <> _utf8mb4\'\')" => return expected == STATE_PRESENT,
+        _ => {}
+    }
     // MySQL quotes identifiers and annotates string literals with the column charset.
     let mut canonical = String::with_capacity(observed.len());
     let mut chars = observed.chars().peekable();
@@ -367,5 +381,11 @@ mod tests {
             r"(`state` = _utf8mb4'Hold\' A'' B_été')",
             r"state='Hold\' A'' B_été'"
         ));
+        assert!(matches_expression(
+            r"if(field(`state`,_utf8mb4\'held\',_utf8mb4\'suspect\',_utf8mb4\'reconciling\'),1,NULL)",
+            "if(field(state,'held','suspect','reconciling'),1,null)"
+        ));
+        assert!(matches_expression(r"(`state` <> _utf8mb4\'\')", "state<>''"));
+        assert!(!matches_expression(r"(`state` <> _utf8mb4\'_utf8mb4\')", "state<>''"));
     }
 }
