@@ -427,7 +427,42 @@ async fn t_f002_mysql_refuses_divergent_schema_without_writes() {
     .unwrap_or_else(|_| panic!("divergent schema refusal timed out"));
 }
 
-async fn open_empty_schema_fixture() -> (MySqlConnectOptions, MySqlConnection, MySqlProjectStore) {
+/// T-F002-005 / AC-F002-005 / REQ-PERSIST-005.
+#[tokio::test]
+#[ignore = "requires an empty, disposable TLS-enabled MySQL 8.4 fixture"]
+async fn t_f002_mysql_refuses_unpublished_current_schema() {
+    const DDL: &str = include_str!("../src/mysql/schema.sql");
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let (options, mut fixture) = open_empty_schema_observer().await;
+        let ledger = DDL.split_inclusive(";\n").next().unwrap();
+        let remaining = DDL.strip_prefix(ledger).unwrap();
+        for (ddl, table_count, reason) in [
+            (ledger, 1, "inventaire des tables"),
+            (remaining, 10, "identité absente ou multiple"),
+        ] {
+            sqlx::raw_sql(ddl).execute(&mut fixture).await.unwrap();
+            let tables = schema_tables(&mut fixture).await;
+            assert_eq!(tables.len(), table_count);
+            assert_eq!(schema_identity_count(&mut fixture).await, 0);
+
+            let refusal = refused_schema_open(&options).await;
+            let StoreError::InvariantViolation(detail) = &refusal else {
+                panic!("expected a schema invariant refusal, got {refusal}");
+            };
+            assert!(
+                detail.contains(reason),
+                "expected a schema refusal about {reason}, got {detail}"
+            );
+            assert_eq!(schema_tables(&mut fixture).await, tables);
+            assert_eq!(schema_identity_count(&mut fixture).await, 0);
+        }
+        fixture.close().await.unwrap();
+    })
+    .await
+    .unwrap_or_else(|_| panic!("unpublished schema refusal timed out"));
+}
+
+async fn open_empty_schema_observer() -> (MySqlConnectOptions, MySqlConnection) {
     let options = fixture_options();
     let mut fixture = MySqlConnection::connect_with(&options)
         .await
@@ -436,6 +471,11 @@ async fn open_empty_schema_fixture() -> (MySqlConnectOptions, MySqlConnection, M
         schema_tables(&mut fixture).await.is_empty(),
         "the schema fixture must start empty"
     );
+    (options, fixture)
+}
+
+async fn open_empty_schema_fixture() -> (MySqlConnectOptions, MySqlConnection, MySqlProjectStore) {
+    let (options, fixture) = open_empty_schema_observer().await;
     let store = MySqlProjectStore::connect(options.clone(), Arc::new(NoopCutpointObserver))
         .await
         .unwrap();
@@ -459,6 +499,13 @@ async fn schema_identity(fixture: &mut MySqlConnection) -> (i64, String, u64) {
     .fetch_one(fixture)
     .await
     .unwrap()
+}
+
+async fn schema_identity_count(fixture: &mut MySqlConnection) -> i64 {
+    sqlx::query_scalar("SELECT CAST(COUNT(*) AS SIGNED) FROM mysql_project_ledger")
+        .fetch_one(fixture)
+        .await
+        .unwrap()
 }
 
 async fn replace_fixture_digest(fixture: &mut MySqlConnection, from: &str, to: &str) {
@@ -492,19 +539,21 @@ async fn assert_schema_refused_without_writes(
     let identity = schema_identity(fixture).await;
     let rows = retained_schema_fixture_rows(fixture).await;
     assert_eq!(rows.len(), 1);
-    let refusal = match MySqlProjectStore::connect(options.clone(), Arc::new(NoopCutpointObserver))
-        .await
-    {
+    let refusal = refused_schema_open(options).await;
+    assert_eq!(refusal.reason_code(), Some(ReasonCode::InvariantViolation));
+    assert_eq!(schema_tables(fixture).await, tables);
+    assert_eq!(schema_identity(fixture).await, identity);
+    assert_eq!(retained_schema_fixture_rows(fixture).await, rows);
+}
+
+async fn refused_schema_open(options: &MySqlConnectOptions) -> StoreError {
+    match MySqlProjectStore::connect(options.clone(), Arc::new(NoopCutpointObserver)).await {
         Ok(unexpected) => {
             unexpected.shutdown().await.unwrap();
             panic!("the incompatible MySQL schema admitted a writer");
         }
         Err(error) => error,
-    };
-    assert_eq!(refusal.reason_code(), Some(ReasonCode::InvariantViolation));
-    assert_eq!(schema_tables(fixture).await, tables);
-    assert_eq!(schema_identity(fixture).await, identity);
-    assert_eq!(retained_schema_fixture_rows(fixture).await, rows);
+    }
 }
 
 async fn retained_schema_fixture_rows(
