@@ -146,6 +146,63 @@ fn t_f002_010_refuses_a_backup_with_incompatible_catalogue_before_restore_writes
 }
 
 #[test]
+fn t_f002_010_refuses_a_readable_source_with_incompatible_catalogue()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = local_test_dir("f002-010-incompatible-source")?;
+    let source = StoreConfig::new(dir.path().join("source"));
+    let target_root = dir.path().join("target");
+    let target = StoreConfig::new(&target_root);
+    let backup_dir = dir.path().join("backup");
+    let actor = "user:restore-fixture";
+    let store = UnleashStore::open(source.clone())?;
+    store.register_principal("fixture-restore", "user", actor)?;
+    let manifest = store.prepare_backup(PrepareBackupRequest {
+        destination_dir: backup_dir.clone(),
+        retention_tier: BackupRetentionTier::Manual,
+        coverage: "db_and_objects".to_owned(),
+    })?;
+    store.shutdown()?;
+
+    {
+        let conn = rusqlite::Connection::open(&source.db_path)?;
+        conn.execute_batch("CREATE TABLE different_source (id INTEGER PRIMARY KEY) STRICT;")?;
+        let authority: String = conn.query_row(
+            "SELECT authority_generation FROM daemon_state WHERE singleton = 1",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(authority, manifest.source_authority_generation.to_string());
+    }
+    assert!(UnleashStore::validate_backup(&backup_dir, &source)?.integrity_check_ok);
+    let source_bytes = std::fs::read(&source.db_path)?;
+    assert!(!target_root.try_exists()?);
+
+    let result = UnleashStore::restore_backup(
+        RestoreBackupRequest {
+            backup_dir,
+            target_data_root: target_root.clone(),
+            command_id: CommandId::from_u128(1),
+            actor_id: actor.to_owned(),
+            command_digest: unleash_protocol::canonical_sha256(&"restore-source-catalogue")?,
+            source_authority_generation: manifest.source_authority_generation,
+            source_db_unreadable: false,
+            source_db_path: Some(source.db_path.clone()),
+            source_artifacts_dir: Some(source.artifacts_dir),
+            neutralizer: Arc::new(EmptyExecutorNeutralizer),
+        },
+        target,
+    );
+
+    assert!(
+        matches!(result, Err(StoreError::SqliteSchemaMismatch(_))),
+        "la restauration de la source lisible au catalogue divergent a renvoyé {result:?}"
+    );
+    assert!(std::fs::read(&source.db_path)? == source_bytes);
+    assert!(!target_root.try_exists()?, "la cible doit rester absente");
+    Ok(())
+}
+
+#[test]
 fn t_f002_010_refuses_an_existing_target_with_incompatible_catalogue()
 -> Result<(), Box<dyn std::error::Error>> {
     let dir = local_test_dir("f002-010-incompatible-target")?;
