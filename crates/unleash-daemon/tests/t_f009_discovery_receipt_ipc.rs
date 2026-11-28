@@ -13,8 +13,9 @@ use unleash_protocol::{
     QueryEnvelope, ReasonCode, ReceiptState, canonicalize_to_vec,
 };
 use unleash_store::{
-    AggregateKind, CallerAuthority, CallerRole, CommandMutation, CommitCommandRequest, CommitOutcome,
-    StoreConfig, StoreError, SubjectKind, SubjectStatus, UnleashStore, WriteCriticality,
+    AggregateKind, CallerAuthority, CallerRole, CommandMutation, CommitCommandRequest,
+    CommitOutcome, StoreConfig, StoreError, SubjectKind, SubjectStatus, UnleashStore,
+    WriteCriticality,
 };
 use unleash_testkit::local_test_dir;
 use uuid::Uuid;
@@ -1328,8 +1329,8 @@ fn discovery_scope_actors(
         )
         .map_err(StoreError::from)
     })?;
-    let actor =
-        ActorId::new(subject_id).map_err(|error| StoreError::InvariantViolation(error.to_string()))?;
+    let actor = ActorId::new(subject_id)
+        .map_err(|error| StoreError::InvariantViolation(error.to_string()))?;
     assert_ne!(actor, operator);
     store.register_principal(operator.as_str(), "user", operator.as_str())?;
     let caller = CallerAuthority {
