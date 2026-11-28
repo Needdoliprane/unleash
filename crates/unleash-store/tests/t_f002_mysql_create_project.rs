@@ -291,6 +291,19 @@ async fn t_f002_mysql_store_rejects_parallel_writer() {
 #[tokio::test]
 #[ignore = "requires an empty, disposable TLS-enabled MySQL 8.4 fixture"]
 async fn t_f002_mysql_initializes_and_reopens_current_schema() {
+    async fn next_fence_id(fixture: &mut MySqlConnection) -> u64 {
+        let (_, ddl): (String, String) = sqlx::query_as("SHOW CREATE TABLE `resource_fences`")
+            .fetch_one(fixture)
+            .await
+            .unwrap();
+        ddl.lines()
+            .next_back()
+            .unwrap()
+            .split_ascii_whitespace()
+            .find_map(|option| option.strip_prefix("AUTO_INCREMENT="))
+            .map_or(1, |value| value.parse::<u64>().unwrap())
+    }
+
     tokio::time::timeout(Duration::from_secs(30), async {
         let (options, mut fixture, mut store) = open_empty_schema_fixture().await;
         let tables = schema_tables(&mut fixture).await;
@@ -303,6 +316,12 @@ async fn t_f002_mysql_initializes_and_reopens_current_schema() {
         else {
             panic!("expected a committed project before reopening the current schema");
         };
+        let initial_fence_id = next_fence_id(&mut fixture).await;
+        seed_recovery_leases(&mut fixture, &state).await;
+        assert!(
+            next_fence_id(&mut fixture).await > initial_fence_id,
+            "the resource_fences table counter must advance before reopening"
+        );
         store.shutdown().await.unwrap();
 
         let mut reopened = MySqlProjectStore::connect(options, Arc::new(NoopCutpointObserver))
