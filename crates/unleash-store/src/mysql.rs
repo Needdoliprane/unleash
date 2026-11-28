@@ -1,12 +1,14 @@
-//! Experimental `MySQL` store for the `CreateProject` transaction on a dedicated fixture schema.
+//! Experimental `MySQL` store on a dedicated fixture schema.
 //!
-//! The adapter owns one server session and uses a persisted writer epoch. Its schema
-//! and operations cover only this transaction and its typed readback.
+//! One server session owns the writer epoch for project creation, daemon recovery entry,
+//! and their readback in a common authority stream. Schema version 2 requires a fresh
+//! fixture if the earlier experimental layout was used.
 //! Each operation has a five-second monotonic I/O budget. An interrupted operation
 //! leaves the session unavailable until it is closed.
 
 mod command;
 mod projection;
+mod recovery;
 mod schema;
 
 use std::{sync::Arc, time::Duration};
@@ -15,13 +17,14 @@ use sqlx::mysql::MySqlConnectOptions;
 use sqlx::{Connection, MySqlConnection};
 use tokio::time::{Instant, timeout, timeout_at};
 use unleash_domain::{
-    ActorId, AuthorityGeneration, CommandId, ProjectId, Sequence, StreamId, TimestampMs,
+    ActorId, AuthorityGeneration, CommandId, DaemonInstanceId, DaemonMode, ProjectId, Sequence,
+    StreamId, TimestampMs,
 };
-use unleash_protocol::EventCursor;
+use unleash_protocol::{EventCursor, EventEnvelope, MAX_WIRE_REVISION};
 
 use crate::{
-    CommitCommandRequest, CommitOutcome, CutpointObserver, ProjectRecord, ReadEventsOutcome,
-    ReceiptInspectionOutcome, SnapshotProjection, StoreCutpoint, StoreError,
+    CommitCommandRequest, CommitOutcome, CutpointObserver, DaemonStateRow, ProjectRecord,
+    ReadEventsOutcome, ReceiptInspectionOutcome, SnapshotProjection, StoreCutpoint, StoreError,
 };
 
 const IO_BUDGET: Duration = Duration::from_secs(5);
@@ -38,17 +41,32 @@ pub struct MySqlProjectStore {
 enum WriterState {
     Ready,
     Unavailable,
-    CommitUnknown(CommandId),
+    CommitUnknown(CommitEffect),
+}
+
+enum CommitEffect {
+    Command(CommandId),
+    RecoveryEntry,
 }
 
 impl WriterState {
     fn ensure_ready(&self) -> Result<(), StoreError> {
+        if matches!(self, Self::Ready) {
+            Ok(())
+        } else {
+            Err(self.interruption("session indisponible"))
+        }
+    }
+
+    fn interruption(&self, operation: &str) -> StoreError {
         match *self {
-            Self::Ready => Ok(()),
-            Self::Unavailable => Err(unavailable("session indisponible")),
-            Self::CommitUnknown(command_id) => {
-                Err(StoreError::CommandCommitOutcomeUnknown { command_id })
+            Self::CommitUnknown(CommitEffect::Command(command_id)) => {
+                StoreError::CommandCommitOutcomeUnknown { command_id }
             }
+            Self::CommitUnknown(CommitEffect::RecoveryEntry) => {
+                unavailable("issue de l'engagement de récupération inconnue")
+            }
+            Self::Ready | Self::Unavailable => unavailable(operation),
         }
     }
 }
@@ -117,7 +135,65 @@ impl MySqlProjectStore {
         let params = command::CreateProject::validate(&request)?;
         self.cutpoints.hit(StoreCutpoint::C0BeforeCommandTx)?;
         let command_id = request.envelope.command_id;
-        let (cutpoints, lock_name, epoch) = (&self.cutpoints, self.lock_name.as_str(), self.epoch);
+        let cutpoints = Arc::clone(&self.cutpoints);
+        let outcome = self
+            .write_transaction(async |connection, state| {
+                let outcome = command::apply(connection, state, &request, &params).await?;
+                cutpoints.hit(StoreCutpoint::C1BeforeCommandCommit)?;
+                let effect = matches!(outcome, CommitOutcome::Committed(_))
+                    .then_some(CommitEffect::Command(command_id));
+                Ok((outcome, effect))
+            })
+            .await?;
+        drop(request);
+        cutpoints.hit(StoreCutpoint::C2AfterCommandCommit)?;
+        Ok(outcome)
+    }
+
+    /// Reads the daemon state retained in the fixture's authority ledger.
+    ///
+    /// # Errors
+    ///
+    /// Returns a storage error if the state cannot be read or is invalid.
+    pub async fn daemon_state(&mut self) -> Result<DaemonStateRow, StoreError> {
+        read_with_deadline(
+            &mut self.writer_state,
+            "délai de lecture de l'état daemon dépassé",
+            recovery::read_daemon_state(&mut self.connection),
+        )
+        .await
+    }
+
+    /// Commits the recovering state and its `DaemonRecoveryStarted` event together.
+    ///
+    /// The first entry keeps the initial daemon epoch. A later entry advances it.
+    ///
+    /// # Errors
+    ///
+    /// Returns a storage error if the entry cannot be committed or verified.
+    /// An unconfirmed commit makes this session unusable. Reconcile the instance
+    /// against the durable state and journal on a new connection before any retry.
+    pub async fn enter_daemon_recovery(
+        &mut self,
+        boot_identity: &str,
+        new_instance_id: DaemonInstanceId,
+    ) -> Result<(DaemonStateRow, DaemonMode, EventEnvelope), StoreError> {
+        self.write_transaction(async |connection, state| {
+            let outcome = recovery::enter(connection, state, boot_identity, new_instance_id).await?;
+            Ok((outcome, Some(CommitEffect::RecoveryEntry)))
+        })
+        .await
+    }
+
+    async fn write_transaction<T>(
+        &mut self,
+        apply: impl AsyncFnOnce(
+            &mut MySqlConnection,
+            &LedgerState,
+        ) -> Result<(T, Option<CommitEffect>), StoreError>,
+    ) -> Result<T, StoreError> {
+        self.writer_state.ensure_ready()?;
+        let (lock_name, epoch) = (self.lock_name.as_str(), self.epoch);
         let deadline = Instant::now() + IO_BUDGET;
         // Cancellation can leave the session mid-transaction even during BEGIN.
         self.writer_state = WriterState::Unavailable;
@@ -129,12 +205,10 @@ impl MySqlProjectStore {
                 .map_err(|_| unavailable("ouverture de transaction"))?;
             let applied = async {
                 let state = lock_state(&mut tx, lock_name, epoch).await?;
-                let outcome = command::apply(&mut tx, &state, &request, &params).await?;
-                cutpoints.hit(StoreCutpoint::C1BeforeCommandCommit)?;
-                Ok::<_, StoreError>(outcome)
+                apply(&mut tx, &state).await
             }
             .await;
-            let outcome = match applied {
+            let (outcome, effect) = match applied {
                 Ok(outcome) => outcome,
                 Err(error) => {
                     tx.rollback()
@@ -147,30 +221,15 @@ impl MySqlProjectStore {
             if Instant::now() >= deadline {
                 return Err(unavailable("délai de transaction dépassé avant engagement"));
             }
-            if matches!(outcome, CommitOutcome::Committed(_)) {
-                self.writer_state = WriterState::CommitUnknown(command_id);
-                tx.commit()
-                    .await
-                    .map_err(|_| StoreError::CommandCommitOutcomeUnknown { command_id })?;
-            } else {
-                tx.commit()
-                    .await
-                    .map_err(|_| unavailable("fermeture du rejeu"))?;
-            }
+            self.writer_state = effect.map_or(WriterState::Unavailable, WriterState::CommitUnknown);
+            tx.commit()
+                .await
+                .map_err(|_| self.writer_state.interruption("fermeture du rejeu"))?;
             self.writer_state = WriterState::Ready;
-            cutpoints.hit(StoreCutpoint::C2AfterCommandCommit)?;
             Ok(outcome)
         })
         .await;
-        drop(request);
-        result.map_err(|_| match self.writer_state {
-            WriterState::CommitUnknown(command_id) => {
-                StoreError::CommandCommitOutcomeUnknown { command_id }
-            }
-            WriterState::Ready | WriterState::Unavailable => {
-                unavailable("délai de transaction dépassé")
-            }
-        })?
+        result.map_err(|_| self.writer_state.interruption("délai de transaction dépassé"))?
     }
 
     /// Inspects the command receipt for the exact actor and command.
@@ -297,6 +356,40 @@ async fn lock_state(
         });
     }
     Ok(state)
+}
+
+fn next_event_sequence(current: Sequence) -> Result<Sequence, StoreError> {
+    let current = current.as_u64();
+    // Event envelopes use the same exact JSON integer limit as wire revisions.
+    if current >= MAX_WIRE_REVISION {
+        return Err(StoreError::InvariantViolation(
+            "séquence MySQL saturée".into(),
+        ));
+    }
+    Ok(Sequence::new(current + 1))
+}
+
+async fn advance_event_sequence(
+    connection: &mut MySqlConnection,
+    state: &LedgerState,
+    sequence: Sequence,
+) -> Result<(), StoreError> {
+    let update = sqlx::query(
+        "UPDATE mysql_project_ledger SET last_sequence = ?
+         WHERE singleton = 1 AND writer_epoch = ? AND last_sequence = ?",
+    )
+    .bind(sequence.as_u64())
+    .bind(state.epoch)
+    .bind(state.cursor.sequence.as_u64())
+    .execute(connection)
+    .await
+    .map_err(|_| unavailable("mise à jour de la séquence"))?;
+    if update.rows_affected() != 1 {
+        return Err(StoreError::StaleFence {
+            message: "séquence ou époque MySQL divergente".into(),
+        });
+    }
+    Ok(())
 }
 
 fn unavailable(operation: &str) -> StoreError {

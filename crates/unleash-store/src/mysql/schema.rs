@@ -1,11 +1,11 @@
 use sqlx::mysql::{MySqlConnectOptions, MySqlSslMode};
 use sqlx::{ConnectOptions, MySqlConnection};
-use unleash_domain::Sha256Digest;
+use unleash_domain::{ClockPort, Sha256Digest};
 
 use super::unavailable;
-use crate::StoreError;
+use crate::{StoreError, SystemUtcClock};
 
-const VERSION: i64 = 1;
+const VERSION: i64 = 2;
 const SCHEMA: &str = include_str!("schema.sql");
 const TABLES: [&str; 4] = [
     "command_receipts",
@@ -89,14 +89,21 @@ async fn prepare_schema(connection: &mut MySqlConnection) -> Result<u64, StoreEr
             .execute(&mut *connection)
             .await
             .map_err(|_| interrupted())?;
+        #[cfg(unix)]
+        let owner_uid = rustix::process::geteuid().as_raw();
+        #[cfg(not(unix))]
+        let owner_uid = 0_u32;
         sqlx::query(
             "INSERT INTO mysql_project_ledger
              (singleton, schema_version, schema_digest, authority_generation,
-              stream_id, writer_epoch, last_sequence)
-             VALUES (1, ?, ?, UUID(), UUID(), 0, 0)",
+              stream_id, writer_epoch, last_sequence, owner_uid, daemon_epoch,
+              daemon_instance_id, boot_identity, daemon_mode, daemon_revision, daemon_started_at_ms)
+             VALUES (1, ?, ?, UUID(), UUID(), 0, 0, ?, 1, UUID(), UUID(), 'ready', 0, ?)",
         )
         .bind(VERSION)
         .bind(&expected)
+        .bind(owner_uid)
+        .bind(SystemUtcClock.now_ms().as_i64())
         .execute(&mut *connection)
         .await
         .map_err(|_| interrupted())?;
@@ -115,6 +122,7 @@ async fn prepare_schema(connection: &mut MySqlConnection) -> Result<u64, StoreEr
     .await
     .map_err(|_| unavailable("lecture du registre de schéma"))?
     .ok_or_else(interrupted)?;
+    // Earlier experimental layouts are refused before taking a writer epoch.
     if version != VERSION {
         return Err(StoreError::UnsupportedSchemaVersion {
             found: version,

@@ -1,14 +1,26 @@
 use sqlx::{Connection, MySqlConnection};
 use unleash_domain::{
-    ActorId, ClockPort, CommandId, ProjectId, Revision, Sequence, StreamId, TimestampMs,
+    ActorId, ClockPort, CommandId, DaemonInstanceId, ProjectId, Revision, Sequence, StreamId,
+    TimestampMs,
 };
-use unleash_protocol::{EventCausation, EventCursor, EventEnvelope};
+use unleash_protocol::{EventCausation, EventCausationKind, EventCursor, EventEnvelope};
 
-use super::{LedgerState, command, read_state, unavailable};
+use super::{LedgerState, command, read_state, recovery::RECOVERY_STARTED, unavailable};
 use crate::{
     EVENT_AND_INBOX_MIN_RETENTION_MS, ProjectRecord, ReadEventsOutcome, ReceiptInspectionOutcome,
     SnapshotProjection, StoreError, SystemUtcClock,
 };
+
+type EventRow = (
+    u64,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    String,
+);
 
 pub(super) async fn inspect_receipt(
     connection: &mut MySqlConnection,
@@ -124,8 +136,9 @@ async fn read_page(
             return Ok(resync(watermark, "curseur du journal dépassé"));
         }
     }
-    let rows: Vec<(u64, String, String, String)> = sqlx::query_as(
-        "SELECT sequence_number, event_id, causation_receipt_id, envelope_json
+    let rows: Vec<EventRow> = sqlx::query_as(
+        "SELECT sequence_number, event_id, event_type, project_id, command_id,
+                causation_receipt_id, causation_instance_id, envelope_json
          FROM events WHERE stream_id = ? AND sequence_number > ?
          ORDER BY sequence_number ASC LIMIT ?",
     )
@@ -136,23 +149,47 @@ async fn read_page(
     .await
     .map_err(|_| unavailable("lecture du journal"))?;
     let mut events = Vec::with_capacity(rows.len());
-    for (sequence, id, receipt, json) in rows {
-        let event: EventEnvelope = serde_json::from_str(&json)?;
-        if event.stream_id != stream
-            || event.sequence.as_u64() != sequence
-            || event.event_id.to_string() != id
-            || event.causation != EventCausation::from_command_receipt(receipt.parse()?)
-        {
-            return Err(StoreError::InvariantViolation(
-                "identité de l'événement MySQL divergente".into(),
-            ));
-        }
-        events.push(event);
+    for row in rows {
+        events.push(decode_event(row, state)?);
     }
     let cursor = events
         .last()
         .map_or(watermark, |event| EventCursor::new(stream, event.sequence));
     Ok(ReadEventsOutcome::Events { events, cursor })
+}
+
+fn decode_event(row: EventRow, state: &LedgerState) -> Result<EventEnvelope, StoreError> {
+    let (sequence, id, kind, project, command, receipt, instance, json) = row;
+    let event: EventEnvelope = serde_json::from_str(&json)?;
+    let cause = match (kind.as_str(), receipt, instance) {
+        ("ProjectCreated", Some(receipt), None) => {
+            Some(EventCausation::from_command_receipt(receipt.parse()?))
+        }
+        (RECOVERY_STARTED, None, Some(instance)) => Some(EventCausation {
+            kind: EventCausationKind::External,
+            id: instance.parse::<DaemonInstanceId>()?.to_string(),
+        }),
+        _ => None,
+    };
+    let project = project.map(|id| id.parse::<ProjectId>()).transpose()?;
+    let command = command.map(|id| id.parse::<CommandId>()).transpose()?;
+    let aggregate_id = project
+        .as_ref()
+        .map_or(state.authority_generation.as_uuid(), ProjectId::as_uuid);
+    if event.stream_id != state.cursor.stream_id
+        || event.sequence.as_u64() != sequence
+        || event.event_id.to_string() != id
+        || event.event_type != kind
+        || event.project_id != project
+        || event.command_id != command
+        || event.aggregate_id != aggregate_id
+        || cause.as_ref() != Some(&event.causation)
+    {
+        return Err(StoreError::InvariantViolation(
+            "identité de l'événement MySQL divergente".into(),
+        ));
+    }
+    Ok(event)
 }
 
 fn resync(watermark: EventCursor, reason: &str) -> ReadEventsOutcome {

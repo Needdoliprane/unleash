@@ -3,16 +3,16 @@ use serde::Deserialize;
 use serde_json::Value;
 use sqlx::MySqlConnection;
 use unleash_domain::{
-    ActorId, AuthorityGeneration, ClockPort, CommandId, ProjectId, ReceiptId, Revision, Sequence,
-    Sha256Digest, TimestampMs,
+    ActorId, AuthorityGeneration, ClockPort, CommandId, ProjectId, ReceiptId, Revision, Sha256Digest,
+    TimestampMs,
 };
 use unleash_protocol::{
     CommandReceipt, CommandReceiptInspection, EventCausation, EventCausationKind, EventCursor,
-    EventEnvelope, LineageStatus, MAX_WIRE_REVISION, ReceiptState, Sensitivity, canonical_sha256,
+    EventEnvelope, LineageStatus, ReceiptState, Sensitivity, canonical_sha256,
     compute_command_digest_v2,
 };
 
-use super::{LedgerState, unavailable};
+use super::{LedgerState, advance_event_sequence, next_event_sequence, unavailable};
 use crate::commands::ensure_creation_rev;
 use crate::{
     AggregateKind, CommandMutation, CommitCommandRequest, CommitOutcome,
@@ -219,17 +219,6 @@ async fn create_project(
     Ok(receipt)
 }
 
-fn next_event_sequence(current: Sequence) -> Result<Sequence, StoreError> {
-    let current = current.as_u64();
-    // Event envelopes use the same exact JSON integer limit as wire revisions.
-    if current >= MAX_WIRE_REVISION {
-        return Err(StoreError::InvariantViolation(
-            "séquence MySQL saturée".into(),
-        ));
-    }
-    Ok(Sequence::new(current + 1))
-}
-
 async fn persist_decision(
     connection: &mut MySqlConnection,
     state: &LedgerState,
@@ -276,7 +265,6 @@ async fn persist_decision(
     .await
     .map_err(|_| unavailable("insertion du reçu"))?;
 
-    let sequence = event.sequence.as_u64();
     sqlx::query(
         "INSERT INTO events
          (stream_id, sequence_number, event_id, event_type, project_id, actor_key, command_id,
@@ -284,7 +272,7 @@ async fn persist_decision(
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(event.stream_id.to_string())
-    .bind(sequence)
+    .bind(event.sequence.as_u64())
     .bind(event.event_id.to_string())
     .bind(&event.event_type)
     .bind(&id)
@@ -296,22 +284,7 @@ async fn persist_decision(
     .execute(&mut *connection)
     .await
     .map_err(|_| unavailable("insertion du journal"))?;
-    let update = sqlx::query(
-        "UPDATE mysql_project_ledger SET last_sequence = ?
-         WHERE singleton = 1 AND writer_epoch = ? AND last_sequence = ?",
-    )
-    .bind(sequence)
-    .bind(state.epoch)
-    .bind(state.cursor.sequence.as_u64())
-    .execute(connection)
-    .await
-    .map_err(|_| unavailable("mise à jour de la séquence"))?;
-    if update.rows_affected() != 1 {
-        return Err(StoreError::StaleFence {
-            message: "séquence ou époque MySQL divergente".into(),
-        });
-    }
-    Ok(())
+    advance_event_sequence(connection, state, event.sequence).await
 }
 
 pub(super) struct RetainedReceipt {
@@ -411,7 +384,9 @@ fn invalid_data(field: &str) -> StoreError {
 
 #[cfg(test)]
 mod tests {
-    use super::{Sequence, StoreError, next_event_sequence};
+    use unleash_domain::Sequence;
+
+    use super::{StoreError, next_event_sequence};
 
     #[test]
     fn event_sequence_stops_at_the_json_wire_limit() -> Result<(), StoreError> {
