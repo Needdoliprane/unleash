@@ -1938,27 +1938,24 @@ pub(crate) fn execute_restore_backup(
     let val = validate_backup_dir(&req.backup_dir, target_config)?;
 
     // Refuser l'ancienne lignée avant toute recherche de reçu ou allocation.
-    if target_config.db_path.exists() {
-        let connection =
-            Connection::open_with_flags(&target_config.db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-                .map_err(StoreError::from_rusqlite)?;
-        let active: Option<String> = connection
-            .query_row(
-                "SELECT authority_generation FROM daemon_state WHERE singleton = 1",
-                [],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(StoreError::from_rusqlite)?;
-        if let Some(active) = active {
-            let active = active.parse::<AuthorityGeneration>()?;
-            if active != req.source_authority_generation {
-                return Err(StoreError::StaleAuthorityGeneration {
-                    expected: active,
-                    actual: req.source_authority_generation,
-                    command_id: Some(req.command_id),
-                });
-            }
+    if target_config.db_path.try_exists()? {
+        let connection = Connection::open_with_flags(
+            &target_config.db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        schema::require_current(&connection)?;
+        let active: String = connection.query_row(
+            "SELECT authority_generation FROM daemon_state WHERE singleton = 1",
+            [],
+            |r| r.get(0),
+        )?;
+        let active = active.parse::<AuthorityGeneration>()?;
+        if active != req.source_authority_generation {
+            return Err(StoreError::StaleAuthorityGeneration {
+                expected: active,
+                actual: req.source_authority_generation,
+                command_id: Some(req.command_id),
+            });
         }
     }
     if req.target_data_root == req.backup_dir {
