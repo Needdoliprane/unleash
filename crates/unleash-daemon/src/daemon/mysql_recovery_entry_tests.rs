@@ -334,7 +334,7 @@ async fn t_f002_mysql_daemon_principal_collision_prevents_recovery_entry() {
         .unwrap_or_else(|_| panic!("failed to close fixture observer"));
 }
 
-async fn open_fixture() -> (MySqlConnectOptions, MySqlProjectStore, MySqlConnection) {
+pub(super) async fn open_fixture() -> (MySqlConnectOptions, MySqlProjectStore, MySqlConnection) {
     let url =
         std::env::var("UNLEASH_TEST_MYSQL_URL").unwrap_or_else(|_| panic!("fixture URL required"));
     let ca =

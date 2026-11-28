@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Private startup for the qualified MySQL fixture. The session stays with its socket owner.
 
+#[cfg(test)]
+mod shutdown_tests;
+
 use std::mem::ManuallyDrop;
 use std::os::unix::net::UnixListener as StdListener;
 use std::path::PathBuf;
