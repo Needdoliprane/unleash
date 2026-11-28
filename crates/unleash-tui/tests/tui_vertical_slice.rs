@@ -816,6 +816,96 @@ async fn t_f015_005_tui_client_connects_and_quits_without_stopping_daemon() {
         .expect("le daemon survit à la fermeture du client TUI");
 }
 
+#[tokio::test]
+async fn t_f015_001_worker_loads_startup_snapshot_once_per_session() {
+    let daemon = TuiFixtureDaemon::start();
+    let (cmd_tx, cmd_rx) = mpsc::channel(4);
+    let (upd_tx, mut upd_rx) = mpsc::channel(4);
+    let worker = run_backend_io_worker(Some(daemon.tui_config()), cmd_rx, upd_tx);
+
+    let driver = async move {
+        let connected = upd_rx.recv().await.expect("connexion du worker");
+        assert!(
+            matches!(connected, BackendUpdate::Connected { .. }),
+            "annonce de connexion attendue : {connected:?}"
+        );
+        let lineage = upd_rx.recv().await.expect("lignée du worker");
+        let BackendUpdate::Lineage {
+            authority_generation,
+        } = lineage
+        else {
+            panic!("lignée attendue : {lineage:?}");
+        };
+        assert_eq!(
+            authority_generation,
+            AuthorityGeneration::from_u128(0x3000_0001)
+        );
+
+        let snapshot = BackendCommand::ExecuteQuery {
+            operation: OperationName::GetStateSnapshot,
+        };
+        cmd_tx
+            .send(snapshot.clone())
+            .await
+            .expect("demande de snapshot");
+        let answer = upd_rx.recv().await.expect("réponse du snapshot");
+        let BackendUpdate::QueryAnswered {
+            operation: OperationName::GetStateSnapshot,
+            result,
+            watermark,
+        } = answer
+        else {
+            panic!("projection de snapshot attendue : {answer:?}");
+        };
+        assert_eq!(result, json!({ "overview": "ok", "active_jobs": 2 }));
+        assert_eq!(
+            watermark,
+            Some(EventCursor::new(
+                StreamId::from_u128(0x0202_0000_0000_0000_0000_0000_0000_0001),
+                Sequence::new(42),
+            ))
+        );
+
+        // Une autre lecture sert de barrière FIFO après le doublon.
+        cmd_tx.send(snapshot).await.expect("doublon de snapshot");
+        cmd_tx
+            .send(BackendCommand::ExecuteQuery {
+                operation: OperationName::GetOverview,
+            })
+            .await
+            .expect("lecture suivante");
+        let next = upd_rx.recv().await.expect("réponse de la lecture suivante");
+        assert!(
+            matches!(
+                next,
+                BackendUpdate::QueryResult {
+                    operation: OperationName::GetOverview,
+                    ..
+                }
+            ),
+            "la prochaine réponse doit être celle de GetOverview : {next:?}"
+        );
+
+        drop(cmd_tx);
+        assert!(
+            upd_rx.recv().await.is_none(),
+            "aucune autre réponse du worker"
+        );
+    };
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(worker, driver);
+    })
+    .await
+    .expect("échanges et fin du worker dans le délai");
+
+    let queries = daemon
+        .queries_received
+        .lock()
+        .expect("requêtes de la fixture");
+    assert_eq!(queries.as_slice(), ["GetStateSnapshot", "GetOverview"]);
+}
+
 struct CountingBackend {
     inner: TestBackend,
     draws: Arc<AtomicUsize>,
