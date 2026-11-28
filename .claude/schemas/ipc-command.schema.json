@@ -138,6 +138,18 @@
       "then": { "required": ["preferred_profile_ref"] },
       "else": { "properties": { "preferred_profile_ref": false } }
     },
+    "save_workflow_draft": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["text"],
+      "properties": {
+        "text": {
+          "type": "string",
+          "maxLength": 1048576,
+          "description": "Le daemon vérifie le plafond de 1 048 576 octets UTF-8 après décodage."
+        }
+      }
+    },
     "publish_workflow_version": {
       "type": "object",
       "additionalProperties": false,
@@ -771,6 +783,16 @@
               }
             }
           }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "command_type": { "const": "SaveWorkflowDraft" } } },
+      "then": {
+        "properties": {
+          "project_id": { "type": "string", "format": "uuid" },
+          "expected_revision": { "minimum": 1 },
+          "payload": { "$ref": "#/$defs/save_workflow_draft" }
         }
       }
     },
