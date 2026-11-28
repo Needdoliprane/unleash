@@ -287,6 +287,25 @@ fn apply_startup_state(
     Ok((authority_generation, daemon_epoch))
 }
 
+fn tx_upsert_principal(
+    tx: &Transaction<'_>,
+    principal_id: &str,
+    principal_kind: &str,
+    actor_id: &str,
+    now_ms: TimestampMs,
+) -> Result<(), StoreError> {
+    tx.execute(
+        "INSERT INTO principals (principal_id, principal_kind, actor_id, state, created_at_ms)
+         VALUES (?1, ?2, ?3, 'active', ?4)
+         ON CONFLICT(principal_id) DO UPDATE SET
+           principal_kind = excluded.principal_kind,
+           actor_id = excluded.actor_id",
+        rusqlite::params![principal_id, principal_kind, actor_id, now_ms.as_i64()],
+    )
+    .map_err(StoreError::from_rusqlite)?;
+    Ok(())
+}
+
 impl UnleashStore {
     /// Lit la préparation terminal et le watermark dans la même vue.
     /// # Errors
@@ -2137,6 +2156,25 @@ impl UnleashStore {
         })
     }
 
+    /// Initialise atomiquement le principal local et les observateurs internes avant la reprise.
+    ///
+    /// # Errors
+    /// Retourne [`StoreError`] si la transaction d'initialisation échoue.
+    pub fn initialize_daemon_principals(&self) -> Result<(), StoreError> {
+        let local_principal = format!("uid:{}", self.config.owner_uid);
+        self.writer
+            .submit_immediate_blocking(WriteCriticality::Normal, false, move |tx, now_ms| {
+                tx_upsert_principal(tx, &local_principal, "user", &local_principal, now_ms)?;
+                for observer in [
+                    crate::CONNECT_OBSERVER_PRINCIPAL,
+                    crate::INVENTORY_OBSERVER_PRINCIPAL,
+                ] {
+                    tx_upsert_principal(tx, observer, "system", observer, now_ms)?;
+                }
+                Ok(())
+            })
+    }
+
     /// Enregistre une entrée `principals` pour satisfaire les FKs lors des tests et de l'amorçage.
     ///
     /// # Errors
@@ -2152,16 +2190,7 @@ impl UnleashStore {
         let a_id = actor_id.to_owned();
         self.writer
             .submit_immediate_blocking(WriteCriticality::Normal, false, move |tx, now_ms| {
-                tx.execute(
-                    "INSERT INTO principals (principal_id, principal_kind, actor_id, state, created_at_ms)
-                     VALUES (?1, ?2, ?3, 'active', ?4)
-                     ON CONFLICT(principal_id) DO UPDATE SET
-                       principal_kind = excluded.principal_kind,
-                       actor_id = excluded.actor_id",
-                    rusqlite::params![p_id, p_kind, a_id, now_ms.as_i64()],
-                )
-                .map_err(StoreError::from_rusqlite)?;
-                Ok(())
+                tx_upsert_principal(tx, &p_id, &p_kind, &a_id, now_ms)
             })
     }
 
