@@ -19,7 +19,9 @@ fn divergent(detail: &str) -> StoreError {
     }
 }
 
-pub(super) async fn verify_legacy_events(connection: &mut MySqlConnection) -> Result<(), StoreError> {
+pub(super) async fn verify_legacy_events(
+    connection: &mut MySqlConnection,
+) -> Result<(), StoreError> {
     verify_table(connection, &events_shape(false)).await
 }
 
@@ -251,9 +253,7 @@ fn reservation_shape() -> Shape {
             "reservation_account:account_id:budget_accounts:account_id",
             "reservation_action:action_id:actions:action_id",
         ],
-        expressions: vec![
-            ("reservation_state_known", "state <> ''"),
-        ],
+        expressions: vec![("reservation_state_known", "state <> ''")],
     }
 }
 
@@ -292,7 +292,10 @@ fn events_shape(migrated: bool) -> Shape {
             "events_ibfk_3:causation_event_id:events:event_id",
         ],
         expressions: vec![
-            ("events_chk_1", "sequence_number BETWEEN 1 AND 9007199254740991"),
+            (
+                "events_chk_1",
+                "sequence_number BETWEEN 1 AND 9007199254740991",
+            ),
             ("events_chk_2", "json_valid(envelope_json)"),
         ],
     };
@@ -324,7 +327,9 @@ fn events_shape(migrated: bool) -> Shape {
             "event_causal_shape",
         )
     } else {
-        shape.keys.push("recovery_completion:0:stream_id,causation_event_id");
+        shape
+            .keys
+            .push("recovery_completion:0:stream_id,causation_event_id");
         (
             super::V4_SCHEMA,
             "REFERENCES events(stream_id, event_id),\n    CHECK (",
@@ -348,7 +353,8 @@ fn events_shape(migrated: bool) -> Shape {
 }
 
 async fn verify_table(connection: &mut MySqlConnection, shape: &Shape) -> Result<(), StoreError> {
-    let mismatch = |part: &str| divergent(&format!("structure de {} divergente ({part})", shape.name));
+    let mismatch =
+        |part: &str| divergent(&format!("structure de {} divergente ({part})", shape.name));
     let columns: Vec<String> = sqlx::query_scalar(
         "SELECT CONCAT(c.COLUMN_NAME, ' ', c.COLUMN_TYPE, IF(c.IS_NULLABLE = 'NO', '!', '?'),
                 CASE WHEN c.TABLE_NAME = 'events' AND c.COLUMN_NAME = 'envelope_json'
@@ -407,7 +413,10 @@ async fn verify_table(connection: &mut MySqlConnection, shape: &Shape) -> Result
     let expected: BTreeMap<_, _> = shape.expressions.iter().copied().collect();
     let mut observed: BTreeMap<_, _> = expressions.into_iter().collect();
     for (name, definition) in expected {
-        if !observed.remove(name).is_some_and(|actual| same_expression(&actual, definition)) {
+        if !observed
+            .remove(name)
+            .is_some_and(|actual| same_expression(&actual, definition))
+        {
             return Err(mismatch(name));
         }
     }
@@ -442,11 +451,12 @@ async fn verify_keys(connection: &mut MySqlConnection, shape: &Shape) -> Result<
     for ((name, non_unique), columns) in parts {
         let columns = columns.join(",");
         // InnoDB supplies the name of the legacy receipt-FK index.
-        let name = if shape.name == "events" && columns == "actor_key,command_id,causation_receipt_id" {
-            "receipt_fk_index"
-        } else {
-            &name
-        };
+        let name =
+            if shape.name == "events" && columns == "actor_key,command_id,causation_receipt_id" {
+                "receipt_fk_index"
+            } else {
+                &name
+            };
         actual.push(format!("{name}:{non_unique}:{columns}"));
     }
     let mut expected = shape.keys.clone();
@@ -478,30 +488,46 @@ fn tokens(mut sql: &str) -> Option<Vec<String>> {
     while !sql.trim_start().is_empty() {
         sql = sql.trim_start();
         if let Some(rest) = ["_utf8mb4", "_ascii"].into_iter().find_map(|prefix| {
-            sql.strip_prefix(prefix).filter(|tail| tail.starts_with('\'') || tail.starts_with("\\'"))
+            sql.strip_prefix(prefix)
+                .filter(|tail| tail.starts_with('\'') || tail.starts_with("\\'"))
         }) {
             sql = rest;
         }
-        if let Some(delimiter) = ["\\'", "'"].into_iter().find(|&delimiter| sql.starts_with(delimiter)) {
+        if let Some(delimiter) = ["\\'", "'"]
+            .into_iter()
+            .find(|&delimiter| sql.starts_with(delimiter))
+        {
             let (literal, tail) = sql.strip_prefix(delimiter)?.split_once(delimiter)?;
-            if !literal.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
+            if !literal
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'_')
+            {
                 return None;
             }
             result.push(format!("'{literal}'"));
             sql = tail;
         } else if let Some(quoted) = sql.strip_prefix('`') {
             let (identifier, tail) = quoted.split_once('`')?;
-            if identifier.is_empty() || !identifier.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
+            if identifier.is_empty()
+                || !identifier
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'_')
+            {
                 return None;
             }
             result.push(identifier.to_ascii_lowercase());
             sql = tail;
         } else if let Some(op) = ["<>", "<=", ">=", "(", ")", ",", "=", "<", ">"]
-            .into_iter().find(|&op| sql.starts_with(op)) {
+            .into_iter()
+            .find(|&op| sql.starts_with(op))
+        {
             result.push(op.to_owned());
             sql = sql.strip_prefix(op)?;
         } else {
-            let size = sql.bytes().take_while(|c| c.is_ascii_alphanumeric() || *c == b'_').count();
+            let size = sql
+                .bytes()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == b'_')
+                .count();
             if size == 0 {
                 return None;
             }

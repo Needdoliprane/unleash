@@ -2,8 +2,8 @@ use chrono::{DateTime, Utc};
 use serde_json::{Map, Value};
 use sqlx::MySqlConnection;
 use unleash_domain::{
-    ActionId, ClockPort, DaemonEpoch, DaemonInstanceId, DaemonMode, Revision, Sequence, TimestampMs,
-    transition_daemon_mode,
+    ActionId, ClockPort, DaemonEpoch, DaemonInstanceId, DaemonMode, Revision, Sequence,
+    TimestampMs, transition_daemon_mode,
 };
 use unleash_protocol::{
     EventCausation, EventCausationKind, EventEnvelope, MAX_WIRE_REVISION, Sensitivity,
@@ -313,7 +313,10 @@ pub(super) fn valid_started_envelope(
             .get("daemon_epoch")
             .and_then(Value::as_u64)
             .is_some_and(|epoch| (1..=MAX_WIRE_REVISION).contains(&epoch))
-        && event.payload.get("daemon_instance_id").and_then(Value::as_str)
+        && event
+            .payload
+            .get("daemon_instance_id")
+            .and_then(Value::as_str)
             == Some(event.causation.id.as_str())
         && event.payload_hash == canonical_sha256(&event.payload)?)
 }
@@ -381,8 +384,11 @@ async fn recovery_event(
         StoreError::InvariantViolation("horodatage de reprise MySQL invalide".into())
     })?;
     let (aggregate_id, aggregate_revision, sensitivity) = match &event {
-        RecoveryEvent::ActionUnknown { action_id, revision, .. } =>
-            (action_id.as_uuid(), *revision, Sensitivity::Project),
+        RecoveryEvent::ActionUnknown {
+            action_id,
+            revision,
+            ..
+        } => (action_id.as_uuid(), *revision, Sensitivity::Project),
         RecoveryEvent::Started { .. } | RecoveryEvent::Ready { .. } => (
             state.authority_generation.as_uuid(),
             state.revision,

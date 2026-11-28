@@ -148,7 +148,10 @@ async fn prepare_schema(connection: &mut MySqlConnection) -> Result<u64, StoreEr
         });
     }
     if version == 4 {
-        if tables.iter().any(|(name, _)| v6::TABLES.contains(&name.as_str())) {
+        if tables
+            .iter()
+            .any(|(name, _)| v6::TABLES.contains(&name.as_str()))
+        {
             return Err(interrupted());
         }
         v6::verify_legacy_events(connection).await?;

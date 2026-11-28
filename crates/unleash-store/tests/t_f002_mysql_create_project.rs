@@ -1163,7 +1163,8 @@ async fn assert_v4_history_survives_v6(
     );
     let v5_digest = Sha256Digest::from_bytes(v5_ddl.as_bytes()).as_prefixed_str();
     let v6_ddl = include_str!("../src/mysql/v6_recovery_actions.sql");
-    let v6_digest = Sha256Digest::from_bytes(format!("{v5_ddl}{v6_ddl}").as_bytes()).as_prefixed_str();
+    let v6_digest =
+        Sha256Digest::from_bytes(format!("{v5_ddl}{v6_ddl}").as_bytes()).as_prefixed_str();
     assert_v6_event_ddl_cut(fixture, &options, &v5_digest, &v6_digest).await;
     let (version, digest, epoch, retained, principal) = read_v4_lease_fixture(fixture).await;
     assert_eq!((version, digest, epoch), (5, v5_digest.clone(), 11));
@@ -1190,7 +1191,8 @@ async fn assert_v4_history_survives_v6(
 }
 
 async fn seed_v4_recovery_event(fixture: &mut MySqlConnection) -> EventEnvelope {
-    let (authority, stream, _, uid, epoch, instance, _, _, _, at) = read_v4_lease_fixture(fixture).await.3;
+    let (authority, stream, _, uid, epoch, instance, _, _, _, at) =
+        read_v4_lease_fixture(fixture).await.3;
     let id = uuid::Uuid::from_u128(0xf002_0d01);
     let timestamp = chrono::DateTime::from_timestamp_millis(at).unwrap();
     let payload = serde_json::Map::from_iter([
@@ -1211,7 +1213,10 @@ async fn seed_v4_recovery_event(fixture: &mut MySqlConnection) -> EventEnvelope 
         aggregate_revision: Revision::new(1),
         actor_ref: format!("uid:{uid}"),
         correlation_id: id,
-        causation: EventCausation { kind: EventCausationKind::External, id: instance.clone() },
+        causation: EventCausation {
+            kind: EventCausationKind::External,
+            id: instance.clone(),
+        },
         command_id: None,
         payload_hash: unleash_protocol::canonical_sha256(&payload).unwrap(),
         payload,
@@ -1243,7 +1248,10 @@ async fn assert_v6_legacy_event(
 ) {
     let (_, ready) = store.finish_daemon_recovery(legacy.event_id).await.unwrap();
     assert_eq!(
-        store.read_events(legacy.stream_id, Sequence::new(0), 3, None).await.unwrap(),
+        store
+            .read_events(legacy.stream_id, Sequence::new(0), 3, None)
+            .await
+            .unwrap(),
         ReadEventsOutcome::Events {
             cursor: EventCursor::new(ready.stream_id, ready.sequence),
             events: vec![legacy, ready.clone()],
@@ -1261,7 +1269,11 @@ async fn assert_v6_legacy_event(
         .execute(&mut *fixture)
         .await
         .unwrap_err();
-    assert!(duplicate.as_database_error().is_some_and(sqlx::error::DatabaseError::is_unique_violation));
+    assert!(
+        duplicate
+            .as_database_error()
+            .is_some_and(sqlx::error::DatabaseError::is_unique_violation)
+    );
     let wrong_parent = sqlx::query(copy)
         .bind(uuid::Uuid::from_u128(0xf002_0d03).to_string())
         .bind("ActionOutcomeUnknown")
@@ -1270,7 +1282,11 @@ async fn assert_v6_legacy_event(
         .execute(fixture)
         .await
         .unwrap_err();
-    assert!(wrong_parent.as_database_error().is_some_and(sqlx::error::DatabaseError::is_foreign_key_violation));
+    assert!(
+        wrong_parent
+            .as_database_error()
+            .is_some_and(sqlx::error::DatabaseError::is_foreign_key_violation)
+    );
 }
 
 async fn read_v6_history(fixture: &mut MySqlConnection) -> (String, String, u8) {
@@ -1695,7 +1711,9 @@ async fn t_f002_mysql_read_events_rejects_recovery_child_with_divergent_parent_t
     let mut reopened = MySqlProjectStore::connect(options, Arc::new(NoopCutpointObserver))
         .await
         .unwrap();
-    let result = reopened.read_events(stream, started.sequence, 1, None).await;
+    let result = reopened
+        .read_events(stream, started.sequence, 1, None)
+        .await;
     reopened.shutdown().await.unwrap();
     assert!(
         matches!(result, Err(StoreError::InvariantViolation(_))),

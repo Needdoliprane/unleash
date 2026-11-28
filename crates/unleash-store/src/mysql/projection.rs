@@ -245,7 +245,13 @@ fn decode_event(row: EventRow, state: &LedgerState) -> Result<EventEnvelope, Sto
                 return Err(recovery_parent_mismatch());
             };
             verify_recovery_parent(
-                &event, &parent, sequence, instance, document, parent_time_ms, state,
+                &event,
+                &parent,
+                sequence,
+                instance,
+                document,
+                parent_time_ms,
+                state,
             )?;
             Some(EventCausation {
                 kind: EventCausationKind::Event,
@@ -287,7 +293,9 @@ fn verified_action(
     state: &LedgerState,
 ) -> Result<ActionId, StoreError> {
     let mismatch = || {
-        StoreError::InvariantViolation("événement de classification d'action MySQL divergent".into())
+        StoreError::InvariantViolation(
+            "événement de classification d'action MySQL divergent".into(),
+        )
     };
     // The join supplies a revision only for this exact ID in the stream's authority.
     let revision = revision.ok_or_else(mismatch)?;
@@ -355,7 +363,10 @@ fn verify_recovery_parent(
         && (started.aggregate_id != child.aggregate_id
             || started.aggregate_revision.next() != child.aggregate_revision
             || child.aggregate_revision.as_u64() > MAX_WIRE_REVISION
-            || child.payload.get("daemon_instance_id").and_then(Value::as_str)
+            || child
+                .payload
+                .get("daemon_instance_id")
+                .and_then(Value::as_str)
                 != Some(instance.as_str())
             || child.payload.get("daemon_epoch").and_then(Value::as_u64)
                 != started.payload.get("daemon_epoch").and_then(Value::as_u64))
@@ -450,29 +461,30 @@ mod tests {
             owner_uid: 12,
         };
         let (mut started, mut child) = retained_events(&state, action, instance, start_id)?;
-        let read = |parent: &EventEnvelope, event: &EventEnvelope, durable_revision, parent_time| {
-            decode_event(
-                (
-                    4,
-                    event.event_id.to_string(),
-                    ACTION_UNKNOWN.to_owned(),
-                    None,
-                    None,
-                    None,
-                    None,
-                    Some(start_id.to_string()),
-                    Some(RECOVERY_STARTED.to_owned()),
-                    Some(3),
-                    Some(instance.to_string()),
-                    Some(serde_json::to_string(parent)?),
-                    Some(parent_time),
-                    serde_json::to_string(event)?,
-                    durable_revision,
-                    0,
-                ),
-                &state,
-            )
-        };
+        let read =
+            |parent: &EventEnvelope, event: &EventEnvelope, durable_revision, parent_time| {
+                decode_event(
+                    (
+                        4,
+                        event.event_id.to_string(),
+                        ACTION_UNKNOWN.to_owned(),
+                        None,
+                        None,
+                        None,
+                        None,
+                        Some(start_id.to_string()),
+                        Some(RECOVERY_STARTED.to_owned()),
+                        Some(3),
+                        Some(instance.to_string()),
+                        Some(serde_json::to_string(parent)?),
+                        Some(parent_time),
+                        serde_json::to_string(event)?,
+                        durable_revision,
+                        0,
+                    ),
+                    &state,
+                )
+            };
         assert_eq!(read(&started, &child, Some(7), 0)?, child);
         assert!(matches!(
             read(&started, &child, Some(7), 1),
