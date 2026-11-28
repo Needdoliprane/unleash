@@ -798,16 +798,45 @@ fn check_incarnation(
     Ok(())
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "Séquence indivisible CAS, tentative, lease, réservations, équité et journal"
-)]
+#[derive(Clone, Copy)]
+pub(crate) enum InvocationBudgetEvidencePolicy {
+    ExplicitProposal,
+    ScheduledTaskAssignment,
+}
+
 pub(crate) fn commit<F, R>(
     tx: &Transaction<'_>,
     config: &StoreConfig,
     now: TimestampMs,
     pool_id: PoolId,
     expected: AdmissionSnapshotToken,
+    decide: F,
+) -> Result<(AdmissionOutcome, R), StoreError>
+where
+    F: FnOnce(&ExecutionAdmissionSnapshot) -> Result<(AdmissionDecision, R), StoreError>,
+{
+    commit_with_budget_policy(
+        tx,
+        config,
+        now,
+        pool_id,
+        expected,
+        InvocationBudgetEvidencePolicy::ExplicitProposal,
+        decide,
+    )
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "Séquence indivisible CAS, tentative, lease, réservations, équité et journal"
+)]
+pub(crate) fn commit_with_budget_policy<F, R>(
+    tx: &Transaction<'_>,
+    config: &StoreConfig,
+    now: TimestampMs,
+    pool_id: PoolId,
+    expected: AdmissionSnapshotToken,
+    budget_policy: InvocationBudgetEvidencePolicy,
     decide: F,
 ) -> Result<(AdmissionOutcome, R), StoreError>
 where
@@ -864,8 +893,15 @@ where
         .iter()
         .find(|c| c.unit == unit)
         .ok_or_else(|| invalid("unité absente de la file courante"))?;
+    let assigned_invocation = match (budget_policy, unit) {
+        (
+            InvocationBudgetEvidencePolicy::ScheduledTaskAssignment,
+            AdmissionUnit::Invocation(invocation),
+        ) if invocation_eligibility::is_task_assignment(tx, invocation)? => Some(invocation),
+        _ => None,
+    };
     let evidence = candidate.eligibility_evidence.ok_or_else(|| {
-        if matches!(unit, AdmissionUnit::Invocation(_)) {
+        if assigned_invocation.is_some() {
             StoreError::EvidenceUnavailable("éligibilité de l'invocation non observée".to_owned())
         } else {
             invalid("éligibilité non observée")
@@ -883,7 +919,7 @@ where
     }
     validate_scope_and_subjects(tx, candidate.unit, candidate.project_id)?;
     validate_deltas(&snapshot, candidate, &deficit_deltas, consecutive_controls)?;
-    let now = if let AdmissionUnit::Invocation(invocation) = unit {
+    let now = if let Some(invocation) = assigned_invocation {
         invocation_eligibility::require_budget_evidence(
             tx,
             config,

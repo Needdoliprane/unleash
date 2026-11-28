@@ -4,7 +4,7 @@ use std::{collections::BTreeMap, io::ErrorKind, sync::atomic::Ordering};
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use unleash_domain::{
     AdmissionClass, AuthorityGeneration, DaemonEpoch, DaemonMode, DataLocality, InvocationId,
     ProjectId, Revision, Sha256Digest, TimestampMs,
@@ -16,8 +16,8 @@ use unleash_protocol::{
 use uuid::Uuid;
 
 use super::{
-    AdmissionCandidate, AdmissionEligibilityObservation, AdmissionUnit, AdmissionUrgency, integer,
-    eligibility_binding, record_eligibility, revision, unsigned, validate_candidate,
+    AdmissionCandidate, AdmissionEligibilityObservation, AdmissionUnit, AdmissionUrgency,
+    eligibility_binding, integer, record_eligibility, revision, unsigned, validate_candidate,
     validate_scope_and_subjects,
 };
 use crate::{
@@ -33,7 +33,7 @@ use crate::{
     policies_secrets::{SubjectKind, ensure_subject_not_blocked_tx},
     role_model_policy::retained_bundle_policy_is_active,
     task_assignment::{configured_profile, read_document},
-    workflow_run_plan::{RunManifestTarget, VersionRef, load_run_manifest},
+    workflow_run_plan::{RunManifestTarget, VersionRef, load_run_manifest_bounded},
 };
 
 /// Principal registered by the daemon for assignment eligibility observations.
@@ -143,7 +143,13 @@ impl UnleashStore {
             };
             let handle = prepared.clone();
             self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
-                verified.publish(tx, &config, now, (&handle, &request), (invocation, evidence_id))
+                verified.publish(
+                    tx,
+                    &config,
+                    now,
+                    (&handle, &request),
+                    (invocation, evidence_id),
+                )
             })
         })();
         match published {
@@ -267,6 +273,18 @@ pub(super) fn assignment_references_are_live(
     }
 }
 
+pub(super) fn is_task_assignment(
+    conn: &Connection,
+    invocation: InvocationId,
+) -> Result<bool, StoreError> {
+    // AssignTask records this link before any evidence is observed.
+    Ok(conn.query_row(
+        "SELECT task_id IS NOT NULL FROM invocations WHERE invocation_id=?1",
+        [invocation.to_string()],
+        |row| row.get(0),
+    )?)
+}
+
 fn read_assignment(
     store: &UnleashStore,
     invocation: InvocationId,
@@ -337,7 +355,9 @@ fn read_assignment(
         {
             return Ok(None);
         }
-        let effects = pins.effects.documents(conn, config, &pins.project_id, &bundle)?;
+        let effects = pins
+            .effects
+            .documents(conn, config, &pins.project_id, &bundle)?;
         let window_ms = integer(limits.max_duration_seconds.min(MAX_OBSERVATION_SECONDS))? * 1000;
         Ok(Some(VerifiedAssignment {
             pins,
@@ -385,8 +405,9 @@ impl EffectTarget {
         project: &str,
         bundle: &Value,
     ) -> Result<Option<EffectDocuments>, StoreError> {
-        if bundle["role_version_id"] != json!(self.role_version_id)
-            || bundle["contract_version_ids"] != json!([self.contract_version_id])
+        if bundle.get("role_version_id").and_then(Value::as_str)
+            != Some(self.role_version_id.as_str())
+            || bundle.get("contract_version_ids") != Some(&json!([self.contract_version_id]))
         {
             return Ok(None);
         }
@@ -397,7 +418,7 @@ impl EffectTarget {
         ) else {
             return Ok(None);
         };
-        let plan = match load_run_manifest(
+        let plan = match load_run_manifest_bounded(
             conn,
             config,
             &RunManifestTarget {
@@ -407,6 +428,7 @@ impl EffectTarget {
                 definition_hash,
                 bundle_hash: plan_hash,
             },
+            MAX_EFFECT_DOCUMENT_BYTES,
         ) {
             Err(StoreError::Protocol(_) | StoreError::InvalidArgument { .. }) => None,
             result => available_artifact(result)?,
@@ -426,21 +448,9 @@ impl EffectTarget {
         {
             return Ok(None);
         }
-        let Some(primary) = project_reference(&role_document["entry_skill"], project) else {
+        let Some((primary, contract)) = role_references(&role_document, bundle, project) else {
             return Ok(None);
         };
-        let Some(contract) = only_project_reference(&role_document["contracts"], project) else {
-            return Ok(None);
-        };
-        if role_document["skills"] != json!([role_document["entry_skill"]])
-            || bundle.pointer("/model_selection_binding/skill_ref")
-                != Some(&json!({
-                    "skill_id": primary.id, "skill_version": primary.version,
-                    "skill_scope": role_document["entry_skill"]["scope"],
-                }))
-        {
-            return Ok(None);
-        }
         let Some((skill, skill_document)) = registry_document(
             (conn, config),
             &registry,
@@ -495,6 +505,7 @@ struct RegistryPin {
     digest: Sha256Digest,
 }
 
+#[derive(Clone, Copy)]
 enum RegistryLookup<'a> {
     Version(&'a str),
     Reference(&'a VersionRef),
@@ -553,17 +564,32 @@ fn registry_document(
 }
 
 fn project_reference(document: &Value, project: &str) -> Option<VersionRef> {
-    if document["scope"] != json!({"kind":"project","owner_id":project}) {
-        return None;
-    }
-    serde_json::from_value(document.clone()).ok()
+    let reference: VersionRef = serde_json::from_value(document.clone()).ok()?;
+    let scope = reference.scope.as_ref()?;
+    (scope.kind == "project" && scope.owner_id.as_deref() == Some(project)).then_some(reference)
 }
 
-fn only_project_reference(document: &Value, project: &str) -> Option<VersionRef> {
-    let [reference] = document.as_array()?.as_slice() else {
+fn role_references(role: &Value, bundle: &Value, project: &str) -> Option<(VersionRef, VersionRef)> {
+    let entry_skill = role.get("entry_skill")?;
+    let [only_skill] = array_field(role, "skills")? else {
         return None;
     };
-    project_reference(reference, project)
+    let [contract] = array_field(role, "contracts")? else {
+        return None;
+    };
+    let primary = project_reference(entry_skill, project)?;
+    let contract = project_reference(contract, project)?;
+    let skill_ref = json!({
+        "skill_id": primary.id,
+        "skill_version": primary.version,
+        "skill_scope": primary.scope,
+    });
+    (only_skill == entry_skill && bundle.pointer("/model_selection_binding/skill_ref") == Some(&skill_ref))
+        .then_some((primary, contract))
+}
+
+fn array_field<'a>(document: &'a Value, field: &str) -> Option<&'a [Value]> {
+    document.get(field)?.as_array().map(Vec::as_slice)
 }
 
 fn only_fields(document: &Value, fields: &[&str]) -> bool {
@@ -597,18 +623,20 @@ fn role_is_local_and_closed(role: &Value, pin: &RegistryPin, project: &str) -> b
             "context_policy",
             "provenance",
         ],
-    ) && role["schema_version"] == "unleash.role.v1"
-        && role["role_id"] == pin.entry_id
-        && role["version"] == pin.version
-        && role["scope"] == json!({"kind":"project","owner_id":project})
-        && role["level"] == "N"
-        && role["requested_capabilities"] == json!([])
-        && role["permission_constraints"] == json!({
-            "max_scope_kind": "project", "allow_cross_repository": false, "allow_delegation": false,
-        })
-        && role["scope_policy"] == json!({
-            "assignment_required": true, "paths_mode": "explicit", "worktree_required": false,
-        })
+    ) && role.get("schema_version").and_then(Value::as_str) == Some("unleash.role.v1")
+        && role.get("role_id").and_then(Value::as_str) == Some(pin.entry_id.as_str())
+        && role.get("version").and_then(Value::as_i64) == Some(pin.version)
+        && role.get("scope") == Some(&json!({"kind":"project","owner_id":project}))
+        && role.get("level").and_then(Value::as_str) == Some("N")
+        && matches!(array_field(role, "requested_capabilities"), Some([]))
+        && role.get("permission_constraints")
+            == Some(&json!({
+                "max_scope_kind": "project", "allow_cross_repository": false, "allow_delegation": false,
+            }))
+        && role.get("scope_policy")
+            == Some(&json!({
+                "assignment_required": true, "paths_mode": "explicit", "worktree_required": false,
+            }))
 }
 
 fn skill_and_contract_are_local(
@@ -638,70 +666,98 @@ fn skill_and_contract_are_local(
             "contract_profile",
             "provenance",
         ],
-    ) || skill["schema_version"] != "unleash.skill.v1"
-        || skill["skill_id"] != pin.entry_id
-        || skill["version"] != pin.version
-        || skill["scope"] != json!({"kind":"project","owner_id":project})
-        || skill["requested_capabilities"] != json!([])
-        || skill["tools"] != json!([])
-        || skill["resources"] != json!([])
-        || skill["acl"] != json!({"read_scopes":["project"],"requested_grants":[]})
-        || skill["evaluation_policy"] != json!({"required_checks":["schema"],"judge_policy":"none"})
+    ) || skill.get("schema_version").and_then(Value::as_str) != Some("unleash.skill.v1")
+        || skill.get("skill_id").and_then(Value::as_str) != Some(pin.entry_id.as_str())
+        || skill.get("version").and_then(Value::as_i64) != Some(pin.version)
+        || skill.get("scope") != Some(&json!({"kind":"project","owner_id":project}))
+        || !matches!(array_field(skill, "requested_capabilities"), Some([]))
+        || !matches!(array_field(skill, "tools"), Some([]))
+        || !matches!(array_field(skill, "resources"), Some([]))
+        || skill.get("acl") != Some(&json!({"read_scopes":["project"],"requested_grants":[]}))
+        || skill.get("evaluation_policy")
+            != Some(&json!({"required_checks":["schema"],"judge_policy":"none"}))
         || skill
             .get("contract_profile")
             .is_some_and(|legacy| project_reference(legacy, project).as_ref() != Some(reference))
     {
         return Ok(false);
     }
-    let contract = &skill["contract"];
+    let Some(contract) = skill.get("contract") else {
+        return Ok(false);
+    };
     if !only_fields(contract, &["contract_id", "version", "rules"])
-        || contract["contract_id"] != reference.id
-        || contract["version"] != reference.version
+        || contract.get("contract_id").and_then(Value::as_str) != Some(reference.id.as_str())
+        || contract.get("version").and_then(Value::as_u64) != Some(u64::from(reference.version))
     {
         return Ok(false);
     }
-    let Some([rule]) = contract["rules"].as_array().map(Vec::as_slice) else {
+    let Some([rule]) = array_field(contract, "rules") else {
         return Ok(false);
     };
-    let Some(rule_id) = rule["id"].as_str().filter(|id| !id.is_empty()) else {
+    let Some(rule_id) = rule
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+    else {
         return Ok(false);
     };
-    if !local_schema_rule(rule)
-        || !skill["input_schema"].is_object()
-        || !skill["output_schema"].is_object()
-    {
+    let (Some(input), Some(output)) = (skill.get("input_schema"), skill.get("output_schema"))
+    else {
+        return Ok(false);
+    };
+    if !local_schema_rule(rule) || !input.is_object() || !output.is_object() {
         return Ok(false);
     }
-    Ok(*profile == json!({
-        "schema_version": "unleash.contract-profile.v1",
-        "profile_id": reference.id,
-        "version": reference.version,
-        "canonicalization": "RFC8785",
-        "allowed_extension_validators": [],
-        "input_schema_sha256": canonical_sha256(&skill["input_schema"])?.hex(),
-        "output_schema_sha256": canonical_sha256(&skill["output_schema"])?.hex(),
-        "required_rules": [{"id": rule_id, "sha256": canonical_sha256(rule)?.hex()}],
-        "execution_versions": {
-            "compiler": {"id":"workflow-compiler","version":1},
-            "evaluator": {"id":"contract-evaluator","version":1},
-            "validator_catalog": {"id":"validator-catalog","version":1},
-        }
-    }))
+    Ok(*profile
+        == json!({
+            "schema_version": "unleash.contract-profile.v1",
+            "profile_id": reference.id,
+            "version": reference.version,
+            "canonicalization": "RFC8785",
+            "allowed_extension_validators": [],
+            "input_schema_sha256": canonical_sha256(input)?.hex(),
+            "output_schema_sha256": canonical_sha256(output)?.hex(),
+            "required_rules": [{"id": rule_id, "sha256": canonical_sha256(rule)?.hex()}],
+            "execution_versions": {
+                "compiler": {"id":"workflow-compiler","version":1},
+                "evaluator": {"id":"contract-evaluator","version":1},
+                "validator_catalog": {"id":"validator-catalog","version":1},
+            }
+        }))
 }
 
 fn local_schema_rule(rule: &Value) -> bool {
+    let Some(parameters) = rule.get("parameters") else {
+        return false;
+    };
     only_fields(
         rule,
-        &["id", "validator", "phase", "severity", "on_unknown", "parameters"],
-    ) && rule["validator"] == "json_schema"
+        &[
+            "id",
+            "validator",
+            "phase",
+            "severity",
+            "on_unknown",
+            "parameters",
+        ],
+    ) && rule.get("validator").and_then(Value::as_str) == Some("json_schema")
         && matches!(
-            rule["phase"].as_str(),
+            rule.get("phase").and_then(Value::as_str),
             Some("input" | "pre_action" | "post_action" | "completion")
         )
-        && matches!(rule["severity"].as_str(), Some("required" | "informational"))
-        && matches!(rule["on_unknown"].as_str(), Some("block" | "fail"))
-        && matches!(rule["parameters"]["target"].as_str(), Some("input" | "output"))
-        && only_fields(&rule["parameters"], &["target"])
+        && matches!(
+            rule.get("severity").and_then(Value::as_str),
+            Some("required" | "informational")
+        )
+        && matches!(
+            rule.get("on_unknown").and_then(Value::as_str),
+            Some("block" | "fail")
+        )
+        && matches!(
+            parameters.get("target").and_then(Value::as_str),
+            Some("input" | "output")
+        )
+        && only_fields(parameters, &["target"])
 }
 
 impl AssignmentPins {
@@ -711,23 +767,34 @@ impl AssignmentPins {
         invocation: InvocationId,
         effects: Option<&EffectDocuments>,
     ) -> Value {
-        let mut document = json!({
-            "schema_version": 1,
-            "invocation_id": invocation,
-            "effective_bundle_hash": self.bundle_hash,
-            "requested_model_profile_version_id": self.profile_version_ref,
-            "requested_model_profile_digest": self.profile_digest,
-            "allowed_model_policy_hash": self.policy_hash,
-        });
+        let mut document = Map::from_iter([
+            ("schema_version".to_owned(), json!(1)),
+            ("invocation_id".to_owned(), json!(invocation)),
+            ("effective_bundle_hash".to_owned(), json!(self.bundle_hash)),
+            (
+                "requested_model_profile_version_id".to_owned(),
+                json!(self.profile_version_ref),
+            ),
+            (
+                "requested_model_profile_digest".to_owned(),
+                json!(self.profile_digest),
+            ),
+            (
+                "allowed_model_policy_hash".to_owned(),
+                json!(self.policy_hash),
+            ),
+        ]);
         if let Some(effects) = effects {
-            document["unit_revision"] = json!(self.unit_revision);
-            document["project_id"] = json!(self.project_id);
-            document["authority_generation"] = json!(authority);
-            document["daemon_epoch"] = json!(epoch);
-            document["effect_documents"] = json!(effects);
-            document["billable_effects"] = json!([]);
+            document.extend([
+                ("unit_revision".to_owned(), json!(self.unit_revision)),
+                ("project_id".to_owned(), json!(self.project_id)),
+                ("authority_generation".to_owned(), json!(authority)),
+                ("daemon_epoch".to_owned(), json!(epoch)),
+                ("effect_documents".to_owned(), json!(effects)),
+                ("billable_effects".to_owned(), json!([])),
+            ]);
         }
-        document
+        Value::Object(document)
     }
 }
 
@@ -764,16 +831,21 @@ pub(super) fn require_budget_evidence(
         .parse()
         .map_err(|_| unavailable())?;
     let observation = inventory_document(tx, config, digest)?.ok_or_else(unavailable)?;
-    if observation.get("billable_effects") != Some(&json!([])) || !budgets.is_empty() {
+    if !matches!(array_field(&observation, "billable_effects"), Some([])) || !budgets.is_empty() {
         return Err(unavailable());
     }
     let pins = assignment_pins(tx, daemon, invocation)?.ok_or_else(unavailable)?;
     if pins.unit_revision != integer(candidate.revision.as_u64())?
-        || candidate.project_id.map(|project| project.to_string()).as_ref() != Some(&pins.project_id)
+        || candidate
+            .project_id
+            .map(|project| project.to_string())
+            .as_ref()
+            != Some(&pins.project_id)
     {
         return Err(unavailable());
     }
-    let bundle = inventory_document(tx, config, pins.bundle_hash.parse()?)?.ok_or_else(unavailable)?;
+    let bundle =
+        inventory_document(tx, config, pins.bundle_hash.parse()?)?.ok_or_else(unavailable)?;
     let effects = pins
         .effects
         .documents(tx, config, &pins.project_id, &bundle)?
