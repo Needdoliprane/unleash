@@ -24,7 +24,7 @@ use unleash_protocol::{
 use unleash_store::{DaemonShutdownPhase, StoreConfig, UnleashStore};
 
 use crate::auth::AdministrativeAuthVerifier;
-use crate::config::DaemonConfig;
+use crate::config::{DaemonConfig, StorageBackend};
 use crate::error::DaemonError;
 use crate::executors::{DrainReport, ExecutorDrainPort};
 use crate::ipc::{
@@ -367,12 +367,20 @@ impl UnleashDaemon {
     /// Démarre l'autorité daemon selon `config`.
     ///
     /// # Errors
-    /// Retourne [`DaemonError`] si le verrou OS échoue, `data_root` touche `.claude/`, ou le store échoue.
+    /// Retourne [`DaemonError`] si le moteur est indisponible, si le verrou OS échoue,
+    /// si `data_root` touche `.claude/` ou si le store échoue.
     #[expect(
         clippy::too_many_lines,
         reason = "Séquence ordonnée de démarrage : chemins, verrou OS, store SQLite, recovery, socket IPC"
     )]
     pub async fn start(config: DaemonConfig) -> Result<DaemonStartOutcome, DaemonError> {
+        // Valider ce choix avant de pouvoir rejoindre une autorité locale déjà active.
+        if config.storage_backend != StorageBackend::Sqlite {
+            return Err(DaemonError::StorageBackendUnavailable {
+                backend: config.storage_backend,
+            });
+        }
+
         let cfg_data_root = config.data_root.clone();
         let cfg_rdv_dir = config.rendezvous_dir.clone();
         let (platform_paths, data_root, rdv_dir, lock_res) =

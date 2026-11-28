@@ -18,7 +18,8 @@ use std::time::Duration;
 use serde_json::{Map, Value, json};
 use unleash_client::{ClientConfig, ClientError, UnleashClient};
 use unleash_daemon::{
-    DaemonConfig, DaemonError, DaemonStartOutcome, RecoveryGate, StoreOverrides, UnleashDaemon,
+    DaemonConfig, DaemonError, DaemonStartOutcome, RecoveryGate, StorageBackend, StoreOverrides,
+    UnleashDaemon,
 };
 use unleash_domain::{
     AccountId, ActionId, ActorId, CommandId, DaemonMode, IdGeneratorPort, MicrosAmount, ProjectId,
@@ -455,4 +456,62 @@ async fn t_f001_006_allows_stop_daemon_during_recovering() {
         .expect("rapport d'arrêt attendu");
     assert_eq!(report.outcome, StopOutcome::Complete);
     assert!(!sock.exists());
+}
+
+#[tokio::test]
+async fn t_f002_001_explicit_mysql_does_not_open_sqlite() {
+    let rdv = local_test_dir("f002-store-rdv").unwrap();
+    std::fs::set_permissions(
+        rdv.path(),
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .unwrap();
+    let data = local_test_dir("f002-store-dat").unwrap();
+    let db_path = StoreConfig::new(data.path()).db_path;
+    let socket_path = rdv.path().join("daemon.sock");
+    let config = DaemonConfig {
+        data_root: Some(data.path().to_path_buf()),
+        rendezvous_dir: Some(rdv.path().to_path_buf()),
+        ..DaemonConfig::default()
+    };
+    let mysql = DaemonConfig {
+        storage_backend: StorageBackend::MySql,
+        ..config.clone()
+    };
+
+    let err = UnleashDaemon::start(mysql.clone()).await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            DaemonError::StorageBackendUnavailable {
+                backend: StorageBackend::MySql
+            }
+        ),
+        "erreur de stockage MySQL attendue, reçu {err:?}"
+    );
+    assert!(!db_path.try_exists().unwrap());
+    assert!(!socket_path.try_exists().unwrap());
+
+    let DaemonStartOutcome::Started(handle) = UnleashDaemon::start(config).await.unwrap() else {
+        panic!("démarrage SQLite attendu");
+    };
+    assert_eq!(handle.mode(), DaemonMode::Ready);
+    assert_eq!(handle.socket_path(), socket_path.as_path());
+    assert!(db_path.is_file());
+
+    let attach = UnleashDaemon::start(DaemonConfig {
+        attach_if_running: true,
+        ..mysql
+    })
+    .await;
+    handle.shutdown_graceful("fixture done").await.unwrap();
+    assert!(
+        matches!(
+            attach,
+            Err(DaemonError::StorageBackendUnavailable {
+                backend: StorageBackend::MySql
+            })
+        ),
+        "erreur de stockage MySQL attendue sur la racine SQLite active, reçu {attach:?}"
+    );
 }
