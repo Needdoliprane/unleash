@@ -70,7 +70,11 @@ fn assert_selection<'a>(
     });
 
     assert_eq!(selection, expected, "sélection sur {projection}");
-    assert_eq!(reads.into_inner(), expected_reads, "lectures sur {projection}");
+    assert_eq!(
+        reads.into_inner(),
+        expected_reads,
+        "lectures sur {projection}"
+    );
 }
 
 #[test]
