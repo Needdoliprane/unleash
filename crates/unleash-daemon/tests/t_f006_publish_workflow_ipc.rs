@@ -502,21 +502,7 @@ async fn t_f006_009_accepts_an_explicitly_empty_dependency_manifest() {
 
 #[tokio::test]
 async fn t_f006_009_publishes_forbidden_v1_1_root_fail_for_create_run() {
-    let mut definition = definition_fixture();
-    let fields = definition.as_object_mut().expect("définition objet");
-    let _ = fields.insert(
-        "body".to_owned(),
-        json!({
-            "id": "root",
-            "kind": "fail",
-            "code": "FIXTURE_FAIL",
-            "message": "Échec local de fixture",
-        }),
-    );
-    let _ = fields.insert(
-        "completion".to_owned(),
-        json!({"success_when": {"op": "exists", "path": "/results/root/status"}}),
-    );
+    let definition = forbidden_root_fail_definition();
     let text = serde_json::to_string_pretty(&definition).expect("texte source du brouillon");
     let draft_digest = Sha256Digest::from_bytes(text.as_bytes());
     let normalized = canonicalize_to_vec(&definition).expect("octets JCS attendus");
@@ -619,6 +605,25 @@ async fn t_f006_009_publishes_forbidden_v1_1_root_fail_for_create_run() {
     .expect("relire le catalogue et les octets publiés");
 }
 
+fn forbidden_root_fail_definition() -> Value {
+    let mut definition = definition_fixture();
+    let fields = definition.as_object_mut().expect("définition objet");
+    let _ = fields.insert(
+        "body".to_owned(),
+        json!({
+            "id": "root",
+            "kind": "fail",
+            "code": "FIXTURE_FAIL",
+            "message": "Échec local de fixture",
+        }),
+    );
+    let _ = fields.insert(
+        "completion".to_owned(),
+        json!({"success_when": {"op": "exists", "path": "/results/root/status"}}),
+    );
+    definition
+}
+
 fn prepare_manual_draft_command(root: &Path, text: &str) -> CommandEnvelope {
     let store = UnleashStore::open(fixture_store_config(root)).expect("Store de fixture");
     let actor = ActorId::new(format!("uid:{}", effective_uid())).expect("acteur local de fixture");
@@ -664,12 +669,10 @@ fn assert_retained_catalogue_has_no_dependencies(
     store.shutdown().expect("fermer le Store de relecture");
 }
 
-async fn assert_run_starts_from_publication(
+async fn assign_publication_fixture_mission(
     client: &mut UnleashClient,
-    draft: CommandEnvelope,
-    published: &CommandReceipt,
-    digest: Sha256Digest,
-) {
+    draft: &CommandEnvelope,
+) -> (MissionId, Sha256Digest) {
     let mission = MissionId::from_u128(0x69b3);
     let assign = CommandEnvelope {
         request_id: RequestId::from_u128(0x69b3),
@@ -693,6 +696,16 @@ async fn assert_run_starts_from_publication(
         .expect("référence du mandat engagé")
         .parse()
         .expect("empreinte du mandat");
+    (mission, scope)
+}
+
+async fn assert_run_starts_from_publication(
+    client: &mut UnleashClient,
+    draft: CommandEnvelope,
+    published: &CommandReceipt,
+    digest: Sha256Digest,
+) {
+    let (mission, scope) = assign_publication_fixture_mission(client, &draft).await;
     let run = RunId::from_u128(0x69b4);
     let create = CommandEnvelope {
         request_id: RequestId::from_u128(0x69b4),
