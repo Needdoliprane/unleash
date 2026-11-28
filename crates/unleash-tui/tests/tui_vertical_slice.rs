@@ -899,7 +899,10 @@ async fn t_f015_001_worker_loads_startup_snapshot_once_per_session() {
     .await
     .expect("échanges et fin du worker dans le délai");
 
-    let queries = daemon.queries_received.lock().expect("requêtes de la fixture");
+    let queries = daemon
+        .queries_received
+        .lock()
+        .expect("requêtes de la fixture");
     assert_eq!(queries.as_slice(), ["GetStateSnapshot", "GetOverview"]);
 }
 
