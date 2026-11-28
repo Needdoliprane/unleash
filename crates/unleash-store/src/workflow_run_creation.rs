@@ -81,12 +81,7 @@ impl Request {
                     digest,
                 } = &request.source;
                 let workflow_version_id = workflow_run_plan::resolve_workflow_version(
-                    conn,
-                    config,
-                    project,
-                    id,
-                    *version,
-                    *digest,
+                    conn, config, project, id, *version, *digest,
                 )?;
                 Ok(Inputs {
                     mission_id: request.mission_id,
