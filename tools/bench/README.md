@@ -24,7 +24,34 @@ Les scripts se lancent par `sh tools/bench/<script>` : le dépôt ne pose pas de
 - Un registre Cargo sur l’hôte, `$HOME/.cargo/registry`, qui contient déjà l’index et les crates de `Cargo.lock`. Le banc le monte en lecture seule et ne le remplit jamais.
 - L’image, construite par `build.sh`.
 
-## Usage
+## Banc commun
+
+Depuis tout worktree, le sélecteur `shared` désigne ces ressources Docker déjà préparées.
+
+| Ressource | Valeur |
+| --- | --- |
+| Conteneur | `unleash-bench-m4b-20261125` |
+| Image locale | `unleash-bench:1.94.1-bookworm-20261124` |
+| Volume sur `/cargo-home` | `unleash-bench-unleash-bench-m4b-20261125-cargo-home` |
+| Volume sur `/cargo-target` | `unleash-bench-unleash-bench-m2-20261124-target` |
+
+`create shared` réutilise le conteneur en marche avec sa configuration effective. Si le conteneur est arrêté ou sa configuration différente, l’appel échoue. Si le nom est libre, cette commande explicite le recrée avec l’image locale et les deux volumes existants. Les options CPU et mémoire s’appliquent à cette création. Chaque commande `shared` vérifie l’identifiant d’image, les deux montages de volumes en écriture et le registre de l’hôte en lecture seule.
+
+```sh
+B=tools/bench/bench.sh
+sh "$B" create shared
+sh "$B" preflight shared
+UNLEASH_BENCH_SOURCE_SHA=$(git rev-parse --verify 'HEAD^{commit}') || exit 1
+export UNLEASH_BENCH_SOURCE_SHA
+sh "$B" source shared "$label" "$UNLEASH_BENCH_SOURCE_SHA"
+sh "$B" cargo shared "$label" "$log" 900 fmt --all -- --check
+```
+
+Choisir un label propre au chantier et un journal dans son pack de preuves. Après le commit suivant, actualiser `UNLEASH_BENCH_SOURCE_SHA` et employer `resync` sur le même label. Le placement et chaque contrôle prennent le même verrou. Entre ces deux appels, un autre appel peut obtenir le verrou. Le SHA attendu fait alors refuser un contrôle si la source a changé. ROOT coordonne `preflight`, les inspections par `shell` et le retrait du banc et des volumes après leur dernier usage.
+
+Pour `cargo`, `renderer` et `run`, `shared` applique `CARGO_INCREMENTAL=0`, `CARGO_PROFILE_TEST_DEBUG=0` et `CARGO_PROFILE_DEV_DEBUG=0`. Ces valeurs réutilisent les profils de campagne et évitent d’alimenter le cache incrémental. Une séance de diagnostic peut surcharger une valeur dans la commande invitée, par exemple `run shared "$label" "$log" 900 env CARGO_INCREMENTAL=1 cargo +1.94.1 check --locked --offline`.
+
+## Banc nommé explicitement
 
 Depuis la racine du dépôt ou du worktree.
 
@@ -61,7 +88,7 @@ docker rm <conteneur>
 docker volume rm unleash-bench-<conteneur>-cargo-home
 ```
 
-Le nom complet des volumes s’obtient par `docker volume ls --filter name=<conteneur>`.
+Pour les bancs dédiés, le nom complet des volumes s’obtient par `docker volume ls --filter name=<conteneur>`. La création par le nom physique du banc commun rattache par défaut les deux volumes indiqués ci-dessus. Pour employer le tmpfs d’un conteneur existant, utiliser son nom explicite avec `UNLEASH_BENCH_STORAGE=tmpfs`.
 
 | Sous-commande de `bench.sh` | Effet |
 | --- | --- |
@@ -75,7 +102,7 @@ Le nom complet des volumes s’obtient par `docker volume ls --filter name=<cont
 | `renderer <conteneur> <label> <journal> <délai-s> <arguments…>` | `run` pour `pnpm <arguments…>`, dans `apps/gui-renderer`. |
 | `shell <conteneur> <commande…>` | Commande libre dans `/work`, bornée à 900 s : inspecter, recopier un fichier. |
 
-Pour `source` et `resync`, committer dans le worktree avant de transférer. Les chemins transférés depuis Git comprennent `Cargo.toml`, `Cargo.lock`, les fichiers de configuration Rust, `crates`, `apps` et `.claude` hors `state`.
+Pour `source` et `resync`, committer dans le worktree avant de transférer. Un label de source contient au moins un caractère parmi `A-Z`, `a-z`, `0-9`, le point, le tiret et le soulignement. Les chemins transférés depuis Git comprennent `Cargo.toml`, `Cargo.lock`, les fichiers de configuration Rust, `crates`, `apps` et `.claude` hors `state`.
 
 Le transfert inscrit le commit dans la source. Les journaux de contrôle commencent par cette révision, y compris pour le renderer. Si une source héritée ne porte aucune révision, reprendre son transfert avec `resync` avant de lancer un contrôle.
 
@@ -106,9 +133,10 @@ sh tools/bench/bench.sh run <conteneur> <label> <journal>.log 5400 cargo +1.94.1
 | `UNLEASH_BENCH_IMAGE` | Image construite par `build.sh` et lancée par `create`. | `unleash-bench:1.94.1-bookworm-20261124` |
 | `UNLEASH_BENCH_LABEL` | Valeur de l’étiquette Docker `io.unleash.bench` de l’image et du conteneur. | `tools/bench` |
 | `UNLEASH_BENCH_LOCK_REVISIONS` | Révisions Git, une ou deux, des verrous du renderer que `build.sh` sème dans le magasin pnpm. | `HEAD` |
-| `UNLEASH_BENCH_TARGET_VOLUME` | Volume de compilation monté sur `/cargo-target`. Un même volume sert plusieurs bancs d’une même ligne : les dépendances déjà construites servent à tous, et Cargo attend son tour. | `unleash-bench-<conteneur>-target` |
+| `UNLEASH_BENCH_TARGET_VOLUME` | Volume de compilation monté sur `/cargo-target`. Le sélecteur `shared` exige le volume commun. | Volume commun pour son conteneur, sinon `unleash-bench-<conteneur>-target` |
 | `UNLEASH_BENCH_LOCK_DIR` | Dossier du [verrou global des bancs](#verrou-global-des-bancs). | `.claude/cache/bench` du checkout racine |
 | `UNLEASH_BENCH_SOURCE_LABEL` | Source de `run`, `cargo` et `renderer` quand l’étape porte un autre nom que la source. | le nom de l’étape |
+| `UNLEASH_BENCH_SOURCE_SHA` | SHA Git complet attendu par `run`, `cargo` et `renderer`, relu sous le verrou avant la commande. | facultatif |
 | `UNLEASH_BENCH_LOGS` | Dossier des journaux de `gates.sh`, un fichier `<label>-<contrôle>.log` par contrôle. | `.claude/cache/bench/logs` du dépôt |
 | `UNLEASH_BENCH_LOG_DIR` | Dossier des journaux de `bench-qualify.sh`. | `.claude/evidence/bench/qualify` du checkout racine |
 | `UNLEASH_BENCH_SHELL_LIMIT` | Délai de `shell`. | `900s` |
@@ -149,6 +177,8 @@ Le shell lit un script commande par commande, depuis son fichier. Un script modi
 ## Verrou global des bancs
 
 Les bancs qui partagent un volume de compilation y déversent des binaires à chemin unique (`target/debug/unleashd`, `unleash-process-host`) : deux bancs aux arbres différents pouvaient se les écraser entre la compilation et l’exécution. Chaque contrôle de `run`, `cargo` et `renderer` prend donc un verrou global, du début de la compilation à la fin de l’exécution.
+
+Avec cette version de `bench.sh`, `source`, `source-package` et `resync` prennent aussi ce verrou sur le conteneur commun, qu’on l’appelle `shared` ou par son nom physique. Pour un script plus ancien ou un accès direct à Docker, ROOT enchaîne le transfert et le contrôle avant de laisser la place au consommateur suivant.
 
 Le verrou est un dossier `hold`, créé par `mkdir` sous `$UNLEASH_BENCH_LOCK_DIR`, qui contient l’identifiant de son propriétaire. Un contrôle qui attend affiche « Attente du verrou des bancs ». Il reprend le verrou d’un propriétaire disparu et abandonne au bout de quatre heures (code `3`). Le verrou est libéré à la fin du contrôle, y compris sur interruption.
 

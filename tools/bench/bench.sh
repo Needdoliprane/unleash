@@ -12,6 +12,7 @@
 #   bench.sh run <conteneur> <label> <journal> <délai-s> <commande-invitée...>
 #   bench.sh shell <conteneur> <commande...>
 #
+# Le sélecteur shared réutilise le banc et les volumes communs. Avec un nom explicite,
 # UNLEASH_BENCH_STORAGE=tmpfs utilise le tmpfs /tmp d'un banc existant.
 # Les sources et les builds de ce mode disparaissent à l'arrêt du conteneur.
 #
@@ -38,7 +39,11 @@ registry=$HOME/.cargo/registry
 git_common=$(git -C "$here" rev-parse --git-common-dir)
 case $git_common in /*) ;; *) git_common=$here/$git_common ;; esac
 lock_root=${UNLEASH_BENCH_LOCK_DIR:-$(dirname -- "$git_common")/.claude/cache/bench}
-image=${UNLEASH_BENCH_IMAGE:-unleash-bench:1.94.1-bookworm-20261124}
+shared_name=unleash-bench-m4b-20261125
+shared_image=unleash-bench:1.94.1-bookworm-20261124
+shared_home=unleash-bench-$shared_name-cargo-home
+shared_target=unleash-bench-unleash-bench-m2-20261124-target
+image=${UNLEASH_BENCH_IMAGE:-$shared_image}
 toolchain=1.94.1
 bench_label=${UNLEASH_BENCH_LABEL:-tools/bench}
 
@@ -71,6 +76,24 @@ api_ok() {
     [ "$(curl --connect-timeout 10 --max-time 60 --unix-socket "$socket" -fsS http://localhost/_ping 2>/dev/null)" = OK ]
 }
 
+verify_shared_layout() {
+    image_id=$(dock 90s image inspect --format '{{.Id}}' "$shared_image") || return 3
+    layout=$(dock 90s container inspect --format '{{.Image}}
+{{range .Mounts}}{{if eq .Destination "/cargo-home"}}{{.Type}} {{.Name}} {{.RW}}{{end}}{{end}}
+{{range .Mounts}}{{if eq .Destination "/cargo-target"}}{{.Type}} {{.Name}} {{.RW}}{{end}}{{end}}
+{{range .Mounts}}{{if eq .Destination "/usr/local/cargo/registry"}}{{.Type}} {{.RW}} {{.Source}}{{end}}{{end}}' "$shared_name") || return 3
+    expected="$image_id
+volume $shared_home true
+volume $shared_target true
+bind false "
+    # Docker Desktop peut présenter le bind hôte sous le préfixe de sa VM.
+    case $layout in
+        "$expected$registry"|"$expected/host_mnt$registry"|"$expected/run/desktop/mnt/host$registry") return 0 ;;
+    esac
+    printf 'Image ou montages inattendus pour %s. Configuration observée\n%s\n' "$shared_name" "$layout" >&2
+    return 3
+}
+
 require_bench() {
     api_ok || { printf '%s\n' "L'API Docker ne répond pas sur $socket." >&2; exit 3; }
     state=$(dock 90s inspect --format '{{.State.Status}} {{.HostConfig.NetworkMode}}' "$1")
@@ -78,6 +101,7 @@ require_bench() {
         printf 'Conteneur %s dans l état %s ; banc arrêté ou réseau inattendu, réconciliation requise.\n' "$1" "$state" >&2
         exit 3
     }
+    if [ "$shared" = true ]; then verify_shared_layout; fi
 }
 
 # Le démon exige une colonne PID dès que des options ps sont fournies à docker top.
@@ -137,9 +161,7 @@ if not link.is_symlink() or os.readlink(link) != registry:
 }
 
 set_source_dir() {
-    if [ -n "$bench_root" ]; then
-        case $1 in ''|*[!a-zA-Z0-9._-]*) usage ;; esac
-    fi
+    case $1 in ''|*[!a-zA-Z0-9._-]*) usage ;; esac
     source_dir=$bench_work/src-$1
 }
 
@@ -173,11 +195,16 @@ acquire_bench_lock() {
         sleep 10
     done
     printf '%s\n' "$$" > "$lock/pid"
+    lock_owned=true
 }
 
-release_bench_lock() {
-    rm -f "$lock_dir/hold/pid"
-    rmdir "$lock_dir/hold" 2>/dev/null || true
+finish_operation() {
+    trap '' INT TERM
+    if [ "$lock_owned" = true ] && [ "$(cat "$lock_dir/hold/pid" 2>/dev/null)" = "$$" ]; then
+        rm -f "$lock_dir/hold/pid"
+        rmdir "$lock_dir/hold" 2>/dev/null || true
+    fi
+    if [ -n "$source_archive" ]; then rm -f -- "$source_archive"; fi
 }
 
 write_probe() {
@@ -237,17 +264,31 @@ cmd_create() {
             *) usage ;;
         esac
     done
-    api_ok
-    # UNLEASH_BENCH_TARGET_VOLUME partage un volume de compilation entre bancs d'une même ligne :
-    # les dépendances déjà construites servent à tous et Cargo série les compilations (verrou du
-    # répertoire de compilation), ce qui convient à un disque de VM lent.
-    target_volume=${UNLEASH_BENCH_TARGET_VOLUME:-unleash-bench-$name-target}
-    dock 900s run --detach --name "$name" --label io.unleash.bench="$bench_label" \
+    api_ok || return 3
+    default_target=unleash-bench-$name-target
+    if [ "$name" = "$shared_name" ]; then default_target=$shared_target; fi
+    target_volume=${UNLEASH_BENCH_TARGET_VOLUME:-$default_target}
+    if [ "$shared" = true ]; then
+        acquire_bench_lock
+        existing=$(dock 90s container ls --all --filter "name=^/${name}$" --format '{{.Names}}')
+        if [ -n "$existing" ]; then
+            require_bench "$name"
+            printf 'Banc commun %s réutilisé avec ses volumes.\n' "$name"
+            return 0
+        fi
+        dock 90s volume inspect "$shared_home" "$shared_target" >/dev/null || {
+            printf 'La recréation de %s exige les deux volumes communs existants.\n' "$name" >&2
+            return 3
+        }
+        set -- --pull=never
+    fi
+    dock 900s run "$@" --detach --name "$name" --label io.unleash.bench="$bench_label" \
         --init --network none --cpus "$cpus" --memory "$memory" --pids-limit 4096 \
         --mount "type=bind,source=$registry,target=/usr/local/cargo/registry,readonly" \
         --mount "type=volume,source=unleash-bench-$name-cargo-home,target=/cargo-home" \
         --mount "type=volume,source=$target_volume,target=/cargo-target" \
         "$image" sleep infinity
+    if [ "$shared" = true ]; then require_bench "$name"; fi
     dock 300s exec "$name" /bin/sh -eu -c '
         mkdir -p /work /cargo-home /cargo-target
         ln -sfn /usr/local/cargo/registry /cargo-home/registry
@@ -258,12 +299,16 @@ cmd_create() {
 prepare_archive() {
     # Contrôler le statut de git archive avant de modifier la source dans le banc.
     source_archive=$(mktemp "$lock_dir/source-archive.XXXXXXXX")
-    trap 'rm -f -- "$source_archive"' EXIT
-    trap 'exit 130' INT
-    trap 'exit 143' TERM
     git -C "$repo" archive --format=tar "$1" \
         Cargo.toml Cargo.lock rust-toolchain.toml rustfmt.toml clippy.toml deny.toml \
         crates apps .claude ':(exclude).claude/state' > "$source_archive"
+}
+
+prepare_source() {
+    if [ "$1" = "$shared_name" ]; then acquire_bench_lock; fi
+    require_bench "$1"
+    require_idle "$1"
+    prepare_storage "$1" "$source_dir"
 }
 
 archive_into() {
@@ -278,12 +323,10 @@ archive_into() {
 cmd_source() {
     [ $# -eq 3 ] || usage
     bench=$1 label=$2 rev=$3
-    require_bench "$bench"
-    require_idle "$bench"
-    commit=$(git -C "$repo" rev-parse --verify "$rev^{commit}")
     set_source_dir "$label"
     dir=$source_dir
-    prepare_storage "$bench" "$dir"
+    commit=$(git -C "$repo" rev-parse --verify --end-of-options "$rev^{commit}")
+    prepare_source "$bench"
     # Chemins suivis seulement : ni node_modules, ni dist, ni état, ni preuves.
     # shellcheck disable=SC2016
     dock 240s exec "$bench" /bin/sh -eu -c '[ ! -e "$1" ] || { printf "%s\n" "Source déjà présente : $1" >&2; exit 3; }' sh "$dir"
@@ -297,7 +340,7 @@ cmd_source() {
 cmd_source_package() {
     [ $# -eq 5 ] || usage
     bench=$1 label=$2 package=$3 rev=$4 digest=$5
-    case $label in ''|*[!a-zA-Z0-9._-]*) usage ;; esac
+    set_source_dir "$label"
     case $digest in ''|*[!0-9a-f]*) usage ;; esac
     [ "${#digest}" -eq 64 ] || usage
     [ -f "$package" ] || usage
@@ -307,11 +350,8 @@ cmd_source_package() {
         printf '%s\n' "L’empreinte du paquet diffère du reçu." >&2
         exit 3
     fi
-    require_bench "$bench"
-    require_idle "$bench"
-    set_source_dir "$label"
     dir=$source_dir
-    prepare_storage "$bench" "$dir"
+    prepare_source "$bench"
     # shellcheck disable=SC2016
     dock 1800s exec -i "$bench" /bin/sh -eu -c '
         [ ! -e "$1" ] || { printf "%s\n" "Source déjà présente dans $1." >&2; exit 3; }
@@ -342,16 +382,14 @@ cmd_resync() {
     # Révision suivante d'une source déjà transférée : remplace l'arbre, garde node_modules et dist.
     [ $# -eq 3 ] || usage
     bench=$1 label=$2 rev=$3
-    require_bench "$bench"
-    require_idle "$bench"
-    commit=$(git -C "$repo" rev-parse --verify "$rev^{commit}")
     set_source_dir "$label"
     dir=$source_dir
-    prepare_storage "$bench" "$dir"
+    commit=$(git -C "$repo" rev-parse --verify --end-of-options "$rev^{commit}")
+    prepare_source "$bench"
     prepare_archive "$commit"
     # shellcheck disable=SC2016
     dock 1800s exec "$bench" /bin/sh -eu -c '
-        src=$1 keep=$1.keep
+        src=$1 keep=${1%/*}/.resync-${1##*/}
         [ -d "$src" ] || { printf "%s\n" "Source absente : $src" >&2; exit 3; }
         rm -rf "$keep"
         mkdir -p "$keep"
@@ -366,7 +404,7 @@ cmd_resync() {
     archive_into "$bench" "$dir" "$commit"
     # shellcheck disable=SC2016
     dock 600s exec "$bench" /bin/sh -eu -c '
-        src=$1 keep=$1.keep
+        src=$1 keep=${1%/*}/.resync-${1##*/}
         mkdir -p "$src/apps/gui-renderer"
         for name in node_modules dist; do
             if [ -d "$keep/$name" ]; then
@@ -382,14 +420,21 @@ run_logged() {
     # $1 conteneur, $2 label, $3 journal, $4 délai, $5 répertoire, reste : commande invitée.
     bench=$1 label=$2 log=$3 limit=$4 dir=$5
     shift 5
+    acquire_bench_lock
+    require_bench "$bench"
     require_idle "$bench"
     set_source_dir "${source_label:-$label}"
     tree=$source_dir
     last_tree_file=$bench_target/.unleash-last-tree
     prepare_storage "$bench" "$tree" "$dir" "$last_tree_file"
-    acquire_bench_lock
+    if [ -n "${UNLEASH_BENCH_SOURCE_SHA:-}" ]; then
+        actual=$(dock 240s exec "$bench" cat "$tree/.unleash-source-sha") || return 3
+        if [ "$actual" != "$UNLEASH_BENCH_SOURCE_SHA" ]; then
+            printf 'Révision différente dans %s. Attendu %s, lu %s.\n' "$tree" "$UNLEASH_BENCH_SOURCE_SHA" "$actual" >&2
+            return 3
+        fi
+    fi
     status=0
-    trap 'release_bench_lock' EXIT INT TERM
     # Volume partagé, arbres différents : les artefacts des crates du dépôt ne dépendent pas du
     # chemin des sources. Si un autre arbre a compilé depuis le dernier contrôle de celui-ci,
     # Cargo les croirait à jour et lierait le code de l'autre arbre. On rend alors les sources
@@ -412,6 +457,9 @@ run_logged() {
             fi
             ;;
     esac
+    if [ "$shared" = true ]; then
+        set -- env CARGO_INCREMENTAL=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_DEV_DEBUG=0 "$@"
+    fi
     # shellcheck disable=SC2016
     dock $((limit + 600))s exec -e "CARGO_HOME=$bench_cargo_home" -e "CARGO_TARGET_DIR=$bench_target" \
         "$bench" /bin/sh -c '
@@ -447,11 +495,9 @@ run_logged() {
     count=$(grep -Fxc "$marker" "$log" || :)
     if [ "$count" != 1 ]; then
         printf 'Issue inconnue pour %s : code %s, marqueur %s fois, journal %s\n' "$label" "$status" "$count" "$log" >&2
-        release_bench_lock
         return 3
     fi
     printf '%s code %s, journal %s\n' "$label" "$status" "$log"
-    release_bench_lock
     return "$status"
 }
 
@@ -463,7 +509,6 @@ cmd_cargo() {
     shift 4
     set_source_dir "${source_label:-$label}"
     dir=$source_dir
-    require_bench "$bench"
     printf 'cargo %s : %s\n' "$label" "$*" >> "$log"
     run_logged "$bench" "$label" "$log" "$limit" "$dir" cargo "+$toolchain" "$@"
 }
@@ -474,7 +519,6 @@ cmd_renderer() {
     shift 4
     set_source_dir "${source_label:-$label}"
     dir=$source_dir/apps/gui-renderer
-    require_bench "$bench"
     printf 'renderer %s : %s\n' "$label" "$*" >> "$log"
     run_logged "$bench" "$label" "$log" "$limit" "$dir" pnpm "$@"
 }
@@ -487,7 +531,6 @@ cmd_run() {
     shift 4
     set_source_dir "${source_label:-$label}"
     dir=$source_dir
-    require_bench "$bench"
     printf 'run %s : %s\n' "$label" "$*" >> "$log"
     run_logged "$bench" "$label" "$log" "$limit" "$dir" "$@"
 }
@@ -506,13 +549,29 @@ cmd_shell() {
     exec timeout --kill-after=5s "${UNLEASH_BENCH_SHELL_LIMIT:-900s}" docker --context "$context" exec "$@"
 }
 
-[ $# -ge 1 ] || usage
+[ $# -ge 2 ] || usage
+command=$1
+shift
+shared=false
+if [ "$1" = shared ]; then
+    shared=true
+    shift
+    set -- "$shared_name" "$@"
+    if [ -n "$bench_root" ] || [ "$image" != "$shared_image" ] ||
+        [ "${UNLEASH_BENCH_TARGET_VOLUME:-$shared_target}" != "$shared_target" ]; then
+        printf '%s\n' 'shared exige son image et ses volumes communs. Pour un autre stockage, utiliser le nom explicite.' >&2
+        exit 2
+    fi
+fi
 if [ -z "$bench_root" ]; then
     mkdir -p "$lock_root"
 fi
 lock_dir=$lock_root
-command=$1
-shift
+lock_owned=false
+source_archive=
+trap 'finish_operation' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 case $command in
     preflight) cmd_preflight "$@" ;;
     create) cmd_create "$@" ;;

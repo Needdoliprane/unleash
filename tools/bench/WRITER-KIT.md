@@ -21,22 +21,25 @@ Il complète le mandat : résultat attendu, périmètre, preuve, remise.
 
 ## Banc
 
-- Conteneur attribué : donné par le mandat (`UNLEASH_BENCH`). Réseau aucun, CPU et mémoire bornés.
+- Le sélecteur `shared` utilise le conteneur commun et ses caches chauds. ROOT en coordonne le cycle de vie. Un mandat qui attribue un autre conteneur utilise son nom explicite.
 - Scripts : `tools/bench/` du worktree attribué. Usage complet, variables et codes de sortie : [README.md](README.md).
 - Le banc lit les sources **depuis Git** : committer d'abord dans le worktree (un commit de travail suffit),
   puis transférer la révision.
 
 ```sh
 B=tools/bench/bench.sh                 # depuis la racine du worktree
-E=<dossier de preuves attribué>
-C=<conteneur attribué>
-L=<label court, par exemple g0005-list-runs>
+C=shared
+# E désigne le dossier de preuves attribué et L le label du chantier, par exemple g0005-list-runs.
+: "${E:?Définir le dossier de preuves}" "${L:?Définir le label de source}"
 
 # 1. Transfert initial de la révision (une fois)
-sh "$B" source "$C" "$L" <sha>
+UNLEASH_BENCH_SOURCE_SHA=$(git rev-parse --verify 'HEAD^{commit}') || exit 1
+export UNLEASH_BENCH_SOURCE_SHA
+sh "$B" source "$C" "$L" "$UNLEASH_BENCH_SOURCE_SHA"
 
-# 2. Révision suivante (remplace l'arbre, garde node_modules et dist)
-sh "$B" resync "$C" "$L" <sha>
+# 2. Après le commit suivant, actualiser le SHA puis remplacer l’arbre du même label
+UNLEASH_BENCH_SOURCE_SHA=$(git rev-parse --verify 'HEAD^{commit}') || exit 1
+sh "$B" resync "$C" "$L" "$UNLEASH_BENCH_SOURCE_SHA"
 
 # 3. Après chaque transfert : le rendu du renderer, que le crate de la GUI exige
 sh "$B" renderer "$C" "$L" "$E/renderer-install.log" 1800 install --frozen-lockfile --offline --store-dir /opt/pnpm-store
@@ -55,9 +58,11 @@ UNLEASH_BENCH_SOURCE_LABEL="$L" sh "$B" run "$C" "$L-process-host" "$E/process-h
 - `RUSTDOCFLAGS=-Dwarnings` s'écrit sans espace : cette forme passe à travers le préfixe de commande imposé.
 - Environnement fixé dans le banc : `CARGO_TARGET_DIR=/cargo-target` (volume du conteneur), `RUSTFLAGS=-D warnings`
   (comme la CI), `CARGO_HOME` avec registre en lecture seule. `--locked --offline` obligatoire.
-- Le volume de compilation peut être partagé avec d'autres bancs. Chaque contrôle y prend un verrou global et
-  marque l'arbre compilé : « Attente du verrou des bancs » ou « Blocking waiting for file lock on
-  build directory » signifie qu'un autre banc travaille : attendre, ne pas relancer.
+- Le transfert et chaque contrôle sur le banc commun prennent le verrou global. Garder le SHA exporté pour
+  vérifier le label au moment du contrôle. Le contrôle conserve la marque de l’arbre compilé.
+- `shared` fixe par défaut `CARGO_INCREMENTAL=0`, `CARGO_PROFILE_TEST_DEBUG=0` et `CARGO_PROFILE_DEV_DEBUG=0`
+  pour les commandes invitées de contrôle. Pour un diagnostic, `run` accepte par exemple
+  `env CARGO_PROFILE_TEST_DEBUG=1 cargo +1.94.1 test --locked --offline …`.
 - Le disque de la machine virtuelle Docker est lent. Les délais des appels sont larges ; laisser faire.
 - Le banc refuse un contrôle si le conteneur n'est pas en service, si son réseau n'est pas `none` ou s'il est
   occupé : c'est voulu. Attendre, ne pas forcer.
@@ -66,7 +71,7 @@ UNLEASH_BENCH_SOURCE_LABEL="$L" sh "$B" run "$C" "$L-process-host" "$E/process-h
   Une issue inconnue n'est jamais un résultat : réconcilier les effets du banc avant de relancer.
 - Chaque contrôle laisse un journal dans le dossier de preuves ; le rendre avec son code de sortie.
 - Pour mettre en forme : lancer `cargo +1.94.1 fmt --all` dans le banc (`run`), puis recopier chaque fichier modifié
-  du banc vers le worktree : `sh "$B" shell "$C" "cat /work/src-$L/<chemin>" > <chemin-du-worktree>"`.
+  du banc vers le worktree pendant le créneau convenu avec ROOT, par exemple `sh "$B" shell shared "cat /work/src-$L/$chemin" > "$chemin"`.
   Vérifier ensuite `git diff --stat` dans le worktree : seuls les fichiers attendus doivent changer.
 - Renderer : `pnpm --dir apps/gui-renderer run typecheck|lint|test` dans le banc, après l'étape 3.
 
