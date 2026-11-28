@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use unleash_domain::{
     AdmissionClass, AuthorityGeneration, DaemonEpoch, DaemonMode, DataLocality, InvocationId,
-    ProjectId, Revision, RunId, Sha256Digest, TimestampMs, skill::is_supported_skill_format,
+    PoolId, ProjectId, Revision, RunId, Sha256Digest, TimestampMs, skill::is_supported_skill_format,
 };
 use unleash_protocol::{
     ProviderAuthentication, ProviderPricing, ReasonCode, canonical_sha256, canonicalize_to_vec,
@@ -94,6 +94,13 @@ struct VerifiedAssignment {
     valid_until: TimestampMs,
 }
 
+struct PublishedAssignment {
+    evidence: Uuid,
+    source: Revision,
+    observations: Revision,
+    valid_until: TimestampMs,
+}
+
 impl UnleashStore {
     /// Observe the exact queued assignment and publish its evidence for the scheduler.
     ///
@@ -107,6 +114,23 @@ impl UnleashStore {
         &self,
         invocation: InvocationId,
     ) -> Result<Option<Uuid>, StoreError> {
+        let Some(published) = self.publish_assignment_observation(invocation, None)? else {
+            return Ok(None);
+        };
+        let snapshot = self.execution_admission_snapshot(self.global_execution_pool_id()?)?;
+        Ok(snapshot
+            .queued
+            .iter()
+            .find(|entry| entry.unit == AdmissionUnit::Invocation(invocation))
+            .and_then(|entry| entry.eligibility_evidence)
+            .filter(|current| *current == published.evidence))
+    }
+
+    fn publish_assignment_observation(
+        &self,
+        invocation: InvocationId,
+        turn: Option<AdmissionSnapshotToken>,
+    ) -> Result<Option<PublishedAssignment>, StoreError> {
         let Some(initial) = read_assignment(self, invocation)? else {
             return Ok(None);
         };
@@ -130,14 +154,14 @@ impl UnleashStore {
             self.write_prepared_object_bytes(&prepared, &bytes)?;
             // Preparation can advance the source clock. Observe the inputs again on a reader.
             let Some(verified) = read_assignment(self, invocation)? else {
-                return Ok(false);
+                return Ok(None);
             };
             if initial.pins != verified.pins
                 || initial.authority != verified.authority
                 || initial.epoch != verified.epoch
                 || initial.effects != verified.effects
             {
-                return Ok(false);
+                return Ok(None);
             }
             let request = PublishObjectReferenceRequest {
                 pin_id: prepared.pin_id.clone(),
@@ -149,36 +173,89 @@ impl UnleashStore {
             };
             let handle = prepared.clone();
             self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
-                verified.publish(
+                if let Some(turn) = turn {
+                    require_turn_inputs(tx, turn)?;
+                    if turn.valid_until.is_some_and(|deadline| now >= deadline) {
+                        return Err(super::invalid("snapshot admission expiré avant observation"));
+                    }
+                }
+                if !verified.publish(
                     tx,
                     &config,
                     now,
                     (&handle, &request),
                     (invocation, evidence_id),
-                )
+                )? {
+                    return Ok(None);
+                }
+                Ok(Some(PublishedAssignment {
+                    evidence: evidence_id,
+                    source: revision(tx)?,
+                    observations: observation_revision(tx)?,
+                    valid_until: verified.valid_until,
+                }))
             })
         })();
         match published {
-            Ok(true) => {}
-            Ok(false) => {
+            Ok(Some(observation)) => Ok(Some(observation)),
+            Ok(None) => {
                 self.release_pin(&prepared.pin_id)?;
-                return Ok(None);
+                Ok(None)
             }
             Err(error) => {
                 if let Err(release_error) = self.release_pin(&prepared.pin_id) {
                     tracing::warn!(%release_error, "could not release eligibility preparation");
                 }
-                return Err(error);
+                Err(error)
             }
         }
+    }
 
-        let snapshot = self.execution_admission_snapshot(self.global_execution_pool_id()?)?;
-        Ok(snapshot
-            .queued
-            .iter()
-            .find(|entry| entry.unit == AdmissionUnit::Invocation(invocation))
-            .and_then(|entry| entry.eligibility_evidence)
-            .filter(|current| *current == evidence_id))
+    /// Reobserve missing assignments once before preparing the election. Only
+    /// publications made by this turn may advance its observation precondition.
+    pub(crate) fn prepare_scheduled_assignments(
+        &self,
+        pool: PoolId,
+        expected: AdmissionSnapshotToken,
+    ) -> Result<(AdmissionSnapshotToken, ScheduledAssignmentInventories), StoreError> {
+        let prepare = |token| {
+            self.read_snapshot(|conn, _| {
+                ScheduledAssignmentInventories::prepare(conn, self.config(), token)
+            })
+        };
+        let (inventories, missing) = prepare(expected)?;
+        if missing.is_empty() {
+            return Ok((expected, inventories));
+        }
+        let snapshot = self.execution_admission_snapshot(pool)?;
+        let conflict = |current| StoreError::RevisionConflict {
+            current_revision: current,
+            expected_revision: expected.inputs,
+            command_id: None,
+        };
+        if snapshot.token != expected {
+            return Err(conflict(snapshot.source_revision));
+        }
+        let mut renewed = expected;
+        // This list is fixed by the original reader snapshot. Later arrivals
+        // and concurrent changes require their own turn.
+        for id in missing {
+            let Some(published) = self.publish_assignment_observation(id, Some(renewed))? else {
+                continue;
+            };
+            if published.source != expected.inputs {
+                return Err(conflict(published.source));
+            }
+            renewed.observations = published.observations;
+            let deadline = published.valid_until;
+            let earliest = renewed.valid_until.map_or(deadline, |old| old.min(deadline));
+            renewed.valid_until = Some(earliest);
+        }
+        if renewed == expected {
+            return Ok((expected, inventories));
+        }
+        let (inventories, _) = prepare(renewed)?;
+        Ok((renewed, inventories))
     }
 }
 
@@ -316,7 +393,9 @@ fn read_assignment(
         let Some(raw_limits) = bundle.get("limits") else {
             return Ok(None);
         };
-        let limits: ModelPolicyLimits = serde_json::from_value(raw_limits.clone())?;
+        let Ok(limits) = serde_json::from_value::<ModelPolicyLimits>(raw_limits.clone()) else {
+            return Ok(None);
+        };
         if limits.max_llm_calls != 0
             || limits.max_output_tokens != 0
             || limits.max_cost_microusd != 0
@@ -348,7 +427,9 @@ fn read_assignment(
         let Some(raw_profile) = effective.get("preferred_profile_ref") else {
             return Ok(None);
         };
-        let profile = serde_json::from_value(raw_profile.clone())?;
+        let Ok(profile) = serde_json::from_value::<PreferredProfileRef>(raw_profile.clone()) else {
+            return Ok(None);
+        };
         let profile_digest = pins.profile_digest.parse()?;
         if !retained_profile_is_local(conn, &daemon, project, &pins, &profile)?
             || available_artifact(read_verified_evidence_bytes_bounded(
@@ -943,28 +1024,36 @@ pub(crate) struct ScheduledAssignmentInventories {
     observations: BTreeMap<InvocationId, PreparedInventory>,
 }
 
+fn require_turn_inputs(
+    conn: &Connection,
+    expected: AdmissionSnapshotToken,
+) -> Result<DaemonStateRow, StoreError> {
+    let daemon = read_daemon_state_conn(conn)?;
+    check_lineage(
+        &daemon,
+        expected.authority_generation,
+        expected.daemon_epoch,
+    )?;
+    let source = revision(conn)?;
+    if source != expected.inputs || observation_revision(conn)? != expected.observations {
+        return Err(StoreError::RevisionConflict {
+            current_revision: source,
+            expected_revision: expected.inputs,
+            command_id: None,
+        });
+    }
+    Ok(daemon)
+}
+
 impl ScheduledAssignmentInventories {
     /// Read one retained observation per observed assignment. The complete effect
     /// documents are checked only for the winner, immediately before its lease.
-    pub(crate) fn prepare(
+    fn prepare(
         conn: &Connection,
         config: &StoreConfig,
         expected: AdmissionSnapshotToken,
-    ) -> Result<Self, StoreError> {
-        let daemon = read_daemon_state_conn(conn)?;
-        check_lineage(
-            &daemon,
-            expected.authority_generation,
-            expected.daemon_epoch,
-        )?;
-        let source = revision(conn)?;
-        if source != expected.inputs || observation_revision(conn)? != expected.observations {
-            return Err(StoreError::RevisionConflict {
-                current_revision: source,
-                expected_revision: expected.inputs,
-                command_id: None,
-            });
-        }
+    ) -> Result<(Self, Vec<InvocationId>), StoreError> {
+        let daemon = require_turn_inputs(conn, expected)?;
         let now = config.clock.now_ms();
         let mut statement = conn.prepare(
             "SELECT invocation_id,revision FROM invocations
@@ -972,12 +1061,14 @@ impl ScheduledAssignmentInventories {
         )?;
         let mut rows = statement.query([])?;
         let mut inventories = BTreeMap::new();
+        let mut missing = Vec::new();
         while let Some(row) = rows.next()? {
             let invocation: InvocationId = row.get::<_, String>(0)?.parse()?;
             let unit = AdmissionUnit::Invocation(invocation);
             let unit_revision = Revision::new(unsigned(row.get(1)?)?);
-            let binding = eligibility_binding(unit, unit_revision, &daemon, source);
+            let binding = eligibility_binding(unit, unit_revision, &daemon, expected.inputs);
             let Some(current) = current_eligibility(conn, &binding, now)? else {
+                missing.push(invocation);
                 continue;
             };
             let digest = retained_observation_digest(conn, current.evidence, &binding)?;
@@ -994,10 +1085,13 @@ impl ScheduledAssignmentInventories {
                 },
             );
         }
-        Ok(Self {
-            prepared_at: now,
-            observations: inventories,
-        })
+        Ok((
+            Self {
+                prepared_at: now,
+                observations: inventories,
+            },
+            missing,
+        ))
     }
 
     /// Filter the policy and fairness view together after the raw token matches.

@@ -1432,7 +1432,8 @@ impl UnleashStore {
     ///
     /// Toute invocation issue d'une affectation doit porter l'inventaire exact
     /// de ses effets budgétés avant l'acquisition du bail. Le lecteur prépare
-    /// les observations d'inventaire. Le writer vérifie leur rattachement au
+    /// les observations d'inventaire. Le tour peut republier celles qui manquent
+    /// après relecture de chaque affectation. Le writer vérifie leur rattachement au
     /// jeton courant avant de soumettre les candidats au décideur et de valider
     /// les deltas d'équité. La closure ne fait aucune I/O et ne rappelle pas le Store.
     ///
@@ -1454,13 +1455,8 @@ impl UnleashStore {
             + 'static,
         R: Send + 'static,
     {
-        let inventories = self.read_snapshot(|conn, _| {
-            crate::admission::ScheduledAssignmentInventories::prepare(
-                conn,
-                &self.config,
-                source_revision,
-            )
-        })?;
+        let (source_revision, inventories) =
+            self.prepare_scheduled_assignments(pool_id, source_revision)?;
         let config = self.config.clone();
         self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
             crate::admission::commit_with_budget_policy(
