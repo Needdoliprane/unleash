@@ -10,8 +10,9 @@ use serde::de::DeserializeOwned;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
 use unleash_agent_worker::{
-    WorkerActivationReply, WorkerBinding, WorkerBootstrap, WorkerOutputFrame, WorkerPermit,
-    WorkerReply, WorkerReplyKind, WorkerTask, WorkerTaskPermit, WorkerWireVersion,
+    WorkerActivationReply, WorkerBinding, WorkerBootstrap, WorkerEntrySkill, WorkerOutputFrame,
+    WorkerPermit, WorkerReply, WorkerReplyKind, WorkerSkillDigests, WorkerSkillEntryKey,
+    WorkerSkillPermit, WorkerSkillVersionKey, WorkerTask, WorkerTaskPermit, WorkerWireVersion,
 };
 use unleash_domain::Sha256Digest;
 use unleash_platform::{
@@ -21,6 +22,7 @@ use unleash_platform::{
 use unleash_protocol::{EventCursor, MAX_FRAME_BYTES, write_frame};
 use unleash_store::{
     AdmissionCommit, StoreError, UnleashStore, WorkerLaunchPreparation, WorkerProcessObservation,
+    WorkflowValidationRegistryScope,
 };
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -144,7 +146,7 @@ impl PendingInvocationWorker {
         let start_observation = observation.clone();
         let start_store = Arc::clone(&store);
         let start = tokio::task::spawn_blocking(move || {
-            let (permit, task_digest) = encode_worker_permit(&preparation, &binding)?;
+            let (permit, expected) = encode_worker_permit(&preparation, &binding)?;
             if !matches!(
                 verify_process_identity(&identity),
                 Ok(ProcessVerification::Match)
@@ -153,11 +155,11 @@ impl PendingInvocationWorker {
             }
             let cursor =
                 start_store.commit_invocation_worker_running(preparation, start_observation)?;
-            Ok((cursor, permit, task_digest))
+            Ok((cursor, permit, expected))
         })
         .await
         .unwrap_or(Err(WorkerLaunchError::NativeProcess));
-        let (start_cursor, permit, task_digest) = match start {
+        let (start_cursor, permit, expected) = match start {
             Ok(started) => started,
             Err(error) => return Err(self.close_and_report_failure(error).await),
         };
@@ -174,7 +176,7 @@ impl PendingInvocationWorker {
         } else {
             None
         };
-        let Some(acknowledgement) = reply.and_then(|reply| reply.confirm(&self.ready, task_digest))
+        let Some(acknowledgement) = reply.and_then(|reply| expected.confirm(reply, &self.ready))
         else {
             let preparation = self.preparation.clone();
             let process_exit_observed = self.close_after_failed_activation().await;
@@ -476,30 +478,46 @@ fn prepare_frame(
 }
 
 fn worker_wire_version(preparation: &WorkerLaunchPreparation) -> WorkerWireVersion {
-    if preparation.workflow_task().is_some() {
-        WorkerWireVersion::V2
-    } else {
-        WorkerWireVersion::V1
+    match preparation.workflow_task() {
+        Some(task) if task.entry_skill().is_some() => WorkerWireVersion::V3,
+        Some(_) => WorkerWireVersion::V2,
+        None => WorkerWireVersion::V1,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum WorkerPermitExpectation {
+    Legacy(Option<Sha256Digest>),
+    Skill(WorkerSkillDigests),
+}
+
+impl WorkerPermitExpectation {
+    fn confirm(self, reply: WorkerActivationReply, ready: &WorkerReply) -> Option<WorkerReply> {
+        match self {
+            Self::Legacy(task_digest) => reply.confirm(ready, task_digest),
+            Self::Skill(digests) => reply.confirm_skill(ready, digests),
+        }
     }
 }
 
 fn encode_worker_permit(
     preparation: &WorkerLaunchPreparation,
     binding: &WorkerBinding,
-) -> Result<(Vec<u8>, Option<Sha256Digest>), WorkerLaunchError> {
+) -> Result<(Vec<u8>, WorkerPermitExpectation), WorkerLaunchError> {
     let Some(task) = preparation.workflow_task() else {
         let permit = WorkerPermit {
             wire_version: WorkerWireVersion::V1,
             binding: binding.clone(),
         };
-        return Ok((encode_frame(&permit)?, None));
+        let frame = encode_frame(&permit)?;
+        return Ok((frame, WorkerPermitExpectation::Legacy(None)));
     };
     let inputs = task
         .inputs()
         .as_object()
         .cloned()
         .ok_or(WorkerLaunchError::Readiness)?;
-    let task = WorkerTask::new(
+    let workflow_task = WorkerTask::new(
         task.run_id(),
         task.step_id(),
         task.task_id(),
@@ -508,13 +526,43 @@ fn encode_worker_permit(
         task.contract_version_id(),
         inputs,
     );
-    let digest = task.digest().map_err(|_| WorkerLaunchError::Readiness)?;
+    if let Some(skill) = task.entry_skill() {
+        let pin = skill.pin();
+        if pin.entry_kind != "skill" {
+            return Err(WorkerLaunchError::Readiness);
+        }
+        let project = match pin.scope {
+            WorkflowValidationRegistryScope::Global => None,
+            WorkflowValidationRegistryScope::Project(project) => Some(project),
+        };
+        let text = std::str::from_utf8(skill.bytes()).map_err(|_| WorkerLaunchError::Readiness)?;
+        let entry_skill = WorkerEntrySkill::new(
+            WorkerSkillEntryKey::try_from(pin.entry_id.as_str().to_owned())
+                .map_err(|_| WorkerLaunchError::Readiness)?,
+            WorkerSkillVersionKey::try_from(pin.registry_version_id.as_str().to_owned())
+                .map_err(|_| WorkerLaunchError::Readiness)?,
+            pin.version,
+            project,
+            pin.content_hash,
+            text,
+        );
+        let (permit, digests) = WorkerSkillPermit::new(binding.clone(), workflow_task, entry_skill)
+            .map_err(|_| WorkerLaunchError::Readiness)?;
+        let frame = encode_frame(&permit)?;
+        return Ok((frame, WorkerPermitExpectation::Skill(digests)));
+    }
+    let digest = workflow_task
+        .digest()
+        .map_err(|_| WorkerLaunchError::Readiness)?;
     let permit = WorkerTaskPermit {
         wire_version: WorkerWireVersion::V2,
         binding: binding.clone(),
-        workflow_task: task,
+        workflow_task,
     };
-    Ok((encode_frame(&permit)?, Some(digest)))
+    Ok((
+        encode_frame(&permit)?,
+        WorkerPermitExpectation::Legacy(Some(digest)),
+    ))
 }
 
 fn encode_frame(message: &impl serde::Serialize) -> Result<Vec<u8>, WorkerLaunchError> {
