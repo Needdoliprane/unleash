@@ -12,9 +12,16 @@ use std::sync::{
 #[path = "support/workflow_task.rs"]
 mod workflow_task;
 
-use serde_json::Value;
-use unleash_domain::{ActorId, RequestId, Revision, Sha256Digest, StepId, TaskId};
-use unleash_protocol::canonicalize_to_vec;
+#[expect(
+    dead_code,
+    reason = "This suite uses the shared run fixture with custom entry documents"
+)]
+#[path = "support/workflow_run.rs"]
+mod workflow_run;
+
+use serde_json::{Value, json};
+use unleash_domain::{ActorId, AgentLevel, RequestId, Revision, Sha256Digest, StepId, TaskId};
+use unleash_protocol::{ReceiptState, canonical_sha256, canonicalize_to_vec};
 use unleash_store::{
     AdmissionUnit, CommitOutcome, CutpointObserver, ExecutionPoolParams, InitialContextPlan,
     PreparedTaskAssignment, StoreConfig, StoreCutpoint, StoreError, UnleashStore, WriteCriticality,
@@ -95,6 +102,99 @@ impl Fixture {
             Ok(())
         }).unwrap();
     }
+}
+
+#[test]
+fn t_f005_004_starts_with_the_pinned_canonical_entry_contract() {
+    let directory = local_test_dir("f005-store-canonical-skill").unwrap();
+    let mut skill: Value = serde_json::from_str(include_str!(
+        "../../../.claude/examples/integration-skill.json"
+    ))
+    .unwrap();
+    let mut profile: Value = serde_json::from_str(include_str!(
+        "../../../.claude/examples/contract-profile.json"
+    ))
+    .unwrap();
+    *skill.get_mut("skill_id").unwrap() = json!("skill.fixture");
+    *skill.pointer_mut("/contract/contract_id").unwrap() = json!("contract.fixture");
+    *skill.pointer_mut("/acl/read_scopes").unwrap() = json!(["project"]);
+    *profile.get_mut("profile_id").unwrap() = json!("contract.fixture");
+    let profile_hash = canonical_sha256(&profile).unwrap();
+
+    let (fixture, create, caller) = workflow_run::prepare_with_entry_documents(
+        StoreConfig::new(directory.path()),
+        ActorId::new("user:fixture-owner").unwrap(),
+        AgentLevel::N,
+        |workflow, scope, project| {
+            let mut task = workflow.get_mut("body").unwrap().take();
+            *task.get_mut("max_attempts").unwrap() = json!(1);
+            *task.get_mut("inputs").unwrap() = json!({
+                "source_missions": ["fixture-source"],
+                "target_ref": "refs/heads/fixture",
+            });
+            *workflow.get_mut("body").unwrap() =
+                json!({"id": "delivery", "kind": "sequence", "steps": [task]});
+            *workflow
+                .pointer_mut("/budget/max_step_activations")
+                .unwrap() = json!(2);
+            *scope.pointer_mut("/scopes/implementation").unwrap() =
+                json!({"scope_id": project, "scope_revision": 1});
+        },
+        |legacy_skill, legacy_profile| {
+            skill.get_mut("scope")
+                .unwrap()
+                .clone_from(legacy_skill.get("scope").unwrap());
+            *legacy_skill = skill;
+            *legacy_profile = profile;
+        },
+    );
+    let run = workflow_run::RUN;
+    let project = create.project_id.unwrap();
+    fixture
+        .store
+        .create_prepared_workflow_run(create, caller.clone())
+        .unwrap();
+    let plan = fixture
+        .store
+        .get_run_snapshot(run, project, None)
+        .unwrap()
+        .value
+        .plan
+        .unwrap();
+    assert_eq!(
+        plan.pointer("/bindings/developer/contracts"),
+        Some(&json!([{
+            "registry_version_id": "contract-v1",
+            "content_hash": profile_hash,
+            "scope": {"kind": "project", "owner_id": project}
+        }]))
+    );
+    let started = fixture
+        .store
+        .start_prepared_workflow_run(
+            fixture.envelope(23, run.as_uuid(), Revision::new(1), "StartRun"),
+            caller,
+        )
+        .unwrap();
+    assert!(matches!(started, CommitOutcome::Committed(_)));
+    assert_eq!(started.receipt().state, ReceiptState::Completed);
+    assert_eq!(started.receipt().new_revision, Revision::new(2));
+    let ready = fixture
+        .store
+        .read_snapshot(|db, _| {
+            Ok(db.query_row(
+                "SELECT COUNT(*) FROM tasks t
+                  JOIN step_instances s ON s.step_id=t.step_id AND s.run_id=t.run_id
+                 WHERE t.run_id=?1 AND t.contract_version_id='contract-v1'
+                   AND t.state='ready' AND s.state='ready'
+                   AND s.definition_node_id='develop' AND s.step_attempt=1",
+                [run.to_string()],
+                |row| row.get::<_, i64>(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(ready, 1);
+    fixture.store.shutdown().unwrap();
 }
 
 #[test]
