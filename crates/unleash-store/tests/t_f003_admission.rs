@@ -20,8 +20,7 @@ use unleash_store::{
     AdmissionUnit, AdmissionUrgency, AggregateKind, CommandMutation, CommitCommandRequest,
     EventAppendSpec, ExecutionCheckpointObservation, ExecutionPoolParams, FenceAssertion,
     PrepareObjectRequest, PublishObjectReferenceRequest, ReadEventsOutcome, StoreConfig,
-    StoreError, UnleashStore, WorkerProcessObservation,
-    WriteCriticality,
+    StoreError, UnleashStore, WorkerProcessObservation, WriteCriticality,
 };
 use unleash_testkit::local_test_dir;
 use uuid::Uuid;
