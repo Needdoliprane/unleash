@@ -7,9 +7,11 @@ use std::sync::Arc;
 
 use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags};
+use unleash_domain::Revision;
 use unleash_store::{
-    CURRENT_SCHEMA_VERSION, CutpointObserver, StoreConfig, StoreCutpoint, StoreError,
-    StoreOpenStage, UnleashStore,
+    CURRENT_SCHEMA_VERSION, CutpointObserver, ExecutionPoolSettings, RetentionPolicySettings,
+    SettingsScopeKind, StoreConfig, StoreCutpoint, StoreError, StoreOpenStage, UnleashStore,
+    WriteCriticality,
 };
 use unleash_testkit::local_test_dir;
 
@@ -88,6 +90,52 @@ fn t_f002_005_initializes_and_reopens_current_schema() {
         .unwrap();
     assert_eq!(actor, "uid:fixture-actor");
     reopened.shutdown().unwrap();
+}
+
+#[test]
+fn t_f002_005_settings_metadata_does_not_grant_model_authority()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = local_test_dir("f002-005-settings-model-metadata")?;
+    let config = StoreConfig::new(directory.path());
+    let store = UnleashStore::open(config.clone())?;
+    let metadata = r#"{"model_policy_versions":[{"policy_id":"fixture-metadata"}]}"#;
+    store.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+        tx.execute(
+            "INSERT INTO settings (scope_kind, scope_id, revision, execution_pool_json,
+                     retention_policy_json, extra_typed_json, updated_at_ms, updated_by_actor)
+                 VALUES ('user', 'default', 7, ?1, ?2, ?3, ?4, 'fixture')",
+            rusqlite::params![
+                serde_json::to_string(&ExecutionPoolSettings::default())?,
+                serde_json::to_string(&RetentionPolicySettings::default())?,
+                metadata,
+                now.as_i64(),
+            ],
+        )?;
+        Ok(())
+    })?;
+    let before = store.read_settings(SettingsScopeKind::User, "default")?;
+    assert_eq!(before.revision, Revision::new(7));
+    assert_eq!(
+        before.extra_typed,
+        serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(metadata)?
+    );
+    store.shutdown()?;
+
+    let reopened = UnleashStore::open(config)?;
+    let after = reopened.read_settings(SettingsScopeKind::User, "default")?;
+    assert_eq!(after, before);
+    assert!(after.model_selection_bindings.is_empty());
+    let history: String = reopened.read_snapshot(|db, _| {
+        Ok(db.query_row(
+            "SELECT model_policy_history_json FROM settings
+             WHERE scope_kind = 'user' AND scope_id = 'default'",
+            [],
+            |row| row.get(0),
+        )?)
+    })?;
+    assert_eq!(history, "[]");
+    reopened.shutdown()?;
+    Ok(())
 }
 
 #[test]
