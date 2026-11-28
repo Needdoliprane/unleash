@@ -888,7 +888,7 @@ async fn t_f006_validation_compiles_against_published_catalogue() {
     let manifest: Value = serde_json::from_slice(&manifest_bytes).unwrap();
     for (revision, digest) in expected_versions {
         assert!(
-            manifest_contains_version(&manifest, revision, digest.as_prefixed_str()),
+            manifest_contains_version(&manifest, revision, &digest.as_prefixed_str()),
             "Couple durable {revision} / {digest} absent du manifeste {manifest}"
         );
     }
