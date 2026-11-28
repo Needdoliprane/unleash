@@ -11,3 +11,8 @@ pub mod parsers;
 pub mod verdict;
 
 pub use catalog::{SchemaCheck, SchemaRuleError, SchemaVerdict, evaluate_schema_rule};
+
+pub use verdict::{
+    CompletionDecision, CompletionVerdict, OnUnknown, RuleResult, RuleSeverity, VerdictStatus,
+    evaluate_completion,
+};
