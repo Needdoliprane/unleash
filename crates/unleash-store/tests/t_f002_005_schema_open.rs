@@ -105,7 +105,7 @@ fn t_f002_005_refuses_a_changed_catalogue_with_current_marker() {
             .unwrap();
     }
     let bytes = fs::read(&config.db_path).unwrap();
-    let entries = directory_entries(directory.path());
+    let entries = directory_entries(directory.path()).unwrap();
     let wal = sidecar(&config.db_path, "-wal");
     assert!(!wal.try_exists().unwrap());
 
@@ -117,7 +117,7 @@ fn t_f002_005_refuses_a_changed_catalogue_with_current_marker() {
     if wal.try_exists().unwrap() {
         assert!(fs::read(wal).unwrap().is_empty());
     }
-    assert_only_native_sidecars_added(&config, entries);
+    assert_only_native_sidecars_added(&config, entries).unwrap();
 }
 
 #[test]
@@ -153,7 +153,7 @@ fn t_f002_005_rejects_catalogue_changes_committed_only_to_the_wal() {
     let wal = sidecar(&config.db_path, "-wal");
     fs::write(&config.db_path, &db_bytes).unwrap();
     fs::write(&wal, &wal_bytes).unwrap();
-    let entries = directory_entries(&config.data_root);
+    let entries = directory_entries(&config.data_root).unwrap();
 
     let failure = UnleashStore::open_classified(config.clone()).unwrap_err();
 
@@ -161,13 +161,12 @@ fn t_f002_005_rejects_catalogue_changes_committed_only_to_the_wal() {
     assert!(matches!(failure.error, StoreError::SqliteSchemaMismatch(_)));
     assert_eq!(fs::read(&config.db_path).unwrap(), db_bytes);
     assert_eq!(fs::read(wal).unwrap(), wal_bytes);
-    assert_only_native_sidecars_added(&config, entries);
+    assert_only_native_sidecars_added(&config, entries).unwrap();
 }
 
-fn directory_entries(path: &Path) -> BTreeSet<PathBuf> {
-    fs::read_dir(path)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
+fn directory_entries(path: &Path) -> std::io::Result<BTreeSet<PathBuf>> {
+    fs::read_dir(path)?
+        .map(|entry| entry.map(|entry| entry.path()))
         .collect()
 }
 
@@ -177,15 +176,19 @@ fn sidecar(db_path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-fn assert_only_native_sidecars_added(config: &StoreConfig, mut expected: BTreeSet<PathBuf>) {
+fn assert_only_native_sidecars_added(
+    config: &StoreConfig,
+    mut expected: BTreeSet<PathBuf>,
+) -> std::io::Result<()> {
     for suffix in ["-wal", "-shm"] {
         let path = sidecar(&config.db_path, suffix);
-        if path.try_exists().unwrap() {
-            assert!(fs::symlink_metadata(&path).unwrap().is_file());
+        if path.try_exists()? {
+            assert!(fs::symlink_metadata(&path)?.is_file());
             expected.insert(path);
         }
     }
-    assert_eq!(directory_entries(&config.data_root), expected);
+    assert_eq!(directory_entries(&config.data_root)?, expected);
+    Ok(())
 }
 
 struct InterruptInitialization;
