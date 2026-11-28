@@ -7,7 +7,7 @@
 La V1 publiée fournira le premier schéma de référence. Jusqu’à cette publication, chaque révision fournit le SQL complet du schéma courant pour SQLite et pour le profil MySQL en qualification. Une évolution modifie ce SQL de création. Le développeur arrête l’instance concernée, recrée explicitement la base de développement désignée, puis repart des fixtures de cette révision.
 
 - Une base vide reçoit directement le schéma courant. SQLite engage sa création dans une transaction. MySQL qualifie le schéma complet avant la première admission.
-- Le Store vérifie en lecture toute base non vide avant écriture persistante et admission. Une base d’une autre révision, incomplète ou inconnue est refusée. La recréation est réservée à une base de développement explicitement désignée et reste extérieure au démarrage du daemon.
+- Le Store vérifie en lecture toute base non vide avant admission ou modification du schéma, des données ou de l’état d’autorité. Une base d’une autre révision, incomplète ou inconnue est refusée. Les fichiers techniques de lecture du WAL suivent le profil natif de SQLite. La recréation est réservée à une base de développement explicitement désignée et reste extérieure au démarrage du daemon.
 - Le produit et les outils de développement n’entretiennent aucune chaîne de migrations, backfill, conversion, downgrade ou couche de rétrocompatibilité historique pré-V1. Une sauvegarde du schéma courant peut être restaurée selon le contrat F018. Les schémas de snapshots antérieurs restent incompatibles.
 
 La reprise, les transactions, les reçus et les garanties d’exclusion s’appliquent à des redémarrages sur le même schéma. Les contrats et profils explicitement retenus comme fonctionnalités de V1 suivent leurs propres exigences.

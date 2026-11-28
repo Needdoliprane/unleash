@@ -14,7 +14,7 @@
     "cache/"
   ],
   "hash_algorithm": "sha256",
-  "source_tree_digest": "da7b82f9258148033345277adff3bd62210f5541e3ece64091a41d31c19cb125",
+  "source_tree_digest": "47206f5f25aa3ace24e60ec9126df2cd63016c904bf46db95def29f51e248ce5",
   "files": [
     {
       "path": "INDEX.md",
@@ -294,8 +294,8 @@
     },
     {
       "path": "architecture/adr/ADR-23-current-database-schema.md",
-      "sha256": "baaf2c4f0e2536d8b577cfc164e776b33331f7d52b3fb939088013fbd4a5c056",
-      "bytes": 2134,
+      "sha256": "0b038cb91470a570b997758b4c9c1d356eed99398386b3e7d564007aaa11d335",
+      "bytes": 2257,
       "media_type": "text/markdown"
     },
     {
@@ -378,8 +378,8 @@
     },
     {
       "path": "architecture/runtime-lifecycle.md",
-      "sha256": "f90eee211183b790fac07ce4b88eaf6ba8376e19b19b5dd2c32f6a60789a5bd3",
-      "bytes": 15691,
+      "sha256": "ab930fec41c17bcfc3ce06103f6a41ab65366ec14c16df6b30d7e725c19ea906",
+      "bytes": 15713,
       "media_type": "text/markdown"
     },
     {
@@ -408,8 +408,8 @@
     },
     {
       "path": "architecture/sqlite-design.md",
-      "sha256": "2b824e8e7bab77024cc326141d4bf17243dcc8d799b406775e569f03812c7d08",
-      "bytes": 79133,
+      "sha256": "1b1646e4653d3a3d05b55ac1aea061e0501c3ab01924a9fed3176f548f41a0e0",
+      "bytes": 79285,
       "media_type": "text/markdown"
     },
     {
