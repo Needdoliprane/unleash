@@ -95,24 +95,30 @@ fn t_f015_003_op_replays_same_command_id() {
     // La deuxième trame porte la même intention que la première.
     let commands = daemon.commands();
     assert_eq!(commands.len(), 2, "deux transmissions attendues");
-    let (first_frame, second_frame) = (
-        commands.first().unwrap(),
-        commands.last().unwrap(),
-    );
+    let (first_frame, second_frame) = (commands.first().unwrap(), commands.last().unwrap());
     assert_eq!(first_frame.command_id.to_string(), COMMAND_ID);
     assert_eq!(first_frame.command_type, "PauseMission");
     assert_eq!(first_frame.aggregate_id.to_string(), AGGREGATE);
     assert_eq!(first_frame.expected_revision.as_u64(), 3);
-    assert_eq!(first_frame.authority_generation, daemon.authority_generation());
+    assert_eq!(
+        first_frame.authority_generation,
+        daemon.authority_generation()
+    );
     assert_eq!(first_frame.actor_ref, None);
     assert_ne!(first_frame.request_id, second_frame.request_id);
     assert_eq!(first_frame.protocol_version, second_frame.protocol_version);
     assert_eq!(first_frame.command_id, second_frame.command_id);
-    assert_eq!(first_frame.authority_generation, second_frame.authority_generation);
+    assert_eq!(
+        first_frame.authority_generation,
+        second_frame.authority_generation
+    );
     assert_eq!(first_frame.actor_ref, second_frame.actor_ref);
     assert_eq!(first_frame.command_type, second_frame.command_type);
     assert_eq!(first_frame.aggregate_id, second_frame.aggregate_id);
-    assert_eq!(first_frame.expected_revision, second_frame.expected_revision);
+    assert_eq!(
+        first_frame.expected_revision,
+        second_frame.expected_revision
+    );
     assert_eq!(first_frame.project_id, second_frame.project_id);
     assert_eq!(
         serde_json::to_value(&first_frame.payload).unwrap(),

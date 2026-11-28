@@ -27,7 +27,7 @@ use unleash_client::{ClientConfig, ClientError, UnleashClient};
 use unleash_domain::{AuthorityGeneration, CommandId, ProjectId, RequestId, Revision};
 use unleash_protocol::{
     ClientKind, CommandEnvelope, CommandReceipt, ErrorCode, EventCursor, IpcError, MAX_FRAME_BYTES,
-    ProtocolError, ProtocolVersion, QueryEnvelope, ReceiptState, ReasonCode, SubscribeEventsFrame,
+    ProtocolError, ProtocolVersion, QueryEnvelope, ReasonCode, ReceiptState, SubscribeEventsFrame,
     SubscribeEventsRequest, from_json_str_strict, parse_json_value_strict,
 };
 use uuid::Uuid;
@@ -83,7 +83,7 @@ pub enum OpError {
     #[error(
         "Refus du daemon {code} ({reason}) : {message}",
         code = .0.code.as_str(),
-        reason = .0.reason_code.map(|reason| reason.as_str()).unwrap_or("sans raison"),
+        reason = .0.reason_code.as_ref().map_or("sans raison", ReasonCode::as_str),
         message = .0.message
     )]
     Refused(IpcError),
@@ -121,12 +121,11 @@ impl OpError {
     fn exit(&self) -> OpExit {
         match self {
             Self::Argument(_) => OpExit::Usage,
-            Self::Refused(refusal) => refused_exit(&refusal),
+            Self::Refused(refusal) => refused_exit(refusal),
             Self::Unavailable { .. } => OpExit::Unavailable,
             Self::Unknown { .. } => OpExit::Unknown,
-            Self::Output(_) => OpExit::Output,
+            Self::Output(_) | Self::Json(_) => OpExit::Output,
             Self::ConsumerClosed => OpExit::Success,
-            Self::Json(_) => OpExit::Output,
         }
     }
 }
@@ -137,23 +136,25 @@ fn refused_exit(refusal: &IpcError) -> OpExit {
         ErrorCode::InvalidArgument
         | ErrorCode::NotFoundOrHidden
         | ErrorCode::ProtocolIncompatible => OpExit::Usage,
-        ErrorCode::AuthenticationFailed
-        | ErrorCode::CapabilityDenied
-        | ErrorCode::ScopeDenied => OpExit::Denied,
-        ErrorCode::RevisionConflict
-        | ErrorCode::IdempotencyConflict
-        | ErrorCode::StaleFence => OpExit::Conflict,
+        ErrorCode::AuthenticationFailed | ErrorCode::CapabilityDenied | ErrorCode::ScopeDenied => {
+            OpExit::Denied
+        }
+        ErrorCode::RevisionConflict | ErrorCode::IdempotencyConflict | ErrorCode::StaleFence => {
+            OpExit::Conflict
+        }
         ErrorCode::ContractViolation
-            if refusal.reason_code == Some(ReasonCode::IdempotencyWindowExpired) => OpExit::Conflict,
+            if refusal.reason_code == Some(ReasonCode::IdempotencyWindowExpired) =>
+        {
+            OpExit::Conflict
+        }
         ErrorCode::BudgetExceeded
         | ErrorCode::IsolationUnavailable
         | ErrorCode::ContractViolation => OpExit::BusinessFailure,
-        ErrorCode::OutcomeUnknown => OpExit::Unknown,
         ErrorCode::ResourceBusy
         | ErrorCode::RateLimited
         | ErrorCode::ResyncRequired
         | ErrorCode::InternalFailure => OpExit::Busy,
-        // Classe inconnue de cette version du client : ni succès ni échec connu.
+        // Issue inconnue signalée par le daemon ou classe ajoutée après cette version du client.
         _ => OpExit::Unknown,
     }
 }
@@ -532,8 +533,9 @@ async fn read_payload(argument: Option<&str>) -> Result<Map<String, Value>, OpEr
     }
     let raw = std::str::from_utf8(&bytes)
         .map_err(|error| OpError::Argument(format!("charge utile {path:?} illisible : {error}")))?;
-    let value = parse_json_value_strict(raw)
-        .map_err(|error| OpError::Argument(format!("charge utile {path:?} : JSON invalide ({error})")))?;
+    let value = parse_json_value_strict(raw).map_err(|error| {
+        OpError::Argument(format!("charge utile {path:?} : JSON invalide ({error})"))
+    })?;
     match value {
         Value::Object(payload) => Ok(payload),
         other => Err(OpError::Argument(format!(
@@ -710,11 +712,9 @@ async fn follow(
     let deadline = Instant::now() + timeout;
     loop {
         let request_id = RequestId::from_uuid(next_uuid());
-        let inspection = tokio::time::timeout_at(
-            deadline,
-            client.get_command_receipt(request_id, command_id),
-        )
-        .await;
+        let inspection =
+            tokio::time::timeout_at(deadline, client.get_command_receipt(request_id, command_id))
+                .await;
         match inspection {
             Ok(Ok(found)) => {
                 latest = found.receipt;
@@ -807,17 +807,16 @@ async fn watch(
     after: Option<EventCursor>,
 ) -> Result<OpExit, OpError> {
     // Sans curseur : position courante du journal, lue avec la vue transactionnelle.
-    let start = match after {
-        Some(cursor) => cursor,
-        None => {
-            let request_id = RequestId::from_uuid(next_uuid());
-            context.request_id = Some(request_id);
-            client
-                .get_state_snapshot(request_id, None, Map::new())
-                .await
-                .map_err(|error| classify(error, Phase::Read))?
-                .1
-        }
+    let start = if let Some(cursor) = after {
+        cursor
+    } else {
+        let request_id = RequestId::from_uuid(next_uuid());
+        context.request_id = Some(request_id);
+        client
+            .get_state_snapshot(request_id, None, Map::new())
+            .await
+            .map_err(|error| classify(error, Phase::Read))?
+            .1
     };
     let mut reader = client
         .subscribe_events(&SubscribeEventsRequest {
@@ -830,16 +829,18 @@ async fn watch(
         .await
         .map_err(|error| classify(error, Phase::Read))?;
     let mut cursor = start;
-    streams.data(&Value::Object(head("started", cursor))).await?;
+    streams
+        .data(&Value::Object(head("started", cursor)))
+        .await?;
     let mut seen = Seen::default();
     let mut interrupt = signal(SignalKind::interrupt()).ok();
     let mut terminate = signal(SignalKind::terminate()).ok();
     loop {
         tokio::select! {
-            _ = wait_signal(interrupt.as_mut()) => {
+            () = wait_signal(interrupt.as_mut()) => {
                 return Ok(interrupted(streams, cursor, "interrupt").await);
             }
-            _ = wait_signal(terminate.as_mut()) => {
+            () = wait_signal(terminate.as_mut()) => {
                 return Ok(interrupted(streams, cursor, "terminate").await);
             }
             frame = reader.next_frame() => {

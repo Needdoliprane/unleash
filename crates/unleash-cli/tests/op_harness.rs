@@ -160,7 +160,7 @@ impl ServerState {
             actor_ref: String::from("client:local-user"),
             correlation_id: v4(0xC01),
             causation: EventCausation::from_command_receipt(ReceiptId::from_uuid(v4(
-                0xB000_0000 + sequence,
+                0xB000_0000 + sequence
             ))),
             command_id: None,
             payload_hash: Sha256Digest::from_bytes(format!("{event_type}:{sequence}").as_bytes()),
@@ -337,12 +337,7 @@ impl ServerState {
 }
 
 fn invalid_argument(message: &str) -> IpcError {
-    IpcError::new(
-        ErrorCode::InvalidArgument,
-        None,
-        message,
-        RetryClass::Never,
-    )
+    IpcError::new(ErrorCode::InvalidArgument, None, message, RetryClass::Never)
 }
 
 fn missing_receipt(command_id: CommandId) -> IpcError {
@@ -366,7 +361,10 @@ async fn read_frame(stream: &mut UnixStream) -> std::io::Result<Option<String>> 
         Err(error) => return Err(error),
     }
     let length = u32::from_be_bytes(header) as usize;
-    assert!(length <= MAX_FRAME_BYTES, "trame de test trop volumineuse : {length}");
+    assert!(
+        length <= MAX_FRAME_BYTES,
+        "trame de test trop volumineuse : {length}"
+    );
     let mut body = vec![0u8; length];
     stream.read_exact(&mut body).await?;
     Ok(Some(String::from_utf8(body).unwrap()))
