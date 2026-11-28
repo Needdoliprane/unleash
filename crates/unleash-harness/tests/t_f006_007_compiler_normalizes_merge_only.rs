@@ -251,7 +251,7 @@ fn t_f006_004_compile_rejects_incompatible_result_status() {
                         producer,
                         operator,
                     },
-                )) if pointer == expected_pointer && producer == "merge"
+                )) if pointer == expected_pointer && producer.as_str() == "merge"
                     && *operator == expected_operator
             ),
             "diagnostic attendu pour {expected_operator:?} à {expected_pointer}, reçu {result:?}"

@@ -1,5 +1,7 @@
 //! Compilation mécanique du sous-ensemble séquentiel v1 (REQ-COMP-007).
 
+use std::fmt;
+
 use serde_json::{Number, Value};
 use thiserror::Error;
 use unleash_domain::Sha256Digest;
@@ -45,10 +47,22 @@ pub enum CompilationDiagnostic {
         /// JSON Pointer du champ `path` dans la garde source.
         pointer: String,
         /// Nœud qui produit le résultat lu.
-        producer: String,
+        producer: Identifier,
         /// Comparaison appliquée au statut.
         operator: GuardOp,
     },
+}
+
+impl fmt::Display for CompilationDiagnostic {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let message = match self {
+            Self::LocalReference(_) | Self::ResultVisibility(_) => "référence ou portée invalide",
+            Self::IncompatibleResultStatus { .. } => {
+                "comparaison incompatible avec un statut de résultat textuel"
+            }
+        };
+        write!(formatter, "{message} ({self:?})")
+    }
 }
 
 /// Valeur par défaut ajoutée au document pendant la normalisation.
@@ -104,7 +118,7 @@ pub enum CompileWorkflowError {
         task_type: Option<TaskType>,
     },
     /// Premier diagnostic localisé produit par une passe du compilateur.
-    #[error("diagnostic de compilation ({0:?})")]
+    #[error("{0}")]
     Diagnostic(CompilationDiagnostic),
     /// Version exacte de rôle indisponible.
     #[error("version de rôle absente du catalogue ({0:?})")]
@@ -221,10 +235,10 @@ fn first_incompatible_result_status(guard: &Guard) -> Option<CompilationDiagnost
                 | Guard::Any { .. }
                 | Guard::Not { .. } => false,
             };
-            if incompatible {
+            if incompatible && let Ok(producer) = producer.parse() {
                 diagnostic = Some(CompilationDiagnostic::IncompatibleResultStatus {
                     pointer,
-                    producer: producer.to_owned(),
+                    producer,
                     operator: guard.op(),
                 });
             }
