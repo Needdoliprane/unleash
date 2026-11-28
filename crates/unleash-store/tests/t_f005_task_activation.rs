@@ -4,6 +4,7 @@
     reason = "Scénario de persistance dans un Store jetable"
 )]
 
+use std::collections::BTreeMap;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -17,11 +18,16 @@ use std::sync::{
 mod workflow_run;
 
 use serde_json::{Value, json};
-use unleash_domain::{ActorId, AgentLevel, RequestId, Revision, Sha256Digest, StepId, TaskId};
+use unleash_domain::{
+    ActorId, AgentLevel, AttemptId, InvocationId, RequestId, Revision, Sha256Digest, StepId, TaskId,
+    TimestampMs,
+};
 use unleash_protocol::{ReceiptState, canonical_sha256, canonicalize_to_vec};
 use unleash_store::{
-    AdmissionUnit, CommitOutcome, CutpointObserver, ExecutionPoolParams, InitialContextPlan,
-    PreparedTaskAssignment, StoreConfig, StoreCutpoint, StoreError, UnleashStore, WriteCriticality,
+    AdmissionCommit, AdmissionDecision, AdmissionEligibilityObservation, AdmissionOutcome,
+    AdmissionUnit, AdmissionUrgency, CommitOutcome, CutpointObserver, ExecutionPoolParams,
+    InitialContextPlan, PreparedTaskAssignment, StoreConfig, StoreCutpoint, StoreError, UnleashStore,
+    WriteCriticality,
 };
 use unleash_testkit::local_test_dir;
 use uuid::Uuid;
@@ -586,6 +592,129 @@ fn commits_assignment_and_queues_the_exact_invocation() {
         assert_eq!(committed, (1, 2, 2));
         Ok(())
     }).unwrap();
+}
+
+fn admit_workflow_invocation(fixture: &Fixture, invocation: InvocationId) -> AdmissionCommit {
+    let store = &fixture.store;
+    store
+        .configure_execution_pool(ExecutionPoolParams::default())
+        .unwrap();
+    let pool = store.global_execution_pool_id().unwrap();
+    let observer = "fixture-task-admission";
+    store
+        .register_principal(observer, "system", "system:fixture-task-admission")
+        .unwrap();
+    let evidence_id = Uuid::from_u128(0x5100);
+    let evidence = br#"{"source":"test fixture","eligible":true}"#;
+    fixture.retain_object(
+        evidence,
+        "admission_eligibility",
+        &evidence_id.to_string(),
+        "evidence_hash",
+    );
+    let unit = AdmissionUnit::Invocation(invocation);
+    let snapshot = store.execution_admission_snapshot(pool).unwrap();
+    let candidate = snapshot
+        .queued
+        .iter()
+        .find(|candidate| candidate.unit == unit)
+        .unwrap();
+    let project = candidate.project_id;
+    store
+        .record_admission_eligibility(AdmissionEligibilityObservation {
+            evidence_id,
+            observer_principal_id: observer.to_owned(),
+            object_hash: Sha256Digest::from_bytes(evidence),
+            unit,
+            unit_revision: candidate.revision,
+            source_revision: snapshot.source_revision,
+            authority_generation: snapshot.authority_generation,
+            daemon_epoch: snapshot.daemon_epoch,
+            valid_until: TimestampMs::new(i64::MAX),
+            urgency: AdmissionUrgency::Ordinary,
+        })
+        .unwrap();
+    let eligible = store.execution_admission_snapshot(pool).unwrap();
+    let outcome = store
+        .commit_execution_admission(pool, eligible.token, move |_| {
+            Ok(AdmissionDecision::Admit {
+                unit,
+                deficit_deltas: BTreeMap::from([(project, 0)]),
+                consecutive_controls: 0,
+                budgets: vec![],
+            })
+        })
+        .unwrap();
+    match outcome {
+        AdmissionOutcome::Admitted(commit) => *commit,
+        AdmissionOutcome::Unchanged => panic!("the workflow invocation should be admitted"),
+    }
+}
+
+fn publish_later_workflow_version(fixture: &Fixture) {
+    let version = "workflow.fixture.m2-task:v2";
+    let mut definition = fixture.bundle_document(fixture.plan.definition_hash);
+    *definition.get_mut("version").unwrap() = json!(2);
+    *definition
+        .pointer_mut("/body/steps/0/inputs/base_snapshot")
+        .unwrap() = json!("fixture-snapshot-v2");
+    let bytes = canonicalize_to_vec(&definition).unwrap();
+    fixture.retain_object(&bytes, "workflow_version", version, "content_hash");
+    fixture
+        .store
+        .register_workflow_version(version, "published", Sha256Digest::from_bytes(&bytes))
+        .unwrap();
+}
+
+#[test]
+fn t_f005_001_prepares_the_pinned_task_for_its_admitted_attempt() {
+    let (_directory, fixture, _cutpoint) = Fixture::new(true);
+    let (envelope, caller, assignment) = fixture.prepared_assignment();
+    let store = &fixture.store;
+    let assigned = store.assign_published_task(envelope, caller).unwrap();
+    assert!(matches!(assigned, CommitOutcome::Committed(_)));
+    let admission = admit_workflow_invocation(&fixture, assignment.invocation_id);
+    publish_later_workflow_version(&fixture);
+
+    let pool = store.global_execution_pool_id().unwrap();
+    let before_claim = store.execution_admission_snapshot(pool).unwrap();
+    assert_eq!(before_claim.pool.current_occupation, 1);
+    assert_eq!(before_claim.active[0].reservation_id, admission.reservation_id);
+    assert_eq!(before_claim.active[0].unit, admission.unit);
+
+    let attempt = admission.attempt_id.unwrap();
+    let mut wrong_attempt = admission.clone();
+    wrong_attempt.attempt_id = Some(AttemptId::from_u128(0x5101));
+    assert!(matches!(
+        store.claim_invocation_worker(wrong_attempt),
+        Err(StoreError::StaleFence { .. })
+    ));
+
+    let (preparation, manifest) = store.claim_invocation_worker(admission).unwrap();
+    assert_eq!(preparation.invocation_id, assignment.invocation_id);
+    assert_eq!(preparation.attempt_id, attempt);
+    assert_eq!(
+        Sha256Digest::from_bytes(&manifest),
+        preparation.context_manifest_digest
+    );
+    let task = preparation.workflow_task().unwrap();
+    assert_eq!(task.run_id(), fixture.run);
+    assert_eq!(task.step_id(), fixture.plan.step_id);
+    assert_eq!(task.task_id(), fixture.plan.task_id);
+    assert_eq!(task.workflow_version_id(), VERSION);
+    assert_eq!(task.definition_hash(), fixture.plan.definition_hash);
+    assert_eq!(task.contract_version_id(), fixture.plan.contract_version_id);
+    assert_eq!(
+        task.inputs(),
+        &json!({
+            "change_request": "Réaliser la modification du scope",
+            "base_snapshot": "fixture-snapshot-base",
+        })
+    );
+
+    let after_claim = store.execution_admission_snapshot(pool).unwrap();
+    assert_eq!(after_claim.pool.current_occupation, 1);
+    assert_eq!(after_claim.active, before_claim.active);
 }
 
 #[test]
