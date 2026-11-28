@@ -11,8 +11,13 @@ use crate::{StoreError, SystemUtcClock};
 
 const VERSION: i64 = 6;
 const SCHEMA: &str = include_str!("schema.sql");
-// Observed from schema.sql alone on MySQL 8.4.13 with quoted identifiers and UTF-8 results.
-const CATALOG_TABLE_COUNT: usize = 10;
+// To regenerate, apply only schema.sql to an empty MySQL 8.4.13 fixture in its default SQL mode.
+// Set sql_quote_show_create=1 and request utf8mb4 results. Count the tables and read each name
+// and its SHOW CREATE TABLE definition in ORDER BY BINARY TABLE_NAME. Remove the numeric
+// AUTO_INCREMENT table option from resource_fences. Feed each name, then its DDL, to SHA-256,
+// prefixing each field's exact UTF-8 bytes with its unsigned 8-byte big-endian length. Keep
+// internal newlines and exclude the SQL client's output delimiters.
+const CATALOG_TABLE_COUNT: u16 = 10;
 const CATALOG_DIGEST: &str =
     "sha256:7dc662d883c19c224b149330daaa1da56e5b23cacfd1d27a3a359af3709c8e31";
 
@@ -94,7 +99,7 @@ async fn prepare_schema(connection: &mut MySqlConnection) -> Result<u64, StoreEr
             .map_err(|_| unavailable("création du schéma de développement"))?;
         inventory = read_inventory(connection).await?;
     }
-    if inventory.len() != CATALOG_TABLE_COUNT {
+    if inventory.len() != usize::from(CATALOG_TABLE_COUNT) {
         return Err(incompatible("inventaire des tables"));
     }
     verify_catalog(connection, &inventory).await?;
@@ -124,8 +129,9 @@ async fn read_inventory(connection: &mut MySqlConnection) -> Result<Vec<String>,
     }
     sqlx::query_scalar(
         "SELECT TABLE_NAME FROM information_schema.TABLES
-         WHERE TABLE_SCHEMA = DATABASE() ORDER BY BINARY TABLE_NAME",
+         WHERE TABLE_SCHEMA = DATABASE() ORDER BY BINARY TABLE_NAME LIMIT ?",
     )
+    .bind(u64::from(CATALOG_TABLE_COUNT) + 1)
     .fetch_all(connection)
     .await
     .map_err(|_| unavailable("inventaire des tables"))
