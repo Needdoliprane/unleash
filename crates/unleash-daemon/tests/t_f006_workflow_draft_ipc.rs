@@ -1181,7 +1181,10 @@ fn assert_retained_publication(
             Ok(db.query_row(
                 "SELECT workflow_version_id FROM workflow_version_drafts
                  WHERE draft_id = ?1 AND project_id = ?2",
-                [PUBLISHED_VERSION_DRAFT.to_string(), report.project_id.to_string()],
+                [
+                    PUBLISHED_VERSION_DRAFT.to_string(),
+                    report.project_id.to_string(),
+                ],
                 |row| row.get(0),
             )?)
         })
