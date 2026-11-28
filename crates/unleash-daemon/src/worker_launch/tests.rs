@@ -1,5 +1,4 @@
 //! In-memory output frames for a durably started invocation.
-#![expect(clippy::unwrap_used, reason = "Synthetic Store and channel fixture")]
 
 use std::sync::Arc;
 
@@ -10,17 +9,9 @@ use unleash_store::{StoreConfig, UnleashStore, WorkerProcessObservation};
 use unleash_testkit::local_test_dir;
 
 use super::{WorkerLaunchError, collect_owned_invocation_output, encode_frame, prepare_frame};
-use crate::execution_scheduler::{ExecutionSchedulingInputs, schedule_execution};
-
-#[allow(dead_code, reason = "Shared with the mixed-unit admission suite")]
-#[path = "../../../unleash-store/tests/common/admission_fixture.rs"]
-mod admission_fixture;
-#[allow(dead_code, reason = "Shared with the packaged worker lifecycle suite")]
-#[path = "../../tests/support/worker_admission_fixture.rs"]
-mod worker_admission_fixture;
-
-use admission_fixture::POOL;
-use worker_admission_fixture::admit_worker_fixture;
+use crate::worker_shutdown_tests::{
+    admission_fixture::POOL, worker_admission_fixture::admit_worker_fixture,
+};
 
 const OUTPUT_JSON: &str = " {\r\n  \"bulk\": true,\r\n  \"nom\": \"été\"\r\n}\r\n";
 
