@@ -54,12 +54,26 @@ pub enum CompletionDecision {
 /// Agrégation des règles de clôture et conséquence prévue par le contrat.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CompletionVerdict<'a> {
+    status: VerdictStatus,
+    completion: CompletionDecision,
+    rule_results: &'a [RuleResult],
+}
+
+impl<'a> CompletionVerdict<'a> {
     /// Verdict global des règles obligatoires.
-    pub status: VerdictStatus,
+    pub const fn status(&self) -> VerdictStatus {
+        self.status
+    }
+
     /// Décision de clôture après application de la politique publiée.
-    pub completion: CompletionDecision,
+    pub const fn completion(&self) -> CompletionDecision {
+        self.completion
+    }
+
     /// Résultats des règles dans l'ordre fourni.
-    pub rule_results: &'a [RuleResult],
+    pub const fn rule_results(&self) -> &'a [RuleResult] {
+        self.rule_results
+    }
 }
 
 /// Agrège les résultats déjà évalués des règles applicables à la clôture.
