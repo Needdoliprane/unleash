@@ -76,7 +76,7 @@ fn mission(state: &str, revision: u64) -> serde_json::Value {
 }
 
 /// Réponse de lecture telle que `GetStateSnapshot` la rend (`crates/unleash-daemon/src/ipc.rs`).
-fn snapshot_with(missions: &serde_json::Value) -> BackendUpdate {
+fn snapshot_with(missions: &serde_json::Value, sequence: u64) -> BackendUpdate {
     BackendUpdate::QueryAnswered {
         operation: OperationName::GetStateSnapshot,
         result: json!({
@@ -96,7 +96,7 @@ fn snapshot_with(missions: &serde_json::Value) -> BackendUpdate {
         }),
         watermark: Some(EventCursor::new(
             StreamId::from_u128(STREAM),
-            Sequence::new(42),
+            Sequence::new(sequence),
         )),
     }
 }
@@ -120,8 +120,82 @@ fn connected_overview() -> TuiState {
             authority_generation: AuthorityGeneration::from_u128(LINEAGE),
         },
     );
-    apply_backend_update(&mut state, snapshot_with(&json!([mission("active", 4)])));
+    apply_backend_update(&mut state, snapshot_with(&json!([mission("active", 4)]), 42));
     state
+}
+
+/// `REQ-CLI-001` / `REQ-CLI-004` : une lecture par connexion peuple l'Overview sans action clavier.
+#[test]
+fn t_f015_001_loads_overview_once_per_connection() {
+    let mut state = TuiState::new(capabilities());
+    let (cmd_tx, mut cmd_rx) = mpsc::channel::<BackendCommand>(16);
+    let transport = Some(&cmd_tx);
+    let mut term = Terminal::new(TestBackend::new(120, 40)).expect("terminal 120x40");
+    let lineage = AuthorityGeneration::from_u128(LINEAGE);
+    assert!(state.spaces.overview.missions.is_empty());
+
+    for (revision, sequence) in [(4, 42), (5, 43)] {
+        if revision == 5 {
+            apply_backend_update_with_transport(
+                &mut state,
+                BackendUpdate::Disconnected {
+                    reason: "coupure de la fixture".to_owned(),
+                },
+                transport,
+            );
+            assert!(drain(&mut cmd_rx).is_empty(), "aucun envoi hors connexion");
+        }
+
+        apply_backend_update_with_transport(
+            &mut state,
+            BackendUpdate::Connected { cursor: None },
+            transport,
+        );
+        assert_eq!(state.authority_generation, None);
+        apply_backend_update_with_transport(
+            &mut state,
+            BackendUpdate::Lineage {
+                authority_generation: lineage,
+            },
+            transport,
+        );
+        assert_eq!(state.authority_generation, Some(lineage));
+        let emitted = drain(&mut cmd_rx);
+        assert!(
+            matches!(
+                emitted.as_slice(),
+                [BackendCommand::ExecuteQuery {
+                    operation: OperationName::GetStateSnapshot,
+                }]
+            ),
+            "la connexion doit demander exactement une lecture GetStateSnapshot : {emitted:?}"
+        );
+
+        apply_backend_update_with_transport(
+            &mut state,
+            snapshot_with(&json!([mission("active", revision)]), sequence),
+            transport,
+        );
+        assert_eq!(
+            state.spaces.overview.watermark,
+            Some(EventCursor::new(
+                StreamId::from_u128(STREAM),
+                Sequence::new(sequence),
+            ))
+        );
+        render_once(&mut term, &mut state).expect("rendu de l'Overview lu");
+        let screen = buffer_text(&term);
+        let row = screen
+            .lines()
+            .find(|line| line.contains("15f65a93"))
+            .expect("mission affichée après la lecture");
+        assert!(
+            row.contains("active") && row.contains(&format!("rev {revision}")),
+            "état et révision lus : {row}"
+        );
+        let extra = drain(&mut cmd_rx);
+        assert!(extra.is_empty(), "aucun envoi après la lecture : {extra:?}");
+    }
 }
 
 /// `T-F015-001` / `AC-F015-001` / `REQ-CLI-001` / `PAR-OVERVIEW-04` : la touche de pause sur une
