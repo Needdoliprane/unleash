@@ -10,8 +10,8 @@ use unleash_protocol::{MAX_FRAME_BYTES, from_json_str_strict};
 use crate::objects::read_verified_evidence_bytes_bounded;
 use crate::workflow_activation::verify_task_node;
 use crate::workflow_run_plan::{
-    ExecutionScope, RunManifestTarget, TaskWorkerRole, has_committed_plan,
-    load_worker_run_manifest, parse_hash, require_reference,
+    ExecutionScope, RegistryVersion, RunManifestTarget, RunPlan, TaskWorkerRole,
+    has_committed_plan, load_worker_run_manifest, parse_hash, require_reference,
 };
 use crate::{StoreConfig, StoreError, WorkflowValidationRegistryEntry};
 
@@ -23,6 +23,43 @@ pub struct WorkerWorkflowTask {
 }
 
 impl WorkerWorkflowTask {
+    /// Verify the entry slot of a queued assignment using the same causal binding as the worker.
+    pub(in crate::admission) fn matches_native_effect_slot(
+        (conn, config): (&Connection, &StoreConfig),
+        invocation: InvocationId,
+        (plan_hash, plan): (Sha256Digest, &RunPlan),
+        [role, skill, contract]: [&RegistryVersion; 3],
+        max_bytes: usize,
+    ) -> Result<bool, StoreError> {
+        let Some(binding) = read_binding(conn, invocation)? else {
+            return Ok(false);
+        };
+        let Some(committed) = &binding.committed_plan else {
+            return Ok(false);
+        };
+        if committed.bundle_hash != plan_hash.as_prefixed_str()
+            || binding.coordinates.definition != plan.definition_hash
+            || committed.role_version_id != role.id
+        {
+            return Ok(false);
+        }
+        let definition = binding.read_definition(conn, config, max_bytes)?;
+        let node = verify_task_node(&definition, &binding.node_id, binding.step_attempt)?;
+        if node.get("task_type").and_then(Value::as_str) != Some("execute_skill")
+            || !node.get("inputs").is_some_and(Value::is_object)
+        {
+            return Ok(false);
+        }
+        let scope = committed.execution_scope()?;
+        let bound = plan.bound_role(
+            node,
+            &scope.scope_id,
+            scope.scope_revision,
+            &binding.coordinates.contract_version,
+        )?;
+        Ok(bound == (role, skill, contract))
+    }
+
     /// Run whose definition was pinned at creation.
     pub const fn run_id(&self) -> RunId {
         self.coordinates.run
@@ -145,20 +182,24 @@ impl CommittedTaskPlan {
                 bundle_hash: parse_hash(&self.bundle_hash)?,
             },
         )?;
+        plan.resolve_claimed_worker_role(
+            (conn, config),
+            node,
+            &self.execution_scope()?,
+            &coordinates.contract_version,
+        )
+    }
+
+    fn execution_scope(&self) -> Result<ExecutionScope, StoreError> {
         let scope_revision = u64::try_from(self.scope_revision).map_err(|_| {
             StoreError::InvariantViolation(
                 "invalid retained workflow task scope revision".to_owned(),
             )
         })?;
-        plan.resolve_claimed_worker_role(
-            (conn, config),
-            node,
-            &ExecutionScope {
-                scope_id: self.scope_id.clone(),
-                scope_revision: Revision::new(scope_revision),
-            },
-            &coordinates.contract_version,
-        )
+        Ok(ExecutionScope {
+            scope_id: self.scope_id.clone(),
+            scope_revision: Revision::new(scope_revision),
+        })
     }
 
     fn read_entry_skill(
@@ -193,7 +234,7 @@ impl WorkflowTaskBinding {
         conn: &Connection,
         config: &StoreConfig,
     ) -> Result<WorkerWorkflowTask, StoreError> {
-        let definition = self.read_definition(conn, config)?;
+        let definition = self.read_definition(conn, config, MAX_FRAME_BYTES)?;
         let unavailable =
             || StoreError::EvidenceUnavailable("pinned task inputs unavailable".to_owned());
         let node = verify_task_node(&definition, &self.node_id, self.step_attempt)?;
@@ -224,7 +265,7 @@ impl WorkflowTaskBinding {
         if self.coordinates != task.coordinates {
             return Err(unavailable());
         }
-        let definition = self.read_definition(conn, config)?;
+        let definition = self.read_definition(conn, config, MAX_FRAME_BYTES)?;
         let node = verify_task_node(&definition, &self.node_id, self.step_attempt)?;
         let plan = self.committed_plan.ok_or_else(unavailable)?;
         let project = plan.project_id.parse()?;
@@ -247,13 +288,14 @@ impl WorkflowTaskBinding {
         &self,
         conn: &Connection,
         config: &StoreConfig,
+        max_bytes: usize,
     ) -> Result<Value, StoreError> {
         self.coordinates.require_definition(conn)?;
         let bytes = read_verified_evidence_bytes_bounded(
             conn,
             config,
             self.coordinates.definition,
-            MAX_FRAME_BYTES,
+            max_bytes,
         )?;
         let unavailable =
             || StoreError::EvidenceUnavailable("pinned task inputs unavailable".to_owned());
@@ -279,7 +321,7 @@ pub(super) fn read_binding(
 
     // The queue event ties the invocation to its assigned task. The activation
     // supplies the original definition digest, even after a new publication.
-    // Retain the plan hash and assigned role for verification after the claim.
+    // The plan hash and assigned role also bind the inventory read before the lease.
     let (run, step, task, version, definition, contract, node_id, step_attempt, plan) = conn
         .query_row(
             "SELECT r.run_id,s.step_id,t.task_id,v.workflow_version_id,v.content_hash,

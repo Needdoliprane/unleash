@@ -1594,7 +1594,7 @@ async fn handle_command_frame(
     }
 
     // Backpressure immédiate côté serveur IPC avant attente
-    let Ok(_in_flight_permit) = Arc::clone(&state.in_flight_mutations).try_acquire_owned() else {
+    let Ok(in_flight_permit) = Arc::clone(&state.in_flight_mutations).try_acquire_owned() else {
         let ipc = mutation_backpressure(cmd.command_id);
         let _ = write_json_frame_timeout(stream, &ipc, RESPONSE_WRITE_TIMEOUT).await;
         return false;
@@ -1803,6 +1803,30 @@ async fn handle_command_frame(
     if newly_committed || is_provider_profile_command(&cmd) {
         publish_committed_events_for_command(state, &receipt, num_events).await;
     }
+
+    let _assignment_reply_permit = if newly_committed
+        && cmd.command_type == "AssignTask"
+        && receipt.state == ReceiptState::Accepted
+    {
+        // The IPC reply and its observation share the mutation's original permit.
+        let permit = Arc::new(in_flight_permit);
+        if let Some(invocation) = receipt
+            .result_ref
+            .as_deref()
+            .and_then(|reference| reference.strip_prefix("invocation:"))
+            .and_then(|id| id.parse().ok())
+        {
+            drop(state.start_invocation_eligibility_observation(invocation, Arc::clone(&permit)));
+        } else {
+            tracing::warn!(
+                command_id = %receipt.command_id,
+                "Référence d'invocation absente du reçu d'affectation"
+            );
+        }
+        Some(permit)
+    } else {
+        None
+    };
 
     if cmd.command_type == "RequestBackup" {
         crate::backup_service::start(state, unleash_domain::BackupId::from_uuid(cmd.aggregate_id));
@@ -2158,7 +2182,8 @@ async fn prepare_command_request(
             )
             .await?
                 && let CommandMutation::SetSettings { patch, .. }
-                | CommandMutation::SetSettingsWithModelSelectionBinding { patch, .. } =
+                | CommandMutation::SetSettingsWithModelSelectionBinding { patch, .. }
+                | CommandMutation::SetSettingsWithModelPolicy { patch, .. } =
                     &mut prepared.req.mutation
             {
                 patch.extra_typed.get_or_insert_with(Map::new).insert(
@@ -2618,13 +2643,27 @@ fn prepare_admin_command(
                 .map(serde_json::from_value)
                 .transpose()
                 .map_err(|_| invalid())?;
-            if binding.is_some() {
+            let policy: Option<unleash_store::ModelPolicyVersionChange> = fields
+                .remove("model_policy_version")
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|_| invalid())?;
+            if binding.is_some() || policy.is_some() {
                 fields
                     .entry("confirm_retention_shortening")
                     .or_insert(Value::Bool(false));
             }
             let patch = strict_settings_patch(patch).ok_or_else(invalid)?;
-            let mutation = if let Some(binding) = binding {
+            let mutation = if let Some(policy) = policy {
+                CommandMutation::SetSettingsWithModelPolicy {
+                    scope_kind: payload.scope_kind,
+                    scope_id: payload.scope_id,
+                    caller,
+                    patch,
+                    binding: binding.map(Box::new),
+                    policy: Box::new(policy),
+                }
+            } else if let Some(binding) = binding {
                 CommandMutation::SetSettingsWithModelSelectionBinding {
                     scope_kind: payload.scope_kind,
                     scope_id: payload.scope_id,

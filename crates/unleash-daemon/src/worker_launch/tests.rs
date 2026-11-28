@@ -48,7 +48,8 @@ fn t_f003_001_collects_owned_invocation_output() {
     let directory = local_test_dir("worker-collect-output").unwrap();
     let store = Arc::new(UnleashStore::open(StoreConfig::new(directory.path())).unwrap());
     let (admission, _) = admit_worker_fixture(&store);
-    let (preparation, binding, _) = prepare_frame(&store, admission).unwrap();
+    let (preparation, header, _) = prepare_frame(&store, admission).unwrap();
+    let binding = header.binding;
     let daemon = store.daemon_state().unwrap();
     let identity = WorkerProcessObservation {
         pid: 101,
@@ -152,7 +153,8 @@ fn t_f005_001_delivers_pinned_task_after_activation() {
     register_later_task_definition(&fixture);
 
     let store = &fixture.store;
-    let (preparation, binding, bootstrap) = prepare_frame(store, admission).unwrap();
+    let (preparation, header, bootstrap) = prepare_frame(store, admission).unwrap();
+    let binding = header.binding;
     let task = preparation.workflow_task().unwrap();
     let work = worker_task_document(task);
     assert_eq!(
@@ -171,7 +173,8 @@ fn t_f005_001_delivers_pinned_task_after_activation() {
         })
     );
 
-    let (permit, expectation) = encode_worker_permit(&preparation, &binding).unwrap();
+    let (permit, expectation) =
+        encode_worker_permit(&preparation, &binding, header.wire_version).unwrap();
     let expected_digest = canonical_sha256(&work).unwrap();
     assert!(matches!(
         expectation,
@@ -240,7 +243,8 @@ fn t_f005_001_delivers_pinned_skill_after_activation() {
         prepare_skill_activation(config, |_| {}, |_, _| {});
     let store = &fixture.store;
     let attempt = admission.attempt_id.unwrap();
-    let (preparation, binding, bootstrap) = prepare_frame(store, admission).unwrap();
+    let (preparation, header, bootstrap) = prepare_frame(store, admission).unwrap();
+    let binding = header.binding;
     assert_eq!(binding.attempt_id, attempt);
     let task = preparation.workflow_task().unwrap();
     assert_eq!(task.run_id(), workflow_run::RUN);
@@ -266,7 +270,8 @@ fn t_f005_001_delivers_pinned_skill_after_activation() {
         "content_hash": content_hash,
         "byte_length": skill_json.len(),
     });
-    let (permit, expectation) = encode_worker_permit(&preparation, &binding).unwrap();
+    let (permit, expectation) =
+        encode_worker_permit(&preparation, &binding, header.wire_version).unwrap();
     let prepared = preparation.event_cursor;
     let started = commit_fixture_start(store, preparation);
     assert_eq!(started.stream_id, prepared.stream_id);
@@ -305,6 +310,70 @@ fn t_f005_001_delivers_pinned_skill_after_activation() {
     );
     assert_skill_confirmation(&replies, expectation);
     fixture.store.shutdown().unwrap();
+}
+
+#[test]
+fn t_f005_001_delivers_native_skill_on_the_v4_worker_channel() {
+    const WIRE_VERSION: &str = "unleash.agent-worker.v4";
+    const OUTPUT: &str =
+        r#"{"sha256":"sha256:abaa47f5ad3f64724ed045d310d2014af03eecd815771656b85c7f7d76d1accf"}"#;
+    let directory = local_test_dir("worker-native-skill-wire").unwrap();
+    let mut config = StoreConfig::new(directory.path());
+    config.min_free_space_bytes = 64 * 1024 * 1024;
+    let (fixture, _, skill_json, admission) =
+        prepare_skill_activation(config, |_| {}, configure_native_skill);
+    let (preparation, header, bootstrap) = prepare_frame(&fixture.store, admission).unwrap();
+    let binding = header.binding;
+    let (permit, expectation) =
+        encode_worker_permit(&preparation, &binding, header.wire_version).unwrap();
+    commit_fixture_start(&fixture.store, preparation);
+
+    assert_eq!(
+        read_worker_message(&bootstrap).get("wire_version"),
+        Some(&json!(WIRE_VERSION)),
+        "the pinned native skill selects the V4 bootstrap"
+    );
+    let sent = read_worker_message(&permit);
+    assert_eq!(sent.get("wire_version"), Some(&json!(WIRE_VERSION)));
+    assert_eq!(
+        sent.pointer("/entry_skill/bundle_json")
+            .and_then(Value::as_str),
+        Some(skill_json.as_str())
+    );
+    let (result, replies) = run_fixture_worker(&bootstrap, &permit);
+    assert!(result.is_ok(), "native permit refused: {result:?}");
+    assert_eq!(replies.len(), 3);
+    assert_eq!(
+        replies.first(),
+        Some(&worker_reply(WIRE_VERSION, "ready", &binding))
+    );
+    assert_skill_confirmation(&replies, expectation);
+    assert_eq!(
+        replies.get(2),
+        Some(&json!({
+            "kind": "output_candidate", "wire_version": WIRE_VERSION, "pid": std::process::id(),
+            "binding": binding, "output_json": OUTPUT
+        }))
+    );
+    fixture.store.shutdown().unwrap();
+}
+
+fn configure_native_skill(skill: &mut Value, profile: &mut Value) {
+    let mut native: Value = serde_json::from_str(include_str!(
+        "../../../../.claude/examples/native-json-sha256-skill.json"
+    ))
+    .unwrap();
+    for key in ["skill_id", "version", "scope"] {
+        native
+            .as_object_mut()
+            .unwrap()
+            .insert(key.into(), skill.get(key).unwrap().clone());
+    }
+    let rule = native.pointer("/contract/rules/0").unwrap().clone();
+    let input = native.get("input_schema").unwrap().clone();
+    let output = native.get("output_schema").unwrap().clone();
+    configure_fixture_contract_schemas(&mut native, profile, &rule, input, output);
+    *skill = native;
 }
 
 #[test]
@@ -367,8 +436,10 @@ fn assert_fixture_skill_output(
     );
     let store = Arc::new(fixture.store);
     let attempt = admission.attempt_id.unwrap();
-    let (preparation, binding, bootstrap) = prepare_frame(&store, admission).unwrap();
-    let (permit, expectation) = encode_worker_permit(&preparation, &binding).unwrap();
+    let (preparation, header, bootstrap) = prepare_frame(&store, admission).unwrap();
+    let binding = header.binding;
+    let (permit, expectation) =
+        encode_worker_permit(&preparation, &binding, header.wire_version).unwrap();
     let identity = fixture_process_observation(&store);
     let start = store
         .commit_invocation_worker_running(preparation.clone(), identity.clone())
@@ -447,6 +518,16 @@ fn configure_fixture_output_contract(skill: &mut Value, profile: &mut Value, rul
         "properties": {"length": {"type": "integer"}},
         "additionalProperties": false
     });
+    configure_fixture_contract_schemas(skill, profile, rule, input, output);
+}
+
+fn configure_fixture_contract_schemas(
+    skill: &mut Value,
+    profile: &mut Value,
+    rule: &Value,
+    input: Value,
+    output: Value,
+) {
     *profile = json!({
         "schema_version": "unleash.contract-profile.v1",
         "profile_id": "contract.fixture",
@@ -832,9 +913,11 @@ fn assert_ordinary_worker_protocol() {
     config.min_free_space_bytes = 64 * 1024 * 1024;
     let store = UnleashStore::open(config).unwrap();
     let (admission, _) = admit_worker_fixture(&store);
-    let (preparation, binding, bootstrap) = prepare_frame(&store, admission).unwrap();
+    let (preparation, header, bootstrap) = prepare_frame(&store, admission).unwrap();
+    let binding = header.binding;
     assert!(preparation.workflow_task().is_none());
-    let (permit, expectation) = encode_worker_permit(&preparation, &binding).unwrap();
+    let (permit, expectation) =
+        encode_worker_permit(&preparation, &binding, header.wire_version).unwrap();
     assert!(matches!(expectation, WorkerPermitExpectation::Legacy(None)));
     commit_fixture_start(&store, preparation);
     let (result, replies) = run_fixture_worker(&bootstrap, &permit);

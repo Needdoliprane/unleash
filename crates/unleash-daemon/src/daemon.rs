@@ -7,9 +7,11 @@ use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
-use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc, watch};
+use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use unleash_browser::LocalInventorySearchPaths;
-use unleash_domain::{AuthorityGeneration, DaemonEpoch, DaemonInstanceId, DaemonMode, StreamId};
+use unleash_domain::{
+    AuthorityGeneration, DaemonEpoch, DaemonInstanceId, DaemonMode, InvocationId, StreamId,
+};
 use unleash_platform::{
     ADMIN_PROOF_FILENAME, AuthorityLock, PlatformError, PlatformPaths, assert_not_under_claude,
     bind_private_unix_listener, canonical_rendezvous_dir, current_boot_identity, effective_uid,
@@ -21,7 +23,7 @@ use unleash_protocol::{
     ProtocolVersion, from_json_str_strict,
 };
 use unleash_store::{
-    DaemonShutdownPhase, DaemonStateRow, StoreConfig, StoreOpenFailure, UnleashStore,
+    DaemonShutdownPhase, DaemonStateRow, StoreConfig, StoreError, StoreOpenFailure, UnleashStore,
 };
 
 use crate::auth::AdministrativeAuthVerifier;
@@ -145,6 +147,39 @@ enum WorkerRuntime {
     Sqlite(std::sync::Weak<DaemonRuntimeState>),
     #[cfg(all(test, feature = "mysql"))]
     MySql,
+}
+
+impl DaemonRuntimeState {
+    pub(crate) fn start_invocation_eligibility_observation(
+        &self,
+        invocation: InvocationId,
+        mutation_permit: Arc<OwnedSemaphorePermit>,
+    ) -> Option<tokio::task::JoinHandle<Result<Option<uuid::Uuid>, StoreError>>> {
+        if self.current_mode() != DaemonMode::Ready {
+            return None;
+        }
+        let activity = self.broker_activity.admit()?;
+        let observation_store = Arc::clone(&self.store);
+        let drain_started = self.subscribe_drain_started();
+        Some(tokio::task::spawn_blocking(move || {
+            let _activity = activity;
+            let _mutation_permit = mutation_permit;
+            // Release the Store before the activity guard wakes the shutdown coordinator.
+            let store = observation_store;
+            if *drain_started.borrow() {
+                return Ok(None);
+            }
+            let observation = store.observe_invocation_admission_eligibility(invocation);
+            if let Err(ref error) = observation {
+                tracing::warn!(
+                    %invocation,
+                    reason = ?error.reason_code(),
+                    "Observation d'éligibilité impossible après affectation"
+                );
+            }
+            observation
+        }))
+    }
 }
 
 impl DaemonHandle {

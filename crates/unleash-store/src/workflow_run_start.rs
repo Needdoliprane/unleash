@@ -23,6 +23,7 @@ use crate::{
     workflow_activation::{insert_ready_task, node_activated_event},
     workflow_run_plan::{
         self, EntryTask, RunEntry, RunEntryKind, RunManifestTarget, RunPlan, invalid,
+        require_agent_task_allowed,
     },
 };
 
@@ -59,8 +60,8 @@ impl UnleashStore {
     /// the first ready task or terminates the run on a root failure.
     /// # Errors
     /// Refuses invalid or stale commands, missing evidence, unavailable scopes
-    /// and workflows whose entry needs a different reducer decision or exceeds
-    /// the activation budget.
+    /// and workflows whose entry needs a different reducer decision, exceeds the
+    /// activation budget or activates an agent task under `model_policy=forbidden`.
     pub fn start_prepared_workflow_run(
         &self,
         mut envelope: CommandEnvelope,
@@ -372,7 +373,10 @@ fn record_start(
     }
     // REQ-WF-002: a root fail closes locally in the start transaction.
     let (next, ended_at) = match &entry.kind {
-        RunEntryKind::Task(_) => (running, None),
+        RunEntryKind::Task(task) => {
+            require_agent_task_allowed(task.model_policy, &task.node_id)?;
+            (running, None)
+        }
         RunEntryKind::Fail { .. } => (
             transition_run(
                 running,

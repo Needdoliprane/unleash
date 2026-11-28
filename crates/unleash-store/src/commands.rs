@@ -483,6 +483,21 @@ pub enum CommandMutation {
         /// Changement de préférence pour la référence exacte du skill.
         binding: Box<crate::ModelSelectionBindingChange>,
     },
+    /// Publie ou révoque une version de politique avec la préférence de skill éventuelle.
+    SetSettingsWithModelPolicy {
+        /// Portée des paramètres modifiés.
+        scope_kind: SettingsScopeKind,
+        /// Identifiant de portée.
+        scope_id: String,
+        /// Autorité authentifiée.
+        caller: CallerAuthority,
+        /// Autres réglages de la même modification.
+        patch: SettingsPatch,
+        /// Préférence engagée par la même commande.
+        binding: Option<Box<crate::ModelSelectionBindingChange>>,
+        /// Publication ou révocation versionnée.
+        policy: Box<crate::ModelPolicyVersionChange>,
+    },
     /// Met à jour la politique d'isolation (`SetPolicy` : `standard` ou `strict`).
     SetPolicy {
         /// Portée de politique.
@@ -1375,20 +1390,33 @@ pub(crate) fn tx_commit_command(
         CommandMutation::PrepareProviderServiceLaunch { .. }
     )
     .then(|| format!("provider-service-launch:{}", req.envelope.aggregate_id));
-    let model_selection_result = if let CommandMutation::SetSettingsWithModelSelectionBinding {
-        scope_kind,
-        scope_id,
-        ..
-    } = &req.mutation
-    {
-        Some(crate::model_selection_bindings::result_ref_tx(
+    let model_settings_result = match &req.mutation {
+        CommandMutation::SetSettingsWithModelSelectionBinding {
+            scope_kind,
+            scope_id,
+            ..
+        }
+        | CommandMutation::SetSettingsWithModelPolicy {
+            scope_kind,
+            scope_id,
+            binding: Some(_),
+            ..
+        } => Some(crate::model_selection_bindings::result_ref_tx(
             tx,
             *scope_kind,
             scope_id,
             receipt_id,
-        )?)
-    } else {
-        None
+        )?),
+        CommandMutation::SetSettingsWithModelPolicy {
+            scope_kind,
+            scope_id,
+            ..
+        } => Some(crate::model_policy_versions::result_ref_tx(
+            tx,
+            (*scope_kind, scope_id),
+            receipt_id,
+        )?),
+        _ => None,
     };
     let receipt = CommandReceipt {
         receipt_id,
@@ -1407,7 +1435,7 @@ pub(crate) fn tx_commit_command(
             .or_else(|| reserved_backup.map(|id| format!("backup:{id}")))
             .or_else(|| prepared_probe.map(|id| format!("provider-probe:{id}")))
             .or(service_launch_result)
-            .or(model_selection_result)
+            .or(model_settings_result)
             .or(release_result)
             .or_else(|| {
                 if matches!(req.mutation, CommandMutation::SetProviderProfile { .. }) {
@@ -2486,6 +2514,13 @@ fn apply_command_mutation(
             caller,
             patch,
             ..
+        }
+        | CommandMutation::SetSettingsWithModelPolicy {
+            scope_kind,
+            scope_id,
+            caller,
+            patch,
+            ..
         } => {
             let project_id = if *scope_kind == SettingsScopeKind::Project {
                 Some(scope_id.parse::<ProjectId>()?)
@@ -2509,13 +2544,23 @@ fn apply_command_mutation(
                 patch,
                 config.id_generator.as_ref(),
             )?;
-            if let CommandMutation::SetSettingsWithModelSelectionBinding { binding, .. } = mutation
-            {
-                if &caller.actor_id != actor_id || envelope.command_type != "SetSettings" {
-                    return Err(StoreError::InvariantViolation(
-                        "model preference command identity diverges".to_owned(),
-                    ));
+            let (binding, policy) = match mutation {
+                CommandMutation::SetSettingsWithModelSelectionBinding { binding, .. } => {
+                    (Some(binding.as_ref()), None)
                 }
+                CommandMutation::SetSettingsWithModelPolicy {
+                    binding, policy, ..
+                } => (binding.as_deref(), Some(policy.as_ref())),
+                _ => (None, None),
+            };
+            if (binding.is_some() || policy.is_some())
+                && (&caller.actor_id != actor_id || envelope.command_type != "SetSettings")
+            {
+                return Err(StoreError::InvariantViolation(
+                    "model configuration command identity diverges".to_owned(),
+                ));
+            }
+            if let Some(binding) = binding {
                 crate::model_selection_bindings::append_tx(
                     tx,
                     (*scope_kind, scope_id),
@@ -2526,6 +2571,18 @@ fn apply_command_mutation(
                     },
                     binding,
                     config.id_generator.as_ref(),
+                )?;
+            }
+            if let Some(policy) = policy {
+                crate::model_policy_versions::append_tx(
+                    tx,
+                    (*scope_kind, scope_id),
+                    crate::model_policy_versions::PolicyEdit {
+                        command: envelope,
+                        caller,
+                        receipt_id,
+                    },
+                    policy,
                 )?;
             }
             let mut payload = Map::new();
