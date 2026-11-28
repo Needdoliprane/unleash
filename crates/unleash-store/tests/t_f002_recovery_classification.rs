@@ -115,7 +115,11 @@ fn t_f002_001_persists_daemon_shutdown_events_once() -> Result<(), Box<dyn Error
         (DaemonShutdownPhase::Stopped, stopped_payload),
         (DaemonShutdownPhase::Draining, requested_payload),
     ] {
-        assert!(store.persist_daemon_shutdown_phase(phase, payload)?.is_none());
+        assert!(
+            store
+                .persist_daemon_shutdown_phase(phase, payload)?
+                .is_none()
+        );
     }
     assert_eq!(store.daemon_state()?, finished);
     store.shutdown()?;
