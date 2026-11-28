@@ -26,7 +26,7 @@ Les dix-neuf ADR ci-dessous documentent options, risques, coûts de complexité 
 
 ## Proposition du 27 novembre 2026
 
-- [ADR-20](ADR-20-mysql-persistence.md) couvre l’option MySQL distante, l’exclusivité d’écriture et la qualification du second moteur de stockage.
+- [ADR-21](ADR-21-mysql-persistence.md) couvre l’option MySQL distante, l’exclusivité d’écriture et la qualification du second moteur de stockage.
 
 ## Procédure d’adoption
 
