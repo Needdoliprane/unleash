@@ -477,7 +477,9 @@ fn load_run_manifest_with_limit(
 ) -> Result<RunPlan, StoreError> {
     require_run_manifest(conn, &target.run.to_string(), target.bundle_hash)?;
     let bytes = match max_bytes {
-        Some(limit) => read_verified_evidence_bytes_bounded(conn, config, target.bundle_hash, limit),
+        Some(limit) => {
+            read_verified_evidence_bytes_bounded(conn, config, target.bundle_hash, limit)
+        }
         None => read_verified_object_bytes_conn(conn, config, target.bundle_hash),
     }?;
     let plan: RunPlan = decode_document(&bytes)?;

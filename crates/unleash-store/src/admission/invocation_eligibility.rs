@@ -569,7 +569,11 @@ fn project_reference(document: &Value, project: &str) -> Option<VersionRef> {
     (scope.kind == "project" && scope.owner_id.as_deref() == Some(project)).then_some(reference)
 }
 
-fn role_references(role: &Value, bundle: &Value, project: &str) -> Option<(VersionRef, VersionRef)> {
+fn role_references(
+    role: &Value,
+    bundle: &Value,
+    project: &str,
+) -> Option<(VersionRef, VersionRef)> {
     let entry_skill = role.get("entry_skill")?;
     let [only_skill] = array_field(role, "skills")? else {
         return None;
@@ -584,8 +588,9 @@ fn role_references(role: &Value, bundle: &Value, project: &str) -> Option<(Versi
         "skill_version": primary.version,
         "skill_scope": primary.scope,
     });
-    (only_skill == entry_skill && bundle.pointer("/model_selection_binding/skill_ref") == Some(&skill_ref))
-        .then_some((primary, contract))
+    (only_skill == entry_skill
+        && bundle.pointer("/model_selection_binding/skill_ref") == Some(&skill_ref))
+    .then_some((primary, contract))
 }
 
 fn array_field<'a>(document: &'a Value, field: &str) -> Option<&'a [Value]> {

@@ -2810,7 +2810,9 @@ async fn t_f003_005_daemon_turn_refuses_unattested_empty_effect_budget() {
     assert!(
         matches!(
             &outcome,
-            Err(WorkerLaunchError::Admission(StoreError::EvidenceUnavailable(_)))
+            Err(WorkerLaunchError::Admission(
+                StoreError::EvidenceUnavailable(_)
+            ))
         ),
         "expected missing effects evidence, got {outcome:?}"
     );

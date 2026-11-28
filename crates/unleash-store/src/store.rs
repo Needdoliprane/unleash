@@ -1318,7 +1318,7 @@ impl UnleashStore {
     ///
     /// La closure travaille sur le snapshot relu sous le writer, sans I/O et sans
     /// rappel au Store. Le rapport n'est rendu qu'en cas de succès du writer.
-    /// Les deux entrées automatiques passent par [Self::commit_scheduled_execution_admission].
+    /// Les deux entrées automatiques passent par [`Self::commit_scheduled_execution_admission`].
     ///
     /// # Errors
     ///
