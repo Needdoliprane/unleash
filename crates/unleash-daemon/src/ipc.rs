@@ -1365,6 +1365,14 @@ async fn handle_command_frame(
                 return false;
             }
         }
+    } else if cmd.command_type == "PublishWorkflowVersion" {
+        match commit_workflow_publication(Arc::clone(&state.store), session, cmd.clone()).await {
+            Ok(outcome) => (outcome, 1, None, None),
+            Err(ipc) => {
+                let _ = write_json_frame_timeout(stream, &ipc, RESPONSE_WRITE_TIMEOUT).await;
+                return false;
+            }
+        }
     } else if cmd.command_type == "ValidateWorkflowDraft" {
         match crate::workflow_validation_service::commit(
             Arc::clone(&state.store),
@@ -1651,6 +1659,30 @@ async fn commit_workflow_draft_from_version(
     .map_err(|error| {
         internal_ipc_error(
             &format!("Join error workflow draft command: {error}"),
+            Some(id),
+        )
+    })?
+    .map_err(|error| store_error_to_ipc_error(&error, Some(id)))
+}
+
+async fn commit_workflow_publication(
+    store: Arc<UnleashStore>,
+    session: &AuthenticatedSession,
+    command: CommandEnvelope,
+) -> Result<CommitOutcome, IpcError> {
+    let id = command.command_id;
+    let caller = CallerAuthority {
+        actor_id: session.actor_id.clone(),
+        role: CallerRole::HumanOperator,
+    };
+    let allowed_projects = session.allowed_projects.clone();
+    tokio::task::spawn_blocking(move || {
+        store.publish_workflow_version(command, caller, allowed_projects.as_ref())
+    })
+    .await
+    .map_err(|error| {
+        internal_ipc_error(
+            &format!("Join error workflow publication: {error}"),
             Some(id),
         )
     })?

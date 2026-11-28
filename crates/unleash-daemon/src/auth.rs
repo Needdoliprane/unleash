@@ -217,9 +217,11 @@ pub fn authorize_command(
     }
 
     let required = match cmd.command_type.as_str() {
-        "CreateProject" | "CreateWorkflowDraft" | "ReviseProject" | "ValidateWorkflowDraft" => {
-            Capability::ManageProjects
-        }
+        "CreateProject"
+        | "CreateWorkflowDraft"
+        | "ReviseProject"
+        | "ValidateWorkflowDraft"
+        | "PublishWorkflowVersion" => Capability::ManageProjects,
         "SetSettings"
         | "SetPolicy"
         | "ConfigureGuard"

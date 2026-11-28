@@ -13,19 +13,21 @@ use std::path::Path;
 use serde_json::{Map, Value, json};
 use unleash_client::{ClientConfig, ClientError, UnleashClient};
 use unleash_daemon::{DaemonConfig, DaemonStartOutcome, UnleashDaemon};
-use unleash_domain::{ActorId, CommandId, DraftId, ProjectId, RequestId, Revision, Sha256Digest};
+use unleash_domain::{
+    ActorId, CommandId, DraftId, ProjectId, RequestId, Revision, Sequence, Sha256Digest,
+};
 use unleash_platform::{current_boot_identity, effective_uid};
 use unleash_protocol::workflow_validation::{
     WorkflowCatalogueSnapshotRef, WorkflowValidationBounds, WorkflowValidationProfile,
     WorkflowValidationStatus,
 };
 use unleash_protocol::{
-    ClientKind, CommandEnvelope, CommandReceipt, CreateRunSource, ProtocolVersion, ReceiptState,
-    WorkflowValidationProjection, canonicalize_to_vec,
+    ClientKind, CommandEnvelope, CommandReceipt, CreateRunSource, ErrorCode, EventCausation,
+    ProtocolVersion, ReasonCode, ReceiptState, WorkflowValidationProjection, canonicalize_to_vec,
 };
 use unleash_store::{
-    AggregateKind, CommandMutation, CommitCommandRequest, PrepareObjectRequest, StoreConfig,
-    UnleashStore,
+    AggregateKind, CommandMutation, CommitCommandRequest, PrepareObjectRequest, ReadEventsOutcome,
+    StoreConfig, UnleashStore,
 };
 use unleash_testkit::local_test_dir;
 use uuid::Uuid;
@@ -167,7 +169,7 @@ fn seed_project_and_draft(store: &UnleashStore, actor: &ActorId, text: &str) {
     assert_eq!(outcome.receipt().new_revision, Revision::new(1));
 }
 
-fn seed_validated_draft(root: &Path) -> (WorkflowValidationProjection, Vec<u8>) {
+fn seed_validated_draft(root: &Path, catalogue: &Value) -> (WorkflowValidationProjection, Vec<u8>) {
     let store = UnleashStore::open(fixture_store_config(root)).expect("Store de fixture");
     let actor = ActorId::new(format!("uid:{}", effective_uid())).expect("acteur local de fixture");
     store
@@ -181,11 +183,7 @@ fn seed_validated_draft(root: &Path) -> (WorkflowValidationProjection, Vec<u8>) 
     seed_project_and_draft(&store, &actor, &text);
 
     // Le rapport valide est un résultat de fixture. Ce workflow n’épingle aucune dépendance.
-    let manifest = canonicalize_to_vec(&json!({
-        "schema_version": 1,
-        "profiles": [WorkflowValidationProfile::V1_1],
-    }))
-    .expect("manifeste JCS de fixture");
+    let manifest = canonicalize_to_vec(catalogue).expect("manifeste JCS de fixture");
     let digest = Sha256Digest::from_bytes(&normalized);
     let report = WorkflowValidationProjection {
         schema_version: 1,
@@ -302,6 +300,29 @@ async fn publish_and_derive(
     publish.request_id = RequestId::from_u128(0x6914);
     assert_eq!(client.send_command(&publish).await?, published);
 
+    let mut stale = publish.clone();
+    stale.request_id = RequestId::from_u128(0x6915);
+    stale.command_id = CommandId::from_u128(0x6915);
+    let refused = client.send_command(&stale).await;
+    assert!(
+        matches!(&refused, Err(ClientError::Remote(error))
+            if error.code == ErrorCode::RevisionConflict
+                && error.reason_code == Some(ReasonCode::PublicationConflict)),
+        "une nouvelle commande avec l'ancien numéro doit être refusée : {refused:?}"
+    );
+
+    let mut changed = publish.clone();
+    changed.request_id = RequestId::from_u128(0x6916);
+    let _ = changed
+        .payload
+        .insert("expected_previous_version".to_owned(), 1.into());
+    let refused = client.send_command(&changed).await;
+    assert!(
+        matches!(&refused, Err(ClientError::Remote(error))
+            if error.code == ErrorCode::IdempotencyConflict),
+        "le reçu historique ne couvre pas une autre intention : {refused:?}"
+    );
+
     let mut derive: CommandEnvelope = serde_json::from_str(include_str!(
         "../../../.claude/examples/ipc-create-workflow-version-draft.json"
     ))
@@ -336,12 +357,40 @@ fn assert_published_bytes(
     assert_eq!(snapshot.value.draft.text.as_bytes(), normalized);
     assert_eq!(snapshot.cursor.stream_id, published.event_cursor.stream_id);
     assert!(snapshot.cursor.sequence >= published.event_cursor.sequence);
+    assert_publication_event(&store, published, digest);
     store.shutdown().expect("fermer le Store de relecture");
 }
 
-#[tokio::test]
+#[expect(clippy::panic, reason = "Le témoin exige un seul événement engagé")]
+fn assert_publication_event(store: &UnleashStore, receipt: &CommandReceipt, digest: Sha256Digest) {
+    let events = store
+        .read_events(receipt.event_cursor.stream_id, Sequence::new(0), 32, None)
+        .expect("lecture du flux isolé de fixture");
+    let ReadEventsOutcome::Events { events, .. } = events else {
+        panic!("la fixture doit conserver son flux de publication");
+    };
+    let publications = events
+        .iter()
+        .filter(|event| event.event_type == "WorkflowVersionPublished")
+        .collect::<Vec<_>>();
+    let [event] = publications.as_slice() else {
+        panic!("une seule version publiée est attendue : {publications:?}");
+    };
+    assert_eq!(event.project_id, Some(PROJECT));
+    assert_eq!(event.command_id, Some(receipt.command_id));
+    assert_eq!(event.causation, EventCausation::from_command_receipt(receipt.receipt_id));
+    assert_eq!(event.sequence, receipt.event_cursor.sequence);
+    assert_eq!(event.payload.get("workflow_id"), Some(&json!(WORKFLOW_ID)));
+    assert_eq!(event.payload.get("version"), Some(&json!(VERSION)));
+    assert_eq!(event.payload.get("normalized_digest"), Some(&json!(digest)));
+    assert_eq!(
+        receipt.result_ref,
+        Some(format!("workflow-version:{}", event.aggregate_id))
+    );
+}
+
 #[expect(clippy::panic, reason = "Le témoin exige un daemon prêt sur son socket privé")]
-async fn t_f006_009_publishes_the_exact_validated_version_and_reuses_its_receipt() {
+async fn assert_publication(catalogue: Value) {
     let rendezvous = local_test_dir("f006-publish-rdv").expect("répertoire de socket de fixture");
     tokio::fs::set_permissions(rendezvous.path(), std::fs::Permissions::from_mode(0o700))
         .await
@@ -349,9 +398,10 @@ async fn t_f006_009_publishes_the_exact_validated_version_and_reuses_its_receipt
     let data = local_test_dir("f006-publish-data").expect("données isolées de fixture");
     let data_root = data.path().to_path_buf();
     let seed_root = data_root.clone();
-    let (report, normalized) = tokio::task::spawn_blocking(move || seed_validated_draft(&seed_root))
-        .await
-        .expect("préparation durable du brouillon et de son rapport");
+    let (report, normalized) =
+        tokio::task::spawn_blocking(move || seed_validated_draft(&seed_root, &catalogue))
+            .await
+            .expect("préparation durable du brouillon et de son rapport");
     let digest = Sha256Digest::from_bytes(&normalized);
 
     let config = DaemonConfig {
@@ -386,4 +436,23 @@ async fn t_f006_009_publishes_the_exact_validated_version_and_reuses_its_receipt
     })
     .await
     .expect("vérification des octets publiés après réouverture");
+}
+
+#[tokio::test]
+async fn t_f006_009_publishes_the_exact_validated_version_and_reuses_its_receipt() {
+    assert_publication(json!({
+        "schema_version": 1,
+        "profiles": [WorkflowValidationProfile::V1_1],
+    }))
+    .await;
+}
+
+#[tokio::test]
+async fn t_f006_009_accepts_an_explicitly_empty_dependency_manifest() {
+    assert_publication(json!({
+        "schema_version": 1,
+        "profiles": [WorkflowValidationProfile::V1_1],
+        "versions": [],
+    }))
+    .await;
 }
