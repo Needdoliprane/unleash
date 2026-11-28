@@ -55,9 +55,11 @@ fn admitted_workflow_attempt_keeps_model_authorization_event_after_restart() {
     let directory = local_test_dir("f012-workflow-model-authorization").unwrap();
     let clock = Arc::new(ManualClock::default());
     let ids = Arc::new(DeterministicIdGenerator::new(0xf012));
+    let pause = Arc::new(PauseAfterIntent::default());
     let mut config = StoreConfig::new(directory.path());
     config.clock = clock.clone();
     config.id_generator = ids.clone();
+    config.cutpoints = pause.clone();
     let action_id = ids.new_action_id();
     let (store, intent, authority, admitted_event_id, started_event_id, lease_id) = {
         let store = UnleashStore::open(config).unwrap();
@@ -304,17 +306,34 @@ fn admitted_workflow_attempt_keeps_model_authorization_event_after_restart() {
         panic!("the admission event must be refused as start evidence");
     };
     assert_eq!(reason, "Invocation start evidence unavailable");
-    let wrote_refused_action: bool = store
+    let wrote_refused_authorization: bool = store
         .read_snapshot(|conn, _| {
             conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM actions WHERE action_id=?1)",
+                "SELECT EXISTS(SELECT 1 FROM actions WHERE action_id=?1)
+                     OR EXISTS(SELECT 1 FROM events WHERE aggregate_id=?1)",
                 [unstarted_id.to_string()],
                 |row| row.get(0),
             )
             .map_err(StoreError::from_rusqlite)
         })
         .unwrap();
-    assert!(!wrote_refused_action);
+    assert!(!wrote_refused_authorization);
+
+    *pause.fail_after_commit.lock().unwrap() = Some(StoreError::EvidenceUnavailable(
+        "démarrage de tentative modèle non attribuable".to_owned(),
+    ));
+    let unconfirmed = runtime.block_on(broker.authorize_action(intent.clone(), &authority));
+    let authorizing = store.inspect_broker_action(action_id).unwrap().unwrap();
+    assert_eq!(authorizing.state, ActionState::Authorizing);
+    assert_eq!(authorizing.dispatch_id, None);
+    let Err(ActionBrokerError::ContractViolation { reason, .. }) = unconfirmed else {
+        panic!("the postcommit notification failure must leave authorization unconfirmed");
+    };
+    assert_eq!(
+        reason,
+        "Authorizing journal commit uncertain; retain evaluation identity"
+    );
+
     let outcome = runtime.block_on(broker.authorize_action(intent, &authority));
     drop(broker);
     drop(runtime);
@@ -323,6 +342,7 @@ fn admitted_workflow_attempt_keeps_model_authorization_event_after_restart() {
 
     let before = store.inspect_broker_action(action_id).unwrap().unwrap();
     assert_eq!(before.state, ActionState::Authorized);
+    assert_eq!(before.evaluation_id, authorizing.evaluation_id);
     assert_eq!(before.fence, fence);
     assert_eq!(before.dispatch_id, None);
     let authorized = read_exact_broker_test_event(&store, before.last_event_cursor);
@@ -388,7 +408,7 @@ fn read_exact_broker_test_event(store: &UnleashStore, cursor: EventCursor) -> Ev
 #[derive(Default)]
 struct PauseAfterIntent {
     armed: AtomicBool,
-    fail_after_commit: AtomicBool,
+    fail_after_commit: Mutex<Option<StoreError>>,
     entered: tokio::sync::Notify,
     released: std::sync::Mutex<bool>,
     condvar: std::sync::Condvar,
@@ -396,17 +416,13 @@ struct PauseAfterIntent {
 
 impl unleash_store::CutpointObserver for PauseAfterIntent {
     fn hit(&self, point: unleash_store::StoreCutpoint) -> Result<(), StoreError> {
-        if point == unleash_store::StoreCutpoint::C3AfterBrokerIntentCommit
-            && self.fail_after_commit.swap(false, Ordering::SeqCst)
-        {
-            return Err(StoreError::CutpointInjected {
-                cutpoint: "C3".into(),
-                message: "test".into(),
-            });
+        if point != unleash_store::StoreCutpoint::C3AfterBrokerIntentCommit {
+            return Ok(());
         }
-        if point == unleash_store::StoreCutpoint::C3AfterBrokerIntentCommit
-            && self.armed.swap(false, Ordering::SeqCst)
-        {
+        if let Some(error) = self.fail_after_commit.lock().unwrap().take() {
+            return Err(error);
+        }
+        if self.armed.swap(false, Ordering::SeqCst) {
             self.entered.notify_one();
             let mut released = self.released.lock().unwrap();
             while !*released {
@@ -669,7 +685,10 @@ async fn daemon_publishes_the_committed_broker_cursor_to_live_ipc() {
             + 60_000,
     );
     let uncertain_id = uncertain.action_id;
-    pause.fail_after_commit.store(true, Ordering::SeqCst);
+    *pause.fail_after_commit.lock().unwrap() = Some(StoreError::CutpointInjected {
+        cutpoint: "C3".into(),
+        message: "test".into(),
+    });
     assert!(
         journal
             .append(&BrokerJournalEntry::Authorizing {
