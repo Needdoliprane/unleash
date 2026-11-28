@@ -2221,7 +2221,9 @@ fn assert_entry_contract_verdict<'a>(
         .iter()
         .find(|rule| rule.get("id").and_then(Value::as_str) == Some("input-shape"))
         .and_then(|rule| rule.get("sha256"))
+        .and_then(Value::as_str)
         .expect("empreinte de la règle d'entrée publiée");
+    let rule_sha256 = Sha256Digest::parse_hex(rule_sha256).expect("empreinte hex publiée");
     let results = payload
         .get("rule_results")
         .and_then(Value::as_array)
@@ -2229,7 +2231,7 @@ fn assert_entry_contract_verdict<'a>(
     assert_eq!(results.len(), 1, "seule la règle d'entrée est évaluée");
     let rule = results.first().expect("résultat de la règle d'entrée");
     assert_eq!(rule.get("rule_id"), Some(&json!("input-shape")));
-    assert_eq!(rule.get("rule_sha256"), Some(rule_sha256));
+    assert_eq!(rule.get("rule_sha256"), Some(&json!(rule_sha256)));
     assert_eq!(rule.get("validator"), Some(&json!("json_schema")));
     assert_eq!(rule.get("status"), Some(&json!("pass")));
     verdict
