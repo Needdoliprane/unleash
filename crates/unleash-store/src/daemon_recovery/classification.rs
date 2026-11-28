@@ -114,7 +114,11 @@ pub(super) fn classify_recovery_tx(
 
     // 3. Classifier les tentatives historiques sans disposer leurs ressources.
     emitted_events.extend(invocations::reconcile_invocations(
-        tx, config, row, started_event_id, now_ms,
+        tx,
+        config,
+        row,
+        started_event_id,
+        now_ms,
     )?);
 
     // 4. Mettre à jour l'état des processus observés
