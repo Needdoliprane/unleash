@@ -14,6 +14,7 @@ use sqlx::mysql::MySqlConnectOptions;
 use tokio::net::UnixListener;
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 use unleash_domain::{DaemonInstanceId, DaemonMode, IdGeneratorPort};
 use unleash_platform::{AuthorityLock, current_boot_identity, effective_uid};
 use unleash_protocol::AdminProof;
@@ -110,11 +111,30 @@ impl FixtureAuthority {
         .map_err(|error| DaemonError::InvalidConfiguration(format!("Socket MySQL : {error}")))?
     }
 
-    async fn release(self, endpoint: Option<(PathBuf, AdminProof)>) -> Result<(), DaemonError> {
+    async fn close_session(
+        self,
+        store: MySqlProjectStore,
+        endpoint: Option<(PathBuf, AdminProof)>,
+    ) -> Result<(), DaemonError> {
+        // The live session owns MySQL's writer lock. An uncertain unlink must
+        // retain it alongside the OS authority until the process exits.
+        let store = ManuallyDrop::new(store);
+        if let Some((socket, proof)) = endpoint {
+            let directory = self.directory.clone();
+            tokio::task::spawn_blocking(move || {
+                remove_socket_and_proof(&socket, &directory, &proof)
+            })
+            .await
+            .map_err(|error| {
+                DaemonError::InvalidConfiguration(format!("Retrait du socket MySQL : {error}"))
+            })??;
+        }
+        ManuallyDrop::into_inner(store).shutdown().await?;
+        self.release().await
+    }
+
+    async fn release(self) -> Result<(), DaemonError> {
         tokio::task::spawn_blocking(move || {
-            if let Some((socket, proof)) = endpoint {
-                remove_socket_and_proof(&socket, &self.directory, &proof)?;
-            }
             self.lock
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -183,7 +203,7 @@ async fn start_owned(
     let mut store = match MySqlProjectStore::connect(options, cutpoints).await {
         Ok(store) => store,
         Err(error) => {
-            authority.release(None).await?;
+            authority.release().await?;
             return Err(error.into());
         }
     };
@@ -196,16 +216,16 @@ async fn start_owned(
     let (ready, (listener, socket_path, proof)) = match preparing {
         Ok(prepared) => prepared,
         Err(error) => {
-            store.shutdown().await?;
-            authority.release(None).await?;
+            authority.close_session(store, None).await?;
             return Err(error);
         }
     };
     let listener = match UnixListener::from_std(listener) {
         Ok(listener) => listener,
         Err(error) => {
-            store.shutdown().await?;
-            authority.release(Some((socket_path, proof))).await?;
+            authority
+                .close_session(store, Some((socket_path, proof)))
+                .await?;
             return Err(error.into());
         }
     };
@@ -273,17 +293,46 @@ impl RunningFixture {
         timeout: Duration,
     ) {
         let request = requests.recv().await;
-        requests.close();
-        let result = self.shutdown(timeout).await;
-        if let Ok(report) = &result {
-            let _ = stopped.send_replace(Some(report.clone()));
+        let budget = request
+            .as_ref()
+            .and_then(|request| request.drain_timeout_override)
+            .unwrap_or(timeout);
+        let timer = tokio::time::sleep(budget);
+        let mut cleanup = std::pin::pin!(self.shutdown(timer.deadline()));
+        let mut ack = request.and_then(|request| request.ack);
+        // Expiry bounds the reply. The coordinator still owns the same cleanup
+        // future and all the connections it is joining, even after the caller leaves.
+        let result = tokio::select! {
+            biased;
+            result = &mut cleanup => result,
+            () = timer => loop {
+                if let Some(reply) = ack.take() {
+                    let _ = reply.send(Err(DaemonError::InvalidConfiguration(
+                        "Délai d'arrêt MySQL atteint, nettoyage en cours".into(),
+                    )));
+                }
+                tokio::select! {
+                    biased;
+                    result = &mut cleanup => break result,
+                    next = requests.recv() => match next {
+                        Some(request) => ack = request.ack,
+                        None => break cleanup.await,
+                    },
+                }
+            },
+        };
+        match &result {
+            Ok(report) => {
+                let _ = stopped.send_replace(Some(report.clone()));
+            }
+            Err(error) => tracing::error!(%error, "Nettoyage du socket MySQL incomplet"),
         }
-        if let Some(ack) = request.and_then(|request| request.ack) {
+        if let Some(ack) = ack {
             let _ = ack.send(result);
         }
     }
 
-    async fn shutdown(self, timeout: Duration) -> Result<DrainReport, DaemonError> {
+    async fn shutdown(self, deadline: Instant) -> Result<DrainReport, DaemonError> {
         *self.mode.write().unwrap_or_else(PoisonError::into_inner) = DaemonMode::Draining;
         self.state.access.stop_accepting();
         self.accept.await.map_err(|error| {
@@ -299,14 +348,18 @@ impl RunningFixture {
             })?;
         let directory = self.authority.directory.clone();
         let controller = self.controller;
-        let report = tokio::task::spawn_blocking(move || controller.drain_on_stop(&directory, timeout))
-            .await
-            .map_err(|error| DaemonError::InvalidConfiguration(format!("Drain MySQL : {error}")))?;
+        let report = tokio::task::spawn_blocking(move || {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            controller.drain_on_stop(&directory, remaining)
+        })
+        .await
+        .map_err(|error| DaemonError::InvalidConfiguration(format!("Drain MySQL : {error}")))?;
         let state = Arc::try_unwrap(self.state).map_err(|_| {
             DaemonError::InvalidConfiguration("Session MySQL encore détenue à l'arrêt".into())
         })?;
-        state.store.into_inner().shutdown().await?;
-        self.authority.release(Some(self.endpoint)).await?;
+        self.authority
+            .close_session(state.store.into_inner(), Some(self.endpoint))
+            .await?;
         *self.mode.write().unwrap_or_else(PoisonError::into_inner) = DaemonMode::Stopped;
         Ok(report)
     }
