@@ -8,14 +8,21 @@ use unleash_agent_worker::{
     WorkerActivationReply, WorkerBinding, WorkerChannelError, WorkerReply, WorkerReplyKind,
     WorkerWireVersion, run_inherited_channel,
 };
-use unleash_domain::{ActorId, AttemptId, Sha256Digest};
-use unleash_protocol::{EventCursor, canonical_sha256, canonicalize_to_vec, read_frame};
+use unleash_domain::{
+    ActorId, AgentLevel, AttemptId, InvocationId, ProjectId, Revision, Sha256Digest,
+};
+use unleash_protocol::{
+    CommandEnvelope, EventCursor, ReceiptState, canonical_sha256, canonicalize_to_vec, read_frame,
+};
 use unleash_store::{
-    AdmissionCommit, AdmissionDecision, AdmissionOutcome, AdmissionUnit, CommitOutcome,
-    ExecutionPoolParams, StoreConfig, UnleashStore, WorkerLaunchPreparation,
-    WorkerProcessObservation,
+    AdmissionCommit, AdmissionDecision, AdmissionOutcome, AdmissionUnit, AggregateKind,
+    CallerAuthority, CommandMutation, CommitCommandRequest, CommitOutcome, ExecutionPoolParams,
+    PreparedTaskAssignment, ProviderProfileConfiguration, ProviderProfilePreparation, StoreConfig,
+    UnleashStore, WorkerLaunchPreparation, WorkerProcessObservation, WorkerWorkflowTask,
+    WorkflowValidationRegistryScope,
 };
 use unleash_testkit::local_test_dir;
+use uuid::Uuid;
 
 use super::{
     WorkerLaunchError, collect_owned_invocation_output, encode_frame, encode_worker_permit,
@@ -27,10 +34,10 @@ use crate::worker_shutdown_tests::{
 };
 
 #[allow(dead_code, reason = "Shared with the Store and IPC workflow fixtures")]
-#[path = "../../../unleash-store/tests/support/workflow_task.rs"]
-mod workflow_task;
+#[path = "../../../unleash-store/tests/support/workflow_run.rs"]
+mod workflow_run;
 
-use workflow_task::{Fixture, VERSION};
+use workflow_run::workflow_task::{Fixture, VERSION, initial_context_fixture};
 
 const OUTPUT_JSON: &str = " {\r\n  \"bulk\": true,\r\n  \"nom\": \"été\"\r\n}\r\n";
 
@@ -148,15 +155,7 @@ fn t_f005_001_delivers_pinned_task_after_activation() {
     let store = &fixture.store;
     let (preparation, binding, bootstrap) = prepare_frame(store, admission).unwrap();
     let task = preparation.workflow_task().unwrap();
-    let work = json!({
-        "run_id": task.run_id(),
-        "step_id": task.step_id(),
-        "task_id": task.task_id(),
-        "workflow_version_id": task.workflow_version_id(),
-        "definition_hash": task.definition_hash(),
-        "contract_version_id": task.contract_version_id(),
-        "inputs": task.inputs(),
-    });
+    let work = worker_task_document(task);
     assert_eq!(
         work,
         json!({
@@ -223,9 +222,275 @@ fn t_f005_001_delivers_pinned_task_after_activation() {
     fixture.store.shutdown().unwrap();
 }
 
-fn admit_task_fixture(fixture: &Fixture) -> AdmissionCommit {
+#[test]
+fn t_f005_001_delivers_pinned_skill_after_activation() {
+    let directory = local_test_dir("worker-pinned-skill").unwrap();
+    let mut config = StoreConfig::new(directory.path());
+    // The storage floor is exercised separately by the Store tests.
+    config.min_free_space_bytes = 64 * 1024 * 1024;
+    let (fixture, project, skill_json, admission) = prepare_skill_activation(config);
     let store = &fixture.store;
+    let attempt = admission.attempt_id.unwrap();
+    let (preparation, binding, bootstrap) = prepare_frame(store, admission).unwrap();
+    assert_eq!(binding.attempt_id, attempt);
+    let task = preparation.workflow_task().unwrap();
+    assert_eq!(task.run_id(), workflow_run::RUN);
+    assert_eq!(task.workflow_version_id(), workflow_run::PUBLISHED);
+    let work = worker_task_document(task);
+    let skill = task.entry_skill().unwrap();
+    let pin = skill.pin();
+    let content_hash = Sha256Digest::from_bytes(skill_json.as_bytes());
+    assert_eq!(pin.entry_kind, "skill");
+    assert_eq!(pin.entry_id.as_str(), "skill.fixture");
+    assert_eq!(pin.registry_version_id.as_str(), "skill-v1");
+    assert_eq!(pin.version, 1);
+    assert_eq!(pin.scope, WorkflowValidationRegistryScope::Project(project));
+    assert_eq!(pin.content_hash, content_hash);
+    assert_eq!(skill.bytes(), skill_json.as_bytes());
+
+    let expected_pin = json!({
+        "entry_kind": "skill",
+        "entry_id": "skill.fixture",
+        "registry_version_id": "skill-v1",
+        "version": 1,
+        "scope": {"kind": "project", "owner_id": project},
+        "content_hash": content_hash,
+        "byte_length": skill_json.len(),
+    });
+    let (permit, _) = encode_worker_permit(&preparation, &binding).unwrap();
+    let prepared = preparation.event_cursor;
+    let started = commit_fixture_start(store, preparation);
+    assert_eq!(started.stream_id, prepared.stream_id);
+    assert!(started.sequence > prepared.sequence);
+
+    let version = "unleash.agent-worker.v3";
+    assert_eq!(
+        read_worker_message(&bootstrap).get("wire_version"),
+        Some(&json!(version)),
+        "a workflow task with a retained entry skill requires V3"
+    );
+    assert_eq!(
+        read_worker_message(&permit),
+        json!({
+            "wire_version": version,
+            "binding": binding,
+            "workflow_task": work,
+            "entry_skill": {"pin": expected_pin, "bundle_json": skill_json},
+        })
+    );
+    let (result, replies) = run_fixture_worker(&bootstrap, &permit);
+    assert!(result.is_ok(), "skill permit refused: {result:?}");
+    let mut activated = worker_reply(version, "activated", &binding);
+    activated["workflow_task_digest"] = json!(canonical_sha256(&work).unwrap());
+    activated["entry_skill_pin_digest"] = json!(canonical_sha256(&expected_pin).unwrap());
+    assert_eq!(replies, [worker_reply(version, "ready", &binding), activated]);
+    fixture.store.shutdown().unwrap();
+}
+
+fn worker_task_document(task: &WorkerWorkflowTask) -> Value {
+    json!({
+        "run_id": task.run_id(),
+        "step_id": task.step_id(),
+        "task_id": task.task_id(),
+        "workflow_version_id": task.workflow_version_id(),
+        "definition_hash": task.definition_hash(),
+        "contract_version_id": task.contract_version_id(),
+        "inputs": task.inputs(),
+    })
+}
+
+fn prepare_skill_activation(config: StoreConfig) -> (Fixture, ProjectId, String, AdmissionCommit) {
+    let mut skill = Value::Null;
+    let (fixture, create, caller) = workflow_run::prepare_with_entry_documents(
+        config,
+        ActorId::new("user:worker-skill-fixture").unwrap(),
+        AgentLevel::N,
+        |_, scopes, project| {
+            *scopes.pointer_mut("/scopes/implementation").unwrap() =
+                json!({"scope_id": project, "scope_revision": 1});
+        },
+        |entry, _| {
+            entry["name"] = json!("Résumer le texte d’été");
+            skill.clone_from(entry);
+        },
+    );
+    let project = create.project_id.unwrap();
+    let skill_bytes = canonicalize_to_vec(&skill).unwrap();
+    fixture
+        .store
+        .create_prepared_workflow_run(create, caller.clone())
+        .unwrap();
+    fixture
+        .store
+        .start_prepared_workflow_run(
+            fixture.envelope(23, workflow_run::RUN.as_uuid(), Revision::new(1), "StartRun"),
+            caller.clone(),
+        )
+        .unwrap();
+    let assign = publish_skill_task_bundle(&fixture, &caller);
+    let admission = assign_and_admit_task(&fixture, assign, caller.clone());
+
+    skill["version"] = json!(2);
+    let later_hash = workflow_run::publish_scoped_fixture_version(
+        &fixture,
+        caller.actor_id.as_str(),
+        "skill",
+        ("project", &project.to_string()),
+        "skill.fixture",
+        ("skill-v2", 2),
+        &skill,
+    );
+    assert_ne!(later_hash, Sha256Digest::from_bytes(&skill_bytes));
+    (fixture, project, String::from_utf8(skill_bytes).unwrap(), admission)
+}
+
+fn publish_skill_task_bundle(fixture: &Fixture, caller: &CallerAuthority) -> CommandEnvelope {
+    let store = &fixture.store;
+    let run = workflow_run::RUN;
+    let (task, step, scope, trigger): (String, String, String, String) = store
+        .read_snapshot(|conn, _| {
+            Ok(conn.query_row(
+                "SELECT t.task_id,t.step_id,t.scope_id,e.event_id
+                   FROM tasks t JOIN events e ON e.aggregate_id=t.run_id
+                    AND e.event_type='NodeActivated'
+                    AND json_extract(e.payload_json,'$.task_id')=t.task_id
+                  WHERE t.run_id=?1",
+                [run.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )?)
+        })
+        .unwrap();
+    let agent = Uuid::from_u128(0x5102);
+    let task_id = task.parse().unwrap();
+    let mut create = fixture.envelope(24, agent, Revision::INITIAL, "CreateAgent");
+    create.payload = serde_json::from_value(json!({
+        "mission_id": fixture.mission, "mission_revision": 1,
+        "task_id": task_id, "task_revision": 1,
+    }))
+    .unwrap();
+    store
+        .create_agent_from_task(create, caller.clone())
+        .unwrap();
+    let (assignment, session): (String, String) = store
+        .read_snapshot(|conn, _| {
+            Ok(conn.query_row(
+                "SELECT a.assignment_id,s.session_id
+                   FROM mission_assignments a JOIN sessions s ON s.agent_id=a.agent_id
+                  WHERE a.mission_id=?1 AND a.agent_id=?2 AND a.role_version_id='role-v1'",
+                rusqlite::params![fixture.mission.to_string(), agent.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?)
+        })
+        .unwrap();
+    let (profile, profile_digest) = configure_skill_task_profile(fixture, caller);
+    let (context_plan, context) = initial_context_fixture(store, &session, &[]);
+    store
+        .publish_initial_context(context_plan, &context, vec![])
+        .unwrap();
+    let bundle = json!({
+        "schema_version": 1, "agent_id": agent, "session_id": session, "trigger_event_id": trigger,
+        "mission_id": fixture.mission, "run_id": run, "step_id": step, "task_id": task_id,
+        "role_version_id": "role-v1", "workflow_version_id": workflow_run::PUBLISHED,
+        "contract_version_ids": ["contract-v1"], "requested_model_profile_version_id": profile,
+        "requested_model_profile_digest": profile_digest,
+        "allowed_model_policy_hash": Sha256Digest::from_bytes(b"entry task fixture model policy"),
+        "scope_id": scope, "scope_revision": 1, "initial_context_manifest_id": context_plan.manifest_id,
+    });
+    let preparation = PreparedTaskAssignment {
+        daemon_epoch: context_plan.daemon_epoch,
+        assignment_id: assignment.parse().unwrap(),
+        assignment_epoch: 1,
+        assignment_revision: Revision::new(1),
+        trigger_event_id: trigger.parse().unwrap(),
+        effective_bundle_hash: canonical_sha256(&bundle).unwrap(),
+        invocation_id: InvocationId::from_u128(0x5103),
+    };
+    let mut assign = fixture.envelope(26, task_id, Revision::new(1), "AssignTask");
+    assign.payload.insert("agent_id".to_owned(), json!(agent));
+    store
+        .publish_effective_task_bundle(assign.clone(), caller.clone(), preparation, &bundle)
+        .unwrap();
+    assign
+}
+
+fn configure_skill_task_profile(
+    fixture: &Fixture,
+    caller: &CallerAuthority,
+) -> (String, Sha256Digest) {
+    let profile_id = Uuid::from_u128(0x5104);
+    let mut envelope = fixture.envelope(25, profile_id, Revision::INITIAL, "SetProviderProfile");
+    envelope.actor_ref = Some(caller.actor_id.to_string());
+    envelope.payload = serde_json::from_value(json!({
+        "provider_kind": "lmstudio",
+        "dialect": {"kind": "openai_chat_completions", "version": 1},
+        "endpoint": "http://127.0.0.1:9/v1", "model": "entry-task-fixture",
+        "locality": "local_only", "server_management": "user_managed", "auth": {"kind": "none"},
+        "pricing": {"kind": "none_local"}, "declared_capabilities": ["text"],
+        "limits": {"max_inflight": 1, "connect_timeout_ms": 2000, "queue_timeout_ms": 1000,
+                   "load_timeout_ms": 180_000, "first_token_timeout_ms": 60_000,
+                   "generation_timeout_ms": 300_000}
+    }))
+    .unwrap();
+    let configuration = ProviderProfileConfiguration {
+        schema_version: 1,
+        profile_id,
+        profile_version: 1,
+        project_id: envelope.project_id,
+        payload: serde_json::from_value(Value::Object(envelope.payload.clone())).unwrap(),
+        secret_binding: None,
+        catalog_binding: None,
+    };
+    let bytes = canonicalize_to_vec(&configuration).unwrap();
+    let hash = Sha256Digest::from_bytes(&bytes);
+    fixture.retain_object(
+        &bytes,
+        "entry_task_fixture",
+        &profile_id.to_string(),
+        "configuration",
+    );
+    fixture
+        .store
+        .commit_command(CommitCommandRequest {
+            actor_id: caller.actor_id.clone(),
+            envelope,
+            target_aggregate: AggregateKind::ProviderProfile,
+            operation_id: None,
+            receipt_state: ReceiptState::Completed,
+            result_ref: None,
+            retention_days_override: None,
+            fence_assertion: None,
+            mutation: CommandMutation::SetProviderProfile {
+                caller: caller.clone(),
+                preparation: Box::new(ProviderProfilePreparation {
+                    configuration,
+                    content_object_hash: hash,
+                }),
+            },
+            events: vec![],
+            capacity_reservations: vec![],
+            budget_reservations: vec![],
+        })
+        .unwrap();
+    let profile = fixture
+        .store
+        .resolve_provider_profile_snapshot(profile_id, 1)
+        .unwrap()
+        .value
+        .unwrap();
+    (profile.profile_version_ref, profile.configuration_digest)
+}
+
+fn admit_task_fixture(fixture: &Fixture) -> AdmissionCommit {
     let (envelope, caller, _) = fixture.prepared_assignment();
+    assign_and_admit_task(fixture, envelope, caller)
+}
+
+fn assign_and_admit_task(
+    fixture: &Fixture,
+    envelope: CommandEnvelope,
+    caller: CallerAuthority,
+) -> AdmissionCommit {
+    let store = &fixture.store;
     let assignment = store.assign_published_task(envelope, caller).unwrap();
     assert!(matches!(assignment, CommitOutcome::Committed(_)));
     let invocation = assignment
@@ -360,6 +625,12 @@ fn worker_reply(version: &str, kind: &str, binding: &WorkerBinding) -> Value {
         "pid": std::process::id(),
         "binding": binding,
     })
+}
+
+fn read_worker_message(mut input: &[u8]) -> Value {
+    let message = read_frame(&mut input).unwrap().unwrap();
+    assert!(input.is_empty());
+    serde_json::from_slice(&message).unwrap()
 }
 
 fn run_fixture_worker(
