@@ -17,21 +17,22 @@ use std::sync::{
 use std::time::Duration;
 use unleash_action_broker::{
     ActionBroker, ActionBrokerError, ActionExecutionFailure, ActionExecutionResult,
-    ActionExecutorPort, ActionIntent, ActionProvenance, ActionSubject, AuthorityLayer,
-    AuthorizationDecision, AuthorizationOutcome, BoxFuture, BrokerConfig, BrokerJournalEntry,
-    BrokerJournalError, BrokerJournalPort, EffectiveAuthority, EffectsClass, IsolationMode,
-    IsolationRequirements, LocalAuthorityFallbackPolicy, NormalizedResourceRef, ResolvedSecret,
-    ScopeKind, compute_effective_authority,
+    ActionExecutorPort, ActionIntent, ActionProvenance, ActionReceipt, ActionSubject,
+    AuthorityLayer, AuthorizationDecision, AuthorizationOutcome, BoxFuture, BrokerConfig,
+    BrokerJournalEntry, BrokerJournalError, BrokerJournalPort, EffectiveAuthority, EffectsClass,
+    IsolationMode, IsolationRequirements, LocalAuthorityFallbackPolicy, NormalizedResourceRef,
+    ResolvedSecret, ScopeKind, compute_effective_authority,
 };
 use unleash_domain::{
-    ActionId, ActorId, AuthorityGeneration, CommandId, DataLocality, DispatchId, Fence,
-    IdGeneratorPort, LineageFence, ModelPolicy, ReceiptId, ReconcileStrategy, RequestId, Revision,
-    Sha256Digest, TimestampMs,
+    ActionId, ActionState, ActorId, AuthorityGeneration, CommandId, DataLocality, DispatchId,
+    Fence, IdGeneratorPort, LeaseId, LineageFence, ModelPolicy, ReceiptId, ReconcileStrategy,
+    RequestId, Revision, Sha256Digest, TimestampMs,
 };
 use unleash_protocol::{CommandEnvelope, ProtocolVersion, ReceiptState};
 use unleash_store::{
-    AggregateKind, CallerAuthority, CallerRole, CommandMutation, CommitCommandRequest,
-    SettingsPatch, SettingsScopeKind, StoreConfig, StoreError, UnleashStore,
+    AcquireLeaseRequest, AggregateKind, BrokerPhaseRequest, CallerAuthority, CallerRole,
+    CommandMutation, CommitCommandRequest, ResourceLeaseRecord, SettingsPatch, SettingsScopeKind,
+    StoreConfig, StoreError, UnleashStore,
 };
 use unleash_testkit::{
     BrokerExecutionSpy, DeterministicIdGenerator, ManualClock, ManualClockTimer,
@@ -579,17 +580,22 @@ fn git_fixture_authority(repo: &Path, scope_revision: Revision, verb: &str) -> E
     )
 }
 
-#[tokio::test]
-async fn t_f010_009_persists_git_observation_unknown_after_reopen() {
-    const VERB: &str = "git.update_ref";
-    const TARGET: &str = "refs/heads/integration-fixture";
-    const CHECKOUT_CHANGED: &str = "F010_FIXTURE_CHECKOUT_CHANGED";
+const GIT_VERB: &str = "git.update_ref";
+const GIT_TARGET: &str = "refs/heads/integration-fixture";
 
-    let dir = local_test_dir("f010-unknown").unwrap();
-    let repo = dir.path().join("synthetic-repository");
+struct GitJournalFixture {
+    store: Arc<UnleashStore>,
+    clock: Arc<ManualClock>,
+    ids: Arc<DeterministicIdGenerator>,
+    authority: EffectiveAuthority,
+    intent: ActionIntent,
+}
+
+async fn open_git_journal_fixture(root: &Path, seed: u64) -> GitJournalFixture {
+    let repo = root.join("synthetic-repository");
     let clock = Arc::new(ManualClock::default());
-    let ids = Arc::new(DeterministicIdGenerator::new(0xf010_0009));
-    let mut config = StoreConfig::new(dir.path());
+    let ids = Arc::new(DeterministicIdGenerator::new(seed));
+    let mut config = StoreConfig::new(root);
     config.clock = clock.clone();
     config.id_generator = ids.clone();
     let (store, fence, cause_receipt, repo) = tokio::task::spawn_blocking(move || {
@@ -610,40 +616,23 @@ async fn t_f010_009_persists_git_observation_unknown_after_reopen() {
     })
     .await
     .unwrap();
-    let store = Arc::new(store);
     let scope_revision = Revision::new(1);
-    let authority = git_fixture_authority(&repo, scope_revision, VERB);
-    let executor = Arc::new(BrokerExecutionSpy::new());
-    executor.set_next_execution_failure(SimulatedExecutionFailure::OutcomeUnknown {
-        reason: CHECKOUT_CHANGED.into(),
-    });
-    let broker = ActionBroker::new(
-        clock.clone(),
-        clock.clone(),
-        Arc::new(ManualClockTimer::new(clock.as_ref().clone())),
-        ids.clone(),
-        Arc::new(TestIsolationProbe::standard_available()),
-        executor.clone(),
-        Arc::new(LocalAuthorityFallbackPolicy::default()),
-        BrokerConfig::for_test(fence),
-        Arc::new(SqliteBrokerJournal::for_store_test(Arc::clone(&store))),
-    );
-    let action_id = ids.new_action_id();
+    let authority = git_fixture_authority(&repo, scope_revision, GIT_VERB);
+    let payload = serde_json::json!({"ref": GIT_TARGET});
     let intent = ActionIntent {
-        action_id,
+        action_id: ids.new_action_id(),
         subject: ActionSubject::new_control_plane(
             ActorId::new("p-sys").unwrap(),
             format!("receipt:{cause_receipt}"),
         )
         .unwrap(),
         project_id: None,
-        verb: VERB.into(),
+        verb: GIT_VERB.into(),
         resource_refs: vec![NormalizedResourceRef::GitRef {
             repo,
-            ref_name: TARGET.into(),
+            ref_name: GIT_TARGET.into(),
         }],
-        payload_digest: ActionIntent::compute_payload_digest(&serde_json::json!({"ref": TARGET}))
-            .unwrap(),
+        payload_digest: ActionIntent::compute_payload_digest(&payload).unwrap(),
         reconcile_strategy: ReconcileStrategy::ObserveThenDecide,
         effects_class: EffectsClass::GitLocalWrite,
         scope_revision,
@@ -654,6 +643,282 @@ async fn t_f010_009_persists_git_observation_unknown_after_reopen() {
         secret_refs: Vec::new(),
         provenance: ActionProvenance::EngineInternal,
     };
+    GitJournalFixture {
+        store: Arc::new(store),
+        clock,
+        ids,
+        authority,
+        intent,
+    }
+}
+
+impl GitJournalFixture {
+    fn broker(
+        &self,
+        fence: LineageFence,
+        executor: Arc<BrokerExecutionSpy>,
+        journal: Arc<dyn BrokerJournalPort>,
+    ) -> ActionBroker {
+        ActionBroker::new(
+            self.clock.clone(),
+            self.clock.clone(),
+            Arc::new(ManualClockTimer::new(self.clock.as_ref().clone())),
+            self.ids.clone(),
+            Arc::new(TestIsolationProbe::standard_available()),
+            executor,
+            Arc::new(LocalAuthorityFallbackPolicy::default()),
+            BrokerConfig::for_test(fence),
+            journal,
+        )
+    }
+}
+
+// Le port du broker efface l'erreur du Store. Pour le dispatch de A, conserver
+// son refus typé avant de le remettre au broker. Les autres phases suivent le journal habituel.
+struct GitLeaseJournal {
+    sqlite: SqliteBrokerJournal,
+    released_action: ActionId,
+    rejected_stale_fence: AtomicBool,
+}
+
+impl BrokerJournalPort for GitLeaseJournal {
+    fn append<'a>(
+        &'a self,
+        entry: &'a BrokerJournalEntry,
+    ) -> BoxFuture<'a, Result<(), BrokerJournalError>> {
+        if !matches!(entry, BrokerJournalEntry::Dispatch { intent, .. }
+            if intent.action_id == self.released_action)
+        {
+            return self.sqlite.append(entry);
+        }
+        Box::pin(async move {
+            let (evaluation, intent, phase) = self.sqlite.project_entry(entry)?;
+            let store = Arc::clone(&self.sqlite.store);
+            let result = tokio::task::spawn_blocking(move || {
+                let action = store
+                    .inspect_broker_action(intent.action_id)?
+                    .expect("action A autorisée avant le dispatch");
+                store.commit_broker_phase(BrokerPhaseRequest {
+                    authority_generation: intent.lineage_fence.authority_generation,
+                    expected_revision: action.revision,
+                    evaluation,
+                    phase,
+                })
+            })
+            .await
+            .unwrap();
+            self.rejected_stale_fence.store(
+                matches!(&result, Err(StoreError::StaleFence { .. })),
+                Ordering::SeqCst,
+            );
+            result.map(|_| ()).map_err(|_| BrokerJournalError)
+        })
+    }
+}
+
+fn git_lease_fence(lease: &ResourceLeaseRecord) -> LineageFence {
+    LineageFence::new(lease.authority_generation, lease.daemon_epoch, lease.fence)
+}
+
+async fn acquire_git_fixture_lease(
+    store: &Arc<UnleashStore>,
+    intent: &ActionIntent,
+    release: Option<LeaseId>,
+) -> ResourceLeaseRecord {
+    let [target] = intent.resource_refs.as_slice() else {
+        panic!("une seule ref de fixture attendue");
+    };
+    let request = AcquireLeaseRequest {
+        resource_kind: "git_ref".into(),
+        resource_key: target.as_sanitized_label(),
+        owner_type: "action".into(),
+        owner_id: intent.action_id.to_string(),
+        ttl_ms: 60_000,
+    };
+    let store = Arc::clone(store);
+    tokio::task::spawn_blocking(move || {
+        if let Some(lease_id) = release {
+            store.release_lease(lease_id).unwrap();
+        }
+        store.acquire_lease(request).unwrap()
+    })
+    .await
+    .unwrap()
+}
+
+// T-F010-006 / REQ-GIT-005, REQ-GIT-006 — le writer revalide le bail au dispatch.
+#[test]
+fn t_f010_006_dispatch_requires_current_ref_lease() {
+    let dir = local_test_dir("f010-dispatch-lease").unwrap();
+    // La fermeture du writer est bloquante. La fixture survit au runtime même en cas de panique.
+    let fixture;
+    let (released_action, lease, receipt) = {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        fixture = runtime.block_on(open_git_journal_fixture(dir.path(), 0xf010_0006));
+        runtime.block_on(dispatch_after_ref_lease_reassignment(&fixture))
+    };
+    let reopened = Arc::try_unwrap(fixture.store)
+        .unwrap()
+        .restart_same_lineage()
+        .unwrap();
+    assert_reopened_ref_dispatch(&reopened, released_action, &lease, &receipt);
+}
+
+async fn dispatch_after_ref_lease_reassignment(
+    fixture: &GitJournalFixture,
+) -> (ActionId, ResourceLeaseRecord, ActionReceipt) {
+    let mut action_a = fixture.intent.clone();
+    let mut action_b = fixture.intent.clone();
+    action_b.action_id = fixture.ids.new_action_id();
+    let lease_a = acquire_git_fixture_lease(&fixture.store, &action_a, None).await;
+    let fence_a = git_lease_fence(&lease_a);
+    action_a.lineage_fence = fence_a;
+    let journal = Arc::new(GitLeaseJournal {
+        sqlite: SqliteBrokerJournal::for_store_test(Arc::clone(&fixture.store)),
+        released_action: action_a.action_id,
+        rejected_stale_fence: AtomicBool::new(false),
+    });
+    let spy = Arc::new(BrokerExecutionSpy::new());
+    let broker = fixture.broker(fence_a, spy.clone(), journal.clone());
+    let AuthorizationOutcome::Authorized(decision_a) = broker
+        .authorize_action(action_a, &fixture.authority)
+        .await
+        .expect("le writer doit accepter le fence du bail courant avant sa libération")
+    else {
+        panic!("autorisation du détenteur A attendue");
+    };
+    let lease_b =
+        acquire_git_fixture_lease(&fixture.store, &action_b, Some(lease_a.lease_id)).await;
+    assert!(lease_b.fence > lease_a.fence);
+    // Le broker de A conserve sa vue antérieure. Seul le writer connaît la réattribution.
+    let secrets = SecretResolutionSpy::in_memory();
+    let stale = broker
+        .execute_authorized(
+            decision_a.action_id,
+            &decision_a.decision_ref,
+            fence_a,
+            &fixture.authority,
+            spy.as_ref(),
+            &secrets,
+        )
+        .await;
+    assert!(stale.is_err());
+    assert!(
+        journal.rejected_stale_fence.load(Ordering::SeqCst),
+        "le dispatch de A doit rendre StaleFence dans le writer"
+    );
+    spy.assert_zero_dispatches();
+
+    let fence_b = git_lease_fence(&lease_b);
+    action_b.lineage_fence = fence_b;
+    broker.set_current_fence(fence_b);
+    let AuthorizationOutcome::Authorized(decision_b) = broker
+        .authorize_action(action_b, &fixture.authority)
+        .await
+        .unwrap()
+    else {
+        panic!("autorisation du détenteur B attendue");
+    };
+    let receipt = broker
+        .execute_authorized(
+            decision_b.action_id,
+            &decision_b.decision_ref,
+            fence_b,
+            &fixture.authority,
+            spy.as_ref(),
+            &secrets,
+        )
+        .await
+        .expect("le bail B courant doit autoriser le dispatch");
+    let dispatches = spy.dispatches();
+    let [dispatch] = dispatches.as_slice() else {
+        panic!("un seul dispatch physique attendu");
+    };
+    assert_eq!(dispatch.action_id, decision_b.action_id);
+    assert_eq!(dispatch.dispatch_id, receipt.dispatch_id);
+    assert_eq!(receipt.state, ActionState::ObservedSuccess);
+    assert_eq!(
+        receipt.output_digest,
+        Some(Sha256Digest::from_bytes(GIT_VERB.as_bytes()))
+    );
+    (decision_a.action_id, lease_b, receipt)
+}
+
+fn assert_reopened_ref_dispatch(
+    store: &UnleashStore,
+    released_action: ActionId,
+    lease: &ResourceLeaseRecord,
+    receipt: &ActionReceipt,
+) {
+    let current = store
+        .inspect_broker_action(receipt.action_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.state, ActionState::ObservedSuccess);
+    assert_eq!(current.fence, git_lease_fence(lease));
+    let rows = store
+        .read_snapshot(|conn, _| {
+            let mut query = conn.prepare(
+                "SELECT d.action_id, a.resource_lease_id, d.dispatch_id, p.phase_json
+                 FROM action_dispatches d JOIN actions a ON a.action_id=d.action_id
+                 LEFT JOIN broker_phase_records p ON p.action_id=a.action_id
+                      AND p.phase_key LIKE 'observation:%'
+                 WHERE a.action_id IN (?1,?2)",
+            )?;
+            let rows = query.query_map(
+                [released_action.to_string(), receipt.action_id.to_string()],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                    ))
+                },
+            )?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .unwrap();
+    let [(action_id, lease_id, dispatch_id, observation)] = rows.as_slice() else {
+        panic!("zéro dispatch pour A et un dispatch avec observation pour B attendus");
+    };
+    assert_eq!(action_id, &receipt.action_id.to_string());
+    assert_eq!(lease_id.as_ref(), Some(&lease.lease_id.to_string()));
+    assert_eq!(dispatch_id, &receipt.dispatch_id.to_string());
+    let phase: serde_json::Value = serde_json::from_str(observation.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        phase.pointer("/phase/receipt"),
+        Some(&serde_json::json!(receipt))
+    );
+}
+
+#[tokio::test]
+async fn t_f010_009_persists_git_observation_unknown_after_reopen() {
+    const CHECKOUT_CHANGED: &str = "F010_FIXTURE_CHECKOUT_CHANGED";
+    let dir = local_test_dir("f010-unknown").unwrap();
+    let fixture = open_git_journal_fixture(dir.path(), 0xf010_0009).await;
+    let executor = Arc::new(BrokerExecutionSpy::new());
+    executor.set_next_execution_failure(SimulatedExecutionFailure::OutcomeUnknown {
+        reason: CHECKOUT_CHANGED.into(),
+    });
+    let fence = fixture.intent.lineage_fence;
+    let broker = fixture.broker(
+        fence,
+        executor.clone(),
+        Arc::new(SqliteBrokerJournal::for_store_test(Arc::clone(
+            &fixture.store,
+        ))),
+    );
+    let GitJournalFixture {
+        store,
+        authority,
+        intent,
+        ..
+    } = fixture;
+    let action_id = intent.action_id;
     let AuthorizationOutcome::Authorized(decision) =
         broker.authorize_action(intent, &authority).await.unwrap()
     else {
