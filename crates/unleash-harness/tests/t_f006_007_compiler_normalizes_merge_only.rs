@@ -34,6 +34,40 @@ const MERGE_ONLY_JCS: &[u8] = concat!(
 
 const MERGE_ONLY_SHA256: &str = "5e0309449c265a65e65653567f52a97dc32ed9851dc79eb85a0ed7ebcc03ae79";
 
+const FORBIDDEN_ROOT_FAIL: &[u8] = br#"{
+  "workflow_id": "fixture.local-fail",
+  "version": 1,
+  "schema_version": "unleash.workflow.v1.1",
+  "name": "Refus local",
+  "description": "Fixture de compilation sans agent",
+  "model_policy": "forbidden",
+  "bindings": {},
+  "budget": {
+    "max_duration_seconds": 1,
+    "max_step_activations": 1,
+    "max_llm_calls": 0,
+    "max_output_tokens": 0,
+    "max_cost_microusd": 0,
+    "max_agent_executions": 0,
+    "max_concurrent_action_executions": 0
+  },
+  "body": {
+    "kind": "fail",
+    "id": "root",
+    "message": "R\u00e8gle locale refus\u00e9e",
+    "code": "LOCAL_RULE_FAILED"
+  },
+  "completion": {"success_when": {"path": "/results/root/status", "op": "exists"}}
+}"#;
+
+const FORBIDDEN_ROOT_FAIL_JCS: &[u8] = concat!(
+    r#"{"bindings":{},"body":{"code":"LOCAL_RULE_FAILED","id":"root","kind":"fail","message":"Règle locale refusée"},"#,
+    r#""budget":{"max_agent_executions":0,"max_concurrent_action_executions":0,"max_cost_microusd":0,"max_duration_seconds":1,"max_llm_calls":0,"max_output_tokens":0,"max_step_activations":1},"#,
+    r#""completion":{"success_when":{"op":"exists","path":"/results/root/status"}},"#,
+    r#""description":"Fixture de compilation sans agent","model_policy":"forbidden","name":"Refus local","schema_version":"unleash.workflow.v1.1","version":1,"workflow_id":"fixture.local-fail"}"#,
+)
+.as_bytes();
+
 fn catalogue_document(bytes: &[u8]) -> Value {
     serde_json::from_slice(bytes).expect("document du catalogue de fixture")
 }
@@ -91,6 +125,52 @@ fn merge_only_normalization_ignores_object_key_order() {
     .expect("la définition conserve la séquence Dev → Merge");
     let step_ids: Vec<_> = steps.map(|step| step.id().as_str()).collect();
     assert_eq!(step_ids, ["develop", "merge"]);
+}
+
+#[test]
+fn t_f006_007_normalizes_forbidden_v1_1_root_fail() {
+    assert_ne!(FORBIDDEN_ROOT_FAIL, FORBIDDEN_ROOT_FAIL_JCS);
+    let compiled = compile_workflow(FORBIDDEN_ROOT_FAIL, &[])
+        .expect("compiler le fail racine v1.1 sans modèle");
+    let canonical = compile_workflow(FORBIDDEN_ROOT_FAIL_JCS, &[])
+        .expect("compiler le même fail aux clés triées");
+    assert_eq!(compiled, canonical);
+    assert_eq!(compiled.profile, Profile::V1_1);
+    assert_eq!(compiled.normalized_bytes.as_slice(), FORBIDDEN_ROOT_FAIL_JCS);
+    assert_eq!(
+        compiled.normalized_digest,
+        Sha256Digest::from_bytes(FORBIDDEN_ROOT_FAIL_JCS)
+    );
+    assert!(compiled.normalization_diff.is_empty());
+    assert!(compiled.diagnostics.is_empty());
+    assert!(!compiled.diagnostics_truncated);
+    assert_eq!(compiled.bounds.activation_upper_bound, 1);
+    assert_eq!(compiled.bounds.max_step_activations, 1);
+    assert_eq!(compiled.bounds.max_agent_executions, 0);
+    assert_eq!(compiled.bounds.max_concurrent_action_executions, 0);
+
+    let normalized = decode(&compiled.normalized_bytes).expect("relire le fail normalisé");
+    assert_eq!(normalized.body().id().as_str(), "root");
+    let failure = match normalized.body().kind() {
+        NodeKind::Fail(failure) => Some(failure),
+        _ => None,
+    }
+    .expect("conserver le nœud fail à la racine");
+    assert_eq!(failure.code(), "LOCAL_RULE_FAILED");
+    assert_eq!(failure.message().as_str(), "Règle locale refusée");
+}
+
+#[test]
+fn t_f006_007_rejects_v1_1_root_action() {
+    let draft = include_bytes!("../../../.claude/examples/automation-reconciliation-workflow.json");
+    let result = compile_workflow(draft, &[]);
+    assert!(
+        matches!(
+            &result,
+            Err(CompileWorkflowError::UnsupportedProfile(Profile::V1_1))
+        ),
+        "le profil v1.1 avec une action racine reste hors périmètre, reçu {result:?}"
+    );
 }
 
 fn numeric_catalogue_entry() -> (Value, Value) {
