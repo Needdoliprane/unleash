@@ -27,6 +27,7 @@ mod invocation_projection;
 pub mod leases;
 pub mod migrations;
 mod mission_scope;
+mod model_policy_versions;
 mod model_selection_bindings;
 #[cfg(feature = "mysql")]
 pub mod mysql;
@@ -47,6 +48,7 @@ mod provider_service_launch;
 pub mod qualification;
 pub mod recovery_ops;
 pub mod restore;
+mod role_model_policy;
 pub mod store;
 mod task_assignment;
 mod task_bundle;
@@ -111,6 +113,10 @@ pub use invocation_projection::{InvocationAttemptProjection, InvocationProjectio
 pub use leases::{AcquireLeaseRequest, FenceAssertion, LeaseState, ResourceLeaseRecord};
 pub use migrations::{CURRENT_SCHEMA_VERSION, MigrationRecord, MigrationReport, MigrationState};
 pub use mission_scope::PreparedMissionScope;
+pub use model_policy_versions::{
+    ModelPolicyId, ModelPolicyLimits, ModelPolicyRevocation, ModelPolicyVersion,
+    ModelPolicyVersionChange,
+};
 pub use model_selection_bindings::{ModelSelectionBinding, ModelSelectionBindingChange};
 pub use objects::{
     DeletionIntent, ObjectReconciliationReport, ObjectRecordView, ObjectState, PinKind, PinState,
