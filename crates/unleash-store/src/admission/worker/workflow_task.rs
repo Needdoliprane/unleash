@@ -13,7 +13,6 @@ use crate::workflow_run_plan::{parse_hash, require_reference};
 use crate::{StoreConfig, StoreError};
 
 /// Exact workflow task and literal inputs of an admitted invocation (REQ-WF-001/002).
-#[derive(Clone)]
 pub struct WorkerWorkflowTask {
     coordinates: TaskCoordinates,
     inputs: Value,
@@ -67,7 +66,6 @@ impl fmt::Debug for WorkerWorkflowTask {
     }
 }
 
-#[derive(Clone)]
 struct TaskCoordinates {
     run: RunId,
     step: StepId,

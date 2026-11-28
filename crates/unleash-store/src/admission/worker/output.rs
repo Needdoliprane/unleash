@@ -82,6 +82,7 @@ impl UnleashStore {
                 Ok(())
             })
         });
+        let preparation = preparation.without_workflow_task();
         let result = verified.and_then(|()| {
             self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
                 let daemon = read_daemon_state_tx(tx)?;

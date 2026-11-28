@@ -6,6 +6,8 @@ mod workflow_task;
 pub(crate) use continuation::{WorkerContinuationLoss, record_worker_continuation_lost};
 pub use workflow_task::WorkerWorkflowTask;
 
+use std::sync::Arc;
+
 use rusqlite::{Connection, OptionalExtension, Transaction, named_params, params};
 use serde::Serialize;
 use serde_json::json;
@@ -30,7 +32,7 @@ const MAX_WIRE_INTEGER: i64 = 9_007_199_254_740_991;
 #[derive(Debug, Clone)]
 pub struct WorkerLaunchPreparation {
     admission: AdmissionCommit,
-    workflow_task: Option<WorkerWorkflowTask>,
+    workflow_task: Option<Arc<WorkerWorkflowTask>>,
     /// Invocation associated with the lease and reservation.
     pub invocation_id: InvocationId,
     /// Exact active invocation attempt.
@@ -55,8 +57,13 @@ pub struct WorkerLaunchPreparation {
 
 impl WorkerLaunchPreparation {
     /// Exact work of the admitted workflow task, when this invocation belongs to one.
-    pub const fn workflow_task(&self) -> Option<&WorkerWorkflowTask> {
-        self.workflow_task.as_ref()
+    pub fn workflow_task(&self) -> Option<&WorkerWorkflowTask> {
+        self.workflow_task.as_deref()
+    }
+
+    pub(crate) fn without_workflow_task(mut self) -> Self {
+        self.workflow_task = None;
+        self
     }
 }
 
@@ -80,7 +87,8 @@ impl WorkerLaunchClaim {
         self.preparation.workflow_task = self
             .task_binding
             .map(|binding| binding.read_inputs(conn, config))
-            .transpose()?;
+            .transpose()?
+            .map(Arc::new);
         Ok((self.preparation, manifest))
     }
 }

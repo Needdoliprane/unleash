@@ -645,10 +645,11 @@ fn admit_workflow_invocation(fixture: &Fixture, invocation: InvocationId) -> Adm
             })
         })
         .unwrap();
-    match outcome {
-        AdmissionOutcome::Admitted(commit) => *commit,
-        AdmissionOutcome::Unchanged => panic!("the workflow invocation should be admitted"),
-    }
+    let admission = match outcome {
+        AdmissionOutcome::Admitted(commit) => Some(*commit),
+        AdmissionOutcome::Unchanged => None,
+    };
+    admission.unwrap()
 }
 
 fn publish_later_workflow_version(fixture: &Fixture) {
@@ -669,11 +670,19 @@ fn publish_later_workflow_version(fixture: &Fixture) {
 #[test]
 fn t_f005_001_prepares_the_pinned_task_for_its_admitted_attempt() {
     let (_directory, fixture, _cutpoint) = Fixture::new(true);
-    let (envelope, caller, assignment) = fixture.prepared_assignment();
+    let (envelope, caller, _) = fixture.prepared_assignment();
     let store = &fixture.store;
     let assigned = store.assign_published_task(envelope, caller).unwrap();
     assert!(matches!(assigned, CommitOutcome::Committed(_)));
-    let admission = admit_workflow_invocation(&fixture, assignment.invocation_id);
+    let invocation = assigned
+        .receipt()
+        .result_ref
+        .as_deref()
+        .and_then(|reference| reference.strip_prefix("invocation:"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    let admission = admit_workflow_invocation(&fixture, invocation);
     publish_later_workflow_version(&fixture);
 
     let pool = store.global_execution_pool_id().unwrap();
@@ -691,7 +700,7 @@ fn t_f005_001_prepares_the_pinned_task_for_its_admitted_attempt() {
     ));
 
     let (preparation, manifest) = store.claim_invocation_worker(admission).unwrap();
-    assert_eq!(preparation.invocation_id, assignment.invocation_id);
+    assert_eq!(preparation.invocation_id, invocation);
     assert_eq!(preparation.attempt_id, attempt);
     assert_eq!(
         Sha256Digest::from_bytes(&manifest),
