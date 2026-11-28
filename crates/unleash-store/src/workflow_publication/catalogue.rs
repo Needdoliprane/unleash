@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Vérifie le sous-ensemble du manifeste produit par le résolveur local F006.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::Connection;
 use serde::{Deserialize, de::DeserializeOwned};
@@ -38,7 +38,7 @@ enum Binding {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Manifest {
+pub(crate) struct Manifest {
     schema_version: u8,
     profiles: Vec<WorkflowValidationProfile>,
     #[serde(default)]
@@ -74,6 +74,101 @@ struct ManifestEntry {
     content_hash: Sha256Digest,
 }
 
+impl Manifest {
+    pub(super) fn decode(
+        bytes: &[u8],
+        profile: WorkflowValidationProfile,
+    ) -> Result<Self, StoreError> {
+        let manifest: Self = parse(bytes, "Format de manifeste de publication non pris en charge")?;
+        if manifest.schema_version != 1 || !manifest.profiles.contains(&profile) {
+            return Err(invalid("Le manifeste ne couvre pas le profil publié"));
+        }
+        let mut seen = BTreeSet::new();
+        if manifest
+            .versions
+            .iter()
+            .any(|entry| !seen.insert(entry.registry_version_id.as_str()))
+        {
+            return Err(invalid("Une version de registre est répétée dans le manifeste"));
+        }
+        Ok(manifest)
+    }
+
+    pub(crate) fn resolve_version(
+        &self,
+        conn: &Connection,
+        project: ProjectId,
+        kind: &str,
+        reference: &VersionRef,
+    ) -> Result<RegistryVersion, StoreError> {
+        let mut matches = self.versions.iter().filter(|entry| {
+            entry.entry_kind.as_str() == kind
+                && entry.entry_id == reference.id
+                && entry.version == reference.version
+                && reference
+                    .scope
+                    .as_ref()
+                    .is_none_or(|scope| scope == &entry.scope)
+        });
+        let (Some(entry), None) = (matches.next(), matches.next()) else {
+            return Err(unavailable_dependency());
+        };
+        entry.eligible_version(conn, project)
+    }
+
+    pub(super) fn require_eligible(
+        &self,
+        conn: &Connection,
+        project: ProjectId,
+    ) -> Result<(), StoreError> {
+        for entry in &self.versions {
+            entry.eligible_version(conn, project)?;
+        }
+        Ok(())
+    }
+}
+
+impl ManifestEntry {
+    fn eligible_version(
+        &self,
+        conn: &Connection,
+        project: ProjectId,
+    ) -> Result<RegistryVersion, StoreError> {
+        self.verify_version(
+            conn,
+            project,
+            &VersionRef {
+                id: self.entry_id.clone(),
+                version: self.version,
+                scope: Some(self.scope.clone()),
+            },
+        )
+    }
+
+    fn verify_version(
+        &self,
+        conn: &Connection,
+        project: ProjectId,
+        reference: &VersionRef,
+    ) -> Result<RegistryVersion, StoreError> {
+        let current = registry_version(conn, project, self.entry_kind.as_str(), reference)?;
+        if current.id != self.registry_version_id
+            || current.content_hash != self.content_hash
+            || current.scope != self.scope
+        {
+            return Err(unavailable_dependency());
+        }
+        require_reference(
+            conn,
+            "registry_version",
+            &self.registry_version_id,
+            "content_hash",
+            self.content_hash,
+        )?;
+        Ok(current)
+    }
+}
+
 #[derive(Deserialize)]
 struct SkillIdentity {
     schema_version: String,
@@ -107,21 +202,9 @@ impl PinnedDependency {
         conn: &Connection,
         project: ProjectId,
     ) -> Result<(), StoreError> {
-        let entry = &self.entry;
-        let current = registry_version(conn, project, entry.entry_kind.as_str(), &self.reference)?;
-        if current.id != entry.registry_version_id
-            || current.content_hash != entry.content_hash
-            || current.scope != entry.scope
-        {
-            return Err(unavailable_dependency());
-        }
-        require_reference(
-            conn,
-            "registry_version",
-            &entry.registry_version_id,
-            "content_hash",
-            entry.content_hash,
-        )
+        self.entry
+            .verify_version(conn, project, &self.reference)
+            .map(|_| ())
     }
 }
 
@@ -145,25 +228,12 @@ pub(super) fn verify(
         ));
     }
     verify_nodes(&definition)?;
-    let manifest: Manifest = parse(
-        manifest_bytes,
-        "Format de manifeste de publication non pris en charge",
-    )?;
-    if manifest.schema_version != 1 || !manifest.profiles.contains(&profile) {
-        return Err(invalid("Le manifeste ne couvre pas le profil publié"));
-    }
-
-    let mut entries = BTreeMap::new();
-    for entry in &manifest.versions {
-        if entries
-            .insert(entry.registry_version_id.as_str(), entry)
-            .is_some()
-        {
-            return Err(invalid(
-                "Une version de registre est répétée dans le manifeste",
-            ));
-        }
-    }
+    let manifest = Manifest::decode(manifest_bytes, profile)?;
+    let entries = manifest
+        .versions
+        .iter()
+        .map(|entry| (entry.registry_version_id.as_str(), entry))
+        .collect();
     let selected = resolve_bindings((conn, config), project, &entries, &definition)?;
     if selected.len() != entries.len() {
         return Err(invalid(

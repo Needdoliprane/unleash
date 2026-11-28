@@ -15,6 +15,7 @@ use uuid::Uuid;
 use crate::{
     StoreConfig, StoreError, objects::read_verified_object_bytes_conn,
     workflow_activation::push_workflow_children,
+    workflow_publication::RunPublicationProvenance,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -144,6 +145,7 @@ pub(crate) struct PlanSource<'a> {
     pub mission_revision: Revision,
     pub workflow_version_id: &'a str,
     pub scope_manifest_hash: Sha256Digest,
+    pub publication: Option<&'a RunPublicationProvenance>,
 }
 
 pub(crate) fn resolve(
@@ -173,7 +175,17 @@ pub(crate) fn resolve(
             "mission scope manifest does not match the exact mandate",
         ));
     }
-    let workflow: Definition = read_document(conn, config, definition_hash)?;
+    let (workflow, catalogue) = if let Some(publication) = source.publication {
+        let document: Value = read_document(conn, config, definition_hash)?;
+        publication.require_definition(definition_hash, &document)?;
+        let workflow = Definition::deserialize(document).map_err(ProtocolError::Json)?;
+        (
+            workflow,
+            Some(publication.catalogue(conn, source.project_id)?),
+        )
+    } else {
+        (read_document(conn, config, definition_hash)?, None)
+    };
     if !matches!(
         workflow.schema_version.as_str(),
         "unleash.workflow.v1" | "unleash.workflow.v1.1" | "unleash.workflow.v1.2"
@@ -181,10 +193,14 @@ pub(crate) fn resolve(
         return Err(invalid("unsupported published workflow definition"));
     }
     verify_task_coordinates(&workflow, &scopes)?;
+    let resolve_version = |kind: &str, reference: &VersionRef| match &catalogue {
+        Some(catalogue) => catalogue.resolve_version(conn, source.project_id, kind, reference),
+        None => registry_version(conn, source.project_id, kind, reference),
+    };
     let mut bindings = BTreeMap::new();
     for (id, slot) in workflow.bindings {
         let binding = match slot {
-            Slot::Fixed { role } => resolve_role(conn, config, source.project_id, &role)?,
+            Slot::Fixed { role } => resolve_role(conn, config, &role, &resolve_version)?,
             Slot::Late {
                 level,
                 capability_ceiling,
@@ -238,10 +254,10 @@ fn verify_task_coordinates(
 fn resolve_role(
     conn: &Connection,
     config: &StoreConfig,
-    project: ProjectId,
     requested: &VersionRef,
+    resolve_version: &impl Fn(&str, &VersionRef) -> Result<RegistryVersion, StoreError>,
 ) -> Result<RunBinding, StoreError> {
-    let role = registry_version(conn, project, "role", requested)?;
+    let role = resolve_version("role", requested)?;
     let document: Role = read_document(conn, config, role.content_hash)?;
     if document.schema_version != "unleash.role.v1"
         || document.id != requested.id
@@ -255,9 +271,17 @@ fn resolve_role(
             "published role contents do not match its registry coordinates",
         ));
     }
-    let skills = resolve_versions(conn, project, "skill", &document.skills)?;
-    let entry_skill = registry_version(conn, project, "skill", &document.entry_skill)?;
-    let contracts = resolve_versions(conn, project, "contract", &document.contracts)?;
+    let skills = document
+        .skills
+        .iter()
+        .map(|reference| resolve_version("skill", reference))
+        .collect::<Result<Vec<_>, _>>()?;
+    let entry_skill = resolve_version("skill", &document.entry_skill)?;
+    let contracts = document
+        .contracts
+        .iter()
+        .map(|reference| resolve_version("contract", reference))
+        .collect::<Result<Vec<_>, _>>()?;
     for version in skills.iter().chain(&contracts) {
         read_verified_object_bytes_conn(conn, config, version.content_hash)?;
     }
@@ -267,18 +291,6 @@ fn resolve_role(
         skills,
         contracts,
     })
-}
-
-fn resolve_versions(
-    conn: &Connection,
-    project: ProjectId,
-    kind: &str,
-    references: &[VersionRef],
-) -> Result<Vec<RegistryVersion>, StoreError> {
-    references
-        .iter()
-        .map(|reference| registry_version(conn, project, kind, reference))
-        .collect()
 }
 
 pub(crate) fn registry_version(
@@ -348,6 +360,8 @@ pub(crate) fn registry_version(
 pub(crate) fn resolve_workflow_version(
     conn: &Connection,
     config: &StoreConfig,
+    schema_version: i64,
+    project: ProjectId,
     id: &str,
     version: u32,
     digest: Sha256Digest,
@@ -357,25 +371,40 @@ pub(crate) fn resolve_workflow_version(
             "workflow source requires an exact identity and version",
         ));
     }
-    let mut statement = conn.prepare(
+    let has_publication_index =
+        schema_version >= crate::migrations::WORKFLOW_PUBLICATION_SCHEMA_VERSION;
+    let project_filter = if has_publication_index {
+        " AND (v.publication_project_id=?2 OR NOT EXISTS (
+            SELECT 1 FROM workflow_publication_versions p
+             WHERE p.workflow_version_id=v.workflow_version_id))"
+    } else {
+        ""
+    };
+    let mut statement = conn.prepare(&format!(
         "SELECT v.workflow_version_id FROM workflow_versions v
          JOIN object_references r ON r.owner_kind='workflow_version'
             AND r.owner_id=v.workflow_version_id AND r.source_field='content_hash'
             AND r.object_hash=v.content_hash AND r.state='live'
          JOIN object_records o ON o.object_hash=r.object_hash AND o.state='live'
-         WHERE v.content_hash=?1 AND v.visibility='published'
-         LIMIT 2",
-    )?;
-    let candidates = statement
-        .query_map([digest.to_string()], |row| row.get::<_, String>(0))?
-        .collect::<Result<Vec<_>, _>>()?;
-    let [key] = candidates.as_slice() else {
-        return Err(StoreError::EvidenceUnavailable(
-            "exact published workflow unavailable or ambiguous".to_owned(),
-        ));
+         WHERE v.content_hash=?1 AND v.visibility='published'{project_filter}
+         LIMIT 2"
+    ))?;
+    let mut rows = if has_publication_index {
+        statement.query(params![digest.to_string(), project.to_string()])?
+    } else {
+        statement.query([digest.to_string()])?
     };
+    let unavailable = || {
+        StoreError::EvidenceUnavailable(
+            "exact published workflow unavailable or ambiguous".to_owned(),
+        )
+    };
+    let key = rows.next()?.ok_or_else(unavailable)?.get(0)?;
+    if rows.next()?.is_some() {
+        return Err(unavailable());
+    }
     verify_workflow_version_identity(conn, config, id, version, digest)?;
-    Ok(key.clone())
+    Ok(key)
 }
 
 pub(crate) fn verify_workflow_version_identity(
@@ -412,12 +441,14 @@ fn workflow_hash(
             |row| row.get(0),
         )
         .optional()?
-        .ok_or_else(|| {
-            StoreError::EvidenceUnavailable("published workflow version unavailable".to_owned())
-        })?;
+        .ok_or_else(workflow_version_unavailable)?;
     let hash = parse_hash(&hash)?;
     require_reference(conn, "workflow_version", version, "content_hash", hash)?;
     Ok(hash)
+}
+
+pub(crate) fn workflow_version_unavailable() -> StoreError {
+    StoreError::EvidenceUnavailable("published workflow version unavailable".to_owned())
 }
 
 pub(crate) fn read_document<T: DeserializeOwned>(
