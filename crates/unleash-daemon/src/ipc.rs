@@ -398,7 +398,10 @@ async fn perform_hello_handshake(
         SocketBackend::MySql(_) => {
             let mut granted = session_capability_labels(&session);
             granted.retain(|cap| {
-                matches!(cap.as_str(), "administer" | "manage_projects" | "query_state")
+                matches!(
+                    cap.as_str(),
+                    "administer" | "manage_projects" | "query_state"
+                )
             });
             granted
         }

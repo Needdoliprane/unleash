@@ -134,10 +134,9 @@ async fn start_ready_project_socket(
     config: DaemonConfig,
     options: MySqlConnectOptions,
 ) -> (DaemonHandle, UnleashClient) {
-    let DaemonStartOutcome::Started(handle) =
-        UnleashDaemon::start_mysql_fixture(config, options)
-            .await
-            .unwrap()
+    let DaemonStartOutcome::Started(handle) = UnleashDaemon::start_mysql_fixture(config, options)
+        .await
+        .unwrap()
     else {
         panic!("the daemon must own the fixture socket");
     };
@@ -166,7 +165,10 @@ async fn assert_recovered_project(
         .await
         .unwrap();
     assert_eq!(inspection.lineage_status, LineageStatus::Current);
-    assert_eq!(inspection.authority_generation, command.authority_generation);
+    assert_eq!(
+        inspection.authority_generation,
+        command.authority_generation
+    );
     let replay = CommandEnvelope {
         request_id: RequestId::from_u128(0xf002_1305),
         ..command.clone()
