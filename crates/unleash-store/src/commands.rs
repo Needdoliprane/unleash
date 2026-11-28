@@ -94,6 +94,8 @@ pub enum AggregateKind {
     WorkflowDraft,
     /// Rapport de validation immuable d'un brouillon de workflow.
     WorkflowValidationReport,
+    /// Version immuable publiée d'un workflow.
+    WorkflowVersion,
 }
 
 impl AggregateKind {
@@ -128,6 +130,7 @@ impl AggregateKind {
             Self::TerminalInputIntent => "terminal_input_intent",
             Self::WorkflowDraft => "workflow_draft",
             Self::WorkflowValidationReport => "workflow_validation_report",
+            Self::WorkflowVersion => "workflow_version",
         }
     }
 }
@@ -339,6 +342,8 @@ pub enum CommandMutation {
     },
     /// Creates a draft that retains an exact, authorised published workflow version.
     CreateWorkflowDraftFromVersion(Box<crate::PreparedDerivedWorkflowDraft>),
+    /// Engage une version publiée et sa référence aux octets déjà validés.
+    PublishWorkflowVersion(Box<crate::PreparedWorkflowPublication>),
     /// Retient le rapport et son catalogue dans la transaction de son reçu.
     RecordWorkflowValidation {
         /// Rapport établi pour les octets exacts du brouillon.
@@ -990,6 +995,7 @@ pub(crate) fn classify_command_replay(
             | crate::workflow_run_start::COMMAND
             | crate::task_assignment::COMMAND
             | crate::workflow_validation::COMMAND
+            | crate::workflow_publication::COMMAND
     ) || (envelope.command_type == "AcquireTerminal"
         && envelope.payload.contains_key("terminal_id"))
         || (envelope.command_type == crate::agent_creation::COMMAND
@@ -1053,6 +1059,7 @@ pub(crate) fn tx_commit_command(
     crate::workflow_run_start::validate_identity(req)?;
     crate::workflow_draft::validate_identity(req)?;
     crate::workflow_validation::validate_identity(req)?;
+    crate::workflow_publication::validate_identity(req)?;
     crate::mission_scope::validate_identity(req)?;
     crate::terminal_allocations::validate_command(tx, req)?;
 
@@ -2179,6 +2186,15 @@ fn apply_command_mutation(
                 envelope,
                 actor_id,
                 draft,
+            )
+        }
+        CommandMutation::PublishWorkflowVersion(publication) => {
+            crate::workflow_publication::commit_tx(
+                tx,
+                (config, daemon, now_ms),
+                envelope,
+                publication,
+                generated_events,
             )
         }
         CommandMutation::RecordWorkflowValidation {

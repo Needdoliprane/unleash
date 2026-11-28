@@ -51,6 +51,7 @@ mod task_bundle;
 pub mod terminal_allocations;
 mod workflow_activation;
 mod workflow_draft;
+mod workflow_publication;
 mod workflow_run_creation;
 mod workflow_run_plan;
 mod workflow_run_projection;
@@ -201,6 +202,7 @@ pub use broker_phases::{
 
 pub use workflow_activation::WorkflowTaskActivationPlan;
 pub use workflow_draft::derived::{DerivedWorkflowDraftProjection, PreparedDerivedWorkflowDraft};
+pub use workflow_publication::PreparedWorkflowPublication;
 pub use workflow_run_creation::PreparedRunPublication;
 pub use workflow_run_projection::WorkflowRunProjection;
 pub use workflow_run_start::PreparedRunStart;

@@ -152,7 +152,7 @@ fn ensure_creatable(
     Ok(())
 }
 
-fn require_project_access(
+pub(crate) fn require_project_access(
     project: ProjectId,
     allowed_projects: Option<&HashSet<ProjectId>>,
     operation: &str,

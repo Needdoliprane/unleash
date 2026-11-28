@@ -85,25 +85,25 @@ struct Definition {
 }
 
 #[derive(Deserialize)]
-struct Role {
-    schema_version: String,
+pub(crate) struct Role {
+    pub(crate) schema_version: String,
     #[serde(rename = "role_id")]
-    id: String,
-    version: u32,
-    scope: RegistryScope,
+    pub(crate) id: String,
+    pub(crate) version: u32,
+    pub(crate) scope: RegistryScope,
     level: Option<WorkflowLevel>,
-    entry_skill: VersionRef,
-    skills: Vec<VersionRef>,
+    pub(crate) entry_skill: VersionRef,
+    pub(crate) skills: Vec<VersionRef>,
     contracts: Vec<VersionRef>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct RegistryVersion {
+pub(crate) struct RegistryVersion {
     #[serde(rename = "registry_version_id")]
-    id: String,
-    content_hash: Sha256Digest,
-    scope: RegistryScope,
+    pub(crate) id: String,
+    pub(crate) content_hash: Sha256Digest,
+    pub(crate) scope: RegistryScope,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -278,7 +278,7 @@ fn resolve_versions(
         .collect()
 }
 
-fn registry_version(
+pub(crate) fn registry_version(
     conn: &Connection,
     project: ProjectId,
     kind: &str,
@@ -417,7 +417,7 @@ fn workflow_hash(
     Ok(hash)
 }
 
-fn read_document<T: DeserializeOwned>(
+pub(crate) fn read_document<T: DeserializeOwned>(
     conn: &Connection,
     config: &StoreConfig,
     hash: Sha256Digest,

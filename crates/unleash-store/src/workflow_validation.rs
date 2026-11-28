@@ -24,7 +24,7 @@ use crate::objects::{
 use crate::{SnapshotProjection, StoreConfig, StoreError, UnleashStore, workflow_draft};
 
 pub(crate) const COMMAND: &str = "ValidateWorkflowDraft";
-const NORMALIZED_FIELD: &str = "normalized_digest";
+pub(crate) const NORMALIZED_FIELD: &str = "normalized_digest";
 
 /// Lie les coordonnées du rapport au reçu avant toute recherche de rejeu.
 pub(crate) fn validate_identity(req: &CommitCommandRequest) -> Result<bool, StoreError> {
@@ -229,7 +229,7 @@ fn retain_manifest_tx(
     Ok(())
 }
 
-fn read_manifest_conn(
+pub(crate) fn read_manifest_conn(
     conn: &Connection,
     project: ProjectId,
     digest: Sha256Digest,
@@ -251,7 +251,7 @@ fn read_manifest_conn(
     Ok(manifest)
 }
 
-fn read_report_conn(
+pub(crate) fn read_report_conn(
     conn: &Connection,
     report_id: Uuid,
     project: ProjectId,
