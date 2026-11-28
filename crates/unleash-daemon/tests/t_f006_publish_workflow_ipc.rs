@@ -970,7 +970,10 @@ async fn assert_rejects_revoked_catalogue(
     )
     .await;
     let receipt = client
-        .get_command_receipt(RequestId::from_u128(0x6948), CommandId::from_u128(command_id))
+        .get_command_receipt(
+            RequestId::from_u128(0x6948),
+            CommandId::from_u128(command_id),
+        )
         .await;
     drop(client);
     daemon

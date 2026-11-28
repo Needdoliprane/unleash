@@ -145,7 +145,9 @@ pub(crate) fn insert_tx(
     )?;
     if !may_retain {
         // Une dépendance peut perdre son éligibilité pendant la compilation.
-        let profile = report.workflow_profile.unwrap_or(WorkflowValidationProfile::V1);
+        let profile = report
+            .workflow_profile
+            .unwrap_or(WorkflowValidationProfile::V1);
         Manifest::decode(manifest_jcs, profile)?.require_eligible(tx, report.project_id)?;
     }
 
