@@ -10,7 +10,8 @@ use unleash_protocol::{ReasonCode, from_json_str_strict};
 use uuid::Uuid;
 
 use crate::{
-    StoreConfig, StoreError, objects::read_verified_object_bytes_conn,
+    StoreConfig, StoreError,
+    objects::{read_verified_evidence_bytes_bounded, read_verified_object_bytes_conn},
     workflow_activation::push_workflow_children,
 };
 
@@ -411,9 +412,12 @@ fn read_document<T: DeserializeOwned>(
     config: &StoreConfig,
     hash: Sha256Digest,
 ) -> Result<T, StoreError> {
-    let bytes = read_verified_object_bytes_conn(conn, config, hash)?;
+    decode_document(&read_verified_object_bytes_conn(conn, config, hash)?)
+}
+
+fn decode_document<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, StoreError> {
     let json =
-        std::str::from_utf8(&bytes).map_err(|_| invalid("published document must be UTF-8"))?;
+        std::str::from_utf8(bytes).map_err(|_| invalid("published document must be UTF-8"))?;
     Ok(from_json_str_strict(json)?)
 }
 
@@ -453,8 +457,32 @@ pub(crate) fn load_run_manifest(
     config: &StoreConfig,
     target: &RunManifestTarget<'_>,
 ) -> Result<RunPlan, StoreError> {
+    load_run_manifest_with_limit(conn, config, target, None)
+}
+
+pub(crate) fn load_run_manifest_bounded(
+    conn: &Connection,
+    config: &StoreConfig,
+    target: &RunManifestTarget<'_>,
+    max_bytes: usize,
+) -> Result<RunPlan, StoreError> {
+    load_run_manifest_with_limit(conn, config, target, Some(max_bytes))
+}
+
+fn load_run_manifest_with_limit(
+    conn: &Connection,
+    config: &StoreConfig,
+    target: &RunManifestTarget<'_>,
+    max_bytes: Option<usize>,
+) -> Result<RunPlan, StoreError> {
     require_run_manifest(conn, &target.run.to_string(), target.bundle_hash)?;
-    let plan: RunPlan = read_document(conn, config, target.bundle_hash)?;
+    let bytes = match max_bytes {
+        Some(limit) => {
+            read_verified_evidence_bytes_bounded(conn, config, target.bundle_hash, limit)
+        }
+        None => read_verified_object_bytes_conn(conn, config, target.bundle_hash),
+    }?;
+    let plan: RunPlan = decode_document(&bytes)?;
     verify_manifest_coordinates(
         &plan,
         target.mission,
