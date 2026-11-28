@@ -9,7 +9,7 @@ use std::process::ExitCode;
 
 use clap::Parser;
 use serde_json::{Value, json};
-use unleash_cli::{Cli, CliError, Commands, run_cli};
+use unleash_cli::{Cli, CliError, Commands, op, run_cli};
 use unleash_client::ClientError;
 
 fn error_json(error: &CliError) -> Value {
@@ -60,6 +60,9 @@ fn error_json(error: &CliError) -> Value {
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
+    if let Some(code) = op::delegate(&cli).await {
+        return code;
+    }
     let emit_json = cli.json;
     match run_cli(&cli).await {
         Ok(val) => {

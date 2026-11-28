@@ -1,0 +1,802 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Commande générique `unleash op` : joindre en ligne de commande toute opération que le daemon
+//! accepte (`REQ-CLI-001`, `REQ-CLI-002`, `REQ-CLI-003`, `REQ-CLI-004`, `REQ-CLI-008`).
+//!
+//! ## Frontières
+//! - Passe exclusivement par [`unleash_client::UnleashClient`].
+//! - Aucune règle métier, aucune autorisation, aucune transition : un refus du daemon est restitué
+//!   champ pour champ, et aucune opération n'est filtrée localement.
+//! - `stdout` ne porte que des données : un document JSON par commande, une ligne NDJSON par
+//!   enregistrement de `watch`. `stderr` porte les diagnostics, un objet JSON par ligne.
+//! - [`crate::run_cli`] ne traite pas `op` : le binaire délègue par [`delegate`], seul
+//!   propriétaire des flux et du code de sortie.
+
+use std::collections::{HashSet, VecDeque, hash_map::RandomState};
+use std::io::{ErrorKind, Write};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::Duration;
+
+use clap::{Args, Subcommand};
+use serde_json::{Map, Value, json};
+use thiserror::Error;
+use tokio::signal::unix::{Signal, SignalKind, signal};
+use tokio::time::Instant;
+use unleash_client::{ClientConfig, ClientError, UnleashClient};
+use unleash_domain::{AuthorityGeneration, CommandId, ProjectId, RequestId, Revision};
+use unleash_protocol::{
+    ClientKind, CommandEnvelope, CommandReceipt, ErrorCode, EventCursor, IpcError, ProtocolError,
+    ProtocolVersion, QueryEnvelope, ReceiptState, ReasonCode, SubscribeEventsFrame,
+    SubscribeEventsRequest, from_json_str_strict, parse_json_value_strict,
+};
+use uuid::Uuid;
+
+use crate::{Cli, Commands, next_uuid, resolve_socket_path};
+
+/// Taille de lot demandée à `SubscribeEvents`.
+const WATCH_BATCH_LIMIT: u32 = 128;
+/// Fenêtre de déduplication des identifiants d'événements déjà rendus.
+const DEDUPLICATION_WINDOW: usize = 4096;
+/// Intervalle entre deux inspections de reçu pendant `--wait`.
+const RECEIPT_POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Code de sortie de `unleash op` (contrat non interactif de F015, README de la crate).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum OpExit {
+    /// Lecture réussie, ou acceptation explicite d'une commande (`state=accepted`).
+    Success = 0,
+    /// Sortie de données impossible à écrire.
+    Output = 1,
+    /// Usage ou entrée invalide, protocole incompatible, ressource introuvable ou masquée.
+    Usage = 2,
+    /// Authentification ou autorisation refusée.
+    Denied = 3,
+    /// Conflit de révision, d'idempotence ou de lignée.
+    Conflict = 4,
+    /// Daemon ou transport indisponible.
+    Unavailable = 5,
+    /// Résultat métier échoué, rejeté ou bloqué, constaté par le reçu ou pendant `--wait`.
+    BusinessFailure = 6,
+    /// Délai client dépassé ou issue restant à inspecter.
+    Unknown = 7,
+    /// Ressource occupée, quota, resynchronisation requise ou défaillance interne.
+    Busy = 8,
+}
+
+impl From<OpExit> for ExitCode {
+    fn from(code: OpExit) -> Self {
+        Self::from(code as u8)
+    }
+}
+
+/// Échec d'une exécution `unleash op`.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum OpError {
+    /// Argument local invalide, refusé avant tout échange avec le daemon.
+    #[error("Argument `unleash op` invalide : {0}")]
+    Argument(String),
+
+    /// Refus du daemon, restitué champ pour champ.
+    #[error(
+        "Refus du daemon {code} ({reason}) : {message}",
+        code = .0.code.as_str(),
+        reason = .0.reason_code.map(|reason| reason.as_str()).unwrap_or("sans raison"),
+        message = .0.message
+    )]
+    Refused(IpcError),
+
+    /// Daemon ou transport indisponible, sans effet à inspecter.
+    #[error("Daemon ou transport indisponible : {detail}")]
+    Unavailable {
+        /// Cause observée.
+        detail: String,
+    },
+
+    /// Issue d'une commande envoyée restant à inspecter par `unleash op receipt`.
+    #[error("Issue de la commande {command_id} restant à inspecter : {detail}")]
+    Unknown {
+        /// Identifiant à utiliser pour retrouver le reçu.
+        command_id: CommandId,
+        /// Cause observée.
+        detail: String,
+    },
+
+    /// Sortie de données impossible à écrire.
+    #[error("Écriture de la sortie de données impossible : {0}")]
+    Output(#[source] std::io::Error),
+
+    /// Le consommateur de `stdout` a fermé le flux : fin normale, sans diagnostic.
+    #[error("Le consommateur de la sortie a fermé le flux")]
+    ConsumerClosed,
+
+    /// Document JSON impossible à sérialiser.
+    #[error("Sérialisation JSON impossible : {0}")]
+    Json(#[from] serde_json::Error),
+}
+
+impl OpError {
+    fn exit(&self) -> OpExit {
+        match self {
+            Self::Argument(_) => OpExit::Usage,
+            Self::Refused(refusal) => refused_exit(&refusal),
+            Self::Unavailable { .. } => OpExit::Unavailable,
+            Self::Unknown { .. } => OpExit::Unknown,
+            Self::Output(_) => OpExit::Output,
+            Self::ConsumerClosed => OpExit::Success,
+            Self::Json(_) => OpExit::Output,
+        }
+    }
+}
+
+/// Code de sortie d'un refus, selon la classe rendue par le daemon.
+fn refused_exit(refusal: &IpcError) -> OpExit {
+    match refusal.code {
+        ErrorCode::InvalidArgument
+        | ErrorCode::NotFoundOrHidden
+        | ErrorCode::ProtocolIncompatible => OpExit::Usage,
+        ErrorCode::AuthenticationFailed
+        | ErrorCode::CapabilityDenied
+        | ErrorCode::ScopeDenied => OpExit::Denied,
+        ErrorCode::RevisionConflict
+        | ErrorCode::IdempotencyConflict
+        | ErrorCode::StaleFence => OpExit::Conflict,
+        ErrorCode::ContractViolation
+            if refusal.reason_code == Some(ReasonCode::IdempotencyWindowExpired) => OpExit::Conflict,
+        ErrorCode::BudgetExceeded
+        | ErrorCode::IsolationUnavailable
+        | ErrorCode::ContractViolation => OpExit::BusinessFailure,
+        ErrorCode::OutcomeUnknown => OpExit::Unknown,
+        ErrorCode::ResourceBusy
+        | ErrorCode::RateLimited
+        | ErrorCode::ResyncRequired
+        | ErrorCode::InternalFailure => OpExit::Busy,
+        // Classe inconnue de cette version du client : ni succès ni échec connu.
+        _ => OpExit::Unknown,
+    }
+}
+
+/// Code de sortie d'un reçu observé.
+fn receipt_exit(receipt: &CommandReceipt) -> OpExit {
+    match receipt.state {
+        ReceiptState::Completed | ReceiptState::Accepted => OpExit::Success,
+        ReceiptState::Blocked | ReceiptState::Rejected => OpExit::BusinessFailure,
+        // État inconnu de cette version du client.
+        _ => OpExit::Unknown,
+    }
+}
+
+/// Moment d'un échec de transport : seul un envoi de commande laisse une issue à inspecter.
+#[derive(Debug, Clone, Copy)]
+enum Phase {
+    Connect,
+    Read,
+    Command(CommandId),
+}
+
+fn frame_too_large(length: u32, max: u32) -> String {
+    format!(
+        "trame de {length} octets au-delà du plafond de {max} octets annoncé par le daemon ; \
+         réduisez la charge utile ou paginez"
+    )
+}
+
+fn classify(error: ClientError, phase: Phase) -> OpError {
+    match error {
+        ClientError::Remote(refusal) => OpError::Refused(refusal),
+        ClientError::Protocol(ProtocolError::ProtocolIncompatible { version }) => {
+            OpError::Argument(format!("version de protocole incompatible : {version}"))
+        }
+        ClientError::Protocol(ProtocolError::FrameTooLarge { length, max }) => {
+            OpError::Argument(frame_too_large(length, max))
+        }
+        other => match phase {
+            Phase::Command(command_id) => OpError::Unknown {
+                command_id,
+                detail: other.to_string(),
+            },
+            Phase::Connect | Phase::Read => OpError::Unavailable {
+                detail: other.to_string(),
+            },
+        },
+    }
+}
+
+/// Identifiants rendus avec tout diagnostic.
+#[derive(Debug, Default)]
+struct Context {
+    operation: Option<String>,
+    request_id: Option<RequestId>,
+}
+
+/// Diagnostic d'échec : le refus du daemon garde ses champs du fil, jamais reformulés.
+fn failure(error: &OpError, context: &Context) -> Value {
+    let mut fields = Map::new();
+    fields.insert(String::from("error"), Value::String(error.to_string()));
+    fields.insert(String::from("exit_code"), json!(error.exit() as u8));
+    if let OpError::Refused(refusal) = error
+        && let Value::Object(wire) = serde_json::to_value(refusal).unwrap_or(Value::Null)
+    {
+        fields.extend(wire);
+    }
+    if let Some(operation) = &context.operation {
+        fields.insert(String::from("operation"), Value::String(operation.clone()));
+    }
+    if let Some(request_id) = &context.request_id {
+        fields.insert(String::from("request_id"), json!(request_id));
+    }
+    Value::Object(fields)
+}
+
+/// Flux d'une exécution : données sur `out`, diagnostics sur `err`.
+struct Streams<'a> {
+    out: &'a mut dyn Write,
+    err: &'a mut dyn Write,
+}
+
+impl Streams<'_> {
+    /// Écrit un document sur une ligne et le livre immédiatement.
+    fn data(&mut self, document: &Value) -> Result<(), OpError> {
+        let mut line = serde_json::to_vec(document)?;
+        line.push(b'\n');
+        let written = self.out.write_all(&line).and_then(|()| self.out.flush());
+        if let Err(error) = written {
+            return Err(match error.kind() {
+                ErrorKind::BrokenPipe => OpError::ConsumerClosed,
+                _ => OpError::Output(error),
+            });
+        }
+        Ok(())
+    }
+
+    /// Écrit un diagnostic ; il ne change jamais l'issue de l'exécution.
+    fn diagnostic(&mut self, diagnostic: &Value) {
+        if let Ok(mut line) = serde_json::to_vec(diagnostic) {
+            line.push(b'\n');
+            let _ = self.err.write_all(&line);
+            let _ = self.err.flush();
+        }
+    }
+}
+
+/// En-tête commun à chaque enregistrement de `watch` : version, nature et curseur.
+fn head(kind: &str, cursor: EventCursor) -> Map<String, Value> {
+    Map::from_iter([
+        (
+            String::from("protocol_version"),
+            Value::String(String::from(ProtocolVersion.as_str())),
+        ),
+        (String::from("kind"), Value::String(String::from(kind))),
+        (String::from("cursor"), json!(cursor)),
+    ])
+}
+
+/// Identifiants d'événements déjà rendus, sur une fenêtre bornée.
+#[derive(Debug, Default)]
+struct Seen {
+    ids: HashSet<Uuid, RandomState>,
+    order: VecDeque<Uuid>,
+}
+
+impl Seen {
+    fn already(&mut self, event_id: Uuid) -> bool {
+        if !self.ids.insert(event_id) {
+            return true;
+        }
+        self.order.push_back(event_id);
+        if self.order.len() > DEDUPLICATION_WINDOW
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.ids.remove(&oldest);
+        }
+        false
+    }
+}
+
+/// Sous-commandes de `unleash op`.
+#[derive(Debug, Clone, Subcommand)]
+pub enum OpCommand {
+    /// Envoie une lecture et rend sa réponse.
+    Query {
+        /// Nom canonique de l'opération de lecture (ex. `GetProject`).
+        operation: String,
+        /// Projet porté par l'enveloppe de lecture.
+        #[arg(long)]
+        project: Option<Uuid>,
+        /// Objet JSON lu dans `@fichier`.
+        #[arg(long)]
+        payload: Option<String>,
+    },
+    /// Envoie une mutation et rend son reçu.
+    Command {
+        /// Nom canonique de l'opération mutante (ex. `PauseMission`).
+        operation: String,
+        /// Cible et identité de la commande.
+        #[command(flatten)]
+        options: CommandOptions,
+    },
+    /// Lit un reçu par `GetCommandReceipt`.
+    Receipt {
+        /// Identifiant de la commande.
+        command_id: Uuid,
+    },
+    /// Suit le flux `SubscribeEvents`, une ligne NDJSON par enregistrement.
+    Watch {
+        /// Curseur de reprise, tel que rendu par chaque ligne de `watch`.
+        #[arg(long)]
+        after: Option<String>,
+    },
+}
+
+/// Cible et identité d'une commande `unleash op command`.
+#[derive(Debug, Clone, Args)]
+pub struct CommandOptions {
+    /// Agrégat ciblé par la commande.
+    #[arg(long)]
+    pub aggregate: Uuid,
+    /// Révision attendue de l'agrégat (0 pour une création).
+    #[arg(long)]
+    pub expected_revision: u64,
+    /// Projet porté par l'enveloppe.
+    #[arg(long)]
+    pub project: Option<Uuid>,
+    /// Objet JSON lu dans `@fichier`.
+    #[arg(long)]
+    pub payload: Option<String>,
+    /// Clé d'idempotence, générée si omise.
+    #[arg(long)]
+    pub command_id: Option<Uuid>,
+    /// Lignée d'origine d'une commande rejouée ; jamais recopiée depuis `Hello`.
+    #[arg(long, requires = "command_id")]
+    pub authority_generation: Option<Uuid>,
+    /// Suit la commande jusqu'à un état terminal, une erreur ou le délai `--timeout-ms`.
+    #[arg(long)]
+    pub wait: bool,
+}
+
+/// Exécute `unleash op` quand c'est la commande demandée et rend son code de sortie.
+///
+/// Toute autre commande rend `None` et reste traitée par [`crate::run_cli`].
+pub async fn delegate(cli: &Cli) -> Option<ExitCode> {
+    let Commands::Op { action } = &cli.command else {
+        return None;
+    };
+    let timeout = Duration::from_millis(cli.timeout_ms.max(100));
+    let mut out = std::io::stdout().lock();
+    let mut err = std::io::stderr().lock();
+    let mut streams = Streams {
+        out: &mut out,
+        err: &mut err,
+    };
+    let mut context = Context::default();
+    let outcome = match resolve_socket(cli.socket.as_deref()).await {
+        Ok(socket) => run(socket, timeout, action, &mut streams, &mut context).await,
+        Err(error) => Err(error),
+    };
+    Some(match outcome {
+        Ok(code) => code.into(),
+        Err(error) => {
+            streams.diagnostic(&failure(&error, &context));
+            error.exit().into()
+        }
+    })
+}
+
+async fn resolve_socket(explicit: Option<&Path>) -> Result<PathBuf, OpError> {
+    let Some(path) = explicit else {
+        return match tokio::task::spawn_blocking(|| resolve_socket_path(None)).await {
+            Ok(Ok(path)) => Ok(path),
+            Ok(Err(error)) => Err(OpError::Unavailable {
+                detail: error.to_string(),
+            }),
+            Err(error) => Err(OpError::Unavailable {
+                detail: format!("résolution du chemin du socket interrompue : {error}"),
+            }),
+        };
+    };
+    Ok(path.to_path_buf())
+}
+
+/// Action dont les arguments locaux sont validés, avant tout échange avec le daemon.
+enum Prepared {
+    Query {
+        operation: String,
+        project: Option<Uuid>,
+        payload: Map<String, Value>,
+    },
+    Command {
+        operation: String,
+        options: CommandOptions,
+        payload: Map<String, Value>,
+    },
+    Receipt {
+        command_id: CommandId,
+    },
+    Watch {
+        start: Option<EventCursor>,
+    },
+}
+
+async fn run(
+    socket: PathBuf,
+    timeout: Duration,
+    action: &OpCommand,
+    streams: &mut Streams<'_>,
+    context: &mut Context,
+) -> Result<OpExit, OpError> {
+    let prepared = match action {
+        OpCommand::Query {
+            operation,
+            project,
+            payload,
+        } => Prepared::Query {
+            operation: operation.clone(),
+            project: *project,
+            payload: read_payload(payload.as_deref()).await?,
+        },
+        OpCommand::Command { operation, options } => Prepared::Command {
+            operation: operation.clone(),
+            options: options.clone(),
+            payload: read_payload(options.payload.as_deref()).await?,
+        },
+        OpCommand::Receipt { command_id } => Prepared::Receipt {
+            command_id: CommandId::from_uuid(*command_id),
+        },
+        OpCommand::Watch { after } => Prepared::Watch {
+            start: after.as_deref().map(parse_cursor).transpose()?,
+        },
+    };
+    let config = ClientConfig::new(socket, ClientKind::Cli, env!("CARGO_PKG_VERSION"))
+        .with_timeouts(timeout, timeout);
+    let mut client = UnleashClient::connect(config)
+        .await
+        .map_err(|error| classify(error, Phase::Connect))?;
+    match prepared {
+        Prepared::Query {
+            operation,
+            project,
+            payload,
+        } => {
+            context.operation = Some(operation.clone());
+            query(&mut client, streams, context, &operation, project, payload).await
+        }
+        Prepared::Command {
+            operation,
+            options,
+            payload,
+        } => {
+            context.operation = Some(operation.clone());
+            command(&mut client, streams, context, &operation, &options, payload, timeout).await
+        }
+        Prepared::Receipt { command_id } => {
+            context.operation = Some(String::from("GetCommandReceipt"));
+            receipt(&mut client, streams, context, command_id).await
+        }
+        Prepared::Watch { start } => {
+            context.operation = Some(String::from("SubscribeEvents"));
+            watch(&mut client, streams, context, start).await
+        }
+    }
+}
+
+/// Lit `@fichier` : objet JSON strict. Aucune valeur littérale n'est acceptée sur la ligne de
+/// commande, où un secret serait visible.
+async fn read_payload(argument: Option<&str>) -> Result<Map<String, Value>, OpError> {
+    let Some(argument) = argument else {
+        return Ok(Map::new());
+    };
+    let path = argument.strip_prefix('@').ok_or_else(|| {
+        OpError::Argument(String::from(
+            "--payload exige @<fichier> ; aucune valeur littérale n'est acceptée",
+        ))
+    })?;
+    let raw = tokio::fs::read_to_string(path)
+        .await
+        .map_err(|error| OpError::Argument(format!("charge utile {path:?} illisible : {error}")))?;
+    let value = parse_json_value_strict(&raw)
+        .map_err(|error| OpError::Argument(format!("charge utile {path:?} : JSON invalide ({error})")))?;
+    match value {
+        Value::Object(payload) => Ok(payload),
+        other => Err(OpError::Argument(format!(
+            "charge utile {path:?} : objet JSON attendu, pas {}",
+            json_kind(&other)
+        ))),
+    }
+}
+
+/// Nature d'une valeur JSON, pour un message d'erreur sans contenu.
+fn json_kind(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "booléen",
+        Value::Number(_) => "nombre",
+        Value::String(_) => "chaîne",
+        Value::Array(_) => "tableau",
+        Value::Object(_) => "objet",
+    }
+}
+
+fn parse_cursor(raw: &str) -> Result<EventCursor, OpError> {
+    from_json_str_strict(raw).map_err(|_| {
+        OpError::Argument(format!(
+            "--after exige le curseur rendu par `watch` (objet JSON {{\"stream_id\",\"sequence\"}}) ; reçu : {:?}",
+            raw.chars().take(120).collect::<String>()
+        ))
+    })
+}
+
+async fn query(
+    client: &mut UnleashClient,
+    streams: &mut Streams<'_>,
+    context: &mut Context,
+    operation: &str,
+    project: Option<Uuid>,
+    payload: Map<String, Value>,
+) -> Result<OpExit, OpError> {
+    let request_id = RequestId::from_uuid(next_uuid());
+    context.request_id = Some(request_id);
+    let envelope = QueryEnvelope {
+        protocol_version: ProtocolVersion,
+        request_id,
+        query_type: operation.to_owned(),
+        project_id: project.map(ProjectId::from_uuid),
+        payload,
+    };
+    let response = client
+        .query(&envelope)
+        .await
+        .map_err(|error| classify(error, Phase::Read))?;
+    streams.data(&json!({
+        "protocol_version": ProtocolVersion.as_str(),
+        "request_id": request_id,
+        "operation": operation,
+        "watermark": response.watermark,
+        "result": response.result,
+    }))?;
+    Ok(OpExit::Success)
+}
+
+async fn receipt(
+    client: &mut UnleashClient,
+    streams: &mut Streams<'_>,
+    context: &mut Context,
+    command_id: CommandId,
+) -> Result<OpExit, OpError> {
+    let request_id = RequestId::from_uuid(next_uuid());
+    context.request_id = Some(request_id);
+    let inspection = client
+        .get_command_receipt(request_id, command_id)
+        .await
+        .map_err(|error| classify(error, Phase::Read))?;
+    let code = receipt_exit(&inspection.receipt);
+    streams.data(&json!({
+        "protocol_version": ProtocolVersion.as_str(),
+        "request_id": request_id,
+        "operation": "GetCommandReceipt",
+        "result": inspection,
+    }))?;
+    Ok(code)
+}
+
+async fn command(
+    client: &mut UnleashClient,
+    streams: &mut Streams<'_>,
+    context: &mut Context,
+    operation: &str,
+    options: &CommandOptions,
+    payload: Map<String, Value>,
+    timeout: Duration,
+) -> Result<OpExit, OpError> {
+    let command_id = CommandId::from_uuid(options.command_id.unwrap_or_else(next_uuid));
+    let envelope = CommandEnvelope {
+        protocol_version: ProtocolVersion,
+        request_id: RequestId::from_uuid(next_uuid()),
+        command_id,
+        // Une nouvelle intention épingle la lignée annoncée ; un rejeu garde la sienne.
+        authority_generation: options
+            .authority_generation
+            .map(AuthorityGeneration::from_uuid)
+            .unwrap_or(client.hello().authority_generation),
+        actor_ref: None,
+        project_id: options.project.map(ProjectId::from_uuid),
+        aggregate_id: options.aggregate,
+        expected_revision: Revision::new(options.expected_revision),
+        command_type: operation.to_owned(),
+        payload,
+    };
+    context.request_id = Some(envelope.request_id);
+    let mut receipt = client
+        .send_command(&envelope)
+        .await
+        .map_err(|error| classify(error, Phase::Command(command_id)))?;
+    let mut code = receipt_exit(&receipt);
+    if options.wait && receipt.state == ReceiptState::Accepted {
+        match follow(client, command_id, timeout, receipt.clone()).await {
+            Followed::Terminal(latest) => {
+                receipt = latest;
+                code = receipt_exit(&receipt);
+            }
+            Followed::Pending(latest) => {
+                receipt = latest;
+                code = OpExit::Unknown;
+                streams.diagnostic(&json!({
+                    "diagnostic": "wait_timeout",
+                    "command_id": command_id,
+                    "operation_id": receipt.operation_id,
+                    "receipt_state": receipt.state,
+                    "timeout_ms": u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+                }));
+            }
+            Followed::Failed(latest, error) => {
+                receipt = latest;
+                streams.data(&command_document(&envelope, &receipt))?;
+                return Err(error);
+            }
+        }
+    }
+    streams.data(&command_document(&envelope, &receipt))?;
+    Ok(code)
+}
+
+fn command_document(envelope: &CommandEnvelope, receipt: &CommandReceipt) -> Value {
+    json!({
+        "protocol_version": ProtocolVersion.as_str(),
+        "request_id": envelope.request_id,
+        "operation": envelope.command_type,
+        "command_id": envelope.command_id,
+        "authority_generation": envelope.authority_generation,
+        "receipt": receipt,
+    })
+}
+
+enum Followed {
+    Terminal(CommandReceipt),
+    Pending(CommandReceipt),
+    Failed(CommandReceipt, OpError),
+}
+
+/// Suit un reçu accepté en le réinspectant, sans jamais annuler ni réémettre la commande.
+async fn follow(
+    client: &mut UnleashClient,
+    command_id: CommandId,
+    timeout: Duration,
+    mut latest: CommandReceipt,
+) -> Followed {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let request_id = RequestId::from_uuid(next_uuid());
+        let inspection = tokio::time::timeout_at(
+            deadline,
+            client.get_command_receipt(request_id, command_id),
+        )
+        .await;
+        match inspection {
+            Ok(Ok(found)) => {
+                latest = found.receipt;
+                if latest.state != ReceiptState::Accepted {
+                    return Followed::Terminal(latest);
+                }
+            }
+            Ok(Err(error)) => return Followed::Failed(latest, classify(error, Phase::Read)),
+            Err(_) => return Followed::Pending(latest),
+        }
+        let next_poll = (Instant::now() + RECEIPT_POLL_INTERVAL).min(deadline);
+        tokio::time::sleep_until(next_poll).await;
+    }
+}
+
+async fn wait_signal(signal: Option<&mut Signal>) {
+    match signal {
+        Some(signal) => {
+            signal.recv().await;
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
+
+/// Arrêt demandé : le curseur atteint est rendu sur `stderr` pour la reprise.
+fn interrupted(streams: &mut Streams<'_>, cursor: EventCursor, name: &str) -> Result<OpExit, OpError> {
+    streams.diagnostic(&json!({
+        "diagnostic": "interrupted",
+        "signal": name,
+        "cursor": cursor,
+    }));
+    Ok(OpExit::Success)
+}
+
+async fn on_frame(
+    frame: Result<Option<SubscribeEventsFrame>, ClientError>,
+    cursor: &mut EventCursor,
+    seen: &mut Seen,
+    streams: &mut Streams<'_>,
+) -> Result<Option<OpExit>, OpError> {
+    match frame {
+        Ok(Some(SubscribeEventsFrame::Events { events, .. })) => {
+            for event in events {
+                if seen.already(event.event_id) {
+                    continue;
+                }
+                *cursor = EventCursor::new(event.stream_id, event.sequence);
+                let mut record = head("event", *cursor);
+                record.insert(String::from("event"), json!(event));
+                streams.data(&Value::Object(record))?;
+            }
+            Ok(None)
+        }
+        Ok(Some(SubscribeEventsFrame::ResyncRequired {
+            stream_id,
+            current_watermark,
+            reason,
+        })) => {
+            let mut record = head("resync_required", *cursor);
+            record.insert(String::from("stream_id"), json!(stream_id));
+            record.insert(String::from("current_watermark"), json!(current_watermark));
+            record.insert(String::from("reason"), Value::String(reason));
+            streams.data(&Value::Object(record))?;
+            Ok(Some(OpExit::Busy))
+        }
+        Ok(Some(_)) => Err(OpError::Unavailable {
+            detail: String::from("trame d'abonnement d'un type inconnu de ce client"),
+        }),
+        Ok(None) => Err(OpError::Unavailable {
+            detail: String::from(
+                "le daemon a fermé le flux d'événements sans demande de resynchronisation",
+            ),
+        }),
+        Err(ClientError::Remote(refusal)) if refusal.code == ErrorCode::ResyncRequired => {
+            let mut record = head("resync_required", *cursor);
+            record.insert(String::from("error"), serde_json::to_value(&refusal)?);
+            streams.data(&Value::Object(record))?;
+            Ok(Some(OpExit::Busy))
+        }
+        Err(error) => Err(classify(error, Phase::Read)),
+    }
+}
+
+async fn watch(
+    client: &mut UnleashClient,
+    streams: &mut Streams<'_>,
+    context: &mut Context,
+    after: Option<EventCursor>,
+) -> Result<OpExit, OpError> {
+    // Sans curseur : position courante du journal, lue avec la vue transactionnelle.
+    let start = match after {
+        Some(cursor) => cursor,
+        None => {
+            let request_id = RequestId::from_uuid(next_uuid());
+            context.request_id = Some(request_id);
+            client
+                .get_state_snapshot(request_id, None, Map::new())
+                .await
+                .map_err(|error| classify(error, Phase::Read))?
+                .1
+        }
+    };
+    let mut reader = client
+        .subscribe_events(&SubscribeEventsRequest {
+            stream_id: start.stream_id,
+            after_sequence: start.sequence,
+            project_id: None,
+            aggregate_id: None,
+            batch_limit: WATCH_BATCH_LIMIT,
+        })
+        .await
+        .map_err(|error| classify(error, Phase::Read))?;
+    let mut cursor = start;
+    streams.data(&Value::Object(head("started", cursor)))?;
+    let mut seen = Seen::default();
+    let mut interrupt = signal(SignalKind::interrupt()).ok();
+    let mut terminate = signal(SignalKind::terminate()).ok();
+    loop {
+        tokio::select! {
+            _ = wait_signal(interrupt.as_mut()) => return interrupted(streams, cursor, "interrupt"),
+            _ = wait_signal(terminate.as_mut()) => return interrupted(streams, cursor, "terminate"),
+            frame = reader.next_frame() => {
+                if let Some(code) = on_frame(frame, &mut cursor, &mut seen, streams).await? {
+                    return Ok(code);
+                }
+            }
+        }
+    }
+}
