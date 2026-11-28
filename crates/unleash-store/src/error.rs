@@ -49,6 +49,13 @@ pub enum StoreError {
     #[error("Stockage indisponible (SQLITE_IOERR) : {0}")]
     StorageUnavailable(String),
 
+    /// Le stockage n'a pas confirmé l'issue d'un commit de commande.
+    #[error("Issue du commit de la commande {command_id} inconnue")]
+    CommandCommitOutcomeUnknown {
+        /// Commande dont le reçu doit être recherché avant toute nouvelle décision.
+        command_id: CommandId,
+    },
+
     /// Corruption détectée (`SQLITE_CORRUPT`, `SQLITE_NOTADB`, échec `integrity_check`).
     #[error("Corruption de stockage détectée : {0}")]
     StorageCorrupt(String),
@@ -422,7 +429,9 @@ impl StoreError {
                 reason: Some(r), ..
             } => r.error_code(),
 
-            Self::ActionOutcomeUnknown { .. } => ErrorCode::OutcomeUnknown,
+            Self::CommandCommitOutcomeUnknown { .. } | Self::ActionOutcomeUnknown { .. } => {
+                ErrorCode::OutcomeUnknown
+            }
 
             Self::Unauthorized(_) | Self::IdentityUnverified(_) => ErrorCode::CapabilityDenied,
             Self::CapabilityDenied { reason, .. } => reason.error_code(),
@@ -533,6 +542,7 @@ impl StoreError {
                 err = err.with_command_id(*cmd);
             }
             Self::IdempotencyConflict { command_id }
+            | Self::CommandCommitOutcomeUnknown { command_id }
             | Self::IdempotencyWindowExpired { command_id, .. } => {
                 err = err.with_command_id(*command_id);
             }
@@ -736,5 +746,15 @@ mod tests {
                 assert_eq!(ipc.reason_code, Some(rc));
             }
         }
+    }
+
+    #[test]
+    fn command_commit_uncertainty_disables_retry() {
+        let command_id = CommandId::from_u128(6);
+        let error = StoreError::CommandCommitOutcomeUnknown { command_id };
+        let ipc = error.to_ipc_error();
+        assert_eq!(ipc.code, ErrorCode::OutcomeUnknown);
+        assert_eq!(ipc.command_id, Some(command_id));
+        assert_eq!(error.retry_class(), RetryClass::Never);
     }
 }

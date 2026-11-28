@@ -28,6 +28,8 @@ pub mod leases;
 pub mod migrations;
 mod mission_scope;
 mod model_selection_bindings;
+#[cfg(feature = "mysql")]
+pub mod mysql;
 pub mod objects;
 pub mod policies_secrets;
 pub mod projects_settings;
