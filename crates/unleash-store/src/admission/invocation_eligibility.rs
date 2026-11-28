@@ -35,8 +35,8 @@ use crate::{
     role_model_policy::retained_bundle_policy_is_active,
     task_assignment::configured_profile,
     workflow_run_plan::{
-        RegistryScope, RegistryVersion, RunManifestTarget, VersionRef, load_run_manifest_bounded,
-        require_run_manifest,
+        RegistryScope, RegistryVersion, RunManifestTarget, VersionRef, is_workflow_identifier,
+        load_run_manifest_bounded, require_run_manifest,
     },
 };
 
@@ -739,21 +739,20 @@ fn skill_and_contract_are_local(
     {
         return Ok(false);
     }
-    let Some([rule]) = array_field(contract, "rules") else {
-        return Ok(false);
-    };
-    let Some(rule_id) = rule
-        .get("id")
-        .and_then(Value::as_str)
-        .filter(|id| !id.is_empty())
-    else {
+    let (Some(rules), Some(required)) = (
+        array_field(contract, "rules"),
+        array_field(profile, "required_rules"),
+    ) else {
         return Ok(false);
     };
     let (Some(input), Some(output)) = (skill.get("input_schema"), skill.get("output_schema"))
     else {
         return Ok(false);
     };
-    if !local_schema_rule(rule) || !input.is_object() || !output.is_object() {
+    if !input.is_object()
+        || !output.is_object()
+        || !schema_rule_pins_match(rules, required, executor.is_some())?
+    {
         return Ok(false);
     }
     Ok(*profile
@@ -765,13 +764,64 @@ fn skill_and_contract_are_local(
             "allowed_extension_validators": [],
             "input_schema_sha256": canonical_sha256(input)?.hex(),
             "output_schema_sha256": canonical_sha256(output)?.hex(),
-            "required_rules": [{"id": rule_id, "sha256": canonical_sha256(rule)?.hex()}],
+            "required_rules": required,
             "execution_versions": {
                 "compiler": {"id":"workflow-compiler","version":1},
                 "evaluator": {"id":"contract-evaluator","version":1},
                 "validator_catalog": {"id":"validator-catalog","version":catalogue_version},
             }
         }))
+}
+
+fn schema_rule_pins_match(
+    rules: &[Value],
+    required: &[Value],
+    native: bool,
+) -> Result<bool, StoreError> {
+    if !(1..=128).contains(&rules.len())
+        || rules.len() != required.len()
+        || (!native && rules.len() != 1)
+    {
+        return Ok(false);
+    }
+    let mut digests = BTreeMap::new();
+    for rule in rules {
+        let Some(id) = rule.get("id").and_then(Value::as_str) else {
+            return Ok(false);
+        };
+        if id.is_empty() || !local_schema_rule(rule) {
+            return Ok(false);
+        }
+        if native
+            && (!is_workflow_identifier(id)
+                || rule.get("severity").and_then(Value::as_str) != Some("required")
+                || !matches!(
+                    (
+                        rule.get("phase").and_then(Value::as_str),
+                        rule.pointer("/parameters/target").and_then(Value::as_str),
+                    ),
+                    (Some("input"), Some("input")) | (Some("completion"), Some("output"))
+                ))
+        {
+            return Ok(false);
+        }
+        if digests.insert(id, canonical_sha256(rule)?.hex()).is_some() {
+            return Ok(false);
+        }
+    }
+    // The compiler pins a set of exact rules. A duplicate or missing pin cannot consume it.
+    for pin in required {
+        let Some(id) = pin.get("id").and_then(Value::as_str) else {
+            return Ok(false);
+        };
+        let Some(sha256) = digests.remove(id) else {
+            return Ok(false);
+        };
+        if *pin != json!({"id":id,"sha256":sha256}) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn local_schema_rule(rule: &Value) -> bool {
@@ -1276,5 +1326,51 @@ impl VerifiedAssignment {
             }
             Err(error) => Err(error),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::schema_rule_pins_match;
+    use crate::StoreError;
+    use serde_json::{Value, json};
+    use unleash_protocol::canonical_sha256;
+
+    fn rule(id: &str, phase: &str, target: &str, severity: &str) -> Value {
+        json!({
+            "id":id, "validator":"json_schema", "phase":phase, "severity":severity,
+            "on_unknown":"block", "parameters":{"target":target},
+        })
+    }
+
+    fn pin(rule: &Value) -> Result<Value, StoreError> {
+        Ok(json!({"id":rule.get("id"),"sha256":canonical_sha256(rule)?.hex()}))
+    }
+
+    #[test]
+    fn t_f005_001_rejects_unsupported_native_schema_rules_and_pins() -> Result<(), StoreError> {
+        for invalid in [
+            rule("check", "input", "output", "required"),
+            rule("check", "completion", "input", "required"),
+            rule("check", "post_action", "output", "required"),
+            rule("check", "input", "input", "informational"),
+            rule("bad id", "completion", "output", "required"),
+        ] {
+            let required = [pin(&invalid)?];
+            assert!(!schema_rule_pins_match(&[invalid], &required, true)?);
+        }
+        let input = rule("input-shape", "input", "input", "required");
+        let output = rule("output-shape", "completion", "output", "required");
+        let repeated_id = rule("input-shape", "completion", "output", "required");
+        let input_pin = pin(&input)?;
+        let repeated_pin = pin(&repeated_id)?;
+        let duplicate_rules = [input.clone(), repeated_id];
+        let duplicate_pins = [input_pin.clone(), repeated_pin];
+        assert!(!schema_rule_pins_match(&duplicate_rules, &duplicate_pins, true)?);
+        let wrong_digest = json!({"id":"output-shape", "sha256":canonical_sha256(&input)?.hex()});
+        let valid = [input, output];
+        assert!(!schema_rule_pins_match(&valid, &[input_pin.clone(), wrong_digest], true)?);
+        assert!(!schema_rule_pins_match(&valid, &[input_pin.clone(), input_pin], true)?);
+        Ok(())
     }
 }

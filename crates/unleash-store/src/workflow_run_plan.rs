@@ -1261,26 +1261,30 @@ fn entry_task_path(mut node: &Value) -> Result<(&str, u32), StoreError> {
     Ok((node_id, activations))
 }
 
+/// Closed identifier grammar for workflow nodes and contract rules.
+pub(crate) fn is_workflow_identifier(value: &str) -> bool {
+    value.len() <= 128
+        && value.split(['.', '_', '-']).all(|segment| {
+            !segment.is_empty()
+                && segment
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+        })
+}
+
 fn entry_failure(node: &Value) -> Result<RunEntryKind, StoreError> {
     let field = |name| node.get(name).and_then(Value::as_str);
     let (Some(node_id), Some(code), Some(message)) = (field("id"), field("code"), field("message"))
     else {
         return Err(invalid("invalid retained root failure"));
     };
-    let valid_node_id = node_id.len() <= 128
-        && node_id.split(['.', '_', '-']).all(|segment| {
-            !segment.is_empty()
-                && segment
-                    .bytes()
-                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
-        });
     let valid_code = (2..=96).contains(&code.len())
         && code.starts_with(|first: char| first.is_ascii_uppercase())
         && code
             .bytes()
             .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_');
     if node.as_object().is_none_or(|fields| fields.len() != 4)
-        || !valid_node_id
+        || !is_workflow_identifier(node_id)
         || !valid_code
         || !(1..=2048).contains(&message.chars().take(2049).count())
     {
