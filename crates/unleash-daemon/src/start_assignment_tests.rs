@@ -1,11 +1,12 @@
 //! IPC qualification of the first task's published context and assignment.
 
-use std::{os::unix::fs::PermissionsExt, path::Path, sync::Arc};
+use std::{os::unix::fs::PermissionsExt, sync::Arc, time::Duration};
 
 use serde_json::{Value, json};
 use unleash_client::{ClientConfig, ClientError, UnleashClient};
 use unleash_domain::{
     ActorId, AgentId, CommandId, InvocationId, MissionId, RequestId, Revision, Sha256Digest,
+    TimestampMs,
 };
 use unleash_platform::{current_boot_identity, effective_uid};
 use unleash_protocol::{
@@ -16,6 +17,7 @@ use unleash_store::{
     CallerAuthority, InitialContextPlan, PreparedTaskAssignment, StoreConfig, StoreError,
     UnleashStore,
 };
+use unleash_testkit::ManualClock;
 use uuid::Uuid;
 
 use crate::{DaemonConfig, DaemonHandle, DaemonStartOutcome, UnleashDaemon};
@@ -27,17 +29,36 @@ const WORKER: AgentId = AgentId::from_u128(0x5980);
 const MISSION: MissionId = MissionId::from_u128(0x5981);
 const PROFILE: Uuid = Uuid::from_u128(0x5982);
 const MANIFEST: Uuid = Uuid::from_u128(0x5983);
+const LOCAL_CHECK_SKILL: &str = "skill.fixture.local-check";
+const LOCAL_CHECK_ROLE: &str = "role.fixture.local-check";
+const PAIR_POLICY: &str = "policy.local-check-admission";
 
-fn seed(data: &Path) -> (CommandEnvelope, CallerAuthority) {
-    let mut config = StoreConfig::new(data);
+fn seed(mut config: StoreConfig, closed_role: bool) -> (CommandEnvelope, CallerAuthority) {
     config.owner_uid = effective_uid();
     current_boot_identity()
         .unwrap()
         .as_str()
         .clone_into(&mut config.boot_identity);
     let actor = ActorId::new(format!("uid:{}", effective_uid())).unwrap();
-    let (fixture, mut command, caller) =
-        workflow_run::prepare(config, actor, unleash_domain::AgentLevel::N, |_, _, _| {});
+    let (fixture, mut command, caller) = workflow_run::prepare(
+        config,
+        actor,
+        unleash_domain::AgentLevel::N,
+        |workflow, _, _| {
+            if closed_role {
+                workflow["bindings"] = json!({
+                    "developer": {"mode":"fixed","role":{"id":LOCAL_CHECK_ROLE,"version":1}}
+                });
+                workflow["body"]["inputs"] = json!({});
+                workflow["completion"]["success_when"] =
+                    json!({"op":"eq","path":"/results/develop/outputs/checked","value":true});
+            }
+        },
+    );
+    if closed_role {
+        let scope = json!({"kind":"project","owner_id":command.project_id.unwrap()});
+        publish_local_check_role(&fixture, caller.actor_id.as_str(), &scope);
+    }
     let definition: String = fixture
         .store
         .read_snapshot(|db, _| {
@@ -57,6 +78,90 @@ fn seed(data: &Path) -> (CommandEnvelope, CallerAuthority) {
     .unwrap();
     fixture.store.shutdown().unwrap();
     (command, caller)
+}
+
+fn publish_local_check_role(fixture: &workflow_run::Fixture, principal: &str, scope: &Value) {
+    let skill = json!({"id":LOCAL_CHECK_SKILL,"version":1,"scope":scope});
+    let contract = publish_local_check_skill(fixture, principal, scope);
+    workflow_run::publish_fixture_version(
+        fixture,
+        principal,
+        "role",
+        LOCAL_CHECK_ROLE,
+        "local-check-role-v1",
+        &json!({
+            "schema_version":"unleash.role.v1","role_id":LOCAL_CHECK_ROLE,"version":1,"level":"N",
+            "scope":scope,"entry_skill":skill,"skills":[skill],"contracts":[contract],
+            "name":"Local check","objective":"Check the local result.",
+            "responsibilities":["Validate the result schema."],"requested_capabilities":[],
+            "model_policy":{"policy_ref":{"id":PAIR_POLICY,"version":1},
+                "required_capabilities":[],"fallback_allowed":false},
+            "permission_constraints":{"max_scope_kind":"project","allow_cross_repository":false,
+                "allow_delegation":false},
+            "scope_policy":{"assignment_required":true,"paths_mode":"explicit","worktree_required":false},
+            "context_policy":{"allowed_sources":["mission"],"max_input_tokens":32,"include_private_reasoning":false},
+            "provenance":{"author":principal,"discovery_receipt_id":"local-check-role-v1-discovery",
+                "derived_from":[]}
+        }),
+    );
+}
+
+fn publish_local_check_skill(
+    fixture: &workflow_run::Fixture,
+    principal: &str,
+    scope: &Value,
+) -> Value {
+    const CONTRACT: &str = "contract.fixture.local-check";
+    let reference = json!({"id":CONTRACT,"version":1,"scope":scope});
+    let input = json!({"type":"object","properties":{},"additionalProperties":false});
+    let output = json!({
+        "type":"object","properties":{"checked":{"type":"boolean"}},
+        "required":["checked"],"additionalProperties":false
+    });
+    let rule = json!({
+        "id":"output-shape","validator":"json_schema","phase":"completion",
+        "severity":"required","on_unknown":"block","parameters":{"target":"output"}
+    });
+    workflow_run::publish_fixture_version(
+        fixture,
+        principal,
+        "contract",
+        CONTRACT,
+        "local-check-contract-v1",
+        &json!({
+            "schema_version":"unleash.contract-profile.v1","profile_id":CONTRACT,"version":1,
+            "canonicalization":"RFC8785","allowed_extension_validators":[],
+            "input_schema_sha256":canonical_sha256(&input).unwrap().hex(),
+            "output_schema_sha256":canonical_sha256(&output).unwrap().hex(),
+            "required_rules":[{"id":"output-shape",
+                "sha256":canonical_sha256(&rule).unwrap().hex()}],
+            "execution_versions":{
+                "compiler":{"id":"workflow-compiler","version":1},
+                "evaluator":{"id":"contract-evaluator","version":1},
+                "validator_catalog":{"id":"validator-catalog","version":1}
+            }
+        }),
+    );
+    workflow_run::publish_fixture_version(
+        fixture,
+        principal,
+        "skill",
+        LOCAL_CHECK_SKILL,
+        "local-check-skill-v1",
+        &json!({
+            "schema_version":"unleash.skill.v1","skill_id":LOCAL_CHECK_SKILL,"version":1,
+            "scope":scope,"name":"Local check","description":"Check a local JSON result.",
+            "instructions":"Return the checked flag.","input_schema":input,"output_schema":output,
+            "requested_capabilities":[],"tools":[],"resources":[],
+            "acl":{"read_scopes":["project"],"requested_grants":[]},
+            "evaluation_policy":{"required_checks":["schema"],"judge_policy":"none"},
+            "contract_profile":reference,
+            "contract":{"contract_id":CONTRACT,"version":1,"rules":[rule]},
+            "provenance":{"author":principal,"source_uri":null,"license":"Apache-2.0",
+                "discovery_receipt_id":"local-check-skill-v1-discovery","derived_from":[]}
+        }),
+    );
+    reference
 }
 
 fn command(
@@ -102,13 +207,17 @@ async fn prepare_task(client: &mut UnleashClient, create: &mut CommandEnvelope) 
         "scope_ref".to_owned(),
         json!(scope.strip_prefix("mission-scope:").unwrap()),
     );
+    start_fixture_run(client, create, 0x5985).await;
+}
+
+async fn start_fixture_run(client: &mut UnleashClient, create: &CommandEnvelope, id: u128) {
     client.send_command(create).await.unwrap();
     client
         .send_command(&command(
             create,
-            0x5985,
+            id,
             "StartRun",
-            workflow_run::RUN.as_uuid(),
+            create.aggregate_id,
             1,
             json!({}),
         ))
@@ -143,28 +252,82 @@ struct Route {
 }
 
 async fn route() -> Route {
+    assignment_route(None).await.0
+}
+
+async fn assignment_route(clock: Option<ManualClock>) -> (Route, Option<CommandEnvelope>) {
     let data = unleash_testkit::local_test_dir("f003-bundle-data").unwrap();
     let rendezvous = unleash_testkit::local_test_dir("f003-bundle-rdv").unwrap();
     std::fs::set_permissions(rendezvous.path(), PermissionsExt::from_mode(0o700)).unwrap();
-    let config = DaemonConfig {
+    let mut config = DaemonConfig {
         data_root: Some(data.path().to_owned()),
         rendezvous_dir: Some(rendezvous.path().to_owned()),
         ..DaemonConfig::default()
     };
-    let seed_dir = data.path().to_owned();
-    let (mut create, caller) = tokio::task::spawn_blocking(move || seed(&seed_dir))
+    let mut seed_config = StoreConfig::new(data.path());
+    let prepare_pair = clock.is_some();
+    if let Some(clock) = clock {
+        seed_config.clock = Arc::new(clock);
+        config.store_overrides.clock = Some(Arc::clone(&seed_config.clock));
+    }
+    let (mut create, caller) = tokio::task::spawn_blocking(move || seed(seed_config, prepare_pair))
         .await
         .unwrap();
     let (daemon, mut client) = start(config.clone()).await;
     prepare_task(&mut client, &mut create).await;
     configure_profile(&mut client, &create, PROFILE, 0).await;
+    let assign = prepare_task_assignment(&daemon, &mut client, &create, WORKER, 0x5987).await;
+    let companion = if prepare_pair {
+        let run = command(
+            &create,
+            0x5f03_0080,
+            "CreateRun",
+            Uuid::from_u128(0x5f03_0080),
+            0,
+            Value::Object(create.payload.clone()),
+        );
+        start_fixture_run(&mut client, &run, 0x5f03_0081).await;
+        Some(
+            prepare_task_assignment(
+                &daemon,
+                &mut client,
+                &run,
+                AgentId::from_u128(0x5f03_0082),
+                0x5f03_0083,
+            )
+            .await,
+        )
+    } else {
+        None
+    };
+    (
+        Route {
+            _data: data,
+            _rendezvous: rendezvous,
+            config,
+            daemon,
+            client,
+            assign,
+            caller,
+        },
+        companion,
+    )
+}
+
+async fn prepare_task_assignment(
+    daemon: &DaemonHandle,
+    client: &mut UnleashClient,
+    create: &CommandEnvelope,
+    agent: AgentId,
+    create_agent_id: u128,
+) -> CommandEnvelope {
     let task: Uuid = daemon
         .test_runtime_state()
         .store
         .read_snapshot(|db, _| {
             let id: String = db.query_row(
                 "SELECT task_id FROM tasks WHERE run_id=?1",
-                [workflow_run::RUN.to_string()],
+                [create.aggregate_id.to_string()],
                 |row| row.get(0),
             )?;
             Ok(id.parse().unwrap())
@@ -172,32 +335,23 @@ async fn route() -> Route {
         .unwrap();
     client
         .send_command(&command(
-            &create,
-            0x5987,
+            create,
+            create_agent_id,
             "CreateAgent",
-            WORKER.as_uuid(),
+            agent.as_uuid(),
             0,
             json!({"mission_id":MISSION,"mission_revision":1,"task_id":task,"task_revision":1}),
         ))
         .await
         .unwrap();
-    let assign = command(
-        &create,
-        0x5988,
+    command(
+        create,
+        create_agent_id + 1,
         "AssignTask",
         task,
         1,
-        json!({"agent_id":WORKER}),
-    );
-    Route {
-        _data: data,
-        _rendezvous: rendezvous,
-        config,
-        daemon,
-        client,
-        assign,
-        caller,
-    }
+        json!({"agent_id":agent}),
+    )
 }
 
 struct Facts {
@@ -209,6 +363,204 @@ struct Facts {
     scope: String,
     workflow: String,
     trigger: Uuid,
+}
+
+async fn publish_pair_policy(route: &mut Route) {
+    let profile = configured_profile_reference(&mut route.client, &route.assign, PROFILE).await;
+    let project = route.assign.project_id.unwrap();
+    let scope = json!({"kind":"project","owner_id":project});
+    let settings = command(
+        &route.assign,
+        0x5f03_0087,
+        "SetSettings",
+        project.as_uuid(),
+        0,
+        json!({"scope_kind":"project","scope_id":project,"patch":{
+            "model_selection_binding":{
+                "operation":"upsert","configuration_scope":scope,
+                "skill_ref":{"skill_id":LOCAL_CHECK_SKILL,"skill_version":1,"skill_scope":scope},
+                "preferred_profile_ref":profile
+            },
+            "model_policy_version":{
+                "operation":"publish","policy_id":PAIR_POLICY,"allowed_profiles":[profile],
+                "allowed_capabilities":["text"],"fallback_profiles":[],
+                "limits":{"max_llm_calls":0,"max_output_tokens":0,
+                    "max_cost_microusd":0,"max_duration_seconds":60}
+            }
+        }}),
+    );
+    assert_eq!(
+        route.client.send_command(&settings).await.unwrap().state,
+        ReceiptState::Accepted
+    );
+}
+
+struct AttestedAssignment {
+    invocation: InvocationId,
+    bundle: Sha256Digest,
+    evidence: Uuid,
+    source: Revision,
+    queued_at: TimestampMs,
+    valid_until: TimestampMs,
+}
+
+async fn assign_and_wait_for_attestation(
+    route: &mut Route,
+    command: &CommandEnvelope,
+) -> AttestedAssignment {
+    let receipt = route.client.send_command(command).await.unwrap();
+    assert_eq!(receipt.command_id, command.command_id);
+    assert_eq!(receipt.state, ReceiptState::Accepted);
+    let invocation = receipt
+        .result_ref
+        .as_deref()
+        .unwrap()
+        .strip_prefix("invocation:")
+        .unwrap()
+        .parse()
+        .unwrap();
+    // The receipt and its post-commit observer retain the same IPC permit.
+    let runtime = route.daemon.test_runtime_state();
+    let permits = u32::try_from(route.config.max_in_flight_mutations).unwrap();
+    let released = tokio::time::timeout(
+        Duration::from_secs(5),
+        Arc::clone(&runtime.in_flight_mutations).acquire_many_owned(permits),
+    )
+    .await
+    .expect("the assignment observer must finish")
+    .unwrap();
+    drop(released);
+    let project = command.project_id;
+    let store = Arc::clone(&runtime.store);
+    tokio::task::spawn_blocking(move || {
+        let assigned = store
+            .get_invocation_snapshot(invocation, project, None, 0, 1)
+            .unwrap()
+            .value;
+        assert_eq!(assigned.state, "queued");
+        assert!(assigned.attempts.is_empty());
+        let pool = store.global_execution_pool_id().unwrap();
+        let snapshot = store.execution_admission_snapshot(pool).unwrap();
+        let candidate = snapshot
+            .queued
+            .iter()
+            .find(|entry| entry.unit == unleash_store::AdmissionUnit::Invocation(invocation))
+            .unwrap();
+        let evidence = candidate
+            .eligibility_evidence
+            .expect("each AssignTask must independently publish its own evidence");
+        let assignment = AttestedAssignment {
+            invocation,
+            bundle: assigned.effective_bundle_hash,
+            evidence,
+            source: snapshot.source_revision,
+            queued_at: candidate.queued_at.unwrap(),
+            valid_until: candidate.eligibility_valid_until.unwrap(),
+        };
+        assert_assignment_attestation(&store, &assignment, evidence);
+        assignment
+    })
+    .await
+    .unwrap()
+}
+
+fn assert_assignment_attestation(store: &UnleashStore, assignment: &AttestedAssignment, id: Uuid) {
+    let hash: String = store
+        .read_snapshot(|db, _| {
+            Ok(db.query_row(
+                "SELECT object_hash FROM evidence WHERE evidence_id=?1 AND producer_id=?2",
+                rusqlite::params![
+                    id.to_string(),
+                    unleash_store::admission::INVOCATION_ELIGIBILITY_OBSERVER_PRINCIPAL
+                ],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap();
+    let bytes = store
+        .read_verified_object_bytes(hash.parse().unwrap())
+        .unwrap();
+    let proof: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(proof["invocation_id"], json!(assignment.invocation));
+    assert_eq!(proof["effective_bundle_hash"], json!(assignment.bundle));
+    assert_eq!(proof["billable_effects"], json!([]));
+}
+
+#[tokio::test]
+async fn t_f003_005_independent_assignments_remain_eligible_with_their_own_attestations() {
+    use crate::execution_scheduler::{ExecutionSchedulingInputs, schedule_invocation_execution};
+    use unleash_store::{AdmissionOutcome, AdmissionUnit, ReadEventsOutcome};
+
+    let clock = ManualClock::default();
+    let (mut route, companion) = assignment_route(Some(clock.clone())).await;
+    publish_pair_policy(&mut route).await;
+    let first_command = route.assign.clone();
+    let older = assign_and_wait_for_attestation(&mut route, &first_command).await;
+    clock.advance_ms(1);
+    let newer = assign_and_wait_for_attestation(&mut route, &companion.unwrap()).await;
+    assert_ne!(older.invocation, newer.invocation);
+    assert_ne!(older.bundle, newer.bundle);
+    assert_ne!(older.evidence, newer.evidence);
+    assert!(older.source < newer.source);
+    assert!(older.queued_at < newer.queued_at && newer.queued_at < older.valid_until);
+
+    let store = Arc::clone(&route.daemon.test_runtime_state().store);
+    let result = tokio::task::spawn_blocking(move || {
+        let pool = store.global_execution_pool_id().unwrap();
+        for expected in [&older, &newer] {
+            let snapshot = store.execution_admission_snapshot(pool).unwrap();
+            assert!(snapshot.pool.current_occupation < snapshot.pool.effective_limit);
+            let mut inputs = ExecutionSchedulingInputs::default();
+            for invocation in [older.invocation, newer.invocation] {
+                let unit = AdmissionUnit::Invocation(invocation);
+                inputs.budgets.insert(unit, Vec::new());
+            }
+            let (outcome, decision) =
+                schedule_invocation_execution(&store, pool, snapshot.token, inputs).unwrap();
+            let AdmissionOutcome::Admitted(commit) = outcome else {
+                panic!(
+                    "expected eligible assignment {}, got {decision:?}",
+                    expected.invocation
+                );
+            };
+            assert_eq!(
+                commit.unit,
+                AdmissionUnit::Invocation(expected.invocation),
+                "a newer independent assignment must not displace the older eligible assignment"
+            );
+            let cursor = commit.event_cursor;
+            let ReadEventsOutcome::Events { events, .. } = store
+                .read_events(
+                    cursor.stream_id,
+                    unleash_domain::Sequence::new(cursor.sequence.as_u64() - 1),
+                    1,
+                    None,
+                )
+                .unwrap()
+            else {
+                panic!("admission event missing");
+            };
+            let [event] = events.as_slice() else {
+                panic!("one admission event required")
+            };
+            assert_eq!(event.event_type, "InvocationAdmitted");
+            assert_eq!(event.aggregate_id, expected.invocation.as_uuid());
+            let evidence = event.payload["eligibility_evidence_id"]
+                .as_str()
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert_assignment_attestation(&store, expected, evidence);
+        }
+    })
+    .await;
+    drop(route.client);
+    route
+        .daemon
+        .shutdown_graceful("finish assignment pair")
+        .await
+        .unwrap();
+    result.unwrap();
 }
 
 fn facts(store: &UnleashStore, command: &CommandEnvelope) -> Facts {
