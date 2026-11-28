@@ -13,6 +13,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use op_harness::{TestDaemon, single_document};
+use rustix::fs::{OFlags, fcntl_getfl};
 use serde_json::{Value, json};
 use unleash_domain::Sequence;
 use unleash_protocol::{EventCursor, MAX_FRAME_BYTES, ProtocolVersion};
@@ -91,6 +92,9 @@ fn t_f015_002_op_watch_interrupts_under_output_backpressure() -> Result<(), Box<
     let large_payload = "x".repeat(MAX_FRAME_BYTES / 2);
     let large_payload_len = large_payload.len();
     check_backpressure(&mut output, &mut writer, &large_payload)?;
+    let writer_flags = fcntl_getfl(&writer)?;
+    assert!(!writer_flags.contains(OFlags::NONBLOCK));
+    let child_output = writer.try_clone()?;
     output.set_read_timeout(Some(OUTPUT_WAIT))?;
     let (mut diagnostics, diagnostic_writer) = UnixStream::pair()?;
     diagnostics.set_read_timeout(Some(OUTPUT_WAIT))?;
@@ -101,7 +105,7 @@ fn t_f015_002_op_watch_interrupts_under_output_backpressure() -> Result<(), Box<
             .arg(daemon.socket_path())
             .args(["op", "watch", "--after", &after])
             .stdin(Stdio::null())
-            .stdout(Stdio::from(OwnedFd::from(writer)))
+            .stdout(Stdio::from(OwnedFd::from(child_output)))
             .stderr(Stdio::from(OwnedFd::from(diagnostic_writer)))
             .spawn()?,
     );
@@ -112,6 +116,11 @@ fn t_f015_002_op_watch_interrupts_under_output_backpressure() -> Result<(), Box<
             "kind": "started",
             "cursor": start,
         })
+    );
+    assert_eq!(
+        fcntl_getfl(&writer)?,
+        writer_flags,
+        "watch a changé les flags de l'extrémité conservée par l'autre écrivain"
     );
     let first_payload = json!({"text": "première ligne livrée"});
     let first_sequence = daemon.emit_event("WatchFixture", first_payload.clone());
@@ -139,12 +148,14 @@ fn t_f015_002_op_watch_interrupts_under_output_backpressure() -> Result<(), Box<
 
     // Le lecteur de stdout reste ouvert sans lire jusqu'au verdict sur l'arrêt.
     assert_eq!(watch.wait_without_draining()?.code(), Some(0));
+    assert_eq!(fcntl_getfl(&writer)?, writer_flags);
     let mut diagnostic = String::new();
     diagnostics.read_to_string(&mut diagnostic)?;
     assert_eq!(
         single_document(&diagnostic),
         json!({"diagnostic": "interrupted", "signal": "terminate", "cursor": last_delivered})
     );
+    drop(writer);
     let mut partial_record = Vec::new();
     output.read_to_end(&mut partial_record)?;
     assert!(
