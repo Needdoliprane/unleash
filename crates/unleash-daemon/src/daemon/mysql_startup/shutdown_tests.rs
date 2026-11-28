@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! T-F002-001 / REQ-PERSIST-001. The shutdown deadline includes an admitted project list.
+//! T-F002-001 / REQ-PERSIST-001. Shutdown deadlines and ownership of admitted connections.
 #![expect(clippy::unwrap_used, reason = "Fixture setup and assertions")]
 
 use std::future::{Future, poll_fn};
@@ -13,7 +13,7 @@ use tokio::net::UnixListener;
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot, watch};
 use tokio::time::{Instant, timeout};
 use unleash_domain::StopOutcome;
-use unleash_platform::{AuthorityLock, PlatformError};
+use unleash_platform::{ADMIN_PROOF_FILENAME, AuthorityLock, PlatformError};
 use unleash_store::NoopCutpointObserver;
 use unleash_store::mysql::MySqlProjectStore;
 use unleash_testkit::local_test_dir;
@@ -212,4 +212,116 @@ async fn t_f002_mysql_shutdown_bounds_queued_list_and_retains_authority() {
             "executor drain received a fresh budget after expiry"
         );
     }
+}
+
+async fn queue_interrupted_and_held(
+    owner: &RunningFixture,
+) -> (oneshot::Sender<()>, oneshot::Receiver<()>) {
+    let interrupted = tokio::spawn(std::future::pending::<()>());
+    let cancellation = interrupted.abort_handle();
+    let (release, gate) = oneshot::channel();
+    let (entered, waiting) = oneshot::channel();
+    let (finished, done) = oneshot::channel();
+    let held = tokio::spawn(async move {
+        entered.send(()).unwrap();
+        gate.await.unwrap();
+        finished.send(()).unwrap();
+    });
+    owner.connections.lock().unwrap().extend([interrupted, held]);
+    timeout(WATCHDOG, waiting).await.unwrap().unwrap();
+
+    // Finish acceptance and cancellation before the first poll of the coordinator.
+    cancellation.abort();
+    owner.state.access.stop_accepting();
+    timeout(WATCHDOG, async {
+        while !cancellation.is_finished() || !owner.accept.is_finished() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    (release, done)
+}
+
+#[tokio::test]
+#[ignore = "requires a fresh, disposable TLS-enabled MySQL 8.4 fixture"]
+async fn t_f002_mysql_shutdown_joins_remaining_connection_after_join_error() {
+    let directory = local_test_dir("f002-mysql-join").unwrap();
+    let data = directory.path().join("data");
+    let rendezvous = directory.path().join("rdv");
+    let config = DaemonConfig {
+        data_root: Some(data.clone()),
+        rendezvous_dir: Some(rendezvous.clone()),
+        storage_backend: StorageBackend::MySql,
+        ..DaemonConfig::default()
+    };
+    let (options, store, mut observer) = open_fixture().await;
+    let initial_writer = mysql_lock_owner(&mut observer).await.unwrap();
+    let owner = fixture_owner(config, store).await;
+    let socket = owner.endpoint.0.clone();
+    let proof = rendezvous.join(ADMIN_PROOF_FILENAME);
+    let (release, done) = queue_interrupted_and_held(&owner).await;
+    let (requests, receiver) = mpsc::channel(1);
+    let (ack, mut reply) = oneshot::channel();
+    let (stopped, report) = watch::channel(None);
+    requests
+        .send(StopRequest {
+            reason: "interrupted IPC connection".into(),
+            drain_timeout_override: None,
+            ack: Some(ack),
+        })
+        .await
+        .unwrap();
+    drop(requests);
+    let mut coordinator =
+        std::pin::pin!(owner.wait_for_stop(receiver, stopped, Duration::from_secs(30)));
+    let returned_early = poll_fn(|cx| Poll::Ready(coordinator.as_mut().poll(cx).is_ready())).await;
+    let early_reply = reply.try_recv().ok();
+    let reported_early = report.borrow().is_some();
+    let os_held = matches!(
+        AuthorityLock::acquire_in(&rendezvous, &data),
+        Err(
+            PlatformError::DaemonAlreadyRunning { .. } | PlatformError::AuthorityAlreadyActive { .. }
+        )
+    );
+    let writer_while_held = mysql_lock_owner(&mut observer).await;
+    let endpoint_while_held = socket.exists() && proof.exists();
+
+    release.send(()).unwrap();
+    timeout(WATCHDOG, done).await.unwrap().unwrap();
+    if !returned_early {
+        timeout(WATCHDOG, coordinator).await.unwrap();
+    }
+    let acknowledged_early = early_reply.is_some();
+    let result = match early_reply {
+        Some(result) => result,
+        None => timeout(WATCHDOG, reply).await.unwrap().unwrap(),
+    };
+    let writer_after_cleanup = mysql_lock_owner(&mut observer).await;
+    observer.close().await.unwrap();
+
+    assert!(
+        !returned_early && !acknowledged_early && !reported_early,
+        "shutdown returned after a failed join while another IPC connection was still active"
+    );
+    assert!(os_held, "the OS authority must stay held during the join");
+    assert!(
+        endpoint_while_held,
+        "the socket and proof must stay published during the join"
+    );
+    assert_eq!(writer_while_held, Some(initial_writer));
+    assert!(matches!(
+        result,
+        Err(DaemonError::InvalidConfiguration(message))
+            if message.starts_with("Terminaison d'une connexion IPC interrompue")
+    ));
+    assert!(!socket.exists());
+    assert!(!proof.exists());
+    assert_eq!(writer_after_cleanup, None);
+    let mut next = AuthorityLock::acquire_in(&rendezvous, &data).unwrap();
+    let successor = MySqlProjectStore::connect(options, Arc::new(NoopCutpointObserver))
+        .await
+        .unwrap();
+    successor.shutdown().await.unwrap();
+    next.release().unwrap();
 }
