@@ -8,7 +8,7 @@ use unleash_domain::{
 };
 use unleash_protocol::{
     CommandReceipt, CommandReceiptInspection, EventCausation, EventCausationKind, EventCursor,
-    EventEnvelope, LineageStatus, ReceiptState, Sensitivity, canonical_sha256,
+    EventEnvelope, LineageStatus, MAX_WIRE_REVISION, ReceiptState, Sensitivity, canonical_sha256,
     compute_command_digest_v2,
 };
 
@@ -169,12 +169,7 @@ async fn create_project(
     project: &CreateProject<'_>,
     now: TimestampMs,
 ) -> Result<CommandReceipt, StoreError> {
-    let sequence = state
-        .cursor
-        .sequence
-        .as_u64()
-        .checked_add(1)
-        .ok_or_else(|| StoreError::InvariantViolation("séquence MySQL saturée".into()))?;
+    let sequence = next_event_sequence(state.cursor.sequence)?;
     let (receipt_id, event_id): (String, String) = sqlx::query_as("SELECT UUID(), UUID()")
         .fetch_one(&mut *connection)
         .await
@@ -188,7 +183,7 @@ async fn create_project(
         new_revision: Revision::new(1),
         operation_id: None,
         state: ReceiptState::Accepted,
-        event_cursor: EventCursor::new(state.cursor.stream_id, Sequence::new(sequence)),
+        event_cursor: EventCursor::new(state.cursor.stream_id, sequence),
         result_ref: None,
     };
     let event = EventEnvelope {
@@ -214,6 +209,15 @@ async fn create_project(
     };
     persist_decision(connection, state, &request.actor_id, project, &receipt, &event).await?;
     Ok(receipt)
+}
+
+fn next_event_sequence(current: Sequence) -> Result<Sequence, StoreError> {
+    let current = current.as_u64();
+    // Event envelopes use the same exact JSON integer limit as wire revisions.
+    if current >= MAX_WIRE_REVISION {
+        return Err(StoreError::InvariantViolation("séquence MySQL saturée".into()));
+    }
+    Ok(Sequence::new(current + 1))
 }
 
 async fn persist_decision(
@@ -390,4 +394,20 @@ fn invalid(message: &str) -> StoreError {
 
 fn invalid_data(field: &str) -> StoreError {
     StoreError::InvariantViolation(format!("{field} MySQL divergent"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Sequence, StoreError, next_event_sequence};
+
+    #[test]
+    fn event_sequence_stops_at_the_json_wire_limit() -> Result<(), StoreError> {
+        let last = Sequence::new(9_007_199_254_740_991);
+        assert_eq!(next_event_sequence(Sequence::new(last.as_u64() - 1))?, last);
+        assert!(matches!(
+            next_event_sequence(last),
+            Err(StoreError::InvariantViolation(_))
+        ));
+        Ok(())
+    }
 }
