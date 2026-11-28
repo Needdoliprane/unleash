@@ -132,6 +132,14 @@ pub use provider_probe_connect_observation::{
     CommitProviderConnectObservation, ConnectCertificateValidation, ProviderConnectObservation,
 };
 pub use provider_probe_generation::AuthenticatedGenerationPreparation;
+pub use provider_probe_generation::authorizing::ManagedGenerationAuthorizing;
+pub use provider_probe_generation::dispatch::{
+    ManagedGenerationDispatchPermit, ManagedGenerationObservation, ManagedOllamaTransport,
+};
+pub use provider_probe_generation::placement::{
+    AdmittedOllamaChatInputs, ManagedGenerationAdmission, ManagedProviderListener,
+    PLACEMENT_OBSERVER_PRINCIPAL,
+};
 pub use provider_probe_inventory::{
     ClaimProviderProbeInventoryRequest, InventoryTransportLimits, ProviderProbeInventoryClaim,
     ProviderProbeInventoryClaimOutcome, ProviderProbeInventoryPreparation,
@@ -159,7 +167,10 @@ pub use provider_profiles::{
     ProviderSecretBinding,
 };
 pub use provider_service_launch::{
-    ProviderServiceBackend, ProviderServiceLaunchContext, ProviderServiceLaunchPlan,
+    AttestedProviderServiceLaunch, ProviderServiceBackend, ProviderServiceLaunchAttestation,
+    ProviderServiceLaunchContext, ProviderServiceLaunchFingerprint, ProviderServiceLaunchOutcome,
+    ProviderServiceLaunchPermit, ProviderServiceLaunchPlan, ProviderServiceLaunchRefusal,
+    ProviderServiceLaunchRefusalRecord, ProviderServiceProcessIdentity,
 };
 pub use qualification::{
     APPROVED_BACKPORT_VERSIONS, EffectivePragmaProfile, MIN_QUALIFIED_SQLITE_VERSION,

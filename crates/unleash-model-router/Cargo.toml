@@ -31,3 +31,4 @@ rustls-native-certs = "0.8.5"
 unleash-testkit.workspace = true
 tempfile.workspace = true
 secrecy.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
