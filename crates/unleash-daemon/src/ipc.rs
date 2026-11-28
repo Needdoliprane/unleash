@@ -57,6 +57,75 @@ pub(crate) struct StopRequest {
     pub(crate) ack: Option<oneshot::Sender<Result<DrainReport, DaemonError>>>,
 }
 
+pub(crate) struct SocketAccess {
+    verifier: Arc<dyn AuthVerifierPort>,
+    permits: Arc<Semaphore>,
+    accepting: AtomicBool,
+    shutdown: Notify,
+}
+
+impl SocketAccess {
+    pub(crate) fn new(verifier: Arc<dyn AuthVerifierPort>, max_connections: usize) -> Self {
+        Self {
+            verifier,
+            permits: Arc::new(Semaphore::new(max_connections.max(1))),
+            accepting: AtomicBool::new(true),
+            shutdown: Notify::new(),
+        }
+    }
+
+    fn is_accepting(&self) -> bool {
+        self.accepting.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn stop_accepting(&self) {
+        self.accepting.store(false, Ordering::Release);
+        self.shutdown.notify_waiters();
+    }
+}
+
+#[cfg(all(test, feature = "mysql"))]
+pub(crate) struct MySqlSocketState {
+    pub(crate) access: SocketAccess,
+    pub(crate) ready: unleash_store::DaemonStateRow,
+    pub(crate) store: AsyncMutex<unleash_store::mysql::MySqlProjectStore>,
+}
+
+#[derive(Clone)]
+pub(crate) enum SocketBackend {
+    Sqlite(Arc<DaemonRuntimeState>),
+    #[cfg(all(test, feature = "mysql"))]
+    MySql(Arc<MySqlSocketState>),
+}
+
+impl SocketBackend {
+    fn access(&self) -> &SocketAccess {
+        match self {
+            Self::Sqlite(state) => &state.access,
+            #[cfg(all(test, feature = "mysql"))]
+            Self::MySql(state) => &state.access,
+        }
+    }
+
+    fn identity(&self) -> (AuthorityGeneration, DaemonEpoch, DaemonInstanceId, StreamId) {
+        match self {
+            Self::Sqlite(state) => (
+                state.authority_generation,
+                state.daemon_epoch,
+                state.daemon_instance_id,
+                state.stream_id,
+            ),
+            #[cfg(all(test, feature = "mysql"))]
+            Self::MySql(state) => (
+                state.ready.authority_generation,
+                state.ready.daemon_epoch,
+                state.ready.daemon_instance_id,
+                state.ready.stream_id,
+            ),
+        }
+    }
+}
+
 /// État d'exécution partagé entre la boucle d'acceptation IPC et les connexions clientes.
 pub(crate) struct DaemonRuntimeState {
     pub(crate) rendezvous_dir: std::path::PathBuf,
@@ -71,15 +140,12 @@ pub(crate) struct DaemonRuntimeState {
     pub(crate) stream_id: StreamId,
     pub(crate) mode: Arc<RwLock<DaemonMode>>,
     pub(crate) browser_search_paths: LocalInventorySearchPaths,
-    pub(crate) auth_verifier: Arc<dyn AuthVerifierPort>,
+    pub(crate) access: SocketAccess,
     pub(crate) post_commit_hook: Option<Arc<dyn PostCommitHook>>,
     pub(crate) subscriptions: Arc<SubscriptionHub>,
     pub(crate) last_published_seq: AsyncMutex<Option<(StreamId, u64)>>,
     pub(crate) subscriber_write_timeout: Duration,
     pub(crate) in_flight_mutations: Arc<Semaphore>,
-    pub(crate) conn_permits: Arc<Semaphore>,
-    pub(crate) accepting: AtomicBool,
-    pub(crate) shutdown_notify: Arc<Notify>,
     pub(crate) drain_started_tx: watch::Sender<bool>,
     pub(crate) stop_tx: mpsc::Sender<StopRequest>,
 }
@@ -105,41 +171,41 @@ impl DaemonRuntimeState {
     }
 
     pub(crate) fn is_accepting(&self) -> bool {
-        self.accepting.load(Ordering::Acquire)
+        self.access.is_accepting()
     }
 
     pub(crate) fn stop_accepting(&self) {
-        self.accepting.store(false, Ordering::Release);
-        self.shutdown_notify.notify_waiters();
+        self.access.stop_accepting();
     }
 }
 
 /// Lance la boucle d'acceptation sur `listener` jusqu'au signal d'arrêt et retourne les handles des tâches.
 pub(crate) fn spawn_accept_loop(
     listener: UnixListener,
-    state: Arc<DaemonRuntimeState>,
+    backend: SocketBackend,
     active_conns: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        let access = backend.access();
         loop {
-            if !state.is_accepting() {
+            if !access.is_accepting() {
                 break;
             }
             tokio::select! {
                 biased;
-                () = wait_for_shutdown(&state.accepting, &state.shutdown_notify) => {
-                    if !state.is_accepting() {
+                () = wait_for_shutdown(&access.accepting, &access.shutdown) => {
+                    if !access.is_accepting() {
                         break;
                     }
                 }
                 accept_res = listener.accept() => {
                     match accept_res {
                         Ok((stream, _addr)) => {
-                            if !state.is_accepting() {
+                            if !access.is_accepting() {
                                 drop(stream);
                                 break;
                             }
-                            let Ok(permit) = Arc::clone(&state.conn_permits).try_acquire_owned() else {
+                            let Ok(permit) = Arc::clone(&access.permits).try_acquire_owned() else {
                                 let mut s = stream;
                                 let busy = IpcError::from_reason(
                                     ReasonCode::Backpressure,
@@ -148,15 +214,15 @@ pub(crate) fn spawn_accept_loop(
                                 let _ = write_json_frame_timeout(&mut s, &busy, RESPONSE_WRITE_TIMEOUT).await;
                                 continue;
                             };
-                            let st = Arc::clone(&state);
+                            let client_backend = backend.clone();
                             let task = tokio::spawn(async move {
                                 let _permit = permit;
-                                handle_client_connection(s_from(stream), st).await;
+                                handle_client_connection(stream, client_backend).await;
                             });
                             prune_and_push_handle(&active_conns, task);
                         }
                         Err(err) => {
-                            if !state.is_accepting() {
+                            if !access.is_accepting() {
                                 break;
                             }
                             tracing::warn!(error = %err, "Erreur accept() IPC Unix");
@@ -168,10 +234,6 @@ pub(crate) fn spawn_accept_loop(
     })
 }
 
-const fn s_from(s: UnixStream) -> UnixStream {
-    s
-}
-
 fn prune_and_push_handle(
     handles: &Mutex<Vec<tokio::task::JoinHandle<()>>>,
     task: tokio::task::JoinHandle<()>,
@@ -181,26 +243,26 @@ fn prune_and_push_handle(
     guard.push(task);
 }
 
-async fn handle_client_connection(mut stream: UnixStream, state: Arc<DaemonRuntimeState>) {
-    let Some(session) = perform_hello_handshake(&mut stream, &state).await else {
+async fn handle_client_connection(mut stream: UnixStream, backend: SocketBackend) {
+    let Some(session) = perform_hello_handshake(&mut stream, &backend).await else {
         return;
     };
 
+    let access = backend.access();
     loop {
-        let frame =
-            match read_frame_until_shutdown(&mut stream, &state.accepting, &state.shutdown_notify)
-                .await
-            {
-                Ok(Some(bytes)) => bytes,
-                Ok(None) => break,
-                Err(ipc_err) => {
-                    let _ = write_json_frame_timeout(&mut stream, &ipc_err, RESPONSE_WRITE_TIMEOUT)
-                        .await;
-                    break;
-                }
-            };
+        let frame = match read_frame_until_shutdown(&mut stream, &access.accepting, &access.shutdown)
+            .await
+        {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => break,
+            Err(ipc_err) => {
+                let _ = write_json_frame_timeout(&mut stream, &ipc_err, RESPONSE_WRITE_TIMEOUT)
+                    .await;
+                break;
+            }
+        };
 
-        if !dispatch_incoming_frame(&mut stream, &state, &session, &frame).await {
+        if !dispatch_incoming_frame(&mut stream, &backend, &session, &frame).await {
             return;
         }
     }
@@ -234,7 +296,7 @@ async fn wait_for_shutdown(accepting: &AtomicBool, shutdown: &Notify) {
 
 async fn perform_hello_handshake(
     stream: &mut UnixStream,
-    state: &Arc<DaemonRuntimeState>,
+    backend: &SocketBackend,
 ) -> Option<AuthenticatedSession> {
     let peer_creds = match verify_same_uid_peer(&*stream) {
         Ok(creds) => creds,
@@ -265,8 +327,9 @@ async fn perform_hello_handshake(
         }
     };
 
-    let session = match state
-        .auth_verifier
+    let session = match backend
+        .access()
+        .verifier
         .authenticate_peer(peer_creds, &hello_req)
     {
         Ok(s) => s,
@@ -276,16 +339,26 @@ async fn perform_hello_handshake(
         }
     };
 
+    let (authority_generation, daemon_epoch, daemon_instance_id, stream_id) = backend.identity();
+    let capabilities = match backend {
+        SocketBackend::Sqlite(_) => session_capability_labels(&session),
+        #[cfg(all(test, feature = "mysql"))]
+        SocketBackend::MySql(_) => {
+            let mut granted = session_capability_labels(&session);
+            granted.retain(|cap| matches!(cap.as_str(), "administer" | "query_state"));
+            granted
+        }
+    };
     let resp = HelloResponse {
         protocol_version: ProtocolVersion,
-        authority_generation: state.authority_generation,
-        daemon_epoch: state.daemon_epoch,
-        daemon_instance_id: state.daemon_instance_id,
-        stream_id: state.stream_id,
+        authority_generation,
+        daemon_epoch,
+        daemon_instance_id,
+        stream_id,
         max_frame_bytes: u32::try_from(MAX_FRAME_BYTES).unwrap_or(u32::MAX),
         suggested_segment_bytes: SUGGESTED_SEGMENT_BYTES,
         idempotency_retention_seconds: IDEMPOTENCY_RETENTION_SECONDS,
-        capabilities: session_capability_labels(&session),
+        capabilities,
     };
     if write_json_frame_timeout(stream, &resp, HANDSHAKE_IO_TIMEOUT)
         .await
@@ -300,7 +373,7 @@ async fn perform_hello_handshake(
 /// Retourne `true` si la connexion reste ouverte après traitement de la trame.
 async fn dispatch_incoming_frame(
     stream: &mut UnixStream,
-    state: &Arc<DaemonRuntimeState>,
+    backend: &SocketBackend,
     session: &AuthenticatedSession,
     frame: &[u8],
 ) -> bool {
@@ -349,7 +422,20 @@ async fn dispatch_incoming_frame(
 
     if obj.contains_key("command_type") {
         return match decode_strict_with_v1_check::<CommandEnvelope>(frame) {
-            Ok(cmd) => !handle_command_frame(stream, state, session, cmd).await,
+            Ok(cmd) => match backend {
+                SocketBackend::Sqlite(state) => {
+                    !handle_command_frame(stream, state, session, cmd).await
+                }
+                #[cfg(all(test, feature = "mysql"))]
+                SocketBackend::MySql(_) => {
+                    let error = authorize_command(session, &cmd).err().unwrap_or_else(|| {
+                        mysql_operation_unavailable().with_command_id(cmd.command_id)
+                    });
+                    write_json_frame_timeout(stream, &error, RESPONSE_WRITE_TIMEOUT)
+                        .await
+                        .is_ok()
+                }
+            },
             Err(ipc_err) => write_json_frame_timeout(stream, &ipc_err, RESPONSE_WRITE_TIMEOUT)
                 .await
                 .is_ok(),
@@ -358,7 +444,7 @@ async fn dispatch_incoming_frame(
 
     if obj.contains_key("query_type") {
         return match decode_strict_with_v1_check::<QueryEnvelope>(frame) {
-            Ok(query) => handle_query_frame(stream, state, session, query)
+            Ok(query) => handle_query_frame(stream, backend, session, query)
                 .await
                 .is_ok(),
             Err(ipc_err) => write_json_frame_timeout(stream, &ipc_err, RESPONSE_WRITE_TIMEOUT)
@@ -368,7 +454,7 @@ async fn dispatch_incoming_frame(
     }
 
     if obj.contains_key("after_sequence") && obj.contains_key("stream_id") {
-        handle_subscribe_frame(stream, state, session, text).await;
+        handle_subscribe_frame(stream, backend, session, text).await;
         return false;
     }
 
@@ -385,7 +471,7 @@ async fn dispatch_incoming_frame(
 
 async fn handle_subscribe_frame(
     stream: &mut UnixStream,
-    state: &Arc<DaemonRuntimeState>,
+    backend: &SocketBackend,
     session: &AuthenticatedSession,
     text: &str,
 ) {
@@ -403,25 +489,33 @@ async fn handle_subscribe_frame(
         return;
     }
 
-    let mode = state.current_mode();
-    if matches!(mode, DaemonMode::Starting | DaemonMode::Recovering) {
-        let ipc = IpcError::from_reason(
-            ReasonCode::RecoveryInProgress,
-            "Abonnement SubscribeEvents refusé tant que la récupération est en cours",
-        );
-        let _ = write_json_frame_timeout(stream, &ipc, RESPONSE_WRITE_TIMEOUT).await;
-        return;
+    match backend {
+        SocketBackend::Sqlite(state) => {
+            let mode = state.current_mode();
+            if matches!(mode, DaemonMode::Starting | DaemonMode::Recovering) {
+                let ipc = IpcError::from_reason(
+                    ReasonCode::RecoveryInProgress,
+                    "Abonnement SubscribeEvents refusé tant que la récupération est en cours",
+                );
+                let _ = write_json_frame_timeout(stream, &ipc, RESPONSE_WRITE_TIMEOUT).await;
+                return;
+            }
+            run_subscription_stream(
+                stream,
+                sub_req,
+                session.allowed_projects.clone(),
+                Arc::clone(&state.store),
+                Arc::clone(&state.subscriptions),
+                state.subscriber_write_timeout,
+            )
+            .await;
+        }
+        #[cfg(all(test, feature = "mysql"))]
+        SocketBackend::MySql(_) => {
+            let error = mysql_operation_unavailable();
+            let _ = write_json_frame_timeout(stream, &error, RESPONSE_WRITE_TIMEOUT).await;
+        }
     }
-
-    run_subscription_stream(
-        stream,
-        sub_req,
-        session.allowed_projects.clone(),
-        Arc::clone(&state.store),
-        Arc::clone(&state.subscriptions),
-        state.subscriber_write_timeout,
-    )
-    .await;
 }
 
 fn session_capability_labels(session: &AuthenticatedSession) -> Vec<String> {
@@ -444,7 +538,7 @@ fn session_capability_labels(session: &AuthenticatedSession) -> Vec<String> {
 
 async fn handle_query_frame(
     stream: &mut UnixStream,
-    state: &Arc<DaemonRuntimeState>,
+    backend: &SocketBackend,
     session: &AuthenticatedSession,
     query: QueryEnvelope,
 ) -> Result<(), std::io::Error> {
@@ -452,21 +546,27 @@ async fn handle_query_frame(
         return write_json_frame_timeout(stream, &ipc, RESPONSE_WRITE_TIMEOUT).await;
     }
 
-    let mode = state.current_mode();
-    if matches!(mode, DaemonMode::Starting | DaemonMode::Recovering)
-        && query.query_type != "GetDaemonStatus"
-    {
-        let ipc = IpcError::from_reason(
-            ReasonCode::RecoveryInProgress,
-            format!(
-                "Requête '{}' refusée en mode '{mode}' : seul GetDaemonStatus est autorisé avant ready",
-                query.query_type
-            ),
-        );
-        return write_json_frame_timeout(stream, &ipc, RESPONSE_WRITE_TIMEOUT).await;
-    }
-
-    match dispatch_query(state, session, query).await {
+    let reply = match backend {
+        SocketBackend::Sqlite(state) => {
+            let mode = state.current_mode();
+            if matches!(mode, DaemonMode::Starting | DaemonMode::Recovering)
+                && query.query_type != "GetDaemonStatus"
+            {
+                Err(IpcError::from_reason(
+                    ReasonCode::RecoveryInProgress,
+                    format!(
+                        "Requête '{}' refusée en mode '{mode}' : seul GetDaemonStatus est autorisé avant ready",
+                        query.query_type
+                    ),
+                ))
+            } else {
+                dispatch_query(state, session, query).await
+            }
+        }
+        #[cfg(all(test, feature = "mysql"))]
+        SocketBackend::MySql(state) => query_mysql_projects(state, session, query).await,
+    };
+    match reply {
         Ok(resp) => write_json_frame_timeout(stream, &resp, RESPONSE_WRITE_TIMEOUT).await,
         Err(ipc) => write_json_frame_timeout(stream, &ipc, RESPONSE_WRITE_TIMEOUT).await,
     }
@@ -776,6 +876,54 @@ fn projection_response<T: Serialize>(
     Ok((value, projection.cursor))
 }
 
+fn project_list_response(
+    mut snapshot: unleash_store::SnapshotProjection<Vec<unleash_store::ProjectRecord>>,
+    project_id: Option<ProjectId>,
+    allowed: Option<&std::collections::HashSet<ProjectId>>,
+) -> Result<(Value, EventCursor), IpcError> {
+    snapshot.value.retain(|project| {
+        project_id.is_none_or(|id| id == project.project_id)
+            && allowed.is_none_or(|ids| ids.contains(&project.project_id))
+    });
+    projection_response(snapshot)
+}
+
+#[cfg(all(test, feature = "mysql"))]
+fn mysql_operation_unavailable() -> IpcError {
+    IpcError::from_reason(
+        ReasonCode::StorageUnavailable,
+        "Opération indisponible sur le Store MySQL expérimental",
+    )
+}
+
+#[cfg(all(test, feature = "mysql"))]
+async fn query_mysql_projects(
+    state: &MySqlSocketState,
+    session: &AuthenticatedSession,
+    query: QueryEnvelope,
+) -> Result<QueryResponse, IpcError> {
+    if query.query_type != "ListProjects" {
+        return Err(mysql_operation_unavailable());
+    }
+    if !query.payload.is_empty() {
+        return Err(invalid_projection());
+    }
+    let snapshot = state
+        .store
+        .lock()
+        .await
+        .list_projects_snapshot()
+        .await
+        .map_err(|error| store_error_to_ipc_error(&error, None))?;
+    let (result, cursor) =
+        project_list_response(snapshot, query.project_id, session.allowed_projects.as_ref())?;
+    Ok(QueryResponse {
+        request_id: query.request_id,
+        watermark: Some(cursor),
+        result,
+    })
+}
+
 fn invalid_projection() -> IpcError {
     IpcError::new(
         ErrorCode::InvalidArgument,
@@ -882,16 +1030,11 @@ async fn query_m1_projection(
         tokio::task::spawn_blocking(move || -> Result<(Value, EventCursor), IpcError> {
             let map_error = |e: StoreError| store_error_to_ipc_error(&e, None);
             match name.as_str() {
-                "ListProjects" => {
-                    let mut snapshot = store.list_projects_snapshot().map_err(map_error)?;
-                    snapshot.value.retain(|p| {
-                        project_id.is_none_or(|id| id == p.project_id)
-                            && allowed
-                                .as_ref()
-                                .is_none_or(|ids| ids.contains(&p.project_id))
-                    });
-                    projection_response(snapshot)
-                }
+                "ListProjects" => project_list_response(
+                    store.list_projects_snapshot().map_err(map_error)?,
+                    project_id,
+                    allowed.as_ref(),
+                ),
                 "GetProject" => projection_response(
                     store
                         .get_project_snapshot(project_id.ok_or_else(invalid)?)

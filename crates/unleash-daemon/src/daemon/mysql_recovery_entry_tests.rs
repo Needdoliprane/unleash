@@ -7,21 +7,21 @@
 )]
 
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Map, Value};
 use sqlx::mysql::{MySqlConnectOptions, MySqlSslMode};
 use sqlx::{Connection, MySqlConnection};
-use unleash_client::{ClientConfig, UnleashClient};
+use unleash_client::{ClientConfig, ClientError, UnleashClient};
 use unleash_domain::{
     ActorId, CommandId, DaemonInstanceId, DaemonMode, ProjectId, RequestId, Revision, Sequence,
     StreamId,
 };
 use unleash_protocol::{
-    ClientKind, CommandEnvelope, EventCausationKind, EventCursor, EventEnvelope, ProtocolVersion,
-    QueryEnvelope, ReceiptState, Sensitivity,
+    ClientKind, CommandEnvelope, ErrorCode, EventCausationKind, EventCursor, EventEnvelope,
+    ProtocolVersion, QueryEnvelope, ReasonCode, ReceiptState, Sensitivity,
 };
 use unleash_store::mysql::MySqlProjectStore;
 use unleash_store::{
@@ -51,9 +51,10 @@ async fn t_f002_mysql_daemon_lists_projects_on_socket_after_ready() {
         storage_backend: StorageBackend::MySql,
         ..DaemonConfig::default()
     };
-    let DaemonStartOutcome::Started(handle) = UnleashDaemon::start_mysql_fixture(config, options)
-        .await
-        .unwrap()
+    let DaemonStartOutcome::Started(handle) =
+        UnleashDaemon::start_mysql_fixture(config, options.clone())
+            .await
+            .unwrap()
     else {
         panic!("a new MySQL daemon must own the fixture socket");
     };
@@ -105,11 +106,48 @@ async fn t_f002_mysql_daemon_lists_projects_on_socket_after_ready() {
         })
         .await
         .unwrap();
-    assert_eq!(list.result, serde_json::json!([project.value]));
+    assert_eq!(list.result, serde_json::json!([&project.value]));
     assert_eq!(list.watermark, Some(ready_cursor));
-    drop(client);
+    assert_socket_refusals(&mut client, handle.socket_path(), project.value.project_id).await;
     handle.shutdown_graceful("fixture").await.unwrap();
+    assert!(!handle.socket_path().exists());
+    drop(client);
+    let successor = MySqlProjectStore::connect(options, Arc::new(NoopCutpointObserver))
+        .await
+        .unwrap();
+    successor.shutdown().await.unwrap();
     observer.close().await.unwrap();
+}
+
+async fn assert_socket_refusals(client: &mut UnleashClient, socket: &Path, project: ProjectId) {
+    let unsupported = QueryEnvelope {
+        protocol_version: ProtocolVersion,
+        request_id: RequestId::from_u128(0xf002_1205),
+        query_type: "GetProject".into(),
+        project_id: Some(project),
+        payload: Map::new(),
+    };
+    assert!(matches!(
+        client.query(&unsupported).await,
+        Err(ClientError::Remote(error)) if error.reason_code == Some(ReasonCode::StorageUnavailable)
+    ));
+    let mut probe = UnleashClient::connect(ClientConfig::new(
+        socket.to_path_buf(),
+        ClientKind::Probe,
+        "f002-mysql-fixture",
+    ))
+    .await
+    .unwrap();
+    let list = QueryEnvelope {
+        query_type: "ListProjects".into(),
+        project_id: None,
+        request_id: RequestId::from_u128(0xf002_1206),
+        ..unsupported
+    };
+    assert!(matches!(
+        probe.query(&list).await,
+        Err(ClientError::Remote(error)) if error.code == ErrorCode::CapabilityDenied
+    ));
 }
 
 async fn seed_socket_project(
