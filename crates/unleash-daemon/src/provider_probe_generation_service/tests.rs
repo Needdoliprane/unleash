@@ -57,13 +57,13 @@ use unleash_store::{
     AggregateKind, BrokerActionReceipt, BrokerActionSnapshot, BrokerAuthorizationCause,
     BrokerAuthorizationDecision, BrokerAuthorizationOutcome, BrokerEvaluation, BrokerExecutor,
     BrokerPhase, BrokerPhaseRequest, CallerAuthority, CallerRole, CommandMutation,
-    CommitCommandRequest, ExecutionPoolSettings, LocalValidationStatus, ManagedGenerationAdmission,
-    ManagedGenerationObservation, ManagedProviderListener, PLACEMENT_OBSERVER_PRINCIPAL,
-    PolicyIsolationMode, PolicyScopeKind, PrepareObjectRequest, ProviderProbeMandateChange,
-    ProviderProbeMandateIssue, ProviderServiceLaunchAttestation, ProviderServiceLaunchFingerprint,
-    ProviderServiceLaunchOutcome, ProviderServiceProcessIdentity, PublishObjectReferenceRequest,
-    ReadEventsOutcome, SettingsPatch, SettingsScopeKind, StoreConfig, StoreError, UnleashStore,
-    WriteCriticality,
+    CommitCommandRequest, CommitOutcome, ExecutionPoolSettings, LocalValidationStatus,
+    ManagedGenerationAdmission, ManagedGenerationObservation, ManagedProviderListener,
+    PLACEMENT_OBSERVER_PRINCIPAL, PolicyIsolationMode, PolicyScopeKind, PrepareObjectRequest,
+    ProviderProbeMandateChange, ProviderProbeMandateIssue, ProviderServiceLaunchAttestation,
+    ProviderServiceLaunchFingerprint, ProviderServiceLaunchOutcome, ProviderServiceProcessIdentity,
+    PublishObjectReferenceRequest, ReadEventsOutcome, SettingsPatch, SettingsScopeKind, StoreConfig,
+    StoreError, UnleashStore, WriteCriticality,
 };
 use unleash_testkit::{ManualClock, local_test_dir};
 use uuid::Uuid;
@@ -75,9 +75,12 @@ use uuid::Uuid;
 )]
 #[path = "../../../unleash-store/tests/common/admission_fixture.rs"]
 mod admission_fixture;
+#[path = "../../../unleash-store/tests/support/workflow_task.rs"]
+mod workflow_task;
 
 const PROFILE_ID: Uuid = Uuid::from_u128(0xf012_0519);
 const OLLAMA_CHAT_OUTCOME_UNKNOWN: &str = "ollama_chat_outcome_unknown";
+const QUEUE_FIXTURE_OBSERVER: &str = "admission-bench";
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -430,12 +433,121 @@ fn t_f012_managed_generation_keeps_higher_priority_candidate_in_mixed_queue() ->
     Ok(())
 }
 
+// T-F012-015 / T-F003-005 / REQ-MODEL-015 / REQ-AGENT-005
+#[test]
+fn t_f012_managed_generation_skips_workflow_without_inventory() -> TestResult {
+    let (fixture, invocation, evidence) = stage_with_unattested_assignment()?;
+    let store = &fixture.store;
+    let probe = ProviderProbeId::from_uuid(fixture.command.aggregate_id);
+    let pool = store.global_execution_pool_id()?;
+    let before = store.execution_admission_snapshot(pool)?;
+    let [candidate] = before.queued.as_slice() else {
+        return Err("only the workflow assignment should be visible before the handoff".into());
+    };
+    assert_eq!(candidate.unit, AdmissionUnit::Invocation(invocation));
+    assert_eq!(candidate.class, AdmissionClass::Work);
+    assert_eq!(candidate.eligibility_evidence, Some(evidence));
+    assert!(before.active.is_empty());
+    // Equal project scores leave age to break the tie between the two work candidates.
+    assert_eq!(before.fairness.get(&candidate.project_id), Some(&(1, 0)));
+    assert_eq!(before.fairness.get(&None), Some(&(1, 0)));
+    let (probe_queued_at_ms, observed_hash): (i64, String) = store.read_snapshot(|conn, _| {
+        Ok(conn.query_row(
+            "SELECT p.queued_at_ms, e.object_hash FROM provider_probes p, evidence e
+             WHERE p.probe_id=?1 AND e.evidence_id=?2",
+            rusqlite::params![probe.to_string(), evidence.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?)
+    })?;
+    assert!(
+        candidate
+            .queued_at
+            .is_some_and(|queued_at| queued_at.as_i64() < probe_queued_at_ms)
+    );
+    let observation: Value =
+        serde_json::from_slice(&store.read_verified_object_bytes(observed_hash.parse()?)?)?;
+    assert_eq!(observation.get("invocation_id"), Some(&json!(invocation)));
+    assert!(observation.get("effect_documents").is_none());
+    assert!(observation.get("billable_effects").is_none());
+
+    let (admission, decision) = crate::execution_scheduler::schedule_managed_generation(
+        store,
+        &fixture.command,
+        &fixture.caller,
+        fixture.evidence,
+    )?;
+    let Decision::Admit(plan) = decision else {
+        return Err(format!("expected a probe admission decision, got {decision:?}").into());
+    };
+    assert_eq!(plan.unit, ExecutionUnit::ProviderProbe(probe));
+    let admission = admission.ok_or("managed probe admission was not committed")?;
+    assert_eq!(admission.commit.unit, AdmissionUnit::Probe(probe));
+    assert_eq!(admission.commit.attempt_id, None);
+    assert_probe_admission_held(store, probe)?;
+
+    let after = store.execution_admission_snapshot(pool)?;
+    let [queued] = after.queued.as_slice() else {
+        return Err("the workflow assignment must remain queued after probe admission".into());
+    };
+    assert_eq!(queued.unit, candidate.unit);
+    assert_eq!(queued.revision, candidate.revision);
+    assert_eq!(queued.queued_at, candidate.queued_at);
+    let effects: (i64, i64, i64, i64) = store.read_snapshot(|conn, _| {
+        Ok(conn.query_row(
+            "SELECT (SELECT count(*) FROM resource_leases
+                     WHERE owner_type='agent_invocation' AND owner_id=?1),
+                    (SELECT count(*) FROM capacity_reservations
+                     WHERE owner_type='agent_invocation' AND owner_id=?1),
+                    (SELECT count(*) FROM invocation_attempts WHERE invocation_id=?1),
+                    (SELECT count(*) FROM events WHERE aggregate_type='invocation'
+                     AND aggregate_id=?1 AND event_type='InvocationAdmitted')",
+            [invocation.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )?)
+    })?;
+    assert_eq!(effects, (0, 0, 0, 0));
+    Ok(())
+}
+
+fn stage_with_unattested_assignment() -> TestResult<(StagedGenerationFixture, InvocationId, Uuid)> {
+    let mut environment = GenerationEnvironment::new()?;
+    let store = Arc::try_unwrap(environment.store).map_err(|_| "fixture store is still shared")?;
+    let actor = ActorId::new("user:unattested-workflow-fixture")?;
+    let workflow = workflow_task::Fixture::on_store(store, actor.as_str(), actor.clone(), true);
+    let (command, caller, preparation) = workflow.prepared_assignment();
+    let invocation = preparation.invocation_id;
+    assert!(matches!(
+        workflow.store.assign_task(command, caller, preparation)?,
+        CommitOutcome::Committed(_)
+    ));
+    let evidence = admission_fixture::next_evidence();
+    let bytes = canonicalize_to_vec(&json!({
+        "schema_version": 1,
+        "invocation_id": invocation,
+        "executor": "fixture"
+    }))?;
+    let object_hash = Sha256Digest::from_bytes(&bytes);
+    workflow.retain_object(&bytes, "evidence", &evidence.to_string(), "object_hash");
+    environment.store = Arc::new(workflow.store);
+    environment.clock.advance_ms(1);
+    let fixture = StagedGenerationFixture::stage(environment)?;
+    let store = &fixture.store;
+    store.register_principal(QUEUE_FIXTURE_OBSERVER, "system", "test:admission-bench")?;
+    record_queue_fixture_observation(
+        store,
+        store.global_execution_pool_id()?,
+        invocation,
+        evidence,
+        object_hash,
+    )?;
+    Ok((fixture, invocation, evidence))
+}
+
 fn observe_mixed_queue_control(
     store: &UnleashStore,
     pool: PoolId,
 ) -> TestResult<(InvocationId, Uuid)> {
     const CONTROL_INVOCATION: u128 = 7;
-    const OBSERVER: &str = "admission-bench";
 
     let control = InvocationId::from_u128(CONTROL_INVOCATION);
     let evidence = admission_fixture::next_evidence();
@@ -461,7 +573,7 @@ fn observe_mixed_queue_control(
         owner_id: evidence.to_string(),
         source_field: "object_hash".to_owned(),
     })?;
-    store.register_principal(OBSERVER, "system", "test:admission-bench")?;
+    store.register_principal(QUEUE_FIXTURE_OBSERVER, "system", "test:admission-bench")?;
     let daemon = store.daemon_state()?;
     store.execute_in_writer_tx(WriteCriticality::Critical, move |tx, now| {
         tx.execute(
@@ -479,16 +591,27 @@ fn observe_mixed_queue_control(
             now,
         )
     })?;
+    record_queue_fixture_observation(store, pool, control, evidence, object_hash)?;
+    Ok((control, evidence))
+}
+
+fn record_queue_fixture_observation(
+    store: &UnleashStore,
+    pool: PoolId,
+    invocation: InvocationId,
+    evidence: Uuid,
+    object_hash: Sha256Digest,
+) -> TestResult {
     let snapshot = store.execution_admission_snapshot(pool)?;
-    let unit = AdmissionUnit::Invocation(control);
+    let unit = AdmissionUnit::Invocation(invocation);
     let candidate = snapshot
         .queued
         .iter()
         .find(|candidate| candidate.unit == unit)
-        .ok_or("fixture control invocation is missing from the queue")?;
+        .ok_or("fixture invocation is missing from the queue")?;
     store.record_admission_eligibility(AdmissionEligibilityObservation {
         evidence_id: evidence,
-        observer_principal_id: OBSERVER.to_owned(),
+        observer_principal_id: QUEUE_FIXTURE_OBSERVER.to_owned(),
         object_hash,
         unit,
         unit_revision: candidate.revision,
@@ -498,7 +621,7 @@ fn observe_mixed_queue_control(
         daemon_epoch: snapshot.daemon_epoch,
         valid_until: TimestampMs::new(store.config().clock.now_ms().as_i64() + 60_000),
     })?;
-    Ok((control, evidence))
+    Ok(())
 }
 
 fn mixed_queue_probe_state(
@@ -1984,13 +2107,17 @@ struct StagedGenerationFixture {
 
 impl StagedGenerationFixture {
     fn new() -> TestResult<Self> {
+        Self::stage(GenerationEnvironment::new()?)
+    }
+
+    fn stage(environment: GenerationEnvironment) -> TestResult<Self> {
         let GenerationEnvironment {
             runtime,
             store,
             clock,
             caller,
             directory,
-        } = GenerationEnvironment::new()?;
+        } = environment;
         let command = generation_command(&store, &caller)?;
         store.commit_provider_generation_preparation(&command, &caller)?;
         store
