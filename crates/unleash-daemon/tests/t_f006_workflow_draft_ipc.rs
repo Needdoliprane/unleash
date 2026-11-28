@@ -1365,7 +1365,7 @@ const PUBLICATION_RACE_RUN: RunId = RunId::from_u128(0x67a1);
 
 struct PublicationCandidate {
     command: CommandEnvelope,
-    report_id: uuid::Uuid,
+    report: WorkflowValidationProjection,
     digest: Sha256Digest,
     canonical: Vec<u8>,
 }
@@ -1451,7 +1451,7 @@ async fn prepare_publication_candidate(
     command.command_id = CommandId::from_u128(id + 3);
     PublicationCandidate {
         command,
-        report_id: report.validation_report_id,
+        report,
         digest,
         canonical,
     }
@@ -1571,13 +1571,62 @@ async fn start_run_on_first_publication(
 
 #[expect(
     clippy::unwrap_used,
+    reason = "Le refus conserve le rapport et sa référence CAS de validation"
+)]
+fn assert_losing_validation_retained(
+    store: &UnleashStore,
+    project: ProjectId,
+    losing: &PublicationCandidate,
+) {
+    let report_id = losing.report.validation_report_id;
+    let report = store
+        .get_workflow_validation_snapshot(report_id, project, None)
+        .unwrap()
+        .value;
+    assert_eq!(report, losing.report);
+    assert_eq!(
+        store.read_verified_object_bytes(losing.digest).unwrap(),
+        losing.canonical
+    );
+    let facts: (i64, i64, i64, i64) = store
+        .read_snapshot(|db, _| {
+            Ok(db.query_row(
+                "SELECT
+                    (SELECT COUNT(*) FROM workflow_publication_versions
+                       WHERE validation_report_id = ?1),
+                    (SELECT COUNT(*) FROM workflow_versions
+                       WHERE publication_project_id = ?2 AND content_hash = ?3),
+                    (SELECT COUNT(*) FROM object_references
+                       WHERE owner_kind = 'workflow_version' AND object_hash = ?3),
+                    (SELECT COUNT(*) FROM object_references
+                       WHERE owner_kind = 'workflow_validation_report' AND owner_id = ?1
+                         AND source_field = 'normalized_digest' AND object_hash = ?3
+                         AND state = 'live')",
+                [
+                    report_id.to_string(),
+                    project.to_string(),
+                    losing.digest.to_string(),
+                ],
+                |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                },
+            )?)
+        })
+        .unwrap();
+    let (allocations, versions, publication_refs, validation_refs) = facts;
+    assert_eq!((allocations, versions, publication_refs), (0, 0, 0));
+    assert_eq!(validation_refs, 1);
+}
+
+#[expect(
+    clippy::unwrap_used,
     reason = "La fixture rouverte doit conserver les deux versions exactes et leurs effets"
 )]
 fn assert_publication_race_retained(
     config: StoreConfig,
     previous: (&PublicationCandidate, &CommandReceipt),
     winning: (&PublicationCandidate, &CommandReceipt),
-    losing: CommandId,
+    losing: &PublicationCandidate,
 ) {
     let store = UnleashStore::open(config).unwrap();
     let project = winning.0.command.project_id.unwrap();
@@ -1611,7 +1660,7 @@ fn assert_publication_race_retained(
         (
             publication_key(entry.1).to_owned(),
             version,
-            entry.0.report_id.to_string(),
+            entry.0.report.validation_report_id.to_string(),
             entry.0.digest.to_string(),
             true,
         )
@@ -1637,7 +1686,7 @@ fn assert_publication_race_retained(
                     (SELECT COUNT(*) FROM invocations WHERE run_id = ?3),
                     (SELECT COUNT(*) FROM actions WHERE run_id = ?3)",
                 [
-                    losing.to_string(),
+                    losing.command.command_id.to_string(),
                     winning.1.command_id.to_string(),
                     PUBLICATION_RACE_RUN.to_string(),
                 ],
@@ -1659,6 +1708,7 @@ fn assert_publication_race_retained(
     assert_eq!((losing_receipts, losing_events), (0, 0));
     assert_eq!(winning_events, 1);
     assert_eq!((ready_tasks, invocations, actions), (1, 0, 0));
+    assert_losing_validation_retained(&store, project, losing);
     store.shutdown().unwrap();
 }
 
@@ -1673,7 +1723,7 @@ async fn submit_concurrent_publications(
     right: PublicationCandidate,
 ) -> (PublicationCandidate, PublicationCandidate, CommandReceipt) {
     assert_ne!(left.digest, right.digest);
-    assert_ne!(left.report_id, right.report_id);
+    assert_ne!(left.report.validation_report_id, right.report.validation_report_id);
     assert_ne!(left.command.aggregate_id, right.command.aggregate_id);
     assert_ne!(left.command.command_id, right.command.command_id);
 
@@ -1708,6 +1758,68 @@ async fn submit_concurrent_publications(
         "Aucun reçu perdant attendu, reçu {absent:?}"
     );
     (winner, loser, v2)
+}
+
+type PublicationRows = (
+    (Option<String>, u32, String, String, i64),
+    (String, u32, String),
+    (String, String, Option<String>),
+);
+
+#[expect(
+    clippy::unwrap_used,
+    reason = "Le rejeu doit conserver les mêmes lignes de publication et rendre le même reçu"
+)]
+async fn replay_and_read_publication(
+    client: &mut UnleashClient,
+    db_path: &Path,
+    winner: &PublicationCandidate,
+    receipt: &CommandReceipt,
+) -> PublicationRows {
+    let read_rows = || {
+        let db_path = db_path.to_owned();
+        let key = publication_key(receipt).to_owned();
+        let project = winner.report.project_id.to_string();
+        tokio::task::spawn_blocking(move || {
+            let db = rusqlite::Connection::open_with_flags(
+                db_path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            db.query_row(
+                "SELECT v.registry_version_id, v.schema_version, v.visibility,
+                        v.content_hash, v.created_at_ms, p.workflow_id, p.version,
+                        p.validation_report_id,
+                        r.reference_id, r.state, r.tombstone_reason
+                 FROM workflow_versions v
+                 JOIN workflow_publication_versions p USING (workflow_version_id)
+                 JOIN object_references r ON r.owner_kind = 'workflow_version'
+                   AND r.owner_id = v.workflow_version_id AND r.source_field = 'content_hash'
+                   AND r.object_hash = v.content_hash
+                 WHERE v.workflow_version_id = ?1 AND v.publication_project_id = ?2
+                   AND v.visibility = 'published' AND r.state = 'live'",
+                [key, project],
+                |row| {
+                    let version = (
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    );
+                    let allocation = (row.get(5)?, row.get(6)?, row.get(7)?);
+                    let reference = (row.get(8)?, row.get(9)?, row.get(10)?);
+                    Ok((version, allocation, reference))
+                },
+            )
+            .unwrap()
+        })
+    };
+
+    let before = read_rows().await.unwrap();
+    assert_eq!(&client.send_command(&winner.command).await.unwrap(), receipt);
+    assert_eq!(read_rows().await.unwrap(), before);
+    before
 }
 
 #[tokio::test]
@@ -1758,7 +1870,8 @@ async fn t_f006_009_concurrent_publication_preserves_the_running_version() {
     assert_eq!(cursor.stream_id, v2.event_cursor.stream_id);
     assert!(cursor.sequence >= v2.event_cursor.sequence);
     assert_eq!(after.result, running);
-    assert_eq!(first.send_command(&winner.command).await.unwrap(), v2);
+    let published =
+        replay_and_read_publication(&mut first, &store_config.db_path, &winner, &v2).await;
 
     drop(first);
     drop(second);
@@ -1771,7 +1884,10 @@ async fn t_f006_009_concurrent_publication_preserves_the_running_version() {
     assert!(reopened.hello().daemon_epoch > epoch);
     let after_restart = read_publication_race_run(&mut reopened, project, 0x67a6).await;
     assert_eq!(after_restart.result, running);
-    assert_eq!(reopened.send_command(&winner.command).await.unwrap(), v2);
+    assert_eq!(
+        replay_and_read_publication(&mut reopened, &store_config.db_path, &winner, &v2).await,
+        published
+    );
     drop(reopened);
     daemon
         .shutdown_graceful("F006 publication retained")
@@ -1784,7 +1900,7 @@ async fn t_f006_009_concurrent_publication_preserves_the_running_version() {
             store_config,
             (&previous, &v1),
             (&winner, &v2),
-            loser.command.command_id,
+            &loser,
         );
     })
     .await
