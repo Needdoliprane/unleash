@@ -3,7 +3,7 @@
 use std::{collections::BTreeMap, io::ErrorKind, sync::atomic::Ordering};
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use unleash_domain::{
     AdmissionClass, AuthorityGeneration, DaemonEpoch, DaemonMode, DataLocality, InvocationId,
@@ -16,9 +16,10 @@ use unleash_protocol::{
 use uuid::Uuid;
 
 use super::{
-    AdmissionCandidate, AdmissionEligibilityObservation, AdmissionUnit, AdmissionUrgency,
-    eligibility_binding, integer, record_eligibility, revision, unsigned, validate_candidate,
-    validate_scope_and_subjects,
+    AdmissionCandidate, AdmissionEligibilityObservation, AdmissionSnapshotToken, AdmissionUnit,
+    AdmissionUrgency, ExecutionAdmissionSnapshot, check_lineage, current_eligibility,
+    eligibility_binding, integer, observation_revision, record_eligibility, revision, unsigned,
+    validate_candidate, validate_scope_and_subjects,
 };
 use crate::{
     DaemonStateRow, ModelPolicyLimits, PrepareObjectRequest, PreparedObjectHandle,
@@ -67,7 +68,8 @@ struct EffectTarget {
     contract_version_id: String,
 }
 
-#[derive(PartialEq, Eq, Serialize)]
+#[derive(PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct EffectDocuments {
     run_plan: Sha256Digest,
     role: Sha256Digest,
@@ -803,6 +805,182 @@ impl AssignmentPins {
     }
 }
 
+pub(super) fn unavailable_inventory() -> StoreError {
+    StoreError::EvidenceUnavailable(
+        "no verified billable effect inventory for this assignment".to_owned(),
+    )
+}
+
+fn retained_observation_digest(
+    conn: &Connection,
+    evidence: Uuid,
+    binding: &str,
+) -> Result<Option<Sha256Digest>, StoreError> {
+    let proof: Option<String> = conn
+        .query_row(
+            "SELECT e.object_hash FROM evidence e
+               JOIN principals p ON p.principal_id=e.producer_id AND p.state='active'
+                    AND p.principal_kind IN ('service','system')
+               JOIN object_references r ON r.object_hash=e.object_hash AND r.owner_kind='evidence'
+                    AND r.owner_id=e.evidence_id AND r.source_field='object_hash' AND r.state='live'
+              WHERE e.evidence_id=?1 AND e.producer_id=?2 AND e.snapshot_ref=?3
+                AND e.kind='observation' AND e.schema_version=1 AND e.availability='available'",
+            params![
+                evidence.to_string(),
+                INVOCATION_ELIGIBILITY_OBSERVER_PRINCIPAL,
+                binding,
+            ],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(proof.and_then(|hash| hash.parse().ok()))
+}
+
+struct PreparedInventory {
+    evidence: Uuid,
+    digest: Option<Sha256Digest>,
+    attested: bool,
+}
+
+/// Inventory declarations read from the retained observations of a scheduling turn.
+pub(crate) struct ScheduledAssignmentInventories {
+    prepared_at: TimestampMs,
+    observations: BTreeMap<InvocationId, PreparedInventory>,
+}
+
+impl ScheduledAssignmentInventories {
+    /// Read one retained observation per observed assignment. The complete effect
+    /// documents are checked only for the winner, immediately before its lease.
+    pub(crate) fn prepare(
+        conn: &Connection,
+        config: &StoreConfig,
+        expected: AdmissionSnapshotToken,
+    ) -> Result<Self, StoreError> {
+        let daemon = read_daemon_state_conn(conn)?;
+        check_lineage(
+            &daemon,
+            expected.authority_generation,
+            expected.daemon_epoch,
+        )?;
+        let source = revision(conn)?;
+        if source != expected.inputs || observation_revision(conn)? != expected.observations {
+            return Err(StoreError::RevisionConflict {
+                current_revision: source,
+                expected_revision: expected.inputs,
+                command_id: None,
+            });
+        }
+        let now = config.clock.now_ms();
+        let mut statement = conn.prepare(
+            "SELECT invocation_id,revision FROM invocations
+             WHERE task_id IS NOT NULL AND state='queued' AND wait_reason IS NULL",
+        )?;
+        let mut rows = statement.query([])?;
+        let mut inventories = BTreeMap::new();
+        while let Some(row) = rows.next()? {
+            let invocation: InvocationId = row.get::<_, String>(0)?.parse()?;
+            let unit = AdmissionUnit::Invocation(invocation);
+            let unit_revision = Revision::new(unsigned(row.get(1)?)?);
+            let binding = eligibility_binding(unit, unit_revision, &daemon, source);
+            let Some(current) = current_eligibility(conn, &binding, now)? else {
+                continue;
+            };
+            let digest = retained_observation_digest(conn, current.evidence, &binding)?;
+            let attested = match digest {
+                Some(hash) => observed_inventory(conn, config, &daemon, invocation, hash)?,
+                None => false,
+            };
+            inventories.insert(
+                invocation,
+                PreparedInventory {
+                    evidence: current.evidence,
+                    digest,
+                    attested,
+                },
+            );
+        }
+        Ok(Self {
+            prepared_at: now,
+            observations: inventories,
+        })
+    }
+
+    /// Filter the policy and fairness view together after the raw token matches.
+    /// References may retire independently of that token, so recheck their exact
+    /// binding in `SQLite` without reopening every observation under the writer.
+    pub(super) fn apply(
+        &self,
+        tx: &Transaction<'_>,
+        daemon: &DaemonStateRow,
+        now: TimestampMs,
+        snapshot: &mut ExecutionAdmissionSnapshot,
+    ) -> Result<bool, StoreError> {
+        if now < self.prepared_at {
+            return Err(super::invalid("horloge admission antérieure à la préparation"));
+        }
+        let mut excluded = false;
+        for candidate in &mut snapshot.queued {
+            let (AdmissionUnit::Invocation(invocation), Some(evidence)) =
+                (candidate.unit, candidate.eligibility_evidence)
+            else {
+                continue;
+            };
+            // The raw token covers task membership and observation publication.
+            // With a nondecreasing clock, an absent observation cannot revive.
+            let Some(prepared) = self.observations.get(&invocation) else {
+                continue;
+            };
+            let binding = eligibility_binding(
+                candidate.unit,
+                candidate.revision,
+                daemon,
+                snapshot.source_revision,
+            );
+            let digest = retained_observation_digest(tx, evidence, &binding)?;
+            if prepared.evidence != evidence || prepared.digest != digest {
+                return Err(unavailable_inventory());
+            }
+            if !prepared.attested {
+                candidate.eligibility_evidence = None;
+                candidate.eligibility_valid_until = None;
+                candidate.urgency = AdmissionUrgency::Ordinary;
+                excluded = true;
+            }
+        }
+        Ok(excluded
+            && !snapshot.queued.iter().any(|candidate| {
+                candidate.eligibility_evidence.is_some() && candidate.queued_at.is_some()
+            }))
+    }
+}
+
+fn observed_inventory(
+    conn: &Connection,
+    config: &StoreConfig,
+    daemon: &DaemonStateRow,
+    invocation: InvocationId,
+    digest: Sha256Digest,
+) -> Result<bool, StoreError> {
+    let Some(document) = inventory_document(conn, config, digest)? else {
+        return Ok(false);
+    };
+    let Some(effects) = document
+        .get("effect_documents")
+        .and_then(|value| EffectDocuments::deserialize(value).ok())
+    else {
+        return Ok(false);
+    };
+    let Some(pins) = assignment_pins(conn, daemon, invocation)? else {
+        return Ok(false);
+    };
+    let expected = pins.observation(
+        (daemon.authority_generation, daemon.daemon_epoch),
+        invocation,
+        Some(&effects),
+    );
+    Ok(document == expected)
+}
+
 pub(super) fn require_budget_evidence(
     tx: &Transaction<'_>,
     config: &StoreConfig,
@@ -812,34 +990,14 @@ pub(super) fn require_budget_evidence(
     (invocation, evidence): (InvocationId, Uuid),
     budgets: &[BudgetReservationRequest],
 ) -> Result<(), StoreError> {
-    let unavailable = || {
-        StoreError::EvidenceUnavailable(
-            "no verified billable effect inventory for this assignment".to_owned(),
-        )
-    };
-    let proof: Option<String> = tx
-        .query_row(
-            "SELECT e.object_hash FROM evidence e
-               JOIN object_references r ON r.object_hash=e.object_hash AND r.owner_kind='evidence'
-                    AND r.owner_id=e.evidence_id AND r.source_field='object_hash' AND r.state='live'
-              WHERE e.evidence_id=?1 AND e.producer_id=?2 AND e.snapshot_ref=?3",
-            params![
-                evidence.to_string(),
-                INVOCATION_ELIGIBILITY_OBSERVER_PRINCIPAL,
-                eligibility_binding(candidate, daemon, source),
-            ],
-            |row| row.get(0),
-        )
-        .optional()?;
-    let digest = proof
-        .ok_or_else(unavailable)?
-        .parse()
-        .map_err(|_| unavailable())?;
-    let observation = inventory_document(tx, config, digest)?.ok_or_else(unavailable)?;
+    let binding = eligibility_binding(candidate.unit, candidate.revision, daemon, source);
+    let digest =
+        retained_observation_digest(tx, evidence, &binding)?.ok_or_else(unavailable_inventory)?;
+    let observation = inventory_document(tx, config, digest)?.ok_or_else(unavailable_inventory)?;
     if !matches!(array_field(&observation, "billable_effects"), Some([])) || !budgets.is_empty() {
-        return Err(unavailable());
+        return Err(unavailable_inventory());
     }
-    let pins = assignment_pins(tx, daemon, invocation)?.ok_or_else(unavailable)?;
+    let pins = assignment_pins(tx, daemon, invocation)?.ok_or_else(unavailable_inventory)?;
     if pins.unit_revision != integer(candidate.revision.as_u64())?
         || candidate
             .project_id
@@ -847,21 +1005,21 @@ pub(super) fn require_budget_evidence(
             .as_ref()
             != Some(&pins.project_id)
     {
-        return Err(unavailable());
+        return Err(unavailable_inventory());
     }
-    let bundle =
-        inventory_document(tx, config, pins.bundle_hash.parse()?)?.ok_or_else(unavailable)?;
+    let bundle = inventory_document(tx, config, pins.bundle_hash.parse()?)?
+        .ok_or_else(unavailable_inventory)?;
     let effects = pins
         .effects
         .documents(tx, config, &pins.project_id, &bundle)?
-        .ok_or_else(unavailable)?;
+        .ok_or_else(unavailable_inventory)?;
     let expected = pins.observation(
         (daemon.authority_generation, daemon.daemon_epoch),
         invocation,
         Some(&effects),
     );
     if observation != expected {
-        return Err(unavailable());
+        return Err(unavailable_inventory());
     }
     Ok(())
 }
