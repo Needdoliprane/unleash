@@ -290,21 +290,54 @@ async fn verify_table(
 
 fn matches_expression(observed: &str, expected: &str) -> bool {
     // MySQL quotes identifiers and annotates string literals with the column charset.
-    let observed = observed.replace("_utf8mb4'", "'");
-    let mut canonical = String::new();
-    let mut in_literal = false;
-    for ch in observed.chars() {
+    let mut canonical = String::with_capacity(observed.len());
+    let mut chars = observed.chars().peekable();
+    while let Some(ch) = chars.next() {
         if ch == '\'' {
-            in_literal = !in_literal;
-            canonical.push(ch);
-        } else if in_literal {
-            canonical.push(ch);
-        } else if ch != '`' && !ch.is_ascii_whitespace() {
+            if !copy_literal(&mut chars, &mut canonical) {
+                return false;
+            }
+        } else if ch == '`' {
+            while let Some(c) = chars.next_if(|c| c.is_ascii_alphanumeric() || *c == '_') {
+                canonical.push(c.to_ascii_lowercase());
+            }
+            if chars.next() != Some('`') {
+                return false;
+            }
+        } else if ch.is_ascii_alphanumeric() || ch == '_' {
+            let start = canonical.len();
+            canonical.push(ch.to_ascii_lowercase());
+            while let Some(c) = chars.next_if(|c| c.is_ascii_alphanumeric() || *c == '_') {
+                canonical.push(c.to_ascii_lowercase());
+            }
+            if canonical.get(start..) == Some("_utf8mb4") && chars.peek() == Some(&'\'') {
+                canonical.truncate(start);
+            }
+        } else if !ch.is_ascii_whitespace() {
             canonical.push(ch.to_ascii_lowercase());
         }
     }
     canonical == expected
         || canonical.strip_prefix('(').and_then(|s| s.strip_suffix(')')) == Some(expected)
+}
+
+fn copy_literal(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, output: &mut String) -> bool {
+    output.push('\'');
+    while let Some(ch) = chars.next() {
+        output.push(ch);
+        if ch == '\\' {
+            let Some(escaped) = chars.next() else {
+                return false;
+            };
+            output.push(escaped);
+        } else if ch == '\'' {
+            if chars.next_if_eq(&'\'').is_none() {
+                return true;
+            }
+            output.push('\'');
+        }
+    }
+    false
 }
 
 fn mismatch(shape: &TableShape, part: &str) -> StoreError {
