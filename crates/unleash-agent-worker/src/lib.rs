@@ -1,6 +1,7 @@
 //! Private inherited channel for an ephemeral invocation attempt.
 #![forbid(unsafe_code)]
 
+use std::fmt;
 use std::io::{Read, Write};
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -112,6 +113,14 @@ pub enum WorkerOutputFrame {
         /// Original UTF-8 JSON bytes, carried as a string to preserve their spelling.
         output_json: String,
     },
+}
+
+impl fmt::Debug for WorkerOutputFrame {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("WorkerOutputFrame")
+            .finish_non_exhaustive()
+    }
 }
 
 /// Errors are deliberately independent of manifest and incoming frame contents.

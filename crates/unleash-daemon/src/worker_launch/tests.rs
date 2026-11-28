@@ -24,8 +24,11 @@ use worker_admission_fixture::admit_worker_fixture;
 
 const OUTPUT_JSON: &str = " {\r\n  \"bulk\": true,\r\n  \"nom\": \"été\"\r\n}\r\n";
 
-#[tokio::test]
-async fn t_f003_001_collects_owned_invocation_output() {
+#[test]
+fn t_f003_001_collects_owned_invocation_output() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
     let directory = local_test_dir("worker-collect-output").unwrap();
     let store = Arc::new(UnleashStore::open(StoreConfig::new(directory.path())).unwrap());
     let (admission, _) = admit_worker_fixture(&store);
@@ -56,7 +59,7 @@ async fn t_f003_001_collects_owned_invocation_output() {
     other_binding.attempt_id = AttemptId::from_u128(0xf003_0101);
     assert_ne!(other_binding.attempt_id, attempt);
     let frame = output_frame(&activated, &other_binding);
-    let refusal = collect_owned_invocation_output(
+    let refusal = runtime.block_on(collect_owned_invocation_output(
         &mut frame.as_slice(),
         &store,
         &preparation,
@@ -64,8 +67,7 @@ async fn t_f003_001_collects_owned_invocation_output() {
         &identity,
         &activated,
         std::future::pending(),
-    )
-    .await;
+    ));
     assert!(
         matches!(&refusal, Err(WorkerLaunchError::Identity)),
         "a frame for another attempt must be refused: {refusal:?}"
@@ -74,17 +76,34 @@ async fn t_f003_001_collects_owned_invocation_output() {
     assert_eq!(read_attempt_state(&store, &activated.binding), before);
 
     let frame = output_frame(&activated, &activated.binding);
-    let digest = collect_owned_invocation_output(
-        &mut frame.as_slice(),
-        &store,
-        &preparation,
-        start,
-        &identity,
-        &activated,
-        std::future::pending(),
-    )
-    .await
-    .unwrap();
+    let mut unread = frame.as_slice();
+    let cancelled = runtime
+        .block_on(collect_owned_invocation_output(
+            &mut unread,
+            &store,
+            &preparation,
+            start,
+            &identity,
+            &activated,
+            std::future::ready(()),
+        ))
+        .unwrap();
+    assert_eq!(cancelled, None);
+    assert_eq!(unread, frame.as_slice());
+    let retained = store.read_invocation_output_candidate(attempt).unwrap();
+    assert!(retained.is_none());
+
+    let digest = runtime
+        .block_on(collect_owned_invocation_output(
+            &mut unread,
+            &store,
+            &preparation,
+            start,
+            &identity,
+            &activated,
+            std::future::pending(),
+        ))
+        .unwrap();
     assert_eq!(digest, Some(Sha256Digest::from_bytes(OUTPUT_JSON.as_bytes())));
     let retained = store.read_invocation_output_candidate(attempt).unwrap();
     assert_eq!(retained.as_deref(), Some(OUTPUT_JSON.as_bytes()));

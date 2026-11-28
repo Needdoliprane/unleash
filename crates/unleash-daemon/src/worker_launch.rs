@@ -434,6 +434,8 @@ async fn observe_ready(
 
 async fn reap_child(child: &mut Child) -> Result<std::process::ExitStatus, WorkerLaunchError> {
     drop(child.stdin.take());
+    // A cancelled output read can leave the child blocked in a pipe write.
+    drop(child.stdout.take());
     tokio::time::timeout(STARTUP_TIMEOUT, child.wait())
         .await
         .map_err(|_| WorkerLaunchError::Deadline)?
