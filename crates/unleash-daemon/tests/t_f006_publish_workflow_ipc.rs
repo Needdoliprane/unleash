@@ -24,7 +24,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde_json::{Map, Value, json};
 use unleash_client::{ClientConfig, ClientError, UnleashClient};
 use unleash_daemon::execution_scheduler::ExecutionSchedulingInputs;
-use unleash_daemon::worker_launch::InvocationWorkerStep;
+use unleash_daemon::worker_launch::{InvocationWorkerStep, WorkerLaunchError};
 use unleash_daemon::{DaemonConfig, DaemonHandle, DaemonStartOutcome, UnleashDaemon};
 use unleash_domain::{
     ActorId, AgentId, AgentLevel, AttemptId, CommandId, DraftId, InvocationId, MissionId, PoolId,
@@ -40,6 +40,7 @@ use unleash_protocol::{
     EventEnvelope, ProtocolVersion, QueryEnvelope, ReasonCode, ReceiptState, SubscribeEventsFrame,
     SubscribeEventsRequest, WorkflowValidationProjection, canonical_sha256, canonicalize_to_vec,
 };
+use unleash_store::admission::INVOCATION_ELIGIBILITY_OBSERVER_PRINCIPAL;
 use unleash_store::{
     AdmissionSnapshotToken, AdmissionUnit, AggregateKind, CallerAuthority, CommandMutation,
     CommitCommandRequest, PrepareObjectRequest, ReadEventsOutcome, StoreConfig, StoreError,
@@ -1684,10 +1685,11 @@ async fn execute_published_native_task(
     let assignment = assign_native_entry_task(run).await?;
     let invocation = assignment.invocation;
     let read_config = config.clone();
-    let (pool, token) =
-        tokio::task::spawn_blocking(move || native_turn_coordinates(&read_config, &assignment))
-            .await
-            .expect("lire les coordonnées du tour");
+    let (pool, token) = tokio::task::spawn_blocking(move || {
+        wait_for_native_turn_coordinates(&read_config, &assignment)
+    })
+    .await
+    .expect("lire les coordonnées du tour")?;
     let unit = AdmissionUnit::Invocation(invocation);
     let mut inputs = ExecutionSchedulingInputs::default();
     inputs.budgets.insert(unit, Vec::new());
@@ -1695,7 +1697,15 @@ async fn execute_published_native_task(
         .daemon
         .schedule_invocation_worker(pool, token, inputs, executable)
         .await
-        .map_err(|error| format!("ordonnancement du worker : {error:?}"))?;
+        .map_err(|error| match error {
+            WorkerLaunchError::Admission(error @ StoreError::EvidenceUnavailable(_)) => {
+                format!("preuve d’admission indisponible pour {invocation} ({error:?})")
+            }
+            WorkerLaunchError::Admission(error @ StoreError::RevisionConflict { .. }) => {
+                format!("jeton du tour périmé après observation de {invocation} ({error:?})")
+            }
+            error => format!("ordonnancement du worker : {error:?}"),
+        })?;
     let InvocationWorkerStep::Admitted { admission, start } = turn else {
         return Err(format!("invocation attendue {invocation}, décision {turn:?}"));
     };
@@ -1716,17 +1726,47 @@ async fn execute_published_native_task(
     Ok((attempt, digest))
 }
 
-fn native_turn_coordinates(
+fn wait_for_native_turn_coordinates(
     config: &StoreConfig,
     assignment: &NativeAssignment,
-) -> (PoolId, AdmissionSnapshotToken) {
+) -> Result<(PoolId, AdmissionSnapshotToken), String> {
     let db = Connection::open_with_flags(&config.db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .expect("lire la file du daemon");
-    // Un seul candidat dans cette fixture. Le port du daemon revalide le jeton et l’éligibilité.
+    let invocation = assignment.invocation;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let (pool, token) = native_turn_coordinates(&db, assignment)?;
+        if let Some(expiry) = token.valid_until {
+            if expiry <= config.clock.now_ms() {
+                return Err(format!("observation d’éligibilité expirée pour {invocation}"));
+            }
+            return Ok((pool, token));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(format!(
+                "aucune observation d’éligibilité disponible pour {invocation} et son bundle {} \
+                 après 5 s (entrées {}, observations {})",
+                assignment.bundle, token.inputs, token.observations
+            ));
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(20)));
+    }
+}
+
+fn native_turn_coordinates(
+    db: &Connection,
+    assignment: &NativeAssignment,
+) -> Result<(PoolId, AdmissionSnapshotToken), String> {
+    // Lire la dernière décision et son jeton dans le même instantané SQLite.
+    let invocation = assignment.invocation;
     let (pool, generation, epoch, inputs, observations, expiry) = db
         .query_row(
             "SELECT p.pool_id,d.authority_generation,d.daemon_epoch,s.revision,o.revision,
-                    (SELECT a.valid_until_ms FROM admission_eligibility_observations a
+                    (SELECT CASE WHEN e.producer_id=?5 AND e.kind='observation'
+                                  AND e.schema_version=1 AND e.availability='available'
+                                 THEN a.valid_until_ms END
+                     FROM admission_eligibility_observations a
                      JOIN evidence e USING(evidence_id) WHERE e.snapshot_ref=printf(
                        'execution-eligibility:v1:%s:%s:%d:%s:%d:%d',?4,i.invocation_id,i.revision,
                        d.authority_generation,d.daemon_epoch,s.revision)
@@ -1739,10 +1779,11 @@ fn native_turn_coordinates(
                AND EXISTS(SELECT 1 FROM object_references WHERE owner_kind='task' AND owner_id=?2
                    AND source_field GLOB 'effective_bundle/*' AND state='live' AND object_hash=?3)",
             rusqlite::params![
-                assignment.invocation.to_string(),
+                invocation.to_string(),
                 assignment.task.to_string(),
                 assignment.bundle.as_prefixed_str(),
-                AdmissionUnit::Invocation(assignment.invocation).kind(),
+                AdmissionUnit::Invocation(invocation).kind(),
+                INVOCATION_ELIGIBILITY_OBSERVER_PRINCIPAL,
             ],
             |row| {
                 Ok((
@@ -1755,21 +1796,22 @@ fn native_turn_coordinates(
                 ))
             },
         )
-        .expect("invocation en file avec le bundle vivant de la tâche");
+        .optional()
+        .expect("lire l’affectation et son observation")
+        .ok_or_else(|| format!("affectation en file ou bundle vivant absent pour {invocation}"))?;
     let epoch = u64::try_from(epoch).expect("époque du daemon négative");
     let inputs = u64::try_from(inputs).expect("révision des entrées négative");
     let observations = u64::try_from(observations).expect("révision des observations négative");
-    let now = config.clock.now_ms();
-    (
+    Ok((
         pool.parse().expect("pool global"),
         AdmissionSnapshotToken {
             authority_generation: generation.parse().expect("lignée courante"),
             daemon_epoch: unleash_domain::DaemonEpoch::new(epoch),
             inputs: Revision::new(inputs),
             observations: Revision::new(observations),
-            valid_until: expiry.map(TimestampMs::new).filter(|t| *t > now),
+            valid_until: expiry.map(TimestampMs::new),
         },
-    )
+    ))
 }
 
 fn wait_for_native_output(
