@@ -48,7 +48,8 @@ fn admitted_workflow_attempt_keeps_model_authorization_event_after_restart() {
     use unleash_domain::ActionState;
     use unleash_store::{
         AdmissionDecision, AdmissionEligibilityObservation, AdmissionOutcome, AdmissionUnit,
-        AdmissionUrgency, ExecutionPoolParams, FenceAssertion, WorkerProcessObservation,
+        AdmissionUrgency, BrokerCause, BrokerIntent, ExecutionPoolParams, FenceAssertion,
+        WorkerProcessObservation,
     };
 
     let directory = local_test_dir("f012-workflow-model-authorization").unwrap();
@@ -58,7 +59,7 @@ fn admitted_workflow_attempt_keeps_model_authorization_event_after_restart() {
     config.clock = clock.clone();
     config.id_generator = ids.clone();
     let action_id = ids.new_action_id();
-    let (store, intent, authority) = {
+    let (store, intent, authority, admitted_event_id, started_event_id, lease_id) = {
         let store = UnleashStore::open(config).unwrap();
         let owner = ActorId::new("workflow-model-owner").unwrap();
         let fixture = workflow_task::Fixture::on_store(store, owner.as_str(), owner.clone(), true);
@@ -254,12 +255,32 @@ fn admitted_workflow_attempt_keeps_model_authorization_event_after_restart() {
             secret_refs: Vec::new(),
             provenance: ActionProvenance::EngineInternal,
         };
-        (Arc::new(fixture.store), intent, authority)
+        (
+            Arc::new(fixture.store),
+            intent,
+            authority,
+            admitted.event_id,
+            started.event_id,
+            lease.lease_id,
+        )
     };
 
     let invocation_id = intent.subject.invocation_id().unwrap();
     let attempt_id = intent.subject.attempt_id().unwrap();
     let fence = intent.lineage_fence;
+    let mut unstarted = intent.clone();
+    unstarted.action_id = ids.new_action_id();
+    let unstarted_id = unstarted.action_id;
+    unstarted.subject = ActionSubject::new_invocation(
+        intent.subject.principal_id().clone(),
+        format!("event:{admitted_event_id}"),
+        invocation_id,
+        attempt_id,
+        intent.subject.agent_id(),
+        intent.subject.mission_id(),
+        None,
+    )
+    .unwrap();
     let broker = ActionBroker::new(
         clock.clone(),
         clock.clone(),
@@ -276,6 +297,22 @@ fn admitted_workflow_attempt_keeps_model_authorization_event_after_restart() {
         .enable_all()
         .build()
         .unwrap();
+    // Admission belongs to the same actor and attempt, but cannot prove its start.
+    assert!(matches!(
+        runtime.block_on(broker.authorize_action(unstarted, &authority)),
+        Err(ActionBrokerError::ContractViolation { .. })
+    ));
+    let wrote_refused_action: bool = store
+        .read_snapshot(|conn, _| {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM actions WHERE action_id=?1)",
+                [unstarted_id.to_string()],
+                |row| row.get(0),
+            )
+            .map_err(StoreError::from_rusqlite)
+        })
+        .unwrap();
+    assert!(!wrote_refused_action);
     let outcome = runtime.block_on(broker.authorize_action(intent, &authority));
     drop(broker);
     drop(runtime);
@@ -308,23 +345,29 @@ fn admitted_workflow_attempt_keeps_model_authorization_event_after_restart() {
 
     // The persisted origin is part of the SQLite contract even when the
     // broker snapshot only exposes its digest.
-    let origin: (String, String, String) = reopened
+    let stored: (String, String, String, String, String) = reopened
         .read_snapshot(|conn, _| {
             conn.query_row(
-                "SELECT origin_kind, invocation_id, attempt_id FROM actions WHERE action_id=?1",
+                "SELECT origin_kind, invocation_id, attempt_id, resource_lease_id, intent_json
+                 FROM actions JOIN broker_intents USING(action_id) WHERE action_id=?1",
                 [action_id.to_string()],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
             )
             .map_err(StoreError::from_rusqlite)
         })
         .unwrap();
+    let (origin, invocation, attempt, lease, persisted_intent) = stored;
+    assert_eq!(origin, "invocation");
+    assert_eq!(invocation, invocation_id.to_string());
+    assert_eq!(attempt, attempt_id.to_string());
+    assert_eq!(lease, lease_id.to_string());
+    let persisted_intent: BrokerIntent = serde_json::from_str(&persisted_intent).unwrap();
+    assert_eq!(persisted_intent.principal_id.as_str(), "system:scheduler");
     assert_eq!(
-        origin,
-        (
-            "invocation".to_owned(),
-            invocation_id.to_string(),
-            attempt_id.to_string()
-        )
+        persisted_intent.cause,
+        BrokerCause::Event {
+            event_id: started_event_id
+        }
     );
 }
 

@@ -8,7 +8,7 @@ use std::sync::{Arc, Weak};
 use unleash_action_broker::{
     ActionBrokerError, ActionIntent, ActionProvenance, AuthorizationCause, AuthorizationDecision,
     AuthorizationOutcome, BoxFuture, BrokerJournalEntry, BrokerJournalError, BrokerJournalPort,
-    ExecutorKind, ObservationCause, SubjectKind,
+    EffectsClass, ExecutorKind, ObservationCause, SubjectKind,
 };
 use unleash_domain::{ActionOrigin, ReceiptId, Revision};
 use unleash_protocol::canonical_sha256;
@@ -135,9 +135,7 @@ impl SqliteBrokerJournal {
 }
 
 fn intention(intent: &ActionIntent) -> Result<BrokerIntent, BrokerJournalError> {
-    // Invocation and replay parents have no qualified producers yet.
-    if intent.subject.kind() != SubjectKind::ControlPlane
-        || !matches!(intent.provenance, ActionProvenance::EngineInternal)
+    if !matches!(intent.provenance, ActionProvenance::EngineInternal)
         || !intent.secret_refs.is_empty()
     {
         return Err(BrokerJournalError);
@@ -159,14 +157,28 @@ fn intention(intent: &ActionIntent) -> Result<BrokerIntent, BrokerJournalError> 
     } else {
         return Err(BrokerJournalError);
     };
+    let origin = match intent.subject.kind() {
+        SubjectKind::ControlPlane => ActionOrigin::ControlPlane {
+            control_principal_id: principal_id.clone(),
+        },
+        SubjectKind::Invocation
+            if intent.effects_class == EffectsClass::ModelDispatch
+                && intent.project_id.is_some()
+                && matches!(&cause, BrokerCause::Event { .. }) =>
+        {
+            ActionOrigin::Invocation {
+                invocation_id: intent.subject.invocation_id().ok_or(BrokerJournalError)?,
+                attempt_id: intent.subject.attempt_id().ok_or(BrokerJournalError)?,
+            }
+        }
+        SubjectKind::Invocation | SubjectKind::Replay => return Err(BrokerJournalError),
+    };
     let value = serde_json::to_value(intent).map_err(|_| BrokerJournalError)?;
     let intent_digest = canonical_sha256(&value).map_err(|_| BrokerJournalError)?;
     let manifest = value.as_object().cloned().ok_or(BrokerJournalError)?;
     Ok(BrokerIntent {
         action_id: intent.action_id,
-        origin: ActionOrigin::ControlPlane {
-            control_principal_id: principal_id.clone(),
-        },
+        origin,
         principal_id,
         cause,
         project_id: intent.project_id,
@@ -251,6 +263,14 @@ pub(crate) fn project(
         } => (evaluation, intent),
     };
     let intent = intention(source)?;
+    if matches!(intent.origin, ActionOrigin::Invocation { .. })
+        && matches!(
+            entry,
+            BrokerJournalEntry::Dispatch { .. } | BrokerJournalEntry::Observation { .. }
+        )
+    {
+        return Err(BrokerJournalError);
+    }
     let phase = match entry {
         BrokerJournalEntry::Authorizing { .. } => BrokerPhase::Authorizing {
             intent: intent.clone(),
