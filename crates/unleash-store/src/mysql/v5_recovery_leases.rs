@@ -3,7 +3,6 @@
 
 use sqlx::MySqlConnection;
 
-use super::interrupted;
 use crate::StoreError;
 
 pub(super) const VERSION: i64 = 5;
@@ -15,6 +14,13 @@ pub(super) const TABLES: [&str; 3] = [
 const MIGRATION: &str = include_str!("v5_recovery_leases.sql");
 const ACTIVE_SLOT: &str = "if(field(state,'held','suspect','reconciling'),1,null)";
 const STATE_PRESENT: &str = "state<>''";
+
+fn interrupted() -> StoreError {
+    StoreError::MigrationInterrupted {
+        version: VERSION,
+        detail: "schéma de fixture MySQL incomplet ou divergent".into(),
+    }
+}
 
 pub(super) async fn qualify(
     connection: &mut MySqlConnection,
@@ -28,7 +34,7 @@ pub(super) async fn qualify(
         TABLES.map(|name| tables.iter().any(|(table, _)| table == name));
     if (!journal && fences)
         || (!fences && leases)
-        || (version == VERSION && !(journal && fences && leases))
+        || (version >= VERSION && !(journal && fences && leases))
     {
         return Err(interrupted());
     }
@@ -46,8 +52,12 @@ pub(super) async fn qualify(
     verify_table(connection, &JOURNAL).await?;
 
     let history: Vec<(i64, String, String, u8)> = sqlx::query_as(
-        "SELECT version, source_digest, target_digest, completed_steps FROM mysql_schema_migrations",
+        "SELECT version, source_digest, target_digest, completed_steps FROM mysql_schema_migrations
+         WHERE version <> ? OR ? < ?",
     )
+    .bind(super::v6::VERSION)
+    .bind(version)
+    .bind(VERSION)
     .fetch_all(&mut *connection)
     .await
     .map_err(|_| interrupted())?;
@@ -67,7 +77,7 @@ pub(super) async fn qualify(
     };
     // DDL commits before a progress update. Only the next physical table may be ahead.
     let physical = u8::from(fences) + u8::from(leases);
-    if physical < completed || physical > completed + 1 || (version == VERSION && completed != 2) {
+    if physical < completed || physical > completed + 1 || (version >= VERSION && completed != 2) {
         return Err(interrupted());
     }
     for (step, present, shape, ddl) in [
