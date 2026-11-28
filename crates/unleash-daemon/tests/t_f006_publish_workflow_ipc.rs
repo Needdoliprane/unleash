@@ -17,14 +17,18 @@ mod workflow_run;
 
 use std::collections::HashSet;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde_json::{Map, Value, json};
 use unleash_client::{ClientConfig, ClientError, UnleashClient};
+use unleash_daemon::execution_scheduler::ExecutionSchedulingInputs;
+use unleash_daemon::worker_launch::InvocationWorkerStep;
 use unleash_daemon::{DaemonConfig, DaemonHandle, DaemonStartOutcome, UnleashDaemon};
 use unleash_domain::{
-    ActorId, AgentLevel, CommandId, DraftId, MissionId, ProjectId, RequestId, Revision, RunId,
-    Sequence, Sha256Digest,
+    ActorId, AgentId, AgentLevel, AttemptId, CommandId, DraftId, InvocationId, MissionId, PoolId,
+    ProjectId, RequestId, Revision, RunId, Sequence, Sha256Digest, TimestampMs,
 };
 use unleash_platform::{current_boot_identity, effective_uid};
 use unleash_protocol::workflow_validation::{
@@ -33,12 +37,13 @@ use unleash_protocol::workflow_validation::{
 };
 use unleash_protocol::{
     ClientKind, CommandEnvelope, CommandReceipt, CreateRunSource, ErrorCode, EventCausation,
-    ProtocolVersion, QueryEnvelope, ReasonCode, ReceiptState, WorkflowValidationProjection,
-    canonical_sha256, canonicalize_to_vec,
+    EventEnvelope, ProtocolVersion, QueryEnvelope, ReasonCode, ReceiptState, SubscribeEventsFrame,
+    SubscribeEventsRequest, WorkflowValidationProjection, canonical_sha256, canonicalize_to_vec,
 };
 use unleash_store::{
-    AggregateKind, CallerAuthority, CommandMutation, CommitCommandRequest, PrepareObjectRequest,
-    ReadEventsOutcome, StoreConfig, StoreError, UnleashStore, WriteCriticality,
+    AdmissionSnapshotToken, AdmissionUnit, AggregateKind, CallerAuthority, CommandMutation,
+    CommitCommandRequest, PrepareObjectRequest, ReadEventsOutcome, StoreConfig, StoreError,
+    UnleashStore, WriteCriticality,
 };
 use unleash_testkit::local_test_dir;
 use uuid::Uuid;
@@ -1383,6 +1388,313 @@ fn assert_native_start_activation(
         .expect("relire la tâche avec la portée et le contrat du plan");
     assert_eq!(effects, (1, 1, 1), "une étape, une tâche, un profil exact");
     store.shutdown().expect("fermer le Store de relecture");
+}
+
+// T-F005-001 / REQ-WF-001 : la sortie doit provenir de la tentative réellement lancée.
+#[tokio::test]
+#[ignore = "requires the packaged Rust worker via UNLEASH_TEST_AGENT_WORKER_BIN"]
+async fn t_f005_001_executes_the_pinned_native_skill_on_its_admitted_attempt() {
+    let executable = PathBuf::from(
+        std::env::var_os("UNLEASH_TEST_AGENT_WORKER_BIN").expect("chemin du worker Rust du banc"),
+    );
+    assert!(executable.is_absolute() && executable.is_file());
+    let rendezvous = local_test_dir("f005-worker-rdv").expect("socket de fixture");
+    let data = local_test_dir("f005-worker-data").expect("données de fixture");
+    let config = fixture_store_config(data.path());
+    let mut run = prepare_published_native_run(data.path(), rendezvous.path()).await;
+    let outcome = execute_published_native_task(&mut run, &config, &executable).await;
+    drop(run.client);
+    run.daemon
+        .shutdown_graceful("F005 exécution du skill natif")
+        .await
+        .expect("drainer le worker et arrêter le daemon");
+    drop(run.daemon);
+
+    let (attempt, digest) = outcome.expect("produire et attribuer la sortie du skill natif");
+    tokio::task::spawn_blocking(move || {
+        // RFC 8785 des entrées base_snapshot et change_request de merge-only-workflow.json.
+        let expected =
+            br#"{"sha256":"sha256:abaa47f5ad3f64724ed045d310d2014af03eecd815771656b85c7f7d76d1accf"}"#;
+        let store = UnleashStore::open(config).expect("rouvrir le Store de la tentative");
+        let retained = store
+            .read_invocation_output_candidate(attempt)
+            .expect("vérifier les octets du candidat dans le CAS")
+            .expect("candidat persistant pour cette tentative");
+        assert_eq!(retained.as_slice(), expected.as_slice());
+        assert_eq!(
+            digest.as_prefixed_str(),
+            "sha256:b2d683481d33f606056c6643e5256c6a2eb8ac721aa498bb757a43bdfbdbaff1"
+        );
+        assert_eq!(Sha256Digest::from_bytes(&retained), digest);
+        store.shutdown().expect("fermer le Store de relecture");
+    })
+    .await
+    .expect("relire le candidat de sortie natif après arrêt");
+}
+
+struct NativeAssignment {
+    task: Uuid,
+    invocation: InvocationId,
+    bundle: Sha256Digest,
+}
+
+impl PreparedNativeRun {
+    async fn command(
+        &mut self,
+        id: u128,
+        verb: &str,
+        aggregate_id: Uuid,
+        expected_revision: Revision,
+        payload: Value,
+    ) -> Result<CommandReceipt, String> {
+        self.client
+            .send_command(&CommandEnvelope {
+                request_id: RequestId::from_u128(id),
+                command_id: CommandId::from_u128(id),
+                command_type: verb.to_owned(),
+                aggregate_id,
+                expected_revision,
+                payload: fixture_payload(payload),
+                ..self.create.clone()
+            })
+            .await
+            .map_err(|error| format!("{verb}: {error:?}"))
+    }
+}
+
+async fn assign_native_entry_task(run: &mut PreparedNativeRun) -> Result<NativeAssignment, String> {
+    let run_id = run.create.aggregate_id;
+    let started = run
+        .command(
+            0x69e0,
+            "StartRun",
+            run_id,
+            run.receipt.new_revision,
+            json!({}),
+        )
+        .await?;
+    assert_eq!(started.state, ReceiptState::Completed);
+    let node = native_receipt_event(&run.client, &started, run_id, "NodeActivated").await?;
+    assert_eq!(
+        node.payload.get("definition_node_id"),
+        Some(&json!("develop"))
+    );
+    let task: Uuid = node
+        .payload
+        .get("task_id")
+        .and_then(Value::as_str)
+        .expect("tâche activée")
+        .parse()
+        .expect("identité de la tâche");
+    let agent = AgentId::from_u128(0x69e1);
+    let created = run
+        .command(
+            0x69e1,
+            "CreateAgent",
+            agent.as_uuid(),
+            Revision::INITIAL,
+            json!({
+                "mission_id": run.projection.get("mission_id").expect("mission du run"),
+                "mission_revision": 1, "task_id": task, "task_revision": 1,
+            }),
+        )
+        .await?;
+    assert_eq!(created.state, ReceiptState::Completed);
+    let assigned = run
+        .command(
+            0x69e2,
+            "AssignTask",
+            task,
+            Revision::new(1),
+            json!({"agent_id": agent}),
+        )
+        .await?;
+    assert_eq!(assigned.state, ReceiptState::Accepted);
+    let invocation: InvocationId = assigned
+        .result_ref
+        .as_deref()
+        .and_then(|reference| reference.strip_prefix("invocation:"))
+        .expect("invocation du reçu AssignTask")
+        .parse()
+        .expect("identité de l’invocation");
+    let queued =
+        native_receipt_event(&run.client, &assigned, invocation.as_uuid(), "InvocationQueued")
+            .await?;
+    assert_eq!(queued.payload.get("task_id"), Some(&json!(task)));
+    assert_eq!(
+        queued.payload.get("trigger_event_id"),
+        Some(&json!(node.event_id))
+    );
+    let bundle = queued
+        .payload
+        .get("effective_bundle_hash")
+        .and_then(Value::as_str)
+        .expect("bundle engagé à la mise en file")
+        .parse()
+        .expect("empreinte du bundle");
+    Ok(NativeAssignment {
+        task,
+        invocation,
+        bundle,
+    })
+}
+
+async fn native_receipt_event(
+    client: &UnleashClient,
+    receipt: &CommandReceipt,
+    aggregate: Uuid,
+    kind: &str,
+) -> Result<EventEnvelope, String> {
+    let mut stream = client
+        .subscribe_events(&SubscribeEventsRequest {
+            stream_id: receipt.event_cursor.stream_id,
+            after_sequence: Sequence::new(receipt.event_cursor.sequence.as_u64() - 1),
+            project_id: Some(PROJECT),
+            aggregate_id: Some(aggregate),
+            batch_limit: 16,
+        })
+        .await
+        .expect("suivre le dernier événement du reçu");
+    let frame = tokio::time::timeout(Duration::from_secs(5), stream.next_frame())
+        .await
+        .expect("événement engagé dans le délai de la fixture")
+        .expect("lire le flux IPC")
+        .expect("flux du daemon ouvert");
+    let SubscribeEventsFrame::Events { events, .. } = frame else {
+        return Err(format!("le flux exige une resynchronisation pour {kind}"));
+    };
+    events
+        .into_iter()
+        .find(|event| {
+            event.event_type == kind
+                && event.command_id == Some(receipt.command_id)
+                && event.aggregate_id == aggregate
+                && event.sequence == receipt.event_cursor.sequence
+        })
+        .ok_or_else(|| format!("événement {kind} absent au curseur du reçu"))
+}
+
+async fn execute_published_native_task(
+    run: &mut PreparedNativeRun,
+    config: &StoreConfig,
+    executable: &Path,
+) -> Result<(AttemptId, Sha256Digest), String> {
+    let assignment = assign_native_entry_task(run).await?;
+    let invocation = assignment.invocation;
+    let read_config = config.clone();
+    let (pool, token) =
+        tokio::task::spawn_blocking(move || native_turn_coordinates(&read_config, &assignment))
+            .await
+            .expect("lire les coordonnées du tour");
+    let unit = AdmissionUnit::Invocation(invocation);
+    let mut inputs = ExecutionSchedulingInputs::default();
+    inputs.budgets.insert(unit, Vec::new());
+    let turn = run
+        .daemon
+        .schedule_invocation_worker(pool, token, inputs, executable)
+        .await
+        .map_err(|error| format!("ordonnancement du worker : {error:?}"))?;
+    let InvocationWorkerStep::Admitted { admission, start } = turn else {
+        return Err(format!("invocation attendue {invocation}, décision {turn:?}"));
+    };
+    assert_eq!(admission.unit, unit);
+    let attempt = admission.attempt_id.expect("tentative réservée");
+    let (cursor, identity) =
+        start.map_err(|error| format!("démarrage du worker Rust : {error:?}"))?;
+    assert_eq!(cursor.stream_id, admission.event_cursor.stream_id);
+    assert!(cursor.sequence > admission.event_cursor.sequence);
+    assert!(identity.pid > 0);
+    let database = config.db_path.clone();
+    let digest = tokio::task::spawn_blocking(move || {
+        wait_for_native_output(&database, invocation, attempt)
+    })
+    .await
+    .expect("observer la référence de sortie de la tentative")
+    .ok_or_else(|| format!("aucun candidat pour l’invocation {invocation}, tentative {attempt}"))?;
+    Ok((attempt, digest))
+}
+
+fn native_turn_coordinates(
+    config: &StoreConfig,
+    assignment: &NativeAssignment,
+) -> (PoolId, AdmissionSnapshotToken) {
+    let db = Connection::open_with_flags(&config.db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .expect("lire la file du daemon");
+    // Un seul candidat dans cette fixture. Le port du daemon revalide le jeton et l’éligibilité.
+    let (pool, generation, epoch, inputs, observations, expiry) = db
+        .query_row(
+            "SELECT p.pool_id,d.authority_generation,d.daemon_epoch,s.revision,o.revision,
+                    (SELECT a.valid_until_ms FROM admission_eligibility_observations a
+                     JOIN evidence e USING(evidence_id) WHERE e.snapshot_ref=printf(
+                       'execution-eligibility:v1:%s:%s:%d:%s:%d:%d',?4,i.invocation_id,i.revision,
+                       d.authority_generation,d.daemon_epoch,s.revision)
+                     ORDER BY a.observation_seq DESC LIMIT 1)
+             FROM capacity_pools p, daemon_state d, admission_source_clock s, admission_observation_clock o,
+                  invocations i
+             WHERE p.pool_kind='execution' AND p.scope_key='global' AND p.unit='slot'
+               AND d.singleton=1 AND s.singleton=1 AND o.singleton=1
+               AND i.invocation_id=?1 AND i.task_id=?2 AND i.state='queued' AND i.effective_bundle_hash=?3
+               AND EXISTS(SELECT 1 FROM object_references WHERE owner_kind='task' AND owner_id=?2
+                   AND source_field GLOB 'effective_bundle/*' AND state='live' AND object_hash=?3)",
+            rusqlite::params![
+                assignment.invocation.to_string(),
+                assignment.task.to_string(),
+                assignment.bundle.as_prefixed_str(),
+                AdmissionUnit::Invocation(assignment.invocation).kind(),
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get::<_, Option<i64>>(5)?,
+                ))
+            },
+        )
+        .expect("invocation en file avec le bundle vivant de la tâche");
+    let now = config.clock.now_ms();
+    (
+        pool.parse().expect("pool global"),
+        AdmissionSnapshotToken {
+            authority_generation: generation.parse().expect("lignée courante"),
+            daemon_epoch: unleash_domain::DaemonEpoch::new(epoch),
+            inputs: Revision::new(inputs),
+            observations: Revision::new(observations),
+            valid_until: expiry.map(TimestampMs::new).filter(|t| *t > now),
+        },
+    )
+}
+
+fn wait_for_native_output(
+    database: &Path,
+    invocation: InvocationId,
+    attempt: AttemptId,
+) -> Option<Sha256Digest> {
+    let db = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .expect("observer la tentative dans le Store actif");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let hash: Option<String> = db
+            .query_row(
+                "SELECT r.object_hash FROM invocation_attempts a JOIN object_references r
+                 ON r.owner_kind='invocation_attempt' AND r.owner_id=a.attempt_id
+                 WHERE a.invocation_id=?1 AND a.attempt_id=?2 AND r.source_field='output_candidate'
+                   AND r.state='live'",
+                rusqlite::params![invocation.to_string(), attempt.to_string()],
+                |row| row.get(0),
+            )
+            .optional()
+            .expect("lire la référence du candidat");
+        if let Some(hash) = hash {
+            return Some(hash.parse().expect("empreinte du candidat"));
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
 }
 
 #[tokio::test]
