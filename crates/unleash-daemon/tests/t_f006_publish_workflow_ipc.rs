@@ -1210,14 +1210,32 @@ struct PreparedNativeRun {
 }
 
 async fn prepare_published_native_run(data: &Path, rendezvous: &Path) -> PreparedNativeRun {
-    prepare_published_native_contract(data, rendezvous, FixtureSkillContract::NativeJsonSha256(1))
-        .await
+    prepare_published_native_contract(
+        data,
+        rendezvous,
+        FixtureSkillContract::NativeJsonSha256(1),
+        None,
+    )
+    .await
+}
+
+async fn start_native_fixture_daemon(
+    config: DaemonConfig,
+    packaged_worker: Option<&Path>,
+) -> (DaemonHandle, UnleashClient) {
+    if let Some(executable) = packaged_worker {
+        // Le témoin rouge vérifie le paquet fourni avant le démarrage. Le daemon
+        // ne dispose pas encore d'un port de configuration pour cet exécutable.
+        assert!(executable.is_absolute() && executable.is_file());
+    }
+    start_fixture_daemon(config).await
 }
 
 async fn prepare_published_native_contract(
     data: &Path,
     rendezvous: &Path,
     entry_contract: FixtureSkillContract,
+    packaged_worker: Option<&Path>,
 ) -> PreparedNativeRun {
     let (config, fixture, report) =
         validate_native_publication(data, rendezvous, entry_contract).await;
@@ -1252,7 +1270,7 @@ async fn prepare_published_native_contract(
     .await
     .expect("relire les pins exacts du catalogue de validation");
 
-    let (daemon, mut client) = start_fixture_daemon(config.clone()).await;
+    let (daemon, mut client) = start_native_fixture_daemon(config.clone(), packaged_worker).await;
     let published = publish_and_derive(&mut client, &report, digest)
         .await
         .expect("PublishWorkflowVersion engage le workflow natif validé");
@@ -1477,24 +1495,87 @@ async fn t_f005_001_executes_the_pinned_native_skill_on_its_admitted_attempt() {
 
     let (attempt, digest) = outcome.expect("produire et attribuer la sortie du skill natif");
     tokio::task::spawn_blocking(move || {
-        // RFC 8785 des entrées base_snapshot et change_request de merge-only-workflow.json.
-        let expected =
-            br#"{"sha256":"sha256:abaa47f5ad3f64724ed045d310d2014af03eecd815771656b85c7f7d76d1accf"}"#;
         let store = UnleashStore::open(config).expect("rouvrir le Store de la tentative");
-        let retained = store
-            .read_invocation_output_candidate(attempt)
-            .expect("vérifier les octets du candidat dans le CAS")
-            .expect("candidat persistant pour cette tentative");
-        assert_eq!(retained.as_slice(), expected.as_slice());
-        assert_eq!(
-            digest.as_prefixed_str(),
-            "sha256:b2d683481d33f606056c6643e5256c6a2eb8ac721aa498bb757a43bdfbdbaff1"
-        );
-        assert_eq!(Sha256Digest::from_bytes(&retained), digest);
+        assert_retained_native_output(&store, attempt, digest);
         store.shutdown().expect("fermer le Store de relecture");
     })
     .await
     .expect("relire le candidat de sortie natif après arrêt");
+}
+
+// T-F005-001/009 / REQ-WF-001/009 / REQ-AGENT-005.
+#[tokio::test]
+#[ignore = "requires the packaged Rust worker via UNLEASH_TEST_AGENT_WORKER_BIN"]
+async fn t_f005_001_starts_the_worker_after_socket_assignment() {
+    let executable = PathBuf::from(
+        std::env::var_os("UNLEASH_TEST_AGENT_WORKER_BIN").expect("chemin du worker Rust du banc"),
+    );
+    let rendezvous = local_test_dir("f005-auto-rdv").expect("socket de fixture");
+    let data = local_test_dir("f005-auto-data").expect("données de fixture");
+    let store_config = fixture_store_config(data.path());
+    let mut run = prepare_published_native_contract(
+        data.path(),
+        rendezvous.path(),
+        FixtureSkillContract::NativeJsonSha256(1),
+        Some(&executable),
+    )
+    .await;
+    let assignment = assign_native_entry_task(&mut run)
+        .await
+        .expect("AssignTask");
+    let epoch = run.client.hello().daemon_epoch;
+    let outcome = observe_automatic_native_output(&run.client, &store_config, &assignment).await;
+    drop(run.client);
+    run.daemon
+        .shutdown_graceful("F005 avant le rejeu de l'affectation")
+        .await
+        .expect("arrêter le daemon après l'observation du worker");
+    drop(run.daemon);
+    let (attempt, digest) = outcome.expect("exécuter le skill natif après AssignTask sur le socket");
+
+    let (daemon, mut client) = start_native_fixture_daemon(run.config, Some(&executable)).await;
+    assert!(client.hello().daemon_epoch.as_u64() > epoch.as_u64());
+    let replay = client.send_command(&assignment.command).await;
+    drop(client);
+    daemon
+        .shutdown_graceful("F005 après le rejeu de l'affectation")
+        .await
+        .expect("arrêter le daemon après rejeu");
+    drop(daemon);
+    assert_eq!(replay.expect("rejouer AssignTask"), assignment.receipt);
+
+    tokio::task::spawn_blocking(move || {
+        let store = UnleashStore::open(store_config).expect("rouvrir le Store après le rejeu");
+        let invocation = store
+            .get_invocation_snapshot(assignment.invocation, Some(PROJECT), None, 0, 2)
+            .expect("relire l'invocation et ses tentatives")
+            .value;
+        assert_eq!(invocation.effective_bundle_hash, assignment.bundle);
+        assert_eq!(invocation.attempts.len(), 1);
+        let persisted = invocation.attempts.first().expect("tentative persistante");
+        assert_eq!(persisted.attempt_id, attempt);
+        assert_eq!(persisted.ordinal, 1);
+        assert_retained_native_output(&store, attempt, digest);
+        store.shutdown().expect("fermer le Store de relecture");
+    })
+    .await
+    .expect("relire l'unique tentative et son candidat après redémarrage et rejeu");
+}
+
+fn assert_retained_native_output(store: &UnleashStore, attempt: AttemptId, digest: Sha256Digest) {
+    // RFC 8785 des entrées base_snapshot et change_request de merge-only-workflow.json.
+    let expected =
+        br#"{"sha256":"sha256:abaa47f5ad3f64724ed045d310d2014af03eecd815771656b85c7f7d76d1accf"}"#;
+    let retained = store
+        .read_invocation_output_candidate(attempt)
+        .expect("vérifier les octets du candidat dans le CAS")
+        .expect("candidat persistant pour cette tentative");
+    assert_eq!(retained.as_slice(), expected.as_slice());
+    assert_eq!(
+        digest.as_prefixed_str(),
+        "sha256:b2d683481d33f606056c6643e5256c6a2eb8ac721aa498bb757a43bdfbdbaff1"
+    );
+    assert_eq!(Sha256Digest::from_bytes(&retained), digest);
 }
 
 // T-F005-001 / REQ-WF-001 / REQ-AGENT-005 — observer l’inventaire avant tout lancement.
@@ -1507,6 +1588,7 @@ async fn t_f005_001_attests_the_native_input_and_output_rules_before_admission()
         data.path(),
         rendezvous.path(),
         FixtureSkillContract::NativeInputAndOutput,
+        None,
     )
     .await;
     let assignment = assign_native_entry_task(&mut run)
@@ -1606,9 +1688,30 @@ struct NativeAssignment {
     invocation: InvocationId,
     revision: Revision,
     bundle: Sha256Digest,
+    command: CommandEnvelope,
+    receipt: CommandReceipt,
 }
 
 impl PreparedNativeRun {
+    fn command_envelope(
+        &self,
+        id: u128,
+        verb: &str,
+        aggregate_id: Uuid,
+        expected_revision: Revision,
+        payload: Value,
+    ) -> CommandEnvelope {
+        CommandEnvelope {
+            request_id: RequestId::from_u128(id),
+            command_id: CommandId::from_u128(id),
+            command_type: verb.to_owned(),
+            aggregate_id,
+            expected_revision,
+            payload: fixture_payload(payload),
+            ..self.create.clone()
+        }
+    }
+
     async fn command(
         &mut self,
         id: u128,
@@ -1617,16 +1720,9 @@ impl PreparedNativeRun {
         expected_revision: Revision,
         payload: Value,
     ) -> Result<CommandReceipt, String> {
+        let command = self.command_envelope(id, verb, aggregate_id, expected_revision, payload);
         self.client
-            .send_command(&CommandEnvelope {
-                request_id: RequestId::from_u128(id),
-                command_id: CommandId::from_u128(id),
-                command_type: verb.to_owned(),
-                aggregate_id,
-                expected_revision,
-                payload: fixture_payload(payload),
-                ..self.create.clone()
-            })
+            .send_command(&command)
             .await
             .map_err(|error| format!("{verb}: {error:?}"))
     }
@@ -1743,15 +1839,18 @@ async fn assign_native_entry_task(run: &mut PreparedNativeRun) -> Result<NativeA
         .await?;
     assert_eq!(created.state, ReceiptState::Completed);
     configure_native_assignment_policy(run).await?;
+    let command = run.command_envelope(
+        0x69e2,
+        "AssignTask",
+        task,
+        Revision::new(1),
+        json!({"agent_id": agent}),
+    );
     let assigned = run
-        .command(
-            0x69e2,
-            "AssignTask",
-            task,
-            Revision::new(1),
-            json!({"agent_id": agent}),
-        )
-        .await?;
+        .client
+        .send_command(&command)
+        .await
+        .map_err(|error| format!("AssignTask: {error:?}"))?;
     assert_eq!(assigned.state, ReceiptState::Accepted);
     let invocation: InvocationId = assigned
         .result_ref
@@ -1784,7 +1883,73 @@ async fn assign_native_entry_task(run: &mut PreparedNativeRun) -> Result<NativeA
         invocation,
         revision: queued.aggregate_revision,
         bundle,
+        command,
+        receipt: assigned,
     })
+}
+
+async fn observe_automatic_native_output(
+    client: &UnleashClient,
+    config: &StoreConfig,
+    assignment: &NativeAssignment,
+) -> Result<(AttemptId, Sha256Digest), String> {
+    let invocation = assignment.invocation;
+    let attempt = tokio::time::timeout(
+        Duration::from_secs(5),
+        started_native_attempt(client, assignment),
+    )
+    .await
+    .map_err(|_| {
+        format!("AssignTask n'a lancé aucune tentative native dans les 5 s ({invocation})")
+    })??;
+    let digest = await_native_output(config, invocation, attempt).await?;
+    Ok((attempt, digest))
+}
+
+async fn started_native_attempt(
+    client: &UnleashClient,
+    assignment: &NativeAssignment,
+) -> Result<AttemptId, String> {
+    let cursor = assignment.receipt.event_cursor;
+    let invocation = assignment.invocation.as_uuid();
+    let mut stream = client
+        .subscribe_events(&SubscribeEventsRequest {
+            stream_id: cursor.stream_id,
+            after_sequence: cursor.sequence,
+            project_id: Some(PROJECT),
+            aggregate_id: Some(invocation),
+            batch_limit: 16,
+        })
+        .await
+        .map_err(|error| format!("suivre la tentative IPC : {error:?}"))?;
+    while let Some(frame) = stream
+        .next_frame()
+        .await
+        .map_err(|error| format!("lire la tentative IPC : {error:?}"))?
+    {
+        let SubscribeEventsFrame::Events { events, .. } = frame else {
+            return Err("le flux exige une resynchronisation avant le démarrage".to_owned());
+        };
+        if let Some(started) = events
+            .into_iter()
+            .find(|event| event.event_type == "InvocationStarted" && event.aggregate_id == invocation)
+        {
+            let pid = started
+                .payload
+                .get("process_identity")
+                .and_then(|identity| identity.get("pid"))
+                .and_then(Value::as_u64);
+            assert!(pid.is_some_and(|pid| pid > 0));
+            return started
+                .payload
+                .get("attempt_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "InvocationStarted n'a pas d'identité de tentative".to_owned())?
+                .parse()
+                .map_err(|error| format!("identité de tentative invalide : {error}"));
+        }
+    }
+    Err("le flux IPC est fermé avant le démarrage".to_owned())
 }
 
 async fn native_receipt_event(
@@ -1863,15 +2028,22 @@ async fn execute_published_native_task(
     assert_eq!(cursor.stream_id, admission.event_cursor.stream_id);
     assert!(cursor.sequence > admission.event_cursor.sequence);
     assert!(identity.pid > 0);
-    let database = config.db_path.clone();
-    let digest =
-        tokio::task::spawn_blocking(move || wait_for_native_output(&database, invocation, attempt))
-            .await
-            .expect("observer la référence de sortie de la tentative")
-            .ok_or_else(|| {
-                format!("aucun candidat pour l’invocation {invocation}, tentative {attempt}")
-            })?;
+    let digest = await_native_output(config, invocation, attempt).await?;
     Ok((attempt, digest))
+}
+
+async fn await_native_output(
+    config: &StoreConfig,
+    invocation: InvocationId,
+    attempt: AttemptId,
+) -> Result<Sha256Digest, String> {
+    let database = config.db_path.clone();
+    tokio::task::spawn_blocking(move || wait_for_native_output(&database, invocation, attempt))
+        .await
+        .expect("observer la référence de sortie de la tentative")
+        .ok_or_else(|| {
+            format!("aucun candidat pour l’invocation {invocation}, tentative {attempt}")
+        })
 }
 
 fn wait_for_native_turn_coordinates(
@@ -2052,6 +2224,7 @@ async fn t_f008_006_persists_entry_rule_verdict_on_start_run() {
         data.path(),
         rendezvous.path(),
         FixtureSkillContract::NativeInputAndOutput,
+        None,
     )
     .await;
     let run = RunId::from_uuid(create.aggregate_id);
