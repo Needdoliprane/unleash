@@ -2,15 +2,18 @@
 //!
 //! The adapter owns one server session and uses a persisted writer epoch. Its schema
 //! and operations cover only this transaction and its typed readback.
+//! Each operation has a five-second monotonic I/O budget. An interrupted operation
+//! leaves the session unavailable until it is closed.
 
 mod command;
 mod projection;
 mod schema;
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use sqlx::mysql::MySqlConnectOptions;
 use sqlx::{Connection, MySqlConnection};
+use tokio::time::{Instant, timeout, timeout_at};
 use unleash_domain::{
     ActorId, AuthorityGeneration, CommandId, ProjectId, Sequence, StreamId, TimestampMs,
 };
@@ -20,6 +23,8 @@ use crate::{
     CommitCommandRequest, CommitOutcome, CutpointObserver, ProjectRecord, ReadEventsOutcome,
     ReceiptInspectionOutcome, SnapshotProjection, StoreCutpoint, StoreError,
 };
+
+const IO_BUDGET: Duration = Duration::from_secs(5);
 
 /// One experimental writer session over a dedicated `MySQL` 8.4 fixture schema.
 pub struct MySqlProjectStore {
@@ -36,6 +41,18 @@ enum WriterState {
     CommitUnknown(CommandId),
 }
 
+impl WriterState {
+    fn ensure_ready(&self) -> Result<(), StoreError> {
+        match *self {
+            Self::Ready => Ok(()),
+            Self::Unavailable => Err(unavailable("session indisponible")),
+            Self::CommitUnknown(command_id) => {
+                Err(StoreError::CommandCommitOutcomeUnknown { command_id })
+            }
+        }
+    }
+}
+
 impl MySqlProjectStore {
     /// Connects with TLS identity verification and acquires the schema's writer lock.
     ///
@@ -46,7 +63,9 @@ impl MySqlProjectStore {
         options: MySqlConnectOptions,
         cutpoints: Arc<dyn CutpointObserver>,
     ) -> Result<Self, StoreError> {
-        let (connection, lock_name, epoch) = schema::open(options).await?;
+        let (connection, lock_name, epoch) = timeout(IO_BUDGET, schema::open(options))
+            .await
+            .map_err(|_| unavailable("délai de connexion et de qualification dépassé"))??;
         Ok(Self {
             connection,
             lock_name,
@@ -62,9 +81,9 @@ impl MySqlProjectStore {
     ///
     /// Returns a storage error if the session cannot be closed cleanly.
     pub async fn shutdown(self) -> Result<(), StoreError> {
-        self.connection
-            .close()
+        timeout(IO_BUDGET, self.connection.close())
             .await
+            .map_err(|_| unavailable("délai de fermeture de session dépassé"))?
             .map_err(|_| unavailable("fermeture de session"))
     }
 
@@ -74,7 +93,13 @@ impl MySqlProjectStore {
     ///
     /// Returns a storage error if the ledger state cannot be read.
     pub async fn active_authority_generation(&mut self) -> Result<AuthorityGeneration, StoreError> {
-        Ok(read_state(&mut self.connection, false).await?.authority_generation)
+        let state = read_with_deadline(
+            &mut self.writer_state,
+            "délai de lecture de l'autorité dépassé",
+            read_state(&mut self.connection, false),
+        )
+        .await?;
+        Ok(state.authority_generation)
     }
 
     /// Commits a single `CreateProject` decision or returns its retained receipt on exact replay.
@@ -88,54 +113,64 @@ impl MySqlProjectStore {
         &mut self,
         request: CommitCommandRequest,
     ) -> Result<CommitOutcome, StoreError> {
-        match self.writer_state {
-            WriterState::Ready => {}
-            WriterState::Unavailable => return Err(unavailable("writer indisponible")),
-            WriterState::CommitUnknown(command_id) => {
-                return Err(StoreError::CommandCommitOutcomeUnknown { command_id });
-            }
-        }
+        self.writer_state.ensure_ready()?;
         let params = command::CreateProject::validate(&request)?;
         self.cutpoints.hit(StoreCutpoint::C0BeforeCommandTx)?;
         let command_id = request.envelope.command_id;
         let (cutpoints, lock_name, epoch) = (&self.cutpoints, self.lock_name.as_str(), self.epoch);
-        let mut tx = self
-            .connection
-            .begin()
-            .await
-            .map_err(|_| unavailable("ouverture de transaction"))?;
-        let applied = async {
-            let state = lock_state(&mut tx, lock_name, epoch).await?;
-            let outcome = command::apply(&mut tx, &state, &request, &params).await?;
-            cutpoints.hit(StoreCutpoint::C1BeforeCommandCommit)?;
-            Ok::<_, StoreError>(outcome)
-        }
+        let deadline = Instant::now() + IO_BUDGET;
+        // Cancellation can leave the session mid-transaction even during BEGIN.
+        self.writer_state = WriterState::Unavailable;
+        let result = timeout_at(deadline, async {
+            let mut tx = self
+                .connection
+                .begin()
+                .await
+                .map_err(|_| unavailable("ouverture de transaction"))?;
+            let applied = async {
+                let state = lock_state(&mut tx, lock_name, epoch).await?;
+                let outcome = command::apply(&mut tx, &state, &request, &params).await?;
+                cutpoints.hit(StoreCutpoint::C1BeforeCommandCommit)?;
+                Ok::<_, StoreError>(outcome)
+            }
+            .await;
+            let outcome = match applied {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    tx.rollback()
+                        .await
+                        .map_err(|_| unavailable("annulation de transaction"))?;
+                    self.writer_state = WriterState::Ready;
+                    return Err(error);
+                }
+            };
+            if Instant::now() >= deadline {
+                return Err(unavailable("délai de transaction dépassé avant engagement"));
+            }
+            if matches!(outcome, CommitOutcome::Committed(_)) {
+                self.writer_state = WriterState::CommitUnknown(command_id);
+                tx.commit()
+                    .await
+                    .map_err(|_| StoreError::CommandCommitOutcomeUnknown { command_id })?;
+            } else {
+                tx.commit()
+                    .await
+                    .map_err(|_| unavailable("fermeture du rejeu"))?;
+            }
+            self.writer_state = WriterState::Ready;
+            cutpoints.hit(StoreCutpoint::C2AfterCommandCommit)?;
+            Ok(outcome)
+        })
         .await;
         drop(request);
-        let outcome = match applied {
-            Ok(outcome) => outcome,
-            Err(error) => {
-                self.writer_state = WriterState::Unavailable;
-                tx.rollback()
-                    .await
-                    .map_err(|_| unavailable("annulation de transaction"))?;
-                self.writer_state = WriterState::Ready;
-                return Err(error);
+        result.map_err(|_| match self.writer_state {
+            WriterState::CommitUnknown(command_id) => {
+                StoreError::CommandCommitOutcomeUnknown { command_id }
             }
-        };
-        if matches!(outcome, CommitOutcome::Committed(_)) {
-            self.writer_state = WriterState::CommitUnknown(command_id);
-            tx.commit()
-                .await
-                .map_err(|_| StoreError::CommandCommitOutcomeUnknown { command_id })?;
-            self.writer_state = WriterState::Ready;
-        } else {
-            tx.commit()
-                .await
-                .map_err(|_| unavailable("fermeture du rejeu"))?;
-        }
-        self.cutpoints.hit(StoreCutpoint::C2AfterCommandCommit)?;
-        Ok(outcome)
+            WriterState::Ready | WriterState::Unavailable => {
+                unavailable("délai de transaction dépassé")
+            }
+        })?
     }
 
     /// Inspects the command receipt for the exact actor and command.
@@ -148,7 +183,12 @@ impl MySqlProjectStore {
         actor: &ActorId,
         id: CommandId,
     ) -> Result<ReceiptInspectionOutcome, StoreError> {
-        projection::inspect_receipt(&mut self.connection, actor, id).await
+        read_with_deadline(
+            &mut self.writer_state,
+            "délai de lecture du reçu dépassé",
+            projection::inspect_receipt(&mut self.connection, actor, id),
+        )
+        .await
     }
 
     /// Reads a project's projection and the journal watermark in one snapshot.
@@ -160,7 +200,12 @@ impl MySqlProjectStore {
         &mut self,
         id: ProjectId,
     ) -> Result<SnapshotProjection<ProjectRecord>, StoreError> {
-        projection::get_project(&mut self.connection, id).await
+        read_with_deadline(
+            &mut self.writer_state,
+            "délai de lecture du projet dépassé",
+            projection::get_project(&mut self.connection, id),
+        )
+        .await
     }
 
     /// Reads a page of the retained journal for the requested stream and cursor.
@@ -175,9 +220,29 @@ impl MySqlProjectStore {
         limit: u32,
         cursor_recorded_at: Option<TimestampMs>,
     ) -> Result<ReadEventsOutcome, StoreError> {
-        projection::read_events(&mut self.connection, stream, after, limit, cursor_recorded_at)
-            .await
+        read_with_deadline(
+            &mut self.writer_state,
+            "délai de lecture du journal dépassé",
+            projection::read_events(&mut self.connection, stream, after, limit, cursor_recorded_at),
+        )
+        .await
     }
+}
+
+async fn read_with_deadline<T>(
+    writer_state: &mut WriterState,
+    deadline_error: &str,
+    read: impl Future<Output = Result<T, StoreError>>,
+) -> Result<T, StoreError> {
+    writer_state.ensure_ready()?;
+    *writer_state = WriterState::Unavailable;
+    let result = timeout(IO_BUDGET, read)
+        .await
+        .map_err(|_| unavailable(deadline_error))?;
+    if !matches!(result, Err(StoreError::StorageUnavailable(_))) {
+        *writer_state = WriterState::Ready;
+    }
+    result
 }
 
 struct LedgerState {
@@ -232,4 +297,25 @@ async fn lock_state(
 
 fn unavailable(operation: &str) -> StoreError {
     StoreError::StorageUnavailable(format!("MySQL {operation}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{future::pending, time::Duration};
+
+    use tokio::time::timeout;
+
+    use super::{StoreError, WriterState, read_with_deadline};
+
+    #[tokio::test]
+    async fn cancelled_read_leaves_the_session_unavailable() {
+        let mut state = WriterState::Ready;
+        let read = read_with_deadline(
+            &mut state,
+            "délai de fixture dépassé",
+            pending::<Result<(), StoreError>>(),
+        );
+        assert!(timeout(Duration::ZERO, read).await.is_err());
+        assert!(matches!(state, WriterState::Unavailable));
+    }
 }
