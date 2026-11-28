@@ -31,8 +31,8 @@ use unleash_protocol::{
 };
 use unleash_store::{
     AcquireLeaseRequest, AggregateKind, BudgetScopeType, CommandMutation, CommitCommandRequest,
-    EventAppendSpec, INVENTORY_OBSERVER_PRINCIPAL, ReadEventsOutcome, SqliteBuildPolicy, StoreConfig,
-    StoreError, UnleashStore, WriteCriticality,
+    EventAppendSpec, INVENTORY_OBSERVER_PRINCIPAL, ReadEventsOutcome, SqliteBuildPolicy,
+    StoreConfig, StoreError, UnleashStore, WriteCriticality,
 };
 use unleash_testkit::{DeterministicIdGenerator, local_test_dir};
 
