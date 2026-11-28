@@ -657,17 +657,26 @@ async fn t_f009_005_reads_retained_discovery_receipt_in_blocks()
         bytes == retained,
         "les octets relus diffèrent du fichier conservé"
     );
-    let receipt: Value = serde_json::from_slice(&bytes)?;
-    assert!(
-        canonicalize_to_vec(&receipt)? == bytes,
-        "préimage RFC 8785 attendue"
-    );
-    assert_eq!(receipt.get("receipt_id"), Some(&json!(receipt_id)));
-    assert_eq!(receipt.get("query_ids"), Some(&json!([query_id])));
+    assert_canonical_discovery_receipt(&bytes, receipt_id, query_id)?;
     drop(client);
     daemon
         .shutdown_graceful("F009 artefact intégral relu")
         .await?;
+    Ok(())
+}
+
+fn assert_canonical_discovery_receipt(
+    bytes: &[u8],
+    receipt_id: Uuid,
+    query_id: Uuid,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let receipt: Value = serde_json::from_slice(bytes)?;
+    assert!(
+        canonicalize_to_vec(&receipt)?.as_slice() == bytes,
+        "préimage RFC 8785 attendue"
+    );
+    assert_eq!(receipt.get("receipt_id"), Some(&json!(receipt_id)));
+    assert_eq!(receipt.get("query_ids"), Some(&json!([query_id])));
     Ok(())
 }
 
