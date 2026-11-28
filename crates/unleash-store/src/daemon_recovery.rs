@@ -16,6 +16,13 @@ use crate::{
     terminal_allocations::recover_undispatched_terminal_releases_tx,
 };
 
+mod classification;
+mod invocations;
+mod system_events;
+
+pub use classification::RecoveryProcessVerdict;
+pub use system_events::insert_system_event_tx;
+
 const RECOVERY_STARTED_EVENT: &str = "DaemonRecoveryStarted";
 const RECOVERY_READY_EVENT: &str = "DaemonReady";
 
@@ -120,6 +127,46 @@ impl UnleashStore {
         })
     }
 
+    /// Classifie la reprise puis engage son mode final et les événements dans
+    /// le writer unique. Les verdicts de processus proviennent d'une observation
+    /// faite avant la transaction.
+    ///
+    /// # Errors
+    /// Retourne une erreur si la classification, la transition ou sa
+    /// persistance échoue.
+    pub fn finish_daemon_recovery(
+        &self,
+        previous_mode: DaemonMode,
+        started_event_id: Uuid,
+        process_verdicts: Vec<(String, RecoveryProcessVerdict)>,
+    ) -> Result<(DaemonStateRow, Vec<EventEnvelope>), StoreError> {
+        let config = self.config().clone();
+        let ready_event_id = config.id_generator.new_uuid();
+
+        self.execute_in_writer_tx(WriteCriticality::Critical, move |tx, now_ms| {
+            let row = read_daemon_state_tx(tx)?;
+            let mut events = classification::classify_recovery_tx(
+                tx,
+                &config,
+                &row,
+                started_event_id,
+                process_verdicts,
+                now_ms,
+            )?;
+            let (row, completed) = Self::finish_daemon_recovery_tx(
+                tx,
+                &config,
+                row,
+                previous_mode,
+                ready_event_id,
+                started_event_id,
+                now_ms,
+            )?;
+            events.extend(completed);
+            Ok((row, events))
+        })
+    }
+
     /// Termine la récupération dans la transaction de classification en cours.
     /// Prend l'état lu dans cette transaction et retourne l'état résultant
     /// ainsi que les événements dans leur ordre d'insertion.
@@ -127,7 +174,7 @@ impl UnleashStore {
     /// # Errors
     /// Retourne une erreur si la transition ou la persistance échoue. L'appelant
     /// doit propager cette erreur pour annuler la transaction de classification.
-    pub fn finish_daemon_recovery_tx(
+    fn finish_daemon_recovery_tx(
         tx: &Transaction<'_>,
         config: &StoreConfig,
         mut row: DaemonStateRow,

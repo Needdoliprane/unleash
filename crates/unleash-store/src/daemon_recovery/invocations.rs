@@ -4,8 +4,9 @@ use rusqlite::{Transaction, named_params, params};
 use serde_json::json;
 use unleash_domain::{Revision, TimestampMs};
 use unleash_protocol::{EventCausationKind, EventEnvelope, Sensitivity};
-use unleash_store::{DaemonStateRow, StoreConfig, StoreError};
 use uuid::Uuid;
+
+use crate::{DaemonStateRow, StoreConfig, StoreError};
 
 use super::insert_system_event_tx;
 
