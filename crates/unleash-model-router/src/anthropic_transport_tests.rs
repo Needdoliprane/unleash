@@ -232,7 +232,7 @@ impl BrokerJournalPort for Journal {
         Box::pin(async move {
             if matches!(entry, BrokerJournalEntry::Observation { .. }) {
                 match self.mode {
-                    JournalMode::RejectObservation => return Err(BrokerJournalError),
+                    JournalMode::RejectObservation => return Err(BrokerJournalError::Unconfirmed),
                     JournalMode::DelayObservation => {
                         self.entered.notify_one();
                         self.release.notified().await;

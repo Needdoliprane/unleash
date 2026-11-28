@@ -456,7 +456,7 @@ impl BrokerJournalPort for ServiceEvaluationJournal {
             let expected_revision = match phase {
                 BrokerPhase::Authorizing { .. } => Revision::INITIAL,
                 BrokerPhase::Authorization { .. } => Revision::new(1),
-                _ => return Err(BrokerJournalError),
+                _ => return Err(BrokerJournalError::Unconfirmed),
             };
             let request = BrokerPhaseRequest {
                 authority_generation: intent.lineage_fence.authority_generation,
@@ -471,10 +471,10 @@ impl BrokerJournalPort for ServiceEvaluationJournal {
                 store.commit_provider_service_launch_broker_phase(&envelope, &caller, request)
                     .map_err(|error| {
                         tracing::warn!(code = %error.error_code(), "Provider service evaluation was not persisted");
-                        BrokerJournalError
+                        BrokerJournalError::Unconfirmed
                     })
                     .map(|_| ())
-            }).await.map_err(|_| BrokerJournalError)?
+            }).await.map_err(|_| BrokerJournalError::Unconfirmed)?
         })
     }
 }

@@ -407,6 +407,7 @@ impl UnleashStore {
     ///
     /// # Errors
     /// Refuse les divergences, autorités périmées et tout dispatch déjà durable.
+    /// Un échec de notification après commit retourne [`StoreError::CutpointInjected`].
     pub fn commit_broker_phase(
         &self,
         request: crate::BrokerPhaseRequest,
@@ -424,8 +425,16 @@ impl UnleashStore {
             true,
             move |tx, now| crate::broker_writer::commit_phase_tx(tx, &config, now, &request),
         )?;
-        if let Some(point) = cutpoint {
-            self.config.cutpoints.hit(point)?;
+        if let Some(point) = cutpoint
+            && let Err(error) = self.config.cutpoints.hit(point)
+        {
+            return Err(match error {
+                injected @ StoreError::CutpointInjected { .. } => injected,
+                _ => StoreError::CutpointInjected {
+                    cutpoint: format!("{point:?}"),
+                    message: "échec de notification de la phase après commit".to_owned(),
+                },
+            });
         }
         Ok(committed)
     }

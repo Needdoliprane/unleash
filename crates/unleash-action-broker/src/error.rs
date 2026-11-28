@@ -327,6 +327,10 @@ pub enum ActionBrokerError {
         terminal_immutable: bool,
     },
 
+    /// Preuve de démarrage absente ou inapplicable (`ContractViolation/EVIDENCE_UNAVAILABLE`).
+    #[error("Invocation start evidence unavailable")]
+    InvocationStartEvidenceUnavailable,
+
     /// Ressource introuvable ou masquée (`NotFoundOrHidden`).
     #[error("Ressource introuvable ou masquée : {resource}")]
     NotFound {
@@ -406,6 +410,7 @@ impl ActionBrokerError {
                 terminal_immutable: false,
                 ..
             } => Some(ReasonCode::ContractRejected),
+            Self::InvocationStartEvidenceUnavailable => Some(ReasonCode::EvidenceUnavailable),
             Self::ModelCallsForbidden { .. } => Some(ReasonCode::ModelCallsForbidden),
             Self::DataLocalityViolation { .. } => Some(ReasonCode::DataLocalityViolation),
             Self::RevisionConflict { .. }

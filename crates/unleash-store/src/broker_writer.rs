@@ -1,4 +1,6 @@
 //! Writer du journal broker. Aucun appel Guard, exécuteur ou I/O externe dans ces transactions.
+mod model_invocation;
+
 use crate::broker_phases::{
     BROKER_PHASE_SCHEMA_VERSION, BrokerActionSnapshot, BrokerAuthorizationCause,
     BrokerAuthorizationDecision, BrokerAuthorizationOutcome, BrokerCause, BrokerEvaluation,
@@ -119,10 +121,6 @@ pub(crate) fn read_intent(conn: &Connection, action: ActionId) -> Result<BrokerI
     serde_json::from_str(&encoded).map_err(|_| invalid("intention broker durable illisible"))
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "Validation du manifeste complet et de ses champs d’autorité sans dépendance vers le broker"
-)]
 pub(crate) fn validate_manifest(intent: &BrokerIntent) -> Result<(), StoreError> {
     const KEYS: &[&str] = &[
         "action_id",
@@ -147,23 +145,7 @@ pub(crate) fn validate_manifest(intent: &BrokerIntent) -> Result<(), StoreError>
     {
         return Err(invalid("manifeste broker ou digest invalide"));
     }
-    let ActionOrigin::ControlPlane {
-        control_principal_id,
-    } = &intent.origin
-    else {
-        return Err(invalid(
-            "producteur invocation/replay et parents non qualifiés",
-        ));
-    };
-    if control_principal_id != &intent.principal_id {
-        return Err(invalid("principal broker divergent"));
-    }
-    let cause_ref = match intent.cause {
-        BrokerCause::CommandReceipt { receipt_id } => format!("receipt:{receipt_id}"),
-        BrokerCause::Event { event_id } => format!("event:{event_id}"),
-        BrokerCause::Timer { .. } => return Err(invalid("producteur timer non qualifié")),
-    };
-    let expected_subject = json!({"kind":"control_plane","principal_id":intent.principal_id,"cause_ref":cause_ref,"invocation_id":null,"attempt_id":null,"replay_worker_id":null,"agent_id":null,"mission_id":null,"role_version":null});
+    let expected_subject = expected_subject(intent)?;
     // Les métadonnées d'autorité doivent être exactement celles du manifeste haché.
     for (key, value) in [
         ("action_id", json!(intent.action_id)),
@@ -229,13 +211,51 @@ pub(crate) fn validate_manifest(intent: &BrokerIntent) -> Result<(), StoreError>
     Ok(())
 }
 
+fn expected_subject(intent: &BrokerIntent) -> Result<Value, StoreError> {
+    match &intent.origin {
+        ActionOrigin::ControlPlane {
+            control_principal_id,
+        } => {
+            if control_principal_id != &intent.principal_id {
+                return Err(invalid("principal broker divergent"));
+            }
+            let cause_ref = match intent.cause {
+                BrokerCause::CommandReceipt { receipt_id } => format!("receipt:{receipt_id}"),
+                BrokerCause::Event { event_id } => format!("event:{event_id}"),
+                BrokerCause::Timer { .. } => return Err(invalid("producteur timer non qualifié")),
+            };
+            Ok(json!({
+                "kind": "control_plane",
+                "principal_id": intent.principal_id,
+                "cause_ref": cause_ref,
+                "invocation_id": null,
+                "attempt_id": null,
+                "replay_worker_id": null,
+                "agent_id": null,
+                "mission_id": null,
+                "role_version": null
+            }))
+        }
+        ActionOrigin::Invocation {
+            invocation_id,
+            attempt_id,
+        } => model_invocation::expected_subject(intent, *invocation_id, *attempt_id),
+        ActionOrigin::Replay { .. } => Err(invalid(
+            "producteur invocation/replay et parents non qualifiés",
+        )),
+    }
+}
+
 fn validate_live_intent(
     tx: &Transaction<'_>,
     daemon: &DaemonStateRow,
     now: TimestampMs,
     intent: &BrokerIntent,
 ) -> Result<(), StoreError> {
-    validate_live_intent_for_phase(tx, daemon, now, intent, false, None)
+    if matches!(intent.origin, ActionOrigin::Invocation { .. }) {
+        return Err(invalid("dispatch d'invocation non qualifié"));
+    }
+    validate_live_intent_for_phase(tx, daemon, now, intent, false, None).map(|_| ())
 }
 
 fn validate_service_intent(
@@ -258,7 +278,7 @@ fn validate_live_intent_for_phase(
     intent: &BrokerIntent,
     connect_authorized: bool,
     service_launch: Option<&crate::provider_service_launch::ServiceLaunchPhaseAccess>,
-) -> Result<(), StoreError> {
+) -> Result<Option<model_invocation::RunningInvocation>, StoreError> {
     validate_service_intent(tx, daemon, intent, service_launch)?;
     crate::backup_requests::validate_backup_intent_tx(tx, daemon, intent)?;
     if !connect_authorized && !crate::provider_probe_connect::validate_intent(tx, daemon, intent)? {
@@ -272,7 +292,8 @@ fn validate_live_intent_for_phase(
     }
     if intent.lineage_fence.authority_generation != daemon.authority_generation
         || intent.lineage_fence.epoch != daemon.daemon_epoch
-        || intent.lineage_fence.fence != Fence::new(0)
+        || (matches!(intent.origin, ActionOrigin::ControlPlane { .. })
+            && intent.lineage_fence.fence != Fence::new(0))
     {
         return Err(StoreError::StaleFence {
             message: "lignée/epoch/fence de contrôle divergent".to_owned(),
@@ -315,6 +336,22 @@ fn validate_live_intent_for_phase(
         )?;
     }
     ensure_scope_not_frozen_tx(tx, intent.project_id, None, None)?;
+    if let ActionOrigin::Invocation {
+        invocation_id,
+        attempt_id,
+    } = intent.origin
+    {
+        return model_invocation::validate_running(
+            tx,
+            daemon,
+            now,
+            intent,
+            &actor,
+            invocation_id,
+            attempt_id,
+        )
+        .map(Some);
+    }
     let scope: i64 = if let Some(project) = intent.project_id {
         tx.query_row(
             "SELECT revision FROM projects WHERE project_id=?1 AND state='active'",
@@ -330,6 +367,16 @@ fn validate_live_intent_for_phase(
     if scope != integer(intent.scope_revision.as_u64())? {
         return Err(invalid("révision du scope broker périmée"));
     }
+    validate_control_cause(tx, daemon, intent, &actor)?;
+    Ok(None)
+}
+
+fn validate_control_cause(
+    tx: &Transaction<'_>,
+    daemon: &DaemonStateRow,
+    intent: &BrokerIntent,
+    actor: &str,
+) -> Result<(), StoreError> {
     let valid_cause = match intent.cause {
         BrokerCause::CommandReceipt { receipt_id } => tx.query_row(
             "SELECT COUNT(*) FROM command_receipts c WHERE receipt_id=?1 AND actor_id=?2
@@ -862,10 +909,18 @@ fn commit_phase_tx_inner(
     if intent_digest(&request.phase) != intent.intent_digest {
         return Err(invalid("digest intention broker divergent"));
     }
+    if matches!(intent.origin, ActionOrigin::Invocation { .. })
+        && matches!(
+            request.phase,
+            BrokerPhase::Dispatch { .. } | BrokerPhase::Observation { .. }
+        )
+    {
+        return Err(invalid("dispatch et observation d'invocation non qualifiés"));
+    }
     let mut transport_completion = None;
     let (state, event_name, extra) = match &request.phase {
         BrokerPhase::Authorizing { .. } => {
-            validate_live_intent_for_phase(
+            let running = validate_live_intent_for_phase(
                 tx,
                 &daemon,
                 now,
@@ -892,7 +947,11 @@ fn commit_phase_tx_inner(
                 if request.evaluation.previous_evaluation_id.is_some() {
                     return Err(invalid("prédécesseur inattendu pour première évaluation"));
                 }
-                tx.execute("INSERT INTO actions (action_id,origin_kind,control_principal_id,action_type,payload_hash,policy_revision,authority_generation,daemon_epoch,fence,state,reconcile_strategy,revision,created_at_ms,project_id,scope_key) VALUES (?1,'control_plane',?2,?3,?4,?5,?6,?7,0,'authorizing',?8,?9,?10,?11,?12)",params![action.to_string(),intent.principal_id.as_str(),intent.manifest.get("verb").and_then(Value::as_str),intent.payload_digest.as_prefixed_str(),integer(intent.policy_revision.as_u64())?,daemon.authority_generation.to_string(),integer(daemon.daemon_epoch.as_u64())?,intent.reconcile_strategy.to_string(),integer(revision.as_u64())?,now.as_i64(),intent.project_id.map(|p|p.to_string()),intent.project_id.map_or_else(||"global".to_owned(),|p|p.to_string())]).map_err(StoreError::from_rusqlite)?;
+                if let Some(running) = running {
+                    running.insert_action(tx, &intent, revision, now)?;
+                } else {
+                    tx.execute("INSERT INTO actions (action_id,origin_kind,control_principal_id,action_type,payload_hash,policy_revision,authority_generation,daemon_epoch,fence,state,reconcile_strategy,revision,created_at_ms,project_id,scope_key) VALUES (?1,'control_plane',?2,?3,?4,?5,?6,?7,0,'authorizing',?8,?9,?10,?11,?12)",params![action.to_string(),intent.principal_id.as_str(),intent.manifest.get("verb").and_then(Value::as_str),intent.payload_digest.as_prefixed_str(),integer(intent.policy_revision.as_u64())?,daemon.authority_generation.to_string(),integer(daemon.daemon_epoch.as_u64())?,intent.reconcile_strategy.to_string(),integer(revision.as_u64())?,now.as_i64(),intent.project_id.map(|p|p.to_string()),intent.project_id.map_or_else(||"global".to_owned(),|p|p.to_string())]).map_err(StoreError::from_rusqlite)?;
+                }
                 tx.execute("INSERT INTO broker_intents (action_id,intent_digest,intent_json,created_at_ms) VALUES (?1,?2,?3,?4)",params![action.to_string(),intent.intent_digest.as_prefixed_str(),serde_json::to_string(&intent)?,now.as_i64()]).map_err(StoreError::from_rusqlite)?;
                 1
             };
@@ -908,7 +967,7 @@ fn commit_phase_tx_inner(
                 .as_ref()
                 .ok_or_else(|| invalid("action broker absente"))?;
             require_current_evaluation(tx, current, request.evaluation)?;
-            validate_live_intent_for_phase(
+            let _ = validate_live_intent_for_phase(
                 tx,
                 &daemon,
                 now,
@@ -1014,7 +1073,7 @@ fn commit_phase_tx_inner(
             {
                 return Err(invalid("dispatch sans état autorisé/fence exact"));
             }
-            validate_live_intent_for_phase(
+            let _ = validate_live_intent_for_phase(
                 tx,
                 &daemon,
                 now,

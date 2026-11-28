@@ -91,14 +91,14 @@ impl ConnectJournal {
             .checked_sub(state.store.config().clock.now_ms().as_i64())
             .and_then(|n| u64::try_from(n).ok())
             .filter(|n| *n > 0)
-            .ok_or(BrokerJournalError)?;
+            .ok_or(BrokerJournalError::Unconfirmed)?;
         // Subscribe before reading durable inputs; a wakeup is never permission.
         let mut changes = state.subscriptions.observe_internal();
         let mut draining = state.drain_started_tx.subscribe();
         tokio::time::timeout(Duration::from_millis(remaining), async {
             loop {
                 if *state.drain_started_tx.borrow() {
-                    return Err(BrokerJournalError);
+                    return Err(BrokerJournalError::Unconfirmed);
                 }
                 let store = Arc::clone(&state.store);
                 let claim = Arc::clone(&self.claim);
@@ -156,8 +156,8 @@ impl ConnectJournal {
                     Ok(None)
                 })
                 .await
-                .map_err(|_| BrokerJournalError)?
-                .map_err(|_| BrokerJournalError)?;
+                .map_err(|_| BrokerJournalError::Unconfirmed)?
+                .map_err(|_| BrokerJournalError::Unconfirmed)?;
                 if let Some(cursor) = result {
                     publish_committed_events_ordered(
                         state,
@@ -171,7 +171,7 @@ impl ConnectJournal {
                 if self
                     .continuation
                     .lock()
-                    .map_err(|_| BrokerJournalError)?
+                    .map_err(|_| BrokerJournalError::Unconfirmed)?
                     .is_some()
                 {
                     return Ok(());
@@ -181,13 +181,13 @@ impl ConnectJournal {
                 // this original owner alive until its deadline, blocking drain.
                 tokio::select! {
                     biased;
-                    _=draining.changed()=>return Err(BrokerJournalError),
-                    notification=changes.changed()=>notification.map_err(|()|BrokerJournalError)?,
+                    _=draining.changed()=>return Err(BrokerJournalError::Unconfirmed),
+                    notification=changes.changed()=>notification.map_err(|()|BrokerJournalError::Unconfirmed)?,
                 }
             }
         })
         .await
-        .map_err(|_| BrokerJournalError)?
+        .map_err(|_| BrokerJournalError::Unconfirmed)?
     }
 }
 
@@ -296,7 +296,7 @@ impl BrokerJournalPort for ConnectJournal {
         entry: &'a BrokerJournalEntry,
     ) -> BoxFuture<'a, Result<(), BrokerJournalError>> {
         Box::pin(async move {
-            let state = self.runtime.upgrade().ok_or(BrokerJournalError)?;
+            let state = self.runtime.upgrade().ok_or(BrokerJournalError::Unconfirmed)?;
             let (evaluation, intent, phase) =
                 project(entry, self.claim.verb()).inspect_err(|_| {
                     tracing::warn!(stage = "broker_projection", "Connect journal refused");
@@ -314,7 +314,7 @@ impl BrokerJournalPort for ConnectJournal {
                     .and_then(serde_json::Value::as_str)
                     != Some(self.claim.verb())
             {
-                return Err(BrokerJournalError);
+                return Err(BrokerJournalError::Unconfirmed);
             }
             let authorizing = matches!(&phase, unleash_store::BrokerPhase::Authorizing { .. });
             let store = Arc::clone(&state.store);
@@ -372,8 +372,8 @@ impl BrokerJournalPort for ConnectJournal {
                 .await;
             }
             result
-                .map_err(|_| {tracing::warn!(phase=phase_name,stage="phase_writer_task","Connect journal refused");BrokerJournalError})?
-                .map_err(|error| {tracing::warn!(phase=phase_name,stage="phase_writer",probe_id=%self.claim.context().probe_id,code=%error.error_code(),reason=?error.reason_code(),refusal=closed_refusal(&error),"Connect journal refused");BrokerJournalError})?;
+                .map_err(|_| {tracing::warn!(phase=phase_name,stage="phase_writer_task","Connect journal refused");BrokerJournalError::Unconfirmed})?
+                .map_err(|error| {tracing::warn!(phase=phase_name,stage="phase_writer",probe_id=%self.claim.context().probe_id,code=%error.error_code(),reason=?error.reason_code(),refusal=closed_refusal(&error),"Connect journal refused");BrokerJournalError::Unconfirmed})?;
             if authorizing {
                 self.await_admission(&state).await.inspect_err(|_| {
                     tracing::warn!(stage = "v008_gate", "Connect journal refused");

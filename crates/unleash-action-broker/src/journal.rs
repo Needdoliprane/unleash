@@ -121,10 +121,17 @@ pub enum BrokerJournalEntry {
     },
 }
 
-/// Failure to durably commit a broker phase. Details must already exclude secrets.
+/// Result of a failed broker journal append. Error text is closed and excludes secrets.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("Broker journal unavailable")]
-pub struct BrokerJournalError;
+pub enum BrokerJournalError {
+    /// The adapter could not confirm this phase. Retain its exact identity for recovery.
+    #[error("Broker journal unavailable")]
+    Unconfirmed,
+    /// The invocation start evidence was unavailable at the adapter's pre-write check
+    /// for an authorization phase.
+    #[error("Invocation start evidence unavailable")]
+    InvocationStartEvidenceUnavailable,
+}
 
 /// Store port. `Ok` means the phase and its causal event are durably committed atomically.
 ///
@@ -164,6 +171,8 @@ pub trait BrokerJournalPort: Send + Sync {
 
     /// Atomically persist the phase. An error prevents any following secret resolution/dispatch;
     /// an observation error after dispatch leaves an uncertain action for recovery.
+    /// [`BrokerJournalError::InvocationStartEvidenceUnavailable`] requires a verified refusal
+    /// before the phase writes. An error after commit returns [`BrokerJournalError::Unconfirmed`].
     fn append<'a>(
         &'a self,
         entry: &'a BrokerJournalEntry,
