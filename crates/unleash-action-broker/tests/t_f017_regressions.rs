@@ -153,7 +153,10 @@ impl BrokerJournalPort for StrictEvaluationJournal {
             if !self.recover_initial_evaluation {
                 return Ok(None);
             }
-            let committed = self.committed.lock().map_err(|_| BrokerJournalError)?;
+            let committed = self
+                .committed
+                .lock()
+                .map_err(|_| BrokerJournalError::Unconfirmed)?;
             match committed.as_slice() {
                 [] => Ok(None),
                 [BrokerJournalEntry::Authorizing { evaluation, intent }]
@@ -164,7 +167,7 @@ impl BrokerJournalPort for StrictEvaluationJournal {
                         intent: intent.clone(),
                     }))
                 }
-                _ => Err(BrokerJournalError),
+                _ => Err(BrokerJournalError::Unconfirmed),
             }
         })
     }
