@@ -215,8 +215,10 @@ async fn drive_native_scheduler(
                 plans,
                 may_refresh_evidence,
             })) if Some(token) != deferred => (pool, token, plans, may_refresh_evidence),
-            Ok(Ok(NativeInvocationTurn::SnapshotExpired))
-            | Ok(Err(StoreError::RevisionConflict { .. })) => continue,
+            Ok(
+                Ok(NativeInvocationTurn::SnapshotExpired)
+                | Err(StoreError::RevisionConflict { .. }),
+            ) => continue,
             Ok(Ok(_)) => return None,
             Ok(Err(error)) => {
                 tracing::warn!(code = %error.error_code(), "Native scheduling snapshot unavailable");
