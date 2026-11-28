@@ -300,7 +300,10 @@ fn t_f006_004_compile_contract_output_types_follow_the_last_sequence_child() {
             let draft =
                 merge_only_with_completion_guard(json!({"op": op, "path": path, "value": 7}));
             let result = compile_workflow(&draft, &catalogue).map(|_| ());
-            assert!(result.is_ok(), "garde entière {op} à {path}, reçu {result:?}");
+            assert!(
+                result.is_ok(),
+                "garde entière {op} à {path}, reçu {result:?}"
+            );
         }
 
         let draft =

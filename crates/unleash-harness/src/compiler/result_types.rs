@@ -32,10 +32,9 @@ impl ResultOutputType {
             Guard::Lt { .. } | Guard::Lte { .. } | Guard::Gt { .. } | Guard::Gte { .. } => {
                 self == Self::Integer
             }
-            Guard::Exists { .. }
-            | Guard::All { .. }
-            | Guard::Any { .. }
-            | Guard::Not { .. } => true,
+            Guard::Exists { .. } | Guard::All { .. } | Guard::Any { .. } | Guard::Not { .. } => {
+                true
+            }
         }
     }
 
