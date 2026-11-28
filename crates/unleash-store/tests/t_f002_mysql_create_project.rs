@@ -21,9 +21,9 @@ use unleash_protocol::{
 };
 use unleash_store::mysql::MySqlProjectStore;
 use unleash_store::{
-    AggregateKind, CommandMutation, CommitCommandRequest, CommitOutcome, CutpointObserver,
-    DaemonStateRow, EventAppendSpec, NoopCutpointObserver, ReadEventsOutcome,
-    ReceiptInspectionOutcome, StoreCutpoint, StoreError,
+    AggregateKind, CONNECT_OBSERVER_PRINCIPAL, CommandMutation, CommitCommandRequest,
+    CommitOutcome, CutpointObserver, DaemonStateRow, EventAppendSpec, INVENTORY_OBSERVER_PRINCIPAL,
+    NoopCutpointObserver, ReadEventsOutcome, ReceiptInspectionOutcome, StoreCutpoint, StoreError,
 };
 
 struct LoseCommitReply;
@@ -204,6 +204,170 @@ async fn t_f002_mysql_store_rejects_parallel_writer() {
         original_journal
     );
     successor.shutdown().await.unwrap();
+}
+
+/// T-F002-001 / AC-F002-001 / REQ-PERSIST-001.
+#[tokio::test]
+#[ignore = "requires a disposable TLS-enabled MySQL 8.4 fixture"]
+async fn t_f002_mysql_daemon_principals_are_atomic() {
+    const FIXTURE_PRINCIPAL: &str = "system:fixture-inventory-collision";
+    const FIXTURE_CREATED_AT_MS: i64 = 1_700_000_000_000;
+
+    let options = fixture_options();
+    let mut store = MySqlProjectStore::connect(options.clone(), Arc::new(NoopCutpointObserver))
+        .await
+        .unwrap();
+    let mut fixture = MySqlConnection::connect_with(&options)
+        .await
+        .unwrap_or_else(|_| panic!("failed to connect to the principals fixture"));
+    let owner_uid = store
+        .daemon_state()
+        .await
+        .unwrap()
+        .owner_uid
+        .wrapping_add(1);
+    let owner = sqlx::query("UPDATE mysql_project_ledger SET owner_uid = ? WHERE singleton = 1")
+        .bind(owner_uid)
+        .execute(&mut fixture)
+        .await
+        .unwrap_or_else(|_| panic!("failed to set the principals fixture owner"));
+    assert_eq!(owner.rows_affected(), 1);
+    let initial_state = store.daemon_state().await.unwrap();
+    assert_eq!(initial_state.owner_uid, owner_uid);
+    let seeded = sqlx::query(
+        "INSERT INTO principals (principal_id, principal_kind, actor_id, state, created_at_ms)
+         VALUES (?, 'system', ?, 'active', ?)",
+    )
+    .bind(FIXTURE_PRINCIPAL)
+    .bind(INVENTORY_OBSERVER_PRINCIPAL)
+    .bind(FIXTURE_CREATED_AT_MS)
+    .execute(&mut fixture)
+    .await
+    .unwrap_or_else(|_| panic!("failed to seed the principals fixture"));
+    assert_eq!(seeded.rows_affected(), 1);
+    let initial_principals = vec![(
+        FIXTURE_PRINCIPAL.to_owned(),
+        "system".to_owned(),
+        INVENTORY_OBSERVER_PRINCIPAL.to_owned(),
+        "active".to_owned(),
+        FIXTURE_CREATED_AT_MS,
+    )];
+    assert_eq!(
+        read_fixture_principals(&mut fixture).await,
+        initial_principals
+    );
+
+    let refused = store.initialize_daemon_principals().await;
+    assert!(
+        matches!(refused, Err(StoreError::InvariantViolation(_))),
+        "expected an inventory actor collision, got {refused:?}"
+    );
+    assert_eq!(
+        read_fixture_principals(&mut fixture).await,
+        initial_principals
+    );
+    assert_principal_initialization_preserves_recovery(&mut store, &initial_state).await;
+
+    let removed = sqlx::query("DELETE FROM principals WHERE principal_id = ? AND actor_id = ?")
+        .bind(FIXTURE_PRINCIPAL)
+        .bind(INVENTORY_OBSERVER_PRINCIPAL)
+        .execute(&mut fixture)
+        .await
+        .unwrap_or_else(|_| panic!("failed to remove the principals fixture row"));
+    assert_eq!(removed.rows_affected(), 1);
+    store.initialize_daemon_principals().await.unwrap();
+    let mut initialized = read_fixture_principals(&mut fixture).await;
+    assert_initialized_principals(&initialized, initial_state.owner_uid);
+
+    let deactivated = sqlx::query(
+        "UPDATE principals SET state = 'inactive', created_at_ms = ? WHERE principal_id = ?",
+    )
+    .bind(FIXTURE_CREATED_AT_MS)
+    .bind(CONNECT_OBSERVER_PRINCIPAL)
+    .execute(&mut fixture)
+    .await
+    .unwrap_or_else(|_| panic!("failed to update the principals fixture"));
+    assert_eq!(deactivated.rows_affected(), 1);
+    let observer = initialized
+        .iter_mut()
+        .find(|(id, ..)| id == CONNECT_OBSERVER_PRINCIPAL)
+        .unwrap();
+    observer.3 = "inactive".to_owned();
+    observer.4 = FIXTURE_CREATED_AT_MS;
+    store.shutdown().await.unwrap();
+
+    let mut reopened = MySqlProjectStore::connect(options, Arc::new(NoopCutpointObserver))
+        .await
+        .unwrap();
+    assert_eq!(read_fixture_principals(&mut fixture).await, initialized);
+    reopened.initialize_daemon_principals().await.unwrap();
+    assert_eq!(read_fixture_principals(&mut fixture).await, initialized);
+    assert_principal_initialization_preserves_recovery(&mut reopened, &initial_state).await;
+    reopened.shutdown().await.unwrap();
+    fixture
+        .close()
+        .await
+        .unwrap_or_else(|_| panic!("failed to close the principals fixture"));
+}
+
+type FixturePrincipalRow = (String, String, String, String, i64);
+
+async fn read_fixture_principals(connection: &mut MySqlConnection) -> Vec<FixturePrincipalRow> {
+    sqlx::query_as(
+        "SELECT principal_id, principal_kind, actor_id, state, created_at_ms
+         FROM principals ORDER BY principal_id",
+    )
+    .fetch_all(connection)
+    .await
+    .unwrap_or_else(|_| panic!("failed to read the principals fixture"))
+}
+
+fn assert_initialized_principals(rows: &[FixturePrincipalRow], owner_uid: u32) {
+    let local = format!("uid:{owner_uid}");
+    let identities: Vec<_> = rows
+        .iter()
+        .map(|(id, kind, actor, state, _)| {
+            (id.as_str(), kind.as_str(), actor.as_str(), state.as_str())
+        })
+        .collect();
+    assert_eq!(
+        identities,
+        [
+            (
+                CONNECT_OBSERVER_PRINCIPAL,
+                "system",
+                CONNECT_OBSERVER_PRINCIPAL,
+                "active",
+            ),
+            (
+                INVENTORY_OBSERVER_PRINCIPAL,
+                "system",
+                INVENTORY_OBSERVER_PRINCIPAL,
+                "active",
+            ),
+            (local.as_str(), "user", local.as_str(), "active"),
+        ]
+    );
+    let created_at_ms = rows.first().unwrap().4;
+    assert!(rows.iter().all(|row| row.4 == created_at_ms));
+}
+
+async fn assert_principal_initialization_preserves_recovery(
+    store: &mut MySqlProjectStore,
+    initial_state: &DaemonStateRow,
+) {
+    assert_eq!(&store.daemon_state().await.unwrap(), initial_state);
+    let cursor = EventCursor::new(initial_state.stream_id, Sequence::new(0));
+    assert_eq!(
+        store
+            .read_events(cursor.stream_id, cursor.sequence, 3, None)
+            .await
+            .unwrap(),
+        ReadEventsOutcome::Events {
+            events: Vec::new(),
+            cursor,
+        }
+    );
 }
 
 #[tokio::test]

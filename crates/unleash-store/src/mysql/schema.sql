@@ -16,6 +16,14 @@ CREATE TABLE mysql_project_ledger (
     daemon_started_at_ms BIGINT NOT NULL
 ) ENGINE = InnoDB DEFAULT CHARACTER SET utf8mb4;
 
+CREATE TABLE principals (
+    principal_id VARCHAR(255) PRIMARY KEY,
+    principal_kind VARCHAR(16) NOT NULL CHECK (principal_kind IN ('user', 'service', 'agent', 'system')),
+    actor_id VARCHAR(255) NOT NULL UNIQUE,
+    state VARCHAR(16) NOT NULL DEFAULT 'active',
+    created_at_ms BIGINT NOT NULL
+) ENGINE = InnoDB DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin;
+
 CREATE TABLE projects (
     project_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
     name LONGTEXT NOT NULL,
