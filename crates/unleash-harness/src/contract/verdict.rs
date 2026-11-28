@@ -63,12 +63,41 @@ pub struct CompletionVerdict<'a> {
 }
 
 /// Agrège les résultats déjà évalués des règles applicables à la clôture.
+///
+/// Un échec obligatoire prime sur les résultats inconnus. En l'absence d'échec,
+/// la politique `Fail` fait échouer la clôture tout en conservant le verdict
+/// `Unknown`.
 #[must_use]
 pub fn evaluate_completion(rules: &[RuleResult]) -> CompletionVerdict<'_> {
-    // Corps provisoire pour le témoin rouge T-F008-006.
+    let mut status = VerdictStatus::Pass;
+    let mut completion = CompletionDecision::Allowed;
+
+    for rule in rules {
+        if rule.severity == RuleSeverity::Informational {
+            continue;
+        }
+
+        match rule.status {
+            VerdictStatus::Pass => {}
+            VerdictStatus::Fail => {
+                status = VerdictStatus::Fail;
+                completion = CompletionDecision::Failed;
+                break;
+            }
+            VerdictStatus::Unknown => {
+                status = VerdictStatus::Unknown;
+                if rule.on_unknown == OnUnknown::Fail {
+                    completion = CompletionDecision::Failed;
+                } else if completion == CompletionDecision::Allowed {
+                    completion = CompletionDecision::NeedEvidence;
+                }
+            }
+        }
+    }
+
     CompletionVerdict {
-        status: VerdictStatus::Pass,
-        completion: CompletionDecision::Allowed,
+        status,
+        completion,
         rule_results: rules,
     }
 }
