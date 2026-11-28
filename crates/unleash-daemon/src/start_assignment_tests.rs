@@ -41,6 +41,12 @@ const FIXTURE_SKILL: &str = "skill.fixture";
 const LOCAL_CHECK_SKILL: &str = "skill.fixture.local-check";
 const UNATTESTED_ROLE: &str = "role.fixture.unattested";
 const UNATTESTED_WORKFLOW: &str = "workflow.fixture.unattested";
+const COMPANION_RUN: RunId = RunId::from_u128(0x5f03_0080);
+
+enum CompanionWorkflow {
+    LocalCheck,
+    Unattested,
+}
 
 fn seed(
     mut config: StoreConfig,
@@ -354,16 +360,16 @@ async fn assignment_route(
     config: DaemonConfig,
     skill_id: &'static str,
 ) -> Route {
-    assignment_route_with_unattested(policy_id, config, skill_id, false)
+    assignment_route_with_companion(policy_id, config, skill_id, None)
         .await
         .0
 }
 
-async fn assignment_route_with_unattested(
+async fn assignment_route_with_companion(
     policy_id: Option<&'static str>,
     mut config: DaemonConfig,
     skill_id: &'static str,
-    include_unattested: bool,
+    companion: Option<CompanionWorkflow>,
 ) -> (Route, Option<CommandEnvelope>) {
     let data = unleash_testkit::local_test_dir("f003-bundle-data").unwrap();
     let rendezvous = unleash_testkit::local_test_dir("f003-bundle-rdv").unwrap();
@@ -374,6 +380,7 @@ async fn assignment_route_with_unattested(
     if let Some(clock) = &config.store_overrides.clock {
         seed_config.clock = Arc::clone(clock);
     }
+    let include_unattested = matches!(companion, Some(CompanionWorkflow::Unattested));
     let (mut create, caller, unattested) = tokio::task::spawn_blocking(move || {
         seed(seed_config, policy_id, skill_id, include_unattested)
     })
@@ -384,19 +391,21 @@ async fn assignment_route_with_unattested(
     start_fixture_run(&mut client, &create, 0x5985).await;
     configure_profile(&mut client, &create, PROFILE, 0).await;
     let assign = prepare_task_assignment(&daemon, &mut client, &create, WORKER, 0x5987).await;
-    let older = if let Some(digest) = unattested {
+    let older = if companion.is_some() {
         let mut older_run = command(
             &create,
             0x5f03_0080,
             "CreateRun",
-            Uuid::from_u128(0x5f03_0080),
+            COMPANION_RUN.as_uuid(),
             0,
             Value::Object(create.payload.clone()),
         );
-        older_run.payload.insert(
-            "source".to_owned(),
-            json!({"kind":"workflow_version","id":UNATTESTED_WORKFLOW,"version":1,"digest":digest}),
-        );
+        if let Some(digest) = unattested {
+            older_run.payload.insert(
+                "source".to_owned(),
+                json!({"kind":"workflow_version","id":UNATTESTED_WORKFLOW,"version":1,"digest":digest}),
+            );
+        }
         start_fixture_run(&mut client, &older_run, 0x5f03_0081).await;
         Some(
             prepare_task_assignment(
@@ -1647,23 +1656,18 @@ async fn pinned_policy_route(policy: &'static str, first: u128) -> (Route, Comma
 }
 
 async fn local_check_admission_route() -> Route {
-    local_check_admission_with_unattested(DaemonConfig::default(), false)
+    local_check_admission_with_companion(DaemonConfig::default(), None)
         .await
         .0
 }
 
-async fn local_check_admission_with_unattested(
+async fn local_check_admission_with_companion(
     config: DaemonConfig,
-    include_unattested: bool,
+    companion: Option<CompanionWorkflow>,
 ) -> (Route, Option<CommandEnvelope>) {
     const POLICY: &str = "policy.local-check-admission";
-    let (mut route, unattested) = assignment_route_with_unattested(
-        Some(POLICY),
-        config,
-        LOCAL_CHECK_SKILL,
-        include_unattested,
-    )
-    .await;
+    let (mut route, older) =
+        assignment_route_with_companion(Some(POLICY), config, LOCAL_CHECK_SKILL, companion).await;
     let preferred = configured_profile_reference(&mut route.client, &route.assign, PROFILE).await;
     select_assignment_profile(&mut route, 0x5f03_0070, 0, &preferred).await;
     publish_policy_version(
@@ -1681,7 +1685,7 @@ async fn local_check_admission_with_unattested(
     )
     .await;
     configure_profile(&mut route.client, &route.assign, PROFILE, 1).await;
-    (route, unattested)
+    (route, older)
 }
 
 fn invocation_query(id: u128, project: ProjectId, invocation: &str) -> QueryEnvelope {
@@ -2944,12 +2948,22 @@ async fn t_f003_005_daemon_turn_refuses_unattested_empty_effect_budget() {
     );
 }
 
-// T-F003-005 — Une affectation sans inventaire ne doit pas bloquer la suivante.
-#[tokio::test]
-async fn t_f003_005_daemon_turn_skips_unattested_assignment_for_ready_assignment() {
-    use crate::execution_scheduler::ExecutionSchedulingInputs;
+struct QueuedAssignmentObservation {
+    invocation: InvocationId,
+    evidence: Uuid,
+    bundle_hash: String,
+}
+
+struct ObservedAssignmentPair {
+    route: Route,
+    older: QueuedAssignmentObservation,
+    ready: QueuedAssignmentObservation,
+    snapshot: unleash_store::ExecutionAdmissionSnapshot,
+}
+
+async fn observed_assignment_pair(companion: CompanionWorkflow) -> ObservedAssignmentPair {
     use unleash_domain::AdmissionClass;
-    use unleash_store::{AdmissionOutcome, AdmissionUnit};
+    use unleash_store::AdmissionUnit;
 
     let clock = unleash_testkit::ManualClock::default();
     let config = DaemonConfig {
@@ -2959,7 +2973,8 @@ async fn t_f003_005_daemon_turn_skips_unattested_assignment_for_ready_assignment
         },
         ..DaemonConfig::default()
     };
-    let (mut route, older_command) = local_check_admission_with_unattested(config, true).await;
+    let (mut route, older_command) =
+        local_check_admission_with_companion(config, Some(companion)).await;
     let (older, older_projection) =
         commit_queued_assignment(&mut route, older_command.unwrap(), 0x5f03_0085).await;
     clock.advance_ms(1);
@@ -2971,7 +2986,6 @@ async fn t_f003_005_daemon_turn_skips_unattested_assignment_for_ready_assignment
     let older_unit = AdmissionUnit::Invocation(older);
     let ready_unit = AdmissionUnit::Invocation(ready);
     let before = queued_observation_snapshot(&route.daemon, older).await;
-    let pool = before.pool.pool_id;
     let observed_store = Arc::clone(&route.daemon.test_runtime_state().store);
     let snapshot = tokio::task::spawn_blocking(move || {
         let after_older = observe_queued_assignment(&observed_store, &before, older);
@@ -3006,18 +3020,130 @@ async fn t_f003_005_daemon_turn_skips_unattested_assignment_for_ready_assignment
     assert_eq!(snapshot.pool.current_occupation, 0);
     assert!(snapshot.pool.effective_limit > 0);
 
-    let older_evidence = first.eligibility_evidence.unwrap();
-    let ready_evidence = second.eligibility_evidence.unwrap();
-    let proof = eligibility_document(&route.daemon, &snapshot, older, older_evidence).await;
-    assert_eq!(proof["invocation_id"], json!(older));
-    assert_eq!(
-        proof["effective_bundle_hash"],
-        older_projection["effective_bundle_hash"]
-    );
-    assert!(proof.get("billable_effects").is_none());
-    let ready_bundle = ready_projection["effective_bundle_hash"].as_str().unwrap();
-    assert_empty_effect_observation(&route, &snapshot, ready, ready_evidence, ready_bundle).await;
+    ObservedAssignmentPair {
+        route,
+        older: QueuedAssignmentObservation {
+            invocation: older,
+            evidence: first.eligibility_evidence.unwrap(),
+            bundle_hash: older_projection["effective_bundle_hash"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        },
+        ready: QueuedAssignmentObservation {
+            invocation: ready,
+            evidence: second.eligibility_evidence.unwrap(),
+            bundle_hash: ready_projection["effective_bundle_hash"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        },
+        snapshot,
+    }
+}
 
+// T-F003-005 — Une affectation sans inventaire ne doit pas bloquer la suivante.
+#[tokio::test]
+async fn t_f003_005_daemon_turn_skips_unattested_assignment_for_ready_assignment() {
+    let ObservedAssignmentPair {
+        route,
+        older,
+        ready,
+        snapshot,
+    } = observed_assignment_pair(CompanionWorkflow::Unattested).await;
+    let proof =
+        eligibility_document(&route.daemon, &snapshot, older.invocation, older.evidence).await;
+    assert_eq!(proof["invocation_id"], json!(older.invocation));
+    assert_eq!(proof["effective_bundle_hash"], json!(older.bundle_hash));
+    assert!(proof.get("billable_effects").is_none());
+    assert_empty_effect_observation(
+        &route,
+        &snapshot,
+        ready.invocation,
+        ready.evidence,
+        &ready.bundle_hash,
+    )
+    .await;
+    assert_pair_admission(route, &snapshot, older.invocation, &ready).await;
+}
+
+// T-F003-005 — Retirer un manifeste invalide l'admission de son seul propriétaire.
+#[tokio::test]
+async fn t_f003_005_daemon_turn_skips_assignment_with_retired_plan_reference() {
+    let ObservedAssignmentPair {
+        route,
+        older,
+        ready,
+        snapshot: before,
+    } = observed_assignment_pair(CompanionWorkflow::LocalCheck).await;
+    for assignment in [&older, &ready] {
+        assert_empty_effect_observation(
+            &route,
+            &before,
+            assignment.invocation,
+            assignment.evidence,
+            &assignment.bundle_hash,
+        )
+        .await;
+    }
+    retire_companion_plan_reference(&route.daemon).await;
+    let after = queued_observation_snapshot(&route.daemon, older.invocation).await;
+    assert_eq!(after.token, before.token);
+    assert_eq!(after.queued, before.queued);
+    assert_pair_admission(route, &after, older.invocation, &ready).await;
+}
+
+async fn retire_companion_plan_reference(daemon: &DaemonHandle) {
+    let store = Arc::clone(&daemon.test_runtime_state().store);
+    tokio::task::spawn_blocking(move || {
+        // CreateRun does not expose the producer handle for its manifest reference.
+        let (retired, ready_hash) = store
+            .execute_in_writer_tx(WriteCriticality::Normal, |db, _| {
+                let live_plan = |run: RunId| -> rusqlite::Result<(String, String)> {
+                    db.query_row(
+                        "SELECT r.reference_id, w.effective_bundle_hash FROM workflow_runs w
+                         JOIN object_references r
+                           ON r.owner_kind='workflow_run' AND r.owner_id=w.run_id
+                          AND r.source_field='effective_bundle_hash' AND r.state='live'
+                          AND r.object_hash=w.effective_bundle_hash
+                         JOIN object_records o ON o.object_hash=r.object_hash AND o.state='live'
+                         WHERE w.run_id=?1",
+                        [run.to_string()],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                };
+                let (older_ref, older_hash) = live_plan(COMPANION_RUN)?;
+                let ready = live_plan(workflow_run::RUN)?;
+                let retired = db.execute(
+                    "UPDATE object_references
+                     SET state='tombstone', tombstone_reason='run plan reference retired'
+                     WHERE reference_id=?1 AND owner_kind='workflow_run' AND owner_id=?2
+                       AND source_field='effective_bundle_hash' AND object_hash=?3 AND state='live'",
+                    rusqlite::params![older_ref, COMPANION_RUN.to_string(), older_hash],
+                )?;
+                assert_eq!(live_plan(workflow_run::RUN)?, ready);
+                Ok((retired, ready.1))
+            })
+            .unwrap();
+        assert_eq!(retired, 1);
+        drop(store.read_verified_object_bytes(ready_hash.parse().unwrap()).unwrap());
+    })
+    .await
+    .unwrap();
+}
+
+async fn assert_pair_admission(
+    route: Route,
+    snapshot: &unleash_store::ExecutionAdmissionSnapshot,
+    older: InvocationId,
+    ready: &QueuedAssignmentObservation,
+) {
+    use crate::execution_scheduler::ExecutionSchedulingInputs;
+    use unleash_store::{AdmissionOutcome, AdmissionUnit};
+
+    let pool = snapshot.pool.pool_id;
+    let older_unit = AdmissionUnit::Invocation(older);
+    let ready_unit = AdmissionUnit::Invocation(ready.invocation);
     let mut inputs = ExecutionSchedulingInputs::default();
     inputs.budgets.insert(older_unit, Vec::new());
     inputs.budgets.insert(ready_unit, Vec::new());
@@ -3031,10 +3157,12 @@ async fn t_f003_005_daemon_turn_skips_unattested_assignment_for_ready_assignment
     };
     assert_eq!(commit.unit, ready_unit);
     let store = Arc::clone(&route.daemon.test_runtime_state().store);
-    let payload = admitted_invocation_event_payload(Arc::clone(&store), ready, pool, &commit).await;
-    assert_eq!(payload["eligibility_evidence_id"], json!(ready_evidence));
+    let payload =
+        admitted_invocation_event_payload(Arc::clone(&store), ready.invocation, pool, &commit)
+            .await;
+    assert_eq!(payload["eligibility_evidence_id"], json!(ready.evidence));
     assert_eq!(payload["lease_id"], json!(commit.lease.lease_id));
-    assert_skipped_assignment_resources(store, older, ready, pool, &commit).await;
+    assert_skipped_assignment_resources(store, older, ready.invocation, pool, &commit).await;
     finish(route).await;
 }
 

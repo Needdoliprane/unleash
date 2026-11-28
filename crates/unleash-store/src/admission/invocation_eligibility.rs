@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use unleash_domain::{
     AdmissionClass, AuthorityGeneration, DaemonEpoch, DaemonMode, DataLocality, InvocationId,
-    ProjectId, Revision, Sha256Digest, TimestampMs,
+    ProjectId, Revision, RunId, Sha256Digest, TimestampMs,
 };
 use unleash_protocol::{
     ProviderAuthentication, ProviderPricing, ReasonCode, canonical_sha256, canonicalize_to_vec,
@@ -34,7 +34,9 @@ use crate::{
     policies_secrets::{SubjectKind, ensure_subject_not_blocked_tx},
     role_model_policy::retained_bundle_policy_is_active,
     task_assignment::{configured_profile, read_document},
-    workflow_run_plan::{RunManifestTarget, VersionRef, load_run_manifest_bounded},
+    workflow_run_plan::{
+        RunManifestTarget, VersionRef, load_run_manifest_bounded, require_run_manifest,
+    },
 };
 
 /// Principal registered by the daemon for assignment eligibility observations.
@@ -839,7 +841,7 @@ fn retained_observation_digest(
 struct PreparedInventory {
     evidence: Uuid,
     digest: Option<Sha256Digest>,
-    attested: bool,
+    run_manifest: Option<(RunId, Sha256Digest)>,
 }
 
 /// Inventory declarations read from the retained observations of a scheduling turn.
@@ -886,16 +888,16 @@ impl ScheduledAssignmentInventories {
                 continue;
             };
             let digest = retained_observation_digest(conn, current.evidence, &binding)?;
-            let attested = match digest {
-                Some(hash) => observed_inventory(conn, config, &daemon, invocation, hash)?,
-                None => false,
+            let run_manifest = match digest {
+                Some(hash) => observed_run_manifest(conn, config, &daemon, invocation, hash)?,
+                None => None,
             };
             inventories.insert(
                 invocation,
                 PreparedInventory {
                     evidence: current.evidence,
                     digest,
-                    attested,
+                    run_manifest,
                 },
             );
         }
@@ -942,12 +944,15 @@ impl ScheduledAssignmentInventories {
             if prepared.evidence != evidence || prepared.digest != digest {
                 return Err(unavailable_inventory());
             }
-            if !prepared.attested {
-                candidate.eligibility_evidence = None;
-                candidate.eligibility_valid_until = None;
-                candidate.urgency = AdmissionUrgency::Ordinary;
-                excluded = true;
+            if let Some((run, hash)) = prepared.run_manifest
+                && available_artifact(require_run_manifest(tx, &run.to_string(), hash))?.is_some()
+            {
+                continue;
             }
+            candidate.eligibility_evidence = None;
+            candidate.eligibility_valid_until = None;
+            candidate.urgency = AdmissionUrgency::Ordinary;
+            excluded = true;
         }
         Ok(excluded
             && !snapshot.queued.iter().any(|candidate| {
@@ -956,31 +961,35 @@ impl ScheduledAssignmentInventories {
     }
 }
 
-fn observed_inventory(
+fn observed_run_manifest(
     conn: &Connection,
     config: &StoreConfig,
     daemon: &DaemonStateRow,
     invocation: InvocationId,
     digest: Sha256Digest,
-) -> Result<bool, StoreError> {
+) -> Result<Option<(RunId, Sha256Digest)>, StoreError> {
     let Some(document) = inventory_document(conn, config, digest)? else {
-        return Ok(false);
+        return Ok(None);
     };
     let Some(effects) = document
         .get("effect_documents")
         .and_then(|value| EffectDocuments::deserialize(value).ok())
     else {
-        return Ok(false);
+        return Ok(None);
     };
     let Some(pins) = assignment_pins(conn, daemon, invocation)? else {
-        return Ok(false);
+        return Ok(None);
     };
     let expected = pins.observation(
         (daemon.authority_generation, daemon.daemon_epoch),
         invocation,
         Some(&effects),
     );
-    Ok(document == expected)
+    if document != expected || pins.effects.plan_hash.parse().ok() != Some(effects.run_plan) {
+        return Ok(None);
+    }
+    let run = pins.effects.run_id.parse().ok();
+    Ok(run.map(|run| (run, effects.run_plan)))
 }
 
 pub(super) fn require_budget_evidence(
