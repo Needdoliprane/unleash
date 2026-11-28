@@ -63,7 +63,10 @@ fn t_f003_001_collects_owned_invocation_output() {
         matches!(&refusal, Err(WorkerLaunchError::Identity)),
         "a frame for another attempt must be refused: {refusal:?}"
     );
-    assert_eq!(store.read_invocation_output_candidate(attempt).unwrap(), None);
+    assert_eq!(
+        store.read_invocation_output_candidate(attempt).unwrap(),
+        None
+    );
     assert_eq!(read_attempt_state(&store, &activated.binding), before);
 
     let frame = output_frame(&activated, &activated.binding);
@@ -95,7 +98,10 @@ fn t_f003_001_collects_owned_invocation_output() {
             std::future::pending(),
         ))
         .unwrap();
-    assert_eq!(digest, Some(Sha256Digest::from_bytes(OUTPUT_JSON.as_bytes())));
+    assert_eq!(
+        digest,
+        Some(Sha256Digest::from_bytes(OUTPUT_JSON.as_bytes()))
+    );
     let retained = store.read_invocation_output_candidate(attempt).unwrap();
     assert_eq!(retained.as_deref(), Some(OUTPUT_JSON.as_bytes()));
     assert_eq!(read_attempt_state(&store, &activated.binding), before);
