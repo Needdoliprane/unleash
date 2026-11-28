@@ -806,7 +806,8 @@ impl RunPlan {
         })
     }
 
-    fn bound_role(
+    /// Resolve the role, entry skill and contract of the node's retained slot and execution scope.
+    pub(crate) fn bound_role(
         &self,
         task: &Value,
         scope_id: &str,
