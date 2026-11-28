@@ -520,7 +520,7 @@ fn definition_with_local_contract() -> Value {
     definition
 }
 
-fn fixture_contract_profile() -> (Value, Value, Value, Value) {
+fn fixture_contract_profile(version: u64) -> (Value, Value, Value, Value) {
     let input = json!({
         "type": "object",
         "required": ["change_request", "base_snapshot"],
@@ -543,7 +543,7 @@ fn fixture_contract_profile() -> (Value, Value, Value, Value) {
     let profile = json!({
         "schema_version": "unleash.contract-profile.v1",
         "profile_id": "contract.publication",
-        "version": 2,
+        "version": version,
         "canonicalization": "RFC8785",
         "input_schema_sha256": hash(&input),
         "output_schema_sha256": hash(&output),
@@ -555,7 +555,8 @@ fn fixture_contract_profile() -> (Value, Value, Value, Value) {
             "validator_catalog": {"id": "validator-catalog", "version": 2}
         }
     });
-    let contract = json!({"contract_id": "contract.publication", "version": 2, "rules": [rule]});
+    let contract =
+        json!({"contract_id": "contract.publication", "version": version, "rules": [rule]});
     (input, output, contract, profile)
 }
 
@@ -565,16 +566,63 @@ enum FixtureSkillContract {
     LegacyProfile,
 }
 
+fn publish_fixture_registry_pin(
+    fixture: &workflow_run::Fixture,
+    actor: &ActorId,
+    (kind, id): (&str, &str),
+    (key, version): (&str, u64),
+    (scope_kind, scope_owner, scope): (&str, &str, &Value),
+    document: &Value,
+) -> Value {
+    let seed_version = u32::try_from(version).unwrap_or(u32::MAX);
+    let digest = workflow_run::publish_scoped_fixture_version(
+        fixture,
+        actor.as_str(),
+        kind,
+        (scope_kind, scope_owner),
+        id,
+        (key, seed_version),
+        document,
+    );
+    if u64::from(seed_version) != version {
+        // Le helper partagé accepte u32. Ajuster ses métadonnées avant tout lecteur de la fixture.
+        let sqlite_version =
+            i64::try_from(version).expect("version de registre représentable dans SQLite");
+        let seed_key = key.to_owned();
+        let updated = fixture
+            .store
+            .execute_in_writer_tx(WriteCriticality::Normal, move |tx, _| {
+                Ok(tx.execute(
+                    "UPDATE registry_versions SET version = ?1
+                     WHERE registry_version_id = ?2 AND version = ?3",
+                    rusqlite::params![sqlite_version, seed_key, seed_version],
+                )?)
+            })
+            .expect("préparer la version de registre supérieure à u32");
+        assert_eq!(updated, 1);
+    }
+    json!({
+        "entry_kind": kind,
+        "entry_id": id,
+        "registry_version_id": key,
+        "version": version,
+        "scope": scope,
+        "content_hash": digest
+    })
+}
+
 fn publish_contract_fixture(
     fixture: &workflow_run::Fixture,
     actor: &ActorId,
     entry_contract: FixtureSkillContract,
+    contract_version: u64,
 ) -> (Value, Value, [Value; 2]) {
     let owner = PROJECT.to_string();
     let project = json!({"kind": "project", "owner_id": PROJECT});
     let global = json!({"kind": "global", "owner_id": null});
     let skill_ref = json!({"id": "skill.publication", "version": 2, "scope": project});
-    let contract_ref = json!({"id": "contract.publication", "version": 2, "scope": global});
+    let contract_ref =
+        json!({"id": "contract.publication", "version": contract_version, "scope": global});
     let role = json!({
         "schema_version": "unleash.role.v1",
         "role_id": "role.publication",
@@ -588,7 +636,7 @@ fn publish_contract_fixture(
         "model_policy": {"required_capabilities": [], "fallback_allowed": false},
         "scope_policy": {"worktree_required": false}
     });
-    let (input, output, contract, profile) = fixture_contract_profile();
+    let (input, output, contract, profile) = fixture_contract_profile(contract_version);
     let (contract_field, descriptor) = match entry_contract {
         FixtureSkillContract::Embedded => ("contract", contract),
         FixtureSkillContract::LegacyProfile => ("contract_profile", contract_ref),
@@ -608,55 +656,38 @@ fn publish_contract_fixture(
         "evaluation_policy": {"judge_policy": "none"}
     });
 
-    let publish = |kind: &str,
-                   id: &str,
-                   key: &str,
-                   (scope_kind, scope_owner, scope): (&str, &str, &Value),
-                   document: &Value| {
-        let digest = workflow_run::publish_scoped_fixture_version(
-            fixture,
-            actor.as_str(),
-            kind,
-            (scope_kind, scope_owner),
-            id,
-            (key, 2),
-            document,
-        );
-        json!({
-            "entry_kind": kind,
-            "entry_id": id,
-            "registry_version_id": key,
-            "version": 2,
-            "scope": scope,
-            "content_hash": digest
-        })
-    };
-    let role = publish(
-        "role",
-        "role.publication",
-        "publication-role-v2",
+    let role = publish_fixture_registry_pin(
+        fixture,
+        actor,
+        ("role", "role.publication"),
+        ("publication-role-v2", 2),
         ("project", owner.as_str(), &project),
         &role,
     );
-    let skill = publish(
-        "skill",
-        "skill.publication",
-        "publication-skill-v2",
+    let skill = publish_fixture_registry_pin(
+        fixture,
+        actor,
+        ("skill", "skill.publication"),
+        ("publication-skill-v2", 2),
         ("project", owner.as_str(), &project),
         &skill,
     );
-    let expected = publish(
-        "contract",
-        "contract.publication",
-        "publication-contract-global-v2",
+    let global_key = format!("publication-contract-global-v{contract_version}");
+    let expected = publish_fixture_registry_pin(
+        fixture,
+        actor,
+        ("contract", "contract.publication"),
+        (&global_key, contract_version),
         ("global", "global", &global),
         &profile,
     );
     // Les mêmes octets sont publiés sous deux portées autorisées, avec deux clés distinctes.
-    let homonym = publish(
-        "contract",
-        "contract.publication",
-        "publication-contract-project-v2",
+    let project_key = format!("publication-contract-project-v{contract_version}");
+    let homonym = publish_fixture_registry_pin(
+        fixture,
+        actor,
+        ("contract", "contract.publication"),
+        (&project_key, contract_version),
         ("project", owner.as_str(), &project),
         &profile,
     );
@@ -752,7 +783,7 @@ fn t_f006_009_publishes_the_exact_contract_from_the_retained_catalogue() {
     let store = &fixture.store;
     let (draft_digest, normalized) = seed_contract_draft(store, &actor);
     let (role, skill, [contract, homonym]) =
-        publish_contract_fixture(&fixture, &actor, FixtureSkillContract::Embedded);
+        publish_contract_fixture(&fixture, &actor, FixtureSkillContract::Embedded, 2);
     let exact = publication_catalogue(&[contract, role.clone(), skill.clone()]);
     let wrong_scope = publication_catalogue(&[homonym, role, skill]);
     let report = contract_fixture_report(draft_digest, &normalized, &exact);
@@ -803,7 +834,7 @@ fn t_f006_009_refuses_publication_without_the_role_contract_in_the_catalogue() {
     let store = &fixture.store;
     let (draft_digest, normalized) = seed_contract_draft(store, &actor);
     let (role, skill, _) =
-        publish_contract_fixture(&fixture, &actor, FixtureSkillContract::LegacyProfile);
+        publish_contract_fixture(&fixture, &actor, FixtureSkillContract::LegacyProfile, 2);
     let manifest = publication_catalogue(&[role, skill]);
     let report = contract_fixture_report(draft_digest, &normalized, &manifest);
     record_report_fixture(store, &actor, 0x6931, &report, manifest, &normalized);
@@ -840,12 +871,12 @@ struct FrozenCatalogueFixture {
     manifest: Vec<u8>,
 }
 
-fn seed_frozen_catalogue(config: StoreConfig) -> FrozenCatalogueFixture {
+fn seed_frozen_catalogue(config: StoreConfig, contract_version: u64) -> FrozenCatalogueFixture {
     let actor = ActorId::new(format!("uid:{}", effective_uid())).expect("acteur local de fixture");
     let (fixture, _, _) = workflow_run::prepare(config, actor.clone(), AgentLevel::N, |_, _, _| {});
     let (draft_digest, normalized) = seed_contract_draft(&fixture.store, &actor);
     let (role, skill, [contract, _]) =
-        publish_contract_fixture(&fixture, &actor, FixtureSkillContract::Embedded);
+        publish_contract_fixture(&fixture, &actor, FixtureSkillContract::Embedded, contract_version);
     fixture
         .store
         .shutdown()
@@ -994,6 +1025,15 @@ async fn assert_rejects_revoked_catalogue(
 
 #[tokio::test]
 async fn t_f006_007_revalidates_against_the_exact_frozen_catalogue() {
+    assert_frozen_catalogue(2, true).await;
+}
+
+#[tokio::test]
+async fn t_f006_007_revalidates_a_frozen_catalogue_with_a_registry_version_above_u32() {
+    assert_frozen_catalogue(u64::from(u32::MAX) + 1, false).await;
+}
+
+async fn assert_frozen_catalogue(contract_version: u64, check_revocation: bool) {
     let rendezvous = local_test_dir("f006-frozen-rdv").expect("répertoire de socket de fixture");
     tokio::fs::set_permissions(rendezvous.path(), std::fs::Permissions::from_mode(0o700))
         .await
@@ -1001,9 +1041,10 @@ async fn t_f006_007_revalidates_against_the_exact_frozen_catalogue() {
     let data = local_test_dir("f006-frozen-data").expect("données SQLite de fixture");
     let store_config = fixture_store_config(data.path());
     let seed_config = store_config.clone();
-    let fixture = tokio::task::spawn_blocking(move || seed_frozen_catalogue(seed_config))
-        .await
-        .expect("publier les dépendances locales et créer le brouillon");
+    let fixture =
+        tokio::task::spawn_blocking(move || seed_frozen_catalogue(seed_config, contract_version))
+            .await
+            .expect("publier les dépendances locales et créer le brouillon");
     let config = DaemonConfig {
         data_root: Some(data.path().to_path_buf()),
         rendezvous_dir: Some(rendezvous.path().to_path_buf()),
@@ -1060,5 +1101,7 @@ async fn t_f006_007_revalidates_against_the_exact_frozen_catalogue() {
             ..first
         }
     );
-    assert_rejects_revoked_catalogue(config, store_config, second).await;
+    if check_revocation {
+        assert_rejects_revoked_catalogue(config, store_config, second).await;
+    }
 }
