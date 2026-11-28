@@ -2120,15 +2120,12 @@ impl ActionBroker {
             }
             entry
         };
-        self.journal
-            .append(&entry)
-            .await
-            .map_err(|error| {
-                authorization_journal_error(
-                    &error,
-                    "Authorization journal commit uncertain; replay the exact recorded result",
-                )
-            })?;
+        self.journal.append(&entry).await.map_err(|error| {
+            authorization_journal_error(
+                &error,
+                "Authorization journal commit uncertain; replay the exact recorded result",
+            )
+        })?;
         let BrokerJournalEntry::Authorization { outcome, .. } = entry else {
             return Err(ActionBrokerError::ContractViolation {
                 reason: "Expected retained authorization result".into(),

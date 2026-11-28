@@ -3,15 +3,16 @@
 use rusqlite::{OptionalExtension, Transaction, named_params};
 use serde_json::{Map, Value, json};
 use unleash_domain::{
-    AgentId, AttemptId, Fence, InvocationId, LeaseId, MissionId, Revision, RunId, StepId, TimestampMs,
+    AgentId, AttemptId, Fence, InvocationId, LeaseId, MissionId, Revision, RunId, StepId,
+    TimestampMs,
 };
 use unleash_protocol::{MAX_FRAME_BYTES, canonical_sha256};
 
 use super::{BrokerCause, BrokerIntent, DaemonStateRow, integer, invalid};
+use crate::StoreError;
 use crate::commands::ensure_scope_not_frozen_tx;
 use crate::leases::{FenceAssertion, tx_validate_lease_fence};
 use crate::policies_secrets::{SubjectKind, ensure_subject_not_blocked_tx};
-use crate::StoreError;
 
 pub(super) fn expected_subject(
     intent: &BrokerIntent,
@@ -19,7 +20,9 @@ pub(super) fn expected_subject(
     attempt_id: AttemptId,
 ) -> Result<Value, StoreError> {
     let BrokerCause::Event { event_id } = intent.cause else {
-        return Err(invalid("une autorisation modèle exige un événement de démarrage"));
+        return Err(invalid(
+            "une autorisation modèle exige un événement de démarrage",
+        ));
     };
     let verb = intent.manifest.get("verb").and_then(Value::as_str);
     if !matches!(
@@ -150,7 +153,8 @@ pub(super) fn validate_running(
     invocation_id: InvocationId,
     attempt_id: AttemptId,
 ) -> Result<RunningInvocation, StoreError> {
-    let (Some(project), BrokerCause::Event { event_id }) = (intent.project_id, &intent.cause) else {
+    let (Some(project), BrokerCause::Event { event_id }) = (intent.project_id, &intent.cause)
+    else {
         return Err(invalid("cause ou projet d'invocation absent"));
     };
     let subject = subject(intent)?;

@@ -26,7 +26,9 @@ use unleash_domain::{
     ActorId, DataLocality, DispatchId, Fence, IdGeneratorPort, LineageFence, ModelPolicy,
     ReconcileStrategy, RequestId, Revision, Sha256Digest, TimestampMs,
 };
-use unleash_protocol::{CommandEnvelope, EventCursor, EventEnvelope, ProtocolVersion, ReceiptState};
+use unleash_protocol::{
+    CommandEnvelope, EventCursor, EventEnvelope, ProtocolVersion, ReceiptState,
+};
 use unleash_store::{
     AggregateKind, CallerAuthority, CallerRole, CommandMutation, CommitCommandRequest,
     SettingsPatch, SettingsScopeKind, StoreConfig, StoreError, UnleashStore,
@@ -36,7 +38,10 @@ use unleash_testkit::{
     SecretResolutionSpy, TestIsolationProbe, local_test_dir,
 };
 
-#[allow(dead_code, reason = "Shared workflow fixture also covers other task operations")]
+#[allow(
+    dead_code,
+    reason = "Shared workflow fixture also covers other task operations"
+)]
 #[path = "../../unleash-store/tests/support/workflow_task.rs"]
 mod workflow_task;
 
@@ -378,7 +383,15 @@ fn admitted_workflow_attempt_keeps_model_authorization_event_after_restart() {
                 "SELECT origin_kind, invocation_id, attempt_id, resource_lease_id, intent_json
                  FROM actions JOIN broker_intents USING(action_id) WHERE action_id=?1",
                 [action_id.to_string()],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
             )
             .map_err(StoreError::from_rusqlite)
         })
