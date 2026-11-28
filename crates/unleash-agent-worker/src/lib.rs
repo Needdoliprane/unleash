@@ -1,6 +1,7 @@
 //! Private inherited channel for an ephemeral invocation attempt.
 #![forbid(unsafe_code)]
 
+mod skill;
 mod task;
 
 pub use task::{WorkerActivationReply, WorkerTask, WorkerTaskAcknowledgement, WorkerTaskPermit};
@@ -25,6 +26,9 @@ pub enum WorkerWireVersion {
     /// The permit also carries the pinned workflow task.
     #[serde(rename = "unleash.agent-worker.v2")]
     V2,
+    /// The permit also carries the pinned entry skill and its original bytes.
+    #[serde(rename = "unleash.agent-worker.v3")]
+    V3,
 }
 
 /// Continuation coordinates the parent selects from the committed admission.
@@ -195,28 +199,32 @@ pub fn run_inherited_channel(
     };
     send(&mut writer, &reply)?;
 
-    let task_digest = match reply.wire_version {
+    match reply.wire_version {
         WorkerWireVersion::V1 => {
             let Some(permit) = receive::<WorkerPermit>(&mut reader)? else {
                 return Ok(());
             };
             require_matching_permit(&reply, permit.wire_version, &permit.binding)?;
-            None
+            reply.kind = WorkerReplyKind::Activated;
+            send(&mut writer, &WorkerActivationReply::Ordinary(reply))?;
         }
         WorkerWireVersion::V2 => {
-            let Some(permit) = task::receive_task_permit(&mut reader)? else {
+            let Some(permit) = task::receive_permit::<WorkerTaskPermit>(&mut reader)? else {
                 return Ok(());
             };
             require_matching_permit(&reply, permit.wire_version, &permit.binding)?;
-            Some(permit.workflow_task.digest()?)
+            let digest = permit.workflow_task.digest()?;
+            reply.kind = WorkerReplyKind::Activated;
+            send(&mut writer, &WorkerActivationReply::with_task(reply, digest))?;
         }
-    };
-    reply.kind = WorkerReplyKind::Activated;
-    let acknowledgement = match task_digest {
-        Some(digest) => WorkerActivationReply::with_task(reply, digest),
-        None => WorkerActivationReply::Ordinary(reply),
-    };
-    send(&mut writer, &acknowledgement)?;
+        WorkerWireVersion::V3 => {
+            let Some(permit) = task::receive_permit::<skill::WorkerSkillPermit>(&mut reader)? else {
+                return Ok(());
+            };
+            let acknowledgement = permit.acknowledge(reply)?;
+            send(&mut writer, &acknowledgement)?;
+        }
+    }
 
     if read_frame(&mut reader)
         .map_err(|_| WorkerChannelError::Frame)?
