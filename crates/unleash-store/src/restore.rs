@@ -6,6 +6,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use rusqlite::backup::Backup;
+use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use unleash_domain::{
@@ -721,7 +722,14 @@ enum SourceTrackOutcome {
     FallbackUnwritableManifest,
 }
 
-fn open_restore_source(req: &RestoreBackupRequest) -> Result<Option<Connection>, StoreError> {
+fn source_data_version(conn: &Connection) -> Result<i64, StoreError> {
+    Ok(conn.pragma_query_value(None, "data_version", |row| row.get(0))?)
+}
+
+fn open_restore_source(
+    req: &RestoreBackupRequest,
+    access: OpenFlags,
+) -> Result<Option<(Connection, i64)>, StoreError> {
     if req.source_db_unreadable {
         return Ok(None);
     }
@@ -731,10 +739,7 @@ fn open_restore_source(req: &RestoreBackupRequest) -> Result<Option<Connection>,
             message: "source_db_path requis quand source_db_unreadable = false".to_owned(),
         });
     };
-    let conn = match Connection::open_with_flags(
-        src_db,
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    ) {
+    let conn = match Connection::open_with_flags(src_db, access | OpenFlags::SQLITE_OPEN_NO_MUTEX) {
         Ok(c) => c,
         Err(err) => {
             let mapped = StoreError::from_rusqlite(err);
@@ -755,8 +760,16 @@ fn open_restore_source(req: &RestoreBackupRequest) -> Result<Option<Connection>,
         }
         return Err(mapped);
     }
-    match schema::require_current(&conn) {
-        Ok(_) => Ok(Some(conn)),
+    if access.contains(OpenFlags::SQLITE_OPEN_READ_WRITE) {
+        // La fermeture du dernier writer peut appliquer le WAL même après un refus de schéma.
+        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+    }
+    let qualified = source_data_version(&conn).and_then(|version| {
+        schema::require_current(&conn)?;
+        Ok(version)
+    });
+    match qualified {
+        Ok(version) => Ok(Some((conn, version))),
         Err(StoreError::StorageCorrupt(_) | StoreError::StorageUnavailable(_)) => Ok(None),
         Err(error) => Err(error),
     }
@@ -767,13 +780,17 @@ fn open_restore_source(req: &RestoreBackupRequest) -> Result<Option<Connection>,
     reason = "Suivi transactionnel de restore_requests en base source avec repli manifeste 0600"
 )]
 fn ensure_source_restore_tracking(
-    conn: &mut Connection,
     req: &RestoreBackupRequest,
     backup_id: BackupId,
     restore_id: RestoreId,
     receipt_id: ReceiptId,
     now_ms: TimestampMs,
 ) -> Result<SourceTrackOutcome, StoreError> {
+    let Some((mut conn, qualified_version)) =
+        open_restore_source(req, OpenFlags::SQLITE_OPEN_READ_WRITE)?
+    else {
+        return Ok(SourceTrackOutcome::FallbackUnwritableManifest);
+    };
     conn.pragma_update(None, "foreign_keys", "ON")
         .map_err(StoreError::from_rusqlite)?;
 
@@ -791,6 +808,13 @@ fn ensure_source_restore_tracking(
         }
     };
 
+    // La qualification lit son propre instantané. Sous BEGIN IMMEDIATE, vérifier qu'aucun autre
+    // writer n'a engagé de changement depuis cette lecture sur la même connexion.
+    if source_data_version(&tx)? != qualified_version {
+        return Err(StoreError::StorageBusy(
+            "la source a changé pendant la qualification de la restauration".to_owned(),
+        ));
+    }
     let (src_auth_str, src_rev, src_mode): (String, i64, String) = tx
         .query_row(
             "SELECT authority_generation, revision, mode FROM daemon_state WHERE singleton = 1",
@@ -937,6 +961,7 @@ fn ensure_source_restore_tracking(
     )
     .map_err(StoreError::from_rusqlite)?;
 
+    tx.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;
     tx.commit().map_err(StoreError::from_rusqlite)?;
     Ok(SourceTrackOutcome::TrackedInDb)
 }
@@ -1992,7 +2017,7 @@ pub(crate) fn execute_restore_backup(
         });
     }
 
-    let source_connection = open_restore_source(req)?;
+    let source_readable = open_restore_source(req, OpenFlags::SQLITE_OPEN_READ_ONLY)?.is_some();
     let now_ms = target_config.clock.now_ms();
     let existing_target_manifest = read_maintenance_manifest(&target_config.maintenance_dir)?;
     let src_maint_dir_opt = req
@@ -2072,16 +2097,9 @@ pub(crate) fn execute_restore_backup(
     )
     .entered();
 
-    let use_manifest_fallback = if let Some(mut connection) = source_connection {
+    let use_manifest_fallback = if source_readable {
         matches!(
-            ensure_source_restore_tracking(
-                &mut connection,
-                req,
-                val.backup_id,
-                restore_id,
-                receipt_id,
-                now_ms,
-            )?,
+            ensure_source_restore_tracking(req, val.backup_id, restore_id, receipt_id, now_ms)?,
             SourceTrackOutcome::FallbackUnwritableManifest
         )
     } else {
