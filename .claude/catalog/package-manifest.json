@@ -14,7 +14,7 @@
     "cache/"
   ],
   "hash_algorithm": "sha256",
-  "source_tree_digest": "15d7ebc0ec06a371e69e571fa2ecad1fa489e96755ab9463e2f40d44fbe86922",
+  "source_tree_digest": "960f20682ab657c95d673a073c7827078ffb148bf1086acfeb25e0337b8717b1",
   "files": [
     {
       "path": "INDEX.md",
@@ -1272,8 +1272,8 @@
     },
     {
       "path": "features/F003-agent-runtime/interfaces.md",
-      "sha256": "d750ebf2c88dee4cea7658ccbd5668f92da4e7d368d9a6275cc7f828bfaff967",
-      "bytes": 12330,
+      "sha256": "2a3578364fa7b16c3f87526a335db14a2aa332a9f25a3938033e772cb03ccc03",
+      "bytes": 13057,
       "media_type": "text/markdown"
     },
     {

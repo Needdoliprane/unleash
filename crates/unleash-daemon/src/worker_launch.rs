@@ -151,7 +151,8 @@ impl PendingInvocationWorker {
             ) {
                 return Err(WorkerLaunchError::Identity);
             }
-            let cursor = start_store.commit_invocation_worker_running(preparation, start_observation)?;
+            let cursor =
+                start_store.commit_invocation_worker_running(preparation, start_observation)?;
             Ok((cursor, permit, task_digest))
         })
         .await
@@ -173,8 +174,7 @@ impl PendingInvocationWorker {
         } else {
             None
         };
-        let Some(acknowledgement) =
-            reply.and_then(|reply| reply.confirm(&self.ready, task_digest))
+        let Some(acknowledgement) = reply.and_then(|reply| reply.confirm(&self.ready, task_digest))
         else {
             let preparation = self.preparation.clone();
             let process_exit_observed = self.close_after_failed_activation().await;
@@ -377,7 +377,8 @@ pub async fn prepare_invocation_worker(
         .spawn()
         .map_err(|_| WorkerLaunchError::NativeProcess)?;
     let version = worker_wire_version(&preparation);
-    let (identity, ready) = match observe_ready(&mut child, &frame, &binding, &boot, version).await {
+    let (identity, ready) = match observe_ready(&mut child, &frame, &binding, &boot, version).await
+    {
         Ok(observation) => observation,
         Err(error) => {
             // This is the child we own; close it before releasing the preparation task.

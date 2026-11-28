@@ -207,8 +207,10 @@ fn t_f005_001_delivers_pinned_task_after_activation() {
 
     let mut unrecognized_work = work;
     unrecognized_work["latest_version"] = json!(true);
-    let (invalid, replies) =
-        run_fixture_worker(&bootstrap, &task_permit(version, &binding, &unrecognized_work));
+    let (invalid, replies) = run_fixture_worker(
+        &bootstrap,
+        &task_permit(version, &binding, &unrecognized_work),
+    );
     assert!(matches!(invalid, Err(WorkerChannelError::Message)));
     assert_eq!(replies, vec![ready]);
     assert_eq!(read_attempt_state(store, &binding), before);
@@ -276,8 +278,8 @@ fn register_later_task_definition(fixture: &Fixture) {
         .unwrap();
     let mut v2: Value = serde_json::from_slice(&v1).unwrap();
     v2["version"] = json!(2);
-    *v2.pointer_mut("/body/steps/0/inputs/base_snapshot").unwrap() =
-        json!("fixture-snapshot-v2");
+    *v2.pointer_mut("/body/steps/0/inputs/base_snapshot")
+        .unwrap() = json!("fixture-snapshot-v2");
     let bytes = canonicalize_to_vec(&v2).unwrap();
     let version = "workflow.fixture.m2-task:v2";
     fixture.retain_object(&bytes, "workflow_version", version, "content_hash");
@@ -334,7 +336,11 @@ fn assert_worker_confirmation(replies: &[Value], expected: Option<Sha256Digest>)
     assert_eq!(confirmed.binding, ready.binding);
     if expected.is_some() {
         let other = Sha256Digest::from_bytes(b"some other workflow task");
-        assert!(read_acknowledgement().confirm(&ready, Some(other)).is_none());
+        assert!(
+            read_acknowledgement()
+                .confirm(&ready, Some(other))
+                .is_none()
+        );
     }
 }
 
