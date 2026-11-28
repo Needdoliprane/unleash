@@ -146,6 +146,79 @@ fn t_f002_010_refuses_a_backup_with_incompatible_catalogue_before_restore_writes
 }
 
 #[test]
+fn t_f002_010_refuses_an_existing_target_with_incompatible_catalogue()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = local_test_dir("f002-010-incompatible-target")?;
+    let source = StoreConfig::new(dir.path().join("source"));
+    let target = StoreConfig::new(dir.path().join("target"));
+    let backup_dir = dir.path().join("backup");
+    let actor = "user:restore-fixture";
+    let store = UnleashStore::open(source.clone())?;
+    store.register_principal("fixture-restore", "user", actor)?;
+    let manifest = store.prepare_backup(PrepareBackupRequest {
+        destination_dir: backup_dir.clone(),
+        retention_tier: BackupRetentionTier::Manual,
+        coverage: "db_and_objects".to_owned(),
+    })?;
+    store.shutdown()?;
+    let source_bytes = std::fs::read(&source.db_path)?;
+    let source_authority = manifest.source_authority_generation;
+    let other_authority = AuthorityGeneration::from_uuid(Uuid::from_u128(0xf002_1010));
+    assert_ne!(source_authority, other_authority);
+
+    std::fs::create_dir(&target.data_root)?;
+    std::fs::copy(backup_dir.join("db.sqlite"), &target.db_path)?;
+    let set_authority = "UPDATE daemon_state SET authority_generation = ?1 WHERE singleton = 1";
+    {
+        let conn = rusqlite::Connection::open(&target.db_path)?;
+        assert_eq!(conn.execute(set_authority, [other_authority.to_string()])?, 1);
+    }
+    let current_target_bytes = std::fs::read(&target.db_path)?;
+    let command_id = CommandId::from_u128(1);
+    let request = RestoreBackupRequest {
+        backup_dir,
+        target_data_root: target.data_root.clone(),
+        command_id,
+        actor_id: actor.to_owned(),
+        command_digest: unleash_protocol::canonical_sha256(&"restore-target-catalogue")?,
+        source_authority_generation: source_authority,
+        source_db_unreadable: false,
+        source_db_path: Some(source.db_path.clone()),
+        source_artifacts_dir: Some(source.artifacts_dir.clone()),
+        neutralizer: Arc::new(EmptyExecutorNeutralizer),
+    };
+
+    let stale = UnleashStore::restore_backup(request.clone(), target.clone());
+    assert!(
+        matches!(
+            stale,
+            Err(StoreError::StaleAuthorityGeneration { expected, actual, command_id: Some(id) })
+                if expected == other_authority && actual == source_authority && id == command_id
+        ),
+        "une cible courante d'une autre lignée doit rester protégée : {stale:?}"
+    );
+    assert!(std::fs::read(&target.db_path)? == current_target_bytes);
+
+    {
+        let conn = rusqlite::Connection::open(&target.db_path)?;
+        assert_eq!(conn.execute(set_authority, [source_authority.to_string()])?, 1);
+        conn.execute_batch("CREATE TABLE different_target (id INTEGER PRIMARY KEY) STRICT;")?;
+    }
+    let incompatible_target_bytes = std::fs::read(&target.db_path)?;
+
+    let result = UnleashStore::restore_backup(request, target.clone());
+    assert!(
+        matches!(result, Err(StoreError::SqliteSchemaMismatch(_))),
+        "la cible de même lignée au catalogue divergent doit être refusée : {result:?}"
+    );
+    assert!(std::fs::read(&target.db_path)? == incompatible_target_bytes);
+    assert!(!target.artifacts_dir.try_exists()?);
+    assert!(!target.maintenance_dir.try_exists()?);
+    assert!(std::fs::read(&source.db_path)? == source_bytes);
+    Ok(())
+}
+
+#[test]
 #[expect(
     clippy::too_many_lines,
     reason = "Suite bout-en-bout T-F002-010 : C11a..d, pins, rotation 7+4, restore hostile/corrompu, C11, inbox/budgets invocation et PurgeHistory"
