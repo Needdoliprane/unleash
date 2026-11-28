@@ -16,7 +16,8 @@ use crate::{
     RegistryEntryKey, RegistryVersionKey, StoreConfig, StoreError, WorkflowValidationRegistryEntry,
     WorkflowValidationRegistryScope,
     objects::{read_verified_evidence_bytes_bounded, read_verified_object_bytes_conn},
-    workflow_activation::push_workflow_children, workflow_publication::RunPublicationProvenance,
+    workflow_activation::push_workflow_children,
+    workflow_publication::RunPublicationProvenance,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -539,7 +540,9 @@ pub(crate) fn load_worker_run_manifest(
     config: &StoreConfig,
     target: &RunManifestTarget<'_>,
 ) -> Result<RunPlan, StoreError> {
-    load_retained_manifest(conn, target, |hash| read_worker_document(conn, config, hash))
+    load_retained_manifest(conn, target, |hash| {
+        read_worker_document(conn, config, hash)
+    })
 }
 
 fn load_retained_manifest(
@@ -645,8 +648,9 @@ impl TaskWorkerRole {
         self.require_assigned_role(conn, assigned_role_version)?;
         let pinned = self.pinned_skill;
         let requested = self.primary_skill;
-        let unavailable =
-            || StoreError::EvidenceUnavailable("pinned entry skill identity unavailable".to_owned());
+        let unavailable = || {
+            StoreError::EvidenceUnavailable("pinned entry skill identity unavailable".to_owned())
+        };
         let owner = pinned.scope.owner().ok_or_else(unavailable)?;
         let scope = match pinned.scope.kind.as_str() {
             "global" if owner == "global" => WorkflowValidationRegistryScope::Global,
@@ -665,7 +669,13 @@ impl TaskWorkerRole {
             "SELECT EXISTS (SELECT 1 FROM registry_versions
               WHERE registry_version_id=?1 AND entry_kind='skill' AND entry_id=?2
                 AND version=?3 AND scope_kind=?4 AND scope_owner_key=?5)",
-            params![pinned.id, requested.id, requested.version, pinned.scope.kind, owner],
+            params![
+                pinned.id,
+                requested.id,
+                requested.version,
+                pinned.scope.kind,
+                owner
+            ],
             |row| row.get(0),
         )?;
         if !exact {

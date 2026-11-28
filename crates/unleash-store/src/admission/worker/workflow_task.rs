@@ -145,7 +145,9 @@ impl CommittedTaskPlan {
             },
         )?;
         let scope_revision = u64::try_from(self.scope_revision).map_err(|_| {
-            StoreError::InvariantViolation("invalid retained workflow task scope revision".to_owned())
+            StoreError::InvariantViolation(
+                "invalid retained workflow task scope revision".to_owned(),
+            )
         })?;
         let role = plan.resolve_claimed_worker_role(
             (conn, config),

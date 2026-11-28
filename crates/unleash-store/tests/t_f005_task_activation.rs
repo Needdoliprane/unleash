@@ -28,8 +28,8 @@ use unleash_store::{
     AdmissionUnit, AdmissionUrgency, AggregateKind, CallerAuthority, CommandMutation,
     CommitCommandRequest, CommitOutcome, ConfiguredProviderProfile, CutpointObserver,
     ExecutionPoolParams, InitialContextPlan, PreparedAgentCreation, PreparedTaskAssignment,
-    ProviderProfileConfiguration, ProviderProfilePreparation, StoreConfig, StoreCutpoint, StoreError,
-    UnleashStore, WorkflowValidationRegistryScope, WriteCriticality,
+    ProviderProfileConfiguration, ProviderProfilePreparation, StoreConfig, StoreCutpoint,
+    StoreError, UnleashStore, WorkflowValidationRegistryScope, WriteCriticality,
 };
 use unleash_testkit::local_test_dir;
 use uuid::Uuid;
@@ -846,10 +846,8 @@ fn assert_worker_claim_rejects_oversized_object(
     source_field: &'static str,
 ) {
     let directory = local_test_dir("f005-worker-claim-bound").unwrap();
-    let (fixture, _, _, admission) = admit_task_with_published_entry_skill(
-        StoreConfig::new(directory.path()),
-        AgentLevel::N,
-    );
+    let (fixture, _, _, admission) =
+        admit_task_with_published_entry_skill(StoreConfig::new(directory.path()), AgentLevel::N);
     let store = &fixture.store;
     let pool = store.global_execution_pool_id().unwrap();
     let before = store.execution_admission_snapshot(pool).unwrap();
@@ -961,7 +959,14 @@ fn queue_published_entry_task(
         })
         .unwrap();
     let agent = Uuid::from_u128(0x5102);
-    create_entry_task_agent(fixture, caller, agent, task.parse().unwrap(), &scope, role_level);
+    create_entry_task_agent(
+        fixture,
+        caller,
+        agent,
+        task.parse().unwrap(),
+        &scope,
+        role_level,
+    );
     let (assignment, session): (String, String) = store
         .read_snapshot(|db, _| {
             Ok(db.query_row(
@@ -1034,7 +1039,9 @@ fn create_entry_task_agent(
     }))
     .unwrap();
     if role_level == AgentLevel::N {
-        store.create_agent_from_task(create, caller.clone()).unwrap();
+        store
+            .create_agent_from_task(create, caller.clone())
+            .unwrap();
         return;
     }
     assert_requires_level_n(store.create_agent_from_task(create.clone(), caller.clone()));
