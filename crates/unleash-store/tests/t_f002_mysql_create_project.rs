@@ -292,6 +292,7 @@ async fn t_f002_mysql_daemon_recovery_entry() {
     store.shutdown().await.unwrap();
 }
 
+/// T-F002-001 / AC-F002-001 / REQ-PERSIST-001.
 #[tokio::test]
 #[ignore = "requires a disposable TLS-enabled MySQL 8.4 fixture"]
 async fn t_f002_mysql_daemon_recovery_completion() {
@@ -377,6 +378,144 @@ async fn t_f002_mysql_daemon_recovery_completion() {
         expected_page
     );
     reopened.shutdown().await.unwrap();
+}
+
+/// T-F002-001 / AC-F002-001 / REQ-PERSIST-001.
+#[tokio::test]
+#[ignore = "requires a disposable TLS-enabled MySQL 8.4 fixture"]
+async fn t_f002_mysql_daemon_recovery_completion_rejects_stale_start() {
+    let mut store = MySqlProjectStore::connect(fixture_options(), Arc::new(NoopCutpointObserver))
+        .await
+        .unwrap();
+    let (previous, recovering, started) = record_two_recovery_starts(&mut store).await;
+    let stream = started.stream_id;
+    let before = ReadEventsOutcome::Events {
+        events: vec![previous.clone(), started.clone()],
+        cursor: EventCursor::new(stream, started.sequence),
+    };
+    assert_eq!(
+        store
+            .read_events(stream, Sequence::new(0), 3, None)
+            .await
+            .unwrap(),
+        before
+    );
+
+    assert!(matches!(
+        store.finish_daemon_recovery(previous.event_id).await,
+        Err(StoreError::StaleFence { .. })
+    ));
+    assert_eq!(store.daemon_state().await.unwrap(), recovering);
+    assert_eq!(
+        store
+            .read_events(stream, Sequence::new(0), 3, None)
+            .await
+            .unwrap(),
+        before
+    );
+
+    let (finished, ready) = store.finish_daemon_recovery(started.event_id).await.unwrap();
+    assert_eq!(
+        finished,
+        DaemonStateRow {
+            mode: DaemonMode::Ready,
+            revision: recovering.revision.next(),
+            ..recovering
+        }
+    );
+    assert_eq!(ready.event_type, "DaemonReady");
+    assert_eq!(ready.sequence, started.sequence.next());
+    assert_eq!(ready.correlation_id, started.event_id);
+    assert_eq!(ready.causation.kind, EventCausationKind::Event);
+    assert_eq!(ready.causation.id, started.event_id.to_string());
+    assert_eq!(
+        store
+            .read_events(stream, started.sequence, 2, None)
+            .await
+            .unwrap(),
+        ReadEventsOutcome::Events {
+            cursor: EventCursor::new(stream, ready.sequence),
+            events: vec![ready],
+        }
+    );
+    store.shutdown().await.unwrap();
+}
+
+/// T-F002-001 / AC-F002-001 / REQ-PERSIST-001.
+#[tokio::test]
+#[ignore = "requires a disposable TLS-enabled MySQL 8.4 fixture"]
+async fn t_f002_mysql_read_events_rejects_daemon_ready_with_stale_start() {
+    let options = fixture_options();
+    let mut store = MySqlProjectStore::connect(options.clone(), Arc::new(NoopCutpointObserver))
+        .await
+        .unwrap();
+    let (previous, _, started) = record_two_recovery_starts(&mut store).await;
+    let (_, mut ready) = store.finish_daemon_recovery(started.event_id).await.unwrap();
+    let stream = started.stream_id;
+    assert_eq!(
+        store
+            .read_events(stream, started.sequence, 1, None)
+            .await
+            .unwrap(),
+        ReadEventsOutcome::Events {
+            cursor: EventCursor::new(stream, ready.sequence),
+            events: vec![ready.clone()],
+        }
+    );
+    store.shutdown().await.unwrap();
+
+    // The previous Started is a real parent row of the same type and stream, for another entry.
+    // Repoint only the causal link in the disposable fixture, preserving the Ready payload.
+    ready.correlation_id = previous.event_id;
+    ready.causation.id = previous.event_id.to_string();
+    let mut fixture = MySqlConnection::connect_with(&options)
+        .await
+        .unwrap_or_else(|_| panic!("failed to connect to the journal fixture"));
+    let repointed = sqlx::query(
+        "UPDATE events SET causation_event_id = ?, envelope_json = ?
+         WHERE stream_id = ? AND event_id = ? AND causation_event_id = ?",
+    )
+    .bind(previous.event_id.to_string())
+    .bind(serde_json::to_string(&ready).unwrap())
+    .bind(stream.to_string())
+    .bind(ready.event_id.to_string())
+    .bind(started.event_id.to_string())
+    .execute(&mut fixture)
+    .await
+    .unwrap_or_else(|_| panic!("failed to prepare the divergent journal fixture"));
+    assert_eq!(repointed.rows_affected(), 1);
+    fixture
+        .close()
+        .await
+        .unwrap_or_else(|_| panic!("failed to close the journal fixture"));
+
+    let mut reopened = MySqlProjectStore::connect(options, Arc::new(NoopCutpointObserver))
+        .await
+        .unwrap();
+    let result = reopened.read_events(stream, started.sequence, 1, None).await;
+    assert!(
+        matches!(result, Err(StoreError::InvariantViolation(_))),
+        "expected a journal invariant error for the divergent parent, got {result:?}"
+    );
+    reopened.shutdown().await.unwrap();
+}
+
+async fn record_two_recovery_starts(
+    store: &mut MySqlProjectStore,
+) -> (EventEnvelope, DaemonStateRow, EventEnvelope) {
+    let (first, _, previous) = store
+        .enter_daemon_recovery("fixture-boot-previous", DaemonInstanceId::from_u128(0xf002_0405))
+        .await
+        .unwrap();
+    let (current, previous_mode, started) = store
+        .enter_daemon_recovery("fixture-boot-current", DaemonInstanceId::from_u128(0xf002_0406))
+        .await
+        .unwrap();
+    assert_eq!(previous_mode, DaemonMode::Recovering);
+    assert_eq!(current.daemon_epoch, first.daemon_epoch.next());
+    assert_eq!(started.stream_id, previous.stream_id);
+    assert_eq!(started.sequence, previous.sequence.next());
+    (previous, current, started)
 }
 
 fn assert_recovery_started(
