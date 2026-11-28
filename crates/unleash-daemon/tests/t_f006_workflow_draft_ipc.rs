@@ -833,7 +833,7 @@ async fn t_f006_010_save_preserves_manual_draft_after_restart() {
         client.query(&first_query).await.unwrap().result,
         first_report
     );
-    let (mut second_query, second_report) =
+    let (second_query, second_report) =
         validate_manual_draft_revision(&mut client, &save, Revision::new(2), SAVED_TEXT, 0x67ea)
             .await;
 
@@ -856,16 +856,13 @@ async fn t_f006_010_save_preserves_manual_draft_after_restart() {
     assert_eq!(client.send_command(&save).await.unwrap(), saved);
     draft_query.request_id = RequestId::from_u128(0x67ed);
     let _ = read_saved_manual_draft(&mut client, &draft_query, &saved, SAVED_TEXT).await;
-    first_query.request_id = RequestId::from_u128(0x67ee);
-    second_query.request_id = RequestId::from_u128(0x67ef);
-    assert_eq!(
-        client.query(&first_query).await.unwrap().result,
-        first_report
-    );
-    assert_eq!(
-        client.query(&second_query).await.unwrap().result,
-        second_report
-    );
+    for (mut query, report, request_id) in [
+        (first_query, first_report, 0x67ee),
+        (second_query, second_report, 0x67ef),
+    ] {
+        query.request_id = RequestId::from_u128(request_id);
+        assert_eq!(client.query(&query).await.unwrap().result, report);
+    }
     drop(client);
     daemon
         .shutdown_graceful("F006 saved draft retained")

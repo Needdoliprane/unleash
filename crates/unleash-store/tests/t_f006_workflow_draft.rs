@@ -344,7 +344,7 @@ fn t_f006_010_rejects_a_save_exceeding_the_wire_revision_range() {
                     "UPDATE workflow_drafts SET revision=?1
                      WHERE draft_id=?2 AND project_id=?3 AND revision=1",
                     rusqlite::params![
-                        LAST_WIRE_REVISION - 1,
+                        i64::try_from(LAST_WIRE_REVISION - 1).unwrap(),
                         DRAFT.to_string(),
                         PROJECT.to_string()
                     ],
