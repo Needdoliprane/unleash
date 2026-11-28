@@ -21,7 +21,7 @@ use uuid::Uuid;
 use crate::{DaemonConfig, DaemonHandle, DaemonStartOutcome, UnleashDaemon};
 
 #[path = "../../unleash-store/tests/support/workflow_run.rs"]
-mod workflow_run;
+pub(crate) mod workflow_run;
 
 const WORKER: AgentId = AgentId::from_u128(0x5980);
 const MISSION: MissionId = MissionId::from_u128(0x5981);

@@ -2,13 +2,12 @@
 //! Point d'entrée de composition et cycle de vie complet du daemon Unleash (`unleashd`).
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
-use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore, mpsc, watch};
+use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc, watch};
 use unleash_browser::LocalInventorySearchPaths;
 use unleash_domain::{AuthorityGeneration, DaemonEpoch, DaemonInstanceId, DaemonMode, StreamId};
 use unleash_platform::{
@@ -30,14 +29,16 @@ use crate::config::{DaemonConfig, StorageBackend};
 use crate::error::DaemonError;
 use crate::executors::{DrainReport, ExecutorDrainPort};
 use crate::ipc::{
-    DaemonRuntimeState, StopRequest, publish_committed_events_ordered, spawn_accept_loop,
-    write_json_frame_timeout,
+    DaemonRuntimeState, SocketAccess, SocketBackend, StopRequest, publish_committed_events_ordered,
+    spawn_accept_loop, write_json_frame_timeout,
 };
 use crate::recovery::classify_and_finish_recovery;
 use crate::subscriptions::SubscriptionHub;
 
 #[cfg(all(test, feature = "mysql"))]
 mod mysql_recovery_entry_tests;
+#[cfg(all(test, feature = "mysql"))]
+mod mysql_startup;
 mod recovery_entry;
 #[cfg(test)]
 mod startup_ownership_tests;
@@ -125,7 +126,7 @@ pub enum DaemonStartOutcome {
 /// Handle de contrôle sur une instance [`UnleashDaemon`] active.
 #[derive(Debug)]
 pub struct DaemonHandle {
-    runtime: std::sync::Weak<DaemonRuntimeState>,
+    runtime: WorkerRuntime,
     socket_path: PathBuf,
     data_root: PathBuf,
     rendezvous_dir: PathBuf,
@@ -139,10 +140,32 @@ pub struct DaemonHandle {
     stop_tx: mpsc::Sender<StopRequest>,
 }
 
+#[derive(Debug)]
+enum WorkerRuntime {
+    Sqlite(std::sync::Weak<DaemonRuntimeState>),
+    #[cfg(all(test, feature = "mysql"))]
+    MySql,
+}
+
 impl DaemonHandle {
+    fn worker_runtime(
+        &self,
+    ) -> Result<Arc<DaemonRuntimeState>, crate::worker_launch::WorkerLaunchError> {
+        match &self.runtime {
+            WorkerRuntime::Sqlite(runtime) => runtime
+                .upgrade()
+                .ok_or(crate::worker_launch::WorkerLaunchError::Draining),
+            #[cfg(all(test, feature = "mysql"))]
+            WorkerRuntime::MySql => Err(unleash_store::StoreError::StorageUnavailable(
+                "Workers indisponibles sur le Store MySQL expérimental".into(),
+            )
+            .into()),
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn test_runtime_state(&self) -> Arc<DaemonRuntimeState> {
-        self.runtime.upgrade().expect("daemon test runtime")
+        self.worker_runtime().expect("daemon test runtime")
     }
     /// Chemin du socket Unix servi par le daemon.
     #[must_use]
@@ -229,10 +252,7 @@ impl DaemonHandle {
         ),
         crate::worker_launch::WorkerLaunchError,
     > {
-        let runtime = self
-            .runtime
-            .upgrade()
-            .ok_or(crate::worker_launch::WorkerLaunchError::Draining)?;
+        let runtime = self.worker_runtime()?;
         runtime
             .invocation_workers
             .start(
@@ -261,10 +281,7 @@ impl DaemonHandle {
         packaged_worker: &Path,
     ) -> Result<crate::worker_launch::InvocationWorkerStep, crate::worker_launch::WorkerLaunchError>
     {
-        let runtime = self
-            .runtime
-            .upgrade()
-            .ok_or(crate::worker_launch::WorkerLaunchError::Draining)?;
+        let runtime = self.worker_runtime()?;
         runtime
             .invocation_workers
             .schedule(
@@ -534,7 +551,7 @@ impl UnleashDaemon {
             stream_id: recovery_row.stream_id,
             mode: Arc::clone(&shared_mode),
             browser_search_paths,
-            auth_verifier,
+            access: SocketAccess::new(auth_verifier, config.max_connections),
             post_commit_hook: config.post_commit_hook.clone(),
             subscriptions: Arc::clone(&subscriptions),
             last_published_seq: AsyncMutex::new(Some((
@@ -543,9 +560,6 @@ impl UnleashDaemon {
             ))),
             subscriber_write_timeout: config.subscriber_write_timeout,
             in_flight_mutations: Arc::new(Semaphore::new(config.max_in_flight_mutations.max(1))),
-            conn_permits: Arc::new(Semaphore::new(config.max_connections.max(1))),
-            accepting: AtomicBool::new(true),
-            shutdown_notify: Arc::new(Notify::new()),
             drain_started_tx,
             stop_tx: stop_tx.clone(),
         });
@@ -553,7 +567,7 @@ impl UnleashDaemon {
         let active_conns = Arc::new(Mutex::new(Vec::new()));
         let accept_handle = spawn_accept_loop(
             tokio_listener,
-            Arc::clone(&state),
+            SocketBackend::Sqlite(Arc::clone(&state)),
             Arc::clone(&active_conns),
         );
 
@@ -600,7 +614,7 @@ impl UnleashDaemon {
         });
 
         let handle = DaemonHandle {
-            runtime: Arc::downgrade(&state),
+            runtime: WorkerRuntime::Sqlite(Arc::downgrade(&state)),
             socket_path,
             data_root,
             rendezvous_dir: rdv_dir,
@@ -1027,22 +1041,8 @@ impl ShutdownResources {
         let expected = proof.clone();
         let lock = self.lock.clone();
         tokio::task::spawn_blocking(move || {
-            cleanup_with_authority(lock, || -> Result<(), DaemonError> {
-                match std::fs::remove_file(socket) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(DaemonError::Io(error)),
-                }
-                if let Some(value) = read_admin_credential(&directory)? {
-                    if !AdminProof::from_hex(&value).is_some_and(|actual| actual.matches(&expected))
-                    {
-                        return Err(DaemonError::InvalidConfiguration(String::from(
-                            "Credential local modifié ; verrou d'autorité conservé",
-                        )));
-                    }
-                    std::fs::remove_file(directory.join(ADMIN_PROOF_FILENAME))?;
-                }
-                Ok(())
+            cleanup_with_authority(lock, || {
+                remove_socket_and_proof(&socket, &directory, &expected)
             })
         })
         .await
@@ -1051,6 +1051,27 @@ impl ShutdownResources {
         })??;
         self.release_authority_with(AuthorityLock::release).await
     }
+}
+
+fn remove_socket_and_proof(
+    socket: &Path,
+    directory: &Path,
+    expected: &AdminProof,
+) -> Result<(), DaemonError> {
+    match std::fs::remove_file(socket) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(DaemonError::Io(error)),
+    }
+    if let Some(value) = read_admin_credential(directory)? {
+        if !AdminProof::from_hex(&value).is_some_and(|actual| actual.matches(expected)) {
+            return Err(DaemonError::InvalidConfiguration(String::from(
+                "Credential local modifié ; verrou d'autorité conservé",
+            )));
+        }
+        std::fs::remove_file(directory.join(ADMIN_PROOF_FILENAME))?;
+    }
+    Ok(())
 }
 
 #[expect(
