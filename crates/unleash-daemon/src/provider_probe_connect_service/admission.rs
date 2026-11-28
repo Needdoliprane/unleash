@@ -296,7 +296,10 @@ impl BrokerJournalPort for ConnectJournal {
         entry: &'a BrokerJournalEntry,
     ) -> BoxFuture<'a, Result<(), BrokerJournalError>> {
         Box::pin(async move {
-            let state = self.runtime.upgrade().ok_or(BrokerJournalError::Unconfirmed)?;
+            let state = self
+                .runtime
+                .upgrade()
+                .ok_or(BrokerJournalError::Unconfirmed)?;
             let (evaluation, intent, phase) =
                 project(entry, self.claim.verb()).inspect_err(|_| {
                     tracing::warn!(stage = "broker_projection", "Connect journal refused");

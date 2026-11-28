@@ -756,7 +756,9 @@ fn commit_generation_phase(
             if continuation.dispatch.is_some() {
                 return Err(BrokerJournalError::Unconfirmed);
             }
-            let revision = continuation.decision_revision.ok_or(BrokerJournalError::Unconfirmed)?;
+            let revision = continuation
+                .decision_revision
+                .ok_or(BrokerJournalError::Unconfirmed)?;
             let transport = admission
                 .inputs
                 .managed_transport

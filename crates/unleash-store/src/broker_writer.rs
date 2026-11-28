@@ -915,7 +915,9 @@ fn commit_phase_tx_inner(
             BrokerPhase::Dispatch { .. } | BrokerPhase::Observation { .. }
         )
     {
-        return Err(invalid("dispatch et observation d'invocation non qualifiés"));
+        return Err(invalid(
+            "dispatch et observation d'invocation non qualifiés",
+        ));
     }
     let mut transport_completion = None;
     let (state, event_name, extra) = match &request.phase {

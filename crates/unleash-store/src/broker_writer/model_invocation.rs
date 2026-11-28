@@ -141,7 +141,7 @@ pub(super) struct RunningInvocation {
     lease_id: LeaseId,
     run_id: Option<RunId>,
     step_id: Option<StepId>,
-    scope_id: String,
+    scope_key: String,
 }
 
 pub(super) fn validate_running(
@@ -229,7 +229,7 @@ pub(super) fn validate_running(
         lease_id,
         run_id,
         step_id: start.step_id.map(|id| id.parse()).transpose()?,
-        scope_id: start.scope_id,
+        scope_key: start.scope_id,
     })
 }
 
@@ -266,7 +266,7 @@ impl RunningInvocation {
                 ":revision": integer(revision.as_u64())?,
                 ":now": now.as_i64(),
                 ":project": intent.project_id.map(|id| id.to_string()),
-                ":scope": self.scope_id,
+                ":scope": self.scope_key,
             },
         )?;
         Ok(())
