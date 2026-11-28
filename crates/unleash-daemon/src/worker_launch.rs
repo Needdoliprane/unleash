@@ -7,6 +7,7 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use serde::de::DeserializeOwned;
+use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
 use unleash_agent_worker::{
@@ -15,15 +16,18 @@ use unleash_agent_worker::{
     WorkerSkillPermit, WorkerSkillVersionKey, WorkerTask, WorkerTaskPermit, WorkerWireVersion,
 };
 use unleash_domain::Sha256Digest;
+use unleash_harness::contract::{SchemaCheck, SchemaRuleError, SchemaVerdict, evaluate_schema_rule};
 use unleash_platform::{
     OsProcessIdentity, ProcessVerification, effective_uid, inspect_process_identity,
     verify_process_identity,
 };
-use unleash_protocol::{EventCursor, MAX_FRAME_BYTES, write_frame};
+use unleash_protocol::{EventCursor, MAX_FRAME_BYTES, parse_json_value_strict, write_frame};
 use unleash_store::{
     AdmissionCommit, StoreError, UnleashStore, WorkerLaunchPreparation, WorkerProcessObservation,
     WorkflowValidationRegistryScope,
 };
+
+use crate::workflow_validation_catalogue::{local_contract_rules, matches_local_contract_profile};
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -72,6 +76,12 @@ pub enum WorkerLaunchError {
     /// The Store refused to retain the candidate for this attempt.
     #[error("worker output retention refused")]
     OutputStore(#[source] StoreError),
+    /// The retained output or its pinned contract could not be verified.
+    #[error("worker output contract evidence unavailable")]
+    OutputContractEvidence(#[source] StoreError),
+    /// The pinned output rule could not be evaluated.
+    #[error("worker output schema unavailable")]
+    OutputSchema(#[source] SchemaRuleError),
     /// Startup or closure did not finish inside the controller's deadline.
     #[error("worker deadline exceeded")]
     Deadline,
@@ -273,7 +283,7 @@ impl RunningInvocationWorker {
         self.start_cursor
     }
 
-    /// Read one candidate from the activated child and await its Store write.
+    /// Retain one candidate from the activated child and assess the pinned V3 output shape.
     /// Draining may cancel the read before a complete frame has been accepted.
     pub(crate) async fn collect_output_until_shutdown(
         &mut self,
@@ -290,7 +300,7 @@ impl RunningInvocationWorker {
             .stdout
             .as_mut()
             .ok_or(WorkerLaunchError::OutputFrame)?;
-        collect_owned_invocation_output(
+        let candidate = collect_owned_invocation_output(
             stdout,
             &store,
             &self.pending.preparation,
@@ -299,7 +309,23 @@ impl RunningInvocationWorker {
             &self.acknowledgement,
             shutdown,
         )
-        .await
+        .await?;
+        if let Some(digest) = candidate
+            && self.acknowledgement.wire_version == WorkerWireVersion::V3
+        {
+            let preparation = self.pending.preparation.clone();
+            let attempt_id = preparation.attempt_id;
+            let evaluated = tokio::task::spawn_blocking(move || {
+                evaluate_owned_invocation_output(&store, &preparation, digest)
+            })
+            .await;
+            if let Ok(Ok(verdict)) = evaluated {
+                tracing::info!(%attempt_id, ?verdict, "Worker output shape evaluated");
+            } else {
+                tracing::warn!(%attempt_id, "Worker output shape unavailable");
+            }
+        }
+        Ok(candidate)
     }
 
     /// Close the current worker's controller and journal reconciliation for the
@@ -658,6 +684,75 @@ async fn collect_owned_invocation_output(
     .map_err(|_| WorkerLaunchError::OutputPersistence)?
     .map(Some)
     .map_err(WorkerLaunchError::OutputStore)
+}
+
+fn evaluate_owned_invocation_output(
+    store: &UnleashStore,
+    preparation: &WorkerLaunchPreparation,
+    digest: Sha256Digest,
+) -> Result<SchemaVerdict, WorkerLaunchError> {
+    let task = preparation
+        .workflow_task()
+        .ok_or_else(output_contract_unavailable)?;
+    let skill = task.entry_skill().ok_or_else(output_contract_unavailable)?;
+    let (candidate, pin, profile) = store
+        .read_invocation_output_contract_evidence(preparation, digest)
+        .map_err(WorkerLaunchError::OutputContractEvidence)?;
+    let skill = parse_worker_output_document(skill.bytes())?;
+    let rules = local_contract_rules(&skill, pin.entry_id.as_str(), pin.version)
+        .ok_or_else(output_contract_unavailable)?;
+    if !matches_local_contract_profile(
+        &profile,
+        pin.entry_id.as_str(),
+        pin.version,
+        &skill,
+        rules,
+    )
+    .map_err(WorkerLaunchError::OutputContractEvidence)?
+    {
+        return Err(output_contract_unavailable());
+    }
+    let rule = rules
+        .iter()
+        .find(|rule| rule.get("phase").and_then(Value::as_str) == Some("completion"))
+        .ok_or_else(output_contract_unavailable)?;
+    // Every supported completion rule applies json_schema to the same output schema.
+    let input_schema = skill
+        .get("input_schema")
+        .ok_or_else(output_contract_unavailable)?;
+    let output_schema = skill
+        .get("output_schema")
+        .ok_or_else(output_contract_unavailable)?;
+    let instance = parse_worker_output_document(&candidate)?;
+    evaluate_schema_rule(
+        rule.get("validator")
+            .and_then(Value::as_str)
+            .ok_or_else(output_contract_unavailable)?,
+        rule.get("parameters")
+            .ok_or_else(output_contract_unavailable)?,
+        SchemaCheck {
+            schema: input_schema,
+            instance: task.inputs(),
+        },
+        SchemaCheck {
+            schema: output_schema,
+            instance: &instance,
+        },
+    )
+    .map_err(WorkerLaunchError::OutputSchema)
+}
+
+fn parse_worker_output_document(bytes: &[u8]) -> Result<Value, WorkerLaunchError> {
+    std::str::from_utf8(bytes)
+        .ok()
+        .and_then(|text| parse_json_value_strict(text).ok())
+        .ok_or_else(output_contract_unavailable)
+}
+
+fn output_contract_unavailable() -> WorkerLaunchError {
+    WorkerLaunchError::OutputContractEvidence(StoreError::EvidenceUnavailable(
+        "pinned worker output contract unavailable".into(),
+    ))
 }
 
 #[cfg(test)]
