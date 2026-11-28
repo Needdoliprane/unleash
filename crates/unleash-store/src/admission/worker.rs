@@ -2,9 +2,11 @@
 
 mod continuation;
 mod output;
+mod workflow_task;
 pub(crate) use continuation::{WorkerContinuationLoss, record_worker_continuation_lost};
+pub use workflow_task::WorkerWorkflowTask;
 
-use rusqlite::{OptionalExtension, Transaction, named_params, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, named_params, params};
 use serde::Serialize;
 use serde_json::json;
 use unleash_domain::{
@@ -28,6 +30,7 @@ const MAX_WIRE_INTEGER: i64 = 9_007_199_254_740_991;
 #[derive(Debug, Clone)]
 pub struct WorkerLaunchPreparation {
     admission: AdmissionCommit,
+    workflow_task: Option<WorkerWorkflowTask>,
     /// Invocation associated with the lease and reservation.
     pub invocation_id: InvocationId,
     /// Exact active invocation attempt.
@@ -48,6 +51,38 @@ pub struct WorkerLaunchPreparation {
     pub prepared_revision: Revision,
     /// Durable launch claim event, not a native start observation.
     pub event_cursor: EventCursor,
+}
+
+impl WorkerLaunchPreparation {
+    /// Exact work of the admitted workflow task, when this invocation belongs to one.
+    pub const fn workflow_task(&self) -> Option<&WorkerWorkflowTask> {
+        self.workflow_task.as_ref()
+    }
+}
+
+pub(crate) struct WorkerLaunchClaim {
+    preparation: WorkerLaunchPreparation,
+    task_binding: Option<workflow_task::WorkflowTaskBinding>,
+}
+
+impl WorkerLaunchClaim {
+    pub(crate) fn read_context(
+        mut self,
+        conn: &Connection,
+        config: &StoreConfig,
+    ) -> Result<(WorkerLaunchPreparation, Vec<u8>), StoreError> {
+        let manifest = crate::objects::read_verified_evidence_bytes_bounded(
+            conn,
+            config,
+            self.preparation.context_manifest_digest,
+            unleash_protocol::MAX_FRAME_BYTES,
+        )?;
+        self.preparation.workflow_task = self
+            .task_binding
+            .map(|binding| binding.read_inputs(conn, config))
+            .transpose()?;
+        Ok((self.preparation, manifest))
+    }
 }
 
 /// Native identity observed by the daemon on its owned child after Ready.
@@ -100,7 +135,7 @@ pub(crate) fn claim_worker_launch(
     config: &StoreConfig,
     now: TimestampMs,
     admission: &AdmissionCommit,
-) -> Result<WorkerLaunchPreparation, StoreError> {
+) -> Result<WorkerLaunchClaim, StoreError> {
     let (AdmissionUnit::Invocation(invocation), Some(attempt)) =
         (admission.unit, admission.attempt_id)
     else {
@@ -111,7 +146,8 @@ pub(crate) fn claim_worker_launch(
     require_admitted_revision(tx, invocation, admission.revision)?;
     let context = read_launch_context(tx, &daemon, now, admission, (invocation, attempt), anchor)?;
     validate_scope_and_subjects(tx, admission.unit, context.project)?;
-    persist_claim(
+    let task_binding = workflow_task::read_binding(tx, invocation)?;
+    let preparation = persist_claim(
         tx,
         config,
         &daemon,
@@ -119,7 +155,11 @@ pub(crate) fn claim_worker_launch(
         admission,
         (invocation, attempt),
         context,
-    )
+    )?;
+    Ok(WorkerLaunchClaim {
+        preparation,
+        task_binding,
+    })
 }
 
 fn validate_launch_authority(
@@ -355,6 +395,7 @@ fn persist_claim(
     validate_launch_sequence(event_cursor)?;
     Ok(WorkerLaunchPreparation {
         admission: admission.clone(),
+        workflow_task: None,
         invocation_id: invocation,
         attempt_id: attempt,
         agent_id: context.agent,
