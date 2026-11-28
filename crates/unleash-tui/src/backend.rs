@@ -201,11 +201,15 @@ fn fresh_uuid() -> Uuid {
 /// Session I/O : connexion établie, ou fermée après une coupure (reprise paresseuse sur lecture).
 struct Session {
     client: Option<UnleashClient>,
+    initial_snapshot_attempted: bool,
 }
 
 impl Session {
     const fn closed() -> Self {
-        Self { client: None }
+        Self {
+            client: None,
+            initial_snapshot_attempted: false,
+        }
     }
 
     const fn is_open(&self) -> bool {
@@ -235,6 +239,7 @@ async fn connect(config: &ClientConfig, upd_tx: &mpsc::Sender<BackendUpdate>) ->
             .await;
             Session {
                 client: Some(client),
+                initial_snapshot_attempted: false,
             }
         }
         Err(err) => {
@@ -294,6 +299,21 @@ async fn execute_query(
     client: &mut UnleashClient,
     operation: OperationName,
 ) -> Result<BackendUpdate, ClientError> {
+    if operation == OperationName::GetStateSnapshot {
+        let request_id = RequestId::from_uuid(fresh_uuid());
+        return match client
+            .get_state_snapshot(request_id, None, Map::new())
+            .await
+        {
+            Ok((result, watermark)) => Ok(BackendUpdate::QueryAnswered {
+                operation,
+                result,
+                watermark: Some(watermark),
+            }),
+            Err(ClientError::Remote(error)) => Ok(BackendUpdate::QueryRefused { operation, error }),
+            Err(error) => Err(error),
+        };
+    }
     let response = query(client, operation, None, Map::new()).await;
     if operation == OperationName::ListProjects {
         return workflow_read(response, |result| BackendUpdate::WorkflowProjects {
@@ -361,6 +381,12 @@ async fn dispatch(
         }
         (_, None) => return,
         (BackendCommand::ExecuteQuery { operation }, Some(client)) => {
+            if operation == OperationName::GetStateSnapshot {
+                if session.initial_snapshot_attempted {
+                    return;
+                }
+                session.initial_snapshot_attempted = true;
+            }
             execute_query(client, operation).await
         }
         (
@@ -452,7 +478,15 @@ pub async fn run_backend_io_worker(
         if upd_tx.is_closed() {
             break;
         }
-        if !session.is_open() && !matches!(cmd, BackendCommand::SendCommand { .. }) {
+        if !session.is_open()
+            && !matches!(
+                cmd,
+                BackendCommand::SendCommand { .. }
+                    | BackendCommand::ExecuteQuery {
+                        operation: OperationName::GetStateSnapshot,
+                    }
+            )
+        {
             session = connect(&config, &upd_tx).await;
         }
         dispatch(&mut session, &upd_tx, cmd).await;
