@@ -11,12 +11,14 @@ use serde_json::{Map, Value};
 use unleash_domain::{
     MissionId, ModelPolicy, ProjectId, Revision, Sha256Digest, skill::is_supported_skill_format,
 };
-use unleash_protocol::{MAX_FRAME_BYTES, ProtocolError, ReasonCode, from_json_str_strict};
+use unleash_protocol::{
+    MAX_FRAME_BYTES, ProtocolError, ReasonCode, canonical_sha256, from_json_str_strict,
+};
 use uuid::Uuid;
 
 use crate::{
-    RegistryEntryKey, RegistryVersionKey, StoreConfig, StoreError, WorkflowValidationRegistryEntry,
-    WorkflowValidationRegistryScope,
+    RegistryEntryKey, RegistryVersionKey, StoreConfig, StoreError, WorkflowEntryContract,
+    WorkflowEntryRulePass, WorkflowValidationRegistryEntry, WorkflowValidationRegistryScope,
     objects::{read_verified_evidence_bytes_bounded, read_verified_object_bytes_conn},
     workflow_activation::push_workflow_children,
     workflow_publication::RunPublicationProvenance,
@@ -720,38 +722,48 @@ impl TaskWorkerRole {
         project: ProjectId,
     ) -> Result<(WorkflowValidationRegistryEntry, Value), StoreError> {
         let pinned = &self.pinned_contract;
+        let entry = pinned.contract_entry(conn, project)?;
+        let profile = read_worker_document(conn, config, pinned.content_hash)?;
+        Ok((entry, profile))
+    }
+}
+
+impl RegistryVersion {
+    fn contract_entry(
+        &self,
+        conn: &Connection,
+        project: ProjectId,
+    ) -> Result<WorkflowValidationRegistryEntry, StoreError> {
         let unavailable =
             || StoreError::EvidenceUnavailable("pinned entry contract unavailable".to_owned());
-        let owner = pinned.scope.owner().ok_or_else(unavailable)?;
-        let scope = match pinned.scope.kind.as_str() {
+        let owner = self.scope.owner().ok_or_else(unavailable)?;
+        let scope = match self.scope.kind.as_str() {
             "global" if owner == "global" => WorkflowValidationRegistryScope::Global,
             "project" if owner == project.to_string() => {
                 WorkflowValidationRegistryScope::Project(project)
             }
             _ => return Err(unavailable()),
         };
-        require_registry_version(conn, &pinned.id, pinned.content_hash, true)?;
+        require_registry_version(conn, &self.id, self.content_hash, true)?;
         let (entry_id, version): (String, i64) = conn
             .query_row(
                 "SELECT entry_id, version FROM registry_versions
                   WHERE registry_version_id=?1 AND entry_kind='contract'
                     AND scope_kind=?2 AND scope_owner_key=?3",
-                params![pinned.id, pinned.scope.kind, owner],
+                params![self.id, self.scope.kind, owner],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?
             .ok_or_else(unavailable)?;
         let version = u64::try_from(version).map_err(|_| unavailable())?;
-        let profile = read_worker_document(conn, config, pinned.content_hash)?;
-        let entry = WorkflowValidationRegistryEntry {
+        Ok(WorkflowValidationRegistryEntry {
             entry_kind: "contract".to_owned(),
             scope,
             entry_id: RegistryEntryKey(entry_id),
             version,
-            registry_version_id: RegistryVersionKey(pinned.id.clone()),
-            content_hash: pinned.content_hash,
-        };
-        Ok((entry, profile))
+            registry_version_id: RegistryVersionKey(self.id.clone()),
+            content_hash: self.content_hash,
+        })
     }
 }
 
@@ -1002,6 +1014,32 @@ pub(crate) struct EntryTask {
     pub timeout_seconds: u32,
     /// Policy of the engaged definition; the writer refuses on it before the first effect.
     pub model_policy: ModelPolicy,
+    pub contract_verdict: Option<Box<EntryContractVerdict>>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct EntryContractVerdict {
+    pub skill: RegistryVersion,
+    pub contract: RegistryVersion,
+    entry: WorkflowValidationRegistryEntry,
+    pub input_sha256: Sha256Digest,
+    pub execution_versions: Value,
+    pub rule_results: Vec<WorkflowEntryRulePass>,
+}
+
+impl EntryContractVerdict {
+    pub(crate) fn revalidate_pin(
+        &self,
+        conn: &Connection,
+        project: ProjectId,
+    ) -> Result<(), StoreError> {
+        if self.contract.contract_entry(conn, project)? != self.entry {
+            return Err(StoreError::EvidenceUnavailable(
+                "pinned entry contract changed before recording its verdict".to_owned(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Deserialize)]
@@ -1043,11 +1081,11 @@ where
 }
 
 impl EntrySkill {
-    fn retained_contract(
+    fn retained_contract<'a>(
         self,
         conn: &Connection,
-        contracts: &[RegistryVersion],
-    ) -> Result<String, StoreError> {
+        contracts: &'a [RegistryVersion],
+    ) -> Result<&'a RegistryVersion, StoreError> {
         let Some(contract) = self.contract else {
             let profile = self
                 .contract_profile
@@ -1099,6 +1137,10 @@ impl RunPlan {
         &self,
         conn: &Connection,
         config: &StoreConfig,
+        project: ProjectId,
+        evaluate: impl FnOnce(
+            WorkflowEntryContract<'_>,
+        ) -> Result<Vec<WorkflowEntryRulePass>, StoreError>,
     ) -> Result<RunEntry, StoreError> {
         self.revalidate_start(conn)?;
         let workflow: Value = read_document(conn, config, self.definition_hash)?;
@@ -1136,7 +1178,7 @@ impl RunPlan {
             (entry_failure(body)?, 1)
         } else {
             let (node_id, activations) = entry_task_path(body)?;
-            let task = self.entry_task(conn, config, &workflow, node_id)?;
+            let task = self.entry_task((conn, config, project), &workflow, node_id, evaluate)?;
             (RunEntryKind::Task(task), activations)
         };
         Ok(RunEntry {
@@ -1149,11 +1191,14 @@ impl RunPlan {
 
     fn entry_task(
         &self,
-        conn: &Connection,
-        config: &StoreConfig,
+        read: (&Connection, &StoreConfig, ProjectId),
         workflow: &Value,
         node_id: &str,
+        evaluate: impl FnOnce(
+            WorkflowEntryContract<'_>,
+        ) -> Result<Vec<WorkflowEntryRulePass>, StoreError>,
     ) -> Result<EntryTask, StoreError> {
+        let (conn, config, _) = read;
         let task = crate::workflow_activation::verify_task_node(workflow, node_id, 1)?;
         let model_policy = definition_model_policy(workflow)?;
         require_agent_task_allowed(model_policy, node_id)?;
@@ -1189,23 +1234,73 @@ impl RunPlan {
         if !is_supported_skill_format(&document) {
             return Err(invalid("unsupported entry skill definition"));
         }
-        let skill = EntrySkill::deserialize(document).map_err(ProtocolError::Json)?;
+        let skill = EntrySkill::deserialize(&document).map_err(ProtocolError::Json)?;
         let contract = skill.retained_contract(conn, contracts)?;
+        let contract_verdict =
+            evaluate_entry_contract(read, task, (&document, entry_skill, contract), evaluate)?;
         Ok(EntryTask {
             node_id: node_id.to_owned(),
             scope: scope.clone(),
-            contract_version_id: contract,
+            contract_version_id: contract.id.clone(),
             timeout_seconds,
             model_policy,
+            contract_verdict,
         })
     }
 }
 
-fn retained_entry_contract(
+fn evaluate_entry_contract(
+    (conn, config, project): (&Connection, &StoreConfig, ProjectId),
+    task: &Value,
+    (skill, skill_pin, contract_pin): (&Value, &RegistryVersion, &RegistryVersion),
+    evaluate: impl FnOnce(
+        WorkflowEntryContract<'_>,
+    ) -> Result<Vec<WorkflowEntryRulePass>, StoreError>,
+) -> Result<Option<Box<EntryContractVerdict>>, StoreError> {
+    let rule_count = skill
+        .pointer("/contract/rules")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|rule| rule.get("phase").and_then(Value::as_str) == Some("input"))
+        .count();
+    if rule_count == 0 {
+        return Ok(None);
+    }
+    let entry = contract_pin.contract_entry(conn, project)?;
+    let profile: Value = read_worker_document(conn, config, contract_pin.content_hash)?;
+    let inputs = task
+        .get("inputs")
+        .ok_or_else(|| invalid("entry task inputs unavailable"))?;
+    let rule_results = evaluate(WorkflowEntryContract {
+        contract: &entry,
+        skill,
+        profile: &profile,
+        inputs,
+    })?;
+    if rule_results.len() != rule_count {
+        return Err(StoreError::EvidenceUnavailable(
+            "incomplete evaluation of pinned entry rules".to_owned(),
+        ));
+    }
+    let execution_versions = profile
+        .get("execution_versions")
+        .ok_or_else(|| invalid("missing pinned entry contract execution versions"))?;
+    Ok(Some(Box::new(EntryContractVerdict {
+        skill: skill_pin.clone(),
+        contract: contract_pin.clone(),
+        entry,
+        input_sha256: canonical_sha256(inputs)?,
+        execution_versions: execution_versions.clone(),
+        rule_results,
+    })))
+}
+
+fn retained_entry_contract<'a>(
     conn: &Connection,
-    versions: &[RegistryVersion],
+    versions: &'a [RegistryVersion],
     requested: &VersionRef,
-) -> Result<String, StoreError> {
+) -> Result<&'a RegistryVersion, StoreError> {
     let mut selected = None;
     for version in versions {
         if requested.scope.as_ref().is_some_and(|scope| {
@@ -1225,13 +1320,13 @@ fn retained_entry_contract(
             ],
             |row| row.get(0),
         )?;
-        if matches && selected.replace(version.id.as_str()).is_some() {
+        if matches && selected.replace(version).is_some() {
             return Err(StoreError::EvidenceUnavailable(
                 "entry skill contract is ambiguous in its retained binding".to_owned(),
             ));
         }
     }
-    selected.map(str::to_owned).ok_or_else(|| {
+    selected.ok_or_else(|| {
         StoreError::EvidenceUnavailable(
             "entry skill contract is absent from its retained binding".to_owned(),
         )

@@ -214,7 +214,7 @@ pub use workflow_draft::derived::{DerivedWorkflowDraftProjection, PreparedDerive
 pub use workflow_publication::PreparedWorkflowPublication;
 pub use workflow_run_creation::PreparedRunPublication;
 pub use workflow_run_projection::WorkflowRunProjection;
-pub use workflow_run_start::PreparedRunStart;
+pub use workflow_run_start::{PreparedRunStart, WorkflowEntryContract, WorkflowEntryRulePass};
 pub use workflow_validation_registry::{
     RegistryEntryKey, RegistryVersionKey, WorkflowValidationRegistryEntry,
     WorkflowValidationRegistryScope,
