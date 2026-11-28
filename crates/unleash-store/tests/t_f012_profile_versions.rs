@@ -1670,55 +1670,104 @@ fn t_f012_002_restore_preserves_historical_command_key_without_reactivating_rece
     );
 }
 
-#[test]
-fn t_f012_002_v011_interrupted_migration_is_atomic_and_legacy_cannot_be_promoted() {
-    let directory = local_test_dir("f012-profile-v011-rollback").unwrap();
-    let mut old = StoreConfig::new(directory.path());
-    old.max_supported_schema_version = 10;
-    let store = UnleashStore::open(old.clone()).unwrap();
-    store.execute_in_writer_tx(WriteCriticality::Critical,|tx,_| {tx.execute("INSERT INTO provider_profiles(profile_version_ref,provider_id,locality,pricing_version,source_kind,created_at_ms) VALUES('legacy','provider','local_only','none_local','user_declared',17)",[])?;Ok(())}).unwrap();
-    let backup = store
-        .prepare_backup(PrepareBackupRequest {
-            destination_dir: directory.path().join("pre-migration"),
-            retention_tier: BackupRetentionTier::Manual,
-            coverage: "db_and_objects".to_owned(),
+const OPAQUE_PROFILE_REF: &str = "historical opaque ref";
+
+fn seed_opaque_profile(store: &UnleashStore) {
+    store
+        .execute_in_writer_tx(WriteCriticality::Critical, |tx, _| {
+            tx.execute(
+                "INSERT INTO provider_profiles
+                 (profile_version_ref, provider_id, locality, pricing_version,
+                  price_valid_until_ms, source_kind, pricing_stale_policy, created_at_ms)
+                 VALUES (?1, 'old-provider', 'local_only', 'none_local', NULL,
+                         'user_declared', 'warn', 17)",
+                [OPAQUE_PROFILE_REF],
+            )?;
+            Ok(())
         })
         .unwrap();
-    store.shutdown().unwrap();
-    let mut next = StoreConfig::new(directory.path());
-    next.max_supported_schema_version = 11;
-    let mut interrupted = next.clone();
-    interrupted.cutpoints = Arc::new(FailOnce {
-        point: StoreCutpoint::C11MigrationInProgress,
-        armed: AtomicBool::new(true),
-    });
-    assert!(UnleashStore::open_with_migration_backup(interrupted, Some(backup.backup_id)).is_err());
-    let historical = UnleashStore::open(old).unwrap();
-    assert_eq!(historical.daemon_state().unwrap().schema_version, 10);
-    historical.read_snapshot(|conn,_| {assert!(conn.prepare("SELECT profile_id FROM provider_profiles").is_err());let count:i64=conn.query_row("SELECT COUNT(*) FROM provider_profiles WHERE profile_version_ref='legacy' AND created_at_ms=17",[],|r|r.get(0))?;assert_eq!(count,1);Ok(())}).unwrap();
-    historical.shutdown().unwrap();
-    let current = UnleashStore::open_with_migration_backup(next, Some(backup.backup_id)).unwrap();
-    assert_eq!(current.daemon_state().unwrap().schema_version, 11);
-    current.execute_in_writer_tx(WriteCriticality::Critical,|tx,_| {assert!(tx.execute("UPDATE provider_profiles SET profile_id=?1 WHERE profile_version_ref='legacy'",[PROFILE.to_string()]).is_err());assert!(tx.execute("INSERT INTO provider_profiles(profile_version_ref,provider_id,locality,pricing_version,source_kind,created_at_ms,profile_id) VALUES('partial','provider','local_only','none_local','user_declared',0,?1)",[PROFILE.to_string()]).is_err());Ok(())}).unwrap();
+}
+
+fn opaque_profile_row(store: &UnleashStore) -> Vec<rusqlite::types::Value> {
+    store
+        .read_snapshot(|conn, _| {
+            let mut statement = conn
+                .prepare("SELECT * FROM provider_profiles WHERE profile_version_ref = ?1")?;
+            let count = statement.column_count();
+            Ok(statement.query_row([OPAQUE_PROFILE_REF], |row| {
+                (0..count)
+                    .map(|i| row.get(i))
+                    .collect::<Result<Vec<_>, _>>()
+            })?)
+        })
+        .unwrap()
 }
 
 #[test]
-fn t_f012_002_v011_preserves_legacy_profile_and_probe_links() {
-    let directory = local_test_dir("f012-profile-v011").unwrap();
-    let mut old = StoreConfig::new(directory.path());
-    old.max_supported_schema_version = 10;
-    let store = UnleashStore::open(old).unwrap();
+fn t_f012_002_current_schema_refuses_incomplete_or_promoted_profile_metadata() {
+    let directory = local_test_dir("f012-current-profile-authority").unwrap();
+    let store = UnleashStore::open(StoreConfig::new(directory.path())).unwrap();
+    seed_opaque_profile(&store);
+    let before = opaque_profile_row(&store);
+
+    let promoted = store.execute_in_writer_tx(WriteCriticality::Critical, |tx, _| {
+        Ok(tx.execute(
+            "UPDATE provider_profiles SET profile_id = ?1 WHERE profile_version_ref = ?2",
+            rusqlite::params![PROFILE.to_string(), OPAQUE_PROFILE_REF],
+        )?)
+    });
+    assert!(
+        matches!(
+            &promoted,
+            Err(StoreError::InvariantViolation(detail))
+                if detail == "configured provider profile immutable; legacy cannot be promoted"
+        ),
+        "une référence opaque ne porte aucune autorité configurée : {promoted:?}"
+    );
+
+    let partial = store.execute_in_writer_tx(WriteCriticality::Critical, |tx, _| {
+        Ok(tx.execute(
+            "INSERT INTO provider_profiles
+             (profile_version_ref, provider_id, locality, pricing_version, source_kind,
+              created_at_ms, profile_id)
+             VALUES ('partial', 'provider', 'local_only', 'none_local', 'user_declared', 0, ?1)",
+            [PROFILE.to_string()],
+        )?)
+    });
+    assert!(
+        matches!(
+            &partial,
+            Err(StoreError::InvariantViolation(detail))
+                if detail == "configured provider profile metadata incomplete"
+        ),
+        "le profil configuré exige une provenance complète : {partial:?}"
+    );
+
+    assert_eq!(counts(&store), (0, 0, 0, 0));
+    assert_eq!(opaque_profile_row(&store), before);
+    assert!(
+        store
+            .resolve_provider_profile_snapshot(PROFILE, 1)
+            .unwrap()
+            .value
+            .is_none()
+    );
+    store.shutdown().unwrap();
+}
+
+#[test]
+fn t_f012_002_current_schema_retains_opaque_profile_and_probe_links_after_reopen() {
+    let directory = local_test_dir("f012-current-profile-link").unwrap();
+    let config = StoreConfig::new(directory.path());
+    let store = UnleashStore::open(config.clone()).unwrap();
     store
         .register_principal("profile-user", "user", "user:profile")
         .unwrap();
-    store.execute_in_writer_tx(WriteCriticality::Critical, |tx, _| {
-        tx.execute("INSERT INTO provider_profiles(profile_version_ref,provider_id,locality,pricing_version,price_valid_until_ms,source_kind,pricing_stale_policy,created_at_ms) VALUES('historical opaque ref','old-provider','local_only','none_local',NULL,'user_declared','warn',17)", [])?;
-        Ok(())
-    }).unwrap();
+    seed_opaque_profile(&store);
     store
         .commit_command(probe_command(
             &store,
-            "historical opaque ref",
+            OPAQUE_PROFILE_REF,
             "historical-id",
             "old-model",
             700,
@@ -1728,29 +1777,14 @@ fn t_f012_002_v011_preserves_legacy_profile_and_probe_links() {
         .inspect_provider_probe(unleash_domain::ProviderProbeId::from_u128(700))
         .unwrap()
         .unwrap();
-    let before = store
-        .read_snapshot(|conn, _| {
-            let mut statement = conn.prepare("SELECT * FROM provider_profiles")?;
-            let count = statement.column_count();
-            Ok(statement.query_row([], |row| {
-                (0..count)
-                    .map(|i| row.get::<_, rusqlite::types::Value>(i))
-                    .collect::<Result<Vec<_>, _>>()
-            })?)
-        })
-        .unwrap();
-    let backup = store
-        .prepare_backup(PrepareBackupRequest {
-            destination_dir: directory.path().join("pre-v011"),
-            retention_tier: BackupRetentionTier::Manual,
-            coverage: "db_and_objects".to_owned(),
-        })
-        .unwrap();
+    assert_eq!(
+        context_before.context.profile.profile_version_ref,
+        OPAQUE_PROFILE_REF
+    );
+    assert_eq!(context_before.context.preparation.requested_profile_id, "historical-id");
+    let before = opaque_profile_row(&store);
     store.shutdown().unwrap();
-    let mut next = StoreConfig::new(directory.path());
-    next.max_supported_schema_version = 11;
-    let store = UnleashStore::open_with_migration_backup(next, Some(backup.backup_id)).unwrap();
-    assert_eq!(store.daemon_state().unwrap().schema_version, 11);
+    let store = UnleashStore::open(config).unwrap();
     assert_eq!(
         store
             .inspect_provider_probe(unleash_domain::ProviderProbeId::from_u128(700))
@@ -1758,12 +1792,20 @@ fn t_f012_002_v011_preserves_legacy_profile_and_probe_links() {
             .unwrap(),
         context_before
     );
-    store.read_snapshot(|conn, _| {
-        let after = conn.query_row("SELECT profile_version_ref,provider_id,locality,pricing_version,price_valid_until_ms,source_kind,pricing_stale_policy,created_at_ms FROM provider_profiles", [], |row| (0..8).map(|i| row.get::<_,rusqlite::types::Value>(i)).collect::<Result<Vec<_>,_>>())?;
-        assert_eq!(after, before);
-        let identity: (Option<String>,Option<i64>) = conn.query_row("SELECT profile_id,profile_version FROM provider_profiles", [], |row| Ok((row.get(0)?,row.get(1)?)))?;
-        assert_eq!(identity, (None,None));
-        assert!(!conn.prepare("PRAGMA foreign_key_check")?.exists([])?);
-        Ok(())
-    }).unwrap();
+    assert_eq!(opaque_profile_row(&store), before);
+    assert_eq!(counts(&store), (0, 0, 0, 0));
+    store
+        .read_snapshot(|conn, _| {
+            let identity: (Option<String>, Option<i64>) = conn.query_row(
+                "SELECT profile_id, profile_version FROM provider_profiles
+                 WHERE profile_version_ref = ?1",
+                [OPAQUE_PROFILE_REF],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            assert_eq!(identity, (None, None));
+            assert!(!conn.prepare("PRAGMA foreign_key_check")?.exists([])?);
+            Ok(())
+        })
+        .unwrap();
+    store.shutdown().unwrap();
 }
