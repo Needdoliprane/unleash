@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! T-F006-009 / AC-F006-009 / REQ-COMP-009 — première publication révisionnée.
+//! T-F006-007 / REQ-COMP-007 — compilation sur un catalogue figé.
 
 #![expect(
     clippy::expect_used,
@@ -19,7 +20,7 @@ use std::path::Path;
 
 use serde_json::{Map, Value, json};
 use unleash_client::{ClientConfig, ClientError, UnleashClient};
-use unleash_daemon::{DaemonConfig, DaemonStartOutcome, UnleashDaemon};
+use unleash_daemon::{DaemonConfig, DaemonHandle, DaemonStartOutcome, UnleashDaemon};
 use unleash_domain::{
     ActorId, AgentLevel, CommandId, DraftId, ProjectId, RequestId, Revision, Sequence, Sha256Digest,
 };
@@ -30,8 +31,8 @@ use unleash_protocol::workflow_validation::{
 };
 use unleash_protocol::{
     ClientKind, CommandEnvelope, CommandReceipt, CreateRunSource, ErrorCode, EventCausation,
-    ProtocolVersion, ReasonCode, ReceiptState, WorkflowValidationProjection, canonical_sha256,
-    canonicalize_to_vec,
+    ProtocolVersion, QueryEnvelope, ReasonCode, ReceiptState, WorkflowValidationProjection,
+    canonical_sha256, canonicalize_to_vec,
 };
 use unleash_store::{
     AggregateKind, CallerAuthority, CommandMutation, CommitCommandRequest, PrepareObjectRequest,
@@ -423,6 +424,23 @@ fn assert_publication_event(store: &UnleashStore, receipt: &CommandReceipt, dige
     clippy::panic,
     reason = "Le témoin exige un daemon prêt sur son socket privé"
 )]
+async fn start_fixture_daemon(config: DaemonConfig) -> (DaemonHandle, UnleashClient) {
+    let DaemonStartOutcome::Started(daemon) = UnleashDaemon::start(config)
+        .await
+        .expect("démarrer le daemon de fixture")
+    else {
+        panic!("une instance de fixture prête est attendue");
+    };
+    let client = UnleashClient::connect(ClientConfig::new(
+        daemon.socket_path().to_owned(),
+        ClientKind::Cli,
+        "0.1.0",
+    ))
+    .await
+    .expect("ouvrir le socket de fixture");
+    (daemon, client)
+}
+
 async fn assert_publication(catalogue: Value) {
     let rendezvous = local_test_dir("f006-publish-rdv").expect("répertoire de socket de fixture");
     tokio::fs::set_permissions(rendezvous.path(), std::fs::Permissions::from_mode(0o700))
@@ -437,24 +455,12 @@ async fn assert_publication(catalogue: Value) {
             .expect("préparation durable du brouillon et de son rapport");
     let digest = Sha256Digest::from_bytes(&normalized);
 
-    let config = DaemonConfig {
+    let (daemon, mut client) = start_fixture_daemon(DaemonConfig {
         data_root: Some(data_root.clone()),
         rendezvous_dir: Some(rendezvous.path().to_path_buf()),
         ..DaemonConfig::default()
-    };
-    let DaemonStartOutcome::Started(daemon) = UnleashDaemon::start(config)
-        .await
-        .expect("démarrer le daemon de fixture")
-    else {
-        panic!("une instance de fixture prête est attendue");
-    };
-    let mut client = UnleashClient::connect(ClientConfig::new(
-        daemon.socket_path().to_owned(),
-        ClientKind::Cli,
-        "0.1.0",
-    ))
-    .await
-    .expect("ouvrir le socket de fixture");
+    })
+    .await;
 
     let published = publish_and_derive(&mut client, &report, digest).await;
     drop(client);
@@ -826,4 +832,154 @@ fn t_f006_009_refuses_publication_without_the_role_contract_in_the_catalogue() {
         .store
         .shutdown()
         .expect("fermer le Store du témoin de refus");
+}
+
+struct FrozenCatalogueFixture {
+    draft_digest: Sha256Digest,
+    normalized_digest: Sha256Digest,
+    manifest: Vec<u8>,
+}
+
+fn seed_frozen_catalogue(config: StoreConfig) -> FrozenCatalogueFixture {
+    let actor = ActorId::new(format!("uid:{}", effective_uid())).expect("acteur local de fixture");
+    let (fixture, _, _) = workflow_run::prepare(config, actor.clone(), AgentLevel::N, |_, _, _| {});
+    let (draft_digest, normalized) = seed_contract_draft(&fixture.store, &actor);
+    let (role, skill, [contract, _]) =
+        publish_contract_fixture(&fixture, &actor, FixtureSkillContract::Embedded);
+    fixture
+        .store
+        .shutdown()
+        .expect("fermer le Store après publication du catalogue");
+    FrozenCatalogueFixture {
+        draft_digest,
+        normalized_digest: Sha256Digest::from_bytes(&normalized),
+        manifest: publication_catalogue(&[contract, role, skill]),
+    }
+}
+
+async fn validate_and_read_catalogue_report(
+    client: &mut UnleashClient,
+    id: u128,
+    report_id: Uuid,
+    catalogue: Option<WorkflowCatalogueSnapshotRef>,
+) -> Result<WorkflowValidationProjection, ClientError> {
+    let command = CommandEnvelope {
+        protocol_version: ProtocolVersion,
+        request_id: RequestId::from_u128(id),
+        command_id: CommandId::from_u128(id),
+        authority_generation: client.hello().authority_generation,
+        actor_ref: None,
+        project_id: Some(PROJECT),
+        aggregate_id: report_id,
+        expected_revision: Revision::INITIAL,
+        command_type: "ValidateWorkflowDraft".to_owned(),
+        payload: fixture_payload(json!({
+            "draft_id": DRAFT,
+            "draft_revision": Revision::new(1),
+            "catalogue_snapshot_ref": catalogue,
+        })),
+    };
+    let receipt = client.send_command(&command).await?;
+    assert_eq!(receipt.state, ReceiptState::Completed);
+    assert_eq!(receipt.command_id, command.command_id);
+    assert_eq!(receipt.aggregate_id, report_id);
+    assert_eq!(receipt.new_revision, Revision::new(1));
+    assert_eq!(
+        receipt.result_ref,
+        Some(format!("workflow-validation:{report_id}"))
+    );
+
+    let query = QueryEnvelope {
+        protocol_version: ProtocolVersion,
+        request_id: RequestId::from_u128(id + 1),
+        query_type: "GetWorkflowValidation".to_owned(),
+        project_id: command.project_id,
+        payload: fixture_payload(json!({ "validation_report_id": report_id })),
+    };
+    let response = client.query(&query).await?;
+    let cursor = response.watermark.expect("curseur de relecture du rapport");
+    assert_eq!(cursor.stream_id, receipt.event_cursor.stream_id);
+    assert!(cursor.sequence >= receipt.event_cursor.sequence);
+    Ok(serde_json::from_value(response.result).expect("rapport typé"))
+}
+
+fn assert_frozen_catalogue_manifest(
+    config: StoreConfig,
+    reference: WorkflowCatalogueSnapshotRef,
+    expected: &[u8],
+) {
+    let store = UnleashStore::open(config).expect("rouvrir le Store de validation");
+    let manifest = store
+        .read_workflow_validation_catalogue_manifest(PROJECT, reference, None)
+        .expect("relire le manifeste durable et ses trois pins");
+    assert_eq!(manifest.as_slice(), expected);
+    store.shutdown().expect("fermer le Store de relecture");
+}
+
+#[tokio::test]
+async fn t_f006_007_revalidates_against_the_exact_frozen_catalogue() {
+    let rendezvous = local_test_dir("f006-frozen-rdv").expect("répertoire de socket de fixture");
+    tokio::fs::set_permissions(rendezvous.path(), std::fs::Permissions::from_mode(0o700))
+        .await
+        .expect("protéger le répertoire de rendez-vous");
+    let data = local_test_dir("f006-frozen-data").expect("données SQLite de fixture");
+    let store_config = fixture_store_config(data.path());
+    let seed_config = store_config.clone();
+    let fixture = tokio::task::spawn_blocking(move || seed_frozen_catalogue(seed_config))
+        .await
+        .expect("publier les dépendances locales et créer le brouillon");
+    let config = DaemonConfig {
+        data_root: Some(data.path().to_path_buf()),
+        rendezvous_dir: Some(rendezvous.path().to_path_buf()),
+        ..DaemonConfig::default()
+    };
+
+    let (daemon, mut client) = start_fixture_daemon(config.clone()).await;
+    let first = validate_and_read_catalogue_report(&mut client, 0x6940, REPORT, None).await;
+    drop(client);
+    daemon
+        .shutdown_graceful("F006 catalogue capturé")
+        .await
+        .expect("arrêter le daemon après la première validation");
+    drop(daemon);
+    let first = first.expect("valider le brouillon avec le catalogue local applicable");
+    assert_eq!(first.validation_report_id, REPORT);
+    assert_eq!(first.project_id, PROJECT);
+    assert_eq!(first.draft_id, DRAFT);
+    assert_eq!(first.draft_revision, Revision::new(1));
+    assert_eq!(first.draft_digest, fixture.draft_digest);
+    assert_eq!(first.status, WorkflowValidationStatus::Valid);
+    assert_eq!(first.workflow_profile, Some(WorkflowValidationProfile::V1));
+    assert_eq!(first.normalized_digest, Some(fixture.normalized_digest));
+    let reference = first.catalogue_snapshot_ref;
+    assert_eq!(
+        reference,
+        WorkflowCatalogueSnapshotRef {
+            schema_version: 1,
+            digest: Sha256Digest::from_bytes(&fixture.manifest),
+        }
+    );
+    tokio::task::spawn_blocking(move || {
+        assert_frozen_catalogue_manifest(store_config, reference, &fixture.manifest);
+    })
+    .await
+    .expect("vérifier les trois pins exacts avant de reprendre le catalogue");
+
+    let (daemon, mut client) = start_fixture_daemon(config).await;
+    let second_id = Uuid::from_u128(0x6944);
+    let second =
+        validate_and_read_catalogue_report(&mut client, 0x6942, second_id, Some(reference)).await;
+    drop(client);
+    daemon
+        .shutdown_graceful("F006 catalogue réutilisé")
+        .await
+        .expect("arrêter le daemon après la validation avec référence");
+    let second = second.expect("valider la même révision avec le catalogue conservé");
+    assert_eq!(
+        second,
+        WorkflowValidationProjection {
+            validation_report_id: second_id,
+            ..first
+        }
+    );
 }
