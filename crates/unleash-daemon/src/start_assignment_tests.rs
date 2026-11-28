@@ -2545,6 +2545,101 @@ async fn t_f003_005_daemon_turn_admits_ipc_observed_assignment() {
     finish(route).await;
 }
 
+// T-F003-005 — Un plan vide exige une preuve d'absence d'effet facturable.
+#[tokio::test]
+async fn t_f003_005_daemon_turn_refuses_unattested_empty_effect_budget() {
+    use crate::execution_scheduler::ExecutionSchedulingInputs;
+    use crate::worker_launch::WorkerLaunchError;
+    use unleash_store::AdmissionUnit;
+
+    const POLICY: &str = "policy.unattested-empty-effect-budget";
+    let mut route = route_with_role_policy(Some(POLICY)).await;
+    let preferred = configured_profile_reference(&mut route.client, &route.assign, PROFILE).await;
+    select_assignment_profile(&mut route, 0x5f03_0060, 0, &preferred).await;
+    let bounds = json!({
+        "max_llm_calls": 0,
+        "max_output_tokens": 0,
+        "max_cost_microusd": 0,
+        "max_duration_seconds": 60,
+    });
+    publish_policy_version(
+        &mut route,
+        0x5f03_0061,
+        1,
+        POLICY,
+        &json!([preferred]),
+        &bounds,
+    )
+    .await;
+    let (invocation, queued) = assigned_invocation_in_store(&mut route, 0x5f03_0062).await;
+    assert_eq!(queued["state"], "queued");
+    assert_eq!(queued["attempts"], json!([]));
+    let id: InvocationId = invocation.parse().unwrap();
+    let unit = AdmissionUnit::Invocation(id);
+    let bundle_hash = queued["effective_bundle_hash"].as_str().unwrap();
+    let bundle = stored_document(&route.daemon, bundle_hash).await;
+    assert_eq!(bundle["limits"], bounds);
+
+    let evidence = route
+        .daemon
+        .observe_invocation_admission_eligibility(id)
+        .await
+        .unwrap()
+        .expect("the invocation is eligible before budgeting its effects");
+    let snapshot = queued_observation_snapshot(&route.daemon, id).await;
+    let pool = snapshot.pool.pool_id;
+    assert!(!snapshot.pool.admissions_frozen);
+    assert!(snapshot.pool.current_occupation < snapshot.pool.effective_limit);
+    let [candidate] = snapshot.queued.as_slice() else {
+        panic!("the fixture must queue exactly one candidate");
+    };
+    assert_eq!(candidate.unit, unit);
+    assert!(candidate.queued_at.is_some());
+    assert_eq!(candidate.eligibility_evidence, Some(evidence));
+
+    // Zéro appel modèle et une liste vide laissent les effets métier sans preuve.
+    let mut inputs = ExecutionSchedulingInputs::default();
+    inputs.budgets.insert(unit, Vec::new());
+    let outcome = route
+        .daemon
+        .run_invocation_admission_turn(pool, snapshot.token, inputs)
+        .await;
+
+    let store = Arc::clone(&route.daemon.test_runtime_state().store);
+    let (counts, reservations) = tokio::task::spawn_blocking(move || {
+        store
+            .read_snapshot(|db, _| {
+                let counts = invocation_admission_counts(db, id, pool)?;
+                let reservations: (i64, i64) = db.query_row(
+                    "SELECT (SELECT COUNT(*) FROM capacity_reservations
+                             WHERE owner_type = 'agent_invocation' AND owner_id = ?1),
+                            (SELECT COUNT(*) FROM budget_reservations
+                             JOIN actions USING(action_id) WHERE actions.invocation_id = ?1)",
+                    [id.to_string()],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                Ok((counts, reservations))
+            })
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    finish(route).await;
+    assert_eq!(
+        counts,
+        ("queued".to_owned(), 0, 0, 0),
+        "unattested empty plan committed an admission: {outcome:?}"
+    );
+    assert_eq!(reservations, (0, 0));
+    assert!(
+        matches!(
+            &outcome,
+            Err(WorkerLaunchError::Admission(StoreError::EvidenceUnavailable(_)))
+        ),
+        "expected missing effects evidence, got {outcome:?}"
+    );
+}
+
 /// Relit ensemble la tentative, sa place et l'événement engagé au curseur annoncé.
 async fn admitted_invocation_event_payload(
     store: Arc<UnleashStore>,
