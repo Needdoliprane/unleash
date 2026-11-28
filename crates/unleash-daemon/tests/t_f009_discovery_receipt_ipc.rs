@@ -3,13 +3,14 @@
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
+use serde::Deserialize;
 use serde_json::{Value, json};
 use unleash_client::{ClientConfig, ClientError, UnleashClient};
 use unleash_daemon::{DaemonConfig, DaemonHandle, DaemonStartOutcome, UnleashDaemon};
 use unleash_domain::{ActorId, CommandId, ProjectId, RequestId, Revision, Sha256Digest};
 use unleash_protocol::{
-    ClientKind, CommandEnvelope, CommandReceipt, ErrorCode, ProtocolVersion, QueryEnvelope,
-    ReasonCode, ReceiptState,
+    ClientKind, ClientUploadSegment, CommandEnvelope, CommandReceipt, ErrorCode, ProtocolVersion,
+    QueryEnvelope, ReasonCode, ReceiptState, canonicalize_to_vec,
 };
 use unleash_store::{
     AggregateKind, CallerAuthority, CallerRole, CommandMutation, CommitCommandRequest, StoreConfig,
@@ -558,6 +559,262 @@ async fn t_f009_009_records_and_replays_a_creation_decision()
         discovery_receipt_id,
         catalog_revision,
     )
+}
+
+// T-F009-005 / REQ-KNOW-004/005/008/011.
+// interfaces.md, « Lecture bornée GetDiscoveryReceipt ».
+#[tokio::test]
+async fn t_f009_005_reads_retained_discovery_receipt_in_blocks()
+-> Result<(), Box<dyn std::error::Error>> {
+    let data = local_test_dir("f009-receipt-blocks")?;
+    let rendezvous = local_test_dir("f009-receipt-blocks-rdv")?;
+    let config = discovery_config(data.path(), rendezvous.path())?;
+    let project = ProjectId::from_u128(0xf009_8010);
+    let (daemon, mut client) = start(config.clone()).await;
+    let frame_limit = usize::try_from(client.hello().max_frame_bytes)?;
+    let intent = declare_registry_intent(&mut client, project).await?;
+    let (discover, scope) = discover_project_registry(&client, project, &intent);
+    let search = client.send_command(&discover).await?;
+    assert_eq!(search.state, ReceiptState::Completed);
+    let (query_id, catalog_revision) =
+        read_empty_registry_page(&mut client, project, &intent, &search, &scope).await?;
+    let mut decision = creation_decision(&client, project, &intent, query_id, catalog_revision);
+    fill_discovery_decision_frame(&mut decision, frame_limit)?;
+    let recorded = client.send_command(&decision).await?;
+    assert_eq!(recorded.state, ReceiptState::Completed);
+    assert_eq!(recorded.aggregate_id, decision.aggregate_id);
+    let receipt_id: Uuid = recorded
+        .result_ref
+        .as_deref()
+        .ok_or("UUID F009 attendu")?
+        .parse()?;
+    assert!(!receipt_id.is_nil());
+    assert_ne!(receipt_id, recorded.receipt_id.as_uuid());
+    drop(decision);
+    drop(client);
+    daemon.shutdown_graceful("F009 reçu à relire par blocs").await?;
+    drop(daemon);
+
+    let (retained, digest) = retained_discovery_artifact(data.path(), receipt_id)?;
+    let artifact_size = retained.len();
+    assert!(
+        artifact_size > frame_limit,
+        "le reçu conservé de {artifact_size} octets doit dépasser la trame de {frame_limit} octets"
+    );
+
+    let (daemon, mut client) = start(config).await;
+    let get = QueryEnvelope {
+        protocol_version: ProtocolVersion,
+        request_id: RequestId::from_u128(0xf009_8050),
+        query_type: "GetDiscoveryReceipt".to_owned(),
+        project_id: Some(project),
+        payload: serde_json::Map::from_iter([
+            ("receipt_id".to_owned(), json!(receipt_id)),
+            ("page_size".to_owned(), json!(1)),
+        ]),
+    };
+    let projection = client.query(&get).await.map_err(|error| {
+        format!(
+            "GetDiscoveryReceipt du reçu de {artifact_size} octets (trame de {frame_limit} octets) a échoué ({error})"
+        )
+    })?;
+    assert_eq!(projection.request_id, get.request_id);
+    let watermark = projection.watermark.ok_or("watermark de lecture attendu")?;
+    assert_eq!(watermark.stream_id, recorded.event_cursor.stream_id);
+    assert!(watermark.sequence >= recorded.event_cursor.sequence);
+    assert!(serde_json::to_vec(&projection)?.len() <= frame_limit);
+    let result = projection.result;
+    assert_eq!(result.get("project_id"), Some(&json!(project)));
+    assert!(result.get("receipt").is_none());
+    let artifact = result
+        .get("receipt_artifact")
+        .ok_or("référence F009 attendue")?;
+    assert_eq!(
+        artifact,
+        &json!({
+            "kind": "discovery_receipt",
+            "receipt_id": receipt_id,
+            "schema_version": "unleash.discovery.v1",
+            "digest": digest.as_prefixed_str(),
+            "size_bytes": artifact_size,
+            "media_type": "application/json",
+        })
+    );
+    assert!(matches!(
+        result.get("current_freshness").and_then(Value::as_str),
+        Some("valid" | "stale" | "unknown")
+    ));
+    assert_eq!(result.get("use_state"), Some(&json!("unused")));
+    let history = result.get("history").ok_or("historique borné attendu")?;
+    assert_eq!(history.get("items"), Some(&json!([])));
+    assert_eq!(history.get("next_cursor"), Some(&Value::Null));
+    let bytes = read_discovery_artifact(&mut client, project, artifact, &retained).await?;
+    assert_eq!(bytes.len(), artifact_size);
+    assert_eq!(Sha256Digest::from_bytes(&bytes), digest);
+    assert!(bytes == retained, "les octets relus diffèrent du fichier conservé");
+    let receipt: Value = serde_json::from_slice(&bytes)?;
+    assert!(canonicalize_to_vec(&receipt)? == bytes, "préimage RFC 8785 attendue");
+    assert_eq!(receipt.get("receipt_id"), Some(&json!(receipt_id)));
+    assert_eq!(receipt.get("query_ids"), Some(&json!([query_id])));
+    drop(client);
+    daemon.shutdown_graceful("F009 artefact intégral relu").await?;
+    Ok(())
+}
+
+fn fill_discovery_decision_frame(
+    decision: &mut CommandEnvelope,
+    frame_limit: usize,
+) -> Result<(), Box<dyn std::error::Error>> {
+    const PREFIX: &str = "Reçu synthétique. ";
+    const PATTERN: &str = "Registre technique du projet vide. ";
+    *decision
+        .payload
+        .get_mut("justification")
+        .ok_or("motif attendu")? = Value::String(String::new());
+    // La justification reste dans la trame de commande. Le reçu ajoute ses métadonnées.
+    let fixed_size = serde_json::to_vec(decision)?.len() + PREFIX.len();
+    let tail_size = frame_limit
+        .checked_sub(fixed_size)
+        .ok_or("trame de commande trop petite")?;
+    let mut justification = PATTERN.repeat(tail_size.div_ceil(PATTERN.len()));
+    justification.truncate(tail_size);
+    justification.insert_str(0, PREFIX);
+    *decision
+        .payload
+        .get_mut("justification")
+        .ok_or("motif attendu")? = Value::String(justification);
+    assert_eq!(serde_json::to_vec(decision)?.len(), frame_limit);
+    Ok(())
+}
+
+fn retained_discovery_artifact(
+    data: &Path,
+    receipt_id: Uuid,
+) -> Result<(Vec<u8>, Sha256Digest), Box<dyn std::error::Error>> {
+    let config = StoreConfig::new(data);
+    let db = rusqlite::Connection::open_with_flags(
+        config.db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    let (hash, path, length): (String, String, i64) = db.query_row(
+        "SELECT r.content_hash, o.relative_path, o.byte_length
+         FROM discovery_receipts r JOIN discovery_receipt_details d USING (discovery_receipt_id)
+         JOIN object_records o ON o.object_hash=r.content_hash
+              AND o.object_generation=d.object_generation AND o.state='live'
+              AND o.media_type='application/json'
+         JOIN object_references f ON f.object_hash=o.object_hash AND f.state='live'
+              AND f.owner_kind='discovery_receipt' AND f.owner_id=r.discovery_receipt_id
+              AND f.source_field='content_hash'
+         WHERE r.discovery_receipt_id=?1",
+        [receipt_id.to_string()],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    let bytes = std::fs::read(config.artifacts_dir.join(path))?;
+    let digest = Sha256Digest::from_bytes(&bytes);
+    assert_eq!(bytes.len(), usize::try_from(length)?);
+    assert_eq!(digest.as_prefixed_str(), hash);
+    Ok((bytes, digest))
+}
+
+async fn read_discovery_artifact(
+    client: &mut UnleashClient,
+    project: ProjectId,
+    reference: &Value,
+    retained: &[u8],
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let marker = retained
+        .windows(2)
+        .position(|pair| pair == "é".as_bytes())
+        .ok_or("caractère UTF-8 à couper entre deux blocs")?;
+    let cut = marker + 1;
+    let mut reconstructed = Vec::with_capacity(retained.len());
+    loop {
+        let offset = reconstructed.len();
+        let limit = match offset {
+            0 => 1,
+            offset if offset < cut => cut - offset,
+            _ => 1_048_576,
+        };
+        let (block, next) =
+            read_discovery_artifact_block(client, project, reference, retained, offset, limit).await?;
+        reconstructed.extend(block);
+        if next.is_none() {
+            break;
+        }
+    }
+    let (end, next) =
+        read_discovery_artifact_block(client, project, reference, retained, retained.len(), 1).await?;
+    assert!(end.is_empty());
+    assert_eq!(next, None);
+    Ok(reconstructed)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DiscoveryArtifactBlock {
+    project_id: ProjectId,
+    artifact_ref: Value,
+    offset_bytes: usize,
+    data_base64: String,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    next_offset_bytes: Option<usize>,
+}
+
+async fn read_discovery_artifact_block(
+    client: &mut UnleashClient,
+    project: ProjectId,
+    reference: &Value,
+    retained: &[u8],
+    offset: usize,
+    limit: usize,
+) -> Result<(Vec<u8>, Option<usize>), Box<dyn std::error::Error>> {
+    let offset_bytes = u64::try_from(offset)?;
+    let request = QueryEnvelope {
+        protocol_version: ProtocolVersion,
+        request_id: RequestId::from_u128(0xf009_8100 + u128::from(offset_bytes)),
+        query_type: "ReadArtifact".to_owned(),
+        project_id: Some(project),
+        payload: serde_json::Map::from_iter([
+            ("artifact_ref".to_owned(), reference.clone()),
+            ("offset_bytes".to_owned(), json!(offset_bytes)),
+            ("limit_bytes".to_owned(), json!(limit)),
+        ]),
+    };
+    let response = client.query(&request).await?;
+    assert_eq!(response.request_id, request.request_id);
+    assert!(response.watermark.is_some());
+    assert!(serde_json::to_vec(&response)?.len() <= usize::try_from(client.hello().max_frame_bytes)?);
+    let block: DiscoveryArtifactBlock = serde_json::from_value(response.result)?;
+    assert_eq!(block.project_id, project);
+    assert_eq!(&block.artifact_ref, reference);
+    assert_eq!(block.offset_bytes, offset);
+    assert!(
+        block
+            .next_offset_bytes
+            .is_none_or(|next| offset < next && next < retained.len())
+    );
+    let end = block.next_offset_bytes.unwrap_or(retained.len());
+    let expected = retained
+        .get(offset..end)
+        .ok_or("plage du bloc hors de l'artefact")?;
+    assert!(expected.len() <= limit);
+    // Réutilise le décodeur base64 strict du protocole avec la preuve des octets conservés.
+    let decoded = ClientUploadSegment {
+        command_id: CommandId::from_u128(0xf009_8051),
+        segment_index: 0,
+        total_segments: 1,
+        byte_offset: 0,
+        byte_length: u32::try_from(expected.len())?,
+        data_base64: block.data_base64,
+        sha256: Sha256Digest::from_bytes(expected),
+    }
+    .decode_and_validate()?;
+    assert!(decoded.as_slice() == expected, "bloc différent à l'offset {offset}");
+    assert_eq!(
+        block.next_offset_bytes,
+        (end < retained.len()).then_some(offset + decoded.len())
+    );
+    Ok((decoded, block.next_offset_bytes))
 }
 
 // T-F009-009 / REQ-KNOW-009
