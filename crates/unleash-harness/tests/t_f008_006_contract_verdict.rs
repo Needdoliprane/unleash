@@ -20,7 +20,10 @@ const REQUIRED_UNKNOWN_FAIL: RuleResult = RuleResult {
 fn assert_completion(rules: &[RuleResult], status: VerdictStatus, completion: CompletionDecision) {
     let verdict = evaluate_completion(rules);
     assert_eq!(verdict.rule_results(), rules);
-    assert_eq!((verdict.status(), verdict.completion()), (status, completion));
+    assert_eq!(
+        (verdict.status(), verdict.completion()),
+        (status, completion)
+    );
 }
 
 #[test]
