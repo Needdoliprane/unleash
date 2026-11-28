@@ -25,6 +25,7 @@ unleash-domain.workspace = true
 unleash-platform.workspace = true
 tokio = { workspace = true, features = ["io-std"] }
 clap.workspace = true
+rustix.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 uuid.workspace = true

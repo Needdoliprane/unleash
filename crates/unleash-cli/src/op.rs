@@ -12,15 +12,18 @@
 //!   propriétaire des flux et du code de sortie.
 
 use std::collections::{HashSet, VecDeque, hash_map::RandomState};
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::{Args, Subcommand};
+use rustix::fs::{FileType, OFlags, fcntl_getfl, fcntl_setfl, fstat};
 use serde_json::{Map, Value, json};
 use thiserror::Error;
-use tokio::io::{AsyncReadExt, AsyncWriteExt, Stderr, Stdout, stderr, stdout};
+use tokio::io::unix::AsyncFd;
+use tokio::io::{AsyncReadExt, AsyncWriteExt, Interest, Stderr, Stdout, stderr, stdout};
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::time::Instant;
 use unleash_client::{ClientConfig, ClientError, UnleashClient};
@@ -231,9 +234,78 @@ fn failure(error: &OpError, context: &Context) -> Value {
     Value::Object(fields)
 }
 
+/// Descripteur de sortie surveillé par `watch`, avec restauration du flag qu'il a posé.
+struct WatchStdout {
+    descriptor: OwnedFd,
+    restore_blocking: bool,
+}
+
+impl WatchStdout {
+    fn open() -> io::Result<Option<AsyncFd<Self>>> {
+        let descriptor = io::stdout().as_fd().try_clone_to_owned()?;
+        let file_type = FileType::from_raw_mode(fstat(&descriptor)?.st_mode);
+        if !matches!(file_type, FileType::Fifo | FileType::Socket) {
+            return Ok(None);
+        }
+
+        let flags = fcntl_getfl(&descriptor)?;
+        let restore_blocking = !flags.contains(OFlags::NONBLOCK);
+        if restore_blocking {
+            fcntl_setfl(&descriptor, flags | OFlags::NONBLOCK)?;
+        }
+        AsyncFd::with_interest(
+            Self {
+                descriptor,
+                restore_blocking,
+            },
+            Interest::WRITABLE,
+        )
+        .map(Some)
+    }
+}
+
+impl AsRawFd for WatchStdout {
+    fn as_raw_fd(&self) -> RawFd {
+        self.descriptor.as_raw_fd()
+    }
+}
+
+impl Drop for WatchStdout {
+    fn drop(&mut self) {
+        // Le duplicata partage les flags de stdout avec le descripteur d'origine.
+        if self.restore_blocking
+            && let Ok(flags) = fcntl_getfl(&self.descriptor)
+        {
+            let _ = fcntl_setfl(&self.descriptor, flags & !OFlags::NONBLOCK);
+        }
+    }
+}
+
+async fn write_watch_line(out: &AsyncFd<WatchStdout>, mut remaining: &[u8]) -> io::Result<()> {
+    while !remaining.is_empty() {
+        let written = out
+            .async_io(Interest::WRITABLE, |fd| {
+                rustix::io::write(&fd.descriptor, remaining).map_err(io::Error::from)
+            })
+            .await;
+        match written {
+            Ok(0) => return Err(ErrorKind::WriteZero.into()),
+            Ok(count) => remaining = remaining.split_at(count).1,
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+enum DataOutput {
+    Standard(Stdout),
+    Watch(AsyncFd<WatchStdout>),
+}
+
 /// Flux d'une exécution : données sur `out`, diagnostics sur `err`.
 struct Streams {
-    out: Stdout,
+    out: DataOutput,
     err: Stderr,
 }
 
@@ -242,9 +314,12 @@ impl Streams {
     async fn data(&mut self, document: &Value) -> Result<(), OpError> {
         let mut line = serde_json::to_vec(document)?;
         line.push(b'\n');
-        let written = match self.out.write_all(&line).await {
-            Ok(()) => self.out.flush().await,
-            Err(error) => Err(error),
+        let written = match &mut self.out {
+            DataOutput::Standard(out) => match out.write_all(&line).await {
+                Ok(()) => out.flush().await,
+                Err(error) => Err(error),
+            },
+            DataOutput::Watch(out) => write_watch_line(out, &line).await,
         };
         written.map_err(|error| match error.kind() {
             ErrorKind::BrokenPipe => OpError::ConsumerClosed,
@@ -366,7 +441,7 @@ pub async fn delegate(cli: &Cli) -> Option<ExitCode> {
     };
     let timeout = Duration::from_millis(cli.timeout_ms.max(100));
     let mut streams = Streams {
-        out: stdout(),
+        out: DataOutput::Standard(stdout()),
         err: stderr(),
     };
     let mut context = Context::default();
@@ -739,6 +814,13 @@ async fn wait_signal(signal: Option<&mut Signal>) {
     }
 }
 
+async fn watch_signal(interrupt: &mut Option<Signal>, terminate: &mut Option<Signal>) -> &'static str {
+    tokio::select! {
+        () = wait_signal(interrupt.as_mut()) => "interrupt",
+        () = wait_signal(terminate.as_mut()) => "terminate",
+    }
+}
+
 /// Arrêt demandé : le curseur atteint est rendu sur `stderr` pour la reprise.
 async fn interrupted(streams: &mut Streams, cursor: EventCursor, name: &str) -> OpExit {
     streams
@@ -763,10 +845,11 @@ async fn on_frame(
                 if seen.already(event.event_id) {
                     continue;
                 }
-                *cursor = EventCursor::new(event.stream_id, event.sequence);
-                let mut record = head("event", *cursor);
+                let delivered = EventCursor::new(event.stream_id, event.sequence);
+                let mut record = head("event", delivered);
                 record.insert(String::from("event"), json!(event));
                 streams.data(&Value::Object(record)).await?;
+                *cursor = delivered;
             }
             Ok(None)
         }
@@ -829,25 +912,36 @@ async fn watch(
         .await
         .map_err(|error| classify(error, Phase::Read))?;
     let mut cursor = start;
-    streams
-        .data(&Value::Object(head("started", cursor)))
-        .await?;
-    let mut seen = Seen::default();
+    if let Some(out) = WatchStdout::open().map_err(OpError::Output)? {
+        streams.out = DataOutput::Watch(out);
+    }
+    let interruptible_output = matches!(&streams.out, DataOutput::Watch(_));
     let mut interrupt = signal(SignalKind::interrupt()).ok();
     let mut terminate = signal(SignalKind::terminate()).ok();
+    let started = Value::Object(head("started", cursor));
+    tokio::select! {
+        result = streams.data(&started) => result?,
+        name = watch_signal(&mut interrupt, &mut terminate), if interruptible_output => {
+            return Ok(interrupted(streams, cursor, name).await);
+        }
+    }
+
+    let mut seen = Seen::default();
     loop {
-        tokio::select! {
-            () = wait_signal(interrupt.as_mut()) => {
-                return Ok(interrupted(streams, cursor, "interrupt").await);
+        let frame = tokio::select! {
+            frame = reader.next_frame() => frame,
+            name = watch_signal(&mut interrupt, &mut terminate) => {
+                return Ok(interrupted(streams, cursor, name).await);
             }
-            () = wait_signal(terminate.as_mut()) => {
-                return Ok(interrupted(streams, cursor, "terminate").await);
+        };
+        let result = tokio::select! {
+            result = on_frame(frame, &mut cursor, &mut seen, streams) => result?,
+            name = watch_signal(&mut interrupt, &mut terminate), if interruptible_output => {
+                return Ok(interrupted(streams, cursor, name).await);
             }
-            frame = reader.next_frame() => {
-                if let Some(code) = on_frame(frame, &mut cursor, &mut seen, streams).await? {
-                    return Ok(code);
-                }
-            }
+        };
+        if let Some(code) = result {
+            return Ok(code);
         }
     }
 }
