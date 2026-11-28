@@ -1542,6 +1542,30 @@ async fn pinned_policy_route(policy: &'static str, first: u128) -> (Route, Comma
     (route, publication)
 }
 
+async fn local_check_admission_route() -> Route {
+    const POLICY: &str = "policy.local-check-admission";
+    let mut route =
+        assignment_route(Some(POLICY), DaemonConfig::default(), LOCAL_CHECK_SKILL).await;
+    let preferred = configured_profile_reference(&mut route.client, &route.assign, PROFILE).await;
+    select_assignment_profile(&mut route, 0x5f03_0070, 0, &preferred).await;
+    publish_policy_version(
+        &mut route,
+        0x5f03_0071,
+        1,
+        POLICY,
+        &json!([preferred]),
+        &json!({
+            "max_llm_calls": 0,
+            "max_output_tokens": 0,
+            "max_cost_microusd": 0,
+            "max_duration_seconds": 60,
+        }),
+    )
+    .await;
+    configure_profile(&mut route.client, &route.assign, PROFILE, 1).await;
+    route
+}
+
 fn invocation_query(id: u128, project: ProjectId, invocation: &str) -> QueryEnvelope {
     QueryEnvelope {
         protocol_version: ProtocolVersion,
@@ -2033,12 +2057,10 @@ async fn user_preferences_resolve_exact_skill_and_profile_namespaces_independent
         .unwrap();
 }
 
-// T-F003-002 — Bundle épinglé et mise en file. L'observation d'admission est synthétique.
+// T-F003-002 — Bundle épinglé, mise en file et relecture avant admission.
 #[tokio::test]
 async fn queues_the_first_task_from_start_run_and_recovers_its_receipt() {
-    let mut route = route().await;
-    let hash = publish(&route, true).await.unwrap();
-    configure_profile(&mut route.client, &route.assign, PROFILE, 1).await;
+    let mut route = local_check_admission_route().await;
     let receipt = route.client.send_command(&route.assign).await.unwrap();
     assert_eq!(receipt.state, ReceiptState::Accepted);
     let result = receipt
@@ -2056,6 +2078,24 @@ async fn queues_the_first_task_from_start_run_and_recovers_its_receipt() {
     };
     let queued = route.client.query(&query).await.unwrap().result;
     assert_eq!(queued.get("state"), Some(&json!("queued")));
+    let store = Arc::clone(&route.daemon.test_runtime_state().store);
+    let receipt_id = receipt.receipt_id;
+    let invocation = result.to_owned();
+    let hash = tokio::task::spawn_blocking(move || {
+        store
+            .read_snapshot(|db, _| {
+                Ok(db.query_row(
+                    "SELECT json_extract(payload_json, '$.effective_bundle_hash')
+                     FROM events WHERE event_type='InvocationQueued' AND aggregate_type='invocation'
+                       AND aggregate_id=?1 AND causation_receipt_id=?2",
+                    rusqlite::params![invocation, receipt_id.to_string()],
+                    |row| row.get::<_, String>(0),
+                )?)
+            })
+            .unwrap()
+    })
+    .await
+    .unwrap();
     assert_eq!(queued.get("effective_bundle_hash"), Some(&json!(hash)));
     let first_epoch = route.daemon.daemon_epoch();
     drop(route.client);
@@ -2545,16 +2585,14 @@ async fn assert_empty_effect_observation(
     );
 }
 
-// T-F003-005 — Tour nominal avec une observation d'éligibilité synthétique.
+// T-F003-005 — Tour nominal avec l'observation d'éligibilité retenue.
 #[tokio::test]
 async fn t_f003_005_daemon_turn_admits_the_queued_assignment() {
     use crate::execution_scheduler::ExecutionSchedulingInputs;
     use unleash_store::{AdmissionOutcome, AdmissionUnit};
 
-    let mut route = route().await;
-    publish(&route, true).await.unwrap();
-    configure_profile(&mut route.client, &route.assign, PROFILE, 1).await;
-    let (invocation, queued) = assigned_invocation(&mut route, 0x5f03_0005).await;
+    let mut route = local_check_admission_route().await;
+    let (invocation, queued) = assigned_invocation_in_store(&mut route, 0x5f03_0005).await;
     assert_eq!(queued["state"], "queued");
     let id: InvocationId = invocation.parse().unwrap();
     let unit = AdmissionUnit::Invocation(id);
@@ -2562,15 +2600,10 @@ async fn t_f003_005_daemon_turn_admits_the_queued_assignment() {
     let setup_store = Arc::clone(&store);
     let (pool, token) = tokio::task::spawn_blocking(move || {
         let pool = setup_store.global_execution_pool_id().unwrap();
-        record_test_admission_eligibility(&setup_store, pool, id);
-        let snapshot = setup_store.execution_admission_snapshot(pool).unwrap();
+        let before = setup_store.execution_admission_snapshot(pool).unwrap();
+        let snapshot = observe_queued_assignment(&setup_store, &before, id);
         assert!(!snapshot.pool.admissions_frozen);
         assert!(snapshot.pool.current_occupation < snapshot.pool.effective_limit);
-        assert!(snapshot.queued.iter().any(|candidate| {
-            candidate.unit == unit
-                && candidate.queued_at.is_some()
-                && candidate.eligibility_evidence.is_some()
-        }));
         assert_eq!(
             setup_store
                 .read_snapshot(|db, _| Ok(invocation_admission_counts(db, id, pool)?))
@@ -2901,86 +2934,53 @@ fn assert_queue_and_profile(store: &UnleashStore, command: &CommandEnvelope, inv
         store.execution_pool_state(pool).unwrap().current_occupation,
         0
     );
-    admit_with_test_observation(store, pool, id);
+    admit_with_retained_observation(store, &snapshot, id);
 }
 
-// The fixture supplies eligibility on the real queued invocation.
-fn record_test_admission_eligibility(
+fn observe_queued_assignment(
     store: &UnleashStore,
-    pool: unleash_domain::PoolId,
+    before: &unleash_store::ExecutionAdmissionSnapshot,
     id: InvocationId,
-) {
-    use unleash_store::{AdmissionEligibilityObservation, AdmissionUnit, AdmissionUrgency};
-    const OBSERVER: &str = "start-assignment-fixture-observer";
+) -> unleash_store::ExecutionAdmissionSnapshot {
+    use unleash_store::AdmissionUnit;
+
     let unit = AdmissionUnit::Invocation(id);
-    let evidence_id = Uuid::from_u128(0x5996);
-    let owner = evidence_id.to_string();
-    let bytes = br#"{"schema_version":1,"provenance":"start-assignment-fixture"}"#;
-    let object_hash = Sha256Digest::from_bytes(bytes);
-    store
-        .execute_in_writer_tx(WriteCriticality::Normal, |tx, now| {
-            tx.execute(
-                "INSERT INTO principals(principal_id,principal_kind,actor_id,state,created_at_ms)
-             VALUES(?1,'system',?1,'active',?2)",
-                rusqlite::params![OBSERVER, now.as_i64()],
-            )?;
-            Ok(())
-        })
-        .unwrap();
-    let object = store
-        .prepare_object(PrepareObjectRequest {
-            object_hash,
-            byte_length: bytes.len().try_into().unwrap(),
-            media_type: "application/json".to_owned(),
-            owner_kind: "evidence".to_owned(),
-            owner_id: owner.clone(),
-        })
-        .unwrap();
-    store.write_prepared_object_bytes(&object, bytes).unwrap();
-    store
-        .publish_object_reference(PublishObjectReferenceRequest {
-            pin_id: object.pin_id,
-            object_hash,
-            object_generation: object.object_generation,
-            owner_kind: "evidence".to_owned(),
-            owner_id: owner,
-            source_field: "observation".to_owned(),
-        })
-        .unwrap();
-    let source = store.execution_admission_snapshot(pool).unwrap();
-    let candidate = source
+    let previous = before
         .queued
         .iter()
         .find(|candidate| candidate.unit == unit)
         .unwrap();
-    store
-        .record_admission_eligibility(AdmissionEligibilityObservation {
-            evidence_id,
-            observer_principal_id: OBSERVER.to_owned(),
-            object_hash,
-            unit,
-            unit_revision: candidate.revision,
-            source_revision: source.source_revision,
-            authority_generation: source.authority_generation,
-            daemon_epoch: source.daemon_epoch,
-            valid_until: unleash_domain::TimestampMs::new(
-                store.config().clock.now_ms().as_i64() + 60_000,
-            ),
-            urgency: AdmissionUrgency::Ordinary,
-        })
+    assert_eq!(previous.eligibility_evidence, None);
+    let evidence = store
+        .observe_invocation_admission_eligibility(id)
+        .unwrap()
+        .expect("the queued local check must have retained eligibility");
+    let observed = store
+        .execution_admission_snapshot(before.pool.pool_id)
         .unwrap();
+    let candidate = observed
+        .queued
+        .iter()
+        .find(|candidate| candidate.unit == unit)
+        .unwrap();
+    assert_eq!(candidate.revision, previous.revision);
+    assert_eq!(candidate.queued_at, previous.queued_at);
+    assert!(candidate.queued_at.is_some());
+    assert_eq!(candidate.eligibility_evidence, Some(evidence));
+    assert!(observed.token.observations > before.token.observations);
+    observed
 }
 
-fn admit_with_test_observation(
+fn admit_with_retained_observation(
     store: &UnleashStore,
-    pool: unleash_domain::PoolId,
+    before: &unleash_store::ExecutionAdmissionSnapshot,
     id: InvocationId,
 ) {
     use unleash_store::{AdmissionOutcome, AdmissionUnit};
 
-    record_test_admission_eligibility(store, pool, id);
+    let pool = before.pool.pool_id;
     let unit = AdmissionUnit::Invocation(id);
-    let observed = store.execution_admission_snapshot(pool).unwrap();
+    let observed = observe_queued_assignment(store, before, id);
     let mut inputs = crate::execution_scheduler::ExecutionSchedulingInputs::default();
     inputs.budgets.insert(unit, Vec::new());
     let (admitted, _) =
