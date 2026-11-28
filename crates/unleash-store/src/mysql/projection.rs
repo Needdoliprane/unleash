@@ -170,10 +170,15 @@ async fn read_page(
 }
 
 fn decode_event(row: EventRow, state: &LedgerState) -> Result<EventEnvelope, StoreError> {
-    let (sequence, id, kind, project, command, receipt, instance, parent, parent_type, json) =
-        row;
+    let (sequence, id, kind, project, command, receipt, instance, parent, parent_type, json) = row;
     let event: EventEnvelope = serde_json::from_str(&json)?;
-    let cause = match (kind.as_str(), receipt, instance, parent, parent_type.as_deref()) {
+    let cause = match (
+        kind.as_str(),
+        receipt,
+        instance,
+        parent,
+        parent_type.as_deref(),
+    ) {
         ("ProjectCreated", Some(receipt), None, None, None) => {
             Some(EventCausation::from_command_receipt(receipt.parse()?))
         }

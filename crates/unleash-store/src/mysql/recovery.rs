@@ -170,13 +170,17 @@ async fn require_current_start(
     .fetch_optional(connection)
     .await
     .map_err(|_| unavailable("lecture du début de reprise"))?;
-    let (sequence, instance, envelope) =
-        row.ok_or_else(|| StoreError::NotFound("début de reprise MySQL dans le flux courant".into()))?;
+    let (sequence, instance, envelope) = row.ok_or_else(|| {
+        StoreError::NotFound("début de reprise MySQL dans le flux courant".into())
+    })?;
     let started: EventEnvelope = serde_json::from_str(&envelope).map_err(|_| {
         StoreError::InvariantViolation("événement de début de reprise MySQL invalide".into())
     })?;
     let current_instance = state.daemon_instance_id.to_string();
-    let payload_instance = started.payload.get("daemon_instance_id").and_then(Value::as_str);
+    let payload_instance = started
+        .payload
+        .get("daemon_instance_id")
+        .and_then(Value::as_str);
     let payload_epoch = started.payload.get("daemon_epoch").and_then(Value::as_u64);
     if started.event_id != started_event_id
         || started.stream_id != state.stream_id
@@ -261,10 +265,9 @@ async fn recovery_event(
     let event_id = event_id.parse().map_err(|_| {
         StoreError::InvariantViolation("identifiant d'événement de reprise MySQL divergent".into())
     })?;
-    let timestamp = DateTime::<Utc>::from_timestamp_millis(now.as_i64())
-        .ok_or_else(|| {
-            StoreError::InvariantViolation("horodatage de reprise MySQL invalide".into())
-        })?;
+    let timestamp = DateTime::<Utc>::from_timestamp_millis(now.as_i64()).ok_or_else(|| {
+        StoreError::InvariantViolation("horodatage de reprise MySQL invalide".into())
+    })?;
     let instance = state.daemon_instance_id.to_string();
     let (event_type, correlation_id, causation, (phase_key, phase_value)) = match event {
         RecoveryEvent::Started { previous_mode } => (

@@ -309,8 +309,10 @@ async fn t_f002_mysql_daemon_recovery_completion() {
     let started_cursor =
         assert_recovery_started(&before, &recovering, &started, beginning, instance, boot);
 
-    let (finished, ready): (DaemonStateRow, EventEnvelope) =
-        store.finish_daemon_recovery(started.event_id).await.unwrap();
+    let (finished, ready): (DaemonStateRow, EventEnvelope) = store
+        .finish_daemon_recovery(started.event_id)
+        .await
+        .unwrap();
     let expected_state = DaemonStateRow {
         mode: DaemonMode::Ready,
         revision: recovering.revision.next(),
@@ -338,7 +340,10 @@ async fn t_f002_mysql_daemon_recovery_completion() {
                 "daemon_epoch".into(),
                 Value::from(expected_state.daemon_epoch.as_u64()),
             ),
-            ("daemon_instance_id".into(), Value::from(instance.to_string())),
+            (
+                "daemon_instance_id".into(),
+                Value::from(instance.to_string())
+            ),
         ])
     );
 
