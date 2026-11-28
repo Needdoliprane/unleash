@@ -21,7 +21,9 @@ use crate::{
     },
     policies_secrets::{SubjectKind, ensure_subject_not_blocked_tx, require_human_decider},
     workflow_activation::{insert_ready_task, node_activated_event},
-    workflow_run_plan::{self, EntryTask, RunEntry, RunEntryKind, RunManifestTarget, RunPlan, invalid},
+    workflow_run_plan::{
+        self, EntryTask, RunEntry, RunEntryKind, RunManifestTarget, RunPlan, invalid,
+    },
 };
 
 pub(crate) const COMMAND: &str = "StartRun";
@@ -456,7 +458,10 @@ fn record_first_task(
         scope_revision: entry.scope.scope_revision,
     };
     insert_ready_task(tx, &task, id, &run.mission, "[]")?;
-    let step_due = deadline(now, start.entry.max_duration_seconds.min(entry.timeout_seconds))?;
+    let step_due = deadline(
+        now,
+        start.entry.max_duration_seconds.min(entry.timeout_seconds),
+    )?;
     arm_timer(tx, config, id, None, "run_deadline", due)?;
     arm_timer(tx, config, id, Some(task.step_id), "step_timeout", step_due)?;
     node_activated_event(envelope, &run.version, revision, &task, &[])

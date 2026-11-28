@@ -1030,8 +1030,18 @@ fn assert_model_forbidden_local_failure(schema_version: &str) {
     let started = events.first().unwrap();
     assert_eq!(started.event_type, "RunStarted");
     assert_eq!(started.payload.get("max_step_activations"), Some(&json!(1)));
-    let started_at = started.payload.get("started_at_ms").unwrap().as_i64().unwrap();
-    let due_at = started.payload.get("deadline_at_ms").unwrap().as_i64().unwrap();
+    let started_at = started
+        .payload
+        .get("started_at_ms")
+        .unwrap()
+        .as_i64()
+        .unwrap();
+    let due_at = started
+        .payload
+        .get("deadline_at_ms")
+        .unwrap()
+        .as_i64()
+        .unwrap();
     assert_eq!(due_at - started_at, 1_000);
     fixture.store.shutdown().unwrap();
 }
@@ -1041,12 +1051,17 @@ fn assert_local_failure(
     prepared: &unleash_store::SnapshotProjection<unleash_store::WorkflowRunProjection>,
 ) {
     let pinned = &prepared.value;
-    let failed = store.get_run_snapshot(RUN, pinned.project_id, None).unwrap();
+    let failed = store
+        .get_run_snapshot(RUN, pinned.project_id, None)
+        .unwrap();
     assert_eq!(failed.value.state, "failed");
     assert_eq!(failed.value.revision, 2);
     assert_eq!(failed.value.workflow_version_id, pinned.workflow_version_id);
     assert_eq!(failed.value.definition_hash, pinned.definition_hash);
-    assert_eq!(failed.value.effective_bundle_hash, pinned.effective_bundle_hash);
+    assert_eq!(
+        failed.value.effective_bundle_hash,
+        pinned.effective_bundle_hash
+    );
     assert_eq!(failed.cursor.stream_id, prepared.cursor.stream_id);
 
     let effects: (i64, bool, i64, i64, i64) = store
@@ -1059,7 +1074,15 @@ fn assert_local_failure(
                     (SELECT count(*) FROM workflow_timers WHERE run_id=?1)
                  FROM workflow_runs WHERE run_id=?1",
                 [RUN.to_string()],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
             )?)
         })
         .unwrap();

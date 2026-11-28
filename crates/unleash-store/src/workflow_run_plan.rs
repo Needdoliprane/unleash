@@ -928,8 +928,11 @@ impl RunPlan {
         .map_err(|_| invalid("invalid retained run budget"))?;
         let root_failure = workflow.pointer("/body/kind").and_then(Value::as_str) == Some("fail");
         let profile = workflow.get("schema_version").and_then(Value::as_str);
-        let allows_zero_agents =
-            root_failure && matches!(profile, Some("unleash.workflow.v1.1" | "unleash.workflow.v1.2"));
+        let allows_zero_agents = root_failure
+            && matches!(
+                profile,
+                Some("unleash.workflow.v1.1" | "unleash.workflow.v1.2")
+            );
         if !(1..=2_592_000).contains(&budget.duration_seconds)
             || !(1..=100_000).contains(&budget.step_activations)
             || budget.agent_executions > 50
