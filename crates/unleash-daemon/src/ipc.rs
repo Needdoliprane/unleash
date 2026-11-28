@@ -496,6 +496,12 @@ async fn dispatch_query(
         "GetHealth" => query_health(state, query.request_id).await,
         "GetStateSnapshot" => query_state_snapshot(state, session, query).await,
         "GetCommandReceipt" => query_command_receipt(state, session, query).await,
+        "GetDiscoveryReceipt" => {
+            crate::discovery_receipt_service::get(Arc::clone(&state.store), session, query).await
+        }
+        "ReadArtifact" => {
+            crate::discovery_receipt_service::read(Arc::clone(&state.store), session, query).await
+        }
         "GetAgent" => query_agent(state, session, query).await,
         "GetInvocation" => query_invocation(state, session, query).await,
         "GetRun" => query_workflow_run(state, session, query).await,

@@ -708,7 +708,9 @@ impl ClientUploadSegment {
 const BASE64_ALPHABET: &[u8; 64] =
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-fn encode_base64_standard(bytes: &[u8]) -> String {
+/// Encode les octets en base64 standard RFC 4648 avec padding canonique.
+#[must_use]
+pub fn encode_base64_standard(bytes: &[u8]) -> String {
     if bytes.is_empty() {
         return String::new();
     }

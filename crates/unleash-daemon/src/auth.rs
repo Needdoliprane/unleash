@@ -307,6 +307,8 @@ pub fn authorize_query(
         "GetHealth"
         | "GetStateSnapshot"
         | "GetCommandReceipt"
+        | "GetDiscoveryReceipt"
+        | "ReadArtifact"
         | "ListProjects"
         | "GetProject"
         | "ReadSettings"

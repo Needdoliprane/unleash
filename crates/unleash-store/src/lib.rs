@@ -102,6 +102,9 @@ pub use config::{
     SystemMonotonicClock, SystemUtcClock, WriteCriticality,
 };
 pub use daemon_recovery::{DaemonShutdownPhase, RecoveryProcessRow, RecoveryProcessVerdict};
+pub use discovery::receipt_read::{
+    DiscoveryReceiptArtifact, DiscoveryReceiptBlock, DiscoveryReceiptRead,
+};
 pub use error::StoreError;
 pub use events::{
     AffectedBackupEntry, DeadLetterItem, InboxApplyOutcome, MAX_OUTBOX_AGGREGATE_PARALLELISM,
