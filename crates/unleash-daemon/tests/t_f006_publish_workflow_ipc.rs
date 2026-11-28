@@ -1071,7 +1071,10 @@ fn seed_native_publication(config: StoreConfig, executor_version: u64) -> Native
     );
     let mut definition = definition_with_local_contract();
     assert_eq!(definition.pointer("/body/id"), Some(&json!("develop")));
-    assert_eq!(definition.pointer("/body/binding"), Some(&json!("developer")));
+    assert_eq!(
+        definition.pointer("/body/binding"),
+        Some(&json!("developer"))
+    );
     assert_eq!(
         definition.pointer("/body/task_type"),
         Some(&json!("execute_skill"))
@@ -1291,7 +1294,10 @@ async fn t_f005_001_starts_a_run_with_a_pinned_native_skill() {
     .expect("relire la tâche et son activation engagées");
 }
 
-#[expect(clippy::panic, reason = "La fixture doit conserver le journal du démarrage")]
+#[expect(
+    clippy::panic,
+    reason = "La fixture doit conserver le journal du démarrage"
+)]
 fn assert_native_start_activation(
     config: StoreConfig,
     prepared: &CommandReceipt,
