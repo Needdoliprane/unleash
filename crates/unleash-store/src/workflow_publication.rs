@@ -6,12 +6,14 @@ mod history;
 
 use std::collections::HashSet;
 
-use rusqlite::{Connection, Transaction, params};
-use unleash_domain::{ProjectId, Revision, TimestampMs};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use serde::Deserialize;
+use serde_json::Value;
+use unleash_domain::{ProjectId, Revision, Sha256Digest, TimestampMs};
 use unleash_protocol::{
     CommandEnvelope, EventCausationKind, PublishWorkflowVersionPayload, ReasonCode, ReceiptState,
     Sensitivity, WorkflowValidationProjection, compute_command_digest_v2,
-    workflow_validation::WorkflowValidationStatus,
+    workflow_validation::{WorkflowValidationProfile, WorkflowValidationStatus},
 };
 use uuid::Uuid;
 
@@ -21,12 +23,136 @@ use crate::commands::{
 };
 use crate::objects::{read_object_record_conn, read_verified_object_bytes_conn};
 use crate::policies_secrets::require_human_decider;
-use crate::workflow_run_plan::require_reference;
-use crate::{CallerAuthority, StoreConfig, StoreError, UnleashStore, workflow_draft};
+use crate::workflow_run_plan::{parse_hash, require_reference, workflow_version_unavailable};
+use crate::{
+    CallerAuthority, StoreConfig, StoreError, UnleashStore, workflow_draft, workflow_validation,
+};
 
 pub(crate) const COMMAND: &str = "PublishWorkflowVersion";
 const VERSION_OWNER: &str = "workflow_version";
 const VERSION_FIELD: &str = "content_hash";
+
+/// Evidence for the source of a new run, kept outside its durable plan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RunPublicationProvenance {
+    workflow_id: String,
+    version: u32,
+    definition_hash: Sha256Digest,
+    report_id: Uuid,
+    catalogue_digest: Sha256Digest,
+    profile: WorkflowValidationProfile,
+}
+
+impl RunPublicationProvenance {
+    pub(crate) fn require_definition(
+        &self,
+        digest: Sha256Digest,
+        document: &Value,
+    ) -> Result<(), StoreError> {
+        if digest != self.definition_hash
+            || document.get("workflow_id").and_then(Value::as_str)
+                != Some(self.workflow_id.as_str())
+            || document.get("version").and_then(Value::as_u64) != Some(u64::from(self.version))
+            || document
+                .get("schema_version")
+                .and_then(|profile| WorkflowValidationProfile::deserialize(profile).ok())
+                != Some(self.profile)
+        {
+            return Err(StoreError::EvidenceUnavailable(
+                "workflow publication does not match its retained definition".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn catalogue(
+        &self,
+        conn: &Connection,
+        project: ProjectId,
+    ) -> Result<catalogue::Manifest, StoreError> {
+        let manifest =
+            workflow_validation::read_manifest_conn(conn, project, self.catalogue_digest)?;
+        catalogue::Manifest::decode(&manifest, self.profile)
+    }
+}
+
+pub(crate) fn read_run_provenance(
+    conn: &Connection,
+    schema_version: i64,
+    project: ProjectId,
+    key: &str,
+) -> Result<Option<RunPublicationProvenance>, StoreError> {
+    if schema_version < crate::migrations::WORKFLOW_PUBLICATION_SCHEMA_VERSION {
+        return Ok(None);
+    }
+    let row = conn
+        .query_row(
+            "SELECT v.publication_project_id,v.content_hash,p.workflow_id,p.version,p.validation_report_id
+               FROM workflow_publication_versions p
+               JOIN workflow_versions v USING (workflow_version_id)
+              WHERE p.workflow_version_id=?1",
+            [key],
+            |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, u32>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((owner, hash, workflow_id, version, report_key)) = row else {
+        return Ok(None);
+    };
+    if owner.as_deref() != Some(project.to_string().as_str()) {
+        return Err(workflow_version_unavailable());
+    }
+    let definition_hash = parse_hash(&hash)?;
+    let report_id = Uuid::parse_str(&report_key).map_err(|_| {
+        StoreError::InvariantViolation("invalid publication validation report identity".to_owned())
+    })?;
+    let report = workflow_validation::read_report_conn(conn, report_id, project)?;
+    let profile = report
+        .workflow_profile
+        .filter(|_| {
+            report.status == WorkflowValidationStatus::Valid
+                && report.normalized_digest == Some(definition_hash)
+        })
+        .ok_or_else(|| {
+            StoreError::EvidenceUnavailable(
+                "workflow publication validation report does not match its definition".to_owned(),
+            )
+        })?;
+    Ok(Some(RunPublicationProvenance {
+        workflow_id,
+        version,
+        definition_hash,
+        report_id,
+        catalogue_digest: report.catalogue_snapshot_ref.digest,
+        profile,
+    }))
+}
+
+pub(crate) fn revalidate_run_provenance(
+    conn: &Connection,
+    schema_version: i64,
+    project: ProjectId,
+    key: &str,
+    expected: Option<&RunPublicationProvenance>,
+) -> Result<(), StoreError> {
+    let current = read_run_provenance(conn, schema_version, project, key)?;
+    if current.as_ref() != expected {
+        return Err(StoreError::EvidenceUnavailable(
+            "workflow publication provenance changed during preparation".to_owned(),
+        ));
+    }
+    if let Some(source) = current {
+        source.catalogue(conn, project)?.require_eligible(conn, project)?;
+    }
+    Ok(())
+}
 
 /// Vérifications préparées d'une publication, produites par le Store.
 #[derive(Debug, Clone)]
