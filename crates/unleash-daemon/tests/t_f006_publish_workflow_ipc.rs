@@ -18,6 +18,7 @@ mod workflow_run;
 use std::collections::HashSet;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
@@ -27,8 +28,8 @@ use unleash_daemon::execution_scheduler::ExecutionSchedulingInputs;
 use unleash_daemon::worker_launch::{InvocationWorkerStep, WorkerLaunchError};
 use unleash_daemon::{DaemonConfig, DaemonHandle, DaemonStartOutcome, UnleashDaemon};
 use unleash_domain::{
-    ActorId, AgentId, AgentLevel, AttemptId, CommandId, DraftId, InvocationId, MissionId, PoolId,
-    ProjectId, RequestId, Revision, RunId, Sequence, Sha256Digest, TimestampMs,
+    ActorId, AgentId, AgentLevel, AttemptId, CommandId, DaemonInstanceId, DraftId, InvocationId,
+    MissionId, PoolId, ProjectId, RequestId, Revision, RunId, Sequence, Sha256Digest, TimestampMs,
 };
 use unleash_platform::{current_boot_identity, effective_uid};
 use unleash_protocol::workflow_validation::{
@@ -47,7 +48,7 @@ use unleash_store::{
     CommitCommandRequest, PrepareObjectRequest, ReadEventsOutcome, StoreConfig, StoreError,
     UnleashStore, WriteCriticality,
 };
-use unleash_testkit::local_test_dir;
+use unleash_testkit::{ManualClock, local_test_dir};
 use uuid::Uuid;
 
 const PROJECT: ProjectId = ProjectId::from_u128(0x6901);
@@ -1678,6 +1679,83 @@ async fn observe_recovered_native_outputs(
         outputs.push((assignment, attempt, digest));
     }
     Ok(outputs)
+}
+
+#[tokio::test]
+async fn t_f005_009_signals_reobservation_when_a_native_snapshot_expires_between_reads() {
+    let rendezvous = local_test_dir("f005-expiry-rdv").expect("socket de fixture");
+    let data = local_test_dir("f005-expiry-data").expect("données de fixture");
+    let config = fixture_store_config(data.path());
+    let mut run = prepare_published_native_run(data.path(), rendezvous.path()).await;
+    let assignment = assign_native_entry_task(&mut run)
+        .await
+        .expect("affecter le skill natif sans worker configuré");
+    drop(run.client);
+    run.daemon
+        .shutdown_graceful("F005 avant le contrôle de l'échéance")
+        .await
+        .expect("fermer le writer du daemon");
+    drop(run.daemon);
+    tokio::task::spawn_blocking(move || {
+        assert_native_plan_expires_between_reads(config, assignment.invocation);
+    })
+    .await
+    .expect("signaler la nécessité de réobserver le plan natif");
+}
+
+fn assert_native_plan_expires_between_reads(mut config: StoreConfig, invocation: InvocationId) {
+    let boot_identity = config.boot_identity.clone();
+    let clock = Arc::new(ManualClock::new(config.clock.now_ms().as_i64()));
+    config.clock = clock.clone();
+    let store = UnleashStore::open(config).expect("rouvrir seul le Store avec l'horloge manuelle");
+    let (_, previous, started) = store
+        .enter_daemon_recovery(&boot_identity, DaemonInstanceId::from_u128(0x6af0))
+        .expect("entrer dans la nouvelle époque du Store");
+    store
+        .finish_daemon_recovery(previous, started.event_id, Vec::new())
+        .expect("rendre le Store prêt pour l'observation");
+    let evidence = store
+        .observe_invocation_admission_eligibility(invocation)
+        .expect("observer le plan natif dans l'époque courante")
+        .expect("observation native disponible");
+    let pool = store.global_execution_pool_id().expect("pool d'exécution");
+    let before = store
+        .execution_admission_snapshot(pool)
+        .expect("snapshot avec une preuve encore valide");
+    assert_eq!(
+        store
+            .native_assignment_admissions(&before)
+            .expect("lire le plan à temps")
+            .get(&invocation),
+        Some(&evidence)
+    );
+    let deadline = before.token.valid_until.expect("échéance de l'observation");
+    let remaining =
+        u64::try_from(deadline.as_i64() - clock.utc_ms()).expect("observation déjà expirée");
+    assert!(remaining > 0);
+    clock.advance_ms(remaining);
+    let stale = store.native_assignment_admissions(&before);
+    let fresh = store
+        .execution_admission_snapshot(pool)
+        .expect("snapshot après échéance sans écriture");
+    assert_eq!(
+        fresh.token,
+        AdmissionSnapshotToken {
+            valid_until: None,
+            ..before.token
+        }
+    );
+    let queued = fresh
+        .queued
+        .iter()
+        .find(|candidate| candidate.unit == AdmissionUnit::Invocation(invocation))
+        .expect("invocation toujours en file");
+    assert!(queued.eligibility_evidence.is_none());
+    store.shutdown().expect("fermer le Store d'observation");
+    assert!(
+        matches!(&stale, Err(StoreError::EvidenceUnavailable(_))),
+        "l'échéance doit signaler au pilote une réobservation : {stale:?}"
+    );
 }
 
 fn assert_native_attempt_output(
