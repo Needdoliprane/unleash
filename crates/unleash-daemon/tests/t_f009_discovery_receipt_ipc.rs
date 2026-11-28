@@ -579,7 +579,10 @@ async fn read_empty_registry_page(
     let page = response.result;
     assert_eq!(page.get("project_id"), Some(&json!(project)));
     assert_eq!(page.get("intent_id"), Some(&json!(intent.aggregate_id)));
-    assert_eq!(page.get("intent_revision"), Some(&json!(intent.new_revision)));
+    assert_eq!(
+        page.get("intent_revision"),
+        Some(&json!(intent.new_revision))
+    );
     assert_eq!(page.get("command_id"), Some(&json!(search.command_id)));
     assert_eq!(page.get("result_ref"), Some(&json!(result_ref)));
     assert_eq!(page.get("results"), Some(&json!([])));

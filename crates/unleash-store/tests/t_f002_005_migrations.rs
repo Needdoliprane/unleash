@@ -863,7 +863,10 @@ fn migration_v021_to_current_records_backup_and_draft_migrations()
         (26, Sha256Digest::from_bytes(work_intents_sql).to_string()),
         (27, Sha256Digest::from_bytes(discovery_sql).to_string()),
         (28, Sha256Digest::from_bytes(publication_sql).to_string()),
-        (29, Sha256Digest::from_bytes(access_observation_sql).to_string()),
+        (
+            29,
+            Sha256Digest::from_bytes(access_observation_sql).to_string(),
+        ),
     ]);
     assert_eq!(migration_checksums(&upgraded)?, expected_checksums);
     assert_eq!(
@@ -876,7 +879,10 @@ fn migration_v021_to_current_records_backup_and_draft_migrations()
     );
     assert_eq!(
         upgraded.read_snapshot(|db, _| {
-            scalar(db, "SELECT COUNT(*) FROM discovery_query_access_observations")
+            scalar(
+                db,
+                "SELECT COUNT(*) FROM discovery_query_access_observations",
+            )
         })?,
         0
     );
