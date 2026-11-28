@@ -20,19 +20,23 @@ use unleash_domain::{
     MissionId, MissionState, OperationId, ProjectId, Revision, Sequence, StreamId, TimestampMs,
     transition_mission_state,
 };
+use unleash_harness::contract::{
+    SchemaCheck, SchemaRuleError, SchemaVerdict, evaluate_schema_rule,
+};
 use unleash_platform::verify_same_uid_peer;
 use unleash_protocol::{
     CommandEnvelope, ErrorCode, EventCausationKind, EventCursor, EventEnvelope, HelloRequest,
     HelloResponse, IpcError, MAX_FRAME_BYTES, PROTOCOL_VERSION_V1, ProtocolError, ProtocolVersion,
     QueryEnvelope, QueryResponse, ReasonCode, ReceiptState, RetryClass, Sensitivity,
-    SubscribeEventsRequest, from_json_str_strict, parse_json_value_strict,
+    SubscribeEventsRequest, canonical_sha256, from_json_str_strict, parse_json_value_strict,
 };
 #[cfg(all(test, feature = "mysql"))]
 use unleash_store::mysql::MySqlProjectStore;
 use unleash_store::{
     AggregateKind, AlertSeverity, CallerAuthority, CallerRole, CommandMutation,
     CommitCommandRequest, CommitOutcome, EventAppendSpec, NewAlertSpec, ReadEventsOutcome,
-    ReceiptInspectionOutcome, StoreError, UnleashStore,
+    ReceiptInspectionOutcome, StoreError, UnleashStore, WorkflowEntryContract,
+    WorkflowEntryRulePass,
 };
 use uuid::Uuid;
 
@@ -47,6 +51,7 @@ use crate::error::{
 };
 use crate::executors::DrainReport;
 use crate::subscriptions::{SubscriptionHub, run_subscription_stream};
+use crate::workflow_validation_catalogue::{local_contract_rules, matches_local_contract_profile};
 
 const SUGGESTED_SEGMENT_BYTES: u32 = 1_048_576;
 const IDEMPOTENCY_RETENTION_SECONDS: u64 = 7 * 86_400;
@@ -1624,13 +1629,8 @@ async fn handle_command_frame(
             }
         }
     } else if matches!(cmd.command_type.as_str(), "CreateRun" | "StartRun") {
-        let event_count = if cmd.command_type == "CreateRun" {
-            1
-        } else {
-            2
-        };
         match commit_workflow_run(Arc::clone(&state.store), session, cmd.clone()).await {
-            Ok(outcome) => (outcome, event_count, None, None),
+            Ok((outcome, event_count)) => (outcome, event_count, None, None),
             Err(ipc) => {
                 let _ = write_json_frame_timeout(stream, &ipc, RESPONSE_WRITE_TIMEOUT).await;
                 return false;
@@ -1915,7 +1915,7 @@ async fn commit_workflow_run(
     store: Arc<UnleashStore>,
     session: &AuthenticatedSession,
     command: CommandEnvelope,
-) -> Result<CommitOutcome, IpcError> {
+) -> Result<(CommitOutcome, usize), IpcError> {
     let id = command.command_id;
     let creating = command.command_type == "CreateRun";
     if creating {
@@ -1938,9 +1938,15 @@ async fn commit_workflow_run(
     };
     tokio::task::spawn_blocking(move || {
         if creating {
-            store.create_prepared_workflow_run(command, caller)
+            store
+                .create_prepared_workflow_run(command, caller)
+                .map(|outcome| (outcome, 1))
         } else {
-            store.start_prepared_workflow_run(command, caller)
+            store.start_prepared_workflow_run_with_contract(
+                command,
+                caller,
+                evaluate_workflow_entry_contract,
+            )
         }
     })
     .await
@@ -1951,6 +1957,76 @@ async fn commit_workflow_run(
         )
     })?
     .map_err(|error| store_error_to_ipc_error(&error, Some(id)))
+}
+
+fn evaluate_workflow_entry_contract(
+    evidence: WorkflowEntryContract<'_>,
+) -> Result<Vec<WorkflowEntryRulePass>, StoreError> {
+    let unavailable =
+        || StoreError::EvidenceUnavailable("pinned input contract unavailable".into());
+    let contract_id = evidence.contract.entry_id.as_str();
+    let version = evidence.contract.version;
+    let rules =
+        local_contract_rules(evidence.skill, contract_id, version).ok_or_else(unavailable)?;
+    if !matches_local_contract_profile(
+        evidence.profile,
+        contract_id,
+        version,
+        evidence.skill,
+        rules,
+    )? {
+        return Err(unavailable());
+    }
+    let input = SchemaCheck {
+        schema: evidence.skill.get("input_schema").ok_or_else(unavailable)?,
+        instance: evidence.inputs,
+    };
+    let output = SchemaCheck {
+        schema: &Value::Null,
+        instance: &Value::Null,
+    };
+    rules
+        .iter()
+        .filter(|rule| rule.get("phase").and_then(Value::as_str) == Some("input"))
+        .map(|rule| {
+            let rule_id = rule
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or_else(unavailable)?;
+            let validator = rule
+                .get("validator")
+                .and_then(Value::as_str)
+                .ok_or_else(unavailable)?;
+            let parameters = rule.get("parameters").ok_or_else(unavailable)?;
+            let verdict =
+                evaluate_schema_rule(validator, parameters, input, output).map_err(|error| {
+                    StoreError::ContractViolation {
+                        reason: match error {
+                            SchemaRuleError::UnknownValidator => Some(ReasonCode::UnknownValidator),
+                            SchemaRuleError::InvalidRuleParameters => {
+                                Some(ReasonCode::InvalidRuleParameters)
+                            }
+                            SchemaRuleError::SchemaLimitExceeded => {
+                                Some(ReasonCode::SchemaLimitExceeded)
+                            }
+                            _ => None,
+                        },
+                        message: format!("input rule {rule_id}: {error}"),
+                    }
+                })?;
+            if verdict != SchemaVerdict::Pass {
+                return Err(StoreError::ContractViolation {
+                    reason: None,
+                    message: format!("pinned input rule {rule_id} failed"),
+                });
+            }
+            Ok(WorkflowEntryRulePass {
+                rule_id: rule_id.to_owned(),
+                rule_sha256: canonical_sha256(rule)?,
+                validator: validator.to_owned(),
+            })
+        })
+        .collect()
 }
 
 async fn commit_workflow_draft_from_version(
