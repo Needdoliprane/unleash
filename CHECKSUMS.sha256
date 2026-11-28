@@ -123,7 +123,7 @@ fd66815a76ace8b136778face8afcfd940d6b6d02d1f2dbe1c2a162d5ef3e666  .claude/brief/
 08e0a0152f290d07fa66453243218c404530afc1dcb92e9fc5d8e24aa366b6eb  .claude/catalog/README.md
 6505fc8db613d21612916aab54006576eb0d106f9ea506344bfa59a80d12169c  .claude/catalog/design-catalog.json
 04859081710c5d91bfedd9d424ba0c8c813d54152d313a7a1675778734153b46  .claude/catalog/operations.json
-5d8123ed83e66c892f67b1ee8355be0b6dcade040b619fb00ecd27da530973a5  .claude/catalog/package-manifest.json
+af9518b7d6b5ae5dd300fd875962685bc27c2be7e931d7303474e1d4459905ae  .claude/catalog/package-manifest.json
 dc670318f9a2834c72d589fa921567ab3c2da5a6777d6d348697fd54b643f60b  .claude/design/activity-timeline.md
 7e66e407555c2cd16175e2f26c9515ede0d802d8e2bc53b2675d3883dfbfa2a8  .claude/design/agent-tree-and-status.md
 1558c901b73b4ce6ca5963a1b2a1c06864afc92f61b4f9ed1950ff841669c6ed  .claude/design/cli-tui-design.md
@@ -179,6 +179,7 @@ c20fcb77ee9606292cc1bf1d374a5836df46ad32a4811e67ab2fe76af7b17ee1  .claude/exampl
 48a934ec4f92a4198c935f091a00a98043fe96739a4066015f89d26e0ef2bf51  .claude/examples/ipc-provider-profile-list-response.json
 92de9adf1520ff23288e3b6ff52931515d8e943f4a796db2521e0976215ae8fa  .claude/examples/ipc-publish-workflow-version.json
 2f69a82b85aa58a75b692ba2811e8568a3b51bc669f28723992c13cb84420fa5  .claude/examples/ipc-read-settings-model-policies-response.json
+50a3569c2c48868acb45b9f65bce468a3ffbe6a8fad9d5bbb6a7ae6ff5023367  .claude/examples/ipc-save-workflow-draft.json
 c59e9c3b3cc7720365774aa29d3de894fc5d04bd6d5fd5509c8865da075e3231  .claude/examples/ipc-set-model-policy-version.json
 b2d0831295265a1872757d6666b610406f0add2fd9d3a6944a46f321524cee48  .claude/examples/ipc-set-model-selection-binding.json
 111b4390c53e3605f6b27cba6cd233ca0da124ac0a0c16b6aaed6daae2c11a7e  .claude/examples/ipc-set-policy-probe-mandate.json
@@ -231,7 +232,7 @@ b4f85d1a74ccc57ef989a148b5b80d0d493f56437ef8e45ccc6132c179b97302  .claude/featur
 27896e5f4ecc73dce6993d870c760b1e63e76b253c719d608e7cf430e6e9c89f  .claude/features/F006-workflow-compiler/README.md
 de1d22fdf20f25ea348af9f60e709b7d018c0871954ef86764ea8437acf14214  .claude/features/F006-workflow-compiler/acceptance.md
 4ac5a65c3830a29e244facac70d9037269d8ca9eee1aa25c35493dee8a1a5aab  .claude/features/F006-workflow-compiler/dependencies.md
-05df95e3d66e49a2658e83674eccb367d2ec2e8b714f87617cc6cb232b1353b0  .claude/features/F006-workflow-compiler/interfaces.md
+a8da69fa44455512542d8a669cdeb8a62886c1910cb9c770caf053a234ced978  .claude/features/F006-workflow-compiler/interfaces.md
 b3ff80d5a33913799358ed569f82552146bd4cd2769d894a6ffe5f03967502d1  .claude/features/F006-workflow-compiler/requirements.md
 40f654ce481c446da99cd7ef0ebb5442e6d427a77e7c8e0b956fbc97bad96b1f  .claude/features/F006-workflow-compiler/technical-design.md
 613c079072c9ca436a8dd353fbdbffaa3b745c3634a982d8ae912f770bb1e9c5  .claude/features/F006-workflow-compiler/tests.md
@@ -361,7 +362,7 @@ edce6c09345b7cd58ffc3ea7e92f9275be3f4b7d445ce6a874d3961cdd881e15  .claude/schema
 1a99cbe714a0483467439a131498ae30c9c3e4fae7cdcb3806b169cb5c09e1af  .claude/schemas/expected-execution-binding.schema.json
 aa92d205cdecb94568aba7dd81bc8aff146eb7fdcaed9a0c6c7ec8a72269927b  .claude/schemas/expected-test-execution.schema.json
 0917d3e7a88f6b6e6b47df46782306fed09c7dd7f9356d3beec01d88a5498e85  .claude/schemas/ipc-client-upload-segment.schema.json
-a106a52a35cd0243255af0afa80561a0baada4d1c1618f39b6f9ab2ae847ccd3  .claude/schemas/ipc-command.schema.json
+d4dfc010f55813ef3d11ebc6f3ae750105f80558aaf864146e3737624a2aef9c  .claude/schemas/ipc-command.schema.json
 d3b118d24928142054b108194e3706e221f4d7f18b2b35d2574eca7aa6caaa5f  .claude/schemas/ipc-error.schema.json
 a63ee5b8b43d130fa67e86aeb165b95f84688784d7be5b3d586a095a55038929  .claude/schemas/ipc-hello.schema.json
 70f0540b29d0ba36929316ea491b9fc3e5ab39a6eb92290a4de7a66209086523  .claude/schemas/ipc-query-response.schema.json

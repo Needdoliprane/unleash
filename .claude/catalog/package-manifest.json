@@ -14,7 +14,7 @@
     "cache/"
   ],
   "hash_algorithm": "sha256",
-  "source_tree_digest": "73a7e46e6fd3968944945dcdd431b30bb27eee4ae0049a4bb981785dd974f180",
+  "source_tree_digest": "9815d3643e8e633a15cf3a44b846d6d2fec92e8dc934c1de2e776be28abd542f",
   "files": [
     {
       "path": "INDEX.md",
@@ -1079,6 +1079,12 @@
       "media_type": "application/json"
     },
     {
+      "path": "examples/ipc-save-workflow-draft.json",
+      "sha256": "50a3569c2c48868acb45b9f65bce468a3ffbe6a8fad9d5bbb6a7ae6ff5023367",
+      "bytes": 501,
+      "media_type": "application/json"
+    },
+    {
       "path": "examples/ipc-set-model-policy-version.json",
       "sha256": "c59e9c3b3cc7720365774aa29d3de894fc5d04bd6d5fd5509c8865da075e3231",
       "bytes": 1172,
@@ -1392,8 +1398,8 @@
     },
     {
       "path": "features/F006-workflow-compiler/interfaces.md",
-      "sha256": "05df95e3d66e49a2658e83674eccb367d2ec2e8b714f87617cc6cb232b1353b0",
-      "bytes": 11274,
+      "sha256": "a8da69fa44455512542d8a669cdeb8a62886c1910cb9c770caf053a234ced978",
+      "bytes": 12793,
       "media_type": "text/markdown"
     },
     {
@@ -2172,8 +2178,8 @@
     },
     {
       "path": "schemas/ipc-command.schema.json",
-      "sha256": "a106a52a35cd0243255af0afa80561a0baada4d1c1618f39b6f9ab2ae847ccd3",
-      "bytes": 40010,
+      "sha256": "d4dfc010f55813ef3d11ebc6f3ae750105f80558aaf864146e3737624a2aef9c",
+      "bytes": 40685,
       "media_type": "application/json"
     },
     {

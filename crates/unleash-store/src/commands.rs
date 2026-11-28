@@ -340,6 +340,15 @@ pub enum CommandMutation {
         /// Octets UTF-8 exacts du texte, sans analyse ni normalisation.
         text_utf8: Vec<u8>,
     },
+    /// Avance la révision d'un brouillon manuel déjà retenu.
+    SaveWorkflowDraft {
+        /// Identité du brouillon, égale à l'agrégat de la commande.
+        draft_id: unleash_domain::DraftId,
+        /// Projet du brouillon.
+        project_id: ProjectId,
+        /// Nouveaux octets UTF-8 exacts, sans analyse ni normalisation.
+        text_utf8: Vec<u8>,
+    },
     /// Creates a draft that retains an exact, authorised published workflow version.
     CreateWorkflowDraftFromVersion(Box<crate::PreparedDerivedWorkflowDraft>),
     /// Engage une version publiée et sa référence aux octets déjà validés.
@@ -2187,6 +2196,13 @@ fn apply_command_mutation(
                 actor_id,
                 draft,
             )
+        }
+        CommandMutation::SaveWorkflowDraft {
+            draft_id,
+            project_id,
+            text_utf8,
+        } => {
+            crate::workflow_draft::save_tx(tx, now_ms, envelope, *draft_id, *project_id, text_utf8)
         }
         CommandMutation::PublishWorkflowVersion(publication) => {
             crate::workflow_publication::commit_tx(

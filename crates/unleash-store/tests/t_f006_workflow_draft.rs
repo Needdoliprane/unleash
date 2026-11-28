@@ -321,6 +321,111 @@ fn t_f006_010_draft_keeps_its_exact_bytes_across_read_replay_and_restart() {
     store.shutdown().unwrap();
 }
 
+// T-F006-010 / AC-F006-010 / REQ-COMP-010
+#[test]
+fn t_f006_010_rejects_a_save_exceeding_the_wire_revision_range() {
+    const LAST_WIRE_REVISION: u64 = (1 << 53) - 1;
+    let dir = local_test_dir("f006-draft-revision-ceiling").unwrap();
+    let config = StoreConfig::new(dir.path());
+    let store = seeded_with_config(config.clone());
+    let creation = retain_draft(&store, DRAFT, PROJECT, Revision::INITIAL, 0xA0, TEXT).unwrap();
+    assert_eq!(creation.receipt().new_revision, Revision::new(1));
+    store.shutdown().unwrap();
+
+    {
+        let fixture = rusqlite::Connection::open_with_flags(
+            &config.db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )
+        .unwrap();
+        assert_eq!(
+            fixture
+                .execute(
+                    "UPDATE workflow_drafts SET revision=?1
+                     WHERE draft_id=?2 AND project_id=?3 AND revision=1",
+                    rusqlite::params![
+                        i64::try_from(LAST_WIRE_REVISION - 1).unwrap(),
+                        DRAFT.to_string(),
+                        PROJECT.to_string()
+                    ],
+                )
+                .unwrap(),
+            1
+        );
+    }
+
+    let store = UnleashStore::open(config).unwrap();
+    let save = |command, expected, text: &str| CommitCommandRequest {
+        actor_id: ActorId::new(OWNER).unwrap(),
+        envelope: commit_envelope(
+            &store,
+            command,
+            "SaveWorkflowDraft",
+            PROJECT,
+            DRAFT.as_uuid(),
+            expected,
+            Map::from_iter([("text".to_owned(), json!(text))]),
+        ),
+        target_aggregate: AggregateKind::WorkflowDraft,
+        operation_id: None,
+        receipt_state: ReceiptState::Completed,
+        result_ref: None,
+        retention_days_override: None,
+        fence_assertion: None,
+        mutation: CommandMutation::SaveWorkflowDraft {
+            draft_id: DRAFT,
+            project_id: PROJECT,
+            text_utf8: text.as_bytes().to_vec(),
+        },
+        events: Vec::new(),
+        capacity_reservations: Vec::new(),
+        budget_reservations: Vec::new(),
+    };
+    let last_revision = Revision::new(LAST_WIRE_REVISION);
+    let outcome = store
+        .commit_command(save(
+            0xA1,
+            Revision::new(LAST_WIRE_REVISION - 1),
+            SECOND_TEXT,
+        ))
+        .unwrap();
+    assert!(matches!(outcome, CommitOutcome::Committed(_)));
+    assert_eq!(outcome.receipt().state, ReceiptState::Completed);
+    assert_eq!(outcome.receipt().aggregate_id, DRAFT.as_uuid());
+    assert_eq!(outcome.receipt().new_revision, last_revision);
+    let expected_draft = WorkflowDraftProjection {
+        project_id: PROJECT,
+        draft_id: DRAFT,
+        revision: last_revision,
+        text: SECOND_TEXT.to_owned(),
+        text_hash: Sha256Digest::from_bytes(SECOND_TEXT.as_bytes()),
+    };
+    assert_eq!(
+        store
+            .get_workflow_draft_snapshot(DRAFT, PROJECT, None)
+            .unwrap()
+            .value,
+        expected_draft
+    );
+
+    let rejected = save(0xA2, last_revision, OTHER_TEXT);
+    let error = store.commit_command(rejected.clone()).unwrap_err();
+    assert!(matches!(&error, StoreError::InvalidArgument { .. }));
+    assert_eq!(error.error_code(), ErrorCode::InvalidArgument);
+    assert_eq!(
+        store
+            .get_workflow_draft_snapshot(DRAFT, PROJECT, None)
+            .unwrap()
+            .value,
+        expected_draft
+    );
+    let absent = store
+        .inspect_command_receipt(&rejected.actor_id, rejected.envelope.command_id)
+        .unwrap_err();
+    assert_eq!(absent.error_code(), ErrorCode::NotFoundOrHidden);
+    store.shutdown().unwrap();
+}
+
 fn retain_fixture_publication_project(store: &UnleashStore, project: ProjectId) -> Sha256Digest {
     // Le banc prépare l'état durable attendu après une publication. La provenance relève
     // du writer de publication et reste indépendante de l'enveloppe de création du brouillon.

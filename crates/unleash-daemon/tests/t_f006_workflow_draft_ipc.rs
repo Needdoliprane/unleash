@@ -30,8 +30,8 @@ use unleash_protocol::workflow_validation::{
 };
 use unleash_protocol::{
     ClientKind, CommandEnvelope, CommandReceipt, CreateRunSource, ErrorCode, EventCausation,
-    EventCausationKind, ProtocolVersion, QueryEnvelope, QueryResponse, ReasonCode, ReceiptState,
-    Sensitivity, WorkflowValidationProjection, canonical_sha256, canonicalize_to_vec,
+    EventCausationKind, EventCursor, ProtocolVersion, QueryEnvelope, QueryResponse, ReasonCode,
+    ReceiptState, Sensitivity, WorkflowValidationProjection, canonical_sha256, canonicalize_to_vec,
 };
 use unleash_store::{
     AggregateKind, CallerAuthority, CallerRole, CommandMutation, CommitCommandRequest,
@@ -682,6 +682,190 @@ async fn t_f006_007_validation_persists_invalid_draft_and_reuses_exact_catalogue
     drop(client);
     daemon
         .shutdown_graceful("F006 invalid validation retained")
+        .await
+        .unwrap();
+}
+
+#[expect(
+    clippy::unwrap_used,
+    reason = "Le témoin doit identifier le rapport engagé pour les octets de chaque révision"
+)]
+async fn validate_manual_draft_revision(
+    client: &mut UnleashClient,
+    draft: &CommandEnvelope,
+    revision: Revision,
+    text: &str,
+    id: u128,
+) -> (QueryEnvelope, Value) {
+    let validate = CommandEnvelope {
+        request_id: RequestId::from_u128(id),
+        command_id: CommandId::from_u128(id),
+        aggregate_id: uuid::Uuid::from_u128(id),
+        expected_revision: Revision::INITIAL,
+        command_type: "ValidateWorkflowDraft".to_owned(),
+        payload: serde_json::from_value(json!({
+            "draft_id": draft.aggregate_id,
+            "draft_revision": revision,
+            "catalogue_snapshot_ref": null,
+        }))
+        .unwrap(),
+        ..draft.clone()
+    };
+    let project = draft.project_id.unwrap();
+    let query = validation_report_query(project, validate.aggregate_id, id + 1);
+    let response = validate_and_read_report(client, &validate, &query).await;
+    let report: WorkflowValidationProjection =
+        serde_json::from_value(response.result.clone()).unwrap();
+    assert_eq!(report.validation_report_id, validate.aggregate_id);
+    assert_eq!(report.project_id, project);
+    assert_eq!(report.draft_id.as_uuid(), draft.aggregate_id);
+    assert_eq!(report.draft_revision, revision);
+    assert_eq!(
+        report.draft_digest,
+        Sha256Digest::from_bytes(text.as_bytes())
+    );
+    assert_eq!(report.status, WorkflowValidationStatus::Invalid);
+    assert!(report.normalized_digest.is_none());
+    assert!(report.diagnostics.iter().any(|diagnostic| {
+        diagnostic.code == "InvalidSyntax"
+            && diagnostic.severity == WorkflowDiagnosticSeverity::Error
+            && diagnostic.pointer.is_empty()
+    }));
+    (query, response.result)
+}
+
+#[expect(
+    clippy::unwrap_used,
+    reason = "La révision lue doit correspondre aux octets engagés par le reçu"
+)]
+async fn read_saved_manual_draft(
+    client: &mut UnleashClient,
+    query: &QueryEnvelope,
+    receipt: &CommandReceipt,
+    text: &str,
+) -> EventCursor {
+    let snapshot = client.query(query).await.unwrap();
+    assert_eq!(
+        snapshot.result,
+        json!({
+            "project_id": query.project_id,
+            "draft_id": receipt.aggregate_id,
+            "revision": receipt.new_revision,
+            "text": text,
+            "text_hash": Sha256Digest::from_bytes(text.as_bytes()),
+        })
+    );
+    let read_text = snapshot.result.get("text").and_then(Value::as_str).unwrap();
+    assert_eq!(read_text.as_bytes(), text.as_bytes());
+    let cursor = snapshot.watermark.unwrap();
+    assert_eq!(cursor.stream_id, receipt.event_cursor.stream_id);
+    assert!(cursor.sequence >= receipt.event_cursor.sequence);
+    cursor
+}
+
+#[tokio::test]
+async fn t_f006_010_save_preserves_manual_draft_after_restart() {
+    const INITIAL_TEXT: &str = "{\r\n  \"nom\": \"été\"";
+    const SAVED_TEXT: &str = " {\r\n    \"nom\" : \"ébauche révisée\",\r\n  ";
+    let rendezvous = local_test_dir("f006-save-rdv").unwrap();
+    std::fs::set_permissions(rendezvous.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let data = local_test_dir("f006-save-data").unwrap();
+    let config = DaemonConfig {
+        data_root: Some(data.path().to_path_buf()),
+        rendezvous_dir: Some(rendezvous.path().to_path_buf()),
+        ..DaemonConfig::default()
+    };
+    let (daemon, mut client) = start(config.clone()).await;
+    let epoch = client.hello().daemon_epoch;
+    let project = ProjectId::from_u128(0x67e0);
+    create_project(&mut client, project, 0x67e1).await;
+    let draft = create_validation_text_draft(&mut client, project, INITIAL_TEXT).await;
+    let save = CommandEnvelope {
+        protocol_version: ProtocolVersion,
+        request_id: RequestId::from_u128(0x67e2),
+        command_id: CommandId::from_u128(0x67e2),
+        authority_generation: client.hello().authority_generation,
+        actor_ref: None,
+        project_id: Some(project),
+        aggregate_id: draft.aggregate_id,
+        expected_revision: draft.new_revision,
+        command_type: "SaveWorkflowDraft".to_owned(),
+        payload: Map::from_iter([("text".to_owned(), json!(SAVED_TEXT))]),
+    };
+    let (mut first_query, first_report) =
+        validate_manual_draft_revision(&mut client, &save, Revision::new(1), INITIAL_TEXT, 0x67e4)
+            .await;
+
+    let saved = client
+        .send_command(&save)
+        .await
+        .expect("SaveWorkflowDraft doit engager la révision suivante du brouillon");
+    assert_eq!(saved.state, ReceiptState::Completed);
+    assert_eq!(saved.command_id, save.command_id);
+    assert_eq!(saved.aggregate_id, draft.aggregate_id);
+    assert_eq!(saved.new_revision, Revision::new(2));
+
+    let mut draft_query = QueryEnvelope {
+        protocol_version: ProtocolVersion,
+        request_id: RequestId::from_u128(0x67e6),
+        query_type: "GetWorkflowDraft".to_owned(),
+        project_id: Some(project),
+        payload: Map::from_iter([("draft_id".to_owned(), json!(draft.aggregate_id))]),
+    };
+    let before_cursor =
+        read_saved_manual_draft(&mut client, &draft_query, &saved, SAVED_TEXT).await;
+
+    let stale = CommandEnvelope {
+        request_id: RequestId::from_u128(0x67e7),
+        command_id: CommandId::from_u128(0x67e7),
+        payload: Map::from_iter([("text".to_owned(), json!("Texte concurrent"))]),
+        ..save.clone()
+    };
+    let error = client.send_command(&stale).await.unwrap_err();
+    assert!(
+        matches!(&error, ClientError::Remote(ipc) if ipc.code == ErrorCode::RevisionConflict),
+        "Une sauvegarde depuis la révision 1 doit être refusée, reçu {error:?}"
+    );
+    draft_query.request_id = RequestId::from_u128(0x67e8);
+    let _ = read_saved_manual_draft(&mut client, &draft_query, &saved, SAVED_TEXT).await;
+    first_query.request_id = RequestId::from_u128(0x67e9);
+    assert_eq!(
+        client.query(&first_query).await.unwrap().result,
+        first_report
+    );
+    let (second_query, second_report) =
+        validate_manual_draft_revision(&mut client, &save, Revision::new(2), SAVED_TEXT, 0x67ea)
+            .await;
+
+    drop(client);
+    daemon
+        .shutdown_graceful("F006 saved draft restart")
+        .await
+        .unwrap();
+    drop(daemon);
+    let (daemon, mut client) = start(config).await;
+    assert_eq!(
+        client.hello().authority_generation,
+        save.authority_generation
+    );
+    assert!(client.hello().daemon_epoch > epoch);
+    draft_query.request_id = RequestId::from_u128(0x67ec);
+    let after_cursor = read_saved_manual_draft(&mut client, &draft_query, &saved, SAVED_TEXT).await;
+    assert_eq!(after_cursor.stream_id, before_cursor.stream_id);
+    assert!(after_cursor.sequence >= before_cursor.sequence);
+    assert_eq!(client.send_command(&save).await.unwrap(), saved);
+    draft_query.request_id = RequestId::from_u128(0x67ed);
+    let _ = read_saved_manual_draft(&mut client, &draft_query, &saved, SAVED_TEXT).await;
+    for (mut query, report, request_id) in [
+        (first_query, first_report, 0x67ee),
+        (second_query, second_report, 0x67ef),
+    ] {
+        query.request_id = RequestId::from_u128(request_id);
+        assert_eq!(client.query(&query).await.unwrap().result, report);
+    }
+    drop(client);
+    daemon
+        .shutdown_graceful("F006 saved draft retained")
         .await
         .unwrap();
 }
