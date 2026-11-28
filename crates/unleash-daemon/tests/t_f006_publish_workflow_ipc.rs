@@ -707,29 +707,8 @@ async fn assert_run_starts_from_publication(
 ) {
     let (mission, scope) = assign_publication_fixture_mission(client, &draft).await;
     let run = RunId::from_u128(0x69b4);
-    let create = CommandEnvelope {
-        request_id: RequestId::from_u128(0x69b4),
-        command_id: CommandId::from_u128(0x69b4),
-        aggregate_id: run.as_uuid(),
-        command_type: "CreateRun".to_owned(),
-        payload: fixture_payload(json!({
-            "mission_id": mission,
-            "source": version_source(digest),
-            "purpose": "operational",
-            "predecessor_run_id": null,
-            "selection_reason": "Préparer le run de la version locale publiée",
-            "scope_ref": scope,
-        })),
-        ..draft
-    };
-    let created = client
-        .send_command(&create)
-        .await
-        .expect("CreateRun prépare la version publiée");
-    assert_eq!(created.state, ReceiptState::Completed);
-    assert_eq!(created.aggregate_id, run.as_uuid());
-    assert_eq!(created.new_revision, Revision::new(1));
-    assert_eq!(created.result_ref, Some(format!("workflow-run:{run}")));
+    let (create, created) =
+        create_publication_run(client, draft, run, mission, scope, digest).await;
     let query = QueryEnvelope {
         protocol_version: ProtocolVersion,
         request_id: RequestId::from_u128(0x69b5),
@@ -795,6 +774,40 @@ async fn assert_run_starts_from_publication(
     );
 }
 
+async fn create_publication_run(
+    client: &mut UnleashClient,
+    draft: CommandEnvelope,
+    run: RunId,
+    mission: MissionId,
+    scope: Sha256Digest,
+    digest: Sha256Digest,
+) -> (CommandEnvelope, CommandReceipt) {
+    let create = CommandEnvelope {
+        request_id: RequestId::from_uuid(run.as_uuid()),
+        command_id: CommandId::from_uuid(run.as_uuid()),
+        aggregate_id: run.as_uuid(),
+        command_type: "CreateRun".to_owned(),
+        payload: fixture_payload(json!({
+            "mission_id": mission,
+            "source": version_source(digest),
+            "purpose": "operational",
+            "predecessor_run_id": null,
+            "selection_reason": "Préparer le run de la version locale publiée",
+            "scope_ref": scope,
+        })),
+        ..draft
+    };
+    let created = client
+        .send_command(&create)
+        .await
+        .expect("CreateRun prépare la version publiée");
+    assert_eq!(created.state, ReceiptState::Completed);
+    assert_eq!(created.aggregate_id, run.as_uuid());
+    assert_eq!(created.new_revision, Revision::new(1));
+    assert_eq!(created.result_ref, Some(format!("workflow-run:{run}")));
+    (create, created)
+}
+
 // Le producteur de validation complet n'est pas requis pour exercer son manifeste retenu.
 fn definition_with_local_contract() -> Value {
     let mut definition: Value = serde_json::from_str(include_str!(
@@ -819,16 +832,23 @@ fn definition_with_local_contract() -> Value {
     definition
 }
 
-fn fixture_contract_profile(version: u64) -> (Value, Value, Value, Value) {
+fn fixture_contract_profile(
+    version: u64,
+    entry_contract: FixtureSkillContract,
+) -> (Value, Value, Value, Value) {
     let input = json!({
         "type": "object",
         "required": ["change_request", "base_snapshot"],
         "properties": {"change_request": {"type": "string"}, "base_snapshot": {"type": "string"}}
     });
+    let (output_field, output_type) = match entry_contract {
+        FixtureSkillContract::NativeJsonSha256 => ("sha256", "string"),
+        FixtureSkillContract::Embedded | FixtureSkillContract::LegacyProfile => ("ok", "boolean"),
+    };
     let output = json!({
         "type": "object",
-        "required": ["ok"],
-        "properties": {"ok": {"type": "boolean"}}
+        "required": [output_field],
+        "properties": {(output_field): {"type": output_type}}
     });
     let rule = json!({
         "id": "output-shape",
@@ -863,6 +883,28 @@ fn fixture_contract_profile(version: u64) -> (Value, Value, Value, Value) {
 enum FixtureSkillContract {
     Embedded,
     LegacyProfile,
+    NativeJsonSha256,
+}
+
+fn add_native_skill_metadata(skill: &mut Value) {
+    skill.as_object_mut()
+        .expect("bundle de skill objet")
+        .extend(fixture_payload(json!({
+            "schema_version": "unleash.skill.v2",
+            "name": "Empreinte JSON",
+            "description": "Empreinte des entrées de la tâche",
+            "instructions": "Calculer le SHA-256 du JSON canonique des entrées.",
+            "native_executor": {"kind": "json_sha256", "version": 1},
+            "acl": {"read_scopes": ["project"], "requested_grants": []},
+            "evaluation_policy": {"required_checks": ["schema"], "judge_policy": "none"},
+            "provenance": {
+                "author": "fixture",
+                "source_uri": null,
+                "license": "Apache-2.0",
+                "discovery_receipt_id": "publication-skill-v2-discovery",
+                "derived_from": []
+            }
+        })));
 }
 
 fn publish_fixture_registry_pin(
@@ -935,12 +977,15 @@ fn publish_contract_fixture(
         "model_policy": {"required_capabilities": [], "fallback_allowed": false},
         "scope_policy": {"worktree_required": false}
     });
-    let (input, output, contract, profile) = fixture_contract_profile(contract_version);
+    let (input, output, contract, profile) =
+        fixture_contract_profile(contract_version, entry_contract);
     let (contract_field, descriptor) = match entry_contract {
-        FixtureSkillContract::Embedded => ("contract", contract),
+        FixtureSkillContract::Embedded | FixtureSkillContract::NativeJsonSha256 => {
+            ("contract", contract)
+        }
         FixtureSkillContract::LegacyProfile => ("contract_profile", contract_ref),
     };
-    let skill = json!({
+    let mut skill = json!({
         "schema_version": "unleash.skill.v1",
         "skill_id": "skill.publication",
         "version": 2,
@@ -954,6 +999,9 @@ fn publish_contract_fixture(
         "acl": {"requested_grants": []},
         "evaluation_policy": {"judge_policy": "none"}
     });
+    if matches!(entry_contract, FixtureSkillContract::NativeJsonSha256) {
+        add_native_skill_metadata(&mut skill);
+    }
 
     let role = publish_fixture_registry_pin(
         fixture,
@@ -1001,6 +1049,164 @@ fn publication_catalogue(versions: &[Value]) -> Vec<u8> {
         "versions": versions,
     }))
     .expect("manifeste canonique de fixture")
+}
+
+struct NativePublication {
+    draft: CommandEnvelope,
+    digest: Sha256Digest,
+    catalogue: [Value; 3],
+}
+
+fn seed_native_publication(config: StoreConfig) -> NativePublication {
+    let actor = ActorId::new(format!("uid:{}", effective_uid())).expect("acteur local de fixture");
+    let (fixture, _, _) = workflow_run::prepare(config, actor.clone(), AgentLevel::N, |_, _, _| {});
+    seed_project(&fixture.store, &actor);
+    let (role, skill, [profile, _]) =
+        publish_contract_fixture(&fixture, &actor, FixtureSkillContract::NativeJsonSha256, 2);
+    let mut definition = definition_with_local_contract();
+    assert_eq!(
+        definition.pointer("/body/task_type"),
+        Some(&json!("execute_skill"))
+    );
+    let completion = definition
+        .get_mut("completion")
+        .expect("condition du workflow");
+    *completion =
+        json!({"success_when": {"op": "exists", "path": "/results/develop/outputs/sha256"}});
+    let digest = canonical_sha256(&definition).expect("empreinte de la définition");
+    let text = serde_json::to_string_pretty(&definition).expect("source du brouillon natif");
+    let draft = seed_command(
+        &fixture.store,
+        0x69c0,
+        "CreateWorkflowDraft",
+        DRAFT.as_uuid(),
+        json!({"source": {"kind": "text", "text": text}}),
+    );
+    fixture
+        .store
+        .shutdown()
+        .expect("fermer le Store de préparation");
+    NativePublication {
+        draft,
+        digest,
+        catalogue: [profile, role, skill],
+    }
+}
+
+#[tokio::test]
+async fn t_f006_009_publishes_a_workflow_with_a_pinned_native_skill() {
+    let rendezvous = local_test_dir("f006-native-rdv").expect("socket de fixture");
+    tokio::fs::set_permissions(rendezvous.path(), std::fs::Permissions::from_mode(0o700))
+        .await
+        .expect("protéger le rendez-vous de fixture");
+    let data = local_test_dir("f006-native-data").expect("données de fixture");
+    let store_config = fixture_store_config(data.path());
+    let seed_config = store_config.clone();
+    let NativePublication {
+        mut draft,
+        digest,
+        catalogue,
+    } = tokio::task::spawn_blocking(move || seed_native_publication(seed_config))
+        .await
+        .expect("préparer le catalogue et le texte natif");
+    let config = DaemonConfig {
+        data_root: Some(data.path().to_path_buf()),
+        rendezvous_dir: Some(rendezvous.path().to_path_buf()),
+        ..DaemonConfig::default()
+    };
+    let (daemon, mut client) = start_fixture_daemon(config.clone()).await;
+    draft.authority_generation = client.hello().authority_generation;
+    let created = client
+        .send_command(&draft)
+        .await
+        .expect("créer le brouillon");
+    assert_eq!(created.state, ReceiptState::Completed);
+    assert_eq!(created.new_revision, Revision::new(1));
+    let report = validate_and_read_catalogue_report(&mut client, 0x69c1, REPORT, None).await;
+    drop(client);
+    daemon
+        .shutdown_graceful("F006 validation du skill natif")
+        .await
+        .expect("arrêter le daemon après validation");
+    drop(daemon);
+
+    let report = report.expect("ValidateWorkflowDraft accepte le bundle natif épinglé");
+    assert_eq!(
+        report.status,
+        WorkflowValidationStatus::Valid,
+        "{:?}",
+        report.diagnostics
+    );
+    assert_eq!(report.draft_id, DRAFT);
+    assert_eq!(report.draft_revision, created.new_revision);
+    assert_eq!(report.normalized_digest, Some(digest));
+    let manifest = publication_catalogue(&catalogue);
+    let reference = report.catalogue_snapshot_ref;
+    assert_eq!(
+        reference,
+        WorkflowCatalogueSnapshotRef {
+            schema_version: 1,
+            digest: Sha256Digest::from_bytes(&manifest),
+        }
+    );
+    tokio::task::spawn_blocking(move || {
+        assert_frozen_catalogue_manifest(store_config, reference, &manifest);
+    })
+    .await
+    .expect("relire les pins exacts du catalogue de validation");
+
+    let (daemon, mut client) = start_fixture_daemon(config).await;
+    let published = publish_and_derive(&mut client, &report, digest)
+        .await
+        .expect("PublishWorkflowVersion engage le workflow natif validé");
+    draft.authority_generation = client.hello().authority_generation;
+    let (mission, scope) = assign_publication_fixture_mission(&mut client, &draft).await;
+    let run = RunId::from_u128(0x69c4);
+    let (_, prepared) =
+        create_publication_run(&mut client, draft, run, mission, scope, digest).await;
+    let detail = client
+        .get_run(RequestId::from_u128(0x69c5), PROJECT, run)
+        .await;
+    drop(client);
+    daemon
+        .shutdown_graceful("F006 publication du skill natif")
+        .await
+        .expect("arrêter le daemon de publication");
+    let detail = detail.expect("GetRun relit le plan natif épinglé");
+    assert_eq!(detail.watermark.stream_id, prepared.event_cursor.stream_id);
+    assert!(detail.watermark.sequence >= prepared.event_cursor.sequence);
+    let version_id = published
+        .result_ref
+        .as_deref()
+        .and_then(|value| value.strip_prefix("workflow-version:"))
+        .expect("identité de la version publiée");
+    assert_eq!(detail.workflow_version_id(), Some(version_id));
+    assert_eq!(detail.result.get("definition_hash"), Some(&json!(digest)));
+    assert_native_run_pins(&detail.result, &catalogue);
+}
+
+fn assert_native_run_pins(run: &Value, [profile, role, skill]: &[Value; 3]) {
+    let plan = run.get("plan").expect("plan conservé par le run");
+    let digest = canonical_sha256(plan).expect("empreinte du plan natif relu");
+    assert_eq!(run.get("effective_bundle_hash"), Some(&json!(digest)));
+    let pin = |entry: &Value, scope: &Value| {
+        json!({
+            "registry_version_id": entry.get("registry_version_id").expect("version de fixture"),
+            "content_hash": entry.get("content_hash").expect("empreinte des octets de fixture"),
+            "scope": scope,
+        })
+    };
+    let project = json!({"kind": "project", "owner_id": PROJECT});
+    let role = pin(role, &project);
+    let skill = pin(skill, &project);
+    let profile = pin(profile, &json!({"kind": "global"}));
+    assert_eq!(
+        plan.pointer("/bindings/developer"),
+        Some(&json!({
+            "state": "bound", "role": role, "entry_skill": skill,
+            "skills": [skill], "contracts": [profile]
+        }))
+    );
 }
 
 fn submit_fixture_publication(
