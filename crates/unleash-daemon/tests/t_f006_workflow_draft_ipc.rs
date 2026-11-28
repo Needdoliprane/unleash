@@ -20,7 +20,8 @@ use serde_json::{Map, Value, json};
 use unleash_client::{ClientConfig, ClientError, UnleashClient};
 use unleash_daemon::{DaemonConfig, DaemonHandle, DaemonStartOutcome, UnleashDaemon};
 use unleash_domain::{
-    ActorId, AgentLevel, CommandId, DraftId, ProjectId, RequestId, Revision, Sequence, Sha256Digest,
+    ActorId, AgentLevel, CommandId, DraftId, MissionId, ProjectId, RequestId, Revision, RunId,
+    Sequence, Sha256Digest,
 };
 use unleash_platform::{current_boot_identity, effective_uid};
 use unleash_protocol::workflow_validation::{
@@ -1056,14 +1057,14 @@ fn published_version_source(digest: Sha256Digest) -> CreateRunSource {
 }
 
 #[expect(
-    clippy::expect_used,
     clippy::unwrap_used,
-    reason = "Le témoin exige un reçu de publication issu du rapport engagé"
+    reason = "Le témoin construit la publication à partir de son rapport"
 )]
-async fn publish_validated_workflow(
-    client: &mut UnleashClient,
+fn publication_command(
+    client: &UnleashClient,
     report: &WorkflowValidationProjection,
-) -> CommandReceipt {
+    expected_previous_version: u32,
+) -> CommandEnvelope {
     let digest = report.normalized_digest.unwrap();
     let mut publish: CommandEnvelope = serde_json::from_str(include_str!(
         "../../../.claude/examples/ipc-publish-workflow-version.json"
@@ -1079,9 +1080,22 @@ async fn publish_validated_workflow(
         "validation_report_id": report.validation_report_id,
         "normalized_digest": digest,
         "workflow_id": VALIDATED_WORKFLOW_ID,
-        "expected_previous_version": 0,
+        "expected_previous_version": expected_previous_version,
     }))
     .unwrap();
+    publish
+}
+
+#[expect(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    reason = "Le témoin exige un reçu de publication issu du rapport engagé"
+)]
+async fn publish_validated_workflow(
+    client: &mut UnleashClient,
+    report: &WorkflowValidationProjection,
+) -> CommandReceipt {
+    let publish = publication_command(client, report, 0);
     let receipt = client
         .send_command(&publish)
         .await
@@ -1101,7 +1115,50 @@ async fn publish_validated_workflow(
 #[expect(
     clippy::panic,
     clippy::unwrap_used,
-    reason = "Le Store rouvert doit exposer la version exacte et son événement de publication"
+    reason = "Le curseur du reçu doit désigner son événement durable de publication"
+)]
+fn assert_publication_event(
+    store: &UnleashStore,
+    project: ProjectId,
+    receipt: &CommandReceipt,
+    version: u32,
+    digest: Sha256Digest,
+) -> uuid::Uuid {
+    let cursor = receipt.event_cursor;
+    let before = Sequence::new(cursor.sequence.as_u64().checked_sub(1).unwrap());
+    let publication = store
+        .read_events(cursor.stream_id, before, 1, None)
+        .unwrap();
+    let ReadEventsOutcome::Events { events, .. } = publication else {
+        panic!("Le flux du reçu de publication doit rester lisible");
+    };
+    let [event] = events.as_slice() else {
+        panic!("Le reçu doit pointer vers un événement durable de publication");
+    };
+    assert_eq!(event.event_type, "WorkflowVersionPublished");
+    assert_eq!(event.sequence, cursor.sequence);
+    assert_eq!(event.project_id, Some(project));
+    assert_eq!(event.command_id, Some(receipt.command_id));
+    assert_eq!(
+        event.causation,
+        EventCausation::from_command_receipt(receipt.receipt_id)
+    );
+    assert_eq!(
+        event.payload.get("workflow_id"),
+        Some(&json!(VALIDATED_WORKFLOW_ID))
+    );
+    assert_eq!(event.payload.get("version"), Some(&json!(version)));
+    assert_eq!(event.payload.get("normalized_digest"), Some(&json!(digest)));
+    assert_eq!(
+        receipt.result_ref,
+        Some(format!("workflow-version:{}", event.aggregate_id))
+    );
+    event.aggregate_id
+}
+
+#[expect(
+    clippy::unwrap_used,
+    reason = "Le Store rouvert doit exposer la version publiée exacte"
 )]
 fn assert_retained_publication(
     store: &UnleashStore,
@@ -1144,37 +1201,12 @@ fn assert_retained_publication(
     assert_eq!(snapshot.value.draft.text_hash, digest);
     assert_eq!(snapshot.value.draft.text.as_bytes(), normalized);
 
-    let cursor = receipt.event_cursor;
-    let before = Sequence::new(cursor.sequence.as_u64().checked_sub(1).unwrap());
-    let publication = store
-        .read_events(cursor.stream_id, before, 1, None)
-        .unwrap();
-    let ReadEventsOutcome::Events { events, .. } = publication else {
-        panic!("Le flux du reçu de publication doit rester lisible");
-    };
-    let [event] = events.as_slice() else {
-        panic!("Le reçu doit pointer vers un événement durable de publication");
-    };
-    assert_eq!(event.event_type, "WorkflowVersionPublished");
-    assert_eq!(event.sequence, cursor.sequence);
-    assert_eq!(event.project_id, Some(report.project_id));
-    assert_eq!(event.command_id, Some(receipt.command_id));
-    assert_eq!(
-        event.causation,
-        EventCausation::from_command_receipt(receipt.receipt_id)
-    );
-    assert_eq!(
-        event.payload.get("workflow_id"),
-        Some(&json!(VALIDATED_WORKFLOW_ID))
-    );
-    assert_eq!(
-        event.payload.get("version"),
-        Some(&json!(VALIDATED_WORKFLOW_VERSION))
-    );
-    assert_eq!(event.payload.get("normalized_digest"), Some(&json!(digest)));
-    assert_eq!(
-        receipt.result_ref,
-        Some(format!("workflow-version:{}", event.aggregate_id))
+    let published_key = assert_publication_event(
+        store,
+        report.project_id,
+        receipt,
+        VALIDATED_WORKFLOW_VERSION,
+        digest,
     );
     let source_version_key: String = store
         .read_snapshot(|db, _| {
@@ -1189,7 +1221,7 @@ fn assert_retained_publication(
             )?)
         })
         .unwrap();
-    assert_eq!(source_version_key, event.aggregate_id.to_string());
+    assert_eq!(source_version_key, published_key.to_string());
 }
 
 #[expect(
@@ -1222,6 +1254,24 @@ fn reopen_and_read_validated_workflow(
     (normalized, manifest)
 }
 
+#[expect(
+    clippy::unwrap_used,
+    reason = "Le témoin réutilise la première tâche du workflow de référence"
+)]
+fn canonical_workflow_fixture() -> Value {
+    let mut definition: Value = serde_json::from_str(VALIDATION_TEXT).unwrap();
+    *definition.get_mut("workflow_id").unwrap() = json!(VALIDATED_WORKFLOW_ID);
+    let develop = definition.pointer("/body/steps/0").unwrap().clone();
+    *definition.get_mut("body").unwrap() = develop;
+    *definition.get_mut("bindings").unwrap() = json!({
+        "developer": {"mode": "fixed", "role": {"id": "role.fixture", "version": 2}}
+    });
+    *definition.pointer_mut("/completion/success_when").unwrap() = json!({
+        "op": "eq", "path": "/results/develop/outputs/ok", "value": true
+    });
+    definition
+}
+
 #[tokio::test]
 async fn t_f006_007_validation_persists_valid_report_and_normalized_object() {
     let rendezvous = local_test_dir("f006-valid-rdv").unwrap();
@@ -1236,16 +1286,7 @@ async fn t_f006_007_validation_persists_valid_report_and_normalized_object() {
             .await
             .unwrap();
 
-    let mut definition: Value = serde_json::from_str(VALIDATION_TEXT).unwrap();
-    *definition.get_mut("workflow_id").unwrap() = json!(VALIDATED_WORKFLOW_ID);
-    let develop = definition.pointer("/body/steps/0").unwrap().clone();
-    *definition.get_mut("body").unwrap() = develop;
-    *definition.get_mut("bindings").unwrap() = json!({
-        "developer": {"mode": "fixed", "role": {"id": "role.fixture", "version": 2}}
-    });
-    *definition.pointer_mut("/completion/success_when").unwrap() = json!({
-        "op": "eq", "path": "/results/develop/outputs/ok", "value": true
-    });
+    let definition = canonical_workflow_fixture();
     let draft_text = serde_json::to_string_pretty(&definition).unwrap();
     let draft_digest = Sha256Digest::from_bytes(draft_text.as_bytes());
     let canonical = canonicalize_to_vec(&definition).unwrap();
@@ -1318,4 +1359,419 @@ async fn t_f006_007_validation_persists_valid_report_and_normalized_object() {
             "Couple durable {revision} / {digest} absent du manifeste {manifest}"
         );
     }
+}
+
+const PUBLICATION_RACE_RUN: RunId = RunId::from_u128(0x67a1);
+
+struct PublicationCandidate {
+    command: CommandEnvelope,
+    report_id: uuid::Uuid,
+    digest: Sha256Digest,
+    canonical: Vec<u8>,
+}
+
+#[expect(
+    clippy::unwrap_used,
+    reason = "Les commandes du témoin utilisent des payloads objets construits localement"
+)]
+fn publication_race_command(
+    client: &UnleashClient,
+    project: ProjectId,
+    id: u128,
+    command_type: &str,
+    payload: Value,
+) -> CommandEnvelope {
+    CommandEnvelope {
+        protocol_version: ProtocolVersion,
+        request_id: RequestId::from_u128(id),
+        command_id: CommandId::from_u128(id),
+        authority_generation: client.hello().authority_generation,
+        actor_ref: None,
+        project_id: Some(project),
+        aggregate_id: uuid::Uuid::from_u128(id),
+        expected_revision: Revision::INITIAL,
+        command_type: command_type.to_owned(),
+        payload: serde_json::from_value(payload).unwrap(),
+    }
+}
+
+#[expect(
+    clippy::unwrap_used,
+    reason = "Chaque candidate doit partir d'un texte et d'un rapport distincts"
+)]
+async fn prepare_publication_candidate(
+    client: &mut UnleashClient,
+    project: ProjectId,
+    definition: &Value,
+    id: u128,
+    expected_previous_version: u32,
+) -> PublicationCandidate {
+    let text = serde_json::to_string_pretty(definition).unwrap();
+    let canonical = canonicalize_to_vec(definition).unwrap();
+    let digest = Sha256Digest::from_bytes(&canonical);
+    let create = publication_race_command(
+        client,
+        project,
+        id,
+        "CreateWorkflowDraft",
+        json!({"source": {"kind": "text", "text": text}}),
+    );
+    assert_ne!(Sha256Digest::from_bytes(text.as_bytes()), digest);
+    let draft = client.send_command(&create).await.unwrap();
+    assert_eq!(draft.state, ReceiptState::Completed);
+    assert_eq!(draft.aggregate_id, create.aggregate_id);
+    assert_eq!(draft.new_revision, Revision::new(1));
+
+    let validate = publication_race_command(
+        client,
+        project,
+        id + 1,
+        "ValidateWorkflowDraft",
+        json!({
+            "draft_id": draft.aggregate_id,
+            "draft_revision": draft.new_revision,
+            "catalogue_snapshot_ref": null,
+        }),
+    );
+    let query = validation_report_query(project, validate.aggregate_id, id + 2);
+    let response = validate_and_read_report(client, &validate, &query).await;
+    let report: WorkflowValidationProjection = serde_json::from_value(response.result).unwrap();
+    assert_eq!(report.project_id, project);
+    assert_eq!(report.validation_report_id, validate.aggregate_id);
+    assert_eq!(report.draft_id.as_uuid(), create.aggregate_id);
+    assert_eq!(report.draft_revision, draft.new_revision);
+    assert_eq!(report.draft_digest, Sha256Digest::from_bytes(text.as_bytes()));
+    assert_eq!(report.status, WorkflowValidationStatus::Valid);
+    assert_eq!(report.normalized_digest, Some(digest));
+    let mut command = publication_command(client, &report, expected_previous_version);
+    command.request_id = RequestId::from_u128(id + 3);
+    command.command_id = CommandId::from_u128(id + 3);
+    PublicationCandidate {
+        command,
+        report_id: report.validation_report_id,
+        digest,
+        canonical,
+    }
+}
+
+#[expect(
+    clippy::unwrap_used,
+    reason = "Le reçu de la fixture doit identifier sa version publiée"
+)]
+fn publication_key(receipt: &CommandReceipt) -> &str {
+    receipt
+        .result_ref
+        .as_deref()
+        .unwrap()
+        .strip_prefix("workflow-version:")
+        .unwrap()
+}
+
+#[expect(
+    clippy::unwrap_used,
+    reason = "GetRun doit relire le run local de la course"
+)]
+async fn read_publication_race_run(
+    client: &mut UnleashClient,
+    project: ProjectId,
+    request: u128,
+) -> QueryResponse {
+    let query = QueryEnvelope {
+        protocol_version: ProtocolVersion,
+        request_id: RequestId::from_u128(request),
+        query_type: "GetRun".to_owned(),
+        project_id: Some(project),
+        payload: Map::from_iter([("run_id".to_owned(), json!(PUBLICATION_RACE_RUN))]),
+    };
+    let response = client.query(&query).await.unwrap();
+    assert!(response.watermark.is_some());
+    response
+}
+
+#[expect(
+    clippy::unwrap_used,
+    reason = "Le run v1 doit être préparé et avoir sa première tâche prête avant la course"
+)]
+async fn start_run_on_first_publication(
+    client: &mut UnleashClient,
+    project: ProjectId,
+    source: Sha256Digest,
+    publication: &CommandReceipt,
+) -> Value {
+    let mission = MissionId::from_u128(0x67a0);
+    let assign = publication_race_command(
+        client,
+        project,
+        0x67a0,
+        "AssignMission",
+        json!({
+            "completion_policy": "mechanical",
+            "scopes": {"implementation": {"kind": "project", "revision": 1}},
+        }),
+    );
+    let assigned = client.send_command(&assign).await.unwrap();
+    assert_eq!(assigned.new_revision, Revision::new(1));
+    let scope: Sha256Digest = assigned
+        .result_ref
+        .as_deref()
+        .unwrap()
+        .strip_prefix("mission-scope:")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let create = publication_race_command(
+        client,
+        project,
+        0x67a1,
+        "CreateRun",
+        json!({
+            "mission_id": mission,
+            "source": published_version_source(source),
+            "purpose": "operational",
+            "predecessor_run_id": null,
+            "selection_reason": "Retenir v1 pendant la publication concurrente de v2",
+            "scope_ref": scope,
+        }),
+    );
+    let created = client.send_command(&create).await.unwrap();
+    assert_eq!(created.state, ReceiptState::Completed);
+    assert_eq!(created.new_revision, Revision::new(1));
+    assert_eq!(
+        created.result_ref,
+        Some(format!("workflow-run:{PUBLICATION_RACE_RUN}"))
+    );
+
+    let start = CommandEnvelope {
+        request_id: RequestId::from_u128(0x67a2),
+        command_id: CommandId::from_u128(0x67a2),
+        command_type: "StartRun".to_owned(),
+        expected_revision: created.new_revision,
+        payload: Map::new(),
+        ..create
+    };
+    let started = client.send_command(&start).await.unwrap();
+    assert_eq!(started.state, ReceiptState::Completed);
+    assert_eq!(started.new_revision, Revision::new(2));
+    let run = read_publication_race_run(client, project, 0x67a3).await.result;
+    assert_eq!(run.get("run_id"), Some(&json!(PUBLICATION_RACE_RUN)));
+    assert_eq!(run.get("project_id"), Some(&json!(project)));
+    assert_eq!(run.get("state"), Some(&json!("running")));
+    assert_eq!(
+        run.get("workflow_version_id"),
+        Some(&json!(publication_key(publication)))
+    );
+    assert_eq!(run.get("definition_hash"), Some(&json!(source)));
+    run
+}
+
+#[expect(
+    clippy::unwrap_used,
+    reason = "La fixture rouverte doit conserver les deux versions exactes et leurs effets"
+)]
+fn assert_publication_race_retained(
+    config: StoreConfig,
+    previous: (&PublicationCandidate, &CommandReceipt),
+    winning: (&PublicationCandidate, &CommandReceipt),
+    losing: CommandId,
+) {
+    let store = UnleashStore::open(config).unwrap();
+    let project = winning.0.command.project_id.unwrap();
+    let project_key = project.to_string();
+    let versions: Vec<(String, u32, String, String, bool)> = store
+        .read_snapshot(|db, _| {
+            let mut query = db.prepare(
+                "SELECT v.workflow_version_id, p.version, p.validation_report_id, v.content_hash,
+                        EXISTS (SELECT 1 FROM object_references r
+                                WHERE r.owner_kind = 'workflow_version'
+                                  AND r.owner_id = v.workflow_version_id
+                                  AND r.source_field = 'content_hash'
+                                  AND r.object_hash = v.content_hash AND r.state = 'live')
+                 FROM workflow_publication_versions p
+                 JOIN workflow_versions v USING (workflow_version_id)
+                 WHERE v.publication_project_id = ?1 AND p.workflow_id = ?2 ORDER BY p.version",
+            )?;
+            let rows = query.query_map([project_key.as_str(), VALIDATED_WORKFLOW_ID], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
+            })?;
+            Ok(rows.collect::<Result<_, _>>()?)
+        })
+        .unwrap();
+    let expected = |entry: (&PublicationCandidate, &CommandReceipt), version| {
+        (
+            publication_key(entry.1).to_owned(),
+            version,
+            entry.0.report_id.to_string(),
+            entry.0.digest.to_string(),
+            true,
+        )
+    };
+    assert_eq!(versions, [expected(previous, 1), expected(winning, 2)]);
+    for (entry, version) in [(previous, 1), (winning, 2)] {
+        assert_eq!(
+            store.read_verified_object_bytes(entry.0.digest).unwrap(),
+            entry.0.canonical
+        );
+        let _ = assert_publication_event(&store, project, entry.1, version, entry.0.digest);
+    }
+
+    let effects: (i64, i64, i64, i64, i64, i64) = store
+        .read_snapshot(|db, _| {
+            Ok(db.query_row(
+                "SELECT
+                    (SELECT COUNT(*) FROM command_receipts WHERE command_id = ?1),
+                    (SELECT COUNT(*) FROM events WHERE command_id = ?1 OR correlation_id = ?1),
+                    (SELECT COUNT(*) FROM events WHERE command_id = ?2
+                       AND event_type = 'WorkflowVersionPublished'),
+                    (SELECT COUNT(*) FROM tasks WHERE run_id = ?3 AND state = 'ready'),
+                    (SELECT COUNT(*) FROM invocations WHERE run_id = ?3),
+                    (SELECT COUNT(*) FROM actions WHERE run_id = ?3)",
+                [
+                    losing.to_string(),
+                    winning.1.command_id.to_string(),
+                    PUBLICATION_RACE_RUN.to_string(),
+                ],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
+            )?)
+        })
+        .unwrap();
+    let (losing_receipts, losing_events, winning_events, ready_tasks, invocations, actions) =
+        effects;
+    assert_eq!((losing_receipts, losing_events), (0, 0));
+    assert_eq!(winning_events, 1);
+    assert_eq!((ready_tasks, invocations, actions), (1, 0, 0));
+    store.shutdown().unwrap();
+}
+
+#[expect(
+    clippy::panic,
+    reason = "La course doit aboutir à un seul reçu de publication"
+)]
+async fn submit_concurrent_publications(
+    first: &mut UnleashClient,
+    second: &mut UnleashClient,
+    left: PublicationCandidate,
+    right: PublicationCandidate,
+) -> (PublicationCandidate, PublicationCandidate, CommandReceipt) {
+    assert_ne!(left.digest, right.digest);
+    assert_ne!(left.report_id, right.report_id);
+    assert_ne!(left.command.aggregate_id, right.command.aggregate_id);
+    assert_ne!(left.command.command_id, right.command.command_id);
+
+    let (winner, loser, v2, refusal) = match tokio::join!(
+        first.send_command(&left.command),
+        second.send_command(&right.command),
+    ) {
+        (Ok(receipt), Err(error)) => (left, right, receipt, error),
+        (Err(error), Ok(receipt)) => (right, left, receipt, error),
+        actual => panic!("Un seul engagement de v2 attendu, reçu {actual:?}"),
+    };
+    assert_eq!(v2.state, ReceiptState::Completed);
+    assert_eq!(v2.command_id, winner.command.command_id);
+    assert_eq!(v2.aggregate_id, winner.command.aggregate_id);
+    assert!(
+        matches!(
+            &refusal,
+            ClientError::Remote(error)
+                if error.code == ErrorCode::RevisionConflict
+                    && error.reason_code == Some(ReasonCode::PublicationConflict)
+        ),
+        "La publication perdante doit recevoir PublicationConflict, reçu {refusal:?}"
+    );
+    let absent = first
+        .get_command_receipt(RequestId::from_u128(0x67a4), loser.command.command_id)
+        .await;
+    assert!(
+        matches!(
+            &absent,
+            Err(ClientError::Remote(error)) if error.code == ErrorCode::NotFoundOrHidden
+        ),
+        "Aucun reçu perdant attendu, reçu {absent:?}"
+    );
+    (winner, loser, v2)
+}
+
+#[tokio::test]
+async fn t_f006_009_concurrent_publication_preserves_the_running_version() {
+    let rendezvous = local_test_dir("f006-race-rdv").unwrap();
+    tokio::fs::set_permissions(rendezvous.path(), std::fs::Permissions::from_mode(0o700))
+        .await
+        .unwrap();
+    let data = local_test_dir("f006-race-data").unwrap();
+    let store_config = validation_store_config(data.path());
+    let seed = store_config.clone();
+    let (project, _) = tokio::task::spawn_blocking(move || prepare_zero_capability_catalogue(seed))
+        .await
+        .unwrap();
+    let config = DaemonConfig {
+        data_root: Some(data.path().to_path_buf()),
+        rendezvous_dir: Some(rendezvous.path().to_path_buf()),
+        ..DaemonConfig::default()
+    };
+    let (daemon, mut first) = start(config.clone()).await;
+    let epoch = first.hello().daemon_epoch;
+    let mut definition = canonical_workflow_fixture();
+    let previous = prepare_publication_candidate(&mut first, project, &definition, 0x67b0, 0).await;
+    let v1 = first.send_command(&previous.command).await.unwrap();
+    assert_eq!(v1.state, ReceiptState::Completed);
+    let running = start_run_on_first_publication(&mut first, project, previous.digest, &v1).await;
+
+    let mut second = UnleashClient::connect(ClientConfig::new(
+        daemon.socket_path().to_owned(),
+        ClientKind::Cli,
+        "0.1.0",
+    ))
+    .await
+    .unwrap();
+    *definition.get_mut("version").unwrap() = json!(2);
+    *definition.pointer_mut("/body/inputs/change_request").unwrap() = json!("Candidate v2 A");
+    let left = prepare_publication_candidate(&mut first, project, &definition, 0x67c0, 1).await;
+    *definition.pointer_mut("/body/inputs/change_request").unwrap() = json!("Candidate v2 B");
+    let right = prepare_publication_candidate(&mut second, project, &definition, 0x67d0, 1).await;
+    let (winner, loser, v2) =
+        submit_concurrent_publications(&mut first, &mut second, left, right).await;
+    let after = read_publication_race_run(&mut first, project, 0x67a5).await;
+    let cursor = after.watermark.unwrap();
+    assert_eq!(cursor.stream_id, v2.event_cursor.stream_id);
+    assert!(cursor.sequence >= v2.event_cursor.sequence);
+    assert_eq!(after.result, running);
+    assert_eq!(first.send_command(&winner.command).await.unwrap(), v2);
+
+    drop(first);
+    drop(second);
+    daemon
+        .shutdown_graceful("F006 publication race")
+        .await
+        .unwrap();
+    drop(daemon);
+    let (daemon, mut reopened) = start(config).await;
+    assert!(reopened.hello().daemon_epoch > epoch);
+    let after_restart = read_publication_race_run(&mut reopened, project, 0x67a6).await;
+    assert_eq!(after_restart.result, running);
+    assert_eq!(reopened.send_command(&winner.command).await.unwrap(), v2);
+    drop(reopened);
+    daemon
+        .shutdown_graceful("F006 publication retained")
+        .await
+        .unwrap();
+    drop(daemon);
+
+    tokio::task::spawn_blocking(move || {
+        assert_publication_race_retained(
+            store_config,
+            (&previous, &v1),
+            (&winner, &v2),
+            loser.command.command_id,
+        );
+    })
+    .await
+    .unwrap();
 }
