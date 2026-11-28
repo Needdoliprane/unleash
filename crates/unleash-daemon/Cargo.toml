@@ -15,6 +15,9 @@ path = "src/main.rs"
 [lints]
 workspace = true
 
+[features]
+mysql = ["unleash-store/mysql", "dep:sqlx"]
+
 [dependencies]
 unleash-domain.workspace = true
 unleash-protocol.workspace = true
@@ -38,6 +41,7 @@ chrono.workspace = true
 clap.workspace = true
 getrandom = "0.3.4"
 zeroize.workspace = true
+sqlx = { version = "=0.9.0", optional = true, default-features = false, features = ["mysql", "runtime-tokio", "tls-rustls-ring"] }
 
 [dev-dependencies]
 unleash-cli = { version = "0.1.0", path = "../unleash-cli" }

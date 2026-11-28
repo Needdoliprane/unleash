@@ -34,6 +34,9 @@ use crate::ipc::{
 use crate::recovery::{classify_and_finish_recovery, enter_recovering_and_emit_event};
 use crate::subscriptions::SubscriptionHub;
 
+#[cfg(all(test, feature = "mysql"))]
+mod mysql_recovery_entry_tests;
+
 const PROBE_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub(crate) fn install_admin_proof(dir: &Path) -> Result<AdminProof, DaemonError> {
