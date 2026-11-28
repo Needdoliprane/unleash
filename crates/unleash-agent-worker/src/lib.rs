@@ -215,10 +215,13 @@ pub fn run_inherited_channel(
             require_matching_permit(&reply, permit.wire_version, &permit.binding)?;
             let digest = permit.workflow_task.digest()?;
             reply.kind = WorkerReplyKind::Activated;
-            send(&mut writer, &WorkerActivationReply::with_task(reply, digest))?;
+            send(
+                &mut writer,
+                &WorkerActivationReply::with_task(reply, digest),
+            )?;
         }
         WorkerWireVersion::V3 => {
-            let Some(permit) = task::receive_permit::<skill::WorkerSkillPermit>(&mut reader)? else {
+            let Some(permit) = skill::receive_permit(&mut reader)? else {
                 return Ok(());
             };
             let acknowledgement = permit.acknowledge(reply)?;

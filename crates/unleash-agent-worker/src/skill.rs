@@ -1,12 +1,14 @@
 //! Verified receipt of a pinned entry skill on the V3 worker channel.
 
+use std::{fmt, io::Read, marker::PhantomData};
+
 use serde::{Deserialize, Deserializer, Serialize, de};
 use unleash_domain::{ProjectId, Sha256Digest};
 use unleash_protocol::canonical_sha256;
 
 use super::{
     WorkerBinding, WorkerChannelError, WorkerReply, WorkerReplyKind, WorkerTask, WorkerWireVersion,
-    require_matching_permit,
+    require_matching_permit, task,
 };
 
 // Registry version numbers use the JSON safe integer range in skill.schema.json.
@@ -19,13 +21,13 @@ pub(super) struct WorkerSkillPermit {
     wire_version: WorkerWireVersion,
     binding: WorkerBinding,
     workflow_task: WorkerTask,
-    entry_skill: EntrySkill,
+    entry_skill: WireObject<EntrySkill>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct EntrySkill {
-    pin: EntrySkillPin,
+    pin: WireObject<EntrySkillPin>,
     bundle_json: String,
 }
 
@@ -40,6 +42,29 @@ struct EntrySkillPin {
     #[serde(deserialize_with = "content_hash")]
     content_hash: Sha256Digest,
     byte_length: usize,
+}
+
+// Require objects at the V3-specific levels before applying the derived field checks.
+struct WireObject<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for WireObject<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ObjectVisitor<T>(PhantomData<T>);
+
+        impl<'de, T: Deserialize<'de>> de::Visitor<'de> for ObjectVisitor<T> {
+            type Value = WireObject<T>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a JSON object")
+            }
+
+            fn visit_map<A: de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                T::deserialize(de::value::MapAccessDeserializer::new(map)).map(WireObject)
+            }
+        }
+
+        deserializer.deserialize_map(ObjectVisitor(PhantomData))
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -66,6 +91,13 @@ pub(super) struct WorkerSkillAcknowledgement {
     entry_skill_pin_digest: Sha256Digest,
 }
 
+pub(super) fn receive_permit(
+    reader: &mut impl Read,
+) -> Result<Option<WorkerSkillPermit>, WorkerChannelError> {
+    let permit = task::receive_permit::<WireObject<WorkerSkillPermit>>(reader)?;
+    Ok(permit.map(|WireObject(permit)| permit))
+}
+
 impl WorkerSkillPermit {
     pub(super) fn acknowledge(
         &self,
@@ -73,7 +105,7 @@ impl WorkerSkillPermit {
     ) -> Result<WorkerSkillAcknowledgement, WorkerChannelError> {
         require_matching_permit(&ready, self.wire_version, &self.binding)?;
         let workflow_task_digest = self.workflow_task.digest()?;
-        let entry_skill_pin_digest = self.entry_skill.verified_pin_digest()?;
+        let entry_skill_pin_digest = self.entry_skill.0.verified_pin_digest()?;
         Ok(WorkerSkillAcknowledgement {
             wire_version: ready.wire_version,
             kind: WorkerReplyKind::Activated,
@@ -87,7 +119,7 @@ impl WorkerSkillPermit {
 
 impl EntrySkill {
     fn verified_pin_digest(&self) -> Result<Sha256Digest, WorkerChannelError> {
-        let pin = &self.pin;
+        let pin = &self.pin.0;
         let bytes = self.bundle_json.as_bytes();
         let invalid_scope = matches!(
             &pin.scope,
