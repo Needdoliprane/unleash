@@ -345,23 +345,7 @@ async fn t_f009_005_refuses_a_populated_project_registry_without_recording_a_sea
         .await?;
     drop(daemon);
 
-    let store_config = StoreConfig::new(data.path());
-    let db_path = store_config.db_path.clone();
-    tokio::task::spawn_blocking(move || {
-        let store = UnleashStore::open(store_config)?;
-        let inserted = store.execute_in_writer_tx(WriteCriticality::Normal, move |tx, _| {
-            tx.execute(
-                "INSERT INTO registry_entries
-                 (entry_kind, scope_kind, scope_owner_key, entry_id, state, revision)
-                 VALUES ('technical_resource', 'project', ?1, 'fixture-tech-f009', 'active', 1)",
-                [project.to_string()],
-            )?;
-            Ok(())
-        });
-        store.shutdown()?;
-        inserted
-    })
-    .await??;
+    populate_project_registry(data.path(), project).await?;
 
     let (daemon, mut client) = start(config).await;
     let (discover, _) = discover_project_registry(&client, project, &intent);
@@ -380,6 +364,7 @@ async fn t_f009_005_refuses_a_populated_project_registry_without_recording_a_sea
     daemon.shutdown_graceful("F009 recherche refusée").await?;
     drop(daemon);
 
+    let db_path = StoreConfig::new(data.path()).db_path;
     let command_id = discover.command_id;
     let counts: (i64, i64, i64, i64) = tokio::task::spawn_blocking(move || {
         let db = rusqlite::Connection::open_with_flags(
@@ -400,6 +385,29 @@ async fn t_f009_005_refuses_a_populated_project_registry_without_recording_a_sea
     })
     .await??;
     assert_eq!(counts, (1, 0, 0, 0), "registre, page, reçu et événement");
+    Ok(())
+}
+
+async fn populate_project_registry(
+    data: &Path,
+    project: ProjectId,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let config = StoreConfig::new(data);
+    tokio::task::spawn_blocking(move || {
+        let store = UnleashStore::open(config)?;
+        let inserted = store.execute_in_writer_tx(WriteCriticality::Normal, move |tx, _| {
+            tx.execute(
+                "INSERT INTO registry_entries
+                 (entry_kind, scope_kind, scope_owner_key, entry_id, state, revision)
+                 VALUES ('technical_resource', 'project', ?1, 'fixture-tech-f009', 'active', 1)",
+                [project.to_string()],
+            )?;
+            Ok(())
+        });
+        store.shutdown()?;
+        inserted
+    })
+    .await??;
     Ok(())
 }
 
@@ -502,28 +510,20 @@ async fn t_f009_009_records_and_replays_a_creation_decision()
     let (query_id, catalog_revision) =
         read_empty_registry_page(&mut client, project, &intent, &search, &scope).await?;
 
-    let mut decision = command(
+    let other_project = ProjectId::from_u128(0xf009_5070);
+    let unrelated = command(
         &client,
-        project,
-        0xf009_5060,
-        Uuid::from_u128(0xf009_5061),
-        "RecordDiscoveryDecision",
-        json!({
-            "intent_id": intent.aggregate_id,
-            "intent_revision": intent.new_revision,
-            "query_ids": [query_id],
-            "purpose": "pre_creation",
-            "decision": "create",
-            "strategy": "new",
-            "candidate_ids": [],
-            "justification": "Aucune ressource pertinente dans le registre du projet.",
-            "target_resource_id": null,
-            "target_version_ref": null,
-            "supersedes_receipt_id": null,
-            "creation_use_id": null,
-            "expected_catalog_revision": catalog_revision,
-        }),
+        other_project,
+        0xf009_5071,
+        other_project.as_uuid(),
+        "CreateProject",
+        json!({"name": "Autre projet F009", "weight": 1}),
     );
+    let later = client.send_command(&unrelated).await?;
+    assert_eq!(later.state, ReceiptState::Completed);
+    assert!(later.event_cursor.sequence > search.event_cursor.sequence);
+
+    let mut decision = creation_decision(&client, project, &intent, query_id, catalog_revision);
     let recorded = client.send_command(&decision).await;
     drop(client);
     daemon.shutdown_graceful("F009 décision soumise").await?;
@@ -560,6 +560,93 @@ async fn t_f009_009_records_and_replays_a_creation_decision()
     )
 }
 
+// T-F009-009 / REQ-KNOW-009
+#[tokio::test]
+async fn t_f009_009_refuses_a_decision_after_project_catalog_advances()
+-> Result<(), Box<dyn std::error::Error>> {
+    let data = local_test_dir("f009-decision-stale")?;
+    let rendezvous = local_test_dir("f009-decision-stale-rdv")?;
+    let config = discovery_config(data.path(), rendezvous.path())?;
+    let project = ProjectId::from_u128(0xf009_7010);
+    let (daemon, mut client) = start(config.clone()).await;
+    let intent = declare_registry_intent(&mut client, project).await?;
+    let (discover, scope) = discover_project_registry(&client, project, &intent);
+    let search = client.send_command(&discover).await?;
+    assert_eq!(search.state, ReceiptState::Completed);
+    let (query_id, catalog_revision) =
+        read_empty_registry_page(&mut client, project, &intent, &search, &scope).await?;
+    drop(client);
+    daemon.shutdown_graceful("F009 preuve initiale engagée").await?;
+    drop(daemon);
+
+    populate_project_registry(data.path(), project).await?;
+    let (daemon, mut client) = start(config).await;
+    let decision = creation_decision(&client, project, &intent, query_id, catalog_revision);
+    let outcome = client.send_command(&decision).await;
+    assert!(
+        matches!(
+            &outcome,
+            Err(ClientError::Remote(error))
+                if error.code == ErrorCode::ContractViolation
+                    && error.reason_code == Some(ReasonCode::ReceiptStale)
+                    && error.command_id == Some(decision.command_id)
+        ),
+        "RECEIPT_STALE attendu après changement du catalogue, obtenu {outcome:?}"
+    );
+    drop(client);
+    daemon.shutdown_graceful("F009 décision périmée refusée").await?;
+    drop(daemon);
+
+    let db = rusqlite::Connection::open_with_flags(
+        StoreConfig::new(data.path()).db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    let effects: i64 = db.query_row(
+        "SELECT
+            (SELECT COUNT(*) FROM discovery_receipts) +
+            (SELECT COUNT(*) FROM discovery_receipt_details) +
+            (SELECT COUNT(*) FROM command_receipts WHERE command_id=?1) +
+            (SELECT COUNT(*) FROM events WHERE event_type='DiscoveryReceiptRecorded') +
+            (SELECT COUNT(*) FROM object_references WHERE owner_kind='discovery_receipt') +
+            (SELECT COUNT(*) FROM object_pins WHERE owner_kind='discovery_receipt')",
+        [decision.command_id.to_string()],
+        |row| row.get(0),
+    )?;
+    assert_eq!(effects, 0, "aucun effet de décision ni préparation CAS");
+    Ok(())
+}
+
+fn creation_decision(
+    client: &UnleashClient,
+    project: ProjectId,
+    intent: &CommandReceipt,
+    query_id: Uuid,
+    catalog_revision: u64,
+) -> CommandEnvelope {
+    command(
+        client,
+        project,
+        0xf009_5060,
+        Uuid::from_u128(0xf009_5061),
+        "RecordDiscoveryDecision",
+        json!({
+            "intent_id": intent.aggregate_id,
+            "intent_revision": intent.new_revision,
+            "query_ids": [query_id],
+            "purpose": "pre_creation",
+            "decision": "create",
+            "strategy": "new",
+            "candidate_ids": [],
+            "justification": "Aucune ressource pertinente dans le registre du projet.",
+            "target_resource_id": null,
+            "target_version_ref": null,
+            "supersedes_receipt_id": null,
+            "creation_use_id": null,
+            "expected_catalog_revision": catalog_revision,
+        }),
+    )
+}
+
 fn assert_retained_decision(
     data: &Path,
     project: ProjectId,
@@ -574,30 +661,33 @@ fn assert_retained_decision(
         config.db_path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     )?;
-    let (digest, relative_path, size, principal, scope_revision, decision_count, event_count) =
+    let (digest, relative_path, size, principal, scope_revision, base_count, detail_count, event_count) =
         db.query_row(
-            "SELECT d.content_object_hash, o.relative_path, o.byte_length,
+            "SELECT b.content_hash, o.relative_path, o.byte_length,
                     p.principal_id, q.project_revision,
                     (SELECT COUNT(*) FROM discovery_receipts),
+                    (SELECT COUNT(*) FROM discovery_receipt_details),
                     (SELECT COUNT(*) FROM events WHERE event_type='DiscoveryReceiptRecorded')
-             FROM discovery_receipts d
+             FROM discovery_receipt_details d
+             JOIN discovery_receipts b ON b.discovery_receipt_id=d.discovery_receipt_id
+                  AND b.decision='create'
              JOIN discovery_queries q ON q.query_id=d.query_id AND q.project_id=d.project_id
              JOIN principals p ON p.principal_id=d.owner_principal_id
              JOIN command_receipts r ON r.receipt_id=d.command_receipt_id
-                  AND r.authority_generation=d.authority_generation AND r.actor_id=p.actor_id
+                  AND r.authority_generation=b.authority_generation AND r.actor_id=p.actor_id
                   AND r.aggregate_id=d.decision_id AND r.state='completed'
              JOIN events e ON e.sequence=r.last_event_seq AND e.stream_id=?4
                   AND e.event_type='DiscoveryReceiptRecorded' AND e.aggregate_id=d.decision_id
                   AND e.project_id=d.project_id AND e.causation_kind='command'
                   AND e.causation_id=r.receipt_id AND e.causation_receipt_id=r.receipt_id
                   AND e.command_id=r.command_id AND e.actor_id=r.actor_id
-             JOIN object_records o ON o.object_hash=d.content_object_hash
+             JOIN object_records o ON o.object_hash=b.content_hash
                   AND o.object_generation=d.object_generation AND o.state='live'
                   AND o.media_type='application/json'
              JOIN object_references f ON f.object_hash=o.object_hash AND f.state='live'
-                  AND f.owner_kind='discovery_receipt' AND f.owner_id=d.receipt_id
-                  AND f.source_field='content_object_hash'
-             WHERE d.receipt_id=?1 AND r.receipt_id=?2 AND r.command_id=?3 AND e.sequence=?5
+                  AND f.owner_kind='discovery_receipt' AND f.owner_id=b.discovery_receipt_id
+                  AND f.source_field='content_hash'
+             WHERE b.discovery_receipt_id=?1 AND r.receipt_id=?2 AND r.command_id=?3 AND e.sequence=?5
                AND d.project_id=?6 AND q.query_id=?7",
             rusqlite::params![
                 discovery_receipt_id.to_string(),
@@ -617,10 +707,11 @@ fn assert_retained_decision(
                     row.get::<_, i64>(4)?,
                     row.get::<_, i64>(5)?,
                     row.get::<_, i64>(6)?,
+                    row.get::<_, i64>(7)?,
                 ))
             },
         )?;
-    assert_eq!((decision_count, event_count), (1, 1));
+    assert_eq!((base_count, detail_count, event_count), (1, 1, 1));
     let bytes = std::fs::read(config.artifacts_dir.join(relative_path))?;
     assert_eq!(bytes.len(), usize::try_from(size)?);
     assert_eq!(Sha256Digest::from_bytes(&bytes).as_prefixed_str(), digest);
@@ -656,6 +747,7 @@ fn assert_decision_validation_basis(
     assert_eq!(basis.get("intent_revision"), Some(&json!(intent.new_revision)));
     assert_eq!(basis.get("scope_ref"), Some(&json!(project)));
     assert_eq!(basis.get("scope_revision"), Some(&json!(scope_revision)));
+    assert_eq!(basis.get("event_cursor"), Some(&json!(search.event_cursor)));
     assert_eq!(
         basis.get("policy_version_ref"),
         Some(&json!("discovery-policy:project-registry-pre-creation@1")),

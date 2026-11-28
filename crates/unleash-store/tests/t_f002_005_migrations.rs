@@ -781,16 +781,98 @@ fn migration_v021_to_v022_keeps_every_backup_request_and_widens_the_closed_block
     ));
 }
 
-// T-F002-005 / REQ-PERSIST-005 / REQ-COMP-010 / REQ-KNOW-005
-#[test]
-fn migration_v021_to_current_records_backup_and_draft_migrations()
--> Result<(), Box<dyn std::error::Error>> {
+fn seed_legacy_discovery_receipt(store: &UnleashStore) -> Result<(), StoreError> {
+    let authority = store.active_authority_generation()?.to_string();
+    let digest = Sha256Digest::from_bytes(b"fixture V021 discovery").to_string();
+    store.execute_in_writer_tx(WriteCriticality::Normal, move |tx, _| {
+        tx.execute(
+            "INSERT INTO discovery_receipts
+             (discovery_receipt_id, authority_generation, decision, content_hash, created_at_ms)
+             VALUES ('fixture-v021-discovery', ?1, 'create', ?2, 1)",
+            rusqlite::params![authority, digest],
+        )?;
+        tx.execute(
+            "INSERT INTO evaluation_reports
+             (evaluation_report_id, subject_kind, subject_id, required_checks,
+              judge_policy, result, content_hash, created_at_ms)
+             VALUES ('fixture-v021-evaluation', 'technical_resource', 'fixture-v021-resource',
+                     '[]', 'fixture', 'passed', ?1, 1)",
+            [&digest],
+        )?;
+        tx.execute(
+            "INSERT INTO registry_entries
+             (entry_kind, scope_kind, scope_owner_key, entry_id, state, revision)
+             VALUES ('technical_resource', 'global', 'global', 'fixture-v021-resource',
+                     'active', 1)",
+            [],
+        )?;
+        tx.execute(
+            "INSERT INTO registry_versions
+             (registry_version_id, entry_kind, scope_kind, scope_owner_key, entry_id,
+              version, schema_version, content_hash, publication_state, author_principal_id,
+              discovery_receipt_id, evaluation_report_id, published_at_ms)
+             VALUES ('fixture-v021-resource-v1', 'technical_resource', 'global', 'global',
+                     'fixture-v021-resource', 1, 1, ?1, 'published', 'p-sys',
+                     'fixture-v021-discovery', 'fixture-v021-evaluation', 1)",
+            [&digest],
+        )?;
+        Ok(())
+    })
+}
+
+fn retained_legacy_discovery_receipt(store: &UnleashStore) -> Result<String, StoreError> {
+    store.read_snapshot(|db, _| {
+        db.query_row(
+            "SELECT json_array(r.discovery_receipt_id, r.authority_generation, r.decision,
+                               r.content_hash, r.created_at_ms, v.registry_version_id)
+             FROM discovery_receipts r JOIN registry_versions v USING (discovery_receipt_id)
+             WHERE r.discovery_receipt_id='fixture-v021-discovery'
+               AND v.registry_version_id='fixture-v021-resource-v1'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(StoreError::from_rusqlite)
+    })
+}
+
+fn post_v021_migration_checksums() -> [(i64, String); 9] {
     // Somme des octets SQL du brouillon dans le candidat 042d9ec.
     const DRAFT_CHECKSUM: &str =
         "sha256:803297c2f563e93a47839c041e62f3ef394342e1144aaa2c6d7f2b72a4340531";
-    let dir = local_test_dir("f002-v021-v023")?;
+    let backup_sql = include_bytes!("../src/migrations/v022_backup_block_reasons.sql");
+    let validation_sql = include_bytes!("../src/migrations/v024_workflow_validation.sql");
+    let version_drafts_sql = include_bytes!("../src/migrations/v025_workflow_version_drafts.sql");
+    let work_intents_sql = include_bytes!("../src/migrations/v026_work_intents.sql");
+    let discovery_sql = include_bytes!("../src/migrations/v027_discovery_queries.sql");
+    let publication_sql = include_bytes!("../src/migrations/v028_workflow_publication_versions.sql");
+    let access_observation_sql =
+        include_bytes!("../src/migrations/v029_discovery_query_access_observations.sql");
+    let decision_sql = include_bytes!("../src/migrations/v030_discovery_decisions.sql");
+    [
+        (22, Sha256Digest::from_bytes(backup_sql).to_string()),
+        (23, DRAFT_CHECKSUM.to_owned()),
+        (24, Sha256Digest::from_bytes(validation_sql).to_string()),
+        (25, Sha256Digest::from_bytes(version_drafts_sql).to_string()),
+        (26, Sha256Digest::from_bytes(work_intents_sql).to_string()),
+        (27, Sha256Digest::from_bytes(discovery_sql).to_string()),
+        (28, Sha256Digest::from_bytes(publication_sql).to_string()),
+        (
+            29,
+            Sha256Digest::from_bytes(access_observation_sql).to_string(),
+        ),
+        (30, Sha256Digest::from_bytes(decision_sql).to_string()),
+    ]
+}
+
+// T-F002-005 / REQ-PERSIST-005 / REQ-COMP-010 / REQ-KNOW-005 / REQ-KNOW-009
+#[test]
+fn migration_v021_to_current_records_backup_and_draft_migrations()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = local_test_dir("f002-v021-v030")?;
     let ids = Arc::new(DeterministicIdGenerator::new(0xF002_0523));
     let (store, fixture) = populated_v021(dir.path(), &ids)?;
+    seed_legacy_discovery_receipt(&store)?;
+    let legacy_receipt = retained_legacy_discovery_receipt(&store)?;
     let mut expected_checksums = migration_checksums(&store)?;
     assert_eq!(expected_checksums.len(), 21);
 
@@ -847,31 +929,14 @@ fn migration_v021_to_current_records_backup_and_draft_migrations()
         "le registre doit retenir V022 à V030 avec la sauvegarde V021",
     );
     assert_eq!(upgraded.daemon_state()?.schema_version, 30);
-    let backup_sql = include_bytes!("../src/migrations/v022_backup_block_reasons.sql");
-    let validation_sql = include_bytes!("../src/migrations/v024_workflow_validation.sql");
-    let version_drafts_sql = include_bytes!("../src/migrations/v025_workflow_version_drafts.sql");
-    let work_intents_sql = include_bytes!("../src/migrations/v026_work_intents.sql");
-    let discovery_sql = include_bytes!("../src/migrations/v027_discovery_queries.sql");
-    let publication_sql =
-        include_bytes!("../src/migrations/v028_workflow_publication_versions.sql");
-    let access_observation_sql =
-        include_bytes!("../src/migrations/v029_discovery_query_access_observations.sql");
-    let decision_sql = include_bytes!("../src/migrations/v030_discovery_decisions.sql");
-    expected_checksums.extend([
-        (22, Sha256Digest::from_bytes(backup_sql).to_string()),
-        (23, DRAFT_CHECKSUM.to_owned()),
-        (24, Sha256Digest::from_bytes(validation_sql).to_string()),
-        (25, Sha256Digest::from_bytes(version_drafts_sql).to_string()),
-        (26, Sha256Digest::from_bytes(work_intents_sql).to_string()),
-        (27, Sha256Digest::from_bytes(discovery_sql).to_string()),
-        (28, Sha256Digest::from_bytes(publication_sql).to_string()),
-        (
-            29,
-            Sha256Digest::from_bytes(access_observation_sql).to_string(),
-        ),
-        (30, Sha256Digest::from_bytes(decision_sql).to_string()),
-    ]);
+    expected_checksums.extend(post_v021_migration_checksums());
     assert_eq!(migration_checksums(&upgraded)?, expected_checksums);
+    assert_eq!(retained_legacy_discovery_receipt(&upgraded)?, legacy_receipt);
+    assert_eq!(
+        upgraded
+            .read_snapshot(|db, _| scalar(db, "SELECT COUNT(*) FROM discovery_receipt_details"))?,
+        0
+    );
     assert_eq!(
         upgraded.read_snapshot(|db, _| scalar(db, "SELECT COUNT(*) FROM work_intents"))?,
         0

@@ -5,7 +5,7 @@ use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::{Map, Value, json};
 use unleash_domain::{
-    ActorId, DaemonEpoch, ProjectId, ReceiptId, Revision, Sequence, Sha256Digest, TimestampMs,
+    ActorId, DaemonEpoch, ProjectId, ReceiptId, Sequence, Sha256Digest, TimestampMs,
 };
 use unleash_protocol::{
     CommandEnvelope, EventCausationKind, EventCursor, ReasonCode, ReceiptState,
@@ -16,7 +16,8 @@ use uuid::Uuid;
 use super::{CREATED_REVISION, query};
 use crate::commands::{
     AggregateKind, CommandMutation, CommitCommandRequest, CommitOutcome, DaemonStateRow,
-    EventAppendSpec, classify_command_replay, ensure_creation_rev, read_daemon_state_conn,
+    EventAppendSpec, classify_command_replay, ensure_command_lineage, ensure_command_write_mode,
+    ensure_creation_rev, read_daemon_state_conn,
 };
 use crate::objects::{
     PrepareObjectRequest, PreparedObjectHandle, PublishObjectReferenceRequest,
@@ -31,7 +32,7 @@ const POLICY_VERSION: &str = "discovery-policy:project-registry-pre-creation@1";
 const VALIDATOR_VERSION: &str = "discovery-validator:project-registry-pre-creation@1";
 const MAX_AGE_MS: i64 = 300_000;
 const MEDIA_TYPE: &str = "application/json";
-const OBJECT_FIELD: &str = "content_object_hash";
+const OBJECT_FIELD: &str = "content_hash";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DecisionInput {
@@ -159,13 +160,8 @@ impl UnleashStore {
         let input = DecisionInput::parse(envelope)?;
         let snapshot = self.project_snapshot(|conn| {
             let daemon = read_daemon_state_conn(conn)?;
-            if daemon.authority_generation != envelope.authority_generation {
-                return Err(StoreError::StaleAuthorityGeneration {
-                    expected: daemon.authority_generation,
-                    actual: envelope.authority_generation,
-                    command_id: Some(envelope.command_id),
-                });
-            }
+            ensure_command_lineage(&daemon, envelope)?;
+            ensure_command_write_mode(&daemon)?;
             require_schema(&daemon)?;
             let evidence = read_evidence(conn, &daemon, actor, &input)?;
             require_new_decision(conn, envelope, input.project, &evidence.principal_id)?;
@@ -269,21 +265,28 @@ pub(crate) fn commit_tx(
     publish_receipt_object(tx, config, daemon, now, prepared)?;
     tx.execute(
         "INSERT INTO discovery_receipts
-           (receipt_id, decision_id, command_receipt_id, authority_generation, project_id,
-            query_id, owner_principal_id, content_object_hash, object_generation,
-            recorded_at_ms, valid_until_ms)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+           (discovery_receipt_id, authority_generation, decision, content_hash, created_at_ms)
+         VALUES (?1, ?2, 'create', ?3, ?4)",
+        params![
+            prepared.receipt_id.to_string(),
+            daemon.authority_generation.to_string(),
+            prepared.object.object_hash.as_prefixed_str(),
+            prepared.validation.checked_at.as_i64(),
+        ],
+    )?;
+    tx.execute(
+        "INSERT INTO discovery_receipt_details
+           (discovery_receipt_id, decision_id, command_receipt_id, project_id, query_id,
+            owner_principal_id, object_generation, valid_until_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![
             prepared.receipt_id.to_string(),
             envelope.aggregate_id.to_string(),
             command_receipt_id.to_string(),
-            daemon.authority_generation.to_string(),
             input.project.to_string(),
             input.payload.query_id.to_string(),
             evidence.principal_id,
-            prepared.object.object_hash.as_prefixed_str(),
             prepared.object.object_generation,
-            prepared.validation.checked_at.as_i64(),
             prepared.validation.valid_until.as_i64(),
         ],
     )?;
@@ -402,8 +405,8 @@ fn require_current_evidence(
     let current_catalog = query::visit_empty_registry(conn, project_key).map_err(|error| {
         if matches!(
             error,
-            StoreError::CapabilityDenied {
-                reason: ReasonCode::CapabilityUnavailable,
+            StoreError::InvalidArgument {
+                reason: Some(ReasonCode::CapabilityUnavailable),
                 ..
             }
         ) {
@@ -426,8 +429,10 @@ fn require_new_decision(
 ) -> Result<(), StoreError> {
     let existing = conn
         .query_row(
-            "SELECT project_id=?2 AND owner_principal_id=?3 AND authority_generation=?4
-             FROM discovery_receipts WHERE decision_id=?1",
+            "SELECT d.project_id=?2 AND d.owner_principal_id=?3 AND r.authority_generation=?4
+             FROM discovery_receipt_details d
+             JOIN discovery_receipts r USING (discovery_receipt_id)
+             WHERE d.decision_id=?1",
             params![
                 envelope.aggregate_id.to_string(),
                 project.to_string(),
@@ -456,11 +461,13 @@ fn receipt_json(
     command_receipt_id: ReceiptId,
 ) -> Result<Value, StoreError> {
     let evidence = &validation.evidence;
-    let query_sequence =
-        u64::try_from(evidence.query_sequence).map_err(|_| inconsistent_evidence())?;
-    if query_sequence == 0 || cursor.sequence < Sequence::new(query_sequence) {
+    let query_sequence = Sequence::new(
+        u64::try_from(evidence.query_sequence).map_err(|_| inconsistent_evidence())?,
+    );
+    if query_sequence == Sequence::new(0) || cursor.sequence < query_sequence {
         return Err(inconsistent_evidence());
     }
+    let query_cursor = EventCursor::new(cursor.stream_id, query_sequence);
     let checked_at = timestamp(validation.checked_at)?;
     let valid_until = timestamp(validation.valid_until)?;
     Ok(json!({
@@ -491,7 +498,7 @@ fn receipt_json(
             "scope_revision": evidence.scope_revision,
             "policy_version_ref": POLICY_VERSION,
             "validator_version": VALIDATOR_VERSION,
-            "event_cursor": cursor,
+            "event_cursor": query_cursor,
             "checked_at": checked_at,
             "valid_until": valid_until,
             "max_age_ms": MAX_AGE_MS,

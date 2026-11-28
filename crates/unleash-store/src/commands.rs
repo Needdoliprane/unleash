@@ -985,6 +985,29 @@ impl CommandReplayRow {
     }
 }
 
+pub(crate) fn ensure_command_lineage(
+    daemon: &DaemonStateRow,
+    envelope: &CommandEnvelope,
+) -> Result<(), StoreError> {
+    if envelope.authority_generation != daemon.authority_generation {
+        return Err(StoreError::StaleAuthorityGeneration {
+            expected: daemon.authority_generation,
+            actual: envelope.authority_generation,
+            command_id: Some(envelope.command_id),
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn ensure_command_write_mode(daemon: &DaemonStateRow) -> Result<(), StoreError> {
+    if daemon.mode == DaemonMode::ReadOnlyRecovery {
+        return Err(StoreError::RecoveryInProgress(
+            "daemon en mode read_only_recovery".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 /// Classificateur unique de rejeu : contrôle d'autorité avant lookup et digest wire.
 /// Une clé F012 historique reste occupée et produit un conflit, jamais un miss ou
 /// un reçu réactivé. Les autres ports gardent leurs préconditions métier existantes.
@@ -995,13 +1018,7 @@ pub(crate) fn classify_command_replay(
     envelope: &CommandEnvelope,
     digest: Sha256Digest,
 ) -> Result<Option<CommandReceipt>, StoreError> {
-    if envelope.authority_generation != daemon.authority_generation {
-        return Err(StoreError::StaleAuthorityGeneration {
-            expected: daemon.authority_generation,
-            actual: envelope.authority_generation,
-            command_id: Some(envelope.command_id),
-        });
-    }
+    ensure_command_lineage(daemon, envelope)?;
     let existing = conn.query_row(
         "SELECT receipt_id,command_digest,response_state,response_json,authority_generation FROM command_receipts WHERE actor_id=?1 AND command_id=?2",
         rusqlite::params![actor.as_str(),envelope.command_id.to_string()],
@@ -1062,13 +1079,7 @@ pub(crate) fn tx_commit_command(
     let daemon = read_daemon_state_tx(tx)?;
 
     // Étape 1 : Contrôler `authority_generation` AVANT tout lookup de reçu (REQ-PERSIST-004)
-    if req.envelope.authority_generation != daemon.authority_generation {
-        return Err(StoreError::StaleAuthorityGeneration {
-            expected: daemon.authority_generation,
-            actual: req.envelope.authority_generation,
-            command_id: Some(req.envelope.command_id),
-        });
-    }
+    ensure_command_lineage(&daemon, &req.envelope)?;
     crate::backup_requests::validate_request_backup_envelope(req)?;
     let local_validation = crate::provider_profile_validation::validate_identity(req)?;
     let connect = crate::provider_probe_connect::validate_identity(req)?;
@@ -1118,10 +1129,8 @@ pub(crate) fn tx_commit_command(
             | CommandMutation::RevokeSubject { .. }
             | CommandMutation::PurgeHistory { .. }
     );
-    if daemon.mode == DaemonMode::ReadOnlyRecovery && !allowed_in_ro_recovery {
-        return Err(StoreError::RecoveryInProgress(
-            "daemon en mode read_only_recovery".to_owned(),
-        ));
+    if !allowed_in_ro_recovery {
+        ensure_command_write_mode(&daemon)?;
     }
 
     // Étape 3 : Vérifier fence, expected_revision et appliquer la décision pure
