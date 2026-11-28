@@ -135,6 +135,14 @@ pub(super) async fn finish(
         SystemUtcClock.now_ms(),
     )
     .await?;
+    sqlx::query(
+        "UPDATE resource_leases SET state = 'suspect'
+         WHERE authority_generation = ? AND state = 'held'",
+    )
+    .bind(state.authority_generation.to_string())
+    .execute(&mut *connection)
+    .await
+    .map_err(|_| unavailable("classification des baux en reprise"))?;
     persist_transition(connection, ledger, &state, previous_revision, &event).await?;
     Ok((state, event))
 }
