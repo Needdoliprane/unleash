@@ -10,17 +10,17 @@ use super::{
 };
 use crate::auth::{AuthenticatedSession, Capability};
 use crate::broker_activity::BrokerActivity;
-use crate::ipc::DaemonRuntimeState;
+use crate::ipc::{DaemonRuntimeState, SocketAccess};
 use crate::provider_service_evaluation::{ManagedProviderServiceHosts, ProviderServiceLaunchError};
 use crate::subscriptions::{InternalEventSubscription, SubscriptionHub};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::{
     Arc, Mutex, OnceLock, RwLock,
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+    atomic::{AtomicUsize, Ordering},
 };
 use std::time::Duration;
-use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore, mpsc, watch};
+use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc, watch};
 use unleash_action_broker::{
     ActionBrokerError, ActionExecutionFailure, ActionExecutionResult, ActionExecutorPort,
     ActionIntent, AuthorizationDecision, AuthorizationOutcome, BoxFuture,
@@ -2079,15 +2079,12 @@ impl GenerationEnvironment {
             stream_id: daemon.stream_id,
             mode: Arc::new(RwLock::new(daemon.mode)),
             browser_search_paths: LocalInventorySearchPaths::default(),
-            auth_verifier: config.auth_verifier,
+            access: SocketAccess::new(config.auth_verifier, 1),
             post_commit_hook: None,
             subscriptions: SubscriptionHub::new(config.subscriber_queue_capacity),
             last_published_seq: AsyncMutex::new(Some((cursor.stream_id, cursor.sequence.as_u64()))),
             subscriber_write_timeout: config.subscriber_write_timeout,
             in_flight_mutations: Arc::new(Semaphore::new(1)),
-            conn_permits: Arc::new(Semaphore::new(1)),
-            accepting: AtomicBool::new(true),
-            shutdown_notify: Arc::new(Notify::new()),
             drain_started_tx,
             stop_tx,
         }))
