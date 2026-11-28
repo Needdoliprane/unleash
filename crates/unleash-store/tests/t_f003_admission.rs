@@ -19,7 +19,8 @@ use unleash_store::{
     AdmissionCommit, AdmissionDecision, AdmissionEligibilityObservation, AdmissionOutcome,
     AdmissionUnit, AdmissionUrgency, AggregateKind, CommandMutation, CommitCommandRequest,
     EventAppendSpec, ExecutionCheckpointObservation, ExecutionPoolParams, FenceAssertion,
-    ReadEventsOutcome, StoreConfig, StoreError, UnleashStore, WorkerProcessObservation,
+    PrepareObjectRequest, PublishObjectReferenceRequest, ReadEventsOutcome, StoreConfig,
+    StoreError, UnleashStore, WorkerProcessObservation,
     WriteCriticality,
 };
 use unleash_testkit::local_test_dir;
@@ -186,6 +187,30 @@ fn t_f003_001_invocation_completion_requires_durable_output() {
     store.shutdown().unwrap();
 }
 
+fn publish_text_fixture(store: &UnleashStore, bytes: &[u8]) {
+    let object_hash = Sha256Digest::from_bytes(bytes);
+    let handle = store
+        .prepare_object(PrepareObjectRequest {
+            object_hash,
+            byte_length: u64::try_from(bytes.len()).unwrap(),
+            media_type: "text/plain".to_owned(),
+            owner_kind: "evidence".to_owned(),
+            owner_id: "fixture-text".to_owned(),
+        })
+        .unwrap();
+    store.write_prepared_object_bytes(&handle, bytes).unwrap();
+    store
+        .publish_object_reference(PublishObjectReferenceRequest {
+            pin_id: handle.pin_id,
+            object_hash,
+            object_generation: handle.object_generation,
+            owner_kind: "evidence".to_owned(),
+            owner_id: "fixture-text".to_owned(),
+            source_field: "notes".to_owned(),
+        })
+        .unwrap();
+}
+
 #[test]
 fn t_f003_001_records_invocation_output_candidate() {
     let dir = local_test_dir("f003-output-candidate").unwrap();
@@ -213,7 +238,10 @@ fn t_f003_001_records_invocation_output_candidate() {
             read_invocation_and_attempt(store, invocation, attempt);
         assert_eq!(invocation_state, "running");
         assert_eq!(attempt_state, "running");
-        assert_eq!(store.execution_pool_state(POOL).unwrap().current_occupation, 1);
+        assert_eq!(
+            store.execution_pool_state(POOL).unwrap().current_occupation,
+            1
+        );
     };
     assert_running(&store);
 
@@ -229,14 +257,28 @@ fn t_f003_001_records_invocation_output_candidate() {
         )
     };
 
-    assert!(record(preparation.event_cursor, output).is_err());
+    assert!(matches!(
+        record(preparation.event_cursor, output),
+        Err(StoreError::StaleFence { .. })
+    ));
+    assert_eq!(read_candidate(&store), None);
+
+    let text_fixture = br#"{"already_retained_as_text":true}"#;
+    publish_text_fixture(&store, text_fixture);
+    assert!(matches!(
+        record(start, text_fixture),
+        Err(StoreError::EvidenceUnavailable(_))
+    ));
     assert_eq!(read_candidate(&store), None);
     assert_eq!(
         record(start, output).unwrap(),
         Sha256Digest::from_bytes(output)
     );
     assert_eq!(read_candidate(&store).as_deref(), Some(output));
-    assert!(record(start, br#"{"a":2}"#).is_err());
+    assert!(matches!(
+        record(start, br#"{"a":2}"#),
+        Err(StoreError::EvidenceUnavailable(_))
+    ));
     assert_eq!(read_candidate(&store).as_deref(), Some(output));
     assert_running(&store);
 
