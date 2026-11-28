@@ -31,6 +31,8 @@ pub mod error;
 pub mod execution_scheduler;
 pub mod executors;
 mod git_inspector;
+#[cfg(test)]
+mod git_ref_adoption;
 pub mod ipc;
 mod managed_workers;
 mod provider_probe_connect_service;
