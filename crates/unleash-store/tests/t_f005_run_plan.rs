@@ -870,6 +870,147 @@ fn t_f005_activation_uses_the_scope_and_contract_pinned_to_its_slot() {
 }
 
 #[test]
+fn t_f005_003_choice_waits_for_its_producer() {
+    use unleash_domain::{StepId, TaskId};
+
+    let directory = local_test_dir("f005-choice-readiness").unwrap();
+    let (fixture, create, caller) = workflow_run::prepare(
+        StoreConfig::new(directory.path()),
+        ActorId::new(OWNER).unwrap(),
+        AgentLevel::N,
+        |workflow, scope, project| {
+            *scope.pointer_mut("/scopes/implementation").unwrap() = json!({
+                "scope_id": project,
+                "scope_revision": 1,
+            });
+            let mut producer = workflow.get_mut("body").unwrap().take();
+            *producer.get_mut("max_attempts").unwrap() = json!(1);
+            let mut then = producer.clone();
+            *then.get_mut("id").unwrap() = json!("finish");
+            let mut otherwise = producer.clone();
+            *otherwise.get_mut("id").unwrap() = json!("fallback");
+            *workflow.get_mut("body").unwrap() = json!({
+                "id": "delivery", "kind": "sequence",
+                "steps": [producer, {
+                    "id": "choose", "kind": "choice",
+                    "cases": [{
+                        "when": {"op": "exists", "path": "/results/develop/status"},
+                        "then": then,
+                    }],
+                    "otherwise": otherwise,
+                }],
+            });
+            *workflow
+                .pointer_mut("/budget/max_step_activations")
+                .unwrap() = json!(4);
+        },
+    );
+    let project = create.project_id.unwrap();
+    fixture
+        .store
+        .create_prepared_workflow_run(create, caller.clone())
+        .unwrap();
+    fixture
+        .store
+        .start_prepared_workflow_run(
+            fixture.envelope(23, RUN.as_uuid(), Revision::new(1), "StartRun"),
+            caller,
+        )
+        .unwrap();
+
+    let pinned = fixture
+        .store
+        .get_run_snapshot(RUN, project, None)
+        .unwrap()
+        .value;
+    assert_eq!(pinned.revision, 2);
+    assert_eq!(pinned.workflow_version_id, PUBLISHED);
+    let mut plan = fixture.plan.clone();
+    plan.definition_hash = pinned.definition_hash;
+    plan.effective_bundle_hash = pinned.effective_bundle_hash;
+    plan.scope_id = project.to_string();
+    plan.scope_revision = Revision::new(1);
+    plan.contract_version_id = "contract-v1".to_owned();
+    plan.definition_node_id = "finish".to_owned();
+    plan.step_id = StepId::from_u128(0x5941);
+    plan.task_id = TaskId::from_u128(0x5942);
+    let mut request = fixture.envelope(24, RUN.as_uuid(), Revision::new(2), "ActivateWorkflowTask");
+    request.payload = serde_json::from_value(serde_json::to_value(&plan).unwrap()).unwrap();
+    let command = request.command_id;
+
+    let before = choice_activation_state(&fixture.store, command);
+    assert_eq!(before.run, (2, 4, 2));
+    assert_eq!(
+        before
+            .tasks
+            .iter()
+            .map(|(_, node, task, step)| (node.as_str(), task.as_str(), step.as_str()))
+            .collect::<Vec<_>>(),
+        [("develop", "ready", "ready")],
+    );
+    assert!(!before.has_receipt);
+
+    let result = fixture.store.activate_workflow_task(request);
+    let after = choice_activation_state(&fixture.store, command);
+    assert!(
+        matches!(&result, Err(StoreError::EvidenceUnavailable(_))),
+        "guard awaits a result from develop. Got {result:?}. Before {before:?}. After {after:?}",
+    );
+    assert_eq!(after, before);
+    fixture.store.shutdown().unwrap();
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ChoiceActivationState {
+    run: (i64, i64, i64),
+    tasks: Vec<(String, String, String, String)>,
+    events: Vec<String>,
+    has_receipt: bool,
+}
+
+fn choice_activation_state(
+    store: &UnleashStore,
+    command: unleash_domain::CommandId,
+) -> ChoiceActivationState {
+    store
+        .read_snapshot(|db, _| {
+            let run_id = RUN.to_string();
+            let run = db.query_row(
+                "SELECT revision,max_step_activations,step_activations_used
+                 FROM workflow_runs WHERE run_id=?1",
+                [&run_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+            let tasks = db
+                .prepare(
+                    "SELECT t.task_id,s.definition_node_id,t.state,s.state
+                     FROM tasks t JOIN step_instances s ON s.step_id=t.step_id AND s.run_id=t.run_id
+                     WHERE t.run_id=?1 ORDER BY t.task_id",
+                )?
+                .query_map([&run_id], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                })?
+                .collect::<Result<_, _>>()?;
+            let events = db
+                .prepare("SELECT event_id FROM events WHERE aggregate_id=?1 ORDER BY event_id")?
+                .query_map([&run_id], |row| row.get(0))?
+                .collect::<Result<_, _>>()?;
+            let has_receipt = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM command_receipts WHERE command_id=?1 AND aggregate_id=?2)",
+                [command.to_string(), run_id],
+                |row| row.get(0),
+            )?;
+            Ok(ChoiceActivationState {
+                run,
+                tasks,
+                events,
+                has_receipt,
+            })
+        })
+        .unwrap()
+}
+
+#[test]
 fn t_f005_004_debits_later_tasks_once_and_refuses_exhaustion_after_reopen() {
     use unleash_domain::{StepId, TaskId};
 
