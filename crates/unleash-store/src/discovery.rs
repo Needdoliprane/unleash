@@ -16,6 +16,7 @@ use crate::error::StoreError;
 
 pub(crate) mod decision;
 pub(crate) mod query;
+pub(crate) mod receipt_read;
 
 pub(crate) const SCHEMA_VERSION: i64 = 26;
 const COMMAND: &str = "DeclareWorkIntent";
