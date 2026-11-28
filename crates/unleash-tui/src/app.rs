@@ -336,6 +336,18 @@ pub fn apply_backend_update_with_transport(
         BackendUpdate::Connected { cursor } => {
             state.connection = ConnectionBanner::Connected { cursor };
             state.push_notification("Connexion IPC v2 établie avec le daemon");
+            if !state.fixture
+                && spaces::emit(
+                    backend_tx,
+                    BackendCommand::ExecuteQuery {
+                        operation: OperationName::GetStateSnapshot,
+                    },
+                ) == spaces::Emission::QueueClosed
+            {
+                state.spaces.overview.read = spaces::overview::OverviewRead::Failed {
+                    detail: String::from("File I/O saturée ou fermée"),
+                };
+            }
             None
         }
         BackendUpdate::WorkflowProjects { result } => state.workflows.projects_read(result),
