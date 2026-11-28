@@ -298,10 +298,12 @@ fn admitted_workflow_attempt_keeps_model_authorization_event_after_restart() {
         .build()
         .unwrap();
     // Admission belongs to the same actor and attempt, but cannot prove its start.
-    assert!(matches!(
-        runtime.block_on(broker.authorize_action(unstarted, &authority)),
-        Err(ActionBrokerError::ContractViolation { .. })
-    ));
+    let Err(ActionBrokerError::ContractViolation { reason, .. }) =
+        runtime.block_on(broker.authorize_action(unstarted, &authority))
+    else {
+        panic!("the admission event must be refused as start evidence");
+    };
+    assert_eq!(reason, "Invocation start evidence unavailable");
     let wrote_refused_action: bool = store
         .read_snapshot(|conn, _| {
             conn.query_row(
