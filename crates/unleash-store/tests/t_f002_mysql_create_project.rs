@@ -121,6 +121,93 @@ async fn t_f002_mysql_create_project() {
 
 #[tokio::test]
 #[ignore = "requires a disposable TLS-enabled MySQL 8.4 fixture"]
+async fn t_f002_mysql_store_rejects_parallel_writer() {
+    let options = fixture_options();
+    let mut owner = MySqlProjectStore::connect(options.clone(), Arc::new(NoopCutpointObserver))
+        .await
+        .unwrap();
+    let lineage = owner.active_authority_generation().await.unwrap();
+    assert!(
+        matches!(
+            MySqlProjectStore::connect(options.clone(), Arc::new(NoopCutpointObserver)).await,
+            Err(StoreError::StorageUnavailable(detail))
+                if detail == "MySQL autorité déjà détenue ou verrou indisponible"
+        ),
+        "the authority lock must reject the second Store"
+    );
+
+    let request = project_request(lineage, 4, "Project from the current writer");
+    let actor = request.actor_id.clone();
+    let command = request.envelope.command_id;
+    let project = request.envelope.project_id.unwrap();
+    let CommitOutcome::Committed(receipt) = owner.commit_command(request).await.unwrap() else {
+        panic!("the current writer must be able to commit after refusing a second Store");
+    };
+    assert_eq!(receipt.command_id, command);
+    assert_eq!(receipt.aggregate_id, project.as_uuid());
+    assert_eq!(receipt.new_revision, Revision::new(1));
+    assert_eq!(receipt.state, ReceiptState::Accepted);
+    let initial_read = owner
+        .inspect_command_receipt(&actor, command)
+        .await
+        .unwrap();
+    let ReceiptInspectionOutcome::Full(inspection) = &initial_read else {
+        panic!("the current writer must be able to read the committed receipt");
+    };
+    assert_eq!(inspection.receipt, receipt);
+    assert_eq!(inspection.authority_generation, lineage);
+    assert_eq!(inspection.lineage_status, LineageStatus::Current);
+
+    let stream = receipt.event_cursor.stream_id;
+    let original_journal = owner
+        .read_events(stream, Sequence::new(0), 2, None)
+        .await
+        .unwrap();
+    let ReadEventsOutcome::Events { events, cursor } = &original_journal else {
+        panic!("the current writer must be able to read the authority stream");
+    };
+    let [event] = events.as_slice() else {
+        panic!("one committed event expected, got {}", events.len());
+    };
+    assert_eq!(*cursor, receipt.event_cursor);
+    assert_eq!(cursor.sequence, Sequence::new(1));
+    assert_eq!(event.event_type, "ProjectCreated");
+    assert_eq!(event.stream_id, stream);
+    assert_eq!(event.sequence, cursor.sequence);
+    assert_eq!(event.project_id, Some(project));
+    assert_eq!(event.command_id, Some(command));
+    assert_eq!(
+        event.causation,
+        EventCausation::from_command_receipt(receipt.receipt_id)
+    );
+    owner.shutdown().await.unwrap();
+
+    let mut successor = MySqlProjectStore::connect(options, Arc::new(NoopCutpointObserver))
+        .await
+        .unwrap();
+    assert_eq!(
+        successor.active_authority_generation().await.unwrap(),
+        lineage
+    );
+    assert_eq!(
+        successor
+            .inspect_command_receipt(&actor, command)
+            .await
+            .unwrap(),
+        initial_read
+    );
+    assert_eq!(
+        successor
+            .read_events(stream, Sequence::new(0), 2, None)
+            .await
+            .unwrap(),
+        original_journal
+    );
+    successor.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable TLS-enabled MySQL 8.4 fixture"]
 async fn t_f002_mysql_daemon_recovery_entry() {
     let options = fixture_options();
     let mut store = MySqlProjectStore::connect(options.clone(), Arc::new(NoopCutpointObserver))
