@@ -258,3 +258,46 @@ fn t_f006_004_compile_rejects_incompatible_result_status() {
         );
     }
 }
+
+#[test]
+fn t_f006_004_compile_contract_output_types_follow_the_last_sequence_child() {
+    let mut catalogue = merge_only_catalogue();
+    let [_, (_, integration_skill)] = &mut catalogue;
+    let output_properties = integration_skill
+        .pointer_mut("/output_schema/properties")
+        .and_then(Value::as_object_mut)
+        .expect("propriétés de sortie du skill d'intégration");
+    assert!(
+        output_properties
+            .insert("verified_revision".to_owned(), json!({"type": "integer"}))
+            .is_none()
+    );
+    let original =
+        compile_workflow(MERGE_ONLY, &catalogue).expect("conserver la garde booléenne historique");
+    assert_eq!(original.normalized_bytes.as_slice(), MERGE_ONLY_JCS);
+
+    let paths = [
+        "/results/delivery/outputs/verified_revision",
+        "/results/merge/outputs/verified_revision",
+    ];
+    for path in paths {
+        for op in ["lt", "eq"] {
+            let draft =
+                merge_only_with_completion_guard(json!({"op": op, "path": path, "value": 7}));
+            let result = compile_workflow(&draft, &catalogue).map(|_| ());
+            assert!(result.is_ok(), "garde entière {op} à {path}, reçu {result:?}");
+        }
+    }
+
+    let rejected = paths.map(|path| {
+        let draft =
+            merge_only_with_completion_guard(json!({"op": "eq", "path": path, "value": "7"}));
+        (path, compile_workflow(&draft, &catalogue).map(|_| ()))
+    });
+    assert!(
+        rejected
+            .iter()
+            .all(|(_, result)| matches!(result, Err(CompileWorkflowError::Diagnostic(_)))),
+        "diagnostic de type attendu pour chaque comparaison à une chaîne : {rejected:?}"
+    );
+}
