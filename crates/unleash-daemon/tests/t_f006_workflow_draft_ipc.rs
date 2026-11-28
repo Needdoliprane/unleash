@@ -1146,7 +1146,9 @@ fn assert_retained_publication(
 
     let cursor = receipt.event_cursor;
     let before = Sequence::new(cursor.sequence.as_u64().checked_sub(1).unwrap());
-    let publication = store.read_events(cursor.stream_id, before, 1, None).unwrap();
+    let publication = store
+        .read_events(cursor.stream_id, before, 1, None)
+        .unwrap();
     let ReadEventsOutcome::Events { events, .. } = publication else {
         panic!("Le flux du reçu de publication doit rester lisible");
     };
@@ -1161,8 +1163,14 @@ fn assert_retained_publication(
         event.causation,
         EventCausation::from_command_receipt(receipt.receipt_id)
     );
-    assert_eq!(event.payload.get("workflow_id"), Some(&json!(VALIDATED_WORKFLOW_ID)));
-    assert_eq!(event.payload.get("version"), Some(&json!(VALIDATED_WORKFLOW_VERSION)));
+    assert_eq!(
+        event.payload.get("workflow_id"),
+        Some(&json!(VALIDATED_WORKFLOW_ID))
+    );
+    assert_eq!(
+        event.payload.get("version"),
+        Some(&json!(VALIDATED_WORKFLOW_VERSION))
+    );
     assert_eq!(event.payload.get("normalized_digest"), Some(&json!(digest)));
     assert_eq!(
         receipt.result_ref,
