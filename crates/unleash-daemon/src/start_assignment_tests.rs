@@ -7,7 +7,7 @@
     reason = "Assertions on isolated workflow fixtures read JSON answers by key"
 )]
 
-use std::{os::unix::fs::PermissionsExt, path::Path, sync::Arc};
+use std::{os::unix::fs::PermissionsExt, sync::Arc};
 
 use serde_json::{Value, json};
 use unleash_client::{ClientConfig, ClientError, UnleashClient};
@@ -39,13 +39,15 @@ const ROLE_WITH_POLICY: &str = "role.pinned-model-policy";
 const ROLE_WITH_POLICY_VERSION: &str = "role-pinned-model-policy-v1";
 const FIXTURE_SKILL: &str = "skill.fixture";
 const LOCAL_CHECK_SKILL: &str = "skill.fixture.local-check";
+const UNATTESTED_ROLE: &str = "role.fixture.unattested";
+const UNATTESTED_WORKFLOW: &str = "workflow.fixture.unattested";
 
 fn seed(
-    data: &Path,
+    mut config: StoreConfig,
     policy_id: Option<&str>,
     skill_id: &str,
-) -> (CommandEnvelope, CallerAuthority) {
-    let mut config = StoreConfig::new(data);
+    include_unattested: bool,
+) -> (CommandEnvelope, CallerAuthority, Option<Sha256Digest>) {
     config.owner_uid = effective_uid();
     current_boot_identity()
         .unwrap()
@@ -88,8 +90,8 @@ fn seed(
                 "fallback_allowed":false
             }
         });
+        let principal = caller.actor_id.as_str();
         if skill_id == LOCAL_CHECK_SKILL {
-            let principal = caller.actor_id.as_str();
             role["contracts"] = json!([publish_local_check_skill(&fixture, principal, &scope)]);
             role["name"] = json!("Local check");
             role["objective"] = json!("Check the local result.");
@@ -113,12 +115,15 @@ fn seed(
         }
         workflow_run::publish_fixture_version(
             &fixture,
-            caller.actor_id.as_str(),
+            principal,
             "role",
             ROLE_WITH_POLICY,
             ROLE_WITH_POLICY_VERSION,
             &role,
         );
+        if include_unattested {
+            publish_unattested_role(&fixture, principal, role);
+        }
     }
     let definition: String = fixture
         .store
@@ -130,6 +135,8 @@ fn seed(
             )?)
         })
         .unwrap();
+    let unattested = include_unattested
+        .then(|| publish_unattested_workflow(&fixture, definition.parse().unwrap()));
     command.payload = serde_json::from_value(json!({
         "mission_id": MISSION, "source": {
             "kind":"workflow_version", "id":"workflow.merge-only", "version":1, "digest":definition
@@ -138,7 +145,45 @@ fn seed(
     }))
     .unwrap();
     fixture.store.shutdown().unwrap();
-    (command, caller)
+    (command, caller, unattested)
+}
+
+fn publish_unattested_role(fixture: &workflow_run::Fixture, principal: &str, mut role: Value) {
+    const ROLE_VERSION: &str = "fixture-unattested-role-v1";
+    role["role_id"] = json!(UNATTESTED_ROLE);
+    // The additional capability leaves the full inventory unclassified.
+    role["requested_capabilities"] = json!(["registry.search"]);
+    role["provenance"]["discovery_receipt_id"] = json!(format!("{ROLE_VERSION}-discovery"));
+    workflow_run::publish_fixture_version(
+        fixture,
+        principal,
+        "role",
+        UNATTESTED_ROLE,
+        ROLE_VERSION,
+        &role,
+    );
+}
+
+fn publish_unattested_workflow(
+    fixture: &workflow_run::Fixture,
+    local_definition: Sha256Digest,
+) -> Sha256Digest {
+    const WORKFLOW_VERSION: &str = "fixture.unattested-workflow:v1";
+    let local_bytes = fixture
+        .store
+        .read_verified_object_bytes(local_definition)
+        .unwrap();
+    let mut definition: Value = serde_json::from_slice(&local_bytes).unwrap();
+    definition["workflow_id"] = json!(UNATTESTED_WORKFLOW);
+    definition["bindings"]["developer"]["role"]["id"] = json!(UNATTESTED_ROLE);
+    let bytes = canonicalize_to_vec(&definition).unwrap();
+    let digest = Sha256Digest::from_bytes(&bytes);
+    fixture.retain_object(&bytes, "workflow_version", WORKFLOW_VERSION, "content_hash");
+    fixture
+        .store
+        .register_workflow_version(WORKFLOW_VERSION, "published", digest)
+        .unwrap();
+    digest
 }
 
 fn publish_local_check_skill(
@@ -232,7 +277,7 @@ async fn start(config: DaemonConfig) -> (DaemonHandle, UnleashClient) {
     (daemon, client)
 }
 
-async fn prepare_task(client: &mut UnleashClient, create: &mut CommandEnvelope) {
+async fn attach_mission_scope(client: &mut UnleashClient, create: &mut CommandEnvelope) {
     let mandate = client.send_command(&command(
         create, 0x5984, "AssignMission", MISSION.as_uuid(), 0,
         json!({"completion_policy":"mechanical","scopes":{"implementation":{"kind":"project","revision":1}}}),
@@ -242,13 +287,16 @@ async fn prepare_task(client: &mut UnleashClient, create: &mut CommandEnvelope) 
         "scope_ref".to_owned(),
         json!(scope.strip_prefix("mission-scope:").unwrap()),
     );
+}
+
+async fn start_fixture_run(client: &mut UnleashClient, create: &CommandEnvelope, id: u128) {
     client.send_command(create).await.unwrap();
     client
         .send_command(&command(
             create,
-            0x5985,
+            id,
             "StartRun",
-            workflow_run::RUN.as_uuid(),
+            create.aggregate_id,
             1,
             json!({}),
         ))
@@ -303,29 +351,95 @@ async fn route_with_role_policy(policy_id: Option<&'static str>) -> Route {
 
 async fn assignment_route(
     policy_id: Option<&'static str>,
-    mut config: DaemonConfig,
+    config: DaemonConfig,
     skill_id: &'static str,
 ) -> Route {
+    assignment_route_with_unattested(policy_id, config, skill_id, false)
+        .await
+        .0
+}
+
+async fn assignment_route_with_unattested(
+    policy_id: Option<&'static str>,
+    mut config: DaemonConfig,
+    skill_id: &'static str,
+    include_unattested: bool,
+) -> (Route, Option<CommandEnvelope>) {
     let data = unleash_testkit::local_test_dir("f003-bundle-data").unwrap();
     let rendezvous = unleash_testkit::local_test_dir("f003-bundle-rdv").unwrap();
     std::fs::set_permissions(rendezvous.path(), PermissionsExt::from_mode(0o700)).unwrap();
     config.data_root = Some(data.path().to_owned());
     config.rendezvous_dir = Some(rendezvous.path().to_owned());
-    let seed_dir = data.path().to_owned();
-    let (mut create, caller) =
-        tokio::task::spawn_blocking(move || seed(&seed_dir, policy_id, skill_id))
-            .await
-            .unwrap();
+    let mut seed_config = StoreConfig::new(data.path());
+    if let Some(clock) = &config.store_overrides.clock {
+        seed_config.clock = Arc::clone(clock);
+    }
+    let (mut create, caller, unattested) = tokio::task::spawn_blocking(move || {
+        seed(seed_config, policy_id, skill_id, include_unattested)
+    })
+    .await
+    .unwrap();
     let (daemon, mut client) = start(config.clone()).await;
-    prepare_task(&mut client, &mut create).await;
+    attach_mission_scope(&mut client, &mut create).await;
+    start_fixture_run(&mut client, &create, 0x5985).await;
     configure_profile(&mut client, &create, PROFILE, 0).await;
+    let assign = prepare_task_assignment(&daemon, &mut client, &create, WORKER, 0x5987).await;
+    let older = if let Some(digest) = unattested {
+        let mut older_run = command(
+            &create,
+            0x5f03_0080,
+            "CreateRun",
+            Uuid::from_u128(0x5f03_0080),
+            0,
+            Value::Object(create.payload.clone()),
+        );
+        older_run.payload.insert(
+            "source".to_owned(),
+            json!({"kind":"workflow_version","id":UNATTESTED_WORKFLOW,"version":1,"digest":digest}),
+        );
+        start_fixture_run(&mut client, &older_run, 0x5f03_0081).await;
+        Some(
+            prepare_task_assignment(
+                &daemon,
+                &mut client,
+                &older_run,
+                AgentId::from_u128(0x5f03_0082),
+                0x5f03_0083,
+            )
+            .await,
+        )
+    } else {
+        None
+    };
+    (
+        Route {
+            _data: data,
+            _rendezvous: rendezvous,
+            config,
+            daemon,
+            client,
+            assign,
+            caller,
+            skill_id,
+        },
+        older,
+    )
+}
+
+async fn prepare_task_assignment(
+    daemon: &DaemonHandle,
+    client: &mut UnleashClient,
+    create: &CommandEnvelope,
+    agent: AgentId,
+    create_agent_id: u128,
+) -> CommandEnvelope {
     let task: Uuid = daemon
         .test_runtime_state()
         .store
         .read_snapshot(|db, _| {
             let id: String = db.query_row(
                 "SELECT task_id FROM tasks WHERE run_id=?1",
-                [workflow_run::RUN.to_string()],
+                [create.aggregate_id.to_string()],
                 |row| row.get(0),
             )?;
             Ok(id.parse().unwrap())
@@ -333,33 +447,23 @@ async fn assignment_route(
         .unwrap();
     client
         .send_command(&command(
-            &create,
-            0x5987,
+            create,
+            create_agent_id,
             "CreateAgent",
-            WORKER.as_uuid(),
+            agent.as_uuid(),
             0,
             json!({"mission_id":MISSION,"mission_revision":1,"task_id":task,"task_revision":1}),
         ))
         .await
         .unwrap();
-    let assign = command(
-        &create,
-        0x5988,
+    command(
+        create,
+        create_agent_id + 1,
         "AssignTask",
         task,
         1,
-        json!({"agent_id":WORKER}),
-    );
-    Route {
-        _data: data,
-        _rendezvous: rendezvous,
-        config,
-        daemon,
-        client,
-        assign,
-        caller,
-        skill_id,
-    }
+        json!({"agent_id":agent}),
+    )
 }
 
 struct Facts {
@@ -1543,9 +1647,23 @@ async fn pinned_policy_route(policy: &'static str, first: u128) -> (Route, Comma
 }
 
 async fn local_check_admission_route() -> Route {
+    local_check_admission_with_unattested(DaemonConfig::default(), false)
+        .await
+        .0
+}
+
+async fn local_check_admission_with_unattested(
+    config: DaemonConfig,
+    include_unattested: bool,
+) -> (Route, Option<CommandEnvelope>) {
     const POLICY: &str = "policy.local-check-admission";
-    let mut route =
-        assignment_route(Some(POLICY), DaemonConfig::default(), LOCAL_CHECK_SKILL).await;
+    let (mut route, unattested) = assignment_route_with_unattested(
+        Some(POLICY),
+        config,
+        LOCAL_CHECK_SKILL,
+        include_unattested,
+    )
+    .await;
     let preferred = configured_profile_reference(&mut route.client, &route.assign, PROFILE).await;
     select_assignment_profile(&mut route, 0x5f03_0070, 0, &preferred).await;
     publish_policy_version(
@@ -1563,7 +1681,7 @@ async fn local_check_admission_route() -> Route {
     )
     .await;
     configure_profile(&mut route.client, &route.assign, PROFILE, 1).await;
-    route
+    (route, unattested)
 }
 
 fn invocation_query(id: u128, project: ProjectId, invocation: &str) -> QueryEnvelope {
@@ -1584,8 +1702,16 @@ async fn assigned_invocation(route: &mut Route, query_id: u128) -> (String, Valu
 
 /// Engage l'affectation par le Store pour isoler l'observateur dans le banc.
 async fn assigned_invocation_in_store(route: &mut Route, query_id: u128) -> (String, Value) {
+    let assign = route.assign.clone();
+    commit_queued_assignment(route, assign, query_id).await
+}
+
+async fn commit_queued_assignment(
+    route: &mut Route,
+    command: CommandEnvelope,
+    query_id: u128,
+) -> (String, Value) {
     let store = Arc::clone(&route.daemon.test_runtime_state().store);
-    let command = route.assign.clone();
     let caller = route.caller.clone();
     let outcome = tokio::task::spawn_blocking(move || store.assign_published_task(command, caller))
         .await
@@ -2816,6 +2942,154 @@ async fn t_f003_005_daemon_turn_refuses_unattested_empty_effect_budget() {
         ),
         "expected missing effects evidence, got {outcome:?}"
     );
+}
+
+// T-F003-005 — Une affectation sans inventaire ne doit pas bloquer la suivante.
+#[tokio::test]
+async fn t_f003_005_daemon_turn_skips_unattested_assignment_for_ready_assignment() {
+    use crate::execution_scheduler::ExecutionSchedulingInputs;
+    use unleash_domain::AdmissionClass;
+    use unleash_store::{AdmissionOutcome, AdmissionUnit};
+
+    let clock = unleash_testkit::ManualClock::default();
+    let config = DaemonConfig {
+        store_overrides: crate::StoreOverrides {
+            clock: Some(Arc::new(clock.clone())),
+            ..crate::StoreOverrides::default()
+        },
+        ..DaemonConfig::default()
+    };
+    let (mut route, older_command) = local_check_admission_with_unattested(config, true).await;
+    let (older, older_projection) =
+        commit_queued_assignment(&mut route, older_command.unwrap(), 0x5f03_0085).await;
+    clock.advance_ms(1);
+    let (ready, ready_projection) = assigned_invocation_in_store(&mut route, 0x5f03_0086).await;
+    assert_eq!(ready_projection["state"], "queued");
+    assert_eq!(ready_projection["attempts"], json!([]));
+    let older: InvocationId = older.parse().unwrap();
+    let ready: InvocationId = ready.parse().unwrap();
+    let older_unit = AdmissionUnit::Invocation(older);
+    let ready_unit = AdmissionUnit::Invocation(ready);
+    let store = Arc::clone(&route.daemon.test_runtime_state().store);
+    let before = queued_observation_snapshot(&route.daemon, older).await;
+    let pool = before.pool.pool_id;
+    let observed_store = Arc::clone(&store);
+    let snapshot = tokio::task::spawn_blocking(move || {
+        let after_older = observe_queued_assignment(&observed_store, &before, older);
+        let after_ready = observe_queued_assignment(&observed_store, &after_older, ready);
+        if after_older.source_revision == after_ready.source_revision {
+            after_ready
+        } else {
+            // Renew via the observer. The first document is already live in the CAS.
+            let renewed = observe_queued_assignment(&observed_store, &after_ready, older);
+            assert_eq!(renewed.source_revision, after_ready.source_revision);
+            renewed
+        }
+    })
+    .await
+    .unwrap();
+    let [left, right] = snapshot.queued.as_slice() else {
+        panic!("the fixture must queue exactly these two assignments");
+    };
+    let (first, second) = if left.unit == older_unit {
+        (left, right)
+    } else {
+        (right, left)
+    };
+    assert_eq!((first.unit, second.unit), (older_unit, ready_unit));
+    assert_eq!(first.project_id, second.project_id);
+    assert_eq!((first.class, second.class), (AdmissionClass::Work, AdmissionClass::Work));
+    assert!(first.queued_at.unwrap() < second.queued_at.unwrap());
+    assert!(!snapshot.pool.admissions_frozen);
+    assert_eq!(snapshot.pool.current_occupation, 0);
+    assert!(snapshot.pool.effective_limit > 0);
+
+    let older_evidence = first.eligibility_evidence.unwrap();
+    let ready_evidence = second.eligibility_evidence.unwrap();
+    let proof = eligibility_document(&route.daemon, &snapshot, older, older_evidence).await;
+    assert_eq!(proof["invocation_id"], json!(older));
+    assert_eq!(
+        proof["effective_bundle_hash"],
+        older_projection["effective_bundle_hash"]
+    );
+    assert!(proof.get("billable_effects").is_none());
+    let ready_bundle = ready_projection["effective_bundle_hash"].as_str().unwrap();
+    assert_empty_effect_observation(&route, &snapshot, ready, ready_evidence, ready_bundle).await;
+
+    let mut inputs = ExecutionSchedulingInputs::default();
+    inputs.budgets.insert(older_unit, Vec::new());
+    inputs.budgets.insert(ready_unit, Vec::new());
+    let outcome = route
+        .daemon
+        .run_invocation_admission_turn(pool, snapshot.token, inputs)
+        .await;
+    let Ok(AdmissionOutcome::Admitted(commit)) = outcome else {
+        finish(route).await;
+        panic!("the turn must admit the later assignment with evidence: {outcome:?}");
+    };
+    assert_eq!(commit.unit, ready_unit);
+    let payload = admitted_invocation_event_payload(Arc::clone(&store), ready, pool, &commit).await;
+    assert_eq!(payload["eligibility_evidence_id"], json!(ready_evidence));
+    assert_eq!(payload["lease_id"], json!(commit.lease.lease_id));
+    assert_skipped_assignment_resources(store, older, ready, pool, &commit).await;
+    finish(route).await;
+}
+
+async fn assert_skipped_assignment_resources(
+    store: Arc<UnleashStore>,
+    older: InvocationId,
+    ready: InvocationId,
+    pool: unleash_domain::PoolId,
+    commit: &unleash_store::AdmissionCommit,
+) {
+    let lease_id = commit.lease.lease_id;
+    tokio::task::spawn_blocking(move || {
+        store
+            .read_snapshot(|db, _| {
+                // The third counter is the shared pool occupation, including the later unit.
+                assert_eq!(
+                    invocation_admission_counts(db, older, pool)?,
+                    ("queued".to_owned(), 0, 1, 0)
+                );
+                let mut query = db.prepare(
+                    "SELECT owner_id, lease_id, state FROM resource_leases
+                     WHERE resource_kind = 'execution' AND owner_type = 'agent_invocation'
+                       AND owner_id IN (?1, ?2)",
+                )?;
+                let leases = query
+                    .query_map(
+                        rusqlite::params![older.to_string(), ready.to_string()],
+                        |row| {
+                            Ok((
+                                row.get::<_, String>(0)?,
+                                row.get::<_, String>(1)?,
+                                row.get::<_, String>(2)?,
+                            ))
+                        },
+                    )?
+                    .collect::<Result<Vec<_>, _>>()?;
+                assert_eq!(
+                    leases,
+                    [(ready.to_string(), lease_id.to_string(), "held".to_owned())]
+                );
+                let counts: (i64, i64, i64, i64) = db.query_row(
+                    "SELECT (SELECT COUNT(*) FROM capacity_reservations
+                             WHERE owner_type = 'agent_invocation' AND owner_id = ?1),
+                            (SELECT COUNT(*) FROM capacity_reservations
+                             WHERE owner_type = 'agent_invocation' AND owner_id = ?2),
+                            (SELECT COUNT(*) FROM budget_reservations),
+                            (SELECT COUNT(*) FROM events
+                             WHERE aggregate_type = 'invocation' AND aggregate_id = ?1)",
+                    rusqlite::params![older.to_string(), ready.to_string()],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )?;
+                assert_eq!(counts, (0, 1, 0, 1));
+                Ok(())
+            })
+            .unwrap();
+    })
+    .await
+    .unwrap();
 }
 
 /// Relit ensemble la tentative, sa place et l'événement engagé au curseur annoncé.
