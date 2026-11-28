@@ -23,7 +23,7 @@ unleash-tui.workspace = true
 unleash-protocol.workspace = true
 unleash-domain.workspace = true
 unleash-platform.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["io-std"] }
 clap.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
