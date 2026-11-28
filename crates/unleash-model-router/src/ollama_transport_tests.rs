@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+use tokio::sync::watch;
 use unleash_action_broker::{ActionState, BoxFuture, BrokerAuditEvent, EffectsClass};
 use unleash_domain::{ClockPort, ModelPolicy, Sha256Digest, TimestampMs};
 use unleash_platform::{BootIdentity, IdentityBackend, OsProcessIdentity, StartIdentity};
@@ -190,16 +191,18 @@ async fn serve_once(mut stream: DuplexStream, reply: &[u8]) -> io::Result<Vec<u8
     Ok(request)
 }
 
+#[derive(Default)]
 struct Observed {
     adopted: bool,
     observations: Mutex<Vec<(OllamaChatObservation, serde_json::Value)>>,
+    client_shutdown: Option<watch::Receiver<bool>>,
 }
 
 impl Observed {
     fn new(adopted: bool) -> Arc<Self> {
         Arc::new(Self {
             adopted,
-            observations: Mutex::new(Vec::new()),
+            ..Self::default()
         })
     }
 
@@ -218,6 +221,13 @@ impl OllamaChatObservationPort for Observed {
         observation: &'a OllamaChatObservation,
         outcome: &'a OllamaOutcome,
     ) -> BoxFuture<'a, Result<(), OllamaChatError>> {
+        if let Some(shutdown) = &self.client_shutdown {
+            assert!(*shutdown.borrow(), "write shutdown missing at persist");
+            assert!(
+                shutdown.has_changed().is_err(),
+                "the client channel must be dropped before persist"
+            );
+        }
         Box::pin(async move {
             let normalized =
                 serde_json::to_value(outcome).map_err(|_| OllamaChatError::DigestUnavailable)?;
@@ -291,7 +301,7 @@ async fn exchange_with_connection_delay(
             tokio::time::sleep(Duration::from_millis(connection_ms)).await;
             clock.advance_ms(connection_ms);
         }
-        Ok(client)
+        Ok((client, watch::channel(false).0))
     });
     let execution = execute_fixture(request, dispatch, observed.as_ref(), channel, timer).await?;
     let request = fixture.await??;
@@ -354,14 +364,19 @@ async fn t_f012_015_managed_probe_transfers_the_admitted_body_once() -> TestResu
     let (client, server) = tokio::io::duplex(1 << 20);
     let response = format!("{PROGRESS}{END}");
     let reply = ok(&response);
-    let observed = Observed::new(true);
-    let channel = Box::pin(async move { Ok(client) });
+    let (shutdown, client_shutdown) = watch::channel(false);
+    let observed = Observed {
+        adopted: true,
+        client_shutdown: Some(client_shutdown),
+        ..Observed::default()
+    };
+    let channel = Box::pin(async move { Ok((client, shutdown)) });
     let timer = Arc::new(ManualClockTimer::new(harness.clock.as_ref().clone()));
     let (execution, wire_request) = tokio::join!(
         execute_managed_fixture(
             request,
             dispatch,
-            observed.as_ref(),
+            &observed,
             |committed| {
                 assert_eq!(committed.action_id(), action);
                 assert_eq!(committed.request_digest(), transport_digest);

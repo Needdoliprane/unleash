@@ -20,6 +20,8 @@ use std::time::Duration;
 use tokio::io::DuplexStream;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
+#[cfg(test)]
+use tokio::sync::watch;
 use tokio::time::Instant;
 use unleash_action_broker::{
     ActionBrokerError, ActionExecutionFailure, ActionExecutionResult, ActionExecutorPort,
@@ -71,7 +73,8 @@ pub enum OllamaChatError {
 
 /// Canal mémoire dont l'établissement peut être piloté par le temps simulé.
 #[cfg(test)]
-pub(crate) type FixtureChannelFuture = BoxFuture<'static, Result<DuplexStream, OllamaChatError>>;
+pub(crate) type FixtureChannelFuture =
+    BoxFuture<'static, Result<(DuplexStream, watch::Sender<bool>), OllamaChatError>>;
 
 /// Immutable native chat request bound to an expected loopback process.
 pub struct FrozenOllamaChatRequest {
@@ -373,8 +376,9 @@ impl ExecutionRoute<'_> {
 /// Canal HTTP/1.1 déjà établi : socket loopback vérifié, ou son double de test.
 enum Channel {
     Tcp(TcpStream),
+    // The sole sender drops after the client stream.
     #[cfg(test)]
-    Duplex(DuplexStream),
+    Duplex(DuplexStream, watch::Sender<bool>),
 }
 
 impl AsyncRead for Channel {
@@ -386,7 +390,7 @@ impl AsyncRead for Channel {
         match self.get_mut() {
             Self::Tcp(socket) => Pin::new(socket).poll_read(cx, buf),
             #[cfg(test)]
-            Self::Duplex(stream) => Pin::new(stream).poll_read(cx, buf),
+            Self::Duplex(stream, _) => Pin::new(stream).poll_read(cx, buf),
         }
     }
 }
@@ -400,7 +404,7 @@ impl AsyncWrite for Channel {
         match self.get_mut() {
             Self::Tcp(socket) => Pin::new(socket).poll_write(cx, buf),
             #[cfg(test)]
-            Self::Duplex(stream) => Pin::new(stream).poll_write(cx, buf),
+            Self::Duplex(stream, _) => Pin::new(stream).poll_write(cx, buf),
         }
     }
 
@@ -408,7 +412,7 @@ impl AsyncWrite for Channel {
         match self.get_mut() {
             Self::Tcp(socket) => Pin::new(socket).poll_flush(cx),
             #[cfg(test)]
-            Self::Duplex(stream) => Pin::new(stream).poll_flush(cx),
+            Self::Duplex(stream, _) => Pin::new(stream).poll_flush(cx),
         }
     }
 
@@ -416,7 +420,13 @@ impl AsyncWrite for Channel {
         match self.get_mut() {
             Self::Tcp(socket) => Pin::new(socket).poll_shutdown(cx),
             #[cfg(test)]
-            Self::Duplex(stream) => Pin::new(stream).poll_shutdown(cx),
+            Self::Duplex(stream, shutdown) => {
+                let result = Pin::new(stream).poll_shutdown(cx);
+                if matches!(result, Poll::Ready(Ok(()))) {
+                    shutdown.send_replace(true);
+                }
+                result
+            }
         }
     }
 }
@@ -515,13 +525,13 @@ impl Executor<'_> {
                 .map_err(|_| OllamaChatError::Unavailable)?
                 .take();
             if let Some(channel) = fixture {
-                let stream = tokio::time::timeout_at(connect_deadline, channel)
+                let (stream, shutdown) = tokio::time::timeout_at(connect_deadline, channel)
                     .await
                     .map_err(|_| OllamaChatError::Unavailable)??;
                 if !live() || Instant::now() >= connect_deadline {
                     return Err(OllamaChatError::Unavailable);
                 }
-                return Ok(Channel::Duplex(stream));
+                return Ok(Channel::Duplex(stream, shutdown));
             }
         }
         let target = &self.request.target;
