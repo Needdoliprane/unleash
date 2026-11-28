@@ -577,12 +577,12 @@ async fn read_empty_registry_page(
     assert!(watermark.sequence >= search.event_cursor.sequence);
 
     let page = response.result;
-    assert_eq!(page["project_id"], json!(project));
-    assert_eq!(page["intent_id"], json!(intent.aggregate_id));
-    assert_eq!(page["intent_revision"], json!(intent.new_revision));
-    assert_eq!(page["command_id"], json!(search.command_id));
-    assert_eq!(page["result_ref"], json!(result_ref));
-    assert_eq!(page["results"], json!([]));
+    assert_eq!(page.get("project_id"), Some(&json!(project)));
+    assert_eq!(page.get("intent_id"), Some(&json!(intent.aggregate_id)));
+    assert_eq!(page.get("intent_revision"), Some(&json!(intent.new_revision)));
+    assert_eq!(page.get("command_id"), Some(&json!(search.command_id)));
+    assert_eq!(page.get("result_ref"), Some(&json!(result_ref)));
+    assert_eq!(page.get("results"), Some(&json!([])));
     assert_eq!(page.get("next_cursor"), Some(&Value::Null));
     let observed_at = page
         .pointer("/coverage/registry_observations/0/observed_at")
@@ -593,8 +593,8 @@ async fn read_empty_registry_page(
         search.accepted_at.timestamp_millis(),
     );
     assert_eq!(
-        page["coverage"],
-        json!({
+        page.get("coverage"),
+        Some(&json!({
             "status": "complete",
             "scope": scope,
             "limitations": [],
@@ -604,13 +604,18 @@ async fn read_empty_registry_page(
                 "scope_owner_key": project,
                 "observed_at": observed_at,
             }],
-        }),
+        })),
     );
 
-    let query_id: Uuid = serde_json::from_value(page["query_id"].clone())?;
+    let query_id: Uuid = serde_json::from_value(
+        page.get("query_id")
+            .cloned()
+            .ok_or("identifiant de recherche attendu")?,
+    )?;
     assert_eq!(query_id, search.aggregate_id);
-    let catalog_revision = page["catalog_revision"]
-        .as_u64()
+    let catalog_revision = page
+        .get("catalog_revision")
+        .and_then(Value::as_u64)
         .ok_or("révision de catalogue attendue")?;
     Ok((query_id, catalog_revision))
 }
@@ -653,10 +658,8 @@ async fn t_f009_005_retains_actor_access_observation_for_a_discovery_query()
     daemon.shutdown_graceful("F009 recherche engagée").await?;
     drop(daemon);
 
-    let db = rusqlite::Connection::open_with_flags(
-        db_path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )?;
+    let db =
+        rusqlite::Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let (observation, count): (String, i64) = db.query_row(
         "SELECT actor_suspensions_json,
                 (SELECT COUNT(*) FROM discovery_query_access_observations)
