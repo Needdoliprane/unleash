@@ -49,8 +49,12 @@ fn seed(mut config: StoreConfig, closed_role: bool) -> (CommandEnvelope, CallerA
                 workflow["bindings"] = json!({
                     "developer": {"mode":"fixed","role":{"id":LOCAL_CHECK_ROLE,"version":1}}
                 });
-                workflow["body"]["inputs"] = json!({});
-                workflow["completion"]["success_when"] =
+                *workflow
+                    .pointer_mut("/body/inputs")
+                    .expect("workflow fixture must define task inputs") = json!({});
+                *workflow
+                    .pointer_mut("/completion/success_when")
+                    .expect("workflow fixture must define its success condition") =
                     json!({"op":"eq","path":"/results/develop/outputs/checked","value":true});
             }
         },
@@ -486,9 +490,15 @@ fn assert_assignment_attestation(store: &UnleashStore, assignment: &AttestedAssi
         .read_verified_object_bytes(hash.parse().unwrap())
         .unwrap();
     let proof: Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(proof["invocation_id"], json!(assignment.invocation));
-    assert_eq!(proof["effective_bundle_hash"], json!(assignment.bundle));
-    assert_eq!(proof["billable_effects"], json!([]));
+    assert_eq!(
+        proof.get("invocation_id"),
+        Some(&json!(assignment.invocation))
+    );
+    assert_eq!(
+        proof.get("effective_bundle_hash"),
+        Some(&json!(assignment.bundle))
+    );
+    assert_eq!(proof.get("billable_effects"), Some(&json!([])));
     assert_eq!(
         proof.get("daemon_epoch"),
         Some(&json!(store.daemon_state().unwrap().daemon_epoch))
@@ -516,11 +526,13 @@ fn admitted_assignment_evidence(
     };
     assert_eq!(event.event_type, "InvocationAdmitted");
     assert_eq!(event.aggregate_id, assignment.invocation.as_uuid());
-    let evidence = event.payload["eligibility_evidence_id"]
-        .as_str()
-        .unwrap()
+    let evidence = event
+        .payload
+        .get("eligibility_evidence_id")
+        .and_then(Value::as_str)
+        .expect("admission event must contain its eligibility evidence ID")
         .parse()
-        .unwrap();
+        .expect("eligibility evidence ID must be a UUID");
     assert_assignment_attestation(store, assignment, evidence);
     evidence
 }
