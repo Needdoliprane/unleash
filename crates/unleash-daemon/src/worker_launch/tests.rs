@@ -25,8 +25,8 @@ use unleash_testkit::local_test_dir;
 use uuid::Uuid;
 
 use super::{
-    WorkerLaunchError, collect_owned_invocation_output, encode_frame, encode_worker_permit,
-    prepare_frame,
+    WorkerLaunchError, WorkerPermitExpectation, collect_owned_invocation_output, encode_frame,
+    encode_worker_permit, prepare_frame,
 };
 use crate::worker_shutdown_tests::{
     admission_fixture::{POOL, observe},
@@ -172,9 +172,12 @@ fn t_f005_001_delivers_pinned_task_after_activation() {
         })
     );
 
-    let (permit, digest) = encode_worker_permit(&preparation, &binding).unwrap();
+    let (permit, expectation) = encode_worker_permit(&preparation, &binding).unwrap();
     let expected_digest = canonical_sha256(&work).unwrap();
-    assert_eq!(digest, Some(expected_digest));
+    assert!(matches!(
+        expectation,
+        WorkerPermitExpectation::Legacy(Some(digest)) if digest == expected_digest
+    ));
     let prepared = preparation.event_cursor;
     let started = commit_fixture_start(store, preparation);
     assert_eq!(started.stream_id, prepared.stream_id);
@@ -191,7 +194,7 @@ fn t_f005_001_delivers_pinned_task_after_activation() {
     let mut activated = worker_reply(version, "activated", &binding);
     activated["workflow_task_digest"] = json!(expected_digest);
     assert_eq!(replies, vec![ready.clone(), activated]);
-    assert_worker_confirmation(&replies, digest);
+    assert_worker_confirmation(&replies, expectation);
 
     let (without_permit, replies) = run_fixture_worker(&bootstrap, &[]);
     assert!(without_permit.is_ok());
@@ -257,7 +260,7 @@ fn t_f005_001_delivers_pinned_skill_after_activation() {
         "content_hash": content_hash,
         "byte_length": skill_json.len(),
     });
-    let (permit, _) = encode_worker_permit(&preparation, &binding).unwrap();
+    let (permit, expectation) = encode_worker_permit(&preparation, &binding).unwrap();
     let prepared = preparation.event_cursor;
     let started = commit_fixture_start(store, preparation);
     assert_eq!(started.stream_id, prepared.stream_id);
@@ -284,6 +287,7 @@ fn t_f005_001_delivers_pinned_skill_after_activation() {
     activated["workflow_task_digest"] = json!(canonical_sha256(&work).unwrap());
     activated["entry_skill_pin_digest"] = json!(canonical_sha256(&expected_pin).unwrap());
     assert_eq!(replies, [worker_reply(version, "ready", &binding), activated]);
+    assert_skill_confirmation(&replies, expectation);
     fixture.store.shutdown().unwrap();
 }
 
@@ -575,8 +579,8 @@ fn assert_ordinary_worker_protocol() {
     let (admission, _) = admit_worker_fixture(&store);
     let (preparation, binding, bootstrap) = prepare_frame(&store, admission).unwrap();
     assert!(preparation.workflow_task().is_none());
-    let (permit, digest) = encode_worker_permit(&preparation, &binding).unwrap();
-    assert!(digest.is_none());
+    let (permit, expectation) = encode_worker_permit(&preparation, &binding).unwrap();
+    assert!(matches!(expectation, WorkerPermitExpectation::Legacy(None)));
     commit_fixture_start(&store, preparation);
     let (result, replies) = run_fixture_worker(&bootstrap, &permit);
     assert!(result.is_ok());
@@ -588,25 +592,73 @@ fn assert_ordinary_worker_protocol() {
             worker_reply(version, "activated", &binding),
         ]
     );
-    assert_worker_confirmation(&replies, digest);
+    assert_worker_confirmation(&replies, expectation);
     store.shutdown().unwrap();
 }
 
-fn assert_worker_confirmation(replies: &[Value], expected: Option<Sha256Digest>) {
+fn assert_worker_confirmation(replies: &[Value], expectation: WorkerPermitExpectation) {
     let ready: WorkerReply = serde_json::from_value(replies.first().unwrap().clone()).unwrap();
     let read_acknowledgement = || {
         serde_json::from_value::<WorkerActivationReply>(replies.get(1).unwrap().clone()).unwrap()
     };
-    let confirmed = read_acknowledgement().confirm(&ready, expected).unwrap();
+    let confirmed = expectation.confirm(read_acknowledgement(), &ready).unwrap();
     assert_eq!(confirmed.binding, ready.binding);
-    if expected.is_some() {
+    if let WorkerPermitExpectation::Legacy(Some(_)) = expectation {
         let other = Sha256Digest::from_bytes(b"some other workflow task");
         assert!(
-            read_acknowledgement()
-                .confirm(&ready, Some(other))
+            WorkerPermitExpectation::Legacy(Some(other))
+                .confirm(read_acknowledgement(), &ready)
                 .is_none()
         );
     }
+}
+
+fn assert_skill_confirmation(replies: &[Value], expectation: WorkerPermitExpectation) {
+    assert!(matches!(expectation, WorkerPermitExpectation::Skill(_)));
+    let ready: WorkerReply = serde_json::from_value(replies.first().unwrap().clone()).unwrap();
+    let acknowledgement = replies.get(1).unwrap();
+    let confirm = |message| {
+        serde_json::from_value::<WorkerActivationReply>(message)
+            .ok()
+            .and_then(|reply| expectation.confirm(reply, &ready))
+    };
+    assert_eq!(
+        confirm(acknowledgement.clone()),
+        Some(WorkerReply {
+            kind: WorkerReplyKind::Activated,
+            ..ready.clone()
+        })
+    );
+
+    let other_attempt = AttemptId::from_u128(0xf005_0102);
+    assert_ne!(other_attempt, ready.binding.attempt_id);
+    for (field, replacement) in [
+        (
+            "/entry_skill_pin_digest",
+            json!(Sha256Digest::from_bytes(b"another pinned skill")),
+        ),
+        (
+            "/workflow_task_digest",
+            json!(Sha256Digest::from_bytes(b"another workflow task")),
+        ),
+        ("/pid", json!(ready.pid ^ 1)),
+        ("/binding/attempt_id", json!(other_attempt)),
+        ("/wire_version", json!(WorkerWireVersion::V2)),
+    ] {
+        let mut altered = acknowledgement.clone();
+        *altered.pointer_mut(field).unwrap() = replacement;
+        assert!(confirm(altered).is_none(), "different {field} was accepted");
+    }
+    let mut incomplete = acknowledgement.clone();
+    let removed = incomplete
+        .as_object_mut()
+        .unwrap()
+        .remove("entry_skill_pin_digest");
+    assert!(removed.is_some());
+    assert!(
+        confirm(incomplete).is_none(),
+        "missing pin digest was accepted"
+    );
 }
 
 fn task_permit(version: &str, binding: &WorkerBinding, work: &Value) -> Vec<u8> {

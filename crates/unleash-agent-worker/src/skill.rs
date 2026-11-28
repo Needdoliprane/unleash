@@ -1,6 +1,6 @@
 //! Verified receipt of a pinned entry skill on the V3 worker channel.
 
-use std::{fmt, io::Read, marker::PhantomData};
+use std::{fmt, marker::PhantomData};
 
 use serde::{Deserialize, Deserializer, Serialize, de};
 use unleash_domain::{ProjectId, Sha256Digest};
@@ -8,25 +8,33 @@ use unleash_protocol::canonical_sha256;
 
 use super::{
     WorkerBinding, WorkerChannelError, WorkerReply, WorkerReplyKind, WorkerTask, WorkerWireVersion,
-    require_matching_permit, task,
+    require_matching_permit,
 };
 
 // Registry version numbers use the JSON safe integer range in skill.schema.json.
 const MAX_SKILL_VERSION: u64 = (1 << 53) - 1;
 const MAX_SKILL_ID_BYTES: usize = 128;
 
-#[derive(Deserialize)]
+/// V3 permit carrying the pinned task and its exact entry skill.
+#[derive(Deserialize, Serialize)]
+#[serde(transparent)]
+pub struct WorkerSkillPermit(WireObject<SkillPermitFields>);
+
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct WorkerSkillPermit {
+struct SkillPermitFields {
     wire_version: WorkerWireVersion,
     binding: WorkerBinding,
     workflow_task: WorkerTask,
-    entry_skill: WireObject<EntrySkill>,
+    entry_skill: WireObject<EntrySkillFields>,
 }
 
-#[derive(Deserialize)]
+/// Retained publication coordinates and original UTF-8 text for a V3 permit.
+pub struct WorkerEntrySkill(EntrySkillFields);
+
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct EntrySkill {
+struct EntrySkillFields {
     pin: WireObject<EntrySkillPin>,
     bundle_json: String,
 }
@@ -39,12 +47,14 @@ struct EntrySkillPin {
     scope: EntrySkillScope,
     version: u64,
     registry_version_id: String,
-    #[serde(deserialize_with = "content_hash")]
+    #[serde(deserialize_with = "canonical_digest")]
     content_hash: Sha256Digest,
     byte_length: usize,
 }
 
 // Require objects at the V3-specific levels before applying the derived field checks.
+#[derive(Debug, Serialize)]
+#[serde(transparent)]
 struct WireObject<T>(T);
 
 impl<'de, T: Deserialize<'de>> Deserialize<'de> for WireObject<T> {
@@ -81,43 +91,139 @@ enum EntrySkillScope {
     Project { owner_id: ProjectId },
 }
 
-#[derive(Serialize)]
-pub(super) struct WorkerSkillAcknowledgement {
+/// Both digests expected from the worker after receiving the exact V3 permit.
+#[derive(Clone, Copy, Debug)]
+pub struct WorkerSkillDigests {
+    workflow_task: Sha256Digest,
+    entry_skill_pin: Sha256Digest,
+}
+
+/// Activation acknowledgement for a V3 task and entry skill.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(transparent)]
+pub struct WorkerSkillAcknowledgement(WireObject<SkillAcknowledgementFields>);
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct SkillAcknowledgementFields {
     wire_version: WorkerWireVersion,
     kind: WorkerReplyKind,
     pid: u32,
-    binding: WorkerBinding,
+    binding: WireObject<WorkerBinding>,
+    #[serde(deserialize_with = "canonical_digest")]
     workflow_task_digest: Sha256Digest,
+    #[serde(deserialize_with = "canonical_digest")]
     entry_skill_pin_digest: Sha256Digest,
 }
 
-pub(super) fn receive_permit(
-    reader: &mut impl Read,
-) -> Result<Option<WorkerSkillPermit>, WorkerChannelError> {
-    let permit = task::receive_permit::<WireObject<WorkerSkillPermit>>(reader)?;
-    Ok(permit.map(|WireObject(permit)| permit))
+impl WorkerSkillAcknowledgement {
+    pub(super) fn confirm(
+        self,
+        ready: &WorkerReply,
+        expected: WorkerSkillDigests,
+    ) -> Option<WorkerReply> {
+        let WireObject(fields) = self.0;
+        let reply = WorkerReply {
+            wire_version: fields.wire_version,
+            kind: fields.kind,
+            pid: fields.pid,
+            binding: fields.binding.0,
+        };
+        (reply.wire_version == WorkerWireVersion::V3
+            && reply.confirms_ready(ready)
+            && fields.workflow_task_digest == expected.workflow_task
+            && fields.entry_skill_pin_digest == expected.entry_skill_pin)
+            .then_some(reply)
+    }
 }
 
 impl WorkerSkillPermit {
+    /// Prepare a V3 permit and derive the exact digests expected in its acknowledgement.
+    ///
+    /// # Errors
+    /// Refuses invalid task or skill coordinates, lengths or content digests.
+    pub fn new(
+        binding: WorkerBinding,
+        workflow_task: WorkerTask,
+        entry_skill: WorkerEntrySkill,
+    ) -> Result<(Self, WorkerSkillDigests), WorkerChannelError> {
+        let fields = SkillPermitFields {
+            wire_version: WorkerWireVersion::V3,
+            binding,
+            workflow_task,
+            entry_skill: WireObject(entry_skill.0),
+        };
+        let permit = Self(WireObject(fields));
+        let digests = permit.digests()?;
+        Ok((permit, digests))
+    }
+
+    fn digests(&self) -> Result<WorkerSkillDigests, WorkerChannelError> {
+        let WireObject(fields) = &self.0;
+        Ok(WorkerSkillDigests {
+            workflow_task: fields.workflow_task.digest()?,
+            entry_skill_pin: fields.entry_skill.0.verified_pin_digest()?,
+        })
+    }
+
     pub(super) fn acknowledge(
         &self,
         ready: WorkerReply,
     ) -> Result<WorkerSkillAcknowledgement, WorkerChannelError> {
-        require_matching_permit(&ready, self.wire_version, &self.binding)?;
-        let workflow_task_digest = self.workflow_task.digest()?;
-        let entry_skill_pin_digest = self.entry_skill.0.verified_pin_digest()?;
-        Ok(WorkerSkillAcknowledgement {
+        let WireObject(fields) = &self.0;
+        require_matching_permit(&ready, fields.wire_version, &fields.binding)?;
+        let digests = self.digests()?;
+        let acknowledgement = SkillAcknowledgementFields {
             wire_version: ready.wire_version,
             kind: WorkerReplyKind::Activated,
             pid: ready.pid,
-            binding: ready.binding,
-            workflow_task_digest,
-            entry_skill_pin_digest,
+            binding: WireObject(ready.binding),
+            workflow_task_digest: digests.workflow_task,
+            entry_skill_pin_digest: digests.entry_skill_pin,
+        };
+        Ok(WorkerSkillAcknowledgement(WireObject(acknowledgement)))
+    }
+}
+
+impl fmt::Debug for WorkerSkillPermit {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("WorkerSkillPermit")
+            .finish_non_exhaustive()
+    }
+}
+
+impl WorkerEntrySkill {
+    /// Preserve the publication identifiers and exact JSON text for permit preparation.
+    /// A project owner qualifies its scope. An absent owner selects the global scope.
+    pub fn new(
+        entry_id: &str,
+        registry_version_id: &str,
+        version: u64,
+        project: Option<ProjectId>,
+        content_hash: Sha256Digest,
+        bundle_json: &str,
+    ) -> Self {
+        let scope = match project {
+            Some(owner_id) => EntrySkillScope::Project { owner_id },
+            None => EntrySkillScope::Global { owner_id: () },
+        };
+        Self(EntrySkillFields {
+            pin: WireObject(EntrySkillPin {
+                entry_kind: EntrySkillKind::Skill,
+                entry_id: entry_id.to_owned(),
+                scope,
+                version,
+                registry_version_id: registry_version_id.to_owned(),
+                content_hash,
+                byte_length: bundle_json.len(),
+            }),
+            bundle_json: bundle_json.to_owned(),
         })
     }
 }
 
-impl EntrySkill {
+impl EntrySkillFields {
     fn verified_pin_digest(&self) -> Result<Sha256Digest, WorkerChannelError> {
         let pin = &self.pin.0;
         let bytes = self.bundle_json.as_bytes();
@@ -139,7 +245,15 @@ impl EntrySkill {
     }
 }
 
-fn content_hash<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Sha256Digest, D::Error> {
+impl fmt::Debug for WorkerEntrySkill {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("WorkerEntrySkill")
+            .finish_non_exhaustive()
+    }
+}
+
+fn canonical_digest<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Sha256Digest, D::Error> {
     let value = String::deserialize(deserializer)?;
     let hex = value
         .strip_prefix("sha256:")

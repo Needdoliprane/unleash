@@ -8,7 +8,10 @@ use serde_json::{Map, Value};
 use unleash_domain::{RunId, Sha256Digest, StepId, TaskId};
 use unleash_protocol::{canonical_sha256, from_json_str_strict, read_frame};
 
-use super::{WorkerBinding, WorkerChannelError, WorkerReply, WorkerReplyKind, WorkerWireVersion};
+use super::{
+    WorkerBinding, WorkerChannelError, WorkerReply, WorkerReplyKind, WorkerSkillAcknowledgement,
+    WorkerSkillDigests, WorkerWireVersion,
+};
 
 /// Immutable task input supplied with a workflow permit.
 #[derive(Deserialize, Serialize)]
@@ -95,6 +98,8 @@ pub struct WorkerTaskAcknowledgement {
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum WorkerActivationReply {
+    /// V3 activation and digests of the received task and entry skill pin.
+    Skill(WorkerSkillAcknowledgement),
     /// V2 activation and digest of the work actually received.
     Task(WorkerTaskAcknowledgement),
     /// Original V1 activation reply.
@@ -112,13 +117,14 @@ impl WorkerActivationReply {
         })
     }
 
-    /// Confirm activation by the same child and, for V2, receipt of the same task.
+    /// Confirm V1 or V2 activation by the same child, including the task digest for V2.
     pub fn confirm(
         self,
         ready: &WorkerReply,
         expected_task_digest: Option<Sha256Digest>,
     ) -> Option<WorkerReply> {
         let (reply, task_digest) = match self {
+            Self::Skill(_) => return None,
             Self::Task(task) => (
                 WorkerReply {
                     wire_version: task.wire_version,
@@ -130,12 +136,7 @@ impl WorkerActivationReply {
             ),
             Self::Ordinary(reply) => (reply, None),
         };
-        if ready.kind != WorkerReplyKind::Ready
-            || reply.kind != WorkerReplyKind::Activated
-            || reply.wire_version != ready.wire_version
-            || reply.pid != ready.pid
-            || reply.binding != ready.binding
-        {
+        if !reply.confirms_ready(ready) {
             return None;
         }
         match (reply.wire_version, task_digest, expected_task_digest) {
@@ -144,6 +145,18 @@ impl WorkerActivationReply {
                 Some(reply)
             }
             _ => None,
+        }
+    }
+
+    /// Confirm V3 activation against both digests from the permit that was sent.
+    pub fn confirm_skill(
+        self,
+        ready: &WorkerReply,
+        expected: WorkerSkillDigests,
+    ) -> Option<WorkerReply> {
+        match self {
+            Self::Skill(reply) => reply.confirm(ready, expected),
+            Self::Task(_) | Self::Ordinary(_) => None,
         }
     }
 }

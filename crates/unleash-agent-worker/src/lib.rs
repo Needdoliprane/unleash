@@ -4,6 +4,9 @@
 mod skill;
 mod task;
 
+pub use skill::{
+    WorkerEntrySkill, WorkerSkillAcknowledgement, WorkerSkillDigests, WorkerSkillPermit,
+};
 pub use task::{WorkerActivationReply, WorkerTask, WorkerTaskAcknowledgement, WorkerTaskPermit};
 
 use std::fmt;
@@ -107,6 +110,16 @@ pub struct WorkerReply {
     pub pid: u32,
     /// Exact binding acknowledged by the child.
     pub binding: WorkerBinding,
+}
+
+impl WorkerReply {
+    fn confirms_ready(&self, ready: &Self) -> bool {
+        ready.kind == WorkerReplyKind::Ready
+            && self.kind == WorkerReplyKind::Activated
+            && self.wire_version == ready.wire_version
+            && self.pid == ready.pid
+            && self.binding == ready.binding
+    }
 }
 
 /// A result sent by the worker on its private channel after activation.
@@ -221,7 +234,7 @@ pub fn run_inherited_channel(
             )?;
         }
         WorkerWireVersion::V3 => {
-            let Some(permit) = skill::receive_permit(&mut reader)? else {
+            let Some(permit) = task::receive_permit::<WorkerSkillPermit>(&mut reader)? else {
                 return Ok(());
             };
             let acknowledgement = permit.acknowledge(reply)?;
