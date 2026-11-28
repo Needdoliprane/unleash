@@ -458,16 +458,15 @@ impl UnleashDaemon {
         let diagnostic_config = store_cfg.clone();
         let store_open_res = tokio::task::spawn_blocking(move || -> Result<_, DaemonError> {
             let boot_id = current_boot_identity()?.as_str().to_owned();
-            let uid = effective_uid();
-            store_cfg.owner_uid = uid;
+            store_cfg.owner_uid = effective_uid();
             store_cfg.boot_identity.clone_from(&boot_id);
             let opened = UnleashStore::open_classified(store_cfg);
-            Ok((opened, boot_id, uid))
+            Ok((opened, boot_id))
         })
         .await
         .map_err(|e| DaemonError::InvalidConfiguration(format!("Join error store open: {e}")))?;
 
-        let (opened, boot_id, uid) = store_open_res?;
+        let (opened, boot_id) = store_open_res?;
         let opened = match opened {
             Ok(opened) => opened,
             Err(unleash_store::StoreOpenFailure {
@@ -490,16 +489,7 @@ impl UnleashDaemon {
         };
 
         let store_init_res = tokio::task::spawn_blocking(move || -> Result<_, DaemonError> {
-            let local_principal = format!("uid:{uid}");
-            opened.register_principal(&local_principal, "user", &local_principal)?;
-            // Internal native observer. Facts bind this producer to the actual
-            // authority/epoch, fresh claim and resource lease in the writer.
-            for observer in [
-                unleash_store::CONNECT_OBSERVER_PRINCIPAL,
-                unleash_store::INVENTORY_OBSERVER_PRINCIPAL,
-            ] {
-                opened.register_principal(observer, "system", observer)?;
-            }
+            opened.initialize_daemon_principals()?;
             let new_inst = DaemonInstanceId::from_uuid(opened.config().id_generator.new_uuid());
             let (row, prev_mode, started_ev) =
                 enter_recovering_and_emit_event(&opened, &boot_id, new_inst)?;
