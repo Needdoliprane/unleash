@@ -298,14 +298,34 @@ pub(crate) fn registry_version(
     kind: &str,
     reference: &VersionRef,
 ) -> Result<RegistryVersion, StoreError> {
-    let requested_kind = reference.scope.as_ref().map(|scope| scope.kind.as_str());
-    let requested_owner = reference.scope.as_ref().and_then(RegistryScope::owner);
-    if reference.id.trim().is_empty()
-        || reference.version == 0
+    registry_version_by_coordinates(
+        conn,
+        project,
+        kind,
+        &reference.id,
+        u64::from(reference.version),
+        reference.scope.as_ref(),
+    )
+}
+
+pub(crate) fn registry_version_by_coordinates(
+    conn: &Connection,
+    project: ProjectId,
+    kind: &str,
+    entry_id: &str,
+    version: u64,
+    scope: Option<&RegistryScope>,
+) -> Result<RegistryVersion, StoreError> {
+    let requested_kind = scope.map(|scope| scope.kind.as_str());
+    let requested_owner = scope.and_then(RegistryScope::owner);
+    if entry_id.trim().is_empty()
+        || version == 0
         || (requested_kind.is_some() && requested_owner.is_none())
     {
         return Err(invalid("invalid registry version reference"));
     }
+    let version = i64::try_from(version)
+        .map_err(|_| invalid("registry version exceeds SQLite integer range"))?;
     let mut stmt = conn.prepare(
         "SELECT v.registry_version_id,v.content_hash,v.scope_kind,v.scope_owner_key
            FROM registry_versions v
@@ -324,8 +344,8 @@ pub(crate) fn registry_version(
         .query_map(
             params![
                 kind,
-                reference.id,
-                reference.version,
+                entry_id,
+                version,
                 project.to_string(),
                 requested_kind,
                 requested_owner
@@ -342,8 +362,7 @@ pub(crate) fn registry_version(
         .collect::<Result<Vec<_>, _>>()?;
     let [(id, hash, scope_kind, scope_owner)] = rows.as_slice() else {
         return Err(StoreError::EvidenceUnavailable(format!(
-            "no unique published {kind} version for {}",
-            reference.id
+            "no unique published {kind} version for {entry_id}"
         )));
     };
     Ok(RegistryVersion {

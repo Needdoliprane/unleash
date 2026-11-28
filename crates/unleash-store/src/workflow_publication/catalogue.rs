@@ -15,7 +15,7 @@ use unleash_protocol::{
 use crate::workflow_activation::push_workflow_children;
 use crate::workflow_run_plan::{
     RegistryScope, RegistryVersion, Role, VersionRef, read_document, registry_version,
-    require_reference,
+    registry_version_by_coordinates, require_reference,
 };
 use crate::workflow_validation_registry::{
     RegistryEntryKey, RegistryVersionKey, WorkflowValidationRegistryEntry,
@@ -73,7 +73,7 @@ impl RegistryKind {
 struct ManifestEntry {
     entry_kind: RegistryKind,
     entry_id: String,
-    version: u32,
+    version: u64,
     scope: RegistryScope,
     registry_version_id: String,
     content_hash: Sha256Digest,
@@ -114,7 +114,7 @@ impl Manifest {
         let mut matches = self.versions.iter().filter(|entry| {
             entry.entry_kind.as_str() == kind
                 && entry.entry_id == reference.id
-                && entry.version == reference.version
+                && entry.version == u64::from(reference.version)
                 && reference
                     .scope
                     .as_ref()
@@ -155,7 +155,7 @@ impl Manifest {
                     entry_kind: entry.entry_kind.as_str().to_owned(),
                     scope,
                     entry_id: RegistryEntryKey(entry.entry_id.clone()),
-                    version: u64::from(entry.version),
+                    version: entry.version,
                     registry_version_id: RegistryVersionKey(current.id),
                     content_hash: current.content_hash,
                 })
@@ -170,24 +170,23 @@ impl ManifestEntry {
         conn: &Connection,
         project: ProjectId,
     ) -> Result<RegistryVersion, StoreError> {
-        self.verify_version(
-            conn,
-            project,
-            &VersionRef {
-                id: self.entry_id.clone(),
-                version: self.version,
-                scope: Some(self.scope.clone()),
-            },
-        )
+        self.verify_version(conn, project, Some(&self.scope))
     }
 
     fn verify_version(
         &self,
         conn: &Connection,
         project: ProjectId,
-        reference: &VersionRef,
+        requested_scope: Option<&RegistryScope>,
     ) -> Result<RegistryVersion, StoreError> {
-        let current = registry_version(conn, project, self.entry_kind.as_str(), reference)?;
+        let current = registry_version_by_coordinates(
+            conn,
+            project,
+            self.entry_kind.as_str(),
+            &self.entry_id,
+            self.version,
+            requested_scope,
+        )?;
         if current.id != self.registry_version_id
             || current.content_hash != self.content_hash
             || current.scope != self.scope
@@ -229,7 +228,8 @@ struct ContractProfileIdentity {
 #[derive(Debug, Clone)]
 pub(super) struct PinnedDependency {
     entry: ManifestEntry,
-    reference: VersionRef,
+    // Une référence non qualifiée doit rester unique dans toutes les portées autorisées.
+    requested_scope: Option<RegistryScope>,
 }
 
 impl PinnedDependency {
@@ -239,7 +239,7 @@ impl PinnedDependency {
         project: ProjectId,
     ) -> Result<(), StoreError> {
         self.entry
-            .verify_version(conn, project, &self.reference)
+            .verify_version(conn, project, self.requested_scope.as_ref())
             .map(|_| ())
     }
 }
@@ -314,7 +314,7 @@ fn resolve_bindings(
         let document = Role::deserialize(&role_document)?;
         if document.schema_version != "unleash.role.v1"
             || document.id != entry.entry_id
-            || document.version != entry.version
+            || u64::from(document.version) != entry.version
             || document.scope != entry.scope
             || document.entry_skill.scope.is_none()
             || document.skills.as_slice() != std::slice::from_ref(&document.entry_skill)
@@ -333,7 +333,7 @@ fn resolve_bindings(
         let identity = SkillIdentity::deserialize(&skill_document)?;
         if identity.schema_version != "unleash.skill.v1"
             || identity.skill_id != skill.entry.entry_id
-            || identity.version != skill.entry.version
+            || u64::from(identity.version) != skill.entry.version
             || identity.scope != skill.entry.scope
         {
             return Err(unavailable_dependency());
@@ -420,14 +420,14 @@ fn select(
         .filter(|entry| {
             entry.entry_kind == kind
                 && entry.entry_id == reference.id
-                && entry.version == reference.version
+                && entry.version == u64::from(reference.version)
                 && entry.content_hash == current.content_hash
                 && entry.scope == current.scope
         })
         .ok_or_else(unavailable_dependency)?;
     Ok(PinnedDependency {
         entry: (**entry).clone(),
-        reference: reference.clone(),
+        requested_scope: reference.scope.clone(),
     })
 }
 
