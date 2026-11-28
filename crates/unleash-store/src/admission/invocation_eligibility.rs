@@ -916,7 +916,9 @@ impl ScheduledAssignmentInventories {
         snapshot: &mut ExecutionAdmissionSnapshot,
     ) -> Result<bool, StoreError> {
         if now < self.prepared_at {
-            return Err(super::invalid("horloge admission antérieure à la préparation"));
+            return Err(super::invalid(
+                "horloge admission antérieure à la préparation",
+            ));
         }
         let mut excluded = false;
         for candidate in &mut snapshot.queued {

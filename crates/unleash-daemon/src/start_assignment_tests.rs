@@ -2997,7 +2997,10 @@ async fn t_f003_005_daemon_turn_skips_unattested_assignment_for_ready_assignment
     };
     assert_eq!((first.unit, second.unit), (older_unit, ready_unit));
     assert_eq!(first.project_id, second.project_id);
-    assert_eq!((first.class, second.class), (AdmissionClass::Work, AdmissionClass::Work));
+    assert_eq!(
+        (first.class, second.class),
+        (AdmissionClass::Work, AdmissionClass::Work)
+    );
     assert!(first.queued_at.unwrap() < second.queued_at.unwrap());
     assert!(!snapshot.pool.admissions_frozen);
     assert_eq!(snapshot.pool.current_occupation, 0);
