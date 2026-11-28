@@ -120,7 +120,10 @@ fn connected_overview() -> TuiState {
             authority_generation: AuthorityGeneration::from_u128(LINEAGE),
         },
     );
-    apply_backend_update(&mut state, snapshot_with(&json!([mission("active", 4)]), 42));
+    apply_backend_update(
+        &mut state,
+        snapshot_with(&json!([mission("active", 4)]), 42),
+    );
     state
 }
 
