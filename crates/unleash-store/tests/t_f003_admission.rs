@@ -19,7 +19,8 @@ use unleash_store::{
     AdmissionCommit, AdmissionDecision, AdmissionEligibilityObservation, AdmissionOutcome,
     AdmissionUnit, AdmissionUrgency, AggregateKind, CommandMutation, CommitCommandRequest,
     EventAppendSpec, ExecutionCheckpointObservation, ExecutionPoolParams, FenceAssertion,
-    ReadEventsOutcome, StoreConfig, StoreError, UnleashStore, WriteCriticality,
+    ReadEventsOutcome, StoreConfig, StoreError, UnleashStore, WorkerProcessObservation,
+    WriteCriticality,
 };
 use unleash_testkit::local_test_dir;
 use uuid::Uuid;
@@ -182,6 +183,67 @@ fn t_f003_001_invocation_completion_requires_durable_output() {
         store.inspect_command_receipt(&actor, command),
         Err(StoreError::NotFound(_))
     ));
+    store.shutdown().unwrap();
+}
+
+#[test]
+fn t_f003_001_records_invocation_output_candidate() {
+    let dir = local_test_dir("f003-output-candidate").unwrap();
+    let store = UnleashStore::open(StoreConfig::new(dir.path())).unwrap();
+    let evidence = seed(&store, false);
+    let admitted = admit(&store, evidence, 1);
+    let attempt = admitted.attempt_id.unwrap();
+    let (preparation, manifest) = store.claim_invocation_worker(admitted).unwrap();
+    assert_eq!(preparation.attempt_id, attempt);
+    assert_eq!(Sha256Digest::from_bytes(&manifest), evidence);
+    let invocation = preparation.invocation_id;
+    let daemon = store.daemon_state().unwrap();
+    let identity = WorkerProcessObservation {
+        pid: 101,
+        owner_uid: daemon.owner_uid,
+        boot_identity: daemon.boot_identity,
+        start_identity: "synthetic-output-attempt".to_owned(),
+    };
+    let start = store
+        .commit_invocation_worker_running(preparation.clone(), identity.clone())
+        .unwrap();
+    assert_ne!(start, preparation.event_cursor);
+    let assert_running = |store: &UnleashStore| {
+        let (invocation_state, _, attempt_state) =
+            read_invocation_and_attempt(store, invocation, attempt);
+        assert_eq!(invocation_state, "running");
+        assert_eq!(attempt_state, "running");
+        assert_eq!(store.execution_pool_state(POOL).unwrap().current_occupation, 1);
+    };
+    assert_running(&store);
+
+    let output = " {\r\n  \"z\": \"été\",\r\n  \"a\": 1.0\r\n}\r\n".as_bytes();
+    let read_candidate =
+        |store: &UnleashStore| store.read_invocation_output_candidate(attempt).unwrap();
+    let record = |cursor, bytes: &[u8]| {
+        store.record_invocation_output_candidate(
+            preparation.clone(),
+            cursor,
+            identity.clone(),
+            bytes,
+        )
+    };
+
+    assert!(record(preparation.event_cursor, output).is_err());
+    assert_eq!(read_candidate(&store), None);
+    assert_eq!(
+        record(start, output).unwrap(),
+        Sha256Digest::from_bytes(output)
+    );
+    assert_eq!(read_candidate(&store).as_deref(), Some(output));
+    assert!(record(start, br#"{"a":2}"#).is_err());
+    assert_eq!(read_candidate(&store).as_deref(), Some(output));
+    assert_running(&store);
+
+    let store = store.restart_same_lineage().unwrap();
+    assert!(store.daemon_state().unwrap().daemon_epoch > daemon.daemon_epoch);
+    assert_eq!(read_candidate(&store).as_deref(), Some(output));
+    assert_running(&store);
     store.shutdown().unwrap();
 }
 
