@@ -470,3 +470,6 @@ async fn exchange_worker(
         .map_err(|_| WorkerLaunchError::Readiness)?;
     serde_json::from_slice(&payload).map_err(|_| WorkerLaunchError::Readiness)
 }
+
+#[cfg(test)]
+mod tests;
