@@ -486,10 +486,40 @@ fn assert_assignment_attestation(store: &UnleashStore, assignment: &AttestedAssi
     assert_eq!(proof["billable_effects"], json!([]));
 }
 
+fn admitted_assignment_evidence(
+    store: &UnleashStore,
+    assignment: &AttestedAssignment,
+    cursor: unleash_protocol::EventCursor,
+) -> Uuid {
+    let unleash_store::ReadEventsOutcome::Events { events, .. } = store
+        .read_events(
+            cursor.stream_id,
+            unleash_domain::Sequence::new(cursor.sequence.as_u64() - 1),
+            1,
+            None,
+        )
+        .unwrap()
+    else {
+        panic!("admission event missing");
+    };
+    let [event] = events.as_slice() else {
+        panic!("one admission event required")
+    };
+    assert_eq!(event.event_type, "InvocationAdmitted");
+    assert_eq!(event.aggregate_id, assignment.invocation.as_uuid());
+    let evidence = event.payload["eligibility_evidence_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_assignment_attestation(store, assignment, evidence);
+    evidence
+}
+
 #[tokio::test]
 async fn t_f003_005_independent_assignments_remain_eligible_with_their_own_attestations() {
     use crate::execution_scheduler::{ExecutionSchedulingInputs, schedule_invocation_execution};
-    use unleash_store::{AdmissionOutcome, AdmissionUnit, ReadEventsOutcome};
+    use unleash_store::{AdmissionOutcome, AdmissionUnit};
 
     let clock = ManualClock::default();
     let (mut route, companion) = assignment_route(Some(clock.clone())).await;
@@ -528,29 +558,7 @@ async fn t_f003_005_independent_assignments_remain_eligible_with_their_own_attes
                 AdmissionUnit::Invocation(expected.invocation),
                 "a newer independent assignment must not displace the older eligible assignment"
             );
-            let cursor = commit.event_cursor;
-            let ReadEventsOutcome::Events { events, .. } = store
-                .read_events(
-                    cursor.stream_id,
-                    unleash_domain::Sequence::new(cursor.sequence.as_u64() - 1),
-                    1,
-                    None,
-                )
-                .unwrap()
-            else {
-                panic!("admission event missing");
-            };
-            let [event] = events.as_slice() else {
-                panic!("one admission event required")
-            };
-            assert_eq!(event.event_type, "InvocationAdmitted");
-            assert_eq!(event.aggregate_id, expected.invocation.as_uuid());
-            let evidence = event.payload["eligibility_evidence_id"]
-                .as_str()
-                .unwrap()
-                .parse()
-                .unwrap();
-            assert_assignment_attestation(&store, expected, evidence);
+            admitted_assignment_evidence(&store, expected, commit.event_cursor);
         }
     })
     .await;
@@ -558,6 +566,55 @@ async fn t_f003_005_independent_assignments_remain_eligible_with_their_own_attes
     route
         .daemon
         .shutdown_graceful("finish assignment pair")
+        .await
+        .unwrap();
+    result.unwrap();
+}
+
+#[tokio::test]
+async fn t_f003_005_queued_assignment_renews_its_expired_attestation_before_admission() {
+    use crate::execution_scheduler::{ExecutionSchedulingInputs, schedule_invocation_execution};
+    use unleash_store::{AdmissionOutcome, AdmissionUnit};
+
+    let clock = ManualClock::default();
+    let (mut route, _) = assignment_route(Some(clock.clone())).await;
+    publish_pair_policy(&mut route).await;
+    let command = route.assign.clone();
+    let assignment = assign_and_wait_for_attestation(&mut route, &command).await;
+    clock.advance_ms(60_001);
+    let store = Arc::clone(&route.daemon.test_runtime_state().store);
+    let result = tokio::task::spawn_blocking(move || {
+        let pool = store.global_execution_pool_id().unwrap();
+        let unit = AdmissionUnit::Invocation(assignment.invocation);
+        let snapshot = store.execution_admission_snapshot(pool).unwrap();
+        let queued = snapshot
+            .queued
+            .iter()
+            .find(|entry| entry.unit == unit)
+            .unwrap();
+        assert_eq!(
+            queued.eligibility_evidence, None,
+            "the original evidence expired"
+        );
+        let mut inputs = ExecutionSchedulingInputs::default();
+        inputs.budgets.insert(unit, Vec::new());
+        let (outcome, decision) =
+            schedule_invocation_execution(&store, pool, snapshot.token, inputs).unwrap();
+        let AdmissionOutcome::Admitted(commit) = outcome else {
+            panic!("the waiting assignment must be reobserved before admission: {decision:?}")
+        };
+        assert_eq!(commit.unit, unit);
+        let renewed = admitted_assignment_evidence(&store, &assignment, commit.event_cursor);
+        assert_ne!(
+            renewed, assignment.evidence,
+            "an expired ID cannot be reused"
+        );
+    })
+    .await;
+    drop(route.client);
+    route
+        .daemon
+        .shutdown_graceful("finish expired assignment")
         .await
         .unwrap();
     result.unwrap();
