@@ -30,7 +30,7 @@ pub struct RecoveryProcessRow {
     pub boot_identity: Option<String>,
     /// Identité de lancement du processus enregistrée, si disponible.
     pub start_identity: Option<String>,
-    /// UID enregistré sous sa représentation SQLite.
+    /// UID enregistré, conservé sous sa forme signée.
     pub owner_uid: i64,
 }
 
