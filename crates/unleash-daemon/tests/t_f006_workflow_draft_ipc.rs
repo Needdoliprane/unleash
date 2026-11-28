@@ -1477,18 +1477,20 @@ async fn t_f006_007_validation_persists_valid_report_and_normalized_object() {
     let normalized_digest = Sha256Digest::from_bytes(&canonical);
     assert_ne!(draft_digest, normalized_digest);
 
-    let (daemon, mut client) = start(DaemonConfig {
+    let config = DaemonConfig {
         data_root: Some(data.path().to_path_buf()),
         rendezvous_dir: Some(rendezvous.path().to_path_buf()),
         ..DaemonConfig::default()
-    })
-    .await;
+    };
+    let (daemon, mut client) = start(config.clone()).await;
+    let authority = client.hello().authority_generation;
+    let epoch = client.hello().daemon_epoch;
     let draft = create_validation_text_draft(&mut client, project, &draft_text).await;
     let mut validate: CommandEnvelope = serde_json::from_str(include_str!(
         "../../../.claude/examples/ipc-validate-workflow-draft.json"
     ))
     .unwrap();
-    validate.authority_generation = client.hello().authority_generation;
+    validate.authority_generation = authority;
     validate.project_id = Some(project);
     validate.payload = serde_json::from_value(json!({
         "draft_id": draft.aggregate_id,
@@ -1529,8 +1531,9 @@ async fn t_f006_007_validation_persists_valid_report_and_normalized_object() {
         .unwrap();
     drop(daemon);
     let reference = report.catalogue_snapshot_ref;
+    let original_report = report.clone();
     let (normalized, manifest_bytes) = tokio::task::spawn_blocking(move || {
-        reopen_and_read_validated_workflow(store_config, &report, &publication)
+        reopen_and_read_validated_workflow(store_config, &original_report, &publication)
     })
     .await
     .unwrap();
@@ -1543,6 +1546,53 @@ async fn t_f006_007_validation_persists_valid_report_and_normalized_object() {
             "Couple durable {revision} / {digest} absent du manifeste {manifest}"
         );
     }
+
+    let (daemon, mut client) = start(config).await;
+    assert_eq!(client.hello().authority_generation, authority);
+    assert!(client.hello().daemon_epoch > epoch);
+    assert_revalidation_reuses_retained_catalogue(&mut client, validate, &report).await;
+    drop(client);
+    daemon
+        .shutdown_graceful("F006 catalogue réutilisé")
+        .await
+        .unwrap();
+}
+
+#[expect(
+    clippy::unwrap_used,
+    reason = "Le témoin exige deux rapports lisibles après réutilisation du catalogue"
+)]
+async fn assert_revalidation_reuses_retained_catalogue(
+    client: &mut UnleashClient,
+    mut validate: CommandEnvelope,
+    report: &WorkflowValidationProjection,
+) {
+    validate.request_id = RequestId::from_u128(0x6743);
+    validate.command_id = CommandId::from_u128(0x6744);
+    validate.aggregate_id = uuid::Uuid::from_u128(0x6745);
+    validate.payload = serde_json::from_value(json!({
+        "draft_id": report.draft_id,
+        "draft_revision": report.draft_revision,
+        "catalogue_snapshot_ref": report.catalogue_snapshot_ref,
+    }))
+    .unwrap();
+
+    let query = validation_report_query(report.project_id, validate.aggregate_id, 0x6746);
+    let response = validate_and_read_report(client, &validate, &query).await;
+    let repeated: WorkflowValidationProjection = serde_json::from_value(response.result).unwrap();
+    assert_eq!(
+        repeated,
+        WorkflowValidationProjection {
+            validation_report_id: validate.aggregate_id,
+            ..report.clone()
+        }
+    );
+
+    let original_query =
+        validation_report_query(report.project_id, report.validation_report_id, 0x6747);
+    let original = client.query(&original_query).await.unwrap();
+    let retained: WorkflowValidationProjection = serde_json::from_value(original.result).unwrap();
+    assert_eq!(&retained, report);
 }
 
 const PUBLICATION_RACE_RUN: RunId = RunId::from_u128(0x67a1);
