@@ -12,19 +12,21 @@
 //!   propriétaire des flux et du code de sortie.
 
 use std::collections::{HashSet, VecDeque, hash_map::RandomState};
-use std::io::{self, ErrorKind};
-use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
+use std::fs::File;
+use std::io::{self, ErrorKind, Write};
+use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use clap::{Args, Subcommand};
-use rustix::fs::{FileType, OFlags, fcntl_getfl, fcntl_setfl, fstat};
+use rustix::fs::{FileType, fstat};
 use serde_json::{Map, Value, json};
 use thiserror::Error;
-use tokio::io::unix::AsyncFd;
-use tokio::io::{AsyncReadExt, AsyncWriteExt, Interest, Stderr, Stdout, stderr, stdout};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, Stderr, Stdout, stderr, stdout};
 use tokio::signal::unix::{Signal, SignalKind, signal};
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 use unleash_client::{ClientConfig, ClientError, UnleashClient};
 use unleash_domain::{AuthorityGeneration, CommandId, ProjectId, RequestId, Revision};
@@ -39,6 +41,8 @@ use crate::{Cli, Commands, next_uuid, resolve_socket_path};
 
 /// Taille de lot demandée à `SubscribeEvents`.
 const WATCH_BATCH_LIMIT: u32 = 128;
+/// Borne chaque écriture native avant de vérifier de nouveau si la ligne est attendue.
+const WATCH_WRITE_BYTES: usize = 16 * 1024;
 /// Fenêtre de déduplication des identifiants d'événements déjà rendus.
 const DEDUPLICATION_WINDOW: usize = 4096;
 /// Intervalle entre deux inspections de reçu pendant `--wait`.
@@ -234,61 +238,71 @@ fn failure(error: &OpError, context: &Context) -> Value {
     Value::Object(fields)
 }
 
-/// Descripteur de sortie surveillé par `watch`, avec restauration du flag qu'il a posé.
+struct WatchLine {
+    bytes: Vec<u8>,
+    completed: oneshot::Sender<io::Result<()>>,
+}
+
+/// Écrivain du processus CLI pour un pipe ou socket hérité. Une ligne attend son accusé
+/// d'écriture avant la suivante.
 struct WatchStdout {
-    descriptor: OwnedFd,
-    restore_blocking: bool,
+    requests: mpsc::Sender<WatchLine>,
+    worker: JoinHandle<()>,
 }
 
 impl WatchStdout {
-    fn open() -> io::Result<Option<AsyncFd<Self>>> {
+    fn open() -> io::Result<Option<Self>> {
         let descriptor = io::stdout().as_fd().try_clone_to_owned()?;
         let file_type = FileType::from_raw_mode(fstat(&descriptor)?.st_mode);
         if !matches!(file_type, FileType::Fifo | FileType::Socket) {
             return Ok(None);
         }
 
-        let flags = fcntl_getfl(&descriptor)?;
-        let restore_blocking = !flags.contains(OFlags::NONBLOCK);
-        if restore_blocking {
-            fcntl_setfl(&descriptor, flags | OFlags::NONBLOCK)?;
+        let (requests, mut lines) = mpsc::channel::<WatchLine>(1);
+        let worker = thread::Builder::new()
+            .name(String::from("unleash-watch-stdout"))
+            .spawn(move || {
+                let mut output = File::from(descriptor);
+                while let Some(line) = lines.blocking_recv() {
+                    let result = write_watch_line(&mut output, &line);
+                    if line.completed.send(result).is_err() {
+                        break;
+                    }
+                }
+            })?;
+        Ok(Some(Self { requests, worker }))
+    }
+
+    async fn write(&mut self, bytes: Vec<u8>) -> io::Result<()> {
+        let (completed, response) = oneshot::channel();
+        self.requests
+            .send(WatchLine { bytes, completed })
+            .await
+            .map_err(|_| io::Error::other("écrivain de watch arrêté"))?;
+        response
+            .await
+            .map_err(|_| io::Error::other("écriture de la ligne de watch non confirmée"))?
+    }
+
+    async fn finish(self, interrupted: bool) {
+        let Self { requests, worker } = self;
+        drop(requests);
+        if !interrupted {
+            let _ = tokio::task::spawn_blocking(move || worker.join()).await;
         }
-        AsyncFd::with_interest(
-            Self {
-                descriptor,
-                restore_blocking,
-            },
-            Interest::WRITABLE,
-        )
-        .map(Some)
+        // À l'interruption, le binaire quitte. Le processus possède l'appel système
+        // éventuellement encore bloqué, et la file fermée interdit une nouvelle ligne.
     }
 }
 
-impl AsRawFd for WatchStdout {
-    fn as_raw_fd(&self) -> RawFd {
-        self.descriptor.as_raw_fd()
-    }
-}
-
-impl Drop for WatchStdout {
-    fn drop(&mut self) {
-        // Le duplicata partage les flags de stdout avec le descripteur d'origine.
-        if self.restore_blocking
-            && let Ok(flags) = fcntl_getfl(&self.descriptor)
-        {
-            let _ = fcntl_setfl(&self.descriptor, flags & !OFlags::NONBLOCK);
-        }
-    }
-}
-
-async fn write_watch_line(out: &AsyncFd<WatchStdout>, mut remaining: &[u8]) -> io::Result<()> {
+fn write_watch_line(out: &mut File, line: &WatchLine) -> io::Result<()> {
+    let mut remaining = line.bytes.as_slice();
     while !remaining.is_empty() {
-        let written = out
-            .async_io(Interest::WRITABLE, |fd| {
-                rustix::io::write(&fd.descriptor, remaining).map_err(io::Error::from)
-            })
-            .await;
-        match written {
+        if line.completed.is_closed() {
+            return Err(ErrorKind::Interrupted.into());
+        }
+        let (chunk, _) = remaining.split_at(remaining.len().min(WATCH_WRITE_BYTES));
+        match out.write(chunk) {
             Ok(0) => return Err(ErrorKind::WriteZero.into()),
             Ok(count) => remaining = remaining.split_at(count).1,
             Err(error) if error.kind() == ErrorKind::Interrupted => {}
@@ -300,7 +314,7 @@ async fn write_watch_line(out: &AsyncFd<WatchStdout>, mut remaining: &[u8]) -> i
 
 enum DataOutput {
     Standard(Stdout),
-    Watch(AsyncFd<WatchStdout>),
+    Watch(WatchStdout),
 }
 
 /// Flux d'une exécution : données sur `out`, diagnostics sur `err`.
@@ -319,7 +333,7 @@ impl Streams {
                 Ok(()) => out.flush().await,
                 Err(error) => Err(error),
             },
-            DataOutput::Watch(out) => write_watch_line(out, &line).await,
+            DataOutput::Watch(out) => out.write(line).await,
         };
         written.map_err(|error| match error.kind() {
             ErrorKind::BrokenPipe => OpError::ConsumerClosed,
@@ -453,14 +467,19 @@ pub async fn delegate(cli: &Cli) -> Option<ExitCode> {
         &mut context,
     )
     .await;
-    Some(match outcome {
+    let watch_interrupted = matches!(&outcome, Ok(OpExit::Success));
+    let exit = match outcome {
         Ok(code) => code.into(),
         Err(OpError::ConsumerClosed) => OpExit::Success.into(),
         Err(error) => {
             streams.diagnostic(&failure(&error, &context)).await;
             error.exit().into()
         }
-    })
+    };
+    if let DataOutput::Watch(stdout) = streams.out {
+        stdout.finish(watch_interrupted).await;
+    }
+    Some(exit)
 }
 
 async fn resolve_socket(explicit: Option<&Path>) -> Result<PathBuf, OpError> {
@@ -920,6 +939,7 @@ async fn watch(
     let mut terminate = signal(SignalKind::terminate()).ok();
     let started = Value::Object(head("started", cursor));
     tokio::select! {
+        biased;
         result = streams.data(&started) => result?,
         name = watch_signal(&mut interrupt, &mut terminate), if interruptible_output => {
             return Ok(interrupted(streams, cursor, name).await);
@@ -935,6 +955,7 @@ async fn watch(
             }
         };
         let result = tokio::select! {
+            biased;
             result = on_frame(frame, &mut cursor, &mut seen, streams) => result?,
             name = watch_signal(&mut interrupt, &mut terminate), if interruptible_output => {
                 return Ok(interrupted(streams, cursor, name).await);
