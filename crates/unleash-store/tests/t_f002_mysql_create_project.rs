@@ -8,6 +8,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde_json::Value;
 use sqlx::mysql::{MySqlConnectOptions, MySqlSslMode};
@@ -18,7 +19,7 @@ use unleash_domain::{
 };
 use unleash_protocol::{
     CommandEnvelope, EventCausation, EventCausationKind, EventCursor, EventEnvelope, LineageStatus,
-    ProtocolVersion, ReceiptState, Sensitivity,
+    ProtocolVersion, ReasonCode, ReceiptState, Sensitivity,
 };
 use unleash_store::mysql::MySqlProjectStore;
 use unleash_store::{
@@ -284,6 +285,210 @@ async fn t_f002_mysql_store_rejects_parallel_writer() {
         original_journal
     );
     successor.shutdown().await.unwrap();
+}
+
+/// T-F002-005 / AC-F002-005 / REQ-PERSIST-005.
+#[tokio::test]
+#[ignore = "requires an empty, disposable TLS-enabled MySQL 8.4 fixture"]
+async fn t_f002_mysql_initializes_and_reopens_current_schema() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let (options, mut fixture, mut store) = open_empty_schema_fixture().await;
+        let tables = schema_tables(&mut fixture).await;
+        let (version, digest, writer_epoch) = schema_identity(&mut fixture).await;
+        let state = store.daemon_state().await.unwrap();
+        let request = project_request(state.authority_generation, 30, "Current schema project");
+        let project = request.envelope.project_id.unwrap();
+        let CommitOutcome::Committed(receipt) = store.commit_command(request.clone()).await.unwrap()
+        else {
+            panic!("expected a committed project before reopening the current schema");
+        };
+        store.shutdown().await.unwrap();
+
+        let mut reopened = MySqlProjectStore::connect(options, Arc::new(NoopCutpointObserver))
+            .await
+            .unwrap();
+        let reopened_tables = schema_tables(&mut fixture).await;
+        let reopened_identity = schema_identity(&mut fixture).await;
+        let reopened_state = reopened.daemon_state().await.unwrap();
+        let inspection = reopened
+            .inspect_command_receipt(&request.actor_id, request.envelope.command_id)
+            .await
+            .unwrap();
+        let snapshot = reopened.get_project_snapshot(project).await.unwrap();
+        reopened.shutdown().await.unwrap();
+        fixture.close().await.unwrap();
+
+        assert_eq!(
+            tables,
+            [
+                "actions",
+                "budget_accounts",
+                "budget_reservations",
+                "command_receipts",
+                "events",
+                "mysql_project_ledger",
+                "principals",
+                "projects",
+                "resource_fences",
+                "resource_leases",
+            ],
+            "fresh MySQL schemas must contain only current tables and no migration journal"
+        );
+        assert_eq!(reopened_tables, tables);
+        assert_eq!(version, 6);
+        assert_eq!(
+            digest,
+            Sha256Digest::from_bytes(include_bytes!("../src/mysql/schema.sql")).as_prefixed_str()
+        );
+        assert_eq!(
+            reopened_identity,
+            (version, digest, writer_epoch.checked_add(1).unwrap())
+        );
+        assert_eq!(reopened_state, state);
+        let ReceiptInspectionOutcome::Full(inspection) = inspection else {
+            panic!("expected the retained receipt from the original schema");
+        };
+        assert_eq!(inspection.lineage_status, LineageStatus::Current);
+        assert_eq!(inspection.authority_generation, state.authority_generation);
+        assert_eq!(inspection.receipt, receipt);
+        assert_eq!(snapshot.value.name, "Current schema project");
+        assert_eq!(snapshot.value.revision, receipt.new_revision);
+        assert_eq!(snapshot.cursor, receipt.event_cursor);
+    })
+    .await
+    .unwrap_or_else(|_| panic!("current schema initialization and reopen timed out"));
+}
+
+/// T-F002-005 / AC-F002-005 / REQ-PERSIST-005.
+#[tokio::test]
+#[ignore = "requires an empty, disposable TLS-enabled MySQL 8.4 fixture"]
+async fn t_f002_mysql_refuses_divergent_schema_without_writes() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let (options, mut fixture, mut store) = open_empty_schema_fixture().await;
+        let lineage = store.active_authority_generation().await.unwrap();
+        let request = project_request(lineage, 31, "Retained on schema refusal");
+        assert!(matches!(
+            store.commit_command(request).await.unwrap(),
+            CommitOutcome::Committed(_)
+        ));
+        store.shutdown().await.unwrap();
+
+        let (_, digest, _) = schema_identity(&mut fixture).await;
+        let foreign = Sha256Digest::from_bytes(b"foreign fixture schema").as_prefixed_str();
+        replace_fixture_digest(&mut fixture, &digest, &foreign).await;
+        assert_schema_refused_without_writes(&options, &mut fixture).await;
+        replace_fixture_digest(&mut fixture, &foreign, &digest).await;
+
+        sqlx::raw_sql("RENAME TABLE budget_reservations TO fixture_reservations")
+            .execute(&mut fixture)
+            .await
+            .unwrap();
+        assert_schema_refused_without_writes(&options, &mut fixture).await;
+        sqlx::raw_sql("RENAME TABLE fixture_reservations TO budget_reservations")
+            .execute(&mut fixture)
+            .await
+            .unwrap();
+
+        sqlx::raw_sql("ALTER TABLE projects ADD COLUMN fixture_note BIGINT NOT NULL DEFAULT 17")
+            .execute(&mut fixture)
+            .await
+            .unwrap();
+        assert_schema_refused_without_writes(&options, &mut fixture).await;
+        let notes: Vec<i64> = sqlx::query_scalar("SELECT fixture_note FROM projects")
+            .fetch_all(&mut fixture)
+            .await
+            .unwrap();
+        assert_eq!(notes, [17]);
+        fixture.close().await.unwrap();
+    })
+    .await
+    .unwrap_or_else(|_| panic!("divergent schema refusal timed out"));
+}
+
+async fn open_empty_schema_fixture() -> (MySqlConnectOptions, MySqlConnection, MySqlProjectStore) {
+    let options = fixture_options();
+    let mut fixture = MySqlConnection::connect_with(&options)
+        .await
+        .unwrap_or_else(|_| panic!("failed to open the schema fixture observer"));
+    assert!(
+        schema_tables(&mut fixture).await.is_empty(),
+        "the schema fixture must start empty"
+    );
+    let store = MySqlProjectStore::connect(options.clone(), Arc::new(NoopCutpointObserver))
+        .await
+        .unwrap();
+    (options, fixture, store)
+}
+
+async fn schema_tables(fixture: &mut MySqlConnection) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT TABLE_NAME FROM information_schema.TABLES
+         WHERE TABLE_SCHEMA = DATABASE() ORDER BY BINARY TABLE_NAME",
+    )
+    .fetch_all(fixture)
+    .await
+    .unwrap()
+}
+
+async fn schema_identity(fixture: &mut MySqlConnection) -> (i64, String, u64) {
+    sqlx::query_as(
+        "SELECT schema_version, schema_digest, writer_epoch FROM mysql_project_ledger WHERE singleton = 1",
+    )
+    .fetch_one(fixture)
+    .await
+    .unwrap()
+}
+
+async fn replace_fixture_digest(fixture: &mut MySqlConnection, from: &str, to: &str) {
+    let changed = sqlx::query(
+        "UPDATE mysql_project_ledger SET schema_digest = ? WHERE singleton = 1 AND schema_digest = ?",
+    )
+    .bind(to)
+    .bind(from)
+    .execute(fixture)
+    .await
+    .unwrap();
+    assert_eq!(changed.rows_affected(), 1);
+}
+
+async fn assert_schema_refused_without_writes(
+    options: &MySqlConnectOptions,
+    fixture: &mut MySqlConnection,
+) {
+    let tables = schema_tables(fixture).await;
+    let identity = schema_identity(fixture).await;
+    let rows = retained_schema_fixture_rows(fixture).await;
+    assert_eq!(rows.len(), 1);
+    let refusal = match MySqlProjectStore::connect(options.clone(), Arc::new(NoopCutpointObserver))
+        .await
+    {
+        Ok(unexpected) => {
+            unexpected.shutdown().await.unwrap();
+            panic!("the incompatible MySQL schema admitted a writer");
+        }
+        Err(error) => error,
+    };
+    assert_eq!(refusal.reason_code(), Some(ReasonCode::InvariantViolation));
+    assert_eq!(schema_tables(fixture).await, tables);
+    assert_eq!(schema_identity(fixture).await, identity);
+    assert_eq!(retained_schema_fixture_rows(fixture).await, rows);
+}
+
+async fn retained_schema_fixture_rows(
+    fixture: &mut MySqlConnection,
+) -> Vec<(String, String, u64, String, String, String)> {
+    sqlx::query_as(
+        "SELECT l.authority_generation, l.stream_id, l.last_sequence,
+                p.name, r.response_json, e.envelope_json
+         FROM mysql_project_ledger l
+         JOIN events e ON e.stream_id = l.stream_id
+         JOIN command_receipts r ON r.receipt_id = e.causation_receipt_id
+         JOIN projects p ON p.project_id = e.project_id
+         WHERE l.singleton = 1 ORDER BY e.sequence_number",
+    )
+    .fetch_all(fixture)
+    .await
+    .unwrap()
 }
 
 /// T-F002-001 / AC-F002-001 / REQ-PERSIST-001.
