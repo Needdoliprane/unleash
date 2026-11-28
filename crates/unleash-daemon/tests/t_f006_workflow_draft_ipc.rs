@@ -28,7 +28,7 @@ use unleash_protocol::workflow_validation::{
 use unleash_protocol::{
     ClientKind, CommandEnvelope, CommandReceipt, ErrorCode, EventCausationKind, ProtocolVersion,
     QueryEnvelope, QueryResponse, ReasonCode, ReceiptState, Sensitivity,
-    WorkflowValidationProjection, canonicalize_to_vec,
+    WorkflowValidationProjection, canonical_sha256, canonicalize_to_vec,
 };
 use unleash_store::{
     AggregateKind, CommandMutation, CommitCommandRequest, EventAppendSpec, PrepareObjectRequest,
@@ -891,25 +891,50 @@ async fn t_f006_validation_compiles_against_published_catalogue() {
 
 #[expect(
     clippy::unwrap_used,
-    reason = "Le catalogue nominal doit contenir les deux versions exactes publiées"
+    reason = "Le profil et la règle de la fixture doivent être canoniques"
 )]
-fn prepare_zero_capability_catalogue(
-    config: StoreConfig,
-) -> (ProjectId, [(&'static str, Sha256Digest); 2]) {
-    let actor = ActorId::new(format!("uid:{}", effective_uid())).unwrap();
-    let principal = actor.to_string();
-    let (fixture, command, _) = workflow_run::prepare(config, actor, AgentLevel::N, |_, _, _| {});
-    let project = command.project_id.unwrap();
-    let owner = project.to_string();
+fn local_contract_fixture(input: &Value, output: &Value) -> (Value, Value) {
+    let rule = json!({
+        "id": "output-shape",
+        "validator": "json_schema",
+        "phase": "completion",
+        "severity": "required",
+        "on_unknown": "block",
+        "parameters": {"target": "output"},
+    });
+    let sha256 = |value: &Value| canonical_sha256(value).unwrap().hex();
+    let profile = json!({
+        "schema_version": "unleash.contract-profile.v1",
+        "profile_id": "contract.fixture",
+        "version": 2,
+        "canonicalization": "RFC8785",
+        "input_schema_sha256": sha256(input),
+        "output_schema_sha256": sha256(output),
+        "required_rules": [{"id": "output-shape", "sha256": sha256(&rule)}],
+        "allowed_extension_validators": [],
+        "execution_versions": {
+            "compiler": {"id": "workflow-compiler", "version": 1},
+            "evaluator": {"id": "contract-evaluator", "version": 1},
+            "validator_catalog": {"id": "validator-catalog", "version": 2},
+        },
+    });
+    let contract = json!({"contract_id": "contract.fixture", "version": 2, "rules": [rule]});
+    (contract, profile)
+}
+
+fn local_role_fixture(project: ProjectId, principal: &str) -> Value {
     let scope = json!({"kind": "project", "owner_id": project});
     let skill_ref = json!({"id": "skill.fixture", "version": 2, "scope": scope});
-    let contract_ref = json!({"id": "contract.fixture", "version": 1, "scope": scope});
-    let role = json!({
+    let contract_ref = json!({"id": "contract.fixture", "version": 2, "scope": scope});
+    json!({
         "schema_version": "unleash.role.v1",
         "role_id": "role.fixture",
         "version": 2,
+        "name": "Validation locale",
         "level": "N",
         "scope": scope,
+        "objective": "Décrire une tâche locale sans outil requis",
+        "responsibilities": ["Produire une sortie structurée"],
         "entry_skill": skill_ref,
         "skills": [skill_ref],
         "contracts": [contract_ref],
@@ -919,33 +944,85 @@ fn prepare_zero_capability_catalogue(
             "fallback_allowed": false
         },
         "requested_capabilities": [],
+        "permission_constraints": {
+            "max_scope_kind": "project",
+            "allow_cross_repository": false,
+            "allow_delegation": false
+        },
+        "context_policy": {
+            "allowed_sources": ["mission"],
+            "max_input_tokens": 4096,
+            "include_private_reasoning": false
+        },
+        "scope_policy": {
+            "assignment_required": true,
+            "paths_mode": "explicit",
+            "worktree_required": false
+        },
+        "provenance": {
+            "author": principal,
+            "discovery_receipt_id": "role-v2-discovery",
+            "derived_from": []
+        },
+    })
+}
+
+#[expect(
+    clippy::unwrap_used,
+    reason = "Le catalogue nominal doit contenir les versions exactes publiées"
+)]
+fn prepare_zero_capability_catalogue(
+    config: StoreConfig,
+) -> (ProjectId, [(&'static str, Sha256Digest); 3]) {
+    let actor = ActorId::new(format!("uid:{}", effective_uid())).unwrap();
+    let principal = actor.to_string();
+    let (fixture, command, _) = workflow_run::prepare(config, actor, AgentLevel::N, |_, _, _| {});
+    let project = command.project_id.unwrap();
+    let owner = project.to_string();
+    let scope = json!({"kind": "project", "owner_id": project});
+    let role = local_role_fixture(project, &principal);
+    let input_schema = json!({
+        "type": "object",
+        "required": ["change_request", "base_snapshot"],
+        "properties": {
+            "change_request": {"type": "string"},
+            "base_snapshot": {"type": "string"}
+        },
     });
+    let output_schema = json!({
+        "type": "object",
+        "required": ["ok"],
+        "properties": {"ok": {"type": "boolean"}},
+    });
+    let (contract, profile) = local_contract_fixture(&input_schema, &output_schema);
     let skill = json!({
         "schema_version": "unleash.skill.v1",
         "skill_id": "skill.fixture",
         "version": 2,
+        "name": "Forme de sortie locale",
+        "description": "Fixture de résultat structuré",
         "scope": scope,
-        "contract_profile": contract_ref,
-        "input_schema": {
-            "type": "object",
-            "required": ["change_request", "base_snapshot"],
-            "properties": {
-                "change_request": {"type": "string"},
-                "base_snapshot": {"type": "string"}
-            }
-        },
-        "output_schema": {
-            "type": "object",
-            "required": ["ok"],
-            "properties": {"ok": {"type": "boolean"}}
-        },
+        "instructions": "Produire le booléen demandé par le contrat",
+        "input_schema": input_schema,
+        "output_schema": output_schema,
+        "contract": contract,
         "requested_capabilities": [],
         "tools": [],
+        "resources": [],
         "acl": {"read_scopes": ["project"], "requested_grants": []},
+        "provenance": {
+            "author": principal,
+            "source_uri": null,
+            "license": "Apache-2.0",
+            "discovery_receipt_id": "skill-v2-discovery",
+            "derived_from": []
+        },
+        "evaluation_policy": {"required_checks": ["schema"], "judge_policy": "none"},
     });
     let versions = [
         ("role", "role.fixture", "role-v2", role),
         ("skill", "skill.fixture", "skill-v2", skill),
+        ("contract", "contract.fixture", "contract-v2", profile),
     ]
     .map(|(kind, id, revision, document)| {
         let digest = workflow_run::publish_scoped_fixture_version(
