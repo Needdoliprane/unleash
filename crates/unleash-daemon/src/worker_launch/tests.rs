@@ -576,7 +576,10 @@ fn prepare_skill_activation(
     let assign = publish_skill_task_bundle(&fixture, &caller);
     let admission = assign_and_admit_task(&fixture, assign, caller.clone());
 
-    skill.as_object_mut().unwrap().insert("version".into(), json!(2));
+    skill
+        .as_object_mut()
+        .unwrap()
+        .insert("version".into(), json!(2));
     let later_hash = workflow_run::publish_scoped_fixture_version(
         &fixture,
         caller.actor_id.as_str(),
@@ -793,7 +796,9 @@ fn register_later_task_definition(fixture: &Fixture) {
         .read_verified_object_bytes(fixture.plan.definition_hash)
         .unwrap();
     let mut v2: Value = serde_json::from_slice(&v1).unwrap();
-    v2.as_object_mut().unwrap().insert("version".into(), json!(2));
+    v2.as_object_mut()
+        .unwrap()
+        .insert("version".into(), json!(2));
     *v2.pointer_mut("/body/steps/0/inputs/base_snapshot")
         .unwrap() = json!("fixture-snapshot-v2");
     let bytes = canonicalize_to_vec(&v2).unwrap();

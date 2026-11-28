@@ -250,17 +250,17 @@ async fn handle_client_connection(mut stream: UnixStream, backend: SocketBackend
 
     let access = backend.access();
     loop {
-        let frame = match read_frame_until_shutdown(&mut stream, &access.accepting, &access.shutdown)
-            .await
-        {
-            Ok(Some(bytes)) => bytes,
-            Ok(None) => break,
-            Err(ipc_err) => {
-                let _ = write_json_frame_timeout(&mut stream, &ipc_err, RESPONSE_WRITE_TIMEOUT)
-                    .await;
-                break;
-            }
-        };
+        let frame =
+            match read_frame_until_shutdown(&mut stream, &access.accepting, &access.shutdown).await
+            {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => break,
+                Err(ipc_err) => {
+                    let _ = write_json_frame_timeout(&mut stream, &ipc_err, RESPONSE_WRITE_TIMEOUT)
+                        .await;
+                    break;
+                }
+            };
 
         if !dispatch_incoming_frame(&mut stream, &backend, &session, &frame).await {
             return;
@@ -915,8 +915,11 @@ async fn query_mysql_projects(
         .list_projects_snapshot()
         .await
         .map_err(|error| store_error_to_ipc_error(&error, None))?;
-    let (result, cursor) =
-        project_list_response(snapshot, query.project_id, session.allowed_projects.as_ref())?;
+    let (result, cursor) = project_list_response(
+        snapshot,
+        query.project_id,
+        session.allowed_projects.as_ref(),
+    )?;
     Ok(QueryResponse {
         request_id: query.request_id,
         watermark: Some(cursor),

@@ -163,14 +163,10 @@ async fn recover(
             StoreError::InvariantViolation("UID de l'autorité MySQL divergent".into()).into(),
         );
     }
-    let uuid = config
-        .store_overrides
-        .id_generator
-        .as_deref()
-        .map_or_else(
-            || SequentialUuidGenerator::default().new_uuid(),
-            IdGeneratorPort::new_uuid,
-        );
+    let uuid = config.store_overrides.id_generator.as_deref().map_or_else(
+        || SequentialUuidGenerator::default().new_uuid(),
+        IdGeneratorPort::new_uuid,
+    );
     let instance = DaemonInstanceId::from_uuid(uuid);
     let (_, _, started) =
         prepare_daemon_recovery(RecoveryEntryStore::MySql { store, instance }, boot).await?;
@@ -430,7 +426,11 @@ impl RunningFixture {
         };
         // Keep the exclusive Store alive until removal is confirmed, including on cancellation.
         let state = ManuallyDrop::new(state);
-        if let Err(error) = owner.authority.remove_endpoint(owner.endpoint.clone()).await {
+        if let Err(error) = owner
+            .authority
+            .remove_endpoint(owner.endpoint.clone())
+            .await
+        {
             owner.state = Arc::new(ManuallyDrop::into_inner(state));
             return Err(owner.retained_failure(error));
         }

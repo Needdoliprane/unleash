@@ -164,9 +164,8 @@ async fn t_f002_mysql_shutdown_bounds_queued_list_and_retains_authority() {
     let bounded = timeout(Duration::from_millis(500), first).await;
     let os_held = matches!(
         AuthorityLock::acquire_in(&rendezvous, &data),
-        Err(
-            PlatformError::DaemonAlreadyRunning { .. } | PlatformError::AuthorityAlreadyActive { .. }
-        )
+        Err(PlatformError::DaemonAlreadyRunning { .. }
+            | PlatformError::AuthorityAlreadyActive { .. })
     );
     let writer_while_queued = mysql_lock_owner(&mut observer).await;
     let reported_early = report.borrow().is_some();
@@ -226,7 +225,11 @@ async fn queue_interrupted_and_held(
         gate.await.unwrap();
         finished.send(()).unwrap();
     });
-    owner.connections.lock().unwrap().extend([interrupted, held]);
+    owner
+        .connections
+        .lock()
+        .unwrap()
+        .extend([interrupted, held]);
     timeout(WATCHDOG, waiting).await.unwrap().unwrap();
 
     // Finish acceptance and cancellation before the first poll of the coordinator.
@@ -279,9 +282,8 @@ async fn t_f002_mysql_shutdown_joins_remaining_connection_after_join_error() {
     let reported_early = report.borrow().is_some();
     let os_held = matches!(
         AuthorityLock::acquire_in(&rendezvous, &data),
-        Err(
-            PlatformError::DaemonAlreadyRunning { .. } | PlatformError::AuthorityAlreadyActive { .. }
-        )
+        Err(PlatformError::DaemonAlreadyRunning { .. }
+            | PlatformError::AuthorityAlreadyActive { .. })
     );
     let writer_while_held = mysql_lock_owner(&mut observer).await;
     let endpoint_while_held = socket.exists() && proof.exists();
