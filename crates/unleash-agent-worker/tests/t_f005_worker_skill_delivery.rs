@@ -132,6 +132,34 @@ fn t_f005_001_worker_computes_pinned_native_json_digest() {
 }
 
 #[test]
+fn t_f005_001_worker_refuses_unknown_native_executor_version() {
+    const NATIVE_WIRE_VERSION: &str = "unleash.agent-worker.v4";
+    let binding = binding();
+    let task = task_with_inputs(Map::from_iter([("value".to_owned(), json!("abc"))]));
+    let mut skill: Map<String, Value> = serde_json::from_str(SKILL_JSON).unwrap();
+    skill.insert("schema_version".to_owned(), json!("unleash.skill.v2"));
+    skill.insert(
+        "instructions".to_owned(),
+        json!("Calculer le SHA-256 du JSON canonique des entrées."),
+    );
+    skill.insert(
+        "native_executor".to_owned(),
+        json!({"kind": "json_sha256", "version": 2}),
+    );
+    let bundle = serde_json::to_string_pretty(&skill).unwrap();
+    let pin = skill_pin(&bundle);
+    let permit = permit(NATIVE_WIRE_VERSION, &binding, &task, &pin, &bundle);
+
+    let (result, replies) = transcript(NATIVE_WIRE_VERSION, &binding, &permit);
+
+    assert!(
+        matches!(&result, Err(WorkerChannelError::Message)),
+        "unknown native executor version must be refused: {result:?}"
+    );
+    assert_eq!(replies, [ready(NATIVE_WIRE_VERSION, &binding)]);
+}
+
+#[test]
 fn t_f005_001_worker_refuses_inconsistent_pinned_skill_bytes() {
     let binding = binding();
     let task = task();
