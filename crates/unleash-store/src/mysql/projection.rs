@@ -1,11 +1,18 @@
+use serde_json::Value;
 use sqlx::{Connection, MySqlConnection};
 use unleash_domain::{
     ActorId, ClockPort, CommandId, DaemonInstanceId, ProjectId, Revision, Sequence, StreamId,
     TimestampMs,
 };
-use unleash_protocol::{EventCausation, EventCausationKind, EventCursor, EventEnvelope};
+use unleash_protocol::{
+    EventCausation, EventCausationKind, EventCursor, EventEnvelope, MAX_WIRE_REVISION,
+};
 
-use super::{LedgerState, command, read_state, recovery::RECOVERY_STARTED, unavailable};
+use super::{
+    LedgerState, command, read_state,
+    recovery::{RECOVERY_READY, RECOVERY_STARTED},
+    unavailable,
+};
 use crate::{
     EVENT_AND_INBOX_MIN_RETENTION_MS, ProjectRecord, ReadEventsOutcome, ReceiptInspectionOutcome,
     SnapshotProjection, StoreError, SystemUtcClock,
@@ -17,6 +24,11 @@ type EventRow = (
     String,
     Option<String>,
     Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<u64>,
     Option<String>,
     Option<String>,
     String,
@@ -137,10 +149,16 @@ async fn read_page(
         }
     }
     let rows: Vec<EventRow> = sqlx::query_as(
-        "SELECT sequence_number, event_id, event_type, project_id, command_id,
-                causation_receipt_id, causation_instance_id, envelope_json
-         FROM events WHERE stream_id = ? AND sequence_number > ?
-         ORDER BY sequence_number ASC LIMIT ?",
+        "SELECT journal.sequence_number, journal.event_id, journal.event_type, journal.project_id,
+                journal.command_id, journal.causation_receipt_id, journal.causation_instance_id,
+                journal.causation_event_id, parent.event_type, parent.sequence_number,
+                parent.causation_instance_id, parent.envelope_json, journal.envelope_json
+         FROM events AS journal
+         LEFT JOIN events AS parent ON parent.stream_id = journal.stream_id
+               AND parent.event_id = journal.causation_event_id
+               AND parent.sequence_number < journal.sequence_number
+         WHERE journal.stream_id = ? AND journal.sequence_number > ?
+         ORDER BY journal.sequence_number ASC LIMIT ?",
     )
     .bind(&stream_key)
     .bind(after.as_u64())
@@ -159,16 +177,50 @@ async fn read_page(
 }
 
 fn decode_event(row: EventRow, state: &LedgerState) -> Result<EventEnvelope, StoreError> {
-    let (sequence, id, kind, project, command, receipt, instance, json) = row;
+    let (
+        sequence,
+        id,
+        kind,
+        project,
+        command,
+        receipt,
+        instance,
+        parent,
+        parent_type,
+        parent_sequence,
+        parent_instance,
+        parent_json,
+        json,
+    ) = row;
     let event: EventEnvelope = serde_json::from_str(&json)?;
-    let cause = match (kind.as_str(), receipt, instance) {
-        ("ProjectCreated", Some(receipt), None) => {
+    let cause = match (
+        kind.as_str(),
+        receipt,
+        instance,
+        parent,
+        parent_type.as_deref(),
+    ) {
+        ("ProjectCreated", Some(receipt), None, None, None) => {
             Some(EventCausation::from_command_receipt(receipt.parse()?))
         }
-        (RECOVERY_STARTED, None, Some(instance)) => Some(EventCausation {
+        (RECOVERY_STARTED, None, Some(instance), None, None) => Some(EventCausation {
             kind: EventCausationKind::External,
             id: instance.parse::<DaemonInstanceId>()?.to_string(),
         }),
+        (RECOVERY_READY, None, None, Some(parent), Some(RECOVERY_STARTED)) => {
+            let (Some(sequence), Some(instance), Some(document)) = (
+                parent_sequence,
+                parent_instance.as_deref(),
+                parent_json.as_deref(),
+            ) else {
+                return Err(recovery_parent_mismatch());
+            };
+            verify_recovery_parent(&event, &parent, sequence, instance, document)?;
+            Some(EventCausation {
+                kind: EventCausationKind::Event,
+                id: parent,
+            })
+        }
         _ => None,
     };
     let project = project.map(|id| id.parse::<ProjectId>()).transpose()?;
@@ -190,6 +242,60 @@ fn decode_event(row: EventRow, state: &LedgerState) -> Result<EventEnvelope, Sto
         ));
     }
     Ok(event)
+}
+
+fn verify_recovery_parent(
+    ready: &EventEnvelope,
+    parent_id: &str,
+    parent_sequence: u64,
+    parent_instance: &str,
+    parent_document: &str,
+) -> Result<(), StoreError> {
+    let started: EventEnvelope =
+        serde_json::from_str(parent_document).map_err(|_| recovery_parent_mismatch())?;
+    let instance = parent_instance
+        .parse::<DaemonInstanceId>()
+        .map_err(|_| recovery_parent_mismatch())?
+        .to_string();
+    let started_epoch = started.payload.get("daemon_epoch").and_then(Value::as_u64);
+    let ready_epoch = ready.payload.get("daemon_epoch").and_then(Value::as_u64);
+    let same_epoch = started_epoch
+        .filter(|epoch| (1..=MAX_WIRE_REVISION).contains(epoch))
+        .is_some_and(|epoch| ready_epoch == Some(epoch));
+    let started_instance = started
+        .payload
+        .get("daemon_instance_id")
+        .and_then(Value::as_str);
+    let ready_instance = ready
+        .payload
+        .get("daemon_instance_id")
+        .and_then(Value::as_str);
+    if started.event_id.to_string() != parent_id
+        || started.event_type != RECOVERY_STARTED
+        || started.correlation_id != started.event_id
+        || ready.correlation_id != started.event_id
+        || started.stream_id != ready.stream_id
+        || started.sequence.as_u64() != parent_sequence
+        || started.sequence >= ready.sequence
+        || started.aggregate_id != ready.aggregate_id
+        || started.aggregate_revision == Revision::INITIAL
+        || started.aggregate_revision.next() != ready.aggregate_revision
+        || ready.aggregate_revision.as_u64() > MAX_WIRE_REVISION
+        || started.project_id.is_some()
+        || started.command_id.is_some()
+        || started.causation.kind != EventCausationKind::External
+        || started.causation.id != instance
+        || started_instance != Some(instance.as_str())
+        || ready_instance != Some(instance.as_str())
+        || !same_epoch
+    {
+        return Err(recovery_parent_mismatch());
+    }
+    Ok(())
+}
+
+fn recovery_parent_mismatch() -> StoreError {
+    StoreError::InvariantViolation("parent de fin de reprise MySQL divergent".into())
 }
 
 fn resync(watermark: EventCursor, reason: &str) -> ReadEventsOutcome {

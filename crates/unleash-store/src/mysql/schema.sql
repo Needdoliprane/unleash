@@ -50,23 +50,31 @@ CREATE TABLE events (
     command_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin,
     causation_receipt_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin,
     causation_instance_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin,
+    causation_event_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin,
     recorded_at_ms BIGINT NOT NULL,
     envelope_json LONGTEXT NOT NULL CHECK (JSON_VALID(envelope_json)),
     PRIMARY KEY (stream_id, sequence_number),
     UNIQUE KEY event_identity (event_id),
+    UNIQUE KEY event_in_stream (stream_id, event_id),
     UNIQUE KEY project_creation (project_id),
     UNIQUE KEY event_command (actor_key, command_id),
+    UNIQUE KEY recovery_completion (stream_id, causation_event_id),
     KEY events_by_type (stream_id, event_type),
     FOREIGN KEY (project_id) REFERENCES projects(project_id),
     FOREIGN KEY (actor_key, command_id, causation_receipt_id)
         REFERENCES command_receipts(actor_key, command_id, receipt_id),
+    FOREIGN KEY (stream_id, causation_event_id) REFERENCES events(stream_id, event_id),
     CHECK (
         (event_type = 'ProjectCreated' AND project_id IS NOT NULL AND actor_key IS NOT NULL
          AND command_id IS NOT NULL AND causation_receipt_id IS NOT NULL
-         AND causation_instance_id IS NULL)
+         AND causation_instance_id IS NULL AND causation_event_id IS NULL)
         OR
         (event_type = 'DaemonRecoveryStarted' AND project_id IS NULL AND actor_key IS NULL
          AND command_id IS NULL AND causation_receipt_id IS NULL
-         AND causation_instance_id IS NOT NULL)
+         AND causation_instance_id IS NOT NULL AND causation_event_id IS NULL)
+        OR
+        (event_type = 'DaemonReady' AND project_id IS NULL AND actor_key IS NULL
+         AND command_id IS NULL AND causation_receipt_id IS NULL
+         AND causation_instance_id IS NULL AND causation_event_id IS NOT NULL)
     )
 ) ENGINE = InnoDB DEFAULT CHARACTER SET utf8mb4;

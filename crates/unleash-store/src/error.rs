@@ -6,6 +6,7 @@ use unleash_domain::{
     StreamId,
 };
 use unleash_protocol::{ErrorCode, EventCursor, IpcError, ReasonCode, RetryClass};
+use uuid::Uuid;
 
 /// Erreur produite par les opérations de stockage `unleash-store`.
 #[derive(Debug, Error)]
@@ -62,6 +63,17 @@ pub enum StoreError {
     RecoveryEntryCommitOutcomeUnknown {
         /// Instance dont l'entrée doit être réconciliée avec l'état et le journal durables.
         daemon_instance_id: DaemonInstanceId,
+    },
+
+    /// Le stockage n'a pas confirmé le commit d'une fin de récupération.
+    #[error(
+        "Issue du commit de fin de reprise inconnue pour {ready_event_id} (début {started_event_id})"
+    )]
+    RecoveryCompletionCommitOutcomeUnknown {
+        /// Événement durable d'entrée en récupération.
+        started_event_id: Uuid,
+        /// Identité exacte de l'événement de fin à rechercher dans le journal.
+        ready_event_id: Uuid,
     },
 
     /// Corruption détectée (`SQLITE_CORRUPT`, `SQLITE_NOTADB`, échec `integrity_check`).
@@ -439,6 +451,7 @@ impl StoreError {
 
             Self::CommandCommitOutcomeUnknown { .. }
             | Self::RecoveryEntryCommitOutcomeUnknown { .. }
+            | Self::RecoveryCompletionCommitOutcomeUnknown { .. }
             | Self::ActionOutcomeUnknown { .. } => ErrorCode::OutcomeUnknown,
 
             Self::Unauthorized(_) | Self::IdentityUnverified(_) => ErrorCode::CapabilityDenied,
@@ -776,5 +789,22 @@ mod tests {
         assert_eq!(ipc.reason_code, None);
         assert_eq!(ipc.command_id, None);
         assert!(ipc.message.contains(&daemon_instance_id.to_string()));
+    }
+
+    #[test]
+    fn recovery_completion_commit_uncertainty_disables_retry() {
+        let started_event_id = Uuid::from_u128(9);
+        let ready_event_id = Uuid::from_u128(10);
+        let ipc = StoreError::RecoveryCompletionCommitOutcomeUnknown {
+            started_event_id,
+            ready_event_id,
+        }
+        .to_ipc_error();
+        assert_eq!(ipc.code, ErrorCode::OutcomeUnknown);
+        assert_eq!(ipc.retry_class, RetryClass::Never);
+        assert_eq!(ipc.reason_code, None);
+        assert_eq!(ipc.command_id, None);
+        assert!(ipc.message.contains(&started_event_id.to_string()));
+        assert!(ipc.message.contains(&ready_event_id.to_string()));
     }
 }

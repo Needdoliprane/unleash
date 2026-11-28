@@ -5,7 +5,7 @@ use unleash_domain::{ClockPort, Sha256Digest};
 use super::unavailable;
 use crate::{StoreError, SystemUtcClock};
 
-const VERSION: i64 = 2;
+const VERSION: i64 = 3;
 const SCHEMA: &str = include_str!("schema.sql");
 const TABLES: [&str; 4] = [
     "command_receipts",
