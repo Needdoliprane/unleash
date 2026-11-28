@@ -50,6 +50,7 @@ struct Manifest {
 enum RegistryKind {
     Role,
     Skill,
+    Contract,
 }
 
 impl RegistryKind {
@@ -57,6 +58,7 @@ impl RegistryKind {
         match self {
             Self::Role => "role",
             Self::Skill => "skill",
+            Self::Contract => "contract",
         }
     }
 }
@@ -78,6 +80,19 @@ struct SkillIdentity {
     skill_id: String,
     version: u32,
     scope: RegistryScope,
+}
+
+#[derive(Deserialize)]
+struct SkillContractIdentity {
+    contract_id: String,
+    version: u32,
+}
+
+#[derive(Deserialize)]
+struct ContractProfileIdentity {
+    schema_version: String,
+    profile_id: String,
+    version: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -147,35 +162,7 @@ pub(super) fn verify(
             return Err(invalid("Une version de registre est répétée dans le manifeste"));
         }
     }
-    let mut selected = BTreeMap::new();
-    for binding in definition.bindings.values() {
-        let Binding::Fixed { role } = binding else {
-            return Err(invalid(
-                "Le contrat d'une liaison tardive ne peut pas être vérifié",
-            ));
-        };
-        if role.scope.is_some() {
-            return Err(invalid("Forme de référence de rôle non prise en charge"));
-        }
-        let dependency = select(conn, project, &entries, RegistryKind::Role, role)?;
-        let entry = &dependency.entry;
-        if selected.contains_key(&entry.registry_version_id) {
-            continue;
-        }
-        let document: Role = read_document(conn, config, entry.content_hash)?;
-        if document.schema_version != "unleash.role.v1"
-            || document.id != entry.entry_id
-            || document.version != entry.version
-            || document.scope != entry.scope
-            || document.entry_skill.scope.is_none()
-            || !document.skills.contains(&document.entry_skill)
-        {
-            return Err(unavailable_dependency());
-        }
-        let skill = select(conn, project, &entries, RegistryKind::Skill, &document.entry_skill)?;
-        let _ = selected.insert(entry.registry_version_id.clone(), dependency);
-        let _ = selected.insert(skill.entry.registry_version_id.clone(), skill);
-    }
+    let selected = resolve_bindings((conn, config), project, &entries, &definition)?;
     if selected.len() != entries.len() {
         return Err(invalid(
             "Le manifeste contient une référence sans lien avec la définition",
@@ -190,18 +177,126 @@ pub(super) fn verify(
             "content_hash",
             entry.content_hash,
         )?;
-        if entry.entry_kind == RegistryKind::Skill {
-            let skill: SkillIdentity = read_document(conn, config, entry.content_hash)?;
-            if skill.schema_version != "unleash.skill.v1"
-                || skill.skill_id != entry.entry_id
-                || skill.version != entry.version
-                || skill.scope != entry.scope
-            {
-                return Err(unavailable_dependency());
-            }
-        }
     }
     Ok(selected.into_values().collect())
+}
+
+fn resolve_bindings(
+    (conn, config): (&Connection, &StoreConfig),
+    project: ProjectId,
+    entries: &BTreeMap<&str, &ManifestEntry>,
+    definition: &Definition,
+) -> Result<BTreeMap<String, PinnedDependency>, StoreError> {
+    let includes_contracts = entries
+        .values()
+        .any(|entry| entry.entry_kind == RegistryKind::Contract);
+    let mut selected = BTreeMap::new();
+    for binding in definition.bindings.values() {
+        let Binding::Fixed { role } = binding else {
+            return Err(invalid(
+                "Le contrat d'une liaison tardive ne peut pas être vérifié",
+            ));
+        };
+        if role.scope.is_some() {
+            return Err(invalid("Forme de référence de rôle non prise en charge"));
+        }
+        let dependency = select(conn, project, entries, RegistryKind::Role, role)?;
+        let entry = &dependency.entry;
+        if selected.contains_key(&entry.registry_version_id) {
+            continue;
+        }
+        let role_document: Value = read_document(conn, config, entry.content_hash)?;
+        let document = Role::deserialize(&role_document)?;
+        if document.schema_version != "unleash.role.v1"
+            || document.id != entry.entry_id
+            || document.version != entry.version
+            || document.scope != entry.scope
+            || document.entry_skill.scope.is_none()
+            || !document.skills.contains(&document.entry_skill)
+        {
+            return Err(unavailable_dependency());
+        }
+
+        let skill = select(conn, project, entries, RegistryKind::Skill, &document.entry_skill)?;
+        let skill_document: Value = read_document(conn, config, skill.entry.content_hash)?;
+        let identity = SkillIdentity::deserialize(&skill_document)?;
+        if identity.schema_version != "unleash.skill.v1"
+            || identity.skill_id != skill.entry.entry_id
+            || identity.version != skill.entry.version
+            || identity.scope != skill.entry.scope
+        {
+            return Err(unavailable_dependency());
+        }
+
+        match skill_document.get("contract") {
+            Some(contract) => {
+                if skill_document.get("contract_profile").is_some() {
+                    return Err(invalid("Références de contrat de skill incompatibles"));
+                }
+                let profile = resolve_contract(
+                    (conn, config),
+                    project,
+                    entries,
+                    &role_document,
+                    contract,
+                )?;
+                let _ = selected.insert(profile.entry.registry_version_id.clone(), profile);
+            }
+            None if includes_contracts => {
+                return Err(invalid("Le skill historique ne désigne pas ce profil de contrat"));
+            }
+            None => {}
+        }
+        let _ = selected.insert(entry.registry_version_id.clone(), dependency);
+        let _ = selected.insert(skill.entry.registry_version_id.clone(), skill);
+    }
+    Ok(selected)
+}
+
+fn resolve_contract(
+    (conn, config): (&Connection, &StoreConfig),
+    project: ProjectId,
+    entries: &BTreeMap<&str, &ManifestEntry>,
+    role_document: &Value,
+    skill_contract: &Value,
+) -> Result<PinnedDependency, StoreError> {
+    let pins = role_document
+        .get("contracts")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice);
+    let Some([pin]) = pins else {
+        return Err(invalid("Le rôle doit désigner un seul profil de contrat exact"));
+    };
+    let reference = VersionRef::deserialize(pin)
+        .map_err(|_| invalid("Le rôle doit désigner un profil de contrat versionné"))?;
+    let scope = reference
+        .scope
+        .as_ref()
+        .ok_or_else(|| invalid("Le profil de contrat du rôle doit porter une portée exacte"))?;
+    let skill_contract = SkillContractIdentity::deserialize(skill_contract)
+        .map_err(|_| invalid("Le skill doit identifier son contrat et sa version"))?;
+    if skill_contract.contract_id != reference.id || skill_contract.version != reference.version {
+        return Err(invalid("Le contrat du skill diffère du profil épinglé par le rôle"));
+    }
+    let profile = select(conn, project, entries, RegistryKind::Contract, &reference).map_err(
+        |error| match error {
+            StoreError::EvidenceUnavailable(_) => StoreError::EvidenceUnavailable(
+                "Le profil de contrat exact est absent du manifeste ou inéligible".to_owned(),
+            ),
+            other => other,
+        },
+    )?;
+    if &profile.entry.scope != scope {
+        return Err(unavailable_dependency());
+    }
+    let identity: ContractProfileIdentity = read_document(conn, config, profile.entry.content_hash)?;
+    if identity.schema_version != "unleash.contract-profile.v1"
+        || identity.profile_id != reference.id
+        || identity.version != reference.version
+    {
+        return Err(unavailable_dependency());
+    }
+    Ok(profile)
 }
 
 fn select(
