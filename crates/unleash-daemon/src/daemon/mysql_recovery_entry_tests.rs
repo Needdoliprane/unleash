@@ -6,12 +6,14 @@
     reason = "Fixture setup and assertions"
 )]
 
+use std::collections::BTreeSet;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use sqlx::mysql::{MySqlConnectOptions, MySqlSslMode};
 use sqlx::{Connection, MySqlConnection};
 use unleash_client::{ClientConfig, ClientError, UnleashClient};
@@ -20,8 +22,9 @@ use unleash_domain::{
     StreamId,
 };
 use unleash_protocol::{
-    ClientKind, CommandEnvelope, ErrorCode, EventCausationKind, EventCursor, EventEnvelope,
-    ProtocolVersion, QueryEnvelope, ReasonCode, ReceiptState, Sensitivity,
+    ClientKind, CommandEnvelope, CommandReceipt, ErrorCode, EventCausation, EventCausationKind,
+    EventCursor, EventEnvelope, LineageStatus, ProtocolVersion, QueryEnvelope, ReasonCode,
+    ReceiptState, Sensitivity, SubscribeEventsFrame, SubscribeEventsRequest,
 };
 use unleash_store::mysql::MySqlProjectStore;
 use unleash_store::{
@@ -32,7 +35,218 @@ use unleash_store::{
 use unleash_testkit::local_test_dir;
 
 use super::recovery_entry::{RecoveryEntryStore, prepare_daemon_recovery};
-use crate::{DaemonConfig, DaemonError, DaemonStartOutcome, StorageBackend, UnleashDaemon};
+use crate::{
+    DaemonConfig, DaemonError, DaemonHandle, DaemonStartOutcome, PostCommitAction, PostCommitHook,
+    StorageBackend, UnleashDaemon,
+};
+
+struct DropProjectReply {
+    command_id: CommandId,
+    armed: AtomicBool,
+}
+
+impl PostCommitHook for DropProjectReply {
+    fn after_commit(&self, envelope: &CommandEnvelope) -> PostCommitAction {
+        if envelope.command_id == self.command_id && self.armed.swap(false, Ordering::AcqRel) {
+            PostCommitAction::DropConnection
+        } else {
+            PostCommitAction::Continue
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires a fresh, disposable TLS-enabled MySQL 8.4 fixture"]
+async fn t_f002_mysql_daemon_create_project_receipt_survives_restart() {
+    let (options, mut store, observer) = open_fixture().await;
+    let initial = store.daemon_state().await.unwrap();
+    store.shutdown().await.unwrap();
+    observer.close().await.unwrap();
+
+    let rdv = local_test_dir("f002-create-rdv").unwrap();
+    std::fs::set_permissions(rdv.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let data = local_test_dir("f002-create-data").unwrap();
+    let config = DaemonConfig {
+        data_root: Some(data.path().to_path_buf()),
+        rendezvous_dir: Some(rdv.path().to_path_buf()),
+        storage_backend: StorageBackend::MySql,
+        ..DaemonConfig::default()
+    };
+    let command_id = CommandId::from_u128(0xf002_1301);
+    let hook = Arc::new(DropProjectReply {
+        command_id,
+        armed: AtomicBool::new(true),
+    });
+    let (first, mut client) = start_ready_project_socket(
+        DaemonConfig {
+            post_commit_hook: Some(hook.clone()),
+            ..config.clone()
+        },
+        options.clone(),
+    )
+    .await;
+    let socket = first.socket_path().to_path_buf();
+    let hello = client.hello().clone();
+    assert_eq!(hello.authority_generation, initial.authority_generation);
+    assert_eq!(hello.stream_id, initial.stream_id);
+    let project = ProjectId::from_u128(0xf002_1302);
+    let command = CommandEnvelope {
+        protocol_version: ProtocolVersion,
+        request_id: RequestId::from_u128(0xf002_1303),
+        command_id,
+        authority_generation: hello.authority_generation,
+        actor_ref: None,
+        project_id: Some(project),
+        aggregate_id: project.as_uuid(),
+        expected_revision: Revision::INITIAL,
+        command_type: "CreateProject".into(),
+        payload: Map::from_iter([
+            ("name".into(), Value::from("Retained after restart")),
+            ("weight".into(), Value::from(3)),
+        ]),
+    };
+    let response = client.send_command(&command).await;
+    drop(client);
+    first.shutdown_graceful("restart fixture").await.unwrap();
+    drop(first);
+    assert!(
+        matches!(&response, Err(ClientError::Disconnected { .. })),
+        "expected a lost reply after the CreateProject commit, got {response:?}"
+    );
+    assert!(
+        !hook.armed.load(Ordering::Acquire),
+        "post-commit hook did not run"
+    );
+
+    let (second, mut client) = start_ready_project_socket(config, options).await;
+    assert_eq!(second.socket_path(), socket.as_path());
+    let restarted = client.hello();
+    assert_eq!(restarted.authority_generation, hello.authority_generation);
+    assert_eq!(restarted.stream_id, hello.stream_id);
+    assert_ne!(restarted.daemon_instance_id, hello.daemon_instance_id);
+    assert_eq!(restarted.daemon_epoch, hello.daemon_epoch.next());
+    assert_recovered_project(&mut client, &command, project).await;
+    drop(client);
+    second.shutdown_graceful("fixture").await.unwrap();
+}
+
+async fn start_ready_project_socket(
+    config: DaemonConfig,
+    options: MySqlConnectOptions,
+) -> (DaemonHandle, UnleashClient) {
+    let DaemonStartOutcome::Started(handle) =
+        UnleashDaemon::start_mysql_fixture(config, options)
+            .await
+            .unwrap()
+    else {
+        panic!("the daemon must own the fixture socket");
+    };
+    tokio::time::timeout(Duration::from_secs(15), handle.wait_ready())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(handle.mode(), DaemonMode::Ready);
+    let client = UnleashClient::connect(ClientConfig::new(
+        handle.socket_path().to_path_buf(),
+        ClientKind::Cli,
+        "f002-mysql-fixture",
+    ))
+    .await
+    .unwrap();
+    (handle, client)
+}
+
+async fn assert_recovered_project(
+    client: &mut UnleashClient,
+    command: &CommandEnvelope,
+    project: ProjectId,
+) {
+    let inspection = client
+        .get_command_receipt(RequestId::from_u128(0xf002_1304), command.command_id)
+        .await
+        .unwrap();
+    assert_eq!(inspection.lineage_status, LineageStatus::Current);
+    assert_eq!(inspection.authority_generation, command.authority_generation);
+    let replay = CommandEnvelope {
+        request_id: RequestId::from_u128(0xf002_1305),
+        ..command.clone()
+    };
+    let receipt = client.send_command(&replay).await.unwrap();
+    assert_eq!(receipt, inspection.receipt);
+    assert_eq!(receipt.command_id, command.command_id);
+    assert_eq!(receipt.aggregate_id, project.as_uuid());
+    assert_eq!(receipt.new_revision, Revision::new(1));
+    assert_eq!(receipt.state, ReceiptState::Accepted);
+    assert_eq!(receipt.event_cursor.stream_id, client.hello().stream_id);
+
+    let snapshot = client
+        .query(&QueryEnvelope {
+            protocol_version: ProtocolVersion,
+            request_id: RequestId::from_u128(0xf002_1306),
+            query_type: "GetProject".into(),
+            project_id: Some(project),
+            payload: Map::new(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(snapshot.result.get("project_id"), Some(&json!(project)));
+    assert_eq!(snapshot.result.get("name"), command.payload.get("name"));
+    assert_eq!(snapshot.result.get("weight"), command.payload.get("weight"));
+    assert_eq!(snapshot.result.get("revision"), Some(&json!(1)));
+    let watermark = snapshot.watermark.unwrap();
+    assert_eq!(watermark.stream_id, receipt.event_cursor.stream_id);
+    assert!(watermark.sequence > receipt.event_cursor.sequence);
+    assert_one_project_created(client, command, &receipt, watermark).await;
+}
+
+async fn assert_one_project_created(
+    client: &UnleashClient,
+    command: &CommandEnvelope,
+    receipt: &CommandReceipt,
+    watermark: EventCursor,
+) {
+    let mut subscription = client
+        .subscribe_events(&SubscribeEventsRequest {
+            stream_id: watermark.stream_id,
+            after_sequence: Sequence::new(0),
+            project_id: None,
+            aggregate_id: None,
+            batch_limit: 16,
+        })
+        .await
+        .unwrap();
+    let cause = EventCausation::from_command_receipt(receipt.receipt_id);
+    let created = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut ids = BTreeSet::new();
+        loop {
+            let frame = subscription.next_frame().await.unwrap().unwrap();
+            let SubscribeEventsFrame::Events { events, cursor } = frame else {
+                panic!("expected journal events, got {frame:?}");
+            };
+            assert_eq!(cursor.stream_id, watermark.stream_id);
+            for event in events
+                .into_iter()
+                .filter(|event| event.event_type == "ProjectCreated")
+            {
+                assert_eq!(event.stream_id, watermark.stream_id);
+                assert_eq!(event.sequence, receipt.event_cursor.sequence);
+                assert_eq!(event.command_id, Some(command.command_id));
+                assert_eq!(event.project_id, command.project_id);
+                assert_eq!(event.aggregate_id, command.aggregate_id);
+                assert_eq!(event.aggregate_revision, receipt.new_revision);
+                assert_eq!(event.correlation_id, command.request_id.as_uuid());
+                assert_eq!(event.causation, cause);
+                ids.insert(event.event_id);
+            }
+            if cursor.sequence >= watermark.sequence {
+                break ids;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(created.len(), 1);
+}
 
 #[tokio::test]
 #[ignore = "requires a fresh, disposable TLS-enabled MySQL 8.4 fixture"]
