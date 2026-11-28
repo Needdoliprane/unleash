@@ -2268,7 +2268,8 @@ fn apply_command_mutation(
         CommandMutation::PublishWorkflowVersion(publication) => {
             crate::workflow_publication::commit_tx(
                 tx,
-                (config, daemon, now_ms),
+                config,
+                now_ms,
                 envelope,
                 publication,
                 generated_events,

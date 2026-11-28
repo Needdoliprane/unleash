@@ -20,8 +20,8 @@ use unleash_protocol::{
 use uuid::Uuid;
 
 use crate::commands::{
-    AggregateKind, CommandMutation, CommitCommandRequest, CommitOutcome, DaemonStateRow,
-    EventAppendSpec, classify_command_replay, read_daemon_state_conn,
+    AggregateKind, CommandMutation, CommitCommandRequest, CommitOutcome, EventAppendSpec,
+    classify_command_replay, read_daemon_state_conn,
 };
 use crate::objects::{read_object_record_conn, read_verified_object_bytes_conn};
 use crate::policies_secrets::require_human_decider;
@@ -80,13 +80,9 @@ impl RunPublicationProvenance {
 
 pub(crate) fn read_run_provenance(
     conn: &Connection,
-    schema_version: i64,
     project: ProjectId,
     key: &str,
 ) -> Result<Option<RunPublicationProvenance>, StoreError> {
-    if schema_version < crate::migrations::WORKFLOW_PUBLICATION_SCHEMA_VERSION {
-        return Ok(None);
-    }
     let row = conn
         .query_row(
             "SELECT v.publication_project_id,v.content_hash,p.workflow_id,p.version,p.validation_report_id
@@ -139,12 +135,11 @@ pub(crate) fn read_run_provenance(
 
 pub(crate) fn revalidate_run_provenance(
     conn: &Connection,
-    schema_version: i64,
     project: ProjectId,
     key: &str,
     expected: Option<&RunPublicationProvenance>,
 ) -> Result<(), StoreError> {
-    let current = read_run_provenance(conn, schema_version, project, key)?;
+    let current = read_run_provenance(conn, project, key)?;
     if current.as_ref() != expected {
         return Err(StoreError::EvidenceUnavailable(
             "workflow publication provenance changed during preparation".to_owned(),
@@ -322,7 +317,6 @@ fn prepare(
     project: ProjectId,
     payload: PublishWorkflowVersionPayload,
 ) -> Result<PreparedWorkflowPublication, StoreError> {
-    require_schema(read_daemon_state_conn(conn)?.schema_version)?;
     let version = payload
         .expected_previous_version()
         .checked_add(1)
@@ -402,12 +396,12 @@ fn verify_report(
 
 pub(crate) fn commit_tx(
     tx: &Transaction<'_>,
-    (config, daemon, now): (&StoreConfig, &DaemonStateRow, TimestampMs),
+    config: &StoreConfig,
+    now: TimestampMs,
     envelope: &CommandEnvelope,
     publication: &PreparedWorkflowPublication,
     events: &mut Vec<EventAppendSpec>,
 ) -> Result<Revision, StoreError> {
-    require_schema(daemon.schema_version)?;
     let PreparedWorkflowPublication {
         project,
         payload,
@@ -466,15 +460,6 @@ pub(crate) fn commit_tx(
     )?;
     events.push(publication.version_event(envelope));
     Ok(payload.draft_revision())
-}
-
-fn require_schema(schema_version: i64) -> Result<(), StoreError> {
-    if schema_version < crate::migrations::WORKFLOW_PUBLICATION_SCHEMA_VERSION {
-        return Err(StoreError::EvidenceUnavailable(
-            "La publication de workflow requiert le registre V028".to_owned(),
-        ));
-    }
-    Ok(())
 }
 
 fn invalid(message: &str) -> StoreError {

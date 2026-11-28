@@ -381,7 +381,6 @@ pub(crate) fn registry_version_by_coordinates(
 pub(crate) fn resolve_workflow_version(
     conn: &Connection,
     config: &StoreConfig,
-    schema_version: i64,
     project: ProjectId,
     id: &str,
     version: u32,
@@ -392,29 +391,19 @@ pub(crate) fn resolve_workflow_version(
             "workflow source requires an exact identity and version",
         ));
     }
-    let has_publication_index =
-        schema_version >= crate::migrations::WORKFLOW_PUBLICATION_SCHEMA_VERSION;
-    let project_filter = if has_publication_index {
-        " AND (v.publication_project_id=?2 OR NOT EXISTS (
-            SELECT 1 FROM workflow_publication_versions p
-             WHERE p.workflow_version_id=v.workflow_version_id))"
-    } else {
-        ""
-    };
-    let mut statement = conn.prepare(&format!(
+    let mut statement = conn.prepare(
         "SELECT v.workflow_version_id FROM workflow_versions v
          JOIN object_references r ON r.owner_kind='workflow_version'
             AND r.owner_id=v.workflow_version_id AND r.source_field='content_hash'
             AND r.object_hash=v.content_hash AND r.state='live'
          JOIN object_records o ON o.object_hash=r.object_hash AND o.state='live'
-         WHERE v.content_hash=?1 AND v.visibility='published'{project_filter}
-         LIMIT 2"
-    ))?;
-    let mut rows = if has_publication_index {
-        statement.query(params![digest.to_string(), project.to_string()])?
-    } else {
-        statement.query([digest.to_string()])?
-    };
+         WHERE v.content_hash=?1 AND v.visibility='published'
+           AND (v.publication_project_id=?2 OR NOT EXISTS (
+                SELECT 1 FROM workflow_publication_versions p
+                 WHERE p.workflow_version_id=v.workflow_version_id))
+         LIMIT 2",
+    )?;
+    let mut rows = statement.query(params![digest.to_string(), project.to_string()])?;
     let unavailable = || {
         StoreError::EvidenceUnavailable(
             "exact published workflow unavailable or ambiguous".to_owned(),

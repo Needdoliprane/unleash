@@ -69,7 +69,6 @@ impl Request {
         &self,
         conn: &Connection,
         config: &StoreConfig,
-        schema_version: i64,
         project: ProjectId,
         mission_revision: Revision,
     ) -> Result<Inputs, StoreError> {
@@ -84,7 +83,6 @@ impl Request {
                 let workflow_version_id = workflow_run_plan::resolve_workflow_version(
                     conn,
                     config,
-                    schema_version,
                     project,
                     id,
                     *version,
@@ -280,16 +278,9 @@ impl UnleashStore {
                 request.mission_id(),
                 request.expected_mission_revision(),
             )?;
-            let inputs = request.normalize(
-                conn,
-                self.config(),
-                daemon.schema_version,
-                project,
-                mission_revision,
-            )?;
+            let inputs = request.normalize(conn, self.config(), project, mission_revision)?;
             let source_provenance = workflow_publication::read_run_provenance(
                 conn,
-                daemon.schema_version,
                 project,
                 &inputs.workflow_version_id,
             )?;
@@ -455,7 +446,6 @@ pub(crate) fn commit_tx(
     )?;
     workflow_publication::revalidate_run_provenance(
         tx,
-        daemon.schema_version,
         project,
         &inputs.workflow_version_id,
         publication.source_provenance.as_ref(),

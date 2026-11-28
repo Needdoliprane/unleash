@@ -26,7 +26,6 @@ pub mod fs_sync;
 mod initial_context;
 mod invocation_projection;
 pub mod leases;
-mod migrations;
 mod mission_scope;
 mod model_selection_bindings;
 #[cfg(feature = "mysql")]
