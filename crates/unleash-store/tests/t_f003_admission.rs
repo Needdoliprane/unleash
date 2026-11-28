@@ -274,6 +274,10 @@ fn t_f003_001_records_invocation_output_candidate() {
         record(start, output).unwrap(),
         Sha256Digest::from_bytes(output)
     );
+    assert_eq!(
+        record(start, output).unwrap(),
+        Sha256Digest::from_bytes(output)
+    );
     assert_eq!(read_candidate(&store).as_deref(), Some(output));
     assert!(matches!(
         record(start, br#"{"a":2}"#),

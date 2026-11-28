@@ -80,6 +80,16 @@ Le rejeu exact relit le reçu. Une autre commande sur la même activation
 logique ne duplique pas la tâche. Affectation et admission suivent leurs
 propres transitions.
 
+### Collecte d'une sortie de tentative
+
+Le port interne de collecte conserve les octets originaux d'une sortie JSON
+bornée pour la tentative en cours. Le Store vérifie le curseur exact
+d'`InvocationStarted`, la révision et la réservation de cette tentative.
+Le rejeu des mêmes octets retourne le même digest. Une autre sortie pour
+cette tentative, ou un objet retenu sous un type incompatible, est refusé.
+La collecte seule laisse inchangés l'état de la tentative, l'état du run et
+la réservation.
+
 ### Snapshot de qualification
 
 Une évaluation F019 utilise le Run commun de source workflow_version avec purpose=evaluation, candidat/digest et cible autorisée. Le snapshot immuable est marqué qualification_only dans les métadonnées de version ; il n’est pas une version publiée sélectionnable en exécution opérationnelle. Le broker vérifie cette visibilité et l’autorité de qualification avant CreateRun/StartRun. Les colonnes purpose/candidate_ref du Run et visibility du snapshot relient les preuves sans modifier les octets exécutés. Le contrat détaillé est dans [F019](../F019-reusable-automations/technical-design.md).

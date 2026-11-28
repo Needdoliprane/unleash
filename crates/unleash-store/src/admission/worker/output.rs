@@ -4,11 +4,11 @@ use rusqlite::{Connection, Transaction, params};
 use unleash_domain::{AttemptId, DaemonMode, Sha256Digest};
 use unleash_protocol::{EventCursor, MAX_FRAME_BYTES, parse_json_value_strict};
 
-use crate::commands::{DaemonStateRow, read_daemon_state_tx};
+use crate::commands::{DaemonStateRow, read_daemon_state_conn, read_daemon_state_tx};
 use crate::objects::{
     PrepareObjectRequest, PublishObjectReferenceRequest, has_owned_preparation_pin,
-    read_verified_evidence_bytes_bounded, tx_publish_object_reference,
-    verify_object_file_before_publish,
+    read_prepared_evidence_bytes_bounded, read_verified_evidence_bytes_bounded,
+    tx_publish_object_reference,
 };
 use crate::{StoreError, UnleashStore, WriteCriticality};
 
@@ -66,9 +66,23 @@ impl UnleashStore {
         let written = if prepared.is_physical_writer {
             self.write_prepared_object_bytes(&prepared, output_json)
         } else {
-            verify_object_file_before_publish(&config, &prepared.relative_path, digest)
+            Ok(())
         };
-        let result = written.and_then(|()| {
+        let verified = written.and_then(|()| {
+            self.read_snapshot(|conn, _ctx| {
+                let daemon = read_daemon_state_conn(conn)?;
+                read_prepared_evidence_bytes_bounded(
+                    conn,
+                    &config,
+                    &prepared,
+                    &reference,
+                    daemon.authority_generation,
+                    MAX_FRAME_BYTES,
+                )?;
+                Ok(())
+            })
+        });
+        let result = verified.and_then(|()| {
             self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
                 let daemon = read_daemon_state_tx(tx)?;
                 require_current_start(tx, &daemon, &preparation, start, &identity)?;
