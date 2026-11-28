@@ -1253,9 +1253,7 @@ fn evaluate_entry_contract(
     (conn, config, project): (&Connection, &StoreConfig, ProjectId),
     task: &Value,
     (skill, skill_pin, contract_pin): (&Value, &RegistryVersion, &RegistryVersion),
-    evaluate: impl FnOnce(
-        WorkflowEntryContract<'_>,
-    ) -> Result<Vec<WorkflowEntryRulePass>, StoreError>,
+    evaluate: impl FnOnce(WorkflowEntryContract<'_>) -> Result<Vec<WorkflowEntryRulePass>, StoreError>,
 ) -> Result<Option<Box<EntryContractVerdict>>, StoreError> {
     let rule_count = skill
         .pointer("/contract/rules")

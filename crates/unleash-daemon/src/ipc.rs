@@ -20,7 +20,9 @@ use unleash_domain::{
     MissionId, MissionState, OperationId, ProjectId, Revision, Sequence, StreamId, TimestampMs,
     transition_mission_state,
 };
-use unleash_harness::contract::{SchemaCheck, SchemaRuleError, SchemaVerdict, evaluate_schema_rule};
+use unleash_harness::contract::{
+    SchemaCheck, SchemaRuleError, SchemaVerdict, evaluate_schema_rule,
+};
 use unleash_platform::verify_same_uid_peer;
 use unleash_protocol::{
     CommandEnvelope, ErrorCode, EventCausationKind, EventCursor, EventEnvelope, HelloRequest,
@@ -33,7 +35,8 @@ use unleash_store::mysql::MySqlProjectStore;
 use unleash_store::{
     AggregateKind, AlertSeverity, CallerAuthority, CallerRole, CommandMutation,
     CommitCommandRequest, CommitOutcome, EventAppendSpec, NewAlertSpec, ReadEventsOutcome,
-    ReceiptInspectionOutcome, StoreError, UnleashStore, WorkflowEntryContract, WorkflowEntryRulePass,
+    ReceiptInspectionOutcome, StoreError, UnleashStore, WorkflowEntryContract,
+    WorkflowEntryRulePass,
 };
 use uuid::Uuid;
 
@@ -1959,10 +1962,12 @@ async fn commit_workflow_run(
 fn evaluate_workflow_entry_contract(
     evidence: WorkflowEntryContract<'_>,
 ) -> Result<Vec<WorkflowEntryRulePass>, StoreError> {
-    let unavailable = || StoreError::EvidenceUnavailable("pinned input contract unavailable".into());
+    let unavailable =
+        || StoreError::EvidenceUnavailable("pinned input contract unavailable".into());
     let contract_id = evidence.contract.entry_id.as_str();
     let version = evidence.contract.version;
-    let rules = local_contract_rules(evidence.skill, contract_id, version).ok_or_else(unavailable)?;
+    let rules =
+        local_contract_rules(evidence.skill, contract_id, version).ok_or_else(unavailable)?;
     if !matches_local_contract_profile(
         evidence.profile,
         contract_id,
@@ -1993,19 +1998,22 @@ fn evaluate_workflow_entry_contract(
                 .and_then(Value::as_str)
                 .ok_or_else(unavailable)?;
             let parameters = rule.get("parameters").ok_or_else(unavailable)?;
-            let verdict = evaluate_schema_rule(validator, parameters, input, output).map_err(
-                |error| StoreError::ContractViolation {
-                    reason: match error {
-                        SchemaRuleError::UnknownValidator => Some(ReasonCode::UnknownValidator),
-                        SchemaRuleError::InvalidRuleParameters => {
-                            Some(ReasonCode::InvalidRuleParameters)
-                        }
-                        SchemaRuleError::SchemaLimitExceeded => Some(ReasonCode::SchemaLimitExceeded),
-                        _ => None,
-                    },
-                    message: format!("input rule {rule_id}: {error}"),
-                },
-            )?;
+            let verdict =
+                evaluate_schema_rule(validator, parameters, input, output).map_err(|error| {
+                    StoreError::ContractViolation {
+                        reason: match error {
+                            SchemaRuleError::UnknownValidator => Some(ReasonCode::UnknownValidator),
+                            SchemaRuleError::InvalidRuleParameters => {
+                                Some(ReasonCode::InvalidRuleParameters)
+                            }
+                            SchemaRuleError::SchemaLimitExceeded => {
+                                Some(ReasonCode::SchemaLimitExceeded)
+                            }
+                            _ => None,
+                        },
+                        message: format!("input rule {rule_id}: {error}"),
+                    }
+                })?;
             if verdict != SchemaVerdict::Pass {
                 return Err(StoreError::ContractViolation {
                     reason: None,

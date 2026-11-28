@@ -133,8 +133,7 @@ impl UnleashStore {
                 });
             }
         };
-        let has_verdict =
-            matches!(&prepared.entry.kind, RunEntryKind::Task(task) if task.contract_verdict.is_some());
+        let has_verdict = matches!(&prepared.entry.kind, RunEntryKind::Task(task) if task.contract_verdict.is_some());
         let outcome = self.commit_command(CommitCommandRequest {
             actor_id: caller.actor_id,
             result_ref: Some(result_ref(&envelope)),
@@ -319,9 +318,7 @@ fn prepare_start(
     envelope: &CommandEnvelope,
     caller: &CallerAuthority,
     digest: Sha256Digest,
-    evaluate: impl FnOnce(
-        WorkflowEntryContract<'_>,
-    ) -> Result<Vec<WorkflowEntryRulePass>, StoreError>,
+    evaluate: impl FnOnce(WorkflowEntryContract<'_>) -> Result<Vec<WorkflowEntryRulePass>, StoreError>,
 ) -> Result<PreparedRunStart, StoreError> {
     let daemon = read_daemon_state_conn(conn)?;
     let run = read_run(conn, &daemon, envelope, caller)?;

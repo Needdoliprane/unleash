@@ -2168,7 +2168,10 @@ fn assert_entry_contract_verdict<'a>(
     let verdict = verdicts
         .next()
         .expect("verdict d'entrée durable absent après rejeu");
-    assert!(verdicts.next().is_none(), "un seul verdict d'entrée attendu");
+    assert!(
+        verdicts.next().is_none(),
+        "un seul verdict d'entrée attendu"
+    );
     assert_eq!(verdict.project_id, Some(PROJECT));
     assert_eq!(verdict.aggregate_id, started.aggregate_id);
     assert_eq!(verdict.aggregate_revision, started.new_revision);
@@ -2207,7 +2210,8 @@ fn assert_entry_contract_verdict<'a>(
     });
     let input_sha256 = canonical_sha256(&inputs).expect("empreinte des entrées de fixture");
     assert_eq!(payload.get("input_sha256"), Some(&json!(input_sha256)));
-    let (_, _, _, profile) = fixture_contract_profile(2, FixtureSkillContract::NativeInputAndOutput);
+    let (_, _, _, profile) =
+        fixture_contract_profile(2, FixtureSkillContract::NativeInputAndOutput);
     assert_eq!(
         payload.get("execution_versions"),
         profile.get("execution_versions")
