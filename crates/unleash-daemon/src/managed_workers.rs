@@ -255,7 +255,9 @@ async fn drive_native_scheduler(
                 // Re-elect only if the next snapshot actually changed.
                 deferred = Some(token);
             }
-            Ok(InvocationWorkerStep::Deferred(_)) | Err(WorkerLaunchError::Draining) => return None,
+            Ok(InvocationWorkerStep::Deferred(_)) | Err(WorkerLaunchError::Draining) => {
+                return None;
+            }
             Err(WorkerLaunchError::Admission(StoreError::RevisionConflict { .. })) => {}
             Err(error) => {
                 tracing::debug!(%error, "Native scheduling turn deferred");

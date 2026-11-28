@@ -118,7 +118,11 @@ impl UnleashStore {
         self.read_snapshot(|conn, _| {
             let daemon = require_turn_inputs(conn, snapshot.token)?;
             let now = config.clock.now_ms();
-            if snapshot.token.valid_until.is_some_and(|deadline| deadline <= now) {
+            if snapshot
+                .token
+                .valid_until
+                .is_some_and(|deadline| deadline <= now)
+            {
                 return Err(StoreError::EvidenceUnavailable(
                     "snapshot admission expiré avant la préparation du plan natif".into(),
                 ));
