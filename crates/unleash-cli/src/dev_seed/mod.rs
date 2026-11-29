@@ -1,0 +1,248 @@
+// SPDX-License-Identifier: Apache-2.0
+//! `unleash dev seed` : repose le jeu de données de développement sur une racine désignée.
+//!
+//! ADR-23 — avant la V1, aucune migration : les données de développement sont jetables et
+//! reposées par les opérations publiques du daemon. L'outil admet une racine explicite, y lance
+//! un daemon éphémère, lui soumet le plan déterministe de [`dataset`] puis l'arrête par
+//! `StopDaemon`. Il n'ouvre jamais la base et ne décide de rien : chaque refus vient du daemon.
+//!
+//! ## Sécurités
+//! - Une racine non vide sans marqueur est refusée sans rien lancer ; `--reset` ne vide qu'une
+//!   racine marquée par l'outil ou déjà base Unleash, jamais un répertoire étranger.
+//! - La base utilisateur par défaut de la plateforme n'est jamais une cible.
+//! - Un rejeu rend les reçus enregistrés des mêmes `command_id`, sans effet.
+//!
+//! ## Jalons du contrat
+//! Le daemon de cette révision n'expose aucune publication de workflow : le jeu ne comporte donc
+//! aucun run. Le témoin `t_dev_seed_fixture` force à l'ajouter quand l'opération devient publique.
+
+pub mod dataset;
+mod daemon;
+mod fixture;
+mod plan;
+mod root;
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use clap::Args;
+use serde_json::{Value, json};
+use thiserror::Error;
+use unleash_client::ClientError;
+use unleash_domain::{CommandId, RequestId};
+use unleash_platform::PlatformError;
+
+use crate::{CliError, next_uuid};
+
+/// Arguments de `unleash dev seed`.
+#[derive(Debug, Args)]
+pub struct DevSeedArgs {
+    /// Racine de données de développement : absente, vide, déjà amorcée, ou recréée par --reset.
+    #[arg(long)]
+    pub data_root: PathBuf,
+
+    /// Recrée la base : détruit le contenu de la racine désignée avant l'amorçage.
+    #[arg(long)]
+    pub reset: bool,
+
+    /// Binaire `unleashd` (défaut : à côté du binaire `unleash` courant).
+    #[arg(long)]
+    pub daemon_bin: Option<PathBuf>,
+
+    /// Répertoire de rendez-vous privé du daemon éphémère (isolation des tests).
+    ///
+    /// Par défaut le daemon prend le rendez-vous canonique de l'UID : le verrou d'autorité
+    /// refuse alors tout autre daemon de l'utilisateur pendant l'amorçage.
+    #[arg(long)]
+    pub rendezvous_dir: Option<PathBuf>,
+}
+
+/// Erreurs de l'amorçage d'une base de développement.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum DevSeedError {
+    /// Racine refusée : rien n'a été lancé ni modifié.
+    #[error("Racine de développement refusée ({path}) ; {reason}")]
+    RootRefused {
+        /// Racine désignée.
+        path: String,
+        /// Motif du refus.
+        reason: String,
+    },
+
+    /// Dépôt Git de fixture locale.
+    #[error("Dépôt Git de fixture : {0}")]
+    Fixture(String),
+
+    /// Daemon éphémère : lancement, mise en service ou arrêt.
+    #[error("Daemon d'amorçage : {0}")]
+    Daemon(String),
+
+    /// Jeu de données qui quitte la forme d'un DTO du protocole : le contrat a changé.
+    #[error("Jeu de données incohérent avec le protocole : {0}")]
+    Dataset(String),
+
+    /// Lecture publique refusée ou interrompue.
+    #[error("Lecture {operation} : {source}")]
+    Read {
+        /// Opération de lecture du catalogue.
+        operation: &'static str,
+        /// Erreur du client IPC.
+        source: Box<ClientError>,
+    },
+
+    /// Commande d'amorçage refusée ou interrompue par le daemon.
+    #[error("Amorçage « {step} » ({operation}, commande {command_id}) : {source}")]
+    Step {
+        /// Pas du plan.
+        step: &'static str,
+        /// Opération du catalogue.
+        operation: &'static str,
+        /// Identité stable de la commande, à inspecter par `unleash receipt`.
+        command_id: CommandId,
+        /// Erreur du client IPC.
+        source: Box<ClientError>,
+    },
+
+    /// Erreur du client IPC.
+    #[error("Erreur client IPC : {0}")]
+    Client(#[from] ClientError),
+
+    /// Chemin ou fichier refusé par la plateforme locale.
+    #[error(transparent)]
+    Platform(#[from] PlatformError),
+
+    /// Erreur d'entrée-sortie locale.
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+}
+
+/// Amorce la racine désignée et rend le compte rendu de l'opération.
+///
+/// # Errors
+/// Racine refusée, dépôt de fixture impossible, daemon éphémère non mis en service ou mal
+/// arrêté, commande refusée par le daemon, ou lecture publique interrompue.
+pub async fn run(args: &DevSeedArgs, timeout: Duration) -> Result<Value, CliError> {
+    let data_root = args.data_root.clone();
+    let root = blocking(move || root::admit(&data_root, args.reset)).await?;
+    // La racine admise est marquée avant tout lancement : un amorçage interrompu se reprend.
+    let claimed = root.clone();
+    blocking(move || root::write_marker(&claimed)).await?;
+    let fixture_root = root.clone();
+    let fixture = blocking(move || fixture::ensure(&fixture_root)).await?;
+    let daemon_bin = args
+        .daemon_bin
+        .clone()
+        .map_or_else(daemon::sibling_daemon, Ok)?;
+    let mut session =
+        daemon::SeedDaemon::start(&daemon_bin, &root, args.rendezvous_dir.as_deref(), timeout)
+            .await?;
+    // Le daemon est arrêté quel que soit le résultat des commandes, avant de le rapporter.
+    let outcome = apply(&mut session, &fixture).await;
+    let stopped = session.stop(timeout).await;
+    let outcome = outcome?;
+    stopped?;
+    let mode = if outcome.replayed.is_empty() {
+        "seeded"
+    } else if outcome.applied.is_empty() {
+        "replayed"
+    } else {
+        "resumed"
+    };
+    Ok(json!({
+        "dataset": dataset::ID,
+        "data_root": root,
+        "mode": mode,
+        "applied": outcome.applied,
+        "replayed": outcome.replayed,
+        "steps": outcome.steps,
+        "fixture": {
+            "repository": fixture.repository,
+            "commit": fixture.commit,
+        },
+    }))
+}
+
+struct Outcome {
+    steps: Vec<Value>,
+    applied: Vec<&'static str>,
+    replayed: Vec<&'static str>,
+}
+
+/// Soumet le plan au daemon ; un pas déjà enregistré rend son reçu, sans effet.
+async fn apply(
+    session: &mut daemon::SeedDaemon,
+    local: &fixture::Fixture,
+) -> Result<Outcome, DevSeedError> {
+    let context = plan::Context::new(
+        session.client().hello().authority_generation,
+        local.workspace.clone(),
+        local.repository.clone(),
+    );
+    let steps = plan::steps(session, &context).await?;
+    let mut outcome = Outcome {
+        steps: Vec::with_capacity(steps.len()),
+        applied: Vec::new(),
+        replayed: Vec::new(),
+    };
+    for step in steps {
+        let envelope = &step.envelope;
+        let recorded = match session
+            .client()
+            .get_command_receipt(RequestId::from_uuid(next_uuid()), envelope.command_id)
+            .await
+        {
+            Ok(inspection) => Some(inspection.receipt.receipt_id),
+            Err(ClientError::Remote(_)) => None,
+            Err(source) => return Err(refused(&step, source)),
+        };
+        let receipt = session
+            .client()
+            .send_command(envelope)
+            .await
+            .map_err(|source| refused(&step, source))?;
+        if recorded.is_some_and(|recorded| recorded != receipt.receipt_id) {
+            return Err(DevSeedError::Dataset(format!(
+                "le pas « {} » a rendu un autre reçu que celui enregistré",
+                step.name
+            )));
+        }
+        if recorded.is_some() {
+            outcome.replayed.push(step.name);
+        } else {
+            outcome.applied.push(step.name);
+        }
+        outcome.steps.push(json!({
+            "step": step.name,
+            "operation": step.operation.as_str(),
+            "command_id": envelope.command_id,
+            "receipt_id": receipt.receipt_id,
+            "state": receipt.state,
+            "new_revision": receipt.new_revision,
+            "result_ref": receipt.result_ref,
+        }));
+    }
+    Ok(outcome)
+}
+
+fn refused(step: &plan::Step, source: ClientError) -> DevSeedError {
+    DevSeedError::Step {
+        step: step.name,
+        operation: step.operation.as_str(),
+        command_id: step.envelope.command_id,
+        source: Box::new(source),
+    }
+}
+
+async fn blocking<T, F>(work: F) -> Result<T, DevSeedError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, DevSeedError> + Send + 'static,
+{
+    match tokio::task::spawn_blocking(work).await {
+        Ok(result) => result,
+        Err(error) => Err(DevSeedError::Daemon(format!(
+            "tâche locale interrompue : {error}"
+        ))),
+    }
+}

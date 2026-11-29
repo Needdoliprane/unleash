@@ -38,10 +38,25 @@ fn error_json(error: &CliError) -> Value {
             "command_id": command_id,
             "authority_generation": authority_generation,
         }),
+        CliError::DevSeed(unleash_cli::dev_seed::DevSeedError::Step {
+            step,
+            operation,
+            command_id,
+            ..
+        }) => json!({
+            "error": error.to_string(),
+            "step": step,
+            "operation": operation,
+            "command_id": command_id,
+        }),
         _ => json!({ "error": error.to_string() }),
     };
     let client_error = match error {
         CliError::Client(source) => Some(source),
+        CliError::DevSeed(unleash_cli::dev_seed::DevSeedError::Step { source, .. })
+        | CliError::DevSeed(unleash_cli::dev_seed::DevSeedError::Read { source, .. }) => {
+            Some(source.as_ref())
+        }
         CliError::BackupReceiptMissing { source, .. }
         | CliError::TerminalReceiptMissing { source, .. }
         | CliError::ConfigurationReceiptMissing { source, .. } => Some(source.as_ref()),
