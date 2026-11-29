@@ -136,8 +136,10 @@ impl UnleashStore {
         project_id: ProjectId,
         candidate_id: IntegrationCandidateId,
     ) -> Result<IntegrationCandidateRecord, StoreError> {
-        self.project_snapshot(|conn| read_integration_candidate_conn(conn, project_id, candidate_id))
-            .map(|snapshot| snapshot.value)
+        self.project_snapshot(|conn| {
+            read_integration_candidate_conn(conn, project_id, candidate_id)
+        })
+        .map(|snapshot| snapshot.value)
     }
 }
 
@@ -204,7 +206,10 @@ fn validate_git_coordinates(
     Ok(())
 }
 
-fn insert_candidate(conn: &Connection, record: &IntegrationCandidateRecord) -> Result<(), StoreError> {
+fn insert_candidate(
+    conn: &Connection,
+    record: &IntegrationCandidateRecord,
+) -> Result<(), StoreError> {
     let old_oid = record
         .target
         .precondition
