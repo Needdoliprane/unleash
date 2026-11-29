@@ -1850,7 +1850,7 @@ struct OccupiedSeat {
 
 /// Observe des unités synthétiques par l'observateur du banc, sans appel de modèle.
 fn observe_units(store: &UnleashStore, object: Sha256Digest, units: &[AdmissionUnit]) {
-    use crate::admission_fixture::{POOL, next_evidence};
+    use crate::admission_fixture::{POOL, next_evidence, probe_bench};
     use unleash_domain::{AdmissionClass, TimestampMs};
     use unleash_store::{AdmissionEligibilityObservation, AdmissionUrgency};
 
@@ -1860,6 +1860,12 @@ fn observe_units(store: &UnleashStore, object: Sha256Digest, units: &[AdmissionU
         .iter()
         .filter(|candidate| units.contains(&candidate.unit))
     {
+        // Un probe de génération attend son placement rafraîchi à chaque observation.
+        if let AdmissionUnit::Probe(probe) = candidate.unit
+            && probe_bench::PROBE_NUMBERS.contains(&probe.as_uuid().as_u128())
+        {
+            probe_bench::refresh_admission_probe(store, probe);
+        }
         store
             .record_admission_eligibility(AdmissionEligibilityObservation {
                 evidence_id: next_evidence(),

@@ -28,8 +28,7 @@ use serde_json::{Map, Value, json};
 use unleash_client::{ClientConfig, UnleashClient};
 use unleash_domain::{ActorId, AgentId, AgentLevel, CommandId, MissionId, RequestId, Revision};
 use unleash_platform::{
-    ProcessVerification, current_boot_identity, effective_uid, inspect_process_identity,
-    verify_process_identity,
+    PlatformError, current_boot_identity, effective_uid, inspect_process_identity,
 };
 use unleash_protocol::{ClientKind, CommandEnvelope, ProtocolVersion, QueryEnvelope, ReceiptState};
 use unleash_store::{StoreConfig, UnleashStore};
@@ -473,10 +472,16 @@ fn assert_started_once(data: &Path, reference: &str) {
         (state.as_str(), attempts, starts, reservation.as_str()),
         ("reconciling", 1, 1, "held")
     );
-    let identity = inspect_process_identity(u32::try_from(pid).unwrap()).unwrap();
-    assert_eq!(
-        verify_process_identity(&identity).unwrap(),
-        ProcessVerification::Exited
+    let pid = u32::try_from(pid).unwrap();
+    // Le daemon récolte son worker avant de s'arrêter : son processus n'existe plus.
+    assert!(
+        matches!(
+            inspect_process_identity(pid),
+            Err(PlatformError::ProcessNotFound {
+                pid: observed
+            }) if observed == pid
+        ),
+        "le worker du daemon arrêté est encore un processus vivant"
     );
 }
 
