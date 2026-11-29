@@ -92,6 +92,16 @@ impl PreferredProfileRef {
     pub(crate) fn is_well_formed(&self) -> bool {
         !self.profile_id.is_nil() && (1..=MAX_WIRE_VERSION).contains(&self.profile_version)
     }
+
+    /// Identité du profil configuré (lecture réservée au crate, pour la politique de rôle).
+    pub(crate) fn profile_id(&self) -> Uuid {
+        self.profile_id
+    }
+
+    /// Version exacte du profil configuré (lecture réservée au crate, pour la politique de rôle).
+    pub(crate) fn profile_version(&self) -> u64 {
+        self.profile_version
+    }
 }
 
 fn deserialize_profile_digest<'de, D: serde::Deserializer<'de>>(
@@ -156,6 +166,12 @@ impl ModelSelectionBinding {
             "model-selection-binding:{}:{}:{}",
             self.document.binding_id, self.document.binding_version, self.digest,
         )
+    }
+
+    /// Profil exact que préfère cette version, ou `None` si elle fut retirée (lecture réservée
+    /// au crate, pour la politique de rôle).
+    pub(crate) fn preferred_profile_ref(&self) -> Option<&PreferredProfileRef> {
+        self.document.preferred_profile_ref.as_ref()
     }
 }
 

@@ -44,14 +44,16 @@ struct BundleIndex {
     trigger_event_id: Uuid,
 }
 
+/// Créneau exact d'une affectation : la tâche à sa révision, l'affectation de mission active à
+/// son époque et sa révision, et la session de l'agent à sa révision.
 #[derive(PartialEq, Eq)]
-struct AssignmentRevision {
-    id: Uuid,
-    epoch: u64,
-    revision: Revision,
-    session: String,
-    session_revision: Revision,
-    role_version: String,
+pub(crate) struct AssignmentRevision {
+    pub(crate) id: Uuid,
+    pub(crate) epoch: u64,
+    pub(crate) revision: Revision,
+    pub(crate) session: String,
+    pub(crate) session_revision: Revision,
+    pub(crate) role_version: String,
 }
 
 impl AssignmentRevision {
@@ -162,7 +164,7 @@ impl UnleashStore {
             u64::try_from(bytes.len()).map_err(|_| invalid("task bundle exceeds storage range"))?;
         let handle = self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
             let (daemon, slot) = staging.check_target(tx)?;
-            if staging.already_selected(tx, &daemon, &slot)? {
+            if staging.already_selected(tx, &config, &daemon, &slot)? {
                 return Ok(None);
             }
             let request = PrepareObjectRequest {
@@ -213,10 +215,31 @@ impl UnleashStore {
         result.map(|()| hash)
     }
 
+    /// Resolve and publish the bundle and initial context from the pinned role's model policy.
+    ///
+    /// The role's `model_policy.policy_ref` selects one exact published version in the
+    /// role's namespace (REQ-MODEL-002). The Store verifies its scope, state and digest
+    /// before any publication and refuses a run under `model_policy=forbidden` (REQ-MODEL-018).
+    /// A role without `model_policy` keeps the harness-supplied bundle and returns `None`.
+    ///
+    /// # Errors
+    /// Refuses a revoked, missing or inaccessible policy version, a profile outside the
+    /// version's list, a forbidden run, an unavailable assignment and a failed publication.
+    pub fn prepare_role_policy_task_bundle(
+        &self,
+        envelope: &CommandEnvelope,
+        caller: &CallerAuthority,
+    ) -> Result<Option<Sha256Digest>, StoreError> {
+        let assignee = validate_assignment_envelope(envelope, caller)?;
+        crate::role_model_policy::prepare_assignment(self, envelope, caller, assignee)
+    }
+
     /// Queue a task using the exact bundle selected by the harness.
     ///
     /// The envelope supplies the task revision and agent ID. A replay is
     /// recognized before requiring the task to remain ready for assignment.
+    /// A role that pins a model policy has its bundle prepared from that policy
+    /// when nothing is selected yet.
     ///
     /// # Errors
     /// Refuses a missing or stale selection, incompatible envelope or failed
@@ -233,6 +256,7 @@ impl UnleashStore {
         if let Some(receipt) = lookup_receipt(self, &envelope, &caller)? {
             return Ok(CommitOutcome::IdempotentReplay(receipt));
         }
+        crate::role_model_policy::prepare_assignment(self, &envelope, &caller, assignee)?;
         match self.resolve_published_assignment(&envelope, &caller, assignee) {
             Ok(preparation) => self.assign_task(envelope, caller, preparation),
             Err(error) => {
@@ -301,6 +325,7 @@ impl Publication {
     fn already_selected(
         &self,
         conn: &Connection,
+        config: &StoreConfig,
         daemon: &DaemonStateRow,
         slot: &AssignmentRevision,
     ) -> Result<bool, StoreError> {
@@ -312,7 +337,14 @@ impl Publication {
                 "a different bundle is already selected for these task and assignment revisions",
             ));
         }
-        verify_staged_bundle(conn, daemon, &self.command(), self.assignee, &self.document)?;
+        verify_staged_bundle(
+            conn,
+            config,
+            daemon,
+            &self.command(),
+            self.assignee,
+            &self.document,
+        )?;
         Ok(true)
     }
 
@@ -324,7 +356,7 @@ impl Publication {
         reference: &PublishObjectReferenceRequest,
     ) -> Result<(), StoreError> {
         let (daemon, slot) = self.check_target(tx)?;
-        if self.already_selected(tx, &daemon, &slot)? {
+        if self.already_selected(tx, config, &daemon, &slot)? {
             return tx_release_pin(tx, now, &reference.pin_id);
         }
         let hash = reference.object_hash.as_prefixed_str();
@@ -355,7 +387,14 @@ impl Publication {
                     .map_err(|_| invalid("task bundle scope revision exceeds storage range"))?,
             ],
         )?;
-        verify_staged_bundle(tx, &daemon, &self.command(), self.assignee, &self.document)?;
+        verify_staged_bundle(
+            tx,
+            config,
+            &daemon,
+            &self.command(),
+            self.assignee,
+            &self.document,
+        )?;
         let field = selection_field(&self.envelope, &slot);
         tx.execute(
             "INSERT INTO object_references
@@ -380,7 +419,7 @@ fn invalid(message: &str) -> StoreError {
     }
 }
 
-fn current_daemon(
+pub(crate) fn current_daemon(
     conn: &Connection,
     envelope: &CommandEnvelope,
 ) -> Result<DaemonStateRow, StoreError> {
@@ -412,7 +451,7 @@ fn lookup_receipt(
     })
 }
 
-fn ready_assignment(
+pub(crate) fn ready_assignment(
     conn: &Connection,
     envelope: &CommandEnvelope,
     caller: &CallerAuthority,
@@ -476,7 +515,7 @@ fn selection_field(envelope: &CommandEnvelope, slot: &AssignmentRevision) -> Str
     )
 }
 
-fn selected_bundle(
+pub(crate) fn selected_bundle(
     conn: &Connection,
     envelope: &CommandEnvelope,
     slot: &AssignmentRevision,

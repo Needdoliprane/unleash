@@ -188,6 +188,14 @@ fn prepare_agent(
         .project_id
         .ok_or_else(|| invalid("agent project required"))?;
     let task = read_ready_task(conn, envelope, project, caller, selection)?;
+    // REQ-MODEL-018 : la politique se lit dans la définition engagée du run ; un run sous
+    // `model_policy=forbidden` ne reçoit aucun agent, avant tout effet.
+    crate::role_model_policy::require_run_allows_model_calls(
+        conn,
+        config,
+        task.definition,
+        &task.node_id,
+    )?;
     let plan = read_task_plan(conn, config, envelope, project, &task)?;
     plan.revalidate_start(conn)?;
     let role = plan.resolve_task_worker_role(

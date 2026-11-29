@@ -174,6 +174,12 @@ struct Binding {
     configured_profile_digest: Option<Sha256Digest>,
     policy_hash: String,
     bundle_schema: i64,
+    /// Digest du contenu de la définition de workflow engagée par le run.
+    definition_hash: String,
+    /// Nœud de définition activé pour la tâche.
+    node_id: String,
+    /// Politique modèle versionnée que le rôle assigné épingle, résolue et active.
+    role_policy: Option<crate::role_model_policy::PinnedRolePolicy>,
     context: String,
     context_hash: String,
     context_schema: i64,
@@ -203,6 +209,9 @@ impl Binding {
             configured_profile_digest: None,
             policy_hash: row.get("allowed_model_policy_hash")?,
             bundle_schema: row.get("bundle_schema")?,
+            definition_hash: row.get("definition_hash")?,
+            node_id: row.get("node_id")?,
+            role_policy: None,
             context: row.get("manifest_id")?,
             context_hash: row.get("context_hash")?,
             context_schema: row.get("context_schema")?,
@@ -217,6 +226,7 @@ const READY_BINDING_SQL: &str = "SELECT t.mission_id,t.run_id,t.step_id,t.contra
                 sess.session_id,a.role_version_id,r.workflow_version_id,b.requested_model_profile_version_id,
                 b.allowed_model_policy_hash,b.schema_version AS bundle_schema,c.manifest_id,
                 c.content_hash AS context_hash,c.schema_version AS context_schema,c.base_session_revision,
+                w.content_hash AS definition_hash,s.definition_node_id AS node_id,
                 cr.command_type='StartRun' AS workflow_entry
          FROM tasks t
          JOIN workflow_runs r ON r.run_id=t.run_id AND r.mission_id=t.mission_id
@@ -278,6 +288,7 @@ const READY_BINDING_SQL: &str = "SELECT t.mission_id,t.run_id,t.step_id,t.contra
 
 fn read_binding(
     conn: &Connection,
+    config: &StoreConfig,
     daemon: &DaemonStateRow,
     command: &AssignmentCommand<'_>,
     assignee: AgentId,
@@ -317,6 +328,16 @@ fn read_binding(
                     .to_owned(),
             )
         })?;
+    // Le writer décide lui-même, avant toute écriture : un run sous `model_policy=forbidden`
+    // n'accepte aucune affectation (REQ-MODEL-018) et une politique de rôle révoquée, absente
+    // ou inaccessible refuse la mise en file (REQ-MODEL-002).
+    crate::role_model_policy::require_run_allows_model_calls(
+        conn,
+        config,
+        &row.definition_hash,
+        &row.node_id,
+    )?;
+    row.role_policy = crate::role_model_policy::resolve(conn, config, daemon, &row.role_version)?;
     let current = revision(row.task_revision)?;
     if current != envelope.expected_revision {
         return Err(StoreError::RevisionConflict {
@@ -430,7 +451,7 @@ pub(crate) fn verify_published(
     let assignee = agent_id(command.envelope)?;
     store.read_snapshot(|conn, _| {
         let daemon = read_daemon_state_conn(conn)?;
-        let binding = read_binding(conn, &daemon, &command, assignee)?;
+        let binding = read_binding(conn, store.config(), &daemon, &command, assignee)?;
         crate::task_bundle::require_selected_bundle(conn, &command, assignee)?;
         let bundle = read_document(conn, store.config(), preparation.effective_bundle_hash)?;
         verify_bundle_document(&command, assignee, &binding, &bundle)?;
@@ -472,6 +493,11 @@ fn verify_bundle_document(
             "configured task profile digest differs from its selected version".to_owned(),
         ));
     }
+    // Le bundle épingle exactement la politique de rôle résolue : identité, version, digest et
+    // provenance (REQ-MODEL-002).
+    if let Some(policy) = &binding.role_policy {
+        crate::role_model_policy::require_bundle_pins_policy(bundle, policy)?;
+    }
     let bundle_identity = json!({
         "schema_version": binding.bundle_schema,
         "agent_id": assignee,
@@ -511,12 +537,13 @@ fn verify_bundle_document(
 
 pub(crate) fn verify_staged_bundle(
     conn: &Connection,
+    config: &StoreConfig,
     daemon: &DaemonStateRow,
     command: &AssignmentCommand<'_>,
     assignee: AgentId,
     document: &Value,
 ) -> Result<(), StoreError> {
-    let binding = read_binding(conn, daemon, command, assignee)?;
+    let binding = read_binding(conn, config, daemon, command, assignee)?;
     verify_bundle_document(command, assignee, &binding, document)
 }
 
@@ -549,7 +576,7 @@ pub(crate) fn queue_tx(
     let envelope = command.envelope;
     let prep = command.preparation;
     let assignee = agent_id(envelope)?;
-    let binding = read_binding(tx, daemon, command, assignee)?;
+    let binding = read_binding(tx, config, daemon, command, assignee)?;
     crate::task_bundle::require_selected_bundle(tx, command, assignee)?;
     let run = binding.run.parse::<RunId>().map_err(|_| {
         StoreError::InvariantViolation("invalid run identity for ready task".to_owned())

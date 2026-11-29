@@ -164,6 +164,66 @@ pub struct ModelPolicyVersion {
     revocation: Option<ModelPolicyRevocation>,
 }
 
+// Accesseurs de lecture réservés au crate, pour la résolution de la politique de rôle
+// (`role_model_policy`). Ils n'écrivent rien et ne touchent ni `read_history`, ni `append_tx`,
+// ni `result_ref_tx`.
+impl ModelPolicyVersion {
+    /// Identité stable de la politique, dans le namespace de son scope.
+    pub(crate) fn policy_id(&self) -> &ModelPolicyId {
+        &self.policy_id
+    }
+
+    /// Numéro de la version publiée.
+    pub(crate) fn version_number(&self) -> u64 {
+        self.version
+    }
+
+    /// Digest canonique du document publié.
+    pub(crate) fn digest(&self) -> Sha256Digest {
+        self.digest
+    }
+
+    /// Référence stable `model-policy:<id>:<version>:<digest>`.
+    pub(crate) fn policy_version_ref(&self) -> &str {
+        &self.policy_version_ref
+    }
+
+    /// Profils exacts que cette version autorise.
+    pub(crate) fn allowed_profiles(&self) -> &[PreferredProfileRef] {
+        &self.allowed_profiles
+    }
+
+    /// Capacités que cette version autorise.
+    pub(crate) fn allowed_capabilities(&self) -> &[String] {
+        &self.allowed_capabilities
+    }
+
+    /// Replis ordonnés que cette version autorise.
+    pub(crate) fn fallback_profiles(&self) -> &[PreferredProfileRef] {
+        &self.fallback_profiles
+    }
+
+    /// Plafonds publiés ; chacun s'intersecte avec les autres limites effectives.
+    pub(crate) fn limits(&self) -> ModelPolicyLimits {
+        self.limits
+    }
+
+    /// Auteur de la publication.
+    pub(crate) fn principal_id(&self) -> &ActorId {
+        &self.principal_id
+    }
+
+    /// Reçu de la publication.
+    pub(crate) fn command_receipt_id(&self) -> ReceiptId {
+        self.command_receipt_id
+    }
+
+    /// Révocation de cette version exacte, si un fait distinct l'a révoquée.
+    pub(crate) fn revocation(&self) -> Option<&ModelPolicyRevocation> {
+        self.revocation.as_ref()
+    }
+}
+
 /// Document publié couvert par le digest ; ni la référence ni la révocation n'en font partie.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
