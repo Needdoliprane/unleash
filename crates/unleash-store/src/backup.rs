@@ -245,6 +245,21 @@ fn verify_sqlite_integrity_and_fks(conn: &Connection) -> Result<(bool, usize), S
     Ok((true, 0))
 }
 
+fn ensure_standalone_snapshot(backup_dir: &Path) -> Result<(), StoreError> {
+    for name in ["db.sqlite-wal", "db.sqlite-shm", "db.sqlite-journal"] {
+        match fs::symlink_metadata(backup_dir.join(name)) {
+            Ok(_) => {
+                return Err(StoreError::RestoreIncomplete(format!(
+                    "le snapshot SQLite doit être autonome : fichier annexe {name}"
+                )));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
 fn inspect_backup_snapshot(snapshot_db: &Path) -> Result<SnapshotInspection, StoreError> {
     let conn = Connection::open_with_flags(
         snapshot_db,
@@ -738,9 +753,19 @@ fn continue_backup_from_barrier(
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
         .map_err(StoreError::from_rusqlite)?;
-        let bkp = Backup::new(&src_conn, &mut dst_conn).map_err(StoreError::from_rusqlite)?;
-        bkp.step(-1).map_err(StoreError::from_rusqlite)?;
+        {
+            let bkp = Backup::new(&src_conn, &mut dst_conn)?;
+            bkp.step(-1)?;
+        }
+        let journal_mode: String =
+            dst_conn.pragma_update_and_check(None, "journal_mode", "DELETE", |row| row.get(0))?;
+        if !journal_mode.eq_ignore_ascii_case("delete") {
+            return Err(StoreError::RestoreIncomplete(
+                "impossible de produire un snapshot SQLite autonome".to_owned(),
+            ));
+        }
     }
+    ensure_standalone_snapshot(&req.destination_dir)?;
     set_path_permissions(&snapshot_db_path, 0o600)?;
     File::open(&snapshot_db_path)?.sync_all()?;
     sync_dir(&req.destination_dir)?;
@@ -921,6 +946,7 @@ pub(crate) fn validate_backup_dir(
         )));
     }
 
+    ensure_standalone_snapshot(backup_dir)?;
     let conn = Connection::open_with_flags(
         &db_path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,

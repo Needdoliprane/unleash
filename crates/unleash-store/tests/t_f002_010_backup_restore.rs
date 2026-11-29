@@ -80,8 +80,7 @@ impl ExecutorNeutralizer for Host100Neutralizer {
 }
 
 #[test]
-fn t_f002_010_requires_a_self_contained_backup_snapshot()
--> Result<(), Box<dyn std::error::Error>> {
+fn t_f002_010_requires_a_self_contained_backup_snapshot() -> Result<(), Box<dyn std::error::Error>> {
     let dir = local_test_dir("f002-010-self-contained-backup")?;
     let source = StoreConfig::new(dir.path().join("source"));
     let target = StoreConfig::new(dir.path().join("target"));
@@ -121,7 +120,7 @@ fn t_f002_010_requires_a_self_contained_backup_snapshot()
             "le snapshot doit refuser le fichier annexe {sidecar} : {result:?}"
         );
         assert!(!target.data_root.try_exists()?);
-        assert_eq!(std::fs::read(&source.db_path)?, source_bytes);
+        assert!(std::fs::read(&source.db_path)? == source_bytes);
         assert!(path.try_exists()?);
         std::fs::remove_file(path)?;
     }
