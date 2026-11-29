@@ -546,6 +546,15 @@ fn t_f011_003_certain_refusal_without_typed_proof_stays_refused_for_renewal() {
         unreachable!()
     };
     receipt.state = ActionState::ObservedFailure;
+    // Relu après le dispatch durable : l'intention porte désormais le marqueur du courtier.
+    let engaged = store
+        .inspect_terminal_renewal_request(
+            &allocation.context.actor_id,
+            unleash_domain::CommandId::from_u128(CONTROL),
+        )
+        .unwrap()
+        .value
+        .unwrap();
     let action = store
         .inspect_broker_action(renewal.context.action_id)
         .unwrap()
@@ -566,7 +575,7 @@ fn t_f011_003_certain_refusal_without_typed_proof_stays_refused_for_renewal() {
             .unwrap()
             .value
             .unwrap(),
-        renewal,
+        engaged,
         "l'intention de renouvellement n'est pas modifiée"
     );
     assert_eq!(
