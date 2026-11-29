@@ -25,9 +25,9 @@ use unleash_store::{
     AdmissionCommit, AdmissionDecision, AdmissionOutcome, AdmissionUnit, AggregateKind,
     CallerAuthority, CommandMutation, CommitCommandRequest, CommitOutcome, ExecutionPoolParams,
     FenceAssertion, PreparedTaskAssignment, ProviderProfileConfiguration,
-    ProviderProfilePreparation, StoreConfig, StoreError, UnleashStore, WorkerLaunchPreparation,
-    WorkerProcessObservation, WorkerWorkflowTask, WorkflowEntryContract, WorkflowEntryRulePass,
-    WorkflowValidationRegistryScope,
+    ProviderProfilePreparation, ReadEventsOutcome, StoreConfig, StoreError, UnleashStore,
+    WorkerLaunchPreparation, WorkerProcessObservation, WorkerWorkflowTask, WorkflowEntryContract,
+    WorkflowEntryRulePass, WorkflowValidationRegistryScope,
 };
 use unleash_testkit::local_test_dir;
 use uuid::Uuid;
@@ -441,6 +441,22 @@ pub(crate) fn prepare_native_sequence_admission(directory: &Path) -> (Fixture, A
 #[test]
 #[ignore = "requires the packaged Rust worker via UNLEASH_TEST_AGENT_WORKER_BIN"]
 fn t_f008_006_refuses_native_sequence_completion_after_run_revision_advances() {
+    assert_native_sequence_revision_conflict(RevisionChange::DuringGuard);
+}
+
+#[test]
+#[ignore = "requires the packaged Rust worker via UNLEASH_TEST_AGENT_WORKER_BIN"]
+fn t_f008_006_refuses_native_sequence_completion_when_run_advanced_after_verdict() {
+    assert_native_sequence_revision_conflict(RevisionChange::BeforeSnapshot);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RevisionChange {
+    BeforeSnapshot,
+    DuringGuard,
+}
+
+fn assert_native_sequence_revision_conflict(change: RevisionChange) {
     let directory = local_test_dir("native-sequence-run-revision").unwrap();
     let (fixture, admission) = prepare_native_sequence_admission(directory.path());
     let run = workflow_run::RUN;
@@ -483,12 +499,29 @@ fn t_f008_006_refuses_native_sequence_completion_after_run_revision_advances() {
     let before = store.get_run_snapshot(run, project, None).unwrap();
     assert_eq!(before.value.state, "running");
     assert_eq!(before.cursor, completion.0);
-    let revision = Revision::new(u64::try_from(before.value.revision).unwrap());
-    advance.expected_revision = revision;
     let owned = read_attempt_state(&store, &binding);
     assert_eq!(owned.attempt, "running");
     assert_eq!(owned.reservation, "held");
-    let mut advanced_run = None;
+    let revision = completion_verdict_run_revision(
+        &store,
+        start,
+        completion.0,
+        binding.attempt_id,
+        owned.revision,
+    );
+    assert_eq!(
+        revision.as_u64(),
+        u64::try_from(before.value.revision).unwrap()
+    );
+    advance.expected_revision = revision;
+    let mut pending_advance = Some(advance);
+    let mut advance_at = |point| {
+        if change == point {
+            let envelope = pending_advance.take().expect("one revision change");
+            advance_running_fixture_revision(&store, envelope);
+        }
+    };
+    advance_at(RevisionChange::BeforeSnapshot);
     let result = store.finish_native_sequence(
         preparation,
         (start, identity),
@@ -498,26 +531,12 @@ fn t_f008_006_refuses_native_sequence_completion_after_run_revision_advances() {
             let done = super::sequence::evaluate_done(definition, candidate)
                 .expect("evaluate the pinned guard against the actual worker output");
             assert_eq!(done, GuardTruth::True);
-            advance_running_fixture_revision(&store, advance);
-            advanced_run = Some(store.get_run_snapshot(run, project, None).unwrap().value);
+            advance_at(RevisionChange::DuringGuard);
             Ok(done)
         },
     );
-    let Some(advanced) = advanced_run else {
-        panic!("the recorded pass must reach the guard and its concurrent write: {result:?}");
-    };
-    assert_eq!(advanced.state, "running");
-    assert_eq!(advanced.revision, before.value.revision + 1);
-    let Err(StoreError::RevisionConflict {
-        current_revision,
-        expected_revision,
-        command_id: None,
-    }) = result
-    else {
-        panic!("completion evaluated at {revision:?} must refuse the advanced run: {result:?}");
-    };
-    assert_eq!(expected_revision, revision);
-    assert_eq!(current_revision, revision.next());
+    assert!(pending_advance.is_none(), "missing run revision change: {result:?}");
+    assert_completion_conflict(result, revision);
     let after = store.get_run_snapshot(run, project, None).unwrap();
     assert_eq!(after.value.state, "running");
     assert_eq!(after.value.revision, before.value.revision + 1);
@@ -538,10 +557,53 @@ fn t_f008_006_refuses_native_sequence_completion_after_run_revision_advances() {
     Arc::into_inner(store).unwrap().shutdown().unwrap();
 }
 
+fn completion_verdict_run_revision(
+    store: &UnleashStore,
+    start: EventCursor,
+    completion: EventCursor,
+    attempt: AttemptId,
+    invocation_revision: i64,
+) -> Revision {
+    let ReadEventsOutcome::Events { events, .. } = store
+        .read_events(start.stream_id, start.sequence, 32, None)
+        .unwrap()
+    else {
+        panic!("the native worker journal must be readable after InvocationStarted");
+    };
+    let verdict = events
+        .iter()
+        .find(|event| EventCursor::new(event.stream_id, event.sequence) == completion)
+        .expect("the worker's persisted completion cursor must identify its verdict");
+    assert_eq!(verdict.event_type, "ContractEvaluated");
+    assert_eq!(verdict.aggregate_id, workflow_run::RUN.as_uuid());
+    assert_eq!(verdict.payload.get("phase"), Some(&json!("completion")));
+    assert_eq!(verdict.payload.get("verdict"), Some(&json!("pass")));
+    assert_eq!(verdict.payload.get("attempt_id"), Some(&json!(attempt)));
+    assert_eq!(
+        verdict.payload.get("evaluated_subject_revision"),
+        Some(&json!(invocation_revision))
+    );
+    verdict.aggregate_revision
+}
+
+fn assert_completion_conflict(result: Result<EventCursor, StoreError>, revision: Revision) {
+    let Err(StoreError::RevisionConflict {
+        current_revision,
+        expected_revision,
+        command_id: None,
+    }) = result
+    else {
+        panic!("completion evaluated at {revision:?} must refuse the advanced run: {result:?}");
+    };
+    assert_eq!(expected_revision, revision);
+    assert_eq!(current_revision, revision.next());
+}
+
 fn advance_running_fixture_revision(store: &UnleashStore, mut envelope: CommandEnvelope) {
     let actor = ActorId::new(SKILL_OPERATOR).unwrap();
     envelope.actor_ref = Some(actor.to_string());
     let run_id = RunId::from_uuid(envelope.aggregate_id);
+    let project = envelope.project_id.unwrap();
     let next = envelope.expected_revision.next();
     let outcome = store
         .commit_command(CommitCommandRequest {
@@ -565,6 +627,9 @@ fn advance_running_fixture_revision(store: &UnleashStore, mut envelope: CommandE
         .expect("the independent fixture command must advance the running revision");
     assert!(matches!(outcome, CommitOutcome::Committed(_)));
     assert_eq!(outcome.receipt().new_revision, next);
+    let advanced = store.get_run_snapshot(run_id, project, None).unwrap().value;
+    assert_eq!(advanced.state, "running");
+    assert_eq!(u64::try_from(advanced.revision).unwrap(), next.as_u64());
 }
 
 #[test]
