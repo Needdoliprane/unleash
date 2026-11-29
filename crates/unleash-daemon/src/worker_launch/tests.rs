@@ -4,6 +4,7 @@
 mod workflow_sequence;
 
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
@@ -12,18 +13,20 @@ use unleash_agent_worker::{
     WorkerReplyKind, WorkerWireVersion, run_inherited_channel,
 };
 use unleash_domain::{
-    ActorId, AgentLevel, AttemptId, InvocationId, ProjectId, Revision, Sha256Digest,
+    ActorId, AgentLevel, AttemptId, DaemonInstanceId, GuardTruth, InvocationId, ProjectId, Revision,
+    RunId, RunState, Sha256Digest,
 };
 use unleash_harness::contract::{SchemaCheck, SchemaVerdict, evaluate_schema_rule};
+use unleash_platform::{current_boot_identity, effective_uid};
 use unleash_protocol::{
     CommandEnvelope, EventCursor, ReceiptState, canonical_sha256, canonicalize_to_vec, read_frame,
 };
 use unleash_store::{
     AdmissionCommit, AdmissionDecision, AdmissionOutcome, AdmissionUnit, AggregateKind,
     CallerAuthority, CommandMutation, CommitCommandRequest, CommitOutcome, ExecutionPoolParams,
-    PreparedTaskAssignment, ProviderProfileConfiguration, ProviderProfilePreparation, StoreConfig,
-    StoreError, UnleashStore, WorkerLaunchPreparation, WorkerProcessObservation,
-    WorkerWorkflowTask, WorkflowEntryContract, WorkflowEntryRulePass,
+    FenceAssertion, PreparedTaskAssignment, ProviderProfileConfiguration,
+    ProviderProfilePreparation, StoreConfig, StoreError, UnleashStore, WorkerLaunchPreparation,
+    WorkerProcessObservation, WorkerWorkflowTask, WorkflowEntryContract, WorkflowEntryRulePass,
     WorkflowValidationRegistryScope,
 };
 use unleash_testkit::local_test_dir;
@@ -39,11 +42,12 @@ use crate::start_assignment_tests::workflow_run::{
 };
 use crate::worker_shutdown_tests::{
     admission_fixture::{POOL, observe},
-    worker_admission_fixture::admit_worker_fixture,
+    worker_admission_fixture::{admit_worker_fixture, worker_test_executable},
 };
 use crate::workflow_validation_catalogue::{local_contract_rules, matches_local_contract_profile};
 
 const OUTPUT_JSON: &str = " {\r\n  \"bulk\": true,\r\n  \"nom\": \"été\"\r\n}\r\n";
+const SKILL_OPERATOR: &str = "user:worker-skill-fixture";
 
 #[test]
 fn t_f003_001_collects_owned_invocation_output() {
@@ -381,9 +385,21 @@ fn configure_native_skill(skill: &mut Value, profile: &mut Value) {
     *skill = native;
 }
 
-pub(crate) fn prepare_native_sequence_admission(
-    config: StoreConfig,
-) -> (UnleashStore, AdmissionCommit) {
+pub(crate) fn prepare_native_sequence_admission(directory: &Path) -> (Fixture, AdmissionCommit) {
+    let boot = current_boot_identity().unwrap();
+    let mut config = StoreConfig::new(directory);
+    config.owner_uid = effective_uid();
+    boot.as_str().clone_into(&mut config.boot_identity);
+    config.min_free_space_bytes = 64 * 1024 * 1024;
+    // The daemon installs the observed boot during recovery, before granting a lease.
+    let fresh = UnleashStore::open(config.clone()).unwrap();
+    fresh.initialize_daemon_principals().unwrap();
+    let instance = DaemonInstanceId::from_uuid(config.id_generator.new_uuid());
+    let (_, previous, started) = fresh
+        .enter_daemon_recovery(boot.as_str(), instance)
+        .unwrap();
+    crate::recovery::classify_and_finish_recovery(&fresh, previous, started.event_id).unwrap();
+    fresh.shutdown().unwrap();
     let (fixture, _, _, admission) = prepare_skill_activation(
         config,
         |workflow| {
@@ -393,7 +409,129 @@ pub(crate) fn prepare_native_sequence_admission(
         },
         configure_native_skill,
     );
-    (fixture.store, admission)
+    assert_eq!(admission.lease.boot_identity, boot.as_str());
+    (fixture, admission)
+}
+
+#[test]
+#[ignore = "requires the packaged Rust worker via UNLEASH_TEST_AGENT_WORKER_BIN"]
+fn t_f008_006_refuses_native_sequence_completion_after_run_revision_advances() {
+    let directory = local_test_dir("native-sequence-run-revision").unwrap();
+    let (fixture, admission) = prepare_native_sequence_admission(directory.path());
+    let run = workflow_run::RUN;
+    let mut advance = fixture.envelope(
+        0xf008_0060,
+        run.as_uuid(),
+        Revision::INITIAL,
+        "FixtureTransitionRun",
+    );
+    let project = advance.project_id.unwrap();
+    let store = Arc::new(fixture.store);
+    let lease = admission.lease.clone();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let pending = runtime
+        .block_on(super::prepare_invocation_worker(
+            Arc::clone(&store),
+            admission,
+            &worker_test_executable(),
+        ))
+        .unwrap();
+    let preparation = pending.preparation().clone();
+    let identity = pending.process_observation();
+    let binding = pending.ready().binding.clone();
+    assert_eq!(preparation.workflow_task().unwrap().run_id(), run);
+    let mut worker = runtime
+        .block_on(pending.activate(Arc::clone(&store)))
+        .unwrap();
+    let start = worker.start_cursor();
+    let completion = runtime
+        .block_on(worker.collect_output_until_shutdown(std::future::pending()))
+        .unwrap()
+        .expect("pinned completion verdict for the native sequence");
+    let exit = runtime.block_on(worker.pending.reap()).unwrap();
+    assert!(exit.success());
+    drop(worker);
+
+    let before = store.get_run_snapshot(run, project, None).unwrap();
+    assert_eq!(before.value.state, "running");
+    assert_eq!(before.cursor, completion.0);
+    let revision = Revision::new(u64::try_from(before.value.revision).unwrap());
+    advance.expected_revision = revision;
+    let owned = read_attempt_state(&store, &binding);
+    assert_eq!(owned.attempt, "running");
+    assert_eq!(owned.reservation, "held");
+    let result = store.finish_native_sequence(
+        preparation,
+        (start, identity),
+        completion,
+        exit,
+        |definition, candidate| {
+            let done = super::sequence::evaluate_done(definition, candidate)?;
+            assert_eq!(done, GuardTruth::True);
+            advance_running_fixture_revision(&store, advance);
+            Ok(done)
+        },
+    );
+    let Err(StoreError::RevisionConflict {
+        current_revision,
+        expected_revision,
+        command_id: None,
+    }) = result
+    else {
+        panic!("completion evaluated at {revision:?} must refuse the advanced run: {result:?}");
+    };
+    assert_eq!(expected_revision, revision);
+    assert_eq!(current_revision, revision.next());
+    let after = store.get_run_snapshot(run, project, None).unwrap();
+    assert_eq!(after.value.state, "running");
+    assert_eq!(after.value.revision, before.value.revision + 1);
+    assert_eq!(
+        after.cursor, before.cursor,
+        "the journal must end at the persisted output verdict"
+    );
+    assert_eq!(read_attempt_state(&store, &binding), owned);
+    store
+        .validate_lease_fence(&FenceAssertion {
+            lease_id: lease.lease_id,
+            authority_generation: lease.authority_generation,
+            daemon_epoch: lease.daemon_epoch,
+            fence: lease.fence,
+            owner_id: lease.owner_id,
+        })
+        .unwrap();
+    Arc::into_inner(store).unwrap().shutdown().unwrap();
+}
+
+fn advance_running_fixture_revision(store: &UnleashStore, mut envelope: CommandEnvelope) {
+    let actor = ActorId::new(SKILL_OPERATOR).unwrap();
+    envelope.actor_ref = Some(actor.to_string());
+    let run_id = RunId::from_uuid(envelope.aggregate_id);
+    let next = envelope.expected_revision.next();
+    let outcome = store
+        .commit_command(CommitCommandRequest {
+            actor_id: actor,
+            envelope,
+            target_aggregate: AggregateKind::WorkflowRun,
+            operation_id: None,
+            receipt_state: ReceiptState::Completed,
+            result_ref: None,
+            retention_days_override: None,
+            fence_assertion: None,
+            mutation: CommandMutation::TransitionWorkflowRun {
+                run_id,
+                target_state: RunState::Running,
+                ended_at_ms: None,
+            },
+            events: vec![],
+            capacity_reservations: vec![],
+            budget_reservations: vec![],
+        })
+        .expect("the independent fixture command must advance the running revision");
+    assert!(matches!(outcome, CommitOutcome::Committed(_)));
+    assert_eq!(outcome.receipt().new_revision, next);
 }
 
 #[test]
@@ -640,7 +778,7 @@ fn prepare_skill_activation(
     let mut skill = Value::Null;
     let (fixture, create, caller) = workflow_run::prepare_with_entry_documents(
         config,
-        ActorId::new("user:worker-skill-fixture").unwrap(),
+        ActorId::new(SKILL_OPERATOR).unwrap(),
         AgentLevel::N,
         |workflow, scopes, project| {
             customize_workflow(workflow);

@@ -367,11 +367,9 @@ mod tests {
         admission_fixture::POOL,
         worker_admission_fixture::{admit_worker_fixture, worker_test_executable},
     };
-    use unleash_domain::{AttemptId, DaemonInstanceId, Sha256Digest, StepId};
-    use unleash_platform::{
-        ProcessVerification, current_boot_identity, effective_uid, verify_process_identity,
-    };
-    use unleash_store::{StoreConfig, WriteCriticality};
+    use unleash_domain::{AttemptId, Sha256Digest, StepId};
+    use unleash_platform::{ProcessVerification, verify_process_identity};
+    use unleash_store::WriteCriticality;
     use unleash_testkit::local_test_dir;
 
     #[test]
@@ -379,23 +377,8 @@ mod tests {
     fn t_f008_006_reconciled_completion_keeps_an_independent_worker_available() {
         let directory = local_test_dir("native-sequence-reconciled").unwrap();
         let executable = worker_test_executable();
-        let boot = current_boot_identity().unwrap();
-        let mut config = StoreConfig::new(directory.path());
-        config.owner_uid = effective_uid();
-        boot.as_str().clone_into(&mut config.boot_identity);
-        config.min_free_space_bytes = 64 * 1024 * 1024;
-        // The daemon installs the observed boot during recovery, before granting a lease.
-        let fresh = UnleashStore::open(config.clone()).unwrap();
-        fresh.initialize_daemon_principals().unwrap();
-        let instance = DaemonInstanceId::from_uuid(config.id_generator.new_uuid());
-        let (_, previous, started) = fresh
-            .enter_daemon_recovery(boot.as_str(), instance)
-            .unwrap();
-        crate::recovery::classify_and_finish_recovery(&fresh, previous, started.event_id).unwrap();
-        fresh.shutdown().unwrap();
-        let (store, first) = prepare_native_sequence_admission(config);
-        assert_eq!(first.lease.boot_identity, boot.as_str());
-        let store = Arc::new(store);
+        let (fixture, first) = prepare_native_sequence_admission(directory.path());
+        let store = Arc::new(fixture.store);
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
