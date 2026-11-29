@@ -133,6 +133,14 @@ pub struct OllamaChatPreparationInputs<'a> {
     pub body: &'a [u8],
 }
 
+impl std::fmt::Debug for OllamaChatPreparationInputs<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("OllamaChatPreparationInputs")
+            .finish_non_exhaustive()
+    }
+}
+
 impl OllamaChatPreparationInputs<'_> {
     fn matches_placement(&self) -> bool {
         let placement = self.placement;
