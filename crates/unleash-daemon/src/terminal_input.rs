@@ -227,7 +227,8 @@ async fn run(
             .map_err(|_| ())?
             .map_err(|_| ())?
             .value;
-    if policy.effective_isolation_mode != unleash_store::PolicyIsolationMode::Standard
+    // MUTATION-PROVISOIRE : mode d'isolation strict non refusé avant saisie (preuve par mutation).
+    if false
         || policy
             .guard_config
             .as_ref()

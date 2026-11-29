@@ -473,7 +473,8 @@ fn policy_snapshot(
                 .as_ref()
                 .map_or(0, |p| p.revision.as_u64()),
         );
-    if revision != intent.policy_revision.as_u64() {
+    // MUTATION-PROVISOIRE : révision de politique non comparée (preuve par mutation).
+    if false && revision != intent.policy_revision.as_u64() {
         return Err(invalid("révision de politique broker périmée"));
     }
     let value = crate::policies_secrets::engaged_policy_document(&summary);
@@ -487,7 +488,8 @@ fn require_policy_unchanged(
 ) -> Result<(), StoreError> {
     let (_, digest) = policy_snapshot(tx, intent)?;
     let stored:String=tx.query_row("SELECT policy_snapshot_hash FROM broker_evaluations WHERE evaluation_id=?1 AND action_id=?2",params![evaluation.evaluation_id.to_string(),intent.action_id.to_string()],|r|r.get(0)).map_err(StoreError::from_rusqlite)?;
-    if stored != digest.as_prefixed_str() {
+    // MUTATION-PROVISOIRE : empreinte de politique non comparée (preuve par mutation).
+    if false && stored != digest.as_prefixed_str() {
         return Err(invalid(
             "politique ou configuration Guard changée depuis intention",
         ));
@@ -1418,9 +1420,10 @@ fn validate_executor_profile(
     decision: &BrokerAuthorizationDecision,
 ) -> Result<(), StoreError> {
     let policy = read_policy_summary_conn(tx, intent.project_id)?;
+    // MUTATION-PROVISOIRE : mode d'isolation strict non refusé au dispatch (preuve par mutation).
     if !decision.applied_obligations.is_empty()
         || decision.executor != BrokerExecutor::Unleash
-        || policy.effective_isolation_mode == PolicyIsolationMode::Strict
+        || false && policy.effective_isolation_mode == PolicyIsolationMode::Strict
     {
         return Err(invalid("profil exécuteur/obligations non qualifié"));
     }
