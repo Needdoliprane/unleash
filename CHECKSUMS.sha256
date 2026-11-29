@@ -124,7 +124,7 @@ ef70c3e669fff22384a91b767449f98b0890239eee75e8a7a9d2e4491178c2ea  .claude/brief/
 08e0a0152f290d07fa66453243218c404530afc1dcb92e9fc5d8e24aa366b6eb  .claude/catalog/README.md
 ebada43196a78cf918ecc0e4af4141558a77bbe172b7ab51036291744a82a002  .claude/catalog/design-catalog.json
 bcdc9be2f4559a4d743d08307d710c818606896b4c59f55cb831b01539ddd3d7  .claude/catalog/operations.json
-b3ac70d9479a7648545b935f8fca886bb4b4243e7cb18135cd68c1bb363eb755  .claude/catalog/package-manifest.json
+c51f505b9a9594c5dc3da3561f271f6e9269fb9a06f8c143b209a3b4f7ded1d7  .claude/catalog/package-manifest.json
 dc670318f9a2834c72d589fa921567ab3c2da5a6777d6d348697fd54b643f60b  .claude/design/activity-timeline.md
 7e66e407555c2cd16175e2f26c9515ede0d802d8e2bc53b2675d3883dfbfa2a8  .claude/design/agent-tree-and-status.md
 1558c901b73b4ce6ca5963a1b2a1c06864afc92f61b4f9ed1950ff841669c6ed  .claude/design/cli-tui-design.md
@@ -188,7 +188,7 @@ bfea65dc9164e350a446609d359464eb3fba7b8e1ce8663f133c6023375577d0  .claude/exampl
 c8b643de771416eb1cf5ddbc92faf4dc29e31e612a23cfc8f7ebea0868655eb8  .claude/features/F001-core-daemon/dependencies.md
 fb3c8484edb970e63ef6faa57da4c171ba406024dcf47793b2dc961be81d29b5  .claude/features/F001-core-daemon/interfaces.md
 732531fab612c66df9b886521f886b8aa6963ba1351d3231a769fc2107d509ae  .claude/features/F001-core-daemon/requirements.md
-f3d096a2bc6d36bd81d9bf0da745a42dddbb24e284f88fa26c19d9b5a2bb69ae  .claude/features/F001-core-daemon/technical-design.md
+9017cd42888c4e2c1d39ce95e1fc9dc1753192199f15c8b8ad7018379198994f  .claude/features/F001-core-daemon/technical-design.md
 3fa12462bfbaee895ccd4fcb97f3afeaca139037b83ef5af4c7e08f9d501a4cc  .claude/features/F001-core-daemon/tests.md
 40b155425c4d5a23deb1e1d0772513822cdd1ee1345fc9f45860fab3bbf112bc  .claude/features/F002-persistence-events/README.md
 fd154dafc9944ab86bd9b2d327c938030f48e7843747ec8300e8b327d0e7da4b  .claude/features/F002-persistence-events/acceptance.md
@@ -213,7 +213,7 @@ aa860eea041f970cdb71d17418f3412570544e00cba5ea59dfa5cb5d5daa7980  .claude/featur
 32530219c939774d82a2c2cf425e53aa54a834b1f9924b6be6cb43f73bf39318  .claude/features/F004-hierarchical-orchestration/tests.md
 c7ec1de33cc5f0547560d46c2645878de9596e117d54745655cef88cb0c14ebb  .claude/features/F005-workflow-engine/README.md
 0d9a9ebfe8d01677cef488dcfbfea92ddf5f80fbec704782b6db9ae296850e96  .claude/features/F005-workflow-engine/acceptance.md
-b4f85d1a74ccc57ef989a148b5b80d0d493f56437ef8e45ccc6132c179b97302  .claude/features/F005-workflow-engine/dependencies.md
+b9cf058aa49934c76ec3a2b21799d3145c9ef6cde8c952ef6be9360d6ab4acf9  .claude/features/F005-workflow-engine/dependencies.md
 4e77942889336522cf1c7a59d55bd11f3a5bfbee2e692c3557d9ebb902d69f96  .claude/features/F005-workflow-engine/interfaces.md
 406926b31dd332090a004cc6289d4adf86927d284a715efd21a261d114344be8  .claude/features/F005-workflow-engine/requirements.md
 4322dedb5ae6016919c94c340e354dfecab9fd45ee0453b19503c49954d65f9b  .claude/features/F005-workflow-engine/technical-design.md
@@ -279,7 +279,7 @@ d7e82b977ce9480e66f2157cc34ed6093edf93016cd0ec6b089d18cfa3734d6b  .claude/featur
 4b808471739ce28a8c7103d727352c1f3ece86a49ff0e8c76708e370a093c249  .claude/features/F014-gui/dependencies.md
 8a8e1bacc59aa1458b6d27c5235e0e1afc388c5776157f3fc8853799b5ca6ef5  .claude/features/F014-gui/interfaces.md
 00d9d41f1415fd83ab0ecbe80be270cf9b90a5dd11af2aac07c8a1d1c4e589e4  .claude/features/F014-gui/requirements.md
-6ad2cf5261657eb3d03dd14b161fd22bb764ac33cde50eda7a9b237621960543  .claude/features/F014-gui/technical-design.md
+bc59e75e4485d91507012715e0364eab80239151c6b412f54004b93461a621f7  .claude/features/F014-gui/technical-design.md
 8f7db0d4bef783a39728c625cc75ea026d7b70144fc846e5fd9107ee529ae222  .claude/features/F014-gui/tests.md
 00bd880ba2cb3e0d1df7857642702e0bf82a587a4a59f35e9796e1da66e92e7b  .claude/features/F015-cli-tui/README.md
 c5d2f1a87d91e1a4778f915379d7fed6bf21bcf9f015896be977d32d5474780b  .claude/features/F015-cli-tui/acceptance.md
