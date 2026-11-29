@@ -1060,7 +1060,8 @@ impl ActionExecutorPort for GitTargetMovedExecutor {
         secrets: &'a [ResolvedSecret],
     ) -> BoxFuture<'a, Result<ActionExecutionResult, ActionExecutionFailure>> {
         Box::pin(async move {
-            let [NormalizedResourceRef::GitRef { repo, ref_name }] = intent.resource_refs.as_slice()
+            let [NormalizedResourceRef::GitRef { repo, ref_name }] =
+                intent.resource_refs.as_slice()
             else {
                 panic!("une seule ref Git doit être autorisée");
             };
@@ -1108,7 +1109,9 @@ fn t_f010_006_records_git_target_moved_without_overwriting_it() {
             .enable_all()
             .build()
             .unwrap();
-        let git = runtime.block_on(GitFixture::initialize("workspace")).unwrap();
+        let git = runtime
+            .block_on(GitFixture::initialize("workspace"))
+            .unwrap();
         fixture = runtime.block_on(open_git_journal_fixture_with_repo(
             dir.path(),
             0xf010_0026,
@@ -1122,7 +1125,9 @@ fn t_f010_006_records_git_target_moved_without_overwriting_it() {
         .unwrap();
     let phase = assert_reopened_ref_dispatch(&reopened, None, &lease, &receipt);
     assert_eq!(
-        phase.pointer("/phase/reason").and_then(serde_json::Value::as_str),
+        phase
+            .pointer("/phase/reason")
+            .and_then(serde_json::Value::as_str),
         Some("TARGET_MOVED")
     );
 }
@@ -1168,8 +1173,10 @@ async fn dispatch_against_moved_git_ref(
             &fixture.store,
         ))),
     );
-    let AuthorizationOutcome::Authorized(decision) =
-        broker.authorize_action(intent, &fixture.authority).await.unwrap()
+    let AuthorizationOutcome::Authorized(decision) = broker
+        .authorize_action(intent, &fixture.authority)
+        .await
+        .unwrap()
     else {
         panic!("autorisation de la fixture Git attendue");
     };
