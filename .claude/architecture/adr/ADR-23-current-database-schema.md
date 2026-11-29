@@ -12,6 +12,10 @@ La V1 publiée fournira le premier schéma de référence. Jusqu’à cette publ
 
 La reprise, les transactions, les reçus et les garanties d’exclusion s’appliquent à des redémarrages sur le même schéma. Les contrats et profils explicitement retenus comme fonctionnalités de V1 suivent leurs propres exigences.
 
+## Précision du 29 novembre 2026
+
+Louis, le 29 novembre 2026 : tant que la V1 n’est pas disponible, l’héritage (`legacy`), la rétrocompatibilité et les migrations de base de données complexes sont interdits ; le sujet rouvre une fois la V1 disponible. Les données de développement sont perdues d’avance. Plutôt que d’enchaîner des migrations, la révision fournit un outil d’amorçage qui repose un jeu de données de développement reproductible par les opérations du daemon, et cet outil se maintient avec les contrats : une opération qui change le fait échouer à la compilation ou à son témoin. Les revues écartent tout chemin d’héritage, de rétrocompatibilité ou de conversion comme elles écartent une migration.
+
 ## Qualification
 
 Sur SQLite et sur le profil MySQL lorsqu’il est qualifié, [T-F002-005](../../features/F002-persistence-events/tests.md) crée une base vide, vérifie la réouverture et le rejet d’un autre schéma sans mutation. Les anciennes preuves de migration restent historiques. Les essais de mise à niveau à partir de la première V1 relèveront d’un contrat ultérieur.

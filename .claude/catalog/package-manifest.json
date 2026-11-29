@@ -14,7 +14,7 @@
     "cache/"
   ],
   "hash_algorithm": "sha256",
-  "source_tree_digest": "7e823f9c565be8655ebc2ac6538a1f7fd53dabfcaeca0dd25660a09129c46efe",
+  "source_tree_digest": "a46b9429038115127826d27f90f0bdde68e466c3049c2a155ce7c8d2bcf36263",
   "files": [
     {
       "path": "INDEX.md",
@@ -294,8 +294,8 @@
     },
     {
       "path": "architecture/adr/ADR-23-current-database-schema.md",
-      "sha256": "0b038cb91470a570b997758b4c9c1d356eed99398386b3e7d564007aaa11d335",
-      "bytes": 2257,
+      "sha256": "a1b6b802701e4bad5665fc9fd8581757ac3e342f8e82b99adfed4c51e38d42c5",
+      "bytes": 3007,
       "media_type": "text/markdown"
     },
     {
@@ -870,8 +870,8 @@
     },
     {
       "path": "dev/goal-protocol.md",
-      "sha256": "fd5266a3466cbaee3e43c01dde2ab3a236817cf82262693c23522dec82a5b80e",
-      "bytes": 23873,
+      "sha256": "cd4dc15fb723387d1feb947ffe3b74e1eb0d4dac045faaca9a4f559e5cab5f5a",
+      "bytes": 24356,
       "media_type": "text/markdown"
     },
     {

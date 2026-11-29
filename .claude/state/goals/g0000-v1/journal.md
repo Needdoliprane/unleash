@@ -2004,6 +2004,21 @@ de plus. Ces mesures portent sur l’espace du banc Docker.
   force et atomiquement (jalons M2, M3, M4 ; branches de travail et
   d'archivage) ; `main` distant inchangé (`a8a4379a`).
   `.claude/evidence/g0000-v1/backup/20261129/push-20261129b.log`.
+
+- **Décision de Louis (29 novembre 2026, 19 h UTC) — héritage,
+  rétrocompatibilité, migrations** : « le legacy, la rétrocompatibilité,
+  les migrations complexes de base de données sont interdites tant que
+  la V1 n'est pas disponible ; cela deviendra un sujet lorsque la V1
+  sera disponible. Les données de la base sont perdables : au lieu de
+  faire des migrations de migration, autant prévoir un script qui seed
+  les données de dev et maintenir ce script à jour. » Inscrite dans
+  `AGENTS.md` §7, le protocole de goal (cadrage) et l'ADR-23 (précision
+  du 29 novembre 2026). Conséquences : la tranche « retrait des chemins
+  de compatibilité » (champs `legacy` de l'hôte de processus, lecture «
+  reference-only » des profils) est en cours ; une tranche « outil
+  d'amorçage des données de développement » est ouverte : un jeu de
+  données reproductible reposé par les opérations du daemon, maintenu
+  avec les contrats, en lieu et place de toute migration.
 - (REQ-MODEL-015, REQ-MODEL-006). Le dossier exige un placement
 - `approved_remote` ; `PlacementMethod` ne connaît que
 - `ManagedProcessNoEgress` : une sonde distante tarifiée se prépare mais
