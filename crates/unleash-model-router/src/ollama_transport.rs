@@ -42,6 +42,11 @@ const MAX_BODY: usize = 65_536;
 /// Broker verb for a native chat request.
 pub const OLLAMA_CHAT_VERB: &str = "model.ollama.chat";
 
+/// Largest accepted generation deadline, in milliseconds: the V1 default of the
+/// local model contract (REQ-MODEL-016). This is a local implementation bound,
+/// independent of the connection target, not a provider capability.
+pub const OLLAMA_CHAT_MAX_GENERATION_MS: u64 = 300_000;
+
 /// Caller-provided limits for one generation probe.
 #[derive(Debug, Clone, Copy)]
 pub struct OllamaChatLimits {
@@ -211,6 +216,7 @@ impl FrozenOllamaChatRequest {
             || url.path() != "/api/chat"
             || !(1..=512).contains(&limits.output_tokens)
             || !(1..=limits.total_ms).contains(&limits.connect_ms)
+            || limits.total_ms > OLLAMA_CHAT_MAX_GENERATION_MS
             || body.len() > MAX_BODY
         {
             return Err(OllamaChatError::InvalidRequest);
