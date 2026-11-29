@@ -379,13 +379,9 @@ fn check(
     budgets: &[BudgetReservationRequest],
 ) -> Result<(), StoreError> {
     let budgets = budgets.to_vec();
-    // Échec du writer et échec de la transaction ont le même type : résultat aplati.
-    match store.execute_in_writer_tx(WriteCriticality::Normal, move |tx, _| {
+    store.execute_in_writer_tx(WriteCriticality::Normal, move |tx, _| {
         validate_admission_budgets(tx, probe, &budgets)
-    }) {
-        Ok(outcome) => outcome,
-        Err(error) => Err(error),
-    }
+    })
 }
 
 /// Validates then reserves inside one writer transaction, as the admission port does.
@@ -396,13 +392,10 @@ fn reserve_on_writer(
 ) -> Result<(), StoreError> {
     let request = request.clone();
     let ids = Arc::clone(&store.config().id_generator);
-    match store.execute_in_writer_tx(WriteCriticality::Normal, move |tx, _| {
+    store.execute_in_writer_tx(WriteCriticality::Normal, move |tx, _| {
         validate_admission_budgets(tx, probe, std::slice::from_ref(&request))?;
         tx_reserve_budgets(tx, ids.as_ref(), &request)
-    }) {
-        Ok(outcome) => outcome,
-        Err(error) => Err(error),
-    }
+    })
 }
 
 /// Budget reservations, capacity reservations and dispatches engaged so far.
