@@ -524,7 +524,7 @@ pub(crate) fn occupied_slots(
                       WHERE c.probe_id=o.provider_probe_id AND c.phase IN ('connect','inventory'))
                 OR EXISTS(SELECT 1 FROM provider_probe_contexts c
                           JOIN provider_profiles f ON f.profile_version_ref=c.profile_version_ref
-                          WHERE c.probe_id=o.provider_probe_id AND f.profile_id IS NOT NULL
+                          WHERE c.probe_id=o.provider_probe_id
                             AND (?1 IS NULL OR NOT EXISTS(
                                 SELECT 1 FROM evidence e WHERE e.action_id=c.action_id
                                   AND e.producer_id=?2 AND e.snapshot_ref GLOB (?3 || '*')
