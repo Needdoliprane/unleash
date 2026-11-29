@@ -9,11 +9,11 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Barrier};
 use unleash_domain::{InvocationId, Revision, Sha256Digest, WaitReason};
 use unleash_domain::{PoolId, ReservationId};
+use unleash_protocol::ReasonCode;
 use unleash_store::{
     AdmissionCommit, AdmissionDecision, AdmissionEligibilityObservation, AdmissionOutcome,
     AdmissionUnit, AdmissionUrgency, ExecutionCheckpointObservation, StoreError,
 };
-use unleash_protocol::ReasonCode;
 use unleash_store::{ExecutionPoolParams, StoreConfig, UnleashStore, WriteCriticality};
 use unleash_testkit::local_test_dir;
 use uuid::Uuid;
@@ -154,7 +154,7 @@ fn t_f003_003_fifty_mixed_units_fill_the_pool_and_the_fifty_first_is_refused() {
     );
     assert_eq!(
         refused.as_ref().err().map(StoreError::reason_code),
-        Some(ReasonCode::ControlReserveIncoherent)
+        Some(Some(ReasonCode::ControlReserveIncoherent))
     );
     let admitted: i64 = store
         .read_snapshot(|conn, _| {

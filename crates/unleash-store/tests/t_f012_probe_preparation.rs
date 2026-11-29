@@ -22,11 +22,10 @@ use unleash_protocol::{
 };
 use unleash_store as fixture_store;
 use unleash_store::{
-    AdmissionDecision, AdmissionEligibilityObservation, AdmissionOutcome,
-    AdmissionSnapshotToken, AdmissionUnit,
-    AdmissionUrgency, BrokerPhase, BrokerPhaseCommit, BrokerPhaseRequest, BudgetAccountCharge,
-    BudgetReservationRequest, BudgetScopeType, CallerAuthority, CallerRole, CommandMutation,
-    CommitOutcome, CutpointObserver, NoopCutpointObserver, PolicyIsolationMode,
+    AdmissionDecision, AdmissionEligibilityObservation, AdmissionOutcome, AdmissionSnapshotToken,
+    AdmissionUnit, AdmissionUrgency, BrokerPhase, BrokerPhaseCommit, BrokerPhaseRequest,
+    BudgetAccountCharge, BudgetReservationRequest, BudgetScopeType, CallerAuthority, CallerRole,
+    CommandMutation, CommitOutcome, CutpointObserver, NoopCutpointObserver, PolicyIsolationMode,
     PreparedProviderProbe, PricingCheckStatus, ProviderProbeMandateChange,
     ProviderProbeMandateIssue, StoreConfig, StoreCutpoint, StoreError, UnleashStore,
     WriteCriticality,
@@ -231,11 +230,7 @@ fn pose_eligibility(
 ) -> AdmissionSnapshotToken {
     let unit = AdmissionUnit::Probe(record.context.probe_id);
     let snapshot = store.execution_admission_snapshot(pool).unwrap();
-    let candidate = snapshot
-        .queued
-        .iter()
-        .find(|row| row.unit == unit)
-        .unwrap();
+    let candidate = snapshot.queued.iter().find(|row| row.unit == unit).unwrap();
     store
         .record_admission_eligibility(AdmissionEligibilityObservation {
             evidence_id: next_evidence(),
@@ -269,6 +264,18 @@ fn pose_outside_eligibility(
     )
 }
 
+/// Éligibilité exacte du placement, posée directement : l'observateur de placement ne
+/// l'aurait pas accordée, puisqu'il consulte le budget avant de l'inscrire ; l'écrivain
+/// d'admission est alors seul à refuser.
+fn pose_placement_eligibility(
+    store: &UnleashStore,
+    pool: PoolId,
+    record: &PreparedProviderProbe,
+) -> AdmissionSnapshotToken {
+    let fact = generation_fixture::generation_placement_observation(store, record);
+    let object_hash = Sha256Digest::from_bytes(&canonicalize_to_vec(&fact).unwrap());
+    pose_eligibility(store, pool, record, OBSERVER, object_hash)
+}
 
 /// Profil distant tarifié (version 2) : `approved_remote`, prix déclaré valable sur la fenêtre.
 fn configure_remote_profile(store: &UnleashStore) {
@@ -612,7 +619,8 @@ fn t_f012_014_preparation_and_authorization_do_not_open_transport_dispatch() {
 // public d'admission n'est plus atteignable sans placement distant ; elle est tenue sur le
 // writer par `provider_probes::budget_tests`. Ici : une sonde locale n'obtient de capacité que
 // par le port d'admission, après son placement, et aucune réservation monétaire n'est inventée.
-fn t_f012_006_local_probe_capacity_exists_only_after_the_admission_port_without_budget_reservation() {
+fn t_f012_006_local_probe_capacity_exists_only_after_the_admission_port_without_budget_reservation()
+{
     let (store, _config, pool, _directory) = fixture(Arc::new(NoopCutpointObserver), None);
     let caller = caller();
     let mandate = mandate(&store, &caller);
@@ -736,11 +744,10 @@ fn t_f012_009_changed_profile_cannot_become_a_new_admission() {
         .find(|row| row.unit == AdmissionUnit::Probe(PROBE))
         .unwrap();
     assert!(candidate.eligibility_evidence.is_none());
-    let superseded_admission = store.commit_execution_admission(
-        pool,
-        superseded.token,
-        move |_| Ok(generation_fixture::admit(AdmissionUnit::Probe(PROBE))),
-    );
+    let superseded_admission =
+        store.commit_execution_admission(pool, superseded.token, move |_| {
+            Ok(generation_fixture::admit(AdmissionUnit::Probe(PROBE)))
+        });
     assert!(
         matches!(&superseded_admission, Err(StoreError::InvalidArgument { reason: None, message }) if message.as_str() == "éligibilité non observée"),
         "{superseded_admission:?}"
@@ -836,7 +843,11 @@ fn t_f012_006_omitted_exhausted_project_account_never_bypasses_the_budget() {
     // Une proposition qui omet le compte de projet épuisé est refusée avant toute réservation.
     let omitted = frozen_budget(&record, [(global_account(), MicrosAmount::ZERO)]);
     let refused = store.commit_execution_admission(pool, ready, move |_| {
-        Ok(admission(AdmissionUnit::Probe(PROBE), Some(project), vec![omitted]))
+        Ok(admission(
+            AdmissionUnit::Probe(PROBE),
+            Some(project),
+            vec![omitted],
+        ))
     });
     assert!(
         matches!(&refused, Err(StoreError::InvalidArgument { reason: None, message }) if message.as_str() == "ensemble des comptes probe incomplet, dupliqué ou hors portée"),
@@ -852,7 +863,11 @@ fn t_f012_006_omitted_exhausted_project_account_never_bypasses_the_budget() {
         ],
     );
     let refused = store.commit_execution_admission(pool, ready, move |_| {
-        Ok(admission(AdmissionUnit::Probe(PROBE), Some(project), vec![carried]))
+        Ok(admission(
+            AdmissionUnit::Probe(PROBE),
+            Some(project),
+            vec![carried],
+        ))
     });
     assert!(
         matches!(&refused, Err(StoreError::BudgetExhausted { account_id }) if *account_id == project_account().to_string()),
@@ -887,8 +902,7 @@ fn project_probe() -> (
     impl std::fmt::Debug,
 ) {
     let project = ProjectId::from_u128(91);
-    let (store, _config, pool, directory) =
-        fixture(Arc::new(NoopCutpointObserver), Some(project));
+    let (store, _config, pool, directory) = fixture(Arc::new(NoopCutpointObserver), Some(project));
     let caller = caller();
     let grant = ProviderProbeMandateChange::Issue(ProviderProbeMandateIssue {
         principal_id: ActorId::new("profile-user").unwrap(),
@@ -936,11 +950,7 @@ fn t_f012_006_project_account_beyond_its_limit_withholds_the_local_probe_admissi
     let unit = AdmissionUnit::Probe(PROBE);
     place(&store, &caller, &command, &record);
     let waiting = store.execution_admission_snapshot(pool).unwrap();
-    let candidate = waiting
-        .queued
-        .iter()
-        .find(|row| row.unit == unit)
-        .unwrap();
+    let candidate = waiting.queued.iter().find(|row| row.unit == unit).unwrap();
     assert!(
         candidate.eligibility_evidence.is_none(),
         "all applicable accounts apply, including an exhausted project"
@@ -963,11 +973,7 @@ fn t_f012_006_project_account_beyond_its_limit_withholds_the_local_probe_admissi
     set_spent(&store, project_account(), 0);
     place(&store, &caller, &command, &record);
     let ready = store.execution_admission_snapshot(pool).unwrap();
-    let available = ready
-        .queued
-        .iter()
-        .find(|row| row.unit == unit)
-        .unwrap();
+    let available = ready.queued.iter().find(|row| row.unit == unit).unwrap();
     assert!(available.eligibility_evidence.is_some());
     let admitted = store.commit_execution_admission(pool, ready.token, move |_| {
         Ok(admission(unit, Some(project), vec![]))
@@ -1078,11 +1084,7 @@ fn t_f012_006_local_unpriced_probe_cannot_skip_an_existing_budget_overrun() {
     let unit = AdmissionUnit::Probe(PROBE);
     place(&store, &caller, &command, &record);
     let waiting = store.execution_admission_snapshot(pool).unwrap();
-    let candidate = waiting
-        .queued
-        .iter()
-        .find(|row| row.unit == unit)
-        .unwrap();
+    let candidate = waiting.queued.iter().find(|row| row.unit == unit).unwrap();
     assert!(
         candidate.eligibility_evidence.is_none(),
         "an overrun account withholds eligibility"
@@ -1097,9 +1099,8 @@ fn t_f012_006_local_unpriced_probe_cannot_skip_an_existing_budget_overrun() {
     assert_eq!(counts(&store), (1, 1, 1, 1, 0, 0));
     // Dernier rempart : l'écrivain d'admission rend `BudgetExhausted` pour le compte en dépassement.
     let ready = pose_placement_eligibility(&store, pool, &record);
-    let denied = store.commit_execution_admission(pool, ready, move |_| {
-        Ok(generation_fixture::admit(unit))
-    });
+    let denied =
+        store.commit_execution_admission(pool, ready, move |_| Ok(generation_fixture::admit(unit)));
     assert!(
         matches!(&denied, Err(StoreError::BudgetExhausted { account_id }) if *account_id == account.to_string()),
         "{denied:?}"
@@ -1113,11 +1114,7 @@ fn t_f012_006_local_unpriced_probe_cannot_skip_an_existing_budget_overrun() {
     set_spent(&store, account, 1);
     place(&store, &caller, &command, &record);
     let ready = store.execution_admission_snapshot(pool).unwrap();
-    let available = ready
-        .queued
-        .iter()
-        .find(|row| row.unit == unit)
-        .unwrap();
+    let available = ready.queued.iter().find(|row| row.unit == unit).unwrap();
     assert!(available.eligibility_evidence.is_some());
     assert!(matches!(
         store

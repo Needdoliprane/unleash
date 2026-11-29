@@ -1673,11 +1673,8 @@ fn t_f012_002_current_schema_retains_opaque_profile_and_probe_links_after_reopen
     assert!(store.inspect_provider_probe(historical).unwrap().is_none());
     assert!(
         store
-            .read_snapshot(|conn, _| {
-                Ok(!conn.prepare("PRAGMA foreign_key_check")?.exists([])?)
-            })
+            .read_snapshot(|conn, _| { Ok(!conn.prepare("PRAGMA foreign_key_check")?.exists([])?) })
             .unwrap()
     );
     store.shutdown().unwrap();
 }
-
