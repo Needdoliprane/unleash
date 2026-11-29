@@ -1078,10 +1078,14 @@ async fn queued_assignment_candidate(route: &Route, id: InvocationId) -> bool {
     .unwrap()
 }
 
-async fn configure_assignment_policy(route: &mut Route) {
+async fn configure_assignment_policy(route: &mut Route, limits: Option<Value>) {
     let project = route.assign.project_id.unwrap();
     let profile = configured_profile_reference(&mut route.client, &route.assign, PROFILE).await;
     let scope = json!({"kind":"project","owner_id":project});
+    let mut policy = policy_publication_fixture(&profile);
+    if let Some(limits) = limits {
+        policy.as_object_mut().unwrap().insert("limits".to_owned(), limits);
+    }
     let configure = command(
         &route.assign,
         0x5aa0,
@@ -1095,7 +1099,7 @@ async fn configure_assignment_policy(route: &mut Route) {
                 "skill_ref":{"skill_id":"skill.fixture","skill_version":1,"skill_scope":scope},
                 "preferred_profile_ref":profile
             },
-            "model_policy_version":policy_publication_fixture(&profile)
+            "model_policy_version":policy
         }}),
     );
     let publication = route.client.send_command(&configure).await.unwrap();
@@ -1124,7 +1128,7 @@ async fn revoke_assignment_policy(route: &mut Route) {
 #[tokio::test]
 async fn revoked_role_policy_version_excludes_its_queued_invocation() {
     let mut route = route().await;
-    configure_assignment_policy(&mut route).await;
+    configure_assignment_policy(&mut route, None).await;
     let project = route.assign.project_id.unwrap();
 
     let receipt = route
@@ -1175,7 +1179,7 @@ async fn revoked_role_policy_version_excludes_its_queued_invocation() {
 #[tokio::test]
 async fn revoked_role_policy_rejects_a_prepared_assignment() {
     let mut route = route().await;
-    configure_assignment_policy(&mut route).await;
+    configure_assignment_policy(&mut route, None).await;
     publish(&route, true).await.unwrap();
     revoke_assignment_policy(&mut route).await;
 
@@ -1210,4 +1214,71 @@ async fn revoked_role_policy_rejects_a_prepared_assignment() {
         .shutdown_graceful("finish prepublished policy revocation fixture")
         .await
         .unwrap();
+}
+
+// T-F003-005 — L’affectation IPC produit l’attestation de son invocation exacte.
+#[tokio::test]
+async fn t_f003_005_assign_task_records_eligibility() {
+    use std::time::{Duration, Instant};
+    use unleash_store::AdmissionUnit;
+
+    let mut route = route().await;
+    configure_assignment_policy(
+        &mut route,
+        Some(json!({
+            "max_llm_calls": 0,
+            "max_output_tokens": 0,
+            "max_cost_microusd": 0,
+            "max_duration_seconds": 60
+        })),
+    )
+    .await;
+    let receipt = route.client.send_command(&route.assign).await.unwrap();
+    assert_eq!(receipt.state, ReceiptState::Accepted);
+    let invocation: InvocationId = receipt
+        .result_ref
+        .as_deref()
+        .unwrap()
+        .strip_prefix("invocation:")
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    let store = Arc::clone(&route.daemon.test_runtime_state().store);
+    let (candidate, active) = tokio::task::spawn_blocking(move || {
+        let pool = store.global_execution_pool_id().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let snapshot = store.execution_admission_snapshot(pool).unwrap();
+            let candidate = snapshot
+                .queued
+                .into_iter()
+                .find(|item| item.unit == AdmissionUnit::Invocation(invocation));
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if candidate
+                .as_ref()
+                .is_some_and(|item| item.eligibility_evidence.is_some())
+                || remaining.is_zero()
+            {
+                break (candidate, snapshot.pool.current_occupation);
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(20)));
+        }
+    })
+    .await
+    .unwrap();
+    drop(route.client);
+    route
+        .daemon
+        .shutdown_graceful("finish assignment eligibility fixture")
+        .await
+        .unwrap();
+
+    assert_eq!(active, 0);
+    assert!(
+        candidate.as_ref().is_some_and(|item| {
+            item.eligibility_evidence.is_some() && item.eligibility_valid_until.is_some()
+        }),
+        "AssignTask yielded no eligibility observation for {invocation}: {candidate:?}"
+    );
 }
