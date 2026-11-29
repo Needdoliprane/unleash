@@ -10,6 +10,17 @@ use unleash_store::{
     WriteCriticality,
 };
 use unleash_testkit::local_test_dir;
+use uuid::Uuid;
+
+#[expect(
+    dead_code,
+    reason = "Shared helper also supplies the admission suite profile fixture"
+)]
+#[path = "common/provider_probe.rs"]
+mod probe_bench;
+
+/// Reçu de configuration du profil du banc : la résolution exige un reçu réel.
+const CONTEXT_RECEIPT: Uuid = Uuid::from_u128(1004);
 
 fn manifests(store: &UnleashStore) -> Vec<Vec<rusqlite::types::Value>> {
     store
@@ -215,11 +226,20 @@ fn seed_probe_manifest(store: &UnleashStore) -> Sha256Digest {
         .register_principal("probe-operator", "user", "probe-operator")
         .unwrap();
     let hash = publish_fixture(store);
+    // Le catalogue courant n'admet que des versions configurées (`REQ-MODEL-012`).
+    let profile = probe_bench::ConfiguredProfile::local(
+        store,
+        Uuid::from_u128(1003),
+        "fixture-profile@1",
+        None,
+        "fixture-model",
+    );
     let daemon = store.daemon_state().unwrap();
     let result=store.execute_in_writer_tx(WriteCriticality::Critical,move|tx,now:TimestampMs|{
         tx.execute("INSERT INTO command_receipts(actor_id,command_id,authority_generation,receipt_id,request_id,command_type,command_digest,aggregate_id,state,response_state,response_json,response_retained_until_ms,committed_at_ms) VALUES('probe-operator','fixture-command',?1,'fixture-receipt','fixture-request','TestProviderProfile',?2,'fixture-probe','accepted','full','{}',?3,?4)",rusqlite::params![daemon.authority_generation.to_string(),hash.to_string(),now.as_i64()+86_400_000,now.as_i64()])?;
         tx.execute("INSERT INTO events(event_id,stream_id,aggregate_type,aggregate_id,aggregate_revision,event_ordinal,event_type,schema_version,actor_ref,actor_id,occurred_at_ms,recorded_at_ms,payload_json,payload_state,payload_hash,sensitivity,causation_kind,causation_id,causation_receipt_id,correlation_id) VALUES('fixture-event',?1,'provider_probe','fixture-probe',1,0,'ProviderProbePrepared',1,'probe-operator','probe-operator',?2,?2,'{}','full',?3,'restricted','command','fixture-receipt','fixture-receipt','fixture-command')",rusqlite::params![daemon.stream_id.to_string(),now.as_i64(),hash.to_string()])?;
-        tx.execute("INSERT INTO provider_profiles(profile_version_ref,provider_id,locality,pricing_version,source_kind,created_at_ms) VALUES('fixture-profile@1','fixture-provider','local_only','none_local','user_declared',?1)",[now.as_i64()])?;
+        tx.execute("INSERT INTO command_receipts(actor_id,command_id,authority_generation,receipt_id,request_id,command_type,command_digest,aggregate_id,state,response_state,response_json,response_retained_until_ms,committed_at_ms) VALUES('probe-operator','fixture-profile',?1,?2,'fixture-profile','SetProviderProfile','fixture',?3,'accepted','full','{}',?4,?5)",rusqlite::params![daemon.authority_generation.to_string(),CONTEXT_RECEIPT.to_string(),Uuid::from_u128(1003).to_string(),now.as_i64()+86_400_000,now.as_i64()])?;
+        profile.insert(tx,now.as_i64(),"probe-operator","probe-operator",&CONTEXT_RECEIPT.to_string(),&hash)?;
         tx.execute("INSERT INTO provider_probes(probe_id,command_receipt_id,principal_id,profile_version_ref,context_hash,phase,state,admission_class,authority_generation,daemon_epoch,fence,revision,queued_at_ms) VALUES('fixture-probe','fixture-receipt','probe-operator','fixture-profile@1',?1,'generation_probe','queued','work',?2,?3,0,1,?4)",rusqlite::params![hash.to_string(),daemon.authority_generation.to_string(),i64::try_from(daemon.daemon_epoch.as_u64()).unwrap(),now.as_i64()])?;
         tx.execute("INSERT INTO actions(action_id,origin_kind,control_principal_id,action_type,payload_hash,policy_revision,authority_generation,daemon_epoch,fence,state,reconcile_strategy,revision,created_at_ms) VALUES('fixture-action','control_plane','probe-operator','model_dispatch',?1,0,?2,?3,0,'prepared','observe_then_decide',1,?4)",rusqlite::params![hash.to_string(),daemon.authority_generation.to_string(),i64::try_from(daemon.daemon_epoch.as_u64()).unwrap(),now.as_i64()])?;
         tx.execute("INSERT INTO model_calls(model_call_id,action_id,owner_kind,provider_probe_id,trigger_event_id,state,revision) VALUES('fixture-call','fixture-action','provider_probe','fixture-probe','fixture-event','prepared',1)",[])?;

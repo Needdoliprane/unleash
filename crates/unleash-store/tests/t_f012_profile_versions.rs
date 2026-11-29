@@ -714,37 +714,6 @@ fn t_f012_002_probe_cannot_substitute_configured_uuid_version_model_or_scope() {
 }
 
 #[test]
-fn t_f012_002_configured_probe_identity_cannot_be_substituted_by_legacy_reference() {
-    let (store, _directory) = fixture(Arc::new(NoopCutpointObserver));
-    store
-        .commit_command(request(
-            &store,
-            prepare(&store, 1, None, "exact-model"),
-            12_000,
-        ))
-        .unwrap();
-    store.execute_in_writer_tx(WriteCriticality::Critical,|tx,_| {tx.execute("INSERT INTO provider_profiles(profile_version_ref,provider_id,locality,pricing_version,source_kind,created_at_ms) VALUES('legacy-substitution','provider','local_only','none_local','user_declared',0)",[])?;Ok(())}).unwrap();
-    assert!(
-        store
-            .commit_command(probe_command(
-                &store,
-                "legacy-substitution",
-                &PROFILE.to_string(),
-                "exact-model",
-                12_001
-            ))
-            .is_err(),
-        "legacy ref must not attest configured UUID/version"
-    );
-    assert!(
-        store
-            .inspect_provider_probe(unleash_domain::ProviderProbeId::from_u128(12_001))
-            .unwrap()
-            .is_none()
-    );
-}
-
-#[test]
 fn t_f012_002_probe_timeout_cannot_exceed_configured_generation_bound() {
     let (store, _directory) = fixture(Arc::new(NoopCutpointObserver));
     let mut prep = prepare(&store, 1, None, "exact-model");
@@ -1452,147 +1421,39 @@ fn t_f012_002_restore_preserves_historical_command_key_without_reactivating_rece
     );
 }
 
+/// Référence d'une ligne de profil sans identité configurée.
 const OPAQUE_PROFILE_REF: &str = "historical opaque ref";
 
-fn seed_opaque_profile(store: &UnleashStore) {
-    store
-        .execute_in_writer_tx(WriteCriticality::Critical, |tx, _| {
-            tx.execute(
-                "INSERT INTO provider_profiles
-                 (profile_version_ref, provider_id, locality, pricing_version,
-                  price_valid_until_ms, source_kind, pricing_stale_policy, created_at_ms)
-                 VALUES (?1, 'old-provider', 'local_only', 'none_local', NULL,
-                         'user_declared', 'warn', 17)",
-                [OPAQUE_PROFILE_REF],
-            )?;
-            Ok(())
-        })
-        .unwrap();
+/// Tente d'écrire une ligne de profil sans identité configurée.
+fn write_unqualified_profile(store: &UnleashStore) -> Result<(), StoreError> {
+    store.execute_in_writer_tx(WriteCriticality::Critical, |tx, _| {
+        tx.execute(
+            "INSERT INTO provider_profiles
+             (profile_version_ref, provider_id, locality, pricing_version,
+              price_valid_until_ms, source_kind, pricing_stale_policy, created_at_ms)
+             VALUES (?1, 'old-provider', 'local_only', 'none_local', NULL,
+                     'user_declared', 'warn', 17)",
+            [OPAQUE_PROFILE_REF],
+        )?;
+        Ok(())
+    })
 }
 
-fn opaque_profile_row(store: &UnleashStore) -> Vec<rusqlite::types::Value> {
+fn profile_rows(store: &UnleashStore) -> i64 {
     store
         .read_snapshot(|conn, _| {
-            let mut statement =
-                conn.prepare("SELECT * FROM provider_profiles WHERE profile_version_ref = ?1")?;
-            let count = statement.column_count();
-            Ok(statement.query_row([OPAQUE_PROFILE_REF], |row| {
-                (0..count)
-                    .map(|i| row.get(i))
-                    .collect::<Result<Vec<_>, _>>()
+            Ok(conn.query_row("SELECT COUNT(*) FROM provider_profiles", [], |row| {
+                row.get(0)
             })?)
         })
         .unwrap()
 }
 
-#[test]
-fn t_f012_002_current_schema_refuses_incomplete_or_promoted_profile_metadata() {
-    let directory = local_test_dir("f012-current-profile-authority").unwrap();
-    let store = UnleashStore::open(StoreConfig::new(directory.path())).unwrap();
-    seed_opaque_profile(&store);
-    let before = opaque_profile_row(&store);
-
-    let promoted = store.execute_in_writer_tx(WriteCriticality::Critical, |tx, _| {
-        Ok(tx.execute(
-            "UPDATE provider_profiles SET profile_id = ?1 WHERE profile_version_ref = ?2",
-            rusqlite::params![PROFILE.to_string(), OPAQUE_PROFILE_REF],
-        )?)
-    });
-    assert!(
-        matches!(
-            &promoted,
-            Err(StoreError::InvariantViolation(detail))
-                if detail == "configured provider profile immutable; legacy cannot be promoted"
-        ),
-        "une référence opaque ne porte aucune autorité configurée : {promoted:?}"
-    );
-
-    let partial = store.execute_in_writer_tx(WriteCriticality::Critical, |tx, _| {
-        Ok(tx.execute(
-            "INSERT INTO provider_profiles
-             (profile_version_ref, provider_id, locality, pricing_version, source_kind,
-              created_at_ms, profile_id)
-             VALUES ('partial', 'provider', 'local_only', 'none_local', 'user_declared', 0, ?1)",
-            [PROFILE.to_string()],
-        )?)
-    });
-    assert!(
-        matches!(
-            &partial,
-            Err(StoreError::InvariantViolation(detail))
-                if detail == "configured provider profile metadata incomplete"
-        ),
-        "le profil configuré exige une provenance complète : {partial:?}"
-    );
-
-    assert_eq!(counts(&store), (0, 0, 0, 0));
-    assert_eq!(opaque_profile_row(&store), before);
-    assert!(
-        store
-            .resolve_provider_profile_snapshot(PROFILE, 1)
-            .unwrap()
-            .value
-            .is_none()
-    );
-    store.shutdown().unwrap();
-}
-
-#[test]
-fn t_f012_002_current_schema_retains_opaque_profile_and_probe_links_after_reopen() {
-    let directory = local_test_dir("f012-current-profile-link").unwrap();
-    let config = StoreConfig::new(directory.path());
-    let store = UnleashStore::open(config.clone()).unwrap();
+fn probe_is_absent(store: &UnleashStore, probe: u128) -> bool {
     store
-        .register_principal("profile-user", "user", "user:profile")
-        .unwrap();
-    seed_opaque_profile(&store);
-    store
-        .commit_command(probe_command(
-            &store,
-            OPAQUE_PROFILE_REF,
-            "historical-id",
-            "old-model",
-            700,
-        ))
-        .unwrap();
-    let context_before = store
-        .inspect_provider_probe(unleash_domain::ProviderProbeId::from_u128(700))
+        .inspect_provider_probe(unleash_domain::ProviderProbeId::from_u128(probe))
         .unwrap()
-        .unwrap();
-    assert_eq!(
-        context_before.context.profile.profile_version_ref,
-        OPAQUE_PROFILE_REF
-    );
-    assert_eq!(
-        context_before.context.preparation.requested_profile_id,
-        "historical-id"
-    );
-    let before = opaque_profile_row(&store);
-    store.shutdown().unwrap();
-    let store = UnleashStore::open(config).unwrap();
-    assert_eq!(
-        store
-            .inspect_provider_probe(unleash_domain::ProviderProbeId::from_u128(700))
-            .unwrap()
-            .unwrap(),
-        context_before
-    );
-    assert_eq!(opaque_profile_row(&store), before);
-    assert_eq!(counts(&store), (0, 0, 0, 0));
-    store
-        .read_snapshot(|conn, _| {
-            let identity: (Option<String>, Option<i64>) = conn.query_row(
-                "SELECT profile_id, profile_version FROM provider_profiles
-                 WHERE profile_version_ref = ?1",
-                [OPAQUE_PROFILE_REF],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )?;
-            assert_eq!(identity, (None, None));
-            assert!(!conn.prepare("PRAGMA foreign_key_check")?.exists([])?);
-            Ok(())
-        })
-        .unwrap();
-    store.shutdown().unwrap();
+        .is_none()
 }
 
 // REQ-MODEL-012 : le catalogue courant n'admet qu'une version de profil configurée ; une ligne
@@ -1616,14 +1477,7 @@ fn t_f012_002_provider_profile_row_without_configured_identity_is_refused_at_wri
         written.as_ref().is_err(),
         "ligne de profil sans identité configurée acceptée : {written:?}"
     );
-    let rows: i64 = store
-        .read_snapshot(|conn, _| {
-            Ok(conn.query_row("SELECT COUNT(*) FROM provider_profiles", [], |row| {
-                row.get(0)
-            })?)
-        })
-        .unwrap();
-    assert_eq!(rows, 0, "une ligne sans identité a été écrite");
+    assert_eq!(profile_rows(&store), 0, "une ligne sans identité a été écrite");
     store.shutdown().unwrap();
 }
 
@@ -1636,7 +1490,10 @@ fn t_f012_002_probe_cannot_stand_for_a_profile_row_without_configured_identity()
     store
         .register_principal("profile-user", "user", "user:profile")
         .unwrap();
-    seed_opaque_profile(&store);
+    assert!(
+        write_unqualified_profile(&store).is_err(),
+        "une ligne sans identité configurée a été écrite"
+    );
     let prepared = store.commit_command(probe_command(
         &store,
         OPAQUE_PROFILE_REF,
@@ -1649,11 +1506,224 @@ fn t_f012_002_probe_cannot_stand_for_a_profile_row_without_configured_identity()
         "sonde liée à une ligne sans identité configurée : {:?}",
         prepared.as_ref().err()
     );
+    assert!(probe_is_absent(&store, 701));
+    store.shutdown().unwrap();
+}
+
+// REQ-MODEL-012 : une sonde exige l'UUID et la version exacts d'une version configurée ; la seule
+// référence d'une ligne ne tient jamais lieu de la paire demandée.
+#[test]
+fn t_f012_002_probe_identity_must_be_the_configured_uuid_and_version() {
+    let (store, _directory) = fixture(Arc::new(NoopCutpointObserver));
+    store
+        .commit_command(request(
+            &store,
+            prepare(&store, 1, None, "exact-model"),
+            12_000,
+        ))
+        .unwrap();
+    let reference: String = store
+        .read_snapshot(|conn, _| {
+            Ok(conn.query_row(
+                "SELECT profile_version_ref FROM provider_profiles
+                 WHERE profile_id = ?1 AND profile_version = 1",
+                [PROFILE.to_string()],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap();
+    let unconfigured = store.commit_command(probe_command(
+        &store,
+        &reference,
+        "historical-id",
+        "exact-model",
+        12_002,
+    ));
+    assert!(
+        matches!(
+            unconfigured.as_ref().err(),
+            Some(StoreError::InvalidArgument { message, .. })
+                if message == "identité de profil demandée non configurée"
+        ),
+        "une identité non configurée a été résolue sur la référence : {unconfigured:?}"
+    );
+    assert!(probe_is_absent(&store, 12_002));
+}
+
+// REQ-MODEL-012 : une version configurée ne peut pas être substituée par une référence sans
+// version configurée : celle-ci ne s'écrit pas et n'atteste jamais la paire demandée.
+#[test]
+fn t_f012_002_configured_probe_identity_cannot_be_substituted_by_an_unconfigured_reference() {
+    let (store, _directory) = fixture(Arc::new(NoopCutpointObserver));
+    store
+        .commit_command(request(
+            &store,
+            prepare(&store, 1, None, "exact-model"),
+            12_000,
+        ))
+        .unwrap();
+    let substitution = store.execute_in_writer_tx(WriteCriticality::Critical, |tx, _| {
+        tx.execute(
+            "INSERT INTO provider_profiles
+             (profile_version_ref, provider_id, locality, pricing_version, source_kind,
+              created_at_ms)
+             VALUES ('substitution', 'provider', 'local_only', 'none_local', 'user_declared', 0)",
+            [],
+        )?;
+        Ok(())
+    });
+    assert!(
+        substitution.as_ref().is_err(),
+        "une référence sans version configurée a été écrite : {substitution:?}"
+    );
     assert!(
         store
-            .inspect_provider_probe(unleash_domain::ProviderProbeId::from_u128(701))
-            .unwrap()
-            .is_none()
+            .commit_command(probe_command(
+                &store,
+                "substitution",
+                &PROFILE.to_string(),
+                "exact-model",
+                12_001
+            ))
+            .is_err(),
+        "une référence sans version configurée ne doit pas attester la paire demandée"
     );
+    assert!(probe_is_absent(&store, 12_001));
+}
+
+// REQ-MODEL-012 : le catalogue courant refuse une identité incomplète à l'écriture et garde une
+// version configurée immuable : ni modification ni suppression, sous quelque colonne que ce soit.
+#[test]
+fn t_f012_002_current_schema_refuses_incomplete_identity_and_mutation_of_a_configured_version() {
+    let (store, _directory) = fixture(Arc::new(NoopCutpointObserver));
+    store
+        .commit_command(request(
+            &store,
+            prepare(&store, 1, None, "exact-model"),
+            12_000,
+        ))
+        .unwrap();
+    let row = |store: &UnleashStore| -> Vec<rusqlite::types::Value> {
+        store
+            .read_snapshot(|conn, _| {
+                let mut statement = conn.prepare(
+                    "SELECT * FROM provider_profiles WHERE profile_id = ?1 AND profile_version = 1",
+                )?;
+                let count = statement.column_count();
+                Ok(statement.query_row([PROFILE.to_string()], |row| {
+                    (0..count)
+                        .map(|i| row.get(i))
+                        .collect::<Result<Vec<_>, _>>()
+                })?)
+            })
+            .unwrap()
+    };
+    let before = row(&store);
+
+    let partial = store.execute_in_writer_tx(WriteCriticality::Critical, |tx, _| {
+        tx.execute(
+            "INSERT INTO provider_profiles
+             (profile_version_ref, provider_id, locality, pricing_version, source_kind,
+              created_at_ms, profile_id)
+             VALUES ('partial', 'provider', 'local_only', 'none_local', 'user_declared', 0, ?1)",
+            [PROFILE.to_string()],
+        )?;
+        Ok(())
+    });
+    assert!(
+        partial.as_ref().is_err(),
+        "le profil configuré exige une provenance complète : {partial:?}"
+    );
+
+    let configured = PROFILE.to_string();
+    let statements = [
+        format!(
+            "UPDATE provider_profiles SET profile_id = '{other}' WHERE profile_id = '{configured}'",
+            other = Uuid::from_u128(0xff).to_string()
+        ),
+        format!(
+            "UPDATE provider_profiles SET pricing_version = 'changed' WHERE profile_id = '{configured}'"
+        ),
+        format!("DELETE FROM provider_profiles WHERE profile_id = '{configured}'"),
+    ];
+    for statement in statements {
+        let sql = statement.clone();
+        let mutated = store.execute_in_writer_tx(
+            WriteCriticality::Critical,
+            move |tx, _| -> Result<(), StoreError> {
+                let changed = tx.execute(&sql, [])?;
+                Err(StoreError::InvariantViolation(format!(
+                    "{changed} ligne(s) modifiée(s) ou supprimée(s)"
+                )))
+            },
+        );
+        assert!(
+            matches!(
+                &mutated,
+                Err(StoreError::InvariantViolation(detail))
+                    if detail == "configured provider profile immutable"
+            ),
+            "une version configurée a été modifiée ou supprimée ({statement}) : {mutated:?}"
+        );
+    }
+    assert_eq!(row(&store), before);
+    assert_eq!(
+        profile_rows(&store),
+        1,
+        "aucune version n'a été ajoutée, modifiée ni supprimée"
+    );
+}
+
+// REQ-MODEL-012 : après réouverture, le catalogue ne présente aucune ligne sans identité
+// configurée et ne conserve aucun lien de sonde vers une telle référence.
+#[test]
+fn t_f012_002_current_schema_keeps_no_unqualified_profile_readable_after_reopen() {
+    let directory = local_test_dir("f012-current-profile-link").unwrap();
+    let config = StoreConfig::new(directory.path());
+    let store = UnleashStore::open(config.clone()).unwrap();
+    store
+        .register_principal("profile-user", "user", "user:profile")
+        .unwrap();
+    assert!(
+        write_unqualified_profile(&store).is_err(),
+        "une ligne sans identité configurée a été écrite"
+    );
+    assert!(
+        store
+            .commit_command(probe_command(
+                &store,
+                OPAQUE_PROFILE_REF,
+                "historical-id",
+                "old-model",
+                700
+            ))
+            .is_err(),
+        "une sonde s'est liée à une référence sans version configurée"
+    );
+    assert!(probe_is_absent(&store, 700));
+    store.shutdown().unwrap();
+
+    let store = UnleashStore::open(config).unwrap();
+    let unqualified: i64 = store
+        .read_snapshot(|conn, _| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM provider_profiles
+                 WHERE profile_id IS NULL OR profile_version IS NULL OR config_digest IS NULL
+                    OR config_json IS NULL OR scope_kind IS NULL OR principal_id IS NULL
+                    OR actor_id IS NULL OR receipt_id IS NULL",
+                [],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(unqualified, 0, "une ligne sans identité reste lisible");
+    assert!(probe_is_absent(&store, 700));
+    assert_eq!(counts(&store), (0, 0, 0, 0));
+    store
+        .read_snapshot(|conn, _| {
+            assert!(!conn.prepare("PRAGMA foreign_key_check")?.exists([])?);
+            Ok(())
+        })
+        .unwrap();
     store.shutdown().unwrap();
 }

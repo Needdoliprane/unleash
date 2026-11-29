@@ -692,8 +692,26 @@ CREATE TABLE provider_profiles (
     price_valid_until_ms INTEGER,
     source_kind TEXT NOT NULL CHECK (source_kind IN ('ovpt_release', 'user_import', 'user_declared')),
     pricing_stale_policy TEXT NOT NULL DEFAULT 'block' CHECK (pricing_stale_policy IN ('block', 'warn')),
-    created_at_ms INTEGER NOT NULL
-, profile_id TEXT, profile_version INTEGER CHECK(profile_version IS NULL OR profile_version>=1), config_object_hash TEXT REFERENCES object_records(object_hash), config_digest TEXT, config_json TEXT, preparation_digest TEXT, scope_kind TEXT CHECK(scope_kind IS NULL OR scope_kind IN ('user','project')), scope_owner_key TEXT, principal_id TEXT REFERENCES principals(principal_id), actor_id TEXT, receipt_id TEXT REFERENCES command_receipts(receipt_id) DEFERRABLE INITIALLY DEFERRED, catalog_id TEXT, catalog_version TEXT) STRICT;
+    created_at_ms INTEGER NOT NULL,
+-- Identité configurée : toujours présente (REQ-MODEL-012). Une ligne sans elle est refusée à
+-- l'écriture ; aucune lecture ne tient la seule référence pour une version configurée.
+    profile_id TEXT NOT NULL CHECK (length(profile_id) > 0),
+    profile_version INTEGER NOT NULL CHECK (profile_version >= 1),
+    config_object_hash TEXT NOT NULL REFERENCES object_records(object_hash),
+    config_digest TEXT NOT NULL CHECK (length(config_digest) > 0),
+    config_json TEXT NOT NULL CHECK (json_valid(config_json)),
+    preparation_digest TEXT NOT NULL CHECK (length(preparation_digest) > 0),
+    scope_kind TEXT NOT NULL CHECK (scope_kind IN ('user','project')),
+    scope_owner_key TEXT NOT NULL CHECK (length(scope_owner_key) > 0),
+    principal_id TEXT NOT NULL REFERENCES principals(principal_id),
+    actor_id TEXT NOT NULL,
+    receipt_id TEXT NOT NULL REFERENCES command_receipts(receipt_id) DEFERRABLE INITIALLY DEFERRED,
+    catalog_id TEXT,
+    catalog_version TEXT,
+    CHECK (scope_kind != 'user' OR scope_owner_key = 'default'),
+    CHECK ((catalog_id IS NULL AND catalog_version IS NULL)
+        OR (catalog_id IS NOT NULL AND catalog_version IS NOT NULL AND length(catalog_id) > 0))
+) STRICT;
 
 CREATE TABLE provider_probes (
     probe_id TEXT PRIMARY KEY,
@@ -1709,25 +1727,20 @@ BEGIN SELECT RAISE(ABORT,'terminal retirement requires exact causal internal obs
 
 CREATE TRIGGER terminal_allocation_durable BEFORE DELETE ON terminal_allocations BEGIN SELECT RAISE(ABORT,'terminal preparation durable'); END;
 
-CREATE UNIQUE INDEX configured_provider_profile_version ON provider_profiles(profile_id,profile_version) WHERE profile_id IS NOT NULL;
+CREATE UNIQUE INDEX configured_provider_profile_version ON provider_profiles(profile_id,profile_version);
 
-CREATE UNIQUE INDEX configured_provider_profile_receipt ON provider_profiles(receipt_id) WHERE receipt_id IS NOT NULL;
-
-CREATE TRIGGER configured_provider_profile_complete BEFORE INSERT ON provider_profiles
-WHEN NOT((NEW.profile_id IS NULL AND NEW.profile_version IS NULL AND NEW.config_object_hash IS NULL AND NEW.config_digest IS NULL AND NEW.config_json IS NULL AND NEW.preparation_digest IS NULL AND NEW.scope_kind IS NULL AND NEW.scope_owner_key IS NULL AND NEW.principal_id IS NULL AND NEW.actor_id IS NULL AND NEW.receipt_id IS NULL AND NEW.catalog_id IS NULL AND NEW.catalog_version IS NULL)
- OR (NEW.profile_id IS NOT NULL AND NEW.profile_version IS NOT NULL AND NEW.config_object_hash IS NOT NULL AND NEW.config_digest IS NOT NULL AND NEW.config_json IS NOT NULL AND NEW.preparation_digest IS NOT NULL AND NEW.scope_kind IS NOT NULL AND NEW.scope_owner_key IS NOT NULL AND length(NEW.scope_owner_key)>0 AND NEW.principal_id IS NOT NULL AND NEW.actor_id IS NOT NULL AND NEW.receipt_id IS NOT NULL AND ((NEW.catalog_id IS NULL AND NEW.catalog_version IS NULL) OR (NEW.catalog_id IS NOT NULL AND NEW.catalog_version IS NOT NULL)) AND (NEW.scope_kind!='user' OR NEW.scope_owner_key='default')))
-BEGIN SELECT RAISE(ABORT,'configured provider profile metadata incomplete'); END;
+CREATE UNIQUE INDEX configured_provider_profile_receipt ON provider_profiles(receipt_id);
 
 CREATE TRIGGER configured_provider_profile_sequence BEFORE INSERT ON provider_profiles
-WHEN NEW.profile_id IS NOT NULL AND (NEW.profile_version!=(SELECT COALESCE(MAX(profile_version),0)+1 FROM provider_profiles WHERE profile_id=NEW.profile_id)
- OR EXISTS(SELECT 1 FROM provider_profiles WHERE profile_id=NEW.profile_id AND (scope_kind!=NEW.scope_kind OR scope_owner_key!=NEW.scope_owner_key)))
+WHEN NEW.profile_version!=(SELECT COALESCE(MAX(profile_version),0)+1 FROM provider_profiles WHERE profile_id=NEW.profile_id)
+ OR EXISTS(SELECT 1 FROM provider_profiles WHERE profile_id=NEW.profile_id AND (scope_kind!=NEW.scope_kind OR scope_owner_key!=NEW.scope_owner_key))
 BEGIN SELECT RAISE(ABORT,'configured provider profile version or scope invalid'); END;
 
+-- Une version de profil configurée est immuable (REQ-MODEL-012) : aucune ligne n'est mise à jour.
 CREATE TRIGGER configured_provider_profile_immutable BEFORE UPDATE ON provider_profiles
-WHEN OLD.profile_id IS NOT NULL OR NEW.profile_id IS NOT NULL OR NEW.profile_version IS NOT NULL OR NEW.config_object_hash IS NOT NULL OR NEW.config_digest IS NOT NULL OR NEW.config_json IS NOT NULL OR NEW.preparation_digest IS NOT NULL OR NEW.scope_kind IS NOT NULL OR NEW.scope_owner_key IS NOT NULL OR NEW.principal_id IS NOT NULL OR NEW.actor_id IS NOT NULL OR NEW.receipt_id IS NOT NULL OR NEW.catalog_id IS NOT NULL OR NEW.catalog_version IS NOT NULL
-BEGIN SELECT RAISE(ABORT,'configured provider profile immutable; legacy cannot be promoted'); END;
+BEGIN SELECT RAISE(ABORT,'configured provider profile immutable'); END;
 
-CREATE TRIGGER configured_provider_profile_no_delete BEFORE DELETE ON provider_profiles WHEN OLD.profile_id IS NOT NULL
+CREATE TRIGGER configured_provider_profile_no_delete BEFORE DELETE ON provider_profiles
 BEGIN SELECT RAISE(ABORT,'configured provider profile immutable'); END;
 
 CREATE TRIGGER configured_provider_catalog_immutable BEFORE UPDATE ON model_catalog_snapshots

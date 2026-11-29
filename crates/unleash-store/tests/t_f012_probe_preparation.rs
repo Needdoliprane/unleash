@@ -12,7 +12,7 @@ use std::sync::{
 };
 use unleash_domain::{
     AccountId, ActionOrigin, ActorId, AuthorityGeneration, DataLocality, Fence, MicrosAmount,
-    ModelPolicy, ProviderProbeId, RequestId, Revision,
+    ModelPolicy, ProviderProbeId, RequestId, Revision, Sha256Digest,
 };
 use unleash_protocol::{CommandEnvelope, ProtocolVersion, ReceiptState, canonical_sha256};
 use unleash_store::{
@@ -36,9 +36,34 @@ use probe_bench::{phase, publish};
 
 const PROBE: ProviderProbeId = ProviderProbeId::from_u128(1001);
 const POOL: unleash_domain::PoolId = unleash_domain::PoolId::from_u128(1);
+/// Identité configurée de la version 1 que demandent les sondes de la fixture.
+const PROBE_PROFILE: Uuid = Uuid::from_u128(1002);
+/// Reçu de configuration de cette version 1 : la résolution exige un reçu réel.
+const PROBE_RECEIPT: Uuid = Uuid::from_u128(1004);
+
+/// Tarif et localité du profil configuré de la fixture.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProfileKind {
+    /// Distante, à tarif déclaré valable au-delà de l'échéance de la sonde.
+    Remote,
+    /// Locale, sans tarif.
+    Local,
+}
 
 fn fixture(
     cutpoints: Arc<dyn CutpointObserver>,
+) -> (
+    UnleashStore,
+    StoreConfig,
+    ProviderProbePreparation,
+    impl std::fmt::Debug,
+) {
+    fixture_with(cutpoints, ProfileKind::Remote)
+}
+
+fn fixture_with(
+    cutpoints: Arc<dyn CutpointObserver>,
+    kind: ProfileKind,
 ) -> (
     UnleashStore,
     StoreConfig,
@@ -63,7 +88,31 @@ fn fixture(
     store
         .configure_execution_pool(ExecutionPoolParams::default())
         .unwrap();
-    store.execute_in_writer_tx(WriteCriticality::Critical,|tx,_|{tx.execute("INSERT INTO provider_profiles(profile_version_ref,provider_id,locality,pricing_version,price_valid_until_ms,source_kind,created_at_ms) VALUES('fixture-profile@1','fixture-provider','approved_remote','fixture-price@1',120000,'user_declared',0)",[])?;Ok(())}).unwrap();
+    // Le catalogue courant n'admet que des versions configurées : la sonde demande l'UUID et la
+    // version exacts de cette version 1 (`REQ-MODEL-012`).
+    let profile = match kind {
+        ProfileKind::Remote => probe_bench::ConfiguredProfile::remote(
+            &store,
+            PROBE_PROFILE,
+            "fixture-profile@1",
+            None,
+            "fixture-model",
+            120_000,
+        ),
+        ProfileKind::Local => probe_bench::ConfiguredProfile::local(
+            &store,
+            PROBE_PROFILE,
+            "fixture-profile@1",
+            None,
+            "fixture-model",
+        ),
+    };
+    let daemon = store.daemon_state().unwrap();
+    store.execute_in_writer_tx(WriteCriticality::Critical,move |tx,now|{
+        tx.execute("INSERT INTO command_receipts(actor_id,command_id,authority_generation,receipt_id,request_id,command_type,command_digest,aggregate_id,state,response_state,response_json,response_retained_until_ms,committed_at_ms) VALUES('user:probe','fixture-profile',?1,?4,'fixture-profile','SetProviderProfile','fixture',?2,'accepted','full','{}',?3,?3)",rusqlite::params![daemon.authority_generation.to_string(),PROBE_PROFILE.to_string(),now.as_i64(),PROBE_RECEIPT.to_string()])?;
+        profile.insert(tx,now.as_i64(),"probe-principal","user:probe",&PROBE_RECEIPT.to_string(),&Sha256Digest::from_bytes(b"fixture preparation"))?;
+        Ok(())
+    }).unwrap();
     let fixture = publish(
         &store,
         &json!({"schema_version":1,"fixture_id":"installed-probe-fixture@1","origin":"installed_synthetic_fixture","input":"Return probe-ok.","source_lineage":[]}),
@@ -85,7 +134,7 @@ fn fixture(
         &json!({"schema_version":1,"data_locality":"approved_remote","content":"installed_synthetic_fixture_only"}),
     );
     let preparation = ProviderProbePreparation {
-        requested_profile_id: "wire-profile".to_owned(),
+        requested_profile_id: PROBE_PROFILE.to_string(),
         requested_profile_version: 1,
         profile_version_ref: "fixture-profile@1".to_owned(),
         resolved_model_id: "fixture-model".to_owned(),
@@ -97,7 +146,11 @@ fn fixture(
         model_policy_hash: policy,
         data_policy_hash: data_policy,
         model_policy: ModelPolicy::AllowedBounded,
-        locality: DataLocality::ApprovedRemote,
+        locality: if kind == ProfileKind::Local {
+            DataLocality::LocalOnly
+        } else {
+            DataLocality::ApprovedRemote
+        },
         mandate_ref: "operator-probe-fixture".to_owned(),
         source_run_id: None,
         secret_refs: vec![],
@@ -105,7 +158,11 @@ fn fixture(
             timeout_ms: 60_000,
             max_calls: 1,
             max_output_tokens: 128,
-            max_cost_usd_micros: MicrosAmount::new(100_000),
+            max_cost_usd_micros: if kind == ProfileKind::Local {
+                MicrosAmount::ZERO
+            } else {
+                MicrosAmount::new(100_000)
+            },
         },
     };
     (store, config, preparation, directory)
@@ -117,7 +174,7 @@ fn request(
     number: u128,
 ) -> CommitCommandRequest {
     let actor = ActorId::new("user:probe").unwrap();
-    CommitCommandRequest{actor_id:actor.clone(),envelope:CommandEnvelope{protocol_version:ProtocolVersion,request_id:RequestId::from_u128(number),command_id:unleash_domain::CommandId::from_u128(number),authority_generation:store.active_authority_generation().unwrap(),actor_ref:Some(actor.to_string()),project_id:None,aggregate_id:PROBE.as_uuid(),expected_revision:Revision::INITIAL,command_type:"TestProviderProfile".to_owned(),payload:json!({"profile_id":"wire-profile","profile_version":1,"phase":"generation_probe","capability_set":preparation.capability_set,"limits":preparation.limits,"locality":preparation.locality,"mandate_ref":preparation.mandate_ref}).as_object().unwrap().clone()},target_aggregate:AggregateKind::ProviderProbe,operation_id:None,receipt_state:ReceiptState::Completed,result_ref:None,retention_days_override:None,fence_assertion:None,mutation:CommandMutation::PrepareProviderProbe{probe_id:PROBE,caller:CallerAuthority{actor_id:actor,role:CallerRole::HumanOperator},preparation},events:vec![],capacity_reservations:vec![],budget_reservations:vec![]}
+    CommitCommandRequest{actor_id:actor.clone(),envelope:CommandEnvelope{protocol_version:ProtocolVersion,request_id:RequestId::from_u128(number),command_id:unleash_domain::CommandId::from_u128(number),authority_generation:store.active_authority_generation().unwrap(),actor_ref:Some(actor.to_string()),project_id:None,aggregate_id:PROBE.as_uuid(),expected_revision:Revision::INITIAL,command_type:"TestProviderProfile".to_owned(),payload:json!({"profile_id":&preparation.requested_profile_id,"profile_version":1,"phase":"generation_probe","capability_set":preparation.capability_set,"limits":preparation.limits,"locality":preparation.locality,"mandate_ref":preparation.mandate_ref}).as_object().unwrap().clone()},target_aggregate:AggregateKind::ProviderProbe,operation_id:None,receipt_state:ReceiptState::Completed,result_ref:None,retention_days_override:None,fence_assertion:None,mutation:CommandMutation::PrepareProviderProbe{probe_id:PROBE,caller:CallerAuthority{actor_id:actor,role:CallerRole::HumanOperator},preparation},events:vec![],capacity_reservations:vec![],budget_reservations:vec![]}
 }
 
 fn counts(store: &UnleashStore) -> (i64, i64, i64, i64, i64, i64) {
@@ -493,7 +550,22 @@ fn t_f012_009_changed_profile_cannot_become_a_new_admission() {
     let record = store.inspect_provider_probe(PROBE).unwrap().unwrap();
     publish(&store, &record.request_manifest().unwrap());
     store.commit_broker_phase(phase(&record)).unwrap();
-    store.execute_in_writer_tx(WriteCriticality::Critical,|tx,_|{tx.execute("UPDATE provider_profiles SET pricing_version='changed-price@2' WHERE profile_version_ref='fixture-profile@1'",[])?;Ok(())}).unwrap();
+    // Le catalogue courant garde une version configurée immuable : son tarif ne change pas en place.
+    let mutated = store.execute_in_writer_tx(WriteCriticality::Critical, |tx, _| {
+        tx.execute("UPDATE provider_profiles SET pricing_version='changed-price@2' WHERE profile_version_ref='fixture-profile@1'", [])?;
+        Ok(())
+    });
+    assert!(
+        matches!(&mutated, Err(StoreError::InvariantViolation(detail)) if detail == "configured provider profile immutable"),
+        "une version de profil configurée a été modifiée : {mutated:?}"
+    );
+    // La garde de l'admission est vérifiée sur une base altérée hors contrat : le déclencheur
+    // d'immuabilité est retiré, puis le tarif de la ligne est changé sous la sonde figée.
+    store.execute_in_writer_tx(WriteCriticality::Critical, |tx, _| {
+        tx.execute_batch("DROP TRIGGER configured_provider_profile_immutable; UPDATE provider_profiles SET pricing_version='changed-price@2' WHERE profile_version_ref='fixture-profile@1';")?;
+        Ok(())
+    })
+    .unwrap();
     let snapshot = store.execution_admission_snapshot(POOL).unwrap();
     let candidate = snapshot.queued.first().unwrap();
     store
@@ -683,10 +755,8 @@ fn t_f012_018_suspended_principal_is_rechecked_before_admission() {
 
 #[test]
 fn t_f012_006_local_unpriced_probe_cannot_skip_an_existing_budget_overrun() {
-    let (store, _config, mut preparation, _directory) = fixture(Arc::new(NoopCutpointObserver));
-    preparation.locality = DataLocality::LocalOnly;
-    preparation.limits.max_cost_usd_micros = MicrosAmount::ZERO;
-    store.execute_in_writer_tx(WriteCriticality::Critical,|tx,_|{tx.execute("UPDATE provider_profiles SET locality='local_only',pricing_version='none_local',price_valid_until_ms=NULL WHERE profile_version_ref='fixture-profile@1'",[])?;Ok(())}).unwrap();
+    let (store, _config, preparation, _directory) =
+        fixture_with(Arc::new(NoopCutpointObserver), ProfileKind::Local);
     store
         .commit_command(request(&store, preparation, 131))
         .unwrap();
@@ -865,7 +935,7 @@ fn t_f012_009_wire_profile_and_resolved_preparation_must_agree() {
     let record = store.inspect_provider_probe(PROBE).unwrap().unwrap();
     assert_eq!(
         record.context.preparation.requested_profile_id,
-        "wire-profile"
+        PROBE_PROFILE.to_string()
     );
     assert_eq!(record.context.preparation.requested_profile_version, 1);
 }

@@ -130,7 +130,7 @@ pub enum ProviderProfileQualification {
     Required,
 }
 
-/// Version configurée exacte ; les lignes historiques non attestées ne sont pas projetées.
+/// Version configurée exacte : toute ligne de `provider_profiles` en est une (`REQ-MODEL-012`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfiguredProviderProfile {
     /// Clé technique opaque, indépendante de l'UUID/version.
@@ -186,8 +186,7 @@ impl UnleashStore {
         self.project_snapshot(|conn| {
             let mut statement = conn.prepare(
                 "SELECT profile_id, MAX(profile_version) FROM provider_profiles
-                 WHERE scope_kind = ?1 AND scope_owner_key = ?2
-                   AND profile_id IS NOT NULL AND profile_version IS NOT NULL AND profile_id > ?3
+                 WHERE scope_kind = ?1 AND scope_owner_key = ?2 AND profile_id > ?3
                  GROUP BY profile_id ORDER BY profile_id LIMIT ?4",
             )?;
             let mut rows = statement.query(params![scope_kind, scope_owner, after, limit + 1])?;
@@ -643,7 +642,8 @@ impl ProfileRow {
     }
 }
 
-/// Lecture exacte sans fallback et sans promotion d'une référence historique.
+/// Lecture exacte d'une version configurée ; toute divergence entre ses métadonnées et son
+/// contenu est une violation, jamais une valeur par défaut.
 pub(crate) fn resolve(
     conn: &Connection,
     profile: Uuid,
@@ -691,28 +691,19 @@ pub(crate) fn resolve(
     }))
 }
 
-/// Recoupe une référence configurée au point d'utilisation, sans promouvoir le legacy.
+/// Recoupe l'identité configurée exacte au point d'utilisation (`REQ-MODEL-012`).
+///
+/// La paire `(profile_id, profile_version)` demandée doit être celle d'une version configurée ; la
+/// seule référence de la ligne ne tient jamais lieu d'identité.
 pub(crate) fn validate_probe_use(
     tx: &Transaction<'_>,
     preparation: &crate::ProviderProbePreparation,
     project: Option<ProjectId>,
 ) -> Result<(), StoreError> {
-    let identity: Option<Option<String>> = tx
-        .query_row(
-            "SELECT profile_id FROM provider_profiles WHERE profile_version_ref=?1",
-            [&preparation.profile_version_ref],
-            |row| row.get(0),
-        )
-        .optional()?;
-    // The wire UUID cannot acquire configured provenance by pointing at legacy data.
-    // Non-UUID historical fixtures keep their original reference-only interpretation.
-    let identity = match (preparation.requested_profile_id.parse::<Uuid>(), identity) {
-        (Ok(requested), _) => requested,
-        (Err(_), Some(Some(identity))) => identity
-            .parse()
-            .map_err(|_| invalid("UUID du profil corrompu"))?,
-        (Err(_), _) => return Ok(()),
-    };
+    let identity: Uuid = preparation
+        .requested_profile_id
+        .parse()
+        .map_err(|_| invalid("identité de profil demandée non configurée"))?;
     let record = resolve(tx, identity, preparation.requested_profile_version)?
         .ok_or_else(|| invalid("version exacte du profil absente"))?;
     let doc = &record.configuration;
