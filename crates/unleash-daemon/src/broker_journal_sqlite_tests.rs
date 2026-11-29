@@ -800,14 +800,23 @@ async fn dispatch_at_ref_lease_expiry(fixture: &GitJournalFixture) -> ResourceLe
     let spy = Arc::new(BrokerExecutionSpy::new());
     let broker = fixture.broker(fence, spy.clone(), journal.clone());
     let action_deadline = intent.action_deadline;
-    let AuthorizationOutcome::Authorized(decision) =
-        broker.authorize_action(intent, &fixture.authority).await.unwrap()
+    let AuthorizationOutcome::Authorized(decision) = broker
+        .authorize_action(intent, &fixture.authority)
+        .await
+        .unwrap()
     else {
         panic!("autorisation attendue avant l'échéance du bail");
     };
     assert!(lease.expires_at_ms < action_deadline);
-    assert!(decision.expiry.is_none_or(|expiry| lease.expires_at_ms < expiry));
-    assert_eq!(lease.expires_at_ms.as_i64(), fixture.clock.utc_ms() + TTL_MS);
+    assert!(
+        decision
+            .expiry
+            .is_none_or(|expiry| lease.expires_at_ms < expiry)
+    );
+    assert_eq!(
+        lease.expires_at_ms.as_i64(),
+        fixture.clock.utc_ms() + TTL_MS
+    );
     fixture.clock.advance_ms(u64::try_from(TTL_MS).unwrap());
     assert_eq!(fixture.clock.utc_ms(), lease.expires_at_ms.as_i64());
 
