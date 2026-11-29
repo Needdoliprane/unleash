@@ -7,7 +7,7 @@
 use std::io::{BufRead, BufReader, Read};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
@@ -24,44 +24,31 @@ use unleash_store::{
     PrepareBackupRequest, RestoreBackupRequest, RestoreCapsule, StoreConfig, StoreError,
     UnleashStore,
 };
-use unleash_testkit::local_test_dir;
+use unleash_testkit::{OwnedChild, local_test_dir};
 
 const PROCESS_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// Owns only the child created by this fixture, including cleanup after a failed assertion.
-struct ChildGuard(Option<Child>);
-
-impl ChildGuard {
-    fn wait_clean(&mut self) {
-        let status = self.0.take().unwrap().wait().unwrap();
-        assert!(status.success(), "fixture child failed: {status}");
-    }
+/// Attend la fin propre d'un enfant possédé par la fixture ; la garde partagée termine et
+/// récolte un démon encore vivant si une assertion échoue (RETEX-013).
+fn wait_clean(child: &mut OwnedChild) {
+    let status = child.wait().unwrap();
+    assert!(status.success(), "fixture child failed: {status}");
 }
 
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        if let Some(mut child) = self.0.take() {
-            if child.try_wait().ok().flatten().is_none() {
-                let _ = child.kill();
-            }
-            let _ = child.wait();
-        }
-    }
-}
-
-fn spawn_daemon(data: &Path, rendezvous: &Path) -> (ChildGuard, Value) {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_unleashd"))
-        .arg("--data-root")
-        .arg(data)
-        .arg("--rendezvous-dir")
-        .arg(rendezvous)
-        .args(["--foreground", "--ready-json"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .unwrap();
-    let stdout = child.stdout.take().unwrap();
-    let guard = ChildGuard(Some(child));
+fn spawn_daemon(data: &Path, rendezvous: &Path) -> (OwnedChild, Value) {
+    let mut guard = OwnedChild::new(
+        Command::new(env!("CARGO_BIN_EXE_unleashd"))
+            .arg("--data-root")
+            .arg(data)
+            .arg("--rendezvous-dir")
+            .arg(rendezvous)
+            .args(["--foreground", "--ready-json"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap(),
+    );
+    let stdout = guard.stdout.take().unwrap();
     let (tx, rx) = mpsc::sync_channel(1);
     std::thread::spawn(move || {
         let mut line = String::new();
@@ -91,7 +78,7 @@ fn run_cli_json(socket: &Path, args: &[&str]) -> Value {
         .spawn()
         .unwrap();
     let mut stdout = child.stdout.take().unwrap();
-    let mut guard = ChildGuard(Some(child));
+    let mut guard = OwnedChild::new(child);
     let (tx, rx) = mpsc::sync_channel(1);
     std::thread::spawn(move || {
         let mut output = Vec::new();
@@ -102,16 +89,16 @@ fn run_cli_json(socket: &Path, args: &[&str]) -> Value {
         .recv_timeout(PROCESS_TIMEOUT)
         .expect("CLI output timeout")
         .unwrap();
-    guard.wait_clean();
+    wait_clean(&mut guard);
     serde_json::from_slice(&output).expect("CLI JSON")
 }
 
-fn stop_daemon(child: &mut ChildGuard, socket: &Path) {
+fn stop_daemon(child: &mut OwnedChild, socket: &Path) {
     let stop = run_cli_json(socket, &["daemon", "stop"]);
     assert_eq!(text_at(&stop, "/stop_outcome"), "complete");
     assert_eq!(stop.get("retained_services"), Some(&json!([])));
     assert_eq!(stop.get("unknown_services"), Some(&json!([])));
-    child.wait_clean();
+    wait_clean(child);
     assert!(!socket.exists(), "source socket survived clean stop");
 }
 

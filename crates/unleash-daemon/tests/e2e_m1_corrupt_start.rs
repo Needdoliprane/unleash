@@ -11,7 +11,7 @@
 
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -24,12 +24,14 @@ use unleash_platform::{
     validate_socket_file, write_private_file_atomic,
 };
 use unleash_store::{MaintenanceRestoreManifest, RestoreRequestState, StoreConfig};
-use unleash_testkit::local_test_dir;
+use unleash_testkit::{OwnedChild, local_test_dir};
 
 const PROCESS_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Le démon appartient à la fixture jusqu'à sa fin : la garde partagée le termine et le
+/// récolte si une assertion échoue (RETEX-013).
 struct FixtureDaemon {
-    child: Option<Child>,
+    child: OwnedChild,
     ready: mpsc::Receiver<std::io::Result<String>>,
     stderr: mpsc::Receiver<std::io::Result<String>>,
 }
@@ -62,7 +64,7 @@ impl FixtureDaemon {
             let _ = stderr_tx.send(result);
         });
         Self {
-            child: Some(child),
+            child: OwnedChild::new(child),
             ready,
             stderr: stderr_rx,
         }
@@ -78,8 +80,7 @@ impl FixtureDaemon {
     fn wait_exit(&mut self) -> ExitStatus {
         let deadline = Instant::now() + PROCESS_TIMEOUT;
         loop {
-            if let Some(status) = self.child.as_mut().unwrap().try_wait().unwrap() {
-                self.child.take();
+            if let Some(status) = self.child.try_wait().unwrap() {
                 return status;
             }
             assert!(Instant::now() < deadline, "fixture daemon did not exit");
@@ -95,7 +96,7 @@ impl FixtureDaemon {
     }
 
     fn stop_clean(&mut self) {
-        let child = self.child.as_mut().unwrap();
+        let child = &mut *self.child;
         assert!(
             child.try_wait().unwrap().is_none(),
             "recovery daemon exited unexpectedly"
@@ -113,17 +114,6 @@ impl FixtureDaemon {
             status.success(),
             "recovery daemon shutdown failed: {status}; stderr={stderr}"
         );
-    }
-}
-
-impl Drop for FixtureDaemon {
-    fn drop(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            if child.try_wait().ok().flatten().is_none() {
-                let _ = child.kill();
-            }
-            let _ = child.wait();
-        }
     }
 }
 
