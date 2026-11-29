@@ -120,8 +120,7 @@ impl IntegrationFixture {
     ) -> TestResult<(DaemonHandle, UnleashClient)> {
         let mut config = self.daemon.clone();
         config.store_overrides.cutpoints = cutpoints;
-        let DaemonStartOutcome::Started(daemon) = UnleashDaemon::start(config).await?
-        else {
+        let DaemonStartOutcome::Started(daemon) = UnleashDaemon::start(config).await? else {
             return Err("daemon de fixture attendu démarré".into());
         };
         let client = UnleashClient::connect(ClientConfig::new(
@@ -271,7 +270,11 @@ impl IntegrationFixture {
         Ok(version.to_owned())
     }
 
-    async fn start_run(&self, client: &mut UnleashClient, project_revision: Revision) -> TestResult {
+    async fn start_run(
+        &self,
+        client: &mut UnleashClient,
+        project_revision: Revision,
+    ) -> TestResult {
         let assignment = self.command(
             client,
             0xf010_0407,
@@ -329,8 +332,14 @@ impl IntegrationFixture {
             .await?;
         assert_eq!(run.get("state"), Some(&json!("running")));
         assert_eq!(run.get("mission_id"), Some(&json!(MISSION)));
-        assert_eq!(run.get("definition_hash"), Some(&json!(self.definition_hash)));
-        assert_eq!(run.pointer("/plan/scope_manifest_hash"), Some(&json!(scope)));
+        assert_eq!(
+            run.get("definition_hash"),
+            Some(&json!(self.definition_hash))
+        );
+        assert_eq!(
+            run.pointer("/plan/scope_manifest_hash"),
+            Some(&json!(scope))
+        );
         assert_eq!(
             run.pointer("/plan/scopes/integration"),
             Some(&json!({"scope_id": self.project, "scope_revision": project_revision}))
@@ -435,7 +444,9 @@ impl IntegrationFixture {
             let mut observations = events.into_iter().filter(|event| {
                 event.aggregate_id == attempt && event.event_type == "IntegrationPrepared"
             });
-            let prepared = observations.next().ok_or("événement IntegrationPrepared absent")?;
+            let prepared = observations
+                .next()
+                .ok_or("événement IntegrationPrepared absent")?;
             assert!(observations.next().is_none());
             assert_eq!(prepared.sequence, cursor.sequence);
             Ok((record?, prepared))
@@ -449,7 +460,10 @@ impl IntegrationFixture {
         command: &CommandEnvelope,
     ) -> TestResult<UnfinishedObservation> {
         let config = self.store.clone();
-        let (attempt, command_id) = (command.aggregate_id.to_string(), command.command_id.to_string());
+        let (attempt, command_id) = (
+            command.aggregate_id.to_string(),
+            command.command_id.to_string(),
+        );
         tokio::task::spawn_blocking(move || {
             let store = UnleashStore::open(config)?;
             let snapshot = store.read_snapshot(|conn, _| {
@@ -472,7 +486,16 @@ impl IntegrationFixture {
                        (SELECT COUNT(*) FROM command_receipts WHERE command_id=?1),
                        (SELECT COUNT(*) FROM events WHERE event_type='IntegrationPrepared')",
                     [&command_id],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                            row.get(5)?,
+                        ))
+                    },
                 )?;
                 Ok((evidence, counts))
             });
@@ -648,7 +671,10 @@ async fn prepare_dirty_checkout(repo: &Path, template: &Path) -> TestResult {
     tokio::fs::write(&tracked, format!("{STAGED}\n")).await?;
     git(repo, template, &["add", "--", TRACKED]).await?;
     tokio::fs::write(&tracked, UNSTAGED).await?;
-    assert_eq!(git(repo, template, &["show", ":tracked.txt"]).await?, STAGED);
+    assert_eq!(
+        git(repo, template, &["show", ":tracked.txt"]).await?,
+        STAGED
+    );
     assert_eq!(tokio::fs::read(tracked).await?, UNSTAGED);
     Ok(())
 }
@@ -664,7 +690,10 @@ async fn git(repo: &Path, template: &Path, args: &[&str]) -> TestResult<String> 
     command
         .current_dir(repo)
         .env_clear()
-        .env("PATH", std::env::var_os("PATH").ok_or("PATH requis pour Git")?)
+        .env(
+            "PATH",
+            std::env::var_os("PATH").ok_or("PATH requis pour Git")?,
+        )
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_TEMPLATE_DIR", template)

@@ -28,8 +28,8 @@ use unleash_client::{ClientError, UnleashClient};
 use unleash_domain::{ActionState, RequestId};
 use unleash_protocol::{
     CommandEnvelope, CommandReceipt, CommandReceiptInspection, EventCausation, EventEnvelope,
-    IpcError, LineageStatus, ProtocolVersion, QueryEnvelope, ReasonCode, ReceiptState, WorktreeItem,
-    canonical_sha256,
+    IpcError, LineageStatus, ProtocolVersion, QueryEnvelope, ReasonCode, ReceiptState,
+    WorktreeItem, canonical_sha256,
 };
 use unleash_store::{
     CutpointObserver, IntegrationCandidateId, IntegrationTargetPrecondition, StoreCutpoint,
@@ -74,16 +74,25 @@ fn check_prepared_event(
     fixture: &IntegrationFixture,
 ) -> TestResult {
     assert_eq!(event.command_id, Some(receipt.command_id));
-    assert_eq!(event.causation, EventCausation::from_command_receipt(receipt.receipt_id));
+    assert_eq!(
+        event.causation,
+        EventCausation::from_command_receipt(receipt.receipt_id)
+    );
     assert_eq!(event.aggregate_revision, receipt.new_revision);
     let worktree_id = Path::new(&worktree.path)
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or("identité du worktree préparé absente")?;
     assert_eq!(event.payload.get("worktree_id"), Some(&json!(worktree_id)));
-    assert_eq!(event.payload.get("candidate_id"), Some(&json!(candidate.to_string())));
+    assert_eq!(
+        event.payload.get("candidate_id"),
+        Some(&json!(candidate.to_string()))
+    );
     assert_eq!(event.payload.get("strategy"), Some(&json!("ff_only")));
-    assert_eq!(event.payload.get("parents"), Some(&json!([fixture.old_oid])));
+    assert_eq!(
+        event.payload.get("parents"),
+        Some(&json!([fixture.old_oid]))
+    );
     assert_eq!(
         event.payload.get("validation_digest"),
         Some(&json!(canonical_sha256(&json!([]))?))
@@ -112,10 +121,13 @@ async fn t_f010_004_prepares_and_reopens_a_fast_forward_candidate() -> TestResul
     assert_eq!(fixture.target_oid().await?, fixture.old_oid);
     assert_eq!(fixture.checkout_bytes().await?, checkout);
 
-    let inspection = inspect_receipt(&mut client, &command, RequestId::from_u128(0xf010_0420))
-        .await?;
+    let inspection =
+        inspect_receipt(&mut client, &command, RequestId::from_u128(0xf010_0420)).await?;
     assert_eq!(inspection.receipt, receipt);
-    assert_eq!(inspection.authority_generation, command.authority_generation);
+    assert_eq!(
+        inspection.authority_generation,
+        command.authority_generation
+    );
     assert_eq!(inspection.lineage_status, LineageStatus::Current);
     drop(client);
     daemon.shutdown_graceful("F010 candidate prepared").await?;
@@ -138,17 +150,25 @@ async fn t_f010_004_prepares_and_reopens_a_fast_forward_candidate() -> TestResul
 
     let (daemon, mut client) = fixture.start().await?;
     assert!(client.hello().daemon_epoch > epoch);
-    let retained = inspect_receipt(&mut client, &command, RequestId::from_u128(0xf010_0421))
-        .await?;
+    let retained =
+        inspect_receipt(&mut client, &command, RequestId::from_u128(0xf010_0421)).await?;
     assert_eq!(retained, inspection);
     command.request_id = RequestId::from_u128(0xf010_0422);
     assert_eq!(client.send_command(&command).await?, receipt);
-    assert_eq!(fixture.managed_worktree(&mut client).await?.path, worktree.path);
+    assert_eq!(
+        fixture.managed_worktree(&mut client).await?.path,
+        worktree.path
+    );
     drop(client);
-    daemon.shutdown_graceful("F010 candidate replay checked").await?;
+    daemon
+        .shutdown_graceful("F010 candidate replay checked")
+        .await?;
     drop(daemon);
 
-    assert_eq!(fixture.read_prepared_result(candidate_id, &receipt).await?, (candidate, prepared));
+    assert_eq!(
+        fixture.read_prepared_result(candidate_id, &receipt).await?,
+        (candidate, prepared)
+    );
     assert_eq!(fixture.target_oid().await?, fixture.old_oid);
     assert_eq!(fixture.checkout_bytes().await?, checkout);
     Ok(())
@@ -161,7 +181,12 @@ impl CutpointObserver for BlockGitPrecondition {
         if point == StoreCutpoint::C4AfterBrokerDispatchCommit {
             // This fixture has no linked worktree yet. An unexpected file at its registry
             // path makes the executor refuse before creating a worktree.
-            drop(OpenOptions::new().create_new(true).write(true).open(&self.0)?);
+            drop(
+                OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .open(&self.0)?,
+            );
         }
         Ok(())
     }
@@ -180,7 +205,9 @@ impl CutpointObserver for InterruptFinalization {
         if point == StoreCutpoint::C1BeforeCommandCommit
             && self
                 .0
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1))
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                    left.checked_sub(1)
+                })
                 == Ok(1)
         {
             return Err(StoreError::CutpointInjected {
@@ -231,12 +258,17 @@ async fn t_f010_004_replays_a_confirmed_preparation_refusal_after_reopen() -> Te
     tokio::fs::remove_file(blocker).await?;
     fixture.assert_original_worktree_only(&mut client).await?;
     drop(client);
-    daemon.shutdown_graceful("F010 certain refusal recorded").await?;
+    daemon
+        .shutdown_graceful("F010 certain refusal recorded")
+        .await?;
     drop(daemon);
 
     let proof = fixture.unfinished_observation(&command).await?;
     assert_eq!(proof.state, ActionState::ObservedFailure);
-    assert_eq!(proof.reason.as_deref(), Some(ReasonCode::PolicyRefused.as_str()));
+    assert_eq!(
+        proof.reason.as_deref(),
+        Some(ReasonCode::PolicyRefused.as_str())
+    );
 
     let (daemon, mut client) = fixture.start().await?;
     assert!(client.hello().daemon_epoch > epoch);
@@ -244,7 +276,9 @@ async fn t_f010_004_replays_a_confirmed_preparation_refusal_after_reopen() -> Te
     let replay = prepare_error(&mut client, &command).await?;
     fixture.assert_original_worktree_only(&mut client).await?;
     drop(client);
-    daemon.shutdown_graceful("F010 certain refusal replayed").await?;
+    daemon
+        .shutdown_graceful("F010 certain refusal replayed")
+        .await?;
     drop(daemon);
 
     assert_eq!(fixture.unfinished_observation(&command).await?, proof);
@@ -269,7 +303,9 @@ async fn t_f010_004_keeps_an_interrupted_preparation_unknown_after_reopen() -> T
     assert_eq!(interrupted.code, ReasonCode::GitOutcomeUnknown.error_code());
     let worktree = fixture.managed_worktree(&mut client).await?;
     drop(client);
-    daemon.shutdown_graceful("F010 finalization interrupted").await?;
+    daemon
+        .shutdown_graceful("F010 finalization interrupted")
+        .await?;
     drop(daemon);
 
     let proof = fixture.unfinished_observation(&command).await?;
@@ -280,9 +316,14 @@ async fn t_f010_004_keeps_an_interrupted_preparation_unknown_after_reopen() -> T
     assert!(client.hello().daemon_epoch > epoch);
     command.request_id = RequestId::from_u128(0xf010_0431);
     let replay = prepare_error(&mut client, &command).await?;
-    assert_eq!(fixture.managed_worktree(&mut client).await?.path, worktree.path);
+    assert_eq!(
+        fixture.managed_worktree(&mut client).await?.path,
+        worktree.path
+    );
     drop(client);
-    daemon.shutdown_graceful("F010 interrupted preparation replayed").await?;
+    daemon
+        .shutdown_graceful("F010 interrupted preparation replayed")
+        .await?;
     drop(daemon);
 
     assert_eq!(fixture.unfinished_observation(&command).await?, proof);

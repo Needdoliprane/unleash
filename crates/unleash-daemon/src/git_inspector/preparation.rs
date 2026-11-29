@@ -125,7 +125,9 @@ async fn check_repository(git: &Inspector, repository: &Path) -> Result<(), IpcE
     if shallow != b"false\n"
         || !matches!(grafts, Err(error) if error.kind() == std::io::ErrorKind::NotFound)
     {
-        return Err(invalid("L'ascendance exige le graphe Git complet et non réécrit"));
+        return Err(invalid(
+            "L'ascendance exige le graphe Git complet et non réécrit",
+        ));
     }
     Ok(())
 }
@@ -146,7 +148,9 @@ async fn check_write_paths(repository: &Path) -> Result<(), IpcError> {
     match fs::symlink_metadata(directory.join("worktrees")).await {
         Ok(metadata) if metadata.is_dir() => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        _ => Err(invalid("Registre des worktrees Git indisponible ou redirigé")),
+        _ => Err(invalid(
+            "Registre des worktrees Git indisponible ou redirigé",
+        )),
     }
 }
 
@@ -168,7 +172,9 @@ async fn require_commit(
         .await
         .map_err(|error| to_ipc_error(&error))?;
     if output != b"commit\n" {
-        return Err(invalid("Les OID de préparation doivent désigner des commits"));
+        return Err(invalid(
+            "Les OID de préparation doivent désigner des commits",
+        ));
     }
     Ok(())
 }
@@ -297,7 +303,9 @@ pub(crate) async fn allocate(
         .map_err(|_| AllocationError::Unknown)?;
     if listing.omitted
         || !listing.worktrees.iter().any(|item| {
-            item.path == worktree_path && item.branch.is_none() && item.head == payload.source_oid.hex
+            item.path == worktree_path
+                && item.branch.is_none()
+                && item.head == payload.source_oid.hex
         })
     {
         return Err(AllocationError::Unknown);

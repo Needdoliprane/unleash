@@ -9,8 +9,8 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use unleash_domain::{
-    ActionId, ActionState, ActorId, DaemonMode, DispatchId, Fence, LineageFence, ProjectId, Revision,
-    Sha256Digest, TimestampMs,
+    ActionId, ActionState, ActorId, DaemonMode, DispatchId, Fence, LineageFence, ProjectId,
+    Revision, Sha256Digest, TimestampMs,
 };
 use unleash_protocol::{
     CommandEnvelope, CommandReceipt, EventCausationKind, GitObjectId, ReasonCode, ReceiptState,
@@ -23,9 +23,10 @@ use uuid::Uuid;
 use crate::{
     AggregateKind, BROKER_PHASE_SCHEMA_VERSION, BrokerActionReceipt, BrokerAuthorizationDecision,
     BrokerCause, BrokerEvaluation, BrokerExecutor, BrokerIntent, BrokerObservationCause,
-    BrokerPhase, CallerAuthority, CommandMutation, CommitCommandRequest, CommitOutcome, DaemonStateRow,
-    DirectIntegrationTarget, EventAppendSpec, IntegrationCandidateId, IntegrationTargetPrecondition,
-    PreparedIntegrationCandidateInput, StoreConfig, StoreError, UnleashStore, WriteCriticality,
+    BrokerPhase, CallerAuthority, CommandMutation, CommitCommandRequest, CommitOutcome,
+    DaemonStateRow, DirectIntegrationTarget, EventAppendSpec, IntegrationCandidateId,
+    IntegrationTargetPrecondition, PreparedIntegrationCandidateInput, StoreConfig, StoreError,
+    UnleashStore, WriteCriticality,
     commands::{classify_command_replay, read_daemon_state_conn},
     integration_candidates::record_candidate_with_id_tx,
     policies_secrets::require_human_decider,
@@ -125,7 +126,11 @@ impl IntegrationWorktreeReservation {
     /// Exact project, scope and policy revisions for broker authorization.
     pub const fn authority(&self) -> (ProjectId, Revision, Revision) {
         let mandate = &self.record.mandate;
-        (mandate.project, mandate.project_revision, mandate.policy_revision)
+        (
+            mandate.project,
+            mandate.project_revision,
+            mandate.policy_revision,
+        )
     }
 
     /// Fingerprint of the exact effective broker policy used for this reservation.
@@ -145,7 +150,10 @@ impl IntegrationWorktreeReservation {
 
     /// Exact registered repository and server-selected worktree paths.
     pub fn paths(&self) -> (&Path, &Path) {
-        (Path::new(&self.record.mandate.repository), &self.record.worktree)
+        (
+            Path::new(&self.record.mandate.repository),
+            &self.record.worktree,
+        )
     }
 
     /// Request with the pinned Git coordinates.
@@ -266,7 +274,11 @@ impl UnleashStore {
             let daemon = read_daemon_state_conn(tx)?;
             let record = &reservation.record;
             crate::broker_writer::validate_execution_dispatch_tx(
-                tx, &daemon, now, record.action, dispatch,
+                tx,
+                &daemon,
+                now,
+                record.action,
+                dispatch,
             )?;
             record.require_pending(tx, &daemon, now)?;
             record.require_pinned_inputs(tx, &config)
@@ -316,13 +328,12 @@ fn decode(
     {
         return Err(invalid("enveloppe de préparation Git incohérente"));
     }
-    let project = command
-        .project_id
-        .ok_or_else(|| invalid("projet requis"))?;
+    let project = command.project_id.ok_or_else(|| invalid("projet requis"))?;
     let payload: PrepareIntegrationPayload =
         serde_json::from_value(Value::Object(command.payload.clone()))
             .map_err(|_| invalid("payload PrepareIntegration invalide"))?;
-    if payload.strategy != IntegrationStrategy::FfOnly || !payload.required_validation_ids.is_empty()
+    if payload.strategy != IntegrationStrategy::FfOnly
+        || !payload.required_validation_ids.is_empty()
     {
         return Err(refused(
             "profil de préparation fast-forward sans validation requis",
@@ -418,7 +429,14 @@ fn new_reservation(
     draft: &IntegrationPreparationDraft,
     git: FastForwardGitEvidence,
 ) -> Result<Reservation, StoreError> {
-    let current = Mandate::read(tx, daemon, now, draft.mandate.project, &draft.actor, &draft.payload)?;
+    let current = Mandate::read(
+        tx,
+        daemon,
+        now,
+        draft.mandate.project,
+        &draft.actor,
+        &draft.payload,
+    )?;
     if current != draft.mandate
         || current.pinned_inputs(tx, config, draft.command.command_id, &draft.payload)?
             != draft.schema_and_inputs
@@ -456,7 +474,11 @@ fn new_reservation(
         worktree,
         candidate: ids.new_uuid(),
         action: ActionId::from_uuid(ids.new_uuid()),
-        fence: LineageFence::new(daemon.authority_generation, daemon.daemon_epoch, Fence::ZERO),
+        fence: LineageFence::new(
+            daemon.authority_generation,
+            daemon.daemon_epoch,
+            Fence::ZERO,
+        ),
         deadline,
     })
 }
@@ -503,19 +525,20 @@ impl Reservation {
     }
 
     fn read_pending(conn: &Connection, action: ActionId) -> Result<Self, StoreError> {
-        let json: String = conn.query_row(
-            "SELECT p.reservation_json FROM integration_preparations p
+        let json: String = conn
+            .query_row(
+                "SELECT p.reservation_json FROM integration_preparations p
              JOIN worktrees w USING (worktree_id)
              WHERE p.action_id=?1 AND p.observation_json IS NULL
                AND w.state='requested' AND w.revision=1
                AND w.project_id=json_extract(p.reservation_json,'$.mandate.project')
                AND w.repo_id=json_extract(p.reservation_json,'$.payload.repo_id')
                AND w.canonical_path=json_extract(p.reservation_json,'$.worktree')",
-            [action.to_string()],
-            |row| row.get(0),
-        )
-        .optional()?
-        .ok_or_else(|| refused("aucune préparation de worktree réservée"))?;
+                [action.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| refused("aucune préparation de worktree réservée"))?;
         Ok(serde_json::from_str(&json)?)
     }
 
@@ -534,7 +557,14 @@ impl Reservation {
                 message: "la réservation de préparation Git a expiré ou changé d’époque".into(),
             });
         }
-        let current = Mandate::read(conn, daemon, now, self.mandate.project, &self.actor, &self.payload)?;
+        let current = Mandate::read(
+            conn,
+            daemon,
+            now,
+            self.mandate.project,
+            &self.actor,
+            &self.payload,
+        )?;
         if current != self.mandate {
             return Err(refused("le mandat de préparation a changé"));
         }
@@ -582,7 +612,10 @@ pub(crate) fn validate_broker_intent(
     ]);
     if intent.project_id != Some(record.mandate.project)
         || intent.principal_id != record.mandate.principal
-        || intent.cause != (BrokerCause::Event { event_id: record.mandate.cause })
+        || intent.cause
+            != (BrokerCause::Event {
+                event_id: record.mandate.cause,
+            })
         || intent.scope_revision != record.mandate.project_revision
         || intent.policy_revision != record.mandate.policy_revision
         || intent.lineage_fence != record.fence
@@ -591,9 +624,7 @@ pub(crate) fn validate_broker_intent(
         || intent.manifest.get("resource_refs") != Some(&expected_resources)
         || intent.manifest.get("effects_class").and_then(Value::as_str) != Some("git_local_write")
     {
-        return Err(refused(
-            "intention broker divergente de la réservation Git",
-        ));
+        return Err(refused("intention broker divergente de la réservation Git"));
     }
     record.require_current(tx, daemon, now)
 }
@@ -601,7 +632,9 @@ pub(crate) fn validate_broker_intent(
 pub(crate) fn validate_command(req: &CommitCommandRequest) -> Result<(), StoreError> {
     let CommandMutation::CompleteIntegrationPreparation(prepared) = &req.mutation else {
         return if req.envelope.command_type == COMMAND {
-            Err(invalid("PrepareIntegration requiert une préparation observée"))
+            Err(invalid(
+                "PrepareIntegration requiert une préparation observée",
+            ))
         } else {
             Ok(())
         };
@@ -638,7 +671,12 @@ pub(crate) fn commit_tx(
     record.require_pending(tx, daemon, now)?;
     record.require_pinned_inputs(tx, config)?;
     let observation = record.observation(prepared.dispatch);
-    verify_observation(tx, record, prepared.dispatch, canonical_sha256(&observation)?)?;
+    verify_observation(
+        tx,
+        record,
+        prepared.dispatch,
+        canonical_sha256(&observation)?,
+    )?;
     let input = PreparedIntegrationCandidateInput {
         project_id: record.mandate.project,
         expected_project_revision: record.mandate.project_revision,
@@ -662,7 +700,10 @@ pub(crate) fn commit_tx(
     )?;
     tx.execute(
         "UPDATE integration_preparations SET observation_json=?1 WHERE attempt_id=?2",
-        params![serde_json::to_string(&observation)?, record.attempt.to_string()],
+        params![
+            serde_json::to_string(&observation)?,
+            record.attempt.to_string()
+        ],
     )?;
     let payload = json!({
         "candidate_id": candidate.candidate_id.to_string(),

@@ -107,12 +107,7 @@ impl Mandate {
         ensure_scope_not_frozen_tx(conn, Some(project), None, Some(payload.workflow_run_id))?;
         ensure_subject_not_blocked_tx(conn, SubjectKind::Actor, actor.as_str(), Some(project))?;
         if run.principal != actor.as_str() {
-            ensure_subject_not_blocked_tx(
-                conn,
-                SubjectKind::Actor,
-                &run.principal,
-                Some(project),
-            )?;
+            ensure_subject_not_blocked_tx(conn, SubjectKind::Actor, &run.principal, Some(project))?;
         }
         let project_record = get_project_conn(conn, project)?;
         let mut repositories = project_record
@@ -126,7 +121,10 @@ impl Mandate {
             return Err(invalid("dépôt rattaché ambigu"));
         }
         let policy = read_policy_summary_conn(conn, Some(project))?;
-        let current_policy = policy.project_policy.as_ref().or(policy.global_policy.as_ref());
+        let current_policy = policy
+            .project_policy
+            .as_ref()
+            .or(policy.global_policy.as_ref());
         if current_policy.is_none_or(|current| current.policy_version != payload.policy_version)
             || policy.effective_isolation_mode != PolicyIsolationMode::Standard
             || policy

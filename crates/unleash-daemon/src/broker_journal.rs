@@ -343,11 +343,12 @@ pub(crate) fn project(
             let local_git_observation = receipt.output_digest.is_none()
                 && receipt.remote_audit_ref.is_none()
                 && !receipt.remote_audit_unavailable;
-            let local_ref_receipt = local_git_observation && matches!(
-                source.resource_refs.as_slice(),
-                [NormalizedResourceRef::GitRef { repo, ref_name }]
-                    if repo.is_absolute() && is_worktree_branch_ref(ref_name)
-            );
+            let local_ref_receipt = local_git_observation
+                && matches!(
+                    source.resource_refs.as_slice(),
+                    [NormalizedResourceRef::GitRef { repo, ref_name }]
+                        if repo.is_absolute() && is_worktree_branch_ref(ref_name)
+                );
             let local_preparation_receipt = local_git_observation
                 && source.verb == PREPARE_INTEGRATION_WORKTREE_VERB
                 && source.lineage_fence.fence == Fence::ZERO
@@ -373,7 +374,8 @@ pub(crate) fn project(
                     Some(ReasonCode::TargetMoved.as_str().to_owned())
                 }
                 (EffectsClass::GitLocalWrite, ActionState::ObservedFailure, Some(reason))
-                    if local_preparation_receipt && reason == ReasonCode::PolicyRefused.as_str() =>
+                    if local_preparation_receipt
+                        && reason == ReasonCode::PolicyRefused.as_str() =>
                 {
                     Some(ReasonCode::PolicyRefused.as_str().to_owned())
                 }

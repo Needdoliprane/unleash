@@ -21,8 +21,8 @@ use unleash_platform::UnavailableOsKeyring;
 use unleash_protocol::{CommandEnvelope, ErrorCode, IpcError, ReasonCode, RetryClass};
 use unleash_store::{
     CallerAuthority, CallerRole, CommitOutcome, IntegrationPreparationDraft,
-    IntegrationWorktreeReservation, PREPARE_INTEGRATION_WORKTREE_VERB,
-    PrepareIntegrationOutcome, StoreError, UnleashStore,
+    IntegrationWorktreeReservation, PREPARE_INTEGRATION_WORKTREE_VERB, PrepareIntegrationOutcome,
+    StoreError, UnleashStore,
 };
 
 use crate::{
@@ -142,7 +142,9 @@ fn broker_authority(
             layer_name: "integration_preparation".to_owned(),
             allowed_effects: Some(BTreeSet::from([EffectsClass::GitLocalWrite])),
             denied_effects: BTreeSet::new(),
-            allowed_verbs: Some(BTreeSet::from([PREPARE_INTEGRATION_WORKTREE_VERB.to_owned()])),
+            allowed_verbs: Some(BTreeSet::from([
+                PREPARE_INTEGRATION_WORKTREE_VERB.to_owned()
+            ])),
             denied_verbs: BTreeSet::new(),
             allowed_roots: Some(vec![repository.to_owned(), managed_parent.to_owned()]),
             allowed_network_hosts: Some(BTreeSet::new()),
@@ -332,7 +334,9 @@ impl ActionExecutorPort for WorktreeExecutor {
             }
             let (repository, worktree) = self.reservation.paths();
             let payload = self.reservation.payload();
-            let reobserved = git::inspect(repository, payload).await.map_err(|_| refused())?;
+            let reobserved = git::inspect(repository, payload)
+                .await
+                .map_err(|_| refused())?;
             if &reobserved != self.reservation.git_evidence() {
                 return Err(refused());
             }
