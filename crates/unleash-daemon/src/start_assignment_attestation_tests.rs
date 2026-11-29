@@ -156,7 +156,8 @@ fn publish_local_check_skill(
             "requested_capabilities":[],"tools":[],"resources":[],
             "acl":{"read_scopes":["project"],"requested_grants":[]},
             "evaluation_policy":{"required_checks":["schema"],"judge_policy":"none"},
-            "contract_profile":reference,
+            // REQ-SKILL-005 : le contrat R7 de la compétence est son objet `contract` ;
+            // `contract_profile` n'est pas une propriété du schéma publié.
             "contract":{"contract_id":CONTRACT,"version":1,"rules":[rule]},
             "provenance":{"author":principal,"source_uri":null,"license":"Apache-2.0",
                 "discovery_receipt_id":"local-check-skill-v1-discovery","derived_from":[]}
