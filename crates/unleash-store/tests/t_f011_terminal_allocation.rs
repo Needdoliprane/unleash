@@ -1182,6 +1182,90 @@ fn t_f011_003_capture_before_dispatch_or_after_receipt_cannot_publish_process_ro
     }
 }
 
+// REQ-TERM-003 : un refus certain avant tout envoi à l'hôte est consigné comme un échec observé,
+// sans preuve OS, et laisse l'allocation intacte ; un succès sans preuve reste refusé.
+#[test]
+fn t_f011_003_refused_launch_is_an_observed_failure_without_proof_or_allocation_change() {
+    let (s, _cfg, clock, prep, _dir) = fixture(Arc::new(NoopCutpointObserver));
+    s.commit_command(request(&s, prep, 1601)).unwrap();
+    let before = read(&s, 1601);
+    clock.set_utc_ms(100);
+    let id = dispatch(&s, &before);
+    let original = authorizing(&before);
+    let intent_digest = match original.phase {
+        BrokerPhase::Authorizing { intent } => intent.intent_digest,
+        _ => unreachable!(),
+    };
+    let snapshot = s
+        .inspect_broker_action(before.context.action_id)
+        .unwrap()
+        .unwrap();
+    let observation = |state, reason| BrokerPhaseRequest {
+        authority_generation: before.context.authority_generation,
+        expected_revision: snapshot.revision,
+        evaluation: original.evaluation,
+        phase: BrokerPhase::Observation {
+            action_id: before.context.action_id,
+            intent_digest,
+            receipt: BrokerActionReceipt {
+                action_id: before.context.action_id,
+                evaluation_id: original.evaluation.evaluation_id,
+                dispatch_id: id,
+                decision_ref: "synthetic-sqlite-allow".into(),
+                state,
+                output_digest: None,
+                enforcement_refs: vec![],
+                remote_audit_ref: None,
+                remote_audit_unavailable: false,
+                observed_at_ms: unleash_domain::TimestampMs::new(103),
+            },
+            observation_revision: Revision::new(1),
+            cause: BrokerObservationCause::Execution,
+            reason,
+        },
+    };
+    clock.set_utc_ms(105);
+    // Un succès sans preuve OS reste refusé : la garde des producteurs d'observation est conservée.
+    assert!(
+        matches!(
+            s.commit_broker_phase(observation(
+                unleash_domain::ActionState::ObservedSuccess,
+                None
+            )),
+            Err(StoreError::InvalidArgument { message, .. })
+                if message == "terminal OS observation producer not qualified"
+        ),
+        "un succès sans preuve OS n'est jamais admis"
+    );
+    assert_eq!(
+        s.inspect_broker_action(before.context.action_id)
+            .unwrap()
+            .unwrap(),
+        snapshot,
+        "un refus de l'écrivain n'avance pas l'action"
+    );
+    // Refus certain avant tout envoi : admis sans preuve, l'allocation n'est pas modifiée.
+    s.commit_broker_phase(observation(
+        unleash_domain::ActionState::ObservedFailure,
+        Some("Terminal launch refused before host dispatch".into()),
+    ))
+    .unwrap();
+    let after = read(&s, 1601);
+    assert_eq!(
+        after.state,
+        TerminalAllocationState::Allocated,
+        "le lancement n'est pas résolu"
+    );
+    assert_eq!(after.revision, before.revision, "l'allocation n'est pas modifiée");
+    assert_eq!(after.dispatch_id, None, "le permis à usage unique est intact");
+    assert_eq!(
+        after.action_state,
+        Some(unleash_domain::ActionState::ObservedFailure),
+        "le refus est certain, pas une issue à réconcilier"
+    );
+    assert_eq!((counts(&s).2, counts(&s).3), (0, 0));
+}
+
 fn publish_disposition_fixture(
     store: &UnleashStore,
     record: &TerminalAllocationRecord,
