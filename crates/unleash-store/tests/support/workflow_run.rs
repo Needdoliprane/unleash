@@ -125,7 +125,14 @@ fn publish_entry_skill_and_contract(fixture: &Fixture, principal: &str, project:
         "provenance":{"author":principal, "source_uri":null, "license":"Apache-2.0",
                       "discovery_receipt_id":"skill-v1-discovery", "derived_from":[]}
     });
-    publish_fixture_version(fixture, principal, "skill", "skill.fixture", "skill-v1", &skill);
+    publish_fixture_version(
+        fixture,
+        principal,
+        "skill",
+        "skill.fixture",
+        "skill-v1",
+        &skill,
+    );
     publish_fixture_version(
         fixture,
         principal,

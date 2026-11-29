@@ -1,12 +1,9 @@
 //! Resolve a published workflow and its exact role, skill, contract and scope inputs.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::LazyLock};
 
 use rusqlite::{Connection, OptionalExtension, params};
-use serde::{
-    Deserialize, Serialize,
-    de::{DeserializeOwned, IgnoredAny},
-};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use unleash_domain::{MissionId, ModelPolicy, ProjectId, Revision, Sha256Digest};
 use unleash_protocol::{ReasonCode, from_json_str_strict};
@@ -755,28 +752,30 @@ struct StartBudget {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct EntrySkillContract {
     contract_id: String,
-    version: u32,
-    rules: Vec<IgnoredAny>,
+    version: u64,
 }
+
+// Embed the published schema at build time. Runtime reads only the retained skill object.
+static SKILL_SCHEMA: LazyLock<Result<jsonschema::Validator, String>> = LazyLock::new(|| {
+    let schema = serde_json::from_str(include_str!("../../../.claude/schemas/skill.schema.json"))
+        .map_err(|error| error.to_string())?;
+    jsonschema::validator_for(&schema).map_err(|error| error.to_string())
+});
 
 impl EntrySkillContract {
     fn parse(skill: &Value) -> Result<Self, StoreError> {
-        if skill.get("schema_version").and_then(Value::as_str) != Some("unleash.skill.v1") {
-            return Err(invalid("unsupported entry skill definition"));
+        let schema = SKILL_SCHEMA.as_ref().map_err(|error| {
+            StoreError::InvariantViolation(format!("embedded skill schema is invalid: {error}"))
+        })?;
+        if !schema.is_valid(skill) {
+            return Err(invalid("retained entry skill does not conform to its schema"));
         }
         let contract = skill
             .get("contract")
-            .filter(|contract| contract.is_object())
-            .ok_or_else(|| invalid("missing or invalid entry skill contract"))?;
-        let contract = Self::deserialize(contract)
-            .map_err(|_| invalid("invalid retained entry skill contract"))?;
-        if contract.rules.is_empty() {
-            return Err(invalid("entry skill contract has no rules"));
-        }
-        Ok(contract)
+            .ok_or_else(|| invalid("missing entry skill contract"))?;
+        Self::deserialize(contract).map_err(|_| invalid("invalid retained entry skill contract"))
     }
 }
 
@@ -992,10 +991,8 @@ mod tests {
     // T-F005-001 / T-F007-007 — le binding consomme le contrat du skill R7 engagé.
     #[test]
     fn entry_skill_requires_the_current_contract_object() {
-        let canonical: Value = serde_json::from_str(include_str!(
-            "../../../.claude/examples/skill.json"
-        ))
-        .unwrap();
+        let canonical: Value =
+            serde_json::from_str(include_str!("../../../.claude/examples/skill.json")).unwrap();
         let reference = EntrySkillContract::parse(&canonical).unwrap();
         assert_eq!(reference.contract_id, "contract.repository.patch");
         assert_eq!(reference.version, 1);
@@ -1006,15 +1003,18 @@ mod tests {
             "contract_profile".to_owned(),
             json!({"id":"contract.repository.patch","version":1}),
         );
+        assert!(EntrySkillContract::parse(&Value::Object(historical.clone())).is_err());
+        historical.insert(
+            "contract".to_owned(),
+            canonical.get("contract").unwrap().clone(),
+        );
         assert!(EntrySkillContract::parse(&Value::Object(historical)).is_err());
     }
 
     #[test]
     fn entry_skill_refuses_invalid_contract_rules() {
-        let canonical: Value = serde_json::from_str(include_str!(
-            "../../../.claude/examples/skill.json"
-        ))
-        .unwrap();
+        let canonical: Value =
+            serde_json::from_str(include_str!("../../../.claude/examples/skill.json")).unwrap();
         let rule = canonical.pointer("/contract/rules/0").unwrap().clone();
         for (field, rejected) in [
             ("rules", json!([null])),
@@ -1024,12 +1024,19 @@ mod tests {
             ("contract_id", json!("Invalid Contract")),
         ] {
             let mut skill = canonical.clone();
-            skill.pointer_mut("/contract").unwrap().as_object_mut().unwrap()
+            skill
+                .pointer_mut("/contract")
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
                 .insert(field.to_owned(), rejected);
-            assert!(matches!(
-                EntrySkillContract::parse(&skill),
-                Err(StoreError::InvalidArgument { .. })
-            ), "{field} must conform to R7");
+            assert!(
+                matches!(
+                    EntrySkillContract::parse(&skill),
+                    Err(StoreError::InvalidArgument { .. })
+                ),
+                "{field} must conform to R7"
+            );
         }
     }
 
