@@ -20,12 +20,16 @@ use crate::{
     BrokerPhase, BrokerPhaseCommit, BrokerPhaseRequest, ConfiguredProviderProfile,
     ExecutionContinuation, PreparedProviderProbe, ProviderServiceBackend, StoreCutpoint,
     StoreError, UnleashStore, WriteCriticality,
-    broker_writer::ManagedGenerationObservationAccess,
+    broker_writer::{
+        ManagedGenerationObservationAccess,
+        ManagedGenerationObservationOutcome::{ExpiredBeforeExchange, OutcomeUnknown, Success},
+    },
     commands::read_daemon_state_conn,
     provider_probe_connect_observation::{finish_probe_execution, validate_probe_continuation},
 };
 
 pub(crate) const MANAGED_GENERATION_ADAPTER: &str = "unleash-ollama-chat";
+const PERMIT_UNAVAILABLE_REASON: &str = "ollama_chat_managed_permit_unavailable";
 
 /// Native configuration the executor must match when it freezes the admitted bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,6 +146,14 @@ pub struct ManagedGenerationDispatchPermit {
     transport_digest: Sha256Digest,
     expires_at: TimestampMs,
     admission: Box<AdmissionCommit>,
+    claim: DispatchClaim,
+}
+
+#[derive(Clone, Copy)]
+enum DispatchClaim {
+    Pending,
+    Claimed,
+    ExpiredBeforeExchange(TimestampMs),
 }
 
 impl std::fmt::Debug for ManagedGenerationDispatchPermit {
@@ -251,6 +263,7 @@ impl UnleashStore {
                 transport_digest,
                 expires_at,
                 admission,
+                claim: DispatchClaim::Pending,
             })
         })?;
         self.config()
@@ -259,17 +272,48 @@ impl UnleashStore {
         Ok(permit)
     }
 
-    /// Commit the observation of a managed generation through its dedicated port.
+    /// Take the exact permit immediately before opening the managed transport.
     ///
-    /// The permit is the one of the executed transport. An observed success requires the exact
-    /// native fact of that dispatch, bound to its durable marker. The first success closes the
-    /// probe and releases its lease and reservation in the same transaction. An unknown outcome
-    /// retains the resources. An exact replay returns the original cursor.
+    /// An exact, expired claim retains a local refusal in the opaque permit for observation.
     ///
     /// # Errors
-    /// Refuses a permit, receipt or native fact that differs from the durable dispatch, and any
-    /// issue other than an observed success or an unknown outcome. A first success also requires
-    /// its original probe and resources to match the admitted execution.
+    /// Refuses a mismatched, already used, expired or time-uncertain permit.
+    pub fn claim_managed_generation_dispatch(
+        &self,
+        permit: &mut ManagedGenerationDispatchPermit,
+        action: ActionId,
+        dispatch: DispatchId,
+        transport_digest: Sha256Digest,
+    ) -> Result<(), StoreError> {
+        if !matches!(permit.claim, DispatchClaim::Pending)
+            || permit.commit.action_id != action
+            || permit.dispatch_id != dispatch
+            || permit.transport_digest != transport_digest
+        {
+            return Err(unavailable("prise de permis de génération divergente"));
+        }
+        let now = self.config().clock.now_ms();
+        if self.config().clock_uncertain.load(Ordering::Acquire) {
+            return Err(unavailable("horloge incertaine avant transport de génération"));
+        }
+        if now >= permit.expires_at {
+            permit.claim = DispatchClaim::ExpiredBeforeExchange(now);
+            return Err(unavailable("permis de génération expiré avant l'échange"));
+        }
+        permit.claim = DispatchClaim::Claimed;
+        Ok(())
+    }
+
+    /// Commit the observation of a managed generation through its dedicated port.
+    ///
+    /// Success requires the exact native fact of that dispatch. A confirmed failure requires
+    /// the refusal retained in the permit by an expired claim before any exchange. Either
+    /// terminal outcome closes the probe and releases its lease and reservation atomically.
+    /// An unknown outcome retains the resources. An exact replay returns the original cursor.
+    ///
+    /// # Errors
+    /// Refuses a permit, receipt or fact divergent from the durable dispatch. A terminal outcome
+    /// also requires the original probe and resources of the admitted execution.
     pub fn commit_managed_generation_observation(
         &self,
         permit: &ManagedGenerationDispatchPermit,
@@ -279,8 +323,10 @@ impl UnleashStore {
         let config = self.config().clone();
         // Seules les valeurs copiées du permis entrent dans la transaction du writer.
         let dispatch = permit.dispatch_id();
-        let permit_transport_digest = permit.transport_digest();
+        let transport_digest = permit.transport_digest();
+        let dispatch_revision = permit.commit.revision;
         let admission = permit.admission.clone();
+        let claim = permit.claim;
         self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
             let BrokerPhase::Observation {
                 receipt,
@@ -292,28 +338,19 @@ impl UnleashStore {
                 return Err(unavailable("observation de génération managée attendue"));
             };
             let action = request.phase.action_id();
-            let (adapter, stored, started_at) = read_dispatch_marker(tx, &request, dispatch)?;
-            if adapter != MANAGED_GENERATION_ADAPTER
-                || receipt.dispatch_id != dispatch
-                || *cause != BrokerObservationCause::Execution
-                || (reason.is_some() && receipt.state != ActionState::OutcomeUnknown)
-            {
+            if receipt.dispatch_id != dispatch || *cause != BrokerObservationCause::Execution {
                 return Err(unavailable("observation de génération managée divergente"));
             }
-            let stored: serde_json::Value = serde_json::from_str(&stored)?;
-            let binding: ManagedGenerationDispatchBinding = stored
-                .get("managed_generation")
-                .map(|marker| serde_json::from_value(marker.clone()))
-                .transpose()?
-                .ok_or_else(|| unavailable("lien natif du dispatch de génération absent"))?;
-            if binding.action_id != action || binding.transport_digest != permit_transport_digest {
-                return Err(unavailable(
-                    "permis de génération divergent du marqueur durable",
-                ));
-            }
+            let (binding, started_at) =
+                read_dispatch_marker(tx, &request, dispatch, transport_digest)?;
             let clock_reliable = !config.clock_uncertain.load(Ordering::Acquire);
-            match (receipt.state, observation.as_ref()) {
-                (ActionState::ObservedSuccess, Some(native)) => {
+            let outcome = match (receipt.state, reason.as_deref(), observation.as_ref(), claim) {
+                (
+                    ActionState::ObservedSuccess,
+                    None,
+                    Some(native),
+                    DispatchClaim::Pending | DispatchClaim::Claimed,
+                ) => {
                     if native.schema_version != 1
                         || native.action_id != action
                         || native.dispatch_id != dispatch
@@ -323,18 +360,38 @@ impl UnleashStore {
                     {
                         return Err(unavailable("fait natif de génération divergent"));
                     }
+                    Success(native)
                 }
-                (ActionState::OutcomeUnknown, None) => {
+                (
+                    ActionState::OutcomeUnknown,
+                    _,
+                    None,
+                    DispatchClaim::Pending | DispatchClaim::Claimed,
+                ) => {
                     if receipt.output_digest.is_some() {
                         return Err(unavailable("issue inconnue de génération sans empreinte"));
                     }
+                    OutcomeUnknown
+                }
+                (
+                    ActionState::ObservedFailure,
+                    Some(PERMIT_UNAVAILABLE_REASON),
+                    None,
+                    DispatchClaim::ExpiredBeforeExchange(refused_at),
+                ) if request.expected_revision == dispatch_revision
+                    && receipt.observed_at_ms >= refused_at
+                    && receipt.output_digest.is_none()
+                    && receipt.remote_audit_ref.is_none()
+                    && !receipt.remote_audit_unavailable =>
+                {
+                    ExpiredBeforeExchange
                 }
                 _ => {
                     return Err(unavailable(
                         "observation de génération sans issue qualifiée",
                     ));
                 }
-            }
+            };
             let commit = crate::broker_writer::commit_managed_generation_observation_tx(
                 tx,
                 &config,
@@ -342,17 +399,18 @@ impl UnleashStore {
                 &request,
                 ManagedGenerationObservationAccess {
                     dispatch_id: dispatch,
-                    native: observation.as_ref(),
+                    outcome,
                 },
             )?;
-            if !commit.replayed
-                && let Some(native) = observation.as_ref()
-            {
+            if !commit.replayed && !matches!(outcome, OutcomeUnknown) {
                 // Check the new receipt before disposition in the same transaction.
-                if clock_reliable && native.observed_at_ms > receipt.observed_at_ms {
+                if let Success(native) = outcome
+                    && clock_reliable
+                    && native.observed_at_ms > receipt.observed_at_ms
+                {
                     return Err(unavailable("fait natif de génération divergent"));
                 }
-                finish_generation_success(tx, now, &binding, &admission)?;
+                finish_generation_execution(tx, now, &binding, &admission)?;
             }
             Ok(commit)
         })
@@ -363,8 +421,9 @@ fn read_dispatch_marker(
     tx: &Transaction<'_>,
     request: &BrokerPhaseRequest,
     dispatch: DispatchId,
-) -> Result<(String, String, i64), StoreError> {
-    tx.query_row(
+    transport_digest: Sha256Digest,
+) -> Result<(ManagedGenerationDispatchBinding, i64), StoreError> {
+    let (adapter, stored, started_at): (String, String, i64) = tx.query_row(
         "SELECT d.adapter_id, e.payload_json, d.started_at_ms
          FROM broker_dispatches b
          JOIN action_dispatches d ON d.dispatch_id=b.dispatch_id AND d.action_id=b.action_id
@@ -381,10 +440,25 @@ fn read_dispatch_marker(
     )
     .optional()
     .map_err(StoreError::from_rusqlite)?
-    .ok_or_else(|| unavailable("marqueur de génération managée indisponible"))
+    .ok_or_else(|| unavailable("marqueur de génération managée indisponible"))?;
+    let stored: serde_json::Value = serde_json::from_str(&stored)?;
+    let binding: ManagedGenerationDispatchBinding = stored
+        .get("managed_generation")
+        .map(|marker| serde_json::from_value(marker.clone()))
+        .transpose()?
+        .ok_or_else(|| unavailable("lien natif du dispatch de génération absent"))?;
+    if adapter != MANAGED_GENERATION_ADAPTER
+        || binding.action_id != request.phase.action_id()
+        || binding.transport_digest != transport_digest
+    {
+        return Err(unavailable(
+            "permis de génération divergent du marqueur durable",
+        ));
+    }
+    Ok((binding, started_at))
 }
 
-fn finish_generation_success(
+fn finish_generation_execution(
     tx: &Transaction<'_>,
     now: TimestampMs,
     binding: &ManagedGenerationDispatchBinding,
@@ -430,7 +504,7 @@ fn finish_generation_success(
         fence: lease.fence,
         boot_identity: lease.boot_identity.clone(),
     };
-    // This is disposition of an observed exchange. The TTL applied before transport.
+    // The TTL applies to claiming the transport. Terminal observations close the same resources.
     validate_probe_continuation(tx, &daemon, now, probe, &continuation, false)?;
     finish_probe_execution(
         tx,

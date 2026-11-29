@@ -5,7 +5,7 @@ use super::GenerationExchange;
 use super::{GenerationActivity, GenerationRoute, GenerationTransport};
 use crate::ipc::{DaemonRuntimeState, publish_committed_events_ordered};
 use std::collections::BTreeSet;
-use std::sync::{Arc, Mutex, atomic::Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use unleash_action_broker::guard_port::{
     DEFAULT_EVALUATE_TIMEOUT_MS, DEFAULT_HEALTH_CHECK_INTERVAL_MS,
@@ -46,6 +46,7 @@ use unleash_store::{
 use uuid::Uuid;
 
 const OLLAMA_CHAT_OUTCOME_UNKNOWN: &str = "ollama_chat_outcome_unknown";
+const OLLAMA_CHAT_PERMIT_UNAVAILABLE: &str = "ollama_chat_managed_permit_unavailable";
 
 #[derive(Debug, thiserror::Error)]
 pub(super) enum GenerationDecisionError {
@@ -375,17 +376,20 @@ fn project_generation_entry(
     else {
         return crate::broker_journal::project(entry);
     };
-    if receipt.state != ActionState::OutcomeUnknown
+    if !matches!(
+        (receipt.state, reason.as_str()),
+        (ActionState::OutcomeUnknown, OLLAMA_CHAT_OUTCOME_UNKNOWN)
+            | (ActionState::ObservedFailure, OLLAMA_CHAT_PERMIT_UNAVAILABLE)
+    )
         || receipt.output_digest.is_some()
         || receipt.remote_audit_ref.is_some()
         || receipt.remote_audit_unavailable
-        || reason.as_str() != OLLAMA_CHAT_OUTCOME_UNKNOWN
     {
         return Err(BrokerJournalError);
     }
 
     // REQ-MODEL-015: validate the receipt through the shared projection, then restore
-    // the closed reason of the managed executor. The append still needs its claimed permit.
+    // the closed reason of the managed executor. The append checks the permit's local claim.
     let (evaluation, intent, mut phase) =
         crate::broker_journal::project(&BrokerJournalEntry::Observation {
             evaluation: evaluation.clone(),
@@ -483,6 +487,44 @@ enum GenerationDispatch {
     },
 }
 
+impl GenerationDispatch {
+    fn observation(
+        &self,
+        state: ActionState,
+        reason: Option<&str>,
+    ) -> Result<
+        (
+            &ManagedGenerationDispatchPermit,
+            Option<&ManagedGenerationObservation>,
+        ),
+        BrokerJournalError,
+    > {
+        match (self, state, reason) {
+            (
+                Self::Claimed {
+                    permit,
+                    native: Some(fact),
+                },
+                ActionState::ObservedSuccess,
+                None,
+            ) => Ok((permit, Some(fact))),
+            // An unclaimed marker alone is insufficient. The Store also requires its
+            // permit to carry the local refusal recorded by the exact expired claim.
+            (
+                Self::Claimed { permit, .. },
+                ActionState::OutcomeUnknown,
+                Some(OLLAMA_CHAT_OUTCOME_UNKNOWN),
+            )
+            | (
+                Self::Committed(permit),
+                ActionState::ObservedFailure,
+                Some(OLLAMA_CHAT_PERMIT_UNAVAILABLE),
+            ) => Ok((permit, None)),
+            _ => Err(BrokerJournalError),
+        }
+    }
+}
+
 impl GenerationWriter {
     fn commit_phase(
         &self,
@@ -532,23 +574,17 @@ impl GenerationWriter {
             BrokerPhase::Observation {
                 receipt, reason, ..
             } => {
-                let Some(GenerationDispatch::Claimed { permit, native }) =
-                    progress.dispatch.as_ref()
-                else {
-                    return Err(BrokerJournalError);
-                };
-                // Only observed success attaches a native fact and releases resources.
-                // Keep the original permit and fact if the writer cannot confirm the commit.
-                let native = match (receipt.state, reason.as_deref(), native) {
-                    (ActionState::ObservedSuccess, None, Some(fact)) => Some(fact.clone()),
-                    (ActionState::OutcomeUnknown, Some(OLLAMA_CHAT_OUTCOME_UNKNOWN), _) => None,
-                    _ => return Err(BrokerJournalError),
-                };
+                let (permit, native) = progress
+                    .dispatch
+                    .as_ref()
+                    .ok_or(BrokerJournalError)?
+                    .observation(receipt.state, reason.as_deref())?;
+                // Keep the permit and any native fact if the writer cannot confirm the commit.
                 store
                     .commit_managed_generation_observation(
                         permit,
                         request(phase, permit.commit().revision),
-                        native,
+                        native.cloned(),
                     )
                     .map(|commit| commit.event_cursor)
             }
@@ -572,17 +608,18 @@ impl GenerationWriter {
         request_digest: Sha256Digest,
     ) -> Result<Arc<ManagedGenerationDispatchPermit>, BrokerJournalError> {
         let mut progress = self.progress.lock().map_err(|_| BrokerJournalError)?;
-        let Some(GenerationDispatch::Committed(permit)) = &progress.dispatch else {
+        let Some(GenerationDispatch::Committed(permit)) = &mut progress.dispatch else {
             return Err(BrokerJournalError);
         };
-        if permit.commit().action_id != action_id
-            || permit.dispatch_id() != dispatch_id
-            || permit.transport_digest() != request_digest
-            || store.config().clock_uncertain.load(Ordering::Acquire)
-            || store.config().clock.now_ms() >= permit.expires_at()
-        {
-            return Err(BrokerJournalError);
-        }
+        // The journal owns the permit exclusively until the executor takes it.
+        store
+            .claim_managed_generation_dispatch(
+                Arc::get_mut(permit).ok_or(BrokerJournalError)?,
+                action_id,
+                dispatch_id,
+                request_digest,
+            )
+            .map_err(|_| BrokerJournalError)?;
         let permit = Arc::clone(permit);
         progress.dispatch = Some(GenerationDispatch::Claimed {
             permit: Arc::clone(&permit),
@@ -654,7 +691,7 @@ impl ActionExecutorPort for GenerationExecutor<'_> {
         Box::pin(async move {
             let permit_unavailable = || ActionExecutionFailure::ConfirmedFailureNoEffect {
                 dispatch_id,
-                reason: "ollama_chat_managed_permit_unavailable".into(),
+                reason: OLLAMA_CHAT_PERMIT_UNAVAILABLE.into(),
             };
             if !resolved_secrets.is_empty()
                 || decision.action_id != intent.action_id

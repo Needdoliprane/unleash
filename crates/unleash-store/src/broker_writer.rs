@@ -567,17 +567,27 @@ pub(crate) enum ServiceLaunchEvidence<'a> {
 /// Issue d'une génération managée, validée par son port d'observation dédié (REQ-MODEL-015).
 #[derive(Clone, Copy)]
 pub(crate) struct ManagedGenerationObservationAccess<'a> {
-    /// Dispatch de transport effectivement observé.
+    /// Dispatch durable corrélé à l'issue.
     pub(crate) dispatch_id: DispatchId,
-    /// Fait natif d'un succès observé ; `None` pour une issue inconnue.
-    pub(crate) native:
-        Option<&'a crate::provider_probe_generation::dispatch::ManagedGenerationObservation>,
+    /// Issue contrôlée par le port dédié.
+    pub(crate) outcome: ManagedGenerationObservationOutcome<'a>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ManagedGenerationObservationOutcome<'a> {
+    /// Fait natif d'un succès observé.
+    Success(&'a crate::provider_probe_generation::dispatch::ManagedGenerationObservation),
+    /// L'effet reste à réconcilier.
+    OutcomeUnknown,
+    /// Le permis a expiré avant d'être pris par l'exécuteur.
+    ExpiredBeforeExchange,
 }
 
 /// Engage la phase d'observation d'un dispatch de génération managée.
 ///
 /// Seul ce port admet une phase `Observation` pour ce type de dispatch ; le port générique la
-/// refuse. Un succès exige le fait natif exact ; une issue inconnue n'en porte jamais.
+/// refuse. Un succès exige le fait natif exact ; un échec avant échange repose sur le refus
+/// du permis vérifié par le port dédié ; une issue inconnue demeure à réconcilier.
 pub(crate) fn commit_managed_generation_observation_tx(
     tx: &Transaction<'_>,
     config: &StoreConfig,
@@ -588,9 +598,14 @@ pub(crate) fn commit_managed_generation_observation_tx(
     let BrokerPhase::Observation { receipt, .. } = &request.phase else {
         return Err(invalid("observation de génération managée attendue"));
     };
-    let (state, digest) = match observation.native {
-        Some(native) => (ActionState::ObservedSuccess, Some(native.outcome_digest)),
-        None => (ActionState::OutcomeUnknown, None),
+    let (state, digest) = match observation.outcome {
+        ManagedGenerationObservationOutcome::Success(native) => {
+            (ActionState::ObservedSuccess, Some(native.outcome_digest))
+        }
+        ManagedGenerationObservationOutcome::OutcomeUnknown => (ActionState::OutcomeUnknown, None),
+        ManagedGenerationObservationOutcome::ExpiredBeforeExchange => {
+            (ActionState::ObservedFailure, None)
+        }
     };
     if receipt.dispatch_id != observation.dispatch_id
         || receipt.state != state
@@ -1331,7 +1346,10 @@ fn commit_phase_tx_inner(
         None => {}
     }
     // Preuve LOCALE du fait natif d'une génération managée ; jamais une réponse fournisseur.
-    if let Some(native) = managed_generation_observation.and_then(|observation| observation.native)
+    if let Some(ManagedGenerationObservationAccess {
+        outcome: ManagedGenerationObservationOutcome::Success(native),
+        ..
+    }) = managed_generation_observation
     {
         payload.insert(
             "managed_generation_observation".into(),
