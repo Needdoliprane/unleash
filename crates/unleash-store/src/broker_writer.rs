@@ -113,7 +113,7 @@ pub(crate) fn inspect_action_conn(
     .transpose()
 }
 
-fn read_intent(conn: &Connection, action: ActionId) -> Result<BrokerIntent, StoreError> {
+pub(crate) fn read_intent(conn: &Connection, action: ActionId) -> Result<BrokerIntent, StoreError> {
     let encoded: String = conn
         .query_row(
             "SELECT intent_json FROM broker_intents WHERE action_id=?1",

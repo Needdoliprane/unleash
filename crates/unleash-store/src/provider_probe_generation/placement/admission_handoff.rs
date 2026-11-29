@@ -1,6 +1,6 @@
 //! Present a staged probe to the scheduler only inside its owner's admission transaction.
 
-use std::sync::atomic::Ordering;
+use std::sync::{Arc, atomic::Ordering};
 
 use rusqlite::{OptionalExtension, Transaction, params};
 use unleash_domain::{Sha256Digest, TimestampMs};
@@ -16,6 +16,7 @@ use super::{
     read_daemon_state_conn, read_verified_evidence_bytes_bounded, unavailable,
     verify_live_generation, verify_observation,
 };
+use crate::provider_probe_generation::disposition::OriginalGenerationAdmission;
 use crate::{
     AdmissionCommit, AdmissionDecision, AdmissionOutcome, AdmissionUnit, BrokerEvaluation,
     CallerAuthority, DaemonStateRow, ExecutionAdmissionSnapshot, PreparedProviderProbe,
@@ -29,6 +30,7 @@ pub struct ManagedGenerationAdmission {
     pub commit: Box<AdmissionCommit>,
     /// Revalidated original payload bytes and managed placement.
     pub inputs: AdmittedOllamaChatInputs,
+    pub(in crate::provider_probe_generation) original: Arc<OriginalGenerationAdmission>,
 }
 
 fn read_staged_fact(
@@ -206,7 +208,14 @@ where
         }
         AdmissionOutcome::Admitted(commit) => {
             let inputs = admitted_chat_inputs(tx, config, config.clock.now_ms(), &commit, true)?;
-            Some(ManagedGenerationAdmission { commit, inputs })
+            let original = Arc::new(OriginalGenerationAdmission::new(
+                command, caller, &commit, &inputs,
+            )?);
+            Some(ManagedGenerationAdmission {
+                commit,
+                inputs,
+                original,
+            })
         }
     };
     tx.execute_batch("RELEASE managed_generation_admission")?;

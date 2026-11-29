@@ -136,6 +136,7 @@ pub use provider_probe_generation::authorizing::ManagedGenerationAuthorizing;
 pub use provider_probe_generation::dispatch::{
     ManagedGenerationDispatchPermit, ManagedGenerationObservation, ManagedOllamaTransport,
 };
+pub use provider_probe_generation::disposition::ManagedGenerationPreparationRefusal;
 pub use provider_probe_generation::placement::{
     AdmittedOllamaChatInputs, ManagedGenerationAdmission, ManagedProviderListener,
     PLACEMENT_OBSERVER_PRINCIPAL,
