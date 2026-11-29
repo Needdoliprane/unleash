@@ -2264,14 +2264,15 @@ async fn t_f003_005_automatic_turn_yields_to_an_eligible_control() {
 
     let mut route = route_with_role(true).await;
     let control = unit(7);
+    let (_, invocation) = queue_zero_call_assignment(&mut route).await;
+    wait_for_assignment_observation(&route.daemon, invocation).await;
+    // Le contrôle arrive après l'affectation : seul son rang de classe le fait passer avant.
     let object = {
         let store = Arc::clone(&route.daemon.test_runtime_state().store);
         blocking(move || seed(&store, true)).await
     };
-    assert!(route.daemon.select_packaged_worker(packaged_worker()));
-    let (_, invocation) = queue_zero_call_assignment(&mut route).await;
-    wait_for_assignment_observation(&route.daemon, invocation).await;
     observe_for_executor(&route.daemon, object, &[control]).await;
+    assert!(route.daemon.select_packaged_worker(packaged_worker()));
     let waiting = settled_start(&route.daemon, invocation).await;
     assert_eq!(waiting.state, "queued");
     assert!(waiting.attempts.is_empty());
