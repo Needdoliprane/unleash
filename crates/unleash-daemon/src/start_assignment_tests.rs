@@ -1762,7 +1762,7 @@ fn resumed_admission(store: &UnleashStore, invocation: InvocationId) -> ResumedA
     let _source = binding.next();
     ResumedAdmission {
         evidence,
-        epoch_of_evidence: binding.next(),
+        epoch_of_evidence: binding.next().map(str::to_owned),
         pool: started_pool(store, invocation),
     }
 }
@@ -1951,7 +1951,9 @@ async fn release_seat(daemon: &DaemonHandle, seat: &OccupiedSeat, object: &Sha25
 
     let store = Arc::clone(&daemon.test_runtime_state().store);
     let checkpointed = seat.clone();
-    let reservation = blocking(move || checkpointed_seat(&store, &checkpointed, *object)).await;
+    let digest = *object;
+    let reservation =
+        blocking(move || checkpointed_seat(&store, &checkpointed, digest)).await;
     daemon
         .complete_execution_checkpoint(reservation, WaitReason::WaitingChildren)
         .await
