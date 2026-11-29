@@ -3,8 +3,8 @@
 use super::{UnleashStore, WriteCriticality, dispose};
 use crate as fixture_store;
 use crate::{
-    AdmissionCommit, AdmissionUnit, BrokerActionSnapshot, BrokerPhase, CommitOutcome,
-    ReadEventsOutcome,
+    AdmissionCommit, AdmissionDecision, AdmissionUnit, BrokerActionSnapshot, BrokerPhase,
+    CommitOutcome, ReadEventsOutcome,
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -113,6 +113,62 @@ fn t_f012_015_preparation_disposition_releases_the_reservation_once() -> TestRes
     assert!(store.execution_admission_snapshot(pool)?.active.is_empty());
     assert_generation_has_no_dispatch(&store, action)?;
     assert_probe_reservation_released(&store, probe)
+}
+
+#[test]
+fn t_f012_015_waiting_generation_reads_its_attested_launch_dispatch() -> TestResult {
+    let (store, _directory, clock, caller, pool, mandate) =
+        generation_fixture::setup(ProviderDialectKind::OllamaChat);
+    let observer = generation_fixture::OBSERVER;
+    store.register_principal(observer, "system", observer)?;
+    let (command, probe) = generation_fixture::prepare_probe(&store, &caller, mandate, 0xf012_0690);
+    let action = probe.context.action_id;
+    let probe_id = probe.context.probe_id;
+    let accepted = store
+        .lookup_provider_validation_command(&command, &caller)?
+        .ok_or("generation preparation receipt missing")?;
+    let listener = generation_fixture::recorded_service(&store, &caller, &command)?;
+    let launch_dispatch = listener.dispatch_id;
+    let evidence = store.stage_managed_provider_generation_placement(&command, &caller, listener)?;
+    let (admission, candidate) =
+        store.admit_staged_managed_generation(&command, &caller, evidence, |_, unit| {
+            Ok((AdmissionDecision::Wait, unit))
+        })?;
+    assert_eq!(candidate, AdmissionUnit::Probe(probe_id));
+    assert!(admission.is_none());
+    assert!(store.execution_admission_snapshot(pool)?.active.is_empty());
+    let waiting = store
+        .inspect_broker_action(action)?
+        .ok_or("waiting generation action missing")?;
+    assert_eq!(waiting.state, ActionState::Authorizing);
+
+    clock.advance_ms(1);
+    let replay = CommandEnvelope {
+        request_id: RequestId::from_u128(0xf012_0691),
+        ..command
+    };
+    assert_eq!(
+        store.commit_provider_generation_preparation(&replay, &caller)?,
+        CommitOutcome::IdempotentReplay(accepted)
+    );
+    let (placement, evaluation) = store
+        .read_managed_generation_placement(&replay, &caller)?
+        .ok_or("waiting generation placement missing")?;
+    assert_eq!(
+        placement.ok_or("staged generation placement missing")?,
+        (evidence, launch_dispatch)
+    );
+    assert_eq!(evaluation.evaluation_id, waiting.evaluation_id);
+    assert_generation_has_no_dispatch(&store, action)?;
+    let placement_count: i64 = store.read_snapshot(|conn, _| {
+        Ok(conn.query_row(
+            "SELECT COUNT(*) FROM evidence WHERE action_id=?1 AND producer_id=?2",
+            rusqlite::params![action.to_string(), observer],
+            |row| row.get(0),
+        )?)
+    })?;
+    assert_eq!(placement_count, 1);
+    Ok(())
 }
 
 fn assert_generation_has_no_dispatch(store: &UnleashStore, action: ActionId) -> TestResult {
