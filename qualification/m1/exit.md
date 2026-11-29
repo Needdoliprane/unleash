@@ -33,3 +33,14 @@ Les deux trajets binaires sur `fe47bc7` sont réutilisés sur le merge après co
 - La lecture du diagnostic confirme le contrôle pair/credential, l’inspection réservée à l’administration globale, le refus des mutations et les vérifications des manifestes privés. AI-Guard réel et isolation forte appartiennent à M6.
 - Le diagnostic qualifié est la voie CLI/IPC. Les parcours GUI, TUI et `--attach` en mode diagnostic restent à qualifier. Les reçus dont la provenance projet ne peut pas être attestée restent protégés dans les accès scoped.
 
+## CI hébergée (29 novembre 2026)
+
+Le SHA publié est `34474e3a1e1217cc557dbccef998879c1dfa016d` : `dev@299c680e` plus les trois commits de correction des dépendances (avis `RUSTSEC-2026-0592` sur `url`, `RUSTSEC-2026-0594` sur `cookie`).
+
+| Contrôle exécuté | Résultat |
+| --- | --- |
+| Gates Linux dans le banc Docker (renderer, mise en forme, Clippy, tests, rustdoc) | Verts ; 368 tests réussis, 0 échec, 0 ignoré sur 114 suites |
+| `cargo deny check` | Vert (`advisories ok, bans ok, licenses ok, sources ok`) |
+| GitHub Actions, exécution `46270479352` sur `dev` | Succès ; exécution `46270479352` sur `dev@34474e3a1e1217cc557dbccef998879c1dfa016d`, succès, cinq jobs en succès : `Dépendances (cargo-deny)` (`141370044803`), `Dossier de conception` (`141370044981`), `GUI Renderer (React/TypeScript)` (`141370045013`), `Rust (macos-latest)` (`141370045068`) et `Rust (ubuntu-latest)` (`141370045424`) |
+
+Les jobs Rust hébergés exécutent `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --all-features -- -D warnings`, `cargo test --workspace --all-features` et `cargo doc --workspace --no-deps` avec avertissements bloquants. Les tests réservés à macOS y ont tourné pour la première fois sur un runner `macos-latest` ARM64. Limite : la CI de `dev` n'avait jamais démarré avant cette date, les poussées antérieures ne créant pas d'événement de workflow ; les corrections Linux du 27 novembre n'ont donc de preuve hébergée qu'à partir de ce SHA.
