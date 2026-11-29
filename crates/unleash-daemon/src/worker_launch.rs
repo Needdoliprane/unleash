@@ -17,15 +17,19 @@ use unleash_agent_worker::{
 };
 use unleash_domain::Sha256Digest;
 use unleash_harness::contract::{
-    SchemaCheck, SchemaRuleError, SchemaVerdict, evaluate_schema_rule,
+    CompletionDecision, OnUnknown, RuleResult, RuleSeverity, SchemaCheck, SchemaRuleError,
+    SchemaVerdict, VerdictStatus, evaluate_completion, evaluate_schema_rule,
 };
 use unleash_platform::{
     OsProcessIdentity, ProcessVerification, effective_uid, inspect_process_identity,
     verify_process_identity,
 };
-use unleash_protocol::{EventCursor, MAX_FRAME_BYTES, parse_json_value_strict, write_frame};
+use unleash_protocol::{
+    EventCursor, MAX_FRAME_BYTES, canonical_sha256, parse_json_value_strict, write_frame,
+};
 use unleash_store::{
     AdmissionCommit, StoreError, UnleashStore, WorkerLaunchPreparation, WorkerProcessObservation,
+    WorkflowOutputContractVerdict, WorkflowOutputVerdict, WorkflowValidationRegistryEntry,
     WorkflowValidationRegistryScope,
 };
 
@@ -286,7 +290,7 @@ impl RunningInvocationWorker {
         self.start_cursor
     }
 
-    /// Retain one candidate from the activated child and assess the pinned skill output shape.
+    /// Retain one candidate from the activated child and evaluate its pinned completion rules.
     /// Draining may cancel the read before a complete frame has been accepted.
     pub(crate) async fn collect_output_until_shutdown(
         &mut self,
@@ -321,15 +325,30 @@ impl RunningInvocationWorker {
         {
             let preparation = self.pending.preparation.clone();
             let attempt_id = preparation.attempt_id;
-            let evaluated = tokio::task::spawn_blocking(move || {
-                evaluate_owned_invocation_output(&store, &preparation, digest)
+            let start = self.start_cursor;
+            let _ = tokio::task::spawn_blocking(move || {
+                store.record_invocation_output_contract_verdict(
+                    &preparation,
+                    (start, identity),
+                    digest,
+                    |candidate, skill, pin, profile| {
+                        let evaluated =
+                            evaluate_worker_output(&preparation, candidate, skill, pin, profile)?;
+                        match evaluated.shape {
+                            Ok(verdict) => {
+                                tracing::info!(%attempt_id, ?verdict, "Worker output shape evaluated");
+                            }
+                            Err(error) => {
+                                tracing::warn!(%attempt_id, %error, "Worker output shape unavailable");
+                            }
+                        }
+                        Ok(evaluated.completion)
+                    },
+                )
             })
-            .await;
-            if let Ok(Ok(verdict)) = evaluated {
-                tracing::info!(%attempt_id, ?verdict, "Worker output shape evaluated");
-            } else {
-                tracing::warn!(%attempt_id, "Worker output shape unavailable");
-            }
+            .await
+            .map_err(|_| WorkerLaunchError::OutputPersistence)?
+            .map_err(WorkerLaunchError::OutputContractEvidence)?;
         }
         Ok(candidate)
     }
@@ -708,35 +727,57 @@ async fn collect_owned_invocation_output(
     .map_err(WorkerLaunchError::OutputStore)
 }
 
+#[cfg(test)]
 fn evaluate_owned_invocation_output(
     store: &UnleashStore,
     preparation: &WorkerLaunchPreparation,
     digest: Sha256Digest,
 ) -> Result<SchemaVerdict, WorkerLaunchError> {
-    let task = preparation
-        .workflow_task()
-        .ok_or_else(output_contract_unavailable)?;
-    let skill = task.entry_skill().ok_or_else(output_contract_unavailable)?;
     let (candidate, pin, profile) = store
         .read_invocation_output_contract_evidence(preparation, digest)
         .map_err(WorkerLaunchError::OutputContractEvidence)?;
-    let skill = parse_worker_output_document(skill.bytes())?;
-    let rules = local_contract_rules(&skill, pin.entry_id.as_str(), pin.version)
-        .ok_or_else(output_contract_unavailable)?;
-    if !matches_local_contract_profile(&profile, pin.entry_id.as_str(), pin.version, &skill, rules)
+    let skill = preparation
+        .workflow_task()
+        .and_then(unleash_store::WorkerWorkflowTask::entry_skill)
+        .ok_or_else(|| WorkerLaunchError::OutputContractEvidence(output_contract_unavailable()))?;
+    let skill = parse_worker_output_document(skill.bytes())
+        .map_err(WorkerLaunchError::OutputContractEvidence)?;
+    evaluate_worker_output(preparation, &candidate, &skill, &pin, &profile)
         .map_err(WorkerLaunchError::OutputContractEvidence)?
-    {
+        .shape
+        .map_err(WorkerLaunchError::OutputSchema)
+}
+
+struct WorkerOutputEvaluation {
+    shape: Result<SchemaVerdict, SchemaRuleError>,
+    completion: Option<WorkflowOutputContractVerdict>,
+}
+
+fn evaluate_worker_output(
+    preparation: &WorkerLaunchPreparation,
+    candidate: &[u8],
+    skill: &Value,
+    pin: &WorkflowValidationRegistryEntry,
+    profile: &Value,
+) -> Result<WorkerOutputEvaluation, StoreError> {
+    let task = preparation
+        .workflow_task()
+        .ok_or_else(output_contract_unavailable)?;
+    let rules = local_contract_rules(skill, pin.entry_id.as_str(), pin.version)
+        .ok_or_else(output_contract_unavailable)?;
+    if !matches_local_contract_profile(profile, pin.entry_id.as_str(), pin.version, skill, rules)? {
         return Err(output_contract_unavailable());
     }
-    // The pinned output schema defines the shape check after retention.
+    // Every qualified completion rule uses this exact local schema and target.
+    // Keep the structural diagnostic even when there is no completion rule.
     let input_schema = skill
         .get("input_schema")
         .ok_or_else(output_contract_unavailable)?;
     let output_schema = skill
         .get("output_schema")
         .ok_or_else(output_contract_unavailable)?;
-    let instance = parse_worker_output_document(&candidate)?;
-    evaluate_schema_rule(
+    let instance = parse_worker_output_document(candidate)?;
+    let shape = evaluate_schema_rule(
         "json_schema",
         &json!({"target": "output"}),
         SchemaCheck {
@@ -747,21 +788,69 @@ fn evaluate_owned_invocation_output(
             schema: output_schema,
             instance: &instance,
         },
-    )
-    .map_err(WorkerLaunchError::OutputSchema)
+    );
+    let status = match shape {
+        Ok(SchemaVerdict::Pass) => VerdictStatus::Pass,
+        Ok(SchemaVerdict::Fail) => VerdictStatus::Fail,
+        Err(_) => VerdictStatus::Unknown,
+    };
+    let completion = evaluate_output_completion_rules(rules, status)?;
+    Ok(WorkerOutputEvaluation { shape, completion })
 }
 
-fn parse_worker_output_document(bytes: &[u8]) -> Result<Value, WorkerLaunchError> {
+fn evaluate_output_completion_rules(
+    rules: &[Value],
+    status: VerdictStatus,
+) -> Result<Option<WorkflowOutputContractVerdict>, StoreError> {
+    let mut qualified_rules = Vec::new();
+    let mut results = Vec::new();
+    for rule in rules
+        .iter()
+        .filter(|rule| rule.get("phase").and_then(Value::as_str) == Some("completion"))
+    {
+        let id = rule
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(output_contract_unavailable)?;
+        let on_unknown = match rule.get("on_unknown").and_then(Value::as_str) {
+            Some("block") => OnUnknown::Block,
+            Some("fail") => OnUnknown::Fail,
+            _ => return Err(output_contract_unavailable()),
+        };
+        qualified_rules.push((id.to_owned(), canonical_sha256(rule)?));
+        results.push(RuleResult {
+            severity: RuleSeverity::Required,
+            on_unknown,
+            status,
+        });
+    }
+    if results.is_empty() {
+        return Ok(None);
+    }
+    let evaluated = evaluate_completion(&results);
+    let verdict = match evaluated.status() {
+        VerdictStatus::Pass => WorkflowOutputVerdict::Pass,
+        VerdictStatus::Fail => WorkflowOutputVerdict::Fail,
+        VerdictStatus::Unknown if evaluated.completion() == CompletionDecision::Failed => {
+            WorkflowOutputVerdict::UnknownFailed
+        }
+        VerdictStatus::Unknown => WorkflowOutputVerdict::UnknownBlocked,
+    };
+    Ok(Some(WorkflowOutputContractVerdict {
+        verdict,
+        rules: qualified_rules,
+    }))
+}
+
+fn parse_worker_output_document(bytes: &[u8]) -> Result<Value, StoreError> {
     std::str::from_utf8(bytes)
         .ok()
         .and_then(|text| parse_json_value_strict(text).ok())
         .ok_or_else(output_contract_unavailable)
 }
 
-fn output_contract_unavailable() -> WorkerLaunchError {
-    WorkerLaunchError::OutputContractEvidence(StoreError::EvidenceUnavailable(
-        "pinned worker output contract unavailable".into(),
-    ))
+fn output_contract_unavailable() -> StoreError {
+    StoreError::EvidenceUnavailable("pinned worker output contract unavailable".into())
 }
 
 #[cfg(test)]

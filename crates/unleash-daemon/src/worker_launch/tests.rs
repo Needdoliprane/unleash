@@ -11,7 +11,7 @@ use unleash_agent_worker::{
 use unleash_domain::{
     ActorId, AgentLevel, AttemptId, InvocationId, ProjectId, Revision, Sha256Digest,
 };
-use unleash_harness::contract::SchemaVerdict;
+use unleash_harness::contract::{SchemaCheck, SchemaVerdict, evaluate_schema_rule};
 use unleash_protocol::{
     CommandEnvelope, EventCursor, ReceiptState, canonical_sha256, canonicalize_to_vec, read_frame,
 };
@@ -19,7 +19,8 @@ use unleash_store::{
     AdmissionCommit, AdmissionDecision, AdmissionOutcome, AdmissionUnit, AggregateKind,
     CallerAuthority, CommandMutation, CommitCommandRequest, CommitOutcome, ExecutionPoolParams,
     PreparedTaskAssignment, ProviderProfileConfiguration, ProviderProfilePreparation, StoreConfig,
-    UnleashStore, WorkerLaunchPreparation, WorkerProcessObservation, WorkerWorkflowTask,
+    StoreError, UnleashStore, WorkerLaunchPreparation, WorkerProcessObservation,
+    WorkerWorkflowTask, WorkflowEntryContract, WorkflowEntryRulePass,
     WorkflowValidationRegistryScope,
 };
 use unleash_testkit::local_test_dir;
@@ -37,6 +38,7 @@ use crate::worker_shutdown_tests::{
     admission_fixture::{POOL, observe},
     worker_admission_fixture::admit_worker_fixture,
 };
+use crate::workflow_validation_catalogue::{local_contract_rules, matches_local_contract_profile};
 
 const OUTPUT_JSON: &str = " {\r\n  \"bulk\": true,\r\n  \"nom\": \"été\"\r\n}\r\n";
 
@@ -642,9 +644,9 @@ fn prepare_skill_activation(
         .store
         .create_prepared_workflow_run(create, caller.clone())
         .unwrap();
-    fixture
+    let _ = fixture
         .store
-        .start_prepared_workflow_run(
+        .start_prepared_workflow_run_with_contract(
             fixture.envelope(
                 23,
                 workflow_run::RUN.as_uuid(),
@@ -652,6 +654,7 @@ fn prepare_skill_activation(
                 "StartRun",
             ),
             caller.clone(),
+            evaluate_fixture_entry_contract,
         )
         .unwrap();
     let assign = publish_skill_task_bundle(&fixture, &caller);
@@ -677,6 +680,43 @@ fn prepare_skill_activation(
         String::from_utf8(skill_bytes).unwrap(),
         admission,
     )
+}
+
+fn evaluate_fixture_entry_contract(
+    evidence: WorkflowEntryContract<'_>,
+) -> Result<Vec<WorkflowEntryRulePass>, StoreError> {
+    let pin = evidence.contract;
+    let rules = local_contract_rules(evidence.skill, pin.entry_id.as_str(), pin.version).unwrap();
+    assert!(matches_local_contract_profile(
+        evidence.profile,
+        pin.entry_id.as_str(),
+        pin.version,
+        evidence.skill,
+        rules,
+    )?);
+    assert_eq!(rules.len(), 1);
+    let rule = rules.first().unwrap();
+    assert_eq!(rule.get("phase"), Some(&json!("input")));
+    let validator = rule.get("validator").and_then(Value::as_str).unwrap();
+    let result = evaluate_schema_rule(
+        validator,
+        rule.get("parameters").unwrap(),
+        SchemaCheck {
+            schema: evidence.skill.get("input_schema").unwrap(),
+            instance: evidence.inputs,
+        },
+        SchemaCheck {
+            schema: &Value::Null,
+            instance: &Value::Null,
+        },
+    )
+    .unwrap();
+    assert_eq!(result, SchemaVerdict::Pass);
+    Ok(vec![WorkflowEntryRulePass {
+        rule_id: rule.get("id").and_then(Value::as_str).unwrap().to_owned(),
+        rule_sha256: canonical_sha256(rule)?,
+        validator: validator.to_owned(),
+    }])
 }
 
 fn publish_skill_task_bundle(fixture: &Fixture, caller: &CallerAuthority) -> CommandEnvelope {

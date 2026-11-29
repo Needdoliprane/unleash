@@ -56,7 +56,7 @@ impl CutpointObserver for CutpointAdapter {
             StoreCutpoint::C11bAfterDbSnapshotBeforePins => Cutpoint::C11b,
             StoreCutpoint::C11cAfterPinsDuringCopy => Cutpoint::C11c,
             StoreCutpoint::C11dAfterManifestBeforeComplete => Cutpoint::C11d,
-            StoreCutpoint::C11MigrationInProgress
+            StoreCutpoint::C11SchemaBeforeCommit
             | StoreCutpoint::C11RestoreBeforeActivate
             | StoreCutpoint::C11eAfterCompleteManifestBeforeJobCommit
             | StoreCutpoint::C11fAfterBackupJobCommit
