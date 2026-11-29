@@ -1,5 +1,8 @@
 //! Initial progression of a prepared run through the local daemon.
 
+#[path = "workflow_sequence.rs"]
+mod workflow_sequence;
+
 use std::{os::unix::fs::PermissionsExt, path::Path};
 
 use serde_json::{Map, Value, json};
@@ -15,6 +18,7 @@ use super::{
     RUN, local_store_config, publish_mandate, scoped_run_query, start, wire_command_with_workflow,
     wire_seeded_run, workflow_run,
 };
+use workflow_sequence::sequence_at_budget;
 
 pub(super) async fn fixture(
     data: &Path,
@@ -56,16 +60,6 @@ pub(super) fn start_command(create: &CommandEnvelope) -> CommandEnvelope {
         payload: Map::new(),
         ..create.clone()
     }
-}
-
-fn sequence_at_budget(workflow: &mut Value, activation_limit: u32) {
-    let mut task = workflow.get_mut("body").unwrap().take();
-    *task.get_mut("max_attempts").unwrap() = json!(1);
-    *workflow.get_mut("body").unwrap() =
-        json!({"id": "delivery", "kind": "sequence", "steps": [task]});
-    *workflow
-        .pointer_mut("/budget/max_step_activations")
-        .unwrap() = json!(activation_limit);
 }
 
 #[tokio::test]

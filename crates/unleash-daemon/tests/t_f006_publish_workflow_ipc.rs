@@ -14,6 +14,8 @@
 )]
 #[path = "../../unleash-store/tests/support/workflow_run.rs"]
 mod workflow_run;
+#[path = "support/workflow_sequence.rs"]
+mod workflow_sequence;
 
 use std::collections::HashSet;
 use std::os::unix::fs::PermissionsExt;
@@ -23,7 +25,7 @@ use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde_json::{Map, Value, json};
-use unleash_client::{ClientConfig, ClientError, UnleashClient};
+use unleash_client::{ClientConfig, ClientError, RunDetail, UnleashClient};
 use unleash_daemon::execution_scheduler::ExecutionSchedulingInputs;
 use unleash_daemon::worker_launch::{InvocationWorkerStep, WorkerLaunchError};
 use unleash_daemon::{DaemonConfig, DaemonHandle, DaemonStartOutcome, UnleashDaemon};
@@ -38,9 +40,9 @@ use unleash_protocol::workflow_validation::{
 };
 use unleash_protocol::{
     ClientKind, CommandEnvelope, CommandReceipt, CreateRunSource, ErrorCode, EventCausation,
-    EventCursor, EventEnvelope, ProtocolVersion, QueryEnvelope, ReasonCode, ReceiptState,
-    SubscribeEventsFrame, SubscribeEventsRequest, WorkflowValidationProjection, canonical_sha256,
-    canonicalize_to_vec,
+    EventCausationKind, EventCursor, EventEnvelope, ProtocolVersion, QueryEnvelope, ReasonCode,
+    ReceiptState, SubscribeEventsFrame, SubscribeEventsRequest, WorkflowValidationProjection,
+    canonical_sha256, canonicalize_to_vec,
 };
 use unleash_store::admission::INVOCATION_ELIGIBILITY_OBSERVER_PRINCIPAL;
 use unleash_store::{
@@ -1119,9 +1121,16 @@ struct NativePublication {
     catalogue: [Value; 3],
 }
 
+#[derive(Clone, Copy)]
+enum NativeWorkflowBody {
+    Task,
+    SingleTaskSequence,
+}
+
 fn seed_native_publication(
     config: StoreConfig,
     entry_contract: FixtureSkillContract,
+    body: NativeWorkflowBody,
 ) -> NativePublication {
     let actor = ActorId::new(format!("uid:{}", effective_uid())).expect("acteur local de fixture");
     let (fixture, _, _) = workflow_run::prepare(config, actor.clone(), AgentLevel::N, |_, _, _| {});
@@ -1137,11 +1146,22 @@ fn seed_native_publication(
         definition.pointer("/body/task_type"),
         Some(&json!("execute_skill"))
     );
-    let completion = definition
+    let done = match body {
+        NativeWorkflowBody::Task => {
+            json!({"op": "exists", "path": "/results/develop/outputs/sha256"})
+        }
+        NativeWorkflowBody::SingleTaskSequence => {
+            let inputs = definition
+                .pointer("/body/inputs")
+                .expect("entrées épinglées de la tâche");
+            let expected = canonical_sha256(inputs).expect("empreinte des entrées épinglées");
+            workflow_sequence::sequence_at_budget(&mut definition, 2);
+            json!({"op": "eq", "path": "/results/delivery/outputs/sha256", "value": expected})
+        }
+    };
+    *definition
         .get_mut("completion")
-        .expect("condition du workflow");
-    *completion =
-        json!({"success_when": {"op": "exists", "path": "/results/develop/outputs/sha256"}});
+        .expect("condition du workflow") = json!({"success_when": done});
     let digest = canonical_sha256(&definition).expect("empreinte de la définition");
     let text = serde_json::to_string_pretty(&definition).expect("source du brouillon natif");
     let draft = seed_command(
@@ -1166,6 +1186,7 @@ async fn validate_native_publication(
     data: &Path,
     rendezvous: &Path,
     entry_contract: FixtureSkillContract,
+    body: NativeWorkflowBody,
 ) -> (
     DaemonConfig,
     NativePublication,
@@ -1175,10 +1196,11 @@ async fn validate_native_publication(
         .await
         .expect("protéger le rendez-vous de fixture");
     let seed_config = fixture_store_config(data);
-    let mut fixture =
-        tokio::task::spawn_blocking(move || seed_native_publication(seed_config, entry_contract))
-            .await
-            .expect("préparer le catalogue et le texte natif");
+    let mut fixture = tokio::task::spawn_blocking(move || {
+        seed_native_publication(seed_config, entry_contract, body)
+    })
+    .await
+    .expect("préparer le catalogue et le texte natif");
     let config = DaemonConfig {
         data_root: Some(data.to_path_buf()),
         rendezvous_dir: Some(rendezvous.to_path_buf()),
@@ -1215,6 +1237,7 @@ async fn prepare_published_native_run(data: &Path, rendezvous: &Path) -> Prepare
         data,
         rendezvous,
         FixtureSkillContract::NativeJsonSha256(1),
+        NativeWorkflowBody::Task,
         None,
     )
     .await
@@ -1235,10 +1258,11 @@ async fn prepare_published_native_contract(
     data: &Path,
     rendezvous: &Path,
     entry_contract: FixtureSkillContract,
+    body: NativeWorkflowBody,
     packaged_worker: Option<&Path>,
 ) -> PreparedNativeRun {
     let (config, fixture, report) =
-        validate_native_publication(data, rendezvous, entry_contract).await;
+        validate_native_publication(data, rendezvous, entry_contract, body).await;
     let NativePublication {
         mut draft,
         digest,
@@ -1517,6 +1541,7 @@ async fn t_f005_001_starts_the_worker_after_socket_assignment() {
         data.path(),
         rendezvous.path(),
         FixtureSkillContract::NativeJsonSha256(1),
+        NativeWorkflowBody::Task,
         Some(&executable),
     )
     .await;
@@ -1802,6 +1827,7 @@ async fn t_f005_001_attests_the_native_input_and_output_rules_before_admission()
         data.path(),
         rendezvous.path(),
         FixtureSkillContract::NativeInputAndOutput,
+        NativeWorkflowBody::Task,
         None,
     )
     .await;
@@ -2396,6 +2422,7 @@ async fn t_f006_009_refuses_an_unknown_native_skill_executor_version() {
         data.path(),
         rendezvous.path(),
         FixtureSkillContract::NativeJsonSha256(2),
+        NativeWorkflowBody::Task,
     )
     .await;
     assert!(
@@ -2446,6 +2473,7 @@ async fn t_f008_006_persists_entry_rule_verdict_on_start_run() {
         data.path(),
         rendezvous.path(),
         FixtureSkillContract::NativeInputAndOutput,
+        NativeWorkflowBody::Task,
         None,
     )
     .await;
@@ -2522,6 +2550,7 @@ async fn t_f008_006_persists_completion_rule_verdict_for_native_output() {
         data.path(),
         rendezvous.path(),
         FixtureSkillContract::NativeInputAndOutput,
+        NativeWorkflowBody::Task,
         Some(&executable),
     )
     .await;
@@ -2573,21 +2602,124 @@ async fn t_f008_006_persists_completion_rule_verdict_for_native_output() {
     );
 }
 
-fn assert_native_output_contract_verdict(
-    events: &[EventEnvelope],
+// T-F005-001 / T-F008-006 — fin normale d’une séquence native avant tout arrêt du daemon.
+#[tokio::test]
+#[ignore = "requires the packaged Rust worker via UNLEASH_TEST_AGENT_WORKER_BIN"]
+async fn t_f008_006_native_sequence_observes_normal_completion() {
+    let executable = PathBuf::from(
+        std::env::var_os("UNLEASH_TEST_AGENT_WORKER_BIN").expect("chemin du worker Rust du banc"),
+    );
+    let rendezvous = local_test_dir("f008-sequence-rdv").expect("socket de fixture");
+    let data = local_test_dir("f008-sequence-data").expect("données de fixture");
+    let store = fixture_store_config(data.path());
+    let mut run = prepare_published_native_contract(
+        data.path(),
+        rendezvous.path(),
+        FixtureSkillContract::NativeInputAndOutput,
+        NativeWorkflowBody::SingleTaskSequence,
+        Some(&executable),
+    )
+    .await;
+    let run_id = RunId::from_uuid(run.create.aggregate_id);
+    let assignment = assign_native_entry_task(&mut run)
+        .await
+        .expect("AssignTask");
+    let output = observe_automatic_native_output(&run.client, &store, &assignment).await;
+    let detail = wait_for_native_sequence_end(&mut run.client, run_id).await;
+    let events =
+        read_publication_events(&run.client, run.receipt.event_cursor, detail.watermark).await;
+    drop(run.client);
+    run.daemon
+        .shutdown_graceful("F008 après la lecture de la fin de séquence")
+        .await
+        .expect("arrêter le daemon après GetRun");
+    drop(run.daemon);
+    data.close().expect("retirer les données de fixture");
+    rendezvous.close().expect("retirer le rendez-vous de fixture");
+
+    let (attempt, digest) = output.expect("sortie de la tentative du worker natif");
+    let verdict = assert_native_output_contract_verdict(
+        &events,
+        run_id,
+        &run.projection,
+        &assignment,
+        attempt,
+        digest,
+    );
+    assert_eq!(
+        detail.state(),
+        Some("succeeded"),
+        "GetRun doit exposer la fin normale de la séquence avant l'arrêt du daemon"
+    );
+    let single_event = |kind: &str, aggregate: Uuid| {
+        let mut matching = events
+            .iter()
+            .filter(|event| event.event_type == kind && event.aggregate_id == aggregate);
+        let event = matching.next().expect("événement de fin durable");
+        assert!(matching.next().is_none(), "{kind} dupliqué pour {aggregate}");
+        event
+    };
+    let completed = single_event("InvocationCompleted", assignment.invocation.as_uuid());
+    assert_eq!(completed.payload.get("attempt_id"), Some(&json!(attempt)));
+    assert_eq!(
+        completed.payload.get("process_exit_observed"),
+        Some(&json!(true))
+    );
+    let terminal = single_event("RunTerminated", run_id.as_uuid());
+    assert!(verdict.sequence < completed.sequence && completed.sequence < terminal.sequence);
+    assert_eq!(terminal.project_id, Some(PROJECT));
+    assert_eq!(terminal.payload.get("state"), Some(&json!("succeeded")));
+    assert_eq!(
+        detail.revision(),
+        Some(terminal.aggregate_revision.as_u64())
+    );
+    let mut cause = terminal;
+    while cause.event_id != verdict.event_id {
+        assert_eq!(cause.causation.kind, EventCausationKind::Event);
+        let parent: Uuid = cause
+            .causation
+            .id
+            .parse()
+            .expect("identité de l'événement causal");
+        cause = events
+            .iter()
+            .find(|prior| prior.event_id == parent && prior.sequence < cause.sequence)
+            .expect("la fin du run remonte au verdict de la tentative");
+    }
+}
+
+async fn wait_for_native_sequence_end(client: &mut UnleashClient, run: RunId) -> RunDetail {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut request = 0x6a00;
+    loop {
+        let detail = client
+            .get_run(RequestId::from_u128(request), PROJECT, run)
+            .await
+            .expect("GetRun sur le daemon actif");
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if detail.state() != Some("running") || remaining.is_zero() {
+            return detail;
+        }
+        request += 1;
+        tokio::time::sleep(remaining.min(Duration::from_millis(50))).await;
+    }
+}
+
+fn assert_native_output_contract_verdict<'a>(
+    events: &'a [EventEnvelope],
     run: RunId,
     prepared_run: &Value,
     assignment: &NativeAssignment,
     attempt: AttemptId,
     output_sha256: Sha256Digest,
-) {
+) -> &'a EventEnvelope {
     let started = events
         .iter()
         .find(|event| {
             event.event_type == "InvocationStarted"
                 && event.aggregate_id == assignment.invocation.as_uuid()
         })
-        .expect("relire le démarrage de la tentative après redémarrage");
+        .expect("relire le démarrage de la tentative");
     assert_eq!(started.payload.get("attempt_id"), Some(&json!(attempt)));
 
     let mut verdicts = events
@@ -2599,7 +2731,7 @@ fn assert_native_output_contract_verdict(
     assert_eq!(entry.payload.get("verdict"), Some(&json!("pass")));
     let completion = verdicts
         .next()
-        .expect("verdict de clôture durable absent après la remise et le redémarrage");
+        .expect("verdict de clôture durable absent après la remise de la sortie");
     assert!(
         verdicts.next().is_none(),
         "un seul verdict par phase attendu"
@@ -2661,6 +2793,7 @@ fn assert_native_output_contract_verdict(
     assert_eq!(rule.get("rule_sha256"), Some(&json!(rule_sha256)));
     assert_eq!(rule.get("validator"), Some(&json!("json_schema")));
     assert_eq!(rule.get("status"), Some(&json!("pass")));
+    completion
 }
 
 async fn read_run_events(
