@@ -12,13 +12,13 @@
 
 use std::io::{BufRead, BufReader};
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 
 use serde_json::{Map, Value, json};
 use unleash_client::{ClientConfig, ClientError, UnleashClient};
 use unleash_domain::{CommandId, MissionId, ProjectId, RequestId, Revision};
 use unleash_protocol::{ClientKind, CommandEnvelope, ErrorCode, ProtocolVersion};
-use unleash_testkit::local_test_dir;
+use unleash_testkit::{OwnedChild, local_test_dir};
 use uuid::Uuid;
 
 fn unleash_cli_bin() -> std::path::PathBuf {
@@ -33,18 +33,22 @@ fn unleash_cli_bin() -> std::path::PathBuf {
     candidate
 }
 
-fn spawn_unleashd(data_root: &Path, rdv_dir: &Path) -> (Child, Value) {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_unleashd"))
-        .arg("--data-root")
-        .arg(data_root)
-        .arg("--rendezvous-dir")
-        .arg(rdv_dir)
-        .arg("--foreground")
-        .arg("--ready-json")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("Échec lancement binaire unleashd");
+/// Lance le vrai `unleashd` et attend sa ligne `--ready-json`. La garde termine le démon si le test
+/// échoue avant de l'arrêter proprement (RETEX-013).
+fn spawn_unleashd(data_root: &Path, rdv_dir: &Path) -> (OwnedChild, Value) {
+    let mut child = OwnedChild::new(
+        Command::new(env!("CARGO_BIN_EXE_unleashd"))
+            .arg("--data-root")
+            .arg(data_root)
+            .arg("--rendezvous-dir")
+            .arg(rdv_dir)
+            .arg("--foreground")
+            .arg("--ready-json")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("Échec lancement binaire unleashd"),
+    );
 
     let stdout = child.stdout.take().expect("stdout pipe requis");
     let mut reader = BufReader::new(stdout);
