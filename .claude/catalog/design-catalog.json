@@ -1980,14 +1980,14 @@
     },
     {
       "requirement_id": "REQ-PERSIST-005",
-      "requirement": "Le Store crée le schéma courant sur une base vide et exige son identité à la réouverture. Toute autre forme est refusée sans modifier la base.",
+      "requirement": "Le Store crée directement le catalogue courant sur une base vide, en une seule transaction, et exige son identité à la réouverture : version de schéma, identifiant de format, catalogue exact et registre d’autorité. Toute base non vide d’une autre forme est refusée par le contrôle en lecture seule, avant admission et sans être modifiée. Sauvegardes et restaurations ne s’appliquent qu’au catalogue courant (T-F002-010).",
       "architecture": "architecture/sqlite-design.md",
       "feature_id": "F002",
       "feature_path": "features/F002-persistence-events",
       "acceptance_id": "AC-F002-005",
       "test_id": "T-F002-005",
       "evidence_id": "EV-F002-005",
-      "evidence_expected": "Créer le schéma complet sur base vide, engager une commande, fermer et retrouver son reçu au redémarrage. Soumettre un schéma incompatible et un schéma partiel. Comparer avant et après le refus le catalogue et le contenu de la base. Tester SQLite et tout moteur proposé à la configuration.",
+      "evidence_expected": "Sur une base vide, ouvrir le Store : il crée le catalogue courant complet par `schema.sql`, sans registre de migrations, avec la version de schéma et l’identifiant de format livrés. Engager une écriture (enregistrer un principal), fermer, rouvrir : le registre d’autorité et l’écriture sont identiques. Refuser au contrôle en lecture seule, avant toute écriture, une base non vide sans version et un catalogue divergent (table ajoutée, engagée dans le fichier ou seulement dans le WAL) ; comparer avant et après le refus les octets de la base et du WAL et les entrées du répertoire, annexes natifs `-wal` et `-shm` exceptés. Interrompre la création avant son engagement : la base reste vide, puis s’ouvre normalement. Moteur exercé : SQLite.",
       "product_test_status": "not_run"
     },
     {

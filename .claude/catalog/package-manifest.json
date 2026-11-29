@@ -14,7 +14,7 @@
     "cache/"
   ],
   "hash_algorithm": "sha256",
-  "source_tree_digest": "47206f5f25aa3ace24e60ec9126df2cd63016c904bf46db95def29f51e248ce5",
+  "source_tree_digest": "66620982ed316974fc78cfc95a51e8d9bce10d448ce51e290b34c31a3ff4a357",
   "files": [
     {
       "path": "INDEX.md",
@@ -744,8 +744,8 @@
     },
     {
       "path": "catalog/design-catalog.json",
-      "sha256": "6e08643b17256ae37f6025aadd10dd5f36e150badbbb7141ee6edd6ffa286904",
-      "bytes": 260467,
+      "sha256": "ebada43196a78cf918ecc0e4af4141558a77bbe172b7ab51036291744a82a002",
+      "bytes": 261224,
       "media_type": "application/json"
     },
     {
@@ -1170,20 +1170,20 @@
     },
     {
       "path": "features/F002-persistence-events/requirements.md",
-      "sha256": "8ad018b8352f0fd4b1134a4efadc981e78930c823c6ac0a0d8bb3df7382207a9",
-      "bytes": 2736,
+      "sha256": "038d75236eed6d698d8e50836ebf7d5f3b40ecf74c83b3cdcc10a8ecd5d2cd05",
+      "bytes": 3026,
       "media_type": "text/markdown"
     },
     {
       "path": "features/F002-persistence-events/technical-design.md",
-      "sha256": "3a5e421f13f801dbd9c53f038eea95d5805758221c669037727650727c2dd5a5",
-      "bytes": 8713,
+      "sha256": "ca9f8a8464fe8504e888fe52b37864b9e956ba0747805e9f494160ebd380a727",
+      "bytes": 8964,
       "media_type": "text/markdown"
     },
     {
       "path": "features/F002-persistence-events/tests.md",
-      "sha256": "bb983d1b8d9ec834ca9625bea509ce084f8905741ab7a616c771834bd79167bd",
-      "bytes": 8858,
+      "sha256": "e42e996e6a062ab410554cce379f6fbc14c1dc863f66a6305d64880589987cb3",
+      "bytes": 9325,
       "media_type": "text/markdown"
     },
     {
@@ -2424,14 +2424,14 @@
     },
     {
       "path": "testing/traceability.json",
-      "sha256": "ba8932360fb055eb328adfc534fa44efa3f4c89371ebfa24863ffe0ff79e9b6a",
-      "bytes": 154942,
+      "sha256": "5875e760c972cef164faba51bfb715151b3737721560de22c0c7e0e0250ce7ea",
+      "bytes": 155699,
       "media_type": "application/json"
     },
     {
       "path": "testing/traceability.md",
-      "sha256": "ce878d215f5f37af80c035ba51b379bf77a40231a162007b72b3dfb3e7a009c3",
-      "bytes": 103779,
+      "sha256": "915529efb850c5243023942f167494fd991e037c36799626ba247acd91593c70",
+      "bytes": 104069,
       "media_type": "text/markdown"
     },
     {
