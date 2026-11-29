@@ -193,7 +193,8 @@ impl UnleashStore {
         digest: Sha256Digest,
     ) -> Result<(Vec<u8>, WorkflowValidationRegistryEntry, Value), StoreError> {
         self.read_snapshot(|conn, _ctx| {
-            let (bytes, _, contract) = read_output_contract(conn, self.config(), preparation, digest)?;
+            let (bytes, _, contract) =
+                read_output_contract(conn, self.config(), preparation, digest)?;
             Ok((bytes, contract.pin, contract.profile))
         })
     }
@@ -339,14 +340,17 @@ fn read_output_contract(
     digest: Sha256Digest,
 ) -> Result<(Vec<u8>, WorkflowTaskBinding, WorkerOutputContract), StoreError> {
     let task = preparation.workflow_task().ok_or_else(output_unavailable)?;
-    let retained =
-        retained_output_digest(conn, preparation.attempt_id, Some(preparation.invocation_id))?;
+    let retained = retained_output_digest(
+        conn,
+        preparation.attempt_id,
+        Some(preparation.invocation_id),
+    )?;
     if retained != Some(digest) {
         return Err(output_unavailable());
     }
     let bytes = read_verified_evidence_bytes_bounded(conn, config, digest, MAX_FRAME_BYTES)?;
-    let binding =
-        workflow_task::read_binding(conn, preparation.invocation_id)?.ok_or_else(output_unavailable)?;
+    let binding = workflow_task::read_binding(conn, preparation.invocation_id)?
+        .ok_or_else(output_unavailable)?;
     let contract = binding.read_output_contract(conn, config, task)?;
     Ok((bytes, binding, contract))
 }
