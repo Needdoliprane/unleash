@@ -8,7 +8,7 @@ use serde_json::{Map, Value, json};
 use unleash_domain::{ProjectId, Sha256Digest};
 use unleash_protocol::{
     ErrorCode, IpcError, MAX_FRAME_BYTES, QueryEnvelope, QueryResponse, ReasonCode, RetryClass,
-    encode_base64_standard,
+    encode_base64_standard, is_well_formed_cursor,
 };
 use unleash_store::{DiscoveryReceiptArtifact, UnleashStore};
 use uuid::Uuid;
@@ -88,13 +88,17 @@ pub(crate) async fn get(
     let project = query_project(&query)?;
     let payload: GetReceipt =
         serde_json::from_value(Value::Object(query.payload)).map_err(|_| invalid_query())?;
-    // Cette projection V030 tient sur une seule page et n'émet aucun curseur.
-    if payload.receipt_id.is_empty()
-        || !(1..=100).contains(&payload.page_size)
-        || payload.opaque_cursor.is_some()
-    {
+    if payload.receipt_id.is_empty() || !(1..=100).contains(&payload.page_size) {
         return Err(invalid_query());
     }
+    // Cette projection tient sur une seule page et n'émet aucun curseur : un curseur bien formé
+    // désigne une collecte qui n'est plus servie (REQ-KNOW-005, interfaces.md). Le reçu est
+    // autorisé avant ce diagnostic, pour ne rien révéler d'un reçu masqué.
+    let unserved_collection = match payload.opaque_cursor.as_deref() {
+        None => false,
+        Some(cursor) if is_well_formed_cursor(cursor) => true,
+        Some(_) => return Err(invalid_query()),
+    };
     let actor = session.actor_id.clone();
     let projection = tokio::task::spawn_blocking(move || {
         store.get_discovery_receipt_snapshot(&actor, project, &payload.receipt_id)
@@ -102,6 +106,12 @@ pub(crate) async fn get(
     .await
     .map_err(|_| interrupted_read())?
     .map_err(|error| store_error_to_ipc_error(&error, None))?;
+    if unserved_collection {
+        return Err(IpcError::from_reason(
+            ReasonCode::CursorExpired,
+            "Collecte de l'historique du reçu non servie ; reprendre par une première page",
+        ));
+    }
     let watermark = Some(projection.cursor);
     if let Some(receipt) = projection.value.receipt {
         let response = QueryResponse {

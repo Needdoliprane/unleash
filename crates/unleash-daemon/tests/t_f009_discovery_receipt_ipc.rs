@@ -483,6 +483,140 @@ async fn t_f009_005_refuses_an_expired_discovery_cursor_before_committing()
     Ok(())
 }
 
+fn receipt_history_query(
+    project: ProjectId,
+    request_id: u128,
+    receipt_id: &str,
+    cursor: Option<&str>,
+) -> QueryEnvelope {
+    let mut payload = serde_json::Map::new();
+    payload.insert("receipt_id".to_owned(), json!(receipt_id));
+    if let Some(cursor) = cursor {
+        payload.insert("opaque_cursor".to_owned(), json!(cursor));
+    }
+    QueryEnvelope {
+        protocol_version: ProtocolVersion,
+        request_id: RequestId::from_u128(request_id),
+        query_type: "GetDiscoveryReceipt".to_owned(),
+        project_id: Some(project),
+        payload,
+    }
+}
+
+// T-F009-005 / AC-F009-005 / REQ-KNOW-005.
+// interfaces.md, « Lecture bornée GetDiscoveryReceipt » : la projection tient sur une seule page
+// et n'émet aucun curseur. Un curseur bien formé dont la collecte n'est plus servie rend
+// `ResyncRequired/CURSOR_EXPIRED` avec `retry_class=after_refresh`, un curseur mal formé rend
+// `InvalidArgument`, et l'autorisation du reçu précède ce diagnostic.
+#[tokio::test]
+async fn t_f009_005_refuses_an_expired_receipt_history_cursor()
+-> Result<(), Box<dyn std::error::Error>> {
+    let data = local_test_dir("f009-receipt-cursor")?;
+    let rendezvous = local_test_dir("f009-receipt-cursor-rdv")?;
+    let project = ProjectId::from_u128(0xf009_8510);
+    let (daemon, mut client) = start(discovery_config(data.path(), rendezvous.path())?).await;
+    let intent = declare_registry_intent(&mut client, project).await?;
+    let (discover, scope) = discover_project_registry(&client, project, &intent);
+    let search = client.send_command(&discover).await?;
+    let (query_id, catalog_revision) =
+        read_empty_registry_page(&mut client, project, &intent, &search, &scope).await?;
+    let decision = creation_decision(&client, project, &intent, query_id, catalog_revision);
+    let recorded = client.send_command(&decision).await?;
+    let receipt_id = recorded
+        .result_ref
+        .as_deref()
+        .ok_or("UUID du reçu de découverte attendu")?;
+
+    // La projection tient sur une seule page : elle ne sert aucun curseur de suite.
+    let first_page = client
+        .query(&receipt_history_query(
+            project,
+            0xf009_8551,
+            receipt_id,
+            None,
+        ))
+        .await?;
+    assert_eq!(
+        first_page.result.pointer("/history/next_cursor"),
+        Some(&Value::Null)
+    );
+    assert!(
+        first_page.result.get("receipt").is_some()
+            || first_page.result.get("receipt_artifact").is_some(),
+        "la première page rend le reçu ou sa référence"
+    );
+
+    let expired = client
+        .query(&receipt_history_query(
+            project,
+            0xf009_8552,
+            receipt_id,
+            Some("collecte-terminee_1"),
+        ))
+        .await;
+    assert!(
+        matches!(
+            &expired,
+            Err(ClientError::Remote(error))
+                if error.code == ErrorCode::ResyncRequired
+                    && error.reason_code == Some(ReasonCode::CursorExpired)
+                    && error.retry_class == RetryClass::AfterRefresh
+        ),
+        "collecte d'historique périmée attendue, obtenue {expired:?}"
+    );
+
+    let malformed = client
+        .query(&receipt_history_query(
+            project,
+            0xf009_8553,
+            receipt_id,
+            Some("curseur invalide"),
+        ))
+        .await;
+    assert!(
+        matches!(
+            &malformed,
+            Err(ClientError::Remote(error)) if error.code == ErrorCode::InvalidArgument
+        ),
+        "curseur mal formé attendu en InvalidArgument, obtenu {malformed:?}"
+    );
+
+    // Un reçu inconnu reste masqué : son existence ne se déduit pas du diagnostic du curseur.
+    let unknown = Uuid::from_u128(0xf009_8554).to_string();
+    let hidden = client
+        .query(&receipt_history_query(
+            project,
+            0xf009_8555,
+            &unknown,
+            Some("collecte-terminee_1"),
+        ))
+        .await;
+    assert!(
+        matches!(
+            &hidden,
+            Err(ClientError::Remote(error)) if error.code == ErrorCode::NotFoundOrHidden
+        ),
+        "reçu inconnu attendu en NotFoundOrHidden, obtenu {hidden:?}"
+    );
+
+    // La reprise imposée est une nouvelle première page, sans curseur.
+    let resumed = client
+        .query(&receipt_history_query(
+            project,
+            0xf009_8556,
+            receipt_id,
+            None,
+        ))
+        .await?;
+    assert_eq!(resumed.result, first_page.result);
+    drop(client);
+    daemon
+        .shutdown_graceful("F009 curseur d'historique périmé")
+        .await?;
+    drop(daemon);
+    Ok(())
+}
+
 // T-F009-005 / AC-F009-005 / REQ-KNOW-005
 #[tokio::test]
 async fn t_f009_005_reads_the_committed_discovery_page_after_restart()
