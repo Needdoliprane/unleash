@@ -14,14 +14,8 @@ use crate::execution_scheduler::{
     ExecutionSchedulingInputs, schedule_execution, schedule_invocation_execution,
 };
 use crate::worker_launch::{InvocationWorkerStep, WorkerLaunchError};
-use crate::{DaemonConfig, DaemonHandle, DaemonStartOutcome, UnleashDaemon};
+use crate::{DaemonConfig, DaemonHandle, DaemonStartOutcome, UnleashDaemon, admission_fixture};
 
-#[allow(
-    dead_code,
-    reason = "Shared admission fixture also covers other executor kinds"
-)]
-#[path = "../../unleash-store/tests/common/admission_fixture.rs"]
-mod admission_fixture;
 #[path = "../tests/support/worker_admission_fixture.rs"]
 #[allow(dead_code, reason = "Shared with the existing integration tests")]
 mod worker_admission_fixture;

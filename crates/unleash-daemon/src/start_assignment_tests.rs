@@ -18,10 +18,7 @@ use unleash_store::{
 };
 use uuid::Uuid;
 
-use crate::{DaemonConfig, DaemonHandle, DaemonStartOutcome, UnleashDaemon};
-
-#[path = "../../unleash-store/tests/support/workflow_run.rs"]
-mod workflow_run;
+use crate::{DaemonConfig, DaemonHandle, DaemonStartOutcome, UnleashDaemon, workflow_run};
 
 const WORKER: AgentId = AgentId::from_u128(0x5980);
 const MISSION: MissionId = MissionId::from_u128(0x5981);
@@ -42,7 +39,12 @@ fn seed(data: &Path, local_check: bool) -> (CommandEnvelope, CallerAuthority) {
             actor,
             unleash_domain::AgentLevel::N,
             |_, _, _| {},
-            |role| role["scope_policy"]["worktree_required"] = json!(false),
+            |role| {
+                let Some(required) = role.pointer_mut("/scope_policy/worktree_required") else {
+                    panic!("fixture must declare a worktree policy");
+                };
+                *required = json!(false);
+            },
         )
     } else {
         workflow_run::prepare(config, actor, unleash_domain::AgentLevel::N, |_, _, _| {})
@@ -1414,9 +1416,13 @@ async fn admit_attested_assignment(
                 .unwrap(),
         )
         .unwrap();
-        assert_eq!(proof["invocation_id"], json!(invocation));
-        assert_eq!(proof["billable_effects"], json!([]));
-        assert!(proof["effect_documents"]["skill"].is_string());
+        assert_eq!(proof.get("invocation_id"), Some(&json!(invocation)));
+        assert_eq!(proof.get("billable_effects"), Some(&json!([])));
+        assert!(
+            proof
+                .pointer("/effect_documents/skill")
+                .is_some_and(Value::is_string)
+        );
 
         let pool = snapshot.pool.pool_id;
         let unit = AdmissionUnit::Invocation(invocation);
@@ -1429,8 +1435,10 @@ async fn admit_attested_assignment(
             if commit.unit == unit && commit.attempt_id.is_some()));
         let after = store.execution_admission_snapshot(pool).unwrap();
         assert_eq!(after.pool.current_occupation, 1);
-        assert_eq!(after.active.len(), 1);
-        assert_eq!(after.active[0].unit, unit);
+        let [candidate] = after.active.as_slice() else {
+            panic!("expected one active invocation");
+        };
+        assert_eq!(candidate.unit, unit);
     })
     .await
     .unwrap();

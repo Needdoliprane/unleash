@@ -9,6 +9,7 @@ use crate::auth::{AuthenticatedSession, Capability};
 use crate::broker_activity::BrokerActivity;
 use crate::ipc::DaemonRuntimeState;
 use crate::subscriptions::SubscriptionHub;
+use crate::{admission_fixture, workflow_run::workflow_task};
 use serde_json::{Value, json};
 use std::sync::{
     Arc, Mutex, OnceLock, RwLock,
@@ -45,16 +46,6 @@ use unleash_store::{
 };
 use unleash_testkit::{ManualClock, local_test_dir};
 use uuid::Uuid;
-
-#[expect(
-    dead_code,
-    clippy::unwrap_used,
-    reason = "The shared fixture covers admission cases beyond this mixed queue"
-)]
-#[path = "../../../unleash-store/tests/common/admission_fixture.rs"]
-mod admission_fixture;
-#[path = "../../../unleash-store/tests/support/workflow_task.rs"]
-mod workflow_task;
 
 const PROFILE_ID: Uuid = Uuid::from_u128(0xf012_0519);
 
@@ -274,9 +265,11 @@ fn t_f012_managed_generation_keeps_higher_priority_candidate_in_mixed_queue() ->
     record_queue_observation(store, control, evidence, hash)?;
     let pool = store.global_execution_pool_id()?;
     let before = store.execution_admission_snapshot(pool)?;
-    assert_eq!(before.queued.len(), 1);
-    assert_eq!(before.queued[0].unit, AdmissionUnit::Invocation(control));
-    assert_eq!(before.queued[0].eligibility_evidence, Some(evidence));
+    let [candidate] = before.queued.as_slice() else {
+        return Err("expected one queued control invocation".into());
+    };
+    assert_eq!(candidate.unit, AdmissionUnit::Invocation(control));
+    assert_eq!(candidate.eligibility_evidence, Some(evidence));
 
     let (admitted, decision) = crate::execution_scheduler::schedule_managed_generation(
         store,
@@ -319,8 +312,9 @@ fn t_f012_managed_generation_skips_workflow_without_inventory() -> TestResult {
     record_queue_observation(store, invocation, evidence, hash)?;
     let pool = store.global_execution_pool_id()?;
     let before = store.execution_admission_snapshot(pool)?;
-    assert_eq!(before.queued.len(), 1);
-    let candidate = &before.queued[0];
+    let [candidate] = before.queued.as_slice() else {
+        return Err("expected one queued workflow invocation".into());
+    };
     assert_eq!(candidate.unit, AdmissionUnit::Invocation(invocation));
     assert_eq!(candidate.eligibility_evidence, Some(evidence));
     assert_eq!(before.fairness.get(&candidate.project_id), Some(&(1, 0)));
@@ -341,11 +335,15 @@ fn t_f012_managed_generation_skips_workflow_without_inventory() -> TestResult {
     assert_eq!(admission.commit.attempt_id, None);
     let after = store.execution_admission_snapshot(pool)?;
     assert_eq!(after.pool.current_occupation, 1);
-    assert_eq!(after.active.len(), 1);
-    assert_eq!(after.active[0].unit, AdmissionUnit::Probe(probe));
-    assert_eq!(after.queued.len(), 1);
-    assert_eq!(after.queued[0].unit, candidate.unit);
-    assert_eq!(after.queued[0].revision, candidate.revision);
+    let [active] = after.active.as_slice() else {
+        return Err("expected one active probe".into());
+    };
+    assert_eq!(active.unit, AdmissionUnit::Probe(probe));
+    let [queued] = after.queued.as_slice() else {
+        return Err("expected the workflow invocation to remain queued".into());
+    };
+    assert_eq!(queued.unit, candidate.unit);
+    assert_eq!(queued.revision, candidate.revision);
     let effects: (i64, i64, i64, i64) = store.read_snapshot(|conn, _| {
         Ok(conn.query_row(
             "SELECT (SELECT count(*) FROM resource_leases
