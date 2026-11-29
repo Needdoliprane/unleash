@@ -455,7 +455,7 @@ fn prepare_transfer(
     if std::fs::symlink_metadata(&next_path).is_ok() {
         return Err("terminal transfer capability already exists; inspect".into());
     }
-    store_control_secret(&next_path, &next)?;
+    store_control_secret(&next_path, next)?;
     let client = HostClient::connect(
         &runtime.join(HOST_SOCKET_FILENAME),
         c.process_run_uuid,
