@@ -269,34 +269,6 @@ fn pose_outside_eligibility(
     )
 }
 
-/// Proposition exacte pour le reste, tarifée du montant demandé sur un seul compte.
-fn proposal(
-    record: &PreparedProviderProbe,
-    account: AccountId,
-    max_micros: MicrosAmount,
-) -> BudgetReservationRequest {
-    BudgetReservationRequest {
-        action_id: record.context.action_id,
-        model_id: record.context.preparation.resolved_model_id.clone(),
-        pricing_version: record.context.profile.pricing_version.clone(),
-        pricing_status: PricingCheckStatus::Valid,
-        max_request_hash: record.payload_digest(),
-        charges: vec![BudgetAccountCharge {
-            account_id: account,
-            max_micros,
-        }],
-    }
-}
-
-/// Admission d'une sonde locale à coût nul : aucune réservation monétaire.
-fn zero_cost(unit: AdmissionUnit, project: Option<ProjectId>) -> AdmissionDecision {
-    AdmissionDecision::Admit {
-        unit,
-        deficit_deltas: BTreeMap::from([(project, 0)]),
-        consecutive_controls: 0,
-        budgets: vec![],
-    }
-}
 
 /// Profil distant tarifié (version 2) : `approved_remote`, prix déclaré valable sur la fenêtre.
 fn configure_remote_profile(store: &UnleashStore) {
@@ -636,7 +608,11 @@ fn t_f012_014_preparation_and_authorization_do_not_open_transport_dispatch() {
 }
 
 #[test]
-fn t_f012_006_probe_budget_and_capacity_exist_only_after_the_v008_writer_port() {
+// T-F012-006 / AC-F012-006 / REQ-MODEL-006, oracle local. La réservation du budget figé au port
+// public d'admission n'est plus atteignable sans placement distant ; elle est tenue sur le
+// writer par `provider_probes::budget_tests`. Ici : une sonde locale n'obtient de capacité que
+// par le port d'admission, après son placement, et aucune réservation monétaire n'est inventée.
+fn t_f012_006_local_probe_capacity_exists_only_after_the_admission_port_without_budget_reservation() {
     let (store, _config, pool, _directory) = fixture(Arc::new(NoopCutpointObserver), None);
     let caller = caller();
     let mandate = mandate(&store, &caller);
@@ -683,17 +659,12 @@ fn t_f012_006_probe_budget_and_capacity_exist_only_after_the_v008_writer_port() 
     let available = ready.queued.iter().find(|row| row.unit == unit).unwrap();
     assert!(available.eligibility_evidence.is_some());
     // Le coût figé d'une sonde locale est nul : une proposition tarifée diverge et ne réserve rien.
-    let priced = proposal(&record, account, MicrosAmount::new(100_000));
+    let priced = frozen_budget(&record, [(account, MicrosAmount::new(100_000))]);
     let refused = store.commit_execution_admission(pool, ready.token, move |_| {
-        Ok(AdmissionDecision::Admit {
-            unit,
-            deficit_deltas: BTreeMap::from([(None, 0)]),
-            consecutive_controls: 0,
-            budgets: vec![priced],
-        })
+        Ok(admission(unit, None, vec![priced]))
     });
     assert!(
-        matches!(&refused, Err(StoreError::InvalidArgument { message, .. }) if message.contains("divergent de sa préparation")),
+        matches!(&refused, Err(StoreError::InvalidArgument { reason: None, message }) if message.as_str() == "budget du probe divergent de sa préparation"),
         "{refused:?}"
     );
     assert_eq!(counts(&store), (1, 1, 1, 1, 0, 0));
@@ -799,9 +770,72 @@ fn t_f012_009_changed_profile_cannot_become_a_new_admission() {
 }
 
 #[test]
+// T-F012-006 / AC-F012-006 / REQ-MODEL-006, dernier rempart de l'écrivain d'admission. Le
+// démon propose aujourd'hui un plan vide pour toute sonde ; ces propositions exercent la
+// branche tarifiée de l'écrivain, qui refuse tant qu'un compte applicable est au-delà de sa
+// limite. L'éligibilité exacte du placement est posée directement : l'observateur ne l'accorde
+// pas dans cet état.
 fn t_f012_006_omitted_exhausted_project_account_never_bypasses_the_budget() {
+    let (store, caller, command, record, pool, project, _directory) = project_probe();
+    set_spent(&store, project_account(), 1);
+    place(&store, &caller, &command, &record);
+    let ready = pose_placement_eligibility(&store, pool, &record);
+    // Une proposition qui omet le compte de projet épuisé est refusée avant toute réservation.
+    let omitted = frozen_budget(&record, [(global_account(), MicrosAmount::ZERO)]);
+    let refused = store.commit_execution_admission(pool, ready, move |_| {
+        Ok(admission(AdmissionUnit::Probe(PROBE), Some(project), vec![omitted]))
+    });
+    assert!(
+        matches!(&refused, Err(StoreError::InvalidArgument { reason: None, message }) if message.as_str() == "ensemble des comptes probe incomplet, dupliqué ou hors portée"),
+        "{refused:?}"
+    );
+    assert_eq!(counts(&store), (1, 1, 1, 1, 0, 0));
+    // Une proposition qui le porte est refusée `BudgetExhausted`, sans réservation sur le compte financé.
+    let carried = frozen_budget(
+        &record,
+        [
+            (global_account(), MicrosAmount::ZERO),
+            (project_account(), MicrosAmount::ZERO),
+        ],
+    );
+    let refused = store.commit_execution_admission(pool, ready, move |_| {
+        Ok(admission(AdmissionUnit::Probe(PROBE), Some(project), vec![carried]))
+    });
+    assert!(
+        matches!(&refused, Err(StoreError::BudgetExhausted { account_id }) if *account_id == project_account().to_string()),
+        "{refused:?}"
+    );
+    assert_eq!(counts(&store), (1, 1, 1, 1, 0, 0));
+    for account in [global_account(), project_account()] {
+        assert_eq!(
+            store.budget_account(account).unwrap().reserved_micros,
+            MicrosAmount::ZERO
+        );
+    }
+}
+
+fn global_account() -> AccountId {
+    AccountId::from_u128(9100)
+}
+
+fn project_account() -> AccountId {
+    AccountId::from_u128(9101)
+}
+
+/// Sonde locale préparée dans un projet, avec un compte global financé et un compte de projet
+/// à limite nulle : les deux comptes applicables de son admission.
+fn project_probe() -> (
+    UnleashStore,
+    CallerAuthority,
+    CommandEnvelope,
+    PreparedProviderProbe,
+    PoolId,
+    ProjectId,
+    impl std::fmt::Debug,
+) {
     let project = ProjectId::from_u128(91);
-    let (store, _config, pool, _directory) = fixture(Arc::new(NoopCutpointObserver), Some(project));
+    let (store, _config, pool, directory) =
+        fixture(Arc::new(NoopCutpointObserver), Some(project));
     let caller = caller();
     let grant = ProviderProbeMandateChange::Issue(ProviderProbeMandateIssue {
         principal_id: ActorId::new("profile-user").unwrap(),
@@ -822,62 +856,21 @@ fn t_f012_006_omitted_exhausted_project_account_never_bypasses_the_budget() {
         Revision::INITIAL,
     );
     let (command, record) = prepare(&store, &caller, Some(project), mandate, PROBE);
-    let global = AccountId::from_u128(9100);
-    let project_account = AccountId::from_u128(9101);
-    store
-        .upsert_budget_account(
-            global,
-            BudgetScopeType::Global,
-            "global",
-            "USD",
-            MicrosAmount::new(1_000_000),
-        )
-        .unwrap();
-    // Aucun budget n'est proposé : le compte de projet est pourtant déjà au-delà de sa limite.
-    store
-        .upsert_budget_account(
-            project_account,
-            BudgetScopeType::Project,
-            &project.to_string(),
-            "USD",
-            MicrosAmount::ZERO,
-        )
-        .unwrap();
-    set_spent(&store, project_account, 1);
-    let unit = AdmissionUnit::Probe(PROBE);
-    place(&store, &caller, &command, &record);
-    let waiting = store.execution_admission_snapshot(pool).unwrap();
-    let candidate = waiting.queued.iter().find(|row| row.unit == unit).unwrap();
-    assert!(
-        candidate.eligibility_evidence.is_none(),
-        "all applicable accounts apply, including an exhausted project"
+    configure_account(
+        &store,
+        global_account(),
+        BudgetScopeType::Global,
+        "global",
+        MicrosAmount::new(1_000_000),
     );
-    let blocked = store.commit_execution_admission(pool, waiting.token, move |_| {
-        Ok(zero_cost(unit, Some(project)))
-    });
-    assert!(blocked.is_err());
-    assert_eq!(counts(&store), (1, 1, 1, 1, 0, 0));
-    assert_eq!(
-        store.budget_account(global).unwrap().reserved_micros,
-        MicrosAmount::ZERO
+    configure_account(
+        &store,
+        project_account(),
+        BudgetScopeType::Project,
+        &project.to_string(),
+        MicrosAmount::ZERO,
     );
-    // De retour à sa limite, la sonde à coût nul est admise sans réservation monétaire.
-    set_spent(&store, project_account, 0);
-    place(&store, &caller, &command, &record);
-    let ready = store.execution_admission_snapshot(pool).unwrap();
-    let available = ready.queued.iter().find(|row| row.unit == unit).unwrap();
-    assert!(available.eligibility_evidence.is_some());
-    let admitted = store.commit_execution_admission(pool, ready.token, move |_| {
-        Ok(zero_cost(unit, Some(project)))
-    });
-    assert!(matches!(admitted, Ok(AdmissionOutcome::Admitted(_))));
-    assert_eq!(counts(&store), (1, 1, 1, 1, 1, 0));
-    for account in [global, project_account] {
-        assert_eq!(
-            store.budget_account(account).unwrap().reserved_micros,
-            MicrosAmount::ZERO
-        );
-    }
+    (store, caller, command, record, pool, project, directory)
 }
 
 #[test]
