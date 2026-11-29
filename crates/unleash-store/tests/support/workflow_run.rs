@@ -64,7 +64,6 @@ pub(crate) fn prepare(
     );
 
     let role_scope = json!({"kind": "project", "owner_id": project});
-    let skill_ref = json!({"id": "skill.fixture", "version": 1, "scope": role_scope});
     let contract_ref = json!({"id": "contract.fixture", "version": 1, "scope": role_scope});
     publish_fixture_version(
         &fixture,

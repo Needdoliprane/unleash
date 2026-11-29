@@ -30,10 +30,8 @@ pub(crate) fn fixture_role(
     project: ProjectId,
     principal: &str,
 ) -> Value {
-    let mut role: Value = serde_json::from_str(include_str!(
-        "../../../../.claude/examples/role.json"
-    ))
-    .unwrap();
+    let mut role: Value =
+        serde_json::from_str(include_str!("../../../../.claude/examples/role.json")).unwrap();
     let scope = json!({"kind":"project","owner_id":project});
     let skill = json!({"id":"skill.fixture","version":1,"scope":scope});
     let fields: serde_json::Map<String, Value> = serde_json::from_value(json!({
@@ -75,9 +73,8 @@ pub(crate) fn fixture_model_policy(
     let settings = store
         .read_settings(SettingsScopeKind::Project, &project.to_string())
         .unwrap();
-    let [version] = settings.model_policy_versions.as_slice() else {
-        panic!("the fixture must publish one active model policy");
-    };
+    let [version]: &[unleash_store::ModelPolicyVersion; 1] =
+        settings.model_policy_versions.as_slice().try_into().unwrap();
     let mut snapshot = serde_json::to_value(version).unwrap();
     let scope = snapshot.as_object_mut().unwrap();
     scope.insert("scope_kind".to_owned(), json!("project"));
@@ -387,7 +384,8 @@ impl Fixture {
                 "load_timeout_ms":180_000,"first_token_timeout_ms":60_000,"generation_timeout_ms":300_000},
             "declared_capabilities":["text"]
         });
-        let payload: SetProviderProfilePayload = serde_json::from_value(profile_wire.clone()).unwrap();
+        let payload: SetProviderProfilePayload =
+            serde_json::from_value(profile_wire.clone()).unwrap();
         let configuration = ProviderProfileConfiguration {
             schema_version: 1,
             profile_id: MODEL_PROFILE,
@@ -399,9 +397,18 @@ impl Fixture {
         };
         let content = canonicalize_to_vec(&configuration).unwrap();
         let digest = Sha256Digest::from_bytes(&content);
-        self.retain_object(&content, "f012_fixture", &MODEL_PROFILE.to_string(), "content");
-        let mut profile =
-            self.envelope(0x5020, MODEL_PROFILE, Revision::INITIAL, "SetProviderProfile");
+        self.retain_object(
+            &content,
+            "f012_fixture",
+            &MODEL_PROFILE.to_string(),
+            "content",
+        );
+        let mut profile = self.envelope(
+            0x5020,
+            MODEL_PROFILE,
+            Revision::INITIAL,
+            "SetProviderProfile",
+        );
         profile.payload = serde_json::from_value(profile_wire).unwrap();
         self.commit_fixture_command(
             profile,

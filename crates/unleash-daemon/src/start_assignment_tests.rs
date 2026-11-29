@@ -1103,6 +1103,22 @@ async fn configure_assignment_policy(route: &mut Route) {
     assert_eq!(publication.new_revision, Revision::new(1));
 }
 
+async fn revoke_assignment_policy(route: &mut Route) {
+    let project = route.assign.project_id.unwrap();
+    let revoke = command(
+        &route.assign,
+        0x5aa3,
+        "SetSettings",
+        project.as_uuid(),
+        1,
+        json!({"scope_kind":"project","scope_id":project,"patch":{
+            "model_policy_version":{"operation":"revoke","policy_id":"policy.fixture","version":1}
+        }}),
+    );
+    let revocation = route.client.send_command(&revoke).await.unwrap();
+    assert_eq!(revocation.state, ReceiptState::Accepted);
+    assert_eq!(revocation.new_revision, Revision::new(2));
+}
 
 // T-F012-002 — Une version révoquée est exclue des candidats même après mise en file.
 #[tokio::test]
@@ -1139,19 +1155,7 @@ async fn revoked_role_policy_version_excludes_its_queued_invocation() {
         "the active policy version is eligible for consideration"
     );
 
-    let revoke = command(
-        &route.assign,
-        0x5aa3,
-        "SetSettings",
-        project.as_uuid(),
-        1,
-        json!({"scope_kind":"project","scope_id":project,"patch":{
-            "model_policy_version":{"operation":"revoke","policy_id":"policy.fixture","version":1}
-        }}),
-    );
-    let revocation = route.client.send_command(&revoke).await.unwrap();
-    assert_eq!(revocation.state, ReceiptState::Accepted);
-    assert_eq!(revocation.new_revision, Revision::new(2));
+    revoke_assignment_policy(&mut route).await;
     assert!(
         !queued_assignment_candidate(&route, id).await,
         "the revoked version is excluded from the admission snapshot"
@@ -1163,6 +1167,47 @@ async fn revoked_role_policy_version_excludes_its_queued_invocation() {
     route
         .daemon
         .shutdown_graceful("finish queued policy revocation fixture")
+        .await
+        .unwrap();
+}
+
+// T-F012-002 — La révocation empêche aussi une affectation préparée mais non engagée.
+#[tokio::test]
+async fn revoked_role_policy_rejects_a_prepared_assignment() {
+    let mut route = route().await;
+    configure_assignment_policy(&mut route).await;
+    publish(&route, true).await.unwrap();
+    revoke_assignment_policy(&mut route).await;
+
+    assert!(matches!(
+        route.client.send_command(&route.assign).await,
+        Err(ClientError::Remote(error))
+            if error.reason_code == Some(ReasonCode::ModelConfigurationConflict)
+    ));
+    let store = Arc::clone(&route.daemon.test_runtime_state().store);
+    let actor = route.caller.actor_id.clone();
+    let assignment = route.assign.command_id;
+    let counts = tokio::task::spawn_blocking(move || {
+        let receipt = store.inspect_command_receipt(&actor, assignment);
+        assert!(matches!(receipt, Err(StoreError::NotFound(_))));
+        store
+            .read_snapshot(|db, _| {
+                Ok(db.query_row(
+                    "SELECT (SELECT count(*) FROM invocations),
+                            (SELECT count(*) FROM tasks WHERE state='ready' AND revision=1)",
+                    [],
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+                )?)
+            })
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(counts, (0, 1));
+    drop(route.client);
+    route
+        .daemon
+        .shutdown_graceful("finish prepublished policy revocation fixture")
         .await
         .unwrap();
 }
