@@ -899,7 +899,7 @@ pub(crate) fn require_reference(
     }
 }
 
-fn require_registry_version(
+pub(crate) fn require_registry_version(
     conn: &Connection,
     version: &str,
     hash: Sha256Digest,
