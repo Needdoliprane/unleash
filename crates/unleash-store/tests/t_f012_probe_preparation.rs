@@ -682,16 +682,17 @@ fn t_f012_009_changed_profile_cannot_become_a_new_admission() {
         store.inspect_provider_probe(PROBE).unwrap().unwrap(),
         record
     );
-    let manifest: String = store
-        .read_snapshot(|conn, _| {
-            Ok(conn.query_row(
-                "SELECT provider_profile_version FROM model_call_manifests WHERE model_call_id=?1",
-                [record.context.model_call_id.to_string()],
-                |row| row.get(0),
-            )?)
-        })
-        .unwrap();
-    assert_eq!(manifest, frozen.profile_version_ref);
+    let manifest = record.request_manifest().unwrap();
+    let published: serde_json::Value = serde_json::from_slice(
+        &store
+            .read_verified_object_bytes(canonical_sha256(&manifest).unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        published.pointer("/provider_profile_version"),
+        Some(&json!(frozen.profile_version_ref))
+    );
 }
 
 #[test]
