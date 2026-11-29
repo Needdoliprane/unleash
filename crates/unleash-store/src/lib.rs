@@ -25,6 +25,7 @@ pub mod events;
 pub mod fs_sync;
 mod initial_context;
 mod integration_candidates;
+mod integration_preparation;
 mod invocation_projection;
 pub mod leases;
 mod mission_scope;
@@ -116,6 +117,10 @@ pub use initial_context::InitialContextPlan;
 pub use integration_candidates::{
     DirectIntegrationTarget, IntegrationCandidateId, IntegrationCandidateRecord,
     IntegrationTargetPrecondition, PreparedIntegrationCandidateInput,
+};
+pub use integration_preparation::{
+    CompletedIntegrationPreparation, FastForwardGitEvidence, IntegrationPreparationDraft,
+    IntegrationWorktreeReservation, PREPARE_INTEGRATION_WORKTREE_VERB, PrepareIntegrationOutcome,
 };
 pub use invocation_projection::{InvocationAttemptProjection, InvocationProjection};
 pub use leases::{AcquireLeaseRequest, FenceAssertion, LeaseState, ResourceLeaseRecord};

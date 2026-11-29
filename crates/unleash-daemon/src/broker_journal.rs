@@ -16,7 +16,7 @@ use unleash_store::{
     BrokerActionReceipt, BrokerAuthorizationCause, BrokerAuthorizationDecision,
     BrokerAuthorizationFailure, BrokerAuthorizationOutcome, BrokerCause, BrokerEvaluation,
     BrokerExecutor, BrokerIntent, BrokerObservationCause, BrokerPhase, BrokerPhaseRequest,
-    UnleashStore,
+    PREPARE_INTEGRATION_WORKTREE_VERB, UnleashStore,
 };
 
 type TerminalLaunchObservationSlot =
@@ -340,16 +340,26 @@ pub(crate) fn project(
             reason,
             ..
         } => {
-            let local_ref_receipt = matches!(
-                source.resource_refs.as_slice(),
-                [NormalizedResourceRef::GitRef { repo, ref_name }]
-                    if repo.is_absolute() && is_worktree_branch_ref(ref_name)
-            ) && receipt.output_digest.is_none()
+            let local_git_observation = receipt.output_digest.is_none()
                 && receipt.remote_audit_ref.is_none()
                 && !receipt.remote_audit_unavailable;
+            let local_ref_receipt = local_git_observation
+                && matches!(
+                    source.resource_refs.as_slice(),
+                    [NormalizedResourceRef::GitRef { repo, ref_name }]
+                        if repo.is_absolute() && is_worktree_branch_ref(ref_name)
+                );
+            let local_preparation_receipt = local_git_observation
+                && source.verb == PREPARE_INTEGRATION_WORKTREE_VERB
+                && source.lineage_fence.fence == Fence::ZERO
+                && matches!(
+                    source.resource_refs.as_slice(),
+                    [NormalizedResourceRef::Path(repo), NormalizedResourceRef::Path(worktree)]
+                        if repo.is_absolute() && worktree.is_absolute() && !worktree.starts_with(repo)
+                );
             let retained_reason = match (source.effects_class, receipt.state, reason.as_deref()) {
                 (EffectsClass::GitLocalWrite, ActionState::OutcomeUnknown, _) => {
-                    if !local_ref_receipt {
+                    if !local_ref_receipt && !local_preparation_receipt {
                         return Err(BrokerJournalError);
                     }
                     // The executor's reason for an unknown result is transient.
@@ -362,6 +372,12 @@ pub(crate) fn project(
                         && reason == ReasonCode::TargetMoved.as_str() =>
                 {
                     Some(ReasonCode::TargetMoved.as_str().to_owned())
+                }
+                (EffectsClass::GitLocalWrite, ActionState::ObservedFailure, Some(reason))
+                    if local_preparation_receipt
+                        && reason == ReasonCode::PolicyRefused.as_str() =>
+                {
+                    Some(ReasonCode::PolicyRefused.as_str().to_owned())
                 }
                 (_, _, None) => None,
                 _ => return Err(BrokerJournalError),

@@ -1486,7 +1486,7 @@ pub(crate) fn read_subject_suspension_conn(
 }
 
 pub(crate) fn ensure_subject_not_blocked_tx(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     kind: SubjectKind,
     subject_id: &str,
     project_id: Option<ProjectId>,

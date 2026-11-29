@@ -1599,6 +1599,17 @@ CREATE TABLE worktrees (
     created_at_ms INTEGER NOT NULL
 ) STRICT;
 
+CREATE TABLE integration_preparations (
+    attempt_id TEXT PRIMARY KEY,
+    actor_id TEXT NOT NULL,
+    command_id TEXT NOT NULL,
+    action_id TEXT NOT NULL UNIQUE,
+    worktree_id TEXT NOT NULL UNIQUE REFERENCES worktrees(worktree_id),
+    reservation_json TEXT NOT NULL CHECK (json_type(reservation_json) = 'object'),
+    observation_json TEXT CHECK (observation_json IS NULL OR json_type(observation_json) = 'object'),
+    UNIQUE (actor_id, command_id)
+) STRICT;
+
 CREATE UNIQUE INDEX configured_provider_profile_receipt ON provider_profiles(receipt_id) WHERE receipt_id IS NOT NULL;
 
 CREATE UNIQUE INDEX configured_provider_profile_version ON provider_profiles(profile_id,profile_version) WHERE profile_id IS NOT NULL;

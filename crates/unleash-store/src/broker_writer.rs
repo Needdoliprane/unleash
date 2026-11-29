@@ -337,6 +337,7 @@ fn validate_live_intent_with_connect(
         crate::provider_probes::validate_intent(tx, daemon, intent)?;
     }
     crate::terminal_allocations::validate_intent(tx, daemon, now, intent)?;
+    crate::integration_preparation::validate_broker_intent(tx, daemon, now, intent)?;
     if daemon.mode != DaemonMode::Ready {
         return Err(StoreError::RecoveryInProgress(
             "daemon indisponible pour dispatch broker".to_owned(),

@@ -14,6 +14,8 @@
 //! Rien n'est jamais annoncé `clean` sans observation : ce qui n'a pas pu être établi reste
 //! `unknown`, et les sous-modules ne sont pas inspectés.
 
+pub(crate) mod preparation;
+
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};

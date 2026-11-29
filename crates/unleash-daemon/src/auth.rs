@@ -238,6 +238,7 @@ pub fn authorize_command(
         | "DeclareWorkIntent"
         | "DiscoverResources"
         | "RecordDiscoveryDecision"
+        | "PrepareIntegration"
         | "PauseMission"
         | "ResumeMission"
         | "CancelMission"
