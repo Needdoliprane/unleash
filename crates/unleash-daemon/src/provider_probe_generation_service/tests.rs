@@ -174,8 +174,10 @@ fn t_f012_015_reuses_staged_generation_after_wait() -> TestResult {
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     assert_waiting_probe_is_undispatched(store, probe, action)?;
     let waiting_events = generation_start_events(store, cursor)?;
-    assert_eq!(waiting_events.len(), 1);
-    assert_eq!(waiting_events[0].event_type, "ActionAuthorizationRequested");
+    let [waiting_event] = waiting_events.as_slice() else {
+        return Err("expected only the generation authorization event".into());
+    };
+    assert_eq!(waiting_event.event_type, "ActionAuthorizationRequested");
     assert_eq!(store.execution_pool_state(pool)?.current_occupation, 1);
 
     store.release_capacity_reservation(blocker)?;
