@@ -148,6 +148,14 @@ Le résultat de `validate_config` atteste uniquement les contrôles locaux réel
 
 Le contrat ferme la forme des lignes et exige le watermark. [Schéma de réponse](../../schemas/ipc-query-response.schema.json) et [exemple de page](../../examples/ipc-provider-profile-list-response.json).
 
+**Refus définitif de préparation d’une génération managée.**
+
+Après la décision durable `Authorized`, l’orchestrateur présente au constructeur interne les entrées exactes de l’admission. Le constructeur possède uniquement la préparation et produit la preuve opaque d’un échec définitif lié à cette action, à cette évaluation et à l’empreinte de la requête managée admise. La disposition exige aussi la capacité opaque issue de l’admission originale. Celle-ci est attribuée une seule fois à son titulaire.
+
+La transaction de disposition termine le probe et libère ses ressources exactes si l’autorisation et la preuve concordent et si les trois journaux sont dépourvus de marqueur. La réservation reste détenue en cas de transmission encore possible, d’autorisation en attente, d’erreur réessayable ou d’effet engagé ou indéterminé. [Contrat SQLite](../../architecture/sqlite-design.md#disposition-de-génération-managée-sans-dispatch)
+
+`ProviderProbeGenerationPreparationRefused` utilise l’enveloppe v1. Le payload fermé porte `schema_version=1`, `probe_id`, `action_id`, `evaluation_id`, `intent_digest`, `request_digest`, `disposition_digest`, `reservation_id`, `lease_id` et `fence`. `request_digest` couvre la requête effective, le pair managé, le placement et l’admission. Le type d’événement exprime le motif unique. La projection de génération se fonde sur ce dernier probe et rend une liste d’observations vide, y compris après un succès antérieur. [Schéma d’événement](../../schemas/event.schema.json)
+
 La lecture rend la dernière observation de validation locale de cette version tant que sa preuve est conservée et vérifiable. La purge de sa notification ne la retire pas à elle seule. Une preuve manquante ou illisible pour le résultat le plus récent rend `ContractViolation/EVIDENCE_UNAVAILABLE`, même si une preuve plus ancienne est encore conservée.
 
 Avant génération, persister `ProviderProbeContext` : probe_id, command_receipt_id, principal_id, scope, source_run_id éventuel, profile exact, fixture/digest, payload_manifest_hash, politiques/digests, bornes et réservations, `context_mode=explicit_unleash_history` et filiation/politique des seuls éléments synthétiques de fixture. Il ne contient ni agent_id ni session agente fictive. `ModelOrigin` est une union fermée : invocation `{invocation_id,attempt_id,invocation_bundle_digest}` ou provider_probe `{provider_probe_id,probe_context_digest}`. `ModelContextRef` est invocation_context ou provider_probe_context. Le ModelCallManifest immuable référence ces unions et le payload exact ; ModelCallRecord conserve les observations de transmission et d’usage habituelles.

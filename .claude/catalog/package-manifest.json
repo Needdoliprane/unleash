@@ -14,7 +14,7 @@
     "cache/"
   ],
   "hash_algorithm": "sha256",
-  "source_tree_digest": "741dc5b1be128fd8b0202f2e75674b0496f915f1ae28286257f9a5298449c1f2",
+  "source_tree_digest": "e80d038568d9f80781ff99db1fe7f95d9bad0db175a7a0d229abd672358c8f50",
   "files": [
     {
       "path": "INDEX.md",
@@ -396,8 +396,8 @@
     },
     {
       "path": "architecture/sqlite-design.md",
-      "sha256": "e5a82049e94bb33dc06fdacdd863d7e5c90e6bd28abb0b6542d1eb31353ee444",
-      "bytes": 78735,
+      "sha256": "1a22f99389298703cb4929e90d0c365996522354ae2a8717b1f7eb47e34f32cd",
+      "bytes": 80758,
       "media_type": "text/markdown"
     },
     {
@@ -1572,8 +1572,8 @@
     },
     {
       "path": "features/F012-model-api-router/interfaces.md",
-      "sha256": "fd37feb9b89964bb06b431f660032d4c9661bfabca2597d6de2d5e42541a2e83",
-      "bytes": 42346,
+      "sha256": "1aa4d8373f139ab8324b23fab3fe9e29fbeb32188ca14fd82cb060375c1f3432",
+      "bytes": 43934,
       "media_type": "text/markdown"
     },
     {
@@ -2076,8 +2076,8 @@
     },
     {
       "path": "schemas/event.schema.json",
-      "sha256": "edce6c09345b7cd58ffc3ea7e92f9275be3f4b7d445ce6a874d3961cdd881e15",
-      "bytes": 11934,
+      "sha256": "5f235d0aad05ac428c65a96e92b8266adf23e7289ebc5fa89407590f02f2fe37",
+      "bytes": 13374,
       "media_type": "application/json"
     },
     {
