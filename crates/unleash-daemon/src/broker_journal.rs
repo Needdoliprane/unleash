@@ -824,13 +824,25 @@ mod tests {
                 .unwrap()
                 .contains("EXECUTOR-TEXT")
         );
-        let mut with_digest = entry;
+        let mut with_digest = entry.clone();
         if let BrokerJournalEntry::Observation { receipt, .. } = &mut with_digest {
             receipt.output_digest = Some(unleash_domain::Sha256Digest::from_bytes(b"unproven"));
         }
         assert!(
             project_terminal(&with_digest).is_err(),
             "a refusal claims no observation digest"
+        );
+        // Aucun exécuteur de renouvellement ne produit de refus certain, et le magasin le refuse
+        // sans preuve typée : le journal ne le projette pas.
+        let mut renewal = entry;
+        if let BrokerJournalEntry::Observation { intent, .. } = &mut renewal {
+            intent.verb =
+                unleash_store::terminal_allocations::terminal_renewal_types::TERMINAL_RENEWAL_VERB
+                    .into();
+        }
+        assert!(
+            project_terminal(&renewal).is_err(),
+            "a renewal refusal is never projected without a typed proof"
         );
     }
 
