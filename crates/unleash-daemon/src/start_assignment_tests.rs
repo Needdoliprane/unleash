@@ -158,18 +158,19 @@ async fn route() -> Route {
     let (daemon, mut client) = start(config.clone()).await;
     prepare_task(&mut client, &mut create).await;
     configure_profile(&mut client, &create, PROFILE, 0).await;
-    let task: Uuid = daemon
+    let (task, contract_version): (Uuid, String) = daemon
         .test_runtime_state()
         .store
         .read_snapshot(|db, _| {
-            let id: String = db.query_row(
-                "SELECT task_id FROM tasks WHERE run_id=?1",
+            let (id, contract): (String, String) = db.query_row(
+                "SELECT task_id,contract_version_id FROM tasks WHERE run_id=?1",
                 [workflow_run::RUN.to_string()],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
-            Ok(id.parse().unwrap())
+            Ok((id.parse().unwrap(), contract))
         })
         .unwrap();
+    assert_eq!(contract_version, "contract-v1");
     client
         .send_command(&command(
             &create,
