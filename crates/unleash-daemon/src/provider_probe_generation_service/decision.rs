@@ -380,8 +380,7 @@ fn project_generation_entry(
         (receipt.state, reason.as_str()),
         (ActionState::OutcomeUnknown, OLLAMA_CHAT_OUTCOME_UNKNOWN)
             | (ActionState::ObservedFailure, OLLAMA_CHAT_PERMIT_UNAVAILABLE)
-    )
-        || receipt.output_digest.is_some()
+    ) || receipt.output_digest.is_some()
         || receipt.remote_audit_ref.is_some()
         || receipt.remote_audit_unavailable
     {

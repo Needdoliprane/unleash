@@ -33,12 +33,12 @@ use unleash_store::{
     BrokerObservationCause, BrokerPhase, BrokerPhaseRequest, CallerAuthority, CallerRole,
     CommandMutation, CommitCommandRequest, CutpointObserver, ExecutionPoolParams,
     ExecutionPoolSettings, LocalValidationStatus, ManagedGenerationObservation,
-    ManagedProviderListener, NoopCutpointObserver, PLACEMENT_OBSERVER_PRINCIPAL, PolicyIsolationMode,
-    PolicyScopeKind, PrepareObjectRequest, ProviderProbeMandateChange, ProviderProbeMandateIssue,
-    ProviderServiceLaunchAttestation, ProviderServiceLaunchFingerprint, ProviderServiceLaunchOutcome,
-    ProviderServiceProcessIdentity, PublishObjectReferenceRequest, ReadEventsOutcome, SettingsPatch,
-    SettingsScopeKind, StagedManagedGenerationPlacement, StoreConfig, StoreCutpoint, StoreError,
-    UnleashStore, WriteCriticality,
+    ManagedProviderListener, NoopCutpointObserver, PLACEMENT_OBSERVER_PRINCIPAL,
+    PolicyIsolationMode, PolicyScopeKind, PrepareObjectRequest, ProviderProbeMandateChange,
+    ProviderProbeMandateIssue, ProviderServiceLaunchAttestation, ProviderServiceLaunchFingerprint,
+    ProviderServiceLaunchOutcome, ProviderServiceProcessIdentity, PublishObjectReferenceRequest,
+    ReadEventsOutcome, SettingsPatch, SettingsScopeKind, StagedManagedGenerationPlacement,
+    StoreConfig, StoreCutpoint, StoreError, UnleashStore, WriteCriticality,
 };
 use unleash_testkit::{ManualClock, local_test_dir};
 use uuid::Uuid;
@@ -288,7 +288,9 @@ fn assert_generation_without_response(response: FixtureGenerationResponse) -> Te
                 "released",
             )
         }
-        FixtureGenerationResponse::Success => return Err("expected an unsuccessful exchange".into()),
+        FixtureGenerationResponse::Success => {
+            return Err("expected an unsuccessful exchange".into());
+        }
     };
     let calls = Arc::new(AtomicUsize::new(0));
     let job = run_fixture_generation_job(
@@ -307,7 +309,11 @@ fn assert_generation_without_response(response: FixtureGenerationResponse) -> Te
     let action = store
         .inspect_broker_action(action_id)?
         .ok_or("generation action missing")?;
-    assert_eq!(action.state, expected_state, "job returned {:?}", job.outcome);
+    assert_eq!(
+        action.state, expected_state,
+        "job returned {:?}",
+        job.outcome
+    );
     assert_ne!(action.dispatch_id, Some(launch_dispatch));
     let events = generation_start_events(store, cursor)?;
     let (admitted, observed) = generation_admission_and_observation(&events, probe, &action)?;
@@ -351,7 +357,12 @@ fn assert_generation_without_output(
 ) -> TestResult {
     assert_eq!(event.payload.get("state"), Some(&json!(action.state)));
     assert_eq!(event.payload.get("output_digest"), Some(&Value::Null));
-    assert!(event.payload.get("managed_generation_observation").is_none());
+    assert!(
+        event
+            .payload
+            .get("managed_generation_observation")
+            .is_none()
+    );
     let sequence = i64::try_from(event.sequence.as_u64())?;
     let encoded: String = store.read_snapshot(|conn, _| {
         Ok(conn.query_row(
@@ -427,7 +438,8 @@ impl CutpointObserver for ExpireGenerationPermit {
         if cutpoint == StoreCutpoint::C4AfterBrokerDispatchCommit
             && self.armed.swap(false, Ordering::SeqCst)
         {
-            self.clock.advance_ms(u64::from(PLACEMENT_EXPIRY_ADVANCE_MS));
+            self.clock
+                .advance_ms(u64::from(PLACEMENT_EXPIRY_ADVANCE_MS));
         }
         Ok(())
     }
@@ -887,7 +899,10 @@ impl GenerationEnvironment {
         Self::with_cutpoints(ManualClock::new(10_000), Arc::new(NoopCutpointObserver))
     }
 
-    fn with_cutpoints(clock: ManualClock, cutpoints: Arc<dyn CutpointObserver>) -> TestResult<Self> {
+    fn with_cutpoints(
+        clock: ManualClock,
+        cutpoints: Arc<dyn CutpointObserver>,
+    ) -> TestResult<Self> {
         // The writer's synchronous calls, including Drop, must run outside Tokio.
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()

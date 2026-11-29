@@ -16,8 +16,8 @@ use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use unleash_action_broker::{
-    ActionBrokerError, ActionState, AuthorizationDecision, BoxFuture, BrokerAuditEvent, EffectsClass,
-    NormalizedResourceRef,
+    ActionBrokerError, ActionState, AuthorizationDecision, BoxFuture, BrokerAuditEvent,
+    EffectsClass, NormalizedResourceRef,
 };
 use unleash_domain::{ClockPort, DispatchId, ModelPolicy, Sha256Digest, TimestampMs};
 use unleash_platform::{BootIdentity, IdentityBackend, OsProcessIdentity, StartIdentity};
@@ -112,7 +112,8 @@ impl ClockPort for PlacementExpiryAtDispatch {
     fn now_ms(&self) -> TimestampMs {
         // The shared journal counts the marker before the broker calls the executor.
         if self.committed_dispatches.load(Ordering::SeqCst) != 0 {
-            self.advanced.get_or_init(|| self.clock.advance_ms(CONNECT_MS));
+            self.advanced
+                .get_or_init(|| self.clock.advance_ms(CONNECT_MS));
         }
         self.clock.now_ms()
     }
@@ -456,8 +457,7 @@ impl ManagedPreExchange {
     ) -> Result<Vec<NormalizedResourceRef>, TestError> {
         let mut resources = request.resources();
         if matches!(self, Self::DivergentEndpoint) {
-            let [_, NormalizedResourceRef::NetworkEndpoint { port, .. }] =
-                resources.as_mut_slice()
+            let [_, NormalizedResourceRef::NetworkEndpoint { port, .. }] = resources.as_mut_slice()
             else {
                 return Err("expected the model and its endpoint".into());
             };
@@ -544,9 +544,11 @@ async fn assert_managed_pre_exchange_refusal(case: ManagedPreExchange) -> TestRe
     let dispatch_id = failed_managed_dispatch(&harness, &decision)?;
     let (expected_claim, reason, now) = match case {
         ManagedPreExchange::DivergentEndpoint => (None, "ollama_chat_binding_rejected", initial),
-        ManagedPreExchange::ExpiredPlacement => {
-            (Some(dispatch_id), "ollama_chat_managed_permit_unavailable", expiry)
-        }
+        ManagedPreExchange::ExpiredPlacement => (
+            Some(dispatch_id),
+            "ollama_chat_managed_permit_unavailable",
+            expiry,
+        ),
     };
     assert_eq!(harness.clock.now_ms(), now);
     assert_eq!(
