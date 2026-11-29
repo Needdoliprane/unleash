@@ -7,7 +7,7 @@ use super::{
 };
 use crate::auth::{AuthenticatedSession, Capability};
 use crate::broker_activity::BrokerActivity;
-use crate::ipc::DaemonRuntimeState;
+use crate::ipc::{DaemonRuntimeState, SocketAccess};
 use crate::subscriptions::SubscriptionHub;
 use crate::{admission_fixture, workflow_run::workflow_task};
 use serde_json::{Value, json};
@@ -15,7 +15,7 @@ use std::sync::{
     Arc, Mutex, OnceLock, RwLock,
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
-use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore, mpsc, watch};
+use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc, watch};
 use unleash_action_broker::{ActionBrokerError, ActionExecutionFailure};
 use unleash_browser::LocalInventorySearchPaths;
 use unleash_domain::{
@@ -1136,6 +1136,7 @@ impl GenerationEnvironment {
             terminal_host_launcher: config.terminal_host_launcher,
             broker_activity: BrokerActivity::new(),
             invocation_workers: crate::managed_workers::ManagedWorkers::default(),
+            native_scheduler_wake: None,
             store: Arc::clone(&self.store),
             authority_generation: daemon.authority_generation,
             daemon_epoch: daemon.daemon_epoch,
@@ -1143,15 +1144,14 @@ impl GenerationEnvironment {
             stream_id: daemon.stream_id,
             mode: Arc::new(RwLock::new(daemon.mode)),
             browser_search_paths: LocalInventorySearchPaths::default(),
-            auth_verifier: config.auth_verifier,
+            // L'accès au socket porte le vérificateur, le permuteur de connexions (une place,
+            // comme l'ancien `conn_permits`) et l'état d'acceptation (REQ-PERSIST-001).
+            access: SocketAccess::new(config.auth_verifier, 1),
             post_commit_hook: None,
             subscriptions: SubscriptionHub::new(config.subscriber_queue_capacity),
             last_published_seq: AsyncMutex::new(Some((cursor.stream_id, cursor.sequence.as_u64()))),
             subscriber_write_timeout: config.subscriber_write_timeout,
             in_flight_mutations: Arc::new(Semaphore::new(1)),
-            conn_permits: Arc::new(Semaphore::new(1)),
-            accepting: AtomicBool::new(true),
-            shutdown_notify: Arc::new(Notify::new()),
             drain_started_tx,
             stop_tx,
         }))
