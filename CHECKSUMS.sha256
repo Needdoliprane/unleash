@@ -1,7 +1,7 @@
 4a5d50981b8e188512e509e30436bbc568e6cc165090afa4a742d824a79dc197  .agents/rules/rust.md
 b56782821d2b16b9edca91f210e453ac9d58d9d14bb2a5ef94ebdbad9cb3f6d3  .agents/skills/retex/SKILL.md
 04317d38fbbbf49dc166ef3f1a28c3fd092d953d779ed279bfcd008af3a8202d  .agents/skills/unleash-goal/SKILL.md
-ffcff26d5f762993daad6f02e0dc1c76b4e65d457fc63a26d921df66df051e09  .claude/INDEX.md
+90dff48fbbeb0d2e8c0226a9d8ddca453c1554f7a53b4596cb1c01e2a6b042a6  .claude/INDEX.md
 6edb7ee39bdc4d9881af08d5cd0a98c6c4ec4e05f9f0e5b98762a70a3a36daf1  .claude/README.md
 369e3c7eea39a8ee01bc224170574635b5176598b8a191a8f35c959733820fcf  .claude/agents/README.md
 c5437538bfd3c69d3762784d4b3d8ac564eeff12ebde222b5595aadb9914e9cf  .claude/agents/adversarial-reviewer.md
@@ -124,7 +124,7 @@ ef70c3e669fff22384a91b767449f98b0890239eee75e8a7a9d2e4491178c2ea  .claude/brief/
 08e0a0152f290d07fa66453243218c404530afc1dcb92e9fc5d8e24aa366b6eb  .claude/catalog/README.md
 ebada43196a78cf918ecc0e4af4141558a77bbe172b7ab51036291744a82a002  .claude/catalog/design-catalog.json
 bcdc9be2f4559a4d743d08307d710c818606896b4c59f55cb831b01539ddd3d7  .claude/catalog/operations.json
-c51f505b9a9594c5dc3da3561f271f6e9269fb9a06f8c143b209a3b4f7ded1d7  .claude/catalog/package-manifest.json
+3b06e5a7b9233184e493a7e3cd9685621f052301b5a5dd2b2e10e1fb146d0c40  .claude/catalog/package-manifest.json
 dc670318f9a2834c72d589fa921567ab3c2da5a6777d6d348697fd54b643f60b  .claude/design/activity-timeline.md
 7e66e407555c2cd16175e2f26c9515ede0d802d8e2bc53b2675d3883dfbfa2a8  .claude/design/agent-tree-and-status.md
 1558c901b73b4ce6ca5963a1b2a1c06864afc92f61b4f9ed1950ff841669c6ed  .claude/design/cli-tui-design.md
