@@ -290,10 +290,6 @@ pub enum StoreError {
     #[error("Schéma SQLite incompatible : {0}")]
     SqliteSchemaMismatch(&'static str),
 
-    /// Sauvegarde préalable vérifiée obligatoire avant migration.
-    #[error("Sauvegarde préalable vérifiée obligatoire avant migration")]
-    MigrationBackupRequired,
-
     /// Entité introuvable.
     #[error("Entité introuvable : {0}")]
     NotFound(String),
@@ -420,7 +416,6 @@ impl StoreError {
             | Self::ObjectReferenced { .. }
             | Self::RestoreIncomplete(_)
             | Self::EvidenceUnavailable(_)
-            | Self::MigrationBackupRequired
             | Self::ContractViolation { reason: None, .. }
             | Self::Domain(_) => ErrorCode::ContractViolation,
 
@@ -494,9 +489,7 @@ impl StoreError {
             Self::PredecessorNotTerminal { .. } => Some(ReasonCode::PredecessorNotTerminal),
             Self::SuccessorExists => Some(ReasonCode::SuccessorExists),
             Self::RestorationBlocked(_) => Some(ReasonCode::RestorationBlocked),
-            Self::RestoreIncomplete(_) | Self::MigrationBackupRequired => {
-                Some(ReasonCode::RestoreIncomplete)
-            }
+            Self::RestoreIncomplete(_) => Some(ReasonCode::RestoreIncomplete),
             Self::EvidenceUnavailable(_) => Some(ReasonCode::EvidenceUnavailable),
             Self::Unauthorized(_) => Some(ReasonCode::OperationNotAuthorized),
             Self::IdentityUnverified(_) => Some(ReasonCode::IdentityUnverified),
@@ -687,7 +680,6 @@ mod tests {
             StoreError::SuccessorExists,
             StoreError::RestorationBlocked("blocked".to_owned()),
             StoreError::RestoreIncomplete("incomplete".to_owned()),
-            StoreError::MigrationBackupRequired,
             StoreError::EvidenceUnavailable("ev".to_owned()),
             StoreError::ResyncRequired {
                 stream_id: stream,
