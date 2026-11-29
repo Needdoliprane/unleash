@@ -18,9 +18,9 @@ Sortie : les questions Q-01 à Q-21 sont tranchées (Q-01 et Q-17 en R2, les aut
 
 ## M1 — Cœur durable et autorité locale
 
-Construire F001, la tranche transactionnelle F002, le broker interne F017 et le squelette F018. Livrer IPC authentifié, commandes idempotentes, états persistants, journal, outbox/inbox, storage version et sauvegarde/restauration. Les événements sont persistés dans la même transaction que l’état qu’ils décrivent.
+Construire F001, la tranche transactionnelle F002, le broker interne F017 et le squelette F018. Livrer IPC authentifié, commandes idempotentes, états persistants, journal, outbox/inbox, création du schéma courant et sauvegarde/restauration. Les événements sont persistés dans la même transaction que l’état qu’ils décrivent.
 
-Gate : un client disparaît après acceptation sans créer deux commandes ; un daemon tué redémarre avec l’état engagé ; une migration échouée n’ouvre pas une base incompatible ; un acteur non autorisé reçoit un refus historisé sans accès aux secrets. Les clients peuvent commencer avec un serveur de fixtures conforme au schéma, puis basculer vers le vrai service.
+Gate : un client disparaît après acceptation sans créer deux commandes ; un daemon tué redémarre avec l’état engagé ; une base vide reçoit le schéma courant et une base incompatible est refusée sans mutation ; un acteur non autorisé reçoit un refus historisé sans accès aux secrets. Les clients peuvent commencer avec un serveur de fixtures conforme au schéma, puis basculer vers le vrai service.
 
 ## M2 — Exécutions, fournisseurs API/locaux et processus
 
@@ -60,7 +60,7 @@ Gate : contrat réel et versions documentés, scénarios de contournement évalu
 
 ## M7 — Recette complète, distribution et exploitation
 
-Achever F018 de manière transversale : pannes, charge mixte, restauration, migrations, rétention, accès API, sur la matrice qualifiée d’[ADR-14](../architecture/adr/ADR-14-local-data-oss.md) (macOS 15, 26 et 27 Apple Silicon ; Ubuntu 24.04 et 26.04 x86_64). Rejouer A–O, les compléments d'annexe et les scénarios W/X/Y/Z de consolidation R3–R5 référencés dans [la recette commune](../testing/acceptance-scenarios.md), avec les campagnes F019 et modèles locaux. Vérifier les trois familles d'usage, zéro modèle et supervision bornée, effet au résultat inconnu, OOM/local_only, parcours guidé et parité TUI. Fournir installation, mise à jour, rollback de binaire compatible, export et désinstallation sans perte implicite. La distribution suit Q-16 : Developer ID OVPT, notarisation agrafée, DMG/archives et `.deb`, SBOM et SHA-256 publiés ; une mise à jour signée est appliquée sur commande par l’installeur ou l’updater de l’application, hors protocole daemon.
+Achever F018 de manière transversale : pannes, charge mixte, création du schéma courant, restauration au même schéma, rétention et accès API, sur la matrice qualifiée d’[ADR-14](../architecture/adr/ADR-14-local-data-oss.md) (macOS 15, 26 et 27 Apple Silicon ; Ubuntu 24.04 et 26.04 x86_64). Rejouer A–O, les compléments d'annexe et les scénarios W/X/Y/Z de consolidation R3–R5 référencés dans [la recette commune](../testing/acceptance-scenarios.md), avec les campagnes F019 et modèles locaux. Vérifier les trois familles d'usage, zéro modèle et supervision bornée, effet au résultat inconnu, OOM/local_only, parcours guidé et parité TUI. Fournir installation, mise à jour, rollback de binaire compatible, export et désinstallation sans perte implicite. La distribution suit Q-16 : Developer ID OVPT, notarisation agrafée, DMG/archives et `.deb`, SBOM et SHA-256 publiés ; une mise à jour signée est appliquée sur commande par l’installeur ou l’updater de l’application, hors protocole daemon.
 
 Gate de V1 : toutes exigences obligatoires ont preuve acceptée ou dérogation utilisateur explicite ; aucune fonction est « reportée V2 » par commodité. Licence Apache-2.0 (Q-06), notices, SBOM, politique de vulnérabilités, politique de marque et provenance des distributions sont établies avant publication open source.
 

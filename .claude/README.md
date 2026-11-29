@@ -31,6 +31,8 @@ En cas de divergence, corriger la documentation avant implémentation : les inva
 
 Autorités canoniques : session-model pour Agent/Invocation/Attempt ; workflow-dsl et state-machines pour exécution ; ipc-and-apis et schemas pour le wire ; sqlite-design pour stockage ; shared-knowledge et discovery schema pour provenance/découverte ; skills-contract-model pour bindings/profils. Les résumés ne remplacent pas ces contrats.
 
+[ADR-23](architecture/adr/ADR-23-current-database-schema.md) fixe la règle pré-V1 de création du schéma courant. Elle remplace les anciennes clauses de migration de base dans le dossier R7.
+
 ## Comment commencer le développement
 
 Lire d'abord `AGENTS.md` à la racine, puis lancer `/goal` (Claude Code ou Antigravity) ou `$unleash-goal` (Codex) ; ou, sans agent, lire le mandat et les exigences de la feature attribuée, puis ses dépendances. Stabiliser les types partagés et les points de panne au jalon M0. Écrire des tests Rust correspondant aux critères avant d'annoncer leur passage. Toute nouvelle action précise intention durable, autorisation, dispatch, observation, issue inconnue et reprise.

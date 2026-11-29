@@ -110,7 +110,7 @@ Le backup associe snapshot SQLite, schema_version, build/source SQLite, authorit
 
 Politique de sauvegarde par défaut (Q-12) :
 
-- cadence : RequestBackup automatique toutes les 24 h de fonctionnement du daemon, et obligatoire avant toute migration et toute RestoreBackup ; une sauvegarde automatique est différée si l'espace restant estimé descend sous 5 GiB ;
+- La sauvegarde automatique intervient toutes les 24 h de fonctionnement du daemon. `RestoreBackup` exige un snapshot du schéma courant et une sauvegarde préalable. Une sauvegarde automatique est différée si l’espace estimé reste sous 5 GiB.
 - destination : `<données>/backups/` par défaut ; une destination externe (disque externe, dossier synchronisé) est admise pour des jeux complets, jamais pour la base active ;
 - rotation : 7 quotidiennes et 4 hebdomadaires ; les sauvegardes manuelles sont conservées jusqu'à suppression explicite ;
 - couverture : snapshot SQLite cohérent, objets live référencés, ledger, receipts/tombstones et manifeste ; sont exclus les secrets du coffre OS, le cache, les logs de diagnostic et les worktrees (option par projet pour les captures dirty) ;

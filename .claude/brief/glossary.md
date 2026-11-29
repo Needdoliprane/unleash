@@ -27,6 +27,7 @@
 | Judgment | Appréciation du N+1 ou autre autorité | Invariant mécanique |
 | Evidence | Artefact ou résultat référencé et borné dans son contexte | Simple phrase « tests OK » |
 | Snapshot | Octets et provenance identifiés, avec niveau de cohérence | Lecture atomique d’un worktree vivant par défaut |
+| Schéma de base courant | Structure du stockage exigée par la révision du produit | Version d’un contrat IPC, d’un workflow ou d’un skill |
 | Disponible | Présent et utilisable dans l’environnement cible identifié | Seulement découvert ailleurs |
 | Lease | Droit temporaire d’utiliser une ressource gérée | Verrou sur tous les Git externes |
 | Fencing token | Époque monotone empêchant un ancien propriétaire d’engager une action | Garantie d’annulation d’un effet distant |

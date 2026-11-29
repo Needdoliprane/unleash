@@ -23,7 +23,7 @@ La GUI se connecte à F001 et peut demander son démarrage via le mécanisme de 
 
 Fermer la dernière fenêtre, quitter l’application ou faire crasher WebView et hôte libère abonnements et ressources du client. Les jobs déjà acceptés, leurs hosts et le daemon continuent. L’arrêt d’un job ou du service reste une commande métier explicite, ciblée et assortie d’un reçu ; la fermeture de fenêtre ne l’appelle pas. Ce comportement est à prouver sur le service macOS/Linux réel, y compris sous disparition du parent et politique de restart, pas uniquement avec un daemon lancé au premier plan.
 
-Un binaire empaqueté avec la GUI peut faciliter l’installation. La fonction [sidecar Tauri](https://v2.tauri.app/develop/sidecar/) (v2, consultée le 16/11/2026) ne constitue pas un contrat de daemon durable. F001 reste propriétaire du démarrage, de l’arrêt, de la reprise et des migrations. Les assets UI sont embarqués ; aucun site distant, SSR ou serveur Node applicatif n’est requis pour piloter le service local. Les fonctions nécessitant un fournisseur externe signalent leur indisponibilité sans bloquer la consultation locale.
+Un binaire empaqueté avec la GUI peut faciliter l’installation. La fonction [sidecar Tauri](https://v2.tauri.app/develop/sidecar/) (v2, consultée le 16/11/2026) ne constitue pas un contrat de daemon durable. F001 reste propriétaire du démarrage, de l’arrêt, de la reprise et du régime de schéma ([ADR-23](../../architecture/adr/ADR-23-current-database-schema.md)). Les assets UI sont embarqués ; aucun site distant, SSR ou serveur Node applicatif n’est requis pour piloter le service local. Les fonctions nécessitant un fournisseur externe signalent leur indisponibilité sans bloquer la consultation locale.
 
 ## Choix du renderer et qualité visuelle
 
