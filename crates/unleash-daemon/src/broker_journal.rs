@@ -5,12 +5,13 @@
 
 use crate::ipc::{DaemonRuntimeState, publish_committed_events_ordered};
 use std::sync::{Arc, Weak};
+use unleash_action_broker::journal::PendingAuthorization;
 use unleash_action_broker::{
     ActionBrokerError, ActionIntent, ActionProvenance, AuthorizationCause, AuthorizationDecision,
-    AuthorizationOutcome, BoxFuture, BrokerJournalEntry, BrokerJournalError, BrokerJournalPort,
-    ExecutorKind, ObservationCause, SubjectKind,
+    AuthorizationEvaluation, AuthorizationOutcome, BoxFuture, BrokerJournalEntry,
+    BrokerJournalError, BrokerJournalPort, ExecutorKind, ObservationCause, SubjectKind,
 };
-use unleash_domain::{ActionOrigin, ReceiptId, Revision};
+use unleash_domain::{ActionId, ActionOrigin, ReceiptId, Revision};
 use unleash_protocol::canonical_sha256;
 use unleash_store::{
     BrokerActionReceipt, BrokerAuthorizationCause, BrokerAuthorizationDecision,
@@ -429,6 +430,53 @@ fn commit_journal_phase(
 }
 
 impl BrokerJournalPort for SqliteBrokerJournal {
+    fn load_pending_authorization(
+        &self,
+        action_id: ActionId,
+    ) -> BoxFuture<'_, Result<Option<PendingAuthorization>, BrokerJournalError>> {
+        Box::pin(async move {
+            let (activity, authority) = if let Some(runtime) = &self.runtime {
+                let runtime = runtime.upgrade().ok_or(BrokerJournalError)?;
+                let activity = runtime.broker_activity.admit().ok_or(BrokerJournalError)?;
+                (
+                    Some(activity),
+                    Some((runtime.authority_generation, runtime.daemon_epoch)),
+                )
+            } else {
+                (None, None)
+            };
+            let store = Arc::clone(&self.store);
+            tokio::task::spawn_blocking(move || {
+                let _activity = activity;
+                let Some((evaluation, stored)) = store
+                    .read_pending_broker_authorization(action_id)
+                    .map_err(|_| BrokerJournalError)?
+                else {
+                    return Ok(None);
+                };
+                let fence = stored.lineage_fence;
+                if authority.is_some_and(|id| id != (fence.authority_generation, fence.epoch)) {
+                    return Err(BrokerJournalError);
+                }
+                let manifest = serde_json::Value::Object(stored.manifest);
+                let intent = serde_json::from_value(manifest).map_err(|_| BrokerJournalError)?;
+                let digest = canonical_sha256(&intent).map_err(|_| BrokerJournalError)?;
+                if digest != stored.intent_digest {
+                    return Err(BrokerJournalError);
+                }
+                Ok(Some(PendingAuthorization {
+                    evaluation: AuthorizationEvaluation {
+                        evaluation_id: evaluation.evaluation_id,
+                        previous_evaluation_id: evaluation.previous_evaluation_id,
+                    },
+                    intent,
+                }))
+            })
+            .await
+            .map_err(|_| BrokerJournalError)?
+        })
+    }
+
     fn append<'a>(
         &'a self,
         entry: &'a BrokerJournalEntry,

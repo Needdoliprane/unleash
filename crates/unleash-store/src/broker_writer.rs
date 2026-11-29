@@ -5,7 +5,9 @@ use crate::broker_phases::{
     BrokerExecutor, BrokerIntent, BrokerObservationCause, BrokerPhase, BrokerPhaseCommit,
     BrokerPhaseRequest, BrokerPhaseStore,
 };
-use crate::commands::{DaemonStateRow, ensure_scope_not_frozen_tx, read_daemon_state_tx};
+use crate::commands::{
+    DaemonStateRow, ensure_scope_not_frozen_tx, read_daemon_state_conn, read_daemon_state_tx,
+};
 use crate::policies_secrets::{
     GuardPolicyMode, PolicyIsolationMode, SubjectKind, ensure_subject_not_blocked_tx,
     read_policy_summary_conn,
@@ -13,6 +15,7 @@ use crate::policies_secrets::{
 use crate::{StoreConfig, StoreCutpoint, StoreError};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
+use std::sync::atomic::Ordering;
 use unleash_domain::{
     ActionId, ActionOrigin, ActionState, DaemonMode, DispatchId, Fence, LineageFence, Revision,
     Sequence, Sha256Digest, TimestampMs,
@@ -52,6 +55,10 @@ fn intent_digest(phase: &BrokerPhase) -> Sha256Digest {
         | BrokerPhase::Dispatch { intent_digest, .. }
         | BrokerPhase::Observation { intent_digest, .. } => *intent_digest,
     }
+}
+
+fn phase_document(evaluation: BrokerEvaluation, phase: &BrokerPhase) -> Value {
+    json!({"schema_version":BROKER_PHASE_SCHEMA_VERSION,"evaluation":evaluation,"phase":phase})
 }
 
 pub(crate) fn inspect_action_conn(
@@ -117,6 +124,109 @@ fn read_intent(conn: &Connection, action: ActionId) -> Result<BrokerIntent, Stor
         .map_err(StoreError::from_rusqlite)?
         .ok_or_else(|| invalid("intention broker non engagée"))?;
     serde_json::from_str(&encoded).map_err(|_| invalid("intention broker durable illisible"))
+}
+
+fn pending_authorization_unavailable() -> StoreError {
+    StoreError::EvidenceUnavailable("phase Authorizing courante indisponible".to_owned())
+}
+
+pub(crate) fn read_pending_authorization_conn(
+    conn: &Connection,
+    config: &StoreConfig,
+    action_id: ActionId,
+) -> Result<Option<(BrokerEvaluation, BrokerIntent)>, StoreError> {
+    // Une ligne présente peut manquer à l'inspection si sa projection est incomplète.
+    let project: Option<Option<String>> = conn
+        .query_row(
+            "SELECT project_id FROM actions WHERE action_id=?1",
+            [action_id.to_string()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(project) = project else {
+        return Ok(None);
+    };
+    let action =
+        inspect_action_conn(conn, action_id)?.ok_or_else(pending_authorization_unavailable)?;
+    let daemon = read_daemon_state_conn(conn)?;
+    if daemon.mode != DaemonMode::Ready {
+        return Err(StoreError::RecoveryInProgress(
+            "daemon indisponible pour reprendre une autorisation broker".to_owned(),
+        ));
+    }
+    let fence = LineageFence::new(
+        daemon.authority_generation,
+        daemon.daemon_epoch,
+        Fence::ZERO,
+    );
+    if action.fence != fence || action.last_event_cursor.stream_id != daemon.stream_id {
+        return Err(StoreError::StaleFence {
+            message: "lignée/epoch/fence de l'autorisation broker divergents".to_owned(),
+        });
+    }
+    if action.state != ActionState::Authorizing || action.dispatch_id.is_some() {
+        return Err(pending_authorization_unavailable());
+    }
+    let intent = read_intent(conn, action_id)?;
+    validate_manifest(&intent)?;
+    if intent.action_id != action_id
+        || intent.project_id.map(|id| id.to_string()) != project
+        || intent.intent_digest != action.intent_digest
+        || intent.lineage_fence != action.fence
+        || config.clock_uncertain.load(Ordering::Acquire)
+        || intent.action_deadline <= config.clock.now_ms()
+    {
+        return Err(pending_authorization_unavailable());
+    }
+    let evaluation = verify_pending_authorizing_record(conn, &action, &intent)?;
+    Ok(Some((evaluation, intent)))
+}
+
+fn verify_pending_authorizing_record(
+    conn: &Connection,
+    action: &BrokerActionSnapshot,
+    intent: &BrokerIntent,
+) -> Result<BrokerEvaluation, StoreError> {
+    let record: Option<(String, Option<String>, String, String)> = conn
+        .query_row(
+            "SELECT e.evaluation_id,e.previous_evaluation_id,p.phase_json,p.phase_digest
+             FROM broker_evaluations e
+             JOIN broker_phase_records p ON p.action_id=e.action_id AND p.evaluation_id=e.evaluation_id
+             JOIN events v ON v.event_id=p.event_id AND v.sequence=p.event_sequence
+             WHERE e.action_id=?1 AND e.evaluation_id=?2 AND e.state='authorizing'
+               AND p.phase_key='authorizing' AND p.action_revision=?3 AND p.event_sequence=?4
+               AND v.stream_id=?5 AND v.project_id IS ?6 AND v.event_type='ActionAuthorizationRequested'
+               AND v.aggregate_type='action' AND v.aggregate_id=e.action_id
+               AND v.aggregate_revision=p.action_revision
+               AND NOT EXISTS (SELECT 1 FROM broker_phase_records r WHERE r.action_id=e.action_id
+                               AND r.evaluation_id=e.evaluation_id AND r.phase_key<>'authorizing')
+               AND NOT EXISTS (SELECT 1 FROM action_dispatches d WHERE d.action_id=e.action_id)",
+            params![
+                action.action_id.to_string(),
+                action.evaluation_id.to_string(),
+                integer(action.revision.as_u64())?,
+                integer(action.last_event_cursor.sequence.as_u64())?,
+                action.last_event_cursor.stream_id.to_string(),
+                intent.project_id.map(|id| id.to_string()),
+            ],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    let (evaluation_id, previous, encoded, digest) =
+        record.ok_or_else(pending_authorization_unavailable)?;
+    let evaluation = BrokerEvaluation {
+        evaluation_id: evaluation_id.parse()?,
+        previous_evaluation_id: previous.map(|id| id.parse()).transpose()?,
+    };
+    let phase = BrokerPhase::Authorizing {
+        intent: intent.clone(),
+    };
+    let exact = phase_document(evaluation, &phase);
+    let stored: Value = serde_json::from_str(&encoded)?;
+    if stored != exact || canonical_sha256(&exact)?.as_prefixed_str() != digest {
+        return Err(pending_authorization_unavailable());
+    }
+    Ok(evaluation)
 }
 
 #[expect(
@@ -729,7 +839,7 @@ pub(crate) fn lookup_phase_record(
     request: &BrokerPhaseRequest,
 ) -> Result<Option<BrokerPhaseCommit>, StoreError> {
     let action = request.phase.action_id();
-    let exact = json!({"schema_version":BROKER_PHASE_SCHEMA_VERSION,"evaluation":request.evaluation,"phase":request.phase});
+    let exact = phase_document(request.evaluation, &request.phase);
     let digest = canonical_sha256(&exact)?;
     let key = phase_key(&request.phase);
     let prior:Option<(String,i64,i64)>=conn.query_row("SELECT phase_digest,action_revision,event_sequence FROM broker_phase_records WHERE action_id=?1 AND evaluation_id=?2 AND phase_key=?3",params![action.to_string(),request.evaluation.evaluation_id.to_string(),key],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(StoreError::from_rusqlite)?;
@@ -835,7 +945,7 @@ fn commit_phase_tx_inner(
         }
     }
     let key = phase_key(&request.phase);
-    let exact = json!({"schema_version":BROKER_PHASE_SCHEMA_VERSION,"evaluation":request.evaluation,"phase":request.phase});
+    let exact = phase_document(request.evaluation, &request.phase);
     let digest = canonical_sha256(&exact)?;
     if let Some(replayed) = lookup_phase_record(tx, &daemon, request)? {
         match &request.phase {

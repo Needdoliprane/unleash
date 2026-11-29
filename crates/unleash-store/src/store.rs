@@ -443,6 +443,21 @@ impl UnleashStore {
         })
     }
 
+    /// Relit l'évaluation et l'intention durables encore en `Authorizing`.
+    /// Renvoie `None` si l'identifiant est absent de la table des actions.
+    ///
+    /// # Errors
+    /// Refuse une action connue lorsque la phase est incomplète, fermée ou hors de l'époque courante.
+    /// Retourne les erreurs de lecture du Store.
+    pub fn read_pending_broker_authorization(
+        &self,
+        action_id: ActionId,
+    ) -> Result<Option<(crate::BrokerEvaluation, crate::BrokerIntent)>, StoreError> {
+        self.read_snapshot(|conn, _| {
+            crate::broker_writer::read_pending_authorization_conn(conn, &self.config, action_id)
+        })
+    }
+
     /// Lit le contexte réel de préparation d'un probe, sans accès réseau ni secret.
     /// # Errors
     /// Refuse un document durable illisible ou un digest divergent.
