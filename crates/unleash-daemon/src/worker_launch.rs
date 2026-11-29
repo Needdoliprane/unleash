@@ -326,14 +326,14 @@ impl RunningInvocationWorker {
             let preparation = self.pending.preparation.clone();
             let attempt_id = preparation.attempt_id;
             let start = self.start_cursor;
-            let evaluated = tokio::task::spawn_blocking(move || {
+            let _ = tokio::task::spawn_blocking(move || {
                 store.record_invocation_output_contract_verdict(
                     &preparation,
                     (start, identity),
                     digest,
-                    |candidate, pin, profile| {
+                    |candidate, skill, pin, profile| {
                         let evaluated =
-                            evaluate_worker_output(&preparation, candidate, pin, profile)?;
+                            evaluate_worker_output(&preparation, candidate, skill, pin, profile)?;
                         match evaluated.shape {
                             Ok(verdict) => {
                                 tracing::info!(%attempt_id, ?verdict, "Worker output shape evaluated");
@@ -346,16 +346,9 @@ impl RunningInvocationWorker {
                     },
                 )
             })
-            .await;
-            match evaluated {
-                Ok(Ok(_)) => {}
-                Ok(Err(error)) => {
-                    tracing::warn!(%attempt_id, code = %error.error_code(), "Worker output verdict unavailable");
-                }
-                Err(error) => {
-                    tracing::warn!(%attempt_id, %error, "Worker output evaluation task failed");
-                }
-            }
+            .await
+            .map_err(|_| WorkerLaunchError::OutputPersistence)?
+            .map_err(WorkerLaunchError::OutputContractEvidence)?;
         }
         Ok(candidate)
     }
@@ -743,7 +736,13 @@ fn evaluate_owned_invocation_output(
     let (candidate, pin, profile) = store
         .read_invocation_output_contract_evidence(preparation, digest)
         .map_err(WorkerLaunchError::OutputContractEvidence)?;
-    evaluate_worker_output(preparation, &candidate, &pin, &profile)
+    let skill = preparation
+        .workflow_task()
+        .and_then(unleash_store::WorkerWorkflowTask::entry_skill)
+        .ok_or_else(|| WorkerLaunchError::OutputContractEvidence(output_contract_unavailable()))?;
+    let skill = parse_worker_output_document(skill.bytes())
+        .map_err(WorkerLaunchError::OutputContractEvidence)?;
+    evaluate_worker_output(preparation, &candidate, &skill, &pin, &profile)
         .map_err(WorkerLaunchError::OutputContractEvidence)?
         .shape
         .map_err(WorkerLaunchError::OutputSchema)
@@ -757,17 +756,16 @@ struct WorkerOutputEvaluation {
 fn evaluate_worker_output(
     preparation: &WorkerLaunchPreparation,
     candidate: &[u8],
+    skill: &Value,
     pin: &WorkflowValidationRegistryEntry,
     profile: &Value,
 ) -> Result<WorkerOutputEvaluation, StoreError> {
     let task = preparation
         .workflow_task()
         .ok_or_else(output_contract_unavailable)?;
-    let skill = task.entry_skill().ok_or_else(output_contract_unavailable)?;
-    let skill = parse_worker_output_document(skill.bytes())?;
-    let rules = local_contract_rules(&skill, pin.entry_id.as_str(), pin.version)
+    let rules = local_contract_rules(skill, pin.entry_id.as_str(), pin.version)
         .ok_or_else(output_contract_unavailable)?;
-    if !matches_local_contract_profile(profile, pin.entry_id.as_str(), pin.version, &skill, rules)? {
+    if !matches_local_contract_profile(profile, pin.entry_id.as_str(), pin.version, skill, rules)? {
         return Err(output_contract_unavailable());
     }
     // Every qualified completion rule uses this exact local schema and target.

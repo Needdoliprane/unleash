@@ -201,7 +201,8 @@ impl UnleashStore {
     /// Evaluate the exact retained candidate using the daemon's trusted local evaluator.
     /// A completion verdict is committed for the running attempt and its pinned run.
     /// The recorded decision describes the contract result and leaves transitions to the harness.
-    /// Returns no event when there are no applicable completion rules.
+    /// The evaluator receives the candidate bytes, decoded skill, contract pin and decoded profile.
+    /// Returns no event when the pinned skill contains no applicable completion rules.
     /// # Errors
     /// Refuses unavailable or stale evidence, diverging replay, or an incomplete evaluation.
     pub fn record_invocation_output_contract_verdict(
@@ -211,24 +212,30 @@ impl UnleashStore {
         digest: Sha256Digest,
         evaluate: impl FnOnce(
             &[u8],
+            &Value,
             &WorkflowValidationRegistryEntry,
             &Value,
         ) -> Result<Option<WorkflowOutputContractVerdict>, StoreError>,
     ) -> Result<Option<EventCursor>, StoreError> {
         let task = preparation.workflow_task().ok_or_else(output_unavailable)?;
         let run = task.run_id();
-        let (bytes, binding, contract, run_revision) = self.read_snapshot(|conn, _ctx| {
-            let (bytes, binding, contract) =
-                read_output_contract(conn, self.config(), preparation, digest)?;
-            Ok((bytes, binding, contract, running_run_revision(conn, run)?))
+        let (bytes, binding, contract) = self.read_snapshot(|conn, _ctx| {
+            read_output_contract(conn, self.config(), preparation, digest)
         })?;
-        let Some(evaluation) = evaluate(&bytes, &contract.pin, &contract.profile)? else {
-            return Ok(None);
+        let skill = task.entry_skill().ok_or_else(output_unavailable)?;
+        let skill = std::str::from_utf8(skill.bytes()).map_err(|_| output_unavailable())?;
+        let skill = parse_json_value_strict(skill).map_err(|_| output_unavailable())?;
+        let evaluated = evaluate(&bytes, &skill, &contract.pin, &contract.profile)?;
+        let expected = pinned_completion_rules(&skill)?;
+        let evaluation = match evaluated {
+            None if expected.is_empty() => return Ok(None),
+            Some(evaluation) if !expected.is_empty() && evaluation.rules == expected => evaluation,
+            _ => {
+                return Err(StoreError::EvidenceUnavailable(
+                    "incomplete evaluation of pinned completion rules".into(),
+                ));
+            }
         };
-        if evaluation.rules.is_empty() {
-            return Err(output_unavailable());
-        }
-        let run_revision = run_revision.ok_or_else(stale)?;
         let versions = contract
             .profile
             .get("execution_versions")
@@ -257,12 +264,13 @@ impl UnleashStore {
             let (subject_revision, project) =
                 require_current_start(tx, &daemon, &preparation, start, &identity)?;
             if project != Some(contract.project)
-                || running_run_revision(tx, run)? != Some(run_revision)
                 || workflow_task::read_binding(tx, preparation.invocation_id)?.as_ref()
                     != Some(&binding)
             {
                 return Err(stale());
             }
+            // The evaluation belongs to the attempt, while the event belongs to the active run.
+            let run_revision = running_run_revision(tx, run)?.ok_or_else(stale)?;
             let task = preparation.workflow_task().ok_or_else(output_unavailable)?;
             binding.require_output_contract_pins(tx, task, &contract)?;
             require_reference(
@@ -301,6 +309,27 @@ impl UnleashStore {
 
 fn output_unavailable() -> StoreError {
     StoreError::EvidenceUnavailable("pinned worker output evidence unavailable".into())
+}
+
+fn pinned_completion_rules(skill: &Value) -> Result<Vec<(String, Sha256Digest)>, StoreError> {
+    let rules = skill
+        .pointer("/contract/rules")
+        .and_then(Value::as_array)
+        .ok_or_else(output_unavailable)?;
+    rules
+        .iter()
+        .filter(|rule| {
+            rule.get("phase").and_then(Value::as_str) == Some("completion")
+                && rule.pointer("/parameters/target").and_then(Value::as_str) == Some("output")
+        })
+        .map(|rule| {
+            let id = rule
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or_else(output_unavailable)?;
+            Ok((id.to_owned(), canonical_sha256(rule)?))
+        })
+        .collect()
 }
 
 fn read_output_contract(
