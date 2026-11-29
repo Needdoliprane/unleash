@@ -406,10 +406,7 @@ fn configure_native_sequence_skill(skill: &mut Value, profile: &mut Value) {
 
 pub(crate) fn prepare_native_sequence_admission(directory: &Path) -> (Fixture, AdmissionCommit) {
     let boot = current_boot_identity().unwrap();
-    let mut config = StoreConfig::new(directory);
-    config.owner_uid = effective_uid();
-    boot.as_str().clone_into(&mut config.boot_identity);
-    config.min_free_space_bytes = 64 * 1024 * 1024;
+    let config = native_sequence_store_config(directory);
     // The daemon installs the observed boot during recovery, before granting a lease.
     let fresh = UnleashStore::open(config.clone()).unwrap();
     fresh.initialize_daemon_principals().unwrap();
@@ -438,6 +435,68 @@ pub(crate) fn prepare_native_sequence_admission(directory: &Path) -> (Fixture, A
     (fixture, admission)
 }
 
+/// The store directory of a native sequence fixture, on any later reopening.
+fn native_sequence_store_config(directory: &Path) -> StoreConfig {
+    let mut config = StoreConfig::new(directory);
+    config.owner_uid = effective_uid();
+    current_boot_identity().unwrap().as_str().clone_into(&mut config.boot_identity);
+    config.min_free_space_bytes = 64 * 1024 * 1024;
+    config
+}
+
+/// The fixture's real worker until its owned normal exit: its validated output has a
+/// persisted completion verdict, and nothing has closed the attempt yet.
+struct ObservedCompletion {
+    store: Arc<UnleashStore>,
+    preparation: WorkerLaunchPreparation,
+    identity: WorkerProcessObservation,
+    start: EventCursor,
+    verdict: (EventCursor, Sha256Digest),
+    exit: std::process::ExitStatus,
+    binding: WorkerBinding,
+}
+
+fn observe_native_sequence_completion(
+    fixture: Fixture,
+    admission: AdmissionCommit,
+) -> ObservedCompletion {
+    let store = Arc::new(fixture.store);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let pending = runtime
+        .block_on(super::prepare_invocation_worker(
+            Arc::clone(&store),
+            admission,
+            &worker_test_executable(),
+        ))
+        .unwrap();
+    let preparation = pending.preparation().clone();
+    let identity = pending.process_observation();
+    let binding = pending.ready().binding.clone();
+    assert_eq!(preparation.workflow_task().unwrap().run_id(), workflow_run::RUN);
+    let mut worker = runtime
+        .block_on(pending.activate(Arc::clone(&store)))
+        .unwrap();
+    let start = worker.start_cursor();
+    let verdict = runtime
+        .block_on(worker.collect_output_until_shutdown(std::future::pending()))
+        .unwrap()
+        .expect("pinned completion verdict for the native sequence");
+    let exit = runtime.block_on(worker.pending.reap()).unwrap();
+    assert!(exit.success());
+    ObservedCompletion {
+        store,
+        preparation,
+        identity,
+        start,
+        verdict,
+        exit,
+        binding,
+    }
+}
+
 #[test]
 #[ignore = "requires the packaged Rust worker via UNLEASH_TEST_AGENT_WORKER_BIN"]
 fn t_f008_006_refuses_native_sequence_completion_after_run_revision_advances() {
@@ -448,6 +507,98 @@ fn t_f008_006_refuses_native_sequence_completion_after_run_revision_advances() {
 #[ignore = "requires the packaged Rust worker via UNLEASH_TEST_AGENT_WORKER_BIN"]
 fn t_f008_006_refuses_native_sequence_completion_when_run_advanced_after_verdict() {
     assert_native_sequence_revision_conflict(RevisionChange::BeforeSnapshot);
+}
+
+// T-F008-006 / AC-F008-006 / REQ-CONTRACT-006 — a committed completion is served again
+// from its recorded verdict once the store is reopened, and it appends nothing.
+#[test]
+#[ignore = "requires the packaged Rust worker via UNLEASH_TEST_AGENT_WORKER_BIN"]
+fn t_f008_006_replays_committed_native_sequence_completion_from_the_recorded_verdict() {
+    let directory = local_test_dir("native-sequence-completion-replay").unwrap();
+    let (fixture, admission) = prepare_native_sequence_admission(directory.path());
+    let run = workflow_run::RUN;
+    let project = fixture_run_project(&fixture);
+    let ObservedCompletion {
+        store,
+        preparation,
+        identity,
+        start,
+        verdict: completion,
+        exit,
+        binding,
+    } = observe_native_sequence_completion(fixture, admission);
+    let owned = read_attempt_state(&store, &binding);
+    let verdict_revision = completion_verdict_run_revision(
+        &store,
+        start,
+        completion.0,
+        binding.attempt_id,
+        owned.revision,
+    );
+    let committed = store
+        .finish_native_sequence(
+            preparation.clone(),
+            (start, identity.clone()),
+            completion,
+            exit,
+            super::sequence::evaluate_done,
+        )
+        .expect("the passing recorded verdict closes the native sequence");
+    let closed = store.get_run_snapshot(run, project, None).unwrap();
+    assert_eq!(closed.value.state, "succeeded");
+    assert_eq!(closed.cursor, committed);
+    // The causal closure is engaged at the revision the verdict was recorded at.
+    assert_eq!(
+        u64::try_from(closed.value.revision).unwrap(),
+        verdict_revision.next().as_u64()
+    );
+    assert_eq!(run_journal(&store, start, run), ["ContractEvaluated", "RunTerminated"]);
+    Arc::into_inner(store).unwrap().shutdown().unwrap();
+
+    // Restart: a new store writer reopens the same directory; the former writer is gone.
+    let store = UnleashStore::open(native_sequence_store_config(directory.path())).unwrap();
+    let reopened = store.get_run_snapshot(run, project, None).unwrap();
+    let replayed = store
+        .finish_native_sequence(
+            preparation,
+            (start, identity),
+            completion,
+            exit,
+            super::sequence::evaluate_done,
+        )
+        .expect("the committed causal chain is served again from its recorded verdict");
+    assert_eq!(replayed, committed);
+    let after = store.get_run_snapshot(run, project, None).unwrap();
+    assert_eq!(after.cursor, reopened.cursor, "the replay must append no event");
+    assert_eq!(after.value.revision, reopened.value.revision);
+    assert_eq!(run_journal(&store, start, run), ["ContractEvaluated", "RunTerminated"]);
+    store.shutdown().unwrap();
+}
+
+/// The project of the fixture's run, read from one of its command envelopes.
+fn fixture_run_project(fixture: &Fixture) -> ProjectId {
+    let envelope = fixture.envelope(
+        0xf008_0061,
+        workflow_run::RUN.as_uuid(),
+        Revision::INITIAL,
+        "FixtureTransitionRun",
+    );
+    envelope.project_id.unwrap()
+}
+
+/// Event types recorded on the run aggregate after the attempt start.
+fn run_journal(store: &UnleashStore, start: EventCursor, run: RunId) -> Vec<String> {
+    let ReadEventsOutcome::Events { events, .. } = store
+        .read_events(start.stream_id, start.sequence, 64, None)
+        .unwrap()
+    else {
+        panic!("the native worker journal must be readable after InvocationStarted");
+    };
+    events
+        .iter()
+        .filter(|event| event.aggregate_id == run.as_uuid())
+        .map(|event| event.event_type.clone())
+        .collect()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -467,34 +618,16 @@ fn assert_native_sequence_revision_conflict(change: RevisionChange) {
         "FixtureTransitionRun",
     );
     let project = advance.project_id.unwrap();
-    let store = Arc::new(fixture.store);
     let lease = admission.lease.clone();
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let pending = runtime
-        .block_on(super::prepare_invocation_worker(
-            Arc::clone(&store),
-            admission,
-            &worker_test_executable(),
-        ))
-        .unwrap();
-    let preparation = pending.preparation().clone();
-    let identity = pending.process_observation();
-    let binding = pending.ready().binding.clone();
-    assert_eq!(preparation.workflow_task().unwrap().run_id(), run);
-    let mut worker = runtime
-        .block_on(pending.activate(Arc::clone(&store)))
-        .unwrap();
-    let start = worker.start_cursor();
-    let completion = runtime
-        .block_on(worker.collect_output_until_shutdown(std::future::pending()))
-        .unwrap()
-        .expect("pinned completion verdict for the native sequence");
-    let exit = runtime.block_on(worker.pending.reap()).unwrap();
-    assert!(exit.success());
-    drop(worker);
+    let ObservedCompletion {
+        store,
+        preparation,
+        identity,
+        start,
+        verdict: completion,
+        exit,
+        binding,
+    } = observe_native_sequence_completion(fixture, admission);
 
     let before = store.get_run_snapshot(run, project, None).unwrap();
     assert_eq!(before.value.state, "running");
