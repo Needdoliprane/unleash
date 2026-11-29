@@ -375,7 +375,7 @@ fn read_binding(
     ))
 }
 
-fn configured_profile(
+pub(crate) fn configured_profile(
     conn: &Connection,
     daemon: &DaemonStateRow,
     profile_ref: &str,

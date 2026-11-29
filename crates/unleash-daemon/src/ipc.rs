@@ -1390,12 +1390,34 @@ async fn handle_command_frame(
     }
 
     // On a replay the Store checks whether this generation is still waiting for placement.
-    let _generation_reply_permit = if cmd.command_type == "TestProviderProfile"
+    let starts_generation = cmd.command_type == "TestProviderProfile"
         && cmd.payload.get("phase").and_then(Value::as_str) == Some("generation_probe")
-        && receipt.state == ReceiptState::Accepted
-    {
+        && receipt.state == ReceiptState::Accepted;
+    let observes_assignment = newly_committed
+        && cmd.command_type == "AssignTask"
+        && receipt.state == ReceiptState::Accepted;
+    let _background_reply_permit = if starts_generation || observes_assignment {
         let permit = Arc::new(in_flight_permit);
-        crate::provider_probe_generation_service::start(state, session, &cmd, Arc::clone(&permit));
+        if starts_generation {
+            crate::provider_probe_generation_service::start(
+                state,
+                session,
+                &cmd,
+                Arc::clone(&permit),
+            );
+        } else if let Some(invocation) = receipt
+            .result_ref
+            .as_deref()
+            .and_then(|reference| reference.strip_prefix("invocation:"))
+            .and_then(|id| id.parse().ok())
+        {
+            drop(state.start_invocation_eligibility_observation(invocation, Arc::clone(&permit)));
+        } else {
+            tracing::warn!(
+                command_id = %receipt.command_id,
+                "Référence d'invocation absente du reçu d'affectation"
+            );
+        }
         Some(permit)
     } else {
         None

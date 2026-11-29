@@ -16,6 +16,7 @@ use super::{
     read_daemon_state_conn, read_verified_evidence_bytes_bounded, unavailable,
     verify_live_generation, verify_observation,
 };
+use crate::admission::ScheduledAssignmentInventories;
 use crate::provider_probe_generation::disposition::OriginalGenerationAdmission;
 use crate::{
     AdmissionCommit, AdmissionDecision, AdmissionOutcome, AdmissionUnit, BrokerEvaluation,
@@ -156,7 +157,7 @@ fn handoff<F, R>(
     now: TimestampMs,
     command: &CommandEnvelope,
     caller: &CallerAuthority,
-    evidence: Uuid,
+    (evidence, inventories): (Uuid, &ScheduledAssignmentInventories),
     decide: F,
 ) -> Result<(Option<ManagedGenerationAdmission>, R), StoreError>
 where
@@ -169,6 +170,7 @@ where
         return Err(unavailable("horloge du placement incertaine"));
     }
     let daemon = read_daemon_state_conn(tx)?;
+    inventories.require_public_inputs(tx, &daemon, now)?;
     let record = read_bound_record(tx, &daemon, command, caller)?;
     let resolved = verify_live_generation(tx, &daemon, now, command, caller, &record)?;
     let (fact, hash) = read_staged_fact(tx, config, &record, evidence)?;
@@ -182,23 +184,24 @@ where
     if clear_placement_wait(tx, fact.probe_id)? != 1 {
         return Err(unavailable("le probe n'attend plus son placement"));
     }
-    observe_eligibility(
-        tx,
-        config,
-        now,
-        &resolved.profile,
-        fact.server.key()?,
-        &fact,
-        hash,
-    )?;
-    let snapshot = crate::admission::read_snapshot(tx, config, pool, now)?;
     let unit = AdmissionUnit::Probe(fact.probe_id);
-    let (outcome, report) = crate::admission::commit(
+    let (outcome, report) = crate::admission::commit_presented_probe(
         tx,
         config,
         now,
         pool,
-        snapshot.token,
+        (fact.probe_id, inventories),
+        |snapshot| {
+            observe_eligibility(
+                tx,
+                config,
+                now,
+                &resolved.profile,
+                fact.server.key()?,
+                (&fact, hash),
+                snapshot,
+            )
+        },
         |current| {
             let (decision, report) = decide(current, unit)?;
             if matches!(&decision, AdmissionDecision::Admit { unit: selected, .. } if *selected != unit)
@@ -275,11 +278,22 @@ impl UnleashStore {
         R: Send + 'static,
     {
         crate::provider_profile_validation::validate_envelope_identity(command, caller)?;
+        let inventories = self.read_snapshot(|conn, _| {
+            ScheduledAssignmentInventories::prepare_current(conn, self.config())
+        })?;
         let command = command.clone();
         let caller = caller.clone();
         let config = self.config().clone();
         self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
-            handoff(tx, &config, now, &command, &caller, evidence, decide)
+            handoff(
+                tx,
+                &config,
+                now,
+                &command,
+                &caller,
+                (evidence, &inventories),
+                decide,
+            )
         })
     }
 }

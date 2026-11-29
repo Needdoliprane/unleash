@@ -139,6 +139,15 @@ impl QueuedRolePolicies {
             }
             Err(error) => return Err(error),
         };
+        self.retained_bundle_is_active(conn, &bundle, project)
+    }
+
+    pub(crate) fn retained_bundle_is_active(
+        &mut self,
+        conn: &Connection,
+        bundle: &Value,
+        project: Option<ProjectId>,
+    ) -> Result<bool, StoreError> {
         let Some(raw) = bundle.get("role_model_policy") else {
             return Ok(false);
         };

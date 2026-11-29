@@ -83,7 +83,7 @@ fn schedule_where(
     mut inputs: ExecutionSchedulingInputs,
     owns: fn(AdmissionUnit) -> bool,
 ) -> Result<(AdmissionOutcome, Decision), StoreError> {
-    store.commit_execution_admission_with_report(pool, token, move |snapshot| {
+    store.commit_scheduled_execution_admission(pool, token, move |snapshot| {
         decision_for_executor(snapshot, &mut inputs, owns)
     })
 }
