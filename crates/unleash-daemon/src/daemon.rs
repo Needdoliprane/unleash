@@ -24,7 +24,7 @@ use unleash_protocol::{
     AdminProof, ClientKind, EventCausationKind, EventEnvelope, HelloRequest, HelloResponse,
     MAX_FRAME_BYTES, ProtocolVersion, Sensitivity, from_json_str_strict,
 };
-use unleash_store::{StoreConfig, StoreError, UnleashStore, WriteCriticality};
+use unleash_store::{StoreConfig, UnleashStore, WriteCriticality};
 
 use crate::auth::AdministrativeAuthVerifier;
 use crate::config::DaemonConfig;
@@ -136,20 +136,28 @@ pub struct DaemonHandle {
 }
 
 impl DaemonRuntimeState {
+    /// Observe l'éligibilité d'une affectation mise en file, puis réveille le tour
+    /// automatique dès que son attestation est publiée ([`crate::scheduler_wakeup`]).
+    ///
+    /// L'inscription de l'observation précède tout appel asynchrone : elle est déjà
+    /// en cours quand le daemon publie la mise en file de cette affectation.
     pub(crate) fn start_invocation_eligibility_observation(
-        &self,
+        self: &Arc<Self>,
         invocation: InvocationId,
         mutation_permit: Arc<OwnedSemaphorePermit>,
-    ) -> Option<tokio::task::JoinHandle<Result<Option<uuid::Uuid>, StoreError>>> {
+    ) {
         if self.current_mode() != DaemonMode::Ready {
-            return None;
+            return;
         }
-        let activity = self
+        let Some(activity) = self
             .broker_activity
-            .admit_assignment_observation(invocation)?;
+            .admit_assignment_observation(invocation)
+        else {
+            return;
+        };
         let observation_store = Arc::clone(&self.store);
         let drain_started = self.subscribe_drain_started();
-        Some(tokio::task::spawn_blocking(move || {
+        let observation = tokio::task::spawn_blocking(move || {
             let _activity = activity;
             let _mutation_permit = mutation_permit;
             // Release the Store before the activity guard wakes the shutdown coordinator.
@@ -166,7 +174,15 @@ impl DaemonRuntimeState {
                 );
             }
             observation
-        }))
+        });
+        let state = Arc::clone(self);
+        tokio::spawn(async move {
+            match observation.await {
+                Ok(Ok(Some(_))) => state.wake_scheduler(),
+                Ok(_) => {}
+                Err(error) => tracing::warn!(%error, %invocation, "Observation d'éligibilité interrompue"),
+            }
+        });
     }
 }
 
@@ -372,25 +388,22 @@ impl DaemonHandle {
     /// La bibliothèque n'en choisit aucun : le runtime hôte qui embarque le
     /// daemon le désigne en Rust, sans chemin piloté par l'IPC ou
     /// l'environnement. Tant qu'aucun worker n'est sélectionné, le daemon
-    /// n'engage aucune admission automatique.
-    ///
-    /// # Annulation
-    ///
-    /// L'appel est synchrone et n'a aucun effet durable.
+    /// n'engage aucune admission automatique. La sélection réveille le tour
+    /// automatique : une file en attente est reprise sans nouvelle commande.
     ///
     /// # Erreurs
     ///
     /// Retourne `false` si le daemon est déjà arrêté.
     pub fn select_packaged_worker(&self, executable: PathBuf) -> bool {
-        self.runtime
-            .upgrade()
-            .is_some_and(|runtime| {
-                runtime
-                    .invocation_workers
-                    .wakeup
-                    .select_packaged_worker(executable);
-                true
-            })
+        let Some(runtime) = self.runtime.upgrade() else {
+            return false;
+        };
+        runtime
+            .invocation_workers
+            .wakeup()
+            .select_packaged_worker(executable);
+        runtime.wake_scheduler();
+        true
     }
 
     /// Déclenche un arrêt contrôlé et attend le rapport final de drainage.

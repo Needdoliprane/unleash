@@ -1,6 +1,6 @@
 //! Composition of the pure scheduling policy and the transactional admission port.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 use unleash_domain::{AdmissionClass, InvocationId, PoolId, ReservationId};
 use unleash_protocol::CommandEnvelope;
@@ -76,12 +76,31 @@ pub(crate) fn schedule_invocation_execution(
     })
 }
 
+/// Run one automatic turn for the invocation units whose exact accounts are prepared.
+///
+/// The policy still ranks the whole pool under the same order. A selected unit that has
+/// no prepared plan — another executor's family, or an invocation whose accounts nobody
+/// attested — keeps its rank and stays queued: the writer commits nothing.
+///
+/// # Errors
+///
+/// Refuses stale evidence and an unavailable admission writer.
+pub(crate) fn schedule_prepared_invocations(
+    store: &UnleashStore,
+    pool: PoolId,
+    token: AdmissionSnapshotToken,
+    inputs: ExecutionSchedulingInputs,
+) -> Result<(AdmissionOutcome, Decision), StoreError> {
+    let prepared: BTreeSet<AdmissionUnit> = inputs.budgets.keys().copied().collect();
+    schedule_where(store, pool, token, inputs, move |unit| prepared.contains(&unit))
+}
+
 fn schedule_where(
     store: &UnleashStore,
     pool: PoolId,
     token: AdmissionSnapshotToken,
     mut inputs: ExecutionSchedulingInputs,
-    owns: fn(AdmissionUnit) -> bool,
+    owns: impl Fn(AdmissionUnit) -> bool + Send + 'static,
 ) -> Result<(AdmissionOutcome, Decision), StoreError> {
     store.commit_execution_admission_with_report(pool, token, move |snapshot| {
         decision_for_executor(snapshot, &mut inputs, owns)

@@ -1,15 +1,61 @@
 //! Worker d'invocation empaqueté et réveil automatique du tour d'ordonnancement.
+//!
+//! Le daemon conduit lui-même le tour (`REQ-AGENT-005`) : il prépare les comptes du
+//! candidat exact, laisse la politique classer le pool entier et confie au writer
+//! l'admission et ses réservations (`REQ-AGENT-003`, `REQ-AGENT-009`). Un réveil n'est
+//! jamais une autorisation : chaque tour relit l'état durable et le writer vérifie à
+//! nouveau éligibilité, révision et capacité. Sans worker empaqueté sélectionné, le
+//! daemon n'engage aucune admission automatique.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
-use std::sync::{Mutex, PoisonError};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
-/// Sélection du worker d'invocation empaqueté pour une incarnation du daemon.
+use tokio::sync::{mpsc, watch};
+use unleash_domain::{DaemonMode, InvocationId, PoolId};
+use unleash_store::{AdmissionSnapshotToken, AdmissionUnit, StoreError, UnleashStore};
+
+use crate::broker_activity::BrokerActivity;
+use crate::execution_scheduler::{ExecutionSchedulingInputs, schedule_prepared_invocations};
+use crate::ipc::DaemonRuntimeState;
+use crate::managed_workers::ManagedWorkers;
+use crate::worker_launch::{InvocationWorkerStep, WorkerLaunchError};
+
+/// Nombre maximal d'admissions d'un même tour : la borne dure du pool.
+const MAX_ADMISSIONS_PER_TURN: usize = 50;
+/// Nombre maximal de tours périmés consécutifs avant de rendre la main au prochain réveil.
+const MAX_STALE_TURNS: u8 = 8;
+
+/// Réveil du tour d'ordonnancement pour une incarnation du daemon.
 ///
-/// La bibliothèque n'en sélectionne aucun : le runtime hôte qui embarque le
+/// La bibliothèque ne sélectionne aucun worker : le runtime hôte qui embarque le
 /// daemon le désigne en Rust, sans chemin piloté par l'IPC ou l'environnement.
-#[derive(Default)]
 pub(crate) struct SchedulerWakeup {
     packaged_worker: Mutex<Option<PathBuf>>,
+    /// La tâche du tour n'est lancée qu'une fois à la fois par incarnation.
+    started: Mutex<bool>,
+    /// Signal borné à un réveil en attente : les signaux concurrents se confondent,
+    /// aucun n'est perdu quand un tour est déjà en cours.
+    wakes: mpsc::Sender<()>,
+    /// Réveils acceptés ; chacun porte exactement un tour.
+    sent: AtomicU64,
+    /// Nombre de tours achevés ; les témoins y attendent la fin d'un tour déclenché.
+    turns: watch::Sender<u64>,
+}
+
+impl Default for SchedulerWakeup {
+    fn default() -> Self {
+        let (wakes, _) = mpsc::channel(1);
+        let (turns, _) = watch::channel(0);
+        Self {
+            packaged_worker: Mutex::new(None),
+            started: Mutex::new(false),
+            wakes,
+            sent: AtomicU64::new(0),
+            turns,
+        }
+    }
 }
 
 impl SchedulerWakeup {
@@ -20,4 +66,260 @@ impl SchedulerWakeup {
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(executable);
     }
+
+    fn packaged_worker(&self) -> Option<PathBuf> {
+        self.packaged_worker
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Lance la tâche du tour si elle ne tourne pas déjà.
+    fn start(&self, spawn: impl FnOnce(mpsc::Receiver<()>)) {
+        let mut started = self.started.lock().unwrap_or_else(PoisonError::into_inner);
+        if *started {
+            return;
+        }
+        *started = true;
+        spawn(self.wakes.subscribe());
+    }
+
+    fn wake(&self) {
+        if self.wakes.try_send(()).is_ok() {
+            self.sent.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    fn finished(&self) {
+        *self.started.lock().unwrap_or_else(PoisonError::into_inner) = false;
+    }
+
+    fn turn_done(&self) {
+        self.turns.send_modify(|count| *count = count.wrapping_add(1));
+    }
+}
+
+/// Ports que la tâche du tour retient pour une incarnation du daemon.
+struct SchedulerTask {
+    store: Arc<UnleashStore>,
+    activity: Arc<BrokerActivity>,
+    draining: watch::Receiver<bool>,
+    mode: Arc<RwLock<DaemonMode>>,
+    executable: PathBuf,
+}
+
+impl SchedulerTask {
+    /// Vrai quand le daemon est `ready` et n'a pas commencé son arrêt.
+    fn accepting(&self) -> bool {
+        !*self.draining.borrow()
+            && *self.mode.read().unwrap_or_else(PoisonError::into_inner) == DaemonMode::Ready
+    }
+}
+
+impl DaemonRuntimeState {
+    /// Signale au tour automatique un fait durable nouveau.
+    ///
+    /// Sans worker empaqueté sélectionné, ou hors du mode `ready`, le signal est
+    /// sans objet : la sélection et le passage en `ready` réveillent eux-mêmes le tour.
+    pub(crate) fn wake_scheduler(&self) {
+        let Some(executable) = self.invocation_workers.wakeup().packaged_worker() else {
+            return;
+        };
+        if self.current_mode() != DaemonMode::Ready {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let task = SchedulerTask {
+            store: Arc::clone(&self.store),
+            activity: Arc::clone(&self.broker_activity),
+            draining: self.drain_started_tx.subscribe(),
+            mode: Arc::clone(&self.mode),
+            executable,
+        };
+        let workers = self.invocation_workers.clone();
+        self.invocation_workers
+            .wakeup()
+            .start(|wakes| runtime.spawn(run_scheduler(task, workers, wakes)));
+        self.invocation_workers.wakeup().wake();
+    }
+
+    /// Réveils acceptés et tours achevés du tour automatique ; borne d'attente des témoins.
+    #[cfg(test)]
+    pub(crate) fn scheduler_progress(&self) -> (u64, watch::Receiver<u64>) {
+        let wakeup = self.invocation_workers.wakeup();
+        (
+            wakeup.sent.load(Ordering::Acquire),
+            wakeup.turns.subscribe(),
+        )
+    }
+}
+
+/// Attend un réveil ou l'arrêt, puis conduit un tour.
+async fn run_scheduler(
+    task: SchedulerTask,
+    workers: ManagedWorkers,
+    mut wakes: mpsc::Receiver<()>,
+) {
+    let _exit = TaskExit(workers.clone());
+    loop {
+        let woken = tokio::select! {
+            biased;
+            changed = task.draining.changed() => {
+                let _ = changed;
+                false
+            }
+            signal = wakes.recv() => signal.is_some(),
+        };
+        if !woken || *task.draining.borrow() {
+            return;
+        }
+        let again = run_turn(&task, &workers).await;
+        workers.wakeup().turn_done();
+        if !again {
+            return;
+        }
+    }
+}
+
+/// Rend la tâche relançable à sa sortie, quelle qu'en soit la cause.
+struct TaskExit(ManagedWorkers);
+
+impl Drop for TaskExit {
+    fn drop(&mut self) {
+        self.0.wakeup().finished();
+    }
+}
+
+/// Conduit les tours jusqu'à ce que le pool ne donne plus d'unité à ce contrôleur.
+///
+/// Retourne `false` quand le daemon a fermé ses travaux en processus.
+async fn run_turn(task: &SchedulerTask, workers: &ManagedWorkers) -> bool {
+    if !task.accepting() {
+        return true;
+    }
+    let Some(activity) = task.activity.admit() else {
+        return false;
+    };
+    let activity = Arc::new(activity);
+    let mut admissions = 0_usize;
+    let mut stale = 0_u8;
+    while admissions < MAX_ADMISSIONS_PER_TURN && stale < MAX_STALE_TURNS {
+        if !task.accepting() {
+            break;
+        }
+        let store = Arc::clone(&task.store);
+        let guard = Arc::clone(&activity);
+        let prepared = tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            prepare_turn(&store)
+        })
+        .await;
+        let prepared = match prepared {
+            Ok(Ok(Some(prepared))) => prepared,
+            Ok(Ok(None)) => break,
+            Ok(Err(error)) => {
+                tracing::debug!(
+                    code = %error.error_code(),
+                    reason = ?error.reason_code(),
+                    "Préparation du tour automatique refusée"
+                );
+                break;
+            }
+            Err(error) => {
+                tracing::warn!(%error, "Préparation du tour automatique interrompue");
+                break;
+            }
+        };
+        let step = workers
+            .schedule_with(
+                schedule_prepared_invocations,
+                Arc::clone(&task.store),
+                prepared.pool,
+                prepared.token,
+                prepared.inputs,
+                &task.executable,
+                task.draining.clone(),
+            )
+            .await;
+        match step {
+            Ok(InvocationWorkerStep::Admitted { admission, start }) => {
+                admissions += 1;
+                match start {
+                    Ok(_) => tracing::debug!(
+                        unit = %admission.unit.id(),
+                        "Tour automatique : worker démarré"
+                    ),
+                    Err(error) => {
+                        tracing::warn!(
+                            unit = %admission.unit.id(),
+                            %error,
+                            "Worker d'une invocation admise non démarré ; admission conservée pour réconciliation"
+                        );
+                        break;
+                    }
+                }
+            }
+            Ok(InvocationWorkerStep::Deferred(_)) => break,
+            Err(WorkerLaunchError::Admission(StoreError::RevisionConflict { .. })) => {
+                stale += 1;
+            }
+            Err(error) => {
+                tracing::debug!(%error, "Tour automatique refusé");
+                break;
+            }
+        }
+    }
+    true
+}
+
+/// Entrées exactes d'un tour : jeton courant et comptes des candidats que ce contrôleur peut lancer.
+struct PreparedTurn {
+    pool: PoolId,
+    token: AdmissionSnapshotToken,
+    inputs: ExecutionSchedulingInputs,
+}
+
+/// Prépare les comptes durables de chaque affectation en file.
+///
+/// Une affectation retient une politique à zéro appel : son plan est explicitement vide
+/// et le writer vérifie sa preuve avant le bail. Les autres unités restent sans plan :
+/// ce contrôleur ne les admet pas, leur classe et leur rang sont conservés par la politique.
+fn prepare_turn(store: &UnleashStore) -> Result<Option<PreparedTurn>, StoreError> {
+    let pool = store.global_execution_pool_id()?;
+    let assignments = queued_task_assignments(store)?;
+    if assignments.is_empty() {
+        return Ok(None);
+    }
+    let snapshot = store.execution_admission_snapshot(pool)?;
+    let mut inputs = ExecutionSchedulingInputs::default();
+    for invocation in assignments {
+        inputs
+            .budgets
+            .insert(AdmissionUnit::Invocation(invocation), Vec::new());
+    }
+    Ok(Some(PreparedTurn {
+        pool,
+        token: snapshot.token,
+        inputs,
+    }))
+}
+
+fn queued_task_assignments(
+    store: &UnleashStore,
+) -> Result<BTreeSet<InvocationId>, StoreError> {
+    store.read_snapshot(|db, _| {
+        let mut statement = db.prepare(
+            "SELECT invocation_id FROM invocations
+             WHERE state='queued' AND wait_reason IS NULL AND task_id IS NOT NULL",
+        )?;
+        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+        rows.map(|row| {
+            row?.parse().map_err(|_| {
+                StoreError::InvariantViolation("identité d'invocation illisible".to_owned())
+            })
+        })
+        .collect::<Result<BTreeSet<InvocationId>, StoreError>>()
+    })
 }

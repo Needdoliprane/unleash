@@ -14,11 +14,20 @@ use unleash_store::{AdmissionCommit, AdmissionOutcome, AdmissionSnapshotToken, U
 use crate::execution_scheduler::{ExecutionSchedulingInputs, schedule_invocation_execution};
 use crate::scheduler_wakeup::SchedulerWakeup;
 use crate::worker_launch::{InvocationWorkerStep, WorkerLaunchError, prepare_invocation_worker};
+use unleash_scheduler::Decision;
+use unleash_store::StoreError;
+
+/// Contrôleur des workers d'invocation d'une incarnation du daemon.
+///
+/// Le clone partage le même propriétaire : la tâche du tour automatique retient
+/// le contrôleur pour confier ses admissions aux mêmes tâches suivies.
+#[derive(Clone, Default)]
+pub(crate) struct ManagedWorkers(Arc<WorkerSet>);
 
 #[derive(Default)]
-pub(crate) struct ManagedWorkers {
+struct WorkerSet {
     tasks: Mutex<WorkerTasks>,
-    pub(crate) wakeup: SchedulerWakeup,
+    wakeup: SchedulerWakeup,
 }
 
 #[derive(Default)]
@@ -46,7 +55,20 @@ impl WorkerTasks {
 
 type Started = (EventCursor, OsProcessIdentity);
 
+/// Un tour d'ordonnancement : politique sous le writer puis engagement d'au plus une unité.
+type SchedulingTurn = fn(
+    &UnleashStore,
+    PoolId,
+    AdmissionSnapshotToken,
+    ExecutionSchedulingInputs,
+) -> Result<(AdmissionOutcome, Decision), StoreError>;
+
 impl ManagedWorkers {
+    /// État du réveil automatique du tour d'ordonnancement.
+    pub(crate) const fn wakeup(&self) -> &SchedulerWakeup {
+        &self.0.wakeup
+    }
+
     pub(crate) async fn start(
         &self,
         store: Arc<UnleashStore>,
@@ -73,6 +95,29 @@ impl ManagedWorkers {
         executable: &Path,
         draining: watch::Receiver<bool>,
     ) -> Result<InvocationWorkerStep, WorkerLaunchError> {
+        self.schedule_with(
+            schedule_invocation_execution,
+            store,
+            pool,
+            token,
+            inputs,
+            executable,
+            draining,
+        )
+        .await
+    }
+
+    /// Lance `turn` sous le writer, puis démarre le worker de l'invocation qu'il admet.
+    pub(crate) async fn schedule_with(
+        &self,
+        turn: SchedulingTurn,
+        store: Arc<UnleashStore>,
+        pool: PoolId,
+        token: AdmissionSnapshotToken,
+        inputs: ExecutionSchedulingInputs,
+        executable: &Path,
+        draining: watch::Receiver<bool>,
+    ) -> Result<InvocationWorkerStep, WorkerLaunchError> {
         let gate = draining.clone();
         let executable = executable.to_path_buf();
         self.track(&gate, move |reply| async move {
@@ -82,7 +127,7 @@ impl ManagedWorkers {
             }
             let scheduler_store = Arc::clone(&store);
             let scheduled = tokio::task::spawn_blocking(move || {
-                schedule_invocation_execution(&scheduler_store, pool, token, inputs)
+                turn(&scheduler_store, pool, token, inputs)
             })
             .await;
             let admission = match scheduled {
@@ -123,7 +168,7 @@ impl ManagedWorkers {
         F: Future<Output = Result<(), WorkerLaunchError>> + Send + 'static,
         T: Send + 'static,
     {
-        let mut workers = self.tasks.lock().await;
+        let mut workers = self.0.tasks.lock().await;
         if workers.closed || *draining.borrow() {
             return Err(WorkerLaunchError::Draining);
         }
@@ -141,7 +186,7 @@ impl ManagedWorkers {
 
     /// The coordinator can time this out and then continue waiting on the same tasks.
     pub(crate) async fn close_and_wait(&self) -> bool {
-        let mut workers = self.tasks.lock().await;
+        let mut workers = self.0.tasks.lock().await;
         workers.closed = true;
         while let Some(result) = workers.tasks.join_next().await {
             workers.record(result);
@@ -215,7 +260,7 @@ mod tests {
     async fn timing_out_drain_does_not_discard_an_owned_task() {
         let workers = ManagedWorkers::default();
         let (release, wait) = oneshot::channel();
-        workers.tasks.lock().await.tasks.spawn(async move {
+        workers.0.tasks.lock().await.tasks.spawn(async move {
             wait.await.unwrap();
             Ok(())
         });
@@ -225,7 +270,7 @@ mod tests {
                 .is_err()
         );
         {
-            let state = workers.tasks.lock().await;
+            let state = workers.0.tasks.lock().await;
             assert!(state.closed);
             assert_eq!(state.tasks.len(), 1);
         }
@@ -237,6 +282,7 @@ mod tests {
     async fn unconfirmed_worker_closure_is_retained_on_repeat_drain() {
         let workers = ManagedWorkers::default();
         workers
+            .0
             .tasks
             .lock()
             .await

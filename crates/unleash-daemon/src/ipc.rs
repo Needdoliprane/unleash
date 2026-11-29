@@ -1411,7 +1411,7 @@ async fn handle_command_frame(
             .and_then(|reference| reference.strip_prefix("invocation:"))
             .and_then(|id| id.parse().ok())
         {
-            drop(state.start_invocation_eligibility_observation(invocation, Arc::clone(&permit)));
+            state.start_invocation_eligibility_observation(invocation, Arc::clone(&permit));
         } else {
             tracing::warn!(
                 command_id = %receipt.command_id,

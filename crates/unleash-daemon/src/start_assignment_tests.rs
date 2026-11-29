@@ -1567,6 +1567,26 @@ fn assert_live_worker(start: &WorkerStart) -> unleash_platform::OsProcessIdentit
     identity
 }
 
+/// Await la fin de tout tour automatique déclenché par `trigger`.
+///
+/// Chaque réveil accepté porte exactement un tour : la lecture compare les réveils
+/// envoyés aux tours achevés, sans sommeil ni supposition sur l'ordre des tâches.
+async fn settle_scheduler<T>(
+    daemon: &DaemonHandle,
+    trigger: impl std::future::Future<Output = T>,
+) -> T {
+    let value = trigger.await;
+    let (sent, mut done) = daemon.test_runtime_state().scheduler_progress();
+    tokio::time::timeout(
+        WORKER_START_DEADLINE,
+        done.wait_for(|finished| *finished >= sent),
+    )
+    .await
+    .expect("le tour automatique s'achève")
+    .unwrap();
+    value
+}
+
 // T-F003-005 / AC-F003-005 / REQ-AGENT-005 — Après `AssignTask` et son observation, le daemon
 // déclenche lui-même le tour qui prépare les comptes du candidat exact et lance son worker.
 #[tokio::test]
@@ -1599,9 +1619,11 @@ async fn t_f003_005_assign_task_wakes_the_daemon_turn_and_starts_the_worker_once
     assert_eq!(started.reservations, ["held"]);
     let identity = assert_live_worker(&started);
     let store = Arc::clone(&route.daemon.test_runtime_state().store);
+    let account_store = Arc::clone(&store);
     tokio::task::spawn_blocking(move || {
         use unleash_store::AdmissionUnit;
 
+        let store = account_store;
         let pool = store.global_execution_pool_id().unwrap();
         let snapshot = store.execution_admission_snapshot(pool).unwrap();
         assert_eq!(snapshot.pool.current_occupation, 1);
@@ -1641,6 +1663,14 @@ async fn t_f003_005_assign_task_wakes_the_daemon_turn_and_starts_the_worker_once
         .unwrap();
     assert_eq!(attempts.len(), 1);
     assert_eq!(attempts[0].get("state"), Some(&json!("running")));
+    // Un réveil de plus ne démarre pas un second worker pour la même invocation.
+    let state = route.daemon.test_runtime_state();
+    let again = settle_scheduler(&route.daemon, async move { state.wake_scheduler() }).await;
+    assert_eq!(again, ());
+    let reread = tokio::task::spawn_blocking(move || worker_start(&store, invocation))
+        .await
+        .unwrap();
+    assert_eq!(reread, started);
     drop(route.client);
     let report = route
         .daemon
