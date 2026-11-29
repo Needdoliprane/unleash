@@ -208,7 +208,8 @@ fn t_f010_004_reopens_the_project_integration_candidate() -> TestResult {
     let candidates = [record(observed)?, record(absent)?];
     let [existing, initial] = &candidates;
     assert_ne!(existing.candidate_id, initial.candidate_id);
-    let other_candidate = store.record_prepared_integration_candidate(initial_candidate(&other)?)?;
+    let other_candidate =
+        store.record_prepared_integration_candidate(initial_candidate(&other)?)?;
     store.shutdown()?;
 
     let reopened = UnleashStore::open(config)?;
