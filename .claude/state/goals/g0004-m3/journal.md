@@ -8868,3 +8868,60 @@ le lecteur du verdict et son contrôle writer. Le rejeu causal
 déjà engagé et les deux intervalles de validité restent dans
 les critères de qualification.
 [Rouge métier](../../../evidence/g0004-m3/completion-verdict-revision/red-83b8647.log)
+
+## 29 novembre — Tranche « verdict de clôture F008 » intégrée au jalon
+
+ROOT (session ZCode). `goal/g0004-m3` : `2d372f91` → `42b39952` par
+fast-forward, sept commits de `task/g0004-m3/completion-verdict-
+revision`. La clôture d'une séquence native est refusée (conflit de
+révision) quand le run a avancé après la révision enregistrée du verdict
+(REQ-CONTRACT-006). Témoin `t_f008_006_refuses_native_sequence_completio
+n_when_run_advanced_after_verdict` : rouge réobservé sur `83b86474`
+(`red-83b8647-observe.log`, 101), vert sur `04f25c3e` puis `409283a5` et
+`42b39952` (`qualify-tranche-42b3995.log`, 0 ; Clippy du workspace à 0).
+Remise et journaux : `.claude/evidence/g0004-m3/completion-verdict-
+revision/`.
+
+Revues indépendantes. Spécification et avocat du diable : « intégrer
+sous conditions » (`reviews/review-spec-devil.md`) — le refus s'ancre
+sur la révision enregistrée de l'événement `ContractEvaluated`, aucun
+effet partiel avant la transaction, rejeu idempotent. Standards : «
+intégrer sous conditions » (`reviews/review-standards.md`) — aucun
+constat bloquant. Décision de ROOT : intégrer.
+
+Conditions et leur responsable, pour la réconciliation de M3 sur la
+lignée intégrée
+(`evidence/g0000-v1/plans/20261129/reconciliation-m3.md`) :
+
+1. Sur la tête `42b39952`, `cargo fmt --all`, `cargo doc` et `cargo test
+--workspace` sont `not_run` ; ils sont exécutés par les gates complètes
+de la composition (responsable : l'agent de réconciliation).
+
+2. `crates/unleash-agent-worker/src/skill.rs:233` est mal formaté, hors
+du diff de la tranche (préexistant) : corrigé dans la réconciliation ;
+pas de dérogation.
+
+3. `421e4c83` est un test de caractérisation (rejeu d'une clôture déjà
+engagée), vert dès son écriture : accepté comme tel par ROOT, sur l'avis
+de la revue Spécification ; son pouvoir discriminant est établi par
+lecture seulement.
+
+4. Le journal du jalon s'arrêtait avant le correctif : la présente
+section le tient.
+
+5. Deux rouges préexistants du jalon, reproduits sur `83b86474`
+(`preexistence-83b8647.log`) : `repro_f018_007` (ordre des contrôles de
+restauration, régression réelle depuis `1ff34bfe` : validation du
+répertoire de sauvegarde avant le refus de lignée) et `e2e_m0_surfaces`
+(délai de 10 s atteint trois fois ; le harnais laisse son `unleashd`).
+Les deux sont corrigés côté lignée intégrée (`f7babfc9` sur la lignée M2
+pour l'ordre de restauration ; garde `unleash_testkit::OwnedChild` par
+`046b434f`) : la réconciliation les reprend.
+
+Écart de forme tracé : la rédaction a emprunté le worktree
+`g0006-m5-tui-overview` (nom d'une tâche M5) pour une branche
+`g0004-m3`, contrairement à la règle d'appariement des worktrees ; aucun
+état non commité de la tâche M5 n'a été déplacé. La branche de tâche
+existe aussi sur `origin` à `04f25c3e`, poussée par la session
+précédente, bien que `AGENTS.md` §7 la veuille locale : elle y reste
+comme sauvegarde, sans nouvelle poussée.
