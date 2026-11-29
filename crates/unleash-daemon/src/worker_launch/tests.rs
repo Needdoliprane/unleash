@@ -385,6 +385,24 @@ fn configure_native_skill(skill: &mut Value, profile: &mut Value) {
     *skill = native;
 }
 
+fn configure_native_sequence_skill(skill: &mut Value, profile: &mut Value) {
+    configure_native_skill(skill, profile);
+    let input = json!({
+        "id": "input-shape", "validator": "json_schema", "phase": "input",
+        "severity": "required", "on_unknown": "fail", "parameters": {"target": "input"}
+    });
+    let pin = json!({"id": "input-shape", "sha256": canonical_sha256(&input).unwrap().hex()});
+    skill.pointer_mut("/contract/rules")
+        .and_then(Value::as_array_mut)
+        .expect("pinned completion rule")
+        .insert(0, input);
+    profile
+        .get_mut("required_rules")
+        .and_then(Value::as_array_mut)
+        .expect("pinned completion rule digest")
+        .push(pin);
+}
+
 pub(crate) fn prepare_native_sequence_admission(directory: &Path) -> (Fixture, AdmissionCommit) {
     let boot = current_boot_identity().unwrap();
     let mut config = StoreConfig::new(directory);
@@ -403,11 +421,17 @@ pub(crate) fn prepare_native_sequence_admission(directory: &Path) -> (Fixture, A
     let (fixture, _, _, admission) = prepare_skill_activation(
         config,
         |workflow| {
+            let developer = workflow.pointer("/bindings/developer").unwrap().clone();
+            *workflow.get_mut("bindings").unwrap() = json!({"developer": developer});
+            let expected = canonical_sha256(workflow.pointer("/body/inputs").unwrap()).unwrap();
             workflow_sequence::sequence_at_budget(workflow, 2);
-            *workflow.pointer_mut("/completion/success_when").unwrap() =
-                json!({"op": "exists", "path": "/results/develop/outputs/sha256"});
+            *workflow.pointer_mut("/completion/success_when").unwrap() = json!({
+                "op": "eq", "path": "/results/delivery/outputs/sha256", "value": expected
+            });
+            unleash_harness::ast::decode(&canonicalize_to_vec(workflow).unwrap())
+                .expect("the complete one-child native workflow must decode before publication");
         },
-        configure_native_skill,
+        configure_native_sequence_skill,
     );
     assert_eq!(admission.lease.boot_identity, boot.as_str());
     (fixture, admission)
@@ -463,18 +487,26 @@ fn t_f008_006_refuses_native_sequence_completion_after_run_revision_advances() {
     let owned = read_attempt_state(&store, &binding);
     assert_eq!(owned.attempt, "running");
     assert_eq!(owned.reservation, "held");
+    let mut advanced_run = None;
     let result = store.finish_native_sequence(
         preparation,
         (start, identity),
         completion,
         exit,
         |definition, candidate| {
-            let done = super::sequence::evaluate_done(definition, candidate)?;
+            let done = super::sequence::evaluate_done(definition, candidate)
+                .expect("evaluate the pinned guard against the actual worker output");
             assert_eq!(done, GuardTruth::True);
             advance_running_fixture_revision(&store, advance);
+            advanced_run = Some(store.get_run_snapshot(run, project, None).unwrap().value);
             Ok(done)
         },
     );
+    let Some(advanced) = advanced_run else {
+        panic!("the recorded pass must reach the guard and its concurrent write: {result:?}");
+    };
+    assert_eq!(advanced.state, "running");
+    assert_eq!(advanced.revision, before.value.revision + 1);
     let Err(StoreError::RevisionConflict {
         current_revision,
         expected_revision,
@@ -850,9 +882,11 @@ fn evaluate_fixture_entry_contract(
         evidence.skill,
         rules,
     )?);
-    assert_eq!(rules.len(), 1);
-    let rule = rules.first().unwrap();
-    assert_eq!(rule.get("phase"), Some(&json!("input")));
+    let mut inputs = rules
+        .iter()
+        .filter(|rule| rule.get("phase").and_then(Value::as_str) == Some("input"));
+    let rule = inputs.next().expect("one pinned input rule");
+    assert!(inputs.next().is_none(), "the fixture has one input rule");
     let validator = rule.get("validator").and_then(Value::as_str).unwrap();
     let result = evaluate_schema_rule(
         validator,
