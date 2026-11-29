@@ -7,9 +7,10 @@
     clippy::indexing_slicing
 )]
 use super::SqliteBrokerJournal;
+use crate::git_ref_adoption::{apply_adoption_ref_cas, tests::GitFixture};
 use rusqlite::OptionalExtension;
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -18,17 +19,19 @@ use std::time::Duration;
 use unleash_action_broker::{
     ActionBroker, ActionBrokerError, ActionExecutionFailure, ActionExecutionResult,
     ActionExecutorPort, ActionIntent, ActionProvenance, ActionReceipt, ActionSubject,
-    AuthorityLayer, AuthorizationDecision, AuthorizationOutcome, BoxFuture, BrokerConfig,
-    BrokerJournalEntry, BrokerJournalError, BrokerJournalPort, EffectiveAuthority, EffectsClass,
-    IsolationMode, IsolationRequirements, LocalAuthorityFallbackPolicy, NormalizedResourceRef,
-    ResolvedSecret, ScopeKind, compute_effective_authority,
+    AuthorityLayer, AuthorizationDecision, AuthorizationOutcome, BoxFuture, BrokerAuditEvent,
+    BrokerConfig, BrokerJournalEntry, BrokerJournalError, BrokerJournalPort, EffectiveAuthority,
+    EffectsClass, IsolationMode, IsolationRequirements, LocalAuthorityFallbackPolicy,
+    NormalizedResourceRef, ResolvedSecret, ScopeKind, compute_effective_authority,
 };
 use unleash_domain::{
     ActionId, ActionState, ActorId, AuthorityGeneration, CommandId, DataLocality, DispatchId,
     Fence, IdGeneratorPort, LeaseId, LineageFence, ModelPolicy, ReceiptId, ReconcileStrategy,
     RequestId, Revision, Sha256Digest, TimestampMs,
 };
-use unleash_protocol::{CommandEnvelope, ProtocolVersion, ReceiptState};
+use unleash_protocol::{
+    CommandEnvelope, ErrorCode, ProtocolVersion, ReasonCode, ReceiptState, worktrees::GitObjectId,
+};
 use unleash_store::{
     AcquireLeaseRequest, AggregateKind, BrokerPhaseRequest, CallerAuthority, CallerRole,
     CommandMutation, CommitCommandRequest, ResourceLeaseRecord, SettingsPatch, SettingsScopeKind,
@@ -592,14 +595,25 @@ struct GitJournalFixture {
 }
 
 async fn open_git_journal_fixture(root: &Path, seed: u64) -> GitJournalFixture {
-    let repo = root.join("synthetic-repository");
+    open_git_journal_fixture_with_repo(root, seed, None).await
+}
+
+async fn open_git_journal_fixture_with_repo(
+    root: &Path,
+    seed: u64,
+    repo: Option<PathBuf>,
+) -> GitJournalFixture {
+    let synthetic_repo = root.join("synthetic-repository");
     let clock = Arc::new(ManualClock::default());
     let ids = Arc::new(DeterministicIdGenerator::new(seed));
     let mut config = StoreConfig::new(root);
     config.clock = clock.clone();
     config.id_generator = ids.clone();
     let (store, fence, cause_receipt, repo) = tokio::task::spawn_blocking(move || {
-        std::fs::create_dir(&repo).unwrap();
+        let repo = repo.unwrap_or_else(|| {
+            std::fs::create_dir(&synthetic_repo).unwrap();
+            synthetic_repo
+        });
         let store = UnleashStore::open(config).unwrap();
         let row = store.daemon_state().unwrap();
         let fence = LineageFence::new(row.authority_generation, row.daemon_epoch, Fence::ZERO);
@@ -765,7 +779,7 @@ fn t_f010_006_dispatch_requires_current_ref_lease() {
         .unwrap()
         .restart_same_lineage()
         .unwrap();
-    assert_reopened_ref_dispatch(&reopened, released_action, &lease, &receipt);
+    assert_reopened_ref_dispatch(&reopened, Some(released_action), &lease, &receipt);
 }
 
 // T-F010-006 / REQ-GIT-005, REQ-GIT-006. Le fence reste courant à la borne du bail.
@@ -968,15 +982,16 @@ async fn dispatch_after_ref_lease_reassignment(
 
 fn assert_reopened_ref_dispatch(
     store: &UnleashStore,
-    released_action: ActionId,
+    released_action: Option<ActionId>,
     lease: &ResourceLeaseRecord,
     receipt: &ActionReceipt,
-) {
+) -> serde_json::Value {
     let current = store
         .inspect_broker_action(receipt.action_id)
         .unwrap()
         .unwrap();
-    assert_eq!(current.state, ActionState::ObservedSuccess);
+    assert_eq!(current.state, receipt.state);
+    assert_eq!(current.dispatch_id, Some(receipt.dispatch_id));
     assert_eq!(current.fence, git_lease_fence(lease));
     let rows = store
         .read_snapshot(|conn, _| {
@@ -988,7 +1003,10 @@ fn assert_reopened_ref_dispatch(
                  WHERE a.action_id IN (?1,?2)",
             )?;
             let rows = query.query_map(
-                [released_action.to_string(), receipt.action_id.to_string()],
+                [
+                    released_action.map(|id| id.to_string()),
+                    Some(receipt.action_id.to_string()),
+                ],
                 |row| {
                     Ok((
                         row.get::<_, String>(0)?,
@@ -1002,7 +1020,7 @@ fn assert_reopened_ref_dispatch(
         })
         .unwrap();
     let [(action_id, lease_id, dispatch_id, observation)] = rows.as_slice() else {
-        panic!("zéro dispatch pour A et un dispatch avec observation pour B attendus");
+        panic!("un seul dispatch durable avec son observation est attendu");
     };
     assert_eq!(action_id, &receipt.action_id.to_string());
     assert_eq!(lease_id.as_ref(), Some(&lease.lease_id.to_string()));
@@ -1012,6 +1030,220 @@ fn assert_reopened_ref_dispatch(
         phase.pointer("/phase/receipt"),
         Some(&serde_json::json!(receipt))
     );
+    phase
+}
+
+struct GitTargetMovedExecutor {
+    store: Arc<UnleashStore>,
+    repo: PathBuf,
+    old_oid: GitObjectId,
+    new_oid: GitObjectId,
+}
+
+impl GitTargetMovedExecutor {
+    fn payload_digest(&self) -> Sha256Digest {
+        let payload = serde_json::json!({
+            "ref": GIT_TARGET,
+            "old_oid": self.old_oid,
+            "new_oid": self.new_oid,
+        });
+        ActionIntent::compute_payload_digest(&payload).unwrap()
+    }
+}
+
+impl ActionExecutorPort for GitTargetMovedExecutor {
+    fn execute_action<'a>(
+        &'a self,
+        dispatch_id: DispatchId,
+        intent: &'a ActionIntent,
+        decision: &'a AuthorizationDecision,
+        secrets: &'a [ResolvedSecret],
+    ) -> BoxFuture<'a, Result<ActionExecutionResult, ActionExecutionFailure>> {
+        Box::pin(async move {
+            let [NormalizedResourceRef::GitRef { repo, ref_name }] =
+                intent.resource_refs.as_slice()
+            else {
+                panic!("une seule ref Git doit être autorisée");
+            };
+            assert_eq!(repo, &self.repo);
+            assert_eq!(ref_name, GIT_TARGET);
+            assert_eq!(intent.verb, GIT_VERB);
+            assert_eq!(intent.effects_class, EffectsClass::GitLocalWrite);
+            assert_eq!(intent.payload_digest, self.payload_digest());
+            assert_eq!(decision.payload_digest, intent.payload_digest);
+            assert_eq!(decision.action_id, intent.action_id);
+            assert!(secrets.is_empty());
+
+            let store = Arc::clone(&self.store);
+            let action_id = intent.action_id;
+            let committed =
+                tokio::task::spawn_blocking(move || store.inspect_broker_action(action_id))
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(committed.state, ActionState::Dispatching);
+            assert_eq!(committed.dispatch_id, Some(dispatch_id));
+            assert_eq!(committed.fence, intent.lineage_fence);
+
+            let error = apply_adoption_ref_cas(repo, ref_name, &self.old_oid, &self.new_oid)
+                .await
+                .expect_err("le CAS Git sur l'ancien OID doit refuser");
+            assert_eq!(error.code, ErrorCode::RevisionConflict);
+            assert_eq!(error.reason_code, Some(ReasonCode::TargetMoved));
+            Err(ActionExecutionFailure::ConfirmedFailureNoEffect {
+                dispatch_id,
+                reason: ReasonCode::TargetMoved.as_str().to_owned(),
+            })
+        })
+    }
+}
+
+// T-F010-006 / REQ-GIT-006. Un CAS périmé conserve la ref et son motif de refus.
+#[test]
+fn t_f010_006_records_git_target_moved_without_overwriting_it() {
+    let dir = local_test_dir("f010-git-target-moved").unwrap();
+    let fixture;
+    let (lease, receipt) = {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let git = runtime
+            .block_on(GitFixture::initialize("workspace"))
+            .unwrap();
+        fixture = runtime.block_on(open_git_journal_fixture_with_repo(
+            dir.path(),
+            0xf010_0026,
+            Some(git.path().to_path_buf()),
+        ));
+        runtime.block_on(dispatch_against_moved_git_ref(&fixture, &git))
+    };
+    let reopened = Arc::try_unwrap(fixture.store)
+        .unwrap()
+        .restart_same_lineage()
+        .unwrap();
+    let phase = assert_reopened_ref_dispatch(&reopened, None, &lease, &receipt);
+    assert_eq!(
+        phase
+            .pointer("/phase/reason")
+            .and_then(serde_json::Value::as_str),
+        Some("TARGET_MOVED")
+    );
+}
+
+async fn dispatch_against_moved_git_ref(
+    fixture: &GitJournalFixture,
+    git: &GitFixture,
+) -> (ResourceLeaseRecord, ActionReceipt) {
+    let old_oid = git.oid("HEAD").await.unwrap();
+    let new_oid = git
+        .commit_after(&old_oid, "adoption proposal")
+        .await
+        .unwrap();
+    let moved_oid = git
+        .commit_after(&old_oid, "external advancement")
+        .await
+        .unwrap();
+    assert_ne!(new_oid, moved_oid);
+    git.git(&["update-ref", "--no-deref", GIT_TARGET, &old_oid.hex])
+        .await
+        .unwrap();
+    assert_eq!(git.oid(GIT_TARGET).await.unwrap(), old_oid);
+    assert_eq!(
+        git.git(&["symbolic-ref", "HEAD"]).await.unwrap(),
+        "refs/heads/workspace"
+    );
+
+    let executor = GitTargetMovedExecutor {
+        store: Arc::clone(&fixture.store),
+        repo: tokio::fs::canonicalize(git.path()).await.unwrap(),
+        old_oid,
+        new_oid,
+    };
+    let mut intent = fixture.intent.clone();
+    intent.payload_digest = executor.payload_digest();
+    let lease = acquire_git_fixture_lease(&fixture.store, &intent, None, 60_000).await;
+    let fence = git_lease_fence(&lease);
+    intent.lineage_fence = fence;
+    let broker = fixture.broker(
+        fence,
+        Arc::new(BrokerExecutionSpy::new()),
+        Arc::new(SqliteBrokerJournal::for_store_test(Arc::clone(
+            &fixture.store,
+        ))),
+    );
+    let AuthorizationOutcome::Authorized(decision) = broker
+        .authorize_action(intent, &fixture.authority)
+        .await
+        .unwrap()
+    else {
+        panic!("autorisation de la fixture Git attendue");
+    };
+
+    git.git(&[
+        "update-ref",
+        "--no-deref",
+        GIT_TARGET,
+        &moved_oid.hex,
+        &executor.old_oid.hex,
+    ])
+    .await
+    .unwrap();
+    assert_eq!(git.oid(GIT_TARGET).await.unwrap(), moved_oid);
+    let checkout = git.checkout_bytes().await.unwrap();
+
+    let result = broker
+        .execute_authorized(
+            decision.action_id,
+            &decision.decision_ref,
+            fence,
+            &fixture.authority,
+            &executor,
+            &SecretResolutionSpy::in_memory(),
+        )
+        .await;
+
+    assert_eq!(git.oid(GIT_TARGET).await.unwrap(), moved_oid);
+    assert_eq!(git.oid("HEAD").await.unwrap(), executor.old_oid);
+    assert_eq!(git.checkout_bytes().await.unwrap(), checkout);
+    assert!(
+        matches!(
+            &result,
+            Err(ActionBrokerError::ContractViolation {
+                reason,
+                terminal_immutable: false,
+            }) if reason == "TARGET_MOVED"
+        ),
+        "le refus durable TARGET_MOVED est attendu : {result:?}"
+    );
+    let dispatch_id = broker
+        .audit_events()
+        .into_iter()
+        .find_map(|event| match event {
+            BrokerAuditEvent::ActionDispatchCommitted {
+                action_id,
+                dispatch_id,
+                decision_ref,
+            } if action_id == decision.action_id && decision_ref == decision.decision_ref => {
+                Some(dispatch_id)
+            }
+            _ => None,
+        })
+        .expect("dispatch engagé pour la décision de publication");
+    let expected = ActionReceipt {
+        evaluation_id: decision.evaluation_id,
+        action_id: decision.action_id,
+        dispatch_id,
+        decision_ref: decision.decision_ref,
+        state: ActionState::ObservedFailure,
+        output_digest: None,
+        enforcement_refs: Vec::new(),
+        remote_audit_ref: None,
+        remote_audit_unavailable: false,
+        observed_at_ms: TimestampMs::new(fixture.clock.utc_ms()),
+    };
+    (lease, expected)
 }
 
 #[tokio::test]

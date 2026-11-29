@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! T-F010-006 — préconditions d’adoption sur un dépôt Git local de fixture.
 
-use std::{env, error::Error, fs, time::Duration};
+use std::{env, error::Error, fs, path::Path, time::Duration};
 
 use tempfile::TempDir;
 use tokio::process::Command;
@@ -24,13 +24,13 @@ const CHECKOUT_PATHS: [&str; 4] = [
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
-struct GitFixture {
+pub(crate) struct GitFixture {
     repo: TempDir,
     template: TempDir,
 }
 
 impl GitFixture {
-    async fn initialize(initial_branch: &str) -> TestResult<Self> {
+    pub(crate) async fn initialize(initial_branch: &str) -> TestResult<Self> {
         let fixture = Self {
             repo: local_test_dir("f010-adopt-repo")?,
             template: local_test_dir("f010-adopt-tmpl")?,
@@ -45,7 +45,19 @@ impl GitFixture {
         Ok(fixture)
     }
 
-    async fn git(&self, args: &[&str]) -> TestResult<String> {
+    pub(crate) fn path(&self) -> &Path {
+        self.repo.path()
+    }
+
+    pub(crate) async fn checkout_bytes(&self) -> std::io::Result<[Vec<u8>; 3]> {
+        Ok([
+            tokio::fs::read(self.path().join(".git/HEAD")).await?,
+            tokio::fs::read(self.path().join(".git/index")).await?,
+            tokio::fs::read(self.path().join(TRACKED)).await?,
+        ])
+    }
+
+    pub(crate) async fn git(&self, args: &[&str]) -> TestResult<String> {
         let mut command = Command::new("git");
         command
             .current_dir(self.repo.path())
@@ -76,12 +88,16 @@ impl GitFixture {
         Ok(String::from_utf8(output.stdout)?.trim().to_owned())
     }
 
-    async fn oid(&self, reference: &str) -> TestResult<GitObjectId> {
+    pub(crate) async fn oid(&self, reference: &str) -> TestResult<GitObjectId> {
         let hex = self.git(&["rev-parse", "--verify", reference]).await?;
         Ok(GitObjectId::parse(GitObjectFormat::Sha1, &hex)?)
     }
 
-    async fn commit_after(&self, parent: &GitObjectId, message: &str) -> TestResult<GitObjectId> {
+    pub(crate) async fn commit_after(
+        &self,
+        parent: &GitObjectId,
+        message: &str,
+    ) -> TestResult<GitObjectId> {
         let tree = self.git(&["rev-parse", "--verify", "HEAD^{tree}"]).await?;
         let hex = self
             .git(&["commit-tree", &tree, "-p", &parent.hex, "-m", message])
