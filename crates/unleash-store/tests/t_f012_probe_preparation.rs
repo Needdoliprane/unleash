@@ -27,8 +27,8 @@ use unleash_store::{
     BudgetAccountCharge, BudgetReservationRequest, BudgetScopeType, CallerAuthority, CallerRole,
     CommandMutation, CommitOutcome, CutpointObserver, NoopCutpointObserver, PolicyIsolationMode,
     PreparedProviderProbe, PricingCheckStatus, ProviderProbeMandateChange,
-    ProviderProbeMandateIssue, StoreConfig, StoreCutpoint, StoreError, UnleashStore,
-    WriteCriticality,
+    ProviderProbeMandateIssue, ProviderProfileConfiguration, StoreConfig, StoreCutpoint,
+    StoreError, UnleashStore, WriteCriticality,
 };
 use unleash_testkit::{DeterministicIdGenerator, ManualClock, local_test_dir};
 use uuid::Uuid;
@@ -780,29 +780,79 @@ fn t_f012_009_changed_profile_cannot_become_a_new_admission() {
 
 #[test]
 // T-F012-009 / AC-F012-009 / REQ-MODEL-009 : seconde ligne de défense. Le schéma interdit la
-// modification d'un profil configuré (`configured_provider_profile_immutable`) et le catalogue
-// est vérifié à l'ouverture. Si la ligne durable diverge malgré tout de l'instantané figé, le
-// writer la refuse au rejeu du placement comme à l'admission.
+// modification d'un profil configuré et le catalogue est vérifié à l'ouverture. On retire ce
+// déclencheur dans la seule base du test et l'on remplace la ligne durable par un contenu
+// cohérent, tiré d'une version tarifiée du même modèle, mais différent de l'instantané figé.
+// Le writer la refuse au rejeu du placement (digest figé par le mandat) comme à l'admission
+// (profil figé relu), avec leur message exact.
 fn t_f012_009_divergent_durable_profile_is_refused_before_any_new_admission() {
     let (store, _config, pool, _directory) = fixture(Arc::new(NoopCutpointObserver), None);
     let caller = caller();
     let mandate = mandate(&store, &caller);
     let (command, record) = prepare(&store, &caller, None, mandate, PROBE);
-    let reference = record.context.profile.profile_version_ref.clone();
     place(&store, &caller, &command, &record);
-    // On retire la garde du schéma dans cette seule base de test : la ligne durable diverge.
+    configure_remote_profile(&store);
+    // Version tarifiée du même modèle : contenu et colonnes tarifaires cohérents entre eux.
+    let json: String = store
+        .read_snapshot(|conn, _| {
+            Ok(conn.query_row(
+                "SELECT config_json FROM provider_profiles
+                 WHERE profile_id=?1 AND profile_version=2",
+                [PROFILE.to_string()],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap();
+    let mut replacement: ProviderProfileConfiguration = serde_json::from_str(&json).unwrap();
+    replacement.profile_version = 1;
+    let digest = publish(&store, &replacement).to_string();
+    let document = serde_json::to_string(&replacement).unwrap();
+    let columns: (String, String, String, Option<i64>, String, String) = store
+        .read_snapshot(|conn, _| {
+            Ok(conn.query_row(
+                "SELECT provider_id,locality,pricing_version,price_valid_until_ms,
+                        source_kind,pricing_stale_policy
+                 FROM provider_profiles WHERE profile_id=?1 AND profile_version=2",
+                [PROFILE.to_string()],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
+            )?)
+        })
+        .unwrap();
+    let (provider, locality, pricing, until, source, stale) = columns;
     store
         .execute_in_writer_tx(WriteCriticality::Critical, move |tx, _| {
             tx.execute_batch("DROP TRIGGER configured_provider_profile_immutable")?;
             tx.execute(
-                "UPDATE provider_profiles SET pricing_version='changed-price@2' WHERE profile_version_ref=?1",
-                [reference],
+                "UPDATE provider_profiles
+                 SET provider_id=?2,locality=?3,pricing_version=?4,price_valid_until_ms=?5,
+                     source_kind=?6,pricing_stale_policy=?7,config_json=?8,config_digest=?9,
+                     config_object_hash=?9
+                 WHERE profile_id=?1 AND profile_version=1",
+                rusqlite::params![
+                    PROFILE.to_string(),
+                    provider,
+                    locality,
+                    pricing,
+                    until,
+                    source,
+                    stale,
+                    document,
+                    digest
+                ],
             )?;
             Ok(())
         })
         .unwrap();
-    let divergent = "profil du probe changé depuis préparation";
-    // Le rejeu du placement relit le profil figé.
+    // Rejeu du placement : le mandat a figé le digest de la configuration d'origine.
     let fact = generation_fixture::generation_placement_observation(&store, &record);
     let refused = store.adopt_provider_generation_placement(
         &command,
@@ -810,16 +860,16 @@ fn t_f012_009_divergent_durable_profile_is_refused_before_any_new_admission() {
         generation_fixture::publish_generation_placement(&store, &fact),
     );
     assert!(
-        matches!(&refused, Err(StoreError::InvalidArgument { reason: None, message }) if message.as_str() == divergent),
+        matches!(&refused, Err(StoreError::NotFound(_))),
         "{refused:?}"
     );
-    // L'écrivain d'admission la relit aussi, avant même la preuve de placement.
+    // Admission : l'écrivain relit le profil figé avant même la preuve de placement.
     let ready = pose_outside_eligibility(&store, pool, &record);
     let denied = store.commit_execution_admission(pool, ready, move |_| {
         Ok(generation_fixture::admit(AdmissionUnit::Probe(PROBE)))
     });
     assert!(
-        matches!(&denied, Err(StoreError::InvalidArgument { reason: None, message }) if message.as_str() == divergent),
+        matches!(&denied, Err(StoreError::InvalidArgument { reason: None, message }) if message.as_str() == "profil du probe changé depuis préparation"),
         "{denied:?}"
     );
     assert_eq!(counts(&store), (1, 1, 1, 1, 0, 0));
