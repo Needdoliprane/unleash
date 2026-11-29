@@ -32,6 +32,7 @@ type PlaceGeneration = Box<
             &UnleashStore,
             &CommandEnvelope,
             &CallerAuthority,
+            Option<Uuid>,
         ) -> Result<Option<(Uuid, GenerationExchange)>, StoreError>
         + Send,
 >;
@@ -167,13 +168,26 @@ async fn run_start_job(
     let actor = caller.clone();
     let placed = tokio::task::spawn_blocking(move || {
         let _activity = writer_activity;
-        place(&store, &request, &actor)
+        let Some((staged, evaluation)) =
+            store.read_managed_generation_placement(&request, &actor)?
+        else {
+            return Ok(None);
+        };
+        let Some((evidence, exchange)) = place(&store, &request, &actor, staged)? else {
+            return Ok(None);
+        };
+        if staged.is_some_and(|retained| retained != evidence) {
+            return Err(StoreError::EvidenceUnavailable(
+                "placement de génération différent du placement engagé".into(),
+            ));
+        }
+        Ok(Some(((evidence, evaluation), exchange)))
     })
     .await??;
-    let Some((evidence, exchange)) = placed else {
+    let Some((placement, exchange)) = placed else {
         return Ok(());
     };
-    continue_staged_generation(state, command, caller, activity, evidence, exchange).await
+    continue_staged_generation(state, command, caller, activity, placement, exchange).await
 }
 
 #[cfg(test)]

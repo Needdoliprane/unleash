@@ -249,7 +249,7 @@ fn authorizing_unavailable() -> StoreError {
     unavailable("phase Authorizing du probe managé indisponible ou divergente")
 }
 
-fn read_original_intent(
+pub(super) fn read_original_intent(
     tx: &Transaction<'_>,
     daemon: &DaemonStateRow,
     action: &BrokerActionSnapshot,
@@ -266,7 +266,9 @@ fn read_original_intent(
              JOIN broker_evaluations e USING(action_id)
              WHERE i.action_id=?1 AND e.evaluation_id=?2 AND e.ordinal=1
                AND e.state='authorizing' AND e.previous_evaluation_id IS NULL
-               AND NOT EXISTS(SELECT 1 FROM action_dispatches d WHERE d.action_id=i.action_id)",
+               AND NOT EXISTS(SELECT 1 FROM action_dispatches d WHERE d.action_id=i.action_id)
+               AND NOT EXISTS(SELECT 1 FROM broker_phase_records p WHERE p.action_id=i.action_id
+                   AND (p.phase_key='dispatch' OR p.phase_key LIKE 'observation:%'))",
             params![
                 action.action_id.to_string(),
                 action.evaluation_id.to_string()

@@ -52,9 +52,10 @@ pub(super) async fn continue_staged_generation(
     command: &CommandEnvelope,
     caller: &CallerAuthority,
     activity: &Arc<BrokerActivityGuard>,
-    evidence: Uuid,
+    placement: (Uuid, BrokerEvaluation),
     exchange: GenerationExchange,
 ) -> Result<(), GenerationDecisionError> {
+    let (evidence, evaluation) = placement;
     let store = Arc::clone(&state.store);
     let writer_activity = Arc::clone(activity);
     let command = command.clone();
@@ -73,6 +74,11 @@ pub(super) async fn continue_staged_generation(
     let writer = tokio::task::spawn_blocking(move || {
         let _activity = reader_activity;
         let original = store.read_managed_generation_authorizing(&admission)?;
+        if original.evaluation() != evaluation {
+            return Err(StoreError::EvidenceUnavailable(
+                "évaluation de génération différente du placement engagé".into(),
+            ));
+        }
         Ok::<_, StoreError>(GenerationWriter {
             original,
             admission,

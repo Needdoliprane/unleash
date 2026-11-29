@@ -233,7 +233,10 @@ fn run_start_job_with_fixture(
         command,
         &fixture.caller,
         &activity,
-        Some(Box::new(move |store, command, caller| {
+        Some(Box::new(move |store, command, caller, staged| {
+            if let Some(evidence) = staged {
+                return Ok(Some((evidence, transport)));
+            }
             if store.read_waiting_managed_generation(command, caller)?.is_none() {
                 return Ok(None);
             }
