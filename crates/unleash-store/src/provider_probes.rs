@@ -36,7 +36,7 @@ use crate as fixture_store;
     dead_code,
     reason = "Fixture incluse par chemin : seuls les cas du writer sont exercés dans le test de la crate"
 )]
-#[path = "../../tests/support/provider_probe_generation_fixture.rs"]
+#[path = "../tests/support/provider_probe_generation_fixture.rs"]
 pub(crate) mod generation_fixture;
 
 #[cfg(test)]
