@@ -1000,3 +1000,43 @@ fn t_f003_009_budget_failure_rolls_back_attempt_lease_capacity_and_deficit() {
         MicrosAmount::new(2)
     );
 }
+
+
+// T-F003-005 — Un document d'invocation illisible ne bloque pas les autres unités.
+#[test]
+fn t_f003_005_unreadable_bundle_does_not_block_other_units() {
+    let dir = local_test_dir("f003-unreadable-bundle").unwrap();
+    let store = UnleashStore::open(StoreConfig::new(dir.path())).unwrap();
+    let object = seed(&store, false);
+    store
+        .execute_in_writer_tx(WriteCriticality::Normal, move |tx, _| {
+            let invocation = InvocationId::from_u128(1).to_string();
+            // Le banc conserve également une observation textuelle. Simuler une entrée
+            // incomplète dont le document pointe sur cet objet au lieu d'un bundle JSON.
+            tx.execute(
+                "INSERT INTO effective_bundles
+                    (bundle_hash,schema_version,role_version_id,requested_model_profile_version_id,
+                     allowed_model_policy_hash,initial_context_manifest_id,scope_id,scope_revision,
+                     content_object_hash)
+                 SELECT ?1,schema_version,role_version_id,requested_model_profile_version_id,
+                        allowed_model_policy_hash,initial_context_manifest_id,scope_id,scope_revision,
+                        ?1 FROM effective_bundles WHERE bundle_hash=?2",
+                rusqlite::params![object.to_string(), invocation],
+            )?;
+            tx.execute(
+                "UPDATE invocations SET effective_bundle_hash=?1 WHERE invocation_id=?2",
+                rusqlite::params![object.to_string(), invocation],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let snapshot = store.execution_admission_snapshot(POOL).unwrap();
+    let queued: Vec<_> = snapshot.queued.iter().map(|candidate| candidate.unit).collect();
+    assert!(!queued.contains(&unit(1)));
+    assert!(queued.contains(&unit(2)));
+    assert!(queued.contains(&unit(5)));
+    let commit = admit(&store, object, 2);
+    assert_eq!(commit.unit, unit(2));
+    assert_eq!(store.execution_pool_state(POOL).unwrap().current_occupation, 1);
+}
