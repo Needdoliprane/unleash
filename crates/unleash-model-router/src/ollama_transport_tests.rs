@@ -8,12 +8,18 @@
 use std::error::Error;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex, OnceLock,
+    atomic::{AtomicUsize, Ordering},
+};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
-use unleash_action_broker::{ActionState, BoxFuture, BrokerAuditEvent, EffectsClass};
-use unleash_domain::{ClockPort, ModelPolicy, Sha256Digest, TimestampMs};
+use unleash_action_broker::{
+    ActionBrokerError, ActionState, AuthorizationDecision, BoxFuture, BrokerAuditEvent, EffectsClass,
+    NormalizedResourceRef,
+};
+use unleash_domain::{ClockPort, DispatchId, ModelPolicy, Sha256Digest, TimestampMs};
 use unleash_platform::{BootIdentity, IdentityBackend, OsProcessIdentity, StartIdentity};
 use unleash_protocol::provider_probe::OllamaChatPlacement;
 use unleash_testkit::{ManualClock, ManualClockTimer};
@@ -95,6 +101,33 @@ fn ok(body: &str) -> Vec<u8> {
 /// Fraîcheur publiée par le writer pour un placement géré.
 #[derive(Clone, Copy)]
 struct Freshness(u64);
+
+struct PlacementExpiryAtDispatch {
+    clock: Arc<ManualClock>,
+    committed_dispatches: Arc<AtomicUsize>,
+    advanced: OnceLock<()>,
+}
+
+impl ClockPort for PlacementExpiryAtDispatch {
+    fn now_ms(&self) -> TimestampMs {
+        // The shared journal counts the marker before the broker calls the executor.
+        if self.committed_dispatches.load(Ordering::SeqCst) != 0 {
+            self.advanced.get_or_init(|| self.clock.advance_ms(CONNECT_MS));
+        }
+        self.clock.now_ms()
+    }
+}
+
+fn managed_fixture_process() -> Result<OsProcessIdentity, TestError> {
+    Ok(OsProcessIdentity {
+        pid: 301,
+        pgid: 301,
+        owner_uid: 501,
+        boot_identity: BootIdentity::new("fixture-boot")?,
+        start_identity: StartIdentity::new("fixture-start")?,
+        backend: IdentityBackend::LinuxProcfs,
+    })
+}
 
 fn admitted_request(
     process: OsProcessIdentity,
@@ -317,16 +350,8 @@ async fn t_f012_015_managed_probe_transfers_the_admitted_body_once() -> TestResu
         verb,
         ModelPolicy::AllowedBounded,
     ));
-    let process = OsProcessIdentity {
-        pid: 301,
-        pgid: 301,
-        owner_uid: 501,
-        boot_identity: BootIdentity::new("fixture-boot")?,
-        start_identity: StartIdentity::new("fixture-start")?,
-        backend: IdentityBackend::LinuxProcfs,
-    };
     let (request, body) = admitted_request(
-        process,
+        managed_fixture_process()?,
         harness.clock.now_ms(),
         Freshness(CONNECT_MS),
         LIMITS,
@@ -409,6 +434,164 @@ async fn t_f012_015_managed_probe_transfers_the_admitted_body_once() -> TestResu
     );
     assert_eq!(Some(native.outcome_digest), receipt.output_digest);
     Ok(())
+}
+
+// T-F012-007 / AC-F012-007 / REQ-MODEL-007
+#[tokio::test]
+async fn t_f012_007_expired_managed_placement_reaches_permit_refusal() -> TestResult {
+    assert_managed_pre_exchange_refusal(ManagedPreExchange::DivergentEndpoint).await?;
+    assert_managed_pre_exchange_refusal(ManagedPreExchange::ExpiredPlacement).await
+}
+
+#[derive(Clone, Copy)]
+enum ManagedPreExchange {
+    DivergentEndpoint,
+    ExpiredPlacement,
+}
+
+impl ManagedPreExchange {
+    fn broker_resources(
+        self,
+        request: &FrozenOllamaChatRequest,
+    ) -> Result<Vec<NormalizedResourceRef>, TestError> {
+        let mut resources = request.resources();
+        if matches!(self, Self::DivergentEndpoint) {
+            let [_, NormalizedResourceRef::NetworkEndpoint { port, .. }] =
+                resources.as_mut_slice()
+            else {
+                return Err("expected the model and its endpoint".into());
+            };
+            *port = Some(11435);
+        }
+        Ok(resources)
+    }
+}
+
+async fn assert_managed_pre_exchange_refusal(case: ManagedPreExchange) -> TestResult {
+    let verb = "model.provider_probe";
+    let harness = Harness::with_authority(authority_for(
+        EffectsClass::ModelDispatch,
+        verb,
+        ModelPolicy::AllowedBounded,
+    ));
+    let initial = harness.clock.now_ms();
+    let expiry = TimestampMs::new(initial.as_i64() + i64::try_from(CONNECT_MS)?);
+    let (request, body) = admitted_request(
+        managed_fixture_process()?,
+        initial,
+        Freshness(CONNECT_MS),
+        LIMITS,
+    )?;
+    let transport_digest = request.payload_digest();
+    let (action, decision) = harness
+        .authorize_effect(
+            verb,
+            EffectsClass::ModelDispatch,
+            case.broker_resources(&request)?,
+            Sha256Digest::from_bytes(&body),
+        )
+        .await?;
+    let clock: Arc<dyn ClockPort> = match case {
+        ManagedPreExchange::DivergentEndpoint => harness.clock.clone(),
+        ManagedPreExchange::ExpiredPlacement => Arc::new(PlacementExpiryAtDispatch {
+            clock: Arc::clone(&harness.clock),
+            committed_dispatches: Arc::clone(&harness.dispatches),
+            advanced: OnceLock::new(),
+        }),
+    };
+    let dispatch = BrokerDispatch {
+        broker: &harness.broker,
+        action,
+        decision: &decision.decision_ref,
+        fence: harness.fence,
+        authority: &harness.authority,
+        clock: Arc::clone(&clock),
+        secrets: &harness.secrets,
+    };
+    let channel_opens = Arc::new(AtomicUsize::new(0));
+    let opens = Arc::clone(&channel_opens);
+    let channel = Box::pin(async move {
+        opens.fetch_add(1, Ordering::SeqCst);
+        Ok(tokio::io::duplex(64).0)
+    });
+    let observed = Observed::new(true);
+    let claim = OnceLock::new();
+    let timer = Arc::new(ManualClockTimer::new(harness.clock.as_ref().clone()));
+    let execution = execute_managed_fixture(
+        request,
+        dispatch,
+        observed.as_ref(),
+        |committed| {
+            assert_eq!(harness.dispatches.load(Ordering::SeqCst), 1);
+            assert_eq!(committed.action_id(), action);
+            assert_eq!(committed.request_digest(), transport_digest);
+            assert_eq!(
+                clock.now_ms(),
+                expiry,
+                "the claim must see the expired placement"
+            );
+            assert!(claim.set(committed.dispatch_id()).is_ok());
+            Err(OllamaChatError::Unavailable)
+        },
+        channel,
+        timer,
+    )
+    .await?;
+    harness.assert_one_dispatch_no_secret();
+    assert_eq!(channel_opens.load(Ordering::SeqCst), 0);
+    assert_eq!(observed.len()?, 0);
+    assert!(execution.result.is_none());
+    let dispatch_id = failed_managed_dispatch(&harness, &decision)?;
+    let (expected_claim, reason, now) = match case {
+        ManagedPreExchange::DivergentEndpoint => (None, "ollama_chat_binding_rejected", initial),
+        ManagedPreExchange::ExpiredPlacement => {
+            (Some(dispatch_id), "ollama_chat_managed_permit_unavailable", expiry)
+        }
+    };
+    assert_eq!(harness.clock.now_ms(), now);
+    assert_eq!(
+        claim.get().copied(),
+        expected_claim,
+        "permit claim before transport: {:?}",
+        execution.receipt
+    );
+    assert!(matches!(
+        execution.receipt,
+        Err(ActionBrokerError::ContractViolation {
+            reason: reported,
+            terminal_immutable: false,
+        }) if reported == reason
+    ));
+    Ok(())
+}
+
+fn failed_managed_dispatch(
+    harness: &Harness,
+    decision: &AuthorizationDecision,
+) -> Result<DispatchId, TestError> {
+    let events = harness.broker.audit_events();
+    let dispatch = events
+        .iter()
+        .find_map(|event| match event {
+            BrokerAuditEvent::ActionDispatchCommitted {
+                action_id,
+                dispatch_id,
+                decision_ref,
+            } if *action_id == decision.action_id && decision_ref == &decision.decision_ref => {
+                Some(*dispatch_id)
+            }
+            _ => None,
+        })
+        .ok_or("managed dispatch audit missing")?;
+    assert!(events.iter().any(|event| matches!(
+        event,
+        BrokerAuditEvent::ActionObserved {
+            action_id,
+            dispatch_id,
+            state: ActionState::ObservedFailure,
+        } if *action_id == decision.action_id && *dispatch_id == dispatch
+    )));
+    Ok(dispatch)
 }
 
 // T-F012-016 / AC-F012-016 / REQ-MODEL-016
