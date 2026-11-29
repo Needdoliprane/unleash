@@ -14,7 +14,7 @@ Le calcul utilise de l'arithmétique vérifiée : une feuille task ou action vau
 
 Le normaliseur explicite les defaults du profil, conserve l'ordre des branches/cases et produit un diff à pointeurs JSON. JCS est proposé pour la représentation canonique ; la crate Rust devra être choisie et vérifiée sur ses vecteurs de conformité. Les numéros de révision et budgets évitent les entiers hors plage sûre du profil. Le digest identifie le contenu, sans prouver provenance ni qualité.
 
-Le registre contient draft mutable révisionné, rapport immuable, définition publiée et lien de filiation. Publier utilise le hash du rapport et du draft normalisé pour empêcher un changement entre validation et commit. Une publication concurrente ne peut écraser une version existante. Un alias `preferred` peut évoluer séparément pour les futurs runs ; le reçu signale explicitement ce déplacement.
+Le registre conserve le brouillon révisionné, le rapport immuable, la version publiée et leur filiation. Le writer vérifie le digest normalisé du rapport et les octets du brouillon à la révision validée avant d’engager la version et sa [portée de publication](../../architecture/sqlite-design.md#tables-de-continuité-métier). Une publication concurrente renvoie un conflit si la version précédente attendue a changé. Un alias `preferred` peut évoluer séparément pour les futurs runs. Le reçu signale ce déplacement.
 
 ## Sécurité et erreurs
 

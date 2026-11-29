@@ -16,6 +16,7 @@
 | Tâche | Unité de travail sous contrat, pouvant nécessiter plusieurs invocations | Étape entière nécessairement |
 | Étape | Nœud d’un workflow, avec état et conditions explicites | Synonyme d’appel LLM |
 | Run | Exécution d’une définition de workflow immuable | Version publiée du workflow |
+| Portée de publication d’un workflow | Projet qui peut réutiliser la version exacte d’une publication directe avec les droits de l’acteur | Droit personnel de lire un autre projet ou portée d’un AutomationArtifact |
 | Cycle | Décision Q-03 : run terminé avec effets enfants réconciliés ou sous barrière | Chaque tour de chat |
 | Invocation éligible | Invocation habilitée à démarrer un nouveau run, après l’état terminal du run précédent (Q-03) | N’importe quel réveil d’un N+1 |
 | Skill | Compétence réutilisable avec instructions et contrat | Permission auto-accordée |

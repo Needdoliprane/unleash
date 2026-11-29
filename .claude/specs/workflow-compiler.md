@@ -18,7 +18,7 @@ L'entrée `WorkflowIntent` contient texte utilisateur, contexte autorisé, défi
 | Autorité | Capacités demandées sous plafonds, scopes, outils catalogués | Besoins autorisés ou refus motivés |
 | Bornes | Coût statique, activations, profondeur, budgets effectifs | Rapport de limites |
 | Normalisation | Defaults explicites, ordre stable, JCS de publication | Octets canoniques et digest |
-| Publication | Compare-and-swap version, rapport attaché | Définition immuable et événement |
+| Publication | Compare-and-swap version, rapport attaché, projet autorisé | Définition immuable, portée de publication et événement |
 
 La normalisation peut ajouter une valeur par défaut documentée, mais pas une étape métier cachée. Un workflow Dev → Merge reste sans test et sans audit si c'est l'intention. Le rapport montre le diff draft/normalisé et les valeurs ajoutées. Les textes de description ne sont pas réinterprétés à l'exécution.
 

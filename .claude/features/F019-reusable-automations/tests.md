@@ -29,6 +29,8 @@ Le scénario de clic valide au résultat faux est obligatoire, de même que l'es
 
 Pour T-F019-002/004/008, ajouter le candidat non publié : l’évaluation autorisée crée un Run purpose=evaluation sur snapshot qualification_only ; la création opérationnelle ou StartRun détourné de ce snapshot est refusé. Vérifier digest/cible/mandat, absence de mutation du draft pendant exécution et non-réutilisation de l’évaluation après modification du candidat. Les effets d’une cible live restent instrumentés et autorisés comme les autres effets.
 
+Pour T-F019-004/008, publier directement une définition dans un premier projet. Une version d’automatisation de fixture autorisée dans le second projet épingle cette définition pour un mode publié. Avec le même acteur autorisé dans les deux projets, préparer dans le second un Run de source `automation_version` avec des données de fixture. Vérifier la version et le digest engagés, puis démarrer ce Run avec son aperçu d’effet valide. Dans ce même projet, demander un brouillon dérivé de la publication directe et vérifier `NotFoundOrHidden` et l’absence du brouillon.
+
 ### Cas de lot R6 pour T-F019-003/005/012 et diagnostic 001/011
 
 Même procédure for_each avec 0,1,100,101,300,10 000 lignes, nouveau CSV immuable à chaque jeu. Vérifier budget complet avant effet, cursor/result atomiques, absence de saut au crash, after_batch unique et dernière tranche incomplète. Le test de receipt perdu vérifie que la ligne ne rejoint pas artificiellement after_batch ; diagnostic dans body ou réconciliation extérieure nécessaire. La fixture documentaire n’est pas une preuve d’effet serveur, ni un test runtime exécuté.

@@ -21,6 +21,10 @@ Pour la lecture de T-F005-001, préparer deux runs dans un projet, dont un sur v
 
 Vérifier aussi la page vide d’un projet autorisé, le refus d’un projet hors mandat, la reprise avec un curseur d’un autre projet, l’expiration après changement de lignée et l’absence de mutation. Faire le même choix de run depuis GUI et TUI pour PAR-WORKFLOWS-05. Les schémas contrôlent les bornes, les champs et les formes. Les tests produit restent requis pour la visibilité, l’ordre, la provenance du curseur et la lecture concurrente.
 
+### Préparation depuis une publication directe
+
+Pour T-F005-001, utiliser la version exacte publiée dans le premier projet pour préparer un Run. Relire son identité de version et son digest après une nouvelle publication et un redémarrage. Avec le même acteur autorisé dans le second projet et une mission de ce projet, vérifier que la même source directe est refusée et qu’aucun Run n’est engagé. Utiliser une version de fixture dépourvue de portée directe établie pour vérifier le refus d’une nouvelle préparation directe et la lecture du Run historique qui la référence.
+
 ### Persistance d'une activation de tâche
 
 Le sous-cas Store de T-F005-001/009 matérialise une tâche depuis un run de fixture avec définition épinglée et objet retenu. Il vérifie étape, tâche, reçu et événement, le rejeu, le refus d'une source rattachée à une autre version, les bornes du nœud ainsi que l'annulation atomique avant commit. L'exécution du reducer et l'admission réelle ont leurs propres preuves.

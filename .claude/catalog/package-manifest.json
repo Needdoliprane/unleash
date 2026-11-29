@@ -14,7 +14,7 @@
     "cache/"
   ],
   "hash_algorithm": "sha256",
-  "source_tree_digest": "ae013ef326192fecd38fd1b37c08eb944bb8721baee93db02a87cc3242c218dc",
+  "source_tree_digest": "3d3e869177099fc67578c20ae82e9c3551f8b6beb9b4b4f913ef384d91307131",
   "files": [
     {
       "path": "INDEX.md",
@@ -348,8 +348,8 @@
     },
     {
       "path": "architecture/ipc-and-apis.md",
-      "sha256": "eff64cabc1826d3500f5fba435b20a3b081f60f4f178df6ab49746e6814404e6",
-      "bytes": 33675,
+      "sha256": "ee94617cd8df13a973ce1ba94afc7e2f033bd754054eb0ca157cba22d53676d6",
+      "bytes": 33727,
       "media_type": "text/markdown"
     },
     {
@@ -396,8 +396,8 @@
     },
     {
       "path": "architecture/sqlite-design.md",
-      "sha256": "e5a82049e94bb33dc06fdacdd863d7e5c90e6bd28abb0b6542d1eb31353ee444",
-      "bytes": 78735,
+      "sha256": "a8f1c27a666e5268cf79cd5f7aa77beee5f7cc6e3479f9e470ca5fd41b322cc2",
+      "bytes": 80204,
       "media_type": "text/markdown"
     },
     {
@@ -666,8 +666,8 @@
     },
     {
       "path": "brief/glossary.md",
-      "sha256": "070dd856bb79da8448b0a5678c03abe6a34d60d5e97c3b7562a5933b9e06afa9",
-      "bytes": 6022,
+      "sha256": "a892b161688a03bfe9dbaf27376ac6cad7c0dfc4fe599c05b5ad3f2b035f4327",
+      "bytes": 6250,
       "media_type": "text/markdown"
     },
     {
@@ -1368,8 +1368,8 @@
     },
     {
       "path": "features/F005-workflow-engine/interfaces.md",
-      "sha256": "9b8619696834e1946a3035ebebc584f8017c863cb2d405719b5d002996b78732",
-      "bytes": 12144,
+      "sha256": "28e9925edafbcd48e780aa7d763df1564ed9d070a8ab720b09ef0e96058ab85c",
+      "bytes": 12311,
       "media_type": "text/markdown"
     },
     {
@@ -1386,8 +1386,8 @@
     },
     {
       "path": "features/F005-workflow-engine/tests.md",
-      "sha256": "98da2ce7844cef396f9ad5c8acf478d061d8463ce66259dace542b2d2227a871",
-      "bytes": 4309,
+      "sha256": "7bd969b01a698c30fb91890597e7987e5856af774a58bb403308aa834c8c41aa",
+      "bytes": 4909,
       "media_type": "text/markdown"
     },
     {
@@ -1410,8 +1410,8 @@
     },
     {
       "path": "features/F006-workflow-compiler/interfaces.md",
-      "sha256": "2e79d31fac694f95ab3e32f2eb4b01a562e032bcd524c5a5fa81cfc2565a2bc3",
-      "bytes": 14658,
+      "sha256": "1a82cd1c0093ce61592919cea029251491ac88f618ceddffd2745a8815c148e0",
+      "bytes": 14934,
       "media_type": "text/markdown"
     },
     {
@@ -1422,14 +1422,14 @@
     },
     {
       "path": "features/F006-workflow-compiler/technical-design.md",
-      "sha256": "40f654ce481c446da99cd7ef0ebb5442e6d427a77e7c8e0b956fbc97bad96b1f",
-      "bytes": 7383,
+      "sha256": "f3517b072515419d8156bc95ab7194e954d88b7a26c8083cf8f297b3d932b8cc",
+      "bytes": 7508,
       "media_type": "text/markdown"
     },
     {
       "path": "features/F006-workflow-compiler/tests.md",
-      "sha256": "2b6a04011e47ebef77e06519933359a52d0e62f4aba1944687c561ee8c188bea",
-      "bytes": 5065,
+      "sha256": "4a4cdd803d1cde95cd324edc430fe68079fdb599bd59fdedb19aaa21321cf5be",
+      "bytes": 5774,
       "media_type": "text/markdown"
     },
     {
@@ -1974,8 +1974,8 @@
     },
     {
       "path": "features/F019-reusable-automations/tests.md",
-      "sha256": "d9c97687d56794360328e6afaca0de72368b3f5cb02dca38eb76494b2d2de76e",
-      "bytes": 9020,
+      "sha256": "9585729406ba23791e8e8601fe9ea03cd933ff2a2979daa4df0bb0979e966022",
+      "bytes": 9614,
       "media_type": "text/markdown"
     },
     {
@@ -2418,8 +2418,8 @@
     },
     {
       "path": "specs/workflow-compiler.md",
-      "sha256": "811a5a6e01364b4cb002abd45f9306385761e3239c6b00ccc28152d757801f36",
-      "bytes": 7202,
+      "sha256": "54b75fdd886699570f76691f1967012e93778a474eb192a4db97cce66eb468f8",
+      "bytes": 7244,
       "media_type": "text/markdown"
     },
     {
