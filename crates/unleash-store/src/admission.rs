@@ -408,6 +408,7 @@ fn verify_evidence(conn: &Connection, evidence: Uuid, binding: &str) -> Result<(
 )]
 pub(crate) fn read_snapshot(
     conn: &Connection,
+    config: &StoreConfig,
     pool_id: PoolId,
     now: TimestampMs,
 ) -> Result<ExecutionAdmissionSnapshot, StoreError> {
@@ -418,7 +419,26 @@ pub(crate) fn read_snapshot(
         Ok(ExecutionPoolParams { pool_id, requested_limit: pool.requested_limit, control_reserve_mode: if row.get::<_,String>(0)? == "hard" { crate::ControlReserveMode::Hard } else { crate::ControlReserveMode::Soft }, control_reserved_units: row.get(1)?, control_burst_limit: row.get(2)?, checkpoint_escalation_s: row.get(3)? })
     })?;
     let mut queued = Vec::new();
-    let sql = "SELECT 'invocation',i.invocation_id,i.revision,a.project_id,i.admission_class,COALESCE(i.queued_at_ms,i.created_at_ms) FROM invocations i JOIN agents a ON a.agent_id=i.agent_id WHERE i.state='queued' AND i.wait_reason IS NULL UNION ALL SELECT 'replay',w.replay_worker_id,w.revision,m.project_id,w.admission_class,w.queued_at_ms FROM replay_workers w JOIN workflow_runs r ON r.run_id=w.run_id JOIN missions m ON m.mission_id=r.mission_id WHERE w.state='queued' AND w.wait_reason IS NULL UNION ALL SELECT 'probe',p.probe_id,p.revision,CASE WHEN pc.probe_id IS NOT NULL THEN pc.project_id ELSE m.project_id END,p.admission_class,p.queued_at_ms FROM provider_probes p LEFT JOIN provider_probe_contexts pc ON pc.probe_id=p.probe_id LEFT JOIN workflow_runs r ON r.run_id=p.source_run_id LEFT JOIN missions m ON m.mission_id=r.mission_id WHERE p.state='queued' AND p.wait_reason IS NULL ORDER BY 1,2";
+    let sql = "SELECT 'invocation',i.invocation_id,i.revision,a.project_id,i.admission_class,
+                      COALESCE(i.queued_at_ms,i.created_at_ms),
+                      CASE WHEN i.task_id IS NOT NULL OR b.bundle_hash=b.content_object_hash
+                           THEN i.effective_bundle_hash END
+                 FROM invocations i JOIN agents a ON a.agent_id=i.agent_id
+                 JOIN effective_bundles b ON b.bundle_hash=i.effective_bundle_hash
+                WHERE i.state='queued' AND i.wait_reason IS NULL
+               UNION ALL
+               SELECT 'replay',w.replay_worker_id,w.revision,m.project_id,w.admission_class,
+                      w.queued_at_ms,NULL FROM replay_workers w
+                 JOIN workflow_runs r ON r.run_id=w.run_id JOIN missions m ON m.mission_id=r.mission_id
+                WHERE w.state='queued' AND w.wait_reason IS NULL
+               UNION ALL
+               SELECT 'probe',p.probe_id,p.revision,
+                      CASE WHEN pc.probe_id IS NOT NULL THEN pc.project_id ELSE m.project_id END,
+                      p.admission_class,p.queued_at_ms,NULL
+                 FROM provider_probes p LEFT JOIN provider_probe_contexts pc ON pc.probe_id=p.probe_id
+                 LEFT JOIN workflow_runs r ON r.run_id=p.source_run_id
+                 LEFT JOIN missions m ON m.mission_id=r.mission_id
+                WHERE p.state='queued' AND p.wait_reason IS NULL ORDER BY 1,2";
     let mut stmt = conn.prepare(sql)?;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
@@ -442,6 +462,17 @@ pub(crate) fn read_snapshot(
             eligibility_valid_until: None,
             urgency: AdmissionUrgency::Ordinary,
         };
+        // Recheck the authority carried by workflow task and sealed invocation bundles.
+        if let Some(hash) = row.get::<_, Option<String>>(6)?
+            && !crate::role_model_policy::queued_bundle_allows_admission(
+                conn,
+                config,
+                &hash,
+                candidate.project_id,
+            )?
+        {
+            continue;
+        }
         if matches!(unit, AdmissionUnit::Probe(_)) {
             // The same resolver supplies queued and active scope projections.
             candidate.project_id = project_for(conn, unit)?;
@@ -753,7 +784,7 @@ where
         expected.authority_generation,
         expected.daemon_epoch,
     )?;
-    let snapshot = read_snapshot(tx, pool_id, now)?;
+    let snapshot = read_snapshot(tx, config, pool_id, now)?;
     if snapshot.token != expected {
         return Err(StoreError::RevisionConflict {
             current_revision: snapshot.source_revision,
@@ -1229,7 +1260,7 @@ pub(crate) fn request_checkpoint(
         [observation.reservation_id.to_string()],
         |row| row.get(0),
     )?;
-    let snapshot = read_snapshot(tx, PoolId::from_uuid(uuid(&pool)?), now)?;
+    let snapshot = read_snapshot(tx, config, PoolId::from_uuid(uuid(&pool)?), now)?;
     if snapshot.pool.current_occupation < snapshot.pool.effective_limit
         || !snapshot.queued.iter().any(|c| {
             c.unit == AdmissionUnit::Invocation(waiting)

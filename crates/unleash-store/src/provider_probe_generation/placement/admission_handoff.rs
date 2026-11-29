@@ -191,7 +191,7 @@ where
         &fact,
         hash,
     )?;
-    let snapshot = crate::admission::read_snapshot(tx, pool, now)?;
+    let snapshot = crate::admission::read_snapshot(tx, config, pool, now)?;
     let unit = AdmissionUnit::Probe(fact.probe_id);
     let (outcome, report) = crate::admission::commit(
         tx,

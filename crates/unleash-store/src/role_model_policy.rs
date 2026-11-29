@@ -98,6 +98,65 @@ struct PolicySnapshot<'a> {
     version: &'a ModelPolicyVersion,
 }
 
+#[derive(Deserialize)]
+struct BundlePolicyRef {
+    scope_kind: SettingsScopeKind,
+    scope_id: String,
+    policy_id: ModelPolicyId,
+    version: u64,
+}
+
+/// Recheck the exact authority retained in a queued invocation's immutable bundle.
+pub(crate) fn queued_bundle_allows_admission(
+    conn: &Connection,
+    config: &StoreConfig,
+    bundle_hash: &str,
+    project: Option<ProjectId>,
+) -> Result<bool, StoreError> {
+    let bundle = match read_document(conn, config, bundle_hash.parse()?) {
+        Ok(bundle) => bundle,
+        Err(StoreError::EvidenceUnavailable(_) | StoreError::NotFound(_)) => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let Some(fields) = bundle.as_object() else {
+        return Ok(false);
+    };
+    let Some(raw) = fields.get("role_model_policy") else {
+        return Ok(true);
+    };
+    let Ok(reference) = serde_json::from_value::<BundlePolicyRef>(raw.clone()) else {
+        return Ok(false);
+    };
+    let in_scope = match reference.scope_kind {
+        SettingsScopeKind::User => reference.scope_id == "default",
+        SettingsScopeKind::Project => {
+            project.is_some_and(|project| reference.scope_id == project.to_string())
+        }
+        SettingsScopeKind::Repository | SettingsScopeKind::Workspace => false,
+    };
+    if !in_scope || !raw.is_object() {
+        return Ok(false);
+    }
+    match resolve_active_version(
+        conn,
+        (reference.scope_kind, &reference.scope_id),
+        &reference.policy_id,
+        reference.version,
+    ) {
+        Ok(version) => Ok(raw
+            == &serde_json::to_value(PolicySnapshot {
+                scope_kind: reference.scope_kind.as_str(),
+                scope_id: &reference.scope_id,
+                version: &version,
+            })?),
+        Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::ModelConfigurationConflict),
+            ..
+        }) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 impl PinnedRolePolicy {
     pub(crate) fn resolve(
         conn: &Connection,
