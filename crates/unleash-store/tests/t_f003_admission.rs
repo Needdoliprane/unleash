@@ -13,6 +13,7 @@ use unleash_store::{
     AdmissionCommit, AdmissionDecision, AdmissionEligibilityObservation, AdmissionOutcome,
     AdmissionUnit, AdmissionUrgency, ExecutionCheckpointObservation, StoreError,
 };
+use unleash_protocol::ReasonCode;
 use unleash_store::{ExecutionPoolParams, StoreConfig, UnleashStore, WriteCriticality};
 use unleash_testkit::local_test_dir;
 use uuid::Uuid;
@@ -131,14 +132,14 @@ fn t_f003_003_fifty_mixed_units_fill_the_pool_and_the_fifty_first_is_refused() {
     assert!(matches!(refused, Err(StoreError::CapacityBlocked(_))));
     let full = store.execution_pool_state(POOL).unwrap();
     assert_eq!(full.current_occupation, 50);
-    // Fifty-one is not a setting: the request is refused and the pool stays as it was.
+    // Fifty-one is not a setting: the typed refusal leaves the pool exactly as it was.
+    let refused = store.configure_execution_pool(ExecutionPoolParams {
+        requested_limit: 51,
+        ..ExecutionPoolParams::default()
+    });
     assert!(
-        store
-            .configure_execution_pool(ExecutionPoolParams {
-                requested_limit: 51,
-                ..ExecutionPoolParams::default()
-            })
-            .is_err()
+        matches!(&refused, Err(StoreError::ControlReserveIncoherent(message)) if message.as_str() == "requested_limit 51 hors [1..=50]"),
+        "{refused:?}"
     );
     let unchanged = store.execution_pool_state(POOL).unwrap();
     assert_eq!(
@@ -150,6 +151,10 @@ fn t_f003_003_fifty_mixed_units_fill_the_pool_and_the_fifty_first_is_refused() {
             unchanged.revision,
         ),
         (50, 50, 50, 50, full.revision)
+    );
+    assert_eq!(
+        refused.as_ref().err().map(StoreError::reason_code),
+        Some(ReasonCode::ControlReserveIncoherent)
     );
     let admitted: i64 = store
         .read_snapshot(|conn, _| {
