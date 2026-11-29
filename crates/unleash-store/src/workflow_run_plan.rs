@@ -754,7 +754,7 @@ struct StartBudget {
 #[derive(Deserialize)]
 struct EntrySkillContract {
     contract_id: String,
-    version: u64,
+    version: i64,
 }
 
 // Embed the published schema at build time. Runtime reads only the retained skill object.
@@ -770,7 +770,9 @@ impl EntrySkillContract {
             StoreError::InvariantViolation(format!("embedded skill schema is invalid: {error}"))
         })?;
         if !schema.is_valid(skill) {
-            return Err(invalid("retained entry skill does not conform to its schema"));
+            return Err(invalid(
+                "retained entry skill does not conform to its schema",
+            ));
         }
         let contract = skill
             .get("contract")
