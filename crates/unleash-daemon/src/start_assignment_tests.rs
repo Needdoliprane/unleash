@@ -28,7 +28,10 @@ const MISSION: MissionId = MissionId::from_u128(0x5981);
 const PROFILE: Uuid = Uuid::from_u128(0x5982);
 const MANIFEST: Uuid = Uuid::from_u128(0x5983);
 
-fn seed(data: &Path) -> (CommandEnvelope, CallerAuthority) {
+const ROLE_WITH_POLICY: &str = "role.pinned-model-policy";
+const ROLE_WITH_POLICY_VERSION: &str = "role-pinned-model-policy-v1";
+
+fn seed(data: &Path, policy_id: Option<&str>) -> (CommandEnvelope, CallerAuthority) {
     let mut config = StoreConfig::new(data);
     config.owner_uid = effective_uid();
     current_boot_identity()
@@ -36,8 +39,44 @@ fn seed(data: &Path) -> (CommandEnvelope, CallerAuthority) {
         .as_str()
         .clone_into(&mut config.boot_identity);
     let actor = ActorId::new(format!("uid:{}", effective_uid())).unwrap();
-    let (fixture, mut command, caller) =
-        workflow_run::prepare(config, actor, unleash_domain::AgentLevel::N, |_, _, _| {});
+    let (fixture, mut command, caller) = workflow_run::prepare(
+        config,
+        actor,
+        unleash_domain::AgentLevel::N,
+        |workflow, _, _| {
+            if policy_id.is_some() {
+                *workflow.pointer_mut("/bindings/developer/role/id").unwrap() =
+                    json!(ROLE_WITH_POLICY);
+            }
+        },
+    );
+    if let Some(policy_id) = policy_id {
+        let scope = json!({"kind":"project", "owner_id":command.project_id.unwrap()});
+        let entry_skill = json!({"id":"skill.fixture", "version":1, "scope":scope});
+        let contract = json!({"id":"contract.fixture", "version":1, "scope":scope});
+        workflow_run::publish_fixture_version(
+            &fixture,
+            caller.actor_id.as_str(),
+            "role",
+            ROLE_WITH_POLICY,
+            ROLE_WITH_POLICY_VERSION,
+            &json!({
+                "schema_version":"unleash.role.v1",
+                "role_id":ROLE_WITH_POLICY,
+                "version":1,
+                "level":"N",
+                "scope":scope,
+                "entry_skill":entry_skill,
+                "skills":[entry_skill],
+                "contracts":[contract],
+                "model_policy":{
+                    "policy_ref":{"id":policy_id, "version":1},
+                    "required_capabilities":["text"],
+                    "fallback_allowed":false
+                }
+            }),
+        );
+    }
     let definition: String = fixture
         .store
         .read_snapshot(|db, _| {
@@ -143,6 +182,10 @@ struct Route {
 }
 
 async fn route() -> Route {
+    route_with_role_policy(None).await
+}
+
+async fn route_with_role_policy(policy_id: Option<&'static str>) -> Route {
     let data = unleash_testkit::local_test_dir("f003-bundle-data").unwrap();
     let rendezvous = unleash_testkit::local_test_dir("f003-bundle-rdv").unwrap();
     std::fs::set_permissions(rendezvous.path(), PermissionsExt::from_mode(0o700)).unwrap();
@@ -152,7 +195,7 @@ async fn route() -> Route {
         ..DaemonConfig::default()
     };
     let seed_dir = data.path().to_owned();
-    let (mut create, caller) = tokio::task::spawn_blocking(move || seed(&seed_dir))
+    let (mut create, caller) = tokio::task::spawn_blocking(move || seed(&seed_dir, policy_id))
         .await
         .unwrap();
     let (daemon, mut client) = start(config.clone()).await;
@@ -1041,6 +1084,121 @@ async fn refuses_a_bundle_profile_digest_that_differs_from_its_configured_versio
     route
         .daemon
         .shutdown_graceful("finish rejected bundle fixture")
+        .await
+        .unwrap();
+}
+
+
+fn queued_assignment_candidate(route: &Route, id: InvocationId) -> impl Future<Output = bool> {
+    let store = Arc::clone(&route.daemon.test_runtime_state().store);
+    async move {
+        tokio::task::spawn_blocking(move || {
+            use unleash_store::{AdmissionOutcome, AdmissionUnit};
+
+            let pool = store.global_execution_pool_id().unwrap();
+            let snapshot = store.execution_admission_snapshot(pool).unwrap();
+            let candidate = snapshot
+                .queued
+                .iter()
+                .any(|entry| entry.unit == AdmissionUnit::Invocation(id));
+            let (outcome, _) = crate::execution_scheduler::schedule_execution(
+                &store,
+                pool,
+                snapshot.token,
+                crate::execution_scheduler::ExecutionSchedulingInputs::default(),
+            )
+            .unwrap();
+            assert!(matches!(outcome, AdmissionOutcome::Unchanged));
+            assert_eq!(
+                store.execution_pool_state(pool).unwrap().current_occupation,
+                0
+            );
+            candidate
+        })
+        .await
+        .unwrap()
+    }
+}
+
+// T-F012-002 — Une version révoquée est exclue des candidats même après mise en file.
+#[tokio::test]
+async fn revoked_role_policy_version_excludes_its_queued_invocation() {
+    let mut route = route_with_role_policy(Some("policy.fixture")).await;
+    let project = route.assign.project_id.unwrap();
+    let profile = configured_profile_reference(&mut route.client, &route.assign, PROFILE).await;
+    let scope = json!({"kind":"project","owner_id":project});
+    let configure = command(
+        &route.assign,
+        0x5aa0,
+        "SetSettings",
+        project.as_uuid(),
+        0,
+        json!({"scope_kind":"project","scope_id":project,"patch":{
+            "model_selection_binding":{
+                "operation":"upsert",
+                "configuration_scope":scope,
+                "skill_ref":{"skill_id":"skill.fixture","skill_version":1,"skill_scope":scope},
+                "preferred_profile_ref":profile
+            },
+            "model_policy_version":policy_publication_fixture(&profile)
+        }}),
+    );
+    let publication = route.client.send_command(&configure).await.unwrap();
+    assert_eq!(publication.state, ReceiptState::Accepted);
+    assert_eq!(publication.new_revision, Revision::new(1));
+
+    let receipt = route
+        .client
+        .send_command(&route.assign)
+        .await
+        .expect("AssignTask materializes the bundle from the pinned role");
+    assert_eq!(receipt.state, ReceiptState::Accepted);
+    let invocation = receipt
+        .result_ref
+        .as_deref()
+        .unwrap()
+        .strip_prefix("invocation:")
+        .unwrap();
+    let id: InvocationId = invocation.parse().unwrap();
+    let read = QueryEnvelope {
+        protocol_version: ProtocolVersion,
+        request_id: RequestId::from_u128(0x5aa2),
+        query_type: "GetInvocation".to_owned(),
+        project_id: Some(project),
+        payload: serde_json::from_value(json!({"invocation_id":invocation})).unwrap(),
+    };
+    let before = route.client.query(&read).await.unwrap().result;
+    assert_eq!(before.get("state"), Some(&json!("queued")));
+    assert_eq!(before.get("attempts"), Some(&json!([])));
+    assert!(
+        queued_assignment_candidate(&route, id).await,
+        "the active policy version is eligible for consideration"
+    );
+
+    let revoke = command(
+        &route.assign,
+        0x5aa3,
+        "SetSettings",
+        project.as_uuid(),
+        1,
+        json!({"scope_kind":"project","scope_id":project,"patch":{
+            "model_policy_version":{"operation":"revoke","policy_id":"policy.fixture","version":1}
+        }}),
+    );
+    let revocation = route.client.send_command(&revoke).await.unwrap();
+    assert_eq!(revocation.state, ReceiptState::Accepted);
+    assert_eq!(revocation.new_revision, Revision::new(2));
+    assert!(
+        !queued_assignment_candidate(&route, id).await,
+        "the revoked version is excluded from the admission snapshot"
+    );
+    let after = route.client.query(&read).await.unwrap().result;
+    assert_eq!(after.get("state"), Some(&json!("queued")));
+    assert_eq!(after.get("attempts"), Some(&json!([])));
+    drop(route.client);
+    route
+        .daemon
+        .shutdown_graceful("finish queued policy revocation fixture")
         .await
         .unwrap();
 }
