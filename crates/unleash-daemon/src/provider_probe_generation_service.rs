@@ -9,8 +9,12 @@ use unleash_action_broker::{
     ActionExecutionFailure, ActionIntent, ActionProvenance, ActionSubject, AuthorizationEvaluation,
     BoxFuture, BrokerJournalEntry, EffectsClass, IsolationRequirements,
 };
+#[cfg(test)]
+use unleash_domain::DispatchId;
 use unleash_domain::{AuthorizationEvaluationId, Fence, LineageFence, ReconcileStrategy, Revision};
 use unleash_protocol::CommandEnvelope;
+#[cfg(test)]
+use unleash_store::ManagedProviderListener;
 use unleash_store::{
     BrokerPhaseRequest, CallerAuthority, ManagedGenerationDispatchPermit,
     ManagedGenerationObservation, PolicyIsolationMode, PreparedProviderProbe,
@@ -37,6 +41,59 @@ type PlaceGeneration = Box<
             -> Result<Option<(StagedManagedGenerationPlacement, GenerationExchange)>, StoreError>
         + Send,
 >;
+
+#[cfg(test)]
+enum GenerationListenerTarget<'a> {
+    Waiting(&'a PreparedProviderProbe),
+    AttestedLaunch(DispatchId),
+}
+
+// The fixture supplies the listener observer until the native controller is connected to start.
+#[cfg(test)]
+fn observe_or_stage_generation_placement<Observation>(
+    store: &UnleashStore,
+    command: &CommandEnvelope,
+    caller: &CallerAuthority,
+    staged: Option<StagedManagedGenerationPlacement>,
+    observe: impl FnOnce(
+        &UnleashStore,
+        GenerationListenerTarget<'_>,
+    ) -> Result<Option<(ManagedProviderListener, Observation)>, StoreError>,
+) -> Result<Option<(StagedManagedGenerationPlacement, Observation)>, StoreError> {
+    let observed = if let Some((_, launch_dispatch_id)) = staged {
+        observe(
+            store,
+            GenerationListenerTarget::AttestedLaunch(launch_dispatch_id),
+        )?
+    } else {
+        let Some(probe) = store.read_waiting_managed_generation(command, caller)? else {
+            return Ok(None);
+        };
+        observe(store, GenerationListenerTarget::Waiting(&probe))?
+    };
+    let Some((listener, observation)) = observed else {
+        return Ok(None);
+    };
+
+    let dispatch = listener.dispatch_id;
+    let placement = if let Some(retained) = staged {
+        let launch = store.read_attested_provider_service_launch(retained.1)?;
+        if dispatch != retained.1
+            || listener.child != launch.attestation.child
+            || listener.observed_at < launch.recorded_at
+        {
+            return Err(StoreError::EvidenceUnavailable(
+                "lancement du placement managé divergent".into(),
+            ));
+        }
+        retained
+    } else {
+        let evidence =
+            store.stage_managed_provider_generation_placement(command, caller, listener)?;
+        (evidence, dispatch)
+    };
+    Ok(Some((placement, observation)))
+}
 
 fn unavailable() -> StoreError {
     StoreError::EvidenceUnavailable("intention native de génération indisponible".into())
