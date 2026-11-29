@@ -525,15 +525,17 @@ async fn t_f011_003_launch_failure_after_host_creation_stays_outcome_unknown() -
 }
 
 // T-F011-003 / AC-F011-003 / REQ-TERM-003
-// L'échec rendu au courtier conserve la cause typée d'un refus avant envoi, et ne transforme jamais
-// une erreur survenue à partir de l'envoi en refus certain.
+// L'échec rendu au courtier conserve la cause typée d'un refus survenu avant toute mutation
+// durable de l'intention (avant la consommation du permis). Une erreur survenue après la
+// consommation du permis, ou à partir de l'envoi, laisse l'intention mutée : son issue exige une
+// réconciliation et n'est jamais un refus certain.
 #[test]
 fn t_f011_003_effect_failure_keeps_the_cause_of_a_refusal_before_host_dispatch() {
     let dispatch = DispatchId::from_u128(0xf011_00a1);
     let refused = terminal_effect_failure(
         dispatch,
         "launch",
-        TerminalEffectError::BeforeSend(ProcessHostError::RandomSourceUnavailable.into()),
+        TerminalEffectError::BeforePermit(ProcessHostError::RandomSourceUnavailable.into()),
     );
     assert!(
         matches!(
@@ -543,7 +545,17 @@ fn t_f011_003_effect_failure_keeps_the_cause_of_a_refusal_before_host_dispatch()
                     && reason.contains("Source d'aléa du système indisponible")
                     && reason.contains("before host dispatch")
         ),
-        "un refus avant envoi est un échec certain qui nomme sa cause typée"
+        "un refus avant consommation du permis est un échec certain qui nomme sa cause typée"
+    );
+    let after_permit = terminal_effect_failure(dispatch, "control", TerminalEffectError::AfterPermit);
+    assert!(
+        matches!(
+            after_permit,
+            ActionExecutionFailure::OutcomeUnknown { ref dispatch_id, ref reason }
+                if *dispatch_id == dispatch
+                    && reason == "Terminal control requires reconciliation"
+        ),
+        "une erreur après consommation du permis n'est jamais un refus certain"
     );
     let unknown = terminal_effect_failure(dispatch, "input", TerminalEffectError::AfterSend);
     assert!(
