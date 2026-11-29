@@ -535,7 +535,10 @@ fn assert_native_sequence_revision_conflict(change: RevisionChange) {
             Ok(done)
         },
     );
-    assert!(pending_advance.is_none(), "missing run revision change: {result:?}");
+    assert!(
+        pending_advance.is_none(),
+        "missing run revision change: {result:?}"
+    );
     assert_completion_conflict(result, revision);
     let after = store.get_run_snapshot(run, project, None).unwrap();
     assert_eq!(after.value.state, "running");
