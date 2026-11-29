@@ -34,6 +34,26 @@ struct Completion {
     preparation: WorkerLaunchPreparation,
 }
 
+#[derive(PartialEq, Eq)]
+struct RecordedVerdict {
+    outcome: WorkflowOutputVerdict,
+    run_revision: Revision,
+}
+
+impl RecordedVerdict {
+    fn require_run_revision(&self, observed: Option<Revision>) -> Result<(), StoreError> {
+        let current_revision = observed.ok_or_else(stale)?;
+        if current_revision != self.run_revision {
+            return Err(StoreError::RevisionConflict {
+                current_revision,
+                expected_revision: self.run_revision,
+                command_id: None,
+            });
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Decision {
     step: StepState,
@@ -83,7 +103,7 @@ impl UnleashStore {
     ///
     /// # Errors
     /// Refuses a nonzero exit, stale ownership, a changed binding or an unresolved activity.
-    /// A new completion requires the same running revision that supplied its evidence.
+    /// A new completion requires the run revision recorded by the output verdict to remain current.
     pub fn finish_native_sequence(
         &self,
         preparation: WorkerLaunchPreparation,
@@ -122,7 +142,7 @@ impl UnleashStore {
                 let revision = running_run_revision(conn, task.run_id())?;
                 Ok((candidate, binding, contract, recorded, revision))
             })?;
-        let decision = Decision::from_verdict(recorded, || guard(definition, &candidate))?;
+        let decision = Decision::from_verdict(recorded.outcome, || guard(definition, &candidate))?;
         let config = self.config().clone();
         self.execute_in_writer_tx(WriteCriticality::Critical, move |tx, now| {
             let daemon = read_daemon_state_tx(tx)?;
@@ -172,22 +192,15 @@ impl UnleashStore {
             {
                 return Err(output_unavailable());
             }
-            let expected_revision = evaluated_revision.ok_or_else(stale)?;
-            let current_revision = running_run_revision(tx, task.run_id())?.ok_or_else(stale)?;
-            if current_revision != expected_revision {
-                return Err(StoreError::RevisionConflict {
-                    current_revision,
-                    expected_revision,
-                    command_id: None,
-                });
-            }
+            recorded.require_run_revision(running_run_revision(tx, task.run_id())?)?;
+            recorded.require_run_revision(evaluated_revision)?;
             finish.commit(
                 tx,
                 (&config, &daemon, now),
                 task,
                 &contract,
                 decision,
-                expected_revision,
+                recorded.run_revision,
             )
         })
     }
@@ -199,9 +212,10 @@ impl Completion {
         conn: &Connection,
         task: &WorkerWorkflowTask,
         contract: &WorkerOutputContract,
-    ) -> Result<WorkflowOutputVerdict, StoreError> {
-        let (encoded, hash): (String, String) = conn.query_row(
-            "SELECT v.payload_json,v.payload_hash FROM events v JOIN events s ON s.event_id=v.causation_id
+    ) -> Result<RecordedVerdict, StoreError> {
+        let (encoded, hash, run_revision): (String, String, i64) = conn.query_row(
+            "SELECT v.payload_json,v.payload_hash,v.aggregate_revision FROM events v
+             JOIN events s ON s.event_id=v.causation_id
              WHERE v.stream_id=?1 AND s.stream_id=v.stream_id AND s.sequence=?2 AND v.sequence=?3
                AND s.aggregate_type='invocation' AND s.aggregate_id=?4 AND s.event_type='InvocationStarted'
                AND v.causation_kind='event' AND v.aggregate_type='workflow_run' AND v.aggregate_id=?5
@@ -209,7 +223,7 @@ impl Completion {
                AND v.payload_state='full' AND v.schema_version=1",
             params![self.start.stream_id.to_string(), integer(self.start.sequence.as_u64())?,
                 integer(self.verdict.sequence.as_u64())?, self.preparation.invocation_id.to_string(),task.run_id().to_string(),contract.project.to_string()],
-            |row| Ok((row.get(0)?,row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         ).optional()?.ok_or_else(output_unavailable)?;
         let payload: Value = serde_json::from_str(&encoded)?;
         let (source_revision, _) = continuation::revisions(self.preparation.prepared_revision)?;
@@ -234,16 +248,20 @@ impl Completion {
         {
             return Err(output_unavailable());
         }
-        match (
+        let outcome = match (
             payload.get("verdict").and_then(Value::as_str),
             payload.get("completion_decision").and_then(Value::as_str),
         ) {
-            (Some("pass"), Some("allowed")) => Ok(WorkflowOutputVerdict::Pass),
-            (Some("fail"), Some("failed")) => Ok(WorkflowOutputVerdict::Fail),
-            (Some("unknown"), Some("failed")) => Ok(WorkflowOutputVerdict::UnknownFailed),
-            (Some("unknown"), Some("need_evidence")) => Ok(WorkflowOutputVerdict::UnknownBlocked),
-            _ => Err(output_unavailable()),
-        }
+            (Some("pass"), Some("allowed")) => WorkflowOutputVerdict::Pass,
+            (Some("fail"), Some("failed")) => WorkflowOutputVerdict::Fail,
+            (Some("unknown"), Some("failed")) => WorkflowOutputVerdict::UnknownFailed,
+            (Some("unknown"), Some("need_evidence")) => WorkflowOutputVerdict::UnknownBlocked,
+            _ => return Err(output_unavailable()),
+        };
+        Ok(RecordedVerdict {
+            outcome,
+            run_revision: Revision::new(unsigned(run_revision)?),
+        })
     }
 
     fn replay(
