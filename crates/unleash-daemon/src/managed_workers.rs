@@ -367,50 +367,61 @@ mod tests {
         admission_fixture::POOL,
         worker_admission_fixture::{admit_worker_fixture, worker_test_executable},
     };
-    use unleash_domain::{AttemptId, Sha256Digest, StepId};
-    use unleash_platform::{ProcessVerification, current_process_identity, verify_process_identity};
+    use unleash_domain::{AttemptId, DaemonInstanceId, Sha256Digest, StepId};
+    use unleash_platform::{
+        ProcessVerification, current_boot_identity, effective_uid, verify_process_identity,
+    };
     use unleash_store::{StoreConfig, WriteCriticality};
     use unleash_testkit::local_test_dir;
 
-    #[tokio::test]
+    #[test]
     #[ignore = "requires the packaged Rust worker via UNLEASH_TEST_AGENT_WORKER_BIN"]
-    async fn t_f008_006_reconciled_completion_keeps_an_independent_worker_available() {
+    fn t_f008_006_reconciled_completion_keeps_an_independent_worker_available() {
         let directory = local_test_dir("native-sequence-reconciled").unwrap();
         let executable = worker_test_executable();
-        let host = current_process_identity().unwrap();
+        let boot = current_boot_identity().unwrap();
         let mut config = StoreConfig::new(directory.path());
-        config.owner_uid = host.owner_uid;
-        host.boot_identity
-            .as_str()
-            .clone_into(&mut config.boot_identity);
+        config.owner_uid = effective_uid();
+        boot.as_str().clone_into(&mut config.boot_identity);
         config.min_free_space_bytes = 64 * 1024 * 1024;
-        let (store, first) =
-            tokio::task::spawn_blocking(move || prepare_native_sequence_admission(config))
-                .await
-                .unwrap();
+        // The daemon installs the observed boot during recovery, before granting a lease.
+        let fresh = UnleashStore::open(config.clone()).unwrap();
+        fresh.initialize_daemon_principals().unwrap();
+        let instance = DaemonInstanceId::from_uuid(config.id_generator.new_uuid());
+        let (_, previous, started) = fresh
+            .enter_daemon_recovery(boot.as_str(), instance)
+            .unwrap();
+        crate::recovery::classify_and_finish_recovery(&fresh, previous, started.event_id).unwrap();
+        fresh.shutdown().unwrap();
+        let (store, first) = prepare_native_sequence_admission(config);
+        assert_eq!(first.lease.boot_identity, boot.as_str());
         let store = Arc::new(store);
-        let pending = prepare_invocation_worker(Arc::clone(&store), first.clone(), &executable)
-            .await
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let pending = runtime
+            .block_on(prepare_invocation_worker(
+                Arc::clone(&store),
+                first.clone(),
+                &executable,
+            ))
             .unwrap();
         let identity = pending.identity().clone();
         let step = pending.preparation().workflow_task().unwrap().step_id();
         let attempt = first.attempt_id.unwrap();
-        let mut worker = pending.activate(Arc::clone(&store)).await.unwrap();
+        let mut worker = runtime
+            .block_on(pending.activate(Arc::clone(&store)))
+            .unwrap();
         let start = worker.start_cursor();
-        let completion = worker
-            .collect_output_until_shutdown(std::future::pending())
-            .await
+        let completion = runtime
+            .block_on(worker.collect_output_until_shutdown(std::future::pending()))
             .unwrap()
             .expect("pinned completion verdict for the native sequence");
-        let writer = Arc::clone(&store);
-        tokio::task::spawn_blocking(move || {
-            advance_step_after_pass(&writer, step, attempt, completion);
-        })
-        .await
-        .unwrap();
+        advance_step_after_pass(&store, step, attempt, completion);
 
         let workers = ManagedWorkers::default();
-        let first_close = {
+        let first_close = runtime.block_on(async {
             let mut tasks = workers.0.lock().await;
             tasks
                 .tasks
@@ -419,34 +430,25 @@ mod tests {
             let first_close = format!("{joined:?}");
             tasks.record(joined);
             first_close
-        };
+        });
         assert_eq!(
             verify_process_identity(&identity).unwrap(),
             ProcessVerification::Exited
         );
-        let reader = Arc::clone(&store);
-        let second = tokio::task::spawn_blocking(move || {
-            assert_reconciled_native_attempt(&reader, &first, start);
-            let (second, _) = admit_worker_fixture(&reader);
-            assert_ne!(first.unit, second.unit);
-            assert_ne!(first.reservation_id, second.reservation_id);
-            assert_eq!(
-                reader.execution_pool_state(POOL).unwrap().current_occupation,
-                2
-            );
-            second
-        })
-        .await
-        .unwrap();
+        assert_reconciled_native_attempt(&store, &first, start);
+        let (second, _) = admit_worker_fixture(&store);
+        assert_ne!(first.unit, second.unit);
+        assert_ne!(first.reservation_id, second.reservation_id);
+        assert_eq!(
+            store.execution_pool_state(POOL).unwrap().current_occupation,
+            2
+        );
         let (drain, draining) = watch::channel(false);
-        let started = workers
-            .start(Arc::clone(&store), second, &executable, draining)
-            .await;
+        let started =
+            runtime.block_on(workers.start(Arc::clone(&store), second, &executable, draining));
         drain.send_replace(true);
-        let clean = workers.close_and_wait().await;
-        tokio::task::spawn_blocking(move || Arc::into_inner(store).unwrap().shutdown().unwrap())
-            .await
-            .unwrap();
+        let clean = runtime.block_on(workers.close_and_wait());
+        Arc::into_inner(store).unwrap().shutdown().unwrap();
         assert!(
             started.is_ok(),
             "independent worker start {started:?} after first worker closure {first_close}"
