@@ -89,6 +89,48 @@ fn spawn_unleashd(data_root: &Path, rdv_dir: &Path) -> (Child, Value) {
     (child, ready)
 }
 
+fn daemon_is_running(pid: u32) -> bool {
+    Command::new("ps")
+        .args(["-o", "pid=", "-p", &pid.to_string()])
+        .output()
+        .map(|output| output.status.success())
+        .unwrap_or(false)
+}
+
+/// Un test qui échoue (délai dépassé, assertion fausse) ne doit jamais laisser son `unleashd`
+/// derrière lui : dans un banc partagé, un démon orphelin fait refuser tous les contrôles suivants.
+#[test]
+fn e2e_m0_panicking_test_never_leaves_its_daemon_behind() {
+    let rdv = local_test_dir("e2e-surf-guard-rdv").unwrap();
+    std::fs::set_permissions(
+        rdv.path(),
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .unwrap();
+    let data = local_test_dir("e2e-surf-guard-dat").unwrap();
+    let pid = {
+        let (daemon, _ready) = spawn_unleashd(data.path(), rdv.path());
+        let pid = daemon.id();
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _owned_until_the_panic = daemon;
+            panic!("panique du test propriétaire du démon");
+        }));
+        assert!(outcome.is_err(), "la panique attendue n'a pas eu lieu");
+        pid
+    };
+    let alive = daemon_is_running(pid);
+    if alive {
+        // Le témoin rouge ne doit pas laisser l'orphelin bloquer le banc.
+        let _ = Command::new("kill")
+            .args(["-KILL", &pid.to_string()])
+            .status();
+    }
+    assert!(
+        !alive,
+        "le démon survit à la panique de son test (PID {pid})"
+    );
+}
+
 fn run_cli_raw(socket: &Path, args: &[&str]) -> Output {
     let cli = unleash_cli_bin();
     Command::new(cli)
