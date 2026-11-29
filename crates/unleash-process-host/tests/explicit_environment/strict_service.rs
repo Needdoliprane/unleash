@@ -125,8 +125,7 @@ fn strict_spec(root: &Path) -> HostBootstrapSpec {
     launch.isolation_profile_kind = Some(IsolationProfileKind::WorkspaceCommand);
     launch.explicit_env = BTreeMap::from([("LANG".into(), "C".into())]);
     let env = explicit_environment_v1(&launch.explicit_env, &launch.cwd.join("child-tmp")).unwrap();
-    launch.expected_effective_environment_digest =
-        effective_environment_digest_v1(&env).unwrap();
+    launch.expected_effective_environment_digest = effective_environment_digest_v1(&env).unwrap();
     launch.strict_spec = Some(StrictIsolationSpec {
         profile_kind: IsolationProfileKind::WorkspaceCommand,
         assigned_write_roots: vec![launch.cwd.clone()],
@@ -206,8 +205,7 @@ fn t_f012_015_service_strict_accepts_owned_loopback_fd_and_denies_egress() {
         spec.expected_effective_environment_digest
     );
     assert_eq!(
-        manifest.effective_environment_digest,
-        report.environment_digest,
+        manifest.effective_environment_digest, report.environment_digest,
         "observed child environment keys: {:?}",
         report.environment_keys
     );
@@ -273,7 +271,10 @@ fn assert_authenticated_manifest(
         proof.allocation_context_digest(),
         manifest.allocation_context_digest
     );
-    assert_eq!(proof.environment_digest(), manifest.effective_environment_digest);
+    assert_eq!(
+        proof.environment_digest(),
+        manifest.effective_environment_digest
+    );
     assert_eq!(
         proof.isolation_profile_digest(),
         manifest.isolation_profile_digest

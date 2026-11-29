@@ -103,11 +103,7 @@ struct ExplicitLaunch {
     arguments: Vec<String>,
 }
 
-fn explicit_launch(
-    runtime_dir: &Path,
-    fixture: &str,
-    settings: &[(&str, &str)],
-) -> ExplicitLaunch {
+fn explicit_launch(runtime_dir: &Path, fixture: &str, settings: &[(&str, &str)]) -> ExplicitLaunch {
     let explicit_env = BTreeMap::from([(String::from("TERM"), String::from("xterm"))]);
     let expected = effective_environment_digest_v1(
         &explicit_environment_v1(&explicit_env, &runtime_dir.join("child-tmp")).unwrap(),
@@ -116,7 +112,9 @@ fn explicit_launch(
     ExplicitLaunch {
         environment_mode: EnvironmentMode::ExplicitV1,
         expected_effective_environment_digest: expected,
-        allocation_context_digest: Sha256Digest::from_bytes(format!("allocation:{fixture}").as_bytes()),
+        allocation_context_digest: Sha256Digest::from_bytes(
+            format!("allocation:{fixture}").as_bytes(),
+        ),
         explicit_env,
         arguments: fixture_args(fixture, settings),
     }
@@ -1238,7 +1236,10 @@ fn t_f011_006_t_f011_010_sigkill_host_preserves_logs_and_stop_reports_detached_d
     } = explicit_launch(
         &runtime_dir,
         "fixture_pty_worker_entrypoint",
-        &[("role", "pty_worker"), ("sync_sock", &sync_sock_path.display().to_string())],
+        &[
+            ("role", "pty_worker"),
+            ("sync_sock", &sync_sock_path.display().to_string()),
+        ],
     );
 
     let spec = HostBootstrapSpec {
@@ -1539,7 +1540,10 @@ fn t_f011_008_t_f011_004_spool_redaction_gap_and_zero_model() {
     } = explicit_launch(
         &runtime_dir,
         "fixture_pty_worker_entrypoint",
-        &[("role", "pty_worker"), ("sync_sock", &sync_sock_path.display().to_string())],
+        &[
+            ("role", "pty_worker"),
+            ("sync_sock", &sync_sock_path.display().to_string()),
+        ],
     );
 
     let spec = HostBootstrapSpec {
@@ -1799,7 +1803,8 @@ fn t_sec_macos_seatbelt_strict_mode_and_isolation_unavailable_negative() {
     fifo_rd.read_exact(&mut byte).unwrap();
     assert_eq!(byte[0], b'1');
 
-    let report: StrictProbeReport = serde_json::from_slice(&fs::read(&probe_cfg.report_path).unwrap()).unwrap();
+    let report: StrictProbeReport =
+        serde_json::from_slice(&fs::read(&probe_cfg.report_path).unwrap()).unwrap();
     assert!(report.write_inside_ok);
     assert!(report.write_outside_denied);
     assert!(!outside_path.exists());
@@ -1902,7 +1907,8 @@ fn t_sec_macos_seatbelt_strict_mode_and_isolation_unavailable_negative() {
     );
     assert!(status.success());
     let proxy_report: StrictProbeReport =
-        serde_json::from_slice(&fs::read(work_dir.join("probe_report_proxy.json")).unwrap()).unwrap();
+        serde_json::from_slice(&fs::read(work_dir.join("probe_report_proxy.json")).unwrap())
+            .unwrap();
     assert!(proxy_report.write_inside_ok);
     assert!(proxy_report.write_outside_denied);
     assert!(!outside_path.exists());
@@ -2066,7 +2072,10 @@ fn t_f011_010_external_sigkill_on_child_observed_by_reconcile_and_shutdown() {
     } = explicit_launch(
         &runtime_dir,
         "fixture_pty_worker_entrypoint",
-        &[("role", "pty_worker"), ("sync_sock", &sync_sock_path.display().to_string())],
+        &[
+            ("role", "pty_worker"),
+            ("sync_sock", &sync_sock_path.display().to_string()),
+        ],
     );
 
     let spec = HostBootstrapSpec {
@@ -2256,7 +2265,10 @@ fn t_f011_010_external_sigkill_on_child_observed_by_reconcile_and_shutdown() {
     } = explicit_launch(
         &rt_b,
         "fixture_pty_worker_entrypoint",
-        &[("role", "pty_worker"), ("sync_sock", &sync_b_path.display().to_string())],
+        &[
+            ("role", "pty_worker"),
+            ("sync_sock", &sync_b_path.display().to_string()),
+        ],
     );
     let mut bootstrap_b = spec;
     bootstrap_b.runtime_dir = rt_b.clone();

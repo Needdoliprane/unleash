@@ -149,16 +149,19 @@ const ATTESTATION_FIELDS: [&str; 2] = ["effective_environment_digest", "allocati
 
 /// Le refus attendu : une violation typée du contrat de `artifact`, jamais un accord amputé.
 fn assert_contract_violation<T: std::fmt::Debug>(
-    outcome: Result<T, ProcessHostError>,
+    outcome: &Result<T, ProcessHostError>,
     artifact: &'static str,
 ) {
-    match outcome {
-        Err(ProcessHostError::ContractViolation {
-            artifact: refused,
-            ..
-        }) if refused == artifact => {}
-        other => panic!("contrat {artifact} : refus typé attendu, obtenu {other:?}"),
-    }
+    assert!(
+        matches!(
+            outcome,
+            Err(ProcessHostError::ContractViolation {
+                artifact: refused,
+                ..
+            }) if *refused == artifact
+        ),
+        "contrat {artifact} : refus typé attendu, obtenu {outcome:?}"
+    );
 }
 
 // T-F011-002 / REQ-TERM-002 : le manifeste privé porte l'état de contrôle natif qualifié et les
@@ -183,10 +186,7 @@ fn t_f011_002_manifest_without_control_state_is_refused() {
             &omitted,
         );
         write_private_file_atomic(&path, &serde_json::to_vec_pretty(&document).unwrap()).unwrap();
-        assert_contract_violation(
-            HostManifest::load_private(&path),
-            "manifeste host",
-        );
+        assert_contract_violation(&HostManifest::load_private(&path), "manifeste host");
     }
 }
 
@@ -205,7 +205,7 @@ fn t_f011_003_bootstrap_without_environment_mode_is_refused() {
             &omitted,
         );
         assert_contract_violation(
-            HostBootstrapSpec::decode(&serde_json::to_vec(&document).unwrap()),
+            &HostBootstrapSpec::decode(&serde_json::to_vec(&document).unwrap()),
             "bootstrap",
         );
     }
@@ -301,7 +301,7 @@ fn t_f011_003_handshake_ack_without_environment_digests_is_refused() {
         let (mut stream, _) = listener.accept().unwrap();
         let request: Value =
             serde_json::from_slice(&read_frame(&mut stream).unwrap().unwrap()).unwrap();
-        assert_eq!(request["op"], json!("handshake"));
+        assert_eq!(request.get("op"), Some(&json!("handshake")));
         let complete = HostResponse::HandshakeAck {
             effective_environment_digest: bootstrap.expected_effective_environment_digest,
             allocation_context_digest: bootstrap.allocation_context_digest,
@@ -336,7 +336,7 @@ fn t_f011_003_handshake_ack_without_environment_digests_is_refused() {
         Sha256Digest::from_bytes(b"synthetic-contract-handshake"),
     );
     assert_contract_violation(
-        client.call(&HostRequest::Handshake {
+        &client.call(&HostRequest::Handshake {
             header,
             current_secret: SECRET.into(),
             rotate_to_secret: None,

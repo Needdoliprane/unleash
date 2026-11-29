@@ -1058,9 +1058,7 @@ fn launch_permit_starts_packaged_host() -> TestResult {
     assert_ne!(proof.child.pid, proof.host.pid);
     assert_eq!(
         proof.context_digest,
-        fixture
-            .bootstrap
-            .allocation_context_digest
+        fixture.bootstrap.allocation_context_digest
     );
     assert_eq!(
         payload.get("output_digest"),
