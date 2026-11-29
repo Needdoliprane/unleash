@@ -13,8 +13,8 @@ use unleash_agent_worker::{
     WorkerReplyKind, WorkerWireVersion, run_inherited_channel,
 };
 use unleash_domain::{
-    ActorId, AgentLevel, AttemptId, DaemonInstanceId, GuardTruth, InvocationId, ProjectId, Revision,
-    RunId, RunState, Sha256Digest,
+    ActorId, AgentLevel, AttemptId, DaemonInstanceId, GuardTruth, InvocationId, ProjectId,
+    Revision, RunId, RunState, Sha256Digest,
 };
 use unleash_harness::contract::{SchemaCheck, SchemaVerdict, evaluate_schema_rule};
 use unleash_platform::{current_boot_identity, effective_uid};
@@ -392,7 +392,8 @@ fn configure_native_sequence_skill(skill: &mut Value, profile: &mut Value) {
         "severity": "required", "on_unknown": "fail", "parameters": {"target": "input"}
     });
     let pin = json!({"id": "input-shape", "sha256": canonical_sha256(&input).unwrap().hex()});
-    skill.pointer_mut("/contract/rules")
+    skill
+        .pointer_mut("/contract/rules")
         .and_then(Value::as_array_mut)
         .expect("pinned completion rule")
         .insert(0, input);
