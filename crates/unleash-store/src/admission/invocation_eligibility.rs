@@ -532,8 +532,8 @@ impl EffectTarget {
             ("skill", &documents.skill_version, hashes.skill),
             ("contract", &documents.contract_version, hashes.contract),
         ] {
-            if !registry_pin(conn, (kind, project), RegistryLookup::Version(version))?
-                .is_some_and(|pin| pin.digest == hash)
+            if registry_pin(conn, (kind, project), RegistryLookup::Version(version))?
+                .is_none_or(|pin| pin.digest != hash)
             {
                 return Ok(false);
             }
