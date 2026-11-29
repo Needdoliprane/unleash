@@ -175,9 +175,6 @@ struct Binding {
     node: String,
     step_attempt: u32,
     profile_version: String,
-    workflow_entry: bool,
-    configured_profile: Option<ConfiguredProviderProfile>,
-    role_model_policy: Option<(PinnedRolePolicy, ModelConstraints)>,
     policy_hash: String,
     bundle_schema: i64,
     context: String,
@@ -208,9 +205,6 @@ impl Binding {
             node: row.get("definition_node_id")?,
             step_attempt: row.get("step_attempt")?,
             profile_version: row.get("requested_model_profile_version_id")?,
-            workflow_entry: row.get("workflow_entry")?,
-            configured_profile: None,
-            role_model_policy: None,
             policy_hash: row.get("allowed_model_policy_hash")?,
             bundle_schema: row.get("bundle_schema")?,
             context: row.get("manifest_id")?,
@@ -219,12 +213,12 @@ impl Binding {
             context_revision: row.get("base_session_revision")?,
         })
     }
+}
 
-    fn configured_profile_digest(&self) -> Option<Sha256Digest> {
-        self.configured_profile
-            .as_ref()
-            .map(|profile| profile.configuration_digest)
-    }
+struct AssignmentPolicy {
+    profile: ConfiguredProviderProfile,
+    policy: PinnedRolePolicy,
+    constraints: ModelConstraints,
 }
 
 const READY_BINDING_SQL: &str = "SELECT t.mission_id,t.run_id,t.step_id,t.contract_version_id,t.scope_id,t.scope_revision,
@@ -233,8 +227,7 @@ const READY_BINDING_SQL: &str = "SELECT t.mission_id,t.run_id,t.step_id,t.contra
                 sess.session_id,a.role_version_id,r.workflow_version_id,b.requested_model_profile_version_id,
                 w.content_hash AS definition_hash,s.definition_node_id,s.step_attempt,
                 b.allowed_model_policy_hash,b.schema_version AS bundle_schema,c.manifest_id,
-                c.content_hash AS context_hash,c.schema_version AS context_schema,c.base_session_revision,
-                cr.command_type='StartRun' AS workflow_entry
+                c.content_hash AS context_hash,c.schema_version AS context_schema,c.base_session_revision
          FROM tasks t
          JOIN workflow_runs r ON r.run_id=t.run_id AND r.mission_id=t.mission_id
          JOIN step_instances s ON s.step_id=t.step_id AND s.run_id=t.run_id
@@ -299,7 +292,7 @@ fn read_binding(
     daemon: &DaemonStateRow,
     command: &AssignmentCommand<'_>,
     assignee: AgentId,
-) -> Result<Binding, StoreError> {
+) -> Result<(Binding, AssignmentPolicy), StoreError> {
     let envelope = command.envelope;
     let prep = command.preparation;
     if daemon.mode != DaemonMode::Ready {
@@ -312,7 +305,7 @@ fn read_binding(
             message: "task assignment was resolved in another daemon epoch".to_owned(),
         });
     }
-    let mut row = conn
+    let row = conn
         .query_row(
             READY_BINDING_SQL,
             named_params! {
@@ -364,21 +357,22 @@ fn read_binding(
         (&row.role_version, prep.assignment_id),
         project,
     )?;
-    if row.workflow_entry || policy.is_some() {
-        let profile = configured_profile(conn, daemon, &row.profile_version, project)?;
-        if let Some(policy) = policy {
-            let constraints = policy.constraints(
-                conn,
-                (daemon.authority_generation, project),
-                &profile,
-                &definition,
-                (&row.node, row.step_attempt),
-            )?;
-            row.role_model_policy = Some((policy, constraints));
-        }
-        row.configured_profile = Some(profile);
-    }
-    Ok(row)
+    let profile = configured_profile(conn, daemon, &row.profile_version, project)?;
+    let constraints = policy.constraints(
+        conn,
+        (daemon.authority_generation, project),
+        &profile,
+        &definition,
+        (&row.node, row.step_attempt),
+    )?;
+    Ok((
+        row,
+        AssignmentPolicy {
+            profile,
+            policy,
+            constraints,
+        },
+    ))
 }
 
 fn configured_profile(
@@ -465,13 +459,11 @@ pub(crate) fn verify_published(
     let assignee = agent_id(command.envelope)?;
     store.read_snapshot(|conn, _| {
         let daemon = read_daemon_state_conn(conn)?;
-        let binding = read_binding(conn, store.config(), &daemon, &command, assignee)?;
+        let (binding, policy) = read_binding(conn, store.config(), &daemon, &command, assignee)?;
         crate::task_bundle::require_selected_bundle(conn, &command, assignee)?;
         let bundle = read_document(conn, store.config(), preparation.effective_bundle_hash)?;
-        verify_bundle_document(&command, assignee, &binding, &bundle)?;
-        if let Some(digest) = binding.configured_profile_digest() {
-            read_verified_object_bytes_conn(conn, store.config(), digest)?;
-        }
+        verify_bundle_document(&command, assignee, &binding, &policy, &bundle)?;
+        read_verified_object_bytes_conn(conn, store.config(), policy.profile.configuration_digest)?;
         let context_hash = binding.context_hash.parse().map_err(|_| {
             StoreError::InvariantViolation("invalid context manifest digest".to_owned())
         })?;
@@ -496,23 +488,19 @@ fn verify_bundle_document(
     command: &AssignmentCommand<'_>,
     assignee: AgentId,
     binding: &Binding,
+    authority: &AssignmentPolicy,
     bundle: &Value,
 ) -> Result<(), StoreError> {
     let preparation = command.preparation;
-    if binding
-        .configured_profile_digest()
-        .is_some_and(|digest| bundle.get("requested_model_profile_digest") != Some(&json!(digest)))
-    {
+    let digest = authority.profile.configuration_digest;
+    if bundle.get("requested_model_profile_digest") != Some(&json!(digest)) {
         return Err(StoreError::EvidenceUnavailable(
             "configured task profile digest differs from its selected version".to_owned(),
         ));
     }
-    if let Some((policy, constraints)) = &binding.role_model_policy {
-        let profile = binding.configured_profile.as_ref().ok_or_else(|| {
-            StoreError::InvariantViolation("missing profile for a pinned role policy".to_owned())
-        })?;
-        policy.verify_bundle(profile, bundle, constraints)?;
-    }
+    authority
+        .policy
+        .verify_bundle(&authority.profile, bundle, &authority.constraints)?;
     let bundle_identity = json!({
         "schema_version": binding.bundle_schema,
         "agent_id": assignee,
@@ -558,8 +546,8 @@ pub(crate) fn verify_staged_bundle(
     assignee: AgentId,
     document: &Value,
 ) -> Result<(), StoreError> {
-    let binding = read_binding(conn, config, daemon, command, assignee)?;
-    verify_bundle_document(command, assignee, &binding, document)
+    let (binding, policy) = read_binding(conn, config, daemon, command, assignee)?;
+    verify_bundle_document(command, assignee, &binding, &policy, document)
 }
 
 pub(crate) fn read_document(
@@ -591,12 +579,10 @@ pub(crate) fn queue_tx(
     let envelope = command.envelope;
     let prep = command.preparation;
     let assignee = agent_id(envelope)?;
-    let binding = read_binding(tx, config, daemon, command, assignee)?;
+    let (binding, policy) = read_binding(tx, config, daemon, command, assignee)?;
     crate::task_bundle::require_selected_bundle(tx, command, assignee)?;
-    if binding.role_model_policy.is_some() {
-        let bundle = read_document(tx, config, prep.effective_bundle_hash)?;
-        verify_bundle_document(command, assignee, &binding, &bundle)?;
-    }
+    let bundle = read_document(tx, config, prep.effective_bundle_hash)?;
+    verify_bundle_document(command, assignee, &binding, &policy, &bundle)?;
     let run = binding.run.parse::<RunId>().map_err(|_| {
         StoreError::InvariantViolation("invalid run identity for ready task".to_owned())
     })?;
@@ -649,13 +635,11 @@ pub(crate) fn queue_tx(
             prep.effective_bundle_hash.as_prefixed_str(),
         ),
         ("context_manifest_id", binding.context_hash.clone()),
-    ]
-    .into_iter()
-    .chain(
-        binding
-            .configured_profile_digest()
-            .map(|digest| ("requested_model_profile_version_id", digest.to_string())),
-    );
+        (
+            "requested_model_profile_version_id",
+            policy.profile.configuration_digest.to_string(),
+        ),
+    ];
     for (field, hash) in references {
         tx.execute(
             "INSERT INTO object_references (reference_id,object_hash,owner_kind,owner_id,source_field,state)

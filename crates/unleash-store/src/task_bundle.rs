@@ -305,12 +305,7 @@ impl UnleashStore {
             daemon,
             (envelope, caller, assignee),
             slot,
-        )?
-        .ok_or_else(|| {
-            StoreError::EvidenceUnavailable(
-                "no bundle selected for the active task assignment".to_owned(),
-            )
-        })?;
+        )?;
         Ok((
             canonical_sha256(&material.bundle)?,
             material.trigger_event_id,

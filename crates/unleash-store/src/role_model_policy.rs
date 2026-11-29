@@ -128,20 +128,19 @@ impl QueuedRolePolicies {
         };
         let bundle = match read_document(conn, config, hash) {
             Ok(bundle) => bundle,
-            Err(error @ (StoreError::EvidenceUnavailable(_)
-            | StoreError::NotFound(_)
-            | StoreError::Io(_)
-            | StoreError::Protocol(_))) => {
+            Err(
+                error @ (StoreError::EvidenceUnavailable(_)
+                | StoreError::NotFound(_)
+                | StoreError::Io(_)
+                | StoreError::Protocol(_)),
+            ) => {
                 tracing::warn!(bundle_hash = %hash, code = ?error.error_code(), "queued bundle unavailable");
                 return Ok(false);
             }
             Err(error) => return Err(error),
         };
-        let Some(fields) = bundle.as_object() else {
+        let Some(raw) = bundle.get("role_model_policy") else {
             return Ok(false);
-        };
-        let Some(raw) = fields.get("role_model_policy") else {
-            return Ok(true);
         };
         let Ok(reference) = serde_json::from_value::<BundlePolicyRef>(raw.clone()) else {
             return Ok(false);
@@ -183,7 +182,7 @@ impl PinnedRolePolicy {
         config: &StoreConfig,
         (role_version, assignment_id): (&str, Uuid),
         project: ProjectId,
-    ) -> Result<Option<Self>, StoreError> {
+    ) -> Result<Self, StoreError> {
         let (kind, owner, hash): (String, String, String) = conn
             .query_row(
                 "SELECT v.scope_kind,v.scope_owner_key,v.content_hash
@@ -204,9 +203,9 @@ impl PinnedRolePolicy {
             .optional()?
             .ok_or_else(|| conflict("assigned role publication is unavailable"))?;
         let role_document = read_document(conn, config, hash.parse()?)?;
-        let Some(raw) = role_document.get("model_policy") else {
-            return Ok(None);
-        };
+        let raw = role_document
+            .get("model_policy")
+            .ok_or_else(|| conflict("published role has no pinned model policy"))?;
         if !raw.get("policy_ref").is_some_and(Value::is_object) {
             return Err(conflict("invalid pinned role model policy"));
         }
@@ -223,12 +222,12 @@ impl PinnedRolePolicy {
             &rule.policy_ref.id,
             rule.policy_ref.version,
         )?;
-        Ok(Some(Self {
+        Ok(Self {
             scope,
             scope_id,
             rule,
             published,
-        }))
+        })
     }
 
     fn snapshot(&self) -> PolicySnapshot<'_> {
@@ -274,7 +273,8 @@ impl PinnedRolePolicy {
         let mut fallbacks = Vec::new();
         if self.rule.fallback_allowed {
             for reference in self.published.fallback_profiles() {
-                let fallback = require_profile(conn, authority, Some(project), reference)?;
+                let profile_scope = (self.scope == SettingsScopeKind::Project).then_some(project);
+                let fallback = require_profile(conn, authority, profile_scope, reference)?;
                 if self.allows_profile(&fallback) {
                     fallbacks.push(reference.clone());
                 }
@@ -458,15 +458,11 @@ pub(crate) fn resolve_bundle_material(
     daemon: &DaemonStateRow,
     (envelope, caller, assignee): (&CommandEnvelope, &CallerAuthority, AgentId),
     slot: &AssignmentRevision,
-) -> Result<Option<BundleMaterial>, StoreError> {
+) -> Result<BundleMaterial, StoreError> {
     let project = envelope
         .project_id
         .ok_or_else(|| conflict("task project is required for role model policy"))?;
-    let Some(policy) =
-        PinnedRolePolicy::resolve(conn, config, (&slot.role_version, slot.id), project)?
-    else {
-        return Ok(None);
-    };
+    let policy = PinnedRolePolicy::resolve(conn, config, (&slot.role_version, slot.id), project)?;
     let task = ActivatedTask::read(conn, daemon, envelope, slot)?;
     let skill = resolve_assigned_primary_skill(
         conn,
@@ -524,14 +520,14 @@ pub(crate) fn resolve_bundle_material(
         "effective_model_policy": effective_policy,
         "limits": limits,
     });
-    Ok(Some(BundleMaterial {
+    Ok(BundleMaterial {
         context_plan,
         context,
         trigger_event_id: task.trigger.parse().map_err(|_| {
             StoreError::InvariantViolation("invalid retained task activation ID".to_owned())
         })?,
         bundle,
-    }))
+    })
 }
 
 fn task_limits(

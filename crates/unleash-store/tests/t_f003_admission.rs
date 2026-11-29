@@ -1001,7 +1001,6 @@ fn t_f003_009_budget_failure_rolls_back_attempt_lease_capacity_and_deficit() {
     );
 }
 
-
 // T-F003-005 — Un document d'invocation illisible ne bloque pas les autres unités.
 #[test]
 fn t_f003_005_unreadable_bundle_does_not_block_other_units() {
@@ -1032,11 +1031,18 @@ fn t_f003_005_unreadable_bundle_does_not_block_other_units() {
         .unwrap();
 
     let snapshot = store.execution_admission_snapshot(POOL).unwrap();
-    let queued: Vec<_> = snapshot.queued.iter().map(|candidate| candidate.unit).collect();
+    let queued: Vec<_> = snapshot
+        .queued
+        .iter()
+        .map(|candidate| candidate.unit)
+        .collect();
     assert!(!queued.contains(&unit(1)));
     assert!(queued.contains(&unit(2)));
     assert!(queued.contains(&unit(5)));
     let commit = admit(&store, object, 2);
     assert_eq!(commit.unit, unit(2));
-    assert_eq!(store.execution_pool_state(POOL).unwrap().current_occupation, 1);
+    assert_eq!(
+        store.execution_pool_state(POOL).unwrap().current_occupation,
+        1
+    );
 }
