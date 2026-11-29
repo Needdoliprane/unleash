@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Versioned model authority published through Settings (REQ-MODEL-002).
 
-use std::{collections::BTreeMap, fmt};
+use std::collections::{BTreeMap, HashSet};
+use std::{fmt, hash::Hash};
 
 use rusqlite::{Transaction, params};
 use serde::{Deserialize, Serialize};
@@ -238,16 +239,16 @@ fn project(history: &[Fact]) -> Result<Vec<ModelPolicyVersion>, StoreError> {
             ));
         }
     }
-    let mut versions: Vec<ModelPolicyVersion> = Vec::new();
+    let mut published_ids = HashSet::new();
+    let mut versions = Vec::new();
     for fact in history {
         let Fact::Published { document, digest } = fact else {
             continue;
         };
         let identity = (document.policy_id.clone(), document.version);
-        let duplicated = versions.iter().any(|published| {
-            published.policy_id == document.policy_id && published.version == document.version
-        });
-        if &document.digest()? != digest || duplicated {
+        if !published_ids.insert((&document.policy_id, document.version))
+            || &document.digest()? != digest
+        {
             return Err(conflict(
                 "conflicting model policy versions in the same scope",
             ));
@@ -397,7 +398,8 @@ fn validate_publish(
     limits: &ModelPolicyLimits,
 ) -> Result<(), StoreError> {
     limits.validate()?;
-    if !is_unique(allowed_profiles)
+    let allowed: HashSet<_> = allowed_profiles.iter().collect();
+    if allowed.len() != allowed_profiles.len()
         || !is_unique(fallback_profiles)
         || !is_unique(allowed_capabilities)
     {
@@ -422,9 +424,7 @@ fn validate_publish(
         ));
     }
     // Chaque repli doit figurer parmi les profils autorisés (F012/interfaces).
-    if fallback_profiles
-        .iter()
-        .any(|fallback| !allowed_profiles.contains(fallback))
+    if fallback_profiles.iter().any(|fallback| !allowed.contains(fallback))
     {
         return Err(conflict(
             "a model policy fallback is not an allowed profile",
@@ -433,11 +433,9 @@ fn validate_publish(
     Ok(())
 }
 
-fn is_unique<T: PartialEq>(values: &[T]) -> bool {
-    values
-        .iter()
-        .enumerate()
-        .all(|(index, value)| !values.iter().take(index).any(|other| other == value))
+fn is_unique<T: Eq + Hash>(values: &[T]) -> bool {
+    let mut seen = HashSet::with_capacity(values.len());
+    values.iter().all(|value| seen.insert(value))
 }
 
 /// Forme `probe_reference` du contrat IPC : au moins un caractère non blanc, aucun caractère de
