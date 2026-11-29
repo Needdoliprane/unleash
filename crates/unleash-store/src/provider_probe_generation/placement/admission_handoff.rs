@@ -240,7 +240,8 @@ impl UnleashStore {
         &self,
         command: &CommandEnvelope,
         caller: &CallerAuthority,
-    ) -> Result<Option<(Option<StagedManagedGenerationPlacement>, BrokerEvaluation)>, StoreError> {
+    ) -> Result<Option<(Option<StagedManagedGenerationPlacement>, BrokerEvaluation)>, StoreError>
+    {
         crate::provider_profile_validation::validate_envelope_identity(command, caller)?;
         let command = command.clone();
         let caller = caller.clone();

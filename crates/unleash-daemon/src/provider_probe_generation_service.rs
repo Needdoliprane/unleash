@@ -33,7 +33,8 @@ type PlaceGeneration = Box<
             &CommandEnvelope,
             &CallerAuthority,
             Option<StagedManagedGenerationPlacement>,
-        ) -> Result<Option<(StagedManagedGenerationPlacement, GenerationExchange)>, StoreError>
+        )
+            -> Result<Option<(StagedManagedGenerationPlacement, GenerationExchange)>, StoreError>
         + Send,
 >;
 

@@ -62,8 +62,9 @@ fn t_f012_015_start_hands_off_the_same_prepared_probe_once() -> TestResult {
     let calls = Arc::new(AtomicUsize::new(0));
     fixture.clock.advance_ms(1);
 
-    let (staged, _) = run_start_job_with_fixture(&fixture, &state, &command, Some(listener), &calls)?
-        .ok_or("the start job did not stage the verified placement")?;
+    let (staged, _) =
+        run_start_job_with_fixture(&fixture, &state, &command, Some(listener), &calls)?
+            .ok_or("the start job did not stage the verified placement")?;
     let completed = store
         .inspect_broker_action(action)?
         .ok_or("generation action missing after placement")?;

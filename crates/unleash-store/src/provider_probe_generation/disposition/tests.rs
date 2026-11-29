@@ -129,7 +129,8 @@ fn t_f012_015_waiting_generation_reads_its_attested_launch_dispatch() -> TestRes
         .ok_or("generation preparation receipt missing")?;
     let listener = generation_fixture::recorded_service(&store, &caller, &command)?;
     let launch_dispatch = listener.dispatch_id;
-    let evidence = store.stage_managed_provider_generation_placement(&command, &caller, listener)?;
+    let evidence =
+        store.stage_managed_provider_generation_placement(&command, &caller, listener)?;
     let (admission, candidate) =
         store.admit_staged_managed_generation(&command, &caller, evidence, |_, unit| {
             Ok((AdmissionDecision::Wait, unit))
