@@ -2,6 +2,7 @@
 """Render the tracked development overview from the existing goal files."""
 
 import argparse
+import posixpath
 import re
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -21,6 +22,8 @@ STATUS_LABELS = {
 }
 HEADING = re.compile(r"^(#{2,6}) (.+)$", re.MULTILINE)
 STATUS = re.compile(r"^- Statut\s*:\s*(\w+)\s*$", re.MULTILINE)
+LINK = re.compile(r"(\[[^\]]*\]\()([^)\s]+)(\))")
+UNTOUCHED_TARGETS = ("http://", "https://", "mailto:", "/")
 
 
 def section(text, title):
@@ -110,11 +113,31 @@ def render(root):
     return "\n".join(output).rstrip() + "\n"
 
 
+def rebase_links(text, base):
+    """Rebase les liens relatifs d'une fiche recopiée dans la vue, qui vit au-dessus de son dossier.
+
+    Les liens d'une fiche sont relatifs à `goals/<jalon>/` ; la vue est dans `.claude/state/`.
+    `journal.md#ancre` devient `goals/<jalon>/journal.md#ancre`, `../g0000-v1/goal.md#x` devient
+    `goals/g0000-v1/goal.md#x`, un ancre seule désigne l'ancre de la fiche. Les liens externes et
+    absolus ne changent pas.
+    """
+    def rebased(match):
+        target = match[2]
+        if target.startswith("#"):
+            return f"{match[1]}{base}/goal.md{target}{match[3]}"
+        if target.startswith(UNTOUCHED_TARGETS):
+            return match[0]
+        path, separator, anchor = target.partition("#")
+        return f"{match[1]}{posixpath.normpath(posixpath.join(base, path))}{separator}{anchor}{match[3]}"
+
+    return LINK.sub(rebased, text)
+
+
 def append_actions(output, name, source):
     output.extend(["", f"[Fiche](goals/{name}/goal.md) · [Journal](goals/{name}/journal.md)"])
     actions = section(source, "Actions de clôture ouvertes")
     if actions:
-        output.extend(["", actions])
+        output.extend(["", rebase_links(actions, f"goals/{name}")])
 
 
 def replace_view(target, content):
