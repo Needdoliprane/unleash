@@ -884,7 +884,10 @@ mod tests {
         else {
             panic!("a Git refusal observation is expected");
         };
-        assert_eq!(stored, super::receipt(&receipt));
+        assert!(
+            stored == super::receipt(&receipt),
+            "the projection must preserve the complete Git refusal receipt"
+        );
         assert_eq!(reason.as_deref(), Some(TARGET_MOVED));
 
         assert!(project(&observation(intent.clone(), "free-form Git error")).is_err());
