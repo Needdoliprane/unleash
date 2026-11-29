@@ -1924,11 +1924,51 @@ de plus. Ces mesures portent sur l’espace du banc Docker.
   verrou libre) et l'a arrêté par SIGTERM : terminé en moins de cinq
   secondes. Défaut préexistant noté sur `goal/g0004-m3` : le harnais ne
   récolte pas son démon quand le délai est atteint.
-- **Gates de la pointe M2** `c2d11076` : première passe 14:24 UTC,
-  reprise 15:09 UTC, banc nommé. Renderer ×5, formatage, Clippy, doc et
-  porte des dépendances verts ; campagne non acquise (deux échecs « No
-  space left on device »), à rejouer en mode `shared` sur la branche
-  finale du jalon. (`evidence/g0003-m2/gates-20261129/`)
+- **Gates de la pointe M2** `c2d11076` (banc nommé) : première passe
+- 14:24 UTC, arrêtée par la saturation du disque (« No space left on
+- device » pendant la campagne) ; seconde passe 15:09 UTC, terminée :
+- formatage, Clippy, doc et porte des dépendances verts ; campagne en
+- échec, code 101, trois tests :
+- `t_f011_005_c5_fixture_uses_real_configured_scope_and_native_pty` et `
+- t_f011_005_acquisition_result_does_not_release_expired_lease_assertion
+- s` (`e2e_m2_terminal_recovery`),
+- `stale_restore_is_rejected_before_backup_lookup_or_new_effect`
+- (`repro_f018_007`). Journal :
+- `.claude/evidence/g0000-v1/bench/20261124/logs/m2tip-test.log` (en-
+- tête `commit=c2d11076`, un marqueur). Les trois passent sur la lignée
+- intégrée dans le banc commun (`d33bff09` : 936 réussites, 0 échec, 28
+- ignorés) ; le troisième est corrigé par `f7babfc9`. Première rédaction
+- de cette entrée, le 29 novembre, corrigée sur la remarque de la revue
+- Standards : elle attribuait à tort la seconde passe à deux « No space
+- left on device ».
+
+- **Qualification de `bench.sh`** : le pilote `qualify-bench.sh` a rendu
+- `code 4` après ses trois chemins. Son dernier contrôle cherchait la
+- chaîne `ne-doit-pas-tourner` dans le journal du refus ; `bench.sh` y
+- écrit toujours la ligne de commande de l'invité (`run <étiquette> :
+- /bin/sh -c echo ne-doit-pas-tourner`) avant la garde. Le journal fait
+- 54 octets, sans marqueur ni sortie d'invité : la garde a refusé (code
+- 3, « Espace insuffisant »). Le pilote reste à corriger pour chercher
+- une ligne isolée. Un refus de garde laisse un journal sans marqueur
+- terminal : ce n'est jamais le résultat d'un contrôle.
+
+- **Ligne de jalon ouverte** : « F012 · Placement distant approuvé »
+- (REQ-MODEL-015, REQ-MODEL-006). Le dossier exige un placement
+- `approved_remote` ; `PlacementMethod` ne connaît que
+- `ManagedProcessNoEgress` : une sonde distante tarifiée se prépare mais
+- n'est jamais placée. Lacune de développement, pas question de contrat
+- (revues de la tranche « identité du profil de sonde, budgets et
+- plafond »).
+
+- **Décision de ROOT sur les deux formes de message** (revue Standards,
+- constat 5) : les champs optionnels de l'hôte de processus dont
+- l'absence signifie l'ancien comportement (`crates/unleash-process-
+- host/src/manifest.rs`, `a465410d`) et la lecture « reference-only »
+- des profils sans identité configurée (`crates/unleash-
+- store/src/provider_profiles.rs`) sont des chemins de compatibilité que
+- le régime de la V1 publiable n'admet pas : tranche de suppression
+- ouverte, test d'abord ; jusqu'à sa remise, ces occurrences ne sont pas
+- justifiées au dossier.
 - **Intégration `dev` ← M2** : fusion de `goal/g0003-m2@c2d11076`
   résolue sur `task/g0000-v1/integrate-m2@d6d897a0`. Douze conflits :
   état de gouvernance, rapport M1 et `anchor.rs` côté `dev` (les deux

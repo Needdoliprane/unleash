@@ -8895,18 +8895,21 @@ Dans le renderer, lancer `node --import <hook> ./node_modules/vite/bin/vite.js b
 
 ## 29 novembre — Gates de la pointe du jalon et incident du disque
 
-ROOT (session ZCode). Gates de `goal/g0003-m2@c2d11076` : renderer ×5,
-formatage, Clippy, doc et porte des dépendances verts ; la campagne Rust
-n'est pas acquise. Les deux passes (14:24 et 15:09 UTC) ont tourné dans
-un banc nommé hors `shared`, qui a saturé le disque de la machine
-virtuelle Docker partagée avec AIFM et Hector (« No space left on device
-»). Cause et nettoyage : journal du programme, section du 29 novembre.
-Journaux des contrôles : `evidence/g0003-m2/gates-20261129/`.
-La campagne est rejouée en mode `shared` sur la branche finale du jalon,
-avec les deux tranches en cours (identité du profil de sonde, budgets et
-plafond ; réveil du worker F003). La fusion de la lignée M2 dans `dev`
-est préparée sur `task/g0000-v1/integrate-m2@d6d897a0` et ses gates
-tournent dans le banc commun.
+ROOT (session ZCode). Gates de `goal/g0003-m2@c2d11076`, banc nommé :
+formatage, Clippy, doc et porte des dépendances verts ; campagne en
+échec (code 101, journal
+`.claude/evidence/g0000-v1/bench/20261124/logs/m2tip-test.log`, un
+marqueur) : trois tests, deux fixtures F011-005 de
+`e2e_m2_terminal_recovery`
+(`c5_fixture_uses_real_configured_scope_and_native_pty`,
+`acquisition_result_does_not_release_expired_lease_assertions`) et
+`repro_f018_007`. La première passe (14:24 UTC) avait été arrêtée par la
+saturation du disque de la machine virtuelle Docker, causée par ce banc
+nommé hors `shared` (RETEX-012). Les trois tests passent sur la lignée
+intégrée dans le banc commun (`d33bff09` : 936 réussites, 0 échec) ;
+l'ordre de restauration est corrigé par `f7babfc9`. Cette section a été
+corrigée le 29 novembre : elle attribuait à tort la seconde passe à deux
+« No space left on device ».
 
 ## 29 novembre — Correctifs de ROOT, banc qualifié, montée vitest
 
