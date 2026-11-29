@@ -1900,3 +1900,60 @@ de plus. Ces mesures portent sur l’espace du banc Docker.
 - **M1 clos** : `dev@34474e3a` (`dev@299c680e` plus le correctif des dépendances revu le 25 novembre), gates Linux vertes dans le banc, CI verte sur ses cinq jobs (exécution `46270479352`). [Journal M1](../g0002-m1/journal.md#29-novembre--ci-de-dev-verte-jalon-clos)
 - **Vague lancée** (quatre rédacteurs, `evidence/g0000-v1/plans/20261129/lancement-commun.md`) : M2 « identité du profil de sonde, budgets et plafond » (reprise de `probe-profile-id`), M2 « réveil automatique du worker F003 », M3 « verdict de clôture F008 » (travail non commité), M4 « producteur de discovery F009 » (vingt chemins non commités à trier) ; un agent du cycle de vie retire les worktrees et branches intégrés.
 - **À faire** : composition M2 puis intégration sur `dev` ; réconciliation M2 → M3 → M4 (M3 et M4 sont partis de l'ancienne M2 `a4b5ed0`) ; retirer la branche de sonde `ci-probe`.
+
+- **Incident du disque de la machine virtuelle Docker** (14:45–15:08
+  UTC) : cause établie, c'est ROOT. Les gates de M1 puis de la pointe M2
+  ont tourné dans un banc nommé (`unleash-bench-root-20261129`) qui
+  partage le volume de compilation sans le sélecteur `shared` ; sans
+  `CARGO_INCREMENTAL=0` ni debuginfo de campagne, une campagne y compile
+  une seconde famille d'artefacts de plus de 100 Go. Le disque de 218
+  Go, partagé avec AIFM et Hector, a été saturé : tout contrôle refusé
+  pendant vingt minutes (« No space left on device »), conteneurs des
+  deux autres projets incapables de démarrer. Retrait sous le verrou des
+  bancs, après listage lu : `debug/incremental` et `debug/doc` (54 Go),
+  593 binaires de test de plus de six heures (71 Go), puis la famille
+  hors `shared` par unités entières, sorties et empreintes (résultat
+  consigné plus bas). Règle : plus aucun banc nommé pour cargo ; ROOT
+  passe par le sélecteur `shared`.
+  (`evidence/g0000-v1/lifecycle/20261129/`)
+- **Banc commun bloqué par un démon orphelin** (15:23–15:44 UTC) : le
+  contrôle de suites du rédacteur M3 a laissé le `unleashd` de la
+  fixture `e2e_m0_surfaces` après l'échec de ce test sur son délai de 10
+  s ; `require_idle` refusait tout contrôle aux quatre rédacteurs. ROOT
+  a vérifié l'orphelin (parent docker-init, plus aucun binaire de test,
+  verrou libre) et l'a arrêté par SIGTERM : terminé en moins de cinq
+  secondes. Défaut préexistant noté sur `goal/g0004-m3` : le harnais ne
+  récolte pas son démon quand le délai est atteint.
+- **Gates de la pointe M2** `c2d11076` : première passe 14:24 UTC,
+  reprise 15:09 UTC, banc nommé. Renderer ×5, formatage, Clippy, doc et
+  porte des dépendances verts ; campagne non acquise (deux échecs « No
+  space left on device »), à rejouer en mode `shared` sur la branche
+  finale du jalon. (`evidence/g0003-m2/gates-20261129/`)
+- **Intégration `dev` ← M2** : fusion de `goal/g0003-m2@c2d11076`
+  résolue sur `task/g0000-v1/integrate-m2@d6d897a0`. Douze conflits :
+  état de gouvernance, rapport M1 et `anchor.rs` côté `dev` (les deux
+  lignées portent le même témoin de sortie avant récolte, `dev` garde
+  son attribut Linux) ; `Cargo.lock` côté M2 ; journal M2 côté `dev`
+  plus cinq lignes de la branche ; manifeste, sommes et vue régénérés,
+  `validate.py` 0 erreur. Gates complètes lancées dans le banc commun
+  (étiquette `m2dev`, un seul invité Rust sous une prise de verrou) ;
+  revues indépendantes puis publication sur `dev` après leur résultat.
+- **Cycle de vie** : quatre worktrees retirés et trois branches fermées
+  sans force (`evidence/g0000-v1/lifecycle/20261129/closure.md`) ; 17
+  worktrees et 70 branches à 15:45 UTC. Cinq questions de contenu
+  restent ouvertes avant d'archiver les branches latérales : montée
+  `vitest ^4.1.12` absente des cibles, intégration non établie de
+  `secfix-review`, résidu `SocketAccess` de `native-worker-wire`, deux
+  tests Python du contrat IPC et trois exemples de disposition F011
+  présents seulement sur des branches latérales.
+- **Matrice de réconciliation** (fusions à blanc par `git merge-tree`) :
+  `dev` + M2 : 12 fichiers en conflit ; M2 + M3 : 31 ; M2 + M4 : 24 ; M3
+  + M4 : 12 ; `dev` + M3 : 15 ; `dev` + M4 : 13. Ordre retenu : M2 sur
+  `dev`, puis M3, puis M4.
+- **Tranche M4** : périmètre arrêté au résidu de contrat (raison
+  `DISCOVERY_CURSOR_EXPIRED`, ligne des événements, section sqlite-
+  design réécrite sur le schéma courant), plus la lecture
+  `GetDiscoveryReceipt` en `ResyncRequired/CURSOR_EXPIRED`. La
+  validation générale de décision FINAL-02 reste une question ouverte
+  pour Louis ; ADR-23 est absent de `goal/g0005-m4` et remonte à la
+  réconciliation.

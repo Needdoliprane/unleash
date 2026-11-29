@@ -8892,3 +8892,18 @@ Le correctif est intégré sur la branche M2 en `7c41995022056cb3db690e198f18953
 Le 22 novembre 2026, les essais Settings sur SMB restent bloqués dans `dlopen`. Le second essai remplace déjà esbuild et Rollup par leurs distributions WebAssembly. `lsof` rattache son attente à l’ouverture de `fsevents.node` 2.3.3, utilisé pour la surveillance facultative des modifications.
 Sous Node 22.23.5, le banc utilise un hook `node:module.registerHooks` chargé par `node --import`. Il redirige `esbuild/lib/main.js` vers `esbuild-wasm` 0.28.2 et `rollup/dist/native.js` vers `@rollup/wasm-node` 4.68.5. Le hook renvoie `MODULE_NOT_FOUND` à la résolution facultative de `fsevents`. Les intégrités SHA-512 des deux archives concordent avec le registre npm. Le banc ponctuel réutilise le verrou et les autres dépendances du projet.
 Dans le renderer, lancer `node --import <hook> ./node_modules/vite/bin/vite.js build --outDir <pack>/vite-dist`, puis `node --import <hook> ./node_modules/vitest/vitest.mjs run src/__tests__/providerProfiles.test.tsx --pool=threads --maxWorkers=1 --minWorkers=1`. Vite 7.3.8 transforme 1 379 modules et termine en 27,99 s avec un avertissement de taille. Vitest 3.2.7 termine d’abord avec quatre tests réussis et trois filtrés. L’exécution sans filtre réussit 7/7 en 1 198,84 s. Cette campagne a chevauché une correction des mocks et démontre la reprise du banc. La fiche M2 donne l’état des contrôles du candidat et de la qualification Tauri avec le daemon.
+
+### 29 novembre — Gates de la pointe du jalon et incident du disque
+
+ROOT (session ZCode). Gates de `goal/g0003-m2@c2d11076` : renderer ×5,
+formatage, Clippy, doc et porte des dépendances verts ; la campagne Rust
+n'est pas acquise. Les deux passes (14:24 et 15:09 UTC) ont tourné dans
+un banc nommé hors `shared`, qui a saturé le disque de la machine
+virtuelle Docker partagée avec AIFM et Hector (« No space left on device
+»). Cause et nettoyage : journal du programme, section du 29 novembre.
+Journaux des contrôles : `evidence/g0003-m2/gates-20261129/`.
+La campagne est rejouée en mode `shared` sur la branche finale du jalon,
+avec les deux tranches en cours (identité du profil de sonde, budgets et
+plafond ; réveil du worker F003). La fusion de la lignée M2 dans `dev`
+est préparée sur `task/g0000-v1/integrate-m2@d6d897a0` et ses gates
+tournent dans le banc commun.
