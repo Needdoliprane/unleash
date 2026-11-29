@@ -174,14 +174,14 @@
     },
     {
       "requirement_id": "REQ-PERSIST-005",
-      "requirement": "Migrations et versions de payload sont explicites ; schéma trop récent ou migration interrompue ne sont jamais ouverts en écriture ordinaire.",
+      "requirement": "Le Store crée le schéma courant sur une base vide et exige son identité à la réouverture. Toute autre forme est refusée sans modifier la base.",
       "architecture": "architecture/sqlite-design.md",
       "feature_id": "F002",
       "feature_path": "features/F002-persistence-events",
       "acceptance_id": "AC-F002-005",
       "test_id": "T-F002-005",
       "evidence_id": "EV-F002-005",
-      "evidence_expected": "Interrompre chaque migration et ouvrir avec binaire ancien ; version/checksum et refus sans écriture.",
+      "evidence_expected": "Créer le schéma complet sur base vide, engager une commande, fermer et retrouver son reçu au redémarrage. Soumettre un schéma incompatible et un schéma partiel. Comparer avant et après le refus le catalogue et le contenu de la base. Tester SQLite et tout moteur proposé à la configuration.",
       "product_test_status": "not_run"
     },
     {
@@ -241,7 +241,7 @@
       "acceptance_id": "AC-F002-010",
       "test_id": "T-F002-010",
       "evidence_id": "EV-F002-010",
-      "evidence_expected": "C11a–d pendant backup concurrent à GC/publication ; puis backup40, host100, ancien token/commande et effets terminés depuis le snapshot ; neutralisation/capsule avant nouvelle lignée, aucun hot adopt ni retry ancien ; delta perdu gèle ses scopes ou tous les effets ; coûts non remis à zéro, objets manquants refusés.",
+      "evidence_expected": "C11a–d pendant backup concurrent à GC/publication ; puis backup40, host100, ancien token/commande et effets terminés depuis le snapshot ; neutralisation/capsule avant nouvelle lignée, aucun hot adopt ni retry ancien ; delta perdu gèle ses scopes ou tous les effets ; coûts non remis à zéro, objets manquants refusés. Un journal annexe au snapshot est refusé avant toute écriture de restauration.",
       "product_test_status": "not_run"
     },
     {

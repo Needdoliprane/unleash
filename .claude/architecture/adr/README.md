@@ -30,6 +30,10 @@ Un responsable lit l’ADR avec ses sources et tests, documente les points réfu
 
 Une supersession conserve l’ADR ancien et pointe vers le nouveau. Toutes les questions du [registre](../../brief/open-questions.md) sont tranchées en R7 ; ce qui reste est de la preuve à produire (gates `EXT-*` et `GATE-*` de la [readiness checklist](../../plans/readiness-checklist.md)), dont EXT-GUARD pour AI-Guard, et non une décision en attente. Les versions effectives de runtime sont enregistrées dans les bundles, indépendamment du statut documentaire d’un ADR.
 
+## Décision du 28 novembre 2026
+
+[ADR-23](ADR-23-current-database-schema.md) fixe la création du schéma courant sur base vide et remplace les clauses de migration de base pré-V1.
+
 ## Décisions R6
 
 - [ADR-18](ADR-18-bounded-data-iteration.md) : itération de données bornée, curseurs et diagnostic sous blocage.

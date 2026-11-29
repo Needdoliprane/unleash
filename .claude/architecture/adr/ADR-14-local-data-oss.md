@@ -18,7 +18,7 @@ Séparer permet sauvegarde/purge et évite couplage Claude Code ; cloud obligato
 
 ## Décision
 
-Paths OS explicites, profils utilisateur, worktrees sous configuration séparée, artefacts content-addressed. Publication OVPT Unleash sous Apache-2.0 avec notices, SBOM, guide de migration et politique de sécurité ; signature, artefacts et mises à jour selon l’amendement R7.
+Paths OS explicites, profils utilisateur, worktrees sous configuration séparée, artefacts content-addressed. Publication OVPT Unleash sous Apache-2.0 avec notices, SBOM, guide d’installation et d’exploitation et politique de sécurité ; signature, artefacts et mises à jour selon l’amendement R7.
 
 ## Amendement R7
 
@@ -46,7 +46,7 @@ Cet amendement tranche Q-06, Q-11 et Q-16 ([révision R7](../../brief/revision-2
 
 10. macOS : certificat Developer ID Application d’OVPT, Hardened Runtime, entitlements minimaux, notarisation agrafée sur l’application et le DMG. Artefacts : DMG de l’application et archives de la CLI, de la TUI et du daemon. Ubuntu : paquet `.deb` et archive d’installation utilisateur sans root.
 11. Chaque release est construite en CI depuis un tag signé et publie ses empreintes SHA-256 signées et un SBOM par artefact.
-12. Les mises à jour sont signées et appliquées sur commande de l’utilisateur, jamais silencieusement, par l’installeur/updater signé de l’application (GUI) et du paquet CLI, hors protocole daemon : aucune opération IPC n’est ajoutée. Une installation `.deb` se met à jour par le gestionnaire de paquets. L’updater vérifie signature et empreinte avant tout remplacement et conserve la version précédente jusqu’au démarrage réussi de la nouvelle ; une migration de schéma est précédée d’une sauvegarde.
+12. Les mises à jour sont signées et appliquées sur commande de l’utilisateur, jamais silencieusement, par l’installeur/updater signé de l’application (GUI) et du paquet CLI, hors protocole daemon : aucune opération IPC n’est ajoutée. Une installation `.deb` se met à jour par le gestionnaire de paquets. L’updater vérifie signature et empreinte avant tout remplacement et conserve la version précédente jusqu’au démarrage réussi de la nouvelle ; la création et les évolutions du schéma pré-V1 suivent [ADR-23](ADR-23-current-database-schema.md).
 13. Désinstallation : une installation utilisateur (archive, application macOS) se retire sans root ; un paquet `.deb` se retire par le gestionnaire de paquets. Binaires et service utilisateur sont retirés ; données, secrets et sauvegardes sont conservés sauf purge explicite, qui énonce ses limites (sauvegardes externes, snapshots, fournisseurs).
 14. Restent à fournir par OVPT avant publication : adhésion Apple Developer de l’entité, certificats et clés de signature, domaine inversé des identifiants de plateforme (bundle id, label launchd, service du coffre), fixés au gate EXT-DIST.
 

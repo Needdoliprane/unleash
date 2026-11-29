@@ -23,7 +23,7 @@ Pour chaque commande reconnue, rechercher receipt ou tombstone, lignée d'origin
 | C8 | Checkpoint/libération slot en cours | Réserve et checkpoint atomiques ; continuation locale neutralisée avant libération. |
 | C9 | Réaffectation de lease puis résultat ancien | Ancien fence refusé, historique diagnostic conservé. |
 | C10 | Objet durable avant référence, collecte concurrente | Pin protecteur ; référence et réservation deleting exclusives sous writer, pas de référence publiée vers un chemin supprimable. |
-| C11 | Snapshot/migration incomplet | Barrière/pins conservés jusqu'à reprise/abandon ; pas de publication d'un backup incomplet ni ouverture incohérente. |
+| C11 | Snapshot interrompu | Barrière et pins conservés jusqu’à la reprise ou à l’abandon réconcilié. Un backup incomplet ne peut être publié. |
 | C12 | Reboot/perte de machine | Boot différent, récupération durable et inconnues distantes conservées. |
 
 Le marqueur durable de dispatch précède toute I/O susceptible d'effet. Si l'exécuteur ne peut pas établir qu'il n'a rien envoyé, il classe C4, même si le crash était proche de C3. Cette règle est indispensable à une distinction exploitable entre « préparé » et « peut avoir agi ».

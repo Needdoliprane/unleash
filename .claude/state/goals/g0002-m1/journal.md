@@ -79,3 +79,319 @@
 - 2026-11-18T20:45:49Z | recontrôle de la publication | Git ls-remote à 20:37Z confirme origin/dev 85988665786b1b14d1ca5d74a4fbaba9e5cee2b0. Même requête GitHub Actions au SHA renvoie HTTP404. La CI reste à qualifier.
 
 - 2026-11-19T18:57:42Z | relecture distante et clôture physique | Git confirme `origin/dev` à 85988665786b1b14d1ca5d74a4fbaba9e5cee2b0 (`git ls-remote --exit-code origin refs/heads/dev` exit0). `gh run list --repo Needdoliprane/unleash --branch dev --commit 85988665786b1b14d1ca5d74a4fbaba9e5cee2b0`, lecture API du dépôt et des checks du commit retournent chacune HTTP 404 dans le contexte disponible. CI distante toujours non vérifiée. m1_integration observe que le résidu t02 est toujours un dossier SMB réel sans .git et absent du registre Git. Ref fe47bc7 ancêtre du SHA publié, aucun détenteur détecté au lsof borné (avertissement Time Machine distinct). La preuve historique est compatible avec ce résidu ; pas de nouvelle comparaison complète du contenu. Aucune suppression, clôture physique ouverte. Aucun changement à dev.
+
+- 2026-11-22T13:58:01Z | relecture distante | Git confirme `origin/dev` à `85988665786b1b14d1ca5d74a4fbaba9e5cee2b0`. `gh run list` sur ce SHA retourne encore HTTP 404. CI non vérifiée.
+
+- 2026-11-22 | inventaire du résidu t02 | ROOT a vérifié que `.claude/worktrees/g0002-m1-t02` est un dossier SMB réel, sans `.git` et absent de `git worktree list --porcelain`. `fe47bc760f84903387ea4acbd6111145a8ac9fff` est ancêtre d’`origin/dev@8598866`. Sur 49 répertoires, 255 fichiers suivis correspondent aux empreintes des blobs de ce commit. Aucun fichier suivi divergent ni fichier spécial observé. Le relevé donne 5 338 112 octets alloués avant retrait.
+
+- 2026-11-22T16:46:23Z | origine des fichiers ignorés | Comparer le parcours sans suivi de lien à `git ls-tree -r --name-only -z fe47bc7`, puis contrôler les chemins avec `git check-ignore --no-index --stdin -z`. Les 207 chemins ignorés appartiennent à `crates/unleash-gui`. Les 203 TOML ont l’en-tête généré et correspondent aux commandes déclarées dans `build.rs`, identique à celui de `8598866`. Chaque TOML contient les permissions allow/deny de sa commande. Les quatre JSON de `gen/schemas` sont lisibles sous les noms attendus. Les entrées de génération sont dans Git. `lsof -nP +D` sur ce chemin renvoie le code 1, sans résultat et avec un avertissement de couverture incomplète. Le résidu physique et la référence sont encore présents. ROOT doit confirmer les derniers consommateurs et la méthode de retrait admise pour le chemin désormais sans métadonnées Git.
+
+### Report du correctif du workflow de validation sur `dev`
+
+Le 22 novembre, `git ls-remote --exit-code origin refs/heads/dev` confirme `85988665786b1b14d1ca5d74a4fbaba9e5cee2b0`. La lecture des exécutions par `gh api` renvoie HTTP 404 avec l’authentification déjà configurée. `dev` n’est ouvert dans aucun worktree. Le workflow de `8598866` correspond exactement au parent du correctif déjà vérifié sur la branche M2. Les manifestes nécessaires à ses quatre jobs sont présents dans M1, et le renderer déclare `pnpm@10.34.9` dans le même blob que sur M2. Voir la [preuve du correctif CI](../g0003-m2/journal.md#preuve-du-correctif-ci).
+
+ROOT compose `b7c73bbc41e95cfcd5ec0102ad1f4be0d6021f31`, parent `8598866`, arbre `51c57632fe0bf40cf5498caf1d3d45c3e705eb63`. Le seul chemin modifié est `.github/workflows/ci.yml`. Les octets du workflow sont identiques à `7c41995`, SHA-256 `9a10eb586910d845c37d1ae7c4c9265eaf52415f8148f943d192a7d065016ca1`. Le premier essai hors ligne manque le module Go. La récupération officielle du module aboutit, puis le lancement par `go run …@v1.7.12` expire avec le répertoire de build sur SMB. ROOT relit le module acquis et utilise `go run -mod=readonly ./cmd/actionlint -shellcheck= -pyflakes= -no-color -` depuis la source v1.7.12 du cache générique, Go 1.26.4. En entrée, les deux blobs Git figés. Le workflow publié rend trois diagnostics `hashFiles` et code 1. Le candidat rend code 0 sans diagnostic (session `1575`, reçus `ae6e20` et `336bea`, empreinte du log `da373ff13f46254099df946b1066f2c70f40f09e945a096861b35cc88b1e8ce7`). `git diff --check` passe. Les 369 résultats Rust, les sept résultats renderer et les validations locales de `8598866` sont réutilisables sur leurs entrées de produit identiques. GitHub Actions reste à observer.
+
+Pour valider ce report sur la base M1, ROOT reprend les mandats en lecture seule de `/root/m2_retex_spec` (`01a20362-1ba8-7190-9d2f-bb60ecb49cbc`) et `/root/m2_retex_standards` (`01a20361-e591-7a91-bd0b-9cc6d9ce4158`). Sol 6.1 high, parent `01a1ff0e-1688-78b2-8400-dc5d56cae11b`, compte de la session. Ils examinent la compatibilité des manifestes M1, l’identité du blob accepté et les preuves applicables de `b7c73bb`. Checkout canonique et pack `.claude/evidence/g0002-m1/ci-reprise/20261122-workflow/`. ROOT conserve l’écriture des registres et libère le pack après les remises et la composition.
+
+Spec et Standards acceptent `b7c73bb` sur la base M1. Les prérequis des jobs sont tous présents dans Git. Les deux axes confirment le maintien des commandes, des quatre jobs, de la matrice et des déclencheurs. Ils relisent les trois diagnostics du témoin puis la sortie verte du candidat, et confirment leur filiation aux octets pertinents. Standards relève que le binaire construit depuis le module v1.7.12 annonce `(devel)`. Les preuves locales de production gardent leur périmètre, et la CI distante reste à observer.
+
+ROOT confie la mise à jour locale de `refs/heads/dev` à l’intégrateur `/root/m2_integrator` (`01a203d2-7a8f-7332-bed3-834ab66e50e4`, parent `01a1ff0e-1688-78b2-8400-dc5d56cae11b`, compte de la session). Mandat sur `8598866` vers `b7c73bb` en avance rapide avec vérification de l’ancienne ref, sans checkout de `dev`. La remise atteste le parent, le périmètre d’un seul fichier, la conservation du checkout M2 et le writer libéré. ROOT est responsable de la publication sur `dev`, du contrôle de la CI à distance et du retrait des artefacts après remise.
+
+L’intégrateur avance `dev` par `update-ref` conditionnel. L’arbre, le parent et le seul blob du workflow concordent. Le checkout `goal/g0003-m2@8be18fd` et son index vide sont préservés à l’octet. ROOT vérifie la ref locale et reprend le writer. À 20:11 UTC, `git push --porcelain origin refs/heads/dev:refs/heads/dev` renvoie code 0 pour `8598866..b7c73bb`. `git ls-remote --exit-code origin refs/heads/dev` constate `b7c73bbc41e95cfcd5ec0102ad1f4be0d6021f31` sur le serveur et le tracking local concorde (session `14856`, reçu `8b0b3d`). Le seul changement publié concerne le workflow. La composition Git avec M2 retrouve exactement son arbre `489a8630066e9028dc1c9ca30953b7349724a202` sans conflit (reçu `f8c30c`).
+
+Sur ce SHA, `gh run list --repo Needdoliprane/unleash --branch dev --commit b7c73bbc41e95cfcd5ec0102ad1f4be0d6021f31` et `gh api repos/Needdoliprane/unleash/commits/b7c73bbc41e95cfcd5ec0102ad1f4be0d6021f31/check-runs` retournent HTTP 404 (reçu `93ab33`, log SHA-256 `95c18c7bfcda6f74f52cd7cd79458e91731bb3cca1b08c344243d0e68fb5cd16`). La page GitHub des checks du même commit indique aussi « Page not found ». La consultation reste ouverte faute d’un résultat de job visible. La prochaine preuve est l’ID et le résultat des jobs pour ce SHA. M1 demeure en cours de clôture.
+
+Après remise des deux relecteurs et de l’intégrateur, la branche `task/g0002-m1/ci-reprise` est retirée via `git branch -d` avec `dev` pour amont. L’absence de la ref est vérifiée. Le retrait initial s’arrête sur `ENOTEMPTY` dans l’exécutable temporaire Go construit lors de la première tentative sur SMB (reçu `a3293d`). Le retrait ciblé suivant enlève 273 fichiers vérifiés, 71 937 888 octets logiques et 72 107 008 alloués (reçu `b4adcf`). Le pack conserve `ci-observation.log` (478 octets) pour la vérification distante et le fichier `.smbdeleteAAAa64c4.4` (5 829 842 octets) dans `go-build1940214808/b001/exe/`. ROOT retire le résidu et ses parents après confirmation de sa libération, puis supprime le reçu après la lecture du résultat de CI. Le snapshot éphémère de la consultation web a été retiré (reçu `8da632`).
+
+La rétro G7 raccroche ce cas à RETEX-005 et RETEX-006. Une compilation d’outil générique dans le pack SMB peut immobiliser son exécutable et gêner le retrait. Le recours au module v1.7.12 dans le cache Go, avec les deux blobs Git fournis sur stdin, a produit les deux résultats de lint. Reprendre cette recette quand actionlint doit être exécuté sur des octets du partage. La comparaison de l’arbre a permis de publier le seul correctif de workflow sur `dev` avec les preuves produit existantes.
+
+La vue courante générée est à jour. Le validateur du checkout est repris avec `uv run --offline --no-project --with jsonschema -- python -B tools/design-package/validate.py .`. Il contrôle 500 empreintes, 402 fichiers, 27 schémas, 35 documents et 3 845 liens, avec zéro erreur et zéro avertissement (session `43629`, reçu `169174`). Le premier appel Python seul avait omis le contrôle des schémas faute de dépendance. Le résultat retenu est celui du contrôle complet.
+
+### Résidu t02 retiré après publication
+
+Le 23 novembre, `git ls-remote --exit-code origin refs/heads/dev` confirme `b7c73bbc41e95cfcd5ec0102ad1f4be0d6021f31` (`7a9ed6`). Le commit t02 `fe47bc7` est ancêtre du SHA publié et du checkout actif. Le journal du 18 novembre confirme la fin des consommateurs et le retrait antérieur de l’enregistrement Git. Le contrôle `lsof -nP +D` ciblé ne trouve aucun descripteur du résidu et signale une limite d’énumération sur le montage Time Machine distinct (`44b786`).
+
+ROOT compare de nouveau les 255 fichiers suivis aux blobs de `fe47bc7` et les 207 sorties générées Tauri aux fichiers identiques du checkout principal. Aucune divergence, aucun lien ni fichier spécial. Les 462 fichiers représentent 5 080 848 octets logiques et, avec les 49 dossiers, 6 140 928 octets alloués au relevé (`f6d388`). Après ce contrôle sur le dossier désenregistré, ROOT retire chaque fichier qualifié par son chemin, puis les dossiers vides et la branche locale via `git branch -d task/g0002-m1/t02`. Absences vérifiées sur le partage, dans `git worktree list --porcelain` et dans les refs (`d78a8f`, `c5e00f`). Aucun consommateur n’utilise plus le script ponctuel. L’accès à `gh api --silent user` renvoie HTTP 401 et la lecture du résultat de CI du SHA publié reste ouverte (`8c9c34`).
+
+## 24 novembre 2026 — Disposition du WIP de gel hérité F018
+
+Le contrat R7 impose une décision de portée explicite. Le test `t_f018_007_capsule_restore.rs` intégré sur `dev@b7c73bb` maintient le gel après `ReconcileAction`, refuse un reçu sans décision de portée et lève le gel par décision dédiée. Il vérifie la lecture de la décision et son rejeu sans second effet. La preuve `EV-F018-007` porte sur `aa5bd7f`. Le log Docker du candidat `cfe50a9` confirme le succès ciblé de la restauration par capsule. Le blob de test et le corps de `dispose_frozen_scope` correspondent à `dev`. Le reste de la composition a changé, donc ces passages restent attribués à leurs versions observées.
+
+Le correctif historique de `270738e` conserve une levée automatique et le test non suivi l’attend sans invoquer la disposition. ROOT conserve ces deux contenus à titre de provenance dans `.claude/evidence/g0002-m1/legacy-f018/20261124-preserved/`. La recette du reçu applique le patch à `270738e94521357d5abfdf31c63136ba3ed9a9f4`. La reconstruction de `recovery_ops.rs` et la copie du test ont les SHA-256 des deux sources. Le test historique n’a aucun passage observé. À la suite de ce transfert, le checkout imbriqué et son parent peuvent être retirés quand les consommateurs et statuts exacts sont vérifiés. Le changement reste dans le pack de provenance, hors produit et hors suite.
+
+Les consultations F018 sont rendues. Les deux commits sont ancêtres de `dev@b7c73bb` et de `goal/g0003-m2@a4b5ed0`. Le prévol confirme les deux seules entrées de travail, l’absence de montage ciblé et l’absence de descripteur au relevé. L’avertissement `lsof` porte sur le montage Time Machine séparé. Après comparaison des empreintes, ROOT rétablit le seul fichier suivi et retire la copie du test désormais conservée dans le pack. `git worktree remove` et `git branch -d` retirent `g0002-m1-t01b-freeze-fix` et `task/g0002-m1/t01b-freeze-fix`. Les trois absences physique, registre et ref sont vérifiées.
+
+Git signale ensuite le répertoire d’accueil ignoré du parent. Il est vide. ROOT le retire par `rmdir` et clôt le parent `swarm-m1-worker-3-c6dad37d` et sa branche par les mêmes primitives Git. Les trois absences sont vérifiées. Un seul worktree inscrit subsiste, le checkout canonique M2. Le parent et l’imbriqué occupaient ensemble 18 312 Kio au relevé. L’espace disponible sur Data passe de 82 729 432 à 82 728 016 Kio entre les mesures. Le gain disque isolé ne ressort pas de ce delta partagé. Le pack de provenance reste sous ROOT jusqu’à réconciliation du périmètre de recette F018 en M7.
+
+Le dernier dossier désenregistré M1, `g0002-m1-t01a`, a également été retiré après qualification de ses 453 fichiers. Le détail et les preuves de clôture physique et Git sont dans le [journal M2](../g0003-m2/journal.md#clôture-des-quatre-dossiers-smb-désenregistrés).
+
+## 24 novembre 2026 — Accès à la preuve de CI
+
+Git confirme `origin/dev@b7c73bbc41e95cfcd5ec0102ad1f4be0d6021f31`. GitHub CLI 2.90.0 rapporte un seul compte configuré, actif et en erreur. `gh api user` retourne HTTP 401 et code 1. La lecture du dépôt et `gh run list` pour `dev` et ce SHA retournent HTTP 404 et code 1. Les variables de jeton GitHub CLI ne sont pas définies. Reçus d’observation `8eb59a` et `7c516d`.
+
+`/root/worktree_audit` (Terra 6.1 ultra, Codex1) confirme que les registres examinés ne contiennent ni identifiant d’exécution ni verdict du workflow de ce SHA. Les quatre jobs définis, dont Rust sur macOS et Ubuntu, restent à observer. Le retest de la publication via Git et les preuves de produit antérieures fixent les entrées déjà acquises. Le retour d’expérience CI consiste à distinguer la lecture du dépôt avec Git de l’autorisation de lire Actions. L’identifiant, le SHA et les conclusions des jobs restent la preuve attendue à la reprise.
+
+## 26 novembre 2026 — Recherche du déclenchement Actions
+
+L’API d’activité GitHub atteste le push `52017894650` sur `refs/heads/dev` à 18:51:44 UTC, de `b7c73bb` à `22c3272e2415456bb734c3007866dd43a3149408`. L’API Contents fournit le workflow de ce SHA. Il déclare `on.push.branches` pour `main` et `dev` sans filtre de chemins. L’API Actions répond 404 pour `workflows/ci.yml` et rend zéro exécution de type `push` pour ce SHA.
+
+Le vérificateur indépendant `/root/m1_contributing_review` situe le raccord manquant entre la réception du push et l’enregistrement d’une exécution. GitHub documente que `push` couvre les workflows qui figurent seulement dans une branche de travail. La cause du raccord manquant reste à établir. La prochaine preuve est un diagnostic Actions rattaché au push ou un identifiant d’exécution au SHA exact. [Déclencheur push](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#push)
+
+Le push documentaire `52018523567` porte `dev` à `a7a041c1fdaf43c10ae3afacde465d397a321e4c` à 18:57:58 UTC. Le workflow et les entrées produit restent identiques au parent `22c3272`. La première réponse Actions sur le nouveau SHA donne zéro exécution de type `push`. Les conclusions des jobs restent ouvertes.
+
+À 19 h 11 UTC, les requêtes GitHub `actions/runs?head_sha=<SHA>` et `commits/<SHA>/check-runs` retournent chacune zéro et le code 0 pour `a7a041c`.
+
+Le diagnostic suivant vérifie les réglages et l’enregistrement sur l’ensemble du dépôt avec les accès administrateur. `GET /actions/permissions` rend `enabled=true` et `allowed_actions=all`. `GET /actions/workflows` rend `total_count=0`. `GET /actions/runs?per_page=1` rend aussi `total_count=0`. L’activité `52018523567` attribue le push à un `User`. Ces lectures écartent une désactivation d’Actions au niveau du dépôt et confirment que le workflow reste absent du registre observé. `/root/m1_contributing_review` retrouve la présentation générique sur la page publique Actions. Le diagnostic de la page authentifiée et le premier terminal CI restent ouverts. [Page publique Actions](https://github.com/Needdoliprane/unleash/actions)
+
+Le navigateur de la session affiche « Page not found » pour `Settings → Actions`. L’API administrateur reste la surface qui a livré le réglage et les compteurs. La documentation de GitHub inclut les workflows qui figurent uniquement sur la branche poussée. La cause de l’absence d’enregistrement reste ouverte. [Événement `push`](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#push)
+
+`/root/m1_contributing_review` contrôle par l’API Contents le répertoire `.github/workflows` sur `a7a041c1fdaf43c10ae3afacde465d397a321e4c`. `ci.yml` est un fichier de 3 615 octets dont le blob `1dbf70faca950650b31c803428f74e2333412e49` correspond à `git ls-tree`. Le chemin et les octets publiés sont établis. GitHub déclenche `push` pour les workflows présents sur la branche poussée. Le type `User` dans l’activité du push ne renseigne pas le type du credential, qui reste inconnu. La prochaine pièce discriminante est le diagnostic d’enregistrement GitHub pour l’activité `52018523567`. Aucun résultat de job n’est disponible. [Événement `push`](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#push) · [Règles de déclenchement de `GITHUB_TOKEN`](https://docs.github.com/en/actions/concepts/security/github_token)
+
+La lecture de `GET /commits/a7a041c…/check-suites` trouve une suite unique, `124129388495` de l’app `claude`. Les deux dates de la suite sont `2026-11-26T18:58:00Z`. Sa tête est `dev@a7a041c`, son état est `queued` et elle n’a aucun `check_run` ni conclusion. La lecture du statut Git historique donne aussi zéro contexte. Ce résultat rattache la suite de l’app au même push. Le run GitHub Actions des gates M1 reste ouvert. [API Checks](https://docs.github.com/en/rest/checks/suites#list-check-suites-for-a-git-reference)
+
+Le 27 novembre, `gh run list --repo Needdoliprane/unleash --commit a7a041c1fdaf43c10ae3afacde465d397a321e4c --limit 8 --json databaseId,status,conclusion,headSha,workflowName` rend `[]` et le code 0. Le diagnostic de l’enregistrement Actions du push `52018523567` reste le prochain élément attendu.
+
+Le 27 novembre à 09:30 UTC, ROOT relit les exécutions de `a7a041c1fdaf43c10ae3afacde465d397a321e4c` par `gh run list --repo Needdoliprane/unleash --commit a7a041c1fdaf43c10ae3afacde465d397a321e4c --limit 8 --json databaseId,status,conclusion,headSha,workflowName`. Code 0, résultat `[]`. Le diagnostic d’enregistrement Actions demeure ouvert.
+
+## 27 novembre — Contre-vérification Actions et Darwin
+
+Louis confie à ROOT la reprise de M2, de la CI M1 et des preuves Darwin.
+À 11 h 24 UTC, `/root/m2_standards_c2` (Codex2, Sol 6.2 Max, parent
+`/root`, lecture seule) confirme les pointeurs locaux par
+`git show-ref --verify refs/heads/dev refs/remotes/origin/dev`. La commande
+`gh repo view --json nameWithOwner,defaultBranchRef` rend le dépôt attendu
+et `main`. `gh run list --branch dev --limit 8 --json databaseId,headSha,status,conclusion,workflowName,url`
+rend `[]`. Les trois commandes sortent à 0. La lecture du workflow sur
+`a7a041c` confirme le déclencheur `push` et la matrice Linux/macOS.
+ROOT vérifie le même SHA côté serveur avec
+`git --no-optional-locks ls-remote --heads origin refs/heads/dev`, code 0.
+La cause du défaut d’enregistrement Actions reste inconnue. Aucun runner
+Darwin affecté n’est observé. Les preuves natives restent `not_run`.
+
+À 11 h 52 UTC, ROOT lit `gh repo view` avec `viewerCanAdminister`, `viewerPermission`, `isArchived` et `isFork`. Le dépôt est accessible au rôle ADMIN, actif et autonome. Le message exact de `a7a041c` ne contient aucun marqueur de saut CI. La création du run reste le raccord manquant.
+
+ROOT vérifie les capacités de reprise sans nouvelle publication.
+`GET /actions/runners` rend zéro runner auto-hébergé visible pour ce dépôt
+et `GET /commits/a7a041c…/check-suites` rend une seule suite Claude en
+attente. Git confirme `HEAD` distant sur `main@a8a4379`, dont le tree
+`.github/workflows` est vide. Le workflow de `dev` ne déclare pas
+`workflow_dispatch`. Les deux prérequis de déclenchement manuel sont absents.
+Ces observations n’expliquent pas le déclenchement `push` manquant.
+La CI attend toujours le diagnostic GitHub ou un run enregistré lié à
+`a7a041c`. Darwin attend la matrice hébergée ou un runner dédié affecté.
+[Déclenchement manuel](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow)
+
+À la clôture du port Store F012, ROOT relit `refs/heads/dev` par
+`git ls-remote` et retrouve `a7a041c1fdaf43c10ae3afacde465d397a321e4c`.
+`gh run list` pour ce SHA sort à 0 avec `[]`. Le diagnostic
+GitHub et la preuve Darwin restent ouverts.
+
+À 12 h 46 UTC, la reprise autonome confirme l'accès ADMIN au dépôt public,
+avec `main` pour branche par défaut. Les lectures de l'API Actions donnent
+`enabled=true`, `allowed_actions=all`, zéro workflow enregistré et zéro
+runner auto-hébergé. Pour `a7a041c`, la liste des runs est vide et l'API Checks
+compte zéro check exécuté. Aucune PR ouverte de tête `dev` n'expose de
+résultat complémentaire. Le déclenchement manuel requiert un workflow
+`workflow_dispatch` présent sur la branche par défaut. Le job hébergé
+`macos-latest` fournit ARM64 dès qu'une exécution du workflow est admise.
+ROOT conserve comme critères le SHA publié, l'identifiant du run et les
+conclusions des jobs. Les résultats Darwin restent `not_run`.
+[Déclenchement manuel](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow) ·
+[Runners hébergés](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)
+
+ROOT rapproche le 27 novembre la preuve macOS de M1 du SHA publié.
+Le 18 novembre, les 369 tests sur 114 suites ont effectivement réussi
+sur `dev@85988665786b1b14d1ca5d74a4fbaba9e5cee2b0` en macOS arm64.
+`git diff --name-only 8598866 a7a041c -- Cargo.lock Cargo.toml crates apps rust-toolchain.toml`
+ne trouve aucun changement sur les entrées du produit. Le diff intégral
+concerne le dossier de conception, le guide de contribution et le
+workflow. Le blob de ce workflow `1dbf70faca950650b31c803428f74e2333412e49`
+est identique à celui dont le lint a été accepté avec `b7c73bb`.
+La preuve native locale vaut pour ces entrées M1 inchangées. Il reste à
+observer les jobs Linux et macOS de GitHub Actions au SHA publié, ainsi
+que les nouveaux parcours Darwin des candidats M2.
+[Rapport M1](../../../../qualification/m1/exit.md#vérification-locale)
+
+En parallèle de la reprise du déclenchement distant, ROOT prépare sur
+`a7a041c1fdaf43c10ae3afacde465d397a321e4c` un contrôle Linux ARM64
+avec renderer et Clippy du workspace dans le banc existant
+`5064d9fcad9a`. La source exacte est transférée depuis Git et les
+dépendances déjà disponibles sont utilisées hors ligne. Le pack se
+trouve dans `.claude/evidence/g0002-m1/20261127-published-linux-codex2/`.
+Ce contrôle peut révéler tôt un écart de compilation Linux. Les
+conclusions de la CI hébergée gardent leur preuve propre.
+
+L'installation du renderer et sa construction rendent 0. Avec les
+mêmes sources, `env CARGO_BUILD_JOBS=2 cargo +1.94.1 clippy --locked --offline --workspace --all-targets --all-features -- -D warnings`
+rend 101 sur `clippy::similar_names` dans la fonction Linux de
+`crates/unleash-platform/src/process_identity.rs:323`.
+Le blob de départ de ce fichier est identique à celui de
+`4af33bd^`. La correction correspondante de `4af33bd` est déjà
+intégrée à M2 dans `244e4a4`. ROOT reprend ce seul blob dans
+`task/g0002-m1/linux-ci`, base `a7a041c`, depuis le checkout
+réutilisé `.claude/worktrees/g0003-m2-dependency-advisories`.
+ROOT est seul écrivain de ce fichier sous ce mandat. Les autres
+fichiers de `4af33bd` n'entrent pas dans le port. Le candidat doit
+passer au moins le Clippy auparavant rouge et le formatage dans
+le même banc, puis les gates affectées avant intégration.
+
+Sur `380c147dda830fa5faf6ea4c6f23fe5d4310b015`, le formatage
+rend 0 et Clippy passe `unleash-platform`. Le même contrôle rend
+101 sur trois imports inutilisés dans la bibliothèque
+`unleash-process-host` sous Linux. ROOT compare leur unique usage
+à `4af33bd` et reprend le même attribut de compilation conditionnelle
+sur les imports. `80bbddfc161d89089fc29a68c1074a10e1f70df3` est
+le candidat à deux fichiers. Le corps de l'exécuteur macOS et
+les tests existants restent identiques. ROOT vérifie les deux
+changements dans Docker et confie le rapprochement du diff à
+`/root/m2_spec_c2` (Codex2, lecture seule, parent
+`01a1eeb2-a996-7291-9f6d-1e99f6534683`).
+
+`/root/m2_spec_c2` confirme le port des deux corrections et
+l'équivalence du comportement macOS. Le formatage de `80bbddf`
+rend 0. Clippy franchit les deux bibliothèques et s'arrête dans
+`process_host_runtime.rs` sur des imports et un type auxiliaire
+utilisés par des tests déjà propres à macOS. La correction de
+`4af33bd` s'applique aux seules déclarations concernées. ROOT
+reprend ce delta dans `81a66ddcf0604278439e5b80873afdbb353cdc77`
+et lance les gates Linux sur cet arbre. Les cas de test et
+leurs conditions d'exécution restent identiques.
+
+Sur `81a66dd`, formatage et Clippy du workspace passent. La suite Rust
+dans Docker Linux ARM64 rend 366 réussites, deux échecs et zéro cas
+ignoré sur 114 suites. Les deux écarts F011 concernent la date
+d'armement d'un double de test et l'observation Linux d'un enfant
+terminé avant récolte. Ils correspondent au périmètre de `568c7b2`
+déjà qualifié dans M2. ROOT porte les deux fichiers dans
+`d9086d3c917ea0b9c70c467eadf70ab7914a6d4f` et borne le nouveau cas du
+rapport à Linux. La logique de production macOS reste identique.
+Les changements de fixtures et les gates Linux attendent les essais du
+candidat, et la CI hébergée requiert toujours sa propre exécution.
+
+Le prévol de reprise de `5064d9fcad9a` refuse un processus résiduel
+du test rouge. Le relevé dans le conteneur identifie le PID 67278,
+orphelin rattaché à l'init du banc, et son enfant déjà terminé.
+L'exécutable et le répertoire courant correspondent au banc M1
+et à l'arbre de `81a66dd`. ROOT traite cette seule ressource de test.
+La qualification reprend en parallèle sur `a5ad94d1b963`, banc
+libéré par F006, avec renderer et sources exactes du nouveau candidat.
+
+ROOT signale uniquement le processus de fixture après recoupement
+de son parent, de son exécutable et du SHA de son répertoire courant.
+Il vérifie la disparition du processus et de son enfant. La copie
+Docker de `81a66dd` (243 736 Kio) est retirée et son absence constatée.
+La campagne rouge reste consignée jusqu'à la décision d'intégration.
+La revue du dernier port est confiée à `/root/m2_spec_c2` (Codex2,
+lecture seule, parent `01a1eeb2-a996-7291-9f6d-1e99f6534683`).
+
+La revue confirme que le rapport Linux observe le même enfant après
+le contrôle d'identité, avec son ancre gardée, et que la récolte conserve
+son étape séparée. Les assertions précédentes restent présentes.
+La preuve macOS historique conserve son périmètre. Les nouvelles
+assertions macOS restent `not_run`. Les terminaux renderer, formatage
+et Clippy rendent 0 sur `d9086d3`. Les tests et rustdoc doivent encore
+rendre leurs résultats.
+
+Sur `d9086d3`, arbre `6b5d1bf5df8597d3c46050f93d31e5af930b14e7`,
+la suite Linux ARM64 rend 368 réussites, zéro échec et zéro ignoré
+sur 114 suites. Les deux échecs F011 de `81a66dd` deviennent verts.
+Les six terminaux du banc `a5ad94d1b963` rendent 0.
+
+```sh
+pnpm --dir apps/gui-renderer install --frozen-lockfile --offline --store-dir /opt/pnpm-store
+pnpm --dir apps/gui-renderer run build
+cargo +1.94.1 fmt --all -- --check
+env CARGO_BUILD_JOBS=2 cargo +1.94.1 clippy --locked --offline --workspace --all-targets --all-features -- -D warnings
+env CARGO_BUILD_JOBS=2 cargo +1.94.1 test --locked --offline --workspace --all-features --no-fail-fast
+env CARGO_BUILD_JOBS=2 RUSTDOCFLAGS=-Dwarnings cargo +1.94.1 doc --locked --offline --workspace --no-deps
+```
+
+Le renderer, le verrou des dépendances, le workflow et le dossier de
+conception sont identiques à `a7a041c`. Les preuves précédentes sur
+ces entrées sont réutilisées. ROOT vérifie l'arbre exact du merge et
+la publication normale de `dev`, puis cherche une exécution GitHub
+au nouveau SHA. Les tests dans Docker ne couvrent ni les nouveaux
+témoins natifs ni le déclenchement de GitHub Actions.
+
+ROOT fusionne le candidat dans `dev@299c680efa99e3411404440b2122f542c856fa54`.
+Le diff avec l'arbre Docker testé est vide. Le push ordinaire réussit
+et `git ls-remote --exit-code origin refs/heads/dev` retrouve ce SHA.
+GitHub atteste l'activité `52121510105` sur `refs/heads/dev` à
+13 h 25 min 06 s UTC. La première lecture du nouveau SHA donne
+`gh run list` à 0 avec `[]`. Le registre Actions compte toujours
+zéro workflow. Le résultat local Linux est accepté et le diagnostic
+de déclenchement reste ouvert.
+
+À 13 h 26 UTC, une seconde lecture du SHA `299c680` donne encore
+une liste de runs vide et zéro check dans GitHub. Aucun job Linux
+ou macOS hébergé n'a de conclusion observable. ROOT conserve
+le diagnostic du push `52121510105` comme condition de reprise
+de la CI M1. La qualification des nouveaux témoins Darwin attend
+l'exécution hébergée ou un autre runner dédié affecté.
+
+ROOT retire `task/g0002-m1/linux-ci` après confirmation du SHA
+publié et rend le checkout à `dependency-advisories@a176e7a`,
+propre. La copie Docker finale de 243 736 Kio et les 24 journaux
+lus et résumés (130 019 octets logiques) sont retirés. Leur
+absence est vérifiée. Les caches partagés restent utilisables.
+
+À 13 h 56 UTC, `gh run list --repo Needdoliprane/unleash --commit 299c680efa99e3411404440b2122f542c856fa54 --limit 8 --json databaseId,status,conclusion,headSha,workflowName,url`
+sort à 0 avec `[]`. Le diagnostic du push `52121510105` reste ouvert.
+Les assertions Darwin du nouvel arbre restent `not_run`.
+
+À 17 h 44 UTC, `gh run list` au SHA `299c680` rend encore `[]`.
+L’API Contents confirme `ci.yml` sur ce SHA. L’API de réglages
+confirme `enabled=true` et `allowed_actions=all`. Le dépôt est actif
+et `main` reste sa branche par défaut. L’API Actions rend 404 pour ce
+workflow, comme la lecture du dossier `.github/workflows` sur `main`.
+Ces constats ne qualifient aucun run hébergé ni aucune des assertions
+Darwin du SHA publié. Le rapprochement du push et du registre reste ouvert.
+
+Le contrôle ultérieur
+`gh run list --branch dev --commit 299c680efa99e3411404440b2122f542c856fa54 --limit 3 --json databaseId,headSha,status,conclusion,workflowName`
+réussit et rend `[]`. La CI et le runner Darwin restent sans résultat
+sur ce SHA.
+
+### 28 novembre — Résultat Actions du SHA publié
+
+`/root/m2_standards_c2`, Codex2 Sol 6.2 Max,
+parent ROOT `01a1eeb2-a996-7291-9f6d-1e99f6534683`,
+lit GitHub en parallèle de M3. À 05:14:38 UTC,
+`gh run list --repo Needdoliprane/unleash --branch dev --commit 299c680efa99e3411404440b2122f542c856fa54 --limit 6 --json name,status,conclusion,headSha,url`
+rend `[]`, code 0. Aucun résultat ni lien de run
+pour ce SHA. ROOT conserve la preuve Linux et la
+cause ouverte du workflow non enregistré. La CI
+hébergée et les nouveaux témoins natifs restent
+non vérifiés sur ce SHA.
+
+À 14 h 43 UTC, ROOT relit ce SHA avec la même
+commande. Code 0 et liste vide. Les résultats
+de CI hébergée et du runner macOS restent à fournir.
+
+À 19 h UTC, ROOT confirme que GitHub sert bien
+`dev@299c680efa99e3411404440b2122f542c856fa54`. Actions est
+activé et autorise toutes les actions. L’API rend zéro workflow
+enregistré et zéro run du SHA. La seule suite est celle de
+l’app `claude` en attente. Le workflow existe sur `dev`, et sa
+lecture sur `main` renvoie 404. L’API des runners propres au
+dépôt renvoie zéro enregistrement.
+
+La documentation GitHub indique que `push` couvre aussi les
+workflows présents hors de la branche par défaut. L’absence
+sur `main` ne suffit donc pas à établir la cause. La prochaine
+preuve attendue est un déclenchement identifié avec ses jobs,
+dont le runner macOS du SHA publié.
+[Déclencheur push](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#push)
+
+### 28 novembre — Intervention nécessaire pour la CI de M1
+
+À 22 h 04 UTC, ROOT retrouve `dev@299c680efa99e3411404440b2122f542c856fa54`
+sur `origin`. L’API Actions retourne zéro workflow et zéro run de `dev`.
+L’API Checks rend zéro check pour ce SHA. Actions est activé. GitHub
+exige un workflow avec `workflow_dispatch` sur la branche par défaut
+pour déclencher un contrôle manuel. Le scénario vise l’arbre exact de
+`dev`, avec les mêmes gates Linux et macOS. ROOT demande à Louis
+l’autorisation d’un commit limité au workflow sur `main`, puis reprend
+à réception. Les autres jalons poursuivent leur qualification.
+[Déclenchement manuel](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow)

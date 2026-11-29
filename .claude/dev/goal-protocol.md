@@ -39,11 +39,22 @@ Créer `.claude/state/goals/<goal-id>/` à partir du [modèle de journal](goal-j
 
 ### 2. Plan et découpage
 
+**Avant la première V1 publiable**, chaque arbre livre uniquement la
+révision courante de son code, de ses interfaces et de ses schémas de
+persistance. Mettre à jour ensemble les producteurs, consommateurs et
+fixtures concernés. Écarter les chemins de compatibilité avec les
+anciennes révisions de développement et leurs tests. En cas de
+changement de schéma SQLite ou MySQL, créer le schéma complet sur une
+base de développement vide. Le produit refuse une base incompatible
+sans la modifier. Sa recréation reste explicite. La reprise, le rejeu
+et la restauration se qualifient sur le format courant.
+[Décision de Louis](../state/goals/g0000-v1/journal.md#schéma-courant-et-bases-jetables-avant-la-v1) et [ADR-23](../architecture/adr/ADR-23-current-database-schema.md).
+
 Découper en tâches indépendantes et vérifiables :
 
 - une tâche = un objectif, un ensemble de fichiers ou de crates en **écriture exclusive**, ses exigences/tests, ses dépendances, son niveau de modèle, ses commandes de vérification et son critère de terminé ;
 - taille cible : un diff relisible (≈ 400 lignes hors fixtures générées) ;
-- les contrats partagés (`unleash-domain`, `unleash-protocol`, schémas, migrations) passent en premier, en série ; les tâches qui en dépendent attendent leur intégration ;
+- les contrats partagés (`unleash-domain`, `unleash-protocol`, schémas courants) passent en premier, en série ; les tâches qui en dépendent attendent leur intégration ;
 - deux tâches parallèles n'écrivent jamais les mêmes fichiers.
 
 Écrire le plan dans `goal.md`. Pour un goal large ou ambigu, faire relire le plan par un agent de niveau `frontier` avant d'exécuter.

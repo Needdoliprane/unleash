@@ -32,6 +32,8 @@ Le 23 novembre, ROOT a essayé plusieurs volumes avant de lire le journal de lan
 
 Sur la fixture Ollama de Q-19, le port était en écoute pendant la détection du GPU. La première sonde a interrompu ce démarrage. Après correction du banc, deux sondes ont expiré puis l’API a répondu sur le même PID, avant l’échéance de démarrage. Après un autre arrêt, la lecture du manifeste v2 a retrouvé l’import engagé et permis de reprendre avec le modèle existant. Voir la [reprise de la fixture Ollama](../state/goals/g0003-m2/journal.md#reprise-de-la-fixture-ollama).
 
+Sur M4, le registre par défaut ne contient pas SQLx. La configuration du registre verrouillé seule échoue à l’extraction sur le montage en lecture seule. La [recette du banc](../../tools/bench/README.md#registre-hors-ligne-pour-les-arbres-avec-sqlx) associe maintenant la source verrouillée et son répertoire Cargo inscriptible dans le volume existant. Les deux paramètres ont permis de compiler `1e957a3` et d’atteindre le rouge métier F010 dans la même image. Le kit du rédacteur renvoie à cette recette.
+
 ## RETEX-005 — Valider les expressions du workflow avant intégration
 
 La rétro G7 du cycle Settings a retrouvé trois conditions `jobs.*.if` invalides dans le workflow publié avec M1. Elles utilisaient `hashFiles`, disponible au niveau des étapes après le checkout.
@@ -43,6 +45,18 @@ Les trois manifestes sont requis et suivis. Le correctif retire ces conditions d
 Le banc Settings est resté muet avant les tests. Un échantillon a situé l’attente dans `dlopen`. Après le remplacement des compilateurs natifs par leurs distributions WebAssembly, le même type d’attente a persisté et `lsof` a identifié le fichier facultatif `fsevents.node` sur SMB.
 
 Le banc ponctuel redirige esbuild et Rollup vers les distributions de la même version et écarte le watcher facultatif. Le build Vite se termine et Vitest exécute les quatre cas ciblés de validation de configuration. Les [règles du renderer](../rules/gui-renderer.md#contrôles-ponctuels-sur-smb) donnent la condition d’emploi. La [preuve RETEX-006](../state/goals/g0003-m2/journal.md#preuve-retex-006) indique la portée qualifiée.
+
+## RETEX-007 — Conserver l’autorité lors de la remise du Store
+
+Les revues du démarrage F002 ont relevé deux abandons qui pouvaient libérer le verrou alors que le Store ouvrait encore ou restait emprunté. La tâche qui ouvre le Store possède désormais le verrou et remet d’abord un garde commun. Si personne ne reçoit le résultat ou si la préparation échoue, le garde ferme le writer avant de rendre l’autorité.
+
+Lorsqu’une tâche bloquante remet une ressource exclusive, vérifier l’abandon pendant la production et après la remise du résultat. Les deux tests Docker refusent la prise de l’autorité tant que le Store est retenu, puis vérifient sa réacquisition. [Résultats rouges puis verts](../state/goals/g0004-m3/journal.md#preuve-retex-007).
+
+## RETEX-008 — Signaler immédiatement une intervention humaine
+
+Le verrou Git de M2 a été signalé dans les bilans sans faire ressortir la demande à Louis. Son relevé administrateur sur le NAS et son autorisation de déplacer le fichier ont permis de vérifier le rétablissement de l’écriture Git. [Preuve de reprise](../state/goals/g0003-m2/journal.md#28-novembre--écriture-git-rétablie-sur-la-copie-principale)
+
+Le [protocole](goal-protocol.md#alerte-lorsquune-intervention-de-louis-est-nécessaire) demande une alerte dédiée dès le constat, avec le périmètre bloqué, l’action attendue et la condition de reprise. Vérifier au prochain cas que la demande est visible dans la conversation et dans la fiche du goal dès le premier signalement.
 
 ## RETEX-009 — Qualifier un script de banc par sa première exécution réelle
 
@@ -67,3 +81,18 @@ Le 25 novembre, de 18:06 à 18:25 UTC, troisième manquement du même auteur à 
 La commande `bench-qualify.sh <conteneur> <étiquette-de-source>` vérifie la syntaxe et l’empreinte du banc, exige la réussite du prévol, puis lance une commande courte dans un banc réel. Le premier journal `evidence/g0000-v1/bench/20261124/logs/qualify-m2comp-20261125T182531Z.log` confirme la commande invitée et son terminal à 0. Son en-tête `commit=inconnu` invalide la qualification de la source. Le filtre précédent acceptait le préfixe seul. Le pipeline d’affichage du prévol pouvait aussi masquer le code d’échec.
 
 Le transfert de source inscrit maintenant le commit de Git après extraction. Le banc inscrit ce commit en tête des contrôles. Le script de qualification exige un commit complet vérifiable par Git, un marqueur terminal unique à 0 et la même empreinte du banc à la fin. La reprise doit constater le refus d’une source sans commit, puis la réussite d’une source transférée avec le commit attendu. Le premier résultat reste à obtenir dans Docker. Inscrire l’empreinte qualifiée dans la feuille de reprise avant diffusion. Les chemins `source`, `resync`, `renderer` et `create --tmpfs` gardent chacun leur contrôle applicable.
+
+## RETEX-012 — Qualifier la révision courante avant la V1
+
+Le plan avait retiré les migrations historiques. Louis a confirmé le
+29 novembre que la rétrocompatibilité pré-V1 est aussi écartée pour le
+code et les interfaces. Le [protocole de découpage](goal-protocol.md#2-plan-et-découpage)
+demande maintenant de mettre à jour ensemble les composants concernés.
+
+Le port SQLite M2 part d’un catalogue courant avec ses données
+d’initialisation. Les deux tests d’ouverture échouent sur l’ancien
+code aux points attendus. La composition Docker `8b48fdb` vérifie
+l’ouverture neuve, la réouverture sur la même révision et le refus
+sans écriture. La revue a aussi fait retirer les branches de sélection
+d’anciens schémas dans les consommateurs SQLite.
+[Décision et preuve](../state/goals/g0000-v1/journal.md#schéma-courant-et-bases-jetables-avant-la-v1)

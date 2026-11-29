@@ -9,7 +9,7 @@
 3. `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --all-features -- -D warnings`, `cargo test --workspace --all-features` et `cargo doc --workspace --no-deps` passent sur la composition contenant les tâches dont les diffs ont été revus. Le journal relie chaque lot au SHA contrôlé.
 4. Les [règles Rust](../rules/rust.md) sont respectées : pas d'`unwrap`/`panic` hors tests, pas d'`unsafe` hors adaptateurs recensés, erreurs typées, pas de logique métier dans les clients.
 5. Si les dépendances changent : `cargo deny check` passe et la justification figure dans le commit.
-6. Si un contrat change (DTO, schéma, état, erreur, opération, migration) : le dossier `.claude/` est mis à jour selon les [règles du dossier](../rules/design-dossier.md) et `python3 tools/design-package/validate.py .` termine sans erreur.
+6. Si un contrat change (DTO, schéma, état, erreur, opération), mettre à jour `.claude/` selon les [règles du dossier](../rules/design-dossier.md) et obtenir zéro erreur avec `python3 tools/design-package/validate.py .`. Un changement de schéma de base pré-V1 se valide par création à vide selon [ADR-23](../architecture/adr/ADR-23-current-database-schema.md).
 7. Un `verifier` distinct de l'implémenteur a accepté le diff et vérifié les contrôles ciblés du lot, en examinant les sorties rattachées aux mêmes entrées ou en exécutant les contrôles autorisés nécessaires. Les résultats communs des gates sont rattachés à la composition selon le [protocole](goal-protocol.md#4-vérification-indépendante).
 8. Le commit est sur la branche de la tâche, avec un message Conventional Commits qui cite les `REQ-…` couverts.
 
