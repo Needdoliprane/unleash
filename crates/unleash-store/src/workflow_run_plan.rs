@@ -992,28 +992,44 @@ mod tests {
     // T-F005-001 / T-F007-007 — le binding consomme le contrat du skill R7 engagé.
     #[test]
     fn entry_skill_requires_the_current_contract_object() {
-        let canonical = json!({
-            "schema_version":"unleash.skill.v1",
-            "contract":{"contract_id":"contract.fixture","version":2,"rules":[{
-                "id":"output-shape","validator":"json_schema","phase":"completion",
-                "severity":"required","on_unknown":"block","parameters":{"target":"output"}
-            }]}
-        });
+        let canonical: Value = serde_json::from_str(include_str!(
+            "../../../.claude/examples/skill.json"
+        ))
+        .unwrap();
         let reference = EntrySkillContract::parse(&canonical).unwrap();
-        assert_eq!(reference.contract_id, "contract.fixture");
-        assert_eq!(reference.version, 2);
+        assert_eq!(reference.contract_id, "contract.repository.patch");
+        assert_eq!(reference.version, 1);
 
-        for unsupported in [
-            json!({"contract_profile":{"id":"contract.fixture","version":2}}),
-            json!({"contract":["contract.fixture",2,[{}]]}),
-            json!({"contract":{"contract_id":"contract.fixture","version":2,"rules":[]}}),
+        let mut historical = canonical.as_object().unwrap().clone();
+        historical.remove("contract");
+        historical.insert(
+            "contract_profile".to_owned(),
+            json!({"id":"contract.repository.patch","version":1}),
+        );
+        assert!(EntrySkillContract::parse(&Value::Object(historical)).is_err());
+    }
+
+    #[test]
+    fn entry_skill_refuses_invalid_contract_rules() {
+        let canonical: Value = serde_json::from_str(include_str!(
+            "../../../.claude/examples/skill.json"
+        ))
+        .unwrap();
+        let rule = canonical.pointer("/contract/rules/0").unwrap().clone();
+        for (field, rejected) in [
+            ("rules", json!([null])),
+            ("rules", json!([{}])),
+            ("rules", json!(vec![rule; 129])),
+            ("rules", json!([])),
+            ("contract_id", json!("Invalid Contract")),
         ] {
-            let mut skill = unsupported.as_object().unwrap().clone();
-            skill.insert("schema_version".to_owned(), json!("unleash.skill.v1"));
+            let mut skill = canonical.clone();
+            skill.pointer_mut("/contract").unwrap().as_object_mut().unwrap()
+                .insert(field.to_owned(), rejected);
             assert!(matches!(
-                EntrySkillContract::parse(&Value::Object(skill)),
+                EntrySkillContract::parse(&skill),
                 Err(StoreError::InvalidArgument { .. })
-            ));
+            ), "{field} must conform to R7");
         }
     }
 
