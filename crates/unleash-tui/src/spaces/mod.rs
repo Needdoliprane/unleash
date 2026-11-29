@@ -2,7 +2,7 @@
 //! Délégation par espace (`F015`, dix espaces) et outils partagés de présentation.
 //! Un espace expose ses touches, son rendu et la projection des réponses asynchrones :
 //! - `handle_navigation_key(state, key, transport)` : les touches propres à l'espace en mode
-//!   navigation ; il rend [`KeyFlow::Unhandled`] pour laisser le shell traiter la touche ;
+//!   navigation ; il rend `KeyFlow::Unhandled` pour laisser le shell traiter la touche ;
 //! - `draw(frame, area, state)` : le corps de l'espace en rendu plein écran (120×40 et 80×24) ;
 //! - `linear_lines(state)` : le même contenu en lecture linéaire, construit par les mêmes
 //!   fonctions que les panneaux ;
