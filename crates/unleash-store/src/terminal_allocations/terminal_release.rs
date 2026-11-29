@@ -61,10 +61,9 @@ pub(crate) struct ReleaseCommand<'a> {
 
 pub(crate) fn guard_pending(
     conn: &Connection,
-    d: &DaemonStateRow,
     terminal: unleash_domain::TerminalId,
 ) -> Result<(), StoreError> {
-    if d.schema_version >= 18 && conn.query_row("SELECT EXISTS(SELECT 1 FROM terminal_release_intents WHERE terminal_id=?1 AND state IN ('prepared','retire_resolved','outcome_unknown'))",[terminal.to_string()],|row|row.get::<_,bool>(0))? {
+    if conn.query_row("SELECT EXISTS(SELECT 1 FROM terminal_release_intents WHERE terminal_id=?1 AND state IN ('prepared','retire_resolved','outcome_unknown'))",[terminal.to_string()],|row|row.get::<_,bool>(0))? {
         return Err(StoreError::CapacityBlocked("terminal release requires observation or qualified disposition".into()));
     }
     Ok(())
@@ -91,8 +90,7 @@ pub(crate) fn prepare_tx(
     command: &ReleaseCommand<'_>,
     events: &mut Vec<EventAppendSpec>,
 ) -> Result<Revision, StoreError> {
-    if d.schema_version < 18
-        || d.mode != DaemonMode::Ready
+    if d.mode != DaemonMode::Ready
         || config
             .clock_uncertain
             .load(std::sync::atomic::Ordering::Acquire)
@@ -101,7 +99,7 @@ pub(crate) fn prepare_tx(
             "terminal release requires ready V018 authority and a reliable clock",
         ));
     }
-    guard_pending(tx, d, command.request.terminal_id)?;
+    guard_pending(tx, command.request.terminal_id)?;
     guard_other_pending(tx, command.request.terminal_id)?;
     let allocation = read_conn(tx, command.request.terminal_id)?
         .ok_or_else(|| invalid("terminal release allocation missing"))?;
@@ -249,9 +247,6 @@ pub(super) fn read_conn_release(
     conn: &Connection,
     action: ActionId,
 ) -> Result<Option<TerminalReleaseRecord>, StoreError> {
-    if read_daemon_state_conn(conn)?.schema_version < 18 {
-        return Ok(None);
-    }
     let row:Option<(String,String,String,i64,Option<String>,Option<String>)>=conn.query_row("SELECT context_json,context_digest,state,revision,dispatch_id,observation_object_hash FROM terminal_release_intents WHERE action_id=?1",[action.to_string()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).optional()?;
     row.map(
         |(encoded, digest, state, revision, dispatch, observation)| {
@@ -368,7 +363,8 @@ impl UnleashStore {
     ) -> Result<crate::SnapshotProjection<Option<TerminalReleaseRecord>>, StoreError> {
         self.read_snapshot(|conn,_| {
             let d=read_daemon_state_conn(conn)?;
-            let value=if d.schema_version<18 {None} else {let action:Option<String>=conn.query_row("SELECT action_id FROM terminal_release_intents WHERE actor_id=?1 AND command_id=?2 AND authority_generation=?3",params![actor.as_str(),command.to_string(),d.authority_generation.to_string()],|row|row.get(0)).optional()?;action.map(|id|read_conn_release(conn,id.parse()?)).transpose()?.flatten()};
+            let action:Option<String>=conn.query_row("SELECT action_id FROM terminal_release_intents WHERE actor_id=?1 AND command_id=?2 AND authority_generation=?3",params![actor.as_str(),command.to_string(),d.authority_generation.to_string()],|row|row.get(0)).optional()?;
+            let value = action.map(|id|read_conn_release(conn,id.parse()?)).transpose()?.flatten();
             let high:i64=conn.query_row("SELECT COALESCE(MAX(sequence),0) FROM events WHERE stream_id=?1",[d.stream_id.to_string()],|row|row.get(0))?;
             Ok(crate::SnapshotProjection {value,cursor:EventCursor::new(d.stream_id,unleash_domain::Sequence::new(u64::try_from(high).map_err(|_|invalid("terminal release watermark invalid"))?))})
         })
@@ -382,9 +378,6 @@ pub(super) fn qualified_source(
     allocation: &TerminalAllocationRecord,
     lease: unleash_domain::LeaseId,
 ) -> Result<Option<super::terminal_release_types::TerminalReleasedControlSource>, StoreError> {
-    if d.schema_version < 18 {
-        return Ok(None);
-    }
     let action:Option<String>=tx.query_row("SELECT action_id FROM terminal_release_intents WHERE terminal_id=?1 AND lease_id=?2 AND state='observed'",params![allocation.context.terminal_id.to_string(),lease.to_string()],|row|row.get(0)).optional()?;
     let Some(action) = action else {
         return Ok(None);
@@ -549,9 +542,6 @@ pub(super) fn guard_causal_assertions(
     conn: &Connection,
     allocation: &TerminalAllocationRecord,
 ) -> Result<(), StoreError> {
-    if read_daemon_state_conn(conn)?.schema_version < 18 {
-        return Ok(());
-    }
     let c = &allocation.context;
     let unknown:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM terminal_release_intents r JOIN broker_dispatches b ON b.action_id=r.action_id JOIN actions a ON a.action_id=r.action_id WHERE r.terminal_id=?1 AND r.authority_generation=?2 AND json_extract(r.context_json,'$.initial_action_id')=?3 AND json_extract(r.context_json,'$.initial_context_digest')=?4 AND json_extract(r.context_json,'$.process_run_uuid')=?5 AND r.state IN ('prepared','retire_resolved','outcome_unknown') AND a.state IN ('dispatching','in_flight','cancel_requested','outcome_unknown'))",params![c.terminal_id.to_string(),c.authority_generation.to_string(),c.action_id.to_string(),allocation.context_digest.to_string(),c.process_run_uuid.to_string()],|row|row.get(0))?;
     if unknown {

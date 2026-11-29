@@ -25,7 +25,7 @@ pub fn recover_undispatched_terminal_releases_tx(
     now: TimestampMs,
 ) -> Result<Vec<EventEnvelope>, StoreError> {
     let daemon = read_daemon_state_conn(tx)?;
-    if daemon.schema_version < 18 || daemon.mode != DaemonMode::Recovering {
+    if daemon.mode != DaemonMode::Recovering {
         return Ok(Vec::new());
     }
     let mut statement = tx.prepare(

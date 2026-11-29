@@ -582,9 +582,6 @@ fn confirmed_input_state(
     sequence: u64,
 ) -> Result<TerminalObservedInputState, StoreError> {
     let base = &binding.allocation.context;
-    if daemon.schema_version < 14 {
-        return Err(unavailable("confirmed native input receipt is absent"));
-    }
     let action:Option<String>=conn.query_row(
         "SELECT action_id FROM terminal_input_intents WHERE terminal_id=?1 AND authority_generation=?2 AND state='observed' AND input_seq=?3 AND lease_id=?4 AND resource_fence=?5 AND daemon_epoch=?6 AND json_extract(context_json,'$.process_run_uuid')=?7 AND json_extract(context_json,'$.initial_context_digest')=?8",
         params![base.terminal_id.to_string(),daemon.authority_generation.to_string(),integer(sequence)?,binding.lease.to_string(),integer(binding.fence.as_u64())?,integer(binding.epoch.as_u64())?,base.process_run_uuid.to_string(),binding.allocation.context_digest.to_string()], |row|row.get(0),

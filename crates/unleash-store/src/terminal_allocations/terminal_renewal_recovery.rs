@@ -13,10 +13,9 @@ use unleash_protocol::canonical_sha256;
 
 fn pending(
     tx: &Transaction<'_>,
-    d: &DaemonStateRow,
     c: &TerminalControlContext,
 ) -> Result<Option<TerminalRenewalRecord>, StoreError> {
-    pending_renewal_id(tx, d.schema_version, c.terminal_id)?
+    pending_renewal_id(tx, c.terminal_id)?
         .map(|id| read_renewal_conn(tx, id))
         .transpose()
         .map(Option::flatten)
@@ -60,15 +59,14 @@ pub(super) fn link_transfer_tx(
     events: &mut Vec<EventAppendSpec>,
 ) -> Result<(), StoreError> {
     let (_, d) = authority;
-    let Some(record) = pending(tx, d, c)? else {
+    let Some(record) = pending(tx, c)? else {
         return Ok(());
     };
     same_source(&record, c)?;
     if caller.actor_id != c.actor_id || !caller.role.is_human_decision_maker() {
         return Err(invalid("renewal quarantine transfer caller differs"));
     }
-    if d.schema_version >= 17
-        && record.state == TerminalRenewalState::Prepared
+    if record.state == TerminalRenewalState::Prepared
         && record.broker_dispatch_id.is_none()
     {
         refuse_tx(tx, authority, now, &record, RefusalReason::DaemonSuperseded)?;
@@ -133,10 +131,6 @@ pub(super) fn dispose_linked_transfer_tx(
     control: &TerminalControlRecord,
     observation: &TerminalControlObservation,
 ) -> Result<(), StoreError> {
-    let d = crate::commands::read_daemon_state_conn(tx)?;
-    if d.schema_version < 16 {
-        return Ok(());
-    }
     let linked:Option<(String,String,String,String)>=tx.query_row(
         "SELECT renewal_action_id,renewal_dispatch_id,renewal_context_digest,transfer_receipt_id FROM terminal_renewal_transfer_links WHERE transfer_action_id=?1",
         [control.context.action_id.to_string()],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?))).optional()?;

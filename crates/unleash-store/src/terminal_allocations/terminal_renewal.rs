@@ -41,18 +41,14 @@ pub(crate) fn prepare_registered_tx(
     command: &RegisteredCommand<'_>,
     events: &mut Vec<EventAppendSpec>,
 ) -> Result<Revision, StoreError> {
-    super::terminal_release::guard_pending(tx, d, command.request.terminal_id)?;
+    super::terminal_release::guard_pending(tx, command.request.terminal_id)?;
     let same_incarnation: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM terminal_sessions s JOIN resource_leases l ON l.lease_id=s.lease_id WHERE s.terminal_id=?1 AND l.daemon_epoch=?2)",
         params![command.request.terminal_id.to_string(),integer(d.daemon_epoch.as_u64())?],|row|row.get(0),
     )?;
-    let released = if d.schema_version >= 18 {
-        tx.query_row("SELECT EXISTS(SELECT 1 FROM terminal_sessions s JOIN resource_leases l ON l.lease_id=s.lease_id WHERE s.terminal_id=?1 AND l.state='released')",[command.request.terminal_id.to_string()],|row|row.get::<_,bool>(0))?
-    } else {
-        false
-    };
-    if d.schema_version >= 16 && same_incarnation && !released {
-        guard_pending(tx, d, command.request.terminal_id)?;
+    let released = tx.query_row("SELECT EXISTS(SELECT 1 FROM terminal_sessions s JOIN resource_leases l ON l.lease_id=s.lease_id WHERE s.terminal_id=?1 AND l.state='released')",[command.request.terminal_id.to_string()],|row|row.get::<_,bool>(0))?;
+    if same_incarnation && !released {
+        guard_pending(tx, command.request.terminal_id)?;
         prepare_tx(tx, config, d, now, command, None, events)
     } else {
         super::prepare_control_tx(
@@ -125,11 +121,8 @@ pub(crate) fn prepare_resize_tx(
         request,
         receipt,
     } = *command;
-    if daemon.schema_version < 17 {
-        return Err(invalid("terminal resize requires V017 authority"));
-    }
-    super::terminal_release::guard_pending(tx, daemon, request.terminal_id)?;
-    guard_pending(tx, daemon, request.terminal_id)?;
+    super::terminal_release::guard_pending(tx, request.terminal_id)?;
+    guard_pending(tx, request.terminal_id)?;
     let project = envelope
         .project_id
         .ok_or_else(|| invalid("terminal resize project missing"))?;
@@ -171,10 +164,9 @@ pub(crate) fn prepare_resize_tx(
 
 pub(super) fn guard_pending(
     conn: &Connection,
-    d: &DaemonStateRow,
     terminal: unleash_domain::TerminalId,
 ) -> Result<(), StoreError> {
-    if pending_renewal_id(conn, d.schema_version, terminal)?.is_some() {
+    if pending_renewal_id(conn, terminal)?.is_some() {
         return Err(StoreError::CapacityBlocked(
             "terminal renewal requires observation or disposition".into(),
         ));
@@ -184,23 +176,12 @@ pub(super) fn guard_pending(
 
 pub(super) fn pending_renewal_id(
     conn: &Connection,
-    schema_version: i64,
     terminal: unleash_domain::TerminalId,
 ) -> Result<Option<ActionId>, StoreError> {
-    if schema_version < 16 {
-        return Ok(None);
-    }
-    let filter = if schema_version >= 17 {
-        " AND refusal_event_id IS NULL"
-    } else {
-        ""
-    };
-    let sql = format!(
-        "SELECT action_id FROM terminal_renewal_intents WHERE terminal_id=?1
-         AND state IN ('prepared','handshake_resolved','outcome_unknown'){filter}"
-    );
+    let sql = "SELECT action_id FROM terminal_renewal_intents WHERE terminal_id=?1
+         AND state IN ('prepared','handshake_resolved','outcome_unknown') AND refusal_event_id IS NULL";
     let id: Option<String> = conn
-        .query_row(&sql, [terminal.to_string()], |row| row.get(0))
+        .query_row(sql, [terminal.to_string()], |row| row.get(0))
         .optional()?;
     id.map(|value| value.parse().map_err(StoreError::from))
         .transpose()
@@ -210,9 +191,6 @@ pub(super) fn guard_causal_assertions(
     conn: &Connection,
     allocation: &TerminalAllocationRecord,
 ) -> Result<(), StoreError> {
-    if read_daemon_state_conn(conn)?.schema_version < 16 {
-        return Ok(());
-    }
     let c = &allocation.context;
     let unknown:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM terminal_renewal_intents r JOIN broker_dispatches b ON b.action_id=r.action_id JOIN actions a ON a.action_id=r.action_id WHERE r.terminal_id=?1 AND r.authority_generation=?2 AND json_extract(r.context_json,'$.initial_action_id')=?3 AND json_extract(r.context_json,'$.initial_context_digest')=?4 AND json_extract(r.context_json,'$.process_run_uuid')=?5 AND r.state IN ('prepared','handshake_resolved','outcome_unknown') AND a.state IN ('dispatching','in_flight','cancel_requested','outcome_unknown'))",
         params![c.terminal_id.to_string(),c.authority_generation.to_string(),c.action_id.to_string(),allocation.context_digest.to_string(),c.process_run_uuid.to_string()],|row|row.get(0))?;
@@ -478,20 +456,9 @@ pub(crate) fn read_renewal_conn(
     conn: &Connection,
     action: ActionId,
 ) -> Result<Option<TerminalRenewalRecord>, StoreError> {
-    let schema_version = read_daemon_state_conn(conn)?.schema_version;
-    if schema_version < 16 {
-        return Ok(None);
-    }
-    let refusal = if schema_version >= 17 {
-        "refusal_event_id IS NOT NULL"
-    } else {
-        "0"
-    };
-    let sql = format!(
-        "SELECT context_json,context_digest,state,revision,dispatch_id,observation_object_hash,{refusal} FROM terminal_renewal_intents WHERE action_id=?1"
-    );
+    let sql = "SELECT context_json,context_digest,state,revision,dispatch_id,observation_object_hash,refusal_event_id IS NOT NULL FROM terminal_renewal_intents WHERE action_id=?1";
     let row = conn
-        .query_row(&sql, [action.to_string()], |row| {
+        .query_row(sql, [action.to_string()], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
@@ -557,8 +524,8 @@ impl UnleashStore {
                 Ok(conn.query_row(&format!("SELECT action_id FROM {table} WHERE actor_id=?1 AND command_id=?2 AND authority_generation=?3"),
                     params![actor.as_str(),command.to_string(),d.authority_generation.to_string()],|row|row.get(0)).optional()?)
             };
-            let transfer=if d.schema_version>=12 {lookup("terminal_control_intents")?} else {None};
-            let renewal=if d.schema_version>=16 {lookup("terminal_renewal_intents")?} else {None};
+            let transfer=lookup("terminal_control_intents")?;
+            let renewal=lookup("terminal_renewal_intents")?;
             let value=match (transfer,renewal) {
                 (Some(_),Some(_))=>return Err(invalid("registered acquisition identity is ambiguous")),
                 (Some(id),None)=>super::control_read_conn(conn,id.parse()?)?.map(RegisteredTerminalIntent::Transfer),
@@ -581,11 +548,9 @@ impl UnleashStore {
     ) -> Result<crate::SnapshotProjection<Option<TerminalRenewalRecord>>, StoreError> {
         self.read_snapshot(|conn,_| {
             let d=read_daemon_state_conn(conn)?;
-            let value=if d.schema_version<16 {None} else {
-                let action:Option<String>=conn.query_row("SELECT action_id FROM terminal_renewal_intents WHERE actor_id=?1 AND command_id=?2 AND authority_generation=?3",
-                    params![actor.as_str(),command.to_string(),d.authority_generation.to_string()],|row|row.get(0)).optional()?;
-                action.map(|id|read_renewal_conn(conn,id.parse()?)).transpose()?.flatten()
-            };
+            let action:Option<String>=conn.query_row("SELECT action_id FROM terminal_renewal_intents WHERE actor_id=?1 AND command_id=?2 AND authority_generation=?3",
+                params![actor.as_str(),command.to_string(),d.authority_generation.to_string()],|row|row.get(0)).optional()?;
+            let value = action.map(|id|read_renewal_conn(conn,id.parse()?)).transpose()?.flatten();
             let high:i64=conn.query_row("SELECT COALESCE(MAX(sequence),0) FROM events WHERE stream_id=?1",[d.stream_id.to_string()],|row|row.get(0))?;
             Ok(crate::SnapshotProjection {value,cursor:unleash_protocol::EventCursor::new(d.stream_id,
                 unleash_domain::Sequence::new(u64::try_from(high).map_err(|_|invalid("terminal renewal watermark invalid"))?))})

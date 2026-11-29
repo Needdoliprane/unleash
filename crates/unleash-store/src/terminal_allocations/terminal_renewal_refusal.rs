@@ -221,9 +221,6 @@ impl UnleashStore {
         let config = self.config().clone();
         self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
             let d = crate::commands::read_daemon_state_conn(tx)?;
-            if d.schema_version < 17 {
-                return Ok(None);
-            }
             let Some(record) = read_renewal_conn(tx, action)? else {
                 return Ok(None);
             };

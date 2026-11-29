@@ -221,9 +221,6 @@ pub(crate) fn control_read_conn(
     conn: &Connection,
     action: ActionId,
 ) -> Result<Option<TerminalControlRecord>, StoreError> {
-    if read_daemon_state_conn(conn)?.schema_version < 12 {
-        return Ok(None);
-    }
     let row:Option<(String,String,String,i64,Option<String>,Option<String>)>=conn.query_row("SELECT context_json,context_digest,state,revision,dispatch_id,observation_object_hash FROM terminal_control_intents WHERE action_id=?1",[action.to_string()],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?))).optional()?;
     row.map(
         |(encoded, digest, state, revision, dispatch, observation)| {
@@ -271,10 +268,8 @@ impl crate::UnleashStore {
         self.read_snapshot(|conn,_| {
             let daemon=read_daemon_state_conn(conn)?;
             let high:i64=conn.query_row("SELECT COALESCE(MAX(sequence),0) FROM events WHERE stream_id=?1",[daemon.stream_id.to_string()],|row|row.get(0))?;
-            let value=if daemon.schema_version<12 {None}else {
-                let action:Option<String>=conn.query_row("SELECT action_id FROM terminal_control_intents WHERE actor_id=?1 AND command_id=?2 AND authority_generation=?3",params![actor.as_str(),command.to_string(),daemon.authority_generation.to_string()],|row|row.get(0)).optional()?;
-                action.map(|id|control_read_conn(conn,id.parse()?)).transpose()?.flatten()
-            };
+            let action:Option<String>=conn.query_row("SELECT action_id FROM terminal_control_intents WHERE actor_id=?1 AND command_id=?2 AND authority_generation=?3",params![actor.as_str(),command.to_string(),daemon.authority_generation.to_string()],|row|row.get(0)).optional()?;
+            let value = action.map(|id|control_read_conn(conn,id.parse()?)).transpose()?.flatten();
             Ok(crate::SnapshotProjection {value,cursor:unleash_protocol::EventCursor::new(daemon.stream_id,unleash_domain::Sequence::new(u64::try_from(high).map_err(|_|invalid("terminal watermark invalid"))?))})
         })
     }
@@ -715,9 +710,8 @@ pub(crate) fn prepare_control_tx(
     expected: Revision,
     events: &mut Vec<EventAppendSpec>,
 ) -> Result<Revision, StoreError> {
-    terminal_release::guard_pending(tx, d, request.terminal_id)?;
-    if d.schema_version < 12
-        || d.mode != unleash_domain::DaemonMode::Ready
+    terminal_release::guard_pending(tx, request.terminal_id)?;
+    if d.mode != unleash_domain::DaemonMode::Ready
         || config
             .clock_uncertain
             .load(std::sync::atomic::Ordering::Acquire)
@@ -1435,9 +1429,6 @@ pub(crate) fn validate_command(
             "terminal allocation envelope differs from resolved request",
         ));
     }
-    if read_daemon_state_conn(tx)?.schema_version < 10 {
-        return Err(invalid("terminal allocation requires V010"));
-    }
     let digest = canonical_sha256(preparation)?.to_string();
     let prior:Option<(String,String)>=tx.query_row("SELECT t.terminal_id,t.preparation_digest FROM terminal_allocations t JOIN command_receipts c ON c.receipt_id=t.receipt_id WHERE c.actor_id=?1 AND c.command_id=?2",params![req.actor_id.as_str(),req.envelope.command_id.to_string()],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
     if let Some((id, old)) = prior
@@ -1791,9 +1782,6 @@ pub(crate) fn read_conn(
     conn: &Connection,
     terminal: TerminalId,
 ) -> Result<Option<TerminalAllocationRecord>, StoreError> {
-    if read_daemon_state_conn(conn)?.schema_version < 10 {
-        return Ok(None);
-    }
     let row:Option<AllocationSqlRow>=conn.query_row("SELECT t.context_json,t.context_digest,t.state,t.revision,t.dispatch_id,a.state,t.retirement_evidence_id FROM terminal_allocations t LEFT JOIN actions a ON a.action_id=t.action_id WHERE t.terminal_id=?1",[terminal.to_string()],|r|Ok(AllocationSqlRow{json:r.get(0)?,digest:r.get(1)?,state:r.get(2)?,revision:r.get(3)?,dispatch:r.get(4)?,action_state:r.get(5)?,retirement_evidence_id:r.get(6)?})).optional()?;
     row.map(|row| {
         let context: TerminalAllocationContext = serde_json::from_str(&row.json)?;
@@ -1831,9 +1819,6 @@ fn for_action(
     conn: &Connection,
     action: ActionId,
 ) -> Result<Option<TerminalAllocationRecord>, StoreError> {
-    if read_daemon_state_conn(conn)?.schema_version < 10 {
-        return Ok(None);
-    }
     let terminal: Option<String> = conn
         .query_row(
             "SELECT terminal_id FROM terminal_allocations WHERE action_id=?1",
@@ -2361,13 +2346,6 @@ mod metadata_projection {
         project_filter: Option<ProjectId>,
         allowed_projects: Option<&HashSet<ProjectId, S>>,
     ) -> Result<TerminalMetadataPage, StoreError> {
-        let schema = super::read_daemon_state_conn(conn)?.schema_version;
-        if schema < 12 {
-            return Ok(TerminalMetadataPage {
-                items: vec![],
-                truncated: false,
-            });
-        }
         let allowed = allowed_projects
             .map(|projects| {
                 serde_json::to_string(&projects.iter().map(ToString::to_string).collect::<Vec<_>>())
@@ -2376,13 +2354,7 @@ mod metadata_projection {
         let project = project_filter.map(|project| project.to_string());
         // Filtering precedes LIMIT so neither rows nor the truncation bit disclose
         // another actor/project. All values are bound parameters, never SQL text.
-        // These clauses are closed implementation literals. V012 databases
-        // never reference the not-yet-existing V018 table.
-        let released = if schema >= 18 {
-            " OR (l.state='released' AND s.state='detached' AND EXISTS(SELECT 1 FROM terminal_release_intents r JOIN actions effect ON effect.action_id=r.action_id JOIN object_records o ON o.object_hash=r.observation_object_hash JOIN object_references f ON f.object_hash=o.object_hash WHERE r.terminal_id=s.terminal_id AND r.lease_id=l.lease_id AND r.state='observed' AND r.control_revision+1=s.control_revision AND r.actor_id=owner.actor_id AND r.principal_id=a.principal_id AND r.authority_generation=d.authority_generation AND json_extract(r.context_json,'$.daemon_boot_identity')=d.boot_identity AND json_extract(r.context_json,'$.initial_action_id')=a.action_id AND json_extract(r.context_json,'$.initial_context_digest')=a.context_digest AND json_extract(r.context_json,'$.process_run_uuid')=p.process_run_uuid AND effect.state='observed_success' AND effect.action_type='terminal.release' AND effect.payload_hash=r.context_digest AND o.state='live' AND f.owner_kind='terminal_release_observation' AND f.owner_id=r.action_id AND f.source_field=r.dispatch_id AND f.state='live'))"
-        } else {
-            ""
-        };
+        let released = " OR (l.state='released' AND s.state='detached' AND EXISTS(SELECT 1 FROM terminal_release_intents r JOIN actions effect ON effect.action_id=r.action_id JOIN object_records o ON o.object_hash=r.observation_object_hash JOIN object_references f ON f.object_hash=o.object_hash WHERE r.terminal_id=s.terminal_id AND r.lease_id=l.lease_id AND r.state='observed' AND r.control_revision+1=s.control_revision AND r.actor_id=owner.actor_id AND r.principal_id=a.principal_id AND r.authority_generation=d.authority_generation AND json_extract(r.context_json,'$.daemon_boot_identity')=d.boot_identity AND json_extract(r.context_json,'$.initial_action_id')=a.action_id AND json_extract(r.context_json,'$.initial_context_digest')=a.context_digest AND json_extract(r.context_json,'$.process_run_uuid')=p.process_run_uuid AND effect.state='observed_success' AND effect.action_type='terminal.release' AND effect.payload_hash=r.context_digest AND o.state='live' AND f.owner_kind='terminal_release_observation' AND f.owner_id=r.action_id AND f.source_field=r.dispatch_id AND f.state='live'))";
         let mut statement=conn.prepare(&format!("SELECT s.terminal_id,p.process_run_uuid,a.project_id,s.control_revision,s.state,p.state,l.state,control.action_id
         FROM terminal_sessions s
         JOIN processes p ON p.process_id=s.process_id

@@ -76,9 +76,6 @@ pub fn qualify_terminal_release_history_source(
 ) -> Result<TerminalReleaseHistorySource, StoreError> {
     crate::policies_secrets::require_reconciler(caller, "ReconcileProcess")?;
     let daemon = read_daemon_state_conn(conn)?;
-    if daemon.schema_version < 18 {
-        return Err(hidden());
-    }
     let record = visible_release(conn, caller, target)?;
     let c = &record.context;
     if c.schema_version != 1 || c.resource_fence == Fence::new(0) {

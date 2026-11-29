@@ -92,10 +92,9 @@ pub(crate) fn prepare_tx(
     command: &InputCommand<'_>,
     events: &mut Vec<EventAppendSpec>,
 ) -> Result<Revision, StoreError> {
-    super::terminal_release::guard_pending(tx, daemon, command.request.terminal_id)?;
-    super::terminal_renewal::guard_pending(tx, daemon, command.request.terminal_id)?;
-    if daemon.schema_version < 14
-        || daemon.mode != DaemonMode::Ready
+    super::terminal_release::guard_pending(tx, command.request.terminal_id)?;
+    super::terminal_renewal::guard_pending(tx, command.request.terminal_id)?;
+    if daemon.mode != DaemonMode::Ready
         || config
             .clock_uncertain
             .load(std::sync::atomic::Ordering::Acquire)
@@ -367,9 +366,6 @@ pub(crate) fn read_input_conn(
     conn: &Connection,
     action: ActionId,
 ) -> Result<Option<TerminalInputRecord>, StoreError> {
-    if read_daemon_state_conn(conn)?.schema_version < 14 {
-        return Ok(None);
-    }
     let row: Option<String> = conn.query_row(
         "SELECT json_object('context_json',context_json,'context_digest',context_digest,'state',state,'revision',revision,'dispatch_id',dispatch_id,'observation_object_hash',observation_object_hash,'renewal',renewal,'renewed_lease_expires_at',renewed_lease_expires_at) FROM terminal_input_intents WHERE action_id=?1",
         [action.to_string()], |row| row.get(0),
@@ -595,9 +591,6 @@ pub(crate) fn guard_causal_assertions(
     conn: &Connection,
     allocation: &super::TerminalAllocationRecord,
 ) -> Result<(), StoreError> {
-    if read_daemon_state_conn(conn)?.schema_version < 14 {
-        return Ok(());
-    }
     let c = &allocation.context;
     let pending: Option<String> = conn.query_row(
         "SELECT action_id FROM terminal_input_intents WHERE terminal_id=?1 AND authority_generation=?2 AND json_extract(context_json,'$.process_run_uuid')=?3 AND json_extract(context_json,'$.initial_context_digest')=?4 AND state IN ('prepared','write_resolved','outcome_unknown')",
@@ -635,10 +628,8 @@ impl UnleashStore {
         self.read_snapshot(|conn,_| {
             let daemon = read_daemon_state_conn(conn)?;
             let high: i64 = conn.query_row("SELECT COALESCE(MAX(sequence),0) FROM events WHERE stream_id=?1", [daemon.stream_id.to_string()], |row| row.get(0))?;
-            let value = if daemon.schema_version < 14 { None } else {
-                let action: Option<String> = conn.query_row("SELECT action_id FROM terminal_input_intents WHERE actor_id=?1 AND command_id=?2 AND authority_generation=?3", params![actor.as_str(),command.to_string(),daemon.authority_generation.to_string()], |row| row.get(0)).optional()?;
-                action.map(|action| read_input_conn(conn,action.parse()?)).transpose()?.flatten()
-            };
+            let action: Option<String> = conn.query_row("SELECT action_id FROM terminal_input_intents WHERE actor_id=?1 AND command_id=?2 AND authority_generation=?3", params![actor.as_str(),command.to_string(),daemon.authority_generation.to_string()], |row| row.get(0)).optional()?;
+            let value = action.map(|action| read_input_conn(conn,action.parse()?)).transpose()?.flatten();
             Ok(crate::SnapshotProjection { value, cursor:EventCursor::new(daemon.stream_id,Sequence::new(u64::try_from(high).map_err(|_| invalid("terminal input watermark invalid"))?)) })
         })
     }

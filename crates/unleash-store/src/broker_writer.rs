@@ -964,11 +964,11 @@ fn commit_phase_tx_inner(
     if let Some(replayed) = lookup_phase_record(tx, &daemon, request)? {
         match &request.phase {
             BrokerPhase::Authorizing { intent } => {
-                validate_service_intent(tx, &daemon, intent, service_launch)?;
+                validate_service_intent(tx, intent, service_launch)?;
             }
             BrokerPhase::Authorization { .. } | BrokerPhase::Observation { .. } => {
                 let intent = read_intent(tx, action)?;
-                validate_service_intent(tx, &daemon, &intent, service_launch)?;
+                validate_service_intent(tx, &intent, service_launch)?;
             }
             BrokerPhase::Dispatch { .. } => {}
         }
@@ -1211,7 +1211,7 @@ fn commit_phase_tx_inner(
             cause,
             ..
         } => {
-            validate_service_intent(tx, &daemon, &intent, service_launch)?;
+            validate_service_intent(tx, &intent, service_launch)?;
             let current = current
                 .as_ref()
                 .ok_or_else(|| invalid("action broker absente"))?;
