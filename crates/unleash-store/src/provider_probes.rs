@@ -28,6 +28,17 @@ use unleash_protocol::{
     canonical_sha256,
 };
 
+// Banc de génération partagé par inclusion ; les autres cas vivent dans les tests d'intégration.
+#[cfg(test)]
+use crate as fixture_store;
+#[cfg(test)]
+#[expect(
+    dead_code,
+    reason = "Fixture incluse par chemin : seuls les cas du writer sont exercés dans le test de la crate"
+)]
+#[path = "../../tests/support/provider_probe_generation_fixture.rs"]
+pub(crate) mod generation_fixture;
+
 #[cfg(test)]
 #[path = "provider_probes/budget_tests.rs"]
 mod budget_tests;

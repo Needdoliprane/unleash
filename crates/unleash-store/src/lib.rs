@@ -57,12 +57,6 @@ mod workflow_run_projection;
 mod workflow_run_start;
 pub mod writer;
 
-#[cfg(test)]
-use crate as fixture_store;
-#[cfg(test)]
-#[path = "../tests/support/provider_probe_generation_fixture.rs"]
-mod generation_fixture;
-
 pub use admission::{
     ActiveAdmission, AdmissionCandidate, AdmissionCommit, AdmissionDecision,
     AdmissionEligibilityObservation, AdmissionOutcome, AdmissionSnapshotToken, AdmissionUnit,

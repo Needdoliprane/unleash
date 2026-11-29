@@ -1,17 +1,21 @@
 //! Pricing and account coverage of an authenticated generation preparation.
-#![expect(clippy::unwrap_used, reason = "Only the fixture transactions can fail here")]
+#![expect(
+    clippy::unwrap_used,
+    reason = "Only the fixture transactions can fail here"
+)]
 
-use super::validate_admission_budgets;
+use super::{generation_fixture, validate_admission_budgets};
 use crate::{
     BudgetAccountCharge, BudgetReservationRequest, BudgetScopeType, CallerAuthority, CallerRole,
-    PreparedProviderProbe, PricingCheckStatus, ProviderProbeMandateChange, ProviderProbeMandateIssue,
-    StoreConfig, StoreError, UnleashStore, WriteCriticality, budgets::tx_reserve_budgets,
-    generation_fixture,
+    PreparedProviderProbe, PricingCheckStatus, ProviderProbeMandateChange,
+    ProviderProbeMandateIssue, StoreConfig, StoreError, UnleashStore, WriteCriticality,
+    budgets::tx_reserve_budgets,
 };
 use serde_json::json;
 use std::sync::Arc;
 use unleash_domain::{
-    AccountId, ActorId, DataLocality, MicrosAmount, ProjectId, ProviderProbeId, Revision, TimestampMs,
+    AccountId, ActorId, DataLocality, MicrosAmount, ProjectId, ProviderProbeId, Revision,
+    TimestampMs,
 };
 use unleash_protocol::{ProviderTestLimits, ProviderTestPhase, TestProviderProfilePayload};
 use unleash_testkit::{ManualClock, local_test_dir};
@@ -40,7 +44,8 @@ fn configure_priced_profile(store: &UnleashStore, caller: &CallerAuthority, proj
         *payload.get_mut(field).unwrap() = value;
     }
     preparation.configuration.payload = serde_json::from_value(payload).unwrap();
-    preparation.content_object_hash = generation_fixture::publish(store, &preparation.configuration);
+    preparation.content_object_hash =
+        generation_fixture::publish(store, &preparation.configuration);
     store
         .commit_command(generation_fixture::profile_request(
             store,
@@ -87,7 +92,8 @@ fn prepare_priced_probe(
     )
     .unwrap();
     let probe = ProviderProbeId::from_u128(0xf012_b3);
-    let command = generation_fixture::generation_envelope(store, caller, probe, Some(project), &request);
+    let command =
+        generation_fixture::generation_envelope(store, caller, probe, Some(project), &request);
     store
         .commit_provider_generation_preparation(&command, caller)
         .unwrap();
@@ -179,7 +185,10 @@ fn t_f012_006_generation_budget_matches_the_pinned_price_and_all_accounts() {
         reserve(budget.clone()),
         Err(StoreError::BudgetExhausted { account_id }) if account_id == scoped.to_string()
     ));
-    assert_eq!(store.budget_account(global).unwrap().reserved_micros, MicrosAmount::ZERO);
+    assert_eq!(
+        store.budget_account(global).unwrap().reserved_micros,
+        MicrosAmount::ZERO
+    );
     store
         .upsert_budget_account(
             scoped,
@@ -191,12 +200,23 @@ fn t_f012_006_generation_budget_matches_the_pinned_price_and_all_accounts() {
         .unwrap();
     reserve(budget).unwrap();
     for account in [global, scoped] {
-        assert_eq!(store.budget_account(account).unwrap().reserved_micros, allowance);
+        assert_eq!(
+            store.budget_account(account).unwrap().reserved_micros,
+            allowance
+        );
     }
     store
         .read_snapshot(|conn, _| {
-            assert!(!conn.prepare("SELECT 1 FROM capacity_reservations")?.exists([])?);
-            assert!(!conn.prepare("SELECT 1 FROM action_dispatches")?.exists([])?);
+            assert!(
+                !conn
+                    .prepare("SELECT 1 FROM capacity_reservations")?
+                    .exists([])?
+            );
+            assert!(
+                !conn
+                    .prepare("SELECT 1 FROM action_dispatches")?
+                    .exists([])?
+            );
             Ok(())
         })
         .unwrap();

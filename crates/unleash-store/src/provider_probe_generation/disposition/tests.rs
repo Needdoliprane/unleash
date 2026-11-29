@@ -1,7 +1,7 @@
 //! Exercise the preparation disposition transaction with a held `SQLite` admission.
 
 use super::{UnleashStore, WriteCriticality, dispose};
-use crate::generation_fixture;
+use crate::provider_probes::generation_fixture;
 use crate::{
     AdmissionCommit, AdmissionDecision, AdmissionUnit, BrokerActionSnapshot, BrokerPhase,
     CommitOutcome, ReadEventsOutcome,
