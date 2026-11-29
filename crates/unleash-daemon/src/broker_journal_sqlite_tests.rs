@@ -673,11 +673,11 @@ impl GitJournalFixture {
     }
 }
 
-// Le port du broker efface l'erreur du Store. Pour le dispatch de A, conserver
-// son refus typé avant de le remettre au broker. Les autres phases suivent le journal habituel.
+// Le port du broker efface l'erreur du Store. Conserver le refus typé du dispatch
+// examiné avant de le remettre au broker. Les autres phases suivent le journal habituel.
 struct GitLeaseJournal {
     sqlite: SqliteBrokerJournal,
-    released_action: ActionId,
+    watched_action: ActionId,
     rejected_stale_fence: AtomicBool,
 }
 
@@ -687,7 +687,7 @@ impl BrokerJournalPort for GitLeaseJournal {
         entry: &'a BrokerJournalEntry,
     ) -> BoxFuture<'a, Result<(), BrokerJournalError>> {
         if !matches!(entry, BrokerJournalEntry::Dispatch { intent, .. }
-            if intent.action_id == self.released_action)
+            if intent.action_id == self.watched_action)
         {
             return self.sqlite.append(entry);
         }
@@ -697,7 +697,7 @@ impl BrokerJournalPort for GitLeaseJournal {
             let result = tokio::task::spawn_blocking(move || {
                 let action = store
                     .inspect_broker_action(intent.action_id)?
-                    .expect("action A autorisée avant le dispatch");
+                    .expect("action autorisée avant le dispatch");
                 store.commit_broker_phase(BrokerPhaseRequest {
                     authority_generation: intent.lineage_fence.authority_generation,
                     expected_revision: action.revision,
@@ -724,6 +724,7 @@ async fn acquire_git_fixture_lease(
     store: &Arc<UnleashStore>,
     intent: &ActionIntent,
     release: Option<LeaseId>,
+    ttl_ms: i64,
 ) -> ResourceLeaseRecord {
     let [target] = intent.resource_refs.as_slice() else {
         panic!("une seule ref de fixture attendue");
@@ -733,7 +734,7 @@ async fn acquire_git_fixture_lease(
         resource_key: target.as_sanitized_label(),
         owner_type: "action".into(),
         owner_id: intent.action_id.to_string(),
-        ttl_ms: 60_000,
+        ttl_ms,
     };
     let store = Arc::clone(store);
     tokio::task::spawn_blocking(move || {
@@ -767,18 +768,127 @@ fn t_f010_006_dispatch_requires_current_ref_lease() {
     assert_reopened_ref_dispatch(&reopened, released_action, &lease, &receipt);
 }
 
+// T-F010-006 / REQ-GIT-005, REQ-GIT-006. Le fence reste courant à la borne du bail.
+#[test]
+fn t_f010_006_expired_ref_lease_blocks_dispatch() {
+    let dir = local_test_dir("f010-lease-expiry").unwrap();
+    let fixture;
+    let lease = {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        fixture = runtime.block_on(open_git_journal_fixture(dir.path(), 0xf010_0016));
+        runtime.block_on(dispatch_at_ref_lease_expiry(&fixture))
+    };
+    let store = Arc::try_unwrap(fixture.store).unwrap();
+    assert_expired_ref_dispatch_absent(&store, fixture.intent.action_id, &lease);
+    store.shutdown().unwrap();
+}
+
+async fn dispatch_at_ref_lease_expiry(fixture: &GitJournalFixture) -> ResourceLeaseRecord {
+    const TTL_MS: i64 = 1_000;
+    let mut intent = fixture.intent.clone();
+    let lease = acquire_git_fixture_lease(&fixture.store, &intent, None, TTL_MS).await;
+    let fence = git_lease_fence(&lease);
+    intent.lineage_fence = fence;
+    let journal = Arc::new(GitLeaseJournal {
+        sqlite: SqliteBrokerJournal::for_store_test(Arc::clone(&fixture.store)),
+        watched_action: intent.action_id,
+        rejected_stale_fence: AtomicBool::new(false),
+    });
+    let spy = Arc::new(BrokerExecutionSpy::new());
+    let broker = fixture.broker(fence, spy.clone(), journal.clone());
+    let action_deadline = intent.action_deadline;
+    let AuthorizationOutcome::Authorized(decision) =
+        broker.authorize_action(intent, &fixture.authority).await.unwrap()
+    else {
+        panic!("autorisation attendue avant l'échéance du bail");
+    };
+    assert!(lease.expires_at_ms < action_deadline);
+    assert!(decision.expiry.is_none_or(|expiry| lease.expires_at_ms < expiry));
+    assert_eq!(lease.expires_at_ms.as_i64(), fixture.clock.utc_ms() + TTL_MS);
+    fixture.clock.advance_ms(u64::try_from(TTL_MS).unwrap());
+    assert_eq!(fixture.clock.utc_ms(), lease.expires_at_ms.as_i64());
+
+    let secrets = SecretResolutionSpy::in_memory();
+    let outcome = broker
+        .execute_authorized(
+            decision.action_id,
+            &decision.decision_ref,
+            fence,
+            &fixture.authority,
+            spy.as_ref(),
+            &secrets,
+        )
+        .await;
+    assert!(outcome.is_err());
+    assert!(
+        journal.rejected_stale_fence.load(Ordering::SeqCst),
+        "le writer doit rendre StaleFence à l'échéance exacte du bail"
+    );
+    spy.assert_zero_dispatches();
+    lease
+}
+
+fn assert_expired_ref_dispatch_absent(
+    store: &UnleashStore,
+    action_id: ActionId,
+    lease: &ResourceLeaseRecord,
+) {
+    let daemon = store.daemon_state().unwrap();
+    assert_eq!(daemon.authority_generation, lease.authority_generation);
+    assert_eq!(daemon.daemon_epoch, lease.daemon_epoch);
+    assert_eq!(daemon.boot_identity, lease.boot_identity);
+    let action = store.inspect_broker_action(action_id).unwrap().unwrap();
+    assert_eq!(action.state, ActionState::Authorized);
+    assert_eq!(action.fence, git_lease_fence(lease));
+    assert_eq!(action.dispatch_id, None);
+    let (state, expires_at, marker_count, broker_count, event_count) = store
+        .read_snapshot(|conn, _| {
+            conn.query_row(
+                "SELECT l.state, l.expires_at_ms,
+                    (SELECT COUNT(*) FROM action_dispatches WHERE action_id=a.action_id),
+                    (SELECT COUNT(*) FROM broker_dispatches WHERE action_id=a.action_id),
+                    (SELECT COUNT(*) FROM events WHERE aggregate_id=a.action_id
+                         AND event_type='ActionDispatchCommitted')
+                 FROM actions a JOIN resource_leases l ON l.lease_id=a.resource_lease_id
+                 JOIN resource_fences f ON f.authority_generation=l.authority_generation
+                    AND f.resource_kind=l.resource_kind AND f.resource_key=l.resource_key
+                    AND f.last_fence=l.fence
+                 WHERE a.action_id=?1 AND l.lease_id=?2 AND l.owner_type='action'
+                    AND l.owner_id=a.action_id AND l.fence=a.fence",
+                rusqlite::params![action_id.to_string(), lease.lease_id.to_string()],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, i64>(4)?,
+                    ))
+                },
+            )
+            .map_err(StoreError::from_rusqlite)
+        })
+        .unwrap();
+    assert_eq!(state, "held");
+    assert_eq!(expires_at, lease.expires_at_ms.as_i64());
+    assert_eq!((marker_count, broker_count, event_count), (0, 0, 0));
+}
+
 async fn dispatch_after_ref_lease_reassignment(
     fixture: &GitJournalFixture,
 ) -> (ActionId, ResourceLeaseRecord, ActionReceipt) {
     let mut action_a = fixture.intent.clone();
     let mut action_b = fixture.intent.clone();
     action_b.action_id = fixture.ids.new_action_id();
-    let lease_a = acquire_git_fixture_lease(&fixture.store, &action_a, None).await;
+    let lease_a = acquire_git_fixture_lease(&fixture.store, &action_a, None, 60_000).await;
     let fence_a = git_lease_fence(&lease_a);
     action_a.lineage_fence = fence_a;
     let journal = Arc::new(GitLeaseJournal {
         sqlite: SqliteBrokerJournal::for_store_test(Arc::clone(&fixture.store)),
-        released_action: action_a.action_id,
+        watched_action: action_a.action_id,
         rejected_stale_fence: AtomicBool::new(false),
     });
     let spy = Arc::new(BrokerExecutionSpy::new());
@@ -791,7 +901,7 @@ async fn dispatch_after_ref_lease_reassignment(
         panic!("autorisation du détenteur A attendue");
     };
     let lease_b =
-        acquire_git_fixture_lease(&fixture.store, &action_b, Some(lease_a.lease_id)).await;
+        acquire_git_fixture_lease(&fixture.store, &action_b, Some(lease_a.lease_id), 60_000).await;
     assert!(lease_b.fence > lease_a.fence);
     // Le broker de A conserve sa vue antérieure. Seul le writer connaît la réattribution.
     let secrets = SecretResolutionSpy::in_memory();
