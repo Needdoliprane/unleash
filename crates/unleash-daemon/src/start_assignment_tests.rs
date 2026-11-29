@@ -620,7 +620,7 @@ async fn publishes_policy_with_skill_preference_atomically() {
     let scope = json!({"kind":"project","owner_id":project});
     let skill = json!({"skill_id":"skill.fixture","skill_version":1,"skill_scope":scope});
     let mut policy = policy_publication_fixture(&profile);
-    policy["fallback_profiles"] = json!([profile]);
+    *policy.get_mut("fallback_profiles").unwrap() = json!([profile]);
     let combined = command(
         &route.assign,
         0x59d4,
@@ -645,15 +645,19 @@ async fn publishes_policy_with_skill_preference_atomically() {
     };
     let before = route.client.query(&read).await.unwrap();
     assert!(before.watermark.is_some());
-    assert_eq!(before.result["revision"], 0);
-    assert_eq!(before.result["model_selection_bindings"], json!([]));
-    assert_eq!(before.result["model_policy_versions"], json!([]));
+    assert_eq!(before.result.get("revision"), Some(&json!(0)));
+    assert_eq!(
+        before.result.get("model_selection_bindings"),
+        Some(&json!([]))
+    );
+    assert_eq!(before.result.get("model_policy_versions"), Some(&json!([])));
 
     let mut invalid = combined.clone();
     invalid.command_id = CommandId::from_u128(0x59d6);
     invalid.request_id = RequestId::from_u128(0x59d6);
-    invalid.payload.get_mut("patch").unwrap()["model_policy_version"]["allowed_profiles"] =
-        json!([]);
+    let patch = invalid.payload.get_mut("patch").unwrap();
+    let policy = patch.get_mut("model_policy_version").unwrap();
+    *policy.get_mut("allowed_profiles").unwrap() = json!([]);
     assert!(matches!(
         route.client.send_command(&invalid).await,
         Err(ClientError::Remote(error))
@@ -676,36 +680,7 @@ async fn publishes_policy_with_skill_preference_atomically() {
     assert_eq!(receipt.new_revision, Revision::new(1));
     let committed = route.client.query(&read).await.unwrap();
     assert_ne!(committed.watermark, before.watermark);
-    assert_eq!(committed.result["revision"], 1);
-    let [binding] = committed.result["model_selection_bindings"]
-        .as_array()
-        .unwrap()
-        .as_slice()
-    else {
-        panic!("expected exactly one committed skill preference");
-    };
-    let [published] = committed.result["model_policy_versions"]
-        .as_array()
-        .unwrap()
-        .as_slice()
-    else {
-        panic!("expected exactly one committed policy version");
-    };
-    assert_eq!(binding["preferred_profile_ref"], profile);
-    assert_eq!(binding["skill_ref"], skill);
-    assert_eq!(binding["binding_version"], 1);
-    assert_eq!(binding["state"], "active");
-    assert_eq!(published["allowed_profiles"], json!([profile]));
-    assert_eq!(published["fallback_profiles"], json!([profile]));
-    assert_eq!(published["version"], 1);
-    assert_eq!(binding["command_receipt_id"], json!(receipt.receipt_id));
-    assert_eq!(published["command_receipt_id"], json!(receipt.receipt_id));
-    let binding_ref = format!(
-        "model-selection-binding:{}:1:{}",
-        binding["binding_id"].as_str().unwrap(),
-        binding["digest"].as_str().unwrap()
-    );
-    assert_eq!(receipt.result_ref.as_deref(), Some(binding_ref.as_str()));
+    assert_combined_settings(&committed.result, &receipt, &skill, &profile);
     assert_eq!(route.client.send_command(&combined).await.unwrap(), receipt);
     drop(route.client);
     route
@@ -713,6 +688,52 @@ async fn publishes_policy_with_skill_preference_atomically() {
         .shutdown_graceful("finish combined settings fixture")
         .await
         .unwrap();
+}
+
+fn assert_combined_settings(
+    settings: &Value,
+    receipt: &unleash_protocol::CommandReceipt,
+    skill: &Value,
+    profile: &Value,
+) {
+    assert_eq!(settings.get("revision"), Some(&json!(1)));
+    let [binding] = settings
+        .get("model_selection_bindings")
+        .and_then(Value::as_array)
+        .unwrap()
+        .as_slice()
+    else {
+        panic!("expected exactly one committed skill preference");
+    };
+    let [published] = settings
+        .get("model_policy_versions")
+        .and_then(Value::as_array)
+        .unwrap()
+        .as_slice()
+    else {
+        panic!("expected exactly one committed policy version");
+    };
+    assert_eq!(binding.get("preferred_profile_ref"), Some(profile));
+    assert_eq!(binding.get("skill_ref"), Some(skill));
+    assert_eq!(binding.get("binding_version"), Some(&json!(1)));
+    assert_eq!(binding.get("state"), Some(&json!("active")));
+    assert_eq!(published.get("allowed_profiles"), Some(&json!([profile])));
+    assert_eq!(published.get("fallback_profiles"), Some(&json!([profile])));
+    assert_eq!(published.get("version"), Some(&json!(1)));
+    assert_eq!(
+        binding.get("command_receipt_id"),
+        Some(&json!(receipt.receipt_id))
+    );
+    assert_eq!(
+        published.get("command_receipt_id"),
+        Some(&json!(receipt.receipt_id))
+    );
+    let binding_ref = format!(
+        "model-selection-binding:{}:1:{}",
+        binding.get("binding_id").and_then(Value::as_str).unwrap(),
+        binding.get("digest").and_then(Value::as_str).unwrap()
+    );
+    assert_eq!(receipt.result_ref.as_deref(), Some(binding_ref.as_str()));
 }
 
 // T-F012-002 — Le niveau utilisateur peut choisir un profil utilisateur pour un skill de projet.
