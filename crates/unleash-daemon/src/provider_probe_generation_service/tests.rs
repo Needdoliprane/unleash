@@ -318,7 +318,7 @@ fn t_f012_managed_generation_skips_workflow_without_inventory() -> TestResult {
     assert_eq!(candidate.eligibility_evidence, Some(evidence));
     assert_eq!(before.fairness.get(&candidate.project_id), Some(&(1, 0)));
     assert_eq!(before.fairness.get(&None), Some(&(1, 0)));
-    assert!(candidate.queued_at < Some(fixture.clock.now_ms()));
+    assert!(candidate.queued_at < Some(store.config().clock.now_ms()));
 
     let (admitted, decision) = crate::execution_scheduler::schedule_managed_generation(
         store, &command, &fixture.caller, placement,
