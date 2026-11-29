@@ -1594,3 +1594,66 @@ fn t_f012_002_current_schema_retains_opaque_profile_and_probe_links_after_reopen
         .unwrap();
     store.shutdown().unwrap();
 }
+
+// REQ-MODEL-012 : le catalogue courant n'admet qu'une version de profil configurée ; une ligne
+// sans identité configurée est refusée à l'écriture.
+#[test]
+fn t_f012_002_provider_profile_row_without_configured_identity_is_refused_at_write() {
+    let directory = local_test_dir("f012-profile-identity-required").unwrap();
+    let store = UnleashStore::open(StoreConfig::new(directory.path())).unwrap();
+    let written = store.execute_in_writer_tx(WriteCriticality::Critical, |tx, _| {
+        tx.execute(
+            "INSERT INTO provider_profiles
+             (profile_version_ref, provider_id, locality, pricing_version,
+              price_valid_until_ms, source_kind, pricing_stale_policy, created_at_ms)
+             VALUES (?1, 'old-provider', 'local_only', 'none_local', NULL,
+                     'user_declared', 'warn', 17)",
+            [OPAQUE_PROFILE_REF],
+        )?;
+        Ok(())
+    });
+    assert!(
+        written.as_ref().is_err(),
+        "ligne de profil sans identité configurée acceptée : {written:?}"
+    );
+    let rows: i64 = store
+        .read_snapshot(|conn, _| {
+            Ok(conn.query_row("SELECT COUNT(*) FROM provider_profiles", [], |row| {
+                row.get(0)
+            })?)
+        })
+        .unwrap();
+    assert_eq!(rows, 0, "une ligne sans identité a été écrite");
+    store.shutdown().unwrap();
+}
+
+// REQ-MODEL-012 : une ligne sans identité configurée n'est pas lisible « pour référence » : aucune
+// sonde ne s'y lie, même avec une identité demandée qui n'est pas un profil configuré.
+#[test]
+fn t_f012_002_probe_cannot_stand_for_a_profile_row_without_configured_identity() {
+    let directory = local_test_dir("f012-profile-unreadable").unwrap();
+    let store = UnleashStore::open(StoreConfig::new(directory.path())).unwrap();
+    store
+        .register_principal("profile-user", "user", "user:profile")
+        .unwrap();
+    seed_opaque_profile(&store);
+    let prepared = store.commit_command(probe_command(
+        &store,
+        OPAQUE_PROFILE_REF,
+        "historical-id",
+        "old-model",
+        701,
+    ));
+    assert!(
+        prepared.as_ref().is_err(),
+        "sonde liée à une ligne sans identité configurée : {:?}",
+        prepared.as_ref().err()
+    );
+    assert!(
+        store
+            .inspect_provider_probe(unleash_domain::ProviderProbeId::from_u128(701))
+            .unwrap()
+            .is_none()
+    );
+    store.shutdown().unwrap();
+}
