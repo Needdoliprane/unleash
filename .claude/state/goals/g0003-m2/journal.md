@@ -8885,7 +8885,7 @@ aucune consommation du banc. ROOT traite F012 en parallèle.
 
 ## 29 novembre 2026 — Extrait du journal de la branche `goal/g0003-m2`
 
-Lignes du journal porté par la branche du jalon jusqu'à `c2d11076` et absentes du journal consigné sur `dev` le 29 novembre, rapportées telles quelles à l'intégration de la lignée M2 : essais Settings sous SMB du 22 novembre, pré-essais Q-19 (Nomic, Ollama, llama.cpp) et correctif de workflow `7c41995`. Les états qu'elles décrivent sont historiques ; l'état courant est celui des sections du 29 novembre.
+Lignes du journal porté par la branche du jalon jusqu'à `c2d11076` et absentes du journal consigné sur `dev` le 29 novembre, rapportées telles quelles à l'intégration de la lignée M2 : revue indépendante du contrat Settings de la politique modèle du rôle, correctif de workflow `7c41995` et trois paragraphes du RETEX-006 (essais sous SMB du 22 novembre). Aucune ne concerne Q-19 : le message de la fusion `d6d897a0` annonce à tort des pré-essais Q-19, correction consignée au journal du programme (revue Spécification du 29 novembre). Les états qu'elles décrivent sont historiques ; l'état courant est celui des sections du 29 novembre.
 
 Revue indépendante sur le même candidat depuis ce checkout, avec deux mandats de lecture `strong` du rôle `verifier`. Standards examine le schéma, les liens des autorités et le rattachement des preuves exactes. Spécification examine la portée des mutations, la détermination de version, le maintien des restrictions et la réutilisation de Settings avec sa révision. Les sorties de schéma et du dossier seront à examiner dans le pack temporaire `.claude/evidence/g0003-m2/f003-settings-policy/20261122/`. Résultat attendu pour cette tranche documentaire : formes valides et refus observés, aucun effet produit revendiqué et zéro erreur de dossier. ROOT conserve l’intégration et retire le pack après acceptation.
 Le correctif est intégré sur la branche M2 en `7c41995022056cb3db690e198f18953cac156d04`. Son blob correspond au contrôle actionlint accepté par les deux revues indépendantes.
@@ -8893,7 +8893,7 @@ Le 22 novembre 2026, les essais Settings sur SMB restent bloqués dans `dlopen`.
 Sous Node 22.23.5, le banc utilise un hook `node:module.registerHooks` chargé par `node --import`. Il redirige `esbuild/lib/main.js` vers `esbuild-wasm` 0.28.2 et `rollup/dist/native.js` vers `@rollup/wasm-node` 4.68.5. Le hook renvoie `MODULE_NOT_FOUND` à la résolution facultative de `fsevents`. Les intégrités SHA-512 des deux archives concordent avec le registre npm. Le banc ponctuel réutilise le verrou et les autres dépendances du projet.
 Dans le renderer, lancer `node --import <hook> ./node_modules/vite/bin/vite.js build --outDir <pack>/vite-dist`, puis `node --import <hook> ./node_modules/vitest/vitest.mjs run src/__tests__/providerProfiles.test.tsx --pool=threads --maxWorkers=1 --minWorkers=1`. Vite 7.3.8 transforme 1 379 modules et termine en 27,99 s avec un avertissement de taille. Vitest 3.2.7 termine d’abord avec quatre tests réussis et trois filtrés. L’exécution sans filtre réussit 7/7 en 1 198,84 s. Cette campagne a chevauché une correction des mocks et démontre la reprise du banc. La fiche M2 donne l’état des contrôles du candidat et de la qualification Tauri avec le daemon.
 
-### 29 novembre — Gates de la pointe du jalon et incident du disque
+## 29 novembre — Gates de la pointe du jalon et incident du disque
 
 ROOT (session ZCode). Gates de `goal/g0003-m2@c2d11076` : renderer ×5,
 formatage, Clippy, doc et porte des dépendances verts ; la campagne Rust
@@ -8908,7 +8908,7 @@ plafond ; réveil du worker F003). La fusion de la lignée M2 dans `dev`
 est préparée sur `task/g0000-v1/integrate-m2@d6d897a0` et ses gates
 tournent dans le banc commun.
 
-### 29 novembre — Correctifs de ROOT, banc qualifié, montée vitest
+## 29 novembre — Correctifs de ROOT, banc qualifié, montée vitest
 
 ROOT (session ZCode). Sur la lignée du jalon : ordre de restauration
 rétabli (`f7babfc9`, REQ-REC-005/007, témoin `repro_f018_007`), garde
