@@ -481,22 +481,17 @@ pub(crate) fn read_projection(
             committed_at_ms: row.get(6)?, command_type: row.get(7)?,
         }),
     ).optional()?;
-    let (connect, inventory, generation) =
-        if crate::commands::read_daemon_state_conn(conn)?.schema_version >= 15 {
-            (
-                crate::provider_probe_connect_observation::read_projection(
-                    conn,
-                    &profile.profile_version_ref,
-                )?,
-                crate::provider_probe_inventory_observation::read_projection(
-                    conn,
-                    &profile.profile_version_ref,
-                )?,
-                generation::read_projection(conn, &profile.profile_version_ref, project)?,
-            )
-        } else {
-            (None, None, None)
-        };
+    let (connect, inventory, generation) = (
+        crate::provider_probe_connect_observation::read_projection(
+            conn,
+            &profile.profile_version_ref,
+        )?,
+        crate::provider_probe_inventory_observation::read_projection(
+            conn,
+            &profile.profile_version_ref,
+        )?,
+        generation::read_projection(conn, &profile.profile_version_ref, project)?,
+    );
     Ok(Some(ProfileProjection {
         profile,
         latest,

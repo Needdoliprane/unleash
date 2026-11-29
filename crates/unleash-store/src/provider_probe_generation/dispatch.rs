@@ -294,7 +294,9 @@ impl UnleashStore {
         }
         let now = self.config().clock.now_ms();
         if self.config().clock_uncertain.load(Ordering::Acquire) {
-            return Err(unavailable("horloge incertaine avant transport de génération"));
+            return Err(unavailable(
+                "horloge incertaine avant transport de génération",
+            ));
         }
         if now >= permit.expires_at {
             permit.claim = DispatchClaim::ExpiredBeforeExchange(now);
@@ -344,7 +346,12 @@ impl UnleashStore {
             let (binding, started_at) =
                 read_dispatch_marker(tx, &request, dispatch, transport_digest)?;
             let clock_reliable = !config.clock_uncertain.load(Ordering::Acquire);
-            let outcome = match (receipt.state, reason.as_deref(), observation.as_ref(), claim) {
+            let outcome = match (
+                receipt.state,
+                reason.as_deref(),
+                observation.as_ref(),
+                claim,
+            ) {
                 (
                     ActionState::ObservedSuccess,
                     None,
@@ -423,24 +430,25 @@ fn read_dispatch_marker(
     dispatch: DispatchId,
     transport_digest: Sha256Digest,
 ) -> Result<(ManagedGenerationDispatchBinding, i64), StoreError> {
-    let (adapter, stored, started_at): (String, String, i64) = tx.query_row(
-        "SELECT d.adapter_id, e.payload_json, d.started_at_ms
+    let (adapter, stored, started_at): (String, String, i64) = tx
+        .query_row(
+            "SELECT d.adapter_id, e.payload_json, d.started_at_ms
          FROM broker_dispatches b
          JOIN action_dispatches d ON d.dispatch_id=b.dispatch_id AND d.action_id=b.action_id
          JOIN broker_phase_records r ON r.action_id=b.action_id
           AND r.evaluation_id=b.evaluation_id AND r.phase_key='dispatch'
          JOIN events e ON e.event_id=r.event_id AND e.payload_state='full'
          WHERE b.dispatch_id=?1 AND b.action_id=?2 AND b.evaluation_id=?3",
-        params![
-            dispatch.to_string(),
-            request.phase.action_id().to_string(),
-            request.evaluation.evaluation_id.to_string(),
-        ],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-    )
-    .optional()
-    .map_err(StoreError::from_rusqlite)?
-    .ok_or_else(|| unavailable("marqueur de génération managée indisponible"))?;
+            params![
+                dispatch.to_string(),
+                request.phase.action_id().to_string(),
+                request.evaluation.evaluation_id.to_string(),
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(StoreError::from_rusqlite)?
+        .ok_or_else(|| unavailable("marqueur de génération managée indisponible"))?;
     let stored: serde_json::Value = serde_json::from_str(&stored)?;
     let binding: ManagedGenerationDispatchBinding = stored
         .get("managed_generation")

@@ -793,9 +793,6 @@ pub(crate) fn read_visible(
     now: TimestampMs,
 ) -> Result<Vec<ProviderProbeMandateView>, StoreError> {
     let daemon = read_daemon_state_conn(conn)?;
-    if daemon.schema_version < 13 {
-        return Ok(Vec::new());
-    }
     let mut query = conn.prepare("SELECT mandate_ref FROM provider_probe_mandates WHERE scope_kind='global' AND scope_id='global' OR scope_kind='project' AND scope_id=?1 ORDER BY mandate_ref")?;
     let references = query
         .query_map([project_id.map(|id| id.to_string())], |row| {

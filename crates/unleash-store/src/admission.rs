@@ -418,13 +418,7 @@ pub(crate) fn read_snapshot(
         Ok(ExecutionPoolParams { pool_id, requested_limit: pool.requested_limit, control_reserve_mode: if row.get::<_,String>(0)? == "hard" { crate::ControlReserveMode::Hard } else { crate::ControlReserveMode::Soft }, control_reserved_units: row.get(1)?, control_burst_limit: row.get(2)?, checkpoint_escalation_s: row.get(3)? })
     })?;
     let mut queued = Vec::new();
-    let sql = "SELECT 'invocation',i.invocation_id,i.revision,a.project_id,i.admission_class,COALESCE(i.queued_at_ms,i.created_at_ms) FROM invocations i JOIN agents a ON a.agent_id=i.agent_id WHERE i.state='queued' AND i.wait_reason IS NULL UNION ALL SELECT 'replay',w.replay_worker_id,w.revision,m.project_id,w.admission_class,w.queued_at_ms FROM replay_workers w JOIN workflow_runs r ON r.run_id=w.run_id JOIN missions m ON m.mission_id=r.mission_id WHERE w.state='queued' AND w.wait_reason IS NULL UNION ALL SELECT 'probe',p.probe_id,p.revision,m.project_id,p.admission_class,p.queued_at_ms FROM provider_probes p LEFT JOIN workflow_runs r ON r.run_id=p.source_run_id LEFT JOIN missions m ON m.mission_id=r.mission_id WHERE p.state='queued' AND p.wait_reason IS NULL ORDER BY 1,2";
-    let sql_v009 = sql.replace("m.project_id,p.admission_class", "CASE WHEN pc.probe_id IS NOT NULL THEN pc.project_id ELSE m.project_id END,p.admission_class").replace("FROM provider_probes p LEFT JOIN", "FROM provider_probes p LEFT JOIN provider_probe_contexts pc ON pc.probe_id=p.probe_id LEFT JOIN");
-    let sql = if daemon.schema_version >= 9 {
-        sql_v009.as_str()
-    } else {
-        sql
-    };
+    let sql = "SELECT 'invocation',i.invocation_id,i.revision,a.project_id,i.admission_class,COALESCE(i.queued_at_ms,i.created_at_ms) FROM invocations i JOIN agents a ON a.agent_id=i.agent_id WHERE i.state='queued' AND i.wait_reason IS NULL UNION ALL SELECT 'replay',w.replay_worker_id,w.revision,m.project_id,w.admission_class,w.queued_at_ms FROM replay_workers w JOIN workflow_runs r ON r.run_id=w.run_id JOIN missions m ON m.mission_id=r.mission_id WHERE w.state='queued' AND w.wait_reason IS NULL UNION ALL SELECT 'probe',p.probe_id,p.revision,CASE WHEN pc.probe_id IS NOT NULL THEN pc.project_id ELSE m.project_id END,p.admission_class,p.queued_at_ms FROM provider_probes p LEFT JOIN provider_probe_contexts pc ON pc.probe_id=p.probe_id LEFT JOIN workflow_runs r ON r.run_id=p.source_run_id LEFT JOIN missions m ON m.mission_id=r.mission_id WHERE p.state='queued' AND p.wait_reason IS NULL ORDER BY 1,2";
     let mut stmt = conn.prepare(sql)?;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
@@ -598,13 +592,7 @@ fn project_for(conn: &Connection, unit: AdmissionUnit) -> Result<Option<ProjectI
             "SELECT m.project_id FROM replay_workers w JOIN workflow_runs r ON r.run_id=w.run_id JOIN missions m ON m.mission_id=r.mission_id WHERE w.replay_worker_id=?1"
         }
         AdmissionUnit::Probe(_) => {
-            if read_daemon_state_conn(conn)?.schema_version >= 15 {
-                "SELECT CASE WHEN t.probe_id IS NOT NULL THEN t.project_id WHEN pc.probe_id IS NOT NULL THEN pc.project_id ELSE m.project_id END FROM provider_probes p LEFT JOIN provider_probe_transport_contexts t ON t.probe_id=p.probe_id LEFT JOIN provider_probe_contexts pc ON pc.probe_id=p.probe_id LEFT JOIN workflow_runs r ON r.run_id=p.source_run_id LEFT JOIN missions m ON m.mission_id=r.mission_id WHERE p.probe_id=?1"
-            } else if read_daemon_state_conn(conn)?.schema_version >= 9 {
-                "SELECT CASE WHEN pc.probe_id IS NOT NULL THEN pc.project_id ELSE m.project_id END FROM provider_probes p LEFT JOIN provider_probe_contexts pc ON pc.probe_id=p.probe_id LEFT JOIN workflow_runs r ON r.run_id=p.source_run_id LEFT JOIN missions m ON m.mission_id=r.mission_id WHERE p.probe_id=?1"
-            } else {
-                "SELECT m.project_id FROM provider_probes p LEFT JOIN workflow_runs r ON r.run_id=p.source_run_id LEFT JOIN missions m ON m.mission_id=r.mission_id WHERE p.probe_id=?1"
-            }
+            "SELECT CASE WHEN t.probe_id IS NOT NULL THEN t.project_id WHEN pc.probe_id IS NOT NULL THEN pc.project_id ELSE m.project_id END FROM provider_probes p LEFT JOIN provider_probe_transport_contexts t ON t.probe_id=p.probe_id LEFT JOIN provider_probe_contexts pc ON pc.probe_id=p.probe_id LEFT JOIN workflow_runs r ON r.run_id=p.source_run_id LEFT JOIN missions m ON m.mission_id=r.mission_id WHERE p.probe_id=?1"
         }
     };
     conn.query_row(sql, [unit.id().to_string()], |row| {

@@ -1276,11 +1276,7 @@ pub(crate) fn tx_commit_command(
         req.receipt_state
     };
     let control_result = if matches!(req.mutation, CommandMutation::PrepareTerminalControl { .. }) {
-        let sql = if daemon.schema_version >= 16 {
-            "SELECT action_id FROM terminal_control_intents WHERE receipt_id=?1 AND actor_id=?2 AND command_id=?3 UNION ALL SELECT action_id FROM terminal_renewal_intents WHERE receipt_id=?1 AND actor_id=?2 AND command_id=?3"
-        } else {
-            "SELECT action_id FROM terminal_control_intents WHERE receipt_id=?1 AND actor_id=?2 AND command_id=?3"
-        };
+        let sql = "SELECT action_id FROM terminal_control_intents WHERE receipt_id=?1 AND actor_id=?2 AND command_id=?3 UNION ALL SELECT action_id FROM terminal_renewal_intents WHERE receipt_id=?1 AND actor_id=?2 AND command_id=?3";
         let mut query = tx.prepare(sql)?;
         let actions = query
             .query_map(
