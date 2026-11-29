@@ -497,7 +497,9 @@ impl Executor<'_> {
             && intent.resource_refs == self.request.resources()
             && intent.secret_refs.is_empty()
             && secrets.is_empty()
-            && self.live(intent, decision)
+            && self.authorized(intent, decision)
+            // The managed writer records an expired placement against the committed dispatch.
+            && (matches!(&self.route, ExecutionRoute::Managed(_)) || self.placed())
     }
 
     /// Établit le canal : socket loopback vérifié dans le produit, double de
@@ -615,6 +617,9 @@ impl Executor<'_> {
         let connect_deadline =
             authority_deadline.min(Instant::now() + Duration::from_millis(self.request.connect_ms));
         let can_send = || self.live(intent, decision) && Instant::now() < connect_deadline;
+        if !can_send() {
+            return Err(OllamaChatError::Unavailable);
+        }
         let channel = self.channel(connect_deadline, &can_send).await?;
 
         // REQ-MODEL-016 : le canal qualifié ouvre le budget propre à la génération.
