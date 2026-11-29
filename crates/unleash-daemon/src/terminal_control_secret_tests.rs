@@ -198,7 +198,7 @@ impl LaunchFixture {
         let deadline = Instant::now() + DEADLINE;
         loop {
             match daemon.shutdown_graceful(reason).await {
-                Ok(()) => break,
+                Ok(_) => break,
                 Err(DaemonError::InvalidConfiguration(message))
                     if (message.starts_with("Propriétaires du Store encore actifs")
                         || message.starts_with("Travaux broker encore actifs"))
