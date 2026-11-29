@@ -1,17 +1,37 @@
 //! First durable broker phase for the independently authorized generation probe.
 
 use crate::auth::AuthenticatedSession;
+use crate::broker_activity::BrokerActivityGuard;
 use crate::ipc::{DaemonRuntimeState, publish_committed_events_ordered};
 use std::sync::Arc;
 use unleash_action_broker::{
-    ActionIntent, ActionProvenance, ActionSubject, AuthorizationEvaluation, BrokerJournalEntry,
-    EffectsClass, IsolationRequirements,
+    ActionExecutionFailure, ActionIntent, ActionProvenance, ActionSubject, AuthorizationEvaluation,
+    BoxFuture, BrokerJournalEntry, EffectsClass, IsolationRequirements,
 };
 use unleash_domain::{AuthorizationEvaluationId, Fence, LineageFence, ReconcileStrategy, Revision};
 use unleash_protocol::CommandEnvelope;
 use unleash_store::{
-    BrokerPhaseRequest, PolicyIsolationMode, PreparedProviderProbe, StoreError, UnleashStore,
+    BrokerPhaseRequest, CallerAuthority, ManagedGenerationDispatchPermit,
+    ManagedGenerationObservation, PolicyIsolationMode, PreparedProviderProbe, StoreError,
+    UnleashStore,
 };
+use uuid::Uuid;
+
+type GenerationExchange = Box<
+    dyn FnOnce(
+            &ManagedGenerationDispatchPermit,
+        ) -> BoxFuture<'static, Result<ManagedGenerationObservation, ActionExecutionFailure>>
+        + Send,
+>;
+
+type PlaceGeneration = Box<
+    dyn FnOnce(
+            &UnleashStore,
+            &CommandEnvelope,
+            &CallerAuthority,
+        ) -> Result<Option<(Uuid, GenerationExchange)>, StoreError>
+        + Send,
+>;
 
 fn unavailable() -> StoreError {
     StoreError::EvidenceUnavailable("intention native de génération indisponible".into())
@@ -85,34 +105,70 @@ pub(crate) fn start(
     let activity = Arc::new(activity);
     let command = command.clone();
     tokio::spawn(async move {
-        let store = Arc::clone(&state.store);
-        let writer_activity = Arc::clone(&activity);
-        let result = tokio::task::spawn_blocking(move || {
-            let _activity = writer_activity;
-            store.commit_provider_generation_authorizing(&command, &caller, |record, isolation| {
-                authorizing(&store, record, isolation)
-            })
-        })
-        .await;
-        match result {
-            Ok(Ok(Some(commit))) => {
-                let cursor = commit.event_cursor;
-                publish_committed_events_ordered(
-                    &state,
-                    cursor.stream_id,
-                    cursor.sequence.as_u64(),
-                    1,
-                    &[],
-                )
-                .await;
-            }
-            Ok(Ok(None)) => {}
-            Ok(Err(error)) => tracing::warn!(
-                code=%error.error_code(), reason=?error.reason_code(),
-                "Préparation du broker de génération en attente",
-            ),
-            Err(_) => tracing::warn!("Issue du writer de génération indéterminée"),
-        }
-        drop(activity);
+        let _ = run_start_job(&state, &command, &caller, &activity, None).await;
     });
 }
+
+async fn run_start_job(
+    state: &DaemonRuntimeState,
+    command: &CommandEnvelope,
+    caller: &CallerAuthority,
+    activity: &Arc<BrokerActivityGuard>,
+    place: Option<PlaceGeneration>,
+) -> Result<(), StoreError> {
+    let store = Arc::clone(&state.store);
+    let writer_activity = Arc::clone(activity);
+    let request = command.clone();
+    let actor = caller.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let _activity = writer_activity;
+        store.commit_provider_generation_authorizing(&request, &actor, |record, isolation| {
+            authorizing(&store, record, isolation)
+        })
+    })
+    .await;
+    match result {
+        Ok(Ok(Some(commit))) => {
+            let cursor = commit.event_cursor;
+            publish_committed_events_ordered(
+                state,
+                cursor.stream_id,
+                cursor.sequence.as_u64(),
+                1,
+                &[],
+            )
+            .await;
+        }
+        Ok(Ok(None)) => {}
+        Ok(Err(error)) => {
+            tracing::warn!(
+                code=%error.error_code(), reason=?error.reason_code(),
+                "Préparation du broker de génération en attente",
+            );
+            return Err(error);
+        }
+        Err(_) => {
+            tracing::warn!("Issue du writer de génération indéterminée");
+            return Err(StoreError::StorageUnavailable(
+                "issue du writer de génération indéterminée".into(),
+            ));
+        }
+    }
+    if let Some(place) = place {
+        let store = Arc::clone(&state.store);
+        let writer_activity = Arc::clone(activity);
+        let command = command.clone();
+        let caller = caller.clone();
+        // Keep the exact placement staged until an executor can take responsibility for it.
+        let _staged = tokio::task::spawn_blocking(move || {
+            let _activity = writer_activity;
+            place(&store, &command, &caller)
+        })
+        .await
+        .map_err(|_| StoreError::StorageUnavailable("placement de génération interrompu".into()))??;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;
