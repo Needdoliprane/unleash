@@ -368,7 +368,8 @@ async fn stop_daemon(daemon: &mut OwnedChild, socket: &Path, tick: u128) {
         .await
         .unwrap();
     let revision = Revision::new(status.result.get("revision").and_then(Value::as_u64).unwrap());
-    let id = 0x5992 + tick;
+    // Hors de la plage des commandes de la fixture (le profil porte 0x5992).
+    let id = 0x59b0 + tick;
     let receipt = client
         .send_command(&CommandEnvelope {
             protocol_version: ProtocolVersion,
