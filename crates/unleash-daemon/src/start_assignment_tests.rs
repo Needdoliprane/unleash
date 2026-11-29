@@ -1958,14 +1958,9 @@ async fn release_seat(daemon: &DaemonHandle, seat: &OccupiedSeat, object: &Sha25
         .unwrap();
 }
 
-/// L'exécuteur atteint une frontière sûre : quatre preuves distinctes et un checkpoint persisté.
-fn checkpointed_seat(
-    store: &UnleashStore,
-    seat: &OccupiedSeat,
-    object: Sha256Digest,
-) -> ReservationId {
-    use crate::admission_fixture::next_evidence;
-    use unleash_store::{ExecutionCheckpointObservation, WriteCriticality};
+/// L'exécuteur passe en exécution : l'unité et sa tentative sont `running` à la révision suivante.
+fn running_at_boundary(store: &UnleashStore, seat: &OccupiedSeat) -> Revision {
+    use unleash_store::WriteCriticality;
 
     let unit = seat.unit;
     let commit = seat.commit.clone();
@@ -2000,11 +1995,26 @@ fn checkpointed_seat(
             Ok(())
         })
         .unwrap();
+    commit.revision.next()
+}
+
+/// L'exécuteur atteint une frontière sûre : quatre preuves distinctes et un checkpoint persisté.
+fn checkpointed_seat(
+    store: &UnleashStore,
+    seat: &OccupiedSeat,
+    object: Sha256Digest,
+) -> ReservationId {
+    use crate::admission_fixture::next_evidence;
+    use unleash_store::{ExecutionCheckpointObservation, WriteCriticality};
+
+    let unit = seat.unit;
+    let commit = seat.commit.clone();
+    let revision = running_at_boundary(store, seat);
     let daemon_row = store.daemon_state().unwrap();
     let observation = ExecutionCheckpointObservation {
         reservation_id: commit.reservation_id,
         unit,
-        unit_revision: commit.revision.next(),
+        unit_revision: revision,
         lease_id: commit.lease.lease_id,
         authority_generation: daemon_row.authority_generation,
         daemon_epoch: daemon_row.daemon_epoch,
