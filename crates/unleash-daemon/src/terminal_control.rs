@@ -18,7 +18,7 @@ use unleash_domain::{
 };
 use unleash_process_host::{
     CONTROL_SECRET_FILENAME, ControlTransferRequest, ControlTransferResponse,
-    HOST_MANIFEST_FILENAME, HOST_SOCKET_FILENAME, HostClient, HostManifest,
+    HOST_MANIFEST_FILENAME, HOST_SOCKET_FILENAME, HostClient, HostControlSecret, HostManifest,
     effective_environment_digest_v1, explicit_environment_v1, load_control_secret,
     store_control_secret,
 };
@@ -420,22 +420,21 @@ fn transfer_and_observe(
         return reacquire_and_observe(state, record, dispatch, control_secrets);
     }
     super::host_effect(
-        || prepare_transfer(state, record, dispatch, control_secrets),
+        || control_secrets.generate().map_err(Into::into),
+        |next| prepare_transfer(state, record, dispatch, next),
         |prepared| send_transfer(state, record, dispatch, prepared),
     )
 }
 
-/// Tire le secret suivant, consomme le permis et prépare la requête, sans écrire à l'hôte.
+/// Consomme le permis à usage unique et prépare la requête, sans écrire à l'hôte. Le secret
+/// suivant a été tiré avant, sans aucune écriture (REQ-TERM-003).
 fn prepare_transfer(
     state: &DaemonRuntimeState,
     record: &TerminalControlRecord,
     dispatch: DispatchId,
-    control_secrets: &dyn super::ControlSecretSource,
+    next: HostControlSecret,
 ) -> Result<PreparedTransfer, ControlError> {
     let c = &record.context;
-    // Le secret suivant est tiré avant toute écriture durable : le permis à usage unique, puis
-    // le fichier de la capacité de transfert (REQ-TERM-003).
-    let next = control_secrets.generate()?;
     // One-use permit. A missing ACK never authorizes another call or spawn.
     state
         .store
@@ -552,18 +551,19 @@ fn reacquire_and_observe(
     control_secrets: &dyn super::ControlSecretSource,
 ) -> Result<TerminalControlObservation, super::TerminalEffectError> {
     super::host_effect(
-        || prepare_reacquisition(state, record, dispatch, control_secrets),
+        || control_secrets.generate().map_err(Into::into),
+        |next| prepare_reacquisition(state, record, dispatch, next),
         |prepared| send_reacquisition(state, record, dispatch, prepared),
     )
 }
 
-/// Vérifie le retrait antérieur, tire le secret suivant, consomme le permis et prépare la requête,
-/// sans écrire à l'hôte.
+/// Vérifie le retrait antérieur, consomme le permis et prépare la requête, sans écrire à l'hôte.
+/// Le secret suivant a été tiré avant, sans aucune écriture (REQ-TERM-003).
 fn prepare_reacquisition(
     state: &DaemonRuntimeState,
     record: &TerminalControlRecord,
     dispatch: DispatchId,
-    control_secrets: &dyn super::ControlSecretSource,
+    next: HostControlSecret,
 ) -> Result<PreparedReacquisition, ControlError> {
     let c = &record.context;
     let source = c
@@ -580,8 +580,6 @@ fn prepare_reacquisition(
         return Err("terminal reactivation is not the same retired native control".into());
     }
     reactivation_permission(state, c)?;
-    // Le secret suivant est tiré avant le permis à usage unique (REQ-TERM-003).
-    let next = control_secrets.generate()?;
     state
         .store
         .resolve_terminal_control(ResolveTerminalControlRequest {

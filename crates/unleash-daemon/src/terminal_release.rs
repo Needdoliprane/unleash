@@ -19,8 +19,8 @@ use unleash_domain::{
 };
 use unleash_process_host::{
     CONTROL_SECRET_FILENAME, ControlReleaseKey, ControlReleaseRequest, ControlReleaseResponse,
-    HOST_MANIFEST_FILENAME, HOST_SOCKET_FILENAME, HostClient, HostControlState, HostManifest,
-    load_control_secret,
+    HOST_MANIFEST_FILENAME, HOST_SOCKET_FILENAME, HostClient, HostControlSecret,
+    HostControlState, HostManifest, load_control_secret,
 };
 use unleash_protocol::{CommandEnvelope, ErrorCode, IpcError, ReceiptState, RetryClass};
 use unleash_store::{
@@ -641,23 +641,23 @@ fn observe_once(
     control_secrets: &dyn super::ControlSecretSource,
 ) -> Result<TerminalReleaseObservation, super::TerminalEffectError> {
     super::host_effect(
-        || prepare_release(state, record, dispatch, control_secrets),
+        || control_secrets.generate().map_err(Into::into),
+        |next| prepare_release(state, record, dispatch, next),
         |prepared| send_release(state, record, prepared),
     )
 }
 
-/// Tire le secret suivant, consomme le permis et prépare la requête, sans écrire à l'hôte.
+/// Consomme le permis et prépare la requête, sans écrire à l'hôte. Le secret suivant a été tiré
+/// avant, sans aucune écriture (REQ-TERM-003).
 fn prepare_release(
     state: &DaemonRuntimeState,
     record: &TerminalReleaseRecord,
     dispatch: DispatchId,
-    control_secrets: &dyn super::ControlSecretSource,
+    next: HostControlSecret,
 ) -> Result<PreparedRelease, ReleaseError> {
     let c = &record.context;
     let runtime = rendezvous(state, record)?;
     before_effect(state, c)?;
-    // Le secret suivant est tiré avant le permis à usage unique (REQ-TERM-003).
-    let next = control_secrets.generate()?;
     state
         .store
         .resolve_terminal_release(ResolveTerminalReleaseRequest {

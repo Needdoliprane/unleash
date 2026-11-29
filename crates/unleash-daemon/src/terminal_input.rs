@@ -503,9 +503,21 @@ fn write_and_observe(
     dispatch: DispatchId,
 ) -> Result<TerminalInputObservation, super::TerminalEffectError> {
     super::host_effect(
-        || prepare_input(state, record, bytes, dispatch),
+        || check_input_bytes(record, &bytes),
+        |()| prepare_input(state, record, bytes, dispatch),
         |prepared| send_input(state, record, dispatch, prepared),
     )
+}
+
+/// Vérifie les octets contre l'intention acceptée, sans rien modifier (REQ-TERM-003).
+fn check_input_bytes(record: &TerminalInputRecord, bytes: &[u8]) -> Result<(), InputError> {
+    let c = &record.context;
+    if u64::try_from(bytes.len())? != c.payload_byte_length
+        || Sha256Digest::from_bytes(bytes) != c.payload_digest
+    {
+        return Err("terminal input bytes differ from accepted intent".into());
+    }
+    Ok(())
 }
 
 /// Consomme le permis et s'authentifie auprès de l'hôte, sans écrire dans le PTY.
@@ -516,11 +528,6 @@ fn prepare_input(
     dispatch: DispatchId,
 ) -> Result<PreparedInput, InputError> {
     let c = &record.context;
-    if u64::try_from(bytes.len())? != c.payload_byte_length
-        || Sha256Digest::from_bytes(&bytes) != c.payload_digest
-    {
-        return Err("terminal input bytes differ from accepted intent".into());
-    }
     let (runtime, environment, observed_identity) = rendezvous(state, record)?;
     before_effect(state, c)?;
     let resolved = state

@@ -545,47 +545,56 @@ impl unleash_action_broker::ActionExecutorPort for TerminalExecutor {
 
 type TerminalError = Box<dyn std::error::Error + Send + Sync>;
 
-/// Erreur d'un exécuteur de terminal, classée à la frontière de l'envoi à l'hôte (REQ-TERM-003).
+/// Erreur d'un exécuteur de terminal, classée à la frontière des mutations durables de
+/// l'intention et de l'envoi à l'hôte (REQ-TERM-003).
 #[derive(Debug)]
 pub(crate) enum TerminalEffectError {
-    /// Survenue avant tout envoi à l'hôte : aucun effet externe n'a eu lieu. La cause typée est
-    /// conservée telle quelle.
-    BeforeSend(Box<dyn std::error::Error + Send + Sync>),
-    /// Survenue à partir de l'envoi : l'effet ne peut être exclu. La cause n'est pas conservée :
-    /// l'issue se résout par réconciliation, jamais par le motif.
+    /// Survenue avant toute mutation durable de l'intention, c'est-à-dire avant la consommation
+    /// de son permis : aucun effet n'a eu lieu. La cause typée est conservée telle quelle.
+    BeforePermit(Box<dyn std::error::Error + Send + Sync>),
+    /// Survenue après la consommation du permis : l'intention est mutée dans son registre. La
+    /// cause n'est pas conservée : l'issue se résout par réconciliation, jamais par le motif.
+    AfterPermit,
+    /// Survenue à partir de l'envoi à l'hôte : l'effet ne peut être exclu. La cause n'est pas
+    /// conservée : l'issue se résout par réconciliation, jamais par le motif.
     AfterSend,
 }
 
-/// Exécute un effet d'hôte en deux temps.
+/// Exécute un effet d'hôte en trois temps.
 ///
-/// `prepare` ne contacte pas l'hôte : son échec est un refus certain, sans effet résiduel. À partir
-/// de `send`, l'effet ne peut plus être exclu : son échec laisse l'issue inconnue (REQ-TERM-003).
-pub(super) fn host_effect<P, T>(
+/// `prepare` ne modifie rien : son échec est un refus certain, sans effet résiduel. `consume`
+/// résout le permis à usage unique et prépare ce qui s'ensuit : à partir de là, l'intention est
+/// mutée et son échec laisse l'issue inconnue. À partir de `send`, l'effet ne peut plus être
+/// exclu (REQ-TERM-003).
+pub(super) fn host_effect<P, C, T>(
     prepare: impl FnOnce() -> Result<P, TerminalError>,
-    send: impl FnOnce(P) -> Result<T, TerminalError>,
+    consume: impl FnOnce(P) -> Result<C, TerminalError>,
+    send: impl FnOnce(C) -> Result<T, TerminalError>,
 ) -> Result<T, TerminalEffectError> {
-    let prepared = prepare().map_err(TerminalEffectError::BeforeSend)?;
-    send(prepared).map_err(|_| TerminalEffectError::AfterSend)
+    let prepared = prepare().map_err(TerminalEffectError::BeforePermit)?;
+    let consumed = consume(prepared).map_err(|_| TerminalEffectError::AfterPermit)?;
+    send(consumed).map_err(|_| TerminalEffectError::AfterSend)
 }
 
 /// Échec rendu au courtier pour l'erreur d'un exécuteur de terminal (REQ-TERM-003).
 ///
-/// Avant l'envoi, l'échec est établi sans effet résiduel : c'est un refus certain, dont le motif
-/// conserve la cause. À partir de l'envoi, l'effet ne peut être exclu : l'issue reste inconnue et
-/// exige une réconciliation ; ce n'est jamais un succès ni une relance automatique.
+/// Avant la consommation du permis, l'échec est établi sans effet résiduel : c'est un refus
+/// certain, dont le motif conserve la cause. Après la consommation du permis comme à partir de
+/// l'envoi, l'intention est mutée ou l'effet ne peut être exclu : l'issue reste inconnue et exige
+/// une réconciliation ; ce n'est jamais un succès ni une relance automatique.
 pub(crate) fn terminal_effect_failure(
     dispatch: unleash_domain::DispatchId,
     effect: &'static str,
     error: TerminalEffectError,
 ) -> unleash_action_broker::ActionExecutionFailure {
     match error {
-        TerminalEffectError::BeforeSend(cause) => {
+        TerminalEffectError::BeforePermit(cause) => {
             unleash_action_broker::ActionExecutionFailure::ConfirmedFailureNoEffect {
                 dispatch_id: dispatch,
                 reason: format!("Terminal {effect} refused before host dispatch: {cause}"),
             }
         }
-        TerminalEffectError::AfterSend => {
+        TerminalEffectError::AfterPermit | TerminalEffectError::AfterSend => {
             unleash_action_broker::ActionExecutionFailure::OutcomeUnknown {
                 dispatch_id: dispatch,
                 reason: format!("Terminal {effect} requires reconciliation"),
@@ -629,21 +638,20 @@ fn spawn_and_observe(
     control_secrets: &dyn ControlSecretSource,
 ) -> Result<unleash_store::terminal_allocations::TerminalLaunchObservation, TerminalEffectError> {
     host_effect(
-        || prepare_launch(state, record, dispatch, control_secrets),
+        || control_secrets.generate().map_err(Into::into),
+        |secret| prepare_launch(state, record, dispatch, secret),
         |launch| launch_host_and_observe(state, record, dispatch, &launch),
     )
 }
 
-/// Prépare le lancement sans créer l'hôte : secret neuf, permis, répertoires et fichiers.
+/// Consomme le permis à usage unique puis prépare le lancement sans créer l'hôte : répertoires et
+/// fichiers. Le secret a été tiré avant, sans aucune écriture (REQ-TERM-003).
 fn prepare_launch(
     state: &Arc<DaemonRuntimeState>,
     record: &unleash_store::TerminalAllocationRecord,
     dispatch: unleash_domain::DispatchId,
-    control_secrets: &dyn ControlSecretSource,
+    secret: HostControlSecret,
 ) -> Result<HostLaunch, TerminalError> {
-    // Le secret est tiré avant toute écriture durable : le permis à usage unique, puis les
-    // répertoires et les fichiers de l'hôte (REQ-TERM-003).
-    let secret = control_secrets.generate()?;
     let profile = resolve_launch_permit(state, record, dispatch)?;
     prepare_host_launch(state, record, profile, secret)
 }
