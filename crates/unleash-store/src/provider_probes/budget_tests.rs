@@ -379,11 +379,13 @@ fn check(
     budgets: &[BudgetReservationRequest],
 ) -> Result<(), StoreError> {
     let budgets = budgets.to_vec();
-    store
-        .execute_in_writer_tx(WriteCriticality::Normal, move |tx, _| {
-            validate_admission_budgets(tx, probe, &budgets)
-        })
-        .and_then(std::convert::identity)
+    // Échec du writer et échec de la transaction ont le même type : résultat aplati.
+    match store.execute_in_writer_tx(WriteCriticality::Normal, move |tx, _| {
+        validate_admission_budgets(tx, probe, &budgets)
+    }) {
+        Ok(outcome) => outcome,
+        Err(error) => Err(error),
+    }
 }
 
 /// Validates then reserves inside one writer transaction, as the admission port does.
@@ -394,12 +396,13 @@ fn reserve_on_writer(
 ) -> Result<(), StoreError> {
     let request = request.clone();
     let ids = Arc::clone(&store.config().id_generator);
-    store
-        .execute_in_writer_tx(WriteCriticality::Normal, move |tx, _| {
-            validate_admission_budgets(tx, probe, std::slice::from_ref(&request))?;
-            tx_reserve_budgets(tx, ids.as_ref(), &request)
-        })
-        .and_then(std::convert::identity)
+    match store.execute_in_writer_tx(WriteCriticality::Normal, move |tx, _| {
+        validate_admission_budgets(tx, probe, std::slice::from_ref(&request))?;
+        tx_reserve_budgets(tx, ids.as_ref(), &request)
+    }) {
+        Ok(outcome) => outcome,
+        Err(error) => Err(error),
+    }
 }
 
 /// Budget reservations, capacity reservations and dispatches engaged so far.
@@ -777,7 +780,13 @@ fn t_f012_006_local_configured_probe_refuses_an_account_already_beyond_its_limit
     let probe = record.context.probe_id;
     let project = record.context.project_id.unwrap();
     let limit = MicrosAmount::new(1);
-    let global = account(&store, 0xf012_00f6, BudgetScopeType::Global, "global", limit);
+    let global = account(
+        &store,
+        0xf012_00f6,
+        BudgetScopeType::Global,
+        "global",
+        limit,
+    );
     let scoped = account(
         &store,
         0xf012_00f7,
