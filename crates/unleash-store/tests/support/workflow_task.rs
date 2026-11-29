@@ -73,8 +73,11 @@ pub(crate) fn fixture_model_policy(
     let settings = store
         .read_settings(SettingsScopeKind::Project, &project.to_string())
         .unwrap();
-    let [version]: &[unleash_store::ModelPolicyVersion; 1] =
-        settings.model_policy_versions.as_slice().try_into().unwrap();
+    let [version]: &[unleash_store::ModelPolicyVersion; 1] = settings
+        .model_policy_versions
+        .as_slice()
+        .try_into()
+        .unwrap();
     let mut snapshot = serde_json::to_value(version).unwrap();
     let scope = snapshot.as_object_mut().unwrap();
     scope.insert("scope_kind".to_owned(), json!("project"));
