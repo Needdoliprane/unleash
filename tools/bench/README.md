@@ -109,7 +109,7 @@ Le transfert inscrit le commit dans la source. Les journaux de contrôle commenc
 
 Pour vérifier le paquet de distribution, prendre sa révision et son empreinte dans le reçu d’assemblage. Donner une archive à racine unique et une étiquette de source neuve à `source-package`. Le banc inclut le SHA-256 du paquet dans les journaux du renderer et de Cargo.
 
-Après chaque transfert, installer puis construire le renderer de l’étiquette. Le crate de la GUI exige `apps/gui-renderer/dist`. Après un `resync`, l’installation est immédiate puisque `node_modules` est conservé.
+Au premier transfert, installer puis construire le renderer de l’étiquette. Le crate de la GUI exige `apps/gui-renderer/dist`. Après un `resync`, réutiliser le résultat d’un build réussi de cette étiquette si le profil du renderer et les fichiers d’`apps/gui-renderer` sont identiques à ceux de son SHA de build. Vérifier ce dernier point avec `git diff --exit-code <sha-renderer> <sha-candidat> -- apps/gui-renderer`. Reconstruire si ces entrées ont changé ou si `dist/index.html` manque. L’installation peut reprendre `node_modules` et le magasin pnpm existants.
 
 Pour qualifier l’attribution des modules du paquet source, utiliser cette commande à la place de `run build` après l’installation. Choisir le commit de l’outil dans le worktree du banc et renseigner `UNLEASH_BENCH_SOURCE_LABEL` avec l’étiquette du paquet transféré.
 
@@ -187,7 +187,7 @@ Par défaut, le dossier du verrou est `.claude/cache/bench` du checkout racine d
 
 ### Marque d’arbre
 
-Les artefacts des crates du dépôt portent le même nom d’un arbre à l’autre, et leur fraîcheur repose sur les dates : après qu’un autre arbre a compilé, Cargo les croit à jour et lie le code de l’autre. À chaque contrôle d’une commande autre que `pnpm`, le verrou pris, le banc lit la marque `/cargo-target/.unleash-last-tree` du volume de compilation. Si elle désigne un autre répertoire de source, il rend plus récentes toutes les sources du dépôt (`crates`, `Cargo.toml`, `Cargo.lock`) et écrit le sien. Cargo recompile ainsi les crates du dépôt ; les dépendances du registre, identiques d’un arbre à l’autre, restent réutilisées. Un contrôle du renderer ne compile rien : il n’écrit pas la marque. Si la racine de source du banc n’existe pas encore, l’étape ne fait rien et la commande invitée échoue avec son propre message.
+Les artefacts des crates du dépôt portent le même nom d’un arbre à l’autre, et leur fraîcheur repose sur les dates : après qu’un autre arbre a compilé, Cargo les croit à jour et lie le code de l’autre. À chaque contrôle d’une commande autre que `pnpm`, le verrou pris, le banc lit la marque `/cargo-target/.unleash-last-tree` du volume de compilation. Si elle désigne un autre répertoire de source, il rend plus récentes toutes les sources du dépôt (`crates`, `Cargo.toml`, `Cargo.lock`) et écrit le sien. Cargo recompile ainsi les crates du dépôt. Les dépendances ayant la même version, le même registre et un profil de compilation compatible restent réutilisables. Un contrôle du renderer par `pnpm` laisse cette marque intacte. Si la racine de source du banc n’existe pas encore, la commande invitée produit son propre message.
 
 Sur un volume partagé entre arbres différents, les deux mécanismes sont nécessaires ensemble : le verrou empêche l’écrasement pendant un contrôle, la marque d’arbre empêche la réutilisation entre deux contrôles. Sans volume partagé, aucun des deux n’est nécessaire, mais chaque banc compile ses dépendances à froid.
 
