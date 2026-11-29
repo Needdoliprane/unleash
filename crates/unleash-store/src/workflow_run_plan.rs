@@ -3,7 +3,10 @@
 use std::collections::BTreeMap;
 
 use rusqlite::{Connection, OptionalExtension, params};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{
+    Deserialize, Serialize,
+    de::{DeserializeOwned, IgnoredAny},
+};
 use serde_json::Value;
 use unleash_domain::{MissionId, ModelPolicy, ProjectId, Revision, Sha256Digest};
 use unleash_protocol::{ReasonCode, from_json_str_strict};
@@ -752,9 +755,29 @@ struct StartBudget {
 }
 
 #[derive(Deserialize)]
-struct EntrySkill {
-    schema_version: String,
-    contract_profile: VersionRef,
+#[serde(deny_unknown_fields)]
+struct EntrySkillContract {
+    contract_id: String,
+    version: u32,
+    rules: Vec<IgnoredAny>,
+}
+
+impl EntrySkillContract {
+    fn parse(skill: &Value) -> Result<Self, StoreError> {
+        if skill.get("schema_version").and_then(Value::as_str) != Some("unleash.skill.v1") {
+            return Err(invalid("unsupported entry skill definition"));
+        }
+        let contract = skill
+            .get("contract")
+            .filter(|contract| contract.is_object())
+            .ok_or_else(|| invalid("missing or invalid entry skill contract"))?;
+        let contract = Self::deserialize(contract)
+            .map_err(|_| invalid("invalid retained entry skill contract"))?;
+        if contract.rules.is_empty() {
+            return Err(invalid("entry skill contract has no rules"));
+        }
+        Ok(contract)
+    }
 }
 
 impl RunPlan {
@@ -831,11 +854,9 @@ impl RunPlan {
                 "entry task slot is unbound".to_owned(),
             ));
         };
-        let skill: EntrySkill = read_document(conn, config, entry_skill.content_hash)?;
-        if skill.schema_version != "unleash.skill.v1" {
-            return Err(invalid("unsupported entry skill definition"));
-        }
-        let contract = retained_entry_contract(conn, contracts, &skill.contract_profile)?;
+        let skill: Value = read_document(conn, config, entry_skill.content_hash)?;
+        let reference = EntrySkillContract::parse(&skill)?;
+        let contract = retained_entry_contract(conn, contracts, &reference)?;
         Ok(EntryTask {
             node_id: node_id.to_owned(),
             scope: scope.clone(),
@@ -852,24 +873,23 @@ impl RunPlan {
 fn retained_entry_contract(
     conn: &Connection,
     versions: &[RegistryVersion],
-    requested: &VersionRef,
+    requested: &EntrySkillContract,
 ) -> Result<String, StoreError> {
+    // The role's retained versions supply the namespace of the skill contract.
     let mut selected = None;
     for version in versions {
-        if requested.scope.as_ref().is_some_and(|scope| {
-            scope.kind != version.scope.kind || scope.owner() != version.scope.owner()
-        }) {
-            continue;
-        }
         let matches: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM registry_versions
                   WHERE registry_version_id=?1 AND entry_kind='contract'
-                    AND entry_id=?2 AND version=?3 AND content_hash=?4)",
+                    AND entry_id=?2 AND version=?3 AND content_hash=?4
+                    AND scope_kind=?5 AND scope_owner_key=?6)",
             params![
                 version.id,
-                requested.id,
+                requested.contract_id,
                 requested.version,
-                version.content_hash.to_string()
+                version.content_hash.to_string(),
+                version.scope.kind,
+                version.scope.owner(),
             ],
             |row| row.get(0),
         )?;
@@ -963,11 +983,39 @@ pub(crate) fn invalid(message: &str) -> StoreError {
 
 #[cfg(test)]
 mod tests {
-    use super::{definition_model_policy, require_agent_task_allowed};
+    use super::{EntrySkillContract, definition_model_policy, require_agent_task_allowed};
     use crate::StoreError;
     use serde_json::{Value, json};
     use unleash_domain::ModelPolicy;
     use unleash_protocol::{ErrorCode, ReasonCode, RetryClass};
+
+    // T-F005-001 / T-F007-007 — le binding consomme le contrat du skill R7 engagé.
+    #[test]
+    fn entry_skill_requires_the_current_contract_object() {
+        let canonical = json!({
+            "schema_version":"unleash.skill.v1",
+            "contract":{"contract_id":"contract.fixture","version":2,"rules":[{
+                "id":"output-shape","validator":"json_schema","phase":"completion",
+                "severity":"required","on_unknown":"block","parameters":{"target":"output"}
+            }]}
+        });
+        let reference = EntrySkillContract::parse(&canonical).unwrap();
+        assert_eq!(reference.contract_id, "contract.fixture");
+        assert_eq!(reference.version, 2);
+
+        for unsupported in [
+            json!({"contract_profile":{"id":"contract.fixture","version":2}}),
+            json!({"contract":["contract.fixture",2,[{}]]}),
+            json!({"contract":{"contract_id":"contract.fixture","version":2,"rules":[]}}),
+        ] {
+            let mut skill = unsupported.as_object().unwrap().clone();
+            skill.insert("schema_version".to_owned(), json!("unleash.skill.v1"));
+            assert!(matches!(
+                EntrySkillContract::parse(&Value::Object(skill)),
+                Err(StoreError::InvalidArgument { .. })
+            ));
+        }
+    }
 
     fn definition(profile: &str, model_policy: Option<&str>) -> Value {
         let mut definition = json!({"schema_version": profile, "bindings": {}, "body": {}});
