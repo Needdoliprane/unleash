@@ -2,12 +2,13 @@
 //!
 //! Le daemon conduit lui-même le tour (`REQ-AGENT-005`) : il prépare les comptes du
 //! candidat exact, laisse la politique classer le pool entier et confie au writer
-//! l'admission et ses réservations (`REQ-AGENT-003`, `REQ-AGENT-009`). Deux faits le
+//! l'admission et ses réservations (`REQ-AGENT-003`, `REQ-AGENT-009`). Trois faits le
 //! réveillent, sans sollicitation extérieure : l'attestation d'une affectation mise en
-//! file, et le passage en `ready` qui clôt une reprise. Un réveil n'est jamais une
-//! autorisation : chaque tour relit l'état durable et le writer vérifie à nouveau
-//! éligibilité, révision et capacité. Sans worker empaqueté sélectionné, le daemon
-//! n'engage aucune admission automatique.
+//! file, le passage en `ready` qui clôt une reprise, et tout événement engagé que le
+//! circuit commun du daemon publie — dont la place rendue par un exécuteur. Un réveil
+//! n'est jamais une autorisation : chaque tour relit l'état durable et le writer
+//! vérifie à nouveau éligibilité, révision et capacité. Sans worker empaqueté
+//! sélectionné, le daemon n'engage aucune admission automatique.
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -123,6 +124,7 @@ impl DaemonRuntimeState {
     ///
     /// Sans worker empaqueté sélectionné, ou hors du mode `ready`, le signal est
     /// sans objet : la sélection et le passage en `ready` réveillent eux-mêmes le tour.
+    /// Un réveil survenu pendant un tour en déclenche un autre ; il ne porte aucun droit.
     pub(crate) fn wake_scheduler(&self) {
         let Some(executable) = self.invocation_workers.wakeup().packaged_worker() else {
             return;
@@ -249,20 +251,18 @@ async fn run_turn(task: &SchedulerTask, workers: &ManagedWorkers) -> bool {
         match step {
             Ok(InvocationWorkerStep::Admitted { admission, start }) => {
                 admissions += 1;
-                match start {
-                    Ok(_) => tracing::debug!(
+                if let Err(error) = start {
+                    tracing::warn!(
                         unit = %admission.unit.id(),
-                        "Tour automatique : worker démarré"
-                    ),
-                    Err(error) => {
-                        tracing::warn!(
-                            unit = %admission.unit.id(),
-                            %error,
-                            "Worker d'une invocation admise non démarré ; admission conservée pour réconciliation"
-                        );
-                        break;
-                    }
+                        %error,
+                        "Worker d'une invocation admise non démarré ; admission conservée pour réconciliation"
+                    );
+                    break;
                 }
+                tracing::debug!(
+                    unit = %admission.unit.id(),
+                    "Tour automatique : worker démarré"
+                );
             }
             Ok(InvocationWorkerStep::Deferred(_)) => break,
             Err(WorkerLaunchError::Admission(StoreError::RevisionConflict { .. })) => {

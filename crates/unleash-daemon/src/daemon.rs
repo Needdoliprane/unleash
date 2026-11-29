@@ -140,7 +140,8 @@ impl DaemonRuntimeState {
     /// automatique dès que son attestation est publiée ([`crate::scheduler_wakeup`]).
     ///
     /// L'inscription de l'observation précède tout appel asynchrone : elle est déjà
-    /// en cours quand le daemon publie la mise en file de cette affectation.
+    /// en cours quand le daemon publie la mise en file de cette affectation, et le tour
+    /// que réveille cette publication laisse l'invocation à son observateur.
     pub(crate) fn start_invocation_eligibility_observation(
         self: &Arc<Self>,
         invocation: InvocationId,
@@ -177,10 +178,15 @@ impl DaemonRuntimeState {
         });
         let state = Arc::clone(self);
         tokio::spawn(async move {
-            match observation.await {
-                Ok(Ok(Some(_))) => state.wake_scheduler(),
-                Ok(_) => {}
-                Err(error) => tracing::warn!(%error, %invocation, "Observation d'éligibilité interrompue"),
+            let observation = observation.await;
+            if let Ok(Ok(Some(_))) = observation {
+                state.wake_scheduler();
+            } else if let Err(error) = observation {
+                tracing::warn!(
+                    %error,
+                    %invocation,
+                    "Observation d'éligibilité interrompue"
+                );
             }
         });
     }
@@ -391,8 +397,6 @@ impl DaemonHandle {
     /// n'engage aucune admission automatique. La sélection réveille le tour
     /// automatique : une file en attente est reprise sans nouvelle commande.
     ///
-    /// # Erreurs
-    ///
     /// Retourne `false` si le daemon est déjà arrêté.
     pub fn select_packaged_worker(&self, executable: PathBuf) -> bool {
         let Some(runtime) = self.runtime.upgrade() else {
@@ -411,7 +415,8 @@ impl DaemonHandle {
     /// Port interne en processus du contrôleur d'un exécuteur. Le writer n'agit qu'avec
     /// les preuves de neutralisation déjà persistées : il rend la place, termine la
     /// tentative et journalise le checkpoint dans la même transaction. Le daemon publie
-    /// ensuite l'événement par son circuit commun.
+    /// ensuite l'événement par son circuit commun : cette publication réveille le tour
+    /// automatique, qui attribue la place rendue au candidat suivant.
     ///
     /// # Errors
     ///

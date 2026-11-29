@@ -1394,6 +1394,31 @@ async fn handle_command_frame(
         CommitOutcome::IdempotentReplay(r) => (r, false),
     };
 
+    // A replay can renew an expired or interrupted observation of the same queued invocation.
+    // The observation is registered before publication: the scheduler turn woken by
+    // `InvocationQueued` then leaves this invocation to its own observer.
+    let observes_assignment =
+        cmd.command_type == "AssignTask" && receipt.state == ReceiptState::Accepted;
+    let permit = Arc::new(in_flight_permit);
+    let mut background_reply_permit = None;
+    if observes_assignment {
+        background_reply_permit = Some(Arc::clone(&permit));
+        match receipt
+            .result_ref
+            .as_deref()
+            .and_then(|reference| reference.strip_prefix("invocation:"))
+            .and_then(|id| id.parse().ok())
+        {
+            Some(invocation) => {
+                state.start_invocation_eligibility_observation(invocation, Arc::clone(&permit));
+            }
+            None => tracing::warn!(
+                command_id = %receipt.command_id,
+                "Référence d'invocation absente du reçu d'affectation"
+            ),
+        }
+    }
+
     if newly_committed || is_provider_profile_command(&cmd) {
         publish_committed_events_for_command(state, &receipt, num_events).await;
     }
@@ -1402,35 +1427,11 @@ async fn handle_command_frame(
     let starts_generation = cmd.command_type == "TestProviderProfile"
         && cmd.payload.get("phase").and_then(Value::as_str) == Some("generation_probe")
         && receipt.state == ReceiptState::Accepted;
-    // A replay can renew an expired or interrupted observation of the same queued invocation.
-    let observes_assignment =
-        cmd.command_type == "AssignTask" && receipt.state == ReceiptState::Accepted;
-    let _background_reply_permit = if starts_generation || observes_assignment {
-        let permit = Arc::new(in_flight_permit);
-        if starts_generation {
-            crate::provider_probe_generation_service::start(
-                state,
-                session,
-                &cmd,
-                Arc::clone(&permit),
-            );
-        } else if let Some(invocation) = receipt
-            .result_ref
-            .as_deref()
-            .and_then(|reference| reference.strip_prefix("invocation:"))
-            .and_then(|id| id.parse().ok())
-        {
-            state.start_invocation_eligibility_observation(invocation, Arc::clone(&permit));
-        } else {
-            tracing::warn!(
-                command_id = %receipt.command_id,
-                "Référence d'invocation absente du reçu d'affectation"
-            );
-        }
-        Some(permit)
-    } else {
-        None
-    };
+    if starts_generation {
+        crate::provider_probe_generation_service::start(state, session, &cmd, Arc::clone(&permit));
+        background_reply_permit = Some(Arc::clone(&permit));
+    }
+    let _background_reply_permit = background_reply_permit;
 
     if cmd.command_type == "RequestBackup" {
         crate::backup_service::start(state, unleash_domain::BackupId::from_uuid(cmd.aggregate_id));
@@ -2895,6 +2896,9 @@ fn is_contiguous_direct_batch(
 
 /// Publie les événements engagés jusqu'à `target_end_seq` dans l'ordre strict de `sequence`
 /// afin qu'aucun commit concurrent ne soit perdu par avance prématurée de curseur.
+///
+/// Une publication est un fait durable nouveau pour l'ordonnanceur : elle réveille son
+/// tour automatique, qui relit l'état sans tenir le réveil pour une autorisation.
 pub(crate) async fn publish_committed_events_ordered(
     state: &DaemonRuntimeState,
     stream_id: StreamId,
@@ -2917,6 +2921,8 @@ pub(crate) async fn publish_committed_events_ordered(
             .map_or(target_end_seq, |ev| ev.sequence.as_u64());
         state.subscriptions.publish_events(direct_fallback);
         *guard = Some((stream_id, max_seq));
+        drop(guard);
+        state.wake_scheduler();
         return;
     }
 
@@ -2979,6 +2985,8 @@ pub(crate) async fn publish_committed_events_ordered(
             }
         }
     }
+    drop(guard);
+    state.wake_scheduler();
 }
 
 fn parse_mission_state(s: &str) -> Result<MissionState, StoreError> {
