@@ -9,7 +9,7 @@ use serde_json::json;
 use std::collections::BTreeMap;
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use unleash_domain::{
     AccountId, ActionOrigin, ActorId, AuthorityGeneration, CommandId, DataLocality, Fence,
@@ -17,12 +17,13 @@ use unleash_domain::{
     Sha256Digest, TimestampMs,
 };
 use unleash_protocol::{
-    CommandEnvelope, ProviderDialectKind, ProviderTestLimits, ProviderTestPhase, ReceiptState,
-    TestProviderProfilePayload, canonical_sha256, canonicalize_to_vec,
+    CommandEnvelope, ProviderDialectKind, ProviderTestLimits, ProviderTestPhase, ReasonCode,
+    ReceiptState, TestProviderProfilePayload, canonical_sha256, canonicalize_to_vec,
 };
 use unleash_store as fixture_store;
 use unleash_store::{
-    AdmissionDecision, AdmissionEligibilityObservation, AdmissionOutcome, AdmissionUnit,
+    AdmissionDecision, AdmissionEligibilityObservation, AdmissionOutcome,
+    AdmissionSnapshotToken, AdmissionUnit,
     AdmissionUrgency, BrokerPhase, BrokerPhaseCommit, BrokerPhaseRequest, BudgetAccountCharge,
     BudgetReservationRequest, BudgetScopeType, CallerAuthority, CallerRole, CommandMutation,
     CommitOutcome, CutpointObserver, NoopCutpointObserver, PolicyIsolationMode,
@@ -164,6 +165,60 @@ fn set_spent(store: &UnleashStore, account: AccountId, spent: u64) {
             Ok(())
         })
         .unwrap();
+}
+
+fn next_evidence() -> Uuid {
+    static NEXT: AtomicU64 = AtomicU64::new(0x_f012_e000);
+    Uuid::from_u128(u128::from(NEXT.fetch_add(1, Ordering::Relaxed)))
+}
+
+/// Pose l'éligibilité de la sonde par un observateur, sans passer par l'observateur de
+/// placement : sert à exercer le dernier rempart de l'écrivain d'admission.
+fn pose_eligibility(
+    store: &UnleashStore,
+    pool: PoolId,
+    record: &PreparedProviderProbe,
+    observer: &str,
+    object_hash: Sha256Digest,
+) -> AdmissionSnapshotToken {
+    let unit = AdmissionUnit::Probe(record.context.probe_id);
+    let snapshot = store.execution_admission_snapshot(pool).unwrap();
+    let candidate = snapshot
+        .queued
+        .iter()
+        .find(|row| row.unit == unit)
+        .unwrap();
+    store
+        .record_admission_eligibility(AdmissionEligibilityObservation {
+            evidence_id: next_evidence(),
+            observer_principal_id: observer.to_owned(),
+            object_hash,
+            unit,
+            unit_revision: candidate.revision,
+            source_revision: snapshot.source_revision,
+            authority_generation: snapshot.authority_generation,
+            daemon_epoch: snapshot.daemon_epoch,
+            valid_until: record.context.deadline,
+            urgency: AdmissionUrgency::Ordinary,
+        })
+        .unwrap();
+    store.execution_admission_snapshot(pool).unwrap().token
+}
+
+/// Éligibilité d'un observateur tiers, sans lien avec le placement : l'écrivain d'admission
+/// refuse avant même de valider la preuve de placement.
+fn pose_outside_eligibility(
+    store: &UnleashStore,
+    pool: PoolId,
+    record: &PreparedProviderProbe,
+) -> AdmissionSnapshotToken {
+    pose_eligibility(
+        store,
+        pool,
+        record,
+        "probe-observer",
+        record.context.preparation.capability_snapshot_hash,
+    )
 }
 
 /// Proposition exacte pour le reste, tarifée du montant demandé sur un seul compte.
@@ -778,6 +833,10 @@ fn t_f012_006_omitted_exhausted_project_account_never_bypasses_the_budget() {
 }
 
 #[test]
+// T-F012-018 / AC-F012-018 / REQ-MODEL-018 : « Il contrôle séparément l'acteur et le principal
+// actuels » (interfaces.md, « ProviderProbeContext sans agent — R6 »). L'observateur de
+// placement refuse de rejouer le placement d'un principal suspendu ; l'écrivain d'admission,
+// dernier rempart, rend lui-même `CapabilityDenied` quand une éligibilité est pourtant présente.
 fn t_f012_018_suspended_principal_is_rechecked_before_admission() {
     let (store, _config, pool, _directory) = fixture(Arc::new(NoopCutpointObserver), None);
     let caller = caller();
@@ -801,9 +860,10 @@ fn t_f012_018_suspended_principal_is_rechecked_before_admission() {
         generation_fixture::publish_generation_placement(&store, &fact),
     );
     assert!(
-        matches!(refused, Err(StoreError::CapabilityDenied { .. })),
-        "principal suspension is distinct from actor suspension"
+        matches!(&refused, Err(StoreError::CapabilityDenied { reason, .. }) if *reason == ReasonCode::SubjectSuspended),
+        "principal suspension is distinct from actor suspension : {refused:?}"
     );
+    // Sans éligibilité, l'admission n'est pas décidable.
     let waiting = store.execution_admission_snapshot(pool).unwrap();
     let candidate = waiting
         .queued
@@ -811,12 +871,28 @@ fn t_f012_018_suspended_principal_is_rechecked_before_admission() {
         .find(|row| row.unit == AdmissionUnit::Probe(PROBE))
         .unwrap();
     assert!(candidate.eligibility_evidence.is_none());
+    let undecided = store.commit_execution_admission(pool, waiting.token, move |_| {
+        Ok(generation_fixture::admit(AdmissionUnit::Probe(PROBE)))
+    });
     assert!(
-        store
-            .commit_execution_admission(pool, waiting.token, move |_| {
-                Ok(generation_fixture::admit(AdmissionUnit::Probe(PROBE)))
-            })
-            .is_err()
+        matches!(&undecided, Err(StoreError::InvalidArgument { reason: None, message }) if message.as_str() == "éligibilité non observée"),
+        "{undecided:?}"
+    );
+    // Une éligibilité posée malgré la suspension n'obtient que `CapabilityDenied` de l'écrivain.
+    let ready = pose_outside_eligibility(&store, pool, &record);
+    let posed = store.execution_admission_snapshot(pool).unwrap();
+    let candidate = posed
+        .queued
+        .iter()
+        .find(|row| row.unit == AdmissionUnit::Probe(PROBE))
+        .unwrap();
+    assert!(candidate.eligibility_evidence.is_some());
+    let denied = store.commit_execution_admission(pool, ready, move |_| {
+        Ok(generation_fixture::admit(AdmissionUnit::Probe(PROBE)))
+    });
+    assert!(
+        matches!(&denied, Err(StoreError::CapabilityDenied { reason, message }) if *reason == ReasonCode::SubjectSuspended && message.as_str() == "sujet du probe suspendu ou révoqué"),
+        "{denied:?}"
     );
     assert_eq!(counts(&store), (1, 1, 1, 1, 0, 0));
 }
