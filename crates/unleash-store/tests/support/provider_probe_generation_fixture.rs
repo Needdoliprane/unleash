@@ -314,7 +314,7 @@ pub(super) fn scoped_generation_policy(
         .receipt_id
 }
 
-fn initialize_pool(store: &UnleashStore, caller: &CallerAuthority) -> PoolId {
+pub(super) fn initialize_pool(store: &UnleashStore, caller: &CallerAuthority) -> PoolId {
     let execution_pool = ExecutionPoolSettings::default();
     let authority = store.active_authority_generation().unwrap();
     store.commit_command(CommitCommandRequest {
@@ -478,6 +478,24 @@ pub(super) fn prepare_probe(
     id: u128,
 ) -> (CommandEnvelope, PreparedProviderProbe) {
     let probe = ProviderProbeId::from_u128(id);
+    let envelope = local_generation_envelope(store, caller, probe, mandate);
+    store
+        .commit_provider_generation_preparation(&envelope, caller)
+        .unwrap();
+    store
+        .commit_provider_generation_authorizing(&envelope, caller, first_phase)
+        .unwrap()
+        .unwrap();
+    let record = store.inspect_provider_probe(probe).unwrap().unwrap();
+    (envelope, record)
+}
+
+pub(super) fn local_generation_envelope(
+    store: &UnleashStore,
+    caller: &CallerAuthority,
+    probe: ProviderProbeId,
+    mandate: unleash_domain::ReceiptId,
+) -> CommandEnvelope {
     let payload = TestProviderProfilePayload::try_new(
         PROFILE.to_string(),
         1,
@@ -488,16 +506,7 @@ pub(super) fn prepare_probe(
         mandate.to_string(),
     )
     .unwrap();
-    let envelope = generation_envelope(store, caller, probe, None, &payload);
-    store
-        .commit_provider_generation_preparation(&envelope, caller)
-        .unwrap();
-    store
-        .commit_provider_generation_authorizing(&envelope, caller, first_phase)
-        .unwrap()
-        .unwrap();
-    let record = store.inspect_provider_probe(probe).unwrap().unwrap();
-    (envelope, record)
+    generation_envelope(store, caller, probe, None, &payload)
 }
 
 pub(super) fn generation_placement_observation(

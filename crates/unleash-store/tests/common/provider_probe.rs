@@ -8,7 +8,8 @@ use unleash_protocol::{
 };
 use unleash_store as fixture_store;
 use unleash_store::{
-    CallerAuthority, CallerRole, ProviderProbeMandateChange, ProviderProbeMandateIssue, UnleashStore,
+    CallerAuthority, CallerRole, ProviderProbeMandateChange, ProviderProbeMandateIssue,
+    UnleashStore,
 };
 use uuid::Uuid;
 
@@ -90,7 +91,9 @@ pub(super) fn seed_admission_probes(store: &UnleashStore, project: ProjectId) {
             .unwrap()
             .unwrap();
         let record = store.inspect_provider_probe(id).unwrap().unwrap();
-        let fact = generation::generation_placement_observation(store, &record);
+        let mut fact = generation::generation_placement_observation(store, &record);
+        // Separate servers make the shared pool, rather than a provider slot, the bound.
+        fact["server"]["process_id"] = serde_json::json!(number);
         store
             .adopt_provider_generation_placement(
                 &command,

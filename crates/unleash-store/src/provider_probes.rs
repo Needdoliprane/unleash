@@ -28,6 +28,10 @@ use unleash_protocol::{
     canonical_sha256,
 };
 
+#[cfg(test)]
+#[path = "provider_probes/budget_tests.rs"]
+mod budget_tests;
+
 /// Verbe du producteur de probe ; aucune autre source ne peut s'y substituer.
 pub const PROVIDER_PROBE_VERB: &str = "model.provider_probe";
 
