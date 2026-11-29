@@ -34,6 +34,10 @@ const MISSION: MissionId = MissionId::from_u128(0x5981);
 const PROFILE: Uuid = Uuid::from_u128(0x5982);
 const START_DEADLINE: Duration = Duration::from_secs(10);
 
+async fn blocking<T: Send + 'static>(task: impl FnOnce() -> T + Send + 'static) -> T {
+    tokio::task::spawn_blocking(task).await.unwrap()
+}
+
 /// Limites de la politique à zéro appel que l'observateur interne atteste.
 fn zero_call_limits() -> Value {
     json!({
@@ -298,6 +302,12 @@ fn spawn_daemon(executable: &Path, data: &Path, rendezvous: &Path) -> (OwnedChil
     (child, PathBuf::from(socket))
 }
 
+/// Lance le vrai `unleashd` depuis `executable` et attend sa ligne `--ready-json`.
+async fn start_daemon(executable: PathBuf, data: &Path, rendezvous: &Path) -> (OwnedChild, PathBuf) {
+    let (data, rendezvous) = (data.to_path_buf(), rendezvous.to_path_buf());
+    blocking(move || spawn_daemon(&executable, &data, &rendezvous)).await
+}
+
 async fn connect(socket: &Path) -> UnleashClient {
     UnleashClient::connect(ClientConfig::new(
         socket.to_path_buf(),
@@ -447,13 +457,27 @@ fn assert_started_once(data: &Path, reference: &str) {
 
 /// Mandat, run et profil par le socket d'une première incarnation, puis la tâche activée.
 async fn prepare_assignment(data: &Path, rendezvous: &Path) -> (CommandEnvelope, Uuid) {
-    let mut create = seed(data);
-    let (mut daemon, socket) = spawn_daemon(Path::new(env!("CARGO_BIN_EXE_unleashd")), data, rendezvous);
+    let mut create = blocking({
+        let data = data.to_path_buf();
+        move || seed(&data)
+    })
+    .await;
+    let (mut daemon, socket) =
+        start_daemon(PathBuf::from(env!("CARGO_BIN_EXE_unleashd")), data, rendezvous).await;
     let mut client = connect(&socket).await;
     prepare_task(&mut client, &mut create).await;
     configure_profile(&mut client, &create).await;
     stop_daemon(&mut daemon, &socket).await;
-    (create, read_task(data))
+    let task = blocking({
+        let data = data.to_path_buf();
+        move || read_task(&data)
+    })
+    .await;
+    (create, task)
+}
+
+async fn assert_started(data: &Path, reference: String) {
+    blocking(move || assert_started_once(&data, &reference)).await;
 }
 
 // T-F003-005 / AC-F003-005 / REQ-AGENT-005 — Par le vrai `unleashd`, `AssignTask` suffit : le daemon
@@ -463,8 +487,9 @@ async fn prepare_assignment(data: &Path, rendezvous: &Path) -> (CommandEnvelope,
 async fn t_f003_005_unleashd_assign_task_wakes_the_worker_without_an_external_turn() {
     let space = local_test_dir("f003-wakeup-unleashd").unwrap();
     let (data, rendezvous) = prepare_space(space.path());
+    let real = PathBuf::from(env!("CARGO_BIN_EXE_unleashd"));
     let (create, task) = prepare_assignment(&data, &rendezvous).await;
-    let (mut daemon, socket) = spawn_daemon(Path::new(env!("CARGO_BIN_EXE_unleashd")), &data, &rendezvous);
+    let (mut daemon, socket) = start_daemon(real, &data, &rendezvous).await;
     let daemon_pid = daemon.id();
     let mut client = connect(&socket).await;
     let reference = assign_task(&mut client, &create, task).await;
@@ -483,7 +508,7 @@ async fn t_f003_005_unleashd_assign_task_wakes_the_worker_without_an_external_tu
         );
     }
     stop_daemon(&mut daemon, &socket).await;
-    assert_started_once(&data, &reference);
+    assert_started(&data, reference).await;
 }
 
 // T-F003-005 / AC-F003-005 / REQ-AGENT-005 — Par le vrai `unleashd`, une affectation en attente
@@ -494,14 +519,15 @@ async fn t_f003_005_unleashd_assign_task_wakes_the_worker_without_an_external_tu
 async fn t_f003_005_unleashd_ready_resumes_the_pending_assignment_without_a_command() {
     let space = local_test_dir("f003-wakeup-unleashd-restart").unwrap();
     let (data, rendezvous) = prepare_space(space.path());
+    let real = PathBuf::from(env!("CARGO_BIN_EXE_unleashd"));
     let (create, task) = prepare_assignment(&data, &rendezvous).await;
 
     // Installation sans le worker empaqueté : l'affectation est attestée mais reste en file.
     let bare = space.path().join("bare");
     std::fs::create_dir_all(&bare).unwrap();
     let bare_binary = bare.join("unleashd");
-    std::fs::copy(env!("CARGO_BIN_EXE_unleashd"), &bare_binary).unwrap();
-    let (mut daemon, socket) = spawn_daemon(&bare_binary, &data, &rendezvous);
+    std::fs::copy(&real, &bare_binary).unwrap();
+    let (mut daemon, socket) = start_daemon(bare_binary, &data, &rendezvous).await;
     let mut client = connect(&socket).await;
     let reference = assign_task(&mut client, &create, task).await;
     tokio::time::sleep(Duration::from_secs(2)).await;
@@ -511,9 +537,9 @@ async fn t_f003_005_unleashd_ready_resumes_the_pending_assignment_without_a_comm
     stop_daemon(&mut daemon, &socket).await;
 
     // Installation complète : aucune commande n'accompagne le redémarrage.
-    let (mut daemon, socket) = spawn_daemon(Path::new(env!("CARGO_BIN_EXE_unleashd")), &data, &rendezvous);
+    let (mut daemon, socket) = start_daemon(real, &data, &rendezvous).await;
     let mut client = connect(&socket).await;
     wait_running(&mut client, &create, &reference).await;
     stop_daemon(&mut daemon, &socket).await;
-    assert_started_once(&data, &reference);
+    assert_started(&data, reference).await;
 }
