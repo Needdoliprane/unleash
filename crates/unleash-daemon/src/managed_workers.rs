@@ -56,12 +56,20 @@ impl WorkerTasks {
 type Started = (EventCursor, OsProcessIdentity);
 
 /// Un tour d'ordonnancement : politique sous le writer puis engagement d'au plus une unité.
-type SchedulingTurn = fn(
+pub(crate) type SchedulingTurn = fn(
     &UnleashStore,
     PoolId,
     AdmissionSnapshotToken,
     ExecutionSchedulingInputs,
 ) -> Result<(AdmissionOutcome, Decision), StoreError>;
+
+/// Demande d'un tour : fonction de tour, pool, jeton courant et entrées exactes.
+pub(crate) struct ScheduledTurn {
+    pub(crate) turn: SchedulingTurn,
+    pub(crate) pool: PoolId,
+    pub(crate) token: AdmissionSnapshotToken,
+    pub(crate) inputs: ExecutionSchedulingInputs,
+}
 
 impl ManagedWorkers {
     /// État du réveil automatique du tour d'ordonnancement.
@@ -96,28 +104,33 @@ impl ManagedWorkers {
         draining: watch::Receiver<bool>,
     ) -> Result<InvocationWorkerStep, WorkerLaunchError> {
         self.schedule_with(
-            schedule_invocation_execution,
+            ScheduledTurn {
+                turn: schedule_invocation_execution,
+                pool,
+                token,
+                inputs,
+            },
             store,
-            pool,
-            token,
-            inputs,
             executable,
             draining,
         )
         .await
     }
 
-    /// Lance `turn` sous le writer, puis démarre le worker de l'invocation qu'il admet.
+    /// Lance le tour demandé sous le writer, puis démarre le worker de l'invocation qu'il admet.
     pub(crate) async fn schedule_with(
         &self,
-        turn: SchedulingTurn,
+        request: ScheduledTurn,
         store: Arc<UnleashStore>,
-        pool: PoolId,
-        token: AdmissionSnapshotToken,
-        inputs: ExecutionSchedulingInputs,
         executable: &Path,
         draining: watch::Receiver<bool>,
     ) -> Result<InvocationWorkerStep, WorkerLaunchError> {
+        let ScheduledTurn {
+            turn,
+            pool,
+            token,
+            inputs,
+        } = request;
         let gate = draining.clone();
         let executable = executable.to_path_buf();
         self.track(&gate, move |reply| async move {

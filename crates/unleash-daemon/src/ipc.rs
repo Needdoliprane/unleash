@@ -1403,19 +1403,19 @@ async fn handle_command_frame(
     let mut background_reply_permit = None;
     if observes_assignment {
         background_reply_permit = Some(Arc::clone(&permit));
-        match receipt
+        let invocation = receipt
             .result_ref
             .as_deref()
             .and_then(|reference| reference.strip_prefix("invocation:"))
-            .and_then(|id| id.parse().ok())
-        {
-            Some(invocation) => {
-                state.start_invocation_eligibility_observation(invocation, Arc::clone(&permit));
-            }
-            None => tracing::warn!(
+            .and_then(|id| id.parse().ok());
+        if invocation.is_none() {
+            tracing::warn!(
                 command_id = %receipt.command_id,
                 "Référence d'invocation absente du reçu d'affectation"
-            ),
+            );
+        }
+        if let Some(invocation) = invocation {
+            state.start_invocation_eligibility_observation(invocation, Arc::clone(&permit));
         }
     }
 

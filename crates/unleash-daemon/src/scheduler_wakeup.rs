@@ -16,13 +16,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use tokio::sync::{mpsc, watch};
-use unleash_domain::{DaemonMode, InvocationId, PoolId};
-use unleash_store::{AdmissionSnapshotToken, AdmissionUnit, StoreError, UnleashStore};
+use unleash_domain::{DaemonMode, InvocationId};
+use unleash_store::{AdmissionUnit, StoreError, UnleashStore};
 
 use crate::broker_activity::BrokerActivity;
 use crate::execution_scheduler::{ExecutionSchedulingInputs, schedule_prepared_invocations};
 use crate::ipc::DaemonRuntimeState;
-use crate::managed_workers::ManagedWorkers;
+use crate::managed_workers::{ManagedWorkers, ScheduledTurn};
 use crate::worker_launch::{InvocationWorkerStep, WorkerLaunchError};
 
 /// Nombre maximal d'admissions d'un même tour : la borne dure du pool.
@@ -237,11 +237,8 @@ async fn run_turn(task: &SchedulerTask, workers: &ManagedWorkers) -> bool {
         };
         let step = workers
             .schedule_with(
-                schedule_prepared_invocations,
+                prepared,
                 Arc::clone(&task.store),
-                prepared.pool,
-                prepared.token,
-                prepared.inputs,
                 &task.executable,
                 task.draining.clone(),
             )
@@ -275,13 +272,6 @@ async fn run_turn(task: &SchedulerTask, workers: &ManagedWorkers) -> bool {
     true
 }
 
-/// Entrées exactes d'un tour : jeton courant et comptes des candidats que ce contrôleur peut lancer.
-struct PreparedTurn {
-    pool: PoolId,
-    token: AdmissionSnapshotToken,
-    inputs: ExecutionSchedulingInputs,
-}
-
 /// Prépare les comptes durables de chaque affectation en file et renouvelle les attestations.
 ///
 /// Une affectation retient une politique à zéro appel : son plan est explicitement vide
@@ -293,7 +283,7 @@ struct PreparedTurn {
 fn prepare_turn(
     store: &UnleashStore,
     activity: &BrokerActivity,
-) -> Result<Option<PreparedTurn>, StoreError> {
+) -> Result<Option<ScheduledTurn>, StoreError> {
     let pool = store.global_execution_pool_id()?;
     let before = store.execution_admission_snapshot(pool)?;
     let mut renewed = false;
@@ -332,7 +322,8 @@ fn prepare_turn(
             .budgets
             .insert(AdmissionUnit::Invocation(invocation), Vec::new());
     }
-    Ok(Some(PreparedTurn {
+    Ok(Some(ScheduledTurn {
+        turn: schedule_prepared_invocations,
         pool,
         token: snapshot.token,
         inputs,
