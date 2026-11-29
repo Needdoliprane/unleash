@@ -1,6 +1,9 @@
 //! Local ledger witness for the managed generation start job.
 
-use super::{GenerationExchange, run_start_job};
+use super::{
+    GenerationExchange, GenerationListenerTarget, observe_or_stage_generation_placement,
+    run_start_job,
+};
 use crate::auth::{AuthenticatedSession, Capability};
 use crate::broker_activity::BrokerActivity;
 use crate::ipc::DaemonRuntimeState;
@@ -62,9 +65,9 @@ fn t_f012_015_start_hands_off_the_same_prepared_probe_once() -> TestResult {
     let calls = Arc::new(AtomicUsize::new(0));
     fixture.clock.advance_ms(1);
 
-    let (staged, _) =
-        run_start_job_with_fixture(&fixture, &state, &command, Some(listener), &calls)?
-            .ok_or("the start job did not stage the verified placement")?;
+    let first = Some(FixtureListener::First(listener));
+    let (staged, _) = run_start_job_with_fixture(&fixture, &state, &command, first, &calls)?
+        .ok_or("the start job did not stage the verified placement")?;
     let completed = store
         .inspect_broker_action(action)?
         .ok_or("generation action missing after placement")?;
@@ -152,8 +155,9 @@ fn t_f012_015_reuses_staged_generation_after_wait() -> TestResult {
         .action_id;
     let calls = Arc::new(AtomicUsize::new(0));
     fixture.clock.advance_ms(1);
+    let first = Some(FixtureListener::First(listener.clone()));
     let (staged, staged_launch_dispatch) =
-        run_start_job_with_fixture(&fixture, &state, &command, Some(listener), &calls)?
+        run_start_job_with_fixture(&fixture, &state, &command, first, &calls)?
             .ok_or("the full pool must retain the verified placement")?;
     assert_eq!(staged_launch_dispatch, launch_dispatch);
     assert_eq!(retained_placement(store, probe, action)?, staged);
@@ -180,8 +184,9 @@ fn t_f012_015_reuses_staged_generation_after_wait() -> TestResult {
         store.commit_provider_generation_preparation(&replay, caller)?,
         unleash_store::CommitOutcome::IdempotentReplay(accepted.clone())
     );
+    let resumed = Some(FixtureListener::AfterWait(listener));
     assert_eq!(
-        run_start_job_with_fixture(&fixture, &state, &replay, None, &calls)?,
+        run_start_job_with_fixture(&fixture, &state, &replay, resumed, &calls)?,
         Some((staged, launch_dispatch))
     );
     let completed = store
@@ -196,6 +201,7 @@ fn t_f012_015_reuses_staged_generation_after_wait() -> TestResult {
     assert_eq!(retained_placement(store, probe, action)?, staged);
     assert_eq!(completed.state, ActionState::ObservedSuccess);
     assert_eq!(completed.evaluation_id, waiting.evaluation_id);
+    assert_ne!(completed.dispatch_id, Some(launch_dispatch));
     let events = generation_start_events(store, cursor)?;
     assert_generation_start_completed(&events, probe, &completed)?;
     assert_probe_reservation_released(store, probe)?;
@@ -225,11 +231,61 @@ fn t_f012_015_reuses_staged_generation_after_wait() -> TestResult {
     Ok(())
 }
 
+enum FixtureListener {
+    First(ManagedProviderListener),
+    AfterWait(ManagedProviderListener),
+}
+
+fn observe_fixture_listener(
+    store: &UnleashStore,
+    target: GenerationListenerTarget<'_>,
+    fixture: Option<FixtureListener>,
+) -> Result<Option<(ManagedProviderListener, ManagedProviderListener)>, StoreError> {
+    let listener = match (target, fixture) {
+        (GenerationListenerTarget::Waiting(probe), Some(FixtureListener::First(listener))) => {
+            let launch = store.read_attested_provider_service_launch(listener.dispatch_id)?;
+            assert_eq!(launch.context.plan.profile_id, PROFILE_ID);
+            assert_eq!(launch.context.plan.profile_version, 1);
+            let context = &probe.context;
+            assert_eq!(
+                context.preparation.profile_version_ref,
+                launch.context.profile_version_ref
+            );
+            assert_eq!(context.project_id, launch.context.project_id);
+            assert_eq!(context.scope_revision, launch.context.scope_revision);
+            assert_eq!(context.security_policy_digest, launch.context.policy_digest);
+            assert_eq!(
+                context.authority_generation,
+                launch.context.lineage_fence.authority_generation
+            );
+            assert_eq!(context.daemon_epoch, launch.context.lineage_fence.epoch);
+            listener
+        }
+        (
+            GenerationListenerTarget::AttestedLaunch(dispatch),
+            Some(FixtureListener::AfterWait(listener)),
+        ) => {
+            assert_eq!(dispatch, listener.dispatch_id);
+            listener
+        }
+        _ => {
+            return Err(StoreError::EvidenceUnavailable(
+                "unexpected fixture listener selection".into(),
+            ));
+        }
+    };
+    let listener = ManagedProviderListener {
+        observed_at: store.config().clock.now_ms(),
+        ..listener
+    };
+    Ok(Some((listener.clone(), listener)))
+}
+
 fn run_start_job_with_fixture(
     fixture: &GenerationEnvironment,
     state: &Arc<DaemonRuntimeState>,
     command: &CommandEnvelope,
-    listener: Option<ManagedProviderListener>,
+    listener: Option<FixtureListener>,
     calls: &Arc<AtomicUsize>,
 ) -> TestResult<Option<StagedManagedGenerationPlacement>> {
     let activity = Arc::new(
@@ -239,8 +295,8 @@ fn run_start_job_with_fixture(
             .ok_or("fixture broker closed")?,
     );
     let probe = ProviderProbeId::from_uuid(command.aggregate_id);
-    let transport =
-        fixture_generation_transport(Arc::clone(&fixture.store), probe, Arc::clone(calls));
+    let transport_store = Arc::clone(&fixture.store);
+    let calls = Arc::clone(calls);
     let staged = Arc::new(OnceLock::new());
     let placement = Arc::clone(&staged);
     fixture.runtime.block_on(run_start_job(
@@ -249,35 +305,32 @@ fn run_start_job_with_fixture(
         &fixture.caller,
         &activity,
         Some(Box::new(move |store, command, caller, staged| {
-            if let Some(retained) = staged {
-                assert!(placement.set(retained).is_ok());
-                return Ok(Some((retained, transport)));
-            }
-            if store
-                .read_waiting_managed_generation(command, caller)?
-                .is_none()
-            {
+            let selected: Option<(StagedManagedGenerationPlacement, ManagedProviderListener)> =
+                observe_or_stage_generation_placement(
+                    store,
+                    command,
+                    caller,
+                    staged,
+                    |store, target| observe_fixture_listener(store, target, listener),
+                )?;
+            let Some((staged, observation)) = selected else {
                 return Ok(None);
-            }
-            let listener = listener.ok_or_else(|| {
-                StoreError::EvidenceUnavailable("the replay has no fresh listener".into())
-            })?;
-            let launch_dispatch = listener.dispatch_id;
-            let listener = ManagedProviderListener {
-                observed_at: store.config().clock.now_ms(),
-                ..listener
             };
-            let evidence =
-                store.stage_managed_provider_generation_placement(command, caller, listener)?;
             assert!(
                 store
                     .read_waiting_managed_generation(command, caller)?
                     .is_none(),
                 "the probe must have its proof before the placement adapter returns"
             );
-            let staged = (evidence, launch_dispatch);
+            let launch = store.read_attested_provider_service_launch(staged.1)?;
+            assert_eq!(observation.dispatch_id, staged.1);
+            assert_eq!(observation.child, launch.attestation.child);
+            assert_eq!(observation.observed_at, store.config().clock.now_ms());
             assert!(placement.set(staged).is_ok());
-            Ok(Some((staged, transport)))
+            Ok(Some((
+                staged,
+                fixture_generation_transport(transport_store, probe, calls),
+            )))
         })),
     ))?;
     Ok(staged.get().copied())
