@@ -126,10 +126,9 @@ impl ManagedWorkers {
                 return Ok(());
             }
             let scheduler_store = Arc::clone(&store);
-            let scheduled = tokio::task::spawn_blocking(move || {
-                turn(&scheduler_store, pool, token, inputs)
-            })
-            .await;
+            let scheduled =
+                tokio::task::spawn_blocking(move || turn(&scheduler_store, pool, token, inputs))
+                    .await;
             let admission = match scheduled {
                 Ok(Ok((AdmissionOutcome::Admitted(admission), _))) => admission,
                 Ok(Ok((AdmissionOutcome::Unchanged, decision))) => {

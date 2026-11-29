@@ -100,7 +100,8 @@ impl SchedulerWakeup {
     }
 
     fn turn_done(&self) {
-        self.turns.send_modify(|count| *count = count.wrapping_add(1));
+        self.turns
+            .send_modify(|count| *count = count.wrapping_add(1));
     }
 }
 
@@ -338,9 +339,7 @@ fn prepare_turn(
     }))
 }
 
-fn queued_task_assignments(
-    store: &UnleashStore,
-) -> Result<BTreeSet<InvocationId>, StoreError> {
+fn queued_task_assignments(store: &UnleashStore) -> Result<BTreeSet<InvocationId>, StoreError> {
     store.read_snapshot(|db, _| {
         let mut statement = db.prepare(
             "SELECT invocation_id FROM invocations

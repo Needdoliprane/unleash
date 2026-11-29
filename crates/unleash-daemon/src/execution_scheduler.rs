@@ -92,7 +92,9 @@ pub(crate) fn schedule_prepared_invocations(
     inputs: ExecutionSchedulingInputs,
 ) -> Result<(AdmissionOutcome, Decision), StoreError> {
     let prepared: BTreeSet<AdmissionUnit> = inputs.budgets.keys().copied().collect();
-    schedule_where(store, pool, token, inputs, move |unit| prepared.contains(&unit))
+    schedule_where(store, pool, token, inputs, move |unit| {
+        prepared.contains(&unit)
+    })
 }
 
 fn schedule_where(

@@ -433,10 +433,9 @@ impl DaemonHandle {
             .runtime
             .upgrade()
             .ok_or_else(|| StoreError::StorageBusy("daemon arrêté".to_owned()))?;
-        let activity = runtime
-            .broker_activity
-            .admit()
-            .ok_or_else(|| StoreError::StorageBusy("travaux du daemon fermés pour l'arrêt".to_owned()))?;
+        let activity = runtime.broker_activity.admit().ok_or_else(|| {
+            StoreError::StorageBusy("travaux du daemon fermés pour l'arrêt".to_owned())
+        })?;
         let store = Arc::clone(&runtime.store);
         let cursor = tokio::task::spawn_blocking(move || {
             let _activity = activity;

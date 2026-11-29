@@ -1461,9 +1461,8 @@ async fn blocking<T: Send + 'static>(task: impl FnOnce() -> T + Send + 'static) 
 }
 
 fn packaged_worker() -> std::path::PathBuf {
-    let executable = std::path::PathBuf::from(
-        std::env::var_os("UNLEASH_TEST_AGENT_WORKER_BIN").unwrap(),
-    );
+    let executable =
+        std::path::PathBuf::from(std::env::var_os("UNLEASH_TEST_AGENT_WORKER_BIN").unwrap());
     assert!(executable.is_absolute() && executable.is_file());
     executable
 }
@@ -1703,9 +1702,11 @@ async fn t_f003_005_assign_task_wakes_the_daemon_turn_and_starts_the_worker_once
         // Comptes du candidat exact : politique à zéro appel, aucune réservation budgétaire.
         let budgets: i64 = store
             .read_snapshot(|db, _| {
-                Ok(db.query_row("SELECT count(*) FROM budget_reservations", [], |row| {
-                    row.get(0)
-                })?)
+                Ok(
+                    db.query_row("SELECT count(*) FROM budget_reservations", [], |row| {
+                        row.get(0)
+                    })?,
+                )
             })
             .unwrap();
         (started_pool(&store, invocation), budgets)
@@ -1963,8 +1964,7 @@ async fn release_seat(daemon: &DaemonHandle, seat: &OccupiedSeat, object: &Sha25
     let store = Arc::clone(&daemon.test_runtime_state().store);
     let checkpointed = seat.clone();
     let digest = *object;
-    let reservation =
-        blocking(move || checkpointed_seat(&store, &checkpointed, digest)).await;
+    let reservation = blocking(move || checkpointed_seat(&store, &checkpointed, digest)).await;
     daemon
         .complete_execution_checkpoint(reservation, WaitReason::WaitingChildren)
         .await
@@ -2228,7 +2228,11 @@ async fn state_of(daemon: &DaemonHandle, unit: AdmissionUnit) -> String {
 
 /// L'exécuteur d'une famille atteste ses unités : chaque engagement ayant fait avancer
 /// l'horloge des sources, l'observation se refait à l'instant du tour qui la consomme.
-async fn observe_for_executor(daemon: &DaemonHandle, object: Sha256Digest, units: &[AdmissionUnit]) {
+async fn observe_for_executor(
+    daemon: &DaemonHandle,
+    object: Sha256Digest,
+    units: &[AdmissionUnit],
+) {
     let units = units.to_vec();
     let store = Arc::clone(&daemon.test_runtime_state().store);
     blocking(move || observe_units(&store, object, &units)).await;
