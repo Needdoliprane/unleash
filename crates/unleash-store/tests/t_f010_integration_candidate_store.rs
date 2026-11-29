@@ -187,7 +187,10 @@ fn t_f010_004_reopens_the_project_integration_candidate() {
             },
             merged_oid,
         ),
-        (initial_candidate_input.target, initial_candidate_input.new_oid),
+        (
+            initial_candidate_input.target,
+            initial_candidate_input.new_oid,
+        ),
     ];
     let candidates = plans.clone().map(|(target, new_oid)| {
         store
@@ -236,7 +239,10 @@ fn t_f010_004_reopens_the_project_integration_candidate() {
     let loaded_other = reopened
         .get_integration_candidate(other.project_id, other_candidate.candidate_id)
         .unwrap();
-    assert_eq!(loaded_other.repository_root_path, other_repository.root_path);
+    assert_eq!(
+        loaded_other.repository_root_path,
+        other_repository.root_path
+    );
     assert!(matches!(
         reopened.get_integration_candidate(project.project_id, other_candidate.candidate_id),
         Err(StoreError::NotFound(_))
