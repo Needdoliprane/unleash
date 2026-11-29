@@ -91,9 +91,18 @@ impl DaemonRuntimeState {
         *self.mode.read().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Applique un mode observé en mémoire.
+    ///
+    /// Le passage en `ready` clôt la reprise : il réveille le tour automatique,
+    /// qui reprend la file en attente sans nouvelle commande (`REQ-AGENT-005`).
     pub(crate) fn set_mode(&self, next: DaemonMode) {
         let mut guard = self.mode.write().unwrap_or_else(PoisonError::into_inner);
+        let previous = *guard;
         *guard = next;
+        drop(guard);
+        if previous != DaemonMode::Ready && next == DaemonMode::Ready {
+            self.wake_scheduler();
+        }
     }
 
     pub(crate) fn mark_draining(&self) {

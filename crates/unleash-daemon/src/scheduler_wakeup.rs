@@ -2,10 +2,12 @@
 //!
 //! Le daemon conduit lui-même le tour (`REQ-AGENT-005`) : il prépare les comptes du
 //! candidat exact, laisse la politique classer le pool entier et confie au writer
-//! l'admission et ses réservations (`REQ-AGENT-003`, `REQ-AGENT-009`). Un réveil n'est
-//! jamais une autorisation : chaque tour relit l'état durable et le writer vérifie à
-//! nouveau éligibilité, révision et capacité. Sans worker empaqueté sélectionné, le
-//! daemon n'engage aucune admission automatique.
+//! l'admission et ses réservations (`REQ-AGENT-003`, `REQ-AGENT-009`). Deux faits le
+//! réveillent, sans sollicitation extérieure : l'attestation d'une affectation mise en
+//! file, et le passage en `ready` qui clôt une reprise. Un réveil n'est jamais une
+//! autorisation : chaque tour relit l'état durable et le writer vérifie à nouveau
+//! éligibilité, révision et capacité. Sans worker empaqueté sélectionné, le daemon
+//! n'engage aucune admission automatique.
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -211,9 +213,10 @@ async fn run_turn(task: &SchedulerTask, workers: &ManagedWorkers) -> bool {
         }
         let store = Arc::clone(&task.store);
         let guard = Arc::clone(&activity);
+        let broker = Arc::clone(&task.activity);
         let prepared = tokio::task::spawn_blocking(move || {
             let _guard = guard;
-            prepare_turn(&store)
+            prepare_turn(&store, &broker)
         })
         .await;
         let prepared = match prepared {
@@ -281,18 +284,50 @@ struct PreparedTurn {
     inputs: ExecutionSchedulingInputs,
 }
 
-/// Prépare les comptes durables de chaque affectation en file.
+/// Prépare les comptes durables de chaque affectation en file et renouvelle les attestations.
 ///
 /// Une affectation retient une politique à zéro appel : son plan est explicitement vide
-/// et le writer vérifie sa preuve avant le bail. Les autres unités restent sans plan :
-/// ce contrôleur ne les admet pas, leur classe et leur rang sont conservés par la politique.
-fn prepare_turn(store: &UnleashStore) -> Result<Option<PreparedTurn>, StoreError> {
+/// et le writer vérifie sa preuve avant le bail. Après une reprise, une expiration ou un
+/// changement de ses entrées, l'attestation manque : le tour la renouvelle par
+/// l'observateur interne, sauf lorsque l'observateur propre à l'affectation travaille
+/// déjà. Les autres unités restent sans plan : ce contrôleur ne les admet pas, leur
+/// classe et leur rang sont conservés par la politique.
+fn prepare_turn(
+    store: &UnleashStore,
+    activity: &BrokerActivity,
+) -> Result<Option<PreparedTurn>, StoreError> {
     let pool = store.global_execution_pool_id()?;
+    let before = store.execution_admission_snapshot(pool)?;
+    let mut renewed = false;
+    for candidate in &before.queued {
+        let AdmissionUnit::Invocation(invocation) = candidate.unit else {
+            continue;
+        };
+        if candidate.eligibility_evidence.is_some()
+            || activity.assignment_observation_pending(invocation)
+        {
+            continue;
+        }
+        match store.observe_invocation_admission_eligibility(invocation) {
+            Ok(Some(_)) => renewed = true,
+            Ok(None) => {}
+            Err(error) => tracing::debug!(
+                %invocation,
+                code = %error.error_code(),
+                reason = ?error.reason_code(),
+                "Observation d'une invocation en attente impossible"
+            ),
+        }
+    }
     let assignments = queued_task_assignments(store)?;
     if assignments.is_empty() {
         return Ok(None);
     }
-    let snapshot = store.execution_admission_snapshot(pool)?;
+    let snapshot = if renewed {
+        store.execution_admission_snapshot(pool)?
+    } else {
+        before
+    };
     let mut inputs = ExecutionSchedulingInputs::default();
     for invocation in assignments {
         inputs

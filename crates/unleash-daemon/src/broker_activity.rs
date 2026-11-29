@@ -39,6 +39,18 @@ impl BrokerActivity {
         self.admit_work(Some(invocation))
     }
 
+    /// Vrai pendant l'observation d'éligibilité propre à une affectation.
+    ///
+    /// Le tour automatique laisse alors cette invocation à son observateur : la
+    /// publication de sa mise en file le réveille avant que cet observateur ait fini.
+    pub(crate) fn assignment_observation_pending(&self, invocation: InvocationId) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .assignment_observations
+            .contains(&invocation)
+    }
+
     fn admit_work(
         self: &Arc<Self>,
         assignment_observation: Option<InvocationId>,
