@@ -16,7 +16,7 @@ use super::{DevSeedError, dataset};
 /// Marqueur d'appartenance à l'amorçage, relatif à la racine.
 pub(super) const MARKER: &str = "dev-seed/seed.json";
 
-/// Fichier de la base SQLite du daemon, relatif à la racine.
+/// Fichier de la base `SQLite` du daemon, relatif à la racine.
 const DATABASE: &str = "unleash-authority.db";
 
 /// Admet une racine désignée et la rend sous sa forme canonique.

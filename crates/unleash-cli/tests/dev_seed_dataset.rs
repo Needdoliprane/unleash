@@ -193,19 +193,19 @@ fn dev_seed_policies_publish_standard_isolation_and_a_standard_model_policy() {
 fn dev_seed_command_identities_are_stable_and_pairwise_distinct() {
     assert_eq!(
         dataset::command_id(1).to_string(),
-        "0de5eed0-0000-4000-8000-0000001002"
+        "0de5eed0-0000-4000-8000-000000001002"
     );
     assert_eq!(
         dataset::request_id(1).to_string(),
-        "0de5eed0-0000-4000-8000-0000001003"
+        "0de5eed0-0000-4000-8000-000000001003"
     );
     assert_eq!(
         dataset::command_id(dataset::STEP_COUNT).to_string(),
-        "0de5eed0-0000-4000-8000-000000101a"
+        "0de5eed0-0000-4000-8000-00000000101a"
     );
     assert_eq!(
         dataset::request_id(dataset::STEP_COUNT).to_string(),
-        "0de5eed0-0000-4000-8000-000000101b"
+        "0de5eed0-0000-4000-8000-00000000101b"
     );
     let identities: HashSet<String> = (1..=dataset::STEP_COUNT)
         .flat_map(|step| {

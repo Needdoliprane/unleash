@@ -13,8 +13,8 @@ use uuid::Uuid;
 
 use super::{
     DevSeedError,
-    daemon::SeedDaemon,
     dataset::{self, PolicySeed, ProjectSeed, ProviderSeed},
+    daemon::SeedDaemon,
     fixture::BRANCH,
 };
 
@@ -59,25 +59,66 @@ impl Context {
     }
 }
 
-/// Construit le plan complet : projets, missions, profils, politiques, puis la politique de
-/// modèle, qui référence l'empreinte exacte des profils configurés.
+/// Les douze premières commandes du plan : projets, missions, profils et politiques. Aucune
+/// ne lit la base.
 ///
 /// # Errors
-/// Charge utile hors d'un DTO du protocole, ou lecture d'un profil configuré refusée.
-pub(super) async fn steps(
-    daemon: &mut SeedDaemon,
-    context: &Context,
-) -> Result<Vec<Step>, DevSeedError> {
-    let mut plan = Plan {
-        generation: context.generation,
-        steps: Vec::with_capacity(dataset::STEP_COUNT),
-    };
+/// Charge utile hors d'un DTO du protocole.
+pub(super) fn core(context: &Context) -> Result<Vec<Step>, DevSeedError> {
+    let mut plan = Plan::new(context.generation);
     plan.projects(context)?;
     plan.missions()?;
     plan.profiles()?;
     plan.policies()?;
-    plan.model_policy(daemon).await?;
     Ok(plan.steps)
+}
+
+/// Treizième commande : la politique de modèle, qui référence l'empreinte exacte des profils
+/// configurés. Elle se construit une fois le daemon passé par [`core`].
+///
+/// # Errors
+/// Lecture d'un profil configuré refusée, ou charge utile hors d'un DTO du protocole.
+pub(super) async fn model_policy(
+    daemon: &mut SeedDaemon,
+    context: &Context,
+) -> Result<Step, DevSeedError> {
+    Plan::new(context.generation).model_policy(daemon).await
+}
+
+/// Cible d'une commande et révision attendue de l'agrégat.
+struct Target {
+    project_id: Option<ProjectId>,
+    aggregate_id: Uuid,
+    expected_revision: Revision,
+}
+
+impl Target {
+    /// Un agrégat qui est le projet lui-même.
+    fn project(project_id: ProjectId, expected_revision: Revision) -> Self {
+        Self {
+            project_id: Some(project_id),
+            aggregate_id: project_id.as_uuid(),
+            expected_revision,
+        }
+    }
+
+    /// Un agrégat rattaché à un projet : mission ou profil d'une portée de projet.
+    fn scoped(project_id: ProjectId, aggregate_id: Uuid, expected_revision: Revision) -> Self {
+        Self {
+            project_id: Some(project_id),
+            aggregate_id,
+            expected_revision,
+        }
+    }
+
+    /// Un agrégat sans projet : profil global, politique globale ou réglage utilisateur.
+    fn global(aggregate_id: Uuid, expected_revision: Revision) -> Self {
+        Self {
+            project_id: None,
+            aggregate_id,
+            expected_revision,
+        }
+    }
 }
 
 struct Plan {
@@ -86,33 +127,50 @@ struct Plan {
 }
 
 impl Plan {
+    fn new(generation: AuthorityGeneration) -> Self {
+        Self {
+            generation,
+            steps: Vec::new(),
+        }
+    }
+
     // Le numéro du pas fixe l'identité de la commande : un rejeu la rend reconnaissable.
-    fn push(
-        &mut self,
+    fn step(
+        &self,
+        index: usize,
         name: &'static str,
         operation: OperationName,
-        project_id: Option<ProjectId>,
-        aggregate_id: Uuid,
-        expected_revision: Revision,
+        target: Target,
         payload: Map<String, Value>,
-    ) {
-        let step = self.steps.len() + 1;
-        self.steps.push(Step {
+    ) -> Step {
+        Step {
             name,
             operation,
             envelope: CommandEnvelope {
                 protocol_version: ProtocolVersion,
-                request_id: dataset::request_id(step),
-                command_id: dataset::command_id(step),
+                request_id: dataset::request_id(index),
+                command_id: dataset::command_id(index),
                 authority_generation: self.generation,
                 actor_ref: None,
-                project_id,
-                aggregate_id,
-                expected_revision,
+                project_id: target.project_id,
+                aggregate_id: target.aggregate_id,
+                expected_revision: target.expected_revision,
                 command_type: operation.as_str().to_owned(),
                 payload,
             },
-        });
+        }
+    }
+
+    fn push(
+        &mut self,
+        name: &'static str,
+        operation: OperationName,
+        target: Target,
+        payload: Map<String, Value>,
+    ) {
+        let index = self.steps.len() + 1;
+        let step = self.step(index, name, operation, target, payload);
+        self.steps.push(step);
     }
 
     fn projects(&mut self, context: &Context) -> Result<(), DevSeedError> {
@@ -152,7 +210,7 @@ impl Plan {
         self.policy("policy.beta", &beta)
     }
 
-    async fn model_policy(&mut self, daemon: &mut SeedDaemon) -> Result<(), DevSeedError> {
+    async fn model_policy(&self, daemon: &mut SeedDaemon) -> Result<Step, DevSeedError> {
         let policy = dataset::model_policy();
         let mut allowed = Vec::new();
         let mut fallback = None;
@@ -161,7 +219,7 @@ impl Plan {
                 .query(
                     OperationName::GetProviderProfile,
                     None,
-                    object(json!({"profile_id": profile_id, "profile_version": 1}))?,
+                    object(&json!({"profile_id": profile_id, "profile_version": 1}))?,
                 )
                 .await?;
             let digest = view.get("configuration_digest").cloned().ok_or_else(|| {
@@ -196,20 +254,18 @@ impl Plan {
                 "max_duration_seconds": limits.max_duration_seconds,
             },
         });
-        let payload = object(json!({
+        let payload = object(&json!({
             "scope_kind": "user",
             "scope_id": "default",
             "patch": {"model_policy_version": publication},
         }))?;
-        self.push(
+        Ok(self.step(
+            dataset::STEP_COUNT,
             "policy.model",
             OperationName::SetSettings,
-            None,
-            self.generation.as_uuid(),
-            Revision::INITIAL,
+            Target::global(self.generation.as_uuid(), Revision::INITIAL),
             payload,
-        );
-        Ok(())
+        ))
     }
 
     // La création porte le projet à la révision 1 ; la définition complète remplace celle-ci.
@@ -221,13 +277,11 @@ impl Plan {
         fixture: Option<(&'static str, &Context)>,
     ) -> Result<(), DevSeedError> {
         let id = project.id;
-        let created = object(json!({"name": project.name, "weight": project.weight}))?;
+        let created = object(&json!({"name": project.name, "weight": project.weight}))?;
         self.push(
             create,
             OperationName::CreateProject,
-            Some(id),
-            id.as_uuid(),
-            Revision::INITIAL,
+            Target::project(id, Revision::INITIAL),
             created,
         );
         let (primary_root_path, sources, repositories) = match fixture {
@@ -247,7 +301,7 @@ impl Plan {
             ),
             None => (Value::Null, json!([]), json!([])),
         };
-        let definition = object(json!({
+        let definition = object(&json!({
             "name": project.name,
             "description": project.description,
             "weight": project.weight,
@@ -259,9 +313,7 @@ impl Plan {
         self.push(
             revise,
             OperationName::ReviseProject,
-            Some(id),
-            id.as_uuid(),
-            Revision::new(1),
+            Target::project(id, Revision::new(1)),
             definition,
         );
         Ok(())
@@ -269,16 +321,14 @@ impl Plan {
 
     fn mission(&mut self, name: &'static str, project: &ProjectSeed) -> Result<(), DevSeedError> {
         let mission = project.mission;
-        let payload = object(json!({
+        let payload = object(&json!({
             "completion_policy": mission.completion_policy,
             "state": mission.state,
         }))?;
         self.push(
             name,
             OperationName::AssignMission,
-            Some(project.id),
-            mission.id.as_uuid(),
-            Revision::INITIAL,
+            Target::scoped(project.id, mission.id.as_uuid(), Revision::INITIAL),
             payload,
         );
         Ok(())
@@ -288,13 +338,15 @@ impl Plan {
         // Le DTO typé du protocole est le seul chemin vers la charge utile du profil.
         let payload = serde_json::to_value(&profile.payload)
             .map_err(|error| DevSeedError::Dataset(error.to_string()))?;
+        let target = profile.scope.map_or_else(
+            || Target::global(profile.profile_id, Revision::INITIAL),
+            |scope| Target::scoped(scope, profile.profile_id, Revision::INITIAL),
+        );
         self.push(
             name,
             OperationName::SetProviderProfile,
-            profile.scope,
-            profile.profile_id,
-            Revision::INITIAL,
-            object(payload)?,
+            target,
+            object(&payload)?,
         );
         Ok(())
     }
@@ -308,29 +360,23 @@ impl Plan {
         let scope_id = policy
             .scope
             .map_or_else(|| String::from("global"), |id| id.to_string());
-        let aggregate_id = policy
-            .scope
-            .map_or(self.generation.as_uuid(), |id| id.as_uuid());
-        let payload = object(json!({
+        let target = policy.scope.map_or_else(
+            || Target::global(self.generation.as_uuid(), Revision::INITIAL),
+            |scope| Target::project(scope, Revision::INITIAL),
+        );
+        let payload = object(&json!({
             "scope_kind": scope_kind,
             "scope_id": scope_id,
             "isolation_mode": policy.isolation_mode,
             "policy_version": policy.policy_version,
             "reason": policy.reason,
         }))?;
-        self.push(
-            name,
-            OperationName::SetPolicy,
-            policy.scope,
-            aggregate_id,
-            Revision::INITIAL,
-            payload,
-        );
+        self.push(name, OperationName::SetPolicy, target, payload);
         Ok(())
     }
 }
 
-fn object(value: Value) -> Result<Map<String, Value>, DevSeedError> {
+fn object(value: &Value) -> Result<Map<String, Value>, DevSeedError> {
     value
         .as_object()
         .cloned()

@@ -164,13 +164,15 @@ pub async fn run(args: &DevSeedArgs, timeout: Duration) -> Result<Value, CliErro
     }))
 }
 
+#[derive(Default)]
 struct Outcome {
     steps: Vec<Value>,
     applied: Vec<&'static str>,
     replayed: Vec<&'static str>,
 }
 
-/// Soumet le plan au daemon ; un pas déjà enregistré rend son reçu, sans effet.
+/// Soumet le plan au daemon ; un pas déjà enregistré rend son reçu, sans effet. La politique de
+/// modèle vient en dernier : elle référence les profils que le daemon vient de configurer.
 async fn apply(
     session: &mut daemon::SeedDaemon,
     local: &fixture::Fixture,
@@ -180,50 +182,56 @@ async fn apply(
         local.workspace.clone(),
         local.repository.clone(),
     );
-    let steps = plan::steps(session, &context).await?;
-    let mut outcome = Outcome {
-        steps: Vec::with_capacity(steps.len()),
-        applied: Vec::new(),
-        replayed: Vec::new(),
-    };
-    for step in steps {
-        let envelope = &step.envelope;
-        let recorded = match session
-            .client()
-            .get_command_receipt(RequestId::from_uuid(next_uuid()), envelope.command_id)
-            .await
-        {
-            Ok(inspection) => Some(inspection.receipt.receipt_id),
-            Err(ClientError::Remote(_)) => None,
-            Err(source) => return Err(refused(&step, source)),
-        };
-        let receipt = session
-            .client()
-            .send_command(envelope)
-            .await
-            .map_err(|source| refused(&step, source))?;
-        if recorded.is_some_and(|recorded| recorded != receipt.receipt_id) {
-            return Err(DevSeedError::Dataset(format!(
-                "le pas « {} » a rendu un autre reçu que celui enregistré",
-                step.name
-            )));
-        }
-        if recorded.is_some() {
-            outcome.replayed.push(step.name);
-        } else {
-            outcome.applied.push(step.name);
-        }
-        outcome.steps.push(json!({
-            "step": step.name,
-            "operation": step.operation.as_str(),
-            "command_id": envelope.command_id,
-            "receipt_id": receipt.receipt_id,
-            "state": receipt.state,
-            "new_revision": receipt.new_revision,
-            "result_ref": receipt.result_ref,
-        }));
+    let mut outcome = Outcome::default();
+    for step in plan::core(&context)? {
+        submit(session, &step, &mut outcome).await?;
     }
+    let policy = plan::model_policy(session, &context).await?;
+    submit(session, &policy, &mut outcome).await?;
     Ok(outcome)
+}
+
+async fn submit(
+    session: &mut daemon::SeedDaemon,
+    step: &plan::Step,
+    outcome: &mut Outcome,
+) -> Result<(), DevSeedError> {
+    let envelope = &step.envelope;
+    let recorded = match session
+        .client()
+        .get_command_receipt(RequestId::from_uuid(next_uuid()), envelope.command_id)
+        .await
+    {
+        Ok(inspection) => Some(inspection.receipt.receipt_id),
+        Err(ClientError::Remote(_)) => None,
+        Err(source) => return Err(refused(step, source)),
+    };
+    let receipt = session
+        .client()
+        .send_command(envelope)
+        .await
+        .map_err(|source| refused(step, source))?;
+    if recorded.is_some_and(|recorded| recorded != receipt.receipt_id) {
+        return Err(DevSeedError::Dataset(format!(
+            "le pas « {} » a rendu un autre reçu que celui enregistré",
+            step.name
+        )));
+    }
+    if recorded.is_some() {
+        outcome.replayed.push(step.name);
+    } else {
+        outcome.applied.push(step.name);
+    }
+    outcome.steps.push(json!({
+        "step": step.name,
+        "operation": step.operation.as_str(),
+        "command_id": envelope.command_id,
+        "receipt_id": receipt.receipt_id,
+        "state": receipt.state,
+        "new_revision": receipt.new_revision,
+        "result_ref": receipt.result_ref,
+    }));
+    Ok(())
 }
 
 fn refused(step: &plan::Step, source: ClientError) -> DevSeedError {

@@ -647,7 +647,7 @@ fn assert_seeded_facts(facts: &Value) {
         })
         .collect();
     allowed.sort();
-    assert_eq!(allowed, vec![OLLAMA, LMSTUDIO, LLAMACPP]);
+    assert_eq!(allowed, [OLLAMA, LMSTUDIO, LLAMACPP]);
     assert_eq!(
         policy["fallback_profiles"],
         json!([{"profile_id": LMSTUDIO, "profile_version": 1}])
@@ -788,10 +788,10 @@ async fn dev_seed_never_writes_a_foreign_root_and_recreates_only_on_explicit_res
     close(verification).await;
     assert_eq!(
         project_names(&base, &rendezvous).await,
-        vec![
+        [
             "devseed-alpha".to_owned(),
             "devseed-beta".to_owned(),
-            "extra".to_owned()
+            "extra".to_owned(),
         ]
     );
     let marker = base.join(MARKER);
@@ -853,7 +853,7 @@ async fn dev_seed_never_writes_a_foreign_root_and_recreates_only_on_explicit_res
     assert_eq!(std::fs::read_to_string(&marker).unwrap(), marker_text);
     assert_eq!(
         project_names(&base, &rendezvous).await,
-        vec!["devseed-alpha".to_owned(), "devseed-beta".to_owned()]
+        ["devseed-alpha".to_owned(), "devseed-beta".to_owned()]
     );
 }
 
