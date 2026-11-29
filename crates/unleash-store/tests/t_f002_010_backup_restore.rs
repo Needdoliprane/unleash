@@ -80,6 +80,56 @@ impl ExecutorNeutralizer for Host100Neutralizer {
 }
 
 #[test]
+fn t_f002_010_requires_a_self_contained_backup_snapshot()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = local_test_dir("f002-010-self-contained-backup")?;
+    let source = StoreConfig::new(dir.path().join("source"));
+    let target = StoreConfig::new(dir.path().join("target"));
+    let backup_dir = dir.path().join("backup");
+    let actor = "user:restore-fixture";
+    let store = UnleashStore::open(source.clone())?;
+    store.register_principal("fixture-restore", "user", actor)?;
+    let manifest = store.prepare_backup(PrepareBackupRequest {
+        destination_dir: backup_dir.clone(),
+        retention_tier: BackupRetentionTier::Manual,
+        coverage: "db_and_objects".to_owned(),
+    })?;
+    store.shutdown()?;
+    UnleashStore::validate_backup(&backup_dir, &source)?;
+    let source_bytes = std::fs::read(&source.db_path)?;
+
+    for sidecar in ["db.sqlite-wal", "db.sqlite-shm", "db.sqlite-journal"] {
+        let path = backup_dir.join(sidecar);
+        std::fs::File::create(&path)?;
+        let result = UnleashStore::restore_backup(
+            RestoreBackupRequest {
+                backup_dir: backup_dir.clone(),
+                target_data_root: target.data_root.clone(),
+                command_id: CommandId::from_u128(1),
+                actor_id: actor.to_owned(),
+                command_digest: unleash_protocol::canonical_sha256(&"restore-with-sidecar")?,
+                source_authority_generation: manifest.source_authority_generation,
+                source_db_unreadable: false,
+                source_db_path: Some(source.db_path.clone()),
+                source_artifacts_dir: Some(source.artifacts_dir.clone()),
+                neutralizer: Arc::new(EmptyExecutorNeutralizer),
+            },
+            target.clone(),
+        );
+        assert!(
+            matches!(&result, Err(StoreError::RestoreIncomplete(message)) if message.contains(sidecar)),
+            "le snapshot doit refuser le fichier annexe {sidecar} : {result:?}"
+        );
+        assert!(!target.data_root.try_exists()?);
+        assert_eq!(std::fs::read(&source.db_path)?, source_bytes);
+        assert!(path.try_exists()?);
+        std::fs::remove_file(path)?;
+    }
+
+    Ok(())
+}
+
+#[test]
 fn t_f002_010_refuses_a_backup_with_incompatible_catalogue_before_restore_writes()
 -> Result<(), Box<dyn std::error::Error>> {
     let dir = local_test_dir("f002-010-incompatible-backup")?;
