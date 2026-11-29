@@ -2368,4 +2368,3 @@ async fn t_f003_005_automatic_turn_gives_work_its_turn_after_the_control_burst()
     drop(route.client);
     stop_reaping(&route.daemon, identity).await;
 }
-
