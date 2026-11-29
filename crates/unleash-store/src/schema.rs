@@ -76,7 +76,7 @@ pub(crate) fn initialize(
     tx.execute_batch(SCHEMA_SQL)?;
     tx.pragma_update(None, "application_id", APPLICATION_ID)?;
     tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
-    cutpoints.hit(StoreCutpoint::C11MigrationInProgress)?;
+    cutpoints.hit(StoreCutpoint::C11SchemaBeforeCommit)?;
     Ok(())
 }
 

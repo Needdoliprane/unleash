@@ -136,7 +136,7 @@ pub struct SnapshotProjection<T> {
 pub enum StoreOpenStage {
     /// Contrôles existants RO, avant initialisation FS ou connexion `SQLite` RW.
     ReadOnlyPreflight,
-    /// Initialisation, connexion RW, migrations ou démarrage du writer.
+    /// Initialisation sur disque, connexion RW, création du schéma ou démarrage du writer.
     AfterPreflight,
 }
 
@@ -154,8 +154,8 @@ pub struct StoreOpenFailure {
 /// Façade propriétaire de la persistance locale `SQLite` d'Unleash.
 ///
 /// Possède l'unique thread writer derrière une file bornée à 8 demandes, coordonne les lecteurs
-/// `query_only=ON`, les seuils WAL, les migrations, les objets adressés par contenu, les sauvegardes
-/// et les restaurations offline.
+/// `query_only=ON`, les seuils WAL, la création du schéma courant, les objets adressés par contenu,
+/// les sauvegardes et les restaurations hors ligne.
 pub struct UnleashStore {
     config: StoreConfig,
     manifest: SqliteRuntimeManifest,
@@ -572,23 +572,6 @@ impl UnleashStore {
     /// Retourne [`StoreError`] si la qualification échoue ou si le schéma est incompatible.
     pub fn open(config: StoreConfig) -> Result<Self, StoreError> {
         Self::open_classified(config).map_err(|failure| failure.error)
-    }
-
-    /// Ouvre le Store. Une demande de migration avec sauvegarde est refusée.
-    ///
-    /// # Errors
-    /// Retourne [`StoreError`] si une sauvegarde de migration est fournie ou si l'ouverture échoue.
-    pub fn open_with_migration_backup(
-        config: StoreConfig,
-        pre_migration_backup_id: Option<BackupId>,
-    ) -> Result<Self, StoreError> {
-        if pre_migration_backup_id.is_some() {
-            return Err(StoreError::InvalidArgument {
-                reason: None,
-                message: "La migration de schéma SQLite est indisponible".to_owned(),
-            });
-        }
-        Self::open(config)
     }
 
     /// Ouvre en attribuant chaque échec à la frontière réellement franchie.

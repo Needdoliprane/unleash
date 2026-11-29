@@ -243,7 +243,7 @@ struct InterruptInitialization;
 
 impl CutpointObserver for InterruptInitialization {
     fn hit(&self, cutpoint: StoreCutpoint) -> Result<(), StoreError> {
-        if cutpoint == StoreCutpoint::C11MigrationInProgress {
+        if cutpoint == StoreCutpoint::C11SchemaBeforeCommit {
             return Err(StoreError::CutpointInjected {
                 cutpoint: "C11".to_owned(),
                 message: "interruption synthétique de l’initialisation".to_owned(),

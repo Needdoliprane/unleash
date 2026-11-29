@@ -22,23 +22,8 @@ use unleash_testkit::{DeterministicIdGenerator, ManualClock, local_test_dir};
 const PROJECT: ProjectId = ProjectId::from_u128(11);
 const MISSION: MissionId = MissionId::from_u128(12);
 
-#[path = "support/terminal_renewal_migration.rs"]
-mod renewal_migration;
-
 fn fixture(
     observer: Arc<dyn CutpointObserver>,
-) -> (
-    Arc<UnleashStore>,
-    StoreConfig,
-    Arc<ManualClock>,
-    TerminalAllocationPreparation,
-    impl std::fmt::Debug,
-) {
-    fixture_at_schema(observer, CURRENT_SCHEMA_VERSION)
-}
-fn fixture_at_schema(
-    observer: Arc<dyn CutpointObserver>,
-    schema: i64,
 ) -> (
     Arc<UnleashStore>,
     StoreConfig,
@@ -51,7 +36,6 @@ fn fixture_at_schema(
     std::fs::create_dir(&root).unwrap();
     let clock = Arc::new(ManualClock::new(0));
     let mut cfg = StoreConfig::new(dir.path());
-    cfg.max_supported_schema_version = schema;
     cfg.clock = clock.clone();
     cfg.id_generator = Arc::new(DeterministicIdGenerator::new(0xF011_030C));
     cfg.cutpoints = observer;
@@ -633,7 +617,7 @@ fn t_f011_003_restart_and_other_authority_never_reactivate_preparation() {
     assert_eq!(counts(&s), (1, 0, 0, 0, 1, 3, 1));
 }
 
-fn legacy_rows(store: &UnleashStore) -> Vec<Vec<Vec<rusqlite::types::Value>>> {
+fn stored_terminal_history(store: &UnleashStore) -> Vec<Vec<Vec<rusqlite::types::Value>>> {
     store
         .read_snapshot(|conn, _| {
             ["processes", "terminal_sessions"]
@@ -673,166 +657,152 @@ fn seed_historical_terminal(store: &UnleashStore, hash: Sha256Digest) -> Termina
     old_terminal
 }
 
-#[test]
-fn t_f011_001_v010_is_additive_and_interrupted_migration_keeps_v009_history() {
-    let (s, cfg, _clock, p, _dir) = fixture_at_schema(Arc::new(NoopCutpointObserver), 9);
-    let old_terminal = seed_historical_terminal(&s, p.process_spec.environment.digest);
-    let before = legacy_rows(&s);
-    let backup = s
-        .prepare_backup(PrepareBackupRequest {
-            destination_dir: cfg.data_root.join("migration-backup"),
-            retention_tier: BackupRetentionTier::Manual,
-            coverage: "db_and_objects".to_owned(),
-        })
-        .unwrap();
-    Arc::try_unwrap(s).unwrap().shutdown().unwrap();
-    let mut next = cfg.clone();
-    next.max_supported_schema_version = 10;
-    next.cutpoints = Arc::new(FailAt {
-        armed: AtomicBool::new(true),
-        point: StoreCutpoint::C11MigrationInProgress,
-    });
-    assert!(matches!(
-        UnleashStore::open_with_migration_backup(next, Some(backup.backup_id)),
-        Err(StoreError::CutpointInjected { .. })
-    ));
-    let old = UnleashStore::open(cfg.clone()).unwrap();
-    assert_eq!(old.daemon_state().unwrap().schema_version, 9);
-    assert_eq!(legacy_rows(&old), before);
-    let tables: i64 = old
-        .read_snapshot(|c, _| {
-            Ok(c.query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE name='terminal_allocations'",
+fn assert_terminal_intent_catalogue(store: &UnleashStore, historical_terminal: TerminalId) {
+    store
+        .read_snapshot(|conn, _| {
+            let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+            assert_eq!(version, CURRENT_SCHEMA_VERSION);
+            let revision: i64 = conn.query_row(
+                "SELECT control_revision FROM terminal_sessions WHERE terminal_id=?1",
+                [historical_terminal.to_string()],
+                |row| row.get(0),
+            )?;
+            assert_eq!(revision, 0);
+            let has_intents: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM terminal_control_intents)
+                     OR EXISTS(SELECT 1 FROM terminal_input_intents)
+                     OR EXISTS(SELECT 1 FROM terminal_renewal_intents)
+                     OR EXISTS(SELECT 1 FROM terminal_release_intents)",
                 [],
-                |r| r.get(0),
-            )?)
+                |row| row.get(0),
+            )?;
+            assert!(!has_intents);
+            let mut objects = conn.prepare("SELECT 1 FROM sqlite_schema WHERE name=?1")?;
+            for name in [
+                "terminal_input_intents",
+                "terminal_input_one_pending",
+                "terminal_input_sequence_reserved",
+                "terminal_input_initial",
+                "terminal_input_immutable",
+                "terminal_input_transition",
+                "terminal_input_durable",
+                "terminal_renewal_one_pending",
+                "terminal_renewal_command",
+                "terminal_renewal_initial",
+                "terminal_renewal_immutable",
+                "terminal_renewal_transition",
+                "terminal_renewal_durable",
+                "terminal_renewal_exclusive",
+                "terminal_renewal_transfer_links",
+                "terminal_renewal_transfer_link_initial",
+                "terminal_renewal_transfer_link_immutable",
+                "terminal_renewal_transfer_link_durable",
+                "terminal_control_no_pending_renewal",
+                "terminal_input_no_pending_renewal",
+                "terminal_release_intents",
+                "terminal_release_one_pending",
+                "terminal_release_initial",
+                "terminal_release_immutable",
+                "terminal_release_transition",
+                "terminal_release_durable",
+                "terminal_release_exclusive",
+                "terminal_input_no_pending_release",
+                "terminal_control_no_pending_release",
+                "terminal_renewal_no_pending_release",
+            ] {
+                assert!(objects.exists([name])?, "missing {name}");
+            }
+            assert!(!conn.prepare("PRAGMA foreign_key_check")?.exists([])?);
+            Ok(())
         })
         .unwrap();
-    assert_eq!(tables, 0);
-    old.shutdown().unwrap();
-    let mut next = cfg;
-    next.max_supported_schema_version = 10;
-    let upgraded = UnleashStore::open_with_migration_backup(next, Some(backup.backup_id)).unwrap();
-    assert_eq!(upgraded.daemon_state().unwrap().schema_version, 10);
-    assert_eq!(legacy_rows(&upgraded), before);
+}
+
+// T-F011-001, T-F011-003, T-F011-005 et T-F011-010 sur le schéma courant (REQ-PERSIST-005).
+#[test]
+fn t_f011_current_schema_reopens_terminal_history_allocations_and_receipts() {
+    let (store, config, _clock, mut preparation, _directory) =
+        fixture(Arc::new(NoopCutpointObserver));
+    let terminal = seed_historical_terminal(&store, preparation.process_spec.environment.digest);
+    let first = request(&store, preparation.clone(), 1201);
+    preparation.purpose_key = "second-reopen-terminal".into();
+    let second = request(&store, preparation, 1202);
+    let actor = first.actor_id.clone();
+    let commands = [first.envelope.command_id, second.envelope.command_id];
+    store.commit_command(first).unwrap();
+    store.commit_command(second).unwrap();
+    let allocations = [1201, 1202].map(|id| read(&store, id));
+    let receipts = commands.map(|id| store.inspect_command_receipt(&actor, id).unwrap());
     assert!(
-        upgraded
-            .inspect_terminal_allocation_snapshot(old_terminal)
+        receipts
+            .iter()
+            .all(|receipt| matches!(receipt, ReceiptInspectionOutcome::Full(_)))
+    );
+    let history = stored_terminal_history(&store);
+    Arc::try_unwrap(store).unwrap().shutdown().unwrap();
+
+    let reopened = UnleashStore::open(config).unwrap();
+    assert_eq!(
+        reopened.daemon_state().unwrap().schema_version,
+        CURRENT_SCHEMA_VERSION
+    );
+    assert_eq!(stored_terminal_history(&reopened), history);
+    assert!(
+        reopened
+            .inspect_terminal_allocation_snapshot(terminal)
             .unwrap()
             .value
             .is_none()
     );
-    let foreign_keys: i64 = upgraded
-        .read_snapshot(|c, _| {
-            Ok(
-                c.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| {
-                    r.get(0)
-                })?,
-            )
-        })
-        .unwrap();
-    assert_eq!(foreign_keys, 0);
+    assert_eq!([1201, 1202].map(|id| read(&reopened, id)), allocations);
+    assert_eq!(
+        commands.map(|id| reopened.inspect_command_receipt(&actor, id).unwrap()),
+        receipts
+    );
+    assert_terminal_intent_catalogue(&reopened, terminal);
+    reopened.shutdown().unwrap();
 }
 
 #[test]
-fn t_f011_003_v012_rolls_back_then_preserves_v011_terminal_history() {
-    let (store, old_config, _clock, preparation, _dir) =
-        fixture_at_schema(Arc::new(NoopCutpointObserver), 11);
-    let terminal = seed_historical_terminal(&store, preparation.process_spec.environment.digest);
-    store
-        .commit_command(request(&store, preparation, 1201))
-        .unwrap();
-    let allocation_before = read(&store, 1201);
-    let rows_before = legacy_rows(&store);
-    let checksums_through_v011 = |store: &UnleashStore| {
+fn t_f011_current_schema_reopens_prepared_renewal_and_replays_its_receipt() {
+    let (store, config, clock, preparation, _directory) = fixture(Arc::new(NoopCutpointObserver));
+    let allocation = control_scenarios::observe_fixture(&store, &clock, preparation);
+    clock.set_utc_ms(112);
+    let request = control_scenarios::registered_request(&store, &allocation, 1701);
+    let accepted = store.commit_command(request.clone()).unwrap();
+    let read_intent = |store: &UnleashStore| {
         store
-            .read_snapshot(|conn, _| {
-                let mut query = conn.prepare(
-                    "SELECT version, checksum_sha256 FROM schema_migrations
-                     WHERE version <= 11 ORDER BY version",
-                )?;
-                Ok(query
-                    .query_map([], |row| {
-                        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-                    })?
-                    .collect::<Result<Vec<_>, _>>()?)
-            })
+            .inspect_terminal_renewal_request(&request.actor_id, request.envelope.command_id)
+            .unwrap()
+            .value
             .unwrap()
     };
-    let before_checksums = checksums_through_v011(&store);
-    assert_eq!(before_checksums.len(), 11);
-    let backup = store
-        .prepare_backup(PrepareBackupRequest {
-            destination_dir: old_config.data_root.join("before-v012"),
-            retention_tier: BackupRetentionTier::Manual,
-            coverage: "db_and_objects".to_owned(),
-        })
-        .unwrap();
+    let intent = read_intent(&store);
     Arc::try_unwrap(store).unwrap().shutdown().unwrap();
 
-    let mut next_config = old_config.clone();
-    next_config.max_supported_schema_version = 12;
-    let mut interrupted = next_config.clone();
-    interrupted.cutpoints = Arc::new(FailAt {
-        armed: AtomicBool::new(true),
-        point: StoreCutpoint::C11MigrationInProgress,
-    });
-    assert!(matches!(
-        UnleashStore::open_with_migration_backup(interrupted, Some(backup.backup_id)),
-        Err(StoreError::CutpointInjected { .. })
-    ));
-    let rolled_back = UnleashStore::open(old_config).unwrap();
-    assert_eq!(rolled_back.daemon_state().unwrap().schema_version, 11);
-    assert_eq!(checksums_through_v011(&rolled_back), before_checksums);
-    assert_eq!(legacy_rows(&rolled_back), rows_before);
-    assert_eq!(read(&rolled_back, 1201), allocation_before);
-    rolled_back
+    let reopened = UnleashStore::open(config.clone()).unwrap();
+    assert_eq!(read_intent(&reopened), intent);
+    assert_eq!(
+        reopened.commit_command(request.clone()).unwrap(),
+        CommitOutcome::IdempotentReplay(accepted.receipt().clone())
+    );
+    reopened
         .read_snapshot(|conn, _| {
             assert!(
-                !conn
-                    .prepare("SELECT 1 FROM sqlite_master WHERE name='terminal_control_intents'")?
-                    .exists([])?
-            );
-            assert!(
-                !conn
-                    .prepare("SELECT 1 FROM schema_migrations WHERE version=12")?
-                    .exists([])?
-            );
-            Ok(())
-        })
-        .unwrap();
-    rolled_back.shutdown().unwrap();
-
-    let upgraded =
-        UnleashStore::open_with_migration_backup(next_config, Some(backup.backup_id)).unwrap();
-    assert_eq!(upgraded.daemon_state().unwrap().schema_version, 12);
-    assert_eq!(checksums_through_v011(&upgraded), before_checksums);
-    assert_eq!(read(&upgraded, 1201), allocation_before);
-    let mut expected_rows = rows_before;
-    expected_rows
-        .get_mut(1)
-        .unwrap()
-        .first_mut()
-        .unwrap()
-        .push(rusqlite::types::Value::Integer(0));
-    assert_eq!(legacy_rows(&upgraded), expected_rows);
-    upgraded
-        .read_snapshot(|conn, _| {
-            let revision: i64 = conn.query_row(
-                "SELECT control_revision FROM terminal_sessions WHERE terminal_id=?1",
-                [terminal.to_string()],
-                |row| row.get(0),
-            )?;
-            assert_eq!(revision, 0);
-            assert!(
-                !conn
-                    .prepare("SELECT 1 FROM terminal_control_intents")?
-                    .exists([])?
+                conn.prepare(
+                    "SELECT 1 FROM terminal_renewal_intents
+                     WHERE action_id=?1 AND refusal_event_id IS NULL",
+                )?
+                .exists([intent.context.action_id.to_string()])?
             );
             assert!(!conn.prepare("PRAGMA foreign_key_check")?.exists([])?);
             Ok(())
         })
         .unwrap();
+    reopened.shutdown().unwrap();
+    let after_replay = UnleashStore::open(config).unwrap();
+    assert_eq!(read_intent(&after_replay), intent);
+    after_replay.shutdown().unwrap();
 }
 
 #[test]
@@ -1112,9 +1082,6 @@ fn launch_observation_with_input_state_fixture(
 #[path = "support/terminal_control_scenarios.rs"]
 mod control_scenarios;
 
-#[path = "support/terminal_input_migration_scenarios.rs"]
-mod input_migration_scenarios;
-
 #[test]
 fn t_f011_003_capture_precedes_receipt_and_observation_commit_replays_without_new_rows() {
     for point in [
@@ -1246,6 +1213,3 @@ fn publish_disposition_fixture(
         .unwrap();
     hash
 }
-
-#[path = "support/terminal_release_migration_scenarios.rs"]
-mod release_migration_scenarios;
