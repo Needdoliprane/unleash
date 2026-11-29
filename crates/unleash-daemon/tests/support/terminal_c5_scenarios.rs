@@ -729,7 +729,7 @@ async fn t_f011_005_real_daemon_commits_native_receipt_before_causal_sequence_on
     );
 }
 
-// REQ-SEC-007 / AC-F017-007 : une politique standard posée ne refuse ni le lancement ni la
+// T-F017-013 / AC-F017-007 / REQ-SEC-007 : une politique standard posée ne refuse ni le lancement ni la
 // saisie de terminal ; chaque intention engage sa révision et son empreinte.
 #[tokio::test]
 async fn standard_policy_does_not_deny_terminal_acquisition_nor_input() {
@@ -828,7 +828,7 @@ async fn standard_policy_does_not_deny_terminal_acquisition_nor_input() {
     );
 }
 
-// REQ-SEC-007 / AC-F017-007 : refus légitime conservé — politique changée entre
+// T-F017-013 / AC-F017-007 / REQ-SEC-007 : refus légitime conservé — politique changée entre
 // l'engagement durable du lancement et son exécution ; aucun hôte, aucun processus.
 #[tokio::test]
 async fn policy_change_after_launch_engagement_never_launches() {
@@ -886,7 +886,7 @@ async fn policy_change_after_launch_engagement_never_launches() {
     }
 }
 
-// REQ-SEC-007 / AC-F017-007 : refus légitime conservé — politique changée entre
+// T-F017-013 / AC-F017-007 / REQ-SEC-007 : refus légitime conservé — politique changée entre
 // l'engagement durable de la saisie et son exécution ; aucun octet au PTY.
 #[tokio::test]
 async fn policy_change_after_input_engagement_never_writes() {
@@ -944,7 +944,7 @@ async fn policy_change_after_input_engagement_never_writes() {
     );
 }
 
-// REQ-SEC-007 / AC-F017-007 : refus légitime conservé — politique stricte non
+// T-F017-013 / AC-F017-007 / REQ-SEC-007 : refus légitime conservé — politique stricte non
 // qualifiée ; ni la saisie ni un second lancement ne produisent d'effet.
 #[tokio::test]
 async fn unqualified_strict_policy_never_writes_nor_launches() {

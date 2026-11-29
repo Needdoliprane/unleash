@@ -455,7 +455,7 @@ async fn assert_unqualified_profile_blocks_backup(strict: bool) {
     handle.shutdown_graceful("test").await.unwrap();
 }
 
-// REQ-SEC-007 / AC-F017-007 : une politique validée ne refuse pas la sauvegarde interne.
+// T-F017-013 / AC-F017-007 / REQ-SEC-007 : une politique validée ne refuse pas la sauvegarde interne.
 // Le courtier réservé à `RequestBackup` doit être lié à la révision de politique que la
 // demande a engagée : construit à la révision initiale, il répond `PolicyDenied` dès qu'une
 // politique a été posée, même standard. L'empreinte de politique engagée est relue dans le
