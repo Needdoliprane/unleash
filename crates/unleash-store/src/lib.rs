@@ -1,7 +1,7 @@
 //! # unleash-store
 //!
 //! Responsabilité exclusive : Persistance locale `SQLite` en mode WAL qualifié,
-//! connexion writer unique sur thread dédié et file bornée, schéma SQLite courant,
+//! connexion writer unique sur thread dédié et file bornée, schéma `SQLite` courant,
 //! journal transactionnel d'événements, outbox/inbox, objets sous pins, sauvegarde et restauration.
 
 #![forbid(unsafe_code)]

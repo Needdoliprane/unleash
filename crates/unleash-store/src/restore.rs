@@ -23,7 +23,7 @@ use crate::fs_sync::{
 };
 use crate::objects::{object_relative_path, safe_artifact_path};
 use crate::qualification::{apply_and_verify_writer_pragmas, inspect_and_verify_build};
-use crate::schema::{self, CURRENT_SCHEMA_VERSION};
+use crate::schema;
 
 /// État d'une demande de restauration dans `restore_requests` ou le manifeste privé.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
