@@ -10,8 +10,8 @@ use unleash_action_broker::{
     AuthorizationOutcome, BoxFuture, BrokerJournalEntry, BrokerJournalError, BrokerJournalPort,
     EffectsClass, ExecutorKind, NormalizedResourceRef, ObservationCause, SubjectKind,
 };
-use unleash_domain::{ActionOrigin, ActionState, ReceiptId, Revision};
-use unleash_protocol::{canonical_sha256, worktrees::is_worktree_branch_ref};
+use unleash_domain::{ActionOrigin, ActionState, Fence, ReceiptId, Revision};
+use unleash_protocol::{ReasonCode, canonical_sha256, worktrees::is_worktree_branch_ref};
 use unleash_store::{
     BrokerActionReceipt, BrokerAuthorizationCause, BrokerAuthorizationDecision,
     BrokerAuthorizationFailure, BrokerAuthorizationOutcome, BrokerCause, BrokerEvaluation,
@@ -340,21 +340,33 @@ pub(crate) fn project(
             reason,
             ..
         } => {
-            // The local Git receipt preserves an unknown result. The executor's reason is transient.
-            let supported_receipt = match (source.effects_class, receipt.state) {
-                (EffectsClass::GitLocalWrite, ActionState::OutcomeUnknown) => {
-                    matches!(
-                        source.resource_refs.as_slice(),
-                        [NormalizedResourceRef::GitRef { repo, ref_name }]
-                            if repo.is_absolute() && is_worktree_branch_ref(ref_name)
-                    ) && receipt.output_digest.is_none()
-                        && receipt.remote_audit_ref.is_none()
-                        && !receipt.remote_audit_unavailable
+            let local_ref_receipt = matches!(
+                source.resource_refs.as_slice(),
+                [NormalizedResourceRef::GitRef { repo, ref_name }]
+                    if repo.is_absolute() && is_worktree_branch_ref(ref_name)
+            ) && receipt.output_digest.is_none()
+                && receipt.remote_audit_ref.is_none()
+                && !receipt.remote_audit_unavailable;
+            let retained_reason = match (source.effects_class, receipt.state, reason.as_deref()) {
+                (EffectsClass::GitLocalWrite, ActionState::OutcomeUnknown, _) => {
+                    if !local_ref_receipt {
+                        return Err(BrokerJournalError);
+                    }
+                    // The executor's reason for an unknown result is transient.
+                    None
                 }
-                _ => reason.is_none(),
+                (EffectsClass::GitLocalWrite, ActionState::ObservedFailure, Some(reason))
+                    if local_ref_receipt
+                        && source.verb == "git.update_ref"
+                        && source.lineage_fence.fence != Fence::ZERO
+                        && reason == ReasonCode::TargetMoved.as_str() =>
+                {
+                    Some(ReasonCode::TargetMoved.as_str().to_owned())
+                }
+                (_, _, None) => None,
+                _ => return Err(BrokerJournalError),
             };
             if !matches!(cause, ObservationCause::Execution)
-                || !supported_receipt
                 || receipt.action_id != intent.action_id
                 || receipt.evaluation_id != evaluation.evaluation_id
             {
@@ -366,7 +378,7 @@ pub(crate) fn project(
                 receipt: self::receipt(receipt),
                 observation_revision: *observation_revision,
                 cause: BrokerObservationCause::Execution,
-                reason: None,
+                reason: retained_reason,
             }
         }
     };
