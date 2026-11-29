@@ -1,7 +1,7 @@
 //! # unleash-store
 //!
 //! Responsabilité exclusive : Persistance locale `SQLite` en mode WAL qualifié,
-//! connexion writer unique sur thread dédié et file bornée, migrations versionnées,
+//! connexion writer unique sur thread dédié et file bornée, schéma SQLite courant,
 //! journal transactionnel d'événements, outbox/inbox, objets sous pins, sauvegarde et restauration.
 
 #![forbid(unsafe_code)]
@@ -24,7 +24,6 @@ pub mod fs_sync;
 mod initial_context;
 mod invocation_projection;
 pub mod leases;
-pub mod migrations;
 mod mission_scope;
 mod model_selection_bindings;
 pub mod objects;
@@ -44,6 +43,7 @@ mod provider_service_launch;
 pub mod qualification;
 pub mod recovery_ops;
 pub mod restore;
+mod schema;
 pub mod store;
 mod task_assignment;
 mod task_bundle;
@@ -101,7 +101,6 @@ pub use events::{
 pub use initial_context::InitialContextPlan;
 pub use invocation_projection::{InvocationAttemptProjection, InvocationProjection};
 pub use leases::{AcquireLeaseRequest, FenceAssertion, LeaseState, ResourceLeaseRecord};
-pub use migrations::{CURRENT_SCHEMA_VERSION, MigrationRecord, MigrationReport, MigrationState};
 pub use mission_scope::PreparedMissionScope;
 pub use model_selection_bindings::{ModelSelectionBinding, ModelSelectionBindingChange};
 pub use objects::{
@@ -189,6 +188,7 @@ pub use restore::{
     ExecutorNeutralizer, MaintenanceManifestEntry, MaintenanceRestoreManifest,
     RestoreActivationResult, RestoreBackupRequest, RestoreCapsule, RestoreRequestState,
 };
+pub use schema::CURRENT_SCHEMA_VERSION;
 pub use store::{SnapshotProjection, StoreOpenFailure, StoreOpenStage, UnleashStore};
 pub use terminal_allocations::{
     NormalizedTerminalProcessSpec, ResolveTerminalLaunchRequest, ResolvedTerminalLaunch,
