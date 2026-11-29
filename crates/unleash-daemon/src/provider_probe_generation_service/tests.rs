@@ -1,5 +1,6 @@
 //! Local ledger witness for the managed generation start job.
 
+use super::decision::GenerationDecisionError;
 use super::{
     GenerationActivity, GenerationExchange, GenerationListenerTarget, GenerationRoute,
     GenerationTransport, run_start_job,
@@ -14,6 +15,7 @@ use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore, mpsc, watch};
+use unleash_action_broker::{ActionBrokerError, ActionExecutionFailure};
 use unleash_browser::LocalInventorySearchPaths;
 use unleash_domain::{
     ActionId, ActionState, ActorId, CommandId, DataLocality, DispatchId, MicrosAmount,
@@ -28,14 +30,15 @@ use unleash_protocol::{
 use unleash_store::{
     AdmissionUnit, AggregateKind, BrokerActionSnapshot, BrokerAuthorizationCause,
     BrokerAuthorizationDecision, BrokerAuthorizationOutcome, BrokerEvaluation, BrokerExecutor,
-    BrokerPhase, BrokerPhaseRequest, CallerAuthority, CallerRole, CommandMutation,
-    CommitCommandRequest, ExecutionPoolParams, ExecutionPoolSettings, LocalValidationStatus,
-    ManagedGenerationObservation, ManagedProviderListener, PLACEMENT_OBSERVER_PRINCIPAL,
-    PolicyIsolationMode, PolicyScopeKind, PrepareObjectRequest, ProviderProbeMandateChange,
-    ProviderProbeMandateIssue, ProviderServiceLaunchAttestation, ProviderServiceLaunchFingerprint,
-    ProviderServiceLaunchOutcome, ProviderServiceProcessIdentity, PublishObjectReferenceRequest,
-    ReadEventsOutcome, SettingsPatch, SettingsScopeKind, StagedManagedGenerationPlacement,
-    StoreConfig, StoreError, UnleashStore, WriteCriticality,
+    BrokerObservationCause, BrokerPhase, BrokerPhaseRequest, CallerAuthority, CallerRole,
+    CommandMutation, CommitCommandRequest, CutpointObserver, ExecutionPoolParams,
+    ExecutionPoolSettings, LocalValidationStatus, ManagedGenerationObservation,
+    ManagedProviderListener, NoopCutpointObserver, PLACEMENT_OBSERVER_PRINCIPAL, PolicyIsolationMode,
+    PolicyScopeKind, PrepareObjectRequest, ProviderProbeMandateChange, ProviderProbeMandateIssue,
+    ProviderServiceLaunchAttestation, ProviderServiceLaunchFingerprint, ProviderServiceLaunchOutcome,
+    ProviderServiceProcessIdentity, PublishObjectReferenceRequest, ReadEventsOutcome, SettingsPatch,
+    SettingsScopeKind, StagedManagedGenerationPlacement, StoreConfig, StoreCutpoint, StoreError,
+    UnleashStore, WriteCriticality,
 };
 use unleash_testkit::{ManualClock, local_test_dir};
 use uuid::Uuid;
@@ -233,6 +236,208 @@ fn t_f012_015_reuses_staged_generation_after_wait() -> TestResult {
     Ok(())
 }
 
+// T-F012-007 / AC-F012-007 / REQ-MODEL-007
+#[test]
+fn t_f012_007_distinguishes_permit_refusal_from_unknown_generation() -> TestResult {
+    assert_generation_without_response(FixtureGenerationResponse::Unconfirmed)?;
+    assert_generation_without_response(FixtureGenerationResponse::ExpiredPermit)
+}
+
+fn assert_generation_without_response(response: FixtureGenerationResponse) -> TestResult {
+    let clock = ManualClock::new(10_000);
+    let cutpoint = Arc::new(ExpireGenerationPermit {
+        clock: clock.clone(),
+        armed: AtomicBool::new(false),
+    });
+    let fixture = GenerationEnvironment::with_cutpoints(clock, cutpoint.clone())?;
+    let store = &fixture.store;
+    let caller = &fixture.caller;
+    let command = generation_command(store, caller)?;
+    let listener = recorded_service(store, caller)?;
+    let launch_dispatch = listener.dispatch_id;
+    let cursor = store
+        .commit_provider_generation_preparation(&command, caller)?
+        .receipt()
+        .event_cursor;
+    let state = fixture.runtime_state(cursor)?;
+    let probe = ProviderProbeId::from_uuid(command.aggregate_id);
+    let action_id = store
+        .inspect_provider_probe(probe)?
+        .ok_or("generation preparation missing")?
+        .context
+        .action_id;
+    let initial_clock = fixture.clock.utc_ms();
+    fixture.clock.advance_ms(1);
+    let (expected_state, expected_calls, expected_clock, reason, resource_state) = match response {
+        FixtureGenerationResponse::Unconfirmed => (
+            ActionState::OutcomeUnknown,
+            1,
+            initial_clock + 1,
+            "ollama_chat_outcome_unknown",
+            "held",
+        ),
+        FixtureGenerationResponse::ExpiredPermit => {
+            cutpoint.armed.store(true, Ordering::SeqCst);
+            (
+                ActionState::ObservedFailure,
+                0,
+                initial_clock + 1 + i64::from(PLACEMENT_EXPIRY_ADVANCE_MS),
+                "ollama_chat_managed_permit_unavailable",
+                "released",
+            )
+        }
+        FixtureGenerationResponse::Success => return Err("expected an unsuccessful exchange".into()),
+    };
+    let calls = Arc::new(AtomicUsize::new(0));
+    let job = run_fixture_generation_job(
+        &fixture,
+        &state,
+        &command,
+        Some(FixtureListener::First(listener)),
+        &calls,
+        response,
+    )?;
+    let (staged, service_dispatch) = job.staged.ok_or("verified placement missing")?;
+    assert_eq!(service_dispatch, launch_dispatch);
+    assert_eq!(retained_placement(store, probe, action_id)?, staged);
+    assert_eq!(fixture.clock.utc_ms(), expected_clock);
+    assert_eq!(calls.load(Ordering::SeqCst), expected_calls);
+    let action = store
+        .inspect_broker_action(action_id)?
+        .ok_or("generation action missing")?;
+    assert_eq!(action.state, expected_state, "job returned {:?}", job.outcome);
+    assert_ne!(action.dispatch_id, Some(launch_dispatch));
+    let events = generation_start_events(store, cursor)?;
+    let (admitted, observed) = generation_admission_and_observation(&events, probe, &action)?;
+    assert_generation_without_output(store, &action, observed, reason)?;
+    assert_generation_resources(store, probe, admitted, resource_state)?;
+    let profile = store
+        .get_provider_profile_snapshot(PROFILE_ID, 1, command.project_id)?
+        .value
+        .ok_or("configured profile missing")?;
+    assert!(
+        profile
+            .observations
+            .iter()
+            .all(|summary| summary.phase != ProviderTestPhase::GenerationProbe)
+    );
+    match (response, job.outcome) {
+        (
+            FixtureGenerationResponse::Unconfirmed,
+            Err(GenerationDecisionError::Broker(ActionBrokerError::OutcomeUnknown {
+                action_id: reported,
+                reason: reported_reason,
+            })),
+        ) => assert_eq!((reported, reported_reason.as_str()), (action_id, reason)),
+        (
+            FixtureGenerationResponse::ExpiredPermit,
+            Err(GenerationDecisionError::Broker(ActionBrokerError::ContractViolation {
+                reason: reported_reason,
+                terminal_immutable: false,
+            })),
+        ) => assert_eq!(reported_reason, reason),
+        (_, outcome) => return Err(format!("unexpected generation verdict: {outcome:?}").into()),
+    }
+    Ok(())
+}
+
+fn assert_generation_without_output(
+    store: &UnleashStore,
+    action: &BrokerActionSnapshot,
+    event: &EventEnvelope,
+    expected_reason: &str,
+) -> TestResult {
+    assert_eq!(event.payload.get("state"), Some(&json!(action.state)));
+    assert_eq!(event.payload.get("output_digest"), Some(&Value::Null));
+    assert!(event.payload.get("managed_generation_observation").is_none());
+    let sequence = i64::try_from(event.sequence.as_u64())?;
+    let encoded: String = store.read_snapshot(|conn, _| {
+        Ok(conn.query_row(
+            "SELECT phase_json FROM broker_phase_records WHERE action_id=?1 AND event_sequence=?2",
+            rusqlite::params![action.action_id.to_string(), sequence],
+            |row| row.get(0),
+        )?)
+    })?;
+    let stored: Value = serde_json::from_str(&encoded)?;
+    let phase: BrokerPhase =
+        serde_json::from_value(stored.get("phase").cloned().ok_or("exact phase missing")?)?;
+    let BrokerPhase::Observation {
+        action_id,
+        receipt,
+        cause: BrokerObservationCause::Execution,
+        reason,
+        ..
+    } = phase
+    else {
+        return Err("expected an observation attributed to execution".into());
+    };
+    assert_eq!(action_id, action.action_id);
+    assert_eq!(receipt.action_id, action.action_id);
+    assert_eq!(receipt.evaluation_id, action.evaluation_id);
+    assert_eq!(Some(receipt.dispatch_id), action.dispatch_id);
+    assert_eq!(receipt.state, action.state);
+    assert!(receipt.output_digest.is_none());
+    assert_eq!(reason.as_deref(), Some(expected_reason));
+    Ok(())
+}
+
+fn assert_generation_resources(
+    store: &UnleashStore,
+    probe: ProviderProbeId,
+    admitted: &EventEnvelope,
+    expected_state: &str,
+) -> TestResult {
+    let lease = admitted
+        .payload
+        .get("lease_id")
+        .and_then(Value::as_str)
+        .ok_or("admitted lease missing")?;
+    let reservation = admitted
+        .payload
+        .get("reservation_id")
+        .and_then(Value::as_str)
+        .ok_or("admitted reservation missing")?;
+    let (lease_state, reservation_state): (String, String) = store.read_snapshot(|conn, _| {
+        Ok(conn.query_row(
+            "SELECT l.state, r.state
+             FROM resource_leases l JOIN capacity_reservations r ON r.owner_id=l.owner_id
+             WHERE l.owner_type='provider_probe' AND r.owner_type='provider_probe'
+               AND l.owner_id=?1 AND l.lease_id=?2 AND r.reservation_id=?3",
+            rusqlite::params![probe.to_string(), lease, reservation],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?)
+    })?;
+    assert_eq!(lease_state, expected_state);
+    assert_eq!(reservation_state, expected_state);
+    Ok(())
+}
+
+// The fixture listener is fresh for 1,000 ms. Advance after the marker, within the probe budget.
+const PLACEMENT_EXPIRY_ADVANCE_MS: u32 = 1_001;
+
+struct ExpireGenerationPermit {
+    clock: ManualClock,
+    armed: AtomicBool,
+}
+
+impl CutpointObserver for ExpireGenerationPermit {
+    fn hit(&self, cutpoint: StoreCutpoint) -> Result<(), StoreError> {
+        if cutpoint == StoreCutpoint::C4AfterBrokerDispatchCommit
+            && self.armed.swap(false, Ordering::SeqCst)
+        {
+            self.clock.advance_ms(u64::from(PLACEMENT_EXPIRY_ADVANCE_MS));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum FixtureGenerationResponse {
+    Success,
+    Unconfirmed,
+    ExpiredPermit,
+}
+
 enum FixtureListener {
     First(ManagedProviderListener),
     AfterWait(ManagedProviderListener),
@@ -290,6 +495,31 @@ fn run_start_job_with_fixture(
     listener: Option<FixtureListener>,
     calls: &Arc<AtomicUsize>,
 ) -> TestResult<Option<StagedManagedGenerationPlacement>> {
+    let result = run_fixture_generation_job(
+        fixture,
+        state,
+        command,
+        listener,
+        calls,
+        FixtureGenerationResponse::Success,
+    )?;
+    result.outcome?;
+    Ok(result.staged)
+}
+
+struct FixtureGenerationJob {
+    outcome: Result<(), GenerationDecisionError>,
+    staged: Option<StagedManagedGenerationPlacement>,
+}
+
+fn run_fixture_generation_job(
+    fixture: &GenerationEnvironment,
+    state: &Arc<DaemonRuntimeState>,
+    command: &CommandEnvelope,
+    listener: Option<FixtureListener>,
+    calls: &Arc<AtomicUsize>,
+    response: FixtureGenerationResponse,
+) -> TestResult<FixtureGenerationJob> {
     let activity = GenerationActivity {
         _broker_activity: Arc::new(
             state
@@ -307,7 +537,7 @@ fn run_start_job_with_fixture(
     let checked_command = command.clone();
     let checked_caller = fixture.caller.clone();
     let mutation_slots = Arc::clone(&state.in_flight_mutations);
-    fixture.runtime.block_on(run_start_job(
+    let outcome = fixture.runtime.block_on(run_start_job(
         state,
         command,
         &fixture.caller,
@@ -333,12 +563,16 @@ fn run_start_job_with_fixture(
                     probe,
                     calls,
                     mutation_slots,
+                    response,
                 )),
             })
         },
-    ))?;
+    ));
     assert_eq!(state.in_flight_mutations.available_permits(), 1);
-    Ok(staged.get().copied())
+    Ok(FixtureGenerationJob {
+        outcome,
+        staged: staged.get().copied(),
+    })
 }
 
 fn fixture_owned_peer(listener: ManagedProviderListener) -> Result<OwnedLoopbackPeer, StoreError> {
@@ -511,27 +745,8 @@ fn assert_generation_start_completed(
     probe: ProviderProbeId,
     action: &BrokerActionSnapshot,
 ) -> TestResult {
-    let [requested, admitted, authorized, dispatched, observed] = events else {
-        return Err("expected five ordered generation events".into());
-    };
-    assert_eq!(requested.event_type, "ActionAuthorizationRequested");
-    assert_eq!(admitted.event_type, "ProviderProbeAdmitted");
-    assert_eq!(admitted.aggregate_id, probe.as_uuid());
-    assert_eq!(authorized.event_type, "ActionAuthorized");
-    assert_eq!(dispatched.event_type, "ActionDispatchCommitted");
-    assert_eq!(observed.event_type, "ActionObserved");
-    for event in [requested, authorized, dispatched, observed] {
-        assert_eq!(event.aggregate_id, action.action_id.as_uuid());
-        assert_eq!(
-            event.payload.get("evaluation_id"),
-            Some(&json!(action.evaluation_id))
-        );
-    }
+    let (_, observed) = generation_admission_and_observation(events, probe, action)?;
     let dispatch = action.dispatch_id.ok_or("generation dispatch missing")?;
-    for event in [dispatched, observed] {
-        assert_eq!(event.payload.get("dispatch_id"), Some(&json!(dispatch)));
-    }
-    assert_eq!(observed.sequence, action.last_event_cursor.sequence);
     let native: ManagedGenerationObservation = serde_json::from_value(
         observed
             .payload
@@ -556,6 +771,35 @@ fn assert_generation_start_completed(
     Ok(())
 }
 
+fn generation_admission_and_observation<'a>(
+    events: &'a [EventEnvelope],
+    probe: ProviderProbeId,
+    action: &BrokerActionSnapshot,
+) -> TestResult<(&'a EventEnvelope, &'a EventEnvelope)> {
+    let [requested, admitted, authorized, dispatched, observed] = events else {
+        return Err("expected five ordered generation events".into());
+    };
+    assert_eq!(requested.event_type, "ActionAuthorizationRequested");
+    assert_eq!(admitted.event_type, "ProviderProbeAdmitted");
+    assert_eq!(admitted.aggregate_id, probe.as_uuid());
+    assert_eq!(authorized.event_type, "ActionAuthorized");
+    assert_eq!(dispatched.event_type, "ActionDispatchCommitted");
+    assert_eq!(observed.event_type, "ActionObserved");
+    for event in [requested, authorized, dispatched, observed] {
+        assert_eq!(event.aggregate_id, action.action_id.as_uuid());
+        assert_eq!(
+            event.payload.get("evaluation_id"),
+            Some(&json!(action.evaluation_id))
+        );
+    }
+    let dispatch = action.dispatch_id.ok_or("generation dispatch missing")?;
+    for event in [dispatched, observed] {
+        assert_eq!(event.payload.get("dispatch_id"), Some(&json!(dispatch)));
+    }
+    assert_eq!(observed.sequence, action.last_event_cursor.sequence);
+    Ok((admitted, observed))
+}
+
 fn assert_probe_reservation_released(store: &UnleashStore, probe: ProviderProbeId) -> TestResult {
     let (count, state): (i64, String) = store.read_snapshot(|conn, _| {
         Ok(conn.query_row(
@@ -575,6 +819,7 @@ fn fixture_generation_transport(
     probe: ProviderProbeId,
     calls: Arc<AtomicUsize>,
     mutation_slots: Arc<Semaphore>,
+    response: FixtureGenerationResponse,
 ) -> GenerationExchange {
     Box::new(move |permit| {
         let action_id = permit.commit().action_id;
@@ -608,6 +853,12 @@ fn fixture_generation_transport(
                 matches!(retained, Ok(Ok(()))),
                 "fixture marker not retained: {retained:?}"
             );
+            if matches!(response, FixtureGenerationResponse::Unconfirmed) {
+                return Err(ActionExecutionFailure::OutcomeUnknown {
+                    dispatch_id,
+                    reason: "ollama_chat_outcome_unknown".into(),
+                });
+            }
             Ok(ManagedGenerationObservation {
                 schema_version: 1,
                 action_id,
@@ -631,14 +882,18 @@ struct GenerationEnvironment {
 
 impl GenerationEnvironment {
     fn new() -> TestResult<Self> {
+        Self::with_cutpoints(ManualClock::new(10_000), Arc::new(NoopCutpointObserver))
+    }
+
+    fn with_cutpoints(clock: ManualClock, cutpoints: Arc<dyn CutpointObserver>) -> TestResult<Self> {
         // The writer's synchronous calls, including Drop, must run outside Tokio.
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
         let directory = local_test_dir("f012-generation-decision")?;
-        let clock = ManualClock::new(10_000);
         let mut config = StoreConfig::new(directory.path());
         config.clock = Arc::new(clock.clone());
+        config.cutpoints = cutpoints;
         let store = Arc::new(UnleashStore::open(config)?);
         let caller = CallerAuthority {
             actor_id: ActorId::new("user:generation-decision-fixture")?,
