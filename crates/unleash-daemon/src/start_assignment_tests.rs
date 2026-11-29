@@ -1828,21 +1828,17 @@ struct OccupiedSeat {
     commit: AdmissionCommit,
 }
 
-/// Occupe les cinq places : deux invocations, deux workers de replay et une sonde.
-fn occupy(store: &UnleashStore) -> (BTreeMap<AdmissionUnit, AdmissionCommit>, Sha256Digest) {
-    use crate::admission_fixture::{POOL, PROJECT, next_evidence, seed, unit};
-    use unleash_domain::{ProjectId, TimestampMs};
-    use unleash_store::{
-        AdmissionDecision, AdmissionEligibilityObservation, AdmissionOutcome, AdmissionUrgency,
-    };
+/// Observe des unités synthétiques par l'observateur du banc, sans appel de modèle.
+fn observe_units(store: &UnleashStore, object: Sha256Digest, units: &[AdmissionUnit]) {
+    use crate::admission_fixture::{POOL, next_evidence};
+    use unleash_domain::{AdmissionClass, TimestampMs};
+    use unleash_store::{AdmissionEligibilityObservation, AdmissionUrgency};
 
-    let object = seed(store, false);
-    let holders = [unit(1), unit(2), unit(3), unit(4), unit(5)];
     let snapshot = store.execution_admission_snapshot(POOL).unwrap();
     for candidate in snapshot
         .queued
         .iter()
-        .filter(|candidate| holders.contains(&candidate.unit))
+        .filter(|candidate| units.contains(&candidate.unit))
     {
         store
             .record_admission_eligibility(AdmissionEligibilityObservation {
@@ -1851,7 +1847,11 @@ fn occupy(store: &UnleashStore) -> (BTreeMap<AdmissionUnit, AdmissionCommit>, Sh
                 object_hash: object,
                 unit: candidate.unit,
                 unit_revision: candidate.revision,
-                urgency: AdmissionUrgency::Ordinary,
+                urgency: if candidate.class == AdmissionClass::Control {
+                    AdmissionUrgency::UrgentControl
+                } else {
+                    AdmissionUrgency::Ordinary
+                },
                 source_revision: snapshot.source_revision,
                 authority_generation: snapshot.authority_generation,
                 daemon_epoch: snapshot.daemon_epoch,
@@ -1859,28 +1859,84 @@ fn occupy(store: &UnleashStore) -> (BTreeMap<AdmissionUnit, AdmissionCommit>, Sh
             })
             .unwrap();
     }
-    let mut seats = BTreeMap::new();
-    for holder in holders {
-        let snapshot = store.execution_admission_snapshot(POOL).unwrap();
-        let deltas: BTreeMap<Option<ProjectId>, i64> =
-            [(Some(ProjectId::from_uuid(PROJECT)), 0)].into();
-        let proposal = AdmissionDecision::Admit {
-            unit: holder,
-            deficit_deltas: deltas,
-            consecutive_controls: 0,
-            budgets: Vec::new(),
-        };
-        match store
-            .commit_execution_admission(POOL, snapshot.token, move |_| Ok(proposal))
-            .unwrap()
-        {
-            AdmissionOutcome::Admitted(commit) => {
-                assert_eq!(commit.unit, holder);
-                seats.insert(holder, *commit);
-            }
-            AdmissionOutcome::Unchanged => panic!("expected the admission of {holder:?}"),
+}
+
+/// Admet une unité observée par un tour explicite : l'exécuteur de sa famille.
+fn admit_unit(store: &UnleashStore, unit: AdmissionUnit) -> AdmissionCommit {
+    use crate::admission_fixture::POOL;
+    use unleash_domain::AdmissionClass;
+    use unleash_store::{AdmissionDecision, AdmissionOutcome};
+
+    let snapshot = store.execution_admission_snapshot(POOL).unwrap();
+    let candidate = snapshot
+        .queued
+        .iter()
+        .find(|candidate| candidate.unit == unit)
+        .unwrap();
+    let control = candidate.class == AdmissionClass::Control;
+    let proposal = AdmissionDecision::Admit {
+        unit,
+        deficit_deltas: [(candidate.project_id, 0)].into(),
+        consecutive_controls: if control {
+            snapshot.consecutive_controls.saturating_add(1)
+        } else {
+            0
+        },
+        budgets: Vec::new(),
+    };
+    match store
+        .commit_execution_admission(POOL, snapshot.token, move |_| Ok(proposal))
+        .unwrap()
+    {
+        AdmissionOutcome::Admitted(commit) => {
+            assert_eq!(commit.unit, unit);
+            *commit
         }
+        AdmissionOutcome::Unchanged => panic!("expected the admission of {unit:?}"),
     }
+}
+
+/// Occupation du pool et nombre d'unités en file.
+fn pool_counts(store: &UnleashStore) -> (i64, usize) {
+    use crate::admission_fixture::POOL;
+
+    let occupation = store.execution_pool_state(POOL).unwrap().current_occupation;
+    let queued = store
+        .execution_admission_snapshot(POOL)
+        .unwrap()
+        .queued
+        .len();
+    (occupation, queued)
+}
+
+fn unit_state(store: &UnleashStore, unit: AdmissionUnit) -> String {
+    let (table, key) = match unit {
+        AdmissionUnit::Invocation(_) => ("invocations", "invocation_id"),
+        AdmissionUnit::Replay(_) => ("replay_workers", "replay_worker_id"),
+        AdmissionUnit::Probe(_) => ("provider_probes", "probe_id"),
+    };
+    store
+        .read_snapshot(|db, _| {
+            Ok(db.query_row(
+                &format!("SELECT state FROM {table} WHERE {key}=?1"),
+                [unit.id().to_string()],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap()
+}
+
+/// Occupe les cinq places : deux invocations, deux workers de replay et une sonde.
+fn occupy(store: &UnleashStore) -> (BTreeMap<AdmissionUnit, AdmissionCommit>, Sha256Digest) {
+    use crate::admission_fixture::{POOL, seed, unit};
+
+    let object = seed(store, false);
+    let holders = [unit(1), unit(2), unit(3), unit(4), unit(5)];
+    observe_units(store, object, &holders);
+    let seats = holders
+        .iter()
+        .map(|holder| (*holder, admit_unit(store, *holder)))
+        .collect();
     assert_eq!(
         store.execution_pool_state(POOL).unwrap().current_occupation,
         5
@@ -2075,7 +2131,7 @@ async fn released_seat_wakes_the_next_candidate_once(seat: AdmissionUnit) {
             move || started_pool(&store, invocation)
         })
         .await,
-        (5, 5, 1)
+        (5, 5, 4)
     );
 
     // La place rendue déclenche le tour : le candidat suivant démarre.
@@ -2099,7 +2155,7 @@ async fn released_seat_wakes_the_next_candidate_once(seat: AdmissionUnit) {
     .await;
     assert_eq!(
         after,
-        (5, (5, 5, 0), (expected.to_owned(), "released".to_owned()))
+        (5, (5, 5, 3), (expected.to_owned(), "released".to_owned()))
     );
 
     // Une seconde place rendue et un réveil de plus ne redémarrent pas le candidat lancé.
@@ -2135,5 +2191,181 @@ async fn t_f003_005_released_replay_worker_seat_wakes_the_next_candidate_once() 
 #[ignore = "requires the packaged Rust worker via UNLEASH_TEST_AGENT_WORKER_BIN"]
 async fn t_f003_005_released_provider_probe_seat_wakes_the_next_candidate_once() {
     released_seat_wakes_the_next_candidate_once(crate::admission_fixture::unit(5)).await;
+}
+
+async fn counts(daemon: &DaemonHandle) -> (i64, usize) {
+    let store = Arc::clone(&daemon.test_runtime_state().store);
+    blocking(move || pool_counts(&store)).await
+}
+
+async fn state_of(daemon: &DaemonHandle, unit: AdmissionUnit) -> String {
+    let store = Arc::clone(&daemon.test_runtime_state().store);
+    blocking(move || unit_state(&store, unit)).await
+}
+
+// T-F003-005 / AC-F003-005 / REQ-AGENT-005 — Le tour automatique garde le rang du pool : il
+// s'efface devant un contrôle admissible qu'il ne lance pas, puis sert l'affectation de
+// travail dès que l'exécuteur des contrôles a fait avancer ce contrôle.
+#[tokio::test]
+#[ignore = "requires the packaged Rust worker via UNLEASH_TEST_AGENT_WORKER_BIN"]
+async fn t_f003_005_automatic_turn_yields_to_an_eligible_control() {
+    use crate::admission_fixture::{seed, unit};
+
+    let mut route = route_with_role(true).await;
+    let control = unit(7);
+    {
+        let store = Arc::clone(&route.daemon.test_runtime_state().store);
+        blocking(move || {
+            let object = seed(&store, true);
+            observe_units(&store, object, &[control]);
+        })
+        .await;
+    }
+    assert!(route.daemon.select_packaged_worker(packaged_worker()));
+    let (_, invocation) = queue_zero_call_assignment(&mut route).await;
+    wait_for_assignment_observation(&route.daemon, invocation).await;
+    let waiting = settled_start(&route.daemon, invocation).await;
+    assert_eq!(waiting.state, "queued");
+    assert!(waiting.attempts.is_empty());
+    assert_eq!(counts(&route.daemon).await, (0, 10));
+    assert_eq!(state_of(&route.daemon, control).await, "queued");
+
+    // L'exécuteur des contrôles sert le contrôle ; au réveil suivant, le travail démarre.
+    {
+        let store = Arc::clone(&route.daemon.test_runtime_state().store);
+        blocking(move || admit_unit(&store, control)).await;
+    }
+    let started = settled_start(&route.daemon, invocation).await;
+    assert_worker_started(&started);
+    let identity = assert_live_worker(&started);
+    assert_eq!(counts(&route.daemon).await, (2, 8));
+    drop(route.client);
+    stop_reaping(&route.daemon, identity).await;
+}
+
+// T-F003-005 / AC-F003-005 / REQ-AGENT-005 — Une unité plus ancienne sans attestation ne
+// retient pas l'affectation admissible : le tour automatique la laisse en file.
+#[tokio::test]
+#[ignore = "requires the packaged Rust worker via UNLEASH_TEST_AGENT_WORKER_BIN"]
+async fn t_f003_005_automatic_turn_skips_older_units_without_evidence() {
+    use crate::admission_fixture::seed;
+
+    let mut route = route_with_role(true).await;
+    {
+        let store = Arc::clone(&route.daemon.test_runtime_state().store);
+        blocking(move || seed(&store, false)).await;
+    }
+    assert!(route.daemon.select_packaged_worker(packaged_worker()));
+    let (_, invocation) = queue_zero_call_assignment(&mut route).await;
+    let started = wait_for_worker_start(&route.daemon, invocation).await;
+    assert_worker_started(&started);
+    let identity = assert_live_worker(&started);
+    assert_eq!(counts(&route.daemon).await, (1, 8));
+    drop(route.client);
+    stop_reaping(&route.daemon, identity).await;
+}
+
+// T-F003-003 T-F003-005 / AC-F003-003 AC-F003-005 / REQ-AGENT-003 REQ-AGENT-005 — En réserve
+// dure, le tour automatique ne prend jamais la place gardée pour le contrôle ; la place du
+// travail rendue, l'affectation démarre et la réserve demeure libre.
+#[tokio::test]
+#[ignore = "requires the packaged Rust worker via UNLEASH_TEST_AGENT_WORKER_BIN"]
+async fn t_f003_005_automatic_turn_never_takes_the_hard_control_reserve() {
+    use crate::admission_fixture::{POOL, seed, unit};
+    use unleash_store::{ControlReserveMode, ExecutionPoolParams};
+
+    let mut route = route_with_role(true).await;
+    let worker = unit(1);
+    let (seat, object) = {
+        let store = Arc::clone(&route.daemon.test_runtime_state().store);
+        blocking(move || {
+            let object = seed(&store, false);
+            store
+                .configure_execution_pool(ExecutionPoolParams {
+                    pool_id: POOL,
+                    requested_limit: 2,
+                    control_reserve_mode: ControlReserveMode::Hard,
+                    ..ExecutionPoolParams::default()
+                })
+                .unwrap();
+            observe_units(&store, object, &[worker]);
+            (admit_unit(&store, worker), object)
+        })
+        .await
+    };
+    let held = OccupiedSeat {
+        unit: worker,
+        commit: seat,
+    };
+    assert!(route.daemon.select_packaged_worker(packaged_worker()));
+    let (_, invocation) = queue_zero_call_assignment(&mut route).await;
+    wait_for_assignment_observation(&route.daemon, invocation).await;
+    let waiting = settled_start(&route.daemon, invocation).await;
+    assert_eq!(waiting.state, "queued");
+    assert!(waiting.attempts.is_empty());
+    assert_eq!(counts(&route.daemon).await, (1, 8));
+
+    release_seat(&route.daemon, &held, &object).await;
+    let started = wait_for_worker_start(&route.daemon, invocation).await;
+    assert_worker_started(&started);
+    let identity = assert_live_worker(&started);
+    assert_eq!(counts(&route.daemon).await, (1, 7));
+    drop(route.client);
+    stop_reaping(&route.daemon, identity).await;
+}
+
+// T-F003-005 / AC-F003-005 / REQ-AGENT-005 — Après deux admissions de contrôle consécutives
+// alors qu'un travail admissible attend, le tour automatique rend son tour au travail, même
+// si un troisième contrôle attend encore.
+#[tokio::test]
+#[ignore = "requires the packaged Rust worker via UNLEASH_TEST_AGENT_WORKER_BIN"]
+async fn t_f003_005_automatic_turn_gives_work_its_turn_after_the_control_burst() {
+    use crate::admission_fixture::{OTHER_PROJECT, seed, seed_invocation, unit};
+    use unleash_store::WriteCriticality;
+
+    let mut route = route_with_role(true).await;
+    let [first, second, third] = [unit(7), unit(20), unit(21)];
+    {
+        let store = Arc::clone(&route.daemon.test_runtime_state().store);
+        blocking(move || {
+            let object = seed(&store, true);
+            let daemon = store.daemon_state().unwrap();
+            store
+                .execute_in_writer_tx(WriteCriticality::Critical, move |tx, now| {
+                    for n in [20_u128, 21] {
+                        seed_invocation(tx, n, OTHER_PROJECT, true, object, &daemon, now)?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            observe_units(&store, object, &[first, second, third]);
+        })
+        .await;
+    }
+    assert!(route.daemon.select_packaged_worker(packaged_worker()));
+    let (_, invocation) = queue_zero_call_assignment(&mut route).await;
+    wait_for_assignment_observation(&route.daemon, invocation).await;
+    assert_eq!(
+        settled_start(&route.daemon, invocation).await.state,
+        "queued"
+    );
+
+    // Deux contrôles servis par leur exécuteur : le travail attend toujours.
+    for control in [first, second] {
+        let store = Arc::clone(&route.daemon.test_runtime_state().store);
+        blocking(move || admit_unit(&store, control)).await;
+        assert_eq!(
+            settled_start(&route.daemon, invocation).await.state,
+            "queued"
+        );
+    }
+    // Limite de rafale atteinte : le travail passe avant le troisième contrôle.
+    let started = settled_start(&route.daemon, invocation).await;
+    assert_worker_started(&started);
+    let identity = assert_live_worker(&started);
+    assert_eq!(state_of(&route.daemon, third).await, "queued");
+    assert_eq!(counts(&route.daemon).await, (3, 9));
+    drop(route.client);
+    stop_reaping(&route.daemon, identity).await;
 }
 
