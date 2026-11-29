@@ -470,3 +470,6 @@ impl BrokerJournalPort for ServiceEvaluationJournal {
         })
     }
 }
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests;

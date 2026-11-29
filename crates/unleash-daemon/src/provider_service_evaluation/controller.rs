@@ -146,6 +146,15 @@ impl ManagedProviderServiceHosts {
         true
     }
 
+    pub(crate) fn observe_listener(
+        &self,
+        store: &UnleashStore,
+        dispatch: DispatchId,
+    ) -> Result<ManagedProviderListener, ProviderServiceLaunchError> {
+        self.observe_listener_with_identity(store, dispatch)
+            .map(|(document, _)| document)
+    }
+
     fn observe_listener_with_identity(
         &self,
         store: &UnleashStore,
@@ -249,6 +258,15 @@ impl ManagedProviderServiceHosts {
             }
         }
         Ok(selected)
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn take_fixture_host(
+        &self,
+        dispatch: DispatchId,
+    ) -> Option<OwnedProviderServiceHost> {
+        let owned = self.hosts.lock().ok()?.remove(&dispatch)?;
+        Arc::try_unwrap(owned).ok()?.host.into_inner().ok()
     }
 }
 

@@ -136,6 +136,37 @@ pub struct DaemonHandle {
 }
 
 impl DaemonHandle {
+    /// Observe the owned service's current listener and adopt it for an authenticated probe.
+    ///
+    /// # Errors
+    /// Refuses missing ownership, mismatched launch or profile, and stale probe or listener evidence.
+    pub async fn adopt_managed_provider_generation_placement(
+        &self,
+        command: unleash_protocol::CommandEnvelope,
+        caller: unleash_store::CallerAuthority,
+        dispatch: unleash_domain::DispatchId,
+    ) -> Result<uuid::Uuid, crate::provider_service_evaluation::ProviderServiceLaunchError> {
+        use crate::provider_service_evaluation::ProviderServiceLaunchError;
+        let state = self
+            .runtime
+            .upgrade()
+            .ok_or(ProviderServiceLaunchError::Draining)?;
+        let activity = state
+            .broker_activity
+            .admit()
+            .ok_or(ProviderServiceLaunchError::Draining)?;
+        tokio::task::spawn_blocking(move || {
+            let _activity = activity;
+            let listener = state
+                .provider_service_hosts
+                .observe_listener(&state.store, dispatch)?;
+            Ok(state
+                .store
+                .adopt_managed_provider_generation_placement(&command, &caller, listener)?)
+        })
+        .await?
+    }
+
     /// Hand a prepared service dispatch to the daemon's owned process controller.
     ///
     /// A durable unknown disposition is returned as such. The controller retains the

@@ -14,7 +14,7 @@
     "cache/"
   ],
   "hash_algorithm": "sha256",
-  "source_tree_digest": "e80d038568d9f80781ff99db1fe7f95d9bad0db175a7a0d229abd672358c8f50",
+  "source_tree_digest": "137f2e1ac1e30ea3114e2dfa6f72a5febdf6940eade1982446449027fde2068d",
   "files": [
     {
       "path": "INDEX.md",
@@ -2076,8 +2076,8 @@
     },
     {
       "path": "schemas/event.schema.json",
-      "sha256": "5f235d0aad05ac428c65a96e92b8266adf23e7289ebc5fa89407590f02f2fe37",
-      "bytes": 13374,
+      "sha256": "c0c31db1ff54a522ebccb38c454819150620774e41ff0d4fd84b3021b085ad5f",
+      "bytes": 16084,
       "media_type": "application/json"
     },
     {

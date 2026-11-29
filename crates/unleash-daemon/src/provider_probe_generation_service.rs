@@ -109,7 +109,7 @@ fn unavailable() -> StoreError {
     StoreError::EvidenceUnavailable("intention native de génération indisponible".into())
 }
 
-fn authorizing(
+pub(crate) fn authorizing(
     store: &UnleashStore,
     record: &PreparedProviderProbe,
     isolation: PolicyIsolationMode,
@@ -160,6 +160,24 @@ fn authorizing(
         evaluation,
         phase,
     })
+}
+
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn adopt_placement_if_ready(
+    store: &UnleashStore,
+    services: &crate::provider_service_evaluation::ManagedProviderServiceHosts,
+    command: &CommandEnvelope,
+    caller: &CallerAuthority,
+) -> Result<Option<uuid::Uuid>, StoreError> {
+    let Some(probe) = store.read_waiting_managed_generation(command, caller)? else {
+        return Ok(None);
+    };
+    let Some((listener, _)) = services.observe_probe_listener(store, &probe)? else {
+        return Ok(None);
+    };
+    store
+        .stage_managed_provider_generation_placement(command, caller, listener)
+        .map(Some)
 }
 
 pub(crate) fn start(
