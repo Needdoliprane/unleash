@@ -1,7 +1,7 @@
 //! Exercise the preparation disposition transaction with a held `SQLite` admission.
 
 use super::{UnleashStore, WriteCriticality, dispose};
-use crate as fixture_store;
+use crate::provider_probes::generation_fixture;
 use crate::{
     AdmissionCommit, AdmissionDecision, AdmissionUnit, BrokerActionSnapshot, BrokerPhase,
     CommitOutcome, ReadEventsOutcome,
@@ -10,9 +10,6 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use unleash_domain::{ActionId, ActionState, ProviderProbeId, RequestId, Sha256Digest};
 use unleash_protocol::{CommandEnvelope, EventEnvelope, ProviderDialectKind, canonical_sha256};
-
-#[path = "../../../tests/support/provider_probe_generation_fixture.rs"]
-mod generation_fixture;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
