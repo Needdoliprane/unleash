@@ -1,5 +1,7 @@
 //! Resolve and retain model authority for a workflow task assignment (REQ-MODEL-002).
 
+use std::collections::{HashMap, hash_map::Entry};
+
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -11,7 +13,7 @@ use crate::{
     CallerAuthority, DaemonStateRow, InitialContextPlan, ModelPolicyId, ModelPolicyLimits,
     ModelPolicyVersion, SettingsScopeKind, StoreConfig, StoreError,
     agent_from_task::resolve_assigned_primary_skill,
-    model_policy_versions::resolve_active_version,
+    model_policy_versions::{ActivePolicyVersions, read_active_versions, resolve_active_version},
     model_selection_bindings::{
         PreferredProfileRef, require_profile, resolve_primary_skill_preference,
     },
@@ -106,54 +108,72 @@ struct BundlePolicyRef {
     version: u64,
 }
 
-/// Recheck the exact authority retained in a queued invocation's immutable bundle.
-pub(crate) fn queued_bundle_allows_admission(
-    conn: &Connection,
-    config: &StoreConfig,
-    bundle_hash: &str,
-    project: Option<ProjectId>,
-) -> Result<bool, StoreError> {
-    let bundle = match read_document(conn, config, bundle_hash.parse()?) {
-        Ok(bundle) => bundle,
-        Err(StoreError::EvidenceUnavailable(_) | StoreError::NotFound(_)) => return Ok(false),
-        Err(error) => return Err(error),
-    };
-    let Some(fields) = bundle.as_object() else {
-        return Ok(false);
-    };
-    let Some(raw) = fields.get("role_model_policy") else {
-        return Ok(true);
-    };
-    let Ok(reference) = serde_json::from_value::<BundlePolicyRef>(raw.clone()) else {
-        return Ok(false);
-    };
-    let in_scope = match reference.scope_kind {
-        SettingsScopeKind::User => reference.scope_id == "default",
-        SettingsScopeKind::Project => {
-            project.is_some_and(|project| reference.scope_id == project.to_string())
+/// Allow each admission snapshot to read and verify a settings scope once.
+#[derive(Default)]
+pub(crate) struct QueuedRolePolicies {
+    scopes: HashMap<(&'static str, String), ActivePolicyVersions>,
+}
+
+impl QueuedRolePolicies {
+    /// Recheck the authority retained in a queued invocation's immutable bundle.
+    pub(crate) fn allows_admission(
+        &mut self,
+        conn: &Connection,
+        config: &StoreConfig,
+        bundle_hash: &str,
+        project: Option<ProjectId>,
+    ) -> Result<bool, StoreError> {
+        let Ok(hash) = bundle_hash.parse::<Sha256Digest>() else {
+            return Ok(false);
+        };
+        let bundle = match read_document(conn, config, hash) {
+            Ok(bundle) => bundle,
+            Err(error @ (StoreError::EvidenceUnavailable(_)
+            | StoreError::NotFound(_)
+            | StoreError::Io(_)
+            | StoreError::Protocol(_))) => {
+                tracing::warn!(bundle_hash = %hash, code = ?error.error_code(), "queued bundle unavailable");
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
+        };
+        let Some(fields) = bundle.as_object() else {
+            return Ok(false);
+        };
+        let Some(raw) = fields.get("role_model_policy") else {
+            return Ok(true);
+        };
+        let Ok(reference) = serde_json::from_value::<BundlePolicyRef>(raw.clone()) else {
+            return Ok(false);
+        };
+        let in_scope = match reference.scope_kind {
+            SettingsScopeKind::User => reference.scope_id == "default",
+            SettingsScopeKind::Project => {
+                project.is_some_and(|project| reference.scope_id == project.to_string())
+            }
+            SettingsScopeKind::Repository | SettingsScopeKind::Workspace => false,
+        };
+        if !in_scope || !raw.is_object() {
+            return Ok(false);
         }
-        SettingsScopeKind::Repository | SettingsScopeKind::Workspace => false,
-    };
-    if !in_scope || !raw.is_object() {
-        return Ok(false);
-    }
-    match resolve_active_version(
-        conn,
-        (reference.scope_kind, &reference.scope_id),
-        &reference.policy_id,
-        reference.version,
-    ) {
-        Ok(version) => Ok(raw
+        let scope_kind = reference.scope_kind.as_str();
+        let key = (scope_kind, reference.scope_id.clone());
+        let versions = match self.scopes.entry(key) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => entry.insert(read_active_versions(
+                conn,
+                (reference.scope_kind, &reference.scope_id),
+            )?),
+        };
+        let Some(version) = versions.get(&(reference.policy_id, reference.version)) else {
+            return Ok(false);
+        };
+        Ok(raw
             == &serde_json::to_value(PolicySnapshot {
-                scope_kind: reference.scope_kind.as_str(),
+                scope_kind,
                 scope_id: &reference.scope_id,
-                version: &version,
-            })?),
-        Err(StoreError::ContractViolation {
-            reason: Some(ReasonCode::ModelConfigurationConflict),
-            ..
-        }) => Ok(false),
-        Err(error) => Err(error),
+                version,
+            })?)
     }
 }
 
@@ -752,22 +772,14 @@ mod tests {
             ),
             ("fallback", bundle(ceiling, &["text"], &other_fallback)),
         ];
-        let accepted: Vec<_> = invalid
-            .into_iter()
-            .filter_map(|(field, document)| {
-                match policy.verify_bundle(&profile, &document, &constraints) {
-                    Ok(()) => Some(field),
-                    Err(StoreError::ContractViolation {
-                        reason: Some(ReasonCode::ModelConfigurationConflict),
-                        ..
-                    }) => None,
-                    Err(error) => panic!("unexpected refusal for {field}: {error}"),
-                }
-            })
-            .collect();
-        assert!(
-            accepted.is_empty(),
-            "invalid bundle fields accepted: {accepted:?}"
-        );
+        for (field, document) in invalid {
+            match policy.verify_bundle(&profile, &document, &constraints) {
+                Err(StoreError::ContractViolation {
+                    reason: Some(ReasonCode::ModelConfigurationConflict),
+                    ..
+                }) => {}
+                other => panic!("expected a model configuration conflict for {field}: {other:?}"),
+            }
+        }
     }
 }

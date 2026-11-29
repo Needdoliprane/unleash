@@ -419,6 +419,7 @@ pub(crate) fn read_snapshot(
         Ok(ExecutionPoolParams { pool_id, requested_limit: pool.requested_limit, control_reserve_mode: if row.get::<_,String>(0)? == "hard" { crate::ControlReserveMode::Hard } else { crate::ControlReserveMode::Soft }, control_reserved_units: row.get(1)?, control_burst_limit: row.get(2)?, checkpoint_escalation_s: row.get(3)? })
     })?;
     let mut queued = Vec::new();
+    let mut policies = crate::role_model_policy::QueuedRolePolicies::default();
     let sql = "SELECT 'invocation',i.invocation_id,i.revision,a.project_id,i.admission_class,
                       COALESCE(i.queued_at_ms,i.created_at_ms),
                       CASE WHEN i.task_id IS NOT NULL OR b.bundle_hash=b.content_object_hash
@@ -464,12 +465,7 @@ pub(crate) fn read_snapshot(
         };
         // Recheck the authority carried by workflow task and sealed invocation bundles.
         if let Some(hash) = row.get::<_, Option<String>>(6)?
-            && !crate::role_model_policy::queued_bundle_allows_admission(
-                conn,
-                config,
-                &hash,
-                candidate.project_id,
-            )?
+            && !policies.allows_admission(conn, config, &hash, candidate.project_id)?
         {
             continue;
         }

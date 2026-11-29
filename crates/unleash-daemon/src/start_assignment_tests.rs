@@ -1088,7 +1088,6 @@ async fn refuses_a_bundle_profile_digest_that_differs_from_its_configured_versio
         .unwrap();
 }
 
-
 async fn queued_assignment_candidate(route: &Route, id: InvocationId) -> bool {
     let store = Arc::clone(&route.daemon.test_runtime_state().store);
     tokio::task::spawn_blocking(move || {

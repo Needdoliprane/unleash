@@ -299,28 +299,42 @@ pub(crate) fn parse(history_json: &str) -> Result<Vec<ModelPolicyVersion>, Store
     project(&serde_json::from_str::<Vec<Fact>>(history_json)?)
 }
 
-/// Resolve a single published, unrevoked version in the role's exact settings scope.
-pub(crate) fn resolve_active_version(
+pub(crate) type ActivePolicyVersions = BTreeMap<(ModelPolicyId, u64), ModelPolicyVersion>;
+
+/// Read the published, unrevoked policies in one exact settings scope.
+pub(crate) fn read_active_versions(
     conn: &Connection,
     (scope, scope_id): (SettingsScopeKind, &str),
+) -> Result<ActivePolicyVersions, StoreError> {
+    let history: Option<String> = conn
+        .query_row(
+            "SELECT model_policy_history_json FROM settings WHERE scope_kind=?1 AND scope_id=?2",
+            params![scope.as_str(), scope_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(history) = history else {
+        return Ok(BTreeMap::new());
+    };
+    Ok(parse(&history)?
+        .into_iter()
+        .filter(|entry| entry.revocation.is_none())
+        .map(|entry| ((entry.policy_id.clone(), entry.version), entry))
+        .collect())
+}
+
+/// Resolve the exact active version referenced by a published role.
+pub(crate) fn resolve_active_version(
+    conn: &Connection,
+    scope: (SettingsScopeKind, &str),
     policy_id: &ModelPolicyId,
     version: u64,
 ) -> Result<ModelPolicyVersion, StoreError> {
     if !(1..=MAX_WIRE_VERSION).contains(&version) {
         return Err(conflict("invalid pinned model policy version"));
     }
-    let history: String = conn
-        .query_row(
-            "SELECT model_policy_history_json FROM settings WHERE scope_kind=?1 AND scope_id=?2",
-            params![scope.as_str(), scope_id],
-            |row| row.get(0),
-        )
-        .optional()?
-        .ok_or_else(|| conflict("pinned model policy is not published and active in this scope"))?;
-    parse(&history)?
-        .into_iter()
-        .find(|entry| &entry.policy_id == policy_id && entry.version == version)
-        .filter(|entry| entry.revocation.is_none())
+    read_active_versions(conn, scope)?
+        .remove(&(policy_id.clone(), version))
         .ok_or_else(|| conflict("pinned model policy is not published and active in this scope"))
 }
 
