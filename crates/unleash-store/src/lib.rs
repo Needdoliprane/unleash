@@ -18,6 +18,7 @@ mod broker_writer;
 pub mod budgets;
 pub mod commands;
 pub mod config;
+pub mod discovery;
 pub mod error;
 pub mod events;
 pub mod fs_sync;
@@ -83,6 +84,7 @@ pub use commands::{
     AggregateKind, CommandMutation, CommitCommandRequest, CommitOutcome, DaemonStateRow,
     EventAppendSpec, ReceiptInspectionOutcome, ReceiptPurgeReport,
 };
+pub use discovery::{DiscoveryMutation, QUERY_RESULT_PREFIX, ReceiptReading};
 pub use config::{
     CutpointObserver, DEFAULT_EXPORT_CHUNK_BYTES, DEFAULT_EXPORT_MAX_BYTES,
     DEFAULT_MAX_TX_WAL_GROWTH_BYTES, DEFAULT_MIN_FREE_SPACE_BYTES, DEFAULT_READ_TIMEOUT,

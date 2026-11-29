@@ -519,6 +519,7 @@ async fn dispatch_query(
         "ListProjects" | "GetProject" | "ReadSettings" | "ReadPolicySummary"
         | "ReadGuardHealth" | "InspectRecovery" => query_m1_projection(state, session, query).await,
         "ListWorktrees" => crate::worktree_inventory::query(state, query).await,
+        "GetDiscoveryReceipt" => crate::discovery_producer::query_receipt(state, query).await,
         other => Err(IpcError::new(
             ErrorCode::InvalidArgument,
             None,
@@ -1111,6 +1112,27 @@ async fn query_command_receipt(
             })?;
             return Ok(QueryResponse { request_id: query.request_id, watermark: Some(snapshot.cursor), result });
         }
+        // La page de recherche est lue depuis la commande durable et sa référence de résultat.
+        if let Some(query_id) = reference.strip_prefix(unleash_store::QUERY_RESULT_PREFIX) {
+            let project = query.project_id.ok_or_else(|| {
+                IpcError::new(
+                    ErrorCode::InvalidArgument,
+                    None,
+                    "La page de découverte exige son projet exact",
+                    RetryClass::Never,
+                )
+                .with_command_id(cmd_id)
+            })?;
+            return crate::discovery_producer::query_page(
+                state,
+                session,
+                query.request_id,
+                cmd_id,
+                query_id,
+                project,
+            )
+            .await;
+        }
         return query_terminal_acquisition_result(
             state,
             session,
@@ -1316,6 +1338,7 @@ async fn handle_command_frame(
                 | CommandMutation::PrepareTerminalAllocation { .. }
                 | CommandMutation::PrepareTerminalControl { .. }
                 | CommandMutation::PrepareTerminalRelease { .. }
+                | CommandMutation::Discovery(_)
         ) && let Err(ipc) = ensure_principal_registered(&state.store, session).await
         {
             let _ = write_json_frame_timeout(stream, &ipc, RESPONSE_WRITE_TIMEOUT).await;
@@ -1666,6 +1689,13 @@ async fn prepare_command_request(
     let cid = cmd.command_id;
     validate_known_command_payload(&cmd)?;
     match cmd.command_type.as_str() {
+        // Les commandes de découverte (F009) valident leur charge utile fermée et confient
+        // l'engagement, avec ses gardes de portée, à la transaction du reçu.
+        "DeclareWorkIntent" | "DiscoverResources" | "RecordDiscoveryDecision" => Ok(PreparedCommand {
+            req: crate::discovery_producer::prepare(&state.store, session, cmd)?,
+            stop_reason: None,
+            stop_drain_timeout: None,
+        }),
         "CreateProject" => prepare_create_project(session, cmd),
         "ReviseProject" => prepare_revise_project(session, cmd),
         "PurgeHistory" => prepare_purge_history(session, cmd),

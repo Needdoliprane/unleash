@@ -90,6 +90,12 @@ pub enum AggregateKind {
     TerminalControlIntent,
     /// Durable input intention, independent of the controller revision.
     TerminalInputIntent,
+    /// Intention de travail déclarée avant une découverte (`work_intents`).
+    DiscoveryIntent,
+    /// Recherche de ressources engagée (`discovery_queries`).
+    DiscoveryQuery,
+    /// Reçu de décision de découverte (`discovery_receipts`).
+    DiscoveryReceipt,
 }
 
 impl AggregateKind {
@@ -122,6 +128,9 @@ impl AggregateKind {
             Self::TerminalControl => "terminal_control",
             Self::TerminalControlIntent => "terminal_control_intent",
             Self::TerminalInputIntent => "terminal_input_intent",
+            Self::DiscoveryIntent => "discovery_intent",
+            Self::DiscoveryQuery => "discovery_query",
+            Self::DiscoveryReceipt => "discovery_receipt",
         }
     }
 }
@@ -641,6 +650,8 @@ pub enum CommandMutation {
         /// Paramètres et portée de la purge.
         request: RetentionPurgeRequest,
     },
+    /// Engage une intention, une recherche ou une décision de découverte avec son reçu (F009).
+    Discovery(Box<crate::discovery::DiscoveryMutation>),
 }
 
 /// Événement à journaliser dans la même transaction que la mutation.
@@ -1704,6 +1715,19 @@ fn apply_command_mutation(
 ) -> Result<Revision, StoreError> {
     let exp_i64 = i64::try_from(expected_rev.as_u64()).unwrap_or(0);
     match mutation {
+        CommandMutation::Discovery(mutation) => crate::discovery::commit_tx(
+            tx,
+            &crate::discovery::DiscoveryCommit {
+                daemon,
+                now_ms,
+                expected_revision: expected_rev,
+                receipt_id,
+                envelope,
+                actor_id,
+                mutation,
+            },
+            generated_events,
+        ),
         CommandMutation::AttestHistoricalTerminalRelease { caller, proof } => {
             use crate::terminal_allocations::terminal_release_history::route::{
                 self, HistoryCommand,

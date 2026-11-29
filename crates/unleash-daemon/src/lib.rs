@@ -27,6 +27,7 @@ mod broker_journal;
 pub mod config;
 pub mod daemon;
 pub mod diagnostic;
+mod discovery_producer;
 pub mod error;
 pub mod execution_scheduler;
 pub mod executors;

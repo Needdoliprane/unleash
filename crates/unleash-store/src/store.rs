@@ -2316,6 +2316,48 @@ impl UnleashStore {
         })
     }
 
+    /// Relit, sous watermark, la page de recherche engagée par une commande de l'acteur, pour le
+    /// projet et la référence de résultat exacts (`GetCommandReceipt` avec `result_ref`).
+    ///
+    /// # Errors
+    /// Retourne [`StoreError::NotFound`] si la commande, sa page ou la référence ne concordent
+    /// pas, ou une erreur de lecture.
+    pub fn inspect_discovery_query_page(
+        &self,
+        caller: &crate::CallerAuthority,
+        command: CommandId,
+        query_id: &str,
+        project: ProjectId,
+    ) -> Result<SnapshotProjection<serde_json::Value>, StoreError> {
+        self.project_snapshot(|conn| {
+            crate::discovery::read_query_page_conn(
+                conn,
+                &caller.actor_id,
+                command,
+                query_id,
+                project,
+            )
+        })
+    }
+
+    /// Relit, sous watermark, un reçu de découverte engagé, sa fraîcheur courante et une page de
+    /// son historique visible (`GetDiscoveryReceipt`).
+    ///
+    /// # Errors
+    /// Retourne [`StoreError::NotFound`] si le reçu n'existe pas dans le projet, ou une erreur de
+    /// lecture.
+    pub fn inspect_discovery_receipt(
+        &self,
+        project: ProjectId,
+        receipt_id: &str,
+        page_size: u64,
+    ) -> Result<SnapshotProjection<crate::discovery::ReceiptReading>, StoreError> {
+        let now_ms = self.config.clock.now_ms();
+        self.project_snapshot(|conn| {
+            crate::discovery::read_receipt_conn(conn, project, receipt_id, page_size, now_ms)
+        })
+    }
+
     /// Lit un agent et le watermark de la même transaction lectrice.
     ///
     /// # Errors

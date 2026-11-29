@@ -231,6 +231,10 @@ pub fn authorize_command(
             Capability::ManageMissions
         }
         "StopDaemon" => Capability::StopDaemon,
+        // Intentions et décisions de découverte : travail humain rattaché au projet (F009).
+        "DeclareWorkIntent" | "DiscoverResources" | "RecordDiscoveryDecision" => {
+            Capability::ManageMissions
+        }
         "RecordClaim" | "RecordObservation" | "RecordJudgment" => Capability::WorkerReport,
         _ => {
             return Err(IpcError::new(
@@ -304,7 +308,8 @@ pub fn authorize_query(
         | "GetInvocation"
         | "GetRun"
         | "ListProviderProfiles"
-        | "ListWorktrees" => Capability::QueryState,
+        | "ListWorktrees"
+        | "GetDiscoveryReceipt" => Capability::QueryState,
         _ => {
             return Err(IpcError::new(
                 ErrorCode::InvalidArgument,

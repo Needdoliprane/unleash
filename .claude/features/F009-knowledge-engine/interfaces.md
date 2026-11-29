@@ -110,7 +110,7 @@ La réponse commune porte un watermark non nul et, dans `result`, `project_id`, 
 | `access_denied` | Source hors autorisation actuelle | Aucun extrait ni détail sensible |
 | `budget_exhausted` | Limite atteinte | Réponse partielle et curseur si possible |
 
-Les événements `SourceSnapshotCaptured`, `IndexGenerationPublished`, `SourceFreshnessChanged`, `DiscoveryReceiptRecorded`, `DiscoveryReceiptInvalidated`, `DiscoveryUseAuthorized`, `DiscoveryUseObserved`, `DiscoveryValidationObserved`, `DiscoveryClosureChecked`, `DependencyAdded` et `DependencySatisfied` portent leurs identifiants et séquences. Invalidated désigne l'éligibilité courante, pas la réécriture d'une preuve passée. Les payloads complets de code/documents ne sont pas diffusés sur le bus général.
+Les événements `SourceSnapshotCaptured`, `IndexGenerationPublished`, `SourceFreshnessChanged`, `WorkIntentDeclared`, `DiscoveryQueryRecorded`, `DiscoveryReceiptRecorded`, `DiscoveryReceiptInvalidated`, `DiscoveryUseAuthorized`, `DiscoveryUseObserved`, `DiscoveryValidationObserved`, `DiscoveryClosureChecked`, `DependencyAdded` et `DependencySatisfied` portent leurs identifiants et séquences. Invalidated désigne l'éligibilité courante, pas la réécriture d'une preuve passée. Les payloads complets de code/documents ne sont pas diffusés sur le bus général.
 
 Les fixtures IPC lient [intention](../../examples/ipc-declare-work-intent.json), [nouvelle recherche](../../examples/ipc-discover-resources.json), [lecture causale](../../examples/ipc-get-discovery-query-receipt-query.json), [page durable](../../examples/ipc-get-discovery-query-receipt-response.json) et [décision](../../examples/ipc-record-discovery-decision.json) pour un registre de projet vide.
 

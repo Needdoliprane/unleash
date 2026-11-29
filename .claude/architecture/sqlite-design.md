@@ -275,6 +275,14 @@ Skill Registry et Role Registry restent distincts dans le domaine, les commandes
 
 Aucune clé d'unicité ne contient de NULL, car SQLite tient deux NULL pour distincts. Les reçus de découverte restent la propriété de F009 (`discovery_receipts`, `discovery_uses`) ; aucune table `reuse_decision` n'existe. Le `namespace_ref` d'un TypedSourceRef `registry_version` vaut `scope_owner_key`.
 
+### Producteur de découverte — V024 additive
+
+| Table | Colonnes minimales | Contraintes |
+|---|---|---|
+| `work_intents` | `intent_id`, `project_id`, `mission_id?`, `category`, `objective`, `constraints_json`, `deadline_at_ms?`, `owner_principal_id`, `authority_generation`, `command_receipt_id`, `revision INTEGER`, `created_at_ms` | PK intention ; FK projet, mission et principal ; un reçu de commande par intention ; revision ≥ 1 ; engagée dans la transaction du reçu, avec l'événement `WorkIntentDeclared`. |
+| `discovery_queries` | `query_id`, `project_id`, `intent_id`, `intent_revision INTEGER`, `command_id`, `actor_id`, `command_receipt_id`, `request_json`, `coverage_json`, `coverage_ref`, `catalog_revision INTEGER`, `observed_at_ms` | PK recherche ; FK intention et reçu de commande ; un reçu de commande par recherche ; la page, sa requête et sa couverture sont relues telles qu'engagées, jamais recalculées ; événement `DiscoveryQueryRecorded`. |
+| `discovery_receipt_documents` | `discovery_receipt_id`, `project_id`, `intent_id`, `command_receipt_id`, `receipt_json`, `valid_until_ms`, `recorded_at_ms` | PK reçu de découverte (FK `discovery_receipts`) ; un reçu de commande par reçu de découverte ; `receipt_json` garde les octets canoniques RFC 8785 du reçu `unleash.discovery.v1` ; événement `DiscoveryReceiptRecorded`. |
+
 ## Retrait du contrôle terminal V018
 
 La migration V018 est additive après le préfixe V001–V017 conservé à l'octet.
