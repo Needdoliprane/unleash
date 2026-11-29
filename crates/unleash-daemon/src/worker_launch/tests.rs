@@ -37,12 +37,12 @@ use super::{
     encode_worker_permit, evaluate_owned_invocation_output, prepare_frame,
 };
 use crate::admission_fixture::{POOL, observe};
+use crate::worker_shutdown_tests::worker_admission_fixture::{
+    admit_worker_fixture, worker_test_executable,
+};
 use crate::workflow_run::{
     self,
     workflow_task::{Fixture, VERSION, initial_context_fixture},
-};
-use crate::worker_shutdown_tests::worker_admission_fixture::{
-    admit_worker_fixture, worker_test_executable,
 };
 use crate::workflow_validation_catalogue::{local_contract_rules, matches_local_contract_profile};
 

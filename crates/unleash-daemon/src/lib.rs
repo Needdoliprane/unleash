@@ -51,11 +51,11 @@ mod terminal_service;
 pub mod worker_launch;
 #[cfg(test)]
 mod worker_shutdown_tests;
-mod workflow_validation_catalogue;
-mod workflow_validation_service;
 #[cfg(test)]
 #[path = "../../unleash-store/tests/support/workflow_run.rs"]
 mod workflow_run;
+mod workflow_validation_catalogue;
+mod workflow_validation_service;
 
 pub use auth::{AuthVerifierPort, AuthenticatedSession, Capability, PeerUidAuthVerifier};
 pub use config::{DaemonConfig, PostCommitAction, PostCommitHook, StorageBackend, StoreOverrides};

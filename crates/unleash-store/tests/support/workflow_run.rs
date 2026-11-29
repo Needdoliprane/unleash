@@ -130,12 +130,7 @@ fn prepare_fixture(
         "role-v1",
         &role,
     );
-    publish_entry_skill_and_contract(
-        &fixture,
-        &principal,
-        project,
-        customize_entry_documents,
-    );
+    publish_entry_skill_and_contract(&fixture, &principal, project, customize_entry_documents);
     command.payload = serde_json::from_value(json!({
         "mission_id": fixture.mission,
         "mission_revision": 1,

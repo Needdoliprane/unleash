@@ -209,7 +209,6 @@ impl UnleashStore {
             .filter(|current| *current == published.evidence))
     }
 
-
     fn publish_assignment_observation(
         &self,
         invocation: InvocationId,
@@ -346,7 +345,6 @@ impl UnleashStore {
         Ok((renewed, inventories))
     }
 }
-
 
 fn assignment_pins(
     conn: &Connection,
@@ -553,7 +551,6 @@ fn read_assignment(
         }))
     })
 }
-
 
 fn available_artifact<T>(result: Result<T, StoreError>) -> Result<Option<T>, StoreError> {
     match result {
@@ -835,7 +832,6 @@ fn registry_version_pin(
         .optional()?;
     Ok(hash.and_then(|hash| hash.parse().ok()))
 }
-
 
 fn role_references(role: &Value, bundle: &Value) -> Option<(VersionRef, VersionRef)> {
     let entry_skill = role.get("entry_skill")?;
@@ -1195,7 +1191,6 @@ pub(crate) struct ScheduledAssignmentInventories {
     missing: Vec<InvocationId>,
 }
 
-
 fn require_public_revisions(
     conn: &Connection,
     source: Revision,
@@ -1466,7 +1461,6 @@ fn observed_inventory(
         documents,
     }))
 }
-
 
 fn observed_effect_documents(
     conn: &Connection,

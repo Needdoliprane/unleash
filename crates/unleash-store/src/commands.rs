@@ -2600,7 +2600,9 @@ fn apply_command_mutation(
                 config.id_generator.as_ref(),
             )?;
             let (binding, policy) = match mutation {
-                CommandMutation::SetSettingsWithModelConfiguration { binding, policy, .. } => {
+                CommandMutation::SetSettingsWithModelConfiguration {
+                    binding, policy, ..
+                } => {
                     if binding.is_none() && policy.is_none() {
                         return Err(StoreError::InvariantViolation(
                             "model configuration command carries no change".to_owned(),
@@ -2611,9 +2613,9 @@ fn apply_command_mutation(
                 CommandMutation::SetSettingsWithModelSelectionBinding { binding, .. } => {
                     (Some(binding.as_ref()), None)
                 }
-                CommandMutation::SetSettingsWithModelPolicy { binding, policy, .. } => {
-                    (binding.as_deref(), Some(policy.as_ref()))
-                }
+                CommandMutation::SetSettingsWithModelPolicy {
+                    binding, policy, ..
+                } => (binding.as_deref(), Some(policy.as_ref())),
                 _ => (None, None),
             };
             if (binding.is_some() || policy.is_some())
