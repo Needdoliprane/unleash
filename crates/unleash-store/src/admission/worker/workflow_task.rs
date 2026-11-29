@@ -2,9 +2,12 @@
 
 use std::fmt;
 
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::Value;
-use unleash_domain::{InvocationId, ProjectId, Revision, RunId, Sha256Digest, StepId, TaskId};
+use unleash_domain::{
+    InvocationId, ProjectId, Revision, RunId, Sha256Digest, StepId, StepState, TaskId,
+    transition_step,
+};
 use unleash_protocol::{MAX_FRAME_BYTES, from_json_str_strict};
 
 use crate::objects::read_verified_evidence_bytes_bounded;
@@ -21,6 +24,13 @@ pub struct WorkerWorkflowTask {
     coordinates: TaskCoordinates,
     inputs: Value,
     entry_skill: Option<WorkerEntrySkill>,
+    sequence: Option<NativeSequence>,
+}
+
+struct NativeSequence {
+    definition: Value,
+    queued_task_revision: i64,
+    queued_step_revision: i64,
 }
 
 impl WorkerWorkflowTask {
@@ -99,6 +109,62 @@ impl WorkerWorkflowTask {
     /// Entry skill retained by the committed plan, when the task has such a plan.
     pub const fn entry_skill(&self) -> Option<&WorkerEntrySkill> {
         self.entry_skill.as_ref()
+    }
+
+    /// Pinned definition for a one-child sequence completing a single native skill attempt.
+    pub fn native_sequence_definition(&self) -> Option<&Value> {
+        self.sequence.as_ref().map(|sequence| &sequence.definition)
+    }
+
+    pub(super) fn advance_sequence_task(
+        &self,
+        tx: &Transaction<'_>,
+        from: StepState,
+        to: StepState,
+    ) -> Result<Revision, StoreError> {
+        let sequence = self
+            .sequence
+            .as_ref()
+            .ok_or_else(super::continuation::stale)?;
+        let target = transition_step(from, to)?;
+        let offset = i64::from(from == StepState::Running);
+        let advance = |queued: i64| {
+            queued
+                .checked_add(offset + 1)
+                .filter(|next| *next <= super::MAX_WIRE_INTEGER)
+                .ok_or_else(super::continuation::stale)
+        };
+        let task_revision = advance(sequence.queued_task_revision)?;
+        let step_revision = advance(sequence.queued_step_revision)?;
+        let run = self.run_id().to_string();
+        let step = self.step_id().to_string();
+        let changed = tx.execute(
+            "UPDATE tasks SET state=?1, revision=?2 WHERE task_id=?3 AND run_id=?4 AND step_id=?5
+             AND state=?6 AND revision=?2-1",
+            params![
+                target.to_string(),
+                task_revision,
+                self.task_id().to_string(),
+                run,
+                step,
+                from.to_string()
+            ],
+        )?;
+        let changed_step = tx.execute(
+            "UPDATE step_instances SET state=?1, revision=?2 WHERE step_id=?3 AND run_id=?4
+             AND iteration_id IS NULL AND step_attempt=1 AND state=?5 AND revision=?2-1",
+            params![
+                target.to_string(),
+                step_revision,
+                step,
+                run,
+                from.to_string()
+            ],
+        )?;
+        if changed != 1 || changed_step != 1 {
+            return Err(super::continuation::stale());
+        }
+        Ok(Revision::new(super::super::unsigned(task_revision)?))
     }
 }
 
@@ -259,10 +325,26 @@ impl WorkflowTaskBinding {
             .committed_plan
             .map(|plan| plan.read_entry_skill((conn, config), &self.coordinates, node))
             .transpose()?;
+        let sequence = if is_native_sequence(&definition, node, entry_skill.as_ref()) {
+            let (queued_task_revision, queued_step_revision) = conn.query_row(
+                "SELECT t.revision,s.revision FROM tasks t JOIN step_instances s USING(step_id,run_id)
+                 WHERE t.task_id=?1 AND s.step_id=?2 AND s.run_id=?3 AND t.state='queued' AND s.state='queued'",
+                params![self.coordinates.task.to_string(), self.coordinates.step.to_string(), self.coordinates.run.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            Some(NativeSequence {
+                definition,
+                queued_task_revision,
+                queued_step_revision,
+            })
+        } else {
+            None
+        };
         Ok(WorkerWorkflowTask {
             coordinates: self.coordinates,
             inputs,
             entry_skill,
+            sequence,
         })
     }
 
@@ -345,6 +427,38 @@ impl WorkflowTaskBinding {
         let source = std::str::from_utf8(&bytes).map_err(|_| unavailable())?;
         from_json_str_strict(source).map_err(|_| unavailable())
     }
+}
+
+fn is_native_sequence(definition: &Value, node: &Value, skill: Option<&WorkerEntrySkill>) -> bool {
+    let Some([child]) = definition
+        .pointer("/body/steps")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+    else {
+        return false;
+    };
+    if definition.pointer("/body/kind").and_then(Value::as_str) != Some("sequence")
+        || child != node
+        || node.get("task_type").and_then(Value::as_str) != Some("execute_skill")
+        || node.get("max_attempts").and_then(Value::as_u64) != Some(1)
+    {
+        return false;
+    }
+    let Some(skill) = skill.and_then(|skill| serde_json::from_slice::<Value>(skill.bytes()).ok())
+    else {
+        return false;
+    };
+    skill.get("schema_version").and_then(Value::as_str) == Some("unleash.skill.v2")
+        && skill.get("native_executor")
+            == Some(&serde_json::json!({"kind":"json_sha256","version":1}))
+        && skill
+            .pointer("/contract/rules")
+            .and_then(Value::as_array)
+            .is_some_and(|rules| {
+                rules
+                    .iter()
+                    .any(|rule| rule.get("phase").and_then(Value::as_str) == Some("completion"))
+            })
 }
 
 pub(super) fn read_binding(

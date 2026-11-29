@@ -35,6 +35,8 @@ use unleash_store::{
 
 use crate::workflow_validation_catalogue::{local_contract_rules, matches_local_contract_profile};
 
+mod sequence;
+
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Result of one invocation-worker scheduling turn.
@@ -295,7 +297,7 @@ impl RunningInvocationWorker {
     pub(crate) async fn collect_output_until_shutdown(
         &mut self,
         shutdown: impl Future<Output = ()>,
-    ) -> Result<Option<Sha256Digest>, WorkerLaunchError> {
+    ) -> Result<Option<(EventCursor, Sha256Digest)>, WorkerLaunchError> {
         let store = self
             .store
             .upgrade()
@@ -326,7 +328,11 @@ impl RunningInvocationWorker {
             let preparation = self.pending.preparation.clone();
             let attempt_id = preparation.attempt_id;
             let start = self.start_cursor;
-            let _ = tokio::task::spawn_blocking(move || {
+            let sequence = self.acknowledgement.wire_version == WorkerWireVersion::V4
+                && preparation
+                    .workflow_task()
+                    .is_some_and(|task| task.native_sequence_definition().is_some());
+            let verdict = tokio::task::spawn_blocking(move || {
                 store.record_invocation_output_contract_verdict(
                     &preparation,
                     (start, identity),
@@ -349,8 +355,11 @@ impl RunningInvocationWorker {
             .await
             .map_err(|_| WorkerLaunchError::OutputPersistence)?
             .map_err(WorkerLaunchError::OutputContractEvidence)?;
+            if sequence {
+                return Ok(verdict.map(|cursor| (cursor, digest)));
+            }
         }
-        Ok(candidate)
+        Ok(None)
     }
 
     /// Close the current worker's controller and journal reconciliation for the
@@ -359,6 +368,15 @@ impl RunningInvocationWorker {
     /// # Errors
     /// Returns an error if the exit or the reconciliation write cannot be established.
     pub async fn close(self) -> Result<(), WorkerLaunchError> {
+        self.close_with_completion(None).await
+    }
+
+    /// A refused completion keeps its lease and slot in reconciliation. Once that write
+    /// is durable, the supervisor can accept another worker after a confirmed normal exit.
+    pub(crate) async fn close_with_completion(
+        self,
+        completion: Option<(EventCursor, Sha256Digest)>,
+    ) -> Result<(), WorkerLaunchError> {
         let Self {
             mut pending,
             start_cursor,
@@ -373,6 +391,40 @@ impl RunningInvocationWorker {
         let store = store
             .upgrade()
             .ok_or(WorkerLaunchError::ContinuationNotRecorded { start_cursor })?;
+        if let Some(completion) = completion
+            && let Ok(status) = &exit
+            && status.success()
+        {
+            let exit = *status;
+            let store = Arc::clone(&store);
+            let preparation = preparation.clone();
+            let attempt_id = preparation.attempt_id;
+            let identity = identity.clone();
+            let committed = tokio::task::spawn_blocking(move || {
+                store.finish_native_sequence(
+                    preparation,
+                    (start_cursor, identity),
+                    completion,
+                    exit,
+                    sequence::evaluate_done,
+                )
+            })
+            .await;
+            match committed {
+                Ok(Ok(_)) => return Ok(()),
+                Ok(Err(error)) => tracing::warn!(
+                    %attempt_id,
+                    code = %error.error_code(),
+                    reason = ?error.reason_code(),
+                    "Native sequence completion refused, reconciling the attempt"
+                ),
+                Err(error) => tracing::warn!(
+                    %attempt_id,
+                    cancelled = error.is_cancelled(),
+                    "Native sequence completion task did not return, reconciling the attempt"
+                ),
+            }
+        }
         let process_exit_observed = exit.is_ok();
         let written = tokio::task::spawn_blocking(move || {
             let result = store.record_invocation_worker_channel_closed(
@@ -853,5 +905,7 @@ fn output_contract_unavailable() -> StoreError {
     StoreError::EvidenceUnavailable("pinned worker output contract unavailable".into())
 }
 
+#[cfg(test)]
+pub(crate) use tests::prepare_native_sequence_admission;
 #[cfg(test)]
 mod tests;

@@ -320,14 +320,20 @@ async fn run_worker(
         Err(error) => return report_start_error(report, error),
     };
     report(Ok((worker.start_cursor(), identity)));
-    if let Err(error) = worker
+    let completion = match worker
         .collect_output_until_shutdown(wait_for_drain(&mut draining))
         .await
     {
-        tracing::warn!(%error, "Collecting worker output candidate failed");
+        Ok(completion) => completion,
+        Err(error) => {
+            tracing::warn!(%error, "Collecting worker output candidate failed");
+            None
+        }
+    };
+    if completion.is_none() {
+        wait_for_drain(&mut draining).await;
     }
-    wait_for_drain(&mut draining).await;
-    let closed = worker.close().await;
+    let closed = worker.close_with_completion(completion).await;
     drop(store);
     closed
 }
@@ -356,6 +362,162 @@ fn report_start_error(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::worker_launch::prepare_native_sequence_admission;
+    use crate::worker_shutdown_tests::{
+        admission_fixture::POOL,
+        worker_admission_fixture::{admit_worker_fixture, worker_test_executable},
+    };
+    use unleash_domain::{AttemptId, Sha256Digest, StepId};
+    use unleash_platform::{ProcessVerification, verify_process_identity};
+    use unleash_store::WriteCriticality;
+    use unleash_testkit::local_test_dir;
+
+    #[test]
+    #[ignore = "requires the packaged Rust worker via UNLEASH_TEST_AGENT_WORKER_BIN"]
+    fn t_f008_006_reconciled_completion_keeps_an_independent_worker_available() {
+        let directory = local_test_dir("native-sequence-reconciled").unwrap();
+        let executable = worker_test_executable();
+        let (fixture, first) = prepare_native_sequence_admission(directory.path());
+        let store = Arc::new(fixture.store);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let pending = runtime
+            .block_on(prepare_invocation_worker(
+                Arc::clone(&store),
+                first.clone(),
+                &executable,
+            ))
+            .unwrap();
+        let identity = pending.identity().clone();
+        let step = pending.preparation().workflow_task().unwrap().step_id();
+        let attempt = first.attempt_id.unwrap();
+        let mut worker = runtime
+            .block_on(pending.activate(Arc::clone(&store)))
+            .unwrap();
+        let start = worker.start_cursor();
+        let completion = runtime
+            .block_on(worker.collect_output_until_shutdown(std::future::pending()))
+            .unwrap()
+            .expect("pinned completion verdict for the native sequence");
+        advance_step_after_pass(&store, step, attempt, completion);
+
+        let workers = ManagedWorkers::default();
+        let first_close = runtime.block_on(async {
+            let mut tasks = workers.0.lock().await;
+            tasks
+                .tasks
+                .spawn(worker.close_with_completion(Some(completion)));
+            let joined = tasks.tasks.join_next().await.unwrap();
+            let first_close = format!("{joined:?}");
+            tasks.record(joined);
+            first_close
+        });
+        assert_eq!(
+            verify_process_identity(&identity).unwrap(),
+            ProcessVerification::Exited
+        );
+        assert_reconciled_native_attempt(&store, &first, start);
+        let (second, _) = admit_worker_fixture(&store);
+        assert_ne!(first.unit, second.unit);
+        assert_ne!(first.reservation_id, second.reservation_id);
+        assert_eq!(
+            store.execution_pool_state(POOL).unwrap().current_occupation,
+            2
+        );
+        let (drain, draining) = watch::channel(false);
+        let started =
+            runtime.block_on(workers.start(Arc::clone(&store), second, &executable, draining));
+        drain.send_replace(true);
+        let clean = runtime.block_on(workers.close_and_wait());
+        Arc::into_inner(store).unwrap().shutdown().unwrap();
+        assert!(
+            started.is_ok(),
+            "independent worker start {started:?} after first worker closure {first_close}"
+        );
+        assert!(clean, "both local workers must have confirmed cleanup");
+    }
+
+    fn advance_step_after_pass(
+        store: &UnleashStore,
+        step: StepId,
+        attempt: AttemptId,
+        (verdict, output): (EventCursor, Sha256Digest),
+    ) {
+        let (steps, tasks) = store
+            .execute_in_writer_tx(WriteCriticality::Normal, move |tx, _| {
+                let steps = tx.execute(
+                    "UPDATE step_instances SET state='waiting_evidence',revision=revision+1
+                     WHERE step_id=?1 AND state='running' AND EXISTS(
+                       SELECT 1 FROM events v WHERE v.stream_id=?2 AND v.sequence=?3
+                       AND v.aggregate_id=step_instances.run_id AND v.event_type='ContractEvaluated'
+                       AND json_extract(v.payload_json,'$.phase')='completion'
+                       AND json_extract(v.payload_json,'$.verdict')='pass'
+                       AND json_extract(v.payload_json,'$.attempt_id')=?4
+                       AND json_extract(v.payload_json,'$.output_sha256')=?5)",
+                    rusqlite::params![
+                        step.to_string(),
+                        verdict.stream_id.to_string(),
+                        i64::try_from(verdict.sequence.as_u64()).unwrap(),
+                        attempt.to_string(),
+                        output.to_string(),
+                    ],
+                )?;
+                let tasks = tx.execute(
+                    "UPDATE tasks SET state='waiting_evidence',revision=revision+1
+                     WHERE step_id=?1 AND state='running'",
+                    [step.to_string()],
+                )?;
+                Ok((steps, tasks))
+            })
+            .unwrap();
+        assert_eq!(
+            (steps, tasks),
+            (1, 1),
+            "advance the step and its task after their own passing verdict"
+        );
+    }
+
+    fn assert_reconciled_native_attempt(
+        store: &UnleashStore,
+        first: &AdmissionCommit,
+        start: EventCursor,
+    ) {
+        let held = store
+            .read_snapshot(|db, _| {
+                Ok(db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM invocations i
+                     JOIN invocation_attempts a USING(invocation_id)
+                     JOIN execution_reservation_owners o USING(invocation_id,attempt_id)
+                     JOIN capacity_reservations c USING(reservation_id)
+                     JOIN step_instances s ON s.step_id=i.step_id AND s.state='waiting_evidence'
+                     JOIN tasks t ON t.task_id=i.task_id AND t.state='waiting_evidence'
+                     JOIN events e ON e.aggregate_id=i.invocation_id AND e.stream_id=?5
+                     JOIN resource_leases l ON l.lease_id=json_extract(e.payload_json,'$.lease_id')
+                     WHERE i.invocation_id=?1 AND a.attempt_id=?2 AND c.reservation_id=?3 AND l.lease_id=?4
+                     AND i.state='reconciling' AND a.state='reconciling' AND c.state='held' AND l.state='held'
+                     AND e.event_type='InvocationReconciling' AND json_extract(e.payload_json,'$.attempt_id')=a.attempt_id
+                     AND json_extract(e.payload_json,'$.reservation_id')=c.reservation_id
+                     AND json_extract(e.payload_json,'$.start_sequence')=?6
+                     AND json_extract(e.payload_json,'$.process_exit_observed')=1)",
+                    rusqlite::params![
+                        first.unit.id().to_string(),
+                        first.attempt_id.unwrap().to_string(),
+                        first.reservation_id.to_string(),
+                        first.lease.lease_id.to_string(),
+                        start.stream_id.to_string(),
+                        i64::try_from(start.sequence.as_u64()).unwrap(),
+                    ],
+                    |row| row.get::<_, bool>(0),
+                )?)
+            })
+            .unwrap();
+        assert!(
+            held,
+            "the reconciled attempt must retain its lease and slot after its observed exit"
+        );
+    }
 
     #[tokio::test]
     async fn timing_out_drain_does_not_discard_an_owned_task() {
