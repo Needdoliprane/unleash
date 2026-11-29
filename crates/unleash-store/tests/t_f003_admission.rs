@@ -125,19 +125,21 @@ fn t_f003_003_fifty_mixed_units_fill_the_pool_and_the_fifty_first_is_refused() {
     observe(&store, object);
     let snapshot = store.execution_admission_snapshot(POOL).unwrap();
     let fifty_first = spare.first().copied().unwrap();
-    assert!(matches!(
-        store.commit_execution_admission(POOL, snapshot.token, |_| Ok(proposal(unit(fifty_first)))),
-        Err(StoreError::CapacityBlocked(_))
-    ));
+    let refused = store.commit_execution_admission(POOL, snapshot.token, move |_| {
+        Ok(proposal(unit(fifty_first)))
+    });
+    assert!(matches!(refused, Err(StoreError::CapacityBlocked(_))));
     let full = store.execution_pool_state(POOL).unwrap();
     assert_eq!(full.current_occupation, 50);
     // Fifty-one is not a setting: the request is refused and the pool stays as it was.
-    assert!(store
-        .configure_execution_pool(ExecutionPoolParams {
-            requested_limit: 51,
-            ..ExecutionPoolParams::default()
-        })
-        .is_err());
+    assert!(
+        store
+            .configure_execution_pool(ExecutionPoolParams {
+                requested_limit: 51,
+                ..ExecutionPoolParams::default()
+            })
+            .is_err()
+    );
     let unchanged = store.execution_pool_state(POOL).unwrap();
     assert_eq!(
         (

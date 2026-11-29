@@ -54,7 +54,7 @@ fn configure_priced_profile(store: &UnleashStore, caller: &CallerAuthority, proj
             store,
             preparation,
             caller.clone(),
-            0xf012_b1,
+            0xf012_00b1,
         ))
         .unwrap();
 }
@@ -81,7 +81,7 @@ fn prepare_priced_probe(
             limits: limits.clone(),
             expires_at_ms: TimestampMs::new(30_000),
         }),
-        0xf012_b2,
+        0xf012_00b2,
         Revision::INITIAL,
     );
     let request = TestProviderProfilePayload::try_new(
@@ -94,7 +94,7 @@ fn prepare_priced_probe(
         mandate.to_string(),
     )
     .unwrap();
-    let probe = ProviderProbeId::from_u128(0xf012_b3);
+    let probe = ProviderProbeId::from_u128(0xf012_00b3);
     let command =
         generation_fixture::generation_envelope(store, caller, probe, Some(project), &request);
     store
@@ -121,7 +121,7 @@ fn t_f012_006_generation_budget_matches_the_pinned_price_and_all_accounts() {
         .register_principal("profile-user", "user", caller.actor_id.as_str())
         .unwrap();
     let pool = generation_fixture::initialize_pool(&store, &caller);
-    let project = ProjectId::from_u128(0xf012_b0);
+    let project = ProjectId::from_u128(0xf012_00b0);
     store
         .execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
             tx.execute(
@@ -139,8 +139,8 @@ fn t_f012_006_generation_budget_matches_the_pinned_price_and_all_accounts() {
     let waiting = store.execution_admission_snapshot(pool).unwrap();
     assert!(waiting.queued.is_empty());
     assert!(waiting.active.is_empty());
-    let global = AccountId::from_u128(0xf012_b4);
-    let scoped = AccountId::from_u128(0xf012_b5);
+    let global = AccountId::from_u128(0xf012_00b4);
+    let scoped = AccountId::from_u128(0xf012_00b5);
     store
         .upsert_budget_account(global, BudgetScopeType::Global, "global", "USD", allowance)
         .unwrap();
@@ -264,13 +264,9 @@ fn assert_waiting(store: &UnleashStore, pool: PoolId) {
 /// Priced remote preparation of one probe, waiting for a placement.
 fn priced_bench(
     allowance: MicrosAmount,
-) -> (
-    UnleashStore,
-    PreparedProviderProbe,
-    impl std::fmt::Debug,
-) {
+) -> (UnleashStore, PreparedProviderProbe, impl std::fmt::Debug) {
     let (store, caller, pool, directory) = open_bench("f012-configured-probe-budget");
-    let project = ProjectId::from_u128(0xf012_b0);
+    let project = ProjectId::from_u128(0xf012_00b0);
     insert_project(&store, project);
     configure_priced_profile(&store, &caller, project);
     let record = prepare_priced_probe(&store, &caller, project, allowance);
@@ -281,7 +277,7 @@ fn priced_bench(
 /// Configured local profile (`pricing=none_local`), exact local mandate, one prepared probe.
 fn local_bench() -> (UnleashStore, PreparedProviderProbe, impl std::fmt::Debug) {
     let (store, caller, pool, directory) = open_bench("f012-local-probe-budget");
-    let project = ProjectId::from_u128(0xf012_a0);
+    let project = ProjectId::from_u128(0xf012_00a0);
     insert_project(&store, project);
     let profile = generation_fixture::managed_profile(
         &store,
@@ -294,7 +290,7 @@ fn local_bench() -> (UnleashStore, PreparedProviderProbe, impl std::fmt::Debug) 
             &store,
             profile,
             caller.clone(),
-            0xf012_a1,
+            0xf012_00a1,
         ))
         .unwrap();
     let limits = ProviderTestLimits::new(1_000, 1, 1, MicrosAmount::ZERO);
@@ -312,7 +308,7 @@ fn local_bench() -> (UnleashStore, PreparedProviderProbe, impl std::fmt::Debug) 
             limits: limits.clone(),
             expires_at_ms: TimestampMs::new(30_000),
         }),
-        0xf012_a2,
+        0xf012_00a2,
         Revision::INITIAL,
     );
     let request = TestProviderProfilePayload::try_new(
@@ -325,7 +321,7 @@ fn local_bench() -> (UnleashStore, PreparedProviderProbe, impl std::fmt::Debug) 
         mandate.to_string(),
     )
     .unwrap();
-    let probe = ProviderProbeId::from_u128(0xf012_a3);
+    let probe = ProviderProbeId::from_u128(0xf012_00a3);
     let command =
         generation_fixture::generation_envelope(&store, &caller, probe, Some(project), &request);
     store
@@ -383,9 +379,11 @@ fn check(
     budgets: &[BudgetReservationRequest],
 ) -> Result<(), StoreError> {
     let budgets = budgets.to_vec();
-    store.execute_in_writer_tx(WriteCriticality::Normal, move |tx, _| {
-        validate_admission_budgets(tx, probe, &budgets)
-    })?
+    store
+        .execute_in_writer_tx(WriteCriticality::Normal, move |tx, _| {
+            validate_admission_budgets(tx, probe, &budgets)
+        })
+        .and_then(std::convert::identity)
 }
 
 /// Validates then reserves inside one writer transaction, as the admission port does.
@@ -396,10 +394,12 @@ fn reserve_on_writer(
 ) -> Result<(), StoreError> {
     let request = request.clone();
     let ids = Arc::clone(&store.config().id_generator);
-    store.execute_in_writer_tx(WriteCriticality::Normal, move |tx, _| {
-        validate_admission_budgets(tx, probe, std::slice::from_ref(&request))?;
-        tx_reserve_budgets(tx, ids.as_ref(), &request)
-    })?
+    store
+        .execute_in_writer_tx(WriteCriticality::Normal, move |tx, _| {
+            validate_admission_budgets(tx, probe, std::slice::from_ref(&request))?;
+            tx_reserve_budgets(tx, ids.as_ref(), &request)
+        })
+        .and_then(std::convert::identity)
 }
 
 /// Budget reservations, capacity reservations and dispatches engaged so far.
@@ -426,10 +426,7 @@ fn set_spent(store: &UnleashStore, account: AccountId, spent: MicrosAmount) {
         .execute_in_writer_tx(WriteCriticality::Normal, move |tx, _| {
             tx.execute(
                 "UPDATE budget_accounts SET spent_micros=?2 WHERE account_id=?1",
-                rusqlite::params![
-                    account.to_string(),
-                    i64::try_from(spent.as_u64()).unwrap()
-                ],
+                rusqlite::params![account.to_string(), i64::try_from(spent.as_u64()).unwrap()],
             )?;
             Ok(())
         })
@@ -495,14 +492,14 @@ fn t_f012_006_generation_budget_refuses_every_divergence_from_the_frozen_price()
     let project = record.context.project_id.unwrap();
     let global = account(
         &store,
-        0xf012_c1,
+        0xf012_00c1,
         BudgetScopeType::Global,
         "global",
         allowance,
     );
     let scoped = account(
         &store,
-        0xf012_c2,
+        0xf012_00c2,
         BudgetScopeType::Project,
         &project.to_string(),
         allowance,
@@ -511,7 +508,7 @@ fn t_f012_006_generation_budget_refuses_every_divergence_from_the_frozen_price()
     check(&store, probe, std::slice::from_ref(&exact)).unwrap();
     let mut proposals = Vec::new();
     let mut other = exact.clone();
-    other.action_id = ActionId::from_u128(0xf012_c3);
+    other.action_id = ActionId::from_u128(0xf012_00c3);
     proposals.push(other);
     let mut other = exact.clone();
     other.model_id = "another-model".to_owned();
@@ -578,33 +575,37 @@ fn t_f012_006_generation_budget_equals_the_applicable_accounts_exactly() {
     let provider = record.context.profile.provider_id.clone();
     let global = account(
         &store,
-        0xf012_d1,
+        0xf012_00d1,
         BudgetScopeType::Global,
         "global",
         allowance,
     );
     let scoped = account(
         &store,
-        0xf012_d2,
+        0xf012_00d2,
         BudgetScopeType::Project,
         &project.to_string(),
         allowance,
     );
     let per_provider = account(
         &store,
-        0xf012_d3,
+        0xf012_00d3,
         BudgetScopeType::Provider,
         &provider,
         allowance,
     );
     let foreign = account(
         &store,
-        0xf012_d4,
+        0xf012_00d4,
         BudgetScopeType::Project,
         "00000000-0000-0000-0000-00000000ff01",
         allowance,
     );
-    let applicable = [(global, allowance), (scoped, allowance), (per_provider, allowance)];
+    let applicable = [
+        (global, allowance),
+        (scoped, allowance),
+        (per_provider, allowance),
+    ];
     // L'ensemble exact, dans n'importe quel ordre.
     check(&store, probe, &[frozen(&record, applicable)]).unwrap();
     check(
@@ -612,15 +613,16 @@ fn t_f012_006_generation_budget_equals_the_applicable_accounts_exactly() {
         probe,
         &[frozen(
             &record,
-            [(per_provider, allowance), (scoped, allowance), (global, allowance)],
+            [
+                (per_provider, allowance),
+                (scoped, allowance),
+                (global, allowance),
+            ],
         )],
     )
     .unwrap();
-    let refused = divergent_account_sets(
-        &record,
-        [global, scoped, per_provider, foreign],
-        allowance,
-    );
+    let refused =
+        divergent_account_sets(&record, [global, scoped, per_provider, foreign], allowance);
     for proposal in &refused {
         let outcome = check(&store, probe, std::slice::from_ref(proposal));
         assert!(
@@ -633,7 +635,7 @@ fn t_f012_006_generation_budget_equals_the_applicable_accounts_exactly() {
     let (bare, bare_record, _bare_directory) = priced_bench(allowance);
     let bare_global = account(
         &bare,
-        0xf012_d5,
+        0xf012_00d5,
         BudgetScopeType::Global,
         "global",
         allowance,
@@ -658,14 +660,14 @@ fn t_f012_006_generation_budget_failure_reserves_nothing_on_any_account() {
     let project = record.context.project_id.unwrap();
     let global = account(
         &store,
-        0xf012_e1,
+        0xf012_00e1,
         BudgetScopeType::Global,
         "global",
         allowance,
     );
     let short = account(
         &store,
-        0xf012_e2,
+        0xf012_00e2,
         BudgetScopeType::Project,
         &project.to_string(),
         MicrosAmount::new(allowance.as_u64() - 1),
@@ -734,21 +736,21 @@ fn t_f012_006_local_configured_probe_is_admitted_at_zero_cost() {
     let at_limit = MicrosAmount::new(100);
     let global = account(
         &store,
-        0xf012_f1,
+        0xf012_00f1,
         BudgetScopeType::Global,
         "global",
         at_limit,
     );
     let scoped = account(
         &store,
-        0xf012_f2,
+        0xf012_00f2,
         BudgetScopeType::Project,
         &project.to_string(),
         at_limit,
     );
     let per_provider = account(
         &store,
-        0xf012_f3,
+        0xf012_00f3,
         BudgetScopeType::Provider,
         &record.context.profile.provider_id,
         at_limit,
@@ -775,17 +777,17 @@ fn t_f012_006_local_configured_probe_refuses_an_account_already_beyond_its_limit
     let probe = record.context.probe_id;
     let project = record.context.project_id.unwrap();
     let limit = MicrosAmount::new(1);
-    let global = account(&store, 0xf012_f6, BudgetScopeType::Global, "global", limit);
+    let global = account(&store, 0xf012_00f6, BudgetScopeType::Global, "global", limit);
     let scoped = account(
         &store,
-        0xf012_f7,
+        0xf012_00f7,
         BudgetScopeType::Project,
         &project.to_string(),
         limit,
     );
     let per_provider = account(
         &store,
-        0xf012_f8,
+        0xf012_00f8,
         BudgetScopeType::Provider,
         &record.context.profile.provider_id,
         limit,

@@ -93,7 +93,9 @@ pub(super) fn seed_admission_probes(store: &UnleashStore, project: ProjectId) {
         let record = store.inspect_provider_probe(id).unwrap().unwrap();
         let mut fact = generation::generation_placement_observation(store, &record);
         // Separate servers make the shared pool, rather than a provider slot, the bound.
-        fact["server"]["process_id"] = serde_json::json!(number);
+        *fact
+            .pointer_mut("/server/process_id")
+            .unwrap() = serde_json::json!(number);
         store
             .adopt_provider_generation_placement(
                 &command,

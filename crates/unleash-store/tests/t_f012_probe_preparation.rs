@@ -39,9 +39,7 @@ use uuid::Uuid;
 )]
 #[path = "support/provider_probe_generation_fixture.rs"]
 mod generation_fixture;
-use generation_fixture::{
-    OBSERVER, PROFILE, actor, local_generation_envelope, publish,
-};
+use generation_fixture::{OBSERVER, PROFILE, actor, local_generation_envelope, publish};
 
 const PROBE: ProviderProbeId = ProviderProbeId::from_u128(1001);
 
@@ -64,12 +62,7 @@ fn mandate(store: &UnleashStore, caller: &CallerAuthority) -> ReceiptId {
 fn fixture(
     cutpoints: Arc<dyn CutpointObserver>,
     project: Option<ProjectId>,
-) -> (
-    UnleashStore,
-    StoreConfig,
-    PoolId,
-    impl std::fmt::Debug,
-) {
+) -> (UnleashStore, StoreConfig, PoolId, impl std::fmt::Debug) {
     let directory = local_test_dir("f012-probe-preparation").unwrap();
     let mut config = StoreConfig::new(directory.path());
     config.clock = Arc::new(ManualClock::new(0));
@@ -82,9 +75,7 @@ fn fixture(
         ("probe-observer", "system", "system:probe-observer"),
         (OBSERVER, "system", OBSERVER),
     ] {
-        store
-            .register_principal(principal, kind, subject)
-            .unwrap();
+        store.register_principal(principal, kind, subject).unwrap();
     }
     let pool = generation_fixture::initialize_pool(&store, &caller());
     if let Some(project) = project {
@@ -168,10 +159,7 @@ fn set_spent(store: &UnleashStore, account: AccountId, spent: u64) {
         .execute_in_writer_tx(WriteCriticality::Critical, move |tx, _| {
             tx.execute(
                 "UPDATE budget_accounts SET spent_micros=?2 WHERE account_id=?1",
-                rusqlite::params![
-                    account.to_string(),
-                    i64::try_from(spent).unwrap()
-                ],
+                rusqlite::params![account.to_string(), i64::try_from(spent).unwrap()],
             )?;
             Ok(())
         })
@@ -589,11 +577,7 @@ fn t_f012_006_probe_budget_and_capacity_exist_only_after_the_v008_writer_port() 
     place(&store, &caller, &command, &record);
     let ready = store.execution_admission_snapshot(pool).unwrap();
     let unit = AdmissionUnit::Probe(PROBE);
-    let available = ready
-        .queued
-        .iter()
-        .find(|row| row.unit == unit)
-        .unwrap();
+    let available = ready.queued.iter().find(|row| row.unit == unit).unwrap();
     assert!(available.eligibility_evidence.is_some());
     // Le coût figé d'une sonde locale est nul : une proposition tarifée diverge et ne réserve rien.
     let priced = proposal(&record, account, MicrosAmount::new(100_000));
@@ -678,8 +662,7 @@ fn t_f012_009_changed_profile_cannot_become_a_new_admission() {
 #[test]
 fn t_f012_006_omitted_exhausted_project_account_never_bypasses_the_budget() {
     let project = ProjectId::from_u128(91);
-    let (store, _config, pool, _directory) =
-        fixture(Arc::new(NoopCutpointObserver), Some(project));
+    let (store, _config, pool, _directory) = fixture(Arc::new(NoopCutpointObserver), Some(project));
     let caller = caller();
     let grant = ProviderProbeMandateChange::Issue(ProviderProbeMandateIssue {
         principal_id: ActorId::new("profile-user").unwrap(),
@@ -725,11 +708,7 @@ fn t_f012_006_omitted_exhausted_project_account_never_bypasses_the_budget() {
     let unit = AdmissionUnit::Probe(PROBE);
     place(&store, &caller, &command, &record);
     let waiting = store.execution_admission_snapshot(pool).unwrap();
-    let candidate = waiting
-        .queued
-        .iter()
-        .find(|row| row.unit == unit)
-        .unwrap();
+    let candidate = waiting.queued.iter().find(|row| row.unit == unit).unwrap();
     assert!(
         candidate.eligibility_evidence.is_none(),
         "all applicable accounts apply, including an exhausted project"
@@ -747,16 +726,12 @@ fn t_f012_006_omitted_exhausted_project_account_never_bypasses_the_budget() {
     set_spent(&store, project_account, 0);
     place(&store, &caller, &command, &record);
     let ready = store.execution_admission_snapshot(pool).unwrap();
-    let available = ready
-        .queued
-        .iter()
-        .find(|row| row.unit == unit)
-        .unwrap();
+    let available = ready.queued.iter().find(|row| row.unit == unit).unwrap();
     assert!(available.eligibility_evidence.is_some());
     let admitted = store.commit_execution_admission(pool, ready.token, move |_| {
         Ok(zero_cost(unit, Some(project)))
     });
-    assert!(matches!(admitted, AdmissionOutcome::Admitted(_)));
+    assert!(matches!(admitted, Ok(AdmissionOutcome::Admitted(_))));
     assert_eq!(counts(&store), (1, 1, 1, 1, 1, 0));
     for account in [global, project_account] {
         assert_eq!(
@@ -816,7 +791,10 @@ fn t_f012_006_local_unpriced_probe_cannot_skip_an_existing_budget_overrun() {
     let caller = caller();
     let mandate = mandate(&store, &caller);
     let (command, record) = prepare(&store, &caller, None, mandate, PROBE);
-    assert_eq!(record.context.profile.declared_locality, DataLocality::LocalOnly);
+    assert_eq!(
+        record.context.profile.declared_locality,
+        DataLocality::LocalOnly
+    );
     assert_eq!(record.context.profile.price_valid_until_ms, None);
     assert_eq!(
         record.context.preparation.limits.max_cost_usd_micros,
@@ -836,11 +814,7 @@ fn t_f012_006_local_unpriced_probe_cannot_skip_an_existing_budget_overrun() {
     let unit = AdmissionUnit::Probe(PROBE);
     place(&store, &caller, &command, &record);
     let waiting = store.execution_admission_snapshot(pool).unwrap();
-    let candidate = waiting
-        .queued
-        .iter()
-        .find(|row| row.unit == unit)
-        .unwrap();
+    let candidate = waiting.queued.iter().find(|row| row.unit == unit).unwrap();
     assert!(
         candidate.eligibility_evidence.is_none(),
         "an overrun account withholds eligibility"
@@ -857,11 +831,7 @@ fn t_f012_006_local_unpriced_probe_cannot_skip_an_existing_budget_overrun() {
     set_spent(&store, account, 1);
     place(&store, &caller, &command, &record);
     let ready = store.execution_admission_snapshot(pool).unwrap();
-    let available = ready
-        .queued
-        .iter()
-        .find(|row| row.unit == unit)
-        .unwrap();
+    let available = ready.queued.iter().find(|row| row.unit == unit).unwrap();
     assert!(available.eligibility_evidence.is_some());
     assert!(matches!(
         store
@@ -891,10 +861,7 @@ fn t_f012_018_wrong_authority_owner_and_forbidden_source_never_materialize() {
         "exact-model",
         31,
     );
-    if let CommandMutation::PrepareProviderProbe {
-        preparation, ..
-    } = &mut forbidden.mutation
-    {
+    if let CommandMutation::PrepareProviderProbe { preparation, .. } = &mut forbidden.mutation {
         preparation.model_policy = ModelPolicy::Forbidden;
         preparation.mandate_ref = mandate.to_string();
     }
@@ -921,28 +888,32 @@ fn t_f012_018_wrong_authority_owner_and_forbidden_source_never_materialize() {
     let record = store.inspect_provider_probe(PROBE).unwrap().unwrap();
     let other = ActorId::new("other-principal").unwrap();
     // Le port authentifié refuse l'intention d'un autre propriétaire sans rien matérialiser.
-    let wrong = store.commit_provider_generation_authorizing(&command, &caller, move |record, isolation| {
-        let mut request = generation_fixture::first_phase(record, isolation)?;
-        let BrokerPhase::Authorizing { intent } = &mut request.phase else {
-            return Err(StoreError::InvalidArgument {
-                reason: None,
-                message: "fixture intent".to_owned(),
-            });
-        };
-        intent.principal_id = other.clone();
-        intent.origin = ActionOrigin::ControlPlane {
-            control_principal_id: other.clone(),
-        };
-        intent
-            .manifest
-            .get_mut("subject")
-            .unwrap()
-            .as_object_mut()
-            .unwrap()
-            .insert("principal_id".to_owned(), json!(other.as_str()));
-        intent.intent_digest = canonical_sha256(&intent.manifest)?;
-        Ok(request)
-    });
+    let wrong = store.commit_provider_generation_authorizing(
+        &command,
+        &caller,
+        move |record, isolation| {
+            let mut request = generation_fixture::first_phase(record, isolation)?;
+            let BrokerPhase::Authorizing { intent } = &mut request.phase else {
+                return Err(StoreError::InvalidArgument {
+                    reason: None,
+                    message: "fixture intent".to_owned(),
+                });
+            };
+            intent.principal_id = other.clone();
+            intent.origin = ActionOrigin::ControlPlane {
+                control_principal_id: other.clone(),
+            };
+            intent
+                .manifest
+                .get_mut("subject")
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
+                .insert("principal_id".to_owned(), json!(other.as_str()));
+            intent.intent_digest = canonical_sha256(&intent.manifest)?;
+            Ok(request)
+        },
+    );
     assert!(
         matches!(&wrong, Err(StoreError::InvalidArgument { message, .. }) if message.contains("intention probe divergente")),
         "{wrong:?}"
@@ -1018,9 +989,7 @@ fn t_f012_009_wire_profile_and_resolved_preparation_must_agree() {
     );
     assert_eq!(counts(&store), (0, 0, 0, 0, 0, 0));
     let mut wrong = local_generation_envelope(&store, &caller, PROBE, mandate);
-    wrong
-        .payload
-        .insert("profile_version".to_owned(), json!(2));
+    wrong.payload.insert("profile_version".to_owned(), json!(2));
     assert!(
         store
             .commit_provider_generation_preparation(&wrong, &caller)
