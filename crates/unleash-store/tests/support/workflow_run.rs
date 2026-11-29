@@ -9,7 +9,7 @@ pub(crate) mod workflow_task;
 
 use serde_json::{Value, json};
 use unleash_domain::{ActorId, AgentLevel, ProjectId, Revision, RunId, Sha256Digest};
-use unleash_protocol::{CommandEnvelope, canonicalize_to_vec};
+use unleash_protocol::{CommandEnvelope, canonical_sha256, canonicalize_to_vec};
 use unleash_store::{CallerAuthority, CallerRole, StoreConfig, UnleashStore, WriteCriticality};
 
 pub(crate) use workflow_task::Fixture;
@@ -63,8 +63,6 @@ pub(crate) fn prepare(
         "scope_manifest:1",
     );
 
-    let role_scope = json!({"kind": "project", "owner_id": project});
-    let contract_ref = json!({"id": "contract.fixture", "version": 1, "scope": role_scope});
     publish_fixture_version(
         &fixture,
         &principal,
@@ -79,28 +77,7 @@ pub(crate) fn prepare(
             &principal,
         ),
     );
-    publish_fixture_version(
-        &fixture,
-        &principal,
-        "skill",
-        "skill.fixture",
-        "skill-v1",
-        &json!({
-            "schema_version": "unleash.skill.v1", "skill_id": "skill.fixture", "version": 1,
-            "scope": role_scope, "contract_profile": contract_ref,
-        }),
-    );
-    publish_fixture_version(
-        &fixture,
-        &principal,
-        "contract",
-        "contract.fixture",
-        "contract-v1",
-        &json!({
-            "schema_version": "unleash.contract-profile.v1", "profile_id": "contract.fixture",
-            "version": 1, "scope": role_scope,
-        }),
-    );
+    publish_entry_skill_and_contract(&fixture, &principal, project);
     command.payload = serde_json::from_value(json!({
         "mission_id": fixture.mission,
         "mission_revision": 1,
@@ -115,6 +92,48 @@ pub(crate) fn prepare(
         role: CallerRole::HumanOperator,
     };
     (fixture, command, caller)
+}
+
+fn publish_entry_skill_and_contract(fixture: &Fixture, principal: &str, project: ProjectId) {
+    let input = json!({"type":"object"});
+    let output = json!({"type":"object"});
+    let rule = json!({
+        "id":"output-shape", "validator":"json_schema", "phase":"completion",
+        "severity":"required", "on_unknown":"block", "parameters":{"target":"output"}
+    });
+    let profile = json!({
+        "schema_version":"unleash.contract-profile.v1", "profile_id":"contract.fixture",
+        "version":1, "canonicalization":"RFC8785", "allowed_extension_validators":[],
+        "input_schema_sha256":canonical_sha256(&input).unwrap().hex(),
+        "output_schema_sha256":canonical_sha256(&output).unwrap().hex(),
+        "required_rules":[{"id":"output-shape", "sha256":canonical_sha256(&rule).unwrap().hex()}],
+        "execution_versions":{
+            "compiler":{"id":"workflow-compiler", "version":1},
+            "evaluator":{"id":"contract-evaluator", "version":1},
+            "validator_catalog":{"id":"validator-catalog", "version":1}
+        }
+    });
+    let skill = json!({
+        "schema_version":"unleash.skill.v1", "skill_id":"skill.fixture", "version":1,
+        "scope":{"kind":"project", "owner_id":project},
+        "name":"Check task output", "description":"Validate the shape of a task result.",
+        "instructions":"Return a JSON object.", "input_schema":input, "output_schema":output,
+        "requested_capabilities":[], "tools":[], "resources":[],
+        "acl":{"read_scopes":["project"], "requested_grants":[]},
+        "evaluation_policy":{"required_checks":["schema"], "judge_policy":"none"},
+        "contract":{"contract_id":"contract.fixture", "version":1, "rules":[rule]},
+        "provenance":{"author":principal, "source_uri":null, "license":"Apache-2.0",
+                      "discovery_receipt_id":"skill-v1-discovery", "derived_from":[]}
+    });
+    publish_fixture_version(fixture, principal, "skill", "skill.fixture", "skill-v1", &skill);
+    publish_fixture_version(
+        fixture,
+        principal,
+        "contract",
+        "contract.fixture",
+        "contract-v1",
+        &profile,
+    );
 }
 
 pub(crate) fn publish_fixture_version(
