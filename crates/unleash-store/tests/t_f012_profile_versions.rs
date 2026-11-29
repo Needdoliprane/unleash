@@ -1485,6 +1485,22 @@ fn opaque_profile_row(store: &UnleashStore) -> Vec<rusqlite::types::Value> {
         .unwrap()
 }
 
+fn historical_probe_link(
+    store: &UnleashStore,
+    probe: unleash_domain::ProviderProbeId,
+) -> (String, String, String) {
+    store
+        .read_snapshot(|conn, _| {
+            Ok(conn.query_row(
+                "SELECT profile_version_ref,principal_id,command_receipt_id
+                 FROM provider_probes WHERE probe_id=?1",
+                [probe.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?)
+        })
+        .unwrap()
+}
+
 #[test]
 fn t_f012_002_current_schema_refuses_incomplete_or_promoted_profile_metadata() {
     let directory = local_test_dir("f012-current-profile-authority").unwrap();
@@ -1599,3 +1615,69 @@ fn t_f012_002_rejects_non_uuid_generation_profile_without_effects() {
         .unwrap();
     store.shutdown().unwrap();
 }
+
+#[test]
+// T-F012-002 / AC-F012-002 / REQ-MODEL-002 : le port de commande ne crée plus de sonde liée à un
+// profil opaque (interfaces.md : « Une demande pour un UUID configuré ne peut utiliser une
+// référence historique comme substitut »). Les lignes historiques d'une telle liaison, que le
+// schéma courant admet encore, sont conservées telles quelles à la réouverture.
+fn t_f012_002_current_schema_retains_opaque_profile_and_probe_links_after_reopen() {
+    let directory = local_test_dir("f012-opaque-profile-link").unwrap();
+    let config = StoreConfig::new(directory.path());
+    let store = UnleashStore::open(config.clone()).unwrap();
+    store
+        .register_principal("profile-user", "user", "user:profile")
+        .unwrap();
+    seed_opaque_profile(&store);
+    let configured = generation_fixture::prepare(&store, 1, None, "exact-model");
+    let receipt = store
+        .commit_command(generation_fixture::request(&store, configured, 702))
+        .unwrap()
+        .receipt()
+        .receipt_id;
+    let historical = unleash_domain::ProviderProbeId::from_u128(701);
+    let daemon = store.daemon_state().unwrap();
+    store
+        .execute_in_writer_tx(WriteCriticality::Critical, move |tx, now| {
+            tx.execute(
+                "INSERT INTO provider_probes(probe_id,command_receipt_id,principal_id,profile_version_ref,context_hash,phase,state,admission_class,authority_generation,daemon_epoch,fence,revision,queued_at_ms) VALUES(?1,?2,'profile-user',?3,'historical opaque link','generation_probe','queued','work',?4,?5,0,0,?6)",
+                rusqlite::params![
+                    historical.to_string(),
+                    receipt.to_string(),
+                    OPAQUE_PROFILE_REF,
+                    daemon.authority_generation.to_string(),
+                    i64::try_from(daemon.daemon_epoch.as_u64()).unwrap(),
+                    now.as_i64()
+                ],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let before = opaque_profile_row(&store);
+    let link_before = historical_probe_link(&store, historical);
+    let counts_before = counts(&store);
+    assert_eq!(
+        link_before,
+        (
+            OPAQUE_PROFILE_REF.to_owned(),
+            "profile-user".to_owned(),
+            receipt.to_string()
+        )
+    );
+    store.shutdown().unwrap();
+    let store = UnleashStore::open(config).unwrap();
+    assert_eq!(opaque_profile_row(&store), before);
+    assert_eq!(historical_probe_link(&store, historical), link_before);
+    assert_eq!(counts(&store), counts_before);
+    // Aucun contexte : la sonde historique ne peut pas devenir une nouvelle admission.
+    assert!(store.inspect_provider_probe(historical).unwrap().is_none());
+    assert!(
+        store
+            .read_snapshot(|conn, _| {
+                Ok(!conn.prepare("PRAGMA foreign_key_check")?.exists([])?)
+            })
+            .unwrap()
+    );
+    store.shutdown().unwrap();
+}
+
