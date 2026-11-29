@@ -1980,14 +1980,14 @@
     },
     {
       "requirement_id": "REQ-PERSIST-005",
-      "requirement": "Migrations et versions de payload sont explicites ; schéma trop récent ou migration interrompue ne sont jamais ouverts en écriture ordinaire.",
+      "requirement": "Le Store crée le schéma courant sur une base vide et exige son identité à la réouverture. Toute autre forme est refusée sans modifier la base.",
       "architecture": "architecture/sqlite-design.md",
       "feature_id": "F002",
       "feature_path": "features/F002-persistence-events",
       "acceptance_id": "AC-F002-005",
       "test_id": "T-F002-005",
       "evidence_id": "EV-F002-005",
-      "evidence_expected": "Interrompre chaque migration et ouvrir avec binaire ancien ; version/checksum et refus sans écriture.",
+      "evidence_expected": "Créer le schéma complet sur base vide, engager une commande, fermer et retrouver son reçu au redémarrage. Soumettre un schéma incompatible et un schéma partiel. Comparer avant et après le refus le catalogue et le contenu de la base. Tester SQLite et tout moteur proposé à la configuration.",
       "product_test_status": "not_run"
     },
     {
@@ -4988,6 +4988,26 @@
       "source": {
         "path": "architecture/adr/ADR-20-contribution-signoff.md",
         "subject": "ADR-20"
+      },
+      "related_ids": []
+    },
+    {
+      "id": "ADR-21",
+      "status": "proposed",
+      "title": "ADR-21 — Stockage d’autorité sur un serveur MySQL",
+      "source": {
+        "path": "architecture/adr/ADR-21-mysql-persistence.md",
+        "subject": "ADR-21"
+      },
+      "related_ids": []
+    },
+    {
+      "id": "ADR-23",
+      "status": "accepted",
+      "title": "ADR-23 — Schéma de base courant avant la V1 publiable",
+      "source": {
+        "path": "architecture/adr/ADR-23-current-database-schema.md",
+        "subject": "ADR-23"
       },
       "related_ids": []
     }

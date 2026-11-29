@@ -41,7 +41,10 @@ pub(crate) use worker::{
     WorkerContinuationLoss, claim_worker_launch, commit_worker_running,
     record_worker_continuation_lost,
 };
-pub use worker::{WorkerLaunchPreparation, WorkerProcessObservation};
+pub use worker::{
+    WorkerEntrySkill, WorkerLaunchPreparation, WorkerProcessObservation, WorkerWorkflowTask,
+    WorkflowOutputContractVerdict, WorkflowOutputVerdict,
+};
 
 /// Unité réelle projetée de sa table d'origine, sans agent fictif pour un probe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -856,6 +859,41 @@ where
         });
     }
     let all_lack_inventory = inventories.apply(tx, &daemon, now, &mut snapshot)?;
+    commit_selection(
+        tx,
+        config,
+        now,
+        &daemon,
+        &snapshot,
+        all_lack_inventory,
+        decide,
+    )
+}
+
+/// Engage le tour du scheduler (REQ-AGENT-005) : les affectations observées par le tour sont
+/// contrôlées sous le writer ; une observation changée depuis la préparation du tour refuse le tour.
+pub(crate) fn commit_scheduled<F, R>(
+    tx: &Transaction<'_>,
+    config: &StoreConfig,
+    now: TimestampMs,
+    pool_id: PoolId,
+    expected: AdmissionSnapshotToken,
+    inventories: &ScheduledAssignmentInventories,
+    decide: F,
+) -> Result<(AdmissionOutcome, R), StoreError>
+where
+    F: FnOnce(&ExecutionAdmissionSnapshot) -> Result<(AdmissionDecision, R), StoreError>,
+{
+    let daemon = admission_authority(tx, config, expected)?;
+    let mut snapshot = read_snapshot(tx, config, pool_id, now)?;
+    if snapshot.token != expected {
+        return Err(StoreError::RevisionConflict {
+            current_revision: snapshot.source_revision,
+            expected_revision: expected.inputs,
+            command_id: None,
+        });
+    }
+    let all_lack_inventory = inventories.apply_scheduled(tx, &daemon, now, &mut snapshot)?;
     commit_selection(
         tx,
         config,

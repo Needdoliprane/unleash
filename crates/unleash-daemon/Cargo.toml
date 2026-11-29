@@ -15,11 +15,15 @@ path = "src/main.rs"
 [lints]
 workspace = true
 
+[features]
+mysql = ["unleash-store/mysql", "dep:sqlx"]
+
 [dependencies]
 unleash-domain.workspace = true
 unleash-protocol.workspace = true
 unleash-platform.workspace = true
 unleash-store.workspace = true
+unleash-harness.workspace = true
 unleash-model-router = { version = "0.1.0", path = "../unleash-model-router" }
 unleash-scheduler.workspace = true
 unleash-agent-worker.workspace = true
@@ -37,6 +41,7 @@ chrono.workspace = true
 clap.workspace = true
 getrandom = "0.3.4"
 zeroize.workspace = true
+sqlx = { workspace = true, optional = true }
 
 [dev-dependencies]
 unleash-cli = { version = "0.1.0", path = "../unleash-cli" }

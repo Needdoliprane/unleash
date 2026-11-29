@@ -30,6 +30,12 @@ Une tâche expose l'output conforme du skill. Une séquence exporte les outputs 
 
 Les quatre schémas ont été vérifiés comme JSON Schema Draft 2020-12 et les neuf fichiers ont été validés contre leur schéma. Une vérification de références entre fixtures, de types de tâches, de digests de profil et de bornes complète le contrôle documentaire. Le compilateur Rust, le runtime, les permissions et les effets réels restent à construire et à tester ; cette validation ne constitue pas leur acceptation.
 
+## Publication d'un workflow avec un skill natif
+
+Le catalogue du test F006 fournit `skill.publication@2` dans la portée du projet et le profil `contract.publication@2` dans la portée globale. Le bundle utilise le format `unleash.skill.v2` et l'opérateur `json_sha256` en version 1. Ses entrées sont les chaînes `change_request` et `base_snapshot`. Le tableau de ressources est vide et la sortie expose le champ `sha256`. [Bundle de la fixture](native-json-sha256-skill.json), [schéma du bundle](../schemas/skill-v2.schema.json)
+
+Le témoin IPC valide et publie le workflow. Après création du run, il compare les empreintes de la définition, du plan et des versions épinglées. Le `registry_version_id` du profil global le distingue de son homonyme dans le projet, même lorsque le numéro de version et l'empreinte coïncident. Le démarrage du worker relève du contrat de lancement. [Modèle d'exécution](../architecture/skills-contract-model.md#skill-natif-et-publication-du-workflow)
+
 ## Fixtures R3–R5 : actions et supervision
 
 [automation-reconciliation-workflow.json](automation-reconciliation-workflow.json) utilise le schéma v1.1 avec bindings vides, quatre budgets modèle nuls et une action de rapprochement. La politique forbidden interdit récursivement les tâches agentes ; elle ne prouve pas à elle seule que le driver implémenté ne contacte pas un modèle. Le catalogue et la frontière d’exécution doivent être qualifiés.

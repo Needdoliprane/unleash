@@ -18,6 +18,7 @@ mod broker_writer;
 pub mod budgets;
 pub mod commands;
 pub mod config;
+mod daemon_recovery;
 pub mod error;
 pub mod events;
 pub mod fs_sync;
@@ -27,6 +28,8 @@ pub mod leases;
 mod mission_scope;
 mod model_policy_versions;
 mod model_selection_bindings;
+#[cfg(feature = "mysql")]
+pub mod mysql;
 pub mod objects;
 pub mod policies_secrets;
 pub mod projects_settings;
@@ -51,18 +54,23 @@ mod task_assignment;
 mod task_bundle;
 pub mod terminal_allocations;
 mod workflow_activation;
+mod workflow_draft;
+mod workflow_publication;
 mod workflow_run_creation;
 mod workflow_run_plan;
 mod workflow_run_projection;
 mod workflow_run_start;
+mod workflow_validation;
+mod workflow_validation_registry;
 pub mod writer;
 
 pub use admission::{
     ActiveAdmission, AdmissionCandidate, AdmissionCommit, AdmissionDecision,
     AdmissionEligibilityObservation, AdmissionOutcome, AdmissionSnapshotToken, AdmissionUnit,
     AdmissionUrgency, ExecutionAdmissionSnapshot, ExecutionCheckpointObservation,
-    ExecutionCheckpointRequestRecord, ExecutionContinuation, WorkerLaunchPreparation,
-    WorkerProcessObservation,
+    ExecutionCheckpointRequestRecord, ExecutionContinuation, WorkerEntrySkill,
+    WorkerLaunchPreparation, WorkerProcessObservation, WorkerWorkflowTask,
+    WorkflowOutputContractVerdict, WorkflowOutputVerdict,
 };
 pub use agent_creation::PreparedAgentCreation;
 pub use agent_from_task::AgentWorkflowPreparation;
@@ -94,6 +102,7 @@ pub use config::{
     NoopFaultInjector, SequentialUuidGenerator, StorageFaultInjector, StoreConfig, StoreCutpoint,
     SystemMonotonicClock, SystemUtcClock, WriteCriticality,
 };
+pub use daemon_recovery::{DaemonShutdownPhase, RecoveryProcessRow, RecoveryProcessVerdict};
 pub use error::StoreError;
 pub use events::{
     AffectedBackupEntry, DeadLetterItem, InboxApplyOutcome, MAX_OUTBOX_AGGREGATE_PARALLELISM,
@@ -214,8 +223,14 @@ pub use broker_phases::{
 };
 
 pub use workflow_activation::WorkflowTaskActivationPlan;
+pub use workflow_draft::derived::{DerivedWorkflowDraftProjection, PreparedDerivedWorkflowDraft};
+pub use workflow_publication::PreparedWorkflowPublication;
 pub use workflow_run_creation::PreparedRunPublication;
 pub use workflow_run_projection::WorkflowRunProjection;
-pub use workflow_run_start::PreparedRunStart;
+pub use workflow_run_start::{PreparedRunStart, WorkflowEntryContract, WorkflowEntryRulePass};
+pub use workflow_validation_registry::{
+    RegistryEntryKey, RegistryVersionKey, WorkflowValidationRegistryEntry,
+    WorkflowValidationRegistryScope,
+};
 
 pub use task_assignment::PreparedTaskAssignment;

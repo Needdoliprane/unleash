@@ -1,0 +1,14 @@
+{
+  "protocol_version": "unleash.ipc.v2",
+  "request_id": "10000000-0000-4000-8000-000000000060",
+  "command_id": "10000000-0000-4000-8000-000000000061",
+  "authority_generation": "10000000-0000-4000-8000-000000000003",
+  "actor_ref": null,
+  "project_id": "10000000-0000-4000-8000-000000000004",
+  "aggregate_id": "10000000-0000-4000-8000-000000000041",
+  "expected_revision": 1,
+  "command_type": "SaveWorkflowDraft",
+  "payload": {
+    "text": "  {\r\n    \"titre\": \"Révision 🌱\",\r\n"
+  }
+}

@@ -3,16 +3,25 @@
 use std::{collections::BTreeMap, sync::LazyLock};
 
 use rusqlite::{Connection, OptionalExtension, params};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use serde_json::Value;
-use unleash_domain::{MissionId, ModelPolicy, ProjectId, Revision, Sha256Digest};
-use unleash_protocol::{ReasonCode, from_json_str_strict};
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{DeserializeOwned, IgnoredAny},
+};
+use serde_json::{Map, Value};
+use unleash_domain::{
+    MissionId, ModelPolicy, ProjectId, Revision, Sha256Digest, skill::is_supported_skill_format,
+};
+use unleash_protocol::{
+    MAX_FRAME_BYTES, ProtocolError, ReasonCode, canonical_sha256, from_json_str_strict,
+};
 use uuid::Uuid;
 
 use crate::{
-    StoreConfig, StoreError,
+    RegistryEntryKey, RegistryVersionKey, StoreConfig, StoreError, WorkflowEntryContract,
+    WorkflowEntryRulePass, WorkflowValidationRegistryEntry, WorkflowValidationRegistryScope,
     objects::{read_verified_evidence_bytes_bounded, read_verified_object_bytes_conn},
     workflow_activation::push_workflow_children,
+    workflow_publication::RunPublicationProvenance,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,25 +95,25 @@ struct Definition {
 }
 
 #[derive(Deserialize)]
-struct Role {
-    schema_version: String,
+pub(crate) struct Role {
+    pub(crate) schema_version: String,
     #[serde(rename = "role_id")]
-    id: String,
-    version: u32,
-    scope: RegistryScope,
+    pub(crate) id: String,
+    pub(crate) version: u32,
+    pub(crate) scope: RegistryScope,
     level: Option<WorkflowLevel>,
-    entry_skill: VersionRef,
-    skills: Vec<VersionRef>,
+    pub(crate) entry_skill: VersionRef,
+    pub(crate) skills: Vec<VersionRef>,
     contracts: Vec<VersionRef>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct RegistryVersion {
+pub(crate) struct RegistryVersion {
     #[serde(rename = "registry_version_id")]
-    id: String,
-    content_hash: Sha256Digest,
-    scope: RegistryScope,
+    pub(crate) id: String,
+    pub(crate) content_hash: Sha256Digest,
+    pub(crate) scope: RegistryScope,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -142,6 +151,7 @@ pub(crate) struct PlanSource<'a> {
     pub mission_revision: Revision,
     pub workflow_version_id: &'a str,
     pub scope_manifest_hash: Sha256Digest,
+    pub publication: Option<&'a RunPublicationProvenance>,
 }
 
 pub(crate) fn resolve(
@@ -171,7 +181,17 @@ pub(crate) fn resolve(
             "mission scope manifest does not match the exact mandate",
         ));
     }
-    let workflow: Definition = read_document(conn, config, definition_hash)?;
+    let (workflow, catalogue) = if let Some(publication) = source.publication {
+        let document: Value = read_document(conn, config, definition_hash)?;
+        publication.require_definition(definition_hash, &document)?;
+        let workflow = Definition::deserialize(document).map_err(ProtocolError::Json)?;
+        (
+            workflow,
+            Some(publication.catalogue(conn, source.project_id)?),
+        )
+    } else {
+        (read_document(conn, config, definition_hash)?, None)
+    };
     if !matches!(
         workflow.schema_version.as_str(),
         "unleash.workflow.v1" | "unleash.workflow.v1.1" | "unleash.workflow.v1.2"
@@ -179,10 +199,16 @@ pub(crate) fn resolve(
         return Err(invalid("unsupported published workflow definition"));
     }
     verify_task_coordinates(&workflow, &scopes)?;
+    let resolve_version = |kind: &str, reference: &VersionRef| match &catalogue {
+        Some(catalogue) => catalogue.resolve_version(conn, source.project_id, kind, reference),
+        None => registry_version(conn, source.project_id, kind, reference),
+    };
     let mut bindings = BTreeMap::new();
     for (id, slot) in workflow.bindings {
         let binding = match slot {
-            Slot::Fixed { role } => resolve_role(conn, config, source.project_id, &role)?,
+            Slot::Fixed { role } => {
+                resolve_role(conn, config, &role, &resolve_version, catalogue.is_some())?
+            }
             Slot::Late {
                 level,
                 capability_ceiling,
@@ -236,10 +262,11 @@ fn verify_task_coordinates(
 fn resolve_role(
     conn: &Connection,
     config: &StoreConfig,
-    project: ProjectId,
     requested: &VersionRef,
+    resolve_version: &impl Fn(&str, &VersionRef) -> Result<RegistryVersion, StoreError>,
+    from_publication: bool,
 ) -> Result<RunBinding, StoreError> {
-    let role = registry_version(conn, project, "role", requested)?;
+    let role = resolve_version("role", requested)?;
     let document: Role = read_document(conn, config, role.content_hash)?;
     if document.schema_version != "unleash.role.v1"
         || document.id != requested.id
@@ -253,11 +280,25 @@ fn resolve_role(
             "published role contents do not match its registry coordinates",
         ));
     }
-    let skills = resolve_versions(conn, project, "skill", &document.skills)?;
-    let entry_skill = registry_version(conn, project, "skill", &document.entry_skill)?;
-    let contracts = resolve_versions(conn, project, "contract", &document.contracts)?;
+    let skills = document
+        .skills
+        .iter()
+        .map(|reference| resolve_version("skill", reference))
+        .collect::<Result<Vec<_>, _>>()?;
+    let entry_skill = resolve_version("skill", &document.entry_skill)?;
+    let contracts = document
+        .contracts
+        .iter()
+        .map(|reference| resolve_version("contract", reference))
+        .collect::<Result<Vec<_>, _>>()?;
     for version in skills.iter().chain(&contracts) {
-        read_verified_object_bytes_conn(conn, config, version.content_hash)?;
+        let bytes = read_verified_object_bytes_conn(conn, config, version.content_hash)?;
+        if from_publication && version == &entry_skill {
+            let skill: Value = decode_document(&bytes)?;
+            if !is_supported_skill_format(&skill) {
+                return Err(invalid("unsupported published entry skill definition"));
+            }
+        }
     }
     Ok(RunBinding::Bound {
         role,
@@ -267,32 +308,40 @@ fn resolve_role(
     })
 }
 
-fn resolve_versions(
-    conn: &Connection,
-    project: ProjectId,
-    kind: &str,
-    references: &[VersionRef],
-) -> Result<Vec<RegistryVersion>, StoreError> {
-    references
-        .iter()
-        .map(|reference| registry_version(conn, project, kind, reference))
-        .collect()
-}
-
-fn registry_version(
+pub(crate) fn registry_version(
     conn: &Connection,
     project: ProjectId,
     kind: &str,
     reference: &VersionRef,
 ) -> Result<RegistryVersion, StoreError> {
-    let requested_kind = reference.scope.as_ref().map(|scope| scope.kind.as_str());
-    let requested_owner = reference.scope.as_ref().and_then(RegistryScope::owner);
-    if reference.id.trim().is_empty()
-        || reference.version == 0
+    registry_version_by_coordinates(
+        conn,
+        project,
+        kind,
+        &reference.id,
+        u64::from(reference.version),
+        reference.scope.as_ref(),
+    )
+}
+
+pub(crate) fn registry_version_by_coordinates(
+    conn: &Connection,
+    project: ProjectId,
+    kind: &str,
+    entry_id: &str,
+    version: u64,
+    scope: Option<&RegistryScope>,
+) -> Result<RegistryVersion, StoreError> {
+    let requested_kind = scope.map(|scope| scope.kind.as_str());
+    let requested_owner = scope.and_then(RegistryScope::owner);
+    if entry_id.trim().is_empty()
+        || version == 0
         || (requested_kind.is_some() && requested_owner.is_none())
     {
         return Err(invalid("invalid registry version reference"));
     }
+    let version = i64::try_from(version)
+        .map_err(|_| invalid("registry version exceeds SQLite integer range"))?;
     let mut stmt = conn.prepare(
         "SELECT v.registry_version_id,v.content_hash,v.scope_kind,v.scope_owner_key
            FROM registry_versions v
@@ -311,8 +360,8 @@ fn registry_version(
         .query_map(
             params![
                 kind,
-                reference.id,
-                reference.version,
+                entry_id,
+                version,
                 project.to_string(),
                 requested_kind,
                 requested_owner
@@ -329,8 +378,7 @@ fn registry_version(
         .collect::<Result<Vec<_>, _>>()?;
     let [(id, hash, scope_kind, scope_owner)] = rows.as_slice() else {
         return Err(StoreError::EvidenceUnavailable(format!(
-            "no unique published {kind} version for {}",
-            reference.id
+            "no unique published {kind} version for {entry_id}"
         )));
     };
     Ok(RegistryVersion {
@@ -346,15 +394,11 @@ fn registry_version(
 pub(crate) fn resolve_workflow_version(
     conn: &Connection,
     config: &StoreConfig,
+    project: ProjectId,
     id: &str,
     version: u32,
     digest: Sha256Digest,
 ) -> Result<String, StoreError> {
-    #[derive(Deserialize)]
-    struct DefinitionIdentity {
-        workflow_id: String,
-        version: u32,
-    }
     if id.trim().is_empty() || version == 0 {
         return Err(invalid(
             "workflow source requires an exact identity and version",
@@ -367,23 +411,44 @@ pub(crate) fn resolve_workflow_version(
             AND r.object_hash=v.content_hash AND r.state='live'
          JOIN object_records o ON o.object_hash=r.object_hash AND o.state='live'
          WHERE v.content_hash=?1 AND v.visibility='published'
+           AND (v.publication_project_id=?2 OR NOT EXISTS (
+                SELECT 1 FROM workflow_publication_versions p
+                 WHERE p.workflow_version_id=v.workflow_version_id))
          LIMIT 2",
     )?;
-    let candidates = statement
-        .query_map([digest.to_string()], |row| row.get::<_, String>(0))?
-        .collect::<Result<Vec<_>, _>>()?;
-    let [key] = candidates.as_slice() else {
-        return Err(StoreError::EvidenceUnavailable(
+    let mut rows = statement.query(params![digest.to_string(), project.to_string()])?;
+    let unavailable = || {
+        StoreError::EvidenceUnavailable(
             "exact published workflow unavailable or ambiguous".to_owned(),
-        ));
+        )
     };
+    let key = rows.next()?.ok_or_else(unavailable)?.get(0)?;
+    if rows.next()?.is_some() {
+        return Err(unavailable());
+    }
+    verify_workflow_version_identity(conn, config, id, version, digest)?;
+    Ok(key)
+}
+
+pub(crate) fn verify_workflow_version_identity(
+    conn: &Connection,
+    config: &StoreConfig,
+    id: &str,
+    version: u32,
+    digest: Sha256Digest,
+) -> Result<(), StoreError> {
+    #[derive(Deserialize)]
+    struct DefinitionIdentity {
+        workflow_id: String,
+        version: u32,
+    }
     let identity: DefinitionIdentity = read_document(conn, config, digest)?;
     if identity.workflow_id != id || identity.version != version {
         return Err(StoreError::EvidenceUnavailable(
             "workflow source identity and digest differ".to_owned(),
         ));
     }
-    Ok(key.clone())
+    Ok(())
 }
 
 fn workflow_hash(
@@ -399,20 +464,32 @@ fn workflow_hash(
             |row| row.get(0),
         )
         .optional()?
-        .ok_or_else(|| {
-            StoreError::EvidenceUnavailable("published workflow version unavailable".to_owned())
-        })?;
+        .ok_or_else(workflow_version_unavailable)?;
     let hash = parse_hash(&hash)?;
     require_reference(conn, "workflow_version", version, "content_hash", hash)?;
     Ok(hash)
 }
 
-fn read_document<T: DeserializeOwned>(
+pub(crate) fn workflow_version_unavailable() -> StoreError {
+    StoreError::EvidenceUnavailable("published workflow version unavailable".to_owned())
+}
+
+pub(crate) fn read_document<T: DeserializeOwned>(
     conn: &Connection,
     config: &StoreConfig,
     hash: Sha256Digest,
 ) -> Result<T, StoreError> {
-    decode_document(&read_verified_object_bytes_conn(conn, config, hash)?)
+    let bytes = read_verified_object_bytes_conn(conn, config, hash)?;
+    decode_document(&bytes)
+}
+
+fn read_worker_document<T: DeserializeOwned>(
+    conn: &Connection,
+    config: &StoreConfig,
+    hash: Sha256Digest,
+) -> Result<T, StoreError> {
+    let bytes = read_verified_evidence_bytes_bounded(conn, config, hash, MAX_FRAME_BYTES)?;
+    decode_document(&bytes)
 }
 
 fn decode_document<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, StoreError> {
@@ -457,7 +534,15 @@ pub(crate) fn load_run_manifest(
     config: &StoreConfig,
     target: &RunManifestTarget<'_>,
 ) -> Result<RunPlan, StoreError> {
-    load_run_manifest_with_limit(conn, config, target, None)
+    load_retained_manifest(conn, target, |hash| read_document(conn, config, hash))
+}
+
+pub(crate) fn load_worker_run_manifest(
+    conn: &Connection,
+    config: &StoreConfig,
+    target: &RunManifestTarget<'_>,
+) -> Result<RunPlan, StoreError> {
+    load_run_manifest_bounded(conn, config, target, MAX_FRAME_BYTES)
 }
 
 pub(crate) fn load_run_manifest_bounded(
@@ -466,23 +551,19 @@ pub(crate) fn load_run_manifest_bounded(
     target: &RunManifestTarget<'_>,
     max_bytes: usize,
 ) -> Result<RunPlan, StoreError> {
-    load_run_manifest_with_limit(conn, config, target, Some(max_bytes))
+    load_retained_manifest(conn, target, |hash| {
+        let bytes = read_verified_evidence_bytes_bounded(conn, config, hash, max_bytes)?;
+        decode_document(&bytes)
+    })
 }
 
-fn load_run_manifest_with_limit(
+fn load_retained_manifest(
     conn: &Connection,
-    config: &StoreConfig,
     target: &RunManifestTarget<'_>,
-    max_bytes: Option<usize>,
+    read: impl FnOnce(Sha256Digest) -> Result<RunPlan, StoreError>,
 ) -> Result<RunPlan, StoreError> {
     require_run_manifest(conn, &target.run.to_string(), target.bundle_hash)?;
-    let bytes = match max_bytes {
-        Some(limit) => {
-            read_verified_evidence_bytes_bounded(conn, config, target.bundle_hash, limit)
-        }
-        None => read_verified_object_bytes_conn(conn, config, target.bundle_hash),
-    }?;
-    let plan: RunPlan = decode_document(&bytes)?;
+    let plan = read(target.bundle_hash)?;
     verify_manifest_coordinates(
         &plan,
         target.mission,
@@ -524,21 +605,30 @@ pub(crate) struct TaskWorkerRole {
     pub(crate) content_hash: Sha256Digest,
     primary_skill: VersionRef,
     pinned_skill: RegistryVersion,
+    pinned_contract: RegistryVersion,
 }
 
 impl TaskWorkerRole {
+    fn require_assigned_role(
+        &self,
+        conn: &Connection,
+        assigned_role_version: &str,
+    ) -> Result<(), StoreError> {
+        if self.version_id != assigned_role_version {
+            return Err(StoreError::EvidenceUnavailable(
+                "assignment role differs from the role pinned to the task".to_owned(),
+            ));
+        }
+        require_registry_version(conn, &self.version_id, self.content_hash, true)
+    }
+
     pub(crate) fn assigned_primary_skill(
         self,
         conn: &Connection,
         assignment: Uuid,
         assigned_role_version: &str,
     ) -> Result<VersionRef, StoreError> {
-        if self.version_id != assigned_role_version {
-            return Err(StoreError::EvidenceUnavailable(
-                "assignment role differs from the role pinned to the task".to_owned(),
-            ));
-        }
-        require_registry_version(conn, &self.version_id, self.content_hash, true)?;
+        self.require_assigned_role(conn, assigned_role_version)?;
         require_reference(
             conn,
             "mission_assignment",
@@ -561,6 +651,109 @@ impl TaskWorkerRole {
         })?;
         Ok(self.primary_skill)
     }
+
+    pub(crate) fn pinned_entry_skill(
+        self,
+        conn: &Connection,
+        project: ProjectId,
+        assigned_role_version: &str,
+    ) -> Result<WorkflowValidationRegistryEntry, StoreError> {
+        self.require_assigned_role(conn, assigned_role_version)?;
+        let pinned = self.pinned_skill;
+        let requested = self.primary_skill;
+        let unavailable = || {
+            StoreError::EvidenceUnavailable("pinned entry skill identity unavailable".to_owned())
+        };
+        let owner = pinned.scope.owner().ok_or_else(unavailable)?;
+        let scope = match pinned.scope.kind.as_str() {
+            "global" if owner == "global" => WorkflowValidationRegistryScope::Global,
+            "project" if owner == project.to_string() => {
+                WorkflowValidationRegistryScope::Project(project)
+            }
+            _ => return Err(unavailable()),
+        };
+        if requested.scope.as_ref().is_some_and(|requested_scope| {
+            requested_scope.kind != pinned.scope.kind || requested_scope.owner() != Some(owner)
+        }) {
+            return Err(unavailable());
+        }
+        require_registry_version(conn, &pinned.id, pinned.content_hash, true)?;
+        let exact: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM registry_versions
+              WHERE registry_version_id=?1 AND entry_kind='skill' AND entry_id=?2
+                AND version=?3 AND scope_kind=?4 AND scope_owner_key=?5)",
+            params![
+                pinned.id,
+                requested.id,
+                requested.version,
+                pinned.scope.kind,
+                owner
+            ],
+            |row| row.get(0),
+        )?;
+        if !exact {
+            return Err(unavailable());
+        }
+        Ok(WorkflowValidationRegistryEntry {
+            entry_kind: "skill".to_owned(),
+            scope,
+            entry_id: RegistryEntryKey(requested.id),
+            version: u64::from(requested.version),
+            registry_version_id: RegistryVersionKey(pinned.id),
+            content_hash: pinned.content_hash,
+        })
+    }
+
+    pub(crate) fn read_pinned_entry_contract(
+        &self,
+        conn: &Connection,
+        config: &StoreConfig,
+        project: ProjectId,
+    ) -> Result<(WorkflowValidationRegistryEntry, Value), StoreError> {
+        let pinned = &self.pinned_contract;
+        let entry = pinned.contract_entry(conn, project)?;
+        let profile = read_worker_document(conn, config, pinned.content_hash)?;
+        Ok((entry, profile))
+    }
+}
+
+impl RegistryVersion {
+    fn contract_entry(
+        &self,
+        conn: &Connection,
+        project: ProjectId,
+    ) -> Result<WorkflowValidationRegistryEntry, StoreError> {
+        let unavailable =
+            || StoreError::EvidenceUnavailable("pinned entry contract unavailable".to_owned());
+        let owner = self.scope.owner().ok_or_else(unavailable)?;
+        let scope = match self.scope.kind.as_str() {
+            "global" if owner == "global" => WorkflowValidationRegistryScope::Global,
+            "project" if owner == project.to_string() => {
+                WorkflowValidationRegistryScope::Project(project)
+            }
+            _ => return Err(unavailable()),
+        };
+        require_registry_version(conn, &self.id, self.content_hash, true)?;
+        let (entry_id, version): (String, i64) = conn
+            .query_row(
+                "SELECT entry_id, version FROM registry_versions
+                  WHERE registry_version_id=?1 AND entry_kind='contract'
+                    AND scope_kind=?2 AND scope_owner_key=?3",
+                params![self.id, self.scope.kind, owner],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?
+            .ok_or_else(unavailable)?;
+        let version = u64::try_from(version).map_err(|_| unavailable())?;
+        Ok(WorkflowValidationRegistryEntry {
+            entry_kind: "contract".to_owned(),
+            scope,
+            entry_id: RegistryEntryKey(entry_id),
+            version,
+            registry_version_id: RegistryVersionKey(self.id.clone()),
+            content_hash: self.content_hash,
+        })
+    }
 }
 
 impl RunPlan {
@@ -574,27 +767,54 @@ impl RunPlan {
     ) -> Result<TaskWorkerRole, StoreError> {
         let definition: Value = read_document(conn, config, self.definition_hash)?;
         let task = crate::workflow_activation::verify_task_node(&definition, node_id, attempt)?;
-        let (role, entry_skill) =
+        self.resolve_bound_worker_role(task, scope, contract, |hash| {
+            let document: Role = read_document(conn, config, hash)?;
+            if !matches!(document.level, Some(WorkflowLevel::N)) {
+                return Err(invalid("task agent requires a retained role at level N"));
+            }
+            Ok(document)
+        })
+    }
+
+    pub(crate) fn resolve_claimed_worker_role(
+        &self,
+        (conn, config): (&Connection, &StoreConfig),
+        task: &Value,
+        scope: &ExecutionScope,
+        contract: &str,
+    ) -> Result<TaskWorkerRole, StoreError> {
+        self.resolve_bound_worker_role(task, scope, contract, |hash| {
+            read_worker_document(conn, config, hash)
+        })
+    }
+
+    fn resolve_bound_worker_role(
+        &self,
+        task: &Value,
+        scope: &ExecutionScope,
+        contract: &str,
+        read: impl FnOnce(Sha256Digest) -> Result<Role, StoreError>,
+    ) -> Result<TaskWorkerRole, StoreError> {
+        let (role, entry_skill, contract) =
             self.bound_role(task, &scope.scope_id, scope.scope_revision, contract)?;
-        let document: Role = read_document(conn, config, role.content_hash)?;
-        if !matches!(document.level, Some(WorkflowLevel::N)) {
-            return Err(invalid("task agent requires a retained role at level N"));
-        }
+        let document = read(role.content_hash)?;
         Ok(TaskWorkerRole {
             version_id: role.id.clone(),
             content_hash: role.content_hash,
             primary_skill: document.entry_skill,
             pinned_skill: entry_skill.clone(),
+            pinned_contract: contract.clone(),
         })
     }
 
-    fn bound_role(
+    /// Resolve the role, entry skill and contract of the node's retained slot and execution scope.
+    pub(crate) fn bound_role(
         &self,
         task: &Value,
         scope_id: &str,
         scope_revision: Revision,
         contract: &str,
-    ) -> Result<(&RegistryVersion, &RegistryVersion), StoreError> {
+    ) -> Result<(&RegistryVersion, &RegistryVersion, &RegistryVersion), StoreError> {
         let scope = task
             .get("scope_key")
             .and_then(Value::as_str)
@@ -617,12 +837,13 @@ impl RunPlan {
         else {
             return Err(invalid("the workflow task slot is not bound"));
         };
-        if !contracts.iter().any(|version| version.id == contract) {
-            return Err(invalid(
-                "task coordinates do not match a contract pinned to its slot",
-            ));
-        }
-        Ok((role, entry_skill))
+        let contract = contracts
+            .iter()
+            .find(|version| version.id == contract)
+            .ok_or_else(|| {
+                invalid("task coordinates do not match a contract pinned to its slot")
+            })?;
+        Ok((role, entry_skill, contract))
     }
 }
 
@@ -654,7 +875,7 @@ pub(crate) fn scope_field(revision: Revision) -> String {
     format!("scope_manifest:{}", revision.as_u64())
 }
 
-fn require_reference(
+pub(crate) fn require_reference(
     conn: &Connection,
     kind: &str,
     owner: &str,
@@ -678,7 +899,7 @@ fn require_reference(
     }
 }
 
-fn require_registry_version(
+pub(crate) fn require_registry_version(
     conn: &Connection,
     version: &str,
     hash: Sha256Digest,
@@ -755,18 +976,59 @@ impl RunPlan {
     }
 }
 
-/// Resolved input of the first task, derived entirely from the retained run plan.
+/// Initial transition and budget resolved against the retained definition.
+#[derive(Debug, Clone)]
+pub(crate) struct RunEntry {
+    pub kind: RunEntryKind,
+    pub max_duration_seconds: u32,
+    pub max_step_activations: u32,
+    pub activations: u32,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum RunEntryKind {
+    Task(EntryTask),
+    Fail {
+        node_id: String,
+        code: String,
+        message: String,
+    },
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct EntryTask {
     pub node_id: String,
     pub scope: ExecutionScope,
     pub contract_version_id: String,
-    pub max_duration_seconds: u32,
-    pub max_step_activations: u32,
-    pub activations: u32,
     pub timeout_seconds: u32,
     /// Policy of the engaged definition; the writer refuses on it before the first effect.
     pub model_policy: ModelPolicy,
+    pub contract_verdict: Option<Box<EntryContractVerdict>>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct EntryContractVerdict {
+    pub skill: RegistryVersion,
+    pub contract: RegistryVersion,
+    entry: WorkflowValidationRegistryEntry,
+    pub input_sha256: Sha256Digest,
+    pub execution_versions: Value,
+    pub rule_results: Vec<WorkflowEntryRulePass>,
+}
+
+impl EntryContractVerdict {
+    pub(crate) fn revalidate_pin(
+        &self,
+        conn: &Connection,
+        project: ProjectId,
+    ) -> Result<(), StoreError> {
+        if self.contract.contract_entry(conn, project)? != self.entry {
+            return Err(StoreError::EvidenceUnavailable(
+                "pinned entry contract changed before recording its verdict".to_owned(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Deserialize)]
@@ -809,6 +1071,62 @@ impl EntrySkillContract {
     }
 }
 
+#[derive(Deserialize)]
+struct EntrySkill {
+    #[serde(default, deserialize_with = "present_contract_reference")]
+    contract: Option<SkillContractReference>,
+    #[serde(default, deserialize_with = "present_contract_reference")]
+    contract_profile: Option<VersionRef>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SkillContractReference {
+    contract_id: String,
+    version: u32,
+    #[serde(rename = "rules")]
+    _rules: Vec<IgnoredAny>,
+}
+
+fn present_contract_reference<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned,
+{
+    let object = Map::<String, Value>::deserialize(deserializer)?;
+    T::deserialize(Value::Object(object))
+        .map(Some)
+        .map_err(serde::de::Error::custom)
+}
+
+impl EntrySkill {
+    fn retained_contract<'a>(
+        self,
+        conn: &Connection,
+        contracts: &'a [RegistryVersion],
+    ) -> Result<&'a RegistryVersion, StoreError> {
+        let Some(contract) = self.contract else {
+            let profile = self
+                .contract_profile
+                .ok_or_else(|| invalid("missing entry skill contract reference"))?;
+            return retained_entry_contract(conn, contracts, &profile);
+        };
+        // The role's retained versions provide the scope of a canonical reference.
+        let requested = VersionRef {
+            id: contract.contract_id,
+            version: contract.version,
+            scope: None,
+        };
+        let selected = retained_entry_contract(conn, contracts, &requested)?;
+        if let Some(profile) = self.contract_profile
+            && retained_entry_contract(conn, contracts, &profile)? != selected
+        {
+            return Err(invalid("entry skill contract references are inconsistent"));
+        }
+        Ok(selected)
+    }
+}
+
 impl RunPlan {
     pub(crate) fn require_current_project_scopes(
         &self,
@@ -834,11 +1152,15 @@ impl RunPlan {
         Ok(())
     }
 
-    pub(crate) fn entry_task(
+    pub(crate) fn start_entry(
         &self,
         conn: &Connection,
         config: &StoreConfig,
-    ) -> Result<EntryTask, StoreError> {
+        project: ProjectId,
+        evaluate: impl FnOnce(
+            WorkflowEntryContract<'_>,
+        ) -> Result<Vec<WorkflowEntryRulePass>, StoreError>,
+    ) -> Result<RunEntry, StoreError> {
         self.revalidate_start(conn)?;
         let workflow: Value = read_document(conn, config, self.definition_hash)?;
         let budget: StartBudget = serde_json::from_value(
@@ -848,15 +1170,56 @@ impl RunPlan {
                 .ok_or_else(|| invalid("missing run budget"))?,
         )
         .map_err(|_| invalid("invalid retained run budget"))?;
+        let root_failure = workflow.pointer("/body/kind").and_then(Value::as_str) == Some("fail");
+        let profile = workflow.get("schema_version").and_then(Value::as_str);
+        let allows_zero_agents = root_failure
+            && matches!(
+                profile,
+                Some("unleash.workflow.v1.1" | "unleash.workflow.v1.2")
+            );
         if !(1..=2_592_000).contains(&budget.duration_seconds)
             || !(1..=100_000).contains(&budget.step_activations)
-            || !(1..=50).contains(&budget.agent_executions)
+            || budget.agent_executions > 50
+            || (budget.agent_executions == 0 && !allows_zero_agents)
         {
             return Err(invalid("the retained budget cannot admit an initial task"));
         }
-        let model_policy = definition_model_policy(&workflow)?;
-        let (node_id, activations) = entry_task_path(&workflow)?;
-        let task = crate::workflow_activation::verify_task_node(&workflow, node_id, 1)?;
+        let body = workflow
+            .get("body")
+            .ok_or_else(|| invalid("missing workflow body"))?;
+        let (kind, activations) = if root_failure {
+            if !matches!(
+                profile,
+                Some("unleash.workflow.v1" | "unleash.workflow.v1.1" | "unleash.workflow.v1.2")
+            ) {
+                return Err(invalid("unsupported workflow definition"));
+            }
+            (entry_failure(body)?, 1)
+        } else {
+            let (node_id, activations) = entry_task_path(body)?;
+            let task = self.entry_task((conn, config, project), &workflow, node_id, evaluate)?;
+            (RunEntryKind::Task(task), activations)
+        };
+        Ok(RunEntry {
+            kind,
+            max_duration_seconds: budget.duration_seconds,
+            max_step_activations: budget.step_activations,
+            activations,
+        })
+    }
+
+    fn entry_task(
+        &self,
+        read: (&Connection, &StoreConfig, ProjectId),
+        workflow: &Value,
+        node_id: &str,
+        evaluate: impl FnOnce(
+            WorkflowEntryContract<'_>,
+        ) -> Result<Vec<WorkflowEntryRulePass>, StoreError>,
+    ) -> Result<EntryTask, StoreError> {
+        let (conn, config, _) = read;
+        let task = crate::workflow_activation::verify_task_node(workflow, node_id, 1)?;
+        let model_policy = definition_model_policy(workflow)?;
         require_agent_task_allowed(model_policy, node_id)?;
         let timeout_seconds = task
             .get("timeout_seconds")
@@ -883,30 +1246,90 @@ impl RunPlan {
                 "entry task slot is unbound".to_owned(),
             ));
         };
-        let skill: Value = read_document(conn, config, entry_skill.content_hash)?;
-        let reference = EntrySkillContract::parse(&skill)?;
-        let contract = retained_entry_contract(conn, contracts, &reference)?;
+        let document: Value = read_document(conn, config, entry_skill.content_hash)?;
+        if !document.is_object() {
+            return Err(invalid("entry skill definition must be an object"));
+        }
+        if !is_supported_skill_format(&document) {
+            return Err(invalid("unsupported entry skill definition"));
+        }
+        // REQ-SKILL-005: a model-driven entry skill conforms to the published R7 schema.
+        if document.get("native_executor").is_none() {
+            EntrySkillContract::parse(&document)?;
+        }
+        let skill = EntrySkill::deserialize(&document).map_err(ProtocolError::Json)?;
+        let contract = skill.retained_contract(conn, contracts)?;
+        let contract_verdict =
+            evaluate_entry_contract(read, task, (&document, entry_skill, contract), evaluate)?;
         Ok(EntryTask {
             node_id: node_id.to_owned(),
             scope: scope.clone(),
-            contract_version_id: contract,
-            max_duration_seconds: budget.duration_seconds,
-            max_step_activations: budget.step_activations,
-            activations,
+            contract_version_id: contract.id.clone(),
             timeout_seconds,
             model_policy,
+            contract_verdict,
         })
     }
 }
 
-fn retained_entry_contract(
+fn evaluate_entry_contract(
+    (conn, config, project): (&Connection, &StoreConfig, ProjectId),
+    task: &Value,
+    (skill, skill_pin, contract_pin): (&Value, &RegistryVersion, &RegistryVersion),
+    evaluate: impl FnOnce(WorkflowEntryContract<'_>) -> Result<Vec<WorkflowEntryRulePass>, StoreError>,
+) -> Result<Option<Box<EntryContractVerdict>>, StoreError> {
+    let rule_count = skill
+        .pointer("/contract/rules")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|rule| rule.get("phase").and_then(Value::as_str) == Some("input"))
+        .count();
+    if rule_count == 0 {
+        return Ok(None);
+    }
+    let entry = contract_pin.contract_entry(conn, project)?;
+    let profile: Value = read_worker_document(conn, config, contract_pin.content_hash)?;
+    let inputs = task
+        .get("inputs")
+        .ok_or_else(|| invalid("entry task inputs unavailable"))?;
+    let rule_results = evaluate(WorkflowEntryContract {
+        contract: &entry,
+        skill,
+        profile: &profile,
+        inputs,
+    })?;
+    if rule_results.len() != rule_count {
+        return Err(StoreError::EvidenceUnavailable(
+            "incomplete evaluation of pinned entry rules".to_owned(),
+        ));
+    }
+    let execution_versions = profile
+        .get("execution_versions")
+        .ok_or_else(|| invalid("missing pinned entry contract execution versions"))?;
+    Ok(Some(Box::new(EntryContractVerdict {
+        skill: skill_pin.clone(),
+        contract: contract_pin.clone(),
+        entry,
+        input_sha256: canonical_sha256(inputs)?,
+        execution_versions: execution_versions.clone(),
+        rule_results,
+    })))
+}
+
+fn retained_entry_contract<'a>(
     conn: &Connection,
-    versions: &[RegistryVersion],
-    requested: &EntrySkillContract,
-) -> Result<String, StoreError> {
-    // The role's retained versions supply the namespace of the skill contract.
+    versions: &'a [RegistryVersion],
+    requested: &VersionRef,
+) -> Result<&'a RegistryVersion, StoreError> {
     let mut selected = None;
     for version in versions {
+        if requested.scope.as_ref().is_some_and(|scope| {
+            scope.kind != version.scope.kind || scope.owner() != version.scope.owner()
+        }) {
+            continue;
+        }
+        // The role's retained versions supply the namespace of the skill contract.
         let matches: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM registry_versions
                   WHERE registry_version_id=?1 AND entry_kind='contract'
@@ -914,7 +1337,7 @@ fn retained_entry_contract(
                     AND scope_kind=?5 AND scope_owner_key=?6)",
             params![
                 version.id,
-                requested.contract_id,
+                requested.id,
                 requested.version,
                 version.content_hash.to_string(),
                 version.scope.kind,
@@ -922,23 +1345,20 @@ fn retained_entry_contract(
             ],
             |row| row.get(0),
         )?;
-        if matches && selected.replace(version.id.as_str()).is_some() {
+        if matches && selected.replace(version).is_some() {
             return Err(StoreError::EvidenceUnavailable(
                 "entry skill contract is ambiguous in its retained binding".to_owned(),
             ));
         }
     }
-    selected.map(str::to_owned).ok_or_else(|| {
+    selected.ok_or_else(|| {
         StoreError::EvidenceUnavailable(
             "entry skill contract is absent from its retained binding".to_owned(),
         )
     })
 }
 
-fn entry_task_path(workflow: &Value) -> Result<(&str, u32), StoreError> {
-    let mut node = workflow
-        .get("body")
-        .ok_or_else(|| invalid("missing workflow body"))?;
+fn entry_task_path(mut node: &Value) -> Result<(&str, u32), StoreError> {
     let mut activations = 1;
     while node.get("kind").and_then(Value::as_str) == Some("sequence") {
         activations += 1;
@@ -959,6 +1379,42 @@ fn entry_task_path(workflow: &Value) -> Result<(&str, u32), StoreError> {
         .filter(|id| !id.trim().is_empty())
         .ok_or_else(|| invalid("missing entry task identity"))?;
     Ok((node_id, activations))
+}
+
+/// Closed identifier grammar for workflow nodes and contract rules.
+pub(crate) fn is_workflow_identifier(value: &str) -> bool {
+    value.len() <= 128
+        && value.split(['.', '_', '-']).all(|segment| {
+            !segment.is_empty()
+                && segment
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+        })
+}
+
+fn entry_failure(node: &Value) -> Result<RunEntryKind, StoreError> {
+    let field = |name| node.get(name).and_then(Value::as_str);
+    let (Some(node_id), Some(code), Some(message)) = (field("id"), field("code"), field("message"))
+    else {
+        return Err(invalid("invalid retained root failure"));
+    };
+    let valid_code = (2..=96).contains(&code.len())
+        && code.starts_with(|first: char| first.is_ascii_uppercase())
+        && code
+            .bytes()
+            .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_');
+    if node.as_object().is_none_or(|fields| fields.len() != 4)
+        || !is_workflow_identifier(node_id)
+        || !valid_code
+        || !(1..=2048).contains(&message.chars().take(2049).count())
+    {
+        return Err(invalid("invalid retained root failure"));
+    }
+    Ok(RunEntryKind::Fail {
+        node_id: node_id.to_owned(),
+        code: code.to_owned(),
+        message: message.to_owned(),
+    })
 }
 
 /// Model policy that a published workflow definition engages for its runs.

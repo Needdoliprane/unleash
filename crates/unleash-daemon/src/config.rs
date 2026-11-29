@@ -63,6 +63,15 @@ impl std::fmt::Debug for StoreOverrides {
     }
 }
 
+/// Moteur de stockage d'autorité demandé au démarrage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StorageBackend {
+    /// Stockage local `SQLite` par défaut.
+    Sqlite,
+    /// Stockage distant `MySQL`, indisponible tant que l'adaptateur manque.
+    MySql,
+}
+
 /// Configuration complète d'une instance [`crate::UnleashDaemon`].
 #[derive(Clone)]
 pub struct DaemonConfig {
@@ -70,6 +79,8 @@ pub struct DaemonConfig {
     pub data_root: Option<PathBuf>,
     /// Répertoire de rendez-vous explicite (défaut : `canonical_rendezvous_dir()`).
     pub rendezvous_dir: Option<PathBuf>,
+    /// Moteur choisi par l'appelant avant l'ouverture de l'autorité.
+    pub storage_backend: StorageBackend,
     /// Version du consommateur outbox (`dead_letter` rearm).
     pub consumer_version: String,
     /// Nombre maximal de connexions IPC simultanées.
@@ -88,6 +99,8 @@ pub struct DaemonConfig {
     pub store_overrides: StoreOverrides,
     /// Contrôleur des exécuteurs persistants et du drainage.
     pub executor_controller: Arc<dyn ExecutorDrainPort>,
+    /// Binaire du paquet choisi par le bootstrap de confiance pour les skills Rust natifs.
+    pub invocation_worker_executable: Option<PathBuf>,
     /// Trusted Rust launch port, invoked only after the durable effect permit.
     /// It has no IPC or environment-controlled selection path.
     pub terminal_host_launcher: Arc<dyn TerminalHostLauncher>,
@@ -119,6 +132,7 @@ impl Default for DaemonConfig {
         Self {
             data_root: None,
             rendezvous_dir: None,
+            storage_backend: StorageBackend::Sqlite,
             consumer_version: env!("CARGO_PKG_VERSION").to_owned(),
             max_connections: 64,
             max_in_flight_mutations: DEFAULT_WRITER_QUEUE_CAPACITY * 2,
@@ -128,6 +142,7 @@ impl Default for DaemonConfig {
             attach_if_running: false,
             store_overrides: StoreOverrides::default(),
             executor_controller: Arc::new(RendezvousExecutorController),
+            invocation_worker_executable: None,
             terminal_host_launcher: Arc::new(PackagedTerminalHostLauncher),
             auth_verifier: Arc::new(PeerUidAuthVerifier),
             recovery_gate: None,

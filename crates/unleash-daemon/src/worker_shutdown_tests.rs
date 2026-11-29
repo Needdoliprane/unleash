@@ -18,7 +18,7 @@ use crate::{DaemonConfig, DaemonHandle, DaemonStartOutcome, UnleashDaemon, admis
 
 #[path = "../tests/support/worker_admission_fixture.rs"]
 #[allow(dead_code, reason = "Shared with the existing integration tests")]
-mod worker_admission_fixture;
+pub(crate) mod worker_admission_fixture;
 
 #[test]
 fn invocation_worker_turn_preserves_an_earlier_replay() {

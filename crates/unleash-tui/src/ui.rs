@@ -9,6 +9,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Tabs, Wrap};
 
 use crate::sanitize::sanitize_single_line;
+use crate::spaces;
 use crate::state::{ConnectionBanner, FocusPane, InputMode, Space, TuiState};
 
 /// Dessine une frame complète de l'application TUI sans aucune allocation non bornée.
@@ -21,7 +22,11 @@ pub fn draw(frame: &mut Frame<'_>, state: &mut TuiState) {
     }
 
     if state.capabilities.linear_reader_mode {
-        draw_linear_accessible(frame, area, state);
+        if state.mode == InputMode::Palette {
+            draw_palette(frame, area, state);
+        } else {
+            draw_linear_accessible(frame, area, state);
+        }
         return;
     }
 
@@ -52,7 +57,25 @@ pub fn draw(frame: &mut Frame<'_>, state: &mut TuiState) {
     draw_space_tabs(frame, tabs_area, state);
 
     let compact = area.width < 100 || area.height < 30;
-    if compact {
+    if state.active_space == Space::Workflows && !state.fixture {
+        let block = Block::default()
+            .title(" Workflows ")
+            .borders(Borders::ALL)
+            .border_set(border_set(state.capabilities.ascii_only));
+        let inner = block.inner(body_area);
+        let lines = state.workflows.lines(
+            usize::from(inner.height.saturating_sub(4)),
+            usize::from(inner.width),
+        );
+        frame.render_widget(
+            Paragraph::new(lines)
+                .block(block)
+                .wrap(Wrap { trim: false }),
+            body_area,
+        );
+    } else if state.active_space == Space::Overview && !state.fixture {
+        spaces::draw_overview(frame, body_area, state);
+    } else if compact {
         draw_compact_body(frame, body_area, state);
     } else {
         draw_standard_body(frame, body_area, state);
@@ -67,7 +90,7 @@ pub fn draw(frame: &mut Frame<'_>, state: &mut TuiState) {
     }
 }
 
-fn border_set(ascii_only: bool) -> ratatui::symbols::border::Set<'static> {
+pub(crate) fn border_set(ascii_only: bool) -> ratatui::symbols::border::Set<'static> {
     if ascii_only {
         ratatui::symbols::border::PLAIN
     } else {
@@ -75,7 +98,7 @@ fn border_set(ascii_only: bool) -> ratatui::symbols::border::Set<'static> {
     }
 }
 
-fn focus_style(focused: bool, no_color: bool) -> Style {
+pub(crate) fn focus_style(focused: bool, no_color: bool) -> Style {
     if no_color {
         if focused {
             Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
@@ -232,6 +255,33 @@ fn draw_compact_body(frame: &mut Frame<'_>, area: Rect, state: &mut TuiState) {
 }
 
 fn draw_linear_accessible(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
+    if state.active_space == Space::Overview && !state.fixture {
+        let mut lines = vec![
+            Line::from("OVPT Unleash (Mode lecture linéaire)"),
+            Line::from(connection_label(state)),
+            Line::from("Espace: Overview"),
+        ];
+        lines.extend(spaces::overview_lines(state));
+        lines.push(Line::from(format!(
+            "Statut: {}",
+            sanitize_single_line(&state.status_line)
+        )));
+        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+        return;
+    }
+    if state.active_space == Space::Workflows && !state.fixture {
+        let mut lines = vec![
+            Line::from("OVPT Unleash (Mode lecture linéaire)"),
+            Line::from(connection_label(state)),
+            Line::from("Espace : Workflows"),
+        ];
+        lines.extend(state.workflows.lines(
+            usize::from(area.height.saturating_sub(7)),
+            usize::from(area.width),
+        ));
+        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+        return;
+    }
     let agent_line = state.selected_agent().map_or_else(
         || String::from("Aucun agent sélectionné"),
         |a| format!("{} [{} / {}]", a.name, a.logical_state, a.invocation_state),
@@ -478,7 +528,10 @@ fn draw_palette_overlay(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
         height,
     );
     frame.render_widget(Clear, popup);
+    draw_palette(frame, popup, state);
+}
 
+fn draw_palette(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
     let filtered = state.filtered_palette_commands();
     let mut items = vec![ListItem::new(format!(
         "Recherche : {}_",
@@ -497,12 +550,15 @@ fn draw_palette_overlay(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
             cmd.operation.as_str()
         )));
     }
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_set(border_set(state.capabilities.ascii_only))
-        .title(" Palette de commandes (Entree: executer · Esc: fermer) ");
-    let list = List::new(items).block(block);
-    frame.render_widget(list, popup);
+    let block = Block::default().title(" Palette de commandes (Entree: executer · Esc: fermer) ");
+    let block = if state.capabilities.linear_reader_mode {
+        block
+    } else {
+        block
+            .borders(Borders::ALL)
+            .border_set(border_set(state.capabilities.ascii_only))
+    };
+    frame.render_widget(List::new(items).block(block), area);
 }
 
 fn draw_help_overlay(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {

@@ -9,6 +9,8 @@ use unleash_platform::PlatformError;
 use unleash_protocol::{ErrorCode, IpcError, ProtocolError, ReasonCode, RetryClass};
 use unleash_store::StoreError;
 
+use crate::config::StorageBackend;
+
 /// Erreur produite par le démarrage, la boucle IPC ou l'arrêt de `unleash-daemon`.
 #[derive(Debug, Error)]
 #[non_exhaustive]
@@ -20,6 +22,13 @@ pub enum DaemonError {
     /// Erreur de stockage `SQLite` WAL (`unleash-store`).
     #[error("Erreur de stockage daemon : {0}")]
     Store(#[from] StoreError),
+
+    /// Le moteur demandé est indisponible dans ce binaire.
+    #[error("Moteur de stockage indisponible ({backend:?})")]
+    StorageBackendUnavailable {
+        /// Moteur explicitement demandé.
+        backend: StorageBackend,
+    },
 
     /// Erreur protocolaire `unleash-protocol`.
     #[error("Erreur protocolaire daemon : {0}")]

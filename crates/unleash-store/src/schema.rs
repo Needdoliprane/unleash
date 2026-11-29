@@ -5,7 +5,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction};
 use crate::{CutpointObserver, StoreCutpoint, StoreError};
 
 /// Version du schéma `SQLite` livré par ce binaire.
-pub const CURRENT_SCHEMA_VERSION: i64 = 22;
+pub const CURRENT_SCHEMA_VERSION: i64 = 30;
 
 const APPLICATION_ID: i64 = 0x554e_4c53;
 const SCHEMA_SQL: &str = include_str!("schema.sql");
@@ -80,7 +80,7 @@ pub(crate) fn initialize(
     Ok(())
 }
 
-const fn unsupported_version(found: i64) -> StoreError {
+pub(crate) const fn unsupported_version(found: i64) -> StoreError {
     StoreError::UnsupportedSchemaVersion {
         found,
         supported_max: CURRENT_SCHEMA_VERSION,

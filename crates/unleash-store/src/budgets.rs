@@ -591,7 +591,7 @@ pub(crate) fn tx_release_capacity_reservation(
     tx_release_capacity_reservation_verified(tx, now_ms, reservation_id)
 }
 
-// Only the checkpoint transaction or the no-start path above may call this.
+// The checkpoint, verified no-start, or fenced normal exit of the owned worker may release this slot.
 pub(crate) fn tx_release_capacity_reservation_verified(
     tx: &Transaction<'_>,
     now_ms: TimestampMs,

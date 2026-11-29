@@ -90,6 +90,12 @@ pub enum AggregateKind {
     TerminalControlIntent,
     /// Durable input intention, independent of the controller revision.
     TerminalInputIntent,
+    /// Brouillon manuel de workflow, propre à un projet (`workflow_drafts`).
+    WorkflowDraft,
+    /// Rapport de validation immuable d'un brouillon de workflow.
+    WorkflowValidationReport,
+    /// Version immuable publiée d'un workflow.
+    WorkflowVersion,
 }
 
 impl AggregateKind {
@@ -122,6 +128,9 @@ impl AggregateKind {
             Self::TerminalControl => "terminal_control",
             Self::TerminalControlIntent => "terminal_control_intent",
             Self::TerminalInputIntent => "terminal_input_intent",
+            Self::WorkflowDraft => "workflow_draft",
+            Self::WorkflowValidationReport => "workflow_validation_report",
+            Self::WorkflowVersion => "workflow_version",
         }
     }
 }
@@ -322,6 +331,44 @@ pub enum CommandMutation {
     CreatePreparedWorkflowRun(Box<crate::PreparedRunPublication>),
     /// Start a prepared workflow and commit its first activation and deadlines.
     StartPreparedWorkflowRun(Box<crate::PreparedRunStart>),
+    /// Retient un brouillon manuel et ses octets exacts dans la transaction de son reçu.
+    CreateWorkflowDraft {
+        /// Identité du brouillon, égale à l'agrégat de la commande.
+        draft_id: unleash_domain::DraftId,
+        /// Projet du brouillon.
+        project_id: ProjectId,
+        /// Octets UTF-8 exacts du texte, sans analyse ni normalisation.
+        text_utf8: Vec<u8>,
+    },
+    /// Avance la révision d'un brouillon manuel déjà retenu.
+    SaveWorkflowDraft {
+        /// Identité du brouillon, égale à l'agrégat de la commande.
+        draft_id: unleash_domain::DraftId,
+        /// Projet du brouillon.
+        project_id: ProjectId,
+        /// Nouveaux octets UTF-8 exacts, sans analyse ni normalisation.
+        text_utf8: Vec<u8>,
+    },
+    /// Creates a draft that retains an exact, authorised published workflow version.
+    CreateWorkflowDraftFromVersion(Box<crate::PreparedDerivedWorkflowDraft>),
+    /// Engage une version publiée et sa référence aux octets déjà validés.
+    PublishWorkflowVersion(Box<crate::PreparedWorkflowPublication>),
+    /// Retient le rapport et son catalogue dans la transaction de son reçu.
+    RecordWorkflowValidation {
+        /// Rapport établi pour les octets exacts du brouillon.
+        report: Box<unleash_protocol::WorkflowValidationProjection>,
+        /// Octets canoniques RFC 8785 du catalogue choisi par le daemon.
+        catalogue_manifest_jcs: Vec<u8>,
+    },
+    /// Retient aussi les octets normalisés d'un rapport valide sous sa référence CAS.
+    RecordWorkflowValidationWithNormalizedObject {
+        /// Rapport établi pour les octets exacts du brouillon.
+        report: Box<unleash_protocol::WorkflowValidationProjection>,
+        /// Octets canoniques RFC 8785 du catalogue choisi par le daemon.
+        catalogue_manifest_jcs: Vec<u8>,
+        /// Pin détenu par ce rapport sur l'incarnation exacte des octets normalisés.
+        normalized_object: crate::PreparedObjectHandle,
+    },
     /// Fait transiter un `WorkflowRun` (`StartRun`, `PauseRun`, `ResumeRun`, `CancelRun`, etc.).
     TransitionWorkflowRun {
         /// Identifiant du run.
@@ -382,6 +429,7 @@ pub enum CommandMutation {
         target_state: GoalState,
     },
     /// Met à jour l'état d'une invocation.
+    /// La clôture exige d'engager aussi la sortie et les preuves.
     TransitionInvocation {
         /// Identifiant d'invocation.
         invocation_id: InvocationId,
@@ -436,6 +484,34 @@ pub enum CommandMutation {
         binding: Option<Box<crate::ModelSelectionBindingChange>>,
         /// Publication ou révocation d'une politique de modèle versionnée.
         policy: Option<Box<crate::ModelPolicyVersionChange>>,
+    },
+    /// Met à jour les réglages et une préférence versionnée dans le même commit.
+    SetSettingsWithModelSelectionBinding {
+        /// Portée des paramètres modifiés.
+        scope_kind: SettingsScopeKind,
+        /// Identifiant de portée.
+        scope_id: String,
+        /// Autorité authentifiée.
+        caller: CallerAuthority,
+        /// Autres réglages de la même modification.
+        patch: SettingsPatch,
+        /// Changement de préférence pour la référence exacte du skill.
+        binding: Box<crate::ModelSelectionBindingChange>,
+    },
+    /// Publie ou révoque une version de politique avec la préférence de skill éventuelle.
+    SetSettingsWithModelPolicy {
+        /// Portée des paramètres modifiés.
+        scope_kind: SettingsScopeKind,
+        /// Identifiant de portée.
+        scope_id: String,
+        /// Autorité authentifiée.
+        caller: CallerAuthority,
+        /// Autres réglages de la même modification.
+        patch: SettingsPatch,
+        /// Préférence engagée par la même commande.
+        binding: Option<Box<crate::ModelSelectionBindingChange>>,
+        /// Publication ou révocation versionnée.
+        policy: Box<crate::ModelPolicyVersionChange>,
     },
     /// Met à jour la politique d'isolation (`SetPolicy` : `standard` ou `strict`).
     SetPolicy {
@@ -958,6 +1034,8 @@ pub(crate) fn classify_command_replay(
             | crate::workflow_activation::COMMAND
             | crate::workflow_run_start::COMMAND
             | crate::task_assignment::COMMAND
+            | crate::workflow_validation::COMMAND
+            | crate::workflow_publication::COMMAND
     ) || (envelope.command_type == "AcquireTerminal"
         && envelope.payload.contains_key("terminal_id"))
         || (envelope.command_type == crate::agent_creation::COMMAND
@@ -1019,6 +1097,9 @@ pub(crate) fn tx_commit_command(
     crate::agent_from_task::validate_identity(req)?;
     crate::workflow_run_creation::validate_identity(req)?;
     crate::workflow_run_start::validate_identity(req)?;
+    crate::workflow_draft::validate_identity(req)?;
+    crate::workflow_validation::validate_identity(req)?;
+    crate::workflow_publication::validate_identity(req)?;
     crate::mission_scope::validate_identity(req)?;
     crate::terminal_allocations::validate_command(tx, req)?;
 
@@ -1323,38 +1404,66 @@ pub(crate) fn tx_commit_command(
     // Une commande composée ne porte qu'une référence de résultat : elle désigne la préférence
     // de skill, comme une préférence seule, car sa résolution contrôle ce reçu. La version de
     // politique publiée dans la même commande reste désignée par son propre reçu dans l'historique.
-    let (model_selection_result, model_policy_result) =
-        if let CommandMutation::SetSettingsWithModelConfiguration {
+    let (model_selection_result, model_policy_result) = match &req.mutation {
+        CommandMutation::SetSettingsWithModelConfiguration {
             scope_kind,
             scope_id,
             binding,
             policy,
             ..
-        } = &req.mutation
-        {
-            match (binding.is_some(), policy.is_some()) {
-                (true, _) => (
-                    Some(crate::model_selection_bindings::result_ref_tx(
-                        tx,
-                        *scope_kind,
-                        scope_id,
-                        receipt_id,
-                    )?),
-                    None,
-                ),
-                (false, true) => (
-                    None,
-                    Some(crate::model_policy_versions::result_ref_tx(
-                        tx,
-                        (*scope_kind, scope_id),
-                        receipt_id,
-                    )?),
-                ),
-                (false, false) => (None, None),
-            }
-        } else {
-            (None, None)
-        };
+        } => match (binding.is_some(), policy.is_some()) {
+            (true, _) => (
+                Some(crate::model_selection_bindings::result_ref_tx(
+                    tx,
+                    *scope_kind,
+                    scope_id,
+                    receipt_id,
+                )?),
+                None,
+            ),
+            (false, true) => (
+                None,
+                Some(crate::model_policy_versions::result_ref_tx(
+                    tx,
+                    (*scope_kind, scope_id),
+                    receipt_id,
+                )?),
+            ),
+            (false, false) => (None, None),
+        },
+        CommandMutation::SetSettingsWithModelSelectionBinding {
+            scope_kind,
+            scope_id,
+            ..
+        }
+        | CommandMutation::SetSettingsWithModelPolicy {
+            scope_kind,
+            scope_id,
+            binding: Some(_),
+            ..
+        } => (
+            Some(crate::model_selection_bindings::result_ref_tx(
+                tx,
+                *scope_kind,
+                scope_id,
+                receipt_id,
+            )?),
+            None,
+        ),
+        CommandMutation::SetSettingsWithModelPolicy {
+            scope_kind,
+            scope_id,
+            ..
+        } => (
+            None,
+            Some(crate::model_policy_versions::result_ref_tx(
+                tx,
+                (*scope_kind, scope_id),
+                receipt_id,
+            )?),
+        ),
+        _ => (None, None),
+    };
     let receipt = CommandReceipt {
         receipt_id,
         command_id: req.envelope.command_id,
@@ -2138,6 +2247,65 @@ fn apply_command_mutation(
             start,
             generated_events,
         ),
+        CommandMutation::CreateWorkflowDraft {
+            draft_id,
+            project_id,
+            text_utf8,
+        } => crate::workflow_draft::insert_tx(
+            tx,
+            now_ms,
+            daemon.schema_version,
+            &crate::workflow_draft::NewWorkflowDraft {
+                draft_id: *draft_id,
+                project_id: *project_id,
+                text_utf8,
+                actor_id,
+                expected_revision: expected_rev,
+                command_id: cmd_id,
+            },
+        ),
+        CommandMutation::CreateWorkflowDraftFromVersion(draft) => {
+            crate::workflow_draft::derived::commit_tx(
+                tx,
+                (config, daemon, now_ms),
+                envelope,
+                actor_id,
+                draft,
+            )
+        }
+        CommandMutation::SaveWorkflowDraft {
+            draft_id,
+            project_id,
+            text_utf8,
+        } => {
+            crate::workflow_draft::save_tx(tx, now_ms, envelope, *draft_id, *project_id, text_utf8)
+        }
+        CommandMutation::PublishWorkflowVersion(publication) => {
+            crate::workflow_publication::commit_tx(
+                tx,
+                config,
+                now_ms,
+                envelope,
+                publication,
+                generated_events,
+            )
+        }
+        CommandMutation::RecordWorkflowValidation {
+            report,
+            catalogue_manifest_jcs,
+        } => crate::workflow_validation::insert_tx(tx, envelope, report, catalogue_manifest_jcs),
+        CommandMutation::RecordWorkflowValidationWithNormalizedObject {
+            report,
+            catalogue_manifest_jcs,
+            normalized_object,
+        } => crate::workflow_validation::insert_with_normalized_object_tx(
+            tx,
+            (config, now_ms),
+            envelope,
+            report,
+            catalogue_manifest_jcs,
+            normalized_object,
+        ),
         CommandMutation::TransitionWorkflowRun {
             run_id,
             target_state,
@@ -2308,6 +2476,12 @@ fn apply_command_mutation(
                     command_id: Some(cmd_id),
                 });
             }
+            if *target_state == InvocationState::Completed {
+                return Err(StoreError::EvidenceUnavailable(
+                    "La clôture de l'invocation exige une sortie et des preuves durables"
+                        .to_owned(),
+                ));
+            }
             let next_rev = rev.saturating_add(1);
             let wr = wait_reason.map(|w| w.to_string());
             tx.execute(
@@ -2382,7 +2556,21 @@ fn apply_command_mutation(
             caller,
             patch,
         }
+        | CommandMutation::SetSettingsWithModelSelectionBinding {
+            scope_kind,
+            scope_id,
+            caller,
+            patch,
+            ..
+        }
         | CommandMutation::SetSettingsWithModelConfiguration {
+            scope_kind,
+            scope_id,
+            caller,
+            patch,
+            ..
+        }
+        | CommandMutation::SetSettingsWithModelPolicy {
             scope_kind,
             scope_id,
             caller,
@@ -2411,45 +2599,54 @@ fn apply_command_mutation(
                 patch,
                 config.id_generator.as_ref(),
             )?;
-            if let CommandMutation::SetSettingsWithModelConfiguration {
-                binding, policy, ..
-            } = mutation
+            let (binding, policy) = match mutation {
+                CommandMutation::SetSettingsWithModelConfiguration { binding, policy, .. } => {
+                    if binding.is_none() && policy.is_none() {
+                        return Err(StoreError::InvariantViolation(
+                            "model configuration command carries no change".to_owned(),
+                        ));
+                    }
+                    (binding.as_deref(), policy.as_deref())
+                }
+                CommandMutation::SetSettingsWithModelSelectionBinding { binding, .. } => {
+                    (Some(binding.as_ref()), None)
+                }
+                CommandMutation::SetSettingsWithModelPolicy { binding, policy, .. } => {
+                    (binding.as_deref(), Some(policy.as_ref()))
+                }
+                _ => (None, None),
+            };
+            if (binding.is_some() || policy.is_some())
+                && (&caller.actor_id != actor_id || envelope.command_type != "SetSettings")
             {
-                if binding.is_none() && policy.is_none() {
-                    return Err(StoreError::InvariantViolation(
-                        "model configuration command carries no change".to_owned(),
-                    ));
-                }
-                if &caller.actor_id != actor_id || envelope.command_type != "SetSettings" {
-                    return Err(StoreError::InvariantViolation(
-                        "model configuration command identity diverges".to_owned(),
-                    ));
-                }
-                if let Some(binding) = binding {
-                    crate::model_selection_bindings::append_tx(
-                        tx,
-                        (*scope_kind, scope_id),
-                        crate::model_selection_bindings::BindingEdit {
-                            command: envelope,
-                            actor: actor_id,
-                            receipt_id,
-                        },
-                        binding,
-                        config.id_generator.as_ref(),
-                    )?;
-                }
-                if let Some(policy) = policy {
-                    crate::model_policy_versions::append_tx(
-                        tx,
-                        (*scope_kind, scope_id),
-                        crate::model_policy_versions::PolicyEdit {
-                            command: envelope,
-                            caller,
-                            receipt_id,
-                        },
-                        policy,
-                    )?;
-                }
+                return Err(StoreError::InvariantViolation(
+                    "model configuration command identity diverges".to_owned(),
+                ));
+            }
+            if let Some(binding) = binding {
+                crate::model_selection_bindings::append_tx(
+                    tx,
+                    (*scope_kind, scope_id),
+                    crate::model_selection_bindings::BindingEdit {
+                        command: envelope,
+                        actor: actor_id,
+                        receipt_id,
+                    },
+                    binding,
+                    config.id_generator.as_ref(),
+                )?;
+            }
+            if let Some(policy) = policy {
+                crate::model_policy_versions::append_tx(
+                    tx,
+                    (*scope_kind, scope_id),
+                    crate::model_policy_versions::PolicyEdit {
+                        command: envelope,
+                        caller,
+                        receipt_id,
+                    },
+                    policy,
+                )?;
             }
             let mut payload = Map::new();
             payload.insert(
@@ -3005,7 +3202,10 @@ fn apply_command_mutation(
     }
 }
 
-fn ensure_creation_rev(expected_rev: Revision, cmd_id: CommandId) -> Result<(), StoreError> {
+pub(crate) fn ensure_creation_rev(
+    expected_rev: Revision,
+    cmd_id: CommandId,
+) -> Result<(), StoreError> {
     if expected_rev != Revision::INITIAL {
         return Err(StoreError::RevisionConflict {
             current_revision: Revision::INITIAL,

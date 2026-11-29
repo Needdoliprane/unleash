@@ -23,7 +23,7 @@ use crate::fs_sync::{
 };
 use crate::objects::{object_relative_path, safe_artifact_path};
 use crate::qualification::{apply_and_verify_writer_pragmas, inspect_and_verify_build};
-use crate::schema;
+use crate::schema::{self, CURRENT_SCHEMA_VERSION};
 
 /// État d'une demande de restauration dans `restore_requests` ou le manifeste privé.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1973,6 +1973,11 @@ pub(crate) fn execute_restore_backup(
     req: &RestoreBackupRequest,
     target_config: &StoreConfig,
 ) -> Result<RestoreActivationResult, StoreError> {
+    if target_config.max_supported_schema_version != CURRENT_SCHEMA_VERSION {
+        return Err(schema::unsupported_version(
+            target_config.max_supported_schema_version,
+        ));
+    }
     // Refuser l'ancienne lignée avant toute recherche de sauvegarde, de reçu ou allocation
     // (REQ-REC-005, REQ-REC-007) : une autorité périmée n'apprend rien de la cible.
     if target_config.db_path.try_exists()? {

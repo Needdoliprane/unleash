@@ -2,7 +2,7 @@
 
 #[allow(
     dead_code,
-    reason = "Certaines suites utilisent seulement une partie de la fixture de workflow"
+    reason = "Les suites qui partagent cette fixture en utilisent des parties différentes"
 )]
 #[path = "workflow_task.rs"]
 pub(crate) mod workflow_task;
@@ -26,12 +26,49 @@ pub(crate) fn prepare(
     prepare_with_role(config, actor, role_level, customize, |_| {})
 }
 
+/// Publie la fixture en laissant la suite retoucher le rôle publié.
 pub(crate) fn prepare_with_role(
     config: StoreConfig,
     actor: ActorId,
     role_level: AgentLevel,
     customize: impl FnOnce(&mut Value, &mut Value, ProjectId),
     customize_role: impl FnOnce(&mut Value),
+) -> (Fixture, CommandEnvelope, CallerAuthority) {
+    prepare_fixture(
+        config,
+        actor,
+        role_level,
+        customize,
+        customize_role,
+        |_, _| {},
+    )
+}
+
+/// Publie la fixture en laissant la suite retoucher le skill d'entrée et le profil de contrat.
+pub(crate) fn prepare_with_entry_documents(
+    config: StoreConfig,
+    actor: ActorId,
+    role_level: AgentLevel,
+    customize: impl FnOnce(&mut Value, &mut Value, ProjectId),
+    customize_entry_documents: impl FnOnce(&mut Value, &mut Value),
+) -> (Fixture, CommandEnvelope, CallerAuthority) {
+    prepare_fixture(
+        config,
+        actor,
+        role_level,
+        customize,
+        |_| {},
+        customize_entry_documents,
+    )
+}
+
+fn prepare_fixture(
+    config: StoreConfig,
+    actor: ActorId,
+    role_level: AgentLevel,
+    customize: impl FnOnce(&mut Value, &mut Value, ProjectId),
+    customize_role: impl FnOnce(&mut Value),
+    customize_entry_documents: impl FnOnce(&mut Value, &mut Value),
 ) -> (Fixture, CommandEnvelope, CallerAuthority) {
     let store = UnleashStore::open(config).unwrap();
     let principal = actor.to_string();
@@ -53,7 +90,7 @@ pub(crate) fn prepare_with_role(
         "schema_version": 1,
         "mission_id": fixture.mission,
         "mission_revision": 1,
-        "scopes": {"implementation": {"scope_id":"fixture.restricted", "scope_revision":7}},
+        "scopes": {"implementation": {"scope_id":"fixture.restricted","scope_revision":7}},
     });
     customize(&mut workflow, &mut scope_document, project);
     let definition = canonicalize_to_vec(&workflow).unwrap();
@@ -89,7 +126,12 @@ pub(crate) fn prepare_with_role(
         "role-v1",
         &role,
     );
-    publish_entry_skill_and_contract(&fixture, &principal, project);
+    publish_entry_skill_and_contract(
+        &fixture,
+        &principal,
+        project,
+        customize_entry_documents,
+    );
     command.payload = serde_json::from_value(json!({
         "mission_id": fixture.mission,
         "mission_revision": 1,
@@ -106,14 +148,20 @@ pub(crate) fn prepare_with_role(
     (fixture, command, caller)
 }
 
-fn publish_entry_skill_and_contract(fixture: &Fixture, principal: &str, project: ProjectId) {
+/// Publie le skill d'entrée et le profil de contrat du contrat R7 courant (REQ-SKILL-005).
+fn publish_entry_skill_and_contract(
+    fixture: &Fixture,
+    principal: &str,
+    project: ProjectId,
+    customize_entry_documents: impl FnOnce(&mut Value, &mut Value),
+) {
     let input = json!({"type":"object"});
     let output = json!({"type":"object"});
     let rule = json!({
         "id":"output-shape", "validator":"json_schema", "phase":"completion",
         "severity":"required", "on_unknown":"block", "parameters":{"target":"output"}
     });
-    let profile = json!({
+    let mut profile = json!({
         "schema_version":"unleash.contract-profile.v1", "profile_id":"contract.fixture",
         "version":1, "canonicalization":"RFC8785", "allowed_extension_validators":[],
         "input_schema_sha256":canonical_sha256(&input).unwrap().hex(),
@@ -125,7 +173,7 @@ fn publish_entry_skill_and_contract(fixture: &Fixture, principal: &str, project:
             "validator_catalog":{"id":"validator-catalog", "version":1}
         }
     });
-    let skill = json!({
+    let mut skill = json!({
         "schema_version":"unleash.skill.v1", "skill_id":"skill.fixture", "version":1,
         "scope":{"kind":"project", "owner_id":project},
         "name":"Check task output", "description":"Validate the shape of a task result.",
@@ -137,6 +185,7 @@ fn publish_entry_skill_and_contract(fixture: &Fixture, principal: &str, project:
         "provenance":{"author":principal, "source_uri":null, "license":"Apache-2.0",
                       "discovery_receipt_id":"skill-v1-discovery", "derived_from":[]}
     });
+    customize_entry_documents(&mut skill, &mut profile);
     publish_fixture_version(
         fixture,
         principal,
@@ -163,19 +212,41 @@ pub(crate) fn publish_fixture_version(
     version: &str,
     document: &Value,
 ) {
-    let bytes = canonicalize_to_vec(document).unwrap();
-    let digest = Sha256Digest::from_bytes(&bytes);
-    fixture.retain_object(&bytes, "registry_version", version, "content_hash");
-    let lineage = fixture.store.active_authority_generation().unwrap();
     let project = fixture
         .envelope(22, RUN.as_uuid(), Revision::INITIAL, "CreateRun")
         .project_id
         .unwrap();
-    let (kind, entry, version) = (kind.to_owned(), entry.to_owned(), version.to_owned());
+    publish_scoped_fixture_version(
+        fixture,
+        principal,
+        kind,
+        ("project", &project.to_string()),
+        entry,
+        (version, 1),
+        document,
+    );
+}
+
+pub(crate) fn publish_scoped_fixture_version(
+    fixture: &Fixture,
+    principal: &str,
+    kind: &str,
+    scope: (&str, &str),
+    entry: &str,
+    identity: (&str, u32),
+    document: &Value,
+) -> Sha256Digest {
+    let (version_id, version) = identity;
+    let bytes = canonicalize_to_vec(document).unwrap();
+    let digest = Sha256Digest::from_bytes(&bytes);
+    fixture.retain_object(&bytes, "registry_version", version_id, "content_hash");
+    let lineage = fixture.store.active_authority_generation().unwrap();
+    let (scope_kind, scope_owner) = (scope.0.to_owned(), scope.1.to_owned());
+    let (kind, entry, version_id) = (kind.to_owned(), entry.to_owned(), version_id.to_owned());
     let principal = principal.to_owned();
     fixture.store.execute_in_writer_tx(WriteCriticality::Normal, move |tx, time| {
-        let discovery = format!("{version}-discovery");
-        let evaluation = format!("{version}-evaluation");
+        let discovery = format!("{version_id}-discovery");
+        let evaluation = format!("{version_id}-evaluation");
         tx.execute(
             "INSERT INTO discovery_receipts
               (discovery_receipt_id,authority_generation,decision,content_hash,created_at_ms)
@@ -187,22 +258,24 @@ pub(crate) fn publish_fixture_version(
               (evaluation_report_id,subject_kind,subject_id,required_checks,judge_policy,result,
                content_hash,created_at_ms)
              VALUES (?1,?2,?3,'[]','fixture','passed',?4,?5)",
-            rusqlite::params![evaluation,kind,version,digest.to_string(),time.as_i64()],
+            rusqlite::params![evaluation,kind,version_id,digest.to_string(),time.as_i64()],
         )?;
         tx.execute(
             "INSERT INTO registry_entries (entry_kind,scope_kind,scope_owner_key,entry_id,state,revision)
-             VALUES (?1,'project',?2,?3,'active',1)",
-            rusqlite::params![kind,project.to_string(),entry],
+             VALUES (?1,?2,?3,?4,'active',1)
+             ON CONFLICT(entry_kind,scope_kind,scope_owner_key,entry_id) DO NOTHING",
+            rusqlite::params![kind,scope_kind,scope_owner,entry],
         )?;
         tx.execute(
             "INSERT INTO registry_versions
               (registry_version_id,entry_kind,scope_kind,scope_owner_key,entry_id,version,
                schema_version,content_hash,publication_state,author_principal_id,
                discovery_receipt_id,evaluation_report_id,published_at_ms)
-             VALUES (?1,?2,'project',?3,?4,1,1,?5,'published',?6,?7,?8,?9)",
-            rusqlite::params![version,kind,project.to_string(),entry,digest.to_string(),principal,
-                              discovery,evaluation,time.as_i64()],
+             VALUES (?1,?2,?3,?4,?5,?6,1,?7,'published',?8,?9,?10,?11)",
+            rusqlite::params![version_id,kind,scope_kind,scope_owner,entry,version,digest.to_string(),
+                              principal,discovery,evaluation,time.as_i64()],
         )?;
         Ok(())
     }).unwrap();
+    digest
 }

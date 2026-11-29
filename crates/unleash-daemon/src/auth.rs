@@ -217,7 +217,12 @@ pub fn authorize_command(
     }
 
     let required = match cmd.command_type.as_str() {
-        "CreateProject" | "ReviseProject" => Capability::ManageProjects,
+        "CreateProject"
+        | "CreateWorkflowDraft"
+        | "SaveWorkflowDraft"
+        | "ReviseProject"
+        | "ValidateWorkflowDraft"
+        | "PublishWorkflowVersion" => Capability::ManageProjects,
         "SetSettings"
         | "SetPolicy"
         | "ConfigureGuard"
@@ -303,6 +308,9 @@ pub fn authorize_query(
         | "GetAgent"
         | "GetInvocation"
         | "GetRun"
+        | "GetWorkflowDraft"
+        | "GetWorkflowValidation"
+        | "ListRuns"
         | "ListProviderProfiles" => Capability::QueryState,
         _ => {
             return Err(IpcError::new(

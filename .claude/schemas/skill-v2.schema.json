@@ -1,0 +1,74 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ovpt:unleash:skill:2",
+  "title": "Skill OVPT Unleash v2 avec exécuteur natif",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "skill_id",
+    "version",
+    "name",
+    "description",
+    "scope",
+    "instructions",
+    "native_executor",
+    "input_schema",
+    "output_schema",
+    "requested_capabilities",
+    "tools",
+    "contract",
+    "resources",
+    "acl",
+    "provenance",
+    "evaluation_policy"
+  ],
+  "properties": {
+    "schema_version": { "const": "unleash.skill.v2" },
+    "skill_id": { "$ref": "urn:ovpt:unleash:skill:1#/properties/skill_id" },
+    "version": { "$ref": "urn:ovpt:unleash:skill:1#/properties/version" },
+    "name": { "$ref": "urn:ovpt:unleash:skill:1#/properties/name" },
+    "description": { "$ref": "urn:ovpt:unleash:skill:1#/properties/description" },
+    "scope": { "$ref": "urn:ovpt:unleash:skill:1#/properties/scope" },
+    "instructions": { "$ref": "urn:ovpt:unleash:skill:1#/properties/instructions" },
+    "native_executor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "version"],
+      "properties": {
+        "kind": { "const": "json_sha256" },
+        "version": {
+          "type": "integer",
+          "const": 1,
+          "description": "Les octets JSON du bundle encodent cette version sous la forme entière canonique 1."
+        }
+      }
+    },
+    "input_schema": { "$ref": "urn:ovpt:unleash:skill:1#/properties/input_schema" },
+    "output_schema": { "$ref": "urn:ovpt:unleash:skill:1#/properties/output_schema" },
+    "requested_capabilities": { "$ref": "urn:ovpt:unleash:skill:1#/properties/requested_capabilities" },
+    "tools": { "$ref": "urn:ovpt:unleash:skill:1#/properties/tools" },
+    "contract": { "$ref": "urn:ovpt:unleash:skill:1#/properties/contract" },
+    "resources": {
+      "type": "array",
+      "minItems": 0,
+      "maxItems": 128,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["path", "sha256"],
+        "properties": {
+          "path": { "$ref": "urn:ovpt:unleash:skill:1#/properties/resources/items/properties/path" },
+          "sha256": {
+            "type": "string",
+            "pattern": "^sha256:[0-9a-f]{64}$",
+            "maxLength": 71
+          }
+        }
+      }
+    },
+    "acl": { "$ref": "urn:ovpt:unleash:skill:1#/properties/acl" },
+    "provenance": { "$ref": "urn:ovpt:unleash:skill:1#/properties/provenance" },
+    "evaluation_policy": { "$ref": "urn:ovpt:unleash:skill:1#/properties/evaluation_policy" }
+  }
+}

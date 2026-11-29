@@ -1,157 +1,55 @@
 -- SPDX-License-Identifier: Apache-2.0
--- REQ-PERSIST-005 : création du catalogue SQLite courant de M2.
+-- Schéma SQLite courant (REQ-PERSIST-005) : union des catalogues des lignées M2 et M3.
+-- Le catalogue de la lignée M2 y est entier ; `backup_requests` accepte ses deux motifs
+-- de blocage supplémentaires et `workflow_versions` porte `publication_project_id`.
 
-CREATE TABLE store_runtime_manifests (
-    manifest_seq INTEGER PRIMARY KEY AUTOINCREMENT,
-    sqlite_version TEXT NOT NULL,
-    sqlite_source_id TEXT NOT NULL,
-    expected_source_id TEXT NOT NULL,
-    compile_options_json TEXT NOT NULL,
-    effective_pragmas_json TEXT NOT NULL,
-    authority_generation TEXT,
-    daemon_epoch INTEGER,
-    qualified_at_ms INTEGER NOT NULL
+CREATE TABLE action_dispatches (
+    dispatch_id TEXT PRIMARY KEY,
+    action_id TEXT NOT NULL REFERENCES actions(action_id),
+    ordinal INTEGER NOT NULL CHECK (ordinal >= 1),
+    adapter_id TEXT NOT NULL,
+    request_hash TEXT NOT NULL,
+    provider_request_id TEXT,
+    started_at_ms INTEGER NOT NULL,
+    ended_at_ms INTEGER,
+    transport_state TEXT NOT NULL,
+    receipt_hash TEXT,
+    UNIQUE (action_id, ordinal)
 ) STRICT;
 
-CREATE TABLE daemon_state (
-    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
-    owner_uid INTEGER NOT NULL CHECK (owner_uid >= 0),
+CREATE TABLE actions (
+    action_id TEXT PRIMARY KEY,
+    origin_kind TEXT NOT NULL CHECK (origin_kind IN ('invocation', 'replay', 'control_plane')),
+    control_principal_id TEXT REFERENCES principals(principal_id),
+    run_id TEXT REFERENCES workflow_runs(run_id),
+    step_id TEXT REFERENCES step_instances(step_id),
+    invocation_id TEXT REFERENCES invocations(invocation_id),
+    attempt_id TEXT REFERENCES invocation_attempts(attempt_id),
+    replay_worker_id TEXT,
+    action_type TEXT NOT NULL,
+    payload_hash TEXT NOT NULL,
+    authorization_ref TEXT,
+    policy_revision INTEGER NOT NULL CHECK (policy_revision >= 0),
+    resource_lease_id TEXT REFERENCES resource_leases(lease_id),
     authority_generation TEXT NOT NULL,
     daemon_epoch INTEGER NOT NULL CHECK (daemon_epoch >= 0),
-    daemon_instance_id TEXT NOT NULL,
-    boot_identity TEXT NOT NULL,
-    stream_id TEXT NOT NULL,
-    schema_version INTEGER NOT NULL CHECK (schema_version >= 1),
-    mode TEXT NOT NULL CHECK (mode IN ('starting', 'recovering', 'ready', 'degraded', 'read_only_recovery', 'draining', 'stopped')),
+    fence INTEGER NOT NULL CHECK (fence >= 0),
+    state TEXT NOT NULL CHECK (state IN ('prepared', 'authorizing', 'approval_required', 'authorized', 'denied', 'dispatching', 'in_flight', 'observed_success', 'observed_failure', 'outcome_unknown', 'cancel_requested', 'cancelled')),
+    reconcile_strategy TEXT NOT NULL CHECK (reconcile_strategy IN ('read_only_retryable', 'local_compare_and_set', 'provider_idempotency', 'observe_then_decide', 'manual_reconciliation')),
+    provider_idempotency_key TEXT,
     revision INTEGER NOT NULL CHECK (revision >= 0),
-    started_at_ms INTEGER NOT NULL
+    created_at_ms INTEGER NOT NULL, project_id TEXT, scope_key TEXT, approval_scope TEXT, subject_kind TEXT, subject_id TEXT, reconciliation_status TEXT, disposition TEXT, disposition_reason TEXT, disposition_evidence_ref TEXT, disposition_receipt_id TEXT, disposition_decided_by TEXT, disposition_decided_at_ms INTEGER, updated_at_ms INTEGER NOT NULL DEFAULT 0,
+    CHECK ((origin_kind = 'invocation' AND invocation_id IS NOT NULL AND attempt_id IS NOT NULL AND replay_worker_id IS NULL AND control_principal_id IS NULL)
+        OR (origin_kind = 'replay' AND replay_worker_id IS NOT NULL AND run_id IS NOT NULL AND step_id IS NOT NULL AND invocation_id IS NULL AND attempt_id IS NULL AND control_principal_id IS NULL)
+        OR (origin_kind = 'control_plane' AND control_principal_id IS NOT NULL AND invocation_id IS NULL AND attempt_id IS NULL AND replay_worker_id IS NULL)),
+    CHECK (state NOT IN ('prepared', 'authorizing', 'approval_required') OR authorization_ref IS NULL)
 ) STRICT;
 
-CREATE TABLE command_receipts (
-    actor_id TEXT NOT NULL,
-    command_id TEXT NOT NULL,
-    authority_generation TEXT NOT NULL,
-    receipt_id TEXT NOT NULL UNIQUE,
-    request_id TEXT NOT NULL,
-    command_type TEXT NOT NULL,
-    command_digest TEXT NOT NULL,
-    aggregate_id TEXT NOT NULL,
-    state TEXT NOT NULL CHECK (state IN ('accepted', 'completed', 'blocked', 'rejected')),
-    response_state TEXT NOT NULL CHECK (response_state IN ('full', 'tombstone')),
-    response_json TEXT,
-    response_retained_until_ms INTEGER NOT NULL,
-    first_event_seq INTEGER,
-    last_event_seq INTEGER,
-    committed_at_ms INTEGER NOT NULL,
-    PRIMARY KEY (actor_id, command_id),
-    CHECK ((response_state = 'full' AND response_json IS NOT NULL) OR (response_state = 'tombstone' AND response_json IS NULL))
-) STRICT;
+CREATE TABLE admission_eligibility_observations(observation_seq INTEGER PRIMARY KEY AUTOINCREMENT,evidence_id TEXT NOT NULL UNIQUE REFERENCES evidence(evidence_id),valid_until_ms INTEGER NOT NULL,urgency TEXT NOT NULL CHECK(urgency IN ('ordinary','urgent_control'))) STRICT;
 
-CREATE INDEX idx_command_receipts_lineage ON command_receipts(authority_generation, committed_at_ms);
+CREATE TABLE admission_observation_clock(singleton INTEGER PRIMARY KEY CHECK(singleton=1),revision INTEGER NOT NULL CHECK(revision>=0)) STRICT;
 
-CREATE INDEX idx_command_receipts_retention ON command_receipts(response_state, response_retained_until_ms);
-
-CREATE TRIGGER trg_command_receipts_immutable_fields
-BEFORE UPDATE ON command_receipts
-FOR EACH ROW
-WHEN NEW.actor_id != OLD.actor_id
-  OR NEW.command_id != OLD.command_id
-  OR NEW.authority_generation != OLD.authority_generation
-  OR NEW.receipt_id != OLD.receipt_id
-  OR NEW.command_digest != OLD.command_digest
-  OR NEW.state != OLD.state
-  OR NEW.response_retained_until_ms < OLD.response_retained_until_ms
-  OR (OLD.response_state = 'tombstone' AND NEW.response_state = 'full')
-BEGIN
-    SELECT RAISE(ABORT, 'command_receipts immutable key/digest/lineage/retention violation');
-END;
-
-CREATE TABLE events (
-    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
-    event_id TEXT NOT NULL UNIQUE,
-    stream_id TEXT NOT NULL,
-    aggregate_type TEXT NOT NULL,
-    aggregate_id TEXT NOT NULL,
-    aggregate_revision INTEGER NOT NULL CHECK (aggregate_revision >= 1),
-    event_ordinal INTEGER NOT NULL CHECK (event_ordinal >= 0),
-    event_type TEXT NOT NULL,
-    schema_version INTEGER NOT NULL CHECK (schema_version = 1),
-    project_id TEXT,
-    actor_ref TEXT NOT NULL,
-    actor_id TEXT NOT NULL,
-    occurred_at_ms INTEGER NOT NULL,
-    recorded_at_ms INTEGER NOT NULL,
-    payload_json TEXT NOT NULL,
-    payload_state TEXT NOT NULL CHECK (payload_state IN ('full', 'tombstone')),
-    payload_hash TEXT NOT NULL,
-    sensitivity TEXT NOT NULL CHECK (sensitivity IN ('public', 'project', 'confidential', 'restricted')),
-    command_actor_id TEXT,
-    command_id TEXT,
-    causation_kind TEXT NOT NULL CHECK (causation_kind IN ('command', 'event', 'action', 'timer', 'external')),
-    causation_id TEXT NOT NULL,
-    causation_receipt_id TEXT,
-    correlation_id TEXT NOT NULL,
-    UNIQUE (aggregate_type, aggregate_id, aggregate_revision, event_ordinal),
-    CHECK ((command_actor_id IS NULL AND command_id IS NULL) OR (command_actor_id IS NOT NULL AND command_id IS NOT NULL)),
-    CHECK ((causation_kind = 'command' AND causation_receipt_id IS NOT NULL AND causation_id = causation_receipt_id) OR (causation_kind != 'command' AND causation_receipt_id IS NULL)),
-    FOREIGN KEY (command_actor_id, command_id) REFERENCES command_receipts(actor_id, command_id) DEFERRABLE INITIALLY DEFERRED,
-    FOREIGN KEY (causation_receipt_id) REFERENCES command_receipts(receipt_id) DEFERRABLE INITIALLY DEFERRED
-) STRICT;
-
-CREATE INDEX idx_events_stream_seq ON events(stream_id, sequence);
-
-CREATE INDEX idx_events_aggregate ON events(aggregate_type, aggregate_id, aggregate_revision);
-
-CREATE INDEX idx_events_recorded ON events(recorded_at_ms);
-
-CREATE TRIGGER trg_events_no_physical_delete
-BEFORE DELETE ON events
-BEGIN
-    SELECT RAISE(ABORT, 'events rows must never be physically deleted');
-END;
-
-CREATE TABLE outbox (
-    event_id TEXT NOT NULL REFERENCES events(event_id),
-    destination TEXT NOT NULL,
-    state TEXT NOT NULL CHECK (state IN ('pending', 'leased', 'acked', 'dead_letter')),
-    delivery_attempt INTEGER NOT NULL DEFAULT 0 CHECK (delivery_attempt >= 0),
-    next_attempt_at_ms INTEGER NOT NULL,
-    authority_generation TEXT,
-    lease_epoch INTEGER,
-    consumer_version TEXT,
-    delivery_key TEXT NOT NULL UNIQUE,
-    acked_at_ms INTEGER,
-    last_error TEXT,
-    rearm_count INTEGER NOT NULL DEFAULT 0 CHECK (rearm_count IN (0, 1)),
-    PRIMARY KEY (event_id, destination)
-) STRICT;
-
-CREATE INDEX idx_outbox_state_next ON outbox(state, next_attempt_at_ms);
-
-CREATE TABLE inbox (
-    consumer_id TEXT NOT NULL,
-    event_id TEXT NOT NULL REFERENCES events(event_id),
-    processed_at_ms INTEGER NOT NULL,
-    result_hash TEXT NOT NULL,
-    PRIMARY KEY (consumer_id, event_id)
-) STRICT;
-
-CREATE TABLE projects (
-    project_id TEXT PRIMARY KEY,
-    name TEXT NOT NULL,
-    weight INTEGER NOT NULL DEFAULT 1 CHECK (weight BETWEEN 1 AND 10),
-    state TEXT NOT NULL DEFAULT 'active',
-    revision INTEGER NOT NULL DEFAULT 0 CHECK (revision >= 0),
-    created_at_ms INTEGER NOT NULL
-, description TEXT NOT NULL DEFAULT '', primary_root_path TEXT, sources_json TEXT NOT NULL DEFAULT '[]', repositories_json TEXT NOT NULL DEFAULT '[]', settings_json TEXT NOT NULL DEFAULT '{}', updated_at_ms INTEGER NOT NULL DEFAULT 0) STRICT;
-
-CREATE TABLE principals (
-    principal_id TEXT PRIMARY KEY,
-    principal_kind TEXT NOT NULL CHECK (principal_kind IN ('user', 'service', 'agent', 'system')),
-    actor_id TEXT NOT NULL UNIQUE,
-    state TEXT NOT NULL DEFAULT 'active',
-    created_at_ms INTEGER NOT NULL
-) STRICT;
+CREATE TABLE admission_source_clock(singleton INTEGER PRIMARY KEY CHECK(singleton=1),revision INTEGER NOT NULL CHECK(revision>=0)) STRICT;
 
 CREATE TABLE agents (
     agent_id TEXT PRIMARY KEY,
@@ -163,275 +61,185 @@ CREATE TABLE agents (
     revision INTEGER NOT NULL CHECK (revision >= 0)
 ) STRICT;
 
-CREATE TRIGGER trg_agents_immutable_creator
-BEFORE UPDATE ON agents
-FOR EACH ROW
-WHEN NEW.created_by_agent_id IS NOT OLD.created_by_agent_id
-BEGIN
-    SELECT RAISE(ABORT, 'agents.created_by_agent_id is immutable');
-END;
-
-CREATE TABLE worktrees (
-    worktree_id TEXT PRIMARY KEY,
-    project_id TEXT NOT NULL REFERENCES projects(project_id),
-    repo_id TEXT NOT NULL,
-    canonical_path TEXT NOT NULL,
-    state TEXT NOT NULL,
+CREATE TABLE alerts (
+    alert_id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    severity TEXT NOT NULL CHECK (severity IN ('info', 'warning', 'error', 'blocking')),
+    state TEXT NOT NULL CHECK (state IN ('active', 'acknowledged', 'resolved', 'superseded')),
+    blocking INTEGER NOT NULL DEFAULT 0 CHECK (blocking IN (0, 1)),
+    project_id TEXT REFERENCES projects(project_id) ON DELETE CASCADE,
+    subject_kind TEXT NOT NULL,
+    subject_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    reason_code TEXT,
+    evidence_ref TEXT,
+    allowed_operations_json TEXT NOT NULL DEFAULT '[]',
     revision INTEGER NOT NULL DEFAULT 0 CHECK (revision >= 0),
-    created_at_ms INTEGER NOT NULL
-) STRICT;
-
-CREATE TABLE goals (
-    goal_id TEXT PRIMARY KEY,
-    project_id TEXT NOT NULL REFERENCES projects(project_id),
-    owner_kind TEXT NOT NULL CHECK (owner_kind IN ('user', 'agent')),
-    owner_user_id TEXT REFERENCES principals(principal_id),
-    owner_agent_id TEXT REFERENCES agents(agent_id),
-    owner_epoch INTEGER NOT NULL DEFAULT 0 CHECK (owner_epoch >= 0),
-    completion_policy TEXT NOT NULL CHECK (completion_policy IN ('mechanical', 'human', 'owner_agent')),
-    state TEXT NOT NULL CHECK (state IN ('draft', 'active', 'blocked', 'achieved', 'cancelled')),
-    definition_ref TEXT NOT NULL,
-    revision INTEGER NOT NULL CHECK (revision >= 0),
     created_at_ms INTEGER NOT NULL,
-    CHECK ((owner_kind = 'user' AND owner_user_id IS NOT NULL AND owner_agent_id IS NULL)
-        OR (owner_kind = 'agent' AND owner_agent_id IS NOT NULL AND owner_user_id IS NULL))
+    updated_at_ms INTEGER NOT NULL,
+    resolved_at_ms INTEGER
 ) STRICT;
 
-CREATE TABLE missions (
-    mission_id TEXT PRIMARY KEY,
-    goal_id TEXT REFERENCES goals(goal_id),
-    project_id TEXT NOT NULL REFERENCES projects(project_id),
-    owner_kind TEXT NOT NULL CHECK (owner_kind IN ('user', 'agent')),
-    owner_user_id TEXT REFERENCES principals(principal_id),
-    owner_agent_id TEXT REFERENCES agents(agent_id),
-    completion_policy TEXT NOT NULL CHECK (completion_policy IN ('mechanical', 'human', 'owner_agent')),
-    leader_agent_id TEXT REFERENCES agents(agent_id),
-    worktree_id TEXT REFERENCES worktrees(worktree_id),
-    state TEXT NOT NULL CHECK (state IN ('proposed', 'ready', 'active', 'paused', 'blocked', 'succeeded', 'failed', 'cancelled')),
-    revision INTEGER NOT NULL CHECK (revision >= 0),
-    CHECK ((owner_kind = 'user' AND owner_user_id IS NOT NULL AND owner_agent_id IS NULL)
-        OR (owner_kind = 'agent' AND owner_agent_id IS NOT NULL AND owner_user_id IS NULL))
-) STRICT;
-
-CREATE TABLE object_records (
-    object_hash TEXT PRIMARY KEY,
-    object_generation INTEGER NOT NULL CHECK (object_generation >= 1),
-    relative_path TEXT NOT NULL UNIQUE,
-    byte_length INTEGER NOT NULL CHECK (byte_length >= 0),
-    media_type TEXT NOT NULL,
-    state TEXT NOT NULL CHECK (state IN ('prepared', 'live', 'deleting', 'tombstone', 'quarantined')),
-    delete_operation_id TEXT,
-    created_at_ms INTEGER NOT NULL
-, retention_class TEXT NOT NULL DEFAULT 'general', keep_by_policy INTEGER NOT NULL DEFAULT 0 CHECK (keep_by_policy IN (0, 1)), project_id TEXT) STRICT;
-
-CREATE TABLE object_references (
-    reference_id TEXT PRIMARY KEY,
-    object_hash TEXT NOT NULL REFERENCES object_records(object_hash),
-    owner_kind TEXT NOT NULL,
-    owner_id TEXT NOT NULL,
-    source_field TEXT NOT NULL,
-    state TEXT NOT NULL CHECK (state IN ('live', 'tombstone')),
-    tombstone_reason TEXT,
-    UNIQUE (owner_kind, owner_id, source_field, object_hash)
-) STRICT;
-
-CREATE TABLE object_pins (
-    pin_id TEXT PRIMARY KEY,
-    pin_kind TEXT NOT NULL CHECK (pin_kind IN ('preparation', 'read', 'backup', 'backup_barrier')),
-    object_hash TEXT REFERENCES object_records(object_hash),
-    object_generation INTEGER CHECK (object_generation IS NULL OR object_generation >= 1),
-    owner_kind TEXT NOT NULL,
-    owner_id TEXT NOT NULL,
-    authority_generation TEXT NOT NULL,
-    state TEXT NOT NULL CHECK (state IN ('held', 'reconciling', 'released')),
-    created_at_ms INTEGER NOT NULL,
-    released_at_ms INTEGER,
-    CHECK ((pin_kind = 'backup_barrier' AND object_hash IS NULL AND object_generation IS NULL)
-        OR (pin_kind != 'backup_barrier' AND object_hash IS NOT NULL AND object_generation IS NOT NULL))
-) STRICT;
-
-CREATE INDEX idx_object_pins_active ON object_pins(state, pin_kind, object_hash);
-
-CREATE TABLE object_deletions (
-    delete_operation_id TEXT PRIMARY KEY,
-    object_hash TEXT NOT NULL REFERENCES object_records(object_hash),
-    object_generation INTEGER NOT NULL CHECK (object_generation >= 1),
-    relative_path TEXT NOT NULL,
+CREATE TABLE approval_resolutions (
+    resolution_id TEXT PRIMARY KEY,
+    action_id TEXT NOT NULL REFERENCES actions(action_id) ON DELETE CASCADE,
+    approval_scope TEXT NOT NULL,
+    payload_digest TEXT NOT NULL CHECK (length(payload_digest) = 71 AND substr(payload_digest, 1, 7) = 'sha256:'),
+    decision TEXT NOT NULL CHECK (decision IN ('approve', 'deny')),
     reason TEXT NOT NULL,
-    decision_receipt_id TEXT REFERENCES command_receipts(receipt_id),
-    state TEXT NOT NULL CHECK (state IN ('prepared', 'unlinked', 'completed')),
-    created_at_ms INTEGER NOT NULL,
-    completed_at_ms INTEGER,
-    UNIQUE (object_hash, object_generation)
-) STRICT;
-
-CREATE TABLE workflow_versions (
-    workflow_version_id TEXT PRIMARY KEY,
-    registry_version_id TEXT,
-    schema_version INTEGER NOT NULL CHECK (schema_version >= 1),
-    visibility TEXT NOT NULL DEFAULT 'published' CHECK (visibility IN ('published', 'qualification_only', 'deprecated', 'revoked')),
-    content_hash TEXT NOT NULL,
+    decided_by_actor TEXT NOT NULL,
+    decider_kind TEXT NOT NULL CHECK (decider_kind IN ('human_operator', 'policy_admin')),
+    action_revision_before INTEGER NOT NULL CHECK (action_revision_before >= 0),
+    action_revision_after INTEGER NOT NULL CHECK (action_revision_after > action_revision_before),
+    command_receipt_id TEXT NOT NULL REFERENCES command_receipts(receipt_id) ON DELETE RESTRICT DEFERRABLE INITIALLY DEFERRED,
     created_at_ms INTEGER NOT NULL
 ) STRICT;
 
-CREATE TABLE workflow_runs (
-    run_id TEXT PRIMARY KEY,
-    mission_id TEXT NOT NULL REFERENCES missions(mission_id),
+CREATE TABLE automation_data_revisions (
+    data_revision_id TEXT PRIMARY KEY,
+    source_binding_id TEXT NOT NULL REFERENCES source_bindings(source_binding_id),
+    schema_hash TEXT NOT NULL,
+    parser_profile_hash TEXT NOT NULL,
+    content_hash TEXT NOT NULL REFERENCES object_records(object_hash),
+    row_count INTEGER NOT NULL CHECK (row_count >= 0),
+    validation_receipt_id TEXT NOT NULL REFERENCES command_receipts(receipt_id)
+) STRICT;
+
+CREATE TABLE automation_runs (
+    run_id TEXT PRIMARY KEY REFERENCES workflow_runs(run_id),
+    automation_version_id TEXT NOT NULL,
+    data_revision_id TEXT NOT NULL REFERENCES automation_data_revisions(data_revision_id),
+    automation_mode TEXT NOT NULL CHECK (automation_mode IN ('replay', 'supervised')),
+    model_policy TEXT NOT NULL CHECK (model_policy IN ('forbidden', 'allowed_bounded')),
+    driver_manifest_hash TEXT NOT NULL REFERENCES object_records(object_hash),
+    FOREIGN KEY (automation_version_id, automation_mode)
+        REFERENCES automation_version_modes(automation_version_id, automation_mode),
+    CHECK ((automation_mode = 'replay' AND model_policy = 'forbidden')
+        OR (automation_mode = 'supervised' AND model_policy = 'allowed_bounded'))
+) STRICT;
+
+CREATE TABLE automation_version_modes (
+    automation_version_id TEXT NOT NULL REFERENCES automation_versions(automation_version_id),
+    automation_mode TEXT NOT NULL CHECK (automation_mode IN ('replay', 'supervised')),
     workflow_version_id TEXT NOT NULL REFERENCES workflow_versions(workflow_version_id),
-    purpose TEXT NOT NULL DEFAULT 'operational' CHECK (purpose IN ('operational', 'evaluation')),
-    candidate_ref TEXT,
-    predecessor_run_id TEXT REFERENCES workflow_runs(run_id),
-    selection_reason TEXT NOT NULL,
-    selected_via_alias TEXT,
-    effective_bundle_hash TEXT NOT NULL,
-    state TEXT NOT NULL CHECK (state IN ('prepared', 'running', 'paused', 'blocked', 'cancelling', 'succeeded', 'failed', 'cancelled')),
-    revision INTEGER NOT NULL CHECK (revision >= 0),
-    started_at_ms INTEGER NOT NULL,
-    ended_at_ms INTEGER, max_step_activations INTEGER
-    CHECK(max_step_activations BETWEEN 1 AND 100000), step_activations_used INTEGER
-    CHECK(
-        (max_step_activations IS NULL AND step_activations_used IS NULL)
-        OR (max_step_activations IS NOT NULL AND step_activations_used IS NOT NULL
-            AND step_activations_used BETWEEN 0 AND max_step_activations)
-    ),
-    CHECK (ended_at_ms IS NULL OR ended_at_ms >= started_at_ms)
+    model_policy TEXT NOT NULL CHECK (model_policy IN ('forbidden', 'allowed_bounded')),
+    driver_manifest_hash TEXT NOT NULL REFERENCES object_records(object_hash),
+    contract_manifest_hash TEXT NOT NULL REFERENCES object_records(object_hash),
+    PRIMARY KEY (automation_version_id, automation_mode),
+    CHECK ((automation_mode = 'replay' AND model_policy = 'forbidden')
+        OR (automation_mode = 'supervised' AND model_policy = 'allowed_bounded'))
 ) STRICT;
 
-CREATE UNIQUE INDEX idx_workflow_runs_one_successor
-ON workflow_runs(predecessor_run_id) WHERE predecessor_run_id IS NOT NULL;
-
-CREATE TABLE workflow_iterations (
-    iteration_id TEXT PRIMARY KEY,
-    run_id TEXT NOT NULL REFERENCES workflow_runs(run_id),
-    loop_node_id TEXT NOT NULL,
-    iteration_vector TEXT NOT NULL,
-    state TEXT NOT NULL,
-    revision INTEGER NOT NULL CHECK (revision >= 0),
-    UNIQUE (run_id, loop_node_id, iteration_vector)
+CREATE TABLE automation_versions (
+    automation_version_id TEXT PRIMARY KEY,
+    registry_version_id TEXT NOT NULL REFERENCES registry_versions(registry_version_id),
+    parameter_schema_hash TEXT NOT NULL,
+    content_hash TEXT NOT NULL REFERENCES object_records(object_hash)
 ) STRICT;
 
-CREATE TABLE step_instances (
-    step_id TEXT PRIMARY KEY,
-    run_id TEXT NOT NULL REFERENCES workflow_runs(run_id),
-    iteration_id TEXT REFERENCES workflow_iterations(iteration_id),
-    definition_node_id TEXT NOT NULL,
-    iteration_vector TEXT NOT NULL,
-    step_attempt INTEGER NOT NULL CHECK (step_attempt >= 1),
-    state TEXT NOT NULL CHECK (state IN ('ready', 'queued', 'running', 'waiting_evidence', 'awaiting_decision', 'blocked', 'succeeded', 'failed', 'cancelled')),
-    revision INTEGER NOT NULL CHECK (revision >= 0),
-    UNIQUE (run_id, definition_node_id, iteration_vector, step_attempt)
-) STRICT;
-
-CREATE TABLE tasks (
-    task_id TEXT PRIMARY KEY,
-    mission_id TEXT NOT NULL REFERENCES missions(mission_id),
-    run_id TEXT NOT NULL REFERENCES workflow_runs(run_id),
-    step_id TEXT REFERENCES step_instances(step_id),
-    contract_version_id TEXT NOT NULL,
-    scope_id TEXT NOT NULL,
-    scope_revision INTEGER NOT NULL CHECK (scope_revision >= 0),
-    state TEXT NOT NULL,
+CREATE TABLE backup_jobs (
+    backup_id TEXT PRIMARY KEY,
+    state TEXT NOT NULL CHECK (state IN ('preparing', 'copying', 'verifying', 'complete', 'aborted')),
+    source_authority_generation TEXT NOT NULL,
+    snapshot_stream_id TEXT,
+    snapshot_sequence INTEGER,
+    manifest_object_hash TEXT REFERENCES object_records(object_hash),
+    coverage TEXT NOT NULL,
+    destination_path TEXT,
+    retention_tier TEXT NOT NULL DEFAULT 'manual' CHECK (retention_tier IN ('daily', 'weekly', 'manual')),
+    created_at_ms INTEGER NOT NULL,
     revision INTEGER NOT NULL CHECK (revision >= 0)
 ) STRICT;
 
-CREATE TABLE sessions (
-    session_id TEXT PRIMARY KEY,
-    agent_id TEXT NOT NULL REFERENCES agents(agent_id),
-    head_manifest_id TEXT,
-    revision INTEGER NOT NULL CHECK (revision >= 0),
-    state TEXT NOT NULL CHECK (state IN ('open', 'closed', 'retired')),
-    created_at_ms INTEGER NOT NULL
-) STRICT;
-
-CREATE UNIQUE INDEX idx_sessions_one_open_per_agent
-ON sessions(agent_id) WHERE state = 'open';
-
-CREATE TABLE session_entries (
-    session_id TEXT NOT NULL REFERENCES sessions(session_id),
-    entry_seq INTEGER NOT NULL CHECK (entry_seq >= 1),
-    entry_kind TEXT NOT NULL,
-    object_hash TEXT NOT NULL REFERENCES object_records(object_hash),
-    causation_event_id TEXT REFERENCES events(event_id),
-    created_at_ms INTEGER NOT NULL,
-    PRIMARY KEY (session_id, entry_seq)
-) STRICT;
-
-CREATE TABLE context_manifests (
-    manifest_id TEXT PRIMARY KEY,
-    session_id TEXT NOT NULL REFERENCES sessions(session_id),
-    parent_manifest_id TEXT REFERENCES context_manifests(manifest_id),
-    base_session_revision INTEGER NOT NULL CHECK (base_session_revision >= 0),
-    content_hash TEXT NOT NULL REFERENCES object_records(object_hash),
-    schema_version INTEGER NOT NULL CHECK (schema_version >= 1),
-    created_at_ms INTEGER NOT NULL
-) STRICT;
-
-CREATE TABLE effective_bundles (
-    bundle_hash TEXT PRIMARY KEY,
-    schema_version INTEGER NOT NULL CHECK (schema_version >= 1),
-    role_version_id TEXT NOT NULL,
-    workflow_version_id TEXT REFERENCES workflow_versions(workflow_version_id),
-    requested_model_profile_version_id TEXT NOT NULL,
-    allowed_model_policy_hash TEXT NOT NULL,
-    initial_context_manifest_id TEXT NOT NULL REFERENCES context_manifests(manifest_id),
-    scope_id TEXT NOT NULL,
-    scope_revision INTEGER NOT NULL CHECK (scope_revision >= 0),
-    content_object_hash TEXT NOT NULL REFERENCES object_records(object_hash)
-) STRICT;
-
-CREATE TABLE invocations (
-    invocation_id TEXT PRIMARY KEY,
-    agent_id TEXT NOT NULL REFERENCES agents(agent_id),
-    session_id TEXT NOT NULL REFERENCES sessions(session_id),
-    parent_invocation_id TEXT REFERENCES invocations(invocation_id),
-    trigger_event_id TEXT NOT NULL REFERENCES events(event_id),
-    task_id TEXT REFERENCES tasks(task_id),
-    run_id TEXT REFERENCES workflow_runs(run_id),
-    step_id TEXT REFERENCES step_instances(step_id),
-    effective_bundle_hash TEXT NOT NULL REFERENCES effective_bundles(bundle_hash),
-    context_manifest_id TEXT NOT NULL REFERENCES context_manifests(manifest_id),
-    state TEXT NOT NULL CHECK (state IN ('queued', 'admitted', 'running', 'checkpointing', 'waiting_durable', 'reconciling', 'completed', 'failed', 'cancelled')),
-    wait_reason TEXT CHECK (wait_reason IS NULL OR wait_reason IN ('waiting_owner', 'waiting_children', 'authentication', 'document_event', 'budget', 'timer')),
-    admission_class TEXT CHECK (admission_class IS NULL OR admission_class IN ('control', 'work')),
-    revision INTEGER NOT NULL CHECK (revision >= 0),
-    created_at_ms INTEGER NOT NULL,
-    terminal_at_ms INTEGER, queued_at_ms INTEGER,
-    CHECK (wait_reason IS NULL OR state IN ('queued', 'waiting_durable')),
-    CHECK (state NOT IN ('queued', 'admitted', 'running', 'checkpointing', 'reconciling') OR admission_class IS NOT NULL)
-) STRICT;
-
-CREATE UNIQUE INDEX idx_invocations_one_active_per_agent
-ON invocations(agent_id) WHERE state NOT IN ('completed', 'failed', 'cancelled');
-
-CREATE TABLE resource_fences (
+CREATE TABLE "backup_requests" (
+    backup_id TEXT PRIMARY KEY,
+    receipt_id TEXT NOT NULL UNIQUE REFERENCES command_receipts(receipt_id) DEFERRABLE INITIALLY DEFERRED,
+    action_id TEXT NOT NULL UNIQUE,
+    actor_id TEXT NOT NULL,
+    principal_id TEXT NOT NULL REFERENCES principals(principal_id),
     authority_generation TEXT NOT NULL,
-    resource_kind TEXT NOT NULL,
-    resource_key TEXT NOT NULL,
-    last_fence INTEGER NOT NULL CHECK (last_fence >= 0),
-    PRIMARY KEY (authority_generation, resource_kind, resource_key)
-) STRICT;
-
-CREATE TABLE resource_leases (
-    lease_id TEXT PRIMARY KEY,
-    authority_generation TEXT NOT NULL,
-    resource_kind TEXT NOT NULL,
-    resource_key TEXT NOT NULL,
-    owner_type TEXT NOT NULL,
-    owner_id TEXT NOT NULL,
     daemon_epoch INTEGER NOT NULL CHECK (daemon_epoch >= 0),
-    fence INTEGER NOT NULL CHECK (fence >= 0),
-    boot_identity TEXT NOT NULL,
-    ttl_ms INTEGER NOT NULL CHECK (ttl_ms > 0),
-    last_heartbeat_seq INTEGER NOT NULL CHECK (last_heartbeat_seq >= 0),
-    expires_at_ms INTEGER NOT NULL,
-    state TEXT NOT NULL CHECK (state IN ('held', 'suspect', 'reconciling', 'released', 'revoked')),
-    FOREIGN KEY (authority_generation, resource_kind, resource_key)
-        REFERENCES resource_fences(authority_generation, resource_kind, resource_key)
+    scope_revision INTEGER NOT NULL CHECK (scope_revision >= 0),
+    policy_revision INTEGER NOT NULL CHECK (policy_revision >= 0),
+    destination_path TEXT NOT NULL,
+    payload_digest TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('reserved','claimed','executing','completed','blocked')),
+    revision INTEGER NOT NULL CHECK (revision >= 1),
+    dispatch_id TEXT UNIQUE REFERENCES action_dispatches(dispatch_id),
+    barrier_pin_id TEXT UNIQUE REFERENCES object_pins(pin_id),
+    manifest_digest TEXT,
+    manifest_json TEXT,
+    created_at_ms INTEGER NOT NULL,
+    block_reason TEXT CHECK (block_reason IS NULL OR block_reason IN ('guard_profile_unavailable','isolation_profile_unavailable','authorization_denied','policy_changed','preflight_failed')),
+    CHECK ((state IN ('executing','completed') AND dispatch_id IS NOT NULL AND barrier_pin_id IS NOT NULL) OR state NOT IN ('executing','completed')),
+    CHECK (state != 'completed' OR (manifest_digest IS NOT NULL AND manifest_json IS NOT NULL))
 ) STRICT;
 
-CREATE UNIQUE INDEX idx_resource_leases_one_active
-ON resource_leases(authority_generation, resource_kind, resource_key)
-WHERE state IN ('held', 'suspect', 'reconciling');
+CREATE TABLE broker_dispatches (
+    dispatch_id TEXT PRIMARY KEY REFERENCES action_dispatches(dispatch_id),
+    action_id TEXT NOT NULL UNIQUE REFERENCES broker_intents(action_id),
+    evaluation_id TEXT NOT NULL REFERENCES broker_evaluations(evaluation_id),
+    decision_json TEXT NOT NULL,
+    authority_generation TEXT NOT NULL,
+    daemon_epoch INTEGER NOT NULL,
+    fence INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE broker_evaluations (
+    evaluation_id TEXT PRIMARY KEY,
+    action_id TEXT NOT NULL REFERENCES broker_intents(action_id),
+    previous_evaluation_id TEXT UNIQUE REFERENCES broker_evaluations(evaluation_id),
+    ordinal INTEGER NOT NULL CHECK (ordinal >= 1),
+    policy_snapshot_json TEXT NOT NULL,
+    policy_snapshot_hash TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('authorizing','authorized','approval_required','denied','retryable')),
+    retry_not_before_ms INTEGER,
+    UNIQUE (action_id, ordinal)
+) STRICT;
+
+CREATE TABLE broker_intents (
+    action_id TEXT PRIMARY KEY REFERENCES actions(action_id),
+    intent_digest TEXT NOT NULL,
+    intent_json TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE broker_phase_records (
+    action_id TEXT NOT NULL REFERENCES broker_intents(action_id),
+    evaluation_id TEXT NOT NULL REFERENCES broker_evaluations(evaluation_id),
+    phase_key TEXT NOT NULL,
+    phase_json TEXT NOT NULL,
+    phase_digest TEXT NOT NULL,
+    action_revision INTEGER NOT NULL CHECK (action_revision >= 1),
+    event_id TEXT NOT NULL REFERENCES events(event_id),
+    event_sequence INTEGER NOT NULL REFERENCES events(sequence),
+    PRIMARY KEY (action_id,evaluation_id,phase_key)
+) STRICT;
+
+CREATE TABLE budget_accounts (
+    account_id TEXT PRIMARY KEY,
+    scope_type TEXT NOT NULL CHECK (scope_type IN ('global', 'project', 'provider')),
+    scope_id TEXT NOT NULL,
+    currency TEXT NOT NULL,
+    limit_micros INTEGER NOT NULL CHECK (limit_micros >= 0),
+    spent_micros INTEGER NOT NULL CHECK (spent_micros >= 0),
+    reserved_micros INTEGER NOT NULL CHECK (reserved_micros >= 0),
+    revision INTEGER NOT NULL CHECK (revision >= 0),
+    UNIQUE (scope_type, scope_id, currency)
+) STRICT;
+
+CREATE TABLE budget_reservations (
+    reservation_id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL REFERENCES budget_accounts(account_id),
+    action_id TEXT NOT NULL REFERENCES actions(action_id),
+    reserved_micros INTEGER NOT NULL CHECK (reserved_micros >= 0),
+    settled_micros INTEGER CHECK (settled_micros IS NULL OR settled_micros >= 0),
+    state TEXT NOT NULL CHECK (state IN ('held', 'unknown', 'settled', 'released')),
+    pricing_version TEXT NOT NULL,
+    max_request_hash TEXT NOT NULL,
+    UNIQUE (account_id, action_id)
+) STRICT;
 
 CREATE TABLE capacity_pools (
     pool_id TEXT PRIMARY KEY,
@@ -467,20 +275,267 @@ CREATE TABLE capacity_reservations (
     released_at_ms INTEGER
 ) STRICT;
 
-CREATE UNIQUE INDEX idx_capacity_reservations_active_owner
-ON capacity_reservations(pool_id, owner_type, owner_id)
-WHERE state IN ('held', 'reconciling');
+CREATE TABLE command_receipts (
+    actor_id TEXT NOT NULL,
+    command_id TEXT NOT NULL,
+    authority_generation TEXT NOT NULL,
+    receipt_id TEXT NOT NULL UNIQUE,
+    request_id TEXT NOT NULL,
+    command_type TEXT NOT NULL,
+    command_digest TEXT NOT NULL,
+    aggregate_id TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('accepted', 'completed', 'blocked', 'rejected')),
+    response_state TEXT NOT NULL CHECK (response_state IN ('full', 'tombstone')),
+    response_json TEXT,
+    response_retained_until_ms INTEGER NOT NULL,
+    first_event_seq INTEGER,
+    last_event_seq INTEGER,
+    committed_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (actor_id, command_id),
+    CHECK ((response_state = 'full' AND response_json IS NOT NULL) OR (response_state = 'tombstone' AND response_json IS NULL))
+) STRICT;
 
-CREATE TABLE budget_accounts (
-    account_id TEXT PRIMARY KEY,
-    scope_type TEXT NOT NULL CHECK (scope_type IN ('global', 'project', 'provider')),
-    scope_id TEXT NOT NULL,
-    currency TEXT NOT NULL,
-    limit_micros INTEGER NOT NULL CHECK (limit_micros >= 0),
-    spent_micros INTEGER NOT NULL CHECK (spent_micros >= 0),
-    reserved_micros INTEGER NOT NULL CHECK (reserved_micros >= 0),
+CREATE TABLE context_manifests (
+    manifest_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES sessions(session_id),
+    parent_manifest_id TEXT REFERENCES context_manifests(manifest_id),
+    base_session_revision INTEGER NOT NULL CHECK (base_session_revision >= 0),
+    content_hash TEXT NOT NULL REFERENCES object_records(object_hash),
+    schema_version INTEGER NOT NULL CHECK (schema_version >= 1),
+    created_at_ms INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE daemon_state (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    owner_uid INTEGER NOT NULL CHECK (owner_uid >= 0),
+    authority_generation TEXT NOT NULL,
+    daemon_epoch INTEGER NOT NULL CHECK (daemon_epoch >= 0),
+    daemon_instance_id TEXT NOT NULL,
+    boot_identity TEXT NOT NULL,
+    stream_id TEXT NOT NULL,
+    schema_version INTEGER NOT NULL CHECK (schema_version >= 1),
+    mode TEXT NOT NULL CHECK (mode IN ('starting', 'recovering', 'ready', 'degraded', 'read_only_recovery', 'draining', 'stopped')),
     revision INTEGER NOT NULL CHECK (revision >= 0),
-    UNIQUE (scope_type, scope_id, currency)
+    started_at_ms INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE decision_chains (
+    decision_chain_id TEXT PRIMARY KEY,
+    subject_kind TEXT NOT NULL,
+    subject_id TEXT NOT NULL,
+    category TEXT NOT NULL,
+    parent_chain_id TEXT REFERENCES decision_chains(decision_chain_id),
+    policy_version TEXT NOT NULL,
+    consecutive_turns INTEGER NOT NULL CHECK (consecutive_turns >= 0),
+    cumulative_turns INTEGER NOT NULL CHECK (cumulative_turns >= 0),
+    reserved_turns INTEGER NOT NULL CHECK (reserved_turns >= 0),
+    last_progress_event_id TEXT REFERENCES events(event_id),
+    state TEXT NOT NULL CHECK (state IN ('open', 'stalled', 'closed')),
+    revision INTEGER NOT NULL CHECK (revision >= 0)
+) STRICT;
+
+CREATE TABLE discovery_queries (
+ query_id TEXT PRIMARY KEY,
+ project_id TEXT NOT NULL REFERENCES projects(project_id),
+ project_revision INTEGER NOT NULL CHECK(project_revision >= 0),
+ intent_id TEXT NOT NULL REFERENCES work_intents(intent_id),
+ intent_revision INTEGER NOT NULL CHECK(intent_revision BETWEEN 1 AND 9007199254740991),
+ mission_id TEXT REFERENCES missions(mission_id),
+ mission_revision INTEGER CHECK(mission_revision >= 0),
+ command_id TEXT NOT NULL,
+ owner_principal_id TEXT NOT NULL REFERENCES principals(principal_id),
+ authority_generation TEXT NOT NULL,
+ command_receipt_id TEXT NOT NULL UNIQUE REFERENCES command_receipts(receipt_id) DEFERRABLE INITIALLY DEFERRED,
+ request_json TEXT NOT NULL CHECK(json_valid(request_json) AND json_type(request_json) = 'object'),
+ page_json TEXT NOT NULL CHECK(json_valid(page_json) AND json_type(page_json) = 'object'),
+ coverage_ref TEXT NOT NULL CHECK(length(coverage_ref) > 0),
+ catalog_revision INTEGER NOT NULL CHECK(catalog_revision BETWEEN 0 AND 9007199254740991),
+ observed_at_ms INTEGER NOT NULL,
+ CHECK((mission_id IS NULL) = (mission_revision IS NULL)),
+ CHECK(query_id != intent_id)
+) STRICT;
+
+CREATE TABLE discovery_query_access_observations (
+    query_id TEXT PRIMARY KEY REFERENCES discovery_queries(query_id) ON DELETE CASCADE,
+    actor_suspensions_json TEXT NOT NULL
+        CHECK (json_valid(actor_suspensions_json) AND json_type(actor_suspensions_json) = 'array')
+) STRICT;
+
+CREATE TABLE discovery_receipt_details (
+    discovery_receipt_id TEXT PRIMARY KEY REFERENCES discovery_receipts(discovery_receipt_id),
+    decision_id TEXT NOT NULL UNIQUE,
+    command_receipt_id TEXT NOT NULL UNIQUE REFERENCES command_receipts(receipt_id) DEFERRABLE INITIALLY DEFERRED,
+    project_id TEXT NOT NULL REFERENCES projects(project_id),
+    query_id TEXT NOT NULL REFERENCES discovery_query_access_observations(query_id),
+    owner_principal_id TEXT NOT NULL REFERENCES principals(principal_id),
+    object_generation INTEGER NOT NULL CHECK (object_generation >= 1),
+    valid_until_ms INTEGER NOT NULL,
+    CHECK (discovery_receipt_id != command_receipt_id AND decision_id != query_id)
+) STRICT;
+
+CREATE TABLE discovery_receipts (
+    discovery_receipt_id TEXT PRIMARY KEY,
+    authority_generation TEXT NOT NULL,
+    decision TEXT NOT NULL,
+    content_hash TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE effective_bundles (
+    bundle_hash TEXT PRIMARY KEY,
+    schema_version INTEGER NOT NULL CHECK (schema_version >= 1),
+    role_version_id TEXT NOT NULL,
+    workflow_version_id TEXT REFERENCES workflow_versions(workflow_version_id),
+    requested_model_profile_version_id TEXT NOT NULL,
+    allowed_model_policy_hash TEXT NOT NULL,
+    initial_context_manifest_id TEXT NOT NULL REFERENCES context_manifests(manifest_id),
+    scope_id TEXT NOT NULL,
+    scope_revision INTEGER NOT NULL CHECK (scope_revision >= 0),
+    content_object_hash TEXT NOT NULL REFERENCES object_records(object_hash)
+) STRICT;
+
+CREATE TABLE evaluation_reports (
+    evaluation_report_id TEXT PRIMARY KEY,
+    subject_kind TEXT NOT NULL,
+    subject_id TEXT NOT NULL,
+    required_checks TEXT NOT NULL,
+    judge_policy TEXT NOT NULL,
+    result TEXT NOT NULL,
+    content_hash TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE events (
+    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id TEXT NOT NULL UNIQUE,
+    stream_id TEXT NOT NULL,
+    aggregate_type TEXT NOT NULL,
+    aggregate_id TEXT NOT NULL,
+    aggregate_revision INTEGER NOT NULL CHECK (aggregate_revision >= 1),
+    event_ordinal INTEGER NOT NULL CHECK (event_ordinal >= 0),
+    event_type TEXT NOT NULL,
+    schema_version INTEGER NOT NULL CHECK (schema_version = 1),
+    project_id TEXT,
+    actor_ref TEXT NOT NULL,
+    actor_id TEXT NOT NULL,
+    occurred_at_ms INTEGER NOT NULL,
+    recorded_at_ms INTEGER NOT NULL,
+    payload_json TEXT NOT NULL,
+    payload_state TEXT NOT NULL CHECK (payload_state IN ('full', 'tombstone')),
+    payload_hash TEXT NOT NULL,
+    sensitivity TEXT NOT NULL CHECK (sensitivity IN ('public', 'project', 'confidential', 'restricted')),
+    command_actor_id TEXT,
+    command_id TEXT,
+    causation_kind TEXT NOT NULL CHECK (causation_kind IN ('command', 'event', 'action', 'timer', 'external')),
+    causation_id TEXT NOT NULL,
+    causation_receipt_id TEXT,
+    correlation_id TEXT NOT NULL,
+    UNIQUE (aggregate_type, aggregate_id, aggregate_revision, event_ordinal),
+    CHECK ((command_actor_id IS NULL AND command_id IS NULL) OR (command_actor_id IS NOT NULL AND command_id IS NOT NULL)),
+    CHECK ((causation_kind = 'command' AND causation_receipt_id IS NOT NULL AND causation_id = causation_receipt_id) OR (causation_kind != 'command' AND causation_receipt_id IS NULL)),
+    FOREIGN KEY (command_actor_id, command_id) REFERENCES command_receipts(actor_id, command_id) DEFERRABLE INITIALLY DEFERRED,
+    FOREIGN KEY (causation_receipt_id) REFERENCES command_receipts(receipt_id) DEFERRABLE INITIALLY DEFERRED
+) STRICT;
+
+CREATE TABLE evidence (
+    evidence_id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL CHECK (kind IN ('observation', 'claim', 'judgment')),
+    action_id TEXT REFERENCES actions(action_id),
+    run_id TEXT REFERENCES workflow_runs(run_id),
+    snapshot_ref TEXT,
+    object_hash TEXT NOT NULL REFERENCES object_records(object_hash),
+    producer_id TEXT NOT NULL,
+    observed_at_ms INTEGER NOT NULL,
+    schema_version INTEGER NOT NULL CHECK (schema_version >= 1),
+    supersedes_id TEXT REFERENCES evidence(evidence_id),
+    availability TEXT NOT NULL CHECK (availability IN ('available', 'purged', 'unavailable'))
+) STRICT;
+
+CREATE TABLE execution_checkpoint_observations(reservation_id TEXT PRIMARY KEY REFERENCES capacity_reservations(reservation_id),observation_json TEXT NOT NULL,recorded_at_ms INTEGER NOT NULL) STRICT;
+
+CREATE TABLE execution_checkpoint_requests(reservation_id TEXT PRIMARY KEY REFERENCES capacity_reservations(reservation_id),waiting_control TEXT NOT NULL REFERENCES invocations(invocation_id),requested_at_ms INTEGER NOT NULL,authority_generation TEXT NOT NULL,daemon_epoch INTEGER NOT NULL) STRICT;
+
+CREATE TABLE execution_fairness(pool_id TEXT NOT NULL REFERENCES capacity_pools(pool_id),project_key TEXT NOT NULL,deficit INTEGER NOT NULL,PRIMARY KEY(pool_id,project_key)) STRICT;
+
+CREATE TABLE execution_reservation_owners (
+    reservation_id TEXT PRIMARY KEY REFERENCES capacity_reservations(reservation_id),
+    invocation_id TEXT REFERENCES invocations(invocation_id),
+    attempt_id TEXT REFERENCES invocation_attempts(attempt_id),
+    replay_worker_id TEXT REFERENCES replay_workers(replay_worker_id),
+    provider_probe_id TEXT REFERENCES provider_probes(probe_id),
+    CHECK (((invocation_id IS NOT NULL) + (replay_worker_id IS NOT NULL) + (provider_probe_id IS NOT NULL)) = 1),
+    CHECK (attempt_id IS NULL OR invocation_id IS NOT NULL)
+) STRICT;
+
+CREATE TABLE execution_scheduler_state(pool_id TEXT PRIMARY KEY REFERENCES capacity_pools(pool_id),consecutive_controls INTEGER NOT NULL DEFAULT 0 CHECK(consecutive_controls>=0)) STRICT;
+
+CREATE TABLE for_each_cursors (
+    step_id TEXT PRIMARY KEY REFERENCES step_instances(step_id),
+    run_id TEXT NOT NULL REFERENCES workflow_runs(run_id),
+    data_digest TEXT NOT NULL,
+    item_count INTEGER NOT NULL CHECK (item_count >= 0),
+    next_index INTEGER NOT NULL CHECK (next_index >= 0),
+    batch_start INTEGER NOT NULL CHECK (batch_start >= 0),
+    phase TEXT NOT NULL CHECK (phase IN ('body', 'after_batch')),
+    item_results_ref TEXT,
+    revision INTEGER NOT NULL CHECK (revision >= 0),
+    CHECK (0 <= batch_start AND batch_start <= next_index AND next_index <= item_count)
+) STRICT;
+
+CREATE TABLE goals (
+    goal_id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(project_id),
+    owner_kind TEXT NOT NULL CHECK (owner_kind IN ('user', 'agent')),
+    owner_user_id TEXT REFERENCES principals(principal_id),
+    owner_agent_id TEXT REFERENCES agents(agent_id),
+    owner_epoch INTEGER NOT NULL DEFAULT 0 CHECK (owner_epoch >= 0),
+    completion_policy TEXT NOT NULL CHECK (completion_policy IN ('mechanical', 'human', 'owner_agent')),
+    state TEXT NOT NULL CHECK (state IN ('draft', 'active', 'blocked', 'achieved', 'cancelled')),
+    definition_ref TEXT NOT NULL,
+    revision INTEGER NOT NULL CHECK (revision >= 0),
+    created_at_ms INTEGER NOT NULL,
+    CHECK ((owner_kind = 'user' AND owner_user_id IS NOT NULL AND owner_agent_id IS NULL)
+        OR (owner_kind = 'agent' AND owner_agent_id IS NOT NULL AND owner_user_id IS NULL))
+) STRICT;
+
+CREATE TABLE guard_configs (
+    config_id TEXT PRIMARY KEY,
+    guard_mode TEXT NOT NULL CHECK (guard_mode IN ('broker_only', 'guard_optional', 'guard_required')),
+    endpoint TEXT,
+    transport TEXT NOT NULL DEFAULT 'none' CHECK (transport IN ('none', 'unix_socket', 'https_tls', 'https_mtls')),
+    secret_ref_id TEXT REFERENCES secret_references(secret_ref_id) ON DELETE SET NULL,
+    evaluate_timeout_ms INTEGER NOT NULL DEFAULT 2000 CHECK (evaluate_timeout_ms BETWEEN 100 AND 60000),
+    health_check_interval_s INTEGER NOT NULL DEFAULT 30 CHECK (health_check_interval_s BETWEEN 5 AND 3600),
+    decision_cache_max_age_s INTEGER NOT NULL DEFAULT 300 CHECK (decision_cache_max_age_s BETWEEN 0 AND 3600),
+    fallback_policy_ref TEXT,
+    guard_mapping_profile TEXT NOT NULL DEFAULT 'unverified',
+    health_status TEXT NOT NULL DEFAULT 'unknown' CHECK (health_status IN ('unknown', 'healthy', 'degraded', 'unavailable')),
+    negotiated_version TEXT,
+    capabilities_json TEXT NOT NULL DEFAULT '[]',
+    last_health_check_ms INTEGER,
+    reason TEXT NOT NULL DEFAULT '',
+    updated_by_actor TEXT NOT NULL,
+    revision INTEGER NOT NULL DEFAULT 0 CHECK (revision >= 0),
+    updated_at_ms INTEGER NOT NULL,
+    CHECK (guard_mode != 'guard_optional' OR (fallback_policy_ref IS NOT NULL AND length(trim(fallback_policy_ref)) > 0))
+) STRICT;
+
+CREATE TABLE guided_setup_drafts (
+    draft_id TEXT PRIMARY KEY,
+    template_version_id TEXT NOT NULL,
+    content_hash TEXT NOT NULL,
+    revision INTEGER NOT NULL CHECK (revision >= 0),
+    validation_receipt_id TEXT REFERENCES command_receipts(receipt_id),
+    preview_hash TEXT,
+    applied_receipt_id TEXT REFERENCES command_receipts(receipt_id)
+) STRICT;
+
+CREATE TABLE inbox (
+    consumer_id TEXT NOT NULL,
+    event_id TEXT NOT NULL REFERENCES events(event_id),
+    processed_at_ms INTEGER NOT NULL,
+    result_hash TEXT NOT NULL,
+    PRIMARY KEY (consumer_id, event_id)
 ) STRICT;
 
 CREATE TABLE invocation_attempts (
@@ -498,62 +553,188 @@ CREATE TABLE invocation_attempts (
     UNIQUE (invocation_id, ordinal)
 ) STRICT;
 
-CREATE UNIQUE INDEX idx_invocation_attempts_one_active
-ON invocation_attempts(invocation_id)
-WHERE state IN ('admitted', 'running', 'checkpointing', 'reconciling');
-
-CREATE TABLE actions (
-    action_id TEXT PRIMARY KEY,
-    origin_kind TEXT NOT NULL CHECK (origin_kind IN ('invocation', 'replay', 'control_plane')),
-    control_principal_id TEXT REFERENCES principals(principal_id),
+CREATE TABLE invocations (
+    invocation_id TEXT PRIMARY KEY,
+    agent_id TEXT NOT NULL REFERENCES agents(agent_id),
+    session_id TEXT NOT NULL REFERENCES sessions(session_id),
+    parent_invocation_id TEXT REFERENCES invocations(invocation_id),
+    trigger_event_id TEXT NOT NULL REFERENCES events(event_id),
+    task_id TEXT REFERENCES tasks(task_id),
     run_id TEXT REFERENCES workflow_runs(run_id),
     step_id TEXT REFERENCES step_instances(step_id),
-    invocation_id TEXT REFERENCES invocations(invocation_id),
-    attempt_id TEXT REFERENCES invocation_attempts(attempt_id),
-    replay_worker_id TEXT,
-    action_type TEXT NOT NULL,
-    payload_hash TEXT NOT NULL,
-    authorization_ref TEXT,
-    policy_revision INTEGER NOT NULL CHECK (policy_revision >= 0),
-    resource_lease_id TEXT REFERENCES resource_leases(lease_id),
-    authority_generation TEXT NOT NULL,
-    daemon_epoch INTEGER NOT NULL CHECK (daemon_epoch >= 0),
-    fence INTEGER NOT NULL CHECK (fence >= 0),
-    state TEXT NOT NULL CHECK (state IN ('prepared', 'authorizing', 'approval_required', 'authorized', 'denied', 'dispatching', 'in_flight', 'observed_success', 'observed_failure', 'outcome_unknown', 'cancel_requested', 'cancelled')),
-    reconcile_strategy TEXT NOT NULL CHECK (reconcile_strategy IN ('read_only_retryable', 'local_compare_and_set', 'provider_idempotency', 'observe_then_decide', 'manual_reconciliation')),
-    provider_idempotency_key TEXT,
+    effective_bundle_hash TEXT NOT NULL REFERENCES effective_bundles(bundle_hash),
+    context_manifest_id TEXT NOT NULL REFERENCES context_manifests(manifest_id),
+    state TEXT NOT NULL CHECK (state IN ('queued', 'admitted', 'running', 'checkpointing', 'waiting_durable', 'reconciling', 'completed', 'failed', 'cancelled')),
+    wait_reason TEXT CHECK (wait_reason IS NULL OR wait_reason IN ('waiting_owner', 'waiting_children', 'authentication', 'document_event', 'budget', 'timer')),
+    admission_class TEXT CHECK (admission_class IS NULL OR admission_class IN ('control', 'work')),
     revision INTEGER NOT NULL CHECK (revision >= 0),
-    created_at_ms INTEGER NOT NULL, project_id TEXT, scope_key TEXT, approval_scope TEXT, subject_kind TEXT, subject_id TEXT, reconciliation_status TEXT, disposition TEXT, disposition_reason TEXT, disposition_evidence_ref TEXT, disposition_receipt_id TEXT, disposition_decided_by TEXT, disposition_decided_at_ms INTEGER, updated_at_ms INTEGER NOT NULL DEFAULT 0,
-    CHECK ((origin_kind = 'invocation' AND invocation_id IS NOT NULL AND attempt_id IS NOT NULL AND replay_worker_id IS NULL AND control_principal_id IS NULL)
-        OR (origin_kind = 'replay' AND replay_worker_id IS NOT NULL AND run_id IS NOT NULL AND step_id IS NOT NULL AND invocation_id IS NULL AND attempt_id IS NULL AND control_principal_id IS NULL)
-        OR (origin_kind = 'control_plane' AND control_principal_id IS NOT NULL AND invocation_id IS NULL AND attempt_id IS NULL AND replay_worker_id IS NULL)),
-    CHECK (state NOT IN ('prepared', 'authorizing', 'approval_required') OR authorization_ref IS NULL)
+    created_at_ms INTEGER NOT NULL,
+    terminal_at_ms INTEGER, queued_at_ms INTEGER,
+    CHECK (wait_reason IS NULL OR state IN ('queued', 'waiting_durable')),
+    CHECK (state NOT IN ('queued', 'admitted', 'running', 'checkpointing', 'reconciling') OR admission_class IS NOT NULL)
 ) STRICT;
 
-CREATE TABLE action_dispatches (
-    dispatch_id TEXT PRIMARY KEY,
-    action_id TEXT NOT NULL REFERENCES actions(action_id),
-    ordinal INTEGER NOT NULL CHECK (ordinal >= 1),
-    adapter_id TEXT NOT NULL,
-    request_hash TEXT NOT NULL,
-    provider_request_id TEXT,
-    started_at_ms INTEGER NOT NULL,
-    ended_at_ms INTEGER,
-    transport_state TEXT NOT NULL,
-    receipt_hash TEXT,
-    UNIQUE (action_id, ordinal)
+CREATE TABLE mailbox_items (
+    mailbox_item_id TEXT PRIMARY KEY,
+    recipient_agent_id TEXT NOT NULL REFERENCES agents(agent_id),
+    event_id TEXT NOT NULL REFERENCES events(event_id),
+    visibility TEXT NOT NULL,
+    wake_rule TEXT NOT NULL,
+    coalescing_key TEXT,
+    state TEXT NOT NULL CHECK (state IN ('pending', 'delivered', 'processed')),
+    revision INTEGER NOT NULL CHECK (revision >= 0),
+    UNIQUE (recipient_agent_id, event_id)
 ) STRICT;
 
-CREATE TABLE budget_reservations (
-    reservation_id TEXT PRIMARY KEY,
-    account_id TEXT NOT NULL REFERENCES budget_accounts(account_id),
-    action_id TEXT NOT NULL REFERENCES actions(action_id),
-    reserved_micros INTEGER NOT NULL CHECK (reserved_micros >= 0),
-    settled_micros INTEGER CHECK (settled_micros IS NULL OR settled_micros >= 0),
-    state TEXT NOT NULL CHECK (state IN ('held', 'unknown', 'settled', 'released')),
-    pricing_version TEXT NOT NULL,
-    max_request_hash TEXT NOT NULL,
-    UNIQUE (account_id, action_id)
+CREATE TABLE mission_assignments (
+    assignment_id TEXT PRIMARY KEY,
+    mission_id TEXT NOT NULL REFERENCES missions(mission_id),
+    agent_id TEXT NOT NULL REFERENCES agents(agent_id),
+    role_version_id TEXT NOT NULL,
+    scope_id TEXT NOT NULL,
+    scope_revision INTEGER NOT NULL CHECK (scope_revision >= 0),
+    assignment_epoch INTEGER NOT NULL CHECK (assignment_epoch >= 0),
+    state TEXT NOT NULL CHECK (state IN ('active', 'superseded', 'released', 'revoked')),
+    revision INTEGER NOT NULL CHECK (revision >= 0)
+) STRICT;
+
+CREATE TABLE missions (
+    mission_id TEXT PRIMARY KEY,
+    goal_id TEXT REFERENCES goals(goal_id),
+    project_id TEXT NOT NULL REFERENCES projects(project_id),
+    owner_kind TEXT NOT NULL CHECK (owner_kind IN ('user', 'agent')),
+    owner_user_id TEXT REFERENCES principals(principal_id),
+    owner_agent_id TEXT REFERENCES agents(agent_id),
+    completion_policy TEXT NOT NULL CHECK (completion_policy IN ('mechanical', 'human', 'owner_agent')),
+    leader_agent_id TEXT REFERENCES agents(agent_id),
+    worktree_id TEXT REFERENCES worktrees(worktree_id),
+    state TEXT NOT NULL CHECK (state IN ('proposed', 'ready', 'active', 'paused', 'blocked', 'succeeded', 'failed', 'cancelled')),
+    revision INTEGER NOT NULL CHECK (revision >= 0),
+    CHECK ((owner_kind = 'user' AND owner_user_id IS NOT NULL AND owner_agent_id IS NULL)
+        OR (owner_kind = 'agent' AND owner_agent_id IS NOT NULL AND owner_user_id IS NULL))
+) STRICT;
+
+CREATE TABLE "model_call_manifests" (
+    manifest_id TEXT PRIMARY KEY,
+    model_call_id TEXT NOT NULL REFERENCES model_calls(model_call_id),
+    manifest_kind TEXT NOT NULL CHECK(manifest_kind IN ('request','result')),
+    ordinal INTEGER NOT NULL CHECK(ordinal>=1),
+    parent_manifest_id TEXT REFERENCES "model_call_manifests"(manifest_id),
+    context_manifest_id TEXT REFERENCES context_manifests(manifest_id),
+    provider_id TEXT NOT NULL,
+    resolved_model_id TEXT NOT NULL,
+    capabilities_hash TEXT NOT NULL,
+    allowed_model_policy_hash TEXT NOT NULL,
+    request_payload_hash TEXT NOT NULL,
+    usage_object_hash TEXT,
+    result_object_hash TEXT,
+    content_object_hash TEXT NOT NULL REFERENCES object_records(object_hash),
+    created_at_ms INTEGER NOT NULL,
+    context_kind TEXT NOT NULL DEFAULT 'invocation_context' CHECK(context_kind IN ('invocation_context','provider_probe_context')),
+    provider_probe_context_id TEXT REFERENCES provider_probe_contexts(probe_id),
+    UNIQUE(model_call_id,manifest_kind,ordinal),
+    CHECK((context_kind='invocation_context' AND context_manifest_id IS NOT NULL AND provider_probe_context_id IS NULL)
+       OR (context_kind='provider_probe_context' AND context_manifest_id IS NULL AND provider_probe_context_id IS NOT NULL))
+) STRICT;
+
+CREATE TABLE model_calls (
+    model_call_id TEXT PRIMARY KEY,
+    action_id TEXT NOT NULL UNIQUE REFERENCES actions(action_id),
+    owner_kind TEXT NOT NULL CHECK (owner_kind IN ('invocation', 'provider_probe')),
+    invocation_id TEXT REFERENCES invocations(invocation_id),
+    provider_probe_id TEXT REFERENCES provider_probes(probe_id),
+    parent_model_call_id TEXT REFERENCES model_calls(model_call_id),
+    trigger_event_id TEXT NOT NULL REFERENCES events(event_id),
+    state TEXT NOT NULL,
+    revision INTEGER NOT NULL CHECK (revision >= 0),
+    CHECK ((owner_kind = 'invocation' AND invocation_id IS NOT NULL AND provider_probe_id IS NULL)
+        OR (owner_kind = 'provider_probe' AND provider_probe_id IS NOT NULL AND invocation_id IS NULL))
+) STRICT;
+
+CREATE TABLE model_catalog_snapshots (
+    catalog_id TEXT NOT NULL,
+    catalog_version TEXT NOT NULL,
+    digest TEXT NOT NULL,
+    source_kind TEXT NOT NULL CHECK (source_kind IN ('ovpt_release', 'user_import', 'user_declared')),
+    published_at_ms INTEGER NOT NULL,
+    valid_until_ms INTEGER NOT NULL,
+    imported_at_ms INTEGER NOT NULL,
+    content_ref TEXT NOT NULL,
+    PRIMARY KEY (catalog_id, catalog_version)
+) STRICT;
+
+CREATE TABLE object_deletions (
+    delete_operation_id TEXT PRIMARY KEY,
+    object_hash TEXT NOT NULL REFERENCES object_records(object_hash),
+    object_generation INTEGER NOT NULL CHECK (object_generation >= 1),
+    relative_path TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    decision_receipt_id TEXT REFERENCES command_receipts(receipt_id),
+    state TEXT NOT NULL CHECK (state IN ('prepared', 'unlinked', 'completed')),
+    created_at_ms INTEGER NOT NULL,
+    completed_at_ms INTEGER,
+    UNIQUE (object_hash, object_generation)
+) STRICT;
+
+CREATE TABLE object_pins (
+    pin_id TEXT PRIMARY KEY,
+    pin_kind TEXT NOT NULL CHECK (pin_kind IN ('preparation', 'read', 'backup', 'backup_barrier')),
+    object_hash TEXT REFERENCES object_records(object_hash),
+    object_generation INTEGER CHECK (object_generation IS NULL OR object_generation >= 1),
+    owner_kind TEXT NOT NULL,
+    owner_id TEXT NOT NULL,
+    authority_generation TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('held', 'reconciling', 'released')),
+    created_at_ms INTEGER NOT NULL,
+    released_at_ms INTEGER,
+    CHECK ((pin_kind = 'backup_barrier' AND object_hash IS NULL AND object_generation IS NULL)
+        OR (pin_kind != 'backup_barrier' AND object_hash IS NOT NULL AND object_generation IS NOT NULL))
+) STRICT;
+
+CREATE TABLE object_records (
+    object_hash TEXT PRIMARY KEY,
+    object_generation INTEGER NOT NULL CHECK (object_generation >= 1),
+    relative_path TEXT NOT NULL UNIQUE,
+    byte_length INTEGER NOT NULL CHECK (byte_length >= 0),
+    media_type TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('prepared', 'live', 'deleting', 'tombstone', 'quarantined')),
+    delete_operation_id TEXT,
+    created_at_ms INTEGER NOT NULL
+, retention_class TEXT NOT NULL DEFAULT 'general', keep_by_policy INTEGER NOT NULL DEFAULT 0 CHECK (keep_by_policy IN (0, 1)), project_id TEXT) STRICT;
+
+CREATE TABLE object_references (
+    reference_id TEXT PRIMARY KEY,
+    object_hash TEXT NOT NULL REFERENCES object_records(object_hash),
+    owner_kind TEXT NOT NULL,
+    owner_id TEXT NOT NULL,
+    source_field TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('live', 'tombstone')),
+    tombstone_reason TEXT,
+    UNIQUE (owner_kind, owner_id, source_field, object_hash)
+) STRICT;
+
+CREATE TABLE outbox (
+    event_id TEXT NOT NULL REFERENCES events(event_id),
+    destination TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('pending', 'leased', 'acked', 'dead_letter')),
+    delivery_attempt INTEGER NOT NULL DEFAULT 0 CHECK (delivery_attempt >= 0),
+    next_attempt_at_ms INTEGER NOT NULL,
+    authority_generation TEXT,
+    lease_epoch INTEGER,
+    consumer_version TEXT,
+    delivery_key TEXT NOT NULL UNIQUE,
+    acked_at_ms INTEGER,
+    last_error TEXT,
+    rearm_count INTEGER NOT NULL DEFAULT 0 CHECK (rearm_count IN (0, 1)),
+    PRIMARY KEY (event_id, destination)
+) STRICT;
+
+CREATE TABLE principals (
+    principal_id TEXT PRIMARY KEY,
+    principal_kind TEXT NOT NULL CHECK (principal_kind IN ('user', 'service', 'agent', 'system')),
+    actor_id TEXT NOT NULL UNIQUE,
+    state TEXT NOT NULL DEFAULT 'active',
+    created_at_ms INTEGER NOT NULL
 ) STRICT;
 
 CREATE TABLE processes (
@@ -576,124 +757,113 @@ CREATE TABLE processes (
     exit_signal INTEGER
 ) STRICT;
 
-CREATE TABLE terminal_sessions (
-    terminal_id TEXT PRIMARY KEY,
-    process_id TEXT NOT NULL REFERENCES processes(process_id),
-    owner_agent_id TEXT REFERENCES agents(agent_id),
-    mission_id TEXT NOT NULL REFERENCES missions(mission_id),
-    purpose_key TEXT NOT NULL,
-    rows INTEGER NOT NULL CHECK (rows BETWEEN 1 AND 500),
-    cols INTEGER NOT NULL CHECK (cols BETWEEN 1 AND 1000),
-    lease_id TEXT NOT NULL REFERENCES resource_leases(lease_id),
-    input_seq INTEGER NOT NULL CHECK (input_seq >= 0),
-    durable_log_seq INTEGER NOT NULL CHECK (durable_log_seq >= 0),
-    state TEXT NOT NULL CHECK (state IN ('preparing', 'ready', 'busy', 'detached', 'stopping', 'exited', 'suspect', 'unavailable'))
-, control_revision INTEGER NOT NULL DEFAULT 0 CHECK(control_revision>=0)) STRICT;
-
-CREATE UNIQUE INDEX idx_terminal_sessions_reusable
-ON terminal_sessions(mission_id, purpose_key)
-WHERE state IN ('preparing', 'ready', 'busy', 'detached');
-
-CREATE TABLE backup_jobs (
-    backup_id TEXT PRIMARY KEY,
-    state TEXT NOT NULL CHECK (state IN ('preparing', 'copying', 'verifying', 'complete', 'aborted')),
-    source_authority_generation TEXT NOT NULL,
-    snapshot_stream_id TEXT,
-    snapshot_sequence INTEGER,
-    manifest_object_hash TEXT REFERENCES object_records(object_hash),
-    coverage TEXT NOT NULL,
-    destination_path TEXT,
-    retention_tier TEXT NOT NULL DEFAULT 'manual' CHECK (retention_tier IN ('daily', 'weekly', 'manual')),
-    created_at_ms INTEGER NOT NULL,
-    revision INTEGER NOT NULL CHECK (revision >= 0)
-) STRICT;
-
-CREATE TABLE restore_requests (
-    restore_id TEXT PRIMARY KEY,
-    command_receipt_id TEXT NOT NULL REFERENCES command_receipts(receipt_id),
-    backup_id TEXT NOT NULL,
-    source_authority_generation TEXT NOT NULL,
-    state TEXT NOT NULL CHECK (state IN ('requested', 'neutralizing', 'capsule_ready', 'blocked', 'handed_over', 'aborted')),
-    blocked_reason TEXT,
-    capsule_object_hash TEXT REFERENCES object_records(object_hash),
-    revision INTEGER NOT NULL CHECK (revision >= 0),
-    CHECK ((state = 'blocked' AND blocked_reason IS NOT NULL AND capsule_object_hash IS NULL) OR (state != 'blocked'))
-) STRICT;
-
-CREATE TABLE restore_imports (
-    restore_id TEXT PRIMARY KEY,
-    command_receipt_id TEXT NOT NULL,
-    backup_id TEXT NOT NULL,
-    source_authority_generation TEXT NOT NULL,
-    target_authority_generation TEXT NOT NULL,
-    capsule_object_hash TEXT NOT NULL REFERENCES object_records(object_hash),
-    coverage TEXT NOT NULL CHECK (coverage IN ('complete', 'partial', 'unknown')),
-    state TEXT NOT NULL CHECK (state IN ('prepared', 'activated')),
-    frozen_scopes_json TEXT NOT NULL,
-    revision INTEGER NOT NULL CHECK (revision >= 0), imported_manifest_json TEXT,
-    CHECK (target_authority_generation != source_authority_generation)
-) STRICT;
-
-CREATE TABLE recovery_scope_freezes (
-    scope_id TEXT PRIMARY KEY,
-    restore_id TEXT NOT NULL REFERENCES restore_imports(restore_id),
-    reason TEXT NOT NULL,
-    global_freeze INTEGER NOT NULL CHECK (global_freeze IN (0, 1)),
-    state TEXT NOT NULL CHECK (state IN ('frozen', 'disposed')),
-    created_at_ms INTEGER NOT NULL,
-    disposed_at_ms INTEGER,
-    disposition_receipt_id TEXT REFERENCES command_receipts(receipt_id)
-) STRICT;
-
-CREATE TABLE evidence (
-    evidence_id TEXT PRIMARY KEY,
-    kind TEXT NOT NULL CHECK (kind IN ('observation', 'claim', 'judgment')),
-    action_id TEXT REFERENCES actions(action_id),
-    run_id TEXT REFERENCES workflow_runs(run_id),
-    snapshot_ref TEXT,
-    object_hash TEXT NOT NULL REFERENCES object_records(object_hash),
-    producer_id TEXT NOT NULL,
-    observed_at_ms INTEGER NOT NULL,
-    schema_version INTEGER NOT NULL CHECK (schema_version >= 1),
-    supersedes_id TEXT REFERENCES evidence(evidence_id),
-    availability TEXT NOT NULL CHECK (availability IN ('available', 'purged', 'unavailable'))
-) STRICT;
-
-CREATE TRIGGER trg_evidence_no_claim_to_observation
-BEFORE UPDATE ON evidence
-FOR EACH ROW
-WHEN OLD.kind = 'claim' AND NEW.kind = 'observation'
-BEGIN
-    SELECT RAISE(ABORT, 'cannot convert claim to observation by update');
-END;
-
-CREATE TABLE replay_workers (
-    replay_worker_id TEXT PRIMARY KEY,
-    run_id TEXT NOT NULL REFERENCES workflow_runs(run_id),
-    step_id TEXT NOT NULL REFERENCES step_instances(step_id),
-    attempt_ordinal INTEGER NOT NULL CHECK (attempt_ordinal >= 1),
-    authority_generation TEXT NOT NULL,
-    daemon_epoch INTEGER NOT NULL CHECK (daemon_epoch >= 0),
-    fence INTEGER NOT NULL CHECK (fence >= 0),
-    process_id TEXT REFERENCES processes(process_id),
-    checkpoint_hash TEXT,
-    state TEXT NOT NULL CHECK (state IN ('queued', 'admitted', 'running', 'checkpointing', 'waiting_durable', 'reconciling', 'ended', 'failed', 'fenced')),
-    wait_reason TEXT,
-    admission_class TEXT CHECK (admission_class IS NULL OR admission_class = 'work'),
-    revision INTEGER NOT NULL CHECK (revision >= 0), queued_at_ms INTEGER,
-    CHECK (state NOT IN ('queued', 'admitted', 'running', 'checkpointing', 'reconciling') OR admission_class = 'work')
-) STRICT;
-
-CREATE TABLE provider_profiles (
-    profile_version_ref TEXT PRIMARY KEY,
-    provider_id TEXT NOT NULL,
-    locality TEXT NOT NULL CHECK (locality IN ('local_only', 'approved_remote')),
-    pricing_version TEXT NOT NULL,
-    price_valid_until_ms INTEGER,
-    source_kind TEXT NOT NULL CHECK (source_kind IN ('ovpt_release', 'user_import', 'user_declared')),
-    pricing_stale_policy TEXT NOT NULL DEFAULT 'block' CHECK (pricing_stale_policy IN ('block', 'warn')),
+CREATE TABLE projects (
+    project_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    weight INTEGER NOT NULL DEFAULT 1 CHECK (weight BETWEEN 1 AND 10),
+    state TEXT NOT NULL DEFAULT 'active',
+    revision INTEGER NOT NULL DEFAULT 0 CHECK (revision >= 0),
     created_at_ms INTEGER NOT NULL
-, profile_id TEXT, profile_version INTEGER CHECK(profile_version IS NULL OR profile_version>=1), config_object_hash TEXT REFERENCES object_records(object_hash), config_digest TEXT, config_json TEXT, preparation_digest TEXT, scope_kind TEXT CHECK(scope_kind IS NULL OR scope_kind IN ('user','project')), scope_owner_key TEXT, principal_id TEXT REFERENCES principals(principal_id), actor_id TEXT, receipt_id TEXT REFERENCES command_receipts(receipt_id) DEFERRABLE INITIALLY DEFERRED, catalog_id TEXT, catalog_version TEXT) STRICT;
+, description TEXT NOT NULL DEFAULT '', primary_root_path TEXT, sources_json TEXT NOT NULL DEFAULT '[]', repositories_json TEXT NOT NULL DEFAULT '[]', settings_json TEXT NOT NULL DEFAULT '{}', updated_at_ms INTEGER NOT NULL DEFAULT 0) STRICT;
+
+CREATE TABLE provider_probe_contexts (
+    probe_id TEXT PRIMARY KEY REFERENCES provider_probes(probe_id),
+    receipt_id TEXT NOT NULL UNIQUE REFERENCES command_receipts(receipt_id) DEFERRABLE INITIALLY DEFERRED,
+    actor_id TEXT NOT NULL,
+    principal_id TEXT NOT NULL REFERENCES principals(principal_id),
+    project_id TEXT REFERENCES projects(project_id),
+    profile_version_ref TEXT NOT NULL REFERENCES provider_profiles(profile_version_ref),
+    authority_generation TEXT NOT NULL,
+    daemon_epoch INTEGER NOT NULL CHECK(daemon_epoch>=0),
+    action_id TEXT NOT NULL UNIQUE,
+    model_call_id TEXT NOT NULL UNIQUE,
+    manifest_id TEXT NOT NULL UNIQUE,
+    preparation_digest TEXT NOT NULL,
+    context_digest TEXT NOT NULL UNIQUE,
+    context_json TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE provider_probe_mandates (
+ mandate_ref TEXT PRIMARY KEY REFERENCES command_receipts(receipt_id) DEFERRABLE INITIALLY DEFERRED,
+ scope_kind TEXT NOT NULL CHECK(scope_kind IN ('global','project')),
+ scope_id TEXT NOT NULL CHECK(length(scope_id)>0 AND (scope_kind!='global' OR scope_id='global')),
+ authority_generation TEXT NOT NULL,
+ principal_id TEXT NOT NULL REFERENCES principals(principal_id),
+ profile_version_ref TEXT NOT NULL REFERENCES provider_profiles(profile_version_ref),
+ profile_id TEXT NOT NULL,
+ profile_version INTEGER NOT NULL CHECK(profile_version>=1),
+ configuration_digest TEXT NOT NULL,
+ phase TEXT NOT NULL CHECK(phase IN ('connect','inventory','generation_probe')),
+ expires_at_ms INTEGER NOT NULL,
+ issued_by_actor TEXT NOT NULL,
+ issued_at_ms INTEGER NOT NULL CHECK(expires_at_ms>issued_at_ms),
+ mandate_digest TEXT NOT NULL,
+ grant_json TEXT NOT NULL CHECK(json_valid(grant_json)),
+ revocation_receipt_id TEXT UNIQUE REFERENCES command_receipts(receipt_id) DEFERRABLE INITIALLY DEFERRED,
+ revocation_digest TEXT,
+ revocation_json TEXT CHECK(revocation_json IS NULL OR json_valid(revocation_json)),
+ CHECK(revocation_receipt_id IS NULL OR revocation_receipt_id!=mandate_ref),
+ CHECK(COALESCE(json_extract(grant_json,'$.schema_version')=1
+   AND json_extract(grant_json,'$.mandate_ref')=mandate_ref
+   AND json_extract(grant_json,'$.scope_kind')=scope_kind
+   AND json_extract(grant_json,'$.scope_id')=scope_id
+   AND json_extract(grant_json,'$.authority_generation')=authority_generation
+   AND json_extract(grant_json,'$.permission.principal_id')=principal_id
+   AND json_extract(grant_json,'$.profile_version_ref')=profile_version_ref
+   AND json_extract(grant_json,'$.permission.profile_id')=profile_id
+   AND json_extract(grant_json,'$.permission.profile_version')=profile_version
+   AND json_extract(grant_json,'$.configuration_digest')=configuration_digest
+   AND json_extract(grant_json,'$.permission.phase')=phase
+   AND json_extract(grant_json,'$.permission.expires_at_ms')=expires_at_ms
+   AND json_extract(grant_json,'$.issued_by_actor')=issued_by_actor
+   AND json_extract(grant_json,'$.issued_at_ms')=issued_at_ms,0)),
+ CHECK((revocation_receipt_id IS NULL AND revocation_digest IS NULL AND revocation_json IS NULL)
+   OR (revocation_receipt_id IS NOT NULL AND revocation_digest IS NOT NULL AND revocation_json IS NOT NULL
+     AND COALESCE(json_extract(revocation_json,'$.schema_version')=1
+       AND json_extract(revocation_json,'$.mandate_ref')=mandate_ref
+       AND json_extract(revocation_json,'$.mandate_digest')=mandate_digest
+       AND json_extract(revocation_json,'$.revocation_receipt_id')=revocation_receipt_id
+       AND json_extract(revocation_json,'$.authority_generation')=authority_generation
+       AND json_extract(revocation_json,'$.scope_kind')=scope_kind
+       AND json_extract(revocation_json,'$.scope_id')=scope_id,0))),
+ FOREIGN KEY(scope_kind,scope_id) REFERENCES security_policies(scope_kind,scope_id)
+) STRICT;
+
+CREATE TABLE provider_probe_transport_contexts (
+ probe_id TEXT PRIMARY KEY REFERENCES provider_probes(probe_id),
+ receipt_id TEXT NOT NULL UNIQUE REFERENCES command_receipts(receipt_id) DEFERRABLE INITIALLY DEFERRED,
+ actor_id TEXT NOT NULL,
+ principal_id TEXT NOT NULL REFERENCES principals(principal_id),
+ project_id TEXT REFERENCES projects(project_id),
+ profile_version_ref TEXT NOT NULL REFERENCES provider_profiles(profile_version_ref),
+ authority_generation TEXT NOT NULL,
+ daemon_epoch INTEGER NOT NULL CHECK(daemon_epoch>=0),
+ action_id TEXT NOT NULL UNIQUE,
+ mandate_ref TEXT NOT NULL REFERENCES provider_probe_mandates(mandate_ref),
+ phase TEXT NOT NULL CHECK(phase IN ('connect','inventory')),
+ context_digest TEXT NOT NULL UNIQUE,
+ context_json TEXT NOT NULL CHECK(json_valid(context_json)),
+ created_at_ms INTEGER NOT NULL,
+ claim_state TEXT NOT NULL DEFAULT 'reserved' CHECK(claim_state IN ('reserved','claimed')),
+ claim_revision INTEGER NOT NULL DEFAULT 0 CHECK(claim_revision>=0),
+ claim_id TEXT UNIQUE,
+ claimed_at_ms INTEGER,
+ CHECK((claim_state='reserved' AND claim_revision=0 AND claim_id IS NULL AND claimed_at_ms IS NULL)
+  OR (claim_state='claimed' AND claim_revision=1 AND claim_id IS NOT NULL AND claimed_at_ms IS NOT NULL)),
+ CHECK(COALESCE(json_extract(context_json,'$.schema_version')=1
+  AND json_extract(context_json,'$.probe_id')=probe_id
+  AND json_extract(context_json,'$.receipt_id')=receipt_id
+  AND json_extract(context_json,'$.actor_id')=actor_id
+  AND json_extract(context_json,'$.principal_id')=principal_id
+  AND json_extract(context_json,'$.project_id') IS project_id
+  AND json_extract(context_json,'$.profile_version_ref')=profile_version_ref
+  AND json_extract(context_json,'$.authority_generation')=authority_generation
+  AND json_extract(context_json,'$.daemon_epoch')=daemon_epoch
+  AND json_extract(context_json,'$.action_id')=action_id
+  AND json_extract(context_json,'$.phase')=phase
+  AND json_extract(context_json,'$.mandate_ref')=mandate_ref,0))
+) STRICT;
 
 CREATE TABLE provider_probes (
     probe_id TEXT PRIMARY KEY,
@@ -713,117 +883,85 @@ CREATE TABLE provider_probes (
     CHECK (state NOT IN ('queued', 'admitted', 'running', 'reconciling') OR admission_class = 'work')
 ) STRICT;
 
-CREATE TABLE execution_reservation_owners (
-    reservation_id TEXT PRIMARY KEY REFERENCES capacity_reservations(reservation_id),
-    invocation_id TEXT REFERENCES invocations(invocation_id),
-    attempt_id TEXT REFERENCES invocation_attempts(attempt_id),
-    replay_worker_id TEXT REFERENCES replay_workers(replay_worker_id),
-    provider_probe_id TEXT REFERENCES provider_probes(probe_id),
-    CHECK (((invocation_id IS NOT NULL) + (replay_worker_id IS NOT NULL) + (provider_probe_id IS NOT NULL)) = 1),
-    CHECK (attempt_id IS NULL OR invocation_id IS NOT NULL)
+CREATE TABLE provider_profiles (
+    profile_version_ref TEXT PRIMARY KEY,
+    provider_id TEXT NOT NULL,
+    locality TEXT NOT NULL CHECK (locality IN ('local_only', 'approved_remote')),
+    pricing_version TEXT NOT NULL,
+    price_valid_until_ms INTEGER,
+    source_kind TEXT NOT NULL CHECK (source_kind IN ('ovpt_release', 'user_import', 'user_declared')),
+    pricing_stale_policy TEXT NOT NULL DEFAULT 'block' CHECK (pricing_stale_policy IN ('block', 'warn')),
+    created_at_ms INTEGER NOT NULL
+, profile_id TEXT, profile_version INTEGER CHECK(profile_version IS NULL OR profile_version>=1), config_object_hash TEXT REFERENCES object_records(object_hash), config_digest TEXT, config_json TEXT, preparation_digest TEXT, scope_kind TEXT CHECK(scope_kind IS NULL OR scope_kind IN ('user','project')), scope_owner_key TEXT, principal_id TEXT REFERENCES principals(principal_id), actor_id TEXT, receipt_id TEXT REFERENCES command_receipts(receipt_id) DEFERRABLE INITIALLY DEFERRED, catalog_id TEXT, catalog_version TEXT) STRICT;
+
+CREATE TABLE provider_service_launches (
+ launch_id TEXT PRIMARY KEY,
+ receipt_id TEXT NOT NULL UNIQUE REFERENCES command_receipts(receipt_id) DEFERRABLE INITIALLY DEFERRED,
+ action_id TEXT NOT NULL UNIQUE,
+ profile_version_ref TEXT NOT NULL REFERENCES provider_profiles(profile_version_ref),
+ context_digest TEXT NOT NULL,
+ context_json TEXT NOT NULL CHECK(json_valid(context_json)),
+ CHECK(COALESCE(json_extract(context_json,'$.schema_version')=1
+  AND json_extract(context_json,'$.launch_id')=launch_id
+  AND json_extract(context_json,'$.receipt_id')=receipt_id
+  AND json_extract(context_json,'$.action_id')=action_id
+  AND json_extract(context_json,'$.profile_version_ref')=profile_version_ref,0))
 ) STRICT;
 
-CREATE TABLE model_calls (
-    model_call_id TEXT PRIMARY KEY,
-    action_id TEXT NOT NULL UNIQUE REFERENCES actions(action_id),
-    owner_kind TEXT NOT NULL CHECK (owner_kind IN ('invocation', 'provider_probe')),
-    invocation_id TEXT REFERENCES invocations(invocation_id),
-    provider_probe_id TEXT REFERENCES provider_probes(probe_id),
-    parent_model_call_id TEXT REFERENCES model_calls(model_call_id),
-    trigger_event_id TEXT NOT NULL REFERENCES events(event_id),
+CREATE TABLE recovery_scope_dispositions (
+    scope_id TEXT NOT NULL REFERENCES recovery_scope_freezes(scope_id),
+    restore_id TEXT NOT NULL REFERENCES restore_imports(restore_id),
+    decision_receipt_id TEXT NOT NULL REFERENCES command_receipts(receipt_id),
+    decided_by_actor TEXT NOT NULL,
+    decision_json TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (scope_id, restore_id)
+) STRICT;
+
+CREATE TABLE recovery_scope_freezes (
+    scope_id TEXT PRIMARY KEY,
+    restore_id TEXT NOT NULL REFERENCES restore_imports(restore_id),
+    reason TEXT NOT NULL,
+    global_freeze INTEGER NOT NULL CHECK (global_freeze IN (0, 1)),
+    state TEXT NOT NULL CHECK (state IN ('frozen', 'disposed')),
+    created_at_ms INTEGER NOT NULL,
+    disposed_at_ms INTEGER,
+    disposition_receipt_id TEXT REFERENCES command_receipts(receipt_id)
+) STRICT;
+
+CREATE TABLE registry_aliases (
+    alias_id TEXT PRIMARY KEY,
+    entry_kind TEXT NOT NULL,
+    scope_kind TEXT NOT NULL,
+    scope_owner_key TEXT NOT NULL,
+    entry_id TEXT NOT NULL,
+    target_kind TEXT NOT NULL CHECK (target_kind IN ('version', 'draft')),
+    target_id TEXT NOT NULL,
+    revision INTEGER NOT NULL CHECK (revision >= 0),
+    FOREIGN KEY (entry_kind, scope_kind, scope_owner_key, entry_id)
+        REFERENCES registry_entries(entry_kind, scope_kind, scope_owner_key, entry_id)
+) STRICT;
+
+CREATE TABLE registry_bindings (
+    run_id TEXT NOT NULL REFERENCES workflow_runs(run_id),
+    slot_id TEXT NOT NULL,
+    bound_versions_hash TEXT NOT NULL,
+    bound_event_id TEXT NOT NULL REFERENCES events(event_id),
     state TEXT NOT NULL,
-    revision INTEGER NOT NULL CHECK (revision >= 0),
-    CHECK ((owner_kind = 'invocation' AND invocation_id IS NOT NULL AND provider_probe_id IS NULL)
-        OR (owner_kind = 'provider_probe' AND provider_probe_id IS NOT NULL AND invocation_id IS NULL))
+    PRIMARY KEY (run_id, slot_id)
 ) STRICT;
 
-CREATE TABLE workflow_timers (
-    timer_id TEXT PRIMARY KEY,
-    run_id TEXT NOT NULL REFERENCES workflow_runs(run_id),
-    step_id TEXT REFERENCES step_instances(step_id),
-    timer_kind TEXT NOT NULL,
-    due_at_ms INTEGER NOT NULL,
-    state TEXT NOT NULL CHECK (state IN ('armed', 'fired', 'cancelled')),
-    fired_event_id TEXT REFERENCES events(event_id),
-    revision INTEGER NOT NULL CHECK (revision >= 0)
-) STRICT;
-
-CREATE TABLE mission_assignments (
-    assignment_id TEXT PRIMARY KEY,
-    mission_id TEXT NOT NULL REFERENCES missions(mission_id),
-    agent_id TEXT NOT NULL REFERENCES agents(agent_id),
-    role_version_id TEXT NOT NULL,
-    scope_id TEXT NOT NULL,
-    scope_revision INTEGER NOT NULL CHECK (scope_revision >= 0),
-    assignment_epoch INTEGER NOT NULL CHECK (assignment_epoch >= 0),
-    state TEXT NOT NULL CHECK (state IN ('active', 'superseded', 'released', 'revoked')),
-    revision INTEGER NOT NULL CHECK (revision >= 0)
-) STRICT;
-
-CREATE UNIQUE INDEX idx_mission_assignments_one_active
-ON mission_assignments(mission_id, agent_id) WHERE state = 'active';
-
-CREATE TABLE mailbox_items (
-    mailbox_item_id TEXT PRIMARY KEY,
-    recipient_agent_id TEXT NOT NULL REFERENCES agents(agent_id),
-    event_id TEXT NOT NULL REFERENCES events(event_id),
-    visibility TEXT NOT NULL,
-    wake_rule TEXT NOT NULL,
-    coalescing_key TEXT,
-    state TEXT NOT NULL CHECK (state IN ('pending', 'delivered', 'processed')),
-    revision INTEGER NOT NULL CHECK (revision >= 0),
-    UNIQUE (recipient_agent_id, event_id)
-) STRICT;
-
-CREATE TABLE for_each_cursors (
-    step_id TEXT PRIMARY KEY REFERENCES step_instances(step_id),
-    run_id TEXT NOT NULL REFERENCES workflow_runs(run_id),
-    data_digest TEXT NOT NULL,
-    item_count INTEGER NOT NULL CHECK (item_count >= 0),
-    next_index INTEGER NOT NULL CHECK (next_index >= 0),
-    batch_start INTEGER NOT NULL CHECK (batch_start >= 0),
-    phase TEXT NOT NULL CHECK (phase IN ('body', 'after_batch')),
-    item_results_ref TEXT,
-    revision INTEGER NOT NULL CHECK (revision >= 0),
-    CHECK (0 <= batch_start AND batch_start <= next_index AND next_index <= item_count)
-) STRICT;
-
-CREATE TABLE decision_chains (
-    decision_chain_id TEXT PRIMARY KEY,
-    subject_kind TEXT NOT NULL,
-    subject_id TEXT NOT NULL,
-    category TEXT NOT NULL,
-    parent_chain_id TEXT REFERENCES decision_chains(decision_chain_id),
-    policy_version TEXT NOT NULL,
-    consecutive_turns INTEGER NOT NULL CHECK (consecutive_turns >= 0),
-    cumulative_turns INTEGER NOT NULL CHECK (cumulative_turns >= 0),
-    reserved_turns INTEGER NOT NULL CHECK (reserved_turns >= 0),
-    last_progress_event_id TEXT REFERENCES events(event_id),
-    state TEXT NOT NULL CHECK (state IN ('open', 'stalled', 'closed')),
-    revision INTEGER NOT NULL CHECK (revision >= 0)
-) STRICT;
-
-CREATE UNIQUE INDEX idx_decision_chains_one_open
-ON decision_chains(subject_kind, subject_id, category, coalesce(parent_chain_id, ''))
-WHERE state IN ('open', 'stalled');
-
-CREATE TABLE evaluation_reports (
-    evaluation_report_id TEXT PRIMARY KEY,
-    subject_kind TEXT NOT NULL,
-    subject_id TEXT NOT NULL,
-    required_checks TEXT NOT NULL,
-    judge_policy TEXT NOT NULL,
-    result TEXT NOT NULL,
+CREATE TABLE registry_drafts (
+    draft_id TEXT PRIMARY KEY,
+    entry_kind TEXT NOT NULL,
+    scope_kind TEXT NOT NULL,
+    scope_owner_key TEXT NOT NULL,
+    entry_id TEXT NOT NULL,
     content_hash TEXT NOT NULL,
-    created_at_ms INTEGER NOT NULL
-) STRICT;
-
-CREATE TABLE discovery_receipts (
-    discovery_receipt_id TEXT PRIMARY KEY,
-    authority_generation TEXT NOT NULL,
-    decision TEXT NOT NULL,
-    content_hash TEXT NOT NULL,
-    created_at_ms INTEGER NOT NULL
+    validation_report_id TEXT REFERENCES evaluation_reports(evaluation_report_id),
+    revision INTEGER NOT NULL CHECK (revision >= 0),
+    FOREIGN KEY (entry_kind, scope_kind, scope_owner_key, entry_id)
+        REFERENCES registry_entries(entry_kind, scope_kind, scope_owner_key, entry_id)
 ) STRICT;
 
 CREATE TABLE registry_entries (
@@ -856,113 +994,161 @@ CREATE TABLE registry_versions (
         REFERENCES registry_entries(entry_kind, scope_kind, scope_owner_key, entry_id)
 ) STRICT;
 
-CREATE TABLE registry_drafts (
-    draft_id TEXT PRIMARY KEY,
-    entry_kind TEXT NOT NULL,
-    scope_kind TEXT NOT NULL,
-    scope_owner_key TEXT NOT NULL,
-    entry_id TEXT NOT NULL,
-    content_hash TEXT NOT NULL,
-    validation_report_id TEXT REFERENCES evaluation_reports(evaluation_report_id),
-    revision INTEGER NOT NULL CHECK (revision >= 0),
-    FOREIGN KEY (entry_kind, scope_kind, scope_owner_key, entry_id)
-        REFERENCES registry_entries(entry_kind, scope_kind, scope_owner_key, entry_id)
-) STRICT;
-
-CREATE TABLE registry_aliases (
-    alias_id TEXT PRIMARY KEY,
-    entry_kind TEXT NOT NULL,
-    scope_kind TEXT NOT NULL,
-    scope_owner_key TEXT NOT NULL,
-    entry_id TEXT NOT NULL,
-    target_kind TEXT NOT NULL CHECK (target_kind IN ('version', 'draft')),
-    target_id TEXT NOT NULL,
-    revision INTEGER NOT NULL CHECK (revision >= 0),
-    FOREIGN KEY (entry_kind, scope_kind, scope_owner_key, entry_id)
-        REFERENCES registry_entries(entry_kind, scope_kind, scope_owner_key, entry_id)
-) STRICT;
-
-CREATE TABLE registry_bindings (
+CREATE TABLE replay_workers (
+    replay_worker_id TEXT PRIMARY KEY,
     run_id TEXT NOT NULL REFERENCES workflow_runs(run_id),
-    slot_id TEXT NOT NULL,
-    bound_versions_hash TEXT NOT NULL,
-    bound_event_id TEXT NOT NULL REFERENCES events(event_id),
-    state TEXT NOT NULL,
-    PRIMARY KEY (run_id, slot_id)
+    step_id TEXT NOT NULL REFERENCES step_instances(step_id),
+    attempt_ordinal INTEGER NOT NULL CHECK (attempt_ordinal >= 1),
+    authority_generation TEXT NOT NULL,
+    daemon_epoch INTEGER NOT NULL CHECK (daemon_epoch >= 0),
+    fence INTEGER NOT NULL CHECK (fence >= 0),
+    process_id TEXT REFERENCES processes(process_id),
+    checkpoint_hash TEXT,
+    state TEXT NOT NULL CHECK (state IN ('queued', 'admitted', 'running', 'checkpointing', 'waiting_durable', 'reconciling', 'ended', 'failed', 'fenced')),
+    wait_reason TEXT,
+    admission_class TEXT CHECK (admission_class IS NULL OR admission_class = 'work'),
+    revision INTEGER NOT NULL CHECK (revision >= 0), queued_at_ms INTEGER,
+    CHECK (state NOT IN ('queued', 'admitted', 'running', 'checkpointing', 'reconciling') OR admission_class = 'work')
 ) STRICT;
 
-CREATE TABLE source_bindings (
-    source_binding_id TEXT PRIMARY KEY,
-    project_id TEXT NOT NULL REFERENCES projects(project_id),
-    kind TEXT NOT NULL,
-    target_ref TEXT NOT NULL,
+CREATE TABLE resource_fences (
+    authority_generation TEXT NOT NULL,
+    resource_kind TEXT NOT NULL,
+    resource_key TEXT NOT NULL,
+    last_fence INTEGER NOT NULL CHECK (last_fence >= 0),
+    PRIMARY KEY (authority_generation, resource_kind, resource_key)
+) STRICT;
+
+CREATE TABLE resource_leases (
+    lease_id TEXT PRIMARY KEY,
+    authority_generation TEXT NOT NULL,
+    resource_kind TEXT NOT NULL,
+    resource_key TEXT NOT NULL,
+    owner_type TEXT NOT NULL,
+    owner_id TEXT NOT NULL,
+    daemon_epoch INTEGER NOT NULL CHECK (daemon_epoch >= 0),
+    fence INTEGER NOT NULL CHECK (fence >= 0),
+    boot_identity TEXT NOT NULL,
+    ttl_ms INTEGER NOT NULL CHECK (ttl_ms > 0),
+    last_heartbeat_seq INTEGER NOT NULL CHECK (last_heartbeat_seq >= 0),
+    expires_at_ms INTEGER NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('held', 'suspect', 'reconciling', 'released', 'revoked')),
+    FOREIGN KEY (authority_generation, resource_kind, resource_key)
+        REFERENCES resource_fences(authority_generation, resource_kind, resource_key)
+) STRICT;
+
+CREATE TABLE restore_imports (
+    restore_id TEXT PRIMARY KEY,
+    command_receipt_id TEXT NOT NULL,
+    backup_id TEXT NOT NULL,
+    source_authority_generation TEXT NOT NULL,
+    target_authority_generation TEXT NOT NULL,
+    capsule_object_hash TEXT NOT NULL REFERENCES object_records(object_hash),
+    coverage TEXT NOT NULL CHECK (coverage IN ('complete', 'partial', 'unknown')),
+    state TEXT NOT NULL CHECK (state IN ('prepared', 'activated')),
+    frozen_scopes_json TEXT NOT NULL,
+    revision INTEGER NOT NULL CHECK (revision >= 0), imported_manifest_json TEXT,
+    CHECK (target_authority_generation != source_authority_generation)
+) STRICT;
+
+CREATE TABLE restore_manifest_records (
+    entry_id TEXT PRIMARY KEY,
+    imported_by_restore_id TEXT NOT NULL REFERENCES restore_imports(restore_id) ON DELETE CASCADE,
+    source_restore_id TEXT NOT NULL,
+    command_receipt_id TEXT NOT NULL,
+    actor_id TEXT NOT NULL,
+    command_id TEXT NOT NULL,
+    command_digest TEXT NOT NULL,
+    backup_id TEXT NOT NULL,
+    source_authority_generation TEXT NOT NULL,
     state TEXT NOT NULL,
+    blocked_reason TEXT,
+    updated_at_ms INTEGER NOT NULL,
+    imported_at_ms INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE restore_requests (
+    restore_id TEXT PRIMARY KEY,
+    command_receipt_id TEXT NOT NULL REFERENCES command_receipts(receipt_id),
+    backup_id TEXT NOT NULL,
+    source_authority_generation TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('requested', 'neutralizing', 'capsule_ready', 'blocked', 'handed_over', 'aborted')),
+    blocked_reason TEXT,
+    capsule_object_hash TEXT REFERENCES object_records(object_hash),
     revision INTEGER NOT NULL CHECK (revision >= 0),
+    CHECK ((state = 'blocked' AND blocked_reason IS NOT NULL AND capsule_object_hash IS NULL) OR (state != 'blocked'))
+) STRICT;
+
+CREATE TABLE retention_purges (
+    purge_id TEXT PRIMARY KEY,
+    policy_version TEXT NOT NULL,
+    scope_kind TEXT NOT NULL,
+    scope_id TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    requested_by_actor TEXT NOT NULL,
+    command_receipt_id TEXT REFERENCES command_receipts(receipt_id) ON DELETE RESTRICT DEFERRABLE INITIALLY DEFERRED,
+    requested_older_than_ms INTEGER,
+    effective_cutoffs_json TEXT NOT NULL,
+    events_tombstoned_count INTEGER NOT NULL CHECK (events_tombstoned_count >= 0),
+    receipts_tombstoned_count INTEGER NOT NULL CHECK (receipts_tombstoned_count >= 0),
+    objects_purged_count INTEGER NOT NULL CHECK (objects_purged_count >= 0),
+    protected_skipped_count INTEGER NOT NULL CHECK (protected_skipped_count >= 0),
+    affected_backups_json TEXT NOT NULL DEFAULT '[]',
+    limitations_json TEXT NOT NULL DEFAULT '[]',
+    wal_checkpoint_truncated INTEGER NOT NULL DEFAULT 0 CHECK (wal_checkpoint_truncated IN (0, 1)),
+    executed_at_ms INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE secret_references (
+    secret_ref_id TEXT PRIMARY KEY,
+    opaque_secret_ref TEXT NOT NULL UNIQUE,
+    namespace TEXT NOT NULL,
+    purpose TEXT NOT NULL,
+    secret_kind TEXT NOT NULL,
+    target_kind TEXT NOT NULL,
+    target_id TEXT NOT NULL,
+    scope_kind TEXT NOT NULL DEFAULT 'user',
+    scope_id TEXT NOT NULL DEFAULT 'default',
+    backend_kind TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('pending_import', 'active', 'locked', 'revoked_local', 'revoked_remote')),
+    local_revoked_at_ms INTEGER,
+    remote_revocation_state TEXT NOT NULL DEFAULT 'not_applicable' CHECK (remote_revocation_state IN ('not_applicable', 'unsupported', 'pending', 'confirmed', 'failed')),
+    revision INTEGER NOT NULL DEFAULT 0 CHECK (revision >= 0),
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE security_policies (
+    scope_kind TEXT NOT NULL CHECK (scope_kind IN ('global', 'project')),
+    scope_id TEXT NOT NULL,
+    isolation_mode TEXT NOT NULL DEFAULT 'standard' CHECK (isolation_mode IN ('standard', 'strict')),
+    policy_version TEXT NOT NULL,
+    policy_digest TEXT NOT NULL CHECK (length(policy_digest) >= 16),
+    reason TEXT NOT NULL,
+    updated_by_actor TEXT NOT NULL,
+    revision INTEGER NOT NULL DEFAULT 0 CHECK (revision >= 0),
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (scope_kind, scope_id)
+) STRICT;
+
+CREATE TABLE session_entries (
+    session_id TEXT NOT NULL REFERENCES sessions(session_id),
+    entry_seq INTEGER NOT NULL CHECK (entry_seq >= 1),
+    entry_kind TEXT NOT NULL,
+    object_hash TEXT NOT NULL REFERENCES object_records(object_hash),
+    causation_event_id TEXT REFERENCES events(event_id),
+    created_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (session_id, entry_seq)
+) STRICT;
+
+CREATE TABLE sessions (
+    session_id TEXT PRIMARY KEY,
+    agent_id TEXT NOT NULL REFERENCES agents(agent_id),
+    head_manifest_id TEXT,
+    revision INTEGER NOT NULL CHECK (revision >= 0),
+    state TEXT NOT NULL CHECK (state IN ('open', 'closed', 'retired')),
     created_at_ms INTEGER NOT NULL
-) STRICT;
-
-CREATE TABLE automation_versions (
-    automation_version_id TEXT PRIMARY KEY,
-    registry_version_id TEXT NOT NULL REFERENCES registry_versions(registry_version_id),
-    parameter_schema_hash TEXT NOT NULL,
-    content_hash TEXT NOT NULL REFERENCES object_records(object_hash)
-) STRICT;
-
-CREATE TABLE automation_version_modes (
-    automation_version_id TEXT NOT NULL REFERENCES automation_versions(automation_version_id),
-    automation_mode TEXT NOT NULL CHECK (automation_mode IN ('replay', 'supervised')),
-    workflow_version_id TEXT NOT NULL REFERENCES workflow_versions(workflow_version_id),
-    model_policy TEXT NOT NULL CHECK (model_policy IN ('forbidden', 'allowed_bounded')),
-    driver_manifest_hash TEXT NOT NULL REFERENCES object_records(object_hash),
-    contract_manifest_hash TEXT NOT NULL REFERENCES object_records(object_hash),
-    PRIMARY KEY (automation_version_id, automation_mode),
-    CHECK ((automation_mode = 'replay' AND model_policy = 'forbidden')
-        OR (automation_mode = 'supervised' AND model_policy = 'allowed_bounded'))
-) STRICT;
-
-CREATE TABLE automation_data_revisions (
-    data_revision_id TEXT PRIMARY KEY,
-    source_binding_id TEXT NOT NULL REFERENCES source_bindings(source_binding_id),
-    schema_hash TEXT NOT NULL,
-    parser_profile_hash TEXT NOT NULL,
-    content_hash TEXT NOT NULL REFERENCES object_records(object_hash),
-    row_count INTEGER NOT NULL CHECK (row_count >= 0),
-    validation_receipt_id TEXT NOT NULL REFERENCES command_receipts(receipt_id)
-) STRICT;
-
-CREATE TABLE automation_runs (
-    run_id TEXT PRIMARY KEY REFERENCES workflow_runs(run_id),
-    automation_version_id TEXT NOT NULL,
-    data_revision_id TEXT NOT NULL REFERENCES automation_data_revisions(data_revision_id),
-    automation_mode TEXT NOT NULL CHECK (automation_mode IN ('replay', 'supervised')),
-    model_policy TEXT NOT NULL CHECK (model_policy IN ('forbidden', 'allowed_bounded')),
-    driver_manifest_hash TEXT NOT NULL REFERENCES object_records(object_hash),
-    FOREIGN KEY (automation_version_id, automation_mode)
-        REFERENCES automation_version_modes(automation_version_id, automation_mode),
-    CHECK ((automation_mode = 'replay' AND model_policy = 'forbidden')
-        OR (automation_mode = 'supervised' AND model_policy = 'allowed_bounded'))
-) STRICT;
-
-CREATE TABLE guided_setup_drafts (
-    draft_id TEXT PRIMARY KEY,
-    template_version_id TEXT NOT NULL,
-    content_hash TEXT NOT NULL,
-    revision INTEGER NOT NULL CHECK (revision >= 0),
-    validation_receipt_id TEXT REFERENCES command_receipts(receipt_id),
-    preview_hash TEXT,
-    applied_receipt_id TEXT REFERENCES command_receipts(receipt_id)
-) STRICT;
-
-CREATE TABLE model_catalog_snapshots (
-    catalog_id TEXT NOT NULL,
-    catalog_version TEXT NOT NULL,
-    digest TEXT NOT NULL,
-    source_kind TEXT NOT NULL CHECK (source_kind IN ('ovpt_release', 'user_import', 'user_declared')),
-    published_at_ms INTEGER NOT NULL,
-    valid_until_ms INTEGER NOT NULL,
-    imported_at_ms INTEGER NOT NULL,
-    content_ref TEXT NOT NULL,
-    PRIMARY KEY (catalog_id, catalog_version)
 ) STRICT;
 
 CREATE TABLE settings (
@@ -988,59 +1174,38 @@ CREATE TABLE settings (
     PRIMARY KEY (scope_kind, scope_id)
 ) STRICT;
 
-CREATE TABLE security_policies (
-    scope_kind TEXT NOT NULL CHECK (scope_kind IN ('global', 'project')),
-    scope_id TEXT NOT NULL,
-    isolation_mode TEXT NOT NULL DEFAULT 'standard' CHECK (isolation_mode IN ('standard', 'strict')),
-    policy_version TEXT NOT NULL,
-    policy_digest TEXT NOT NULL CHECK (length(policy_digest) >= 16),
-    reason TEXT NOT NULL,
-    updated_by_actor TEXT NOT NULL,
-    revision INTEGER NOT NULL DEFAULT 0 CHECK (revision >= 0),
-    created_at_ms INTEGER NOT NULL,
-    updated_at_ms INTEGER NOT NULL,
-    PRIMARY KEY (scope_kind, scope_id)
+CREATE TABLE source_bindings (
+    source_binding_id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(project_id),
+    kind TEXT NOT NULL,
+    target_ref TEXT NOT NULL,
+    state TEXT NOT NULL,
+    revision INTEGER NOT NULL CHECK (revision >= 0),
+    created_at_ms INTEGER NOT NULL
 ) STRICT;
 
-CREATE TABLE secret_references (
-    secret_ref_id TEXT PRIMARY KEY,
-    opaque_secret_ref TEXT NOT NULL UNIQUE,
-    namespace TEXT NOT NULL,
-    purpose TEXT NOT NULL,
-    secret_kind TEXT NOT NULL,
-    target_kind TEXT NOT NULL,
-    target_id TEXT NOT NULL,
-    scope_kind TEXT NOT NULL DEFAULT 'user',
-    scope_id TEXT NOT NULL DEFAULT 'default',
-    backend_kind TEXT NOT NULL,
-    status TEXT NOT NULL CHECK (status IN ('pending_import', 'active', 'locked', 'revoked_local', 'revoked_remote')),
-    local_revoked_at_ms INTEGER,
-    remote_revocation_state TEXT NOT NULL DEFAULT 'not_applicable' CHECK (remote_revocation_state IN ('not_applicable', 'unsupported', 'pending', 'confirmed', 'failed')),
-    revision INTEGER NOT NULL DEFAULT 0 CHECK (revision >= 0),
-    created_at_ms INTEGER NOT NULL,
-    updated_at_ms INTEGER NOT NULL
+CREATE TABLE step_instances (
+    step_id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL REFERENCES workflow_runs(run_id),
+    iteration_id TEXT REFERENCES workflow_iterations(iteration_id),
+    definition_node_id TEXT NOT NULL,
+    iteration_vector TEXT NOT NULL,
+    step_attempt INTEGER NOT NULL CHECK (step_attempt >= 1),
+    state TEXT NOT NULL CHECK (state IN ('ready', 'queued', 'running', 'waiting_evidence', 'awaiting_decision', 'blocked', 'succeeded', 'failed', 'cancelled')),
+    revision INTEGER NOT NULL CHECK (revision >= 0),
+    UNIQUE (run_id, definition_node_id, iteration_vector, step_attempt)
 ) STRICT;
 
-CREATE TABLE guard_configs (
-    config_id TEXT PRIMARY KEY,
-    guard_mode TEXT NOT NULL CHECK (guard_mode IN ('broker_only', 'guard_optional', 'guard_required')),
-    endpoint TEXT,
-    transport TEXT NOT NULL DEFAULT 'none' CHECK (transport IN ('none', 'unix_socket', 'https_tls', 'https_mtls')),
-    secret_ref_id TEXT REFERENCES secret_references(secret_ref_id) ON DELETE SET NULL,
-    evaluate_timeout_ms INTEGER NOT NULL DEFAULT 2000 CHECK (evaluate_timeout_ms BETWEEN 100 AND 60000),
-    health_check_interval_s INTEGER NOT NULL DEFAULT 30 CHECK (health_check_interval_s BETWEEN 5 AND 3600),
-    decision_cache_max_age_s INTEGER NOT NULL DEFAULT 300 CHECK (decision_cache_max_age_s BETWEEN 0 AND 3600),
-    fallback_policy_ref TEXT,
-    guard_mapping_profile TEXT NOT NULL DEFAULT 'unverified',
-    health_status TEXT NOT NULL DEFAULT 'unknown' CHECK (health_status IN ('unknown', 'healthy', 'degraded', 'unavailable')),
-    negotiated_version TEXT,
-    capabilities_json TEXT NOT NULL DEFAULT '[]',
-    last_health_check_ms INTEGER,
-    reason TEXT NOT NULL DEFAULT '',
-    updated_by_actor TEXT NOT NULL,
-    revision INTEGER NOT NULL DEFAULT 0 CHECK (revision >= 0),
-    updated_at_ms INTEGER NOT NULL,
-    CHECK (guard_mode != 'guard_optional' OR (fallback_policy_ref IS NOT NULL AND length(trim(fallback_policy_ref)) > 0))
+CREATE TABLE store_runtime_manifests (
+    manifest_seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    sqlite_version TEXT NOT NULL,
+    sqlite_source_id TEXT NOT NULL,
+    expected_source_id TEXT NOT NULL,
+    compile_options_json TEXT NOT NULL,
+    effective_pragmas_json TEXT NOT NULL,
+    authority_generation TEXT,
+    daemon_epoch INTEGER,
+    qualified_at_ms INTEGER NOT NULL
 ) STRICT;
 
 CREATE TABLE subject_suspensions (
@@ -1059,133 +1224,490 @@ CREATE TABLE subject_suspensions (
     UNIQUE (subject_kind, subject_id, scope_kind, scope_id)
 ) STRICT;
 
-CREATE TABLE alerts (
-    alert_id TEXT PRIMARY KEY,
-    kind TEXT NOT NULL,
-    severity TEXT NOT NULL CHECK (severity IN ('info', 'warning', 'error', 'blocking')),
-    state TEXT NOT NULL CHECK (state IN ('active', 'acknowledged', 'resolved', 'superseded')),
-    blocking INTEGER NOT NULL DEFAULT 0 CHECK (blocking IN (0, 1)),
-    project_id TEXT REFERENCES projects(project_id) ON DELETE CASCADE,
-    subject_kind TEXT NOT NULL,
-    subject_id TEXT NOT NULL,
-    title TEXT NOT NULL,
-    summary TEXT NOT NULL,
-    reason_code TEXT,
-    evidence_ref TEXT,
-    allowed_operations_json TEXT NOT NULL DEFAULT '[]',
-    revision INTEGER NOT NULL DEFAULT 0 CHECK (revision >= 0),
-    created_at_ms INTEGER NOT NULL,
-    updated_at_ms INTEGER NOT NULL,
-    resolved_at_ms INTEGER
+CREATE TABLE tasks (
+    task_id TEXT PRIMARY KEY,
+    mission_id TEXT NOT NULL REFERENCES missions(mission_id),
+    run_id TEXT NOT NULL REFERENCES workflow_runs(run_id),
+    step_id TEXT REFERENCES step_instances(step_id),
+    contract_version_id TEXT NOT NULL,
+    scope_id TEXT NOT NULL,
+    scope_revision INTEGER NOT NULL CHECK (scope_revision >= 0),
+    state TEXT NOT NULL,
+    revision INTEGER NOT NULL CHECK (revision >= 0)
 ) STRICT;
 
-CREATE INDEX idx_alerts_state_blocking
-    ON alerts (state, blocking, created_at_ms DESC);
+CREATE TABLE terminal_allocations (
+ terminal_id TEXT PRIMARY KEY,
+ receipt_id TEXT NOT NULL UNIQUE REFERENCES command_receipts(receipt_id) DEFERRABLE INITIALLY DEFERRED,
+ action_id TEXT NOT NULL UNIQUE,
+ process_id TEXT NOT NULL UNIQUE,
+ process_run_uuid TEXT NOT NULL UNIQUE,
+ principal_id TEXT NOT NULL REFERENCES principals(principal_id),
+ mission_id TEXT NOT NULL REFERENCES missions(mission_id),
+ project_id TEXT NOT NULL REFERENCES projects(project_id),
+ purpose_key TEXT NOT NULL,
+ lease_id TEXT NOT NULL UNIQUE REFERENCES resource_leases(lease_id),
+ preparation_digest TEXT NOT NULL,
+ context_digest TEXT NOT NULL UNIQUE,
+ context_json TEXT NOT NULL,
+ state TEXT NOT NULL CHECK(state IN ('allocated','launch_resolved','retired')),
+ revision INTEGER NOT NULL CHECK(revision>=1),
+ dispatch_id TEXT UNIQUE REFERENCES action_dispatches(dispatch_id),
+ resolved_at_ms INTEGER,
+ retirement_evidence_id TEXT REFERENCES evidence(evidence_id),
+ retired_at_ms INTEGER,
+ CHECK((state='allocated' AND revision=1 AND dispatch_id IS NULL AND resolved_at_ms IS NULL AND retirement_evidence_id IS NULL AND retired_at_ms IS NULL)
+    OR (state='launch_resolved' AND revision=2 AND dispatch_id IS NOT NULL AND resolved_at_ms IS NOT NULL AND retirement_evidence_id IS NULL AND retired_at_ms IS NULL)
+    OR (state='retired' AND revision IN (2,3) AND retirement_evidence_id IS NOT NULL AND retired_at_ms IS NOT NULL AND ((dispatch_id IS NULL AND resolved_at_ms IS NULL) OR (dispatch_id IS NOT NULL AND resolved_at_ms IS NOT NULL))))
+) STRICT;
+
+CREATE TABLE terminal_control_intents (
+ action_id TEXT PRIMARY KEY,
+ terminal_id TEXT NOT NULL REFERENCES terminal_sessions(terminal_id),
+ receipt_id TEXT NOT NULL UNIQUE REFERENCES command_receipts(receipt_id) DEFERRABLE INITIALLY DEFERRED,
+ command_id TEXT NOT NULL,
+ actor_id TEXT NOT NULL,
+ principal_id TEXT NOT NULL REFERENCES principals(principal_id),
+ authority_generation TEXT NOT NULL,
+ daemon_epoch INTEGER NOT NULL CHECK(daemon_epoch>=0),
+ context_digest TEXT NOT NULL,
+ context_json TEXT NOT NULL CHECK(json_valid(context_json)),
+ previous_lease_id TEXT NOT NULL REFERENCES resource_leases(lease_id),
+ next_lease_id TEXT NOT NULL UNIQUE CHECK(next_lease_id!=previous_lease_id),
+ next_fence INTEGER NOT NULL CHECK(next_fence>0),
+ state TEXT NOT NULL CHECK(state IN ('prepared','handshake_resolved','observed','outcome_unknown','disposed')),
+ revision INTEGER NOT NULL CHECK(revision>=1),
+ dispatch_id TEXT UNIQUE REFERENCES action_dispatches(dispatch_id),
+ observation_object_hash TEXT REFERENCES object_records(object_hash),
+ CHECK(COALESCE(json_extract(context_json,'$.schema_version')=1
+   AND json_extract(context_json,'$.action_id')=action_id
+   AND json_extract(context_json,'$.initial_action_id')!=action_id
+   AND json_extract(context_json,'$.terminal_id')=terminal_id
+   AND json_extract(context_json,'$.receipt_id')=receipt_id
+   AND json_extract(context_json,'$.command_id')=command_id
+   AND json_extract(context_json,'$.actor_id')=actor_id
+   AND json_extract(context_json,'$.principal_id')=principal_id
+   AND json_extract(context_json,'$.authority_generation')=authority_generation
+   AND json_extract(context_json,'$.daemon_epoch')=daemon_epoch
+   AND json_extract(context_json,'$.previous_lease_id')=previous_lease_id
+   AND json_extract(context_json,'$.next_lease_id')=next_lease_id
+   AND json_extract(context_json,'$.next_fence')=next_fence
+   AND json_extract(context_json,'$.previous_fence')<next_fence,0)),
+ CHECK((state='prepared' AND dispatch_id IS NULL AND observation_object_hash IS NULL)
+    OR (state IN ('handshake_resolved','outcome_unknown') AND dispatch_id IS NOT NULL AND observation_object_hash IS NULL)
+    OR (state='observed' AND dispatch_id IS NOT NULL AND observation_object_hash IS NOT NULL)
+    OR (state='disposed' AND observation_object_hash IS NOT NULL))
+) STRICT;
+
+CREATE TABLE terminal_disposition_observations (
+ evidence_id TEXT PRIMARY KEY REFERENCES evidence(evidence_id) DEFERRABLE INITIALLY DEFERRED,
+ terminal_id TEXT NOT NULL REFERENCES terminal_allocations(terminal_id),
+ context_digest TEXT NOT NULL,
+ observation_object_hash TEXT NOT NULL REFERENCES object_records(object_hash),
+ dispatch_id TEXT REFERENCES action_dispatches(dispatch_id)
+) STRICT;
+
+CREATE TABLE terminal_input_intents (
+ action_id TEXT PRIMARY KEY,
+ terminal_id TEXT NOT NULL REFERENCES terminal_sessions(terminal_id),
+ receipt_id TEXT NOT NULL UNIQUE REFERENCES command_receipts(receipt_id) DEFERRABLE INITIALLY DEFERRED,
+ command_id TEXT NOT NULL,
+ actor_id TEXT NOT NULL,
+ principal_id TEXT NOT NULL REFERENCES principals(principal_id),
+ authority_generation TEXT NOT NULL,
+ daemon_epoch INTEGER NOT NULL CHECK(daemon_epoch>=0),
+ lease_id TEXT NOT NULL REFERENCES resource_leases(lease_id),
+ resource_fence INTEGER NOT NULL CHECK(resource_fence BETWEEN 1 AND 9007199254740991),
+ input_seq INTEGER NOT NULL CHECK(input_seq BETWEEN 1 AND 9007199254740991),
+ payload_digest TEXT NOT NULL,
+ payload_byte_length INTEGER NOT NULL CHECK(payload_byte_length BETWEEN 1 AND 65536),
+ context_digest TEXT NOT NULL,
+ context_json TEXT NOT NULL CHECK(json_valid(context_json)),
+ state TEXT NOT NULL CHECK(state IN ('prepared','write_resolved','observed','outcome_unknown','not_dispatched','disposed')),
+ revision INTEGER NOT NULL CHECK(revision>=1),
+ dispatch_id TEXT UNIQUE REFERENCES action_dispatches(dispatch_id),
+ observation_object_hash TEXT REFERENCES object_records(object_hash),
+ renewal TEXT CHECK(renewal IS NULL OR renewal IN ('renewed','lease_expired','controller_changed','authority_changed','clock_uncertain','authority_blocked')),
+ renewed_lease_expires_at INTEGER,
+ disposition_evaluation_id TEXT,
+ CHECK(COALESCE(json_extract(context_json,'$.schema_version')=1
+  AND json_extract(context_json,'$.action_id')=action_id
+  AND json_extract(context_json,'$.initial_action_id')!=action_id
+  AND json_extract(context_json,'$.terminal_id')=terminal_id
+  AND json_extract(context_json,'$.receipt_id')=receipt_id
+  AND json_extract(context_json,'$.command_id')=command_id
+  AND json_extract(context_json,'$.actor_id')=actor_id
+  AND json_extract(context_json,'$.principal_id')=principal_id
+  AND json_extract(context_json,'$.authority_generation')=authority_generation
+  AND json_extract(context_json,'$.daemon_epoch')=daemon_epoch
+  AND json_extract(context_json,'$.lease_id')=lease_id
+  AND json_extract(context_json,'$.resource_fence')=resource_fence
+  AND json_extract(context_json,'$.input_seq')=input_seq
+  AND json_extract(context_json,'$.payload_digest')=payload_digest
+  AND json_extract(context_json,'$.payload_byte_length')=payload_byte_length,0)),
+ CHECK(json_type(context_json,'$.payload_bytes') IS NULL),
+ CHECK((state='prepared' AND dispatch_id IS NULL AND observation_object_hash IS NULL AND disposition_evaluation_id IS NULL)
+  OR(state IN ('write_resolved','outcome_unknown') AND dispatch_id IS NOT NULL AND observation_object_hash IS NULL AND disposition_evaluation_id IS NULL)
+  OR(state='observed' AND dispatch_id IS NOT NULL AND observation_object_hash IS NOT NULL AND renewal IS NOT NULL AND disposition_evaluation_id IS NULL)
+  OR(state='not_dispatched' AND dispatch_id IS NULL AND observation_object_hash IS NULL AND disposition_evaluation_id IS NOT NULL)
+  OR(state='disposed' AND observation_object_hash IS NOT NULL)),
+ CHECK((state='observed' AND renewal IS NOT NULL) OR (state!='observed' AND renewal IS NULL AND renewed_lease_expires_at IS NULL)),
+ CHECK((renewal IS 'renewed' AND renewed_lease_expires_at IS NOT NULL) OR (renewal IS NOT 'renewed' AND renewed_lease_expires_at IS NULL))
+) STRICT;
+
+CREATE TABLE terminal_release_intents (
+ action_id TEXT PRIMARY KEY,
+ terminal_id TEXT NOT NULL REFERENCES terminal_sessions(terminal_id),
+ receipt_id TEXT NOT NULL UNIQUE REFERENCES command_receipts(receipt_id) DEFERRABLE INITIALLY DEFERRED,
+ command_id TEXT NOT NULL,
+ actor_id TEXT NOT NULL,
+ principal_id TEXT NOT NULL REFERENCES principals(principal_id),
+ authority_generation TEXT NOT NULL,
+ daemon_epoch INTEGER NOT NULL CHECK(daemon_epoch>=0),
+ lease_id TEXT NOT NULL REFERENCES resource_leases(lease_id),
+ resource_fence INTEGER NOT NULL CHECK(resource_fence BETWEEN 1 AND 9007199254740991),
+ control_revision INTEGER NOT NULL CHECK(control_revision BETWEEN 0 AND 9007199254740990),
+ source_expires_at_ms INTEGER NOT NULL,
+ context_digest TEXT NOT NULL,
+ context_json TEXT NOT NULL CHECK(json_valid(context_json)),
+ state TEXT NOT NULL CHECK(state IN ('prepared','retire_resolved','observed','outcome_unknown','not_dispatched','disposed')),
+ revision INTEGER NOT NULL CHECK(revision>=1),
+ dispatch_id TEXT UNIQUE REFERENCES action_dispatches(dispatch_id),
+ observation_object_hash TEXT REFERENCES object_records(object_hash),
+ refusal_event_id TEXT UNIQUE REFERENCES events(event_id),
+ disposition_event_id TEXT UNIQUE REFERENCES events(event_id),
+ CHECK(COALESCE(json_extract(context_json,'$.schema_version')=1
+  AND json_extract(context_json,'$.action_id')=action_id
+  AND json_extract(context_json,'$.initial_action_id')!=action_id
+  AND json_extract(context_json,'$.terminal_id')=terminal_id
+  AND json_extract(context_json,'$.receipt_id')=receipt_id
+  AND json_extract(context_json,'$.command_id')=command_id
+  AND json_extract(context_json,'$.actor_id')=actor_id
+  AND json_extract(context_json,'$.principal_id')=principal_id
+  AND json_extract(context_json,'$.authority_generation')=authority_generation
+  AND json_extract(context_json,'$.daemon_epoch')=daemon_epoch
+  AND json_extract(context_json,'$.lease_id')=lease_id
+  AND json_extract(context_json,'$.resource_fence')=resource_fence
+  AND json_extract(context_json,'$.control_revision')=control_revision
+  AND json_extract(context_json,'$.source_expires_at_ms')=source_expires_at_ms,0)),
+ CHECK((state='prepared' AND dispatch_id IS NULL AND observation_object_hash IS NULL AND refusal_event_id IS NULL AND disposition_event_id IS NULL)
+  OR(state IN ('retire_resolved','outcome_unknown') AND dispatch_id IS NOT NULL AND observation_object_hash IS NULL AND refusal_event_id IS NULL AND disposition_event_id IS NULL)
+  OR(state='observed' AND dispatch_id IS NOT NULL AND observation_object_hash IS NOT NULL AND refusal_event_id IS NULL AND disposition_event_id IS NULL)
+  OR(state='not_dispatched' AND dispatch_id IS NULL AND observation_object_hash IS NULL AND refusal_event_id IS NOT NULL AND disposition_event_id IS NULL)
+  OR(state='disposed' AND dispatch_id IS NOT NULL AND observation_object_hash IS NOT NULL AND refusal_event_id IS NULL AND disposition_event_id IS NOT NULL))
+) STRICT;
+
+CREATE TABLE terminal_renewal_intents (
+ action_id TEXT PRIMARY KEY,
+ terminal_id TEXT NOT NULL REFERENCES terminal_sessions(terminal_id),
+ receipt_id TEXT NOT NULL UNIQUE REFERENCES command_receipts(receipt_id) DEFERRABLE INITIALLY DEFERRED,
+ command_id TEXT NOT NULL,
+ actor_id TEXT NOT NULL,
+ principal_id TEXT NOT NULL REFERENCES principals(principal_id),
+ authority_generation TEXT NOT NULL,
+ daemon_epoch INTEGER NOT NULL CHECK(daemon_epoch>=0),
+ lease_id TEXT NOT NULL REFERENCES resource_leases(lease_id),
+ resource_fence INTEGER NOT NULL CHECK(resource_fence BETWEEN 1 AND 9007199254740991),
+ control_revision INTEGER NOT NULL CHECK(control_revision BETWEEN 0 AND 9007199254740991),
+ previous_expires_at_ms INTEGER NOT NULL,
+ proposed_expires_at_ms INTEGER NOT NULL CHECK(proposed_expires_at_ms>=previous_expires_at_ms),
+ context_digest TEXT NOT NULL,
+ context_json TEXT NOT NULL CHECK(json_valid(context_json)),
+ state TEXT NOT NULL CHECK(state IN ('prepared','handshake_resolved','observed','outcome_unknown','disposed')),
+ revision INTEGER NOT NULL CHECK(revision>=1),
+ dispatch_id TEXT UNIQUE REFERENCES action_dispatches(dispatch_id),
+ observation_object_hash TEXT REFERENCES object_records(object_hash),
+ disposition_object_hash TEXT REFERENCES object_records(object_hash),
+ disposition_receipt_id TEXT REFERENCES command_receipts(receipt_id), refusal_event_id TEXT REFERENCES events(event_id),
+ CHECK(COALESCE(json_extract(context_json,'$.schema_version')=1
+  AND json_extract(context_json,'$.action_id')=action_id
+  AND json_extract(context_json,'$.initial_action_id')!=action_id
+  AND json_extract(context_json,'$.terminal_id')=terminal_id
+  AND json_extract(context_json,'$.receipt_id')=receipt_id
+  AND json_extract(context_json,'$.command_id')=command_id
+  AND json_extract(context_json,'$.actor_id')=actor_id
+  AND json_extract(context_json,'$.principal_id')=principal_id
+  AND json_extract(context_json,'$.authority_generation')=authority_generation
+  AND json_extract(context_json,'$.daemon_epoch')=daemon_epoch
+  AND json_extract(context_json,'$.lease_id')=lease_id
+  AND json_extract(context_json,'$.resource_fence')=resource_fence
+  AND json_extract(context_json,'$.control_revision')=control_revision
+  AND json_extract(context_json,'$.previous_expires_at_ms')=previous_expires_at_ms
+  AND json_extract(context_json,'$.proposed_expires_at_ms')=proposed_expires_at_ms,0)),
+ CHECK((state='prepared' AND dispatch_id IS NULL AND observation_object_hash IS NULL AND disposition_object_hash IS NULL AND disposition_receipt_id IS NULL)
+  OR(state IN ('handshake_resolved','outcome_unknown') AND dispatch_id IS NOT NULL AND observation_object_hash IS NULL AND disposition_object_hash IS NULL AND disposition_receipt_id IS NULL)
+  OR(state='observed' AND dispatch_id IS NOT NULL AND observation_object_hash IS NOT NULL AND disposition_object_hash IS NULL AND disposition_receipt_id IS NULL)
+  OR(state='disposed' AND dispatch_id IS NOT NULL AND observation_object_hash IS NULL AND disposition_object_hash IS NOT NULL AND disposition_receipt_id IS NOT NULL))
+) STRICT;
+
+CREATE TABLE terminal_renewal_transfer_links (
+ renewal_action_id TEXT PRIMARY KEY REFERENCES terminal_renewal_intents(action_id),
+ renewal_dispatch_id TEXT NOT NULL UNIQUE REFERENCES action_dispatches(dispatch_id),
+ renewal_context_digest TEXT NOT NULL,
+ transfer_action_id TEXT NOT NULL UNIQUE REFERENCES terminal_control_intents(action_id) DEFERRABLE INITIALLY DEFERRED,
+ transfer_receipt_id TEXT NOT NULL UNIQUE REFERENCES command_receipts(receipt_id) DEFERRABLE INITIALLY DEFERRED
+) STRICT;
+
+CREATE TABLE terminal_sessions (
+    terminal_id TEXT PRIMARY KEY,
+    process_id TEXT NOT NULL REFERENCES processes(process_id),
+    owner_agent_id TEXT REFERENCES agents(agent_id),
+    mission_id TEXT NOT NULL REFERENCES missions(mission_id),
+    purpose_key TEXT NOT NULL,
+    rows INTEGER NOT NULL CHECK (rows BETWEEN 1 AND 500),
+    cols INTEGER NOT NULL CHECK (cols BETWEEN 1 AND 1000),
+    lease_id TEXT NOT NULL REFERENCES resource_leases(lease_id),
+    input_seq INTEGER NOT NULL CHECK (input_seq >= 0),
+    durable_log_seq INTEGER NOT NULL CHECK (durable_log_seq >= 0),
+    state TEXT NOT NULL CHECK (state IN ('preparing', 'ready', 'busy', 'detached', 'stopping', 'exited', 'suspect', 'unavailable'))
+, control_revision INTEGER NOT NULL DEFAULT 0 CHECK(control_revision>=0)) STRICT;
+
+CREATE TABLE work_intents (
+ intent_id TEXT PRIMARY KEY,
+ project_id TEXT NOT NULL REFERENCES projects(project_id),
+ mission_id TEXT REFERENCES missions(mission_id),
+ category TEXT NOT NULL CHECK(length(category) > 0),
+ objective TEXT NOT NULL CHECK(length(objective) > 0),
+ constraints_json TEXT NOT NULL CHECK(json_valid(constraints_json) AND json_type(constraints_json) = 'array'),
+ deadline_at_ms INTEGER,
+ owner_principal_id TEXT NOT NULL REFERENCES principals(principal_id),
+ authority_generation TEXT NOT NULL,
+ command_receipt_id TEXT NOT NULL UNIQUE REFERENCES command_receipts(receipt_id) DEFERRABLE INITIALLY DEFERRED,
+ revision INTEGER NOT NULL CHECK(revision >= 1),
+ created_at_ms INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE workflow_drafts (
+ draft_id TEXT PRIMARY KEY,
+ project_id TEXT NOT NULL REFERENCES projects(project_id),
+ source_kind TEXT NOT NULL CHECK(source_kind IN ('text')),
+ text_hash TEXT NOT NULL,
+ text_utf8 BLOB NOT NULL CHECK(length(text_utf8)<=1048576),
+ revision INTEGER NOT NULL CHECK(revision>=1),
+ created_by_actor TEXT NOT NULL,
+ created_at_ms INTEGER NOT NULL,
+ updated_at_ms INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE workflow_iterations (
+    iteration_id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL REFERENCES workflow_runs(run_id),
+    loop_node_id TEXT NOT NULL,
+    iteration_vector TEXT NOT NULL,
+    state TEXT NOT NULL,
+    revision INTEGER NOT NULL CHECK (revision >= 0),
+    UNIQUE (run_id, loop_node_id, iteration_vector)
+) STRICT;
+
+CREATE TABLE workflow_publication_versions (
+    workflow_version_id TEXT PRIMARY KEY REFERENCES workflow_versions(workflow_version_id),
+    workflow_id TEXT NOT NULL,
+    version INTEGER NOT NULL CHECK (version BETWEEN 1 AND 4294967295),
+    validation_report_id TEXT NOT NULL REFERENCES workflow_validation_reports(validation_report_id),
+    UNIQUE (workflow_id, version)
+) STRICT;
+
+CREATE TABLE workflow_runs (
+    run_id TEXT PRIMARY KEY,
+    mission_id TEXT NOT NULL REFERENCES missions(mission_id),
+    workflow_version_id TEXT NOT NULL REFERENCES workflow_versions(workflow_version_id),
+    purpose TEXT NOT NULL DEFAULT 'operational' CHECK (purpose IN ('operational', 'evaluation')),
+    candidate_ref TEXT,
+    predecessor_run_id TEXT REFERENCES workflow_runs(run_id),
+    selection_reason TEXT NOT NULL,
+    selected_via_alias TEXT,
+    effective_bundle_hash TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('prepared', 'running', 'paused', 'blocked', 'cancelling', 'succeeded', 'failed', 'cancelled')),
+    revision INTEGER NOT NULL CHECK (revision >= 0),
+    started_at_ms INTEGER NOT NULL,
+    ended_at_ms INTEGER, max_step_activations INTEGER
+    CHECK(max_step_activations BETWEEN 1 AND 100000), step_activations_used INTEGER
+    CHECK(
+        (max_step_activations IS NULL AND step_activations_used IS NULL)
+        OR (max_step_activations IS NOT NULL AND step_activations_used IS NOT NULL
+            AND step_activations_used BETWEEN 0 AND max_step_activations)
+    ),
+    CHECK (ended_at_ms IS NULL OR ended_at_ms >= started_at_ms)
+) STRICT;
+
+CREATE TABLE workflow_timers (
+    timer_id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL REFERENCES workflow_runs(run_id),
+    step_id TEXT REFERENCES step_instances(step_id),
+    timer_kind TEXT NOT NULL,
+    due_at_ms INTEGER NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('armed', 'fired', 'cancelled')),
+    fired_event_id TEXT REFERENCES events(event_id),
+    revision INTEGER NOT NULL CHECK (revision >= 0)
+) STRICT;
+
+CREATE TABLE workflow_validation_catalogues (
+ project_id TEXT NOT NULL REFERENCES projects(project_id),
+ catalogue_digest TEXT NOT NULL,
+ manifest_jcs BLOB NOT NULL CHECK(length(manifest_jcs) > 0),
+ PRIMARY KEY (project_id, catalogue_digest)
+) STRICT;
+
+CREATE TABLE workflow_validation_reports (
+ validation_report_id TEXT PRIMARY KEY,
+ project_id TEXT NOT NULL,
+ catalogue_digest TEXT NOT NULL,
+ report_json TEXT NOT NULL CHECK(json_valid(report_json)),
+ FOREIGN KEY (project_id, catalogue_digest)
+   REFERENCES workflow_validation_catalogues(project_id, catalogue_digest)
+) STRICT;
+
+CREATE TABLE workflow_version_drafts (
+ draft_id TEXT PRIMARY KEY,
+ project_id TEXT NOT NULL REFERENCES projects(project_id),
+ workflow_version_id TEXT NOT NULL REFERENCES workflow_versions(workflow_version_id),
+ source_workflow_id TEXT NOT NULL,
+ source_version INTEGER NOT NULL CHECK (source_version BETWEEN 1 AND 4294967295),
+ text_hash TEXT NOT NULL REFERENCES object_records(object_hash),
+ revision INTEGER NOT NULL CHECK (revision >= 1),
+ created_by_actor TEXT NOT NULL,
+ created_at_ms INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE workflow_versions (
+    workflow_version_id TEXT PRIMARY KEY,
+    registry_version_id TEXT,
+    schema_version INTEGER NOT NULL CHECK (schema_version >= 1),
+    visibility TEXT NOT NULL DEFAULT 'published' CHECK (visibility IN ('published', 'qualification_only', 'deprecated', 'revoked')),
+    content_hash TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL
+, publication_project_id TEXT REFERENCES projects(project_id)) STRICT;
+
+CREATE TABLE worktrees (
+    worktree_id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(project_id),
+    repo_id TEXT NOT NULL,
+    canonical_path TEXT NOT NULL,
+    state TEXT NOT NULL,
+    revision INTEGER NOT NULL DEFAULT 0 CHECK (revision >= 0),
+    created_at_ms INTEGER NOT NULL
+) STRICT;
+
+CREATE UNIQUE INDEX configured_provider_profile_receipt ON provider_profiles(receipt_id) WHERE receipt_id IS NOT NULL;
+
+CREATE UNIQUE INDEX configured_provider_profile_version ON provider_profiles(profile_id,profile_version) WHERE profile_id IS NOT NULL;
 
 CREATE INDEX idx_alerts_project
     ON alerts (project_id, state, created_at_ms DESC);
 
-CREATE TABLE approval_resolutions (
-    resolution_id TEXT PRIMARY KEY,
-    action_id TEXT NOT NULL REFERENCES actions(action_id) ON DELETE CASCADE,
-    approval_scope TEXT NOT NULL,
-    payload_digest TEXT NOT NULL CHECK (length(payload_digest) = 71 AND substr(payload_digest, 1, 7) = 'sha256:'),
-    decision TEXT NOT NULL CHECK (decision IN ('approve', 'deny')),
-    reason TEXT NOT NULL,
-    decided_by_actor TEXT NOT NULL,
-    decider_kind TEXT NOT NULL CHECK (decider_kind IN ('human_operator', 'policy_admin')),
-    action_revision_before INTEGER NOT NULL CHECK (action_revision_before >= 0),
-    action_revision_after INTEGER NOT NULL CHECK (action_revision_after > action_revision_before),
-    command_receipt_id TEXT NOT NULL REFERENCES command_receipts(receipt_id) ON DELETE RESTRICT DEFERRABLE INITIALLY DEFERRED,
-    created_at_ms INTEGER NOT NULL
-) STRICT;
+CREATE INDEX idx_alerts_state_blocking
+    ON alerts (state, blocking, created_at_ms DESC);
 
-CREATE TABLE retention_purges (
-    purge_id TEXT PRIMARY KEY,
-    policy_version TEXT NOT NULL,
-    scope_kind TEXT NOT NULL,
-    scope_id TEXT NOT NULL,
-    reason TEXT NOT NULL,
-    requested_by_actor TEXT NOT NULL,
-    command_receipt_id TEXT REFERENCES command_receipts(receipt_id) ON DELETE RESTRICT DEFERRABLE INITIALLY DEFERRED,
-    requested_older_than_ms INTEGER,
-    effective_cutoffs_json TEXT NOT NULL,
-    events_tombstoned_count INTEGER NOT NULL CHECK (events_tombstoned_count >= 0),
-    receipts_tombstoned_count INTEGER NOT NULL CHECK (receipts_tombstoned_count >= 0),
-    objects_purged_count INTEGER NOT NULL CHECK (objects_purged_count >= 0),
-    protected_skipped_count INTEGER NOT NULL CHECK (protected_skipped_count >= 0),
-    affected_backups_json TEXT NOT NULL DEFAULT '[]',
-    limitations_json TEXT NOT NULL DEFAULT '[]',
-    wal_checkpoint_truncated INTEGER NOT NULL DEFAULT 0 CHECK (wal_checkpoint_truncated IN (0, 1)),
-    executed_at_ms INTEGER NOT NULL
-) STRICT;
+CREATE UNIQUE INDEX idx_capacity_reservations_active_owner
+ON capacity_reservations(pool_id, owner_type, owner_id)
+WHERE state IN ('held', 'reconciling');
 
-CREATE TABLE restore_manifest_records (
-    entry_id TEXT PRIMARY KEY,
-    imported_by_restore_id TEXT NOT NULL REFERENCES restore_imports(restore_id) ON DELETE CASCADE,
-    source_restore_id TEXT NOT NULL,
-    command_receipt_id TEXT NOT NULL,
-    actor_id TEXT NOT NULL,
-    command_id TEXT NOT NULL,
-    command_digest TEXT NOT NULL,
-    backup_id TEXT NOT NULL,
-    source_authority_generation TEXT NOT NULL,
-    state TEXT NOT NULL,
-    blocked_reason TEXT,
-    updated_at_ms INTEGER NOT NULL,
-    imported_at_ms INTEGER NOT NULL
-) STRICT;
+CREATE INDEX idx_command_receipts_lineage ON command_receipts(authority_generation, committed_at_ms);
 
-CREATE TABLE recovery_scope_dispositions (
-    scope_id TEXT NOT NULL REFERENCES recovery_scope_freezes(scope_id),
-    restore_id TEXT NOT NULL REFERENCES restore_imports(restore_id),
-    decision_receipt_id TEXT NOT NULL REFERENCES command_receipts(receipt_id),
-    decided_by_actor TEXT NOT NULL,
-    decision_json TEXT NOT NULL,
-    created_at_ms INTEGER NOT NULL,
-    PRIMARY KEY (scope_id, restore_id)
-) STRICT;
+CREATE INDEX idx_command_receipts_retention ON command_receipts(response_state, response_retained_until_ms);
 
-CREATE TABLE broker_intents (
-    action_id TEXT PRIMARY KEY REFERENCES actions(action_id),
-    intent_digest TEXT NOT NULL,
-    intent_json TEXT NOT NULL,
-    created_at_ms INTEGER NOT NULL
-) STRICT;
+CREATE UNIQUE INDEX idx_decision_chains_one_open
+ON decision_chains(subject_kind, subject_id, category, coalesce(parent_chain_id, ''))
+WHERE state IN ('open', 'stalled');
 
-CREATE TABLE broker_evaluations (
-    evaluation_id TEXT PRIMARY KEY,
-    action_id TEXT NOT NULL REFERENCES broker_intents(action_id),
-    previous_evaluation_id TEXT UNIQUE REFERENCES broker_evaluations(evaluation_id),
-    ordinal INTEGER NOT NULL CHECK (ordinal >= 1),
-    policy_snapshot_json TEXT NOT NULL,
-    policy_snapshot_hash TEXT NOT NULL,
-    state TEXT NOT NULL CHECK (state IN ('authorizing','authorized','approval_required','denied','retryable')),
-    retry_not_before_ms INTEGER,
-    UNIQUE (action_id, ordinal)
-) STRICT;
+CREATE INDEX idx_events_aggregate ON events(aggregate_type, aggregate_id, aggregate_revision);
 
-CREATE TABLE broker_phase_records (
-    action_id TEXT NOT NULL REFERENCES broker_intents(action_id),
-    evaluation_id TEXT NOT NULL REFERENCES broker_evaluations(evaluation_id),
-    phase_key TEXT NOT NULL,
-    phase_json TEXT NOT NULL,
-    phase_digest TEXT NOT NULL,
-    action_revision INTEGER NOT NULL CHECK (action_revision >= 1),
-    event_id TEXT NOT NULL REFERENCES events(event_id),
-    event_sequence INTEGER NOT NULL REFERENCES events(sequence),
-    PRIMARY KEY (action_id,evaluation_id,phase_key)
-) STRICT;
+CREATE INDEX idx_events_recorded ON events(recorded_at_ms);
 
-CREATE TABLE broker_dispatches (
-    dispatch_id TEXT PRIMARY KEY REFERENCES action_dispatches(dispatch_id),
-    action_id TEXT NOT NULL UNIQUE REFERENCES broker_intents(action_id),
-    evaluation_id TEXT NOT NULL REFERENCES broker_evaluations(evaluation_id),
-    decision_json TEXT NOT NULL,
-    authority_generation TEXT NOT NULL,
-    daemon_epoch INTEGER NOT NULL,
-    fence INTEGER NOT NULL
-) STRICT;
+CREATE INDEX idx_events_stream_seq ON events(stream_id, sequence);
+
+CREATE UNIQUE INDEX idx_invocation_attempts_one_active
+ON invocation_attempts(invocation_id)
+WHERE state IN ('admitted', 'running', 'checkpointing', 'reconciling');
+
+CREATE UNIQUE INDEX idx_invocations_one_active_per_agent
+ON invocations(agent_id) WHERE state NOT IN ('completed', 'failed', 'cancelled');
+
+CREATE UNIQUE INDEX idx_mission_assignments_one_active
+ON mission_assignments(mission_id, agent_id) WHERE state = 'active';
+
+CREATE INDEX idx_object_pins_active ON object_pins(state, pin_kind, object_hash);
+
+CREATE INDEX idx_outbox_state_next ON outbox(state, next_attempt_at_ms);
+
+CREATE UNIQUE INDEX idx_resource_leases_one_active
+ON resource_leases(authority_generation, resource_kind, resource_key)
+WHERE state IN ('held', 'suspect', 'reconciling');
+
+CREATE UNIQUE INDEX idx_sessions_one_open_per_agent
+ON sessions(agent_id) WHERE state = 'open';
+
+CREATE UNIQUE INDEX idx_terminal_sessions_reusable
+ON terminal_sessions(mission_id, purpose_key)
+WHERE state IN ('preparing', 'ready', 'busy', 'detached');
+
+CREATE UNIQUE INDEX idx_workflow_runs_one_successor
+ON workflow_runs(predecessor_run_id) WHERE predecessor_run_id IS NOT NULL;
+
+CREATE INDEX provider_probe_mandates_scope ON provider_probe_mandates(scope_kind,scope_id);
+
+CREATE UNIQUE INDEX terminal_allocations_active_property ON terminal_allocations(mission_id,purpose_key) WHERE state IN ('allocated','launch_resolved');
+
+CREATE UNIQUE INDEX terminal_control_one_pending ON terminal_control_intents(terminal_id)
+WHERE state IN ('prepared','handshake_resolved','outcome_unknown');
+
+CREATE UNIQUE INDEX terminal_input_one_pending ON terminal_input_intents(terminal_id)
+ WHERE state IN ('prepared','write_resolved','outcome_unknown');
+
+CREATE UNIQUE INDEX terminal_input_sequence_reserved ON terminal_input_intents(terminal_id,input_seq)
+ WHERE state!='not_dispatched';
+
+CREATE UNIQUE INDEX terminal_release_command ON terminal_release_intents(actor_id,command_id,authority_generation);
+
+CREATE UNIQUE INDEX terminal_release_one_pending ON terminal_release_intents(terminal_id)
+ WHERE state IN ('prepared','retire_resolved','outcome_unknown');
+
+CREATE UNIQUE INDEX terminal_renewal_command ON terminal_renewal_intents(actor_id,command_id,authority_generation);
+
+CREATE UNIQUE INDEX terminal_renewal_one_pending ON terminal_renewal_intents(terminal_id)
+ WHERE refusal_event_id IS NULL AND state IN ('prepared','handshake_resolved','outcome_unknown');
+
+CREATE UNIQUE INDEX terminal_renewal_refusal_event ON terminal_renewal_intents(refusal_event_id)
+ WHERE refusal_event_id IS NOT NULL;
+
+CREATE INDEX workflow_drafts_project ON workflow_drafts(project_id, draft_id);
+
+CREATE TRIGGER trg_command_receipts_immutable_fields
+BEFORE UPDATE ON command_receipts
+FOR EACH ROW
+WHEN NEW.actor_id != OLD.actor_id
+  OR NEW.command_id != OLD.command_id
+  OR NEW.authority_generation != OLD.authority_generation
+  OR NEW.receipt_id != OLD.receipt_id
+  OR NEW.command_digest != OLD.command_digest
+  OR NEW.state != OLD.state
+  OR NEW.response_retained_until_ms < OLD.response_retained_until_ms
+  OR (OLD.response_state = 'tombstone' AND NEW.response_state = 'full')
+BEGIN
+    SELECT RAISE(ABORT, 'command_receipts immutable key/digest/lineage/retention violation');
+END;
+
+CREATE TRIGGER trg_events_no_physical_delete
+BEFORE DELETE ON events
+BEGIN
+    SELECT RAISE(ABORT, 'events rows must never be physically deleted');
+END;
+
+CREATE TRIGGER trg_agents_immutable_creator
+BEFORE UPDATE ON agents
+FOR EACH ROW
+WHEN NEW.created_by_agent_id IS NOT OLD.created_by_agent_id
+BEGIN
+    SELECT RAISE(ABORT, 'agents.created_by_agent_id is immutable');
+END;
+
+CREATE TRIGGER trg_evidence_no_claim_to_observation
+BEFORE UPDATE ON evidence
+FOR EACH ROW
+WHEN OLD.kind = 'claim' AND NEW.kind = 'observation'
+BEGIN
+    SELECT RAISE(ABORT, 'cannot convert claim to observation by update');
+END;
 
 CREATE TRIGGER broker_intents_no_update BEFORE UPDATE ON broker_intents BEGIN SELECT RAISE(ABORT,'broker intent immutable'); END;
 
@@ -1199,74 +1721,17 @@ CREATE TRIGGER broker_dispatches_no_update BEFORE UPDATE ON broker_dispatches BE
 
 CREATE TRIGGER broker_dispatches_no_delete BEFORE DELETE ON broker_dispatches BEGIN SELECT RAISE(ABORT,'broker dispatch immutable'); END;
 
-CREATE TABLE backup_requests (
-    backup_id TEXT PRIMARY KEY,
-    receipt_id TEXT NOT NULL UNIQUE REFERENCES command_receipts(receipt_id) DEFERRABLE INITIALLY DEFERRED,
-    action_id TEXT NOT NULL UNIQUE,
-    actor_id TEXT NOT NULL,
-    principal_id TEXT NOT NULL REFERENCES principals(principal_id),
-    authority_generation TEXT NOT NULL,
-    daemon_epoch INTEGER NOT NULL CHECK (daemon_epoch >= 0),
-    scope_revision INTEGER NOT NULL CHECK (scope_revision >= 0),
-    policy_revision INTEGER NOT NULL CHECK (policy_revision >= 0),
-    destination_path TEXT NOT NULL,
-    payload_digest TEXT NOT NULL,
-    state TEXT NOT NULL CHECK (state IN ('reserved','claimed','executing','completed','blocked')),
-    revision INTEGER NOT NULL CHECK (revision >= 1),
-    dispatch_id TEXT UNIQUE REFERENCES action_dispatches(dispatch_id),
-    barrier_pin_id TEXT UNIQUE REFERENCES object_pins(pin_id),
-    manifest_digest TEXT,
-    manifest_json TEXT,
-    created_at_ms INTEGER NOT NULL, block_reason TEXT CHECK (block_reason IS NULL OR block_reason IN ('guard_profile_unavailable','isolation_profile_unavailable','authorization_denied')),
-    CHECK ((state IN ('executing','completed') AND dispatch_id IS NOT NULL AND barrier_pin_id IS NOT NULL) OR state NOT IN ('executing','completed')),
-    CHECK (state != 'completed' OR (manifest_digest IS NOT NULL AND manifest_json IS NOT NULL))
-) STRICT;
-
-CREATE TRIGGER backup_requests_immutable BEFORE UPDATE ON backup_requests
-WHEN OLD.backup_id IS NOT NEW.backup_id OR OLD.receipt_id IS NOT NEW.receipt_id
- OR OLD.action_id IS NOT NEW.action_id OR OLD.actor_id IS NOT NEW.actor_id
- OR OLD.principal_id IS NOT NEW.principal_id OR OLD.authority_generation IS NOT NEW.authority_generation
- OR OLD.destination_path IS NOT NEW.destination_path OR OLD.payload_digest IS NOT NEW.payload_digest
- OR OLD.created_at_ms IS NOT NEW.created_at_ms
- OR (OLD.state != 'reserved' AND (OLD.daemon_epoch IS NOT NEW.daemon_epoch OR OLD.scope_revision IS NOT NEW.scope_revision OR OLD.policy_revision IS NOT NEW.policy_revision))
- OR (OLD.dispatch_id IS NOT NULL AND OLD.dispatch_id IS NOT NEW.dispatch_id)
- OR (OLD.barrier_pin_id IS NOT NULL AND OLD.barrier_pin_id IS NOT NEW.barrier_pin_id)
- OR (OLD.manifest_digest IS NOT NULL AND OLD.manifest_digest IS NOT NEW.manifest_digest)
- OR (OLD.manifest_json IS NOT NULL AND OLD.manifest_json IS NOT NEW.manifest_json)
- OR (OLD.state != 'reserved' AND NEW.state = 'reserved')
-BEGIN SELECT RAISE(ABORT,'backup request immutable identity/provenance'); END;
-
-CREATE TRIGGER backup_requests_no_delete BEFORE DELETE ON backup_requests BEGIN SELECT RAISE(ABORT,'backup request durable identity'); END;
-
-CREATE TRIGGER backup_block_reason_immutable BEFORE UPDATE ON backup_requests
-WHEN OLD.block_reason IS NOT NULL AND OLD.block_reason IS NOT NEW.block_reason
-BEGIN SELECT RAISE(ABORT,'backup block reason immutable'); END;
-
-CREATE TABLE admission_source_clock(singleton INTEGER PRIMARY KEY CHECK(singleton=1),revision INTEGER NOT NULL CHECK(revision>=0)) STRICT;
-
-CREATE TABLE admission_observation_clock(singleton INTEGER PRIMARY KEY CHECK(singleton=1),revision INTEGER NOT NULL CHECK(revision>=0)) STRICT;
-
 CREATE TRIGGER admission_evidence_insert AFTER INSERT ON evidence BEGIN UPDATE admission_observation_clock SET revision=revision+1 WHERE singleton=1; END;
 
 CREATE TRIGGER admission_evidence_update AFTER UPDATE ON evidence BEGIN UPDATE admission_observation_clock SET revision=revision+1 WHERE singleton=1; END;
 
 CREATE TRIGGER admission_evidence_delete AFTER DELETE ON evidence BEGIN UPDATE admission_observation_clock SET revision=revision+1 WHERE singleton=1; END;
 
-CREATE TABLE execution_scheduler_state(pool_id TEXT PRIMARY KEY REFERENCES capacity_pools(pool_id),consecutive_controls INTEGER NOT NULL DEFAULT 0 CHECK(consecutive_controls>=0)) STRICT;
-
-CREATE TABLE execution_fairness(pool_id TEXT NOT NULL REFERENCES capacity_pools(pool_id),project_key TEXT NOT NULL,deficit INTEGER NOT NULL,PRIMARY KEY(pool_id,project_key)) STRICT;
-
-CREATE TABLE admission_eligibility_observations(observation_seq INTEGER PRIMARY KEY AUTOINCREMENT,evidence_id TEXT NOT NULL UNIQUE REFERENCES evidence(evidence_id),valid_until_ms INTEGER NOT NULL,urgency TEXT NOT NULL CHECK(urgency IN ('ordinary','urgent_control'))) STRICT;
-
 CREATE TRIGGER admission_eligibility_insert AFTER INSERT ON admission_eligibility_observations BEGIN UPDATE admission_observation_clock SET revision=revision+1 WHERE singleton=1; END;
 
 CREATE TRIGGER admission_eligibility_immutable BEFORE UPDATE ON admission_eligibility_observations BEGIN SELECT RAISE(ABORT,'eligibility observation immutable'); END;
 
 CREATE TRIGGER admission_eligibility_durable BEFORE DELETE ON admission_eligibility_observations BEGIN SELECT RAISE(ABORT,'eligibility observation durable'); END;
-
-CREATE TABLE execution_checkpoint_requests(reservation_id TEXT PRIMARY KEY REFERENCES capacity_reservations(reservation_id),waiting_control TEXT NOT NULL REFERENCES invocations(invocation_id),requested_at_ms INTEGER NOT NULL,authority_generation TEXT NOT NULL,daemon_epoch INTEGER NOT NULL) STRICT;
-
-CREATE TABLE execution_checkpoint_observations(reservation_id TEXT PRIMARY KEY REFERENCES capacity_reservations(reservation_id),observation_json TEXT NOT NULL,recorded_at_ms INTEGER NOT NULL) STRICT;
 
 CREATE TRIGGER execution_checkpoint_observation_immutable BEFORE UPDATE ON execution_checkpoint_observations BEGIN SELECT RAISE(ABORT,'checkpoint observation immutable'); END;
 
@@ -1542,24 +2007,6 @@ CREATE TRIGGER admission_source_execution_scheduler_state_update AFTER UPDATE ON
 
 CREATE TRIGGER admission_source_execution_scheduler_state_delete AFTER DELETE ON execution_scheduler_state BEGIN UPDATE admission_source_clock SET revision=revision+1 WHERE singleton=1; END;
 
-CREATE TABLE provider_probe_contexts (
-    probe_id TEXT PRIMARY KEY REFERENCES provider_probes(probe_id),
-    receipt_id TEXT NOT NULL UNIQUE REFERENCES command_receipts(receipt_id) DEFERRABLE INITIALLY DEFERRED,
-    actor_id TEXT NOT NULL,
-    principal_id TEXT NOT NULL REFERENCES principals(principal_id),
-    project_id TEXT REFERENCES projects(project_id),
-    profile_version_ref TEXT NOT NULL REFERENCES provider_profiles(profile_version_ref),
-    authority_generation TEXT NOT NULL,
-    daemon_epoch INTEGER NOT NULL CHECK(daemon_epoch>=0),
-    action_id TEXT NOT NULL UNIQUE,
-    model_call_id TEXT NOT NULL UNIQUE,
-    manifest_id TEXT NOT NULL UNIQUE,
-    preparation_digest TEXT NOT NULL,
-    context_digest TEXT NOT NULL UNIQUE,
-    context_json TEXT NOT NULL,
-    created_at_ms INTEGER NOT NULL
-) STRICT;
-
 CREATE TRIGGER provider_probe_contexts_no_update BEFORE UPDATE ON provider_probe_contexts BEGIN SELECT RAISE(ABORT,'provider probe context immutable'); END;
 
 CREATE TRIGGER provider_probe_contexts_no_delete BEFORE DELETE ON provider_probe_contexts BEGIN SELECT RAISE(ABORT,'provider probe context durable'); END;
@@ -1569,29 +2016,6 @@ CREATE TRIGGER admission_source_probe_context_insert AFTER INSERT ON provider_pr
 CREATE TRIGGER admission_source_probe_context_update AFTER UPDATE ON provider_probe_contexts BEGIN UPDATE admission_source_clock SET revision=revision+1 WHERE singleton=1; END;
 
 CREATE TRIGGER admission_source_probe_context_delete AFTER DELETE ON provider_probe_contexts BEGIN UPDATE admission_source_clock SET revision=revision+1 WHERE singleton=1; END;
-
-CREATE TABLE "model_call_manifests" (
-    manifest_id TEXT PRIMARY KEY,
-    model_call_id TEXT NOT NULL REFERENCES model_calls(model_call_id),
-    manifest_kind TEXT NOT NULL CHECK(manifest_kind IN ('request','result')),
-    ordinal INTEGER NOT NULL CHECK(ordinal>=1),
-    parent_manifest_id TEXT REFERENCES "model_call_manifests"(manifest_id),
-    context_manifest_id TEXT REFERENCES context_manifests(manifest_id),
-    provider_id TEXT NOT NULL,
-    resolved_model_id TEXT NOT NULL,
-    capabilities_hash TEXT NOT NULL,
-    allowed_model_policy_hash TEXT NOT NULL,
-    request_payload_hash TEXT NOT NULL,
-    usage_object_hash TEXT,
-    result_object_hash TEXT,
-    content_object_hash TEXT NOT NULL REFERENCES object_records(object_hash),
-    created_at_ms INTEGER NOT NULL,
-    context_kind TEXT NOT NULL DEFAULT 'invocation_context' CHECK(context_kind IN ('invocation_context','provider_probe_context')),
-    provider_probe_context_id TEXT REFERENCES provider_probe_contexts(probe_id),
-    UNIQUE(model_call_id,manifest_kind,ordinal),
-    CHECK((context_kind='invocation_context' AND context_manifest_id IS NOT NULL AND provider_probe_context_id IS NULL)
-       OR (context_kind='provider_probe_context' AND context_manifest_id IS NULL AND provider_probe_context_id IS NOT NULL))
-) STRICT;
 
 CREATE TRIGGER model_call_context_owner BEFORE INSERT ON model_call_manifests
 WHEN NOT EXISTS (
@@ -1614,33 +2038,6 @@ CREATE TRIGGER admission_source_model_call_manifests_update AFTER UPDATE ON mode
 
 CREATE TRIGGER admission_source_model_call_manifests_delete AFTER DELETE ON model_call_manifests BEGIN UPDATE admission_source_clock SET revision=revision+1 WHERE singleton=1; END;
 
-CREATE TABLE terminal_allocations (
- terminal_id TEXT PRIMARY KEY,
- receipt_id TEXT NOT NULL UNIQUE REFERENCES command_receipts(receipt_id) DEFERRABLE INITIALLY DEFERRED,
- action_id TEXT NOT NULL UNIQUE,
- process_id TEXT NOT NULL UNIQUE,
- process_run_uuid TEXT NOT NULL UNIQUE,
- principal_id TEXT NOT NULL REFERENCES principals(principal_id),
- mission_id TEXT NOT NULL REFERENCES missions(mission_id),
- project_id TEXT NOT NULL REFERENCES projects(project_id),
- purpose_key TEXT NOT NULL,
- lease_id TEXT NOT NULL UNIQUE REFERENCES resource_leases(lease_id),
- preparation_digest TEXT NOT NULL,
- context_digest TEXT NOT NULL UNIQUE,
- context_json TEXT NOT NULL,
- state TEXT NOT NULL CHECK(state IN ('allocated','launch_resolved','retired')),
- revision INTEGER NOT NULL CHECK(revision>=1),
- dispatch_id TEXT UNIQUE REFERENCES action_dispatches(dispatch_id),
- resolved_at_ms INTEGER,
- retirement_evidence_id TEXT REFERENCES evidence(evidence_id),
- retired_at_ms INTEGER,
- CHECK((state='allocated' AND revision=1 AND dispatch_id IS NULL AND resolved_at_ms IS NULL AND retirement_evidence_id IS NULL AND retired_at_ms IS NULL)
-    OR (state='launch_resolved' AND revision=2 AND dispatch_id IS NOT NULL AND resolved_at_ms IS NOT NULL AND retirement_evidence_id IS NULL AND retired_at_ms IS NULL)
-    OR (state='retired' AND revision IN (2,3) AND retirement_evidence_id IS NOT NULL AND retired_at_ms IS NOT NULL AND ((dispatch_id IS NULL AND resolved_at_ms IS NULL) OR (dispatch_id IS NOT NULL AND resolved_at_ms IS NOT NULL))))
-) STRICT;
-
-CREATE UNIQUE INDEX terminal_allocations_active_property ON terminal_allocations(mission_id,purpose_key) WHERE state IN ('allocated','launch_resolved');
-
 CREATE TRIGGER terminal_allocation_initial_state BEFORE INSERT ON terminal_allocations
 WHEN NEW.state!='allocated' OR NEW.revision!=1 BEGIN SELECT RAISE(ABORT,'terminal preparation must start allocated'); END;
 
@@ -1651,14 +2048,6 @@ BEGIN SELECT RAISE(ABORT,'terminal preparation immutable'); END;
 CREATE TRIGGER terminal_allocation_transition BEFORE UPDATE ON terminal_allocations
 WHEN NOT((OLD.state='allocated' AND NEW.state='launch_resolved' AND NEW.revision=OLD.revision+1) OR (OLD.state IN ('allocated','launch_resolved') AND NEW.state='retired' AND NEW.revision=OLD.revision+1 AND NEW.dispatch_id IS OLD.dispatch_id AND NEW.resolved_at_ms IS OLD.resolved_at_ms))
 BEGIN SELECT RAISE(ABORT,'terminal preparation transition invalid'); END;
-
-CREATE TABLE terminal_disposition_observations (
- evidence_id TEXT PRIMARY KEY REFERENCES evidence(evidence_id) DEFERRABLE INITIALLY DEFERRED,
- terminal_id TEXT NOT NULL REFERENCES terminal_allocations(terminal_id),
- context_digest TEXT NOT NULL,
- observation_object_hash TEXT NOT NULL REFERENCES object_records(object_hash),
- dispatch_id TEXT REFERENCES action_dispatches(dispatch_id)
-) STRICT;
 
 CREATE TRIGGER terminal_disposition_causality BEFORE INSERT ON terminal_disposition_observations
 WHEN EXISTS(SELECT 1 FROM evidence WHERE evidence_id=NEW.evidence_id) OR NOT EXISTS(
@@ -1709,10 +2098,6 @@ BEGIN SELECT RAISE(ABORT,'terminal retirement requires exact causal internal obs
 
 CREATE TRIGGER terminal_allocation_durable BEFORE DELETE ON terminal_allocations BEGIN SELECT RAISE(ABORT,'terminal preparation durable'); END;
 
-CREATE UNIQUE INDEX configured_provider_profile_version ON provider_profiles(profile_id,profile_version) WHERE profile_id IS NOT NULL;
-
-CREATE UNIQUE INDEX configured_provider_profile_receipt ON provider_profiles(receipt_id) WHERE receipt_id IS NOT NULL;
-
 CREATE TRIGGER configured_provider_profile_complete BEFORE INSERT ON provider_profiles
 WHEN NOT((NEW.profile_id IS NULL AND NEW.profile_version IS NULL AND NEW.config_object_hash IS NULL AND NEW.config_digest IS NULL AND NEW.config_json IS NULL AND NEW.preparation_digest IS NULL AND NEW.scope_kind IS NULL AND NEW.scope_owner_key IS NULL AND NEW.principal_id IS NULL AND NEW.actor_id IS NULL AND NEW.receipt_id IS NULL AND NEW.catalog_id IS NULL AND NEW.catalog_version IS NULL)
  OR (NEW.profile_id IS NOT NULL AND NEW.profile_version IS NOT NULL AND NEW.config_object_hash IS NOT NULL AND NEW.config_digest IS NOT NULL AND NEW.config_json IS NOT NULL AND NEW.preparation_digest IS NOT NULL AND NEW.scope_kind IS NOT NULL AND NEW.scope_owner_key IS NOT NULL AND length(NEW.scope_owner_key)>0 AND NEW.principal_id IS NOT NULL AND NEW.actor_id IS NOT NULL AND NEW.receipt_id IS NOT NULL AND ((NEW.catalog_id IS NULL AND NEW.catalog_version IS NULL) OR (NEW.catalog_id IS NOT NULL AND NEW.catalog_version IS NOT NULL)) AND (NEW.scope_kind!='user' OR NEW.scope_owner_key='default')))
@@ -1742,47 +2127,6 @@ CREATE TRIGGER terminal_control_revision_monotone BEFORE UPDATE OF control_revis
 WHEN NEW.control_revision!=OLD.control_revision AND NEW.control_revision!=OLD.control_revision+1
 BEGIN SELECT RAISE(ABORT,'terminal control revision must advance once'); END;
 
-CREATE TABLE terminal_control_intents (
- action_id TEXT PRIMARY KEY,
- terminal_id TEXT NOT NULL REFERENCES terminal_sessions(terminal_id),
- receipt_id TEXT NOT NULL UNIQUE REFERENCES command_receipts(receipt_id) DEFERRABLE INITIALLY DEFERRED,
- command_id TEXT NOT NULL,
- actor_id TEXT NOT NULL,
- principal_id TEXT NOT NULL REFERENCES principals(principal_id),
- authority_generation TEXT NOT NULL,
- daemon_epoch INTEGER NOT NULL CHECK(daemon_epoch>=0),
- context_digest TEXT NOT NULL,
- context_json TEXT NOT NULL CHECK(json_valid(context_json)),
- previous_lease_id TEXT NOT NULL REFERENCES resource_leases(lease_id),
- next_lease_id TEXT NOT NULL UNIQUE CHECK(next_lease_id!=previous_lease_id),
- next_fence INTEGER NOT NULL CHECK(next_fence>0),
- state TEXT NOT NULL CHECK(state IN ('prepared','handshake_resolved','observed','outcome_unknown','disposed')),
- revision INTEGER NOT NULL CHECK(revision>=1),
- dispatch_id TEXT UNIQUE REFERENCES action_dispatches(dispatch_id),
- observation_object_hash TEXT REFERENCES object_records(object_hash),
- CHECK(COALESCE(json_extract(context_json,'$.schema_version')=1
-   AND json_extract(context_json,'$.action_id')=action_id
-   AND json_extract(context_json,'$.initial_action_id')!=action_id
-   AND json_extract(context_json,'$.terminal_id')=terminal_id
-   AND json_extract(context_json,'$.receipt_id')=receipt_id
-   AND json_extract(context_json,'$.command_id')=command_id
-   AND json_extract(context_json,'$.actor_id')=actor_id
-   AND json_extract(context_json,'$.principal_id')=principal_id
-   AND json_extract(context_json,'$.authority_generation')=authority_generation
-   AND json_extract(context_json,'$.daemon_epoch')=daemon_epoch
-   AND json_extract(context_json,'$.previous_lease_id')=previous_lease_id
-   AND json_extract(context_json,'$.next_lease_id')=next_lease_id
-   AND json_extract(context_json,'$.next_fence')=next_fence
-   AND json_extract(context_json,'$.previous_fence')<next_fence,0)),
- CHECK((state='prepared' AND dispatch_id IS NULL AND observation_object_hash IS NULL)
-    OR (state IN ('handshake_resolved','outcome_unknown') AND dispatch_id IS NOT NULL AND observation_object_hash IS NULL)
-    OR (state='observed' AND dispatch_id IS NOT NULL AND observation_object_hash IS NOT NULL)
-    OR (state='disposed' AND observation_object_hash IS NOT NULL))
-) STRICT;
-
-CREATE UNIQUE INDEX terminal_control_one_pending ON terminal_control_intents(terminal_id)
-WHERE state IN ('prepared','handshake_resolved','outcome_unknown');
-
 CREATE TRIGGER terminal_control_initial BEFORE INSERT ON terminal_control_intents
 WHEN NEW.state!='prepared' OR NEW.revision!=1
 BEGIN SELECT RAISE(ABORT,'terminal control must start prepared'); END;
@@ -1807,54 +2151,6 @@ BEGIN SELECT RAISE(ABORT,'terminal control transition invalid'); END;
 
 CREATE TRIGGER terminal_control_durable BEFORE DELETE ON terminal_control_intents
 BEGIN SELECT RAISE(ABORT,'terminal control intention durable'); END;
-
-CREATE TABLE provider_probe_mandates (
- mandate_ref TEXT PRIMARY KEY REFERENCES command_receipts(receipt_id) DEFERRABLE INITIALLY DEFERRED,
- scope_kind TEXT NOT NULL CHECK(scope_kind IN ('global','project')),
- scope_id TEXT NOT NULL CHECK(length(scope_id)>0 AND (scope_kind!='global' OR scope_id='global')),
- authority_generation TEXT NOT NULL,
- principal_id TEXT NOT NULL REFERENCES principals(principal_id),
- profile_version_ref TEXT NOT NULL REFERENCES provider_profiles(profile_version_ref),
- profile_id TEXT NOT NULL,
- profile_version INTEGER NOT NULL CHECK(profile_version>=1),
- configuration_digest TEXT NOT NULL,
- phase TEXT NOT NULL CHECK(phase IN ('connect','inventory','generation_probe')),
- expires_at_ms INTEGER NOT NULL,
- issued_by_actor TEXT NOT NULL,
- issued_at_ms INTEGER NOT NULL CHECK(expires_at_ms>issued_at_ms),
- mandate_digest TEXT NOT NULL,
- grant_json TEXT NOT NULL CHECK(json_valid(grant_json)),
- revocation_receipt_id TEXT UNIQUE REFERENCES command_receipts(receipt_id) DEFERRABLE INITIALLY DEFERRED,
- revocation_digest TEXT,
- revocation_json TEXT CHECK(revocation_json IS NULL OR json_valid(revocation_json)),
- CHECK(revocation_receipt_id IS NULL OR revocation_receipt_id!=mandate_ref),
- CHECK(COALESCE(json_extract(grant_json,'$.schema_version')=1
-   AND json_extract(grant_json,'$.mandate_ref')=mandate_ref
-   AND json_extract(grant_json,'$.scope_kind')=scope_kind
-   AND json_extract(grant_json,'$.scope_id')=scope_id
-   AND json_extract(grant_json,'$.authority_generation')=authority_generation
-   AND json_extract(grant_json,'$.permission.principal_id')=principal_id
-   AND json_extract(grant_json,'$.profile_version_ref')=profile_version_ref
-   AND json_extract(grant_json,'$.permission.profile_id')=profile_id
-   AND json_extract(grant_json,'$.permission.profile_version')=profile_version
-   AND json_extract(grant_json,'$.configuration_digest')=configuration_digest
-   AND json_extract(grant_json,'$.permission.phase')=phase
-   AND json_extract(grant_json,'$.permission.expires_at_ms')=expires_at_ms
-   AND json_extract(grant_json,'$.issued_by_actor')=issued_by_actor
-   AND json_extract(grant_json,'$.issued_at_ms')=issued_at_ms,0)),
- CHECK((revocation_receipt_id IS NULL AND revocation_digest IS NULL AND revocation_json IS NULL)
-   OR (revocation_receipt_id IS NOT NULL AND revocation_digest IS NOT NULL AND revocation_json IS NOT NULL
-     AND COALESCE(json_extract(revocation_json,'$.schema_version')=1
-       AND json_extract(revocation_json,'$.mandate_ref')=mandate_ref
-       AND json_extract(revocation_json,'$.mandate_digest')=mandate_digest
-       AND json_extract(revocation_json,'$.revocation_receipt_id')=revocation_receipt_id
-       AND json_extract(revocation_json,'$.authority_generation')=authority_generation
-       AND json_extract(revocation_json,'$.scope_kind')=scope_kind
-       AND json_extract(revocation_json,'$.scope_id')=scope_id,0))),
- FOREIGN KEY(scope_kind,scope_id) REFERENCES security_policies(scope_kind,scope_id)
-) STRICT;
-
-CREATE INDEX provider_probe_mandates_scope ON provider_probe_mandates(scope_kind,scope_id);
 
 CREATE TRIGGER provider_probe_mandate_initial BEFORE INSERT ON provider_probe_mandates
 WHEN NEW.revocation_receipt_id IS NOT NULL
@@ -1914,60 +2210,6 @@ BEGIN UPDATE admission_source_clock SET revision=revision+1 WHERE singleton=1; E
 CREATE TRIGGER admission_source_mandate_delete AFTER DELETE ON provider_probe_mandates
 BEGIN UPDATE admission_source_clock SET revision=revision+1 WHERE singleton=1; END;
 
-CREATE TABLE terminal_input_intents (
- action_id TEXT PRIMARY KEY,
- terminal_id TEXT NOT NULL REFERENCES terminal_sessions(terminal_id),
- receipt_id TEXT NOT NULL UNIQUE REFERENCES command_receipts(receipt_id) DEFERRABLE INITIALLY DEFERRED,
- command_id TEXT NOT NULL,
- actor_id TEXT NOT NULL,
- principal_id TEXT NOT NULL REFERENCES principals(principal_id),
- authority_generation TEXT NOT NULL,
- daemon_epoch INTEGER NOT NULL CHECK(daemon_epoch>=0),
- lease_id TEXT NOT NULL REFERENCES resource_leases(lease_id),
- resource_fence INTEGER NOT NULL CHECK(resource_fence BETWEEN 1 AND 9007199254740991),
- input_seq INTEGER NOT NULL CHECK(input_seq BETWEEN 1 AND 9007199254740991),
- payload_digest TEXT NOT NULL,
- payload_byte_length INTEGER NOT NULL CHECK(payload_byte_length BETWEEN 1 AND 65536),
- context_digest TEXT NOT NULL,
- context_json TEXT NOT NULL CHECK(json_valid(context_json)),
- state TEXT NOT NULL CHECK(state IN ('prepared','write_resolved','observed','outcome_unknown','not_dispatched','disposed')),
- revision INTEGER NOT NULL CHECK(revision>=1),
- dispatch_id TEXT UNIQUE REFERENCES action_dispatches(dispatch_id),
- observation_object_hash TEXT REFERENCES object_records(object_hash),
- renewal TEXT CHECK(renewal IS NULL OR renewal IN ('renewed','lease_expired','controller_changed','authority_changed','clock_uncertain','authority_blocked')),
- renewed_lease_expires_at INTEGER,
- disposition_evaluation_id TEXT,
- CHECK(COALESCE(json_extract(context_json,'$.schema_version')=1
-  AND json_extract(context_json,'$.action_id')=action_id
-  AND json_extract(context_json,'$.initial_action_id')!=action_id
-  AND json_extract(context_json,'$.terminal_id')=terminal_id
-  AND json_extract(context_json,'$.receipt_id')=receipt_id
-  AND json_extract(context_json,'$.command_id')=command_id
-  AND json_extract(context_json,'$.actor_id')=actor_id
-  AND json_extract(context_json,'$.principal_id')=principal_id
-  AND json_extract(context_json,'$.authority_generation')=authority_generation
-  AND json_extract(context_json,'$.daemon_epoch')=daemon_epoch
-  AND json_extract(context_json,'$.lease_id')=lease_id
-  AND json_extract(context_json,'$.resource_fence')=resource_fence
-  AND json_extract(context_json,'$.input_seq')=input_seq
-  AND json_extract(context_json,'$.payload_digest')=payload_digest
-  AND json_extract(context_json,'$.payload_byte_length')=payload_byte_length,0)),
- CHECK(json_type(context_json,'$.payload_bytes') IS NULL),
- CHECK((state='prepared' AND dispatch_id IS NULL AND observation_object_hash IS NULL AND disposition_evaluation_id IS NULL)
-  OR(state IN ('write_resolved','outcome_unknown') AND dispatch_id IS NOT NULL AND observation_object_hash IS NULL AND disposition_evaluation_id IS NULL)
-  OR(state='observed' AND dispatch_id IS NOT NULL AND observation_object_hash IS NOT NULL AND renewal IS NOT NULL AND disposition_evaluation_id IS NULL)
-  OR(state='not_dispatched' AND dispatch_id IS NULL AND observation_object_hash IS NULL AND disposition_evaluation_id IS NOT NULL)
-  OR(state='disposed' AND observation_object_hash IS NOT NULL)),
- CHECK((state='observed' AND renewal IS NOT NULL) OR (state!='observed' AND renewal IS NULL AND renewed_lease_expires_at IS NULL)),
- CHECK((renewal IS 'renewed' AND renewed_lease_expires_at IS NOT NULL) OR (renewal IS NOT 'renewed' AND renewed_lease_expires_at IS NULL))
-) STRICT;
-
-CREATE UNIQUE INDEX terminal_input_one_pending ON terminal_input_intents(terminal_id)
- WHERE state IN ('prepared','write_resolved','outcome_unknown');
-
-CREATE UNIQUE INDEX terminal_input_sequence_reserved ON terminal_input_intents(terminal_id,input_seq)
- WHERE state!='not_dispatched';
-
 CREATE TRIGGER terminal_input_initial BEFORE INSERT ON terminal_input_intents
  WHEN NEW.state!='prepared' OR NEW.revision!=1
  BEGIN SELECT RAISE(ABORT,'terminal input must start prepared'); END;
@@ -1993,41 +2235,6 @@ CREATE TRIGGER terminal_input_transition BEFORE UPDATE ON terminal_input_intents
 
 CREATE TRIGGER terminal_input_durable BEFORE DELETE ON terminal_input_intents
  BEGIN SELECT RAISE(ABORT,'terminal input intention durable'); END;
-
-CREATE TABLE provider_probe_transport_contexts (
- probe_id TEXT PRIMARY KEY REFERENCES provider_probes(probe_id),
- receipt_id TEXT NOT NULL UNIQUE REFERENCES command_receipts(receipt_id) DEFERRABLE INITIALLY DEFERRED,
- actor_id TEXT NOT NULL,
- principal_id TEXT NOT NULL REFERENCES principals(principal_id),
- project_id TEXT REFERENCES projects(project_id),
- profile_version_ref TEXT NOT NULL REFERENCES provider_profiles(profile_version_ref),
- authority_generation TEXT NOT NULL,
- daemon_epoch INTEGER NOT NULL CHECK(daemon_epoch>=0),
- action_id TEXT NOT NULL UNIQUE,
- mandate_ref TEXT NOT NULL REFERENCES provider_probe_mandates(mandate_ref),
- phase TEXT NOT NULL CHECK(phase IN ('connect','inventory')),
- context_digest TEXT NOT NULL UNIQUE,
- context_json TEXT NOT NULL CHECK(json_valid(context_json)),
- created_at_ms INTEGER NOT NULL,
- claim_state TEXT NOT NULL DEFAULT 'reserved' CHECK(claim_state IN ('reserved','claimed')),
- claim_revision INTEGER NOT NULL DEFAULT 0 CHECK(claim_revision>=0),
- claim_id TEXT UNIQUE,
- claimed_at_ms INTEGER,
- CHECK((claim_state='reserved' AND claim_revision=0 AND claim_id IS NULL AND claimed_at_ms IS NULL)
-  OR (claim_state='claimed' AND claim_revision=1 AND claim_id IS NOT NULL AND claimed_at_ms IS NOT NULL)),
- CHECK(COALESCE(json_extract(context_json,'$.schema_version')=1
-  AND json_extract(context_json,'$.probe_id')=probe_id
-  AND json_extract(context_json,'$.receipt_id')=receipt_id
-  AND json_extract(context_json,'$.actor_id')=actor_id
-  AND json_extract(context_json,'$.principal_id')=principal_id
-  AND json_extract(context_json,'$.project_id') IS project_id
-  AND json_extract(context_json,'$.profile_version_ref')=profile_version_ref
-  AND json_extract(context_json,'$.authority_generation')=authority_generation
-  AND json_extract(context_json,'$.daemon_epoch')=daemon_epoch
-  AND json_extract(context_json,'$.action_id')=action_id
-  AND json_extract(context_json,'$.phase')=phase
-  AND json_extract(context_json,'$.mandate_ref')=mandate_ref,0))
-) STRICT;
 
 CREATE TRIGGER provider_probe_transport_exclusive BEFORE INSERT ON provider_probe_transport_contexts
 WHEN EXISTS(SELECT 1 FROM provider_probe_contexts WHERE probe_id=NEW.probe_id)
@@ -2066,51 +2273,6 @@ BEGIN UPDATE admission_source_clock SET revision=revision+1 WHERE singleton=1; E
 CREATE TRIGGER admission_source_probe_transport_delete AFTER DELETE ON provider_probe_transport_contexts
 BEGIN UPDATE admission_source_clock SET revision=revision+1 WHERE singleton=1; END;
 
-CREATE TABLE terminal_renewal_intents (
- action_id TEXT PRIMARY KEY,
- terminal_id TEXT NOT NULL REFERENCES terminal_sessions(terminal_id),
- receipt_id TEXT NOT NULL UNIQUE REFERENCES command_receipts(receipt_id) DEFERRABLE INITIALLY DEFERRED,
- command_id TEXT NOT NULL,
- actor_id TEXT NOT NULL,
- principal_id TEXT NOT NULL REFERENCES principals(principal_id),
- authority_generation TEXT NOT NULL,
- daemon_epoch INTEGER NOT NULL CHECK(daemon_epoch>=0),
- lease_id TEXT NOT NULL REFERENCES resource_leases(lease_id),
- resource_fence INTEGER NOT NULL CHECK(resource_fence BETWEEN 1 AND 9007199254740991),
- control_revision INTEGER NOT NULL CHECK(control_revision BETWEEN 0 AND 9007199254740991),
- previous_expires_at_ms INTEGER NOT NULL,
- proposed_expires_at_ms INTEGER NOT NULL CHECK(proposed_expires_at_ms>=previous_expires_at_ms),
- context_digest TEXT NOT NULL,
- context_json TEXT NOT NULL CHECK(json_valid(context_json)),
- state TEXT NOT NULL CHECK(state IN ('prepared','handshake_resolved','observed','outcome_unknown','disposed')),
- revision INTEGER NOT NULL CHECK(revision>=1),
- dispatch_id TEXT UNIQUE REFERENCES action_dispatches(dispatch_id),
- observation_object_hash TEXT REFERENCES object_records(object_hash),
- disposition_object_hash TEXT REFERENCES object_records(object_hash),
- disposition_receipt_id TEXT REFERENCES command_receipts(receipt_id), refusal_event_id TEXT REFERENCES events(event_id),
- CHECK(COALESCE(json_extract(context_json,'$.schema_version')=1
-  AND json_extract(context_json,'$.action_id')=action_id
-  AND json_extract(context_json,'$.initial_action_id')!=action_id
-  AND json_extract(context_json,'$.terminal_id')=terminal_id
-  AND json_extract(context_json,'$.receipt_id')=receipt_id
-  AND json_extract(context_json,'$.command_id')=command_id
-  AND json_extract(context_json,'$.actor_id')=actor_id
-  AND json_extract(context_json,'$.principal_id')=principal_id
-  AND json_extract(context_json,'$.authority_generation')=authority_generation
-  AND json_extract(context_json,'$.daemon_epoch')=daemon_epoch
-  AND json_extract(context_json,'$.lease_id')=lease_id
-  AND json_extract(context_json,'$.resource_fence')=resource_fence
-  AND json_extract(context_json,'$.control_revision')=control_revision
-  AND json_extract(context_json,'$.previous_expires_at_ms')=previous_expires_at_ms
-  AND json_extract(context_json,'$.proposed_expires_at_ms')=proposed_expires_at_ms,0)),
- CHECK((state='prepared' AND dispatch_id IS NULL AND observation_object_hash IS NULL AND disposition_object_hash IS NULL AND disposition_receipt_id IS NULL)
-  OR(state IN ('handshake_resolved','outcome_unknown') AND dispatch_id IS NOT NULL AND observation_object_hash IS NULL AND disposition_object_hash IS NULL AND disposition_receipt_id IS NULL)
-  OR(state='observed' AND dispatch_id IS NOT NULL AND observation_object_hash IS NOT NULL AND disposition_object_hash IS NULL AND disposition_receipt_id IS NULL)
-  OR(state='disposed' AND dispatch_id IS NOT NULL AND observation_object_hash IS NULL AND disposition_object_hash IS NOT NULL AND disposition_receipt_id IS NOT NULL))
-) STRICT;
-
-CREATE UNIQUE INDEX terminal_renewal_command ON terminal_renewal_intents(actor_id,command_id,authority_generation);
-
 CREATE TRIGGER terminal_renewal_initial BEFORE INSERT ON terminal_renewal_intents
  WHEN NEW.state!='prepared' OR NEW.revision!=1
  BEGIN SELECT RAISE(ABORT,'terminal renewal must start prepared'); END;
@@ -2130,14 +2292,6 @@ CREATE TRIGGER terminal_renewal_immutable BEFORE UPDATE ON terminal_renewal_inte
 CREATE TRIGGER terminal_renewal_durable BEFORE DELETE ON terminal_renewal_intents
  BEGIN SELECT RAISE(ABORT,'terminal renewal intention durable'); END;
 
-CREATE TABLE terminal_renewal_transfer_links (
- renewal_action_id TEXT PRIMARY KEY REFERENCES terminal_renewal_intents(action_id),
- renewal_dispatch_id TEXT NOT NULL UNIQUE REFERENCES action_dispatches(dispatch_id),
- renewal_context_digest TEXT NOT NULL,
- transfer_action_id TEXT NOT NULL UNIQUE REFERENCES terminal_control_intents(action_id) DEFERRABLE INITIALLY DEFERRED,
- transfer_receipt_id TEXT NOT NULL UNIQUE REFERENCES command_receipts(receipt_id) DEFERRABLE INITIALLY DEFERRED
-) STRICT;
-
 CREATE TRIGGER terminal_renewal_transfer_link_initial BEFORE INSERT ON terminal_renewal_transfer_links
  WHEN NOT EXISTS(SELECT 1 FROM terminal_renewal_intents r JOIN actions a ON a.action_id=r.action_id
   WHERE r.action_id=NEW.renewal_action_id AND r.state='outcome_unknown'
@@ -2155,12 +2309,6 @@ CREATE TRIGGER terminal_renewal_exclusive BEFORE INSERT ON terminal_renewal_inte
  WHEN EXISTS(SELECT 1 FROM terminal_control_intents WHERE terminal_id=NEW.terminal_id AND state IN ('prepared','handshake_resolved','outcome_unknown'))
  OR EXISTS(SELECT 1 FROM terminal_input_intents WHERE terminal_id=NEW.terminal_id AND state IN ('prepared','write_resolved','outcome_unknown'))
  BEGIN SELECT RAISE(ABORT,'terminal effect requires observation before renewal'); END;
-
-CREATE UNIQUE INDEX terminal_renewal_refusal_event ON terminal_renewal_intents(refusal_event_id)
- WHERE refusal_event_id IS NOT NULL;
-
-CREATE UNIQUE INDEX terminal_renewal_one_pending ON terminal_renewal_intents(terminal_id)
- WHERE refusal_event_id IS NULL AND state IN ('prepared','handshake_resolved','outcome_unknown');
 
 CREATE TRIGGER terminal_renewal_refusal_initial BEFORE INSERT ON terminal_renewal_intents
  WHEN NEW.refusal_event_id IS NOT NULL
@@ -2253,53 +2401,6 @@ CREATE TRIGGER terminal_refusal_event_header BEFORE UPDATE ON events
    AND NOT(OLD.payload_state='full' AND NEW.payload_state='tombstone' AND NEW.payload_json='{"tombstoned":true}')))
  BEGIN SELECT RAISE(ABORT,'terminal refusal event header is immutable'); END;
 
-CREATE TABLE terminal_release_intents (
- action_id TEXT PRIMARY KEY,
- terminal_id TEXT NOT NULL REFERENCES terminal_sessions(terminal_id),
- receipt_id TEXT NOT NULL UNIQUE REFERENCES command_receipts(receipt_id) DEFERRABLE INITIALLY DEFERRED,
- command_id TEXT NOT NULL,
- actor_id TEXT NOT NULL,
- principal_id TEXT NOT NULL REFERENCES principals(principal_id),
- authority_generation TEXT NOT NULL,
- daemon_epoch INTEGER NOT NULL CHECK(daemon_epoch>=0),
- lease_id TEXT NOT NULL REFERENCES resource_leases(lease_id),
- resource_fence INTEGER NOT NULL CHECK(resource_fence BETWEEN 1 AND 9007199254740991),
- control_revision INTEGER NOT NULL CHECK(control_revision BETWEEN 0 AND 9007199254740990),
- source_expires_at_ms INTEGER NOT NULL,
- context_digest TEXT NOT NULL,
- context_json TEXT NOT NULL CHECK(json_valid(context_json)),
- state TEXT NOT NULL CHECK(state IN ('prepared','retire_resolved','observed','outcome_unknown','not_dispatched','disposed')),
- revision INTEGER NOT NULL CHECK(revision>=1),
- dispatch_id TEXT UNIQUE REFERENCES action_dispatches(dispatch_id),
- observation_object_hash TEXT REFERENCES object_records(object_hash),
- refusal_event_id TEXT UNIQUE REFERENCES events(event_id),
- disposition_event_id TEXT UNIQUE REFERENCES events(event_id),
- CHECK(COALESCE(json_extract(context_json,'$.schema_version')=1
-  AND json_extract(context_json,'$.action_id')=action_id
-  AND json_extract(context_json,'$.initial_action_id')!=action_id
-  AND json_extract(context_json,'$.terminal_id')=terminal_id
-  AND json_extract(context_json,'$.receipt_id')=receipt_id
-  AND json_extract(context_json,'$.command_id')=command_id
-  AND json_extract(context_json,'$.actor_id')=actor_id
-  AND json_extract(context_json,'$.principal_id')=principal_id
-  AND json_extract(context_json,'$.authority_generation')=authority_generation
-  AND json_extract(context_json,'$.daemon_epoch')=daemon_epoch
-  AND json_extract(context_json,'$.lease_id')=lease_id
-  AND json_extract(context_json,'$.resource_fence')=resource_fence
-  AND json_extract(context_json,'$.control_revision')=control_revision
-  AND json_extract(context_json,'$.source_expires_at_ms')=source_expires_at_ms,0)),
- CHECK((state='prepared' AND dispatch_id IS NULL AND observation_object_hash IS NULL AND refusal_event_id IS NULL AND disposition_event_id IS NULL)
-  OR(state IN ('retire_resolved','outcome_unknown') AND dispatch_id IS NOT NULL AND observation_object_hash IS NULL AND refusal_event_id IS NULL AND disposition_event_id IS NULL)
-  OR(state='observed' AND dispatch_id IS NOT NULL AND observation_object_hash IS NOT NULL AND refusal_event_id IS NULL AND disposition_event_id IS NULL)
-  OR(state='not_dispatched' AND dispatch_id IS NULL AND observation_object_hash IS NULL AND refusal_event_id IS NOT NULL AND disposition_event_id IS NULL)
-  OR(state='disposed' AND dispatch_id IS NOT NULL AND observation_object_hash IS NOT NULL AND refusal_event_id IS NULL AND disposition_event_id IS NOT NULL))
-) STRICT;
-
-CREATE UNIQUE INDEX terminal_release_command ON terminal_release_intents(actor_id,command_id,authority_generation);
-
-CREATE UNIQUE INDEX terminal_release_one_pending ON terminal_release_intents(terminal_id)
- WHERE state IN ('prepared','retire_resolved','outcome_unknown');
-
 CREATE TRIGGER terminal_release_initial BEFORE INSERT ON terminal_release_intents
  WHEN NEW.state!='prepared' OR NEW.revision!=1
  BEGIN SELECT RAISE(ABORT,'terminal release must start prepared'); END;
@@ -2382,20 +2483,39 @@ CREATE TRIGGER terminal_release_refusal_blocks_effect_phase BEFORE INSERT ON bro
  AND EXISTS(SELECT 1 FROM terminal_release_intents WHERE action_id=NEW.action_id AND state='not_dispatched')
  BEGIN SELECT RAISE(ABORT,'terminal release refusal forbids an effect phase'); END;
 
-CREATE TABLE provider_service_launches (
- launch_id TEXT PRIMARY KEY,
- receipt_id TEXT NOT NULL UNIQUE REFERENCES command_receipts(receipt_id) DEFERRABLE INITIALLY DEFERRED,
- action_id TEXT NOT NULL UNIQUE,
- profile_version_ref TEXT NOT NULL REFERENCES provider_profiles(profile_version_ref),
- context_digest TEXT NOT NULL,
- context_json TEXT NOT NULL CHECK(json_valid(context_json)),
- CHECK(COALESCE(json_extract(context_json,'$.schema_version')=1
-  AND json_extract(context_json,'$.launch_id')=launch_id
-  AND json_extract(context_json,'$.receipt_id')=receipt_id
-  AND json_extract(context_json,'$.action_id')=action_id
-  AND json_extract(context_json,'$.profile_version_ref')=profile_version_ref,0))
-) STRICT;
+CREATE TRIGGER backup_requests_immutable BEFORE UPDATE ON backup_requests
+WHEN OLD.backup_id IS NOT NEW.backup_id OR OLD.receipt_id IS NOT NEW.receipt_id
+ OR OLD.action_id IS NOT NEW.action_id OR OLD.actor_id IS NOT NEW.actor_id
+ OR OLD.principal_id IS NOT NEW.principal_id OR OLD.authority_generation IS NOT NEW.authority_generation
+ OR OLD.destination_path IS NOT NEW.destination_path OR OLD.payload_digest IS NOT NEW.payload_digest
+ OR OLD.created_at_ms IS NOT NEW.created_at_ms
+ OR (OLD.state != 'reserved' AND (OLD.daemon_epoch IS NOT NEW.daemon_epoch OR OLD.scope_revision IS NOT NEW.scope_revision OR OLD.policy_revision IS NOT NEW.policy_revision))
+ OR (OLD.dispatch_id IS NOT NULL AND OLD.dispatch_id IS NOT NEW.dispatch_id)
+ OR (OLD.barrier_pin_id IS NOT NULL AND OLD.barrier_pin_id IS NOT NEW.barrier_pin_id)
+ OR (OLD.manifest_digest IS NOT NULL AND OLD.manifest_digest IS NOT NEW.manifest_digest)
+ OR (OLD.manifest_json IS NOT NULL AND OLD.manifest_json IS NOT NEW.manifest_json)
+ OR (OLD.state != 'reserved' AND NEW.state = 'reserved')
+BEGIN SELECT RAISE(ABORT,'backup request immutable identity/provenance'); END;
 
--- Horloges durables de l’admission.
+CREATE TRIGGER backup_requests_no_delete BEFORE DELETE ON backup_requests BEGIN SELECT RAISE(ABORT,'backup request durable identity'); END;
+
+CREATE TRIGGER backup_block_reason_immutable BEFORE UPDATE ON backup_requests
+WHEN OLD.block_reason IS NOT NULL AND OLD.block_reason IS NOT NEW.block_reason
+BEGIN SELECT RAISE(ABORT,'backup block reason immutable'); END;
+
+CREATE TRIGGER discovery_receipt_details_no_update BEFORE UPDATE ON discovery_receipt_details
+BEGIN
+    SELECT RAISE(ABORT, 'discovery receipt immutable');
+END;
+
+CREATE TRIGGER discovery_receipts_v030_no_update BEFORE UPDATE ON discovery_receipts
+WHEN EXISTS (
+    SELECT 1 FROM discovery_receipt_details
+    WHERE discovery_receipt_id = OLD.discovery_receipt_id
+)
+BEGIN
+    SELECT RAISE(ABORT, 'discovery receipt immutable');
+END;
+-- Horloges de la preuve d’admission sur une base neuve.
 INSERT INTO admission_source_clock (singleton, revision) VALUES (1, 0);
 INSERT INTO admission_observation_clock (singleton, revision) VALUES (1, 0);

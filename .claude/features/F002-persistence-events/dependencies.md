@@ -12,6 +12,6 @@ F002 dépend d'un adaptateur filesystem/secret local et d'un build SQLite qualif
 
 Le stockage ne décide pas du jugement métier N+1 ni du sens d'un résultat de test. Il conserve l'observation et sa provenance. Le contrat AI-Guard externe reste à confirmer ; les autorisations sont référencées comme décisions locales versionnées et ne supposent pas une API distante particulière.
 
-Un adapter de migration et un testkit Rust sont des dépendances de vérification. La présence d'une sauvegarde lisible doit être démontrée avant une migration réelle ; un simple fichier portant l'extension DB n'est pas une preuve de snapshot cohérent.
+Le testkit Rust crée des bases jetables avec le schéma courant. La restauration exige une sauvegarde vérifiée de ce même schéma. Un simple fichier portant l'extension DB n'est pas une preuve de snapshot cohérent.
 
 Les clients F001/F014/F015 doivent persister authority_generation avec leur intention et conserver cette valeur pendant reconnexion/resync/retry. Leur file d'envoi ne peut changer lignée ou command_id pour contourner un refus. L'adaptateur filesystem doit qualifier les synchronisations et chemins d'incarnation ; aucun nom d'API OS portable n'est supposé. Ces obligations complètent la transaction SQLite, qui ne réalise pas elle-même unlink ou copie d'objets.

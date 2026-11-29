@@ -17,6 +17,15 @@
     "payload"
   ],
   "$defs": {
+    "workflow_catalogue_snapshot_ref": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "digest"],
+      "properties": {
+        "schema_version": { "const": 1 },
+        "digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }
+      }
+    },
     "provider_profile_version_ref": {
       "type": "object",
       "additionalProperties": false,
@@ -128,6 +137,50 @@
       "if": { "properties": { "operation": { "const": "upsert" } } },
       "then": { "required": ["preferred_profile_ref"] },
       "else": { "properties": { "preferred_profile_ref": false } }
+    },
+    "save_workflow_draft": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["text"],
+      "properties": {
+        "text": {
+          "type": "string",
+          "maxLength": 1048576,
+          "description": "Le daemon vérifie le plafond de 1 048 576 octets UTF-8 après décodage."
+        }
+      }
+    },
+    "publish_workflow_version": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "draft_id",
+        "draft_revision",
+        "validation_report_id",
+        "normalized_digest",
+        "workflow_id",
+        "expected_previous_version"
+      ],
+      "properties": {
+        "draft_id": { "type": "string", "format": "uuid" },
+        "draft_revision": { "$ref": "#/$defs/wire_unsigned_integer", "minimum": 1 },
+        "validation_report_id": { "type": "string", "format": "uuid" },
+        "normalized_digest": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$",
+          "maxLength": 71
+        },
+        "workflow_id": {
+          "type": "string",
+          "pattern": "^[a-z0-9]+(?:[._-][a-z0-9]+)*$",
+          "maxLength": 128
+        },
+        "expected_previous_version": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        }
+      }
     },
     "create_operational_run": {
       "type": "object",
@@ -704,6 +757,73 @@
     }
   },
   "allOf": [
+    {
+      "if": { "properties": { "command_type": { "const": "CreateWorkflowDraft" } } },
+      "then": {
+        "properties": {
+          "project_id": { "type": "string", "format": "uuid" },
+          "expected_revision": { "const": 0 },
+          "payload": {
+            "type": "object", "additionalProperties": false, "required": ["source"],
+            "properties": {
+              "source": {
+                "oneOf": [
+                  {
+                    "type": "object", "additionalProperties": false, "required": ["kind", "text"],
+                    "properties": {
+                      "kind": { "const": "text" },
+                      "text": {
+                        "type": "string", "maxLength": 1048576,
+                        "description": "Au plus 1048576 octets UTF-8 après décodage ; le daemon vérifie la borne en octets."
+                      }
+                    }
+                  },
+                  { "$ref": "#/$defs/create_operational_run/properties/source" }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "command_type": { "const": "SaveWorkflowDraft" } } },
+      "then": {
+        "properties": {
+          "project_id": { "type": "string", "format": "uuid" },
+          "expected_revision": { "minimum": 1 },
+          "payload": { "$ref": "#/$defs/save_workflow_draft" }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "command_type": { "const": "ValidateWorkflowDraft" } } },
+      "then": {
+        "properties": {
+          "project_id": { "type": "string", "format": "uuid" },
+          "expected_revision": { "const": 0 },
+          "payload": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["draft_id", "draft_revision", "catalogue_snapshot_ref"],
+            "properties": {
+              "draft_id": { "type": "string", "format": "uuid" },
+              "draft_revision": { "$ref": "#/$defs/wire_unsigned_integer", "minimum": 1 },
+              "catalogue_snapshot_ref": {
+                "oneOf": [
+                  { "type": "null" },
+                  { "$ref": "#/$defs/workflow_catalogue_snapshot_ref" }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "command_type": { "const": "PublishWorkflowVersion" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/publish_workflow_version" } } }
+    },
     {
       "if": {
         "properties": {

@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use unleash_domain::{
     AdmissionClass, AuthorityGeneration, DaemonEpoch, DaemonMode, DataLocality, InvocationId,
-    ProjectId, Revision, Sha256Digest, TimestampMs,
+    PoolId, ProjectId, Revision, RunId, Sha256Digest, TimestampMs,
+    skill::is_supported_skill_format,
 };
 use unleash_protocol::{
     ProviderAuthentication, ProviderPricing, ReasonCode, canonical_sha256, canonicalize_to_vec,
@@ -19,7 +20,7 @@ use super::{
     AdmissionCandidate, AdmissionEligibilityObservation, AdmissionSnapshotToken, AdmissionUnit,
     AdmissionUrgency, ExecutionAdmissionSnapshot, check_lineage, current_eligibility,
     eligibility_binding, integer, observation_revision, record_eligibility, revision, unsigned,
-    validate_candidate, validate_scope_and_subjects,
+    validate_candidate, validate_scope_and_subjects, worker::WorkerWorkflowTask,
 };
 use crate::{
     DaemonStateRow, ModelPolicyLimits, PrepareObjectRequest, PreparedObjectHandle,
@@ -35,8 +36,8 @@ use crate::{
     role_model_policy::QueuedRolePolicies,
     task_assignment::configured_profile,
     workflow_run_plan::{
-        EntrySkillContract, RunManifestTarget, VersionRef, load_run_manifest_bounded,
-        require_run_manifest,
+        EntrySkillContract, RegistryScope, RegistryVersion, RunManifestTarget, VersionRef,
+        is_workflow_identifier, load_run_manifest_bounded, require_run_manifest,
     },
 };
 
@@ -61,6 +62,7 @@ struct AssignmentPins {
 
 #[derive(PartialEq, Eq)]
 struct EffectTarget {
+    invocation: InvocationId,
     run_id: String,
     mission_id: String,
     workflow_version_id: String,
@@ -100,7 +102,74 @@ struct VerifiedAssignment {
     valid_until: TimestampMs,
 }
 
+struct PublishedAssignment {
+    evidence: Uuid,
+    source: Revision,
+    observations: Revision,
+    valid_until: TimestampMs,
+}
+
 impl UnleashStore {
+    /// Prepare native entry-skill plans from exact, current assignment observations.
+    /// Entries without a retained zero-call plan for the supported native skill are absent.
+    /// The admission writer still verifies the snapshot and the selected plan.
+    ///
+    /// # Errors
+    /// Returns a typed conflict for changed inputs, [`StoreError::EvidenceUnavailable`]
+    /// for an expired snapshot, or a Store read error.
+    pub fn native_assignment_admissions(
+        &self,
+        snapshot: &ExecutionAdmissionSnapshot,
+    ) -> Result<BTreeMap<InvocationId, Uuid>, StoreError> {
+        let config = self.config();
+        self.read_snapshot(|conn, _| {
+            let daemon = require_turn_inputs(conn, snapshot.token)?;
+            let now = config.clock.now_ms();
+            if snapshot
+                .token
+                .valid_until
+                .is_some_and(|deadline| deadline <= now)
+            {
+                return Err(StoreError::EvidenceUnavailable(
+                    "snapshot admission expiré avant la préparation du plan natif".into(),
+                ));
+            }
+            let mut native = BTreeMap::new();
+            for candidate in &snapshot.queued {
+                let (AdmissionUnit::Invocation(invocation), Some(evidence)) =
+                    (candidate.unit, candidate.eligibility_evidence)
+                else {
+                    continue;
+                };
+                let binding = eligibility_binding(
+                    candidate.unit,
+                    candidate.revision,
+                    &daemon,
+                    snapshot.token.inputs,
+                );
+                if current_eligibility(conn, &binding, now)?
+                    .is_none_or(|current| current.evidence != evidence)
+                {
+                    continue;
+                }
+                let Some(digest) = retained_observation_digest(conn, evidence, &binding)? else {
+                    continue;
+                };
+                let Some((_, effects)) =
+                    observed_effect_documents(conn, config, &daemon, invocation, digest)?
+                else {
+                    continue;
+                };
+                let Some(skill) = inventory_document(conn, config, effects.skill)? else {
+                    continue;
+                };
+                if skill.get("native_executor").is_some() && is_supported_skill_format(&skill) {
+                    native.insert(invocation, evidence);
+                }
+            }
+            Ok(native)
+        })
+    }
     /// Observe the exact queued assignment and publish its evidence for the scheduler.
     ///
     /// Covers a retained local profile and a policy with zero model calls, tokens and cost.
@@ -122,17 +191,44 @@ impl UnleashStore {
             initial.effects.as_ref(),
         ))?;
         let object_hash = Sha256Digest::from_bytes(&bytes);
+        // REQ-AGENT-005: an assignment whose inputs did not change keeps its current observation.
         if let Some(evidence) = self.read_snapshot(|conn, _| {
             initial.current_observation(conn, self.config(), invocation, object_hash)
         })? {
             return Ok(Some(evidence));
         }
+        let Some(published) = self.publish_assignment_observation(invocation, None)? else {
+            return Ok(None);
+        };
+        let snapshot = self.execution_admission_snapshot(self.global_execution_pool_id()?)?;
+        Ok(snapshot
+            .queued
+            .iter()
+            .find(|entry| entry.unit == AdmissionUnit::Invocation(invocation))
+            .and_then(|entry| entry.eligibility_evidence)
+            .filter(|current| *current == published.evidence))
+    }
+
+
+    fn publish_assignment_observation(
+        &self,
+        invocation: InvocationId,
+        turn: Option<AdmissionSnapshotToken>,
+    ) -> Result<Option<PublishedAssignment>, StoreError> {
+        let Some(initial) = read_assignment(self, invocation)? else {
+            return Ok(None);
+        };
+        let bytes = canonicalize_to_vec(&initial.pins.observation(
+            (initial.authority, initial.epoch),
+            invocation,
+            initial.effects.as_ref(),
+        ))?;
         let config = self.config().clone();
         let evidence_id = config.id_generator.new_uuid();
         let byte_length = u64::try_from(bytes.len())
             .map_err(|_| super::invalid("observation eligibility object is too large"))?;
         let prepared = self.prepare_object(PrepareObjectRequest {
-            object_hash,
+            object_hash: Sha256Digest::from_bytes(&bytes),
             byte_length,
             media_type: "application/json".to_owned(),
             owner_kind: "evidence".to_owned(),
@@ -142,14 +238,14 @@ impl UnleashStore {
             self.write_prepared_object_bytes(&prepared, &bytes)?;
             // Preparation can advance the source clock. Observe the inputs again on a reader.
             let Some(verified) = read_assignment(self, invocation)? else {
-                return Ok(false);
+                return Ok(None);
             };
             if initial.pins != verified.pins
                 || initial.authority != verified.authority
                 || initial.epoch != verified.epoch
                 || initial.effects != verified.effects
             {
-                return Ok(false);
+                return Ok(None);
             }
             let request = PublishObjectReferenceRequest {
                 pin_id: prepared.pin_id.clone(),
@@ -161,38 +257,96 @@ impl UnleashStore {
             };
             let handle = prepared.clone();
             self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
-                verified.publish(
+                if let Some(turn) = turn {
+                    require_turn_inputs(tx, turn)?;
+                    if turn.valid_until.is_some_and(|deadline| now >= deadline) {
+                        return Err(super::invalid(
+                            "snapshot admission expiré avant observation",
+                        ));
+                    }
+                }
+                if !verified.publish(
                     tx,
                     &config,
                     now,
                     (&handle, &request),
                     (invocation, evidence_id),
-                )
+                )? {
+                    return Ok(None);
+                }
+                Ok(Some(PublishedAssignment {
+                    evidence: evidence_id,
+                    source: revision(tx)?,
+                    observations: observation_revision(tx)?,
+                    valid_until: verified.valid_until,
+                }))
             })
         })();
         match published {
-            Ok(true) => {}
-            Ok(false) => {
+            Ok(Some(observation)) => Ok(Some(observation)),
+            Ok(None) => {
                 self.release_pin(&prepared.pin_id)?;
-                return Ok(None);
+                Ok(None)
             }
             Err(error) => {
                 if let Err(release_error) = self.release_pin(&prepared.pin_id) {
                     tracing::warn!(%release_error, "could not release eligibility preparation");
                 }
-                return Err(error);
+                Err(error)
             }
         }
-
-        let snapshot = self.execution_admission_snapshot(self.global_execution_pool_id()?)?;
-        Ok(snapshot
-            .queued
-            .iter()
-            .find(|entry| entry.unit == AdmissionUnit::Invocation(invocation))
-            .and_then(|entry| entry.eligibility_evidence)
-            .filter(|current| *current == evidence_id))
+    }
+    /// Reobserve missing assignments once before preparing the election. Only
+    /// publications made by this turn may advance its observation precondition.
+    pub(crate) fn prepare_scheduled_assignments(
+        &self,
+        pool: PoolId,
+        expected: AdmissionSnapshotToken,
+    ) -> Result<(AdmissionSnapshotToken, ScheduledAssignmentInventories), StoreError> {
+        let prepare = |token| {
+            self.read_snapshot(|conn, _| {
+                ScheduledAssignmentInventories::prepare(conn, self.config(), token)
+            })
+        };
+        let inventories = prepare(expected)?;
+        let missing: Vec<InvocationId> = inventories.missing().to_vec();
+        if missing.is_empty() {
+            return Ok((expected, inventories));
+        }
+        let snapshot = self.execution_admission_snapshot(pool)?;
+        let conflict = |current| StoreError::RevisionConflict {
+            current_revision: current,
+            expected_revision: expected.inputs,
+            command_id: None,
+        };
+        if snapshot.token != expected {
+            return Err(conflict(snapshot.source_revision));
+        }
+        let mut renewed = expected;
+        // This list is fixed by the original reader snapshot. Later arrivals
+        // and concurrent changes require their own turn.
+        for id in missing {
+            let Some(published) = self.publish_assignment_observation(id, Some(renewed))? else {
+                continue;
+            };
+            if published.source != expected.inputs {
+                return Err(conflict(published.source));
+            }
+            renewed.observations = published.observations;
+            let deadline = published.valid_until;
+            let earliest = renewed
+                .valid_until
+                .map_or(deadline, |old| old.min(deadline));
+            renewed.valid_until = Some(earliest);
+        }
+        if renewed == expected {
+            return Ok((expected, inventories));
+        }
+        let inventories = prepare(renewed)?;
+        Ok((renewed, inventories))
     }
 }
+
 
 fn assignment_pins(
     conn: &Connection,
@@ -260,6 +414,7 @@ fn assignment_pins(
                     policy_hash: row.get(6)?,
                     actor_id: row.get(7)?,
                     effects: EffectTarget {
+                        invocation,
                         run_id: row.get(8)?,
                         mission_id: row.get(9)?,
                         workflow_version_id: row.get(10)?,
@@ -302,7 +457,6 @@ pub(super) fn is_task_assignment(
         |row| row.get(0),
     )?)
 }
-
 fn read_assignment(
     store: &UnleashStore,
     invocation: InvocationId,
@@ -327,7 +481,9 @@ fn read_assignment(
         let Some(raw_limits) = bundle.get("limits") else {
             return Ok(None);
         };
-        let limits: ModelPolicyLimits = serde_json::from_value(raw_limits.clone())?;
+        let Ok(limits) = serde_json::from_value::<ModelPolicyLimits>(raw_limits.clone()) else {
+            return Ok(None);
+        };
         if limits.max_llm_calls != 0
             || limits.max_output_tokens != 0
             || limits.max_cost_microusd != 0
@@ -363,7 +519,9 @@ fn read_assignment(
         let Some(raw_profile) = effective.get("preferred_profile_ref") else {
             return Ok(None);
         };
-        let profile = serde_json::from_value(raw_profile.clone())?;
+        let Ok(profile) = serde_json::from_value::<PreferredProfileRef>(raw_profile.clone()) else {
+            return Ok(None);
+        };
         let profile_digest = pins.profile_digest.parse()?;
         if !retained_profile_is_local(conn, &daemon, project, &pins, &profile)?
             || available_artifact(read_verified_evidence_bytes_bounded(
@@ -396,6 +554,7 @@ fn read_assignment(
     })
 }
 
+
 fn available_artifact<T>(result: Result<T, StoreError>) -> Result<Option<T>, StoreError> {
     match result {
         Ok(value) => Ok(Some(value)),
@@ -419,6 +578,13 @@ fn inventory_document(
     Ok(bytes.and_then(|bytes| from_json_str_strict(std::str::from_utf8(&bytes).ok()?).ok()))
 }
 
+fn retained_effect_input<T>(result: Result<T, StoreError>) -> Result<Option<T>, StoreError> {
+    match result {
+        Err(StoreError::Protocol(_) | StoreError::InvalidArgument { .. }) => Ok(None),
+        result => available_artifact(result),
+    }
+}
+
 impl EffectTarget {
     fn documents(
         &self,
@@ -440,7 +606,7 @@ impl EffectTarget {
         ) else {
             return Ok(None);
         };
-        let plan = match load_run_manifest_bounded(
+        let Some(plan) = retained_effect_input(load_run_manifest_bounded(
             conn,
             config,
             &RunManifestTarget {
@@ -451,33 +617,30 @@ impl EffectTarget {
                 bundle_hash: plan_hash,
             },
             MAX_EFFECT_DOCUMENT_BYTES,
-        ) {
-            Err(StoreError::Protocol(_) | StoreError::InvalidArgument { .. }) => None,
-            result => available_artifact(result)?,
-        };
-        let Some(plan) = plan else {
+        ))?
+        else {
             return Ok(None);
         };
         let registry = plan.registry_versions();
-        let role_pin = RegistryLookup::Version(&self.role_version_id);
+        let role_pin = RegistryLookup::Role(&self.role_version_id);
         let Some((role, role_document)) =
-            registry_document((conn, config), &registry, ("role", project), role_pin)?
+            registry_document((conn, config), &registry, project, role_pin)?
         else {
             return Ok(None);
         };
         if !role_is_local_and_closed(&role_document, &role, project)
-            || !self.retains_role(conn, role.digest)?
+            || !self.retains_role(conn, role.publication.content_hash)?
         {
             return Ok(None);
         }
-        let Some((primary, contract)) = role_references(&role_document, bundle, project) else {
+        let Some((primary, contract)) = role_references(&role_document, bundle) else {
             return Ok(None);
         };
         let Some((skill, skill_document)) = registry_document(
             (conn, config),
             &registry,
-            ("skill", project),
-            RegistryLookup::Reference(&primary),
+            project,
+            RegistryLookup::Skill(&primary),
         )?
         else {
             return Ok(None);
@@ -485,33 +648,45 @@ impl EffectTarget {
         let Some((profile, profile_document)) = registry_document(
             (conn, config),
             &registry,
-            ("contract", project),
-            RegistryLookup::Version(&self.contract_version_id),
+            project,
+            RegistryLookup::Contract(&self.contract_version_id, &contract),
         )?
         else {
             return Ok(None);
         };
-        if profile.entry_id != contract.id
-            || profile.version != i64::from(contract.version)
-            || !skill_and_contract_are_local(
-                &skill_document,
-                &skill,
-                (&profile_document, &contract),
-                project,
-            )?
-        {
+        if !skill_and_contract_are_local(&skill_document, &skill, &profile_document, &contract)? {
+            return Ok(None);
+        }
+        let supported_slot = if let Some(executor) = skill_document.get("native_executor") {
+            *executor == json!({"kind":"json_sha256","version":1})
+                && role_document.pointer("/model_policy/required_capabilities") == Some(&json!([]))
+                && role_document.pointer("/model_policy/fallback_allowed") == Some(&json!(false))
+                && bundle.pointer("/effective_model_policy/required_capabilities")
+                    == Some(&json!([]))
+                && retained_effect_input(WorkerWorkflowTask::matches_native_effect_slot(
+                    (conn, config),
+                    self.invocation,
+                    (plan_hash, &plan),
+                    [&role.publication, &skill.publication, &profile.publication],
+                    MAX_EFFECT_DOCUMENT_BYTES,
+                ))?
+                .unwrap_or(false)
+        } else {
+            skill.publication.scope.kind == "project" && profile.publication.scope.kind == "project"
+        };
+        if !supported_slot {
             return Ok(None);
         }
         Ok(Some(RetainedEffectDocuments {
             hashes: EffectDocuments {
                 run_plan: plan_hash,
-                role: role.digest,
-                skill: skill.digest,
-                contract: profile.digest,
+                role: role.publication.content_hash,
+                skill: skill.publication.content_hash,
+                contract: profile.publication.content_hash,
             },
-            role_version: role.id,
-            skill_version: skill.id,
-            contract_version: profile.id,
+            role_version: role.publication.id,
+            skill_version: skill.publication.id,
+            contract_version: profile.publication.id,
         }))
     }
 
@@ -532,9 +707,7 @@ impl EffectTarget {
             ("skill", &documents.skill_version, hashes.skill),
             ("contract", &documents.contract_version, hashes.contract),
         ] {
-            if registry_pin(conn, (kind, project), RegistryLookup::Version(version))?
-                .is_none_or(|pin| pin.digest != hash)
-            {
+            if registry_version_pin(conn, kind, version)?.is_none_or(|digest| digest != hash) {
                 return Ok(false);
             }
         }
@@ -551,48 +724,41 @@ impl EffectTarget {
         )?)
     }
 }
-
 struct RegistryPin {
-    id: String,
     entry_id: String,
     version: i64,
-    digest: Sha256Digest,
+    publication: RegistryVersion,
 }
 
 #[derive(Clone, Copy)]
 enum RegistryLookup<'a> {
-    Version(&'a str),
-    Reference(&'a VersionRef),
+    Role(&'a str),
+    Skill(&'a VersionRef),
+    Contract(&'a str, &'a VersionRef),
 }
 
 fn registry_document(
     (conn, config): (&Connection, &StoreConfig),
     manifest: &BTreeMap<&str, Sha256Digest>,
-    (kind, project): (&str, &str),
+    project: &str,
     lookup: RegistryLookup<'_>,
 ) -> Result<Option<(RegistryPin, Value)>, StoreError> {
-    let Some(pin) = registry_pin(conn, (kind, project), lookup)? else {
+    let (kind, id, reference) = match lookup {
+        RegistryLookup::Role(id) => ("role", Some(id), None),
+        RegistryLookup::Skill(reference) => ("skill", None, Some(reference)),
+        RegistryLookup::Contract(id, reference) => ("contract", Some(id), Some(reference)),
+    };
+    let project_scope = RegistryScope {
+        kind: "project".to_owned(),
+        owner_id: Some(project.to_owned()),
+    };
+    let Some(scope) = reference.map_or(Some(&project_scope), |r| r.scope.as_ref()) else {
         return Ok(None);
     };
-    if manifest.get(pin.id.as_str()) != Some(&pin.digest) {
-        return Ok(None);
-    }
-    let Some(document) = inventory_document(conn, config, pin.digest)? else {
-        return Ok(None);
-    };
-    Ok(Some((pin, document)))
-}
-
-fn registry_pin(
-    conn: &Connection,
-    (kind, project): (&str, &str),
-    lookup: RegistryLookup<'_>,
-) -> Result<Option<RegistryPin>, StoreError> {
-    let (id, entry, version) = match lookup {
-        RegistryLookup::Version(id) => (Some(id), None, None),
-        RegistryLookup::Reference(reference) => {
-            (None, Some(reference.id.as_str()), Some(reference.version))
-        }
+    let owner = match (scope.kind.as_str(), scope.owner_id.as_deref()) {
+        ("project", Some(owner)) if owner == project => owner,
+        ("global", None) => "global",
+        _ => return Ok(None),
     };
     let row: Option<(String, String, i64, String)> = conn
         .query_row(
@@ -600,16 +766,23 @@ fn registry_pin(
                FROM registry_versions v
                JOIN registry_entries e USING(entry_kind,scope_kind,scope_owner_key,entry_id)
                JOIN object_records o ON o.object_hash=v.content_hash AND o.state='live'
-              WHERE v.entry_kind=?1 AND v.scope_kind='project' AND v.scope_owner_key=?2
+              WHERE v.entry_kind=?1 AND v.scope_kind=?2 AND v.scope_owner_key=?3
                 AND v.schema_version=1 AND v.publication_state IN ('published','deprecated')
                 AND e.state='active'
-                AND (?3 IS NULL OR v.registry_version_id=?3)
-                AND (?4 IS NULL OR (v.entry_id=?4 AND v.version=?5))
+                AND (?4 IS NULL OR v.registry_version_id=?4)
+                AND (?5 IS NULL OR (v.entry_id=?5 AND v.version=?6))
                 AND (SELECT COUNT(*)=1 AND MAX(r.object_hash)=v.content_hash
                        FROM object_references r WHERE r.owner_kind='registry_version'
                         AND r.owner_id=v.registry_version_id AND r.source_field='content_hash'
                         AND r.state='live')",
-            params![kind, project, id, entry, version],
+            params![
+                kind,
+                scope.kind,
+                owner,
+                id,
+                reference.map(|r| r.id.as_str()),
+                reference.map(|r| r.version),
+            ],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()?;
@@ -619,25 +792,53 @@ fn registry_pin(
     let Ok(digest) = digest.parse() else {
         return Ok(None);
     };
-    Ok(Some(RegistryPin {
-        id,
-        entry_id,
-        version,
-        digest,
-    }))
+    if manifest.get(id.as_str()) != Some(&digest) {
+        return Ok(None);
+    }
+    let Some(document) = inventory_document(conn, config, digest)? else {
+        return Ok(None);
+    };
+    Ok(Some((
+        RegistryPin {
+            entry_id,
+            version,
+            publication: RegistryVersion {
+                id,
+                content_hash: digest,
+                scope: scope.clone(),
+            },
+        },
+        document,
+    )))
 }
 
-fn project_reference(document: &Value, project: &str) -> Option<VersionRef> {
-    let reference: VersionRef = serde_json::from_value(document.clone()).ok()?;
-    let scope = reference.scope.as_ref()?;
-    (scope.kind == "project" && scope.owner_id.as_deref() == Some(project)).then_some(reference)
+/// Current content hash of one retained registry version, whatever the scope of its entry.
+fn registry_version_pin(
+    conn: &Connection,
+    kind: &str,
+    version: &str,
+) -> Result<Option<Sha256Digest>, StoreError> {
+    let hash: Option<String> = conn
+        .query_row(
+            "SELECT v.content_hash
+               FROM registry_versions v
+               JOIN registry_entries e USING(entry_kind,scope_kind,scope_owner_key,entry_id)
+               JOIN object_records o ON o.object_hash=v.content_hash AND o.state='live'
+              WHERE v.entry_kind=?1 AND v.registry_version_id=?2 AND v.schema_version=1
+                AND v.publication_state IN ('published','deprecated') AND e.state='active'
+                AND (SELECT COUNT(*)=1 AND MAX(r.object_hash)=v.content_hash
+                       FROM object_references r WHERE r.owner_kind='registry_version'
+                        AND r.owner_id=v.registry_version_id AND r.source_field='content_hash'
+                        AND r.state='live')",
+            params![kind, version],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(hash.and_then(|hash| hash.parse().ok()))
 }
 
-fn role_references(
-    role: &Value,
-    bundle: &Value,
-    project: &str,
-) -> Option<(VersionRef, VersionRef)> {
+
+fn role_references(role: &Value, bundle: &Value) -> Option<(VersionRef, VersionRef)> {
     let entry_skill = role.get("entry_skill")?;
     let [only_skill] = array_field(role, "skills")? else {
         return None;
@@ -645,12 +846,13 @@ fn role_references(
     let [contract] = array_field(role, "contracts")? else {
         return None;
     };
-    let primary = project_reference(entry_skill, project)?;
-    let contract = project_reference(contract, project)?;
+    let primary = VersionRef::deserialize(entry_skill).ok()?;
+    let scope = primary.scope.as_ref()?;
+    let contract = VersionRef::deserialize(contract).ok()?;
     let skill_ref = json!({
         "skill_id": primary.id,
         "skill_version": primary.version,
-        "skill_scope": primary.scope,
+        "skill_scope": {"kind": scope.kind, "owner_id": scope.owner_id},
     });
     (only_skill == entry_skill
         && bundle.pointer("/model_selection_binding/skill_ref") == Some(&skill_ref))
@@ -707,50 +909,96 @@ fn role_is_local_and_closed(role: &Value, pin: &RegistryPin, project: &str) -> b
                 "assignment_required": true, "paths_mode": "explicit", "worktree_required": false,
             }))
 }
-
 fn skill_and_contract_are_local(
     skill: &Value,
     pin: &RegistryPin,
-    (profile, reference): (&Value, &VersionRef),
-    project: &str,
+    profile: &Value,
+    reference: &VersionRef,
 ) -> Result<bool, StoreError> {
-    let entry = match EntrySkillContract::parse(skill) {
-        Ok(entry) => entry,
-        Err(StoreError::InvalidArgument { .. }) => return Ok(false),
-        Err(error) => return Err(error),
+    let executor = skill.get("native_executor");
+    let catalogue_version = match (
+        skill.get("schema_version").and_then(Value::as_str),
+    // REQ-SKILL-005 / REQ-WF-001: a model-driven entry skill is the retained object of the
+    // published R7 contract; the embedded schema closes its shape.
+    if executor.is_none() {
+        let entry = match EntrySkillContract::parse(skill) {
+            Ok(entry) => entry,
+            Err(StoreError::InvalidArgument { .. }) => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        if entry.contract_id != reference.id || entry.version != i64::from(reference.version) {
+            return Ok(false);
+        }
+    }
+
+        executor,
+    ) {
+        (Some("unleash.skill.v1"), None) => 1,
+        (Some("unleash.skill.v2"), Some(_)) => 2,
+        _ => return Ok(false),
     };
-    if skill.get("skill_id").and_then(Value::as_str) != Some(pin.entry_id.as_str())
+    let scope = &pin.publication.scope;
+    if !only_fields(
+        skill,
+        &[
+            "schema_version",
+            "skill_id",
+            "version",
+            "name",
+            "description",
+            "scope",
+            "instructions",
+            "native_executor",
+            "input_schema",
+            "output_schema",
+            "requested_capabilities",
+            "tools",
+            "resources",
+            "acl",
+            "evaluation_policy",
+            "contract",
+            "contract_profile",
+            "provenance",
+        ],
+    ) || !is_supported_skill_format(skill)
+        || skill.get("skill_id").and_then(Value::as_str) != Some(pin.entry_id.as_str())
         || skill.get("version").and_then(Value::as_i64) != Some(pin.version)
-        || skill.get("scope") != Some(&json!({"kind":"project","owner_id":project}))
+        || skill.get("scope") != Some(&json!({"kind":scope.kind,"owner_id":scope.owner_id}))
         || !matches!(array_field(skill, "requested_capabilities"), Some([]))
         || !matches!(array_field(skill, "tools"), Some([]))
         || !matches!(array_field(skill, "resources"), Some([]))
         || skill.get("acl") != Some(&json!({"read_scopes":["project"],"requested_grants":[]}))
         || skill.get("evaluation_policy")
             != Some(&json!({"required_checks":["schema"],"judge_policy":"none"}))
-        || entry.contract_id != reference.id
-        || entry.version != i64::from(reference.version)
+        || skill.get("contract_profile").is_some_and(|legacy| {
+            executor.is_some() || VersionRef::deserialize(legacy).ok().as_ref() != Some(reference)
+        })
     {
         return Ok(false);
     }
-    let Some([rule]) = skill
-        .get("contract")
-        .and_then(|contract| array_field(contract, "rules"))
-    else {
+    let Some(contract) = skill.get("contract") else {
         return Ok(false);
     };
-    let Some(rule_id) = rule
-        .get("id")
-        .and_then(Value::as_str)
-        .filter(|id| !id.is_empty())
-    else {
+    if !only_fields(contract, &["contract_id", "version", "rules"])
+        || contract.get("contract_id").and_then(Value::as_str) != Some(reference.id.as_str())
+        || contract.get("version").and_then(Value::as_u64) != Some(u64::from(reference.version))
+    {
+        return Ok(false);
+    }
+    let (Some(rules), Some(required)) = (
+        array_field(contract, "rules"),
+        array_field(profile, "required_rules"),
+    ) else {
         return Ok(false);
     };
     let (Some(input), Some(output)) = (skill.get("input_schema"), skill.get("output_schema"))
     else {
         return Ok(false);
     };
-    if !local_schema_rule(rule) || !input.is_object() || !output.is_object() {
+    if !input.is_object()
+        || !output.is_object()
+        || !schema_rule_pins_match(rules, required, executor.is_some())?
+    {
         return Ok(false);
     }
     Ok(*profile
@@ -762,13 +1010,63 @@ fn skill_and_contract_are_local(
             "allowed_extension_validators": [],
             "input_schema_sha256": canonical_sha256(input)?.hex(),
             "output_schema_sha256": canonical_sha256(output)?.hex(),
-            "required_rules": [{"id": rule_id, "sha256": canonical_sha256(rule)?.hex()}],
+            "required_rules": required,
             "execution_versions": {
                 "compiler": {"id":"workflow-compiler","version":1},
                 "evaluator": {"id":"contract-evaluator","version":1},
-                "validator_catalog": {"id":"validator-catalog","version":1},
+                "validator_catalog": {"id":"validator-catalog","version":catalogue_version},
             }
         }))
+}
+fn schema_rule_pins_match(
+    rules: &[Value],
+    required: &[Value],
+    native: bool,
+) -> Result<bool, StoreError> {
+    if !(1..=128).contains(&rules.len())
+        || rules.len() != required.len()
+        || (!native && rules.len() != 1)
+    {
+        return Ok(false);
+    }
+    let mut digests = BTreeMap::new();
+    for rule in rules {
+        let Some(id) = rule.get("id").and_then(Value::as_str) else {
+            return Ok(false);
+        };
+        if id.is_empty() || !local_schema_rule(rule) {
+            return Ok(false);
+        }
+        if native
+            && (!is_workflow_identifier(id)
+                || rule.get("severity").and_then(Value::as_str) != Some("required")
+                || !matches!(
+                    (
+                        rule.get("phase").and_then(Value::as_str),
+                        rule.pointer("/parameters/target").and_then(Value::as_str),
+                    ),
+                    (Some("input"), Some("input")) | (Some("completion"), Some("output"))
+                ))
+        {
+            return Ok(false);
+        }
+        if digests.insert(id, canonical_sha256(rule)?.hex()).is_some() {
+            return Ok(false);
+        }
+    }
+    // The compiler pins a set of exact rules. A duplicate or missing pin cannot consume it.
+    for pin in required {
+        let Some(id) = pin.get("id").and_then(Value::as_str) else {
+            return Ok(false);
+        };
+        let Some(sha256) = digests.remove(id) else {
+            return Ok(false);
+        };
+        if *pin != json!({"id":id,"sha256":sha256}) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn local_schema_rule(rule: &Value) -> bool {
@@ -874,13 +1172,19 @@ fn retained_observation_digest(
         .optional()?;
     Ok(proof.and_then(|hash| hash.parse().ok()))
 }
-
-struct PreparedInventory {
-    evidence: Uuid,
+struct VerifiedInventory {
     digest: Sha256Digest,
     target: EffectTarget,
     project: String,
     documents: RetainedEffectDocuments,
+}
+
+/// One observed assignment as read by the preparation of a scheduling turn.
+struct PreparedInventory {
+    evidence: Uuid,
+    digest: Option<Sha256Digest>,
+    /// Set only when the retained observation carries the verified effect documents.
+    inventory: Option<VerifiedInventory>,
 }
 
 /// Inventory declarations read from the retained observations of a scheduling turn.
@@ -890,8 +1194,10 @@ pub(crate) struct ScheduledAssignmentInventories {
     pub(super) public_source: Revision,
     public_observations: Revision,
     prepared_at: TimestampMs,
-    observations: BTreeMap<InvocationId, Option<PreparedInventory>>,
+    observations: BTreeMap<InvocationId, PreparedInventory>,
+    missing: Vec<InvocationId>,
 }
+
 
 fn require_public_revisions(
     conn: &Connection,
@@ -909,6 +1215,26 @@ fn require_public_revisions(
     Ok(())
 }
 
+fn require_turn_inputs(
+    conn: &Connection,
+    expected: AdmissionSnapshotToken,
+) -> Result<DaemonStateRow, StoreError> {
+    let daemon = read_daemon_state_conn(conn)?;
+    check_lineage(
+        &daemon,
+        expected.authority_generation,
+        expected.daemon_epoch,
+    )?;
+    let source = revision(conn)?;
+    if source != expected.inputs || observation_revision(conn)? != expected.observations {
+        return Err(StoreError::RevisionConflict {
+            current_revision: source,
+            expected_revision: expected.inputs,
+            command_id: None,
+        });
+    }
+    Ok(daemon)
+}
 impl ScheduledAssignmentInventories {
     /// Read and verify the retained observations and their current effect documents.
     pub(crate) fn prepare(
@@ -916,13 +1242,7 @@ impl ScheduledAssignmentInventories {
         config: &StoreConfig,
         expected: AdmissionSnapshotToken,
     ) -> Result<Self, StoreError> {
-        let daemon = read_daemon_state_conn(conn)?;
-        check_lineage(
-            &daemon,
-            expected.authority_generation,
-            expected.daemon_epoch,
-        )?;
-        require_public_revisions(conn, expected.inputs, expected.observations)?;
+        let daemon = require_turn_inputs(conn, expected)?;
         Self::read_observations(
             conn,
             config,
@@ -944,6 +1264,11 @@ impl ScheduledAssignmentInventories {
         Self::read_observations(conn, config, &daemon, source, observations)
     }
 
+    /// Queued assignments of the turn that have no current observation.
+    pub(crate) fn missing(&self) -> &[InvocationId] {
+        &self.missing
+    }
+
     fn read_observations(
         conn: &Connection,
         config: &StoreConfig,
@@ -958,21 +1283,31 @@ impl ScheduledAssignmentInventories {
         )?;
         let mut rows = statement.query([])?;
         let mut inventories = BTreeMap::new();
+        let mut missing = Vec::new();
         while let Some(row) = rows.next()? {
             let invocation: InvocationId = row.get::<_, String>(0)?.parse()?;
             let unit = AdmissionUnit::Invocation(invocation);
             let unit_revision = Revision::new(unsigned(row.get(1)?)?);
             let binding = eligibility_binding(unit, unit_revision, daemon, source);
             let Some(current) = current_eligibility(conn, &binding, now)? else {
+                missing.push(invocation);
                 continue;
             };
-            let inventory = match retained_observation_digest(conn, current.evidence, &binding)? {
+            let digest = retained_observation_digest(conn, current.evidence, &binding)?;
+            let inventory = match digest {
                 Some(hash) => {
                     observed_inventory(conn, config, daemon, invocation, current.evidence, hash)?
                 }
                 None => None,
             };
-            inventories.insert(invocation, inventory);
+            inventories.insert(
+                invocation,
+                PreparedInventory {
+                    evidence: current.evidence,
+                    digest,
+                    inventory,
+                },
+            );
         }
         Ok(Self {
             authority_generation: daemon.authority_generation,
@@ -981,6 +1316,7 @@ impl ScheduledAssignmentInventories {
             public_observations,
             prepared_at: now,
             observations: inventories,
+            missing,
         })
     }
 
@@ -1003,6 +1339,38 @@ impl ScheduledAssignmentInventories {
             ));
         }
         Ok(())
+    }
+
+    /// Scheduled turn: an observed assignment whose retained observation changed since the
+    /// preparation of the turn refuses the turn instead of silently leaving the ranking.
+    pub(super) fn apply_scheduled(
+        &self,
+        tx: &Transaction<'_>,
+        daemon: &DaemonStateRow,
+        now: TimestampMs,
+        snapshot: &mut ExecutionAdmissionSnapshot,
+    ) -> Result<bool, StoreError> {
+        for candidate in &snapshot.queued {
+            let (AdmissionUnit::Invocation(invocation), Some(evidence)) =
+                (candidate.unit, candidate.eligibility_evidence)
+            else {
+                continue;
+            };
+            let Some(prepared) = self.observations.get(&invocation) else {
+                continue;
+            };
+            let binding = eligibility_binding(
+                candidate.unit,
+                candidate.revision,
+                daemon,
+                self.public_source,
+            );
+            let digest = retained_observation_digest(tx, evidence, &binding)?;
+            if prepared.evidence != evidence || prepared.digest != digest {
+                return Err(unavailable_inventory());
+            }
+        }
+        self.apply(tx, daemon, now, snapshot)
     }
 
     /// Filter the policy and fairness view together after the raw token matches.
@@ -1028,8 +1396,8 @@ impl ScheduledAssignmentInventories {
             let Some(prepared) = self.observations.get(&invocation) else {
                 continue;
             };
-            if let Some(inventory) = prepared
-                && inventory.evidence == evidence
+            if let Some(inventory) = &prepared.inventory
+                && prepared.evidence == evidence
                 && retained_observation_digest(
                     tx,
                     evidence,
@@ -1040,11 +1408,9 @@ impl ScheduledAssignmentInventories {
                         self.public_source,
                     ),
                 )? == Some(inventory.digest)
-                && inventory.target.retains_documents(
-                    tx,
-                    &inventory.project,
-                    &inventory.documents,
-                )?
+                && inventory
+                    .target
+                    .retains_documents(tx, &inventory.project, &inventory.documents)?
             {
                 continue;
             }
@@ -1065,9 +1431,9 @@ fn observed_inventory(
     config: &StoreConfig,
     daemon: &DaemonStateRow,
     invocation: InvocationId,
-    evidence: Uuid,
+    _evidence: Uuid,
     digest: Sha256Digest,
-) -> Result<Option<PreparedInventory>, StoreError> {
+) -> Result<Option<VerifiedInventory>, StoreError> {
     let Some(document) = inventory_document(conn, config, digest)? else {
         return Ok(None);
     };
@@ -1097,13 +1463,44 @@ fn observed_inventory(
     else {
         return Ok(None);
     };
-    Ok((documents.hashes == effects).then_some(PreparedInventory {
-        evidence,
+    Ok((documents.hashes == effects).then_some(VerifiedInventory {
         digest,
         target: pins.effects,
         project: pins.project_id,
         documents,
     }))
+}
+
+
+fn observed_effect_documents(
+    conn: &Connection,
+    config: &StoreConfig,
+    daemon: &DaemonStateRow,
+    invocation: InvocationId,
+    digest: Sha256Digest,
+) -> Result<Option<(RunId, EffectDocuments)>, StoreError> {
+    let Some(document) = inventory_document(conn, config, digest)? else {
+        return Ok(None);
+    };
+    let Some(effects) = document
+        .get("effect_documents")
+        .and_then(|value| EffectDocuments::deserialize(value).ok())
+    else {
+        return Ok(None);
+    };
+    let Some(pins) = assignment_pins(conn, daemon, invocation)? else {
+        return Ok(None);
+    };
+    let expected = pins.observation(
+        (daemon.authority_generation, daemon.daemon_epoch),
+        invocation,
+        Some(&effects),
+    );
+    if document != expected || pins.effects.plan_hash.parse().ok() != Some(effects.run_plan) {
+        return Ok(None);
+    }
+    let run = pins.effects.run_id.parse().ok();
+    Ok(run.map(|run| (run, effects)))
 }
 
 pub(super) fn require_budget_evidence(
@@ -1323,5 +1720,63 @@ impl VerifiedAssignment {
             }
             Err(error) => Err(error),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::schema_rule_pins_match;
+    use crate::StoreError;
+    use serde_json::{Value, json};
+    use unleash_protocol::canonical_sha256;
+
+    fn rule(id: &str, phase: &str, target: &str, severity: &str) -> Value {
+        json!({
+            "id":id, "validator":"json_schema", "phase":phase, "severity":severity,
+            "on_unknown":"block", "parameters":{"target":target},
+        })
+    }
+
+    fn pin(rule: &Value) -> Result<Value, StoreError> {
+        Ok(json!({"id":rule.get("id"),"sha256":canonical_sha256(rule)?.hex()}))
+    }
+
+    #[test]
+    fn t_f005_001_rejects_unsupported_native_schema_rules_and_pins() -> Result<(), StoreError> {
+        for invalid in [
+            rule("check", "input", "output", "required"),
+            rule("check", "completion", "input", "required"),
+            rule("check", "post_action", "output", "required"),
+            rule("check", "input", "input", "informational"),
+            rule("bad id", "completion", "output", "required"),
+        ] {
+            let required = [pin(&invalid)?];
+            assert!(!schema_rule_pins_match(&[invalid], &required, true)?);
+        }
+        let input = rule("input-shape", "input", "input", "required");
+        let output = rule("output-shape", "completion", "output", "required");
+        let repeated_id = rule("input-shape", "completion", "output", "required");
+        let input_pin = pin(&input)?;
+        let repeated_pin = pin(&repeated_id)?;
+        let duplicate_rules = [input.clone(), repeated_id];
+        let duplicate_pins = [input_pin.clone(), repeated_pin];
+        assert!(!schema_rule_pins_match(
+            &duplicate_rules,
+            &duplicate_pins,
+            true
+        )?);
+        let wrong_digest = json!({"id":"output-shape", "sha256":canonical_sha256(&input)?.hex()});
+        let valid = [input, output];
+        assert!(!schema_rule_pins_match(
+            &valid,
+            &[input_pin.clone(), wrong_digest],
+            true
+        )?);
+        assert!(!schema_rule_pins_match(
+            &valid,
+            &[input_pin.clone(), input_pin],
+            true
+        )?);
+        Ok(())
     }
 }

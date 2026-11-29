@@ -11,6 +11,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
+#[cfg(all(test, feature = "mysql"))]
+use tokio::sync::MutexGuard;
 use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore, mpsc, oneshot, watch};
 use unleash_browser::LocalInventorySearchPaths;
 use unleash_domain::{
@@ -18,17 +20,23 @@ use unleash_domain::{
     MissionId, MissionState, OperationId, ProjectId, Revision, Sequence, StreamId, TimestampMs,
     transition_mission_state,
 };
+use unleash_harness::contract::{
+    SchemaCheck, SchemaRuleError, SchemaVerdict, evaluate_schema_rule,
+};
 use unleash_platform::verify_same_uid_peer;
 use unleash_protocol::{
     CommandEnvelope, ErrorCode, EventCausationKind, EventCursor, EventEnvelope, HelloRequest,
     HelloResponse, IpcError, MAX_FRAME_BYTES, PROTOCOL_VERSION_V1, ProtocolError, ProtocolVersion,
     QueryEnvelope, QueryResponse, ReasonCode, ReceiptState, RetryClass, Sensitivity,
-    SubscribeEventsRequest, from_json_str_strict, parse_json_value_strict,
+    SubscribeEventsRequest, canonical_sha256, from_json_str_strict, parse_json_value_strict,
 };
+#[cfg(all(test, feature = "mysql"))]
+use unleash_store::mysql::MySqlProjectStore;
 use unleash_store::{
     AggregateKind, AlertSeverity, CallerAuthority, CallerRole, CommandMutation,
     CommitCommandRequest, CommitOutcome, EventAppendSpec, NewAlertSpec, ReadEventsOutcome,
-    ReceiptInspectionOutcome, StoreError, UnleashStore,
+    ReceiptInspectionOutcome, StoreError, UnleashStore, WorkflowEntryContract,
+    WorkflowEntryRulePass,
 };
 use uuid::Uuid;
 
@@ -43,6 +51,7 @@ use crate::error::{
 };
 use crate::executors::DrainReport;
 use crate::subscriptions::{SubscriptionHub, run_subscription_stream};
+use crate::workflow_validation_catalogue::{local_contract_rules, matches_local_contract_profile};
 
 const SUGGESTED_SEGMENT_BYTES: u32 = 1_048_576;
 const IDEMPOTENCY_RETENTION_SECONDS: u64 = 7 * 86_400;
@@ -57,6 +66,123 @@ pub(crate) struct StopRequest {
     pub(crate) ack: Option<oneshot::Sender<Result<DrainReport, DaemonError>>>,
 }
 
+pub(crate) struct SocketAccess {
+    verifier: Arc<dyn AuthVerifierPort>,
+    permits: Arc<Semaphore>,
+    accepting: AtomicBool,
+    shutdown: Notify,
+}
+
+impl SocketAccess {
+    pub(crate) fn new(verifier: Arc<dyn AuthVerifierPort>, max_connections: usize) -> Self {
+        Self {
+            verifier,
+            permits: Arc::new(Semaphore::new(max_connections.max(1))),
+            accepting: AtomicBool::new(true),
+            shutdown: Notify::new(),
+        }
+    }
+
+    pub(crate) fn is_accepting(&self) -> bool {
+        self.accepting.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn stop_accepting(&self) {
+        self.accepting.store(false, Ordering::Release);
+        self.shutdown.notify_waiters();
+    }
+}
+
+#[cfg(all(test, feature = "mysql"))]
+pub(crate) struct MySqlSocketState {
+    pub(crate) access: SocketAccess,
+    pub(crate) ready: unleash_store::DaemonStateRow,
+    pub(crate) mode: Arc<RwLock<DaemonMode>>,
+    pub(crate) store: AsyncMutex<MySqlProjectStore>,
+    pub(crate) post_commit_hook: Option<Arc<dyn PostCommitHook>>,
+    pub(crate) in_flight_mutations: Semaphore,
+    pub(crate) subscriptions: Arc<SubscriptionHub>,
+    pub(crate) subscriber_write_timeout: Duration,
+}
+
+#[cfg(all(test, feature = "mysql"))]
+impl MySqlSocketState {
+    /// A closed socket ends the queue wait. The deadline bounds contention before admission.
+    ///
+    /// # Errors
+    /// Returns `BACKPRESSURE` when waiting for the writer exceeds the Store timeout.
+    ///
+    /// # Cancellation
+    /// Dropping this future leaves the queue. The returned guard belongs to the admitted task.
+    pub(crate) async fn wait_for_store(
+        &self,
+    ) -> Result<Option<MutexGuard<'_, MySqlProjectStore>>, IpcError> {
+        let result = tokio::select! {
+            biased;
+            () = wait_for_shutdown(&self.access.accepting, &self.access.shutdown) => return Ok(None),
+            () = tokio::time::sleep(unleash_store::DEFAULT_READ_TIMEOUT) => Err(IpcError::from_reason(
+                ReasonCode::Backpressure,
+                "Délai d'attente d'accès au Store MySQL dépassé",
+            )),
+            guard = self.store.lock() => Ok(guard),
+        };
+        // Closure can race with a ready mutex. The last check is the admission point.
+        if self.access.is_accepting() {
+            result.map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub(crate) async fn store_for_request(
+        &self,
+    ) -> Result<MutexGuard<'_, MySqlProjectStore>, IpcError> {
+        self.wait_for_store().await?.ok_or_else(|| {
+            IpcError::new(
+                ErrorCode::ResourceBusy,
+                None,
+                "Arrêt du daemon en cours",
+                RetryClass::Never,
+            )
+        })
+    }
+}
+
+#[derive(Clone)]
+pub(crate) enum SocketBackend {
+    Sqlite(Arc<DaemonRuntimeState>),
+    #[cfg(all(test, feature = "mysql"))]
+    MySql(Arc<MySqlSocketState>),
+}
+
+impl SocketBackend {
+    fn access(&self) -> &SocketAccess {
+        match self {
+            Self::Sqlite(state) => &state.access,
+            #[cfg(all(test, feature = "mysql"))]
+            Self::MySql(state) => &state.access,
+        }
+    }
+
+    fn identity(&self) -> (AuthorityGeneration, DaemonEpoch, DaemonInstanceId, StreamId) {
+        match self {
+            Self::Sqlite(state) => (
+                state.authority_generation,
+                state.daemon_epoch,
+                state.daemon_instance_id,
+                state.stream_id,
+            ),
+            #[cfg(all(test, feature = "mysql"))]
+            Self::MySql(state) => (
+                state.ready.authority_generation,
+                state.ready.daemon_epoch,
+                state.ready.daemon_instance_id,
+                state.ready.stream_id,
+            ),
+        }
+    }
+}
+
 /// État d'exécution partagé entre la boucle d'acceptation IPC et les connexions clientes.
 pub(crate) struct DaemonRuntimeState {
     pub(crate) rendezvous_dir: std::path::PathBuf,
@@ -66,6 +192,7 @@ pub(crate) struct DaemonRuntimeState {
     pub(crate) invocation_workers: crate::managed_workers::ManagedWorkers,
     pub(crate) provider_service_hosts:
         crate::provider_service_evaluation::ManagedProviderServiceHosts,
+    pub(crate) native_scheduler_wake: Option<Arc<Notify>>,
     pub(crate) store: Arc<UnleashStore>,
     pub(crate) authority_generation: AuthorityGeneration,
     pub(crate) daemon_epoch: DaemonEpoch,
@@ -73,15 +200,12 @@ pub(crate) struct DaemonRuntimeState {
     pub(crate) stream_id: StreamId,
     pub(crate) mode: Arc<RwLock<DaemonMode>>,
     pub(crate) browser_search_paths: LocalInventorySearchPaths,
-    pub(crate) auth_verifier: Arc<dyn AuthVerifierPort>,
+    pub(crate) access: SocketAccess,
     pub(crate) post_commit_hook: Option<Arc<dyn PostCommitHook>>,
     pub(crate) subscriptions: Arc<SubscriptionHub>,
     pub(crate) last_published_seq: AsyncMutex<Option<(StreamId, u64)>>,
     pub(crate) subscriber_write_timeout: Duration,
     pub(crate) in_flight_mutations: Arc<Semaphore>,
-    pub(crate) conn_permits: Arc<Semaphore>,
-    pub(crate) accepting: AtomicBool,
-    pub(crate) shutdown_notify: Arc<Notify>,
     pub(crate) drain_started_tx: watch::Sender<bool>,
     pub(crate) stop_tx: mpsc::Sender<StopRequest>,
 }
@@ -106,42 +230,48 @@ impl DaemonRuntimeState {
         self.drain_started_tx.subscribe()
     }
 
+    pub(crate) fn wake_native_scheduler(&self) {
+        if let Some(wake) = &self.native_scheduler_wake {
+            wake.notify_one();
+        }
+    }
+
     pub(crate) fn is_accepting(&self) -> bool {
-        self.accepting.load(Ordering::Acquire)
+        self.access.is_accepting()
     }
 
     pub(crate) fn stop_accepting(&self) {
-        self.accepting.store(false, Ordering::Release);
-        self.shutdown_notify.notify_waiters();
+        self.access.stop_accepting();
     }
 }
 
 /// Lance la boucle d'acceptation sur `listener` jusqu'au signal d'arrêt et retourne les handles des tâches.
 pub(crate) fn spawn_accept_loop(
     listener: UnixListener,
-    state: Arc<DaemonRuntimeState>,
+    backend: SocketBackend,
     active_conns: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        let access = backend.access();
         loop {
-            if !state.is_accepting() {
+            if !access.is_accepting() {
                 break;
             }
             tokio::select! {
                 biased;
-                () = wait_for_shutdown(&state.accepting, &state.shutdown_notify) => {
-                    if !state.is_accepting() {
+                () = wait_for_shutdown(&access.accepting, &access.shutdown) => {
+                    if !access.is_accepting() {
                         break;
                     }
                 }
                 accept_res = listener.accept() => {
                     match accept_res {
                         Ok((stream, _addr)) => {
-                            if !state.is_accepting() {
+                            if !access.is_accepting() {
                                 drop(stream);
                                 break;
                             }
-                            let Ok(permit) = Arc::clone(&state.conn_permits).try_acquire_owned() else {
+                            let Ok(permit) = Arc::clone(&access.permits).try_acquire_owned() else {
                                 let mut s = stream;
                                 let busy = IpcError::from_reason(
                                     ReasonCode::Backpressure,
@@ -150,15 +280,15 @@ pub(crate) fn spawn_accept_loop(
                                 let _ = write_json_frame_timeout(&mut s, &busy, RESPONSE_WRITE_TIMEOUT).await;
                                 continue;
                             };
-                            let st = Arc::clone(&state);
+                            let client_backend = backend.clone();
                             let task = tokio::spawn(async move {
                                 let _permit = permit;
-                                handle_client_connection(s_from(stream), st).await;
+                                handle_client_connection(stream, client_backend).await;
                             });
                             prune_and_push_handle(&active_conns, task);
                         }
                         Err(err) => {
-                            if !state.is_accepting() {
+                            if !access.is_accepting() {
                                 break;
                             }
                             tracing::warn!(error = %err, "Erreur accept() IPC Unix");
@@ -170,10 +300,6 @@ pub(crate) fn spawn_accept_loop(
     })
 }
 
-const fn s_from(s: UnixStream) -> UnixStream {
-    s
-}
-
 fn prune_and_push_handle(
     handles: &Mutex<Vec<tokio::task::JoinHandle<()>>>,
     task: tokio::task::JoinHandle<()>,
@@ -183,15 +309,15 @@ fn prune_and_push_handle(
     guard.push(task);
 }
 
-async fn handle_client_connection(mut stream: UnixStream, state: Arc<DaemonRuntimeState>) {
-    let Some(session) = perform_hello_handshake(&mut stream, &state).await else {
+async fn handle_client_connection(mut stream: UnixStream, backend: SocketBackend) {
+    let Some(session) = perform_hello_handshake(&mut stream, &backend).await else {
         return;
     };
 
+    let access = backend.access();
     loop {
         let frame =
-            match read_frame_until_shutdown(&mut stream, &state.accepting, &state.shutdown_notify)
-                .await
+            match read_frame_until_shutdown(&mut stream, &access.accepting, &access.shutdown).await
             {
                 Ok(Some(bytes)) => bytes,
                 Ok(None) => break,
@@ -202,7 +328,7 @@ async fn handle_client_connection(mut stream: UnixStream, state: Arc<DaemonRunti
                 }
             };
 
-        if !dispatch_incoming_frame(&mut stream, &state, &session, &frame).await {
+        if !dispatch_incoming_frame(&mut stream, &backend, &session, &frame).await {
             return;
         }
     }
@@ -236,7 +362,7 @@ async fn wait_for_shutdown(accepting: &AtomicBool, shutdown: &Notify) {
 
 async fn perform_hello_handshake(
     stream: &mut UnixStream,
-    state: &Arc<DaemonRuntimeState>,
+    backend: &SocketBackend,
 ) -> Option<AuthenticatedSession> {
     let peer_creds = match verify_same_uid_peer(&*stream) {
         Ok(creds) => creds,
@@ -267,8 +393,9 @@ async fn perform_hello_handshake(
         }
     };
 
-    let session = match state
-        .auth_verifier
+    let session = match backend
+        .access()
+        .verifier
         .authenticate_peer(peer_creds, &hello_req)
     {
         Ok(s) => s,
@@ -278,16 +405,31 @@ async fn perform_hello_handshake(
         }
     };
 
+    let (authority_generation, daemon_epoch, daemon_instance_id, stream_id) = backend.identity();
+    let capabilities = match backend {
+        SocketBackend::Sqlite(_) => session_capability_labels(&session),
+        #[cfg(all(test, feature = "mysql"))]
+        SocketBackend::MySql(_) => {
+            let mut granted = session_capability_labels(&session);
+            granted.retain(|cap| {
+                matches!(
+                    cap.as_str(),
+                    "administer" | "manage_projects" | "query_state"
+                )
+            });
+            granted
+        }
+    };
     let resp = HelloResponse {
         protocol_version: ProtocolVersion,
-        authority_generation: state.authority_generation,
-        daemon_epoch: state.daemon_epoch,
-        daemon_instance_id: state.daemon_instance_id,
-        stream_id: state.stream_id,
+        authority_generation,
+        daemon_epoch,
+        daemon_instance_id,
+        stream_id,
         max_frame_bytes: u32::try_from(MAX_FRAME_BYTES).unwrap_or(u32::MAX),
         suggested_segment_bytes: SUGGESTED_SEGMENT_BYTES,
         idempotency_retention_seconds: IDEMPOTENCY_RETENTION_SECONDS,
-        capabilities: session_capability_labels(&session),
+        capabilities,
     };
     if write_json_frame_timeout(stream, &resp, HANDSHAKE_IO_TIMEOUT)
         .await
@@ -302,7 +444,7 @@ async fn perform_hello_handshake(
 /// Retourne `true` si la connexion reste ouverte après traitement de la trame.
 async fn dispatch_incoming_frame(
     stream: &mut UnixStream,
-    state: &Arc<DaemonRuntimeState>,
+    backend: &SocketBackend,
     session: &AuthenticatedSession,
     frame: &[u8],
 ) -> bool {
@@ -351,7 +493,15 @@ async fn dispatch_incoming_frame(
 
     if obj.contains_key("command_type") {
         return match decode_strict_with_v1_check::<CommandEnvelope>(frame) {
-            Ok(cmd) => !handle_command_frame(stream, state, session, cmd).await,
+            Ok(cmd) => match backend {
+                SocketBackend::Sqlite(state) => {
+                    !handle_command_frame(stream, state, session, cmd).await
+                }
+                #[cfg(all(test, feature = "mysql"))]
+                SocketBackend::MySql(state) => {
+                    handle_mysql_command(stream, state, session, &cmd).await
+                }
+            },
             Err(ipc_err) => write_json_frame_timeout(stream, &ipc_err, RESPONSE_WRITE_TIMEOUT)
                 .await
                 .is_ok(),
@@ -360,7 +510,7 @@ async fn dispatch_incoming_frame(
 
     if obj.contains_key("query_type") {
         return match decode_strict_with_v1_check::<QueryEnvelope>(frame) {
-            Ok(query) => handle_query_frame(stream, state, session, query)
+            Ok(query) => handle_query_frame(stream, backend, session, query)
                 .await
                 .is_ok(),
             Err(ipc_err) => write_json_frame_timeout(stream, &ipc_err, RESPONSE_WRITE_TIMEOUT)
@@ -370,7 +520,7 @@ async fn dispatch_incoming_frame(
     }
 
     if obj.contains_key("after_sequence") && obj.contains_key("stream_id") {
-        handle_subscribe_frame(stream, state, session, text).await;
+        handle_subscribe_frame(stream, backend, session, text).await;
         return false;
     }
 
@@ -387,7 +537,7 @@ async fn dispatch_incoming_frame(
 
 async fn handle_subscribe_frame(
     stream: &mut UnixStream,
-    state: &Arc<DaemonRuntimeState>,
+    backend: &SocketBackend,
     session: &AuthenticatedSession,
     text: &str,
 ) {
@@ -405,25 +555,40 @@ async fn handle_subscribe_frame(
         return;
     }
 
-    let mode = state.current_mode();
-    if matches!(mode, DaemonMode::Starting | DaemonMode::Recovering) {
-        let ipc = IpcError::from_reason(
-            ReasonCode::RecoveryInProgress,
-            "Abonnement SubscribeEvents refusé tant que la récupération est en cours",
-        );
-        let _ = write_json_frame_timeout(stream, &ipc, RESPONSE_WRITE_TIMEOUT).await;
-        return;
+    match backend {
+        SocketBackend::Sqlite(state) => {
+            let mode = state.current_mode();
+            if matches!(mode, DaemonMode::Starting | DaemonMode::Recovering) {
+                let ipc = IpcError::from_reason(
+                    ReasonCode::RecoveryInProgress,
+                    "Abonnement SubscribeEvents refusé tant que la récupération est en cours",
+                );
+                let _ = write_json_frame_timeout(stream, &ipc, RESPONSE_WRITE_TIMEOUT).await;
+                return;
+            }
+            run_subscription_stream(
+                stream,
+                sub_req,
+                session.allowed_projects.clone(),
+                Arc::clone(&state.store),
+                Arc::clone(&state.subscriptions),
+                state.subscriber_write_timeout,
+            )
+            .await;
+        }
+        #[cfg(all(test, feature = "mysql"))]
+        SocketBackend::MySql(state) => {
+            crate::subscriptions::run_journal_subscription(
+                stream,
+                &sub_req,
+                session.allowed_projects.as_ref(),
+                &crate::subscriptions::SubscriptionJournal::MySql(state),
+                &state.subscriptions,
+                state.subscriber_write_timeout,
+            )
+            .await;
+        }
     }
-
-    run_subscription_stream(
-        stream,
-        sub_req,
-        session.allowed_projects.clone(),
-        Arc::clone(&state.store),
-        Arc::clone(&state.subscriptions),
-        state.subscriber_write_timeout,
-    )
-    .await;
 }
 
 fn session_capability_labels(session: &AuthenticatedSession) -> Vec<String> {
@@ -446,7 +611,7 @@ fn session_capability_labels(session: &AuthenticatedSession) -> Vec<String> {
 
 async fn handle_query_frame(
     stream: &mut UnixStream,
-    state: &Arc<DaemonRuntimeState>,
+    backend: &SocketBackend,
     session: &AuthenticatedSession,
     query: QueryEnvelope,
 ) -> Result<(), std::io::Error> {
@@ -454,21 +619,27 @@ async fn handle_query_frame(
         return write_json_frame_timeout(stream, &ipc, RESPONSE_WRITE_TIMEOUT).await;
     }
 
-    let mode = state.current_mode();
-    if matches!(mode, DaemonMode::Starting | DaemonMode::Recovering)
-        && query.query_type != "GetDaemonStatus"
-    {
-        let ipc = IpcError::from_reason(
-            ReasonCode::RecoveryInProgress,
-            format!(
-                "Requête '{}' refusée en mode '{mode}' : seul GetDaemonStatus est autorisé avant ready",
-                query.query_type
-            ),
-        );
-        return write_json_frame_timeout(stream, &ipc, RESPONSE_WRITE_TIMEOUT).await;
-    }
-
-    match dispatch_query(state, session, query).await {
+    let reply = match backend {
+        SocketBackend::Sqlite(state) => {
+            let mode = state.current_mode();
+            if matches!(mode, DaemonMode::Starting | DaemonMode::Recovering)
+                && query.query_type != "GetDaemonStatus"
+            {
+                Err(IpcError::from_reason(
+                    ReasonCode::RecoveryInProgress,
+                    format!(
+                        "Requête '{}' refusée en mode '{mode}' : seul GetDaemonStatus est autorisé avant ready",
+                        query.query_type
+                    ),
+                ))
+            } else {
+                dispatch_query(state, session, query).await
+            }
+        }
+        #[cfg(all(test, feature = "mysql"))]
+        SocketBackend::MySql(state) => query_mysql_projects(state, session, query).await,
+    };
+    match reply {
         Ok(resp) => write_json_frame_timeout(stream, &resp, RESPONSE_WRITE_TIMEOUT).await,
         Err(ipc) => write_json_frame_timeout(stream, &ipc, RESPONSE_WRITE_TIMEOUT).await,
     }
@@ -500,6 +671,9 @@ async fn dispatch_query(
         "GetAgent" => query_agent(state, session, query).await,
         "GetInvocation" => query_invocation(state, session, query).await,
         "GetRun" => query_workflow_run(state, session, query).await,
+        "ListRuns" => query_run_list(state, session, query).await,
+        "GetWorkflowDraft" => query_workflow_draft(state, session, query).await,
+        "GetWorkflowValidation" => query_workflow_validation(state, session, query).await,
         "GetBackupManifest" => query_backup_manifest(state, session, query).await,
         "ReadTerminalLog" => crate::terminal_service::read_log(state, session, query).await,
         "GetProviderProfile" => {
@@ -574,6 +748,87 @@ async fn query_workflow_run(
     })
     .await
     .map_err(|_| internal_ipc_error("Lecture du run interrompue", None))?
+    .map_err(|error| store_error_to_ipc_error(&error, None))?;
+    let (result, cursor) = projection_response(projection)?;
+    Ok(QueryResponse {
+        request_id: query.request_id,
+        watermark: Some(cursor),
+        result,
+    })
+}
+
+async fn query_run_list(
+    state: &Arc<DaemonRuntimeState>,
+    session: &AuthenticatedSession,
+    query: QueryEnvelope,
+) -> Result<QueryResponse, IpcError> {
+    // Le contrat exige l'UUID non nul du projet : une liste n'a jamais de portée implicite.
+    let project = query.project_id.ok_or_else(invalid_projection)?;
+    if project.as_uuid().is_nil() {
+        return Err(invalid_projection());
+    }
+    let payload: unleash_protocol::ListRunsPayload =
+        serde_json::from_value(Value::Object(query.payload)).map_err(|_| invalid_projection())?;
+    let store = Arc::clone(&state.store);
+    let allowed = session.allowed_projects.clone();
+    let projection = tokio::task::spawn_blocking(move || {
+        store.list_runs_snapshot(&payload, project, allowed.as_ref())
+    })
+    .await
+    .map_err(|_| internal_ipc_error("Lecture de la liste des runs interrompue", None))?
+    .map_err(|error| store_error_to_ipc_error(&error, None))?;
+    let (result, cursor) = projection_response(projection)?;
+    Ok(QueryResponse {
+        request_id: query.request_id,
+        watermark: Some(cursor),
+        result,
+    })
+}
+
+async fn query_workflow_draft(
+    state: &Arc<DaemonRuntimeState>,
+    session: &AuthenticatedSession,
+    query: QueryEnvelope,
+) -> Result<QueryResponse, IpcError> {
+    // Le brouillon est propre au projet : il n'est lu que dans le projet de l'enveloppe.
+    let project = query.project_id.ok_or_else(invalid_projection)?;
+    let payload: unleash_protocol::GetWorkflowDraftPayload =
+        serde_json::from_value(Value::Object(query.payload)).map_err(|_| invalid_projection())?;
+    let store = Arc::clone(&state.store);
+    let allowed = session.allowed_projects.clone();
+    let projection = tokio::task::spawn_blocking(move || {
+        store.get_workflow_draft_snapshot(payload.draft_id, project, allowed.as_ref())
+    })
+    .await
+    .map_err(|_| internal_ipc_error("Lecture du brouillon interrompue", None))?
+    .map_err(|error| store_error_to_ipc_error(&error, None))?;
+    let (result, cursor) = projection_response(projection)?;
+    Ok(QueryResponse {
+        request_id: query.request_id,
+        watermark: Some(cursor),
+        result,
+    })
+}
+
+async fn query_workflow_validation(
+    state: &Arc<DaemonRuntimeState>,
+    session: &AuthenticatedSession,
+    query: QueryEnvelope,
+) -> Result<QueryResponse, IpcError> {
+    let project = query.project_id.ok_or_else(invalid_projection)?;
+    let payload: unleash_protocol::GetWorkflowValidationPayload =
+        serde_json::from_value(Value::Object(query.payload)).map_err(|_| invalid_projection())?;
+    let store = Arc::clone(&state.store);
+    let allowed = session.allowed_projects.clone();
+    let projection = tokio::task::spawn_blocking(move || {
+        store.get_workflow_validation_snapshot(
+            payload.validation_report_id,
+            project,
+            allowed.as_ref(),
+        )
+    })
+    .await
+    .map_err(|_| internal_ipc_error("Lecture du rapport de validation interrompue", None))?
     .map_err(|error| store_error_to_ipc_error(&error, None))?;
     let (result, cursor) = projection_response(projection)?;
     Ok(QueryResponse {
@@ -694,6 +949,122 @@ fn projection_response<T: Serialize>(
     Ok((value, projection.cursor))
 }
 
+fn project_list_response(
+    mut snapshot: unleash_store::SnapshotProjection<Vec<unleash_store::ProjectRecord>>,
+    project_id: Option<ProjectId>,
+    allowed: Option<&std::collections::HashSet<ProjectId>>,
+) -> Result<(Value, EventCursor), IpcError> {
+    snapshot.value.retain(|project| {
+        project_id.is_none_or(|id| id == project.project_id)
+            && allowed.is_none_or(|ids| ids.contains(&project.project_id))
+    });
+    projection_response(snapshot)
+}
+
+#[cfg(all(test, feature = "mysql"))]
+fn mysql_operation_unavailable() -> IpcError {
+    IpcError::from_reason(
+        ReasonCode::StorageUnavailable,
+        "Opération indisponible sur le Store MySQL expérimental",
+    )
+}
+
+#[cfg(all(test, feature = "mysql"))]
+async fn handle_mysql_command(
+    stream: &mut UnixStream,
+    state: &MySqlSocketState,
+    session: &AuthenticatedSession,
+    cmd: &CommandEnvelope,
+) -> bool {
+    let commit = async {
+        authorize_command(session, cmd)?;
+        if cmd.command_type != "CreateProject" {
+            return Err(mysql_operation_unavailable().with_command_id(cmd.command_id));
+        }
+        let mode = *state.mode.read().unwrap_or_else(PoisonError::into_inner);
+        validate_command_mode(mode, cmd)?;
+        let _permit = state
+            .in_flight_mutations
+            .try_acquire()
+            .map_err(|_| mutation_backpressure(cmd.command_id))?;
+        let prepared = prepare_create_project(session, cmd.clone())?;
+        state.commit_project(prepared.req).await
+    }
+    .await;
+    match commit {
+        Ok(outcome) => {
+            if matches!(outcome, CommitOutcome::Committed(_))
+                && let Some(hook) = &state.post_commit_hook
+                && hook.after_commit(cmd) == PostCommitAction::DropConnection
+            {
+                return false;
+            }
+            write_json_frame_timeout(stream, outcome.receipt(), RESPONSE_WRITE_TIMEOUT)
+                .await
+                .is_ok()
+        }
+        Err(error) => write_json_frame_timeout(stream, &error, RESPONSE_WRITE_TIMEOUT)
+            .await
+            .is_ok(),
+    }
+}
+
+#[cfg(all(test, feature = "mysql"))]
+async fn query_mysql_projects(
+    state: &MySqlSocketState,
+    session: &AuthenticatedSession,
+    query: QueryEnvelope,
+) -> Result<QueryResponse, IpcError> {
+    if query.query_type == "GetCommandReceipt" {
+        let payload = parse_receipt_query(session, query.payload)?;
+        let command = payload.command_id;
+        if payload.result_ref.is_some() {
+            return Err(mysql_operation_unavailable().with_command_id(command));
+        }
+        let outcome = state
+            .store_for_request()
+            .await
+            .map_err(|error| error.with_command_id(command))?
+            .inspect_command_receipt(&session.actor_id, command)
+            .await
+            .map_err(|error| store_error_to_ipc_error(&error, Some(command)))?;
+        return receipt_inspection_response(query.request_id, command, outcome);
+    }
+    let map_error = |error: StoreError| store_error_to_ipc_error(&error, None);
+    let (result, cursor) = match query.query_type.as_str() {
+        "ListProjects" | "GetProject" if !query.payload.is_empty() => {
+            return Err(invalid_projection());
+        }
+        "ListProjects" => project_list_response(
+            state
+                .store_for_request()
+                .await?
+                .list_projects_snapshot()
+                .await
+                .map_err(map_error)?,
+            query.project_id,
+            session.allowed_projects.as_ref(),
+        )?,
+        "GetProject" => {
+            let id = query.project_id.ok_or_else(invalid_projection)?;
+            projection_response(
+                state
+                    .store_for_request()
+                    .await?
+                    .get_project_snapshot(id)
+                    .await
+                    .map_err(map_error)?,
+            )?
+        }
+        _ => return Err(mysql_operation_unavailable()),
+    };
+    Ok(QueryResponse {
+        request_id: query.request_id,
+        watermark: Some(cursor),
+        result,
+    })
+}
+
 fn invalid_projection() -> IpcError {
     IpcError::new(
         ErrorCode::InvalidArgument,
@@ -800,16 +1171,11 @@ async fn query_m1_projection(
         tokio::task::spawn_blocking(move || -> Result<(Value, EventCursor), IpcError> {
             let map_error = |e: StoreError| store_error_to_ipc_error(&e, None);
             match name.as_str() {
-                "ListProjects" => {
-                    let mut snapshot = store.list_projects_snapshot().map_err(map_error)?;
-                    snapshot.value.retain(|p| {
-                        project_id.is_none_or(|id| id == p.project_id)
-                            && allowed
-                                .as_ref()
-                                .is_none_or(|ids| ids.contains(&p.project_id))
-                    });
-                    projection_response(snapshot)
-                }
+                "ListProjects" => project_list_response(
+                    store.list_projects_snapshot().map_err(map_error)?,
+                    project_id,
+                    allowed.as_ref(),
+                ),
                 "GetProject" => projection_response(
                     store
                         .get_project_snapshot(project_id.ok_or_else(invalid)?)
@@ -1065,11 +1431,10 @@ async fn query_terminal_acquisition_result(
     })
 }
 
-async fn query_command_receipt(
-    state: &Arc<DaemonRuntimeState>,
+fn parse_receipt_query(
     session: &AuthenticatedSession,
-    query: QueryEnvelope,
-) -> Result<QueryResponse, IpcError> {
+    payload: Map<String, Value>,
+) -> Result<ReceiptQueryPayload, IpcError> {
     // Le project_id de la requête est déclaré par le client, pas la provenance du reçu.
     // Sans provenance vérifiée par le Store, refuser aussi les reçus historiques.
     if session.allowed_projects.is_some() {
@@ -1078,15 +1443,22 @@ async fn query_command_receipt(
             "Provenance du reçu non vérifiée pour cette portée",
         ));
     }
-    let payload: ReceiptQueryPayload = serde_json::from_value(Value::Object(query.payload))
-        .map_err(|_| {
-            IpcError::new(
-                ErrorCode::InvalidArgument,
-                None,
-                "Payload GetCommandReceipt invalide",
-                RetryClass::Never,
-            )
-        })?;
+    serde_json::from_value(Value::Object(payload)).map_err(|_| {
+        IpcError::new(
+            ErrorCode::InvalidArgument,
+            None,
+            "Payload GetCommandReceipt invalide",
+            RetryClass::Never,
+        )
+    })
+}
+
+async fn query_command_receipt(
+    state: &Arc<DaemonRuntimeState>,
+    session: &AuthenticatedSession,
+    query: QueryEnvelope,
+) -> Result<QueryResponse, IpcError> {
+    let payload = parse_receipt_query(session, query.payload)?;
     let cmd_id = payload.command_id;
     if let Some(reference) = payload.result_ref {
         if reference.starts_with(
@@ -1133,6 +1505,14 @@ async fn query_command_receipt(
             })?
             .map_err(|e| store_error_to_ipc_error(&e, Some(cmd_id)))?;
 
+    receipt_inspection_response(query.request_id, cmd_id, outcome)
+}
+
+fn receipt_inspection_response(
+    request_id: unleash_domain::RequestId,
+    cmd_id: CommandId,
+    outcome: ReceiptInspectionOutcome,
+) -> Result<QueryResponse, IpcError> {
     match outcome {
         ReceiptInspectionOutcome::Full(inspection) => {
             let result = serde_json::to_value(inspection).map_err(|e| {
@@ -1142,7 +1522,7 @@ async fn query_command_receipt(
                 )
             })?;
             Ok(QueryResponse {
-                request_id: query.request_id,
+                request_id,
                 watermark: None,
                 result,
             })
@@ -1194,6 +1574,14 @@ fn is_provider_profile_command(command: &CommandEnvelope) -> bool {
     )
 }
 
+fn mutation_backpressure(command: CommandId) -> IpcError {
+    IpcError::from_reason(
+        ReasonCode::Backpressure,
+        "Nombre maximal de mutations IPC en vol atteint",
+    )
+    .with_command_id(command)
+}
+
 /// Retourne `true` si le hook `PostCommitAction::DropConnection` demande de couper la connexion sans réponse.
 #[expect(
     clippy::too_many_lines,
@@ -1221,11 +1609,7 @@ async fn handle_command_frame(
 
     // Backpressure immédiate côté serveur IPC avant attente
     let Ok(in_flight_permit) = Arc::clone(&state.in_flight_mutations).try_acquire_owned() else {
-        let ipc = IpcError::from_reason(
-            ReasonCode::Backpressure,
-            "Nombre maximal de mutations IPC en vol atteint",
-        )
-        .with_command_id(cmd.command_id);
+        let ipc = mutation_backpressure(cmd.command_id);
         let _ = write_json_frame_timeout(stream, &ipc, RESPONSE_WRITE_TIMEOUT).await;
         return false;
     };
@@ -1254,13 +1638,47 @@ async fn handle_command_frame(
             }
         }
     } else if matches!(cmd.command_type.as_str(), "CreateRun" | "StartRun") {
-        let event_count = if cmd.command_type == "CreateRun" {
-            1
-        } else {
-            2
-        };
         match commit_workflow_run(Arc::clone(&state.store), session, cmd.clone()).await {
-            Ok(outcome) => (outcome, event_count, None, None),
+            Ok((outcome, event_count)) => (outcome, event_count, None, None),
+            Err(ipc) => {
+                let _ = write_json_frame_timeout(stream, &ipc, RESPONSE_WRITE_TIMEOUT).await;
+                return false;
+            }
+        }
+    } else if cmd.command_type == "CreateWorkflowDraft"
+        && cmd
+            .payload
+            .get("source")
+            .and_then(|source| source.get("kind"))
+            .and_then(Value::as_str)
+            == Some("workflow_version")
+    {
+        match commit_workflow_draft_from_version(Arc::clone(&state.store), session, cmd.clone())
+            .await
+        {
+            Ok(outcome) => (outcome, 0, None, None),
+            Err(ipc) => {
+                let _ = write_json_frame_timeout(stream, &ipc, RESPONSE_WRITE_TIMEOUT).await;
+                return false;
+            }
+        }
+    } else if cmd.command_type == "PublishWorkflowVersion" {
+        match commit_workflow_publication(Arc::clone(&state.store), session, cmd.clone()).await {
+            Ok(outcome) => (outcome, 1, None, None),
+            Err(ipc) => {
+                let _ = write_json_frame_timeout(stream, &ipc, RESPONSE_WRITE_TIMEOUT).await;
+                return false;
+            }
+        }
+    } else if cmd.command_type == "ValidateWorkflowDraft" {
+        match crate::workflow_validation_service::commit(
+            Arc::clone(&state.store),
+            session.clone(),
+            cmd.clone(),
+        )
+        .await
+        {
+            Ok(outcome) => (outcome, 0, None, None),
             Err(ipc) => {
                 let _ = write_json_frame_timeout(stream, &ipc, RESPONSE_WRITE_TIMEOUT).await;
                 return false;
@@ -1510,7 +1928,7 @@ async fn commit_workflow_run(
     store: Arc<UnleashStore>,
     session: &AuthenticatedSession,
     command: CommandEnvelope,
-) -> Result<CommitOutcome, IpcError> {
+) -> Result<(CommitOutcome, usize), IpcError> {
     let id = command.command_id;
     let creating = command.command_type == "CreateRun";
     if creating {
@@ -1533,15 +1951,139 @@ async fn commit_workflow_run(
     };
     tokio::task::spawn_blocking(move || {
         if creating {
-            store.create_prepared_workflow_run(command, caller)
+            store
+                .create_prepared_workflow_run(command, caller)
+                .map(|outcome| (outcome, 1))
         } else {
-            store.start_prepared_workflow_run(command, caller)
+            store.start_prepared_workflow_run_with_contract(
+                command,
+                caller,
+                evaluate_workflow_entry_contract,
+            )
         }
     })
     .await
     .map_err(|error| {
         internal_ipc_error(
             &format!("Join error workflow run command: {error}"),
+            Some(id),
+        )
+    })?
+    .map_err(|error| store_error_to_ipc_error(&error, Some(id)))
+}
+
+fn evaluate_workflow_entry_contract(
+    evidence: WorkflowEntryContract<'_>,
+) -> Result<Vec<WorkflowEntryRulePass>, StoreError> {
+    let unavailable =
+        || StoreError::EvidenceUnavailable("pinned input contract unavailable".into());
+    let contract_id = evidence.contract.entry_id.as_str();
+    let version = evidence.contract.version;
+    let rules =
+        local_contract_rules(evidence.skill, contract_id, version).ok_or_else(unavailable)?;
+    if !matches_local_contract_profile(
+        evidence.profile,
+        contract_id,
+        version,
+        evidence.skill,
+        rules,
+    )? {
+        return Err(unavailable());
+    }
+    let input = SchemaCheck {
+        schema: evidence.skill.get("input_schema").ok_or_else(unavailable)?,
+        instance: evidence.inputs,
+    };
+    let output = SchemaCheck {
+        schema: &Value::Null,
+        instance: &Value::Null,
+    };
+    rules
+        .iter()
+        .filter(|rule| rule.get("phase").and_then(Value::as_str) == Some("input"))
+        .map(|rule| {
+            let rule_id = rule
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or_else(unavailable)?;
+            let validator = rule
+                .get("validator")
+                .and_then(Value::as_str)
+                .ok_or_else(unavailable)?;
+            let parameters = rule.get("parameters").ok_or_else(unavailable)?;
+            let verdict =
+                evaluate_schema_rule(validator, parameters, input, output).map_err(|error| {
+                    StoreError::ContractViolation {
+                        reason: match error {
+                            SchemaRuleError::UnknownValidator => Some(ReasonCode::UnknownValidator),
+                            SchemaRuleError::InvalidRuleParameters => {
+                                Some(ReasonCode::InvalidRuleParameters)
+                            }
+                            SchemaRuleError::SchemaLimitExceeded => {
+                                Some(ReasonCode::SchemaLimitExceeded)
+                            }
+                            _ => None,
+                        },
+                        message: format!("input rule {rule_id}: {error}"),
+                    }
+                })?;
+            if verdict != SchemaVerdict::Pass {
+                return Err(StoreError::ContractViolation {
+                    reason: None,
+                    message: format!("pinned input rule {rule_id} failed"),
+                });
+            }
+            Ok(WorkflowEntryRulePass {
+                rule_id: rule_id.to_owned(),
+                rule_sha256: canonical_sha256(rule)?,
+                validator: validator.to_owned(),
+            })
+        })
+        .collect()
+}
+
+async fn commit_workflow_draft_from_version(
+    store: Arc<UnleashStore>,
+    session: &AuthenticatedSession,
+    command: CommandEnvelope,
+) -> Result<CommitOutcome, IpcError> {
+    let id = command.command_id;
+    let caller = CallerAuthority {
+        actor_id: session.actor_id.clone(),
+        role: CallerRole::HumanOperator,
+    };
+    let allowed_projects = session.allowed_projects.clone();
+    tokio::task::spawn_blocking(move || {
+        store.create_workflow_draft_from_version(command, caller, allowed_projects.as_ref())
+    })
+    .await
+    .map_err(|error| {
+        internal_ipc_error(
+            &format!("Join error workflow draft command: {error}"),
+            Some(id),
+        )
+    })?
+    .map_err(|error| store_error_to_ipc_error(&error, Some(id)))
+}
+
+async fn commit_workflow_publication(
+    store: Arc<UnleashStore>,
+    session: &AuthenticatedSession,
+    command: CommandEnvelope,
+) -> Result<CommitOutcome, IpcError> {
+    let id = command.command_id;
+    let caller = CallerAuthority {
+        actor_id: session.actor_id.clone(),
+        role: CallerRole::HumanOperator,
+    };
+    let allowed_projects = session.allowed_projects.clone();
+    tokio::task::spawn_blocking(move || {
+        store.publish_workflow_version(command, caller, allowed_projects.as_ref())
+    })
+    .await
+    .map_err(|error| {
+        internal_ipc_error(
+            &format!("Join error workflow publication: {error}"),
             Some(id),
         )
     })?
@@ -1696,6 +2238,7 @@ async fn prepare_command_request(
     validate_known_command_payload(&cmd)?;
     match cmd.command_type.as_str() {
         "CreateProject" => prepare_create_project(session, cmd),
+        "CreateWorkflowDraft" | "SaveWorkflowDraft" => prepare_manual_workflow_draft(session, cmd),
         "ReviseProject" => prepare_revise_project(session, cmd),
         "PurgeHistory" => prepare_purge_history(session, cmd),
         "RequestBackup" => prepare_request_backup(session, cmd),
@@ -1728,6 +2271,7 @@ async fn prepare_command_request(
             )
             .await?
                 && let CommandMutation::SetSettings { patch, .. }
+                | CommandMutation::SetSettingsWithModelSelectionBinding { patch, .. }
                 | CommandMutation::SetSettingsWithModelConfiguration { patch, .. } =
                     &mut prepared.req.mutation
             {
@@ -2441,6 +2985,85 @@ fn prepare_create_project(
                 sensitivity: Sensitivity::Project,
                 outbox_destinations: Vec::new(),
             }],
+            capacity_reservations: Vec::new(),
+            budget_reservations: Vec::new(),
+        },
+        stop_reason: None,
+        stop_drain_timeout: None,
+    })
+}
+
+/// Retient un brouillon manuel : le texte est engagé tel quel, sans analyse ni normalisation.
+fn prepare_manual_workflow_draft(
+    session: &AuthenticatedSession,
+    cmd: CommandEnvelope,
+) -> Result<PreparedCommand, IpcError> {
+    let cid = cmd.command_id;
+    let invalid = |message: String| {
+        IpcError::new(ErrorCode::InvalidArgument, None, message, RetryClass::Never)
+            .with_command_id(cid)
+    };
+    let draft = unleash_domain::DraftId::from_uuid(cmd.aggregate_id);
+    let project = cmd
+        .project_id
+        .ok_or_else(|| invalid(format!("{} requiert project_id", cmd.command_type)))?;
+    if draft.as_uuid().is_nil() {
+        return Err(invalid(format!(
+            "{} : aggregate_id doit être l'UUID non nul du brouillon",
+            cmd.command_type
+        )));
+    }
+    let creating = cmd.command_type == "CreateWorkflowDraft";
+    let payload = Value::Object(cmd.payload.clone());
+    let invalid_payload = |_| invalid(format!("Payload {} invalide", cmd.command_type));
+    let text = if creating {
+        let payload: unleash_protocol::CreateWorkflowDraftPayload =
+            serde_json::from_value(payload).map_err(invalid_payload)?;
+        let unleash_protocol::WorkflowDraftSource::Text { text } = payload.source;
+        text
+    } else {
+        if !(1..=unleash_protocol::MAX_WIRE_REVISION).contains(&cmd.expected_revision.as_u64()) {
+            return Err(invalid(
+                "SaveWorkflowDraft exige une révision positive dans la plage du protocole"
+                    .to_owned(),
+            ));
+        }
+        let payload: unleash_protocol::SaveWorkflowDraftPayload =
+            serde_json::from_value(payload).map_err(invalid_payload)?;
+        payload.text
+    };
+    // REQ-COMP-010 : la borne compte les octets UTF-8 du texte décodé, pas les caractères.
+    if text.len() > unleash_protocol::MAX_WORKFLOW_DRAFT_BYTES {
+        return Err(invalid(
+            "Texte du brouillon au-delà de 1 048 576 octets UTF-8".to_owned(),
+        ));
+    }
+    let text_utf8 = text.into_bytes();
+    let mutation = if creating {
+        CommandMutation::CreateWorkflowDraft {
+            draft_id: draft,
+            project_id: project,
+            text_utf8,
+        }
+    } else {
+        CommandMutation::SaveWorkflowDraft {
+            draft_id: draft,
+            project_id: project,
+            text_utf8,
+        }
+    };
+    Ok(PreparedCommand {
+        req: CommitCommandRequest {
+            actor_id: session.actor_id.clone(),
+            envelope: cmd,
+            target_aggregate: AggregateKind::WorkflowDraft,
+            operation_id: None,
+            receipt_state: ReceiptState::Completed,
+            result_ref: None,
+            retention_days_override: None,
+            fence_assertion: None,
+            mutation,
+            events: Vec::new(),
             capacity_reservations: Vec::new(),
             budget_reservations: Vec::new(),
         },

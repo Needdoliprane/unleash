@@ -1,4 +1,5 @@
 //! T-F002-005 / REQ-PERSIST-005 — création et réouverture du catalogue courant.
+//! REQ-PERSIST-005 : un schéma incompatible est refusé à l'ouverture.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -118,6 +119,46 @@ fn t_f002_005_refuses_unversioned_nonempty_database_without_writes() {
 }
 
 #[test]
+fn t_f002_005_initializes_and_reopens_current_schema() {
+    let directory = local_test_dir("f002-005-current-schema").unwrap();
+    let config = StoreConfig::new(directory.path().join("store"));
+    let store = UnleashStore::open(config.clone()).unwrap();
+    let identity = store.daemon_state().unwrap();
+    assert_eq!(identity.schema_version, CURRENT_SCHEMA_VERSION);
+    let (source, observation): (i64, i64) = store
+        .read_snapshot(|conn, _| {
+            Ok(conn.query_row(
+                "SELECT source.revision, observation.revision
+                   FROM admission_source_clock source, admission_observation_clock observation
+                  WHERE source.singleton = 1 AND observation.singleton = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?)
+        })
+        .unwrap();
+    // L’insertion du singleton de l’autorité avance la source d’admission.
+    assert_eq!((source, observation), (1, 0));
+    store
+        .register_principal("fixture-user", "user", "uid:fixture-actor")
+        .unwrap();
+    store.shutdown().unwrap();
+
+    let reopened = UnleashStore::open_classified(config).unwrap();
+    assert_eq!(reopened.daemon_state().unwrap(), identity);
+    let actor: String = reopened
+        .read_snapshot(|conn, _| {
+            Ok(conn.query_row(
+                "SELECT actor_id FROM principals WHERE principal_id = 'fixture-user'",
+                [],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(actor, "uid:fixture-actor");
+    reopened.shutdown().unwrap();
+}
+
+#[test]
 fn t_f002_005_settings_metadata_does_not_grant_model_authority()
 -> Result<(), Box<dyn std::error::Error>> {
     let directory = local_test_dir("f002-005-settings-model-metadata")?;
@@ -161,6 +202,36 @@ fn t_f002_005_settings_metadata_does_not_grant_model_authority()
     assert_eq!(history, "[]");
     reopened.shutdown()?;
     Ok(())
+}
+
+#[test]
+fn t_f002_005_refuses_a_changed_catalogue_with_current_marker() {
+    let directory = local_test_dir("f002-005-different-catalogue").unwrap();
+    let config = StoreConfig::new(directory.path());
+    UnleashStore::open(config.clone())
+        .unwrap()
+        .shutdown()
+        .unwrap();
+    {
+        let connection = Connection::open(&config.db_path).unwrap();
+        connection
+            .execute_batch("CREATE TABLE another_table (id INTEGER PRIMARY KEY) STRICT;")
+            .unwrap();
+    }
+    let bytes = fs::read(&config.db_path).unwrap();
+    let entries = directory_entries(directory.path()).unwrap();
+    let wal = sidecar(&config.db_path, "-wal");
+    assert!(!wal.try_exists().unwrap());
+
+    let failure = UnleashStore::open_classified(config.clone()).unwrap_err();
+
+    assert_eq!(failure.stage, StoreOpenStage::ReadOnlyPreflight);
+    assert!(matches!(failure.error, StoreError::SqliteSchemaMismatch(_)));
+    assert_eq!(fs::read(&config.db_path).unwrap(), bytes);
+    if wal.try_exists().unwrap() {
+        assert!(fs::read(wal).unwrap().is_empty());
+    }
+    assert_only_native_sidecars_added(&config, entries).unwrap();
 }
 
 #[test]

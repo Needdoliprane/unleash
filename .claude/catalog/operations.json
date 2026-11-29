@@ -861,7 +861,7 @@
       ],
       "status": "proposed",
       "contract_stage": "documented",
-      "description": "Source/AST, diagnostics, usages et limites ; manifeste d’automatisation, modes, données/mapping, évaluation exacte et qualification. Rapports de validation accessibles par les références de résultat communes, sans nouvelle requête propre inventée.",
+      "description": "Source, diagnostics, usages et limites. `GetWorkflowValidation` relit le rapport engagé identifié par la référence de résultat du reçu, dans son projet. Manifestes d’automatisation, modes, données, mapping, évaluation et qualification.",
       "contract_source": {
         "path": "architecture/client-operation-catalog.md",
         "subject": "Workflows 01–05 + AUTOMATION-01–04"
@@ -881,7 +881,7 @@
       ],
       "status": "proposed",
       "contract_stage": "documented",
-      "description": "Source/AST, diagnostics, usages et limites ; manifeste d’automatisation, modes, données/mapping, évaluation exacte et qualification. Rapports de validation accessibles par les références de résultat communes, sans nouvelle requête propre inventée.",
+      "description": "Source, diagnostics, usages et limites. `GetWorkflowValidation` relit le rapport engagé identifié par la référence de résultat du reçu, dans son projet. Manifestes d’automatisation, modes, données, mapping, évaluation et qualification.",
       "contract_source": {
         "path": "architecture/client-operation-catalog.md",
         "subject": "Workflows 01–05 + AUTOMATION-01–04"
@@ -900,7 +900,7 @@
       ],
       "status": "proposed",
       "contract_stage": "documented",
-      "description": "Source/AST, diagnostics, usages et limites ; manifeste d’automatisation, modes, données/mapping, évaluation exacte et qualification. Rapports de validation accessibles par les références de résultat communes, sans nouvelle requête propre inventée.",
+      "description": "Source, diagnostics, usages et limites. `GetWorkflowValidation` relit le rapport engagé identifié par la référence de résultat du reçu, dans son projet. Manifestes d’automatisation, modes, données, mapping, évaluation et qualification.",
       "contract_source": {
         "path": "architecture/client-operation-catalog.md",
         "subject": "Workflows 01–05 + AUTOMATION-01–04"
@@ -920,7 +920,7 @@
       ],
       "status": "proposed",
       "contract_stage": "documented",
-      "description": "Source/AST, diagnostics, usages et limites ; manifeste d’automatisation, modes, données/mapping, évaluation exacte et qualification. Rapports de validation accessibles par les références de résultat communes, sans nouvelle requête propre inventée.",
+      "description": "Source, diagnostics, usages et limites. `GetWorkflowValidation` relit le rapport engagé identifié par la référence de résultat du reçu, dans son projet. Manifestes d’automatisation, modes, données, mapping, évaluation et qualification.",
       "contract_source": {
         "path": "architecture/client-operation-catalog.md",
         "subject": "Workflows 01–05 + AUTOMATION-01–04"
@@ -958,7 +958,7 @@
       ],
       "status": "proposed",
       "contract_stage": "documented",
-      "description": "Source/AST, diagnostics, usages et limites ; manifeste d’automatisation, modes, données/mapping, évaluation exacte et qualification. Rapports de validation accessibles par les références de résultat communes, sans nouvelle requête propre inventée.",
+      "description": "Source, diagnostics, usages et limites. `GetWorkflowValidation` relit le rapport engagé identifié par la référence de résultat du reçu, dans son projet. Manifestes d’automatisation, modes, données, mapping, évaluation et qualification.",
       "contract_source": {
         "path": "architecture/client-operation-catalog.md",
         "subject": "Workflows 01–05 + AUTOMATION-01–04"
@@ -1540,7 +1540,7 @@
       ],
       "status": "proposed",
       "contract_stage": "documented",
-      "description": "Source/AST, diagnostics, usages et limites ; manifeste d’automatisation, modes, données/mapping, évaluation exacte et qualification. Rapports de validation accessibles par les références de résultat communes, sans nouvelle requête propre inventée.",
+      "description": "Source, diagnostics, usages et limites. `GetWorkflowValidation` relit le rapport engagé identifié par la référence de résultat du reçu, dans son projet. Manifestes d’automatisation, modes, données, mapping, évaluation et qualification.",
       "contract_source": {
         "path": "architecture/client-operation-catalog.md",
         "subject": "Workflows 01–05 + AUTOMATION-01–04"
@@ -1684,7 +1684,7 @@
       ],
       "status": "proposed",
       "contract_stage": "documented",
-      "description": "Source/AST, diagnostics, usages et limites ; manifeste d’automatisation, modes, données/mapping, évaluation exacte et qualification. Rapports de validation accessibles par les références de résultat communes, sans nouvelle requête propre inventée.",
+      "description": "Source, diagnostics, usages et limites. `GetWorkflowValidation` relit le rapport engagé identifié par la référence de résultat du reçu, dans son projet. Manifestes d’automatisation, modes, données, mapping, évaluation et qualification.",
       "contract_source": {
         "path": "architecture/client-operation-catalog.md",
         "subject": "Workflows 01–05 + AUTOMATION-01–04"
@@ -1707,7 +1707,7 @@
       ],
       "status": "proposed",
       "contract_stage": "documented",
-      "description": "Source/AST, diagnostics, usages et limites ; manifeste d’automatisation, modes, données/mapping, évaluation exacte et qualification. Rapports de validation accessibles par les références de résultat communes, sans nouvelle requête propre inventée.",
+      "description": "Source, diagnostics, usages et limites. `GetWorkflowValidation` relit le rapport engagé identifié par la référence de résultat du reçu, dans son projet. Manifestes d’automatisation, modes, données, mapping, évaluation et qualification.",
       "contract_source": {
         "path": "architecture/client-operation-catalog.md",
         "subject": "Workflows 01–05 + AUTOMATION-01–04"
@@ -1726,7 +1726,7 @@
       ],
       "status": "proposed",
       "contract_stage": "documented",
-      "description": "Source/AST, diagnostics, usages et limites ; manifeste d’automatisation, modes, données/mapping, évaluation exacte et qualification. Rapports de validation accessibles par les références de résultat communes, sans nouvelle requête propre inventée.",
+      "description": "Source, diagnostics, usages et limites. `GetWorkflowValidation` relit le rapport engagé identifié par la référence de résultat du reçu, dans son projet. Manifestes d’automatisation, modes, données, mapping, évaluation et qualification.",
       "contract_source": {
         "path": "architecture/client-operation-catalog.md",
         "subject": "Workflows 01–05 + AUTOMATION-01–04"
@@ -1745,7 +1745,7 @@
       ],
       "status": "proposed",
       "contract_stage": "documented",
-      "description": "Source/AST, diagnostics, usages et limites ; manifeste d’automatisation, modes, données/mapping, évaluation exacte et qualification. Rapports de validation accessibles par les références de résultat communes, sans nouvelle requête propre inventée.",
+      "description": "Source, diagnostics, usages et limites. `GetWorkflowValidation` relit le rapport engagé identifié par la référence de résultat du reçu, dans son projet. Manifestes d’automatisation, modes, données, mapping, évaluation et qualification.",
       "contract_source": {
         "path": "architecture/client-operation-catalog.md",
         "subject": "Workflows 01–05 + AUTOMATION-01–04"
@@ -1764,7 +1764,7 @@
       ],
       "status": "proposed",
       "contract_stage": "documented",
-      "description": "Source/AST, diagnostics, usages et limites ; manifeste d’automatisation, modes, données/mapping, évaluation exacte et qualification. Rapports de validation accessibles par les références de résultat communes, sans nouvelle requête propre inventée.",
+      "description": "Source, diagnostics, usages et limites. `GetWorkflowValidation` relit le rapport engagé identifié par la référence de résultat du reçu, dans son projet. Manifestes d’automatisation, modes, données, mapping, évaluation et qualification.",
       "contract_source": {
         "path": "architecture/client-operation-catalog.md",
         "subject": "Workflows 01–05 + AUTOMATION-01–04"
@@ -2204,10 +2204,10 @@
       ],
       "status": "proposed",
       "contract_stage": "documented",
-      "description": "Source/AST, diagnostics, usages et limites ; manifeste d’automatisation, modes, données/mapping, évaluation exacte et qualification. Rapports de validation accessibles par les références de résultat communes, sans nouvelle requête propre inventée.",
+      "description": "Liste paginée des résumés durables et de la version engagée des runs visibles du projet demandé.",
       "contract_source": {
-        "path": "architecture/client-operation-catalog.md",
-        "subject": "Workflows 01–05 + AUTOMATION-01–04"
+        "path": "features/F005-workflow-engine/interfaces.md",
+        "subject": "Liste des runs par projet"
       },
       "payload_schema_ref": null,
       "runtime_executable": false,
@@ -2223,7 +2223,7 @@
       ],
       "status": "proposed",
       "contract_stage": "documented",
-      "description": "Source/AST, diagnostics, usages et limites ; manifeste d’automatisation, modes, données/mapping, évaluation exacte et qualification. Rapports de validation accessibles par les références de résultat communes, sans nouvelle requête propre inventée.",
+      "description": "Source, diagnostics, usages et limites. `GetWorkflowValidation` relit le rapport engagé identifié par la référence de résultat du reçu, dans son projet. Manifestes d’automatisation, modes, données, mapping, évaluation et qualification.",
       "contract_source": {
         "path": "architecture/client-operation-catalog.md",
         "subject": "Workflows 01–05 + AUTOMATION-01–04"
@@ -2245,7 +2245,7 @@
       ],
       "status": "proposed",
       "contract_stage": "documented",
-      "description": "Source/AST, diagnostics, usages et limites ; manifeste d’automatisation, modes, données/mapping, évaluation exacte et qualification. Rapports de validation accessibles par les références de résultat communes, sans nouvelle requête propre inventée.",
+      "description": "Source, diagnostics, usages et limites. `GetWorkflowValidation` relit le rapport engagé identifié par la référence de résultat du reçu, dans son projet. Manifestes d’automatisation, modes, données, mapping, évaluation et qualification.",
       "contract_source": {
         "path": "architecture/client-operation-catalog.md",
         "subject": "Workflows 01–05 + AUTOMATION-01–04"
@@ -2302,7 +2302,7 @@
       ],
       "status": "proposed",
       "contract_stage": "documented",
-      "description": "ID/révision de draft, version compiler, et fixtures/seed pour simulation ; diagnostics localisés. Une simulation ne déclenche ni outils réels ni API modèle implicite. Résultat attaché à l’entrée exacte.",
+      "description": "La validation engage un [rapport](../features/F006-workflow-compiler/interfaces.md#rapport-de-validation) pour un projet, une révision de brouillon, un catalogue figé et une version du compilateur. La simulation utilise des fixtures et une seed, sans outil réel ni API modèle implicite.",
       "contract_source": {
         "path": "architecture/client-operation-catalog.md",
         "subject": "Validation workflow / F006"
@@ -2473,14 +2473,15 @@
       "kind": "command",
       "owner_features": [
         "F005",
+        "F006",
         "F019"
       ],
       "status": "proposed",
       "contract_stage": "documented",
-      "description": "CreateRun porte une source discriminée workflow_version ou automation_version et ses références exactes ; l’automatisation ajoute AutomationDataRevision, automation_mode et paramètres. Le backend dérive workflow/politique modèle et épingle les manifests. Même Run et même machine d’état ; acceptation sur étape/preuves exactes. Adoption de version/données/mode = nouveau CreateRun à frontière éligible.",
+      "description": "Draft révisionné, rapport de validation et empreinte normalisée exacts. La version précédente attendue protège la publication concurrente. La version publiée est immuable et aucun run ne change de version.",
       "contract_source": {
         "path": "architecture/client-operation-catalog.md",
-        "subject": "Versions et runs / F005 avec F019"
+        "subject": "Publication de workflow / F006 avec F005 et F019"
       },
       "payload_schema_ref": null,
       "runtime_executable": false,
@@ -3482,7 +3483,7 @@
       ],
       "status": "proposed",
       "contract_stage": "documented",
-      "description": "Source/AST, diagnostics, usages et limites ; manifeste d’automatisation, modes, données/mapping, évaluation exacte et qualification. Rapports de validation accessibles par les références de résultat communes, sans nouvelle requête propre inventée.",
+      "description": "Source, diagnostics, usages et limites. `GetWorkflowValidation` relit le rapport engagé identifié par la référence de résultat du reçu, dans son projet. Manifestes d’automatisation, modes, données, mapping, évaluation et qualification.",
       "contract_source": {
         "path": "architecture/client-operation-catalog.md",
         "subject": "Workflows 01–05 + AUTOMATION-01–04"
@@ -3740,7 +3741,7 @@
       ],
       "status": "proposed",
       "contract_stage": "documented",
-      "description": "ID/révision de draft, version compiler, et fixtures/seed pour simulation ; diagnostics localisés. Une simulation ne déclenche ni outils réels ni API modèle implicite. Résultat attaché à l’entrée exacte.",
+      "description": "La validation engage un [rapport](../features/F006-workflow-compiler/interfaces.md#rapport-de-validation) pour un projet, une révision de brouillon, un catalogue figé et une version du compilateur. La simulation utilise des fixtures et une seed, sans outil réel ni API modèle implicite.",
       "contract_source": {
         "path": "architecture/client-operation-catalog.md",
         "subject": "Validation workflow / F006"
@@ -4015,7 +4016,7 @@
       ],
       "status": "proposed",
       "contract_stage": "documented",
-      "description": "ID/révision de draft, version compiler, et fixtures/seed pour simulation ; diagnostics localisés. Une simulation ne déclenche ni outils réels ni API modèle implicite. Résultat attaché à l’entrée exacte.",
+      "description": "La validation engage un [rapport](../features/F006-workflow-compiler/interfaces.md#rapport-de-validation) pour un projet, une révision de brouillon, un catalogue figé et une version du compilateur. La simulation utilise des fixtures et une seed, sans outil réel ni API modèle implicite.",
       "contract_source": {
         "path": "architecture/client-operation-catalog.md",
         "subject": "Validation workflow / F006"
@@ -4441,7 +4442,7 @@
     {
       "id": "PAR-WORKFLOWS-05",
       "status": "required_not_tested",
-      "statement": "Publier ; créer/démarrer/pause/reprise/annuler un run ; inspecter/adopter version éligible, lier rôle autorisé, accepter étape/demander correction.",
+      "statement": "Publier un workflow. Créer, démarrer, mettre en pause, reprendre ou annuler un run. Lister les runs du projet, ouvrir leur détail, inspecter et adopter une version éligible, lier un rôle autorisé, accepter une étape ou demander une correction.",
       "operation_names": [
         "PublishWorkflowVersion",
         "CreateRun",

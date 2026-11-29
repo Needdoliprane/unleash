@@ -951,6 +951,12 @@ fn t_f018_013_current_schema_closes_and_freezes_backup_block_reasons() {
         (
             BackupBlockReason::AuthorizationDenied,
             BackupBlockReason::GuardProfileUnavailable,
+            BackupBlockReason::PolicyChanged,
+            BackupBlockReason::PreflightFailed,
+        ),
+        (
+            BackupBlockReason::PreflightFailed,
+            BackupBlockReason::PolicyChanged,
         ),
     ] {
         let backup = BackupId::from_uuid(ids.new_uuid());

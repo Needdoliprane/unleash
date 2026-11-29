@@ -4,14 +4,14 @@ Ces JSON Schema 2020-12 décrivent des **contrats Unleash de conception**, à im
 
 ## Autorités
 
-- ipc-command : enveloppe commune de commande et payload fermé de `TestProviderProfile`. Le serveur vérifie l’acteur authentifié et la révision attendue.
+- ipc-command : enveloppe commune de commande et payloads fermés, dont `TestProviderProfile` et [`PublishWorkflowVersion`](../features/F006-workflow-compiler/interfaces.md#publication-dune-version). Le serveur vérifie l’acteur authentifié et la révision attendue.
 - ipc-receipt / ipc-error : réponse commune, sous-résultat métier référencé, erreurs normalisées.
 - event : enveloppe wire de fait engagé, cause typée et curseur stream_id/sequence.
 - workflow : AST fermé ; graphe, domination, bornes, registre et permissions nécessitent une passe sémantique.
 - skill / role / contract-profile : bundles, entrée principale et profils exacts ; aucune compilation de prose en preuve.
 - discovery-receipt : decision reuse/create distincte de strategy ; identité, fraîcheur et provenance vérifiées par le domaine.
 - context-manifest : manifeste immuable d'un appel API précis, lié au bundle d'invocation. Le statut de transmission appartient à ModelCallRecord, pas à une mutation du manifeste.
-- ipc-query / ipc-query-response : enveloppe de lecture et réponse avec watermark transactionnel optionnel. La variante `terminal_acquisition_response` décrit le [résultat causal F011](../features/F011-terminal-pool/interfaces.md#lecture-causale-de-lacquisition).
+- ipc-query / ipc-query-response : enveloppe de lecture et réponse avec watermark transactionnel optionnel. La variante `terminal_acquisition_response` décrit le [résultat causal F011](../features/F011-terminal-pool/interfaces.md#lecture-causale-de-lacquisition). La variante `workflow_run_list_response` impose un watermark pour la [page de runs F005](../features/F005-workflow-engine/interfaces.md#liste-des-runs-par-projet).
 - ipc-hello : trames de négociation Hello client-serveur (HelloRequest et HelloResponse, livrable M0).
 - ipc-subscribe-events : abonnement aux événements et trames de flux/reprise (SubscribeEventsRequest et SubscribeEventsFrame, livrable M0).
 - ipc-client-upload-segment : trame de segment pour l'import de données client_upload (ClientUploadSegment, livrable M0).
@@ -19,6 +19,12 @@ Ces JSON Schema 2020-12 décrivent des **contrats Unleash de conception**, à im
 Un digest se compare après normalisation vers le couple (algorithme, octets) : un champ nommé `sha256` en hexadécimal nu, la forme `sha256:<hex>` et l'objet `{algorithm: "sha256", hex}` sont équivalents. Toute nouvelle version de schéma adopte la forme `sha256:<hex>`.
 
 Le profil de validation active explicitement les formats UUID/date-time ; JSON Schema n'impose pas à tous les validateurs de les vérifier. Détecter aussi les clés dupliquées pendant décodage, avant un parseur qui les écraserait. Interdire résolution réseau de $ref ; résoudre uniquement le catalogue local versionné autorisé.
+
+## Bundle de skill v2
+
+Le registre local résout `urn:ovpt:unleash:skill:2`. Le schéma partage avec V1 les propriétés du bundle, dont le contrat et l'ACL. Il exige le descripteur fermé `native_executor` contenant `kind: "json_sha256"` et `version: 1`. JSON Schema vérifie la valeur numérique. Dans les octets épinglés, le lecteur Rust attend le littéral entier `1`. [Schéma V2](skill-v2.schema.json)
+
+Le champ `resources[].sha256` de V2 s'écrit `sha256:` suivi de 64 chiffres hexadécimaux minuscules. V1 encode ce champ sur 64 chiffres hexadécimaux nus. Le profil local de publication exige `resources: []`. [Schéma V1](skill.schema.json), [exemple V2](../examples/native-json-sha256-skill.json)
 
 ## Limites qui doivent rester visibles
 

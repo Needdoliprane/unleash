@@ -58,7 +58,8 @@ impl UnleashStore {
     ///
     /// # Errors
     /// Refuses invalid, stale or conflicting activation plans and missing
-    /// definitions. Each task consumes one activation, including retries.
+    /// definitions. A task below a choice needs a durable branch decision.
+    /// Each task consumes one activation, including retries.
     /// If the run has no established budget, a new activation is refused.
     /// An agent task of a run whose engaged definition sets
     /// `model_policy=forbidden` is refused before any effect (REQ-MODEL-018).
@@ -219,8 +220,8 @@ fn verify_run(
     Ok(run)
 }
 
-/// Verify file contents outside the transaction. The writer checks the same
-/// run revision, immutable hashes and live source reference again.
+/// Verify file contents and choice ancestry outside the transaction.
+/// The writer checks the same run revision, immutable hashes and live source reference again.
 pub(crate) fn verify_definition(
     store: &UnleashStore,
     req: &CommitCommandRequest,
@@ -236,7 +237,7 @@ pub(crate) fn verify_definition(
         let json = std::str::from_utf8(&bytes)
             .map_err(|_| invalid("workflow definition must be UTF-8"))?;
         let definition: Value = from_json_str_strict(json)?;
-        let node = verify_task_node(&definition, &plan.definition_node_id, plan.step_attempt)?;
+        let task = verify_task_location(&definition, &plan.definition_node_id, plan.step_attempt)?;
         // REQ-MODEL-018: the policy is read from the verified bytes of the engaged
         // definition (INV-018); the writer then checks that same definition hash.
         require_agent_task_allowed(
@@ -250,8 +251,14 @@ pub(crate) fn verify_definition(
                 &run.mission_id,
                 &run.version_id,
                 &plan,
-                node,
+                task.node,
             )?;
+        }
+        // REQ-WF-003: branch membership alone cannot attest the reducer's choice.
+        if task.has_choice_ancestor {
+            return Err(StoreError::EvidenceUnavailable(
+                "workflow branch has no durable choice decision".to_owned(),
+            ));
         }
         Ok(())
     })
@@ -262,19 +269,32 @@ pub(crate) fn verify_task_node<'definition>(
     node_id: &str,
     step_attempt: u32,
 ) -> Result<&'definition Value, StoreError> {
+    Ok(verify_task_location(definition, node_id, step_attempt)?.node)
+}
+
+struct TaskLocation<'definition> {
+    node: &'definition Value,
+    has_choice_ancestor: bool,
+}
+
+fn verify_task_location<'definition>(
+    definition: &'definition Value,
+    node_id: &str,
+    step_attempt: u32,
+) -> Result<TaskLocation<'definition>, StoreError> {
     if !matches!(
         definition.get("schema_version").and_then(Value::as_str),
         Some("unleash.workflow.v1" | "unleash.workflow.v1.1" | "unleash.workflow.v1.2")
     ) {
         return Err(invalid("unsupported workflow definition"));
     }
-    let mut pending = vec![
-        definition
-            .get("body")
-            .ok_or_else(|| invalid("missing workflow body"))?,
-    ];
+    let body = definition
+        .get("body")
+        .ok_or_else(|| invalid("missing workflow body"))?;
+    let mut pending = vec![(body, false)];
+    let mut children = Vec::new();
     let mut matching = None;
-    while let Some(node) = pending.pop() {
+    while let Some((node, has_choice_ancestor)) = pending.pop() {
         let kind = node.get("kind").and_then(Value::as_str);
         if node.get("id").and_then(Value::as_str) == Some(node_id) {
             if matching.is_some() || kind != Some("task") {
@@ -289,9 +309,18 @@ pub(crate) fn verify_task_node<'definition>(
             if u64::from(step_attempt) > maximum {
                 return Err(invalid("step attempt above the pinned definition limit"));
             }
-            matching = Some(node);
+            matching = Some(TaskLocation {
+                node,
+                has_choice_ancestor,
+            });
         }
-        push_workflow_children(&mut pending, node);
+        push_workflow_children(&mut children, node);
+        let child_has_choice_ancestor = has_choice_ancestor || kind == Some("choice");
+        pending.extend(
+            children
+                .drain(..)
+                .map(|child| (child, child_has_choice_ancestor)),
+        );
     }
     matching.ok_or_else(|| invalid("task missing from pinned definition"))
 }

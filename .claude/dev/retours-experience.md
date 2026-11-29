@@ -2,6 +2,12 @@
 
 Le [skill `retex`](../skills/retex/SKILL.md) utilise cette base pour retrouver les corrections qui s’appliquent au cas rencontré. À [G7](goal-protocol.md#7-clôture-et-rapport), `retro` reprend les mêmes entrées pour comparer leurs effets. Le journal du goal conserve les observations et la fiche donne l’état courant de la livraison.
 
+## RETEX-008 — Qualifier le schéma courant avant la V1
+
+Les travaux M2 et M3 avaient des critères de sortie pour la transition V021 et les montées de version MySQL. Le 28 novembre 2026, Louis demande de repartir d’une base vide à chaque changement de schéma de développement.
+
+[ADR-23](../architecture/adr/ADR-23-current-database-schema.md) remplace ces critères. Le contrôle utile de F002 porte sur la création à vide, la relecture d’un reçu après redémarrage au même schéma et le refus d’une base incompatible sans mutation. Les résultats des anciennes transitions restent datés dans les journaux.
+
 ## RETEX-001 — Raccorder le parcours avant de compter un lot clos
 
 Sur M2, les intégrations ont ajouté le démarrage du run, la création d’agent, des commandes de profils et la lecture de la préférence du skill. Le premier `AssignTask` vérifié consommait encore un bundle publié par le banc. Le suivi répétait `13/16` et détaillait les sous-lots sans identifier assez tôt le premier raccord qui permettrait d’accepter l’un des trois lots ouverts.
@@ -31,6 +37,8 @@ Au redémarrage du 22 novembre, les écritures du banc et deux tests du Store on
 Le 23 novembre, ROOT a essayé plusieurs volumes avant de lire le journal de lancement macOS. Le journal retrouve la demande d’autorisation de Lima, du prévol Virtualization et de llama.cpp, sur SMB et sur les volumes de comparaison. Une expiration seule ne permettait pas de localiser la cause. Les règles de test placent maintenant cette lecture avant un changement de volume ou la préparation de l’invité. La [preuve de lancement](../state/goals/g0003-m2/journal.md#preuve-retex-004--autorisation-de-lancement-macos) situe le blocage au premier prévol et conserve les conditions de reprise.
 
 Sur la fixture Ollama de Q-19, le port était en écoute pendant la détection du GPU. La première sonde a interrompu ce démarrage. Après correction du banc, deux sondes ont expiré puis l’API a répondu sur le même PID, avant l’échéance de démarrage. Après un autre arrêt, la lecture du manifeste v2 a retrouvé l’import engagé et permis de reprendre avec le modèle existant. Voir la [reprise de la fixture Ollama](../state/goals/g0003-m2/journal.md#reprise-de-la-fixture-ollama).
+
+Sur M3, le premier essai de démarrage s’arrête avant compilation sur la résolution hors ligne de `sqlx`. Le `CARGO_HOME` par défaut ne permet pas d’extraire les archives du registre de remplacement dans son montage en lecture seule. Pour les arbres qui contiennent ce verrou Cargo, reprendre ensemble la configuration de source F002 et son `CARGO_HOME` de projet inscriptible dans Docker, y compris pour les tests SQLite. Le premier essai avec ce couple compile et atteint l’assertion de la régression sur `56f496d`. Le journal M3 consigne la commande et le résultat dans « Témoin d’initialisation du daemon ».
 
 ## RETEX-005 — Valider les expressions du workflow avant intégration
 

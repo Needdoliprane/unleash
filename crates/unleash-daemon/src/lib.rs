@@ -51,12 +51,14 @@ mod terminal_service;
 pub mod worker_launch;
 #[cfg(test)]
 mod worker_shutdown_tests;
+mod workflow_validation_catalogue;
+mod workflow_validation_service;
 #[cfg(test)]
 #[path = "../../unleash-store/tests/support/workflow_run.rs"]
 mod workflow_run;
 
 pub use auth::{AuthVerifierPort, AuthenticatedSession, Capability, PeerUidAuthVerifier};
-pub use config::{DaemonConfig, PostCommitAction, PostCommitHook, StoreOverrides};
+pub use config::{DaemonConfig, PostCommitAction, PostCommitHook, StorageBackend, StoreOverrides};
 pub use daemon::{DaemonHandle, DaemonStartOutcome, UnleashDaemon};
 pub use error::DaemonError;
 pub use executors::{
@@ -66,5 +68,7 @@ pub use executors::{
 pub use recovery::RecoveryGate;
 pub use subscriptions::SubscriptionHub;
 
+#[cfg(test)]
+mod start_assignment_attestation_tests;
 #[cfg(test)]
 mod start_assignment_tests;
