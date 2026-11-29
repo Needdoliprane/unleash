@@ -2071,8 +2071,9 @@ pub(crate) fn guard_observation(
                 tx.execute("UPDATE terminal_control_intents SET state='outcome_unknown',revision=revision+1 WHERE action_id=?1 AND state='handshake_resolved' AND dispatch_id=?2",params![action_id.to_string(),receipt.dispatch_id.to_string()])?;
             }
         } else if receipt.state != ActionState::ObservedFailure
-            && !proof
-                .is_some_and(|p| canonical_sha256(phase).is_ok_and(|digest| p.phase_digest == digest))
+            && !proof.is_some_and(|p| {
+                canonical_sha256(phase).is_ok_and(|digest| p.phase_digest == digest)
+            })
         {
             return Err(invalid(
                 "terminal control observation producer not qualified",

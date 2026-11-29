@@ -1256,8 +1256,14 @@ fn t_f011_003_refused_launch_is_an_observed_failure_without_proof_or_allocation_
         TerminalAllocationState::Allocated,
         "le lancement n'est pas résolu"
     );
-    assert_eq!(after.revision, before.revision, "l'allocation n'est pas modifiée");
-    assert_eq!(after.dispatch_id, None, "le permis à usage unique est intact");
+    assert_eq!(
+        after.revision, before.revision,
+        "l'allocation n'est pas modifiée"
+    );
+    assert_eq!(
+        after.dispatch_id, None,
+        "le permis à usage unique est intact"
+    );
     assert_eq!(
         after.action_state,
         Some(unleash_domain::ActionState::ObservedFailure),
