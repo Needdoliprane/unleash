@@ -61,6 +61,12 @@ async fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Ok(DaemonStartOutcome::Started(handle)) => {
+            // Le worker d'invocation empaqueté est le binaire voisin du daemon ; sa sélection
+            // réveille le tour d'ordonnancement (`REQ-AGENT-005`).
+            if let Ok(executable) = std::env::current_exe() {
+                let _ = handle
+                    .select_packaged_worker(executable.with_file_name("unleash-agent-worker"));
+            }
             if args.ready_json {
                 let line = json!({
                     "status": "ready",
