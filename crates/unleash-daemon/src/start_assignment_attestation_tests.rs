@@ -1,6 +1,10 @@
 //! IPC qualification of the first task's published context and assignment.
 
-use std::{os::unix::fs::PermissionsExt, sync::Arc, time::Duration};
+use std::{
+    os::unix::fs::PermissionsExt,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use serde_json::{Value, json};
 use unleash_client::{ClientConfig, ClientError, UnleashClient};
@@ -14,8 +18,8 @@ use unleash_protocol::{
     ReasonCode, ReceiptState, canonical_sha256,
 };
 use unleash_store::{
-    AdmissionSnapshotToken, CallerAuthority, InitialContextPlan, PreparedTaskAssignment,
-    StoreConfig, StoreError, UnleashStore,
+    AdmissionSnapshotToken, CallerAuthority, ExecutionAdmissionSnapshot, InitialContextPlan,
+    PreparedTaskAssignment, StoreConfig, StoreError, UnleashStore,
 };
 use unleash_testkit::ManualClock;
 use uuid::Uuid;
@@ -678,12 +682,13 @@ fn publish_bundle_with_mismatched_profile(
 ) -> Result<Sha256Digest, StoreError> {
     let facts = facts(store, &assign);
     let daemon = store.daemon_state()?;
-    let profile = store
-        .resolve_provider_profile_snapshot(PROFILE, 1)?
-        .value
-        .unwrap();
-    let policy =
-        json!({"model_policy":"allowed_bounded","locality":"local_only","fallback_allowed":false});
+    // REQ-MODEL-002 : le bundle est matérielisé depuis la politique de rôle épinglée, publiée
+    // pour le profil de la fixture ; seule l'empreinte présentée du profil diverge.
+    let (profile, policy) = workflow_run::workflow_task::fixture_model_policy(
+        store,
+        assign.project_id.unwrap(),
+        PROFILE,
+    );
     let context = json!({
         "schema_version":1,"session_id":facts.session,"base_session_revision":0,
         "parent_manifest_id":null,"entries":[],"trigger_event_id":facts.trigger,
@@ -706,6 +711,9 @@ fn publish_bundle_with_mismatched_profile(
         "requested_model_profile_version_id":profile.profile_version_ref,
         "requested_model_profile_digest":presented_digest,
         "allowed_model_policy_hash":canonical_sha256(&policy)?,
+        "limits":policy.get("limits").unwrap(),
+        "role_model_policy":policy.get("role_model_policy").unwrap(),
+        "effective_model_policy":policy,
         "scope_id":facts.scope,"scope_revision":1,"initial_context_manifest_id":MANIFEST,
     });
     store.publish_effective_task_bundle(
@@ -1163,6 +1171,33 @@ fn record_unqualified_observation(
     evidence_id
 }
 
+/// Attend que l'observation renouvelée d'une affectation remplace l'attestation `previous`.
+fn wait_for_renewed_attestation(
+    store: &UnleashStore,
+    unit: unleash_store::AdmissionUnit,
+    previous: Uuid,
+) -> ExecutionAdmissionSnapshot {
+    let pool = store.global_execution_pool_id().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let snapshot = store.execution_admission_snapshot(pool).unwrap();
+        let renewed = snapshot
+            .queued
+            .iter()
+            .find(|candidate| candidate.unit == unit)
+            .and_then(|candidate| candidate.eligibility_evidence);
+        if renewed.is_some_and(|evidence| evidence != previous) {
+            return snapshot;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "le reçu rejoué n'a pas renouvelé l'observation de l'affectation"
+        );
+        std::thread::sleep(remaining.min(Duration::from_millis(20)));
+    }
+}
+
 fn assert_recovered_admission(store: &UnleashStore, assignment: &AttestedAssignment) {
     use crate::execution_scheduler::{ExecutionSchedulingInputs, schedule_execution};
     use unleash_store::{AdmissionOutcome, AdmissionUnit};
@@ -1174,11 +1209,18 @@ fn assert_recovered_admission(store: &UnleashStore, assignment: &AttestedAssignm
         inputs.budgets.insert(unit, Vec::new());
         schedule_execution(store, pool, token, inputs)
     };
-    let snapshot = store.execution_admission_snapshot(pool).unwrap();
-    assert!(
-        snapshot.queued.iter().any(|candidate| {
-            candidate.unit == unit && candidate.eligibility_evidence.is_none()
-        })
+    // Le reçu d'affectation rejoué après la reprise renouvelle l'observation dans l'époque
+    // courante (REQ-AGENT-005) : l'attestation d'avant la reprise, liée à l'époque précédente,
+    // n'est jamais reprise.
+    let snapshot = wait_for_renewed_attestation(store, unit, assignment.evidence);
+    assert_ne!(
+        snapshot
+            .queued
+            .iter()
+            .find(|candidate| candidate.unit == unit)
+            .and_then(|candidate| candidate.eligibility_evidence),
+        Some(assignment.evidence),
+        "l'attestation d'avant la reprise n'est jamais reprise"
     );
     assert!(matches!(
         schedule(assignment.token),
@@ -1231,10 +1273,42 @@ fn assert_recovered_admission(store: &UnleashStore, assignment: &AttestedAssignm
     );
 }
 
+/// Publie la politique épinglée par le rôle de la fixture (`policy.fixture`) pour le profil
+/// `PROFILE` (REQ-MODEL-002) : tout bundle de tâche en est matérielisé.
+async fn publish_fixture_assignment_policy(route: &mut Route) {
+    let project = route.assign.project_id.unwrap();
+    let profile = configured_profile_reference(&mut route.client, &route.assign, PROFILE).await;
+    let scope = json!({"kind":"project","owner_id":project});
+    let policy = json!({
+        "operation":"publish","policy_id":"policy.fixture",
+        "allowed_profiles":[profile],"allowed_capabilities":["text"],"fallback_profiles":[],
+        "limits":{"max_llm_calls":1,"max_output_tokens":128,"max_cost_microusd":10000,
+            "max_duration_seconds":60}
+    });
+    let configure = command(
+        &route.assign,
+        0x59a6,
+        "SetSettings",
+        project.as_uuid(),
+        0,
+        json!({"scope_kind":"project","scope_id":project,"patch":{
+            "model_selection_binding":{
+                "operation":"upsert","configuration_scope":scope,
+                "skill_ref":{"skill_id":"skill.fixture","skill_version":1,"skill_scope":scope},
+                "preferred_profile_ref":profile
+            },
+            "model_policy_version":policy
+        }}),
+    );
+    let publication = route.client.send_command(&configure).await.unwrap();
+    assert_eq!(publication.state, ReceiptState::Accepted);
+}
+
 // T-F003-002 — Refus d'une empreinte divergente pour le profil exact.
 #[tokio::test]
 async fn refuses_a_bundle_profile_digest_that_differs_from_its_configured_version() {
-    let route = route().await;
+    let mut route = route().await;
+    publish_fixture_assignment_policy(&mut route).await;
     let result = publish_mismatched_bundle(&route).await;
     assert!(
         matches!(result, Err(StoreError::EvidenceUnavailable(message))
