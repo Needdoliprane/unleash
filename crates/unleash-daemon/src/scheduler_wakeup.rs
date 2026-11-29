@@ -20,12 +20,4 @@ impl SchedulerWakeup {
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(executable);
     }
-
-    /// Worker empaqueté sélectionné, s'il existe.
-    pub(crate) fn packaged_worker(&self) -> Option<PathBuf> {
-        self.packaged_worker
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
-    }
 }
