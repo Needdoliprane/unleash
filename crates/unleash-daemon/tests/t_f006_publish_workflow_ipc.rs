@@ -1124,7 +1124,9 @@ struct NativePublication {
 #[derive(Clone, Copy)]
 enum NativeWorkflowBody {
     Task,
-    SingleTaskSequence,
+    SingleTaskSequence {
+        success_when: fn(Sha256Digest) -> Value,
+    },
 }
 
 fn seed_native_publication(
@@ -1150,13 +1152,13 @@ fn seed_native_publication(
         NativeWorkflowBody::Task => {
             json!({"op": "exists", "path": "/results/develop/outputs/sha256"})
         }
-        NativeWorkflowBody::SingleTaskSequence => {
+        NativeWorkflowBody::SingleTaskSequence { success_when } => {
             let inputs = definition
                 .pointer("/body/inputs")
                 .expect("entrées épinglées de la tâche");
             let expected = canonical_sha256(inputs).expect("empreinte des entrées épinglées");
             workflow_sequence::sequence_at_budget(&mut definition, 2);
-            json!({"op": "eq", "path": "/results/delivery/outputs/sha256", "value": expected})
+            success_when(expected)
         }
     };
     *definition
@@ -2606,6 +2608,42 @@ async fn t_f008_006_persists_completion_rule_verdict_for_native_output() {
 #[tokio::test]
 #[ignore = "requires the packaged Rust worker via UNLEASH_TEST_AGENT_WORKER_BIN"]
 async fn t_f008_006_native_sequence_observes_normal_completion() {
+    assert_native_sequence_completion(
+        |expected| {
+            json!({
+                "op": "eq",
+                "path": "/results/delivery/outputs/sha256",
+                "value": expected
+            })
+        },
+        "succeeded",
+        None,
+    )
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires the packaged Rust worker via UNLEASH_TEST_AGENT_WORKER_BIN"]
+async fn t_f008_006_native_sequence_fails_when_validated_output_does_not_meet_done() {
+    assert_native_sequence_completion(
+        |expected| {
+            json!({
+                "op": "ne",
+                "path": "/results/develop/outputs/sha256",
+                "value": expected
+            })
+        },
+        "failed",
+        Some("DONE_NOT_MET"),
+    )
+    .await;
+}
+
+async fn assert_native_sequence_completion(
+    success_when: fn(Sha256Digest) -> Value,
+    expected_state: &str,
+    expected_reason: Option<&str>,
+) {
     let executable = PathBuf::from(
         std::env::var_os("UNLEASH_TEST_AGENT_WORKER_BIN").expect("chemin du worker Rust du banc"),
     );
@@ -2616,7 +2654,7 @@ async fn t_f008_006_native_sequence_observes_normal_completion() {
         data.path(),
         rendezvous.path(),
         FixtureSkillContract::NativeInputAndOutput,
-        NativeWorkflowBody::SingleTaskSequence,
+        NativeWorkflowBody::SingleTaskSequence { success_when },
         Some(&executable),
     )
     .await;
@@ -2628,13 +2666,6 @@ async fn t_f008_006_native_sequence_observes_normal_completion() {
     let detail = wait_for_native_sequence_end(&mut run.client, run_id).await;
     let events =
         read_publication_events(&run.client, run.receipt.event_cursor, detail.watermark).await;
-    drop(run.client);
-    run.daemon
-        .shutdown_graceful("F008 après la lecture de la fin de séquence")
-        .await
-        .expect("arrêter le daemon après GetRun");
-    drop(run.daemon);
-
     let (attempt, digest) = output.expect("sortie de la tentative du worker natif");
     let verdict = assert_native_output_contract_verdict(
         &events,
@@ -2646,10 +2677,23 @@ async fn t_f008_006_native_sequence_observes_normal_completion() {
     );
     assert_eq!(
         detail.state(),
-        Some("succeeded"),
-        "GetRun doit exposer la fin normale de la séquence avant l'arrêt du daemon"
+        Some(expected_state),
+        "GetRun doit exposer la décision de success_when avant l'arrêt du daemon"
     );
-    let terminal = assert_native_sequence_end(&events, &detail, &assignment, attempt, verdict);
+    let terminal = assert_native_sequence_end(
+        &events,
+        &detail,
+        &assignment,
+        attempt,
+        verdict,
+        expected_reason,
+    );
+    drop(run.client);
+    run.daemon
+        .shutdown_graceful("F008 après la lecture de la fin de séquence")
+        .await
+        .expect("arrêter le daemon après GetRun");
+    drop(run.daemon);
     let (daemon, mut client) = start_native_fixture_daemon(run.config, Some(&executable)).await;
     let replay = client.send_command(&assignment.command).await;
     let restored = client
@@ -2670,8 +2714,24 @@ async fn t_f008_006_native_sequence_observes_normal_completion() {
         .expect("retirer le rendez-vous de fixture");
     assert_eq!(replay.expect("rejouer l'affectation"), assignment.receipt);
     assert_eq!(restored.result, detail.result);
+    let replayed_verdict = assert_native_output_contract_verdict(
+        &history,
+        run_id,
+        &run.projection,
+        &assignment,
+        attempt,
+        digest,
+    );
+    assert_eq!(replayed_verdict, verdict);
     assert_eq!(
-        assert_native_sequence_end(&history, &restored, &assignment, attempt, verdict),
+        assert_native_sequence_end(
+            &history,
+            &restored,
+            &assignment,
+            attempt,
+            replayed_verdict,
+            expected_reason,
+        ),
         terminal
     );
 }
@@ -2682,6 +2742,7 @@ fn assert_native_sequence_end<'a>(
     assignment: &NativeAssignment,
     attempt: AttemptId,
     verdict: &EventEnvelope,
+    expected_reason: Option<&str>,
 ) -> &'a EventEnvelope {
     let single_event = |kind: &str, aggregate: Uuid| {
         let mut matching = events
@@ -2701,10 +2762,28 @@ fn assert_native_sequence_end<'a>(
         Some(&json!(true))
     );
     assert_eq!(completed.payload.get("exit_code"), Some(&json!(0)));
+    let task = single_event("TaskCompleted", assignment.task.as_uuid());
+    assert_eq!(task.payload.get("state"), Some(&json!("succeeded")));
+    assert_eq!(task.payload.get("attempt_id"), Some(&json!(attempt)));
+    assert_eq!(
+        task.payload.get("output_sha256"),
+        verdict.payload.get("output_sha256")
+    );
     let terminal = single_event("RunTerminated", verdict.aggregate_id);
-    assert!(verdict.sequence < completed.sequence && completed.sequence < terminal.sequence);
+    assert!(
+        verdict.sequence < completed.sequence
+            && completed.sequence < task.sequence
+            && task.sequence < terminal.sequence
+    );
     assert_eq!(terminal.project_id, Some(PROJECT));
-    assert_eq!(terminal.payload.get("state"), Some(&json!("succeeded")));
+    assert_eq!(
+        terminal.payload.get("state").and_then(Value::as_str),
+        detail.state()
+    );
+    assert_eq!(
+        terminal.payload.get("reason").and_then(Value::as_str),
+        expected_reason
+    );
     assert_eq!(
         detail.revision(),
         Some(terminal.aggregate_revision.as_u64())
