@@ -21,6 +21,7 @@ use std::collections::HashSet;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use unleash_action_broker::ActionExecutionFailure;
@@ -184,7 +185,13 @@ impl LaunchFixture {
     /// Chaque demande d'arrêt garde son propre délai, et le démon rend une erreur tant qu'un
     /// travail admis ou un propriétaire du store reste actif. La demande est rejouée, bornée,
     /// comme le font les tests de sauvegarde du démon.
-    async fn finish(self, reason: &str) -> Result<(), Box<dyn std::error::Error>> {
+    ///
+    /// Rend les répertoires de la fixture : ils vivent jusqu'à ce que l'appelant les lâche, si
+    /// une lecture après l'arrêt du démon est nécessaire.
+    async fn finish(
+        self,
+        reason: &str,
+    ) -> Result<Vec<tempfile::TempDir>, Box<dyn std::error::Error>> {
         let Self {
             daemon,
             runtime,
@@ -209,8 +216,7 @@ impl LaunchFixture {
                 Err(error) => return Err(format!("{error:?}").into()),
             }
         }
-        drop(directories);
-        Ok(())
+        Ok(directories)
     }
 
     /// Prépare et commet l'allocation sans lancer l'hôte : le lancement revient au test.
@@ -476,6 +482,76 @@ async fn t_f011_003_unavailable_random_source_refuses_the_launch_without_durable
         "aucun répertoire ni fichier d'hôte n'est créé"
     );
     fixture.finish("req-term-003 refus").await?;
+    Ok(())
+}
+
+/// Source qui compte ses tirages et refuse toujours : une seconde entrée qui atteindrait
+/// l'exécuteur est comptée, sans lancer d'hôte.
+struct CountingRefusal(Arc<AtomicUsize>);
+
+impl ControlSecretSource for CountingRefusal {
+    fn generate(&self) -> Result<HostControlSecret, ProcessHostError> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Err(ProcessHostError::RandomSourceUnavailable)
+    }
+}
+
+// T-F011-003 / AC-F011-003 / REQ-TERM-003
+// Propriété (d) : un refus certain n'est jamais suivi d'une exécution de la même action. Une
+// nouvelle entrée sur la même allocation, comme en fait un rejeu d'`AcquireTerminal`, n'atteint
+// pas l'exécuteur.
+#[tokio::test]
+async fn t_f011_003_certain_refusal_cannot_be_reentered_on_the_same_allocation() -> TestResult {
+    let fixture = LaunchFixture::start().await?;
+    let terminal = fixture.allocate(10_000).await?;
+    start_with(
+        &fixture.runtime,
+        terminal,
+        Arc::new(UnavailableRandomSource),
+    );
+    let refused = fixture.settled(terminal).await?;
+    assert_eq!(
+        refused.action_state,
+        Some(ActionState::ObservedFailure),
+        "précondition : le lancement est refusé certainement"
+    );
+    assert!(refused.dispatch_id.is_none(), "précondition : permis intact");
+    let data_root = fixture.runtime.store.config().data_root.clone();
+
+    // Seconde entrée par le point d'entrée du lancement, avec une source qui compte.
+    let draws = Arc::new(AtomicUsize::new(0));
+    start_with(
+        &fixture.runtime,
+        terminal,
+        Arc::new(CountingRefusal(Arc::clone(&draws))),
+    );
+    // Le drainage réel termine toute tâche de lancement : ce qui est observé ensuite est final.
+    let directories = fixture.finish("req-term-003 double entrée").await?;
+    assert_eq!(
+        draws.load(Ordering::SeqCst),
+        0,
+        "une nouvelle entrée n'atteint pas l'exécuteur après un refus certain"
+    );
+    let conn = rusqlite::Connection::open_with_flags(
+        data_root.join("unleash-authority.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    let (state, dispatch_id, action): (String, Option<String>, String) = conn.query_row(
+        "SELECT t.state,t.dispatch_id,a.state FROM terminal_allocations t JOIN actions a ON a.action_id=t.action_id WHERE t.terminal_id=?1",
+        [terminal.to_string()],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    assert_eq!(state, "allocated", "le lancement n'est pas résolu");
+    assert_eq!(dispatch_id, None, "le permis à usage unique est intact");
+    assert_eq!(
+        action, "observed_failure",
+        "le jugement du refus certain n'est pas remplacé"
+    );
+    assert!(
+        !data_root.join("process-hosts").exists(),
+        "aucun hôte n'est créé"
+    );
+    drop(directories);
     Ok(())
 }
 
