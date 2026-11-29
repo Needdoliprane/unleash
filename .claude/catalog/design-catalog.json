@@ -3211,7 +3211,7 @@
       "acceptance_id": "AC-F011-003",
       "test_id": "T-F011-003",
       "evidence_id": "EV-F011-003",
-      "evidence_expected": "SIGKILL daemon pendant sortie PTY, relance même lignée ; hashes/offsets et epoch ; ancien token rejeté, autre authority_generation refusée quel que soit son epoch.",
+      "evidence_expected": "SIGKILL daemon pendant sortie PTY, relance même lignée ; hashes/offsets et epoch ; ancien token rejeté, autre authority_generation refusée quel que soit son epoch. Secret de contrôle : deux secrets successifs diffèrent et ne dérivent pas du générateur d’identifiants ; le secret est tiré avant le permis à usage unique (allocation `allocated` au moment du tirage) ; une source d’aléa indisponible refuse certainement le lancement sans écriture d’effet (révision, permis et répertoire d’hôte intacts, action `observed_failure`) ; un refus certain n’est jamais suivi d’une exécution de la même action ; un échec après création de l’hôte reste une issue inconnue ; chaque garde du magasin n’admet un refus certain sans preuve OS que permis non consommé, et jamais pour un renouvellement.",
       "product_test_status": "not_run"
     },
     {
