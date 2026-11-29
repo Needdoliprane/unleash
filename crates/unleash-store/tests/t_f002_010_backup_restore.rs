@@ -80,7 +80,8 @@ impl ExecutorNeutralizer for Host100Neutralizer {
 }
 
 #[test]
-fn t_f002_010_requires_a_self_contained_backup_snapshot() -> Result<(), Box<dyn std::error::Error>> {
+fn t_f002_010_requires_a_self_contained_backup_snapshot() -> Result<(), Box<dyn std::error::Error>>
+{
     let dir = local_test_dir("f002-010-self-contained-backup")?;
     let source = StoreConfig::new(dir.path().join("source"));
     let target = StoreConfig::new(dir.path().join("target"));
