@@ -2019,6 +2019,41 @@ de plus. Ces mesures portent sur l’espace du banc Docker.
   d'amorçage des données de développement » est ouverte : un jeu de
   données reproductible reposé par les opérations du daemon, maintenu
   avec les contrats, en lieu et place de toute migration.
+
+- **Deux tranches M2 intégrées au jalon** (`goal/g0003-m2@ee35080c`) :
+  `task/g0003-m2/probe-budgets@175af549` (25 commits ; identité du
+  profil de sonde, budgets et plafond ; deux revues « intégrer sous
+  conditions », conditions de branche levées et vérifiées par les deux
+  relecteurs ; garde « profil du probe changé » conservée) et
+  `task/g0003-m2/rendezvous-linux-port@5c22abe7` (REQ-CORE-001 :
+  candidat unique `/run/user/<uid>/unleash`, `failed_start` avec
+  remédiation avant toute création ; deux revues « intégrer sous
+  conditions » sans différer l'intégration). Gates complètes de la
+  composition sur le SHA exact, dans le banc commun : renderer ×5,
+  formatage, Clippy, campagne 954 réussites, 0 échec, 28 ignorés sur 160
+  sorties, rustdoc, cargo-deny, tous à 0
+  (`.claude/evidence/g0003-m2/compose-20261129/gates-m2comp/`).
+- **Conditions encore ouvertes avant de publier ces deux tranches sur
+  `dev`** : rendezvous — précision de dossier de la source (`68e99fbf`)
+  et cas `T-F001-001` décrits ; témoins indépendants de l'état réel de
+  `/run/user` et `/tmp` ; points ouverts au journal (fait ci-dessous
+  dans le journal M2) ; démarrage réel par défaut sur macOS ;
+  intermittence de `t_f011_005_real_daemon_commits_native_receipt_before
+  _causal_sequence_one` (un échec sur quatre au même SHA : préexistence
+  à établir). Le rédacteur a repris ces retours.
+- **Marqueur de conflit suivi dans l'index du dossier** (`896d64a0`) :
+  un `<<<<<<< HEAD` subsistait à la ligne 69 de `.claude/INDEX.md`
+  depuis la résolution du cherry-pick de l'ADR-23 (`fdbe343d`),
+  invisible pour `validate.py` ; trouvé par la revue indépendante du
+  dossier avant publication. La liste est régénérée par `index.py` ; la
+  publication sur `dev` et la fusion dans la lignée intégrée refusent
+  désormais un arbre qui contient un marqueur suivi (`no-conflict-
+  markers.sh`). RETEX-014.
+- **Deuxième plafond d'utilisation des sous-agents** (19:10 UTC) : huit
+  sous-agents arrêtés (réveil F003, port SEC-007-P/TERM-003-P, retours
+  rendezvous, réconciliation M3, retrait des chemins `legacy`, `unleash
+  dev seed`, revue M2-G, revue du dossier) ; tous repris dans leur
+  conversation à 19:20 UTC, travaux et worktrees conservés.
 - (REQ-MODEL-015, REQ-MODEL-006). Le dossier exige un placement
 - `approved_remote` ; `PlacementMethod` ne connaît que
 - `ManagedProcessNoEgress` : une sonde distante tarifiée se prépare mais
