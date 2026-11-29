@@ -104,6 +104,11 @@ require_bench() {
     if [ "$shared" = true ]; then verify_shared_layout; fi
 }
 
+# Nom du volume Docker monté sur /cargo-target par un banc nommé (vide pour un montage sans nom).
+shared_volume_mounted() {
+    dock 90s container inspect --format '{{range .Mounts}}{{if eq .Destination "/cargo-target"}}{{.Name}}{{end}}{{end}}' "$1" 2>/dev/null || true
+}
+
 # Le démon exige une colonne PID dès que des options ps sont fournies à docker top.
 require_idle() {
     processes=$(dock 240s top "$1" -eo pid,comm)
@@ -457,8 +462,22 @@ run_logged() {
             fi
             ;;
     esac
-    if [ "$shared" = true ]; then
+    # Profil de campagne (ni cache incrémental ni debuginfo) dès que le volume de compilation est le
+    # volume commun : un banc nommé qui le monte sans le sélecteur `shared` compilerait une seconde
+    # famille d'artefacts, plus de 100 Go par campagne, et sature le disque de la machine virtuelle
+    # (RETEX-012). Avec `shared`, la disposition est déjà vérifiée : pas d'inspection.
+    if [ "$shared" = true ] || [ "$(shared_volume_mounted "$bench")" = "$shared_target" ]; then
         set -- env CARGO_INCREMENTAL=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_DEV_DEBUG=0 "$@"
+    fi
+    # Garde d'espace libre sur le volume de compilation : plein, il bloque tous les bancs et les
+    # autres projets de la machine virtuelle (RETEX-012). Seuil par défaut 20 Gio. Une mesure
+    # impossible ne bloque pas le contrôle.
+    free_kib=$(dock 60s exec "$bench" /bin/sh -c 'df -Pk "$1" | awk "NR == 2 { print \$4 }"' sh "$bench_target" 2>/dev/null || true)
+    case $free_kib in ''|*[!0-9]*) free_kib= ;; esac
+    if [ -n "$free_kib" ] && [ "$free_kib" -lt "${UNLEASH_BENCH_MIN_FREE_KIB:-20971520}" ]; then
+        printf 'Espace insuffisant sur le volume de compilation de %s : %s Kio libres, seuil %s Kio. Nettoyer le volume avant de compiler (RETEX-012).\n' \
+            "$bench" "$free_kib" "${UNLEASH_BENCH_MIN_FREE_KIB:-20971520}" >&2
+        return 3
     fi
     # shellcheck disable=SC2016
     dock $((limit + 600))s exec -e "CARGO_HOME=$bench_cargo_home" -e "CARGO_TARGET_DIR=$bench_target" \

@@ -18,7 +18,7 @@
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -40,7 +40,7 @@ use unleash_gui::{
     ensure_operation_kind, tauri_command_name, validate_exposed_operation,
 };
 use unleash_protocol::{ClientKind, OperationKind, OperationName, ReceiptState};
-use unleash_testkit::local_test_dir;
+use unleash_testkit::{OwnedChild, local_test_dir};
 use unleash_tui::{
     BackendCommand, BackendUpdate, ConnectionBanner, MAX_NOTIFICATION_QUEUE, Space,
     TerminalCapabilities, TuiState, apply_backend_update, run_backend_io_worker, run_tui_loop,
@@ -61,18 +61,22 @@ fn unleash_cli_bin() -> PathBuf {
     candidate
 }
 
-fn spawn_unleashd(data_root: &Path, rdv_dir: &Path) -> (Child, Value) {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_unleashd"))
-        .arg("--data-root")
-        .arg(data_root)
-        .arg("--rendezvous-dir")
-        .arg(rdv_dir)
-        .arg("--foreground")
-        .arg("--ready-json")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("Échec lancement binaire unleashd");
+/// Lance le vrai `unleashd` et attend sa ligne `--ready-json`. La garde termine le démon si le test
+/// échoue avant de l'arrêter proprement (RETEX-013).
+fn spawn_unleashd(data_root: &Path, rdv_dir: &Path) -> (OwnedChild, Value) {
+    let mut child = OwnedChild::new(
+        Command::new(env!("CARGO_BIN_EXE_unleashd"))
+            .arg("--data-root")
+            .arg(data_root)
+            .arg("--rendezvous-dir")
+            .arg(rdv_dir)
+            .arg("--foreground")
+            .arg("--ready-json")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("Échec lancement binaire unleashd"),
+    );
 
     let stdout = child.stdout.take().expect("stdout pipe requis");
     let mut reader = BufReader::new(stdout);
@@ -87,6 +91,48 @@ fn spawn_unleashd(data_root: &Path, rdv_dir: &Path) -> (Child, Value) {
     let ready: Value = serde_json::from_str(line.trim()).expect("JSON ready invalide");
     assert_eq!(ready.get("status").and_then(Value::as_str), Some("ready"));
     (child, ready)
+}
+
+fn daemon_is_running(pid: u32) -> bool {
+    Command::new("ps")
+        .args(["-o", "pid=", "-p", &pid.to_string()])
+        .output()
+        .map(|output| output.status.success())
+        .unwrap_or(false)
+}
+
+/// Un test qui échoue (délai dépassé, assertion fausse) ne doit jamais laisser son `unleashd`
+/// derrière lui : dans un banc partagé, un démon orphelin fait refuser tous les contrôles suivants.
+#[test]
+fn e2e_m0_panicking_test_never_leaves_its_daemon_behind() {
+    let rdv = local_test_dir("e2e-surf-guard-rdv").unwrap();
+    std::fs::set_permissions(
+        rdv.path(),
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .unwrap();
+    let data = local_test_dir("e2e-surf-guard-dat").unwrap();
+    let pid = {
+        let (daemon, _ready) = spawn_unleashd(data.path(), rdv.path());
+        let pid = daemon.id();
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _owned_until_the_panic = daemon;
+            panic!("panique du test propriétaire du démon");
+        }));
+        assert!(outcome.is_err(), "la panique attendue n'a pas eu lieu");
+        pid
+    };
+    let alive = daemon_is_running(pid);
+    if alive {
+        // Le témoin rouge ne doit pas laisser l'orphelin bloquer le banc.
+        let _ = Command::new("kill")
+            .args(["-KILL", &pid.to_string()])
+            .status();
+    }
+    assert!(
+        !alive,
+        "le démon survit à la panique de son test (PID {pid})"
+    );
 }
 
 fn run_cli_raw(socket: &Path, args: &[&str]) -> Output {
