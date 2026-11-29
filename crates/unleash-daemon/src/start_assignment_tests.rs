@@ -1571,11 +1571,8 @@ fn assert_live_worker(start: &WorkerStart) -> unleash_platform::OsProcessIdentit
 ///
 /// Chaque réveil accepté porte exactement un tour : la lecture compare les réveils
 /// envoyés aux tours achevés, sans sommeil ni supposition sur l'ordre des tâches.
-async fn settle_scheduler<T>(
-    daemon: &DaemonHandle,
-    trigger: impl std::future::Future<Output = T>,
-) -> T {
-    let value = trigger.await;
+async fn settle_scheduler(daemon: &DaemonHandle, trigger: impl std::future::Future<Output = ()>) {
+    trigger.await;
     let (sent, mut done) = daemon.test_runtime_state().scheduler_progress();
     tokio::time::timeout(
         WORKER_START_DEADLINE,
@@ -1584,7 +1581,6 @@ async fn settle_scheduler<T>(
     .await
     .expect("le tour automatique s'achève")
     .unwrap();
-    value
 }
 
 // T-F003-005 / AC-F003-005 / REQ-AGENT-005 — Après `AssignTask` et son observation, le daemon
@@ -1665,8 +1661,7 @@ async fn t_f003_005_assign_task_wakes_the_daemon_turn_and_starts_the_worker_once
     assert_eq!(attempts[0].get("state"), Some(&json!("running")));
     // Un réveil de plus ne démarre pas un second worker pour la même invocation.
     let state = route.daemon.test_runtime_state();
-    let again = settle_scheduler(&route.daemon, async move { state.wake_scheduler() }).await;
-    assert_eq!(again, ());
+    settle_scheduler(&route.daemon, async move { state.wake_scheduler() }).await;
     let reread = tokio::task::spawn_blocking(move || worker_start(&store, invocation))
         .await
         .unwrap();
@@ -1677,6 +1672,123 @@ async fn t_f003_005_assign_task_wakes_the_daemon_turn_and_starts_the_worker_once
         .shutdown_graceful("finish automatic wake fixture")
         .await
         .unwrap();
+    assert_eq!(report.outcome, StopOutcome::Complete);
+    assert_eq!(
+        unleash_platform::verify_process_identity(&identity).unwrap(),
+        ProcessVerification::Exited
+    );
+}
+
+// T-F003-005 / AC-F003-005 / REQ-AGENT-005 — Après redémarrage, le passage en `ready` du
+// daemon reprend un candidat en attente et admissible, puis le traite une seule fois.
+#[tokio::test]
+#[ignore = "requires the packaged Rust worker via UNLEASH_TEST_AGENT_WORKER_BIN"]
+async fn t_f003_005_daemon_ready_resumes_a_pending_assignment_once() {
+    use unleash_domain::StopOutcome;
+    use unleash_platform::ProcessVerification;
+    use unleash_store::AdmissionUnit;
+
+    // Sans worker sélectionné, l'affectation est attestée et demeure en file.
+    let mut route = route_with_role(true).await;
+    let (_, invocation) = queue_zero_call_assignment(&mut route).await;
+    let observed = wait_for_assignment_observation(&route.daemon, invocation).await;
+    let first_evidence = assignment_evidence(&observed, invocation);
+    let first_epoch = observed.daemon_epoch;
+    assert_eq!(observed.pool.current_occupation, 0);
+    drop(route.client);
+    route
+        .daemon
+        .shutdown_graceful("pending assignment before restart")
+        .await
+        .unwrap();
+    drop(route.daemon);
+
+    // La reprise s'achève sous barrière : le worker est sélectionné pendant `recovering`.
+    let gate = crate::recovery::RecoveryGate::new();
+    let config = DaemonConfig {
+        recovery_gate: Some(Arc::clone(&gate)),
+        ..route.config.clone()
+    };
+    let DaemonStartOutcome::Started(daemon) = UnleashDaemon::start(config).await.unwrap() else {
+        panic!("isolated authority must restart");
+    };
+    gate.wait_until_entered().await;
+    assert!(daemon.select_packaged_worker(packaged_worker()));
+    let store = Arc::clone(&daemon.test_runtime_state().store);
+    let pending = {
+        let store = Arc::clone(&store);
+        tokio::task::spawn_blocking(move || worker_start(&store, invocation))
+            .await
+            .unwrap()
+    };
+    assert_eq!(pending.state, "queued");
+    assert!(pending.attempts.is_empty());
+    assert_eq!(pending.events, ["InvocationQueued"]);
+
+    // Aucune commande n'accompagne la fin de la reprise : `ready` suffit.
+    gate.release();
+    daemon.wait_ready().await.unwrap();
+    let started = wait_for_worker_start(&daemon, invocation).await;
+    assert_eq!(started.attempts, ["running"]);
+    assert_eq!(
+        started.events,
+        [
+            "InvocationQueued",
+            "InvocationAdmitted",
+            "InvocationWorkerLaunchPrepared",
+            "InvocationStarted"
+        ]
+    );
+    assert_eq!(
+        started.evidence_producer.as_deref(),
+        Some("system:invocation-eligibility")
+    );
+    assert_eq!(started.reservations, ["held"]);
+    let identity = assert_live_worker(&started);
+    let resumed = tokio::task::spawn_blocking(move || {
+        let pool = store.global_execution_pool_id().unwrap();
+        let snapshot = store.execution_admission_snapshot(pool).unwrap();
+        assert_eq!(snapshot.pool.current_occupation, 1);
+        assert_eq!(snapshot.active.len(), 1);
+        assert_eq!(snapshot.active[0].unit, AdmissionUnit::Invocation(invocation));
+        // L'attestation utilisée par le bail a été réobservée sous la nouvelle époque.
+        let (evidence, binding): (String, String) = store
+            .read_snapshot(|db, _| {
+                Ok(db.query_row(
+                    "SELECT v.evidence_id,v.snapshot_ref FROM events e
+                     JOIN evidence v ON v.evidence_id=json_extract(e.payload_json,'$.eligibility_evidence_id')
+                     WHERE e.aggregate_type='invocation' AND e.aggregate_id=?1 AND e.event_type='InvocationAdmitted'",
+                    [invocation.to_string()],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?)
+            })
+            .unwrap();
+        (evidence, binding, snapshot.daemon_epoch)
+    })
+    .await
+    .unwrap();
+    assert_ne!(resumed.0, first_evidence.to_string());
+    let mut binding = resumed.1.rsplit(':');
+    let _source = binding.next();
+    assert_eq!(
+        binding.next(),
+        Some(daemon.daemon_epoch().as_u64().to_string()),
+        "l'attestation du bail appartient à l'époque de la reprise"
+    );
+    assert!(daemon.daemon_epoch().as_u64() > first_epoch.as_u64());
+    assert_eq!(resumed.2, daemon.daemon_epoch());
+
+    // Un réveil de plus après la reprise ne crée ni tentative ni démarrage.
+    let state = daemon.test_runtime_state();
+    settle_scheduler(&daemon, async move { state.wake_scheduler() }).await;
+    let again = {
+        let store = Arc::clone(&daemon.test_runtime_state().store);
+        tokio::task::spawn_blocking(move || worker_start(&store, invocation))
+            .await
+            .unwrap()
+    };
+    assert_eq!(again, started);
+    let report = daemon.shutdown_graceful("resumed assignment").await.unwrap();
     assert_eq!(report.outcome, StopOutcome::Complete);
     assert_eq!(
         unleash_platform::verify_process_identity(&identity).unwrap(),
