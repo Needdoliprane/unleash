@@ -614,13 +614,17 @@ fn project_terminal(
             &intent.resource_refs[..],
             [unleash_action_broker::NormalizedResourceRef::Terminal(_)]
         )
-        && receipt.state == unleash_domain::ActionState::OutcomeUnknown
+        && matches!(
+            receipt.state,
+            unleash_domain::ActionState::OutcomeUnknown | unleash_domain::ActionState::ObservedFailure
+        )
         && receipt.output_digest.is_none()
         && receipt.remote_audit_ref.is_none()
     {
         // A local executor failure proves only that the dispatch has an unknown
-        // outcome. Keep its exact receipt, never copy untrusted executor text,
-        // and never use this projection to qualify OS facts or success.
+        // outcome, or was refused before any host dispatch (REQ-TERM-003). Keep
+        // its exact receipt, never copy untrusted executor text, and never use
+        // this projection to qualify OS facts or success.
         let mut safe = entry.clone();
         if let BrokerJournalEntry::Observation { reason, .. } = &mut safe {
             *reason = None;
@@ -807,8 +811,9 @@ mod tests {
             project(&entry).is_err(),
             "generic projection remains closed"
         );
-        let (_, _, phase) = project_terminal(&entry)
-            .expect("a certain refusal before any host dispatch is a durable fact without an OS proof");
+        let (_, _, phase) = project_terminal(&entry).expect(
+            "a certain refusal before any host dispatch is a durable fact without an OS proof",
+        );
         let expected = super::receipt(&receipt);
         assert!(
             matches!(&phase,BrokerPhase::Observation {receipt,reason:None,..}
