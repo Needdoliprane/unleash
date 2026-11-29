@@ -1276,12 +1276,16 @@ impl UnleashStore {
 
     /// Engage une décision d'admission et restitue son résultat de politique.
     ///
-    /// La closure travaille sur le snapshot relu sous le writer, sans I/O et sans
-    /// rappel au Store. Le rapport n'est rendu qu'en cas de succès du writer.
+    /// Toute invocation issue d'une affectation doit porter l'inventaire exact
+    /// de ses effets budgétés avant l'acquisition du bail. Le lecteur prépare
+    /// les observations d'inventaire. Le writer vérifie leur rattachement au
+    /// jeton courant avant de soumettre les candidats au décideur et de valider
+    /// les deltas d'équité. La closure ne fait aucune I/O et ne rappelle pas le Store.
     ///
     /// # Errors
     ///
-    /// Refuse un snapshot périmé, une précondition absente, un fence ou des deltas invalides.
+    /// Refuse les préconditions du port de proposition et une preuve d'effets
+    /// absente, périmée ou divergente pour une invocation affectée.
     pub fn commit_execution_admission_with_report<F, R>(
         &self,
         pool_id: PoolId,
@@ -1296,9 +1300,24 @@ impl UnleashStore {
             + 'static,
         R: Send + 'static,
     {
+        let inventories = self.read_snapshot(|conn, _| {
+            crate::admission::ScheduledAssignmentInventories::prepare(
+                conn,
+                &self.config,
+                source_revision,
+            )
+        })?;
         let config = self.config.clone();
         self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
-            crate::admission::commit(tx, &config, now, pool_id, source_revision, decide)
+            crate::admission::commit(
+                tx,
+                &config,
+                now,
+                pool_id,
+                source_revision,
+                &inventories,
+                decide,
+            )
         })
     }
 

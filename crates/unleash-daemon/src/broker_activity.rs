@@ -1,12 +1,17 @@
 //! Admission and bounded shutdown of in-process broker work.
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::{
+    collections::BTreeSet,
+    sync::{Arc, Mutex, PoisonError},
+};
 use tokio::sync::watch;
+use unleash_domain::InvocationId;
 
 #[derive(Default)]
 struct State {
     closed: bool,
     active: usize,
+    assignment_observations: BTreeSet<InvocationId>,
 }
 
 pub(crate) struct BrokerActivity {
@@ -24,14 +29,31 @@ impl BrokerActivity {
     }
 
     pub(crate) fn admit(self: &Arc<Self>) -> Option<BrokerActivityGuard> {
+        self.admit_work(None)
+    }
+
+    pub(crate) fn admit_assignment_observation(
+        self: &Arc<Self>,
+        invocation: InvocationId,
+    ) -> Option<BrokerActivityGuard> {
+        self.admit_work(Some(invocation))
+    }
+
+    fn admit_work(
+        self: &Arc<Self>,
+        assignment_observation: Option<InvocationId>,
+    ) -> Option<BrokerActivityGuard> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if state.closed {
+        if state.closed
+            || assignment_observation.is_some_and(|id| !state.assignment_observations.insert(id))
+        {
             return None;
         }
         state.active += 1;
         self.active.send_replace(state.active);
         Some(BrokerActivityGuard {
             activity: Arc::clone(self),
+            assignment_observation,
         })
     }
 
@@ -54,6 +76,7 @@ impl BrokerActivity {
 
 pub(crate) struct BrokerActivityGuard {
     activity: Arc<BrokerActivity>,
+    assignment_observation: Option<InvocationId>,
 }
 
 impl Drop for BrokerActivityGuard {
@@ -63,6 +86,9 @@ impl Drop for BrokerActivityGuard {
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        if let Some(invocation) = self.assignment_observation {
+            state.assignment_observations.remove(&invocation);
+        }
         state.active -= 1;
         self.activity.active.send_replace(state.active);
     }

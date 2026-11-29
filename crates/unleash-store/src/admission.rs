@@ -32,8 +32,11 @@ use crate::leases::{
 };
 use crate::{StoreConfig, StoreError};
 
+mod invocation_eligibility;
 mod worker;
 
+pub use invocation_eligibility::INVOCATION_ELIGIBILITY_OBSERVER_PRINCIPAL;
+pub(crate) use invocation_eligibility::ScheduledAssignmentInventories;
 pub(crate) use worker::{
     WorkerContinuationLoss, claim_worker_launch, commit_worker_running,
     record_worker_continuation_lost,
@@ -378,39 +381,152 @@ fn revision(conn: &Connection) -> Result<Revision, StoreError> {
 }
 
 fn eligibility_binding(
-    candidate: &AdmissionCandidate,
+    unit: AdmissionUnit,
+    unit_revision: Revision,
     daemon: &DaemonStateRow,
     source: Revision,
 ) -> String {
     format!(
         "execution-eligibility:v1:{}:{}:{}:{}:{}:{}",
-        candidate.unit.kind(),
-        candidate.unit.id(),
-        candidate.revision,
+        unit.kind(),
+        unit.id(),
+        unit_revision,
         daemon.authority_generation,
         daemon.daemon_epoch,
         source
     )
 }
 
-fn verify_evidence(conn: &Connection, evidence: Uuid, binding: &str) -> Result<(), StoreError> {
-    let valid: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM evidence e JOIN principals p ON p.principal_id=e.producer_id JOIN object_records o ON o.object_hash=e.object_hash WHERE e.evidence_id=?1 AND e.kind='observation' AND e.snapshot_ref=?2 AND e.schema_version=1 AND e.availability='available' AND p.state='active' AND p.principal_kind IN ('service','system') AND o.state='live')", params![evidence.to_string(), binding], |row| row.get(0))?;
-    if !valid {
-        return Err(invalid("observation absente, périmée ou non attribuable"));
+struct CurrentEligibility {
+    evidence: Uuid,
+    urgency: AdmissionUrgency,
+    valid_until: TimestampMs,
+}
+
+fn current_eligibility(
+    conn: &Connection,
+    binding: &str,
+    now: TimestampMs,
+) -> Result<Option<CurrentEligibility>, StoreError> {
+    let row: Option<(String, String, i64)> = conn
+        .query_row(
+            "SELECT e.evidence_id,a.urgency,a.valid_until_ms FROM evidence e
+             JOIN admission_eligibility_observations a USING(evidence_id)
+             WHERE e.snapshot_ref=?1 ORDER BY a.observation_seq DESC LIMIT 1",
+            [binding],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    // An expired latest observation must never revive a superseded observation.
+    let Some((id, urgency, until)) = row.filter(|(_, _, until)| *until > now.as_i64()) else {
+        return Ok(None);
+    };
+    Ok(Some(CurrentEligibility {
+        evidence: uuid(&id)?,
+        urgency: if urgency == "urgent_control" {
+            AdmissionUrgency::UrgentControl
+        } else {
+            AdmissionUrgency::Ordinary
+        },
+        valid_until: TimestampMs::new(until),
+    }))
+}
+
+fn observation_revision(conn: &Connection) -> Result<Revision, StoreError> {
+    let value = conn.query_row(
+        "SELECT revision FROM admission_observation_clock WHERE singleton=1",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(Revision::new(unsigned(value)?))
+}
+
+fn verified_evidence_producer(
+    conn: &Connection,
+    evidence: Uuid,
+    binding: &str,
+) -> Result<String, StoreError> {
+    conn.query_row(
+        "SELECT e.producer_id FROM evidence e
+         JOIN principals p ON p.principal_id=e.producer_id
+         JOIN object_records o ON o.object_hash=e.object_hash
+         WHERE e.evidence_id=?1 AND e.kind='observation' AND e.snapshot_ref=?2
+           AND e.schema_version=1 AND e.availability='available'
+           AND p.state='active' AND p.principal_kind IN ('service','system') AND o.state='live'",
+        params![evidence.to_string(), binding],
+        |row| row.get(0),
+    )
+    .optional()?
+    .ok_or_else(|| invalid("observation absente, périmée ou non attribuable"))
+}
+
+fn verify_current_eligibility(
+    conn: &Connection,
+    candidate: &AdmissionCandidate,
+    daemon: &DaemonStateRow,
+    source_revision: Revision,
+    evidence: Uuid,
+) -> Result<(), StoreError> {
+    let producer = verified_evidence_producer(
+        conn,
+        evidence,
+        &eligibility_binding(candidate.unit, candidate.revision, daemon, source_revision),
+    )?;
+    if producer != INVOCATION_ELIGIBILITY_OBSERVER_PRINCIPAL {
+        return Ok(());
     }
-    Ok(())
+    // A reference can be retired without advancing the admission source clock.
+    if let AdmissionUnit::Invocation(invocation) = candidate.unit
+        && invocation_eligibility::assignment_references_are_live(conn, daemon, invocation)?
+    {
+        return Ok(());
+    }
+    Err(invalid("références de l'affectation non retenues"))
+}
+
+fn load_candidate_eligibility(
+    conn: &Connection,
+    candidate: &mut AdmissionCandidate,
+    daemon: &DaemonStateRow,
+    source: Revision,
+    now: TimestampMs,
+) -> Result<(), StoreError> {
+    let binding = eligibility_binding(candidate.unit, candidate.revision, daemon, source);
+    let Some(observation) = current_eligibility(conn, &binding, now)? else {
+        return Ok(());
+    };
+    match verify_current_eligibility(conn, candidate, daemon, source, observation.evidence) {
+        Ok(()) => {
+            candidate.eligibility_evidence = Some(observation.evidence);
+            candidate.eligibility_valid_until = Some(observation.valid_until);
+            candidate.urgency = observation.urgency;
+            Ok(())
+        }
+        Err(StoreError::InvalidArgument { .. }) => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 /// Projection interne réutilisée dans une lecture et dans le writer.
-#[expect(
-    clippy::too_many_lines,
-    reason = "Projection cohérente des trois files, des propriétaires et de l'état d'équité"
-)]
 pub(crate) fn read_snapshot(
     conn: &Connection,
     config: &StoreConfig,
     pool_id: PoolId,
     now: TimestampMs,
+) -> Result<ExecutionAdmissionSnapshot, StoreError> {
+    read_queue_snapshot(conn, config, pool_id, now, None)
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "Projection cohérente des trois files, des propriétaires et de l'état d'équité"
+)]
+fn read_queue_snapshot(
+    conn: &Connection,
+    config: &StoreConfig,
+    pool_id: PoolId,
+    now: TimestampMs,
+    presented_probe: Option<(ProviderProbeId, Revision)>,
 ) -> Result<ExecutionAdmissionSnapshot, StoreError> {
     let daemon = read_daemon_state_conn(conn)?;
     let pool = tx_read_execution_pool(conn, pool_id)?;
@@ -473,30 +589,14 @@ pub(crate) fn read_snapshot(
             // The same resolver supplies queued and active scope projections.
             candidate.project_id = project_for(conn, unit)?;
         }
-        let evidence: Option<(String,String,i64)> = conn.query_row("SELECT e.evidence_id,a.urgency,a.valid_until_ms FROM evidence e JOIN admission_eligibility_observations a ON a.evidence_id=e.evidence_id WHERE e.snapshot_ref=?1 ORDER BY a.observation_seq DESC LIMIT 1", [eligibility_binding(&candidate,&daemon,source_revision)], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?))).optional()?;
-        if let Some((raw, urgency, valid_until)) =
-            evidence.filter(|(_, _, until)| *until > now.as_i64())
-        {
-            let id = uuid(&raw)?;
-            match verify_evidence(
-                conn,
-                id,
-                &eligibility_binding(&candidate, &daemon, source_revision),
-            ) {
-                Ok(()) => {}
-                Err(StoreError::InvalidArgument { .. }) => {
-                    queued.push(candidate);
-                    continue;
-                }
-                Err(error) => return Err(error),
-            }
-            candidate.eligibility_evidence = Some(id);
-            candidate.eligibility_valid_until = Some(TimestampMs::new(valid_until));
-            candidate.urgency = if urgency == "urgent_control" {
-                AdmissionUrgency::UrgentControl
-            } else {
-                AdmissionUrgency::Ordinary
-            };
+        // The presented probe gets its own observation after this queue is read.
+        let observed_source = match presented_probe {
+            Some((probe, _)) if unit == AdmissionUnit::Probe(probe) => None,
+            Some((_, public_source)) => Some(public_source),
+            None => Some(source_revision),
+        };
+        if let Some(source) = observed_source {
+            load_candidate_eligibility(conn, &mut candidate, &daemon, source, now)?;
         }
         queued.push(candidate);
     }
@@ -565,11 +665,6 @@ pub(crate) fn read_snapshot(
         .optional()?
         .unwrap_or(0),
     )?;
-    let observation_revision: i64 = conn.query_row(
-        "SELECT revision FROM admission_observation_clock WHERE singleton=1",
-        [],
-        |row| row.get(0),
-    )?;
     let mut checkpoints = Vec::new();
     let mut statement=conn.prepare("SELECT r.reservation_id,r.waiting_control,r.requested_at_ms FROM execution_checkpoint_requests r JOIN capacity_reservations c ON c.reservation_id=r.reservation_id WHERE c.pool_id=?1 AND c.state IN ('held','reconciling') ORDER BY r.requested_at_ms,r.reservation_id")?;
     for row in statement.query_map([pool_id.to_string()], |row| {
@@ -594,7 +689,7 @@ pub(crate) fn read_snapshot(
             authority_generation: daemon.authority_generation,
             daemon_epoch: daemon.daemon_epoch,
             inputs: source_revision,
-            observations: Revision::new(unsigned(observation_revision)?),
+            observations: observation_revision(conn)?,
             valid_until: queued
                 .iter()
                 .filter_map(|candidate| candidate.eligibility_valid_until)
@@ -646,16 +741,6 @@ pub(crate) fn record_eligibility(
     if revision(tx)? != observation.source_revision {
         return Err(invalid("préconditions admission modifiées"));
     }
-    let candidate = AdmissionCandidate {
-        unit: observation.unit,
-        revision: observation.unit_revision,
-        project_id: None,
-        class: AdmissionClass::Work,
-        queued_at: None,
-        eligibility_evidence: None,
-        eligibility_valid_until: None,
-        urgency: observation.urgency,
-    };
     let (table, key) = observation.unit.table();
     let current: i64 = tx.query_row(
         &format!(
@@ -667,7 +752,12 @@ pub(crate) fn record_eligibility(
     if unsigned(current)? != observation.unit_revision.as_u64() {
         return Err(invalid("unité observée périmée"));
     }
-    let binding = eligibility_binding(&candidate, &daemon, observation.source_revision);
+    let binding = eligibility_binding(
+        observation.unit,
+        observation.unit_revision,
+        &daemon,
+        observation.source_revision,
+    );
     let prior: Option<(String, String, String)> = tx
         .query_row(
             "SELECT producer_id,object_hash,snapshot_ref FROM evidence WHERE evidence_id=?1",
@@ -675,24 +765,17 @@ pub(crate) fn record_eligibility(
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?;
-    if let Some(prior) = prior {
-        if prior
-            != (
-                observation.observer_principal_id.clone(),
-                observation.object_hash.to_string(),
-                binding,
-            )
+    if let Some((producer, object_hash, prior_binding)) = prior {
+        if producer != observation.observer_principal_id
+            || object_hash != observation.object_hash.to_string()
+            || prior_binding != binding
         {
             return Err(invalid("rejeu divergent observation admission"));
         }
     } else {
         tx.execute("INSERT INTO evidence(evidence_id,kind,snapshot_ref,object_hash,producer_id,observed_at_ms,schema_version,availability) VALUES(?1,'observation',?2,?3,?4,?5,1,'available')",params![observation.evidence_id.to_string(),binding,observation.object_hash.to_string(),observation.observer_principal_id,now.as_i64()])?;
     }
-    verify_evidence(
-        tx,
-        observation.evidence_id,
-        &eligibility_binding(&candidate, &daemon, observation.source_revision),
-    )?;
+    verified_evidence_producer(tx, observation.evidence_id, &binding)?;
     let urgency = if observation.urgency == AdmissionUrgency::UrgentControl {
         let (table, key) = observation.unit.table();
         let is_control: bool = tx.query_row(
@@ -751,21 +834,92 @@ fn check_incarnation(
     Ok(())
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "Séquence indivisible CAS, tentative, lease, réservations, équité et journal"
-)]
 pub(crate) fn commit<F, R>(
     tx: &Transaction<'_>,
     config: &StoreConfig,
     now: TimestampMs,
     pool_id: PoolId,
     expected: AdmissionSnapshotToken,
+    inventories: &ScheduledAssignmentInventories,
     decide: F,
 ) -> Result<(AdmissionOutcome, R), StoreError>
 where
     F: FnOnce(&ExecutionAdmissionSnapshot) -> Result<(AdmissionDecision, R), StoreError>,
 {
+    let daemon = admission_authority(tx, config, expected)?;
+    let mut snapshot = read_snapshot(tx, config, pool_id, now)?;
+    if snapshot.token != expected {
+        return Err(StoreError::RevisionConflict {
+            current_revision: snapshot.source_revision,
+            expected_revision: expected.inputs,
+            command_id: None,
+        });
+    }
+    let all_lack_inventory = inventories.apply(tx, &daemon, now, &mut snapshot)?;
+    commit_selection(
+        tx,
+        config,
+        now,
+        &daemon,
+        &snapshot,
+        all_lack_inventory,
+        decide,
+    )
+}
+
+/// Rank a privately presented probe alongside the observations of the unchanged peers.
+pub(crate) fn commit_presented_probe<F, R>(
+    tx: &Transaction<'_>,
+    config: &StoreConfig,
+    now: TimestampMs,
+    pool_id: PoolId,
+    (probe, inventories): (ProviderProbeId, &ScheduledAssignmentInventories),
+    observe: impl FnOnce(&ExecutionAdmissionSnapshot) -> Result<(), StoreError>,
+    decide: F,
+) -> Result<(AdmissionOutcome, R), StoreError>
+where
+    F: FnOnce(&ExecutionAdmissionSnapshot) -> Result<(AdmissionDecision, R), StoreError>,
+{
+    let public_source = inventories.public_source;
+    let presented = Some((probe, public_source));
+    let mut snapshot = read_queue_snapshot(tx, config, pool_id, now, presented)?;
+    if snapshot.source_revision != public_source.next() {
+        return Err(invalid("révision inattendue après présentation du probe"));
+    }
+    observe(&snapshot)?;
+    if revision(tx)? != snapshot.source_revision {
+        return Err(invalid("sources modifiées pendant l'observation du probe"));
+    }
+    let candidate = snapshot
+        .queued
+        .iter_mut()
+        .find(|candidate| candidate.unit == AdmissionUnit::Probe(probe))
+        .ok_or_else(|| invalid("probe présenté absent de la file"))?;
+    let daemon = admission_authority(tx, config, snapshot.token)?;
+    load_candidate_eligibility(tx, candidate, &daemon, snapshot.source_revision, now)?;
+    if let Some(until) = candidate.eligibility_valid_until {
+        let prior = snapshot.token.valid_until.unwrap_or(until);
+        snapshot.token.valid_until = Some(prior.min(until));
+    }
+    snapshot.token.observations = observation_revision(tx)?;
+    // Peer assignments participate only with their verified inventory. This executor owns the probe.
+    let all_lack_inventory = inventories.apply(tx, &daemon, now, &mut snapshot)?;
+    commit_selection(
+        tx,
+        config,
+        now,
+        &daemon,
+        &snapshot,
+        all_lack_inventory,
+        decide,
+    )
+}
+
+fn admission_authority(
+    tx: &Transaction<'_>,
+    config: &StoreConfig,
+    expected: AdmissionSnapshotToken,
+) -> Result<DaemonStateRow, StoreError> {
     if config
         .clock_uncertain
         .load(std::sync::atomic::Ordering::Acquire)
@@ -780,15 +934,28 @@ where
         expected.authority_generation,
         expected.daemon_epoch,
     )?;
-    let snapshot = read_snapshot(tx, config, pool_id, now)?;
-    if snapshot.token != expected {
-        return Err(StoreError::RevisionConflict {
-            current_revision: snapshot.source_revision,
-            expected_revision: expected.inputs,
-            command_id: None,
-        });
-    }
-    let (decision, report) = decide(&snapshot)?;
+    Ok(daemon)
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "Séquence indivisible CAS, tentative, lease, réservations, équité et journal"
+)]
+fn commit_selection<F, R>(
+    tx: &Transaction<'_>,
+    config: &StoreConfig,
+    now: TimestampMs,
+    daemon: &DaemonStateRow,
+    snapshot: &ExecutionAdmissionSnapshot,
+    all_lack_inventory: bool,
+    decide: F,
+) -> Result<(AdmissionOutcome, R), StoreError>
+where
+    F: FnOnce(&ExecutionAdmissionSnapshot) -> Result<(AdmissionDecision, R), StoreError>,
+{
+    let expected = snapshot.token;
+    let pool_id = snapshot.pool.pool_id;
+    let (decision, report) = decide(snapshot)?;
     let decided_at = config.clock.now_ms();
     if decided_at < now
         || config
@@ -802,6 +969,9 @@ where
     let now = decided_at;
     if expected.valid_until.is_some_and(|deadline| deadline <= now) {
         return Err(invalid("snapshot admission expiré pendant la décision"));
+    }
+    if all_lack_inventory && matches!(decision, AdmissionDecision::Idle) {
+        return Err(invocation_eligibility::unavailable_inventory());
     }
     let AdmissionDecision::Admit {
         unit,
@@ -817,25 +987,58 @@ where
         .iter()
         .find(|c| c.unit == unit)
         .ok_or_else(|| invalid("unité absente de la file courante"))?;
-    let evidence = candidate
-        .eligibility_evidence
-        .ok_or_else(|| invalid("éligibilité non observée"))?;
-    verify_evidence(
-        tx,
-        evidence,
-        &eligibility_binding(candidate, &daemon, expected.inputs),
-    )?;
+    let assigned_invocation = match unit {
+        AdmissionUnit::Invocation(invocation)
+            if invocation_eligibility::is_task_assignment(tx, invocation)? =>
+        {
+            Some(invocation)
+        }
+        _ => None,
+    };
+    let evidence = candidate.eligibility_evidence.ok_or_else(|| {
+        if assigned_invocation.is_some() {
+            StoreError::EvidenceUnavailable("éligibilité de l'invocation non observée".to_owned())
+        } else {
+            invalid("éligibilité non observée")
+        }
+    })?;
+    verify_current_eligibility(tx, candidate, daemon, expected.inputs, evidence)?;
     if candidate.queued_at.is_none() {
         return Err(invalid("date de mise en file non attestée"));
     }
-    validate_candidate(tx, candidate, &daemon, now)?;
+    validate_candidate(tx, candidate, daemon, now)?;
     if let AdmissionUnit::Probe(probe) = unit
         && !crate::provider_probe_connect::validate_admission_budgets(tx, probe, &budgets)?
     {
         crate::provider_probes::validate_admission_budgets(tx, probe, &budgets)?;
     }
     validate_scope_and_subjects(tx, candidate.unit, candidate.project_id)?;
-    validate_deltas(&snapshot, candidate, &deficit_deltas, consecutive_controls)?;
+    validate_deltas(snapshot, candidate, &deficit_deltas, consecutive_controls)?;
+    let now = if let Some(invocation) = assigned_invocation {
+        invocation_eligibility::require_budget_evidence(
+            tx,
+            config,
+            daemon,
+            candidate,
+            expected.inputs,
+            (invocation, evidence),
+            &budgets,
+        )?;
+        let verified_at = config.clock.now_ms();
+        if verified_at < now
+            || expected
+                .valid_until
+                .is_some_and(|deadline| deadline <= verified_at)
+            || config
+                .clock_uncertain
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err(invalid("preuve d'admission expirée ou horloge incertaine"));
+        }
+        verified_at
+    } else {
+        now
+    };
     let lease = tx_acquire_lease(
         tx,
         &LeaseLineageCtx {
@@ -930,7 +1133,7 @@ where
     let cursor = append_event(
         tx,
         config,
-        &daemon,
+        daemon,
         now,
         unit,
         next,
@@ -1226,7 +1429,7 @@ fn checkpoint_proofs(
         ));
     }
     for (role, id) in proofs {
-        verify_evidence(tx, id, &observation.evidence_binding(role))?;
+        verified_evidence_producer(tx, id, &observation.evidence_binding(role))?;
     }
     Ok(())
 }

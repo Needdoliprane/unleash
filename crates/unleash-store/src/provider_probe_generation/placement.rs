@@ -23,8 +23,8 @@ use crate::objects::{
 };
 use crate::{
     AdmissionCommit, AdmissionEligibilityObservation, AdmissionUnit, AdmissionUrgency,
-    CallerAuthority, ConfiguredProviderProfile, PreparedProviderProbe, StoreConfig, StoreError,
-    UnleashStore, WriteCriticality,
+    CallerAuthority, ConfiguredProviderProfile, ExecutionAdmissionSnapshot, PreparedProviderProbe,
+    StoreConfig, StoreError, UnleashStore, WriteCriticality,
 };
 
 mod admission_handoff;
@@ -306,7 +306,10 @@ fn record_placement(
     }
     if matches!(disposition, PlacementDisposition::Schedulable) {
         clear_placement_wait(tx, fact.probe_id)?;
-        observe_eligibility(tx, config, now, profile, server, fact, hash)?;
+        let pool = crate::budgets::tx_global_execution_pool_id(tx)?
+            .ok_or_else(|| unavailable("pool exécution absent avant admission génération"))?;
+        let snapshot = crate::admission::read_snapshot(tx, config, pool, now)?;
+        observe_eligibility(tx, config, now, profile, server, (fact, hash), &snapshot)?;
     }
     Ok(evidence)
 }
@@ -328,12 +331,9 @@ fn observe_eligibility(
     now: TimestampMs,
     profile: &ConfiguredProviderProfile,
     server: Sha256Digest,
-    fact: &Observation,
-    hash: Sha256Digest,
+    (fact, hash): (&Observation, Sha256Digest),
+    snapshot: &ExecutionAdmissionSnapshot,
 ) -> Result<(), StoreError> {
-    let pool = crate::budgets::tx_global_execution_pool_id(tx)?
-        .ok_or_else(|| unavailable("pool exécution absent avant admission génération"))?;
-    let snapshot = crate::admission::read_snapshot(tx, config, pool, now)?;
     let unit = AdmissionUnit::Probe(fact.probe_id);
     let Some(candidate) = snapshot.queued.iter().find(|row| row.unit == unit) else {
         return Ok(()); // The exact placement may be replayed after admission.

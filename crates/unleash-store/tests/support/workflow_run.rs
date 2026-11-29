@@ -1,8 +1,8 @@
 //! Sources publiées communes aux bancs Store et IPC du run.
 
-#[expect(
+#[allow(
     dead_code,
-    reason = "La fixture de workflow est partagée par plusieurs suites"
+    reason = "Certaines suites utilisent seulement une partie de la fixture de workflow"
 )]
 #[path = "workflow_task.rs"]
 pub(crate) mod workflow_task;
@@ -22,6 +22,16 @@ pub(crate) fn prepare(
     actor: ActorId,
     role_level: AgentLevel,
     customize: impl FnOnce(&mut Value, &mut Value, ProjectId),
+) -> (Fixture, CommandEnvelope, CallerAuthority) {
+    prepare_with_role(config, actor, role_level, customize, |_| {})
+}
+
+pub(crate) fn prepare_with_role(
+    config: StoreConfig,
+    actor: ActorId,
+    role_level: AgentLevel,
+    customize: impl FnOnce(&mut Value, &mut Value, ProjectId),
+    customize_role: impl FnOnce(&mut Value),
 ) -> (Fixture, CommandEnvelope, CallerAuthority) {
     let store = UnleashStore::open(config).unwrap();
     let principal = actor.to_string();
@@ -63,19 +73,21 @@ pub(crate) fn prepare(
         "scope_manifest:1",
     );
 
+    let mut role = workflow_task::fixture_role(
+        "role.fixture",
+        "role-v1-discovery",
+        &role_level.to_string(),
+        project,
+        &principal,
+    );
+    customize_role(&mut role);
     publish_fixture_version(
         &fixture,
         &principal,
         "role",
         "role.fixture",
         "role-v1",
-        &workflow_task::fixture_role(
-            "role.fixture",
-            "role-v1-discovery",
-            &role_level.to_string(),
-            project,
-            &principal,
-        ),
+        &role,
     );
     publish_entry_skill_and_contract(&fixture, &principal, project);
     command.payload = serde_json::from_value(json!({

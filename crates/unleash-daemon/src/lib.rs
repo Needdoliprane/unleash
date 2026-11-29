@@ -16,6 +16,13 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+#[cfg(test)]
+#[allow(
+    dead_code,
+    reason = "Shared admission fixture also covers other executor kinds"
+)]
+#[path = "../../unleash-store/tests/common/admission_fixture.rs"]
+mod admission_fixture;
 pub mod auth;
 mod backup_service;
 mod broker_activity;
@@ -44,6 +51,9 @@ mod terminal_service;
 pub mod worker_launch;
 #[cfg(test)]
 mod worker_shutdown_tests;
+#[cfg(test)]
+#[path = "../../unleash-store/tests/support/workflow_run.rs"]
+mod workflow_run;
 
 pub use auth::{AuthVerifierPort, AuthenticatedSession, Capability, PeerUidAuthVerifier};
 pub use config::{DaemonConfig, PostCommitAction, PostCommitHook, StoreOverrides};
