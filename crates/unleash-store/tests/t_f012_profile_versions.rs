@@ -1538,7 +1538,7 @@ fn t_f012_002_current_schema_refuses_incomplete_or_promoted_profile_metadata() {
 }
 
 #[test]
-fn t_f012_002_current_schema_retains_opaque_profile_and_probe_links_after_reopen() {
+fn t_f012_002_rejects_non_uuid_generation_profile_without_effects() {
     let directory = local_test_dir("f012-current-profile-link").unwrap();
     let config = StoreConfig::new(directory.path());
     let store = UnleashStore::open(config.clone()).unwrap();
@@ -1546,37 +1546,42 @@ fn t_f012_002_current_schema_retains_opaque_profile_and_probe_links_after_reopen
         .register_principal("profile-user", "user", "user:profile")
         .unwrap();
     seed_opaque_profile(&store);
-    store
-        .commit_command(probe_command(
-            &store,
-            OPAQUE_PROFILE_REF,
-            "historical-id",
-            "old-model",
-            700,
-        ))
-        .unwrap();
-    let context_before = store
-        .inspect_provider_probe(unleash_domain::ProviderProbeId::from_u128(700))
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        context_before.context.profile.profile_version_ref,
-        OPAQUE_PROFILE_REF
-    );
-    assert_eq!(
-        context_before.context.preparation.requested_profile_id,
-        "historical-id"
-    );
     let before = opaque_profile_row(&store);
-    store.shutdown().unwrap();
-    let store = UnleashStore::open(config).unwrap();
-    assert_eq!(
+    let invalid = probe_command(
+        &store,
+        OPAQUE_PROFILE_REF,
+        "historical-id",
+        "old-model",
+        700,
+    );
+    let outcome = store.commit_command(invalid);
+    assert!(
+        matches!(outcome, Err(StoreError::InvalidArgument { .. })),
+        "identifiant de profil hors contrat accepté : {outcome:?}"
+    );
+    assert!(
         store
             .inspect_provider_probe(unleash_domain::ProviderProbeId::from_u128(700))
             .unwrap()
-            .unwrap(),
-        context_before
+            .is_none()
     );
+    store
+        .read_snapshot(|conn, _| {
+            let effects: i64 = conn.query_row(
+                "SELECT (SELECT count(*) FROM command_receipts WHERE command_type='TestProviderProfile')
+                        + (SELECT count(*) FROM provider_probe_contexts)
+                        + (SELECT count(*) FROM actions)
+                        + (SELECT count(*) FROM capacity_reservations)
+                        + (SELECT count(*) FROM budget_reservations)",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(effects, 0);
+            Ok(())
+        })
+        .unwrap();
+    store.shutdown().unwrap();
+    let store = UnleashStore::open(config).unwrap();
     assert_eq!(opaque_profile_row(&store), before);
     assert_eq!(counts(&store), (0, 0, 0, 0));
     store
