@@ -19,8 +19,8 @@ use unleash_domain::{
 };
 use unleash_process_host::{
     CONTROL_SECRET_FILENAME, ControlReleaseKey, ControlReleaseRequest, ControlReleaseResponse,
-    HOST_MANIFEST_FILENAME, HOST_SOCKET_FILENAME, HostClient, HostControlSecret,
-    HostControlState, HostManifest, load_control_secret,
+    HOST_MANIFEST_FILENAME, HOST_SOCKET_FILENAME, HostClient, HostControlSecret, HostControlState,
+    HostManifest, load_control_secret,
 };
 use unleash_protocol::{CommandEnvelope, ErrorCode, IpcError, ReceiptState, RetryClass};
 use unleash_store::{

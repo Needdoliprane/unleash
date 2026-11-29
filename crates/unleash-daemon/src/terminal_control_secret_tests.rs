@@ -547,7 +547,8 @@ fn t_f011_003_effect_failure_keeps_the_cause_of_a_refusal_before_host_dispatch()
         ),
         "un refus avant consommation du permis est un échec certain qui nomme sa cause typée"
     );
-    let after_permit = terminal_effect_failure(dispatch, "control", TerminalEffectError::AfterPermit);
+    let after_permit =
+        terminal_effect_failure(dispatch, "control", TerminalEffectError::AfterPermit);
     assert!(
         matches!(
             after_permit,
