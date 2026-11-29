@@ -559,20 +559,7 @@ async fn publishes_a_role_model_policy_through_settings() {
         version.get("command_receipt_id"),
         Some(&json!(receipt.receipt_id))
     );
-    let digest: Sha256Digest = version
-        .get("digest")
-        .and_then(Value::as_str)
-        .unwrap()
-        .parse()
-        .unwrap();
-    assert_eq!(version.get("digest"), Some(&json!(digest)));
-    let reference = format!("model-policy:policy.fixture:1:{digest}");
-    assert_eq!(
-        version.get("policy_version_ref").and_then(Value::as_str),
-        Some(reference.as_str())
-    );
-    assert_eq!(version.get("revocation"), Some(&Value::Null));
-    assert_eq!(receipt.result_ref.as_deref(), Some(reference.as_str()));
+    assert_role_policy_receipt_reference(version, &receipt);
 
     drop(route.client);
     route
@@ -598,6 +585,23 @@ async fn publishes_a_role_model_policy_through_settings() {
         .shutdown_graceful("finish model policy fixture")
         .await
         .unwrap();
+}
+
+fn assert_role_policy_receipt_reference(version: &Value, receipt: &unleash_protocol::CommandReceipt) {
+    let digest: Sha256Digest = version
+        .get("digest")
+        .and_then(Value::as_str)
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(version.get("digest"), Some(&json!(digest)));
+    let reference = format!("model-policy:policy.fixture:1:{digest}");
+    assert_eq!(
+        version.get("policy_version_ref").and_then(Value::as_str),
+        Some(reference.as_str())
+    );
+    assert_eq!(version.get("revocation"), Some(&Value::Null));
+    assert_eq!(receipt.result_ref.as_deref(), Some(reference.as_str()));
 }
 
 // T-F012-002 — Le niveau utilisateur peut choisir un profil utilisateur pour un skill de projet.
