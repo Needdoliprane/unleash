@@ -736,12 +736,14 @@ fn t_f012_009_changed_profile_cannot_become_a_new_admission() {
         .find(|row| row.unit == AdmissionUnit::Probe(PROBE))
         .unwrap();
     assert!(candidate.eligibility_evidence.is_none());
+    let superseded_admission = store.commit_execution_admission(
+        pool,
+        superseded.token,
+        move |_| Ok(generation_fixture::admit(AdmissionUnit::Probe(PROBE))),
+    );
     assert!(
-        store
-            .commit_execution_admission(pool, superseded.token, move |_| {
-                Ok(generation_fixture::admit(AdmissionUnit::Probe(PROBE)))
-            })
-            .is_err()
+        matches!(&superseded_admission, Err(StoreError::InvalidArgument { reason: None, message }) if message.as_str() == "éligibilité non observée"),
+        "{superseded_admission:?}"
     );
     assert_eq!(counts(&store), (1, 1, 1, 1, 0, 0));
     // Le placement exact se rejoue sur le profil figé : la sonde n'est admise qu'en version 1.
@@ -766,6 +768,57 @@ fn t_f012_009_changed_profile_cannot_become_a_new_admission() {
     assert_eq!(
         published.pointer("/provider_profile_version"),
         Some(&json!(frozen.profile_version_ref))
+    );
+}
+
+#[test]
+// T-F012-009 / AC-F012-009 / REQ-MODEL-009 : seconde ligne de défense. Le schéma interdit la
+// modification d'un profil configuré (`configured_provider_profile_immutable`) et le catalogue
+// est vérifié à l'ouverture. Si la ligne durable diverge malgré tout de l'instantané figé, le
+// writer la refuse au rejeu du placement comme à l'admission.
+fn t_f012_009_divergent_durable_profile_is_refused_before_any_new_admission() {
+    let (store, _config, pool, _directory) = fixture(Arc::new(NoopCutpointObserver), None);
+    let caller = caller();
+    let mandate = mandate(&store, &caller);
+    let (command, record) = prepare(&store, &caller, None, mandate, PROBE);
+    let reference = record.context.profile.profile_version_ref.clone();
+    place(&store, &caller, &command, &record);
+    // On retire la garde du schéma dans cette seule base de test : la ligne durable diverge.
+    store
+        .execute_in_writer_tx(WriteCriticality::Critical, move |tx, _| {
+            tx.execute_batch("DROP TRIGGER configured_provider_profile_immutable")?;
+            tx.execute(
+                "UPDATE provider_profiles SET pricing_version='changed-price@2' WHERE profile_version_ref=?1",
+                [reference],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let divergent = "profil du probe changé depuis préparation";
+    // Le rejeu du placement relit le profil figé.
+    let fact = generation_fixture::generation_placement_observation(&store, &record);
+    let refused = store.adopt_provider_generation_placement(
+        &command,
+        &caller,
+        generation_fixture::publish_generation_placement(&store, &fact),
+    );
+    assert!(
+        matches!(&refused, Err(StoreError::InvalidArgument { reason: None, message }) if message.as_str() == divergent),
+        "{refused:?}"
+    );
+    // L'écrivain d'admission la relit aussi, avant même la preuve de placement.
+    let ready = pose_outside_eligibility(&store, pool, &record);
+    let denied = store.commit_execution_admission(pool, ready, move |_| {
+        Ok(generation_fixture::admit(AdmissionUnit::Probe(PROBE)))
+    });
+    assert!(
+        matches!(&denied, Err(StoreError::InvalidArgument { reason: None, message }) if message.as_str() == divergent),
+        "{denied:?}"
+    );
+    assert_eq!(counts(&store), (1, 1, 1, 1, 0, 0));
+    assert_eq!(
+        store.inspect_provider_probe(PROBE).unwrap().unwrap(),
+        record
     );
 }
 
