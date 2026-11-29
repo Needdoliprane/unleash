@@ -1,5 +1,6 @@
-//! First durable broker phase for the independently authorized generation probe.
+//! Start the independently authorized probe and continue only a verified managed placement.
 
+use self::decision::{GenerationDecisionError, continue_staged_generation};
 use crate::auth::AuthenticatedSession;
 use crate::broker_activity::BrokerActivityGuard;
 use crate::ipc::{DaemonRuntimeState, publish_committed_events_ordered};
@@ -16,6 +17,8 @@ use unleash_store::{
     UnleashStore,
 };
 use uuid::Uuid;
+
+mod decision;
 
 type GenerationExchange = Box<
     dyn FnOnce(
@@ -110,12 +113,12 @@ pub(crate) fn start(
 }
 
 async fn run_start_job(
-    state: &DaemonRuntimeState,
+    state: &Arc<DaemonRuntimeState>,
     command: &CommandEnvelope,
     caller: &CallerAuthority,
     activity: &Arc<BrokerActivityGuard>,
     place: Option<PlaceGeneration>,
-) -> Result<(), StoreError> {
+) -> Result<(), GenerationDecisionError> {
     let store = Arc::clone(&state.store);
     let writer_activity = Arc::clone(activity);
     let request = command.clone();
@@ -145,29 +148,32 @@ async fn run_start_job(
                 code=%error.error_code(), reason=?error.reason_code(),
                 "Préparation du broker de génération en attente",
             );
-            return Err(error);
+            return Err(error.into());
         }
         Err(_) => {
             tracing::warn!("Issue du writer de génération indéterminée");
             return Err(StoreError::StorageUnavailable(
                 "issue du writer de génération indéterminée".into(),
-            ));
+            )
+            .into());
         }
     }
-    if let Some(place) = place {
-        let store = Arc::clone(&state.store);
-        let writer_activity = Arc::clone(activity);
-        let command = command.clone();
-        let caller = caller.clone();
-        // Keep the exact placement staged until an executor can take responsibility for it.
-        let _staged = tokio::task::spawn_blocking(move || {
-            let _activity = writer_activity;
-            place(&store, &command, &caller)
-        })
-        .await
-        .map_err(|_| StoreError::StorageUnavailable("placement de génération interrompu".into()))??;
-    }
-    Ok(())
+    let Some(place) = place else {
+        return Ok(());
+    };
+    let store = Arc::clone(&state.store);
+    let writer_activity = Arc::clone(activity);
+    let request = command.clone();
+    let actor = caller.clone();
+    let placed = tokio::task::spawn_blocking(move || {
+        let _activity = writer_activity;
+        place(&store, &request, &actor)
+    })
+    .await??;
+    let Some((evidence, exchange)) = placed else {
+        return Ok(());
+    };
+    continue_staged_generation(state, command, caller, activity, evidence, exchange).await
 }
 
 #[cfg(test)]

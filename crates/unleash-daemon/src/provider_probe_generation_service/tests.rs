@@ -122,7 +122,7 @@ fn t_f012_015_start_hands_off_the_same_prepared_probe_once() -> TestResult {
 
 fn run_start_job_with_fixture(
     fixture: &GenerationEnvironment,
-    state: &DaemonRuntimeState,
+    state: &Arc<DaemonRuntimeState>,
     command: &CommandEnvelope,
     listener: ManagedProviderListener,
     calls: &Arc<AtomicUsize>,
