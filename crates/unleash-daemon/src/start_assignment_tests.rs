@@ -487,13 +487,8 @@ async fn persists_and_removes_a_versioned_skill_model_preference() {
         .unwrap();
 }
 
-// T-F012-002 — Le vrai writer engage une première politique modèle et son reçu.
-#[tokio::test]
-async fn publishes_a_role_model_policy_through_settings() {
-    let mut route = route().await;
-    let project = route.assign.project_id.unwrap();
-    let profile = configured_profile_reference(&mut route.client, &route.assign, PROFILE).await;
-    let policy = json!({
+fn policy_publication_fixture(profile: &Value) -> Value {
+    json!({
         "operation": "publish",
         "policy_id": "policy.fixture",
         "allowed_profiles": [profile],
@@ -505,7 +500,16 @@ async fn publishes_a_role_model_policy_through_settings() {
             "max_cost_microusd": 10000,
             "max_duration_seconds": 60
         }
-    });
+    })
+}
+
+// T-F012-002 — Le vrai writer engage une première politique modèle et son reçu.
+#[tokio::test]
+async fn publishes_a_role_model_policy_through_settings() {
+    let mut route = route().await;
+    let project = route.assign.project_id.unwrap();
+    let profile = configured_profile_reference(&mut route.client, &route.assign, PROFILE).await;
+    let policy = policy_publication_fixture(&profile);
     let publish = command(
         &route.assign,
         0x59d0,
@@ -602,6 +606,105 @@ fn assert_role_policy_receipt_reference(version: &Value, receipt: &unleash_proto
     );
     assert_eq!(version.get("revocation"), Some(&Value::Null));
     assert_eq!(receipt.result_ref.as_deref(), Some(reference.as_str()));
+}
+
+// T-F012-002 — Une politique et une préférence de skill s'engagent ou s'annulent ensemble.
+#[tokio::test]
+async fn publishes_policy_with_skill_preference_atomically() {
+    let mut route = route().await;
+    let project = route.assign.project_id.unwrap();
+    let profile = configured_profile_reference(&mut route.client, &route.assign, PROFILE).await;
+    let scope = json!({"kind":"project","owner_id":project});
+    let skill = json!({"skill_id":"skill.fixture","skill_version":1,"skill_scope":scope});
+    let mut policy = policy_publication_fixture(&profile);
+    policy["fallback_profiles"] = json!([profile]);
+    let combined = command(
+        &route.assign,
+        0x59d4,
+        "SetSettings",
+        project.as_uuid(),
+        0,
+        json!({"scope_kind":"project","scope_id":project,"patch":{
+            "model_selection_binding":{
+                "operation":"upsert","configuration_scope":scope,"skill_ref":skill,
+                "preferred_profile_ref":profile
+            },
+            "model_policy_version":policy
+        }}),
+    );
+    let read = QueryEnvelope {
+        protocol_version: ProtocolVersion,
+        request_id: RequestId::from_u128(0x59d5),
+        query_type: "ReadSettings".to_owned(),
+        project_id: Some(project),
+        payload: serde_json::from_value(json!({"scope_kind":"project","scope_id":project}))
+            .unwrap(),
+    };
+    let before = route.client.query(&read).await.unwrap();
+    assert!(before.watermark.is_some());
+    assert_eq!(before.result["revision"], 0);
+    assert_eq!(before.result["model_selection_bindings"], json!([]));
+    assert_eq!(before.result["model_policy_versions"], json!([]));
+
+    let mut invalid = combined.clone();
+    invalid.command_id = CommandId::from_u128(0x59d6);
+    invalid.request_id = RequestId::from_u128(0x59d6);
+    invalid.payload.get_mut("patch").unwrap()["model_policy_version"]["allowed_profiles"] = json!([]);
+    assert!(matches!(
+        route.client.send_command(&invalid).await,
+        Err(ClientError::Remote(error))
+            if error.reason_code == Some(ReasonCode::ModelConfigurationConflict)
+    ));
+    let after = route.client.query(&read).await.unwrap();
+    assert_eq!(after.result, before.result);
+    assert_eq!(after.watermark, before.watermark);
+    let store = Arc::clone(&route.daemon.test_runtime_state().store);
+    let actor = route.caller.actor_id.clone();
+    let failed_command = invalid.command_id;
+    let failed_receipt =
+        tokio::task::spawn_blocking(move || store.inspect_command_receipt(&actor, failed_command))
+            .await
+            .unwrap();
+    assert!(matches!(failed_receipt, Err(StoreError::NotFound(_))));
+
+    let receipt = route.client.send_command(&combined).await.unwrap();
+    assert_eq!(receipt.state, ReceiptState::Accepted);
+    assert_eq!(receipt.new_revision, Revision::new(1));
+    let committed = route.client.query(&read).await.unwrap();
+    assert_ne!(committed.watermark, before.watermark);
+    assert_eq!(committed.result["revision"], 1);
+    let [binding] = committed.result["model_selection_bindings"]
+        .as_array()
+        .unwrap()
+        .as_slice()
+    else {
+        panic!("expected exactly one committed skill preference");
+    };
+    let [published] = committed.result["model_policy_versions"]
+        .as_array()
+        .unwrap()
+        .as_slice()
+    else {
+        panic!("expected exactly one committed policy version");
+    };
+    assert_eq!(binding["preferred_profile_ref"], profile);
+    assert_eq!(binding["skill_ref"], skill);
+    assert_eq!(binding["binding_version"], 1);
+    assert_eq!(binding["state"], "active");
+    assert_eq!(published["allowed_profiles"], json!([profile]));
+    assert_eq!(published["fallback_profiles"], json!([profile]));
+    assert_eq!(published["version"], 1);
+    assert_eq!(binding["command_receipt_id"], json!(receipt.receipt_id));
+    assert_eq!(published["command_receipt_id"], json!(receipt.receipt_id));
+    let binding_ref = format!(
+        "model-selection-binding:{}:1:{}",
+        binding["binding_id"].as_str().unwrap(),
+        binding["digest"].as_str().unwrap()
+    );
+    assert_eq!(receipt.result_ref.as_deref(), Some(binding_ref.as_str()));
+    assert_eq!(route.client.send_command(&combined).await.unwrap(), receipt);
+    drop(route.client);
+    route.daemon.shutdown_graceful("finish combined settings fixture").await.unwrap();
 }
 
 // T-F012-002 — Le niveau utilisateur peut choisir un profil utilisateur pour un skill de projet.
