@@ -685,7 +685,7 @@ fn assert_native_sequence_revision_conflict(change: RevisionChange) {
         pending_advance.is_none(),
         "missing run revision change: {result:?}"
     );
-    assert_completion_conflict(result, revision);
+    assert_completion_conflict(&result, revision);
     let after = store.get_run_snapshot(run, project, None).unwrap();
     assert_eq!(after.value.state, "running");
     assert_eq!(after.value.revision, before.value.revision + 1);
@@ -735,7 +735,7 @@ fn completion_verdict_run_revision(
     verdict.aggregate_revision
 }
 
-fn assert_completion_conflict(result: Result<EventCursor, StoreError>, revision: Revision) {
+fn assert_completion_conflict(result: &Result<EventCursor, StoreError>, revision: Revision) {
     let Err(StoreError::RevisionConflict {
         current_revision,
         expected_revision,
@@ -744,8 +744,8 @@ fn assert_completion_conflict(result: Result<EventCursor, StoreError>, revision:
     else {
         panic!("completion evaluated at {revision:?} must refuse the advanced run: {result:?}");
     };
-    assert_eq!(expected_revision, revision);
-    assert_eq!(current_revision, revision.next());
+    assert_eq!(*expected_revision, revision);
+    assert_eq!(*current_revision, revision.next());
 }
 
 fn advance_running_fixture_revision(store: &UnleashStore, mut envelope: CommandEnvelope) {
