@@ -45,6 +45,10 @@ pub(crate) fn prepare_with_role(
 }
 
 /// Publie la fixture en laissant la suite retoucher le skill d'entrée et le profil de contrat.
+#[allow(
+    dead_code,
+    reason = "Les suites qui partagent cette fixture en utilisent des parties différentes"
+)]
 pub(crate) fn prepare_with_entry_documents(
     config: StoreConfig,
     actor: ActorId,
