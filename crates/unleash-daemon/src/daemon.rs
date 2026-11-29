@@ -214,10 +214,11 @@ impl DaemonHandle {
         crate::provider_service_evaluation::ProviderServiceLaunchError,
     > {
         use crate::provider_service_evaluation::ProviderServiceLaunchError;
+        // Le runtime est sélectionné au démarrage (`WorkerRuntime`) : sans autorité SQLite
+        // disponible, le lancement est refusé comme un drain.
         let state = self
-            .runtime
-            .upgrade()
-            .ok_or(ProviderServiceLaunchError::Draining)?;
+            .worker_runtime()
+            .map_err(|_| ProviderServiceLaunchError::Draining)?;
         let activity = state
             .broker_activity
             .admit()
