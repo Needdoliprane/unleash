@@ -150,14 +150,13 @@ Certains tests sont `#[ignore]` parce qu’ils attendent un binaire que ni le ba
 
 1. `fixture-build` : `cargo build --workspace --all-features --locked --offline` des binaires `unleash`, `unleash-process-host` et `unleash-agent-worker`, dans `/cargo-target/debug`. Ils sont construits depuis la source transférée juste avant : sur le volume partagé, un binaire déjà présent peut venir d’un autre arbre (RETEX-010).
 2. `fixture-test` : `cargo test --workspace --all-features --locked --offline --no-fail-fast -- --ignored`, avec `UNLEASH_TEST_AGENT_WORKER_BIN`, `UNLEASH_TEST_PROCESS_HOST_BIN`, `UNLEASH_F012_CLI_BIN` et `UNLEASH_TEST_CLI_BIN` posés sur ces chemins et `UNLEASH_LIVE_TESTS` retiré.
-3. `fixture-test-live` : le test à fixture `t_f003_006_restart_reconciles_a_live_worker_without_freeing_its_capacity`, par nom exact (voir `live_` ci-dessous).
 
-Une construction en échec laisse les deux passes non exécutées : un binaire resté sur le volume peut venir d’un autre arbre, le tester ne prouve rien.
+Une construction en échec laisse la passe non exécutée : un binaire resté sur le volume peut venir d’un autre arbre, le tester ne prouve rien. La passe doit exécuter au moins un test : une sortie à 0 sans aucun test exécuté est refusée (`aucun-test`), pour qu’un `--skip` trop large ou un test renommé ne rende pas un vert vide.
 
 Tout `#[ignore]` n’est pas un test. La passe `fixture-test` en écarte deux sortes par `--skip` (liste et raisons dans `gates.sh`, identique dans `ci.yml`) :
 
-- les quinze entrées de fixture fille, fonctions lancées seulement par leur parent (lui non ignoré) avec un argv exact et un environnement propriétaire ; seules, elles paniquent ou tournent à vide. Une entrée nouvelle absente de la liste rend le gate rouge : l’ajouter aux deux endroits ;
-- les tests payants, par la convention de nom `live_`. Aucun n’existe à ce jour, et la garde `unleash_testkit::LiveTestGuard` refuse déjà sans `UNLEASH_LIVE_TESTS=1`. Le filtre attrape par sous-chaîne le test à fixture `t_f003_006_…_a_live_worker_…`, d’où la passe `fixture-test-live`.
+- les quinze entrées de fixture fille, fonctions lancées seulement par leur parent avec un argv exact et un environnement propriétaire ; seules, elles paniquent ou tournent à vide. Une entrée nouvelle s’inscrit dans les deux listes : absente, elle serait lancée seule, et le gate ne rougit que si elle échoue ;
+- les tests payants, par le préfixe `live_` de leur nom (règle de test ; aucun autre test ne le porte). Aucun n’existe à ce jour, et la garde `unleash_testkit::LiveTestGuard` refuse déjà sans `UNLEASH_LIVE_TESTS=1`.
 
 Les tests payants ne tournent jamais dans les gates ni en CI.
 
@@ -251,7 +250,7 @@ Un contrôle terminé se termine par le marqueur `__UNLEASH_BENCH_TERMINAL__ <é
 
 Après une interruption, vérifier l’inactivité du banc (`docker top <conteneur> -eo pid,comm`), puis l’état de `/work/src-<label>` : un répertoire vide laissé par un transfert interrompu se retire par `shell <conteneur> "rmdir /work/src-<label>"`, un arbre complet se remplace par `resync`.
 
-`gates.sh` sort à `0` si tous les contrôles demandés sont verts, à `1` sinon : contrôle en échec ou non exécuté. Les contrôles renderer qui suivent une installation en échec ne sont pas exécutés, car un `resync` conserve `node_modules` et un test vert aurait pu tourner sous l’ancienne version ; les passes de [tests à binaires de fixture](#tests-à-binaires-de-fixture) qui suivent une construction en échec ne le sont pas plus. Le résultat de chaque contrôle est dans le résumé final et dans les journaux.
+`gates.sh` sort à `0` si tous les contrôles demandés sont verts, à `1` sinon : contrôle en échec ou non exécuté. Les contrôles renderer qui suivent une installation en échec ne sont pas exécutés, car un `resync` conserve `node_modules` et un test vert aurait pu tourner sous l’ancienne version ; la passe de [tests à binaires de fixture](#tests-à-binaires-de-fixture) qui suit une construction en échec ne l’est pas plus. Le résultat de chaque contrôle est dans le résumé final et dans les journaux.
 
 ## Ce que prouve le banc
 
