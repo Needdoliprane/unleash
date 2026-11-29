@@ -237,7 +237,7 @@ mod tests {
     async fn unconfirmed_worker_closure_is_retained_on_repeat_drain() {
         let workers = ManagedWorkers::default();
         workers
-            .0
+            .tasks
             .lock()
             .await
             .tasks
