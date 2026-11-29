@@ -309,11 +309,7 @@ fn assert_generation_without_response(response: FixtureGenerationResponse) -> Te
     let action = store
         .inspect_broker_action(action_id)?
         .ok_or("generation action missing")?;
-    assert_eq!(
-        action.state, expected_state,
-        "job returned {:?}",
-        job.outcome
-    );
+    assert_eq!(action.state, expected_state, "outcome: {:?}", job.outcome);
     assert_ne!(action.dispatch_id, Some(launch_dispatch));
     let events = generation_start_events(store, cursor)?;
     let (admitted, observed) = generation_admission_and_observation(&events, probe, &action)?;
