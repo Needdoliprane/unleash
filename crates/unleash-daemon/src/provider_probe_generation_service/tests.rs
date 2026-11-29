@@ -18,7 +18,7 @@ use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore, mpsc, watch};
 use unleash_action_broker::{ActionBrokerError, ActionExecutionFailure};
 use unleash_browser::LocalInventorySearchPaths;
 use unleash_domain::{
-    ActionId, ActionState, ActorId, CommandId, DataLocality, DispatchId, MicrosAmount,
+    ActionId, ActionState, ActorId, CommandId, DataLocality, DispatchId, InvocationId, MicrosAmount,
     ProviderProbeId, ReceiptId, RequestId, ReservationId, Revision, Sha256Digest, TimestampMs,
 };
 use unleash_model_router::connect_transport::OwnedLoopbackPeer;
@@ -27,8 +27,10 @@ use unleash_protocol::{
     ClientKind, CommandEnvelope, EventCursor, EventEnvelope, ProtocolVersion, ProviderTestLimits,
     ProviderTestPhase, ReceiptState, canonical_sha256,
 };
+use unleash_scheduler::{Decision, ExecutionUnit};
 use unleash_store::{
-    AdmissionUnit, AggregateKind, BrokerActionSnapshot, BrokerAuthorizationCause,
+    AdmissionEligibilityObservation, AdmissionUnit, AdmissionUrgency, AggregateKind,
+    BrokerActionSnapshot, BrokerAuthorizationCause,
     BrokerAuthorizationDecision, BrokerAuthorizationOutcome, BrokerEvaluation, BrokerExecutor,
     BrokerObservationCause, BrokerPhase, BrokerPhaseRequest, CallerAuthority, CallerRole,
     CommandMutation, CommitCommandRequest, CutpointObserver, ExecutionPoolParams,
@@ -42,6 +44,16 @@ use unleash_store::{
 };
 use unleash_testkit::{ManualClock, local_test_dir};
 use uuid::Uuid;
+
+#[expect(
+    dead_code,
+    clippy::unwrap_used,
+    reason = "The shared fixture covers admission cases beyond this mixed queue"
+)]
+#[path = "../../../unleash-store/tests/common/admission_fixture.rs"]
+mod admission_fixture;
+#[path = "../../../unleash-store/tests/support/workflow_task.rs"]
+mod workflow_task;
 
 const PROFILE_ID: Uuid = Uuid::from_u128(0xf012_0519);
 
@@ -235,6 +247,180 @@ fn t_f012_015_reuses_staged_generation_after_wait() -> TestResult {
         Some(result.result_ref.as_str()),
         accepted.result_ref.as_deref()
     );
+    Ok(())
+}
+
+// T-F012-015 — A staged probe yields to a valid control invocation without admitting it.
+#[test]
+fn t_f012_managed_generation_keeps_higher_priority_candidate_in_mixed_queue() -> TestResult {
+    const CONTROL_NUMBER: u128 = 7;
+    let fixture = GenerationEnvironment::new()?;
+    let store = &fixture.store;
+    let (command, placement) = stage_queue_probe(&fixture)?;
+    let control = InvocationId::from_u128(CONTROL_NUMBER);
+    let evidence = admission_fixture::next_evidence();
+    let hash = retain_queue_observation(store, evidence, control)?;
+    let daemon = store.daemon_state()?;
+    store.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+        let project = admission_fixture::PROJECT;
+        tx.execute(
+            "INSERT INTO projects(project_id,name,weight,state,revision,created_at_ms)
+             VALUES (?1,'fixture control',1,'active',0,?2)",
+            rusqlite::params![project.to_string(), now.as_i64()],
+        )?;
+        admission_fixture::seed_invocation(tx, CONTROL_NUMBER, project, true, hash, &daemon, now)
+    })?;
+    record_queue_observation(store, control, evidence, hash)?;
+    let pool = store.global_execution_pool_id()?;
+    let before = store.execution_admission_snapshot(pool)?;
+    assert_eq!(before.queued.len(), 1);
+    assert_eq!(before.queued[0].unit, AdmissionUnit::Invocation(control));
+    assert_eq!(before.queued[0].eligibility_evidence, Some(evidence));
+
+    let (admitted, decision) = crate::execution_scheduler::schedule_managed_generation(
+        store, &command, &fixture.caller, placement,
+    )?;
+    assert!(matches!(decision, Decision::Admit(plan)
+        if plan.unit == ExecutionUnit::Control(control) && plan.consecutive_controls_with_work == 1));
+    assert!(admitted.is_none());
+    let after = store.execution_admission_snapshot(pool)?;
+    assert_eq!(after.token, before.token);
+    assert_eq!(after.queued, before.queued);
+    assert_eq!(after.pool.current_occupation, 0);
+    assert_eq!(after.consecutive_controls, before.consecutive_controls);
+    Ok(())
+}
+
+// T-F012-015 — An older assignment without an inventory cannot stall an eligible staged probe.
+#[test]
+fn t_f012_managed_generation_skips_workflow_without_inventory() -> TestResult {
+    let mut fixture = GenerationEnvironment::new()?;
+    let store = Arc::try_unwrap(fixture.store).map_err(|_| "fixture store is still shared")?;
+    let actor = ActorId::new("user:unattested-workflow-fixture")?;
+    let workflow = workflow_task::Fixture::on_store(store, actor.as_str(), actor.clone(), true);
+    let (assign, caller, preparation) = workflow.prepared_assignment();
+    let invocation = preparation.invocation_id;
+    let receipt = workflow.store.assign_task(assign, caller, preparation)?;
+    assert!(matches!(receipt, unleash_store::CommitOutcome::Committed(_)));
+    fixture.store = Arc::new(workflow.store);
+    fixture.clock.advance_ms(1);
+
+    let (command, placement) = stage_queue_probe(&fixture)?;
+    let store = &fixture.store;
+    let evidence = admission_fixture::next_evidence();
+    let hash = retain_queue_observation(store, evidence, invocation)?;
+    record_queue_observation(store, invocation, evidence, hash)?;
+    let pool = store.global_execution_pool_id()?;
+    let before = store.execution_admission_snapshot(pool)?;
+    assert_eq!(before.queued.len(), 1);
+    let candidate = &before.queued[0];
+    assert_eq!(candidate.unit, AdmissionUnit::Invocation(invocation));
+    assert_eq!(candidate.eligibility_evidence, Some(evidence));
+    assert_eq!(before.fairness.get(&candidate.project_id), Some(&(1, 0)));
+    assert_eq!(before.fairness.get(&None), Some(&(1, 0)));
+    assert!(candidate.queued_at < Some(fixture.clock.now_ms()));
+
+    let (admitted, decision) = crate::execution_scheduler::schedule_managed_generation(
+        store, &command, &fixture.caller, placement,
+    )?;
+    let probe = ProviderProbeId::from_uuid(command.aggregate_id);
+    assert!(matches!(decision, Decision::Admit(plan)
+        if plan.unit == ExecutionUnit::ProviderProbe(probe)));
+    let admission = admitted.ok_or("no admission for the staged probe")?;
+    assert_eq!(admission.commit.unit, AdmissionUnit::Probe(probe));
+    assert_eq!(admission.commit.attempt_id, None);
+    let after = store.execution_admission_snapshot(pool)?;
+    assert_eq!(after.pool.current_occupation, 1);
+    assert_eq!(after.active.len(), 1);
+    assert_eq!(after.active[0].unit, AdmissionUnit::Probe(probe));
+    assert_eq!(after.queued.len(), 1);
+    assert_eq!(after.queued[0].unit, candidate.unit);
+    assert_eq!(after.queued[0].revision, candidate.revision);
+    let effects: (i64, i64, i64, i64) = store.read_snapshot(|conn, _| {
+        Ok(conn.query_row(
+            "SELECT (SELECT count(*) FROM resource_leases
+                     WHERE owner_type='agent_invocation' AND owner_id=?1),
+                    (SELECT count(*) FROM capacity_reservations
+                     WHERE owner_type='agent_invocation' AND owner_id=?1),
+                    (SELECT count(*) FROM invocation_attempts WHERE invocation_id=?1),
+                    (SELECT count(*) FROM events WHERE aggregate_type='invocation'
+                     AND aggregate_id=?1 AND event_type='InvocationAdmitted')",
+            [invocation.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )?)
+    })?;
+    assert_eq!(effects, (0, 0, 0, 0));
+    Ok(())
+}
+
+fn stage_queue_probe(fixture: &GenerationEnvironment) -> TestResult<(CommandEnvelope, Uuid)> {
+    let store = &fixture.store;
+    let caller = &fixture.caller;
+    let command = generation_command(store, caller)?;
+    store.commit_provider_generation_preparation(&command, caller)?;
+    store
+        .commit_provider_generation_authorizing(&command, caller, |record, isolation| {
+            super::authorizing(store, record, isolation)
+        })?
+        .ok_or("no generation authorization request")?;
+    let listener = recorded_service(store, caller)?;
+    let evidence = store.stage_managed_provider_generation_placement(&command, caller, listener)?;
+    Ok((command, evidence))
+}
+
+fn retain_queue_observation(
+    store: &UnleashStore,
+    evidence: Uuid,
+    invocation: InvocationId,
+) -> TestResult<Sha256Digest> {
+    let bytes = unleash_protocol::canonicalize_to_vec(&json!({
+        "schema_version": 1, "invocation_id": invocation, "executor": "fixture"
+    }))?;
+    let object_hash = Sha256Digest::from_bytes(&bytes);
+    let owner_id = evidence.to_string();
+    let handle = store.prepare_object(PrepareObjectRequest {
+        object_hash,
+        byte_length: u64::try_from(bytes.len())?,
+        media_type: "application/json".to_owned(),
+        owner_kind: "evidence".to_owned(),
+        owner_id: owner_id.clone(),
+    })?;
+    store.write_prepared_object_bytes(&handle, &bytes)?;
+    store.publish_object_reference(PublishObjectReferenceRequest {
+        pin_id: handle.pin_id,
+        object_hash,
+        object_generation: handle.object_generation,
+        owner_kind: "evidence".to_owned(),
+        owner_id,
+        source_field: "object_hash".to_owned(),
+    })?;
+    Ok(object_hash)
+}
+
+fn record_queue_observation(
+    store: &UnleashStore,
+    invocation: InvocationId,
+    evidence: Uuid,
+    object_hash: Sha256Digest,
+) -> TestResult {
+    const OBSERVER: &str = "admission-bench";
+    store.register_principal(OBSERVER, "system", "test:admission-bench")?;
+    let snapshot = store.execution_admission_snapshot(store.global_execution_pool_id()?)?;
+    let unit = AdmissionUnit::Invocation(invocation);
+    let candidate = snapshot.queued.iter().find(|candidate| candidate.unit == unit)
+        .ok_or("fixture invocation is absent from the public queue")?;
+    store.record_admission_eligibility(AdmissionEligibilityObservation {
+        evidence_id: evidence,
+        observer_principal_id: OBSERVER.to_owned(),
+        object_hash,
+        unit,
+        unit_revision: candidate.revision,
+        urgency: AdmissionUrgency::Ordinary,
+        source_revision: snapshot.source_revision,
+        authority_generation: snapshot.authority_generation,
+        daemon_epoch: snapshot.daemon_epoch,
+        valid_until: TimestampMs::new(store.config().clock.now_ms().as_i64() + 60_000),
+    })?;
     Ok(())
 }
 

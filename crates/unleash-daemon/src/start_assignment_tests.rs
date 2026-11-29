@@ -1236,8 +1236,73 @@ async fn revoked_role_policy_rejects_a_prepared_assignment() {
 #[tokio::test]
 async fn t_f003_005_assign_task_records_eligibility() {
     let mut route = route_with_role(true).await;
+    let (receipt, invocation) = queue_zero_call_assignment(&mut route).await;
+    let initial = wait_for_assignment_observation(&route.daemon, invocation).await;
+    let first_evidence = assignment_evidence(&initial, invocation);
+    assert_eq!(initial.pool.current_occupation, 0);
+
+    drop(route.client);
+    route.daemon.shutdown_graceful("recover assignment observation").await.unwrap();
+    drop(route.daemon);
+    let (daemon, mut client) = start(route.config).await;
+    route.assign.request_id = RequestId::from_u128(0x5aa4);
+    assert_eq!(client.send_command(&route.assign).await.unwrap(), receipt);
+    let recovered = wait_for_assignment_observation(&daemon, invocation).await;
+    let new_evidence = assignment_evidence(&recovered, invocation);
+    assert_ne!(new_evidence, first_evidence);
+    assert!(recovered.daemon_epoch.as_u64() > initial.daemon_epoch.as_u64());
+    assert_eq!(recovered.pool.current_occupation, 0);
+    admit_attested_assignment(&daemon, recovered, invocation, new_evidence).await;
+    drop(client);
+    daemon.shutdown_graceful("finish admitted assignment fixture").await.unwrap();
+}
+
+// T-F003-005 — Retiring a registry reference changes eligibility even at the same queue token.
+#[tokio::test]
+async fn t_f003_005_filters_assignment_after_retirement_of_its_skill() {
+    use unleash_store::{AdmissionDecision, AdmissionOutcome, AdmissionUnit, WriteCriticality};
+
+    let mut route = route_with_role(true).await;
+    let (_, invocation) = queue_zero_call_assignment(&mut route).await;
+    let before = wait_for_assignment_observation(&route.daemon, invocation).await;
+    let evidence = assignment_evidence(&before, invocation);
+    let store = Arc::clone(&route.daemon.test_runtime_state().store);
+    tokio::task::spawn_blocking(move || {
+        let pool = before.pool.pool_id;
+        let unit = AdmissionUnit::Invocation(invocation);
+        let decide = move |snapshot: &unleash_store::ExecutionAdmissionSnapshot| {
+            let candidate = snapshot.queued.iter().find(|candidate| candidate.unit == unit).unwrap();
+            Ok((AdmissionDecision::Wait, candidate.eligibility_evidence))
+        };
+        let (_, valid) = store.commit_execution_admission_with_report(pool, before.token, decide).unwrap();
+        assert_eq!(valid, Some(evidence));
+        let updated = store.execute_in_writer_tx(WriteCriticality::Normal, |tx, _| {
+            Ok(tx.execute(
+                "UPDATE object_references SET state='tombstone', tombstone_reason='fixture retirement'
+                 WHERE owner_kind='registry_version' AND owner_id='skill-v1'
+                   AND source_field='content_hash' AND state='live'",
+                [],
+            )?)
+        }).unwrap();
+        assert_eq!(updated, 1);
+        let after = store.execution_admission_snapshot(pool).unwrap();
+        assert_eq!(after.token, before.token);
+        assert_eq!(assignment_evidence(&after, invocation), evidence);
+        for _ in 0..2 {
+            let (outcome, unavailable) =
+                store.commit_execution_admission_with_report(pool, after.token, decide).unwrap();
+            assert!(matches!(outcome, AdmissionOutcome::Unchanged));
+            assert!(unavailable.is_none());
+        }
+        assert_eq!(store.execution_pool_state(pool).unwrap().current_occupation, 0);
+    }).await.unwrap();
+    drop(route.client);
+    route.daemon.shutdown_graceful("finish retired skill fixture").await.unwrap();
+}
+
+async fn queue_zero_call_assignment(route: &mut Route) -> (unleash_protocol::CommandReceipt, InvocationId) {
     configure_assignment_policy(
-        &mut route,
+        route,
         Some(json!({
             "max_llm_calls": 0,
             "max_output_tokens": 0,
@@ -1257,24 +1322,7 @@ async fn t_f003_005_assign_task_records_eligibility() {
         .parse()
         .unwrap();
 
-    let initial = wait_for_assignment_observation(&route.daemon, invocation).await;
-    let first_evidence = assignment_evidence(&initial, invocation);
-    assert_eq!(initial.pool.current_occupation, 0);
-
-    drop(route.client);
-    route.daemon.shutdown_graceful("recover assignment observation").await.unwrap();
-    drop(route.daemon);
-    let (daemon, mut client) = start(route.config).await;
-    route.assign.request_id = RequestId::from_u128(0x5aa4);
-    assert_eq!(client.send_command(&route.assign).await.unwrap(), receipt);
-    let recovered = wait_for_assignment_observation(&daemon, invocation).await;
-    let new_evidence = assignment_evidence(&recovered, invocation);
-    assert_ne!(new_evidence, first_evidence);
-    assert!(recovered.daemon_epoch.as_u64() > initial.daemon_epoch.as_u64());
-    assert_eq!(recovered.pool.current_occupation, 0);
-    admit_attested_assignment(&daemon, recovered, invocation, new_evidence).await;
-    drop(client);
-    daemon.shutdown_graceful("finish admitted assignment fixture").await.unwrap();
+    (receipt, invocation)
 }
 
 async fn wait_for_assignment_observation(
