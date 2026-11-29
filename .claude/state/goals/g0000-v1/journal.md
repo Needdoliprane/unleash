@@ -2054,6 +2054,40 @@ de plus. Ces mesures portent sur l’espace du banc Docker.
   rendezvous, réconciliation M3, retrait des chemins `legacy`, `unleash
   dev seed`, revue M2-G, revue du dossier) ; tous repris dans leur
   conversation à 19:20 UTC, travaux et worktrees conservés.
+
+- **Deuxième publication sur `dev`** (21:04 UTC) : `dev@433df539` →
+  `dev@425142c1` par fast-forward, poussée sans force, SHA relu sur
+  `origin` ; la garde « marqueur de conflit suivi » a passé. Apporte :
+  le dossier aligné sur le régime du schéma courant (ADR-23 et sa
+  précision du 29 novembre, `REQ-PERSIST-005`, `T-F002-005`,
+  `AC-F002-005`, protocole de goal), la décision de Louis dans
+  `AGENTS.md` §7, le RETEX-014 et un `validate.py` qui voit les
+  marqueurs de conflit.
+- **Gates sur le SHA publié** (`425142c1`, banc commun, un invité) :
+  renderer ×5 = 0 ; formatage = 0 ; Clippy du workspace = 0 ; campagne
+  936 réussites, 0 échec, 28 ignorés sur 158 sorties ; rustdoc = 0 ;
+  `cargo deny check` = 0.
+  `.claude/evidence/g0000-v1/integration-20261129/gates-m2dev8/`.
+- **CI hébergée** : exécution `46310157003` sur `dev@425142c1` ; jobs en
+  succès : 5 sur 5 — . `.claude/evidence/g0000-v1/integration-
+  20261129/publish/ci-46310157003.txt`.
+- **Revue indépendante du dossier** (`dossier-
+  schema-20261129/reviews/review-spec-devil.md`) : « intégrer sous
+  conditions ». Conditions traitées avant publication (`8806915c`,
+  `425142c1`) : écart « sans témoin » d'`AC-F002-005` rendu ; clause «
+  versions de payload explicites » rétablie ; outil d'amorçage à
+  l'obligatif, rattaché à la tranche `unleash dev seed` ; portée unique
+  (aucune migration de base avant la V1) et limite des contrats
+  versionnés dans les trois textes ; « doivent couvrir » ; décision
+  consignée sur le guide de migration retiré ; marqueur de conflit de
+  l'index retiré et validateur corrigé. Recommandations ouvertes : R1
+  (porter la précision de l'ADR-23 sur M3 à la fusion), R3 (renommer
+  `t_f002_005_settings_metadata_does_not_grant_model_authority`), R5
+  (compléter `EV-F002-005`), R7 (définir « base vide »).
+- **Tâches ouvertes par la revue** : témoins `AC-F002-005` (catalogue
+  partiel, base versionnée autrement, refus observé depuis le daemon, le
+  CLI et le client) ; outil d'amorçage `unleash dev seed` (tranche en
+  cours).
 - (REQ-MODEL-015, REQ-MODEL-006). Le dossier exige un placement
 - `approved_remote` ; `PlacementMethod` ne connaît que
 - `ManagedProcessNoEgress` : une sonde distante tarifiée se prépare mais
