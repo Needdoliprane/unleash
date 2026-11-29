@@ -25,6 +25,7 @@ use crate::objects::safe_artifact_path;
 use crate::qualification::{
     compiled_sqlite_source_id, compiled_sqlite_version, inspect_and_verify_build,
 };
+use crate::schema;
 use crate::writer::{ReaderRegistry, StoreWriterHandle, open_reader_connection};
 
 /// Palier de rétention d'une sauvegarde (Q-12 : 7 quotidiennes, 4 hebdomadaires, manuelles).
@@ -422,26 +423,17 @@ pub(crate) fn tx_abandon_backup_job(
             message: format!("sauvegarde {bkp_id} déjà terminée"),
         });
     }
-    let has_requests: i64 = tx
+    let executing: i64 = tx
         .query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='backup_requests'",
-            [],
+            "SELECT COUNT(*) FROM backup_requests WHERE backup_id=?1 AND state='executing'",
+            [bkp_id.as_str()],
             |r| r.get(0),
         )
         .map_err(StoreError::from_rusqlite)?;
-    if has_requests != 0 {
-        let executing: i64 = tx
-            .query_row(
-                "SELECT COUNT(*) FROM backup_requests WHERE backup_id=?1 AND state='executing'",
-                [bkp_id.as_str()],
-                |r| r.get(0),
-            )
-            .map_err(StoreError::from_rusqlite)?;
-        if executing != 0 {
-            return Err(StoreError::RecoveryInProgress(
-                "exécuteur réservé non neutralisé : pins conservés".to_owned(),
-            ));
-        }
+    if executing != 0 {
+        return Err(StoreError::RecoveryInProgress(
+            "exécuteur réservé non neutralisé : pins conservés".to_owned(),
+        ));
     }
     tx.execute(
         "UPDATE backup_jobs SET state = 'aborted', revision = revision + 1 WHERE backup_id = ?1",
@@ -897,7 +889,7 @@ fn continue_backup_from_barrier(
     Ok(manifest)
 }
 
-/// Valide hors ligne une sauvegarde complète (`manifest.json`, `SQLite` build + intégrité + FKs + objets SHA-256).
+/// Valide hors ligne le manifeste, le schéma `SQLite` courant, l'intégrité et les objets d'une sauvegarde.
 pub(crate) fn validate_backup_dir(
     backup_dir: &Path,
     config: &StoreConfig,
@@ -936,6 +928,11 @@ pub(crate) fn validate_backup_dir(
     .map_err(StoreError::from_rusqlite)?;
     inspect_and_verify_build(&conn, &config.build_policy)?;
     let (integrity_check_ok, foreign_key_violations) = verify_sqlite_integrity_and_fks(&conn)?;
+    if manifest.schema_version != schema::require_current(&conn)? {
+        return Err(StoreError::SqliteSchemaMismatch(
+            "version de schéma du manifeste différente du snapshot",
+        ));
+    }
 
     let objects_dir = backup_dir.join("objects");
     let mut verified_count = 0_usize;

@@ -255,31 +255,9 @@ pub enum StoreError {
         supported_max: i64,
     },
 
-    /// Migration interrompue détectée dans `schema_migrations`.
-    #[error("Migration v{version} interrompue : {detail}")]
-    MigrationInterrupted {
-        /// Version concernée.
-        version: i64,
-        /// Détail d'état.
-        detail: String,
-    },
-
-    /// Somme de contrôle d'une migration divergente du binaire.
-    #[error(
-        "Checksum divergent pour la migration v{version} (attendu {expected}, observé {actual})"
-    )]
-    MigrationChecksumMismatch {
-        /// Version concernée.
-        version: i64,
-        /// Checksum attendu.
-        expected: String,
-        /// Checksum observé en base.
-        actual: String,
-    },
-
-    /// Sauvegarde préalable vérifiée obligatoire avant migration.
-    #[error("Sauvegarde préalable vérifiée obligatoire avant migration")]
-    MigrationBackupRequired,
+    /// Format ou catalogue `SQLite` différent du schéma livré.
+    #[error("Schéma SQLite incompatible : {0}")]
+    SqliteSchemaMismatch(&'static str),
 
     /// Entité introuvable.
     #[error("Entité introuvable : {0}")]
@@ -378,8 +356,7 @@ impl StoreError {
             | Self::StorageCorrupt(_)
             | Self::InvariantViolation(_)
             | Self::UnsupportedSchemaVersion { .. }
-            | Self::MigrationInterrupted { .. }
-            | Self::MigrationChecksumMismatch { .. }
+            | Self::SqliteSchemaMismatch(_)
             | Self::Io(_)
             | Self::Json(_)
             | Self::CutpointInjected { .. } => ErrorCode::InternalFailure,
@@ -408,7 +385,6 @@ impl StoreError {
             | Self::ObjectReferenced { .. }
             | Self::RestoreIncomplete(_)
             | Self::EvidenceUnavailable(_)
-            | Self::MigrationBackupRequired
             | Self::ContractViolation { reason: None, .. }
             | Self::Domain(_) => ErrorCode::ContractViolation,
 
@@ -464,8 +440,7 @@ impl StoreError {
             Self::StorageCorrupt(_) => Some(ReasonCode::StorageCorrupt),
             Self::InvariantViolation(_)
             | Self::UnsupportedSchemaVersion { .. }
-            | Self::MigrationInterrupted { .. }
-            | Self::MigrationChecksumMismatch { .. } => Some(ReasonCode::InvariantViolation),
+            | Self::SqliteSchemaMismatch(_) => Some(ReasonCode::InvariantViolation),
             Self::StaleAuthorityGeneration { .. } => Some(ReasonCode::StaleAuthorityGeneration),
             Self::StaleFence { .. } => Some(ReasonCode::StaleEpoch),
             Self::IdempotencyWindowExpired { .. } => Some(ReasonCode::IdempotencyWindowExpired),
@@ -479,9 +454,7 @@ impl StoreError {
             Self::PredecessorNotTerminal { .. } => Some(ReasonCode::PredecessorNotTerminal),
             Self::SuccessorExists => Some(ReasonCode::SuccessorExists),
             Self::RestorationBlocked(_) => Some(ReasonCode::RestorationBlocked),
-            Self::RestoreIncomplete(_) | Self::MigrationBackupRequired => {
-                Some(ReasonCode::RestoreIncomplete)
-            }
+            Self::RestoreIncomplete(_) => Some(ReasonCode::RestoreIncomplete),
             Self::EvidenceUnavailable(_) => Some(ReasonCode::EvidenceUnavailable),
             Self::Unauthorized(_) => Some(ReasonCode::OperationNotAuthorized),
             Self::IdentityUnverified(_) => Some(ReasonCode::IdentityUnverified),
@@ -640,15 +613,6 @@ mod tests {
                 found: 99,
                 supported_max: 2,
             },
-            StoreError::MigrationInterrupted {
-                version: 1,
-                detail: "interrupted".to_owned(),
-            },
-            StoreError::MigrationChecksumMismatch {
-                version: 1,
-                expected: "a".to_owned(),
-                actual: "b".to_owned(),
-            },
             StoreError::StaleAuthorityGeneration {
                 expected: auth,
                 actual: AuthorityGeneration::from_u128(9),
@@ -680,7 +644,6 @@ mod tests {
             StoreError::SuccessorExists,
             StoreError::RestorationBlocked("blocked".to_owned()),
             StoreError::RestoreIncomplete("incomplete".to_owned()),
-            StoreError::MigrationBackupRequired,
             StoreError::EvidenceUnavailable("ev".to_owned()),
             StoreError::ResyncRequired {
                 stream_id: stream,

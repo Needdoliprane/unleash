@@ -439,59 +439,74 @@ fn t_f003_006_current_lease_cannot_substitute_for_an_older_replay_activation() {
 }
 
 #[test]
-fn t_f003_003_v007_migration_keeps_unknown_owners_held_without_fabricating_proofs() {
-    use unleash_store::{BackupRetentionTier, PrepareBackupRequest};
-    let dir = local_test_dir("f003-v007-upgrade").unwrap();
-    let mut legacy = StoreConfig::new(dir.path());
-    legacy.max_supported_schema_version = 7;
-    let store = UnleashStore::open(legacy).unwrap();
+fn t_f003_003_reopening_keeps_unproven_reservation_in_reconciliation() {
+    let dir = local_test_dir("f003-unproven-reservation").unwrap();
+    let store = UnleashStore::open(StoreConfig::new(dir.path())).unwrap();
     store
         .configure_execution_pool(ExecutionPoolParams::default())
         .unwrap();
     let daemon = store.daemon_state().unwrap();
     let reservation = ReservationId::from_u128(9000);
-    store.execute_in_writer_tx(WriteCriticality::Critical,move|tx,now|{tx.execute("INSERT INTO capacity_reservations(reservation_id,pool_id,owner_type,owner_id,admission_class,amount,state,authority_generation,daemon_epoch,created_at_ms) VALUES(?1,?2,'replay_worker','historical-unknown','work',1,'reconciling',?3,?4,?5)",rusqlite::params![reservation.to_string(),POOL.to_string(),daemon.authority_generation.to_string(),i64::try_from(daemon.daemon_epoch.as_u64()).unwrap(),now.as_i64()])?;Ok(())}).unwrap();
-    let backup = store
-        .prepare_backup(PrepareBackupRequest {
-            destination_dir: dir.path().join("migration-backup"),
-            retention_tier: BackupRetentionTier::Manual,
-            coverage: "db_and_objects".to_owned(),
+    let owner = Uuid::from_u128(9001);
+    let inserted = store
+        .execute_in_writer_tx(WriteCriticality::Critical, move |tx, now| {
+            Ok(tx.execute(
+                "INSERT INTO capacity_reservations
+                    (reservation_id,pool_id,owner_type,owner_id,admission_class,amount,state,
+                     authority_generation,daemon_epoch,created_at_ms)
+                 VALUES (?1,?2,'replay_worker',?3,'work',1,'reconciling',?4,?5,?6)",
+                rusqlite::params![
+                    reservation.to_string(),
+                    POOL.to_string(),
+                    owner.to_string(),
+                    daemon.authority_generation.to_string(),
+                    i64::try_from(daemon.daemon_epoch.as_u64()).unwrap(),
+                    now.as_i64(),
+                ],
+            )?)
         })
         .unwrap();
-    store.shutdown().unwrap();
-    let config = StoreConfig::new(dir.path());
-    assert!(matches!(
-        UnleashStore::open(config.clone()),
-        Err(StoreError::MigrationBackupRequired)
-    ));
-    let store = UnleashStore::open_with_migration_backup(config, Some(backup.backup_id)).unwrap();
+    assert_eq!(inserted, 1);
+    let store = store.restart_same_lineage().unwrap();
     assert_eq!(
         store.daemon_state().unwrap().schema_version,
         unleash_store::CURRENT_SCHEMA_VERSION
     );
+    assert!(matches!(
+        store.execution_admission_snapshot(POOL),
+        Err(StoreError::InvalidArgument { .. })
+    ));
+    assert!(matches!(
+        store.release_capacity_reservation(reservation),
+        Err(StoreError::InvalidArgument { .. })
+    ));
     assert_eq!(
         store.execution_pool_state(POOL).unwrap().current_occupation,
         1
     );
-    assert!(store.execution_admission_snapshot(POOL).is_err());
-    assert!(store.release_capacity_reservation(reservation).is_err());
-    let proofs: (i64, i64) = store
+    let state: (String, Option<i64>, i64, i64, i64) = store
         .read_snapshot(|conn, _| {
-            Ok((
-                conn.query_row(
-                    "SELECT COUNT(*) FROM admission_eligibility_observations",
-                    [],
-                    |row| row.get(0),
-                )?,
-                conn.query_row(
-                    "SELECT COUNT(*) FROM execution_checkpoint_observations",
-                    [],
-                    |row| row.get(0),
-                )?,
-            ))
+            Ok(conn.query_row(
+                "SELECT state,released_at_ms,
+                        (SELECT COUNT(*) FROM execution_reservation_owners WHERE reservation_id=?1),
+                        (SELECT COUNT(*) FROM admission_eligibility_observations),
+                        (SELECT COUNT(*) FROM execution_checkpoint_observations)
+                 FROM capacity_reservations WHERE reservation_id=?1",
+                [reservation.to_string()],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )?)
         })
         .unwrap();
-    assert_eq!(proofs, (0, 0));
+    assert_eq!(state, ("reconciling".to_owned(), None, 0, 0, 0));
+    store.shutdown().unwrap();
 }
 
 #[test]

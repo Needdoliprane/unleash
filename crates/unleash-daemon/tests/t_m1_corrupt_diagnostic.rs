@@ -329,7 +329,7 @@ async fn corruption_after_readonly_preflight_does_not_start_diagnostic() {
             &self,
             point: unleash_store::StoreCutpoint,
         ) -> Result<(), unleash_store::StoreError> {
-            if point == unleash_store::StoreCutpoint::C11MigrationInProgress {
+            if point == unleash_store::StoreCutpoint::C11SchemaBeforeCommit {
                 return Err(unleash_store::StoreError::StorageCorrupt(
                     "late fixture".into(),
                 ));
