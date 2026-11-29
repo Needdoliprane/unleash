@@ -24,6 +24,7 @@ pub mod error;
 pub mod events;
 pub mod fs_sync;
 mod initial_context;
+mod integration_candidates;
 mod invocation_projection;
 pub mod leases;
 mod mission_scope;
@@ -112,6 +113,10 @@ pub use events::{
     ReadEventsOutcome, RetentionPurgeReport, RetentionPurgeRequest, RetentionPurgeStatusRecord,
 };
 pub use initial_context::InitialContextPlan;
+pub use integration_candidates::{
+    DirectIntegrationTarget, IntegrationCandidateId, IntegrationCandidateRecord,
+    IntegrationTargetPrecondition, PreparedIntegrationCandidateInput,
+};
 pub use invocation_projection::{InvocationAttemptProjection, InvocationProjection};
 pub use leases::{AcquireLeaseRequest, FenceAssertion, LeaseState, ResourceLeaseRecord};
 pub use mission_scope::PreparedMissionScope;
