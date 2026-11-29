@@ -167,6 +167,54 @@ fn set_spent(store: &UnleashStore, account: AccountId, spent: u64) {
         .unwrap();
 }
 
+/// Configure un compte `USD` de la portée et de la limite données.
+fn configure_account(
+    store: &UnleashStore,
+    id: AccountId,
+    scope: BudgetScopeType,
+    scope_id: &str,
+    limit: MicrosAmount,
+) {
+    store
+        .upsert_budget_account(id, scope, scope_id, "USD", limit)
+        .unwrap();
+}
+
+/// Budget exact pour le reste de la préparation, sur les comptes chargés donnés.
+fn frozen_budget(
+    record: &PreparedProviderProbe,
+    charges: impl IntoIterator<Item = (AccountId, MicrosAmount)>,
+) -> BudgetReservationRequest {
+    BudgetReservationRequest {
+        action_id: record.context.action_id,
+        model_id: record.context.preparation.resolved_model_id.clone(),
+        pricing_version: record.context.profile.pricing_version.clone(),
+        pricing_status: PricingCheckStatus::Valid,
+        max_request_hash: record.payload_digest(),
+        charges: charges
+            .into_iter()
+            .map(|(account_id, max_micros)| BudgetAccountCharge {
+                account_id,
+                max_micros,
+            })
+            .collect(),
+    }
+}
+
+/// Décision d'admission d'une sonde, sans déficit, avec les budgets proposés.
+fn admission(
+    unit: AdmissionUnit,
+    project: Option<ProjectId>,
+    budgets: Vec<BudgetReservationRequest>,
+) -> AdmissionDecision {
+    AdmissionDecision::Admit {
+        unit,
+        deficit_deltas: BTreeMap::from([(project, 0)]),
+        consecutive_controls: 0,
+        budgets,
+    }
+}
+
 fn next_evidence() -> Uuid {
     static NEXT: AtomicU64 = AtomicU64::new(0x_f012_e000);
     Uuid::from_u128(u128::from(NEXT.fetch_add(1, Ordering::Relaxed)))
@@ -833,6 +881,62 @@ fn t_f012_006_omitted_exhausted_project_account_never_bypasses_the_budget() {
 }
 
 #[test]
+// T-F012-006 / AC-F012-011 / REQ-MODEL-006, chemin réel d'une sonde locale. L'observateur de
+// placement consulte les budgets avant d'accorder l'éligibilité : un compte de projet au-delà de
+// sa limite la retient, et l'admission est refusée avant toute décision, sans réservation.
+fn t_f012_006_project_account_beyond_its_limit_withholds_the_local_probe_admission() {
+    let (store, caller, command, record, pool, project, _directory) = project_probe();
+    set_spent(&store, project_account(), 1);
+    let unit = AdmissionUnit::Probe(PROBE);
+    place(&store, &caller, &command, &record);
+    let waiting = store.execution_admission_snapshot(pool).unwrap();
+    let candidate = waiting
+        .queued
+        .iter()
+        .find(|row| row.unit == unit)
+        .unwrap();
+    assert!(
+        candidate.eligibility_evidence.is_none(),
+        "all applicable accounts apply, including an exhausted project"
+    );
+    let blocked = store.commit_execution_admission(pool, waiting.token, move |_| {
+        Ok(admission(unit, Some(project), vec![]))
+    });
+    assert!(
+        matches!(&blocked, Err(StoreError::InvalidArgument { reason: None, message }) if message.as_str() == "éligibilité non observée"),
+        "{blocked:?}"
+    );
+    assert_eq!(counts(&store), (1, 1, 1, 1, 0, 0));
+    for account in [global_account(), project_account()] {
+        assert_eq!(
+            store.budget_account(account).unwrap().reserved_micros,
+            MicrosAmount::ZERO
+        );
+    }
+    // De retour à sa limite, la sonde à coût nul est admise sans réservation monétaire.
+    set_spent(&store, project_account(), 0);
+    place(&store, &caller, &command, &record);
+    let ready = store.execution_admission_snapshot(pool).unwrap();
+    let available = ready
+        .queued
+        .iter()
+        .find(|row| row.unit == unit)
+        .unwrap();
+    assert!(available.eligibility_evidence.is_some());
+    let admitted = store.commit_execution_admission(pool, ready.token, move |_| {
+        Ok(admission(unit, Some(project), vec![]))
+    });
+    assert!(matches!(admitted, Ok(AdmissionOutcome::Admitted(_))));
+    assert_eq!(counts(&store), (1, 1, 1, 1, 1, 0));
+    for account in [global_account(), project_account()] {
+        assert_eq!(
+            store.budget_account(account).unwrap().reserved_micros,
+            MicrosAmount::ZERO
+        );
+    }
+}
+
+#[test]
 // T-F012-018 / AC-F012-018 / REQ-MODEL-018 : « Il contrôle séparément l'acteur et le principal
 // actuels » (interfaces.md, « ProviderProbeContext sans agent — R6 »). L'observateur de
 // placement refuse de rejouer le placement d'un principal suspendu ; l'écrivain d'admission,
@@ -898,6 +1002,10 @@ fn t_f012_018_suspended_principal_is_rechecked_before_admission() {
 }
 
 #[test]
+// T-F012-006 / AC-F012-011 / REQ-MODEL-006 : un dépassement existant n'est jamais franchi.
+// Première ligne : l'observateur de placement retient l'éligibilité et l'admission est refusée
+// avant toute décision. Dernier rempart : une éligibilité posée malgré tout n'obtient de
+// l'écrivain d'admission que `BudgetExhausted`, sans capacité ni réservation.
 fn t_f012_006_local_unpriced_probe_cannot_skip_an_existing_budget_overrun() {
     let (store, _config, pool, _directory) = fixture(Arc::new(NoopCutpointObserver), None);
     let caller = caller();
@@ -913,37 +1021,57 @@ fn t_f012_006_local_unpriced_probe_cannot_skip_an_existing_budget_overrun() {
         MicrosAmount::ZERO
     );
     let account = AccountId::from_u128(13_100);
-    store
-        .upsert_budget_account(
-            account,
-            BudgetScopeType::Global,
-            "global",
-            "USD",
-            MicrosAmount::new(1),
-        )
-        .unwrap();
+    configure_account(
+        &store,
+        account,
+        BudgetScopeType::Global,
+        "global",
+        MicrosAmount::new(1),
+    );
     set_spent(&store, account, 2);
     let unit = AdmissionUnit::Probe(PROBE);
     place(&store, &caller, &command, &record);
     let waiting = store.execution_admission_snapshot(pool).unwrap();
-    let candidate = waiting.queued.iter().find(|row| row.unit == unit).unwrap();
+    let candidate = waiting
+        .queued
+        .iter()
+        .find(|row| row.unit == unit)
+        .unwrap();
     assert!(
         candidate.eligibility_evidence.is_none(),
         "an overrun account withholds eligibility"
     );
-    let result = store.commit_execution_admission(pool, waiting.token, move |_| {
+    let withheld = store.commit_execution_admission(pool, waiting.token, move |_| {
         Ok(generation_fixture::admit(unit))
     });
     assert!(
-        matches!(result, Err(StoreError::InvalidArgument { .. })),
-        "{result:?}"
+        matches!(&withheld, Err(StoreError::InvalidArgument { reason: None, message }) if message.as_str() == "éligibilité non observée"),
+        "{withheld:?}"
     );
     assert_eq!(counts(&store), (1, 1, 1, 1, 0, 0));
+    // Dernier rempart : l'écrivain d'admission rend `BudgetExhausted` pour le compte en dépassement.
+    let ready = pose_placement_eligibility(&store, pool, &record);
+    let denied = store.commit_execution_admission(pool, ready, move |_| {
+        Ok(generation_fixture::admit(unit))
+    });
+    assert!(
+        matches!(&denied, Err(StoreError::BudgetExhausted { account_id }) if *account_id == account.to_string()),
+        "{denied:?}"
+    );
+    assert_eq!(counts(&store), (1, 1, 1, 1, 0, 0));
+    assert_eq!(
+        store.budget_account(account).unwrap().reserved_micros,
+        MicrosAmount::ZERO
+    );
     // À la limite, le travail local à prix nul avance sans prix inventé ni réservation monétaire.
     set_spent(&store, account, 1);
     place(&store, &caller, &command, &record);
     let ready = store.execution_admission_snapshot(pool).unwrap();
-    let available = ready.queued.iter().find(|row| row.unit == unit).unwrap();
+    let available = ready
+        .queued
+        .iter()
+        .find(|row| row.unit == unit)
+        .unwrap();
     assert!(available.eligibility_evidence.is_some());
     assert!(matches!(
         store
