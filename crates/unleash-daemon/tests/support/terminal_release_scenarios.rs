@@ -579,7 +579,7 @@ async fn t_f011_010_strict_policy_refuses_release_before_receipt_without_effect(
     let native = fixture.host_manifest();
     assert!(matches!(
         native.control_state,
-        Some(unleash_process_host::HostControlState::Active { .. })
+        unleash_process_host::HostControlState::Active { .. }
     ));
     let before = facts(&fixture, &acquired);
     assert_eq!(before.lease_state, "held");

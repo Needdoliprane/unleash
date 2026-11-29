@@ -76,16 +76,12 @@ impl Drop for OwnedHost {
 fn spec(runtime: &Path) -> HostBootstrapSpec {
     let env = BTreeMap::from([("TERM".into(), "vt100".into())]);
     HostBootstrapSpec {
-        environment_mode: Some(EnvironmentMode::ExplicitV1),
-        expected_effective_environment_digest: Some(
-            effective_environment_digest_v1(
-                &explicit_environment_v1(&env, &runtime.join("child-tmp")).unwrap(),
-            )
-            .unwrap(),
-        ),
-        allocation_context_digest: Some(Sha256Digest::from_bytes(
-            b"synthetic-component-allocation",
-        )),
+        environment_mode: EnvironmentMode::ExplicitV1,
+        expected_effective_environment_digest: effective_environment_digest_v1(
+            &explicit_environment_v1(&env, &runtime.join("child-tmp")).unwrap(),
+        )
+        .unwrap(),
+        allocation_context_digest: Sha256Digest::from_bytes(b"synthetic-component-allocation"),
         runtime_dir: runtime.into(),
         host_id: HostId::from_u128(1),
         process_id: ProcessId::from_u128(2),
@@ -264,7 +260,7 @@ fn t_f011_003_divergent_effective_digest_refuses_before_prepared_or_child() {
     let dir = local_test_dir("host-explicit-digest-refusal").unwrap();
     let runtime = private_runtime(dir.path());
     let mut spec = spec(&runtime);
-    spec.expected_effective_environment_digest = Some(Sha256Digest::from_bytes(b"wrong digest"));
+    spec.expected_effective_environment_digest = Sha256Digest::from_bytes(b"wrong digest");
     let mut host = spawn(&spec);
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     loop {

@@ -171,8 +171,8 @@ fn validate_launch(
     }
     let strict = spec.strict_spec.as_ref().ok_or_else(invalid)?;
     let program = Path::new(&spec.program);
-    let allocation_context_digest = spec.allocation_context_digest.ok_or_else(invalid)?;
-    if spec.environment_mode != Some(EnvironmentMode::StrictServiceV1)
+    let allocation_context_digest = spec.allocation_context_digest;
+    if spec.environment_mode != EnvironmentMode::StrictServiceV1
         || spec.resource_kind != ResourceKind::Service
         || spec.terminal_id.is_some()
         || spec.isolation_mode != IsolationMode::Strict
@@ -212,7 +212,7 @@ fn validate_launch(
     }
     let environment = explicit_environment_v1(&spec.explicit_env, &child_tmp)?;
     let digest = effective_environment_digest_v1(&environment)?;
-    if spec.expected_effective_environment_digest != Some(digest) {
+    if spec.expected_effective_environment_digest != digest {
         return Err(invalid());
     }
 
@@ -318,8 +318,8 @@ pub fn attest_strict_service_launch(
     else {
         return Err(unverified());
     };
-    if effective_environment_digest != Some(plan.environment_digest)
-        || allocation_context_digest != Some(plan.allocation_context_digest)
+    if effective_environment_digest != plan.environment_digest
+        || allocation_context_digest != plan.allocation_context_digest
         || process_run_uuid != spec.process_run_uuid
         || authority_generation != spec.authority_generation
         || daemon_epoch != spec.daemon_epoch
@@ -366,8 +366,8 @@ fn read_verified_child(
         || manifest.worktree_id != spec.worktree_id
         || manifest.cwd_canonical != spec.cwd
         || manifest.command_digest != command_digest
-        || manifest.allocation_context_digest != Some(plan.allocation_context_digest)
-        || manifest.effective_environment_digest != Some(plan.environment_digest)
+        || manifest.allocation_context_digest != plan.allocation_context_digest
+        || manifest.effective_environment_digest != plan.environment_digest
         || manifest.owner_uid != effective_uid()
         || manifest.isolation_mode != IsolationMode::Strict
         || manifest.isolation_backend.as_deref() != Some("macos-seatbelt")
@@ -380,9 +380,9 @@ fn read_verified_child(
         || manifest.in_flight_input_seq.is_some()
         || !matches!(
             manifest.control_state,
-            Some(HostControlState::Active {
+            HostControlState::Active {
                 last_reacquisition: None
-            })
+            }
         )
         || read_private_file_to_string(&runtime.join(MACOS_SEATBELT_PROFILE_FILENAME))?.as_deref()
             != Some(profile)

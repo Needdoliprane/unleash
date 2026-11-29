@@ -213,7 +213,7 @@ async fn t_f011_010_release_c2_disposes_unstarted_intent_once_without_native_ret
     assert!(
         matches!(
             native.control_state,
-            Some(unleash_process_host::HostControlState::Active { .. })
+            unleash_process_host::HostControlState::Active { .. }
         ),
         "the packaged sibling must expose the current release protocol"
     );

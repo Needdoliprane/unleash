@@ -26,7 +26,7 @@ fn request(client: &HostClient, spec: &HostBootstrapSpec) -> ControlReleaseReque
                 Sha256Digest::from_bytes(b"synthetic release context"),
             ),
             dispatch_id: DispatchId::from_u128(0xf011_e003),
-            initial_context_digest: spec.allocation_context_digest.unwrap(),
+            initial_context_digest: spec.allocation_context_digest,
             lease_id: LeaseId::from_u128(0xf011_e004),
             control_revision: Revision::INITIAL,
         },
@@ -139,7 +139,7 @@ fn release_rotates_old_channels_and_reacquires_same_pty_at_same_epoch() {
             Sha256Digest::from_bytes(b"synthetic reactivation context"),
         ),
         dispatch_id: DispatchId::from_u128(0xf011_e203),
-        initial_context_digest: fixture.spec.allocation_context_digest.unwrap(),
+        initial_context_digest: fixture.spec.allocation_context_digest,
         current_secret: NEXT.into(),
         next_secret: "synthetic-reacquired-component-capability".into(),
     };
@@ -161,7 +161,7 @@ fn release_rotates_old_channels_and_reacquires_same_pty_at_same_epoch() {
     let manifest = HostManifest::load_private(&fixture.server.shared.manifest_path).unwrap();
     assert!(matches!(
         manifest.control_state,
-        Some(HostControlState::Active { .. })
+        HostControlState::Active { .. }
     ));
     assert_eq!(
         (manifest.daemon_epoch, manifest.highest_fence),
@@ -191,7 +191,7 @@ fn failed_final_retirement_manifest_never_leaves_an_inspectable_success_in_ram()
     std::fs::rename(&retained, path).unwrap();
     assert!(matches!(
         fixture.server.shared.manifest.lock().unwrap().control_state,
-        Some(HostControlState::Retiring { .. })
+        HostControlState::Retiring { .. }
     ));
     let mut inspect = req.clone();
     inspect.current_secret = NEXT.into();

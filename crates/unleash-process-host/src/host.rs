@@ -33,7 +33,7 @@ use crate::anchor::{
 };
 use crate::error::ProcessHostError;
 use crate::fencing::{FencingGate, HostCommandHeader};
-use crate::isolation::{IsolationBackendProbe, prepare_launch_command};
+use crate::isolation::IsolationBackendProbe;
 use crate::manifest::{
     HOST_MANIFEST_FILENAME, HostBootstrapSpec, HostControlSecret, HostLaunchState, HostManifest,
     ResourceKind, load_canary_secrets, load_control_secret, store_control_secret,
@@ -169,20 +169,11 @@ impl ProcessHostServer {
             })?;
         assert_not_under_claude(&canon_cwd)?;
 
-        // Fail-closed avant tout spawn : valide et sonde l'isolation OS si mode strict.
+        // Fail-closed avant tout spawn : l'environnement de l'enfant est construit par le mode
+        // qualifié, explicite dans le bootstrap, sans consulter celui du parent (`REQ-TERM-009`) ;
+        // le mode strict y valide et sonde l'isolation OS.
         let (prepared, effective_environment_digest) = match spec.environment_mode {
-            None => (
-                prepare_launch_command(
-                    &spec.program,
-                    &spec.arguments,
-                    &spec.explicit_env,
-                    spec.isolation_mode,
-                    spec.strict_spec.as_ref(),
-                    isolation_probe,
-                )?,
-                None,
-            ),
-            Some(crate::manifest::EnvironmentMode::ExplicitV1) => {
+            crate::manifest::EnvironmentMode::ExplicitV1 => {
                 let invalid = || ProcessHostError::InvalidArgument {
                     reason: "explicit terminal environment is not qualified".into(),
                 };
@@ -192,7 +183,6 @@ impl ProcessHostServer {
                     || !Path::new(&spec.program).is_absolute()
                     || spec.program.contains('\0')
                     || spec.arguments.iter().any(|v| v.contains('\0'))
-                    || spec.allocation_context_digest.is_none()
                     || canon_cwd != spec.cwd
                 {
                     return Err(invalid());
@@ -205,7 +195,7 @@ impl ProcessHostServer {
                 let clean_env =
                     crate::manifest::explicit_environment_v1(&spec.explicit_env, &child_tmp)?;
                 let digest = crate::manifest::effective_environment_digest_v1(&clean_env)?;
-                if spec.expected_effective_environment_digest != Some(digest) {
+                if spec.expected_effective_environment_digest != digest {
                     return Err(invalid());
                 }
                 unleash_platform::ensure_private_rendezvous_dir(&child_tmp)?;
@@ -219,13 +209,13 @@ impl ProcessHostServer {
                         profile_digest: None,
                         profile_path: None,
                     },
-                    Some(digest),
+                    digest,
                 )
             }
-            Some(crate::manifest::EnvironmentMode::StrictServiceV1) => {
+            crate::manifest::EnvironmentMode::StrictServiceV1 => {
                 let (prepared, digest) =
                     strict_service::prepare(spec, &canon_cwd, isolation_probe)?;
-                (prepared, Some(digest))
+                (prepared, digest)
             }
         };
 
@@ -252,14 +242,10 @@ impl ProcessHostServer {
             worktree_id: spec.worktree_id,
             command_digest,
             effective_environment_digest,
-            control_state: Some(crate::HostControlState::Active {
+            control_state: crate::HostControlState::Active {
                 last_reacquisition: None,
-            }),
-            allocation_context_digest: if spec.environment_mode.is_some() {
-                spec.allocation_context_digest
-            } else {
-                None
             },
+            allocation_context_digest: spec.allocation_context_digest,
             owner_uid,
             pid: None,
             pgid: None,
@@ -759,9 +745,7 @@ fn validate_new_transfer(
         .manifest
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if manifest.allocation_context_digest != Some(request.initial_context_digest)
-        || manifest.effective_environment_digest.is_none()
-    {
+    if manifest.allocation_context_digest != request.initial_context_digest {
         return Err(ProcessHostError::IdentityUnverified {
             reason: "control transfer launch binding differs".into(),
         });
@@ -901,8 +885,8 @@ fn process_control_transfer(
     );
     let HostResponse::HandshakeAck {
         os_identity,
-        effective_environment_digest: Some(effective_environment_digest),
-        allocation_context_digest: Some(initial_context_digest),
+        effective_environment_digest,
+        allocation_context_digest: initial_context_digest,
         durable_log_seq,
         last_confirmed_input_seq,
         unknown_input_seqs,
@@ -1006,12 +990,11 @@ fn process_request(req: HostRequest, shared: &ServerShared) -> HostResponse {
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = new_secret;
                 shared.auth_generation.fetch_add(1, Ordering::SeqCst);
                 secret_rotated = true;
-                if let Some(crate::HostControlState::Active { last_reacquisition }) = shared
+                if let crate::HostControlState::Active { last_reacquisition } = &mut shared
                     .manifest
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .control_state
-                    .as_mut()
                 {
                     *last_reacquisition = None;
                 }
@@ -1392,7 +1375,7 @@ impl std::fmt::Debug for HostClient {
 }
 
 impl HostClient {
-    /// Retire one exact terminal control. No legacy handshake fallback exists.
+    /// Retire one exact terminal control. No handshake fallback exists.
     /// # Errors
     /// Refuses client-coordinate mismatches, transport errors and missing ACKs.
     pub fn release_control(
@@ -1449,7 +1432,7 @@ impl HostClient {
         })
     }
 
-    /// Send a correlated control transfer to an existing host. No legacy fallback exists.
+    /// Send a correlated control transfer to an existing host. No fallback exists.
     /// # Errors
     /// Refuses mismatched client coordinates, transport failure or an unsupported response.
     pub fn transfer_control(
@@ -1546,7 +1529,8 @@ impl HostClient {
             read_frame(&mut self.stream)?.ok_or_else(|| ProcessHostError::TerminalUnavailable {
                 reason: String::from("connexion fermée par unleash-process-host"),
             })?;
-        let resp: HostResponse = serde_json::from_slice(&raw_resp)?;
+        // Contrat courant obligatoire : une réponse qui omet un champ n'est jamais interprétée.
+        let resp: HostResponse = crate::manifest::decode_contract("réponse host", &raw_resp)?;
         Ok(resp)
     }
 

@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Contrat courant obligatoire du `process-host` (`REQ-TERM-002`, `REQ-TERM-003`, `REQ-TERM-009`).
 //!
-//! Un manifeste, un bootstrap ou un accusé de handshake qui omet un champ du contrat courant est
-//! refusé avant tout effet : aucune valeur par défaut ne restitue un comportement antérieur.
+//! Un manifeste, un bootstrap ou un accord de handshake qui omet un champ du contrat courant est
+//! refusé avant tout effet, avec une erreur typée : aucune valeur par défaut ne restitue un
+//! comportement antérieur.
 
 #![expect(
     clippy::unwrap_used,
@@ -26,9 +27,9 @@ use unleash_platform::{
     ensure_private_rendezvous_dir, inspect_process_identity, write_private_file_atomic,
 };
 use unleash_process_host::{
-    CONTROL_SECRET_FILENAME, HOST_MANIFEST_FILENAME, HOST_READY_PREFIX, HOST_SOCKET_FILENAME,
+    CONTROL_SECRET_FILENAME, EnvironmentMode, HOST_MANIFEST_FILENAME, HOST_SOCKET_FILENAME,
     HostBootstrapSpec, HostClient, HostControlSecret, HostControlState, HostLaunchState,
-    HostManifest, HostRequest, HostResponse, IsolationMode, ResourceKind,
+    HostManifest, HostRequest, HostResponse, IsolationMode, ProcessHostError, ResourceKind,
     effective_environment_digest_v1, explicit_environment_v1, store_control_secret,
 };
 use unleash_protocol::{read_frame, write_frame};
@@ -47,14 +48,12 @@ fn private_runtime(parent: &Path) -> PathBuf {
 fn current_bootstrap(runtime: &Path) -> HostBootstrapSpec {
     let env = BTreeMap::from([("TERM".into(), "vt100".into())]);
     HostBootstrapSpec {
-        environment_mode: Some(unleash_process_host::EnvironmentMode::ExplicitV1),
-        expected_effective_environment_digest: Some(
-            effective_environment_digest_v1(
-                &explicit_environment_v1(&env, &runtime.join("child-tmp")).unwrap(),
-            )
-            .unwrap(),
-        ),
-        allocation_context_digest: Some(Sha256Digest::from_bytes(b"synthetic-contract-allocation")),
+        environment_mode: EnvironmentMode::ExplicitV1,
+        expected_effective_environment_digest: effective_environment_digest_v1(
+            &explicit_environment_v1(&env, &runtime.join("child-tmp")).unwrap(),
+        )
+        .unwrap(),
+        allocation_context_digest: Sha256Digest::from_bytes(b"synthetic-contract-allocation"),
         runtime_dir: runtime.into(),
         host_id: HostId::from_u128(1),
         process_id: ProcessId::from_u128(2),
@@ -107,9 +106,9 @@ fn current_manifest(runtime: &Path) -> HostManifest {
         command_digest: Sha256Digest::from_bytes(b"synthetic-contract-command"),
         effective_environment_digest: bootstrap.expected_effective_environment_digest,
         allocation_context_digest: bootstrap.allocation_context_digest,
-        control_state: Some(HostControlState::Active {
+        control_state: HostControlState::Active {
             last_reacquisition: None,
-        }),
+        },
         owner_uid: unleash_platform::effective_uid(),
         pid: None,
         pgid: None,
@@ -138,35 +137,57 @@ fn without(mut document: Value, fields: &[&str]) -> Value {
     document
 }
 
-/// Champ du contrat dont l'absence signifiait l'ancien comportement.
+/// Champs du lancement dont l'absence signifiait l'ancien comportement.
 const ENVIRONMENT_FIELDS: [&str; 3] = [
     "environment_mode",
     "expected_effective_environment_digest",
     "allocation_context_digest",
 ];
 
-// T-F011-002 / REQ-TERM-002 : le manifeste privé porte l'état de contrôle natif qualifié.
+/// Champs du manifeste et de l'accusé dont l'absence signifiait l'ancien comportement.
+const ATTESTATION_FIELDS: [&str; 2] = ["effective_environment_digest", "allocation_context_digest"];
+
+/// Le refus attendu : une violation typée du contrat de `artifact`, jamais un accord amputé.
+fn assert_contract_violation<T: std::fmt::Debug>(
+    outcome: Result<T, ProcessHostError>,
+    artifact: &'static str,
+) {
+    match outcome {
+        Err(ProcessHostError::ContractViolation {
+            artifact: refused,
+            ..
+        }) if refused == artifact => {}
+        other => panic!("contrat {artifact} : refus typé attendu, obtenu {other:?}"),
+    }
+}
+
+// T-F011-002 / REQ-TERM-002 : le manifeste privé porte l'état de contrôle natif qualifié et les
+// empreintes du lancement ; un manifeste amputé est refusé avant toute lecture.
 #[test]
 fn t_f011_002_manifest_without_control_state_is_refused() {
     let directory = local_test_dir("ph-contract-manifest").unwrap();
     let runtime = private_runtime(directory.path());
-    let path = runtime.join(HOST_MANIFEST_FILENAME);
-    let document = without(
-        serde_json::to_value(current_manifest(&runtime)).unwrap(),
-        &[
+    for omitted in [
+        vec!["control_state"],
+        vec!["effective_environment_digest"],
+        vec!["allocation_context_digest"],
+        vec![
             "control_state",
             "effective_environment_digest",
             "allocation_context_digest",
         ],
-    );
-    write_private_file_atomic(&path, &serde_json::to_vec_pretty(&document).unwrap()).unwrap();
-
-    let loaded = HostManifest::load_private(&path);
-    assert!(
-        loaded.as_ref().is_err(),
-        "manifeste incomplet accepté : {:?}",
-        loaded
-    );
+    ] {
+        let path = runtime.join(HOST_MANIFEST_FILENAME);
+        let document = without(
+            serde_json::to_value(current_manifest(&runtime)).unwrap(),
+            &omitted,
+        );
+        write_private_file_atomic(&path, &serde_json::to_vec_pretty(&document).unwrap()).unwrap();
+        assert_contract_violation(
+            HostManifest::load_private(&path),
+            "manifeste host",
+        );
+    }
 }
 
 // T-F011-003 / REQ-TERM-009 : le bootstrap déclare le mode d'environnement et ses empreintes.
@@ -174,16 +195,20 @@ fn t_f011_002_manifest_without_control_state_is_refused() {
 fn t_f011_003_bootstrap_without_environment_mode_is_refused() {
     let directory = local_test_dir("ph-contract-bootstrap-decode").unwrap();
     let runtime = private_runtime(directory.path());
-    let document = without(
-        serde_json::to_value(current_bootstrap(&runtime)).unwrap(),
-        &ENVIRONMENT_FIELDS,
-    );
-    let decoded = serde_json::from_value::<HostBootstrapSpec>(document);
-    assert!(
-        decoded.as_ref().is_err(),
-        "bootstrap incomplet accepté : {:?}",
-        decoded
-    );
+    for omitted in [
+        vec!["environment_mode"],
+        vec!["expected_effective_environment_digest"],
+        vec!["allocation_context_digest"],
+    ] {
+        let document = without(
+            serde_json::to_value(current_bootstrap(&runtime)).unwrap(),
+            &omitted,
+        );
+        assert_contract_violation(
+            HostBootstrapSpec::decode(&serde_json::to_vec(&document).unwrap()),
+            "bootstrap",
+        );
+    }
 }
 
 /// Sonde la sortie d'un hôte réel jusqu'à l'échéance ; un hôte resté vivant est tué.
@@ -202,7 +227,7 @@ fn wait_exit(host: &mut Child) -> Option<std::process::ExitStatus> {
     }
 }
 
-// T-F011-003 / REQ-TERM-009 : l'hôte réel refuse avant tout manifeste, socket ou enfant.
+// T-F011-003 / REQ-TERM-009 : l'hôte réel refuse avant tout manifeste, socket, spool ou enfant.
 #[test]
 fn t_f011_003_real_host_refuses_bootstrap_without_environment_mode_before_any_effect() {
     let directory = local_test_dir("ph-contract-bootstrap-real").unwrap();
@@ -242,6 +267,11 @@ fn t_f011_003_real_host_refuses_bootstrap_without_environment_mode_before_any_ef
         "l'hôte réel a accepté un bootstrap sans `environment_mode` : {status:?} — {diagnostic}"
     );
     assert!(
+        diagnostic.contains("Contrat bootstrap non respecté")
+            && diagnostic.contains("environment_mode"),
+        "diagnostic inattendu : {diagnostic}"
+    );
+    assert!(
         !runtime.join(HOST_MANIFEST_FILENAME).exists(),
         "un manifeste a été publié"
     );
@@ -256,7 +286,8 @@ fn t_f011_003_real_host_refuses_bootstrap_without_environment_mode_before_any_ef
     );
 }
 
-// T-F011-003 / REQ-TERM-003 : l'accusé de handshake porte les empreintes du lancement.
+// T-F011-003 / REQ-TERM-003 : l'accusé de handshake porte les empreintes du lancement ; un accord
+// amputé n'est jamais interprété par le client.
 #[test]
 fn t_f011_003_handshake_ack_without_environment_digests_is_refused() {
     let directory = local_test_dir("ph-contract-ack").unwrap();
@@ -286,7 +317,7 @@ fn t_f011_003_handshake_ack_without_environment_digests_is_refused() {
         };
         let incomplete = without(
             serde_json::to_value(&complete).unwrap(),
-            &["effective_environment_digest", "allocation_context_digest"],
+            &ATTESTATION_FIELDS,
         );
         write_frame(&mut stream, &serde_json::to_vec(&incomplete).unwrap()).unwrap();
     });
@@ -304,28 +335,28 @@ fn t_f011_003_handshake_ack_without_environment_digests_is_refused() {
         ActionId::from_u128(6),
         Sha256Digest::from_bytes(b"synthetic-contract-handshake"),
     );
-    let acknowledged = client.call(&HostRequest::Handshake {
-        header,
-        current_secret: SECRET.into(),
-        rotate_to_secret: None,
-        require_higher_epoch: false,
-    });
-    assert!(
-        acknowledged.as_ref().is_err(),
-        "accord de handshake incomplet accepté : {:?}",
-        acknowledged
+    assert_contract_violation(
+        client.call(&HostRequest::Handshake {
+            header,
+            current_secret: SECRET.into(),
+            rotate_to_secret: None,
+            require_higher_epoch: false,
+        }),
+        "réponse host",
     );
     peer.join().unwrap();
 }
 
-// Garde-fou de la fixture : le document complet est accepté par les trois points d'entrée.
+// Garde-fou des témoins : les documents complets sont acceptés par les trois points d'entrée et
+// un document illisible reste une erreur de décodage, pas une violation de contrat.
 #[test]
-fn contract_fixture_complete_documents_are_accepted() {
+fn contract_fixture_complete_documents_are_accepted_and_unreadable_ones_stay_decode_errors() {
     let directory = local_test_dir("ph-contract-complete").unwrap();
     let runtime = private_runtime(directory.path());
     let bootstrap: HostBootstrapSpec =
-        serde_json::from_value(serde_json::to_value(current_bootstrap(&runtime)).unwrap()).unwrap();
-    assert_eq!(bootstrap.terminal_id, Some(TerminalId::from_u128(3)));
+        HostBootstrapSpec::decode(&serde_json::to_vec(&current_bootstrap(&runtime)).unwrap())
+            .unwrap();
+    assert_eq!(bootstrap.environment_mode, EnvironmentMode::ExplicitV1);
     let path = runtime.join(HOST_MANIFEST_FILENAME);
     write_private_file_atomic(
         &path,
@@ -334,6 +365,18 @@ fn contract_fixture_complete_documents_are_accepted() {
     )
     .unwrap();
     let manifest = HostManifest::load_private(&path).unwrap();
-    assert!(manifest.control_state.is_some());
-    assert!(!HOST_READY_PREFIX.is_empty());
+    assert_eq!(
+        manifest.control_state,
+        HostControlState::Active {
+            last_reacquisition: None
+        }
+    );
+    assert_eq!(
+        manifest.allocation_context_digest,
+        bootstrap.allocation_context_digest
+    );
+    assert!(matches!(
+        HostBootstrapSpec::decode(b"{not json"),
+        Err(ProcessHostError::Json(_))
+    ));
 }

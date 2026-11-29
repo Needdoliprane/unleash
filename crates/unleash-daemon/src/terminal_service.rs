@@ -197,7 +197,7 @@ fn read_host_log(
     let c = &record.context;
     let runtime = root.join("process-hosts").join(c.host_id.to_string());
     let manifest = HostManifest::load_private(&runtime.join(HOST_MANIFEST_FILENAME))?;
-    if manifest.allocation_context_digest != Some(record.context_digest)
+    if manifest.allocation_context_digest != record.context_digest
         || manifest.process_run_uuid != c.process_run_uuid
         || manifest.host_id != c.host_id
         || manifest.action_id != c.action_id
@@ -228,7 +228,7 @@ fn read_host_log(
         return Err("terminal handshake refused".into());
     };
     if os_identity.pid != binding.pid
-        || allocation_context_digest != Some(record.context_digest)
+        || allocation_context_digest != record.context_digest
         || effective_environment_digest != manifest.effective_environment_digest
     {
         return Err("terminal live identity differs".into());
@@ -599,9 +599,9 @@ fn prepare_host_launch(
     let effective = explicit_environment_v1(&profile.variables, &runtime.join("child-tmp"))?;
     let expected = effective_environment_digest_v1(&effective)?;
     let spec = HostBootstrapSpec {
-        environment_mode: Some(EnvironmentMode::ExplicitV1),
-        expected_effective_environment_digest: Some(expected),
-        allocation_context_digest: Some(record.context_digest),
+        environment_mode: EnvironmentMode::ExplicitV1,
+        expected_effective_environment_digest: expected,
+        allocation_context_digest: record.context_digest,
         runtime_dir: runtime.clone(),
         host_id: c.host_id,
         process_id: c.process_id,
@@ -707,8 +707,8 @@ fn connect_spawned_host(
     };
     client.verify_owned_peer(expected_host)?;
     let before = HostManifest::load_private(&runtime.join(HOST_MANIFEST_FILENAME))?;
-    if before.allocation_context_digest != Some(record.context_digest)
-        || before.effective_environment_digest != Some(expected)
+    if before.allocation_context_digest != record.context_digest
+        || before.effective_environment_digest != expected
         || before.action_id != c.action_id
         || before.host_id != c.host_id
         || before.process_id != c.process_id
@@ -748,8 +748,8 @@ fn acknowledge_spawned_host(
     else {
         return Err("host did not acknowledge launch".into());
     };
-    if effective_environment_digest != Some(expected)
-        || allocation_context_digest != Some(record.context_digest)
+    if effective_environment_digest != expected
+        || allocation_context_digest != record.context_digest
         || os_identity.owner_uid != unleash_platform::effective_uid()
     {
         return Err("host applied proof differs".into());

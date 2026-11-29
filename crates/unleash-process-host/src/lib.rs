@@ -71,8 +71,7 @@ pub use host::{
 pub use isolation::{
     IsolationBackendProbe, IsolationMode, IsolationProfileKind, LinuxBwrapPlan,
     OsIsolationBackendProbe, PreparedLaunchCommand, SandboxProbeOutcome, StrictIsolationSpec,
-    build_clean_child_env, build_linux_bwrap_plan, prepare_launch_command,
-    render_macos_seatbelt_profile,
+    build_linux_bwrap_plan, render_macos_seatbelt_profile,
 };
 pub use manifest::{
     CANARY_SECRETS_FILENAME, CONTROL_SECRET_FILENAME, EnvironmentMode, HOST_MANIFEST_FILENAME,

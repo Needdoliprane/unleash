@@ -178,16 +178,15 @@ pub struct HostManifest {
     pub worktree_id: Option<WorktreeId>,
     /// Empreinte SHA-256 canonique (RFC 8785) du programme, des arguments et des clés d'environnement.
     pub command_digest: Sha256Digest,
-    /// Environment actually prepared in explicit mode; absent for legacy hosts.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub effective_environment_digest: Option<Sha256Digest>,
-    /// Allocation supplied by the authenticated launcher, separate from the applied environment.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub allocation_context_digest: Option<Sha256Digest>,
-    /// Qualified terminal control state. Missing in legacy manifests; absence
-    /// never proves support for retirement or a retired native capability.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub control_state: Option<crate::HostControlState>,
+    /// Empreinte de l'environnement effectif réellement préparé pour l'enfant, qualifié par le
+    /// mode d'environnement du lancement. Toujours présente : son absence est un refus.
+    pub effective_environment_digest: Sha256Digest,
+    /// Empreinte de l'allocation fournie par le lanceur authentifié, distincte de l'environnement
+    /// appliqué. Toujours présente : son absence est un refus.
+    pub allocation_context_digest: Sha256Digest,
+    /// État de contrôle natif qualifié. Toujours présent : son absence est un refus et ne prouve
+    /// jamais ni le soutien d'un retrait ni une capacité native retirée.
+    pub control_state: crate::HostControlState,
     /// UID effectif propriétaire.
     pub owner_uid: u32,
     /// PID observé du processus enfant direct.
@@ -261,9 +260,30 @@ impl HostManifest {
                 reason: format!("manifeste host absent : '{}'", path.display()),
             }
         })?;
-        let parsed: Self = serde_json::from_str(&raw)?;
-        Ok(parsed)
+        decode_contract("manifeste host", raw.as_bytes())
     }
+}
+
+/// Décode un document reçu sous la forme exacte du contrat courant (`REQ-TERM-002`, `REQ-TERM-003`).
+///
+/// Un champ obligatoire absent, un type, une variante ou une clé inattendus sont un refus typé
+/// [`ProcessHostError::ContractViolation`], jamais une valeur par défaut. Un document illisible
+/// (JSON mal formé) reste une erreur de décodage.
+///
+/// # Errors
+/// Retourne [`ProcessHostError::ContractViolation`] pour un document hors contrat, ou
+/// [`ProcessHostError::Json`] pour un document illisible.
+pub(crate) fn decode_contract<T: serde::de::DeserializeOwned>(
+    artifact: &'static str,
+    raw: &[u8],
+) -> Result<T, ProcessHostError> {
+    serde_json::from_slice(raw).map_err(|error| match error.classify() {
+        serde_json::error::Category::Data => ProcessHostError::ContractViolation {
+            artifact,
+            detail: error.to_string(),
+        },
+        _ => ProcessHostError::Json(error),
+    })
 }
 
 /// Écrit un secret de contrôle de façon atomique en `0600` dans un répertoire `0700`.
@@ -309,7 +329,8 @@ pub fn load_control_secret(path: &Path) -> Result<HostControlSecret, ProcessHost
     HostControlSecret::new(raw)
 }
 
-/// Qualified explicit environment format, distinct from the legacy inherited baseline.
+/// Mode d'environnement qualifié d'un lancement. L'environnement de l'enfant est construit sans
+/// consulter celui du parent ; le mode est toujours explicite dans le bootstrap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EnvironmentMode {
@@ -370,15 +391,12 @@ pub fn effective_environment_digest_v1(
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HostBootstrapSpec {
-    /// Absent preserves legacy behavior; configured terminals never fall back to it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub environment_mode: Option<EnvironmentMode>,
-    /// Expected digest checked before a configured child can be started.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expected_effective_environment_digest: Option<Sha256Digest>,
-    /// Immutable allocation supplied by the daemon.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub allocation_context_digest: Option<Sha256Digest>,
+    /// Mode d'environnement qualifié du lancement ; toujours explicite, jamais déduit de l'absence.
+    pub environment_mode: EnvironmentMode,
+    /// Empreinte attendue, vérifiée avant qu'un enfant configuré puisse être démarré.
+    pub expected_effective_environment_digest: Sha256Digest,
+    /// Allocation immuable fournie par le daemon.
+    pub allocation_context_digest: Sha256Digest,
     /// Répertoire privé `0700` du host (manifeste, socket, journal, spool).
     pub runtime_dir: PathBuf,
     /// Identifiant du host.
@@ -432,6 +450,15 @@ pub struct HostBootstrapSpec {
 }
 
 impl HostBootstrapSpec {
+    /// Décode le bootstrap depuis les octets de son fichier privé `0600`.
+    ///
+    /// # Errors
+    /// Retourne [`ProcessHostError::ContractViolation`] si un champ du contrat courant est absent
+    /// ou inattendu, ou [`ProcessHostError::Json`] si le document est illisible.
+    pub fn decode(raw: &[u8]) -> Result<Self, ProcessHostError> {
+        decode_contract("bootstrap", raw)
+    }
+
     /// Calcule le digest RFC 8785 + SHA-256 de la commande et des clés d'environnement.
     ///
     /// # Errors
@@ -565,9 +592,11 @@ mod tests {
         store_control_secret(&secret_path, &secret).unwrap();
 
         let manifest = HostManifest {
-            effective_environment_digest: None,
-            allocation_context_digest: None,
-            control_state: None,
+            effective_environment_digest: Sha256Digest::from_bytes(b"effective-environment"),
+            allocation_context_digest: Sha256Digest::from_bytes(b"allocation"),
+            control_state: crate::HostControlState::Active {
+                last_reacquisition: None,
+            },
             schema_version: 1,
             host_id: HostId::from_u128(1),
             process_id: ProcessId::from_u128(2),
