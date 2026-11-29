@@ -7,7 +7,8 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
 use unleash_domain::{
     AttemptState, GuardTruth, InvocationState, Revision, RunEvent, RunState, Sequence,
-    Sha256Digest, StepState, TimestampMs, transition_attempt, transition_invocation_state, transition_run,
+    Sha256Digest, StepState, TimestampMs, transition_attempt, transition_invocation_state,
+    transition_run,
 };
 use unleash_protocol::{EventCursor, canonical_sha256};
 
@@ -56,14 +57,23 @@ impl Decision {
                 (StepState::Succeeded, RunEvent::BodyClosed { done }, reason)
             }
             WorkflowOutputVerdict::Fail | WorkflowOutputVerdict::UnknownFailed => (
-                StepState::Failed, RunEvent::UnhandledFailure { activities_closed: true },
+                StepState::Failed,
+                RunEvent::UnhandledFailure {
+                    activities_closed: true,
+                },
                 Some("CONTRACT_VIOLATION"),
             ),
             WorkflowOutputVerdict::UnknownBlocked => (
-                StepState::WaitingEvidence, RunEvent::NeedEvidence, Some("EVIDENCE_UNAVAILABLE"),
+                StepState::WaitingEvidence,
+                RunEvent::NeedEvidence,
+                Some("EVIDENCE_UNAVAILABLE"),
             ),
         };
-        Ok(Self { step, run: transition_run(RunState::Running, event)?, reason })
+        Ok(Self {
+            step,
+            run: transition_run(RunState::Running, event)?,
+            reason,
+        })
     }
 }
 
@@ -81,15 +91,31 @@ impl UnleashStore {
         exit: ExitStatus,
         guard: impl FnOnce(&Value, &[u8]) -> Result<GuardTruth, StoreError>,
     ) -> Result<EventCursor, StoreError> {
-        let exit_code = exit.code().filter(|code| *code == 0).ok_or_else(output_unavailable)?;
+        let exit_code = exit
+            .code()
+            .filter(|code| *code == 0)
+            .ok_or_else(output_unavailable)?;
         if start.stream_id != verdict.stream_id || start.sequence >= verdict.sequence {
             return Err(output_unavailable());
         }
-        let finish = Completion { start, verdict, output, exit_code, identity, preparation };
-        let task = finish.preparation.workflow_task().ok_or_else(output_unavailable)?;
-        let definition = task.native_sequence_definition().ok_or_else(output_unavailable)?;
+        let finish = Completion {
+            start,
+            verdict,
+            output,
+            exit_code,
+            identity,
+            preparation,
+        };
+        let task = finish
+            .preparation
+            .workflow_task()
+            .ok_or_else(output_unavailable)?;
+        let definition = task
+            .native_sequence_definition()
+            .ok_or_else(output_unavailable)?;
         let (candidate, binding, contract, recorded) = self.read_snapshot(|conn, _| {
-            let (candidate, binding, contract) = read_output_contract(conn, self.config(), &finish.preparation, output)?;
+            let (candidate, binding, contract) =
+                read_output_contract(conn, self.config(), &finish.preparation, output)?;
             let recorded = finish.read_verdict(conn, task, &contract)?;
             Ok((candidate, binding, contract, recorded))
         })?;
@@ -100,27 +126,46 @@ impl UnleashStore {
             let preparation = &finish.preparation;
             let task = preparation.workflow_task().ok_or_else(output_unavailable)?;
             let lease = &preparation.admission.lease;
-            crate::admission::check_incarnation(&daemon, lease.authority_generation, lease.daemon_epoch)?;
+            crate::admission::check_incarnation(
+                &daemon,
+                lease.authority_generation,
+                lease.daemon_epoch,
+            )?;
             if daemon.stream_id != verdict.stream_id
                 || finish.read_verdict(tx, task, &contract)? != recorded
             {
                 return Err(stale());
             }
             let (running, _) = continuation::revisions(preparation.prepared_revision)?;
-            if continuation::start_project(tx, preparation, start, &finish.identity, running)? != Some(contract.project) {
+            if continuation::start_project(tx, preparation, start, &finish.identity, running)?
+                != Some(contract.project)
+            {
                 return Err(stale());
             }
             if let Some(committed) = finish.replay(tx, task, decision)? {
                 return Ok(committed);
             }
-            let (_, project) = require_current_start(tx, &daemon, preparation, start, &finish.identity)?;
-            if project != Some(contract.project) || workflow_task::read_binding(tx, preparation.invocation_id)?.as_ref() != Some(&binding) {
+            let (_, project) =
+                require_current_start(tx, &daemon, preparation, start, &finish.identity)?;
+            if project != Some(contract.project)
+                || workflow_task::read_binding(tx, preparation.invocation_id)?.as_ref()
+                    != Some(&binding)
+            {
                 return Err(stale());
             }
             binding.require_output_contract_pins(tx, task, &contract)?;
-            require_reference(tx, ATTEMPT_OWNER, &preparation.attempt_id.to_string(), OUTPUT_FIELD, output)?;
+            require_reference(
+                tx,
+                ATTEMPT_OWNER,
+                &preparation.attempt_id.to_string(),
+                OUTPUT_FIELD,
+                output,
+            )?;
             require_quiescent_sequence(tx, task, preparation, now)?;
-            if config.clock_uncertain.load(std::sync::atomic::Ordering::Acquire) {
+            if config
+                .clock_uncertain
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
                 return Err(output_unavailable());
             }
             finish.commit(tx, (&config, &daemon, now), task, &contract, decision)
@@ -130,7 +175,10 @@ impl UnleashStore {
 
 impl Completion {
     fn read_verdict(
-        &self, conn: &Connection, task: &WorkerWorkflowTask, contract: &WorkerOutputContract,
+        &self,
+        conn: &Connection,
+        task: &WorkerWorkflowTask,
+        contract: &WorkerOutputContract,
     ) -> Result<WorkflowOutputVerdict, StoreError> {
         let (encoded, hash): (String, String) = conn.query_row(
             "SELECT v.payload_json,v.payload_hash FROM events v JOIN events s ON s.event_id=v.causation_id
@@ -156,23 +204,34 @@ impl Completion {
             || payload.get("workflow_version_id") != Some(&json!(task.workflow_version_id()))
             || payload.get("definition_node_id") != Some(&json!(contract.node_id))
             || payload.get("evaluated_subject_revision") != Some(&json!(source_revision))
-            || payload.pointer("/contract_ref/registry_version_id").and_then(Value::as_str)
+            || payload
+                .pointer("/contract_ref/registry_version_id")
+                .and_then(Value::as_str)
                 != Some(contract.pin.registry_version_id.as_str())
-            || payload.pointer("/contract_ref/content_hash") != Some(&json!(contract.pin.content_hash))
+            || payload.pointer("/contract_ref/content_hash")
+                != Some(&json!(contract.pin.content_hash))
             || payload.get("output_sha256") != Some(&json!(self.output))
         {
             return Err(output_unavailable());
         }
-        match (payload.get("verdict").and_then(Value::as_str), payload.get("completion_decision").and_then(Value::as_str)) {
-            (Some("pass"),Some("allowed")) => Ok(WorkflowOutputVerdict::Pass),
-            (Some("fail"),Some("failed")) => Ok(WorkflowOutputVerdict::Fail),
-            (Some("unknown"),Some("failed")) => Ok(WorkflowOutputVerdict::UnknownFailed),
-            (Some("unknown"),Some("need_evidence")) => Ok(WorkflowOutputVerdict::UnknownBlocked),
+        match (
+            payload.get("verdict").and_then(Value::as_str),
+            payload.get("completion_decision").and_then(Value::as_str),
+        ) {
+            (Some("pass"), Some("allowed")) => Ok(WorkflowOutputVerdict::Pass),
+            (Some("fail"), Some("failed")) => Ok(WorkflowOutputVerdict::Fail),
+            (Some("unknown"), Some("failed")) => Ok(WorkflowOutputVerdict::UnknownFailed),
+            (Some("unknown"), Some("need_evidence")) => Ok(WorkflowOutputVerdict::UnknownBlocked),
             _ => Err(output_unavailable()),
         }
     }
 
-    fn replay(&self, tx: &Transaction<'_>, task: &WorkerWorkflowTask, decision: Decision) -> Result<Option<EventCursor>, StoreError> {
+    fn replay(
+        &self,
+        tx: &Transaction<'_>,
+        task: &WorkerWorkflowTask,
+        decision: Decision,
+    ) -> Result<Option<EventCursor>, StoreError> {
         let prior: Option<(i64, String)> = tx.query_row(
             "SELECT r.sequence,json_extract(r.payload_json,'$.state') FROM events v
              JOIN events i ON i.causation_kind='event' AND i.causation_id=v.event_id
@@ -185,10 +244,17 @@ impl Completion {
                 self.preparation.invocation_id.to_string(),task.task_id().to_string(),task.run_id().to_string()],
             |row| Ok((row.get(0)?,row.get(1)?)),
         ).optional()?;
-        prior.map(|(sequence, state)| {
-            if state != decision.run.to_string() { return Err(output_unavailable()); }
-            Ok(EventCursor::new(self.verdict.stream_id, Sequence::new(unsigned(sequence)?)))
-        }).transpose()
+        prior
+            .map(|(sequence, state)| {
+                if state != decision.run.to_string() {
+                    return Err(output_unavailable());
+                }
+                Ok(EventCursor::new(
+                    self.verdict.stream_id,
+                    Sequence::new(unsigned(sequence)?),
+                ))
+            })
+            .transpose()
     }
 
     fn commit(
@@ -212,8 +278,11 @@ impl Completion {
             "UPDATE workflow_runs SET state=?1,revision=?2,ended_at_ms=?3
              WHERE run_id=?4 AND state='running' AND revision=?5",
             params![
-                decision.run.to_string(), integer(next.as_u64())?, terminal.then_some(now.as_i64()),
-                task.run_id().to_string(), integer(current.as_u64())?,
+                decision.run.to_string(),
+                integer(next.as_u64())?,
+                terminal.then_some(now.as_i64()),
+                task.run_id().to_string(),
+                integer(current.as_u64())?,
             ],
         )?;
         if changed != 1 {
@@ -228,10 +297,22 @@ impl Completion {
         tx_release_capacity_reservation_verified(tx, now, prep.admission.reservation_id)?;
 
         let append = |aggregate, cause, kind, payload: Value| {
-            append_causal_event(tx, config, (daemon, now), contract.project, aggregate, cause, (kind, &payload))
+            append_causal_event(
+                tx,
+                config,
+                (daemon, now),
+                contract.project,
+                aggregate,
+                cause,
+                (kind, &payload),
+            )
         };
         let invocation_end = append(
-            (AggregateKind::Invocation, prep.invocation_id.as_uuid(), ended),
+            (
+                AggregateKind::Invocation,
+                prep.invocation_id.as_uuid(),
+                ended,
+            ),
             self.verdict,
             "InvocationCompleted",
             json!({
@@ -256,11 +337,17 @@ impl Completion {
                 "state": decision.step, "output_sha256": self.output, "contract_verdict_sequence": self.verdict.sequence,
             }),
         )?;
-        let definition = task.native_sequence_definition().ok_or_else(output_unavailable)?;
+        let definition = task
+            .native_sequence_definition()
+            .ok_or_else(output_unavailable)?;
         append(
             (AggregateKind::WorkflowRun, task.run_id().as_uuid(), next),
             task_end,
-            if terminal { "RunTerminated" } else { "RunBlocked" },
+            if terminal {
+                "RunTerminated"
+            } else {
+                "RunBlocked"
+            },
             json!({
                 "run_id": task.run_id(), "workflow_version_id": task.workflow_version_id(),
                 "definition_hash": task.definition_hash(), "effective_bundle_hash": contract.plan_hash,
@@ -278,17 +365,29 @@ fn end_owned_invocation(
     now: TimestampMs,
 ) -> Result<Revision, StoreError> {
     let (running, ended) = continuation::revisions(preparation.prepared_revision)?;
-    let invocation_state = transition_invocation_state(InvocationState::Running, InvocationState::Completed)?;
+    let invocation_state =
+        transition_invocation_state(InvocationState::Running, InvocationState::Completed)?;
     let attempt_state = transition_attempt(AttemptState::Running, AttemptState::Ended)?;
     let invocation = tx.execute(
         "UPDATE invocations SET state=?1,revision=?2,terminal_at_ms=?3,wait_reason=NULL
          WHERE invocation_id=?4 AND state='running' AND revision=?5",
-        params![invocation_state.to_string(), ended, now.as_i64(), preparation.invocation_id.to_string(), running],
+        params![
+            invocation_state.to_string(),
+            ended,
+            now.as_i64(),
+            preparation.invocation_id.to_string(),
+            running
+        ],
     )?;
     let attempt = tx.execute(
         "UPDATE invocation_attempts SET state=?1,ended_at_ms=?2
          WHERE attempt_id=?3 AND invocation_id=?4 AND state='running'",
-        params![attempt_state.to_string(), now.as_i64(), preparation.attempt_id.to_string(), preparation.invocation_id.to_string()],
+        params![
+            attempt_state.to_string(),
+            now.as_i64(),
+            preparation.attempt_id.to_string(),
+            preparation.invocation_id.to_string()
+        ],
     )?;
     if invocation != 1 || attempt != 1 {
         return Err(stale());
@@ -297,7 +396,10 @@ fn end_owned_invocation(
 }
 
 fn require_quiescent_sequence(
-    tx: &Transaction<'_>, task: &WorkerWorkflowTask, prep: &WorkerLaunchPreparation, now: TimestampMs,
+    tx: &Transaction<'_>,
+    task: &WorkerWorkflowTask,
+    prep: &WorkerLaunchPreparation,
+    now: TimestampMs,
 ) -> Result<(), StoreError> {
     let clear: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM workflow_runs WHERE run_id=?1 AND state='running' AND step_activations_used=2)
@@ -315,6 +417,8 @@ fn require_quiescent_sequence(
             prep.invocation_id.to_string(),now.as_i64()],
         |row| row.get(0),
     )?;
-    if !clear { return Err(output_unavailable()); }
+    if !clear {
+        return Err(output_unavailable());
+    }
     Ok(())
 }

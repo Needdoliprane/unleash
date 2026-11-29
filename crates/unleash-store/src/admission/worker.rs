@@ -468,14 +468,26 @@ pub(crate) fn commit_worker_running(
         .filter(|task| task.native_sequence_definition().is_some())
     {
         let revision = task.advance_sequence_task(
-            tx, unleash_domain::StepState::Queued, unleash_domain::StepState::Running,
+            tx,
+            unleash_domain::StepState::Queued,
+            unleash_domain::StepState::Running,
         )?;
         output::append_causal_event(
-            tx, config, (&daemon, now), context.project.ok_or_else(continuation::stale)?,
-            (crate::AggregateKind::Task, task.task_id().as_uuid(), revision),
+            tx,
+            config,
+            (&daemon, now),
+            context.project.ok_or_else(continuation::stale)?,
+            (
+                crate::AggregateKind::Task,
+                task.task_id().as_uuid(),
+                revision,
+            ),
             cursor,
-            ("TaskStarted", &json!({"run_id":task.run_id(),"step_id":task.step_id(),
-                "task_id":task.task_id(),"invocation_id":invocation,"attempt_id":attempt,"state":"running"})),
+            (
+                "TaskStarted",
+                &json!({"run_id":task.run_id(),"step_id":task.step_id(),
+                "task_id":task.task_id(),"invocation_id":invocation,"attempt_id":attempt,"state":"running"}),
+            ),
         )?;
     }
     validate_launch_sequence(cursor)?;

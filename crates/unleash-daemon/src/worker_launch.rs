@@ -329,7 +329,9 @@ impl RunningInvocationWorker {
             let attempt_id = preparation.attempt_id;
             let start = self.start_cursor;
             let sequence = self.acknowledgement.wire_version == WorkerWireVersion::V4
-                && preparation.workflow_task().is_some_and(|task| task.native_sequence_definition().is_some());
+                && preparation
+                    .workflow_task()
+                    .is_some_and(|task| task.native_sequence_definition().is_some());
             let verdict = tokio::task::spawn_blocking(move || {
                 store.record_invocation_output_contract_verdict(
                     &preparation,

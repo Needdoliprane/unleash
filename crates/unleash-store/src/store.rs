@@ -1452,8 +1452,10 @@ impl UnleashStore {
         identity: crate::WorkerProcessObservation,
     ) -> Result<unleash_protocol::EventCursor, StoreError> {
         let config = self.config.clone();
-        let preparation = if preparation.workflow_task()
-            .is_some_and(|task| task.native_sequence_definition().is_some()) {
+        let preparation = if preparation
+            .workflow_task()
+            .is_some_and(|task| task.native_sequence_definition().is_some())
+        {
             preparation
         } else {
             preparation.without_workflow_task()

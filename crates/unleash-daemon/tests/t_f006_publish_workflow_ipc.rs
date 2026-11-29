@@ -2656,7 +2656,8 @@ async fn t_f008_006_native_sequence_observes_normal_completion() {
         .get_run(RequestId::from_u128(0x6b00), PROJECT, run_id)
         .await
         .expect("relire la séquence terminée après réouverture");
-    let history = read_publication_events(&client, run.receipt.event_cursor, restored.watermark).await;
+    let history =
+        read_publication_events(&client, run.receipt.event_cursor, restored.watermark).await;
     drop(client);
     daemon
         .shutdown_graceful("F008 après réouverture de la séquence")
@@ -2664,7 +2665,9 @@ async fn t_f008_006_native_sequence_observes_normal_completion() {
         .expect("arrêter le daemon de relecture");
     drop(daemon);
     data.close().expect("retirer les données de fixture");
-    rendezvous.close().expect("retirer le rendez-vous de fixture");
+    rendezvous
+        .close()
+        .expect("retirer le rendez-vous de fixture");
     assert_eq!(replay.expect("rejouer l'affectation"), assignment.receipt);
     assert_eq!(restored.result, detail.result);
     assert_eq!(
@@ -2685,7 +2688,10 @@ fn assert_native_sequence_end<'a>(
             .iter()
             .filter(|event| event.event_type == kind && event.aggregate_id == aggregate);
         let event = matching.next().expect("événement de fin durable");
-        assert!(matching.next().is_none(), "{kind} dupliqué pour {aggregate}");
+        assert!(
+            matching.next().is_none(),
+            "{kind} dupliqué pour {aggregate}"
+        );
         event
     };
     let completed = single_event("InvocationCompleted", assignment.invocation.as_uuid());

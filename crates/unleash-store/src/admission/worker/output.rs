@@ -404,9 +404,13 @@ fn append_output_verdict(
         ));
     }
     append_causal_event(
-        tx, config, (daemon, now), project,
+        tx,
+        config,
+        (daemon, now),
+        project,
         (crate::AggregateKind::WorkflowRun, run.as_uuid(), revision),
-        start, ("ContractEvaluated", payload),
+        start,
+        ("ContractEvaluated", payload),
     )
 }
 
@@ -443,9 +447,20 @@ pub(super) fn append_causal_event(
             WHERE aggregate_type=?3 AND aggregate_id=?4 AND aggregate_revision=?5),
             ?6,1,?7,?8,?8,?9,?9,?10,'full',?11,?12,'event',?13,?14)",
         params![
-            event.to_string(), stream, aggregate.as_str(), id.to_string(), integer(revision.as_u64())?,
-            kind, project.to_string(), actor, now.as_i64(), serde_json::to_string(payload)?,
-            canonical_sha256(payload)?.to_string(), sensitivity, parent, correlation,
+            event.to_string(),
+            stream,
+            aggregate.as_str(),
+            id.to_string(),
+            integer(revision.as_u64())?,
+            kind,
+            project.to_string(),
+            actor,
+            now.as_i64(),
+            serde_json::to_string(payload)?,
+            canonical_sha256(payload)?.to_string(),
+            sensitivity,
+            parent,
+            correlation,
         ],
     )?;
     let sequence = Sequence::new(unsigned(tx.last_insert_rowid())?);
