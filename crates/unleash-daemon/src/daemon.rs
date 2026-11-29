@@ -406,6 +406,50 @@ impl DaemonHandle {
         true
     }
 
+    /// Termine le checkpoint d'un exécuteur actif et publie l'événement engagé.
+    ///
+    /// Port interne en processus du contrôleur d'un exécuteur. Le writer n'agit qu'avec
+    /// les preuves de neutralisation déjà persistées : il rend la place, termine la
+    /// tentative et journalise le checkpoint dans la même transaction. Le daemon publie
+    /// ensuite l'événement par son circuit commun.
+    ///
+    /// # Errors
+    ///
+    /// Refuse un daemon qui ferme ses travaux, un checkpoint sans preuve et une
+    /// réservation qui n'est plus active.
+    pub async fn complete_execution_checkpoint(
+        &self,
+        reservation: unleash_domain::ReservationId,
+        reason: unleash_domain::WaitReason,
+    ) -> Result<unleash_protocol::EventCursor, unleash_store::StoreError> {
+        use unleash_store::StoreError;
+
+        let runtime = self
+            .runtime
+            .upgrade()
+            .ok_or_else(|| StoreError::StorageBusy("daemon arrêté".to_owned()))?;
+        let activity = runtime
+            .broker_activity
+            .admit()
+            .ok_or_else(|| StoreError::StorageBusy("travaux du daemon fermés pour l'arrêt".to_owned()))?;
+        let store = Arc::clone(&runtime.store);
+        let cursor = tokio::task::spawn_blocking(move || {
+            let _activity = activity;
+            store.complete_execution_checkpoint(reservation, reason)
+        })
+        .await
+        .map_err(|_| StoreError::StorageBusy("fin de checkpoint interrompue".to_owned()))??;
+        publish_committed_events_ordered(
+            &runtime,
+            cursor.stream_id,
+            cursor.sequence.as_u64(),
+            1,
+            &[],
+        )
+        .await;
+        Ok(cursor)
+    }
+
     /// Déclenche un arrêt contrôlé et attend le rapport final de drainage.
     ///
     /// # Errors
