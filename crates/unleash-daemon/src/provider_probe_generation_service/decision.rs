@@ -11,10 +11,6 @@ use unleash_action_broker::guard_port::{
     DEFAULT_EVALUATE_TIMEOUT_MS, DEFAULT_HEALTH_CHECK_INTERVAL_MS,
 };
 use unleash_action_broker::journal::PendingAuthorization;
-#[cfg(test)]
-use unleash_action_broker::{
-    ActionExecutionFailure, ActionExecutionResult, ActionExecutorPort, ResolvedSecret,
-};
 use unleash_action_broker::{
     ActionBroker, ActionBrokerError, ActionIntent, AuthorityLayer, AuthorizationDecision,
     AuthorizationEvaluation, AuthorizationOutcome, BoxFuture, BrokerConfig, BrokerJournalEntry,
@@ -23,6 +19,10 @@ use unleash_action_broker::{
     NONE_ACCEPTED_PROFILE_ID, NormalizedResourceRef, ObservationCause, PlatformKeyringSecretStore,
     ScopeKind, StrictNoneAcceptedObligationChecker, SystemClockAndTimer,
     compute_effective_authority,
+};
+#[cfg(test)]
+use unleash_action_broker::{
+    ActionExecutionFailure, ActionExecutionResult, ActionExecutorPort, ResolvedSecret,
 };
 use unleash_domain::{
     ActionId, ActionState, AuthorizationEvaluationId, DispatchId, Revision, Sha256Digest,
@@ -205,7 +205,9 @@ fn prepare_native_generation(
     if decision.action_id != probe.context.action_id || decision.payload_digest != body_digest {
         return Err(OllamaChatError::InvalidRequest);
     }
-    let transport = inputs.managed_transport.ok_or(OllamaChatError::InvalidRequest)?;
+    let transport = inputs
+        .managed_transport
+        .ok_or(OllamaChatError::InvalidRequest)?;
     let preparation = &probe.context.preparation;
     let profile = ProfileRef::new(
         &preparation.requested_profile_id,
@@ -671,7 +673,12 @@ impl ActionExecutorPort for GenerationExecutor<'_> {
                 .ok_or_else(permit_unavailable)?;
             let permit = self
                 .writer
-                .claim_dispatch(self.store, intent.action_id, dispatch_id, self.request_digest)
+                .claim_dispatch(
+                    self.store,
+                    intent.action_id,
+                    dispatch_id,
+                    self.request_digest,
+                )
                 .map_err(|_| permit_unavailable())?;
             let fact = exchange(&permit).await?;
             let result = ActionExecutionResult {

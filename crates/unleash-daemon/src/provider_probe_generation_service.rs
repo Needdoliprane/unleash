@@ -17,12 +17,12 @@ use unleash_domain::{
 };
 use unleash_model_router::connect_transport::OwnedLoopbackPeer;
 use unleash_protocol::CommandEnvelope;
-#[cfg(test)]
-use unleash_store::{ManagedGenerationDispatchPermit, ManagedGenerationObservation};
 use unleash_store::{
     BrokerPhaseRequest, CallerAuthority, ManagedProviderListener, PolicyIsolationMode,
     PreparedProviderProbe, StagedManagedGenerationPlacement, StoreError, UnleashStore,
 };
+#[cfg(test)]
+use unleash_store::{ManagedGenerationDispatchPermit, ManagedGenerationObservation};
 
 mod decision;
 
@@ -188,9 +188,9 @@ pub(crate) fn start(
             &caller,
             activity,
             move |store, target| match target {
-                GenerationListenerTarget::Waiting(probe) => {
-                    owner.provider_service_hosts.observe_probe_listener(store, probe)
-                }
+                GenerationListenerTarget::Waiting(probe) => owner
+                    .provider_service_hosts
+                    .observe_probe_listener(store, probe),
                 GenerationListenerTarget::AttestedLaunch(dispatch) => owner
                     .provider_service_hosts
                     .observe_attested_listener(store, dispatch),

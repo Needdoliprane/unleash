@@ -250,8 +250,6 @@ impl ManagedProviderServiceHosts {
         }
         Ok(selected)
     }
-
-
 }
 
 fn wait_for_attestation(
