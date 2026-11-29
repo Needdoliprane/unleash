@@ -5,24 +5,28 @@ use crate::auth::AuthenticatedSession;
 use crate::broker_activity::BrokerActivityGuard;
 use crate::ipc::{DaemonRuntimeState, publish_committed_events_ordered};
 use std::sync::Arc;
-use unleash_action_broker::{
-    ActionExecutionFailure, ActionIntent, ActionProvenance, ActionSubject, AuthorizationEvaluation,
-    BoxFuture, BrokerJournalEntry, EffectsClass, IsolationRequirements,
-};
+use tokio::sync::OwnedSemaphorePermit;
 #[cfg(test)]
-use unleash_domain::DispatchId;
-use unleash_domain::{AuthorizationEvaluationId, Fence, LineageFence, ReconcileStrategy, Revision};
+use unleash_action_broker::{ActionExecutionFailure, BoxFuture};
+use unleash_action_broker::{
+    ActionIntent, ActionProvenance, ActionSubject, AuthorizationEvaluation, BrokerJournalEntry,
+    EffectsClass, IsolationRequirements,
+};
+use unleash_domain::{
+    AuthorizationEvaluationId, DispatchId, Fence, LineageFence, ReconcileStrategy, Revision,
+};
+use unleash_model_router::connect_transport::OwnedLoopbackPeer;
 use unleash_protocol::CommandEnvelope;
 #[cfg(test)]
-use unleash_store::ManagedProviderListener;
+use unleash_store::{ManagedGenerationDispatchPermit, ManagedGenerationObservation};
 use unleash_store::{
-    BrokerPhaseRequest, CallerAuthority, ManagedGenerationDispatchPermit,
-    ManagedGenerationObservation, PolicyIsolationMode, PreparedProviderProbe,
-    StagedManagedGenerationPlacement, StoreError, UnleashStore,
+    BrokerPhaseRequest, CallerAuthority, ManagedProviderListener, PolicyIsolationMode,
+    PreparedProviderProbe, StagedManagedGenerationPlacement, StoreError, UnleashStore,
 };
 
 mod decision;
 
+#[cfg(test)]
 type GenerationExchange = Box<
     dyn FnOnce(
             &ManagedGenerationDispatchPermit,
@@ -31,25 +35,31 @@ type GenerationExchange = Box<
         + Send,
 >;
 
-type PlaceGeneration = Box<
-    dyn FnOnce(
-            &UnleashStore,
-            &CommandEnvelope,
-            &CallerAuthority,
-            Option<StagedManagedGenerationPlacement>,
-        )
-            -> Result<Option<(StagedManagedGenerationPlacement, GenerationExchange)>, StoreError>
-        + Send,
->;
+struct GenerationTransport {
+    peer: OwnedLoopbackPeer,
+    route: GenerationRoute,
+}
 
-#[cfg(test)]
+enum GenerationRoute {
+    Native,
+    #[cfg(test)]
+    Fixture(GenerationExchange),
+}
+
+/// Clones in queued writer operations keep both original guards through cancellation.
+#[derive(Clone)]
+struct GenerationActivity {
+    _broker_activity: Arc<BrokerActivityGuard>,
+    _mutation_permit: Arc<OwnedSemaphorePermit>,
+}
+
 enum GenerationListenerTarget<'a> {
     Waiting(&'a PreparedProviderProbe),
     AttestedLaunch(DispatchId),
 }
 
-// The fixture supplies the listener observer until the native controller is connected to start.
-#[cfg(test)]
+type ListenerObservation<Observation> = (ManagedProviderListener, Observation);
+
 fn observe_or_stage_generation_placement<Observation>(
     store: &UnleashStore,
     command: &CommandEnvelope,
@@ -58,7 +68,7 @@ fn observe_or_stage_generation_placement<Observation>(
     observe: impl FnOnce(
         &UnleashStore,
         GenerationListenerTarget<'_>,
-    ) -> Result<Option<(ManagedProviderListener, Observation)>, StoreError>,
+    ) -> Result<Option<ListenerObservation<Observation>>, StoreError>,
 ) -> Result<Option<(StagedManagedGenerationPlacement, Observation)>, StoreError> {
     let observed = if let Some((_, launch_dispatch_id)) = staged {
         observe(
@@ -156,6 +166,7 @@ pub(crate) fn start(
     state: &Arc<DaemonRuntimeState>,
     session: &AuthenticatedSession,
     command: &CommandEnvelope,
+    mutation_permit: Arc<OwnedSemaphorePermit>,
 ) {
     let Ok(caller) = crate::provider_profile_service::caller_for(session, command) else {
         return;
@@ -164,22 +175,63 @@ pub(crate) fn start(
         return;
     };
     let state = Arc::clone(state);
-    let activity = Arc::new(activity);
+    let activity = GenerationActivity {
+        _broker_activity: Arc::new(activity),
+        _mutation_permit: mutation_permit,
+    };
     let command = command.clone();
     tokio::spawn(async move {
-        let _ = run_start_job(&state, &command, &caller, &activity, None).await;
+        let owner = Arc::clone(&state);
+        let _ = run_start_job(
+            &state,
+            &command,
+            &caller,
+            activity,
+            move |store, target| match target {
+                GenerationListenerTarget::Waiting(probe) => {
+                    owner.provider_service_hosts.observe_probe_listener(store, probe)
+                }
+                GenerationListenerTarget::AttestedLaunch(dispatch) => owner
+                    .provider_service_hosts
+                    .observe_attested_listener(store, dispatch),
+            },
+            |_, _, observation| {
+                let peer = OwnedLoopbackPeer::new(
+                    observation.endpoint(),
+                    observation.process_identity().clone(),
+                )
+                .map_err(|_| unavailable())?;
+                Ok(GenerationTransport {
+                    peer,
+                    route: GenerationRoute::Native,
+                })
+            },
+        )
+        .await;
     });
 }
 
-async fn run_start_job(
+async fn run_start_job<Observation: Send + 'static>(
     state: &Arc<DaemonRuntimeState>,
     command: &CommandEnvelope,
     caller: &CallerAuthority,
-    activity: &Arc<BrokerActivityGuard>,
-    place: Option<PlaceGeneration>,
+    activity: GenerationActivity,
+    observe: impl FnOnce(
+        &UnleashStore,
+        GenerationListenerTarget<'_>,
+    ) -> Result<Option<ListenerObservation<Observation>>, StoreError>
+    + Send
+    + 'static,
+    transport: impl FnOnce(
+        &UnleashStore,
+        StagedManagedGenerationPlacement,
+        Observation,
+    ) -> Result<GenerationTransport, StoreError>
+    + Send
+    + 'static,
 ) -> Result<(), GenerationDecisionError> {
     let store = Arc::clone(&state.store);
-    let writer_activity = Arc::clone(activity);
+    let writer_activity = activity.clone();
     let request = command.clone();
     let actor = caller.clone();
     let result = tokio::task::spawn_blocking(move || {
@@ -217,11 +269,11 @@ async fn run_start_job(
             .into());
         }
     }
-    let Some(place) = place else {
+    if *state.drain_started_tx.borrow() {
         return Ok(());
-    };
+    }
     let store = Arc::clone(&state.store);
-    let writer_activity = Arc::clone(activity);
+    let writer_activity = activity.clone();
     let request = command.clone();
     let actor = caller.clone();
     let placed = tokio::task::spawn_blocking(move || {
@@ -231,22 +283,23 @@ async fn run_start_job(
         else {
             return Ok(None);
         };
-        let Some((placement, exchange)) = place(&store, &request, &actor, staged)? else {
+        let Some((placement, observation)) =
+            observe_or_stage_generation_placement(&store, &request, &actor, staged, observe)?
+        else {
             return Ok(None);
         };
-        if staged.is_some_and(|retained| retained != placement) {
-            return Err(StoreError::EvidenceUnavailable(
-                "placement de génération différent du placement engagé".into(),
-            ));
-        }
+        let transport = transport(&store, placement, observation)?;
         let (evidence, _) = placement;
-        Ok(Some(((evidence, evaluation), exchange)))
+        Ok::<_, StoreError>(Some(((evidence, evaluation), transport)))
     })
     .await??;
-    let Some((placement, exchange)) = placed else {
+    let Some((placement, transport)) = placed else {
         return Ok(());
     };
-    continue_staged_generation(state, command, caller, activity, placement, exchange).await
+    if *state.drain_started_tx.borrow() {
+        return Ok(());
+    }
+    continue_staged_generation(state, command, caller, activity, placement, transport).await
 }
 
 #[cfg(test)]

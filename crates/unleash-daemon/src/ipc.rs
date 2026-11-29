@@ -64,6 +64,8 @@ pub(crate) struct DaemonRuntimeState {
     pub(crate) terminal_host_launcher: Arc<dyn crate::terminal_host_launcher::TerminalHostLauncher>,
     pub(crate) broker_activity: Arc<crate::broker_activity::BrokerActivity>,
     pub(crate) invocation_workers: crate::managed_workers::ManagedWorkers,
+    pub(crate) provider_service_hosts:
+        crate::provider_service_evaluation::ManagedProviderServiceHosts,
     pub(crate) store: Arc<UnleashStore>,
     pub(crate) authority_generation: AuthorityGeneration,
     pub(crate) daemon_epoch: DaemonEpoch,
@@ -1218,7 +1220,7 @@ async fn handle_command_frame(
     }
 
     // Backpressure immédiate côté serveur IPC avant attente
-    let Ok(_in_flight_permit) = Arc::clone(&state.in_flight_mutations).try_acquire_owned() else {
+    let Ok(in_flight_permit) = Arc::clone(&state.in_flight_mutations).try_acquire_owned() else {
         let ipc = IpcError::from_reason(
             ReasonCode::Backpressure,
             "Nombre maximal de mutations IPC en vol atteint",
@@ -1292,12 +1294,6 @@ async fn handle_command_frame(
                 return false;
             }
         };
-        if cmd.command_type == "TestProviderProfile"
-            && cmd.payload.get("phase").and_then(serde_json::Value::as_str)
-                == Some("generation_probe")
-        {
-            crate::provider_probe_generation_service::start(state, session, &cmd);
-        }
         (outcome, 1, None, None)
     } else {
         let mut prepared = match prepare_command_request(state, session, cmd.clone()).await {
@@ -1392,6 +1388,18 @@ async fn handle_command_frame(
     if newly_committed || is_provider_profile_command(&cmd) {
         publish_committed_events_for_command(state, &receipt, num_events).await;
     }
+
+    // On a replay the Store checks whether this generation is still waiting for placement.
+    let _generation_reply_permit = if cmd.command_type == "TestProviderProfile"
+        && cmd.payload.get("phase").and_then(Value::as_str) == Some("generation_probe")
+        && receipt.state == ReceiptState::Accepted
+    {
+        let permit = Arc::new(in_flight_permit);
+        crate::provider_probe_generation_service::start(state, session, &cmd, Arc::clone(&permit));
+        Some(permit)
+    } else {
+        None
+    };
 
     if cmd.command_type == "RequestBackup" {
         crate::backup_service::start(state, unleash_domain::BackupId::from_uuid(cmd.aggregate_id));

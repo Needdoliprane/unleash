@@ -1,8 +1,8 @@
 //! Local ledger witness for the managed generation start job.
 
 use super::{
-    GenerationExchange, GenerationListenerTarget, observe_or_stage_generation_placement,
-    run_start_job,
+    GenerationActivity, GenerationExchange, GenerationListenerTarget, GenerationRoute,
+    GenerationTransport, run_start_job,
 };
 use crate::auth::{AuthenticatedSession, Capability};
 use crate::broker_activity::BrokerActivity;
@@ -19,6 +19,8 @@ use unleash_domain::{
     ActionId, ActionState, ActorId, CommandId, DataLocality, DispatchId, MicrosAmount,
     ProviderProbeId, ReceiptId, RequestId, ReservationId, Revision, Sha256Digest, TimestampMs,
 };
+use unleash_model_router::connect_transport::OwnedLoopbackPeer;
+use unleash_platform::{BootIdentity, IdentityBackend, OsProcessIdentity, StartIdentity};
 use unleash_protocol::{
     ClientKind, CommandEnvelope, EventCursor, EventEnvelope, ProtocolVersion, ProviderTestLimits,
     ProviderTestPhase, ReceiptState, canonical_sha256,
@@ -288,37 +290,34 @@ fn run_start_job_with_fixture(
     listener: Option<FixtureListener>,
     calls: &Arc<AtomicUsize>,
 ) -> TestResult<Option<StagedManagedGenerationPlacement>> {
-    let activity = Arc::new(
-        state
-            .broker_activity
-            .admit()
-            .ok_or("fixture broker closed")?,
-    );
+    let activity = GenerationActivity {
+        _broker_activity: Arc::new(
+            state
+                .broker_activity
+                .admit()
+                .ok_or("fixture broker closed")?,
+        ),
+        _mutation_permit: Arc::new(Arc::clone(&state.in_flight_mutations).try_acquire_owned()?),
+    };
     let probe = ProviderProbeId::from_uuid(command.aggregate_id);
     let transport_store = Arc::clone(&fixture.store);
     let calls = Arc::clone(calls);
     let staged = Arc::new(OnceLock::new());
     let placement = Arc::clone(&staged);
+    let checked_command = command.clone();
+    let checked_caller = fixture.caller.clone();
+    let mutation_slots = Arc::clone(&state.in_flight_mutations);
     fixture.runtime.block_on(run_start_job(
         state,
         command,
         &fixture.caller,
-        &activity,
-        Some(Box::new(move |store, command, caller, staged| {
-            let selected: Option<(StagedManagedGenerationPlacement, ManagedProviderListener)> =
-                observe_or_stage_generation_placement(
-                    store,
-                    command,
-                    caller,
-                    staged,
-                    |store, target| observe_fixture_listener(store, target, listener),
-                )?;
-            let Some((staged, observation)) = selected else {
-                return Ok(None);
-            };
+        activity,
+        move |store, target| observe_fixture_listener(store, target, listener),
+        move |store, staged, observation| {
+            assert_eq!(mutation_slots.available_permits(), 0);
             assert!(
                 store
-                    .read_waiting_managed_generation(command, caller)?
+                    .read_waiting_managed_generation(&checked_command, &checked_caller)?
                     .is_none(),
                 "the probe must have its proof before the placement adapter returns"
             );
@@ -327,13 +326,33 @@ fn run_start_job_with_fixture(
             assert_eq!(observation.child, launch.attestation.child);
             assert_eq!(observation.observed_at, store.config().clock.now_ms());
             assert!(placement.set(staged).is_ok());
-            Ok(Some((
-                staged,
-                fixture_generation_transport(transport_store, probe, calls),
-            )))
-        })),
+            Ok(GenerationTransport {
+                peer: fixture_owned_peer(observation)?,
+                route: GenerationRoute::Fixture(fixture_generation_transport(
+                    transport_store,
+                    probe,
+                    calls,
+                    mutation_slots,
+                )),
+            })
+        },
     ))?;
+    assert_eq!(state.in_flight_mutations.available_permits(), 1);
     Ok(staged.get().copied())
+}
+
+fn fixture_owned_peer(listener: ManagedProviderListener) -> Result<OwnedLoopbackPeer, StoreError> {
+    let unavailable = || StoreError::EvidenceUnavailable("fixture identity unavailable".into());
+    let child = listener.child;
+    let process = OsProcessIdentity {
+        pid: child.pid,
+        pgid: child.pgid,
+        owner_uid: child.owner_uid,
+        boot_identity: BootIdentity::new(child.boot_identity).map_err(|_| unavailable())?,
+        start_identity: StartIdentity::new(child.start_identity).map_err(|_| unavailable())?,
+        backend: IdentityBackend::MacosProcPidinfo,
+    };
+    OwnedLoopbackPeer::new(listener.endpoint, process).map_err(|_| unavailable())
 }
 
 fn retained_placement(
@@ -555,6 +574,7 @@ fn fixture_generation_transport(
     store: Arc<UnleashStore>,
     probe: ProviderProbeId,
     calls: Arc<AtomicUsize>,
+    mutation_slots: Arc<Semaphore>,
 ) -> GenerationExchange {
     Box::new(move |permit| {
         let action_id = permit.commit().action_id;
@@ -562,6 +582,7 @@ fn fixture_generation_transport(
         let request_digest = permit.transport_digest();
         let cursor = permit.commit().event_cursor;
         Box::pin(async move {
+            assert_eq!(mutation_slots.available_permits(), 0);
             calls.fetch_add(1, Ordering::SeqCst);
             let writer_store = Arc::clone(&store);
             let retained = tokio::task::spawn_blocking(move || {
@@ -641,6 +662,10 @@ impl GenerationEnvironment {
         let (stop_tx, _) = mpsc::channel(1);
         assert_eq!(daemon.stream_id, cursor.stream_id);
         Ok(Arc::new(DaemonRuntimeState {
+            provider_service_hosts:
+                crate::provider_service_evaluation::ManagedProviderServiceHosts::new(
+                    rendezvous_dir.clone(),
+                ),
             rendezvous_dir,
             terminal_children: Mutex::new(Vec::new()),
             terminal_host_launcher: config.terminal_host_launcher,

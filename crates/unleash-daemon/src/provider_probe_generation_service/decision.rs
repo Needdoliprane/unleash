@@ -1,7 +1,8 @@
 //! Continue a staged managed-generation probe under the existing broker and Store authority.
 
+#[cfg(test)]
 use super::GenerationExchange;
-use crate::broker_activity::BrokerActivityGuard;
+use super::{GenerationActivity, GenerationRoute, GenerationTransport};
 use crate::ipc::{DaemonRuntimeState, publish_committed_events_ordered};
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, atomic::Ordering};
@@ -10,17 +11,31 @@ use unleash_action_broker::guard_port::{
     DEFAULT_EVALUATE_TIMEOUT_MS, DEFAULT_HEALTH_CHECK_INTERVAL_MS,
 };
 use unleash_action_broker::journal::PendingAuthorization;
+#[cfg(test)]
 use unleash_action_broker::{
-    ActionBroker, ActionBrokerError, ActionExecutionFailure, ActionExecutionResult,
-    ActionExecutorPort, ActionIntent, AuthorityLayer, AuthorizationDecision,
+    ActionExecutionFailure, ActionExecutionResult, ActionExecutorPort, ResolvedSecret,
+};
+use unleash_action_broker::{
+    ActionBroker, ActionBrokerError, ActionIntent, AuthorityLayer, AuthorizationDecision,
     AuthorizationEvaluation, AuthorizationOutcome, BoxFuture, BrokerConfig, BrokerJournalEntry,
     BrokerJournalError, BrokerJournalPort, EffectiveAuthority, EffectsClass, GuardMode,
     HostIsolationProbe, InitialEffectivePolicy, IsolationMode, LocalAuthorityFallbackPolicy,
     NONE_ACCEPTED_PROFILE_ID, NormalizedResourceRef, ObservationCause, PlatformKeyringSecretStore,
-    ResolvedSecret, ScopeKind, StrictNoneAcceptedObligationChecker, SystemClockAndTimer,
+    ScopeKind, StrictNoneAcceptedObligationChecker, SystemClockAndTimer,
     compute_effective_authority,
 };
-use unleash_domain::{ActionId, ActionState, AuthorizationEvaluationId, DispatchId, Revision};
+use unleash_domain::{
+    ActionId, ActionState, AuthorizationEvaluationId, DispatchId, Revision, Sha256Digest,
+};
+use unleash_model_router::{
+    connect_transport::OwnedLoopbackPeer,
+    ollama::OllamaOutcome,
+    ollama_transport::{
+        FrozenOllamaChatRequest, OllamaChatError, OllamaChatLimits, OllamaChatObservation,
+        OllamaChatObservationPort, execute_managed,
+    },
+    transport::{BrokerDispatch, ProfileRef},
+};
 use unleash_protocol::{CommandEnvelope, EventCursor, canonical_sha256};
 use unleash_store::{
     BrokerEvaluation, BrokerIntent, BrokerPhase, BrokerPhaseRequest, CallerAuthority,
@@ -40,6 +55,8 @@ pub(super) enum GenerationDecisionError {
     Broker(#[from] ActionBrokerError),
     #[error(transparent)]
     Task(#[from] tokio::task::JoinError),
+    #[error(transparent)]
+    Transport(#[from] OllamaChatError),
     #[error("generation action {action_id} awaits approval (evaluation {evaluation_id})")]
     ApprovalRequired {
         action_id: ActionId,
@@ -51,13 +68,13 @@ pub(super) async fn continue_staged_generation(
     state: &Arc<DaemonRuntimeState>,
     command: &CommandEnvelope,
     caller: &CallerAuthority,
-    activity: &Arc<BrokerActivityGuard>,
+    activity: GenerationActivity,
     placement: (Uuid, BrokerEvaluation),
-    exchange: GenerationExchange,
+    transport: GenerationTransport,
 ) -> Result<(), GenerationDecisionError> {
     let (evidence, evaluation) = placement;
     let store = Arc::clone(&state.store);
-    let writer_activity = Arc::clone(activity);
+    let writer_activity = activity.clone();
     let command = command.clone();
     let caller = caller.clone();
     let (admission, _) = tokio::task::spawn_blocking(move || {
@@ -70,7 +87,7 @@ pub(super) async fn continue_staged_generation(
     };
     publish_cursor(state, admission.commit.event_cursor).await;
     let store = Arc::clone(&state.store);
-    let reader_activity = Arc::clone(activity);
+    let reader_activity = activity.clone();
     let writer = tokio::task::spawn_blocking(move || {
         let _activity = reader_activity;
         let original = store.read_managed_generation_authorizing(&admission)?;
@@ -86,14 +103,14 @@ pub(super) async fn continue_staged_generation(
         })
     })
     .await??;
-    authorize_and_execute(state, activity, Arc::new(writer), exchange).await
+    authorize_and_execute(state, activity, Arc::new(writer), transport).await
 }
 
 async fn authorize_and_execute(
     state: &Arc<DaemonRuntimeState>,
-    activity: &Arc<BrokerActivityGuard>,
+    activity: GenerationActivity,
     writer: Arc<GenerationWriter>,
-    exchange: GenerationExchange,
+    transport: GenerationTransport,
 ) -> Result<(), GenerationDecisionError> {
     let original = &writer.original;
     let unreadable = || StoreError::EvidenceUnavailable("intention de génération illisible".into());
@@ -116,7 +133,7 @@ async fn authorize_and_execute(
     let evaluation = original.evaluation();
     let journal = Arc::new(GenerationDecisionJournal {
         state: Arc::clone(state),
-        activity: Arc::clone(activity),
+        activity,
         writer: Arc::clone(&writer),
         pending: PendingAuthorization {
             evaluation: AuthorizationEvaluation {
@@ -163,21 +180,102 @@ async fn authorize_and_execute(
     let secrets = PlatformKeyringSecretStore::new(Arc::new(
         unleash_platform::UnavailableOsKeyring::new("Secrets interdits pour la génération managée"),
     ));
-    let executor = GenerationExecutor {
-        store,
-        writer: &writer,
-        exchange: Mutex::new(Some(exchange)),
+    // A generic preparation failure leaves the admission held for reconciliation.
+    let request = prepare_native_generation(&writer.admission, &decision, transport.peer)?;
+    let dispatch = BrokerDispatch {
+        broker: &broker,
+        action: decision.action_id,
+        decision: &decision.decision_ref,
+        fence,
+        authority: &authority,
+        clock: Arc::clone(&store.config().clock),
+        secrets: &secrets,
     };
-    broker
-        .execute_authorized(
-            decision.action_id,
-            &decision.decision_ref,
-            fence,
-            &authority,
-            &executor,
-            &secrets,
-        )
-        .await?;
+    execute_generation_transport(store, &writer, transport.route, request, dispatch).await
+}
+
+fn prepare_native_generation(
+    admission: &ManagedGenerationAdmission,
+    decision: &AuthorizationDecision,
+    peer: OwnedLoopbackPeer,
+) -> Result<FrozenOllamaChatRequest, OllamaChatError> {
+    let inputs = &admission.inputs;
+    let probe = &inputs.probe;
+    let body_digest = probe.payload_digest();
+    if decision.action_id != probe.context.action_id || decision.payload_digest != body_digest {
+        return Err(OllamaChatError::InvalidRequest);
+    }
+    let transport = inputs.managed_transport.ok_or(OllamaChatError::InvalidRequest)?;
+    let preparation = &probe.context.preparation;
+    let profile = ProfileRef::new(
+        &preparation.requested_profile_id,
+        preparation.requested_profile_version,
+        transport.profile_digest,
+    )
+    .map_err(|_| OllamaChatError::InvalidRequest)?;
+    let request = FrozenOllamaChatRequest::from_admitted_body(
+        &inputs.transport_placement,
+        profile,
+        peer,
+        &preparation.resolved_model_id,
+        OllamaChatLimits {
+            connect_ms: transport.connect_ms,
+            total_ms: transport.total_ms,
+            output_tokens: preparation.limits.max_output_tokens,
+        },
+        inputs.body.clone(),
+        body_digest,
+    )?;
+    if request.payload_digest() != transport.request_digest {
+        return Err(OllamaChatError::InvalidRequest);
+    }
+    Ok(request)
+}
+
+async fn execute_generation_transport(
+    store: &UnleashStore,
+    writer: &GenerationWriter,
+    route: GenerationRoute,
+    request: FrozenOllamaChatRequest,
+    dispatch: BrokerDispatch<'_>,
+) -> Result<(), GenerationDecisionError> {
+    match route {
+        GenerationRoute::Native => {
+            execute_managed(request, dispatch, writer, |claim| {
+                writer
+                    .claim_dispatch(
+                        store,
+                        claim.action_id(),
+                        claim.dispatch_id(),
+                        claim.request_digest(),
+                    )
+                    .map(|_| ())
+                    .map_err(|_| OllamaChatError::Unavailable)
+            })
+            .await?
+            .receipt?;
+        }
+        #[cfg(test)]
+        GenerationRoute::Fixture(exchange) => {
+            let executor = GenerationExecutor {
+                store,
+                writer,
+                request_digest: request.payload_digest(),
+                exchange: Mutex::new(Some(exchange)),
+            };
+            dispatch
+                .broker
+                .execute_authorized(
+                    dispatch.action,
+                    dispatch.decision,
+                    dispatch.fence,
+                    dispatch.authority,
+                    &executor,
+                    dispatch.secrets,
+                )
+                .await?;
+        }
+    }
     Ok(())
 }
 
@@ -308,7 +406,7 @@ fn project_generation_entry(
 
 struct GenerationDecisionJournal {
     state: Arc<DaemonRuntimeState>,
-    activity: Arc<BrokerActivityGuard>,
+    activity: GenerationActivity,
     writer: Arc<GenerationWriter>,
     pending: PendingAuthorization,
 }
@@ -338,12 +436,12 @@ impl BrokerJournalPort for GenerationDecisionJournal {
                 return Err(BrokerJournalError);
             }
             let state = Arc::clone(&self.state);
-            let activity = Arc::clone(&self.activity);
+            let activity = self.activity.clone();
             let writer = Arc::clone(&self.writer);
             // Once queued, the write and publication can finish if the broker caller drops.
             tokio::spawn(async move {
                 let store = Arc::clone(&state.store);
-                let writer_activity = Arc::clone(&activity);
+                let writer_activity = activity.clone();
                 let cursor = tokio::task::spawn_blocking(move || {
                     let _activity = writer_activity;
                     writer.commit_phase(&store, evaluation, phase)
@@ -469,6 +567,7 @@ impl GenerationWriter {
         store: &UnleashStore,
         action_id: ActionId,
         dispatch_id: DispatchId,
+        request_digest: Sha256Digest,
     ) -> Result<Arc<ManagedGenerationDispatchPermit>, BrokerJournalError> {
         let mut progress = self.progress.lock().map_err(|_| BrokerJournalError)?;
         let Some(GenerationDispatch::Committed(permit)) = &progress.dispatch else {
@@ -476,6 +575,7 @@ impl GenerationWriter {
         };
         if permit.commit().action_id != action_id
             || permit.dispatch_id() != dispatch_id
+            || permit.transport_digest() != request_digest
             || store.config().clock_uncertain.load(Ordering::Acquire)
             || store.config().clock.now_ms() >= permit.expires_at()
         {
@@ -511,12 +611,36 @@ impl GenerationWriter {
     }
 }
 
+impl OllamaChatObservationPort for GenerationWriter {
+    fn persist<'a>(
+        &'a self,
+        observation: &'a OllamaChatObservation,
+        _outcome: &'a OllamaOutcome,
+    ) -> BoxFuture<'a, Result<(), OllamaChatError>> {
+        Box::pin(async move {
+            self.retain_observation(ManagedGenerationObservation {
+                schema_version: 1,
+                action_id: observation.action_id,
+                dispatch_id: observation.dispatch_id,
+                request_digest: observation.request_digest,
+                response_digest: observation.response_digest,
+                outcome_digest: observation.outcome_digest,
+                observed_at_ms: observation.observed_at_ms,
+            })
+            .map_err(|_| OllamaChatError::Unavailable)
+        })
+    }
+}
+
+#[cfg(test)]
 struct GenerationExecutor<'a> {
     store: &'a UnleashStore,
     writer: &'a GenerationWriter,
+    request_digest: Sha256Digest,
     exchange: Mutex<Option<GenerationExchange>>,
 }
 
+#[cfg(test)]
 impl ActionExecutorPort for GenerationExecutor<'_> {
     fn execute_action<'a>(
         &'a self,
@@ -547,7 +671,7 @@ impl ActionExecutorPort for GenerationExecutor<'_> {
                 .ok_or_else(permit_unavailable)?;
             let permit = self
                 .writer
-                .claim_dispatch(self.store, intent.action_id, dispatch_id)
+                .claim_dispatch(self.store, intent.action_id, dispatch_id, self.request_digest)
                 .map_err(|_| permit_unavailable())?;
             let fact = exchange(&permit).await?;
             let result = ActionExecutionResult {

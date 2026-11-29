@@ -38,6 +38,7 @@ use unleash_protocol::{
 };
 
 const MAX_BODY: usize = 65_536;
+const MANAGED_PROVIDER_PROBE_VERB: &str = "model.provider_probe";
 
 /// Broker verb for a native chat request.
 pub const OLLAMA_CHAT_VERB: &str = "model.ollama.chat";
@@ -77,6 +78,7 @@ pub struct FrozenOllamaChatRequest {
     target: FrozenConnectRequest,
     model: String,
     body: Vec<u8>,
+    body_digest: Sha256Digest,
     connect_ms: u64,
     generation_ms: u64,
     digest: Sha256Digest,
@@ -215,6 +217,7 @@ impl FrozenOllamaChatRequest {
         {
             return Err(OllamaChatError::InvalidRequest);
         }
+        let body_digest = Sha256Digest::from_bytes(&body);
         let request_digest = OllamaChatRequestBinding {
             endpoint: url.as_str(),
             profile_id: &profile.id,
@@ -222,7 +225,7 @@ impl FrozenOllamaChatRequest {
             profile_digest: profile.digest,
             connect_ms: limits.connect_ms,
             total_ms: limits.total_ms,
-            body_digest: Sha256Digest::from_bytes(&body),
+            body_digest,
         }
         .digest()
         .map_err(|_| OllamaChatError::DigestUnavailable)?;
@@ -240,6 +243,7 @@ impl FrozenOllamaChatRequest {
             target,
             model: model.to_owned(),
             body,
+            body_digest,
             connect_ms: limits.connect_ms,
             generation_ms: limits.total_ms,
             digest,
@@ -248,7 +252,7 @@ impl FrozenOllamaChatRequest {
         })
     }
 
-    /// Canonical digest for the broker intent.
+    /// Native transport digest, also used by the direct chat broker intent.
     pub const fn payload_digest(&self) -> Sha256Digest {
         self.digest
     }
@@ -309,6 +313,63 @@ pub struct OllamaChatExecution {
     pub result: Option<OllamaChatResult>,
 }
 
+/// Identity supplied to the owner of the managed dispatch permit after the broker commits.
+#[derive(Debug)]
+pub struct ManagedOllamaDispatch {
+    action_id: ActionId,
+    dispatch_id: DispatchId,
+    request_digest: Sha256Digest,
+}
+
+impl ManagedOllamaDispatch {
+    /// Action recorded by the broker.
+    #[must_use]
+    pub const fn action_id(&self) -> ActionId {
+        self.action_id
+    }
+
+    /// Dispatch recorded by the broker.
+    #[must_use]
+    pub const fn dispatch_id(&self) -> DispatchId {
+        self.dispatch_id
+    }
+
+    /// Native digest bound to the admitted body and exact placement.
+    #[must_use]
+    pub const fn request_digest(&self) -> Sha256Digest {
+        self.request_digest
+    }
+}
+
+type TakeManagedPermit<'a> =
+    Box<dyn FnOnce(ManagedOllamaDispatch) -> Result<(), OllamaChatError> + Send + 'a>;
+
+enum ExecutionRoute<'a> {
+    Chat,
+    Managed(Mutex<Option<TakeManagedPermit<'a>>>),
+}
+
+impl ExecutionRoute<'_> {
+    fn intent_binding(&self, request: &FrozenOllamaChatRequest) -> (&'static str, Sha256Digest) {
+        match self {
+            Self::Chat => (OLLAMA_CHAT_VERB, request.digest),
+            Self::Managed(_) => (MANAGED_PROVIDER_PROBE_VERB, request.body_digest),
+        }
+    }
+
+    fn take_permit(&self, dispatch: ManagedOllamaDispatch) -> Result<(), OllamaChatError> {
+        let Self::Managed(permit) = self else {
+            return Ok(());
+        };
+        let take = permit
+            .lock()
+            .map_err(|_| OllamaChatError::Unavailable)?
+            .take()
+            .ok_or(OllamaChatError::Unavailable)?;
+        take(dispatch)
+    }
+}
+
 /// Canal HTTP/1.1 déjà établi : socket loopback vérifié, ou son double de test.
 enum Channel {
     Tcp(TcpStream),
@@ -362,6 +423,7 @@ impl AsyncWrite for Channel {
 
 struct Executor<'a> {
     request: FrozenOllamaChatRequest,
+    route: ExecutionRoute<'a>,
     action: ActionId,
     clock: Arc<dyn ClockPort>,
     /// Minuteur de génération à partir du canal qualifié.
@@ -422,12 +484,13 @@ impl Executor<'_> {
         decision: &AuthorizationDecision,
         secrets: &[ResolvedSecret],
     ) -> bool {
+        let (verb, payload_digest) = self.route.intent_binding(&self.request);
         intent.action_id == self.action
             && decision.action_id == self.action
-            && intent.verb == OLLAMA_CHAT_VERB
+            && intent.verb == verb
             && intent.effects_class == EffectsClass::ModelDispatch
-            && intent.payload_digest == self.request.digest
-            && decision.payload_digest == self.request.digest
+            && intent.payload_digest == payload_digest
+            && decision.payload_digest == payload_digest
             && intent.scope_revision == decision.scope_revision
             && intent.policy_revision == decision.policy_revision
             && decision.executor == ExecutorKind::Unleash
@@ -482,7 +545,7 @@ impl Executor<'_> {
         dispatch_id: DispatchId,
         can_send: &(dyn Fn() -> bool + Sync),
         live: &(dyn Fn() -> bool + Sync),
-        channel: &mut Channel,
+        mut channel: Channel,
         mut decoder: OllamaStream,
     ) -> Result<OllamaChatResult, OllamaChatError> {
         let head = format!(
@@ -499,13 +562,14 @@ impl Executor<'_> {
             .write_all(&wire)
             .await
             .map_err(|_| OllamaChatError::Unavailable)?;
-        let bytes = read_ndjson_body(&mut *channel, OLLAMA_CHAT_MAX_RESPONSE_BYTES)
+        let bytes = read_ndjson_body(&mut channel, OLLAMA_CHAT_MAX_RESPONSE_BYTES)
             .await
             .map_err(|_| OllamaChatError::Unavailable)?;
         channel
             .shutdown()
             .await
             .map_err(|_| OllamaChatError::Unavailable)?;
+        drop(channel);
         decoder
             .push(&bytes)
             .map_err(|_| OllamaChatError::Unavailable)?;
@@ -551,7 +615,7 @@ impl Executor<'_> {
         let connect_deadline =
             authority_deadline.min(Instant::now() + Duration::from_millis(self.request.connect_ms));
         let can_send = || self.live(intent, decision) && Instant::now() < connect_deadline;
-        let mut channel = self.channel(connect_deadline, &can_send).await?;
+        let channel = self.channel(connect_deadline, &can_send).await?;
 
         // REQ-MODEL-016 : le canal qualifié ouvre le budget propre à la génération.
         let generation_start = Instant::now();
@@ -565,7 +629,7 @@ impl Executor<'_> {
             .ok_or(OllamaChatError::Unavailable)?
             .min(authority_deadline);
         let generate = || self.authorized(intent, decision) && Instant::now() < generation_deadline;
-        let transfer = self.transfer(dispatch_id, &can_send, &generate, &mut channel, decoder);
+        let transfer = self.transfer(dispatch_id, &can_send, &generate, channel, decoder);
         let observed = tokio::select! {
             biased;
             () = self.timer.sleep(generation_window) => return Err(OllamaChatError::Unavailable),
@@ -593,6 +657,16 @@ impl ActionExecutorPort for Executor<'_> {
                     reason: "ollama_chat_binding_rejected".into(),
                 });
             }
+            self.route
+                .take_permit(ManagedOllamaDispatch {
+                    action_id: self.action,
+                    dispatch_id,
+                    request_digest: self.request.digest,
+                })
+                .map_err(|_| ActionExecutionFailure::ConfirmedFailureNoEffect {
+                    dispatch_id,
+                    reason: "ollama_chat_managed_permit_unavailable".into(),
+                })?;
             let unknown = || ActionExecutionFailure::OutcomeUnknown {
                 dispatch_id,
                 reason: "ollama_chat_outcome_unknown".into(),
@@ -645,6 +719,38 @@ pub async fn execute(
         request,
         dispatch,
         port,
+        ExecutionRoute::Chat,
+        #[cfg(test)]
+        None,
+        Arc::new(SystemClockAndTimer::new()),
+    )
+    .await
+}
+
+/// Send an admitted Ollama request through the managed probe's broker and journal.
+///
+/// Use the local broker whose journal commits the managed transport marker. Its permit
+/// owner must take the exact live Store permit when `take_permit` receives the committed
+/// identity, and retain it for observation. The callback runs once before opening a
+/// channel and uses only the permit already handed off by the journal.
+///
+/// # Errors
+/// Rejects a missing admission binding, a mismatched intent or unavailable staging.
+/// A failure to take the exact permit is reported by the broker before any send.
+///
+/// # Cancellation safety
+/// After the dispatch commit, cancellation requires reconciliation before another attempt.
+pub async fn execute_managed<'a>(
+    request: FrozenOllamaChatRequest,
+    dispatch: BrokerDispatch<'_>,
+    port: &'a dyn OllamaChatObservationPort,
+    take_permit: impl FnOnce(ManagedOllamaDispatch) -> Result<(), OllamaChatError> + Send + 'a,
+) -> Result<OllamaChatExecution, OllamaChatError> {
+    execute_inner(
+        request,
+        dispatch,
+        port,
+        ExecutionRoute::Managed(Mutex::new(Some(Box::new(take_permit)))),
         #[cfg(test)]
         None,
         Arc::new(SystemClockAndTimer::new()),
@@ -662,25 +768,57 @@ pub(crate) async fn execute_fixture(
     channel: FixtureChannelFuture,
     timer: Arc<dyn SleepPort>,
 ) -> Result<OllamaChatExecution, OllamaChatError> {
-    execute_inner(request, dispatch, port, Some(channel), timer).await
+    execute_inner(
+        request,
+        dispatch,
+        port,
+        ExecutionRoute::Chat,
+        Some(channel),
+        timer,
+    )
+    .await
 }
 
-async fn execute_inner(
+/// Exécute la route managée sur le même double de canal que le chat direct.
+#[cfg(test)]
+pub(crate) async fn execute_managed_fixture<'a>(
     request: FrozenOllamaChatRequest,
     dispatch: BrokerDispatch<'_>,
-    port: &dyn OllamaChatObservationPort,
+    port: &'a dyn OllamaChatObservationPort,
+    take_permit: impl FnOnce(ManagedOllamaDispatch) -> Result<(), OllamaChatError> + Send + 'a,
+    channel: FixtureChannelFuture,
+    timer: Arc<dyn SleepPort>,
+) -> Result<OllamaChatExecution, OllamaChatError> {
+    execute_inner(
+        request,
+        dispatch,
+        port,
+        ExecutionRoute::Managed(Mutex::new(Some(Box::new(take_permit)))),
+        Some(channel),
+        timer,
+    )
+    .await
+}
+
+async fn execute_inner<'a>(
+    request: FrozenOllamaChatRequest,
+    dispatch: BrokerDispatch<'_>,
+    port: &'a dyn OllamaChatObservationPort,
+    route: ExecutionRoute<'a>,
     #[cfg(test)] channel: Option<FixtureChannelFuture>,
     timer: Arc<dyn SleepPort>,
 ) -> Result<OllamaChatExecution, OllamaChatError> {
-    if request
-        .placement_expiry
-        .is_some_and(|expiry| dispatch.clock.now_ms() >= expiry)
+    let (_, payload_digest) = route.intent_binding(&request);
+    if (matches!(&route, ExecutionRoute::Managed(_)) && request.placement_expiry.is_none())
+        || request
+            .placement_expiry
+            .is_some_and(|expiry| dispatch.clock.now_ms() >= expiry)
         || dispatch.broker.action_has_secret_refs(dispatch.action) != Some(false)
         || !dispatch
             .broker
             .action_audit(dispatch.action)
             .is_some_and(|audit| {
-                audit.payload_digest == request.digest
+                audit.payload_digest == payload_digest
                     && audit.decision_ref.as_ref() == Some(dispatch.decision)
             })
     {
@@ -688,6 +826,7 @@ async fn execute_inner(
     }
     let executor = Executor {
         request,
+        route,
         action: dispatch.action,
         clock: dispatch.clock,
         timer,
