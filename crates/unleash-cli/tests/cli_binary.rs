@@ -8,6 +8,157 @@ use std::process::{Command, Stdio};
 use serde_json::Value;
 
 #[test]
+fn cli_binary_exposes_explicit_binary_terminal_input() {
+    let output = Command::new(env!("CARGO_BIN_EXE_unleash"))
+        .args(["process", "input", "--help"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "process input must exist: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let help = String::from_utf8(output.stdout).unwrap();
+    for flag in [
+        "--project-id",
+        "--terminal-id",
+        "--process-run-uuid",
+        "--lease-id",
+        "--fence",
+        "--input-seq",
+        "--control-revision",
+        "--file",
+        "--command-id",
+        "--authority-generation",
+    ] {
+        assert!(
+            help.contains(flag),
+            "explicit input identity and byte source: missing {flag}"
+        );
+    }
+}
+
+#[test]
+fn cli_binary_exposes_terminal_release() {
+    let output = Command::new(env!("CARGO_BIN_EXE_unleash"))
+        .args(["process", "release", "--help"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "process release must exist: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let help = String::from_utf8(output.stdout).unwrap();
+    for flag in [
+        "--project-id",
+        "--terminal-id",
+        "--process-run-uuid",
+        "--lease-id",
+        "--fence",
+        "--control-revision",
+        "--command-id",
+        "--authority-generation",
+    ] {
+        assert!(help.contains(flag), "missing release option {flag}");
+    }
+}
+
+#[test]
+fn cli_binary_exposes_provider_show() {
+    let output = Command::new(env!("CARGO_BIN_EXE_unleash"))
+        .args(["provider", "show", "--help"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "provider show help: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let help = String::from_utf8(output.stdout).unwrap();
+    for flag in ["--profile-id", "--profile-version", "--project-id"] {
+        assert!(help.contains(flag), "missing provider option {flag}");
+    }
+}
+
+// T-F012-018 / REQ-MODEL-018 — aide de l'inspection des profils.
+#[test]
+fn cli_binary_exposes_provider_list() {
+    let output = Command::new(env!("CARGO_BIN_EXE_unleash"))
+        .args(["provider", "list", "--help"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "provider list help: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let help = String::from_utf8(output.stdout).unwrap();
+    for flag in ["--project-id", "--after-profile-id", "--limit"] {
+        assert!(help.contains(flag), "missing provider list option {flag}");
+    }
+}
+
+#[test]
+fn cli_binary_exposes_provider_set() {
+    let output = Command::new(env!("CARGO_BIN_EXE_unleash"))
+        .args(["provider", "set", "--help"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "provider set help: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let help = String::from_utf8(output.stdout).unwrap();
+    for flag in [
+        "--profile-id",
+        "--project-id",
+        "--file",
+        "--expected-revision",
+        "--command-id",
+        "--authority-generation",
+    ] {
+        assert!(help.contains(flag), "missing provider set option {flag}");
+    }
+}
+
+// T-F012-018 / REQ-MODEL-018 — aide du contrôle de configuration.
+#[test]
+fn cli_binary_exposes_provider_validate() {
+    let output = Command::new(env!("CARGO_BIN_EXE_unleash"))
+        .args(["provider", "validate", "--help"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "provider validate help: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let help = String::from_utf8(output.stdout).unwrap();
+    for flag in [
+        "--profile-id",
+        "--profile-version",
+        "--project-id",
+        "--probe-id",
+        "--configuration-receipt-id",
+        "--command-id",
+        "--authority-generation",
+    ] {
+        assert!(
+            help.contains(flag),
+            "missing provider validate option {flag}"
+        );
+    }
+}
+
+#[test]
 fn cli_binary_help_lists_tui_and_non_tty_tui_refuses_raw_mode() {
     let bin = env!("CARGO_BIN_EXE_unleash");
 
@@ -38,6 +189,9 @@ fn cli_binary_help_lists_tui_and_non_tty_tui_refuses_raw_mode() {
     );
     let err_json: Value =
         serde_json::from_slice(&tui.stderr).expect("sortie JSON structurée attendue sur stderr");
+    assert!(err_json.get("code").is_none());
+    assert!(err_json.get("reason_code").is_none());
+    assert!(err_json.get("retry_class").is_none());
     let err_msg = err_json
         .get("error")
         .and_then(Value::as_str)

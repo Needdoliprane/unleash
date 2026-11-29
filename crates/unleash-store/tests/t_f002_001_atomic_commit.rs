@@ -38,9 +38,15 @@ impl CutpointObserver for CutpointAdapter {
     fn hit(&self, cutpoint: StoreCutpoint) -> Result<(), StoreError> {
         let cp = match cutpoint {
             StoreCutpoint::C0BeforeCommandTx => Cutpoint::C0,
-            StoreCutpoint::C1BeforeCommandCommit => Cutpoint::C1,
-            StoreCutpoint::C2AfterCommandCommit => Cutpoint::C2,
-            StoreCutpoint::C3AfterBrokerIntentCommit => Cutpoint::C3,
+            StoreCutpoint::C1BeforeCommandCommit
+            | StoreCutpoint::C1BeforeTerminalRenewalObservationCommit
+            | StoreCutpoint::C1BeforeProviderProbeConnectFactAdoption
+            | StoreCutpoint::C1BeforeProviderProbeConnectObservationCommit => Cutpoint::C1,
+            StoreCutpoint::C2AfterCommandCommit
+            | StoreCutpoint::C2AfterProviderProbeConnectFactAdoption => Cutpoint::C2,
+            StoreCutpoint::C3AfterBrokerIntentCommit
+            | StoreCutpoint::C3AfterProviderProbeConnectClaimCommit
+            | StoreCutpoint::C3AfterProviderProbeConnectAuthorizationCommit => Cutpoint::C3,
             StoreCutpoint::C4AfterBrokerDispatchCommit => Cutpoint::C4,
             StoreCutpoint::C10aAfterPrepPin => Cutpoint::C10a,
             StoreCutpoint::C10bBeforeDeletingReserve => Cutpoint::C10b,
@@ -50,7 +56,7 @@ impl CutpointObserver for CutpointAdapter {
             StoreCutpoint::C11bAfterDbSnapshotBeforePins => Cutpoint::C11b,
             StoreCutpoint::C11cAfterPinsDuringCopy => Cutpoint::C11c,
             StoreCutpoint::C11dAfterManifestBeforeComplete => Cutpoint::C11d,
-            StoreCutpoint::C11MigrationInProgress
+            StoreCutpoint::C11SchemaBeforeCommit
             | StoreCutpoint::C11RestoreBeforeActivate
             | StoreCutpoint::C11eAfterCompleteManifestBeforeJobCommit
             | StoreCutpoint::C11fAfterBackupJobCommit

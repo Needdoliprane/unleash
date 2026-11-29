@@ -8,7 +8,7 @@ use unleash_testkit::local_test_dir;
 struct CorruptAfterReadOnly;
 impl CutpointObserver for CorruptAfterReadOnly {
     fn hit(&self, point: StoreCutpoint) -> Result<(), StoreError> {
-        if point == StoreCutpoint::C11MigrationInProgress {
+        if point == StoreCutpoint::C11SchemaBeforeCommit {
             return Err(StoreError::StorageCorrupt(
                 "late fixture corruption".to_owned(),
             ));

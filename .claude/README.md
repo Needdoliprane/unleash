@@ -16,7 +16,7 @@ Quatre décisions acceptées structurent la V1 : snapshots/provenances explicite
 2. [Révision R7](brief/revision-2026-11-16-r7.md) (arbitrages et audit : 16 revues par domaine, 238 constats, 218 confirmés et corrigés, 20 réfutés), puis, en historique, les [audits R6 des quatorze expertises](audits/r6/README.md), le [verdict consolidé](audits/consolidated-verdict.md), les [25 questions contradictoires](audits/adversarial-findings.md) et la [contrelecture de remise](audits/r6/release-readthrough.md).
 3. [Architecture globale](architecture/system-overview.md), [interfaces communes](architecture/ipc-and-apis.md), [machines à états](architecture/state-machines.md), [sessions](architecture/session-model.md), [ADR](architecture/adr/README.md).
 4. [Exigences produit](specs/product-requirements.md), dossiers des 19 features et [schémas](schemas/README.md).
-5. [Design du frontend](design/visual-design-system.md), [écrans](design/gui-screen-specifications.md), [parité GUI/TUI](design/gui-tui-parity.md) et [politique d’implémentation](brief/implementation-policy.md).
+5. [Design system OVPT appliqué à Unleash](design/visual-design-system.md), [annexe historique OVPT/AIFM](design/ovpt-aifm-historical-guide.md), [écrans](design/gui-screen-specifications.md), [parité GUI/TUI](design/gui-tui-parity.md) et [politique d’implémentation](brief/implementation-policy.md).
 6. [Traçabilité](testing/traceability.md), [couverture des invariants](testing/invariant-coverage.md), [scénarios](testing/acceptance-scenarios.md), [contrôles documentaires](testing/document-validation.md).
 7. [Plan V1](plans/v1-implementation-plan.md), [chemin critique](plans/critical-path.md) et [registre des questions résolues](brief/open-questions.md).
 8. Outillage des agents : [protocole de goal](dev/goal-protocol.md), [démarrage M0](dev/m0-kickoff.md), [définition de terminé](dev/definition-of-done.md), [routage des modèles](dev/model-routing.md), [worktrees](dev/worktrees.md) et [règles](rules/design-dossier.md).
@@ -36,6 +36,8 @@ Autorités canoniques : session-model pour Agent/Invocation/Attempt ; workflow-d
 Lire d'abord `AGENTS.md` à la racine, puis lancer `/goal` (Claude Code ou Antigravity) ou `$unleash-goal` (Codex) ; ou, sans agent, lire le mandat et les exigences de la feature attribuée, puis ses dépendances. Stabiliser les types partagés et les points de panne au jalon M0. Écrire des tests Rust correspondant aux critères avant d'annoncer leur passage. Toute nouvelle action précise intention durable, autorisation, dispatch, observation, issue inconnue et reprise.
 
 Les [protocoles d'experts](agents/README.md) indiquent qui mobiliser selon changement. Ils servent à la revue de conception et de code ; ils ne remplacent pas le modèle N+2/N+1/N propre au produit.
+
+Dans le checkout de développement, consulter `.claude/state/current-state.md` pour les travaux en cours et à venir. Le [protocole de suivi](dev/goal-protocol.md#suivi-des-travaux-journal-et-reprise) donne les sources de cette vue, sa régénération et le retrait des ressources après intégration.
 
 ## Ce qui est vérifié et ce qui reste à qualifier
 

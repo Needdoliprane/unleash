@@ -38,6 +38,8 @@
 #![warn(missing_docs)]
 
 pub mod anchor;
+mod control_release;
+mod control_transfer;
 pub mod error;
 pub mod fencing;
 pub mod host;
@@ -52,11 +54,19 @@ pub use anchor::{
     OwnedChildHandle, ProcessInspector, SigchldQualification, StopObservation,
     configure_setsid_pre_exec, ensure_sigchld_qualified, inspect_sigchld_disposition,
 };
+pub use control_release::{
+    ControlReacquisitionAck, ControlReacquisitionRequest, ControlReacquisitionResponse,
+    ControlReleaseAck, ControlReleaseKey, ControlReleaseRequest, ControlReleaseResponse,
+    HostControlState,
+};
+pub use control_transfer::{ControlTransferAck, ControlTransferRequest, ControlTransferResponse};
 pub use error::ProcessHostError;
 pub use fencing::{FencingGate, HostCommandHeader};
 pub use host::{
     HOST_READY_PREFIX, HOST_SOCKET_FILENAME, HostClient, LostHostReconciliation, ProcessHostServer,
-    StdioBarrierCutpointObserver, reconcile_after_lost_host,
+    StdioBarrierCutpointObserver, StrictServiceLaunchDigests, StrictServiceLaunchObservation,
+    attest_strict_service_launch, inspect_strict_service_launch_plan,
+    probe_strict_service_confinement, reconcile_after_lost_host,
 };
 pub use isolation::{
     IsolationBackendProbe, IsolationMode, IsolationProfileKind, LinuxBwrapPlan,
@@ -65,8 +75,9 @@ pub use isolation::{
     render_macos_seatbelt_profile,
 };
 pub use manifest::{
-    CANARY_SECRETS_FILENAME, CONTROL_SECRET_FILENAME, HOST_MANIFEST_FILENAME, HostBootstrapSpec,
-    HostControlSecret, HostLaunchState, HostManifest, ResourceKind, load_canary_secrets,
+    CANARY_SECRETS_FILENAME, CONTROL_SECRET_FILENAME, EnvironmentMode, HOST_MANIFEST_FILENAME,
+    HostBootstrapSpec, HostControlSecret, HostLaunchState, HostManifest, ResourceKind,
+    effective_environment_digest_v1, explicit_environment_v1, load_canary_secrets,
     load_control_secret, store_canary_secrets, store_control_secret,
 };
 pub use protocol::{HostRequest, HostResponse};

@@ -7,10 +7,13 @@ use std::path::{Component, Path};
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use unleash_domain::{CommandId, PoolId, ProjectId, Revision, TimestampMs};
+use unleash_domain::{CommandId, ProjectId, Revision, TimestampMs};
 use unleash_protocol::ReasonCode;
 
-use crate::budgets::{ControlReserveMode, ExecutionPoolParams, tx_configure_execution_pool};
+use crate::budgets::{
+    ControlReserveMode, ExecutionPoolParams, tx_configure_execution_pool,
+    tx_global_execution_pool_id,
+};
 use crate::error::StoreError;
 use crate::policies_secrets::{
     AlertSeverity, CallerAuthority, NewAlertSpec, record_alert_tx, require_security_admin,
@@ -320,6 +323,11 @@ pub struct SettingsRecord {
     pub pending_retention: Option<RetentionShorteningNotice>,
     /// Chemins d'analyseurs explicites (Q-13).
     pub analyzer_paths: Vec<AnalyzerPathConfig>,
+    /// Historique des préférences de modèle du scope, versions retirées comprises.
+    #[serde(default)]
+    pub model_selection_bindings: Vec<crate::ModelSelectionBinding>,
+    /// Historique des politiques de modèle du scope, versions révoquées comprises.
+    pub model_policy_versions: Vec<crate::ModelPolicyVersion>,
     /// Champs typés additionnels.
     pub extra_typed: Map<String, Value>,
     /// Date de dernière mise à jour.
@@ -784,6 +792,8 @@ fn parse_settings_row(
         Option<i64>,
         String,
         String,
+        String,
+        String,
         i64,
         String,
     ),
@@ -795,6 +805,8 @@ fn parse_settings_row(
         pending_ret_s,
         pending_eff_opt,
         analyzers_s,
+        bindings_s,
+        policies_s,
         extra_s,
         updated_at,
         updated_by_actor,
@@ -828,12 +840,18 @@ fn parse_settings_row(
         retention_policy,
         pending_retention,
         analyzer_paths,
+        model_selection_bindings: serde_json::from_str(&bindings_s)?,
+        model_policy_versions: crate::model_policy_versions::parse(&policies_s)?,
         extra_typed,
         updated_at_ms: TimestampMs::new(updated_at),
         updated_by_actor,
     })
 }
 
+/// Lit les paramètres typés d'une portée, en synthétisant les défauts Q-15/Q-12 si vierge.
+///
+/// # Errors
+/// Retourne [`StoreError`] si la ligne ou ses colonnes sont illisibles.
 pub(crate) fn read_settings_conn(
     conn: &Connection,
     now_ms: TimestampMs,
@@ -852,13 +870,17 @@ pub(crate) fn read_settings_conn(
         Option<i64>,
         String,
         String,
+        String,
+        String,
         i64,
         String,
     )> = conn
         .query_row(
             "SELECT revision, execution_pool_json, retention_policy_json,
                     pending_retention_policy_json, pending_effective_at_ms,
-                    analyzer_paths_json, extra_typed_json, updated_at_ms, updated_by_actor
+                    analyzer_paths_json, model_selection_bindings_json,
+                    model_policy_history_json, extra_typed_json,
+                    updated_at_ms, updated_by_actor
              FROM settings WHERE scope_kind = ?1 AND scope_id = ?2",
             rusqlite::params![scope_kind.as_str(), scope_id],
             |r| {
@@ -872,6 +894,8 @@ pub(crate) fn read_settings_conn(
                     r.get(6)?,
                     r.get(7)?,
                     r.get(8)?,
+                    r.get(9)?,
+                    r.get(10)?,
                 ))
             },
         )
@@ -888,6 +912,8 @@ pub(crate) fn read_settings_conn(
             retention_policy: RetentionPolicySettings::default(),
             pending_retention: None,
             analyzer_paths: vec![],
+            model_selection_bindings: vec![],
+            model_policy_versions: vec![],
             extra_typed: Map::new(),
             updated_at_ms: TimestampMs::new(0),
             updated_by_actor: "system".to_owned(),
@@ -948,6 +974,7 @@ pub(crate) fn tx_set_settings(
     scope_id: &str,
     caller: &CallerAuthority,
     patch: &SettingsPatch,
+    id_generator: &dyn unleash_domain::IdGeneratorPort,
 ) -> Result<Revision, StoreError> {
     require_security_admin(caller, "SetSettings")?;
     let trimmed_scope = scope_id.trim();
@@ -990,19 +1017,8 @@ pub(crate) fn tx_set_settings(
     };
 
     if patch.execution_pool.is_some() && scope_kind == SettingsScopeKind::User {
-        let existing_pool_id: Option<String> = tx
-            .query_row(
-                "SELECT pool_id FROM capacity_pools
-                 WHERE pool_kind = 'execution' AND scope_key = 'global' AND unit = 'slot'",
-                [],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(StoreError::from_rusqlite)?;
-        let pool_id = match existing_pool_id {
-            Some(s) => s.parse::<PoolId>()?,
-            None => ExecutionPoolParams::default().pool_id,
-        };
+        let pool_id = tx_global_execution_pool_id(tx)?
+            .unwrap_or_else(|| ExecutionPoolParams::default().pool_id);
         tx_configure_execution_pool(
             tx,
             &ExecutionPoolParams {
@@ -1082,7 +1098,52 @@ pub(crate) fn tx_set_settings(
         }
         None => current.analyzer_paths,
     };
-    let next_extra = patch.extra_typed.clone().unwrap_or(current.extra_typed);
+    let mut next_extra = patch
+        .extra_typed
+        .clone()
+        .unwrap_or_else(|| current.extra_typed.clone());
+    // Other settings patches must not silently erase an accepted terminal profile.
+    if !next_extra.contains_key("terminal_runtime")
+        && let Some(old) = current.extra_typed.get("terminal_runtime")
+    {
+        next_extra.insert("terminal_runtime".into(), old.clone());
+    }
+    let prepared = next_extra.remove("__terminal_prepared");
+    if patch
+        .extra_typed
+        .as_ref()
+        .is_some_and(|extra| extra.contains_key("terminal_runtime"))
+    {
+        let raw =
+            next_extra
+                .get("terminal_runtime")
+                .ok_or_else(|| StoreError::InvalidArgument {
+                    reason: None,
+                    message: "terminal configuration missing".into(),
+                })?;
+        if scope_kind != SettingsScopeKind::User || trimmed_scope != "default" {
+            return Err(StoreError::InvalidArgument {
+                reason: None,
+                message: "terminal runtime requires user/default".into(),
+            });
+        }
+        let config: crate::terminal_allocations::TerminalRuntimeSettings =
+            serde_json::from_value(raw.clone())?;
+        let prepared: Vec<crate::terminal_allocations::PreparedTerminalEnvironment> =
+            serde_json::from_value(prepared.ok_or_else(|| StoreError::InvalidArgument {
+                reason: None,
+                message: "terminal preparation missing".into(),
+            })?)?;
+        crate::terminal_allocations::configure_runtime_tx(
+            tx,
+            now_ms,
+            &config,
+            current.extra_typed.get("terminal_runtime"),
+            &prepared,
+            cmd_id,
+            id_generator,
+        )?;
+    }
 
     let next_rev = current.revision.as_u64().saturating_add(1);
     let next_rev_i64 = i64::try_from(next_rev).unwrap_or(1);

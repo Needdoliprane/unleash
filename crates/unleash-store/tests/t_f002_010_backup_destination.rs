@@ -161,6 +161,18 @@ fn t_f002_010_new_leaf_is_private_complete_and_validated() {
     assert_eq!(report.foreign_key_violations, 0);
     assert_eq!(report.backup_id, manifest.backup_id);
     assert_eq!(job_and_barrier_counts(&store).unwrap(), (1, 0));
+    let request_count: i64 = store
+        .read_snapshot(|db, _| {
+            Ok(db.query_row("SELECT COUNT(*) FROM backup_requests", [], |row| row.get(0))?)
+        })
+        .unwrap();
+    assert_eq!(request_count, 0);
+    assert!(
+        store
+            .inspect_backup_request(manifest.backup_id)
+            .unwrap()
+            .is_none()
+    );
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

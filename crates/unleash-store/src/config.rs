@@ -184,10 +184,23 @@ pub enum StoreCutpoint {
     C0BeforeCommandTx,
     /// Dans la transaction de commande, juste avant `COMMIT` (`C1`).
     C1BeforeCommandCommit,
+    /// Native renewal proof validated, before the final clock/authority checks
+    /// and lease activation in its observation transaction.
+    C1BeforeTerminalRenewalObservationCommit,
     /// Juste après `COMMIT` de commande, avant retour au client (`C2`).
     C2AfterCommandCommit,
     /// Intention broker engagée, avant Guard ou tout marqueur de dispatch (`C3`).
     C3AfterBrokerIntentCommit,
+    /// Claim connect engagée, avant de remettre le token frais au service (`C3`).
+    C3AfterProviderProbeConnectClaimCommit,
+    /// Autorisation connect engagée, avant acquittement et dispatch (`C3`).
+    C3AfterProviderProbeConnectAuthorizationCommit,
+    /// Transport fermé par son producteur natif, avant adoption du fait (`C1`).
+    C1BeforeProviderProbeConnectFactAdoption,
+    /// Fait natif adopté durablement, avant acquittement de sa publication (`C2`).
+    C2AfterProviderProbeConnectFactAdoption,
+    /// Avant commit atomique observation, fin et libération connect (`C1`).
+    C1BeforeProviderProbeConnectObservationCommit,
     /// Marqueur broker engagé, avant retour autorisant l'effet (`C4`).
     C4AfterBrokerDispatchCommit,
     /// Juste après `COMMIT` du pin de préparation objet (`C10a`).
@@ -198,8 +211,8 @@ pub enum StoreCutpoint {
     C10cAfterDeletingIntent,
     /// Après `unlink` et `sync_dir`, avant `tombstone/completed` (`C10d`).
     C10dAfterUnlinkSyncBeforeTombstone,
-    /// Pendant une migration de schéma (`C11`).
-    C11MigrationInProgress,
+    /// Après création du schéma `SQLite` neuf, avant son engagement (`C11`).
+    C11SchemaBeforeCommit,
     /// Après acquisition de `backup_barrier` durable (`C11a`).
     C11aAfterBackupBarrier,
     /// Après snapshot DB cohérent, avant acquisition des pins d'objets (`C11b`).
@@ -373,8 +386,6 @@ pub struct StoreConfig {
     pub default_receipt_retention_days: u32,
     /// Horloge incertaine suspendant les purges automatiques.
     pub clock_uncertain: Arc<AtomicBool>,
-    /// Version maximale de schéma supportée par ce binaire (pour tester les anciens binaires).
-    pub max_supported_schema_version: i64,
     /// Politique de qualification du build `SQLite`.
     pub build_policy: SqliteBuildPolicy,
     /// Horloge UTC injectée.
@@ -401,10 +412,6 @@ impl std::fmt::Debug for StoreConfig {
             .field("wal_stop_bytes", &self.wal_stop_bytes)
             .field("max_tx_wal_growth_bytes", &self.max_tx_wal_growth_bytes)
             .field("export_max_bytes", &self.export_max_bytes)
-            .field(
-                "max_supported_schema_version",
-                &self.max_supported_schema_version,
-            )
             .finish_non_exhaustive()
     }
 }
@@ -435,7 +442,6 @@ impl StoreConfig {
             min_free_space_bytes: DEFAULT_MIN_FREE_SPACE_BYTES,
             default_receipt_retention_days: DEFAULT_RECEIPT_RETENTION_DAYS,
             clock_uncertain: Arc::new(AtomicBool::new(false)),
-            max_supported_schema_version: crate::migrations::CURRENT_SCHEMA_VERSION,
             build_policy: SqliteBuildPolicy::default(),
             clock: Arc::new(SystemUtcClock),
             monotonic_clock: Arc::new(SystemMonotonicClock::new()),

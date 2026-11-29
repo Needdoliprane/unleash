@@ -42,6 +42,14 @@ Les credentials ne transitent que du coffre au transport autorisé. Les document
 
 ## Ordre interne de construction
 
+La préparation interne d’un serveur Ollama géré est enregistrée séparément
+des sondes et de la configuration, dans [le schéma V019](../../architecture/sqlite-design.md#préparation-dun-serveur-géré-v019).
+Le writer fige le profil local exact, le binaire, les digests de commande,
+d’environnement et de confinement et la date limite. Ce document conserve
+le plan à vérifier par le producteur natif. Le dispatch et le permis de
+démarrage restent fermés jusqu’à la qualification du chemin Strict et à
+son engagement durable dans le broker.
+
 Figer les DTO puis créer les doubles déterministes ; implémenter la voie nominale ; ajouter persistance et idempotence ; injecter les pannes aux frontières ; qualifier les adaptateurs réels ; raccorder clients et rapports. Les interfaces de feature sont proposées, et les APIs de bibliothèques doivent correspondre aux versions verrouillées au jalon de build.
 
 Ne pas ajouter de service séparé sans besoin démontré. Le daemon possède la coordination ; les adaptateurs ne créent ni workflow parallèle ni gestionnaire de budget caché.
@@ -54,11 +62,63 @@ L’admission locale applique `max_inflight=1` par serveur, défaut V1 R7 ([ADR-
 
 Un endpoint déjà géré par l’utilisateur est la voie initiale. F011 intervient seulement si le lancement d’un processus de serveur est explicitement géré. Le router ne télécharge pas de poids, ne change pas le routage cloud et n’arrête pas un serveur partagé pour résoudre une simple erreur de génération. Un OOM ne déclenche pas un fallback hors politique.
 
+### Lancement explicite d’un service confiné sur macOS
+
+Le bootstrap privé `strict_service_v1` de `unleash-process-host` exige une
+ressource Service, le mode Strict et un contexte d’allocation. Il applique le
+profil de commande Seatbelt avec toutes les exceptions de sortie désactivées.
+Le programme règle son adresse d’écoute. Les chemins privés du host,
+notamment le token de contrôle, les canaris et le profil, sont protégés
+contre la lecture et l’écriture de l’enfant. Le répertoire de travail privé
+et son `child-tmp` se trouvent dans une racine d’écriture assignée, séparée
+du runtime du host.
+
+L’environnement fourni au lancement est une carte fermée de valeurs non
+secrètes, avec un `TMPDIR` géré. Le host calcule son empreinte canonique à
+partir des clés et valeurs, contrôle l’empreinte attendue avant spawn, puis
+la restitue dans le manifeste et l’accusé de handshake. Cette empreinte
+couvre l’environnement fourni par le host. Le processus et les bibliothèques
+chargées peuvent ensuite modifier leur environnement.
+
+L’attestation de lancement reçoit le bootstrap autorisé et l’identité
+OS complète du host détenu. Sur le socket Unix privé, le client compare
+l’UID et le PID du pair fournis par le noyau, puis l’incarnation OS
+avant d’envoyer le secret conservé par le propriétaire du lancement.
+Après le handshake corrélé à la lignée, à l’époque et au fence attendus,
+il relit le manifeste, le profil Seatbelt et l’identité fraîche de
+l’enfant. Les empreintes du contexte, de l’environnement et du profil
+doivent correspondre. Le handshake suit le protocole privé existant
+sans rotation du secret. Le rattachement durable d’un lancement F012
+au profil exact reste une obligation du daemon et du writer.
+
+Le banc natif couple ce lancement à une fixture TCP loopback. Il vérifie
+l’identité OS issue de l’enfant détenu, l’écoute, le socket accepté et le
+descripteur client exact avant d’envoyer des octets synthétiques. Un second
+listener de fixture permet de contrôler le refus d’une connexion sortante.
+L’admission Q-19 exige en plus le serveur et le modèle réels, leur build,
+l’autorité de placement et la vérification du FD utilisé par le transport.
+
 ## Localité, transport et erreurs
 
 `data_locality=local_only` exige un placement qualifié sur la machine du daemon ; `approved_remote` permet seulement les destinations déjà autorisées. Les profils conservent une preuve de placement et sa fraîcheur. Les fonctions de relais telles que celles relevées dans les [sources](../../research/local-model-sources.md) rendent insuffisante une vérification de l’URL seule. Un proxy ou placement inconnu est bloqué dans le mode strict.
 
 HTTP sans TLS est une exception explicite pour le loopback qualifié, limitée à l’endpoint enregistré ; redirections et proxies implicites ne doivent pas transférer le contexte ailleurs. Les endpoints non loopback suivent authentification et TLS qualifiés. Le mode sans secret n’est admis que lorsque le backend et la politique le permettent. Les credentials éventuels restent des SecretRef.
+
+Dans la variante interne à pair géré de Connect et Inventory, l’appelant
+fournit l’adresse loopback exacte et l’identité OS complète du processus
+attendu. La requête gelée lie ces deux données à l’empreinte du transport
+sous `unleash.owned_loopback_request.v1`. L’intention et la décision du
+broker autorisent cette empreinte. La variante passive garde son empreinte
+propre.
+
+L’exécuteur observe le listener avant l’unique connexion. Il vérifie
+ensuite le FD client et le socket accepté de l’autre côté avant TLS ou
+HTTP. En attendant `accept`, il réessaie l’observation sur le même FD
+dans le délai d’origine. Les écarts d’identité, de listener ou de
+descripteur et la fin du délai ferment la connexion. Un échec après
+dispatch reste à réconcilier. Le rapprochement du service avec le profil
+durable appartient au daemon qui détient le lancement. La qualification
+Q-19 exige en plus les preuves de serveur, de modèle et de confinement.
 
 Erreurs Unleash supplémentaires : ModelPolicyForbidden (wire `CapabilityDenied/MODEL_CALLS_FORBIDDEN`, raison transverse d'[ipc-and-apis](../../architecture/ipc-and-apis.md), même raison que F019, never), DataLocalityViolation (CapabilityDenied/DATA_LOCALITY_VIOLATION, never), InferenceLocalityUnknown (CapabilityDenied/INFERENCE_LOCALITY_UNKNOWN, after_human_decision), CapabilitySnapshotStale (ContractViolation/CAPABILITY_SNAPSHOT_STALE, after_human_decision : probe explicite), LocalModelUnavailable (ResourceBusy/LOCAL_MODEL_UNAVAILABLE, after_backoff), LocalQueueFull (ResourceBusy/LOCAL_QUEUE_FULL, after_backoff), LocalLoadTimeout (ResourceBusy/LOCAL_LOAD_TIMEOUT, after_backoff) et LocalResourceExhausted (ResourceBusy/LOCAL_RESOURCE_EXHAUSTED, after_human_decision). Elles ne sont pas présentées comme des codes retournés uniformément par les fournisseurs. L’adaptateur conserve le code observé et la raison de normalisation. Une annulation sans preuve d’arrêt reste incertaine, même pour un processus situé sur la même machine.
 

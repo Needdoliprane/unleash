@@ -16,6 +16,13 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+#[cfg(test)]
+#[allow(
+    dead_code,
+    reason = "Shared admission fixture also covers other executor kinds"
+)]
+#[path = "../../unleash-store/tests/common/admission_fixture.rs"]
+mod admission_fixture;
 pub mod auth;
 mod backup_service;
 mod broker_activity;
@@ -28,10 +35,25 @@ pub mod config;
 pub mod daemon;
 pub mod diagnostic;
 pub mod error;
+pub mod execution_scheduler;
 pub mod executors;
 pub mod ipc;
+mod managed_workers;
+mod provider_probe_connect_service;
+mod provider_probe_generation_service;
+mod provider_profile_service;
+mod provider_profile_validation_service;
+pub mod provider_service_evaluation;
 pub mod recovery;
 pub mod subscriptions;
+pub mod terminal_host_launcher;
+mod terminal_service;
+pub mod worker_launch;
+#[cfg(test)]
+mod worker_shutdown_tests;
+#[cfg(test)]
+#[path = "../../unleash-store/tests/support/workflow_run.rs"]
+mod workflow_run;
 
 pub use auth::{AuthVerifierPort, AuthenticatedSession, Capability, PeerUidAuthVerifier};
 pub use config::{DaemonConfig, PostCommitAction, PostCommitHook, StoreOverrides};
@@ -43,3 +65,6 @@ pub use executors::{
 };
 pub use recovery::RecoveryGate;
 pub use subscriptions::SubscriptionHub;
+
+#[cfg(test)]
+mod start_assignment_tests;

@@ -106,6 +106,25 @@ pub struct PublishObjectReferenceRequest {
     pub source_field: String,
 }
 
+/// Poignée de référence exacte rendue au producteur interne après publication.
+/// Les champs privés empêchent de fabriquer une poignée depuis un payload client.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublishedObjectReference {
+    reference_id: String,
+    object_hash: Sha256Digest,
+    object_generation: i64,
+    owner_kind: String,
+    owner_id: String,
+    source_field: String,
+    authority_generation: AuthorityGeneration,
+}
+
+impl PublishedObjectReference {
+    pub(crate) const fn object_hash(&self) -> Sha256Digest {
+        self.object_hash
+    }
+}
+
 /// Enregistrement lu depuis `object_records`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ObjectRecordView {
@@ -478,13 +497,174 @@ pub(crate) fn tx_publish_object_reference(
 
     tx.execute(
         "UPDATE object_pins SET state = 'released', released_at_ms = ?1
-         WHERE pin_id = ?2
-            OR (pin_kind = 'preparation' AND object_hash = ?3 AND object_generation = ?4 AND state IN ('held', 'reconciling'))",
+         WHERE pin_id = ?2 AND object_hash = ?3 AND object_generation = ?4
+           AND state IN ('held', 'reconciling')",
         rusqlite::params![now_ms.as_i64(), req.pin_id, hash_str, req.object_generation],
     )
     .map_err(StoreError::from_rusqlite)?;
 
     Ok(())
+}
+
+pub(crate) fn tx_publish_owned_reference(
+    tx: &Transaction<'_>,
+    id_generator: &dyn unleash_domain::IdGeneratorPort,
+    now_ms: TimestampMs,
+    req: &PublishObjectReferenceRequest,
+    authority: AuthorityGeneration,
+) -> Result<PublishedObjectReference, StoreError> {
+    let current: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM object_pins WHERE pin_id=?1 AND authority_generation=?2 AND object_hash=?3 AND object_generation=?4 AND state IN ('held','reconciling'))",rusqlite::params![req.pin_id,authority.to_string(),req.object_hash.to_string(),req.object_generation],|row|row.get(0))?;
+    if !current {
+        return Err(StoreError::InvariantViolation(
+            "pin du producteur absent de la lignée active".to_owned(),
+        ));
+    }
+    tx_publish_object_reference(tx, id_generator, now_ms, req)?;
+    let reference_id = tx.query_row("SELECT reference_id FROM object_references WHERE object_hash=?1 AND owner_kind=?2 AND owner_id=?3 AND source_field=?4 AND state='live'",rusqlite::params![req.object_hash.to_string(),req.owner_kind,req.owner_id,req.source_field],|row|row.get(0))?;
+    Ok(PublishedObjectReference {
+        reference_id,
+        object_hash: req.object_hash,
+        object_generation: req.object_generation,
+        owner_kind: req.owner_kind.clone(),
+        owner_id: req.owner_id.clone(),
+        source_field: req.source_field.clone(),
+        authority_generation: authority,
+    })
+}
+
+pub(crate) fn tx_retire_owned_reference(
+    tx: &Transaction<'_>,
+    handle: &PublishedObjectReference,
+    authority: AuthorityGeneration,
+    reason: &str,
+) -> Result<usize, StoreError> {
+    if authority != handle.authority_generation {
+        return Err(StoreError::StaleAuthorityGeneration {
+            expected: authority,
+            actual: handle.authority_generation,
+            command_id: None,
+        });
+    }
+    tx.execute("UPDATE object_references SET state='tombstone',tombstone_reason=?1 WHERE reference_id=?2 AND object_hash=?3 AND owner_kind=?4 AND owner_id=?5 AND source_field=?6 AND state='live' AND EXISTS(SELECT 1 FROM object_records o WHERE o.object_hash=object_references.object_hash AND o.object_generation=?7)",rusqlite::params![reason,handle.reference_id,handle.object_hash.to_string(),handle.owner_kind,handle.owner_id,handle.source_field,handle.object_generation]).map_err(StoreError::from_rusqlite)
+}
+
+/// Closed producer/target binding for adoption within the caller's writer transaction.
+pub(crate) struct OwnedReferenceAdoption<'a> {
+    pub candidate: &'a PublishedObjectReference,
+    pub object_hash: Sha256Digest,
+    pub producer_kind: &'a str,
+    pub producer_field: &'a str,
+    pub owner_kind: &'a str,
+    pub owner_id: &'a str,
+    pub source_field: &'a str,
+}
+
+pub(crate) fn tx_require_owned_reference(
+    tx: &Transaction<'_>,
+    handle: &PublishedObjectReference,
+    authority: AuthorityGeneration,
+) -> Result<(), StoreError> {
+    if handle.authority_generation != authority {
+        return Err(StoreError::StaleAuthorityGeneration {
+            expected: authority,
+            actual: handle.authority_generation,
+            command_id: None,
+        });
+    }
+    let live:bool=tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM object_references r JOIN object_records o ON o.object_hash=r.object_hash WHERE r.reference_id=?1 AND r.object_hash=?2 AND r.owner_kind=?3 AND r.owner_id=?4 AND r.source_field=?5 AND r.state='live' AND o.state='live' AND o.object_generation=?6)",
+        rusqlite::params![handle.reference_id,handle.object_hash.to_string(),handle.owner_kind,handle.owner_id,handle.source_field,handle.object_generation],|row|row.get(0),
+    )?;
+    if !live {
+        return Err(StoreError::EvidenceUnavailable(
+            "référence adoptée non vivante".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Adopt a precise candidate and retire only that producer's reference atomically.
+/// Existing target references are immutable; a tombstone is never resurrected.
+pub(crate) fn tx_adopt_owned_reference(
+    tx: &Transaction<'_>,
+    ids: &dyn unleash_domain::IdGeneratorPort,
+    authority: AuthorityGeneration,
+    request: &OwnedReferenceAdoption<'_>,
+) -> Result<PublishedObjectReference, StoreError> {
+    let source = request.candidate;
+    if source.authority_generation != authority
+        || source.object_hash != request.object_hash
+        || source.owner_kind != request.producer_kind
+        || source.source_field != request.producer_field
+        || (source.owner_kind == request.owner_kind
+            && source.owner_id == request.owner_id
+            && source.source_field == request.source_field)
+    {
+        return Err(StoreError::EvidenceUnavailable(
+            "candidat d'adoption incompatible".to_owned(),
+        ));
+    }
+    let source_state:Option<(String,Option<String>)> = tx.query_row(
+        "SELECT r.state,r.tombstone_reason FROM object_references r JOIN object_records o ON o.object_hash=r.object_hash WHERE r.reference_id=?1 AND r.object_hash=?2 AND r.owner_kind=?3 AND r.owner_id=?4 AND r.source_field=?5 AND o.state='live' AND o.object_generation=?6",
+        rusqlite::params![source.reference_id,source.object_hash.to_string(),source.owner_kind,source.owner_id,source.source_field,source.object_generation], |row| Ok((row.get(0)?,row.get(1)?)),
+    ).optional()?;
+    let live = source_state
+        .as_ref()
+        .is_some_and(|(state, _)| state == "live");
+    let adopted = source_state.as_ref().is_some_and(|(state, reason)| {
+        state == "tombstone" && reason.as_deref() == Some("producer_reference_adopted")
+    });
+    if !live && !adopted {
+        return Err(StoreError::EvidenceUnavailable(
+            "référence candidate non vivante".to_owned(),
+        ));
+    }
+    let mut statement=tx.prepare("SELECT reference_id,object_hash,state FROM object_references WHERE owner_kind=?1 AND owner_id=?2 AND source_field=?3")?;
+    let existing = statement
+        .query_map(
+            rusqlite::params![request.owner_kind, request.owner_id, request.source_field],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            },
+        )?
+        .collect::<Result<Vec<_>, _>>()?;
+    let reference_id = match existing.as_slice() {
+        [] if live => {
+            let reference = ids.new_uuid().to_string();
+            tx.execute("INSERT INTO object_references(reference_id,object_hash,owner_kind,owner_id,source_field,state,tombstone_reason) VALUES(?1,?2,?3,?4,?5,'live',NULL)",rusqlite::params![reference,request.object_hash.to_string(),request.owner_kind,request.owner_id,request.source_field])?;
+            reference
+        }
+        [(reference, hash, state)]
+            if hash.as_str() == request.object_hash.as_prefixed_str().as_str()
+                && state == "live" =>
+        {
+            reference.clone()
+        }
+        _ => {
+            return Err(StoreError::EvidenceUnavailable(
+                "référence cible déjà attribuée ou purgée".to_owned(),
+            ));
+        }
+    };
+    if live && tx_retire_owned_reference(tx, source, authority, "producer_reference_adopted")? != 1
+    {
+        return Err(StoreError::EvidenceUnavailable(
+            "référence candidate perdue pendant adoption".to_owned(),
+        ));
+    }
+    Ok(PublishedObjectReference {
+        reference_id,
+        object_hash: request.object_hash,
+        object_generation: source.object_generation,
+        owner_kind: request.owner_kind.to_owned(),
+        owner_id: request.owner_id.to_owned(),
+        source_field: request.source_field.to_owned(),
+        authority_generation: authority,
+    })
 }
 
 /// Acquiert un pin de lecture sur un objet `live`.
@@ -1017,4 +1197,120 @@ pub(crate) fn read_verified_object_bytes_conn(
         )));
     }
     Ok(bytes)
+}
+
+/// Read a bounded private JSON evidence object with the existing anchored
+/// no-follow primitive. Other object readers retain their current contract.
+pub(crate) fn read_verified_evidence_bytes_bounded(
+    conn: &rusqlite::Connection,
+    config: &StoreConfig,
+    object_hash: Sha256Digest,
+    limit: usize,
+) -> Result<Vec<u8>, StoreError> {
+    let record = read_object_record_conn(conn, object_hash)?;
+    if record.state != ObjectState::Live {
+        return Err(StoreError::EvidenceUnavailable(
+            "native evidence object is not live".into(),
+        ));
+    }
+    read_evidence_record_bounded(conn, config, &record, limit)
+}
+
+/// Read a physically prepared proof before its reference is published. Only
+/// the exact active producer pin permits this path; ordinary readers stay live-only.
+pub(crate) fn read_prepared_evidence_bytes_bounded(
+    conn: &rusqlite::Connection,
+    config: &StoreConfig,
+    prepared: &PreparedObjectHandle,
+    request: &PublishObjectReferenceRequest,
+    authority: AuthorityGeneration,
+    limit: usize,
+) -> Result<Vec<u8>, StoreError> {
+    let owned:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM object_pins WHERE pin_id=?1 AND pin_kind='preparation' AND object_hash=?2 AND object_generation=?3 AND owner_kind=?4 AND owner_id=?5 AND authority_generation=?6 AND state IN ('held','reconciling'))",rusqlite::params![request.pin_id,request.object_hash.to_string(),request.object_generation,request.owner_kind,request.owner_id,authority.to_string()],|row|row.get(0))?;
+    let record = read_object_record_conn(conn, request.object_hash)?;
+    if !owned
+        || record.object_generation != request.object_generation
+        || record.relative_path != prepared.relative_path
+        || !matches!(record.state, ObjectState::Prepared | ObjectState::Live)
+    {
+        return Err(StoreError::EvidenceUnavailable(
+            "prepared native evidence has no exact current producer pin".into(),
+        ));
+    }
+    read_evidence_record_bounded(conn, config, &record, limit)
+}
+
+fn read_evidence_record_bounded(
+    conn: &rusqlite::Connection,
+    config: &StoreConfig,
+    record: &ObjectRecordView,
+    limit: usize,
+) -> Result<Vec<u8>, StoreError> {
+    let unavailable = || {
+        StoreError::EvidenceUnavailable(
+            "native evidence object is unavailable or inadmissible".into(),
+        )
+    };
+    let bound = u64::try_from(limit).map_err(|_| unavailable())?;
+    if record.media_type != "application/json"
+        || record.byte_length > bound
+        || record.relative_path
+            != object_relative_path(&record.object_hash, record.object_generation)
+    {
+        return Err(unavailable());
+    }
+    let path = safe_artifact_path(&config.artifacts_dir, &record.relative_path)?;
+    let uid = crate::commands::read_daemon_state_conn(conn)?.owner_uid;
+    let bytes = read_evidence_file_bounded(&path, uid, bound)?;
+    if u64::try_from(bytes.len()).map_err(|_| unavailable())? != record.byte_length
+        || Sha256Digest::from_bytes(&bytes) != record.object_hash
+    {
+        return Err(unavailable());
+    }
+    Ok(bytes)
+}
+
+#[cfg(unix)]
+fn read_evidence_file_bounded(path: &Path, uid: u32, bound: u64) -> Result<Vec<u8>, StoreError> {
+    use std::io::Read;
+    let unavailable =
+        || StoreError::EvidenceUnavailable("native evidence file is unavailable or changed".into());
+    let mut file = crate::fs_sync::open_private_file(path, uid)?.ok_or_else(unavailable)?;
+    let before = file.metadata()?;
+    if before.len() > bound {
+        return Err(unavailable());
+    }
+    let cap = bound.checked_add(1).ok_or_else(unavailable)?;
+    let mut bytes = Vec::new();
+    (&mut file).take(cap).read_to_end(&mut bytes)?;
+    if u64::try_from(bytes.len()).map_err(|_| unavailable())? > bound {
+        return Err(unavailable());
+    }
+    let after = file.metadata()?;
+    let current = crate::fs_sync::open_private_file(path, uid)?
+        .ok_or_else(unavailable)?
+        .metadata()?;
+    if !same_evidence_file(&before, &after) || !same_evidence_file(&before, &current) {
+        return Err(unavailable());
+    }
+    Ok(bytes)
+}
+
+#[cfg(unix)]
+fn same_evidence_file(first: &fs::Metadata, second: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    first.dev() == second.dev()
+        && first.ino() == second.ino()
+        && first.len() == second.len()
+        && first.mtime() == second.mtime()
+        && first.mtime_nsec() == second.mtime_nsec()
+        && first.ctime() == second.ctime()
+        && first.ctime_nsec() == second.ctime_nsec()
+}
+
+#[cfg(not(unix))]
+fn read_evidence_file_bounded(_path: &Path, _uid: u32, _bound: u64) -> Result<Vec<u8>, StoreError> {
+    Err(StoreError::EvidenceUnavailable(
+        "qualified private evidence reader is unavailable on this platform".into(),
+    ))
 }

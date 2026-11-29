@@ -6,6 +6,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use rusqlite::backup::Backup;
+use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use unleash_domain::{
@@ -20,9 +21,9 @@ use crate::fs_sync::{
     open_private_file, read_private_file_bounded, set_dir_permissions_0700, set_path_permissions,
     sync_parent_dir, write_atomic_durable,
 };
-use crate::migrations::{CURRENT_SCHEMA_VERSION, apply_pending_migrations_for_restore};
 use crate::objects::{object_relative_path, safe_artifact_path};
 use crate::qualification::{apply_and_verify_writer_pragmas, inspect_and_verify_build};
+use crate::schema;
 
 /// État d'une demande de restauration dans `restore_requests` ou le manifeste privé.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -721,22 +722,24 @@ enum SourceTrackOutcome {
     FallbackUnwritableManifest,
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "Suivi transactionnel de restore_requests en base source avec repli manifeste 0600"
-)]
-fn ensure_source_restore_tracking(
-    src_db: &Path,
+fn source_data_version(conn: &Connection) -> Result<i64, StoreError> {
+    Ok(conn.pragma_query_value(None, "data_version", |row| row.get(0))?)
+}
+
+fn open_restore_source(
     req: &RestoreBackupRequest,
-    backup_id: BackupId,
-    restore_id: RestoreId,
-    receipt_id: ReceiptId,
-    now_ms: TimestampMs,
-) -> Result<SourceTrackOutcome, StoreError> {
-    let mut conn = match Connection::open_with_flags(
-        src_db,
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    ) {
+    access: OpenFlags,
+) -> Result<Option<(Connection, i64)>, StoreError> {
+    if req.source_db_unreadable {
+        return Ok(None);
+    }
+    let Some(src_db) = req.source_db_path.as_deref() else {
+        return Err(StoreError::InvalidArgument {
+            reason: None,
+            message: "source_db_path requis quand source_db_unreadable = false".to_owned(),
+        });
+    };
+    let conn = match Connection::open_with_flags(src_db, access | OpenFlags::SQLITE_OPEN_NO_MUTEX) {
         Ok(c) => c,
         Err(err) => {
             let mapped = StoreError::from_rusqlite(err);
@@ -745,7 +748,7 @@ fn ensure_source_restore_tracking(
                 StoreError::StorageCorrupt(_) | StoreError::StorageUnavailable(_)
             ) && src_db.exists()
             {
-                return Ok(SourceTrackOutcome::FallbackUnwritableManifest);
+                return Ok(None);
             }
             return Err(mapped);
         }
@@ -753,10 +756,41 @@ fn ensure_source_restore_tracking(
     if let Err(err) = conn.busy_timeout(std::time::Duration::from_millis(5_000)) {
         let mapped = StoreError::from_rusqlite(err);
         if matches!(mapped, StoreError::StorageCorrupt(_)) {
-            return Ok(SourceTrackOutcome::FallbackUnwritableManifest);
+            return Ok(None);
         }
         return Err(mapped);
     }
+    if access.contains(OpenFlags::SQLITE_OPEN_READ_WRITE) {
+        // La fermeture du dernier writer peut appliquer le WAL même après un refus de schéma.
+        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+    }
+    let qualified = source_data_version(&conn).and_then(|version| {
+        schema::require_current(&conn)?;
+        Ok(version)
+    });
+    match qualified {
+        Ok(version) => Ok(Some((conn, version))),
+        Err(StoreError::StorageCorrupt(_) | StoreError::StorageUnavailable(_)) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "Suivi transactionnel de restore_requests en base source avec repli manifeste 0600"
+)]
+fn ensure_source_restore_tracking(
+    req: &RestoreBackupRequest,
+    backup_id: BackupId,
+    restore_id: RestoreId,
+    receipt_id: ReceiptId,
+    now_ms: TimestampMs,
+) -> Result<SourceTrackOutcome, StoreError> {
+    let Some((mut conn, qualified_version)) =
+        open_restore_source(req, OpenFlags::SQLITE_OPEN_READ_WRITE)?
+    else {
+        return Ok(SourceTrackOutcome::FallbackUnwritableManifest);
+    };
     conn.pragma_update(None, "foreign_keys", "ON")
         .map_err(StoreError::from_rusqlite)?;
 
@@ -774,6 +808,13 @@ fn ensure_source_restore_tracking(
         }
     };
 
+    // La qualification lit son propre instantané. Sous BEGIN IMMEDIATE, vérifier qu'aucun autre
+    // writer n'a engagé de changement depuis cette lecture sur la même connexion.
+    if source_data_version(&tx)? != qualified_version {
+        return Err(StoreError::StorageBusy(
+            "la source a changé pendant la qualification de la restauration".to_owned(),
+        ));
+    }
     let (src_auth_str, src_rev, src_mode): (String, i64, String) = tx
         .query_row(
             "SELECT authority_generation, revision, mode FROM daemon_state WHERE singleton = 1",
@@ -921,6 +962,8 @@ fn ensure_source_restore_tracking(
     .map_err(StoreError::from_rusqlite)?;
 
     tx.commit().map_err(StoreError::from_rusqlite)?;
+    // Le suivi est engagé. Le checkpoint à la fermeture peut être différé.
+    let _ = conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false);
     Ok(SourceTrackOutcome::TrackedInDb)
 }
 
@@ -1930,31 +1973,29 @@ pub(crate) fn execute_restore_backup(
     req: &RestoreBackupRequest,
     target_config: &StoreConfig,
 ) -> Result<RestoreActivationResult, StoreError> {
-    // Une destination déjà activée est une autorité nouvelle : refuser l'ancienne commande avant tout lookup/allocation.
-    if target_config.db_path.exists() {
-        let connection =
-            Connection::open_with_flags(&target_config.db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-                .map_err(StoreError::from_rusqlite)?;
-        let active: Option<String> = connection
-            .query_row(
-                "SELECT authority_generation FROM daemon_state WHERE singleton = 1",
-                [],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(StoreError::from_rusqlite)?;
-        if let Some(active) = active {
-            let active = active.parse::<AuthorityGeneration>()?;
-            if active != req.source_authority_generation {
-                return Err(StoreError::StaleAuthorityGeneration {
-                    expected: active,
-                    actual: req.source_authority_generation,
-                    command_id: Some(req.command_id),
-                });
-            }
+    let val = validate_backup_dir(&req.backup_dir, target_config)?;
+
+    // Refuser l'ancienne lignée avant toute recherche de reçu ou allocation.
+    if target_config.db_path.try_exists()? {
+        let connection = Connection::open_with_flags(
+            &target_config.db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        schema::require_current(&connection)?;
+        let active: String = connection.query_row(
+            "SELECT authority_generation FROM daemon_state WHERE singleton = 1",
+            [],
+            |r| r.get(0),
+        )?;
+        let active = active.parse::<AuthorityGeneration>()?;
+        if active != req.source_authority_generation {
+            return Err(StoreError::StaleAuthorityGeneration {
+                expected: active,
+                actual: req.source_authority_generation,
+                command_id: Some(req.command_id),
+            });
         }
     }
-    let val = validate_backup_dir(&req.backup_dir, target_config)?;
     if req.target_data_root == req.backup_dir {
         return Err(StoreError::InvalidArgument {
             reason: None,
@@ -1972,6 +2013,7 @@ pub(crate) fn execute_restore_backup(
         });
     }
 
+    let source_readable = open_restore_source(req, OpenFlags::SQLITE_OPEN_READ_ONLY)?.is_some();
     let now_ms = target_config.clock.now_ms();
     let existing_target_manifest = read_maintenance_manifest(&target_config.maintenance_dir)?;
     let src_maint_dir_opt = req
@@ -2051,26 +2093,13 @@ pub(crate) fn execute_restore_backup(
     )
     .entered();
 
-    let use_manifest_fallback = if req.source_db_unreadable {
-        true
-    } else {
-        let Some(src_db) = req.source_db_path.as_ref() else {
-            return Err(StoreError::InvalidArgument {
-                reason: None,
-                message: "source_db_path requis quand source_db_unreadable = false".to_owned(),
-            });
-        };
+    let use_manifest_fallback = if source_readable {
         matches!(
-            ensure_source_restore_tracking(
-                src_db,
-                req,
-                val.backup_id,
-                restore_id,
-                receipt_id,
-                now_ms,
-            )?,
+            ensure_source_restore_tracking(req, val.backup_id, restore_id, receipt_id, now_ms)?,
             SourceTrackOutcome::FallbackUnwritableManifest
         )
+    } else {
+        true
     };
 
     let current_entry = MaintenanceManifestEntry {
@@ -2271,15 +2300,9 @@ pub(crate) fn execute_restore_backup(
     )
     .map_err(StoreError::from_rusqlite)?;
     inspect_and_verify_build(&target_conn, &target_config.build_policy)?;
+    // L'activation porte sur le fichier copié, ouvert séparément du snapshot validé.
+    let target_schema_ver = schema::require_current(&target_conn)?;
     let _ = apply_and_verify_writer_pragmas(&target_conn, target_config.busy_timeout_ms)?;
-    let mig_report = apply_pending_migrations_for_restore(
-        &mut target_conn,
-        target_config.max_supported_schema_version,
-        val.backup_id,
-        now_ms,
-        target_config.cutpoints.as_ref(),
-    )?;
-    let target_schema_ver = mig_report.current_version.clamp(1, CURRENT_SCHEMA_VERSION);
 
     let tx = target_conn
         .transaction_with_behavior(TransactionBehavior::Immediate)

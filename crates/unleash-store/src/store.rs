@@ -1,5 +1,6 @@
 //! Façade principale `UnleashStore` coordonnant writer unique, lecteurs, objets, sauvegardes et restauration.
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -7,7 +8,7 @@ use std::sync::atomic::Ordering;
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior};
 use unleash_domain::{
-    AccountId, ActionId, ActorId, AuthorityGeneration, BackupId, CommandId, DaemonEpoch,
+    AccountId, ActionId, ActorId, AgentId, AuthorityGeneration, BackupId, CommandId, DaemonEpoch,
     DaemonInstanceId, LeaseId, MicrosAmount, PoolId, ProjectId, Sequence, Sha256Digest, StreamId,
     TimestampMs,
 };
@@ -47,7 +48,6 @@ use crate::leases::{
     AcquireLeaseRequest, FenceAssertion, LeaseLineageCtx, ResourceLeaseRecord, tx_acquire_lease,
     tx_release_lease, tx_revoke_and_reassign_lease, tx_validate_lease_fence,
 };
-use crate::migrations::{apply_pending_migrations, preflight_check_existing_db};
 use crate::objects::{
     DeletionIntent, ObjectReconciliationReport, ObjectRecordView, PrepareObjectDeletionRequest,
     PrepareObjectRequest, PreparedObjectHandle, PublishObjectReferenceRequest,
@@ -78,39 +78,25 @@ use crate::restore::{
     MaintenanceRestoreManifest, RestoreActivationResult, RestoreBackupRequest,
     execute_restore_backup, read_maintenance_manifest_for_diagnostics,
 };
+use crate::schema::{self, CURRENT_SCHEMA_VERSION, SchemaState};
 use crate::writer::{
     HeldReaderSession, ReaderContext, ReaderRegistry, StoreWriterHandle, WalTelemetry,
     open_reader_connection, run_guarded_immediate_tx, spawn_held_reader_session,
 };
 
-// Le contrôle RO existant est exécuté une fois, avant toute initialisation de fichiers.
-// La validation propre aux migrations après ouverture RW reste distincte et inchangée.
-fn readonly_open_preflight(
-    config: &StoreConfig,
-    pre_migration_backup_id: Option<BackupId>,
-) -> Result<(), StoreError> {
-    // Pré-contrôle strictement en lecture seule sur base existante (zéro écriture si refus)
-    if config.db_path.try_exists()? {
-        let ro_conn = Connection::open_with_flags(
-            &config.db_path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .map_err(StoreError::from_rusqlite)?;
-        ro_conn
-            .busy_timeout(std::time::Duration::from_millis(u64::from(
-                config.busy_timeout_ms,
-            )))
-            .map_err(StoreError::from_rusqlite)?;
-        let _ = inspect_and_verify_build(&ro_conn, &config.build_policy)?;
-        let _ = preflight_check_existing_db(
-            &ro_conn,
-            config.max_supported_schema_version,
-            pre_migration_backup_id,
-        )?;
-        drop(ro_conn);
+fn readonly_open_preflight(config: &StoreConfig) -> Result<SchemaState, StoreError> {
+    if !config.db_path.try_exists()? {
+        return Ok(SchemaState::Empty);
     }
-
-    Ok(())
+    let conn = Connection::open_with_flags(
+        &config.db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(std::time::Duration::from_millis(u64::from(
+        config.busy_timeout_ms,
+    )))?;
+    let _ = inspect_and_verify_build(&conn, &config.build_policy)?;
+    schema::inspect(&conn)
 }
 
 struct SnapshotReaderGuard<'a> {
@@ -143,7 +129,7 @@ pub struct SnapshotProjection<T> {
 pub enum StoreOpenStage {
     /// Contrôles existants RO, avant initialisation FS ou connexion `SQLite` RW.
     ReadOnlyPreflight,
-    /// Initialisation, connexion RW, migrations ou démarrage du writer.
+    /// Initialisation sur disque, connexion RW, création du schéma ou démarrage du writer.
     AfterPreflight,
 }
 
@@ -161,8 +147,8 @@ pub struct StoreOpenFailure {
 /// Façade propriétaire de la persistance locale `SQLite` d'Unleash.
 ///
 /// Possède l'unique thread writer derrière une file bornée à 8 demandes, coordonne les lecteurs
-/// `query_only=ON`, les seuils WAL, les migrations, les objets adressés par contenu, les sauvegardes
-/// et les restaurations offline.
+/// `query_only=ON`, les seuils WAL, la création du schéma courant, les objets adressés par contenu,
+/// les sauvegardes et les restaurations hors ligne.
 pub struct UnleashStore {
     config: StoreConfig,
     manifest: SqliteRuntimeManifest,
@@ -195,18 +181,15 @@ fn apply_startup_state(
     conn: &mut Connection,
     config: &StoreConfig,
     manifest: &SqliteRuntimeManifest,
-    schema_version: i64,
+    schema_state: SchemaState,
     now_ms: TimestampMs,
 ) -> Result<(AuthorityGeneration, DaemonEpoch), StoreError> {
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(StoreError::from_rusqlite)?;
 
-    let existing_count: i64 = tx
-        .query_row("SELECT COUNT(*) FROM daemon_state", [], |r| r.get(0))
-        .map_err(StoreError::from_rusqlite)?;
-
-    let (authority_generation, daemon_epoch) = if existing_count == 0 {
+    let (authority_generation, daemon_epoch) = if matches!(schema_state, SchemaState::Empty) {
+        schema::initialize(&tx, config.cutpoints.as_ref())?;
         let auth = AuthorityGeneration::from_uuid(config.id_generator.new_uuid());
         let stream_id = StreamId::from_uuid(config.id_generator.new_uuid());
         let inst_id = DaemonInstanceId::from_uuid(config.id_generator.new_uuid());
@@ -225,18 +208,19 @@ fn apply_startup_state(
                 inst_id.to_string(),
                 boot_id,
                 stream_id.to_string(),
-                schema_version,
+                CURRENT_SCHEMA_VERSION,
                 now_ms.as_i64()
             ],
         )
         .map_err(StoreError::from_rusqlite)?;
         (auth, epoch)
     } else {
-        tx.execute(
-            "UPDATE daemon_state SET schema_version = ?1 WHERE singleton = 1",
-            [schema_version],
-        )
-        .map_err(StoreError::from_rusqlite)?;
+        let row = read_daemon_state_tx(&tx)?;
+        if row.schema_version != CURRENT_SCHEMA_VERSION {
+            return Err(StoreError::SqliteSchemaMismatch(
+                "la version du registre d’autorité a changé après le précontrôle",
+            ));
+        }
 
         // Libérer les leases outbox expirées lors d'un arrêt/redémarrage
         tx.execute(
@@ -254,7 +238,6 @@ fn apply_startup_state(
         )
         .map_err(StoreError::from_rusqlite)?;
 
-        let row = read_daemon_state_tx(&tx)?;
         (row.authority_generation, row.daemon_epoch)
     };
 
@@ -285,6 +268,34 @@ fn apply_startup_state(
 }
 
 impl UnleashStore {
+    /// Lit la préparation terminal et le watermark dans la même vue.
+    /// # Errors
+    /// Retourne les erreurs de lecture du Store.
+    pub fn inspect_terminal_allocation_snapshot(
+        &self,
+        terminal: unleash_domain::TerminalId,
+    ) -> Result<SnapshotProjection<Option<crate::TerminalAllocationRecord>>, StoreError> {
+        self.project_snapshot(|conn| crate::terminal_allocations::read_conn(conn, terminal))
+    }
+
+    /// Consomme une seule fois le dispatch courant sans lancer de processus.
+    /// # Errors
+    /// Refuse toute divergence, lease expirée ou résolution déjà engagée.
+    pub fn resolve_terminal_launch(
+        &self,
+        request: crate::ResolveTerminalLaunchRequest,
+    ) -> Result<crate::ResolvedTerminalLaunch, StoreError> {
+        let cfg = self.config.clone();
+        let result = self.writer.submit_immediate_blocking(
+            WriteCriticality::Normal,
+            true,
+            move |tx, now| crate::terminal_allocations::resolve_tx(tx, &cfg, now, &request),
+        )?;
+        self.config
+            .cutpoints
+            .hit(StoreCutpoint::C2AfterCommandCommit)?;
+        Ok(result)
+    }
     /// Lit la demande réservée et l'état réel de son job dans le même snapshot.
     ///
     /// # Errors
@@ -413,25 +424,143 @@ impl UnleashStore {
             crate::broker_writer::inspect_action_conn(conn, action_id)
         })
     }
-    /// Ouvre ou initialise la base `SQLite` qualifiée avec vérification de build, PRAGMAs et migrations.
+
+    /// Relit l'évaluation et l'intention durables encore en `Authorizing`.
+    /// Renvoie `None` si l'identifiant est absent de la table des actions.
     ///
     /// # Errors
-    /// Retourne [`StoreError`] si la qualification échoue, la version de schéma est supérieure,
-    /// ou une migration est interrompue/corrompue.
-    pub fn open(config: StoreConfig) -> Result<Self, StoreError> {
-        Self::open_with_migration_backup(config, None)
+    /// Refuse une action connue lorsque la phase est incomplète, fermée ou hors de l'époque courante.
+    /// Retourne les erreurs de lecture du Store.
+    pub fn read_pending_broker_authorization(
+        &self,
+        action_id: ActionId,
+    ) -> Result<Option<(crate::BrokerEvaluation, crate::BrokerIntent)>, StoreError> {
+        self.read_snapshot(|conn, _| {
+            crate::broker_writer::read_pending_authorization_conn(conn, &self.config, action_id)
+        })
     }
 
-    /// Ouvre en fournissant une sauvegarde préalable vérifiée si une montée de version est nécessaire.
+    /// Lit le contexte réel de préparation d'un probe, sans accès réseau ni secret.
+    /// # Errors
+    /// Refuse un document durable illisible ou un digest divergent.
+    pub fn inspect_provider_probe(
+        &self,
+        probe_id: unleash_domain::ProviderProbeId,
+    ) -> Result<Option<crate::PreparedProviderProbe>, StoreError> {
+        self.read_snapshot(|conn, _| crate::provider_probes::read_context(conn, probe_id))
+    }
+
+    /// Résout uniquement la version configurée exacte, avec watermark du même snapshot.
+    /// Les références historiques non attestées ne sont pas promues.
+    /// # Errors
+    /// Refuse un contenu incohérent ou une version hors plage `SQLite`.
+    pub fn resolve_provider_profile_snapshot(
+        &self,
+        profile_id: uuid::Uuid,
+        profile_version: u64,
+    ) -> Result<SnapshotProjection<Option<crate::ConfiguredProviderProfile>>, StoreError> {
+        self.project_snapshot(|conn| {
+            crate::provider_profiles::resolve(conn, profile_id, profile_version)
+        })
+    }
+
+    /// Recherche le reçu actif d'une commande F012 authentifiée, sans préparation.
+    /// Un résultat absent n'accorde aucune autorité : le writer répète le lookup.
+    /// # Errors
+    /// Refuse acteur/rôle/enveloppe incohérents, lignée périmée, digest divergent ou tombstone.
+    pub fn lookup_provider_profile_command(
+        &self,
+        envelope: &unleash_protocol::CommandEnvelope,
+        caller: &crate::CallerAuthority,
+    ) -> Result<Option<unleash_protocol::CommandReceipt>, StoreError> {
+        crate::provider_profiles::validate_envelope_identity(envelope, caller)?;
+        let digest = unleash_protocol::compute_command_digest_v2(envelope)?;
+        self.read_snapshot(|conn, _| {
+            let daemon = read_daemon_state_conn(conn)?;
+            crate::commands::classify_command_replay(
+                conn,
+                &daemon,
+                &caller.actor_id,
+                envelope,
+                digest,
+            )
+        })
+    }
+
+    /// Recherche le reçu d'une validation locale avant toute préparation dynamique.
+    /// # Errors
+    /// Refuse acteur/rôle/lignée incohérents, autre digest et réponse tombstonée.
+    pub fn lookup_provider_validation_command(
+        &self,
+        envelope: &unleash_protocol::CommandEnvelope,
+        caller: &crate::CallerAuthority,
+    ) -> Result<Option<unleash_protocol::CommandReceipt>, StoreError> {
+        crate::provider_profile_validation::validate_envelope_identity(envelope, caller)?;
+        let digest = unleash_protocol::compute_command_digest_v2(envelope)?;
+        self.read_snapshot(|conn, _| {
+            let daemon = read_daemon_state_conn(conn)?;
+            crate::commands::classify_command_replay(
+                conn,
+                &daemon,
+                &caller.actor_id,
+                envelope,
+                digest,
+            )
+        })
+    }
+
+    /// Vérifie les liaisons puis les octets réels d'une configuration exacte, sans réseau/coffre.
+    /// Cette lecture ne crée aucun reçu ni résultat ; le commit revalide les mêmes faits.
+    /// # Errors
+    /// Refuse causalité, autorité, portée, liaison ou contenu insuffisamment attestés.
+    pub fn prepare_provider_profile_validation(
+        &self,
+        envelope: &unleash_protocol::CommandEnvelope,
+        caller: &crate::CallerAuthority,
+    ) -> Result<crate::provider_profile_validation::LocalProviderValidation, StoreError> {
+        let envelope = envelope.clone();
+        let caller = caller.clone();
+        let (mut observation, profile) =
+            self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+                let daemon = read_daemon_state_conn(tx)?;
+                crate::provider_profile_validation::prepare_tx(tx, &daemon, now, &envelope, &caller)
+            })?;
+        crate::provider_profile_validation::verify_configuration_bytes(self, &profile)?;
+        observation.observed_at_ms = self.config.clock.now_ms();
+        Ok(observation)
+    }
+
+    /// Projette une version exacte et ses observations locales avec watermark commun.
+    /// Aucun champ privé de liaison ou valeur de coffre n'est exposé.
+    /// # Errors
+    /// Refuse une version hors plage ou une projection durable incohérente.
+    pub fn get_provider_profile_snapshot(
+        &self,
+        profile_id: uuid::Uuid,
+        version: u64,
+        project: Option<ProjectId>,
+    ) -> Result<
+        SnapshotProjection<Option<crate::provider_profile_validation::ProviderProfileView>>,
+        StoreError,
+    > {
+        let projection = self.project_snapshot(|conn| {
+            crate::provider_profile_validation::read_projection(conn, profile_id, version, project)
+        })?;
+        let value = projection
+            .value
+            .map(|value| crate::provider_profile_validation::finish_view(self, value))
+            .transpose()?;
+        Ok(SnapshotProjection {
+            value,
+            cursor: projection.cursor,
+        })
+    }
+    /// Crée le schéma `SQLite` courant sur une base vide, ou ouvre ce schéma existant.
     ///
     /// # Errors
-    /// Retourne [`StoreError`] si l'ouverture ou la migration échoue.
-    pub fn open_with_migration_backup(
-        config: StoreConfig,
-        pre_migration_backup_id: Option<BackupId>,
-    ) -> Result<Self, StoreError> {
-        Self::open_classified_with_backup(config, pre_migration_backup_id)
-            .map_err(|failure| failure.error)
+    /// Retourne [`StoreError`] si la qualification échoue ou si le schéma est incompatible.
+    pub fn open(config: StoreConfig) -> Result<Self, StoreError> {
+        Self::open_classified(config).map_err(|failure| failure.error)
     }
 
     /// Ouvre en attribuant chaque échec à la frontière réellement franchie.
@@ -439,30 +568,19 @@ impl UnleashStore {
     /// # Errors
     /// Seul `ReadOnlyPreflight` atteste un refus avant toute initialisation FS/connexion RW.
     pub fn open_classified(config: StoreConfig) -> Result<Self, StoreOpenFailure> {
-        Self::open_classified_with_backup(config, None)
-    }
-
-    fn open_classified_with_backup(
-        config: StoreConfig,
-        pre_migration_backup_id: Option<BackupId>,
-    ) -> Result<Self, StoreOpenFailure> {
-        readonly_open_preflight(&config, pre_migration_backup_id).map_err(|error| {
-            StoreOpenFailure {
-                stage: StoreOpenStage::ReadOnlyPreflight,
-                error,
-            }
+        let schema_state = readonly_open_preflight(&config).map_err(|error| StoreOpenFailure {
+            stage: StoreOpenStage::ReadOnlyPreflight,
+            error,
         })?;
-        Self::open_after_preflight(config, pre_migration_backup_id).map_err(|error| {
-            StoreOpenFailure {
-                stage: StoreOpenStage::AfterPreflight,
-                error,
-            }
+        Self::open_after_preflight(config, schema_state).map_err(|error| StoreOpenFailure {
+            stage: StoreOpenStage::AfterPreflight,
+            error,
         })
     }
 
     fn open_after_preflight(
         config: StoreConfig,
-        pre_migration_backup_id: Option<BackupId>,
+        schema_state: SchemaState,
     ) -> Result<Self, StoreError> {
         fs::create_dir_all(&config.data_root)?;
         set_dir_permissions_0700(&config.data_root)?;
@@ -486,14 +604,6 @@ impl UnleashStore {
         let effective_pragmas = apply_and_verify_writer_pragmas(&rw_conn, config.busy_timeout_ms)?;
 
         let now_ms = config.clock.now_ms();
-        let mig_report = apply_pending_migrations(
-            &mut rw_conn,
-            config.max_supported_schema_version,
-            pre_migration_backup_id,
-            now_ms,
-            config.cutpoints.as_ref(),
-        )?;
-
         let manifest = SqliteRuntimeManifest {
             sqlite_version,
             sqlite_source_id,
@@ -503,13 +613,8 @@ impl UnleashStore {
             qualified_at_ms: now_ms,
         };
 
-        let (startup_auth, startup_epoch) = apply_startup_state(
-            &mut rw_conn,
-            &config,
-            &manifest,
-            mig_report.current_version,
-            now_ms,
-        )?;
+        let (startup_auth, startup_epoch) =
+            apply_startup_state(&mut rw_conn, &config, &manifest, schema_state, now_ms)?;
         enforce_db_sidecar_permissions(&config.db_path);
 
         let readers = ReaderRegistry::new();
@@ -517,7 +622,7 @@ impl UnleashStore {
 
         tracing::info!(
             sqlite_version = %manifest.sqlite_version,
-            schema_version = mig_report.current_version,
+            schema_version = CURRENT_SCHEMA_VERSION,
             authority_generation = %startup_auth,
             daemon_epoch = startup_epoch.as_u64(),
             owner_uid = config.owner_uid,
@@ -665,6 +770,57 @@ impl UnleashStore {
         Ok(validated)
     }
 
+    // Replays of published-object commands read the authoritative receipt.
+    // The writer repeats this classifier before applying a fresh mutation.
+    fn preflight_published_command(
+        &self,
+        request: &CommitCommandRequest,
+        digest: Sha256Digest,
+    ) -> Result<Option<CommitOutcome>, StoreError> {
+        let configuration = crate::provider_profiles::validate_identity(request)?;
+        let validation = crate::provider_profile_validation::validate_identity(request)?;
+        let connect = crate::provider_probe_connect::validate_identity(request)?;
+        let activation = crate::workflow_activation::validate_identity(request)?;
+        let assignment = crate::task_assignment::validate_identity(request)?;
+        if !configuration && !validation && !connect && !activation && !assignment {
+            return Ok(None);
+        }
+        let lookup = || {
+            self.read_snapshot(|conn, _| {
+                let daemon = read_daemon_state_conn(conn)?;
+                crate::commands::classify_command_replay(
+                    conn,
+                    &daemon,
+                    &request.actor_id,
+                    &request.envelope,
+                    digest,
+                )
+            })
+        };
+        if let Some(receipt) = lookup()? {
+            return Ok(Some(CommitOutcome::IdempotentReplay(receipt)));
+        }
+        let verified = if assignment {
+            crate::task_assignment::verify_published(self, request)
+        } else if activation {
+            crate::workflow_activation::verify_definition(self, request)
+        } else if connect {
+            crate::provider_probe_connect::verify_published(self, request)
+        } else if validation {
+            crate::provider_profile_validation::verify_published(self, request)
+        } else {
+            crate::provider_profiles::verify_published(self, request)
+        };
+        if let Err(error) = verified {
+            // A concurrent writer may have committed while object verification failed.
+            if let Some(receipt) = lookup()? {
+                return Ok(Some(CommitOutcome::IdempotentReplay(receipt)));
+            }
+            return Err(error);
+        }
+        Ok(None)
+    }
+
     /// Exécute l'algorithme transactionnel canonique `CommitCommand` sur le thread writer unique.
     ///
     /// # Errors
@@ -684,6 +840,9 @@ impl UnleashStore {
             crate::commands::CommandMutation::PurgeHistory { .. }
         );
         let (digest, retention_days) = self.run_command_prechecks(&req)?;
+        if let Some(replay) = self.preflight_published_command(&req, digest)? {
+            return Ok(replay);
+        }
         let cfg = self.config.clone();
         let cutpoints = Arc::clone(&self.config.cutpoints);
         let outcome = self.writer.submit_immediate_blocking(
@@ -735,6 +894,9 @@ impl UnleashStore {
             crate::commands::CommandMutation::PurgeHistory { .. }
         );
         let (digest, retention_days) = self.run_command_prechecks(&req)?;
+        if let Some(replay) = self.preflight_published_command(&req, digest)? {
+            return Ok(replay);
+        }
         let cfg = self.config.clone();
         let cutpoints = Arc::clone(&self.config.cutpoints);
         let outcome = self
@@ -1053,6 +1215,277 @@ impl UnleashStore {
         self.read_snapshot(|conn, _ctx| tx_read_execution_pool(conn, pool_id))
     }
 
+    /// Lit l'identifiant durable du pool global partagé par les producteurs d'exécution.
+    ///
+    /// # Errors
+    /// Retourne une erreur si le pool n'est pas initialisé ou si la lecture échoue.
+    pub fn global_execution_pool_id(&self) -> Result<PoolId, StoreError> {
+        self.read_snapshot(|conn, _| {
+            crate::budgets::tx_global_execution_pool_id(conn)?.ok_or_else(|| {
+                StoreError::NotFound("pool global d'exécution non initialisé".into())
+            })
+        })
+    }
+
+    /// Projette les files et réservations réelles dans un seul snapshot `SQLite`.
+    /// # Errors
+    /// Refuse un propriétaire actif incomplet ou une lecture interrompue ou expirée.
+    pub fn execution_admission_snapshot(
+        &self,
+        pool_id: PoolId,
+    ) -> Result<crate::ExecutionAdmissionSnapshot, StoreError> {
+        self.read_snapshot(|conn, _| {
+            crate::admission::read_snapshot(conn, &self.config, pool_id, self.config.clock.now_ms())
+        })
+    }
+
+    /// Conserve l'observation privilégiée de préconditions exactes ; aucun accès client.
+    /// # Errors
+    /// Refuse ancienne incarnation, révision, claim ou observateur non attribuable.
+    pub fn record_admission_eligibility(
+        &self,
+        observation: crate::AdmissionEligibilityObservation,
+    ) -> Result<(), StoreError> {
+        self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+            crate::admission::record_eligibility(tx, now, &observation)
+        })
+    }
+
+    /// Consulte la politique pure sous le writer, puis engage tous ses effets atomiquement.
+    /// La closure ne fait aucune I/O et ne doit pas rappeler le Store.
+    /// # Errors
+    /// Refuse un snapshot périmé, une précondition absente, un fence ou des deltas invalides.
+    pub fn commit_execution_admission<F>(
+        &self,
+        pool_id: PoolId,
+        source_revision: crate::AdmissionSnapshotToken,
+        decide: F,
+    ) -> Result<crate::AdmissionOutcome, StoreError>
+    where
+        F: FnOnce(
+                &crate::ExecutionAdmissionSnapshot,
+            ) -> Result<crate::AdmissionDecision, StoreError>
+            + Send
+            + 'static,
+    {
+        self.commit_execution_admission_with_report(pool_id, source_revision, move |snapshot| {
+            decide(snapshot).map(|decision| (decision, ()))
+        })
+        .map(|(outcome, ())| outcome)
+    }
+
+    /// Engage une décision d'admission et restitue son résultat de politique.
+    ///
+    /// Toute invocation issue d'une affectation doit porter l'inventaire exact
+    /// de ses effets budgétés avant l'acquisition du bail. Le lecteur prépare
+    /// les observations d'inventaire. Le writer vérifie leur rattachement au
+    /// jeton courant avant de soumettre les candidats au décideur et de valider
+    /// les deltas d'équité. La closure ne fait aucune I/O et ne rappelle pas le Store.
+    ///
+    /// # Errors
+    ///
+    /// Refuse les préconditions du port de proposition et une preuve d'effets
+    /// absente, périmée ou divergente pour une invocation affectée.
+    pub fn commit_execution_admission_with_report<F, R>(
+        &self,
+        pool_id: PoolId,
+        source_revision: crate::AdmissionSnapshotToken,
+        decide: F,
+    ) -> Result<(crate::AdmissionOutcome, R), StoreError>
+    where
+        F: FnOnce(
+                &crate::ExecutionAdmissionSnapshot,
+            ) -> Result<(crate::AdmissionDecision, R), StoreError>
+            + Send
+            + 'static,
+        R: Send + 'static,
+    {
+        let inventories = self.read_snapshot(|conn, _| {
+            crate::admission::ScheduledAssignmentInventories::prepare(
+                conn,
+                &self.config,
+                source_revision,
+            )
+        })?;
+        let config = self.config.clone();
+        self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+            crate::admission::commit(
+                tx,
+                &config,
+                now,
+                pool_id,
+                source_revision,
+                &inventories,
+                decide,
+            )
+        })
+    }
+
+    /// Claims the native startup of one admitted invocation attempt.
+    ///
+    /// The invocation stays admitted and the held reservations are preserved.
+    /// The returned manifest was read from the private object store after commit.
+    /// Unavailable bytes preserve the claim for reconciliation.
+    ///
+    /// # Errors
+    /// Refuses a stale admission, non-live context, revoked scope or unavailable writer.
+    pub fn claim_invocation_worker(
+        &self,
+        admission: crate::AdmissionCommit,
+    ) -> Result<(crate::WorkerLaunchPreparation, Vec<u8>), StoreError> {
+        let config = self.config.clone();
+        let claim = self.execute_in_writer_tx(WriteCriticality::Critical, move |tx, now| {
+            crate::admission::claim_worker_launch(tx, &config, now, &admission)
+        })?;
+        let manifest = self.read_snapshot(|conn, _ctx| {
+            crate::objects::read_verified_evidence_bytes_bounded(
+                conn,
+                &self.config,
+                claim.context_manifest_digest,
+                unleash_protocol::MAX_FRAME_BYTES,
+            )
+        })?;
+        Ok((claim, manifest))
+    }
+
+    /// Commit the start of the exact prepared invocation and its attempted worker.
+    /// The launch evidence comes from the daemon's owned child handle.
+    ///
+    /// # Errors
+    /// Refuses a stale, revoked or mismatched preparation and native observation.
+    pub fn commit_invocation_worker_running(
+        &self,
+        preparation: crate::WorkerLaunchPreparation,
+        identity: crate::WorkerProcessObservation,
+    ) -> Result<unleash_protocol::EventCursor, StoreError> {
+        let config = self.config.clone();
+        self.execute_in_writer_tx(WriteCriticality::Critical, move |tx, now| {
+            crate::admission::commit_worker_running(tx, &config, now, &preparation, &identity)
+        })
+    }
+
+    /// Record unconfirmed continuation of the worker bound to this start event.
+    /// The attempt enters reconciliation with its exact lease and capacity still held.
+    ///
+    /// # Errors
+    /// Refuses a divergent start, identity, incarnation, owner or replay.
+    pub fn record_invocation_worker_continuation_lost(
+        &self,
+        preparation: crate::WorkerLaunchPreparation,
+        start: unleash_protocol::EventCursor,
+        identity: crate::WorkerProcessObservation,
+        process_exit_observed: bool,
+    ) -> Result<unleash_protocol::EventCursor, StoreError> {
+        self.record_invocation_worker_reconciliation(
+            preparation,
+            start,
+            identity,
+            crate::admission::WorkerContinuationLoss::PermitUnconfirmed {
+                process_exit_observed,
+            },
+        )
+    }
+
+    /// Record the daemon controller's observation of its private channel closing.
+    ///
+    /// The controller owns the channel and observes its closure and the native exit.
+    /// The writer attributes that observation to the exact durable start and takes the
+    /// running attempt into reconciliation while retaining its resources.
+    /// # Errors
+    /// Refuses a divergent start, identity, incarnation, owner or replay.
+    pub fn record_invocation_worker_channel_closed(
+        &self,
+        preparation: crate::WorkerLaunchPreparation,
+        start: unleash_protocol::EventCursor,
+        identity: crate::WorkerProcessObservation,
+        process_exit_observed: bool,
+    ) -> Result<unleash_protocol::EventCursor, StoreError> {
+        self.record_invocation_worker_reconciliation(
+            preparation,
+            start,
+            identity,
+            crate::admission::WorkerContinuationLoss::ControlChannelClosed {
+                process_exit_observed,
+            },
+        )
+    }
+
+    fn record_invocation_worker_reconciliation(
+        &self,
+        preparation: crate::WorkerLaunchPreparation,
+        start: unleash_protocol::EventCursor,
+        identity: crate::WorkerProcessObservation,
+        loss: crate::admission::WorkerContinuationLoss,
+    ) -> Result<unleash_protocol::EventCursor, StoreError> {
+        let config = self.config.clone();
+        self.execute_in_writer_tx(WriteCriticality::Critical, move |tx, now| {
+            crate::admission::record_worker_continuation_lost(
+                tx,
+                &config,
+                now,
+                &preparation,
+                start,
+                &identity,
+                loss,
+            )
+        })
+    }
+
+    /// Journalise une demande coopérative ; ne rend aucune capacité.
+    /// # Errors
+    /// Refuse contrôle, cible ou faisceau obsolète et demande déjà présente.
+    pub fn request_execution_checkpoint(
+        &self,
+        waiting: unleash_domain::InvocationId,
+        target: crate::ExecutionContinuation,
+    ) -> Result<unleash_protocol::EventCursor, StoreError> {
+        let config = self.config.clone();
+        self.execute_in_writer_tx(WriteCriticality::Critical, move |tx, now| {
+            crate::admission::request_checkpoint(tx, &config, now, waiting, &target)
+        })
+    }
+
+    /// Lie quatre observations durables à une continuation exacte, sans la libérer.
+    /// Le producteur interne doit réellement observer le host et le canal modèle.
+    /// # Errors
+    /// Refuse claim, référence absente, autre identité/fence ou rejeu divergent.
+    pub fn record_execution_checkpoint(
+        &self,
+        observation: crate::ExecutionCheckpointObservation,
+    ) -> Result<(), StoreError> {
+        self.execute_in_writer_tx(WriteCriticality::Critical, move |tx, now| {
+            crate::admission::record_checkpoint(tx, now, &observation)
+        })
+    }
+
+    /// Termine la tentative, neutralise sa lease et rend son unité atomiquement.
+    /// # Errors
+    /// Sans preuves persistées et toujours valides, conserve l'unité intégralement.
+    pub fn complete_execution_checkpoint(
+        &self,
+        reservation: unleash_domain::ReservationId,
+        reason: unleash_domain::WaitReason,
+    ) -> Result<unleash_protocol::EventCursor, StoreError> {
+        let config = self.config.clone();
+        self.execute_in_writer_tx(WriteCriticality::Critical, move |tx, now| {
+            crate::admission::complete_checkpoint(tx, &config, now, reservation, reason)
+        })
+    }
+
+    /// Remet en file une unité dont le checkpoint a été disposé dans cette incarnation.
+    /// # Errors
+    /// Refuse un terminal, une ancienne lignée ou une continuation encore active.
+    pub fn requeue_checkpointed_execution(
+        &self,
+        unit: crate::AdmissionUnit,
+        expected: unleash_domain::Revision,
+    ) -> Result<unleash_protocol::EventCursor, StoreError> {
+        let config = self.config.clone();
+        self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+            crate::admission::requeue(tx, &config, now, unit, expected)
+        })
+    }
+
     /// Libère une réservation de capacité et lève le gel de drainage si `occupation <= requested_limit`.
     ///
     /// # Errors
@@ -1258,6 +1691,57 @@ impl UnleashStore {
             })
     }
 
+    /// Publie une référence et rend sa poignée exacte pour le retrait du seul owner.
+    /// Le producteur fournit une identité de tentative distincte ; aucune référence
+    /// partageant seulement le hash ne sera retirée par cette poignée.
+    /// # Errors
+    /// Refuse octets, pin, génération ou lignée incohérents.
+    pub fn publish_owned_object_reference(
+        &self,
+        request: PublishObjectReferenceRequest,
+    ) -> Result<crate::objects::PublishedObjectReference, StoreError> {
+        let record = self.object_record(request.object_hash)?;
+        verify_object_file_before_publish(
+            &self.config,
+            &record.relative_path,
+            request.object_hash,
+        )?;
+        let ids = Arc::clone(&self.config.id_generator);
+        self.writer
+            .submit_immediate_blocking(WriteCriticality::Normal, false, move |tx, now| {
+                let daemon = read_daemon_state_tx(tx)?;
+                crate::objects::tx_publish_owned_reference(
+                    tx,
+                    ids.as_ref(),
+                    now,
+                    &request,
+                    daemon.authority_generation,
+                )
+            })
+    }
+
+    /// Retire uniquement la référence identifiée par la poignée de son producteur.
+    /// Ne supprime aucun octet et ne touche pas les autres références du même hash.
+    /// # Errors
+    /// Refuse une poignée d'ancienne lignée ou une erreur du writer.
+    pub fn retire_owned_object_reference(
+        &self,
+        handle: crate::objects::PublishedObjectReference,
+        reason: &str,
+    ) -> Result<usize, StoreError> {
+        let reason = reason.to_owned();
+        self.writer
+            .submit_immediate_blocking(WriteCriticality::Critical, false, move |tx, _| {
+                let daemon = read_daemon_state_tx(tx)?;
+                crate::objects::tx_retire_owned_reference(
+                    tx,
+                    &handle,
+                    daemon.authority_generation,
+                    &reason,
+                )
+            })
+    }
+
     /// Acquiert un pin de lecture sur un objet `live`.
     ///
     /// # Errors
@@ -1422,11 +1906,12 @@ impl UnleashStore {
         )
     }
 
-    /// Valide une sauvegarde existante (`ValidateBackup` : manifeste `complete`, `integrity_check`,
-    /// `foreign_key_check` et recalcul SHA-256 de chaque fichier d'objet).
+    /// Valide le manifeste `complete`, le schéma `SQLite` courant, l'intégrité de la base et le
+    /// SHA-256 de chaque fichier d'objet (`ValidateBackup`).
     ///
     /// # Errors
-    /// Retourne [`StoreError::RestoreIncomplete`] ou [`StoreError::EvidenceUnavailable`] en cas de défaut.
+    /// Retourne une erreur de schéma pour un snapshot incompatible, ou une erreur de stockage
+    /// ou de preuve si le contenu de la sauvegarde est incomplet ou altéré.
     pub fn validate_backup(
         backup_dir: &Path,
         config: &StoreConfig,
@@ -1452,8 +1937,8 @@ impl UnleashStore {
     /// Exécute le protocole offline conservateur de restauration (`RestoreBackup`).
     ///
     /// # Errors
-    /// Retourne [`StoreError::RestorationBlocked`] si un ancien exécuteur n'est pas neutralisé ou
-    /// [`StoreError::RestoreIncomplete`] si la sauvegarde est invalide.
+    /// Retourne une erreur de validation avant toute écriture si la sauvegarde est invalide,
+    /// ou [`StoreError::RestorationBlocked`] si un ancien exécuteur n'est pas neutralisé.
     #[expect(
         clippy::needless_pass_by_value,
         reason = "API publique de bascule offline : consomme RestoreBackupRequest et StoreConfig cible"
@@ -1749,7 +2234,7 @@ impl UnleashStore {
         })
     }
 
-    fn project_snapshot<T>(
+    pub(crate) fn project_snapshot<T>(
         &self,
         read: impl FnOnce(&Connection) -> Result<T, StoreError>,
     ) -> Result<SnapshotProjection<T>, StoreError> {
@@ -1794,6 +2279,66 @@ impl UnleashStore {
         self.project_snapshot(|conn| get_project_conn(conn, project_id))
     }
 
+    /// Lit un agent et le watermark de la même transaction lectrice.
+    ///
+    /// # Errors
+    /// Refuse un agent invisible, une portée incohérente ou une lecture indisponible.
+    pub fn get_agent_snapshot(
+        &self,
+        agent_id: AgentId,
+        project_id: Option<ProjectId>,
+        allowed_projects: Option<&HashSet<ProjectId>>,
+    ) -> Result<SnapshotProjection<crate::AgentProjection>, StoreError> {
+        self.project_snapshot(|conn| {
+            crate::agent_projection::get_agent_conn(conn, agent_id, project_id, allowed_projects)
+        })
+    }
+
+    /// Lit un run de la mission et son watermark dans une même transaction.
+    ///
+    /// # Errors
+    /// Refuse une portée invisible ou un manifeste attendu indisponible.
+    pub fn get_run_snapshot(
+        &self,
+        run: unleash_domain::RunId,
+        project: ProjectId,
+        allowed_projects: Option<&HashSet<ProjectId>>,
+    ) -> Result<SnapshotProjection<crate::WorkflowRunProjection>, StoreError> {
+        self.project_snapshot(|conn| {
+            crate::workflow_run_projection::get_run_conn(
+                conn,
+                self.config(),
+                run,
+                project,
+                allowed_projects,
+            )
+        })
+    }
+
+    /// Lit une invocation, une fenêtre de ses tentatives et leur watermark transactionnel.
+    ///
+    /// # Errors
+    /// Refuse une identité invisible, une fenêtre invalide ou une lecture indisponible.
+    pub fn get_invocation_snapshot(
+        &self,
+        invocation_id: unleash_domain::InvocationId,
+        project_id: Option<ProjectId>,
+        allowed_projects: Option<&HashSet<ProjectId>>,
+        after_attempt_ordinal: i64,
+        limit: u16,
+    ) -> Result<SnapshotProjection<crate::InvocationProjection>, StoreError> {
+        self.project_snapshot(|conn| {
+            crate::invocation_projection::get_invocation_conn(
+                conn,
+                invocation_id,
+                project_id,
+                allowed_projects,
+                after_attempt_ordinal,
+                limit,
+            )
+        })
+    }
+
     /// Lit réglages et watermark dans une seule transaction lectrice.
     ///
     /// # Errors
@@ -1815,7 +2360,13 @@ impl UnleashStore {
         &self,
         project_id: Option<ProjectId>,
     ) -> Result<SnapshotProjection<PolicySummary>, StoreError> {
-        self.project_snapshot(|conn| read_policy_summary_conn(conn, project_id))
+        self.project_snapshot(|conn| {
+            let now = self.config.clock.now_ms();
+            let mut summary = read_policy_summary_conn(conn, project_id)?;
+            summary.provider_probe_mandates =
+                crate::provider_probe_mandates::read_visible(conn, project_id, now)?;
+            Ok(summary)
+        })
     }
 
     /// Lit récupération et watermark dans une seule transaction lectrice.
@@ -1864,7 +2415,8 @@ impl UnleashStore {
         &self,
         project_id: Option<ProjectId>,
     ) -> Result<PolicySummary, StoreError> {
-        self.read_snapshot(|conn, _ctx| read_policy_summary_conn(conn, project_id))
+        self.read_policy_summary_snapshot(project_id)
+            .map(|snapshot| snapshot.value)
     }
 
     /// Lit une configuration AI-Guard par identifiant (`"default"`, etc.).

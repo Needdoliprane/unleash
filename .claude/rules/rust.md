@@ -77,6 +77,14 @@ Voir aussi [les règles de test](testing.md).
 - Doc de crate (`//!`) qui énonce responsabilité exclusive et dépendances admises ; doc (`///`) de chaque élément public avec erreurs et sûreté d'annulation. `cargo doc --no-deps` sans avertissement.
 - Fonctions courtes, modules par responsabilité, pas de code mort ni de code commenté. Les commentaires expliquent le pourquoi et citent l'ID de l'exigence (`REQ-…`, `INV-…`) quand le code réalise un contrat.
 
+## Exécution locale dans Docker
+
+Exécuter les compilations, tests, commandes `cargo`, `rustc`, `rustfmt`, Clippy, rustdoc et binaires de vérification dans le [banc partagé](../../tools/bench/README.md). Le renderer utilise le même banc. Depuis n’importe quel worktree, appeler le `tools/bench/bench.sh` du dépôt canonique avec le sélecteur `shared`. L’image de référence est `unleash-bench:1.94.1-bookworm-20261124` (Linux ARM64, toolchain Rust 1.94.1). Réutiliser ses volumes `/cargo-home` et `/cargo-target` et son magasin pnpm `/opt/pnpm-store`.
+
+Donner à chaque chantier un label de source distinct et transférer son commit exact. Grouper les contrôles d’un même SHA et du même profil pour garder les dépendances et les bibliothèques locales chaudes. Le banc sérialise la compilation jusqu’à la fin des tests et invalide les artefacts locaux lors d’un changement d’arbre. Vérifier le SHA et le terminal dans chaque journal. ROOT coordonne les changements du banc et constate la fin d’usage avant tout retrait.
+
+Le dépôt est sur SMB. Placer aussi les bases SQLite, sockets, PTY et dépôts Git de test dans l’espace temporaire du conteneur. Pour les validations propres à Darwin, utiliser un runner macOS dédié. Si l’environnement nécessaire est indisponible, consigner le contrôle comme non exécuté et poursuivre les contrôles indépendants.
+
 ## Commandes de vérification obligatoires
 
 Avant de déclarer une tâche Rust terminée, exécuter et lire la sortie de :

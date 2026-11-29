@@ -48,6 +48,8 @@ pub enum AggregateKind {
     Mission,
     /// Exécution de workflow (`workflow_runs`).
     WorkflowRun,
+    /// Tâche durable (`tasks`).
+    Task,
     /// Agent logique (`agents`).
     Agent,
     /// Invocation durable (`invocations`).
@@ -74,6 +76,20 @@ pub enum AggregateKind {
     RetentionPurge,
     /// Demande et job de sauvegarde (`backup_requests`, `backup_jobs`).
     BackupJob,
+    /// Préparation de probe de génération (`provider_probes`).
+    ProviderProbe,
+    /// Version immuable d'un profil fournisseur configuré.
+    ProviderProfile,
+    /// Contexte de préparation explicite d'un service fournisseur.
+    ProviderServiceLaunch,
+    /// Préparation d'allocation terminal humaine.
+    TerminalAllocation,
+    /// Contrôle courant d'un terminal enregistré, distinct de son lancement.
+    TerminalControl,
+    /// Intention de transfert, distincte de la révision effective du terminal.
+    TerminalControlIntent,
+    /// Durable input intention, independent of the controller revision.
+    TerminalInputIntent,
 }
 
 impl AggregateKind {
@@ -86,6 +102,7 @@ impl AggregateKind {
             Self::Goal => "goal",
             Self::Mission => "mission",
             Self::WorkflowRun | Self::GenericRun => "workflow_run",
+            Self::Task => "task",
             Self::Agent => "agent",
             Self::Invocation => "invocation",
             Self::Action => "action",
@@ -98,6 +115,13 @@ impl AggregateKind {
             Self::ApprovalResolution => "approval_resolution",
             Self::RetentionPurge => "retention_purge",
             Self::BackupJob => "backup_job",
+            Self::ProviderProbe => "provider_probe",
+            Self::ProviderProfile => "provider_profile",
+            Self::ProviderServiceLaunch => "provider_service_launch",
+            Self::TerminalAllocation => "terminal_allocation",
+            Self::TerminalControl => "terminal_control",
+            Self::TerminalControlIntent => "terminal_control_intent",
+            Self::TerminalInputIntent => "terminal_input_intent",
         }
     }
 }
@@ -105,6 +129,99 @@ impl AggregateKind {
 /// Mutation pure décidée par le domaine et exécutée atomiquement par [`CommitCommandRequest`].
 #[derive(Debug, Clone)]
 pub enum CommandMutation {
+    /// Seal or reference historical Release evidence without changing the original action.
+    AttestHistoricalTerminalRelease {
+        /// Reconciliation authority resolved by the authenticated daemon.
+        caller: CallerAuthority,
+        /// Optional prepared proof from an exact native inspection.
+        proof: Option<crate::PreparedObjectHandle>,
+    },
+    /// Prepare explicit native control retirement without stopping the resource.
+    PrepareTerminalRelease {
+        /// Transport-authenticated human authority.
+        caller: CallerAuthority,
+        /// Exact registered controller target, with no client-supplied evidence.
+        request: crate::terminal_allocations::terminal_release_types::TerminalReleaseRequest,
+    },
+    /// Accept a resize for the currently held terminal lease without contacting its host.
+    PrepareTerminalResize {
+        /// Actor and role of the authenticated human controller.
+        caller: CallerAuthority,
+        /// Requested dimensions and exact held control.
+        request: crate::terminal_allocations::terminal_renewal_types::TerminalResizeRequest,
+    },
+    /// Accept an exact input intention without retaining its raw bytes or performing I/O.
+    PrepareTerminalInput {
+        /// Identity and role resolved by the authenticated daemon connection.
+        caller: CallerAuthority,
+        /// Exact closed payload, distinct from any observed native receipt.
+        request: crate::terminal_allocations::terminal_input_types::TerminalInputRequest,
+    },
+    /// Prépare un transfert de contrôle sans contact host ni nouvelle lease held.
+    PrepareTerminalControl {
+        /// Autorité humaine dérivée de la session.
+        caller: CallerAuthority,
+        /// Les quatre champs fermés de la cible enregistrée.
+        request: crate::terminal_allocations::RegisteredTerminalControl,
+    },
+    /// Enregistre une version de configuration sans qualifier le fournisseur.
+    SetProviderProfile {
+        /// Autorité humaine dérivée de la session authentifiée.
+        caller: CallerAuthority,
+        /// Configuration et provenance déjà validées côté service.
+        preparation: Box<crate::ProviderProfilePreparation>,
+    },
+    /// Engage une observation de configuration locale, sans admission ni effet fournisseur.
+    ValidateProviderProfile {
+        /// Autorité administrative dérivée de la session authentifiée.
+        caller: CallerAuthority,
+        /// Observation réelle et objet publié avant la transaction.
+        preparation: Box<crate::ProviderValidationPreparation>,
+    },
+    /// Prépare un contexte réseau authentifié sans action, `ModelCall` ou réservation.
+    PrepareProviderProbeConnect {
+        /// Autorité issue de la session, sans délégation d'un payload client.
+        caller: CallerAuthority,
+        /// Résolution exacte, relue dans la transaction du nouveau reçu.
+        preparation: Box<crate::ProviderProbeConnectPreparation>,
+    },
+    /// Prépare l'inventaire passif authentifié, sans action, réseau ou réservation.
+    PrepareProviderProbeInventory {
+        /// Autorité de la session réelle.
+        caller: CallerAuthority,
+        /// Résolution exacte de la phase inventory, relue par le writer.
+        preparation: Box<crate::ProviderProbeInventoryPreparation>,
+    },
+    /// Prepare the effect context for an explicit managed service launch.
+    PrepareProviderServiceLaunch {
+        /// Human security authority resolved by the daemon.
+        caller: CallerAuthority,
+    },
+    /// Prépare un terminal sans action OS ni action broker préinsérée.
+    PrepareTerminalAllocation {
+        /// Identité égale à l'agrégat de commande.
+        terminal_id: unleash_domain::TerminalId,
+        /// Autorité authentifiée, pas un champ du payload.
+        caller: CallerAuthority,
+        /// Résolution serveur exacte.
+        preparation: crate::TerminalAllocationPreparation,
+    },
+    /// Prépare un probe authentifié, sans action, réseau ou réservation de capacité.
+    PrepareProviderProbe {
+        /// Identité stable égale à l'agrégat de commande.
+        probe_id: unleash_domain::ProviderProbeId,
+        /// Autorité dérivée de la connexion, jamais du payload client.
+        caller: CallerAuthority,
+        /// Références et bornes résolues côté service.
+        preparation: crate::ProviderProbePreparation,
+    },
+    /// Commits a configured generation probe after resolving its active mandate.
+    PrepareAuthenticatedProviderGeneration {
+        /// Authority derived from the authenticated session.
+        caller: CallerAuthority,
+        /// Resolved, immutable, verified context and its exact artifact references.
+        preparation: Box<crate::AuthenticatedGenerationPreparation>,
+    },
     /// Réserve une sauvegarde manuelle gérée, sans I/O filesystem.
     RequestBackup {
         /// Identité client stable égale à l'agrégat de l'enveloppe.
@@ -119,7 +236,7 @@ pub enum CommandMutation {
         /// Poids d'équité (1..=10).
         weight: i64,
     },
-    /// Crée un nouvel agent logique.
+    /// Crée un nouvel agent logique et sa session primaire.
     CreateAgent {
         /// Identifiant de l'agent.
         agent_id: AgentId,
@@ -134,6 +251,13 @@ pub enum CommandMutation {
         /// État initial.
         state: AgentState,
     },
+    /// Crée l'agent, sa session primaire et l'affectation résolue par le harness.
+    CreateAssignedAgent {
+        /// Autorité humaine du propriétaire de la mission.
+        caller: CallerAuthority,
+    },
+    /// Create an assigned agent from a sealed workflow task binding.
+    CreateAgentFromWorkflowTask(Box<crate::AgentWorkflowPreparation>),
     /// Crée un objectif.
     CreateGoal {
         /// Identifiant de l'objectif.
@@ -166,6 +290,8 @@ pub enum CommandMutation {
         /// État initial (`proposed` ou `ready`).
         state: MissionState,
     },
+    /// Crée une mission et retient le manifeste de sa portée initiale.
+    CreateScopedMission(Box<crate::PreparedMissionScope>),
     /// Met à jour l'état d'une mission (ex: `PauseMission`, `ResumeMission`, `CancelMission`).
     TransitionMission {
         /// Identifiant de mission.
@@ -192,6 +318,10 @@ pub enum CommandMutation {
         /// Hash du bundle effectif.
         effective_bundle_hash: Sha256Digest,
     },
+    /// Prépare le run et publie son plan effectif dans la transaction du reçu.
+    CreatePreparedWorkflowRun(Box<crate::PreparedRunPublication>),
+    /// Start a prepared workflow and commit its first activation and deadlines.
+    StartPreparedWorkflowRun(Box<crate::PreparedRunStart>),
     /// Fait transiter un `WorkflowRun` (`StartRun`, `PauseRun`, `ResumeRun`, `CancelRun`, etc.).
     TransitionWorkflowRun {
         /// Identifiant du run.
@@ -200,6 +330,15 @@ pub enum CommandMutation {
         target_state: unleash_domain::RunState,
         /// Horodatage de fin si terminal.
         ended_at_ms: Option<TimestampMs>,
+    },
+    /// Matérialise une étape et sa tâche depuis la décision du reducer.
+    ActivateWorkflowTask,
+    /// Affecte une tâche prête avec son plan interne et la met en file.
+    AssignTask {
+        /// Autorité authentifiée par le serveur.
+        caller: crate::CallerAuthority,
+        /// Affectation et bundle résolus par le harness.
+        preparation: crate::PreparedTaskAssignment,
     },
     /// Enregistre une nouvelle action durable préparée.
     CreateAction {
@@ -283,6 +422,21 @@ pub enum CommandMutation {
         /// Patch typé des paramètres.
         patch: SettingsPatch,
     },
+    /// Met à jour les réglages et des changements typés de configuration modèle dans le même commit.
+    SetSettingsWithModelConfiguration {
+        /// Portée des paramètres modifiés.
+        scope_kind: SettingsScopeKind,
+        /// Identifiant de portée.
+        scope_id: String,
+        /// Autorité authentifiée.
+        caller: CallerAuthority,
+        /// Autres réglages de la même modification.
+        patch: SettingsPatch,
+        /// Changement de préférence pour la référence exacte du skill.
+        binding: Option<Box<crate::ModelSelectionBindingChange>>,
+        /// Publication ou révocation d'une politique de modèle versionnée.
+        policy: Option<Box<crate::ModelPolicyVersionChange>>,
+    },
     /// Met à jour la politique d'isolation (`SetPolicy` : `standard` ou `strict`).
     SetPolicy {
         /// Portée de politique.
@@ -297,6 +451,23 @@ pub enum CommandMutation {
         reason: String,
         /// Autorité appelante.
         caller: CallerAuthority,
+    },
+    /// Voie `SetPolicy` avec émission ou révocation de permission fournisseur.
+    SetPolicyWithProviderProbeMandate {
+        /// Portée de politique authentifiée.
+        scope_kind: PolicyScopeKind,
+        /// Identité de portée canonique.
+        scope_id: String,
+        /// Mode d'isolation demandé.
+        isolation_mode: PolicyIsolationMode,
+        /// Version logique de politique.
+        policy_version: String,
+        /// Motif de la commande administrative.
+        reason: String,
+        /// Autorité issue de la session.
+        caller: CallerAuthority,
+        /// Permission fermée, sans exécution ni observation implicite.
+        mandate: crate::ProviderProbeMandateChange,
     },
     /// Configure l'intégration AI-Guard (`ConfigureGuard`).
     ConfigureGuard {
@@ -733,6 +904,83 @@ pub(crate) fn compute_validated_command_params(
     Ok((digest, retention_days))
 }
 
+struct CommandReplayRow {
+    receipt_id: String,
+    digest: String,
+    state: String,
+    response: Option<String>,
+    authority_generation: String,
+}
+
+impl CommandReplayRow {
+    fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            receipt_id: row.get(0)?,
+            digest: row.get(1)?,
+            state: row.get(2)?,
+            response: row.get(3)?,
+            authority_generation: row.get(4)?,
+        })
+    }
+}
+
+/// Classificateur unique de rejeu : contrôle d'autorité avant lookup et digest wire.
+/// Une clé F012 historique reste occupée et produit un conflit, jamais un miss ou
+/// un reçu réactivé. Les autres ports gardent leurs préconditions métier existantes.
+pub(crate) fn classify_command_replay(
+    conn: &Connection,
+    daemon: &DaemonStateRow,
+    actor: &ActorId,
+    envelope: &CommandEnvelope,
+    digest: Sha256Digest,
+) -> Result<Option<CommandReceipt>, StoreError> {
+    if envelope.authority_generation != daemon.authority_generation {
+        return Err(StoreError::StaleAuthorityGeneration {
+            expected: daemon.authority_generation,
+            actual: envelope.authority_generation,
+            command_id: Some(envelope.command_id),
+        });
+    }
+    let existing = conn.query_row(
+        "SELECT receipt_id,command_digest,response_state,response_json,authority_generation FROM command_receipts WHERE actor_id=?1 AND command_id=?2",
+        rusqlite::params![actor.as_str(),envelope.command_id.to_string()],
+        CommandReplayRow::read,
+    ).optional()?;
+    let Some(row) = existing else {
+        return Ok(None);
+    };
+    let lineage_bound = matches!(
+        envelope.command_type.as_str(),
+        "SetProviderProfile"
+            | "TestProviderProfile"
+            | "ResizeTerminal"
+            | "ReconcileProcess"
+            | crate::workflow_activation::COMMAND
+            | crate::workflow_run_start::COMMAND
+            | crate::task_assignment::COMMAND
+    ) || (envelope.command_type == "AcquireTerminal"
+        && envelope.payload.contains_key("terminal_id"))
+        || (envelope.command_type == crate::agent_creation::COMMAND
+            && envelope.payload.contains_key("task_id"));
+    let historical_command =
+        lineage_bound && row.authority_generation != daemon.authority_generation.to_string();
+    if historical_command || row.digest != digest.as_prefixed_str() {
+        return Err(StoreError::IdempotencyConflict {
+            command_id: envelope.command_id,
+        });
+    }
+    if row.state == "tombstone" {
+        return Err(StoreError::IdempotencyWindowExpired {
+            command_id: envelope.command_id,
+            receipt_id: row.receipt_id.parse()?,
+        });
+    }
+    let receipt: CommandReceipt = serde_json::from_str(&row.response.ok_or_else(|| {
+        StoreError::InvariantViolation("reçu full sans response_json".to_owned())
+    })?)?;
+    Ok(Some(receipt))
+}
+
 /// Exécute l'algorithme transactionnel complet `CommitCommand` dans `BEGIN IMMEDIATE` (REQ-PERSIST-001/004).
 #[expect(
     clippy::too_many_lines,
@@ -758,39 +1006,33 @@ pub(crate) fn tx_commit_command(
         });
     }
     crate::backup_requests::validate_request_backup_envelope(req)?;
+    let local_validation = crate::provider_profile_validation::validate_identity(req)?;
+    let connect = crate::provider_probe_connect::validate_identity(req)?;
+    if !local_validation && !connect {
+        crate::provider_probes::validate_command(tx, req)?;
+    }
+    crate::provider_profiles::validate_identity(req)?;
+    crate::provider_service_launch::validate_command(req)?;
+    crate::workflow_activation::validate_identity(req)?;
+    crate::task_assignment::validate_identity(req)?;
+    crate::agent_creation::validate_identity(req)?;
+    crate::agent_from_task::validate_identity(req)?;
+    crate::workflow_run_creation::validate_identity(req)?;
+    crate::workflow_run_start::validate_identity(req)?;
+    crate::mission_scope::validate_identity(req)?;
+    crate::terminal_allocations::validate_command(tx, req)?;
 
     // Étape 2 : Rechercher `(actor_id, command_id)` dans `command_receipts`
     let actor_str = req.actor_id.as_str();
     let cmd_str = req.envelope.command_id.to_string();
-    let existing: Option<(String, String, String, Option<String>)> = tx
-        .query_row(
-            "SELECT receipt_id, command_digest, response_state, response_json
-             FROM command_receipts WHERE actor_id = ?1 AND command_id = ?2",
-            rusqlite::params![actor_str, cmd_str],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )
-        .optional()
-        .map_err(StoreError::from_rusqlite)?;
-
-    if let Some((rcpt_id_str, stored_digest, resp_state, resp_json)) = existing {
-        if stored_digest != command_digest.as_prefixed_str() {
-            return Err(StoreError::IdempotencyConflict {
-                command_id: req.envelope.command_id,
-            });
-        }
-        if resp_state == "tombstone" {
-            let receipt_id = rcpt_id_str.parse::<ReceiptId>()?;
-            return Err(StoreError::IdempotencyWindowExpired {
-                command_id: req.envelope.command_id,
-                receipt_id,
-            });
-        }
-        let json_str = resp_json.ok_or_else(|| {
-            StoreError::InvariantViolation("reçu full sans response_json".to_owned())
-        })?;
-        let receipt: CommandReceipt = serde_json::from_str(&json_str)?;
+    if let Some(receipt) =
+        classify_command_replay(tx, &daemon, &req.actor_id, &req.envelope, command_digest)?
+    {
         return Ok(CommitOutcome::IdempotentReplay(receipt));
     }
+    crate::provider_profiles::validate_new_command(req)?;
+    crate::provider_profile_validation::validate_new_command(req)?;
+    crate::provider_probe_connect::validate_new_command(req)?;
 
     // Mode `read_only_recovery` refuse les nouvelles écritures métier ordinaires tout en
     // autorisant les opérations d'urgence / réconciliation / arrêt / purge.
@@ -1010,11 +1252,109 @@ pub(crate) fn tx_commit_command(
     } else {
         None
     };
-    let effective_receipt_state = if purge_id.is_some() || reserved_backup.is_some() {
+    let prepared_probe = match &req.mutation {
+        CommandMutation::PrepareProviderProbe { probe_id, .. } => Some(*probe_id),
+        CommandMutation::PrepareProviderProbeConnect { .. }
+        | CommandMutation::PrepareProviderProbeInventory { .. }
+        | CommandMutation::PrepareAuthenticatedProviderGeneration { .. } => Some(
+            unleash_domain::ProviderProbeId::from_uuid(req.envelope.aggregate_id),
+        ),
+        _ => None,
+    };
+    let effective_receipt_state = if purge_id.is_some()
+        || reserved_backup.is_some()
+        || prepared_probe.is_some()
+        || matches!(req.mutation, CommandMutation::SetProviderProfile { .. })
+        || matches!(
+            req.mutation,
+            CommandMutation::PrepareTerminalAllocation { .. }
+                | CommandMutation::PrepareTerminalControl { .. }
+                | CommandMutation::PrepareTerminalInput { .. }
+                | CommandMutation::PrepareTerminalResize { .. }
+                | CommandMutation::PrepareTerminalRelease { .. }
+        ) {
         ReceiptState::Accepted
     } else {
         req.receipt_state
     };
+    let control_result = if matches!(req.mutation, CommandMutation::PrepareTerminalControl { .. }) {
+        let sql = "SELECT action_id FROM terminal_control_intents WHERE receipt_id=?1 AND actor_id=?2 AND command_id=?3 UNION ALL SELECT action_id FROM terminal_renewal_intents WHERE receipt_id=?1 AND actor_id=?2 AND command_id=?3";
+        let mut query = tx.prepare(sql)?;
+        let actions = query
+            .query_map(
+                rusqlite::params![receipt_id.to_string(), actor_str, cmd_str],
+                |row| row.get::<_, String>(0),
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        let [action] = actions.as_slice() else {
+            return Err(StoreError::InvalidArgument {
+                reason: None,
+                message: "registered acquisition must have one exact intention".into(),
+            });
+        };
+        Some(format!("terminal-control:{action}"))
+    } else {
+        None
+    };
+    let input_result = if matches!(req.mutation, CommandMutation::PrepareTerminalInput { .. }) {
+        let action: String = tx.query_row(
+            "SELECT action_id FROM terminal_input_intents WHERE receipt_id=?1 AND actor_id=?2 AND command_id=?3",
+            rusqlite::params![receipt_id.to_string(), actor_str, cmd_str],
+            |row| row.get(0),
+        )?;
+        Some(format!("terminal-input:{action}"))
+    } else {
+        None
+    };
+    let release_result = if matches!(req.mutation, CommandMutation::PrepareTerminalRelease { .. }) {
+        let action: String = tx.query_row(
+            "SELECT action_id FROM terminal_release_intents WHERE receipt_id=?1 AND actor_id=?2 AND command_id=?3",
+            rusqlite::params![receipt_id.to_string(), actor_str, cmd_str], |row| row.get(0),
+        )?;
+        Some(format!("terminal-release:{action}"))
+    } else {
+        None
+    };
+    let service_launch_result = matches!(
+        req.mutation,
+        CommandMutation::PrepareProviderServiceLaunch { .. }
+    )
+    .then(|| format!("provider-service-launch:{}", req.envelope.aggregate_id));
+    // Une commande composée ne porte qu'une référence de résultat : elle désigne la préférence
+    // de skill, comme une préférence seule, car sa résolution contrôle ce reçu. La version de
+    // politique publiée dans la même commande reste désignée par son propre reçu dans l'historique.
+    let (model_selection_result, model_policy_result) =
+        if let CommandMutation::SetSettingsWithModelConfiguration {
+            scope_kind,
+            scope_id,
+            binding,
+            policy,
+            ..
+        } = &req.mutation
+        {
+            match (binding.is_some(), policy.is_some()) {
+                (true, _) => (
+                    Some(crate::model_selection_bindings::result_ref_tx(
+                        tx,
+                        *scope_kind,
+                        scope_id,
+                        receipt_id,
+                    )?),
+                    None,
+                ),
+                (false, true) => (
+                    None,
+                    Some(crate::model_policy_versions::result_ref_tx(
+                        tx,
+                        (*scope_kind, scope_id),
+                        receipt_id,
+                    )?),
+                ),
+                (false, false) => (None, None),
+            }
+        } else {
+            (None, None)
+        };
     let receipt = CommandReceipt {
         receipt_id,
         command_id: req.envelope.command_id,
@@ -1030,6 +1370,33 @@ pub(crate) fn tx_commit_command(
         result_ref: purge_id
             .map(|id| format!("retention-purge:{id}"))
             .or_else(|| reserved_backup.map(|id| format!("backup:{id}")))
+            .or_else(|| prepared_probe.map(|id| format!("provider-probe:{id}")))
+            .or(service_launch_result)
+            .or(model_selection_result)
+            .or(model_policy_result)
+            .or(release_result)
+            .or_else(|| {
+                if matches!(req.mutation, CommandMutation::SetProviderProfile { .. }) {
+                    Some(format!(
+                        "provider-profile:{}:{}",
+                        req.envelope.aggregate_id,
+                        new_rev.as_u64()
+                    ))
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                if let CommandMutation::PrepareTerminalAllocation { terminal_id, .. } =
+                    &req.mutation
+                {
+                    Some(format!("terminal-allocation:{terminal_id}"))
+                } else {
+                    None
+                }
+            })
+            .or(control_result)
+            .or(input_result)
             .or_else(|| req.result_ref.clone()),
     };
     let receipt_json = serde_json::to_string(&receipt)?;
@@ -1086,6 +1453,43 @@ pub(crate) fn tx_commit_command(
     cutpoints.hit(StoreCutpoint::C1BeforeCommandCommit)?;
 
     Ok(CommitOutcome::Committed(receipt))
+}
+
+pub(crate) struct NewAgent {
+    pub agent_id: AgentId,
+    pub level: AgentLevel,
+    pub organization_parent_id: Option<AgentId>,
+    pub created_by_agent_id: Option<AgentId>,
+    pub project_id: Option<ProjectId>,
+    pub state: AgentState,
+}
+
+pub(crate) fn insert_agent_and_session(
+    tx: &Transaction<'_>,
+    config: &StoreConfig,
+    now: TimestampMs,
+    identity: &NewAgent,
+) -> Result<unleash_domain::SessionId, StoreError> {
+    let agent = identity.agent_id.to_string();
+    tx.execute(
+        "INSERT INTO agents (agent_id, level, organization_parent_id, created_by_agent_id, project_id, state, revision)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1)",
+        rusqlite::params![
+            agent,
+            identity.level.to_string(),
+            identity.organization_parent_id.map(|a| a.to_string()),
+            identity.created_by_agent_id.map(|a| a.to_string()),
+            identity.project_id.map(|p| p.to_string()),
+            identity.state.to_string(),
+        ],
+    )?;
+    let session = config.id_generator.new_session_id();
+    tx.execute(
+        "INSERT INTO sessions (session_id, agent_id, revision, state, created_at_ms)
+         VALUES (?1, ?2, 0, 'open', ?3)",
+        rusqlite::params![session.to_string(), agent, now.as_i64()],
+    )?;
+    Ok(session)
 }
 
 pub(crate) fn ensure_scope_not_frozen_tx(
@@ -1152,6 +1556,153 @@ pub(crate) fn ensure_scope_not_frozen_tx(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct NewMission<'a> {
+    pub mission_id: MissionId,
+    pub goal_id: Option<GoalId>,
+    pub project_id: ProjectId,
+    pub owner_principal_id: Option<&'a str>,
+    pub owner_agent_id: Option<AgentId>,
+    pub completion_policy: CompletionPolicy,
+    pub state: MissionState,
+    pub expected_revision: Revision,
+    pub command_id: CommandId,
+}
+
+pub(crate) fn insert_mission(
+    tx: &Transaction<'_>,
+    input: NewMission<'_>,
+) -> Result<Revision, StoreError> {
+    let NewMission {
+        mission_id,
+        goal_id,
+        project_id,
+        owner_principal_id,
+        owner_agent_id,
+        completion_policy,
+        state,
+        expected_revision: expected_rev,
+        command_id: cmd_id,
+    } = input;
+    ensure_creation_rev(expected_rev, cmd_id)?;
+    let exists: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM missions WHERE mission_id = ?1",
+            [mission_id.to_string()],
+            |r| r.get(0),
+        )
+        .map_err(StoreError::from_rusqlite)?;
+    if exists > 0 {
+        return Err(StoreError::RevisionConflict {
+            current_revision: Revision::new(1),
+            expected_revision: expected_rev,
+            command_id: Some(cmd_id),
+        });
+    }
+    let owner_kind = if owner_principal_id.is_some() {
+        "user"
+    } else {
+        "agent"
+    };
+    tx.execute(
+        "INSERT INTO missions (mission_id, goal_id, project_id, owner_kind, owner_user_id, owner_agent_id, completion_policy, leader_agent_id, worktree_id, state, revision)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, NULL, ?8, 1)",
+        rusqlite::params![
+            mission_id.to_string(),
+            goal_id.map(|g| g.to_string()),
+            project_id.to_string(),
+            owner_kind,
+            owner_principal_id,
+            owner_agent_id.map(|a| a.to_string()),
+            completion_policy.to_string(),
+            state.to_string()
+        ],
+    )
+    .map_err(StoreError::from_rusqlite)?;
+    Ok(Revision::new(1))
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct NewWorkflowRun<'a> {
+    pub run_id: RunId,
+    pub mission_id: MissionId,
+    pub workflow_version_id: &'a str,
+    pub purpose: &'a str,
+    pub candidate_ref: Option<&'a str>,
+    pub predecessor_run_id: Option<RunId>,
+    pub selection_reason: &'a str,
+    pub effective_bundle_hash: Sha256Digest,
+    pub expected_revision: Revision,
+    pub command_id: CommandId,
+    pub now: TimestampMs,
+}
+
+pub(crate) fn insert_workflow_run(
+    tx: &Transaction<'_>,
+    input: NewWorkflowRun<'_>,
+) -> Result<Revision, StoreError> {
+    let NewWorkflowRun {
+        run_id,
+        mission_id,
+        workflow_version_id,
+        purpose,
+        candidate_ref,
+        predecessor_run_id,
+        selection_reason,
+        effective_bundle_hash,
+        expected_revision: expected_rev,
+        command_id: cmd_id,
+        now: now_ms,
+    } = input;
+    ensure_creation_rev(expected_rev, cmd_id)?;
+    if let Some(pred) = predecessor_run_id {
+        let pred_state_str: Option<String> = tx
+            .query_row(
+                "SELECT state FROM workflow_runs WHERE run_id = ?1",
+                [pred.to_string()],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(StoreError::from_rusqlite)?;
+        let Some(ps) = pred_state_str else {
+            return Err(StoreError::NotFound(format!("run prédécesseur {pred}")));
+        };
+        let pred_state = parse_run_state(&ps)?;
+        if !pred_state.is_terminal() {
+            return Err(StoreError::PredecessorNotTerminal { state: ps });
+        }
+        let succ_cnt: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM workflow_runs WHERE predecessor_run_id = ?1",
+                [pred.to_string()],
+                |r| r.get(0),
+            )
+            .map_err(StoreError::from_rusqlite)?;
+        if succ_cnt > 0 {
+            return Err(StoreError::SuccessorExists);
+        }
+    }
+    tx.execute(
+        "INSERT INTO workflow_runs
+         (run_id, mission_id, workflow_version_id, purpose, candidate_ref, predecessor_run_id,
+          selection_reason, selected_via_alias, effective_bundle_hash, state, revision, started_at_ms, ended_at_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, 'prepared', 1, ?9, NULL)",
+        rusqlite::params![
+            run_id.to_string(),
+            mission_id.to_string(),
+            workflow_version_id,
+            purpose,
+            candidate_ref,
+            predecessor_run_id.map(|r| r.to_string()),
+            selection_reason,
+            effective_bundle_hash.as_prefixed_str(),
+            now_ms.as_i64()
+        ],
+    )
+    .map_err(StoreError::from_rusqlite)?;
+    Ok(Revision::new(1))
+}
+
 #[expect(
     clippy::too_many_lines,
     clippy::too_many_arguments,
@@ -1172,6 +1723,212 @@ fn apply_command_mutation(
 ) -> Result<Revision, StoreError> {
     let exp_i64 = i64::try_from(expected_rev.as_u64()).unwrap_or(0);
     match mutation {
+        CommandMutation::AttestHistoricalTerminalRelease { caller, proof } => {
+            use crate::terminal_allocations::terminal_release_history::route::{
+                self, HistoryCommand,
+            };
+            route::commit_tx(
+                tx,
+                config,
+                daemon,
+                now_ms,
+                &HistoryCommand {
+                    caller,
+                    envelope,
+                    proof: proof.as_ref(),
+                },
+                generated_events,
+            )
+        }
+        CommandMutation::PrepareTerminalRelease { request, .. } => {
+            crate::terminal_allocations::terminal_release::prepare_tx(
+                tx,
+                config,
+                daemon,
+                now_ms,
+                &crate::terminal_allocations::terminal_release::ReleaseCommand {
+                    actor: actor_id,
+                    envelope,
+                    request,
+                    receipt: receipt_id,
+                },
+                generated_events,
+            )
+        }
+        CommandMutation::PrepareTerminalResize { caller, request } => {
+            crate::terminal_allocations::terminal_renewal::prepare_resize_tx(
+                tx,
+                config,
+                daemon,
+                now_ms,
+                &crate::terminal_allocations::terminal_renewal::ResizeCommand {
+                    envelope,
+                    caller,
+                    request,
+                    receipt: receipt_id,
+                },
+                generated_events,
+            )
+        }
+        CommandMutation::PrepareTerminalInput { request, .. } => {
+            crate::terminal_allocations::terminal_input_writer::prepare_tx(
+                tx,
+                config,
+                daemon,
+                now_ms,
+                &crate::terminal_allocations::terminal_input_writer::InputCommand {
+                    actor_id,
+                    envelope,
+                    request,
+                    receipt_id,
+                },
+                generated_events,
+            )
+        }
+        CommandMutation::PrepareTerminalControl { request, caller } => {
+            crate::terminal_allocations::terminal_renewal::prepare_registered_tx(
+                tx,
+                config,
+                daemon,
+                now_ms,
+                &crate::terminal_allocations::terminal_renewal::RegisteredCommand {
+                    request,
+                    receipt: receipt_id,
+                    command: cmd_id,
+                    actor: actor_id,
+                    caller,
+                    project: envelope.project_id,
+                    expected: expected_rev,
+                },
+                generated_events,
+            )
+        }
+        CommandMutation::SetProviderProfile { preparation, .. } => {
+            crate::provider_profiles::set_tx(
+                tx,
+                config,
+                daemon,
+                now_ms,
+                crate::provider_profiles::ProfileCommand {
+                    envelope,
+                    actor_id,
+                    preparation,
+                },
+                receipt_id,
+                generated_events,
+            )
+        }
+        CommandMutation::ValidateProviderProfile {
+            caller,
+            preparation,
+        } => crate::provider_profile_validation::commit_tx(
+            tx,
+            config,
+            daemon,
+            now_ms,
+            crate::provider_profile_validation::ValidationCommand {
+                envelope,
+                caller,
+                preparation,
+            },
+            receipt_id,
+            generated_events,
+        ),
+        CommandMutation::PrepareProviderProbeConnect {
+            caller,
+            preparation,
+        } => crate::provider_probe_connect::commit_tx(
+            tx,
+            config,
+            daemon,
+            now_ms,
+            &crate::provider_probe_connect::ConnectCommand {
+                envelope,
+                caller,
+                preparation,
+                phase: crate::provider_probe_connect::TransportPhase::Connect,
+            },
+            receipt_id,
+            generated_events,
+        ),
+        CommandMutation::PrepareProviderProbeInventory {
+            caller,
+            preparation,
+        } => crate::provider_probe_connect::commit_tx(
+            tx,
+            config,
+            daemon,
+            now_ms,
+            &crate::provider_probe_connect::ConnectCommand {
+                envelope,
+                caller,
+                preparation: &preparation.inner,
+                phase: crate::provider_probe_connect::TransportPhase::Inventory,
+            },
+            receipt_id,
+            generated_events,
+        ),
+        CommandMutation::PrepareProviderServiceLaunch { caller } => {
+            crate::provider_service_launch::commit_tx(
+                tx,
+                config,
+                daemon,
+                now_ms,
+                envelope,
+                caller,
+                receipt_id,
+                generated_events,
+            )
+        }
+        CommandMutation::PrepareTerminalAllocation {
+            terminal_id,
+            preparation,
+            ..
+        } => crate::terminal_allocations::prepare_tx(
+            tx,
+            config,
+            daemon,
+            now_ms,
+            *terminal_id,
+            receipt_id,
+            actor_id,
+            envelope.project_id,
+            preparation,
+            generated_events,
+        ),
+        CommandMutation::PrepareProviderProbe {
+            probe_id,
+            preparation,
+            ..
+        } => crate::provider_probes::prepare_tx(
+            tx,
+            config,
+            daemon,
+            now_ms,
+            *probe_id,
+            receipt_id,
+            actor_id,
+            envelope.project_id,
+            preparation,
+            None,
+            generated_events,
+        ),
+        CommandMutation::PrepareAuthenticatedProviderGeneration {
+            caller,
+            preparation,
+        } => crate::provider_probe_generation::commit_tx(
+            tx,
+            config,
+            daemon,
+            now_ms,
+            &crate::provider_probe_generation::GenerationCommit {
+                command: envelope,
+                caller,
+                receipt: receipt_id,
+                preparation,
+            },
+            generated_events,
+        ),
         CommandMutation::RequestBackup { backup_id } => crate::backup_requests::reserve_backup_tx(
             tx,
             config,
@@ -1219,20 +1976,36 @@ fn apply_command_mutation(
             state,
         } => {
             ensure_creation_rev(expected_rev, cmd_id)?;
-            tx.execute(
-                "INSERT INTO agents (agent_id, level, organization_parent_id, created_by_agent_id, project_id, state, revision)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1)",
-                rusqlite::params![
-                    agent_id.to_string(),
-                    level.to_string(),
-                    organization_parent_id.map(|a| a.to_string()),
-                    created_by_agent_id.map(|a| a.to_string()),
-                    project_id.map(|p| p.to_string()),
-                    state.to_string()
-                ],
-            )
-            .map_err(StoreError::from_rusqlite)?;
+            insert_agent_and_session(
+                tx,
+                config,
+                now_ms,
+                &NewAgent {
+                    agent_id: *agent_id,
+                    level: *level,
+                    organization_parent_id: *organization_parent_id,
+                    created_by_agent_id: *created_by_agent_id,
+                    project_id: *project_id,
+                    state: *state,
+                },
+            )?;
             Ok(Revision::new(1))
+        }
+        CommandMutation::CreateAssignedAgent { caller } => crate::agent_creation::commit_tx(
+            tx,
+            (config, daemon, now_ms),
+            envelope,
+            caller,
+            generated_events,
+        ),
+        CommandMutation::CreateAgentFromWorkflowTask(prepared) => {
+            crate::agent_from_task::commit_tx(
+                tx,
+                (config, daemon, now_ms),
+                envelope,
+                prepared,
+                generated_events,
+            )
         }
         CommandMutation::CreateGoal {
             goal_id,
@@ -1273,44 +2046,27 @@ fn apply_command_mutation(
             owner_agent_id,
             completion_policy,
             state,
-        } => {
-            ensure_creation_rev(expected_rev, cmd_id)?;
-            let exists: i64 = tx
-                .query_row(
-                    "SELECT COUNT(*) FROM missions WHERE mission_id = ?1",
-                    [mission_id.to_string()],
-                    |r| r.get(0),
-                )
-                .map_err(StoreError::from_rusqlite)?;
-            if exists > 0 {
-                return Err(StoreError::RevisionConflict {
-                    current_revision: Revision::new(1),
-                    expected_revision: expected_rev,
-                    command_id: Some(cmd_id),
-                });
-            }
-            let owner_kind = if owner_principal_id.is_some() {
-                "user"
-            } else {
-                "agent"
-            };
-            tx.execute(
-                "INSERT INTO missions (mission_id, goal_id, project_id, owner_kind, owner_user_id, owner_agent_id, completion_policy, leader_agent_id, worktree_id, state, revision)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, NULL, ?8, 1)",
-                rusqlite::params![
-                    mission_id.to_string(),
-                    goal_id.map(|g| g.to_string()),
-                    project_id.to_string(),
-                    owner_kind,
-                    owner_principal_id,
-                    owner_agent_id.map(|a| a.to_string()),
-                    completion_policy.to_string(),
-                    state.to_string()
-                ],
-            )
-            .map_err(StoreError::from_rusqlite)?;
-            Ok(Revision::new(1))
-        }
+        } => insert_mission(
+            tx,
+            NewMission {
+                mission_id: *mission_id,
+                goal_id: *goal_id,
+                project_id: *project_id,
+                owner_principal_id: owner_principal_id.as_deref(),
+                owner_agent_id: *owner_agent_id,
+                completion_policy: *completion_policy,
+                state: *state,
+                expected_revision: expected_rev,
+                command_id: cmd_id,
+            },
+        ),
+        CommandMutation::CreateScopedMission(publication) => crate::mission_scope::commit_tx(
+            tx,
+            (config, daemon, now_ms),
+            envelope,
+            actor_id,
+            publication,
+        ),
         CommandMutation::TransitionMission {
             mission_id,
             target_state,
@@ -1350,55 +2106,38 @@ fn apply_command_mutation(
             predecessor_run_id,
             selection_reason,
             effective_bundle_hash,
-        } => {
-            ensure_creation_rev(expected_rev, cmd_id)?;
-            if let Some(pred) = predecessor_run_id {
-                let pred_state_str: Option<String> = tx
-                    .query_row(
-                        "SELECT state FROM workflow_runs WHERE run_id = ?1",
-                        [pred.to_string()],
-                        |r| r.get(0),
-                    )
-                    .optional()
-                    .map_err(StoreError::from_rusqlite)?;
-                let Some(ps) = pred_state_str else {
-                    return Err(StoreError::NotFound(format!("run prédécesseur {pred}")));
-                };
-                let pred_state = parse_run_state(&ps)?;
-                if !pred_state.is_terminal() {
-                    return Err(StoreError::PredecessorNotTerminal { state: ps });
-                }
-                let succ_cnt: i64 = tx
-                    .query_row(
-                        "SELECT COUNT(*) FROM workflow_runs WHERE predecessor_run_id = ?1",
-                        [pred.to_string()],
-                        |r| r.get(0),
-                    )
-                    .map_err(StoreError::from_rusqlite)?;
-                if succ_cnt > 0 {
-                    return Err(StoreError::SuccessorExists);
-                }
-            }
-            tx.execute(
-                "INSERT INTO workflow_runs
-                 (run_id, mission_id, workflow_version_id, purpose, candidate_ref, predecessor_run_id,
-                  selection_reason, selected_via_alias, effective_bundle_hash, state, revision, started_at_ms, ended_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, 'prepared', 1, ?9, NULL)",
-                rusqlite::params![
-                    run_id.to_string(),
-                    mission_id.to_string(),
-                    workflow_version_id,
-                    purpose,
-                    candidate_ref,
-                    predecessor_run_id.map(|r| r.to_string()),
-                    selection_reason,
-                    effective_bundle_hash.as_prefixed_str(),
-                    now_ms.as_i64()
-                ],
+        } => insert_workflow_run(
+            tx,
+            NewWorkflowRun {
+                run_id: *run_id,
+                mission_id: *mission_id,
+                workflow_version_id,
+                purpose,
+                candidate_ref: candidate_ref.as_deref(),
+                predecessor_run_id: *predecessor_run_id,
+                selection_reason,
+                effective_bundle_hash: *effective_bundle_hash,
+                expected_revision: expected_rev,
+                command_id: cmd_id,
+                now: now_ms,
+            },
+        ),
+        CommandMutation::CreatePreparedWorkflowRun(publication) => {
+            crate::workflow_run_creation::commit_tx(
+                tx,
+                (config, daemon, now_ms),
+                envelope,
+                publication,
+                generated_events,
             )
-            .map_err(StoreError::from_rusqlite)?;
-            Ok(Revision::new(1))
         }
+        CommandMutation::StartPreparedWorkflowRun(start) => crate::workflow_run_start::commit_tx(
+            tx,
+            (config, daemon, now_ms),
+            envelope,
+            start,
+            generated_events,
+        ),
         CommandMutation::TransitionWorkflowRun {
             run_id,
             target_state,
@@ -1436,6 +2175,22 @@ fn apply_command_mutation(
             .map_err(StoreError::from_rusqlite)?;
             Ok(Revision::new(u64::try_from(next_rev).unwrap_or(1)))
         }
+        CommandMutation::ActivateWorkflowTask => {
+            crate::workflow_activation::activate_tx(tx, daemon, envelope, generated_events)
+        }
+        CommandMutation::AssignTask {
+            caller,
+            preparation,
+        } => crate::task_assignment::queue_tx(
+            tx,
+            (config, daemon, now_ms),
+            &crate::task_assignment::AssignmentCommand {
+                envelope,
+                caller,
+                preparation,
+            },
+            generated_events,
+        ),
         CommandMutation::CreateAction {
             action_id,
             origin_kind,
@@ -1626,6 +2381,13 @@ fn apply_command_mutation(
             scope_id,
             caller,
             patch,
+        }
+        | CommandMutation::SetSettingsWithModelConfiguration {
+            scope_kind,
+            scope_id,
+            caller,
+            patch,
+            ..
         } => {
             let project_id = if *scope_kind == SettingsScopeKind::Project {
                 Some(scope_id.parse::<ProjectId>()?)
@@ -1647,7 +2409,48 @@ fn apply_command_mutation(
                 scope_id,
                 caller,
                 patch,
+                config.id_generator.as_ref(),
             )?;
+            if let CommandMutation::SetSettingsWithModelConfiguration {
+                binding, policy, ..
+            } = mutation
+            {
+                if binding.is_none() && policy.is_none() {
+                    return Err(StoreError::InvariantViolation(
+                        "model configuration command carries no change".to_owned(),
+                    ));
+                }
+                if &caller.actor_id != actor_id || envelope.command_type != "SetSettings" {
+                    return Err(StoreError::InvariantViolation(
+                        "model configuration command identity diverges".to_owned(),
+                    ));
+                }
+                if let Some(binding) = binding {
+                    crate::model_selection_bindings::append_tx(
+                        tx,
+                        (*scope_kind, scope_id),
+                        crate::model_selection_bindings::BindingEdit {
+                            command: envelope,
+                            actor: actor_id,
+                            receipt_id,
+                        },
+                        binding,
+                        config.id_generator.as_ref(),
+                    )?;
+                }
+                if let Some(policy) = policy {
+                    crate::model_policy_versions::append_tx(
+                        tx,
+                        (*scope_kind, scope_id),
+                        crate::model_policy_versions::PolicyEdit {
+                            command: envelope,
+                            caller,
+                            receipt_id,
+                        },
+                        policy,
+                    )?;
+                }
+            }
             let mut payload = Map::new();
             payload.insert(
                 "scope_kind".to_owned(),
@@ -1707,6 +2510,57 @@ fn apply_command_mutation(
                 payload,
                 sensitivity: Sensitivity::Project,
                 outbox_destinations: vec![],
+            });
+            Ok(new_rev)
+        }
+        CommandMutation::SetPolicyWithProviderProbeMandate {
+            scope_kind,
+            scope_id,
+            isolation_mode,
+            policy_version,
+            reason,
+            caller,
+            mandate,
+        } => {
+            let (new_rev, audit) = crate::provider_probe_mandates::apply_policy_change_tx(
+                tx,
+                &crate::provider_probe_mandates::PolicyMandateCommand {
+                    daemon,
+                    envelope,
+                    actor_id,
+                    caller,
+                    receipt_id,
+                    now: now_ms,
+                    scope_kind: *scope_kind,
+                    scope_id,
+                    isolation_mode: *isolation_mode,
+                    policy_version,
+                    reason,
+                },
+                mandate,
+            )?;
+            let mut payload = Map::new();
+            payload.insert(
+                "isolation_mode".to_owned(),
+                Value::String(isolation_mode.as_str().to_owned()),
+            );
+            payload.insert("reason".to_owned(), Value::String(reason.clone()));
+            payload.insert(
+                "provider_probe_mandate".to_owned(),
+                serde_json::to_value(audit)?,
+            );
+            generated_events.push(EventAppendSpec {
+                event_type: "SecurityPolicyUpdated".to_owned(),
+                aggregate_type: AggregateKind::SecurityPolicy,
+                aggregate_id: envelope.aggregate_id,
+                aggregate_revision: new_rev,
+                project_id: envelope.project_id,
+                correlation_id: cmd_id.as_uuid(),
+                causation_kind: EventCausationKind::Command,
+                causation_id: None,
+                payload,
+                sensitivity: Sensitivity::Project,
+                outbox_destinations: vec!["clients".to_owned()],
             });
             Ok(new_rev)
         }
@@ -2162,7 +3016,7 @@ fn ensure_creation_rev(expected_rev: Revision, cmd_id: CommandId) -> Result<(), 
     Ok(())
 }
 
-fn parse_run_state(s: &str) -> Result<RunState, StoreError> {
+pub(crate) fn parse_run_state(s: &str) -> Result<RunState, StoreError> {
     match s {
         "prepared" => Ok(RunState::Prepared),
         "running" => Ok(RunState::Running),

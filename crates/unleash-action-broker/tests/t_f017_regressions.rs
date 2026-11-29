@@ -7,10 +7,12 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
 
+use unleash_action_broker::journal::PendingAuthorization;
 use unleash_action_broker::*;
 use unleash_domain::{
-    ActorId, AuthorityGeneration, DaemonEpoch, DataLocality, DispatchId, Fence, IdGeneratorPort,
-    LineageFence, ModelPolicy, ReconcileOutcome, ReconcileStrategy, Revision, TimestampMs,
+    ActionId, ActorId, AuthorityGeneration, AuthorizationEvaluationId, DaemonEpoch, DataLocality,
+    DispatchId, Fence, IdGeneratorPort, LineageFence, ModelPolicy, ReconcileOutcome,
+    ReconcileStrategy, Revision, Sha256Digest, TimestampMs,
 };
 use unleash_testkit::{
     BrokerExecutionSpy, DeterministicGuardDouble, DeterministicIdGenerator, ManualClock,
@@ -86,6 +88,7 @@ async fn t_f017_003_sensitive_remote_reference_is_omitted_without_changing_obser
 struct StrictEvaluationJournal {
     committed: Mutex<Vec<BrokerJournalEntry>>,
     attempts: Mutex<Vec<BrokerJournalEntry>>,
+    recover_initial_evaluation: bool,
     lose_authorization_ack: std::sync::atomic::AtomicBool,
     hang_authorization_ack: std::sync::atomic::AtomicBool,
     lose_observation_ack: std::sync::atomic::AtomicBool,
@@ -142,6 +145,30 @@ fn same_journal_slot(a: &BrokerJournalEntry, b: &BrokerJournalEntry) -> bool {
 }
 
 impl BrokerJournalPort for StrictEvaluationJournal {
+    fn load_pending_authorization(
+        &self,
+        action_id: ActionId,
+    ) -> BoxFuture<'_, Result<Option<PendingAuthorization>, BrokerJournalError>> {
+        Box::pin(async move {
+            if !self.recover_initial_evaluation {
+                return Ok(None);
+            }
+            let committed = self.committed.lock().map_err(|_| BrokerJournalError)?;
+            match committed.as_slice() {
+                [] => Ok(None),
+                [BrokerJournalEntry::Authorizing { evaluation, intent }]
+                    if intent.action_id == action_id =>
+                {
+                    Ok(Some(PendingAuthorization {
+                        evaluation: evaluation.clone(),
+                        intent: intent.clone(),
+                    }))
+                }
+                _ => Err(BrokerJournalError),
+            }
+        })
+    }
+
     fn append<'a>(
         &'a self,
         entry: &'a BrokerJournalEntry,
@@ -218,6 +245,120 @@ impl BrokerJournalPort for StrictEvaluationJournal {
             }
         })
     }
+}
+
+fn generation_intent() -> ActionIntent {
+    ActionIntent {
+        subject: ActionSubject::new_control_plane(
+            ActorId::new("generation-fixture").unwrap(),
+            "receipt:00000000-0000-0000-0000-000000000015".into(),
+        )
+        .unwrap(),
+        verb: "model.provider_probe".into(),
+        effects_class: EffectsClass::ModelDispatch,
+        resource_refs: vec![
+            NormalizedResourceRef::ModelTarget {
+                provider: "ollama".into(),
+                model_id: "synthetic-generation".into(),
+                locality: DataLocality::LocalOnly,
+            },
+            NormalizedResourceRef::NetworkEndpoint {
+                host: "127.0.0.1".into(),
+                port: Some(11434),
+                is_private_or_loopback: true,
+            },
+        ],
+        secret_refs: vec![],
+        ..Fixture::new().intent()
+    }
+}
+
+#[tokio::test]
+async fn t_f012_015_generation_authorizes_the_existing_evaluation_after_broker_reconstruction() {
+    let intent = generation_intent();
+    let evaluation = AuthorizationEvaluation {
+        evaluation_id: AuthorizationEvaluationId::from_u128(0xf012_1500),
+        previous_evaluation_id: None,
+    };
+    let prepared = BrokerJournalEntry::Authorizing {
+        evaluation: evaluation.clone(),
+        intent: intent.clone(),
+    };
+    let journal = Arc::new(StrictEvaluationJournal {
+        recover_initial_evaluation: true,
+        ..StrictEvaluationJournal::default()
+    });
+    journal.append(&prepared).await.unwrap();
+    let f = Fixture::with_journal(Some(journal.clone()));
+    let authority = EffectiveAuthority {
+        allowed_effects: BTreeSet::from([EffectsClass::ModelDispatch]),
+        allowed_verbs: Some(BTreeSet::from([intent.verb.clone()])),
+        allowed_network_hosts: BTreeSet::from(["127.0.0.1".into()]),
+        allowed_secret_refs: BTreeSet::new(),
+        model_policy: ModelPolicy::AllowedBounded,
+        ..f.authority.clone()
+    };
+    let other_subject = ActionSubject::new_control_plane(
+        ActorId::new("another-generation-fixture").unwrap(),
+        "receipt:00000000-0000-0000-0000-000000000015".into(),
+    )
+    .unwrap();
+    for changed_intent in [
+        ActionIntent {
+            subject: other_subject,
+            ..intent.clone()
+        },
+        ActionIntent {
+            payload_digest: Sha256Digest::from_bytes(b"changed generation body"),
+            ..intent.clone()
+        },
+    ] {
+        assert!(matches!(
+            f.broker.authorize_action(changed_intent, &authority).await,
+            Err(ActionBrokerError::ContractViolation { reason, .. })
+                if reason == "Journaled authorization intent differs from the requested intent"
+        ));
+    }
+    let AuthorizationOutcome::Authorized(decision) = f
+        .broker
+        .authorize_action(intent.clone(), &authority)
+        .await
+        .unwrap()
+    else {
+        panic!("expected a durable generation authorization");
+    };
+    assert_eq!(
+        decision.evaluation_id, evaluation.evaluation_id,
+        "the generation must continue the already journaled evaluation"
+    );
+    let rebuilt = Fixture::with_journal(Some(journal.clone()));
+    assert!(matches!(
+        rebuilt.broker.authorize_action(intent.clone(), &authority).await,
+        Err(ActionBrokerError::ContractViolation { reason, .. })
+            if reason == "Pending authorization journal read unavailable"
+    ));
+    assert_eq!(
+        journal.attempts.lock().unwrap().len(),
+        2,
+        "intent mismatches and journal read failures must not append a phase"
+    );
+    let committed = journal.committed.lock().unwrap();
+    assert_eq!(committed.len(), 2);
+    assert_eq!(committed.first(), Some(&prepared));
+    assert!(matches!(
+        committed.get(1),
+        Some(BrokerJournalEntry::Authorization {
+            evaluation: recorded_evaluation,
+            cause: AuthorizationCause::Evaluation,
+            intent: recorded_intent,
+            outcome: Ok(AuthorizationOutcome::Authorized(recorded_decision)),
+            ..
+        }) if recorded_evaluation == &evaluation
+            && recorded_intent == &intent
+            && recorded_decision == &decision
+    ));
+    f.spy.assert_zero_dispatches();
+    f.secrets.assert_zero_secret_resolutions();
 }
 
 #[tokio::test]

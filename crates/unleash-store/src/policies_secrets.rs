@@ -521,6 +521,9 @@ pub struct PolicySummary {
     pub active_suspensions_count: u64,
     /// Nombre de sujets révoqués.
     pub active_revocations_count: u64,
+    /// Mandats fournisseur visibles dans les mêmes portées que les politiques.
+    #[serde(default)]
+    pub provider_probe_mandates: Vec<crate::ProviderProbeMandateView>,
 }
 
 /// État courant d'une référence secrète opaque (`secret_references.status`).
@@ -858,6 +861,41 @@ pub(crate) fn compute_policy_digest(
     canonical_sha256(&payload).map_err(StoreError::from)
 }
 
+/// Document canonique de la politique engagée pour une portée, assemblé à partir de ses trois
+/// parties (politique globale, politique de projet, configuration AI-Guard), chacune absente
+/// valant `null`. Forme unique : toutes les empreintes de politique engagée en dérivent.
+pub fn engaged_policy_document_from_parts(
+    global_policy: impl serde::Serialize,
+    project_policy: impl serde::Serialize,
+    guard_config: impl serde::Serialize,
+) -> serde_json::Value {
+    serde_json::json!({
+        "schema_version": 1,
+        "global_policy": global_policy,
+        "project_policy": project_policy,
+        "guard_config": guard_config,
+    })
+}
+
+/// Document canonique de la politique engagée, depuis un résumé lu dans une seule transaction
+/// lectrice.
+pub fn engaged_policy_document(summary: &PolicySummary) -> serde_json::Value {
+    engaged_policy_document_from_parts(
+        &summary.global_policy,
+        &summary.project_policy,
+        &summary.guard_config,
+    )
+}
+
+/// Empreinte canonique de la politique engagée pour une portée. Forme unique, partagée par les
+/// écritures du magasin, par les courtiers réservés du démon et par les tests qui la relisent.
+///
+/// # Errors
+/// Retourne les erreurs de sérialisation canonique.
+pub fn engaged_policy_digest(summary: &PolicySummary) -> Result<Sha256Digest, StoreError> {
+    canonical_sha256(&engaged_policy_document(summary)).map_err(StoreError::from)
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "Mutation transactionnelle atomique SetPolicy avec contrôle d'autorité et digest canonique"
@@ -946,7 +984,7 @@ pub(crate) fn tx_set_policy(
     Ok(Revision::new(u64::try_from(next_rev).unwrap_or(1)))
 }
 
-fn read_policy_row(
+pub(crate) fn read_policy_row(
     conn: &Connection,
     scope_kind: PolicyScopeKind,
     scope_id: &str,
@@ -1136,6 +1174,7 @@ pub(crate) fn read_policy_summary_conn(
         guard_config,
         active_suspensions_count: u64::try_from(susp_cnt).unwrap_or(0),
         active_revocations_count: u64::try_from(rev_cnt).unwrap_or(0),
+        provider_probe_mandates: Vec::new(),
     })
 }
 

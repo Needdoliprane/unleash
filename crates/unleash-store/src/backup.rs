@@ -25,6 +25,7 @@ use crate::objects::safe_artifact_path;
 use crate::qualification::{
     compiled_sqlite_source_id, compiled_sqlite_version, inspect_and_verify_build,
 };
+use crate::schema;
 use crate::writer::{ReaderRegistry, StoreWriterHandle, open_reader_connection};
 
 /// Palier de rétention d'une sauvegarde (Q-12 : 7 quotidiennes, 4 hebdomadaires, manuelles).
@@ -244,6 +245,21 @@ fn verify_sqlite_integrity_and_fks(conn: &Connection) -> Result<(bool, usize), S
     Ok((true, 0))
 }
 
+fn ensure_standalone_snapshot(backup_dir: &Path) -> Result<(), StoreError> {
+    for name in ["db.sqlite-wal", "db.sqlite-shm", "db.sqlite-journal"] {
+        match fs::symlink_metadata(backup_dir.join(name)) {
+            Ok(_) => {
+                return Err(StoreError::RestoreIncomplete(format!(
+                    "le snapshot SQLite doit être autonome : fichier annexe {name}"
+                )));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
 fn inspect_backup_snapshot(snapshot_db: &Path) -> Result<SnapshotInspection, StoreError> {
     let conn = Connection::open_with_flags(
         snapshot_db,
@@ -422,26 +438,17 @@ pub(crate) fn tx_abandon_backup_job(
             message: format!("sauvegarde {bkp_id} déjà terminée"),
         });
     }
-    let has_requests: i64 = tx
+    let executing: i64 = tx
         .query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='backup_requests'",
-            [],
+            "SELECT COUNT(*) FROM backup_requests WHERE backup_id=?1 AND state='executing'",
+            [bkp_id.as_str()],
             |r| r.get(0),
         )
         .map_err(StoreError::from_rusqlite)?;
-    if has_requests != 0 {
-        let executing: i64 = tx
-            .query_row(
-                "SELECT COUNT(*) FROM backup_requests WHERE backup_id=?1 AND state='executing'",
-                [bkp_id.as_str()],
-                |r| r.get(0),
-            )
-            .map_err(StoreError::from_rusqlite)?;
-        if executing != 0 {
-            return Err(StoreError::RecoveryInProgress(
-                "exécuteur réservé non neutralisé : pins conservés".to_owned(),
-            ));
-        }
+    if executing != 0 {
+        return Err(StoreError::RecoveryInProgress(
+            "exécuteur réservé non neutralisé : pins conservés".to_owned(),
+        ));
     }
     tx.execute(
         "UPDATE backup_jobs SET state = 'aborted', revision = revision + 1 WHERE backup_id = ?1",
@@ -746,9 +753,19 @@ fn continue_backup_from_barrier(
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
         .map_err(StoreError::from_rusqlite)?;
-        let bkp = Backup::new(&src_conn, &mut dst_conn).map_err(StoreError::from_rusqlite)?;
-        bkp.step(-1).map_err(StoreError::from_rusqlite)?;
+        {
+            let bkp = Backup::new(&src_conn, &mut dst_conn)?;
+            bkp.step(-1)?;
+        }
+        let journal_mode: String =
+            dst_conn.pragma_update_and_check(None, "journal_mode", "DELETE", |row| row.get(0))?;
+        if !journal_mode.eq_ignore_ascii_case("delete") {
+            return Err(StoreError::RestoreIncomplete(
+                "impossible de produire un snapshot SQLite autonome".to_owned(),
+            ));
+        }
     }
+    ensure_standalone_snapshot(&req.destination_dir)?;
     set_path_permissions(&snapshot_db_path, 0o600)?;
     File::open(&snapshot_db_path)?.sync_all()?;
     sync_dir(&req.destination_dir)?;
@@ -897,7 +914,7 @@ fn continue_backup_from_barrier(
     Ok(manifest)
 }
 
-/// Valide hors ligne une sauvegarde complète (`manifest.json`, `SQLite` build + intégrité + FKs + objets SHA-256).
+/// Valide hors ligne le manifeste, le schéma `SQLite` courant, l'intégrité et les objets d'une sauvegarde.
 pub(crate) fn validate_backup_dir(
     backup_dir: &Path,
     config: &StoreConfig,
@@ -929,6 +946,7 @@ pub(crate) fn validate_backup_dir(
         )));
     }
 
+    ensure_standalone_snapshot(backup_dir)?;
     let conn = Connection::open_with_flags(
         &db_path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -936,6 +954,11 @@ pub(crate) fn validate_backup_dir(
     .map_err(StoreError::from_rusqlite)?;
     inspect_and_verify_build(&conn, &config.build_policy)?;
     let (integrity_check_ok, foreign_key_violations) = verify_sqlite_integrity_and_fks(&conn)?;
+    if manifest.schema_version != schema::require_current(&conn)? {
+        return Err(StoreError::SqliteSchemaMismatch(
+            "version de schéma du manifeste différente du snapshot",
+        ));
+    }
 
     let objects_dir = backup_dir.join("objects");
     let mut verified_count = 0_usize;

@@ -23,7 +23,7 @@ pub enum Capability {
     QueryState,
     /// Création et gestion de projets (`CreateProject`).
     ManageProjects,
-    /// Création et pilotage de missions (`AssignMission`, `PauseMission`, `ResumeMission`, `CancelMission`).
+    /// Création et pilotage de missions et affectation de tâches.
     ManageMissions,
     /// Arrêt contrôlé du daemon (`StopDaemon`).
     StopDaemon,
@@ -218,10 +218,16 @@ pub fn authorize_command(
 
     let required = match cmd.command_type.as_str() {
         "CreateProject" | "ReviseProject" => Capability::ManageProjects,
-        "SetSettings" | "SetPolicy" | "ConfigureGuard" | "PurgeHistory" | "RequestBackup" => {
-            Capability::Administer
-        }
-        "AssignMission" | "PauseMission" | "ResumeMission" | "CancelMission" => {
+        "SetSettings"
+        | "SetPolicy"
+        | "ConfigureGuard"
+        | "PurgeHistory"
+        | "RequestBackup"
+        | "SetProviderProfile"
+        | "TestProviderProfile" => Capability::Administer,
+        "AssignMission" | "AssignTask" | "CreateAgent" | "CreateRun" | "StartRun"
+        | "PauseMission" | "ResumeMission" | "CancelMission" | "AcquireTerminal"
+        | "SendTerminalInput" | "ResizeTerminal" | "ReleaseTerminal" | "ReconcileProcess" => {
             Capability::ManageMissions
         }
         "StopDaemon" => Capability::StopDaemon,
@@ -282,9 +288,22 @@ pub fn authorize_query(
     }
     let required = match query.query_type.as_str() {
         "GetDaemonStatus" => Capability::QueryDaemonDiagnostic,
-        "GetHealth" | "GetStateSnapshot" | "GetCommandReceipt" | "ListProjects" | "GetProject"
-        | "ReadSettings" | "ReadPolicySummary" | "ReadGuardHealth" | "InspectRecovery"
-        | "GetBackupManifest" => Capability::QueryState,
+        "GetHealth"
+        | "GetStateSnapshot"
+        | "GetCommandReceipt"
+        | "ListProjects"
+        | "GetProject"
+        | "ReadSettings"
+        | "ReadPolicySummary"
+        | "ReadGuardHealth"
+        | "InspectRecovery"
+        | "GetBackupManifest"
+        | "ReadTerminalLog"
+        | "GetProviderProfile"
+        | "GetAgent"
+        | "GetInvocation"
+        | "GetRun"
+        | "ListProviderProfiles" => Capability::QueryState,
         _ => {
             return Err(IpcError::new(
                 ErrorCode::InvalidArgument,

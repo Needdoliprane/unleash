@@ -8,11 +8,11 @@ use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
-use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore, mpsc, watch};
+use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use unleash_browser::LocalInventorySearchPaths;
 use unleash_domain::{
-    AuthorityGeneration, DaemonEpoch, DaemonInstanceId, DaemonMode, Revision, StreamId,
-    transition_daemon_mode,
+    AuthorityGeneration, DaemonEpoch, DaemonInstanceId, DaemonMode, InvocationId, Revision,
+    StreamId, transition_daemon_mode,
 };
 use unleash_platform::{
     ADMIN_PROOF_FILENAME, AuthorityLock, PlatformError, PlatformPaths, assert_not_under_claude,
@@ -24,7 +24,7 @@ use unleash_protocol::{
     AdminProof, ClientKind, EventCausationKind, EventEnvelope, HelloRequest, HelloResponse,
     MAX_FRAME_BYTES, ProtocolVersion, Sensitivity, from_json_str_strict,
 };
-use unleash_store::{StoreConfig, UnleashStore, WriteCriticality};
+use unleash_store::{StoreConfig, StoreError, UnleashStore, WriteCriticality};
 
 use crate::auth::AdministrativeAuthVerifier;
 use crate::config::DaemonConfig;
@@ -121,8 +121,7 @@ pub enum DaemonStartOutcome {
 /// Handle de contrôle sur une instance [`UnleashDaemon`] active.
 #[derive(Debug)]
 pub struct DaemonHandle {
-    #[cfg(test)]
-    test_state: std::sync::Weak<DaemonRuntimeState>,
+    runtime: std::sync::Weak<DaemonRuntimeState>,
     socket_path: PathBuf,
     data_root: PathBuf,
     rendezvous_dir: PathBuf,
@@ -136,10 +135,103 @@ pub struct DaemonHandle {
     stop_tx: mpsc::Sender<StopRequest>,
 }
 
+impl DaemonRuntimeState {
+    pub(crate) fn start_invocation_eligibility_observation(
+        &self,
+        invocation: InvocationId,
+        mutation_permit: Arc<OwnedSemaphorePermit>,
+    ) -> Option<tokio::task::JoinHandle<Result<Option<uuid::Uuid>, StoreError>>> {
+        if self.current_mode() != DaemonMode::Ready {
+            return None;
+        }
+        let activity = self
+            .broker_activity
+            .admit_assignment_observation(invocation)?;
+        let observation_store = Arc::clone(&self.store);
+        let drain_started = self.subscribe_drain_started();
+        Some(tokio::task::spawn_blocking(move || {
+            let _activity = activity;
+            let _mutation_permit = mutation_permit;
+            // Release the Store before the activity guard wakes the shutdown coordinator.
+            let store = observation_store;
+            if *drain_started.borrow() {
+                return Ok(None);
+            }
+            let observation = store.observe_invocation_admission_eligibility(invocation);
+            if let Err(ref error) = observation {
+                tracing::warn!(
+                    %invocation,
+                    reason = ?error.reason_code(),
+                    "Observation d'éligibilité impossible après affectation"
+                );
+            }
+            observation
+        }))
+    }
+}
+
 impl DaemonHandle {
+    /// Hand a prepared service dispatch to the daemon's owned process controller.
+    ///
+    /// A durable unknown disposition is returned as such. The controller retains the
+    /// process-host after a spawn even if observation or publication fails.
+    ///
+    /// # Errors
+    /// The daemon stopped accepting work or could not durably record the disposition.
+    ///
+    /// # Cancellation safety
+    /// Once queued, the owned launch and its durable disposition continue under the drain guard.
+    pub async fn launch_prepared_provider_service(
+        &self,
+        envelope: unleash_protocol::CommandEnvelope,
+        caller: unleash_store::CallerAuthority,
+        bootstrap: unleash_process_host::HostBootstrapSpec,
+        permit: unleash_store::ProviderServiceLaunchPermit,
+    ) -> Result<
+        crate::provider_service_evaluation::ManagedProviderServiceLaunch,
+        crate::provider_service_evaluation::ProviderServiceLaunchError,
+    > {
+        use crate::provider_service_evaluation::ProviderServiceLaunchError;
+        let state = self
+            .runtime
+            .upgrade()
+            .ok_or(ProviderServiceLaunchError::Draining)?;
+        let activity = state
+            .broker_activity
+            .admit()
+            .ok_or(ProviderServiceLaunchError::Draining)?;
+        tokio::spawn(async move {
+            let writer_state = Arc::clone(&state);
+            let outcome = tokio::task::spawn_blocking(move || {
+                let result = writer_state.provider_service_hosts.launch(
+                    &writer_state.store,
+                    &envelope,
+                    &caller,
+                    bootstrap,
+                    permit,
+                );
+                (result, activity)
+            })
+            .await?;
+            let (result, _activity) = outcome;
+            let result = result?;
+            let cursor = result.commit.event_cursor;
+            crate::ipc::publish_committed_events_ordered(
+                &state,
+                cursor.stream_id,
+                cursor.sequence.as_u64(),
+                1,
+                &[],
+            )
+            .await;
+            Ok(result)
+        })
+        .await?
+    }
+
     #[cfg(test)]
     pub(crate) fn test_runtime_state(&self) -> Arc<DaemonRuntimeState> {
-        self.test_state.upgrade().expect("daemon test runtime")
+        self.runtime.upgrade().expect("daemon test runtime")
     }
     /// Chemin du socket Unix servi par le daemon.
     #[must_use]
@@ -205,6 +297,74 @@ impl DaemonHandle {
                 )));
             }
         }
+    }
+
+    /// Start an admitted invocation under the daemon's lifetime.
+    ///
+    /// This in-process port takes a committed admission and the packaged worker
+    /// selected by the embedding runtime. It returns the durable start cursor
+    /// and the native identity. The daemon keeps the child's controller.
+    ///
+    /// # Errors
+    /// Returns an error if shutdown has begun or the exact admission cannot start.
+    pub async fn start_invocation_worker(
+        &self,
+        admission: unleash_store::AdmissionCommit,
+        packaged_worker: &Path,
+    ) -> Result<
+        (
+            unleash_protocol::EventCursor,
+            unleash_platform::OsProcessIdentity,
+        ),
+        crate::worker_launch::WorkerLaunchError,
+    > {
+        let runtime = self
+            .runtime
+            .upgrade()
+            .ok_or(crate::worker_launch::WorkerLaunchError::Draining)?;
+        runtime
+            .invocation_workers
+            .start(
+                Arc::clone(&runtime.store),
+                admission,
+                packaged_worker,
+                runtime.subscribe_drain_started(),
+            )
+            .await
+    }
+
+    /// Run one trusted scheduling turn and give an admitted invocation to the
+    /// daemon-owned worker controller.
+    ///
+    /// The scheduler still considers the whole pool. If its selected unit
+    /// belongs to another executor, the writer leaves it queued. An invocation
+    /// that was admitted and could not start remains available for reconciliation.
+    ///
+    /// # Errors
+    /// Returns an error if the daemon is draining or the writer refuses the turn.
+    pub async fn schedule_invocation_worker(
+        &self,
+        pool: unleash_domain::PoolId,
+        token: unleash_store::AdmissionSnapshotToken,
+        inputs: crate::execution_scheduler::ExecutionSchedulingInputs,
+        packaged_worker: &Path,
+    ) -> Result<crate::worker_launch::InvocationWorkerStep, crate::worker_launch::WorkerLaunchError>
+    {
+        let runtime = self
+            .runtime
+            .upgrade()
+            .ok_or(crate::worker_launch::WorkerLaunchError::Draining)?;
+        runtime
+            .invocation_workers
+            .schedule(
+                Arc::clone(&runtime.store),
+                pool,
+                token,
+                inputs,
+                packaged_worker,
+                runtime.subscribe_drain_started(),
+            )
+            .await
     }
 
     /// Déclenche un arrêt contrôlé et attend le rapport final de drainage.
@@ -423,6 +583,16 @@ impl UnleashDaemon {
         let store_init_res = tokio::task::spawn_blocking(move || -> Result<_, DaemonError> {
             let local_principal = format!("uid:{uid}");
             opened.register_principal(&local_principal, "user", &local_principal)?;
+            // Internal native observer. Facts bind this producer to the actual
+            // authority/epoch, fresh claim and resource lease in the writer.
+            for observer in [
+                unleash_store::admission::INVOCATION_ELIGIBILITY_OBSERVER_PRINCIPAL,
+                unleash_store::CONNECT_OBSERVER_PRINCIPAL,
+                unleash_store::INVENTORY_OBSERVER_PRINCIPAL,
+                unleash_store::PLACEMENT_OBSERVER_PRINCIPAL,
+            ] {
+                opened.register_principal(observer, "system", observer)?;
+            }
             let new_inst = DaemonInstanceId::from_uuid(opened.config().id_generator.new_uuid());
             let (row, prev_mode, started_ev) =
                 enter_recovering_and_emit_event(&opened, &boot_id, new_inst)?;
@@ -515,7 +685,15 @@ impl UnleashDaemon {
         let shared_mode = Arc::new(RwLock::new(DaemonMode::Recovering));
 
         let state = Arc::new(DaemonRuntimeState {
+            rendezvous_dir: rdv_dir.clone(),
+            terminal_children: Mutex::new(Vec::new()),
+            terminal_host_launcher: Arc::clone(&config.terminal_host_launcher),
             broker_activity: crate::broker_activity::BrokerActivity::new(),
+            invocation_workers: crate::managed_workers::ManagedWorkers::default(),
+            provider_service_hosts:
+                crate::provider_service_evaluation::ManagedProviderServiceHosts::new(
+                    rdv_dir.clone(),
+                ),
             store: Arc::clone(&store),
             authority_generation: recovery_row.authority_generation,
             daemon_epoch: recovery_row.daemon_epoch,
@@ -589,8 +767,7 @@ impl UnleashDaemon {
         });
 
         let handle = DaemonHandle {
-            #[cfg(test)]
-            test_state: Arc::downgrade(&state),
+            runtime: Arc::downgrade(&state),
             socket_path,
             data_root,
             rendezvous_dir: rdv_dir,
@@ -664,6 +841,256 @@ struct DrainCoordinatorParams {
     recovery_handle: Option<tokio::task::JoinHandle<()>>,
 }
 
+#[derive(Debug)]
+enum ShutdownCleanupError {
+    Pending(&'static str),
+    Failed(DaemonError),
+}
+
+impl From<DaemonError> for ShutdownCleanupError {
+    fn from(error: DaemonError) -> Self {
+        Self::Failed(error)
+    }
+}
+
+struct ShutdownResources {
+    state: Option<Arc<DaemonRuntimeState>>,
+    store: Option<Arc<UnleashStore>>,
+    // The coordinator retains this owner while a blocking release borrows it.
+    // An I/O error or panic cannot drop the only authority guard in that job.
+    lock: Option<Arc<Mutex<AuthorityLock>>>,
+    accept: Option<tokio::task::JoinHandle<()>>,
+}
+
+// Until blocking cleanup proves success, a failed or panicking owner must
+// not allow a successor to start on the same resources.
+fn cleanup_with_authority<T, E>(
+    lock: Option<Arc<Mutex<AuthorityLock>>>,
+    cleanup: impl FnOnce() -> Result<T, E>,
+) -> Result<T, E> {
+    let lock = std::mem::ManuallyDrop::new(lock);
+    let result = cleanup()?;
+    drop(std::mem::ManuallyDrop::into_inner(lock));
+    Ok(result)
+}
+
+struct StoreShutdownJob {
+    store: Option<Arc<UnleashStore>>,
+    lock: Option<Arc<Mutex<AuthorityLock>>>,
+}
+
+impl StoreShutdownJob {
+    fn run(mut self) -> Result<(), unleash_store::StoreError> {
+        let Some(mut store) = self.store.take() else {
+            return Ok(());
+        };
+        cleanup_with_authority(self.lock.take(), || {
+            loop {
+                match Arc::try_unwrap(store) {
+                    Ok(owned) => return owned.shutdown(),
+                    Err(shared) => {
+                        store = shared;
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
+            }
+        })
+    }
+}
+
+impl Drop for StoreShutdownJob {
+    fn drop(&mut self) {
+        let Some(store) = self.store.take() else {
+            return;
+        };
+        // A queued blocking job can be dropped before it starts. Move both
+        // owners to a native thread independent of the runtime in that case.
+        let pending = Arc::new(Mutex::new(Some((store, self.lock.take()))));
+        let job = Arc::clone(&pending);
+        let spawn = std::thread::Builder::new()
+            .name("unleash-shutdown-cleanup".into())
+            .spawn(move || {
+                let Some((store, lock)) = job.lock().unwrap_or_else(PoisonError::into_inner).take()
+                else {
+                    return;
+                };
+                let job = StoreShutdownJob {
+                    store: Some(store),
+                    lock,
+                };
+                if let Err(error) = job.run() {
+                    tracing::error!(%error, "Fermeture de secours du Store incomplète");
+                }
+            });
+        if let Err(error) = spawn {
+            tracing::error!(%error, "Propriétaire de fermeture indisponible ; autorité conservée");
+            // Keep both owners alive if the thread could not be created.
+            std::mem::forget(pending);
+        }
+    }
+}
+
+impl Drop for ShutdownResources {
+    fn drop(&mut self) {
+        let mut store = self.store.take();
+        if let Some(state) = self.state.take() {
+            state.set_mode(DaemonMode::Stopped);
+            state.subscriptions.close_all();
+            state.stop_accepting();
+            if store.is_none() {
+                store = Some(Arc::clone(&state.store));
+            }
+        }
+        if let Some(accept) = self.accept.take() {
+            accept.abort();
+        }
+        if store.is_some() {
+            drop(StoreShutdownJob {
+                store,
+                lock: self.lock.take(),
+            });
+        }
+    }
+}
+
+impl ShutdownResources {
+    async fn release_authority_with<F>(&mut self, release: F) -> Result<(), ShutdownCleanupError>
+    where
+        F: FnOnce(&mut AuthorityLock) -> Result<(), PlatformError> + Send + 'static,
+    {
+        if let Some(lock) = self.lock.as_ref().map(Arc::clone) {
+            let retained = Arc::clone(&lock);
+            tokio::task::spawn_blocking(move || {
+                cleanup_with_authority(Some(retained), || {
+                    let mut authority = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                    release(&mut authority)
+                })
+            })
+            .await
+            .map_err(|error| {
+                DaemonError::InvalidConfiguration(format!(
+                    "Libération d'autorité interrompue : {error}",
+                ))
+            })?
+            .map_err(DaemonError::Platform)?;
+            self.lock.take();
+        }
+        Ok(())
+    }
+
+    async fn take_exclusive_store(
+        &mut self,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<Option<UnleashStore>, ShutdownCleanupError> {
+        loop {
+            if let Some(state) = self.state.take() {
+                match Arc::try_unwrap(state) {
+                    Ok(state) => drop(state),
+                    Err(state) => self.state = Some(state),
+                }
+            }
+            if self.state.is_none() {
+                let Some(store) = self.store.take() else {
+                    return Ok(None);
+                };
+                match Arc::try_unwrap(store) {
+                    Ok(store) => return Ok(Some(store)),
+                    Err(store) => self.store = Some(store),
+                }
+            }
+            if deadline.is_some_and(|end| tokio::time::Instant::now() >= end) {
+                return Err(ShutdownCleanupError::Pending(
+                    "Propriétaires du Store encore actifs ; verrou d'autorité conservé",
+                ));
+            }
+            // The timeout only bounds waiting. Exclusive ownership, rather than
+            // elapsed time or a cancelled async caller, proves the Store is idle.
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    async fn finish(
+        &mut self,
+        connections: &Mutex<Vec<tokio::task::JoinHandle<()>>>,
+        socket_path: &Path,
+        rendezvous_dir: &Path,
+        proof: &AdminProof,
+        timeout: Option<Duration>,
+    ) -> Result<(), ShutdownCleanupError> {
+        // One wait budget for this cleanup attempt, not a fresh window per stage.
+        // This bounds waiting, never establishes completion of a blocking job.
+        let deadline = timeout.map(|duration| tokio::time::Instant::now() + duration);
+        if let Some(state) = &self.state {
+            state.set_mode(DaemonMode::Stopped);
+            state.subscriptions.close_all();
+            state.stop_accepting();
+        }
+        if let Some(accept) = self.accept.as_mut() {
+            let result = if let Some(deadline) = deadline {
+                tokio::time::timeout_at(deadline, &mut *accept)
+                    .await
+                    .map_err(|_| {
+                        ShutdownCleanupError::Pending(
+                            "Acceptation IPC encore active ; verrou d'autorité conservé",
+                        )
+                    })?
+            } else {
+                accept.await
+            };
+            self.accept.take();
+            result.map_err(|error| {
+                ShutdownCleanupError::Failed(DaemonError::InvalidConfiguration(format!(
+                    "Arrêt acceptation IPC : {error}"
+                )))
+            })?;
+        }
+        drain_connection_tasks(connections, deadline).await?;
+        if let Some(store) = self.take_exclusive_store(deadline).await? {
+            // The job owns the lock even if its async waiter is canceled.
+            let job = StoreShutdownJob {
+                store: Some(Arc::new(store)),
+                lock: self.lock.clone(),
+            };
+            tokio::task::spawn_blocking(move || job.run())
+                .await
+                .map_err(|error| {
+                    DaemonError::InvalidConfiguration(format!(
+                        "Fermeture du Store interrompue : {error}",
+                    ))
+                })?
+                .map_err(DaemonError::Store)?;
+        }
+        let socket = socket_path.to_path_buf();
+        let directory = rendezvous_dir.to_path_buf();
+        let expected = proof.clone();
+        let lock = self.lock.clone();
+        tokio::task::spawn_blocking(move || {
+            cleanup_with_authority(lock, || -> Result<(), DaemonError> {
+                match std::fs::remove_file(socket) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(DaemonError::Io(error)),
+                }
+                if let Some(value) = read_admin_credential(&directory)? {
+                    if !AdminProof::from_hex(&value).is_some_and(|actual| actual.matches(&expected))
+                    {
+                        return Err(DaemonError::InvalidConfiguration(String::from(
+                            "Credential local modifié ; verrou d'autorité conservé",
+                        )));
+                    }
+                    std::fs::remove_file(directory.join(ADMIN_PROOF_FILENAME))?;
+                }
+                Ok(())
+            })
+        })
+        .await
+        .map_err(|error| {
+            DaemonError::InvalidConfiguration(format!("Nettoyage d'autorité interrompu : {error}",))
+        })??;
+        self.release_authority_with(AuthorityLock::release).await
+    }
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "Drain, retries et libération ordonnée de l'autorité"
@@ -671,84 +1098,124 @@ struct DrainCoordinatorParams {
 fn spawn_drain_coordinator(params: DrainCoordinatorParams) {
     tokio::spawn(async move {
         let mut stop_rx = params.stop_rx;
-        let mut state_opt = Some(params.state);
-        let mut store_opt = Some(params.store);
-        let mut lock_opt = Some(params.lock);
-        let mut accept_opt = Some(params.accept_handle);
+        let mut resources = ShutdownResources {
+            state: Some(params.state),
+            store: Some(params.store),
+            lock: Some(Arc::new(Mutex::new(params.lock))),
+            accept: Some(params.accept_handle),
+        };
         let mut recovery_opt = params.recovery_handle;
+        let mut stopped_report = None;
+        let mut cleanup_failure: Option<String> = None;
 
         while let Some(mut req) = stop_rx.recv().await {
-            let (Some(state), Some(store)) = (
-                state_opt.as_ref().map(Arc::clone),
-                store_opt.as_ref().map(Arc::clone),
-            ) else {
-                break;
-            };
-            state.mark_draining();
-            if let Some(recovery_handle) = recovery_opt.take() {
-                let _ = recovery_handle.await;
-            }
-            let effective_drain_timeout =
-                req.drain_timeout_override.unwrap_or(params.drain_timeout);
-            if tokio::time::timeout(
-                effective_drain_timeout,
-                state.broker_activity.close_and_wait(),
-            )
-            .await
-            .is_err()
-            {
+            if let Some(message) = &cleanup_failure {
                 if let Some(ack) = req.ack.take() {
-                    let _ = ack.send(Err(DaemonError::InvalidConfiguration(String::from(
-                        "Travaux broker encore actifs ; verrou d'autorité conservé",
-                    ))));
+                    let _ = ack.send(Err(DaemonError::InvalidConfiguration(message.clone())));
+                }
+                // A failed close/join must never become success on another call.
+                // Keep any remaining authority until the process itself ends.
+                continue;
+            }
+            if stopped_report.is_none() {
+                let (Some(state), Some(store)) = (
+                    resources.state.as_ref().map(Arc::clone),
+                    resources.store.as_ref().map(Arc::clone),
+                ) else {
+                    break;
+                };
+                state.mark_draining();
+                if let Some(recovery_handle) = recovery_opt.take()
+                    && let Err(error) = recovery_handle.await
+                {
+                    let message = format!("Tâche de reprise interrompue à l'arrêt : {error}");
+                    cleanup_failure = Some(message.clone());
+                    if let Some(ack) = req.ack.take() {
+                        let _ = ack.send(Err(DaemonError::InvalidConfiguration(message)));
+                    }
                     continue;
                 }
-                // Sans demandeur vivant, poursuivre l'arrêt dès que le travail
-                // se termine tout en conservant le verrou entre-temps.
-                state.broker_activity.close_and_wait().await;
-            }
-            let res = execute_drain_and_stop(
-                &state,
-                &store,
-                &params.rdv_dir,
-                &params.controller,
-                effective_drain_timeout,
-                &req.reason,
-            )
-            .await;
-
-            match res {
-                Ok(report) => {
-                    state.set_mode(DaemonMode::Stopped);
-                    state.subscriptions.close_all();
-                    state.stop_accepting();
-                    drop(store);
-                    drop(state);
-
-                    if let Some(accept_handle) = accept_opt.take() {
-                        let _ =
-                            tokio::time::timeout(Duration::from_millis(250), accept_handle).await;
+                let effective_drain_timeout =
+                    req.drain_timeout_override.unwrap_or(params.drain_timeout);
+                let drain_started_at = tokio::time::Instant::now();
+                if tokio::time::timeout(
+                    effective_drain_timeout,
+                    state.broker_activity.close_and_wait(),
+                )
+                .await
+                .is_err()
+                {
+                    if let Some(ack) = req.ack.take() {
+                        let _ = ack.send(Err(DaemonError::InvalidConfiguration(String::from(
+                            "Travaux broker encore actifs ; verrou d'autorité conservé",
+                        ))));
+                        continue;
                     }
-
-                    drain_active_connections(&params.active_conns, effective_drain_timeout).await;
-
-                    // Libérer socket + state + UnleashStore + verrou OS flock hors thread Tokio runtime
-                    // (StoreWriterHandle::drop appelle blocking_recv()).
-                    let sock_drop = params.socket_path.clone();
-                    let proof_dir = params.rdv_dir.clone();
-                    let admin_proof = params.admin_proof.clone();
-                    let state_drop = state_opt.take();
-                    let store_drop = store_opt.take();
-                    let lock_drop = lock_opt.take();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        let _ = std::fs::remove_file(&sock_drop);
-                        remove_owned_admin_proof(&proof_dir, &admin_proof);
-                        drop(state_drop);
-                        drop(store_drop);
-                        drop(lock_drop);
-                    })
-                    .await;
-
+                    // Sans demandeur vivant, poursuivre l'arrêt dès que le travail
+                    // se termine tout en conservant le verrou entre-temps.
+                    state.broker_activity.close_and_wait().await;
+                }
+                let remaining = effective_drain_timeout.saturating_sub(drain_started_at.elapsed());
+                let workers_closed = if let Ok(closed) =
+                    tokio::time::timeout(remaining, state.invocation_workers.close_and_wait()).await
+                {
+                    closed
+                } else {
+                    if let Some(ack) = req.ack.take() {
+                        let _ = ack.send(Err(DaemonError::InvalidConfiguration(String::from(
+                            "Workers d'invocation encore actifs ; verrou d'autorité conservé",
+                        ))));
+                        continue;
+                    }
+                    state.invocation_workers.close_and_wait().await
+                };
+                if !workers_closed {
+                    let message = String::from(
+                        "Fermeture des workers d'invocation incertaine ; verrou d'autorité conservé",
+                    );
+                    if let Some(ack) = req.ack.take() {
+                        let _ = ack.send(Err(DaemonError::InvalidConfiguration(message.clone())));
+                    }
+                    cleanup_failure = Some(message);
+                    continue;
+                }
+                let result = execute_drain_and_stop(
+                    &state,
+                    &store,
+                    &params.rdv_dir,
+                    &params.controller,
+                    effective_drain_timeout,
+                    &req.reason,
+                )
+                .await;
+                match result {
+                    Ok(report) => stopped_report = Some(report),
+                    Err(error) => {
+                        if let Some(ack) = req.ack.take() {
+                            let _ = ack.send(Err(error));
+                        }
+                        continue;
+                    }
+                }
+            }
+            let timeout = req
+                .ack
+                .as_ref()
+                .map(|_| req.drain_timeout_override.unwrap_or(params.drain_timeout));
+            match resources
+                .finish(
+                    &params.active_conns,
+                    &params.socket_path,
+                    &params.rdv_dir,
+                    &params.admin_proof,
+                    timeout,
+                )
+                .await
+            {
+                Ok(()) => {
+                    let Some(report) = stopped_report.clone() else {
+                        break;
+                    };
                     let _ = params.stopped_tx.send(Some(report.clone()));
                     if let Some(ack) = req.ack {
                         let _ = ack.send(Ok(report.clone()));
@@ -759,48 +1226,79 @@ fn spawn_drain_coordinator(params: DrainCoordinatorParams) {
                             let _ = ack.send(Ok(report.clone()));
                         }
                     }
+                    break;
                 }
-                Err(err) => {
+                Err(ShutdownCleanupError::Pending(message)) => {
                     if let Some(ack) = req.ack {
-                        let _ = ack.send(Err(err));
+                        let _ = ack.send(Err(DaemonError::InvalidConfiguration(message.into())));
+                    }
+                }
+                Err(ShutdownCleanupError::Failed(error)) => {
+                    cleanup_failure = Some(error.to_string());
+                    tracing::error!(error = %error, "Arrêt incomplet ; autorité non acquittée");
+                    if let Some(ack) = req.ack {
+                        let _ = ack.send(Err(error));
                     }
                 }
             }
         }
+        if cleanup_failure.is_some() {
+            // A close/join failure is not proof that a detached mutator ended.
+            // Retain the remaining authority even after its requesters disappear.
+            std::future::pending::<()>().await;
+        }
         if let Some(recovery_handle) = recovery_opt.take() {
             recovery_handle.abort();
         }
-        if let Some(state) = &state_opt {
+        if let Some(state) = &resources.state {
+            state.mark_draining();
             state.broker_activity.close_and_wait().await;
-        }
-        let state_drop = state_opt.take();
-        let store_drop = store_opt.take();
-        let lock_drop = lock_opt.take();
-        if state_drop.is_some() || store_drop.is_some() || lock_drop.is_some() {
-            let _ = tokio::task::spawn_blocking(move || {
-                drop(state_drop);
-                drop(store_drop);
-                drop(lock_drop);
-            })
-            .await;
+            if !state.invocation_workers.close_and_wait().await {
+                std::future::pending::<()>().await;
+            }
         }
     });
 }
 
-async fn drain_active_connections(
+async fn drain_connection_tasks(
     active_conns: &Mutex<Vec<tokio::task::JoinHandle<()>>>,
-    timeout: Duration,
-) {
-    let tasks: Vec<tokio::task::JoinHandle<()>> = {
+    deadline: Option<tokio::time::Instant>,
+) -> Result<(), ShutdownCleanupError> {
+    let tasks = {
         let mut guard = active_conns.lock().unwrap_or_else(PoisonError::into_inner);
         std::mem::take(&mut *guard)
     };
-    let wait_all = async {
-        for task in tasks {
-            let _ = task.await;
+    let mut pending = std::collections::VecDeque::from(tasks);
+    while let Some(mut task) = pending.pop_front() {
+        let result = if let Some(deadline) = deadline {
+            if let Ok(result) = tokio::time::timeout_at(deadline, &mut task).await {
+                result
+            } else {
+                pending.push_front(task);
+                active_conns
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .extend(pending);
+                return Err(ShutdownCleanupError::Pending(
+                    "Connexions IPC encore actives ; verrou d'autorité conservé",
+                ));
+            }
+        } else {
+            task.await
+        };
+        if let Err(error) = result {
+            active_conns
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .extend(pending);
+            return Err(ShutdownCleanupError::Failed(
+                DaemonError::InvalidConfiguration(format!(
+                    "Terminaison d'une connexion IPC interrompue : {error}"
+                )),
+            ));
         }
-    };
-    let _ = tokio::time::timeout(timeout.min(Duration::from_secs(2)), wait_all).await;
+    }
+    Ok(())
 }
 
 async fn execute_drain_and_stop(
@@ -1048,5 +1546,529 @@ mod proof_cleanup_tests {
         assert!(result.is_err());
         assert_eq!(std::fs::read(&path).unwrap(), replacement.as_bytes());
         std::fs::remove_file(path).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod shutdown_ownership_tests {
+    use super::*;
+    use unleash_testkit::local_test_dir;
+
+    #[tokio::test]
+    async fn draining_is_visible_to_a_late_subscriber() {
+        let directory = local_test_dir("shutdown-late-subscriber").unwrap();
+        let configuration = DaemonConfig {
+            data_root: Some(directory.path().join("data")),
+            rendezvous_dir: Some(directory.path().join("rdv")),
+            shutdown_drain_timeout: Duration::from_secs(5),
+            ..DaemonConfig::default()
+        };
+        let DaemonStartOutcome::Started(handle) =
+            UnleashDaemon::start(configuration).await.unwrap()
+        else {
+            panic!("fixture requires a fresh daemon");
+        };
+        handle.wait_ready().await.unwrap();
+        let state = handle.test_runtime_state();
+        let active = state.broker_activity.admit().unwrap();
+        assert_eq!(state.drain_started_tx.receiver_count(), 0);
+        let stop = tokio::spawn(async move { handle.shutdown_graceful("fixture complete").await });
+
+        let signal = tokio::time::timeout(Duration::from_secs(5), async {
+            // The coordinator closes admission after publishing the drain signal.
+            while state.broker_activity.admit().is_some() {
+                tokio::task::yield_now().await;
+            }
+            (
+                state.current_mode(),
+                *state.subscribe_drain_started().borrow(),
+            )
+        })
+        .await;
+        drop(state);
+        drop(active);
+        stop.await.unwrap().unwrap();
+        assert_eq!(
+            signal.unwrap(),
+            (DaemonMode::Draining, true),
+            "the drain signal must outlive its subscribers"
+        );
+    }
+
+    async fn failed_release_keeps_coordinator_authority(panics: bool) {
+        let directory = local_test_dir("shutdown-release-failure").unwrap();
+        let rendezvous = directory.path().join("rdv");
+        let data = directory.path().join("data");
+        let mut resources = ShutdownResources {
+            state: None,
+            store: None,
+            lock: Some(Arc::new(Mutex::new(
+                AuthorityLock::acquire_in(&rendezvous, &data).unwrap(),
+            ))),
+            accept: None,
+        };
+        let result = resources
+            .release_authority_with(move |_lock| {
+                assert!(!panics, "injected blocking release panic");
+                Err(PlatformError::Io(std::io::Error::other(
+                    "injected blocking release failure",
+                )))
+            })
+            .await;
+        assert!(matches!(result, Err(ShutdownCleanupError::Failed(_))));
+        assert!(
+            matches!(
+                AuthorityLock::acquire_in(&rendezvous, &data),
+                Err(PlatformError::DaemonAlreadyRunning { .. }
+                    | PlatformError::AuthorityAlreadyActive { .. })
+            ),
+            "release error abandoned the live coordinator's authority"
+        );
+        assert!(resources.lock.is_some());
+        resources
+            .release_authority_with(AuthorityLock::release)
+            .await
+            .unwrap();
+        assert!(resources.lock.is_none());
+        assert!(AuthorityLock::acquire_in(&rendezvous, &data).is_ok());
+    }
+
+    #[tokio::test]
+    async fn release_error_keeps_coordinator_authority() {
+        failed_release_keeps_coordinator_authority(false).await;
+    }
+
+    #[tokio::test]
+    async fn release_join_error_keeps_coordinator_authority() {
+        failed_release_keeps_coordinator_authority(true).await;
+    }
+
+    #[tokio::test]
+    async fn dropping_owner_after_release_error_keeps_authority() {
+        let directory = local_test_dir("shutdown-release-error-drop").unwrap();
+        let rendezvous = directory.path().join("rdv");
+        let data = directory.path().join("data");
+        let lock = Arc::new(Mutex::new(
+            AuthorityLock::acquire_in(&rendezvous, &data).unwrap(),
+        ));
+        let retained = Arc::downgrade(&lock);
+        let mut resources = ShutdownResources {
+            state: None,
+            store: None,
+            lock: Some(lock),
+            accept: None,
+        };
+        let result = resources
+            .release_authority_with(|_| {
+                Err(PlatformError::Io(std::io::Error::other(
+                    "injected release error",
+                )))
+            })
+            .await;
+        drop(resources);
+        let protected = matches!(
+            AuthorityLock::acquire_in(&rendezvous, &data),
+            Err(PlatformError::DaemonAlreadyRunning { .. }
+                | PlatformError::AuthorityAlreadyActive { .. })
+        );
+        // Clean up the fixture after observing the lock with no extra owner.
+        if let Some(lock) = retained.upgrade() {
+            lock.lock().unwrap().release().unwrap();
+        }
+        assert!(matches!(result, Err(ShutdownCleanupError::Failed(_))));
+        assert!(
+            protected,
+            "failed release abandoned authority when the owner was dropped"
+        );
+    }
+
+    // REQ-CORE-001 / REQ-CORE-007: a connection timeout must keep ownership
+    // of an admitted blocking writer until its real completion.
+    #[tokio::test]
+    async fn timed_out_connection_keeps_its_blocking_store_mutator_tracked() {
+        let directory = local_test_dir("shutdown-blocking-owner").unwrap();
+        let root = directory.path().to_path_buf();
+        let store = Arc::new(
+            tokio::task::spawn_blocking(move || UnleashStore::open(StoreConfig::new(root)))
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        let writer = Arc::clone(&store);
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            tokio::task::spawn_blocking(move || {
+                let _ = started_tx.send(());
+                release_rx.recv().unwrap();
+                writer
+                    .register_principal("late-mutator", "system", "fixture:late-mutator")
+                    .unwrap();
+                drop(writer);
+                let _ = done_tx.send(());
+            })
+            .await
+            .unwrap();
+        });
+        let connections = Mutex::new(vec![task]);
+        started_rx.await.unwrap();
+        let _ = drain_connection_tasks(&connections, Some(tokio::time::Instant::now())).await;
+        let retained = connections
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len();
+        let owners = Arc::strong_count(&store);
+        release_tx.send(()).unwrap();
+        done_rx.await.unwrap();
+        let _ = drain_connection_tasks(
+            &connections,
+            Some(tokio::time::Instant::now() + Duration::from_secs(5)),
+        )
+        .await;
+        tokio::task::spawn_blocking(move || drop(store))
+            .await
+            .unwrap();
+        assert!(owners > 1, "the blocking mutator must still own the Store");
+        assert_eq!(retained, 1, "timeout detached an admitted connection");
+    }
+
+    #[tokio::test]
+    async fn shutdown_keeps_authority_until_a_detached_store_owner_really_finishes() {
+        let directory = local_test_dir("shutdown-retained-store").unwrap();
+        let data = directory.path().join("data");
+        let rendezvous = directory.path().join("rdv");
+        let configuration = DaemonConfig {
+            data_root: Some(data.clone()),
+            rendezvous_dir: Some(rendezvous.clone()),
+            shutdown_drain_timeout: Duration::from_millis(10),
+            ..DaemonConfig::default()
+        };
+        let DaemonStartOutcome::Started(handle) =
+            UnleashDaemon::start(configuration.clone()).await.unwrap()
+        else {
+            panic!("a new fixture authority is required");
+        };
+        let retained_store = Arc::clone(&handle.test_runtime_state().store);
+        let error = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match handle.shutdown_graceful("retained Store owner").await {
+                    Err(DaemonError::InvalidConfiguration(message))
+                        if message.starts_with("Propriétaires du Store encore actifs") =>
+                    {
+                        break;
+                    }
+                    Err(DaemonError::InvalidConfiguration(_)) => tokio::task::yield_now().await,
+                    result => panic!("shutdown cannot finish with a retained Store: {result:?}"),
+                }
+            }
+        })
+        .await;
+        assert!(error.is_ok(), "shutdown never reported the retained owner");
+        assert!(matches!(
+            AuthorityLock::acquire_in(&rendezvous, &data),
+            Err(PlatformError::DaemonAlreadyRunning { .. })
+        ));
+        tokio::task::spawn_blocking(move || drop(retained_store))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if handle.shutdown_graceful("owner finished").await.is_ok() {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let DaemonStartOutcome::Started(restarted) =
+            UnleashDaemon::start(configuration).await.unwrap()
+        else {
+            panic!("authority must be immediately reusable after shutdown Ok");
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if restarted
+                    .shutdown_graceful("fixture complete")
+                    .await
+                    .is_ok()
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    // REQ-CORE-001 / REQ-CORE-007: cancellation must retain the authority
+    // until a transaction on the dedicated writer has actually ended.
+    #[tokio::test]
+    async fn canceling_shutdown_owner_keeps_authority_while_writer_can_mutate() {
+        let directory = local_test_dir("shutdown-aborted-owner").unwrap();
+        let data = directory.path().join("data");
+        let rendezvous = directory.path().join("rdv");
+        let root = data.clone();
+        let store = Arc::new(
+            tokio::task::spawn_blocking(move || UnleashStore::open(StoreConfig::new(root)))
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        let lock = AuthorityLock::acquire_in(&rendezvous, &data).unwrap();
+        let writer = Arc::clone(&store);
+        let resources = ShutdownResources {
+            state: None,
+            store: Some(store),
+            lock: Some(Arc::new(Mutex::new(lock))),
+            accept: None,
+        };
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let mutation = tokio::task::spawn_blocking(move || {
+            writer.execute_in_writer_tx(unleash_store::WriteCriticality::Normal, move |tx, now| {
+                let _ = entered_tx.send(());
+                // The dedicated writer owns this deadline even if a broken Drop blocks Tokio.
+                release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                tx.execute(
+                    "INSERT INTO principals(principal_id,principal_kind,actor_id,created_at_ms)
+                     VALUES('late-owner','system','fixture:late-owner',?1)",
+                    [now.as_i64()],
+                )?;
+                Ok(())
+            })
+        });
+        tokio::time::timeout(Duration::from_secs(5), entered_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        let (owner_started_tx, owner_started_rx) = tokio::sync::oneshot::channel();
+        let owner = tokio::spawn(async move {
+            let _ = owner_started_tx.send(());
+            std::future::pending::<()>().await;
+            drop(resources);
+        });
+        owner_started_rx.await.unwrap();
+        owner.abort();
+        let cancellation = owner.await.unwrap_err();
+
+        let protected = matches!(
+            AuthorityLock::acquire_in(&rendezvous, &data),
+            Err(PlatformError::DaemonAlreadyRunning { .. }
+                | PlatformError::AuthorityAlreadyActive { .. })
+        );
+        release_tx.send(()).unwrap();
+        mutation.await.unwrap().unwrap();
+        assert!(cancellation.is_cancelled());
+        assert!(
+            protected,
+            "cancellation released authority while a transaction was still open"
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match AuthorityLock::acquire_in(&rendezvous, &data) {
+                    Ok(_) => break,
+                    Err(
+                        PlatformError::DaemonAlreadyRunning { .. }
+                        | PlatformError::AuthorityAlreadyActive { .. },
+                    ) => {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    other => panic!("unexpected authority result: {other:?}"),
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    struct CommitPause {
+        entered: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        release: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl unleash_store::CutpointObserver for CommitPause {
+        fn hit(
+            &self,
+            point: unleash_store::StoreCutpoint,
+        ) -> Result<(), unleash_store::StoreError> {
+            if point == unleash_store::StoreCutpoint::C1BeforeCommandCommit
+                && let Some(entered) = self.entered.lock().unwrap().take()
+            {
+                entered.send(()).unwrap();
+                // The dedicated writer must time out even if cleanup blocks Tokio.
+                self.release
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
+            }
+            Ok(())
+        }
+    }
+
+    fn pending_project_command(
+        project: unleash_domain::ProjectId,
+        lineage: unleash_domain::AuthorityGeneration,
+    ) -> unleash_store::CommitCommandRequest {
+        use unleash_domain::{ActorId, CommandId, RequestId, Revision};
+        use unleash_protocol::{CommandEnvelope, ProtocolVersion, ReceiptState};
+        use unleash_store::{AggregateKind, CommandMutation, CommitCommandRequest};
+
+        CommitCommandRequest {
+            actor_id: ActorId::new("user:fixture").unwrap(),
+            envelope: CommandEnvelope {
+                protocol_version: ProtocolVersion,
+                request_id: RequestId::from_u128(2),
+                command_id: CommandId::from_u128(3),
+                authority_generation: lineage,
+                actor_ref: None,
+                project_id: Some(project),
+                aggregate_id: project.as_uuid(),
+                expected_revision: Revision::INITIAL,
+                command_type: "CreateProject".to_owned(),
+                payload: serde_json::Map::new(),
+            },
+            target_aggregate: AggregateKind::Project,
+            operation_id: None,
+            receipt_state: ReceiptState::Completed,
+            result_ref: None,
+            retention_days_override: None,
+            fence_assertion: None,
+            mutation: CommandMutation::CreateProject {
+                project_id: project,
+                name: "queued write before cancellation".to_owned(),
+                weight: 1,
+            },
+            events: Vec::new(),
+            capacity_reservations: Vec::new(),
+            budget_reservations: Vec::new(),
+        }
+    }
+
+    fn project_is_committed(db_path: PathBuf, project: unleash_domain::ProjectId) -> bool {
+        let db = rusqlite::Connection::open_with_flags(
+            db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let found: bool = db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM projects WHERE project_id = ?1)",
+                    [project.to_string()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            if found || std::time::Instant::now() >= deadline {
+                return found;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    // REQ-CORE-001 / REQ-CORE-007: once exclusive ownership of the Store has moved to
+    // the blocking cleanup job, canceling the async continuation still cannot release authority.
+    #[tokio::test]
+    async fn canceling_shutdown_after_store_handoff_keeps_authority_until_writer_joins() {
+        let directory = local_test_dir("shutdown-aborted-blocking-handoff").unwrap();
+        let data = directory.path().join("data");
+        let rendezvous = directory.path().join("rdv");
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let mut config = StoreConfig::new(&data);
+        let db_path = config.db_path.clone();
+        config.cutpoints = Arc::new(CommitPause {
+            entered: Mutex::new(Some(entered_tx)),
+            release: Mutex::new(release_rx),
+        });
+        let store = Arc::new(
+            tokio::task::spawn_blocking(move || UnleashStore::open(config))
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        let lock = AuthorityLock::acquire_in(&rendezvous, &data).unwrap();
+        let socket_path = lock.socket_path().to_path_buf();
+        let project = unleash_domain::ProjectId::from_u128(1);
+        let weak_store = Arc::downgrade(&store);
+        let lineage = store.active_authority_generation().unwrap();
+        let mut submitted =
+            Box::pin(store.commit_command_async(pending_project_command(project, lineage)));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                result = &mut submitted => panic!("command did not pause at C1: {result:?}"),
+                entered = entered_rx => entered.unwrap(),
+            }
+        })
+        .await
+        .unwrap();
+        drop(submitted);
+        assert_eq!(weak_store.strong_count(), 1);
+
+        let mut resources = ShutdownResources {
+            state: None,
+            store: Some(store),
+            lock: Some(Arc::new(Mutex::new(lock))),
+            accept: None,
+        };
+        let cleanup_dir = rendezvous.clone();
+        let owner = tokio::spawn(async move {
+            resources
+                .finish(
+                    &Mutex::new(Vec::new()),
+                    &socket_path,
+                    &cleanup_dir,
+                    &AdminProof::from_hex(&"0".repeat(64)).unwrap(),
+                    None,
+                )
+                .await
+        });
+        // Once the Arc is unwrapped, this current-thread runtime cannot resume the
+        // test until finish has submitted the blocking shutdown and yielded on its join.
+        let handoff = tokio::time::timeout(Duration::from_secs(3), async {
+            while weak_store.strong_count() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        owner.abort();
+        let cancellation = owner.await;
+        let protected = matches!(
+            AuthorityLock::acquire_in(&rendezvous, &data),
+            Err(PlatformError::DaemonAlreadyRunning { .. }
+                | PlatformError::AuthorityAlreadyActive { .. })
+        );
+        release_tx.send(()).unwrap();
+        let _lock = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match AuthorityLock::acquire_in(&rendezvous, &data) {
+                    Ok(lock) => break lock,
+                    Err(
+                        PlatformError::DaemonAlreadyRunning { .. }
+                        | PlatformError::AuthorityAlreadyActive { .. },
+                    ) => {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    other => panic!("unexpected authority result: {other:?}"),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let persisted = tokio::task::spawn_blocking(move || project_is_committed(db_path, project))
+            .await
+            .unwrap();
+        assert!(handoff.is_ok(), "the Store never moved to the blocking job");
+        assert!(cancellation.unwrap_err().is_cancelled());
+        assert!(
+            protected,
+            "authority released while the transferred writer was open"
+        );
+        assert!(
+            persisted,
+            "the admitted command must finish before re-acquisition"
+        );
     }
 }

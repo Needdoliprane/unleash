@@ -11,10 +11,14 @@ use unleash_platform::{ProcessVerification, inspect_process_identity, verify_pro
 use unleash_protocol::{
     EventCausation, EventCausationKind, EventEnvelope, Sensitivity, canonical_sha256,
 };
-use unleash_store::{DaemonStateRow, UnleashStore, WriteCriticality};
+use unleash_store::{
+    DaemonStateRow, UnleashStore, WriteCriticality, ensure_global_execution_pool_tx,
+};
 use uuid::Uuid;
 
 use crate::error::DaemonError;
+
+mod invocations;
 
 /// Barrière déterministe injectable permettant aux tests d'observer le daemon en mode `recovering`
 /// sans aucun `sleep` de synchronisation (`T-F001-006`).
@@ -165,6 +169,7 @@ pub fn classify_and_finish_recovery(
     previous_mode: DaemonMode,
     started_event_id: Uuid,
 ) -> Result<(DaemonStateRow, Vec<EventEnvelope>), DaemonError> {
+    let config = store.config().clone();
     let id_gen = Arc::clone(&store.config().id_generator);
     let ready_event_id = id_gen.new_uuid();
 
@@ -248,12 +253,10 @@ pub fn classify_and_finish_recovery(
                 }
             }
 
-            // 3. Invocations actives -> reconciling (sans nouvelle admission)
-            tx.execute(
-                "UPDATE invocations SET state = 'reconciling', revision = revision + 1
-                 WHERE state IN ('admitted', 'running', 'checkpointing')",
-                [],
-            )?;
+            // 3. Classifier les tentatives historiques sans disposer leurs ressources.
+            emitted_events.extend(invocations::reconcile_invocations(
+                tx, &config, &row, started_event_id, now_ms,
+            )?);
 
             // 4. Mettre à jour l'état des processus observés
             for (proc_id, new_state) in &process_verdicts {
@@ -270,6 +273,14 @@ pub fn classify_and_finish_recovery(
             };
             let next_mode = unleash_domain::transition_daemon_mode(row.mode, target_mode)?;
             let next_rev = row.revision.next();
+            if next_mode == DaemonMode::Ready {
+                emitted_events.extend(
+                    unleash_store::terminal_allocations::recover_undispatched_terminal_releases_tx(
+                        tx, &config, now_ms,
+                    )?,
+                );
+                ensure_global_execution_pool_tx(tx, id_gen.as_ref())?;
+            }
 
             tx.execute(
                 "UPDATE daemon_state SET mode = ?1, revision = ?2 WHERE singleton = 1",

@@ -5,12 +5,13 @@
 
 use crate::ipc::{DaemonRuntimeState, publish_committed_events_ordered};
 use std::sync::{Arc, Weak};
+use unleash_action_broker::journal::PendingAuthorization;
 use unleash_action_broker::{
     ActionBrokerError, ActionIntent, ActionProvenance, AuthorizationCause, AuthorizationDecision,
-    AuthorizationOutcome, BoxFuture, BrokerJournalEntry, BrokerJournalError, BrokerJournalPort,
-    ExecutorKind, ObservationCause, SubjectKind,
+    AuthorizationEvaluation, AuthorizationOutcome, BoxFuture, BrokerJournalEntry,
+    BrokerJournalError, BrokerJournalPort, ExecutorKind, ObservationCause, SubjectKind,
 };
-use unleash_domain::{ActionOrigin, ReceiptId, Revision};
+use unleash_domain::{ActionId, ActionOrigin, ReceiptId, Revision};
 use unleash_protocol::canonical_sha256;
 use unleash_store::{
     BrokerActionReceipt, BrokerAuthorizationCause, BrokerAuthorizationDecision,
@@ -19,10 +20,29 @@ use unleash_store::{
     UnleashStore,
 };
 
+type TerminalLaunchObservationSlot =
+    std::sync::Mutex<Option<unleash_store::terminal_allocations::TerminalLaunchObservation>>;
+type TerminalControlObservationSlot =
+    std::sync::Mutex<Option<unleash_store::terminal_allocations::TerminalControlObservation>>;
+type TerminalInputObservationSlot = std::sync::Mutex<
+    Option<unleash_store::terminal_allocations::terminal_input_types::TerminalInputObservation>,
+>;
+type TerminalRenewalObservationSlot = std::sync::Mutex<
+    Option<unleash_store::terminal_allocations::terminal_renewal_types::TerminalRenewalObservation>,
+>;
+type TerminalReleaseObservationSlot = std::sync::Mutex<
+    Option<unleash_store::terminal_allocations::terminal_release_types::TerminalReleaseObservation>,
+>;
+
 /// Broker journal backed by a durable Store port.
 pub(crate) struct SqliteBrokerJournal {
     store: Arc<UnleashStore>,
     runtime: Option<Weak<DaemonRuntimeState>>,
+    terminal_observation: Option<Arc<TerminalLaunchObservationSlot>>,
+    terminal_control_observation: Option<Arc<TerminalControlObservationSlot>>,
+    terminal_input_observation: Option<Arc<TerminalInputObservationSlot>>,
+    terminal_renewal_observation: Option<Arc<TerminalRenewalObservationSlot>>,
+    terminal_release_observation: Option<Arc<TerminalReleaseObservationSlot>>,
 }
 
 impl SqliteBrokerJournal {
@@ -32,6 +52,11 @@ impl SqliteBrokerJournal {
         Self {
             store: Arc::clone(&runtime.store),
             runtime: Some(Arc::downgrade(runtime)),
+            terminal_observation: None,
+            terminal_control_observation: None,
+            terminal_input_observation: None,
+            terminal_renewal_observation: None,
+            terminal_release_observation: None,
         }
     }
 
@@ -40,6 +65,72 @@ impl SqliteBrokerJournal {
         Self {
             store,
             runtime: None,
+            terminal_observation: None,
+            terminal_control_observation: None,
+            terminal_input_observation: None,
+            terminal_renewal_observation: None,
+            terminal_release_observation: None,
+        }
+    }
+
+    pub(crate) fn with_terminal_observation(
+        runtime: &Arc<DaemonRuntimeState>,
+        slot: Arc<TerminalLaunchObservationSlot>,
+    ) -> Self {
+        let mut journal = Self::new(runtime);
+        journal.terminal_observation = Some(slot);
+        journal
+    }
+
+    pub(crate) fn with_terminal_control_observation(
+        runtime: &Arc<DaemonRuntimeState>,
+        slot: Arc<TerminalControlObservationSlot>,
+    ) -> Self {
+        let mut journal = Self::new(runtime);
+        journal.terminal_control_observation = Some(slot);
+        journal
+    }
+
+    pub(crate) fn with_terminal_input_observation(
+        runtime: &Arc<DaemonRuntimeState>,
+        slot: Arc<TerminalInputObservationSlot>,
+    ) -> Self {
+        let mut journal = Self::new(runtime);
+        journal.terminal_input_observation = Some(slot);
+        journal
+    }
+
+    pub(crate) fn with_terminal_renewal_observation(
+        runtime: &Arc<DaemonRuntimeState>,
+        slot: Arc<TerminalRenewalObservationSlot>,
+    ) -> Self {
+        let mut journal = Self::new(runtime);
+        journal.terminal_renewal_observation = Some(slot);
+        journal
+    }
+
+    pub(crate) fn with_terminal_release_observation(
+        runtime: &Arc<DaemonRuntimeState>,
+        slot: Arc<TerminalReleaseObservationSlot>,
+    ) -> Self {
+        let mut journal = Self::new(runtime);
+        journal.terminal_release_observation = Some(slot);
+        journal
+    }
+
+    fn project_entry(
+        &self,
+        entry: &BrokerJournalEntry,
+    ) -> Result<(BrokerEvaluation, BrokerIntent, BrokerPhase), BrokerJournalError> {
+        if self.terminal_observation.is_some()
+            || self.terminal_control_observation.is_some()
+            || self.terminal_input_observation.is_some()
+            || self.terminal_renewal_observation.is_some()
+            || self.terminal_release_observation.is_some()
+        {
+            project_terminal(entry)
+        } else {
+            project(entry)
         }
     }
 }
@@ -95,7 +186,13 @@ fn intention(intent: &ActionIntent) -> Result<BrokerIntent, BrokerJournalError> 
 #[path = "broker_journal_sqlite_tests.rs"]
 mod sqlite_tests;
 
-fn decision(d: &AuthorizationDecision) -> Result<BrokerAuthorizationDecision, BrokerJournalError> {
+#[cfg(test)]
+#[path = "terminal_unknown_sqlite_tests.rs"]
+mod terminal_unknown_sqlite_tests;
+
+pub(crate) fn decision(
+    d: &AuthorizationDecision,
+) -> Result<BrokerAuthorizationDecision, BrokerJournalError> {
     Ok(BrokerAuthorizationDecision {
         action_id: d.action_id,
         evaluation_id: d.evaluation_id,
@@ -139,7 +236,7 @@ fn receipt(value: &unleash_action_broker::ActionReceipt) -> BrokerActionReceipt 
     clippy::too_many_lines,
     reason = "Projection exhaustive et contrôles de corrélation des quatre phases"
 )]
-fn project(
+pub(crate) fn project(
     entry: &BrokerJournalEntry,
 ) -> Result<(BrokerEvaluation, BrokerIntent, BrokerPhase), BrokerJournalError> {
     let (evaluation, source) = match entry {
@@ -273,15 +370,128 @@ fn project(
     ))
 }
 
+fn commit_journal_phase(
+    store: &UnleashStore,
+    request: BrokerPhaseRequest,
+    terminal_slot: Option<&TerminalLaunchObservationSlot>,
+    control_slot: Option<&TerminalControlObservationSlot>,
+    input_slot: Option<&TerminalInputObservationSlot>,
+    renewal_slot: Option<&TerminalRenewalObservationSlot>,
+    release_slot: Option<&TerminalReleaseObservationSlot>,
+) -> Result<unleash_store::BrokerPhaseCommit, BrokerJournalError> {
+    let phase_name = match &request.phase {
+        BrokerPhase::Authorizing { .. } => "authorizing",
+        BrokerPhase::Authorization { .. } => "authorization",
+        BrokerPhase::Dispatch { .. } => "dispatch",
+        BrokerPhase::Observation { .. } => "observation",
+    };
+    let successful_observation = matches!(
+        &request.phase,
+        BrokerPhase::Observation { receipt, .. }
+            if receipt.state == unleash_domain::ActionState::ObservedSuccess
+    );
+    let (terminal_observation, control_observation, input_observation, renewal_observation) =
+        if successful_observation {
+            // Keep the exact proof after precommit errors or a lost ACK.
+            // Re-appending the observation never invokes the executor.
+            let terminal = terminal_slot.and_then(|slot| slot.lock().ok()?.clone());
+            let control = control_slot.and_then(|slot| slot.lock().ok()?.clone());
+            let input = input_slot.and_then(|slot| slot.lock().ok()?.clone());
+            let renewal = renewal_slot.and_then(|slot| slot.lock().ok()?.clone());
+            (terminal, control, input, renewal)
+        } else {
+            (None, None, None, None)
+        };
+    let release_observation = if successful_observation {
+        release_slot.and_then(|slot| slot.lock().ok()?.clone())
+    } else {
+        None
+    };
+    let committed = if let Some(observation) = release_observation {
+        store.commit_terminal_release_observation(observation, request)
+    } else if let Some(observation) = renewal_observation {
+        store.commit_terminal_renewal_observation(observation, request)
+    } else if let Some(observation) = input_observation {
+        store.commit_terminal_input_observation(observation, request)
+    } else if let Some(observation) = control_observation {
+        store.commit_terminal_control_observation(observation, request)
+    } else if let Some(observation) = terminal_observation {
+        store.commit_terminal_launch_observation(observation, request)
+    } else {
+        store.commit_broker_phase(request)
+    };
+    committed.map_err(|error| {
+        tracing::warn!(
+            broker_phase = phase_name,
+            code = %error.error_code(),
+            reason = ?error.reason_code(),
+            "Broker durable phase refused"
+        );
+        BrokerJournalError
+    })
+}
+
 impl BrokerJournalPort for SqliteBrokerJournal {
+    fn load_pending_authorization(
+        &self,
+        action_id: ActionId,
+    ) -> BoxFuture<'_, Result<Option<PendingAuthorization>, BrokerJournalError>> {
+        Box::pin(async move {
+            let (activity, authority) = if let Some(runtime) = &self.runtime {
+                let runtime = runtime.upgrade().ok_or(BrokerJournalError)?;
+                let activity = runtime.broker_activity.admit().ok_or(BrokerJournalError)?;
+                (
+                    Some(activity),
+                    Some((runtime.authority_generation, runtime.daemon_epoch)),
+                )
+            } else {
+                (None, None)
+            };
+            let store = Arc::clone(&self.store);
+            tokio::task::spawn_blocking(move || {
+                let _activity = activity;
+                let Some((evaluation, stored)) = store
+                    .read_pending_broker_authorization(action_id)
+                    .map_err(|_| BrokerJournalError)?
+                else {
+                    return Ok(None);
+                };
+                let fence = stored.lineage_fence;
+                if authority.is_some_and(|id| id != (fence.authority_generation, fence.epoch)) {
+                    return Err(BrokerJournalError);
+                }
+                let manifest = serde_json::Value::Object(stored.manifest);
+                let intent = serde_json::from_value(manifest).map_err(|_| BrokerJournalError)?;
+                let digest = canonical_sha256(&intent).map_err(|_| BrokerJournalError)?;
+                if digest != stored.intent_digest {
+                    return Err(BrokerJournalError);
+                }
+                Ok(Some(PendingAuthorization {
+                    evaluation: AuthorizationEvaluation {
+                        evaluation_id: evaluation.evaluation_id,
+                        previous_evaluation_id: evaluation.previous_evaluation_id,
+                    },
+                    intent,
+                }))
+            })
+            .await
+            .map_err(|_| BrokerJournalError)?
+        })
+    }
+
     fn append<'a>(
         &'a self,
         entry: &'a BrokerJournalEntry,
     ) -> BoxFuture<'a, Result<(), BrokerJournalError>> {
         Box::pin(async move {
-            let (evaluation, intent, phase) = project(entry)?;
+            let (evaluation, intent, phase) = self.project_entry(entry)?;
             let store = Arc::clone(&self.store);
             let runtime = self.runtime.clone();
+            let terminal_slot = self.terminal_observation.clone();
+            let control_slot = self.terminal_control_observation.clone();
+            let input_slot = self.terminal_input_observation.clone();
+            let renewal_slot = self.terminal_renewal_observation.clone();
+            let release_slot = self.terminal_release_observation.clone();
             let activity = match &runtime {
                 Some(runtime) => Some(Arc::new(
                     runtime
@@ -313,9 +523,15 @@ impl BrokerJournalPort for SqliteBrokerJournal {
                         evaluation,
                         phase,
                     };
-                    let commit = store
-                        .commit_broker_phase(request)
-                        .map_err(|_| BrokerJournalError)?;
+                    let commit = commit_journal_phase(
+                        &store,
+                        request,
+                        terminal_slot.as_deref(),
+                        control_slot.as_deref(),
+                        input_slot.as_deref(),
+                        renewal_slot.as_deref(),
+                        release_slot.as_deref(),
+                    )?;
                     Ok::<_, BrokerJournalError>((commit, dispatch, intent.action_id))
                 })
                 .await;
@@ -373,6 +589,45 @@ impl BrokerJournalPort for SqliteBrokerJournal {
             .map_err(|_| BrokerJournalError)?
         })
     }
+}
+
+fn project_terminal(
+    entry: &BrokerJournalEntry,
+) -> Result<(BrokerEvaluation, BrokerIntent, BrokerPhase), BrokerJournalError> {
+    if let BrokerJournalEntry::Observation {
+        intent,
+        receipt,
+        cause: ObservationCause::Execution,
+        ..
+    } = entry
+        && (intent.verb == unleash_store::TERMINAL_ALLOCATION_VERB
+            || intent.verb == unleash_store::terminal_allocations::TERMINAL_CONTROL_VERB
+            || intent.verb
+                == unleash_store::terminal_allocations::terminal_input_types::TERMINAL_INPUT_VERB
+            || intent.verb
+                == unleash_store::terminal_allocations::terminal_renewal_types::TERMINAL_RENEWAL_VERB
+            || intent.verb
+                == unleash_store::terminal_allocations::terminal_renewal_types::TERMINAL_RESIZE_VERB
+            || intent.verb
+                == unleash_store::terminal_allocations::terminal_release_types::TERMINAL_RELEASE_VERB)
+        && matches!(
+            &intent.resource_refs[..],
+            [unleash_action_broker::NormalizedResourceRef::Terminal(_)]
+        )
+        && receipt.state == unleash_domain::ActionState::OutcomeUnknown
+        && receipt.output_digest.is_none()
+        && receipt.remote_audit_ref.is_none()
+    {
+        // A local executor failure proves only that the dispatch has an unknown
+        // outcome. Keep its exact receipt, never copy untrusted executor text,
+        // and never use this projection to qualify OS facts or success.
+        let mut safe = entry.clone();
+        if let BrokerJournalEntry::Observation { reason, .. } = &mut safe {
+            *reason = None;
+        }
+        return project(&safe);
+    }
+    project(entry)
 }
 
 #[cfg(test)]
@@ -463,6 +718,59 @@ mod tests {
             .secret_refs
             .push(SecretRef::new("unattested-reference").unwrap());
         assert!(intention(&secret).is_err());
+    }
+
+    #[test]
+    fn terminal_unknown_projection_keeps_receipt_and_omits_executor_text() {
+        let (evaluation, mut intent) = fixture();
+        intent.verb = unleash_store::TERMINAL_ALLOCATION_VERB.into();
+        intent.effects_class = unleash_action_broker::EffectsClass::ProcessExec;
+        intent.resource_refs = vec![unleash_action_broker::NormalizedResourceRef::Terminal(
+            unleash_domain::TerminalId::from_u128(99),
+        )];
+        let receipt = unleash_action_broker::ActionReceipt {
+            evaluation_id: evaluation.evaluation_id,
+            action_id: intent.action_id,
+            dispatch_id: unleash_domain::DispatchId::from_u128(100),
+            decision_ref: GuardDecisionRef::new("terminal-local-decision").unwrap(),
+            state: unleash_domain::ActionState::OutcomeUnknown,
+            output_digest: None,
+            enforcement_refs: vec![],
+            remote_audit_ref: None,
+            remote_audit_unavailable: false,
+            observed_at_ms: TimestampMs::new(1234),
+        };
+        let entry = BrokerJournalEntry::Observation {
+            evaluation,
+            intent,
+            receipt: receipt.clone(),
+            observation_revision: Revision::new(1),
+            cause: ObservationCause::Execution,
+            reason: Some("EXECUTOR-TEXT-MUST-NOT-PERSIST".into()),
+        };
+        assert!(
+            project(&entry).is_err(),
+            "generic projection remains closed"
+        );
+        let (_, _, phase) = project_terminal(&entry)
+            .expect("terminal unknown is a durable fact even without an OS proof");
+        let expected = super::receipt(&receipt);
+        assert!(
+            matches!(&phase,BrokerPhase::Observation {receipt,reason:None,..} if receipt==&expected)
+        );
+        assert!(
+            !serde_json::to_string(&phase)
+                .unwrap()
+                .contains("EXECUTOR-TEXT")
+        );
+        let mut forged = entry;
+        if let BrokerJournalEntry::Observation { receipt, .. } = &mut forged {
+            receipt.state = unleash_domain::ActionState::ObservedSuccess;
+        }
+        assert!(
+            project_terminal(&forged).is_err(),
+            "reason omission cannot qualify success"
+        );
     }
 
     #[test]

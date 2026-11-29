@@ -16,15 +16,15 @@ use serde_json::{Map, Value, json};
 use std::fs;
 use std::path::Path;
 use unleash_domain::{
-    AuthorityGeneration, CommandId, DaemonEpoch, DaemonInstanceId, OperationId, ProjectId,
+    AgentId, AuthorityGeneration, CommandId, DaemonEpoch, DaemonInstanceId, OperationId, ProjectId,
     ReceiptId, RequestId, Revision, Sequence, Sha256Digest, StreamId,
 };
 use unleash_protocol::{
-    ClientKind, ClientUploadSegment, CommandEnvelope, CommandReceipt, CommandReceiptInspection,
-    ErrorCode, EventCausation, EventCursor, EventEnvelope, HelloRequest, HelloResponse, IpcError,
-    LineageStatus, MAX_CLIENT_UPLOAD_BYTES, ProtocolError, ProtocolVersion, QueryEnvelope,
-    QueryResponse, ReasonCode, ReceiptState, RetryClass, Sensitivity, SubscribeEventsFrame,
-    SubscribeEventsRequest, from_json_str_strict,
+    AssignTaskPayload, ClientKind, ClientUploadSegment, CommandEnvelope, CommandReceipt,
+    CommandReceiptInspection, ErrorCode, EventCausation, EventCursor, EventEnvelope, HelloRequest,
+    HelloResponse, IpcError, LineageStatus, MAX_CLIENT_UPLOAD_BYTES, ProtocolError,
+    ProtocolVersion, QueryEnvelope, QueryResponse, ReasonCode, ReceiptState, RetryClass,
+    Sensitivity, SubscribeEventsFrame, SubscribeEventsRequest, from_json_str_strict,
 };
 
 fn json_obj(value: Value) -> Map<String, Value> {
@@ -42,12 +42,339 @@ fn load_schema(rel_path: &str) -> Value {
     serde_json::from_str(&content).expect("Schéma JSON valide")
 }
 
-fn build_validator(rel_path: &str) -> jsonschema::Validator {
-    let schema = load_schema(rel_path);
+fn validator_for_dossier(schema: &Value) -> jsonschema::Validator {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.claude/schemas");
+    let mut paths: Vec<_> = fs::read_dir(&dir)
+        .expect("Lecture du dossier des schémas")
+        .map(|entry| entry.expect("Entrée du dossier des schémas").path())
+        .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("json"))
+        .collect();
+    paths.sort();
+    let mut registry = referencing::Registry::new();
+    for path in paths {
+        let content = fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("Impossible de lire {}: {error}", path.display()));
+        let document: Value = serde_json::from_str(&content)
+            .unwrap_or_else(|error| panic!("Schéma {} invalide: {error}", path.display()));
+        if let Some(id) = document["$id"].as_str().map(str::to_owned) {
+            registry = registry.add(id, document).expect("Inscription du schéma");
+        }
+    }
+    let registry = registry.prepare().expect("Registre des schémas");
     jsonschema::options()
         .should_validate_formats(true)
-        .build(&schema)
-        .unwrap_or_else(|e| panic!("Validateur {rel_path}: {e}"))
+        .with_registry(&registry)
+        .build(schema)
+        .expect("Validateur du dossier")
+}
+
+fn build_validator(rel_path: &str) -> jsonschema::Validator {
+    validator_for_dossier(&load_schema(rel_path))
+}
+
+fn ipc_command_fixture() -> String {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    fs::read_to_string(root.join(".claude/examples/ipc-command.json"))
+        .expect("Lecture fixture ipc-command.json")
+}
+
+// T-F012-002 — Seul le patch fermé et versionné est accepté sur le fil.
+#[test]
+fn validates_the_exact_skill_model_preference_patch() {
+    let validator = build_validator("ipc-command.schema.json");
+    let upsert: Value = serde_json::from_str(include_str!(
+        "../../../.claude/examples/ipc-set-model-selection-binding.json"
+    ))
+    .unwrap();
+    let binding_path = "/payload/patch/model_selection_binding";
+    let mut remove = upsert.clone();
+    let removal = remove.pointer_mut(binding_path).unwrap();
+    removal["operation"] = json!("remove");
+    removal
+        .as_object_mut()
+        .unwrap()
+        .remove("preferred_profile_ref");
+    assert!(validator.is_valid(&upsert));
+    assert!(validator.is_valid(&remove));
+
+    for (field, value) in [
+        ("principal_id", json!("caller")),
+        ("operation", json!("replace")),
+        (
+            "preferred_profile_ref",
+            json!({"profile_id": upsert["aggregate_id"]}),
+        ),
+    ] {
+        let mut invalid = upsert.clone();
+        invalid.pointer_mut(binding_path).unwrap()[field] = value;
+        assert!(!validator.is_valid(&invalid), "accepted {field}");
+    }
+    remove.pointer_mut(binding_path).unwrap()["preferred_profile_ref"] =
+        upsert.pointer(binding_path).unwrap()["preferred_profile_ref"].clone();
+    assert!(!validator.is_valid(&remove));
+}
+
+// REQ-AGENT-002: la provenance du bundle est résolue par le serveur.
+#[test]
+fn test_validate_assign_task_payload_schema() {
+    let validator = build_validator("ipc-command.schema.json");
+    let mut command: Value = serde_json::from_str(&ipc_command_fixture()).unwrap();
+    let agent = "00000000-0000-4000-8000-000000000021";
+    command["command_type"] = json!("AssignTask");
+    command["aggregate_id"] = json!("00000000-0000-4000-8000-000000000022");
+    command["expected_revision"] = json!(1);
+    command["payload"] = json!({"agent_id": agent});
+    assert!(validator.is_valid(&command));
+    let payload: AssignTaskPayload = serde_json::from_value(command["payload"].clone()).unwrap();
+    assert_eq!(payload.agent_id, AgentId::from_uuid(agent.parse().unwrap()));
+    assert_eq!(serde_json::to_value(payload).unwrap(), command["payload"]);
+
+    let mut extra = command.clone();
+    extra["payload"]["run_id"] = json!("00000000-0000-4000-8000-000000000023");
+
+    let mut invalid = command.clone();
+    invalid["payload"]["agent_id"] = json!("invalid-uuid");
+
+    command["payload"] = json!({});
+    for (bad, reason) in [
+        (extra, "run_id is resolved by the server"),
+        (invalid, "agent_id must be a UUID"),
+        (command, "agent_id is required"),
+    ] {
+        assert!(!validator.is_valid(&bad), "{reason}");
+        assert!(
+            serde_json::from_value::<AssignTaskPayload>(bad["payload"].clone()).is_err(),
+            "{reason}"
+        );
+    }
+}
+
+#[test]
+fn test_validate_exclusive_acquire_terminal_payloads() {
+    let validator = build_validator("ipc-command.schema.json");
+    let mut command: Value = serde_json::from_str(&ipc_command_fixture()).unwrap();
+    let terminal = "00000000-0000-4000-8000-000000000020";
+    let run = "00000000-0000-4000-8000-000000000021";
+    command["command_type"] = json!("AcquireTerminal");
+    command["project_id"] = json!("00000000-0000-4000-8000-000000000022");
+    command["payload"] = json!({
+        "terminal_id": terminal,
+        "process_run_uuid": run,
+        "scope_revision": 2,
+        "control_mode": "exclusive"
+    });
+    assert!(validator.is_valid(&command));
+
+    for (field, value) in [
+        ("program", json!("/usr/bin/printf")),
+        ("lease_id", json!(terminal)),
+        ("control_mode", json!("observe")),
+        ("terminal_id", json!("terminal")),
+        ("scope_revision", json!(-1)),
+        ("scope_revision", json!(9_007_199_254_740_992_u64)),
+    ] {
+        let mut invalid = command.clone();
+        invalid["payload"][field] = value;
+        assert!(!validator.is_valid(&invalid), "payload.{field}");
+    }
+
+    for field in [
+        "terminal_id",
+        "process_run_uuid",
+        "scope_revision",
+        "control_mode",
+    ] {
+        let mut incomplete = command.clone();
+        incomplete["payload"].as_object_mut().unwrap().remove(field);
+        assert!(!validator.is_valid(&incomplete), "missing payload.{field}");
+    }
+
+    let mut wrong_scope = command.clone();
+    wrong_scope["project_id"] = Value::Null;
+    assert!(!validator.is_valid(&wrong_scope));
+
+    command["payload"] = json!({});
+    assert!(!validator.is_valid(&command));
+    command["payload"] = json!({"scope_revision": 2, "principal_id": "fixture:forged"});
+    assert!(!validator.is_valid(&command));
+
+    command["payload"] = json!({
+        "mission_id": run,
+        "purpose_key": "test-runner",
+        "reuse_policy": "reuse_compatible",
+        "scope_id": "00000000-0000-4000-8000-000000000022",
+        "scope_revision": 2,
+        "cwd": ".",
+        "program": "/usr/bin/printf",
+        "arguments": ["ready"],
+        "environment_profile_id": "terminal-test",
+        "pty": {"rows": 24, "cols": 80},
+        "readiness": {"kind": "process_started", "timeout_ms": 10_000}
+    });
+    assert!(validator.is_valid(&command));
+    let mut forged_launch = command.clone();
+    forged_launch["payload"]["principal_id"] = json!("fixture:forged");
+    assert!(!validator.is_valid(&forged_launch));
+    forged_launch["payload"]["readiness"]["actor_id"] = json!("fixture:forged");
+    forged_launch["payload"]
+        .as_object_mut()
+        .unwrap()
+        .remove("principal_id");
+    assert!(!validator.is_valid(&forged_launch));
+
+    command["payload"]["reuse_policy"] = json!("new_required");
+    assert!(!validator.is_valid(&command));
+    command["payload"]["reuse_justification"] = json!("isolated fixture");
+    assert!(validator.is_valid(&command));
+    command["payload"]["reuse_policy"] = json!("reuse_compatible");
+    assert!(!validator.is_valid(&command));
+}
+
+#[test]
+fn test_validate_terminal_input_bytes() {
+    let validator = build_validator("ipc-command.schema.json");
+    let mut command: Value = serde_json::from_str(&ipc_command_fixture()).unwrap();
+    let terminal = "00000000-0000-4000-8000-000000000020";
+    command["command_type"] = json!("SendTerminalInput");
+    command["project_id"] = json!("00000000-0000-4000-8000-000000000022");
+    command["aggregate_id"] = json!(terminal);
+    command["payload"] = json!({
+        "terminal_id": terminal,
+        "process_run_uuid": "00000000-0000-4000-8000-000000000021",
+        "lease_id": "00000000-0000-4000-8000-000000000023",
+        "fence": 1,
+        "input_seq": 1,
+        "payload_bytes": [0, 255]
+    });
+    for bytes in [json!([0]), json!([0, 255]), json!(vec![255_u8; 65_536])] {
+        command["payload"]["payload_bytes"] = bytes;
+        assert!(validator.is_valid(&command));
+    }
+    command["payload"]["payload_bytes"] = json!([0, 255]);
+
+    for (field, value) in [
+        ("payload_bytes", json!([])),
+        ("payload_bytes", json!(vec![0_u8; 65_537])),
+        ("payload_bytes", json!([256])),
+        ("payload_bytes", json!([0.5])),
+        ("payload_bytes", json!("AA==")),
+        ("fence", json!(0)),
+        ("input_seq", json!(9_007_199_254_740_992_u64)),
+        ("lease_id", json!("lease")),
+        ("actor_id", json!("fixture:forged")),
+    ] {
+        let mut invalid = command.clone();
+        invalid["payload"][field] = value;
+        assert!(!validator.is_valid(&invalid), "payload.{field}");
+    }
+
+    for field in [
+        "terminal_id",
+        "process_run_uuid",
+        "lease_id",
+        "fence",
+        "input_seq",
+        "payload_bytes",
+    ] {
+        let mut incomplete = command.clone();
+        incomplete["payload"].as_object_mut().unwrap().remove(field);
+        assert!(!validator.is_valid(&incomplete), "missing payload.{field}");
+    }
+    command["project_id"] = Value::Null;
+    assert!(!validator.is_valid(&command));
+}
+
+#[test]
+fn test_validate_terminal_runtime_settings_schema() {
+    let validator = build_validator("ipc-command.schema.json");
+    let mut command: Value = serde_json::from_str(&ipc_command_fixture()).unwrap();
+    command["command_type"] = json!("SetSettings");
+    command["project_id"] = Value::Null;
+    command["payload"] = json!({
+        "scope_kind": "user",
+        "scope_id": "default",
+        "patch": {
+            "terminal_runtime": {
+                "schema_version": 1,
+                "profiles": [{"profile_id": "terminal-test", "version": 1,
+                    "variables": {"LANG": "C", "TERM": "xterm"}}],
+                "max_hosts": 2,
+                "max_processes": 2,
+                "max_ptys": 2,
+                "lease_ttl_ms": 60_000
+            }
+        }
+    });
+    assert!(validator.is_valid(&command));
+
+    let mut legacy = command.clone();
+    legacy["payload"]["patch"] = json!({"confirm_retention_shortening": false});
+    assert!(validator.is_valid(&legacy));
+
+    let mut combined = command.clone();
+    combined["payload"]["patch"]["confirm_retention_shortening"] = json!(false);
+    assert!(validator.is_valid(&combined));
+
+    for (pointer, field) in [
+        ("/payload", "principal_id"),
+        ("/payload/patch", "actor_ref"),
+        ("/payload/patch/terminal_runtime/profiles/0", "principal_id"),
+    ] {
+        let mut forged = command.clone();
+        forged
+            .pointer_mut(pointer)
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .insert(field.to_owned(), json!("fixture:principal"));
+        assert!(
+            !validator.is_valid(&forged),
+            "le champ {field} est interdit à {pointer}"
+        );
+    }
+
+    let mut project = command.clone();
+    project["payload"]["scope_kind"] = json!("project");
+    assert!(
+        !validator.is_valid(&project),
+        "la capacité auxiliaire est configurée au scope utilisateur"
+    );
+
+    let invalid_values = [
+        ("/project_id", json!(ProjectId::from_u128(1))),
+        ("/payload/scope_id", json!("another-user-scope")),
+        ("/payload/patch/terminal_runtime", Value::Null),
+        ("/payload/patch/terminal_runtime/max_ptys", json!(0)),
+        ("/payload/patch/terminal_runtime/max_hosts", json!(51)),
+        ("/payload/patch/terminal_runtime/lease_ttl_ms", json!(999)),
+        (
+            "/payload/patch/terminal_runtime/profiles/0/profile_id",
+            json!("terminal-test\n"),
+        ),
+        (
+            "/payload/patch/terminal_runtime/profiles/0/variables",
+            json!({"API_KEY": "fixture"}),
+        ),
+        (
+            "/payload/patch/terminal_runtime/profiles/0/variables/TERM",
+            json!("unknown-terminal"),
+        ),
+    ];
+    for (pointer, replacement) in invalid_values {
+        let mut invalid = command.clone();
+        *invalid.pointer_mut(pointer).unwrap() = replacement;
+        assert!(!validator.is_valid(&invalid), "valeur invalide à {pointer}");
+    }
+
+    let mut versionless = command;
+    versionless["payload"]["patch"]["terminal_runtime"]["profiles"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("version");
+    assert!(
+        !validator.is_valid(&versionless),
+        "la version exacte du profil est requise"
+    );
 }
 
 #[test]
@@ -55,10 +382,7 @@ fn test_validate_ipc_command_schema() {
     let validator = build_validator("ipc-command.schema.json");
 
     // 1. Valider la fixture `.claude/examples/ipc-command.json`
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let fixture_path = root.join(".claude/examples/ipc-command.json");
-    let fixture_content =
-        fs::read_to_string(&fixture_path).expect("Lecture fixture ipc-command.json");
+    let fixture_content = ipc_command_fixture();
     let fixture_val: Value = serde_json::from_str(&fixture_content).expect("JSON fixture");
 
     let eval = validator.validate(&fixture_val);
@@ -183,6 +507,126 @@ fn test_validate_ipc_command_schema() {
             matches!(res, Err(ProtocolError::Json(_))),
             "CommandEnvelope doit rejeter tout payload non-objet, obtenu : {res:?}"
         );
+    }
+
+    let mut probe = fixture_val.clone();
+    probe["command_type"] = json!("TestProviderProfile");
+    probe["payload"] = json!({
+        "profile_id": "fixture-profile",
+        "profile_version": 9_007_199_254_740_991_u64,
+        "phase": "generation_probe",
+        "capability_set": ["text"],
+        "limits": {
+            "timeout_ms": 60_000,
+            "max_calls": 3,
+            "max_output_tokens": 512,
+            "max_cost_usd_micros": 100_000
+        },
+        "locality": "approved_remote",
+        "mandate_ref": "fixture-mandate"
+    });
+    assert!(validator.is_valid(&probe));
+
+    let mut unicode_reference = probe.clone();
+    unicode_reference["payload"]["mandate_ref"] = json!("\u{feff}");
+    assert!(validator.is_valid(&unicode_reference));
+    unicode_reference["payload"]["mandate_ref"] = json!("\u{00a0}\u{2003}");
+    assert!(!validator.is_valid(&unicode_reference));
+
+    let mut out_of_range = probe.clone();
+    out_of_range["payload"]["profile_version"] = json!(9_007_199_254_740_992_u64);
+    assert!(!validator.is_valid(&out_of_range));
+
+    let mut unknown_origin = probe.clone();
+    unknown_origin["payload"]["origin_kind"] = json!("control_plane");
+    assert!(!validator.is_valid(&unknown_origin));
+
+    probe["payload"]["limits"]["max_calls"] = json!(4);
+    assert!(!validator.is_valid(&probe));
+}
+
+#[test]
+fn test_validate_set_provider_profile_payload_schema() {
+    let validator = build_validator("ipc-command.schema.json");
+    let mut command: Value = serde_json::from_str(&ipc_command_fixture()).unwrap();
+    command["command_type"] = json!("SetProviderProfile");
+    command["payload"] = json!({
+        "provider_kind": "openai",
+        "dialect": {"kind": "openai_responses", "version": 1},
+        "endpoint": "https://fixture.invalid/a%20b",
+        "model": "fixture-model",
+        "locality": "approved_remote",
+        "server_management": "user_managed",
+        "auth": {"kind": "secret_ref", "secret_ref": "fixture:opaque"},
+        "limits": {"max_inflight": 1, "connect_timeout_ms": 2000, "queue_timeout_ms": 10000,
+            "load_timeout_ms": 180_000, "first_token_timeout_ms": 60_000, "generation_timeout_ms": 300_000},
+        "declared_capabilities": ["text", "stream"],
+        "pricing": {"kind": "catalog", "catalog_id": "fixture-catalog", "catalog_version": "1",
+            "catalog_digest": format!("sha256:{}", "a".repeat(64)),
+            "entry_digest": {"algorithm": "sha256", "hex": "b".repeat(64)}, "stale_policy": "block"}
+    });
+    assert!(validator.is_valid(&command));
+
+    let mut bare_digest = command.clone();
+    let hex = "b".repeat(64);
+    bare_digest["payload"]["pricing"]["entry_digest"] = json!(hex);
+    assert!(validator.is_valid(&bare_digest));
+    bare_digest["payload"]["pricing"]["entry_digest"] = json!(format!("{hex}\n"));
+    assert!(
+        !validator.is_valid(&bare_digest),
+        "empreinte avec fin de ligne"
+    );
+
+    let mut forged = command.clone();
+    forged["payload"]["principal_id"] = json!("fixture:principal");
+    assert!(
+        !validator.is_valid(&forged),
+        "SetProviderProfile refuse une autorité déclarée"
+    );
+
+    for (field, invalid) in [
+        (
+            "dialect",
+            json!({"kind": "anthropic_messages", "version": 1}),
+        ),
+        ("endpoint", json!("https://fixture-user@fixture.invalid/")),
+        ("auth", json!({"kind": "none"})),
+        ("pricing", json!({"kind": "none_local"})),
+        ("declared_capabilities", json!(["text", "text"])),
+    ] {
+        let mut invalid_command = command.clone();
+        invalid_command["payload"][field] = invalid;
+        assert!(!validator.is_valid(&invalid_command), "payload.{field}");
+    }
+
+    let mut local = command.clone();
+    local["payload"]["provider_kind"] = json!("ollama");
+    local["payload"]["dialect"] = json!({"kind": "ollama_chat", "version": 1});
+    local["payload"]["endpoint"] = json!("http://[::1]:11434/api/chat");
+    local["payload"]["locality"] = json!("local_only");
+    local["payload"]["auth"] = json!({"kind": "none"});
+    local["payload"]["pricing"] = json!({"kind": "none_local"});
+    assert!(validator.is_valid(&local));
+
+    for kind in ["user_import", "user_declared"] {
+        command["payload"]["pricing"] = json!({
+            "kind": kind, "stale_policy": "warn", "entry": {
+                "currency": "USD", "input_micros_per_million": 123,
+                "cached_input_micros_per_million": null, "cache_write_micros_per_million": null,
+                "output_micros_per_million": 456, "observed_at_ms": 1, "valid_until_ms": 2,
+                "source_url": null
+            }
+        });
+        assert!(validator.is_valid(&command));
+        let mut tiered_command = command.clone();
+        tiered_command["payload"]["pricing"]["entry"]["tiers"] = json!([]);
+        assert!(
+            !validator.is_valid(&tiered_command),
+            "tarif inline avec paliers"
+        );
+        command["payload"]["pricing"]["entry"]["output_micros_per_million"] =
+            json!(9_007_199_254_740_992_u64);
+        assert!(!validator.is_valid(&command), "entier hors domaine exact");
     }
 }
 
@@ -470,6 +914,74 @@ fn test_validate_ipc_query_schemas() {
     );
 }
 
+// T-F012-018 / AC-F012-018 / REQ-MODEL-018 — contrat de la liste passive.
+#[test]
+fn test_validate_list_provider_profiles_contract() {
+    let id = "00000000-0000-4000-8000-000000000051";
+    let nil = uuid::Uuid::nil();
+    let query_schema = build_validator("ipc-query.schema.json");
+    let mut query = QueryEnvelope {
+        protocol_version: ProtocolVersion,
+        request_id: RequestId::from_u128(1),
+        query_type: "ListProviderProfiles".to_owned(),
+        project_id: None,
+        payload: Map::new(),
+    };
+    for payload in [
+        json!({}),
+        json!({"after_profile_id": null}),
+        json!({"after_profile_id": id, "limit": 1}),
+        json!({"limit": 100}),
+    ] {
+        query.payload = json_obj(payload);
+        let serialized = serde_json::to_string(&query).unwrap();
+        assert!(query_schema.is_valid(&serde_json::from_str(&serialized).unwrap()));
+        let decoded: QueryEnvelope = from_json_str_strict(&serialized).unwrap();
+        assert_eq!(decoded.payload, query.payload);
+    }
+    for payload in [
+        json!({"limit": 0}),
+        json!({"limit": 101}),
+        json!({"limit": null}),
+        json!({"after_profile_id": nil}),
+        json!({"profile_version": 2}),
+    ] {
+        query.payload = json_obj(payload);
+        assert!(!query_schema.is_valid(&serde_json::to_value(&query).unwrap()));
+    }
+
+    let response_schema = load_schema("ipc-query-response.schema.json");
+    let schema_id = response_schema["$id"].as_str().unwrap().to_owned();
+    let validator = validator_for_dossier(&json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$ref": format!("{schema_id}#/$defs/provider_profile_list_response")
+    }));
+    let fixture = include_str!("../../../.claude/examples/ipc-provider-profile-list-response.json");
+    let expected: Value = serde_json::from_str(fixture).unwrap();
+    let decoded: QueryResponse = from_json_str_strict(fixture).unwrap();
+    assert_eq!(serde_json::to_value(&decoded).unwrap(), expected);
+    assert!(validator.is_valid(&expected));
+
+    let mut empty = expected.clone();
+    empty["result"] = json!({"profiles": [], "next_after_profile_id": null});
+    assert!(validator.is_valid(&empty));
+    let mut no_watermark = expected.clone();
+    no_watermark.as_object_mut().unwrap().remove("watermark");
+    assert!(!validator.is_valid(&no_watermark));
+    let mut nil_cursor = expected.clone();
+    nil_cursor["result"]["next_after_profile_id"] = json!(nil);
+    assert!(!validator.is_valid(&nil_cursor));
+    for (field, value) in [
+        ("profile_id", json!(nil)),
+        ("profile_version", json!(0)),
+        ("endpoint", json!("fixture-only")),
+    ] {
+        let mut invalid = expected.clone();
+        invalid["result"]["profiles"][0][field] = value;
+        assert!(!validator.is_valid(&invalid), "champ accepté : {field}");
+    }
+}
+
 #[test]
 fn test_validate_ipc_hello_schema() {
     let validator = build_validator("ipc-hello.schema.json");
@@ -566,20 +1078,7 @@ fn test_validate_ipc_hello_schema() {
 #[test]
 fn test_validate_ipc_subscribe_events_schema() {
     let schema = load_schema("ipc-subscribe-events.schema.json");
-    let event_schema = load_schema("event.schema.json");
-
-    // Construire le validateur en enregistrant event.schema.json sous son URN dans le registry local
-    let registry = referencing::Registry::new()
-        .add("urn:ovpt:unleash:event:1", event_schema)
-        .expect("Ajout event.schema.json au registry")
-        .prepare()
-        .expect("Préparation du registry");
-
-    let validator = jsonschema::options()
-        .should_validate_formats(true)
-        .with_registry(&registry)
-        .build(&schema)
-        .expect("Validateur ipc-subscribe-events avec schéma event lié");
+    let validator = validator_for_dossier(&schema);
 
     let stream_id = StreamId::from_uuid(uuid::uuid!("00000000-0000-4000-8000-000000000006"));
     let sub_req = SubscribeEventsRequest {

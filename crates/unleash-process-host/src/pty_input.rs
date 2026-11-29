@@ -16,7 +16,7 @@ use unleash_platform::{
 
 use crate::error::ProcessHostError;
 
-/// Points de coupure observables lors du traitement d'une entrée PTY numérotée.
+/// Native effect/acknowledgement cutpoints; historical input points are unchanged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HostInputCutpoint {
     /// Avant d'écrire le marqueur durable `WriteDispatched` (`C3`).
@@ -25,6 +25,19 @@ pub enum HostInputCutpoint {
     C4AfterDispatchedBeforePtyWrite,
     /// Après l'écriture effective au maître PTY et avant la persistance du reçu durable (`C5`).
     C5AfterPtyWriteBeforeReceipt,
+    /// Handshake state and manifest are published, before sending its ACK.
+    /// The operation gate has been released; EOF closes this response only.
+    HandshakeAppliedBeforeAck,
+    /// A new correlated transfer and its ACK are committed, before sending the
+    /// response. The operation gate is released; cached inspection skips this.
+    #[cfg(test)]
+    TransferAppliedBeforeAck,
+    /// A native resize was attempted, before sending its ACK or error response.
+    /// Both the operation gate and the PTY master guard have been released.
+    ResizeAttemptedBeforeReply,
+    /// Native retirement and its ACK were persisted, before the response is
+    /// sent. The native operation gate is released before this callback.
+    ReleaseAppliedBeforeAck,
 }
 
 /// Observateur injectable des points de coupure d'entrée PTY (sans dépendance testkit en production).
@@ -34,6 +47,19 @@ pub trait HostCutpointObserver: Send + Sync {
     /// # Errors
     /// Retourne [`ProcessHostError`] si le point de coupure déclenche une panne ou barrière annulée.
     fn hit(&self, cutpoint: HostInputCutpoint) -> Result<(), ProcessHostError>;
+
+    /// Reports the one-based host-local resize attempt count after releasing
+    /// native guards, including attempts whose ioctl or size read failed.
+    /// Requests rejected before the ioctl do not call this hook. The count is
+    /// an in-memory fixture observation, never a durable effect receipt.
+    /// Concurrent callbacks may arrive out of order; retain their maximum or
+    /// count each notification rather than treating delivery order as IO order.
+    ///
+    /// # Errors
+    /// An injected error closes this response without repeating the resize.
+    fn after_resize_attempt(&self, _attempt: u64) -> Result<(), ProcessHostError> {
+        self.hit(HostInputCutpoint::ResizeAttemptedBeforeReply)
+    }
 }
 
 /// Observateur neutre sans effet.
@@ -48,6 +74,9 @@ impl HostCutpointObserver for NoopHostCutpointObserver {
 
 /// Nom du journal durable d'entrées PTY (`0600`).
 pub const INPUT_JOURNAL_FILENAME: &str = "input-journal.json";
+
+/// Maximum bytes for one input, independent of the private protocol frame size.
+pub const MAX_PTY_INPUT_BYTES: usize = 65_536;
 
 /// État durable d'une entrée numérotée soumise au PTY.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -232,6 +261,11 @@ impl PtyInputTracker {
         payload: &[u8],
         now_ms: TimestampMs,
     ) -> Result<PtyInputReceipt, ProcessHostError> {
+        if payload.is_empty() || payload.len() > MAX_PTY_INPUT_BYTES {
+            return Err(ProcessHostError::InvalidArgument {
+                reason: String::from("input payload must contain 1 through 65536 bytes"),
+            });
+        }
         if input_seq == 0 {
             return Err(ProcessHostError::InvalidArgument {
                 reason: String::from("input_seq doit être >= 1"),
@@ -348,10 +382,13 @@ fn resolve_existing_entry(
                 reason: format!("entrée {input_seq} introuvable"),
             });
         };
-        if existing.command_id != command_id || existing.payload_hash != payload_hash {
+        if existing.command_id != command_id
+            || existing.action_id != action_id
+            || existing.payload_hash != payload_hash
+        {
             return Err(ProcessHostError::IdempotencyConflict {
                 reason: format!(
-                    "conflit sur input_seq={input_seq} : command_id ou payload_hash divergent"
+                    "conflit sur input_seq={input_seq} : command_id, action_id ou payload_hash divergent"
                 ),
             });
         }
@@ -415,6 +452,11 @@ mod tests {
                 HostInputCutpoint::C3BeforeWriteDispatched => Cutpoint::C3,
                 HostInputCutpoint::C4AfterDispatchedBeforePtyWrite => Cutpoint::C4,
                 HostInputCutpoint::C5AfterPtyWriteBeforeReceipt => Cutpoint::C5,
+                // Input tests keep their existing C3/C4/C5 counters and scope.
+                HostInputCutpoint::HandshakeAppliedBeforeAck
+                | HostInputCutpoint::TransferAppliedBeforeAck
+                | HostInputCutpoint::ResizeAttemptedBeforeReply
+                | HostInputCutpoint::ReleaseAppliedBeforeAck => return Ok(()),
             };
             self.0
                 .hit(mapped)
@@ -510,6 +552,39 @@ mod tests {
         assert!(r2.deduplicated);
         assert_eq!(r2.receipt_id, r1.receipt_id);
         assert_eq!(sink, b"echo 1\n");
+    }
+
+    #[test]
+    fn t_f011_control_input_replay_requires_the_original_action() {
+        let dir = local_test_dir("ph-action-binding").unwrap();
+        let tracker = PtyInputTracker::open(dir.path().join("host"), None).unwrap();
+        let mut sink = Vec::new();
+        let command = CommandId::from_u128(1);
+        let action = ActionId::from_u128(2);
+        let receipt = tracker
+            .dispatch_input(
+                &mut sink,
+                1,
+                command,
+                action,
+                b"one-effect\n",
+                TimestampMs::new(1),
+            )
+            .unwrap();
+        assert_eq!(receipt.action_id, action);
+        let foreign = tracker.dispatch_input(
+            &mut sink,
+            1,
+            command,
+            ActionId::from_u128(3),
+            b"one-effect\n",
+            TimestampMs::new(2),
+        );
+        assert!(
+            matches!(foreign, Err(ProcessHostError::IdempotencyConflict { .. })),
+            "a different action cannot adopt this receipt"
+        );
+        assert_eq!(sink, b"one-effect\n");
     }
 
     #[test]

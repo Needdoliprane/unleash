@@ -5,7 +5,9 @@ use crate::broker_phases::{
     BrokerExecutor, BrokerIntent, BrokerObservationCause, BrokerPhase, BrokerPhaseCommit,
     BrokerPhaseRequest, BrokerPhaseStore,
 };
-use crate::commands::{DaemonStateRow, ensure_scope_not_frozen_tx, read_daemon_state_tx};
+use crate::commands::{
+    DaemonStateRow, ensure_scope_not_frozen_tx, read_daemon_state_conn, read_daemon_state_tx,
+};
 use crate::policies_secrets::{
     GuardPolicyMode, PolicyIsolationMode, SubjectKind, ensure_subject_not_blocked_tx,
     read_policy_summary_conn,
@@ -13,9 +15,10 @@ use crate::policies_secrets::{
 use crate::{StoreConfig, StoreCutpoint, StoreError};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
+use std::sync::atomic::Ordering;
 use unleash_domain::{
-    ActionId, ActionOrigin, ActionState, DaemonMode, Fence, Revision, Sequence, Sha256Digest,
-    TimestampMs,
+    ActionId, ActionOrigin, ActionState, DaemonMode, DispatchId, Fence, LineageFence, Revision,
+    Sequence, Sha256Digest, TimestampMs,
 };
 use unleash_protocol::{EventCursor, RetryClass, canonical_sha256};
 
@@ -52,6 +55,10 @@ fn intent_digest(phase: &BrokerPhase) -> Sha256Digest {
         | BrokerPhase::Dispatch { intent_digest, .. }
         | BrokerPhase::Observation { intent_digest, .. } => *intent_digest,
     }
+}
+
+fn phase_document(evaluation: BrokerEvaluation, phase: &BrokerPhase) -> Value {
+    json!({"schema_version":BROKER_PHASE_SCHEMA_VERSION,"evaluation":evaluation,"phase":phase})
 }
 
 pub(crate) fn inspect_action_conn(
@@ -106,11 +113,127 @@ pub(crate) fn inspect_action_conn(
     .transpose()
 }
 
+pub(crate) fn read_intent(conn: &Connection, action: ActionId) -> Result<BrokerIntent, StoreError> {
+    let encoded: String = conn
+        .query_row(
+            "SELECT intent_json FROM broker_intents WHERE action_id=?1",
+            [action.to_string()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(StoreError::from_rusqlite)?
+        .ok_or_else(|| invalid("intention broker non engagée"))?;
+    serde_json::from_str(&encoded).map_err(|_| invalid("intention broker durable illisible"))
+}
+
+fn pending_authorization_unavailable() -> StoreError {
+    StoreError::EvidenceUnavailable("phase Authorizing courante indisponible".to_owned())
+}
+
+pub(crate) fn read_pending_authorization_conn(
+    conn: &Connection,
+    config: &StoreConfig,
+    action_id: ActionId,
+) -> Result<Option<(BrokerEvaluation, BrokerIntent)>, StoreError> {
+    // Une ligne présente peut manquer à l'inspection si sa projection est incomplète.
+    let project: Option<Option<String>> = conn
+        .query_row(
+            "SELECT project_id FROM actions WHERE action_id=?1",
+            [action_id.to_string()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(project) = project else {
+        return Ok(None);
+    };
+    let action =
+        inspect_action_conn(conn, action_id)?.ok_or_else(pending_authorization_unavailable)?;
+    let daemon = read_daemon_state_conn(conn)?;
+    if daemon.mode != DaemonMode::Ready {
+        return Err(StoreError::RecoveryInProgress(
+            "daemon indisponible pour reprendre une autorisation broker".to_owned(),
+        ));
+    }
+    let fence = LineageFence::new(
+        daemon.authority_generation,
+        daemon.daemon_epoch,
+        Fence::ZERO,
+    );
+    if action.fence != fence || action.last_event_cursor.stream_id != daemon.stream_id {
+        return Err(StoreError::StaleFence {
+            message: "lignée/epoch/fence de l'autorisation broker divergents".to_owned(),
+        });
+    }
+    if action.state != ActionState::Authorizing || action.dispatch_id.is_some() {
+        return Err(pending_authorization_unavailable());
+    }
+    let intent = read_intent(conn, action_id)?;
+    validate_manifest(&intent)?;
+    if intent.action_id != action_id
+        || intent.project_id.map(|id| id.to_string()) != project
+        || intent.intent_digest != action.intent_digest
+        || intent.lineage_fence != action.fence
+        || config.clock_uncertain.load(Ordering::Acquire)
+        || intent.action_deadline <= config.clock.now_ms()
+    {
+        return Err(pending_authorization_unavailable());
+    }
+    let evaluation = verify_pending_authorizing_record(conn, &action, &intent)?;
+    Ok(Some((evaluation, intent)))
+}
+
+fn verify_pending_authorizing_record(
+    conn: &Connection,
+    action: &BrokerActionSnapshot,
+    intent: &BrokerIntent,
+) -> Result<BrokerEvaluation, StoreError> {
+    let record: Option<(String, Option<String>, String, String)> = conn
+        .query_row(
+            "SELECT e.evaluation_id,e.previous_evaluation_id,p.phase_json,p.phase_digest
+             FROM broker_evaluations e
+             JOIN broker_phase_records p ON p.action_id=e.action_id AND p.evaluation_id=e.evaluation_id
+             JOIN events v ON v.event_id=p.event_id AND v.sequence=p.event_sequence
+             WHERE e.action_id=?1 AND e.evaluation_id=?2 AND e.state='authorizing'
+               AND p.phase_key='authorizing' AND p.action_revision=?3 AND p.event_sequence=?4
+               AND v.stream_id=?5 AND v.project_id IS ?6 AND v.event_type='ActionAuthorizationRequested'
+               AND v.aggregate_type='action' AND v.aggregate_id=e.action_id
+               AND v.aggregate_revision=p.action_revision
+               AND NOT EXISTS (SELECT 1 FROM broker_phase_records r WHERE r.action_id=e.action_id
+                               AND r.evaluation_id=e.evaluation_id AND r.phase_key<>'authorizing')
+               AND NOT EXISTS (SELECT 1 FROM action_dispatches d WHERE d.action_id=e.action_id)",
+            params![
+                action.action_id.to_string(),
+                action.evaluation_id.to_string(),
+                integer(action.revision.as_u64())?,
+                integer(action.last_event_cursor.sequence.as_u64())?,
+                action.last_event_cursor.stream_id.to_string(),
+                intent.project_id.map(|id| id.to_string()),
+            ],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    let (evaluation_id, previous, encoded, digest) =
+        record.ok_or_else(pending_authorization_unavailable)?;
+    let evaluation = BrokerEvaluation {
+        evaluation_id: evaluation_id.parse()?,
+        previous_evaluation_id: previous.map(|id| id.parse()).transpose()?,
+    };
+    let phase = BrokerPhase::Authorizing {
+        intent: intent.clone(),
+    };
+    let exact = phase_document(evaluation, &phase);
+    let stored: Value = serde_json::from_str(&encoded)?;
+    if stored != exact || canonical_sha256(&exact)?.as_prefixed_str() != digest {
+        return Err(pending_authorization_unavailable());
+    }
+    Ok(evaluation)
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "Validation du manifeste complet et de ses champs d’autorité sans dépendance vers le broker"
 )]
-fn validate_manifest(intent: &BrokerIntent) -> Result<(), StoreError> {
+pub(crate) fn validate_manifest(intent: &BrokerIntent) -> Result<(), StoreError> {
     const KEYS: &[&str] = &[
         "action_id",
         "subject",
@@ -222,7 +345,35 @@ fn validate_live_intent(
     now: TimestampMs,
     intent: &BrokerIntent,
 ) -> Result<(), StoreError> {
+    validate_live_intent_for_phase(tx, daemon, now, intent, false, None)
+}
+
+fn validate_service_intent(
+    tx: &Transaction<'_>,
+    intent: &BrokerIntent,
+    service_launch: Option<&crate::provider_service_launch::ServiceLaunchPhaseAccess>,
+) -> Result<(), StoreError> {
+    if let Some(service_launch) = service_launch {
+        service_launch.validate_intent(intent)
+    } else {
+        crate::provider_service_launch::reject_unqualified_intent(tx, intent)
+    }
+}
+
+fn validate_live_intent_for_phase(
+    tx: &Transaction<'_>,
+    daemon: &DaemonStateRow,
+    now: TimestampMs,
+    intent: &BrokerIntent,
+    connect_authorized: bool,
+    service_launch: Option<&crate::provider_service_launch::ServiceLaunchPhaseAccess>,
+) -> Result<(), StoreError> {
+    validate_service_intent(tx, intent, service_launch)?;
     crate::backup_requests::validate_backup_intent_tx(tx, daemon, intent)?;
+    if !connect_authorized && !crate::provider_probe_connect::validate_intent(tx, intent)? {
+        crate::provider_probes::validate_intent(tx, daemon, intent)?;
+    }
+    crate::terminal_allocations::validate_intent(tx, daemon, now, intent)?;
     if daemon.mode != DaemonMode::Ready {
         return Err(StoreError::RecoveryInProgress(
             "daemon indisponible pour dispatch broker".to_owned(),
@@ -325,7 +476,7 @@ fn policy_snapshot(
     if revision != intent.policy_revision.as_u64() {
         return Err(invalid("révision de politique broker périmée"));
     }
-    let value = json!({"schema_version":1,"global_policy":summary.global_policy,"project_policy":summary.project_policy,"guard_config":summary.guard_config});
+    let value = crate::policies_secrets::engaged_policy_document(&summary);
     Ok((serde_json::to_string(&value)?, canonical_sha256(&value)?))
 }
 
@@ -391,17 +542,365 @@ fn check_expected(
     Ok(Revision::new(next))
 }
 
-/// Résout la phase avant toute I/O ; un dispatch durable n'est jamais acquitté une seconde fois.
-#[expect(
-    clippy::too_many_lines,
-    reason = "Algorithme writer fermé : identité, rejeu, CAS et quatre phases atomiques"
-)]
+#[derive(Default)]
+struct PhaseAccess<'a> {
+    terminal_proof: Option<&'a crate::terminal_allocations::TerminalObservationProof>,
+    connect_access: Option<crate::provider_probe_connect::ConnectPhaseAccess<'a>>,
+    transport_observation: Option<TransportObservation<'a>>,
+    service_launch: Option<&'a crate::provider_service_launch::ServiceLaunchPhaseAccess>,
+    service_launch_evidence: Option<ServiceLaunchEvidence<'a>>,
+    managed_generation:
+        Option<&'a crate::provider_probe_generation::dispatch::ManagedGenerationDispatchBinding>,
+    managed_generation_observation: Option<ManagedGenerationObservationAccess<'a>>,
+}
+
+/// Preuve locale d'une observation de lancement de service, apportée par le port dédié.
+#[derive(Clone, Copy)]
+pub(crate) enum ServiceLaunchEvidence<'a> {
+    /// Hôte et enfant attestés par le socket de contrôle privé.
+    Attested(&'a crate::ProviderServiceLaunchAttestation),
+    /// Aucun processus lancé : refus certain, sans effet à réconcilier (REQ-MODEL-015).
+    Refused(&'a crate::ProviderServiceLaunchRefusalRecord),
+}
+
+/// Issue d'une génération managée, validée par son port d'observation dédié (REQ-MODEL-015).
+#[derive(Clone, Copy)]
+pub(crate) struct ManagedGenerationObservationAccess<'a> {
+    /// Dispatch durable corrélé à l'issue.
+    pub(crate) dispatch_id: DispatchId,
+    /// Issue contrôlée par le port dédié.
+    pub(crate) outcome: ManagedGenerationObservationOutcome<'a>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ManagedGenerationObservationOutcome<'a> {
+    /// Fait natif d'un succès observé.
+    Success(&'a crate::provider_probe_generation::dispatch::ManagedGenerationObservation),
+    /// L'effet reste à réconcilier.
+    OutcomeUnknown,
+    /// Le permis a expiré avant d'être pris par l'exécuteur.
+    ExpiredBeforeExchange,
+}
+
+/// Engage la phase d'observation d'un dispatch de génération managée.
+///
+/// Seul ce port admet une phase `Observation` pour ce type de dispatch ; le port générique la
+/// refuse. Un succès exige le fait natif exact ; un échec avant échange repose sur le refus
+/// du permis vérifié par le port dédié ; une issue inconnue demeure à réconcilier.
+pub(crate) fn commit_managed_generation_observation_tx(
+    tx: &Transaction<'_>,
+    config: &StoreConfig,
+    now: TimestampMs,
+    request: &BrokerPhaseRequest,
+    observation: ManagedGenerationObservationAccess<'_>,
+) -> Result<BrokerPhaseCommit, StoreError> {
+    let BrokerPhase::Observation { receipt, .. } = &request.phase else {
+        return Err(invalid("observation de génération managée attendue"));
+    };
+    let (state, digest) = match observation.outcome {
+        ManagedGenerationObservationOutcome::Success(native) => {
+            (ActionState::ObservedSuccess, Some(native.outcome_digest))
+        }
+        ManagedGenerationObservationOutcome::OutcomeUnknown => (ActionState::OutcomeUnknown, None),
+        ManagedGenerationObservationOutcome::ExpiredBeforeExchange => {
+            (ActionState::ObservedFailure, None)
+        }
+    };
+    if receipt.dispatch_id != observation.dispatch_id
+        || receipt.state != state
+        || receipt.output_digest != digest
+    {
+        return Err(invalid("observation de génération managée divergente"));
+    }
+    commit_phase_tx_inner(
+        tx,
+        config,
+        now,
+        request,
+        PhaseAccess {
+            managed_generation_observation: Some(observation),
+            ..PhaseAccess::default()
+        },
+    )
+}
+
 pub(crate) fn commit_phase_tx(
     tx: &Transaction<'_>,
     config: &StoreConfig,
     now: TimestampMs,
     request: &BrokerPhaseRequest,
 ) -> Result<BrokerPhaseCommit, StoreError> {
+    commit_phase_tx_inner(tx, config, now, request, PhaseAccess::default())
+}
+
+pub(crate) fn commit_managed_generation_dispatch_tx(
+    tx: &Transaction<'_>,
+    config: &StoreConfig,
+    now: TimestampMs,
+    request: &BrokerPhaseRequest,
+    binding: &crate::provider_probe_generation::dispatch::ManagedGenerationDispatchBinding,
+) -> Result<BrokerPhaseCommit, StoreError> {
+    if !matches!(&request.phase, BrokerPhase::Dispatch { action_id, decision, .. }
+        if *action_id == binding.action_id && decision.fallback_policy_ref.is_none())
+    {
+        return Err(invalid("dispatch génération hors autorité locale"));
+    }
+    commit_phase_tx_inner(
+        tx,
+        config,
+        now,
+        request,
+        PhaseAccess {
+            managed_generation: Some(binding),
+            ..PhaseAccess::default()
+        },
+    )
+}
+
+pub(crate) fn commit_service_launch_phase_tx(
+    tx: &Transaction<'_>,
+    config: &StoreConfig,
+    now: TimestampMs,
+    request: &BrokerPhaseRequest,
+    service_launch: &crate::provider_service_launch::ServiceLaunchPhaseAccess,
+) -> Result<BrokerPhaseCommit, StoreError> {
+    let initial_evaluation = match &request.phase {
+        BrokerPhase::Authorizing { .. } => request.expected_revision == Revision::INITIAL,
+        BrokerPhase::Authorization {
+            cause: BrokerAuthorizationCause::Evaluation,
+            ..
+        } => request.expected_revision == Revision::new(1),
+        _ => false,
+    };
+    if !initial_evaluation || request.evaluation.previous_evaluation_id.is_some() {
+        return Err(invalid(
+            "phase de l'évaluation initiale du service invalide",
+        ));
+    }
+    commit_phase_tx_inner(
+        tx,
+        config,
+        now,
+        request,
+        PhaseAccess {
+            service_launch: Some(service_launch),
+            ..PhaseAccess::default()
+        },
+    )
+}
+
+pub(crate) fn commit_service_launch_dispatch_tx(
+    tx: &Transaction<'_>,
+    config: &StoreConfig,
+    now: TimestampMs,
+    request: &BrokerPhaseRequest,
+    service_launch: &crate::provider_service_launch::ServiceLaunchPhaseAccess,
+) -> Result<BrokerPhaseCommit, StoreError> {
+    if !matches!(request.phase, BrokerPhase::Dispatch { .. })
+        || request.expected_revision != Revision::new(2)
+        || request.evaluation.previous_evaluation_id.is_some()
+    {
+        return Err(invalid("marqueur de lancement du service invalide"));
+    }
+    commit_phase_tx_inner(
+        tx,
+        config,
+        now,
+        request,
+        PhaseAccess {
+            service_launch: Some(service_launch),
+            ..PhaseAccess::default()
+        },
+    )
+}
+
+pub(crate) fn commit_service_launch_observation_tx(
+    tx: &Transaction<'_>,
+    config: &StoreConfig,
+    now: TimestampMs,
+    request: &BrokerPhaseRequest,
+    service_launch: &crate::provider_service_launch::ServiceLaunchPhaseAccess,
+    evidence: Option<ServiceLaunchEvidence<'_>>,
+) -> Result<BrokerPhaseCommit, StoreError> {
+    let BrokerPhase::Observation { receipt, .. } = &request.phase else {
+        return Err(invalid("observation de lancement attendue"));
+    };
+    let (state, digest) = match evidence {
+        Some(ServiceLaunchEvidence::Attested(proof)) => {
+            (ActionState::ObservedSuccess, Some(canonical_sha256(proof)?))
+        }
+        Some(ServiceLaunchEvidence::Refused(record)) => (
+            ActionState::ObservedFailure,
+            Some(canonical_sha256(record)?),
+        ),
+        None => (ActionState::OutcomeUnknown, None),
+    };
+    if receipt.state != state || receipt.output_digest != digest {
+        return Err(invalid("observation de lancement divergente"));
+    }
+    commit_phase_tx_inner(
+        tx,
+        config,
+        now,
+        request,
+        PhaseAccess {
+            service_launch: Some(service_launch),
+            service_launch_evidence: evidence,
+            ..PhaseAccess::default()
+        },
+    )
+}
+
+pub(crate) fn commit_terminal_observation_tx(
+    tx: &Transaction<'_>,
+    config: &StoreConfig,
+    now: TimestampMs,
+    request: &BrokerPhaseRequest,
+    proof: &crate::terminal_allocations::TerminalObservationProof,
+) -> Result<BrokerPhaseCommit, StoreError> {
+    commit_phase_tx_inner(
+        tx,
+        config,
+        now,
+        request,
+        PhaseAccess {
+            terminal_proof: Some(proof),
+            ..PhaseAccess::default()
+        },
+    )
+}
+
+pub(crate) fn commit_connect_phase_tx(
+    tx: &Transaction<'_>,
+    config: &StoreConfig,
+    now: TimestampMs,
+    request: &BrokerPhaseRequest,
+    permission: &crate::provider_probe_connect::ConnectPhasePermission,
+) -> Result<BrokerPhaseCommit, StoreError> {
+    commit_phase_tx_inner(
+        tx,
+        config,
+        now,
+        request,
+        PhaseAccess {
+            connect_access: Some(crate::provider_probe_connect::ConnectPhaseAccess::Live(
+                permission,
+            )),
+            ..PhaseAccess::default()
+        },
+    )
+}
+
+pub(crate) fn commit_inventory_phase_tx(
+    tx: &Transaction<'_>,
+    config: &StoreConfig,
+    now: TimestampMs,
+    request: &BrokerPhaseRequest,
+    permission: &crate::provider_probe_inventory::InventoryPhasePermission,
+) -> Result<BrokerPhaseCommit, StoreError> {
+    commit_phase_tx_inner(
+        tx,
+        config,
+        now,
+        request,
+        PhaseAccess {
+            connect_access: Some(
+                crate::provider_probe_connect::ConnectPhaseAccess::InventoryLive(permission),
+            ),
+            ..PhaseAccess::default()
+        },
+    )
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum TransportObservation<'a> {
+    Connect(&'a crate::provider_probe_connect_observation::ConnectObservationPermission),
+    Inventory(&'a crate::provider_probe_inventory_observation::InventoryObservationPermission),
+}
+
+pub(crate) fn commit_transport_observation_tx(
+    tx: &Transaction<'_>,
+    config: &StoreConfig,
+    now: TimestampMs,
+    request: &BrokerPhaseRequest,
+    observation: TransportObservation<'_>,
+) -> Result<BrokerPhaseCommit, StoreError> {
+    use crate::provider_probe_connect::ConnectPhaseAccess;
+    let access = match &observation {
+        TransportObservation::Connect(proof) => ConnectPhaseAccess::Observation(proof.permission()),
+        TransportObservation::Inventory(proof) => {
+            ConnectPhaseAccess::InventoryObservation(proof.permission())
+        }
+    };
+    commit_phase_tx_inner(
+        tx,
+        config,
+        now,
+        request,
+        PhaseAccess {
+            connect_access: Some(access),
+            transport_observation: Some(observation),
+            ..PhaseAccess::default()
+        },
+    )
+}
+
+/// Canonical immutable phase replay lookup shared with specialized preflights.
+/// The caller must validate its own authority and forbid dispatch replay first.
+pub(crate) fn lookup_phase_record(
+    conn: &Connection,
+    daemon: &DaemonStateRow,
+    request: &BrokerPhaseRequest,
+) -> Result<Option<BrokerPhaseCommit>, StoreError> {
+    let action = request.phase.action_id();
+    let exact = phase_document(request.evaluation, &request.phase);
+    let digest = canonical_sha256(&exact)?;
+    let key = phase_key(&request.phase);
+    let prior:Option<(String,i64,i64)>=conn.query_row("SELECT phase_digest,action_revision,event_sequence FROM broker_phase_records WHERE action_id=?1 AND evaluation_id=?2 AND phase_key=?3",params![action.to_string(),request.evaluation.evaluation_id.to_string(),key],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(StoreError::from_rusqlite)?;
+    prior
+        .map(|(stored, revision, sequence)| {
+            if stored != digest.as_prefixed_str() {
+                return Err(invalid("phase broker divergente pour identité existante"));
+            }
+            Ok(BrokerPhaseCommit {
+                action_id: action,
+                revision: Revision::new(
+                    u64::try_from(revision).map_err(|_| invalid("révision de phase négative"))?,
+                ),
+                event_cursor: EventCursor::new(
+                    daemon.stream_id,
+                    Sequence::new(
+                        u64::try_from(sequence)
+                            .map_err(|_| invalid("séquence de phase négative"))?,
+                    ),
+                ),
+                replayed: true,
+            })
+        })
+        .transpose()
+}
+
+/// Résout la phase avant toute I/O ; un dispatch durable n'est jamais acquitté une seconde fois.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Algorithme writer fermé : identité, rejeu, CAS et quatre phases atomiques"
+)]
+fn commit_phase_tx_inner(
+    tx: &Transaction<'_>,
+    config: &StoreConfig,
+    now: TimestampMs,
+    request: &BrokerPhaseRequest,
+    access: PhaseAccess<'_>,
+) -> Result<BrokerPhaseCommit, StoreError> {
+    let PhaseAccess {
+        terminal_proof,
+        connect_access,
+        transport_observation,
+        service_launch,
+        service_launch_evidence,
+        managed_generation,
+        managed_generation_observation,
+    } = access;
     let daemon = read_daemon_state_tx(tx)?;
     if daemon.authority_generation != request.authority_generation {
         return Err(StoreError::StaleAuthorityGeneration {
@@ -429,6 +928,22 @@ pub(crate) fn commit_phase_tx(
             });
         }
     }
+    let connect_authorized = crate::provider_probe_connect::guard_phase_access(
+        tx,
+        &daemon,
+        now,
+        &request.phase,
+        connect_access,
+    )?;
+    crate::provider_probes::validate_incarnation(tx, &daemon, action)?;
+    crate::terminal_allocations::validate_incarnation(tx, &daemon, action)?;
+    if matches!(request.phase, BrokerPhase::Observation { .. }) {
+        crate::provider_probe_generation::dispatch::reject_generic_observation(
+            tx,
+            action,
+            managed_generation_observation.is_some(),
+        )?;
+    }
     if matches!(request.phase, BrokerPhase::Dispatch { .. }) {
         let markers: i64 = tx
             .query_row(
@@ -444,46 +959,44 @@ pub(crate) fn commit_phase_tx(
         }
     }
     let key = phase_key(&request.phase);
-    let exact = json!({"schema_version":BROKER_PHASE_SCHEMA_VERSION,"evaluation":request.evaluation,"phase":request.phase});
+    let exact = phase_document(request.evaluation, &request.phase);
     let digest = canonical_sha256(&exact)?;
-    let prior:Option<(String,i64,i64)>=tx.query_row("SELECT phase_digest,action_revision,event_sequence FROM broker_phase_records WHERE action_id=?1 AND evaluation_id=?2 AND phase_key=?3",params![action.to_string(),request.evaluation.evaluation_id.to_string(),key],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(StoreError::from_rusqlite)?;
-    if let Some((stored, revision, sequence)) = prior {
-        if stored != digest.as_prefixed_str() {
-            return Err(invalid("phase broker divergente pour identité existante"));
+    if let Some(replayed) = lookup_phase_record(tx, &daemon, request)? {
+        match &request.phase {
+            BrokerPhase::Authorizing { intent } => {
+                validate_service_intent(tx, intent, service_launch)?;
+            }
+            BrokerPhase::Authorization { .. } | BrokerPhase::Observation { .. } => {
+                let intent = read_intent(tx, action)?;
+                validate_service_intent(tx, &intent, service_launch)?;
+            }
+            BrokerPhase::Dispatch { .. } => {}
         }
-        return Ok(BrokerPhaseCommit {
-            action_id: action,
-            revision: Revision::new(u64::try_from(revision).unwrap_or(0)),
-            event_cursor: EventCursor::new(
-                daemon.stream_id,
-                Sequence::new(u64::try_from(sequence).unwrap_or(0)),
-            ),
-            replayed: true,
-        });
+        return Ok(replayed);
     }
+    crate::terminal_allocations::guard_observation(tx, &request.phase, terminal_proof)?;
     let current = inspect_action_conn(tx, action)?;
     let revision = check_expected(current.as_ref(), request.expected_revision)?;
     let intent = if let BrokerPhase::Authorizing { intent } = &request.phase {
         intent.clone()
     } else {
-        let encoded: String = tx
-            .query_row(
-                "SELECT intent_json FROM broker_intents WHERE action_id=?1",
-                [action.to_string()],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(StoreError::from_rusqlite)?
-            .ok_or_else(|| invalid("intention broker non engagée"))?;
-        serde_json::from_str(&encoded).map_err(|_| invalid("intention broker durable illisible"))?
+        read_intent(tx, action)?
     };
     validate_manifest(&intent)?;
     if intent_digest(&request.phase) != intent.intent_digest {
         return Err(invalid("digest intention broker divergent"));
     }
+    let mut transport_completion = None;
     let (state, event_name, extra) = match &request.phase {
         BrokerPhase::Authorizing { .. } => {
-            validate_live_intent(tx, &daemon, now, &intent)?;
+            validate_live_intent_for_phase(
+                tx,
+                &daemon,
+                now,
+                &intent,
+                connect_authorized,
+                service_launch,
+            )?;
             let (snapshot, policy_hash) = policy_snapshot(tx, &intent)?;
             let ordinal = if let Some(prior) = current.as_ref() {
                 if prior.intent_digest != intent.intent_digest
@@ -519,7 +1032,14 @@ pub(crate) fn commit_phase_tx(
                 .as_ref()
                 .ok_or_else(|| invalid("action broker absente"))?;
             require_current_evaluation(tx, current, request.evaluation)?;
-            validate_live_intent(tx, &daemon, now, &intent)?;
+            validate_live_intent_for_phase(
+                tx,
+                &daemon,
+                now,
+                &intent,
+                connect_authorized,
+                service_launch,
+            )?;
             require_policy_unchanged(tx, &intent, request.evaluation)?;
             if !matches!(cause, BrokerAuthorizationCause::Evaluation) {
                 return Err(invalid(
@@ -605,6 +1125,9 @@ pub(crate) fn commit_phase_tx(
             fence,
             ..
         } => {
+            if managed_generation.is_none() {
+                crate::provider_probes::reject_unqualified_dispatch(tx, action)?;
+            }
             let current = current
                 .as_ref()
                 .ok_or_else(|| invalid("action broker absente"))?;
@@ -615,7 +1138,14 @@ pub(crate) fn commit_phase_tx(
             {
                 return Err(invalid("dispatch sans état autorisé/fence exact"));
             }
-            validate_live_intent(tx, &daemon, now, &intent)?;
+            validate_live_intent_for_phase(
+                tx,
+                &daemon,
+                now,
+                &intent,
+                connect_authorized,
+                service_launch,
+            )?;
             require_policy_unchanged(tx, &intent, request.evaluation)?;
             validate_decision(&intent, request.evaluation, now, decision)?;
             let encoded:String=tx.query_row("SELECT phase_json FROM broker_phase_records WHERE action_id=?1 AND evaluation_id=?2 AND phase_key='authorization'",params![action.to_string(),request.evaluation.evaluation_id.to_string()],|r|r.get(0)).map_err(StoreError::from_rusqlite)?;
@@ -625,8 +1155,27 @@ pub(crate) fn commit_phase_tx(
             {
                 return Err(invalid("décision dispatch différente du résultat durable"));
             }
-            validate_executor_profile(tx, &intent, decision)?;
-            let normalized = json!({"schema_version":1,"action_id":action,"evaluation":request.evaluation,"intent_digest":intent.intent_digest,"payload_digest":intent.payload_digest,"decision":decision,"dispatch_id":dispatch_id,"fence":fence});
+            if let Some(service_launch) = service_launch {
+                service_launch.validate_dispatch_executor(tx, &intent, decision)?;
+            } else {
+                validate_executor_profile(tx, &intent, decision)?;
+            }
+            let broker_request_hash = normalized_dispatch_request_hash(
+                &intent,
+                request.evaluation,
+                decision,
+                *dispatch_id,
+                *fence,
+            )?;
+            let request_hash = if let Some(binding) = managed_generation {
+                canonical_sha256(&json!({
+                    "schema_version":1,
+                    "broker_request_digest":broker_request_hash,
+                    "managed_generation":binding,
+                }))?
+            } else {
+                broker_request_hash
+            };
             crate::recovery_ops::record_action_dispatch_tx(
                 tx,
                 now,
@@ -634,12 +1183,16 @@ pub(crate) fn commit_phase_tx(
                     dispatch_id: dispatch_id.to_string(),
                     action_id: action,
                     ordinal: 1,
-                    adapter_id: match decision.executor {
-                        BrokerExecutor::Unleash => "unleash",
-                        BrokerExecutor::Guard => "guard",
+                    adapter_id: if managed_generation.is_some() {
+                        crate::provider_probe_generation::dispatch::MANAGED_GENERATION_ADAPTER
+                    } else {
+                        match decision.executor {
+                            BrokerExecutor::Unleash => "unleash",
+                            BrokerExecutor::Guard => "guard",
+                        }
                     }
                     .to_owned(),
-                    request_hash: canonical_sha256(&normalized)?,
+                    request_hash,
                     provider_request_id: None,
                     transport_state: "dispatch_committed".to_owned(),
                     receipt_hash: None,
@@ -658,6 +1211,7 @@ pub(crate) fn commit_phase_tx(
             cause,
             ..
         } => {
+            validate_service_intent(tx, &intent, service_launch)?;
             let current = current
                 .as_ref()
                 .ok_or_else(|| invalid("action broker absente"))?;
@@ -709,11 +1263,38 @@ pub(crate) fn commit_phase_tx(
                     |r| r.get(0),
                 )
                 .map_err(StoreError::from_rusqlite)?;
-            if receipt.observed_at_ms.as_i64() < started
-                || receipt.observed_at_ms.as_i64() > now.as_i64()
+            // Une horloge incertaine n'empêche pas de consigner une issue inconnue, ni le refus
+            // certain d'un lancement dont aucun processus n'a été démarré.
+            let clock_tolerated = config
+                .clock_uncertain
+                .load(std::sync::atomic::Ordering::Acquire)
+                && (((transport_observation.is_some()
+                    || service_launch.is_some()
+                    || managed_generation_observation.is_some())
+                    && receipt.state == ActionState::OutcomeUnknown)
+                    || matches!(
+                        service_launch_evidence,
+                        Some(ServiceLaunchEvidence::Refused(_))
+                    ));
+            if !clock_tolerated
+                && (receipt.observed_at_ms.as_i64() < started
+                    || receipt.observed_at_ms.as_i64() > now.as_i64())
             {
                 return Err(invalid("horodatage observation broker invalide"));
             }
+            transport_completion = match transport_observation {
+                Some(TransportObservation::Connect(proof)) => Some(
+                    crate::provider_probe_connect_observation::validate_completion(
+                        tx, config, &daemon, now, request, proof,
+                    )?,
+                ),
+                Some(TransportObservation::Inventory(proof)) => Some(
+                    crate::provider_probe_inventory_observation::validate_completion(
+                        tx, config, &daemon, now, request, proof,
+                    )?,
+                ),
+                None => None,
+            };
             // Empreinte de la preuve LOCALE complète conservée dans phase_json, aucune attribution fournisseur.
             let local_hash = canonical_sha256(&exact)?;
             crate::backup_requests::validate_backup_observation_tx(tx, &daemon, receipt)?;
@@ -742,6 +1323,44 @@ pub(crate) fn commit_phase_tx(
     if let Some(fields) = extra.as_object() {
         payload.extend(fields.clone());
     }
+    if let Some(result) = terminal_proof.and_then(|proof| proof.resize_result.as_ref()) {
+        payload.insert("terminal_resize".into(), serde_json::to_value(result)?);
+    }
+    if let Some(binding) = managed_generation {
+        payload.insert("managed_generation".into(), serde_json::to_value(binding)?);
+    }
+    match service_launch_evidence {
+        Some(ServiceLaunchEvidence::Attested(proof)) => {
+            payload.insert(
+                "provider_service_launch".into(),
+                serde_json::to_value(proof)?,
+            );
+        }
+        Some(ServiceLaunchEvidence::Refused(record)) => {
+            payload.insert(
+                "provider_service_launch_refusal".into(),
+                serde_json::to_value(record)?,
+            );
+        }
+        None => {}
+    }
+    // Preuve LOCALE du fait natif d'une génération managée ; jamais une réponse fournisseur.
+    if let Some(ManagedGenerationObservationAccess {
+        outcome: ManagedGenerationObservationOutcome::Success(native),
+        ..
+    }) = managed_generation_observation
+    {
+        payload.insert(
+            "managed_generation_observation".into(),
+            serde_json::to_value(native)?,
+        );
+    }
+    if state == ActionState::ObservedSuccess
+        && let Some(result) =
+            crate::terminal_allocations::terminal_release_observation::observed_result(tx, action)?
+    {
+        payload.insert("terminal_release".into(), serde_json::to_value(result)?);
+    }
     let (event_id, sequence) = append_phase_event_tx(
         tx,
         config,
@@ -752,7 +1371,19 @@ pub(crate) fn commit_phase_tx(
         event_name,
         &Value::Object(payload),
     )?;
+    if matches!(&request.phase, BrokerPhase::Authorizing { .. }) {
+        crate::provider_probes::materialize(tx, &intent, &event_id, now)?;
+    }
     tx.execute("INSERT INTO broker_phase_records (action_id,evaluation_id,phase_key,phase_json,phase_digest,action_revision,event_id,event_sequence) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",params![action.to_string(),request.evaluation.evaluation_id.to_string(),key,serde_json::to_string(&exact)?,digest.as_prefixed_str(),integer(revision.as_u64())?,event_id,sequence]).map_err(StoreError::from_rusqlite)?;
+    if let Some(completion) = transport_completion {
+        crate::provider_probe_connect_observation::finish_completion(
+            tx,
+            config,
+            now,
+            &completion,
+            &event_id,
+        )?;
+    }
     config.cutpoints.hit(StoreCutpoint::C1BeforeCommandCommit)?;
     Ok(BrokerPhaseCommit {
         action_id: action,
@@ -870,9 +1501,31 @@ pub(crate) fn validate_execution_dispatch_tx(
     require_policy_unchanged(tx, &intent, evaluation)?;
     validate_decision(&intent, evaluation, now, &decision)?;
     validate_executor_profile(tx, &intent, &decision)?;
-    let expected = canonical_sha256(
-        &json!({"schema_version":1,"action_id":action,"evaluation":evaluation,"intent_digest":intent.intent_digest,"payload_digest":intent.payload_digest,"decision":decision,"dispatch_id":dispatch,"fence":current.fence}),
-    )?;
+    let expected =
+        normalized_dispatch_request_hash(&intent, evaluation, &decision, dispatch, current.fence)?;
+    require_normalized_dispatch_hash(tx, action, dispatch, expected)
+}
+
+fn normalized_dispatch_request_hash(
+    intent: &BrokerIntent,
+    evaluation: BrokerEvaluation,
+    decision: &BrokerAuthorizationDecision,
+    dispatch: DispatchId,
+    fence: LineageFence,
+) -> Result<Sha256Digest, StoreError> {
+    Ok(canonical_sha256(
+        &json!({"schema_version":1,"action_id":intent.action_id,
+        "evaluation":evaluation,"intent_digest":intent.intent_digest,"payload_digest":intent.payload_digest,
+        "decision":decision,"dispatch_id":dispatch,"fence":fence}),
+    )?)
+}
+
+fn require_normalized_dispatch_hash(
+    tx: &Transaction<'_>,
+    action: ActionId,
+    dispatch: DispatchId,
+    expected: Sha256Digest,
+) -> Result<(), StoreError> {
     let valid:i64=tx.query_row("SELECT COUNT(*) FROM action_dispatches WHERE dispatch_id=?1 AND action_id=?2 AND request_hash=?3 AND transport_state='dispatch_committed' AND ended_at_ms IS NULL",params![dispatch.to_string(),action.to_string(),expected.as_prefixed_str()],|r|r.get(0)).map_err(StoreError::from_rusqlite)?;
     if valid != 1 {
         return Err(invalid("requête normalisée du dispatch divergente"));
@@ -880,11 +1533,79 @@ pub(crate) fn validate_execution_dispatch_tx(
     Ok(())
 }
 
+struct RecordedDispatchRow {
+    decision: String,
+    evaluation: String,
+    previous_evaluation: Option<String>,
+    authority: String,
+    epoch: i64,
+    fence: i64,
+}
+
+/// Checks immutable dispatch attribution after I/O, without granting a new effect.
+/// Current policy, decision expiry and active subject checks belong before dispatch.
+pub(crate) fn validate_recorded_dispatch_binding_tx(
+    tx: &Transaction<'_>,
+    intent: &BrokerIntent,
+    dispatch: DispatchId,
+) -> Result<(), StoreError> {
+    let recorded=tx.query_row(
+        "SELECT d.decision_json,d.evaluation_id,e.previous_evaluation_id,d.authority_generation,d.daemon_epoch,d.fence FROM broker_dispatches d JOIN broker_evaluations e ON e.evaluation_id=d.evaluation_id AND e.action_id=d.action_id WHERE d.dispatch_id=?1 AND d.action_id=?2",
+        params![dispatch.to_string(),intent.action_id.to_string()],|row|Ok(RecordedDispatchRow {
+            decision:row.get(0)?,evaluation:row.get(1)?,previous_evaluation:row.get(2)?,authority:row.get(3)?,epoch:row.get(4)?,fence:row.get(5)?,
+        }),
+    )?;
+    let evaluation = BrokerEvaluation {
+        evaluation_id: recorded.evaluation.parse()?,
+        previous_evaluation_id: recorded
+            .previous_evaluation
+            .map(|id| id.parse())
+            .transpose()?,
+    };
+    let fence = LineageFence::new(
+        recorded.authority.parse()?,
+        unleash_domain::DaemonEpoch::new(
+            u64::try_from(recorded.epoch).map_err(|_| invalid("époque du marqueur négative"))?,
+        ),
+        Fence::new(
+            u64::try_from(recorded.fence).map_err(|_| invalid("fence du marqueur négatif"))?,
+        ),
+    );
+    let decision: BrokerAuthorizationDecision = serde_json::from_str(&recorded.decision)?;
+    if fence != intent.lineage_fence
+        || decision.action_id != intent.action_id
+        || decision.evaluation_id != evaluation.evaluation_id
+        || decision.payload_digest != intent.payload_digest
+        || decision.scope_revision != intent.scope_revision
+        || decision.policy_revision != intent.policy_revision
+    {
+        return Err(invalid("faisceau du dispatch enregistré divergent"));
+    }
+    let (encoded,digest):(String,String)=tx.query_row(
+        "SELECT phase_json,phase_digest FROM broker_phase_records WHERE action_id=?1 AND evaluation_id=?2 AND phase_key='authorization'",
+        params![intent.action_id.to_string(),evaluation.evaluation_id.to_string()],|row|Ok((row.get(0)?,row.get(1)?)),
+    )?;
+    let authorized: Value = serde_json::from_str(&encoded)?;
+    if canonical_sha256(&authorized)?.as_prefixed_str() != digest
+        || authorized.get("evaluation") != Some(&serde_json::to_value(evaluation)?)
+        || authorized.pointer("/phase/intent_digest")
+            != Some(&serde_json::to_value(intent.intent_digest)?)
+        || authorized.pointer("/phase/outcome/decision") != Some(&serde_json::to_value(&decision)?)
+    {
+        return Err(invalid(
+            "décision du dispatch différente de l'autorisation durable",
+        ));
+    }
+    let expected =
+        normalized_dispatch_request_hash(intent, evaluation, &decision, dispatch, fence)?;
+    require_normalized_dispatch_hash(tx, intent.action_id, dispatch, expected)
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "Contexte explicite de l’événement interne atomique, sans commande fictive"
 )]
-fn append_phase_event_tx(
+pub(crate) fn append_phase_event_tx(
     tx: &Transaction<'_>,
     config: &StoreConfig,
     daemon: &DaemonStateRow,

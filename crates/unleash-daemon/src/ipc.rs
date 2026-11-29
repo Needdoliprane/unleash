@@ -26,9 +26,9 @@ use unleash_protocol::{
     SubscribeEventsRequest, from_json_str_strict, parse_json_value_strict,
 };
 use unleash_store::{
-    AggregateKind, AlertSeverity, CommandMutation, CommitCommandRequest, CommitOutcome,
-    EventAppendSpec, NewAlertSpec, ReadEventsOutcome, ReceiptInspectionOutcome, StoreError,
-    UnleashStore,
+    AggregateKind, AlertSeverity, CallerAuthority, CallerRole, CommandMutation,
+    CommitCommandRequest, CommitOutcome, EventAppendSpec, NewAlertSpec, ReadEventsOutcome,
+    ReceiptInspectionOutcome, StoreError, UnleashStore,
 };
 use uuid::Uuid;
 
@@ -59,7 +59,13 @@ pub(crate) struct StopRequest {
 
 /// État d'exécution partagé entre la boucle d'acceptation IPC et les connexions clientes.
 pub(crate) struct DaemonRuntimeState {
+    pub(crate) rendezvous_dir: std::path::PathBuf,
+    pub(crate) terminal_children: Mutex<Vec<std::process::Child>>,
+    pub(crate) terminal_host_launcher: Arc<dyn crate::terminal_host_launcher::TerminalHostLauncher>,
     pub(crate) broker_activity: Arc<crate::broker_activity::BrokerActivity>,
+    pub(crate) invocation_workers: crate::managed_workers::ManagedWorkers,
+    pub(crate) provider_service_hosts:
+        crate::provider_service_evaluation::ManagedProviderServiceHosts,
     pub(crate) store: Arc<UnleashStore>,
     pub(crate) authority_generation: AuthorityGeneration,
     pub(crate) daemon_epoch: DaemonEpoch,
@@ -92,7 +98,8 @@ impl DaemonRuntimeState {
 
     pub(crate) fn mark_draining(&self) {
         self.set_mode(DaemonMode::Draining);
-        let _ = self.drain_started_tx.send(true);
+        // Retain the drain signal even if the next observer has not subscribed.
+        self.drain_started_tx.send_replace(true);
     }
 
     pub(crate) fn subscribe_drain_started(&self) -> watch::Receiver<bool> {
@@ -122,7 +129,7 @@ pub(crate) fn spawn_accept_loop(
             }
             tokio::select! {
                 biased;
-                () = state.shutdown_notify.notified() => {
+                () = wait_for_shutdown(&state.accepting, &state.shutdown_notify) => {
                     if !state.is_accepting() {
                         break;
                     }
@@ -182,26 +189,48 @@ async fn handle_client_connection(mut stream: UnixStream, state: Arc<DaemonRunti
     };
 
     loop {
-        let frame = tokio::select! {
-            biased;
-            () = state.shutdown_notify.notified(), if !state.is_accepting() => {
-                break;
-            }
-            read_res = read_raw_frame_no_timeout(&mut stream, MAX_FRAME_BYTES) => {
-                match read_res {
-                    Ok(Some(bytes)) => bytes,
-                    Ok(None) => break,
-                    Err(ipc_err) => {
-                        let _ = write_json_frame_timeout(&mut stream, &ipc_err, RESPONSE_WRITE_TIMEOUT).await;
-                        break;
-                    }
+        let frame =
+            match read_frame_until_shutdown(&mut stream, &state.accepting, &state.shutdown_notify)
+                .await
+            {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => break,
+                Err(ipc_err) => {
+                    let _ = write_json_frame_timeout(&mut stream, &ipc_err, RESPONSE_WRITE_TIMEOUT)
+                        .await;
+                    break;
                 }
-            }
-        };
+            };
 
         if !dispatch_incoming_frame(&mut stream, &state, &session, &frame).await {
             return;
         }
+    }
+}
+
+async fn read_frame_until_shutdown(
+    stream: &mut UnixStream,
+    accepting: &AtomicBool,
+    shutdown: &Notify,
+) -> Result<Option<Vec<u8>>, IpcError> {
+    tokio::select! {
+        biased;
+        () = wait_for_shutdown(accepting, shutdown) => Ok(None),
+        result = read_raw_frame_no_timeout(stream, MAX_FRAME_BYTES) => result,
+    }
+}
+
+async fn wait_for_shutdown(accepting: &AtomicBool, shutdown: &Notify) {
+    loop {
+        let notified = shutdown.notified();
+        tokio::pin!(notified);
+        // Register before checking: notify_waiters does not store a permit for
+        // a future waiter. Both a stop before this check and one after it wake us.
+        notified.as_mut().enable();
+        if !accepting.load(Ordering::Acquire) {
+            return;
+        }
+        notified.await;
     }
 }
 
@@ -468,7 +497,27 @@ async fn dispatch_query(
         "GetHealth" => query_health(state, query.request_id).await,
         "GetStateSnapshot" => query_state_snapshot(state, session, query).await,
         "GetCommandReceipt" => query_command_receipt(state, session, query).await,
+        "GetAgent" => query_agent(state, session, query).await,
+        "GetInvocation" => query_invocation(state, session, query).await,
+        "GetRun" => query_workflow_run(state, session, query).await,
         "GetBackupManifest" => query_backup_manifest(state, session, query).await,
+        "ReadTerminalLog" => crate::terminal_service::read_log(state, session, query).await,
+        "GetProviderProfile" => {
+            crate::provider_profile_validation_service::query(
+                Arc::clone(&state.store),
+                session.clone(),
+                query,
+            )
+            .await
+        }
+        "ListProviderProfiles" => {
+            crate::provider_profile_validation_service::list(
+                Arc::clone(&state.store),
+                session,
+                query,
+            )
+            .await
+        }
         "ListProjects" | "GetProject" | "ReadSettings" | "ReadPolicySummary"
         | "ReadGuardHealth" | "InspectRecovery" => query_m1_projection(state, session, query).await,
         other => Err(IpcError::new(
@@ -478,6 +527,104 @@ async fn dispatch_query(
             RetryClass::Never,
         )),
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AgentQuery {
+    agent_id: unleash_domain::AgentId,
+}
+
+async fn query_agent(
+    state: &Arc<DaemonRuntimeState>,
+    session: &AuthenticatedSession,
+    query: QueryEnvelope,
+) -> Result<QueryResponse, IpcError> {
+    let payload: AgentQuery =
+        serde_json::from_value(Value::Object(query.payload)).map_err(|_| invalid_projection())?;
+    let store = Arc::clone(&state.store);
+    let project_id = query.project_id;
+    let allowed = session.allowed_projects.clone();
+    let projection = tokio::task::spawn_blocking(move || {
+        store.get_agent_snapshot(payload.agent_id, project_id, allowed.as_ref())
+    })
+    .await
+    .map_err(|_| internal_ipc_error("Lecture de l’agent interrompue", None))?
+    .map_err(|error| store_error_to_ipc_error(&error, None))?;
+    let (result, cursor) = projection_response(projection)?;
+    Ok(QueryResponse {
+        request_id: query.request_id,
+        watermark: Some(cursor),
+        result,
+    })
+}
+
+async fn query_workflow_run(
+    state: &Arc<DaemonRuntimeState>,
+    session: &AuthenticatedSession,
+    query: QueryEnvelope,
+) -> Result<QueryResponse, IpcError> {
+    let project = query.project_id.ok_or_else(invalid_projection)?;
+    let payload: unleash_protocol::GetRunPayload =
+        serde_json::from_value(Value::Object(query.payload)).map_err(|_| invalid_projection())?;
+    let store = Arc::clone(&state.store);
+    let allowed = session.allowed_projects.clone();
+    let projection = tokio::task::spawn_blocking(move || {
+        store.get_run_snapshot(payload.run_id, project, allowed.as_ref())
+    })
+    .await
+    .map_err(|_| internal_ipc_error("Lecture du run interrompue", None))?
+    .map_err(|error| store_error_to_ipc_error(&error, None))?;
+    let (result, cursor) = projection_response(projection)?;
+    Ok(QueryResponse {
+        request_id: query.request_id,
+        watermark: Some(cursor),
+        result,
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InvocationQuery {
+    invocation_id: unleash_domain::InvocationId,
+    #[serde(default)]
+    after_attempt_ordinal: i64,
+    #[serde(default = "default_invocation_attempt_limit")]
+    limit: u16,
+}
+
+const fn default_invocation_attempt_limit() -> u16 {
+    50
+}
+
+async fn query_invocation(
+    state: &Arc<DaemonRuntimeState>,
+    session: &AuthenticatedSession,
+    query: QueryEnvelope,
+) -> Result<QueryResponse, IpcError> {
+    let args: InvocationQuery =
+        serde_json::from_value(Value::Object(query.payload)).map_err(|_| invalid_projection())?;
+    let store = Arc::clone(&state.store);
+    let project_id = query.project_id;
+    let allowed = session.allowed_projects.clone();
+    let projection = tokio::task::spawn_blocking(move || {
+        store.get_invocation_snapshot(
+            args.invocation_id,
+            project_id,
+            allowed.as_ref(),
+            args.after_attempt_ordinal,
+            args.limit,
+        )
+    })
+    .await
+    .map_err(|_| internal_ipc_error("Lecture de l’invocation interrompue", None))?
+    .map_err(|error| store_error_to_ipc_error(&error, None))?;
+    let (result, cursor) = projection_response(projection)?;
+    Ok(QueryResponse {
+        request_id: query.request_id,
+        watermark: Some(cursor),
+        result,
+    })
 }
 
 #[derive(Deserialize)]
@@ -825,12 +972,19 @@ async fn query_state_snapshot(
     let store = Arc::clone(&state.store);
     let proj_filter = query.project_id;
     let allowed_projects = session.allowed_projects.clone();
+    let terminal_actor = session.actor_id.clone();
     let (snapshot_val, watermark) = tokio::task::spawn_blocking(move || {
         store.read_snapshot(|conn, _ctx| {
             let daemon_row = read_daemon_row_conn(conn)?;
             let wm = read_watermark_conn(conn, daemon_row.stream_id)?;
             let projects = read_projects_conn(conn, proj_filter, allowed_projects.as_ref())?;
             let missions = read_missions_conn(conn, proj_filter, allowed_projects.as_ref())?;
+            let terminals = crate::terminal_service::read_terminal_metadata(
+                conn,
+                &terminal_actor,
+                proj_filter,
+                allowed_projects.as_ref(),
+            )?;
             let val = json!({
                 "daemon": {
                     "authority_generation": daemon_row.authority_generation,
@@ -842,6 +996,7 @@ async fn query_state_snapshot(
                 },
                 "projects": projects,
                 "missions": missions,
+                "terminals": terminals,
             });
             Ok((val, wm))
         })
@@ -861,6 +1016,53 @@ async fn query_state_snapshot(
 #[serde(deny_unknown_fields)]
 struct ReceiptQueryPayload {
     command_id: CommandId,
+    #[serde(default, deserialize_with = "deserialize_result_reference")]
+    result_ref: Option<String>,
+}
+
+fn deserialize_result_reference<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let reference = String::deserialize(deserializer)?;
+    if reference.is_empty() || reference.len() > 128 || reference.chars().any(char::is_control) {
+        return Err(serde::de::Error::custom("invalid result reference"));
+    }
+    Ok(Some(reference))
+}
+
+async fn query_terminal_acquisition_result(
+    state: &Arc<DaemonRuntimeState>,
+    session: &AuthenticatedSession,
+    request_id: unleash_domain::RequestId,
+    project_id: Option<unleash_domain::ProjectId>,
+    command: CommandId,
+    reference: String,
+) -> Result<QueryResponse, IpcError> {
+    let project = project_id.ok_or_else(|| {
+        IpcError::new(
+            ErrorCode::InvalidArgument,
+            None,
+            "Acquisition result requires its exact project",
+            RetryClass::Never,
+        )
+    })?;
+    let store = Arc::clone(&state.store);
+    let actor = session.actor_id.clone();
+    let snapshot = tokio::task::spawn_blocking(move || {
+        store.inspect_terminal_acquisition_result(&actor, command, &reference, project)
+    })
+    .await
+    .map_err(|_| internal_ipc_error("Acquisition result inspection task failed", Some(command)))?
+    .map_err(|error| store_error_to_ipc_error(&error, Some(command)))?;
+    let result = serde_json::to_value(snapshot.value).map_err(|_| {
+        internal_ipc_error("Acquisition result serialization failed", Some(command))
+    })?;
+    Ok(QueryResponse {
+        request_id,
+        watermark: Some(snapshot.cursor),
+        result,
+    })
 }
 
 async fn query_command_receipt(
@@ -886,6 +1088,40 @@ async fn query_command_receipt(
             )
         })?;
     let cmd_id = payload.command_id;
+    if let Some(reference) = payload.result_ref {
+        if reference.starts_with(
+            unleash_store::terminal_allocations::terminal_release_history::TERMINAL_RELEASE_HISTORY_PREFIX
+        ) {
+            let project = query.project_id.ok_or_else(|| {
+                IpcError::new(ErrorCode::InvalidArgument, None,
+                    "Historical release result requires its exact project", RetryClass::Never)
+                    .with_command_id(cmd_id)
+            })?;
+            let store = Arc::clone(&state.store);
+            let caller = unleash_store::CallerAuthority {
+                actor_id: session.actor_id.clone(),
+                role: unleash_store::CallerRole::PolicyAdmin,
+            };
+            let snapshot = tokio::task::spawn_blocking(move || {
+                store.inspect_terminal_release_reconciliation_result(&caller, cmd_id, &reference, project)
+            }).await
+            .map_err(|_| internal_ipc_error("Historical release result inspection task failed", Some(cmd_id)))?
+            .map_err(|error| store_error_to_ipc_error(&error, Some(cmd_id)))?;
+            let result = serde_json::to_value(snapshot.value).map_err(|_| {
+                internal_ipc_error("Historical release result serialization failed", Some(cmd_id))
+            })?;
+            return Ok(QueryResponse { request_id: query.request_id, watermark: Some(snapshot.cursor), result });
+        }
+        return query_terminal_acquisition_result(
+            state,
+            session,
+            query.request_id,
+            query.project_id,
+            cmd_id,
+            reference,
+        )
+        .await;
+    }
     let store = Arc::clone(&state.store);
     let actor_id = session.actor_id.clone();
 
@@ -951,6 +1187,13 @@ fn validate_command_mode(mode: DaemonMode, cmd: &CommandEnvelope) -> Result<(), 
     Ok(())
 }
 
+fn is_provider_profile_command(command: &CommandEnvelope) -> bool {
+    matches!(
+        command.command_type.as_str(),
+        "SetProviderProfile" | "TestProviderProfile"
+    )
+}
+
 /// Retourne `true` si le hook `PostCommitAction::DropConnection` demande de couper la connexion sans réponse.
 #[expect(
     clippy::too_many_lines,
@@ -977,7 +1220,7 @@ async fn handle_command_frame(
     }
 
     // Backpressure immédiate côté serveur IPC avant attente
-    let Ok(_in_flight_permit) = Arc::clone(&state.in_flight_mutations).try_acquire_owned() else {
+    let Ok(in_flight_permit) = Arc::clone(&state.in_flight_mutations).try_acquire_owned() else {
         let ipc = IpcError::from_reason(
             ReasonCode::Backpressure,
             "Nombre maximal de mutations IPC en vol atteint",
@@ -987,28 +1230,111 @@ async fn handle_command_frame(
         return false;
     };
 
-    let mut prepared = match prepare_command_request(state, session, cmd.clone()).await {
-        Ok(p) => p,
-        Err(ipc) => {
+    let (outcome, num_events, mut stop_reason, mut stop_drain_timeout) = if cmd.command_type
+        == "ReconcileProcess"
+    {
+        match crate::terminal_service::reconcile_release(state, session, cmd.clone()).await {
+            Ok(outcome) => (outcome, 2, None, None),
+            Err(error) => {
+                let _ = write_json_frame_timeout(stream, &error, RESPONSE_WRITE_TIMEOUT).await;
+                return false;
+            }
+        }
+    } else if matches!(cmd.command_type.as_str(), "CreateAgent" | "AssignTask") {
+        let event_count = if cmd.command_type == "CreateAgent" {
+            1
+        } else {
+            2
+        };
+        match commit_agent_task_command(Arc::clone(&state.store), session, cmd.clone()).await {
+            Ok(outcome) => (outcome, event_count, None, None),
+            Err(ipc) => {
+                let _ = write_json_frame_timeout(stream, &ipc, RESPONSE_WRITE_TIMEOUT).await;
+                return false;
+            }
+        }
+    } else if matches!(cmd.command_type.as_str(), "CreateRun" | "StartRun") {
+        let event_count = if cmd.command_type == "CreateRun" {
+            1
+        } else {
+            2
+        };
+        match commit_workflow_run(Arc::clone(&state.store), session, cmd.clone()).await {
+            Ok(outcome) => (outcome, event_count, None, None),
+            Err(ipc) => {
+                let _ = write_json_frame_timeout(stream, &ipc, RESPONSE_WRITE_TIMEOUT).await;
+                return false;
+            }
+        }
+    } else if is_provider_profile_command(&cmd) {
+        let committed = if cmd.command_type == "SetProviderProfile" {
+            crate::provider_profile_service::commit(
+                Arc::clone(&state.store),
+                session.clone(),
+                cmd.clone(),
+            )
+            .await
+        } else if matches!(
+            cmd.payload.get("phase").and_then(serde_json::Value::as_str),
+            Some("connect" | "inventory")
+        ) {
+            crate::provider_probe_connect_service::commit(state, session.clone(), cmd.clone()).await
+        } else {
+            crate::provider_profile_validation_service::commit(
+                Arc::clone(&state.store),
+                session.clone(),
+                cmd.clone(),
+            )
+            .await
+        };
+        let outcome = match committed {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                let _ = write_json_frame_timeout(stream, &error, RESPONSE_WRITE_TIMEOUT).await;
+                return false;
+            }
+        };
+        (outcome, 1, None, None)
+    } else {
+        let mut prepared = match prepare_command_request(state, session, cmd.clone()).await {
+            Ok(p) => p,
+            Err(ipc) => {
+                let _ = write_json_frame_timeout(stream, &ipc, RESPONSE_WRITE_TIMEOUT).await;
+                return false;
+            }
+        };
+
+        if matches!(
+            prepared.req.mutation,
+            CommandMutation::CreateMission { .. }
+                | CommandMutation::RequestBackup { .. }
+                | CommandMutation::PrepareTerminalAllocation { .. }
+                | CommandMutation::PrepareTerminalControl { .. }
+                | CommandMutation::PrepareTerminalRelease { .. }
+        ) && let Err(ipc) = ensure_principal_registered(&state.store, session).await
+        {
             let _ = write_json_frame_timeout(stream, &ipc, RESPONSE_WRITE_TIMEOUT).await;
             return false;
         }
-    };
 
-    if matches!(
-        prepared.req.mutation,
-        CommandMutation::CreateMission { .. } | CommandMutation::RequestBackup { .. }
-    ) && let Err(ipc) = ensure_principal_registered(&state.store, session).await
-    {
-        let _ = write_json_frame_timeout(stream, &ipc, RESPONSE_WRITE_TIMEOUT).await;
-        return false;
-    }
-
-    let num_events = prepared.req.events.len();
-    let store_ref = Arc::clone(&state.store);
-    let req_to_commit = prepared.req;
-    let outcome =
-        match tokio::task::spawn_blocking(move || store_ref.commit_command(req_to_commit)).await {
+        let num_events = prepared.req.events.len();
+        let store_ref = Arc::clone(&state.store);
+        let req_to_commit = prepared.req;
+        let outcome = match tokio::task::spawn_blocking(move || {
+            if req_to_commit.envelope.command_type == "AssignMission"
+                && req_to_commit
+                    .envelope
+                    .payload
+                    .get("scopes")
+                    .is_some_and(|value| !value.is_null())
+            {
+                store_ref.commit_scoped_mission(req_to_commit)
+            } else {
+                store_ref.commit_command(req_to_commit)
+            }
+        })
+        .await
+        {
             Ok(Ok(o)) => o,
             Ok(Err(err)) => {
                 let mut ipc = store_error_to_ipc_error(&err, Some(cmd.command_id));
@@ -1046,25 +1372,102 @@ async fn handle_command_frame(
                 return false;
             }
         };
+        (
+            outcome,
+            num_events,
+            prepared.stop_reason.take(),
+            prepared.stop_drain_timeout.take(),
+        )
+    };
 
     let (receipt, newly_committed) = match outcome {
         CommitOutcome::Committed(r) => (r, true),
         CommitOutcome::IdempotentReplay(r) => (r, false),
     };
 
-    if newly_committed {
+    if newly_committed || is_provider_profile_command(&cmd) {
         publish_committed_events_for_command(state, &receipt, num_events).await;
     }
+
+    // On a replay the Store checks whether this generation is still waiting for placement.
+    let starts_generation = cmd.command_type == "TestProviderProfile"
+        && cmd.payload.get("phase").and_then(Value::as_str) == Some("generation_probe")
+        && receipt.state == ReceiptState::Accepted;
+    // A replay can renew an expired or interrupted observation of the same queued invocation.
+    let observes_assignment =
+        cmd.command_type == "AssignTask" && receipt.state == ReceiptState::Accepted;
+    let _background_reply_permit = if starts_generation || observes_assignment {
+        let permit = Arc::new(in_flight_permit);
+        if starts_generation {
+            crate::provider_probe_generation_service::start(
+                state,
+                session,
+                &cmd,
+                Arc::clone(&permit),
+            );
+        } else if let Some(invocation) = receipt
+            .result_ref
+            .as_deref()
+            .and_then(|reference| reference.strip_prefix("invocation:"))
+            .and_then(|id| id.parse().ok())
+        {
+            drop(state.start_invocation_eligibility_observation(invocation, Arc::clone(&permit)));
+        } else {
+            tracing::warn!(
+                command_id = %receipt.command_id,
+                "Référence d'invocation absente du reçu d'affectation"
+            );
+        }
+        Some(permit)
+    } else {
+        None
+    };
 
     if cmd.command_type == "RequestBackup" {
         crate::backup_service::start(state, unleash_domain::BackupId::from_uuid(cmd.aggregate_id));
     }
+    if cmd.command_type == "AcquireTerminal" {
+        if cmd.payload.contains_key("terminal_id") {
+            if newly_committed {
+                crate::terminal_service::start_registered(
+                    state,
+                    session.actor_id.clone(),
+                    cmd.command_id,
+                );
+            }
+        } else {
+            crate::terminal_service::start(
+                state,
+                unleash_domain::TerminalId::from_uuid(cmd.aggregate_id),
+            );
+        }
+    }
 
-    if newly_committed && let Some(stop_reason) = prepared.stop_reason.take() {
+    if newly_committed && cmd.command_type == "ReleaseTerminal" {
+        crate::terminal_service::start_release(state, session.actor_id.clone(), cmd.command_id);
+    }
+
+    if newly_committed
+        && cmd.command_type == "SendTerminalInput"
+        && let Ok(input) = crate::terminal_service::decode_input(&cmd)
+    {
+        crate::terminal_service::start_input(
+            state,
+            session.actor_id.clone(),
+            cmd.command_id,
+            input,
+        );
+    }
+
+    if newly_committed && cmd.command_type == "ResizeTerminal" {
+        crate::terminal_service::start_resize(state, session.actor_id.clone(), cmd.command_id);
+    }
+
+    if newly_committed && let Some(stop_reason) = stop_reason.take() {
         state.mark_draining();
         let _ = state.stop_tx.try_send(StopRequest {
             reason: stop_reason,
-            drain_timeout_override: prepared.stop_drain_timeout.take(),
+            drain_timeout_override: stop_drain_timeout.take(),
             ack: None,
         });
     }
@@ -1077,6 +1480,72 @@ async fn handle_command_frame(
 
     let _ = write_json_frame_timeout(stream, &receipt, RESPONSE_WRITE_TIMEOUT).await;
     false
+}
+
+async fn commit_agent_task_command(
+    store: Arc<UnleashStore>,
+    session: &AuthenticatedSession,
+    command: CommandEnvelope,
+) -> Result<CommitOutcome, IpcError> {
+    let id = command.command_id;
+    let authority = CallerAuthority {
+        actor_id: session.actor_id.clone(),
+        role: CallerRole::HumanOperator,
+    };
+    tokio::task::spawn_blocking(move || {
+        if command.command_type == "CreateAgent" {
+            store.create_agent_from_task(command, authority)
+        } else {
+            store.assign_published_task(command, authority)
+        }
+    })
+    .await
+    .map_err(|error| {
+        internal_ipc_error(&format!("Join error agent task command: {error}"), Some(id))
+    })?
+    .map_err(|error| store_error_to_ipc_error(&error, Some(id)))
+}
+
+async fn commit_workflow_run(
+    store: Arc<UnleashStore>,
+    session: &AuthenticatedSession,
+    command: CommandEnvelope,
+) -> Result<CommitOutcome, IpcError> {
+    let id = command.command_id;
+    let creating = command.command_type == "CreateRun";
+    if creating {
+        serde_json::from_value::<unleash_protocol::CreateRunPayload>(Value::Object(
+            command.payload.clone(),
+        ))
+        .map_err(|_| {
+            IpcError::new(
+                ErrorCode::InvalidArgument,
+                None,
+                "Payload de préparation de run invalide",
+                RetryClass::Never,
+            )
+            .with_command_id(id)
+        })?;
+    }
+    let caller = CallerAuthority {
+        actor_id: session.actor_id.clone(),
+        role: CallerRole::HumanOperator,
+    };
+    tokio::task::spawn_blocking(move || {
+        if creating {
+            store.create_prepared_workflow_run(command, caller)
+        } else {
+            store.start_prepared_workflow_run(command, caller)
+        }
+    })
+    .await
+    .map_err(|error| {
+        internal_ipc_error(
+            &format!("Join error workflow run command: {error}"),
+            Some(id),
+        )
+    })?
+    .map_err(|error| store_error_to_ipc_error(&error, Some(id)))
 }
 
 async fn reconcile_accepted_backup(
@@ -1189,7 +1658,7 @@ struct PreparedCommand {
     stop_drain_timeout: Option<Duration>,
 }
 
-async fn ensure_principal_registered(
+pub(crate) async fn ensure_principal_registered(
     store: &Arc<UnleashStore>,
     session: &AuthenticatedSession,
 ) -> Result<(), IpcError> {
@@ -1230,8 +1699,46 @@ async fn prepare_command_request(
         "ReviseProject" => prepare_revise_project(session, cmd),
         "PurgeHistory" => prepare_purge_history(session, cmd),
         "RequestBackup" => prepare_request_backup(session, cmd),
+        "AcquireTerminal" => Ok(PreparedCommand {
+            req: crate::terminal_service::prepare_acquisition(state, session, cmd).await?,
+            stop_reason: None,
+            stop_drain_timeout: None,
+        }),
+        "SendTerminalInput" => Ok(PreparedCommand {
+            req: crate::terminal_service::prepare_input(session, cmd)?,
+            stop_reason: None,
+            stop_drain_timeout: None,
+        }),
+        "ReleaseTerminal" => Ok(PreparedCommand {
+            req: crate::terminal_service::prepare_release(session, cmd)?,
+            stop_reason: None,
+            stop_drain_timeout: None,
+        }),
+        "ResizeTerminal" => Ok(PreparedCommand {
+            req: crate::terminal_service::prepare_resize(session, cmd)?,
+            stop_reason: None,
+            stop_drain_timeout: None,
+        }),
         "SetSettings" | "SetPolicy" | "ConfigureGuard" => {
-            prepare_admin_command(state, session, cmd)
+            let mut prepared = prepare_admin_command(state, session, cmd.clone())?;
+            if let Some(pins) = crate::terminal_service::prepare_configuration_objects(
+                state,
+                &session.actor_id,
+                &cmd,
+            )
+            .await?
+                && let CommandMutation::SetSettings { patch, .. }
+                | CommandMutation::SetSettingsWithModelConfiguration { patch, .. } =
+                    &mut prepared.req.mutation
+            {
+                patch.extra_typed.get_or_insert_with(Map::new).insert(
+                    "__terminal_prepared".into(),
+                    serde_json::to_value(pins).map_err(|_| {
+                        internal_ipc_error("Terminal preparation serialization", Some(cid))
+                    })?,
+                );
+            }
+            Ok(prepared)
         }
         "AssignMission" => prepare_assign_mission(session, cmd),
         "PauseMission" | "ResumeMission" | "CancelMission" => {
@@ -1306,6 +1813,8 @@ struct AssignMissionPayload {
     _state: Option<String>,
     #[serde(rename = "goal_id")]
     _goal_id: Option<Uuid>,
+    #[serde(rename = "scopes")]
+    _scopes: Option<std::collections::BTreeMap<String, unleash_protocol::MissionScopeSelector>>,
 }
 
 #[derive(Deserialize)]
@@ -1436,6 +1945,8 @@ struct SetPolicyPayload {
     isolation_mode: unleash_store::PolicyIsolationMode,
     policy_version: String,
     reason: String,
+    #[serde(default)]
+    provider_probe_mandate: Option<unleash_store::ProviderProbeMandateChange>,
 }
 
 #[derive(Deserialize)]
@@ -1450,7 +1961,7 @@ fn has_only_keys(value: &Value, keys: &[&str]) -> bool {
         .is_some_and(|object| object.keys().all(|key| keys.contains(&key.as_str())))
 }
 
-fn strict_settings_patch(value: Value) -> Option<unleash_store::SettingsPatch> {
+fn strict_settings_patch(mut value: Value) -> Option<unleash_store::SettingsPatch> {
     if !has_only_keys(
         &value,
         &[
@@ -1458,6 +1969,7 @@ fn strict_settings_patch(value: Value) -> Option<unleash_store::SettingsPatch> {
             "retention_policy",
             "confirm_retention_shortening",
             "analyzer_paths",
+            "terminal_runtime",
         ],
     ) {
         return None;
@@ -1507,7 +2019,24 @@ fn strict_settings_patch(value: Value) -> Option<unleash_store::SettingsPatch> {
     {
         return None;
     }
-    serde_json::from_value(value).ok()
+    let terminal = value.as_object_mut()?.remove("terminal_runtime");
+    if terminal.is_some() {
+        value
+            .as_object_mut()?
+            .entry("confirm_retention_shortening")
+            .or_insert(Value::Bool(false));
+    }
+    let mut patch: unleash_store::SettingsPatch = serde_json::from_value(value).ok()?;
+    if let Some(raw) = terminal {
+        let typed: unleash_store::terminal_allocations::TerminalRuntimeSettings =
+            serde_json::from_value(raw).ok()?;
+        typed.validate().ok()?;
+        patch.extra_typed = Some(Map::from_iter([(
+            "terminal_runtime".into(),
+            serde_json::to_value(typed).ok()?,
+        )]));
+    }
+    Some(patch)
 }
 
 fn prepare_guard_mutation(
@@ -1566,21 +2095,73 @@ fn prepare_guard_mutation(
     ))
 }
 
+fn invalid_admin_command(command_id: CommandId) -> IpcError {
+    IpcError::new(
+        ErrorCode::InvalidArgument,
+        None,
+        "Commande administrative invalide ou non prise en charge",
+        RetryClass::Never,
+    )
+    .with_command_id(command_id)
+}
+
+fn prepare_policy_mutation(
+    cmd: &CommandEnvelope,
+    raw: Value,
+    caller: unleash_store::CallerAuthority,
+    generation: unleash_domain::AuthorityGeneration,
+) -> Result<(AggregateKind, CommandMutation), IpcError> {
+    let invalid = || invalid_admin_command(cmd.command_id);
+    if raw
+        .get("provider_probe_mandate")
+        .is_some_and(Value::is_null)
+    {
+        return Err(invalid());
+    }
+    let payload: SetPolicyPayload = serde_json::from_value(raw).map_err(|_| invalid())?;
+    match payload.scope_kind {
+        unleash_store::PolicyScopeKind::Global
+            if payload.scope_id == "global"
+                && cmd.project_id.is_none()
+                && cmd.aggregate_id == generation.as_uuid() => {}
+        unleash_store::PolicyScopeKind::Project
+            if cmd.project_id.is_some_and(|id| {
+                id.to_string() == payload.scope_id && id.as_uuid() == cmd.aggregate_id
+            }) => {}
+        _ => return Err(invalid()),
+    }
+    if payload.reason.len() > 1024 || payload.policy_version.len() > 128 {
+        return Err(invalid());
+    }
+    let mutation = if let Some(mandate) = payload.provider_probe_mandate {
+        CommandMutation::SetPolicyWithProviderProbeMandate {
+            scope_kind: payload.scope_kind,
+            scope_id: payload.scope_id,
+            isolation_mode: payload.isolation_mode,
+            policy_version: payload.policy_version,
+            reason: payload.reason,
+            caller,
+            mandate,
+        }
+    } else {
+        CommandMutation::SetPolicy {
+            scope_kind: payload.scope_kind,
+            scope_id: payload.scope_id,
+            isolation_mode: payload.isolation_mode,
+            policy_version: payload.policy_version,
+            reason: payload.reason,
+            caller,
+        }
+    };
+    Ok((AggregateKind::SecurityPolicy, mutation))
+}
+
 fn prepare_admin_command(
     state: &DaemonRuntimeState,
     session: &AuthenticatedSession,
     cmd: CommandEnvelope,
 ) -> Result<PreparedCommand, IpcError> {
-    let cid = cmd.command_id;
-    let invalid = || {
-        IpcError::new(
-            ErrorCode::InvalidArgument,
-            None,
-            "Commande administrative invalide ou non prise en charge",
-            RetryClass::Never,
-        )
-        .with_command_id(cid)
-    };
+    let invalid = || invalid_admin_command(cmd.command_id);
     let caller = unleash_store::CallerAuthority {
         actor_id: session.actor_id.clone(),
         role: unleash_store::CallerRole::PolicyAdmin,
@@ -1600,45 +2181,44 @@ fn prepare_admin_command(
                     }) => {}
                 _ => return Err(invalid()),
             }
-            let patch = strict_settings_patch(payload.patch).ok_or_else(invalid)?;
-            (
-                AggregateKind::Settings,
-                CommandMutation::SetSettings {
+            let mut patch = payload.patch;
+            let fields = patch.as_object_mut().ok_or_else(invalid)?;
+            let binding: Option<unleash_store::ModelSelectionBindingChange> = fields
+                .remove("model_selection_binding")
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|_| invalid())?;
+            // Patch fermé (REQ-MODEL-002) : version, auteur et reçu ne viennent jamais du client.
+            let policy: Option<unleash_store::ModelPolicyVersionChange> = fields
+                .remove("model_policy_version")
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|_| invalid())?;
+            if binding.is_some() || policy.is_some() {
+                fields
+                    .entry("confirm_retention_shortening")
+                    .or_insert(Value::Bool(false));
+            }
+            let patch = strict_settings_patch(patch).ok_or_else(invalid)?;
+            let mutation = match (binding, policy) {
+                (None, None) => CommandMutation::SetSettings {
                     scope_kind: payload.scope_kind,
                     scope_id: payload.scope_id,
                     caller,
                     patch,
                 },
-            )
-        }
-        "SetPolicy" => {
-            let payload: SetPolicyPayload = serde_json::from_value(raw).map_err(|_| invalid())?;
-            match payload.scope_kind {
-                unleash_store::PolicyScopeKind::Global
-                    if payload.scope_id == "global"
-                        && cmd.project_id.is_none()
-                        && cmd.aggregate_id == state.authority_generation.as_uuid() => {}
-                unleash_store::PolicyScopeKind::Project
-                    if cmd.project_id.is_some_and(|id| {
-                        id.to_string() == payload.scope_id && id.as_uuid() == cmd.aggregate_id
-                    }) => {}
-                _ => return Err(invalid()),
-            }
-            if payload.reason.len() > 1024 || payload.policy_version.len() > 128 {
-                return Err(invalid());
-            }
-            (
-                AggregateKind::SecurityPolicy,
-                CommandMutation::SetPolicy {
+                (binding, policy) => CommandMutation::SetSettingsWithModelConfiguration {
                     scope_kind: payload.scope_kind,
                     scope_id: payload.scope_id,
-                    isolation_mode: payload.isolation_mode,
-                    policy_version: payload.policy_version,
-                    reason: payload.reason,
                     caller,
+                    patch,
+                    binding: binding.map(Box::new),
+                    policy: policy.map(Box::new),
                 },
-            )
+            };
+            (AggregateKind::Settings, mutation)
         }
+        "SetPolicy" => prepare_policy_mutation(&cmd, raw, caller, state.authority_generation)?,
         "ConfigureGuard" => prepare_guard_mutation(state, &cmd, raw, caller)?,
         _ => return Err(invalid()),
     };
@@ -2803,6 +3383,37 @@ mod tests {
     use unleash_domain::RequestId;
 
     use super::*;
+
+    // REQ-CORE-007 / T-F001-007: establish an already-pending real UDS read
+    // before stopping; neither a frozen select guard nor a lost wake may hang it.
+    #[tokio::test]
+    async fn already_idle_connection_closes_when_shutdown_is_notified() {
+        let (_client, mut server) = UnixStream::pair().unwrap();
+        let accepting = AtomicBool::new(true);
+        let shutdown = Notify::new();
+        {
+            let read = read_frame_until_shutdown(&mut server, &accepting, &shutdown);
+            tokio::pin!(read);
+            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(std::future::Future::poll(read.as_mut(), &mut context).is_pending());
+            accepting.store(false, Ordering::Release);
+            shutdown.notify_waiters();
+            assert!(matches!(
+                tokio::time::timeout(Duration::from_secs(1), read).await,
+                Ok(Ok(None))
+            ));
+        }
+        // A notification before the future is armed must also be harmless.
+        shutdown.notify_waiters();
+        assert!(matches!(
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                read_frame_until_shutdown(&mut server, &accepting, &shutdown)
+            )
+            .await,
+            Ok(Ok(None))
+        ));
+    }
 
     #[test]
     fn detect_v1_protocol_error_rejects_v1_and_allows_v2() {

@@ -7,8 +7,8 @@ use std::sync::Arc;
 use unleash_domain::{ActorId, BackupId, IdGeneratorPort, RequestId, Revision};
 use unleash_protocol::{CommandEnvelope, ProtocolVersion, ReceiptState};
 use unleash_store::{
-    AggregateKind, BackupJobState, BackupRequestState, CommandMutation, CommitCommandRequest,
-    CommitOutcome, StoreConfig, StoreError, UnleashStore, WriteCriticality,
+    AggregateKind, BackupBlockReason, BackupJobState, BackupRequestState, CommandMutation,
+    CommitCommandRequest, CommitOutcome, StoreConfig, StoreError, UnleashStore, WriteCriticality,
 };
 use unleash_testkit::{DeterministicIdGenerator, local_test_dir};
 
@@ -911,6 +911,80 @@ fn real_restore_preserves_reserved_request_as_historical_and_never_reactivates_i
             .unwrap()
             .is_none()
     );
+}
+
+fn set_fixture_block_reason(
+    store: &UnleashStore,
+    backup: BackupId,
+    reason: Option<&'static str>,
+) -> Result<usize, StoreError> {
+    store.execute_in_writer_tx(WriteCriticality::Normal, move |tx, _| {
+        Ok(tx.execute(
+            "UPDATE backup_requests
+             SET state = 'blocked', block_reason = ?2, revision = revision + 1
+             WHERE backup_id = ?1",
+            rusqlite::params![backup.to_string(), reason],
+        )?)
+    })
+}
+
+#[test]
+fn t_f018_013_current_schema_closes_and_freezes_backup_block_reasons() {
+    let directory = local_test_dir("f018-013-current-schema-reasons").unwrap();
+    let ids = Arc::new(DeterministicIdGenerator::new(0xF018_1322));
+    let mut config = StoreConfig::new(directory.path());
+    config.id_generator = ids.clone();
+    let store = UnleashStore::open(config).unwrap();
+    store
+        .register_principal("p-sys", "system", "p-sys")
+        .unwrap();
+    let authority = store.active_authority_generation().unwrap();
+    for (reason, replacement) in [
+        (
+            BackupBlockReason::GuardProfileUnavailable,
+            BackupBlockReason::IsolationProfileUnavailable,
+        ),
+        (
+            BackupBlockReason::IsolationProfileUnavailable,
+            BackupBlockReason::AuthorizationDenied,
+        ),
+        (
+            BackupBlockReason::AuthorizationDenied,
+            BackupBlockReason::GuardProfileUnavailable,
+        ),
+    ] {
+        let backup = BackupId::from_uuid(ids.new_uuid());
+        store.commit_command(request(&store, &ids, backup)).unwrap();
+        store.claim_backup_request(backup, authority).unwrap();
+
+        // Contrôler le DDL en plus du filtre du writer typé.
+        for invalid in ["", "texte libre"] {
+            let result = set_fixture_block_reason(&store, backup, Some(invalid));
+            assert!(
+                matches!(result, Err(StoreError::InvariantViolation(ref detail))
+                    if detail.contains("CHECK constraint failed") && detail.contains("block_reason")),
+                "motif non déclaré accepté ou erreur inattendue : {result:?}"
+            );
+        }
+        assert_eq!(
+            set_fixture_block_reason(&store, backup, Some(reason.as_str())).unwrap(),
+            1
+        );
+        let blocked = store.inspect_backup_request(backup).unwrap().unwrap();
+        assert_eq!(blocked.state, BackupRequestState::Blocked);
+        assert_eq!(blocked.block_reason, Some(reason));
+
+        for invalid in [None, Some(replacement.as_str())] {
+            let result = set_fixture_block_reason(&store, backup, invalid);
+            assert!(
+                matches!(result, Err(StoreError::InvariantViolation(ref detail))
+                    if detail == "backup block reason immutable"),
+                "le motif engagé doit rester immuable : {result:?}"
+            );
+        }
+        assert_eq!(store.inspect_backup_request(backup).unwrap(), Some(blocked));
+    }
+    store.shutdown().unwrap();
 }
 
 #[test]

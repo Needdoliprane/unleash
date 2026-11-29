@@ -25,6 +25,7 @@ use unleash_platform::{
     ensure_private_rendezvous_dir, validate_rendezvous_dir, verify_same_uid_peer,
 };
 use unleash_protocol::codec::{read_frame, write_frame};
+use zeroize::Zeroize;
 
 use crate::anchor::{
     OwnedChildAnchor, OwnedChildHandle, ProcessInspector, configure_setsid_pre_exec,
@@ -49,6 +50,21 @@ pub const HOST_SOCKET_FILENAME: &str = "host.sock";
 /// Préfixe de la ligne émise sur `stdout` une fois le host lié et l'enfant démarré.
 pub const HOST_READY_PREFIX: &str = "UNLEASH_HOST_READY:";
 
+#[cfg(test)]
+#[path = "host_control_tests.rs"]
+mod control_tests;
+
+#[path = "host_release.rs"]
+mod release;
+
+#[path = "host_strict_service.rs"]
+mod strict_service;
+
+pub use strict_service::{
+    StrictServiceLaunchDigests, StrictServiceLaunchObservation, attest_strict_service_launch,
+    inspect_strict_service_launch_plan, probe_strict_service_confinement,
+};
+
 const IO_CHUNK_BYTES: usize = 8192;
 const SOCKET_IO_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_CONCURRENT_CONNECTIONS: usize = 16;
@@ -71,6 +87,13 @@ pub struct LostHostReconciliation {
 }
 
 struct ServerShared {
+    // Serializes authentication/fencing with actual PTY effects and rotation.
+    // Socket reads/writes are outside this gate and cannot pin its owner.
+    operation_gate: Mutex<()>,
+    last_transfer: Mutex<Option<ControlTransferAttempt>>,
+    resize_attempts: AtomicU64,
+    #[cfg(test)]
+    operation_contentions: AtomicU64,
     manifest_path: PathBuf,
     control_secret_path: PathBuf,
     socket_path: PathBuf,
@@ -83,8 +106,16 @@ struct ServerShared {
     writer: Mutex<Option<Box<dyn Write + Send>>>,
     spool: Arc<LogSpool>,
     inputs: PtyInputTracker,
+    cutpoints: Arc<dyn HostCutpointObserver>,
     shutdown: AtomicBool,
     active_connections: AtomicU64,
+}
+
+struct ControlTransferAttempt {
+    header: HostCommandHeader,
+    dispatch_id: unleash_domain::DispatchId,
+    initial_context_digest: unleash_domain::Sha256Digest,
+    ack: Option<crate::ControlTransferAck>,
 }
 
 /// Instance active d'un `unleash-process-host` prêt à servir les requêtes du daemon.
@@ -139,14 +170,64 @@ impl ProcessHostServer {
         assert_not_under_claude(&canon_cwd)?;
 
         // Fail-closed avant tout spawn : valide et sonde l'isolation OS si mode strict.
-        let prepared = prepare_launch_command(
-            &spec.program,
-            &spec.arguments,
-            &spec.explicit_env,
-            spec.isolation_mode,
-            spec.strict_spec.as_ref(),
-            isolation_probe,
-        )?;
+        let (prepared, effective_environment_digest) = match spec.environment_mode {
+            None => (
+                prepare_launch_command(
+                    &spec.program,
+                    &spec.arguments,
+                    &spec.explicit_env,
+                    spec.isolation_mode,
+                    spec.strict_spec.as_ref(),
+                    isolation_probe,
+                )?,
+                None,
+            ),
+            Some(crate::manifest::EnvironmentMode::ExplicitV1) => {
+                let invalid = || ProcessHostError::InvalidArgument {
+                    reason: "explicit terminal environment is not qualified".into(),
+                };
+                // Strict with an explicit managed TMPDIR requires its own confinement qualification.
+                // Refuse before a probe or child instead of inheriting or weakening the request.
+                if spec.isolation_mode != crate::isolation::IsolationMode::Standard
+                    || !Path::new(&spec.program).is_absolute()
+                    || spec.program.contains('\0')
+                    || spec.arguments.iter().any(|v| v.contains('\0'))
+                    || spec.allocation_context_digest.is_none()
+                    || canon_cwd != spec.cwd
+                {
+                    return Err(invalid());
+                }
+                let runtime = std::fs::canonicalize(&spec.runtime_dir)?;
+                if runtime != spec.runtime_dir {
+                    return Err(invalid());
+                }
+                let child_tmp = runtime.join("child-tmp");
+                let clean_env =
+                    crate::manifest::explicit_environment_v1(&spec.explicit_env, &child_tmp)?;
+                let digest = crate::manifest::effective_environment_digest_v1(&clean_env)?;
+                if spec.expected_effective_environment_digest != Some(digest) {
+                    return Err(invalid());
+                }
+                unleash_platform::ensure_private_rendezvous_dir(&child_tmp)?;
+                unleash_platform::validate_rendezvous_dir(&child_tmp)?;
+                (
+                    crate::isolation::PreparedLaunchCommand {
+                        executable: PathBuf::from(&spec.program),
+                        args: spec.arguments.clone(),
+                        clean_env,
+                        backend_name: "none_standard".into(),
+                        profile_digest: None,
+                        profile_path: None,
+                    },
+                    Some(digest),
+                )
+            }
+            Some(crate::manifest::EnvironmentMode::StrictServiceV1) => {
+                let (prepared, digest) =
+                    strict_service::prepare(spec, &canon_cwd, isolation_probe)?;
+                (prepared, Some(digest))
+            }
+        };
 
         let command_digest = spec.compute_command_digest()?;
         let socket_path = spec.runtime_dir.join(HOST_SOCKET_FILENAME);
@@ -170,6 +251,15 @@ impl ProcessHostServer {
             cwd_canonical: canon_cwd.clone(),
             worktree_id: spec.worktree_id,
             command_digest,
+            effective_environment_digest,
+            control_state: Some(crate::HostControlState::Active {
+                last_reacquisition: None,
+            }),
+            allocation_context_digest: if spec.environment_mode.is_some() {
+                spec.allocation_context_digest
+            } else {
+                None
+            },
             owner_uid,
             pid: None,
             pgid: None,
@@ -195,10 +285,8 @@ impl ProcessHostServer {
             max_volatile_bytes: spec.max_volatile_bytes.max(64),
         };
         let spool = Arc::new(LogSpool::open(&spool_dir, spool_cfg, &canaries)?);
-        let inputs = PtyInputTracker::open(
-            &spec.runtime_dir,
-            Some(cutpoint_observer.unwrap_or_else(|| Arc::new(NoopHostCutpointObserver))),
-        )?;
+        let cutpoints = cutpoint_observer.unwrap_or_else(|| Arc::new(NoopHostCutpointObserver));
+        let inputs = PtyInputTracker::open(&spec.runtime_dir, Some(Arc::clone(&cutpoints)))?;
 
         let mut drain_handles = Vec::new();
         let (anchor, pty_master, writer): (
@@ -326,6 +414,11 @@ impl ProcessHostServer {
         let listener = bind_private_unix_listener(&socket_path)?;
 
         let shared = Arc::new(ServerShared {
+            operation_gate: Mutex::new(()),
+            last_transfer: Mutex::new(None),
+            resize_attempts: AtomicU64::new(0),
+            #[cfg(test)]
+            operation_contentions: AtomicU64::new(0),
             manifest_path,
             control_secret_path: spec.control_secret_path.clone(),
             socket_path,
@@ -343,6 +436,7 @@ impl ProcessHostServer {
             writer: Mutex::new(writer),
             spool,
             inputs,
+            cutpoints,
             shutdown: AtomicBool::new(false),
             active_connections: AtomicU64::new(0),
         });
@@ -539,7 +633,7 @@ fn handle_connection(mut stream: UnixStream, shared: &Arc<ServerShared>) {
         if shared.shutdown.load(Ordering::SeqCst) {
             break;
         }
-        let frame = match read_frame(&mut stream) {
+        let mut frame = match read_frame(&mut stream) {
             Ok(Some(bytes)) => bytes,
             Ok(None) => break,
             Err(err) => {
@@ -560,7 +654,15 @@ fn handle_connection(mut stream: UnixStream, shared: &Arc<ServerShared>) {
             }
         };
 
-        let req: HostRequest = match serde_json::from_slice(&frame) {
+        match handle_private_control(&mut stream, &mut frame, shared, &mut bound_auth_gen) {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(_) => break,
+        }
+
+        let decoded = serde_json::from_slice::<HostRequest>(&frame);
+        frame.zeroize();
+        let req: HostRequest = match decoded {
             Ok(r) => r,
             Err(err) => {
                 let ipc = ProcessHostError::Json(err).to_ipc_error(None);
@@ -569,6 +671,8 @@ fn handle_connection(mut stream: UnixStream, shared: &Arc<ServerShared>) {
             }
         };
 
+        let operation = lock_operation(shared);
+        // Recheck channel generation under the same gate as fencing and I/O.
         // Si le secret a tourné après un Handshake de récupération sur une autre connexion,
         // invalider immédiatement toute ancienne connexion ouverte avant toute opération.
         let current_auth_gen = shared.auth_generation.load(Ordering::SeqCst);
@@ -578,6 +682,7 @@ fn handle_connection(mut stream: UnixStream, shared: &Arc<ServerShared>) {
                     "canal obsolète invalidé par rotation de capacité lors d'une reprise",
                 ),
             };
+            drop(operation);
             let _ = send_response(
                 &mut stream,
                 &HostResponse::Error {
@@ -587,7 +692,9 @@ fn handle_connection(mut stream: UnixStream, shared: &Arc<ServerShared>) {
             break;
         }
 
+        let resize_before = shared.resize_attempts.load(Ordering::SeqCst);
         let resp = process_request(req, shared);
+        let resize_after = shared.resize_attempts.load(Ordering::SeqCst);
         if matches!(
             resp,
             HostResponse::HandshakeAck {
@@ -597,11 +704,235 @@ fn handle_connection(mut stream: UnixStream, shared: &Arc<ServerShared>) {
         ) {
             bound_auth_gen = shared.auth_generation.load(Ordering::SeqCst);
         }
-        let is_shutdown = matches!(resp, HostResponse::ShutdownAck);
-        if send_response(&mut stream, &resp).is_err() || is_shutdown {
+        let resize_attempt = (resize_before != resize_after).then_some(resize_after);
+        drop(operation);
+        let sent = send_host_reply(&mut stream, shared, &resp, resize_attempt);
+        if sent.is_err() || matches!(resp, HostResponse::ShutdownAck) {
             break;
         }
     }
+}
+
+fn send_host_reply(
+    stream: &mut UnixStream,
+    shared: &ServerShared,
+    response: &HostResponse,
+    resize_attempt: Option<u64>,
+) -> Result<(), ProcessHostError> {
+    if let Some(attempt) = resize_attempt {
+        shared.cutpoints.after_resize_attempt(attempt)?;
+    }
+    if matches!(response, HostResponse::HandshakeAck { .. }) {
+        shared
+            .cutpoints
+            .hit(HostInputCutpoint::HandshakeAppliedBeforeAck)?;
+    }
+    send_response(stream, response)
+}
+
+fn lock_operation(shared: &ServerShared) -> std::sync::MutexGuard<'_, ()> {
+    match shared.operation_gate.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            #[cfg(test)]
+            shared.operation_contentions.fetch_add(1, Ordering::SeqCst);
+            shared
+                .operation_gate
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        }
+    }
+}
+
+fn validate_new_transfer(
+    request: &crate::ControlTransferRequest,
+    shared: &ServerShared,
+) -> Result<(), ProcessHostError> {
+    if verify_secret(shared, &request.next_secret).is_ok() {
+        return Err(ProcessHostError::InvalidArgument {
+            reason: "control transfer requires a different capability".into(),
+        });
+    }
+    let _validated_secret = HostControlSecret::new(request.next_secret.clone())?;
+    let manifest = shared
+        .manifest
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if manifest.allocation_context_digest != Some(request.initial_context_digest)
+        || manifest.effective_environment_digest.is_none()
+    {
+        return Err(ProcessHostError::IdentityUnverified {
+            reason: "control transfer launch binding differs".into(),
+        });
+    }
+    drop(manifest);
+    let anchor = shared.anchor.verification_report();
+    if anchor.reaped || !anchor.sigchld_qualified || anchor.identity_status != "match" {
+        return Err(ProcessHostError::IdentityUnverified {
+            reason: "control transfer requires the same live anchored child".into(),
+        });
+    }
+    let mut candidate = *shared
+        .fencing
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if request.header.resource_fence <= candidate.current().fence {
+        return Err(ProcessHostError::StaleEpochOrFence {
+            reason: "control transfer requires a higher resource fence".into(),
+        });
+    }
+    candidate.check_recovery_handshake(&request.header, true)?;
+    Ok(())
+}
+
+fn respond_to_control_transfer(
+    stream: &mut UnixStream,
+    request: &crate::ControlTransferRequest,
+    shared: &ServerShared,
+    bound_auth_gen: &mut u64,
+) -> Result<(), ProcessHostError> {
+    let response = {
+        let _operation = lock_operation(shared);
+        #[cfg(test)]
+        let auth_before = shared.auth_generation.load(Ordering::SeqCst);
+        let response = match process_control_transfer(request, shared) {
+            Ok(ack) => crate::ControlTransferResponse::Ack { ack: Box::new(ack) },
+            Err(error) => crate::ControlTransferResponse::Refused {
+                error: error.to_ipc_error(Some(request.header.command_id)),
+            },
+        };
+        if matches!(response, crate::ControlTransferResponse::Ack { .. }) {
+            *bound_auth_gen = shared.auth_generation.load(Ordering::SeqCst);
+        }
+        #[cfg(test)]
+        let response = {
+            let transfer_applied = matches!(response, crate::ControlTransferResponse::Ack { .. })
+                && shared.auth_generation.load(Ordering::SeqCst) != auth_before;
+            (response, transfer_applied)
+        };
+        response
+    };
+    #[cfg(test)]
+    let (response, transfer_applied) = response;
+    let payload = serde_json::to_vec(&response)?;
+    #[cfg(test)]
+    if transfer_applied {
+        shared
+            .cutpoints
+            .hit(HostInputCutpoint::TransferAppliedBeforeAck)?;
+    }
+    write_frame(stream, &payload)?;
+    Ok(())
+}
+
+fn handle_private_control(
+    stream: &mut UnixStream,
+    frame: &mut Vec<u8>,
+    shared: &ServerShared,
+    bound_auth_gen: &mut u64,
+) -> Result<bool, ProcessHostError> {
+    if let Ok(crate::control_transfer::TransferEnvelope::TransferControlV1(request)) =
+        serde_json::from_slice(frame)
+    {
+        frame.zeroize();
+        respond_to_control_transfer(stream, &request, shared, bound_auth_gen)?;
+        return Ok(true);
+    }
+    if let Ok(request) = serde_json::from_slice::<crate::control_release::ReleaseEnvelope>(frame) {
+        frame.zeroize();
+        release::respond(stream, &request, shared, bound_auth_gen)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn process_control_transfer(
+    request: &crate::ControlTransferRequest,
+    shared: &ServerShared,
+) -> Result<crate::ControlTransferAck, ProcessHostError> {
+    verify_secret(shared, &request.current_secret)?;
+    // A historical ACK is not an activation path after explicit retirement.
+    release::require_input(shared)?;
+    {
+        let previous = shared
+            .last_transfer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(previous) = previous.as_ref() {
+            if previous.header == request.header
+                && previous.dispatch_id == request.dispatch_id
+                && previous.initial_context_digest == request.initial_context_digest
+            {
+                // After an ACK is lost only the currently active capability
+                // can inspect the same transfer; no second rotation occurs.
+                verify_secret(shared, &request.next_secret)?;
+                return previous.ack.clone().ok_or_else(|| {
+                    ProcessHostError::LaunchOutcomeUnknown {
+                        reason: "control transfer requires inspection; no repeat permit".into(),
+                    }
+                });
+            }
+            if previous.ack.is_none() {
+                return Err(ProcessHostError::LaunchOutcomeUnknown {
+                    reason: "a control transfer is unresolved".into(),
+                });
+            }
+        }
+    }
+    validate_new_transfer(request, shared)?;
+    *shared
+        .last_transfer
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ControlTransferAttempt {
+        header: request.header.clone(),
+        dispatch_id: request.dispatch_id,
+        initial_context_digest: request.initial_context_digest,
+        ack: None,
+    });
+    let response = process_request(
+        HostRequest::Handshake {
+            header: request.header.clone(),
+            current_secret: request.current_secret.clone(),
+            rotate_to_secret: Some(request.next_secret.clone()),
+            require_higher_epoch: true,
+        },
+        shared,
+    );
+    let HostResponse::HandshakeAck {
+        os_identity,
+        effective_environment_digest: Some(effective_environment_digest),
+        allocation_context_digest: Some(initial_context_digest),
+        durable_log_seq,
+        last_confirmed_input_seq,
+        unknown_input_seqs,
+        secret_rotated: true,
+        ..
+    } = response
+    else {
+        return Err(ProcessHostError::LaunchOutcomeUnknown {
+            reason: "control transfer has no complete acknowledgement".into(),
+        });
+    };
+    let ack = crate::ControlTransferAck {
+        header: request.header.clone(),
+        dispatch_id: request.dispatch_id,
+        initial_context_digest,
+        effective_environment_digest,
+        os_identity,
+        durable_log_seq,
+        last_confirmed_input_seq,
+        unknown_input_seqs,
+    };
+    if let Some(attempt) = shared
+        .last_transfer
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_mut()
+    {
+        attempt.ack = Some(ack.clone());
+    }
+    Ok(ack)
 }
 
 fn send_response(stream: &mut UnixStream, resp: &HostResponse) -> Result<(), ProcessHostError> {
@@ -654,6 +985,9 @@ fn process_request(req: HostRequest, shared: &ServerShared) -> HostResponse {
             rotate_to_secret,
             require_higher_epoch,
         } => verify_secret(shared, &current_secret).and_then(|()| {
+            if rotate_to_secret.is_some() {
+                release::require_input(shared)?;
+            }
             let mut fencing = shared
                 .fencing
                 .lock()
@@ -672,13 +1006,22 @@ fn process_request(req: HostRequest, shared: &ServerShared) -> HostResponse {
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = new_secret;
                 shared.auth_generation.fetch_add(1, Ordering::SeqCst);
                 secret_rotated = true;
+                if let Some(crate::HostControlState::Active { last_reacquisition }) = shared
+                    .manifest
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .control_state
+                    .as_mut()
+                {
+                    *last_reacquisition = None;
+                }
             }
 
-            let unknown_input_seqs = shared.inputs.reconcile_in_flight()?;
-            let (last_confirmed_input_seq, _) = shared.inputs.summary();
+            shared.inputs.reconcile_in_flight()?;
+            let (last_confirmed_input_seq, unknown_input_seqs) = shared.inputs.summary();
             let durable_log_seq = shared.spool.snapshot_index().durable_watermark_offset;
 
-            {
+            let (effective_environment_digest, allocation_context_digest) = {
                 let mut mf = shared
                     .manifest
                     .lock()
@@ -689,9 +1032,15 @@ fn process_request(req: HostRequest, shared: &ServerShared) -> HostResponse {
                 mf.last_confirmed_input_seq = last_confirmed_input_seq;
                 mf.in_flight_input_seq = unknown_input_seqs.first().copied();
                 mf.save_atomic(&shared.manifest_path)?;
-            }
+                (
+                    mf.effective_environment_digest,
+                    mf.allocation_context_digest,
+                )
+            };
 
             Ok(HostResponse::HandshakeAck {
+                effective_environment_digest,
+                allocation_context_digest,
                 process_run_uuid: header.process_run_uuid,
                 authority_generation: current_fence.authority_generation,
                 daemon_epoch: current_fence.epoch,
@@ -710,6 +1059,7 @@ fn process_request(req: HostRequest, shared: &ServerShared) -> HostResponse {
             payload_bytes,
             now_ms,
         } => verify_secret(shared, &secret).and_then(|()| {
+            release::require_input(shared)?;
             {
                 let mut fencing = shared
                     .fencing
@@ -752,6 +1102,7 @@ fn process_request(req: HostRequest, shared: &ServerShared) -> HostResponse {
             rows,
             cols,
         } => verify_secret(shared, &secret).and_then(|()| {
+            release::require_input(shared)?;
             if rows == 0 || cols == 0 || rows > 500 || cols > 1000 {
                 return Err(ProcessHostError::InvalidArgument {
                     reason: format!("dimensions PTY hors bornes ({rows}x{cols})"),
@@ -774,6 +1125,14 @@ fn process_request(req: HostRequest, shared: &ServerShared) -> HostResponse {
                     .ok_or_else(|| ProcessHostError::InvalidArgument {
                         reason: String::from("Resize interdit sur ressource non-PTY"),
                     })?;
+            shared
+                .resize_attempts
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |count| {
+                    count.checked_add(1)
+                })
+                .map_err(|_| ProcessHostError::TerminalUnavailable {
+                    reason: String::from("native resize attempt counter exhausted"),
+                })?;
             master
                 .resize(PtySize {
                     rows,
@@ -857,8 +1216,8 @@ fn process_request(req: HostRequest, shared: &ServerShared) -> HostResponse {
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     fencing.check_and_advance(&header)?;
                 }
-                let unknown_input_seqs = shared.inputs.reconcile_in_flight()?;
-                let (last_confirmed_input_seq, _) = shared.inputs.summary();
+                shared.inputs.reconcile_in_flight()?;
+                let (last_confirmed_input_seq, unknown_input_seqs) = shared.inputs.summary();
                 let durable_log_seq = shared.spool.sync_durable_now()?;
                 let exit_status = shared.anchor.poll_exit(false)?;
                 let anchor_report = shared.anchor.verification_report();
@@ -1033,6 +1392,90 @@ impl std::fmt::Debug for HostClient {
 }
 
 impl HostClient {
+    /// Retire one exact terminal control. No legacy handshake fallback exists.
+    /// # Errors
+    /// Refuses client-coordinate mismatches, transport errors and missing ACKs.
+    pub fn release_control(
+        &mut self,
+        request: &crate::ControlReleaseRequest,
+    ) -> Result<crate::ControlReleaseResponse, ProcessHostError> {
+        self.check_control_coordinates(&request.key.header)?;
+        let response = self.control_release_call(
+            &crate::control_release::ReleaseEnvelope::ReleaseControlV1(request.clone()),
+        )?;
+        Ok(serde_json::from_slice(&response)?)
+    }
+
+    /// Activate the same physical resource from an exact qualified retirement.
+    /// # Errors
+    /// Refuses coordinate mismatches, absent source facts and ambiguous responses.
+    pub fn reacquire_released_control(
+        &mut self,
+        request: &crate::ControlReacquisitionRequest,
+    ) -> Result<crate::ControlReacquisitionResponse, ProcessHostError> {
+        self.check_control_coordinates(&request.transfer.header)?;
+        let response = self.control_release_call(
+            &crate::control_release::ReleaseEnvelope::AcquireReleasedControlV1(request.clone()),
+        )?;
+        Ok(serde_json::from_slice(&response)?)
+    }
+
+    fn check_control_coordinates(
+        &self,
+        header: &HostCommandHeader,
+    ) -> Result<(), ProcessHostError> {
+        if header.process_run_uuid != self.process_run_uuid
+            || header.authority_generation != self.authority_generation
+            || header.daemon_epoch != self.daemon_epoch
+            || header.resource_fence != self.fence
+        {
+            return Err(ProcessHostError::InvalidArgument {
+                reason: "native control request differs from client coordinates".into(),
+            });
+        }
+        Ok(())
+    }
+
+    fn control_release_call(
+        &mut self,
+        request: &crate::control_release::ReleaseEnvelope,
+    ) -> Result<Vec<u8>, ProcessHostError> {
+        let mut bytes = serde_json::to_vec(request)?;
+        let result = write_frame(&mut self.stream, &bytes);
+        bytes.zeroize();
+        result?;
+        read_frame(&mut self.stream)?.ok_or_else(|| ProcessHostError::LaunchOutcomeUnknown {
+            reason: "native control disposition response was lost".into(),
+        })
+    }
+
+    /// Send a correlated control transfer to an existing host. No legacy fallback exists.
+    /// # Errors
+    /// Refuses mismatched client coordinates, transport failure or an unsupported response.
+    pub fn transfer_control(
+        &mut self,
+        request: &crate::ControlTransferRequest,
+    ) -> Result<crate::ControlTransferResponse, ProcessHostError> {
+        if request.header.process_run_uuid != self.process_run_uuid
+            || request.header.authority_generation != self.authority_generation
+            || request.header.daemon_epoch != self.daemon_epoch
+            || request.header.resource_fence != self.fence
+        {
+            return Err(ProcessHostError::InvalidArgument {
+                reason: "control transfer differs from client coordinates".into(),
+            });
+        }
+        let bytes = serde_json::to_vec(
+            &crate::control_transfer::TransferEnvelope::TransferControlV1(request.clone()),
+        )?;
+        write_frame(&mut self.stream, &bytes)?;
+        let response =
+            read_frame(&mut self.stream)?.ok_or_else(|| ProcessHostError::TerminalUnavailable {
+                reason: "control transfer connection closed".into(),
+            })?;
+        Ok(serde_json::from_slice(&response)?)
+    }
+
     /// Ouvre une connexion Unix privée vers `socket_path` (vérifiant `0700`/`0600` et UID pair).
     ///
     /// # Errors
@@ -1056,6 +1499,28 @@ impl HostClient {
             daemon_epoch,
             fence,
         })
+    }
+
+    /// Confirm that the connected Unix peer is the supplied owned host process.
+    ///
+    /// # Errors
+    /// Returns a closed identity error when the peer cannot be qualified.
+    pub fn verify_owned_peer(
+        &self,
+        expected: &unleash_platform::OsProcessIdentity,
+    ) -> Result<(), ProcessHostError> {
+        let refused = || ProcessHostError::IdentityUnverified {
+            reason: "connected Unix peer is not the owned host".into(),
+        };
+        let peer = verify_same_uid_peer(&self.stream)?;
+        if peer.pid != Some(expected.pid)
+            || peer.uid != expected.owner_uid
+            || unleash_platform::inspect_process_identity(expected.pid).map_err(|_| refused())?
+                != *expected
+        {
+            return Err(refused());
+        }
+        Ok(())
     }
 
     /// Met à jour les coordonnées de lignée/époque/fence envoyées par ce client (utile pour tester le rejet).
@@ -1115,7 +1580,8 @@ pub struct StdioBarrierCutpointObserver {
 }
 
 impl StdioBarrierCutpointObserver {
-    /// Crée un observateur si `UNLEASH_HOST_CUTPOINT_TARGET` vaut `"C3"`, `"C4"` ou `"C5"`.
+    /// Selects C3/C4/C5, `HandshakeAppliedBeforeAck` or `ResizeAttemptedBeforeReply`
+    /// for an exclusively owned native crash fixture. Normal launch clears this variable.
     #[must_use]
     pub fn from_env() -> Option<Self> {
         let val = std::env::var("UNLEASH_HOST_CUTPOINT_TARGET").ok()?;
@@ -1132,6 +1598,18 @@ impl StdioBarrierCutpointObserver {
                 target: HostInputCutpoint::C5AfterPtyWriteBeforeReceipt,
                 label: "C5",
             }),
+            "HandshakeAppliedBeforeAck" => Some(Self {
+                target: HostInputCutpoint::HandshakeAppliedBeforeAck,
+                label: "HandshakeAppliedBeforeAck",
+            }),
+            "ResizeAttemptedBeforeReply" => Some(Self {
+                target: HostInputCutpoint::ResizeAttemptedBeforeReply,
+                label: "ResizeAttemptedBeforeReply",
+            }),
+            "ReleaseAppliedBeforeAck" => Some(Self {
+                target: HostInputCutpoint::ReleaseAppliedBeforeAck,
+                label: "ReleaseAppliedBeforeAck",
+            }),
             _ => None,
         }
     }
@@ -1142,10 +1620,10 @@ impl HostCutpointObserver for StdioBarrierCutpointObserver {
         if cutpoint == self.target {
             let line = format!("UNLEASH_CRASH_REACHED:{}\n", self.label);
             let mut out = std::io::stdout();
-            let _ = out.write_all(line.as_bytes());
-            let _ = out.flush();
+            out.write_all(line.as_bytes())?;
+            out.flush()?;
             let mut buf = [0_u8; 1];
-            let _ = std::io::stdin().read(&mut buf);
+            std::io::stdin().read_exact(&mut buf)?;
         }
         Ok(())
     }

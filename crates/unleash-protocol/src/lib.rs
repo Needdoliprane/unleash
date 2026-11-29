@@ -19,25 +19,41 @@ pub mod canonical;
 pub mod codec;
 pub mod envelopes;
 pub mod errors;
+pub mod mission_scope;
 pub mod operations;
+pub mod provider_inventory;
+pub mod provider_probe;
+pub mod provider_profile;
 pub mod strict_json;
 pub mod ts_export;
+pub mod workflow_run;
 
 pub use canonical::{
     canonical_sha256, canonicalize_to_string, canonicalize_to_vec, compute_command_digest_v2,
 };
 pub use codec::{FrameBuffer, MAX_FRAME_BYTES, read_frame, write_frame};
 pub use envelopes::{
-    AdminProof, ClientKind, ClientUploadSegment, CommandEnvelope, CommandReceipt,
-    CommandReceiptInspection, DiagnosticHelloResponse, DiagnosticMode, DiagnosticReason,
-    EventCausation, EventCausationKind, EventCursor, EventEnvelope, HelloRequest, HelloResponse,
-    LineageStatus, MAX_CLIENT_UPLOAD_BYTES, PROTOCOL_VERSION_V1, PROTOCOL_VERSION_V2,
-    ProtocolVersion, QueryEnvelope, QueryResponse, READ_ONLY_RECOVERY_CAPABILITY, ReceiptState,
-    Sensitivity, SubscribeEventsFrame, SubscribeEventsRequest,
+    AdminProof, AssignTaskPayload, ClientKind, ClientUploadSegment, CommandEnvelope,
+    CommandReceipt, CommandReceiptInspection, DiagnosticHelloResponse, DiagnosticMode,
+    DiagnosticReason, EventCausation, EventCausationKind, EventCursor, EventEnvelope, HelloRequest,
+    HelloResponse, LineageStatus, MAX_CLIENT_UPLOAD_BYTES, PROTOCOL_VERSION_V1,
+    PROTOCOL_VERSION_V2, ProtocolVersion, QueryEnvelope, QueryResponse,
+    READ_ONLY_RECOVERY_CAPABILITY, ReceiptState, Sensitivity, SubscribeEventsFrame,
+    SubscribeEventsRequest,
 };
 pub use errors::{
     ErrorCode, IpcError, ProtocolError, ReasonCode, RetryClass, UnknownReasonCodeError,
 };
+pub use mission_scope::MissionScopeSelector;
 pub use operations::{OperationKind, OperationName, UnknownOperationError};
+pub use provider_probe::{
+    ProviderTestLimits, ProviderTestPayloadError, ProviderTestPhase, TestProviderProfilePayload,
+};
+pub use provider_profile::{
+    InlineProviderPrice, ProviderAuthentication, ProviderDialect, ProviderDialectKind,
+    ProviderKind, ProviderPricing, ProviderPricingStalePolicy, ProviderProfileLimits,
+    ProviderProfilePayloadError, ProviderServerManagement, SetProviderProfilePayload,
+};
 pub use strict_json::{from_json_str_strict, parse_json_value_strict};
 pub use ts_export::{generate_all_ts_files, write_ts_bindings};
+pub use workflow_run::{CreateRunPayload, CreateRunPurpose, CreateRunSource, GetRunPayload};

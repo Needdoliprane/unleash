@@ -768,16 +768,6 @@ pub struct RetentionPurgeStatusRecord {
 pub(crate) fn read_retention_purge_statuses_conn(
     conn: &Connection,
 ) -> Result<Vec<RetentionPurgeStatusRecord>, StoreError> {
-    let table_exists: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'retention_purges'",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(StoreError::from_rusqlite)?;
-    if table_exists == 0 {
-        return Ok(Vec::new());
-    }
     let mut statement = conn.prepare(
         "SELECT p.purge_id, p.command_receipt_id, p.objects_purged_count, p.wal_checkpoint_truncated,
             (SELECT COUNT(*) FROM object_deletions d WHERE d.reason = 'retention_q12:' || p.purge_id AND d.state != 'completed'),
