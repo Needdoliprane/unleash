@@ -19,10 +19,10 @@ use std::time::Duration;
 use unleash_action_broker::{
     ActionBroker, ActionBrokerError, ActionExecutionFailure, ActionExecutionResult,
     ActionExecutorPort, ActionIntent, ActionProvenance, ActionReceipt, ActionSubject,
-    AuthorityLayer, AuthorizationDecision, AuthorizationOutcome, BoxFuture, BrokerConfig,
-    BrokerJournalEntry, BrokerJournalError, BrokerJournalPort, EffectiveAuthority, EffectsClass,
-    IsolationMode, IsolationRequirements, LocalAuthorityFallbackPolicy, NormalizedResourceRef,
-    ResolvedSecret, ScopeKind, compute_effective_authority,
+    AuthorityLayer, AuthorizationDecision, AuthorizationOutcome, BoxFuture, BrokerAuditEvent,
+    BrokerConfig, BrokerJournalEntry, BrokerJournalError, BrokerJournalPort, EffectiveAuthority,
+    EffectsClass, IsolationMode, IsolationRequirements, LocalAuthorityFallbackPolicy,
+    NormalizedResourceRef, ResolvedSecret, ScopeKind, compute_effective_authority,
 };
 use unleash_domain::{
     ActionId, ActionState, ActorId, AuthorityGeneration, CommandId, DataLocality, DispatchId,
@@ -1200,10 +1200,43 @@ async fn dispatch_against_moved_git_ref(
     assert_eq!(git.oid(GIT_TARGET).await.unwrap(), moved_oid);
     assert_eq!(git.oid("HEAD").await.unwrap(), executor.old_oid);
     assert_eq!(git.checkout_bytes().await.unwrap(), checkout);
-    let receipt = result.expect("le refus TARGET_MOVED doit être observé par le journal");
-    assert_eq!(receipt.state, ActionState::ObservedFailure);
-    assert!(receipt.output_digest.is_none());
-    (lease, receipt)
+    assert!(
+        matches!(
+            &result,
+            Err(ActionBrokerError::ContractViolation {
+                reason,
+                terminal_immutable: false,
+            }) if reason == "TARGET_MOVED"
+        ),
+        "le refus durable TARGET_MOVED est attendu : {result:?}"
+    );
+    let dispatch_id = broker
+        .audit_events()
+        .into_iter()
+        .find_map(|event| match event {
+            BrokerAuditEvent::ActionDispatchCommitted {
+                action_id,
+                dispatch_id,
+                decision_ref,
+            } if action_id == decision.action_id && decision_ref == decision.decision_ref => {
+                Some(dispatch_id)
+            }
+            _ => None,
+        })
+        .expect("dispatch engagé pour la décision de publication");
+    let expected = ActionReceipt {
+        evaluation_id: decision.evaluation_id,
+        action_id: decision.action_id,
+        dispatch_id,
+        decision_ref: decision.decision_ref,
+        state: ActionState::ObservedFailure,
+        output_digest: None,
+        enforcement_refs: Vec::new(),
+        remote_audit_ref: None,
+        remote_audit_unavailable: false,
+        observed_at_ms: TimestampMs::new(fixture.clock.utc_ms()),
+    };
+    (lease, expected)
 }
 
 #[tokio::test]

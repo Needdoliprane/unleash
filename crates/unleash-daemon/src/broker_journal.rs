@@ -843,6 +843,60 @@ mod tests {
         }
     }
 
+    // T-F010-006 / REQ-GIT-006
+    #[test]
+    fn git_target_moved_requires_the_exact_git_ref_observation() {
+        const TARGET_MOVED: &str = "TARGET_MOVED";
+        let (evaluation, mut intent) = fixture();
+        intent.verb = "git.update_ref".into();
+        intent.effects_class = EffectsClass::GitLocalWrite;
+        intent.lineage_fence.fence = Fence::new(1);
+        intent.resource_refs = vec![NormalizedResourceRef::GitRef {
+            repo: "/synthetic-repository".into(),
+            ref_name: "refs/heads/integration-fixture".into(),
+        }];
+        let receipt = unleash_action_broker::ActionReceipt {
+            evaluation_id: evaluation.evaluation_id,
+            action_id: intent.action_id,
+            dispatch_id: unleash_domain::DispatchId::from_u128(100),
+            decision_ref: GuardDecisionRef::new("git-local-decision").unwrap(),
+            state: ActionState::ObservedFailure,
+            output_digest: None,
+            enforcement_refs: Vec::new(),
+            remote_audit_ref: None,
+            remote_audit_unavailable: false,
+            observed_at_ms: TimestampMs::new(1234),
+        };
+        let observation = |intent, reason: &str| BrokerJournalEntry::Observation {
+            evaluation: evaluation.clone(),
+            intent,
+            receipt: receipt.clone(),
+            observation_revision: Revision::new(1),
+            cause: ObservationCause::Execution,
+            reason: Some(reason.into()),
+        };
+        let (_, _, phase) = project(&observation(intent.clone(), TARGET_MOVED)).unwrap();
+        let BrokerPhase::Observation {
+            receipt: stored,
+            reason,
+            ..
+        } = phase
+        else {
+            panic!("a Git refusal observation is expected");
+        };
+        assert_eq!(stored, super::receipt(&receipt));
+        assert_eq!(reason.as_deref(), Some(TARGET_MOVED));
+
+        assert!(project(&observation(intent.clone(), "free-form Git error")).is_err());
+
+        let mut wrong_verb = intent.clone();
+        wrong_verb.verb = "git.commit".into();
+        assert!(project(&observation(wrong_verb, TARGET_MOVED)).is_err());
+
+        intent.lineage_fence.fence = Fence::ZERO;
+        assert!(project(&observation(intent, TARGET_MOVED)).is_err());
+    }
+
     #[test]
     fn failure_projection_omits_untrusted_text_and_unqualified_retry() {
         let (evaluation, intent) = fixture();
