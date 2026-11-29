@@ -1,20 +1,14 @@
 //! Internal synthetic `SQLite` bench; no network and no claimed runtime qualification.
 
-use serde_json::{Value, json};
 use unleash_domain::{
-    ActionOrigin, ActorId, AuthorizationEvaluationId, DataLocality, Fence, LineageFence,
-    MicrosAmount, ProjectId, ProviderProbeId, Revision, Sha256Digest, TimestampMs,
+    ActorId, DataLocality, MicrosAmount, ProjectId, ProviderProbeId, Revision, TimestampMs,
 };
 use unleash_protocol::{
     ProviderDialectKind, ProviderTestLimits, ProviderTestPhase, TestProviderProfilePayload,
-    canonical_sha256, canonicalize_to_vec,
 };
 use unleash_store as fixture_store;
 use unleash_store::{
-    BrokerCause, BrokerEvaluation, BrokerIntent, BrokerPhase, BrokerPhaseRequest,
-    CallerAuthority, CallerRole, PROVIDER_PROBE_VERB, PrepareObjectRequest, PreparedProviderProbe,
-    ProviderProbeMandateChange, ProviderProbeMandateIssue, PublishObjectReferenceRequest,
-    UnleashStore,
+    CallerAuthority, CallerRole, ProviderProbeMandateChange, ProviderProbeMandateIssue, UnleashStore,
 };
 use uuid::Uuid;
 
@@ -24,82 +18,20 @@ mod generation;
 
 pub(super) const PROBE_NUMBERS: [u128; 2] = [5, 6];
 const PROFILE: Uuid = Uuid::from_u128(0xf012_ad01);
-const PRINCIPAL: &str = "admission-bench";
+const PRINCIPAL: &str = "admission-probe-user";
+const ACTOR: &str = "user:admission-probe";
 const TIMEOUT_MS: u64 = 60_000;
-
-pub(super) fn publish(store: &UnleashStore, document: &Value) -> Sha256Digest {
-    let bytes = canonicalize_to_vec(document).unwrap();
-    let hash = Sha256Digest::from_bytes(&bytes);
-    let handle = store
-        .prepare_object(PrepareObjectRequest {
-            object_hash: hash,
-            byte_length: bytes.len() as u64,
-            media_type: "application/json".to_owned(),
-            owner_kind: "probe_fixture".to_owned(),
-            owner_id: "installed-probe-fixture@1".to_owned(),
-        })
-        .unwrap();
-    store.write_prepared_object_bytes(&handle, &bytes).unwrap();
-    store
-        .publish_object_reference(PublishObjectReferenceRequest {
-            pin_id: handle.pin_id,
-            object_hash: hash,
-            object_generation: handle.object_generation,
-            owner_kind: "probe_fixture".to_owned(),
-            owner_id: "installed-probe-fixture@1".to_owned(),
-            source_field: "content".to_owned(),
-        })
-        .unwrap();
-    hash
-}
-
-pub(super) fn phase(record: &PreparedProviderProbe) -> BrokerPhaseRequest {
-    let context = &record.context;
-    let fence = LineageFence::new(
-        context.authority_generation,
-        context.daemon_epoch,
-        Fence::new(0),
-    );
-    let manifest=json!({"action_id":context.action_id,"subject":{"kind":"control_plane","principal_id":context.principal_id,"cause_ref":format!("receipt:{}",context.command_receipt_id),"invocation_id":null,"attempt_id":null,"replay_worker_id":null,"agent_id":null,"mission_id":null,"role_version":null},"project_id":context.project_id,"verb":PROVIDER_PROBE_VERB,"resource_refs":record.resource_refs(),"payload_digest":record.payload_digest(),"reconcile_strategy":"observe_then_decide","effects_class":"model_dispatch","scope_revision":context.scope_revision,"policy_revision":context.policy_revision,"lineage_fence":fence,"action_deadline":context.deadline,"isolation_requirements":{"mode":"standard","require_process_confinement":false,"required_capabilities":[]},"secret_refs":context.preparation.secret_refs,"provenance":{"origin":"engine_internal"}}).as_object().unwrap().clone();
-    let intent = BrokerIntent {
-        action_id: context.action_id,
-        origin: ActionOrigin::ControlPlane {
-            control_principal_id: context.principal_id.clone(),
-        },
-        principal_id: context.principal_id.clone(),
-        cause: BrokerCause::CommandReceipt {
-            receipt_id: context.command_receipt_id,
-        },
-        project_id: context.project_id,
-        payload_digest: record.payload_digest(),
-        scope_revision: context.scope_revision,
-        policy_revision: context.policy_revision,
-        lineage_fence: fence,
-        action_deadline: context.deadline,
-        reconcile_strategy: unleash_domain::ReconcileStrategy::ObserveThenDecide,
-        intent_digest: canonical_sha256(&manifest).unwrap(),
-        manifest,
-    };
-    BrokerPhaseRequest {
-        authority_generation: context.authority_generation,
-        expected_revision: Revision::INITIAL,
-        evaluation: BrokerEvaluation {
-            evaluation_id: AuthorizationEvaluationId::from_uuid(context.action_id.as_uuid()),
-            previous_evaluation_id: None,
-        },
-        phase: BrokerPhase::Authorizing { intent },
-    }
-}
 
 fn admission_caller() -> CallerAuthority {
     CallerAuthority {
-        actor_id: ActorId::new("test:admission-bench").unwrap(),
-        role: CallerRole::PolicyAdmin,
+        actor_id: ActorId::new(ACTOR).unwrap(),
+        role: CallerRole::HumanOperator,
     }
 }
 
 /// Prepares ordinary generation probes in the existing global pool.
 pub(super) fn seed_admission_probes(store: &UnleashStore, project: ProjectId) {
+    store.register_principal(PRINCIPAL, "user", ACTOR).unwrap();
     let caller = admission_caller();
     let profile = generation::managed_profile(
         store,
@@ -204,7 +136,8 @@ pub(super) fn refresh_admission_probe(store: &UnleashStore, probe: ProviderProbe
         .unwrap();
     let fact = serde_json::from_slice(&store.read_verified_object_bytes(hash).unwrap()).unwrap();
     let caller = admission_caller();
-    let command = generation::generation_envelope(store, &caller, probe, context.project_id, &payload);
+    let command =
+        generation::generation_envelope(store, &caller, probe, context.project_id, &payload);
     store
         .adopt_provider_generation_placement(
             &command,

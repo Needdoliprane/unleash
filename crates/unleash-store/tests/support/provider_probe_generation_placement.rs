@@ -2,8 +2,8 @@
 
 use super::generation_fixture::{
     OBSERVER, admit, admit_generation_fixture, authorize_generation_dispatch,
-    fixture_service_attestation, generation_placement_observation as observation,
-    prepare_probe, publish_generation_placement as candidate, recorded_service, setup, setup_with,
+    fixture_service_attestation, generation_placement_observation as observation, prepare_probe,
+    publish_generation_placement as candidate, recorded_service, setup, setup_with,
 };
 use super::*;
 use serde_json::Value;

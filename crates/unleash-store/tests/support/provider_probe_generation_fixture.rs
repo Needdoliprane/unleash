@@ -13,9 +13,9 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use unleash_domain::{
-    ActionOrigin, ActorId, AuthorizationEvaluationId, CommandId, DataLocality, Fence,
-    LineageFence, MicrosAmount, PoolId, ProjectId, ProviderProbeId, ReconcileStrategy, RequestId,
-    Revision, Sha256Digest,
+    ActionOrigin, ActorId, AuthorizationEvaluationId, CommandId, DataLocality, Fence, LineageFence,
+    MicrosAmount, PoolId, ProjectId, ProviderProbeId, ReconcileStrategy, RequestId, Revision,
+    Sha256Digest,
 };
 use unleash_protocol::{
     CommandEnvelope, ProtocolVersion, ProviderDialectKind, ProviderTestLimits, ProviderTestPhase,
@@ -258,8 +258,16 @@ pub(super) fn scoped_generation_policy(
     use fixture_store::{PolicyIsolationMode, PolicyScopeKind};
     let authority = store.active_authority_generation().unwrap();
     let (scope_kind, scope_id, aggregate) = match project {
-        Some(project) => (PolicyScopeKind::Project, project.to_string(), project.as_uuid()),
-        None => (PolicyScopeKind::Global, "global".to_owned(), authority.as_uuid()),
+        Some(project) => (
+            PolicyScopeKind::Project,
+            project.to_string(),
+            project.as_uuid(),
+        ),
+        None => (
+            PolicyScopeKind::Global,
+            "global".to_owned(),
+            authority.as_uuid(),
+        ),
     };
     store
         .commit_command(CommitCommandRequest {
@@ -543,7 +551,9 @@ pub(super) fn publish_generation_placement(
             owner_id: owner.clone(),
         })
         .unwrap();
-    store.write_prepared_object_bytes(&prepared, &bytes).unwrap();
+    store
+        .write_prepared_object_bytes(&prepared, &bytes)
+        .unwrap();
     store
         .publish_owned_object_reference(PublishObjectReferenceRequest {
             pin_id: prepared.pin_id,

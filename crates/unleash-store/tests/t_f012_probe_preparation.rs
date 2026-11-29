@@ -15,6 +15,7 @@ use unleash_domain::{
     ModelPolicy, ProviderProbeId, RequestId, Revision,
 };
 use unleash_protocol::{CommandEnvelope, ProtocolVersion, ReceiptState, canonical_sha256};
+use unleash_store as fixture_store;
 use unleash_store::{
     AdmissionDecision, AdmissionEligibilityObservation, AdmissionOutcome, AdmissionUnit,
     AdmissionUrgency, AggregateKind, BrokerPhase, BudgetAccountCharge, BudgetReservationRequest,
@@ -26,13 +27,17 @@ use unleash_store::{
 use unleash_testkit::{DeterministicIdGenerator, ManualClock, local_test_dir};
 use uuid::Uuid;
 
-#[expect(
+#[allow(
     dead_code,
-    reason = "Shared helper also supplies the admission suite fixture"
+    reason = "Some generation helpers are exercised in the placement suite"
 )]
-#[path = "common/provider_probe.rs"]
-mod probe_bench;
-use probe_bench::{phase, publish};
+#[path = "support/provider_probe_generation_fixture.rs"]
+mod generation_fixture;
+use generation_fixture::publish;
+
+fn phase(record: &unleash_store::PreparedProviderProbe) -> unleash_store::BrokerPhaseRequest {
+    generation_fixture::first_phase(record, unleash_store::PolicyIsolationMode::Standard).unwrap()
+}
 
 const PROBE: ProviderProbeId = ProviderProbeId::from_u128(1001);
 const POOL: unleash_domain::PoolId = unleash_domain::PoolId::from_u128(1);

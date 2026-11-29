@@ -111,7 +111,11 @@ pub(crate) fn unit(n: u128) -> AdmissionUnit {
 pub(crate) fn observe(store: &UnleashStore, object: Sha256Digest) {
     fn generation_probe(unit: AdmissionUnit) -> Option<ProviderProbeId> {
         match unit {
-            AdmissionUnit::Probe(id) if probe_bench::PROBE_NUMBERS.contains(&id.as_uuid().as_u128()) => Some(id),
+            AdmissionUnit::Probe(id)
+                if probe_bench::PROBE_NUMBERS.contains(&id.as_uuid().as_u128()) =>
+            {
+                Some(id)
+            }
             _ => None,
         }
     }
