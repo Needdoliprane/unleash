@@ -89,6 +89,35 @@ jobs:
       - run: cargo doc --workspace --no-deps
         env:
           RUSTDOCFLAGS: -D warnings
+      - name: Tests à binaires de fixture (tests ignorés à binaires ; jamais de test live)
+        env:
+          UNLEASH_TEST_AGENT_WORKER_BIN: ${{ github.workspace }}/target/debug/unleash-agent-worker
+          UNLEASH_TEST_PROCESS_HOST_BIN: ${{ github.workspace }}/target/debug/unleash-process-host
+          UNLEASH_F012_CLI_BIN: ${{ github.workspace }}/target/debug/unleash
+          UNLEASH_TEST_CLI_BIN: ${{ github.workspace }}/target/debug/unleash
+        # Mêmes commandes que tools/bench/gates.sh (étape fixture), hors --locked --offline.
+        # Entrées de fixture fille et nom live_ : voir la liste et ses raisons dans gates.sh.
+        run: |
+          unset UNLEASH_LIVE_TESTS
+          cargo build --workspace --all-features --bin unleash --bin unleash-process-host --bin unleash-agent-worker
+          cargo test --workspace --all-features --no-fail-fast -- --ignored \
+            --skip live_ \
+            --skip ::nominal_generation_listener_fixture \
+            --skip ::ollama_fixture_child \
+            --skip ::terminal_c5_daemon_fixture \
+            --skip ::terminal_c5_worker_fixture \
+            --skip ::cli_input_worker \
+            --skip ::terminal_log_rotation_worker \
+            --skip ::terminal_worker_entrypoint \
+            --skip ::terminal_renewal_daemon_fixture \
+            --skip ::native_host_fixture \
+            --skip ::daemon_before_renewal_handshake \
+            --skip ::daemon_after_renewal_handshake \
+            --skip ::resize_worker \
+            --skip c5_eof_tracker_fixture \
+            --skip listener_fixture_child \
+            --skip connection_fixture_child
+          cargo test --workspace --all-features --no-fail-fast -- --ignored --exact t_f003_006_restart_reconciles_a_live_worker_without_freeing_its_capacity
       - name: Vérifier absence de dérive ts-rs après tests Rust
         if: ${{ hashFiles('apps/gui-renderer/src/generated/**', 'apps/gui-renderer/src/generated-gui/**') != '' }}
         run: git diff --exit-code apps/gui-renderer/src/generated apps/gui-renderer/src/generated-gui
