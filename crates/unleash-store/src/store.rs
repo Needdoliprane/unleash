@@ -85,11 +85,6 @@ use crate::writer::{
 };
 
 fn readonly_open_preflight(config: &StoreConfig) -> Result<SchemaState, StoreError> {
-    if config.max_supported_schema_version != CURRENT_SCHEMA_VERSION {
-        return Err(schema::unsupported_version(
-            config.max_supported_schema_version,
-        ));
-    }
     if !config.db_path.try_exists()? {
         return Ok(SchemaState::Empty);
     }

@@ -386,8 +386,6 @@ pub struct StoreConfig {
     pub default_receipt_retention_days: u32,
     /// Horloge incertaine suspendant les purges automatiques.
     pub clock_uncertain: Arc<AtomicBool>,
-    /// Version attendue par les anciennes fixtures. Seul le schéma courant est accepté.
-    pub max_supported_schema_version: i64,
     /// Politique de qualification du build `SQLite`.
     pub build_policy: SqliteBuildPolicy,
     /// Horloge UTC injectée.
@@ -414,10 +412,6 @@ impl std::fmt::Debug for StoreConfig {
             .field("wal_stop_bytes", &self.wal_stop_bytes)
             .field("max_tx_wal_growth_bytes", &self.max_tx_wal_growth_bytes)
             .field("export_max_bytes", &self.export_max_bytes)
-            .field(
-                "max_supported_schema_version",
-                &self.max_supported_schema_version,
-            )
             .finish_non_exhaustive()
     }
 }
@@ -448,7 +442,6 @@ impl StoreConfig {
             min_free_space_bytes: DEFAULT_MIN_FREE_SPACE_BYTES,
             default_receipt_retention_days: DEFAULT_RECEIPT_RETENTION_DAYS,
             clock_uncertain: Arc::new(AtomicBool::new(false)),
-            max_supported_schema_version: crate::schema::CURRENT_SCHEMA_VERSION,
             build_policy: SqliteBuildPolicy::default(),
             clock: Arc::new(SystemUtcClock),
             monotonic_clock: Arc::new(SystemMonotonicClock::new()),

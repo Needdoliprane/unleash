@@ -815,16 +815,11 @@ pub(crate) fn read_visible(
 mod tests {
     use super::*;
     use crate::{
-        AggregateKind, BackupRetentionTier, CallerRole, CommandMutation, CommitCommandRequest,
-        CutpointObserver, PrepareBackupRequest, PrepareObjectRequest, ProviderProfileConfiguration,
-        ProviderProfilePreparation, PublishObjectReferenceRequest, StoreConfig, StoreCutpoint,
-        UnleashStore, WriteCriticality,
+        AggregateKind, CallerRole, CommandMutation, CommitCommandRequest, PrepareObjectRequest,
+        ProviderProfileConfiguration, ProviderProfilePreparation, PublishObjectReferenceRequest,
+        StoreConfig, UnleashStore, WriteCriticality,
     };
     use serde_json::json;
-    use std::sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    };
     use unleash_domain::{DaemonMode, MicrosAmount, RequestId};
     use unleash_protocol::{ProtocolVersion, ReceiptState, canonicalize_to_vec};
     use unleash_testkit::local_test_dir;
@@ -1296,84 +1291,31 @@ mod tests {
         }).unwrap();
     }
 
-    struct MigrationFailure(AtomicBool);
-    impl CutpointObserver for MigrationFailure {
-        fn hit(&self, point: StoreCutpoint) -> Result<(), StoreError> {
-            if point == StoreCutpoint::C11MigrationInProgress
-                && self.0.swap(false, Ordering::AcqRel)
-            {
-                return Err(StoreError::CutpointInjected {
-                    cutpoint: format!("{point:?}"),
-                    message: "synthetic V013 migration interruption".to_owned(),
-                });
-            }
-            Ok(())
-        }
-    }
-
     #[test]
-    fn t_f012_013_v013_preserves_v012_profiles_and_migrates_atomically() {
-        let directory = local_test_dir("f012-mandates-migration").unwrap();
-        let mut old = StoreConfig::new(directory.path());
-        old.max_supported_schema_version = 12;
-        let store = UnleashStore::open(old.clone()).unwrap();
+    fn t_f012_013_reopening_current_schema_preserves_profile_without_mandate() {
+        let directory = local_test_dir("f012-mandates-reopen").unwrap();
+        let config = StoreConfig::new(directory.path());
+        let store = UnleashStore::open(config.clone()).unwrap();
         configure(&store);
         let before = store
             .resolve_provider_profile_snapshot(PROFILE, 1)
             .unwrap()
             .value
             .unwrap();
-        let backup = store
-            .prepare_backup(PrepareBackupRequest {
-                destination_dir: directory.path().join("pre-migration"),
-                retention_tier: BackupRetentionTier::Manual,
-                coverage: "db_and_objects".to_owned(),
-            })
-            .unwrap();
+        assert_eq!(mandate_count(&store), 0);
         store.shutdown().unwrap();
-        let mut interrupted = StoreConfig::new(directory.path());
-        interrupted.max_supported_schema_version = 13;
-        interrupted.cutpoints = Arc::new(MigrationFailure(AtomicBool::new(true)));
-        assert!(
-            UnleashStore::open_with_migration_backup(interrupted, Some(backup.backup_id)).is_err()
-        );
-        let historical = UnleashStore::open(old).unwrap();
-        assert_eq!(historical.daemon_state().unwrap().schema_version, 12);
-        historical
-            .read_snapshot(|conn, _| {
-                let exists: i64 = conn.query_row(
-                    "SELECT COUNT(*) FROM sqlite_schema WHERE name='provider_probe_mandates'",
-                    [],
-                    |row| row.get(0),
-                )?;
-                assert_eq!(exists, 0);
-                Ok(())
-            })
-            .unwrap();
+
+        let reopened = UnleashStore::open(config).unwrap();
         assert_eq!(
-            historical
+            reopened
                 .resolve_provider_profile_snapshot(PROFILE, 1)
                 .unwrap()
                 .value
                 .unwrap(),
             before
         );
-        historical.shutdown().unwrap();
-        let mut target = StoreConfig::new(directory.path());
-        target.max_supported_schema_version = 13;
-        let current =
-            UnleashStore::open_with_migration_backup(target, Some(backup.backup_id)).unwrap();
-        assert_eq!(current.daemon_state().unwrap().schema_version, 13);
-        assert_eq!(
-            current
-                .resolve_provider_profile_snapshot(PROFILE, 1)
-                .unwrap()
-                .value
-                .unwrap(),
-            before
-        );
-        assert_eq!(mandate_count(&current), 0);
-        current
+        assert_eq!(mandate_count(&reopened), 0);
+        reopened
             .read_snapshot(|conn, _| {
                 let broken: i64 =
                     conn.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |row| {
@@ -1383,6 +1325,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+        reopened.shutdown().unwrap();
     }
 
     #[test]

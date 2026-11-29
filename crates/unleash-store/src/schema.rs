@@ -80,7 +80,7 @@ pub(crate) fn initialize(
     Ok(())
 }
 
-pub(crate) const fn unsupported_version(found: i64) -> StoreError {
+const fn unsupported_version(found: i64) -> StoreError {
     StoreError::UnsupportedSchemaVersion {
         found,
         supported_max: CURRENT_SCHEMA_VERSION,

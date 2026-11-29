@@ -1973,11 +1973,6 @@ pub(crate) fn execute_restore_backup(
     req: &RestoreBackupRequest,
     target_config: &StoreConfig,
 ) -> Result<RestoreActivationResult, StoreError> {
-    if target_config.max_supported_schema_version != CURRENT_SCHEMA_VERSION {
-        return Err(schema::unsupported_version(
-            target_config.max_supported_schema_version,
-        ));
-    }
     let val = validate_backup_dir(&req.backup_dir, target_config)?;
 
     // Refuser l'ancienne lignée avant toute recherche de reçu ou allocation.

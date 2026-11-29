@@ -801,60 +801,54 @@ fn broker_refuses_preparation_event_as_cause_for_another_effect() {
 }
 
 #[test]
-fn v019_upgrade_preserves_existing_profile_and_does_not_prepare_it() {
-    let directory = local_test_dir("f012-service-launch-migration").unwrap();
-    let mut config = StoreConfig::new(directory.path());
-    config.max_supported_schema_version = 18;
+fn current_schema_reopens_provider_profile_and_receipt_before_explicit_launch_preparation() {
+    let directory = local_test_dir("f012-service-launch-reopen").unwrap();
+    let config = StoreConfig::new(directory.path());
     let store = UnleashStore::open(config.clone()).unwrap();
     store
         .register_principal(PRINCIPAL, "user", caller().actor_id.as_str())
         .unwrap();
     configure_ollama(&store, "http://127.0.0.1:11434");
-    let old_receipt = store
-        .inspect_command_receipt(&caller().actor_id, CommandId::from_u128(0xc519))
+    let command = CommandId::from_u128(0xc519);
+    let receipt = store
+        .inspect_command_receipt(&caller().actor_id, command)
         .unwrap();
     assert!(matches!(
-        old_receipt,
+        receipt,
         unleash_store::ReceiptInspectionOutcome::Full(_)
     ));
-    let old_profile = store
+    let profile = store
         .resolve_provider_profile_snapshot(MANAGED, 1)
         .unwrap()
         .value
         .unwrap();
     assert_eq!(store.read_provider_service_launch(LAUNCH).unwrap(), None);
-    let backup = store
-        .prepare_backup(unleash_store::PrepareBackupRequest {
-            destination_dir: directory.path().join("before-v019"),
-            retention_tier: unleash_store::BackupRetentionTier::Manual,
-            coverage: "db_and_objects".into(),
-        })
-        .unwrap();
     store.shutdown().unwrap();
-    config.max_supported_schema_version = 19;
-    let upgraded =
-        UnleashStore::open_with_migration_backup(config, Some(backup.backup_id)).unwrap();
-    assert_eq!(upgraded.daemon_state().unwrap().schema_version, 19);
-    assert_eq!(upgraded.read_provider_service_launch(LAUNCH).unwrap(), None);
+
+    let reopened = UnleashStore::open(config).unwrap();
     assert_eq!(
-        upgraded
+        reopened.daemon_state().unwrap().schema_version,
+        unleash_store::CURRENT_SCHEMA_VERSION
+    );
+    assert_eq!(reopened.read_provider_service_launch(LAUNCH).unwrap(), None);
+    assert_eq!(
+        reopened
             .resolve_provider_profile_snapshot(MANAGED, 1)
             .unwrap()
             .value,
-        Some(old_profile)
+        Some(profile)
     );
     assert_eq!(
-        upgraded
-            .inspect_command_receipt(&caller().actor_id, CommandId::from_u128(0xc519))
+        reopened
+            .inspect_command_receipt(&caller().actor_id, command)
             .unwrap(),
-        old_receipt
+        receipt
     );
-    let wire = launch(&upgraded, 0xc520, MANAGED);
-    upgraded
-        .prepare_provider_service_launch(caller(), wire)
+    reopened
+        .prepare_provider_service_launch(caller(), launch(&reopened, 0xc520, MANAGED))
         .unwrap();
     assert_eq!(
-        upgraded
+        reopened
             .read_provider_service_launch(LAUNCH)
             .unwrap()
             .unwrap()
@@ -862,10 +856,11 @@ fn v019_upgrade_preserves_existing_profile_and_does_not_prepare_it() {
             .profile_id,
         MANAGED
     );
-    upgraded
+    reopened
         .read_snapshot(|db, _| {
             assert!(!db.prepare("PRAGMA foreign_key_check")?.exists([])?);
             Ok(())
         })
         .unwrap();
+    reopened.shutdown().unwrap();
 }
