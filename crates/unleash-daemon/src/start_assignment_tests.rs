@@ -1089,35 +1089,33 @@ async fn refuses_a_bundle_profile_digest_that_differs_from_its_configured_versio
 }
 
 
-fn queued_assignment_candidate(route: &Route, id: InvocationId) -> impl Future<Output = bool> {
+async fn queued_assignment_candidate(route: &Route, id: InvocationId) -> bool {
     let store = Arc::clone(&route.daemon.test_runtime_state().store);
-    async move {
-        tokio::task::spawn_blocking(move || {
-            use unleash_store::{AdmissionOutcome, AdmissionUnit};
+    tokio::task::spawn_blocking(move || {
+        use unleash_store::{AdmissionOutcome, AdmissionUnit};
 
-            let pool = store.global_execution_pool_id().unwrap();
-            let snapshot = store.execution_admission_snapshot(pool).unwrap();
-            let candidate = snapshot
-                .queued
-                .iter()
-                .any(|entry| entry.unit == AdmissionUnit::Invocation(id));
-            let (outcome, _) = crate::execution_scheduler::schedule_execution(
-                &store,
-                pool,
-                snapshot.token,
-                crate::execution_scheduler::ExecutionSchedulingInputs::default(),
-            )
-            .unwrap();
-            assert!(matches!(outcome, AdmissionOutcome::Unchanged));
-            assert_eq!(
-                store.execution_pool_state(pool).unwrap().current_occupation,
-                0
-            );
-            candidate
-        })
-        .await
-        .unwrap()
-    }
+        let pool = store.global_execution_pool_id().unwrap();
+        let snapshot = store.execution_admission_snapshot(pool).unwrap();
+        let candidate = snapshot
+            .queued
+            .iter()
+            .any(|entry| entry.unit == AdmissionUnit::Invocation(id));
+        let (outcome, _) = crate::execution_scheduler::schedule_execution(
+            &store,
+            pool,
+            snapshot.token,
+            crate::execution_scheduler::ExecutionSchedulingInputs::default(),
+        )
+        .unwrap();
+        assert!(matches!(outcome, AdmissionOutcome::Unchanged));
+        assert_eq!(
+            store.execution_pool_state(pool).unwrap().current_occupation,
+            0
+        );
+        candidate
+    })
+    .await
+    .unwrap()
 }
 
 // T-F012-002 — Une version révoquée est exclue des candidats même après mise en file.

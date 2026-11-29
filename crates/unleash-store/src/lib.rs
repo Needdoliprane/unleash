@@ -47,6 +47,7 @@ pub mod restore;
 mod schema;
 pub mod store;
 mod task_assignment;
+mod role_model_policy;
 mod task_bundle;
 pub mod terminal_allocations;
 mod workflow_activation;

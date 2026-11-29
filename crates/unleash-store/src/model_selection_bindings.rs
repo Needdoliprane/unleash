@@ -9,7 +9,11 @@ use unleash_domain::{
 use unleash_protocol::{CommandEnvelope, ReasonCode, canonical_sha256};
 use uuid::Uuid;
 
-use crate::{SettingsScopeKind, StoreError, provider_profiles, workflow_run_plan::VersionRef};
+use crate::{
+    SettingsScopeKind, StoreError,
+    provider_profiles::{self, ConfiguredProviderProfile},
+    workflow_run_plan::VersionRef,
+};
 
 const MAX_WIRE_VERSION: u64 = 9_007_199_254_740_991;
 
@@ -76,6 +80,7 @@ impl SkillRef {
     }
 }
 
+/// Exacte `(profile_id, profile_version, digest)` d'un profil configuré, sans octet de secret.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PreferredProfileRef {
@@ -86,8 +91,18 @@ pub(crate) struct PreferredProfileRef {
 }
 
 impl PreferredProfileRef {
+    /// Indique si la référence a la forme fermée du contrat IPC : identité non nulle et version
+    /// positive exacte dans le domaine JSON.
     pub(crate) fn is_well_formed(&self) -> bool {
         !self.profile_id.is_nil() && (1..=MAX_WIRE_VERSION).contains(&self.profile_version)
+    }
+
+    pub(crate) fn from_configured(profile: &ConfiguredProviderProfile) -> Self {
+        Self {
+            profile_id: profile.configuration.profile_id,
+            profile_version: profile.configuration.profile_version,
+            digest: profile.configuration_digest,
+        }
     }
 }
 
@@ -266,7 +281,7 @@ pub(crate) fn resolve_primary_skill_preference(
     authority: AuthorityGeneration,
     project: ProjectId,
     entry_skill: VersionRef,
-) -> Result<Option<ModelSelectionBinding>, StoreError> {
+) -> Result<Option<(ModelSelectionBinding, ConfiguredProviderProfile)>, StoreError> {
     let skill = SkillRef::from_role_entry(entry_skill)?;
     skill.registry_scope(Some(project))?;
     for config_project in [Some(project), None] {
@@ -276,8 +291,8 @@ pub(crate) fn resolve_primary_skill_preference(
         let Some(profile) = binding.document.preferred_profile_ref.as_ref() else {
             continue;
         };
-        require_profile(conn, authority, config_project, profile)?;
-        return Ok(Some(binding));
+        let configured = require_profile(conn, authority, config_project, profile)?;
+        return Ok(Some((binding, configured)));
     }
     Ok(None)
 }
@@ -404,7 +419,7 @@ pub(crate) fn require_profile(
     authority: AuthorityGeneration,
     project: Option<ProjectId>,
     reference: &PreferredProfileRef,
-) -> Result<(), StoreError> {
+) -> Result<ConfiguredProviderProfile, StoreError> {
     let unavailable = || conflict("exact configured profile is unavailable in this scope");
     if !reference.is_well_formed() {
         return Err(unavailable());
@@ -441,7 +456,7 @@ pub(crate) fn require_profile(
     if !retained {
         return Err(unavailable());
     }
-    Ok(())
+    Ok(profile)
 }
 
 pub(crate) fn result_ref_tx(
