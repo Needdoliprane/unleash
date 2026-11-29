@@ -577,8 +577,10 @@ pub(crate) fn guard_observation(
                 ));
             }
         }
-    } else if !proof
-        .is_some_and(|proof| canonical_sha256(phase).is_ok_and(|hash| hash == proof.phase_digest))
+    } else if receipt.state != unleash_domain::ActionState::ObservedFailure
+        && !proof.is_some_and(|proof| {
+            canonical_sha256(phase).is_ok_and(|hash| hash == proof.phase_digest)
+        })
     {
         return Err(invalid(
             "terminal input native observation producer not qualified",

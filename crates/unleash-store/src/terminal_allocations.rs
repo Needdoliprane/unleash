@@ -2055,6 +2055,9 @@ pub(crate) fn guard_observation(
     terminal_release_observation::guard_observation(tx, phase, proof)?;
     terminal_renewal_observation::guard_observation(tx, phase, proof)?;
     terminal_input_writer::guard_observation(tx, phase, proof)?;
+    // Un échec certain sans effet résiduel (`ObservedFailure`) ne prétend à aucune observation de
+    // l'hôte : il est admis sans preuve, comme `OutcomeUnknown`, et ne modifie pas l'intention.
+    // Tout succès exige toujours sa preuve OS (REQ-TERM-003).
     if let crate::BrokerPhase::Observation {
         action_id, receipt, ..
     } = phase
@@ -2067,8 +2070,9 @@ pub(crate) fn guard_observation(
                 }
                 tx.execute("UPDATE terminal_control_intents SET state='outcome_unknown',revision=revision+1 WHERE action_id=?1 AND state='handshake_resolved' AND dispatch_id=?2",params![action_id.to_string(),receipt.dispatch_id.to_string()])?;
             }
-        } else if !proof
-            .is_some_and(|p| canonical_sha256(phase).is_ok_and(|digest| p.phase_digest == digest))
+        } else if receipt.state != ActionState::ObservedFailure
+            && !proof
+                .is_some_and(|p| canonical_sha256(phase).is_ok_and(|digest| p.phase_digest == digest))
         {
             return Err(invalid(
                 "terminal control observation producer not qualified",
@@ -2079,7 +2083,10 @@ pub(crate) fn guard_observation(
         action_id, receipt, ..
     } = phase
         && for_action(tx, *action_id)?.is_some()
-        && receipt.state != ActionState::OutcomeUnknown
+        && !matches!(
+            receipt.state,
+            ActionState::OutcomeUnknown | ActionState::ObservedFailure
+        )
         && !proof
             .is_some_and(|p| canonical_sha256(phase).is_ok_and(|digest| p.phase_digest == digest))
     {
