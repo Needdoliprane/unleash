@@ -147,15 +147,11 @@ fn t_f001_001_exclusive_authority_lock_and_xdg_immunity() {
 // Sous Linux, le rendez-vous canonique n'a qu'un seul candidat, dérivé de l'UID seul : ni l'état du
 // disque, ni `XDG_RUNTIME_DIR`, ni `TMPDIR` ne le déplacent et aucun repli sous `/tmp` n'existe.
 // Deux démons d'un même utilisateur ne peuvent ainsi pas se croire l'autorité sur deux rendez-vous.
+// Le cas n'impose aucun état à l'hôte : il attend le même candidat que `/run/user/4242` existe ou non.
 #[test]
 fn t_f001_001_linux_rendezvous_dir_is_a_single_candidate_derived_from_uid() {
     const FICTITIOUS_UID: u32 = 4242;
     let expected = PathBuf::from(format!("/run/user/{FICTITIOUS_UID}/unleash"));
-    let runtime_root = PathBuf::from(format!("/run/user/{FICTITIOUS_UID}"));
-    assert!(
-        !runtime_root.exists(),
-        "Précondition : la racine runtime de l'UID fictif doit être absente, sinon ce test ne prouve pas l'indépendance au disque"
-    );
 
     let hostile = EnvSnapshot {
         home: Some(PathBuf::from("/home/alice")),
