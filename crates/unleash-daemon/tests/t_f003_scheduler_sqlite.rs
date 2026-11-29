@@ -1019,7 +1019,7 @@ fn enter_worker_recovery(store: &UnleashStore) -> (DaemonMode, Uuid) {
 
 #[test]
 #[ignore = "requires the packaged Rust worker via UNLEASH_TEST_AGENT_WORKER_BIN"]
-fn t_f003_006_restart_reconciles_a_live_worker_without_freeing_its_capacity() {
+fn t_f003_006_restart_reconciles_a_running_worker_without_freeing_its_capacity() {
     let data = local_test_dir("f003-worker-after-restart").unwrap();
     let store = worker_test_store(data.path());
     let (previous, started) = enter_worker_recovery(&store);
