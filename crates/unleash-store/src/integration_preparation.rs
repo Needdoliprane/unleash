@@ -16,14 +16,15 @@ use unleash_protocol::{
     CommandEnvelope, CommandReceipt, EventCausationKind, GitObjectId, ReasonCode, ReceiptState,
     Sensitivity, canonical_sha256, compute_command_digest_v2,
     git_integration::{IntegrationStrategy, PrepareIntegrationPayload},
-    is_worktree_branch_ref,
+    is_worktree_branch_ref, parse_json_value_strict,
 };
 use uuid::Uuid;
 
 use crate::{
-    AggregateKind, BrokerCause, BrokerIntent, BrokerObservationCause, BrokerPhase, CallerAuthority,
-    CommandMutation, CommitCommandRequest, CommitOutcome, DaemonStateRow, DirectIntegrationTarget,
-    EventAppendSpec, IntegrationCandidateId, IntegrationTargetPrecondition,
+    AggregateKind, BROKER_PHASE_SCHEMA_VERSION, BrokerActionReceipt, BrokerAuthorizationDecision,
+    BrokerCause, BrokerEvaluation, BrokerExecutor, BrokerIntent, BrokerObservationCause,
+    BrokerPhase, CallerAuthority, CommandMutation, CommitCommandRequest, CommitOutcome, DaemonStateRow,
+    DirectIntegrationTarget, EventAppendSpec, IntegrationCandidateId, IntegrationTargetPrecondition,
     PreparedIntegrationCandidateInput, StoreConfig, StoreError, UnleashStore, WriteCriticality,
     commands::{classify_command_replay, read_daemon_state_conn},
     integration_candidates::record_candidate_with_id_tx,
@@ -367,6 +368,15 @@ fn classify(
                 command_id: command.command_id,
             });
         }
+        if let Some((receipt, reason)) =
+            read_execution_observation(conn, &record, ActionState::ObservedFailure)?
+            && reason.as_deref() == Some(ReasonCode::PolicyRefused.as_str())
+            && receipt.output_digest.is_none()
+            && receipt.remote_audit_ref.is_none()
+            && !receipt.remote_audit_unavailable
+        {
+            return Err(refused("Le broker a confirmé le refus de préparation Git"));
+        }
         return Err(StoreError::ActionOutcomeUnknown {
             action_id: record.action,
             detail: "préparation interrompue ou en cours, à réconcilier".to_owned(),
@@ -692,44 +702,137 @@ fn verify_observation(
     dispatch: DispatchId,
     digest: Sha256Digest,
 ) -> Result<(), StoreError> {
-    let (encoded, retained_digest): (String, String) = conn.query_row(
-        "SELECT p.phase_json,p.phase_digest FROM broker_phase_records p
-         JOIN actions a ON a.action_id=p.action_id
-         JOIN broker_dispatches d ON d.action_id=p.action_id AND d.evaluation_id=p.evaluation_id
-         WHERE p.action_id=?1 AND d.dispatch_id=?2 AND p.phase_key LIKE 'observation:%'
-           AND a.state='observed_success' AND p.action_revision=a.revision",
-        params![record.action.to_string(), dispatch.to_string()],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )
-    .optional()?
-    .ok_or_else(|| StoreError::EvidenceUnavailable("observation Git durable absente".to_owned()))?;
-    let mut evidence: Value = serde_json::from_str(&encoded)?;
-    if canonical_sha256(&evidence)?.as_prefixed_str() != retained_digest {
-        return Err(StoreError::EvidenceUnavailable(
-            "empreinte du journal Git divergente".to_owned(),
-        ));
+    if let Some((receipt, _)) =
+        read_execution_observation(conn, record, ActionState::ObservedSuccess)?
+        && receipt.dispatch_id == dispatch
+        && receipt.output_digest == Some(digest)
+    {
+        return Ok(());
     }
-    let phase = evidence
-        .as_object_mut()
-        .and_then(|entry| entry.remove("phase"))
-        .ok_or_else(|| {
-            StoreError::EvidenceUnavailable("phase d’observation Git absente".to_owned())
-        })?;
-    match serde_json::from_value::<BrokerPhase>(phase)? {
-        BrokerPhase::Observation {
-            receipt,
-            cause: BrokerObservationCause::Execution,
-            ..
-        } if receipt.action_id == record.action
-            && receipt.dispatch_id == dispatch
-            && receipt.state == ActionState::ObservedSuccess
-            && receipt.output_digest == Some(digest) =>
-        {
-            Ok(())
+    Err(StoreError::EvidenceUnavailable(
+        "observation Git durable absente ou divergente".to_owned(),
+    ))
+}
+
+struct RetainedObservation {
+    encoded: String,
+    phase_digest: String,
+    intent_digest: String,
+    evaluation_id: String,
+    dispatch_id: String,
+    decision: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecordedPhase {
+    schema_version: u32,
+    evaluation: BrokerEvaluation,
+    phase: BrokerPhase,
+}
+
+fn read_execution_observation(
+    conn: &Connection,
+    record: &Reservation,
+    state: ActionState,
+) -> Result<Option<(BrokerActionReceipt, Option<String>)>, StoreError> {
+    let payload = canonical_sha256(record)?;
+    let (Ok(epoch), Ok(fence)) = (
+        i64::try_from(record.fence.epoch.as_u64()),
+        i64::try_from(record.fence.fence.as_u64()),
+    ) else {
+        return Ok(None);
+    };
+    // A normal reopen changes the current daemon epoch. The dispatch must still
+    // match the recorded incarnation and the exact reserved effect.
+    let retained = conn
+        .query_row(
+            "SELECT p.phase_json,p.phase_digest,b.intent_digest,
+                    d.evaluation_id,d.dispatch_id,d.decision_json
+             FROM broker_phase_records p
+             JOIN actions a ON a.action_id=p.action_id
+             JOIN broker_intents b ON b.action_id=p.action_id
+             JOIN broker_dispatches d ON d.action_id=p.action_id AND d.evaluation_id=p.evaluation_id
+             JOIN action_dispatches m ON m.dispatch_id=d.dispatch_id AND m.action_id=d.action_id
+             WHERE p.action_id=?1 AND d.authority_generation=?2 AND d.daemon_epoch=?3 AND d.fence=?4
+               AND a.authority_generation=d.authority_generation
+               AND a.daemon_epoch=d.daemon_epoch AND a.fence=d.fence
+               AND a.action_type=?5 AND a.payload_hash=?6 AND a.state=?7
+               AND p.phase_key LIKE 'observation:%' AND p.action_revision=a.revision
+               AND m.adapter_id='unleash' AND m.provider_request_id IS NULL
+               AND m.ended_at_ms IS NOT NULL AND m.transport_state=a.state
+               AND m.receipt_hash=p.phase_digest",
+            params![
+                record.action.to_string(),
+                record.fence.authority_generation.to_string(),
+                epoch,
+                fence,
+                PREPARE_INTEGRATION_WORKTREE_VERB,
+                payload.as_prefixed_str(),
+                state.to_string(),
+            ],
+            |row| {
+                Ok(RetainedObservation {
+                    encoded: row.get(0)?,
+                    phase_digest: row.get(1)?,
+                    intent_digest: row.get(2)?,
+                    evaluation_id: row.get(3)?,
+                    dispatch_id: row.get(4)?,
+                    decision: row.get(5)?,
+                })
+            },
+        )
+        .optional()?;
+    let Some(retained) = retained else {
+        return Ok(None);
+    };
+    Ok(retained.decode(record.action, payload, state))
+}
+
+impl RetainedObservation {
+    fn decode(
+        &self,
+        action: ActionId,
+        payload: Sha256Digest,
+        state: ActionState,
+    ) -> Option<(BrokerActionReceipt, Option<String>)> {
+        let document = parse_json_value_strict(&self.encoded).ok()?;
+        let digest = canonical_sha256(&document).ok()?;
+        if digest.as_prefixed_str() != self.phase_digest {
+            return None;
         }
-        _ => Err(StoreError::EvidenceUnavailable(
-            "observation Git divergente".to_owned(),
-        )),
+        let recorded: RecordedPhase = serde_json::from_value(document).ok()?;
+        let decision: BrokerAuthorizationDecision = serde_json::from_str(&self.decision).ok()?;
+        let evaluation = recorded.evaluation.evaluation_id;
+        if recorded.schema_version != BROKER_PHASE_SCHEMA_VERSION
+            || evaluation.to_string() != self.evaluation_id
+            || decision.evaluation_id != evaluation
+            || decision.action_id != action
+            || decision.payload_digest != payload
+            || decision.executor != BrokerExecutor::Unleash
+        {
+            return None;
+        }
+        match recorded.phase {
+            BrokerPhase::Observation {
+                action_id,
+                intent_digest,
+                receipt,
+                cause: BrokerObservationCause::Execution,
+                reason,
+                ..
+            } if action_id == action
+                && intent_digest.as_prefixed_str() == self.intent_digest
+                && receipt.action_id == action
+                && receipt.evaluation_id == evaluation
+                && receipt.dispatch_id.to_string() == self.dispatch_id
+                && receipt.decision_ref == decision.decision_ref
+                && receipt.state == state =>
+            {
+                Some((receipt, reason))
+            }
+            _ => None,
+        }
     }
 }
 
