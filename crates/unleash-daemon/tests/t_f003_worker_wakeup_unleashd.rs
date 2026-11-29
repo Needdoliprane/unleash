@@ -353,7 +353,8 @@ async fn wait_running(
     }
 }
 
-async fn stop_daemon(daemon: &mut OwnedChild, socket: &Path) {
+/// Arrêt propre par le socket ; `tick` distingue les arrêts successifs d'une même base.
+async fn stop_daemon(daemon: &mut OwnedChild, socket: &Path, tick: u128) {
     let mut client = connect(socket).await;
     let authority = client.hello().authority_generation;
     let status = client
@@ -367,11 +368,12 @@ async fn stop_daemon(daemon: &mut OwnedChild, socket: &Path) {
         .await
         .unwrap();
     let revision = Revision::new(status.result.get("revision").and_then(Value::as_u64).unwrap());
+    let id = 0x5992 + tick;
     let receipt = client
         .send_command(&CommandEnvelope {
             protocol_version: ProtocolVersion,
-            request_id: RequestId::from_u128(0x5992),
-            command_id: CommandId::from_u128(0x5992),
+            request_id: RequestId::from_u128(id),
+            command_id: CommandId::from_u128(id),
             authority_generation: authority,
             actor_ref: None,
             project_id: None,
@@ -467,7 +469,7 @@ async fn prepare_assignment(data: &Path, rendezvous: &Path) -> (CommandEnvelope,
     let mut client = connect(&socket).await;
     prepare_task(&mut client, &mut create).await;
     configure_profile(&mut client, &create).await;
-    stop_daemon(&mut daemon, &socket).await;
+    stop_daemon(&mut daemon, &socket, 0).await;
     let task = blocking({
         let data = data.to_path_buf();
         move || read_task(&data)
@@ -508,7 +510,7 @@ async fn t_f003_005_unleashd_assign_task_wakes_the_worker_without_an_external_tu
             "un seul worker enfant du daemon"
         );
     }
-    stop_daemon(&mut daemon, &socket).await;
+    stop_daemon(&mut daemon, &socket, 1).await;
     assert_started(&data, reference).await;
 }
 
@@ -535,12 +537,12 @@ async fn t_f003_005_unleashd_ready_resumes_the_pending_assignment_without_a_comm
     let pending = invocation_of(&mut client, &create, &reference).await;
     assert_eq!(pending.get("state"), Some(&json!("queued")));
     assert_eq!(pending.get("attempts"), Some(&json!([])));
-    stop_daemon(&mut daemon, &socket).await;
+    stop_daemon(&mut daemon, &socket, 1).await;
 
     // Installation complète : aucune commande n'accompagne le redémarrage.
     let (mut daemon, socket) = start_daemon(real, &data, &rendezvous).await;
     let mut client = connect(&socket).await;
     wait_running(&mut client, &create, &reference).await;
-    stop_daemon(&mut daemon, &socket).await;
+    stop_daemon(&mut daemon, &socket, 2).await;
     assert_started(&data, reference).await;
 }
