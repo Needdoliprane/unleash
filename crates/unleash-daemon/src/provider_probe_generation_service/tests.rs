@@ -13,8 +13,8 @@ use std::sync::{
 use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore, mpsc, watch};
 use unleash_browser::LocalInventorySearchPaths;
 use unleash_domain::{
-    ActionState, ActorId, CommandId, DataLocality, DispatchId, MicrosAmount, ProviderProbeId,
-    ReceiptId, RequestId, Revision, Sha256Digest, TimestampMs,
+    ActionId, ActionState, ActorId, CommandId, DataLocality, DispatchId, MicrosAmount,
+    ProviderProbeId, ReceiptId, RequestId, ReservationId, Revision, Sha256Digest, TimestampMs,
 };
 use unleash_protocol::{
     ClientKind, CommandEnvelope, EventCursor, EventEnvelope, ProtocolVersion, ProviderTestLimits,
@@ -24,11 +24,13 @@ use unleash_store::{
     AdmissionUnit, AggregateKind, BrokerActionSnapshot, BrokerAuthorizationCause,
     BrokerAuthorizationDecision, BrokerAuthorizationOutcome, BrokerEvaluation, BrokerExecutor,
     BrokerPhase, BrokerPhaseRequest, CallerAuthority, CallerRole, CommandMutation,
-    CommitCommandRequest, ExecutionPoolSettings, LocalValidationStatus, ManagedGenerationObservation,
-    ManagedProviderListener, PLACEMENT_OBSERVER_PRINCIPAL, PolicyIsolationMode, PolicyScopeKind,
-    ProviderProbeMandateChange, ProviderProbeMandateIssue, ProviderServiceLaunchAttestation,
-    ProviderServiceLaunchFingerprint, ProviderServiceLaunchOutcome, ProviderServiceProcessIdentity,
+    CommitCommandRequest, ExecutionPoolParams, ExecutionPoolSettings, LocalValidationStatus,
+    ManagedGenerationObservation, ManagedProviderListener, PLACEMENT_OBSERVER_PRINCIPAL,
+    PolicyIsolationMode, PolicyScopeKind, PrepareObjectRequest, ProviderProbeMandateChange,
+    ProviderProbeMandateIssue, ProviderServiceLaunchAttestation, ProviderServiceLaunchFingerprint,
+    ProviderServiceLaunchOutcome, ProviderServiceProcessIdentity, PublishObjectReferenceRequest,
     ReadEventsOutcome, SettingsPatch, SettingsScopeKind, StoreConfig, StoreError, UnleashStore,
+    WriteCriticality,
 };
 use unleash_testkit::{ManualClock, local_test_dir};
 use uuid::Uuid;
@@ -60,7 +62,7 @@ fn t_f012_015_start_hands_off_the_same_prepared_probe_once() -> TestResult {
     let calls = Arc::new(AtomicUsize::new(0));
     fixture.clock.advance_ms(1);
 
-    let staged = run_start_job_with_fixture(&fixture, &state, &command, listener.clone(), &calls)?
+    let staged = run_start_job_with_fixture(&fixture, &state, &command, Some(listener), &calls)?
         .ok_or("the start job did not stage the verified placement")?;
     let completed = store
         .inspect_broker_action(action)?
@@ -108,7 +110,7 @@ fn t_f012_015_start_hands_off_the_same_prepared_probe_once() -> TestResult {
         store.commit_provider_generation_preparation(&replay, caller)?,
         unleash_store::CommitOutcome::IdempotentReplay(accepted)
     );
-    assert!(run_start_job_with_fixture(&fixture, &state, &replay, listener, &calls)?.is_none());
+    assert!(run_start_job_with_fixture(&fixture, &state, &replay, None, &calls)?.is_none());
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_eq!(store.inspect_broker_action(action)?, Some(completed));
     assert_eq!(generation_start_events(store, cursor)?, events);
@@ -120,11 +122,99 @@ fn t_f012_015_start_hands_off_the_same_prepared_probe_once() -> TestResult {
     assert_probe_reservation_released(store, probe)
 }
 
+// T-F012-015 / REQ-MODEL-015
+#[test]
+fn t_f012_015_reuses_staged_generation_after_wait() -> TestResult {
+    let fixture = GenerationEnvironment::new()?;
+    let store = &fixture.store;
+    let caller = &fixture.caller;
+    let command = generation_command(store, caller)?;
+    let listener = recorded_service(store, caller)?;
+    let blocker = hold_fixture_slot(store, caller)?;
+    let pool = store.global_execution_pool_id()?;
+    let full = store.execution_pool_state(pool)?;
+    assert_eq!((full.effective_limit, full.current_occupation), (1, 1));
+    assert!(!full.admissions_frozen);
+
+    let accepted = store
+        .commit_provider_generation_preparation(&command, caller)?
+        .receipt()
+        .clone();
+    let cursor = accepted.event_cursor;
+    let state = fixture.runtime_state(cursor)?;
+    let probe = ProviderProbeId::from_uuid(command.aggregate_id);
+    let action = store
+        .inspect_provider_probe(probe)?
+        .ok_or("generation preparation missing")?
+        .context
+        .action_id;
+    let calls = Arc::new(AtomicUsize::new(0));
+    fixture.clock.advance_ms(1);
+    let staged = run_start_job_with_fixture(&fixture, &state, &command, Some(listener), &calls)?
+        .ok_or("the full pool must retain the verified placement")?;
+    assert_eq!(retained_placement(store, probe, action)?, staged);
+    let waiting = store
+        .inspect_broker_action(action)?
+        .ok_or("waiting generation action missing")?;
+    assert_eq!(waiting.state, ActionState::Authorizing);
+    assert!(waiting.dispatch_id.is_none());
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_waiting_probe_is_undispatched(store, probe, action)?;
+    let waiting_events = generation_start_events(store, cursor)?;
+    assert_eq!(waiting_events.len(), 1);
+    assert_eq!(waiting_events[0].event_type, "ActionAuthorizationRequested");
+    assert_eq!(store.execution_pool_state(pool)?.current_occupation, 1);
+
+    store.release_capacity_reservation(blocker)?;
+    assert_eq!(store.execution_pool_state(pool)?.current_occupation, 0);
+    fixture.clock.advance_ms(1);
+    let replay = CommandEnvelope {
+        request_id: RequestId::from_u128(0xf012_05b1),
+        ..command
+    };
+    assert_eq!(
+        store.commit_provider_generation_preparation(&replay, caller)?,
+        unleash_store::CommitOutcome::IdempotentReplay(accepted.clone())
+    );
+    run_start_job_with_fixture(&fixture, &state, &replay, None, &calls)?;
+    let completed = store
+        .inspect_broker_action(action)?
+        .ok_or("generation action missing on replay")?;
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "the replay must resume placement {staged}, action is {:?}",
+        completed.state
+    );
+    assert_eq!(retained_placement(store, probe, action)?, staged);
+    assert_eq!(completed.state, ActionState::ObservedSuccess);
+    assert_eq!(completed.evaluation_id, waiting.evaluation_id);
+    let events = generation_start_events(store, cursor)?;
+    assert_generation_start_completed(&events, probe, &completed)?;
+    assert_probe_reservation_released(store, probe)?;
+    assert_eq!(store.execution_pool_state(pool)?.current_occupation, 0);
+    let profile = store
+        .get_provider_profile_snapshot(PROFILE_ID, 1, replay.project_id)?
+        .value
+        .ok_or("configured profile missing")?;
+    assert_eq!((profile.profile_id, profile.profile_version), (PROFILE_ID, 1));
+    let mut observations = profile
+        .observations
+        .iter()
+        .filter(|summary| summary.phase == ProviderTestPhase::GenerationProbe);
+    let result = observations.next().ok_or("durable result missing on replay")?;
+    assert!(observations.next().is_none());
+    assert_eq!(result.status, LocalValidationStatus::GenerationObserved);
+    assert_eq!(result.probe_id, probe);
+    assert_eq!(Some(result.result_ref.as_str()), accepted.result_ref.as_deref());
+    Ok(())
+}
+
 fn run_start_job_with_fixture(
     fixture: &GenerationEnvironment,
     state: &Arc<DaemonRuntimeState>,
     command: &CommandEnvelope,
-    listener: ManagedProviderListener,
+    listener: Option<ManagedProviderListener>,
     calls: &Arc<AtomicUsize>,
 ) -> TestResult<Option<Uuid>> {
     let activity = Arc::new(
@@ -147,6 +237,9 @@ fn run_start_job_with_fixture(
             if store.read_waiting_managed_generation(command, caller)?.is_none() {
                 return Ok(None);
             }
+            let listener = listener.ok_or_else(|| {
+                StoreError::EvidenceUnavailable("the replay has no fresh listener".into())
+            })?;
             let listener = ManagedProviderListener {
                 observed_at: store.config().clock.now_ms(),
                 ..listener
@@ -162,6 +255,141 @@ fn run_start_job_with_fixture(
         })),
     ))?;
     Ok(staged.get().copied())
+}
+
+fn retained_placement(
+    store: &UnleashStore,
+    probe: ProviderProbeId,
+    action: ActionId,
+) -> TestResult<Uuid> {
+    let (count, evidence): (i64, Option<String>) = store.read_snapshot(move |conn, _| {
+        Ok(conn.query_row(
+            "SELECT COUNT(*), MIN(e.evidence_id) FROM evidence e
+             JOIN object_references r ON r.object_hash=e.object_hash
+             WHERE e.action_id=?1 AND e.producer_id=?2 AND e.availability='available'
+               AND r.owner_kind='provider_probe' AND r.owner_id=?3
+               AND r.source_field='placement' AND r.state='live'",
+            rusqlite::params![action.to_string(), PLACEMENT_OBSERVER_PRINCIPAL, probe.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?)
+    })?;
+    assert_eq!(count, 1, "one verified placement must survive the wait");
+    Ok(evidence.ok_or("durable placement missing")?.parse()?)
+}
+
+fn assert_waiting_probe_is_undispatched(
+    store: &UnleashStore,
+    probe: ProviderProbeId,
+    action: ActionId,
+) -> TestResult {
+    let waiting: bool = store.read_snapshot(move |conn, _| {
+        Ok(conn.query_row(
+            "SELECT state='queued' AND fence=0
+               AND NOT EXISTS(SELECT 1 FROM capacity_reservations WHERE owner_id=?1
+                              AND owner_type='provider_probe')
+               AND NOT EXISTS(SELECT 1 FROM action_dispatches WHERE action_id=?2)
+               AND NOT EXISTS(SELECT 1 FROM broker_dispatches WHERE action_id=?2)
+               AND NOT EXISTS(SELECT 1 FROM broker_phase_records WHERE action_id=?2
+                              AND phase_key='dispatch')
+             FROM provider_probes WHERE probe_id=?1",
+            rusqlite::params![probe.to_string(), action.to_string()],
+            |row| row.get(0),
+        )?)
+    })?;
+    assert!(waiting);
+    Ok(())
+}
+
+fn hold_fixture_slot(store: &UnleashStore, caller: &CallerAuthority) -> TestResult<ReservationId> {
+    let pool_id = store.global_execution_pool_id()?;
+    store.configure_execution_pool(ExecutionPoolParams {
+        pool_id,
+        requested_limit: 1,
+        ..ExecutionPoolParams::default()
+    })?;
+
+    // Model the historical queued reservation with no attempt, as in the capacity tests.
+    let reservation = ReservationId::from_u128(0xf012_05a0);
+    let fixture_id = reservation.to_string();
+    let bytes = b"{}";
+    let object_hash = Sha256Digest::from_bytes(bytes);
+    let artifact = store.prepare_object(PrepareObjectRequest {
+        object_hash,
+        byte_length: u64::try_from(bytes.len())?,
+        media_type: "application/json".into(),
+        owner_kind: "f012_fixture".into(),
+        owner_id: fixture_id.clone(),
+    })?;
+    store.write_prepared_object_bytes(&artifact, bytes)?;
+    store.publish_object_reference(PublishObjectReferenceRequest {
+        pin_id: artifact.pin_id,
+        object_hash,
+        object_generation: artifact.object_generation,
+        owner_kind: "f012_fixture".into(),
+        owner_id: fixture_id.clone(),
+        source_field: "content".into(),
+    })?;
+    let actor = caller.actor_id.to_string();
+    store.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+        let id = &fixture_id;
+        let digest = object_hash.to_string();
+        let at = now.as_i64();
+        tx.execute(
+            "INSERT INTO projects(project_id,name,weight,state,revision,created_at_ms)
+             VALUES(?1,'capacity fixture',1,'active',0,?2)",
+            rusqlite::params![id, at],
+        )?;
+        tx.execute(
+            "INSERT INTO agents(agent_id,level,project_id,state,revision)
+             VALUES(?1,'N',?1,'eligible',0)",
+            [id],
+        )?;
+        tx.execute(
+            "INSERT INTO sessions(session_id,agent_id,revision,state,created_at_ms)
+             VALUES(?1,?1,0,'open',?2)",
+            rusqlite::params![id, at],
+        )?;
+        tx.execute(
+            "INSERT INTO context_manifests(manifest_id,session_id,base_session_revision,
+                content_hash,schema_version,created_at_ms) VALUES(?1,?1,0,?2,1,?3)",
+            rusqlite::params![id, digest, at],
+        )?;
+        tx.execute(
+            "INSERT INTO effective_bundles(bundle_hash,schema_version,role_version_id,
+                requested_model_profile_version_id,allowed_model_policy_hash,
+                initial_context_manifest_id,scope_id,scope_revision,content_object_hash)
+             VALUES(?2,1,'fixture-role','fixture-profile',?2,?1,'capacity-fixture',0,?2)",
+            rusqlite::params![id, digest],
+        )?;
+        tx.execute(
+            "INSERT INTO events(event_id,stream_id,aggregate_type,aggregate_id,aggregate_revision,
+                event_ordinal,event_type,schema_version,project_id,actor_ref,actor_id,
+                occurred_at_ms,recorded_at_ms,payload_json,payload_state,payload_hash,sensitivity,
+                causation_kind,causation_id,correlation_id)
+             SELECT ?1,stream_id,'invocation',?1,1,0,'InvocationQueued',1,?1,?2,?2,?3,?3,
+                '{}','full',?4,'restricted','external',?1,?1 FROM daemon_state WHERE singleton=1",
+            rusqlite::params![id, actor, at, digest],
+        )?;
+        tx.execute(
+            "INSERT INTO invocations(invocation_id,agent_id,session_id,trigger_event_id,
+                effective_bundle_hash,context_manifest_id,state,admission_class,revision,created_at_ms)
+             VALUES(?1,?1,?1,?1,?2,?1,'queued','work',0,?3)",
+            rusqlite::params![id, digest, at],
+        )?;
+        tx.execute(
+            "INSERT INTO capacity_reservations(reservation_id,pool_id,owner_type,owner_id,
+                admission_class,amount,state,authority_generation,daemon_epoch,created_at_ms)
+             SELECT ?1,?2,'agent_invocation',?1,'work',1,'held',authority_generation,daemon_epoch,?3
+             FROM daemon_state WHERE singleton=1",
+            rusqlite::params![id, pool_id.to_string(), at],
+        )?;
+        tx.execute(
+            "INSERT INTO execution_reservation_owners(reservation_id,invocation_id) VALUES(?1,?1)",
+            [id],
+        )?;
+        Ok(())
+    })?;
+    Ok(reservation)
 }
 
 fn generation_start_events(
