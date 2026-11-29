@@ -439,7 +439,8 @@ pub(crate) fn prepare_native_sequence_admission(directory: &Path) -> (Fixture, A
 fn native_sequence_store_config(directory: &Path) -> StoreConfig {
     let mut config = StoreConfig::new(directory);
     config.owner_uid = effective_uid();
-    current_boot_identity().unwrap().as_str().clone_into(&mut config.boot_identity);
+    let boot = current_boot_identity().unwrap();
+    boot.as_str().clone_into(&mut config.boot_identity);
     config.min_free_space_bytes = 64 * 1024 * 1024;
     config
 }
@@ -475,7 +476,10 @@ fn observe_native_sequence_completion(
     let preparation = pending.preparation().clone();
     let identity = pending.process_observation();
     let binding = pending.ready().binding.clone();
-    assert_eq!(preparation.workflow_task().unwrap().run_id(), workflow_run::RUN);
+    assert_eq!(
+        preparation.workflow_task().unwrap().run_id(),
+        workflow_run::RUN
+    );
     let mut worker = runtime
         .block_on(pending.activate(Arc::clone(&store)))
         .unwrap();
@@ -552,7 +556,10 @@ fn t_f008_006_replays_committed_native_sequence_completion_from_the_recorded_ver
         u64::try_from(closed.value.revision).unwrap(),
         verdict_revision.next().as_u64()
     );
-    assert_eq!(run_journal(&store, start, run), ["ContractEvaluated", "RunTerminated"]);
+    assert_eq!(
+        run_journal(&store, start, run),
+        ["ContractEvaluated", "RunTerminated"]
+    );
     Arc::into_inner(store).unwrap().shutdown().unwrap();
 
     // Restart: a new store writer reopens the same directory; the former writer is gone.
@@ -569,9 +576,15 @@ fn t_f008_006_replays_committed_native_sequence_completion_from_the_recorded_ver
         .expect("the committed causal chain is served again from its recorded verdict");
     assert_eq!(replayed, committed);
     let after = store.get_run_snapshot(run, project, None).unwrap();
-    assert_eq!(after.cursor, reopened.cursor, "the replay must append no event");
+    assert_eq!(
+        after.cursor, reopened.cursor,
+        "the replay must append no event"
+    );
     assert_eq!(after.value.revision, reopened.value.revision);
-    assert_eq!(run_journal(&store, start, run), ["ContractEvaluated", "RunTerminated"]);
+    assert_eq!(
+        run_journal(&store, start, run),
+        ["ContractEvaluated", "RunTerminated"]
+    );
     store.shutdown().unwrap();
 }
 
