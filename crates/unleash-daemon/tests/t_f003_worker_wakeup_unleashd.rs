@@ -477,6 +477,7 @@ async fn prepare_assignment(data: &Path, rendezvous: &Path) -> (CommandEnvelope,
 }
 
 async fn assert_started(data: &Path, reference: String) {
+    let data = data.to_path_buf();
     blocking(move || assert_started_once(&data, &reference)).await;
 }
 
