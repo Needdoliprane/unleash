@@ -646,15 +646,31 @@ fn t_f012_009_changed_profile_cannot_become_a_new_admission() {
             Ok(())
         })
         .unwrap();
-    // Le placement exact se rejoue sur les entrées courantes ; l'admission relit le profil figé.
-    place(&store, &caller, &command, &record);
-    let ready = store.execution_admission_snapshot(pool).unwrap();
-    let result = store.commit_execution_admission(pool, ready.token, move |_| {
-        Ok(generation_fixture::admit(AdmissionUnit::Probe(PROBE)))
-    });
+    // Le placement exact se rejoue : le profil figé est relu et ferme toute nouvelle éligibilité.
+    let fact = generation_fixture::generation_placement_observation(&store, &record);
+    let refused = store.adopt_provider_generation_placement(
+        &command,
+        &caller,
+        generation_fixture::publish_generation_placement(&store, &fact),
+    );
     assert!(
-        matches!(result,Err(StoreError::InvalidArgument{message,..}) if message.contains("profil du probe changé")),
-        "frozen profile must be revalidated inside the admission writer"
+        matches!(&refused, Err(StoreError::InvalidArgument { message, .. }) if message.contains("profil du probe changé")),
+        "frozen profile must be revalidated before any new admission: {refused:?}"
+    );
+    assert_eq!(counts(&store), (1, 1, 1, 1, 0, 0));
+    let stale = store.execution_admission_snapshot(pool).unwrap();
+    let candidate = stale
+        .queued
+        .iter()
+        .find(|row| row.unit == AdmissionUnit::Probe(PROBE))
+        .unwrap();
+    assert!(candidate.eligibility_evidence.is_none());
+    assert!(
+        store
+            .commit_execution_admission(pool, stale.token, move |_| {
+                Ok(generation_fixture::admit(AdmissionUnit::Probe(PROBE)))
+            })
+            .is_err()
     );
     assert_eq!(counts(&store), (1, 1, 1, 1, 0, 0));
 }
