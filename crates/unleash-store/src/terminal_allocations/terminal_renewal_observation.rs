@@ -432,9 +432,8 @@ pub(super) fn guard_observation(
             tx.execute("UPDATE terminal_renewal_intents SET state='outcome_unknown',revision=revision+1,dispatch_id=?2 WHERE action_id=?1 AND state IN ('prepared','handshake_resolved')",
                 params![action_id.to_string(),receipt.dispatch_id.to_string()])?;
         }
-    } else if receipt.state != ActionState::ObservedFailure
-        && !proof
-            .is_some_and(|p| canonical_sha256(phase).is_ok_and(|digest| p.phase_digest == digest))
+    } else if !proof
+        .is_some_and(|p| canonical_sha256(phase).is_ok_and(|digest| p.phase_digest == digest))
     {
         return Err(invalid(
             "terminal renewal observation producer not qualified",
