@@ -1,4 +1,6 @@
 //! Shared synthetic `SQLite` fixtures for managed generation.
+//! Includée par `#[path]` à plusieurs profondeurs de module et dans deux crates :
+//! ses éléments sont `pub(crate)` dans chaque cible de test qui les compile.
 
 use super::fixture_store;
 use fixture_store::{
@@ -7,26 +9,28 @@ use fixture_store::{
     CommitCommandRequest, ExecutionPoolSettings, ManagedGenerationAdmission, PolicyIsolationMode,
     PrepareObjectRequest, PreparedProviderProbe, ProviderProfileConfiguration,
     ProviderProfilePreparation, PublishObjectReferenceRequest, SettingsPatch, SettingsScopeKind,
-    StoreConfig, StoreError, UnleashStore,
+    StoreConfig, StoreError, UnleashStore, objects::PublishedObjectReference,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use unleash_domain::{
-    ActionOrigin, ActorId, AuthorizationEvaluationId, CommandId, Fence, LineageFence, PoolId,
-    ProjectId, ProviderProbeId, ReconcileStrategy, RequestId, Revision, Sha256Digest,
+    ActionOrigin, ActorId, AuthorizationEvaluationId, CommandId, DataLocality, Fence, LineageFence,
+    MicrosAmount, PoolId, ProjectId, ProviderProbeId, ReconcileStrategy, RequestId, Revision,
+    Sha256Digest,
 };
 use unleash_protocol::{
-    CommandEnvelope, ProtocolVersion, ProviderDialectKind, ReceiptState, SetProviderProfilePayload,
-    canonical_sha256, canonicalize_to_vec,
+    CommandEnvelope, ProtocolVersion, ProviderDialectKind, ProviderTestLimits, ProviderTestPhase,
+    ReceiptState, SetProviderProfilePayload, TestProviderProfilePayload, canonical_sha256,
+    canonicalize_to_vec,
 };
 use unleash_testkit::{ManualClock, local_test_dir};
 use uuid::Uuid;
 
-pub(super) const PROFILE: Uuid = Uuid::from_u128(0xf012);
-pub(super) const OBSERVER: &str = "system:provider-generation-placement";
+pub(crate) const PROFILE: Uuid = Uuid::from_u128(0xf012);
+pub(crate) const OBSERVER: &str = "system:provider-generation-placement";
 
-pub(super) fn publish(store: &UnleashStore, value: &impl serde::Serialize) -> Sha256Digest {
+pub(crate) fn publish(store: &UnleashStore, value: &impl serde::Serialize) -> Sha256Digest {
     let bytes = canonicalize_to_vec(value).unwrap();
     let hash = Sha256Digest::from_bytes(&bytes);
     let handle = store
@@ -52,7 +56,7 @@ pub(super) fn publish(store: &UnleashStore, value: &impl serde::Serialize) -> Sh
     hash
 }
 
-pub(super) fn actor() -> ActorId {
+pub(crate) fn actor() -> ActorId {
     ActorId::new("user:profile").unwrap()
 }
 
@@ -60,7 +64,7 @@ fn payload(model: &str) -> SetProviderProfilePayload {
     serde_json::from_value(json!({"provider_kind":"lmstudio","dialect":{"kind":"openai_chat_completions","version":1},"endpoint":"http://127.0.0.1:1234/v1","model":model,"locality":"local_only","server_management":"user_managed","auth":{"kind":"none"},"limits":{"max_inflight":1,"connect_timeout_ms":2000,"queue_timeout_ms":1000,"load_timeout_ms":180_000,"first_token_timeout_ms":60_000,"generation_timeout_ms":300_000},"declared_capabilities":["text"],"pricing":{"kind":"none_local"}})).unwrap()
 }
 
-pub(super) fn prepare(
+pub(crate) fn prepare(
     store: &UnleashStore,
     version: u64,
     project: Option<ProjectId>,
@@ -82,20 +86,37 @@ pub(super) fn prepare(
     }
 }
 
-pub(super) fn request(
+pub(crate) fn request(
     store: &UnleashStore,
     preparation: ProviderProfilePreparation,
     id: u128,
 ) -> CommitCommandRequest {
+    profile_request(
+        store,
+        preparation,
+        CallerAuthority {
+            actor_id: actor(),
+            role: CallerRole::HumanOperator,
+        },
+        id,
+    )
+}
+
+pub(crate) fn profile_request(
+    store: &UnleashStore,
+    preparation: ProviderProfilePreparation,
+    caller: CallerAuthority,
+    id: u128,
+) -> CommitCommandRequest {
     let doc = &preparation.configuration;
     CommitCommandRequest {
-        actor_id: actor(),
+        actor_id: caller.actor_id.clone(),
         envelope: CommandEnvelope {
             protocol_version: ProtocolVersion,
             request_id: RequestId::from_u128(id),
             command_id: CommandId::from_u128(id),
             authority_generation: store.active_authority_generation().unwrap(),
-            actor_ref: Some(actor().to_string()),
+            actor_ref: Some(caller.actor_id.to_string()),
             project_id: doc.project_id,
             aggregate_id: doc.profile_id,
             expected_revision: Revision::new(doc.profile_version - 1),
@@ -113,10 +134,7 @@ pub(super) fn request(
         retention_days_override: None,
         fence_assertion: None,
         mutation: CommandMutation::SetProviderProfile {
-            caller: CallerAuthority {
-                actor_id: actor(),
-                role: CallerRole::HumanOperator,
-            },
+            caller,
             preparation: Box::new(preparation),
         },
         events: vec![],
@@ -125,7 +143,32 @@ pub(super) fn request(
     }
 }
 
-pub(super) fn probe_command(
+pub(crate) fn generation_envelope(
+    store: &UnleashStore,
+    caller: &CallerAuthority,
+    probe: ProviderProbeId,
+    project: Option<ProjectId>,
+    payload: &TestProviderProfilePayload,
+) -> CommandEnvelope {
+    CommandEnvelope {
+        protocol_version: ProtocolVersion,
+        request_id: RequestId::from_uuid(probe.as_uuid()),
+        command_id: CommandId::from_uuid(probe.as_uuid()),
+        authority_generation: store.active_authority_generation().unwrap(),
+        actor_ref: Some(caller.actor_id.to_string()),
+        project_id: project,
+        aggregate_id: probe.as_uuid(),
+        expected_revision: Revision::INITIAL,
+        command_type: "TestProviderProfile".to_owned(),
+        payload: serde_json::to_value(payload)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .clone(),
+    }
+}
+
+pub(crate) fn probe_command(
     store: &UnleashStore,
     reference: &str,
     requested_id: &str,
@@ -176,7 +219,7 @@ pub(super) fn probe_command(
     command
 }
 
-pub(super) fn generation_permission(
+pub(crate) fn generation_permission(
     store: &UnleashStore,
     caller: &CallerAuthority,
 ) -> unleash_domain::ReceiptId {
@@ -196,15 +239,38 @@ pub(super) fn generation_permission(
     generation_policy(store, caller, grant, 604, Revision::INITIAL)
 }
 
-pub(super) fn generation_policy(
+pub(crate) fn generation_policy(
     store: &UnleashStore,
     caller: &CallerAuthority,
     grant: fixture_store::ProviderProbeMandateChange,
     id: u128,
     expected: Revision,
 ) -> unleash_domain::ReceiptId {
+    scoped_generation_policy(store, caller, None, grant, id, expected)
+}
+
+pub(crate) fn scoped_generation_policy(
+    store: &UnleashStore,
+    caller: &CallerAuthority,
+    project: Option<ProjectId>,
+    grant: fixture_store::ProviderProbeMandateChange,
+    id: u128,
+    expected: Revision,
+) -> unleash_domain::ReceiptId {
     use fixture_store::{PolicyIsolationMode, PolicyScopeKind};
     let authority = store.active_authority_generation().unwrap();
+    let (scope_kind, scope_id, aggregate) = match project {
+        Some(project) => (
+            PolicyScopeKind::Project,
+            project.to_string(),
+            project.as_uuid(),
+        ),
+        None => (
+            PolicyScopeKind::Global,
+            "global".to_owned(),
+            authority.as_uuid(),
+        ),
+    };
     store
         .commit_command(CommitCommandRequest {
             actor_id: caller.actor_id.clone(),
@@ -214,12 +280,12 @@ pub(super) fn generation_policy(
                 command_id: CommandId::from_u128(id),
                 authority_generation: authority,
                 actor_ref: Some(caller.actor_id.to_string()),
-                project_id: None,
-                aggregate_id: authority.as_uuid(),
+                project_id: project,
+                aggregate_id: aggregate,
                 expected_revision: expected,
                 command_type: "SetPolicy".to_owned(),
                 payload:
-                    json!({"scope_kind":"global","scope_id":"global","isolation_mode":"standard",
+                    json!({"scope_kind":scope_kind.as_str(),"scope_id":scope_id,"isolation_mode":"standard",
                 "policy_version":"generation-profile-test","reason":"synthetic profile permission",
                 "provider_probe_mandate":grant})
                     .as_object()
@@ -233,8 +299,8 @@ pub(super) fn generation_policy(
             retention_days_override: None,
             fence_assertion: None,
             mutation: CommandMutation::SetPolicyWithProviderProbeMandate {
-                scope_kind: PolicyScopeKind::Global,
-                scope_id: "global".to_owned(),
+                scope_kind,
+                scope_id,
                 isolation_mode: PolicyIsolationMode::Standard,
                 policy_version: "generation-profile-test".to_owned(),
                 reason: "synthetic profile permission".to_owned(),
@@ -250,7 +316,7 @@ pub(super) fn generation_policy(
         .receipt_id
 }
 
-fn initialize_pool(store: &UnleashStore, caller: &CallerAuthority) -> PoolId {
+pub(crate) fn initialize_pool(store: &UnleashStore, caller: &CallerAuthority) -> PoolId {
     let execution_pool = ExecutionPoolSettings::default();
     let authority = store.active_authority_generation().unwrap();
     store.commit_command(CommitCommandRequest {
@@ -282,7 +348,7 @@ fn initialize_pool(store: &UnleashStore, caller: &CallerAuthority) -> PoolId {
     store.global_execution_pool_id().unwrap()
 }
 
-fn first_phase(
+pub(crate) fn first_phase(
     record: &PreparedProviderProbe,
     isolation: PolicyIsolationMode,
 ) -> Result<BrokerPhaseRequest, StoreError> {
@@ -329,7 +395,7 @@ fn first_phase(
     })
 }
 
-pub(super) fn setup(
+pub(crate) fn setup(
     dialect: ProviderDialectKind,
 ) -> (
     UnleashStore,
@@ -342,7 +408,7 @@ pub(super) fn setup(
     setup_with(dialect, |_| {})
 }
 
-pub(super) fn setup_with(
+pub(crate) fn setup_with(
     dialect: ProviderDialectKind,
     adapt: impl FnOnce(&mut StoreConfig),
 ) -> (
@@ -367,8 +433,19 @@ pub(super) fn setup_with(
         role: CallerRole::HumanOperator,
     };
     let pool = initialize_pool(&store, &caller);
-    let mut profile = prepare(&store, 1, None, "exact-model");
-    let mut payload = serde_json::to_value(&profile.configuration.payload).unwrap();
+    let profile = managed_profile(&store, PROFILE, None, dialect);
+    store.commit_command(request(&store, profile, 662)).unwrap();
+    let mandate = generation_permission(&store, &caller);
+    (store, directory, clock, caller, pool, mandate)
+}
+
+pub(crate) fn managed_profile(
+    store: &UnleashStore,
+    profile_id: Uuid,
+    project: Option<ProjectId>,
+    dialect: ProviderDialectKind,
+) -> ProviderProfilePreparation {
+    let mut payload = serde_json::to_value(payload("exact-model")).unwrap();
     if dialect == ProviderDialectKind::OllamaChat {
         *payload.get_mut("provider_kind").unwrap() = json!("ollama");
         *payload.get_mut("dialect").unwrap() = json!({"kind":"ollama_chat","version":1});
@@ -380,35 +457,30 @@ pub(super) fn setup_with(
         .unwrap()
         .get_mut("max_inflight")
         .unwrap() = json!(3);
-    profile.configuration.payload = serde_json::from_value(payload).unwrap();
-    profile.content_object_hash = publish(&store, &profile.configuration);
-    store.commit_command(request(&store, profile, 662)).unwrap();
-    let mandate = generation_permission(&store, &caller);
-    (store, directory, clock, caller, pool, mandate)
+    let configuration = ProviderProfileConfiguration {
+        schema_version: 1,
+        profile_id,
+        profile_version: 1,
+        project_id: project,
+        payload: serde_json::from_value(payload).unwrap(),
+        secret_binding: None,
+        catalog_binding: None,
+    };
+    let content_object_hash = publish(store, &configuration);
+    ProviderProfilePreparation {
+        configuration,
+        content_object_hash,
+    }
 }
 
-pub(super) fn prepare_probe(
+pub(crate) fn prepare_probe(
     store: &UnleashStore,
     caller: &CallerAuthority,
     mandate: unleash_domain::ReceiptId,
     id: u128,
 ) -> (CommandEnvelope, PreparedProviderProbe) {
-    let profile = store
-        .resolve_provider_profile_snapshot(PROFILE, 1)
-        .unwrap()
-        .value
-        .unwrap();
-    let mut envelope = probe_command(
-        store,
-        &profile.profile_version_ref,
-        &PROFILE.to_string(),
-        "exact-model",
-        id,
-    )
-    .envelope;
-    envelope
-        .payload
-        .insert("mandate_ref".to_owned(), json!(mandate));
+    let probe = ProviderProbeId::from_u128(id);
+    let envelope = local_generation_envelope(store, caller, probe, mandate);
     store
         .commit_provider_generation_preparation(&envelope, caller)
         .unwrap();
@@ -416,12 +488,96 @@ pub(super) fn prepare_probe(
         .commit_provider_generation_authorizing(&envelope, caller, first_phase)
         .unwrap()
         .unwrap();
-    let probe = ProviderProbeId::from_uuid(envelope.aggregate_id);
     let record = store.inspect_provider_probe(probe).unwrap().unwrap();
     (envelope, record)
 }
 
-pub(super) fn admit(unit: AdmissionUnit) -> AdmissionDecision {
+pub(crate) fn local_generation_envelope(
+    store: &UnleashStore,
+    caller: &CallerAuthority,
+    probe: ProviderProbeId,
+    mandate: unleash_domain::ReceiptId,
+) -> CommandEnvelope {
+    let payload = TestProviderProfilePayload::try_new(
+        PROFILE.to_string(),
+        1,
+        ProviderTestPhase::GenerationProbe,
+        vec!["text".to_owned()],
+        ProviderTestLimits::new(1000, 1, 1, MicrosAmount::ZERO),
+        DataLocality::LocalOnly,
+        mandate.to_string(),
+    )
+    .unwrap();
+    generation_envelope(store, caller, probe, None, &payload)
+}
+
+pub(crate) fn generation_placement_observation(
+    store: &UnleashStore,
+    record: &PreparedProviderProbe,
+) -> Value {
+    let c = &record.context;
+    let profile = store
+        .resolve_provider_profile_snapshot(
+            c.preparation.requested_profile_id.parse().unwrap(),
+            c.preparation.requested_profile_version,
+        )
+        .unwrap()
+        .value
+        .unwrap();
+    let boot: String = store
+        .read_snapshot(|conn, _| {
+            Ok(
+                conn.query_row("SELECT boot_identity FROM daemon_state", [], |row| {
+                    row.get(0)
+                })?,
+            )
+        })
+        .unwrap();
+    json!({
+        "schema_version":1,"method":"managed_process_no_egress",
+        "probe_id":c.probe_id,"action_id":c.action_id,"context_digest":record.context_digest,
+        "request_manifest_hash":canonical_sha256(&record.request_manifest().unwrap()).unwrap(),
+        "profile_configuration_digest":profile.configuration_digest,"model_id":c.preparation.resolved_model_id,
+        "destination":profile.configuration.payload.endpoint(),
+        "server":{"boot_identity":boot,"process_id":771,"process_start_identity":"synthetic-identity",
+            "build_digest":Sha256Digest::from_bytes(b"synthetic build"),
+            "confinement_digest":Sha256Digest::from_bytes(b"synthetic confinement")},
+        "observed_at_ms":store.config().clock.now_ms(),"valid_until_ms":c.deadline,
+    })
+}
+
+pub(crate) fn publish_generation_placement(
+    store: &UnleashStore,
+    fact: &Value,
+) -> PublishedObjectReference {
+    let bytes = canonicalize_to_vec(fact).unwrap();
+    let hash = Sha256Digest::from_bytes(&bytes);
+    let owner = store.config().id_generator.new_uuid().to_string();
+    let prepared = store
+        .prepare_object(PrepareObjectRequest {
+            object_hash: hash,
+            byte_length: u64::try_from(bytes.len()).unwrap(),
+            media_type: "application/json".to_owned(),
+            owner_kind: "provider_generation_placement_preparation".to_owned(),
+            owner_id: owner.clone(),
+        })
+        .unwrap();
+    store
+        .write_prepared_object_bytes(&prepared, &bytes)
+        .unwrap();
+    store
+        .publish_owned_object_reference(PublishObjectReferenceRequest {
+            pin_id: prepared.pin_id,
+            object_hash: hash,
+            object_generation: prepared.object_generation,
+            owner_kind: "provider_generation_placement_preparation".to_owned(),
+            owner_id: owner,
+            source_field: "placement".to_owned(),
+        })
+        .unwrap()
+}
+
+pub(crate) fn admit(unit: AdmissionUnit) -> AdmissionDecision {
     AdmissionDecision::Admit {
         unit,
         deficit_deltas: BTreeMap::from([(None, 0)]),
@@ -430,7 +586,7 @@ pub(super) fn admit(unit: AdmissionUnit) -> AdmissionDecision {
     }
 }
 
-pub(super) fn recorded_service(
+pub(crate) fn recorded_service(
     store: &UnleashStore,
     caller: &CallerAuthority,
     template: &CommandEnvelope,
@@ -530,7 +686,7 @@ pub(super) fn recorded_service(
     })
 }
 
-pub(super) fn fixture_service_attestation(
+pub(crate) fn fixture_service_attestation(
     store: &UnleashStore,
     context: &fixture_store::ProviderServiceLaunchContext,
 ) -> Result<fixture_store::ProviderServiceLaunchAttestation, StoreError> {
@@ -563,7 +719,7 @@ pub(super) fn fixture_service_attestation(
     })
 }
 
-pub(super) fn authorize_generation_dispatch(
+pub(crate) fn authorize_generation_dispatch(
     store: &UnleashStore,
     probe: &PreparedProviderProbe,
 ) -> Result<BrokerPhaseRequest, Box<dyn std::error::Error>> {
@@ -620,7 +776,7 @@ pub(super) fn authorize_generation_dispatch(
     })
 }
 
-pub(super) fn admit_generation_fixture(
+pub(crate) fn admit_generation_fixture(
     store: &UnleashStore,
     caller: &CallerAuthority,
     mandate: unleash_domain::ReceiptId,

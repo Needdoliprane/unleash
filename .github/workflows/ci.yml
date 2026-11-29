@@ -89,6 +89,42 @@ jobs:
       - run: cargo doc --workspace --no-deps
         env:
           RUSTDOCFLAGS: -D warnings
+      - name: Tests à binaires de fixture (tests ignorés à binaires ; jamais de test live)
+        timeout-minutes: 20
+        env:
+          UNLEASH_TEST_AGENT_WORKER_BIN: ${{ github.workspace }}/target/debug/unleash-agent-worker
+          UNLEASH_TEST_PROCESS_HOST_BIN: ${{ github.workspace }}/target/debug/unleash-process-host
+          UNLEASH_F012_CLI_BIN: ${{ github.workspace }}/target/debug/unleash
+          UNLEASH_TEST_CLI_BIN: ${{ github.workspace }}/target/debug/unleash
+        # Mêmes commandes que tools/bench/gates.sh (étape fixture), hors --locked --offline.
+        # Entrées de fixture fille et préfixe live_ des tests payants : liste et raisons dans gates.sh.
+        # La passe doit exécuter au moins un test : zéro test exécuté est un échec.
+        run: |
+          unset UNLEASH_LIVE_TESTS
+          cargo build --workspace --all-features --bin unleash --bin unleash-process-host --bin unleash-agent-worker
+          cargo test --workspace --all-features --no-fail-fast -- --ignored \
+            --skip live_ \
+            --skip ::nominal_generation_listener_fixture \
+            --skip ::ollama_fixture_child \
+            --skip ::terminal_c5_daemon_fixture \
+            --skip ::terminal_c5_worker_fixture \
+            --skip ::cli_input_worker \
+            --skip ::terminal_log_rotation_worker \
+            --skip ::terminal_worker_entrypoint \
+            --skip ::terminal_renewal_daemon_fixture \
+            --skip ::native_host_fixture \
+            --skip ::daemon_before_renewal_handshake \
+            --skip ::daemon_after_renewal_handshake \
+            --skip ::resize_worker \
+            --skip c5_eof_tracker_fixture \
+            --skip listener_fixture_child \
+            --skip connection_fixture_child | tee "$RUNNER_TEMP/fixture-tests.log"
+          ran=$(grep -Ec '^test .* \.\.\. .*(ok|FAILED)' "$RUNNER_TEMP/fixture-tests.log" || :)
+          echo "tests à binaires de fixture exécutés : $ran"
+          if [ "$ran" -lt 1 ]; then
+            echo "::error::aucun test à binaires de fixture exécuté : filtre ou liste d'exclusion trop large"
+            exit 1
+          fi
       - name: Vérifier absence de dérive ts-rs après tests Rust
         if: ${{ hashFiles('apps/gui-renderer/src/generated/**', 'apps/gui-renderer/src/generated-gui/**') != '' }}
         run: git diff --exit-code apps/gui-renderer/src/generated apps/gui-renderer/src/generated-gui
