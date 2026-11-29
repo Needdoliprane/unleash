@@ -2234,6 +2234,609 @@ Résultat observé. Les trois refs locales ont été retirées par `git branch -
   Consigner les retraits effectifs et les conditions de reprise, avec les preuves
   conservées dans Git. Les caches Rust privés de test suivent la vie du conteneur.
 
+#### Acceptation du suivi et nettoyage
+
+- `cc886df8fb6b1af4bf275be7ad2977e23391274e` intègre les règles et la vue sur `goal/g0003-m2`. La génération
+  a été testée sur les fiches réelles de M1 à M7, avec refus d’une vue
+  volontairement obsolète dans le paquet isolé et régénération à l’identique.
+  `current_state.py . --check` passe aussi après intégration dans le checkout.
+  `provider_set_review` a vérifié la provenance et `m1_ipc` les règles.
+- La régression de parcours SMB échoue avant la correction et passe après.
+  Les trois tests Python sont verts. Le recensement canonique de `.claude`
+  donne 396 fichiers et écarte le lien de répertoire local qui bloquait
+  la lecture. Le paquet versionné régénéré contient 414 sommes et 27
+  schémas. `validate.py` vérifie 3 753 liens avec 0 erreur et 0 avertissement.
+  Les preuves de recette sont dans `lifecycle-governance/run-20261121/`.
+  SHA-256 `package.log`
+  `47941754d1521b81d1ac0402e5d4e9db30dd223807515aeb9a420b997139f30d`.
+  Le paquet temporaire, mesuré à 6 249 Kio, et l’index sont retirés.
+- Revue indépendante favorable de `25d7430` pour la
+  publication Store. Les 995 fichiers versionnés correspondent aux sources
+  du conteneur. Docker mesure sa couche écrivable à 573 898 727 octets
+  avant arrêt. Le montage du registre Cargo est en lecture seule et aucun
+  volume Docker privé n’est monté. L’arrêt avec auto-retrait est confirmé
+  par un registre Docker vide pour le nom exact du conteneur. L’index
+  temporaire de cette composition est retiré. La taille de la couche
+  écrivable ne mesure pas la variation d’espace disque du poste.
+- État Git après retrait. Trois refs supprimées et vérifiées, cinq entrées
+  de worktree dont quatre auxiliaires encore à réconcilier, aucun nouveau
+  worktree créé. Les candidats produit F003 restent en attente de composition.
+  Le commit de gouvernance ne change pas le périmètre des 13 lots M2 intégrés.
+
+### F003 — Publication et résolution du bundle de tâche
+
+ROOT reprend `25d7430` pour F003 et `cc886df` comme cible du jalon. Les
+lectures indépendantes trouvent des recouvrements de fichiers dans le WIP,
+sans juger leur équivalence. Le modèle de session et SQLite ne décrivent
+actuellement aucune sélection durable tâche → bundle. L’implémentation
+relie le document résolu par le harness à la tâche et à la révision exacte
+de son affectation. Le writer valide le document, le contexte, le mandat
+de mission et la causalité de l’activation avant que la sélection soit
+visible. La requête client garde le seul identifiant de l’agent. La
+publication n’ouvre aucun slot. La sélection du rôle et de la politique
+dans leurs catalogues, l’IPC et l’admission appartiennent à leurs portes
+existantes.
+
+Banc SQLite de fixture, transactions et objets temporaires dans Docker
+Linux arm64, réseau détaché et registres Cargo en lecture seule. Aucun
+worker, modèle, outil ou connexion fournisseur. Oracle nouveau
+`queues_with_the_published_bundle_without_a_client_selector` de
+`t_f005_task_activation`. Dans `/workspace`, Rust 1.94.1,
+`cargo test --locked --offline -p unleash-store --test t_f005_task_activation queues_with_the_published_bundle_without_a_client_selector -- --exact`.
+Attendu : rouge sur la publication absente puis un bundle retenu, visible
+au serveur et utilisé par une seule mise en file, avec reçu exact au
+rejeu. Vérifier ensuite les deux binaires ciblés de contexte/affectation
+et d’idempotence, fmt, Clippy et rustdoc du Store. Preuves dans
+`f003-effective-bundle/run-20261121`. Réserver les fichiers
+`task_bundle.rs`, `task_assignment.rs`, `lib.rs` du Store et le banc
+ciblé au candidat Docker de ROOT. Le WIP du checkout est préservé.
+
+#### Résultat de la publication du bundle
+
+- Candidat `fbfdea6a9c34261ecbfe5c6cfbde732736c70a4c` sur `task/g0003-m2/f003-bundle-resolution`, avec
+  `cc886df` et `25d7430` comme parents. Arbre `2aaf793175f68e1fc0f012dfbd0cdf249cea78dd`.
+  Les 998 fichiers versionnés correspondent au conteneur qui a exécuté
+  les validations. Le Store publie le document canonique, l’index de bundle
+  et la sélection liée à la tâche, l’affectation et la session dans la même
+  transaction. Le port de mise en file retrouve la sélection depuis la
+  commande qui contient l’identifiant de l’agent. Le writer la revalide
+  avant effet et le rejeu reprend le reçu dans la lignée active.
+- Rouge du nouvel oracle sur le port absent. Après raccord,
+  `cargo test --locked --offline -p unleash-store --test t_f005_task_activation --test t_f002_004_idempotency_lineage`
+  donne 13 + 1 réussis et `cargo test --locked --offline -p unleash-protocol`
+  donne 62 réussis, zéro échec et zéro ignoré. Tests ajoutés : sélection
+  automatique, reçu de rejeu identique, refus d’un second document au même
+  état et résolution après changement de révision de session. La fixture
+  fournit encore la liaison de mission et le document choisi par le harness.
+  La publication et la résolution ne démarrent aucun travail externe.
+- `cargo fmt --all -- --check`,
+  `cargo clippy --locked --offline -p unleash-store --all-targets --all-features -- -D warnings`
+  et `RUSTDOCFLAGS="-D warnings" cargo doc --locked --offline -p unleash-store --no-deps`
+  réussissent dans Docker Linux arm64 avec init et réseau détaché.
+  Dossier régénéré et validé, 396 fichiers, 414 empreintes, 27 schémas,
+  32 documents, 3 757 liens, 0 erreur et 0 avertissement.
+  Le suivi généré passe aussi son contrôle de fraîcheur.
+- Lectures indépendantes par `/root/m1_auth` sur le contrat métier,
+  `/root/m1_integration` sur la composition puis le candidat exact
+  et `/root/m1_ipc` sur le point d’entrée à raccorder. Revue favorable
+  au périmètre Store. Le producteur complet des entrées de catalogue,
+  l’autorité du harness, la route IPC et l’admission effective restent ouverts.
+- Simulation trois voies de cinq fichiers Rust déjà modifiés dans le
+  checkout. Quatre fusions textuelles sans marqueur, un conflit dans
+  `crates/unleash-store/src/commands.rs`. Les documents en recouvrement
+  et les fichiers non suivis réclament aussi une réconciliation avant
+  intégration. La simulation ne modifie aucun fichier du checkout ni
+  son index. Le HEAD du jalon reste `cc886df`, 13 lots intégrés sur 16.
+- Preuves conservées dans `f003-effective-bundle/run-20261121/`.
+  SHA-256 tests Store `2f60968014e12fcafb175633c2bdd120b77758d953f816b70edb9978965ff286`,
+  protocole `89cc1edad0558d176edfcdc6dc53eb9676cd7aef92bec2e50376955f27e4bd2f`,
+  dossier `24da6e3bb7f174d742c3905fff42a10db306ae0db118f8ae0388e35151693c0f`.
+  Paquet documentaire temporaire, index et conteneur retirés et contrôlés.
+  Couche écrivable Docker mesurée à 930 157 599 octets avant retrait.
+  Aucun nouveau worktree.
+
+### F003 — Commande AssignTask sur le socket du daemon
+
+Candidat de départ `fbfdea6`, branche du jalon `cc886df`. ROOT réserve
+`auth.rs` et `ipc.rs` du daemon et le banc `t_f003_assign_task_ipc`;
+le montage de fixture réutilise l’activation, le contexte et le bundle
+du test Store. Le garde existant impose l’administration et la capacité
+de gestion de mission. Le Store reçoit l’acteur de session et la commande.
+Il valide la portée réelle, le bundle sélectionné et le reçu de rejeu.
+La route retourne le reçu par le chemin commun et publie les deux
+événements durables. Aucun lancement de worker ou de modèle.
+
+Le banc utilise des répertoires locaux jetables du conteneur et un vrai
+socket Unix. Il publie la préparation par les ports Store usuels,
+ferme ce Store, démarre le daemon et soumet la commande depuis un client
+authentifié. Après arrêt gracieux et démarrage sur les mêmes données,
+le rejeu retourne le même reçu et la même invocation. Le résultat attendu
+est une tâche `queued` en révision deux, un reçu et deux événements liés.
+L’affectation de mission reste une donnée de fixture. Rust 1.94.1 dans
+Docker Linux arm64, réseau détaché, registre Cargo en lecture seule.
+Commande exacte rouge puis verte dans `/workspace` :
+`cargo test --locked --offline -p unleash-daemon --test t_f003_assign_task_ipc t_f003_assign_task_queues_once_across_daemon_restart -- --exact`.
+Les contrôles du Store touchés par le partage de fixture, fmt, Clippy
+et les contrats documentaires suivent. Aucun nouveau worktree et aucun
+changement des fichiers en cours dans le checkout canonique.
+
+- Préparation Linux du banc. `gdk-3.0` manquait dans l’image de base.
+  Installer dans le conteneur Rust la liste de paquets de la CI Linux
+  et le validateur JSON Schema du dossier. Déconnecter le réseau avant
+  la reprise Cargo. Le test dépend aussi de la compilation de l’interface
+  par l’activation des dépendances de développement. Construire le renderer
+  de `fbfdea6` dans l’image locale `node:24-alpine`, avec
+  `npm install --global --ignore-scripts pnpm@10.34.9` et
+  `pnpm install --frozen-lockfile`, puis en réseau détaché
+  `pnpm run build`. Transférer uniquement `dist` vers le conteneur Rust.
+  Aucun port, serveur frontend, secret ou montage d’un compte.
+  Rejouer la suite Store locale après extraction de la fixture commune.
+
+#### Résultat et intégration du raccord IPC
+
+- Candidat `374a9cb7e0fe534a588e18c8bfa81b377a102f40`, arbre `4ca3efb99f151fcc89bca9d2b6e1fc6ea787a976`, puis intégration
+  sur `goal/g0003-m2@95fcb4a83b02019e4f547a7efee51aaa05cd178f`. L’arbre du merge est identique au
+  candidat et les 1000 fichiers versionnés correspondent aux sources
+  du conteneur avant la composition avec le travail local.
+- Le routeur rattache `AssignTask` à la gestion des missions. Sous la
+  garde commune, il passe l’acteur authentifié au Store et réutilise la
+  remise du reçu et des événements. Le banc prépare le contexte et le
+  bundle, utilise le vrai socket, redémarre le daemon sur les mêmes
+  données et relit le même reçu après avance de l’époque. `GetInvocation`
+  expose l’ID, le bundle et `queued` sans tentative. SQLite constate une
+  invocation, un reçu, deux événements causaux et la tâche en révision 2.
+- Test rouge vérifié sur la base, `InvalidArgument` pour commande
+  inconnue. Les problèmes préalables du banc ont été corrigés dans son
+  environnement. Dépendances GTK de la CI et renderer réel de `fbfdea6`
+  dans Docker, préparation et lecture SQLite de la fixture hors runtime
+  async. SHA-256 de `dist/index.html`
+  `7286b089e977d5216918234d2be06f18d57330c0f652c2a0a1ea9a9830247aa5`.
+- Dans Docker Rust 1.94.1, ARM64 et réseau détaché,
+  `cargo test --locked --offline -p unleash-daemon --test t_f003_assign_task_ipc --test t_f001_005_idempotency_and_revisions`
+  donne 2 réussis et
+  `cargo test --locked --offline -p unleash-store --test t_f005_task_activation --test t_f002_004_idempotency_lineage`
+  donne 14 réussis, zéro échec et zéro ignoré. Formatage, Clippy ciblé
+  daemon et Store, rustdoc strict des deux crates réussis. Dossier
+  complet vérifié avec JSON Schema, 396 fichiers, 414 empreintes,
+  27 schémas, 32 documents, 3757 liens, zéro erreur et avertissement.
+- Composition des fichiers en cours. Quatorze recouvrements vérifiés,
+  dont trois résolutions additives. Recompilation après application
+  des 42 sources Rust locales. Le seul test IPC F003 de ce lot repasse.
+  La fusion utilise l’arbre validé et remet les changements locaux
+  par comparaisons d’octets. L’index final est propre et le stash
+  temporaire est retiré, avec la référence antérieure de stash vérifiée.
+- Trois appuis terminés. `/root/m1_auth` pour la capacité,
+  `/root/m1_ipc` pour le montage local et `/root/m1_integration`
+  pour la revue indépendante du candidat, du parcours et de ses limites.
+  L’affectation de mission et les entrées du bundle restent fournies
+  par la fixture. Le branchement réel du harness et l’admission
+  effective restent à qualifier. M2 reste à 13 lots sur 16 intégrés.
+- Preuves dans `f003-assign-ipc/run-20261121/`. SHA-256
+  `daemon-tests.log` `256b53631cdda54eaa6f7805de370f328373a3a03e43c227bb084844d411ac13`,
+  `store-tests.log` `5dbe639a22d47414c8fbd7a42c2aff0e5ee45f353b9f675aafa01cbc07f6b922`,
+  dossier `8f2f947413603a99f7a788a6203654222d9f903943b11e745183bd6a286f79b6`,
+  composition locale `b0766c431ca6fe7fd6071835e53d2790e2d879cb61ed2a18cff1ee343f50f390`.
+
+- Clôture du lot IPC. Les six branches de la chaîne F003
+  (`f003-assign-wire`, `f003-workflow-task-activation`, `f003-assign-queue`,
+  `f003-initial-context`, `f003-bundle-resolution`, `f003-assign-ipc`)
+  sont dans l’ascendance de `95fcb4a`. Après contrôle des checkouts,
+  elles ont été retirées par `git branch -d`. Six absences confirmées
+  par `git show-ref --verify --quiet`. Les commits restent accessibles
+  dans l’historique du jalon.
+- Les deux conteneurs sont absents du registre. La couche écrivable
+  du conteneur Rust mesurait 3 542 955 675 octets avant retrait.
+  Paquet de validation, index et composition temporaires retirés.
+  Aucun worktree propre à ce lot. Les quatre entrées héritées gardent
+  leurs actions de réconciliation. Vue de suivi à jour.
+
+### 2026-11-21 14:24 CET — reprise après le raccord IPC
+
+- `/root/m1_ipc` a retrouvé le port d’activation et le lien causal exigé
+  par `AssignTask`. Aucun appel produit du port n’a été trouvé dans la
+  recherche du daemon et du harness sur `95fcb4a`.
+- `/root/m1_auth` a vérifié le contrat d’affectation de mission et ses
+  lectures Store. La seule insertion trouvée dans le périmètre examiné
+  provient de la fixture. Le producteur d’affectation reste à raccorder.
+- `/root/m1_integration` a confirmé sur ce SHA que F011 sait attester
+  l’observation historique. La disposition du contrôle et des ressources
+  reste à qualifier après cette observation.
+- Les trois lectures sont terminées. ROOT prend le raccord F003.
+  L’étape suivante part des faits persistés du run et de l’affectation
+  pour activer la tâche et sélectionner le bundle exact. La preuve
+  attendue est une invocation de ce parcours admise une seule fois par
+  le tour existant, avec l’éligibilité et le plan budgétaire applicables.
+  Aucun test produit supplémentaire exécuté pendant ces lectures.
+  M2 reste à 13 lots intégrés sur 16.
+
+### 2026-11-21 14:50 CET — affectation initiale F003
+
+- ROOT a construit le port interne pour un agent N d’une mission à
+  propriétaire humain. Il part d’une tâche prête et d’une préparation
+  de rôle de portée projet ou globale. Le writer revalide le propriétaire,
+  les révisions, le scope et la référence du rôle publié. L’agent, sa
+  session, l’affectation active, la référence au document de rôle,
+  `AgentCreated` et le reçu s’engagent ensemble. Une coupure avant commit
+  laisse zéro ligne de ces écritures. La réouverture rend le même reçu.
+- `/root/m1_auth` (01a1eef5-0936-70e1-a206-03a8e4f4e108) a identifié
+  les références de registre et de scope. `/root/m1_ipc`
+  (01a1eeef-1933-7643-93c9-0e1c6bc9a00d) a confirmé le circuit du reçu et
+  l’absence de la route publique `CreateAgent`. `/root/m1_integration`
+  (01a1ef06-1fb2-7e11-accd-3629f7e8db56), distinct de l’implémenteur,
+  a accepté le candidat au regard de l’atomicité, de la conservation du
+  rôle, du rejeu et du banc IPC. Les trois appuis ROOT sont terminés.
+- Le premier essai `cargo test --locked --offline -p unleash-store --test t_f003_mission_agent`
+  échoue à compiler avec E0432 et E0599 sur le type et le port absents.
+  Dans Docker Linux ARM64, Rust 1.94.1, réseau détaché avant les tests,
+  `cargo test --locked --offline -p unleash-store --test t_f003_mission_agent --test t_f003_agent_session --test t_f005_task_activation`
+  passe 18 tests. `cargo test --locked --offline -p unleash-daemon --test t_f003_assign_task_ipc --test t_f003_agent_read_ipc`
+  passe 3 tests. Zéro échec et zéro ignoré dans ces sélections.
+- `cargo fmt --all -- --check` et
+  `cargo clippy --locked --offline -p unleash-store -p unleash-daemon --lib --test t_f003_mission_agent --test t_f003_agent_session --test t_f005_task_activation --test t_f003_assign_task_ipc --test t_f003_agent_read_ipc --all-features -- -D warnings`
+  passent. `RUSTDOCFLAGS='-D warnings' cargo doc --locked --offline -p unleash-store -p unleash-daemon --no-deps`
+  passe. Le dossier du candidat compte 396 fichiers inventoriés,
+  414 empreintes, 27 schémas, 32 documents, 3757 liens vérifiés, zéro
+  erreur et zéro avertissement avec `validate.py` et JSON Schema.
+- Candidat `0e9990e4823b3ec20a8afd254da7c503639f7b8b`. Les 1002 fichiers
+  versionnés concordent avec les sources testées. La fusion
+  `1312aef4c0f6ab1e0988c7c5ab4e9fd259dac81b` a le même arbre
+  `87351ebbc510a0be9649f33318b6dcaa92728f9c`. La composition de 38 sources
+  locales, dont dix non suivies nécessaires à la compilation, passe les
+  trois essais de `t_f003_mission_agent` et `t_f003_assign_task_ipc` sur
+  le socket réel. La première copie partielle avait omis ces modules
+  et échoué avec E0583. Deux recouvrements de code ont été résolus en
+  conservant les deux ajouts, 44 chemins modifiés et dix sources non
+  suivies ont été vérifiés à l’octet. Le stash de composition a été retiré
+  après remise des fichiers et le stash précédent est conservé. La branche
+  de tâche est supprimée et sa référence est absente.
+- SHA-256 du rouge
+  `813ca3b900d7032e1f79913bdf1f6e82b32b96bf00f789e18f83afc0a020ff5d`,
+  des gates
+  `0b3c60d1f2a7faca4aabc65bc8bdf9191734ee3ddfc070c6c629943cdedfda2a`,
+  du dossier
+  `8f2f947413603a99f7a788a6203654222d9f903943b11e745183bd6a286f79b6`
+  et de la composition
+  `f36057a18a6a8c4cec70896acc7cead9b5c2a50652ef8f773dc3b215f7b0f7cb`.
+- L’activation et la publication du rôle restent préparées par les
+  fixtures. La preuve acquise porte sur l’affectation écrite par le
+  Store jusqu’à sa consommation dans `AssignTask`. La résolution
+  des bindings et scopes du run, le raccord public et l’admission de
+  l’invocation restent à qualifier. M2 reste à 13 lots intégrés sur 16.
+- Clôture du lot. Les deux conteneurs de test sont absents. La couche
+  écrivable du conteneur Rust était de 3 509 958 508 octets avant retrait.
+  Le dossier temporaire de ce lot a été retiré après revue et intégration,
+  soit 548 fichiers et 7 177 150 octets logiques. Le contrôle Git a exclu
+  tout fichier suivi ou worktree à cet emplacement. Les quatre entrées
+  de worktrees héritées gardent leurs actions de réconciliation.
+- Après retrait, le dossier du checkout restauré et régénéré passe
+  `uv run --offline --with jsonschema python -B tools/design-package/validate.py .`
+  avec 493 empreintes, 3798 liens, zéro erreur et zéro avertissement.
+  `current_state.py . --check` et le contrôle du diff de suivi passent.
+
+### 2026-11-21 15:20 CET — plan effectif du run et activation F003
+
+- Le port interne de `CreateRun` résout les slots fixes depuis les
+  versions exactes publiées de portée globale ou projet. Il lit le
+  document de scopes retenu par la révision exacte de la mission. Le run
+  `prepared`, le manifeste référencé par son digest, la définition,
+  le rôle, les skills et contrats, `RunCreated` et le reçu s’engagent
+  dans la même transaction. Les slots tardifs restent `unbound`.
+  L’activation d’une tâche vérifie le scope, sa révision et le contrat
+  épinglés pour ce nœud. La relecture confirme le même reçu et les mêmes
+  octets après réouverture. Le périmètre de ces essais utilise une
+  publication de registre et de mandat en fixture.
+- Appuis ROOT en lecture seule. `/root/m1_auth`
+  (01a1eef5-0936-70e1-a206-03a8e4f4e108) a vérifié les autorités sur
+  les liaisons, leur format restant à préciser dans les sources lues.
+  `/root/m1_ipc` (01a1eeef-1933-7643-93c9-0e1c6bc9a00d) a vérifié
+  l’identité durable des activations et la progression encore ouverte.
+  `/root/m1_integration` (01a1ef06-1fb2-7e11-accd-3629f7e8db56) a
+  accepté le candidat après revue. Son retour a conduit à vérifier les
+  octets après réouverture et à contrôler lignée et époque avant
+  attribution du pin de préparation. L’amendement est revu. Le banc
+  ne force pas un changement d’époque concurrent. Les appuis ont terminé.
+- Le premier rouge de
+  `cargo test --locked --offline -p unleash-store --test t_f005_run_plan`
+  porte E0599 pour le port manquant. Le test
+  `cargo test --locked --offline -p unleash-store --test t_f005_run_plan t_f005_activation_uses_the_scope_and_contract_pinned_to_its_slot -- --exact`
+  échoue ensuite sur l’acceptation d’une autre révision de scope avant
+  le raccord du manifeste. Après raccord, il refuse un scope ou un
+  contrat différent, puis crée une tâche `ready` avec les coordonnées
+  épinglées. Le writer interne place le run en `running` dans ce test.
+- Docker Linux ARM64 et Rust 1.94.1, réseau détaché pendant les essais.
+  `cargo test --locked --offline -p unleash-store --test t_f005_run_plan --test t_f005_task_activation --test t_f003_mission_agent --test t_f003_agent_session`
+  donne 22 réussites, zéro échec et zéro ignoré.
+  `cargo fmt --all -- --check`,
+  `cargo clippy --locked --offline -p unleash-store --lib --test t_f005_run_plan --test t_f005_task_activation --test t_f003_mission_agent --test t_f003_agent_session --all-features -- -D warnings`,
+  `RUSTDOCFLAGS='-D warnings' cargo doc --locked --offline -p unleash-store --no-deps`
+  et `cargo check --locked --offline -p unleash-daemon --lib` passent.
+  Dossier candidat validé avec JSON Schema, 414 empreintes, 396 fichiers
+  inventoriés, 3757 liens, zéro erreur et zéro avertissement.
+- Candidat `7ff86b533a18b9acb090b2ad8cfe85723a677875`. Les 1005 fichiers
+  versionnés concordent avec le conteneur testé. Fusion
+  `86b37266e0265000cf4d42a6de5db09149828bbc` de même arbre
+  `3ff0f5e23a9978166bc13fe7aa13d0bf036d5411`. Les 38 sources locales
+  composées passent `cargo test --locked --offline -p unleash-store --test t_f005_run_plan --test t_f005_task_activation`
+  (17 réussites, zéro échec ou ignoré) et le même `cargo check` du daemon.
+  Sur 48 chemins modifiés avant fusion, 44 sont comparés à l’octet,
+  deux sources composées et deux fichiers générés recalculés. Dix
+  sources non suivies vérifiées à l’octet. Le stash temporaire a été
+  retiré après restauration, le précédent conservé. La branche
+  de tâche a été retirée et sa référence est absente.
+- SHA-256 du rouge de compilation
+  `c2d724f315c660fc7e237a1eff0b84477511958262edc73d3d2023f914f64692`,
+  du rouge d’activation
+  `c49921428e8054178665e16ea119d4a3b7d042f5b17c24856ebf1dc90cd222d5`,
+  des gates
+  `ed11f75c711e2594cb730d2fa00259bc2da99612798a2a239c19e80133d2937a`,
+  de la composition
+  `edb8b3d9cb6449e6293d1d1f3d0218938d90f76c26cc0c14bd3cd21121d37f0b`,
+  et du dossier
+  `8f2f947413603a99f7a788a6203654222d9f903943b11e745183bd6a286f79b6`.
+- Restent à raccorder le mandat publié depuis le parcours produit,
+  l’IPC `CreateRun`, le démarrage avec budgets, le producteur qui
+  décide de la tâche prête et la liaison des slots tardifs. Ce lot
+  équipe la chaîne F003, M2 reste à 13 lots intégrés sur 16.
+- Le conteneur du lot est retiré. Sa couche écrivable mesurait
+  826 350 545 octets avant retrait. La copie de validation, les
+  instantanés de composition et les sorties brutes sont retirés après
+  acceptation, soit 552 fichiers et 7 094 256 octets logiques. Le
+  contrôle n’a trouvé ni fichier suivi ni worktree dans le dossier de
+  preuves retiré. Les quatre entrées héritées restent à réconcilier.
+- Le dossier du checkout restauré passe
+  `uv run --offline --with jsonschema python -B tools/design-package/validate.py .`
+  avec 493 empreintes, 3798 liens, zéro erreur et zéro avertissement.
+  Le contrôle de fraîcheur de la vue et le contrôle du diff de suivi
+  passent. Les absences du conteneur, du dossier et de la branche sont
+  confirmées.
+
+### 2026-11-21 15:45 CET — préparation et lecture du run sur IPC
+
+- Le daemon expose `CreateRun` pour une source `workflow_version`
+  opérationnelle et `GetRun` pour le projet demandé. Le premier appelle
+  le writer de préparation avec le mandat publié à la révision courante.
+  Il résout une publication unique au digest demandé, puis vérifie
+  l’identifiant logique et la version dans les octets de la définition.
+  Le digest du reçu porte l’enveloppe publique. Le second lit les
+  coordonnées, l’état et le plan retenu, avec le watermark de la même
+  transaction de lecture.
+- Appuis ROOT en lecture seule sur les références durables et la remise
+  IPC. `/root/m1_auth` (01a1eef5-0936-70e1-a206-03a8e4f4e108) a
+  confirmé la clé opaque de version et la nécessité de vérifier la
+  définition. `/root/m1_ipc` (01a1eeef-1933-7643-93c9-0e1c6bc9a00d)
+  a confirmé le circuit du reçu, des événements et du watermark.
+  `/root/m1_integration` (01a1ef06-1fb2-7e11-accd-3629f7e8db56)
+  a accepté le candidat après revue du writer, de la projection et de
+  l’essai de redémarrage. Les trois appuis ont terminé.
+- Le rouge de
+  `cargo test --locked --offline -p unleash-daemon --test t_f005_create_run_ipc t_f005_creates_one_prepared_run_and_replays_its_wire_receipt -- --exact`
+  obtient `InvalidArgument` pour commande non supportée sur le socket.
+  Le vert refuse une version différente avec le même digest, retourne
+  le reçu `Completed`, puis retrouve la même projection et le même
+  reçu sous une époque suivante du daemon. Une nouvelle connexion
+  obtient `IdempotencyConflict` avec la même clé et une intention
+  différente. SQLite contient un run `prepared`, un reçu, un événement
+  `RunCreated` et zéro invocation pour ce run.
+- En Docker Linux ARM64, Rust 1.94.1 et réseau détaché,
+  `cargo test --locked --offline -p unleash-daemon --test t_f005_create_run_ipc --test t_f003_assign_task_ipc`
+  donne deux réussites, et
+  `cargo test --locked --offline -p unleash-store --test t_f005_run_plan --test t_f005_task_activation`
+  en donne 17. Zéro échec et zéro ignoré. Formatage
+  `cargo fmt --all -- --check`, Clippy strict pour les bibliothèques
+  daemon/Store/protocole et les quatre bancs en `--all-features`, et
+  `RUSTDOCFLAGS='-D warnings' cargo doc --locked --offline -p unleash-daemon -p unleash-store -p unleash-protocol --no-deps`
+  passent. Le dossier du candidat passe `validate.py` avec JSON Schema,
+  zéro erreur et zéro avertissement. Les formes `CreateRun` et
+  `GetRun` documentées ont chacune un essai admis et un refus de forme.
+- Candidat `b5cb9332de0037e4719813c740e4be801e2c0631`. Les 1009 fichiers
+  versionnés concordent avec le conteneur testé. Fusion
+  `f633ee806f77220ecd8a021a4e1345de37c60d2c` de même arbre
+  `fe51f999b8a1c6c7984524b84c98dc55fc2bf843`. Les 19 tests repassent
+  dans la composition avec 38 sources locales et deux schémas composés.
+  La liste des profils et la lecture du run sont conservées dans les
+  deux recouvrements résolus. Au total 41 des 48 chemins modifiés et
+  dix sources non suivies restent identiques à l’octet, cinq fichiers
+  recouverts sont composés et deux fichiers générés recalculés. Le stash
+  temporaire est retiré, le précédent conservé. La branche de tâche
+  est retirée et sa référence est absente.
+- SHA-256 du rouge
+  `2afee7f713f670d1bb87c7d59f074354730053543a3a4731fe2ef0be77e8942b`,
+  du vert `49156ad4966ab127c30db0cf84d66643b0a280da7fda7ee75f548748c196d108`,
+  des contrôles `e6837fb33d9f0d51db4ee7f225ac07a39018ec4b5d4e908018da5831a283757a`,
+  de la composition `016156763ab8dd2d91a2c12853d3fb90be0bc6ec6a374c5e6a96073ff8225ae5`
+  et du dossier `9d2654d2037dd715507628a98dc645924f465969377270d060fa08c96149b3b0`.
+- Les publications de la définition, du registre et du mandat restent
+  des préparations de fixture. Restent à raccorder leur production,
+  `StartRun`, les budgets, la progression du run, les slots tardifs,
+  la source automation, `CreateAgent` public et la première admission.
+  M2 reste à 13 lots intégrés sur 16.
+- Les conteneurs Rust et renderer ont été retirés après usage. La couche
+  écrivable Rust mesurait 3 515 572 895 octets avant retrait. Le dossier
+  temporaire du lot est retiré après revue, soit 570 fichiers et
+  7 552 365 octets logiques. Aucun chemin suivi ni worktree n’a été
+  trouvé dans ce dossier. Les quatre entrées de worktrees héritées
+  gardent leurs actions de réconciliation.
+- Le checkout restauré passe
+  `uv run --offline --with jsonschema python -B tools/design-package/validate.py .`
+  avec 493 empreintes, 3798 liens, zéro erreur et zéro avertissement.
+  La vue et le diff du suivi passent. Les absences de la branche, des
+  conteneurs et du dossier temporaire sont confirmées.
+- L’appui complémentaire sur le démarrage a signalé la règle de
+  routage Codex1 et n’a pas exécuté sa lecture. ROOT a vérifié que les
+  réservations monétaires existantes sont attribuées à une action,
+  avec requête bornée, tarif et comptes global/projet/fournisseur. Le
+  travail suivant doit relier les premières réservations de `StartRun`
+  à ces faits durables et à la décision de progression.
+
+### 2026-11-21 — Publication de la portée initiale d’une mission
+
+- Candidat ROOT `ca179973bacc5235d458aad8cacd3cc567ac1b19`, arbre `780a0569c96758682a5023df8b5dbecf2fee876c`, parent `f633ee8`, conservé sur `task/g0003-m2/f004-mission-mandate`. L’opération existante `AssignMission` publie la portée du projet à sa révision exacte. Le banc `AssignMission → CreateRun → GetRun` crée sa mission par IPC, refuse une révision périmée, lit le run préparé, puis retrouve les mêmes reçus et le plan après redémarrage. La définition et le registre sont préchargés dans le banc.
+- Avant le correctif, le test exact `cargo test --locked --offline -p unleash-daemon --test t_f005_create_run_ipc t_f005_creates_one_prepared_run_and_replays_its_wire_receipt -- --exact` obtient un refus de forme sur `scopes`. En Docker Linux ARM64 avec Rust 1.94.1 et réseau détaché, les deux bancs IPC `t_f005_create_run_ipc` et `t_f003_assign_task_ipc` et les deux bancs Store `t_f005_run_plan` et `t_f005_task_activation` passent, soit 19 réussis, zéro échec et zéro ignoré. `cargo fmt --all -- --check`, Clippy strict pour les trois bibliothèques et les quatre bancs, puis rustdoc strict passent sur ce candidat. `validate.py` avec JSON Schema donne 0 erreur et 0 avertissement. Les 1011 fichiers du candidat concordent avec le conteneur testé.
+- Preuves sous `.claude/evidence/g0003-m2/f004-mandate/run-20261121`. SHA-256 du rouge `616545cc5ad32728544b11435e00742e23c9e3363e3b4266a67d12ed5daa353b`, des contrôles Rust `8e5216450f94f750b6f556081ce4e3a5773aec057786acc00d5cd10d2aea2d1f`, du dossier `6a9e9aa9b660b2cfe2c39654e592ff3abb05fe4dfb84ab8f0e75b7c7b6256046`.
+- Revue indépendante confiée à un vérificateur terminal Codex1, Sol 6.2 max, sous mandat ROOT. Lecture seule du diff exact, de ses assertions et des quatre preuves nommées dans le mandat. Attendu GO/HOLD sur contrat, transaction et reprise. Pas d’autre checkout ni de rejeu de tests. ROOT garde le raccord au jalon et la clôture des ressources après le dernier consommateur.
+- `gh run list --branch dev --limit 1 --json headSha,status,conclusion` renvoie encore HTTP 404. La publication connue de M1 reste `8598866` et sa CI non vérifiée. M2 reste à 13 lots intégrés sur 16.
+
+
+- Vérificateur Codex1 `01a1fea7-63ae-79c0-a27f-e6a01d67b0cd`, parent de mandat ROOT. Après `turn.started`, sa session est sortie au code 1 sur `You’ve hit your usage limit`. Aucun verdict ni revue indépendante exploitable. La branche de tâche reste disponible. Reprendre la revue par le propriétaire prévu après rétablissement vérifié et réutiliser les preuves du SHA exact si leurs entrées concordent.
+- La composition des 28 sources locales suivies et des 10 sources non suivies de compilation avec ce candidat repasse les quatre sélections Docker, soit 19 réussis, zéro échec et zéro ignoré. SHA-256 `6828f9492ac053aaf24f2e011227ed2a4eefc856ae1619f113ba54a591645fad`. Les trois recouvrements Rust se composent automatiquement. Les 48 chemins suivis en cours et les 10 sources non suivies sont identiques au relevé avant cette mise à jour du suivi. Le schéma accepte trois formes dont l’appel historique sans scope et refuse les quatre formes invalides prévues.
+- Conteneurs Rust et renderer retirés et absences constatées. Couche écrivable Rust mesurée à 3 518 108 246 octets avant retrait. Les copies de vérification, l’index séparé et les sorties intermédiaires ont été retirés, soit 546 fichiers et 7 586 148 octets logiques. Les sorties utiles du candidat restent dans `.claude/evidence/g0003-m2/f004-mandate/run-20261121` jusqu’à la revue. Aucun nouveau worktree. Les quatre entrées héritées restent en réconciliation.
+- ROOT conserve le parcours critique `StartRun`, budgets, tâche prête et première admission. La qualification F011 et F012 ainsi que la clôture M1 continuent dans leurs périmètres distincts. Les nouveaux tests du mandat font avancer la préparation du parcours F003. Le compteur M2 reste 13/16.
+
+### 2026-11-21 — StartRun et première tâche du plan retenu
+
+- ROOT, candidat `8dc8dd9ff22b81b2ac71b82ad498c4508e7e6661`, arbre `2055001d16a30b5b246956e2865053c0f5cd1674`, branche `task/g0003-m2/f005-start-run` issue de `ca179973bacc5235d458aad8cacd3cc567ac1b19`. `StartRun` vérifie la révision du run, le mandat et les portées projet sous le même projet actif. Il lit la définition et le binding épinglés. L’entrée de type tâche, éventuellement en tête de séquence, retient le contrat exact du skill d’entrée. Les versions dépréciées restent utilisables sur ce run déjà préparé lorsqu’elles restent référencées. Le writer redemande les états et références applicables dans sa transaction.
+- L’activation initiale utilise le premier rang du budget d’activations et les durées du plan. Le run `running`, le step et la tâche `ready`, les deux échéances, `RunStarted`, `NodeActivated`, l’outbox et le reçu s’engagent ensemble. L’échéance du step est bornée par celle du run. Le port `StartRun` utilise la transition pure du domaine et le writer d’activation existant. Les réservations monétaires s’appliquent à une action et une requête tarifée exactes. Le premier démarrage écrit zéro action.
+- Test d’abord, `cargo test --locked --offline -p unleash-daemon --test t_f005_create_run_ipc start_run::` échoue sur le socle où `StartRun` est inconnu, deux cas rouges. La vérification `start_run::uses_the_same_retained_plan_after_its_versions_are_deprecated -- --exact` échoue ensuite sur la disponibilité de la version avant correction. Le vert vérifie les mêmes reçu et plan après redémarrage, le refus d’une portée projet périmée, la coupure C1 avec reprise du même ordre, et le démarrage depuis les versions dépréciées déjà épinglées.
+- Sous Docker ARM64 Rust 1.94.1, réseau détaché, `cargo test --locked --offline -p unleash-daemon --test t_f005_create_run_ipc --test t_f003_assign_task_ipc` donne 6 réussis. `cargo test --locked --offline -p unleash-store --test t_f005_run_plan --test t_f005_task_activation` donne 17 réussis. Zéro échec et zéro ignoré. Quatre fixtures Store distinguent leur transition de mise en place de la commande IPC. Les deux bancs F018 concernés par cette modification de fixture sont compilés avec `--no-run`. `cargo fmt --all -- --check`, Clippy strict des trois bibliothèques et des six cibles de test avec `--all-features`, et rustdoc strict réussissent. Dossier à 0 erreur et 0 avertissement, une forme `StartRun` admise et deux refusées par le schéma.
+- Les 1013 fichiers du candidat sont identiques à ceux du conteneur testé. Les 23 essais repassent sur la composition de 28 sources locales suivies et 10 non suivies. Les quatre recouvrements de code se composent automatiquement. Les 48 chemins suivis en cours et 10 sources non suivies correspondent aux empreintes avant actualisation du suivi.
+- Preuves dans `.claude/evidence/g0003-m2/f005-start/run-20261121`. SHA-256 du rouge initial `0d8060cc3752b2006b8caa4090d41fbfb2049b8e397b30a17c81625b33f01a61`, du rouge de dépréciation `ca8e178f561bcf30aaed7d76f55ce3ba3acb17ddd8a0768b448cd1108553dad8`, des gates Rust `852326c24ee42920548d442a6e092e998373a8b2b5ef44a6592e3fbae82e500f`, de la composition `728b62e64d825ac94c431ff8becbe715d30389f02c7fe12e1e96d925daa2b8bf` et du dossier `6a9e9aa9b660b2cfe2c39654e592ff3abb05fe4dfb84ab8f0e75b7c7b6256046`.
+- Les deux conteneurs et 559 copies ou sorties intermédiaires, soit 7 799 634 octets logiques, sont retirés. Couche écrivable Rust de 3 600 536 095 octets avant retrait. La branche et les preuves nécessaires restent disponibles pour la revue. Aucun nouveau worktree. Intégration en attente de la revue indépendante des candidats `ca17997` puis `8dc8dd9`, après rétablissement vérifié du quota Codex1.
+- Prochaine preuve : utiliser le `NodeActivated` durable pour publier le contexte initial et l’`ExecutionBundle` de la tâche avec les versions exactes, rattacher `CreateAgent` public puis exercer `AssignTask` et le premier tour d’admission. Consommation des échéances et progression complète relèvent du reducer général. Le jalon M2 reste à 13 lots intégrés sur 16.
+
+### 2026-11-21 — Création IPC de l’agent depuis la première tâche
+
+- ROOT, `task/g0003-m2/f003-create-agent-ipc` à `75fe91de1c839030cd61d5600c2192ae5cdc81a5`, arbre `91f14bcc2347fdf0b2bde05c8f2dc62319e8ca24`, parent `8dc8dd9ff22b81b2ac71b82ad498c4508e7e6661`. L’opérateur obtient le `task_id` dans `NodeActivated` et appelle `CreateAgent` avec les identités et révisions de mission et de tâche. Le daemon résout le rôle et la portée depuis le plan retenu du run. Le writer relit le mandat, la tâche, la version et le binding avant d’engager l’identité N, sa session primaire, son affectation et le reçu ensemble. Ce parcours traite les missions à propriétaire humain et les portées projet.
+- Le rouge `cargo test --locked --offline -p unleash-daemon --test t_f005_create_run_ipc create_agent::` donne deux échecs parce que `CreateAgent` est inconnu du socle. Le vert suit `AssignMission → CreateRun → StartRun → CreateAgent → GetAgent` sur le socket réel puis redémarre le daemon. Même reçu et même session, rôle exact issu du plan, une affectation et zéro invocation pour cet agent. Une tâche périmée et un rôle explicite dans le payload sont refusés sans identité créée. Un rejeu avec intention modifiée produit `IdempotencyConflict`.
+- Docker Linux ARM64, Rust 1.94.1, réseau détaché. `cargo test --locked --offline -p unleash-daemon --test t_f005_create_run_ipc --test t_f003_assign_task_ipc` donne 8 réussis. `cargo test --locked --offline -p unleash-store --test t_f003_mission_agent --test t_f005_run_plan --test t_f005_task_activation` donne 20 réussis. Zéro échec et zéro ignoré. Formatage global, Clippy strict des bibliothèques daemon et Store et des cinq bancs avec `--all-features`, puis rustdoc strict passent. Le paquet documentaire donne 0 erreur et 0 avertissement. Le schéma admet une forme et en refuse quatre.
+- Le contrôle a détecté un fichier incomplet dans la capture provisoire `5687b894ae650bb1b5cce04f676849e8082e0dde`. La capture a été reprise après la fin des écritures. Les 1015 fichiers versionnés de `75fe91d` correspondent aux octets du conteneur vérifié. Les 28 essais repassent avec 28 sources locales suivies et 10 non suivies. Les 48 chemins suivis en cours et les 10 sources non suivies sont identiques au relevé avant actualisation du suivi.
+- Preuves dans `.claude/evidence/g0003-m2/f003-agent-ipc/run-20261121`. SHA-256 du rouge `92d8912b3c7b034f7e444113621529c44dd299930a580d33901687d8e0628237`, des gates Rust `813ced8d303cf59286157bc862d95490ddfa87b4c1b82b49c818a4afd7c91ed6`, de la composition `68089228e947ed93dddfed3940ed10d3d54cd1aa9061768c2d4ce605408da790` et du dossier `6a9e9aa9b660b2cfe2c39654e592ff3abb05fe4dfb84ab8f0e75b7c7b6256046`.
+- Les deux conteneurs sont retirés et leurs absences vérifiées. Couche écrivable Rust de 3 579 463 741 octets avant retrait. Retrait de 564 copies et sorties intermédiaires, soit 7 860 086 octets logiques. Cinq entrées de worktrees au registre et aucun nouveau worktree. La branche et les preuves restent disponibles pour la revue indépendante après rétablissement vérifié du quota Codex1. Les trois diffs superposés pourront être examinés à partir du même socle et des preuves existantes.
+- Le prochain raccord utilise le `NodeActivated`, l’affectation de rôle et la session primaire comme entrées du contexte et de l’`ExecutionBundle`. Il reste à déterminer le profil et la politique applicables selon F012 et à qualifier `AssignTask` puis l’admission effective sur ce parcours. La présence de `model_selection_bindings_json` dans `settings` est confirmée. La création de réglages écrit encore `[]` et le resolver reste à raccorder. M2 reste à 13 lots intégrés sur 16.
+
+### 2026-11-21 — Mise en file de la première tâche de StartRun
+
+- ROOT, candidat `ab318fc3f64ef46911870b8f3116df522c72eb35`, arbre `32ba7fdec091891fe48a7b034c35f34e4b966d0d`, branche `task/g0003-m2/f003-run-entry-assignment` issue de `75fe91de1c839030cd61d5600c2192ae5cdc81a5`. L’affectation reconnaît `NodeActivated` et `RunStarted` issus du même reçu, du même run et de la même révision. Le contrôle reprend le flux, la définition et le plan retenu. Le chemin du port `ActivateWorkflowTask` garde son reçu propre.
+- Pour la tâche initiale, le bundle porte la référence et le digest de la version configurée du profil. Le Store recoupe le reçu F012, les objets vivants et la portée dans la lignée courante. Il conserve l’objet de configuration avec les références du bundle et du contexte sur l’invocation. Ce contrôle établit la configuration retenue. Les observations du fournisseur et l’admission gardent leurs propres preuves.
+- Test d’abord, `cargo test --locked --offline -p unleash-daemon --lib start_assignment_tests::` donne deux échecs sur le parent. La publication de bundle ne trouve pas de lien causal valide pour la première tâche réellement produite par `StartRun`. Après la correction, les deux tests passent. Le banc configure un profil par `SetProviderProfile`, publie un contexte et un bundle via les ports internes existants, puis publie la v2. La mise en file IPC conserve la v1 retenue, une seule invocation et le même reçu après redémarrage. Un digest de profil divergent laisse zéro bundle et zéro invocation.
+- L’essai de scheduler part de cette invocation réelle. Il constate une file sans réservation avant observation. Le banc apporte ensuite une observation synthétique explicitement identifiée. Le scheduler et le writer engagent un seul slot et le tour suivant conserve cette seule réservation. La preuve porte sur la composition et l’admission transactionnelle. Le contexte, le calcul de politique et l’observation sont préparés par le banc. L’exécuteur du worker reste à qualifier sur ce chemin.
+- Docker Linux ARM64, Rust 1.94.1, réseau détaché. 2 réussis sur la sélection unitaire ci-dessus, 8 avec `cargo test --locked --offline -p unleash-daemon --test t_f005_create_run_ipc --test t_f003_assign_task_ipc`, puis 20 avec `cargo test --locked --offline -p unleash-store --test t_f003_mission_agent --test t_f005_run_plan --test t_f005_task_activation`. Zéro échec et zéro ignoré sur ces sélections. Formatage global, Clippy strict des bibliothèques daemon et Store et des cinq bancs avec `--all-features`, rustdoc strict et dossier à 0 erreur et 0 avertissement.
+- Les 1016 fichiers du candidat correspondent aux octets vérifiés dans le conteneur. Les 30 essais repassent en composition avec 28 sources locales suivies et 10 non suivies. Les 48 chemins suivis en cours et 10 sources non suivies correspondent à la capture avant actualisation du suivi. Preuves dans `.claude/evidence/g0003-m2/f003-bundle/run-20261121`, SHA-256 du rouge `8e00cbf0ab06d178cdcb1e8380bb3f1eb68f527f5a3e60e1d03a8297c683daee`, du vert `ab8c2f62497b4d6ed306b528c86e971462010f9a666e61cb413587206c1fc2c8`, des gates `294261e1d6f34e9300d5db4633744933c7c86eb9b79b7c63886039742d0fc9bf`, de la composition `277e5b03041aa2f5440beec9b1465bad31b8c3cf8d87bec9b2dccb463f771806` et du dossier `6a9e9aa9b660b2cfe2c39654e592ff3abb05fe4dfb84ab8f0e75b7c7b6256046`.
+- Les deux conteneurs sont retirés et leurs absences vérifiées. Couche écrivable Rust de 3630965659 octets avant retrait. Les copies et sorties de préparation retirées représentent 567 fichiers et 7908081 octets logiques. Les preuves utiles et les branches de la série restent pour la revue indépendante Codex1. Aucun nouveau worktree.
+- Prochaine preuve ROOT sur le même chemin : résoudre la préférence modèle et les restrictions effectives, publier le contexte et le bundle depuis le daemon, puis produire l’observation d’admissibilité à partir de ces faits. La recherche des appels directs à `record_admission_eligibility` dans le daemon a retrouvé le producteur de probe F012. Le producteur de cette observation pour les invocations de tâche reste à raccorder. M2 reste à 13 lots intégrés sur 16.
+
+### 2026-11-21 — Portée du mandat et budget d’activations de StartRun intégrés
+
+- ROOT a composé `ca17997`, `8dc8dd9` et le correctif `9524126db02978cf4e3c5a79b2189a06f93a87e4` dans `8ea500d739d11141a733653f7da82814d9305dba` sur `goal/g0003-m2`. L’arbre intégré est `90b063587954ad56ed3ab5f5a151161d6660d00d`. REQ-ORCH-003 et REQ-WF-001/004/009 couvrent la portée, le démarrage du plan retenu et le débit des activations du parcours actuel.
+- Le banc IPC T-F005-004 a reproduit une séquence et sa première tâche acceptées sous un plafond de 1. Le writer V020 débite les deux activations dans la transaction du démarrage. Le plafond de 1 rend `BudgetExceeded/BUDGET_EXHAUSTED` et laisse le run préparé. Le plafond de 2 permet le démarrage et retrouve le débit après rejeu. La tâche suivante débite une unité. Une coupure avant commit restaure le compteur et un rejeu rend le même reçu. La migration éprouvée V019→V020 garde l’historique et refuse une nouvelle activation si le budget est inconnu.
+- Les vérificateurs, niveau `strong`, `gpt-6.1-sol` effort `high`, ont travaillé sur le checkout canonique en lecture seule. Parent `01a1ff0e-1688-78b2-8400-dc5d56cae11b`. Standards `/root/m2_start_standards`, UUID `01a1ffc2-16e9-7180-89f6-593f853295f1`, a accepté les identifiants de test corrigés. Spec `/root/m2_start_spec`, UUID `01a1ffc2-4803-7121-9a13-72641336bf39`, a accepté le refus des activations sans budget établi. Les deux ont examiné les rouges, les assertions et les sorties ciblées. Verdict GO sur `9524126` pour le périmètre retenu.
+- Docker Linux ARM64, Rust 1.94.1, réseau détaché. `cargo test --locked --offline -p unleash-daemon --test t_f005_create_run_ipc --test t_f003_assign_task_ipc` donne 7 réussites. `cargo test --locked --offline -p unleash-store --test t_f005_run_plan --test t_f005_task_activation --test t_f002_005_migrations` en donne 23. Les 30 réussites sont reproduites sur la composition `f71d9fb81d652b0de31bd2930f4c69d5ac84c04f`, zéro échec et zéro ignoré. Formatage, Clippy strict des bibliothèques concernées et des cinq bancs, rustdoc strict et validation du dossier passent. 1014 fichiers correspondent au candidat testé. Le validateur donne zéro erreur et zéro avertissement sur les 414 empreintes du candidat et les 493 du checkout composé.
+- Le merge a isolé sept chemins locaux recouverts. Les 53 chemins de la composition sont vérifiés à l’octet après fusion. Les manifestes générés reprennent les autres modifications locales. Le stash temporaire a été retiré après cette vérification, le stash antérieur est toujours présent. La comparaison globale des chemins non suivis a varié pendant la production de preuves, le contrôle final est borné aux sources, schémas et chemins recouverts. La fusion ne change pas le compteur de 13 lots sur 16 du jalon.
+- Les mêmes vérificateurs ont ensuite repris `75fe91d` et `ab318fc`. Standards a demandé les références T-F003-001/002 et T-F004-003 dans les bancs. Spec a trouvé le contrôle de niveau manquant dans `CreateAgent` selon REQ-ROLE-006. Son verdict sur les changements propres à `ab318fc` est GO sous cette dépendance. ROOT a reproduit l’acceptation d’un rôle N+1 et qualifie le refus des rôles N+1/N+2 via T-F007-016. Les gates et la composition de ce candidat précèdent sa fusion.
+
+### 2026-11-21 — Création de l’agent N et mise en file de la première tâche intégrées
+
+- ROOT a intégré `75fe91d`, `ab318fc` et le correctif de compatibilité du rôle `a26c7190eeb0c20408a6de30e66805d855eb6272` dans `fcf5db4771ee4dbe66b9a15ea06db0c4cb3244f2` sur `goal/g0003-m2`, arbre `d55c8b49be426460594c4f3db95a4cbc8fa0d378`. `CreateAgent` résout le rôle exact épinglé au run et exige son niveau N. Les rôles N+1 et N+2 sont refusés avant toute création. Le cas nominal engage identité, session et affectation et les retrouve au rejeu. `AssignTask` met en file l’invocation au profil exact retenu lorsque son bundle a été publié.
+- T-F007-016 obtient un reçu `Completed` pour le rôle N+1 avant correction. Après correction, les deux rôles leaders donnent `InvalidArgument` et le banc SQLite constate l’absence de création. Les mêmes vérificateurs Standards et Spec ont accepté `d57a0dd` après lecture des assertions et des sorties, y compris les annotations T-F003-001/002 et T-F004-003. Le passage à `a26c719` ajoute la ponctuation demandée par Clippy dans une closure de fixture. Le banc fournit le contexte, la politique et l’observation d’admissibilité. Après l’observation synthétique, une seule place est réservée. Le lancement d’un worker sur ce chemin reste à qualifier.
+- Docker Linux ARM64 avec Rust 1.94.1 et réseau détaché. `cargo test --locked --offline -p unleash-daemon --test t_f005_create_run_ipc --test t_f003_assign_task_ipc` donne 10 réussites. `cargo test --locked --offline -p unleash-daemon --lib start_assignment_tests::` donne 2 réussites. `cargo test --locked --offline -p unleash-store --test t_f003_mission_agent --test t_f005_run_plan --test t_f005_task_activation --test t_f002_005_migrations` donne 26 réussites. La composition `e4e52128ba0ee455e3495c853a81e40d5c273e54` donne les mêmes 38 réussites, zéro échec et zéro ignoré. Formatage, Clippy strict sur les bibliothèques daemon/Store/protocole et six bancs, puis rustdoc strict réussissent. Le dossier donne zéro erreur et zéro avertissement sur les 414 empreintes du candidat et les 493 du checkout composé.
+- La fusion restaure les 48 chemins suivis en cours et les 13 sources non suivies de sa composition. Les octets des chemins composés sont contrôlés et le stash temporaire est retiré. La qualification M2 complète et la publication restent ouvertes. L’appel producteur retrouvé hors banc à `record_admission_eligibility` concerne les probes fournisseur. Le raccord de l’observation pour les tâches reste à réaliser.
+- Clôture vérifiée après les deux fusions. Les six références de tâche intégrées ont été retirées et leur absence est constatée. Les quatre packs bruts de ce cycle ont été remplacés par les résumés et recettes du journal, puis retirés après le dernier consommateur. Le retrait couvre 509 fichiers et 6 332 679 octets logiques. Le conteneur de validation a été retiré, avec une couche écrivable mesurée à 4 029 499 410 octets avant son arrêt. Son absence est confirmée dans Docker. Le travail a utilisé le checkout canonique et des index temporaires, sans nouveau worktree.
+
+## 2026-11-22 — Raccord des préférences de modèle F012
+
+Le programme `g0000-v1` consigne les conditions de distribution de la V1 et l’emploi des skills de Matt Pocock à chaque incrément pertinent. La CI M1 sur `origin/dev@8598866` reste à vérifier. La requête Actions filtrée par SHA renvoie HTTP 404.
+
+Les diagnostics de `/root/m2_start_standards` (`01a1ffc2-16e9-7180-89f6-593f853295f1`) et `/root/m2_start_spec` (`01a1ffc2-4803-7121-9a13-72641336bf39`) sur `fcf5db4` confirment que la préférence du skill et la politique effective de la tâche sont encore préparées par la fixture. ROOT prépare le sous-lot `t04-settings-binding` (REQ-MODEL-002, sous-cas T-F012-002). Le prérequis du raccord F003 est une préférence de configuration conservée, versionnée et inspectable, puis une résolution sur les seules autorités effectivement disponibles. Le raccord couvre les agrégats Settings utilisateur et projet. Le scope dépôt attend une autorité d’agrégat et la résolution effective attend ses producteurs de politique et de preuve.
+
+La validation du payload dans JSON Schema échoue avant modification sur l’identité déclarée par le client. Le même contrôle passe après modification avec deux acceptations et cinq rejets. Un contrôle séparé des requêtes de la mutation sous SQLite 3.54.1 en mémoire vérifie les références exactes et l'ordre des versions par scope. Le dossier composé régénéré donne 397 fichiers au manifeste, 494 checksums et 0 erreur, 0 avertissement. Ces contrôles laissent le test socket et la qualification complète de T-F012-002 ouverts.
+
+Candidat figé `46bee62abaddd1cf79ee326da218d3e2fde795f8`, arbre `323fb2aa5eb5b625e60e1c4930922020cfd6004b`, base `fcf5db4771ee4dbe66b9a15ea06db0c4cb3244f2`. Le test IPC seul est figé sur l’arbre `67409f93a16241fcf481b92632766050d3616f75` pour le rejeu de référence avant le candidat. ROOT est seul écrivain, en préservant les remises locales non intégrées et sans nouveau worktree. Les deux vérificateurs sont repris sur les axes distincts Standards et Spécification, modèle de rôle `gpt-6.1-sol/high`, niveau strong. Pack `.claude/evidence/g0003-m2/t04-settings-binding/20261122-first/` pour les sorties réelles. Le conteneur Docker isolé `39a979f902ea5` est réservé au ROOT pour la vérification Linux arm64.
+
+Les deux revues de `46bee62` ont demandé la séparation entre scope de configuration et namespace du skill, la propagation du contrat IPC, davantage de cas par le socket et le sign-off DCO. Le candidat corrigé `b3dc0cb3655f612999fb3745943b93effc52f6ca` (arbre `a6fbc8a28519e8a83bf82bf5db0a2d5e56b634c3`) couvre la préférence utilisateur visant le skill de projet et refuse le profil réservé à ce projet. La contrelecture des mêmes vérificateurs lève les écarts Standards et Spécification à la lecture de ce delta. Les tests Rust n’y sont pas comptés comme exécutés. Le dossier composé régénéré passe de nouveau avec 0 erreur et 0 avertissement et la vue d’état passe `--check`.
+
+Le conteneur de validation `39a979f902ea5` a fourni Rust 1.94.1 Linux arm64. Docker `top` y observe `tar`, `apt-get` et le transport `http` en attente noyau D depuis plus de dix minutes. Le lancement ou le ping de l’API ne suffit donc pas à établir que le banc fonctionne. ROOT conserve les sorties utiles et vérifie une voie de compilation ciblée en mémoire dans Docker, sans interrompre les autres services du poste. La branche de tâche référence le candidat en attente de preuves.
+
+Le cadre de conduite V1 est committé seul sur la branche du jalon à `35ae6d0`. À 11 h 43 CET, le conteneur principal reste sur l’installation des dépendances avec `dpkg` en attente de commit du journal disque. La tentative en mémoire a reçu l’identifiant `9691c7c54c8e` et l’inspection de ce conteneur a expiré. Aucun résultat Cargo n’est disponible. Les deux chemins ouverts sont `unleash-m2-settings-binding-20261122` (préparation et rejeu rouge de l’arbre de référence) et `unleash-m2-settings-ram-20261122` (vérification ciblée du candidat en mémoire). Réconcilier leur état, les processus et les logs du même pack avant toute relance ou clôture. Les autres services du poste répondent lors de la vérification de l’impact du redémarrage. Le prochain critère reste la réussite du parcours Settings réel et des contrôles applicables, puis la fusion du lot. M2 reste à 13 lots intégrés sur 16.
+
+Sous Docker Linux arm64, Rust 1.94.1, `cargo check --locked --offline -p unleash-daemon --lib` a relevé l’absence de `ToSql` pour la version `u64` sur `b3dc0cb`. Après conversion contrôlée en `i64`, la même commande réussit avec un avertissement de parenthèses ensuite corrigé dans `a2c33f3`. `cargo test --locked --offline -p unleash-protocol --test test_schema_validation validates_the_exact_skill_model_preference_patch -- --exact` réussit (1 réussi, 0 échec, 13 filtrés). Les vérificateurs Standards et Spécification ont relu le delta `b3dc0cb..a2c33f3`, dont la lecture de la référence du profil via `GetProviderProfile` et les sorties du check, du schéma et de la référence IPC. Verdict favorable au delta en lecture. Le contrôle postérieur de l’édition du let-chain reste ouvert.
+
+Le banc ciblé IPC extrait les deux tests T-F012-002 et leurs helpers du candidat et compile le vrai `unleash-daemon` en dépendance ordinaire. Il initialise une autorité, un projet, un profil configuré et un skill publié. Il communique avec le daemon par socket Unix et garde SQLite dans le conteneur. Le banc n’exécute pas la préparation de run et d’agent de la suite d’origine. Sur la base produit `fcf5db4`, `cargo test --offline --locked` dans `ipc-harness` rend 0 réussi et 2 échecs sur les assertions de refus typés (`ipc-ram-red-retry.log`). Après restauration des sources du candidat `a2c33f3`, la même commande est lancée avec sortie vers `ipc-ram-green.log`. Docker ne renvoie ni sortie Cargo ni résultat. Le lancement de rustfmt et la demande d’arrêt du conteneur de préparation `39a979f902ea5` ne rendent pas non plus de résultat. ROOT reprend par lecture de ces sorties et réconciliation des deux conteneurs avant une éventuelle relance, puis exécute les contrôles applicables. Le banc ne qualifie ni la composition workspace ni Darwin.
+
+Le candidat `0350f903fd0d092575342a6705b103b4d47aae4f` (arbre `988cdb308c0afb0df59f2d5b22a1c10f8032bcb1`) conserve les sources de `a2c33f3` et ajoute les deux projections régénérées pour les seuls fichiers de son arbre Git. Les outils `regen.py` et `validate.py` ont travaillé sur les blobs via le lecteur en mémoire du pack, avec `jsonschema` hors ligne. Le contrôle du commit exact (`package-candidate-final.log`) donne 397 fichiers du manifeste, 415 checksums, 27 schémas, 33 documents valides, 3 761 liens, 0 erreur et 0 avertissement. La branche de tâche désigne ce candidat. `git merge-tree --write-tree 35ae6d0 0350f90` calcule sans conflit l’arbre `5b58e08ba5eb8cfb04b00e489d66c7e5255ebe0d`. La qualification IPC verte, les contrôles Rust et la fusion restent ouverts. Le compteur M2 demeure à 13 sur 16.
+
+Au retour de Docker, `ipc-ram-green.log` donne deux échecs sur le binaire déjà produit par la référence. L’extraction Git avait conservé des dates de fichiers antérieures au build et Cargo n’avait recompilé aucun composant. Cette sortie est écartée comme preuve du candidat. ROOT a restauré successivement les fichiers de chacune des deux révisions avec `tar -m -xf -`, relevé leurs empreintes et vérifié dans la sortie la recompilation de `unleash-store`, `unleash-daemon` et du banc. La même commande `cargo test --offline --locked` sous Docker Linux arm64, Rust 1.94.1, donne 0 réussi et 2 échecs attendus sur `fcf5db4` (`ipc-rebuilt-reference.log)), puis 2 réussis et 0 échec sur les sources de `0350f90` (`ipc-rebuilt-candidate.log`). Le socket réel vérifie le cycle du réglage, la portée du profil, l’historique et le rejeu après redémarrage dans ce banc ciblé.
+
+Le formatage réalisé par Rustfmt 1.94.1 donne `f2d582b` et `cargo fmt --all -- --check` passe sur cet arbre. Clippy strict ciblé relève `struct_field_names` dans la référence de skill et termine à 101. `f4d05a3771f27db2080dc6fd830c0f99f1dca715` (arbre `86684741287d163cd74479aa0170fc591bf434d8`) corrige les noms Rust en conservant les clés JSON via serde. Spécification et Standards ont relu le delta et les preuves rouge/vert. Ils confirment la préservation de la forme, des assertions et du document utilisé pour le digest. Ils ne comptent aucun contrôle final indisponible comme exécuté. Les entrées du dossier de conception sont identiques à celles du commit validé.
+
+La précomposition `git merge-tree --write-tree 35ae6d0 f4d05a3` donne sans conflit `3b236b821c90768f036adc3af76c05e67692dc51`. Les versions locales des chemins adjacents ont été capturées dans les objets Git via l’index du pack. Leur composition avec le candidat préserve les ajouts de liste et de génération, ainsi que les projections locales. Le checkout et l’index courant n’ont pas été modifiés par cette préparation. Réexaminer ces empreintes si le WIP évolue avant la fusion. Le conteneur de préparation `39a979f902ea5` est absent de la liste Docker filtrée par propriétaire. Les contrôles finaux sont en cours sur le conteneur mémoire réutilisé. Le conteneur de composition `unleash-m2-settings-gates-20261122` a une demande de démarrage en attente dans Docker. Réconcilier son ID, la préparation GTK et les sorties avant toute relance. Aucune qualification workspace complète ni intégration de ce lot à cette étape.
+
+Contrôles de `f4d05a3` dans Docker Linux arm64, Rust 1.94.1. `cargo fmt --all -- --check` et `cargo clippy --locked --offline -p unleash-daemon -p unleash-store --lib -- -D warnings` terminent à 0. Le banc IPC reconstruit avec le vrai daemon et les assertions extraites de ce commit passe 2 cas sur 2. Les 305 dépendances externes du verrou du banc ont les mêmes noms, versions, sources et checksums que dans le verrou du dépôt. `cargo test --locked --offline -p unleash-protocol --test test_schema_validation` passe ses 14 cas. Standards a relu les sorties vertes de Clippy, IPC et schéma. Les fichiers du dossier validé sur `0350f90` sont identiques sur le candidat, avec 0 erreur et 0 avertissement.
+
+ROOT a composé le sous-lot revu en `82717a7a636e2b493494dc3ec32cc00a18224ba3` sur `goal/g0003-m2`. Les parents sont `35ae6d0` et `f4d05a3`. L’arbre `3b236b821c90768f036adc3af76c05e67692dc51` confirme des entrées Rust, Cargo, renderer et dossier de conception identiques à celles du candidat. Les 14 chemins couverts par la fusion ont été réconciliés avec le WIP préexistant et contrôlés par empreinte après restauration. L’index est propre et la sauvegarde temporaire de ces chemins a été retirée après contrôle. M2 demeure à 13 lots sur 16. Le contrôle de sortie du jalon reste ouvert.
+
+À 12 h 29 CET, le contrôle complémentaire `t_f012_profile_versions` est encore en compilation dans `9691c7c54c8e`. `cc1` y a été observé en attente noyau D et le Rustdoc du banc est derrière ce contrôle. La commande de démarrage Docker pour la composition a émis l’ID `3c15910fe8a5` et n’a pas rendu de résultat terminal. Le renderer `unleash-m2-settings-renderer-20261122` attend également la fin du démarrage. Les trois commandes locales sont encore vivantes. ROOT relit les mêmes handles et sorties avant reprise. Les deux tests depuis la suite d’origine du daemon, Clippy et Rustdoc workspace ainsi que la campagne de sortie de M2 restent à qualifier sur la composition. Le scénario CLI/PTY signalé garde son état non vérifié.
+
+À 12 h 34 CET, le banc mémoire termine à 0. `cargo test --locked --offline -p unleash-store --test t_f012_profile_versions` passe 24 cas. `RUSTDOCFLAGS="-D warnings" cargo doc --locked --offline --no-deps -p unleash-daemon -p unleash-store --lib` passe. Après démarrage des deux conteneurs de préparation, `3c15910fe8a5` déballe les dépendances Debian et `45a424f2e9d6` a résolu les dépendances du renderer depuis le verrou suivi. Les deux commandes sont encore en cours au contrôle de 12 h 37 CET. La prochaine validation utilise l’arbre de `82717a7` et le renderer construit sur les mêmes entrées. Après préparation GTK et déconnexion du réseau, lancer les deux cas exacts `start_assignment_tests` via `cargo test --locked --offline -p unleash-daemon --lib <cas> -- --exact`, puis les contrôles de formatage, Clippy et Rustdoc de la composition. Les limites de la campagne complète restent celles du jalon.
+
+### F012 — composition de la liste des profils (2026-11-22)
+
+Sur la base intégrée `82717a7`, ROOT isole `provider list`, sa requête IPC et le parcours de sélection `list` → `show` dans le candidat `c44f831` (arbre `d852874e26249236b1b3a8fed7aec9fd3e996d99`, branche `task/g0003-m2/f012-profile-list`). Le checkout reste disponible pour les remises distinctes. Le validateur du paquet suivi donne 0 erreur et 0 avertissement (397 fichiers, 415 empreintes, 27 schémas). `cargo fmt --all -- --check` passe sur les mêmes sources Rust.
+
+ROOT actualise le banc du mandat de liste pour la règle Docker locale. Le conteneur projet existant `9691c7c54c8e` (Linux arm64, Rust 1.94.1, réseau absent, données en mémoire) reçoit l’archive Git scellée. Le script `list-controls.sh` du pack `.claude/evidence/g0003-m2/f012-profile-list/20261122-compose/` vérifie fmt, le build offline du CLI, les tests `provider::tests` et l’aide de liste exacte. Il compile le fichier de test IPC d’origine avec le vrai daemon comme dépendance ordinaire et vérifie l’identité des dépendances externes avec le verrou du workspace. Il exécute uniquement `t_f012_profile_list_latest_versions_in_scope`, `t_f012_cli_list_selects_a_version_for_show` et la régression `t_f012_cli_sets_and_revises_a_profile`, puis Clippy et Rustdoc ciblés. Le binaire de ce candidat passe seulement par le socket de la fixture locale. Attendus : profil révisé en tête selon l’UUID, portée exacte, curseur exclusif, refus d’une limite invalide et correspondance de version et watermark avec `show`. La fixture détruit ses données synthétiques à la fin. Les preuves et le candidat sont conservés pour la revue puis la qualification de composition.
+
+Vérification indépendante en lecture seule sur le même candidat, `strong` et rôle `verifier`. À la suite du mandat ROOT `01a1ff0e-1688-78b2-8400-dc5d56cae11b`, les deux vérificateurs natifs du compte de cette session sont Standards `/root/m2_profile_list_standards` (`01a20316-2d25-7b32-a45f-8c862944b81a`) et Spécification `/root/m2_profile_list_spec` (`01a20316-649d-73a2-874d-9e224d28b5c6`). Ils examinent le diff figé, les oracles et les preuves du pack. ROOT demeure l’unique responsable d’intégration.
+
+Sur `c44f831`, Standards relève l’absence de traçabilité T-F012-018 et d’un essai du schéma de réponse. Spécification confirme les règles de portée, autorisation, pagination et lecture transactionnelle. Les deux revues gardent la preuve Rust ouverte. Le banc prévu via Bash s’arrête avec le code 137 après interruption du seul lanceur bloqué dans le noyau avant toute commande Cargo ou sortie, sans modifier les autres conteneurs.
+
+ROOT a ajouté la fixture de réponse, l’aller-retour du DTO et la validation du schéma propre à la liste, ainsi que l’identification des tests. L’essai de la fixture rejette le défaut du candidat initial, qui acceptait un UUID de profil ou de curseur égal à zéro en réponse. Le contrôle Python repasse après correction. L’IPC vérifie aussi la page vide, les limites 0 et 101, le curseur zéro, le champ inconnu et la référence de version identique dans le détail. Le candidat revu à tester est `ec04e82` (arbre `653f5b8c021e9419ea50eed92bbe5c59628ca9fb`). Le paquet régénéré sur `b19e2e4` donne 0 erreur et 0 avertissement (398 fichiers, 416 empreintes), avec les mêmes entrées documentaires sur `ec04e82`. Le même banc passe par `/bin/sh` et ajoute `cargo test --locked --offline -p unleash-protocol --test test_schema_validation test_validate_list_provider_profiles_contract -- --exact` avant les essais IPC et CLI du mandat. Le pack conserve `list-schema-red.log`, `list-schema-green.log`, `package-validate-reviewed.log` et le prochain résultat `list-controls-reviewed.log`.
+
+Le renderer préparé pour `82717a7` termine son build Vite avec succès. `gates-renderer-dist.tar` contient `dist/index.html` et ses assets (`sha256:f80a5a17781b0e78621e81f6fcaf69a30f41926a1dbf1e283dbd8e8c53ca022a`). Le conteneur renderer a été arrêté et son absence vérifiée par la commande de préparation. Le paquet JavaScript principal dépasse le seuil d’avertissement Vite de 500 kB. L’installation GTK/WebKit du conteneur de composition continue et bloque encore les contrôles qui en dépendent.
+
+Sur `ec04e82`, les contrelectures Standards et Spécification lèvent les écarts de lecture. Standards a observé les sorties du test Rust de contrat (1 réussi), des tests unitaires de provider (3 réussis) et de l’aide (1 réussi). Sous Linux arm64 Rust 1.94.1, fmt et la construction du binaire CLI terminent avec succès sur ce candidat. La campagne poursuit la résolution du banc IPC dans le conteneur sans réseau. L’acceptation reste ouverte jusqu’à l’IPC, au dialogue du binaire et aux contrôles ciblés restants.
+
+La préparation IPC a rencontré deux nouvelles attentes noyau `folio_wait_bit_common`, dans la résolution `cargo tree` puis dans Python au démarrage. ROOT a arrêté seulement ces processus du banc, avec code 137 confirmé, avant la compilation IPC. La reprise utilise le verrou du banc Settings avec la même liste de dépendances de test et l’unique renommage du paquet du banc. Le contrôle d’identité compare 305 dépendances externes au verrou de `ec04e82`. Docker a contrôlé l’empreinte du verrou du banc et démarré `cargo test --locked --offline` sur le fichier IPC d’origine. Les résultats sont dans `list-ipc-continuation.log`. La campagne n’a pas changé les sources Rust ni le binaire CLI déjà construit.
+
+La précomposition du sous-lot inclut quatorze chemins et donne l’arbre testé `653f5b8c`. Le relevé du WIP `5eff8c7` conserve les trois fichiers partagés avec `provider validate`, le champ distinct d’IPC et les deux fichiers documentaires générés dans le checkout mixte. ROOT revérifiera les empreintes avant toute fusion.
+
+Acceptation ciblée de `ec04e82` puis intégration par ROOT en `e6dc3246ef66c2bbd0f8c78d72eb06c04b362a61` sur `goal/g0003-m2`. Le merge a pour parents `82717a7` et `ec04e82`, avec l’arbre exact `653f5b8c` testé. Les deux vérificateurs indépendants ont lu les sorties après la reprise et donnent GO. Les huit tests ciblés sous Docker Linux arm64 Rust 1.94.1 passent, dont le schéma de réponse, trois contrôles CLI d’arguments, l’aide, la liste IPC avec le vrai daemon, le binaire `list` → `show` et la régression de `set`. Résultat observable : la dernière version configurée dans chaque portée et la même référence exacte dans le détail, avec fin de page, refus des entrées hors contrat et watermark. `cargo fmt --all -- --check`, Clippy strict du fichier IPC et des cibles CLI/Store/daemon et Rustdoc strict des trois crates passent. Le dossier donne 0 erreur et 0 avertissement. Les commandes et résultats complets sont dans `list-controls-reviewed.log`, `list-ipc-continuation.log`, `list-lock-identity.log` et `package-validate-reviewed.log` du pack. La validation de la composition M2 garde ce lot comme consommateur des preuves.
+
+Les quatorze chemins contrôlés sont préservés par empreinte dans le checkout. Les six chemins qui diffèrent de l’arbre mergé conservent les remises adjacentes et les deux fichiers générés du WIP documentaire. Le stash temporaire a été retiré après vérification des versions de travail et de l’ancien stash. Le lot de liste complète seulement l’inspection CLI passive. M2 reste à 13 lots intégrés sur 16. Le prochain résultat du périmètre profils est la validation locale via le binaire et son reçu rejouable.
+
+### F012 — qualification de la validation locale via CLI (2026-11-22)
+
+Sur `e6dc324`, ROOT a isolé les trois fichiers du CLI et des tests de `provider validate` dans `94ab537` (arbre `12209e200d095c8185ce513648e69f0f6eea40d0`, branche `task/g0003-m2/f012-provider-validate`). Ce candidat reprend le mandat de validation locale du journal. Le reste du dossier de conception et le verrou Cargo ont des octets identiques à la composition de liste déjà validée. Le Docker mémoire `9691c7c54c8e` reste hors réseau et réutilise les mêmes dépendances du banc IPC. ROOT lui transmet les trois fichiers exacts depuis Git et conserve les empreintes. Le script `docker-controls.sh` du pack `.claude/evidence/g0003-m2/f012-provider-validate/` exécute fmt, le build offline du vrai CLI, l’aide et les tests d’arguments, puis seulement les trois cas du mandat : validation/rejeu/détail, liste/détail et configuration/révision. Clippy et Rustdoc ciblés suivent. Attendu pour la validation : le même reçu et la même référence, une seule observation de configuration et zéro action dans le broker de fixture. Toutes les données, événements et sockets restent dans le conteneur. Les validations du fournisseur et des autres phases gardent leurs preuves propres.
+
+Après rapprochement Git et dernier usage de la branche de tâche de liste, ROOT la retire et conserve le candidat `ec04e82` comme parent de `e6dc324`. Les index temporaires, copies générées et essais interrompus rendus inutiles sont retirés du pack. Les sorties d’acceptation citées et le verrou du banc restent disponibles pour la campagne de composition M2.
+
+Vérificateurs natifs `strong` en lecture seule, parent ROOT `01a1ff0e-1688-78b2-8400-dc5d56cae11b` et compte de cette session : Standards `/root/m2_profile_validate_standards` (`01a2032c-d8d0-79c2-880d-0efda413d423`), Spécification `/root/m2_profile_validate_spec` (`01a2032d-0619-76d2-a090-fc3d522ea630`). Les deux ont contrôlé les empreintes Git et les sorties de la campagne Docker de `94ab537` terminée à 0. Sept tests ciblés passent, dont l’IPC réel de validation et les régressions de liste et de configuration. fmt, Clippy du banc IPC et du CLI, puis Rustdoc ciblé passent. Standards a repéré les vieux essais natifs de préparation et fonde son acceptation sur la campagne Docker. Spécification limite la preuve au reçu et à l’observation du contrôle local avec un profil utilisateur synthétique. Verdict GO ciblé sur les deux axes. La composition du jalon, les essais de fournisseurs et les autres phases restent ouverts.
+
+ROOT intègre `94ab537` en `1f7c4d099017f25f8a0b251c3c497bc7c5c62318` avec `e6dc324` pour premier parent et l’arbre testé `12209e200d095c8185ce513648e69f0f6eea40d0`. Le vrai binaire `provider validate` passe par le daemon et SQLite de la fixture. Le rejeu retourne le même reçu `completed`, avec une référence de résultat et une seule observation `validated`, aucun effet inscrit au broker, et qualification du profil toujours `required`. `docker-candidate-controls.log` conserve les sept exécutions réussies et les contrôles ciblés. Les trois fichiers intégrés correspondent à leurs empreintes de travail initiales. Le stash temporaire est retiré, le précédent conservé. M2 reste à 13 lots sur 16 sur `goal/g0003-m2`. Reste notamment la production du bundle et de l’observation d’admissibilité pour F003, le chemin de génération et Q-19 pour F012, et la réconciliation F011. La publication du jalon attend sa qualification de composition et la CI.
+
+La branche de tâche de validation est retirée après contrôle de son intégration et de l’absence de checkout, avec abandon des deux fichiers de sauvegarde devenus inutiles. La prochaine campagne de composition cible `1f7c4d0`. Son arbre `apps/gui-renderer` est identique à celui de `82717a7` (`3b498d3`), ce qui permet de reprendre l’artefact renderer déjà vérifié. L’installation GTK/WebKit reste en cours dans le même conteneur de composition.
+
+### F003 — référence de composition pour le raccord du bundle (2026-11-22)
+
+ROOT prend `1f7c4d0` comme base exacte pour l’affectation de tâches. `AssignTask` utilise aujourd’hui `assign_published_task` et attend une sélection déjà publiée par les ports du Store. Le producteur de contexte, du choix de profil et de la politique effective reste à raccorder. Le WIP `invocation_queue.rs` prépare un port interne distinct. Il n’est pas le producteur de contexte ni le chemin IPC actuellement appelé. Il est conservé sans mélange avec ce contrôle.
+
+Le test de référence `t_f003_assign_task_queues_once_across_daemon_restart` de `crates/unleash-daemon/tests/t_f003_assign_task_ipc.rs` s’exécute dans le conteneur mémoire `9691c7c54c8e` sans réseau, avec manifest de banc dérivé de celui des essais F012 et les mêmes 305 dépendances verrouillées. Il construit des objets synthétiques avec les ports du Store et passe par le vrai socket Unix avant et après redémarrage. Oracle : même reçu, une seule invocation en file avec la même empreinte de bundle et aucun worker démarré. Les deux processus du daemon s’arrêtent proprement dans la fixture. Le test qualifie la lecture et le rejeu après sélection préalablement publiée. La production autonome du bundle fait l’objet du prochain sous-cas. Sortie dans `.claude/evidence/g0003-m2/f003-bundle/20261122-composition/baseline.log`.
+
+Le scénario F003 termine à 0 sur `1f7c4d0`, avec un test réussi et aucun échec ni ignoré. Les deux empreintes sources du banc correspondent au Git testé. Le lanceur initial a échoué avant Cargo car le shell attendait un fichier. La commande corrigée passe avec `/bin/sh -exc` et le même manifeste. ROOT conserve `baseline.log` comme référence de régression et retire le journal du lanceur. La configuration et le périmètre restent ceux de la fixture. Pour le prochain sous-cas, faire dériver le choix du skill et du profil des autorités persistées de la tâche, dont `role.entry_skill`, puis publier le contexte et le bundle avec leur provenance. Le cas nominal doit obtenir le reçu de mise en file par IPC avec ces entrées, sans publication de bundle par le banc. Un conflit ou une référence active invalide est refusé avant la création d’une invocation. L’admission et le démarrage du worker gardent leurs preuves propres.
+
+### F003 / F012 — entrée de sélection du skill principal (2026-11-22)
+
+ROOT, seul writer du lot, part de `1f7c4d0` dans le checkout canonique. Sous-cas de REQ-AGENT-002 / T-F003-002 et REQ-MODEL-002 / T-F012-002. Le port de préparation de l'affectation résout le skill principal du rôle épinglé par l'affectation et la préférence exacte de Settings dans un snapshot de la même autorité. La fixture démarre un run par les ports Store, enregistre le profil et les réglages par les writers existants et demande l'entrée de sélection avec l'enveloppe AssignTask. Attendus : absence avant réglage, préférence projet devant utilisateur, tombstone projet permettant le retour au binding utilisateur, refus typé d'une référence active perdue sans repli, refus d'un autre propriétaire. Les observations concernent les entrées du bundle. Le calcul d'une politique effective, le contexte, la publication et l'admission gardent leurs validations propres.
+
+Banc Docker mémoire `9691c7c54c8e`, SQLite synthétique locale et objets dans un répertoire temporaire de test, aucun réseau, aucun modèle ni worker. Commande depuis `/workspace` : `cargo test --locked --offline -p unleash-store --test t_f012_profile_versions t_f012_002_resolves_the_preference_of_the_assigned_primary_skill -- --exact`. Sorties dans `.claude/evidence/g0003-m2/f003-bundle/20261122-composition/`. Périmètre d'écriture : port Store pour le bundle, résolveur des bindings et lecture du rôle, test de contrat des profils. Vérifier rouge puis vert, conserver le rejeu de l'affectation publiée et faire examiner le diff figé sur ses deux axes avant intégration.
+
+Le candidat `9699167` reproduit un rouge de comportement avant l’implémentation, puis passe les 25 tests profils et le cas run-plan. Clippy relève douze indexations JSON dans le nouveau test. ROOT les remplace par des lectures et mutations explicites sur le même oracle. Les deux revues sont déléguées en lecture seule, niveau strong et rôle verifier, à Standards `/root/m2_primary_skill_standards` (`01a20345-2e52-7783-90b7-571fb70083f5`) et Spécification `/root/m2_primary_skill_spec` (`01a20345-6713-7eb0-b03f-a1bc8426afc8`), enfants du Goal `01a1ff0e-1688-78b2-8400-dc5d56cae11b`. Leurs preuves s'appuient sur le diff Git et les journaux de ce pack. Le candidat est refusé. La revue Spec établit deux contre-cas : un rôle valide de même portée peut appartenir à un autre slot, et une dépréciation du skill épinglé ne révoque pas son usage dans ce run. ROOT ajoute les contrôles exacts `t_f012_002_refuses_an_assignment_with_a_role_from_another_slot` et `t_f012_002_keeps_the_preference_for_a_deprecated_pinned_skill` au banc Store ci-dessus. La fixture de rôle utilise le port d'affectation interne existant. La fixture de dépréciation modifie uniquement la publication du skill dans son SQLite temporaire après le commit et vérifie aussi la révocation. Vérifier les deux rouges puis les repasser sur le candidat corrigé.
+
+Les deux contre-cas échouent à l’assertion attendue sur les entrées de référence (`9699167` et fixture corrigée, arbre `1cf8dde944d2663357c5e6b4b4716c8482c2eb33`). Le premier ne refusait pas le rôle de même scope issu d’une autre liaison. Le second refusait à tort le skill déprécié avec `ModelConfigurationConflict`. Le candidat `8acdc07a5c455b4c721696db72f0fd39d7646f70` réutilise le lecteur du plan de `CreateAgent`, revalide le rôle et son objet épinglé par l’affectation, puis recoupe le skill exact du nœud. Dépréciation conservée, révocation refusée. Le résolveur lit les agrégats projet et utilisateur dans le même snapshot et restitue l’identité, le reçu et le digest du binding. La preuve n’étend pas la priorité aux réglages repository ni aux autres niveaux de sélection.
+
+Les deux vérificateurs existants acceptent le candidat ciblé après examen des corrections. `skill-binding-final.log` rattache les six empreintes de sources à l’arbre `8a921f3adbf0def010d9b62cf128c245ead12b04`. Sous Docker Linux arm64/Rust 1.94.1 sans réseau, `cargo test --locked --offline -p unleash-store --test t_f012_profile_versions` passe 27 cas et `cargo test --locked --offline -p unleash-store --test t_f005_run_plan` en passe 6. Le scénario exact `t_f003_assign_task_queues_once_across_daemon_restart` passe sur le vrai socket et le Store de la fixture. 34 réussites, aucun échec ni ignoré. `cargo fmt --all -- --check`, Clippy strict Store toutes cibles/features et Rustdoc strict Store terminent à 0. Le verrou, les dépendances et les contrats du dossier sont identiques à la base. L’IPC de régression utilise toujours un bundle préalablement publié par son banc.
+
+ROOT intègre par le merge `f0c0a20b64c629f019a451f8436597e10984acdc` sur `goal/g0003-m2`. Les parents et l’identité de l’arbre avec le candidat sont vérifiés. Le stash ciblé a été retiré après vérification des six fichiers intégrés et du stash précédent. Aucun nouveau worktree. Le lot de préparation fournit une entrée du bundle. Le daemon doit encore assembler les politiques et sources de contexte autorisées, publier le bundle et produire l’observation d’admissibilité avant démarrage du premier worker. Les gates de composition du jalon restent ouvertes. Le nouveau contrôle `gh run list --branch dev --commit 85988665786b1b14d1ca5d74a4fbaba9e5cee2b0` renvoie HTTP 404. La dernière publication enregistrée demeure M1.
+
+Branche de tâche supprimée et absence vérifiée après contrôle du registre Git, sans checkout rattaché. Les sept fichiers transitoires sans consommateur ont été retirés après synthèse des rouges et examen du vert. Il reste le log exact de validation et le banc de comparaison pour les contrôles de composition. La vue générée est à jour. Pour la campagne GTK, le renderer retenu correspond au même arbre que `f0c0a20`. Le lanceur de composition pointe vers le merge et attend la fin observée de la préparation GTK/WebKit et la déconnexion du réseau du conteneur dédié.
+
+### G7 — stagnation du compteur M2 et boucle de retour d’expérience (2026-11-22)
+
+ROOT applique `retro` à la boucle M2 en examinant les résultats intégrés, leurs preuves et les dépendances de clôture. Le compteur du plan reste à 13/16. Le suivi a privilégié les sous-lots acceptés et a trop tardé à isoler l’entrée produit qui fait avancer un lot entier. Les trois causes techniques sont le bundle autonome et l’admission de la première tâche (t05), la disposition du contrôle et des ressources après réconciliation (t03), puis le raccord entre le permis durable, le transport de génération et son résultat (t04). L’échec de lecture de la CI est distinct.
+
+Appliquer `retex` à ces écarts observés. RETEX-001 rend l’action d’acceptation explicite dans la fiche et la vue générée. Priorité à `AssignTask` après `StartRun` et `CreateAgent`, avec la politique autorisée et le contexte persisté. Le daemon doit produire lui-même le bundle. La preuve de composition déjà verte avec bundle publié par le banc reste réutilisable comme régression. RETEX-002 reprend les deux exécutions IPC avec recompilation vérifiée sur les révisions distinctes. RETEX-003 garde les deux contre-cas d’identité et de cycle de vie du skill. G7 réutilise ces mêmes entrées et leurs preuves. Le raccord manquant est le premier résultat attendu avant d’évaluer un chantier d’architecture.
+
+Candidat documentaire `79b235f50bb5cf74a2ebed4e14acd3c9b79cfa16`, issu de `f0c0a20`, arbre `0fa142acf5fde491405768021d4d1bb00a40488f`. ROOT est seul writer. La génération de la vue et les deux validations de frontmatter passent. Le manifeste et les checksums sont régénérés avec les outils du dossier depuis le candidat isolé par index dans `.claude/evidence/g0003-m2/retex/20261122/`. Revue indépendante Standards et Spec en lecture seule, modèle de niveau strong, rôle verifier, depuis le checkout canonique et le diff figé. Critère d’acceptation : chaîne de déclenchement, usage conjoint à G7, preuves réutilisées, liens et état des lots corrects. Examiner les sorties existantes. Aucun test produit ne fait partie de ce mandat. Le banc de composition M2 garde sa propre campagne.
+
+Les vérificateurs du Goal `01a1ff0e-1688-78b2-8400-dc5d56cae11b` sont `/root/m2_retex_standards` (`01a20361-e591-7a91-bd0b-9cc6d9ce4158`) et `/root/m2_retex_spec` (`01a20362-1ba8-7190-9d2f-bb60ecb49cbc`), dans l’environnement de cette session. Aucun worktree ajouté.
+
 ### Preuve RETEX-002
 
 Le 22 novembre, l’ancien log Settings `ipc-ram-green.log` contenait une exécution du binaire de référence. ROOT a réextrait les deux arbres avec `tar -m -xf -`, comparé les empreintes et vérifié la recompilation de `unleash-store`, `unleash-daemon` et du banc IPC sous Docker Linux arm64, Rust 1.94.1, sans modèle. Dans le banc IPC, `cargo test --offline --locked` a donné 0 réussi et 2 échecs attendus sur les sources `fcf5db4`, puis 2 réussis et 0 échec sur `0350f90`. Les sorties examinées étaient `ipc-rebuilt-reference.log` et `ipc-rebuilt-candidate.log` dans le pack Settings du 22 novembre. Le contrôle porte sur le socket et les mutations Settings exercées, avec une autorité et des profils synthétiques.
@@ -2242,31 +2845,235 @@ Le 22 novembre, l’ancien log Settings `ipc-ram-green.log` contenait une exécu
 
 Le 22 novembre, les deux contre-cas `t_f012_002_refuses_an_assignment_with_a_role_from_another_slot` et `t_f012_002_keeps_the_preference_for_a_deprecated_pinned_skill` ont échoué sur `9699167` avec la fixture de revue, arbre `1cf8dde944d2663357c5e6b4b4716c8482c2eb33`. Ils passent dans `cargo test --locked --offline -p unleash-store --test t_f012_profile_versions` sur `8acdc07`, arbre `8a921f3adbf0def010d9b62cf128c245ead12b04`. Le banc Docker Linux arm64 sans réseau, Rust 1.94.1, rend 27 réussites, zéro échec et zéro ignoré. Les six empreintes correspondent au candidat dans `skill-binding-final.log`. Les deux vérificateurs acceptent la lecture ciblée et la fusion `f0c0a20` intègre le même arbre. Le filtrage qualifie le résolveur Store et ses contre-cas.
 
+Les deux revues refusent `79b235f` parce que les preuves sont dans le journal de travail sans être dans le candidat. ROOT ajoute deux reçus compacts au journal versionné et le contrôle du lien depuis le candidat au skill. Les deux mêmes vérificateurs acceptent `ffc3230` après examen du delta, arbre `2cd99733b8f59a18b1a7d6e19b12e61f561c2a1b`. Spec a suivi le cas du binaire de référence depuis AGENTS jusqu’à RETEX-002 puis G7. Standards a contrôlé les ancres et les sorties du validateur. La vue générée est à jour, les deux entrées du skill passent la validation de frontmatter et le dossier régénéré donne 0 erreur et 0 avertissement. Les garde-fous de test et les critères de sortie M2 restent applicables.
+
+Intégration documentaire locale dans `09383c489b1e8fc1ea42306f49dac5099af0c2e3`. L’arbre est identique à celui accepté par les deux vérificateurs. `git diff f0c0a20 HEAD -- Cargo.toml Cargo.lock crates apps` est vide. La validation exacte du candidat et celle du checkout avec ses travaux locaux donnent chacune 0 erreur et 0 avertissement. Recette de vérification sur un checkout propre au SHA intégré : `python3 -B tools/design-package/validate.py .` avec jsonschema, puis `python3 -B tools/design-package/current_state.py . --check`. Le contrôle de la vue est vert. M2 reste à 13 lots sur 16. Le banc de composition réutilisé a passé `cargo fmt --all -- --check` sur les sources produit de `f0c0a20`, Rust 1.94.1 Linux arm64, après sélection explicite de la toolchain locale et comparaison de quatre empreintes. Les tests ciblés Settings compilent encore sur le conteneur dédié sans réseau. La qualification produit reste ouverte jusqu’aux sorties des contrôles.
+
+La branche de tâche a été retirée après contrôle de son ascendance et de l’absence de checkout. Le stash ciblé a été retiré et le précédent vérifié. Après examen et synthèse des preuves, les logs et index transitoires du lot documentaire ont été retirés.
+
+### F003 / F012 — politique du run au point d’entrée de la tâche (2026-11-22)
+
+ROOT, seul writer du sous-cas de `t05-qualification`, part de `09383c4` dans le checkout canonique. Relie le contrat du workflow versionné à INV-018, REQ-AGENT-002 et au sous-cas de refus T-F012-018. Le profil DSL v1 reste exécutable selon son contrat. Les profils v1.1 et v1.2 exigent une politique fermée. Un run `forbidden` ne peut produire une activation agente, y compris si une définition historique incohérente subsiste. Vérifier par `StartRun` sur le vrai socket après la publication du mandat et `CreateRun` dans une base synthétique. Attendus : `CapabilityDenied / MODEL_CALLS_FORBIDDEN`, `GetRun` reste `prepared` à révision 1, aucun reçu de start, étape ni tâche engagés. Arrêt propre du daemon de fixture. Aucune connexion à un fournisseur, aucun lancement d’outil, aucun effet de workflow, aucun test live. La portée du contrôle se limite à la frontière d’activation des tâches agentes.
+
+Périmètre d’écriture : `crates/unleash-daemon/tests/support/workflow_start.rs`, `crates/unleash-store/src/{workflow_activation,workflow_run_plan}.rs`. Les chemins ne portent aucun changement local avant le sous-cas. Aucun worktree ajouté. Banc `.claude/evidence/g0003-m2/f003-policy/20261122/` dérivé du banc IPC établi. Contrôle ciblé dans Docker mémoire sans réseau : `cargo test --offline --locked --test t_f005_create_run_ipc start_run::t_f012_018_forbidden_run_refuses_agent_task_activation -- --exact`. Reprendre ensuite les régressions v1 et le chemin d’affectation existant dans les mêmes sélections. Le prochain sous-cas nominal reste la production autonome du bundle à l’affectation.
+
+Lecture d’architecture indépendante pour t05, niveau frontier selon rôle architect, depuis le même checkout en lecture seule. Entrées : `.claude/specs/{model-routing,role-registry}.md`, F003/F012, RunPlan, writers de configuration et de publication. Sortie attendue : référence et autorité existantes qui permettent à AssignTask d’assembler la politique positive et le contexte, ou lacune contractuelle précise avec le prochain producteur indispensable. Aucune modification ni exécution produit. ROOT reste seul writer du test à la frontière StartRun.
+
+L’architecte `/root/m2_positive_authority` (`01a20374-0e80-7230-8364-edafcb5afc71`, parent `01a1ff0e-1688-78b2-8400-dc5d56cae11b`) vérifie l’origine de la politique positive dans ce mandat de lecture.
+
+Le test est écrit, `git diff --check` passe et le blob du fichier vaut `70af11649667e1f0fd9f60bb54af68eed6d07243`. Le lanceur RED `96255` attend encore `docker inspect` sur le banc mémoire `9691c7c54c8e`. Le test n’a pas produit de sortie. La composition `22960` a passé fmt, puis la compilation Settings a cessé d’émettre après `soup3`. La sonde `curl --silent --show-error --max-time 6 --unix-socket /Users/louis/.docker/run/docker.sock http://docker/_ping` rend 28 et zéro octet. Le proxy de la VM consigne un délai sur `/var/run/docker.raw.sock`. `docker desktop status` répond running côté hôte. Le contexte default fournit le même socket. Retex du blocage : distinguer le client en attente du test exécuté, conserver les deux lancements et reprendre l’observation après réponse du socket. Les contrôles restent non exécutés à ce stade.
+
+La lecture d’architecture confirme trois autorités distinctes. Le mode porté par le workflow épinglé peut interdire l’activation agente. La politique modèle exacte référencée par `role.model_policy.policy_ref` autorise des profils, capacités, plafonds et fallbacks. Une politique de données s’applique aux sources et aux destinations du contexte. Les ports actuels de profils et de préférences ne fournissent aucune politique positive. `SetPolicy` gère le mode d’isolation et ne fournit pas cette référence. `AssignTask` attend toujours un bundle déjà choisi.
+
+Décision du prochain raccord nominal : compléter le service Settings existant avec une version immuable de politique modèle, son identité dans le scope autorisé et le digest rattaché au reçu. Le rôle épinglé en donne la référence. La lecture doit associer l’ID et la version à une unique politique autorisée et refuser une version indisponible ou ambiguë. Revalider sous la même lignée la politique et les sources de contexte avant de publier leurs références dans le bundle. Le test d’acceptation configure la politique et le profil, soumet `CreateRun`, `StartRun`, `CreateAgent` et `AssignTask`, puis relit le bundle et la file par `GetInvocation`. Le daemon produit le bundle et le même reçu survit au redémarrage. L’admission du worker et le dispatch fournisseur gardent leurs résultats propres.
+
+La référence de test, issue de `09383c4` avec le seul fichier de fixture modifié, a été figée en arbre `c85e0b362c00e7e7c8c94d07f5b9f8747268e7ff`. `git diff --check` passe sur cet arbre. Le contrôle d’exécution reste en attente du moteur. Aucun verdict rouge ou vert n’est acquis.
+
 ### F012 / F003 — contrat Settings de la politique modèle du rôle (2026-11-22)
 
 ROOT est responsable du sous-cas de `t05-qualification` sur `09383c4`, dans le checkout canonique. Entrées REQ-MODEL-002, REQ-AGENT-002 et T-F012-002. Le schéma IPC, son exemple et les contrats consommateurs définissent la publication et la révocation de la politique exacte du rôle dans l’agrégat Settings. La version et l’auteur sont issus du writer. La sélection de profil, les grants et la politique de contexte gardent leurs autorités distinctes. Le contrat préserve le patch de préférence existant.
 
 Preuve documentaire exécutée sous Python avec `jsonschema.Draft202012Validator` et `FormatChecker`, sans fournisseur ni daemon. La fixture est `.claude/examples/ipc-set-model-policy-version.json`. Le schéma antérieur `d4a7831` produit dix écarts sur les quatorze cas. Après correction, les cinq formes valides passent et les neuf entrées hors contrat sont refusées. Pour reproduire, valider l’exemple par `tools/design-package/validate.py`, puis vérifier les variations de portée et de mutation décrites dans T-F012-002 sur le même schéma. Les essais du writer, la projection et la production du bundle par `AssignTask` restent à exécuter.
 
-Revue indépendante sur le même candidat depuis ce checkout, avec deux mandats de lecture `strong` du rôle `verifier`. Standards examine le schéma, les liens des autorités et le rattachement des preuves exactes. Spécification examine la portée des mutations, la détermination de version, le maintien des restrictions et la réutilisation de Settings avec sa révision. Les sorties de schéma et du dossier seront à examiner dans le pack temporaire `.claude/evidence/g0003-m2/f003-settings-policy/20261122/`. Résultat attendu pour cette tranche documentaire : formes valides et refus observés, aucun effet produit revendiqué et zéro erreur de dossier. ROOT conserve l’intégration et retire le pack après acceptation.
+Revue indépendante sur le même candidat depuis ce checkout, avec deux mandats de lecture `strong` du rôle `verifier`. Standards examine le schéma, les liens des autorités et le rattachement des preuves exactes. Spécification examine la portée des mutations, la détermination de version, le maintien des restrictions et la réutilisation de Settings avec sa révision. Les sorties de schéma et du dossier sont examinées avant l’acceptation. ROOT conserve l’intégration et clôt le pack après usage.
+
+Le premier candidat est `7757aa263207cc5dc6e8a03ba47bed7d8f1a1171`, arbre `f4d8433bd122027eb9d4346599094feb989939a1`. Relecteurs natifs du compte de la session, parent `01a1ff0e-1688-78b2-8400-dc5d56cae11b` : Standards `/root/m2_policy_wire_standards` (`01a20383-438d-7320-bb83-392e6e351109`), Spécification `/root/m2_policy_wire_spec` (`01a20383-74fe-7551-ae84-9c4118134b9d`). Le schéma `2df6e48` et la fixture `3e632b3` correspondent aux deux blobs vérifiés.
+
+Les deux revues acceptent le candidat pour le contrat uniquement. Standards vérifie aussi que la définition résolue de la préférence existante reste équivalente. Spécification confirme la résolution exacte dans le namespace du rôle et le maintien des restrictions jusqu’au dispatch. Le candidat archivé donne 0 erreur et 0 avertissement, avec 401 fichiers, 420 empreintes et 34 documents validés par le schéma. `git diff --check` passe. ROOT intègre le même arbre en `050488e58f47c2b1753f86b88b43dc1b480b2bc7`. Le writer Settings, la projection et la production du bundle restent ouverts.
+
+Le sous-cas T-F012-002 `start_assignment_tests::publishes_a_role_model_policy_through_settings` est préparé dans `crates/unleash-daemon/src/start_assignment_tests.rs`. Il part de `050488e` puis configure un profil synthétique, publie par le socket, redémarre la fixture et vérifie qu’un rejeu rend le même reçu et conserve une seule version à révision 1. ROOT reste seul writer. Contrôle réservé dans Docker à `cargo test --locked --offline -p unleash-daemon --lib start_assignment_tests::publishes_a_role_model_policy_through_settings -- --exact`, après reprise du banc. Aucun modèle appelé.
+
+Nouvelle observation du banc existant. Le lanceur ciblé `96255` a obtenu `df` du conteneur et établi son arbre de référence, sans résultat de test. La composition `22960` rend `settings-user exit 101` après une erreur `Read-only file system` de `aws-lc-sys` et `soup3` sous `/tmp/unleash-target`. Le socket a expiré de nouveau ensuite. Reprendre le montage du banc Unleash après réponse du moteur et vérifier une écriture temporaire avant compilation. Les deux observations du contrôle et du prérequis sont distinctes.
+
+L’arbre du sous-cas writer est figé en `6d12686140efb082b70b4a0206f5f42460884ed2`. Le seul delta sur `050488e` est le test, blob `ac8e09e43d6362f6cb3be43830408ca4b6dc5682`. `git diff --check` passe sur ce delta. Cette préparation conserve le banc Rust ouvert. Pour la tranche documentaire intégrée, la vue d’état générée est à jour. La validation du checkout régénéré avec les autres travaux locaux donne 499 empreintes, 34 documents valides et 0 erreur, 0 avertissement. Les deux vérificateurs ont remis leur verdict. La preuve compacte ci-dessus permet le retrait des fichiers temporaires de la tranche acceptée.
+
+La branche locale de la tranche acceptée a été retirée après vérification de son ascendance et de l’absence de checkout. Le stash ciblé et le pack temporaire ont été retirés. Le stash précédent et la vue générée ont été vérifiés après cette clôture.
+
+### F012 / F014 — consultation des profils dans Settings (2026-11-22)
+
+Avance indépendante sur la lecture du groupe PAR-LOCAL-01, REQ-MODEL-018 et T-F012-018, depuis `050488e`. Le moteur Docker ne rend toujours aucun résultat pour les deux essais Rust préparés. Le renderer peut utiliser `ListProjects`, `ListProviderProfiles` et `GetProviderProfile` dont les interfaces et les handlers sont déjà intégrés. La fiche M2 conserve les trois lots ouverts. ROOT est seul writer sous `apps/gui-renderer/src` dans le checkout canonique, sans nouveau worktree. Périmètre : navigation Settings, liste par portée avec curseur, détail de la version choisie, états de lecture, attente, vide et erreur. Le renderer transmet les coordonnées de lecture au backend et affiche les observations. Aucune qualification de fournisseur n’est déclenchée à l’ouverture.
+
+Vérifier le parcours depuis la navigation normale contre la fixture de réponse du dossier via le pont Tauri du renderer. Le profil choisi conserve son UUID et sa version, la page suivante reprend le curseur et un détail reçu après changement de portée reste masqué. Un résultat illisible rend un état d’erreur et un nouvel essai autorisé par l’action de lecture. Réutiliser les styles et thèmes du renderer avec les espacements OVPT, vérifier les quatre largeurs, le clavier, le focus et le débordement. Campagne locale Node/pnpm, preuves temporaires `.claude/evidence/g0003-m2/f012-settings-renderer/20261122/`. Revue indépendante et retrait des fichiers transitoires après résultat accepté. Le transport Tauri réel et la parité TUI gardent leur qualification propre.
+
+Candidat `a1fe8eed6755adbf3582be6f64a3d3c545b14c34`, arbre du renderer `11999c5ba4ae82ec9d1d512871f86e6fa47479b5`. Le test Chrome de référence constate la navigation vers Settings mais échoue sur l’absence des profils. Dans le premier candidat, une mesure des styles calculés ramène les textes hérités du thème sombre à 1,01:1. Le sélecteur affiche le scope utilisateur après échec de relecture des projets, alors que la requête conserve le scope projet. Les deux contre-cas échouent séparément avant correction. La correction applique les tokens sur la racine du thème et maintient une option pour le projet sélectionné lorsque son libellé est indisponible.
+
+Un bundle de contrôle construit à partir de `src/main.tsx` avec esbuild-wasm 0.28.2 passe dans Chrome avec fixture IPC. Le chemin clavier ouvre Settings, transmet le scope et les coordonnées exactes de la version au pont d’invocation, conserve la portée après l’erreur et reprend le curseur de pagination. La campagne observe uniquement les trois opérations de lecture. Les contrastes des textes hérités mesurés en thème sombre atteignent 14,41:1 après correction. Aux largeurs 320, 390, 768 et 1 440 px, le focus reste visible et le document ne déborde pas horizontalement, dans les deux thèmes. TypeScript strict et Prettier ciblé terminent avec code 0. Les premiers essais Vite/Vitest restent sans résultat exploitable à cause des accès fichiers sur le partage SMB. Un Vitest ciblé est en cours. Le banc a substitué le transport hôte par une fixture locale. Aucun modèle n’a été invoqué.
+
+Revues en lecture seule depuis le checkout canonique, rôle `verifier`, niveau `strong`, Sol 6.1 high pour vérifier aussi la provenance des preuves. Parent natif `01a1ff0e-1688-78b2-8400-dc5d56cae11b`, compte de la session. Standards `/root/m2_settings_gui_standards` (`01a203ad-92ea-7600-ad99-3623a3b52ca2`) et Spécification `/root/m2_settings_gui_spec` (`01a203ad-d8da-7561-892b-5d812d59d102`). Retour attendu sur les preuves et les écarts par rapport au périmètre de lecture. Aucun changement de checkout.
+
+Spécification accepte la tranche de lecture. Le banc Chrome vérifie aussi qu’un détail reçu après changement de portée reste écarté, qu’une réponse mal formée affiche une erreur et qu’une relecture d’une vraie liste vide efface cette erreur. Les vérificateurs ont comparé les sept entrées et les trois artefacts navigateur à l’empreinte du pack et rattaché les entrées au candidat. Standards accepte le diff et attend le résultat ESLint.
+
+Application de [RETEX-002](#preuve-retex-002) au build d’interface. Le premier Vite portable termine en 8 min 25 s avec 1 379 modules transformés. L’exécution a traversé une modification des sources. Sa sortie reste hors de la preuve finale. Le build Vite sur les sources figées et le lint ciblé sont en cours. Cette observation rejoint la même entrée pour la rétro G7.
+
+Chrome confirme séparément l’ordre Tab depuis la navigation jusqu’à la liste et le retour à la ligne d’un nom de modèle long aux quatre largeurs. Le premier essai de ce cas a échoué dans le sélecteur du banc sur le caractère slash. L’échappement dans le banc corrige ce résultat. Les sources produit et les empreintes du bundle sont conservées.
+
+Clôture parallèle des ressources M2. ROOT a retiré par `git branch -d` la référence `task/g0003-m2/t04-settings-binding`, sans checkout. `git show-ref` confirme le retrait et `git merge-base --is-ancestor` confirme que `f4d05a3` reste atteignable depuis le jalon. Le contrôle de composition encore ouvert conserve son pack et utilise directement `f0c0a20`. La vérification physique et `git worktree list --porcelain` confirment aussi l’absence de l’ancien chemin et de la référence de worktree `swarm-m1-worker-1-004b2259`. Trois entrées auxiliaires restent présentes.
+
+Le checkout `swarm-m1-worker-2-12b3259c` est à `7a9e735`, ancêtre de `origin/dev`. Le statut Git incluant le non-suivi et les fichiers ignorés est vide. `lsof +D` rend un résultat sans descripteur et signale une couverture incomplète sur un montage SMB. ROOT garde ce checkout pendant la vérification de ses consommateurs.
+
+Reprise du candidat Settings. Les sources figées restent sur `task/g0003-m2/f012-settings-renderer`. Les sessions actives du banc sont `33392` pour ESLint `--max-warnings 0` sur les quatre TypeScript modifiés, `21288` pour Vitest ciblé sur `providerProfiles.test.tsx` et `75285` pour le build Vite. Les deux derniers utilisent les builds WebAssembly amont épinglés au pack, avec le watcher natif facultatif désactivé pour ces commandes ponctuelles. Suivre ces sessions avant toute relance. Associer leurs sorties au candidat par `renderer-reviewed-inputs.sha256`, puis reprendre la revue Standards sur ses contrôles manquants. Le contrôle Docker `/_ping` du 22 novembre rend de nouveau le code 28, 0 octet reçu. Le banc Rust reste en attente d’une réponse du moteur et d’une écriture temporaire réussie dans son espace de travail.
+
+À la reprise du 22 novembre, ESLint sur les quatre TypeScript modifiés rend le code 0, sortie vide avec `--max-warnings 0` (session `33392`, reçu `d93468`). Les sept empreintes des sources, de la fixture et du verrou correspondent toujours à celles du pack. Vitest et Vite restent en exécution sur le même candidat.
+
+Sur `a1fe8ee`, Vite 7.3.8 rend le code 0 (session `75285`, reçu `9cb26b`), 1 379 modules transformés en 24 min 55 s. Le bundle signale un chunk supérieur à 500 kB. Les sept entrées hachées correspondent au candidat. Le banc Chrome sur `dist-reviewed` rend le code 0 pour les quatre modes, avec la navigation et l’inspection par scope, le détail tardif ignoré, la réponse mal formée, le retour à une liste vide authentique et les libellés longs. Contraste des textes hérités en sombre de 14,41:1 et dimensions 320, 390, 768 et 1 440 px confirmés dans les deux thèmes. Vitest 3.2.7 passe un fichier et trois tests avec code 0 (session `21288`, reçu `a33ce5`). Les tests prennent 1,34 s dans une exécution de 1 904,62 s dominée par la préparation des dépendances sur SMB. Le même agent Standards confirme son acceptation après vérification des résultats et des sept empreintes. ROOT confie la seule fusion de ces cinq fichiers à l’intégrateur sur la branche locale.
 
 ### Preuve RETEX-004
 
 Le 22 novembre, `docker desktop status --format json` renvoie `running`. Le contrôle de l’API `curl --connect-timeout 2 --max-time 4 --unix-socket /Users/louis/.docker/run/docker.sock -fsS http://localhost/_ping` rend le code 28 après 4,01 s et 0 octet reçu. `/var/run/docker.sock` pointe sur le même socket. Le journal Docker du banc de composition `composition-resume-settings-user.log` donne précédemment `Read-only file system` pour les temporaires de `/tmp` et la sortie sous `/tmp/unleash-target`. ROOT a contrôlé les deux sessions Rust existantes et a laissé leurs vérifications en attente. Le ping borné établit le premier défaut de la reprise. L’écriture temporaire sera contrôlée dans le conteneur identifié quand l’API répondra. Aucun résultat de test Rust n’est attribué à cet incident.
 
+Le candidat documentaire `b9a25ad75c96940c5d00134e06f57ea1af698a54` rattache la règle de test, RETEX-004 et ce reçu. Le validateur du dossier relit 401 fichiers, 420 empreintes, 34 documents valides et 3 788 liens avec zéro erreur et zéro avertissement. Le premier essai a attendu dans le chargement natif de `rpds` sur SMB. Un environnement temporaire uv utilise les mêmes cinq versions de dépendances et le même SHA-256 du binaire `rpds`, depuis le cache générique local. Le candidat est relu dans un arbre Git en mémoire, sans créer de checkout. Les deux vérificateurs natifs de RETEX-002/003 reprennent le delta et acceptent le reçu et sa règle. Standards vérifie que le manifeste et les empreintes valent ceux du commit.
+
+Mandat d’intégration du lot de lecture Settings. `/root/m2_integrator` (`01a203d2-7a8f-7332-bed3-834ab66e50e4`), parent `01a1ff0e-1688-78b2-8400-dc5d56cae11b`, intégrateur standard Sol 6.1 medium sur le compte de la session. Il détient l’écriture Git du checkout canonique pour la fusion des cinq chemins vérifiés. ROOT tient le suivi. Le résultat attendu est une fusion à deux parents, d’arbre identique au candidat et sans changement des WIP hors de ces chemins.
+
+L’intégrateur a fusionné la tranche Settings en `d1074cae2030a2cf6a1069d24b687b5907e03f96`, parents `050488e` et `a1fe8ee`. L’arbre `11a9e01a7fa5b01632223848179a6a735838e955` correspond à l’arbre vérifié. Les cinq chemins sont propres et l’index est vide. Le stash ciblé a été retiré après vérification et `refs/stash` a retrouvé sa valeur précédente. Les gates de composition M2 et la qualification avec l’hôte Tauri réel restent ouvertes.
+
+Recette du contrôle ciblé Settings. Depuis `apps/gui-renderer`, exécuter `pnpm run typecheck`, ESLint `--max-warnings 0` sur les quatre TypeScript modifiés, Prettier sur les cinq chemins, `pnpm exec vitest run src/__tests__/providerProfiles.test.tsx --pool=threads --maxWorkers=1 --minWorkers=1`, puis `pnpm run build`. Le banc utilisé est Node LTS avec le verrou du candidat et les builds WebAssembly amont esbuild 0.28.2 et Rollup 4.68.5 sur SMB. Pour le contrôle visuel, ouvrir le bundle Vite dans Chrome avec la réponse synthétique de `.claude/examples/ipc-provider-profile-list-response.json` branchée sur les trois lectures IPC. Parcourir l’ouverture clavier, la portée utilisateur et projet, la version, l’observation, le curseur, les erreurs et le détail tardif. Vérifier le focus, le débordement et les couleurs calculées aux quatre largeurs dans chaque thème. Cette preuve qualifie le parcours de lecture du renderer avec fixture.
+
+La vue courante a été régénérée et vérifiée. ROOT a confirmé l’ascendance de `a1fe8ee`, l’absence de checkout de tâche et la suppression de sa référence par `git branch -d`. Lors du contrôle Docker borné qui suit l’intégration Settings, l’API expire encore après 4,001 secondes, code 28, sans réponse. L’écriture temporaire et les deux tests Rust préparés restent à exécuter.
+
+Mandat documentaire RETEX-004. `/root/m2_integrator` reprend l’écriture Git et l’accès exclusif au journal pendant la fusion du candidat `b9a25ad` dans `d1074cae`. Le périmètre couvre la règle de test, la base RETEX, le reçu du journal et les deux fichiers générés. Les quatre contrôles attendus couvrent les deux parents, l’identité des blobs documentaires, la préservation du journal de travail et la validation du dossier sur l’arbre intégré. Les deux revues documentaires sont acceptées. ROOT reprend le suivi et le retrait des artefacts après la remise.
+
+RETEX-004 intégré en `2fce37373e56e1a26f4f758e0121c210d55b7def`. L’intégrateur confirme les parents `d1074cae` et `b9a25ad`, l’arbre `3a8a516e68434046ad08c350a0087716cfd63dbf`, les cinq blobs vérifiés et la préservation du journal de travail. L’index est vide et le stash ciblé est retiré. La validation de l’arbre Git rend zéro erreur et zéro avertissement pour 401 fichiers, 420 empreintes et 3 788 liens. La première validation du checkout s’interrompt sur la déconnexion du partage. Après retour au chemin canonique, ROOT retrouve le même SHA et le journal de travail à l’identique. Le validateur direct via uv hors ligne termine alors avec zéro erreur et zéro avertissement, 401 fichiers, 499 empreintes et 3 829 liens. Le ping Docker expire encore après 4,002 secondes.
+
+Clôture du pack Settings. Les artefacts de validation consommés ont été retirés. Le serveur SMB laisse un fichier `.smbdeleteAAAa9144.4` de 1 930 432 octets qui empêche la suppression du répertoire `f012-settings-renderer/20261122`. `lsof` signale une couverture incomplète. ROOT attend la disparition du fichier ou l’identification de son consommateur avant de conclure au retrait physique. La branche Settings est déjà retirée.
+
+### Rétro G7 du cycle Settings
+
+- RETEX-002 a permis d’écarter le premier build Vite exécuté pendant une modification des sources. Les deux revues ont accepté les résultats rattachés aux sept entrées et aux trois artefacts du candidat figé. Le contrôle d’identité a un effet observé sur la preuve remise à l’intégrateur.
+- RETEX-004 a permis de s’arrêter au contrôle du socket lors de la reprise Docker. Le contrôle d’écriture et les tests Rust préparés attendent encore un moteur disponible. L’essai de reprise de la validation documentaire via uv est vert après reconnexion SMB.
+- Le contrôle dont l’effet touche le plus de lots est la validation du workflow de livraison. La revue des commandes existantes a identifié trois conditions de job invalides. Le contrôle statique des expressions couvre ce défaut sans démarrer les jobs distants. Les constats de ce cycle portent sur l’outillage et la chaîne de validation.
+
 ### Preuve du correctif CI
 
 Le workflow publié avec M1 à `8598866` et celui de départ de M2 ont le même SHA-256 `dbf4b32d92cbbfd86afa7c51184e200e0c5e9fedb0a54a602e20d2f2d30c329c`. `actionlint` v1.7.12, alimenté sur stdin avec ces octets figés et les analyseurs optionnels ShellCheck et Pyflakes désactivés, rend le code 1 avec trois expressions `hashFiles` invalides aux niveaux `jobs.*.if`. [GitHub documente les contextes autorisés](https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#context-availability). Les trois manifestes sont déjà suivis. Le candidat `699fd64` retire les gardes de job et utilise le `packageManager` exact du renderer dans les deux installations pnpm. La comparaison YAML conserve les quatre jobs, leurs commandes, déclencheurs et permissions. `actionlint` rend le code 0 sur le SHA-256 `9a10eb586910d845c37d1ae7c4c9265eaf52415f8148f943d192a7d065016ca1`. La relance locale sur le cache générique Go a permis de contrôler les deux révisions après l’attente du binaire sur SMB. Le résultat distant de M1 reste inconnu. Les erreurs d’accès HTTP 401/404 restent un constat distinct.
 
-Le correctif est intégré sur la branche M2 en `7c41995022056cb3db690e198f18953cac156d04`. Son blob correspond au contrôle actionlint accepté par les deux revues indépendantes.
+Revues de `699fd64` par les fils existants `/root/m2_retex_spec` (`01a20362-1ba8-7190-9d2f-bb60ecb49cbc`) et `/root/m2_retex_standards` (`01a20361-e591-7a91-bd0b-9cc6d9ce4158`), vérificateurs indépendants en lecture seule, parent natif `01a1ff0e-1688-78b2-8400-dc5d56cae11b`, compte de la session. Périmètre limité au workflow et aux reçus de `.claude/evidence/g0003-m2/ci-workflow/20261122/`. Les deux revues acceptent les champs modifiés, les trois manifestes suivis, l’usage du pnpm exact et la provenance des contrôles. Aucun job distant lancé.
+
+Le pack RETEX-004 est absent après retrait des 19 artefacts consommés. La référence de tâche `task/g0003-m2/retex-docker-reprise` sans checkout est supprimée après acceptation et vérifiée absente dans Git.
+
+Mandat d’intégration du correctif CI à `/root/m2_integrator` (`01a203d2-7a8f-7332-bed3-834ab66e50e4`). Un seul chemin dans le checkout canonique, `.github/workflows/ci.yml`. Le résultat attendu est la fusion locale à deux parents, ancrée sur `2fce3737` et le candidat accepté `699fd64`. Relire l’empreinte finale de l’unique workflow et le résultat statique établi. L’intégrateur assure l’écriture Git jusqu’à sa remise. ROOT conserve le journal, la vue et le nettoyage.
+
+Workflow CI intégré sans conflit en `7c41995022056cb3db690e198f18953cac156d04`. Parents `2fce3737` et `699fd64`, arbre `9ccfea800c065f335e6b4d89eed83f568c045ee9` identique au candidat. L’intégrateur confirme l’empreinte du workflow, `actionlint` vert, l’index vide et la restauration du stash précédent. La publication et la lecture distante restent ouvertes.
+
+Prochain test F003. La fixture `start_assignment_tests.rs` exerce déjà la file et le rejeu via IPC après un contexte et un bundle publiés par le banc. Son rôle de test actuel n’a pas de `model_policy.policy_ref`. Après le premier rouge du writer Settings, reprendre la publication du rôle épinglé et des sources de contexte autorisées. Le contrôle nominal utilisera `AssignTask` sur le socket, vérifiera le reçu et un bundle durable observable dans `GetInvocation` et rejouera le même reçu après un redémarrage. Le sous-cas actuel fournit une observation d’admissibilité synthétique. Le parcours du producteur de cette observation et la reprise du worker constituent les validations suivantes.
+
+ROOT a arrêté le transfert local de sources de la session Rust `96255` après plus de 1 h 55 d’attente dans `git archive` et le client `docker exec … tar`. La session se termine en code 143 avant Cargo. Les arbres figés et le conteneur sont conservés. Au retour de l’API, réconcilier l’état de l’extraction dans le conteneur, puis vérifier les écritures prévues par RETEX-004 avant toute relance. La session de composition `22960` reste ouverte avec la dernière erreur d’écriture constatée.
+
+RETEX-005 matérialise la décision issue de la rétro dans `4903961`. La règle circonscrit `actionlint` aux workflows modifiés. La base et le journal conservent la preuve sur les octets publiés et corrigés. Le premier `git archive` de qualification expire sur SMB. La lecture des blobs Git par lot a ensuite permis de régénérer et valider le même arbre documentaire, avec 401 fichiers, 420 empreintes, 3 791 liens, zéro erreur et zéro avertissement. ROOT demande à `/root/m2_retex_standards` (`01a20361-e591-7a91-bd0b-9cc6d9ce4158`) la vérification indépendante en lecture seule de la règle, du lien vers le reçu dans Git et de l’identité des fichiers générés. Le pack est `ci-workflow/20261122/retex-005` et le checkout reste le canonique.
+
+Standards accepte `4903961`. L’empreinte du manifeste `3d0c329eb4b24ff34e53a2d21663b003d1ab1ec64b909b7a3eec00254a2310b4`, la concordance des deux fichiers générés et le reçu vers lequel pointe la base sont vérifiés dans Git. `/root/m2_integrator` reprend l’écriture Git et les cinq chemins documentaires pour la fusion locale. ROOT reprend le journal après vérification de l’arbre et restauration du travail local.
+
+RETEX-005 intégré en `df1874213ee820dac8b1224a61ff15ca8f5b77b0`. Les parents sont `7c41995` et `4903961`. L’arbre `3155d3df90dd816ee30f13ff7ea29671699a0d03` est celui du dossier validé. L’intégrateur a restauré à l’octet le journal, le manifeste et les empreintes de travail. Le stash ciblé a été retiré et l’index vérifié vide. Aucun job distant n’a été exécuté pour ces intégrations.
+
+La référence `task/g0003-m2/ci-workflow` sans checkout est supprimée après la fusion et vérifiée absente dans Git. ROOT a retiré le cache temporaire `.claude/cache/actionlint` de la tentative interrompue, puis confirmé son absence. La recette utilise le cache générique Go pour le binaire amont et les octets du workflow lus sur stdin.
+
+Sur le checkout restauré après RETEX-005, `tools/design-package/validate.py .` via uv hors ligne passe avec zéro erreur et zéro avertissement, 401 fichiers, 499 empreintes et 3 832 liens. La vue courante régénérée passe `current_state.py . --check`. La ref `task/g0003-m2/retex-ci` n’avait aucun checkout et est absente du registre Git après `git branch -d`.
+
+Après la fin des revues, de l’intégration et du validateur direct, ROOT confirme l’absence de consommateur du pack CI, retire les 25 artefacts consommés et vérifie l’absence du répertoire `ci-workflow/20261122`. Le journal conserve la recette et les empreintes des entrées vérifiées.
+
+### Premier stockage Settings de la politique modèle
+
+ROOT a figé `task/g0003-m2/settings-policy-storage` à `5b16ac152228fb732dcd7571d5c9ad96f2a4ba17`, parent `df187421`, arbre `c7f8f27f70eb09f12e3660768ea8d8e1ec55b31e`. V021 ajoute la colonne `settings.model_policy_history_json` avec un tableau vide par défaut. Les métadonnées libres, les révisions et les migrations V001 à V020 sont conservées. Une entrée historique dans `extra_typed_json` ne fournit aucun droit. Le test Store prépare une sauvegarde réelle sur V020, exige le refus sans sauvegarde, puis compare les Settings après la migration. Le test historique F005 cible toujours V020.
+
+Le contrôle DDL a d’abord échoué avant l’implémentation sur l’absence de colonne. Le script `policy-storage-sql.py --ref <SHA complet>`, dans le pack `.claude/evidence/g0003-m2/f003-policy/20261122/`, a ensuite relu les migrations depuis Git. Sur SQLite 3.54.1 en mémoire avec `foreign_keys=ON` et `trusted_schema=OFF`, `df187421` échoue au même endroit et `5b16ac1` réussit les quatre contrôles. Les Settings et leurs révisions sont conservés, les écritures historiques peuvent omettre la colonne, les formes JSON invalides sont refusées et les deux scopes restent isolés. Les vérifications d’intégrité SQLite réussissent. V021 porte le SHA-256 `218a5d56f9185a8ad7a6850597ba5f939b94d220b439240d41f2018306e17737`. `git diff --check df18742..5b16ac15` termine en code 0.
+
+Les relecteurs existants `/root/m2_policy_wire_spec` (`01a20383-74fe-7551-ae84-9c4118134b9d`) et `/root/m2_policy_wire_standards` (`01a20383-438d-7320-bb83-392e6e351109`) ont repris un mandat de lecture seule sur les quatre chemins et le pack. Parent natif `01a1ff0e-1688-78b2-8400-dc5d56cae11b`, compte de la session, checkout canonique. Ils acceptent le diff et les preuves SQLite. La compilation, la migration via le Store et le writer IPC restent non vérifiés. Les deux remises sont reçues et ROOT reste responsable de la prochaine exécution.
+
+Le socket Docker a expiré après 5 001 ms sans réponse et la session `22960` était encore ouverte lors de sa dernière lecture. RETEX-004 conduit à reprendre d’abord l’état du banc et les deux écritures temporaires quand l’API répond. Exécuter alors sur le candidat figé `cargo test --locked --offline -p unleash-store --test t_f002_005_migrations migration_v020_to_v021_preserves_settings_without_granting_model_authority -- --exact` et `cargo test --locked --offline -p unleash-store --test t_f005_run_plan t_f002_005_preserves_legacy_run_and_refuses_activation_with_unknown_budget -- --exact`. Le premier rouge du writer attend le test préparé `start_assignment_tests::publishes_a_role_model_policy_through_settings` par `cargo test --locked --offline -p unleash-daemon --lib` avec le filtre exact. V021 reste un candidat local. Le compteur M2 est à 13/16.
+
+### Test de publication et de rejeu par IPC
+
+Dans le même checkout, ROOT a confié deux mandats de lecture seule aux fils existants `/root/m2_policy_wire_spec` (`01a20383-74fe-7551-ae84-9c4118134b9d`) et `/root/m2_positive_authority` (`01a20374-0e80-7230-8364-edafcb5afc71`), parent natif `01a1ff0e-1688-78b2-8400-dc5d56cae11b`. Spec constate que le test initial pouvait passer avec une entrée arbitraire. L’architecte localise le raccord dans la transaction commune après `tx_set_settings`. La lecture du profil exact peut reprendre le contrôle utilisé par les préférences, qui recoupe aussi le reçu de configuration et l’état des objets. Les deux mandats sont rendus. ROOT conserve l’écriture sur le seul test et les preuves dans le pack existant.
+
+Candidat de test `ca9b2444038beb80ab50160800f982e140e9e1f3`, parent `5b16ac1`, arbre `2f861c83843f632faa0b224201e04ff665953601`. Il ajoute uniquement le test `publishes_a_role_model_policy_through_settings`. Il compare la portée, le profil exact, les limites, l’auteur et le lien au reçu, puis relit la projection entière après redémarrage et rejeu. Une nouvelle commande à révision périmée attend `RevisionConflict`. SHA-256 du fichier de test `1b52d656de3c8616ea967c88b542541ac2280aeeb54ed874f353d7d05636251a`. `git diff --check 5b16ac15..ca9b2444` passe.
+
+Le contrôle `settings-writer-fixture-schema.log` charge le payload littéral du test depuis Git, y substitue la référence de profil de la fixture canonique et le valide contre le schéma IPC du même commit. La publication est valide et le schéma refuse une version fournie par le client. Le rejet attendu du writer actuel reste à observer en Rust. Les refus sémantiques et la révocation feront l’objet de parcours distincts.
+
+Reprise du banc selon RETEX-004. Le `_ping` expire après 5 003 ms et les deux chemins locaux du socket pointent vers le même moteur. La session `22960` a encore un handle ouvert. L’espace disponible sur Data est d’environ 83 Gio. Le contrôle des listeners observe un processus Docker avec une couverture incomplète et ne permet pas de désigner les conteneurs affectés. ROOT a demandé l’accord de Louis pour le redémarrage de Docker Desktop. La mise à jour du test et le contrôle de schéma sont terminés. Les deux tests Store et le premier test du writer attendent le retour du banc.
+
+### Compatibilité SQL et dossier V021
+
+Le contrôle `python3 -B .claude/evidence/g0003-m2/f003-policy/20261122/policy-storage-upsert.py 5b16ac152228fb732dcd7571d5c9ad96f2a4ba17` réussit. Il vérifie le checksum de l’archive locale de `libsqlite3-sys` contre `Cargo.lock`, compare le `sqlite_source_id()` de la connexion en mémoire à celui de l’en-tête livré, puis applique les migrations du candidat avec `foreign_keys=ON` et `trusted_schema=OFF`. L’UPSERT est extrait de `projects_settings.rs` au même SHA, empreinte SQL `04adc588f3577e71003fb72c46370c2e84fd60ab99afd50a1d5c8f095567eeca`. Une édition des réglages du projet conserve les octets de son historique et laisse `user/default` intact. Un rollback de cette édition conserve la révision et l’historique. Une annulation de V021 conserve la forme de V020 et ses données. Une nouvelle migration réussit ensuite. La lecture de `Cargo.lock` par `git show` a d’abord expiré sur SMB. La recette vérifie l’identité des blobs locaux contre le candidat et lit par lot les objets manquants. Les tests de l’API Store et la reprise après crash restent ouverts.
+
+ROOT a documenté la colonne V021 dans le contrat SQLite et lié ce contrat à l’interface F012. La référence `task/g0003-m2/settings-policy-storage` avance à `b68817917b309fb229f4b3e0f525a2dbc035f6f5`, parent `5b16ac1`, arbre `0c5bb165204468e52f79052fb36785b4c0c1bba7`. Le diff ajoute les deux passages documentaires et les fichiers générés correspondants. La régénération et le validateur officiels donnent zéro erreur et zéro avertissement sur l’arbre du candidat, avec 401 fichiers, 420 empreintes et 3 793 liens. Le contrôle direct du checkout donne aussi zéro erreur et zéro avertissement, avec 499 empreintes et 3 834 liens. Le complément V019 du checkout reste en cours et hors du candidat.
+
+Les relecteurs existants `/root/m2_policy_wire_spec` (`01a20383-74fe-7551-ae84-9c4118134b9d`) et `/root/m2_policy_wire_standards` (`01a20383-438d-7320-bb83-392e6e351109`), parent natif `01a1ff0e-1688-78b2-8400-dc5d56cae11b`, ont rendu leurs mandats de lecture seule sur le delta V021 et le pack existant. Spec accepte le complément et la portée de la preuve SQL. Standards confirme les quatre SHA-256 documentaires depuis Git, le validateur à zéro erreur et l’identité des fichiers produit entre `5b16ac1` et `b688179`.
+
+`git ls-remote` confirme `origin/dev@8598866`. La lecture des résultats GitHub Actions pour ce SHA renvoie HTTP 404. La lecture des métadonnées via le client API renvoie HTTP 401. Le socket Docker expire encore et la session de composition `22960` reste ouverte. L’accord de redémarrage demandé précédemment reste en attente. Les validations Rust et le writer de publication restent ouverts. M2 reste à 13/16.
+
+### Préparation de la qualification Q-19, 22 novembre 2026
+
+Sur le Mac, le bundle Ollama et `GET /api/version` donnent `0.40.16`. Deux GET directs sur `127.0.0.1:11434` avec Python `http.client`, délai de 2 s et réponse bornée à 1 Mio donnent HTTP 200 pour `/api/version` et `/api/tags`. L’inventaire renvoie `models=[]`. Le placement d’une inférence et le réglage effectif du relais cloud restent à vérifier. LM Studio est absent des dossiers d’applications inspectés et aucun `llama-server` ne figure dans le PATH de travail. Les cas réels Q-19 restent non exécutés.
+
+Le skill `research` a confié le relevé des sources primaires à `/root/m2_q19_provenance` (`01a20426-412f-7751-8b47-863564c890b2`), Terra 6.1 ultra, parent `01a1ff0e-1688-78b2-8400-dc5d56cae11b`, compte de la session. Mandat ouvert à 16:45:45 UTC sur le checkout canonique `goal/g0003-m2@df187421`. La remise couvre exclusivement la section Q-19 des [sources locales](../../../research/local-model-sources.md). Les cartes des éditeurs, les métadonnées JSON des révisions et les pages des fichiers épinglés répondent HTTP 200. Le diff vérifié rapporte les deux fichiers Q4_K_M, les licences Apache-2.0, les tailles exactes et les SHA-256 publiés. Le mandat est rendu. Les fichiers disponibles à vérifier lors de la recette représentent 5 111 890 112 octets pour une copie des deux GGUF. La disponibilité réelle de ces fichiers et les ressources de chaque moteur restent à établir avec le mandat d’essai.
+
+Le [protocole G7](../../../dev/goal-protocol.md#7-clôture-et-rapport) pointe vers les deux fichiers amont de la révision `abeeaf95660ba9e8b7c753eb38f441ca707a8823`, observée dans le verrou local des skills. Les deux liens ont été consultés. Ce raccourci permet de retrouver la grille de `retro` depuis un checkout neuf. La base RETEX conserve la preuve de chaque correction et présente à `retro` les effets vérifiés et les preuves encore attendues. RETEX-004 reste la condition de reprise du banc Rust.
+
+### F012 / F014 — vérification locale d’un profil dans Settings, 22 novembre 2026
+
+ROOT, seul writer du renderer sur le checkout canonique `df187421`, avance le sous-cas `validate_config` de REQ-MODEL-013, REQ-MODEL-018 et PAR-LOCAL-01 pendant l’attente du banc Rust. Le clic dans Settings doit transmettre `TestProviderProfile` pour la portée, l’UUID et la version affichés, avec le reçu de configuration renvoyé par `GetProviderProfile` et des limites d’effet modèle à zéro. La relecture vérifie la phase, le probe et la référence de résultat lorsqu’elle figure au reçu. Un rejeu autorisé reprend la commande originale. Si l’issue est inconnue, le renderer relit l’observation associée sans réémettre la commande.
+
+Tests d’abord selon `tdd`. Le reçu Chrome rouge rapporte que sur le renderer de `df187421`, le navigateur ouvre Settings, sélectionne le profil et lit la version exacte via le pont sur fixture. L’assertion échoue sur l’absence du bouton de vérification. La variante locale de test réutilise esbuild et Rollup WebAssembly aux versions verrouillées et exclut la surveillance facultative `fsevents` de ses exécutions ponctuelles. La trace du chargeur et le fichier natif ouvert attribuent un blocage à `fsevents.node` sur SMB. Tauri et daemon réels restent suivis dans la composition M2.
+
+Le candidat `8be46d72c353989af5fb926d58d02e2f4eddf89b`, parent `df187421`, arbre `b628cf98703cdb18bd659a1d7d52ca32b4c3b9c7`, porte quatre fichiers du renderer. L’index alternatif concorde avec les quatre sources, le verrou, la fixture et les entrées du parcours. Les revues du candidat reprennent `/root/m2_settings_gui_spec` (`01a203ad-d8da-7561-892b-5d812d59d102`) et `/root/m2_settings_gui_standards` (`01a203ad-92ea-7600-ad99-3623a3b52ca2`), Sol 6.1 high, parent natif `01a1ff0e-1688-78b2-8400-dc5d56cae11b`, sur le compte de la session. Mandats de lecture seule sur le diff et le pack. Les verdicts et les derniers contrôles conditionnent l’intégration.
 
 ### Preuve RETEX-006
 
-Le 22 novembre 2026, les essais Settings sur SMB restent bloqués dans `dlopen`. Le second essai remplace déjà esbuild et Rollup par leurs distributions WebAssembly. `lsof` rattache son attente à l’ouverture de `fsevents.node` 2.3.3, utilisé pour la surveillance facultative des modifications.
+Node 22.23.5 exécute les deux commandes ponctuelles via `node --import <pack>/use-wasm.mjs`. Le hook `node:module.registerHooks` redirige `esbuild/lib/main.js` vers `esbuild-wasm` 0.28.2 et `rollup/dist/native.js` vers `@rollup/wasm-node` 4.68.5. Il expose l’absence de `fsevents` à `chokidar`, dont le chargement est facultatif. Les intégrités SHA-512 des deux archives ont été comparées aux métadonnées du registre npm. Le verrou et les dépendances installées du projet sont conservés.
 
-Sous Node 22.23.5, le banc utilise un hook `node:module.registerHooks` chargé par `node --import`. Il redirige `esbuild/lib/main.js` vers `esbuild-wasm` 0.28.2 et `rollup/dist/native.js` vers `@rollup/wasm-node` 4.68.5. Le hook renvoie `MODULE_NOT_FOUND` à la résolution facultative de `fsevents`. Les intégrités SHA-512 des deux archives concordent avec le registre npm. Le banc ponctuel réutilise le verrou et les autres dépendances du projet.
+Le build Vite 7.3.8 transforme 1 379 modules et termine en 27,99 s avec l’avertissement de taille du bundle JS. Le premier Vitest lancé avec ce banc réussit les quatre tests de validation, avec trois lectures filtrées. La première exécution sans filtre réussit 7/7 en 1 198,84 s dont 2,91 s pour les assertions. Elle a chevauché la correction du fichier de tests. Ces deux sorties démontrent la reprise du banc. Chrome sur le bundle esbuild traverse la validation au clavier, lit l’observation de la version exacte et conserve le focus. Le contrôle des deux thèmes et des quatre largeurs donne un contraste de 14,01:1 en clair et 12,58:1 en sombre, sans débordement. Le banc navigateur substitue le pont Tauri par une fixture IPC.
 
-Dans le renderer, lancer `node --import <hook> ./node_modules/vite/bin/vite.js build --outDir <pack>/vite-dist`, puis `node --import <hook> ./node_modules/vitest/vitest.mjs run src/__tests__/providerProfiles.test.tsx --pool=threads --maxWorkers=1 --minWorkers=1`. Vite 7.3.8 transforme 1 379 modules et termine en 27,99 s avec un avertissement de taille. Vitest 3.2.7 termine d’abord avec quatre tests réussis et trois filtrés. L’exécution sans filtre réussit 7/7 en 1 198,84 s. Cette campagne a chevauché une correction des mocks et démontre la reprise du banc. La fiche M2 donne l’état des contrôles du candidat et de la qualification Tauri avec le daemon.
+Sur le même bundle `8be46d72`, un second scénario Chrome retient le reçu d’une vérification utilisateur. La portée passe à Atlas et le détail d’un autre profil s’affiche avant la libération du reçu. Après résolution de la réponse tardive et deux images, l’écran reste sur Atlas, sans changement de statut ni nouvel appel IPC. La seule mutation est la commande utilisateur initiale. Sortie du banc code 0.
+
+Deux autres exécutions Chrome terminent avec le code 0 sur ce bundle. Quand la réponse de commande est perdue après engagement, le profil exact est relu et l’observation est affichée après une seule mutation. Un refus temporaire `after_backoff` permet une reprise au clavier, avec égalité de l’intégralité des deux enveloppes de commande.
+
+ESLint strict termine avec le code 1 sur `8be46d72`, avec sept erreurs, toutes dans `providerProfiles.test.tsx` et aucune dans les deux sources TypeScript du produit. Le candidat corrigé `39e927107aef98f839748f75705b9713cba70c7c` a le même parent. Seul le fichier de tests diffère du premier candidat. Les mocks rendent des promesses explicites, le refus de fixture transporte un objet Error avec les champs IPC utiles et les deux UUID sont vérifiés séparément. Prettier ne modifie pas le fichier. `git diff --check` et `tsc --noEmit` terminent avec le code 0. L’ESLint de ce fichier et les sept tests Vitest sont relancés sur les sources corrigées. Les preuves Chrome et Vite s’appliquent aux mêmes sources, dépendances et verrous du produit.
+
+La relance `pnpm exec eslint --max-warnings 0 src/__tests__/providerProfiles.test.tsx` termine code 0, sortie vide (session `92582`, reçu `e3ceb3`). Le premier contrôle conserve sa portée sur les deux fichiers TypeScript produit, dont les empreintes sont identiques. `tsc --noEmit` termine code 0 (session `49892`, reçu `d70acd`). Le fichier de tests corrigé a pour SHA-256 `f35645ef6f046de1e192ebe636a8ec711c1be8319f30016bae8ff7027d50260e`. `git ls-remote origin refs/heads/dev` confirme `85988665786b1b14d1ca5d74a4fbaba9e5cee2b0`.
+
+Vitest 3.2.7 lancé après correction avec le hook WebAssembly et le filtre de fichier `src/__tests__/providerProfiles.test.tsx` termine avec 7 tests réussis, zéro échec, zéro filtré en 491,29 s (session `72963`, code 0, reçu `c36bb2`). Le cas d’un résultat absent relit l’observation sans deuxième commande. L’empreinte du log est `2ae2dde2da7a27b40a53123e938ec43114fb401f4cd457478d81d8f9c0d03cd3`. Les 24 empreintes d’entrée concordent. Le fichier corrigé passe Prettier en 218 ms sans changement (session `33123`, code 0, reçu `d969e9`). La revue Spec accepte ces résultats sur `39e9271`. La composition Tauri/daemon reste ouverte.
+
+Le candidat documentaire `9832b3d` contient la règle SMB, la base RETEX-006, le reçu de la reprise du banc et les liens amont de G7. ROOT a exporté les seuls fichiers suivis du dossier avec `git ls-tree` et `git cat-file --batch` dans le pack, puis appliqué les six fichiers de la correction, dont le manifest et les checksums issus de `regen.py`. `validate.py` donne 401 fichiers, 420 empreintes, 3 794 liens, zéro erreur et zéro avertissement (session `22051`, code 0, reçu `d89c2c`). Le mandat de vérification documentaire est repris par `/root/m2_retex_standards` (`01a20361-e591-7a91-bd0b-9cc6d9ce4158`), lecture seule sur ce candidat et ces reçus.
+
+Les deux revues indépendantes acceptent le candidat renderer `39e9271` et ses contrôles ciblés. Le mandat d’intégration locale revient à `/root/m2_integrator` (`01a203d2-7a8f-7332-bed3-834ab66e50e4`, parent `01a1ff0e-1688-78b2-8400-dc5d56cae11b`, compte de la session). L’agent a la main Git sur les quatre fichiers du candidat et vérifie la composition locale. Les autres travaux du checkout et l’ancien stash restent sous leur propriété. Le retrait des preuves et de la branche reçoit une vérification ROOT après intégration.
+
+Le renderer est intégré en `601980d959bcce6a3bd8953f83eb785c4170075b`, parents `df187421` et `39e9271`, arbre exact `72dcdc082ba2a83b5a0630de6fc959e620e2e228`. L’index est vide, les quatre chemins sont propres, les empreintes du WIP extérieur contrôlé concordent avant et après, le stash ciblé est retiré et l’ancien stash est rétabli. Les contrôles ciblés sont réutilisés sur l’arbre identique. L’avertissement Vite de taille reste visible. M2 reste à 13/16. Le socket Docker expire à nouveau sur `GET /_ping` en 5,009 s sans octet (code 28, à 17:53 UTC). La session de composition Rust `22960` reste ouverte et les validations natives attendent le banc.
+
+La revue de `9832b3d` accepte le périmètre documentaire, les liens de G7 et l’identité des sorties générées, avec le reçu limité à la reprise du banc. L’intégrateur existant reprend le mandat de correction documentaire sur les six chemins de ce candidat après avoir rendu le mandat renderer. Le WIP du journal, du manifest et des checksums est préservé.
+
+RETEX-006 et les liens épinglés de G7 sont intégrés en `a318cc146bb619cfdad5e0b5b6038c4a35904a27`, parents `601980d` et `9832b3d`. Les six blobs documentaires concordent avec le candidat et les sources renderer concordent avec `601980d`. Les deux preuves restent applicables. L’index est vide. L’intégrateur a restauré les six fichiers de travail à l’octet, vérifié le WIP et rétabli l’ancien stash. Les vérificateurs et l’intégrateur ont rendu leurs mandats.
+
+La rétro G7 retient l’entrée RETEX-006 et le diagnostic du fichier natif précis. L’effet est vérifié par le passage de l’attente avant les premières assertions à un build et sept tests renderer réussis. La dernière campagne prend 491,29 s sur SMB. Le coût de chargement reste supérieur au coût des assertions et les contrôles Rust suivent RETEX-004.
+
+Après acceptation et départ des lecteurs, ROOT vérifie l’ascendance des deux candidats et l’absence de checkout pour leurs branches de tâche. Les deux branches sont retirées sans force et les refs sont vérifiées absentes. Les processus du banc sont terminés. Le pack dédié est retiré le 22 novembre à 18:01 UTC et son absence physique est vérifiée. Le relevé avant retrait compte 667 fichiers, 31 052 089 octets logiques et 34 494 464 octets alloués.
+
+### Contrat de lecture des politiques de rôle — T-F012-002
+
+Le 22 novembre, ROOT reprend sur `a318cc1`. Le socket Docker expire après 5,004 s sans octet et la session de composition `22960` reste ouverte. RETEX-004 conduit à conserver cette exécution et à attendre le retour de l’API avant les deux vérifications d’écriture. Les candidats V021 `b688179` et test de publication `ca9b244` sont toujours présents.
+
+ROOT prend l’écriture du schéma de réponse de `ReadSettings`, de sa fixture et des consommateurs documentaires et de validation ciblés. Le point d’entrée est la réponse IPC publique prévue pour T-F012-002. Le contrat de la projection doit conserver les autres réglages dans le résultat et décrire la version exacte, son reçu de publication et la révocation comme fait distinct. La fixture couvre une version révoquée et une version toujours active. La validation passe par le registre JSON Schema local avant la revue indépendante. Les contrôles Rust du writer et de V021 restent dans leur mandat existant.
+
+Sur les deux schémas identiques à `a318cc1`, la fixture projet passe mais le contrôle de référence échoue car l’enveloppe accepte une publication sans reçu (code 1, reçu `d04066`). La variante `read_settings_model_policies_response` réussit les 15 contrôles, dont 12 rejets structurels, avec validation des formats et résolution des références dans le registre local (code 0, reçu `524b62`). La portée utilisateur vide et les autres résultats de requêtes restent valides. SHA-256 du schéma de réponse `c97ee8d5fb4f7e42bb3e8f071ff1c0d4a75a9a720f67561af496f35fa9c69a4a`, de la fixture `2f69a82b85aa58a75b692ba2811e8568a3b51bc669f28723992c13cb84420fa5`. Le schéma de commande existant fournit les formes communes des profils et plafonds.
+
+Le test IPC `publishes_a_role_model_policy_through_settings` attend désormais la même référence dans le reçu et la projection, plus `revocation=null` à la publication. La branche existante `task/g0003-m2/settings-writer-red` avance à `9f3dac2f5941aa3bf0b171303ded2c3757e2c888`, enfant de `ca9b244`, un seul fichier modifié. Son SHA-256 vaut `aad887ff79b4094272e8655c52e6f017897cb18cdff6484795790fa508563a79`. Le test est préparé et attend encore une exécution Rust dans Docker.
+
+Le candidat documentaire `64290ec3ab1e021730bd618aec7501da73da1f61` a pour parent `a318cc1` et pour arbre `547577746e34560068625dcb46e7130afb494045`. Il contient sept fichiers, dont le manifest et les checksums générés. Le lien V021 reste dans son candidat séparé `b688179`. Le contrôle direct du dossier donne 402 fichiers, 500 empreintes, 35 documents valides et zéro erreur. Dans l’export des seuls fichiers du candidat, la fixture privée du reçu provoque exactement l’erreur `result/model_policy_versions/0: 'command_receipt_id' is a required property`. Après restauration de la fixture, `regen.py` et `validate.py` réussissent avec 402 fichiers, 421 empreintes, 27 schémas, 35 documents valides, 3 797 liens et zéro erreur ou avertissement (session `20570`, reçu `bb851f`). `git diff --check a318cc1..64290ec` passe. La preuve couvre le contrat de réponse et son validateur.
+
+À 18:21 UTC, reprise de `/root/m2_policy_wire_spec` (`01a20383-74fe-7551-ae84-9c4118134b9d`) et `/root/m2_policy_wire_standards` (`01a20383-438d-7320-bb83-392e6e351109`), Sol 6.1 high, parent natif `01a1ff0e-1688-78b2-8400-dc5d56cae11b`, compte de la session. Mandats en lecture seule du diff figé, des autorités T-F012-002 et du pack `.claude/evidence/g0003-m2/f003-policy/20261122/settings-read-contract/`. Ils vérifient chacun leurs critères et rendent le mandat avant intégration ou retrait des preuves. ROOT conserve l’écriture du journal et la reprise des contrôles Rust.
+
+Spec et Standards acceptent `64290ec` et rendent leurs mandats. Les deux revues recalculent les sept empreintes depuis Git et relisent les sorties positives et négatives. Le choix de la définition ne modifie ni les autres réponses de requête ni les règles de publication. La concordance de la référence avec les champs, l’atomicité et l’autorisation restent des critères de l’exécution daemon.
+
+Mandat d’intégration locale repris par `/root/m2_integrator` (`01a203d2-7a8f-7332-bed3-834ab66e50e4`), parent natif `01a1ff0e-1688-78b2-8400-dc5d56cae11b`, compte de la session. Écriture Git exclusive sur le checkout canonique pour la fusion des sept chemins de `64290ec`. Le mandat couvre la conservation du WIP et la comparaison de l’arbre fusionné au candidat validé. ROOT reprend le suivi et le retrait de la branche et des preuves après remise.
+
+La fusion `7eb1bd02501421cb6d58de8870745ea23547545b` a pour parents `a318cc146bb619cfdad5e0b5b6038c4a35904a27` et `64290ec3ab1e021730bd618aec7501da73da1f61`. Son arbre `547577746e34560068625dcb46e7130afb494045` est identique au candidat. Le validateur du candidat couvre donc l’arbre intégré. L’intégrateur vérifie les sept empreintes, le diff et l’index vide. Les six contenus suivis en cours, dont le lien V021, sont restaurés à l’octet. La fixture intégrée correspond à la sauvegarde ponctuelle. Les empreintes des 66 fichiers contrôlés et les 112 entrées de statut du relevé extérieur concordent. Le seul stash de l’opération est retiré et l’ancien `refs/stash` est rétabli. L’intégrateur a rendu l’écriture Git.
+
+Recette conservée. Sur l’arbre de la fusion, lancer `python3 -B tools/design-package/regen.py .` puis `uv run --offline --no-project --with jsonschema python -B tools/design-package/validate.py .`. Dans un export ponctuel du dossier, retirer `result.model_policy_versions[0].command_receipt_id` de la [fixture IPC](../../../examples/ipc-read-settings-model-policies-response.json), régénérer les empreintes et vérifier que la seule erreur vise ce champ. Pour les contrôles ciblés, charger les schémas de commande et de réponse dans un registre local, avec `FormatChecker`, et sélectionner le fragment `#/$defs/read_settings_model_policies_response`. Reprendre la fixture projet et le résultat utilisateur vide. Tester une mutation à la fois sur les reçus, les champs fermés, la version de profil, le plafond de tokens, la référence, le principal, les scopes et le watermark. Vérifier une requête existante avec l’enveloppe générique. Les tests d’identité et de durabilité du daemon gardent leur preuve distincte.
+
+À 18:22 UTC, le contrôle de reprise du socket expire en 5,008 s sans octet (code 28, reçu `c5aa21`). La session `22960` reste ouverte à la seconde lecture (reçu `086137`). La reprise des trois vérifications Rust dépend d’abord de la réponse de l’API et de l’écriture dans les deux chemins utilisés par le banc. Ce sous-lot intégré laisse M2 à 13/16.
+
+La vue M2 régénérée passe `current_state.py . --check`. Sur le checkout restauré, `regen.py` et `validate.py` terminent avec 402 fichiers, 500 empreintes, 27 schémas, 35 documents valides, 3 840 liens et zéro erreur ou avertissement (session `58941`, résultat `04844a`).
+
+Après remise des trois mandats, ROOT vérifie que le candidat est ancêtre du HEAD du goal, que sa branche n’a aucun checkout, puis retire la branche sans force et confirme l’absence de la ref (reçu `05590e`). Les deux index alternatifs concordent avec les arbres déjà conservés dans Git et la sauvegarde ponctuelle concorde avec la fixture intégrée. Le contrôle des processus ne trouve aucun consommateur du pack dédié. Le relevé `lsof` n’affiche aucun descripteur dans ce chemin et signale un autre montage SMB non accessible. Le pack d’intégration du contrat est retiré le 22 novembre à 18:31 UTC. Son absence physique est vérifiée. Avant retrait, il contenait 502 fichiers, 5534251 octets logiques et 5765120 octets alloués. Les branches de V021 et du test IPC, ainsi que les preuves de stockage voisines, restent disponibles.
 
 ### Précondition Q-19 — modèle d’embedding sur Ollama
 
@@ -2294,21 +3101,21 @@ Recette. Vérifier le fichier à la révision épinglée par taille, SHA-256 et 
 
 La rétro de ce cycle retient le contrôle de l’API sur le PID en démarrage et la reprise du modèle par le manifeste déjà engagé. Le premier changement a permis d’atteindre HTTP 200 après deux expirations. Le second a permis de tester ce même modèle sans nouvel import. Ces deux effets sont rattachés à RETEX-004. Aucun EV du produit n’est déclaré acquis par ces appels directs au moteur.
 
-### Résultats du pré-essai Nomic à 8 192 tokens
+À 18:51 UTC, ROOT reprend `/root/m2_q19_provenance` sur le constat de contexte, avec le même UUID, parent, modèle et compte. L’appui en lecture seule vérifie les sources officielles du modèle Nomic et d’Ollama v0.40.16. La remise doit établir si une variante du même modèle fournit une piste attribuable pour 8 192 tokens avec une preuve de métadonnées vérifiable. Aucun téléchargement de poids ni changement de la matrice pendant cette recherche.
 
-Le 22 novembre, le fichier Q4_K_M à la révision Nomic `0188c9b` fournit 84 106 624 octets, vérifiés avec SHA-256 `d4e388894e09cf3816e8b0896d81d265b55e7a9fff9ab03fe8bf4ef5e11295ac` (HTTP 200, session `27230`, reçu `fbbf76`). L’inspection lit GGUF v3, 112 tenseurs, architecture `nomic-bert`, type de fichier 15, pooling de moyenne, 768 dimensions, base RoPE 1 000 et contexte 2 048. L’appui de recherche a remis les clés de [llama.cpp](https://github.com/ggml-org/llama.cpp/blob/b12177/src/llama-arch.cpp), son [lecteur de modèle](https://github.com/ggml-org/llama.cpp/blob/b12177/src/llama-model.cpp), le graphe [NomicBert](https://github.com/ggml-org/llama.cpp/blob/b12177/src/models/bert.cpp) et le [pin amont d’Ollama v0.40.16](https://github.com/ollama/ollama/blob/v0.40.16/LLAMA_CPP_VERSION). La conversion ci-dessous produit un candidat identifié séparément du modèle publié.
+Candidat documentaire `b6b5b36932fb50c17dfaed9e777940b98326a9da`, parent `7eb1bd0`, arbre `7fd1d199642fec3b1478b12f838d8f2aed56c498`. Il porte les sources Q-19, le reçu append-only, la règle de disponibilité, RETEX-004 et les deux dérivés régénérés. Les mandats et résultats antérieurs du journal de travail restent hors du candidat. Le dossier exporté à partir de Git termine avec 402 fichiers, 421 empreintes, 27 schémas, 35 documents et 3 800 liens, zéro erreur ou avertissement (session `51607`, code 0, reçu `ceeccd`). Le checkout complet donne zéro erreur et avertissement, 500 empreintes et 3 843 liens (reçu `a6c0ef`). La vue courante est à jour (reçu `364227`). `git ls-remote --exit-code origin refs/heads/dev` confirme `85988665786b1b14d1ca5d74a4fbaba9e5cee2b0`. Le contrôle Docker le plus récent rend le code 28 en 5,003 s, sans octet (reçu `cc1a09`). La session `22960` conserve son handle sans nouvelle sortie (reçu `bfb58b`).
 
-Recette reproductible du candidat. Vérifier le SHA-256 et les positions GGUF sur le fichier source épinglé. Écrire la valeur little-endian `uint64=26` à l’offset 16 (nombre de métadonnées précédent 23) et `uint32=8192` à l’offset 202 (ancien contexte 2 048). Copier les métadonnées jusqu’à l’offset 749 820 exclu. Ajouter, dans cet ordre, `nomic-bert.rope.scaling.original_context_length` (`uint32` 2 048), `nomic-bert.rope.scaling.type` (chaîne `yarn`) et `nomic-bert.rope.scaling.factor` (`float32` de `1 / 0.75`, valeur relue 1.3333333730697632). Chaque entrée GGUF est une longueur `uint64`, la clé UTF-8, le code `uint32` du type (`4`, `8`, `6` respectivement), puis la valeur (une chaîne commence par sa longueur `uint64`). Copier sans modification la table des tenseurs source `[749820, 756635)`, compléter avec des zéros jusqu’à l’alignement 32 (données à 756 800), puis copier la section de données source `[756640, fin)`. Le résultat mesure 84 106 784 octets, SHA-256 `3d2c2440e8c801ceada28dcdd959be8eaa9d94a0b3b0cb27b18037a9d4a36232`. La table et la section de données concordent à l’octet, empreinte commune de la section `9b2ce52c7b05aa70a09525935b5a20aa100f55f7cb5690e3d66a821d5343845e`. Le source reste à son empreinte initiale (session `4687` code 0, reçu `d72368`).
+À 18:52 UTC, `/root/m2_retex_spec` et `/root/m2_retex_standards` reprennent les revues indépendantes du candidat, en lecture seule. Standards reprend l’UUID `01a20361-e591-7a91-bd0b-9cc6d9ce4158`. Spec reprend l’UUID `01a20362-1ba8-7190-9d2f-bb60ecb49cbc`. Les deux sont rattachés au parent `01a1ff0e-1688-78b2-8400-dc5d56cae11b`, compte de la session, Sol 6.1 high, checkout canonique et preuves dans le pack du lot Q-19. ROOT garde l’écriture du journal. Clôture des mandats avant intégration et retrait du pack.
 
-ROOT lance Ollama 0.40.16 avec le binaire signé vérifié `5c3cf935be8d896433a5caefefc8857bc2bb9e32c77c35e7c3d38b7c5919822f` sur un port loopback éphémère. Les écritures sont confinées au pack et la lecture du home utilisateur est refusée lors du contrôle de lancement. Un PID vérifié détient le listener. Reprendre les réglages du pré-essai Ollama précédent, avec `num_ctx=num_batch=8192`, deux threads, un slot, cloud désactivé, magasin dédié, `truncate=false`. Import de ce fichier sur `/api/blobs` HTTP 201 puis `/api/create` HTTP 200. L’inventaire, le manifeste natif `cc63c3ab718ec9ae0a301397dec59fa2f1b25b52ffd14b25ee3935fcf4a40cce`, le blob exact et `/api/show` concordent. Le journal du runner indique `n_ctx_orig_yarn=2048`, `freq_scale=0.75`, `n_batch=n_ubatch=8192` et `n_ctx_slot=8192`. `/api/ps` confirme 8 192 et 607 188 418 octets déclarés en mémoire et VRAM sous Metal. Mac M4 Max, macOS 27.2.1, 128 Gio.
+L’appui Q-19 rend son mandat. ROOT recoupe dans la [configuration Nomic amont épinglée](https://huggingface.co/nomic-ai/nomic-embed-text-v1.5/blob/7528b56c55d6e85353b78b1d998427c385713e52/config.json) les valeurs `n_positions=8192` et `max_trained_positions=2048`. Le [runner Ollama v0.40.16](https://github.com/ollama/ollama/blob/v0.40.16/llm/server.go) borne `num_ctx` à la valeur du fichier chargé. Le [traitement d’embedding](https://github.com/ollama/ollama/blob/v0.40.16/server/routes.go) renvoie l’erreur de longueur si la troncature est désactivée. L’appui n’a trouvé aucune variante GGUF officielle déclarant 8 192 dans les métadonnées vérifiées. ROOT conserve le fichier épinglé comme résultat mesuré et poursuit la recherche d’un artefact du même modèle, ou d’une conversion reproductible à une révision distincte, avant toute qualification. Aucun changement au seuil Q-19.
 
-`POST /api/embed` rend HTTP 200 et deux vecteurs normalisés distincts de 768 valeurs pour les deux phrases courtes du pré-essai initial. Sur une seule entrée, `search_query:` suivi de 2 500 répétitions de ` train` donne exactement 2 506 tokens mesurés, HTTP 200 en 0,3828 s. Avec 8 186 répétitions, l’API rend 8 192 tokens, HTTP 200 en 0,7176 s. Une répétition supplémentaire produit HTTP 400 pour dépassement du contexte. Les compteurs du runner concordent avec les réponses au test nominal. Le serveur s’arrête proprement et libère son port. Session `68034`, code 0, reçu `0bc59e`. SHA-256 du reçu JSON `decf469380e8dbbdb6bb890b4778d88cd12bc6bbf6144a61f83ca6f8378ca61c`.
+Spec et Standards acceptent `b6b5b369`. Les deux preuves reposent sur le binaire identifié et le même modèle importé. L’axe Spec a relu les sorties du moteur et les oracles. L’axe Standards a confirmé les six empreintes, la portée append-only, le DCO et le dossier à zéro erreur. Les deux remises sont rendues. La retouche `66bf7cc8f4851e633e88e3e0dbd985a35dcafd9e` reformule deux passages de cadrage du seul journal, exclu des checksums. Standards confirme les mêmes ancres, résultats, responsabilités et limites, les cinq autres blobs identiques et la réutilisation des preuves du dossier sur l’arbre `5055bc342e05c26db056cc7413109e31b56bb092`.
 
-Sur le runner livré dans Ollama (`--version` donne `0.9.0-dev`, build 1, commit `6c01da627`, SHA-256 binaire `3806b140070f86d9fb4ab6eb90bebeda995bcba313a17590d34d3332d406e951`), lancer deux serveurs successifs sur la même machine avec `--embedding -c 8192 -b 8192 -ub 8192 -np 1 -t 2 -tb 2 -ngl 99` et boucle locale hors ligne. L’original utilise `--rope-scaling yarn --rope-freq-scale 0.75`. Le dérivé utilise les paramètres intégrés. `/tokenize` avec `add_special=true` compte 10, 2 506, 8 192 et 8 193 tokens. `/v1/embeddings` rend des vecteurs exactement identiques sur les deux entrées communes de 10 et 2 506 tokens. À 8 192, l’original rend HTTP 400 avec `n_ctx=2730`, le dérivé rend HTTP 200 et un vecteur de 768 valeurs finies. Le [calcul de réajustement amont](https://github.com/ggml-org/llama.cpp/blob/b12177/src/llama-context.cpp#L4006-L4012) fournit une explication compatible avec cette limite. À 8 193, les deux rendent HTTP 500 avec un message de dépassement de la taille du lot. Les deux serveurs s’arrêtent proprement. Le comparateur global rend code 1 car l’original refuse l’entrée à la frontière et le statut 500 diffère des 400/413 attendus au-delà. Session `81498`, reçu `c0bfad`, SHA-256 du JSON `79f0603de81e4d3f895ca7461799ca9c0384a0733d3d9c71b568a6444c86fbf5`.
+L’écriture Git passe à `/root/m2_integrator` (`01a203d2-7a8f-7332-bed3-834ab66e50e4`, parent `01a1ff0e-1688-78b2-8400-dc5d56cae11b`, compte de la session). Le mandat couvre la fusion du candidat documentaire et la conservation des six chemins en travail sur le checkout canonique. La remise doit confirmer l’arbre, les deux parents, le retour de l’index vide et la préservation du WIP. ROOT reprend le suivi et le retrait de la branche et du pack après la remise.
 
-La comparaison ne clôt pas le tuple llama.cpp autonome. L’archive arm64 de la [release b12177](https://github.com/ggml-org/llama.cpp/releases/tag/b12177), 16 694 718 octets, correspond à son SHA-256 publié `618c2cbbe89338501d293488de52143f5d9173d4a63e932a1dc7ea5777d2fcb5`. Sur le partage SMB, le binaire signé n’ouvre pas son port dans les 45 secondes, sans sortie. `--version` reste à `_dyld_start` dans l’échantillon, puis le processus d’essai est arrêté. Aucun effet n’est imputé au modèle pour ce démarrage interrompu. Le résultat positif fait du dérivé un candidat pour la suite du gel Q-19. La qualité d’embedding sur d’autres entrées, les scénarios Unleash, les backends autonomes et H1/H2 restent ouverts. Aucun EV du produit n’est promu.
+Q-19 et l’extension de RETEX-004 sont intégrés localement en `9947b44285b68a6a2bb61718aae94a0934dcd183`. Le commit a pour parents `7eb1bd0` et `66bf7cc8`, avec l’arbre vérifié `5055bc342e05c26db056cc7413109e31b56bb092`. L’intégrateur confirme les six empreintes, la restauration des six contenus de travail, 64 empreintes et 111 états extérieurs inchangés, l’index vide et le stash antérieur rétabli. Le contrôle indépendant du HEAD et de la vue courante passe. Les deux relecteurs et l’intégrateur ont rendu leurs mandats. La branche de tâche intégrée et sans checkout est retirée et sa ref absente. Le pack Q-19 est retiré à 19:08 UTC après contrôle des consommateurs et de l’index alternatif. Il contenait 522 fichiers, 79 sous-répertoires et un seul lien interne vérifié, soit 173 723 633 octets logiques et 173 966 336 alloués pour les fichiers. Son absence physique est vérifiée. La recette et les reçus compacts sont conservés ci-dessus.
 
-Un second contrôle reconstruit le résultat en mémoire à partir des seuls offsets et encodages documentés dans la recette. L’artefact obtenu est identique et rend le même SHA-256 (reçu `a41614`). La recette permet de reconstituer l’artefact sans conserver le fichier de poids ni le banc de pré-essai.
+Ce prévol est réutilisé le 23 novembre pour une publication Ollama sous le même alias. Comparer le digest du catalogue à celui de l’instance chargée, puis vérifier les options physiques et le motif de refus avant d’attribuer la limite au contexte. Deux rouges reproduisent les diagnostics manquants du banc de reprise. La version corrigée distingue le lot du contexte et passe 13 cas HTTP sur fixture. [Preuve du diagnostic d’embedding](#diagnostic-des-limites-dembedding-dans-le-banc-lm-studio)
 
 
 ### Reprise Docker et validation Rust V021
@@ -2334,6 +3141,88 @@ La migration V021 est intégrée localement en `87cff68daddd3d69c0031be84be6c192
 À 19:22 UTC, le socket expire encore en 5,012 s (reçu `1ca3c7`). À 19:25 UTC, Docker Desktop indique `running` sur la même session (reçu `c54c65`). La règle de test et RETEX-004 conservent maintenant la distinction entre les deux tests Store terminés et la reprise du transfert interrompu. La vue courante est régénérée et contrôlée. Après les remises et le contrôle de l’index de composition, ROOT retire les sept artefacts bruts de la migration et confirme leur absence physique à 19:24 UTC (257 384 octets logiques et 260 096 alloués). La recette et la preuve compacte restent dans ce journal. La branche V021 intégrée, sans checkout, est supprimée et vérifiée absente. La branche `settings-writer-red` reste à `9f3dac2` avec le banc en attente (reçu `b925c9`).
 
 Après actualisation du RETEX et de la règle de test dans le checkout, `regen.py` et `validate.py` terminent avec 402 fichiers, 500 empreintes, 27 schémas, 35 documents, 3 844 liens et zéro erreur ou avertissement (session `78088`, reçu `ba6e6a`). La dernière composition intégrée reste `87cff68`. `origin/dev` reste référencé à `8598866`.
+
+### Q-19 — extension de contexte du modèle d’embedding
+
+ROOT reprend le Goal V1 après l’intégration de V021 en `87cff68`. Le `_ping` expire en 5,002 s sans octet (reçu `adc723`). Le banc IPC de `9f3dac2` reste à réconcilier. ROOT reprend en parallèle le pré-essai Q-19 pour REQ-MODEL-014 et REQ-MODEL-017. Le premier résultat attendu est une variante distincte du GGUF Nomic épinglé, avec l’identité des tenseurs vérifiée et le contexte du moteur observé. Elle doit traiter une entrée au-delà de 2 048 tokens sans troncature et refuser une entrée au-delà de 8 192. Le test direct sur ce Mac ne couvre pas les parcours du daemon ni H1/H2.
+
+L’appui de recherche `/root/m2_q19_provenance` (`01a20426-412f-7751-8b47-863564c890b2`, Terra 6.1 ultra, parent `01a1ff0e-1688-78b2-8400-dc5d56cae11b`, compte de la session) reprend en lecture seule le contrôle du dossier de référence et des sources Nomic, GGUF et Ollama épinglées. La remise doit établir les métadonnées et limites d’une adaptation YaRN fidèle à la fiche de l’éditeur. ROOT tient le pack `.claude/evidence/g0003-m2/f012-q19/20261122-nomic-context/`, vérifie les poids et détient le serveur d’essai. L’appui conserve ses sources dans sa remise et ne lance aucun serveur.
+
+### Résultats du pré-essai Nomic à 8 192 tokens
+
+Le 22 novembre, le fichier Q4_K_M à la révision Nomic `0188c9b` fournit 84 106 624 octets, vérifiés avec SHA-256 `d4e388894e09cf3816e8b0896d81d265b55e7a9fff9ab03fe8bf4ef5e11295ac` (HTTP 200, session `27230`, reçu `fbbf76`). L’inspection lit GGUF v3, 112 tenseurs, architecture `nomic-bert`, type de fichier 15, pooling de moyenne, 768 dimensions, base RoPE 1 000 et contexte 2 048. L’appui de recherche a remis les clés de [llama.cpp](https://github.com/ggml-org/llama.cpp/blob/b12177/src/llama-arch.cpp), son [lecteur de modèle](https://github.com/ggml-org/llama.cpp/blob/b12177/src/llama-model.cpp), le graphe [NomicBert](https://github.com/ggml-org/llama.cpp/blob/b12177/src/models/bert.cpp) et le [pin amont d’Ollama v0.40.16](https://github.com/ollama/ollama/blob/v0.40.16/LLAMA_CPP_VERSION). La conversion ci-dessous produit un candidat identifié séparément du modèle publié.
+
+Recette reproductible du candidat. Vérifier le SHA-256 et les positions GGUF sur le fichier source épinglé. Écrire la valeur little-endian `uint64=26` à l’offset 16 (nombre de métadonnées précédent 23) et `uint32=8192` à l’offset 202 (ancien contexte 2 048). Copier les métadonnées jusqu’à l’offset 749 820 exclu. Ajouter, dans cet ordre, `nomic-bert.rope.scaling.original_context_length` (`uint32` 2 048), `nomic-bert.rope.scaling.type` (chaîne `yarn`) et `nomic-bert.rope.scaling.factor` (`float32` de `1 / 0.75`, valeur relue 1.3333333730697632). Chaque entrée GGUF est une longueur `uint64`, la clé UTF-8, le code `uint32` du type (`4`, `8`, `6` respectivement), puis la valeur (une chaîne commence par sa longueur `uint64`). Copier sans modification la table des tenseurs source `[749820, 756635)`, compléter avec des zéros jusqu’à l’alignement 32 (données à 756 800), puis copier la section de données source `[756640, fin)`. Le résultat mesure 84 106 784 octets, SHA-256 `3d2c2440e8c801ceada28dcdd959be8eaa9d94a0b3b0cb27b18037a9d4a36232`. La table et la section de données concordent à l’octet, empreinte commune de la section `9b2ce52c7b05aa70a09525935b5a20aa100f55f7cb5690e3d66a821d5343845e`. Le source reste à son empreinte initiale (session `4687` code 0, reçu `d72368`).
+
+ROOT lance Ollama 0.40.16 avec le binaire signé vérifié `5c3cf935be8d896433a5caefefc8857bc2bb9e32c77c35e7c3d38b7c5919822f` sur un port loopback éphémère. Les écritures sont confinées au pack et la lecture du home utilisateur est refusée lors du contrôle de lancement. Un PID vérifié détient le listener. Reprendre les réglages du pré-essai Ollama précédent, avec `num_ctx=num_batch=8192`, deux threads, un slot, cloud désactivé, magasin dédié, `truncate=false`. Import de ce fichier sur `/api/blobs` HTTP 201 puis `/api/create` HTTP 200. L’inventaire, le manifeste natif `cc63c3ab718ec9ae0a301397dec59fa2f1b25b52ffd14b25ee3935fcf4a40cce`, le blob exact et `/api/show` concordent. Le journal du runner indique `n_ctx_orig_yarn=2048`, `freq_scale=0.75`, `n_batch=n_ubatch=8192` et `n_ctx_slot=8192`. `/api/ps` confirme 8 192 et 607 188 418 octets déclarés en mémoire et VRAM sous Metal. Mac M4 Max, macOS 27.2.1, 128 Gio.
+
+`POST /api/embed` rend HTTP 200 et deux vecteurs normalisés distincts de 768 valeurs pour les deux phrases courtes du pré-essai initial. Sur une seule entrée, `search_query:` suivi de 2 500 répétitions de ` train` donne exactement 2 506 tokens mesurés, HTTP 200 en 0,3828 s. Avec 8 186 répétitions, l’API rend 8 192 tokens, HTTP 200 en 0,7176 s. Une répétition supplémentaire produit HTTP 400 pour dépassement du contexte. Les compteurs du runner concordent avec les réponses au test nominal. Le serveur s’arrête proprement et libère son port. Session `68034`, code 0, reçu `0bc59e`. SHA-256 du reçu JSON `decf469380e8dbbdb6bb890b4778d88cd12bc6bbf6144a61f83ca6f8378ca61c`.
+
+Sur le runner livré dans Ollama (`--version` donne `0.9.0-dev`, build 1, commit `6c01da627`, SHA-256 binaire `3806b140070f86d9fb4ab6eb90bebeda995bcba313a17590d34d3332d406e951`), lancer deux serveurs successifs sur la même machine avec `--embedding -c 8192 -b 8192 -ub 8192 -np 1 -t 2 -tb 2 -ngl 99` et boucle locale hors ligne. L’original utilise `--rope-scaling yarn --rope-freq-scale 0.75`. Le dérivé utilise les paramètres intégrés. `/tokenize` avec `add_special=true` compte 10, 2 506, 8 192 et 8 193 tokens. `/v1/embeddings` rend des vecteurs exactement identiques sur les deux entrées communes de 10 et 2 506 tokens. À 8 192, l’original rend HTTP 400 avec `n_ctx=2730`, le dérivé rend HTTP 200 et un vecteur de 768 valeurs finies. Le [calcul de réajustement amont](https://github.com/ggml-org/llama.cpp/blob/b12177/src/llama-context.cpp#L4006-L4012) fournit une explication compatible avec cette limite. À 8 193, les deux rendent HTTP 500 avec un message de dépassement de la taille du lot. Les deux serveurs s’arrêtent proprement. Le comparateur global rend code 1 car l’original refuse l’entrée à la frontière et le statut 500 diffère des 400/413 attendus au-delà. Session `81498`, reçu `c0bfad`, SHA-256 du JSON `79f0603de81e4d3f895ca7461799ca9c0384a0733d3d9c71b568a6444c86fbf5`.
+
+La comparaison ne clôt pas le tuple llama.cpp autonome. L’archive arm64 de la [release b12177](https://github.com/ggml-org/llama.cpp/releases/tag/b12177), 16 694 718 octets, correspond à son SHA-256 publié `618c2cbbe89338501d293488de52143f5d9173d4a63e932a1dc7ea5777d2fcb5`. Sur le partage SMB, le binaire signé n’ouvre pas son port dans les 45 secondes, sans sortie. `--version` reste à `_dyld_start` dans l’échantillon, puis le processus d’essai est arrêté. Aucun effet n’est imputé au modèle pour ce démarrage interrompu. Le résultat positif fait du dérivé un candidat pour la suite du gel Q-19. La qualité d’embedding sur d’autres entrées, les scénarios Unleash, les backends autonomes et H1/H2 restent ouverts. Aucun EV du produit n’est promu.
+
+Un second contrôle reconstruit le résultat en mémoire à partir des seuls offsets et encodages documentés dans la recette. L’artefact obtenu est identique et rend le même SHA-256 (reçu `a41614`). La recette permet de reconstituer l’artefact sans conserver le fichier de poids ni le banc de pré-essai.
+
+Le moteur Docker rend brièvement HTTP 200 (`8724d1`). L’inspection retrouve le même conteneur `6bff7b50…` actif et sans réseau. La sonde `docker exec` expire ensuite à 12 s, sans sortie du shell dans le conteneur (reçus `846f57`, `53470e`). La réconciliation du transfert et les sondes d’écriture restent requises pour reprendre le test IPC de publication. Aucun résultat Cargo nouveau, aucune nouvelle compilation.
+
+Pour la revue du pré-essai, ROOT fige les deux contenus documentaires dans l’arbre `ef333d6afc5865c8f9163bb18872131e1dc3ca0c` sur `87cff68`. `/root/m2_retex_spec` (`01a20362-1ba8-7190-9d2f-bb60ecb49cbc`) et `/root/m2_retex_standards` (`01a20361-e591-7a91-bd0b-9cc6d9ce4158`), Sol 6.1 high, parent `01a1ff0e-1688-78b2-8400-dc5d56cae11b`, compte de la session, reprennent leurs mandats en lecture seule sur le checkout canonique et le pack du pré-essai. Critères de remise. Relever l’identité de l’artefact, vérifier que le franchissement de la limite et le refus reposent sur les résultats réels, que la comparaison rouge est documentée, que la recette reproduit l’empreinte et que les statuts de qualification restent exacts. ROOT tient la génération du manifeste et le writer jusqu’aux remises.
+
+Spec et Standards acceptent les deux sources de `ef333d6`. Spec recoupe reçus, compteurs du moteur, refus et limitations. Standards reproduit le GGUF à partir de la recette. Les deux empreintes de reçus concordent, le journal ajoute une section et les chefs de preuve Q-19 restent ouverts. L’export des sources du candidat passe `regen.py` puis `validate.py` avec 402 fichiers, 421 empreintes, 27 schémas, 35 documents valides et 3 803 liens, zéro erreur ou avertissement (session `78695`, reçu `110424`). ROOT ajoute les deux dérivés produits sans modifier les sources relues. Le candidat `d138f7699e8b33e410c2271caad555548d875583` a pour parent `87cff68` et pour arbre `489a8630066e9028dc1c9ca30953b7349724a202`. Les quatre empreintes sont dans `q19-context-inputs.sha256`. `git diff --check` passe et l’index du checkout reste vide (reçu `46d203`). Sur le checkout complet, la vue courante est à jour et le dossier passe avec 500 empreintes, 3 845 liens et zéro erreur ou avertissement (session `4136`, reçu `2e9331`).
+
+Les relecteurs ont rendu leurs mandats. ROOT confie l’écriture Git à l’intégrateur `/root/m2_integrator` (`01a203d2-7a8f-7332-bed3-834ab66e50e4`, parent `01a1ff0e-1688-78b2-8400-dc5d56cae11b`, compte de la session) pour composer ces quatre chemins sur `goal/g0003-m2`. Il doit rendre le SHA, les preuves de l’arbre et des parents, l’index vide et les empreintes WIP conservées. ROOT tient le suivi et le retrait de la branche et du pack après remise.
+
+### Reprise après confirmation Docker de Louis
+
+Louis confirme que Docker est démarré. Le 22 novembre, `GET /_ping` rend HTTP 200 en 1,099 ms (`edccef`) et l’inspection retrouve le même conteneur `6bff7b50…` en exécution, démarré à 19:02:33 UTC. `docker exec` expire encore à 12 s avant toute sortie, même pendant une lecture seule des fichiers et de la toolchain (session `66481`, code 124, reçu `ef1375`). L’inspection de l’image Rust locale réussit. À 19:49 UTC, la création d’un conteneur minimal éphémère, sans dépôt monté, sans réseau et sans pull, expire à 8 s. Son nom est absent à l’inspection qui suit (session `89766`, code 124, reçu `69b3e7`, SHA-256 du log `99ddf4b4b9c3c83222459e95f8f274d28e03960a7d4b9fcbcca9ed2735fb0a76`). L’écart concerne à présent le lancement de commandes et la création d’un conteneur, avant exécution de Cargo. La cause sous-jacente n’est pas établie. RETEX-004 s’applique. Reprendre le banc F003 depuis la vérification du contenu et des écritures dès résolution de cette étape. Le test IPC reste non exécuté.
+
+La réinspection confirme l’absence du conteneur éphémère et aucun événement ne le concerne entre 19:48:50 et 19:51:10 UTC (`a97dd0`). Sur le banc IPC existant, `docker inspect` retourne le PID et `OOMKilled=false`, puis `docker top` expire en six secondes. Le journal `vm/init.log` rapporte des blocages `rcu_sched` à 19:47:17 et 19:50:37 UTC (`df270c`). Ces alertes contemporaines documentent l’état de la VM. Leur origine et le lien causal avec les délais Docker restent à établir. Le banc IPC et ses trois fichiers sources attendent la reprise.
+
+### Intégration du pré-essai Nomic à 8 192 tokens
+
+L’intégrateur compose `d138f769` sans conflit en `8be18fdf49885f895f4d89e5c9ad90641c403068`, avec `87cff68` et `d138f769` pour parents et l’arbre vérifié `489a8630066e9028dc1c9ca30953b7349724a202`. Les quatre empreintes correspondent au candidat. Les quatre contenus de travail, 59 autres empreintes et 108 états extérieurs ont été préservés. L’index est vide et le stash antérieur est restauré. ROOT confirme l’arbre, les parents, l’équivalence de contenu et l’index (reçus `e52545`, `406b06`, `04bc20`). Le registre Git ne lie aucun checkout à la branche de tâche. Les deux revues et l’intégrateur ont rendu leurs mandats. `origin/dev` reste à `8598866`. Q-19 reste ouverte et M2 reste à 13/16.
+
+À 19:58 UTC, la branche `task/g0003-m2/q19-context` est supprimée et son absence Git vérifiée. Le pack comptait 73 fichiers uniques, 38 répertoires internes et 19 liens internes, pour 311 444 150 octets logiques et 311 476 224 alloués aux fichiers. Le retrait s’arrête initialement sur `ENOTEMPTY` dans le dossier d’extraction du binaire autonome (reçu `895aa1`). La fixture Ollama est ensuite retirée et son absence est vérifiée. Il reste `.claude/evidence/g0003-m2/f012-q19/20261122-nomic-context/llama-b12177/llama-b12177/.smbdeleteAAA92e94.4`, 49 984 octets logiques et 50 176 alloués (reçu `432b57`). La sonde ciblée ne voit aucun descripteur local sur ce fichier. ROOT reprend la vérification du dernier consommateur et clôt le dossier après disparition du résidu. Le banc de reprise IPC F003 est toujours présent.
+
+La rétro G7 retient l’application de RETEX-004. La vérification de l’application, de l’API, puis des opérations du conteneur a isolé la couche qui empêche la reprise, avant compilation. Deux nouvelles alertes RCU sont apparues à 19:53:57 et 19:57:17 UTC (`f5563c`). La reprise du test dépend d’un retour d’exécution du conteneur, puis de la vérification des fichiers et des écritures dans `/work` et `/tmp`. La recette Q-19 reconstruite en revue permet de conserver le résultat utile après le retrait des poids et des scripts temporaires. Les règles actuelles couvrent ces deux pratiques.
+
+### Reprise du banc et publication du workflow M1
+
+Le socket Docker rend à nouveau HTTP 200 en 1,103 ms. Docker Desktop indique la même session. Une sonde `docker exec` réduite à une impression dans le conteneur IPC expire à dix secondes, sans sortie (session `63781`, code 124, reçu `531b29`). Il n’y a pas de résultat Cargo nouveau. Les résidus des packs Nomic et Settings sont encore présents au relevé `702428`.
+
+La correction déjà intégrée en `7c41995` est désormais publiée seule sur `dev@b7c73bb`. Le [journal M1](../g0002-m1/journal.md#report-du-correctif-du-workflow-de-validation-sur-dev) contient la vérification du SHA distant, les résultats `actionlint` et le HTTP 404 des lectures de CI. La composition Git des deux branches retrouve exactement l’arbre M2 de `8be18fd`. M2 compte 13 lots acceptés sur 16.
+
+### F012 / F014 — création d’un profil local dans Settings
+
+ROOT réserve la création depuis le renderer sur le checkout canonique `goal/g0003-m2@8be18fd`. Le périmètre couvre `ProviderProfilesPanel`, son formulaire et ses styles, ainsi que les tests du parcours Settings. Le renderer est propre avant modification. La VM Docker rapporte encore des blocages RCU dans la même session, dernier relevé à 20:17:17 UTC (`329b9e`). Le banc F003 demeure distinct. La recherche de `feature-inbox` ne retrouve ni skill ni registre dans les chemins du projet.
+
+REQ-MODEL-018, T-F012-018, PAR-LOCAL-01 et PAR-SETTINGS-01. Le parcours convenu dans la spécification passe par `SetProviderProfile` dans la portée sélectionnée, avec `expected_revision=0`, puis la lecture de la version exacte et de son reçu. Le premier test ouvre Settings et exerce le chemin Ollama sur une fixture du pont Tauri. Après l’enregistrement, la liste est relue et le profil demeure à qualifier. Une réponse perdue doit permettre de relire la version ou de rejouer explicitement la même enveloppe. Le cas de changement de portée garde les réponses tardives isolées. ROOT vérifie les entrées IPC, Vite, Vitest, TypeScript, lint et Chrome aux quatre largeurs dans les deux thèmes. Preuves dans `.claude/evidence/g0003-m2/f012-settings-create/20261122-first/`. Le mandat vise le renderer avec le contrat backend déjà intégré. Tauri avec le vrai daemon et TUI conservent leurs qualifications distinctes.
+
+RED Chrome observé sur le bundle de référence. Settings affiche la portée Atlas et reçoit la liste vide de cette portée. L’oracle échoue sur l’absence d’« Ajouter un profil local ». Le build de référence Vite se termine avec code 0, 1 379 modules et l’avertissement de taille JS (`d7ca41`). Le Vitest de référence, encore en exécution, est arrêté après ce RED pour conserver des entrées stables. Le premier hook ciblait uniquement un import de `fsevents` depuis chokidar. `lsof` a confirmé le chargement de `fsevents.node` dans Vite et Vitest (`b17b20`). L’exclusion facultative sur les seuls processus de test rétablit le démarrage. RETEX-006 s’applique. Les deux archives WebAssembly correspondent aux intégrités npm et aux versions esbuild 0.28.2 et Rollup 4.68.5 du verrou (`ef761c`, `22c7e4`).
+
+Le candidat `21f8e203fab9740e409ba0fa13b63cfdee7342ed` fige les cinq fichiers renderer sur `8be18fd` et l’arbre `80ab4de3c53dcc17a2e7b0f721581b50e89c8a41`. Aucun autre chemin n’entre dans le candidat. Vite rend code 0, 1 381 modules et l’avertissement de taille du bundle JS de 888,20 kB avant compression (`57489b`). TypeScript (`c62267`), Prettier (`b3c617`) et `git diff --check` (`94fc7e`) passent. Dans Chrome, les cinq scénarios de la fixture couvrent création Ollama dans Atlas, perte du reçu avec relecture manuelle, reprise LM Studio après saturation avec la même enveloppe, réponse llama.cpp tardive ignorée après changement de portée et refus après changement de lignée. Les huit mesures de largeur et thème passent. Le contraste texte minimum mesuré est 6,94:1 et celui du focus 6,94:1, avec un contour de 2 px. Les deux captures ont été inspectées. Le serveur de fixture et ses onglets sont arrêtés. Le SHA-256 du reçu Chrome est `40189f1ef8d909e68bccd0e8b2f8c2938b0751a7f6988af1abf8a4df1e752fa3`. `build-inputs.sha256` relie ce résultat au bundle et à ses sources. Vitest (session `3873`) et ESLint (session `71571`) restent en cours au lancement des revues.
+
+ROOT reprend les deux relecteurs en lecture seule sur le checkout canonique et le pack ci-dessus, parent natif `01a1ff0e-1688-78b2-8400-dc5d56cae11b`, compte de la session, Sol 6.1 high. Spécification `/root/m2_settings_gui_spec` (`01a203ad-d8da-7561-892b-5d812d59d102`) juge la portée des opérations, la version et le reçu exacts, la reprise et l’absence de qualification implicite. Standards `/root/m2_settings_gui_standards` (`01a203ad-92ea-7600-ad99-3623a3b52ca2`) juge la frontière renderer, les types, les tests, l’accessibilité mesurée et les entrées des preuves. Les mandats attendent un verdict par critère, avec les réserves d’exécution encore ouvertes. ROOT conserve l’écriture et le retrait du pack après la dernière revue acceptée.
+
+À 20:44 UTC, Docker Desktop indique toujours `running` dans la même session (`4c6855`). Les alertes noyau RCU continuent, dernière à 20:43:57 UTC (`fc6f44`). Le volet F003 attend toujours une exécution de commande dans la VM avant réconciliation du banc. Aucun nouvel essai Cargo engagé.
+
+Les deux revues relient les 14 empreintes aux entrées et au bundle, vérifient le reçu Chrome et acceptent le code et le parcours testé. L’intégration reste ouverte pour ESLint et Vitest. À 20:47 UTC, un échantillon de chaque processus montre des appels de résolution ou de métadonnées de fichiers en cours (`7dfc21`, `a3f43c`). ROOT conserve les exécutions originales et la fiche indique les deux sessions à reprendre.
+
+À 20:50 UTC, `GET /_ping` répond HTTP 200 en 1,85 ms (`3574c1`). Le banc IPC `6bff7b50db47` est toujours en exécution et isolé du réseau. Un `docker exec` limité à `/bin/echo` rend code 124 après 12 secondes, sans octet de sortie (`04a5a9`). L’obstacle se situe avant l’exécution des tests F003. Les deux tests réellement passés après le redémarrage et l’intégration V021 restent acquis.
+
+Vitest passe les 12 tests de la tranche sur `21f8e203` (`6f8514`, 851,79 s dont 5,65 s dans les tests). ESLint rend code 1 avec neuf diagnostics (`037ef9`). ROOT corrige le type d’événement déprécié, les retours implicites de fonctions `void`, le contrôle redondant de montage et les deux fixtures de rejet. Les gardes après réponse tardive restent présentes aux points qui déclenchent la lecture ou modifient l’écran. Les trois fichiers corrigés sont figés en `133ec0f98aa4c5ffde70831eb8caf8bc969f0855` sur `21f8e203`, arbre `5000e9838ef98d238de65acb11fd3fa233f9d45e`. TypeScript, Prettier et `git diff --check` rendent code 0 (`0d0c5c`, `1405ff`, `3e3af8`). Le contrôle Vite passe en 24,71 s (`166cc8`), avec le même avertissement de taille. Le contrôle ESLint final est en session `17349`, Vitest final en session `91078`. Ces deux exécutions couvrent les fichiers corrigés.
+
+Le diagnostic Docker compare trois pistes au comportement du banc sans montage. La fenêtre VM de 19:04 à 20:55 UTC contient 66 messages de blocage ou de privation de temps CPU du thread RCU, sans trace correspondante d’erreur disque, de blocage de montage ni d’OOM dans la recherche ciblée (`b1fe94`). Le système hôte dispose de 80 Gio libres sur le disque interne (`8bc03e`), et `memory_pressure -Q` indique 90 % au relevé (`e5653d`). Ces observations localisent le symptôme et laissent son origine ouverte. Les deux contextes Docker locaux pointent sur le même socket. Aucun second moteur local installé n’a été trouvé parmi Colima, Lima, Podman et OrbStack.
+
+Docker Desktop est en 4.99.0, build 245822, sur macOS 27.2.1 (`dbc2a3`). La même période RCU `g186121` revient sans progrès sur quatre relevés (`227602`). Durant cinq secondes sur le processus hôte `com.docker.sailor`, les vCPU 1, 4 et 6 sont dans `hv_trap` pour 341 échantillons sur 341, contre 11 à 18 sur les cinq autres (`d6d69f`, `e79662`). Le prélèvement est conservé avec le banc F003 sous `vmm-21595-20261122T2059Z.sample.txt`. Un signal analogue avec la même version est décrit dans le [ticket Docker #834](https://github.com/docker/desktop-feedback/issues/834). Les observations locales et le ticket se recoupent sur les délais de lancement et les vCPU immobilisés. L’origine du blocage reste à établir. RETEX-004 garde comme signal de reprise une commande du banc qui rend effectivement sa sortie.
+
+Sur le bundle Vite du candidat corrigé `133ec0f`, les cinq scénarios Chrome repassent et les huit couples largeur/thème conservent les mêmes seuils. Le reçu `browser-final.json` a pour SHA-256 `086c28ef446d53c772df344b0982586454b00861c1b5eb734eb095e395a75741`. `final-inputs.sha256` liste les 15 entrées et artefacts vérifiés (`188f4f`). Le serveur et les onglets de fixture sont arrêtés.
+
+La composition Git de `8be18fd` et `133ec0f` rend l’arbre attendu `5000e983` sans conflit (`1c03c6`). L’index principal est vide (`9870d9`) et le diff composé passe le contrôle d’espaces (`7d0d85`). ESLint ciblé rend code 0, sans diagnostic (`de57f4`). Les mêmes deux relecteurs reprennent les trois chemins modifiés depuis `21f8e203`, les empreintes du candidat final et les nouveaux reçus. L’exécution Vitest `91078` reste active à cette étape.
+
+Les relecteurs acceptent le delta et les preuves Chrome du candidat final. Vitest termine en code 0 sur `133ec0f`, avec 1 fichier et 12 tests réussis, zéro échec (`4ad83c`). Collecte, initialisation et résolution dominent les 1 196,51 secondes, dont 5,64 pour les tests eux-mêmes. Le SHA-256 de `vitest-green-final.log` vaut `fecb594b62c9d0691569887afe9a9e41c67df7a16235f9bdbebabae84f3436e9` (`96d233`). ROOT demande aux deux relecteurs déjà mandatés de vérifier uniquement ce dernier reçu, pour lever leur réserve.
+
+Spécification et Standards confirment le dernier reçu et rendent leur GO sur `133ec0f`. ROOT confie à `/root/m2_integrator` (`01a203d2-7a8f-7332-bed3-834ab66e50e4`, Sol 6.1 high, parent `01a1ff0e-1688-78b2-8400-dc5d56cae11b`, compte de la session) l’écriture Git du checkout canonique sur `goal/g0003-m2@8be18fd` pour ces cinq chemins renderer. La fusion attend exactement les parents `8be18fd` et `133ec0f`, l’arbre `5000e983`, un index vide et la conservation du WIP extérieur. Les contrôles ciblés restent applicables si les entrées sont identiques. ROOT conserve le suivi, le retrait de la branche de tâche et du pack après le dernier consommateur.
 
 ### Rétrospective des trois lots ouverts de M2
 
@@ -2361,6 +3250,211 @@ Après le dernier consommateur, la branche `task/g0003-m2/settings-local-create`
 
 Le 22 novembre, ROOT valide les règles et la base RETEX dans le checkout M2. `python3 -B tools/design-package/current_state.py . --check` passe (`766790`). Après régénération du manifeste et des sommes de contrôle (`58acdd`), `uv run --offline --no-project --with jsonschema -- python -B tools/design-package/validate.py .` rend code 0 avec 0 erreur et 0 avertissement (`d1c953`). Le reçu couvre 402 fichiers du dossier, 500 empreintes, 3 848 liens locaux et 35 documents validés par schéma. `git diff --check` passe (`d9bfc0`). Le dossier temporaire de cette validation est retiré après inscription du résultat et son absence est vérifiée (`699f7d`). Les règles et la base sont modifiées localement. Les trois résultats produit restent à qualifier.
 
+### Q-19 — reprise de llama.cpp autonome
+
+ROOT reprend `goal/g0003-m2@1ed3766`. Sur la même session Docker, `GET /_ping` rend HTTP 200 en 5,733 s. Le banc `6bff7b50db47` est actif et isolé du réseau. `docker exec … /bin/echo` expire en 12 s sans sortie (code 124, `746fb1`). La liste à la même date contient des conteneurs Hector et AIFM actifs (`4df2d6`). La session partagée est conservée, et `9f3dac2` attend son premier résultat.
+
+ROOT réserve le pré-essai direct llama.cpp pour REQ-MODEL-014 et REQ-MODEL-017. Le résultat attendu est le démarrage du binaire b12177 vérifié, puis les comptes exacts de 2 506, 8 192 et 8 193 sur `/tokenize`, la génération de 768 composantes finies pour les deux premières entrées et un refus au dépassement. Reprendre l’archive arm64 publique de 16 694 718 octets et le GGUF Nomic épinglé de 84 106 624 octets. Le candidat doit retrouver l’empreinte de la recette précédente. Essai CPU, deux threads, un serveur en loopback sans téléchargement à l’exécution, échéances de 180 s au démarrage et 60 s par requête. Pack unique `.claude/evidence/g0003-m2/f012-q19/20261122-llama-standalone/`, propriétaire ROOT. H1, H2 et les scénarios Unleash conservent leurs preuves propres.
+
+Les deux téléchargements publics passent et les empreintes concordent avec les références (`25daa4`, `9a4f40`, `63abbe`). La reconstruction du dérivé retrouve les 84 106 784 octets et le SHA-256 `3d2c2440e8c801ceada28dcdd959be8eaa9d94a0b3b0cb27b18037a9d4a36232` (`c635c3`). L’extraction vérifiée rend `llama-server` SHA-256 `e7e3c60a5e612460d095bfd219047040d6bb9d0b56466aae30a480980b676959`, signature valide sur disque (`bb41a0`).
+
+Le prérequis `llama-server --version`, sans argument de modèle, commence à 21:45:29 UTC et expire à 180 s, code 124, zéro octet (`0db54d`, `1181ea`, `c09c1c`). L’environnement du processus est minimal et le profil limite le réseau à la boucle locale. Une sonde indépendante réussit `bind` et `listen` dans ce profil (`cdaf38`). À 1 min 45, le processus n’a accumulé que 0,01 s CPU (`636bab`). Les 806 échantillons sont à `_dyld_start` (`e57e6d`, SHA-256 de la capture `8c14d4f726d5d2eb1d4cf8978342fbeba1275e0c6e1c4dd99d8a41feb453adb6`). Après l’expiration, le PID est absent (`817f33`). Le chargement du processus est le premier obstacle observé. Sa cause précise reste inconnue. Le serveur et les requêtes du modèle restent non exécutés. Reprendre le contrôle de version puis le même oracle de contexte sur un banc qualifié où ce binaire démarre. Ce Mac dispose de 128 Gio, et H1/H2 restent à établir sur les plateformes requises.
+
+Après arrêt du consommateur, les deux GGUF et l’archive reproductibles sont retirés, 184 908 126 octets logiques et absence des trois fichiers vérifiée (`cc9c1f`). La plupart des fichiers extraits sont retirés. Le partage maintient un fichier `.smbdeleteAAAf21e4.4` de 49 984 octets dans `20261122-llama-standalone/llama-b12177/` (`c9622e`). Aucun détenteur n’est identifié dans la lecture ciblée, avec un avertissement d’énumération d’un autre volume SMB (`0b042e`). ROOT reprendra le retrait du dossier après disparition du résidu. Le pack conserve la capture du chargeur et le scénario de reprise.
+
+### Intégration des corrections de la rétro M2
+
+ROOT réserve le protocole, la base RETEX, la règle de test et les deux sections de journal qui portent les preuves V021 et la rétro. La base est `1ed3766a64932967c5c30ad0641fb19ab8f8fbc4` sur le checkout canonique. L’export limité du dossier dans `.claude/evidence/g0003-m2/retex/20261122-integration/dossier` porte les quatre empreintes dans `inputs.sha256` (`24d9b7`). Les autres travaux du checkout restent au périmètre de leurs auteurs. ROOT régénère et vérifie les dérivés pour cet export. Il retirera les sorties après revue et intégration.
+
+Les deux relecteurs de la rétro reprennent les mêmes mandats natifs, Sol 6.1 high, parent `01a1ff0e-1688-78b2-8400-dc5d56cae11b`, compte de la session. `/root/m2_retex_spec` (`01a20362-1ba8-7190-9d2f-bb60ecb49cbc`) vérifie l’adéquation aux causes, la complémentarité des skills et les critères préservés. `/root/m2_retex_standards` (`01a20361-e591-7a91-bd0b-9cc6d9ce4158`) vérifie les entrées, les règles et la traçabilité des preuves. Tous deux travaillent en lecture seule. Standards demande de nommer la tranche des deux temps Vitest. Le journal les rattache maintenant aux reçus `6f8514` et `4ad83c` relus (`4a81bf`). Les ancres et liens nécessaires à la validation restent identiques.
+
+Les deux revues acceptent les sources et rendent leurs mandats. La génération du dossier exact produit le manifeste de 402 fichiers, digest `63683a933b98b6779b534defa7cfb4a70bfa0706e757c11393351a5c6fd0d8b8`, et 421 sommes (`b0433d`). Le premier validateur sort en code 120 avec un journal vide (`1d795d`, `ba2405`). La capture identifie des ouvertures et lectures de métadonnées sur le partage pendant ce contrôle (`3f2dbc`). Aucune décision ne repose sur cette première exécution. ROOT relance sur le même export avec `uv run --offline --no-project --with jsonschema -- python -u -B tools/design-package/validate.py <export>`. Il capture les sorties dans le pipe du processus et écrit le reçu après terminaison. Le contrôle rend code 0 en 946,2 s, 3 807 liens, 421 empreintes, 27 schémas et 35 documents validés, 0 erreur et 0 avertissement (`abdc3e`).
+
+Le candidat `c78f779ebac65e8001c2c27fb32a7307452b24c3` part de `1ed3766`, arbre `f3a45ab5d611490c7bb1bb269cb789fbebc69c84`. Les six empreintes de `candidate-inputs.sha256` correspondent aux trois règles, au journal et aux deux dérivés. La précision Vitest modifie seulement la prose du journal, hors périmètre du manifeste. Ancres et liens sont identiques, le diff et l’index de travail sont vérifiés (`c07266`).
+
+ROOT remet ce périmètre à `/root/m2_integrator` (`01a203d2-7a8f-7332-bed3-834ab66e50e4`, même parent et compte). L’intégrateur préserve le WIP et le stash antérieur. Après fusion, il rend l’arbre, les parents, l’état de l’index et les empreintes conservées, dont le journal complet et les deux fichiers générés du checkout. ROOT reprend ensuite le suivi et le retrait des preuves temporaires.
+
+La fusion du 22 novembre produit `0d5135f5f08cc8e5bdea023c0ccd3bd7d99de069`, parents `1ed3766` et `c78f779`, arbre `f3a45ab5d611490c7bb1bb269cb789fbebc69c84`. ROOT relit l’identité, le diff vide entre arbres, les six chemins et l’index vide (`0fd159`, `a90393`, `f865c2`, `e71c57`). L’intégrateur rend le writer après contrôle des 60 contenus et 108 statuts extérieurs, restitution du journal et des deux dérivés locaux, retrait du stash ciblé et retour du stash antérieur (`5e9006`). Le registre ne lie aucun checkout à la branche de tâche (`0d3f82`). Ce commit porte les corrections de méthode. Le jalon reste à 13 lots produits intégrés sur 16.
+
+Le premier pack Q-19 `20261122-nomic-context` est désormais absent physiquement, après disparition du résidu et retrait des dossiers vides (`151e53`). Le pack autonome distinct garde son prélèvement et son seul résidu SMB de 49 984 octets au relevé `03da23`.
+
+Après la dernière lecture des preuves acceptées, ROOT retire `task/g0003-m2/retex-critical-path` et vérifie l’absence de la ref (`d12280`). L’export temporaire et les sorties des deux campagnes sont retirés avec le pack RETEX. Son absence physique est vérifiée, 503 fichiers réguliers et 5 541 466 octets logiques (`e8ccdf`). Les commandes et résultats utiles restent dans le journal. La génération et le contrôle de la vue d’état passent (`b908cc`).
+
+### F012 Settings · inventaire observé de la version exacte
+
+2026-11-22 22:36:00 UTC. ROOT réserve les fichiers `providerProfileViews.ts`, `ProviderProfilesPanel.tsx`, `styles/app.css` et `providerProfiles.test.tsx` dans le checkout canonique sur `goal/g0003-m2@0d5135f5f08cc8e5bdea023c0ccd3bd7d99de069`. Aucun autre writer ni modification du renderer au point de départ. Les travaux hors renderer restent dans leurs périmètres existants. Pack `.claude/evidence/g0003-m2/f012-settings-inventory/20261122-2235Z`. Pas de nouveau worktree. La copie du skill feature-inbox reste absente au dernier contrôle consigné.
+
+Raccord de présentation F012/F014, sous-cas T-F012-018 / REQ-MODEL-018 / PAR-LOCAL-01. `GetProviderProfile` renvoie la liste typée liée à `inventory_observed` pour la version exacte. Afficher les noms natifs, rendre lisibles les inventaires longs, différencier la liste réellement vide d’un détail indisponible, conserver la qualification du daemon. La consultation du profil dans la portée demandée garde le même appel de lecture. Contrôles ciblés du renderer, preuve rouge puis verte, deux thèmes × 4 largeurs dans Chrome, et revues Spec/Standards sur le candidat. Rendre le SHA et les limites. Le produit contient la projection Inventory mais la révision d’un profil demande les champs canoniques éditables dont la lecture ne dispose pas. Tauri réel, TUI et génération durable restent dans la qualification M2. Retrait du candidat et du pack après intégration et dernier consommateur.
+
+Le candidat `61d0c37fec561572c3bd767f1c4b31373b3afe76`, arbre `4b45ce62ffb299a54a445bde477751ef90fbb63c`, contient exactement les quatre chemins réservés. `cbd7e42` porte le parcours. Son dernier delta porte uniquement l’état visuel des contrôles de pagination indisponibles. La suite Vitest a démarré avec les mêmes entrées TypeScript et n’importe pas cette feuille côté test (`css: false`). Le contrôle TypeScript (reçu `368122`), Prettier (`de8507`, `93f21e`) et `git diff --check` (`c6944a`, `93f21e`) passent. La suite Vitest (session `63822`) et ESLint (session `85968`) travaillent encore au lancement des revues.
+
+Le RED dans Chrome confirme d’abord la lecture du profil version 2 dans Atlas, puis l’absence du nom de modèle attendu sur le bundle de référence. Sur le candidat exact, Vite 7.3.8 transforme 1 381 modules en 25,91 s (reçu `a437c3`, code 0, avertissement de taille JS de 889,27 kB). Le banc applique RETEX-006 avec les archives officielles vérifiées. Chrome passe quatre scénarios sur le pont Tauri de fixture, dont 26 noms et deux pages, liste réellement vide, liste illisible et résultat d’une autre version. Le passage de page ne soumet aucune commande. Les huit couples largeur/thème vérifient le focus au clavier et un nom de 238 caractères sans débordement. Contraste texte minimum 14,41:1, focus minimum 6,94:1 et contour 2 px. Deux captures ont été examinées. Le SHA-256 du reçu Chrome vaut `b91a070899f4392a57e77ebfaa1a7313f9dfbadf2eec2fb7fa77064e76d0171e`. Le manifeste `candidate-inputs.sha256` relie les sources, le banc et le bundle. Tauri réel, la parité TUI et la génération durable ne font pas partie de cette preuve.
+
+Les relecteurs de la tranche précédente reprennent en lecture seule sur ce candidat et son pack, même parent natif `01a1ff0e-1688-78b2-8400-dc5d56cae11b`, compte de la session et Sol 6.1 high. `/root/m2_settings_gui_spec` (`01a203ad-d8da-7561-892b-5d812d59d102`) vérifie la conformité au contrat et le parcours Settings. `/root/m2_settings_gui_standards` (`01a203ad-92ea-7600-ad99-3623a3b52ca2`) vérifie les règles du renderer, l’accessibilité et l’identité des preuves. ROOT tient l’écriture, les derniers contrôles et la décision de remise à l’intégrateur. Le pack est retiré après le dernier consommateur.
+
+Spec et Standards relisent les 24 empreintes, les assertions et les preuves Chrome. Spec accepte le diff et le parcours. Standards confirme le delta CSS isolé, les 25 noms au plus dans le DOM et les quatre cas du contrat. Leurs verdicts attendent les résultats Vitest et ESLint. Après une seule campagne ciblée de chaque contrôle, les échantillons `1b4d20`, `875240` et `ea00c4` montrent la résolution et les lectures de fichiers en cours dans les PID du banc Node. Le worker Vitest contient `uv_fs_lstat` et `uv_fs_open`. ESLint contient `uv_fs_stat` et `uv_fs_realpath`. Ce délai d’accès au banc reste mesuré séparément des assertions. ROOT garde les mêmes exécutions. Le serveur loopback a été arrêté et le port vérifié fermé (`e4978c`). Le SHA réellement lu chez origin reste `b7c73bbc41e95cfcd5ec0102ad1f4be0d6021f31` (`14aefc`).
+
+ESLint sort en code 1 (`3af51e`) avec une seule erreur `restrict-template-expressions` dans le générateur des 24 noms de fixture. Le code livré avait passé ce lint. Vitest termine avec 16 réussites, zéro échec, sur la première exécution (`66cabf`). Durée 569,46 s, dont 7,42 s dans les tests, 358,99 s de collecte et 151,38 s de préparation de jsdom. La modification de la fixture a pu chevaucher cette exécution. ROOT conserve ses résultats et reprend les mêmes assertions sur le candidat figé.
+
+Le candidat corrigé `754f3ea8f028c4e5c8b5dff5431958034ca0bef0`, arbre `b88ad67d950a38afe313912aa438d2b81826371b`, diffère de `61d0c37` sur une seule expression du test, `String(index + 2)`. Le manifeste `final-inputs.sha256` fige les deux candidats et les mêmes preuves Vite et Chrome. Les trois sources produit, les entrées du build et le bundle sont identiques. ESLint se concentre sur le fichier corrigé en session `45407`. Vitest reprend les 16 cas en session `72620`. Le formatage et le contrôle du diff corrigé passent (`c0ff94`). Docker Desktop signale toujours la même session (`38f14e`). La reprise du banc Rust attend un signal d’exécution utilisable.
+
+Les 25 empreintes de `final-inputs.sha256` passent (reçus `d4c349` et `bff595`). Le checkout renderer est identique au candidat (`cd6685`) et le diff complet passe (`6a1174`). TypeScript sur la correction termine code 0 (`36902b`). L’intégrateur `/root/m2_integrator` (`01a203d2-7a8f-7332-bed3-834ab66e50e4`, même parent/compte, Sol 6.1 medium) prépare uniquement en lecture le périmètre des quatre fichiers. ROOT lui rendra les résultats avant mutation.
+
+Sur `754f3ea8f028c4e5c8b5dff5431958034ca0bef0`, ESLint strict du test finit code 0 avec sortie vide (`b1e82b`). Le premier ESLint est réutilisé pour les deux sources produit inchangées. Vitest 3.2.7 termine code 0 (`206fbd`), 1 fichier, 16 cas réussis, zéro échec, 958,30 s dont 7,53 s d’assertions et 644,46 s de collecte. Le SHA-256 de `vitest-final.log` vaut `c95c5f658e131150e25c5d36c3c2b3857ede4f68ccba129ee27940914c315b52`. Le reçu de l’ensemble des contrôles ciblés `final-gates.json` a pour SHA-256 `ac43316e50e013bb02091efbf2004546bd66c9bc652e2f517cf3b9a4258b4cb9`. Les deux dernières empreintes rejoignent `final-inputs.sha256`. La vérification de GitHub Actions pour le SHA publié de M1 renvoie encore HTTP 404 (`ab6fca`).
+
+Les deux revues lèvent leurs réserves après la fin des tests sur `754f3ea`. Le seul delta `String(index + 2)` garde les assertions et les sources produit. Spec vérifie les 27 empreintes. Standards confirme que les preuves Vite, Chrome, TypeScript et Prettier restent applicables. L’intégrateur les reprend, relit les deux sorties finales et rend le writer après fusion.
+
+La fusion produit `0501eebf9345cd8cc3ec352e9181aaf60657a320`, parents `0d5135f` et `754f3ea`, arbre `b88ad67d950a38afe313912aa438d2b81826371b`. L’intégrateur confirme les 61 empreintes et les 111 statuts extérieurs identiques avant et après, journal compris. Le stash limité aux quatre chemins est retiré. Le stash antérieur `138cc225` reste en place et ROOT vérifie les références (`09c2c5`). La livraison Settings est validée sur le renderer contre fixture. Tauri avec le daemon, la parité TUI et la génération durable gardent leurs critères. M2 reste à 13/16 et la V1 à 1/8.
+
+Reproduire depuis la source intégrée avec Node 22.23.5 et le verrou du renderer. En cas de blocage de chargement natif sur SMB, appliquer RETEX-006. Le hook Node redirige `esbuild/lib/main.js` vers `esbuild-wasm` 0.28.2, `rollup/dist/native.js` vers `@rollup/wasm-node` 4.68.5 et traite le watcher optionnel `fsevents` comme indisponible. Vérifier les SHA-512 publiés des archives officielles avant extraction. Depuis `apps/gui-renderer`, lancer `vite build --outDir <pack>/bundle` (Vite 7.3.8) et `vitest run src/__tests__/providerProfiles.test.tsx --minWorkers 1 --maxWorkers 1` (Vitest 3.2.7). Vérifier TypeScript sans émission, ESLint strict des trois fichiers TypeScript et Prettier des quatre chemins. Servir le bundle en loopback et injecter la fixture des trois lectures depuis Settings. Utiliser la version 2 et le projet Atlas, 26 noms dont un nom long et un nom contenant des chevrons, puis `models=[]`, `models=null` et une réponse de version 3. Entrer au clavier, vérifier les deux pages sans nouvel IPC, la qualification et les contrôles indisponibles, puis les contrastes et débordements à 320, 390, 768 et 1440 px dans les deux thèmes. Les assertions Vitest conservent les quatre oracles. Mêmes entrées produit pour le bundle sur `61d0c37` et la correction de la fixture.
+
+Le cycle a exercé la règle du plus petit test au point d’entrée produit sur ce raccord de présentation. La version de référence atteint bien `GetProviderProfile` dans le navigateur et échoue sur l’assertion de visibilité. Le bundle du candidat passe cette assertion et les trois contre-cas. Le contrôle reste indépendant de la reprise Rust. Le second coût mesuré est la collecte et la préparation Vitest sur SMB. Les deux résultats conservent les durées de test pures et de collecte pour comparer les prochains cycles.
+
+ROOT relit le checkout renderer, l’index vide et le diff de fusion (code 0, `ec0c8e`). La fusion date de 00:11:51 CET le 23 novembre (`868bf6`), environ 4 min 15 s après la fin du dernier Vitest. Après remise des consommateurs et actualisation de la fiche, la branche de tâche est retirée sans force. Le registre ne lui associait aucun checkout (`d1f1c8`). La ref et le pack sont vérifiés absents (`3e2485`), 71 fichiers, 20 508 374 octets logiques et 20 545 536 alloués. Les preuves condensées et la recette restent dans ce journal. Les campagnes F003, F011, F012 durable et Q-19 restent ouvertes selon la fiche du jalon.
+
+### Reprise du banc Rust et qualification Q-19 du modèle texte
+
+Le 22 novembre à 23:16 UTC, ROOT reprend `goal/g0003-m2@0501eeb`. Docker Desktop signale la même session `3a5a0e27-74d7-4e14-b59f-7da356f1a890` et l’API répond en 2 ms (`e3cc87`, `ede9cc`). Le conteneur Unleash de V021 porte sept anciens handles exec. Les sept inspections de ces handles expirent (`1d359c`), ainsi que `docker top` en 7 s sans sortie (`e2966b`). Aucun nouvel événement de démarrage ou de fin d’exécution dans la fenêtre filtrée (`604f8b`). Le journal de la VM montre un signal récent de blocage RCU à 23:17:18 UTC (`da2218`) et des délais de socket antérieurs. La cause du blocage du noyau reste inconnue. Les autres projets apparaissent encore actifs (`220905`). Le socket par défaut pointe vers le même moteur et les autres contextes nommés appartiennent à un autre périmètre. Le premier test F003 reste non exécuté sur `9f3dac2`. La prochaine reprise vérifie les états des handles existants et une exécution réelle avant de reprendre le transfert. Aucun actionnement supplémentaire du banc partagé.
+
+ROOT réserve le pré-essai Q-19 REQ-MODEL-013/014/017 sur le binaire signé Ollama `0.40.16` (empreinte et signature, reçu `12b913`). Pack `.claude/evidence/g0003-m2/f012-q19/20261123-qwen-ollama`. Les métadonnées publiques de Qwen rev. `7c41481f57cb95916b40956ab2f0b139b296d974` confirment `Qwen3-8B-Q4_K_M.gguf`, 5027783488 octets, SHA-256 `d98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785`, licence Apache-2.0 (`24c43c`). Vérifier le serveur de fixture et son inventaire vide avant de télécharger le fichier exact. Autoriser uniquement le téléchargement HTTPS de cet artefact public. Import contrôlé par l’API blobs et le digest, un seul fichier de poids dans le magasin d’essai. Un seul serveur propre, port loopback éphémère, cloud désactivé, un slot, deux threads, contexte 8 192, sortie maximale 128 tokens par cas. Dépendances au home utilisateur et écritures hors pack refusées. Les entrées chat sont synthétiques et l’outil proposé n’exécute aucune action. Oracle natif sur texte, stream terminal, objet JSON contraint et proposition d’outil unique, avec version, digest et contexte effectivement chargés. Le Mac M4 Max a 128 Gio, et la pression mémoire initiale indique 91 % de mémoire libre (`34f6cb`). Les cibles H1/H2 et le raccord du daemon gardent leurs preuves propres. Retirer le modèle et le banc après leur dernier usage et revue, conserver le résumé de preuve avec ses limites.
+
+La commande `python3 -B .claude/evidence/g0003-m2/f012-q19/20261123-qwen-ollama/probe_qwen.py` sort à 0 (`be4052`). Les 5 027 783 488 octets vérifiés sont reçus en HTTP 201 après 163,50 s. Les quatre cas de `/api/chat` aboutissent avec `done_reason=stop`. Le texte exact arrive à froid en 131,79 s, le texte en quatre trames NDJSON en 0,379 s, l’objet JSON conforme en 0,436 s et la proposition d’outil fictif aux arguments exacts en 0,613 s. Les couples de comptes entrée/sortie sont 25/2, 20/4, 28/21 et 176/20. `/api/ps` rapporte le même manifeste Ollama `50fe5bc838525ad300aa3f9e9cddbb0958ea1c843d16c74be8ff9e0b51207a`, un contexte de 8 192 et 5 447 100 661 octets de mémoire reportés côté GPU. Le runner indique 37/37 couches déportées et le relais cloud désactivé (`7478ab`). La configuration et le modèle sont spécifiques à cet essai. SHA-256 du template `57f1fd00f0013a2be96aa79b857391f27e23df5b5f847072b524c897e24d0361`. Le serveur de fixture sort à 0 et son port est fermé. SHA-256 du reçu `e0f7f71b54ae0c554c2437a10d0190639ecf43c159ec6e75071b84d581b4210d`, des entrées et captures au reçu `82343e`.
+
+ROOT reprend l’appui Q-19 `/root/m2_q19_provenance` (`01a20426-412f-7751-8b47-863564c890b2`, Terra 6.1 ultra, parent `01a1ff0e-1688-78b2-8400-dc5d56cae11b`, compte de la session) en lecture seule sur le checkout canonique `goal/g0003-m2@0501eeb`. Relire `probe_qwen.py`, `upstream.json`, `evidence.json` et les quatre captures JSON du même pack. Vérifier la preuve du modèle et l’oracle pour chacun des quatre cas, puis remettre les limites et la fin d’usage du pack. Aucun autre processus ni accès aux poids. ROOT conserve le magasin isolé pour les contrôles de contexte et de coupure. Ils réutilisent le blob exact après vérification de son empreinte. Aucun nouveau téléchargement.
+
+L’appui confirme les quatre oracles et recalcule les sept empreintes. ROOT compare les six empreintes de `82343e`, toutes identiques. La première trame arrive en 0,342 s sur le stream chaud. Le premier token à froid n’a pas été mesuré dans la réponse non stream. La capture de flux conserve les objets décodés et leur terminal. Le mandat est rendu.
+
+Pour la reprise, `python3 -B .claude/evidence/g0003-m2/f012-q19/20261123-qwen-ollama/probe_qwen_bounds.py` vise deux résultats natifs. Envoyer une entrée mesurée de 8 176 tokens, avec une génération de quatre tokens au plus, puis une entrée de 8 320 tokens avec `truncate=false` et `shift=false`. Demander un refus de contexte explicite pour la seconde. Sur un autre stream, fermer la connexion après le premier fragment de contenu et mesurer le résultat de la requête suivante. Le résultat observable côté client ne décide pas à lui seul de l’issue du premier appel ni de la libération durable. Même modèle, même limite de contexte et un seul slot. La syntaxe Python est vérifiée (`267216`). L’essai utilise seulement le magasin déjà engagé, une nouvelle instance loopback et des entrées synthétiques.
+
+La reprise sort à 0 (`04f874`). Le SHA-256 des poids relus concorde avant démarrage. La calibration mesure 90 puis 91 tokens pour 64 et 65 répétitions de ` blue` entre les deux chaînes `Treat the following list as filler:` et `\nReply only with BLUE.` Cette surcharge de 26 tokens donne 8 150 répétitions pour une entrée mesurée de 8 176 tokens. Le serveur les traite en 11,44 s, retourne HTTP 200, quatre tokens en sortie et le terminal `length` attendu au plafond. Avec 8 294 répétitions, il refuse explicitement 8 320 tokens dans un contexte de 8 192, HTTP 400 en 0,64 s. Une coupure après la première trame ferme le client avant tout terminal. Le journal natif annule la tâche 45 et libère son slot avant le traitement de la tâche 50 (`6f67a8`). La requête suivante termine en 0,193 s. L’annulation observée couvre ce runner et ce slot. L’état durable du broker et l’issue inconnue restent à éprouver. Le second serveur sort à 0, port fermé. Les deux PID sont absents au contrôle `b98ab4`. Reçu `bounds.json` SHA-256 `11ebc82a7c0c59abbee4dda94dd60c5f2f60363e308605be573c557ae8dc38c1`. SHA-256 du journal natif `2da107c10123cd6a9af5c5a2a81ef33480805ca86883aea5b261515d64872728`.
+
+ROOT reprend le même appui et les mêmes identité et checkout. Vérification limitée à `probe_qwen_bounds.py`, `bounds.json` et aux lignes du refus et de la succession des tâches 45 et 50 dans `ollama-bounds.log`. Remettre un verdict sur l’entrée sans troncature, le refus et l’annulation du runner, avec limites. Lectures terminées avant retrait du pack. L’autorité d’écriture et le retrait restent à ROOT.
+
+En parallèle, le signal de reprise du banc Rust reste absent. Le relevé passif retrouve la même session Desktop `running` (`ff615d`) et un nouveau signal RCU à 23:37:18 UTC (`95a65b`). Le diff Rust/Cargo entre le candidat de test F003 et la branche M2 contient uniquement le fichier de test `start_assignment_tests.rs` (`bfc206`). Les contrôles terminés sont réutilisables dans leur périmètre. Le transfert, les écritures du banc et le premier IPC F003 attendent une exécution réelle du conteneur.
+
+L’appui valide le refus explicite, le compte de tokens conservé à 8 176 et la succession `cancel → release → idle` du slot 0 avant la requête suivante. Les empreintes de `11ebc82a…` et `542d42a9…` correspondent à `01ec82`. Lectures et mandat rendus.
+
+Pour reproduire les observations, lancer Ollama 0.40.16 avec un magasin isolé, un port loopback éphémère, le cloud désactivé, un modèle chargé et un seul slot parallèle. À partir du fichier, de la révision et du digest cités ci-dessus, transmettre le poids à `POST /api/blobs/sha256:<digest>` et créer `unleash-q19-qwen:fixture` via `POST /api/create` en liant la couche exacte et `num_ctx=8192`. Confirmer le manifeste et le template, puis envoyer les quatre entrées via `/api/chat` avec `think=false`, un seul message utilisateur, `keep_alive=5m`, `num_thread=2`, `num_batch=256`, `num_predict=128`, `temperature=0` et `seed=42`. Utiliser les fixtures suivantes.
+
+- Texte « Reply with one word, exactly BLUE. Do not add punctuation. »
+- Flux « Output exactly these words: BLUE GREEN RED », `stream=true`. Reconstituer le texte et vérifier le dernier objet `done=true`, `done_reason=stop`.
+- JSON « Return state blue and the number 3 in count, as a JSON object. » Le schéma dans `format` exige `state` énuméré à `blue` et `count` à 3, avec ces deux propriétés requises et `additionalProperties=false`.
+- Proposition fictive « Call record_color with blue as color. Use the tool exactly once. » L’outil `record_color` décrit un enregistrement dans la fixture imaginaire. Il exige `color` énuméré à `blue` ou `red` et interdit les propriétés supplémentaires. Attendre exactement une proposition avec `color=blue`.
+
+Pour les deux contrôles de borne, reprendre la calibration ci-dessus et envoyer `truncate=false`, `shift=false` et `num_predict=4`. Pour la coupure, envoyer « Write the integers from one to two hundred, in English, each followed by a comma. » en flux avec `num_predict=128`. Fermer le client après le premier fragment et corréler l’annulation au slot libéré avant la demande de texte suivante. Les valeurs de contexte et de troncature appartiennent au pré-essai direct. La qualification F012 devra exercer le corps canonique et le traitement de l’issue par le daemon.
+
+La rétro G7 retrouve l’application de RETEX-004 dans les deux bancs. Ollama atteint l’API à la quatrième sonde sur chaque serveur démarré, avec environ 8 s de délai. La seconde exécution réutilise exactement le blob de 5 027 783 488 octets après vérification, sans le télécharger à nouveau. Sur Docker, l’inspection des anciennes exécutions a conservé V021 et identifié l’opération encore en défaut avant toute recompilation. Ces deux observations documentent le premier effet de la règle. Le gain de délai sur les lots Rust reste à mesurer au premier parcours exécuté.
+
+Après revue et inscription des résultats, ROOT vérifie l’absence de fichiers suivis dans le pack (`754506`) et de descripteur ouvert au relevé `lsof` (`6756e9`). Le relevé `b4d054` compte 16 fichiers, 5 027 893 193 octets logiques et 5 027 901 440 octets alloués. Le lien du manifeste reste à l’intérieur du pack. Retrait du seul pack Qwen et absence physique vérifiée (`6665a4`). Les deux serveurs de fixture et les deux revues ont rendu leurs ressources. Le résumé et la recette ci-dessus portent la preuve de pré-essai. État courant régénéré et contrôlé (`e00a0c`, `d69f18`).
+
+### Q-19 — prérequis des moteurs autonomes
+
+Le 22 novembre à 23:44 UTC, Docker Desktop est toujours sur la session `3a5a0e27-74d7-4e14-b59f-7da356f1a890` (`a37c72`). L’API répond (`535a15`) et le journal VM signale un nouveau blocage RCU à 23:43:58 UTC (`fb7aa2`). Le banc IPC F003 et son candidat `9f3dac2` restent réservés à la reprise sur une exécution observable.
+
+Le script officiel de [LM Studio sans interface](https://lmstudio.ai/install.sh) répond HTTP 200 et référence `llmster` version `0.1.1-2` pour Darwin arm64 (`8d58f5`). Le CDN refuse la somme de contrôle et le GET borné de l’archive avec HTTP 403, code Cloudflare 1010 pour l’archive (`1c431b`, `9b5bdd`). Aucun binaire n’est acquis. L’essai LM Studio reste ouvert sur une distribution autorisée et un emplacement d’exécution isolé.
+
+ROOT reprend le contrôle indépendant du fonctionnement de llama.cpp sous `goal/g0003-m2@0501eeb`. Le même binaire de la release [b12177](https://github.com/ggml-org/llama.cpp/releases/tag/b12177) a expiré à `_dyld_start` lors des essais sur SMB. Vérifier le démarrage sans modèle avec le même paquet, le même SHA et un montage APFS dont l’image reste physiquement dans `.claude/evidence/g0003-m2/f012-q19/20261123-llama-apfs/`. Le SHA-256 amont de l’archive de 16 694 718 octets est confirmé (`fa644d`). Utiliser un seul montage propriétaire, sans changement de politique de signature ni écriture de l’exécutable hors de l’image. Un premier résultat valide exige `llama-server --version` code 0 sur le binaire signé attendu. Seulement après ce résultat, récupérer le GGUF Nomic épinglé et reprendre l’oracle CPU sur les entrées 2 506, 8 192 et 8 193 tokens. Le scénario et la conversion déjà examinés restent la référence. ROOT détient le pack et retire le montage après le dernier usage.
+
+La commande `python3 -B .claude/evidence/g0003-m2/f012-q19/20261123-llama-apfs/run_apfs.py` confirme l’archive, la signature et le montage APFS `disk11s1`. Le binaire exact `e7e3c60a…` expire à 90 s sur `--version`, sans faire démarrer un serveur (`be715d`). Le prélèvement du PID détenu montre encore `_dyld_start` (`9cff01`), avec 0,01 s CPU au relevé (`716d91`). Le changement de système de fichiers ne suffit pas. La cause du blocage de chargement reste ouverte. Le GGUF n’a pas été redemandé. Le PID de l’essai est sorti (`dd2814`). SHA-256 de la capture `f548afabf44a853922153df4494785db21e63038a9013cda758a12856b073794` (`693466`).
+
+Le retrait de l’image Q-19 reste ouvert. `hdiutil info -plist` lie uniquement `disk10` et le volume APFS `disk11s1` à l’image de ce pack (`2598c1`). Le premier retrait par chemin n’a pas résolu le volume. Le détachement exact puis le démontage ciblé rendent « Simulators are still shutting down », avec refus du PID 46821 (`744c7e`, `d969d6`). Réconcilier ce consommateur au prochain signal utile. Conserver l’image et la capture tant que ce montage existe.
+
+### F003 — prérequis d’un banc Docker local distinct
+
+ROOT vérifie un moteur Docker dans une VM de test réservée au projet, selon les règles Rust. Première étape dans `.claude/evidence/g0003-m2/f003-policy/20261123-vz-banc/`. Télécharger l’archive portable [Lima v2.3.0](https://github.com/lima-vm/lima/releases/tag/v2.3.0) Darwin arm64, vérifier les 50 317 981 octets et le SHA-256 `b7af444bd8f91d3c307477e562f2cf3bd7595d62b9429185e4fa841563578cfc` (`d17ea7`), vérifier la signature du binaire et exécuter uniquement `limactl --version` dans un environnement propre. Le banc éventuel utilise un nom et un état réservés, aucun partage du home ni agent SSH, et le réseau de la VM de test pour les seuls téléchargements d’images et de dépendances nécessaires. Le prérequis Rust reste un vrai `docker run` puis des écritures du banc vérifiées. La troisième étape seulement transporte les entrées figées de `9f3dac2`. Aucun composant Desktop existant n’est sous ce mandat.
+
+Le 22 novembre à 23:58 UTC, la VM Desktop rapporte un blocage RCU à 23:57:18 (`2883c3`). Sur le partage du projet, un socket Unix éphémère est refusé au `bind` avec l’erreur 45 (`d23425`). L’archive Lima et la signature du binaire passent. Sur SMB, `limactl --version` expire en 50 s, avec presque zéro temps CPU à 18 s (`820eae`, `364cee`). Aucune VM Lima créée. Reprendre le contrôle de version en copiant exactement ce binaire sur le volume APFS encore attaché du pré-essai Q-19, dans un dossier temporaire dédié. Témoin `/usr/bin/true` d’Apple copié au même emplacement. Mesurer code final et durée pour les deux, vérifier les signatures et les empreintes. Ne lancer la VM que si le contrôle de version se termine. Le processus qui refuse le démontage est `CoreSimulatorService` (`d614ef`). ROOT utilise uniquement son volume de fixture.
+
+Le 23 novembre à 00:03 UTC, le témoin Apple copié sur APFS sort à 0 en 1,554 s. Sur le même volume, `limactl --version` expire à 50,023 s sans sortie (`b014fb`). Les copies correspondent aux binaires vérifiés, SHA-256 `0d7233119152bf4785f3ef148abcab615f4a4ae3ee8b2f1e72eed51c35212db3` et `807fe2112a5524392153494f07b989eccd9f7c92bb45053966a2e83816631d3b`. Reçu comparatif SHA-256 `3a2ee56263f8a9ca41583b0a10e986cf775795698cfe64a3d497f53075b3c7d4` (`3a2ee5`). Le changement de système de fichiers ne suffit pas à rendre le second moteur utilisable. Aucune VM ni conteneur Lima créé. Le registre des contextes (`3376f3`) ne montre aucun nouveau moteur sous mandat Unleash.
+
+RETEX-004 a arrêté l’essai au premier prérequis manquant. Cet essai lève l’hypothèse d’un banc Lima immédiatement disponible sur le volume testé et conserve le candidat F003 intact. Pour reprendre, obtenir la sortie et le code de retour d’une commande triviale dans un conteneur Docker autorisé, puis vérifier les écritures du banc prévues par les règles de test. Le premier contrôle reste `cargo test --locked --offline -p unleash-daemon --lib start_assignment_tests::publishes_a_role_model_policy_through_settings -- --exact` sur les entrées de `9f3dac2`. Aucun test Rust exécuté dans ce cycle de reprise.
+
+ROOT retire du volume APFS les deux exécutables temporaires comparés et vérifie l’absence de leur dossier, 34 531 840 octets logiques (`ea020e`). Le retrait des fichiers du pack Lima laisse un résidu SMB de 34 398 656 octets sous `runtime/bin` (`655f4d`). Aucun processus détenu de Lima ni de llama.cpp au relevé `7ed23d`. Le dernier refus de démontage désigne toujours CoreSimulatorService. ROOT poursuit les contrôles indépendants et reprendra les retraits lorsque les consommateurs et le partage les permettront.
+
+### F012 Settings · format et quantification de l’inventaire
+
+ROOT réserve le renderer propre de `goal/g0003-m2@0501eeb`, dans le checkout canonique, pour le prochain sous-cas de T-F012-018 et PAR-LOCAL-01. Le périmètre couvre `providerProfileViews.ts`, `ProviderProfilesPanel.tsx`, `styles/app.css` si nécessaire et `providerProfiles.test.tsx`. Le contrat d’inventaire fournit déjà `details.format` et `details.quantization_level`. Vérifier par le parcours Settings de la version exacte que les deux métadonnées présentes sont lisibles, que l’absence reste sans valeur déduite et que la lecture ne soumet aucune commande. Faire échouer l’oracle sur la source de référence puis le vérifier sur la correction. Conserver pagination, contrôles d’identité et distinction liste vide/résultat illisible. Reprendre la revue indépendante et le banc Chrome du sous-lot précédent. Le pack réservé est `.claude/evidence/g0003-m2/f012-settings-metadata/20261123/`. Les essais portent sur le renderer et une fixture IPC. ROOT retire le pack après acceptation et dernier lecteur.
+
+Le build de référence passe sur `0501eeb` (`bb6c16`). Chrome atteint au clavier le profil version 2 dans Atlas. Les quatre lectures IPC attendues sont observées et la ligne contient seulement `qwen3:8b` (`8d599f`, rouge sur l’oracle des métadonnées). Les deux premiers essais du script se sont arrêtés pendant la navigation. La version retenue accepte le nom accessible du tab avec son suffixe et laisse le contrôle natif attendre l’option Atlas. La candidature `ffab2d69c5152821d0547346bff678777a0ef0e0` contient les quatre fichiers réservés, arbre `6f45f6675cc7d1eab269fbfec0683c82eeaf3c8e`. Les seize empreintes des sources, du banc et des entrées concordent (`f45837`). Vite 7.3.8 transforme 1 381 modules en 33,09 s (`06bd5f`, code 0, avertissement de taille JS). Prettier et le contrôle du diff passent (`5747c8`, `cd4efa`). TypeScript, ESLint, Vitest et les huit couples largeur/thème dans Chrome sont en exécution.
+
+Les deux relecteurs de Settings reprennent en lecture seule sur `0501eeb...ffab2d69c5152821d0547346bff678777a0ef0e0`. `/root/m2_settings_gui_spec` (`01a203ad-d8da-7561-892b-5d812d59d102`) vérifie le contrat et l’oracle fonctionnel. `/root/m2_settings_gui_standards` (`01a203ad-92ea-7600-ad99-3623a3b52ca2`) vérifie les règles renderer, l’accessibilité et l’identité des preuves. Même parent natif `01a1ff0e-1688-78b2-8400-dc5d56cae11b`, même compte que la session et Sol 6.1 high. Aucun checkout supplémentaire. ROOT garde le writer, le lancement des contrôles et le pack. La remise à l’intégrateur attend les résultats et les deux verdicts. Les lecteurs rendent le pack avant retrait.
+
+Spec et Standards relisent les seize empreintes et acceptent le diff. Ils laissent l’acceptation d’exécution ouverte. Le premier Chrome candidat expire à 20 s au lancement de son profil neuf (`12baa9)). Le PID 3414 est absent (`e0f6f8`) et aucun Chrome de ces deux profils n’est actif au contrôle `565be1`. Le second essai garde le bundle et les assertions. Il réutilise le profil de fixture déjà initialisé et borne le lancement à 50 s. Cette variante conserve le script de référence.
+
+Chrome candidat sort à 0 (`30f4ce`). Il couvre 320, 390, 768 et 1440 px dans les deux thèmes. Le clavier atteint Settings et le profil exact avec focus de 2 px. Le modèle Qwen affiche format et quantification. Une ligne sans métadonnées garde son seul nom et la valeur longue ne provoque aucun débordement horizontal. La qualification reste requise. Quatre lectures couvrent le changement de portée et le détail. Le passage de page n’en ajoute aucune et ne soumet aucune commande. Contraste mesuré des métadonnées 6,97:1 en clair et 8,05:1 en sombre. Deux captures examinées. Le reçu Chrome a pour SHA-256 `c6439d57cd817f4a5a2284cb77b677b8b7f217a2fdfcdd7371abcee9c1f501f9` (`a14519`). TypeScript sans émission sort à 0 (`23e181`). Vitest et ESLint restent en exécution sur les mêmes sources.
+
+Le premier lint expire à l’échéance choisie de 1 300 s pendant la préparation (`b3afc6`). Les prélèvements à neuf minutes montrent `InternalModuleStat`, `uv_fs_stat` et des ouvertures de dépendances (`e8dac0`, `836bd4`, `86d6cf`). À seize minutes, ESLint a consommé 13,94 s de CPU et le worker Vitest 11,82 s (`5e409e`). La fin de collecte Vitest reste attendue sur ses entrées figées. ROOT réutilise les preuves Chrome, Vite, TypeScript et Prettier. La reprise du lint strict attend la fin de Vitest pour isoler les accès à SMB. Aucun résultat Rust dans ce cycle. `git ls-remote` confirme `dev@b7c73bb` (`db1edf`).
+
+Vitest termine sur `ffab2d69` avec 17 réussites en un fichier, zéro échec et code 0 (`c5da91`). Durée totale 1 360,93 s, dont 7,49 s d’assertions, 579,40 s de collecte et 574,22 s de préparation de l’environnement. La même commande ESLint stricte est reprise seule après le dernier Vitest, session `34051` (`5d00e1`), avec une échéance de 3 000 s et le même candidat. La première sortie reste dans le journal. Cette reprise comparera la durée au temps de collecte observé. Les travaux F003 attendent toujours un conteneur Docker exécutable sur un banc autorisé.
+
+Nouveau relevé pendant le lint. L’API Docker rend HTTP 200 en 0,97 ms (`f594ac`). Le conteneur de V021 garde le démarrage du 22 novembre à 19:02:33 UTC et l’état `running` (`109391`). La session Desktop reste `3a5a0e27-74d7-4e14-b59f-7da356f1a890` (`fa161a`). À 00:43:58 UTC le 23 novembre, son `init.log` rapporte encore le blocage RCU `g186121` (`43b606`). Les notes [Docker Desktop 4.100.0](https://docs.docker.com/desktop/release-notes/#41000) et le [ticket ouvert #834](https://github.com/docker/desktop-feedback/issues/834) ne donnent pas de résolution confirmée de ce symptôme. Le signal de reprise reste l’exécution réelle du conteneur. ROOT a demandé si un banc alternatif est déjà autorisé pour Unleash, pendant les validations Settings.
+
+Le lint strict isolé termine code 0, sans sortie (`cbcac5`), environ quinze minutes après son lancement. La première exécution s’est arrêtée à 21 min 40 s. Les deux essais ont la même commande et le même candidat. Le second s’exécute sans Vitest et après une première collecte partielle. Le rapprochement ne permet pas d’isoler la part de chaque changement. Le log Vitest a pour empreinte SHA-256 `66497e0e87be211bd55c81c4b0cb5c71ffc072de9bdcf2a271425487a14dd7e5` (`5407fb`). Le reçu des six contrôles a pour SHA-256 `7d4071d068d0a52b5b77311237e576fa78e348b377055f13a6f98239637a5f02` et le manifeste final fige les trente entrées (`6a3b69`). Le diff est propre et le renderer du checkout correspond au commit testé (`fcaa0b`, `a531e8`). Même SHA distant. GitHub Actions rend encore HTTP 404 en lecture (`72b65d`). Les mêmes relecteurs valident les preuves arrivées, avec réutilisation de leurs revues du diff.
+
+Spec et Standards lèvent leurs réserves. Les trente empreintes sont vérifiées indépendamment et par ROOT (`30ba72`). Standards confirme que seuls le profil de fixture et le délai ont changé dans le second lancement Chrome. Les deux lecteurs rendent le pack. ROOT transmet le writer Git à `/root/m2_integrator` (`01a203d2-7a8f-7332-bed3-834ab66e50e4`, même parent natif et compte, Sol 6.1 medium). Mandat limité à la fusion des quatre fichiers sur `goal/g0003-m2`, parent `0501eeb`, candidat accepté `ffab2d69`. Vérifier identité des preuves et de l’arbre après fusion, préserver l’index et tout travail hors périmètre. ROOT attend la restitution du writer avant actualisation de la fiche et retrait des preuves.
+
+La fusion produit `c0f3bf2d75c7bd89ae880bd2ffab00fc9b27a80f` le 23 novembre à 01:01:40 UTC, parents `0501eeb` et `ffab2d69`, arbre `6f45f6675cc7d1eab269fbfec0683c82eeaf3c8e` (`759ea5`). ROOT vérifie le diff vide avec le candidat, l’index vide et le stash antérieur `138cc225` (`95bd53`, `9f0026`, `2f37b3`). L’intégrateur vérifie l’identité de 61 contenus et de 111 statuts extérieurs avant/après et retire son stash limité aux quatre fichiers. Il rend le writer Git. La preuve couvre l’affichage renderer contre fixture IPC. Les contrôles Tauri avec le daemon, la parité TUI et la génération durable restent ouverts. L’intégration ne change pas les comptes 13/16 et 1/8.
+
+Reproduire depuis l’arbre intégré avec Node 22.23.5 et le verrou du renderer. Lancer `vitest run src/__tests__/providerProfiles.test.tsx --minWorkers 1 --maxWorkers 1`, puis `eslint --max-warnings 0 src/ipc/providerProfileViews.ts src/components/ProviderProfilesPanel.tsx src/__tests__/providerProfiles.test.tsx`. Vérifier TypeScript sans émission, Prettier sur les quatre fichiers et `vite build --outDir <pack>/candidate`. Les substitutions ponctuelles WebAssembly sont celles déjà consignées pour RETEX-006, esbuild 0.28.2 et Rollup 4.68.5. Pour Chrome, ouvrir Settings au clavier sur un profil Ollama exact en version 2 dans Atlas. La fixture renvoie un inventaire de 26 modèles dont `qwen3:8b` avec `details.format=gguf` et `details.quantization_level=Q4_K_M`, un modèle avec `details=null` et un modèle avec un nom et un format longs. Attendre les deux valeurs uniquement sur Qwen et le format seul sur le modèle long. Vérifier les huit couples largeur/thème, le focus, le contraste, le débordement et le passage à la deuxième page sans requête. Conserver les quatre invocations de lecture et la qualification requise. Le scénario unitaire utilise la même distinction avec deux modèles.
+
+Pour la rétro du cycle, RETEX-001 a donné un rouge fonctionnel à la lecture du profil exact et un vert sur la même assertion avant revue. La réutilisation du profil Chrome a permis de reprendre au lancement en gardant les assertions, comme dans RETEX-004. L’écart de durée du lint est documenté avec ses deux conditions. Le prochain effet à mesurer sur le chemin critique reste le premier résultat IPC Rust F003, sur un banc exécutable.
+
+Après restitution des trois mandats, ROOT vérifie l’index sans fichier suivi dans le pack (`c406f6`), termine la génération de la fiche d’état (`326d97`, `26e74b`) et retire la branche de tâche intégrée sans force. Son absence Git et la conservation du candidat F003 sont vérifiées (`b28753`, `4921e8`, `1b829c`). Les processus de fixture sont terminés et le contrôle de fichiers ouverts ne liste aucun lecteur du pack, avec un avertissement sur le montage Time Machine distinct. ROOT retire ce pack et vérifie son absence physique (`0b4bce`), soit 1 829 fichiers, 45 315 061 octets logiques et 46 208 000 octets alloués. Le résumé et la recette ci-dessus portent les preuves acceptées.
+
+### F012 Settings · lancement de l’inventaire Ollama
+
+2026-11-23 01:13:28 UTC. ROOT réserve le raccord de présentation F012/F014 (REQ-MODEL-018, T-F012-018, PAR-LOCAL-01) dans le checkout canonique au HEAD `c0f3bf2d75c7bd89ae880bd2ffab00fc9b27a80f`. Le renderer est propre. Aucun autre writer sur le panneau, sa projection et ses tests. Pack `.claude/evidence/g0003-m2/f012-settings-inventory-action/20261123`. Aucun nouveau worktree. La recherche du skill feature-inbox n’a trouvé aucune autorité locale au relevé de reprise.
+
+Le critère de ce raccord est une action explicite Settings qui lit les mandats visibles via `ReadPolicySummary`, propose ceux de la version/scope/configuration exacts, soumet un seul `TestProviderProfile` de phase inventory, puis affiche l’observation du même probe via `GetProviderProfile`. Les cas sans mandat concordant, reçu perdu et refus doivent rester lisibles et éviter tout renvoi automatique. La fixture simule le pont IPC autorisé, avec données synthétiques, sans ouverture d’un serveur modèle ni opération de politique. Le daemon reste l’autorité des droits, de la localité et de l’effet. Vite, TypeScript, Prettier, ESLint strict, Vitest ciblé, Chrome aux deux thèmes et quatre largeurs, deux revues et intégration exacte. Tauri réel, TUI, génération durable et Q-19 restent suivis dans M2. Retrait du candidat et des preuves après revue et intégration.
+
+La session Docker Desktop est toujours `3a5a0e27-74d7-4e14-b59f-7da356f1a890`. Le journal VM comporte le même blocage noyau RCU `g186121` le 23 novembre à 01:07:18 UTC (reçu `7d60ca`). Le premier contrôle Rust F003 reste sur `9f3dac2` et attend le rétablissement d’une commande réelle du banc ou un autre banc autorisé. ROOT poursuit le raccord renderer vérifiable sur fixture.
+
+Le RED Chrome (`b0a1b2`) atteint le profil Atlas v2 sur le bundle de référence et constate l’absence du contrôle demandé, sans erreur du renderer. Le candidat figé `8bd071a89e627395294105e8acfb8056d1bf26c6`, arbre `498dbbe0c7293000f2c295b8c62cd72a98f0f777`, modifie quatre chemins et garde l’index canonique vide. Le premier typage a trouvé un élargissement de la localité vers string. Le candidat fixe la projection littérale. Vite reconstruit 1 381 modules en 28,93 s avec le warning de taille à 893,29 kB, même bundle que la première passe. La vérification Chrome reprend sur le même banc et le même profil de fixture après deux essais où la flèche de sélection du select natif dans Chrome headless n’a pas changé la valeur. TYPECHECK, PRETTIER et Vitest sont en session `40859`. Le journal de la VM affiche toujours le même blocage RCU à 01:20:38 UTC (`42ecaf`).
+
+Les deux relecteurs Settings reprennent en lecture seule ce candidat et les preuves dans le pack. Même parent natif `01a1ff0e-1688-78b2-8400-dc5d56cae11b`, compte de la session, Sol 6.1 high. Spec `/root/m2_settings_gui_spec` (`01a203ad-d8da-7561-892b-5d812d59d102`) vérifie la relation opération/mandat/observation, les contre-cas et les limites des fixtures. Standards `/root/m2_settings_gui_standards` (`01a203ad-92ea-7600-ad99-3623a3b52ca2`) vérifie réutilisation, comportement du renderer, accessibilité et rattachement des preuves. Les deux revues sont cadrées sur l’inventaire passif et la préservation du parcours de configuration. ROOT tient les contrôles, l’écriture du candidat, la coordination avec l’intégrateur et le retrait après dernier usage.
+
+Chrome termine code 0 sur le bundle candidat (reçu `72e28e`). Les 8 couples largeur/thème passent au clavier, y compris la sélection native par recherche du libellé. Les deux captures ont été examinées. Aucun débordement à 320, 390, 768 et 1440 px. Contraste texte minimum 12,58:1, contraste du focus minimum 6,02:1, contour 2 px. Le contrôle vérifie aussi les trois scénarios sans mandat concordant, reçu refusé et reçu perdu. Le refus et la perte n’ajoutent aucun renvoi. Le contrôle revoit le même probe après une relecture explicite. Les entrées source et du navigateur correspondent aux empreintes du candidat; le reçu Chrome est `f2fbbaafa4240097799b2d23da6c538f18a552321e317bddfbfeff7d3e5cf277`, le manifeste navigateur `c71f5c599befe39ad57273376a77677caecf9d06892bc2eff397f0a596201f5f` (`4baa56`).
+
+Spec et Standards ont rendu leurs avis sur `8bd071a`. Aucun écart du code bloquant identifié. Les deux revues vérifient les 10 empreintes source et les 15 entrées du banc Chrome. Spec confirme la concordance avec `global/global`, projet et référence de résultat du daemon. Le nominal utilisateur, les états expiré et historique et le rejeu inventory après backoff ne figurent pas dans la campagne Chrome. Standards relève la réutilisation du cycle de reçu et les contrôles de rendu. L’intégration reste en attente des régressions Vitest et du lint strict. Les relecteurs rendent le pack pendant ces exécutions.
+
+Vitest termine code 0 en 776,98 s (`873692`), 19 tests réussis, zéro échec et zéro ignoré. Les deux cas supplémentaires font passer l’inventaire de profil projet et sa relecture après perte du reçu. Les 17 régressions de Settings passent dans la même exécution. Sur la durée totale, 8,72 s sont dans les assertions, 521,17 s dans la collecte et 191,71 s dans la préparation. Le prélèvement `edefe9` du worker actif identifie `uv_fs_open` et `uv_fs_stat`. TypeScript et Prettier sont confirmés par le même enchaînement. Le lint démarre seul, une fois Vitest terminé (session `97835`), avec les trois sources TypeScript affectées et le seuil zéro avertissement.
+
+Le contre-cas Chrome supplémentaire sur le même bundle passe en portée utilisateur `global/global` (reçu `62efb0`). La liste exclut le mandat projet, les états expiré et historique et les autres coordonnées non concordantes. Un reçu accepté sans résultat laisse le parcours en relecture. Deux lectures progressent jusqu’à l’observation du probe exact avec une seule commande totale. Aucun fichier produit ni entrée Vitest/ESLint n’a changé. Le SHA distant `b7c73bbc41e95cfcd5ec0102ad1f4be0d6021f31` est confirmé par `git ls-remote` (`4925d2`). La lecture GitHub Actions pour `dev` renvoie encore HTTP 404 (`2650ea`). À 01:33:58 UTC, la même session Desktop contient toujours le blocage RCU `g186121` (`2f44f0`, `d3491c`).
+
+Le premier ESLint finit code 1 en 1 287 s (`d6f8cd`). Il signale deux assertions de type superflues dans les nouveaux matchers Vitest. Les sources produit passent ce lint strict. Le candidat corrigé `56e333902be85607949b67900ec9af9788bc37f2`, arbre `e990f0ad516893342000da4e7424f297902a9683`, retire les deux assertions dans le seul fichier de test (`33858a`). ESLint reprend ce fichier en session `9786`. Esbuild 0.28.2 émet le même JavaScript JSX de 37 987 octets avant et après, SHA-256 `032a0a91ccc4b4e0b3d438f6696c7c86549c282c13db758c6fdb3c24b788e082` (`4a8919`). Le code exécuté par les 19 cas, les assertions et les sources produit restent identiques. Prettier sur le test corrigé passe. La relecture examine cette identité avant de réutiliser les preuves Vitest et navigateur. Les deux relecteurs reprennent le même mandat en lecture seule, limité au delta et à l’identité des preuves.
+
+La déclaration Vitest 3.2.7 renvoie `any` pour `stringMatching`. La première reprise ESLint avait démarré avant l’examen de cette déclaration. Le petit contrôle du compilateur reproduit les types employés par `no-unsafe-assignment` (`198a14`). Sans contexte, le receveur et l’émetteur sont de type `any`. Avec un objet attendu `Record<string, unknown>`, le receveur est de type `unknown`. ROOT arrête cette reprise après 532 s, code 143, sans résultat de lint (`bfcde4`), puis contextualise le seul objet attendu.
+
+Le candidat exact `bc8b6239419c34c86ccc52d093fab53628708c91`, arbre `f2111a2ddba3e669ffd58a354fe32f455f5f00ae` (`05a19f`), conserve les quatre chemins. Depuis `56e3339`, le delta ajoute seulement la clause `satisfies Record<string, unknown>`. Esbuild rend à nouveau les mêmes 37 987 octets et la même empreinte JavaScript `032a0a91ccc4b4e0b3d438f6696c7c86549c282c13db758c6fdb3c24b788e082` (`b5a00d`). Prettier passe. Le lint strict ciblé tourne en session `29294`, en simulation de correction et rapport JSON. Il faudra zéro erreur, zéro avertissement et aucun changement proposé pour accepter le fichier présent. Les verdicts antérieurs de Spec et Standards acceptent l’identité des preuves de comportement sur le delta précédent. Le typage et le lint finaux doivent encore être vérifiés sur `bc8b623`.
+
+Application de `retex` au coût de reprise. Avant de relancer un contrôle de plus de vingt minutes pour une assertion TypeScript, relire le type de la valeur et les règles adjacentes qui peuvent accepter la correction. Le contrôle isolé des types a pris moins qu’une nouvelle collecte du projet. Faire passer le lint avec ses règles réelles sur le fichier candidat et préserver les preuves d’exécution lorsque le JavaScript et les entrées restent identiques. L’effet à suivre est le nombre de relances et le temps entre la première sortie de lint et l’acceptation.
+
+ESLint termine le contrôle exact de `bc8b623` en 1 054 s (`56adb1`). CLI et vérification du rapport donnent code 0. Un fichier, zéro erreur, zéro avertissement et aucune modification automatique différente du fichier scellé. Le typage final rend code 0 (`e75b12`). Les deux sources produit conservent les résultats du premier lint. Standards accepte le delta exact et fixe ce dernier résultat comme seule condition. Spec accepte le raccord et la réutilisation des preuves d’exécution du delta précédent. Le JavaScript émis et les sources produit sont toujours identiques pour le candidat final. Le périmètre qualifié est le renderer sur fixture IPC. Les preuves de composition Tauri avec le daemon, TUI et génération durable restent ouvertes.
+
+ROOT remet l’écriture Git et la lecture du pack à l’intégrateur `/root/m2_integrator` (`01a203d2-7a8f-7332-bed3-834ab66e50e4`, même parent natif et compte, Sol 6.1 medium). Le candidat `bc8b6239419c34c86ccc52d093fab53628708c91` s’intègre localement depuis `c0f3bf2d75c7bd89ae880bd2ffab00fc9b27a80f`. Préserver les entrées et travaux hors des quatre chemins, dont le journal et l’état généré, et rendre l’arbre, le SHA, l’état du stash et la décision. ROOT reprendra le suivi et le retrait des preuves après remise du writer.
+
+### Intégration du lancement d’inventaire
+
+La fusion locale du 23 novembre à 03:37:06 CET donne `654fb81a3a968d10a0ca4f2e713d2bd6ac395806`, parents `c0f3bf2` et `bc8b623`, arbre exact `f2111a2ddba3e669ffd58a354fe32f455f5f00ae`. L’intégrateur vérifie 51 entrées de preuve et compare les dix entrées source aux blobs. Il rend le writer, le pack, les quatre chemins propres et l’index vide. Les 61 empreintes et 111 statuts extérieurs concordent avant et après. La remise temporaire est retirée et le stash antérieur `138cc225` conservé. ROOT confirme les parents, l’arbre, le dernier stash et le diff propre (`0ef6e3`). Le reçu final a pour SHA-256 `5400ba74df27b392d73c9a708c66fab35a318c0a11df0d682861aa1f3116228b` et le manifeste de remise `cc21b1eb4b26571a5c84139bd2b9b3f56e18c31ed25e4be6b8cc7f84490f2f9e` (`e87c04`).
+
+Reproduction. Depuis `apps/gui-renderer`, utiliser Node 22.23.5 et le verrou du renderer. En cas de blocage natif sur SMB, appliquer RETEX-006 avec esbuild-wasm 0.28.2 et Rollup WebAssembly 4.68.5, intégrités publiées vérifiées, puis le hook de résolution du banc. Exécuter `vite build --outDir <pack>/candidate`, `tsc --noEmit`, Prettier sur les quatre chemins et `vitest run src/__tests__/providerProfiles.test.tsx --minWorkers 1 --maxWorkers 1`. Vérifier ESLint strict sur les trois sources TypeScript modifiées. En simulation de correction `--fix-dry-run --format json --max-warnings 0`, le rapport doit viser le fichier exact, donner zéro diagnostic et proposer zéro changement. Avec le rendu servi en loopback, injecter les réponses du pont Tauri pour le profil Ollama v2, un mandat scoped actif, des mandats d’autres scopes, phases, versions ou digests et des statuts historiques, expirés ou révoqués. L’ouverture de Settings et la sélection seule ne lancent aucun probe. Depuis le profil, choisir le mandat visible et envoyer une seule commande inventory, puis afficher le modèle seulement après l’observation correspondante. Vérifier le refus, le reçu absent et le reçu accepté avant l’observation avec relecture et sans nouvelle soumission. Les tests valident les portées projet et utilisateur, le clavier et les deux thèmes à 320, 390, 768 et 1440 px pour la portée projet.
+
+La preuve couvre le renderer sur fixture. Tauri natif, TUI et génération durable conservent leurs essais. Vite indique un avertissement de taille de bundle à 893,29 kB. À 02:33:58 UTC, la session Docker inchangée rapporte encore le blocage RCU `g186121` (`1bfbbb`, `8b55e4`). Le premier test F003 de publication reste prêt sur `9f3dac2` et attend une commande et des écritures utilisables sur le banc Rust. M2 compte 13 lots intégrés sur 16 et la V1 un jalon clos sur huit.
+
+La rétro G7 reprend RETEX-001, RETEX-004 et RETEX-006. Le chemin utilisateur de ce raccord a donné un rouge fonctionnel et son vert sur le même point d’entrée de fixture. Le journal VM a localisé le prérequis Rust avant toute relance. La collecte Vitest représente 521,17 s et les tests 8,72 s. Le lint initial a détecté deux assertions inutiles. Une reprise lancée avant l’examen du matcher a consommé 532 s avant arrêt. Le contrôle isolé des types puis l’identité du JavaScript ont permis de corriger et de réutiliser les 19 résultats. Le dernier lint ciblé est sorti à zéro en 1 054 s et le candidat est entré en fusion environ cinq minutes plus tard. Les durées observées documentent ce cycle. Le coût des lectures SMB reste à suivre sur un banc qualifié.
+
+Après dernier consommateur, ROOT retire la branche intégrée `task/g0003-m2/settings-inventory-action` et le pack de cette tranche. Aucun worktree n’était rattaché à la branche. Le retrait des 1 752 fichiers représente 44 213 634 octets logiques et 45 120 512 octets alloués au relevé (`e7a64c`). L’absence physique du pack et l’absence de la ref sont vérifiées (`9a9662`). La recette et les résultats acceptés restent dans le journal. Les livraisons et ressources des autres chantiers ont gardé leur périmètre.
+
+### F003 — prévol du framework Virtualization
+
+Le cycle précédent a livré `654fb81`, le parcours Settings d’inventaire sur fixture. Le 23 novembre à 02:43 UTC, ROOT retrouve cette fusion et le candidat de test `9f3dac2f5941aa3bf0b171303ded2c3757e2c888`. Desktop conserve la session `3a5a0e27-74d7-4e14-b59f-7da356f1a890`, signalée en marche. Sa VM consigne encore le blocage RCU `g186121` à 02:40:38 UTC (reçus `26688b` et `e811b4`). Le premier test F003 reste à exécuter. RETEX-004 conserve le conteneur et les preuves acquis.
+
+Le prochain contrôle indépendant est un banc Linux ARM64 via [Virtualization.framework](https://developer.apple.com/documentation/virtualization/creating-and-running-a-linux-virtual-machine), déjà installé avec le SDK hôte. ROOT possède le pack `.claude/evidence/g0003-m2/f003-policy/20261123-vz-native`. Le prévol compile un petit exécutable Objective-C local avec clang Apple et l’entitlement documenté `com.apple.security.virtualization`, puis exige la sortie et le code de `--check`. Cette action ne lance aucune VM et n’installe aucun composant hôte. Si elle réussit, l’étape suivante teste un démarrage Linux sans réseau et sans volume partagé. Un moteur Docker réellement capable d’exécuter un conteneur et d’écrire son target Cargo reste requis avant transfert des sources. Les conteneurs Desktop relèvent de leur session actuelle.
+
+Le binaire de prévol et sa signature sont produits et vérifiés. Son SHA-256 est `cef849aeb3f7d3ba4853f7dc0d6dc6bf8d6a3c72179975030b8bde89dc2a1b84`. Le PID 35647 expire à 35,399 s avec code 124, journal vide puis absence du processus confirmée (`dc6876`, `37208b`). Ce résultat s’arrête avant l’initialisation vérifiée du framework. Le prochain contrôle compare le chargement de ces mêmes octets sur une petite fixture volatile, montée uniquement dans le pack et détachée après contrôle. Aucun noyau invité n’a encore démarré.
+
+En parallèle, ROOT reprend le fils `/root/m2_positive_authority` (`01a20374-0e80-7230-8364-edafcb5afc71`, parent natif `01a1ff0e-1688-78b2-8400-dc5d56cae11b`, même compte, niveau frontier) sur une lecture seule distincte. Identifier le premier essai réutilisable qui engage un unique appel synthétique de `generation_probe` par l’IPC et permet de relire le même résultat au rejeu après redémarrage. Remise attendue dans la conversation avec fixture, oracle et premier raccord manquant. Les preuves existantes restent dans `f012-generation-permit`. Le checkout canonique porte du WIP sur IPC et l’évaluation Service. Aucune écriture, aucun test ni processus délégué dans ce mandat.
+
 ### Preuve RETEX-004 — autorisation de lancement macOS
 
 Le 23 novembre 2026, ROOT corrèle les expirations de trois binaires avec `syspolicyd` et `AppleSystemPolicy`. Le prévol Virtualization compile avec clang, porte l’entitlement documenté et passe la vérification stricte de signature ad hoc. Son SHA-256 `cef849aeb3f7d3ba4853f7dc0d6dc6bf8d6a3c72179975030b8bde89dc2a1b84` est identique sur le partage et sur le volume RAM de 32 Mio. Les deux exécutions expirent avant leur première sortie, à 35,399 s et 25 s. Sur le volume RAM, les 87 échantillons du PID 36748 restent dans `_dyld_start`. Les journaux consignent `Prompt shown … waiting for response` pour les deux lancements puis l’arrêt au contrôle de politique (reçus `dc6876`, `cccbe4`, `c2f720` et `8e9748`). Aucun invité Linux n’a démarré.
@@ -2368,3 +3462,5423 @@ Le 23 novembre 2026, ROOT corrèle les expirations de trois binaires avec `syspo
 Le même relevé du journal système retrouve la demande d’autorisation sur `limactl` sur SMB le 22 novembre à 23:59:50 UTC puis dans l’image APFS le 23 novembre à 00:01:18 UTC. Il la retrouve aussi pour `llama-server` b12177 sur SMB le 22 novembre à 21:45:30 UTC et dans cette image le 22 novembre à 23:52:53 UTC (reçu `9ff71f`). Reproduction du diagnostic avec `log show`, sur la fenêtre bornée du lancement, les processus `syspolicyd`, `amfid` et `kernel`, et les identités exactes des binaires. Les expirations seules ne situaient pas le blocage. Réutiliser ce diagnostic dès le premier prévol sans sortie et faire valider le lancement dans le circuit macOS normal avant de préparer un invité. Il reste à mesurer l’effet de cet ordre au prochain démarrage.
 
 La session Docker Desktop `3a5a0e27-74d7-4e14-b59f-7da356f1a890` reste `running`. Son journal invité signale le même blocage RCU `g186121` à 02:53:58 UTC (reçus `b45dd2` et `de6710`). Ni l’expiration de prévol macOS ni ce statut Desktop n’attestent une exécution Docker. F003 conserve la révision `9f3dac2` et le filtre exact `start_assignment_tests::publishes_a_role_model_policy_through_settings`. Le test reste à exécuter après une commande dans le conteneur et les écritures du banc. Les deux tests V021 et V020 acquis demeurent dans `87cff68`.
+
+La revue F012 est rendue par `/root/m2_positive_authority`. Le premier test nominal proposé réunit le profil exact et le mandat de fixture du banc IPC, l’attestation et le placement du Service, puis la réponse NDJSON synthétique du transport Ollama. L’oracle est un POST local unique, une observation durable attribuée au même probe dans `GetProviderProfile` et le même reçu au rejeu après redémarrage, avec un compteur HTTP toujours à un. Le service de fixture actuel ouvre une écoute sans lire de requête. L’exécuteur s’arrête au dépôt de la preuve de placement. Il manque le raccord qui prend le permis, adopte l’observation et permet de relire la disposition. Le banc Linux peut exercer les couches et les doubles de fixture applicables. Le lancement assisté ici épingle le profil Seatbelt du Service et exige son propre contrôle sur runner macOS. Aucun assemblage WIP, résultat de test ou mandat d’écriture n’est issu de cette revue.
+
+Le volume RAM détenu, `/dev/disk13`, UUID `F66F5CA9-EB71-3D6E-A518-9E0B20BD296B`, reste monté dans le pack `20261123-vz-native/ram-preflight`. Le processus de prévol a été récolté. L’éjection normale a été refusée par `CoreDeviceService` PID 46816 (reçu `69aa48`). ROOT garde le retrait ouvert jusqu’à la fin de ce consommateur et vérifie alors l’absence du périphérique et du point de montage. L’essai comparatif n’a apporté aucune preuve produit. Il a ajouté une ressource temporaire à retirer.
+
+### Revue du retour d’expérience sur le prévol
+
+ROOT conserve le mandat d’écriture documentaire et les preuves sous `.claude/evidence/g0003-m2/retex/20261123-native-preflight`. Base `654fb81`. Spécification `/root/m2_retex_spec` (`01a20362-1ba8-7190-9d2f-bb60ecb49cbc`) et Standards `/root/m2_retex_standards` (`01a20361-e591-7a91-bd0b-9cc6d9ce4158`) reprennent en lecture seule, niveau strong, parent `01a1ff0e-1688-78b2-8400-dc5d56cae11b`, même compte. Ils examinent le delta de deux règles, le reçu compact et le journal macOS ciblé pendant la validation du dossier. Rendre les empreintes et le verdict avant intégration. Le pack de revue sera retiré après la remise de ses consommateurs et le résumé accepté.
+
+Le diff Git de `9f3dac2` à la base `654fb81`, borné à tous les fichiers Rust des crates et aux manifestes Cargo racine, ne nomme que `crates/unleash-daemon/src/start_assignment_tests.rs` (reçu `e32fee`). Le test reste prêt. À 03:10:38 UTC, la même session Docker consigne toujours `g186121` (reçus `09c53f` et `779300`).
+
+Les contrôles indépendants donnent GO. Spec a corrigé les heures Lima du témoin CET vers le 22 novembre à 23:59:50 UTC et le 23 novembre à 00:01:18 UTC. Standards accepte les deux règles et les liens. Le reçu journal corrigé porte le SHA-256 `5bfc17414e3e515dcf6a103410120d55f6d37c54ff3d3f912b5fd337c2b920ce`. Le premier appel au validateur expire après 360 s. L’échantillon du processus dans `lstat` et `stat` montre le coût des métadonnées en cours. Une copie du dossier sur le volume RAM déjà monté valide sans échéance arbitraire en 398,929 s après 55,802 s de copie. Le validateur lit 402 fichiers au manifeste, 421 empreintes, 27 schémas, 35 documents et 3 808 liens, zéro erreur et zéro avertissement. La copie RAM est retirée et son absence vérifiée. Les cinq empreintes du paquet correspondent au candidat local `00375927f0343abd0b6e5cf9de774dce44ef8a61`, arbre `e64c61eb64ea9a70a0bbc6bd2ed3751c586efdc4` (reçus `0a171c` et `a45520`). Le gain du passage en RAM reste non établi.
+
+ROOT remet l’écriture Git et la lecture des cinq chemins au rôle integrator `/root/m2_integrator` (`01a203d2-7a8f-7332-bed3-834ab66e50e4`, même compte, Sol 6.1 medium). Fusionner le candidat accepté depuis `654fb81` et préserver le journal prolongé, les états générés et les modifications externes. Rendre le SHA, l’arbre, les preuves réutilisées, le statut du stash limité et les éventuelles reprises. ROOT reprend ensuite le suivi et le retrait des preuves transitoires.
+
+### Intégration du prévol dans RETEX-004
+
+L’intégrateur a fusionné `00375927` dans `28b61a7d3bbcc9f4856f6ea2788b9dbd91b3c124`, parents `654fb81` et `00375927`, arbre strictement identique au candidat `e64c61eb64ea9a70a0bbc6bd2ed3751c586efdc4`. Il a relu les cinq empreintes, les deux avis et la sortie du validateur. Le journal live a retrouvé ses octets et son ancre unique. Le stash de remise a été retiré, le précédent `138cc225` préservé. La régénération du dossier live garde ses 402 entrées de manifeste et 500 checksums dont les entrées WIP. Seules les deux nouvelles empreintes de règles ont changé. Le writer rend 59 empreintes et 108 statuts extérieurs inchangés, index vide et diff vérifié.
+
+À 03:23:58 UTC, la VM de la session Docker inchangée indique encore `g186121` (reçus `9137ca` et `36fda1`). Le candidat `9f3dac2` attend un banc exécutable. `git ls-remote` confirme `origin/dev@b7c73bb` et `gh run list` renvoie HTTP 404 (reçus `bd14a0` et `a637e5`). M2 reste à 13 lots sur 16 et la V1 à un jalon sur huit.
+
+Après retrait de la copie de validation du volume RAM, l’éjection du périphérique éphémère `/dev/disk13` est refusée par `CoreSimulatorService` PID 46821 (`589fa1`). ROOT en garde la reprise au canon jusqu’à la libération du volume. Le binaire prévol original et sa recette restent dans le pack F003 jusqu’à autorisation macOS ou reprise sur un banc Docker fonctionnel.
+
+ROOT retire le pack de revue et la branche intégrée après la dernière remise. Les 439 fichiers représentent 5 167 770 octets logiques et 5 374 976 octets alloués au relevé. L’absence physique du pack et l’absence de la ref Git sont vérifiées (reçu 21ca29). La recette, les résultats acceptés et les conditions de reprise restent dans le journal.
+
+### Premier test nominal sur le socket pour F012
+
+ROOT prend le test du parcours `TestProviderProfile/generation_probe → GetProviderProfile`, base `28b61a7`, exclusivité sur les fichiers de test `provider_service_evaluation/tests.rs` et `provider_service_evaluation/tests/generation_ipc.rs`. Le service Ollama de fixture répond à un POST de texte sur loopback. Le daemon doit rendre une observation liée au reçu, conserver ce résultat et ne compter qu’un appel après rejeu sur la même connexion et après redémarrage. Le filtre exact est `provider_service_evaluation::tests::generation_ipc::t_f012_generation_active_mandate_persists_one_result_and_replays_after_restart`, avec `--exact --ignored` sur le runner macOS et le binaire process-host de la même composition. Le raccord de production attend le premier résultat du test selon TDD.
+
+À 03:33:58 UTC, la même session Docker consigne encore le blocage RCU `g186121`. Le candidat F003 `9f3dac2` reste disponible au même filtre. Le travail sur le test F012 avance pendant cette attente, avec le premier résultat Rust encore ouvert.
+
+Relecture statique par `/root/m2_positive_authority` (`01a20374-0e80-7230-8364-edafcb5afc71`, parent natif de ce goal, même compte et mandat en lecture seule). Le premier passage a identifié le compteur HTTP qui ne couvre plus une tentative après l’arrêt du fournisseur et un parseur de fixture dont l’erreur pouvait être masquée. Le test relie maintenant `ActionDispatchCommitted` à `ActionObserved` par le même dispatch, exige son succès et une empreinte de sortie SHA-256, puis vérifie que le watermark de `GetProviderProfile` couvre cette observation. Le rejeu vérifie le même reçu, la même observation et l’absence d’un nouvel engagement de probe ou de dispatch jusqu’à ce watermark. Le fichier d’erreur de la fixture précise un échec de l’échange HTTP. La deuxième lecture a rendu le mandat et ne relève pas d’écart bloquant sur les types, la visibilité ou les curseurs.
+
+Le contrôle statique lit les deux lignes NDJSON, les deux fragments `Answer!`, la fin `stop` et le compte de deux tokens. Il ne vérifie pas les octets persistés de la génération. Le journal IPC contrôle la forme de l’empreinte et la causalité. Empreintes SHA-256 du travail laissé sur `goal/g0003-m2` à partir de `28b61a7` : `tests.rs` `f155291af9b4fef2bb2e91ba1c006d30358e1446d9bc9e24f4e9dac414a4bb11`, `tests/generation_ipc.rs` `901148a1d3240ffa46a4a4cd268f357ad77eab97bc62f914a6bc31e315a209f1`. Compilation et exécution Rust `not_run`. Aucun résultat RED ou GREEN n’est revendiqué. Le test et les entrées de préparation restent dans le travail en cours. Le premier raccord à vérifier est la consommation du permis après placement par le daemon.
+
+À 03:47:18 UTC le 23 novembre, le journal de la VM indique encore le blocage `g186121` (reçu `d8854c`). Les contrôles du banc restent à reprendre sur une commande avec sortie observée, puis sur les écritures. Les deux résidus SMB sont encore présents. Les processus qui ont empêché les retraits des montages sont toujours présents et la lecture des ouvertures comporte un avertissement SMB. Les opérations de retrait restent ouvertes selon la fiche.
+
+La rétro attribue au découpage une part du retard et RETEX-004 a déjà permis d’isoler une attente du banc avant compilation. Cette reprise applique le découpage au test F012. Le délai jusqu’au premier rouge fonctionnel et la réduction du délai de livraison restent à mesurer.
+
+### Préparation du prévol Q-19 de LM Studio sous Docker
+
+Le 23 novembre, l’image officielle de LM Studio macOS `0.4.28+2` a été reçue en HTTP 200, 572 548 100 octets, SHA-256 `f8be634f1eeabaa19d9004d6de8b8bf8cd805a22e34b1f9538d4d702cf884775` (`dd274a`, `907246`). Montage en lecture seule. L’application arm64 `ai.elementlabs.lmstudio` porte la signature Element Labs Inc `D65G88RHWN` et un ticket de notarisation. La vérification stricte de l’application et du lanceur `lms`, puis `syspolicy_check distribution`, sortent à 0 (`2cab7e`, `6986f6`, `d472c9`). Le prévol borné `lms --version` a expiré sans sortie après 18,227 s (`e2661f`). Le journal de macOS indique un contrôle de politique pour cet éditeur pendant le lancement (`bb87ea`). Aucun serveur n’a démarré. Le montage n’est plus présent (`8f3f61`, `14e231`). Louis demande le repli Docker pour LM Studio. ROOT suit ce repli pour Q-19.
+
+ROOT prend le pack `.claude/evidence/g0003-m2/f012-q19/20261123-lmstudio-docker/`. L’archive officielle `0.1.1-2-linux-arm64.full.tar.gz` de [llmster](https://lmstudio.ai/docs/developer/core/headless) arrive en HTTP 200, 1 483 129 551 octets en 49,863 s (`bf24e9`). SHA-512 éditeur contrôlé `21ea93be9d4be647db2f6e60d3169838069a2b35739774cbfc10e336975e2e04561d3aa4e8668e775475467e080730daffa88e427af837619426d239a1198a42`. Après inspection du lanceur ELF ARM64, des 3 820 entrées et des quatre liens internes, l’archive vérifiée est disponible (`2df319`, `59768e`). `0.1.1-2` est la révision d’amorçage. La version serveur attend le résultat de `lms daemon up --json`.
+
+Le prévol vise un serveur Linux ARM64 en conteneur éphémère sans modèle. Le `Dockerfile` épingle l’image Ubuntu 22.04 ARM64 `sha256:2926e8e6ef0b816e19849e33ccc728c72b921a428286e6595d52fa92c5716626` (`8a225d`). Le démarrage visé utilise un utilisateur non privilégié, sans montage ni port hôte et avec `--network none`. Le succès exige une version de serveur observée et deux réponses HTTP 200 sur loopback avec les inventaires `models: []` pour `/api/v1/models` et `data: []` pour `/v1/models`. H1 et H2 gardent leurs exécutions distinctes prévues dans la matrice.
+
+Reprise ROOT après exécution observée d’une commande dans un conteneur Docker local. Construire avec `docker build --platform linux/arm64 --tag unleash-q19-llmster:0.1.1-2-arm64 .claude/evidence/g0003-m2/f012-q19/20261123-lmstudio-docker`, puis exécuter `docker run --platform linux/arm64 --rm --init --network none --name unleash-q19-llmster unleash-q19-llmster:0.1.1-2-arm64`. Noter la version, les réponses et le retrait du conteneur. Garder l’image et l’archive pendant l’usage du banc, puis les retirer après le dernier consommateur. La syntaxe POSIX et ShellCheck passent sur les scripts du banc. Treize cas JSON de fixture contrôlent les critères du reçu et des deux inventaires (`9827f1`). La construction et les commandes LM Studio sont `not_run`. À 07:00:38 UTC, la même session Desktop est `running` et le noyau invité rapporte toujours `g186121` (`cb73fb`, `a024ee`). Le test F003 `9f3dac2` reste prêt pour son premier passage. La lecture GitHub réussie de `origin/dev@b7c73bb` reste au périmètre Git. La lecture des métadonnées avec `gh repo view` renvoie HTTP 401 par l’accès courant.
+
+Les résidus SMB dans l’extraction llama.cpp et le pack Lima ont disparu. Le volume RAM `/dev/disk13` a été éjecté (`9e01d3`). Le relevé `hdiutil` et les contrôles `diskutil` confirment l’absence des montages et périphériques ciblés. Aucun consommateur des deux images n’apparaît dans la lecture ciblée `lsof`, qui signale une limite d’énumération pour un autre volume SMB (`e3f9a3`). Après contrôle des fichiers précis, ROOT retire le pack de prévol natif LM Studio, l’image APFS et son point de montage, le reste du pack Lima, le point de montage RAM et le dossier vide d’extraction llama.cpp. Sept fichiers, 627 075 527 octets logiques, et onze dossiers, avec absence vérifiée (`df9930`). Les recettes et captures encore utiles pour llama.cpp et Virtualization restent dans leurs packs respectifs.
+
+### Raccord Settings de la phase connexion de F012
+
+Le 23 novembre, la même session Docker est `running` et la VM indique `g186121` à 07:07:18 UTC (`6df7d1`). La lecture des dix dernières minutes de fins d’exécution ne donne aucun `exec_die` avec un code renseigné (`4730df`). F003 et le prévol LM Studio en conteneur attendent toujours la première exécution observée. Le contrôle GitHub `gh api --silent user` renvoie HTTP 401 et aucune des deux variables d’identité GitHub attendues ne supplante la configuration courante (`8c9c34`).
+
+ROOT prend le raccord GUI de `TestProviderProfile/connect` pour REQ-MODEL-013, REQ-MODEL-018 et PAR-LOCAL-01. La connexion est déjà disponible côté daemon en `9a18c41`. Base `goal/g0003-m2@28b61a7`, écrivain unique ROOT sur `ProviderProfilesPanel.tsx`, `providerProfileViews.ts` et `providerProfiles.test.tsx`. Pas de nouveau checkout. Le test passe par Settings, le transport Tauri de fixture et les opérations IPC existantes. Il exige une commande de connexion vers le profil et la version exacts avec mandat explicite et plafonds d’inférence à zéro. Après perte du reçu, seul le résultat du même probe permet de confirmer la connexion. Une relecture n’envoie aucune nouvelle commande. Le premier RED précède le raccord. Le pack `.claude/evidence/g0003-m2/f012-connection-settings/20261123/` réunit les preuves Node et navigateur, puis sera retiré après acceptation et fin d’usage. La fixture ne contacte aucun fournisseur.
+
+Avec Node 22.23.5 et les deux archives WebAssembly vérifiées aux versions du verrou (`fbc7ab`), Vitest atteint le profil LM Studio dans Atlas, puis échoue sur le bouton absent. La fixture avec le discriminant canonique `lmstudio` redonne le même RED, un cas échoué et 19 filtrés en 135,41 s, sortie 1 (`75c38f`, `44739f`). La collecte dure 82,94 s et les assertions 0,73 s. ROOT ajoute alors le raccord partagé des phases transport, chacun avec son mandat et son observation. Le candidat `f703677b90d5df4fd0cf2114b022b6cd8abac42b` a pour parent `28b61a7` et arbre `6ea6f6897225595affbc8678c2a1fd91a494b08b` (`8406ef`). Les trois sources et le verrou correspondent à `candidate-inputs.sha256`. TypeScript sans émission, Vite et Prettier sortent à 0. Vitest de régression et ESLint restent en exécution au départ des revues.
+
+La navigation Chrome initiale expire à cinq secondes en attente de `load`. La reprise vérifie le HTTP de la fixture avant navigation, attend `DOMContentLoaded` dans une limite de 25 s, puis contrôle chaque opération visible. Le journal navigateur contient les huit couples largeur/thème réussis et les deux cas reçu perdu et refus. Contraste texte minimal 12,58:1, focus minimal 6,94:1 et contour de 2 px. Chaque parcours produit une seule commande de connexion. Le bundle `index-w6TxM03e.js` et `browser-ready.log` portent respectivement les SHA-256 `20e665bd46db2658e7c6be5a5236445d16a384a3fab656f0e8ca6cab50db48f5` et `25450d9e3867316eeae1978df1b9ce519ae50db9fdd0171d685de7786f916901` (`a4a214`). La preuve couvre le renderer avec le pont Tauri simulé.
+
+ROOT réaffecte les deux revues en lecture seule sur `28b61a7...f703677`. Spécification `/root/m2_settings_gui_spec` (`01a203ad-d8da-7561-892b-5d812d59d102`) et Standards `/root/m2_settings_gui_standards` (`01a203ad-92ea-7600-ad99-3623a3b52ca2`), niveau strong, parent `01a1ff0e-1688-78b2-8400-dc5d56cae11b`, même compte. Périmètre limité aux trois chemins et au pack de preuves. Aucun nouveau lancement par les relecteurs. Verdict attendu pour le raccord explicite, les règles du renderer et les preuves disponibles. ROOT conserve l’exécution, puis rend les chemins au seul intégrateur autorisé si les critères passent.
+
+Vitest termine avec 20 cas réussis, zéro échec, code 0 (`d3f13c`). Sur 525,84 s, 283,06 s concernent la collecte et 9,30 s les assertions. TypeScript sans émission (`4a32ef`) et ESLint `--max-warnings 0` sur les trois sources (`730a0f`) terminent à 0 avec sortie vide. Le banc Chrome termine à 0 (`f31d84`) et ROOT examine les deux captures. La comparaison de tout le renderer et de la fixture JSON utilisée ne trouve aucun écart avec `f703677`, et `git diff --check` passe (`4d9bb3`). `verified-gates.json` reprend les six codes terminaux, l’identité du candidat et les empreintes des sorties. Spec donne son GO pour le comportement du renderer. Standards accepte le code et attendait les sorties natives de TypeScript et ESLint à sa première remise. À 07:40:39 UTC, Docker signale toujours le blocage `g186121` dans la même VM (`5161be`).
+
+Standards lève sa réserve après lecture des reçus terminaux et confirme l’identité des preuves. Les deux relecteurs rendent le pack. ROOT remet l’écriture Git des trois fichiers du candidat à `/root/m2_integrator` (`01a203d2-7a8f-7332-bed3-834ab66e50e4`, intégrateur Sol 6.1 medium, parent `01a1ff0e-1688-78b2-8400-dc5d56cae11b`, même compte). Reprendre sur `goal/g0003-m2@28b61a7`, intégrer seulement `f703677` et conserver les preuves ciblées si l’arbre final correspond au candidat. Le journal, les fiches, le travail extérieur et le stash préexistant restent sous contrôle de ROOT. Le writer rend SHA, parents, arbre, état des entrées et du stash de remise. ROOT vérifiera ces résultats puis clôturera la branche privée et le pack après libération des consommateurs.
+
+L’intégrateur rend `a4b5ed0c3487164b53c6d3ed556a1254a979a8d8`, parents `28b61a7` et `f703677`, arbre strictement identique `6ea6f6897225595affbc8678c2a1fd91a494b08b`. Les trois sources, le verrou et les preuves ciblées sont identiques. Les 61 empreintes et 111 statuts extérieurs correspondent avant et après. Le stash de remise `1e3f077` a été retiré et le stash préexistant `138cc225` est préservé. Les trois fichiers sont propres et l’index est vide. ROOT contrôle la fusion et les preuves. Vite signale un bloc JavaScript de 894,03 ko (265,08 ko gzip). Le raccord est accepté sur fixture IPC seulement. M2 reste à 13 lots intégrés sur 16 et la V1 à un jalon clos sur huit.
+
+Pour rejouer, prendre les sources du merge, Node 22.23.5 et le verrou renderer. Appliquer RETEX-006 sur SMB avec `esbuild-wasm` 0.28.2, `@rollup/wasm-node` 4.68.5 et exclusion du watcher optionnel `fsevents` uniquement dans les processus du banc. Vérifier les intégrités publiées avant extraction. Depuis `apps/gui-renderer`, lancer `vitest run src/__tests__/providerProfiles.test.tsx --minWorkers 1 --maxWorkers 1`, `vite build --outDir <pack>/candidate`, `tsc --noEmit`, ESLint strict et Prettier sur les trois fichiers du candidat. Servir le bundle sur loopback et injecter le pont Tauri de fixture. Depuis Settings, ouvrir dans Atlas un profil LM Studio v2, proposer un mandat actif de connexion et un mandat d’inventaire hors phase, puis vérifier la sélection explicite et la seule commande `connect`. Pour un reçu accepté, observer `connected` du même probe et la même référence `provider-probe:<id>`. Rejouer avec reçu perdu et avec refus, vérifier les messages avant et après relecture et un seul envoi par parcours. Chrome 320, 390, 768 et 1440 px aux deux thèmes. Les captures consultées ont les empreintes `e9fc49038c0ee5d7a5a96ef18ad697ef47f4fae97c2ec631031ed30034dbabb1` et `6e1c86c90fa1c485e2b2471d7333d05fb4b54bbe97e975bffd3d818b1760d806`. Tauri réel, TUI et la génération durable de F012 restent ouverts.
+
+ROOT confirme les parents, l’arbre exact et le diff vide avec le candidat (`88616c`, `2fdb49`). Les trois consommateurs ont rendu leurs mandats. Le contrôle `lsof` ciblé ne relève aucun détenteur du pack, avec une limite de lecture sur le montage Time Machine distinct (`e2b31c`). Après mise à jour du suivi, ROOT retire la branche de tâche intégrée et son pack de 582 fichiers et 112 dossiers. Absences Git et physique vérifiées. Au relevé, 44 974 971 octets logiques et 47 062 016 octets alloués (`b2f6c8`, `a29e6f`). La recette et les résultats examinés restent ci-dessus.
+
+### Reprise F003 et clôture d’un worktree M1
+
+Le 23 novembre à 07:57 UTC, la même session Desktop indique `running` et le journal de la VM rapporte `g186121` (`861d08`). Le moteur annonce 28 conteneurs actifs, dont des piles AIFM et Hector (`ca2a81`). À 08:07 UTC, les événements des douze dernières minutes ne montrent aucune fin d’`exec` avec un code renseigné (`ffc32a`). La lecture de santé groupée expire après huit secondes et la liste filtrée `health=healthy` revient vide (`50f0b7`, `0b7376`). ROOT demande à Louis son accord pour un redémarrage partagé et poursuit les travaux locaux. La reprise reste soumise au premier `exec` observé et à la vérification des écritures selon RETEX-004.
+
+ROOT vérifie le pack F003 existant. Entre `b688179`, dont provient l’archive de sources, et `9f3dac2`, seul `start_assignment_tests.rs` diffère dans les entrées Rust et Cargo. Le corps de `publishes_a_role_model_policy_through_settings` et ses assertions correspondent à la copie du banc. Les 305 dépendances de registre, versions et empreintes concordent avec le verrou du workspace (`526cfd`). Le script temporaire `resume-writer.sh` dans `.claude/evidence/g0003-m2/f003-policy/20261122-docker-resume/` valide les empreintes des archives, cible le conteneur déjà identifié et contrôle l’API, une commande réelle et les écritures avant transfert. Il extrait dans un répertoire dédié du conteneur, recoupe le verrou et le test, puis lance `cargo +1.94.1 test --locked --offline --lib publishes_a_role_model_policy_through_settings -- --exact`. Syntaxe POSIX, ShellCheck et mode `verify` réussis (`a494a5`, `b86d38`). Le mode `run` reste à exécuter. Le premier résultat du test Rust reste `not_run`, comme la construction et le démarrage du banc LM Studio.
+
+Le checkout hérité `swarm-m1-worker-2-12b3259c` était propre, y compris les fichiers ignorés, à `7a9e735`, ancêtre du `dev` publié en `b7c73bb`. Après la fin des consultations Git, `lsof` ne signale aucun descripteur sur ce checkout et `mount` ne montre aucun montage ciblé. L’avertissement de lecture concerne le montage Time Machine distinct (`fe2348`). À 8 944 Kio alloués au relevé, ROOT retire le checkout par `git worktree remove` et sa branche par `git branch -d`. Les absences physique, Git et de la branche sont vérifiées (`a02669`). Les deux entrées liées à `swarm-m1-worker-3` restent ouvertes. Le checkout imbriqué a une modification de `recovery_ops.rs` différente de `b7c73bb` et un test F018 absent de ce SHA (`725388`). ROOT conserve les deux travaux pour la réconciliation.
+
+### Artefact Nomic pour le banc Docker LM Studio
+
+Le 23 novembre, ROOT vérifie le GGUF embarqué dans le paquet officiel de `llmster`. Il mesure 84 106 624 octets et son SHA-256 `d4e388894e09cf3816e8b0896d81d265b55e7a9fff9ab03fe8bf4ef5e11295ac` correspond à la référence Q-19 (`cd6dcb`). Le manifeste embarqué identifie `llama.cpp-linux-arm64` 2.73.0 et les domaines texte et embedding (`ffb076`, `57755e`). La lecture statique de douze ELF ARM64 relève notamment `GLIBC_2.34` et `GLIBCXX_3.4.30` (`9cb520`). La recette demande explicitement le paquet système C++ de la base Ubuntu 22.04. [Paquet Ubuntu ARM64](https://packages.ubuntu.com/jammy-updates/arm64/libstdc%2B%2B6)
+
+Dans le pack existant `.claude/evidence/g0003-m2/f012-q19/20261123-lmstudio-docker/`, `derive-nomic-yarn.py` reproduit les 84 106 784 octets et le SHA-256 `3d2c2440e8c801ceada28dcdd959be8eaa9d94a0b3b0cb27b18037a9d4a36232` déjà observés sur Ollama. La vérification lit le fichier final sur disque (`d8af2f`). Une entrée incomplète est refusée avant création du résultat (`76197a`). La recette exploite l’unique archive LM Studio déjà vérifiée et ne conserve qu’une copie du dérivé. Le script refuse tout GGUF source de taille ou d’empreinte différente.
+
+Le Dockerfile a deux cibles. `smoke` reprend le démarrage puis la lecture des deux inventaires. `nomic` importe le GGUF dérivé sous un identifiant dédié et demande son chargement CPU avec un contexte de 8 192. Le contrôle vérifie dans l’inventaire l’instance exacte avant trois requêtes d’embedding synthétiques. Il exige l’usage de 2 506 puis 8 192 tokens, un vecteur de 768 valeurs finies et le refus explicite à 8 193. La fixture HTTP locale obtient huit résultats attendus, dont sept refus de preuve couvrant contexte réduit, troncature, mauvaise instance, vecteur nul et réponses de dépassement insuffisantes (`0b62d6`). Syntaxe POSIX et ShellCheck passent (`3c678f`). Ni l’import ni le serveur LM Studio n’ont été exécutés par ces fixtures. [Import et chargement LM Studio](https://lmstudio.ai/docs/cli/local-models/import) · [Inventaire natif](https://lmstudio.ai/docs/developer/rest/list) · [Embeddings](https://lmstudio.ai/docs/developer/openai-compat/embeddings)
+
+Après retour du banc Docker, reprendre F003 et construire le même pack avec `docker --context desktop-linux build --platform linux/arm64 --target smoke --tag unleash-q19-llmster:smoke-arm64 <pack>`, puis cibler `nomic` avec le tag `unleash-q19-llmster:nomic-arm64`. Exécuter chaque cible dans un conteneur de test nommé, avec `--rm --init --network none --cpus 2 --memory 4g`. Examiner la version, les réponses, les codes de sortie et le retrait des conteneurs. Le pack conserve l’archive et le GGUF pendant leur usage. ROOT retire ces fichiers et les deux tags locaux après la dernière validation et la mise à jour du suivi. Les exécutions LM Studio restent `not_run`, avec les mêmes critères H1/H2 et daemon.
+
+La lecture des statistiques du conteneur F003 expire après 12 s, code 124, sans donnée (`ce3bdb`). À 08:44 UTC, Desktop affiche toujours la même session `running` (`484c21`). Le ticket public RCU est ouvert. Les notes 4.100.0 mentionnent un blocage distinct de transfert de contexte de build. L’accord pour le redémarrage partagé reste attendu. [Ticket RCU](https://github.com/docker/desktop-feedback/issues/834) · [Notes Docker Desktop 4.100.0](https://docs.docker.com/desktop/release-notes/#41000)
+
+### Reprise du banc et travail indépendant M3
+
+Le 23 novembre, même session Desktop à 08:51 UTC et à la vérification suivante (`77df79`, `da9bb3`). Les périodes observées restent sans fin d’exécution Docker (`15fc80`, `525e19`). La lecture des processus du seul conteneur F003 expire à 10 s (`0ce4c6`). ROOT applique RETEX-004. Le premier test F003 sur `9f3dac2` et les deux cibles LM Studio attendent toujours une commande réelle et les écritures du banc. Lecture de l’identité GitHub HTTP 401 (`250956`).
+
+Le raccord Settings du changement d’endpoint requiert une lecture exploitable de la configuration actuelle. `ListProviderProfiles` résume le fournisseur et le modèle. `GetProviderProfile` restitue l’identité, le digest, le reçu et les observations. `SetProviderProfile` exige une configuration complète et la révision attendue. Conserver l’authentification et les limites demande un contrat de révision ou une projection adaptée du daemon. Le test LM Studio prévu utilise le conteneur préparé. ROOT avance en parallèle le mode Run de Workflows sur le contrat `GetRun` déjà disponible. [Journal M3](../g0004-m3/journal.md)
+
+Le diff unique conservé dans le checkout imbriqué de `swarm-m1-worker-3` vise le dégel de scope après classement des actions. Il compare en outre des états terminaux en casse différente des valeurs SQLite. Son test fait passer l’action en `observed_success` et attend la disposition sans l’invoquer. Le contrat de restauration F018 exige une disposition explicite après les effets postérieurs au watermark, y compris une fois classés. Les deux fichiers restent disponibles pour la reprise F018 et la réconciliation du checkout. [Contrat F018](../../../features/F018-reliability-recovery/technical-design.md#stockage-et-restauration)
+
+À 09:49 UTC, Desktop affiche toujours la même session et les dix minutes précédentes restent sans fin d’exécution d’une commande (`af8f45`, `77f7ae`). Au retour du checkout M2, les sources sont toujours celles de `a4b5ed0`. Le raccord Workflows a intégré la branche distincte M3 en `87f47ec`. Le banc F003 sur `9f3dac2` reste la première reprise Rust. Les exécutions de la matrice LM Studio prévues sous Docker restent à effectuer.
+
+Au contrôle suivant du 23 novembre, la commande bornée `docker --context desktop-linux exec unleash-m2-v021-20261122 /bin/echo unleash-guest-ok` se termine en code 124 sans sortie après 12 s (`606045`). Desktop indique la même session en état `running` (`cef32a`). Les contrôles d’écriture et les exécutions Rust et LM Studio restent en attente. Le banc LM Studio conserve les deux cibles Docker préparées. Le point de montage temporaire `20261123-vz-native/ram-preflight` est absent et `diskutil` ne retrouve plus le volume `F66F5CA9-EB71-3D6E-A518-9E0B20BD296B` (`f26b7f`, `e107b8`). La clôture de ce volume est observée.
+
+### Test d’affectation depuis la politique publiée
+
+Le 23 novembre, ROOT vérifie le chemin d’exécution Docker sur un second conteneur. Les contextes `default` et `desktop-linux` pointent vers le même socket (`35c1a2`). Le `docker run` avec image locale ARM64, `--pull never`, sans réseau ni montage, expire après 12 s, code 124 et aucune sortie (`b594f9`). Les lectures ciblées de la liste et des événements ne retrouvent aucune création du témoin (`5068e8`, `b52981`). À 10:44 UTC, Desktop indique toujours la session `3a5a0e27-74d7-4e14-b59f-7da356f1a890` en marche (`8d9b35`). Le prévol Rust et les deux cibles LM Studio attendent une reprise observée dans cette VM. L’accord pour le redémarrage partagé reste attendu.
+
+ROOT poursuit le sous-cas T-F003-002, REQ-AGENT-002, au point d’entrée `AssignTask` par le socket existant. Le périmètre est le seul fichier `crates/unleash-daemon/src/start_assignment_tests.rs`. Le test suit le writer `9f3dac2`. Il laisse au daemon la production du bundle et du contexte à partir d’une politique réellement publiée. Le pack `.claude/evidence/g0003-m2/f003-policy/20261123-assign-task-red/` contient le fichier source du candidat, son identité et les sorties du contrôle Git. ROOT possède la branche `task/g0003-m2/assign-policy-socket-red`. Le checkout M2 et son index courant sont préservés. Le pack reste nécessaire à la première exécution et aux reprises qui en dépendent.
+
+Sur `5eecf77`, Standards accepte le source pour un essai. Spec demande de vérifier l’autorisation exacte et les objets retenus après redémarrage. `1c324556d9022aafc4929cff739e7c83d40ee3f5` répond à ces écarts. Le rôle épinglé en v1 refuse le profil réservé à la v2. L’oracle exige la référence, le principal et le reçu v1 ainsi que le digest du profil et le déclencheur réels. Il utilise `GetInvocation` pour la file sans tentative et porte la même lecture des deux objets SHA-256 avant et après redémarrage. Le nom interne `role_model_policy` est une proposition du candidat de test. La forme du document sera stabilisée avec le raccord et documentée avant intégration. L’arbre est `3e40f1e8a6f3f94f49c6e576dcbd975c71770308`. `git diff --check` réussit pour le delta et pour le candidat depuis `9f3dac2` (`04acb1`). La compilation, la mise en forme et le résultat Rust sont `not_run`.
+
+ROOT remet le delta `5eecf77..1c32455` à la revue Spec `/root/m2_start_spec` (`01a1ffc2-4803-7121-9a13-72641336bf39`) et Standards `/root/m2_start_standards` (`01a1ffc2-16e9-7180-89f6-593f853295f1`). Même parent `01a1ff0e-1688-78b2-8400-dc5d56cae11b` et même compte. Modèle et effort existants, Sol 6.1 high, niveau strong. Lecture seule à partir des blobs exacts et du pack existant. Les relecteurs remettent leur avis et rendent l’usage du pack. ROOT garde le lot et la première exécution Rust.
+
+Spec et Standards donnent leur accord statique pour le premier essai de `1c32455` et rendent l’usage du pack. Les écarts sur la provenance de v1 et sur la relecture du contexte sont levés dans l’oracle. Le raccord conserve un résultat Rust attendu. ROOT reprend d’abord `resume-writer.sh run` sur `9f3dac2`. Après un premier RED observé au point d’entrée, implémenter et qualifier la publication. Sur cette base, reprendre `cargo +1.94.1 test --locked --offline -p unleash-daemon --lib start_assignment_tests::assign_task_materializes_a_bundle_from_the_pinned_role_policy -- --exact` dans Docker, avec les sources exactes du candidat et un répertoire cible interne. La mise en file observée par cet oracle précède la qualification d’admission, de lancement et de reprise du worker.
+
+### Q-19 — modèle texte LM Studio sous Docker
+
+Le 23 novembre, ROOT vérifie la même session Desktop et l’absence de fin d’exécution sur quinze minutes (`f0fa4e`, `e7cf11`). Le premier essai F003 reste prioritaire au retour du banc. ROOT prend en parallèle le pré-essai Qwen3 de Q-19, T-F012-014 et T-F012-017, dans le pack existant `.claude/evidence/g0003-m2/f012-q19/20261123-lmstudio-docker/`. ROOT est seul écrivain sur la recette Docker, le script de démarrage et l’oracle de texte de ce pack. Périmètre inchangé pour les cas smoke et Nomic. Points d’entrée attendus, inventaire natif `GET /api/v1/models` puis `POST /v1/chat/completions` sur loopback dans le conteneur. Le test du banc exige l’instance exacte de Qwen3-8B Q4_K_M chargée à 8 192, un texte synthétique exact, un flux repris jusqu’à son terminal, un objet conforme et une seule proposition d’outil fictif. Le fixture HTTP fera échouer chaque preuve manquante. Le conteneur doit fonctionner sans réseau externe et les poids épinglés être montés en lecture seule pour réutilisation par l’autre moteur. Aucune charge de poids avant un démarrage smoke observé. Le test des seuils de contexte en génération, la preuve d’annulation, la qualification H1/H2 et le parcours du daemon gardent leurs propres preuves. Retrait du conteneur, du poids et du pack après les dernières exécutions et acceptation.
+
+ROOT reprend `/root/m2_q19_provenance` (`01a20426-412f-7751-8b47-863564c890b2`, Terra 6.1 ultra, parent `01a1ff0e-1688-78b2-8400-dc5d56cae11b`, même compte) pour une revue en lecture seule de `.claude/evidence/g0003-m2/f012-q19/20261123-lmstudio-docker/qwen-inputs.sha256` et des résultats de fixture. À partir du checkout canonique M2, vérifier le périmètre du pré-essai, le raccord Docker sans double poids et les oracles du modèle et de la réponse. Rendre les limites et libérer l’usage du pack. ROOT garde le pack, l’écriture et toute exécution future du moteur.
+
+Le pointeur LFS de Qwen à la révision `7c41481f57cb95916b40956ab2f0b139b296d974` donne 5 027 783 488 octets et le SHA-256 `d98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785` (`5b4c52`). Les poids ne sont pas téléchargés à ce stade. Le même fichier reste utilisable par llama.cpp. La cible `text` hérite du démarrage `smoke`. Le GGUF n’entre pas dans le contexte de build. À l’exécution, `smoke.sh text` vérifie l’empreinte avant tout démarrage, puis l’identité du lien importé avant de charger le modèle à 8 192 tokens sur CPU. Le script refuse un poids absent avant démarrage (`5af871`). Le montage reste à vérifier sur l’exécution Docker. [Pointeur LFS Qwen](https://huggingface.co/Qwen/Qwen3-8B-GGUF/raw/7c41481f57cb95916b40956ab2f0b139b296d974/Qwen3-8B-Q4_K_M.gguf) · [Import et emplacement LM Studio](https://lmstudio.ai/docs/app/advanced/import-model)
+
+Le banc monte l’oracle HTTP en quatre étapes. Les cas de fixture donnent un RED observé pour le contrôle texte absent, puis pour chaque échange manquant de flux, JSON et outil (`668a3a`, `ac39c3`, `a97003`, `d251d6`). La revue statique compare les empreintes et demande de mesurer le premier contenu SSE et de renforcer le contrôle du schéma. ROOT fait horodater les événements SSE complets et exige le premier fragment de contenu dans 60 s sur le flux après le premier appel. La requête JSON demande maintenant un objet incompatible avec le schéma fermé. Le RED constate l’ancienne requête (`89c913`). Le checker exige la réponse conforme et refuse la réponse qui suit seulement le prompt. Il contrôle le terminal SSE et ne déclenche aucune action à partir de la proposition d’outil. [Chat Completions LM Studio](https://lmstudio.ai/docs/developer/openai-compat/chat-completions) · [JSON contraint](https://lmstudio.ai/docs/developer/openai-compat/structured-output) · [Propositions d’outils](https://lmstudio.ai/docs/developer/openai-compat/tools)
+
+La contre-revue accepte les corrections statiques et libère le pack. Les cinq empreintes finales sont celles de `qwen-inputs.sha256`, SHA-256 `f120711b509e39b32f1d29283b619945b058665f23b931ef64ed0d22e0f0bc45`. ROOT relance `python3 -B test-qwen-check.py` entre deux vérifications des mêmes empreintes. Neuf cas de fixture passent, dont huit refus attendus, code 0 et reçu `734e16`. Le SHA-256 du reçu `qwen-fixture-verified.log` est `f3c5c4b24bc98e2414a55cae251e6731c4422d8f6ce29362f9e087f696bdb56d`. Syntaxe Python 3.10, contrôle POSIX et ShellCheck réussissent (`40f309`, `5af871`). Les huit cas Nomic déjà exercés repassent (`74d0ae`). La fixture vérifie la mesure du premier fragment et les cas de flux incomplet ou d’instance discordante. Aucun délai de 60 s dépassé n’est injecté ici. Les tests restent des fixtures HTTP.
+
+À la reprise observée du banc, ROOT lance le premier test F003. Pour LM Studio, le conteneur `smoke` doit démarrer et répondre avant tout téléchargement Qwen. Après ce résultat, télécharger le seul fichier GGUF de la révision ci-dessus dans le pack canonique, vérifier la taille et l’empreinte, puis rendre le fichier lisible pour l’utilisateur conteneur 10001. Construire avec `docker --context desktop-linux build --platform linux/arm64 --target text --tag unleash-q19-llmster:text-arm64 "$pack"`. Lancer avec `docker --context desktop-linux run --rm --init --network none --platform linux/arm64 --name unleash-q19-llmstudio-text --cpus 4 --memory 12g --mount "type=bind,source=$pack/Qwen3-8B-Q4_K_M.gguf,target=/opt/unleash-q19/Qwen3-8B-Q4_K_M.gguf,readonly" unleash-q19-llmster:text-arm64`, où `pack` est le chemin absolu du pack canonique. Vérifier le montage, le lien, l’instance et les résultats, puis le retrait du conteneur. Les deux cas de limite de contexte en génération et la preuve de libération après annulation restent à effectuer. Le choix CPU ARM64 est un pré-essai distinct des cibles H1 et H2 et du parcours Unleash. La construction, le démarrage et l’inférence LM Studio restent `not_run`. La session Desktop reste la même et la fenêtre d’événements ne contient aucun `exec_die` (`d10c82`, `2020ea`).
+
+Après acceptation des contrôles de fixture, ROOT retire dix logs intermédiaires, 6 239 octets logiques. Les chemins sont non suivis, sans consommateur signalé par la lecture ciblée. L’avertissement SMB d’énumération vise le montage Time Machine distinct (`b5f5fe`). Les dix absences et la présence du reçu final sont vérifiées (`84de1d`). Le pack reste réservé aux essais réels.
+
+### Q-19 — changement d’alias Nomic chez Ollama
+
+Le 23 novembre, même session Desktop en marche et aucune fin d’exécution dans la fenêtre observée (`319d4b`, `8001cd`). F003 attend toujours le retour du banc. ROOT prend le contre-cas d’alias de T-F012-014 et T-F012-017 en parallèle, avec le binaire Ollama signé déjà vérifié (`6130b2`). Le pack `.claude/evidence/g0003-m2/f012-q19/20261123-ollama-alias/` est réservé à une instance de test sur loopback, serveur et magasin dédiés, un seul modèle et un seul traitement à la fois. Les poids utilisés sont le Nomic 2 048 épinglé et son dérivé 8 192 déjà disponible. Lecture seule sur les poids sources et aucun appel distant. Critère observable. Après publication de chaque révision sous le même nom, relever `/api/tags`, `/api/show` et `/api/ps`. L’entrée synthétique de 2 506 tokens doit être refusée sans troncature sur le modèle initial, puis réussie avec un embedding fini sur le dérivé. Relever le décalage éventuel entre catalogue et modèle chargé sans l’inférer du nom. Arrêter le processus détenu, vérifier son port et nettoyer son magasin après revue. Le snapshot Unleash et les plateformes H1/H2 exigent leurs essais propres.
+
+La première exécution utilise le Nomic original de 84 106 624 octets, extrait du paquet llmster déjà présent, et son dérivé de 84 106 784 octets. Les SHA-256 sont ceux de la [recette Nomic](#résultats-du-pré-essai-nomic-à-8-192-tokens). Le prévol vérifie l’isolation des lectures du home, l’échange sur loopback et les écritures du pack (`f332fa`). La preuve de lancement vérifie le listener détenu à l’adresse 127.0.0.1, le relais cloud désactivé et le runner en mode `--offline`. Le scénario publie les deux poids à tour de rôle avec `POST /api/blobs/sha256:<digest>` puis `POST /api/create`, sous `unleash-q19-nomic-alias:fixture` et `num_ctx=8192`. Chaque import rend 201 et chaque création rend 200. L’option d’inférence conserve `truncate=false`, `num_thread=2`, un seul slot et `keep_alive=5m`.
+
+Le 23 novembre, de 11:33:11 à 11:33:44 UTC, `/api/tags` et `/api/ps` montrent d’abord le manifeste `60cf10206dcc243a59b89cdcc60b8e08c952305848cc84ad5e724e615a6c6565` à 2 048 tokens. Un embedding de 10 tokens passe, le même appel avec `search_query:` et 2 500 répétitions de ` train` rend HTTP 400. La deuxième publication laisse le nom et le SHA-256 du template (`b507b9c2f6ca642bffcd06665ea7c91f235fd32daeefdf875a0f938db05fb315`) identiques. Le catalogue et le détail désignent désormais le manifeste `2500724c34d005827dbf3bef562d1c9f416a44a6c9e5c631d46ed5ab5d2ae6b8` et 8 192 tokens, tandis que le modèle chargé reste le premier manifeste à 2 048. À la requête suivante, le journal montre le chargement du nouveau poids et le contexte réel de 8 192. Cette requête rend HTTP 413 pour les 2 506 tokens, car le lot de calcul par défaut reste à 2 048 (`-b 2048 -ub 2048`). Le script rend code 1 et le serveur code 0, port fermé (session `42977`, reçus `acf110`, `1aa170` et extrait du runner).
+
+RETEX-004. Le premier essai avait repris la valeur de contexte du pré-essai Nomic et omis sa taille de lot. La cause du refus de la seconde version est observable dans le runner. La reprise relit d’abord les deux manifests et leurs couches GGUF depuis le magasin V2. Elle vérifie tailles, empreintes et lien du même alias, puis redémarre un seul processus sur ce magasin sans nouvel import ni téléchargement. Conserver l’alias, la version du serveur, le contexte et l’entrée à l’identique. Fixer aussi `options.num_batch=8192` dans `POST /api/embed`, comme dans la première preuve Nomic à 8 192 de ce journal. À 11:37 UTC, le nouveau processus voit l’alias conservé et aucune instance résidente avant le premier embedding. Le runner charge le manifeste attendu, `-b 8192 -ub 8192` et `n_ctx_slot=8192`. Les 2 506 puis 8 192 tokens mesurés, avec 2 500 puis 8 186 répétitions, donnent HTTP 200 et un vecteur non nul de 768 valeurs finies. Le journal confirme l’absence de troncature. À 8 187 répétitions, le calibrage attend 8 193 tokens. L’API rend HTTP 400 pour dépassement sans fournir le décompte. L’inventaire courant rapporte le second manifeste, 8 192 et 607 188 418 octets déclarés en VRAM. Le script et le serveur rendent code 0, port fermé (session `70257`, reçus `c214ee`, `2ac7ee`, `58968a`).
+
+La qualification doit comparer l’alias du catalogue au digest du modèle effectivement chargé et exercer la limite avec les options exactes du tuple. Le nom, le template et la déclaration de contexte seuls ne suffisent pas. Ce cas porte sur Ollama 0.40.16 sur le Mac Apple Silicon 128 Gio. Le changement de template, H1/H2 et le refus durable `CapabilitySnapshotStale` par Unleash restent à vérifier dans leurs campagnes. La reprise a changé le processus et le lot explicite. Le message 413 et les options effectives des deux runners établissent la limite observée.
+
+Les empreintes des scripts et reçus ont été relues (`dd4f2c`). Le reçu du cas initial a pour SHA-256 `2ce969eae52a72c5d75420a0f70d9d07be109bea85429185fdf01de652522680`, son journal natif `798491227b300e1a3a2d0d7795f723a032755d6d83e05a12ac6241f109706f17`. Le reçu de reprise a pour SHA-256 `4267b5b179b06f7c6461ca231c7673b67ddde5108ab0d16da62f1c654bcb312d`, son journal natif `ce3141d177059c111676dd5df59b11354f92c1dcaa6a3f6b94b6603bf9ae2b4e`. [Import Ollama](https://docs.ollama.com/api/create) · [Instances chargées](https://docs.ollama.com/api/ps) · [Embeddings sans troncature](https://docs.ollama.com/api/embed)
+
+ROOT reprend `/root/m2_q19_provenance` (`01a20426-412f-7751-8b47-863564c890b2`, Terra 6.1 ultra, parent `01a1ff0e-1688-78b2-8400-dc5d56cae11b`, même compte) sur le checkout canonique `goal/g0003-m2@a4b5ed0`. Lecture seule des deux scripts, des reçus et des parties utiles des deux journaux natifs du pack de l’alias. Contrôler la correspondance des deux manifests, le décalage catalogue/instance, le motif précis du 413, les seuils de la reprise et les limites de portée T-F012-014/017. Aucun nouveau démarrage, téléchargement ni mutation. Remettre les écarts et libérer le dernier usage du pack. ROOT garde le pack, la fiche et le journal.
+
+La revue en lecture seule a confronté les deux scripts, les quatre empreintes de reçus et journaux et les réponses du runner. Le décalage est relevé dans les deux réponses et confirmé par lecture, puis le cas initial s’arrête sur le 413. La reprise validée contrôle le pointeur V2, les deux couches modèle, les deux embeddings finis et non nuls et le refus au seuil suivant. Le décompte de l’entrée refusée est dérivé à partir des répétitions, car le fournisseur ne le renvoie pas. La validation ne couvre aucun nouveau parcours du daemon. Le relecteur a rendu son mandat et confirmé le dernier accès au pack.
+
+Pour LM Studio en Docker, reprendre la cible `nomic` avec ses entrées à 2 506 et 8 192, puis le refus au-delà. La documentation de chargement REST réserve `eval_batch_size` aux modèles texte ou de décision du moteur llama.cpp. L’inventaire des instances d’embedding renseigne le contexte et ne renvoie pas ce champ. Garder le résultat de l’embedding comme preuve de la limite exercée et relever le diagnostic natif si l’appel échoue. Le réglage Ollama ne se transpose pas à ce profil. La recette LM Studio reste inchangée, avec construction et exécution `not_run`. [Chargement REST](https://lmstudio.ai/docs/developer/rest/load) · [Inventaire natif](https://lmstudio.ai/docs/developer/rest/list) · [Options publiques de lms load](https://lmstudio.ai/docs/cli/local-models/load)
+
+Au relevé de fin d’essai, Desktop affiche toujours la même session en marche (`7b1a12`), sans fin de commande conteneur observée sur les 45 dernières minutes (`976ff9`). Les contextes locaux connus renvoient à Desktop. Le premier prévol F003 et les cibles LM Studio restent les actions à reprendre à la première exécution réelle observée.
+
+Les deux PID Ollama sont absents. Les deux ports d’API et les trois ports des runners refusent une nouvelle connexion locale (`95dd0d`). Aucun accès aux chemins détenus n’est signalé. L’énumération `lsof` émet un avertissement pour le point de montage SMB de Time Machine, distinct du pack (`c72b2a`). Après la revue et la mise à jour de la fiche, ROOT retire le pack d’alias. Les 17 entrées et 10 dossiers représentent 252 400 797 octets logiques. L’absence sur disque et dans Git est vérifiée. Le GGUF dérivé du pack LM Studio reste disponible (`f0316a`).
+
+### Diagnostic des limites d’embedding dans le banc LM Studio
+
+Le contrôle LM Studio consignait seulement le code HTTP du refus pendant un embedding attendu. Le 413 d’Ollama montre la conséquence concrète. Il faut le message du runner pour attribuer la limite au lot de calcul après le chargement à 8 192. ROOT applique RETEX-004 au seul `check-nomic.sh` et à sa fixture HTTP `test-nomic-check.py` du pack Docker existant. Le cas positif à 2 506 doit continuer à échouer en présence d’un 413 de lot et signaler la catégorie `batch_limit`. L’oracle doit distinguer un refus de contexte et rendre un diagnostic stable pour un corps illisible. Le refus au-delà de la limite conserve les critères de code HTTP et de cause explicite. Le serveur de fixture loopback, les requêtes synthétiques et le pack restent le périmètre de test. Ni changement des options du moteur ni relance d’un moteur.
+
+La fixture ciblée échoue d’abord parce que le 413 n’affiche que son statut (`f192c6`, code 1). Le contrôle distingue ensuite `batch_limit` et `context_limit`. Une réponse inconnue se termine toujours en échec et donne `unrecognized` sans recopier son corps. Le refus à la frontière restitue la catégorie et ne passe que sur un HTTP 400 ou 413 avec motif de limite. `python3 -B test-nomic-check.py` donne 12 cas réussis, dont les quatre cas ajoutés, et confirme les empreintes des deux entrées (`950971`, code 0). `sh -n` et ShellCheck passent (`9ed975`, `2f447f`). Les cinq entrées du banc Qwen restent à leurs empreintes (`f74fb4`). Les SHA-256 du rouge, du reçu de fixture final et du relevé des entrées sont respectivement `4f1339199d2b701924d5b7c56ff465fe72bc7ec46a62c75d6961a103f5336f01`, `495aeb1dc67e72214d2fa23399fc9db26f26bd2d0b8be6bc3563715ff2e9a910` et `ee30dee0a5fd44a16635d2578d9bc51ad673ebc83c20795d50c97a674bf0d093` (`eb0e11`).
+
+ROOT reprend `/root/m2_q19_provenance` (`01a20426-412f-7751-8b47-863564c890b2`, Terra 6.1 ultra, parent `01a1ff0e-1688-78b2-8400-dc5d56cae11b`, même compte) sur `goal/g0003-m2@a4b5ed0`. Vérifier en lecture seule le delta du diagnostic Nomic dans le pack Docker et les deux reçus rouge et vert. Critères. Les erreurs conservent leur statut d’échec aux deux seuils attendus et le motif est distingué sans reprise du corps. Les deux voies de refus à la frontière sont contrôlées. Relever tout effet inattendu puis libérer la lecture des reçus. La construction, le démarrage et l’inférence réels restent `not_run`.
+
+La revue refuse le premier oracle de frontière. Un refus lié au lot ne prouve pas que la garde de contexte a joué, même après deux embeddings acceptés. Le relecteur confirme que les erreurs aux seuils nominaux restent des échecs sans exposition du corps. ROOT change d’abord la fixture `overflow-batch`. Elle échoue car le script donne encore code 0 et `overflow_refused:true` sur un 413 de lot (`79e9c2`). Le banc exige ensuite `context_limit` pour la frontière, conserve `batch_limit` comme diagnostic d’échec et refuse un corps inconnu. Un 413 avec le motif explicite `context_length_exceeded` reste une preuve attendue de refus de contexte. L’entrée frontière est calibrée à 8 193, avec absence attendue de compte dans la réponse refusée.
+
+Le résultat final de `python3 -B test-nomic-check.py` est de 13 cas réussis, sortie 0 (`cb6297`). Les deux empreintes restent identiques entre exécution et vérification. `sh -n` et ShellCheck passent (`f06d38`, `82b541`). Le SHA-256 du deuxième rouge est `a4340b761ac8b4ab6a69584300404b4c75d6d20c1b00aacfe48d841808e0ecd8`, du reçu final `5ec367baabd31537180b400e11d63274d59f47e1bd45ebe1c9ba244e89002030` et des entrées `66a2dc32fde1f6d9da0dea41714c40ddbe4159ca4bec5c73c39be5c4d361cc24`. Même relecteur, même checkout et périmètre, relecture du seul delta de frontière et des reçus finaux. Le résultat mesuré est celui de la fixture HTTP.
+
+La contre-revue confirme le rouge sur l’ancien faux succès et l’échec explicite d’un refus lié au lot dans le candidat final. Le cas 413 attribué au contexte passe. Les deux empreintes correspondent aux sources. Le mandat est rendu et le pack libéré pour les exécutions Docker. Reprendre `smoke`, puis `nomic`. Si l’instance se charge à 8 192 mais que l’un des appels renvoie une limite du lot, conserver ce cas en échec pour le tuple LM Studio avec son diagnostic. Les 13 cas de fixture précisent les preuves qu’il faut lire lors de la première inférence.
+
+ROOT retire les quatre reçus bruts et la liste d’empreintes intermédiaire après les dernières lectures. Aucun usage n’est signalé sur ces cinq chemins (`9e48d6`, avec avertissement sur le montage Time Machine distinct). La vérification croisée du journal, des empreintes et de Git constate 3 028 octets logiques retirés et les cinq absences (`5f2009`). Le banc, les empreintes finales et le modèle partagés restent disponibles pour l’exécution réelle.
+
+La rétro G7 reprend RETEX-004 sur ce cycle. La distinction entre déclaration, modèle chargé et limite exercée a permis d’attribuer le 413 au lot de calcul, puis de lever un faux succès de l’oracle LM Studio avant son premier lancement. L’effet observé est le passage des deux cas rouges et le maintien des contrôles de frontière dans les 13 résultats de fixture. Le gain de délai sur le moteur Docker et la validation d’Unleash restent à mesurer.
+
+## 23 novembre 2026 — Reprise du banc LM Studio sous Docker
+
+Docker Desktop répond en `running` avec la session `3a5a0e27-74d7-4e14-b59f-7da356f1a890` (`93905a`). Le noyau de cette VM répète le blocage RCU `g186121` à 13:53:59 UTC (`062f99`) et les douze dernières minutes n’exposent aucune fin d’`exec` (`830956`). Les contextes locaux `default` et `desktop-linux` aboutissent au même socket (`c4972f`, `7a9b55`). Le banc LM Studio reste prêt pour Docker. Reprendre sur le premier signal d’exécution, avec le contrôle d’écriture du banc F003, puis les cibles `smoke`, `nomic` et `text`. Le redémarrage partagé reste soumis à l’accord déjà demandé à Louis. Les trois exécutions LM Studio et les deux tests F003 restent `not_run`. Le lot indépendant M3 de démarrage Workflows continue pendant cette attente.
+
+Au contrôle suivant, le dernier message invité à 14:03:59 UTC porte encore `g186121` (`418790`, `531f52`). Desktop répond toujours sur la même session (`c45cb6`) et la lecture d’événements du moteur expire désormais à huit secondes, code 124 (`e55df9`).
+
+Vers 14:45 UTC, Desktop affiche toujours la même session `running` (`ace655`). Le point d’entrée de santé `/_ping` ne rend aucun octet en cinq secondes (curl 28, `bef490`). L’inspection du conteneur F003 expire à six secondes (124, `661405`). Le journal invité conserve la même dernière écriture, à 14:03:59 UTC (`0c9c98`). La mesure hôte donne 84 482 244 blocs de 1 024 octets disponibles sur Data (`cc35e1`). RETEX-004 situe aujourd’hui l’échec dès l’accès à l’API et conserve l’ordre API, commande, écriture à la reprise. F003 et les exécutions LM Studio restent `not_run`. ROOT poursuit le client Workflows sur fixture IPC et réserve la vérification de la composition réelle au retour du banc.
+
+### Clôture de la ressource APFS du pré-essai llama.cpp
+
+L’image du pré-essai `20261123-llama-apfs` n’apparaît plus dans `hdiutil info -plist` (`8d7c1e`). Le pack ne contient que l’archive, le script de l’essai, le reçu et le prélèvement antérieur. Aucun fichier suivi ni descripteur du pack au relevé (`7f07a9`, `3bacc4`), avec un avertissement sur le montage Time Machine distinct. Les empreintes de l’archive et du prélèvement correspondent au journal (`30ac4e`). La comparaison sur APFS est terminée. Le prochain essai utile reste le lancement normal autorisé de `llama-server --version` avec l’archive b12177 épinglée ci-dessus. Le diagnostic de politique macOS et les limites du pré-essai sont conservés dans RETEX-004.
+
+ROOT vérifie l’absence du point de montage et de l’image, puis retire les quatre fichiers temporaires du pack, 16 706 825 octets logiques et 16 708 608 alloués. Absence physique et Git vérifiée (`264d9a`).
+
+Au contrôle de reprise du 23 novembre, Desktop annonce la même session et le journal invité affiche toujours la dernière écriture de 14:03:59 UTC (`77ab83`, `3318ac`). Une requête `/_ping` bornée attend 5,003 s et expire sans octet (`caec99`). Le prévol du moteur reste ouvert. Les tests du conteneur F003 et le démarrage de LM Studio restent `not_run`.
+
+### Q-19 — changement de template sur le même alias Ollama
+
+Le prévol Desktop du 23 novembre à 16:49 UTC expire à 5,006 s, curl 28, zéro octet reçu (`52916d`). Reprendre le même candidat F003 `9f3dac2` après une exécution réelle puis une écriture du banc. LM Studio reste prévu sur Docker.
+
+ROOT prend le sous-cas réel T-F012-014/017 au checkout canonique `goal/g0003-m2@a4b5ed0`. Le pack `.claude/evidence/g0003-m2/f012-q19/20261123-ollama-template` reçoit le script et un seul magasin de fixture. Seul le template diffère entre les publications sous l’alias synthétique. L’oracle compare l’inventaire, `/api/show`, le manifeste et chacune de ses couches, le GGUF restant identique. Un embedding court de 768 valeurs à chaque version établit le chargement et le contexte à 8 192. La lecture `/api/ps` pendant la transition situe l’identité annoncée par le moteur. Ce volet fournit les observations d’un moteur réel pour le futur essai d’invalidation du daemon.
+
+Commande de fixture `python3 -B <pack>/probe.py <pack>/first <poids-épinglé>`, hors réseau externe, port loopback éphémère, cloud désactivé, un moteur propre, un slot, deux threads. Le binaire signé `/Applications/Ollama.app/Contents/Resources/ollama` donne `5c3cf935be8d896433a5caefefc8857bc2bb9e32c77c35e7c3d38b7c5919822f` (`5851ef`, `b652cd`). Le fichier dérivé de 84 106 784 octets du pack LM Studio est lu à `3d2c2440e8c801ceada28dcdd959be8eaa9d94a0b3b0cb27b18037a9d4a36232` (`9d3bbf`). Aucun téléchargement. Le lancement est conditionné au contrôle des écritures isolées et à une écoute appartenant au PID de la fixture. Arrêter ce seul moteur, vérifier le port fermé et retirer ses ressources après revue. Mac Apple Silicon 128 Gio, macOS 27.2.1 (`d909ad`). H1/H2 et le refus `CapabilitySnapshotStale` dans Unleash gardent leurs preuves distinctes. [API de création Ollama](https://docs.ollama.com/api/create) · [API de détail](https://docs.ollama.com/api/show)
+
+## 24 novembre 2026 — Reprise du banc et arbitrage des essais
+
+Le prévol direct `curl --max-time 5 --unix-socket /Users/louis/.docker/run/docker.sock http://localhost/_ping` expire avec le code 28, sans octet, à 5,006 s. `default` et `desktop-linux` aboutissent au même socket. Le journal de la VM se termine toujours le 23 novembre à 14:03:59 UTC au relevé. Hector coordonne la ressource partagée après confirmation du créneau par AIFM et Unleash. Son compte rendu situe la relance gracieuse à 06:31:56 UTC, code 1 sur délai, puis le POST de fermeture à 06:32:14. Le PID 21595 disparaît au relevé ROOT vers 06:37. Aucun démarrage d’un nouveau moteur ni reprise de conteneur Unleash n’est observé sur ce relevé.
+
+Application de RETEX-004 et de `retro`. Les dernières preuves Rust des compositions précédentes conservent leurs SHAs. Un seul prévol API, commande, puis écriture précède les reprises F003 et F005. Le pack F003 a été relu avec `resume-writer.sh verify` et ses trois empreintes concordent. `9f3dac2` et la composition M3 `f5c87b9` ont le même blob `Cargo.lock`, `8de09f4224787bc9e60b62049b1e8ecd5fcdc14f`. Sur le même banc Linux arm64 et Rust 1.94.1, reprendre ces filtres l’un après l’autre avec le registre et le target compatibles, sources exportées depuis le candidat exact et dates rafraîchies. Cette décision retire les transferts et contrôles en double. Le coût et les résultats seront mesurés sur la première exécution. F012 natif garde le runner Darwin dédié. Les essais visés restent `not_run`.
+
+### Gel du candidat F012
+
+`/root/m2_resumption`, Sol 6.1 ultra, a isolé 40 chemins Rust sur `a4b5ed0`. Le pack `.claude/evidence/g0003-m2/t04-probe/20261124-freeze/` conserve le manifeste des blobs et les hunks. Un contrôle séparé a reconstruit les 40 entrées. Les deux lignes `invocation_queue` sont exclues de l’arbre candidat et conservées dans le checkout. Le changement de ref M3 pendant le gel a été réconcilié sur ses deux SHAs. Le même index privé a servi au `git write-tree`. Le diff passe `git diff --check`. ROOT a créé conditionnellement `task/g0003-m2/t04-probe-generation@b103442f5b2087b3df58ba69f0ae27850f35e8b1`.
+
+La prochaine preuve nominale utilise sur runner Darwin dédié `cargo test --locked -p unleash-daemon --lib provider_service_evaluation::tests::generation_ipc::t_f012_generation_active_mandate_persists_one_result_and_replays_after_restart -- --exact --ignored` et le process-host de la même composition. Le raccord daemon s’arrête encore à la preuve de placement. Le test nominal, la compilation et le raccord de l’observation restent ouverts. Avant intégration, joindre les contrats SQLite, F012 et événement puis régénérer le dossier.
+
+À 06:47 UTC, Hector observe une réponse `already running` à la demande de démarrage, avec le contrôleur toujours `stopping` et la VM absente au relevé suivant. L’opération ciblée sur le contrôleur résiduel attend la décision de Louis. Le moteur reste non requalifié.
+
+### Une reprise Docker pour F003 et F005
+
+ROOT ajoute les modes `verify-m2-m3` et `run-m2-m3` au script `.claude/evidence/g0003-m2/f003-policy/20261122-docker-resume/resume-writer.sh`. L’archive F005 de 9 011 200 octets contient les sources de `f5c87b9`. Son commit incorporé, le verrou Cargo, la toolchain et les deux fichiers du test correspondent aux blobs Git. La recette vérifie son empreinte et celles du banc F003 avant le prévol unique API, commande et écriture. Les extractions se font dans deux répertoires isolés par `tar -m`. Les essais partagent le registre et le target Cargo interne au banc. Un délai interrompt la suite. Un résultat terminal Cargo est enregistré avant le contrôle d’inactivité du banc et le filtre suivant.
+
+`shellcheck`, `sh -n` et `resume-writer.sh verify-m2-m3` sortent à 0. Les cinq entrées du dernier contrôle ont les empreintes attendues. Le premier `/_ping` du 24 novembre après 06:56 UTC expire en 5,011 s avec curl 28 et zéro octet. Le relevé de fermeture indique encore `stopping` sur la même session. ROOT lancera `resume-writer.sh run-m2-m3` dès que le créneau Docker partagé sera rendu. Les deux exécutions Rust sont `not_run`.
+
+### Disposition F011 après attestation
+
+`/root/m2_resumption`, Sol 6.1 ultra, a comparé le filtre Store synthétique entre `a4b5ed0`, la branche historique et le checkout. Le [reçu](../../../evidence/g0003-m2/t03b-terminal-e2e/20261124-freeze/README.md) fixe le blob et le filtre sans process-host. L’oracle modélise une retraite d’allocation après preuve de neutralisation et vérifie la libération des réservations. La route `ReconcileProcess` actuelle atteste l’effet historique et laisse l’action et les ressources sous leur contrôle existant. Il reste à définir la disposition distincte sur IPC, avec le rapprochement de la preuve, de l’autorité et des ressources. Le contrôle reste `not_run` sur l’arbre courant.
+
+La lecture des ports par `/root/m2_resumption` confirme que la disposition normale détache le contrôle, libère son bail et lève sa barrière V018, en conservant le processus, le PTY et leurs trois réservations. ROOT retient ces effets pour le contrat de disposition post-attestation. La nouvelle décision devra consommer le fait historique scellé sous autorité de réconciliation, constater le succès confirmé au sens F018 et engager ensemble le bail source libéré, la révision et le retrait de la barrière correspondante. Le contrôle historique doit toujours correspondre au terminal courant. Son ancien bail ne sert jamais de permis, y compris après expiration. La lecture du fait historique reste liée à sa provenance après disposition. La fixture du premier test vérifiera ces effets, le rejeu, le refus hors périmètre et l’absence de dispatch. La variante du payload IPC et les gardes exactes restent à fermer avant le test produit.
+
+### Clôture des quatre dossiers SMB désenregistrés
+
+`/root/worktree_audit`, Terra 6.1 ultra, a rapproché les derniers consommateurs, les résultats intégrés et les copies physiques. Les quatre chemins étaient des dossiers SMB sans marqueur `.git`, hors registre. Les journaux attestaient la libération des lecteurs historiques. `lsof -nP +D` sur chaque chemin ne relève aucun descripteur et signale une limite de couverture sur un montage Time Machine distinct. Aucun lien, fichier spécial ni montage descendant n’a été relevé dans les dossiers.
+
+ROOT recompare tous les fichiers aux blobs d’origine et les sorties générées aux copies conservées. Le cache Python de `t01a` est reproduit à l’identique en mémoire depuis le source suivi avec Python 3.14.6 et le même en-tête. Le `t04b` contient la seule fixture suivie `.env.example`, identique au blob Git. Le prévol confirme les ancêtres d’intégration et l’état des refs. ROOT retire chaque fichier vérifié par son chemin puis les répertoires vides. Chaque contrôle final confirme l’absence physique et dans le registre Git.
+
+| Dossier sous `.claude/worktrees/` | Source et intégration | Fichiers et octets logiques retirés | SHA-256 du manifeste des contenus retirés |
+| --- | --- | --- | --- |
+| `g0002-m1-t01a` | `08e62c0`, `6bcbe9f` | 453 et 5 240 026 | `ee66a1fbbc53d25d346e3d0c93200434c638d9043262206348f23870b51c86bc` |
+| `g0003-m2-t04b-probe-wire` | `69506a5`, `17a3f2c` | 694 et 8 377 227 | `5cf5c0e9bedc315a1d58893a4789eeadd1ef68569f9100662332c547f1d52b62` |
+| `g0003-m2-t04c-profile-wire` | `8ec5030`, `5ba8235` | 614 et 7 195 054 | `228fa37e9dcb674fd2a44c4abd5a78df4327eb7795fe5eaca5ae5022d059b846` |
+| `g0003-m2-t04-service` | `fda8567`, port `997b2a1` | 161 et 2 882 425 | `faf8a51cad80b379c236f8d17d9c407019f5d3e52e79bf509bf31bd85b81b5dd` |
+
+Total 1 922 fichiers et 23 694 732 octets logiques. Les refs t01a, t04b et t04c étaient déjà absentes et leur absence est confirmée. `task/g0003-m2/t04-service@fda8567b687a6f56b42d588edbdf192eb5cb2f41` conserve l’historique divergent. L’excès du cache Cargo historique continue de bloquer la création de nouveaux worktrees.
+
+### Contrat de disposition F011 relu et candidat figé
+
+`/root/m2_resumption`, Sol 6.1 ultra, précise la variante `dispose_terminal_release` sur `a4b5ed0` avec un index privé. La revue indépendante `/root/m2_resumption/executors_provenance` la raccorde à la réconciliation factuelle F018, distingue le bail de l’attache UI et vérifie les gardes de mandat et de mode. Le writer engage l’action `observed_success`, l’intention `disposed`, le bail source libéré, la révision de contrôle et le reçu causal. `EffectOutcomeResolved` concerne les seuls Runs bloqués par l’action source. Le writer conserve les autres barrières et les réservations physiques.
+
+V018 attend l’ancienne forme d’attestation pour la transition `disposed`. Une migration additive doit lier la preuve scellée actuelle et la nouvelle transaction. `AcquireTerminal` doit qualifier cette disposition avec le succès factuel et sa preuve exacte. Les relectures historiques et les gardes de projection du terminal restent applicables. Le prochain essai utilise SQLite et des ports de fixture sans opération native.
+
+ROOT compose en index privé la remise `5bab40d` avec les deux formes fermées de `ReconcileProcess`, le schéma de l’événement, trois fixtures, la propagation canonique et 12 descriptions de catalogue. La revue Spec vérifie effets, preuve et autorité. La revue Standards `/root/m3_composition_standards`, Sol 6.1 ultra, accepte le schéma, le tombstone Q-12, le routage des fixtures et la projection. Le delta final reprend la précision de visibilité demandée par Spec. Le candidat `task/g0003-m2/terminal-release-disposition-contract@b6b9d91bce8306ea745867b37afce0c716080370`, arbre `0cca47781340f751b11a3e06ae4b566c7e558db4`, touche 16 chemins documentaires et d’outillage.
+
+`git diff --check` passe. `regen.py` rend 405 fichiers manifestés et 424 empreintes. Le [validateur final](../../../evidence/g0003-m2/t03b-terminal-e2e/20261124-disposition-wire/validate-reviewed.log) couvre 27 schémas, 38 documents et 3 831 liens, avec 0 erreur et 0 avertissement. Le test produit et la migration restent à réaliser. Le checkout demeure sur `a4b5ed0` et aucun worktree auxiliaire ne reste inscrit.
+
+À 08:06 UTC, le relevé local donne toujours `stopping` pour la session `3a5a0e27-74d7-4e14-b59f-7da356f1a890`. Le moteur et le créneau partagé restent à rétablir via Hector. La reprise des essais F003 et F005 conserve le prévol commun. Les candidats F006 ont une archive dédiée à une seule compilation dans le même banc.
+
+`/root/m2_resumption` identifie le port Store `commit_terminal_release_reconciliation`. La fixture s’appuie sur une allocation synthétique. Elle doit construire le contexte Release, l’unique dispatch et une preuve canonique, puis les faire sceller par `attest_terminal_release` via le port commun. La commande de disposition lit les références du fait scellé. Sur la base actuelle, le premier refus prévu vient du décodage de la variante, avant le contrôle SQL. ROOT confie le seul fichier `crates/unleash-store/tests/t_f011_terminal_allocation.rs` au même agent, Sol 6.1 ultra, base `b6b9d91`, index privé et aucun effet natif. L’écriture et le premier essai Docker restent à suivre.
+
+`/root/m2_resumption` remet l’arbre `171d7645af33645185460a5eacda0187b5a0df1f` sur `b6b9d91`. La revue Spec identifie puis fait corriger la conversion en `TimestampMs`. Après la revue Standards, les helpers de fixture sont extraits et les deux attentes Clippy portent leurs raisons aux seuls endroits concernés. ROOT recompare le delta et le blob `095334567d3ab3cee772af4b7dbd97644056058c`. Le diff ne touche que le fichier de test et passe `git diff --check`. Le [reçu du candidat](../../../evidence/g0003-m2/t03b-terminal-e2e/20261124-disposition-store-test/receipt.json) conserve les limites. ROOT fige `task/g0003-m2/terminal-release-disposition-test@3a140bb8c2319bd8d35f61fe0f68721ced670b00`.
+
+La fixture part de l’unique bail en réconciliation et n’a aucun Run lié. Elle construit et relit l’attestation scellée via le Store avant la disposition. Les assertions couvrent le reçu, la causalité de la disposition, le bail libéré, les réservations et identités de dispatch conservées, la relecture historique et le rejeu à événements constants. Elle exerce uniquement SQLite et les preuves synthétiques locales. Le premier refus attendu reste le décodeur de `dispose_terminal_release`. Compiler et exécuter sous Docker `cargo test --locked -p unleash-store --test t_f011_terminal_allocation t_f011_010_dispose_sealed_release_uses_exact_fact_without_native_dispatch -- --exact`. Compilation, Clippy et test restent `not_run`.
+
+Le relevé Docker Desktop à 08:41 UTC sort à 0 et rend encore `stopping` pour la même session (`f5b161`). La prochaine exécution garde l’ordre commun F003 puis F005 après reprise attestée et créneau rendu par Hector.
+
+Standards relève une attente `expect_used` que la configuration `allow-expect-in-tests = true` ne permet pas de satisfaire. `/root/m2_resumption` retire cet attribut de quatre lignes sur le seul fichier de test et conserve l’assertion, son message et le reste du scénario. ROOT vérifie le diff, le blob `9aaa642605ce36e96db5654286ee1a0656af246c` et `git diff --check`, puis avance la même ref à `4c9e464cb840c3c22fdb418e60fb62c7d0d8cc64`, arbre `56c98346741446a498928e5cdfc381b5c18b8279`. Le premier essai Docker reste `not_run`. À 09:02 UTC, Desktop affiche la même session `stopping` (`21f834`).
+
+### Export de reprise Docker F011
+
+ROOT exporte le candidat `4c9e464` et ses fixtures Store dans le [pack Docker](../../../evidence/g0003-m2/t03b-terminal-e2e/20261124-disposition-store-test/docker/receipt.json). L’archive de 8 642 560 octets donne `080b84d638181315910ee45902801fd50d218063a508658ce30e6a00e50b66d0`. Le commit embarqué correspond au candidat et dix entrées, dont le test et ses quatre modules, concordent octet pour octet avec Git. Le blob `Cargo.lock` `8de09f4` est le même que celui des candidats F005 et F006. Reprendre après qualification du moteur avec `tar -m`, le contrôle `f011-sources.sha256` et le filtre déjà consigné. Compilation et test restent `not_run`.
+
+### Portée des preuves F012 avant le raccord de génération
+
+`/root/m2_resumption`, Sol 6.1 ultra, recompare l’arbre `b103442` aux preuves du journal et aux sorties F012 conservées. Les blobs des ports Store d’admission et de dispatch correspondent aux remises historiques. Les essais d’admission et de permis portent sur leurs transactions et leur fixture native, avant HTTP. Les deux suites Linux directement relues donnent 8 réussites sur `t_f012_probe_mandates_ipc` et 24 sur `t_f012_profile_versions`, avec l’empreinte de sortie consignée au journal. La campagne standard distincte conserve ses trois échecs Connect. Ces périmètres établissent la préparation, le placement ou les contrôles de profil.
+
+Le premier résultat du filtre nominal sur `b103442` reste `not_run`. Après placement, le raccord doit engager l’admission et le permis durable, puis établir l’observation HTTP dédiée reliée à ce dispatch. L’oracle exige un seul POST, le résultat relisible et le même compte après rejeu et redémarrage. Le premier essai exact doit situer l’écart avant le choix du raccord. Le mandat consulté ne désigne aucun runner Darwin disponible. La preuve attend le runner dédié et le process-host empaqueté depuis la même composition, `UNLEASH_TEST_PROCESS_HOST_BIN` épinglé.
+
+Le 24 novembre à 09:22 UTC, Docker Desktop conserve la même session `stopping` (`51840a`). RETEX-004 garde comme premier prérequis une commande puis une écriture observées sur le banc rendu par Hector. Les exports suivants sont préparés hors du moteur. Le [journal du programme](../g0000-v1/journal.md#reprise-commune-des-essais-ipc) porte leurs preuves statiques et le filtre par lot. Les exécutions restent `not_run`.
+
+
+### Q-19 — Reprise de la comparaison des templates Ollama
+
+La première campagne a importé le poids une fois (HTTP 201), publié le template A (HTTP 200) et lu le catalogue. Son lecteur cherchait encore dans `manifests/` et a levé `ValueError` avant le premier embedding. Le processus de fixture est sorti à 0 et le port s’est fermé. Le lecteur présent dans le pack d’origine utilise déjà `manifests-v2`. L’appui `/root/m2_resumption`, Sol 6.1 ultra, rapproche le code, le journal HTTP et l’état arrêté. [Échec initial](../../../evidence/g0003-m2/f012-q19/20261123-ollama-template/first-probe.log)
+
+Le relevé en lecture seule confirme que l’alias `unleash-q19-nomic-template:fixture` se résout dans les blobs du magasin dédié. Le manifeste A de 762 octets a le SHA-256 `77833b6d815d6784415668c88f9fe011e0c8026176fcde35b3961fd5a4a3a7c9`. Il référence le template A et le poids `3d2c2440e8c801ceada28dcdd959be8eaa9d94a0b3b0cb27b18037a9d4a36232`, dont la taille relevée est de 84 106 784 octets. La taille et la référence du poids sont observées sans relire ses octets. Le journal initial et le magasin concordent sur A. Aucun embedding ni publication B n’est observé dans cette première exécution.
+
+Application de RETEX-003 à l’identité effectivement chargée. La première sonde comparait le digest de `/api/ps` à A et vérifiait seulement l’alias et le contexte après le second embedding. Le candidat de reprise `f905e5245b934151bc45e9551dc8ecc0efad6a5d1562b8cc1269a08a85005e4c` fige le manifeste A avant tout appel d’embedding ou publication B. Il exige le digest chargé attendu après chacun des deux embeddings et compare l’en-tête et toutes les couches hors template. Les oracles vérifient aussi les 768 valeurs finies et le contexte de 8 192. Standards `/root/m3_composition_standards`, Sol 6.1 ultra, relit le candidat puis vérifie son delta d’identité. La syntaxe et les deux appels sont contrôlés sans exécution du script. [Sonde et reçu](../../../evidence/g0003-m2/f012-q19/20261124-ollama-template-resume/candidate.json)
+
+La recette de reprise est `python3 -I -B <pack-candidat>/probe-resume.py <pack-initial>/first <poids-dérivé-épinglé> --resume` sur le runner macOS dédié correspondant au tuple publié. Le mode reprend l’import et A déjà acquis. Il contrôle de nouveau le digest et l’identité du modèle avant la suite. La qualification de la transition A→B et l’invalidation durable dans le daemon restent `not_run`. LM Studio, llama.cpp, H1 et H2 gardent leurs preuves requises.
+
+### 26 novembre — Reprise de la génération managée F012
+
+Le contrôle Docker de `b819af5` termine à 101 pour la phase Rust. Dans `ManagedGenerationObservationAccess`, le champ `request_digest` est écrit et jamais lu. Le seul appelant du port compare déjà, dans la même transaction, le permis et le fait natif au marqueur durable. Cette vérification précède l’écriture de l’observation. [Journal de compilation](../../../evidence/g0003-m2/f012-gaps-20261125/A/a-c5-controle.log#L132)
+
+ROOT reprend le worktree GLM et fige `545c22c2fbe04216f8eb423df6854760d6d78a34`. Le delta supprime uniquement le champ, son commentaire et son initialisation. Les contrôles du marqueur et le digest du fait natif enregistré sont conservés. `git diff --check` sort à 0. Après le prévol du banc `unleash-bench-f012a-20261125`, lancer `cargo test --locked --offline -p unleash-store --all-features --test t_f012_profile_versions t_f012_015` sur cette pointe. Les oracles couvrent le refus d’une empreinte divergente, l’issue inconnue sans fait natif et l’enregistrement unique avec relecture. Compilation et tests restent `not_run`. L’essai natif du parcours reste à qualifier sur le runner macOS dédié.
+
+### 26 novembre — Réconciliation des remises terminal de GLM
+
+La pointe T1b `343d364` est ancêtre de `bd4df2897`. La remise relie le fichier terminal entier à 40 réussites et 14 ignorés, ainsi que `fmt` et Clippy à des sorties 0. Le même passage conserve la sélection distincte à 101, avec six échecs sur délai. [Remise T1b](../../../evidence/g0003-m2/secfix-20261124/REMISE.md) · [Sortie Docker](../../../evidence/g0003-m2/secfix-20261124/t1b-rejoue-3.log#L156)
+
+La branche S2 `task/g0003-m2/secfix@c790e83a102e7491ec7435fd0a94f762a5487ab1` conserve trois réussites et deux échecs sur délai. Le premier cas reste en `Dispatching` à 20 s et le second expire en relecture SQLite (`ReadTimeout`, 94 554 ms pour 5 000 ms). La validation du refus net et de l’ordre du permis reste ouverte sur ces deux cas. La reprise dépend du prévol Docker et du périmètre autorisé du scénario CLI/PTY. [Sortie S2](../../../evidence/g0003-m2/secfix-20261124/s2-final2.log#L63)
+
+### 26 novembre — Fixture de migration V022 des sauvegardes
+
+Sur `0690ad7`, 318 tests Store et 13 tests de sauvegarde du daemon réussissent. Clippy retourne 101 avec 19 diagnostics `unwrap_used` et un diagnostic d’indexation dans `t_f002_005_migrations`. ROOT reprend uniquement la fixture en `8c7f59e`. La revue Spec confirme le maintien des oracles de coupure, de rollback et de reprise. Standards confirme la propagation typée et retrouve la conversion d’identité déjà fournie par le Store. ROOT retire en `92f51f2` la conversion explicite ajoutée en `858dbed`. Le fichier final est identique à celui de `8c7f59e`. [Sortie Docker](../../../evidence/g0003-m2/backup-terminal-20261125/bterm-final2.log#L147)
+
+Sur le checkout existant de la sauvegarde, ROOT fige `62b599e8d007be95f469ab547d1ec935ff3ab962`. La mention SPDX est le seul changement après `92f51f2`. Le contrôle byte à byte retrouve le SQL précédent après retrait de cette première ligne. Les sept SQL V015 à V021 gardent leurs blobs. Spec `/root/m2_v021_spec` et Standards `/root/m2_v021_standards` acceptent le delta. Le SHA-256 de V022 passe de `8be5bb3c55451e6975aeec1aeedee41f5014e36918bd4deb3a778a4c56dca9e6` à `1ca41799ffd7dd7a0eb7e947948feb8f16a658eae6c260e46f4fd027a2eb7d87`. Une base ayant appliqué l'ancienne V022 serait refusée par le Store. Les références publiques observées ne contiennent aucune version de V022. L'essai de reprise part de la fixture V021. Conserver une éventuelle base d’essai de l’ancienne branche avec sa version.
+
+Après coordination et prévol, transférer `62b599e` une fois dans le banc admis. Vérifier le terminal du transfert et la révision de la source avant d’exécuter `cargo +1.94.1 clippy --locked --offline -p unleash-store --test t_f002_005_migrations --all-features -- -D warnings` et `cargo +1.94.1 test --locked --offline -p unleash-store --test t_f002_005_migrations migration_v021_to_v022_keeps_every_backup_request_and_widens_the_closed_block_reasons -- --exact`. L’ancien pilote `bterm-drive.sh` continue après un transfert en échec. Les deux contrôles restent `not_run` sur le nouveau candidat.
+
+`/root/m2_resumption` (Sol 6.1 ultra) rapproche `92f51f2` et `f7c7a11e`. Les seuls conflits de fusion sont le manifest et les checksums à régénérer. La composition attend les deux contrôles de sauvegarde. L’arbre M3 doit ensuite passer son SQL brouillon et son oracle de V022 à V023. K1 réserve V024 au producteur discovery. [Ordre des migrations](../../../evidence/g0000-v1/plans/20261125/M3-tranches.md)
+
+### 26 novembre — Séparation des délais du transport Ollama
+
+Sur `d0a7a31`, les tests de la bibliothèque du routeur donnent 92 réussites et un échec. Le test d’expiration de l’autorisation s’arrête avec `InvalidRequest` avant le dispatch. La requête de test transmet 120 000 ms à un constructeur borné à 60 000 ms, alors que son délai de connexion vaut 1 000 ms. ROOT isole en `bd24f95` le raccord déjà écrit par GLM, qui transmet les 1 000 ms à la cible loopback. La requête de chat conserve les deux délais dans son empreinte. Les six lignes locales du plafond de génération restent dans le worktree. La spécification indique 300 s comme valeur par défaut. [Sortie Docker](../../../evidence/g0003-m2/f012-gaps-20261125/B/b-c4-a1-vert.log#L106) · [Spécification locale](../../../specs/local-models.md#ressources-chargement-et-annulation)
+
+Après prévol et transfert de `bd24f95` sur la source `f012bdev`, exécuter `cargo test --locked --offline -p unleash-model-router --lib ollama_transport_tests::t_f012_016_ollama_chat_authority_expiring_during_generation_stays_unknown -- --exact`. Le cas exige un dispatch, une issue inconnue et aucune observation valide. Si le test passe, reprendre les autres oracles de délai et la suite de la crate. Le budget du transport est aussi borné par l’autorisation. La vérification de la durée de génération après établissement du canal reste ouverte. Les contrôles sur `bd24f95` restent `not_run`.
+
+`/root/m2_resumption` (Sol 6.1 ultra) confirme que le plafond de génération s’applique encore à l’échéance calculée avant l’ouverture du canal. Le test de `bd65fef` simule 600 ms de connexion puis 1 600 ms de génération sous une autorisation active. Il attend la réponse complète, un dispatch du broker et une seule observation. Tokio `test-util` n’est activé que pour les tests. Le verrou Cargo et les six lignes locales de GLM restent identiques. Après un seul transfert de `bd65fef`, exécuter le filtre d’expiration ci-dessus puis `cargo +1.94.1 test --locked --offline -p unleash-model-router --lib ollama_transport_tests::t_f012_016_ollama_chat_slow_channel_preserves_generation_budget -- --exact`. Observer ce nouveau résultat avant de modifier le décompte. Les deux contrôles restent `not_run`.
+
+La revue suivante sur le même `bd65fef` retrouve les deux bornes dans leurs appels réels. `FrozenConnectRequest` refusait les 120 s transmis dans `d0a7a31`. Il reçoit 1 s depuis `bd24f95`. Le cas unitaire appelle directement le transport et atteint l’autorisation du broker sans passer par le DTO IPC `GenerationProbe`. La validité de l’action du harnais couvre 60 s. L’abandon au-delà de cette validité doit produire `OutcomeUnknown` après un dispatch. Le cas du canal lent doit attendre `ObservedSuccess` avec 600 ms d’établissement et 1 600 ms de génération. Sa fenêtre actuelle de 2 s démarre avant l’établissement. Le premier résultat de chacun demeure à observer. Aucun défaut supplémentaire établi dans les données du harnais. Le diff de revue, l’index et les six lignes GLM restent intacts.
+
+### 26 novembre — Qualification du SHA des essais Docker
+
+Le journal de qualification historique indique Cargo 1.94.1 et un terminal à 0, avec `commit=inconnu` en première ligne. `bench-qualify.sh` acceptait le préfixe de l’en-tête et affichait le prévol par un pipeline qui pouvait masquer son échec. `154f8c4` reprend le banc GLM. Le transfert inscrit le SHA après extraction, les essais utilisent le marqueur de la source et la qualification exige son commit Git complet, un terminal unique à 0 et une empreinte de script stable. [Journal historique](../../../evidence/g0000-v1/bench/20261124/logs/qualify-m2comp-20261125T182531Z.log)
+
+ShellCheck sur les quatre scripts, syntaxe des deux scripts hôtes et des deux blocs invités modifiés, et `git diff --check` retournent 0. Le dossier régénéré valide 402 fichiers avec 0 erreur et 0 avertissement via `uv run --offline --no-project --with jsonschema --python /opt/homebrew/bin/python3.12 -- python -B tools/design-package/validate.py .`. Spec et Standards sont favorables à la lecture du delta. Empreintes SHA-256 abrégées du candidat `8645bed1bbf8a092` pour le banc et `17056aded409be90` pour sa qualification.
+
+Après coordination, vérifier le refus d’une source sans marque, un transfert avec le SHA attendu, le prévol suivi de la commande de qualification, puis le chemin renderer avec `pnpm --version`. Vérifier le mode de transfert utilisé pour le premier essai. Ces contrôles restent `not_run`. Les preuves historiques de construction et d’enchaînement restent attribuées aux scripts exécutés. Les pointes M2 peuvent reprendre sur le banc déjà préparé dès coordination, avec un en-tête qui désigne leur SHA exact.
+
+### 26 novembre — Statut de l’export Git du banc
+
+Le pipeline de `154f8c4` donne le statut du dernier processus. Un `git archive` en échec pouvait passer inaperçu si l’extraction terminait à zéro. ROOT fixe `task/g0003-m2/bench-tools@632fe2bfab799336d3fbed785d639dc991b0d3a8` sur le worktree existant. `source` et `resync` attendent la fin de l’export dans un fichier temporaire privé avant de créer ou de remplacer la source invitée. Le SHA est écrit après l’extraction. Le fichier temporaire est retiré à la sortie.
+
+`git diff --check`, `/bin/sh -n` et `shellcheck --shell=sh` terminent à zéro sur `tools/bench/bench.sh`, SHA-256 `7bbb08adf6d826cce53f8b8d12cb5f808192fb430cdf819b7b646db6058857c8`. `/root/m2_v021_spec` et `/root/m2_v021_standards` acceptent indépendamment le diff. Après coordination Docker, vérifier un échec du producteur qui préserve la destination et les transferts nominaux qui inscrivent le bon SHA et retirent le temporaire. Le contrôle d’exécution reste `not_run`. Une extraction interrompue peut laisser une destination partielle à réconcilier.
+
+### 26 novembre — Couverture des preuves F012
+
+`/root/m2_resumption` rapproche les oracles T-F012-004/005/013 du passage Docker historique sur `4558667ea6dc83db061621e5500e4f566a3b4c87`. `cargo +1.94.1 test --workspace --all-features --locked --offline --no-fail-fast` donne 90 réussites routeur et 3 réussites d’inventaire IPC au sein d’une campagne de code 101. Le prévol historique ouvre sur `commit=inconnu` et le journal du cycle rattache l’exécution au SHA. [Sortie Cargo](../../../evidence/g0000-v1/bench/20261124/logs/m2comp-test.log) · [Prévol historique](../../../evidence/g0000-v1/bench/20261124/logs/qualify-m2comp-20261125T184608Z.log)
+
+Les deux dialectes vérifient la requête native et la classification, avec un journal de double. T-F012-004 demande aussi un seul intent après validation. T-F012-005 demande une observation relisible dans le journal durable et l’absence de complétion métier pour les sorties incomplètes. Le corpus T-F012-013 demande une preuve propre aux trois backends et aux refus avant préparation. Aucun des trois oracles entiers n’est acquis. ROOT retient le test du consommateur durable comme prochain raccord de T-F012-005. Les 37 EV enregistrées restent le total accepté. [Acceptation F012](../../../features/F012-model-api-router/acceptance.md) · [Oracles](../../../features/F012-model-api-router/tests.md)
+
+### 26 novembre — Raccord durable des sorties F012
+
+Sur `f7c7a11e`, `/root/m2_resumption` suit les transports OpenAI et Anthropic jusqu’au writer. Le broker engage `ActionObserved` et le digest de la sortie. La sortie typée reste en mémoire du transport. Aucun appelant de production des deux transports n’a été retrouvé hors du routeur. `broker_journal.rs:137` refuse les sujets autres que `ControlPlane` et les références de secrets. `broker_writer.rs:150` refuse lui aussi les origines `Invocation` et `Replay`. La prochaine preuve porte sur une intention issue d’une tentative réellement admise et sur son autorisation durable. Réutiliser le harnais d’assignation pour préparer l’invocation et le harnais SQLite du broker pour vérifier fermeture, réouverture et absence de second dispatch. Le test d’assignation existant s’arrête à `queued`. La preuve d’admission reste donc à obtenir. Ces contrôles sont `not_run`. [Acceptation F012](../../../features/F012-model-api-router/acceptance.md#ac-f012-005--sorties)
+
+Le corpus final doit couvrir HTTP réussi avec refus, fin `max_tokens` et JSON qui viole un contrat de sortie épinglé. La fixture `openai-responses-2026-11-18-function.sse` contient des arguments JSON valides. Le transport l’a classée comme schéma invalide avec un catalogue d’outils vide. Elle ne fournit pas le troisième cas T-F012-005. Le résultat doit être relisible après redémarrage et aucun des trois cas ne doit engager `TaskCompleted`. Le résultat d’appel et la décision métier gardent leurs propres preuves. [Oracles F012](../../../features/F012-model-api-router/tests.md)
+
+### 26 novembre — Autorisation durable d’une tentative F012
+
+ROOT réutilise le checkout `g0003-m2-compose` pour `task/g0003-m2/f012-attempt-action`, issu de `f7c7a11e`. Le relevé avant changement confirme l’arbre propre et la présence des commits de `compose-m2` dans la base. La ref `compose-m2@bd4df2897` subsiste. ROOT écrit uniquement le test du journal SQLite. Le premier commit `d91a6da` réutilise `workflow_task` et le préfixe d’admission retrouvé par `/root/m2_resumption`. Les revues indépendantes Spec (`gpt-6.1-sol` ultra, identité et autorité) et Standards (`gpt-6.1-terra` ultra, oracle de reprise) demandent la preuve relisible et les liens de parenté durables.
+
+Le candidat `0a6f1d3c7538dc7764d8fc8ee41c3c3a94d4b0eb` engage l’invocation, la tentative et le bail par les ports du Store dans la fixture. L’action modèle prend l’acteur du fait d’admission. L’oracle vérifie `ActionAuthorized`, relit le même événement après réouverture et vérifie les liens invocation/tentative de l’action et l’absence de dispatch. Le test utilise une observation d’éligibilité synthétique et s’arrête à l’autorisation. Les deux contre-revues sur ce SHA lèvent leurs réserves et `git diff --check` est vert. La compilation, le résultat du test et T-F012-005 restent `not_run`. [Acceptation F012](../../../features/F012-model-api-router/acceptance.md#ac-f012-005--sorties)
+
+À 21 h 04 UTC, le moteur répond à `/_ping` et les bancs `ae290458` et `44201685` sont démarrés sans ExecID relevé. La coordination avec Hector Ops précède le prévol RETEX-004. Qualifier d’abord les deux suites SQLite de `f7c7a11e`. Pour le nouveau candidat, transférer le SHA exact et utiliser le banc existant pour obtenir un premier terminal portant sur un seul test.
+
+```sh
+cargo +1.94.1 test --locked --offline -p unleash-daemon --all-features --lib \
+    broker_journal::sqlite_tests::admitted_workflow_attempt_keeps_model_authorization_event_after_restart \
+    -- --exact --nocapture
+```
+
+Le premier refus attendu se trouve dans `broker_journal.rs` à l’entrée `Invocation`. La correction doit vérifier la tentative, son bail et la cause durable au writer. Le cas fournisseur complet suit avec le `ModelCall`, le contrat de sortie épinglé et les trois résultats non réussis relus après redémarrage.
+
+### 26 novembre — Raccord de la composition M2 à dev
+
+`git merge-tree --write-tree` entre `bd4df2897` et `a7a041c` produit l'arbre `423387b1986ec1ed81fc6a0f2b87a1c9baac794b`, code 1 pour deux conflits dans le manifest et les checksums. ROOT régénère l’index du dossier, le catalogue, le manifest et les checksums dans un export Git. Les modifications de résolution par rapport à l'arbre automatique se trouvent dans `INDEX.md`, `package-manifest.json` et `CHECKSUMS.sha256`. Le dossier exact donne 403 fichiers, 501 empreintes, 27 schémas et 35 documents vérifiés, zéro erreur et zéro avertissement. Digest `3c198d38c2d9a1ddf7f67cf452335577377f48183b5c1a49f0bdf308c08de375`.
+
+Le commit `d890265778b3c2fc5d189ca53219b9f839926835`, arbre `63e40119794a9a4865c9d76aa17fd7c2b3477f08`, conserve les deux parents. Les 11 blobs du delta correspondent au paquet validé. Le code, les dépendances, le workflow, les invariants, les fixtures et les contrats M2 gardent les octets de `bd4df2897`. Le vérificateur `/root/m2_v021_standards` accepte le raccord. ROOT conserve le candidat dans la branche locale `task/g0003-m2/compose-dev`, sans worktree associé. La clôture de cette branche suit l'intégration qualifiée et la fin de ses usages.
+
+L'ancien log `m2comp-test.log` attribue les sept échecs à `t_f002_005_migrations` (1 cas) et `t_f011_terminal_allocation` (6 cas). À la reprise, vérifier commande et écriture dans le banc existant après coordination Hector Ops. Transférer `d8902657` une fois et exécuter les deux cibles sur le même SHA, puis les gates applicables avec la même source.
+
+```sh
+cargo +1.94.1 test --locked --offline -p unleash-store --all-features --no-fail-fast \
+    --test t_f002_005_migrations --test t_f011_terminal_allocation
+```
+
+Le relevé à 19:03 UTC lit le moteur `86bfe1d3` et le banc Unleash `ae290458` en état `running` avec `ExecIDs=null`. `/root/worktree_audit` ne retrouve aucun créneau frais pour ce banc dans le périmètre Ops consulté. Les contrôles Docker sur `d8902657` restent `not_run`.
+
+Le candidat et le digest figurent au journal. ROOT vérifie la ref locale et l'inventaire de l'export, puis retire les 597 fichiers de validation (5 939 407 octets logiques), l'archive et l'index temporaire. L'absence physique du pack est vérifiée.
+
+La branche `task/g0003-m2/compose-dev` avance à `ee80caea90f50841b46afc0029df1a7091c6ddb2` avec les notices MIT des sources. Les dix fichiers modifiés sont documentaires. Le dossier à 403 fichiers et 503 empreintes rend zéro erreur et zéro avertissement. Le flux complet de l’archive reproduit ce delta à l’octet. Transférer une seule fois `ee80caea` après le prévol et reprendre les deux suites ci-dessus. Les essais de ce candidat sont `not_run`. [Revue et preuve d’archive](../g0000-v1/journal.md#26-novembre--licences-des-skills-dans-les-sources)
+
+La même branche avance ensuite à `a29f739a0eadabae22cf24abda4baddea011bbbd`. Les sept mentions SPDX adjacentes sont contrôlées dans l’archive et les sept blobs SQL V015 à V021 restent identiques à `ee80caea`. Le dossier de 404 fichiers et 504 empreintes rend zéro erreur et zéro avertissement. Retenir `a29f739a` pour le seul transfert des deux suites ci-dessus et les gates suivantes. Les essais produit restent `not_run` sur ce candidat. [Preuve des mentions SPDX](../g0000-v1/journal.md#26-novembre--mentions-spdx-des-migrations-et-des-types-générés)
+
+`f7c7a11e49da46c6942cfb72aada787efa56afb4` corrige les renvois de la vue des travaux. Son seul changement est le script `tools/design-package/current_state.py`. Les entrées produit, la CI et les 404 fichiers du dossier gardent les octets de `a29f739a`. La même recette utilise désormais le seul transfert de `f7c7a11e`. Les deux suites produit restent `not_run`. [Vérification du suivi](../g0000-v1/journal.md#26-novembre--liens-de-la-vue-des-travaux)
+
+La comparaison Git confirme que `0072f7d` est ancêtre de `f7c7a11e`. Le diff sur les entrées Rust des suites Store comprend 21 chemins. En plus des sept avis SQL, les deux fichiers Cargo, le Store et le répertoire temporaire du testkit ont changé. Les 93 succès de `0072f7d` restent rattachés à cette exécution. Les deux suites V021 et l’allocation sur `f7c7a11e` gardent leur contrôle de reprise.
+
+Le socket Desktop répond à `/_ping`. Le banc `ae290458` est `running` et son champ `ExecIDs` vaut `null`. Le canal TUI refuse toujours la connexion. `/root/m2_resumption` relit les deux alternatives d’exploration, sans accès mutateur. Lima portable a été retiré après son dernier essai. Le binaire VZ vérifié ne contient qu’un prévol macOS et aucun invité doté de Docker. Aucun moteur de qualification distinct n’est établi. Le transfert et les suites restent `not_run`. [RETEX-004](../../../dev/retours-experience.md#retex-004--vérifier-le-banc-avant-de-recompiler)
+
+Le 26 novembre vers 22 h 53 UTC, la connexion TCP bornée au canal `127.0.0.1:65154` rend `Connection refused`. La consultation du registre historique intercomptes par `jobs.py … list` rend le code 2 `readonly_lock_missing`. Le prochain signal de coordination reste le créneau confirmé pour le banc Unleash.
+
+Vers 23 h 16 UTC, l’API rend `OK` et deux lectures encadrent le même moteur `86bfe1d3`. Elles situent `ae2904585bc9` en `running`, réseau `none`, `ExecIDs=null`. Le terminal AIFM de 23 h 01 min 42 s sur ce moteur appartient au **24 novembre** et porte sur le tmpfs de `c1fea6ec`, retiré après l’essai. Le RETEX-004 rattache ce témoin à sa date, à son titulaire et à son conteneur. La connexion au canal est refusée et l’envoi au fil Hector Ops rend l’erreur de transport HTTP sur ce même port. Aucune confirmation de réception ni de créneau n’est observée. Les commandes et écritures de prévol Unleash restent `not_run`. [Rapprochement daté](../../../../../ovpt-aifm/.claude/evidence/aifm-001/dev-reseed-01/engine-86bfe-smoke-01/reconcile-225016.json) · [Terminal AIFM](../../../../../ovpt-aifm/.claude/evidence/aifm-001/dev-reseed-01/engine-86bfe-smoke-01/result-continuation.json)
+
+### 26 novembre — Première divergence des reprises F011
+
+`/root/m2_resumption` applique `diagnosing-bugs` et RETEX-004 aux terminaux existants. Le passage `d4a8cac` est ancêtre de `f7c7a11e`. Les deux cas C5 du premier passage échouent au délai de disponibilité du daemon avant leurs assertions. Le binaire de l’hôte rend deux erreurs `Stop` avec `Protocol(Io(WouldBlock))`. Sur les sélections isolées archivées, C5 rend 2/2 en 6,04 s et l’hôte 9/9 deux fois en 0,71 puis 0,38 s, avec des terminaux à zéro. La remise mesure encore une VM chargée aux passages isolés et laisse la cause des premiers délais indéterminée. [Échecs C5](../../../evidence/g0003-m2/green-line-core-20261124/v2-e2e-e14e75fd.log#L87) · [C5 isolé](../../../evidence/g0003-m2/green-line-core-20261124/v2-e2e-c5-isoles.log#L31) · [Échecs hôte](../../../evidence/g0003-m2/green-line-core-20261124/v2-crates-e14e75fd.log#L82) · [Hôte isolé](../../../evidence/g0003-m2/green-line-core-20261124/v2-process-host-runtime-seul.log#L16)
+
+Sur `82f87db8`, le test de source d’aléa indisponible atteint l’oracle et trouve la révision 2 au lieu de 1. Le diff de `terminal_service.rs` à `c790e83` déplace `control_secrets.generate()` avant `resolve_launch_permit` et classe le refus avant envoi. Le terminal de `c790e83` s’arrête sur `ReadTimeout` en relisant l’allocation, avant la comparaison. L’autre échec S2 reste en `Dispatching` après 20 s. Le premier effet à vérifier porte sur la révision inchangée, le permis intact et l’absence de création d’hôte sur `c790e83`. Le scénario CLI/PTY suspendu et ses données restent protégés. [Premier rouge isolé](../../../evidence/g0003-m2/secfix-20261124/s2-a-seul.log#L59) · [Terminal S2](../../../evidence/g0003-m2/secfix-20261124/s2-final2.log#L65)
+
+Après prévol et transfert assorti du SHA, utiliser la sélection sur la fixture d’aléa injectée. Elle utilise les répertoires temporaires de test pour ses données, son rendez-vous et son projet. Son résultat reste `not_run`.
+
+```sh
+cargo +1.94.1 test --locked --offline --all-features -p unleash-daemon --lib \
+    terminal_control_secret_tests::t_f011_003_unavailable_random_source_refuses_the_launch_without_durable_write \
+    -- --exact --test-threads=1
+```
+
+### 26 novembre — Pièces requises pour les preuves F011
+
+`/root/m2_resumption` compare les assertions historiques aux contrats T-F011-003 et T-F011-005. Sur `5f251ad`, la qualification macOS arm64 en processus directs termine à zéro avec trois cas C5 réussis et deux fixtures ignorées. Le reçu du 19 novembre à 13 h UTC dans ce journal conserve l’empreinte du log composé après le retrait du pack. Sur `d4a8cac`, les sélections Linux montrent la reprise du même host et le refus de l’ancien fence, puis le zéro rejeu après l’écriture PTY à issue inconnue. Le cas distinct `t_f011_005_sigkill_host_after_pty_write_before_receipt_outcome_unknown_zero_repeat` exerce la mort de l’hôte. [Plan avec la qualification macOS](goal.md#plan) · [Reprise du daemon](../../../evidence/g0003-m2/green-line-core-20261124/v2-e2e-c5-isoles.log#L31) · [Mort de l’hôte](../../../evidence/g0003-m2/green-line-core-20261124/v2-crates-e14e75fd.log#L57)
+
+Les deux reçus EV demandent encore les identités et réservations avant et après, rattachées à la révision exécutée avec le gestionnaire de service et les logs expurgés. Les archives consultées couvrent des assertions utiles et ne fournissent pas ces pièces complètes. Garder ces acquis historiques et produire les métadonnées lors de la prochaine qualification autorisée. Le scénario CLI/PTY explicitement suspendu reste hors des essais. [Format des preuves F011](../../../features/F011-terminal-pool/tests.md)
+
+### 26 novembre — Capture de la reprise F011-003
+
+ROOT réutilise `.claude/worktrees/g0003-m2-compose` pour `task/g0003-m2/f011-evidence` depuis `f7c7a11e49da46c6942cfb72aada787efa56afb4`. Le checkout était propre avant le changement de branche. Le commit F012 `0a6f1d3c7538dc7764d8fc8ee41c3c3a94d4b0eb` reste porté par sa ref. ROOT retire la branche et libère le checkout après validation, intégration et fin des usages.
+
+`3267b04e26a958375f423f88214a6b5657c794cb` ajoute au test de redémarrage réel du daemon un relevé expurgé des incarnations du host et de l’enfant. Le premier et le second relevé lisent le bail et les trois réservations SQLite de la fixture. Le test vérifie la permanence du processus, du terminal et des réservations, le changement du bail, ainsi que la progression de l’époque et du fence. Les oracles de l’ancien accès, de la lignée étrangère, des offsets et du démarrage unique restent dans le parcours.
+
+Sur `3267b04`, l’axe Spec (`/root/f011_evidence_spec`, Sol 6.1 ultra pour le contrat de reprise) relève l’absence d’un contrôle indépendant de la portée du bail. L’axe Standards (`/root/f011_evidence_standards`, Terra 6.1 ultra pour la revue Rust) relève les nouvelles I/O synchrones dans le test Tokio. `6eb70831deaa729bd53461dc0404937dde3f2ce0` rattache le bail au projet, à la mission, à la clé canonique du terminal et au titulaire du bail. Il déplace les lectures et la vérification native dans `spawn_blocking`. Les deux contre-revues du delta lèvent les écarts. Le diff exact concerne deux fichiers de test et `git diff --check` termine à zéro. Compilation, mise en forme par rustfmt, Clippy et exécution restent `not_run`.
+
+La rétro RETEX-004 relève un terminal 0 à 21 h 29 min 32 s UTC pour le bac Hector R113. Lors du relevé Unleash, `ae290458`, `44201685` et `ff53a5cf` sont `running` avec `ExecIDs=null`. La connexion TCP au canal de coordination est refusée et la lecture TUI échoue au transport. Le premier signal utile est le créneau partagé confirmé, puis la sortie d’une commande et d’une écriture dans le banc désigné. Les suites V021 sur `f7c7a11e` restent prioritaires. Le filtre ci-dessous utilise l’arbre `6eb7083` et le binaire hôte de ce même arbre. Conserver version d’OS, commande, terminal et ligne `UNLEASH_F011_003_EVIDENCE` dans le pack d’essai. [Prévol existant](../../../rules/testing.md) · [Terminal Hector R113](../../../../../ovpt-hector/.claude/evidence/HCT-014/20261126-shared-port-r01/release-plan-green-r01/emission/terminal.json)
+
+```sh
+cargo +1.94.1 build --locked --offline --all-features -p unleash-process-host --bin unleash-process-host
+cargo +1.94.1 test --locked --offline --all-features -p unleash-daemon \
+    --test e2e_m2_terminal_recovery \
+    reattach_scenarios::t_f011_003_registered_acquisition_after_real_daemon_crash_reuses_the_same_pty \
+    -- --exact --nocapture --test-threads=1
+```
+
+Pour EV-F011-005, le test direct tue le véritable hôte à C5 via son handle d’enfant. Il vérifie l’issue inconnue et un effet unique. La fixture daemon doit constater la perte de l’hôte à la même frontière, un seul dispatch, `outcome_unknown`, une séquence durable inchangée et l’état des réservations SQLite. Garder les deux EV ouvertes jusqu’à l’exécution qualifiée.
+
+### 26 novembre — Arrêt du tour délégué F011-005
+
+Vers 22 h 53 UTC, le tour repris de `/root/m2_resumption` se termine sur `You’re approved for Daybreak Blue, but this response cannot be shown as this session was not authenticated with one of your authorized hardware keys. Please re-authenticate with your hardware key and try your request again.` Le mandat relève du Goal `01a20c32-b785-7a43-a164-4e2b4beb5d33`. ROOT observe le worktree `g0003-m2-compose` propre sur `6eb70831deaa729bd53461dc0404937dde3f2ce0`. Le tour d’implémentation reste arrêté jusqu’à l’authentification attendue.
+
+La remise de lecture précédente identifie le point de test du vrai daemon. Au point C5, prendre le `Child` sous le verrou de `terminal_children` avec le propriétaire exclusif de l’attente établi depuis le lancement, puis constater la fin de ce fils et relire l’état durable avant et après le rejeu de la même commande. Le test lib et ses observations SQLite restent `not_run`. La prochaine validation indépendante de F011-003 garde son filtre et son SHA.
+
+### 27 novembre — Rapprochement du témoin Docker Hector
+
+Le 26 novembre à 23 h 31 min 24 s UTC, le reçu R125 donne le même moteur `86bfe1d3-2367-4b1a-9f73-cb8445571f6e`. Ses 64 clients se terminent à 0 et ses ressources sont retirées. Les deux lectures Unleash retrouvent ensuite `ae2904585bc9` en état `running`, `ExecIDs=null`, réseau `none`. Le canal de coordination retourne encore le code 1 à 23 h 34 UTC. R125 qualifie l’exécution sur les ressources Hector de ce créneau. Le premier prérequis Unleash reste le créneau confirmé, suivi d’une commande et d’une écriture dans son propre banc selon RETEX-004. Les suites de `f7c7a11e` restent `not_run`. [Terminal R125](../../../../../ovpt-hector/.claude/evidence/HCT-014/20261126-shared-port-r01/tls-qualification-preparation-r01/matrix-r01/native-r01/closure.json)
+
+R126 confirme un terminal natif et un retrait à 0 sur le même moteur le 26 novembre à 23 h 41 min 17 s UTC. Le bac Hector est absent par nom et ID. À 23 h 52 min 57 s UTC, la sonde TCP bornée du canal partagé donne `Connection refused`, code 1. La reprise Unleash garde la confirmation de créneau comme premier raccord. [Terminal R126](../../../../../ovpt-hector/.claude/evidence/HCT-015/20261127-tracker-after-r125-r01/ops-runtime-r01/qualified.json)
+
+Le 27 novembre, R128 termine et retire le bac de compilation Hector à 0 à 00 h 08 UTC. R129 démarre son PostgreSQL privé à 00 h 15 min 35 s UTC sur `86bfe1d3`, puis termine et retire ce même conteneur. À 00 h 15 min 37 s UTC, la sonde du canal `65154` rend `Connection refused`. La lecture TUI confirme l’erreur de transport. Les terminaux Hector portent sur ses propres ressources. Le créneau Unleash, le prévol RETEX-004 et les deux suites V021 sur `f7c7a11e` restent ouverts. [Clôture R128](../../../../../ovpt-hector/.claude/evidence/HCT-068/20261126-work-facts-red-r01/revocation-race-r01/ops-runtime-r01/rust/closure.json) · [Clôture R129](../../../../../ovpt-hector/.claude/evidence/HCT-068/20261126-work-facts-red-r01/revocation-race-r01/ops-runtime-r01/pg/closure.json)
+
+### 27 novembre — Validation Store du candidat M2
+
+À 08:49 UTC, ROOT relève le terminal des suites Store sur `task/g0003-m2/compose-dev@f7c7a11e49da46c6942cfb72aada787efa56afb4`. Louis confie la suite d’Unleash à la session Codex2 dans le Goal existant. Les remises des autres comptes restent des antécédents.
+
+ROOT a utilisé le banc Unleash `ae2904585bc9` après vérification du moteur, du réseau `none`, de l’absence d’exécution et du verrou du banc. Le canal de coordination Hector était indisponible. Le banc du projet a exécuté seul la campagne Rust avec quatre jobs, sans intervention sur les autres stacks. Le prévol RETEX-004 a rendu 0 avec Rust 1.94.1 et les écritures temporaires vérifiées. Le transfert unique a installé le SHA complet sous le label `m2-f7c7a11-c2`. Le journal de compilation identifie la racine de cette source pour les crates Store et testkit.
+
+```sh
+env CARGO_BUILD_JOBS=4 cargo +1.94.1 test --locked --offline -p unleash-store --all-features --no-fail-fast \
+    --test t_f002_005_migrations --test t_f011_terminal_allocation
+```
+
+| Suite SQLite | Réussis | Échecs | Ignorés |
+| --- | ---: | ---: | ---: |
+| `t_f002_005_migrations` | 5 | 0 | 0 |
+| `t_f011_terminal_allocation` | 67 | 0 | 0 |
+
+Terminal du lanceur `__UNLEASH_BENCH_TERMINAL__ m2-store-f7c7a11 0`, confirmé par le code de retour 0. Les deux suites portaient les sept échecs de `4558667`. Leur preuve Linux ARM64 est acquise pour le candidat actuel. Le résultat couvre les bases SQLite locales issues des fixtures. Les preuves du vrai daemon, de la CLI et du host appartiennent à leurs campagnes. Les vérifications suspendues et Darwin gardent leur statut.
+
+Les revues indépendantes `/root/m2_spec_c2` et `/root/m2_standards_c2` (parent `/root`, Codex2, Sol 6.2 Max sur la demande de Louis) acceptent le delta pour ces deux suites. Le delta Rust `4558667..f7c7a11e` des entrées considérées change `model_policy_versions.rs`, `projects_settings.rs` et ajoute sept avis SQL. Spec relève le témoin C11 propre à V021, la conservation des checksums et le refus V020 sans écriture encore dus pour T-F002-005. Standards signale qu’un profil de publication peut être lu avant le refus typé sur les schémas V009 ou V010. Le test direct d’append ne démontre pas le rollback de la commande `SetSettings`. Ces constats restent statiques. Le premier lot à couvrir porte sur les étapes de migration et de retour du Store, sur une fixture locale.
+
+
+ROOT réutilise le worktree `.claude/worktrees/g0003-m2-settings-policy`. Le checkout propre a quitté `task/g0003-m2/settings-model-policy@0072f7d`, dont la ref est toujours présente, pour porter `task/g0003-m2/compose-dev@f7c7a11e`. `/root/m2_spec_c2` (Codex2, Sol 6.2 Max, parent `/root`) est l’unique écrivain pour `crates/unleash-store/tests/t_f002_005_migrations.rs`. Sa remise doit conserver les oracles V020 et V021 et couvrir le C11, les checksums et le refus de l’ancienne version sans écriture. ROOT exécute la suite et ferme le worktree après intégration, validations et fin d’usage.
+
+
+### 27 novembre — Validation de la migration de sauvegarde V022
+
+ROOT a exécuté le prévol, puis transféré `62b599e8d007be95f469ab547d1ec935ff3ab962` une fois sur le banc `866aad12480f` Linux ARM64 avec réseau `none`. `CARGO_BUILD_JOBS=3` et Rust 1.94.1 pour les deux étapes. Le test part de la fixture V021 du projet.
+
+```sh
+cargo +1.94.1 clippy --locked --offline -p unleash-store --test t_f002_005_migrations --all-features -- -D warnings
+cargo +1.94.1 test --locked --offline -p unleash-store --test t_f002_005_migrations migration_v021_to_v022_keeps_every_backup_request_and_widens_the_closed_block_reasons -- --exact
+```
+
+Clippy rend 0. Le filtre rend 1 succès, 0 échec, 0 ignoré et 5 filtrés. Reçus `__UNLEASH_BENCH_TERMINAL__ m2-v022-clippy 0` et `__UNLEASH_BENCH_TERMINAL__ m2-v022-migration 0`. La composition M2 doit maintenant réunir la migration de sauvegarde et le complément V021. Les migrations antérieures gardent leurs sommes de contrôle.
+
+### 27 novembre — Témoin complémentaire de reprise V021
+
+`/root/m2_spec_c2` remet `ed2fe288038c9e9a0950a0451304aa8a4c65fcc1`, parent direct `f7c7a11e`. Le delta porte sur le seul test `t_f002_005_migrations`. Le candidat qualifie la frontière d’ouverture en lecture seule et compare les octets de la base avant et après le refus V020. Il compare aussi les checksums historiques et contrôle celui du SQL V021. L’agent rend les contrôles Git verts. L’essai Docker reste à lire sur la révision complète.
+
+
+### 27 novembre — Composition V021 et V022
+
+ROOT a fusionné `ed2fe288038c9e9a0950a0451304aa8a4c65fcc1` et `62b599e8d007be95f469ab547d1ec935ff3ab962` dans `8d96f159bd4de5854151c9a650e9742e5ef10a10`. Le code Store fusionne automatiquement. Les conflits du manifest et des checksums sont régénérés avec les outils du dossier. Avec le module `jsonschema` du cache projet, le dossier compte 404 fichiers, 504 empreintes, 27 schémas, 35 documents vérifiés et 0 erreur ou avertissement. ROOT conserve à l’octet l’ancien test IPC nominal de sauvegarde que le delta V022 remplaçait par les cas de revalidation. Le SQL V021 et les versions précédentes gardent leurs blobs. Le test de migration se rattache à `REQ-PERSIST-005`.
+
+La contre-revue `/root/m2_standards_c2` confirme que C11 se situe après les écritures de migration et avant leur commit. Le Store teste le refus V020 à la frontière `ReadOnlyPreflight`. Sur le candidat réuni, `cargo +1.94.1 test --locked --offline -p unleash-store --all-features --no-fail-fast --test t_f002_005_migrations --test t_f011_terminal_allocation` rend 6 + 67 réussites, 0 échec et 0 ignoré. Le terminal `m2-store-v021-v022` donne 0 et `cargo +1.94.1 fmt -p unleash-store -- --check` donne 0. Clippy donne 101 pour `clippy::panic` sur la nouvelle assertion du test. `4ac696cd2dca9f89e492d0563309533e1ec2af32` garde l’oracle typé et la comparaison des octets avec deux assertions, sans macro explicite `panic!`. ROOT vérifie le test et Clippy sur ce dernier delta.
+
+
+Pour `4ac696cd2dca9f89e492d0563309533e1ec2af32`, le lanceur lit le SHA complet et rend 0 pour le filtre de migration (6 réussites, 0 échec, 0 ignoré), pour Clippy du même test avec `-D warnings` et pour `cargo +1.94.1 fmt -p unleash-store -- --check`. Le diff `8d96f15..4ac696c` modifie uniquement `crates/unleash-store/tests/t_f002_005_migrations.rs`. Les 67 réussites de la suite d’allocation restent rattachées à `8d96f15` et réutilisables sur les mêmes entrées. Les fichiers documentaires sont identiques à ceux vérifiés dans la composition. ROOT accepte ces preuves ciblées. Les gates globales, les validations natives et l’intégration dans la branche du jalon restent ouvertes.
+
+
+ROOT retire après revue la copie privée V022 dans le banc `866aad12480f`. Le chemin `/work/src-m2-v022-62b599e-c2` occupait 15 172 Kio selon `du -sk` et son absence est vérifiée. Les quatre journaux acceptés de ce passage (2 631 octets logiques) sont résumés ci-dessus, sans pointeur actif, puis retirés. Le cache de compilation partagé continue de servir les autres campagnes. Le checkout et la branche de sauvegarde sont encore requis pour l’intégration vers la branche du jalon. ROOT reprendra leur clôture après cette intégration et la fin des usages.
+
+
+Les 17 journaux de cette campagne (24 904 octets logiques) ont été retirés après revue et inscription de leurs résultats. Le pack est absent. La copie `/work/src-m2-f7c7a11-c2` a servi à qualifier `4ac696c` sur l’ancienne chaîne de migrations. Le 29 novembre, ROOT clôt cet usage après intégration de la création directe dans `d128dbc`. [Réconciliation du banc](../g0000-v1/journal.md#retrait-du-banc-de-composition-m2-arrêté)
+
+
+### 27 novembre — Ordonnanceur et schémas sur la composition M2
+
+Dans le banc Linux ARM64 `ae2904585bc9`, déjà synchronisé à `4ac696cd2dca9f89e492d0563309533e1ec2af32`, ROOT exerce T-F003-005 sur des instantanés en mémoire et deux filtres du validateur avec des documents locaux. Aucun processus produit n’est lancé.
+
+```sh
+cargo +1.94.1 test --locked --offline -p unleash-scheduler --test t_f003_005
+cargo +1.94.1 test --locked --offline -p unleash-protocol --test test_schema_validation test_validate_ipc_query_schemas -- --exact
+cargo +1.94.1 test --locked --offline -p unleash-protocol --test test_schema_validation test_validate_event_schema -- --exact
+```
+
+Les trois terminaux rendent 0. L’ordonnanceur donne 11 réussites, 0 échec et 0 ignoré. Les deux filtres donnent chacun 1 réussite, 0 échec, 0 ignoré et 15 filtrés. La sélection initiale `--lib` de l’ordonnanceur a compilé sans exécuter de cas et reste hors du décompte. Le total des contrôles locaux acquis s’établit à 6 migrations, 67 allocations, 11 cas d’ordonnancement et deux cas de schéma. Les preuves enregistrées concernent les composants et les fixtures citées.
+
+### 27 novembre — Port du témoin de reprise V021 sur M2
+
+La revue Spec sur `a4b5ed0` confirme l’identité du SQL de V021 et des vingt migrations
+précédentes avec `4ac696c`. Le catalogue de la cible s’arrête à V021.
+ROOT reprend uniquement le scénario de reprise dans `t_f002_005_migrations.rs`.
+La copie conserve le contrôle SQL de l’historique vide. Elle utilise
+`SettingsRecord.extra_typed` et `model_selection_bindings` sur la cible.
+La projection `model_policy_versions` du candidat composé est absente de cette base.
+
+ROOT est l’écrivain de `task/g0003-m2/v021-recovery@9d0236ecd08f1fd472b24e08269f7c5f4a41e0f9` dans le
+worktree existant `.claude/worktrees/g0003-m2-settings-policy`. La branche
+`task/g0003-m2/compose-dev` reste à `4ac696c`. La revue du delta est confiée à
+`/root/m2_standards_c2` (Codex2, Sol 6.2 Max, parent `/root`, lecture seule).
+Le banc `ae2904585bc9` exécute la suite SQLite synthétique, Clippy du test et le
+formatage.
+ROOT accepte le scénario sur les résultats du banc et la revue du delta avant de
+l’intégrer seul dans la branche du jalon. Fermer la branche de transfert après
+intégration et rendre le checkout au candidat de composition.
+
+Le 27 novembre, ROOT lit la sortie du banc Linux ARM64 sur `9d0236ecd08f1fd472b24e08269f7c5f4a41e0f9`.
+
+```sh
+env CARGO_BUILD_JOBS=2 cargo +1.94.1 test --locked --offline -p unleash-store --test t_f002_005_migrations
+env CARGO_BUILD_JOBS=2 cargo +1.94.1 clippy --locked --offline -p unleash-store --test t_f002_005_migrations -- -D warnings
+cargo +1.94.1 fmt -p unleash-store -- --check
+```
+
+Les trois terminaux rendent 0. La suite de migration donne 5 réussites, 0 échec et 0 ignoré.
+Le témoin vérifie l’interruption C11, la conservation des 20 sommes de contrôle, la somme de V021
+et les métadonnées sur une base SQLite locale. Le refus d’ouverture est exercé par le même
+binaire avec `max_supported_schema_version = 20`. Le fichier SQLite principal est comparé
+octet par octet. La revue Standards du 27 novembre donne GO sur le seul fichier de test.
+
+La fusion ciblée s’arrête sur `Unable to create .git/index.lock: File exists`,
+puis `fatal: stash failed`. Le verrou SMB est vide et daté du 25 novembre à 02 h 26
+selon les métadonnées de ce poste. Son propriétaire reste inconnu.
+`HEAD` demeure `a4b5ed0`, avec le fichier de test et l’index propres et aucune fusion en cours.
+ROOT conserve la ref `task/g0003-m2/v021-recovery` avec son SHA testé.
+La reprise consiste à confirmer la libération du verrou puis intégrer la tâche sur la cible
+dont le SHA est vérifié. Les validations de la composition V021/V022 restent rattachées à
+`4ac696c`. Le compteur de lots M2 reste de 13 sur 16.
+
+Le checkout réutilisé est revenu propre sur `task/g0003-m2/compose-dev@4ac696c`.
+La ref du port V021 reste présente au SHA testé. ROOT a vérifié le retrait de sa
+copie Docker, mesurée à 14 724 Kio selon `du -sk`, et des trois journaux
+récapitulés ci-dessus, soit 2 255 octets logiques. Le contrôle local du propriétaire
+du verrou a attendu le montage SMB. ROOT a demandé l’arrêt de ce diagnostic.
+
+### 27 novembre — Diagnostic du verrou SMB côté NAS
+
+ROOT vérifie le chemin exact à la demande de Louis. `smbutil statshares -m /Volumes/personal_folder`
+identifie le serveur. La lecture SSH avec l’identité déjà disponible confirme
+le fichier régulier de zéro octet à `/home/louis/Unleash/.git/index.lock`,
+daté du 25 novembre à 02 h 26 min 18 s, heure de Paris. `smbstatus --locks`
+répond que la table d’ouvertures est réservée à l’administrateur. La lecture
+administrateur non interactive avec `sudo -n` renvoie `a password is required`.
+
+Sur le Mac, `ps` compte 1 557 commandes Git en attente non interruptible
+sur 1 559 visibles à l’instant de mesure, tous dépôts confondus. La
+commande `lsof` ciblée se bloque aussi. ROOT demande l’arrêt de ses
+processus de diagnostic. La mesure ne rattache pas le verrou à un processus
+précis. ROOT conserve `goal/g0003-m2@a4b5ed0` et le port V021 qualifié
+`9d0236e`. La fusion reprend après attribution et libération du verrou,
+avec contrôle de la branche et de l’index du checkout.
+
+### 27 novembre — Fusion V021 prête
+
+`/root/m2_standards_c2` (Codex2, Sol 6.2 Max, lecture seule, parent
+`01a1eeb2-a996-7291-9f6d-1e99f6534683`) confirme par `git merge-base`,
+`git rev-parse` et `git diff --check` que `a4b5ed0`, pointe de M2, est le parent
+direct de `9d0236e`. Un seul fichier de test change et la fusion ciblée doit
+produire l’arbre exact `f6c26d020c0a97986f385b941c81e708775101df`, couvert par
+les cinq tests, Clippy et le formatage ci-dessus. Après libération du verrou,
+ROOT vérifie la pointe, l’index, l’absence de fusion en cours et le fichier
+touché. Il vérifie l’arbre après fusion avant d’accepter la preuve et de retirer
+la branche de transfert. Le témoin distinct de `4ac696c` garde ses preuves
+propres et utilise la projection Settings de la composition.
+
+ROOT relit le fichier exact via la clé SSH déjà connue du NAS.
+`timeout 6 lsof -t -- /home/louis/Unleash/.git/index.lock` sort à 1 sans PID
+visible par le compte ordinaire. Cette lecture ne couvre pas la table
+des ouvertures Samba. La vue administrateur reste nécessaire pour attribuer
+le verrou. Le fichier est toujours vide avec le même mtime. Sur le checkout,
+`HEAD` est toujours `a4b5ed0`, le fichier du test est propre et aucune fusion
+ni reprise de cherry-pick n’est détectée. Le compteur reste à 13 sur 16.
+
+Les trois lots restants sont `t03-terminal` (témoin `6eb7083` revu
+statiquement), `t04-probe` (candidat Store `545c22c` et IPC Darwin à
+qualifier) et `t05-qualification` (composition `4ac696c` avec migrations,
+ordonnanceur et schémas ciblés verts). ROOT reprend en parallèle le filtre
+Store indépendant `t_f012_015` sur `545c22c`. Banc Docker `5064d9fcad9a`,
+réseau `none` et fixture SQLite locale. La recette et le résultat
+figurent dans la [qualification Store](#27-novembre--qualification-du-store-f012).
+
+### 27 novembre — Compilation du témoin Store F012
+
+Le prévol rend la version des outils et les écritures. Le transfert exact
+`545c22c2fbe04216f8eb423df6854760d6d78a34` est suivi du filtre
+`env CARGO_BUILD_JOBS=2 cargo +1.94.1 test --locked --offline -p unleash-store --all-features --test t_f012_profile_versions t_f012_015`.
+Le terminal `f012-store-observation` sort à 101. Deux diagnostics E0382
+dans `provider_probe_generation_placement/outcome.rs` signalent la lecture
+de `native.action_id` après consommation de `native` et l’appel à
+`permit.dispatch_id()` après déplacement de `permit` dans le résultat
+du helper. Aucun des six cas ne s’exécute sur cette révision.
+
+ROOT vérifie le checkout propre `.claude/worktrees/g0003-m2-f012-managed-generation`
+sur `task/g0003-m2/f012-managed-generation@545c22c`. Il donne l’écriture
+exclusive de `outcome.rs` à `/root/m2_standards_c2` (Codex2, Sol 6.2 Max,
+parent `01a1eeb2-a996-7291-9f6d-1e99f6534683`). La correction relève les
+deux identifiants avant déplacement sans modifier les assertions ni le
+produit. ROOT vérifie les six résultats, Clippy et le formatage dans Docker,
+puis clôt les fichiers jetables après acceptation. Le checkout et les autres
+commits du chantier restent en usage jusqu’au port qualifié.
+
+`/root/m2_standards_c2` rend le correctif `c80d8ce5bad85f5be557b884704d9428fe59711b`.
+`/root/m2_spec_c2` confirme que les deux lectures d’identifiants précèdent
+leur déplacement et que les assertions sont équivalentes. Le même filtre
+Docker rend 6 réussites, 0 échec, 0 ignoré et 35 filtrés en 4,42 s. Il
+couvre la relance, le refus certain, le refus d’une observation divergente,
+l’issue inconnue et le résultat durable unique sur fixtures SQLite.
+Le Clippy strict du même binaire rend 101 avant le test sur trois
+diagnostics dans `src/provider_service_launch/observation.rs` (fonction
+de 119 lignes, item local après les instructions, emprunt superflu).
+Le formatage est encore à exécuter.
+
+ROOT confie à nouveau l’écriture exclusive du checkout F012 à
+`/root/m2_standards_c2` pour ce seul fichier du Store, parent `c80d8ce`.
+La correction isole la projection de l’observation sans changer gardes,
+digests, états, refus, replay ni transaction. Les six cas, Clippy, formatage
+et revue du delta conditionnent l’acceptation de ce candidat.
+
+### 27 novembre — Qualification du Store F012
+
+`ac055c07489f6e4c4aa82e057227ffbf9d5a64e3` isole la lecture du
+marqueur dans la même transaction. `/root/m2_spec_c2` vérifie le SQL,
+ses trois paramètres, l’ordre de validation, les états, les digests et
+le reçu. Six cas repassent. Clippy relève ensuite la longueur d’une
+fonction de test (104/100). Rustfmt demande de repositionner l’accolade
+de `verify_frozen_inputs` dans `provider_probes.rs`.
+
+`/root/m2_standards_c2` remet `dbfcd0544fabf5a0ecdc02eb9cd729a99ff5e721`
+et libère le writer. ROOT examine le diff exact. La closure de la
+fixture réutilise les mêmes état, empreinte et fait natif pour chacune
+des assertions existantes. Le second fichier correspond au changement
+de mise en forme signalé.
+
+```sh
+cargo +1.94.1 fmt -p unleash-store -- --check
+env CARGO_BUILD_JOBS=2 cargo +1.94.1 clippy --locked --offline -p unleash-store --all-features --test t_f012_profile_versions -- -D warnings
+env CARGO_BUILD_JOBS=2 cargo +1.94.1 test --locked --offline -p unleash-store --all-features --test t_f012_profile_versions t_f012_015
+```
+
+Le 27 novembre, banc Linux ARM64 `5064d9fcad9a`, réseau `none`,
+les trois commandes rendent 0. Terminaux `f012-fmt-final`,
+`f012-clippy-final`, `f012-test-final`. Le dernier rend 6 réussites,
+0 échec, 0 ignoré et 35 filtrés en 3,75 s. La portée couvre les écritures
+et relectures SQLite du Store sur fixtures. ROOT accepte la preuve
+ciblée sur `dbfcd05`. La composition M2 et le scénario IPC Darwin
+restent à qualifier. La branche et son checkout restent réservés au port.
+
+ROOT retire la copie Docker exacte (246 792 Kio selon `du -sk)) et les
+dix journaux temporaires résumés (13 009 octets logiques). Leur absence
+est vérifiée. L’arbre qualifié est `e7b93f2246e62cfc1487449570cdafad6e0acc70`.
+
+### 27 novembre — Port Store F012 sur la composition
+
+`/root/m3_ast_c2` compare la composition et le candidat Store. La base
+commune est `dc06bbf4678a6dca75ae1e195fe535d015db7837`. Les changements
+Store qualifiés se concentrent sur sept blobs et deux exports du
+`lib.rs`. La composition possède déjà V019 et conserve V021/V022, les
+bindings de politique modèle, le binaire de tests et `Cargo.lock`.
+Le contrat de `72c8ff0` ajoute ses entrées dans `sqlite-design.md`,
+le design F012 et `event.schema.json`. Le chemin IPC de production
+atteint la préparation et le placement. Le raccord aux deux ports
+Store et le test natif sur un runner dédié gardent leurs travaux propres.
+
+ROOT réutilise le checkout propre `.claude/worktrees/g0003-m2-settings-policy`
+sur `task/g0003-m2/f012-store-port`, base
+`4ac696cd2dca9f89e492d0563309533e1ec2af32`. La ref `compose-dev`
+conserve cette pointe. `/root/m3_ast_c2` (Codex2, Sol 6.2 Max, parent
+`01a1eeb2-a996-7291-9f6d-1e99f6534683`) est l’unique écrivain du port Store
+et des trois changements de contrat. ROOT régénère les projections du
+dossier et valide le résultat. Le pack des contrôles sera
+`.claude/evidence/g0003-m2/20261127-f012-composition-codex2/`.
+Les six cas F012 et les six migrations passent sur le candidat exact,
+avec Clippy et formatage à 0 et le dossier valide, pour satisfaire
+l’acceptation. ROOT contrôle les résultats, intègre dans la branche
+de composition et clôt le port après le dernier consommateur.
+La fusion dans la branche M2 dépend toujours du verrou du checkout canonique.
+
+`4a54a05f2113cfa7f8f3230c49651c9467733f0d` livre les onze chemins.
+`/root/m2_spec_c2` confirme l’égalité des sept blobs avec `dbfcd05`,
+les nouveaux exports ajoutés aux exports modèle et la conservation
+de la définition V022, du catalogue de migrations, du binaire de tests
+et du daemon. La modification du schéma couvre les deux formes
+d’observation effectivement écrites par le Store.
+
+```sh
+cargo +1.94.1 fmt -p unleash-store -- --check
+env CARGO_BUILD_JOBS=2 cargo +1.94.1 clippy --locked --offline -p unleash-store --all-features --test t_f012_profile_versions --test t_f002_005_migrations -- -D warnings
+env CARGO_BUILD_JOBS=2 cargo +1.94.1 test --locked --offline -p unleash-store --all-features --test t_f012_profile_versions t_f012_015
+env CARGO_BUILD_JOBS=2 cargo +1.94.1 test --locked --offline -p unleash-store --all-features --test t_f002_005_migrations
+```
+
+Sur le banc `5064d9fcad9a`, Linux ARM64, réseau `none`, les quatre
+terminaux `f012-port-*` rendent 0 sur `4a54a05f`. La suite F012 rend
+6 réussites, 0 échec, 0 ignoré et 35 filtrés. Les migrations rendent
+6 réussites, 0 échec et 0 ignoré.
+
+ROOT exécute le 27 novembre `python3 -B tools/design-package/sync.py .`,
+puis `regen.py .` et `validate.py .` du même dossier sur le checkout du
+port, avec Python 3.14.6 et le cache projet `schema-python`
+(jsonschema 4.25.1). Le dossier rend 0 erreur, 0 avertissement,
+404 fichiers, 504 empreintes et 3 871 liens. La suite
+`python3 -B -m unittest discover -s tools/design-package` rend 3 réussites.
+Le digest documentaire est
+`8cb58ac4331beac6835d5459547274e7f6abede8c4a2524d1336e25186d86b71`.
+
+Le commit `868703814f7b8d26c1c64beb72d82ca4a18b9685` ajoute uniquement
+le manifest et les sommes générés. ROOT vérifie le diff des entrées
+Rust puis fusionne dans
+`task/g0003-m2/compose-dev@2e2730b71dbec11f6f989e5988060c6bed4d0957`,
+arbre exact `a8873fc0d25374d55d3e0ad0c2f6cb72b37314cf`. Le checkout est
+propre. Le jalon reste à `a4b5ed0` et 13 lots sur 16.
+Le raccord d’exécution et l’essai IPC Darwin restent ouverts.
+
+ROOT vérifie le retrait de `task/g0003-m2/f012-store-port`.
+Le checkout réutilisé est revenu sur `compose-dev`, encore utile à M2.
+Le registre Git compte 22 worktrees. La copie Docker de `4a54a05f`
+(15 412 Kio mesurés) et les huit journaux résumés (4 264 octets
+logiques) sont retirés. ROOT vérifie leur absence.
+
+### 27 novembre — Raccord de génération F012 dans le daemon
+
+ROOT réserve le checkout `.claude/worktrees/g0003-m2-settings-policy`
+sur `task/g0003-m2/f012-generation-daemon`, parent
+`2e2730b71dbec11f6f989e5988060c6bed4d0957`. Le propriétaire écrivain
+est `/root/m3_ast_c2` (Codex2, Sol 6.2 Max, parent
+`01a1eeb2-a996-7291-9f6d-1e99f6534683`). La branche `compose-dev` conserve
+son arbre validé pendant le raccord.
+
+Le parcours part du `TestProviderProfile` de génération managée et
+raccorde l’admission existante au dispatch et à l’observation durables
+du Store. Le cas nominal conserve la même réception après rejeu. Le
+contrôle sous Docker vise un raccord exercé sur données synthétiques
+locales. ROOT doit voir le premier résultat du témoin et valide la
+commande exacte avant son exécution. La fixture de socket avec
+process-host du même arbre garde son exécution sur le runner Darwin
+prévu. Pack de contrôle
+`.claude/evidence/g0003-m2/20261127-f012-generation-daemon-codex2/`.
+Le verrou V021 du checkout principal reste constaté. Le port dans
+ce checkout lié relève de la branche de composition.
+
+Le 27 novembre, le renderer de `2e2730b` est installé et construit hors
+ligne dans `5064d9fcad9a`. La compilation `env CARGO_BUILD_JOBS=2 cargo
++1.94.1 test --locked --offline -p unleash-daemon --lib --no-run` sort à 0
+sur ce SHA en Linux ARM64. Le module qui contient le témoin IPC de
+génération est compilé seulement en test macOS. Ce témoin reste
+`not_run`. La revue de `/root/m3_ast_c2` confirme que l'entrée de
+transport existante possède son propre engagement de dispatch. Le
+raccord doit réutiliser un seul dispatch et sa preuve causale. Le
+checkout est propre au SHA de départ et libéré par cet agent.
+
+ROOT rend le checkout à `compose-dev@2e2730b` et retire la branche
+`f012-generation-daemon`, sans commit propre. La copie Docker mesurée
+à 248 504 Kio et les quatre journaux résumés ici (5 450 octets logiques)
+sont retirés après lecture. Le raccord reprendra depuis la composition
+après la projection et la définition du passage au transport.
+
+### 27 novembre — Projection de génération F012
+
+La revue de `/root/m2_standards_c2` confirme que la réponse de
+`GetProviderProfile` omet les faits de génération déjà engagés par le
+Store. ROOT réserve `.claude/worktrees/g0003-m2-f012-managed-generation`
+sur `task/g0003-m2/f012-generation-profile` à
+`2e2730b71dbec11f6f989e5988060c6bed4d0957`. La branche initiale et
+son commit `dbfcd0544fabf5a0ecdc02eb9cd729a99ff5e721` restent conservés.
+`/root/m2_standards_c2` (Codex2, Sol 6.2 Max, parent
+`01a1eeb2-a996-7291-9f6d-1e99f6534683`) est l'unique écrivain de
+la projection Store et du témoin SQLite de ce lot. Les deux autres
+raccords restent hors de ce checkout et de son mandat.
+
+Le témoin exige une entrée `generation_probe` de même `probe_id`
+et `result_ref` que le reçu de préparation, sur la version exacte
+autorisée. Il vérifie le watermark de l'observation et la stabilité
+de l'entrée au rejeu. ROOT observe d'abord l'échec du témoin, puis
+exécute le binaire `t_f012_profile_versions` et les contrôles
+formatage/Clippy dans Docker. Le pack est
+`.claude/evidence/g0003-m2/20261127-f012-generation-profile-codex2/`.
+ROOT examine et intègre le résultat sur `compose-dev`, puis rend
+le checkout à sa branche initiale et retire le lot intégré.
+
+Sur le témoin `8e1bc5702825c50f49407458f7eb73f324c0edd0`, le
+filtre Docker `generation_placement::outcome::t_f012_015_managed_generation_observed_success_commits_once_through_its_port`
+du binaire `t_f012_profile_versions` compile et s'exécute. Il rend
+0 réussite, 1 échec, 40 filtrés et le code 101. L'erreur
+`managed generation missing from profile projection` constate l'absence
+après le commit du fait natif. ROOT a demandé l'implémentation de la
+projection à l'écrivain réservé.
+
+`/root/m2_standards_c2` rend `c967c5ec126679f6e757119286cb795d0503ac84`
+et libère le checkout. Le formatage dans Docker identifie un seul
+renvoi de ligne. ROOT reprend l'écriture pour cette correction et la
+valeur de statut dans le contrat F012, avec regen et validation du
+dossier. `/root/m3_ast_c2` réalise la revue indépendante de la
+projection et de ses fixtures (Codex2, lecture seule, parent
+`01a1eeb2-a996-7291-9f6d-1e99f6534683`). ROOT tient le même banc pour la
+suite complète ciblée et le contrôle de compatibilité V020.
+
+`/root/m3_ast_c2` valide le lien au dernier probe et la correspondance
+du résultat avec le reçu et son événement. Les témoins couvrent V020,
+l'issue inconnue et la stabilité au rejeu. ROOT scelle le candidat
+`535559205c5a91d662ce4339610503dc5918e7c2`, arbre
+`17d483ff9a3a996c97cd10e052550da9185741b3`. Le contrôle
+`regen.py`, puis `uv run --offline --no-project --with jsonschema -- python -B tools/design-package/validate.py .`
+rend 404 fichiers, 504 sommes, 27 schémas, 35 documents, 3 871 liens,
+0 erreur et 0 avertissement. Les trois tests Python de l'outillage
+réussissent. La suite SQLite de cet arbre suit dans le banc.
+
+Dans `ae2904585bc9` sous Linux ARM64 avec réseau `none`, les
+trois contrôles suivants rendent 0 sur `5355592`.
+
+```sh
+cargo +1.94.1 fmt -p unleash-store -- --check
+env CARGO_BUILD_JOBS=2 cargo +1.94.1 test --locked --offline -p unleash-store --all-features --test t_f012_profile_versions --test t_f002_005_migrations
+env CARGO_BUILD_JOBS=2 cargo +1.94.1 clippy --locked --offline -p unleash-store --all-features --test t_f012_profile_versions --test t_f002_005_migrations -- -D warnings
+```
+
+42 tests F012 et 6 migrations réussissent, sans échec ni cas ignoré.
+ROOT intègre sur `task/g0003-m2/compose-dev@c9bf7b398dd45d849c60f54ca036db61bb490c38`.
+L'arbre vérifié est `17d483ff9a3a996c97cd10e052550da9185741b3`.
+Le checkout emprunté est rendu propre à
+`f012-managed-generation@dbfcd05` et la branche de transfert
+est retirée. Les raccords d'exécution et le témoin natif restent ouverts.
+
+ROOT retire et vérifie l'absence de la copie Docker de 15 428 Kio
+ainsi que des neuf journaux (9 520 octets logiques) résumés ci-dessus.
+
+### 27 novembre — Reprise autonome de V021
+
+À 12 h 46 UTC, `git symbolic-ref --short HEAD` donne `goal/g0003-m2`
+et `git rev-parse HEAD` donne toujours `a4b5ed0c3487164b53c6d3ed556a1254a979a8d8`.
+`stat` confirme le verrou vide et le même mtime `1795569978`. L'accès
+ordinaire ne couvre pas les ouvertures Samba des autres clients.
+ROOT attend une lecture administrateur des ouvertures du chemin exact
+sur le NAS ou la disparition confirmée du verrou. Une fois le checkout
+et son index vérifiés, `git merge --ff-only task/g0003-m2/v021-recovery`
+intégrera le candidat qui descend directement de cette base. ROOT
+comparera l'arbre intégré à `f6c26d020c0a97986f385b941c81e708775101df`
+et retirera la branche de transfert après acceptation. Les cinq
+essais précédents restent attribués à ce candidat. Le port F012
+avance sur la composition. Le compteur du jalon reste à 13 sur 16.
+
+À 13 h 26 UTC, après publication des corrections M1 sur `dev`,
+le verrou garde le mtime `1795569978` et le checkout M2 son
+SHA `a4b5ed0`. Le port `9d0236e` peut toujours être fusionné en avance
+rapide après libération, avec le contrôle d'arbre prévu.
+
+### 27 novembre — Réconciliation des témoins V021
+
+À 13 h 35 UTC, le verrou est toujours vide, inode `3079227477373045480`,
+mtime `1795569978`. La composition dispose de son propre index. ROOT
+travaille dans `.claude/worktrees/g0003-m2-settings-policy` sur `compose-dev`,
+à partir de `c9bf7b3`. `/root/m2_spec_c2` (Codex2, Sol 6.2 Max, parent
+`01a1eeb2-a996-7291-9f6d-1e99f6534683`) relit uniquement le témoin REQ-PERSIST-005.
+Il confirme les contrôles C11, checksums, remontée et refus V020, puis relève
+deux assertions manquantes sur les métadonnées de la fixture. La fusion a un
+seul conflit dans le fichier de test. ROOT réunit les assertions des deux
+parents et qualifie le résultat sur `.claude/evidence/g0003-m2/v021-composition-nov27`.
+
+La simulation de fusion entre `c9bf7b3` et `dev@299c680` relève deux conflits
+de code, dans `crates/unleash-platform/src/process_identity.rs` et
+`crates/unleash-process-host/src/anchor.rs`. ROOT traitera ce raccord sur la
+composition après avoir figé la preuve V021. `gh run list` au SHA publié rend
+toujours une liste vide. Les validations Darwin nouvelles demeurent `not_run`.
+
+### 27 novembre — Interface du dispatch F012
+
+ROOT attribue une lecture ciblée à `/root/m3_ast_c2` (Codex2, Sol 6.2 Max,
+parent `01a1eeb2-a996-7291-9f6d-1e99f6534683`). Elle porte sur les blobs de
+`c9bf7b3`. Le résultat attendu est un raccord entre le permis unique du Store
+et l'échange Ollama, avec l'identité, l'opt-in et l'expiration vérifiés. La
+preuve attendue observe un seul échange avec une fixture locale et le résultat
+restitué par le Store. ROOT possède les essais Docker et le pack
+`.claude/evidence/g0003-m2/f012-dispatch-nov27`. La lecture ne change aucun checkout.
+
+Le transport existant réclame son propre dispatch et traite une autre
+empreinte que l'intention du probe. La remise identifie la reprise dans
+`start`, après observation du placement. Elle propose un ticket natif opaque
+et consommable une fois, issu du permis Store, puis la réutilisation de
+l'échange privé et du port d'observation. L'arête de dépendance proposée
+reste à arbitrer et l'évaluation de génération doit produire sa propre
+décision durable. L'agent libère la lecture, aucun code d'exécution F012
+n'est accepté sur cette base.
+
+### 27 novembre — Vérification de la composition V021
+
+La fusion `f97e8bc7c57c0ed0932b56a499cf9fa86205e906` a les parents
+`c9bf7b398dd45d849c60f54ca036db61bb490c38` et
+`9d0236ecd08f1fd472b24e08269f7c5f4a41e0f9`. Son arbre est
+`b3b58165dacb732d2c6eb2df616cca903eba9756`. `/root/m2_spec_c2` confirme
+les parents, les deux assertions rétablies, les témoins V021 et V022
+préservés et `git diff --check` à 0. Le seul delta depuis `c9bf7b3`
+est dans `crates/unleash-store/tests/t_f002_005_migrations.rs`.
+
+Le banc `ae2904585bc9`, Linux ARM64, réseau `none`, confirme 6 migrations,
+5 cas de versions de politique et 42 cas des profils, sans échec ni ignoré.
+Le témoin V021 vérifie la conservation des métadonnées et des checksums
+après C11, la remontée depuis V020 et le refus en lecture seule du profil
+V020. Le témoin V022 vérifie la conservation des demandes de sauvegarde.
+
+```sh
+env CARGO_BUILD_JOBS=2 cargo +1.94.1 test --locked --offline -p unleash-store --all-features --test t_f002_005_migrations --test t_f012_model_policy_versions --test t_f012_profile_versions
+cargo +1.94.1 fmt -p unleash-store -- --check
+env CARGO_BUILD_JOBS=2 cargo +1.94.1 clippy --locked --offline -p unleash-store --all-features --test t_f002_005_migrations --test t_f012_model_policy_versions --test t_f012_profile_versions -- -D warnings
+```
+
+Le premier terminal rend 0 et les deux contrôles qualité chaînés rendent 0.
+ROOT accepte cette preuve sur la composition. Le verrou garde le même inode
+et son mtime. La branche du jalon demeure à `a4b5ed0` et conserve 13 lots sur 16.
+La copie Docker de 15 428 Kio et les deux journaux acceptés de 6 806 octets
+logiques sont retirés après le dernier consommateur. Les deux absences
+sont vérifiées. Le cache partagé du banc reste disponible.
+
+### 27 novembre — Raccord de dev à la composition M2
+
+ROOT confie la résolution des deux conflits à `/root/m2_spec_c2` (Codex2,
+Sol 6.2 Max, parent `01a1eeb2-a996-7291-9f6d-1e99f6534683`). Écriture
+exclusive dans `.claude/worktrees/g0003-m2-settings-policy` sur `compose-dev`
+à partir de `f97e8bc`. Le résultat joint `299c680` et préserve les quatre
+fichiers du delta M1 ainsi que les contrôles M2. ROOT vérifie les parents,
+le delta et les essais Linux ciblés, puis libère les sources et preuves du
+banc `.claude/evidence/g0003-m2/m1-on-compose-nov27` après acceptation.
+
+La fusion `70028dbde5620acc8962c723cffbd018a4a3e9e0` joint `f97e8bc` et
+`299c680`. Elle conserve l’arbre `b3b58165dacb732d2c6eb2df616cca903eba9756`
+avec un diff vide depuis le premier parent. `/root/m3_ast_c2` accepte la
+résolution en revue indépendante sur les quatre fichiers M1. Les garanties
+Linux sont conservées et M2 garde sa classification des erreurs procfs.
+Le chemin macOS hérité de M2 applique aussi l’observation de sortie sans
+récolte après concordance de l’identité. La preuve native de cet arbre
+reste `not_run`.
+
+Sur cet arbre, le banc `ae2904585bc9`, Linux ARM64, réseau `none`, rend
+les deux terminaux à 0. Les bibliothèques comptent 9 et 36 réussites,
+et la sélection d’intégration vérifie l’observation de sortie de l’enfant
+de fixture avec une réussite. Aucun échec ni cas ignoré.
+
+```sh
+env CARGO_BUILD_JOBS=2 cargo +1.94.1 test --locked --offline -p unleash-platform -p unleash-process-host --lib --all-features
+env CARGO_BUILD_JOBS=2 cargo +1.94.1 test --locked --offline -p unleash-process-host --all-features --test process_host_runtime t_f011_010_external_sigkill_on_child_observed_by_reconcile_and_shutdown -- --exact
+```
+
+ROOT vérifie que le port court `9d0236e` est bien ancêtre de la composition
+et que sa ref n’a ni checkout ni autre consommateur actif. Le retrait Git
+sans force de `task/g0003-m2/v021-recovery` est vérifié. Le SHA du port court
+reste disponible dans la filiation pour une avance rapide du checkout
+canonique après libération du verrou. À la dernière lecture il reste à
+`a4b5ed0`, avec le même inode et le même mtime du verrou.
+
+La copie Docker de 15 428 Kio et deux journaux de 6 236 octets logiques
+sont retirés après revue. ROOT vérifie les deux absences et conserve le
+cache partagé des bancs.
+
+### 27 novembre — Délais de connexion et de génération F012
+
+Dans `5064d9fcad9a`, Linux ARM64, réseau `none`, ROOT transfère le SHA
+`bd65fefe3b72de30e399f7bbba55fbc857b0eff3` et lance
+`cargo +1.94.1 test --locked --offline -p unleash-model-router --all-features --lib t_f012_016_ollama_chat`.
+Le terminal rend 101. Les cas de réponse au-delà du délai de connexion,
+de dépassement du délai de génération et d’expiration de la décision
+passent. Le cas d’établissement en 600 ms avant 1 600 ms de génération
+retourne `OutcomeUnknown` au lieu d’`ObservedSuccess`. Total 3 réussites,
+1 échec, 0 ignoré. La fixture n’appelle aucun fournisseur réel.
+
+ROOT affecte la correction REQ-MODEL-016 à `/root/m3_ast_c2` (Codex2,
+Sol 6.2 Max, parent `01a1eeb2-a996-7291-9f6d-1e99f6534683`). La branche
+`task/g0003-m2/f012-ollama-generation-timing` utilise le checkout libre
+`.claude/worktrees/g0003-m2-f012-managed-generation`. ROOT conserve la branche
+antérieure `dbfcd05` et les six lignes GLM du checkout transport distinct.
+Le mandat couvre le seul transport Ollama. Il situe le début du budget de
+génération à l’ouverture du canal qualifié, avec la borne de connexion et
+les échéances de l’autorité préservées. ROOT détient le pack
+`.claude/evidence/g0003-m2/f012-ollama-timing-nov27`.
+
+`/root/m3_ast_c2` remet `edeb9ddd7df6f8cf68749024e0362227be1dc97a`. Le banc
+retrouve quatre réussites, zéro échec et zéro ignoré en exécutant le filtre
+`ollama_transport_tests` sur ce SHA. `/root/m2_spec_c2` accepte le delta
+dans le transport. La connexion doit aboutir pendant sa fenêtre et le
+placement est revérifié avant le seul envoi. La génération ouvre sa
+propre fenêtre et reste bornée par l’échéance initiale d’autorité.
+
+Le contrôle de formatage rend 1 sur deux fichiers. ROOT applique la mise
+en forme de Rustfmt dans `e88a7a6`, en conservant les oracles des quatre
+tests. Il compose ce port dans `5d886a47f598b275304eb79bdd1f8bfb0709bd5c`,
+arbre `28d9d0a05765b820d625c1a73b1d0abc2aacc082`, parents `70028db`
+et `e88a7a6`. Les cinq chemins importés ont les mêmes blobs qu’au second
+parent. ROOT qualifie la bibliothèque complète du routeur et Clippy sur
+la composition avant acceptation.
+
+Sur `5d886a4`, le formatage est vert et la bibliothèque compte 94 réussites,
+zéro échec et zéro ignoré. Clippy refuse l’argument `self` inutilisé dans
+`authority_expiry`. ROOT rend cette fonction associée et préserve le calcul
+et ses appelants. Le delta de `a92badb` touche uniquement ce fichier.
+
+Sur `a92badb0a210ddea8efc9b58cc03348f226b9d3c`, arbre
+`d271122643849f324e2fa4b1bfa788293a64e77e`, les trois commandes chaînées
+du banc `5064d9fcad9a`, Linux ARM64, réseau `none`, rendent 0.
+
+```sh
+cargo +1.94.1 fmt -p unleash-model-router -- --check
+env CARGO_BUILD_JOBS=2 cargo +1.94.1 test --locked --offline -p unleash-model-router --all-features --lib
+env CARGO_BUILD_JOBS=2 cargo +1.94.1 clippy --locked --offline -p unleash-model-router --all-targets --all-features -- -D warnings
+```
+
+94 réussites, zéro échec et zéro ignoré. Les quatre cas de durée et
+d’expiration passent tous sur la composition. ROOT accepte ce port local.
+Les témoins de temps utilisent une fixture. Le raccord à l’autorisation
+du probe managé et les validations du pair natif restent ouverts.
+
+ROOT rend le checkout emprunté à `f012-managed-generation@dbfcd05` et retire
+la branche `f012-ollama-generation-timing` sans force après vérification de
+l’ascendance. La copie Docker de 15 452 Kio et les cinq journaux de 29 606
+octets logiques sont retirés, absences vérifiées. Les six lignes non
+commitées dans `f012-transport` restent conservées pour leur propre lot.
+Le prochain contrôle F003 reprend le témoin `9cf7923` avec la recette
+`assign-policy-20261125/assign-cycle.sh`, après réconciliation du WIP du
+checkout `assign-policy`. Le verrou canonique garde le même inode et son
+mtime à la dernière lecture du cycle.
+
+### 27 novembre — Reprise du témoin AssignTask
+
+ROOT retrouve `assign-policy@9cf79230691748fcaf73f622c1cb09e08795e6b9`
+et cinq fichiers Store non committés. `/root/m2_spec_c2` (Codex2, Sol 6.2 Max,
+parent `01a1eeb2-a996-7291-9f6d-1e99f6534683`) examine ce WIP en lecture
+seule et recoupe les oracles T-F003-002 et T-F012-002. Son mandat porte
+uniquement sur le delta nécessaire sur `compose-dev@a92badb`. Le checkout
+et ses cinq chemins modifiés restent en place.
+
+ROOT prévol le banc `unleash-bench-assign-20261125`. Le Docker Linux ARM64
+a son réseau `none`. Le prévol exécute les outils et vérifie ses écritures,
+avec Rust 1.94.1. ROOT lance `assign-cycle.sh` sur le SHA exact dans
+`.claude/evidence/g0003-m2/assign-policy-20261125`, avec le filtre
+`cargo +1.94.1 test --locked --offline -p unleash-daemon --lib start_assignment_tests::`.
+Le renderer et l'hôte de processus se construisent. Le contrôle sort à
+101 sur une constante `POLICY` inutilisée dans le module de test. Aucun
+cas fonctionnel ne s'exécute à ce SHA.
+
+La revue confirme que les quatre commits du témoin touchent uniquement
+`start_assignment_tests.rs` et que leur fichier de départ est identique
+dans la composition. ROOT les porte depuis `a92badb` et retire la constante
+sur `task/g0003-m2/assign-policy-integration@ae6494c7ec4d7fc543641fc3bf723e0929d8a29e`,
+arbre `99c661ac1be35cd69ff261ac612c72ff859482d7`. Le checkout existant
+`.claude/worktrees/g0003-m2-dependency-advisories` est réutilisé. Sa branche
+initiale `task/g0003-m2/dependency-advisories@a176e7a` est conservée pour
+restitution. ROOT relance le même filtre dans le banc Docker sur le nouveau
+SHA. La réponse attendue couvre la publication absente, la version épinglée,
+la sélection, les plafonds, la mise en file, le refus et le rejeu après
+redémarrage. Le contrat fonctionnel n'est pas encore vérifié.
+
+`/root/m2_standards_c2` (Codex2, Sol 6.2 Max, parent `/root`) examine en
+lecture seule les cinq fichiers Store non committés et la projection de
+la politique dans `a92badb`. Il remet les points de raccord et les tests
+à préserver. Aucun droit d'écriture sur le WIP original.
+
+Sur `ae6494c`, les quatre préparations rendent 0. La suite du daemon
+exécute 14 cas en Docker Linux ARM64, réseau `none`. Bilan de référence
+avant correction de produit : 9 réussites, 5 échecs, 0 ignoré, 41 filtrés,
+terminal 101. Quatre cas rencontrent le bundle absent sur le parcours
+d'affectation. Le cinquième échoue sur le refus attendu de `CreateAgent`
+dans un run `forbidden`.
+
+ROOT attribue à `/root/m2_standards_c2` l'écriture de la première tranche
+Store dans le checkout réutilisé `g0003-m2-dependency-advisories`. Elle
+relit la version exacte de la politique publiée, sélectionne le profil et
+les plafonds et fixe le bundle et son contexte dans la transaction
+`AssignTask`. Les témoins restent figés. Les scénarios de révocation
+après mise en file et `CreateAgent` sous `forbidden` gardent leur preuve
+distincte. ROOT exécutera les mêmes cas sur le correctif et vérifiera la
+compatibilité Store V020/V021.
+
+### 27 novembre — Décision durable du probe managé
+
+ROOT attribue REQ-MODEL-013 et REQ-MODEL-015 à `/root/m3_ast_c2` (Codex2,
+Sol 6.2 Max, parent `01a1eeb2-a996-7291-9f6d-1e99f6534683`). Écriture
+exclusive sur `task/g0003-m2/f012-managed-authorization@a92badb` dans
+`.claude/worktrees/g0003-m2-f012-managed-generation`. La branche antérieure
+`f012-managed-generation@dbfcd05` est préservée. La tranche doit rattacher
+une décision durable à l'intention et à l'identité exactes de l'évaluation,
+après placement et admission, avec refus d'une reprise divergente et zéro
+échange HTTP. ROOT attend un témoin rouge avant l'implémentation. Preuves
+dans `.claude/evidence/g0003-m2/f012-managed-authority-nov27`. Le raccord au
+transport natif garde son propre témoin d'acceptation.
+
+Le témoin `17df9b2261f0d128170e4d421600e76ebbf0025f`, arbre
+`7afc8000d85768e0cde2b4bf7f222fc89e241775`, précharge un journal en
+mémoire et reconstruit le broker. La seule évaluation à décider est
+celle déjà journalisée. Aucun dispatch ni résolution de secret dans
+l'oracle. ROOT exécute en Docker Linux ARM64, réseau `none` :
+
+```sh
+cargo +1.94.1 test --locked --offline -p unleash-action-broker --test t_f017_regressions t_f012_015_generation_authorizes_the_existing_evaluation_after_broker_reconstruction -- --exact
+```
+
+Le marqueur terminal rend 101, avec 0 réussite, 1 échec, 0 ignoré et 34
+filtrés. L'identifiant d'évaluation diffère à l'assertion de la ligne 276.
+`/root/m3_ast_c2` corrige la reprise à partir d'un journal qui peut attester
+l'intention complète et l'Authorizing exact. ROOT vérifiera le même témoin
+et la suite de régression du broker. Le raccord de l'admission, du Store
+et de l'échange reste une validation distincte.
+
+Le correctif `043e8cb63c6d602141a822739f3fda68e2ed47e8`, arbre
+`37e658ea9e7cb450af42b8c6348e4f5bf33fc80f`, reprend l'identité d'évaluation
+attestée par le journal après comparaison de l'intention complète. La
+voie ordinaire décide et journalise son résultat. L'auteur remet le
+checkout propre et libère l'écriture. ROOT reprend le même banc et le
+même filtre sur le correctif. Bilan exact : 1 réussite, 0 échec, 0 ignoré,
+34 filtrés. La suite complète `t_f017_regressions` rend 35 réussites,
+0 échec et 0 ignoré. Les deux contrôles suivants rendent 0 :
+
+```sh
+cargo +1.94.1 fmt -p unleash-action-broker -- --check
+cargo +1.94.1 clippy --locked --offline -p unleash-action-broker --test t_f017_regressions -- -D warnings
+```
+
+`/root/m2_spec_c2` (Codex2, Sol 6.2 Max, parent `/root`) examine en
+lecture seule les trois fichiers du correctif et les préconditions de
+reprise. La revue porte sur le broker avec son journal synthétique.
+L'adaptateur du daemon et le transport réel restent ouverts.
+
+La revue indépendante accepte l'identité de l'évaluation, la décision
+ordinaire et l'absence d'effet au stade contrôlé. ROOT avance
+`task/g0003-m2/compose-dev` par `git merge --ff-only` sur le SHA testé
+`043e8cb63c6d602141a822739f3fda68e2ed47e8`, puis confirme l'identité de
+l'arbre `37e658ea9e7cb450af42b8c6348e4f5bf33fc80f`. Cette intégration
+porte sur la reprise interne. La prochaine tranche raccorde la lecture
+de l'évaluation et sa décision durable au Store du daemon.
+
+ROOT rend le checkout emprunté à `f012-managed-generation@dbfcd05` et
+vérifie la suppression de la branche intégrée
+`task/g0003-m2/f012-managed-authorization`. Les sept journaux examinés
+sont retirés après la remise de revue, soit 7 049 octets logiques. La
+recette, les SHA et les résultats ci-dessus restent la preuve synthétique.
+Le banc Docker F012 et sa source réutilisable sont affectés à ROOT pour
+la tranche daemon. Retirer cette source après son dernier contrôle.
+
+### 27 novembre — Qualification du Store AssignTask
+
+`/root/m2_standards_c2` (Codex2, Sol 6.2 Max, parent `/root`) remet la
+mutation nominale `ddf50622ffd63095fa53db908b4fef0451981dc3` depuis
+`ae6494c`. Six fichiers du Store portent la résolution de version publiée,
+les plafonds et le bundle initial. Les tests sont inchangés.
+`/root/m2_spec_c2` relit indépendamment le delta et les garanties de rejeu
+et de révocation entre préparation et transaction.
+
+Sur le banc AssignTask, les étapes de préparation et builds rendent 0.
+La compilation de `ddf5062` s'arrête avant l'exécution des tests à 101 :
+`Revision` inutilisé et `u64: FromSql` absent pour une révision SQLite.
+Le candidat `425c371c9b1d3f7823e70891afe099638acdb9fc` change le seul fichier
+`role_model_policy.rs`. Il lit un `i64` et convertit vers `Revision` avec
+le refus typé sur révision invalide. ROOT resynchronise la source `assign`,
+réutilise le renderer et l'hôte construits dont les entrées sont
+inchangées, et relance `cargo +1.94.1 test --locked --offline -p unleash-daemon --lib start_assignment_tests::`.
+Preuves dans `.claude/evidence/g0003-m2/assign-policy-20261125`.
+
+Sur `425c371`, le filtre exécute les 14 cas. Bilan : 12 réussites, 2 échecs,
+0 ignoré et 41 filtrés, terminal 101. La version V1 épinglée malgré V2,
+l'intersection des plafonds du bundle produit et le refus d'une révocation
+avant affectation passent. Les deux écarts restants sont la commande
+`CreateAgent` issue d'un run `forbidden` et l'éligibilité d'une invocation
+déjà en file lorsque sa politique est révoquée. ROOT étend le mandat du
+même écrivain pour les deux corrections, tests inchangés. Le lecteur
+d'admission est partagé par la transaction de décision et par le
+placement du probe. Le seul raccord de configuration nécessaire dans
+les deux appelants du placement est coordonné avec l'écrivain F012.
+
+`/root/m2_spec_c2` rend HOLD sur la validation commune du bundle
+préexistant. Les plafonds workflow et nœud ainsi que l'intersection des
+capacités et des replis doivent s'appliquer aux deux parcours de
+validation du bundle. La revue confirme le rejeu avant préparation et le
+refus d'une nouvelle affectation après révocation dans le writer. La
+qualification de la perte effective de la réponse et de la révocation
+entre transactions reste ouverte.
+
+`995caff0ab16ef3ce08b7ead9970b0d17c60ca52` réutilise le refus de modèle
+du plan engagé au niveau de la préparation et du writer des deux
+commandes. `46b4a3bff68d3603b59ce3927c3408de500cb11d` retire de la
+projection et du snapshot transactionnel les candidats liés à une
+politique devenue indisponible. L'invocation en file reste consultable
+et aucune tentative n'est créée dans la fixture. Sur ce SHA exact,
+le filtre daemon rend 14 réussites, 0 échec, 0 ignoré, 41 filtrés
+et terminal 0. ROOT lance les cinq suites Store (admission, invocations,
+activation, versions de politique et migrations). Le HOLD reste ouvert
+sur le bundle sélectionné. `/root/m2_standards_c2` prépare son témoin
+de contrat sur les contraintes workflow/nœud et le vérificateur restant.
+
+Les suites Store sur `46b4a3b` rendent toutes 0. Six cas de migration,
+17 d'admission, deux de mise en file, 15 d'activation et cinq de versions
+de politique, soit 45 réussites et 0 échec ou ignoré. Commande invitée :
+
+```sh
+cargo +1.94.1 test --locked --offline --no-fail-fast -p unleash-store --test t_f003_admission --test t_f003_invocation_queue --test t_f005_task_activation --test t_f012_model_policy_versions --test t_f002_005_migrations
+```
+
+`a481b232f22feec846347028925792f85991b55b` isole la règle commune du
+bundle déjà publié. Le test local vérifie les bornes nominales puis
+compare le validateur aux contraintes du workflow, du nœud et de la
+politique. ROOT observe l'échec attendu à la ligne 721 sur les six
+contraintes, 0 réussite, 1 échec, 0 ignoré, 18 filtrés et terminal 101.
+`/root/m2_standards_c2` reprend la validation en production. Le bundle
+historique et les préférences plus restrictives restent couverts.
+
+```sh
+cargo +1.94.1 test --locked --offline -p unleash-store --lib role_model_policy::tests::t_f012_002_checks_the_same_limits_and_authority_for_a_published_bundle -- --exact
+```
+
+Le candidat `256d4d746e89ed9e51c7eed6447c62b180a8a112` partage le calcul
+des contraintes entre publication et writer d'affectation. Le banc
+`9771a0bab066` Linux ARM64, réseau `none`, confirme 1 cas ciblé,
+14 tests daemon et 45 tests Store, sans échec ni ignoré. La revue
+indépendante `/root/m2_spec_c2` accepte les plafonds, capacités, replis
+et la compatibilité des rôles sans politique épinglée. Les contrôles
+restent bornés à la publication et à l'affectation. Une interruption
+pendant la préparation peut laisser un document publié sans invocation.
+
+ROOT applique le formatage du témoin. Clippy signale les noms `role` et
+`rule` sur `b66928a`. Le renommage de la variable du document du rôle
+sur `00bd44cfbec875058814f25e57b69b3526bfbc08` rend le formatage et
+`clippy --locked --offline -p unleash-store --lib -- -D warnings` verts.
+ROOT fusionne ce SHA dans la composition en
+`cea91ad64d27dbacaac80a2df4d399db55486b9e`, sans conflit. Le contrôle
+`fmt` de la composition désigne uniquement le fichier de tests daemon
+`start_assignment_tests.rs`. ROOT applique ces changements sur
+`4f8fb0209b50ab5a5a05aa720aeb6dadffc5a16d` et qualifie cet arbre
+sur le même banc, avec les tests du Store et du daemon, le témoin
+`t_f003_assign_task_ipc`, le formatage et Clippy.
+
+Sur `4f8fb02`, ROOT lit 14 réussites du filtre daemon, un rejeu du reçu
+sur le socket d'un daemon redémarré, 45 tests Store et le témoin unitaire
+des plafonds. Aucun échec ni ignoré sur ces 61 tests. Le rejeu retrouve
+le même bundle et la même invocation en file après une nouvelle époque.
+Formatage du daemon et du Store à 0. Clippy ciblé rend 0 dans les deux cas.
+
+```sh
+cargo +1.94.1 test --locked --offline -p unleash-daemon --lib start_assignment_tests::
+cargo +1.94.1 test --locked --offline -p unleash-daemon --test t_f003_assign_task_ipc
+cargo +1.94.1 clippy --locked --offline -p unleash-daemon --lib --tests -- -D warnings
+cargo +1.94.1 clippy --locked --offline -p unleash-store --lib --test t_f003_admission --test t_f003_invocation_queue --test t_f005_task_activation --test t_f012_model_policy_versions --test t_f002_005_migrations -- -D warnings
+```
+
+ROOT accepte la tranche d'affectation dans `compose-dev`. Le worker,
+la campagne de qualification M2 et la fusion canonique attendent leurs
+propres preuves. Le contrôle Clippy des deux crates avec tous leurs tests
+rend 101 sur les trois lints du fichier de test F018
+`t_f018_013_backup_request.rs`, identique à la base. ROOT les corrige
+dans le commit distinct `8692bb59c43c8c96692afcc31c4227e38ac2cbac`.
+La revue et la reprise des contrôles de sauvegarde suivent.
+
+ROOT vérifie l'ascendance de `00bd44c` dans la composition acceptée.
+Le checkout `g0003-m2-dependency-advisories` revient propre à
+`task/g0003-m2/dependency-advisories@a176e7a`. La ref
+`task/g0003-m2/assign-policy-integration` est supprimée sans force et
+son absence est vérifiée. Les cinq fichiers Store du checkout hérité
+`g0003-m2-assign-policy` restent ouverts.
+
+Sur `8692bb5`, le formatage Store et les 15 tests de
+`t_f018_013_backup_request` réussissent, sans échec ni ignoré.
+`/root/m2_standards_c2` confirme le caractère mécanique de la
+correction et la conservation des assertions. Clippy des deux crates
+avance jusqu'au témoin unitaire F003 de 101 lignes. ROOT valide chacun
+des six refus typés par une assertion dans la boucle au lieu d'une
+collecte intermédiaire, dans `b16fc376ae05a28aba2fb46ffe7e85859be4987f`.
+`/root/m2_standards_c2` confirme la conservation des deux acceptations
+et des six refus. Le changement est limité à ce témoin. ROOT reprend
+son filtre exact, le formatage et Clippy des deux crates.
+
+Le filtre (1 réussite, 0 échec, 0 ignoré), le formatage Store/daemon
+et le contrôle suivant passent sur `b16fc37` dans Docker, chacun
+avec terminal 0. Les entrées produit et les autres témoins sont
+identiques aux révisions respectives de leurs essais.
+
+```sh
+cargo +1.94.1 clippy --locked --offline -p unleash-store -p unleash-daemon --lib --tests -- -D warnings
+```
+
+La sélection précédente du seul `--lib` Store avait exclu le témoin
+unitaire de la qualification de lint. ROOT inclut cette cible de test
+lorsqu'un lot modifie un module sous `cfg(test)`.
+Les 33 journaux de ces essais acceptés et révisions remplacées sont
+retirés après le dernier lecteur, soit 47 508 octets logiques.
+Le banc M2 et le cache Cargo partagé restent utiles à la composition.
+
+### 27 novembre — Décision F012 dans le daemon
+
+ROOT réutilise le checkout `.claude/worktrees/g0003-m2-f012-managed-generation`
+pour `task/g0003-m2/f012-daemon-decision@043e8cb` et conserve
+`task/g0003-m2/f012-managed-generation@dbfcd05`. `/root/m3_ast_c2`
+(Codex2, Sol 6.2 Max, parent `/root`) écrit le témoin du probe déjà admis
+qui doit journaliser une seule décision sur les identités initiales.
+La fixture Store prépare l'attestation et sa réservation. Le test compare
+le registre du broker et le flux d'événements sur une base jetable sans
+démarrer de fournisseur ni de connexion réseau. Le transport a sa propre
+tranche. ROOT vérifiera le rouge avant le changement de production.
+
+Le banc Linux ARM64 `5064d9fcad9a`, réseau `none`, réutilise
+`/work/src-gen-auth-nov27@043e8cb`. Les deux commandes de préparation
+`pnpm --dir apps/gui-renderer install --frozen-lockfile --offline --store-dir /opt/pnpm-store`
+et `pnpm --dir apps/gui-renderer run build` rendent 0.
+Preuves dans `.claude/evidence/g0003-m2/f012-daemon-decision-nov28`.
+
+Le témoin `948d03b12cd215bd0d2768f44fad00eb8d2c518d` compile. Il s'arrête
+avant la décision sur une lecture bloquante du writer sous Tokio, puis
+la fermeture de la fixture produit SIGABRT. Le correctif de test
+`276e06f22719714f677c08fed00608fd261d9e75` laisse les opérations synchrones
+et la fermeture du Store hors de Tokio et garde les deux appels async
+dans `Runtime::block_on`. Les assertions et le stub sont inchangés. ROOT
+exécute le même filtre, sur le SHA corrigé :
+
+```sh
+cargo +1.94.1 test --locked --offline -p unleash-daemon --lib provider_probe_generation_service::tests::t_f012_015_admitted_generation_authorizes_the_original_sqlite_evaluation -- --exact
+```
+
+Sur `276e06f`, le filtre exécute un cas et s'arrête à l'attestation de
+la fixture, avant la décision. Le Store compare l'identité de démarrage
+inscrite dans son état durable. `50149d32e75194f3b3b4a72be8140995a7ea4d9b`
+reprend cette valeur comme la fixture Store existante, avec oracles
+inchangés. ROOT obtient le rouge métier à la ligne 69 après l'admission :
+`Authorizing` face à `Authorized`. Terminal 101, 0 réussite, 1 échec,
+0 ignoré et 50 filtrés. `/root/m3_ast_c2` raccorde la décision normale
+du broker au writer SQLite, avec revalidation de l'admission et du
+placement. La mise en service du parcours normal attend l'exécuteur
+du dispatch unique afin de garder la gestion de la réservation cohérente.
+
+Sur `c9be01c80a8f3c5e92c953460dc29353ff7b41f0`, le même filtre
+réussit, terminal 0, 1 réussite, 0 échec, 0 ignoré et 50 filtrés.
+Le témoin observe `Authorized` et un événement pour l'évaluation d'origine.
+`/root/m2_standards_c2` confirme par lecture que la projection et le writer
+comparent dans leur transaction la politique relue au digest d'origine
+qui couvre `guard_config`. Ce parcours local compile sous `cfg(test)`.
+La divergence concurrente de politique et le raccord au transport
+restent non vérifiés.
+
+ROOT renouvelle le mandat exclusif de `/root/m3_ast_c2`, même branche
+et même checkout, pour le premier témoin du dispatch. Le test doit relier
+l'appel à un exécuteur de fixture sans I/O au marqueur durable déjà
+présent pour le même `dispatch_id`. Écriture limitée à
+`provider_probe_generation_service/{tests.rs,decision.rs}`.
+ROOT exécute d'abord le témoin dans le même banc, sans fournisseur ni
+réseau, avant toute modification du raccord d'exécution.
+
+```sh
+cargo +1.94.1 test --locked --offline -p unleash-daemon --lib provider_probe_generation_service::tests::t_f012_015_authorized_generation_commits_a_single_dispatch_before_executor -- --exact
+```
+
+Le témoin seul `e47aded2c2c49424df9b1f29f8197e911591f22d` s'exécute en
+Docker après le passage `Authorized`. La phase Dispatch n'est pas
+engagée par le journal actuel. L'assertion à la ligne 129 voit 0 appel de
+l'exécuteur pour 1 attendu. Terminal 101, un échec, 0 ignoré, 51 filtrés.
+ROOT affecte à `/root/m3_ast_c2` le raccord du journal au port de dispatch
+du writer, avec conservation du permis jusqu'à l'exécuteur. Le même témoin
+doit observer le marqueur et l'évaluation d'origine avant tout transport.
+
+Le candidat `7f7dfc005922294cbe55b27c6b214827a3dbf14a` donne une
+réussite au filtre dispatch et une au filtre décision, deux terminaux 0,
+aucun échec ni ignoré et 51 filtrés à chaque exécution. L'exécuteur
+en mémoire observe le marqueur du même dispatch avant son appel.
+`/root/m2_standards_c2` confirme la corrélation de l'admission, de la
+décision et du transport avec l'acquittement du writer. `fmt` rend 1
+sur `decision.rs`, `tests.rs` et `authorizing.rs`. L'auteur reprend
+uniquement ce formatage. La consommation du permis par le transport,
+le résultat observé et la libération de la réservation restent à
+raccorder et éprouver avant l'appel normal du service.
+
+Sur `b834aa98313a5cca4b50fdb1db6a4858cedcd485`, le formatage et
+Clippy Store bibliothèque passent. Les deux témoins daemon passent
+ensemble avec terminal 0, 2 réussites, 0 échec, 0 ignoré et 50 filtrés.
+Clippy daemon avec sa cible de test rend 101 sur le seul helper
+`recorded_service` de 119 lignes. ROOT demande à l'auteur d'isoler une
+étape de la fixture sans changer les assertions ni le produit.
+
+`31c137d7c3964a974ccf7a036978074ff1da123c` extrait la construction de
+l'attestation de fixture. La revue de `/root/m2_standards_c2` confirme
+le même ordre et les mêmes valeurs. Le banc `5064d9fcad9a` confirme
+2 réussites, 0 échec, 0 ignoré et 50 filtrés, formatage et Clippy à 0.
+
+```sh
+cargo +1.94.1 test --locked --offline -p unleash-daemon --lib provider_probe_generation_service::tests::
+cargo +1.94.1 fmt -p unleash-daemon -p unleash-store -- --check
+cargo +1.94.1 clippy --locked --offline -p unleash-daemon --lib --tests -- -D warnings
+```
+
+ROOT accepte le passage de la décision au marqueur avant l'exécuteur
+de fixture. La branche reste active pour le raccord produit.
+`/root/m3_ast_c2` prépare en lecture seule le chemin de consommation du
+permis, d'observation et de terminaison. Le lancement ordinaire attend
+ces étapes et le contrôle du pair natif.
+
+La lecture de `31c137d` repère deux travaux compatibles. Le routeur
+Ollama doit réutiliser son échange avec le même broker et le permis
+pris une fois, en gardant le digest du corps distinct de l'empreinte
+native déjà vérifiée par SQLite. Le writer de disposition génération
+doit engager la fin et restituer les ressources après observation.
+Le port actuel écrit le fait et le reçu, et conserve la réservation.
+La disposition Connect et Inventory ne couvre pas la génération.
+Le prochain témoin local utilise l'exécuteur en mémoire et relie
+le résultat, le marqueur, le profil et la libération. Le transport
+natif et les issues inconnues ont leurs propres critères d'acceptation.
+
+ROOT poursuit les deux travaux dans des checkouts existants, chacun
+avec un seul écrivain. Les deux agents sont sur Codex2 Sol 6.2 Max,
+parent `/root`. Les essais restent dans Docker Linux ARM64, réseau
+`none`, avec duplex en mémoire ou SQLite de fixture.
+
+- `/root/m3_ast_c2` poursuit `task/g0003-m2/f012-daemon-decision` dans
+  `.claude/worktrees/g0003-m2-f012-managed-generation`. Le témoin seul
+  `1ad3455032acb043787636a2dc77c5676fe7683c`, issu de `31c137d`, exige
+  un seul transfert du corps admis, un seul dispatch et un fait natif
+  lié au reçu. ROOT exécute le filtre suivant. Preuves dans
+  `.claude/evidence/g0003-m2/f012-managed-executor`.
+  `cargo +1.94.1 test --locked --offline -p unleash-model-router --lib t_f012_015_managed_probe_transfers_the_admitted_body_once`
+- `/root/m2_standards_c2` possède le témoin Store dans
+  `tests/support/provider_probe_generation_placement/outcome.rs`, sur
+  `task/g0003-m2/f012-generation-completion@31c137d`, checkout
+  `.claude/worktrees/g0003-m2-dependency-advisories`. Il doit prouver la
+  fin de la même génération, la restitution de son lease et de sa
+  réservation, puis le rejeu sans second effet. ROOT garde le filtre
+  Docker et consigne les résultats dans ce journal après acceptation.
+  `cargo +1.94.1 test --locked --offline -p unleash-store --test t_f012_profile_versions t_f012_015_managed_generation_success_releases_its_execution_once`
+
+ROOT maintient `task/g0003-m2/f012-managed-generation@dbfcd05` et
+`task/g0003-m2/dependency-advisories@a176e7a` pour le retour des
+checkouts après acceptation, intégration et libération des bancs.
+
+Le filtre routeur sur `1ad3455` atteint la ligne 353 avec
+`Some(InvalidRequest)`. Le broker a autorisé le probe de fixture,
+mais le chemin Ollama générique refuse son verbe et le digest du corps.
+Une exécution, un échec, 0 ignoré, 94 filtrés, terminal 101. ROOT
+confie la passe verte à `/root/m3_ast_c2` dans les seuls modules
+`ollama_transport.rs` et `ollama_transport_tests.rs`. Le raccord doit
+conserver la même évaluation du broker et transmettre le corps une
+fois par le port existant. Le writer de disposition et le lancement
+ordinaire du daemon gardent leurs propres témoins.
+
+Le témoin Store `7757ca3c566172928c522b2c5aad2e5ded1d3434` exécute
+le filtre annoncé sur le banc `9771a0bab066`. La source `gen-complete`
+est initialisée par `bench.sh source`. Le premier `resync` avait rendu
+3 car ce nom de source était absent et aucun Rust n’avait tourné.
+Le filtre atteint la ligne 327 après le succès natif. Le probe reste
+`admitted` à la révision 4, avec bail et réservation `held`, alors
+qu’il doit passer à `ended`, révision 5, et restituer les deux
+ressources. Une exécution, un échec, 0 ignoré, 42 filtrés, terminal 101.
+ROOT confie le correctif à `/root/m2_standards_c2` dans le même
+checkout. Le premier succès engage la disposition dans la transaction
+d’observation. Le rejeu et l’issue inconnue gardent leurs invariants.
+
+`/root/m3_ast_c2` remet `d51718160324a27bdc47fbe9b37580dcc625ceb4`.
+La route F012 remet une fois action, dispatch et digest natif au
+callback typé, après le marqueur existant, puis réutilise l’échange
+Ollama. Store et `start()` restent hors du delta. ROOT vérifie le
+filtre, le routeur complet, le formatage et Clippy sur ce SHA.
+
+Sur `d517181`, le filtre passe (1 réussite, 94 filtrés) et le
+routeur complet passe 95 cas, sans échec ni ignoré. Rustfmt rend 1
+pour trois dispositions du nouveau témoin. Clippy strict rend 101
+pour le paramètre de fixture `Freshness`. Sur
+`ed705f3c52c8c275f57a780edbed1ed3aa49ca42`, les trois dispositions
+sont reprises et `Freshness` reste transmis par valeur avec `Copy`.
+95 cas passent de nouveau et Rustfmt rend 0. Clippy relève la longueur
+du témoin de fixture (109 lignes, limite 100), seul diagnostic sur
+ce SHA. ROOT affecte l’extraction d’une étape de fixture au même
+agent, avec maintien de l’oracle et du produit.
+
+`6e921d874a535aee3a034a5f40f89a88a9b1ec0b` extrait le serveur
+duplex de fixture. La suite compte 95 réussites, 0 échec et
+0 ignoré sur ce SHA. Le passage ciblé dans la suite transmet le
+corps admis une seule fois. Formatage et Clippy strict rendent 0.
+
+```sh
+cargo +1.94.1 fmt -p unleash-model-router -- --check
+cargo +1.94.1 clippy --locked --offline -p unleash-model-router --all-targets -- -D warnings
+cargo +1.94.1 test --locked --offline -p unleash-model-router
+```
+
+`/root/m2_standards_c2` remet le candidat Store `4f26b78` sur le
+témoin `7757ca3`. Il lie le permis à l’admission originale et
+réutilise la disposition de Connect et Inventory dans la transaction
+du premier succès. ROOT exécute `t_f012_profile_versions`,
+`t_f012_connect_store` et `t_f012_inventory_store` sur le banc Store.
+`/root/m3_ast_c2` relit le delta Store et `/root/m2_standards_c2`
+relit le delta routeur et les preuves. À la composition, il faudra
+attacher le permis au callback du daemon et vérifier l’observation
+et la restitution sur le même parcours.
+
+Dans le banc `9771a0bab066`, sur `4f26b78ea3ef62b0c9b0c4f55bc953af0b040103`,
+46 cas Connect, 9 Inventory et 43 Profil passent, zéro échec et zéro
+ignoré. Le cas de restitution issu de `7757ca3` valide la révision
+terminale, le bail, la réservation et le rejeu au même curseur.
+Clippy ciblé rend 0. Rustfmt rend 1 avec quatre corrections de
+présentation dans `provider_probe_generation/dispatch.rs`.
+ROOT les confie à l’auteur sans modification des tests ou du produit.
+La contre-revue du routeur sur `6e921d8` accepte le delta, le témoin
+duplex et les résultats de Docker.
+
+```sh
+cargo +1.94.1 test --locked --offline -p unleash-store --no-fail-fast --test t_f012_profile_versions --test t_f012_connect_store --test t_f012_inventory_store
+cargo +1.94.1 fmt -p unleash-store -- --check
+cargo +1.94.1 clippy --locked --offline -p unleash-store --lib --test t_f012_profile_versions --test t_f012_connect_store --test t_f012_inventory_store -- -D warnings
+```
+
+`7404a00bd3f6ba0d7084738b4cd22a5808d5e678` reprend exactement
+les quatre corrections de présentation. `/root/m3_ast_c2` confirme
+la transaction de disposition, le rattachement à l’admission et
+la conservation des chemins Connect et Inventory. Sa revue relève
+que l’ordre fait natif puis reçu du broker manque à la garde de
+génération lorsque l’horloge est fiable. ROOT garde le lot Store
+ouvert. `/root/m2_standards_c2` porte le témoin seul
+`t_f012_015_managed_generation_completion_requires_fact_before_receipt`
+dans le même checkout. La fixture SQLite doit vérifier le refus
+quand le fait suit son reçu, l’absence d’observation et le maintien
+du probe, du bail et de la réservation. ROOT exécute le filtre dans
+le banc Store avant le changement de production.
+
+Sur `2450bac707e049ebc5375095c7e60063a94efa77`, le filtre
+`t_f012_015_managed_generation_completion_requires_fact_before_receipt`
+de `t_f012_profile_versions` s’exécute dans `9771a0bab066`. Il attend
+`EvidenceUnavailable` et reçoit `BrokerPhaseCommit` à la ligne 396.
+Terminal 101, 1 échec, 0 ignoré et 43 filtrés. `/root/m2_standards_c2`
+reprend la borne du fait sur horloge fiable dans
+`crates/unleash-store/src/provider_probe_generation/dispatch.rs`.
+Le candidat `3da2ae3` distingue le premier succès du rejeu avant
+la disposition des ressources. ROOT exécute les trois suites, Rustfmt
+et Clippy sur ce SHA.
+
+En parallèle, ROOT renouvelle le mandat de `/root/m3_ast_c2` sur
+`task/g0003-m2/f012-daemon-decision@6e921d8`, dans
+`.claude/worktrees/g0003-m2-f012-managed-generation`. Codex2, Sol 6.2 Max,
+parent `/root`. Seul le fichier `provider_probe_generation_service/tests.rs`
+peut changer pour le témoin suivant. Avec le broker et SQLite de fixture,
+l’exécuteur mémoire produit une observation typée pour le dispatch
+engagé. L’oracle attend l’état `ObservedSuccess` et une observation
+unique liée au même dispatch. Aucun fournisseur ni réseau.
+
+```sh
+cargo +1.94.1 test --locked --offline -p unleash-daemon --lib provider_probe_generation_service::tests::t_f012_015_managed_generation_persists_the_exact_native_observation -- --exact
+```
+
+ROOT vérifie le premier résultat dans `5064d9fcad9a` et conserve les
+preuves dans `.claude/evidence/g0003-m2/f012-daemon-decision-nov28`.
+Le témoin doit atteindre le journal avant le raccord de l’observation.
+Le Store et le daemon sont composés après leurs remises et preuves.
+
+`3da2ae3` passe les 99 cas (46 Connect, 9 Inventory et 44 Profil)
+et Clippy. Rustfmt demande une seule mise en forme, portée en
+`7bcc3d47bd40ff8233db621df87f6255552aa6c1`. Sur ce SHA, mêmes 99
+réussites, zéro échec, zéro ignoré, formatage et Clippy à 0. Le filtre
+de chronologie prévu valide le refus atomique et le maintien des
+ressources. `/root/m2_spec_c2` accepte la garde dans la même transaction
+et l’oracle. L’issue inconnue conserve les ressources et le rejeu
+restitue le curseur durable sans seconde disposition.
+
+Le témoin daemon seul `5d26e6526ee07aa4714b4d481933bf0b1cad7229`
+compile puis atteint la ligne 190 au bout de 202,42 s. Le handle
+répond d’abord encore actif après l’avertissement de durée. La
+lecture ultérieure du même handle donne le terminal 101, 1 échec,
+0 ignoré et 52 filtrés. SQLite reste `Dispatching` au lieu de
+`ObservedSuccess`; le broker signale l’issue inconnue du journal.
+Ce témoin justifie le raccord de l’observation, et sa durée
+reste à expliquer. Aucun autre essai ni fournisseur n’a été démarré
+pour ce contrôle.
+
+ROOT compose les deux remises sur `task/g0003-m2/f012-daemon-decision@9be8fe35e0665e85a405f43d7df712f723c233b0`.
+La fusion garde les octets Store et Cargo de `7bcc3d4` et les octets
+daemon/routeur de `5d26e65`. `git diff --check` passe. Cette
+composition de travail précède la fusion sur la branche M2.
+`/root/m3_ast_c2` reprend le checkout de composition et possède
+seul les modules daemon du journal et du témoin. Le même broker doit
+appliquer le reçu réel avec le permis consommé une seule fois et
+le fait associé. Le Store engage la disposition après l’observation.
+Le premier passage reste une fixture SQLite avec exécuteur mémoire.
+Les cas d’issue inconnue et le lancement normal sont à qualifier
+avant mise en service.
+
+La branche Store `task/g0003-m2/f012-generation-completion` est retirée
+après vérification de son ascendance dans la composition et de son
+absence. Le checkout revient propre sur
+`task/g0003-m2/dependency-advisories@a176e7a`, conservé pour son usage
+d’origine. Les journaux du daemon restent utilisés pour le raccord.
+Les 17 journaux Store acceptés sont retirés après leur dernière
+relecture, soit 42 815 octets logiques. Le banc et le cache partagé
+restent disponibles pour qualifier le parcours composé.
+
+### 27 novembre — Raccord du journal de génération vérifié
+
+`/root/m3_ast_c2` remet `e802cefbba30cf0f903b574d09886e07ddbc0393`
+sur `task/g0003-m2/f012-daemon-decision`. Les cinq corrections de
+formatage suivent `6888073`, dont les trois tests et Clippy étaient
+déjà verts. Le nouveau SHA garde le renderer et son verrou inchangés.
+ROOT transfère ce SHA sur `5064d9fcad9a` (Linux ARM64, réseau `none`)
+et réutilise le build renderer de cette source. Les trois terminaux
+rendent 0. La suite daemon compte trois réussites, zéro échec, zéro
+ignoré, 50 filtrés. Le nouveau cas observe dans SQLite le fait natif
+et le reçu du même dispatch avec la réservation correspondante.
+
+```sh
+cargo +1.94.1 fmt -p unleash-daemon -- --check
+cargo +1.94.1 test --locked --offline -p unleash-daemon --lib provider_probe_generation_service::tests::
+cargo +1.94.1 clippy --locked --offline -p unleash-daemon --lib --tests -- -D warnings
+```
+
+Les sorties sont conservées dans `f012-daemon-decision-nov28`.
+La preuve couvre une fixture SQLite avec exécuteur mémoire. Une revue
+indépendante reste ouverte. Le chemin normal de lancement attend son
+raccord et sa validation sur socket. ROOT charge `/root/m3_ast_c2` de
+situer ce raccord en lecture seule sur `e802cef`.
+
+En parallèle, ROOT reprend le checkout propre
+`.claude/worktrees/g0003-m2-dependency-advisories` pour
+`task/g0003-m2/f012-generation-unknown@9be8fe3`. La branche d’origine
+`dependency-advisories@a176e7a` est conservée. `/root/m2_standards_c2`
+(Codex2, Sol 6.2 Max, parent `/root`) écrit uniquement le témoin
+`t_f012_015_managed_generation_unknown_with_reason_keeps_the_lease`
+dans `crates/unleash-store/tests/support/provider_probe_generation_placement/outcome.rs`.
+Le reçu d’issue inconnue avec motif fixe doit persister une seule
+fois, sans résultat projeté ni restitution de capacité. ROOT doit
+observer le refus du motif actuel avant toute correction. Preuves
+dans `.claude/evidence/g0003-m2/f012-generation-unknown`.
+
+`/root/m2_spec_c2` donne GO pour l’engagement de la fixture SQLite
+sur `e802cef`. La revue confirme l’association action, dispatch et
+digest, le permis utilisé une seule fois, l’échéance et l’ordre
+d’engagement avant acquittement. `/root/m3_ast_c2` identifie le
+premier raccord au retour d’`adopt_placement_if_ready` dans `start`.
+La suite normale doit conserver l’identité du lancement, demander
+l’admission et relire le résultat du même dispatch. La restauration
+des placements déjà enregistrés et l’issue inconnue côté daemon
+restent à éprouver avant activation du parcours.
+
+`/root/m2_standards_c2` remet le témoin seul `b38e6484b9ca424e66bf3f6de0eaae97d14a8733`.
+Le filtre court avec `--exact` sélectionne zéro cas. ROOT corrige la
+sélection sur ce même SHA. Dans `9771a0bab066` (Linux ARM64, réseau
+`none`), le cas exact lu dans la sortie échoue sur
+`EvidenceUnavailable` pour une observation de génération divergente.
+Terminal 101, un échec, zéro ignoré, 44 filtrés.
+
+```sh
+cargo +1.94.1 test --locked --offline -p unleash-store --test t_f012_profile_versions t_f012_015_managed_generation_unknown_with_reason_keeps_the_lease
+```
+
+`/root/m2_standards_c2` reprend la garde du motif sur ce checkout.
+Le correctif doit accepter le reçu du broker pour `OutcomeUnknown`
+et conserver toutes les gardes de provenance et de ressources.
+
+Le correctif d’une ligne `e82d5e86746cbe26f0c8e9e698c2f776f502623c`
+passe les 46 cas Connect, 9 Inventory et 45 Profils, zéro échec ni
+ignoré. Le formatage et Clippy Store passent. Le test ajouté relit
+le reçu exact, le même motif et les ressources encore réservées,
+puis retrouve le même curseur sur rejeu. Aucun résultat de génération
+n’apparaît. `/root/m3_ast_c2` accepte indépendamment le delta et ses
+preuves. ROOT compose sur `task/g0003-m2/f012-daemon-decision@87d0260f39ce31f45437da6401780edd5f57b8f3`.
+Les octets Store et Cargo sont ceux de `e82d5e8`. Le daemon, le
+routeur et Cargo sont identiques à `e802cef`. Le contrôle du diff
+passe. La vérification de `87d0260` dans `5064d9fcad9a`, Linux ARM64
+réseau `none`, rend quatre terminaux à 0. La fixture daemon passe
+ses trois tests (zéro échec, zéro ignoré, 50 filtrés). Le Store
+repasse le cas exact de l’issue inconnue (zéro échec, zéro ignoré,
+44 filtrés). Les limites restent la liaison au lancement normal, la
+transmission du reçu inconnu par le daemon et le parcours sur socket.
+
+```sh
+cargo +1.94.1 fmt -p unleash-daemon -p unleash-store -- --check
+cargo +1.94.1 test --locked --offline -p unleash-daemon --lib provider_probe_generation_service::tests::
+cargo +1.94.1 test --locked --offline -p unleash-store --test t_f012_profile_versions generation_placement::outcome::t_f012_015_managed_generation_unknown_with_reason_keeps_the_lease -- --exact
+cargo +1.94.1 clippy --locked --offline -p unleash-daemon --lib --tests -- -D warnings
+```
+
+Le premier essai `e82d5e8`, accepté par ROOT et `/root/m3_ast_c2`,
+exécute les trois binaires `t_f012_connect_store`,
+`t_f012_inventory_store`, `t_f012_profile_versions`, puis `cargo fmt -p
+unleash-store -- --check` et Clippy strict sur la bibliothèque et ces
+trois tests. Les journaux du sous-lot peuvent partir après remise du
+checkout. La composition reste active pour le raccord suivant.
+
+Le retrait de `task/g0003-m2/f012-generation-unknown` est vérifié
+après son intégration dans `87d0260`. Au retour sur le checkout
+`dependency-advisories@a176e7a`, Git signale un fichier suivi absent.
+ROOT compare l’index au blob `9b01d10` et restaure uniquement
+`provider_probe_generation/authorizing.rs` depuis HEAD. L’empreinte
+et l’état propre sont vérifiés. Le checkout a retrouvé sa branche
+d’origine et la branche temporaire est absente.
+Les cinq journaux du sous-lot (13 737 octets logiques) sont retirés
+après le dernier lecteur et la consignation des résultats ci-dessus.
+
+`/root/m3_ast_c2` reprend l’écriture du premier témoin de service
+`t_f012_015_staged_generation_is_admitted_and_read_back` sur
+`task/g0003-m2/f012-daemon-decision@87d0260` dans le même checkout
+de composition. Le test seul doit établir le passage du placement
+à l’admission et la relecture du reçu exact, avec un exécuteur
+mémoire et SQLite. ROOT garde l’essai Docker hors réseau et
+l’intégration après le raccord du service.
+
+### 27 novembre — Du placement à l’admission F012
+
+`/root/m3_ast_c2` remet le témoin seul en
+`91304ff3efe6956daddb7ef70d8d98bd4292daf6`. Sur ce SHA, le banc
+`5064d9fcad9a`, Linux ARM64 et réseau `none`, rend E0425 à
+`tests.rs:271` sur `continue_staged_generation`, terminal 101.
+Le compilateur s’arrête avant l’exécution d’un cas. L’oracle attend
+un fait corrélé, une seule observation et la réservation libérée.
+
+Le même agent livre la continuation sur
+`cc325152b0b679db362e61139fc668fb0d1362ea`. La décision d’admission
+reprend le placement exact. Le transport de fixture utilise le broker,
+la décision et le fence de l’intention d’origine. Dans Docker, les
+quatre cas daemon réussissent, zéro échec ni ignoré, 50 filtrés. Le
+nouveau cas relit `generation_observed` et constate la libération après
+engagement. Rustfmt relève six hunks. Clippy s’arrête sur l’utilisation
+du binding `_directory` dans le témoin, terminal 101.
+`/root/m2_standards_c2` relit le raccord en lecture seule. La
+transmission d’un reçu inconnu au Store et le raccord à `start()`
+restent à tester. Preuves `.claude/evidence/g0003-m2/f012-service-path`.
+
+`/root/m3_ast_c2` applique les six corrections Rustfmt et renomme le
+binding dans `ea7dc243544acb850124dd02e4873123d761fc87`. ROOT contrôle
+ce SHA sur le banc existant, tandis que le même agent écrit le témoin
+suivant dans `provider_probe_generation_service/tests.rs`. Il réutilise
+le transport mémoire et vérifie le reçu d’issue inconnue, la
+réservation active, l’absence d’observation de réponse et le nombre
+de dispatchs. Le raccord de production constitue une étape suivante.
+
+ROOT vérifie `ea7dc243544acb850124dd02e4873123d761fc87` sur `5064d9fcad9a`.
+La revue statique du raccord sur `cc32515` est applicable après les
+seuls changements de formatage et de nom. Les trois terminaux valent 0.
+
+```sh
+cargo +1.94.1 fmt -p unleash-daemon -- --check
+cargo +1.94.1 test --locked --offline -p unleash-daemon --lib provider_probe_generation_service::tests::
+cargo +1.94.1 clippy --locked --offline -p unleash-daemon --lib --tests -- -D warnings
+```
+
+Quatre cas passent, zéro échec ni ignoré, 50 filtrés. Le résultat du
+témoin reste celui du transport mémoire. Le témoin d’issue inconnue
+sera qualifié sur le même banc et la publication IPC reste ouverte.
+
+`23d684ab9a63a7479c21b9636335176a20090470` ajoute seulement le cas
+d’issue inconnue. Le double de fournisseur réclame le même permis et
+renvoie `ollama_chat_outcome_unknown`. L’oracle relit le reçu, l’action
+et l’évaluation exacts, constate un seul dispatch, le bail et la
+réservation retenus et l’absence de réponse projetée. ROOT observe
+le premier résultat dans Docker avec le filtre exact
+`provider_probe_generation_service::tests::t_f012_015_staged_generation_retains_unknown_receipt_and_reservation`.
+
+Dans le banc `5064d9fcad9a` sur `23d684a`, le témoin s’exécute et
+échoue à `tests.rs:375`. La projection laisse l’action `Dispatching`
+et le broker rend `Observation journal commit uncertain; retain exact entry`.
+Le test attend `OutcomeUnknown`. Un échec, zéro réussite ni ignoré,
+54 filtrés, terminal 101. ROOT confie à `/root/m3_ast_c2` le raccord
+de `provider_probe_generation_service/decision.rs`. Le reçu inconnu
+et son motif fermé rejoignent le même permis avec fait natif absent.
+Le succès continue à exiger un fait natif. La projection commune et
+le témoin restent les entrées de référence. Le port `start()` suivra.
+
+`b07e06976254ab29d1ba10dbf75596070edc3182` passe l’oracle d’état
+SQLite du nouveau cas. Ce cas échoue ensuite sur `execution.receipt?`.
+Le broker confirme par `Err(OutcomeUnknown)` le motif fermé après le
+commit, conformément à `broker.rs:3047`. La campagne donne 4 réussites,
+1 échec, zéro ignoré, terminal 101. Rustfmt signale cinq ajustements.
+Clippy signale le wildcard de `BrokerPhase::Authorizing`.
+`/root/m3_ast_c2` conserve le premier oracle et vérifie séparément le
+retour du broker et le reçu durable. La rétention après fait mis en
+attente et expiration avant retour reste un point à qualifier lors du
+raccord du transport réel. La validation complète de ce cas est ouverte.
+
+ROOT exécute les mêmes commandes daemon sur
+`27015d52088717393492d2ff1612df89e878a1bb`. Le banc Linux ARM64
+`5064d9fcad9a` rend cinq réussites, zéro échec ni ignoré, 50 filtrés.
+Rustfmt et Clippy strict sont verts. L’erreur de tentative est vérifiée
+avant la relecture du reçu corrélé au dispatch unique. Le profil ne
+projette aucune réponse et le bail et la réservation restent actifs.
+La réfutation précédente demeure reproduite par `23d684a`. ROOT confie
+à `/root/m3_ast_c2` le témoin suivant dans le même checkout. Le point
+de raccord à `start()` doit couvrir placement en attente, drain et
+placement exact. Aucun appel fournisseur réel dans ces essais.
+
+`e6f23abe851d5a8122a7d48b4a86915c20cd028f` fixe le témoin de
+`continue_after_placement` seul. Aucun appel en attente ou après le
+signal de drain. Avec la preuve exacte, le garde reste acquis pendant
+la consommation du transport mémoire et le résultat est relu. ROOT
+lance `t_f012_015_start_continues_only_a_ready_undrained_placement`
+dans Docker. E0425 sur le handler absent est le premier écart attendu.
+Le point de départ du témoin suit l’observation de placement. L’essai
+du `start()` complet et du listener natif relève du runner dédié.
+
+Le banc `5064d9fcad9a` sur `e6f23ab` rend les deux E0425 attendus aux
+lignes 370 et 461 de `tests.rs`, terminal 101 avant tout cas.
+Le même agent reprend le handler et relève l’intégration de `start()`,
+le transport réel, la publication ordonnée et l’expiration tardive.
+ROOT suivra les six témoins et les lints avant le raccord natif.
+
+Sur `7fd5ce970f5c81d7773d5e3e83c8b5c055eef3ca`, les trois commandes
+daemon ci-dessus reviennent à 0 dans le même banc. Six réussites,
+zéro échec ni ignoré, 50 filtrés. Le cas ajouté vérifie l’attente,
+le drain et la rétention du garde pendant la consommation du transport
+mémoire. Le handler reste réservé aux tests. L’activation par `start()`
+et les publications des phases engagées restent à réaliser.
+
+ROOT reprend le même écrivain Codex2 pour un cas distinct après la mise
+en attente d’un fait natif. Sur `be9f9b0232f7c08ddbd35132b85af048b844ced1`,
+le test exact
+`provider_probe_generation_service::tests::t_f012_015_staged_fact_retains_unknown_receipt`
+échoue à `tests.rs:523`. La fixture a préparé le fait puis signalé une
+issue inconnue. Le journal laisse l’action `Dispatching` avec
+« Observation journal commit uncertain; retain exact entry ».
+Zéro réussite ni ignoré, un échec et 56 filtrés, terminal 101.
+`/root/m3_ast_c2` corrige seulement le journal de continuation dans
+`decision.rs`. L’oracle demande le reçu inconnu durable sur le dispatch
+unique, le maintien du bail et de la réservation, et aucune réponse
+projetée. Les logs utiles restent dans `f012-service-path/` jusqu’à la
+validation du raccord.
+
+Le banc `5064d9fcad9a` rend sept réussites sur
+`4fed653e11707d75a4c930439d660f8faf0f48c8`, zéro échec ni ignoré,
+50 filtrés, terminal 0. Le journal engage le reçu inconnu sous le
+permis corrélé et préserve bail et réservation. Le fait préparé
+reste en mémoire pendant l’écriture. Aucune sortie n’est projetée.
+Rustfmt rend 1 sur deux hunks. `4a0f39c79d5c8df3dec32646d09b68ff3a2fa7fe`
+porte ces deux hunks, avec les mêmes produits et oracles.
+Rustfmt et Clippy strict reviennent à 0 sur `4a0f39c` dans
+le même banc. Les sept tests du candidat de logique restent applicables.
+
+La suite `start()` conserve le pair déjà reconnu et l’identifiant
+du placement admis. La continuation reconstruit la requête à partir
+des octets figés et vérifie son empreinte. Le diffuseur ordonné
+consomme les curseurs de préparation, admission, autorisation,
+dispatch et observation. ROOT affecte au même agent le témoin
+mémoire avec abonnement réel au bus. Une disposition avant dispatch
+et l’essai avec l’attestation macOS restent à qualifier.
+
+`1b8b9e230dead22d86474c02a5f2b33da52bd819` ajoute le témoin
+`t_f012_015_start_publishes_managed_generation_in_commit_order`.
+Le banc le compile sous le filtre exact du module service. Le terminal
+101 porte E0425 sur `run_prepared_generation`, deux E0599 sur
+`InternalEventSubscription::next_batch` et l’E0282 de typage
+consécutif à cet accesseur absent. Aucun cas exécuté. Le même auteur
+raccorde l’engagement, le placement et la publication à un travail commun.
+La fixture utilise le hub réel et un transport mémoire. Le constructeur
+du transport natif et la disposition précédant le dispatch restent ouverts.
+
+`9aa5c09ce9069a8cb8281405f4f91bb765e06fcb` partage la préparation
+et rend les curseurs du writer au diffuseur après le verrou.
+La contre-revue `/root/m4_pagination_verify_c2` accepte le raccord
+de la fixture. Le banc donne sept réussites et un échec du nouveau
+témoin avant admission, terminal 101. Le listener daté avant le
+commit d’`Authorizing` est refusé comme divergent ou expiré.
+Rustfmt relève cinq hunks, repris en `cd9f8ca`.
+`d0e89939688f0f5f11bd5f7bac45ee019f00a393` fait observer le
+listener de fixture après ce commit avec la même identité.
+ROOT rejoue les huit cas. La production utilise la préparation et
+le placement. Les étapes suivantes du témoin attendent leur raccord natif.
+
+Le banc `5064d9fcad9a`, Linux ARM64 et réseau `none`, rend huit
+réussites, zéro échec ni ignoré et 50 filtrés sur `d0e8993` pour
+`provider_probe_generation_service::tests`. Rustfmt rend 0. Clippy
+strict rend 101 sur deux lignes de fixture, `ignored_unit_patterns`
+et `default_trait_access`. ROOT rend ces deux corrections au même
+auteur, `/root/m3_ast_c2`, sur `task/g0003-m2/f012-daemon-decision`
+dans `g0003-m2-f012-managed-generation`. L’agent relève aussi le
+raccord de la continuation au transport local existant. ROOT garde
+le banc et l’acceptation. La publication ordonnée des événements
+est observée avec un transport mémoire.
+
+En parallèle, `/root/m4_pagination_verify_c2` reprend en lecture seule
+la jonction F003 entre le reçu `AssignTask` de `b16fc37` et l’admission
+de cette même invocation. La remise indique le premier raccord et le
+témoin nominal SQLite réutilisable, sans lancer de test avant recette.
+
+ROOT valide `5ddef4b1b8c22f2160716d16813a7966014fa09d` dans le même
+banc. Le seul changement reprend les deux lints de fixture. Huit tests
+portables, zéro échec ni ignoré et 50 filtrés, tous les terminaux à 0.
+
+```sh
+cargo +1.94.1 fmt -p unleash-daemon -- --check
+cargo +1.94.1 clippy --locked --offline -p unleash-daemon --lib --tests -- -D warnings
+cargo +1.94.1 test --locked --offline -p unleash-daemon --lib provider_probe_generation_service::tests
+```
+
+`/root/m3_ast_c2` écrit sur la même branche le témoin du refus certain
+du constructeur de transport, avant tout marqueur. Le refus après
+marqueur et l’issue inconnue suivent leur propre disposition. La fixture
+reste locale et l’intégration attend la connexion native et les preuves
+du parcours requis.
+
+Pour F003, le relevé confirme que l’invocation du reçu reste `Queued`
+et que le seul appel de tour suppose aujourd’hui un exécutable. L’oracle
+compare deux snapshots de la même invocation, avec zéro place avant
+le tour puis une tentative admise d’ordinal 1, une réservation et un
+événement `InvocationAdmitted` après. ROOT réutilise le checkout propre
+`g0003-m2-dependency-advisories` sur `task/g0003-m2/f003-admission-wake`
+depuis `b16fc37` pour le témoin de la frontière de tour. L’ancienne
+branche `dependency-advisories@a176e7a` reste conservée. L’écriture
+revient à `/root/m4_pagination_verify_c2`, ROOT garde le banc et le pack
+`f003-admission-wake`. La preuve produit automatique reste ouverte.
+
+`/root/m4_pagination_verify_c2` remet le témoin seul en
+`f60921138694c2da70f6d5b9da4b898321600261`. Il appelle le futur tour
+interne du daemon avant la remise au worker et compare ses deux snapshots.
+L’observation d’éligibilité est synthétique. ROOT transfère l’archive au
+banc `9771a0bab066` avec le renderer inchangé depuis `b16fc37` et lance
+`cargo +1.94.1 test --locked --offline -p unleash-daemon --lib start_assignment_tests::t_f003_005_daemon_turn_admits_the_queued_assignment -- --exact`.
+L’oracle de compilation attend le port absent, pas un résultat de runtime.
+
+Le terminal sur `f609211` rend 101. Le compilateur rapporte E0599 sur
+`run_invocation_admission_turn` et E0282 en conséquence. Aucun test
+n’est exécuté. Le même agent reprend le raccord du tour interne et du
+chemin `ManagedWorkers::schedule`, avec mêmes entrées et garde de
+drainage. L’éligibilité de production et le réveil depuis `AssignTask`
+gardent leurs preuves séparées.
+
+`/root/m4_pagination_verify_c2` livre
+`159b78d748507956f9074409dbbdb40e4daaf4cb`. Le tour du témoin et
+`ManagedWorkers::schedule` partagent le writer `commit_admission_turn`,
+avec contrôle du drainage, token et plan budgétaire. Le worker reçoit
+l’admission dans la tâche déjà suivie. `/root/m2_spec_c2` donne GO.
+
+```sh
+cargo +1.94.1 test --locked --offline -p unleash-daemon --lib start_assignment_tests::t_f003_005_daemon_turn_admits_the_queued_assignment -- --exact
+cargo +1.94.1 fmt -p unleash-daemon -- --check
+cargo +1.94.1 clippy --locked --offline -p unleash-daemon --lib --tests -- -D warnings
+```
+
+Docker `9771a0bab066`, Linux ARM64 et réseau `none`, rend 1 test réussi,
+0 échec ou ignoré, 55 filtrés et les trois terminaux à 0. Une invocation
+admise, tentative 1, un lease et une place occupée concordent avec le
+curseur d’événement. L’éligibilité est préparée par la fixture. ROOT
+avance `task/g0003-m2/compose-dev` sur `159b78d`, arbre
+`188e10e9c5394e63cc4506177952f01f6d33fcc1`. Le checkout de tâche revient
+à `dependency-advisories@a176e7a` et `f003-admission-wake` est retirée
+sans force. Le verrou du jalon reste présent. L’agent relève le futur
+producteur d’éligibilité et le réveil après `AssignTask` en lecture seule.
+
+Le relevé F003 confirme que l’observateur part des références engagées
+du bundle, de la politique et du profil exact. Un fait manquant laisse
+l’invocation en file. Le jeton de tour se relit après l’engagement de
+l’observation. ROOT réutilise `g0003-m2-dependency-advisories` sur
+`task/g0003-m2/f003-admission-observation@159b78d`. L’écriture du témoin
+seul est confiée à `/root/m4_pagination_verify_c2`. La branche initiale
+du checkout et le tour qualifié sont conservés. ROOT vérifie le filtre
+Docker avant le raccord producteur et le réveil.
+
+Dans le banc `5064d9fcad9a`, le témoin seul F012 `bcae227` atteint le
+refus certain du constructeur. Le filtre
+`provider_probe_generation_service::tests::t_f012_015_constructor_refusal_disposes_admitted_generation_without_dispatch`
+rend un échec, zéro ignoré et 58 filtrés. À la ligne 1000, la réservation
+est encore `held` au lieu de `released`. Même évaluation, zéro échange
+et zéro marqueur constatés avant cette assertion. `/root/m3_ast_c2`
+reprend le writer de disposition dans le même checkout. L’effet attendu
+est le fait terminal et la fin unique de réservation. Un refus après
+marqueur garde sa preuve et relève d’une autre transition.
+
+Le motif du témoin est un échec local du constructeur. Le contrat
+`ProviderProbeDispatchRefused` v1 ferme les motifs à `policy_changed`
+et `authorization_denied`. L’évaluation du témoin est autorisée et la
+politique est inchangée. Le port de génération exige aujourd’hui un
+marqueur pour observer la disposition. `/root/m3_ast_c2` prépare le
+contrat de preuve du refus avant envoi et son contrôle de schéma en
+préservant la lecture v1, l’autorité opaque du claim et l’absence de
+marqueur vérifiée dans le writer. Le rouge de réservation reste ouvert.
+
+Le témoin de contrat `a55594167e67df8bbc523e1cb2b544ed50d02e76`
+propose un événement distinct pour la préparation de génération.
+`cargo +1.94.1 test --locked --offline -p unleash-protocol --test test_schema_validation managed_generation_preparation_refusal_schema`
+rend dans Docker 1 réussite, 1 échec, 16 filtrés et terminal 101.
+À la ligne 1119, le schéma accepte encore un `dispatch_id` pour ce fait.
+`/root/m3_ast_c2` reprend le schéma et ses deux contrats, sans modifier
+le writer ni ajouter de motif au refus Connect v1.
+
+`7dbb1f0ff0f362b868eb8504ea49ad635ce1b817` ajoute le contrat fermé
+`ProviderProbeGenerationPreparationRefused` et ses deux références,
+avec conservation du contrat Connect v1. L’événement exige le digest
+de la requête admise et exclut tout indice de dispatch. Manifeste et
+sommes sont régénérés. La validation documentaire avec le cache Python
+du projet rend zéro erreur et zéro avertissement. ROOT vérifie les deux
+témoins du schéma en Docker. Le producteur du fait et la libération
+atomique restent à implémenter.
+
+Le filtre `managed_generation_preparation_refusal_schema` sur
+`7dbb1f0` rend 2 réussites, zéro échec ou ignoré, 16 filtrés et terminal 0
+dans Docker `5064d9fcad9a`. `/root/m3_ast_c2` prépare le témoin du
+constructeur typé dans ce même checkout. La preuve certaine attendue
+libère exactement une fois sans marqueur. L’erreur indéterminée et
+réessayable garde la réservation. Le writer et le parcours natif sont
+encore ouverts.
+
+### 27 novembre — Deux témoins de raccord M2
+
+Sur `5f9ce32840414d6aa9a5a3089dbbe13298f157d9`, le banc `5064d9fcad9a`
+Linux ARM64 sans réseau rend 101. Le compilateur signale E0432 sur
+`GenerationPreparationError` et `continue_staged_generation_with_preparation`.
+Le filtre exécute zéro cas. `/root/m3_ast_c2` reprend la disposition de
+préparation et la libération atomique dans `g0003-m2-f012-managed-generation`.
+Le témoin oppose une erreur générique à une preuve de fixture attachée à
+l’admission exacte. Les deux oracles exigent zéro échange et zéro marqueur.
+
+Sur `fd068129ac59041e17ec45d3bd463fbfd0c230fa`, le banc `9771a0bab066`
+Linux ARM64 sans réseau rend 101. E0599 pointe les trois appels du port
+`observe_invocation_admission_eligibility`. E0282 apparaît dans les
+expressions dont le type dépend du port. Le filtre exécute zéro cas.
+`/root/m4_pagination_verify_c2` reprend le raccord du profil épinglé et de
+la politique active dans `g0003-m2-dependency-advisories`. Le témoin exige
+le maintien en file quand les octets manquent ou la politique est révoquée.
+
+```sh
+cargo +1.94.1 test --locked --offline -p unleash-daemon --lib provider_probe_generation_service::tests::t_f012_015_preparation_releases_only_with_definitive_proof -- --exact
+cargo +1.94.1 test --locked --offline -p unleash-daemon --lib start_assignment_tests::t_f003_005_observes_eligibility_of_the_exact_queued_assignment -- --exact
+```
+
+Les deux auteurs reprennent leurs mêmes conversations Codex2 sous
+`/root`, chacun seul écrivain de son checkout. ROOT a transféré les
+deux sources en parallèle et sérialisé les commandes Cargo sur le cache
+commun. Les deux sorties restent disponibles jusqu’aux corrections.
+
+### 27 novembre — Premières preuves des raccords M2
+
+Sur `264b7410068a89c63216111eea5f40b55953984f`, le filtre exact F003
+ci-dessus passe dans le banc `9771a0bab066`, 1 réussite, 56 filtrés.
+Clippy strict ciblé passe. Le formatage seul rend 1, puis
+`a687a08` reproduit ses neuf modifications. La suite de ce SHA
+reste à vérifier. La revue de `/root/m3_report_cas_spec` relève
+qu’une preuve peut rester applicable après retrait d’une référence
+du profil si l’objet CAS demeure vivant. Le même auteur prépare
+le témoin de retrait après publication. Le réveil automatique reste
+conditionné à l’invalidation de cette preuve.
+
+Sur `16250ed2c9c2f8ab3fc2b3f544e0d726c031af91`, le filtre exact
+F012 passe dans `5064d9fcad9a`, 1 réussite, 58 filtrés. Le formatage
+rend 1. Clippy large relève trois occurrences sur
+`t_f018_013_backup_request.rs`, identique au parent. L’auteur
+applique les 12 changements Rustfmt dans `4f1fb07`.
+`/root/m3_report_cas_standards` confirme la disposition SQLite de
+fixture et relève que le port Store reçoit l’admission et la décision
+sans preuve du constructeur. Le candidat reste sur sa branche.
+`/root/m3_ast_c2` prépare le témoin du contrôle pur qui pourra
+produire cette preuve. L’oracle distingue refus certain avec entrées
+figées et empreinte erronée ou preuve inapplicable.
+
+### 27 novembre — Éligibilité de l’affectation sur la composition M2
+
+Sur `e753bca518401d07c557ac6f9c1a6513363ec68b`, le témoin qui retire
+la référence au profil échoue à la ligne 2152. La preuve renvoyée
+est `Some` et le compteur source reste à 83. Le test donne zéro
+réussite, un échec, 57 filtrés. Sur `965bce1e41baf187a4a03535be3d80238f0ef082`,
+le snapshot et le writer partagent le contrôle des références au
+profil et au bundle exacts et de leurs reçus dans la lignée active.
+Le témoin conserve les octets CAS, retire la seule référence du
+profil et retrouve l’invocation en file sans nouvelle tentative.
+La contre-revue `/root/m3_report_cas_spec` accepte la garde.
+
+Le banc Docker `9771a0bab066`, Linux ARM64 sans réseau, confirme
+17 cas daemon, 17 cas d’admission et 2 cas de mise en file SQLite,
+sans échec ni ignoré. Rustfmt et Clippy strict ciblé passent.
+
+```sh
+cargo +1.94.1 test --locked --offline -p unleash-daemon --lib start_assignment_tests
+cargo +1.94.1 test --locked --offline -p unleash-store --test t_f003_admission --test t_f003_invocation_queue
+cargo +1.94.1 clippy --locked --offline -p unleash-daemon -p unleash-store --lib --test t_f003_admission --test t_f003_invocation_queue -- -D warnings
+cargo +1.94.1 fmt -p unleash-daemon -p unleash-store -- --check
+```
+
+ROOT compose dans `task/g0003-m2/compose-dev@86e5ce6c70ec4560046ee7d87dabb0dcb51dbfaa`,
+avec l’arbre testé `9807f2896d6628b77ba6073c3e749d39f5688a57`.
+La branche `task/g0003-m2/f003-admission-observation` est supprimée
+et le checkout emprunté a retrouvé sa branche propre `dependency-advisories@a176e7a`.
+Le verrou du checkout de M2 garde l’intégration au jalon en attente.
+
+Le même checkout est repris depuis `86e5ce6` sur
+`task/g0003-m2/f003-live-admission`. `/root/m4_pagination_verify_c2`,
+Codex2 Sol 6.2 Max, parent `/root`, prépare le seul témoin de
+`start_assignment_tests.rs`. Après le reçu `AssignTask`, le test
+doit retrouver la preuve de la même invocation dans le Store avec
+une attente bornée. ROOT garde le rouge Docker et les gates. La
+preuve du tour automatique et celle d’un worker actif restent ouvertes.
+
+Sur `17de5fed48a00029ff3f4a65128f0a7bdc0b8cf7`, la fixture
+matérialise la politique épinglée à partir du reçu et confirme
+l’état de file. Au bout de trois secondes, le snapshot retourne
+`eligibility_evidence: None` et la révision des observations est
+0. Le banc `9771a0bab066` rend 0 réussite, 1 échec, 58 filtrés.
+Le même auteur raccorde l’observation de l’invocation durable
+après le commit IPC, avec l’activité de drainage existante.
+
+```sh
+cargo +1.94.1 test --locked --offline -p unleash-daemon --lib start_assignment_tests::t_f003_005_assignment_ipc_publishes_eligibility_for_its_queued_invocation -- --exact
+```
+
+Le transfert `b540eba6a9ea34ef1584935059826b5c8cf2417d` a
+attendu un `mkdir` en état D dans le banc d’affectation. Les
+autres préparations sont restées disponibles. Le même transfert
+s’est terminé, puis `9771a0bab066` rend 18 réussites, zéro échec
+et 41 filtrés sur `--lib start_assignment_tests`. Rustfmt crate
+et Clippy strict bibliothèque rendent 0. Spec accepte le
+déclenchement exact et le maintien du reçu. Standards constate
+qu’une observation détachée peut survivre à la limite IPC.
+L’auteur reprend la détention du permis existant jusqu’à la
+fin de l’observation pour borner cette soumission. La publication
+après `AssignTask` reste un candidat jusqu’à cette correction.
+
+Sur le témoin `9d01b11f4ef7780c360dec1d270ffb3ce4df43dc`, la
+capacité de mutations IPC est de 1. Le reçu arrive alors que
+l’observation est suspendue au point C10a de test. Le rejeu
+rend `Ok(receipt)` durant la pause en ligne 2158. Le critère
+attendu est `ResourceBusy/Backpressure`, puis le reçu initial
+après relâchement. Le banc `9771a0bab066` rend 0 réussite,
+1 échec, 59 filtrés, code 101. L’auteur partage le permis
+existant entre la réponse et le travail d’observation.
+
+```sh
+cargo +1.94.1 test --locked --offline -p unleash-daemon --lib start_assignment_tests::t_f003_005_assignment_observation_holds_its_ipc_mutation_permit -- --exact
+```
+
+### 27 novembre — Observation bornée après AssignTask
+
+`8df250571e8d0ef2d533b91a4f8c532b624a4988` partage le permis
+de mutation déjà acquis entre la réponse IPC et l’observation.
+Le permis couvre l’attente du job dans le pool bloquant. À
+saturation, la réponse `Backpressure` précède toute mutation.
+Le drainage attend la sortie des observations admises. Le
+relecteur Standards accepte la correction, avec le GO Spec
+sur les oracles inchangés.
+
+Le banc Linux ARM64 hors réseau `9771a0bab066` exécute 19 tests,
+dont l’observation après affectation et la détention du permis
+durant la pause. Zéro échec, zéro ignoré, 41 filtrés. Rustfmt
+et Clippy strict rendent 0.
+
+```sh
+cargo +1.94.1 fmt -p unleash-daemon -- --check
+cargo +1.94.1 test --locked --offline -p unleash-daemon --lib start_assignment_tests
+cargo +1.94.1 clippy --locked --offline -p unleash-daemon --lib -- -D warnings
+```
+
+Fusion sur `task/g0003-m2/compose-dev@c7ecd971db1a4df3f43322cbfb7e5d4b9b507592`,
+arbre identique au candidat `d20eebe8b88fcbf5b438814a09521d1ae2d12ae0`.
+Le verrou du checkout du jalon est toujours présent. Le tour
+automatique après observation et la qualification du worker
+restent ouverts.
+
+La branche intégrée `task/g0003-m2/f003-live-admission` est
+retirée. Le même checkout est réutilisé sur
+`task/g0003-m2/f003-observed-admission-turn@c7ecd97`.
+La branche d’origine `dependency-advisories` reste conservée.
+Les quatre journaux d’observation et de détention du permis sont
+retirés après acceptation et dernier usage, 16 247 octets.
+`/root/m4_pagination_verify_c2`, Codex2, parent `/root`, relie le
+vrai `AssignTask`, la preuve et un tour explicitement déclenché
+dans le banc. En production, il manque encore le plan de budget
+autorisé du candidat retenu et le relais suivi vers le worker.
+
+### 27 novembre — Preuve de préparation F012
+
+`2017a7f6a81403b7c5a84e5498c0727d75d3b162` compile avec E0432
+sur cinq symboles de préparation absents. Le filtre exécute zéro
+cas. `fb11cc0` donne le test vert et Clippy strict vert. Rustfmt
+rend 1. Après formatage sur `712edb6`, le test reste vert et
+Clippy relève 102 lignes dans la fixture. `/root/m3_ast_c2`
+extrait la fabrication des corps sans changer les octets ni
+les assertions. `e8b779784bbf13debee3dd34a62fcfb3438918d1` rend
+1 réussite et zéro échec, zéro ignoré dans `5064d9fcad9a`, Docker
+Linux ARM64 sans réseau. Clippy strict et Rustfmt rendent 0.
+La contre-revue `/root/m3_report_cas_standards` accepte le
+contrôle des entrées figées dans le périmètre de la fixture.
+
+```sh
+cargo +1.94.1 test --locked --offline -p unleash-protocol --test t_f012_015_ollama_preparation
+cargo +1.94.1 clippy --locked --offline -p unleash-protocol --lib --test t_f012_015_ollama_preparation -- -D warnings
+cargo +1.94.1 fmt -p unleash-protocol -- --check
+```
+
+Le corps numérique de ce témoin permet d’isoler la preuve
+`InvalidUserPrompt`. Le garde produit de `placement.rs` ne
+retourne `AdmittedOllamaChatInputs` que pour le corps généré
+avec le prompt textuel attendu. Une mutation postérieure rend
+`BindingMismatch`. La preuve de fixture ne qualifie aucune
+libération native. La branche de tâche reste en place, en
+attendant un fait certain atteignable depuis des entrées réelles.
+
+Le témoin test seul `35c6a7c7c3908c69a03ffe2fa764ad3843e844e6`
+demande au Store de refuser une preuve synthétique dont seule
+l’empreinte de requête diverge de l’admission. La réservation et
+le bail doivent rester détenus et l’action `Authorized`. Le
+banc `5064d9fcad9a` rend E0061 en ligne 687, zéro cas et terminal
+101. Le port accepte actuellement la décision seule. Le contrôle
+de placement n’est pas modifié. La revue de la couture Store/daemon
+doit conserver l’oracle de libération du test de transaction.
+
+L’auteur raccorde le port typé et étudie le déplacement de
+l’oracle positif dans un test privé du Store avec ses aides
+de fixture. Les oracles existants restent exigés. Les motifs
+productibles dans une vraie admission suivent un témoin distinct.
+
+```sh
+cargo +1.94.1 test --locked --offline -p unleash-daemon --lib provider_probe_generation_service::tests::t_f012_015_preparation_refusal_rejects_foreign_request_proof -- --exact
+```
+
+`470b1cdf9782ff444db99841ecb2d61f9f289d4d` compare l’action,
+l’évaluation, le digest de décision et celui de la requête admise.
+Le digest de la preuve fait partie de la disposition. Le test
+positif du writer est déplacé dans un module privé du Store avec
+les assertions de libération unique et de rejeu. Le daemon garde
+le refus indéterminé et le témoin d’une preuve étrangère.
+
+Dans `5064d9fcad9a`, 2 tests daemon et 45 cas de la suite de
+profils réussissent. Le test Store privé échoue à la compilation
+sur l’import `StoreError` inutilisé. Clippy lib/fixture passe et
+Rustfmt rend 1. Spec accepte le contrat. Standards confirme
+l’import. `fe9de12488aac724661c4cf9740f64447a551cc1` le retire
+et applique Rustfmt. ROOT contrôle les mêmes gates sur ce SHA.
+
+### 27 novembre — Qualification commune de F003 et F012
+
+Le terminal `f012-bind-fe9de12-gates` rend 0 dans `5064d9fcad9a`
+sur `fe9de12488aac724661c4cf9740f64447a551cc1`, Linux ARM64 hors réseau.
+Deux essais daemon de préparation, le cas de disposition privée du
+Store et 45 cas de profils passent, sans échec ni cas ignoré. Rustfmt
+et Clippy ciblés rendent 0. La disposition positive repose sur une
+preuve de fixture.
+
+ROOT compose F012 puis le témoin indépendant F003 `7158615b9e18a02995bf6ecd948598a4974f67c5`
+sur `task/g0003-m2/f012-composed-disposition@0b4e804ecebaee90d87e03b02b05589c9373dd04`,
+arbre `5809728350a436741499df7c5627e0385cd7a1dd`. La seconde fusion
+reprend exclusivement `start_assignment_tests.rs`. Le dossier de
+conception passe sur le parent `c7be3a7`, zéro erreur et zéro
+avertissement. Ses entrées sont identiques sur `0b4e804`.
+
+Le premier terminal composé rend 0 sur `0b4e804`. Les 20 tests
+`start_assignment_tests` réussissent, 51 filtrés, zéro échec et
+zéro ignoré. Le nouveau test relie `AssignTask`, preuve et jeton du
+même snapshot au tour explicite du banc. `GetInvocation` relit la
+tentative n°1 sans PID. SQLite conserve une place et un événement
+liés à la même preuve et au même curseur. Le plan est vide dans la
+fixture. Le Rustfmt de quatre crates et le Clippy strict des libs
+et de cinq cibles de tests passent. ROOT termine la suite F012
+sur le même arbre avant sa promotion dans la composition.
+
+```sh
+cargo +1.94.1 test --locked --offline -p unleash-daemon --lib start_assignment_tests -- --test-threads=2
+cargo +1.94.1 fmt -p unleash-daemon -p unleash-store -p unleash-protocol -p unleash-model-router -- --check
+cargo +1.94.1 clippy --locked --offline -p unleash-daemon -p unleash-store -p unleash-protocol -p unleash-model-router --lib --test t_f012_profile_versions --test t_f012_connect_store --test t_f012_inventory_store --test t_f012_015_ollama_preparation --test test_schema_validation -- -D warnings
+```
+
+`/root/m3_ast_c2`, parent `/root` sur Codex2, reçoit l’écriture
+du seul témoin de continuation F012 dans le checkout libéré par F003
+`.claude/worktrees/g0003-m2-dependency-advisories`, branche
+`task/g0003-m2/f012-start-continuation@0b4e804`. La première preuve
+attendue suit le même placement vers l’ordonnanceur, le broker et
+un transport mémoire. ROOT garde les sources et les reçus de la
+composition pendant les gates. Le pair natif et la reprise d’un
+placement déjà stagé gardent une validation distincte.
+
+Sur le candidat `0b2ac42a0a1bfcdb2e87437296514cf72ac69350`,
+`start` et le témoin rejoignent la même tâche attendable, qui
+conserve à ce stade l’arrêt au placement. Le banc `9771a0bab066`
+reproduit le manque à la ligne 617, après preuve durable de
+placement. L’action est `Authorizing` et le transport mémoire
+compte zéro appel au lieu d’un. Zéro réussite, un échec, 71 filtrés,
+terminal 101. ROOT rend le candidat à l’auteur pour brancher la
+continuation. L’attestation du pair natif et son raccord restent
+distincts du transport mémoire de la fixture.
+
+```sh
+cargo +1.94.1 test --locked --offline -p unleash-daemon --lib provider_probe_generation_service::tests::t_f012_015_start_hands_off_the_same_prepared_probe_once -- --exact
+```
+
+Pour F003, la contre lecture de `0b4e804` localise l’absence du
+producteur de plan par unité gagnante. Le bundle, le profil et
+la politique épinglés appuient l’éligibilité et bornent le coût
+modèle. Un plan vide doit aussi être appuyé par les effets
+autorisés du candidat retenu. Le témoin existant fournit
+explicitement le plan vide de sa fixture. Le réveil produit doit
+transmettre l’observation à une seule voie suivie, préserver le
+rejeu et garder en file une unité dont la charge reste inconnue.
+
+Le dernier terminal de composition rend 0 dans `5064d9fcad9a`
+sur `0b4e804`. Une preuve protocole de préparation et 18 schémas
+passent, puis 15 cas Ollama et le test privé de disposition.
+Le Store réussit 46 cas de connexion, 9 d’inventaire et 45 de
+profils. Dix cas de génération daemon réussissent. Les 145
+cas F012 et les 20 cas F003 donnent 165 réussites sur ce même
+arbre, aucun échec ni cas ignoré. Rustfmt, Clippy strict et le
+dossier documentaire sont verts. Le raccord natif conserve ses
+propres gates.
+
+```sh
+cargo +1.94.1 test --locked --offline -p unleash-protocol --test t_f012_015_ollama_preparation --test test_schema_validation
+cargo +1.94.1 test --locked --offline -p unleash-model-router --lib ollama
+cargo +1.94.1 test --locked --offline -p unleash-store --lib provider_probe_generation::disposition::tests
+cargo +1.94.1 test --locked --offline --no-fail-fast -p unleash-store --test t_f012_profile_versions --test t_f012_connect_store --test t_f012_inventory_store -- --test-threads=3
+cargo +1.94.1 test --locked --offline -p unleash-daemon --lib provider_probe_generation_service::tests -- --test-threads=4
+```
+
+ROOT promeut sans nouveau changement d’arbre le commit exact
+sur `task/g0003-m2/compose-dev@0b4e804ecebaee90d87e03b02b05589c9373dd04`.
+Le checkout de composition est propre. `goal/g0003-m2` reste à
+`a4b5ed0` et `dev` à `299c680`.
+
+ROOT retire le worktree de validation
+`.claude/worktrees/g0003-m2-f012-managed-generation` sans force.
+L’absence sur disque et dans Git est vérifiée. Les refs intégrées
+`f012-composed-disposition`, `f012-daemon-decision` et
+`f003-observed-admission-turn` sont supprimées. La ref historique
+`f012-managed-generation@dbfcd05` reste à réconcilier car elle n’est
+pas ancêtre de `0b4e804`. Le registre compte 20 worktrees. Les trois
+journaux F012 et de composition acceptés totalisent 34 909 octets
+logiques et sont retirés après dernier usage.
+
+La continuation distincte `a3eecfa4a45f74af2da309dab3708a189f939b33`
+rend trois tests `t_f012_015_start` verts, 69 filtrés, aucun cas
+ignoré, et Clippy strict à 0 dans le banc `9771a0bab066`. Rustfmt
+rend 1 sur trois hunks. Spec et Standards acceptent la transition
+sur transport mémoire. Le contrôleur natif transmet encore le
+placement sans la préparation liée au pair attesté. L’auteur
+applique le formatage avant les gates du module complet.
+
+`76204bda68b767382e4cb9e7eb50e0518ac16434` corrige ces trois
+hunks et conserve tous les oracles. Le banc `9771a0bab066`
+exécute 11 cas du module, 11 réussites, 61 filtrés, aucun
+échec ou ignoré. Rustfmt et Clippy strict rendent 0. ROOT
+intègre `compose-dev@c6e1c3f668f70ab30bde5f5b06ba23e587793500`,
+arbre testé `f06f1006fdf8535f0303e2668180106a94c97fd3`.
+Le chemin mémoire engage une seule observation et libère
+sa réservation. Le pair natif et la reprise après staging
+restent à raccorder.
+
+```sh
+cargo +1.94.1 fmt -p unleash-daemon -- --check
+cargo +1.94.1 test --locked --offline -p unleash-daemon --lib provider_probe_generation_service::tests -- --test-threads=4
+cargo +1.94.1 clippy --locked --offline -p unleash-daemon --lib -- -D warnings
+```
+
+Le worktree emprunté `.claude/worktrees/g0003-m2-dependency-advisories`
+est retiré sans force et absent sur disque et dans Git. La branche
+de continuation est supprimée. La ref historique `dependency-advisories`
+reste disponible. Les trois journaux de la continuation, 12 155 octets
+logiques, sont retirés après acceptation. Le registre compte 19 worktrees.
+
+La lecture du raccord natif par `/root/m3_ast_c2` repère
+`TcpListenerObservation` dans le contrôleur d’écoute. Le port suivant
+doit remettre le document Store et l’identité du pair à partir de
+cette même observation, puis vérifier l’empreinte de requête sous la
+décision admise avant le dispatch. Le premier témoin reste en fixture.
+La preuve Darwin de l’identité et du socket garde son exécution propre.
+
+### 27 novembre — Chantiers indépendants de raccord
+
+ROOT réemploie le checkout propre `.claude/worktrees/g0003-m2-green-line-f012`.
+La ref antérieure `task/g0003-m2/fix-m2-gates@cbf99d4` est préservée.
+`/root/m3_ast_c2` (Codex2, Sol 6.2 Max, parent
+`01a1eeb2-a996-7291-9f6d-1e99f6534683`) est l’écrivain exclusif de
+`provider_probe_generation_service/tests.rs` sur
+`task/g0003-m2/f012-prepared-peer`, base `c6e1c3f`. ROOT exécutera
+`cargo test --locked --offline -p unleash-daemon --lib t_f012_015_preparation_requires_the_exact_observed_peer`
+sur le banc Linux hors réseau. La fixture doit vérifier le digest nominal
+et refuser une observation discordante avant le dispatch, sur des données
+synthétiques et SQLite. Aucun service ni transport ne démarre.
+Preuves en `.claude/evidence/g0003-m2/nov27-prepared-peer/`. Remise du
+checkout après chaque phase, retrait après intégration et dernier usage.
+
+En parallèle `/root/m4_pagination_verify_c2` (Codex2, Sol 6.2 Max,
+même parent) relit seulement le plan de budget de l’invocation et ses
+sources durables sur `compose-dev@c6e1c3f` dans le checkout
+`g0003-m2-settings-policy`. ROOT conserve l’écriture. Résultat attendu
+par compte applicable et premier témoin à partir de `AssignTask`.
+Aucun test dans cette mission de lecture.
+
+Le témoin F012 `5d5d23f` a été transféré sur `5064d9fcad9a` avec
+`gen-auth-nov27`. La commande ciblée rend 101, `E0432` pour le port
+`prepare_native_generation` manquant et `E0282` en cascade.
+Le marqueur de fin figure en `nov27-prepared-peer/red.log`.
+ROOT rend le checkout au même agent pour le raccord de production.
+
+La revue F003 se termine sur `c6e1c3f`. Le bundle épingle les bornes
+de durée, appels, tokens et coût modèle. La politique à zéro appel
+laisse le coût des effets métier indéterminé. La place de pool est
+déjà réservée par le writer. Le plan issu du candidat devra porter
+les effets facturables et leurs comptes, ou une preuve durable de
+leur absence. Le réveil produit reste ouvert.
+
+Git confirme l’ascendance de `green-line@d4a8cac` et
+`fix-m2-gates@cbf99d4` dans `compose-dev@c6e1c3f`. Les deux refs
+anciennes ont été retirées avec `git branch -d` et leur absence
+revérifiée. Les deux checkouts restent utilisés pour F006 et F012.
+Le verrou index du checkout principal garde l’inode
+`3079227477373045480` et son propriétaire reste inconnu.
+
+### 28 novembre — Premières vérifications de la préparation
+
+Le raccord `c98a95e` transmet l’observation du même listener au
+préparateur de `start()`. Le test du module ne compile pas en Linux
+avec `-D warnings`, car le port utilisé seulement par les tests Darwin
+reste déclaré. Rustfmt signale aussi des écarts dans le delta.
+`/root/m3_ast_c2` corrige ces deux points dans son checkout. La revue
+Spec de `/root/m2_spec_c2` confirme la corrélation de la mesure, de la
+requête admise et de la décision avant dispatch. Le vert et le contrôle
+Darwin restent ouverts.
+
+La correction `18e9a1e` garde le port de test sous la condition Darwin
+et applique Rustfmt. Sur `5064d9fcad9a`, le module passe 12 cas sur 12
+et Rustfmt passe. Clippy all-targets rend 101 sur les 105 lignes du
+témoin F003 déjà présent. `/root/m4_pagination_verify_c2` dispose du
+checkout propre `.claude/worktrees/g0003-m2-settings-policy` sur
+`task/g0003-m2/f003-assignment-test-gate` à `c6e1c3f`, en écriture
+exclusive de `start_assignment_tests.rs`. Une extraction locale doit
+conserver tout le scénario. ROOT rejouera le filtre
+`start_assignment_tests::t_f003_005` et Clippy sur l’arbre composé,
+puis clôturera cette ref. La composition d’origine reste à `c6e1c3f`.
+
+La revue Standards rend GO sur l’observation typée et le drain,
+HOLD sur la borne du job prolongé. Le permis IPC est encore détenu
+par la réponse seule. `/root/m3_ast_c2` ajoute un témoin de conservation
+du même permis pendant le placement et la continuation sur fixture.
+Le placement déjà stagé reste exclu au rejeu. Après le rouge vérifié,
+le partage du permis sera raccordé dans le daemon.
+
+### 28 novembre — Composition F012 et F003
+
+Le témoin du permis `4a3bb0c` rend 101 sur l’argument manquant
+`E0061`. `8719b11` conserve le même permis pour la réponse, le job
+et les écritures durables. Les revues de `/root/m2_spec_c2` et
+`/root/m4_pagination_verify_c2` rendent GO sur la garde et le rejeu.
+La fixture passe directement par le runner. Elle n’observe pas
+l’annulation pendant une closure ou une réponse IPC concurrente.
+
+ROOT compose `8719b11` et `535d7f5` sur
+`task/g0003-m2/f012-prepared-peer@ea15d38f1fcf3c2342f4a29145f3e89ac8413afd`,
+arbre `34692079db65ec2877fa654a9a1f603c9957753e`. Le dernier diff
+ne change que `start_assignment_tests.rs`, avec `git diff --check` à 0.
+Les deux suites, Rustfmt et Clippy restent à exécuter. Le montage
+de reprise du même dépôt est établi. Le stockage Docker persistant
+renvoie une erreur en lecture seule.
+
+### 28 novembre — Preuve d’effets préalable au tour F003
+
+Sur `ea15d38`, `/root/m3_ast_c2` retrouve le projet dans
+`AdmissionCandidate.project_id` et les comptes global, projet et
+fournisseur par portée, clé et devise. La cible tarifée de l’effet
+doit fournir ses coordonnées. Le profil épinglé couvre le budget
+modèle. Le plan actuel référence une action liée à une tentative
+créée au commit d’admission. Le pas suivant est de définir la preuve
+complète liée à l’invocation et au bundle. Elle doit distinguer
+l’absence attestée d’effet facturable de l’absence d’information,
+puis préciser la création des actions dans la même transaction.
+
+Le témoin proposé réutilise la fixture `AssignTask` avec profil
+local à zéro appel. Sur l’unique candidat éligible, le tour reçoit
+`budgets[id] = []` et doit laisser l’invocation en file, sans tentative,
+prise de place, réservation ni `InvocationAdmitted`. L’issue typée
+attendue est `EvidenceUnavailable`. La lecture du writer prévoit une
+admission avec une liste vide sur le code actuel. Le témoin et le
+contrat restent à réaliser, sans déclencher de worker.
+
+### 28 novembre — Reprise des validations F012 et F003
+
+ROOT reprend le banc Linux ARM64 après rétablissement du SDK en
+tmpfs. Sur `ea15d38f1fcf3c2342f4a29145f3e89ac8413afd`, les
+12 cas F012 et les six cas F003 passent, zéro échec et zéro ignoré.
+Rustfmt, Clippy de la bibliothèque et Clippy all-targets strict
+passent sur le même arbre. L’environnement emploie uniquement
+des fixtures locales et conserve la qualification Darwin ouverte.
+
+```sh
+cargo +1.94.1 fmt -p unleash-daemon -- --check
+cargo +1.94.1 test --locked --offline -p unleash-daemon --lib provider_probe_generation_service::tests
+cargo +1.94.1 test --locked --offline -p unleash-daemon --lib start_assignment_tests::t_f003_005
+cargo +1.94.1 clippy --locked --offline -p unleash-daemon --all-targets --all-features -- -D warnings
+```
+
+ROOT fait avancer `task/g0003-m2/compose-dev` par fast-forward
+de `c6e1c3f` à l’arbre qualifié `ea15d38`. Le checkout reste
+propre. La qualification concerne la préparation observée,
+le partage du permis et les témoins ciblés d’assignation.
+Le verrou du checkout canonique garde le même inode sur SMB
+et son propriétaire reste inconnu. `goal/g0003-m2@a4b5ed0`
+reste à 13 lots intégrés sur 16.
+
+Après intégration dans la composition, ROOT retire la ref
+`f012-prepared-peer` et vérifie son absence. Le checkout propre
+est détaché à `ea15d38`. Son retrait physique attend le montage
+SMB enregistré. Les deux journaux acceptés (11 050 octets
+logiques) et la source Docker (17 656 Kio) ont été retirés.
+
+### 28 novembre — Témoin indépendant de la preuve d’effets F003
+
+ROOT reconduit `/root/m3_ast_c2`, parent `/root` sur Codex2,
+sur `task/g0003-m2/f003-effect-evidence@ea15d38` dans le
+checkout existant `.claude/worktrees/g0003-m2-green-line-f012`.
+Le mandat porte sur le témoin `start_assignment_tests.rs` et
+la distinction entre absence d’une preuve d’effets et zéro
+attesté. La lecture de l’agent confirme que l’absence de clé
+budgétaire est déjà refusée par le planificateur. Une liste
+vide fournie n’atteste aucun inventaire d’effets. Les deux
+cas nominaux existants restent applicables. ROOT garde le
+pack `.claude/evidence/g0003-m2/nov28-effect-evidence/`, les
+contrôles de la fixture locale dans Docker et la clôture.
+
+Le renderer qualifié dans `5064d9fcad9a` porte `4a3bb0c`.
+Son arbre `2b8a98efd4f1dd5c9478e4f2f425b763f08d6412` est
+celui de `ea15d38`. Les trois empreintes du build Vite égalent
+le reçu historique après transfert vers le banc tmpfs.
+
+À `99a281cb5aff5d3557d2c8368ab0d9786bf285d2`, le test
+`t_f003_005_daemon_turn_refuses_unattested_empty_effect_budget`
+exécute un vrai tour sur une fixture locale sans worker dans Docker.
+Il observe `admitted`, une tentative, une place et un événement
+au lieu de `queued/0/0/0`. Un échec, zéro ignoré, 73 filtrés et
+terminal 101. Reproduction exacte par `cargo +1.94.1 test --locked
+--offline -p unleash-daemon --lib
+start_assignment_tests::t_f003_005_daemon_turn_refuses_unattested_empty_effect_budget -- --exact`.
+`/root/m2_standards_c2` (Codex2, parent `/root`) confirme que le
+bundle scelle la politique modèle et les plafonds sans inventorier
+les effets. `/root/m3_ast_c2` recherche un raccord à une preuve
+existante avant le writer. Les essais nominaux en place ne prouvent
+pas le zéro effet. Le test rouge reste sur sa branche dédiée.
+
+Les deux revues convergent sur la même frontière. Aucun producteur
+actuel n’établit un inventaire complet. Le plan interne du Harness
+doit l’attester à partir du bundle, du catalogue et de la portée
+fermés. Le writer relit la preuve vivante et vérifie sous transaction
+l’invocation, sa révision, le projet, le bundle et la génération
+avant le bail. Un effet ou prix indéterminé garde un refus et
+`queued`. Le modèle de preuves CAS existant est réutilisable. Les
+admissions F012 conservent leur garde spécialisée. La branche
+et le journal rouges restent disponibles. L’écrivain a libéré le
+checkout, réaffecté au test F005. L’archive de transfert renderer
+a été retirée après comparaison des trois empreintes.
+
+Le transfert Docker temporaire de `99a281c` a été retiré après
+vérification du SHA marqué dans le banc. La branche et le log
+rouge restent disponibles pour la correction F003. Le verrou
+du checkout M2 a toujours le même inode. L’examen du chemin
+local n’a pas établi son propriétaire.
+
+### 28 novembre — Contrôle de la voie d’intégration M2
+
+En parallèle de M3, `/root/m2_standards_c2` vérifie
+les refs et le checkout en lecture seule. Codex2
+Sol 6.2 Max, parent ROOT
+`01a1eeb2-a996-7291-9f6d-1e99f6534683`.
+`goal/g0003-m2@a4b5ed0c3487164b53c6d3ed556a1254a979a8d8`
+est ancêtre de
+`task/g0003-m2/compose-dev@ea15d38f1fcf3c2342f4a29145f3e89ac8413afd`.
+Le contrôle d’ascendance inverse rend 1.
+Le statut Git en lecture seule rend 0 sans changement
+sur `g0003-m2-settings-policy` avec son gitdir
+`g0003-m2-settings-policy1`. Il porte la branche source.
+La branche cible reste attachée au checkout principal.
+
+ROOT vérifie la présence de `.git/index.lock` sur
+le chemin physique actuel et l’absence de l’ancien
+montage du projet. Le verrou de zéro octet porte
+une date de modification au 25 novembre à 01:26 UTC.
+Son propriétaire reste inconnu. ROOT conserve le SHA
+qualifié et reprend l’avance rapide après libération
+vérifiée du verrou et contrôle des travaux du checkout
+principal. Le compteur reste à 13 lots intégrés sur 16.
+
+
+### 28 novembre — Montage rétabli et versions locales M2 préservées
+
+Le partage SMB est de nouveau monté à `/Volumes/personal_folder`.
+Louis confirme le chemin et l’accès au dépôt. ROOT retrouve les deux refs
+et les worktrees enregistrés. Docker Desktop redémarre sur le moteur
+29.9.3. Le banc existant `3ddb8d3869d9` en réseau `none` passe son
+prévol avec Rust 1.94.1. Les validations Linux indépendantes reprennent.
+
+Louis autorise un appui Astra 6.2 Max sur les blocages. ROOT confie une
+lecture seule à `/root/m2_smb_reconcile_astra` (Astra 6.2 Max, parent
+`/root` dans la session `01a1eeb2-a996-7291-9f6d-1e99f6534683`).
+L’agent compare le checkout principal à `compose-dev@ea15d38`.
+Il confirme l’ascendance depuis `a4b5ed0`, le candidat propre et
+l’index sans changement préparé. Le principal contient 47 fichiers
+produit modifiés ou non suivis dans `crates/`, `apps/`, `tools/` et
+les manifestes Cargo, dont 18 correspondent au candidat et 29 divergent.
+Le périmètre exclut les 16 fichiers suivis modifiés et les 60 entrées
+non suivies agrégées hors produit, tous conservés en place.
+
+ROOT compare les blobs des deux commits et les octets locaux. La
+comparaison à trois versions relève six fusions textuelles propres
+à revoir, douze recouvrements et onze ajouts parallèles à réconcilier.
+Les 29 versions divergentes sont conservées avec un manifeste et une
+archive de 921 600 octets. Les empreintes des 29 membres correspondent
+aux fichiers d’origine, soit 896 858 octets de contenu.
+[Manifeste](../../../evidence/g0003-m2/primary-reconcile-20261128/product-content-comparison.json).
+ROOT garde ce pack pendant la réconciliation, puis le retire après
+acceptation et dernier usage.
+
+Le verrou `.git/index.lock` est toujours présent, taille 0,
+inode `3079227477373045480`, daté du 25 novembre à 02:26 CET.
+Le fichier appartient à l’UID 501. Son processus détenteur est inconnu.
+ROOT conserve références, index et sources en place. Astra reprend
+les six fusions textuelles pour rattacher les différences aux lots
+existants et établir leurs dépendances. L’intégration attend la
+réconciliation des écarts et la libération vérifiée du checkout.
+M2 reste à 13 lots intégrés sur 16.
+
+#### Rapprochement textuel des six fichiers
+
+Astra retrouve les 54 blocs locaux ajoutés et les 39 lignes supprimées
+depuis la base, aux mêmes emplacements dans `ea15d38`. ROOT reconstruit
+les six fusions à trois versions dans un répertoire temporaire du pack,
+vérifie les empreintes locales et compare le résultat complet aux
+blobs candidats. Six résultats identiques au candidat. Git conserve les
+mêmes refs et le verrou garde son inode. Ces six chemins rejoignent
+les 18 déjà couverts. **Il reste 23 versions produit à réconcilier**,
+soit 12 modifications avec recouvrement et 11 ajouts parallèles.
+L’archive des 29 versions reste détenue par ROOT pendant relecture.
+
+Premier groupe de reprise, F003 Store. Garder `commands.rs` du candidat
+et réconcilier ensemble `invocation_queue.rs`, sa déclaration dans
+`lib.rs` et `tests/t_f003_invocation_queue.rs`. Le témoin doit vérifier
+la mise en file durable et la relecture du reçu. Le raccord
+`AssignTask` via le socket conserve son propre essai.
+Les cinq autres chemins sont liés à F012 et suivent avec le
+contrôleur daemon, le placement, l’admission et les témoins existants.
+La compatibilité sémantique des variantes encore ouvertes reste à
+qualifier.
+
+Le mandat M2 d’Astra est terminé. ROOT garde les écarts ouverts et
+l’intégration, qui exige aussi une libération vérifiée du verrou.
+
+
+#### Choix des versions F003 Store
+
+ROOT examine les trois variantes encore ouvertes du premier groupe.
+Les déclarations locales de `unleash-store/src/lib.rs` sont conservées
+dans le candidat, avec ses exports complémentaires. Dans
+`src/invocation_queue.rs` et `tests/t_f003_invocation_queue.rs`,
+le seul écart fonctionnel est la destination de l’événement.
+Le candidat emploie la même destination `harness` qu’`AssignTask`
+pour `InvocationQueued` et son test la vérifie. La version locale
+prévoyait aussi `clients`. ROOT retient le candidat pour ces trois
+chemins. Leurs variantes locales restent dans l’archive et sur place
+jusqu’à la réconciliation globale.
+
+Dans Docker Linux ARM64, banc `3ddb8d3869d9` sans réseau, sur
+`ea15d38f1fcf3c2342f4a29145f3e89ac8413afd`, le contrôle
+`cargo +1.94.1 test --locked --offline --config
+/cargo-home/unleash-f002-mysql-locked/source-config.toml
+-p unleash-store --test t_f003_invocation_queue` rend 0.
+Deux succès, zéro échec, zéro ignoré et zéro filtré en 0,37 s.
+`resolved_work_is_queued_once_without_an_admission` vérifie la mise
+en file unique, le reçu et la destination.
+`queue_cutpoint_and_stale_session_leave_no_partial_work` vérifie
+l’absence de modification partielle. Le parcours IPC complet
+garde sa qualification propre. Le journal brut accepté
+(SHA-256 `1b7c5d9d0b1aa28fe49ebb34ef1c1d322667a61a734d735c5e5613720e6c849d`) est retiré après résumé. Le snapshot
+Docker de ce contrôle a été retiré, 16183296 octets alloués.
+
+Sur 47 chemins produit, 24 sont déjà couverts, trois sont arbitrés
+et 20 restent à réconcilier. ROOT conserve le pack pour les lots
+restants, à commencer par les variantes liées du contrôleur
+F012 et du placement Store. Le verrou M2 reste présent.
+
+
+#### Sept variantes du raccord F012
+
+`/root/m2_smb_reconcile_astra` reprend sur Astra 6.2 Max, parent
+`/root`. Il vérifie les empreintes archivées et les blobs de
+`ea15d38` sur les sept chemins du raccord daemon et Store.
+`provider_service_evaluation/tests.rs` et
+`provider_service_evaluation/tests/generation_ipc.rs` ne diffèrent
+que par la présentation. Les cinq autres fichiers conservent les
+comportements locaux observés. Le contrôleur fournit le document et
+l’observation de la même écoute au service de génération. Le Store
+transmet l’admission d’origine au dispatch et conserve la réservation
+tant que son résultat reste inconnu. ROOT retient les sept versions de
+la composition et garde les versions locales dans le pack.
+
+Les 12 cas daemon déjà réussis sur `ea15d38` couvrent la préparation
+et le permis partagé. ROOT lance sur ce même SHA la suite Store
+`t_f012_profile_versions generation_placement::` dans Docker.
+L’essai nominal IPC après redémarrage reste à exécuter sur le runner
+macOS dédié, avec le process-host de la même composition. Le candidat
+le marque explicitement ignoré en dehors de cette campagne.
+
+Sur 47 chemins, 24 sont déjà couverts, dix versions ont été arbitrées,
+et 13 écarts restent ouverts. Astra reprend la comparaison des quatre
+chemins liés à l’interface F012 et au transport. Les références M2
+restent inchangées.
+
+
+#### Qualification du Store F012 et suite des variantes
+
+Sur `ea15d38f1fcf3c2342f4a29145f3e89ac8413afd`, Docker Linux ARM64
+sans réseau passe la suite Store `generation_placement::`. Les
+21 cas passent en 6,73 s, zéro échec ou ignoré et 24 cas filtrés.
+Les cas couvrent notamment la conservation du fait lors d’une
+perte de réponse, le permis unique et l’admission atomique.
+Commande exacte dans le banc :
+
+```sh
+cargo +1.94.1 test --locked --offline --config /cargo-home/unleash-f002-mysql-locked/source-config.toml -p unleash-store --test t_f012_profile_versions generation_placement::
+```
+
+Le worktree du candidat n’est pas modifié. Son transfert Docker
+est retiré après preuve, 16183296 octets alloués. L’essai de
+bout en bout après redémarrage reste réservé au runner macOS dédié.
+
+Astra examine quatre autres fichiers F012. ROOT retient
+`unleash-model-router/src/lib.rs`,
+`unleash-model-router/src/inventory_transport_tests.rs` et
+`unleash-protocol/src/provider_probe.rs`. Les apports locaux
+y sont repris. La variante `ollama_transport.rs` reste ouverte.
+Le code local libère le canal avant la persistance de l’observation.
+Le candidat appelle `shutdown` puis attend la persistance alors
+que son appelant possède encore le descripteur. Les assertions
+d’acquittement existantes ne mesurent pas ce point. ROOT conserve
+la variante entière et prépare un témoin qui observe la libération
+du canal au point d’entrée du port de persistance.
+
+ROOT compare aussi `tests/support/workflow_start.rs` du daemon
+et `src/provider_probe_generation.rs` du Store. Le candidat
+conserve les assertions et modules locaux. Il ajoute le cas
+d’entrée mécanique au premier et le module de disposition au
+second. ROOT retient ces deux versions et conserve les variantes
+archivées. La compatibilité native ne fait pas partie de ce constat.
+
+Sur 47 chemins produit, 24 sont déjà couverts, 15 arbitrés et
+huit restent à réconcilier. Le verrou SMB garde le jalon sur
+`a4b5ed0`. La composition reste sur `ea15d38`. Astra a fini ses
+deux revues. ROOT conserve l’archive pour les écarts ouverts.
+
+Le journal brut accepté (SHA-256 `5884c7420cc15fef4c3947f77cc15cd0cfa59c6a7cb70438056767bd758ca88b`) est retiré après résumé.
+
+
+#### Compatibilité du lancement et tests du transport F012
+
+Astra trouve quatre variantes du lancement déjà reprises par
+`ea15d38`. ROOT retient `provider_service_launch.rs`,
+`provider_service_launch/attested.rs`,
+`provider_service_launch/observation.rs` et `broker_writer.rs`.
+Pour le writer, ROOT compare la construction historique
+avec `engaged_policy_document` dans `policies_secrets.rs`.
+Les quatre clés, la version 1, les valeurs du même résumé et le
+calcul canonique restent identiques. Ce contrôle est statique.
+L’issue inconnue et le rejeu du lancement restent couverts par
+les mêmes chemins. Le refus certain obtient un enregistrement
+distinct.
+
+Docker Linux ARM64, sur `ea15d38f1fcf3c2342f4a29145f3e89ac8413afd`,
+exécute trois tests isolés du routeur. Les trois réussissent,
+zéro échec ou ignoré et 92 filtrés. Ils couvrent le refus d’une
+autorisation expirée, les octets et empreintes du document, et
+l’identité du pair liée à l’observation. L’ordre de libération
+du canal pendant la persistance reste à vérifier. La sélection
+initiale ne contenait aucun cas. L’ajout du module `chat_tests`
+au filtre exact donne les trois cas exécutés.
+
+```sh
+cargo +1.94.1 test --locked --offline --config /cargo-home/unleash-f002-mysql-locked/source-config.toml -p unleash-model-router --lib -- --exact inventory_transport_tests::chat_tests::t_f012_ollama_chat_admitted_transport_binds_exact_process_and_evidence inventory_transport_tests::chat_tests::t_f012_ollama_chat_admitted_expiry_leaves_no_dispatch inventory_transport_tests::chat_tests::t_f012_ollama_chat_published_body_keeps_the_exact_wire_and_peer_digest
+```
+
+Le transfert Docker est retiré, 16183296 octets alloués.
+Les deux logs sont résumés et retirés après acceptation.
+Sur 47 fichiers produit, 24 sont couverts et 19 arbitrés. Quatre
+variantes restent à réconcilier. Le verrou Git reste le prérequis
+de la fusion M2, en parallèle de la réconciliation.
+
+Empreinte SHA-256 de la sortie exacte acceptée `c68dd26397a92664ca8a81537e5fbaf98ab912698e4d2a8f19a64cd4f175f34e`.
+
+
+#### Conservation des témoins locaux F003 et F012
+
+ROOT compare les corps des tests de deux fichiers de l’archive
+aux blobs de `ea15d38`. Les cinq tests locaux de
+`start_assignment_tests.rs` et les onze tests locaux de
+`support/provider_probe_generation_placement.rs` se retrouvent
+à l’identique. Le candidat déplace les aides de montage de la
+fixture F012 dans `provider_probe_generation_fixture.rs`, et
+les 21 cas de placement de cet arbre passent dans Docker.
+La comparaison des cinq corps F003 est une preuve de conservation
+du code. Elle complète les six cas F003 ciblés déjà exécutés sur
+le candidat. ROOT retient les deux fichiers du candidat.
+
+Sur 47 chemins, 45 sont couverts ou arbitrés. Les deux variantes
+restantes sont `ollama_transport.rs` et
+`terminal_release_scenarios.rs`. Le témoin Ollama doit observer
+la libération du canal avant l’entrée dans la persistance.
+Le contrôle terminal précédemment masqué reste non vérifié.
+Les variantes, l’archive et le verrou M2 sont préservés.
+
+
+#### Point d’observation de la libération Ollama
+
+Astra cadre le témoin à partir de
+`t_f012_015_managed_probe_transfers_the_admitted_body_once`
+et de `execute_managed_fixture`. Le serveur en mémoire observe
+l’EOF lors du `shutdown`, qui est distinct de la destruction du
+canal. La prochaine étape ajoute un marqueur de Drop sur la
+variante de fixture et lit l’état à l’entrée de `persist`,
+avant son premier await. Le résultat nominal doit constater
+les deux états et garder le même reçu. Aucun essai exécuté.
+
+Le checkout `g0003-m2-f012-transport@bd65fefe` contient toujours
+les six lignes locales sur la limite du délai de génération.
+Elles appartiennent au travail préexistant et diffèrent de la
+variante archivée du checkout principal. ROOT conserve ce
+checkout et son travail local.
+
+
+#### Témoin F012 confié à Astra
+
+Le 28 novembre, `/root/m2_smb_reconcile_astra` (Astra 6.2 Max,
+parent `/root`, même conversation) reprend son diagnostic avec
+l’écriture exclusive du témoin de `REQ-MODEL-015`. Le checkout
+existant `g0003-m2-settings-policy` est propre sur
+`task/g0003-m2/compose-dev@ea15d38f1fcf3c2342f4a29145f3e89ac8413afd`.
+L’écriture est limitée à `ollama_transport_tests.rs` et au code
+strictement `cfg(test)` d’`ollama_transport.rs`.
+
+Le test `ollama_transport_tests::t_f012_015_managed_probe_transfers_the_admitted_body_once`
+utilise un canal en mémoire et une réponse fixe. Il doit constater
+un `shutdown` réussi et la destruction du canal à l’entrée de `persist`,
+avec les assertions existantes sur le dispatch, le reçu et les octets.
+Le rouge attendu observe un `shutdown` réussi et un propriétaire encore
+vivant. La remise doit isoler ce témoin de la correction métier.
+ROOT tient le banc Docker hors réseau et le pack de preuve
+`.claude/evidence/g0003-m2/f012-ollama-channel-drop-20261128/`.
+L’exécution ciblée emploie `cargo +1.94.1 test --locked --offline
+-p unleash-model-router --lib <nom complet> -- --exact`. Elle reste
+non exécutée à l’affectation. ROOT clôture les ressources après
+validation et intégration de la composition dont ce témoin fait partie.
+
+Le témoin `499f9220a9509608229e6d309c1113faea861a3e` rend l’état
+du `poll_shutdown` visible par un `watch` dont l’unique émetteur tombe
+avec le canal client. Astra rend son UUID natif
+`01a2214b-0ddd-7af3-bf0e-7d21e1a6af1e`, deux fichiers de fixture et
+un diff propre. ROOT exécute le filtre exact dans le banc Docker
+Linux ARM64 sans réseau. Un cas échoue, zéro ignoré, 94 filtrés,
+terminal 101. L’écriture était fermée quand `persist` a été appelé.
+L’assertion « the client channel must be dropped before persist »
+confirme que le client restait possédé. Le même agent reprend
+uniquement la possession du canal dans le code de production.
+
+Astra rend `aafc252d19b1b4cb1c35cf91d378ca6d099568ed`, parent
+`499f922`. Le transfert possède le canal et le détruit après
+`shutdown`, avant le décodage et la persistance. Le témoin garde
+son blob. `/root/m2_standards_c2` vérifie en lecture seule les délais,
+les erreurs, les annulations, l’unique envoi et les assertions du reçu.
+Avis favorable et diff propre. Les tests et lints Docker du correctif
+restent à exécuter sous la responsabilité de ROOT.
+
+Sur `aafc252`, Docker confirme le témoin managé et les 95 unitaires
+du routeur, zéro échec ou ignoré. Rustfmt passe. Clippy strict
+échoue uniquement sur `too_many_lines` (102/100) dans le témoin.
+ROOT remet le seul fichier de test à Astra pour isoler la préparation
+du port de fixture, avec les mêmes assertions et sans dérogation.
+La qualification complète de ce lot reste ouverte.
+
+
+#### Libération du canal Ollama qualifiée
+
+Astra 6.2 Max remet `7ec7b6279fc106c4ea2db6abf9b1ca78b7486860`
+sur `task/g0003-m2/compose-dev`, arbre
+`232b9abc07a4b65e382755ad207ec9f54b51effb`. Le constructeur privé
+prépare la fixture de la même manière et garde les assertions. Le fichier
+de production est identique à `aafc252`. Le diff du lot se limite
+aux deux fichiers de transport et de test et `git diff --check` passe.
+
+ROOT exécute sur l’arbre exact, Docker Linux ARM64 hors réseau,
+Rust 1.94.1, `cargo +1.94.1 test --locked --offline
+-p unleash-model-router --lib
+ollama_transport_tests::t_f012_015_managed_probe_transfers_the_admitted_body_once
+-- --exact`, puis la même suite `--lib` sans filtre. Le cas ciblé passe.
+La suite passe 95 cas, zéro échec, ignoré ou filtré. `cargo +1.94.1 fmt
+--all -- --check` et `cargo +1.94.1 clippy --locked --offline
+-p unleash-model-router --lib --tests -- -D warnings` passent. Terminal 0.
+`/root/m2_standards_c2` vérifie les assertions et les relevés du rouge et
+du vert. Le relevé final examiné a pour SHA-256
+`ddfdcd61dc44f2fe0817ce8b26aabf455975a9ce637f20e09eaf39874a75b2da`.
+
+La variante `ollama_transport.rs` est résolue. Le rapprochement est à
+46 des 47 chemins. La variante terminal et la vérification masquée restent
+non vérifiées. Le verrou SMB de la copie principale reste présent, même
+inode `3079227477373045480`. La branche du jalon reste à `a4b5ed0` et
+`compose-dev` conserve son checkout pour l’intégration. Le snapshot Docker
+de F012 est retiré après dernier usage, 16 187 392 octets alloués libérés.
+Les trois relevés bruts acceptés sont retirés, 41 984 octets alloués.
+
+
+#### Attribution du verrou et poursuite de F003
+
+ROOT reprend `/root/m2_smb_reconcile_astra` (Astra 6.2 Max, Codex2,
+UUID `01a2214b-0ddd-7af3-bf0e-7d21e1a6af1e`, parent ROOT) pour une
+lecture bornée de Git et du suivi. `goal/g0003-m2@a4b5ed0` et
+`task/g0003-m2/compose-dev@7ec7b62` gardent leurs checkouts et leur
+ascendance. Aucun chemin n’est préparé dans l’index principal.
+Le verrou vide porte toujours l’inode `3079227477373045480` et
+sa modification du 25 novembre à 02:26:18 CET. Les lectures ne
+permettent pas d’attribuer son propriétaire SMB.
+
+Astra reprend en lecture seule le témoin `99a281c` et son
+contrat F003. Il doit localiser le producteur et le consommateur
+qui règlent la dépendance d’attestation des effets, établir si le
+raccord peut avancer sur M2 ou attend la composition Harness M3,
+et donner les oracles nominaux et de refus. Aucun essai ni
+changement d’index ou de référence à cette étape.
+
+Astra confirme que `RunPlan` et `PreparedTaskAssignment` portent
+déjà les références de la tâche dans M2. Le compilateur M3 ne
+produit pas l’inventaire par invocation. Le premier raccord peut
+donc avancer sur M2 à partir des documents épinglés du cas local.
+L’oracle nominal lit une liste explicitement vide dans la preuve
+de l’invocation et vérifie son lien au bundle avant le tour. Le
+cas de `99a281c` conserve l’exigence de maintien en file sans
+tentative, place, réservation ni événement lorsque la preuve manque.
+
+ROOT vérifie le checkout `g0003-m2-settings-policy` propre et
+rattache la branche existante `task/g0003-m2/f003-effect-evidence`
+sur `99a281c`. `compose-dev@7ec7b62` reste référencé pour
+l’intégration. Astra reprend l’écriture du seul témoin nominal
+dans `start_assignment_tests.rs`. ROOT tient les contrôles Docker
+dans `.claude/evidence/g0003-m2/nov28-effect-evidence/` et la
+clôture après qualification. Le test renforcé reste à exécuter.
+
+Sur `e3cae8b62f5985bf75223f7d7cbbc8c5bd06d8d1`, Astra livre le
+nominal sur des documents de fixture fermés. Le témoin de refus
+de `99a281c` reste identique. ROOT reprend le renderer du candidat
+`4a3bb0c` sur l’arbre `2b8a98efd4f1dd5c9478e4f2f425b763f08d6412`.
+Les trois empreintes du transfert concordent dans le banc isolé.
+Le filtre exact
+`start_assignment_tests::t_f003_005_daemon_turn_admits_ipc_observed_assignment`
+compile et se rend à l’assertion d’inventaire après `AssignTask`
+et la relecture du bundle. Il observe `None` au lieu de la liste
+vide explicite. Un échec, zéro ignoré, 73 filtrés, terminal 101.
+Ce rouge démontre le producteur manquant. La preuve du refus
+et la vérification transactionnelle avant le bail restent liées
+au même candidat de tâche.
+
+Après lecture du rouge, `/root/m2_smb_reconcile_astra` reprend
+l’écriture sur `f003-effect-evidence@e3cae8b`. Le producteur
+doit dériver la liste à partir des documents vivants et épinglés.
+Le writer vérifie cette preuve avant le bail sur l’invocation,
+sa révision, le bundle, le projet, la génération et l’époque.
+Les familles autres que l’invocation gardent leurs contrôles.
+ROOT détient les deux relevés rouges et les futurs verts. Il
+retire la seule archive de transfert du renderer après comparaison.
+
+Astra rend finalement le checkout sans modification. L’agent
+s’arrête sur la divergence entre la règle générale Codex1 lue
+à la relève et le mandat Unleash Codex2 du 27 novembre. Le point
+de reprise reste `e3cae8b`, avec les deux rouges acquis. La
+publication et la consommation de l’attestation sont ouvertes.
+
+#### Reprise du correctif Store F003
+
+ROOT relit le mandat Unleash confié à Codex2 le 27 novembre.
+Le checkout `g0003-m2-settings-policy` est propre sur
+`task/g0003-m2/f003-effect-evidence@e3cae8b`, et l’ancien
+écrivain a libéré la tâche sans changement. ROOT affecte
+`/root/m3_ast_c2`, Sol 6.2 Max, Codex2,
+`01a21c36-40e1-7660-884a-30cf06a96a7a`, parent ROOT, comme
+seul écrivain de `admission.rs` et `admission/invocation_eligibility.rs`.
+Le lot publie l’inventaire issu des documents épinglés et
+contrôle son rattachement avant tout bail d’invocation.
+Le nominal doit publier une liste vide explicite pour la
+fixture éligible. Le cas sans preuve doit rester en file sans
+tentative ni réservation.
+
+ROOT conserve les deux rouges du pack
+`.claude/evidence/g0003-m2/nov28-effect-evidence/` et exécute
+les deux filtres ciblés sur le candidat dans Docker sans réseau.
+La correction reste à valider, le verrou d’index de M2 garde
+son propriétaire inconnu et les autres chantiers continuent.
+
+`/root/m2_standards_c2`, Codex2 Sol 6.2 Max, parent ROOT,
+`01a21c2b-227f-70a1-85b8-03c8874e1fc2`, relit les fixtures
+de `e3cae8b` sans écriture. Deux témoins s’appuient encore sur
+une observation de fixture générique. Le tour d’une assignation
+et le rejeu du reçu de la première tâche doivent employer
+l’observateur réel avec la politique publiée à zéro appel,
+les références retenues et le profil v1. Le rejet de l’invocation
+sans attestation reste couvert par le témoin initial.
+
+#### Deux témoins ciblés F003 verts
+
+`/root/m3_ast_c2` remet `4704c185a401b722723f92e916bdafbee86e64ff`,
+checkout propre et écriture libérée. Le Store publie l’inventaire
+pour le cas local dérivé des documents épinglés. Le writer vérifie
+la même preuve et l’échéance dans la transaction avant le bail. Le
+diff concerne deux fichiers Store et passe `git diff --check`.
+
+Sur cet arbre, ROOT exécute les deux filtres exacts depuis
+`start_assignment_tests` dans Docker Linux ARM64 sans réseau,
+Rust 1.94.1, registre verrouillé hors ligne. Les trois empreintes
+du renderer correspondent. `t_f003_005_daemon_turn_admits_ipc_observed_assignment`
+et `t_f003_005_daemon_turn_refuses_unattested_empty_effect_budget`
+passent chacun avec zéro échec et zéro ignoré, terminal 0.
+Le premier relit l’inventaire vide explicite lié au bundle avant
+d’admettre l’invocation. Le second la garde en file sans tentative,
+bail ni réservation. Relevé `green-attested-pair.log` dans
+`.claude/evidence/g0003-m2/nov28-effect-evidence/`.
+
+ROOT rend l’écriture du seul `start_assignment_tests.rs` à
+`/root/m2_standards_c2` pour raccorder les deux anciennes fixtures
+à l’observateur réel et conserver leurs oracles d’admission et de
+rejeu. Les tests supplémentaires, Rustfmt, Clippy et la composition
+restent ouverts. Le verrou d’index de M2 est inchangé.
+
+#### Régressions de l’admission partagée
+
+`/root/m2_standards_c2` remet `d1062cee05d55f05fe2d0baf1361fc4cf31a4683`.
+Le seul fichier de tests emploie l’observateur réel pour deux
+anciens cas, garde le profil v1 malgré v2 et vérifie le même reçu
+au rejeu. Le checkout revient propre à ROOT.
+
+Le banc Docker Linux ARM64 sans réseau, Rust 1.94.1, exécute le
+filtre `start_assignment_tests::t_f003_005_` puis le cas exact
+`queues_the_first_task_from_start_run_and_recovers_its_receipt`.
+Sept et un tests passent, zéro échec ou ignoré. La suite
+`-p unleash-store --test t_f003_admission` donne dix réussites
+et sept échecs. Rustfmt termine à 1. Clippy
+`-p unleash-store --lib -- -D warnings` rapporte quatorze écarts,
+terminal 101. Relevé `admission-regressions.log` conservé
+dans le pack du lot.
+
+La revue Standards constate que la garde s’applique à des
+invocations de travail et de contrôle déjà admises par des voies
+distinctes. Le snapshot expose aussi une observation sans
+inventaire comme sélectionnable et une lecture de manifeste
+reste non bornée sous writer. ROOT garde la branche hors
+intégration et affecte `/root/m2_admission_compatibility`,
+Astra 6.2 Max en lecture seule, au diagnostic de compatibilité
+sur l’arbre exact. Les corrections en cours sur M3 continuent.
+
+Astra `/root/m2_admission_compatibility` (Codex2, parent ROOT,
+`01a221ef-353f-74a3-a089-1e84e2217f15`) retrouve six erreurs
+`EvidenceUnavailable` en préparation du pool, des checkpoints
+et de l’horloge. Le septième échec survient quand un test attend
+l’erreur de l’action liée au replay. Le rollback de budget est
+déjà observé dans ce cas. `schedule_execution` et
+`schedule_invocation_execution` convergent vers `schedule_where`.
+ROOT retient la portée de ce chemin automatique pour son
+attestation, sous la même transaction. Le port de propositions
+explicites garde ses vérifications d’ownership, budget, éligibilité
+et capacité. L’origine durable de toute assignation qui y
+parvient fixe le niveau de vérification, y compris lorsqu’une
+preuve manque.
+
+ROOT reprend `/root/m3_ast_c2` sur `d1062ce`, seul écrivain Store
+et raccord `execution_scheduler.rs`. Les deux filtres daemon
+doivent conserver leurs huit réussites, le Store retrouver ses
+dix-sept cas, et les lints passer. L’éligibilité de la file et
+la borne du manifeste restent des points de revue. Le candidat
+et les relevés rouges restent en place jusqu’à leur résolution.
+
+#### Compatibilité de l’admission rétablie sur le candidat
+
+ROOT borne l’exigence de preuve aux assignations durables
+sur les deux entrées automatiques. Leur provenance vient de
+`invocations.task_id`, même si le bundle manque. L’examen
+des appelants du port de propositions explicites ne trouve
+aucune assignation automatique. Le relais F012 admet uniquement
+son probe. Les autres invocations gardent leurs contrôles d’origine.
+
+`/root/m3_ast_c2` remet `d8d28d106caf193fa7696e5bbd36d13a5b50413f`.
+Le writer replie la vérification d’inventaire dans la même
+transaction et relit l’horloge avant le bail. Chaque document
+lu pour cette preuve, manifeste inclus, est borné à 1 Mio.
+
+Sur cet arbre, Docker Linux ARM64 hors réseau, Rust 1.94.1,
+rend 7 sur 7 pour le filtre `start_assignment_tests::t_f003_005_`
+et 1 sur 1 pour la reprise du reçu. Le Store
+`--test t_f003_admission` rend 17 sur 17. Le filtre exact
+`t_f003_003_q15_and_writer_enforce_one_pool_with_twenty_logical_leaders`
+dans `t_f003_scheduler_sqlite` rend 1 sur 1. Zéro échec ou ignoré
+sur les 26 cas. Rustfmt signale quatre mises en forme. Clippy
+signale le seul lien documentaire du nouveau port. Relevé
+`scoped-admission-regressions.log` dans le pack. L’auteur
+reprend ces cinq écarts mécaniques. La revue de sélection des
+candidats sans attestation et l’intégration M2 restent ouvertes.
+
+`08921fa8c19c50234f67d3cce398f87f8d4da607` applique exactement
+quatre changements de mise en forme et un lien de Rustdoc. ROOT
+examine le diff et retrouve les mêmes instructions et assertions.
+Le banc du même environnement passe `cargo +1.94.1 fmt --all --
+--check`, `clippy -p unleash-store -p unleash-daemon --lib --
+-D warnings` et `doc -p unleash-store -p unleash-daemon --no-deps
+--lib` avec `RUSTDOCFLAGS=-Dwarnings`. Terminal 0. Relevé
+`scoped-admission-lints.log`. Les 26 résultats fonctionnels du
+parent s’appliquent aux mêmes entrées. Le lot reste prêt pour
+la revue de la sélection de la file, qui garde sa preuve propre.
+
+#### Affectation attestée derrière une affectation en attente
+
+`/root/m2_admission_compatibility`, Astra 6.2 Max, confirme
+sur `08921fa` que Q15 et la validation des deltas lisent
+l’éligibilité générique. Une affectation sans inventaire peut
+gagner le classement puis être refusée par le writer avant
+que la suivante soit examinée. Préparer une vue des preuves
+sur le lecteur, la lier au jeton et aux observations courantes,
+puis partager cette vue entre le classement et le calcul des
+deltas. Recontrôler l’élu sous writer. Le probe géré est un
+consommateur distinct de Q15 à vérifier.
+
+ROOT rend l’écriture du seul `start_assignment_tests.rs` à
+`/root/m2_standards_c2` (Sol 6.2 Max, Codex2, UUID
+`01a21c2b-227f-70a1-85b8-03c8874e1fc2`, parent ROOT).
+Base `08921fa`, branche `task/g0003-m2/f003-effect-evidence`,
+checkout `g0003-m2-settings-policy`. Un seul tour doit
+admettre B, seule affectation attestée, après avoir vérifié
+que l’observation de A est courante et la place avant B
+dans la file générique. A doit garder zéro tentative, bail
+et événement. ROOT conserve le contrôle A seule et les
+26 régressions précédentes. Pack `nov28-effect-evidence`
+à conserver jusqu’à correction, qualification et intégration.
+
+À la relecture à 12 h UTC, le partage répond et
+`.git/index.lock` garde l’inode `3079227477373045480`,
+taille zéro et date du 25 novembre. Le processus de
+diagnostic `96473` reste en état `U`. ROOT n’a toujours
+pas d’attribution du verrou. La branche du jalon reste
+à `a4b5ed0`, sans écriture sur le checkout principal.
+
+#### Classement global du probe géré
+
+Sur `08921fa`, Astra `/root/m2_admission_compatibility`
+vérifie le relais du probe et les migrations compilées.
+L’UPDATE de sortie d’attente fait avancer la révision de
+`provider_probes` et l’horloge source d’admission.
+Le relais republie la seule observation du probe à cette
+nouvelle révision dans sa transaction. La jointure de
+Q15 exige la révision nouvelle, ce qui écarte les preuves
+des autres candidats établies avant l’UPDATE.
+
+ROOT garde ce défaut préexistant dans F012. Le prochain
+témoin doit constater un candidat étranger prêt avant le
+relais et conserver son ordre global sans publier le probe
+en attente comme disponible à un autre exécuteur. Revue
+statique acquise. Le témoin dynamique reste à écrire et
+le correctif F003 porte sur les entrées automatiques du
+scheduler. Réutiliser la projection commune lorsque les
+entrées du relais conservent les observations nécessaires.
+
+#### Rouge métier F003 confirmé
+
+Sol remet `df4179c4e408d39d1cc1bc76d17aea93e9ff19e2`.
+Les deux affectations du même projet disposent chacune
+d’une observation courante. L’horloge de fixture place
+A avant B. Le premier passage Docker aboutit à l’arrêt
+de la fixture, où un emprunt local empêche de fermer le
+Store et masque le résultat du tour. La sortie seule ne
+prouve donc pas le défaut de sélection.
+
+`028f1d86c902c136b14c8b21d60b35ad493c2e38` consomme le
+clone des observations avant l’arrêt. Il crée l’emprunt
+des oracles uniquement après admission. Assertions
+inchangées. Le filtre
+`start_assignment_tests::t_f003_005_daemon_turn_skips_unattested_assignment_for_ready_assignment`
+avec `-- --exact` échoue sur la décision attendue, qui rend
+`EvidenceUnavailable` pour A au lieu d’admettre B.
+Docker Linux ARM64 hors réseau, Rust 1.94.1. Un échec
+en 0,70 s, zéro ignoré, terminal 101,
+`ready-queue-oracle-red.log` dans le pack F003.
+
+ROOT reprend `/root/m2_admission_compatibility`, Astra
+6.2 Max, Codex2, UUID `01a221ef-353f-74a3-a089-1e84e2217f15`,
+parent ROOT. Il devient le seul écrivain du candidat à
+`028f1d86` dans `g0003-m2-settings-policy`. Il prépare
+l’éligibilité attestée hors writer et la rattache au
+jeton brut. Q15 et les deltas lisent la même vue sous
+writer. L’élu conserve le contrôle complet avant bail.
+Le témoin A seule, les décisions de file vide et celles
+des autres exécuteurs conservent leurs contrôles.
+Le relais du probe géré reste une action F012 distincte.
+
+#### Correctif F003 sur la composition M2
+
+Astra remet `91ce4889d549487a11be8f4bde7010a9ddda7653`
+dans trois fichiers Store, checkout propre et writer
+libéré. Le lecteur relit au plus un objet d’observation
+de 1 Mio par affectation observée avec une référence.
+Le writer compare le jeton brut avec son échéance
+initiale puis les rattachements SQLite. Il projette une
+seule file pour Q15 et les deltas. L’affectation élue
+garde la vérification complète avant le bail.
+
+ROOT compose la branche avec `compose-dev@7ec7b62` sur
+`49ff52e3360ca2c40cee1852958720713509b91b`, arbre
+`556da148e955d706d4b0c9a2c25b05aad87aa686`. Le renderer
+est identique. Les revues sans écriture sont affectées
+à `/root/m3_recovery_entry_spec` (`01a221f9-9100-7123-b82c-b15f1ee82c7d`)
+et `/root/m3_mysql_principals_standards` (`01a221ac-baed-7080-9196-6a345ad27951`),
+parent ROOT sur Codex2. ROOT exécute les cas d’affectation
+et de rejeu, le Store, l’ordonnanceur à vingt leaders et
+les lints Rust. La ref de composition attend ces résultats.
+
+Dans Docker Linux ARM64 hors réseau, Rust 1.94.1,
+`49ff52e` passe le filtre daemon `t_f003_005_` (8 cas),
+le rejeu exact de la première tâche (1 cas) et
+`-p unleash-store --test t_f003_admission` (17 cas).
+Le premier appel de l’essai Q15 désignait le mauvais
+package Cargo et n’a pas exécuté ce cas. ROOT corrige
+le package en `unleash-daemon`. Le filtre exact
+`t_f003_003_q15_and_writer_enforce_one_pool_with_twenty_logical_leaders`
+dans `t_f003_scheduler_sqlite` passe sur le même arbre.
+Total 27 cas réussis, zéro échec ou ignoré. Rustfmt
+signale deux écarts. Relevés `ready-queue-composition.log`
+et `ready-queue-q15-lints.log`.
+
+Spec accepte la sélection et les deltas sur la même
+vue, le contrôle de l’élu et la limite du jeton brut.
+Standards accepte le cas sans inventaire, avec une
+réserve sur une référence d’effet retirée après une
+attestation encore courante. Le contrôle avant bail
+refuse alors toujours le propriétaire invalide.
+ROOT fait vérifier si la référence du manifeste peut
+disparaître au même jeton par `/root/m2_standards_c2`,
+en lecture seule sur `91ce488`, avant d’écrire le
+témoin complémentaire. La preuve du cas sans inventaire
+garde sa portée. Astra reprend le writer pour les deux
+corrections de format, avant Clippy et Rustdoc par ROOT.
+
+#### Sélection F003 intégrée à la composition
+
+`fcb114f1664917958a0940be133c35670513b352` applique les
+deux seuls écarts Rustfmt. ROOT vérifie le diff des arbres
+avec `49ff52e`, sans delta fonctionnel ni d’assertion.
+Sur `51f5e9453210124d68498ef0828b0966875f3d44`, arbre
+`52d7f6391e9202d44a875dbd330dc24cb9e4b4de`, Rustfmt,
+Clippy strict et Rustdoc strict passent sur le même
+banc Docker, terminal 0. Les 27 tests de la composition
+précédente couvrent les mêmes entrées. Relevé
+`ready-queue-final-lints.log`.
+
+ROOT vérifie que `compose-dev` n’est dans aucun checkout,
+puis le fait avancer de `7ec7b62` à `51f5e94` en
+comparant la référence attendue. L’arbre relu est celui
+qualifié. `goal/g0003-m2` reste à `a4b5ed0` et
+`.git/index.lock` conserve l’inode `3079227477373045480`.
+Le cas A sans inventaire est qualifié sur la composition.
+Le passage du jalon et le nettoyage du checkout F003
+gardent leurs conditions.
+
+`/root/m2_standards_c2` établit que le retrait de la
+seule référence de manifeste peut laisser le jeton brut
+intact. L’horloge d’entrées observe `object_records`,
+et le retrait change `object_references` seulement.
+ROOT lui confie le témoin test-only sur `fcb114f` dans
+le même checkout. Il doit vérifier deux inventaires
+actuels, retirer la référence du seul run A puis
+constater les mêmes observations au même jeton avant
+un tour où B doit avancer. Le témoin reste à exécuter
+et la branche du chantier sert encore à cette action.
+
+Sol remet le témoin seul
+`7e60be3ce49d8ffcec09c46294eb375e02ad3744`. ROOT le
+compose avec `51f5e94` sur `580309c93c7834f15259a9c912763c8d03665530`.
+Le filtre exact
+`start_assignment_tests::t_f003_005_daemon_turn_skips_assignment_with_retired_plan_reference`
+échoue à la sélection sur `EvidenceUnavailable` en
+0,73 s, zéro ignoré, terminal 101. Il a atteint l’oracle
+du tour avec le même jeton et les deux observations.
+Docker Linux ARM64 hors réseau, Rust 1.94.1,
+`retired-plan-red.log` conservé.
+
+ROOT reprend `/root/m2_admission_compatibility`, Astra
+6.2 Max, comme écrivain sur ce témoin. La préparation
+retient l’identité et le digest attestés du manifeste,
+et la projection applique `require_run_manifest` sous
+writer avant Q15. Le retrait du seul manifeste doit
+écarter A et laisser B avancer, sans ouvrir d’objet
+supplémentaire sous writer. Les contrôles complets
+de l’élu restent requis. Les autres références d’effet
+gardent leur preuve de sélection à définir.
+
+Astra remet `8cbbf80f157fdb80bd00dd67a84f3be1890bba6f`,
+fils direct du témoin. Le checkout est propre et
+l’écriture libérée. ROOT teste la composition
+`7057b3e05e66913a92c3a6a834c8ed0ff6a6c8ef` dans Docker.
+Spec et Standards relisent en parallèle le delta figé
+sur Codex2. ROOT réutilise `/root/m3_recovery_entry_spec`
+(`01a221f9-9100-7123-b82c-b15f1ee82c7d`) et
+`/root/m3_mysql_principals_standards`
+(`01a221ac-baed-7080-9196-6a345ad27951`), déjà
+rattachés à ROOT. Les revues portent sur la portée du
+retrait et le coût des lectures sous writer.
+
+Les deux revues acceptent le retrait du manifeste. Q15
+et les deltas utilisent la même file, avec une lecture
+SQL ciblée par affectation attestée. Les erreurs SQLite
+remontent et aucun objet supplémentaire n’est lu sous
+writer. Les autres références restent vérifiées à
+l’engagement de l’élue.
+
+La composition `7057b3e` passe 28 tests dans Docker
+Linux ARM64 hors réseau, Rust 1.94.1. Les neuf cas
+`start_assignment_tests::t_f003_005_` incluent le retrait
+du manifeste au même jeton. Le rejeu du reçu, les 17 cas
+Store `t_f003_admission` et le cas Q15 à vingt leaders de
+`t_f003_scheduler_sqlite` passent aussi. Aucun échec ni
+ignoré. Le terminal 1 vient du seul écart Rustfmt à
+`start_assignment_tests.rs:3158` après les tests. Relevé
+`docker-manifest-reference-candidate.log`.
+
+Sol `/root/m2_standards_c2` reprend ce seul hunk, rend
+`2373248b9bac3b3179f7c2e8d10cea32cd758c8e` et libère le
+checkout. ROOT vérifie que le seul delta dans la
+composition `8585c89592630de02bd0162a8787329343809995`
+est le retour à la ligne avant `.await`, puis relance
+les lints sur cet arbre.
+
+Astra `/root/m2_admission_compatibility` reprend le
+diagnostic F012 en lecture seule sur `8585c895`. Il doit
+choisir le point d’entrée de fixture qui montre l’ordre
+entre un probe en attente et un candidat prioritaire
+avant et après le relais. Le checkout transport porte un
+diff dans `ollama_transport.rs` et reste à son chantier.
+
+#### Retrait du manifeste qualifié sur la composition
+
+Sur `8585c89592630de02bd0162a8787329343809995`,
+arbre `4c4b634abca31e8dcb4ee0f42c52d008c94e5271`,
+Rustfmt `--all -- --check`, Clippy strict et Rustdoc
+strict ciblés Store et daemon passent, terminal 0,
+Docker Linux ARM64 hors réseau, Rust 1.94.1. Les 28 cas
+sont applicables au même code et aux mêmes assertions.
+Relevé `docker-manifest-reference-final-lints.log`.
+
+ROOT fait avancer `task/g0003-m2/compose-dev` de
+`51f5e94` à `8585c895` avec comparaison de l’ancienne
+référence. Aucun checkout ne porte cette branche.
+La référence relue pointe sur l’arbre qualifié et
+contient le témoin et son correctif. Le jalon garde
+`goal/g0003-m2@a4b5ed0`, 13 lots sur 16 intégrés.
+`.git/index.lock` a toujours l’inode
+`3079227477373045480`, propriétaire inconnu. Le checkout
+et le pack F003 servent encore à la reprise sur la
+cible du jalon. Le classement mixte F012 et les autres
+références d’effet gardent leurs tests distincts.
+
+ROOT construit aussi `unleash-agent-worker` depuis
+`8585c895` sur le même banc. Empreinte SHA-256
+`ddde6d30fb2eae50a84a379fe446bb37ecf3c319993280b4661fcc99396c749f`.
+Avec ce binaire dans `UNLEASH_TEST_AGENT_WORKER_BIN`,
+`cargo +1.94.1 test --locked --offline --config
+/cargo-home/unleash-f002-mysql-locked/source-config.toml
+-p unleash-daemon --test t_f003_scheduler_sqlite --
+--include-ignored --test-threads=1` exécute les 12 cas,
+dont le cas Q15 déjà compté. 12 réussites, zéro échec,
+zéro ignoré, terminal 0, 3,17 s. La suite couvre le
+vrai worker du candidat, sa transition de démarrage
+et les réconciliations de fixture sous Linux ARM64.
+Relevé `docker-final-scheduler-worker-suite.log`.
+
+#### Témoin F012 du classement avec un candidat de contrôle
+
+Astra `/root/m2_admission_compatibility` trouve le point
+d’entrée `schedule_managed_generation` de la fixture
+`StagedGenerationFixture`. Le test fera concourir un
+contrôle prioritaire et le probe comme seul travail.
+Le rapport désigne le contrôle et incrémente le
+compteur des contrôles en présence de travail. Une
+valeur de zéro révélerait que le probe n’a jamais
+concouru. Le probe reste en attente et le pool reste
+vide. L’observation du contrôle ne change pas.
+
+ROOT réutilise le checkout M7 propre. La référence
+`task/g0008-m7/source-license-spdx@d184e1b` est préservée.
+`task/g0003-m2/f012-generation-mixed-queue` part de
+`8585c895`, où F003 et le relais F012 coexistent.
+Sol `/root/m2_standards_c2`, Codex2,
+`01a21c2b-227f-70a1-85b8-03c8874e1fc2`, parent ROOT,
+écrit le seul fichier de tests de
+`provider_probe_generation_service`. ROOT lance le
+filtre exact en Docker, puis rendra le checkout à M7
+après intégration et retrait contrôlé. La fixture
+utilise un listener synthétique. Le relais s’arrête
+avant toute préparation du transport.
+
+Sol rend `06965fd3e212af07ed0d1eb4af9a03ca86292295`,
+test seul. ROOT exécute en Docker Linux ARM64 hors
+réseau, Rust 1.94.1, registre local verrouillé.
+`-p unleash-daemon --lib
+provider_probe_generation_service::tests::t_f012_managed_generation_keeps_higher_priority_candidate_in_mixed_queue
+-- --exact` atteint la décision à `tests.rs:400` et
+rend le probe admis avec un compteur à zéro. Le
+contrôle prioritaire avait une preuve courante avant
+le relais. Un échec attendu, zéro ignoré, 0,34 s,
+terminal 101. Relevé `docker-mixed-q15-red.log` dans
+`f012-generation-mixed-queue-20261128`.
+
+ROOT attribue le correctif dans ce même checkout à
+`/root/m2_admission_compatibility`, Astra 6.2 Max,
+`01a221ef-353f-74a3-a089-1e84e2217f15`, Codex2, parent
+ROOT. La sélection doit comparer les deux candidats
+sans rendre le probe accessible à un autre exécuteur.
+Si elle privilégie le contrôle, le snapshot public,
+l’attente du probe et le pool ne changent pas. Si
+elle privilégie le probe, la transaction d’admission
+doit garder les contrôles d’horloge et d’autorité et
+commettre sa seule place. Le témoin reste inchangé.
+
+Astra livre `8e0c843161e1c70b7e15e4b858a471217a67e206`.
+La projection privée utilise les observations des pairs
+à la révision avant présentation et la preuve du probe
+à la révision suivante. Q15 et les deltas partagent
+cette vue. Le témoin mixte et ses suites voisines
+passent sur ce SHA en Docker, Rust 1.94.1, Linux ARM64.
+13 cas daemon de génération, 13 Store de préparation,
+9 cas F003 d’affectation, le rejeu du reçu, 17 Store
+d’admission et 12 de l’ordonnanceur sur le vrai worker.
+Total 65, zéro échec ou ignoré. Rustfmt, Clippy et
+Rustdoc passent, terminal 0. Relevé
+`docker-f012-composition-candidate.log`.
+
+La revue Spec relève un défaut de composition.
+Le filtre d’inventaire F003 s’applique à l’ordonnanceur
+automatique. La vue privée du probe garde une
+affectation observée dont l’inventaire est indisponible.
+Elle peut donc faire attendre le probe ou modifier
+les deltas dans un ordre inexécutable. ROOT garde le
+candidat hors de `compose-dev`. Sol reprend le writer
+sur `8e0c843` pour le témoin sans inventaire. Astra
+prépare en lecture seule le raccord du filtre commun
+aux révisions du relais, puis reprendra le seul
+correctif après le rouge observé.
+
+Sol remet le second témoin
+`3864c746ab8786c69deecb0c94a3f469cfdead1c`.
+Il engage A par `AssignTask` puis publie une
+observation de fixture sans inventaire. A est plus
+ancienne que P et courante au jeton de départ.
+Dans Docker Linux ARM64 et Rust 1.94.1, le filtre
+`provider_probe_generation_service::tests::t_f012_managed_generation_skips_workflow_without_inventory`
+avec `-- --exact` atteint `tests.rs:482`. Il rend
+`AgentWork(A)` au lieu de `ProviderProbe(P)`. Un
+échec attendu, zéro ignoré, 0,43 s, terminal 101.
+Relevé `docker-mixed-untestable-assignment-red.log`.
+
+ROOT rend le writer à Astra sur ce même checkout.
+Le lecteur doit préparer les inventaires et leurs
+coordonnées publiques. Le writer les compare avant
+la présentation du probe et applique le filtre aux
+pairs avec leur révision d’origine. Les deux ports
+utilisent le même critère pour la décision et les
+deltas, avec les échéances brutes préservées.
+Le cas de contrôle prioritaire et le nouvel oracle
+restent tous deux des critères de livraison.
+
+Astra livre `1fd735f094dde5720f9b46c38518aea74c75e7f5`.
+Les deux témoins passent dans la suite de génération
+du daemon, 14 cas. Les suites voisines passent aussi,
+13 en préparation Store, 9 d’affectation, le rejeu du
+reçu, 17 d’admission et 12 avec le vrai worker.
+66 réussites, zéro échec ou ignoré, Docker Linux
+ARM64 hors réseau, Rust 1.94.1. Le seul écart
+d’exécution de la commande est le format d’un import
+du test. Relevé `docker-f012-inventory-composition.log`.
+
+Spec accepte la même file d’inventaires sur les deux
+voies. Standards confirme le contrôle du jeton et
+la portée des lectures sous writer. Sa réserve
+concerne l’échéance de la vue privée. Une observation
+écartée garde son échéance brute et peut faire refuser
+un tour qui dépasserait cette limite. Le garde
+conserve la transaction intacte et la prochaine
+demande relit la file. ROOT conserve cette borne
+conservatrice sur la composition et laisse ouverte
+la qualification d’une échéance calculée après
+filtrage pour le relais privé.
+
+#### Classement F012 qualifié sur la composition
+
+Sol applique le seul écart de retour à la ligne des
+imports sur `ae5e0f57f75c049512da8e6a1e9a29d7ccd5f2bb`.
+ROOT vérifie l’absence de delta de logique ou
+d’assertion. Rustfmt, Clippy strict Store et daemon
+et Rustdoc strict passent sur ce SHA, terminal 0.
+L’arbre qualifié
+`c142dcbbc9c4f59b9d3f0a5d8826ea9114f38ac2`
+garde la preuve des 66 cas de `1fd735f`. Relevé
+`docker-f012-inventory-final-lints.log`.
+
+ROOT fait avancer `task/g0003-m2/compose-dev` de
+`8585c895` à `ae5e0f5` par comparaison de l’ancienne
+référence. Aucun checkout ne porte cette branche.
+La référence et son arbre sont relus. Le jalon reste
+sur `goal/g0003-m2@a4b5ed0`, 13 lots sur 16. Le
+verrou SMB garde l’inode `3079227477373045480`.
+La branche de chantier et le pack gardent la preuve
+pour l’intégration du jalon. La qualification de
+l’échéance privée reste ouverte.
+
+Le checkout emprunté est rendu à M7. ROOT vérifie
+`task/g0008-m7/source-license-spdx` à `d184e1b2`,
+la référence d’origine, et un état Git propre. La
+composition `ae5e0f5` reste sans checkout.
+
+#### Première exécution du témoin F012 sur SQLite
+
+Docker Linux ARM64 hors réseau, Rust 1.94.1, source
+`0a6f1d3c7538dc7764d8fc8ee41c3c3a94d4b0eb`. Les
+sources du renderer et les trois empreintes des actifs
+correspondent au candidat M2 `ae5e0f5`.
+`-p unleash-daemon --lib broker_journal::sqlite_tests::admitted_workflow_attempt_keeps_model_authorization_event_after_restart -- --exact`
+lance le seul test avec un spy et aucun dispatch. Le
+journal renvoie `ContractViolation`, motif d’incertitude
+de journal. Le démontage de la fixture déclenche ensuite
+`Cannot block the current thread from within a runtime`
+dans le destructeur du writer. Le test termine en
+SIGABRT, code 101, sans preuve de relecture.
+Relevé dans `f012-attempt-action-20261128`.
+
+La lecture du flux sur ce SHA par Sol `/root/m3_ast_c2`
+isole un refus déterministe avant la transaction.
+`broker_journal.rs:137` rejette l’origine `Invocation`
+lors de la projection. Le writer exige aussi le contrôle
+interne à `broker_writer.rs:150`. Le contrat F012 exige
+une invocation `running` pour l’appel nominal.
+
+ROOT réemprunte `.claude/worktrees/g0003-m2-backup-terminal`,
+branche d’origine `task/g0003-m2/backup-terminal@62b599e`,
+pour reprendre `task/g0003-m2/f012-attempt-action@0a6f1d3`.
+Sol `/root/m3_ast_c2`, parent ROOT, Codex2, possède le
+seul test. Il engage le démarrage de fixture et garde
+la fermeture hors runtime Tokio pour mesurer le refus
+sans second panic. ROOT conserve le writer, le port de
+résultat et la réouverture comme étapes à qualifier.
+
+`0b7991c76a9e541228781a89c4670c33732d3385`
+engage le fait `InvocationStarted` via les ports Store,
+relit la même tentative `running`, son bail et sa lignée,
+puis établit sa cause exacte. La fermeture du Store se
+fait hors du runtime. Dans Docker, le filtre précédent
+reproduit le refus `ContractViolation` du journal en
+un échec de test normal, zéro ignoré et terminal 101.
+Relevé `docker-f012-started-receipt-red.log`. Un appel
+à `sed` sans RTK est signalé par l’agent. La lecture
+concernée a été refaite avec le préfixe obligatoire.
+Le chemin natif du sous-agent est connu, son UUID
+de conversation indisponible dans l’outil.
+
+Sol reprend la variante fermée de projection et
+d’écriture pour un appel modèle d’invocation `running`.
+L’oracle lie l’autorité et l’événement de démarrage à la
+tentative et au bail. ROOT exécute le filtre et les
+régressions des dispositions déjà en service. Le
+port vers le fournisseur et les résultats restent ouverts.
+
+Sol remet `79ae84b15cbdb73a26f105425d9a32ecaa7ca45d`, avec
+checkout libéré. Le contrôle du writer relit démarrage, principal,
+tentative, projet, lignée, bail et bundle. Le témoin ajoute le refus
+d’un simple `InvocationAdmitted` et demande la même cause après
+réouverture. `git diff --check` passe dans la remise. ROOT vérifiera
+ces deux résultats dans Docker. Le producteur de manifeste, le
+dispatch et l’observation restent à raccorder.
+
+Docker Linux ARM64 exécute le témoin `79ae84b` (un réussi, zéro
+ignoré, terminal 0). Relevé `docker-f012-started-receipt-candidate.log`.
+Spec confirme le rattachement durable au démarrage et au bail.
+Standards relève que l’appelant présente le refus déterministe du
+Store comme un commit incertain. Sol ajoute sur `b0ce8a9` une
+assertion du motif exact avant de corriger sa propagation.
+Les assertions zéro écriture et réouverture restent inchangées.
+ROOT garde le filtre Docker. La vraie issue de commit inconnue
+conserve son traitement et sa continuation.
+
+Docker confirme le rouge sur `b0ce8a9`. Le motif lu est
+`Authorizing journal commit uncertain; retain evaluation identity`,
+le motif attendu est `Invocation start evidence unavailable`.
+Un échec, zéro ignoré, terminal 101. Relevé
+`docker-f012-start-evidence-reason-red.log`. Le même Sol reprend
+le port journal et le mapping broker. Les vrais résultats inconnus
+et les autres chemins sont conservés. Aucun dispatch fournisseur
+dans ce lot.
+
+Sol remet `568b04eb387e18dbbf467c8e164366acce4a652a` avec un
+diagnostic distinct. Standards retient le candidat. Une chaîne
+du Store ne prouve pas la provenance avant écriture et la même
+interface propage les erreurs de notification après commit.
+Sol reprend le type d’erreur fermé et la frontière de retour
+postcommit. L’oracle, la continuité des commits inconnus et
+la fermeture du dispatch restent les critères du lot.
+
+#### Refus déterministe et reprise après commit F012
+
+Le témoin seul `936bc3b4876e1b1cb7501fa2f5c10e0c43d85148`
+révèle l’autre régression dans Docker. Le retour injecté après
+le commit fait répondre `Invocation start evidence unavailable`
+au lieu de conserver l’évaluation à reprendre. Un échec, aucun
+ignoré, terminal 101. Le témoin constate d’abord la ligne déjà
+engagée et l’absence de dispatch.
+
+Sur `6ca81775147c6670cddbf00927b1b5006cbb6f3d`, le filtre exact
+réussit, un test sur un, zéro ignoré. Le refus précoce porte
+`EVIDENCE_UNAVAILABLE` et aucune action ni événement. Après
+le commit, la continuation retrouve la même évaluation, puis
+l’événement d’autorisation après réouverture. Les deux axes
+Spec et Standards rendent GO statique sur ce delta. Rustfmt
+signale trois fichiers du lot et deux fichiers hérités. Le
+commit `c7d6c0e9a97154b500b32e01ac828927bf70c282` reproduit les
+neuf hunks Rustfmt des trois fichiers du lot et libère le checkout.
+
+ROOT calcule la fusion avec `compose-dev@ae5e0f5` par
+`git merge-tree --write-tree`, code 0, arbre
+`13264dd54bbf19be168f00e01f5585facb1a73b3`. Les sources du
+renderer sont identiques à celles du donneur. ROOT réserve le
+checkout libéré `g0003-m2-backup-terminal` pour la composition
+`task/g0003-m2/f012-reprise-composition`. La qualification sur
+cet arbre et le passage sur la branche de composition restent
+à faire. Le verrou SMB continue à protéger le checkout principal.
+[Rouge après commit](../../../evidence/g0003-m2/f012-attempt-action-20261128/docker-reprise-postcommit-936bc3b.log) ·
+[Témoin corrigé](../../../evidence/g0003-m2/f012-attempt-action-20261128/docker-reprise-typee-6ca8177.log)
+
+Le checkout compose par une fusion ordinaire `--no-ff` en
+`f7b8848dd07a67e9973159a76507ee42597a460f`, arbre attendu et
+`git diff --check` à zéro. Les deux relectures statiques du
+delta de composition maintiennent le verdict sur la reprise.
+La recherche d’une évaluation durable, issue de `ae5e0f5`,
+préserve la continuation existante et accepte le même contexte
+après un redémarrage. ROOT exécute les régressions SQLite et
+broker sur le SHA composé, avec lints et Rustfmt. Le verrou
+d’index du checkout principal est observé inchangé.
+
+La première compilation de `f7b8848` s’arrête avant les tests.
+`decision.rs` utilise encore quatorze constructions unitaires
+du type désormais fermé `BrokerJournalError`. Un diagnostic
+`E0308` signale aussi le permis attendu par référence. Sol
+remet `b48826897e98211926f0ae6cd071c8c70499238d` sur la même
+branche de composition. Seules les quatorze constructions
+changent pour `Unconfirmed`. Le code emprunte déjà le permis
+via `as_ref()`. ROOT vérifie la disparition éventuelle de
+`E0308` sur ce SHA, puis les tests et les lints.
+[Compilation d’intégration](../../../evidence/g0003-m2/f012-attempt-action-20261128/docker-reprise-compose-f7b8848.log)
+
+`b488268` compile le daemon et passe les trois témoins SQLite
+de commit et reprise. `E0308` disparaît. Le second binaire
+d’essai trouve deux dernières constructions unitaires dans
+`t_f017_regressions.rs`. Sol les transpose mécaniquement dans
+`76b5ec5838ed776e2b1849ea52290867bf112489`, dont la recherche
+Git ne retrouve plus ces formes. ROOT vérifie de nouveau sur
+ce SHA. Aucune fusion sur `compose-dev` à ce stade.
+[Régressions liées](../../../evidence/g0003-m2/f012-attempt-action-20261128/docker-reprise-compose-b488268.log)
+
+Docker passe les trois cas SQLite et 35 régressions du broker
+sur `76b5ec5`, zéro échec ou ignoré. Rustfmt signale trois
+hunks. Clippy s’arrête sur le nom de champs du type privé
+`RunningInvocation` et une attente de lint devenue inutile
+dans une fixture Store. Sol reprend le formatage et les
+deux lints, avec les mêmes assertions. La fusion sur la
+branche de composition attend l’arbre vert.
+[Test de la composition](../../../evidence/g0003-m2/f012-attempt-action-20261128/docker-reprise-compose-76b5ec5.log)
+
+`adf9bae7b0f947063963aed5e440b862444b81d0` passe à nouveau les
+38 essais et Rustfmt. Clippy atteint le daemon et relève cinq
+écarts. `8158c5f` partage trois fixtures entre les suites
+existantes et extrait la construction de la requête du broker.
+Sa compilation s’arrête sur l’attente `dead_code` de la fixture
+workflow, sans essai exécuté sur ce SHA. Sol établit que quatre
+suites utilisent les helpers différemment et limite l’attribut
+au module de fixture dans `abee1567489ed53f6a6c29b93b9b235cb0c6d7f8`.
+ROOT transfère le candidat dans Docker et garde le verrou du
+checkout principal à part de cette qualification.
+[Résultats sur adf9bae](../../../evidence/g0003-m2/f012-attempt-action-20261128/docker-reprise-compose-adf9bae.log)
+[Compilation sur 8158c5f](../../../evidence/g0003-m2/f012-attempt-action-20261128/docker-reprise-compose-8158c5f.log)
+
+#### Reprise F012 intégrée à la composition
+
+Docker Linux ARM64 sur `abee1567489ed53f6a6c29b93b9b235cb0c6d7f8`
+passe `broker_journal::sqlite_tests` pour le daemon (3/0/0) et
+`t_f017_regressions` pour le broker (35/0/0). Rustfmt et Clippy
+strict `--all-targets -D warnings` passent pour `unleash-daemon`,
+`unleash-action-broker`, `unleash-store` et `unleash-model-router`.
+Terminal 0. ROOT avance `compose-dev` de `ae5e0f5` à ce même SHA
+par fast-forward vérifié. La branche de tâche est supprimée et le
+checkout emprunté revient propre sur `backup-terminal@62b599e`.
+Les preuves restent associées à la qualification du jalon M2.
+`goal/g0003-m2@a4b5ed0` reste à 13 lots intégrés sur 16. Le verrou
+SMB est encore observé avec le même inode.
+[Campagne exacte](../../../evidence/g0003-m2/f012-attempt-action-20261128/docker-reprise-compose-abee156.log)
+
+### 28 novembre — Écriture Git rétablie sur la copie principale
+
+Louis fournit depuis le NAS la table Samba administrateur et la
+lecture privilégiée des ouvertures de `.git/index.lock` et de
+`.git/index`. La table ne contient aucune ouverture du verrou.
+`lsof` montre une ouverture Samba en lecture sur l’index et
+aucune sur le verrou. Ce fichier régulier vide remonte au
+25 novembre, 02 h 26 min 18 s CET, mtime `1795569978`.
+Son inode est `3735945` côté NAS et `3079227477373045480`
+dans le montage SMB. L’opération d’origine reste inconnue.
+
+Le Mac compte 2 639 processus Git en attente système pour
+2 642 visibles, tous dépôts. L’échantillon de leurs répertoires
+est indisponible. Cette mesure documente un incident distinct
+de la présence et de l’ouverture du verrou exact.
+
+Sur autorisation explicite de Louis, ROOT vérifie le type,
+la taille, l’inode et la date côté NAS, puis déplace ce seul
+fichier vers `.claude/evidence/g0003-m2/index-lock-20261128.qOS9bCRY/index.lock`.
+Le fichier source disparaît. L’empreinte SHA-256 de l’index
+sur le NAS reste
+`79da9f333ea179361d303c3b52a7eb553bca2aa266a92e496eea8adbfab707f1`.
+
+Sur le Mac, dans `/Volumes/personal_folder/Unleash`, ROOT
+exécute `git update-index --force-write-index` via RTK. Code 0.
+Git a pris et refermé son verrou. L’empreinte des entrées
+`git ls-files --stage -z` est identique avant et après
+(`e1c325d3e3dff924745f6c950f865113fd2b93191980b0afbb57313e54162795`).
+HEAD est `a4b5ed0c3487164b53c6d3ed556a1254a979a8d8`, sur la branche
+du jalon. Le relevé en lecture seule comptait 50 chemins suivis
+modifiés et 70 entrées non suivies groupées.
+
+Sur Codex2, Sol `/root/m2_spec_c2` (UUID
+`01a21c2a-e822-7c70-a349-d4963e1debe1`) cartographie les deltas
+F003/F012 à reprendre depuis `abee156` sur la base `a4b5ed0`.
+Sol `/root/m2_standards_c2` (`01a21c2b-227f-70a1-85b8-03c8874e1fc2`)
+mesure les chevauchements avec les changements locaux. ROOT
+garde l’écriture de la copie principale et la qualification Docker.
+La composition du schéma courant remplace le port historique V021.
+
+### 28 novembre — Port du transport Ollama intégré
+
+Spec et Standards isolent le delta de `a92badb` et comparent les blobs
+aux versions présentes dans la copie principale. ROOT réutilise le checkout
+propre `g0006-m5-cli-op` depuis `d39d8fa` pour composer le port `f3ad51a`.
+Le premier cache hors réseau ne contient que `url` 2.5.9, contre 2.5.8 dans
+le verrou de M2. Le registre Cargo général du même banc contient 2.5.8.
+La compilation sur ce cache relève les quatre imports manquants. ROOT
+ajoute le fichier de liaisons de protocole de `a69b151`, identique dans
+`a92badb`. `e9266ff9482b39f0510270ec8c6f080350ed89ed` concerne onze
+chemins. Les manifestes Cargo racine, les SQL et le verrou Cargo conservent
+les octets de la base.
+
+Docker Linux ARM64, Rust 1.94.1, sources de ce SHA et registre général
+hors réseau. `cargo test --locked --offline -p unleash-model-router
+--all-features --lib` donne 94/0/0. `cargo test --locked --offline
+-p unleash-protocol --test t_f012_endpoint_destination` donne 4/0/0.
+`cargo fmt -p unleash-model-router -p unleash-protocol -- --check` puis
+`cargo clippy --locked --offline -p unleash-model-router --all-targets
+--all-features -- -D warnings` terminent à 0. Terminal du banc 0.
+
+ROOT qualifie `git restore --source=<candidat> --staged --worktree` suivi
+de `git merge --ff-only` sur une fixture Git avec un fichier modifié hors
+périmètre. Sur M2, l’index ne contient aucun changement préparé. Les blobs
+du périmètre correspondent au candidat, à la base ou à `43b9e09`, joignable
+depuis `compose-dev`. Aucun octet local unique dans les onze chemins.
+ROOT prépare ces seuls chemins, vérifie l’arbre indexé, puis avance
+`goal/g0003-m2` vers `e9266ff`. L’arbre
+`2f846c8c61e85e36f6df1cf36c65cf0e4c8e922e` est celui testé dans Docker.
+L’état Git hors périmètre reste identique avant et après, SHA-256 du relevé
+`503461ed7147` en abrégé. L’index est libre. M2 reste à 13 lots sur 16.
+Le raccord du probe au daemon, le pair natif et les gates de clôture restent ouverts.
+
+Après vérification, la branche `task/g0003-m2/f012-router-port` est supprimée
+sans force et le checkout prêté revient propre sur `task/g0006-m5/cli-op@d39d8fa`.
+Les quatre fichiers de preuve résumés, 32 525 octets logiques, et l’ancien
+verrou vide en quarantaine sont retirés. La source Docker du port, 14 804 Kio
+alloués, est retirée après dernier usage. Les absences sont vérifiées.
+
+### 28 novembre — Port de l’observation de génération F012
+
+La revue `/root/m2_spec_c2` trouve sur `e9266ff` la préparation jusque
+`Authorizing`. La première dépendance du parcours HTTP complet est la
+preuve d’écoute du service local détenu. Le port indépendant reprend
+l’observation de résultat, la projection du profil et la clôture du
+probe avec reçu et watermark uniques. Il concerne le Store et le helper
+de destination, à partir de `0f71177`, `4a54a05`, `c967c5e`, `5355592`,
+`4f26b78`, `7bcc3d4` et `e82d5e8`. Les tables nécessaires existent
+dans le schéma SQLite courant. Les scripts SQL restent hors périmètre.
+
+ROOT prête `g0003-m2-backup-terminal` depuis `62b599e` et crée
+`task/g0003-m2/f012-generation-observation@e9266ff`. L’écrivain
+`/root/m2_spec_c2` (UUID `01a21c2a-e822-7c70-a349-d4963e1debe1`,
+parent ROOT, compte actif de la session) porte les seuls chemins
+autorisés. ROOT qualifiera le fait, la relecture après rejeu,
+l’issue inconnue et les régressions Connect/Inventory dans Docker.
+
+ROOT qualifie `312a32db021fb2b7f08434549e5dc6a2d03245de` en Linux ARM64
+avec Rust 1.94.1 sur `unleash-bench:1.94.1-bookworm-20261124`, registre
+général et target Docker communs. Les tests Store `t_f012_connect_store`,
+`t_f012_inventory_store` et `t_f012_profile_versions` réussissent à
+46 + 9 + 44. Les cinq tests du protocole `t_f012_endpoint_destination`
+réussissent. Les campagnes Cargo utilisent `--locked --offline`.
+`cargo fmt -p unleash-store -p unleash-protocol -- --check` et
+`cargo clippy --locked --offline -p unleash-store --lib --test t_f012_connect_store --test t_f012_inventory_store --test t_f012_profile_versions -- -D warnings`
+terminent à 0, comme le terminal du banc. Les 104 tests ont zéro échec
+et zéro ignoré. `/root/m2_standards_c2` confirme les 23 chemins et
+l’absence d’assertion retirée. L’état hors de ces chemins reste identique
+après le fast-forward sur l’arbre vérifié `023002f39b8e4903206593794917d133ed9b6364`.
+La branche de tâche intégrée est retirée sans force. Le checkout prêté
+revient propre sur `task/g0003-m2/backup-terminal@62b599e`. M2 reste à 13/16.
+
+### 28 novembre — Banc Docker et caches communs
+
+ROOT remplace l’attribution d’un banc par worktree par le sélecteur `shared`.
+Il réutilise `unleash-bench-m4b-20261125`, l’image locale
+`unleash-bench:1.94.1-bookworm-20261124` (Linux ARM64, Rust 1.94.1)
+et ses volumes `/cargo-home` et `/cargo-target`. Le renderer conserve
+le magasin commun `/opt/pnpm-store`. Le mandat de validation précise
+maintenant le label et le SHA de chaque chantier. Le banc garde le verrou
+de la compilation jusqu’à la fin de la commande. Le nouveau profil courant
+désactive l’incrémental et les symboles de debug pour réutiliser les
+profils déjà employés par les campagnes ciblées.
+
+`/root/m2_smb_reconcile_astra` (UUID `01a2214b-0ddd-7af3-bf0e-7d21e1a6af1e`)
+porte le lanceur et le kit. `/root/m2_standards_c2` (UUID
+`01a21c2b-227f-70a1-85b8-03c8874e1fc2`) vérifie les anciens conteneurs et
+volumes. `/root/m3_recovery_entry_spec` (UUID `01a221f9-9100-7123-b82c-b15f1ee82c7d`)
+contre-vérifie l’exclusivité et la provenance. Les trois relèvent de ROOT et
+du compte actif de la session. L’agent F008 a confirmé le même banc puis
+remis son prochain commit à valider.
+
+Sur `ca862e9`, `create shared` garde l’ID `3ddb8d3869d9`, et le prévol
+confirme image, montages, toolchain et écritures. ROOT exécute
+`cargo +1.94.1 test --verbose --locked --offline -p unleash-domain --test state_transitions`
+sur `312a32d`, `a8339a3`, puis deux fois sur `312a32d`. Chaque commande
+donne 11 réussites, zéro échec et zéro ignoré. Les deux changements de
+source réutilisent 48 dépendances et recompilent `unleash-domain` seul.
+Temps Cargo dans cette série : 2 445 ms, 534 ms, 532 ms et 120 ms.
+La reprise immédiate du même SHA ne compile aucune dépendance ni crate.
+Le premier lanceur de mesure échouait avant Cargo faute de `/usr/bin/time`
+dans l’image. La mesure retenue utilise `date` dans le conteneur.
+
+Le premier lot retire dix répertoires incrémentaux sans consommateur, créés
+et modifiés depuis plus de 48 heures. Il représente 4 785 420 Kio alloués.
+L’espace libre de la VM passe de 33 656 549 376 à 38 532 907 008 octets
+pendant l’opération. Le volume conserve les bibliothèques compilées. Le banc
+arrêté `unleash-bench-m3b-20261125` et son volume Cargo privé sont retirés
+sans force. Leurs absences et le montage du cache partagé sont vérifiés.
+
+Le correctif `6fd2e65` rend le SHA complet obligatoire pour `shared` et
+signale un verrou abandonné en le conservant. Le banc rend 2 pour un SHA
+absent, 3 pour un SHA différent et 3 pour le PID mort de la fixture.
+Deux commandes concurrentes donnent deux terminaux à 0. La seconde annonce
+l’attente du verrou. Les essais A et B donnent à nouveau 11 réussites chacun.
+Le preflight dans le banc valide l’empreinte `ae8ad3bcbaf2b077`. `pnpm install
+--frozen-lockfile --offline --store-dir /opt/pnpm-store` et `pnpm run build`
+passent sur A8339A3. Le dossier candidat vérifie 27 schémas et 3 816 liens,
+avec zéro erreur et zéro avertissement dans la même image.
+
+Le commit `82f25b7921aafb79ee240dc8fb94ffd280fc5fe5` intègre les 21 chemins
+d’outillage et de gouvernance sur `goal/g0003-m2`. Le script exécuté garde
+le blob qualifié et les fichiers produit gardent leurs blobs. Le runner
+se lance désormais depuis le checkout canonique, quel que soit le chantier.
+Les variantes locales des règles et l’état Git hors périmètre sont préservés.
+
+Le banc arrêté `unleash-bench-bterm-20261125` et son volume privé sont aussi
+retirés et absents de Docker. Sa couche représentait 174 261 840 octets.
+La copie Rust a été comparée à `0690ad7`, toujours dans Git. Les seules
+différences portent sur les sorties générées de Tauri.
+
+ROOT retire le worktree intégré `g0003-m2-bench-tools`, son contexte
+d’image reconstructible et sa branche locale sans force. L’absence du
+chemin et celle de la ref sont confirmées. Le registre passe de 18 à 17
+worktrees, checkout principal inclus. Les deux copies de sources Docker de
+la campagne, totalisant 261 920 Kio, sont également retirées. Les worktrees
+M3 déjà intégrés restent à réconcilier avec leurs consommateurs SMB.
+
+Le dossier vivant est régénéré et vérifié dans la même image, avec 27
+schémas, 3 860 liens, zéro erreur et zéro avertissement. Le contrôle
+`current_state.py . --check` rend 0. Dix-huit journaux bruts, 142 677 octets
+logiques, sont retirés après consignation des preuves ci-dessus et vérification
+de l’absence de lien actif. Les révisions acceptées restent dans Git.
+
+
+### Raccord du service de génération F012 sur M2
+
+ROOT demande à `/root/m3_ast_c2` (même session active, Sol 6.2 Max)
+d’identifier le delta réutilisable entre
+`82f25b7921aafb79ee240dc8fb94ffd280fc5fe5` et
+`abee1567489ed53f6a6c29b93b9b235cb0c6d7f8`. Lecture des objets Git
+uniquement. Le résultat attendu est le port minimal jusqu’à l’observation
+d’un service local de test, sur la version exacte du profil. L’intégration
+du Store `312a32d` sert de base. ROOT garde les écritures et le banc Docker
+partagé. Le schéma courant et les autres lots M2 ne font pas partie de ce
+port.
+
+
+#### Préparation de la destination du profil Ollama
+
+ROOT réutilise `g0003-m2-backup-terminal` à partir de son checkout propre
+sur `62b599e`, pour `task/g0003-m2/f012-generation-endpoint` sur `82f25b7`.
+`/root/m2_spec_c2` (`01a21c2a-e822-7c70-a349-d4963e1debe1`, parent
+ROOT, compte de la session) porte le témoin T-F012-013, REQ-MODEL-013/015,
+depuis `99456d5`. La commande de préparation doit laisser l’action en
+`Authorizing` et déclarer le modèle et la destination littérale loopback
+du profil exact. Le témoin compare la référence durable et les octets
+retenus, puis constate qu’aucune connexion n’a été ouverte. Le placement
+reste ouvert. Après le rouge ROOT, le hunk du même commit remplace
+l’assemblage manuel par la projection Store de `312a32d`.
+
+Qualification dans `tools/bench/bench.sh … shared`, même image
+`unleash-bench:1.94.1-bookworm-20261124`, registre Cargo général hors ligne,
+label stable `m2-f012-generation-endpoint-1128`. Journal du test dans
+`g0003-m2/f012-generation-endpoint-20261128` du dossier d’évidence. ROOT
+vérifie le filtre exact, puis la suite de ce fichier et les lints ciblés.
+Retour à `task/g0003-m2/backup-terminal` après acceptation.
+
+
+### Retrait de l’ancien banc M4
+
+ROOT vérifie que `unleash-bench-m4-20261125` (`44201685b926`) est arrêté,
+sans PID, commande attachée ou redémarrage configuré. Les deux marqueurs
+de ses copies désignent `cba2886`, intégré à M4, et `adeebef`, conservé
+dans les branches `task/g0005-m4/ipc-raccords` et
+`task/g0005-m4/f010-inventory-repair`. Les preuves historiques gardent
+leur recette. Les nouvelles validations M4 reçoivent le banc commun.
+Sans forcer, ROOT retire l’ancien conteneur et son seul volume privé
+`unleash-bench-unleash-bench-m4-20261125-cargo-home`, qui n’avait aucun
+autre montage. Les deux absences sont vérifiées. Docker donnait
+191 236 915 octets pour la couche écrivable. Le volume de compilation
+commun et le banc actif `3ddb8d3869d9` restent présents. Le prévol du banc
+commun rend 0 avec Rust 1.94.1. ROOT ne déduit aucun gain disque hôte de
+la taille logique.
+
+
+Sur `1f572937912a2ec65a75dfd64185b2e7fa8dbd99`, le banc partagé compile
+en 48,06 s puis le filtre exact échoue à l’assertion « l’intention du
+profil natif doit être matérialisée ». 0 réussi, 1 échec, 0 ignoré,
+4,26 s pour le cas, terminal 101. Le même registre, le même renderer
+et le même répertoire de source sont réutilisables pour le correctif.
+ROOT relaie le rouge à `/root/m2_spec_c2` et lui confie le seul
+constructeur de manifeste. [Trace du rouge](../../../evidence/g0003-m2/f012-generation-endpoint-20261128/docker-endpoint-red-1f57293.log)
+
+L’appui `/root/m3_ast_c2` confirme les dépendances du raccord suivant :
+`473bf4f` pour l’attestation de la fixture native, les hunks F012 de
+`99456d5` pour l’observation du service, `043e8cb` pour la relecture
+de l’`Authorizing`, `a3eecfa`, `c98a95e` et `8719b11` pour le job
+et son permis, `d517181` et `aafc252` pour le transport. Les commandes
+du nominal Darwin et leurs gates restent attribuées au runner dédié.
+
+
+### Intégration de la préparation F012 sur M2
+
+`/root/m2_spec_c2` livre `960dfa5d1bb3f03e9239a264bf2267eea7ec0c95`.
+La préparation utilise les références du profil exact, dont l’adresse
+loopback pour Ollama managé. Le test rouge `1f57293` reste identique.
+Le banc partagé et le registre Cargo général exécutent ces commandes
+sur le SHA du correctif, avec le renderer issu des mêmes entrées :
+
+```sh
+cargo +1.94.1 test --locked --offline -p unleash-daemon --test t_f012_probe_mandates_ipc
+cargo +1.94.1 fmt -p unleash-daemon -- --check
+cargo +1.94.1 clippy --locked --offline -p unleash-daemon --lib --test t_f012_probe_mandates_ipc -- -D warnings
+```
+
+Neuf réussites, zéro échec ni ignoré. Après transfert du correctif,
+le build ciblé dure 11,21 s, l’exécution des cas 2,32 s. Rustfmt et
+Clippy strict réussissent, terminal du banc 0. La revue indépendante
+`/root/m2_standards_c2` (`01a21c2b-227f-70a1-85b8-03c8874e1fc2`)
+confirme l’oracle du témoin, la conversion typée et le sous-delta déjà
+présent dans la copie de travail.
+
+ROOT compose le merge `4e6300df1c5b400f6bd3bede577ca3f3088708c1` sur
+`goal/g0003-m2`, arbre exact de `960dfa5`
+`b88f19879f1e27d5bf80a4ac9474c2ce7fd68bf1`. Les deux entrées d’index
+sont alignées sur cet arbre. Les deux fichiers de travail conservent
+leurs empreintes, et les hunks du placement dans la copie locale
+restent disponibles. Aucun changement de schéma ni de verrou Cargo.
+Le témoin confirme `Authorizing`, corps et digest retenus, zéro connexion,
+dispatch et réservation. La preuve de placement puis de génération
+reste ouverte. M2 conserve 13 lots intégrés sur 16.
+
+
+Après acceptation, ROOT rend le checkout propre au lot Backup Terminal,
+`task/g0003-m2/backup-terminal@62b599e`. La branche
+`task/g0003-m2/f012-generation-endpoint` est supprimée sans force, puis
+son absence est vérifiée. Sous le verrou du banc, ROOT confirme que la
+source Docker porte `960dfa5`, retire cette copie reconstructible
+(248 704 Kio alloués) et vérifie son absence. Deux journaux verts F012
+et F008 sont retirés après dépôt de leurs résultats dans les journaux
+canoniques, 33 341 octets logiques. Les traces liées aux tests rouges
+restent accessibles depuis le suivi.
+
+
+### Reprise du broker F012 sur le jalon M2
+
+`4e6300df1c5b400f6bd3bede577ca3f3088708c1` contient le port
+`Authorizing`, et les trois fichiers du broker concernés sont identiques
+à la base historique `a92badb`. Le correctif historique `043e8cb` reste à
+porter depuis la branche de composition. Cette tranche qualifie la
+reconstruction du broker à partir de l'évaluation engagée et de
+l'intention exacte, en mémoire, avant l'adaptateur Store du daemon.
+
+ROOT réutilise le checkout propre `g0006-m5-cli-op`, sur
+`task/g0003-m2/f012-resume-authorizing@4e6300d`. La branche CLI reste à
+`d39d8fa`. `/root/m3_ast_c2` reprend en écriture exclusive le seul
+témoin `17df9b2` pour T-F012-015 / REQ-MODEL-015. ROOT attend l'échec
+sur l'identité de l'évaluation au SHA du témoin avant le port
+de `043e8cb`. Aucun réseau ni dispatch dans cette fixture. Les commandes
+Cargo ciblent `unleash-action-broker`, hors ligne dans le banc commun,
+image `unleash-bench:1.94.1-bookworm-20261124`, label
+`m2-f012-resume-authorizing`, preuves `g0003-m2/f012-resume-authorizing`.
+
+
+Le témoin porté seul sur `063bd00f22ba26b45b82889d06ef1d9f23ef8245`
+compile dans le banc commun et exécute
+`cargo +1.94.1 test --locked --offline -p unleash-action-broker --test t_f017_regressions t_f012_015_generation_authorizes_the_existing_evaluation_after_broker_reconstruction -- --exact`.
+Le broker donne un autre identifiant que `0xf0121500`, avec 0/1/0, 34
+filtrés et terminal 101. Le correctif seul, porté avec provenance sur
+`000a80daa197f47b4235fb0099d635a903b2fe83`, rend 35/0/0 pour la suite
+`t_f017_regressions`. `cargo +1.94.1 fmt -p unleash-action-broker -- --check`
+et `cargo +1.94.1 clippy --locked --offline -p unleash-action-broker --lib --test t_f017_regressions -- -D warnings`
+passent dans la même exécution, terminal 0. La compilation de la suite
+sur le correctif prend 7,02 s, celle de Clippy 4,32 s.
+
+La revue indépendante `/root/m2_standards_c2` (UUID
+`01a21c2b-227f-70a1-85b8-03c8874e1fc2`) confirme le retour avant écriture
+si l’intention diverge ou si la lecture est indisponible. Le témoin
+vérifie deux phases, le même identifiant et zéro dispatch. Le journal
+mémoire fournit les preuves de ce lot. L’adaptateur SQLite reste à qualifier.
+ROOT intègre `8d7d51ea0ef99857d6ef41a744f8071090aad5bb` sur
+`goal/g0003-m2` avec l’arbre identique au candidat
+`60b6b111c0fbad46472e4a715cbf98a71daff052`.
+Le checkout CLI est rendu propre sur `task/g0006-m5/cli-op@d39d8fa`
+et `task/g0003-m2/f012-resume-authorizing` est retirée sans force.
+Les gates de sortie M2 et le push `dev` restent ouverts.
+
+### Retrait de deux bancs sans source
+
+Les conteneurs arrêtés `unleash-bench-b-20261125` (`13b48a52789d`)
+et `unleash-bench-fix-20261125` (`8a48b6568599`) ont chacun une
+couche écrivable de zéro octet et un volume Cargo privé de 25 octets.
+Le diff Docker montre uniquement les points de montage et l’init.
+Aucun chantier actif ne référence leurs noms et chaque volume privé
+est monté uniquement par le conteneur à retirer. ROOT retire les deux
+conteneurs et les deux volumes exacts sans force. Les absences sont
+vérifiées. Le banc `3ddb8d3869d9` reste en marche avec l’image et les
+montages communs. Aucun gain conséquent d’espace n’est attribué à ce
+retrait. Le gain mesuré de 4 876 357 632 octets reste celui de la purge
+incrémentale du 28 novembre.
+
+`/root/m2_smb_reconcile_astra` (UUID
+`01a2214b-0ddd-7af3-bf0e-7d21e1a6af1e`) confirme la fin des mandats
+sur les deux checkouts M3 hérités et leurs deux ascendances. Le statut
+des deux checkouts est propre, fichiers ignorés compris. La vérification
+locale par `proc_listpidspath` s’arrête sur le premier chemin avec
+`errno 22`. Les consommateurs de ces chemins SMB restent indéterminés.
+ROOT reprendra leur retrait lorsque le contrôle pourra couvrir ces chemins.
+
+
+La copie Docker `/work/src-m2-f012-resume-authorizing` est retirée
+sous le verrou du banc après contrôle du SHA de source, des processus
+invités et de l’absence de montage sur sa racine. Absence constatée,
+15 036 Kio alloués retirés. Les deux journaux F012 relus représentent
+14 137 octets logiques. Le rouge porte le SHA-256
+`bb8e99695fe02bd6dc80e100c1babcfa6868d07f0c6ffa99eee463d6205a6d9c`,
+le vert `a696c4d8fce986c423702036133916d382c00025dc95d4073269a570d76f1104`.
+Leur recette et les résultats sont consignés dans la section F012.
+
+Les deux journaux F012 sont retirés après examen et reprise des résultats
+ci-dessus. Leur absence et celle du pack vide sont vérifiées.
+
+
+### Adoption du banc commun par les lots M2, M3 et M4
+
+Les trois mandats et leurs relèves reprennent l’image commune, le label
+par lot et le SHA exact. Sur les trois candidats intégrés
+`8d7d51e`, `dac7911` et `acd4e1b`, les suites ciblées totalisent
+35 + 16 + 19 réussites, avec Rustfmt et Clippy stricts. Les trois
+checkouts empruntés ont été rendus propres et les branches de tâche
+retirées. Le retrait des trois copies de source Docker représente
+519 996 Kio alloués. Le prévol final confirme les écritures et la
+toolchain du même conteneur. Le registre garde 17 worktrees.
+[Preuve M2](#reprise-du-broker-f012-sur-le-jalon-m2) · [Preuve M3](../g0004-m3/journal.md#intégration-du-worker-natif-et-de-sa-reprise) · [Preuve M4](../g0005-m4/journal.md#intégration-du-contrôle-du-bail-f010)
+
+
+### Reprise de la phase Authorizing dans SQLite
+
+ROOT vérifie `goal/g0003-m2@8d7d51ea0ef99857d6ef41a744f8071090aad5bb`.
+Le port du broker est prouvé sur journal mémoire. L’adaptateur SQLite
+garde la réponse par défaut. Les témoins historiques `50149d3` et
+`c9be01c` décrivent le parcours du probe admis. Le second passe par
+une entrée sous `cfg(test)`, distincte du raccord produit retenu ici.
+
+`/root/m3_ast_c2` (`01a21c36-40e1-7660-884a-30cf06a96a7a`,
+Sol 6.2 Max, parent ROOT, compte actif) est
+l’écrivain du seul témoin. Il réutilise `g0006-m5-cli-op` sur
+`task/g0003-m2/f012-sqlite-authorizing@8d7d51e`. La branche CLI reste
+à `d39d8fa`. Le témoin reprend par le port journal l’intention et
+l’évaluation exactes déjà engagées sur SQLite jetable dans l’autorité
+courante, sans ajout de phase. F012, REQ-MODEL-013/015. La lecture
+de phase reconnue mais fermée doit être distinguée de l’action absente.
+ROOT contrôle le rouge puis le correctif distinct sur le banc `shared`,
+image `unleash-bench:1.94.1-bookworm-20261124`, label
+`m2-f012-sqlite-authorizing`, preuve `g0003-m2/f012-sqlite-authorizing`.
+Aucun contrôle exécuté à l’affectation. Le checkout doit revenir à sa
+branche CLI après acceptation. Le fichier canonique `broker_journal.rs`
+possède un WIP local limité à la visibilité de `decision`. ROOT préserve
+son contenu lors de la composition.
+
+Le témoin seul `428817a53f54bc621c80d25fee047e4e5b05b67f` compile
+après préparation du renderer hors ligne. Le premier appel au banc a
+échoué avant exécution car le dossier de preuve manquait. Une fois le
+dossier créé, `cargo +1.94.1 test --locked --offline -p unleash-daemon
+--lib broker_journal::sqlite_tests::t_f012_015_sqlite_journal_loads_the_exact_pending_generation_authorization
+-- --exact` donne 0 réussi, 1 échec, 43 filtrés, code 101. Il confirme
+`Ok(None)` à la lecture d’une intention déjà engagée en `Authorizing`.
+L’écrivain reprend le port SQLite et son adaptateur sur ce SHA. Le
+writer, la preuve et l’identité de l’évaluation restent dans la même
+autorité de lecture. Les effets du consommateur seront testés séparément.
+
+
+### Validation ciblée du port Authorizing
+
+Le raccord `ae27550` donne 30 essais ciblés réussis, puis le banc
+s’arrête sur deux écarts Rustfmt. Après formatage, `d2f645f` repasse
+les trois essais de `broker_journal::sqlite_tests`, les treize de
+`t_f012_probe_preparation` et les quatorze de `t_f018_012_broker_phases`.
+Aucun échec ni ignoré. `cargo +1.94.1 fmt -p unleash-store -p unleash-daemon
+-- --check` et Clippy strict des deux suites Store passent.
+Clippy `-p unleash-daemon --lib --tests -- -D warnings` s’arrête sur
+16 erreurs dans `start_assignment_tests.rs`. Le fichier est identique
+entre `8d7d51e` et `d2f645f` et possède du travail local à préserver.
+ROOT isole `clippy -p unleash-daemon --lib` à entrées inchangées.
+Les revues `/root/m2_spec_c2` et `/root/m2_standards_c2` lèvent les
+réserves sur le port, la cohérence de snapshot et le témoin. Le témoin
+couvre la reconstruction du journal dans la même époque et le report
+de la même intention, avec première évaluation sans prédécesseur.
+
+La commande séparée `cargo +1.94.1 clippy --locked --offline
+-p unleash-daemon --lib -- -D warnings` réussit dans `shared`
+sur `d2f645f8f6798f8b1882d28654e08c69e74cb73b`, terminal 0.
+ROOT intègre en `39f21f5995396c51a0b08eb64f985fd8b9ea2b07`, même arbre
+`1314b0f525b1ae49c5abcb0c2feb3dd49cfa9085`. L’index est propre.
+La visibilité locale de `decision` reste la seule différence des
+quatre fichiers concernés dans le checkout canonique. La couverture
+du consommateur, l’évaluation qui suit un résultat temporaire et la
+gate Clippy d’ensemble restent ouvertes. Le compteur est de 13/16.
+
+Sous le verrou du banc, le contrôle du SHA et l’absence de processus
+actifs et de montages imbriqués autorisent le retrait de la copie
+`/work/src-m2-f012-sqlite-authorizing` (248 728 Kio alloués) et de
+`/work/src-m4-f010-lease-expiry` (250 540 Kio alloués). Les deux absences
+sont vérifiées. Le même conteneur, l’image et les volumes communs
+restent utilisés pour les campagnes M3 suivantes.
+
+ROOT rend `g0006-m5-cli-op` propre à `task/g0006-m5/cli-op@d39d8fa`.
+La branche `task/g0003-m2/f012-sqlite-authorizing` est supprimée par
+`git branch -d` et sa ref est absente. Les preuves brutes déjà acceptées
+sont clôturées après transcription. Le journal Docker du candidat
+`d2f645f` reste utile au traitement des diagnostics Clippy de M2.
+L’inventaire des images `unleash-bench:*` ne montre que l’image
+`2d81ec8639f1`. Les bancs historiques arrêtés qui contiennent des
+couches propres restent à qualifier. `docker diff` sur `m3k0` n’a pas
+répondu sous quinze secondes, sans preuve d’équivalence de la source.
+
+La recette du banc sur `496fe4f3798a6baa90aed7ec8e56299b902e22f3`
+précise le réemploi du renderer et des dépendances compatibles. Ce
+commit change uniquement `tools/bench/README.md`. Le banc M3 de
+composition réutilise le rendu de `1ff34bf`, entrées identiques selon
+`git diff --exit-code 1ff34bf d1b1d98 -- apps/gui-renderer`. Le premier
+build des tests Store sur le candidat composé recompile six crates
+locales en 8,16 s et aucune dépendance du registre.
+
+## 29 novembre — Contrôle des affectations et continuation F012
+
+Le banc `shared` est en service sur l’image `unleash-bench:1.94.1-bookworm-20261124`. ROOT réutilise deux checkouts propres et leurs branches d’origine restent disponibles.
+
+- `/root/m2_standards_c2` (`01a21c2b-227f-70a1-85b8-03c8874e1fc2`, Sol 6.2 Max) possède uniquement `start_assignment_tests.rs` sur `task/g0003-m2/assignment-lints@496fe4f`, dans `g0006-m5-cli-op` prêté par `task/g0006-m5/cli-op@d39d8fa`. Il remet `97c762a7f949e195c14e07be1ed9021c43f1432f`, checkout propre. Les quatre scénarios existants gardent leurs observations. ROOT engage Rustfmt, leurs quatre filtres et Clippy strict `--lib --tests` dans `.claude/evidence/g0003-m2/assignment-lints/`. Les revues Spec et Standards lisent le diff figé. Le WIP canonique sur ce fichier reste réservé à ROOT.
+- `/root/m2_spec_c2` (`01a21c2a-e822-7c70-a349-d4963e1debe1`, Sol 6.2 Max) confirme sur `496fe4f` que le job du daemon laisse la génération préparée en `Authorizing`. Les ports Store sont présents. Les donneurs `ea7dc24` et `a3eecfa` séparent la continuation de fixture et ses ports natifs. `/root/m3_ast_c2` (`01a21c36-40e1-7660-884a-30cf06a96a7a`, Sol 6.2 Max) prépare le témoin exact `t_f012_015_start_hands_off_the_same_prepared_probe_once` dans `task/g0003-m2/f012-generation-consumer@496fe4f`, checkout `g0006-m5-gui-socle` prêté par `task/g0004-m3/sqlite-source-schema@0b7f21c`. La preuve attend un effet de fixture mémoire, un résultat durable et le même reçu au rejeu. Après le rouge métier, ROOT qualifie le port sur le banc dans `.claude/evidence/g0003-m2/f012-generation-consumer/`. Le transport natif, son autorité de liaison et la relecture au socket ont des critères distincts.
+
+Le parent des agents est ROOT, dans le compte actif. Une fois chaque arbre vérifié et intégré, ROOT rend son checkout, libère sa source Docker et retire sa branche temporaire après vérification des consommateurs.
+
+### Intégration du contrôle Clippy M2
+
+Le banc vérifie `97c762a7f949e195c14e07be1ed9021c43f1432f` après réemploi du renderer de `496fe4f`. `git diff --exit-code` confirme les entrées renderer identiques. `cargo +1.94.1 fmt -p unleash-daemon -- --check`, `cargo +1.94.1 test --locked --offline -p unleash-daemon --lib start_assignment_tests::` et `cargo +1.94.1 clippy --locked --offline -p unleash-daemon --lib --tests -- -D warnings` terminent à 0. Quatre cas passent, zéro échec et zéro ignoré, 40 tests filtrés. Scope du contrôle Clippy limité au daemon, quatre témoins exécutés.
+
+Les avis indépendants `/root/m2_lints_spec` et `/root/m2_lints_standards` acceptent le delta figé. Ils confirment la préservation des scénarios, des cardinalités, des révisions et du digest épinglé. Leur lecture statique et `git diff --check` font partie de l’acceptation. Le lanceur de ces revues a rendu leurs chemins natifs.
+
+Le commit de fusion `23621b41aecd1c96492817f779637b9a36f01189` a l’arbre contrôlé `40d187061321b5bc372c040c16a914e78dd72b5e`. ROOT met temporairement de côté le seul hunk local de `start_assignment_tests.rs`, vérifie le blob conservé, applique et vérifie à rebours le patch d’origine sur l’arbre intégré. Le diff local conserve 113 ajouts, et l’index est propre. Le retrait du stash temporaire est confirmé. `dev` garde sa qualification propre.
+
+Le checkout `g0006-m5-cli-op` est rendu propre à `task/g0006-m5/cli-op@d39d8fa`. La branche `task/g0003-m2/assignment-lints` est supprimée par `git branch -d` et la ref est absente. Le renderer de la source Docker est repris par F012 après contrôle d’égalité de `apps/gui-renderer`, dans le même conteneur et sans nouveaux volumes. ROOT conserve sa réservation jusqu’à la fin de ce contrôle.
+
+### Rouge de la continuation F012
+
+`59d5636acbc388d87ef318c65d3954c9f3a88286` extrait le même job de démarrage et porte le témoin à générateur de fixture. ROOT exécute `cargo +1.94.1 test --locked --offline -p unleash-daemon --lib provider_probe_generation_service::tests::t_f012_015_start_hands_off_the_same_prepared_probe_once -- --exact`. Sous `shared`, avec les entrées renderer identiques à `496fe4f`, le test compile et échoue à l’assertion métier. Zéro appel au lieu d’un avec l’action toujours `Authorizing`. Un cas en échec, 44 filtrés et terminal 101. Le candidat est rendu à son écrivain pour raccorder la continuation et l’observation du résultat. La qualification du démarrage par socket avec transport natif reste ouverte.
+
+Le pack de lint accepté et l’ancien journal de diagnostic sont retirés après revue, soit 75 756 octets logiques sur cinq fichiers. Le rouge F012 sert encore à la qualification et reste disponible. `0618ef62cde53d5ad0f27ea08ffc38ff7f5f1974` rend le consommateur prêt pour le même test. L’écrivain libère le checkout. ROOT fixe les entrées de composition avant intégration.
+
+Le même exact réussit sur `0618ef6`, un cas vert et zéro échec ou ignoré, 44 filtrés. Rustfmt signale trois fichiers et l’enchaînement s’arrête avant Clippy, terminal 1. Spec accepte le nominal de fixture. Standards relève la réservation encore détenue après certains refus définitifs et l’absence de reprise du placement après `Wait`. `start` attend toujours le producteur natif attesté. ROOT garde le candidat et les preuves. Le donneur `fe9de12` offre la transaction de disposition avant dispatch. Le lecteur de reprise d’un placement stagé doit être distinct de la première préparation. `/root/m3_ast_c2` prépare `t_f012_015_reuses_staged_generation_after_wait` au même point d’entrée. La disposition du refus et le rejeu de placement attendent chacun leur preuve.
+
+Sur `af174aa73ebe0b996b8501b0c685f7d68a88442b`, le nouveau témoin
+laisse une preuve de placement et l’action `Authorizing` tandis qu’une
+invocation de fixture occupe la place. Après libération, il rejoue le même
+reçu sans nouvelle observation de placement. Dans `shared`, filtre
+`cargo +1.94.1 test --locked --offline -p unleash-daemon --lib
+provider_probe_generation_service::tests::t_f012_015_reuses_staged_generation_after_wait -- --exact`,
+le code atteint l’assertion d’échange avec zéro au lieu de un. Un échec,
+45 filtrés, terminal 101. ROOT réemploie le renderer et le volume de M2.
+[Rouge du rejeu](../../../evidence/g0003-m2/f012-generation-consumer/red-wait-af174aa.log#L453)
+
+`/root/m3_ast_c2` reprend en écriture exclusive la continuation
+du même placement et reçu dans le checkout déjà affecté. La condition
+d’admission doit également exclure une continuation déjà prise en charge,
+dispatchée ou à l’issue inconnue. ROOT rejoue les deux témoins sur le SHA
+corrigé avec le même cache. La disposition des refus garde son lot de preuve.
+
+Le candidat `d0907788d727b1eb5d25241ffc5e7c6a02e80cee` passe les deux
+témoins séquentiels du nominal et du rejeu après libération. Le
+contrôle enchaîné s’arrête à Rustfmt sur quatre fichiers du lot.
+Spec confirme l’identité de l’évaluation, de la preuve de placement,
+du reçu et de l’unique résultat dans la même époque du daemon.
+Standards confirme statiquement le CAS writer qui retire l’attente
+seulement pour l’action d’origine, toujours `Authorizing` sans
+dispatch. L’admission concurrente reste sans témoin dynamique.
+
+ROOT applique Rustfmt dans le banc et reporte le seul formatage en
+`3d6d430653a672db58645921e57944b86424763e`. Dans `shared` sur ce SHA,
+`cargo +1.94.1 fmt -p unleash-daemon -p unleash-store -- --check`,
+`cargo +1.94.1 test --locked --offline -p unleash-daemon --lib
+provider_probe_generation_service::tests::` et
+`cargo +1.94.1 clippy --locked --offline -p unleash-daemon -p unleash-store
+--lib -- -D warnings` réussissent. Deux essais, zéro échec ou ignoré,
+44 filtrés, terminal 0. La preuve couvre le transport de fixture.
+Le raccord des refus définitifs et du producteur natif garde sa suite.
+[Résultat au SHA formaté](../../../evidence/g0003-m2/f012-generation-consumer/green-wait-format.log#L18)
+
+Le double du job intervient après l’écriture du dispatch. Le refus
+typé du donneur `fe9de12` concerne une invite invalide, alors que cette
+fixture valide a une invite textuelle canonique. Le témoin suivant
+utilise le port privé du Store et une vraie admission de fixture.
+`/root/m3_ast_c2` reprend sur `3d6d430`, pour vérifier reçu stable,
+réservation rendue et zéro marqueur au refus avant dispatch.
+
+`3ce80f4f41f3aa9529198a66b15c19cb9071809b` porte le témoin
+`provider_probe_generation::disposition::tests::t_f012_015_preparation_disposition_releases_the_reservation_once`
+et réutilise la préparation détenue par les fixtures historiques.
+Le filtre exact Store en Docker confirme les absences de `dispose`
+et de l’identité opaque `admission.original` (E0432 et E0609).
+Terminal 101 avant exécution des assertions. [Rouge de compilation](../../../evidence/g0003-m2/f012-generation-consumer/red-disposition-3ce80f4.log#L120)
+
+Le type de refus typé du constructeur manque aussi. Le writer porte
+ses deux fichiers Rust depuis `e8b7797` et fige cette dépendance
+sur `0ee7207`. Le port Store issu de `fe9de12` est en cours, avec
+la reprise `Wait` conservée. Après remise, ROOT porte la clause
+du schéma d’événement et les contrats liés de `7dbb1f0` dans
+le même candidat. La qualification de ce candidat doit couvrir
+les témoins Store, protocole et daemon et le dossier régénéré.
+
+Le Store est porté sur `ba41874`. La relecture de revue confirme
+que la preuve et la transaction portent sur l’admission d’origine,
+la requête et la décision durables. Le témoin actuel appelle le
+writer privé. Le rejeu de la disposition elle-même et la lecture
+enchaînant un succès puis un refus gardent une preuve à établir.
+Le seul motif typé du port ne se produit pas avec le corps de fixture
+valide. L’adaptateur du parcours socket reste un chantier.
+
+ROOT porte le contrat en `40b0a5f`. Le hunk des interfaces est
+raccordé aux entrées présentes sur la branche. `regen.py` et
+`validate.py` dans l’image commune rendent 402 fichiers,
+421 checksums, 27 schémas, 35 documents validés et 3 819 liens.
+Zéro erreur et zéro avertissement. Digest
+`e80d038568d9f80781ff99db1fe7f95d9bad0db175a7a0d229abd672358c8f50`.
+Le diagnostic Rust des entrées de préparation est expurgé dans
+`204b3ff996103e03b23d61c43c2db0f979ee4968`. ROOT qualifie ce SHA en
+Docker Linux ARM64, Rust 1.94.1 et image `unleash-bench:1.94.1-bookworm-20261124`.
+La copie `m2-assignment-lints` conserve le renderer après vérification
+des entrées. Le prévol `cargo metadata --locked --offline` du registre
+SQLx signale `url` 2.5.8 indisponible pour cet arbre. Le registre par
+défaut du même volume fournit les dépendances de M2. Le volume
+`/cargo-target` reste commun.
+
+`cargo test --locked --offline` valide le filtre exact
+`t_f012_015_refusal_requires_exact_admission` (protocole, 1), le filtre
+exact `t_f012_015_preparation_disposition_releases_the_reservation_once`
+(Store, 1), la cible `t_f012_profile_versions` (Store, 44) et le module
+`provider_probe_generation_service::tests::` (daemon, 2). Les 48 tests
+passent, zéro échec ni ignoré. `cargo fmt -p unleash-protocol -p unleash-store
+-p unleash-daemon -- --check` et `cargo clippy --locked --offline
+-p unleash-protocol -p unleash-store -p unleash-daemon --lib -- -D warnings`
+passent, terminal 0. [Preuve du candidat](../../../evidence/g0003-m2/f012-generation-consumer/green-disposition-current.log)
+
+La preuve Store couvre une seule libération et le reçu de préparation de
+l’admission d’origine. Le rejeu de la disposition scellée, le passage
+succès puis refus, les cas de retour transactionnel et les gardes après
+dispatch restent à éprouver. Le checkout canonique porte déjà un raccord
+socket en cours. ROOT demande à `/root/m2_spec_c2` de comparer ces entrées
+au port du Store en lecture seule avant toute composition. La branche du
+jalon reste à `0048cce` et le compteur à 13/16.
+
+La lecture de `/root/m2_spec_c2` confirme que le checkout canonique
+contient le contrôleur des hôtes, son initialisation et la première
+mesure avec le `DispatchId` du lancement. Il dispose d’un témoin
+socket Darwin de réussite et de rejeu après redémarrage. La reprise
+de l’exécution managée doit conserver l’UUID du placement après
+`Wait`, remesurer le même dispatch et transmettre cette observation
+au constructeur. ROOT réconcilie les apports avec leur auteur avant
+de modifier ce checkout. Le témoin Darwin reste non exécuté.
+
+### Reprise F012 sur le même lancement après attente
+
+`/root/m3_ast_c2` (`01a21c36-40e1-7660-884a-30cf06a96a7a`, Sol,
+`strong`, parent ROOT) reprend `task/g0003-m2/f012-generation-consumer`
+à `204b3ff` dans `g0006-m5-gui-socle`. Il ajoute le témoin Store du
+couple `(placement, dispatch de lancement)` à travers `Wait`.
+Le test utilise le lancement attesté d’une fixture et la même
+commande, puis exige le même placement et la même preuve de
+lancement avec un seul reçu. Le dispatch de l’appel de modèle
+reste distinct. ROOT exécute le filtre exact dans l’image commune,
+label `m2-assignment-lints`, registre par défaut, pack
+`.claude/evidence/g0003-m2/f012-generation-consumer/`.
+Le témoin précède la projection et le raccord du consommateur
+`start`. L’adaptateur Darwin en cours reste préservé au canon.
+
+Le témoin seul `d2c898b272a83de78a3c7434d9724f6586eda627` appelle le
+writer de placement puis place l’admission en `Wait`. Il exige
+après rejeu la même évaluation et le même reçu, avec un seul
+placement et aucun engagement de génération. Le filtre
+`cargo +1.94.1 test --locked --offline -p unleash-store --lib
+provider_probe_generation::disposition::tests::t_f012_015_waiting_generation_reads_its_attested_launch_dispatch
+-- --exact` compile dans `shared` jusqu’à la comparaison. E0277,
+le lecteur rend un `Uuid` seul face à `(Uuid, DispatchId)`.
+Terminal 101 avant exécution du témoin.
+[Sortie du rouge](../../../evidence/g0003-m2/f012-generation-consumer/red-attested-launch-d2c898b.log#L120)
+
+Le même writer reprend le lecteur du placement et son appelant.
+Il doit garder la preuve existante du lancement, son identité et
+le refus d’un placement différent. Le raccord socket exploite
+ensuite cette paire pour retrouver le même hôte au lieu de
+rechercher une autre écoute.
+
+`90d243e53915df3aa4c44ef5f57f50a42b674c07` expose l’identifiant de
+la preuve et le `DispatchId` de son lancement attesté dans la même
+lecture Store. Au rejeu, le service vérifie l’égalité de la paire
+avant admission. ROOT reprend le même label Docker et le renderer
+à entrées identiques. Le premier contrôle `cargo +1.94.1 fmt
+-p unleash-store -p unleash-daemon -- --check` relève quatre écarts
+de formatage. Terminal 1 avant les tests. ROOT applique le diff
+exact de Rustfmt sur le checkout rendu par le writer.
+[Sortie](../../../evidence/g0003-m2/f012-generation-consumer/green-attested-launch-90d243e.log#L2)
+
+Sur le SHA `16d5e1c03dbb4e4e7668570ff9589b01b9071b46`,
+les quatre hunks Rustfmt n’affectent que la présentation.
+`cargo +1.94.1 fmt -p unleash-store -p unleash-daemon -- --check`,
+le filtre Store exact ci-dessus, le filtre daemon
+`provider_probe_generation_service::tests::` et
+`cargo +1.94.1 clippy --locked --offline -p unleash-store
+-p unleash-daemon --lib -- -D warnings` passent, terminal 0.
+Trois essais réussissent, aucun échoué ou ignoré. Le témoin Store
+conserve une preuve et aucun départ pendant `Wait`. Le témoin
+daemon rejoue le même couple sans nouvelle écoute et n’engage
+qu’une génération après admission. Les deux relectures indépendantes
+`/root/m2_f012_consumer_spec` et `/root/m2_f012_consumer_standards`
+acceptent le delta de comportement sur `90d243e`.
+[Validation](../../../evidence/g0003-m2/f012-generation-consumer/green-attested-launch-16d5e1c.log#L526)
+
+Le writer `/root/m3_ast_c2` reprend le raccord sur le même
+checkout. Le prochain témoin fixe le service de fixture à la première
+observation, puis réutilise le `DispatchId` retenu au rejeu. Le
+constructeur reçoit l’observation correspondante. Le WIP du dépôt
+racine est consulté en lecture seule. Les ports d’exécution managée
+et le permis IPC restent à composer sur leurs contrats existants.
+La validation du pair Darwin garde sa preuve dédiée.
+
+`8f4dfe147a6c9a3e6f563c9b5647256ebe95b596` exige une première
+observation sur le probe préparé exact puis, après `Wait`, une
+nouvelle mesure du seul lancement attesté. Le constructeur doit
+recevoir cette mesure et le même placement. Le filtre
+`cargo +1.94.1 test --locked --offline -p unleash-daemon --lib
+provider_probe_generation_service::tests::t_f012_015_reuses_staged_generation_after_wait
+-- --exact` échoue sur le seul E0432 prévu pour les deux éléments
+privés absents. Terminal 101 avant exécution. Le même writer
+reprend l’adaptateur. Le transport du témoin est en mémoire.
+[Rouge du raccord](../../../evidence/g0003-m2/f012-generation-consumer/red-observe-same-launch-8f4dfe1.log#L443)
+
+Le writer remet `9132108b56b0a9883afbf0c1ed739670644b5cc1`.
+Son aide de fixture, sous `cfg(test)`, compare le lancement et
+rattache la nouvelle mesure au placement retenu. Le prochain
+résultat observable est le même chemin appelé par `start` lorsque
+le daemon détient l’hôte admissible. ROOT confie au même writer le
+raccord des ports existants du contrôleur, du routeur et du permis
+IPC, sur le checkout déjà réservé. Le WIP canonique reste une
+référence en lecture seule. ROOT qualifie le prochain candidat
+produit au SHA dans le banc. Le témoin Darwin reste non exécuté.
+
+Le raccord `aeee10eb7b258477508a4b6eb201f9cee1f999e1` relie
+`start` au contrôleur de la même instance daemon et au port
+du routeur. Le job utilise le lancement attesté en reprise.
+Le constructeur et le job sont réels dans le témoin daemon,
+avec mesure de fixture et transport mémoire. Docker `shared`
+réussit deux tests `provider_probe_generation_service::tests::`,
+le filtre Store exact du placement et cinq tests
+`ollama_transport_tests::`. Huit succès, aucun échec ni ignoré.
+Rustfmt s’arrête avec huit hunks, terminal 1 après les tests.
+[Tests du raccord](../../../evidence/g0003-m2/f012-generation-consumer/native-bridge-aeee10e.log#L443)
+
+ROOT applique seulement les huit hunks et obtient
+`a1ba73fcc25314770e274484a00c42e24ba1637a`.
+`cargo +1.94.1 fmt -p unleash-daemon -p unleash-store
+-p unleash-model-router -p unleash-process-host -- --check`
+et `cargo +1.94.1 clippy --locked --offline -p unleash-daemon
+-p unleash-store -p unleash-model-router -p unleash-process-host
+--lib -- -D warnings` réussissent, terminal 0.
+[Formatage et Clippy](../../../evidence/g0003-m2/f012-generation-consumer/native-lints-a1ba73f.log#L197)
+
+La revue Spec accepte le parcours nominal et borne sa preuve au
+job avec mesure et transport doublés. Standards relève un résultat
+certain sans échange que le journal refuse après le marqueur de
+dispatch. Le writer reprend le témoin d’expiration du permis avant
+ouverture du canal. Il distinguera l’échec certain de l’issue
+inconnue après un échange non confirmé, selon REQ-MODEL-007.
+La disposition définitive avant dispatch, son rejeu et le témoin
+sur socket Darwin conservent leurs preuves ouvertes.
+
+### Expiration du permis F012 avant échange
+
+Le témoin `836d7aebde3dcc0d200a73005bdb68b4d167e8f4` compare un
+échange de fixture dont l’issue est inconnue à un permis qui expire
+après l’engagement du marqueur durable et avant l’ouverture du canal.
+ROOT exécute dans `shared`, label `m2-assignment-lints`, registre Cargo
+par défaut et image `unleash-bench:1.94.1-bookworm-20261124`.
+
+```sh
+cargo +1.94.1 test --locked --offline -p unleash-daemon --lib provider_probe_generation_service::tests::t_f012_007_distinguishes_permit_refusal_from_unknown_generation -- --exact
+```
+
+La compilation réussit et le témoin atteint le cas d’expiration.
+Il constate `Dispatching` au lieu d’`ObservedFailure` et un échec de
+journalisation. Un échec, 46 cas filtrés et terminal 101.
+`/root/m3_ast_c2` reprend le correctif sur le même checkout et le
+même mandat. L’acceptation exige l’observation et le reçu du dispatch
+exact, zéro échange et la libération des ressources. L’issue inconnue
+de l’autre fixture conserve son reçu et ses ressources.
+[Journal du témoin](../../../evidence/g0003-m2/f012-generation-consumer/red-permit-expiry-836d7ae.log)
+
+Le correctif `3809472d85605e14f5a20469d768c37e240dff3e` conserve
+l’expiration constatée à la prise du permis exact et engage
+l’observation, le reçu et la disposition dans une transaction.
+ROOT exécute `cargo +1.94.1 test --locked --offline -p unleash-daemon --lib provider_probe_generation_service::tests::`
+sur le même banc. Les trois tests passent, zéro échec ou ignoré,
+44 filtrés. Rustfmt ciblé rend 1 après les tests. Le journal
+indique le SHA et les hunks de présentation.
+[Résultat daemon](../../../evidence/g0003-m2/f012-generation-consumer/permit-result-3809472.log#L446)
+
+Spec et Standards constatent que l’exécuteur natif filtre la
+fraîcheur dans `bound` avant la demande de permis. Une expiration
+au C4 ne parvient donc pas au writer. Le témoin daemon prouve
+la disposition lorsque la demande exacte parvient au Store.
+Le candidat reste ouvert. Le même Sol écrit un témoin dans
+le module routeur, avec exécuteur produit, horloge manuelle
+et canal de fixture. L’oracle exige une seule prise corrélée
+et aucune ouverture du canal à l’expiration. L’identité
+divergente doit être refusée avant toute prise. ROOT mesure
+le rouge Docker puis qualifie le correctif sur le même cache.
+
+### 29 novembre — Reprise du refus de placement F012
+
+Le tour du writer historique `/root/m3_ast_c2`
+(`01a21c36-40e1-7660-884a-30cf06a96a7a`, parent
+`01a1eeb2-a996-7291-9f6d-1e99f6534683`, Codex2) est terminé.
+Sa remise est le témoin `3cb16dd31b3dcb8fc19c09057936916ea96f43bd`.
+ROOT (`01a226a1-5f33-7d40-9c52-414ce41adae8`) reprend le lot sur
+`task/g0003-m2/f012-generation-consumer` dans le checkout prêté
+`.claude/worktrees/g0006-m5-gui-socle`, propre au SHA du témoin.
+Le fichier réservé est `crates/unleash-model-router/src/ollama_transport.rs`.
+
+Le contrôle couvre REQ-MODEL-007 et REQ-MODEL-015. Après le marqueur de dispatch, le
+placement expiré doit parvenir au writer pour une décision corrélée
+avant tout échange. Une autre identité est refusée avant la prise
+du permis. Le contrôle utilise l’horloge et le canal synthétiques
+du routeur dans Docker hors réseau, sans fournisseur ni secret.
+Dans le banc `shared`, image
+`unleash-bench:1.94.1-bookworm-20261124`, label
+`m2-assignment-lints`, ROOT a exécuté le filtre exact :
+
+```sh
+cargo +1.94.1 test --locked --offline -p unleash-model-router --lib ollama_transport_tests::t_f012_007_expired_managed_placement_reaches_permit_refusal -- --exact
+```
+
+Le témoin compile et échoue sur le permis non sollicité pour le
+dispatch corrélé. La garde retourne `ollama_chat_binding_rejected`.
+Un échec, 95 filtrés, terminal 101. L’oracle garde zéro ouverture
+du canal et zéro observation dans les deux cas. La qualification
+Darwin et l’intégration au jalon restent ouvertes.
+
+Le correctif `35eee5f` sépare la liaison d’identité, la
+validité de l’autorisation et la fraîcheur du placement géré.
+Le writer reçoit le dispatch, l’action et le digest exacts. Le
+transport contrôle la fraîcheur avant toute ouverture du canal.
+La revue de `/root/revue_permis`
+(`01a226aa-6ed6-7ff1-bab5-11fee5aa07d2`, Sol 6.1 ultra, session
+du parent ROOT) confirme ces gardes et la conservation d’une
+issue inconnue après un échange non confirmé. Les témoins
+routeur et daemon couvrent séparément le canal synthétique et
+la décision du Store SQLite. Le socket Darwin reste à qualifier.
+
+Le banc réussit 96 tests unitaires du routeur et les trois tests
+daemon F012, sans échec ni essai ignoré. Clippy `--lib --tests`
+échoue sur 17 diagnostics dans les témoins. Seize proviennent
+du recul de `start_assignment_tests.rs` par rapport à
+`0048cce`, qui intègre déjà le correctif `23621b4`. Le dix-septième
+porte sur l’accès au seul événement d’autorisation attendu dans
+`provider_probe_generation_service/tests.rs`. ROOT étend la
+réservation à ces deux fichiers sur le candidat. Les scénarios
+et les assertions sont conservés, puis les deux groupes sont
+rejoués sous Clippy strict et Rustfmt. Le contenu suivi de la
+copie principale n’est pas utilisé comme source de remplacement.
+
+`43c3f58` restaure le témoin d’affectation exact de `0048cce`
+et le contrôle d’un seul événement F012. Les 103 essais et Clippy
+passent. Rustfmt relève dix hunks et `7c69884` les applique.
+Rustfmt et les 103 essais passent. Clippy détecte une fonction
+de 101 lignes dans le témoin reformaté. `5f05c59` raccourcit
+uniquement le message de diagnostic de l’assertion.
+
+Sur `5f05c5992eedf35c7b76b7912699c926261eabea`, les 96 tests
+`unleash-model-router --lib`, les trois tests daemon
+`provider_probe_generation_service::tests::` et les quatre
+tests daemon `start_assignment_tests::` réussissent, zéro échec
+et zéro ignoré. Rustfmt sur les deux crates et Clippy
+`--lib --tests -- -D warnings` passent dans le banc commun.
+Terminal 0. Le correctif produit reste celui relu sur `35eee5f`.
+Le reçu de la campagne finale reste disponible pour la composition.
+[Campagne Docker finale](../../../evidence/g0003-m2/f012-generation-consumer/router-permit-final-5f05c59.log)
+
+La même source passe deux cas du filtre Store
+`provider_probe_generation::`, 44 de `t_f012_profile_versions`
+et le témoin protocole `t_f012_015_ollama_preparation`.
+Les deux campagnes totalisent 150 cas verts, zéro échec ou ignoré.
+[Campagne Store et protocole](../../../evidence/g0003-m2/f012-generation-consumer/store-protocol-5f05c59.log)
+
+ROOT compare les 33 chemins du candidat aux 21 chemins de WIP
+produit par rapport à `0048cce`. Treize se recoupent. Six sont
+identiques, cinq sont suivis et différents et deux sont non
+suivis au canon, avec des octets distincts. Un essai à trois
+versions sur des copies temporaires fusionne le schéma d’événement
+et `ipc.rs` sans conflit textuel. Il relève un conflit dans
+`daemon.rs`, un dans `execution_scheduler.rs` et trois dans
+`provider_probe_generation_service.rs`. La suite doit réconcilier
+ces cinq hunks et les deux fichiers d’évaluation ajoutés des deux
+côtés. Les entrées des témoins F003/F012 sont à rejouer sur cette
+composition. L’intégration au jalon et le socket Darwin restent ouverts.
+ROOT retire les quatre journaux intermédiaires après avoir vérifié
+qu’aucun lien actif n’y renvoie. Leur absence physique est vérifiée.
+Ils contenaient 84 340 octets.
+Les deux journaux de `5f05c59` restent utiles jusqu’à la composition.
+
+#### Périmètre du catalogue SQLite de M2
+
+ROOT a demandé le rapprochement en lecture seule à
+`/root/schema_m2` (`01a226a5-b9da-7bc0-96e4-2d587de3bb17`,
+Sol 6.1 ultra, session du parent ROOT). Le delta M4
+`c6ff4f4..3f551dc` et le port M3 `dac7911..178149b` portent
+le même catalogue V030, avec les consommateurs des jalons suivants.
+`0048cce` utilise V021. Les contraintes ajoutées changent notamment
+les motifs fermés de sauvegarde. Un import complet changerait donc
+des opérations de M2 avant leur composition.
+
+ROOT retient la création directe du catalogue correspondant aux
+opérations composées dans M2, avec vérification à la réouverture.
+Reprendre les primitives F002 de `178149b` et la conservation du
+WAL de restauration présente dans les deux donneurs. Les ports F003
+et F012 gardent leurs réservations. Le hunk de publication de workflow
+dans `commands.rs` relève de M3. Le WIP M2 de ce fichier porte
+`CreateInvocation`. `writer.rs` et `qualification.rs` sont
+identiques entre le jalon M2 et les deux donneurs.
+
+La lecture des SQL de `0048cce` dans SQLite 3.54.1 en mémoire
+donne 101 tables, 30 index explicites et 236 déclencheurs après
+V021. `foreign_key_check` ne relève aucune violation et
+`quick_check` retourne `ok`. Le DDL direct de `178149b` donne
+109 tables, 31 index et 238 déclencheurs. Il ajoute les tables de
+découverte et de publication et retire `schema_migrations`.
+Ce relevé borne le catalogue préparatoire. Le runner Rust et
+la restauration M2 conservent leurs essais dédiés.
+
+La qualification du port portera sur `t_f002_005_schema_open`,
+`t_f002_001_atomic_commit`, les deux suites
+`t_f002_010_backup_restore` et `t_f002_010_backup_destination`,
+puis la barrière de démarrage daemon et les réouvertures F003/F012.
+Les 129 tests du candidat M3 `d1b1d98` couvrent son arbre et son
+catalogue. Le port M2 et ses tests restent à exécuter.
+
+### Composition du consommateur F012 avec le WIP M2
+
+Le checkout principal est toujours sur `0048cce`. Le candidat
+`5f05c59` est propre dans le checkout prêté `g0006-m5-gui-socle`.
+ROOT réutilise ce checkout comme unique writer de
+`task/g0003-m2/f012-generation-consumer`. La lecture indépendante de
+`/root/revue_permis` (`01a226aa-6ed6-7ff1-bab5-11fee5aa07d2`)
+compare le WIP de préparation et les appels d’évaluation à ces
+objets exacts. Les autres chantiers gardent leurs propres fichiers.
+
+Le premier contrôle obtient l’arbre `3d525f54afbef6d4c5234adb073f42501143fc82`
+avec `git merge-tree --write-tree 0048cce 5f05c59`, sans conflit
+entre les commits. Les écarts du WIP se traitent ensuite sur la copie
+prêtée. La qualification exige de préserver le permis IPC, le dispatch
+corrélé, l’observation du même lancement après attente et les oracles
+F003/F012 concernés. Le passage natif Darwin garde sa preuve dédiée.
+
+Le merge à deux parents `e1676b0` enregistre cet arbre. Dans
+`4e64b62`, ROOT conserve l’accès intra-crate à `authorizing`,
+les adaptateurs des témoins Darwin et la façade d’adoption du
+daemon sous garde d’activité. Le chemin socket conserve le permis
+et les deux gardes de drainage. Le schéma des événements reprend
+les blocs WIP pertinents. La planification reste intra-crate
+(`pub(crate)`) et son usage direct reste dans les tests.
+
+`/root/revue_permis` a contre-vérifié les neuf chemins de
+`e1676b0..4e64b62`. Aucun défaut bloquant relevé. Le témoin
+socket installe la fixture native via le contrôleur interne.
+Il ne couvre donc pas les façades publiques du daemon.
+Le paquet documentaire rend 0 erreur et 0 avertissement.
+Docker exécute 103 cas avec succès et Clippy strict passe.
+Rustfmt relève sept écarts de présentation dans les deux fichiers
+Darwin. Le commit `1841a63` corrige exactement ces écarts.
+
+`1841a63` passe les 150 cas ciblés F003/F012. Les deux échecs
+supplémentaires du banc de schémas venaient de la référence à
+l’URN `ipc-command:2` absente du registre du test. `ba8f48c`
+charge les schémas courants dans le registre hors ligne et
+rétablit les 15 cas. Les assertions métier sont conservées.
+Clippy strict passe sur les périmètres concernés.
+
+Après la précision de Louis sur le code pré-V1, `b5630b96`
+retire la façade publique `DaemonHandle` d’adoption du placement,
+qui n’avait aucun consommateur. L’IPC conserve le parcours
+avec permis. Le helper natif reste accessible aux témoins Darwin.
+Sur `b5630b96`, Docker réussit les trois tests de génération
+daemon, les quatre tests d’affectation et les quinze tests de
+schéma, avec Rustfmt et Clippy strict. Terminal 0. Les témoins
+Darwin n’ont pas été compilés ni exécutés dans Docker Linux.
+[Contrôle exact](../../../evidence/g0003-m2/f012-generation-consumer/compose-b5630b9.log)
+
+`/root/revue_permis` confirme le GO de la partie qualifiée.
+`/root/integration_f012` (`01a226cd-9e8d-7372-9bcc-ba801ba0f7de`,
+Sol 6.1 medium, session du parent ROOT) reçoit l’index et le
+checkout canonique en écriture exclusive pour le port. Il
+intègre `b5630b96` dans `goal/g0003-m2` et rend son bail.
+L’arbre HEAD correspond au candidat, le merge `e1676b0` est
+dans son ascendance et l’index est vide. Les 1 154 chemins hors
+delta gardent les mêmes empreintes. Le résiduel documentaire SQLite
+est réappliqué par fusion à trois voies. Manifest et checksums
+sont régénérés. `validate.py` rend 0 erreur et 0 avertissement.
+`git diff --check` rend 0. La preuve Darwin et les gates du
+jalon restent ouvertes.
+
+Après la remise du bail et l’acceptation des contrôles, ROOT
+rend `g0006-m5-gui-socle` propre à
+`task/g0004-m3/sqlite-source-schema@0b7f21c`. Le tip F012 est
+ancêtre de la branche M2. `git branch -d` retire
+`task/g0003-m2/f012-generation-consumer` sans force. La ref est
+absente. Le registre contient 17 worktrees et 67 branches locales.
+ROOT retire ensuite les préimages d’intégration et trois journaux
+intermédiaires, après transcription des preuves et contrôle des liens.
+Les 60 fichiers, totalisant 2 296 579 octets logiques, sont vérifiés
+absents. Le reçu Docker de l’arbre intégré reste disponible pour les
+gates de composition.
+
+#### Premier témoin du schéma courant F002
+
+La revue de `/root/schema_m2` (`01a226a5-b9da-7bc0-96e4-2d587de3bb17`)
+confirme que le changement d’ouverture se limite au Store. Le manifeste
+de sauvegarde conserve sa version et doit la comparer au snapshot.
+La restauration doit vérifier la source, la cible et la préservation du
+WAL. Les clients et le wire de M2 n’exposent pas d’état de migration.
+
+ROOT réserve `task/g0003-m2/f002-current-schema` à partir de
+`0048cce`, avec un index privé et aucun checkout supplémentaire.
+Le premier changement porte uniquement `t_f002_005_schema_open.rs`.
+Le témoin exige un format marqué sans registre de migrations, la
+réouverture de la même autorité avec son principal et le refus sans
+écriture d’un catalogue divergent. L’ancien Store doit compiler et
+échouer sur ces oracles avant le port du catalogue M2.
+
+Sur `cfd7b98`, `cargo +1.94.1 test --locked --offline -p
+unleash-store --test t_f002_005_schema_open` compile et rend
+deux échecs attendus, aucun ignoré, terminal 101. Le premier
+témoin obtient `(0, true)` pour le marqueur et le registre au
+lieu de `(1431194707, false)`. Le second obtient un Store ouvert
+face au catalogue divergent. Le correctif F002 est à écrire.
+[Sortie Docker](../../../evidence/g0003-m2/f002-current-schema/t-f002-005-cfd7b98.log)
+
+`129aadf` capture le DDL courant de M2. SQLite 3.54.1 reproduit
+en mémoire les 100 tables, 30 index et 236 déclencheurs dans
+l’ordre attendu. Le SQL initialise les deux horloges de l’admission.
+`foreign_key_check` reste vide et `quick_check` retourne `ok`.
+Les trois motifs de sauvegarde consommés par la révision restent
+fermés. Les deux motifs supplémentaires attendent leurs producteurs
+et consommateurs dans une évolution séparée.
+
+`10ab50a` raccroche le catalogue direct à l’ouverture, au snapshot de
+sauvegarde et à la restauration. Les deux témoins d’ouverture passent.
+Le test atomique révèle l’ancien nom de point d’injection.
+`23254ca` adapte les bancs de même révision et retire les scénarios
+de migration, puis `6c5fc58` corrige un import devenu inutilisé.
+Sur ce SHA, Docker exécute 26 tests dans sept filtres ou suites.
+Les cas vérifient l’ouverture, le rollback, la conservation avant refus,
+la sauvegarde, la restauration et le refus de démarrage du daemon.
+`cargo test --locked --offline -p unleash-store --tests --no-run`
+compile toutes les suites Store. Terminal 0.
+[Campagne Docker](../../../evidence/g0003-m2/f002-current-schema/schema-open-6c5fc58.log)
+
+ROOT compose ces changements avec `goal/g0003-m2@b5630b96` dans
+`e03347c`, arbre `9cf77b031a1a1efd81c967b1fb91d34c902c5966`.
+Le merge à deux parents est sans conflit. La campagne de composition
+et la revue produit de `/root/schema_m2` sont lancées. La propagation
+de l’ADR-23 dans le dossier M2 précède l’intégration.
+
+Sur `e03347c`, les huit filtres ou suites Docker totalisent 70
+succès, zéro échec d’assertion. Rustfmt relève quatre écarts dans
+le dispatch F012. Clippy strict s’arrête sur une attente de lint
+superflue de la fixture F012. La revue relève aussi des branches
+de lecture des anciens schémas encore présentes dans les
+consommateurs du Store. Les retirer fait partie du lot F002
+avant intégration. Les versions de contrats et les contrôles
+des données de la même révision restent applicables.
+[Contrôle de composition](../../../evidence/g0003-m2/f002-current-schema/compose-e03347c.log)
+
+La revue indépendante de `/root/schema_m2` rend un écart de contrat
+sur les branches qui sélectionnaient une ancienne version physique
+de SQLite. Les contrôles de la même révision sont conservés.
+`7a4bd39` sélectionne directement les requêtes d’admission et de
+projection actuelles. `de663dd` fait de même pour les relations
+fournisseur. `3533596` applique les lectures courantes du terminal
+en conservant l’autorité, les états du daemon et les filtres
+d’intentions, d’observations et de dispositions. La recherche des
+seuils historiques dans le Store Rust ne relève plus de comparaison
+de version physique. Les comparaisons de format à l’ouverture,
+la validation des snapshots et les versions des contrats restent.
+
+`de663dd` révèle trois appelants du helper broker à mettre à jour.
+`3533596` les corrige et passe les 18 tests F002 avant que le
+compilateur refuse un attribut de lint vide dans la fixture F012.
+`8b48fdb` retire cet attribut et applique les écarts Rustfmt
+observés. Les suites ciblées exécutent 18 cas F002, 17 cas F003,
+48 cas F012 dans le Store et 3 cas F012 dans le daemon, zéro
+échec et zéro ignoré. Rustfmt et Clippy `--lib --tests -- -D warnings`
+du Store passent. Terminal 0.
+[Contrôle exact](../../../evidence/g0003-m2/f002-current-schema/compose-8b48fdb.log)
+
+Sur le même SHA, deux suites SQLite terminal passent 64 cas et
+la suite backup F018 passe 14 cas. Six tests des mandats fournisseur
+et les quatre diagnostics du daemon passent. Terminal 0 et zéro
+ignoré. Les deux campagnes totalisent 174 cas réussis.
+[Lectures du catalogue courant](../../../evidence/g0003-m2/f002-current-schema/current-readers-8b48fdb.log)
+
+Deux contrôles complémentaires sur `8b48fdb` passent les six cas de
+plan d’exécution, treize cas de préparation, trois diagnostics Store,
+un cas d’inventaire Store et les trois cas d’inventaire IPC.
+Le total atteint 200 tests Docker réussis sur le même SHA, zéro
+échec et zéro ignoré. Aucun scénario CLI/PTY suspendu n’est relancé.
+[Contrôle des suites associées](../../../evidence/g0003-m2/f002-current-schema/final-adjacent-8b48fdb.log) ·
+[Inventaire IPC](../../../evidence/g0003-m2/f002-current-schema/inventory-ipc-8b48fdb.log)
+
+ROOT propage [ADR-23](../../../architecture/adr/ADR-23-current-database-schema.md)
+dans les autorités F002, SQLite, sauvegarde et démarrage du dossier de
+travail. `sync.py`, `index.py`, `regen.py` et `validate.py` passent. Le
+validateur lit 403 fichiers, 501 empreintes, 3 888 liens et 20 ADR.
+Il rend zéro erreur et zéro avertissement. `git diff --check` réussit.
+
+La revue F012 situe trois familles de fixtures qui construisent encore
+des identifiants de profil opaques. La préparation depuis le daemon résout
+un UUID publié et un mandat avant la construction. Le retrait de l’exception
+préexistante exige de faire adopter et actualiser le placement par les
+fixtures d’admission et de vérifier le budget distant à la couche qui le
+calcule. Le suivi F012 conserve les oracles de budget, de capacité et de
+placement. Le lot ne suppose aucune admission de génération distante.
+
+La revue de `/root/schema_m2` (`01a226a5-b9da-7bc0-96e4-2d587de3bb17`)
+confirme le précontrôle en lecture et la création atomique. Elle relève une
+divergence entre la vue SQLite qualifiée et le fichier de sauvegarde copié
+si le snapshot possède un WAL. Sur `0a5d068`, le nouveau témoin reçoit
+une activation alors que la présence d’un fichier annexe doit être refusée.
+`af241b4` qualifie un `db.sqlite` autonome avant d’engager la restauration
+et normalise le mode journal de la copie de sauvegarde seulement.
+Les 24 tests passent, puis Rustfmt demande un retour à la ligne dans le
+témoin. La contre-revue lève la réserve sur le snapshot et confirme que
+le WAL source reste pris en compte. `d128dbc` ne change que ce formatage
+depuis `af241b4`.
+
+Sur `d128dbcf1653f3dff905b11d6f714997eb2ad847`, Docker Rust 1.94.1
+rend terminal 0 pour `cargo fmt --all -- --check`, le Clippy strict du
+Store et les quatre suites d’ouverture, destination de sauvegarde,
+restauration et demandes F018. Trente réussites, zéro échec ou ignoré.
+La cible reste absente après un refus du snapshot et la source reste
+intacte. Le validateur du dossier amendé rend zéro erreur, zéro
+avertissement, 403 fichiers et 501 empreintes.
+[Contrôle final](../../../evidence/g0003-m2/f002-current-schema/backup-final-d128dbc.log)
+
+ROOT intègre `d128dbc` par avance rapide sur `goal/g0003-m2`.
+Le commit est l’arbre exact du banc. Sur 54 chemins concernés, seul
+`commands.rs` recoupe le travail local F003. Sa fusion à trois sources
+garde les quatre ajouts locaux et le retrait de la requête héritée.
+Les autres modifications suivies sont vérifiées à l’identique, aucune
+collision avec un fichier non suivi. L’index reste vide et
+`git diff --check` passe. La publication M2 sur `dev` et la campagne
+complète du jalon restent ouvertes.
+
+La branche de tâche est retirée sans forçage et son absence est vérifiée.
+Elle n’avait aucun worktree. Le dépôt compte 66 branches locales et
+17 worktrees. Les deux journaux provisoires de la correction de sauvegarde
+sont retirés après lecture et consignation de leur résultat. L’absence des
+deux fichiers est vérifiée, soit 6 109 octets logiques. Les résultats du
+dernier contrôle et les journaux utiles à la composition M2 restent
+disponibles dans le pack existant.
+
+### 29 novembre — Reprise de l’affectation et de la politique modèle
+
+La clôture F002 a changé le code intégré et les preuves de M2. Sur
+`d128dbc`, ROOT exécute maintenant le Clippy de toutes les bibliothèques
+du workspace avec toutes leurs features, `--locked --offline -- -D
+warnings`, dans Docker Linux ARM64 et Rust 1.94.1. Terminal 0.
+Les cibles de tests et les validations du produit gardent leurs contrôles.
+[Clippy des bibliothèques](../../../evidence/g0003-m2/f002-current-schema/m2-lib-clippy-d128dbc.log)
+
+ROOT reprend le témoin T-F012-002 préparé dans le checkout canonique
+pour la publication effective de la politique du rôle. Le cas utilise
+`SetSettings`, la projection `ReadSettings`, le redémarrage du daemon,
+le rejeu du même reçu et le refus de la révision périmée. Aucun appel
+modèle. Le candidat part de `d128dbc` et reprend le seul témoin dans
+`start_assignment_tests.rs` depuis le travail local. ROOT garde seul
+l’écriture des fichiers et de la branche de tâche, avec un index privé
+et les preuves sous `.claude/evidence/g0003-m2/role-policy-witness/`.
+
+En parallèle, `/root/integration_f012` (`01a226cd-9e8d-7372-9bcc-ba801ba0f7de`,
+parent ROOT, même compte, niveau strong hérité) reprend en lecture seule
+la comparaison F003 de `2373248` et `8585c895` au catalogue courant
+`d128dbc`. Il remet la séquence de port, les recouvrements locaux, les
+preuves réutilisables et les essais affectés. ROOT possède la composition.
+`/root/fermetures` (`01a226a5-946c-7781-ba4d-c371abc22306`, parent ROOT,
+niveau strong hérité) examine le banc M5 GUI arrêté en lecture seule.
+Le retrait dépend de la conservation des preuves et de l’identité des volumes.
+Aucun nouveau checkout ni scénario CLI/PTY désigné dans ces mandats.
+
+Le témoin local est identique au donneur `9f3dac2`. Sur `2e794d1`,
+`cargo +1.94.1 test --locked --offline -p unleash-daemon --lib
+start_assignment_tests::publishes_a_role_model_policy_through_settings`
+dans Docker atteint le vrai socket et échoue sur
+`SetSettings` avec `InvalidArgument`, avant la publication. Un échec,
+zéro ignoré, terminal 101. ROOT a examiné ce résultat, qui établit
+l’absence du producteur sur la branche du jalon.
+
+L’appui F003 confirme que l’observateur d’affectation de `2373248` attend
+la politique épinglée et sa résolution actuelle. ROOT porte d’abord la
+publication, la révocation et la lecture de l’historique du scope F012
+sur les chemins Settings du daemon et du Store. Le schéma courant contient
+la colonne requise. Les anciennes bifurcations de lecture ou d’écriture
+par version SQLite et leurs fixtures restent historiques. Le port garde
+la preuve de réouverture, de rejeu, de rejet de portée et la préférence
+de skill. Le calcul de politique du bundle puis la sélection F003 gardent
+leurs propres validations.
+
+La revue indépendante porte sur `d128dbc...d0e4539`. L’axe Spec est
+tenu par `/root/m2_settings_spec` (`01a226f5-7c96-7391-8f01-7898ade3d95c`,
+Sol 6.1 Ultra, autorité de configuration). L’axe Standards est tenu par
+`/root/m2_settings_standards` (`01a226f5-b655-7fe2-aa7e-124a1ea3dea6`,
+Terra 6.1 Ultra, changement borné). Les deux mandats sont en lecture
+seule, enfants de ROOT `01a226a1-5f33-7d40-9c52-414ce41adae8` sur le
+même compte. ROOT conserve les preuves et la composition.
+
+`d0e4539` porte le writer sans anciens chemins de catalogue. Les cinq
+cas de publication/révocation Store, 44 cas profils et préférences,
+deux cas des DTO et cinq cas du daemon passent. Rustfmt passe. Clippy
+strict signale les 107 lignes du témoin IPC, terminal 101. Standards
+relève les comparaisons quadratiques d’unicité et de projection dans
+le writer. Spec relève l’absence du témoin composé et de son rollback.
+ROOT remplace les parcours quadratiques par des ensembles, isole
+l’oracle de référence et reprend la transaction composée. Le nouveau
+témoin force un refus de politique après la préparation de la
+préférence et vérifie l’état, le watermark, l’absence de reçu, puis la
+publication valide des deux versions dans une seule révision.
+
+#### Publication et révocation de politique intégrées
+
+Le 29 novembre, les deux réviseurs lèvent leurs réserves sur
+`258449c`. L’axe Spec constate le rollback de la préférence, de
+l’historique, de la révision et du watermark, l’absence de reçu en
+cas de refus et le reçu commun des deux versions après succès avec
+rejeu. L’axe Standards confirme le remplacement des recherches
+quadratiques par des ensembles, avec conservation de l’égalité et
+de l’ordre de la projection. ROOT corrige ensuite les huit alertes
+Clippy d’indexation JSON du nouveau témoin en vérifiant les champs
+attendus. Le dernier delta ne modifie que le test et conserve ses
+assertions.
+
+Sur `9ecf3e53efc35d430bbd5ab42f927ffeef76bace`, Docker Linux ARM64
+et Rust 1.94.1 exécutent `cargo fmt --all -- --check` et
+`cargo clippy --locked --offline -p unleash-daemon -p unleash-store
+--lib --tests -- -D warnings`. Les essais Cargo hors ligne passent
+sur `start_assignment_tests::` (6), `t_f012_model_policy_versions`
+(5), `t_f012_profile_versions` (44) et `model_policy_versions::tests::`
+(2). Les 57 cas ciblés réussissent sans échec ni ignoré. Le rustdoc
+des deux crates, avec `RUSTDOCFLAGS=-Dwarnings` et `--no-deps`,
+réussit. Terminal 0. Aucun appel à un fournisseur. La validation
+complète de M2 et l’essai Darwin restent ouverts.
+[Journal Docker exact](../../../evidence/g0003-m2/role-policy-witness/final-9ecf3e5.log)
+
+ROOT intègre ce commit par avance rapide dans `goal/g0003-m2`.
+L’arbre Git est identique au candidat testé. Le témoin local est
+repris et le changement en cours de création d’invocation est
+réappliqué dans `commands.rs`. La comparaison confirme le reste des
+modifications suivies à l’identique et l’absence de collision avec
+les fichiers non suivis. ROOT retire
+`task/g0003-m2/role-policy-witness` sans force et vérifie son absence
+de Git. La branche n’avait aucun checkout. Il reste 66 branches
+locales et 17 worktrees à cet instant.
+
+Après l’actualisation de l’index et validation du dossier à zéro
+erreur et zéro avertissement, ROOT retire les quatre journaux
+intermédiaires devenus sans consommateur. Leur absence est vérifiée,
+soit 29 248 octets logiques. Le journal exact de `9ecf3e5` reste
+disponible pour la composition.
+
+#### Reprise du consommateur de politique F003
+
+ROOT réutilise le mandat en lecture seule de `/root/integration_f012`
+après le port Settings. La remise identifie le témoin de
+`4f8fb02` qui met la tâche en file par le socket, révoque la version
+épinglée et vérifie son exclusion des candidats, avec zéro tentative
+et zéro place occupée. La fixture publie le rôle exact avant
+l’engagement du workflow. Sur `9ecf3e5`, la première limite attendue
+est le refus du bundle absent. ROOT reprend d’abord ce témoin, puis
+la résolution du rôle et le contrôle de la révocation, sur les
+lectures directes du schéma courant. Le test ne lance aucun worker.
+
+ROOT possède le port dans `task/g0003-m2/pinned-role-policy`, avec
+un index privé dans le checkout canonique et les preuves sous
+`.claude/evidence/g0003-m2/pinned-role-policy/`. Le plus petit témoin
+conserve le rôle et la définition préparés par la fixture existante.
+Il configure la préférence et la politique par une seule commande
+Settings, puis affecte la tâche par le socket. Il vérifie le candidat
+avec la version active, révoque la version exacte et vérifie un
+tour d’admission sans tentative ni occupation. Ce test porte sur
+la préparation et l’admission, avant le lancement d’un worker.
+
+Dans Docker, le filtre exact
+`start_assignment_tests::revoked_role_policy_version_excludes_its_queued_invocation`
+sur `ab4cf4b` échoue au premier `AssignTask` avec
+`ContractViolation/EvidenceUnavailable` et le bundle absent. Le
+port du producteur `b916797` permet à ce témoin de mettre la tâche
+en file. Il échoue ensuite au contrôle d’exclusion après révocation.
+Un échec, zéro ignoré et terminal 101 pour chaque étape.
+
+Sur `571659c`, la projection relit la version active du bundle lors
+du snapshot et le writer vérifie le snapshot courant au moment de
+l’admission. Les lectures et projections des probes gardent les
+tables du schéma courant. Les deux réviseurs du port Settings
+reprennent leurs mandats Spec et Standards pour ce consommateur,
+sur `9ecf3e53..571659c9` en lecture seule. ROOT exécute les contrôles
+du candidat et reste seul écrivain.
+
+Le premier candidat `571659c` passe les sept cas d’affectation du
+daemon. Rustfmt signale trois écarts, et Clippy relève un témoin
+Store de 101 lignes. Les suites ciblées Store et IPC passent. Dix
+cas qui exigent le worker empaqueté restent ignorés. Le rustdoc
+ciblé réussit.
+
+La revue Standards relève qu’un document illisible bloque la
+projection commune au-delà de l’unité concernée. Le témoin
+`t_f003_005_unreadable_bundle_does_not_block_other_units` de
+`04f4e9f` échoue sur le lecteur JSON, puis réussit sur `190c657`.
+Le snapshot exclut le seul bundle illisible, conserve le probe et
+engage l’admission de l’autre invocation. Le cache d’historiques
+est borné au snapshot dont il provient. La revue Spec relève que
+le port initial conserve un cas de rôle sans politique et que sa
+fixture diverge du schéma de rôle. ROOT rend le pin obligatoire
+pour la matérialisation, les bundles préparés par le harness et
+l’admission. Les fixtures passent par les opérations courantes
+de profil et de politique. L’ancien témoin de révision de session
+vérifie la préparation périmée avant d’engager le nouveau bundle.
+
+#### Consommateur de politique F003 intégré
+
+Les axes Spec et Standards lèvent leurs réserves sur `b7dcee6`.
+Le pin du rôle, le profil exact et les plafonds sont obligatoires
+pour tout bundle de tâche engagé. Le writer les revérifie lors de
+la mise en file. La projection d’admission exclut aussi le bundle
+dont la version a été révoquée après mise en file. Un bundle seul
+illisible laisse les autres unités avancer. Les erreurs SQLite
+continuent de remonter. Le coût des lectures de bundles distincts
+reste à mesurer en charge réelle.
+
+ROOT vérifie le delta de formatage du support de test puis exécute le
+candidat exact `d4ee63b31d6a746141732502bc953ecb8eeaa602`, sous
+Docker Linux ARM64 avec Rust 1.94.1. Rustfmt réussit. Les commandes
+Cargo hors ligne avec `--locked` donnent 8 cas d’affectation daemon,
+4 unitaires Store, 108 cas d’intégration Store et 12 cas IPC ou
+ordonnanceur. Au total 132 réussites, aucun échec et 10 cas ignorés
+qui exigent le worker empaqueté. Les journaux gardent les filtres
+et les résultats de chaque suite. Le contrôle de l’ensemble du
+workspace `cargo clippy --workspace --all-targets --all-features
+-- -D warnings` et `RUSTDOCFLAGS=-Dwarnings cargo doc --workspace
+--no-deps` rend aussi 0. Les deux campagnes rendent un terminal 0
+sur le même SHA.
+[Essais ciblés](../../../evidence/g0003-m2/pinned-role-policy/final-d4ee63b.log) ·
+[Contrôles du workspace](../../../evidence/g0003-m2/pinned-role-policy/workspace-d4ee63b.log)
+
+La recette de test du port utilise `cargo +1.94.1 test --locked
+--offline` avec `-p unleash-daemon --lib start_assignment_tests::`
+et, pour `unleash-store`, les filtres `role_model_policy::tests::`
+et `workflow_run_plan::tests::` sur les tests de bibliothèque.
+Les binaires Store sélectionnés avec `--test` sont
+`t_f003_admission`, `t_f003_mission_agent`, `t_f003_agent_session`,
+`t_f005_task_activation`, `t_f005_run_plan`,
+`t_f012_model_policy_versions`, `t_f012_profile_versions`,
+`t_f012_probe_context` et `t_f012_probe_preparation`. Côté daemon,
+la sélection couvre `t_f003_assign_task_ipc`, `t_f003_scheduler_sqlite`
+et `t_f005_create_run_ipc`.
+
+ROOT intègre `d4ee63b` par avance rapide dans `goal/g0003-m2`.
+Les 19 chemins portés ne recouvrent aucun travail local. La
+comparaison confirme l’arbre testé, le diff local suivi identique
+et le même inventaire des fichiers non suivis. ROOT retire la
+branche `task/g0003-m2/pinned-role-policy` sans force après
+vérification de l’absence de checkout. Git confirme son absence.
+Le dépôt compte 66 branches locales et 17 worktrees. M2 conserve
+13 lots intégrés sur 16. Le jalon attend sa campagne de sortie
+et sa publication sur `dev`.
+
+Après acceptation et mise à jour du suivi, ROOT retire les sept
+journaux intermédiaires devenus sans consommateur, soit 83 872
+octets logiques. L’absence des sept fichiers et la présence des
+deux preuves finales à code 0 sont vérifiées.
+
+#### Observation d’admission après affectation
+
+ROOT rapproche `17de5fed` du port F003 accepté. Le prochain témoin
+observe l’éligibilité exacte après un `AssignTask` IPC avec les
+plafonds de la politique courante. Le producteur Store de
+`264b7410` et la revalidation `965bce1e` précèdent le raccord daemon
+`b540eba6`. Les limites de concurrence du raccord et les témoins
+d’effets et de réobservation de `2373248` suivent sur la même
+branche de jalon. Vérifier l’attestation durable avant tout passage
+au tour d’admission automatique. Le lancement du worker conserve
+son propre contrôle avec le binaire empaqueté.
+
+ROOT reprend sur le checkout canonique, depuis `d4ee63b`, avec la
+branche de tâche `task/g0003-m2/assignment-eligibility`. Le premier
+oracle couvre l’affectation par socket avec un profil local et une
+politique à zéro appel, puis l’attestation de cette unité avec une
+échéance courante. L’invocation reste en file, sans tentative ni
+réservation. Le filtre exact du banc Docker partagé est
+`start_assignment_tests::t_f003_005_assign_task_records_eligibility`,
+sur une base et un socket jetables. Le pack prévu est
+`.claude/evidence/g0003-m2/assignment-eligibility/`. Les preuves sont
+conservées jusqu’à acceptation et la branche se retire après intégration.
+
+`/root/integration_f012` (`01a226cd-9e8d-7372-9bcc-ba801ba0f7de`,
+parent ROOT, même compte, niveau strong hérité) compare en lecture
+seule `d4ee63b` et `8585c895`. Son mandat porte sur le risque qu’une
+attestation sans inventaire soit consommée par les ordonnanceurs
+F003 ou F012, le point de contrôle suffisant dans le writer et le
+plus petit ensemble de cas pour le vérifier. Il relève les limites
+de la fixture et les assertions à préserver. Exclusion de toute
+écriture ou exécution. ROOT garde le code, les tests et le suivi.
+
+Le premier lancement du témoin (`a9b3cda`) signale deux usages de
+fixture à adapter à la nouvelle signature du helper. Sur `aad6945`,
+`AssignTask` atteint le vrai socket et engage l’invocation en file
+sans attestation jusqu’à l’échéance de trois secondes. Un échec
+attendu, aucun cas ignoré, terminal 101. L’appui de lecture établit
+que les sondes F012 de connexion et génération consomment aussi le
+classement d’admission. Le filtre spécialisé du donneur `8585c895`
+ne couvre pas la génération managée. Toute attestation utilisée
+pour l’admission devra passer par le contrôle de la projection
+commune avant le classement et par le writer avant le bail.
+[Résumé du rouge et qualification finale](#admission-commune-intégrée)
+
+#### Contrat courant du skill d’entrée
+
+La préparation d’un inventaire conforme révèle un prérequis M2.
+`StartRun` lit `skill.contract_profile` dans le Store. Le schéma
+R7 du skill n’autorise que `contract` avec `contract_id`, `version`
+et `rules`. La composition M3 `1743023b` connaît le champ courant
+et accepte aussi la forme historique. ROOT porte le champ courant
+et ses fixtures dans `task/g0003-m2/canonical-entry-skill`, depuis
+`d4ee63b` sur le même checkout. Le témoin IPC crée la tâche dont
+le contrat est l’unique version de rôle épinglée. Il doit aussi
+garder la réouverture et le rejeu du reçu. La branche de l’observateur
+reste conservée sur `aad6945`. Les preuves du contrat courant
+rejoignent `.claude/evidence/g0003-m2/canonical-entry-skill/`.
+
+Le témoin `start_assignment_tests::queues_the_first_task_from_start_run_and_recovers_its_receipt`
+rejoue `StartRun` sur `e1067aa` avec la fixture R7 réelle du skill.
+Le socket répond `InvalidArgument`, le lecteur attend le champ
+`contract_profile`. Un échec attendu, aucun cas ignoré, terminal
+101 dans Docker avec Rust 1.94.1. Cette preuve couvre le port du
+binding du run et du skill engagé (REQ-WF-001 et REQ-SKILL-007).
+
+Sur `d4ee63b..43277b0`, la reprise de la revue `code-review`
+porte sur le champ courant et la sélection unique par identité,
+digest et scope dans les seules versions épinglées au rôle.
+`/root/m2_settings_spec` (`01a226f5-7c96-7391-8f01-7898ade3d95c`,
+Sol 6.1 Ultra) examine le contrat et les oracles. L’axe Standards
+est tenu par `/root/m2_settings_standards`
+(`01a226f5-b655-7fe2-aa7e-124a1ea3dea6`, Terra 6.1 Ultra). Les deux
+relèves sont en lecture seule dans le checkout canonique, parent
+ROOT `01a226a1-5f33-7d40-9c52-414ce41adae8`, même compte. ROOT
+consigne les reçus du banc et possède la composition.
+
+Spec accepte le port du contrat courant sur `43277b0`. Les 85
+tests ciblés passent. Le formatage d’une fixture garde le terminal
+global à 1. Standards relève que le lecteur accepte encore des
+règles mal formées. Le témoin `entry_skill_refuses_invalid_contract_rules`
+échoue sur `72fb603` à cause de `rules: [null]`, terminal 101.
+ROOT réutilise alors le schéma R7 incorporé à la compilation et le
+validateur `jsonschema` déjà verrouillé dans le workspace. Le lecteur
+du skill n’utilise aucun fichier de conception à l’exécution.
+Le candidat `d1eb329` exige le document complet, y compris les bornes
+du contrat et des règles. Les revues reprennent sur ce delta et les
+essais Docker vérifient l’arbre exact. Le banc Cargo Deny conservé est
+réutilisé sur le même SHA, avec son cache d’avis et son état d’arrêt
+rétabli après le contrôle. La copie source du banc précédent reste en place.
+
+Le compilateur refuse `u64` comme paramètre SQLite sur `d1eb329`.
+`b8f7a2e` emploie `i64`, qui couvre toute la borne numérique R7
+du champ lu. Le `VersionRef` employé ailleurs dans le plan demeure
+borné par son type antérieur. Les revues relisent le delta de
+validation. Le contrôle de dépendances sur `b8f7a2e`, avec Cargo Deny
+0.22.1 et RustSec `b9b8a3c2`, confirme que la ligne canonique de M2
+manque encore des corrections de la composition pour RUSTSEC-2026-0592
+et RUSTSEC-2026-0594. Bans, licences et sources passent. ROOT porte les
+seuls deltas du verrou de `de48c551` et `92edfb9e` et la règle
+`a176e7a`, déjà revue et bornée à `webdriver@0.54.0` jusqu’au
+28 février 2027. Le contrôle refera la qualification sur le nouvel arbre.
+
+Pour l’observateur en attente, le défaut relevé sur `8585c895`
+dispose d’un correctif sur la composition `ae5e0f5`. `1fd735f0`
+applique la vue des inventaires au relais de génération managée
+F012. Le port doit donc tenir ensemble la vue commune et sa
+revalidation dans le writer. Le témoin déjà rouge sur `aad6945`
+reste le point d’entrée de qualification après le contrat du skill.
+
+ROOT borne les contrôles de `4184cd6` aux chemins du skill, des
+politiques, du protocole et du routeur, puis au formatage, à Clippy
+et à rustdoc du workspace. Le contrôle de dépendances utilise le
+cache d’avis déjà identifié. Standards examine le dernier delta
+`d1eb329..4184cd6`, y compris la conformité SQLite et le maintien
+de l’arête `jsonschema` après le port du verrou. Le même appui
+`/root/integration_f012` reprend la cartographie du donneur qualifié
+`ae5e0f5` par rapport au port courant. Sa remise liste l’ordre et
+les chemins minimaux à conserver, avec les oracles d’exclusion de
+l’inventaire et de progression de la sonde managée. Les deux mandats
+restent en lecture seule sur le checkout canonique. ROOT conserve
+l’écriture et la responsabilité des essais.
+
+#### Contrat du skill R7 et dépendances intégrés
+
+Les deux revues acceptent la forme R7 et la sélection dans les seuls
+profils épinglés. Standards confirme aussi le diff de verrou exact et
+la règle `deny.toml` reprise à l’identique. Dans Docker Linux ARM64 et
+Rust 1.94.1, le candidat `4184cd6de4b8eb755c3e1d51b8033e56a74b8fda`
+passe 184 tests ciblés, zéro échec ou cas ignoré. La tâche lancée par
+`StartRun` porte le profil `contract-v1`, l’affectation réussit et son
+reçu se rejoue après redémarrage. Les tests du lecteur refusent les
+règles mal formées, l’identifiant invalide, les règles trop nombreuses
+et le champ historique. Le registre du run conserve l’identité du
+profil dans son scope d’origine. Le plafond `u32` du `VersionRef`
+existant ailleurs dans le plan reste ouvert.
+
+Les commandes utilisent Cargo verrouillé et hors ligne. Le détail
+couvre `workflow_run_plan::tests::`, les suites Store `t_f005_run_plan`,
+`t_f005_task_activation` et `t_f012_profile_versions`, `start_assignment_tests::`,
+les suites IPC `t_f005_create_run_ipc` et `t_f003_assign_task_ipc`,
+puis les tests de bibliothèques du protocole et du routeur. Rustfmt,
+Clippy strict du workspace toutes cibles et fonctionnalités, et
+rustdoc strict du workspace passent à code 0. Cargo Deny 0.22.1
+`--frozen check` passe aussi à code 0, avec les avis RustSec du
+commit `b9b8a3c2`, et conserve les avertissements de doublons.
+[Essais et contrôles](../../../evidence/g0003-m2/canonical-entry-skill/final-4184cd6.log) ·
+[Dépendances](../../../evidence/g0003-m2/canonical-entry-skill/deny-4184cd6.log)
+
+ROOT intègre `4184cd6` dans `goal/g0003-m2` en `149dec6e6ebe0a94c7c98c901c7e738ffd75f364`.
+L’arbre de fusion `ac5105c60497bd81693ff080780463679cc7f1e7` est
+identique à l’arbre qualifié. Aucun des six chemins du candidat
+ne recouvre le travail local. Le diff des 51 chemins suivis et
+l’inventaire des 134 chemins non suivis sont identiques avant et
+après fusion. La publication sur `dev`, la campagne de sortie M2
+et le parcours du worker automatique restent ouverts.
+
+ROOT vérifie l’intégration et l’absence de checkout, puis retire la
+branche `task/g0003-m2/canonical-entry-skill` sans force et confirme
+son absence du registre Git. Le dépôt compte 67 branches locales et
+17 worktrees. Sept journaux intermédiaires sans consommateur sont
+retirés, soit 431 366 octets logiques. Les deux sorties finales et
+le rouge ouvert d’`aad6945` restent disponibles. Le banc Cargo Deny
+est à nouveau arrêté après retrait des deux seules copies de contrôle
+de ce lot, de 9 952 Kio chacune mesurés par `du`. Sa source antérieure
+et ses avis RustSec sont conservés.
+
+Pour le raccord suivant, reprendre la branche du témoin `aad6945`
+sur ce jalon. Porter d’abord le producteur Store et le filtre des
+inventaires dans les deux projections, en réutilisant `8e0c8431`
+et `1fd735f0`. Reprendre les témoins du contrôle prioritaire et de
+la sonde qui progresse devant une affectation sans inventaire
+(`06965fd3` et `3864c746`). Le producteur IPC doit garder le permis et
+le drainage, puis vérifier l’observation sans démarrer de worker.
+Les fixtures de skill gardent le seul `contract` de R7. Les cas
+négatifs d’inventaire utilisent des documents valides dont les
+effets sortent de la classification prise en charge. Les preuves de
+`ae5e0f5` servent de référence de port et gardent leur SHA propre.
+
+#### Attestation d’affectation et classement de la file commune
+
+ROOT rattache le témoin `aad6945` au jalon `149dec6` en
+`e915a9a`, après fusion à blanc sans conflit. Seul le fichier du
+témoin change au passage de branche. Le checkout canonique conserve
+le WIP local et porte la branche de tâche pendant l’écriture.
+Le port `769c86b` partage les contrôles de politique de rôle
+R7 entre lecteur et writer. Il utilise le lecteur borné du plan
+et le filtre commun des deux ordonnanceurs. Un essai sur le socket,
+un succès et zéro échec, constate l’attestation après le reçu et
+zéro réservation. Le daemon garde le permis de la commande pendant
+l’observation et suit cette activité jusqu’au drainage.
+[Qualification finale](#admission-commune-intégrée)
+
+Spec `/root/m2_settings_spec` (`01a226f5-7c96-7391-8f01-7898ade3d95c`)
+et Standards `/root/m2_settings_standards`
+(`01a226f5-b655-7fe2-aa7e-124a1ea3dea6`), parent ROOT et même
+compte, relisent en parallèle `149dec6…769c86b` en lecture seule.
+Ils demandent le même garde sur tous les ports publics, l’exclusion
+avant classement d’un inventaire dont un document est perdu et
+l’isolation des retraits d’observations. Le démarrage de l’observateur
+après une interruption reste à qualifier. Aucun worker n’est lancé.
+
+Le témoin direct ajouté en `bb80e1b` échoue sur
+`commit_execution_admission` : le port accepte une observation qui
+ne documente aucun effet. Un échec, zéro ignoré, terminal 101.
+Le contrôle doit couvrir aussi le port avec rapport et le tour
+automatique, puis vérifier l’occupation et le jeton inchangés.
+[Résumé du rouge et qualification finale](#admission-commune-intégrée)
+
+Le rejeu de `8a4ecd5` rend 101 avec l’invocation encore en file
+sans observation attendue. `6ae63cc` rattache tous les ports publics
+au même writer. Le lecteur vérifie le contenu de l’inventaire et
+de ses documents. Le writer revérifie leurs références avant le
+classement et le contenu du gagnant avant réservation. Une référence
+retirée écarte uniquement le candidat concerné. Le rejeu du même
+reçu peut renouveler l’observation sous une nouvelle époque. Le
+daemon regroupe les observations en cours pour la même invocation
+et libère le Store et le permis avant la garde de drainage.
+
+Spec et Standards relisent le delta `769c86b..9acf8a7` et lèvent
+leurs réserves. Le scénario d’un fichier disparu entre préparation
+et contrôle final reste relu statiquement. Une observation qui
+échoue après un rejeu coalescé demande un nouveau déclencheur.
+Les intermédiaires `bc2aeb2` et `9acf8a7` échouent à la
+compilation, respectivement sur l’accès à l’horloge du banc et
+sur un import inutilisé. Les deux points sont corrigés.
+
+Sur `2595fff98765c645dd0ebe018b45b1f5744ed72e`, Docker Linux ARM64
+et Rust 1.94.1 exécutent les filtres `start_assignment_tests::`
+et `provider_probe_generation_service::tests::`. Dix puis cinq
+réussites, zéro échec ou ignoré, terminal 0. Le socket rejoue le
+même reçu après redémarrage et produit une nouvelle preuve avant
+un tour explicite puis un bail et une tentative sans worker.
+Les ports refusent la preuve synthétique sans inventaire. Le
+retrait de la référence du skill garde le jeton brut et retire
+l’éligibilité du snapshot transmis au décideur. Le relais
+F012 cède à un contrôle prioritaire et admet la sonde devant une
+affectation plus ancienne sans inventaire. Celle-ci reste en file
+sans bail, réservation, tentative ou événement d’admission.
+[Qualification finale](#admission-commune-intégrée)
+
+#### Identité du profil de sonde avant V1
+
+Pour le retrait de l’exception d’identifiant historique F012, ROOT
+reconduit `/root/integration_f012` (`01a226cd-9e8d-7372-9bcc-ba801ba0f7de`,
+parent ROOT, même compte) en lecture seule sur le dépôt canonique
+et `5b39e5c2`. Le résultat attendu couvre les chemins
+d’admission et d’observation, leurs producteurs et fixtures, et
+un oracle sur le contrat UUID courant. Le mandat ne réserve aucun
+checkout et les essais restent à la charge de ROOT.
+
+La revue trouve deux dérogations côté Store. `validate_probe_use`
+accepte un identifiant hors UUID en l’absence d’identité configurée
+et peut tenter de le résoudre depuis la base. `requires_generation_placement`
+conditionne le mandat de génération, la référence vivante du manifeste,
+l’attente de placement et sa validation avant admission au seul fait
+que l’identifiant se parse en UUID. Les exceptions portent sur le
+profil, tandis que le probe lui-même utilise déjà un UUID. Le seul
+constructeur opérationnel de `ProviderProbePreparation` résout le profil
+UUID avant préparation. Les constructeurs à adapter restent dans les
+fixtures d’admission commune, de préparation et de versions de profil.
+Le contrat conserve la référence technique opaque `profile_version_ref`
+et les identifiants textuels du catalogue.
+
+Le témoin suivant doit constater qu’une préparation dont le profil
+porte un identifiant hors contrat ne crée ni reçu accepté, ni sonde,
+ni ressource. Le témoin de placement doit confirmer le refus avant
+preuve, la place libre et l’admission après une preuve pour la sonde
+exacte. Les fixtures synthétiques doivent emprunter le contrat
+courant pour conserver leurs assertions de budget et d’ordre mixte.
+L’audit est statique. Cette correction et ses tests restent à faire.
+
+#### Admission commune intégrée
+
+ROOT examine les rouges de `aad6945` sur le socket (attestation
+absente), de `bb80e1b` sur le port public (preuve insuffisante
+acceptée) et de `8a4ecd5` sur le rejeu (aucune réobservation
+après redémarrage). Les trois filtres isolés ont rendu 101. Le
+témoin du retrait de référence a passé sa première assertion
+comportementale dans la composition verte, après correction de
+l’accès à l’horloge de fixture. Spec et Standards acceptent les
+gardes communs de `9acf8a7` par lecture. Les changements avant
+qualification finale portent sur le format, un import et les
+fixtures de test, dont leur partage et leurs assertions sans index
+non vérifié.
+
+Le 29 novembre, Docker Linux ARM64 et Rust 1.94.1 qualifient
+`ab16ac67cfbe6c1e3f538596fbd03572881fa290`, arbre
+`d7903b99e51f3afed1d8d6e121f5d58040406610`. Les deux sessions
+du banc commun `3ddb8d3869d9…` rendent chacune le terminal 0.
+Le workspace passe Rustfmt, Clippy avec tous les targets et
+features et `-D warnings`, ainsi que rustdoc sans dépendances.
+Les artefacts de compilation proviennent du SHA exact. Les entrées
+du contrôle Cargo Deny de `149dec6` sont inchangées.
+
+Les 190 réussites ciblées du premier passage, complétées par deux
+cas du binaire empaqueté, donnent 192 réussites et zéro échec.
+Le premier passage relève dix cas ignorés. Deux de ces cas
+sont repris par filtre exact avec le worker compilé. Les huit
+autres restent non exécutés. La sélection couvre les modules daemon
+`start_assignment_tests`, `provider_probe_generation_service::tests`
+et `worker_shutdown_tests::invocation_worker_turn_preserves_an_earlier_replay`,
+les sept suites Store `t_f003_admission`, `t_f005_run_plan`,
+`t_f005_task_activation`, `t_f012_connect_store`, `t_f012_inventory_store`,
+`t_f012_probe_preparation` et `t_f012_profile_versions`, ainsi que
+les cinq suites daemon `t_f003_assign_task_ipc`, `t_f003_scheduler_sqlite`,
+`t_f005_create_run_ipc`, `t_f012_connect_ipc` et
+`t_f012_inventory_ipc`. Cargo utilise `--locked --offline`.
+[Campagne Docker](../../../evidence/g0003-m2/assignment-eligibility/gates-ab16ac6.log)
+
+Dans `t_f003_scheduler_sqlite`, les filtres exacts ignorés par
+défaut `t_f003_001_admission_prepares_one_owned_worker_without_granting_execution`
+et `t_f003_001_worker_permit_requires_running_commit` utilisent
+`UNLEASH_TEST_AGENT_WORKER_BIN` sur le binaire produit par
+`cargo build --locked --offline -p unleash-agent-worker --bin unleash-agent-worker`.
+Ils constatent une seule préparation concurrente et distinguent la
+création du process de son activation après l’engagement durable.
+Ce contrôle exerce un tour explicite. Le réveil automatique depuis
+la file, Darwin et la sortie du jalon restent ouverts.
+[Essais du worker](../../../evidence/g0003-m2/assignment-eligibility/worker-ab16ac6.log)
+
+ROOT intègre en `c2d11076eb14c5ecf1f8a0677dc0c4507713efad` après
+fusion à blanc. L’arbre est exactement celui des campagnes.
+Les 16 chemins du lot ne recouvrent aucun des 51 chemins suivis
+modifiés ou 134 chemins non suivis du checkout. Le diff suivi
+et la liste des fichiers non suivis gardent les mêmes empreintes
+après fusion. ROOT vérifie l’ascendance et l’absence d’un
+checkout consommateur, retire la branche `assignment-eligibility`
+sans force, puis confirme son absence. Git compte 17 worktrees
+et 66 branches locales. `dev` et `origin/dev` restent à `299c680e`.
+M2 conserve 13 lots acceptés sur 16.
+
+Le socket produit et peut renouveler l’inventaire après un rejeu.
+Le writer exclut un inventaire dont une référence vivante manque
+avant classement et revérifie le gagnant avant de créer le bail.
+La course lors d’une perte physique entre préparation et vérification
+finale reste couverte par lecture du code. Un échec après un rejeu
+coalescé attend encore un nouveau déclencheur. La latence de lecture
+des inventaires sur une grande file reste à mesurer.
+
+Après acceptation et mise à jour des liens, ROOT retire les
+quatorze intermédiaires, soit 191 458 octets logiques et
+198 656 octets alloués selon SMB. Les deux sorties terminales du
+candidat accepté restent dans le pack pour la sortie du jalon.
+
+#### Contrat F012 courant dans le writer
+
+ROOT ouvre `task/g0003-m2/probe-profile-id` sur `c2d1107`, dans
+le checkout canonique. Critères du lot : zéro reçu ou ressource
+pour un profil hors UUID, mandat, manifeste et placement exacts
+pour le profil courant, mêmes oracles d’admission commune et de
+budget sur des fixtures configurées. ROOT est seul écrivain.
+`/root/integration_f012` (`01a226cd-9e8d-7372-9bcc-ba801ba0f7de`)
+cartographie les fixtures d’admission partagées.
+`/root/schema_m2` (`01a226a5-b9da-7bc0-96e4-2d587de3bb17`) repère
+les contrôles tarifaires sans substitut. Ces deux appuis relisent
+le SHA de base, parent ROOT et même compte, sans exécution.
+
+Le filtre exact du Store
+`t_f012_002_rejects_non_uuid_generation_profile_without_effects`
+échoue sur `f06d2ce41e67ff791dcc0d634c65c61ce2cfbc50` en Docker
+Linux ARM64, Rust 1.94.1. SQLite engage un reçu accepté alors
+que `historical-id` n’ouvre aucun profil configuré. Un échec,
+zéro ignoré, terminal 101. [Témoin rouge](../../../evidence/g0003-m2/probe-profile-id/red-f06d2ce.log)
+
+`35b51eb9` résout directement l’UUID canonique du profil et vérifie
+sans condition le mandat, le propriétaire de la référence du
+manifeste et le placement au point d’admission. Le premier
+passage `t_f012_profile_versions` rend 44 réussites, zéro échec
+ou ignoré sur ce SHA. La compilation daemon du même lot échoue
+ensuite parce que le nouveau répertoire Docker du test ne contient
+pas le renderer attendu par Tauri. Cette partie a exécuté zéro
+cas. Le résultat global du banc est 101. [Qualification partielle](../../../evidence/g0003-m2/probe-profile-id/identity-35b51eb.log)
+
+La revue budget distingue la préparation distante authentifiée
+et le placement local aujourd’hui admis par le produit. Conserver
+sur le writer le tarif figé, l’égalité des comptes applicables et
+le rollback financier. Vérifier sur un profil local configuré
+l’admission avec coût nul et le refus si un compte est déjà au-delà
+de sa limite. Le port distant de placement reste à qualifier.
+
+#### Reprise parallèle du réveil F003
+
+ROOT reconduit `/root/m2_settings_standards`
+(`01a226f5-b655-7fe2-aa7e-124a1ea3dea6`, parent ROOT, même compte,
+Terra 6.1 ultra au mandat initial) en lecture sur le jalon exact
+`c2d1107`. Livrer une carte courte du chemin entre observation,
+réveil, admission et libération, avec les producteurs réutilisables,
+le risque d’un signal perdu et deux assertions observables sur
+un worker empaqueté. Le premier doit démarrer après `AssignTask`
+sans tour demandé par le test. Le second doit reprendre une unité
+en attente après la libération de la place ou la reprise du daemon.
+Le canon est lu depuis son git. Aucun changement de checkout et
+aucune consommation du banc. ROOT traite F012 en parallèle.
