@@ -2850,6 +2850,17 @@ fn prepare_discover_resources(
     {
         return Err(invalid());
     }
+    // Aucune collecte n'est conservée pour servir une page suivante : un curseur bien formé, dont
+    // la forme est garantie par la charge utile fermée, désigne une collecte qui n'est plus
+    // servie (REQ-KNOW-005, interfaces.md « DiscoverResources »). Le refus précède tout
+    // engagement et la reprise passe par une nouvelle première page.
+    if payload.opaque_cursor.is_some() {
+        return Err(IpcError::from_reason(
+            ReasonCode::DiscoveryCursorExpired,
+            "La collecte du curseur de découverte n'est plus servie",
+        )
+        .with_command_id(command_id));
+    }
     let result_ref = unleash_protocol::discovery_query_result_ref(cmd.aggregate_id);
     Ok(PreparedCommand {
         req: CommitCommandRequest {

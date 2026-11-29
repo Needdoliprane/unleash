@@ -279,6 +279,17 @@ Aucune clé d'unicité ne contient de NULL, car SQLite tient deux NULL pour dist
 
 V030 rattache `discovery_receipt_details` à `discovery_receipts.discovery_receipt_id`. Cette clé porte également la référence historique depuis `registry_versions`. Le writer publie ensemble le reçu, ses détails, la référence CAS, l'événement de décision et le reçu de commande. Pour une nouvelle décision, la transaction de préparation du pin commence par la garde de lignée et de mode.
 
+### Producteur de découverte
+
+Le producteur F009 n'emploie que ce schéma courant, créé directement sur une base vide. Chaque ligne est engagée dans la transaction du reçu de commande qui la décrit, avec son événement.
+
+| Table | Colonnes minimales | Contraintes |
+|---|---|---|
+| `work_intents` | `intent_id`, `project_id`, `mission_id?`, `category`, `objective`, `constraints_json`, `deadline_at_ms?`, `owner_principal_id`, `authority_generation`, `command_receipt_id`, `revision INTEGER`, `created_at_ms` | PK intention ; FK projet, mission et principal ; `category` et `objective` non vides ; `constraints_json` tableau JSON valide ; un reçu de commande par intention (`UNIQUE`, FK différée) ; `revision ≥ 1` ; événement `WorkIntentDeclared`. |
+| `discovery_queries` | `query_id`, `project_id`, `project_revision INTEGER`, `intent_id`, `intent_revision INTEGER`, `mission_id?`, `mission_revision?`, `command_id`, `owner_principal_id`, `authority_generation`, `command_receipt_id`, `request_json`, `page_json`, `coverage_ref`, `catalog_revision INTEGER`, `observed_at_ms` | PK recherche ; FK projet, intention, mission, principal et reçu de commande ; un reçu de commande par recherche (`UNIQUE`, FK différée) ; `project_revision ≥ 0` ; `intent_revision ≥ 1` et `catalog_revision ≥ 0`, bornés à 9 007 199 254 740 991 ; `mission_id` et `mission_revision` nuls ou renseignés ensemble ; `request_json` et `page_json` objets JSON valides ; `coverage_ref` non vide ; `query_id` distinct de `intent_id` ; `page_json` garde la page réellement engagée, relue telle quelle et jamais recalculée ; événement `DiscoveryQueryRecorded`. |
+| `discovery_query_access_observations` | `query_id`, `actor_suspensions_json` | PK et FK sur la recherche, supprimée en cascade avec elle ; `actor_suspensions_json` tableau JSON valide des suspensions de l'acteur (portées globale et du projet, avec leur révision) observées lors de la recherche ; une décision n'est admise que si ces suspensions sont inchangées. |
+| `discovery_receipt_details` | `discovery_receipt_id`, `decision_id`, `command_receipt_id`, `project_id`, `query_id`, `owner_principal_id`, `object_generation INTEGER`, `valid_until_ms` | PK reçu de découverte (FK `discovery_receipts`) ; `decision_id` unique ; un reçu de commande par reçu de découverte (`UNIQUE`, FK différée) ; FK projet, recherche observée et principal ; `object_generation ≥ 1` ; reçu de découverte distinct du reçu de commande et `decision_id` distinct de `query_id`. |
+
 ## Retrait du contrôle terminal V018
 
 La migration V018 est additive après le préfixe V001–V017 conservé à l'octet.

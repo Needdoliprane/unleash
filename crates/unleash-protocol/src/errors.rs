@@ -257,6 +257,9 @@ pub enum ReasonCode {
     /// Trace de recherche préalable manquante à la clôture.
     #[serde(rename = "DISCOVERY_EVIDENCE_MISSING")]
     DiscoveryEvidenceMissing,
+    /// Collecte ou lignée d'un curseur de découverte valide qui n'est plus servie.
+    #[serde(rename = "DISCOVERY_CURSOR_EXPIRED")]
+    DiscoveryCursorExpired,
     /// Restauration incomplète ou capsules manquantes.
     #[serde(rename = "RESTORE_INCOMPLETE")]
     RestoreIncomplete,
@@ -680,7 +683,7 @@ impl ReasonCode {
     /// Renvoie la classe d'erreur unique [`ErrorCode`] associée à cette raison.
     #[expect(
         clippy::too_many_lines,
-        reason = "Correspondance exhaustive des 156 ReasonCode canoniques enregistrés"
+        reason = "Correspondance exhaustive des 157 ReasonCode canoniques enregistrés"
     )]
     #[must_use]
     pub const fn error_code(&self) -> ErrorCode {
@@ -712,6 +715,7 @@ impl ReasonCode {
             | Self::ClaimContradicted
             | Self::DiscoveryRequired
             | Self::DiscoveryEvidenceMissing
+            | Self::DiscoveryCursorExpired
             | Self::RestoreIncomplete
             | Self::EvidenceUnavailable
             | Self::AutomationModePolicyMismatch
@@ -861,7 +865,7 @@ impl ReasonCode {
     /// Renvoie la politique de reprise par défaut ([`RetryClass`]) stipulée par le contrat canonique.
     #[expect(
         clippy::too_many_lines,
-        reason = "Correspondance exhaustive des 156 ReasonCode canoniques enregistrés"
+        reason = "Correspondance exhaustive des 157 ReasonCode canoniques enregistrés"
     )]
     #[must_use]
     pub const fn default_retry_class(&self) -> RetryClass {
@@ -882,7 +886,8 @@ impl ReasonCode {
             | Self::ConnectorAccessUnverified
             | Self::PredecessorNotTerminal
             | Self::ObjectDeleting
-            | Self::CursorExpired => RetryClass::AfterRefresh,
+            | Self::CursorExpired
+            | Self::DiscoveryCursorExpired => RetryClass::AfterRefresh,
 
             Self::StaleEpoch
             | Self::UnresolvedEffect
@@ -1032,7 +1037,7 @@ impl ReasonCode {
     /// Renvoie la chaîne textuelle wire canonique (`UPPER_SNAKE`).
     #[expect(
         clippy::too_many_lines,
-        reason = "Correspondance exhaustive des 156 ReasonCode canoniques enregistrés"
+        reason = "Correspondance exhaustive des 157 ReasonCode canoniques enregistrés"
     )]
     #[must_use]
     pub const fn as_str(&self) -> &'static str {
@@ -1062,6 +1067,7 @@ impl ReasonCode {
             Self::ClaimContradicted => "CLAIM_CONTRADICTED",
             Self::DiscoveryRequired => "DISCOVERY_REQUIRED",
             Self::DiscoveryEvidenceMissing => "DISCOVERY_EVIDENCE_MISSING",
+            Self::DiscoveryCursorExpired => "DISCOVERY_CURSOR_EXPIRED",
             Self::RestoreIncomplete => "RESTORE_INCOMPLETE",
             Self::EvidenceUnavailable => "EVIDENCE_UNAVAILABLE",
             Self::AutomationModePolicyMismatch => "AUTOMATION_MODE_POLICY_MISMATCH",
@@ -1196,10 +1202,10 @@ impl ReasonCode {
         }
     }
 
-    /// Renvoie la liste exhaustive des 156 raisons d'erreur canoniques enregistrées.
+    /// Renvoie la liste exhaustive des 157 raisons d'erreur canoniques enregistrées.
     #[expect(
         clippy::too_many_lines,
-        reason = "Catalogue exhaustif des 156 ReasonCode canoniques enregistrés"
+        reason = "Catalogue exhaustif des 157 ReasonCode canoniques enregistrés"
     )]
     #[must_use]
     pub const fn all_reasons() -> &'static [Self] {
@@ -1229,6 +1235,7 @@ impl ReasonCode {
             Self::ClaimContradicted,
             Self::DiscoveryRequired,
             Self::DiscoveryEvidenceMissing,
+            Self::DiscoveryCursorExpired,
             Self::RestoreIncomplete,
             Self::EvidenceUnavailable,
             Self::AutomationModePolicyMismatch,
@@ -1380,7 +1387,7 @@ impl FromStr for ReasonCode {
 
     #[expect(
         clippy::too_many_lines,
-        reason = "Correspondance exhaustive des 156 ReasonCode canoniques enregistrés"
+        reason = "Correspondance exhaustive des 157 ReasonCode canoniques enregistrés"
     )]
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
@@ -1409,6 +1416,7 @@ impl FromStr for ReasonCode {
             "CLAIM_CONTRADICTED" => Ok(Self::ClaimContradicted),
             "DISCOVERY_REQUIRED" => Ok(Self::DiscoveryRequired),
             "DISCOVERY_EVIDENCE_MISSING" => Ok(Self::DiscoveryEvidenceMissing),
+            "DISCOVERY_CURSOR_EXPIRED" => Ok(Self::DiscoveryCursorExpired),
             "RESTORE_INCOMPLETE" => Ok(Self::RestoreIncomplete),
             "EVIDENCE_UNAVAILABLE" => Ok(Self::EvidenceUnavailable),
             "AUTOMATION_MODE_POLICY_MISMATCH" => Ok(Self::AutomationModePolicyMismatch),

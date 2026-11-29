@@ -14,7 +14,7 @@
     "cache/"
   ],
   "hash_algorithm": "sha256",
-  "source_tree_digest": "ae4ecc1c6198beb6dcef2f4d7f42b2a0ffce91c2326b71f15fe4fc27b20c7337",
+  "source_tree_digest": "1e656d0ca0f1031b44e62546dc0b2064b60df9b8a8d8bc6b632a0fa705df4607",
   "files": [
     {
       "path": "INDEX.md",
@@ -402,8 +402,8 @@
     },
     {
       "path": "architecture/sqlite-design.md",
-      "sha256": "3f33750a969698a3cb01dd2e25e299ce36073a32719bd32263b896f87c47282a",
-      "bytes": 79603,
+      "sha256": "a2e14d866a1e0307969027f57d4a53503f35f7bde18d8727b622cba538cfc934",
+      "bytes": 82143,
       "media_type": "text/markdown"
     },
     {
@@ -1632,8 +1632,8 @@
     },
     {
       "path": "features/F009-knowledge-engine/interfaces.md",
-      "sha256": "a1374a742516156c4624981cd6f6ecc039e1c49183dc8ab7ad14f778919b3beb",
-      "bytes": 25607,
+      "sha256": "daaae17984f8b1f49033bb464e275e2707654417c3a8254f85f91828343113ef",
+      "bytes": 25655,
       "media_type": "text/markdown"
     },
     {
@@ -1650,8 +1650,8 @@
     },
     {
       "path": "features/F009-knowledge-engine/tests.md",
-      "sha256": "7254c8aa1a96b435d035c44667b8b16a91a66c0451ab85c3c38166b311836bb5",
-      "bytes": 14104,
+      "sha256": "bcb89e3c3a22650c16f2b47124baa40bbe1092e5adf7de5a084af9ca9b95e5b5",
+      "bytes": 14714,
       "media_type": "text/markdown"
     },
     {

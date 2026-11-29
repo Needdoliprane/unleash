@@ -140,11 +140,13 @@ fn test_reason_codes_bijection_with_dossier_registries() {
         extract_class_reason_pairs(&content, &mut expected_pairs);
     }
 
-    // 146 paires Class/REASON_CODE dans .claude/
+    // 148 paires Class/REASON_CODE dans .claude/ : les 146 de la ligne M2, plus
+    // ScopeDenied/ACCESS_DENIED que le contrat F005 écrit sous cette forme depuis M3, plus
+    // ContractViolation/DISCOVERY_CURSOR_EXPIRED que le contrat F009 écrit sous cette forme.
     assert_eq!(
         expected_pairs.len(),
-        146,
-        "Attendu exactement 146 paires Class/REASON_CODE distinctes dans .claude/"
+        148,
+        "Attendu exactement 148 paires Class/REASON_CODE distinctes dans .claude/"
     );
 
     // Compléter avec les raisons enregistrées en prose dans F009/interfaces.md:98
@@ -173,8 +175,9 @@ fn test_reason_codes_bijection_with_dossier_registries() {
             .insert(class_name.to_owned());
     }
 
-    // Total attendu : 146 + 10 = 156 raisons canoniques, sans aucun conflit de classe
-    assert_eq!(expected_pairs.len(), 156);
+    // Total attendu : 148 paires, plus les 9 raisons F009 restées en prose (ACCESS_DENIED est
+    // déjà comptée) : 157 raisons canoniques, sans aucun conflit de classe
+    assert_eq!(expected_pairs.len(), 157);
     for (reason, classes) in &expected_pairs {
         assert_eq!(
             classes.len(),
@@ -187,8 +190,8 @@ fn test_reason_codes_bijection_with_dossier_registries() {
     let all_rust = ReasonCode::all_reasons();
     assert_eq!(
         all_rust.len(),
-        156,
-        "ReasonCode::all_reasons() doit exposer exactement 156 variantes"
+        157,
+        "ReasonCode::all_reasons() doit exposer exactement 157 variantes"
     );
 
     let schema_path = claude_dir.join("schemas/ipc-error.schema.json");
