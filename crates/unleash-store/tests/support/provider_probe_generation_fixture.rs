@@ -1,7 +1,4 @@
 //! Shared synthetic `SQLite` fixtures for managed generation.
-#![expect(
-    reason = "Fixtures locales et assertions de contrat"
-)]
 
 use super::fixture_store;
 use fixture_store::{

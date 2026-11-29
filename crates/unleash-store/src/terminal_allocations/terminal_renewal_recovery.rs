@@ -66,9 +66,7 @@ pub(super) fn link_transfer_tx(
     if caller.actor_id != c.actor_id || !caller.role.is_human_decision_maker() {
         return Err(invalid("renewal quarantine transfer caller differs"));
     }
-    if record.state == TerminalRenewalState::Prepared
-        && record.broker_dispatch_id.is_none()
-    {
+    if record.state == TerminalRenewalState::Prepared && record.broker_dispatch_id.is_none() {
         refuse_tx(tx, authority, now, &record, RefusalReason::DaemonSuperseded)?;
         return Ok(());
     }

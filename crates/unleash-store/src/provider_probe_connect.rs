@@ -467,12 +467,13 @@ pub(crate) fn validate_intent(
         .get("verb")
         .and_then(serde_json::Value::as_str)
         == Some("model.provider.connect");
-    let probe: Option<String> = tx.query_row(
-        "SELECT probe_id FROM provider_probe_transport_contexts WHERE action_id=?1",
-        [intent.action_id.to_string()],
-        |row| row.get(0),
-    )
-    .optional()?;
+    let probe: Option<String> = tx
+        .query_row(
+            "SELECT probe_id FROM provider_probe_transport_contexts WHERE action_id=?1",
+            [intent.action_id.to_string()],
+            |row| row.get(0),
+        )
+        .optional()?;
     if let Some(probe) = probe {
         let _record = read_context(tx, probe.parse()?)?.ok_or_else(hidden)?;
         if !connect {

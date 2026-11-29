@@ -43,7 +43,10 @@ const WIRE_KEYS: &[&str] = &[
 pub(crate) const WAIT_FOR_PLACEMENT: &str = "provider_probe_transport_unqualified";
 
 fn requires_generation_placement(preparation: &ProviderProbePreparation) -> bool {
-    preparation.requested_profile_id.parse::<uuid::Uuid>().is_ok()
+    preparation
+        .requested_profile_id
+        .parse::<uuid::Uuid>()
+        .is_ok()
 }
 
 /// Bornes réduites par le serveur avant préparation, jamais une autorisation réseau.
@@ -857,7 +860,8 @@ pub(crate) fn materialize(
     }
     tx.execute("INSERT INTO model_calls(model_call_id,action_id,owner_kind,provider_probe_id,trigger_event_id,state,revision) VALUES(?1,?2,'provider_probe',?3,?4,'prepared',1)",params![context.model_call_id.to_string(),context.action_id.to_string(),context.probe_id.to_string(),trigger_event])?;
     tx.execute("INSERT INTO model_call_manifests(manifest_id,model_call_id,manifest_kind,ordinal,context_manifest_id,context_kind,provider_probe_context_id,provider_id,resolved_model_id,capabilities_hash,allowed_model_policy_hash,request_payload_hash,content_object_hash,created_at_ms) VALUES(?1,?2,'request',1,NULL,'provider_probe_context',?3,?4,?5,?6,?7,?8,?9,?10)",params![context.manifest_id.to_string(),context.model_call_id.to_string(),context.probe_id.to_string(),context.profile.provider_id,context.preparation.resolved_model_id,context.preparation.capability_snapshot_hash.to_string(),context.preparation.model_policy_hash.to_string(),context.preparation.payload_manifest_hash.to_string(),canonical_sha256(&record.request_manifest()?)?.to_string(),now.as_i64()])?;
-    let pending_placement = requires_generation_placement(&context.preparation).then_some(WAIT_FOR_PLACEMENT);
+    let pending_placement =
+        requires_generation_placement(&context.preparation).then_some(WAIT_FOR_PLACEMENT);
     let changed=tx.execute("UPDATE provider_probes SET wait_reason=?4,revision=revision+1 WHERE probe_id=?1 AND state='queued' AND wait_reason='provider_probe_preparing' AND authority_generation=?2 AND daemon_epoch=?3 AND fence=0",params![context.probe_id.to_string(),context.authority_generation.to_string(),integer(context.daemon_epoch.as_u64())?,pending_placement])?;
     if changed != 1 {
         return Err(invalid("état du probe ne permet pas sa matérialisation"));
