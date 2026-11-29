@@ -3,7 +3,6 @@
 #[path = "../../tests/support/workflow_sequence.rs"]
 mod workflow_sequence;
 
-use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -22,12 +21,12 @@ use unleash_protocol::{
     CommandEnvelope, EventCursor, ReceiptState, canonical_sha256, canonicalize_to_vec, read_frame,
 };
 use unleash_store::{
-    AdmissionCommit, AdmissionDecision, AdmissionOutcome, AdmissionUnit, AggregateKind,
-    CallerAuthority, CommandMutation, CommitCommandRequest, CommitOutcome, ExecutionPoolParams,
-    FenceAssertion, PreparedTaskAssignment, ProviderProfileConfiguration,
-    ProviderProfilePreparation, ReadEventsOutcome, StoreConfig, StoreError, UnleashStore,
-    WorkerLaunchPreparation, WorkerProcessObservation, WorkerWorkflowTask, WorkflowEntryContract,
-    WorkflowEntryRulePass, WorkflowValidationRegistryScope,
+    AdmissionCommit, AggregateKind, CallerAuthority, CommandMutation, CommitCommandRequest,
+    CommitOutcome, ConfiguredProviderProfile, FenceAssertion, PreparedTaskAssignment,
+    ProviderProfileConfiguration, ProviderProfilePreparation, ReadEventsOutcome, StoreConfig,
+    StoreError, UnleashStore, WorkerLaunchPreparation, WorkerProcessObservation,
+    WorkerWorkflowTask, WorkflowEntryContract, WorkflowEntryRulePass,
+    WorkflowValidationRegistryScope,
 };
 use unleash_testkit::local_test_dir;
 use uuid::Uuid;
@@ -36,13 +35,13 @@ use super::{
     WorkerLaunchError, WorkerPermitExpectation, collect_owned_invocation_output, encode_frame,
     encode_worker_permit, evaluate_owned_invocation_output, prepare_frame,
 };
-use crate::admission_fixture::{POOL, observe};
+use crate::admission_fixture::POOL;
 use crate::worker_shutdown_tests::worker_admission_fixture::{
     admit_worker_fixture, worker_test_executable,
 };
 use crate::workflow_run::{
     self,
-    workflow_task::{Fixture, VERSION, initial_context_fixture},
+    workflow_task::{Fixture, VERSION, initial_context_fixture, zero_call_limits},
 };
 use crate::workflow_validation_catalogue::{local_contract_rules, matches_local_contract_profile};
 
@@ -147,6 +146,10 @@ fn t_f003_001_collects_owned_invocation_output() {
     Arc::into_inner(store).unwrap().shutdown().unwrap();
 }
 
+/// T-F005-001 — La tâche d'un run réel est livrée au worker après activation, avec sa compétence
+/// d'entrée épinglée (canal V3). Depuis la réconciliation du 29 novembre, une affectation n'est
+/// admise que sur l'inventaire attesté de ses effets (REQ-AGENT-005) : la fixture synthétique sans
+/// compétence d'entrée (permis V2) n'est plus admissible ; les refus de permis sont vérifiés en V3.
 #[test]
 fn t_f005_001_delivers_pinned_task_after_activation() {
     assert_ordinary_worker_protocol();
@@ -155,40 +158,53 @@ fn t_f005_001_delivers_pinned_task_after_activation() {
     let mut config = StoreConfig::new(directory.path());
     // The storage floor is exercised separately by the Store tests.
     config.min_free_space_bytes = 64 * 1024 * 1024;
-    let store = UnleashStore::open(config).unwrap();
-    let actor = ActorId::new("user:worker-task-fixture").unwrap();
-    let fixture = Fixture::on_store(store, "worker-task-fixture", actor, true);
-    let admission = admit_task_fixture(&fixture);
-    register_later_task_definition(&fixture);
-
+    let (fixture, _, _, admission) = prepare_skill_activation(config, |_| {}, |_, _| {});
     let store = &fixture.store;
+    let (task_id, step_id): (String, String) = store
+        .read_snapshot(|conn, _| {
+            Ok(conn.query_row(
+                "SELECT t.task_id,t.step_id FROM tasks t WHERE t.run_id=?1",
+                [workflow_run::RUN.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?)
+        })
+        .unwrap();
     let (preparation, header, bootstrap) = prepare_frame(store, admission).unwrap();
     let binding = header.binding;
     let task = preparation.workflow_task().unwrap();
+    let definition_hash = task.definition_hash();
+    register_later_task_definition(&fixture, definition_hash);
     let work = worker_task_document(task);
     assert_eq!(
         work,
         json!({
-            "run_id": fixture.run,
-            "step_id": fixture.plan.step_id,
-            "task_id": fixture.plan.task_id,
-            "workflow_version_id": VERSION,
-            "definition_hash": fixture.plan.definition_hash,
-            "contract_version_id": fixture.plan.contract_version_id,
+            "run_id": workflow_run::RUN,
+            "step_id": step_id,
+            "task_id": task_id,
+            "workflow_version_id": workflow_run::PUBLISHED,
+            "definition_hash": definition_hash,
+            "contract_version_id": "contract-v1",
             "inputs": {
                 "change_request": "Réaliser la modification du scope",
                 "base_snapshot": "fixture-snapshot-base",
             },
         })
     );
+    // La définition livrée est celle que le run a engagée, pas la version postérieure.
+    let engaged: Value =
+        serde_json::from_slice(&store.read_verified_object_bytes(definition_hash).unwrap()).unwrap();
+    assert_eq!(
+        engaged.pointer("/body/inputs/base_snapshot"),
+        Some(&json!("fixture-snapshot-base"))
+    );
+    assert_eq!(
+        Sha256Digest::from_bytes(&canonicalize_to_vec(&engaged).unwrap()),
+        definition_hash
+    );
 
     let (permit, expectation) =
         encode_worker_permit(&preparation, &binding, header.wire_version).unwrap();
     let expected_digest = canonical_sha256(&work).unwrap();
-    assert!(matches!(
-        expectation,
-        WorkerPermitExpectation::Legacy(Some(digest)) if digest == expected_digest
-    ));
     let prepared = preparation.event_cursor;
     let started = commit_fixture_start(store, preparation);
     assert_eq!(started.stream_id, prepared.stream_id);
@@ -198,17 +214,28 @@ fn t_f005_001_delivers_pinned_task_after_activation() {
     assert_eq!(before.attempt, "running");
     assert_eq!(before.reservation, "held");
 
-    let version = "unleash.agent-worker.v2";
+    let version = "unleash.agent-worker.v3";
+    assert_eq!(
+        read_worker_message(&bootstrap).get("wire_version"),
+        Some(&json!(version)),
+        "a workflow task with a retained entry skill requires V3"
+    );
+    let entry_skill = read_worker_message(&permit)
+        .get("entry_skill")
+        .cloned()
+        .unwrap();
     let (result, replies) = run_fixture_worker(&bootstrap, &permit);
     assert!(result.is_ok(), "task permit refused: {result:?}");
     let ready = worker_reply(version, "ready", &binding);
     let mut activated = worker_reply(version, "activated", &binding);
-    activated
-        .as_object_mut()
-        .unwrap()
-        .insert("workflow_task_digest".into(), json!(expected_digest));
+    let fields = activated.as_object_mut().unwrap();
+    fields.insert("workflow_task_digest".into(), json!(expected_digest));
+    fields.insert(
+        "entry_skill_pin_digest".into(),
+        json!(canonical_sha256(entry_skill.get("pin").unwrap()).unwrap()),
+    );
     assert_eq!(replies, vec![ready.clone(), activated]);
-    assert_worker_confirmation(&replies, expectation);
+    assert_skill_confirmation(&replies, expectation);
 
     let (without_permit, replies) = run_fixture_worker(&bootstrap, &[]);
     assert!(without_permit.is_ok());
@@ -217,18 +244,21 @@ fn t_f005_001_delivers_pinned_task_after_activation() {
     let mut other = binding.clone();
     other.attempt_id = AttemptId::from_u128(0xf005_0101);
     assert_ne!(other.attempt_id, binding.attempt_id);
-    let (refused, replies) = run_fixture_worker(&bootstrap, &task_permit(version, &other, &work));
+    let (refused, replies) = run_fixture_worker(
+        &bootstrap,
+        &task_permit(version, &other, &work, &entry_skill),
+    );
     assert!(matches!(refused, Err(WorkerChannelError::Permit)));
     assert_eq!(replies, vec![ready.clone()]);
 
-    let mut unrecognized_work = work;
+    let mut unrecognized_work = work.clone();
     unrecognized_work
         .as_object_mut()
         .unwrap()
         .insert("latest_version".into(), json!(true));
     let (invalid, replies) = run_fixture_worker(
         &bootstrap,
-        &task_permit(version, &binding, &unrecognized_work),
+        &task_permit(version, &binding, &unrecognized_work, &entry_skill),
     );
     assert!(matches!(invalid, Err(WorkerChannelError::Message)));
     assert_eq!(replies, vec![ready]);
@@ -933,6 +963,13 @@ fn configure_fixture_contract_schemas(
     input: Value,
     output: Value,
 ) {
+    // REQ-SKILL-005 : le catalogue du profil suit le format de la compétence (v1 : version 1,
+    // compétence native v2 : version 2) ; seuls ces profils ferment un inventaire d'effets établi.
+    let catalogue_version = if skill.get("native_executor").is_some() {
+        2
+    } else {
+        1
+    };
     *profile = json!({
         "schema_version": "unleash.contract-profile.v1",
         "profile_id": "contract.fixture",
@@ -948,7 +985,7 @@ fn configure_fixture_contract_schemas(
         "execution_versions": {
             "compiler": {"id": "workflow-compiler", "version": 1},
             "evaluator": {"id": "contract-evaluator", "version": 1},
-            "validator_catalog": {"id": "validator-catalog", "version": 2}
+            "validator_catalog": {"id": "validator-catalog", "version": catalogue_version}
         }
     });
     let fields = skill.as_object_mut().unwrap();
@@ -1023,7 +1060,9 @@ fn prepare_skill_activation(
     customize_contract: impl FnOnce(&mut Value, &mut Value),
 ) -> (Fixture, ProjectId, String, AdmissionCommit) {
     let mut skill = Value::Null;
-    let (fixture, create, caller) = workflow_run::prepare_with_entry_documents(
+    // Le rôle est exécutable sans arbre de travail : condition de l'inventaire d'effets attesté
+    // de l'affectation (REQ-AGENT-005), lequel seul permet son admission.
+    let (fixture, create, caller) = workflow_run::prepare_with_role_and_entry_documents(
         config,
         ActorId::new(SKILL_OPERATOR).unwrap(),
         AgentLevel::N,
@@ -1032,6 +1071,7 @@ fn prepare_skill_activation(
             *scopes.pointer_mut("/scopes/implementation").unwrap() =
                 json!({"scope_id": project, "scope_revision": 1});
         },
+        workflow_run::without_worktree,
         |entry, profile| {
             customize_contract(entry, profile);
             entry
@@ -1162,7 +1202,10 @@ fn publish_skill_task_bundle(fixture: &Fixture, caller: &CallerAuthority) -> Com
             )?)
         })
         .unwrap();
-    let (profile, profile_digest) = configure_skill_task_profile(fixture, caller);
+    let profile = configure_skill_task_profile(fixture, caller);
+    // REQ-MODEL-002 : le bundle est matérielisé depuis la politique de rôle épinglée. Ses
+    // plafonds nuls rendent l'inventaire d'effets de l'affectation attestable (REQ-AGENT-005).
+    let policy = fixture.publish_role_policy(caller, &profile, zero_call_limits(), 0x5130);
     let (context_plan, context) = initial_context_fixture(store, &session, &[]);
     store
         .publish_initial_context(context_plan, &context, vec![])
@@ -1171,9 +1214,13 @@ fn publish_skill_task_bundle(fixture: &Fixture, caller: &CallerAuthority) -> Com
         "schema_version": 1, "agent_id": agent, "session_id": session, "trigger_event_id": trigger,
         "mission_id": fixture.mission, "run_id": run, "step_id": step, "task_id": task_id,
         "role_version_id": "role-v1", "workflow_version_id": workflow_run::PUBLISHED,
-        "contract_version_ids": ["contract-v1"], "requested_model_profile_version_id": profile,
-        "requested_model_profile_digest": profile_digest,
-        "allowed_model_policy_hash": Sha256Digest::from_bytes(b"entry task fixture model policy"),
+        "contract_version_ids": ["contract-v1"],
+        "requested_model_profile_version_id": profile.profile_version_ref,
+        "requested_model_profile_digest": profile.configuration_digest,
+        "allowed_model_policy_hash": canonical_sha256(&policy).unwrap(),
+        "limits": policy.get("limits").unwrap(),
+        "role_model_policy": policy.get("role_model_policy").unwrap(),
+        "effective_model_policy": policy,
         "scope_id": scope, "scope_revision": 1, "initial_context_manifest_id": context_plan.manifest_id,
     });
     let preparation = PreparedTaskAssignment {
@@ -1196,7 +1243,7 @@ fn publish_skill_task_bundle(fixture: &Fixture, caller: &CallerAuthority) -> Com
 fn configure_skill_task_profile(
     fixture: &Fixture,
     caller: &CallerAuthority,
-) -> (String, Sha256Digest) {
+) -> ConfiguredProviderProfile {
     let profile_id = Uuid::from_u128(0x5104);
     let mut envelope = fixture.envelope(25, profile_id, Revision::INITIAL, "SetProviderProfile");
     envelope.actor_ref = Some(caller.actor_id.to_string());
@@ -1257,21 +1304,19 @@ fn configure_skill_task_profile(
         .unwrap()
         .value
         .unwrap();
-    (profile.profile_version_ref, profile.configuration_digest)
+    profile
 }
 
-fn admit_task_fixture(fixture: &Fixture) -> AdmissionCommit {
-    let (envelope, caller, _) = fixture.prepared_assignment();
-    assign_and_admit_task(fixture, envelope, caller)
-}
-
+/// Admet l'affectation publiée sur l'inventaire attesté de ses effets (REQ-AGENT-005).
 fn assign_and_admit_task(
     fixture: &Fixture,
     envelope: CommandEnvelope,
     caller: CallerAuthority,
 ) -> AdmissionCommit {
-    let store = &fixture.store;
-    let assignment = store.assign_published_task(envelope, caller).unwrap();
+    let assignment = fixture
+        .store
+        .assign_published_task(envelope, caller)
+        .unwrap();
     assert!(matches!(assignment, CommitOutcome::Committed(_)));
     let invocation = assignment
         .receipt()
@@ -1281,46 +1326,12 @@ fn assign_and_admit_task(
         .unwrap()
         .parse()
         .unwrap();
-    let unit = AdmissionUnit::Invocation(invocation);
-
-    store
-        .configure_execution_pool(ExecutionPoolParams::default())
-        .unwrap();
-    store
-        .register_principal("admission-bench", "system", "test:worker-task-observer")
-        .unwrap();
-    let evidence = br#"{"source":"worker task fixture","eligible":true}"#;
-    fixture.retain_object(evidence, "evidence", "worker-task", "admission");
-    observe(store, Sha256Digest::from_bytes(evidence));
-    let snapshot = store.execution_admission_snapshot(POOL).unwrap();
-    let project = snapshot
-        .queued
-        .iter()
-        .find(|candidate| candidate.unit == unit)
-        .unwrap()
-        .project_id;
-    let admitted = store
-        .commit_execution_admission(POOL, snapshot.token, move |_| {
-            Ok(AdmissionDecision::Admit {
-                unit,
-                deficit_deltas: BTreeMap::from([(project, 0)]),
-                consecutive_controls: 0,
-                budgets: vec![],
-            })
-        })
-        .unwrap();
-    let admission = match admitted {
-        AdmissionOutcome::Admitted(admission) => Some(*admission),
-        AdmissionOutcome::Unchanged => None,
-    };
-    admission.unwrap()
+    fixture.admit_attested_task(invocation)
 }
 
-fn register_later_task_definition(fixture: &Fixture) {
-    let v1 = fixture
-        .store
-        .read_verified_object_bytes(fixture.plan.definition_hash)
-        .unwrap();
+/// Définition postérieure du même workflow : le run engagé garde la sienne.
+fn register_later_task_definition(fixture: &Fixture, definition_hash: Sha256Digest) {
+    let v1 = fixture.store.read_verified_object_bytes(definition_hash).unwrap();
     let mut v2: Value = serde_json::from_slice(&v1).unwrap();
     v2.as_object_mut()
         .unwrap()
@@ -1328,7 +1339,7 @@ fn register_later_task_definition(fixture: &Fixture) {
     *v2.pointer_mut("/body/steps/0/inputs/base_snapshot")
         .unwrap() = json!("fixture-snapshot-v2");
     let bytes = canonicalize_to_vec(&v2).unwrap();
-    let version = "workflow.fixture.m2-task:v2";
+    let version = "fixture.prepared-workflow:v2";
     fixture.retain_object(&bytes, "workflow_version", version, "content_hash");
     fixture
         .store
@@ -1444,11 +1455,18 @@ fn assert_skill_confirmation(replies: &[Value], expectation: WorkerPermitExpecta
     );
 }
 
-fn task_permit(version: &str, binding: &WorkerBinding, work: &Value) -> Vec<u8> {
+/// Permis V3 construit à la main : la tâche et sa compétence d'entrée épinglée.
+fn task_permit(
+    version: &str,
+    binding: &WorkerBinding,
+    work: &Value,
+    entry_skill: &Value,
+) -> Vec<u8> {
     encode_frame(&json!({
         "wire_version": version,
         "binding": binding,
         "workflow_task": work,
+        "entry_skill": entry_skill,
     }))
     .unwrap()
 }
