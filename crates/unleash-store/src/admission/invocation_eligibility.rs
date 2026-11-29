@@ -1040,7 +1040,11 @@ impl ScheduledAssignmentInventories {
                         self.public_source,
                     ),
                 )? == Some(inventory.digest)
-                && inventory.target.retains_documents(tx, &inventory.project, &inventory.documents)?
+                && inventory.target.retains_documents(
+                    tx,
+                    &inventory.project,
+                    &inventory.documents,
+                )?
             {
                 continue;
             }
@@ -1087,7 +1091,10 @@ fn observed_inventory(
     let Some(bundle) = inventory_document(conn, config, pins.bundle_hash.parse()?)? else {
         return Ok(None);
     };
-    let Some(documents) = pins.effects.documents(conn, config, &pins.project_id, &bundle)? else {
+    let Some(documents) = pins
+        .effects
+        .documents(conn, config, &pins.project_id, &bundle)?
+    else {
         return Ok(None);
     };
     Ok((documents.hashes == effects).then_some(PreparedInventory {

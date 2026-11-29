@@ -144,7 +144,9 @@ impl DaemonRuntimeState {
         if self.current_mode() != DaemonMode::Ready {
             return None;
         }
-        let activity = self.broker_activity.admit_assignment_observation(invocation)?;
+        let activity = self
+            .broker_activity
+            .admit_assignment_observation(invocation)?;
         let observation_store = Arc::clone(&self.store);
         let drain_started = self.subscribe_drain_started();
         Some(tokio::task::spawn_blocking(move || {

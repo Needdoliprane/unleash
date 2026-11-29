@@ -18,8 +18,9 @@ use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore, mpsc, watch};
 use unleash_action_broker::{ActionBrokerError, ActionExecutionFailure};
 use unleash_browser::LocalInventorySearchPaths;
 use unleash_domain::{
-    ActionId, ActionState, ActorId, CommandId, DataLocality, DispatchId, InvocationId, MicrosAmount,
-    ProviderProbeId, ReceiptId, RequestId, ReservationId, Revision, Sha256Digest, TimestampMs,
+    ActionId, ActionState, ActorId, CommandId, DataLocality, DispatchId, InvocationId,
+    MicrosAmount, ProviderProbeId, ReceiptId, RequestId, ReservationId, Revision, Sha256Digest,
+    TimestampMs,
 };
 use unleash_model_router::connect_transport::OwnedLoopbackPeer;
 use unleash_platform::{BootIdentity, IdentityBackend, OsProcessIdentity, StartIdentity};
@@ -30,14 +31,14 @@ use unleash_protocol::{
 use unleash_scheduler::{Decision, ExecutionUnit};
 use unleash_store::{
     AdmissionEligibilityObservation, AdmissionUnit, AdmissionUrgency, AggregateKind,
-    BrokerActionSnapshot, BrokerAuthorizationCause,
-    BrokerAuthorizationDecision, BrokerAuthorizationOutcome, BrokerEvaluation, BrokerExecutor,
-    BrokerObservationCause, BrokerPhase, BrokerPhaseRequest, CallerAuthority, CallerRole,
-    CommandMutation, CommitCommandRequest, CutpointObserver, ExecutionPoolParams,
-    ExecutionPoolSettings, LocalValidationStatus, ManagedGenerationObservation,
-    ManagedProviderListener, NoopCutpointObserver, PLACEMENT_OBSERVER_PRINCIPAL,
-    PolicyIsolationMode, PolicyScopeKind, PrepareObjectRequest, ProviderProbeMandateChange,
-    ProviderProbeMandateIssue, ProviderServiceLaunchAttestation, ProviderServiceLaunchFingerprint,
+    BrokerActionSnapshot, BrokerAuthorizationCause, BrokerAuthorizationDecision,
+    BrokerAuthorizationOutcome, BrokerEvaluation, BrokerExecutor, BrokerObservationCause,
+    BrokerPhase, BrokerPhaseRequest, CallerAuthority, CallerRole, CommandMutation,
+    CommitCommandRequest, CutpointObserver, ExecutionPoolParams, ExecutionPoolSettings,
+    LocalValidationStatus, ManagedGenerationObservation, ManagedProviderListener,
+    NoopCutpointObserver, PLACEMENT_OBSERVER_PRINCIPAL, PolicyIsolationMode, PolicyScopeKind,
+    PrepareObjectRequest, ProviderProbeMandateChange, ProviderProbeMandateIssue,
+    ProviderServiceLaunchAttestation, ProviderServiceLaunchFingerprint,
     ProviderServiceLaunchOutcome, ProviderServiceProcessIdentity, PublishObjectReferenceRequest,
     ReadEventsOutcome, SettingsPatch, SettingsScopeKind, StagedManagedGenerationPlacement,
     StoreConfig, StoreCutpoint, StoreError, UnleashStore, WriteCriticality,
@@ -278,7 +279,10 @@ fn t_f012_managed_generation_keeps_higher_priority_candidate_in_mixed_queue() ->
     assert_eq!(before.queued[0].eligibility_evidence, Some(evidence));
 
     let (admitted, decision) = crate::execution_scheduler::schedule_managed_generation(
-        store, &command, &fixture.caller, placement,
+        store,
+        &command,
+        &fixture.caller,
+        placement,
     )?;
     assert!(matches!(decision, Decision::Admit(plan)
         if plan.unit == ExecutionUnit::Control(control) && plan.consecutive_controls_with_work == 1));
@@ -301,7 +305,10 @@ fn t_f012_managed_generation_skips_workflow_without_inventory() -> TestResult {
     let (assign, caller, preparation) = workflow.prepared_assignment();
     let invocation = preparation.invocation_id;
     let receipt = workflow.store.assign_task(assign, caller, preparation)?;
-    assert!(matches!(receipt, unleash_store::CommitOutcome::Committed(_)));
+    assert!(matches!(
+        receipt,
+        unleash_store::CommitOutcome::Committed(_)
+    ));
     fixture.store = Arc::new(workflow.store);
     fixture.clock.advance_ms(1);
 
@@ -321,7 +328,10 @@ fn t_f012_managed_generation_skips_workflow_without_inventory() -> TestResult {
     assert!(candidate.queued_at < Some(store.config().clock.now_ms()));
 
     let (admitted, decision) = crate::execution_scheduler::schedule_managed_generation(
-        store, &command, &fixture.caller, placement,
+        store,
+        &command,
+        &fixture.caller,
+        placement,
     )?;
     let probe = ProviderProbeId::from_uuid(command.aggregate_id);
     assert!(matches!(decision, Decision::Admit(plan)
@@ -407,7 +417,10 @@ fn record_queue_observation(
     store.register_principal(OBSERVER, "system", "test:admission-bench")?;
     let snapshot = store.execution_admission_snapshot(store.global_execution_pool_id()?)?;
     let unit = AdmissionUnit::Invocation(invocation);
-    let candidate = snapshot.queued.iter().find(|candidate| candidate.unit == unit)
+    let candidate = snapshot
+        .queued
+        .iter()
+        .find(|candidate| candidate.unit == unit)
         .ok_or("fixture invocation is absent from the public queue")?;
     store.record_admission_eligibility(AdmissionEligibilityObservation {
         evidence_id: evidence,

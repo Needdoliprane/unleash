@@ -1,6 +1,9 @@
 //! Admission and bounded shutdown of in-process broker work.
 
-use std::{collections::BTreeSet, sync::{Arc, Mutex, PoisonError}};
+use std::{
+    collections::BTreeSet,
+    sync::{Arc, Mutex, PoisonError},
+};
 use tokio::sync::watch;
 use unleash_domain::InvocationId;
 

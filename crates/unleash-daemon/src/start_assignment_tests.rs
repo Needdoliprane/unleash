@@ -1002,7 +1002,11 @@ fn reject_unattested_admission(
         })
         .unwrap();
     let observed = store.execution_admission_snapshot(pool).unwrap();
-    let candidate = observed.queued.iter().find(|item| item.unit == unit).unwrap();
+    let candidate = observed
+        .queued
+        .iter()
+        .find(|item| item.unit == unit)
+        .unwrap();
     assert_eq!(candidate.eligibility_evidence, Some(evidence_id));
     let project = candidate.project_id;
     let proposal = move || AdmissionDecision::Admit {
@@ -1023,12 +1027,10 @@ fn reject_unattested_admission(
     ));
     let mut inputs = crate::execution_scheduler::ExecutionSchedulingInputs::default();
     inputs.budgets.insert(unit, Vec::new());
-    assert!(matches!(crate::execution_scheduler::schedule_execution(
-        store,
-        pool,
-        observed.token,
-        inputs,
-    ), Err(StoreError::EvidenceUnavailable(_))));
+    assert!(matches!(
+        crate::execution_scheduler::schedule_execution(store, pool, observed.token, inputs,),
+        Err(StoreError::EvidenceUnavailable(_))
+    ));
     let after = store.execution_admission_snapshot(pool).unwrap();
     assert_eq!(after.token, observed.token);
     assert_eq!(after.pool.current_occupation, 0);
@@ -1100,7 +1102,10 @@ async fn configure_assignment_policy(route: &mut Route, limits: Option<Value>) {
     let scope = json!({"kind":"project","owner_id":project});
     let mut policy = policy_publication_fixture(&profile);
     if let Some(limits) = limits {
-        policy.as_object_mut().unwrap().insert("limits".to_owned(), limits);
+        policy
+            .as_object_mut()
+            .unwrap()
+            .insert("limits".to_owned(), limits);
     }
     let configure = command(
         &route.assign,
@@ -1242,7 +1247,11 @@ async fn t_f003_005_assign_task_records_eligibility() {
     assert_eq!(initial.pool.current_occupation, 0);
 
     drop(route.client);
-    route.daemon.shutdown_graceful("recover assignment observation").await.unwrap();
+    route
+        .daemon
+        .shutdown_graceful("recover assignment observation")
+        .await
+        .unwrap();
     drop(route.daemon);
     let (daemon, mut client) = start(route.config).await;
     route.assign.request_id = RequestId::from_u128(0x5aa4);
@@ -1254,7 +1263,10 @@ async fn t_f003_005_assign_task_records_eligibility() {
     assert_eq!(recovered.pool.current_occupation, 0);
     admit_attested_assignment(&daemon, recovered, invocation, new_evidence).await;
     drop(client);
-    daemon.shutdown_graceful("finish admitted assignment fixture").await.unwrap();
+    daemon
+        .shutdown_graceful("finish admitted assignment fixture")
+        .await
+        .unwrap();
 }
 
 // T-F003-005 — Retiring a registry reference changes eligibility even at the same queue token.
@@ -1297,10 +1309,16 @@ async fn t_f003_005_filters_assignment_after_retirement_of_its_skill() {
         assert_eq!(store.execution_pool_state(pool).unwrap().current_occupation, 0);
     }).await.unwrap();
     drop(route.client);
-    route.daemon.shutdown_graceful("finish retired skill fixture").await.unwrap();
+    route
+        .daemon
+        .shutdown_graceful("finish retired skill fixture")
+        .await
+        .unwrap();
 }
 
-async fn queue_zero_call_assignment(route: &mut Route) -> (unleash_protocol::CommandReceipt, InvocationId) {
+async fn queue_zero_call_assignment(
+    route: &mut Route,
+) -> (unleash_protocol::CommandReceipt, InvocationId) {
     configure_assignment_policy(
         route,
         Some(json!({
@@ -1390,9 +1408,12 @@ async fn admit_attested_assignment(
                 )?)
             })
             .unwrap();
-        let proof: Value =
-            serde_json::from_slice(&store.read_verified_object_bytes(hash.parse().unwrap()).unwrap())
-                .unwrap();
+        let proof: Value = serde_json::from_slice(
+            &store
+                .read_verified_object_bytes(hash.parse().unwrap())
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(proof["invocation_id"], json!(invocation));
         assert_eq!(proof["billable_effects"], json!([]));
         assert!(proof["effect_documents"]["skill"].is_string());
@@ -1401,10 +1422,9 @@ async fn admit_attested_assignment(
         let unit = AdmissionUnit::Invocation(invocation);
         let mut inputs = crate::execution_scheduler::ExecutionSchedulingInputs::default();
         inputs.budgets.insert(unit, Vec::new());
-        let (outcome, _) = crate::execution_scheduler::schedule_execution(
-            &store, pool, snapshot.token, inputs,
-        )
-        .unwrap();
+        let (outcome, _) =
+            crate::execution_scheduler::schedule_execution(&store, pool, snapshot.token, inputs)
+                .unwrap();
         assert!(matches!(outcome, AdmissionOutcome::Admitted(ref commit)
             if commit.unit == unit && commit.attempt_id.is_some()));
         let after = store.execution_admission_snapshot(pool).unwrap();
