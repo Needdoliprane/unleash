@@ -290,28 +290,6 @@ pub enum StoreError {
     #[error("Schéma SQLite incompatible : {0}")]
     SqliteSchemaMismatch(&'static str),
 
-    /// Migration interrompue détectée dans `schema_migrations`.
-    #[error("Migration v{version} interrompue : {detail}")]
-    MigrationInterrupted {
-        /// Version concernée.
-        version: i64,
-        /// Détail d'état.
-        detail: String,
-    },
-
-    /// Somme de contrôle d'une migration divergente du binaire.
-    #[error(
-        "Checksum divergent pour la migration v{version} (attendu {expected}, observé {actual})"
-    )]
-    MigrationChecksumMismatch {
-        /// Version concernée.
-        version: i64,
-        /// Checksum attendu.
-        expected: String,
-        /// Checksum observé en base.
-        actual: String,
-    },
-
     /// Sauvegarde préalable vérifiée obligatoire avant migration.
     #[error("Sauvegarde préalable vérifiée obligatoire avant migration")]
     MigrationBackupRequired,
@@ -414,8 +392,6 @@ impl StoreError {
             | Self::InvariantViolation(_)
             | Self::UnsupportedSchemaVersion { .. }
             | Self::SqliteSchemaMismatch(_)
-            | Self::MigrationInterrupted { .. }
-            | Self::MigrationChecksumMismatch { .. }
             | Self::Io(_)
             | Self::Json(_)
             | Self::CutpointInjected { .. } => ErrorCode::InternalFailure,
@@ -504,9 +480,7 @@ impl StoreError {
             Self::StorageCorrupt(_) => Some(ReasonCode::StorageCorrupt),
             Self::InvariantViolation(_)
             | Self::UnsupportedSchemaVersion { .. }
-            | Self::SqliteSchemaMismatch(_)
-            | Self::MigrationInterrupted { .. }
-            | Self::MigrationChecksumMismatch { .. } => Some(ReasonCode::InvariantViolation),
+            | Self::SqliteSchemaMismatch(_) => Some(ReasonCode::InvariantViolation),
             Self::StaleAuthorityGeneration { .. } => Some(ReasonCode::StaleAuthorityGeneration),
             Self::StaleFence { .. } => Some(ReasonCode::StaleEpoch),
             Self::IdempotencyWindowExpired { .. } => Some(ReasonCode::IdempotencyWindowExpired),
@@ -681,15 +655,6 @@ mod tests {
             StoreError::UnsupportedSchemaVersion {
                 found: 99,
                 supported_max: 2,
-            },
-            StoreError::MigrationInterrupted {
-                version: 1,
-                detail: "interrupted".to_owned(),
-            },
-            StoreError::MigrationChecksumMismatch {
-                version: 1,
-                expected: "a".to_owned(),
-                actual: "b".to_owned(),
             },
             StoreError::StaleAuthorityGeneration {
                 expected: auth,
