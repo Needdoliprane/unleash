@@ -1,5 +1,5 @@
 //! Pricing and account coverage of an authenticated generation preparation.
-//! T-F012-006 / AC-F012-006 / REQ-MODEL-006, sur le writer du Store.
+//! T-F012-006 / AC-F012-006 / REQ-MODEL-006, sur le writer du `Store`.
 #![expect(
     clippy::unwrap_used,
     reason = "Only the fixture transactions can fail here"
@@ -340,7 +340,7 @@ fn local_bench() -> (UnleashStore, PreparedProviderProbe, impl std::fmt::Debug) 
     (store, record, directory)
 }
 
-/// Configures one USD account of the given scope and limit.
+/// Configures one `USD` account of the given scope and limit.
 fn account(
     store: &UnleashStore,
     number: u128,
@@ -624,7 +624,7 @@ fn t_f012_006_generation_budget_equals_the_applicable_accounts_exactly() {
     for proposal in &refused {
         let outcome = check(&store, probe, std::slice::from_ref(proposal));
         assert!(
-            matches!(outcome, Err(StoreError::InvalidArgument { message, .. }) if message.contains("incomplet")),
+            matches!(&outcome, Err(StoreError::InvalidArgument { message, .. }) if message.contains("incomplet")),
             "{outcome:?}"
         );
     }
@@ -644,7 +644,7 @@ fn t_f012_006_generation_budget_equals_the_applicable_accounts_exactly() {
         &[frozen(&bare_record, [(bare_global, allowance)])],
     );
     assert!(
-        matches!(outcome, Err(StoreError::InvalidArgument { message, .. }) if message.contains("non configurés")),
+        matches!(&outcome, Err(StoreError::InvalidArgument { message, .. }) if message.contains("non configurés")),
         "{outcome:?}"
     );
 }
@@ -798,7 +798,7 @@ fn t_f012_006_local_configured_probe_refuses_an_account_already_beyond_its_limit
         set_spent(&store, overrun, MicrosAmount::new(2));
         let outcome = check(&store, probe, &[]);
         assert!(
-            matches!(outcome, Err(StoreError::BudgetExhausted { account_id }) if account_id == overrun.to_string()),
+            matches!(&outcome, Err(StoreError::BudgetExhausted { account_id }) if account_id == &overrun.to_string()),
             "{outcome:?}"
         );
         assert_eq!(financial_effects(&store), (0, 0, 0));

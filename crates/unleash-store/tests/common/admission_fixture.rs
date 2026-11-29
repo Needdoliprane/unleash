@@ -15,8 +15,9 @@ pub(crate) fn next_evidence() -> Uuid {
     ))
 }
 
+// Visible de toute la cible de test : le banc de génération inclus y est `pub(crate)`.
 #[path = "provider_probe.rs"]
-mod probe_bench;
+pub(crate) mod probe_bench;
 
 pub(crate) const POOL: PoolId = PoolId::from_u128(1);
 pub(crate) const PROJECT: Uuid = Uuid::from_u128(100);

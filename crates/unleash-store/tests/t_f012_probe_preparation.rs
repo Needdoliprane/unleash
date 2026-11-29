@@ -119,7 +119,7 @@ fn authorizing(
     store.commit_provider_generation_authorizing(command, caller, generation_fixture::first_phase)
 }
 
-/// Prépare puis journalise Authorizing sous le profil configuré et son mandat exact.
+/// Prépare puis journalise `Authorizing` sous le profil configuré et son mandat exact.
 fn prepare(
     store: &UnleashStore,
     caller: &CallerAuthority,
@@ -606,7 +606,7 @@ fn t_f012_006_probe_budget_and_capacity_exist_only_after_the_v008_writer_port() 
         })
     });
     assert!(
-        matches!(refused, Err(StoreError::InvalidArgument { message, .. }) if message.contains("divergent de sa préparation")),
+        matches!(&refused, Err(StoreError::InvalidArgument { message, .. }) if message.contains("divergent de sa préparation")),
         "{refused:?}"
     );
     assert_eq!(counts(&store), (1, 1, 1, 1, 0, 0));
@@ -928,7 +928,7 @@ fn t_f012_018_wrong_authority_owner_and_forbidden_source_never_materialize() {
         Ok(request)
     });
     assert!(
-        matches!(wrong, Err(StoreError::InvalidArgument { message, .. }) if message.contains("intention probe divergente")),
+        matches!(&wrong, Err(StoreError::InvalidArgument { message, .. }) if message.contains("intention probe divergente")),
         "{wrong:?}"
     );
     let mut stale = command.clone();
@@ -968,7 +968,6 @@ fn t_f012_009_authorizing_rollback_has_no_action_call_manifest_or_admission_rema
     store
         .commit_provider_generation_preparation(&command, &caller)
         .unwrap();
-    let record = store.inspect_provider_probe(PROBE).unwrap().unwrap();
     failure.0.store(true, Ordering::Release);
     assert!(matches!(
         authorizing(&store, &caller, &command),

@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 #[allow(dead_code, reason = "Shared with the focused generation tests")]
 #[path = "../support/provider_probe_generation_fixture.rs"]
-mod generation;
+pub(crate) mod generation;
 
 pub(super) const PROBE_NUMBERS: [u128; 2] = [5, 6];
 const PROFILE: Uuid = Uuid::from_u128(0xf012_ad01);
