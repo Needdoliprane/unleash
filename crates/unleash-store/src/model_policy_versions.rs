@@ -424,7 +424,9 @@ fn validate_publish(
         ));
     }
     // Chaque repli doit figurer parmi les profils autorisés (F012/interfaces).
-    if fallback_profiles.iter().any(|fallback| !allowed.contains(fallback))
+    if fallback_profiles
+        .iter()
+        .any(|fallback| !allowed.contains(fallback))
     {
         return Err(conflict(
             "a model policy fallback is not an allowed profile",

@@ -591,7 +591,10 @@ async fn publishes_a_role_model_policy_through_settings() {
         .unwrap();
 }
 
-fn assert_role_policy_receipt_reference(version: &Value, receipt: &unleash_protocol::CommandReceipt) {
+fn assert_role_policy_receipt_reference(
+    version: &Value,
+    receipt: &unleash_protocol::CommandReceipt,
+) {
     let digest: Sha256Digest = version
         .get("digest")
         .and_then(Value::as_str)
@@ -649,7 +652,8 @@ async fn publishes_policy_with_skill_preference_atomically() {
     let mut invalid = combined.clone();
     invalid.command_id = CommandId::from_u128(0x59d6);
     invalid.request_id = RequestId::from_u128(0x59d6);
-    invalid.payload.get_mut("patch").unwrap()["model_policy_version"]["allowed_profiles"] = json!([]);
+    invalid.payload.get_mut("patch").unwrap()["model_policy_version"]["allowed_profiles"] =
+        json!([]);
     assert!(matches!(
         route.client.send_command(&invalid).await,
         Err(ClientError::Remote(error))
@@ -704,7 +708,11 @@ async fn publishes_policy_with_skill_preference_atomically() {
     assert_eq!(receipt.result_ref.as_deref(), Some(binding_ref.as_str()));
     assert_eq!(route.client.send_command(&combined).await.unwrap(), receipt);
     drop(route.client);
-    route.daemon.shutdown_graceful("finish combined settings fixture").await.unwrap();
+    route
+        .daemon
+        .shutdown_graceful("finish combined settings fixture")
+        .await
+        .unwrap();
 }
 
 // T-F012-002 — Le niveau utilisateur peut choisir un profil utilisateur pour un skill de projet.
