@@ -614,15 +614,14 @@ fn project_terminal(
             &intent.resource_refs[..],
             [unleash_action_broker::NormalizedResourceRef::Terminal(_)]
         )
-        && matches!(
-            receipt.state,
-            unleash_domain::ActionState::OutcomeUnknown | unleash_domain::ActionState::ObservedFailure
-        )
+        && (receipt.state == unleash_domain::ActionState::OutcomeUnknown
+            || (receipt.state == unleash_domain::ActionState::ObservedFailure
+                && produces_certain_refusal(&intent.verb)))
         && receipt.output_digest.is_none()
         && receipt.remote_audit_ref.is_none()
     {
         // A local executor failure proves only that the dispatch has an unknown
-        // outcome, or was refused before any host dispatch (REQ-TERM-003). Keep
+        // outcome, or was refused before the permit was consumed (REQ-TERM-003). Keep
         // its exact receipt, never copy untrusted executor text, and never use
         // this projection to qualify OS facts or success.
         let mut safe = entry.clone();
@@ -632,6 +631,17 @@ fn project_terminal(
         return project(&safe);
     }
     project(entry)
+}
+
+/// Exécuteurs de terminal qui classent un échec survenu avant consommation du permis comme un
+/// refus certain (`ObservedFailure`). Aucun exécuteur de renouvellement ou de redimensionnement
+/// n'en produit : le magasin refuse ce refus sans preuve typée, le journal ne le projette donc pas.
+fn produces_certain_refusal(verb: &str) -> bool {
+    verb == unleash_store::TERMINAL_ALLOCATION_VERB
+        || verb == unleash_store::terminal_allocations::TERMINAL_CONTROL_VERB
+        || verb == unleash_store::terminal_allocations::terminal_input_types::TERMINAL_INPUT_VERB
+        || verb
+            == unleash_store::terminal_allocations::terminal_release_types::TERMINAL_RELEASE_VERB
 }
 
 #[cfg(test)]
