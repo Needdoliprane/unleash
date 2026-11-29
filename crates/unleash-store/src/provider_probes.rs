@@ -42,15 +42,8 @@ const WIRE_KEYS: &[&str] = &[
 ];
 pub(crate) const WAIT_FOR_PLACEMENT: &str = "provider_probe_transport_unqualified";
 
-fn requires_generation_placement(
-    schema_version: i64,
-    preparation: &ProviderProbePreparation,
-) -> bool {
-    schema_version >= 15
-        && preparation
-            .requested_profile_id
-            .parse::<uuid::Uuid>()
-            .is_ok()
+fn requires_generation_placement(preparation: &ProviderProbePreparation) -> bool {
+    preparation.requested_profile_id.parse::<uuid::Uuid>().is_ok()
 }
 
 /// Bornes réduites par le serveur avant préparation, jamais une autorisation réseau.
@@ -543,10 +536,8 @@ pub(crate) fn prepare_tx(
     events: &mut Vec<EventAppendSpec>,
 ) -> Result<Revision, StoreError> {
     validate_preparation_tx(tx, daemon, preparation)?;
-    if daemon.schema_version >= 11 {
-        crate::provider_profiles::validate_probe_use(tx, preparation, project)?;
-    }
-    if requires_generation_placement(daemon.schema_version, preparation) && grant.is_none() {
+    crate::provider_profiles::validate_probe_use(tx, preparation, project)?;
+    if requires_generation_placement(preparation) && grant.is_none() {
         return Err(StoreError::EvidenceUnavailable(
             "préparation configurée sans mandat de génération vérifié".into(),
         ));
@@ -648,9 +639,6 @@ pub(crate) fn read_context(
     conn: &Connection,
     probe: ProviderProbeId,
 ) -> Result<Option<PreparedProviderProbe>, StoreError> {
-    if read_daemon_state_conn(conn)?.schema_version < 9 {
-        return Ok(None);
-    }
     let row: Option<(String, String)> = conn
         .query_row(
             "SELECT context_json,context_digest FROM provider_probe_contexts WHERE probe_id=?1",
@@ -684,9 +672,6 @@ fn for_action(
     conn: &Connection,
     action: ActionId,
 ) -> Result<Option<PreparedProviderProbe>, StoreError> {
-    if read_daemon_state_conn(conn)?.schema_version < 9 {
-        return Ok(None);
-    }
     let probe: Option<String> = conn
         .query_row(
             "SELECT probe_id FROM provider_probe_contexts WHERE action_id=?1",
@@ -784,10 +769,7 @@ pub(crate) fn verify_frozen_inputs(
 ) -> Result<(), StoreError> {
     let context = &record.context;
     ensure_scope_not_frozen_tx(tx, context.project_id, None, None)?;
-    let schema_version = read_daemon_state_conn(tx)?.schema_version;
-    if schema_version >= 11 {
-        crate::provider_profiles::validate_probe_use(tx, &context.preparation, context.project_id)?;
-    }
+    crate::provider_profiles::validate_probe_use(tx, &context.preparation, context.project_id)?;
     if let Some(expected) = &context.ollama_endpoint
         && ollama_endpoint(tx, &context.preparation)?.as_ref() != Some(expected)
     {
@@ -824,7 +806,7 @@ pub(crate) fn verify_frozen_inputs(
     if !available {
         return Err(invalid("manifest request probe non publié"));
     }
-    if requires_generation_placement(schema_version, &context.preparation) {
+    if requires_generation_placement(&context.preparation) {
         let owned: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM object_references WHERE object_hash=?1
              AND owner_kind='provider_probe' AND owner_id=?2
@@ -875,11 +857,7 @@ pub(crate) fn materialize(
     }
     tx.execute("INSERT INTO model_calls(model_call_id,action_id,owner_kind,provider_probe_id,trigger_event_id,state,revision) VALUES(?1,?2,'provider_probe',?3,?4,'prepared',1)",params![context.model_call_id.to_string(),context.action_id.to_string(),context.probe_id.to_string(),trigger_event])?;
     tx.execute("INSERT INTO model_call_manifests(manifest_id,model_call_id,manifest_kind,ordinal,context_manifest_id,context_kind,provider_probe_context_id,provider_id,resolved_model_id,capabilities_hash,allowed_model_policy_hash,request_payload_hash,content_object_hash,created_at_ms) VALUES(?1,?2,'request',1,NULL,'provider_probe_context',?3,?4,?5,?6,?7,?8,?9,?10)",params![context.manifest_id.to_string(),context.model_call_id.to_string(),context.probe_id.to_string(),context.profile.provider_id,context.preparation.resolved_model_id,context.preparation.capability_snapshot_hash.to_string(),context.preparation.model_policy_hash.to_string(),context.preparation.payload_manifest_hash.to_string(),canonical_sha256(&record.request_manifest()?)?.to_string(),now.as_i64()])?;
-    let pending_placement = requires_generation_placement(
-        read_daemon_state_conn(tx)?.schema_version,
-        &context.preparation,
-    )
-    .then_some(WAIT_FOR_PLACEMENT);
+    let pending_placement = requires_generation_placement(&context.preparation).then_some(WAIT_FOR_PLACEMENT);
     let changed=tx.execute("UPDATE provider_probes SET wait_reason=?4,revision=revision+1 WHERE probe_id=?1 AND state='queued' AND wait_reason='provider_probe_preparing' AND authority_generation=?2 AND daemon_epoch=?3 AND fence=0",params![context.probe_id.to_string(),context.authority_generation.to_string(),integer(context.daemon_epoch.as_u64())?,pending_placement])?;
     if changed != 1 {
         return Err(invalid("état du probe ne permet pas sa matérialisation"));
@@ -894,10 +872,7 @@ pub(crate) fn validate_admission(
     eligibility: Option<uuid::Uuid>,
 ) -> Result<(), StoreError> {
     let Some(record) = read_context(tx, probe)? else {
-        if read_daemon_state_conn(tx)?.schema_version >= 9 {
-            return Err(invalid("contexte probe V009 absent avant admission"));
-        }
-        return Ok(());
+        return Err(invalid("contexte probe absent avant admission"));
     };
     let context = &record.context;
     let daemon = read_daemon_state_conn(tx)?;
@@ -912,7 +887,7 @@ pub(crate) fn validate_admission(
             "relation action/model_call/probe absente avant admission",
         ));
     }
-    if requires_generation_placement(daemon.schema_version, &context.preparation) {
+    if requires_generation_placement(&context.preparation) {
         crate::provider_probe_generation::placement::validate_admission(
             tx,
             &daemon,

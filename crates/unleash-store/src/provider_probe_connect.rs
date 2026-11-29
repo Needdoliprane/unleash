@@ -460,7 +460,6 @@ pub(crate) fn verify_published(
 /// its own verifier. The first preparation tranche has no qualified claim yet.
 pub(crate) fn validate_intent(
     tx: &Transaction<'_>,
-    daemon: &crate::DaemonStateRow,
     intent: &crate::BrokerIntent,
 ) -> Result<bool, StoreError> {
     let connect = intent
@@ -468,16 +467,12 @@ pub(crate) fn validate_intent(
         .get("verb")
         .and_then(serde_json::Value::as_str)
         == Some("model.provider.connect");
-    let probe: Option<String> = if daemon.schema_version >= 15 {
-        tx.query_row(
-            "SELECT probe_id FROM provider_probe_transport_contexts WHERE action_id=?1",
-            [intent.action_id.to_string()],
-            |row| row.get(0),
-        )
-        .optional()?
-    } else {
-        None
-    };
+    let probe: Option<String> = tx.query_row(
+        "SELECT probe_id FROM provider_probe_transport_contexts WHERE action_id=?1",
+        [intent.action_id.to_string()],
+        |row| row.get(0),
+    )
+    .optional()?;
     if let Some(probe) = probe {
         let _record = read_context(tx, probe.parse()?)?.ok_or_else(hidden)?;
         if !connect {
@@ -498,9 +493,6 @@ fn for_action(
     action: ActionId,
     phase: TransportPhase,
 ) -> Result<Option<ProviderProbeConnectRecord>, StoreError> {
-    if read_daemon_state_conn(conn)?.schema_version < 15 {
-        return Ok(None);
-    }
     let probe: Option<String> = conn
         .query_row(
             "SELECT probe_id FROM provider_probe_transport_contexts WHERE action_id=?1",
@@ -1137,9 +1129,6 @@ pub(crate) fn validate_admission(
     now: TimestampMs,
 ) -> Result<bool, StoreError> {
     let daemon = read_daemon_state_conn(tx)?;
-    if daemon.schema_version < 15 {
-        return Ok(false);
-    }
     let Some(record) = read_any_transport_context(tx, probe)? else {
         return Ok(false);
     };
@@ -1188,9 +1177,6 @@ pub(crate) fn validate_admission_budgets(
     probe: ProviderProbeId,
     budgets: &[crate::BudgetReservationRequest],
 ) -> Result<bool, StoreError> {
-    if read_daemon_state_conn(tx)?.schema_version < 15 {
-        return Ok(false);
-    }
     let Some(record) = read_any_transport_context(tx, probe)? else {
         return Ok(false);
     };

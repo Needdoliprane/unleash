@@ -35,7 +35,6 @@ pub use observation::{
     ProviderServiceLaunchRefusalRecord, ProviderServiceProcessIdentity,
 };
 
-pub(crate) const SCHEMA_VERSION: i64 = 19;
 const COMMAND: &str = "PrepareProviderServiceLaunch";
 const VERB: &str = "model.provider.service.launch";
 
@@ -456,12 +455,7 @@ impl UnleashStore {
         &self,
         launch_id: Uuid,
     ) -> Result<Option<ProviderServiceLaunchContext>, StoreError> {
-        self.read_snapshot(|conn, _snapshot| {
-            if read_daemon_state_conn(conn)?.schema_version < SCHEMA_VERSION {
-                return Ok(None);
-            }
-            read_context(conn, launch_id)
-        })
+        self.read_snapshot(|conn, _snapshot| read_context(conn, launch_id))
     }
 }
 
@@ -651,10 +645,7 @@ fn read_context(
 }
 
 fn require_ready(config: &StoreConfig, daemon: &DaemonStateRow) -> Result<(), StoreError> {
-    if daemon.schema_version < SCHEMA_VERSION
-        || daemon.mode != DaemonMode::Ready
-        || config.clock_uncertain.load(Ordering::Acquire)
-    {
+    if daemon.mode != DaemonMode::Ready || config.clock_uncertain.load(Ordering::Acquire) {
         return Err(StoreError::RecoveryInProgress(
             "service launch preparation requires a ready daemon and reliable clock".to_owned(),
         ));
@@ -863,14 +854,10 @@ pub(crate) fn commit_tx(
 
 pub(crate) fn reject_unqualified_intent(
     tx: &Transaction<'_>,
-    daemon: &DaemonStateRow,
     intent: &BrokerIntent,
 ) -> Result<(), StoreError> {
     if intent.manifest.get("verb").and_then(Value::as_str) == Some(VERB) {
         return Err(invalid("service launch execution is not qualified"));
-    }
-    if daemon.schema_version < SCHEMA_VERSION {
-        return Ok(());
     }
     let (receipt, event) = match intent.cause {
         BrokerCause::CommandReceipt { receipt_id } => (Some(receipt_id.to_string()), None),

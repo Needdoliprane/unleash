@@ -350,14 +350,13 @@ fn validate_live_intent(
 
 fn validate_service_intent(
     tx: &Transaction<'_>,
-    daemon: &DaemonStateRow,
     intent: &BrokerIntent,
     service_launch: Option<&crate::provider_service_launch::ServiceLaunchPhaseAccess>,
 ) -> Result<(), StoreError> {
     if let Some(service_launch) = service_launch {
         service_launch.validate_intent(intent)
     } else {
-        crate::provider_service_launch::reject_unqualified_intent(tx, daemon, intent)
+        crate::provider_service_launch::reject_unqualified_intent(tx, intent)
     }
 }
 
@@ -369,9 +368,9 @@ fn validate_live_intent_for_phase(
     connect_authorized: bool,
     service_launch: Option<&crate::provider_service_launch::ServiceLaunchPhaseAccess>,
 ) -> Result<(), StoreError> {
-    validate_service_intent(tx, daemon, intent, service_launch)?;
+    validate_service_intent(tx, intent, service_launch)?;
     crate::backup_requests::validate_backup_intent_tx(tx, daemon, intent)?;
-    if !connect_authorized && !crate::provider_probe_connect::validate_intent(tx, daemon, intent)? {
+    if !connect_authorized && !crate::provider_probe_connect::validate_intent(tx, intent)? {
         crate::provider_probes::validate_intent(tx, daemon, intent)?;
     }
     crate::terminal_allocations::validate_intent(tx, daemon, now, intent)?;
