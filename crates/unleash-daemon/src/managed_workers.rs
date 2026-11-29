@@ -320,14 +320,20 @@ async fn run_worker(
         Err(error) => return report_start_error(report, error),
     };
     report(Ok((worker.start_cursor(), identity)));
-    if let Err(error) = worker
+    let completion = match worker
         .collect_output_until_shutdown(wait_for_drain(&mut draining))
         .await
     {
-        tracing::warn!(%error, "Collecting worker output candidate failed");
+        Ok(completion) => completion,
+        Err(error) => {
+            tracing::warn!(%error, "Collecting worker output candidate failed");
+            None
+        }
+    };
+    if completion.is_none() {
+        wait_for_drain(&mut draining).await;
     }
-    wait_for_drain(&mut draining).await;
-    let closed = worker.close().await;
+    let closed = worker.close_with_completion(completion).await;
     drop(store);
     closed
 }

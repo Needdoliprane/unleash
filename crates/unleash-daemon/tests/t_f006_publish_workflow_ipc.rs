@@ -2634,8 +2634,6 @@ async fn t_f008_006_native_sequence_observes_normal_completion() {
         .await
         .expect("arrêter le daemon après GetRun");
     drop(run.daemon);
-    data.close().expect("retirer les données de fixture");
-    rendezvous.close().expect("retirer le rendez-vous de fixture");
 
     let (attempt, digest) = output.expect("sortie de la tentative du worker natif");
     let verdict = assert_native_output_contract_verdict(
@@ -2651,6 +2649,37 @@ async fn t_f008_006_native_sequence_observes_normal_completion() {
         Some("succeeded"),
         "GetRun doit exposer la fin normale de la séquence avant l'arrêt du daemon"
     );
+    let terminal = assert_native_sequence_end(&events, &detail, &assignment, attempt, verdict);
+    let (daemon, mut client) = start_native_fixture_daemon(run.config, Some(&executable)).await;
+    let replay = client.send_command(&assignment.command).await;
+    let restored = client
+        .get_run(RequestId::from_u128(0x6b00), PROJECT, run_id)
+        .await
+        .expect("relire la séquence terminée après réouverture");
+    let history = read_publication_events(&client, run.receipt.event_cursor, restored.watermark).await;
+    drop(client);
+    daemon
+        .shutdown_graceful("F008 après réouverture de la séquence")
+        .await
+        .expect("arrêter le daemon de relecture");
+    drop(daemon);
+    data.close().expect("retirer les données de fixture");
+    rendezvous.close().expect("retirer le rendez-vous de fixture");
+    assert_eq!(replay.expect("rejouer l'affectation"), assignment.receipt);
+    assert_eq!(restored.result, detail.result);
+    assert_eq!(
+        assert_native_sequence_end(&history, &restored, &assignment, attempt, verdict),
+        terminal
+    );
+}
+
+fn assert_native_sequence_end<'a>(
+    events: &'a [EventEnvelope],
+    detail: &RunDetail,
+    assignment: &NativeAssignment,
+    attempt: AttemptId,
+    verdict: &EventEnvelope,
+) -> &'a EventEnvelope {
     let single_event = |kind: &str, aggregate: Uuid| {
         let mut matching = events
             .iter()
@@ -2665,7 +2694,8 @@ async fn t_f008_006_native_sequence_observes_normal_completion() {
         completed.payload.get("process_exit_observed"),
         Some(&json!(true))
     );
-    let terminal = single_event("RunTerminated", run_id.as_uuid());
+    assert_eq!(completed.payload.get("exit_code"), Some(&json!(0)));
+    let terminal = single_event("RunTerminated", verdict.aggregate_id);
     assert!(verdict.sequence < completed.sequence && completed.sequence < terminal.sequence);
     assert_eq!(terminal.project_id, Some(PROJECT));
     assert_eq!(terminal.payload.get("state"), Some(&json!("succeeded")));
@@ -2686,6 +2716,8 @@ async fn t_f008_006_native_sequence_observes_normal_completion() {
             .find(|prior| prior.event_id == parent && prior.sequence < cause.sequence)
             .expect("la fin du run remonte au verdict de la tentative");
     }
+    assert_eq!(cause, verdict);
+    terminal
 }
 
 async fn wait_for_native_sequence_end(client: &mut UnleashClient, run: RunId) -> RunDetail {

@@ -1452,7 +1452,12 @@ impl UnleashStore {
         identity: crate::WorkerProcessObservation,
     ) -> Result<unleash_protocol::EventCursor, StoreError> {
         let config = self.config.clone();
-        let preparation = preparation.without_workflow_task();
+        let preparation = if preparation.workflow_task()
+            .is_some_and(|task| task.native_sequence_definition().is_some()) {
+            preparation
+        } else {
+            preparation.without_workflow_task()
+        };
         self.execute_in_writer_tx(WriteCriticality::Critical, move |tx, now| {
             crate::admission::commit_worker_running(tx, &config, now, &preparation, &identity)
         })

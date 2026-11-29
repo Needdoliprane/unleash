@@ -24,6 +24,8 @@ use super::continuation::{require_owned_attempt, revisions, stale, start_project
 use super::workflow_task::{self, WorkerOutputContract, WorkflowTaskBinding};
 use super::{WorkerLaunchPreparation, WorkerProcessObservation};
 
+mod sequence;
+
 const ATTEMPT_OWNER: &str = "invocation_attempt";
 const OUTPUT_FIELD: &str = "output_candidate";
 
@@ -375,11 +377,11 @@ fn append_output_verdict(
     payload: &Value,
 ) -> Result<EventCursor, StoreError> {
     let stream = daemon.stream_id.to_string();
-    let run = run.to_string();
-    let (start_id, correlation): (String, String) = tx.query_row(
-        "SELECT event_id,correlation_id FROM events WHERE stream_id=?1 AND sequence=?2",
+    let run_key = run.to_string();
+    let start_id: String = tx.query_row(
+        "SELECT event_id FROM events WHERE stream_id=?1 AND sequence=?2",
         params![stream, integer(start.sequence.as_u64())?],
-        |row| Ok((row.get(0)?, row.get(1)?)),
+        |row| row.get(0),
     )?;
     let payload_hash = canonical_sha256(payload)?.to_string();
     // The causal start ID survives evidence retention and identifies the one permitted verdict.
@@ -388,7 +390,7 @@ fn append_output_verdict(
             "SELECT sequence,payload_hash FROM events WHERE stream_id=?1 AND aggregate_type='workflow_run'
              AND aggregate_id=?2 AND event_type='ContractEvaluated' AND causation_kind='event'
              AND causation_id=?3",
-            params![stream, run, start_id],
+            params![stream, run_key, start_id],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
@@ -401,27 +403,49 @@ fn append_output_verdict(
             Sequence::new(unsigned(sequence)?),
         ));
     }
-    let event = config.id_generator.new_uuid().to_string();
+    append_causal_event(
+        tx, config, (daemon, now), project,
+        (crate::AggregateKind::WorkflowRun, run.as_uuid(), revision),
+        start, ("ContractEvaluated", payload),
+    )
+}
+
+pub(super) fn append_causal_event(
+    tx: &Transaction<'_>,
+    config: &StoreConfig,
+    (daemon, now): (&DaemonStateRow, TimestampMs),
+    project: ProjectId,
+    (aggregate, id, revision): (crate::AggregateKind, uuid::Uuid, Revision),
+    cause: EventCursor,
+    (kind, payload): (&str, &Value),
+) -> Result<EventCursor, StoreError> {
+    let stream = daemon.stream_id.to_string();
+    if cause.stream_id != daemon.stream_id {
+        return Err(stale());
+    }
+    let (parent, correlation): (String, String) = tx.query_row(
+        "SELECT event_id,correlation_id FROM events WHERE stream_id=?1 AND sequence=?2",
+        params![stream, integer(cause.sequence.as_u64())?],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let event = config.id_generator.new_uuid();
+    let (actor, sensitivity) = if matches!(aggregate, crate::AggregateKind::Invocation) {
+        ("system:scheduler", "restricted")
+    } else {
+        ("system:harness", "project")
+    };
     tx.execute(
         "INSERT INTO events(event_id,stream_id,aggregate_type,aggregate_id,aggregate_revision,
             event_ordinal,event_type,schema_version,project_id,actor_ref,actor_id,occurred_at_ms,
             recorded_at_ms,payload_json,payload_state,payload_hash,sensitivity,causation_kind,
             causation_id,correlation_id)
-         VALUES(?1,?2,'workflow_run',?3,?4,(SELECT COALESCE(MAX(event_ordinal)+1,0) FROM events
-            WHERE aggregate_type='workflow_run' AND aggregate_id=?3 AND aggregate_revision=?4),
-            'ContractEvaluated',1,?5,'system:harness','system:harness',?6,?6,?7,'full',?8,
-            'project','event',?9,?10)",
+         VALUES(?1,?2,?3,?4,?5,(SELECT COALESCE(MAX(event_ordinal)+1,0) FROM events
+            WHERE aggregate_type=?3 AND aggregate_id=?4 AND aggregate_revision=?5),
+            ?6,1,?7,?8,?8,?9,?9,?10,'full',?11,?12,'event',?13,?14)",
         params![
-            event,
-            stream,
-            run,
-            integer(revision.as_u64())?,
-            project.to_string(),
-            now.as_i64(),
-            serde_json::to_string(payload)?,
-            payload_hash,
-            start_id,
-            correlation
+            event.to_string(), stream, aggregate.as_str(), id.to_string(), integer(revision.as_u64())?,
+            kind, project.to_string(), actor, now.as_i64(), serde_json::to_string(payload)?,
+            canonical_sha256(payload)?.to_string(), sensitivity, parent, correlation,
         ],
     )?;
     let sequence = Sequence::new(unsigned(tx.last_insert_rowid())?);
@@ -430,7 +454,7 @@ fn append_output_verdict(
             "INSERT INTO outbox(event_id,destination,state,next_attempt_at_ms,authority_generation,
                 consumer_version,delivery_key) VALUES(?1,?2,'pending',?3,?4,?5,?6)",
             params![
-                event,
+                event.to_string(),
                 destination,
                 now.as_i64(),
                 daemon.authority_generation.to_string(),
