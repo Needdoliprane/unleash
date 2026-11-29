@@ -614,36 +614,49 @@ fn t_f012_006_probe_budget_and_capacity_exist_only_after_the_v008_writer_port() 
 }
 
 #[test]
+// T-F012-009 / AC-F012-009 / REQ-MODEL-009 : le profil configuré est immuable ; une nouvelle
+// version ne remplace jamais la référence figée d'une sonde préparée.
 fn t_f012_009_changed_profile_cannot_become_a_new_admission() {
     let (store, _config, pool, _directory) = fixture(Arc::new(NoopCutpointObserver), None);
     let caller = caller();
     let mandate = mandate(&store, &caller);
     let (command, record) = prepare(&store, &caller, None, mandate, PROBE);
+    let frozen = record.context.profile.clone();
+    let reference = frozen.profile_version_ref.clone();
     place(&store, &caller, &command, &record);
-    let reference = record.context.profile.profile_version_ref.clone();
-    store
-        .execute_in_writer_tx(WriteCriticality::Critical, move |tx, _| {
+    // La modification sur place du profil figé est refusée par le schéma courant.
+    let changed = store.execute_in_writer_tx(
+        WriteCriticality::Critical,
+        move |tx, _| {
             tx.execute(
                 "UPDATE provider_profiles SET pricing_version='changed-price@2' WHERE profile_version_ref=?1",
                 [reference],
             )?;
             Ok(())
-        })
-        .unwrap();
-    // Le placement exact se rejoue : le profil figé est relu et ferme toute nouvelle éligibilité.
-    let fact = generation_fixture::generation_placement_observation(&store, &record);
-    let refused = store.adopt_provider_generation_placement(
-        &command,
-        &caller,
-        generation_fixture::publish_generation_placement(&store, &fact),
+        },
     );
     assert!(
-        matches!(&refused, Err(StoreError::InvalidArgument { message, .. }) if message.contains("profil du probe changé")),
-        "frozen profile must be revalidated before any new admission: {refused:?}"
+        matches!(&changed, Err(StoreError::InvariantViolation(_))),
+        "{changed:?}"
     );
-    assert_eq!(counts(&store), (1, 1, 1, 1, 0, 0));
-    let stale = store.execution_admission_snapshot(pool).unwrap();
-    let candidate = stale
+    assert_eq!(
+        store.inspect_provider_probe(PROBE).unwrap().unwrap(),
+        record
+    );
+    // Une nouvelle version du profil ne devient pas une nouvelle admission de cette sonde.
+    let next = generation_fixture::prepare(&store, 2, None, "another-model");
+    store
+        .commit_command(generation_fixture::request(&store, next, 21))
+        .unwrap();
+    assert!(
+        store
+            .resolve_provider_profile_snapshot(PROFILE, 2)
+            .unwrap()
+            .value
+            .is_some()
+    );
+    let superseded = store.execution_admission_snapshot(pool).unwrap();
+    let candidate = superseded
         .queued
         .iter()
         .find(|row| row.unit == AdmissionUnit::Probe(PROBE))
@@ -651,12 +664,34 @@ fn t_f012_009_changed_profile_cannot_become_a_new_admission() {
     assert!(candidate.eligibility_evidence.is_none());
     assert!(
         store
-            .commit_execution_admission(pool, stale.token, move |_| {
+            .commit_execution_admission(pool, superseded.token, move |_| {
                 Ok(generation_fixture::admit(AdmissionUnit::Probe(PROBE)))
             })
             .is_err()
     );
     assert_eq!(counts(&store), (1, 1, 1, 1, 0, 0));
+    // Le placement exact se rejoue sur le profil figé : la sonde n'est admise qu'en version 1.
+    place(&store, &caller, &command, &record);
+    let ready = store.execution_admission_snapshot(pool).unwrap();
+    let admitted = store.commit_execution_admission(pool, ready.token, move |_| {
+        Ok(generation_fixture::admit(AdmissionUnit::Probe(PROBE)))
+    });
+    assert!(matches!(admitted, Ok(AdmissionOutcome::Admitted(_))));
+    assert_eq!(counts(&store), (1, 1, 1, 1, 1, 0));
+    assert_eq!(
+        store.inspect_provider_probe(PROBE).unwrap().unwrap(),
+        record
+    );
+    let manifest: String = store
+        .read_snapshot(|conn, _| {
+            Ok(conn.query_row(
+                "SELECT provider_profile_version FROM model_call_manifests WHERE model_call_id=?1",
+                [record.context.model_call_id.to_string()],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(manifest, frozen.profile_version_ref);
 }
 
 #[test]

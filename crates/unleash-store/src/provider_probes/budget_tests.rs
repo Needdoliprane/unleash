@@ -1,9 +1,5 @@
 //! Pricing and account coverage of an authenticated generation preparation.
 //! T-F012-006 / AC-F012-006 / REQ-MODEL-006, sur le writer du `Store`.
-#![expect(
-    clippy::unwrap_used,
-    reason = "Only the fixture transactions can fail here"
-)]
 
 use super::{generation_fixture, validate_admission_budgets};
 use crate::{
@@ -108,6 +104,10 @@ fn prepare_priced_probe(
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Oracle enchaîné : tarif figé, comptes applicables, refus puis réservation une seule fois"
+)]
 fn t_f012_006_generation_budget_matches_the_pinned_price_and_all_accounts() {
     let directory = local_test_dir("f012-configured-probe-budget").unwrap();
     let mut config = StoreConfig::new(directory.path());
