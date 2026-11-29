@@ -3,7 +3,9 @@
 
 use serde_json::{Value, json};
 
-#[expect(
+// Compiled both as a unit test module, where `allow-unwrap-in-tests` already applies, and as an
+// integration test module, where it does not: only `allow` holds in both contexts.
+#[allow(
     clippy::unwrap_used,
     reason = "La fixture de séquence exige la tâche et le budget de sa définition"
 )]
