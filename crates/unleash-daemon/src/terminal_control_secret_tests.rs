@@ -189,12 +189,12 @@ impl LaunchFixture {
             daemon,
             runtime,
             session: _,
-            _client,
+            _client: client,
             authority: _,
-            _directories,
+            _directories: directories,
         } = self;
         drop(runtime);
-        drop(_client);
+        drop(client);
         let deadline = Instant::now() + DEADLINE;
         loop {
             match daemon.shutdown_graceful(reason).await {
@@ -209,7 +209,7 @@ impl LaunchFixture {
                 Err(error) => return Err(format!("{error:?}").into()),
             }
         }
-        drop(_directories);
+        drop(directories);
         Ok(())
     }
 
@@ -225,7 +225,7 @@ impl LaunchFixture {
             TERMINAL,
             0,
             "AcquireTerminal",
-            serde_json::json!({"mission_id":MISSION, "invocation_id":null,
+            &serde_json::json!({"mission_id":MISSION, "invocation_id":null,
                 "purpose_key":"fixture-terminal", "reuse_policy":"reuse_compatible",
                 "scope_id":PROJECT.to_string(), "scope_revision":2, "worktree_id":null,
                 "cwd":".", "program":"/usr/bin/printf", "arguments":["terminal-ready\n"],
@@ -296,7 +296,7 @@ fn command(
     aggregate: Uuid,
     revision: u64,
     name: &str,
-    payload: serde_json::Value,
+    payload: &serde_json::Value,
 ) -> Result<CommandEnvelope, Box<dyn std::error::Error>> {
     let payload = payload
         .as_object()
@@ -339,7 +339,7 @@ async fn configure_nominal_terminal(
             PROJECT.as_uuid(),
             0,
             "CreateProject",
-            serde_json::json!({"name":"F011 fixture", "weight":1}),
+            &serde_json::json!({"name":"F011 fixture", "weight":1}),
         )?,
         command(
             authority,
@@ -347,7 +347,7 @@ async fn configure_nominal_terminal(
             PROJECT.as_uuid(),
             1,
             "ReviseProject",
-            serde_json::json!({"name":"F011 fixture", "description":"", "weight":1,
+            &serde_json::json!({"name":"F011 fixture", "description":"", "weight":1,
                 "primary_root_path":project_path,
                 "sources":[{"kind":"directory", "path_or_uri":project_path,
                             "label":"fixture", "read_only":false}],
@@ -359,7 +359,7 @@ async fn configure_nominal_terminal(
             MISSION,
             0,
             "AssignMission",
-            serde_json::json!({}),
+            &serde_json::json!({}),
         )?,
     ];
     for cmd in &setup {
@@ -371,7 +371,7 @@ async fn configure_nominal_terminal(
         authority.as_uuid(),
         0,
         "SetSettings",
-        serde_json::json!({"scope_kind":"user","scope_id":"default","patch":{"terminal_runtime":{
+        &serde_json::json!({"scope_kind":"user","scope_id":"default","patch":{"terminal_runtime":{
             "schema_version":1,"profiles":[{"profile_id":"terminal-test","version":1,
                 "variables":{"LANG":"C","TERM":"xterm"}}],
             "max_hosts":2,"max_processes":2,"max_ptys":2,"lease_ttl_ms":60000
