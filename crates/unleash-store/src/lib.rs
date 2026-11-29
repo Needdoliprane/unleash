@@ -70,6 +70,7 @@ pub use admission::{
     AdmissionUrgency, ExecutionAdmissionSnapshot, ExecutionCheckpointObservation,
     ExecutionCheckpointRequestRecord, ExecutionContinuation, WorkerEntrySkill,
     WorkerLaunchPreparation, WorkerProcessObservation, WorkerWorkflowTask,
+    WorkflowOutputContractVerdict, WorkflowOutputVerdict,
 };
 pub use agent_creation::PreparedAgentCreation;
 pub use agent_from_task::AgentWorkflowPreparation;

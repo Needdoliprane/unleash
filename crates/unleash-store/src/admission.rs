@@ -43,6 +43,7 @@ pub(crate) use worker::{
 };
 pub use worker::{
     WorkerEntrySkill, WorkerLaunchPreparation, WorkerProcessObservation, WorkerWorkflowTask,
+    WorkflowOutputContractVerdict, WorkflowOutputVerdict,
 };
 
 /// Unité réelle projetée de sa table d'origine, sans agent fictif pour un probe.

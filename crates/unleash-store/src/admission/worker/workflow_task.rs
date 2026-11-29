@@ -4,7 +4,7 @@ use std::fmt;
 
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::Value;
-use unleash_domain::{InvocationId, Revision, RunId, Sha256Digest, StepId, TaskId};
+use unleash_domain::{InvocationId, ProjectId, Revision, RunId, Sha256Digest, StepId, TaskId};
 use unleash_protocol::{MAX_FRAME_BYTES, from_json_str_strict};
 
 use crate::objects::read_verified_evidence_bytes_bounded;
@@ -12,6 +12,7 @@ use crate::workflow_activation::verify_task_node;
 use crate::workflow_run_plan::{
     ExecutionScope, RegistryVersion, RunManifestTarget, RunPlan, TaskWorkerRole,
     has_committed_plan, load_worker_run_manifest, parse_hash, require_reference,
+    require_registry_version, require_run_manifest,
 };
 use crate::{StoreConfig, StoreError, WorkflowValidationRegistryEntry};
 
@@ -148,6 +149,7 @@ struct TaskCoordinates {
     contract_version: String,
 }
 
+#[derive(PartialEq, Eq)]
 pub(super) struct WorkflowTaskBinding {
     coordinates: TaskCoordinates,
     node_id: String,
@@ -155,6 +157,7 @@ pub(super) struct WorkflowTaskBinding {
     committed_plan: Option<CommittedTaskPlan>,
 }
 
+#[derive(PartialEq, Eq)]
 struct CommittedTaskPlan {
     mission_id: String,
     project_id: String,
@@ -162,6 +165,15 @@ struct CommittedTaskPlan {
     scope_id: String,
     scope_revision: i64,
     role_version_id: String,
+}
+
+pub(super) struct WorkerOutputContract {
+    pub(super) pin: WorkflowValidationRegistryEntry,
+    pub(super) profile: Value,
+    pub(super) project: ProjectId,
+    pub(super) node_id: String,
+    pub(super) plan_hash: Sha256Digest,
+    role_hash: Sha256Digest,
 }
 
 impl CommittedTaskPlan {
@@ -255,11 +267,11 @@ impl WorkflowTaskBinding {
     }
 
     pub(super) fn read_output_contract(
-        self,
+        &self,
         conn: &Connection,
         config: &StoreConfig,
         task: &WorkerWorkflowTask,
-    ) -> Result<(WorkflowValidationRegistryEntry, Value), StoreError> {
+    ) -> Result<WorkerOutputContract, StoreError> {
         let unavailable =
             || StoreError::EvidenceUnavailable("pinned worker output contract unavailable".into());
         if self.coordinates != task.coordinates {
@@ -267,10 +279,10 @@ impl WorkflowTaskBinding {
         }
         let definition = self.read_definition(conn, config, MAX_FRAME_BYTES)?;
         let node = verify_task_node(&definition, &self.node_id, self.step_attempt)?;
-        let plan = self.committed_plan.ok_or_else(unavailable)?;
+        let plan = self.committed_plan.as_ref().ok_or_else(unavailable)?;
         let project = plan.project_id.parse()?;
         let role = plan.resolve_role((conn, config), &self.coordinates, node)?;
-        let contract = role.read_pinned_entry_contract(conn, config, project)?;
+        let (contract, profile) = role.read_pinned_entry_contract(conn, config, project)?;
         let pin = role.pinned_entry_skill(conn, project, &plan.role_version_id)?;
         let skill = task.entry_skill().ok_or_else(unavailable)?;
         if skill.pin() != &pin {
@@ -281,7 +293,37 @@ impl WorkflowTaskBinding {
         if bytes.as_slice() != skill.bytes() {
             return Err(unavailable());
         }
-        Ok(contract)
+        Ok(WorkerOutputContract {
+            pin: contract,
+            profile,
+            project,
+            node_id: self.node_id.clone(),
+            plan_hash: parse_hash(&plan.bundle_hash)?,
+            role_hash: role.content_hash,
+        })
+    }
+
+    pub(super) fn require_output_contract_pins(
+        &self,
+        conn: &Connection,
+        task: &WorkerWorkflowTask,
+        contract: &WorkerOutputContract,
+    ) -> Result<(), StoreError> {
+        let unavailable =
+            || StoreError::EvidenceUnavailable("pinned worker output contract unavailable".into());
+        let plan = self.committed_plan.as_ref().ok_or_else(unavailable)?;
+        let skill = task.entry_skill().ok_or_else(unavailable)?.pin();
+        require_run_manifest(conn, &task.run_id().to_string(), contract.plan_hash)?;
+        require_registry_version(conn, &plan.role_version_id, contract.role_hash, true)?;
+        for pin in [skill, &contract.pin] {
+            require_registry_version(
+                conn,
+                pin.registry_version_id.as_str(),
+                pin.content_hash,
+                true,
+            )?;
+        }
+        Ok(())
     }
 
     fn read_definition(
