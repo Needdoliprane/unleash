@@ -503,8 +503,8 @@ fn write_and_observe(
     dispatch: DispatchId,
 ) -> Result<TerminalInputObservation, super::TerminalEffectError> {
     super::host_effect(
-        || check_input_bytes(record, &bytes),
-        |()| prepare_input(state, record, bytes, dispatch),
+        || check_input_bytes(record, &bytes).map(|()| bytes),
+        |bytes| prepare_input(state, record, bytes, dispatch),
         |prepared| send_input(state, record, dispatch, prepared),
     )
 }
