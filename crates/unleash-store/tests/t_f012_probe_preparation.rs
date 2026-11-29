@@ -39,7 +39,9 @@ use uuid::Uuid;
 )]
 #[path = "support/provider_probe_generation_fixture.rs"]
 mod generation_fixture;
-use generation_fixture::{OBSERVER, PROFILE, actor, local_generation_envelope};
+use generation_fixture::{
+    OBSERVER, PROFILE, actor, local_generation_envelope, publish,
+};
 
 const PROBE: ProviderProbeId = ProviderProbeId::from_u128(1001);
 
@@ -193,6 +195,47 @@ fn proposal(
             max_micros,
         }],
     }
+}
+
+/// Admission d'une sonde locale à coût nul : aucune réservation monétaire.
+fn zero_cost(unit: AdmissionUnit, project: Option<ProjectId>) -> AdmissionDecision {
+    AdmissionDecision::Admit {
+        unit,
+        deficit_deltas: BTreeMap::from([(project, 0)]),
+        consecutive_controls: 0,
+        budgets: vec![],
+    }
+}
+
+/// Profil distant tarifié (version 2) : `approved_remote`, prix déclaré valable sur la fenêtre.
+fn configure_remote_profile(store: &UnleashStore) {
+    let mut preparation = generation_fixture::prepare(store, 2, None, "exact-model");
+    let mut payload = serde_json::to_value(&preparation.configuration.payload).unwrap();
+    for (field, value) in [
+        ("provider_kind", json!("openai_compatible")),
+        ("endpoint", json!("https://fixture.invalid/v1")),
+        ("locality", json!("approved_remote")),
+        (
+            "pricing",
+            json!({
+                "kind":"user_declared",
+                "entry":{
+                    "currency":"USD","input_micros_per_million":1000,
+                    "cached_input_micros_per_million":null,"cache_write_micros_per_million":null,
+                    "output_micros_per_million":2000,"observed_at_ms":0,"valid_until_ms":120_000,
+                    "source_url":null
+                },
+                "stale_policy":"block"
+            }),
+        ),
+    ] {
+        *payload.get_mut(field).unwrap() = value;
+    }
+    preparation.configuration.payload = serde_json::from_value(payload).unwrap();
+    preparation.content_object_hash = publish(store, &preparation.configuration);
+    store
+        .commit_command(generation_fixture::request(store, preparation, 20))
+        .unwrap();
 }
 
 fn counts(store: &UnleashStore) -> (i64, i64, i64, i64, i64, i64) {
@@ -676,12 +719,7 @@ fn t_f012_006_omitted_exhausted_project_account_never_bypasses_the_budget() {
         "all applicable accounts apply, including an exhausted project"
     );
     let blocked = store.commit_execution_admission(pool, waiting.token, move |_| {
-        Ok(AdmissionDecision::Admit {
-            unit,
-            deficit_deltas: BTreeMap::from([(Some(project), 0)]),
-            consecutive_controls: 0,
-            budgets: vec![],
-        })
+        Ok(zero_cost(unit, Some(project)))
     });
     assert!(blocked.is_err());
     assert_eq!(counts(&store), (1, 1, 1, 1, 0, 0));
@@ -700,12 +738,7 @@ fn t_f012_006_omitted_exhausted_project_account_never_bypasses_the_budget() {
         .unwrap();
     assert!(available.eligibility_evidence.is_some());
     let admitted = store.commit_execution_admission(pool, ready.token, move |_| {
-        Ok(AdmissionDecision::Admit {
-            unit,
-            deficit_deltas: BTreeMap::from([(Some(project), 0)]),
-            consecutive_controls: 0,
-            budgets: vec![],
-        })
+        Ok(zero_cost(unit, Some(project)))
     });
     assert!(matches!(admitted, AdmissionOutcome::Admitted(_)));
     assert_eq!(counts(&store), (1, 1, 1, 1, 1, 0));
@@ -1066,4 +1099,76 @@ fn t_f012_009_legacy_probe_keeps_its_state_but_cannot_acquire_new_capacity() {
         .unwrap();
     assert_eq!(state, "queued");
     assert_eq!(capacity, 0);
+}
+
+// T-F012-015 / AC-F012-015 / REQ-MODEL-006 REQ-MODEL-015 : une sonde distante tarifiée est
+// préparée, mais le seul placement attesté par le Store est un processus managé de boucle locale.
+#[test]
+fn t_f012_015_remote_priced_probe_waits_for_a_placement_the_current_port_cannot_attest() {
+    let (store, _config, pool, _directory) = fixture(Arc::new(NoopCutpointObserver), None);
+    let caller = caller();
+    configure_remote_profile(&store);
+    let limits = ProviderTestLimits::new(1000, 1, 32, MicrosAmount::new(100_000));
+    let grant = ProviderProbeMandateChange::Issue(ProviderProbeMandateIssue {
+        principal_id: ActorId::new("profile-user").unwrap(),
+        profile_id: PROFILE,
+        profile_version: 2,
+        phase: ProviderTestPhase::GenerationProbe,
+        locality: DataLocality::ApprovedRemote,
+        capability_set: vec!["text".to_owned()],
+        limits: limits.clone(),
+        expires_at_ms: TimestampMs::new(30_000),
+    });
+    let mandate = generation_fixture::generation_policy(
+        &store,
+        &caller,
+        grant,
+        0xf012_1500,
+        Revision::INITIAL,
+    );
+    let request = TestProviderProfilePayload::try_new(
+        PROFILE.to_string(),
+        2,
+        ProviderTestPhase::GenerationProbe,
+        vec!["text".to_owned()],
+        limits,
+        DataLocality::ApprovedRemote,
+        mandate.to_string(),
+    )
+    .unwrap();
+    let command = generation_fixture::generation_envelope(&store, &caller, PROBE, None, &request);
+    store
+        .commit_provider_generation_preparation(&command, &caller)
+        .unwrap();
+    authorizing(&store, &caller, &command).unwrap().unwrap();
+    let record = store.inspect_provider_probe(PROBE).unwrap().unwrap();
+    assert_eq!(
+        record.context.profile.declared_locality,
+        DataLocality::ApprovedRemote
+    );
+    assert_eq!(
+        record.context.preparation.locality,
+        DataLocality::ApprovedRemote
+    );
+    assert_eq!(
+        record.context.preparation.limits.max_cost_usd_micros,
+        MicrosAmount::new(100_000)
+    );
+    assert_eq!(counts(&store), (1, 1, 1, 1, 0, 0));
+    // Préparée et tarifée, elle attend encore : ni place, ni capacité, ni réservation.
+    let waiting = store.execution_admission_snapshot(pool).unwrap();
+    assert!(waiting.queued.is_empty() && waiting.active.is_empty());
+    let fact = generation_fixture::generation_placement_observation(&store, &record);
+    let refused = store.adopt_provider_generation_placement(
+        &command,
+        &caller,
+        generation_fixture::publish_generation_placement(&store, &fact),
+    );
+    assert!(
+        matches!(refused, Err(StoreError::EvidenceUnavailable(_))),
+        "{refused:?}"
+    );
+    assert_eq!(counts(&store), (1, 1, 1, 1, 0, 0));
+    let after = store.execution_admission_snapshot(pool).unwrap();
+    assert!(after.queued.is_empty() && after.active.is_empty());
 }
