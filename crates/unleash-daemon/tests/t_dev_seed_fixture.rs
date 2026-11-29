@@ -200,13 +200,7 @@ async fn close(verification: Verification) {
         mut client,
         mut daemon,
     } = verification;
-    let status = query(
-        &mut client,
-        OperationName::GetDaemonStatus,
-        None,
-        json!({}),
-    )
-    .await;
+    let status = query(&mut client, OperationName::GetDaemonStatus, None, json!({})).await;
     let revision = status.result["revision"]
         .as_u64()
         .expect("révision du daemon");
@@ -268,40 +262,46 @@ fn by_id<'a>(items: &'a Value, key: &str, value: &str) -> &'a Value {
 }
 
 fn inside(root: &Path, value: &Value) -> Value {
-    json!(value
-        .as_str()
-        .is_some_and(|path| Path::new(path).starts_with(root)))
+    json!(
+        value
+            .as_str()
+            .is_some_and(|path| Path::new(path).starts_with(root))
+    )
 }
 
 fn profile_facts(page: &Value) -> Value {
-    json!(page["profiles"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|profile| {
-            json!({
-                "profile_id": profile["profile_id"],
-                "profile_version": profile["profile_version"],
-                "provider_kind": profile["provider_kind"],
-                "model": profile["model"],
-                "qualification": profile["qualification"],
+    json!(
+        page["profiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|profile| {
+                json!({
+                    "profile_id": profile["profile_id"],
+                    "profile_version": profile["profile_version"],
+                    "provider_kind": profile["provider_kind"],
+                    "model": profile["model"],
+                    "qualification": profile["qualification"],
+                })
             })
-        })
-        .collect::<Vec<_>>())
+            .collect::<Vec<_>>()
+    )
 }
 
 fn reference_facts(references: &Value) -> Value {
-    json!(references
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|reference| {
-            json!({
-                "profile_id": reference["profile_id"],
-                "profile_version": reference["profile_version"],
+    json!(
+        references
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|reference| {
+                json!({
+                    "profile_id": reference["profile_id"],
+                    "profile_version": reference["profile_version"],
+                })
             })
-        })
-        .collect::<Vec<_>>())
+            .collect::<Vec<_>>()
+    )
 }
 
 fn policy_fact(policy: &Value) -> Value {
@@ -316,31 +316,29 @@ fn policy_fact(policy: &Value) -> Value {
 }
 
 fn missions(snapshot: &Value) -> Value {
-    json!(snapshot["missions"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|mission| {
-            json!({"mission_id": mission["mission_id"], "state": mission["state"]})
-        })
-        .collect::<Vec<_>>())
+    json!(
+        snapshot["missions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|mission| {
+                json!({"mission_id": mission["mission_id"], "state": mission["state"]})
+            })
+            .collect::<Vec<_>>()
+    )
 }
 
 fn references_exact_profiles(version: &Value, known: &[Value]) -> bool {
     ["allowed_profiles", "fallback_profiles"]
         .iter()
         .all(|field| {
-            version[*field]
-                .as_array()
-                .unwrap()
-                .iter()
-                .all(|reference| {
-                    known.iter().any(|profile| {
-                        profile["profile_id"] == reference["profile_id"]
-                            && profile["profile_version"] == reference["profile_version"]
-                            && profile["digest"] == reference["digest"]
-                    })
+            version[*field].as_array().unwrap().iter().all(|reference| {
+                known.iter().any(|profile| {
+                    profile["profile_id"] == reference["profile_id"]
+                        && profile["profile_version"] == reference["profile_version"]
+                        && profile["digest"] == reference["digest"]
                 })
+            })
         })
 }
 
@@ -401,22 +399,12 @@ async fn seeded_facts(client: &mut UnleashClient, base: &Path) -> Value {
         .await
         .result,
     );
-    let policy_global = query(
-        client,
-        OperationName::ReadPolicySummary,
-        None,
-        json!({}),
-    )
-    .await
-    .result;
-    let policy_beta = query(
-        client,
-        OperationName::ReadPolicySummary,
-        beta,
-        json!({}),
-    )
-    .await
-    .result;
+    let policy_global = query(client, OperationName::ReadPolicySummary, None, json!({}))
+        .await
+        .result;
+    let policy_beta = query(client, OperationName::ReadPolicySummary, beta, json!({}))
+        .await
+        .result;
     let settings = query(
         client,
         OperationName::ReadSettings,
@@ -703,8 +691,7 @@ async fn dev_seed_reproduces_one_deterministic_dataset_through_public_operations
         "deux amorçages donnent le même état"
     );
     assert_eq!(
-        report_a["fixture"]["commit"],
-        report_b["fixture"]["commit"],
+        report_a["fixture"]["commit"], report_b["fixture"]["commit"],
         "le dépôt de fixture est reproductible"
     );
     let commit = report_a["fixture"]["commit"]
@@ -775,7 +762,10 @@ async fn dev_seed_never_writes_a_foreign_root_and_recreates_only_on_explicit_res
 
     // 2. Base Unleash sans marqueur d'amorçage : elle ressemble à une base utilisateur.
     let (base, rendezvous) = sandbox.place("base");
-    let seeded = success_json(&sandbox.dev_seed(&base, &rendezvous, false, &[]), "amorçage");
+    let seeded = success_json(
+        &sandbox.dev_seed(&base, &rendezvous, false, &[]),
+        "amorçage",
+    );
     let mut verification = open_verification(&base, &rendezvous).await;
     let project = id(EXTRA_PROJECT);
     let generation = verification.client.hello().authority_generation;
@@ -819,15 +809,8 @@ async fn dev_seed_never_writes_a_foreign_root_and_recreates_only_on_explicit_res
         "base non vide sans --reset",
     );
     assert!(stderr.contains("non vide"), "{stderr}");
-    assert!(
-        !marker.exists(),
-        "aucun marqueur ne se pose sur un refus"
-    );
-    assert_eq!(
-        base_files(&base),
-        before,
-        "un refus ne modifie pas la base"
-    );
+    assert!(!marker.exists(), "aucun marqueur ne se pose sur un refus");
+    assert_eq!(base_files(&base), before, "un refus ne modifie pas la base");
 
     // 3. La base utilisateur par défaut de la plateforme n'est jamais une cible.
     let xdg_data = sandbox.directory.path().join("xdg-data");
@@ -864,8 +847,7 @@ async fn dev_seed_never_writes_a_foreign_root_and_recreates_only_on_explicit_res
     let reset = success_json(&sandbox.dev_seed(&base, &rendezvous, true, &[]), "--reset");
     assert_eq!(reset["mode"], json!("seeded"));
     assert_eq!(
-        reset["fixture"]["commit"],
-        seeded["fixture"]["commit"],
+        reset["fixture"]["commit"], seeded["fixture"]["commit"],
         "le dépôt de fixture est recréé à l'identique"
     );
     assert_eq!(std::fs::read_to_string(&marker).unwrap(), marker_text);
@@ -881,11 +863,7 @@ async fn dev_seed_never_writes_a_foreign_root_and_recreates_only_on_explicit_res
 #[tokio::test]
 async fn dev_seed_carries_no_run_until_workflow_publication_becomes_a_public_operation() {
     let rendezvous = local_test_dir("dev-seed-c").unwrap();
-    std::fs::set_permissions(
-        rendezvous.path(),
-        std::fs::Permissions::from_mode(0o700),
-    )
-    .unwrap();
+    std::fs::set_permissions(rendezvous.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let data = local_test_dir("dev-seed-d").unwrap();
     let DaemonStartOutcome::Started(handle) = UnleashDaemon::start(DaemonConfig {
         data_root: Some(data.path().to_path_buf()),
@@ -893,8 +871,7 @@ async fn dev_seed_carries_no_run_until_workflow_publication_becomes_a_public_ope
         ..DaemonConfig::default()
     })
     .await
-    .unwrap()
-    else {
+    .unwrap() else {
         panic!("daemon attendu");
     };
     let mut client = UnleashClient::connect(ClientConfig::new(
@@ -928,5 +905,8 @@ async fn dev_seed_carries_no_run_until_workflow_publication_becomes_a_public_ope
          run prêt à démarrer au jeu de `unleash dev seed` ({error})"
     );
     drop(client);
-    handle.shutdown_graceful("contrat d'amorçage").await.unwrap();
+    handle
+        .shutdown_graceful("contrat d'amorçage")
+        .await
+        .unwrap();
 }
