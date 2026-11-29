@@ -29,8 +29,8 @@ use unleash_store::{
     PolicyIsolationMode, PolicyScopeKind, PrepareObjectRequest, ProviderProbeMandateChange,
     ProviderProbeMandateIssue, ProviderServiceLaunchAttestation, ProviderServiceLaunchFingerprint,
     ProviderServiceLaunchOutcome, ProviderServiceProcessIdentity, PublishObjectReferenceRequest,
-    ReadEventsOutcome, SettingsPatch, SettingsScopeKind, StoreConfig, StoreError, UnleashStore,
-    WriteCriticality,
+    ReadEventsOutcome, SettingsPatch, SettingsScopeKind, StagedManagedGenerationPlacement,
+    StoreConfig, StoreError, UnleashStore, WriteCriticality,
 };
 use unleash_testkit::{ManualClock, local_test_dir};
 use uuid::Uuid;
@@ -62,7 +62,7 @@ fn t_f012_015_start_hands_off_the_same_prepared_probe_once() -> TestResult {
     let calls = Arc::new(AtomicUsize::new(0));
     fixture.clock.advance_ms(1);
 
-    let staged = run_start_job_with_fixture(&fixture, &state, &command, Some(listener), &calls)?
+    let (staged, _) = run_start_job_with_fixture(&fixture, &state, &command, Some(listener), &calls)?
         .ok_or("the start job did not stage the verified placement")?;
     let completed = store
         .inspect_broker_action(action)?
@@ -130,6 +130,7 @@ fn t_f012_015_reuses_staged_generation_after_wait() -> TestResult {
     let caller = &fixture.caller;
     let command = generation_command(store, caller)?;
     let listener = recorded_service(store, caller)?;
+    let launch_dispatch = listener.dispatch_id;
     let blocker = hold_fixture_slot(store, caller)?;
     let pool = store.global_execution_pool_id()?;
     let full = store.execution_pool_state(pool)?;
@@ -150,8 +151,10 @@ fn t_f012_015_reuses_staged_generation_after_wait() -> TestResult {
         .action_id;
     let calls = Arc::new(AtomicUsize::new(0));
     fixture.clock.advance_ms(1);
-    let staged = run_start_job_with_fixture(&fixture, &state, &command, Some(listener), &calls)?
-        .ok_or("the full pool must retain the verified placement")?;
+    let (staged, staged_launch_dispatch) =
+        run_start_job_with_fixture(&fixture, &state, &command, Some(listener), &calls)?
+            .ok_or("the full pool must retain the verified placement")?;
+    assert_eq!(staged_launch_dispatch, launch_dispatch);
     assert_eq!(retained_placement(store, probe, action)?, staged);
     let waiting = store
         .inspect_broker_action(action)?
@@ -176,7 +179,10 @@ fn t_f012_015_reuses_staged_generation_after_wait() -> TestResult {
         store.commit_provider_generation_preparation(&replay, caller)?,
         unleash_store::CommitOutcome::IdempotentReplay(accepted.clone())
     );
-    run_start_job_with_fixture(&fixture, &state, &replay, None, &calls)?;
+    assert_eq!(
+        run_start_job_with_fixture(&fixture, &state, &replay, None, &calls)?,
+        Some((staged, launch_dispatch))
+    );
     let completed = store
         .inspect_broker_action(action)?
         .ok_or("generation action missing on replay")?;
@@ -224,7 +230,7 @@ fn run_start_job_with_fixture(
     command: &CommandEnvelope,
     listener: Option<ManagedProviderListener>,
     calls: &Arc<AtomicUsize>,
-) -> TestResult<Option<Uuid>> {
+) -> TestResult<Option<StagedManagedGenerationPlacement>> {
     let activity = Arc::new(
         state
             .broker_activity
@@ -242,8 +248,9 @@ fn run_start_job_with_fixture(
         &fixture.caller,
         &activity,
         Some(Box::new(move |store, command, caller, staged| {
-            if let Some(evidence) = staged {
-                return Ok(Some((evidence, transport)));
+            if let Some(retained) = staged {
+                assert!(placement.set(retained).is_ok());
+                return Ok(Some((retained, transport)));
             }
             if store
                 .read_waiting_managed_generation(command, caller)?
@@ -254,6 +261,7 @@ fn run_start_job_with_fixture(
             let listener = listener.ok_or_else(|| {
                 StoreError::EvidenceUnavailable("the replay has no fresh listener".into())
             })?;
+            let launch_dispatch = listener.dispatch_id;
             let listener = ManagedProviderListener {
                 observed_at: store.config().clock.now_ms(),
                 ..listener
@@ -266,8 +274,9 @@ fn run_start_job_with_fixture(
                     .is_none(),
                 "the probe must have its proof before the placement adapter returns"
             );
-            assert!(placement.set(evidence).is_ok());
-            Ok(Some((evidence, transport)))
+            let staged = (evidence, launch_dispatch);
+            assert!(placement.set(staged).is_ok());
+            Ok(Some((staged, transport)))
         })),
     ))?;
     Ok(staged.get().copied())

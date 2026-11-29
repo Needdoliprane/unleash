@@ -139,7 +139,7 @@ pub use provider_probe_generation::dispatch::{
 pub use provider_probe_generation::disposition::ManagedGenerationPreparationRefusal;
 pub use provider_probe_generation::placement::{
     AdmittedOllamaChatInputs, ManagedGenerationAdmission, ManagedProviderListener,
-    PLACEMENT_OBSERVER_PRINCIPAL,
+    PLACEMENT_OBSERVER_PRINCIPAL, StagedManagedGenerationPlacement,
 };
 pub use provider_probe_inventory::{
     ClaimProviderProbeInventoryRequest, InventoryTransportLimits, ProviderProbeInventoryClaim,

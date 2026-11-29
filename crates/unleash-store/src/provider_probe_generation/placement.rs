@@ -29,7 +29,7 @@ use crate::{
 
 mod admission_handoff;
 mod managed;
-pub use admission_handoff::ManagedGenerationAdmission;
+pub use admission_handoff::{ManagedGenerationAdmission, StagedManagedGenerationPlacement};
 pub use managed::ManagedProviderListener;
 
 use super::authorizing::{read_bound_record, verify_live_generation};

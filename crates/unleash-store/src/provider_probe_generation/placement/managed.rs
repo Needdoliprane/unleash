@@ -38,7 +38,7 @@ pub struct ManagedProviderListener {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct LaunchBinding {
-    dispatch_id: DispatchId,
+    pub(super) dispatch_id: DispatchId,
     attestation_digest: Sha256Digest,
 }
 

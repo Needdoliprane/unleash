@@ -13,10 +13,9 @@ use unleash_domain::{AuthorizationEvaluationId, Fence, LineageFence, ReconcileSt
 use unleash_protocol::CommandEnvelope;
 use unleash_store::{
     BrokerPhaseRequest, CallerAuthority, ManagedGenerationDispatchPermit,
-    ManagedGenerationObservation, PolicyIsolationMode, PreparedProviderProbe, StoreError,
-    UnleashStore,
+    ManagedGenerationObservation, PolicyIsolationMode, PreparedProviderProbe,
+    StagedManagedGenerationPlacement, StoreError, UnleashStore,
 };
-use uuid::Uuid;
 
 mod decision;
 
@@ -33,8 +32,8 @@ type PlaceGeneration = Box<
             &UnleashStore,
             &CommandEnvelope,
             &CallerAuthority,
-            Option<Uuid>,
-        ) -> Result<Option<(Uuid, GenerationExchange)>, StoreError>
+            Option<StagedManagedGenerationPlacement>,
+        ) -> Result<Option<(StagedManagedGenerationPlacement, GenerationExchange)>, StoreError>
         + Send,
 >;
 
@@ -174,14 +173,15 @@ async fn run_start_job(
         else {
             return Ok(None);
         };
-        let Some((evidence, exchange)) = place(&store, &request, &actor, staged)? else {
+        let Some((placement, exchange)) = place(&store, &request, &actor, staged)? else {
             return Ok(None);
         };
-        if staged.is_some_and(|retained| retained != evidence) {
+        if staged.is_some_and(|retained| retained != placement) {
             return Err(StoreError::EvidenceUnavailable(
                 "placement de génération différent du placement engagé".into(),
             ));
         }
+        let (evidence, _) = placement;
         Ok(Some(((evidence, evaluation), exchange)))
     })
     .await??;

@@ -3,7 +3,7 @@
 use std::sync::{Arc, atomic::Ordering};
 
 use rusqlite::{OptionalExtension, Transaction, params};
-use unleash_domain::{Sha256Digest, TimestampMs};
+use unleash_domain::{DispatchId, Sha256Digest, TimestampMs};
 use unleash_protocol::{
     CommandEnvelope, ProviderDialectKind, ProviderServerManagement, canonicalize_to_vec,
 };
@@ -32,6 +32,9 @@ pub struct ManagedGenerationAdmission {
     pub inputs: AdmittedOllamaChatInputs,
     pub(in crate::provider_probe_generation) original: Arc<OriginalGenerationAdmission>,
 }
+
+/// Evidence UUID and attested service-launch dispatch of the same staged generation placement.
+pub type StagedManagedGenerationPlacement = (Uuid, DispatchId);
 
 fn read_staged_fact(
     tx: &Transaction<'_>,
@@ -90,7 +93,7 @@ fn read_pending_placement(
     now: TimestampMs,
     command: &CommandEnvelope,
     caller: &CallerAuthority,
-) -> Result<Option<(Option<Uuid>, BrokerEvaluation)>, StoreError> {
+) -> Result<Option<(Option<StagedManagedGenerationPlacement>, BrokerEvaluation)>, StoreError> {
     let daemon = read_daemon_state_conn(tx)?;
     let record = read_bound_record(tx, &daemon, command, caller)?;
     let pending: bool = tx.query_row(
@@ -128,7 +131,7 @@ fn read_pending_placement(
         params![record.context.action_id.to_string(), OBSERVER, PREFIX],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    let evidence = match (count, id) {
+    let placement = match (count, id) {
         (0, None) => None,
         (1, Some(id)) => {
             let evidence = id
@@ -136,11 +139,15 @@ fn read_pending_placement(
                 .map_err(|_| unavailable("identité du placement illisible"))?;
             let (fact, _) = read_staged_fact(tx, config, &record, evidence)?;
             verify_observation(tx, &daemon, now, &record, &resolved.profile, &fact)?;
-            Some(evidence)
+            let service_launch_dispatch_id = fact
+                .managed_launch
+                .ok_or_else(|| unavailable("preuve de lancement managé indisponible"))?
+                .dispatch_id;
+            Some((evidence, service_launch_dispatch_id))
         }
         _ => return Err(unavailable("placement managé ambigu")),
     };
-    Ok(Some((evidence, evaluation)))
+    Ok(Some((placement, evaluation)))
 }
 
 fn handoff<F, R>(
@@ -223,7 +230,8 @@ where
 }
 
 impl UnleashStore {
-    /// Read the pending broker evaluation and its already staged placement, if present.
+    /// Read the pending broker evaluation and the evidence UUID and dispatch of its
+    /// attested service launch when a placement has already been staged.
     /// A pending probe without a staged placement can ask its producer for a first observation.
     /// Admitted and closed probes yield no placement work.
     /// # Errors
@@ -232,7 +240,7 @@ impl UnleashStore {
         &self,
         command: &CommandEnvelope,
         caller: &CallerAuthority,
-    ) -> Result<Option<(Option<Uuid>, BrokerEvaluation)>, StoreError> {
+    ) -> Result<Option<(Option<StagedManagedGenerationPlacement>, BrokerEvaluation)>, StoreError> {
         crate::provider_profile_validation::validate_envelope_identity(command, caller)?;
         let command = command.clone();
         let caller = caller.clone();
