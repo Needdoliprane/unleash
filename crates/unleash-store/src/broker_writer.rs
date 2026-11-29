@@ -154,7 +154,11 @@ pub(crate) fn read_pending_authorization_conn(
             "daemon indisponible pour reprendre une autorisation broker".to_owned(),
         ));
     }
-    let fence = LineageFence::new(daemon.authority_generation, daemon.daemon_epoch, Fence::ZERO);
+    let fence = LineageFence::new(
+        daemon.authority_generation,
+        daemon.daemon_epoch,
+        Fence::ZERO,
+    );
     if action.fence != fence || action.last_event_cursor.stream_id != daemon.stream_id {
         return Err(StoreError::StaleFence {
             message: "lignée/epoch/fence de l'autorisation broker divergents".to_owned(),
