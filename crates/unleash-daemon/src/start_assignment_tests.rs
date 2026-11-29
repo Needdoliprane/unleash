@@ -11,8 +11,8 @@ use std::{
 use serde_json::{Value, json};
 use unleash_client::{ClientConfig, ClientError, UnleashClient};
 use unleash_domain::{
-    ActorId, AgentId, CommandId, InvocationId, MissionId, ProviderProbeId, RequestId, ReservationId,
-    Revision, Sha256Digest,
+    ActorId, AgentId, CommandId, InvocationId, MissionId, ProviderProbeId, RequestId,
+    ReservationId, Revision, Sha256Digest,
 };
 use unleash_platform::{current_boot_identity, effective_uid};
 use unleash_protocol::{
