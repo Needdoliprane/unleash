@@ -68,8 +68,15 @@ impl std::fmt::Debug for StoreOverrides {
 pub struct DaemonConfig {
     /// Racine de données explicite (défaut : `PlatformPaths::resolve()?.data_dir`).
     pub data_root: Option<PathBuf>,
-    /// Répertoire de rendez-vous explicite (défaut : `canonical_rendezvous_dir()`).
+    /// Répertoire de rendez-vous explicite, créateur (tests et isolement). Par défaut, le
+    /// rendez-vous canonique de l'UID effectif, préparé par `prepare_canonical_rendezvous_dir()` :
+    /// sous Linux, sa racine runtime doit préexister, sinon le démarrage échoue avant toute création.
     pub rendezvous_dir: Option<PathBuf>,
+    /// Racine runtime du rendez-vous canonique par défaut, sans `rendezvous_dir` explicite.
+    /// Réservé aux tests et à l'isolation : ni la ligne de commande ni l'environnement ne la fixent.
+    /// Absente : la racine runtime de l'OS pour l'UID effectif (`/run/user/<uid>` sous Linux), qui
+    /// doit préexister et être privée, sinon le démarrage échoue avant toute création (`REQ-CORE-001`).
+    pub runtime_root: Option<PathBuf>,
     /// Version du consommateur outbox (`dead_letter` rearm).
     pub consumer_version: String,
     /// Nombre maximal de connexions IPC simultanées.
@@ -119,6 +126,7 @@ impl Default for DaemonConfig {
         Self {
             data_root: None,
             rendezvous_dir: None,
+            runtime_root: None,
             consumer_version: env!("CARGO_PKG_VERSION").to_owned(),
             max_connections: 64,
             max_in_flight_mutations: DEFAULT_WRITER_QUEUE_CAPACITY * 2,

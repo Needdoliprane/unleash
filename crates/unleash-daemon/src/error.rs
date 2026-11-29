@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 
 use thiserror::Error;
-use unleash_domain::{CommandId, DomainTransitionError};
+use unleash_domain::{CommandId, DaemonStartupIssue, DomainTransitionError};
 use unleash_platform::PlatformError;
 use unleash_protocol::{ErrorCode, IpcError, ProtocolError, ReasonCode, RetryClass};
 use unleash_store::StoreError;
@@ -89,6 +89,24 @@ pub enum DaemonError {
     /// Erreur I/O système.
     #[error("Erreur I/O daemon : {0}")]
     Io(#[from] std::io::Error),
+}
+
+impl DaemonError {
+    /// Issue de démarrage (`runtime-lifecycle.md`) que dénote cette erreur quand elle survient
+    /// avant tout socket : la sortie d'erreur standard est alors le seul canal, et l'issue doit y
+    /// être nommée (`REQ-CORE-001`).
+    ///
+    /// Seule l'indisponibilité de la racine runtime du rendez-vous canonique en porte une ;
+    /// toute autre erreur de démarrage est rapportée sans étiquette.
+    #[must_use]
+    pub fn startup_issue(&self) -> Option<DaemonStartupIssue> {
+        match self {
+            Self::Platform(PlatformError::RuntimeRootUnavailable { .. }) => {
+                Some(DaemonStartupIssue::FailedStart)
+            }
+            _ => None,
+        }
+    }
 }
 
 /// Convertit une [`StoreError`] en [`IpcError`] en conservant le `command_id` si fourni.

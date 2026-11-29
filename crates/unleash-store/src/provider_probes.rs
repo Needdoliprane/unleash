@@ -28,6 +28,21 @@ use unleash_protocol::{
     canonical_sha256,
 };
 
+// Banc de génération partagé par inclusion ; les autres cas vivent dans les tests d'intégration.
+#[cfg(test)]
+use crate as fixture_store;
+#[cfg(test)]
+#[expect(
+    dead_code,
+    reason = "Fixture incluse par chemin : seuls les cas du writer sont exercés dans le test de la crate"
+)]
+#[path = "../tests/support/provider_probe_generation_fixture.rs"]
+pub(crate) mod generation_fixture;
+
+#[cfg(test)]
+#[path = "provider_probes/budget_tests.rs"]
+mod budget_tests;
+
 /// Verbe du producteur de probe ; aucune autre source ne peut s'y substituer.
 pub const PROVIDER_PROBE_VERB: &str = "model.provider_probe";
 
@@ -41,13 +56,6 @@ const WIRE_KEYS: &[&str] = &[
     "mandate_ref",
 ];
 pub(crate) const WAIT_FOR_PLACEMENT: &str = "provider_probe_transport_unqualified";
-
-fn requires_generation_placement(preparation: &ProviderProbePreparation) -> bool {
-    preparation
-        .requested_profile_id
-        .parse::<uuid::Uuid>()
-        .is_ok()
-}
 
 /// Bornes réduites par le serveur avant préparation, jamais une autorisation réseau.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -494,8 +502,7 @@ fn validate_preparation_tx(
         }
         return Err(invalid("producteur probe issu d'un run non qualifié"));
     }
-    if !valid_ref(&preparation.requested_profile_id)
-        || preparation.requested_profile_version == 0
+    if preparation.requested_profile_version == 0
         || !valid_ref(&preparation.profile_version_ref)
         || !valid_ref(&preparation.resolved_model_id)
         || !valid_ref(&preparation.fixture_id)
@@ -540,11 +547,9 @@ pub(crate) fn prepare_tx(
 ) -> Result<Revision, StoreError> {
     validate_preparation_tx(tx, daemon, preparation)?;
     crate::provider_profiles::validate_probe_use(tx, preparation, project)?;
-    if requires_generation_placement(preparation) && grant.is_none() {
-        return Err(StoreError::EvidenceUnavailable(
-            "préparation configurée sans mandat de génération vérifié".into(),
-        ));
-    }
+    let grant = grant.ok_or_else(|| {
+        StoreError::EvidenceUnavailable("préparation sans mandat de génération vérifié".into())
+    })?;
     ensure_scope_not_frozen_tx(tx, project, None, None)?;
     let prior:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM provider_probes WHERE probe_id=?1) OR EXISTS(SELECT 1 FROM command_receipts WHERE aggregate_id=?1)",[probe.to_string()],|row|row.get(0))?;
     if prior {
@@ -554,11 +559,7 @@ pub(crate) fn prepare_tx(
             command_id: None,
         });
     }
-    let principal: String = if let Some(grant) = grant {
-        grant.principal_id.to_string()
-    } else {
-        tx.query_row("SELECT principal_id FROM principals WHERE actor_id=?1 AND state='active' AND principal_kind IN ('user','service','system')",[actor.as_str()],|row|row.get(0)).optional()?.ok_or_else(||invalid("principal authentifié absent"))?
-    };
+    let principal = grant.principal_id.to_string();
     for subject in [&principal, actor.as_str()] {
         ensure_subject_not_blocked_tx(tx, SubjectKind::Actor, subject, project)?;
     }
@@ -578,7 +579,7 @@ pub(crate) fn prepare_tx(
         .as_i64()
         .checked_add(integer(preparation.limits.timeout_ms)?)
         .ok_or_else(|| invalid("deadline probe hors plage"))?;
-    let deadline = grant.map_or(deadline, |grant| deadline.min(grant.expires_at_ms.as_i64()));
+    let deadline = deadline.min(grant.expires_at_ms.as_i64());
     if profile.declared_locality == DataLocality::ApprovedRemote
         && profile
             .price_valid_until_ms
@@ -601,7 +602,7 @@ pub(crate) fn prepare_tx(
     };
     let (policy_revision, security_policy_digest) =
         crate::provider_probe_connect::policy(tx, project)?;
-    let ollama_endpoint = if grant.is_some() && profile.provider_id == "ollama" {
+    let ollama_endpoint = if profile.provider_id == "ollama" {
         ollama_endpoint(tx, preparation)?
     } else {
         None
@@ -809,19 +810,17 @@ pub(crate) fn verify_frozen_inputs(
     if !available {
         return Err(invalid("manifest request probe non publié"));
     }
-    if requires_generation_placement(&context.preparation) {
-        let owned: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM object_references WHERE object_hash=?1
+    let owned: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM object_references WHERE object_hash=?1
              AND owner_kind='provider_probe' AND owner_id=?2
              AND source_field='request_manifest' AND state='live')",
-            params![manifest_hash.to_string(), context.probe_id.to_string()],
-            |row| row.get(0),
-        )?;
-        if !owned {
-            return Err(StoreError::EvidenceUnavailable(
-                "manifest request sans référence du probe exact".into(),
-            ));
-        }
+        params![manifest_hash.to_string(), context.probe_id.to_string()],
+        |row| row.get(0),
+    )?;
+    if !owned {
+        return Err(StoreError::EvidenceUnavailable(
+            "manifest request sans référence du probe exact".into(),
+        ));
     }
     let scope: i64 = if let Some(project) = context.project_id {
         tx.query_row(
@@ -860,9 +859,7 @@ pub(crate) fn materialize(
     }
     tx.execute("INSERT INTO model_calls(model_call_id,action_id,owner_kind,provider_probe_id,trigger_event_id,state,revision) VALUES(?1,?2,'provider_probe',?3,?4,'prepared',1)",params![context.model_call_id.to_string(),context.action_id.to_string(),context.probe_id.to_string(),trigger_event])?;
     tx.execute("INSERT INTO model_call_manifests(manifest_id,model_call_id,manifest_kind,ordinal,context_manifest_id,context_kind,provider_probe_context_id,provider_id,resolved_model_id,capabilities_hash,allowed_model_policy_hash,request_payload_hash,content_object_hash,created_at_ms) VALUES(?1,?2,'request',1,NULL,'provider_probe_context',?3,?4,?5,?6,?7,?8,?9,?10)",params![context.manifest_id.to_string(),context.model_call_id.to_string(),context.probe_id.to_string(),context.profile.provider_id,context.preparation.resolved_model_id,context.preparation.capability_snapshot_hash.to_string(),context.preparation.model_policy_hash.to_string(),context.preparation.payload_manifest_hash.to_string(),canonical_sha256(&record.request_manifest()?)?.to_string(),now.as_i64()])?;
-    let pending_placement =
-        requires_generation_placement(&context.preparation).then_some(WAIT_FOR_PLACEMENT);
-    let changed=tx.execute("UPDATE provider_probes SET wait_reason=?4,revision=revision+1 WHERE probe_id=?1 AND state='queued' AND wait_reason='provider_probe_preparing' AND authority_generation=?2 AND daemon_epoch=?3 AND fence=0",params![context.probe_id.to_string(),context.authority_generation.to_string(),integer(context.daemon_epoch.as_u64())?,pending_placement])?;
+    let changed=tx.execute("UPDATE provider_probes SET wait_reason=?4,revision=revision+1 WHERE probe_id=?1 AND state='queued' AND wait_reason='provider_probe_preparing' AND authority_generation=?2 AND daemon_epoch=?3 AND fence=0",params![context.probe_id.to_string(),context.authority_generation.to_string(),integer(context.daemon_epoch.as_u64())?,WAIT_FOR_PLACEMENT])?;
     if changed != 1 {
         return Err(invalid("état du probe ne permet pas sa matérialisation"));
     }
@@ -891,16 +888,13 @@ pub(crate) fn validate_admission(
             "relation action/model_call/probe absente avant admission",
         ));
     }
-    if requires_generation_placement(&context.preparation) {
-        crate::provider_probe_generation::placement::validate_admission(
-            tx,
-            &daemon,
-            now,
-            &record,
-            eligibility,
-        )?;
-    }
-    Ok(())
+    crate::provider_probe_generation::placement::validate_admission(
+        tx,
+        &daemon,
+        now,
+        &record,
+        eligibility,
+    )
 }
 
 pub(crate) fn reject_unqualified_dispatch(

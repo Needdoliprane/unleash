@@ -15,8 +15,9 @@ pub(crate) fn next_evidence() -> Uuid {
     ))
 }
 
+// Visible de toute la cible de test : le banc de génération inclus y est `pub(crate)`.
 #[path = "provider_probe.rs"]
-mod probe_bench;
+pub(crate) mod probe_bench;
 
 pub(crate) const POOL: PoolId = PoolId::from_u128(1);
 pub(crate) const PROJECT: Uuid = Uuid::from_u128(100);
@@ -62,8 +63,6 @@ pub(crate) fn seed(store: &UnleashStore, include_control: bool) -> Sha256Digest 
         tx.execute("INSERT INTO missions(mission_id,project_id,owner_kind,owner_user_id,completion_policy,state,revision) VALUES('mission',?1,'user','admission-bench','mechanical','active',0)",[PROJECT.to_string()])?;
         tx.execute("INSERT INTO workflow_versions(workflow_version_id,schema_version,content_hash,created_at_ms) VALUES('workflow',1,?1,?2)",rusqlite::params![object.to_string(),now.as_i64()])?;
         tx.execute("INSERT INTO workflow_runs(run_id,mission_id,workflow_version_id,selection_reason,effective_bundle_hash,state,revision,started_at_ms) VALUES('00000000-0000-0000-0000-0000000000c8','mission','workflow','fixture',?1,'running',0,?2)",rusqlite::params![object.to_string(),now.as_i64()])?;
-        tx.execute("INSERT INTO command_receipts(actor_id,command_id,authority_generation,receipt_id,request_id,command_type,command_digest,aggregate_id,state,response_state,response_json,response_retained_until_ms,committed_at_ms) VALUES('test:admission-bench','fixture',?1,'fixture-receipt','fixture','TestProviderProfile','fixture','fixture','accepted','full','{}',?2,?3)",rusqlite::params![daemon.authority_generation.to_string(),now.as_i64()+86_400_000,now.as_i64()])?;
-        tx.execute("INSERT INTO provider_profiles(profile_version_ref,provider_id,locality,pricing_version,source_kind,created_at_ms) VALUES('profile','fixture','local_only','zero','user_declared',?1)",[now.as_i64()])?;
         for n in [1_u128,2,8,9] {
             seed_invocation(tx,n,PROJECT,false,object,&daemon,now)?;
         }
@@ -75,14 +74,7 @@ pub(crate) fn seed(store: &UnleashStore, include_control: bool) -> Sha256Digest 
         }
         Ok(())
     }).unwrap();
-    for n in [5_u128, 6] {
-        probe_bench::seed_admission_probe(
-            store,
-            ProviderProbeId::from_u128(n),
-            unleash_domain::ProjectId::from_uuid(PROJECT),
-            object,
-        );
-    }
+    probe_bench::seed_admission_probes(store, unleash_domain::ProjectId::from_uuid(PROJECT));
     object
 }
 
@@ -118,8 +110,28 @@ pub(crate) fn unit(n: u128) -> AdmissionUnit {
 }
 
 pub(crate) fn observe(store: &UnleashStore, object: Sha256Digest) {
+    fn generation_probe(unit: AdmissionUnit) -> Option<ProviderProbeId> {
+        match unit {
+            AdmissionUnit::Probe(id)
+                if probe_bench::PROBE_NUMBERS.contains(&id.as_uuid().as_u128()) =>
+            {
+                Some(id)
+            }
+            _ => None,
+        }
+    }
+
+    let queued = store.execution_admission_snapshot(POOL).unwrap().queued;
+    for candidate in queued {
+        if let Some(probe) = generation_probe(candidate.unit) {
+            probe_bench::refresh_admission_probe(store, probe);
+        }
+    }
     let snapshot = store.execution_admission_snapshot(POOL).unwrap();
     for candidate in snapshot.queued {
+        if generation_probe(candidate.unit).is_some() {
+            continue;
+        }
         store
             .record_admission_eligibility(AdmissionEligibilityObservation {
                 evidence_id: next_evidence(),
