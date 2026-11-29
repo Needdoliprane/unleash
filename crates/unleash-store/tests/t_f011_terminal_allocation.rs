@@ -1270,6 +1270,25 @@ fn t_f011_003_refused_launch_is_an_observed_failure_without_proof_or_allocation_
         "le refus est certain, pas une issue à réconcilier"
     );
     assert_eq!((counts(&s).2, counts(&s).3), (0, 0));
+    // Un refus certain n'est jamais suivi d'une exécution de la même action : le writer refuse
+    // une nouvelle évaluation d'une action terminée, donc aucun second dispatch ne peut suivre.
+    let mut again = authorizing(&after);
+    again.evaluation.evaluation_id = AuthorizationEvaluationId::from_u128(0x1601_0001);
+    assert!(
+        matches!(
+            s.commit_broker_phase(again),
+            Err(StoreError::InvalidArgument { message, .. })
+                if message == "chaîne de réévaluation broker invalide"
+        ),
+        "aucune nouvelle évaluation d'une action terminée n'est admise"
+    );
+    let settled = read(&s, 1601);
+    assert!(settled.dispatch_id.is_none());
+    assert_eq!(
+        settled.action_state,
+        Some(unleash_domain::ActionState::ObservedFailure)
+    );
+    assert_eq!((counts(&s).2, counts(&s).3), (0, 0));
 }
 
 /// Motif attendu quand un refus certain (`ObservedFailure`) est présenté sans preuve OS pour une
