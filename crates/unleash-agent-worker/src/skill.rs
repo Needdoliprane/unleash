@@ -233,7 +233,9 @@ impl WorkerSkillPermit {
         match wire_version {
             WorkerWireVersion::V3 => {}
             WorkerWireVersion::V4 => entry_skill.0.require_json_sha256_executor()?,
-            WorkerWireVersion::V1 | WorkerWireVersion::V2 => return Err(WorkerChannelError::Permit),
+            WorkerWireVersion::V1 | WorkerWireVersion::V2 => {
+                return Err(WorkerChannelError::Permit);
+            }
         }
         let fields = SkillPermitFields {
             wire_version,
