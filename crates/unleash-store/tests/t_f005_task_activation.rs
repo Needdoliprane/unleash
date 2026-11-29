@@ -24,16 +24,18 @@ use unleash_domain::{
 };
 use unleash_protocol::{MAX_FRAME_BYTES, ReceiptState, canonical_sha256, canonicalize_to_vec};
 use unleash_store::{
-    AdmissionCommit, AdmissionDecision, AdmissionEligibilityObservation, AdmissionOutcome,
-    AdmissionUnit, AdmissionUrgency, AggregateKind, CallerAuthority, CommandMutation,
-    CommitCommandRequest, CommitOutcome, ConfiguredProviderProfile, CutpointObserver,
-    ExecutionPoolParams, InitialContextPlan, PreparedAgentCreation, PreparedTaskAssignment,
-    ProviderProfileConfiguration, ProviderProfilePreparation, StoreConfig, StoreCutpoint,
-    StoreError, UnleashStore, WorkflowValidationRegistryScope, WriteCriticality,
+    AdmissionCommit, AdmissionDecision, AdmissionEligibilityObservation, AdmissionUnit,
+    AdmissionUrgency, AggregateKind, CallerAuthority, CommandMutation, CommitCommandRequest,
+    CommitOutcome, ConfiguredProviderProfile, CutpointObserver, ExecutionPoolParams,
+    InitialContextPlan, PreparedAgentCreation, PreparedTaskAssignment, ProviderProfileConfiguration,
+    ProviderProfilePreparation, StoreConfig, StoreCutpoint, StoreError, UnleashStore,
+    WorkflowValidationRegistryScope, WriteCriticality,
 };
 use unleash_testkit::local_test_dir;
 use uuid::Uuid;
-use workflow_run::workflow_task::{Fixture, VERSION, initial_context_fixture};
+use workflow_run::workflow_task::{
+    Fixture, VERSION, initial_context_fixture, zero_call_limits,
+};
 
 #[derive(Default)]
 struct ActivationCommitCutpoint(AtomicBool);
@@ -596,7 +598,14 @@ fn commits_assignment_and_queues_the_exact_invocation() {
     }).unwrap();
 }
 
+/// Admet l'affectation d'une tâche sur l'inventaire attesté de ses effets. REQ-AGENT-005 : une
+/// observation d'éligibilité synthétique ne suffit plus depuis la réconciliation du 29 novembre.
 fn admit_workflow_invocation(fixture: &Fixture, invocation: InvocationId) -> AdmissionCommit {
+    fixture.admit_attested_task(invocation)
+}
+
+/// Enregistre une observation d'éligibilité synthétique, sans inventaire d'effets attesté.
+fn record_synthetic_observation(fixture: &Fixture, invocation: InvocationId) -> Uuid {
     let store = &fixture.store;
     store
         .configure_execution_pool(ExecutionPoolParams::default())
@@ -621,7 +630,6 @@ fn admit_workflow_invocation(fixture: &Fixture, invocation: InvocationId) -> Adm
         .iter()
         .find(|candidate| candidate.unit == unit)
         .unwrap();
-    let project = candidate.project_id;
     store
         .record_admission_eligibility(AdmissionEligibilityObservation {
             evidence_id,
@@ -636,32 +644,61 @@ fn admit_workflow_invocation(fixture: &Fixture, invocation: InvocationId) -> Adm
             urgency: AdmissionUrgency::Ordinary,
         })
         .unwrap();
-    let eligible = store.execution_admission_snapshot(pool).unwrap();
-    let outcome = store
-        .commit_execution_admission(pool, eligible.token, move |_| {
+    evidence_id
+}
+
+/// Une observation d'éligibilité seule n'atteste pas les effets de l'affectation : la décision
+/// d'admission est refusée sans effet sur le pool ni sur le jeton.
+fn assert_synthetic_observation_never_admits(store: &UnleashStore, unit: AdmissionUnit) {
+    let pool = store.global_execution_pool_id().unwrap();
+    let observed = store.execution_admission_snapshot(pool).unwrap();
+    let project = observed
+        .queued
+        .iter()
+        .find(|candidate| candidate.unit == unit)
+        .unwrap()
+        .project_id;
+    assert!(matches!(
+        store.commit_execution_admission(pool, observed.token, move |_| {
             Ok(AdmissionDecision::Admit {
                 unit,
                 deficit_deltas: BTreeMap::from([(project, 0)]),
                 consecutive_controls: 0,
                 budgets: vec![],
             })
-        })
-        .unwrap();
-    let admission = match outcome {
-        AdmissionOutcome::Admitted(commit) => Some(*commit),
-        AdmissionOutcome::Unchanged => None,
-    };
-    admission.unwrap()
+        }),
+        Err(StoreError::EvidenceUnavailable(_))
+    ));
+    let after = store.execution_admission_snapshot(pool).unwrap();
+    assert_eq!(after.token, observed.token);
+    assert_eq!(after.pool.current_occupation, 0);
+    assert!(after.active.is_empty());
 }
 
-fn publish_later_workflow_version(fixture: &Fixture) {
-    let version = "workflow.fixture.m2-task:v2";
-    let mut definition = fixture.bundle_document(fixture.plan.definition_hash);
-    *definition.get_mut("version").unwrap() = json!(2);
-    *definition
-        .pointer_mut("/body/steps/0/inputs/base_snapshot")
-        .unwrap() = json!("fixture-snapshot-v2");
+/// Empreinte de la définition de workflow publiée que le run de la fixture a engagée.
+fn published_definition_hash(fixture: &Fixture) -> Sha256Digest {
+    fixture
+        .store
+        .read_snapshot(|db, _| {
+            Ok(db.query_row(
+                "SELECT content_hash FROM workflow_versions WHERE workflow_version_id=?1",
+                [workflow_run::PUBLISHED],
+                |row| row.get::<_, String>(0),
+            )?)
+        })
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+/// Publie une définition postérieure du même workflow : le run engagé garde la sienne.
+fn publish_later_workflow_version(fixture: &Fixture, definition_hash: Sha256Digest) {
+    let mut definition: Value =
+        serde_json::from_slice(&fixture.store.read_verified_object_bytes(definition_hash).unwrap())
+            .unwrap();
+    definition.as_object_mut().unwrap().insert("version".into(), json!(2));
     let bytes = canonicalize_to_vec(&definition).unwrap();
+    let version = "fixture.prepared-workflow:v2";
     fixture.retain_object(&bytes, "workflow_version", version, "content_hash");
     fixture
         .store
@@ -671,21 +708,25 @@ fn publish_later_workflow_version(fixture: &Fixture) {
 
 #[test]
 fn t_f005_001_prepares_the_pinned_task_for_its_admitted_attempt() {
-    let (_directory, fixture, _cutpoint) = Fixture::new(true);
-    let (envelope, caller, _) = fixture.prepared_assignment();
+    let directory = local_test_dir("f005-admitted-attempt-preparation").unwrap();
+    let (fixture, _project, skill_bytes, admission) =
+        admit_task_with_published_entry_skill(StoreConfig::new(directory.path()), AgentLevel::N);
     let store = &fixture.store;
-    let assigned = store.assign_published_task(envelope, caller).unwrap();
-    assert!(matches!(assigned, CommitOutcome::Committed(_)));
-    let invocation = assigned
-        .receipt()
-        .result_ref
-        .as_deref()
-        .and_then(|reference| reference.strip_prefix("invocation:"))
-        .unwrap()
-        .parse()
+    let definition_hash = published_definition_hash(&fixture);
+    publish_later_workflow_version(&fixture, definition_hash);
+    let (task_id, step_id): (TaskId, StepId) = store
+        .read_snapshot(|db, _| {
+            let raw: (String, String) = db.query_row(
+                "SELECT task_id,step_id FROM tasks WHERE run_id=?1",
+                [workflow_run::RUN.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            Ok((raw.0.parse().unwrap(), raw.1.parse().unwrap()))
+        })
         .unwrap();
-    let admission = admit_workflow_invocation(&fixture, invocation);
-    publish_later_workflow_version(&fixture);
+    let AdmissionUnit::Invocation(invocation) = admission.unit else {
+        panic!("expected an invocation admission");
+    };
 
     let pool = store.global_execution_pool_id().unwrap();
     let before_claim = store.execution_admission_snapshot(pool).unwrap();
@@ -710,13 +751,18 @@ fn t_f005_001_prepares_the_pinned_task_for_its_admitted_attempt() {
         preparation.context_manifest_digest
     );
     let task = preparation.workflow_task().unwrap();
-    assert_eq!(task.run_id(), fixture.run);
-    assert_eq!(task.step_id(), fixture.plan.step_id);
-    assert_eq!(task.task_id(), fixture.plan.task_id);
-    assert_eq!(task.workflow_version_id(), VERSION);
-    assert_eq!(task.definition_hash(), fixture.plan.definition_hash);
-    assert_eq!(task.contract_version_id(), fixture.plan.contract_version_id);
-    assert!(task.entry_skill().is_none());
+    assert_eq!(task.run_id(), workflow_run::RUN);
+    assert_eq!(task.step_id(), step_id);
+    assert_eq!(task.task_id(), task_id);
+    assert_eq!(task.workflow_version_id(), workflow_run::PUBLISHED);
+    assert_eq!(task.definition_hash(), definition_hash);
+    assert_eq!(task.contract_version_id(), "contract-v1");
+    // Le run engagé porte sa compétence d'entrée épinglée ; elle est livrée avec la tâche.
+    let entry_skill = task.entry_skill().expect("the engaged run pins its entry skill");
+    assert_eq!(
+        entry_skill.pin().content_hash,
+        Sha256Digest::from_bytes(&skill_bytes)
+    );
     assert_eq!(
         task.inputs(),
         &json!({
@@ -728,6 +774,7 @@ fn t_f005_001_prepares_the_pinned_task_for_its_admitted_attempt() {
     let after_claim = store.execution_admission_snapshot(pool).unwrap();
     assert_eq!(after_claim.pool.current_occupation, 1);
     assert_eq!(after_claim.active, before_claim.active);
+    fixture.store.shutdown().unwrap();
 }
 
 #[test]
@@ -795,12 +842,16 @@ fn t_f005_001_resolves_the_committed_entry_skill_for_the_worker() {
     }
 }
 
+/// T-F005-001 — L'affectation préparée par le port existant est conservée jusqu'au claim du
+/// worker. Depuis la réconciliation du 29 novembre (REQ-AGENT-005), seuls les rôles locaux et
+/// fermés de niveau N ont un inventaire d'effets attesté : une affectation de niveau N+1 reste en
+/// file et n'est jamais admise, même sur une observation d'éligibilité synthétique.
 #[test]
 fn t_f005_001_worker_claim_keeps_a_prepared_legacy_assignment() {
     let directory = local_test_dir("f005-legacy-role-claim").unwrap();
-    let (fixture, _, skill_bytes, admission) = admit_task_with_published_entry_skill(
+    let (fixture, _, skill_bytes, admission) = admit_prepared_port_entry_skill_task(
         StoreConfig::new(directory.path()),
-        AgentLevel::NPlus1,
+        AgentLevel::N,
     );
     let store = &fixture.store;
     let pool = store.global_execution_pool_id().unwrap();
@@ -819,6 +870,51 @@ fn t_f005_001_worker_claim_keeps_a_prepared_legacy_assignment() {
     assert_eq!(skill.bytes(), skill_bytes.as_slice());
     let after = store.execution_admission_snapshot(pool).unwrap();
     assert_eq!(after.active, before.active);
+    fixture.store.shutdown().unwrap();
+
+    // Le rôle de niveau N+1 n'entre que par le port d'affectation préparée : son affectation
+    // héritée n'a pas d'inventaire attesté et ne rejoint jamais un claim de worker.
+    let directory = local_test_dir("f005-legacy-role-n1-claim").unwrap();
+    let (fixture, _, _skill_bytes, invocation) = queue_prepared_port_entry_skill_task(
+        StoreConfig::new(directory.path()),
+        AgentLevel::NPlus1,
+    );
+    let store = &fixture.store;
+    let unit = AdmissionUnit::Invocation(invocation);
+    assert!(
+        store
+            .observe_invocation_admission_eligibility(invocation)
+            .unwrap()
+            .is_none(),
+        "a level N+1 role has no attested effect inventory"
+    );
+    let queued = store
+        .execution_admission_snapshot(store.global_execution_pool_id().unwrap())
+        .unwrap();
+    assert_eq!(queued.pool.current_occupation, 0);
+    assert!(queued.queued.iter().any(|candidate| {
+        candidate.unit == unit && candidate.eligibility_evidence.is_none()
+    }));
+    let evidence = record_synthetic_observation(&fixture, invocation);
+    assert!(store
+        .execution_admission_snapshot(store.global_execution_pool_id().unwrap())
+        .unwrap()
+        .queued
+        .iter()
+        .any(|candidate| {
+            candidate.unit == unit && candidate.eligibility_evidence == Some(evidence)
+        }));
+    assert_synthetic_observation_never_admits(store, unit);
+    let attempts = store
+        .read_snapshot(|db, _| {
+            Ok(db.query_row(
+                "SELECT COUNT(*) FROM invocation_attempts WHERE invocation_id=?1",
+                [invocation.to_string()],
+                |row| row.get::<_, i64>(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(attempts, 0);
     fixture.store.shutdown().unwrap();
 }
 
@@ -879,12 +975,14 @@ fn assert_worker_claim_rejects_oversized_object(
     fixture.store.shutdown().unwrap();
 }
 
-fn admit_task_with_published_entry_skill(
+/// Fixture dont le rôle est exécutable sans arbre de travail : condition de l'inventaire
+/// d'effets attesté de l'affectation (REQ-AGENT-005).
+fn prepare_local_entry_skill_run(
     config: StoreConfig,
     role_level: AgentLevel,
-) -> (Fixture, ProjectId, Vec<u8>, AdmissionCommit) {
+) -> (Fixture, ProjectId, Vec<u8>, CallerAuthority) {
     let mut skill = Value::Null;
-    let (fixture, create, caller) = workflow_run::prepare_with_entry_documents(
+    let (fixture, create, caller) = workflow_run::prepare_with_role_and_entry_documents(
         config,
         ActorId::new("user:fixture-owner").unwrap(),
         role_level,
@@ -892,6 +990,7 @@ fn admit_task_with_published_entry_skill(
             *scope.pointer_mut("/scopes/implementation").unwrap() =
                 json!({"scope_id": project, "scope_revision": 1});
         },
+        workflow_run::without_worktree,
         |published_skill, _| skill.clone_from(published_skill),
     );
     let store = &fixture.store;
@@ -921,12 +1020,20 @@ fn admit_task_with_published_entry_skill(
             caller.clone(),
         )
         .unwrap();
-    let invocation = queue_published_entry_task(&fixture, &caller, role_level);
-    let admission = admit_workflow_invocation(&fixture, invocation);
+    (fixture, project, skill_bytes, caller)
+}
 
-    *skill.get_mut("version").unwrap() = json!(2);
+/// Publie une version postérieure de la compétence d'entrée : le run engagé garde la sienne.
+fn publish_later_entry_skill(
+    fixture: &Fixture,
+    project: ProjectId,
+    skill_bytes: &[u8],
+    caller: &CallerAuthority,
+) {
+    let mut skill: Value = fixture.bundle_document(Sha256Digest::from_bytes(skill_bytes));
+    skill.as_object_mut().unwrap().insert("version".into(), json!(2));
     let later_hash = workflow_run::publish_scoped_fixture_version(
-        &fixture,
+        fixture,
         caller.actor_id.as_str(),
         "skill",
         ("project", &project.to_string()),
@@ -934,14 +1041,47 @@ fn admit_task_with_published_entry_skill(
         ("skill-v2", 2),
         &skill,
     );
-    assert_ne!(later_hash, Sha256Digest::from_bytes(&skill_bytes));
+    assert_ne!(later_hash, Sha256Digest::from_bytes(skill_bytes));
+}
+
+fn admit_task_with_published_entry_skill(
+    config: StoreConfig,
+    role_level: AgentLevel,
+) -> (Fixture, ProjectId, Vec<u8>, AdmissionCommit) {
+    let (fixture, project, skill_bytes, caller) = prepare_local_entry_skill_run(config, role_level);
+    let invocation = queue_published_entry_task(&fixture, &caller, role_level, false);
+    let admission = admit_workflow_invocation(&fixture, invocation);
+    publish_later_entry_skill(&fixture, project, &skill_bytes, &caller);
     (fixture, project, skill_bytes, admission)
+}
+
+/// Affectation d'entrée née du port d'affectation préparée, attestée puis admise.
+fn admit_prepared_port_entry_skill_task(
+    config: StoreConfig,
+    role_level: AgentLevel,
+) -> (Fixture, ProjectId, Vec<u8>, AdmissionCommit) {
+    let (fixture, project, skill_bytes, caller) = prepare_local_entry_skill_run(config, role_level);
+    let invocation = queue_published_entry_task(&fixture, &caller, role_level, true);
+    let admission = admit_workflow_invocation(&fixture, invocation);
+    publish_later_entry_skill(&fixture, project, &skill_bytes, &caller);
+    (fixture, project, skill_bytes, admission)
+}
+
+/// Affectation d'entrée née du port d'affectation préparée, laissée en file.
+fn queue_prepared_port_entry_skill_task(
+    config: StoreConfig,
+    role_level: AgentLevel,
+) -> (Fixture, ProjectId, Vec<u8>, InvocationId) {
+    let (fixture, project, skill_bytes, caller) = prepare_local_entry_skill_run(config, role_level);
+    let invocation = queue_published_entry_task(&fixture, &caller, role_level, true);
+    (fixture, project, skill_bytes, invocation)
 }
 
 fn queue_published_entry_task(
     fixture: &Fixture,
     caller: &CallerAuthority,
     role_level: AgentLevel,
+    prepared_port: bool,
 ) -> InvocationId {
     let store = &fixture.store;
     let run = workflow_run::RUN;
@@ -966,6 +1106,7 @@ fn queue_published_entry_task(
         task.parse().unwrap(),
         &scope,
         role_level,
+        prepared_port,
     );
     let (assignment, session): (String, String) = store
         .read_snapshot(|db, _| {
@@ -979,11 +1120,13 @@ fn queue_published_entry_task(
         })
         .unwrap();
     let profile = configured_entry_task_profile(fixture, caller);
+    // REQ-MODEL-002 : le bundle est matérielisé depuis la politique de rôle épinglée. Ses
+    // plafonds nuls rendent l'inventaire d'effets de l'affectation attestable (REQ-AGENT-005).
+    let policy = fixture.publish_role_policy(caller, &profile, zero_call_limits(), 0x5130);
     let (context_plan, context) = initial_context_fixture(store, &session, &[]);
     store
         .publish_initial_context(context_plan, &context, vec![])
         .unwrap();
-    let policy_hash = Sha256Digest::from_bytes(b"entry task fixture model policy");
     let bundle = json!({
         "schema_version": 1, "agent_id": agent, "session_id": session, "trigger_event_id": trigger,
         "mission_id": fixture.mission, "run_id": run, "step_id": step, "task_id": task,
@@ -991,7 +1134,11 @@ fn queue_published_entry_task(
         "contract_version_ids": ["contract-v1"],
         "requested_model_profile_version_id": profile.profile_version_ref,
         "requested_model_profile_digest": profile.configuration_digest,
-        "allowed_model_policy_hash": policy_hash, "scope_id": scope, "scope_revision": 1,
+        "allowed_model_policy_hash": canonical_sha256(&policy).unwrap(),
+        "limits": policy.get("limits").unwrap(),
+        "role_model_policy": policy.get("role_model_policy").unwrap(),
+        "effective_model_policy": policy,
+        "scope_id": scope, "scope_revision": 1,
         "initial_context_manifest_id": context_plan.manifest_id,
     });
     let preparation = PreparedTaskAssignment {
@@ -1031,6 +1178,7 @@ fn create_entry_task_agent(
     task: TaskId,
     scope: &str,
     role_level: AgentLevel,
+    prepared_port: bool,
 ) {
     let store = &fixture.store;
     let mut create = fixture.envelope(24, agent, Revision::INITIAL, "CreateAgent");
@@ -1038,13 +1186,15 @@ fn create_entry_task_agent(
         "mission_id": fixture.mission, "mission_revision": 1, "task_id": task, "task_revision": 1
     }))
     .unwrap();
-    if role_level == AgentLevel::N {
+    if role_level == AgentLevel::N && !prepared_port {
         store
             .create_agent_from_task(create, caller.clone())
             .unwrap();
         return;
     }
-    assert_requires_level_n(store.create_agent_from_task(create.clone(), caller.clone()));
+    if role_level != AgentLevel::N {
+        assert_requires_level_n(store.create_agent_from_task(create.clone(), caller.clone()));
+    }
 
     // Exercise the existing prepared assignment port with the same retained role.
     let role = store

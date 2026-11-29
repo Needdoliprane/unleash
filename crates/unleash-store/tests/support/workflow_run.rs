@@ -66,6 +66,43 @@ pub(crate) fn prepare_with_entry_documents(
     )
 }
 
+/// Publie la fixture en laissant la suite retoucher le rôle publié, le skill d'entrée et le
+/// profil de contrat.
+#[allow(
+    dead_code,
+    reason = "Les suites qui partagent cette fixture en utilisent des parties différentes"
+)]
+pub(crate) fn prepare_with_role_and_entry_documents(
+    config: StoreConfig,
+    actor: ActorId,
+    role_level: AgentLevel,
+    customize: impl FnOnce(&mut Value, &mut Value, ProjectId),
+    customize_role: impl FnOnce(&mut Value),
+    customize_entry_documents: impl FnOnce(&mut Value, &mut Value),
+) -> (Fixture, CommandEnvelope, CallerAuthority) {
+    prepare_fixture(
+        config,
+        actor,
+        role_level,
+        customize,
+        customize_role,
+        customize_entry_documents,
+    )
+}
+
+/// Rôle de fixture exécutable sans arbre de travail : seuls ces rôles locaux et fermés de
+/// niveau N ont un inventaire d'effets établi (REQ-AGENT-005).
+#[allow(
+    dead_code,
+    reason = "Les suites qui partagent cette fixture en utilisent des parties différentes"
+)]
+pub(crate) fn without_worktree(role: &mut Value) {
+    let Some(required) = role.pointer_mut("/scope_policy/worktree_required") else {
+        panic!("fixture must declare a worktree policy");
+    };
+    *required = json!(false);
+}
+
 fn prepare_fixture(
     config: StoreConfig,
     actor: ActorId,

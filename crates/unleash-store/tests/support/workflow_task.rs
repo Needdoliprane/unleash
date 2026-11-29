@@ -1,5 +1,7 @@
 //! Shared preparation of one workflow task for the Store and local daemon tests.
 
+use std::collections::BTreeMap;
+
 use serde_json::{Value, json};
 use unleash_domain::{
     ActorId, AgentId, CommandId, CompletionPolicy, InvocationId, MissionId, MissionState,
@@ -10,8 +12,9 @@ use unleash_protocol::{
     canonicalize_to_vec,
 };
 use unleash_store::{
-    AggregateKind, CallerAuthority, CallerRole, CommandMutation, CommitCommandRequest,
-    CommitOutcome, ConfiguredProviderProfile, InitialContextPlan, PrepareObjectRequest,
+    AdmissionCommit, AdmissionDecision, AdmissionOutcome, AdmissionUnit, AggregateKind,
+    CallerAuthority, CallerRole, CommandMutation, CommitCommandRequest, CommitOutcome,
+    ConfiguredProviderProfile, ExecutionPoolParams, InitialContextPlan, PrepareObjectRequest,
     PreparedAgentCreation, PreparedTaskAssignment, ProviderProfileConfiguration,
     ProviderProfilePreparation, PublishObjectReferenceRequest, SettingsPatch, SettingsScopeKind,
     UnleashStore, WorkflowTaskActivationPlan, WriteCriticality, objects::PublishedObjectReference,
@@ -20,6 +23,17 @@ use uuid::Uuid;
 
 pub(crate) const VERSION: &str = "workflow.fixture.m2-task:v1";
 pub(crate) const ROLE: &str = "fixture-role:v1";
+
+/// Plafonds d'une politique de fixture qui n'autorise aucun appel modèle, aucun token ni aucun
+/// coût : l'inventaire d'effets d'une affectation ainsi cadrée est vide et attestable.
+pub(crate) fn zero_call_limits() -> Value {
+    json!({
+        "max_llm_calls": 0,
+        "max_output_tokens": 0,
+        "max_cost_microusd": 0,
+        "max_duration_seconds": 60
+    })
+}
 const ASSIGNMENT: Uuid = Uuid::from_u128(0x500a);
 const MODEL_PROFILE: Uuid = Uuid::from_u128(0x5012);
 
@@ -376,6 +390,92 @@ impl Fixture {
             )
             .unwrap();
         (envelope, caller, preparation)
+    }
+
+    /// Publie la politique épinglée par le rôle de la fixture (`policy.fixture`, version 1) pour
+    /// le profil `profile` déjà configuré dans le projet, avec les plafonds `limits`, puis rend la
+    /// politique effective que le bundle de tâche doit porter (REQ-MODEL-002 : tout bundle est
+    /// matérielisé depuis la politique de rôle épinglée).
+    pub(crate) fn publish_role_policy(
+        &self,
+        caller: &CallerAuthority,
+        profile: &ConfiguredProviderProfile,
+        limits: Value,
+        command: u128,
+    ) -> Value {
+        let policy = json!({
+            "operation":"publish","policy_id":"policy.fixture",
+            "allowed_profiles":[{
+                "profile_id":profile.configuration.profile_id,
+                "profile_version":profile.configuration.profile_version,
+                "digest":profile.configuration_digest
+            }],
+            "allowed_capabilities":["text"],"fallback_profiles":[],
+            "limits":limits
+        });
+        let mut settings = self.envelope(
+            command,
+            self.project.as_uuid(),
+            Revision::INITIAL,
+            "SetSettings",
+        );
+        settings.payload = serde_json::from_value(json!({
+            "scope_kind":"project","scope_id":self.project,"patch":{"model_policy_version":policy}
+        }))
+        .unwrap();
+        self.commit_fixture_command(
+            settings,
+            AggregateKind::Settings,
+            ReceiptState::Accepted,
+            CommandMutation::SetSettingsWithModelConfiguration {
+                scope_kind: SettingsScopeKind::Project,
+                scope_id: self.project.to_string(),
+                caller: caller.clone(),
+                patch: SettingsPatch::default(),
+                binding: None,
+                policy: Some(Box::new(serde_json::from_value(policy).unwrap())),
+            },
+        );
+        fixture_model_policy(&self.store, self.project, profile.configuration.profile_id).1
+    }
+
+    /// Atteste l'affectation d'une tâche par la politique locale sans appel modèle, puis admet
+    /// l'invocation sur cette attestation. REQ-AGENT-005 : une affectation n'est admise que sur
+    /// l'inventaire attesté de ses effets ; une observation synthétique ne suffit pas.
+    pub(crate) fn admit_attested_task(&self, invocation: InvocationId) -> AdmissionCommit {
+        let store = &self.store;
+        store.initialize_daemon_principals().unwrap();
+        store
+            .configure_execution_pool(ExecutionPoolParams::default())
+            .unwrap();
+        let pool = store.global_execution_pool_id().unwrap();
+        let evidence = store
+            .observe_invocation_admission_eligibility(invocation)
+            .unwrap()
+            .expect("the pinned assignment of the fixture carries an attested effect inventory");
+        let unit = AdmissionUnit::Invocation(invocation);
+        let snapshot = store.execution_admission_snapshot(pool).unwrap();
+        let candidate = snapshot
+            .queued
+            .iter()
+            .find(|candidate| candidate.unit == unit)
+            .unwrap();
+        assert_eq!(candidate.eligibility_evidence, Some(evidence));
+        let project = candidate.project_id;
+        let admitted = store
+            .commit_execution_admission(pool, snapshot.token, move |_| {
+                Ok(AdmissionDecision::Admit {
+                    unit,
+                    deficit_deltas: BTreeMap::from([(project, 0)]),
+                    consecutive_controls: 0,
+                    budgets: vec![],
+                })
+            })
+            .unwrap();
+        let AdmissionOutcome::Admitted(commit) = admitted else {
+            panic!("expected a committed invocation admission");
+        };
+        *commit
     }
 
     fn publish_model_fixture(&self, caller: &CallerAuthority) {
