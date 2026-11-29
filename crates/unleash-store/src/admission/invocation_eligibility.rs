@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use unleash_domain::{
     AdmissionClass, AuthorityGeneration, DaemonEpoch, DaemonMode, DataLocality, InvocationId,
-    ProjectId, Revision, RunId, Sha256Digest, TimestampMs,
+    ProjectId, Revision, Sha256Digest, TimestampMs,
 };
 use unleash_protocol::{
     ProviderAuthentication, ProviderPricing, ReasonCode, canonical_sha256, canonicalize_to_vec,
