@@ -52,6 +52,21 @@ Choisir un label propre au chantier et un journal dans son pack de preuves. Apr�
 
 Pour `cargo`, `renderer` et `run`, `shared` applique `CARGO_INCREMENTAL=0`, `CARGO_PROFILE_TEST_DEBUG=0` et `CARGO_PROFILE_DEV_DEBUG=0`. Ces valeurs réutilisent les profils de campagne et évitent d’alimenter le cache incrémental. Une séance de diagnostic peut surcharger une valeur dans la commande invitée, par exemple `run shared "$label" "$log" 900 env CARGO_INCREMENTAL=1 cargo +1.94.1 check --locked --offline`.
 
+### Registre hors ligne pour les arbres avec SQLx
+
+Si `Cargo.lock` contient `name = "sqlx"`, les commandes Cargo utilisent le registre verrouillé déjà provisionné sous `/cargo-home/unleash-f002-mysql-locked` dans le volume commun. Le fichier `source-config.toml` sélectionne l’index qui contient SQLx. Définir aussi `CARGO_HOME` pour que Cargo extraie les archives dans la partie inscriptible du même volume.
+
+Après le transfert du SHA et la préparation du renderer, exécuter le test du mandat avec ces deux paramètres.
+
+```sh
+registry=/cargo-home/unleash-f002-mysql-locked
+UNLEASH_BENCH_SOURCE_SHA="$sha" sh "$B" run shared "$label" "$log" 3600 \
+    env CARGO_HOME="$registry/cargo-home" cargo +1.94.1 test --locked --offline \
+    --config "$registry/source-config.toml" -p "$crate" --lib "$filter" -- --exact
+```
+
+Appliquer les mêmes paramètres aux builds et aux contrôles Clippy de cette révision. Tous ces worktrees conservent le même `/cargo-target` et la même image. Pour les arbres dont le verrou ne requiert pas SQLx, garder le registre par défaut afin de réutiliser leurs dépendances déjà compilées.
+
 ## Banc nommé explicitement
 
 Depuis la racine du dépôt ou du worktree.

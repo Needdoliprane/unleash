@@ -58,6 +58,7 @@ UNLEASH_BENCH_SOURCE_LABEL="$L" sh "$B" run "$C" "$L-process-host" "$E/process-h
 - `RUSTDOCFLAGS=-Dwarnings` s'écrit sans espace : cette forme passe à travers le préfixe de commande imposé.
 - Environnement fixé dans le banc : `CARGO_TARGET_DIR=/cargo-target` (volume du conteneur), `RUSTFLAGS=-D warnings`
   (comme la CI), `CARGO_HOME` avec registre en lecture seule. `--locked --offline` obligatoire.
+- Si `Cargo.lock` contient SQLx, reprendre la [recette du registre hors ligne](README.md#registre-hors-ligne-pour-les-arbres-avec-sqlx) avec le `CARGO_HOME` inscriptible et le fichier de configuration du registre commun. Le mandat inclut ces paramètres pour chaque commande Cargo concernée.
 - Le transfert et chaque contrôle sur le banc commun prennent le verrou global. Garder le SHA exporté pour
   vérifier le label au moment du contrôle. Le contrôle conserve la marque de l’arbre compilé.
 - `shared` fixe par défaut `CARGO_INCREMENTAL=0`, `CARGO_PROFILE_TEST_DEBUG=0` et `CARGO_PROFILE_DEV_DEBUG=0`
