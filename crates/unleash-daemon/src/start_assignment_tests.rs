@@ -917,18 +917,17 @@ fn assert_queue_and_profile(store: &UnleashStore, command: &CommandEnvelope, inv
         store.execution_pool_state(pool).unwrap().current_occupation,
         0
     );
-    admit_with_test_observation(store, pool, id);
+    reject_unattested_admission(store, pool, id);
 }
 
-// The fixture supplies eligibility on the real queued invocation. The
-// scheduler and reservation below are the product's normal writer path.
-fn admit_with_test_observation(
+// An eligibility observation alone cannot attest to the effects of the assignment.
+fn reject_unattested_admission(
     store: &UnleashStore,
     pool: unleash_domain::PoolId,
     id: InvocationId,
 ) {
     use unleash_store::{
-        AdmissionEligibilityObservation, AdmissionOutcome, AdmissionUnit, AdmissionUrgency,
+        AdmissionDecision, AdmissionEligibilityObservation, AdmissionUnit, AdmissionUrgency,
         PrepareObjectRequest, PublishObjectReferenceRequest, WriteCriticality,
     };
     const OBSERVER: &str = "start-assignment-fixture-observer";
@@ -990,34 +989,37 @@ fn admit_with_test_observation(
         })
         .unwrap();
     let observed = store.execution_admission_snapshot(pool).unwrap();
+    let candidate = observed.queued.iter().find(|item| item.unit == unit).unwrap();
+    assert_eq!(candidate.eligibility_evidence, Some(evidence_id));
+    let project = candidate.project_id;
+    let proposal = move || AdmissionDecision::Admit {
+        unit,
+        deficit_deltas: [(project, 0)].into(),
+        consecutive_controls: 0,
+        budgets: Vec::new(),
+    };
+    assert!(matches!(
+        store.commit_execution_admission(pool, observed.token, move |_| Ok(proposal())),
+        Err(StoreError::EvidenceUnavailable(_))
+    ));
+    assert!(matches!(
+        store.commit_execution_admission_with_report(pool, observed.token, move |_| {
+            Ok((proposal(), ()))
+        }),
+        Err(StoreError::EvidenceUnavailable(_))
+    ));
     let mut inputs = crate::execution_scheduler::ExecutionSchedulingInputs::default();
     inputs.budgets.insert(unit, Vec::new());
-    let (admitted, _) =
-        crate::execution_scheduler::schedule_execution(store, pool, observed.token, inputs)
-            .unwrap();
-    assert!(matches!(admitted, AdmissionOutcome::Admitted(commit) if commit.unit==unit));
-    let after = store.execution_admission_snapshot(pool).unwrap();
-    assert_eq!(after.pool.current_occupation, 1);
-    assert_eq!(
-        after
-            .active
-            .iter()
-            .filter(|active| active.unit == unit)
-            .count(),
-        1
-    );
-    let (repeated, _) = crate::execution_scheduler::schedule_execution(
+    assert!(matches!(crate::execution_scheduler::schedule_execution(
         store,
         pool,
-        after.token,
-        crate::execution_scheduler::ExecutionSchedulingInputs::default(),
-    )
-    .unwrap();
-    assert!(matches!(repeated, AdmissionOutcome::Unchanged));
-    assert_eq!(
-        store.execution_pool_state(pool).unwrap().current_occupation,
-        1
-    );
+        observed.token,
+        inputs,
+    ), Err(StoreError::EvidenceUnavailable(_))));
+    let after = store.execution_admission_snapshot(pool).unwrap();
+    assert_eq!(after.token, observed.token);
+    assert_eq!(after.pool.current_occupation, 0);
+    assert!(after.active.is_empty());
 }
 
 // T-F003-002 — Refus d'une empreinte divergente pour le profil exact.
