@@ -1953,6 +1953,57 @@ de plus. Ces mesures portent sur l’espace du banc Docker.
 - terminal : ce n'est jamais le résultat d'un contrôle.
 
 - **Ligne de jalon ouverte** : « F012 · Placement distant approuvé »
+
+- **Lignée M2 publiée sur `dev`** (18:08 UTC) : `dev@2363320a` →
+  `dev@433df539` par fast-forward, poussée sans force, SHA relu sur
+  `origin`. Apporte les 539 commits du jalon M2 (13 lots sur 16), les
+  cinq correctifs de ROOT, la montée vitest 4.1.12, l'état de
+  gouvernance et trois corrections de revue (liens de la vue, outil de
+  réconciliation suivi, fiche M2 annotée). Le jalon M2 n'est pas clos.
+- **Gates sur le SHA publié** (`433df539`, banc commun, sélecteur
+  `shared`, un invité) : renderer ×5 = 0 ; formatage = 0 ; Clippy du
+  workspace = 0 ; campagne 936 réussites, 0 échec, 28 ignorés sur 158
+  sorties de suite ; rustdoc = 0 ; `cargo deny check` = 0. En-tête
+  `commit=433df539…`, un marqueur terminal par journal.
+  `.claude/evidence/g0000-v1/integration-20261129/gates-m2dev3/`.
+- **CI hébergée** : exécution `46293566011` sur `dev@433df539`, succès ;
+  cinq jobs en succès — Dépendances (cargo-deny) `141442381743`, Dossier
+  de conception `141442382024`, Rust (ubuntu-latest) `141442382029`,
+  Rust (macos-latest) `141442382049`, GUI Renderer `141442382091`.
+  Première exécution macOS de la lignée M2. `.claude/evidence/g0000-
+  v1/integration-20261129/publish/ci-46293566011.txt`.
+- **Revues indépendantes de la publication**
+  (`integration-20261129/reviews/`) : Spécification « intégrer sous
+  conditions » (cinq conditions traitées : gates de la tête, liens de la
+  vue rebasés, fiche M2 annotée, chapeau de l'extrait corrigé, outil
+  suivi) ; Standards « intégrer sous conditions » (gates sur le SHA
+  exact : fait ; dossier aligné : fait en `d7b79498` ; journal corrigé :
+  fait ; décision consignée sur les deux formes de message : tranche de
+  retrait ouverte) ; avocat du diable « publier sous conditions » (gates
+  : fait). Deux points signalés à Louis, non bloquants : l'annexe A du
+  design (`ovpt-aifm-historical-guide.md`, commité par Louis le 19
+  novembre, déjà public par les branches poussées en sauvegarde) entre
+  dans l'arbre d'intégration ; publier un jalon non clos n'est pas prévu
+  littéralement par `AGENTS.md` §7 — décision de ROOT sous la consigne «
+  plus agressif vers une V1 ».
+- **Dossier aligné sur le régime du schéma courant** (`d7b79498`, fusion
+  de `task/g0000-v1/dossier-schema@f5489e74`) : ADR-23 porté en entier
+  depuis M3 (`cherry-pick -x` de `776e0e00` et `d821da44`) avec le
+  paragraphe du protocole de goal ; `REQ-PERSIST-005`, `T-F002-005`,
+  `AC-F002-005` et le technical-design de F002 réécrits sur ce que font
+  `schema.rs` et `t_f002_005_schema_open.rs` ; `EV-F002-005.json` ne
+  cite plus le test supprimé. Vérifié : `ADR-23-current-database-
+  schema.md` suivi ; la ligne `REQ-PERSIST-005` ne parle plus de
+  migrations ; `validate.py` 0 erreur. Seuls `.claude/`,
+  `qualification/` et `CHECKSUMS.sha256` changent depuis `433df539` : le
+  code est identique. Reste ouvert (remise du gardien) : aucun témoin ne
+  construit de catalogue « partiel » qu'`AC-F002-005` exige de refuser ;
+  `INDEX.md` édité à la main alors que `index.py` existe ; 23 repères
+  `Vnnn` historiques dans `sqlite-design.md`.
+- **Sauvegarde GitHub** (18:09 UTC) : treize références poussées sans
+  force et atomiquement (jalons M2, M3, M4 ; branches de travail et
+  d'archivage) ; `main` distant inchangé (`a8a4379a`).
+  `.claude/evidence/g0000-v1/backup/20261129/push-20261129b.log`.
 - (REQ-MODEL-015, REQ-MODEL-006). Le dossier exige un placement
 - `approved_remote` ; `PlacementMethod` ne connaît que
 - `ManagedProcessNoEgress` : une sonde distante tarifiée se prépare mais
