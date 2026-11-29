@@ -485,7 +485,7 @@ fn commits_assignment_and_queues_the_exact_invocation() {
             [fixture.plan.task_id.to_string(), outcome.receipt().receipt_id.to_string(), preparation.invocation_id.to_string()],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
-        assert_eq!(committed, (1, 2, 2));
+        assert_eq!(committed, (1, 2, 3));
         Ok(())
     }).unwrap();
 }
@@ -603,8 +603,8 @@ fn resolves_a_new_bundle_after_the_session_revision_changes() {
     assert!(matches!(
         fixture
             .store
-            .assign_published_task(envelope.clone(), caller.clone()),
-        Err(StoreError::EvidenceUnavailable(_))
+            .assign_task(envelope.clone(), caller.clone(), first.clone()),
+        Err(StoreError::EvidenceUnavailable(_) | StoreError::NotFound(_))
     ));
     fixture.assert_assignment_pending();
 

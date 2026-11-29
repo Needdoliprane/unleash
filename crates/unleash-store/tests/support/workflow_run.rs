@@ -5,7 +5,7 @@
     reason = "La fixture de workflow est partagée par plusieurs suites"
 )]
 #[path = "workflow_task.rs"]
-mod workflow_task;
+pub(crate) mod workflow_task;
 
 use serde_json::{Value, json};
 use unleash_domain::{ActorId, AgentLevel, ProjectId, Revision, RunId, Sha256Digest};
@@ -72,11 +72,13 @@ pub(crate) fn prepare(
         "role",
         "role.fixture",
         "role-v1",
-        &json!({
-            "schema_version": "unleash.role.v1", "role_id": "role.fixture", "version": 1,
-            "level": role_level.to_string(),
-            "scope": role_scope, "entry_skill": skill_ref, "skills": [skill_ref], "contracts": [contract_ref],
-        }),
+        &workflow_task::fixture_role(
+            "role.fixture",
+            "role-v1-discovery",
+            &role_level.to_string(),
+            project,
+            &principal,
+        ),
     );
     publish_fixture_version(
         &fixture,

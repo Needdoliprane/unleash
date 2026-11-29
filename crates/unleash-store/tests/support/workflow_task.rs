@@ -1,22 +1,100 @@
 //! Shared preparation of one workflow task for the Store and local daemon tests.
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use unleash_domain::{
     ActorId, AgentId, CommandId, CompletionPolicy, InvocationId, MissionId, MissionState,
     ProjectId, RequestId, Revision, RunId, RunState, Sha256Digest, StepId, TaskId,
 };
-use unleash_protocol::{CommandEnvelope, ProtocolVersion, ReceiptState, canonicalize_to_vec};
+use unleash_protocol::{
+    CommandEnvelope, ProtocolVersion, ReceiptState, SetProviderProfilePayload, canonical_sha256,
+    canonicalize_to_vec,
+};
 use unleash_store::{
     AggregateKind, CallerAuthority, CallerRole, CommandMutation, CommitCommandRequest,
-    CommitOutcome, InitialContextPlan, PrepareObjectRequest, PreparedAgentCreation,
-    PreparedTaskAssignment, PublishObjectReferenceRequest, UnleashStore,
-    WorkflowTaskActivationPlan, WriteCriticality, objects::PublishedObjectReference,
+    CommitOutcome, ConfiguredProviderProfile, InitialContextPlan, PrepareObjectRequest,
+    PreparedAgentCreation, PreparedTaskAssignment, ProviderProfileConfiguration,
+    ProviderProfilePreparation, PublishObjectReferenceRequest, SettingsPatch, SettingsScopeKind,
+    UnleashStore, WorkflowTaskActivationPlan, WriteCriticality, objects::PublishedObjectReference,
 };
 use uuid::Uuid;
 
 pub(crate) const VERSION: &str = "workflow.fixture.m2-task:v1";
 pub(crate) const ROLE: &str = "fixture-role:v1";
 const ASSIGNMENT: Uuid = Uuid::from_u128(0x500a);
+const MODEL_PROFILE: Uuid = Uuid::from_u128(0x5012);
+
+pub(crate) fn fixture_role(
+    role_id: &str,
+    discovery_receipt: &str,
+    level: &str,
+    project: ProjectId,
+    principal: &str,
+) -> Value {
+    let mut role: Value = serde_json::from_str(include_str!(
+        "../../../../.claude/examples/role.json"
+    ))
+    .unwrap();
+    let scope = json!({"kind":"project","owner_id":project});
+    let skill = json!({"id":"skill.fixture","version":1,"scope":scope});
+    let fields: serde_json::Map<String, Value> = serde_json::from_value(json!({
+        "role_id":role_id,
+        "level":level,
+        "scope":scope,
+        "entry_skill":skill,
+        "skills":[skill],
+        "contracts":[{"id":"contract.fixture","version":1,"scope":scope}],
+        "model_policy":{
+            "policy_ref":{"id":"policy.fixture","version":1},
+            "required_capabilities":[],
+            "fallback_allowed":false
+        },
+        "requested_capabilities":[],
+        "permission_constraints":{
+            "max_scope_kind":"project",
+            "allow_cross_repository":false,
+            "allow_delegation":false
+        },
+        "provenance":{"author":principal,"discovery_receipt_id":discovery_receipt,"derived_from":[]}
+    }))
+    .unwrap();
+    role.as_object_mut().unwrap().extend(fields);
+    role
+}
+
+/// Read the exact configuration and retained policy of the manual bundle fixture.
+pub(crate) fn fixture_model_policy(
+    store: &UnleashStore,
+    project: ProjectId,
+    profile_id: Uuid,
+) -> (ConfiguredProviderProfile, Value) {
+    let profile = store
+        .resolve_provider_profile_snapshot(profile_id, 1)
+        .unwrap()
+        .value
+        .unwrap();
+    let settings = store
+        .read_settings(SettingsScopeKind::Project, &project.to_string())
+        .unwrap();
+    let [version] = settings.model_policy_versions.as_slice() else {
+        panic!("the fixture must publish one active model policy");
+    };
+    let mut snapshot = serde_json::to_value(version).unwrap();
+    let scope = snapshot.as_object_mut().unwrap();
+    scope.insert("scope_kind".to_owned(), json!("project"));
+    scope.insert("scope_id".to_owned(), json!(project));
+    let effective = json!({
+        "preferred_profile_ref":{
+            "profile_id":profile.configuration.profile_id,
+            "profile_version":profile.configuration.profile_version,
+            "digest":profile.configuration_digest
+        },
+        "required_capabilities":[],
+        "fallback_profiles":[],
+        "limits":snapshot.get("limits").unwrap(),
+        "role_model_policy":snapshot
+    });
+    (profile, effective)
+}
 
 pub(crate) struct Fixture {
     pub(crate) store: UnleashStore,
@@ -74,13 +152,11 @@ impl Fixture {
         };
         fixture.retain_object(&bytes, "workflow_version", owner, "content_hash");
         fixture.start_run();
-        if fixture.store.daemon_state().unwrap().schema_version >= 20 {
-            let limit = definition
-                .pointer("/budget/max_step_activations")
-                .and_then(Value::as_i64)
-                .unwrap();
-            fixture.seed_activation_budget(fixture.run, limit);
-        }
+        let limit = definition
+            .pointer("/budget/max_step_activations")
+            .and_then(Value::as_i64)
+            .unwrap();
+        fixture.seed_activation_budget(fixture.run, limit);
         fixture
     }
 
@@ -135,9 +211,16 @@ impl Fixture {
         agent: AgentId,
         assignment: Uuid,
     ) -> (CommandEnvelope, CallerAuthority) {
-        let bytes = br#"{"role":"fixture.developer","version":1}"#;
-        let role_content_hash = Sha256Digest::from_bytes(bytes);
-        self.retain_object(bytes, "registry_version", ROLE, "content_hash");
+        let role = fixture_role(
+            "fixture.developer",
+            "fixture-discovery",
+            "N",
+            self.project,
+            &self.principal,
+        );
+        let bytes = canonicalize_to_vec(&role).unwrap();
+        let role_content_hash = Sha256Digest::from_bytes(&bytes);
+        self.retain_object(&bytes, "registry_version", ROLE, "content_hash");
         let lineage = self.store.active_authority_generation().unwrap();
         let project = self.project;
         let principal = self.principal.clone();
@@ -234,7 +317,12 @@ impl Fixture {
         let (agent, session_id, trigger_event_id) = self.activate_with_assignee();
         let (context_plan, context) = initial_context_fixture(&self.store, &session_id, &[]);
         let manifest = context_plan.manifest_id.to_string();
-        let policy_hash = Sha256Digest::from_bytes(b"policy defined for the assignment fixture");
+        let caller = CallerAuthority {
+            actor_id: self.actor.clone(),
+            role: CallerRole::HumanOperator,
+        };
+        self.publish_model_fixture(&caller);
+        let (profile, policy) = fixture_model_policy(&self.store, self.project, MODEL_PROFILE);
         self.store
             .publish_initial_context(context_plan, &context, vec![])
             .unwrap();
@@ -250,8 +338,12 @@ impl Fixture {
             "role_version_id": ROLE,
             "workflow_version_id": VERSION,
             "contract_version_ids": [&self.plan.contract_version_id],
-            "requested_model_profile_version_id": "fixture-profile:v1",
-            "allowed_model_policy_hash": policy_hash,
+            "requested_model_profile_version_id": profile.profile_version_ref,
+            "requested_model_profile_digest": profile.configuration_digest,
+            "allowed_model_policy_hash": canonical_sha256(&policy).unwrap(),
+            "limits": policy.get("limits").unwrap(),
+            "role_model_policy": policy.get("role_model_policy").unwrap(),
+            "effective_model_policy": policy,
             "scope_id": self.plan.scope_id,
             "scope_revision": self.plan.scope_revision,
             "initial_context_manifest_id": manifest,
@@ -266,10 +358,6 @@ impl Fixture {
         envelope
             .payload
             .insert("agent_id".to_owned(), serde_json::to_value(agent).unwrap());
-        let caller = CallerAuthority {
-            actor_id: self.actor.clone(),
-            role: CallerRole::HumanOperator,
-        };
         let preparation = PreparedTaskAssignment {
             daemon_epoch: self.plan.daemon_epoch,
             assignment_id: ASSIGNMENT,
@@ -288,6 +376,76 @@ impl Fixture {
             )
             .unwrap();
         (envelope, caller, preparation)
+    }
+
+    fn publish_model_fixture(&self, caller: &CallerAuthority) {
+        let profile_wire = json!({
+            "provider_kind":"lmstudio","dialect":{"kind":"openai_chat_completions","version":1},
+            "endpoint":"http://127.0.0.1:9/v1","model":"assignment-fixture","locality":"local_only",
+            "server_management":"user_managed","auth":{"kind":"none"},"pricing":{"kind":"none_local"},
+            "limits":{"max_inflight":1,"connect_timeout_ms":2000,"queue_timeout_ms":1000,
+                "load_timeout_ms":180_000,"first_token_timeout_ms":60_000,"generation_timeout_ms":300_000},
+            "declared_capabilities":["text"]
+        });
+        let payload: SetProviderProfilePayload = serde_json::from_value(profile_wire.clone()).unwrap();
+        let configuration = ProviderProfileConfiguration {
+            schema_version: 1,
+            profile_id: MODEL_PROFILE,
+            profile_version: 1,
+            project_id: Some(self.project),
+            payload,
+            secret_binding: None,
+            catalog_binding: None,
+        };
+        let content = canonicalize_to_vec(&configuration).unwrap();
+        let digest = Sha256Digest::from_bytes(&content);
+        self.retain_object(&content, "f012_fixture", &MODEL_PROFILE.to_string(), "content");
+        let mut profile =
+            self.envelope(0x5020, MODEL_PROFILE, Revision::INITIAL, "SetProviderProfile");
+        profile.payload = serde_json::from_value(profile_wire).unwrap();
+        self.commit_fixture_command(
+            profile,
+            AggregateKind::ProviderProfile,
+            ReceiptState::Completed,
+            CommandMutation::SetProviderProfile {
+                caller: caller.clone(),
+                preparation: Box::new(ProviderProfilePreparation {
+                    configuration,
+                    content_object_hash: digest,
+                }),
+            },
+        );
+
+        let policy = json!({
+            "operation":"publish","policy_id":"policy.fixture",
+            "allowed_profiles":[{"profile_id":MODEL_PROFILE,"profile_version":1,"digest":digest}],
+            "allowed_capabilities":["text"],"fallback_profiles":[],
+            "limits":{"max_llm_calls":1,"max_output_tokens":128,"max_cost_microusd":1,
+                "max_duration_seconds":60}
+        });
+        let mut settings = self.envelope(
+            0x5021,
+            self.project.as_uuid(),
+            Revision::INITIAL,
+            "SetSettings",
+        );
+        settings.payload = serde_json::from_value(json!({
+            "scope_kind":"project","scope_id":self.project,"patch":{"model_policy_version":policy}
+        }))
+        .unwrap();
+        self.commit_fixture_command(
+            settings,
+            AggregateKind::Settings,
+            ReceiptState::Accepted,
+            CommandMutation::SetSettingsWithModelConfiguration {
+                scope_kind: SettingsScopeKind::Project,
+                scope_id: self.project.to_string(),
+                caller: caller.clone(),
+                patch: SettingsPatch::default(),
+                binding: None,
+                policy: Some(Box::new(serde_json::from_value(policy).unwrap())),
+            },
+        );
     }
 
     fn start_run(&self) {
@@ -368,8 +526,22 @@ impl Fixture {
         name: &str,
         mutation: CommandMutation,
     ) {
+        self.commit_fixture_command(
+            self.envelope(command, target, revision, name),
+            kind,
+            ReceiptState::Completed,
+            mutation,
+        );
+    }
+
+    fn commit_fixture_command(
+        &self,
+        mut envelope: CommandEnvelope,
+        kind: AggregateKind,
+        receipt_state: ReceiptState,
+        mutation: CommandMutation,
+    ) {
         let actor = self.actor.clone();
-        let mut envelope = self.envelope(command, target, revision, name);
         envelope.actor_ref = Some(actor.to_string());
         let outcome = self
             .store
@@ -378,7 +550,7 @@ impl Fixture {
                 envelope,
                 target_aggregate: kind,
                 operation_id: None,
-                receipt_state: ReceiptState::Completed,
+                receipt_state,
                 result_ref: None,
                 retention_days_override: None,
                 fence_assertion: None,

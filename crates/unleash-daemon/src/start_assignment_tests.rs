@@ -28,10 +28,7 @@ const MISSION: MissionId = MissionId::from_u128(0x5981);
 const PROFILE: Uuid = Uuid::from_u128(0x5982);
 const MANIFEST: Uuid = Uuid::from_u128(0x5983);
 
-const ROLE_WITH_POLICY: &str = "role.pinned-model-policy";
-const ROLE_WITH_POLICY_VERSION: &str = "role-pinned-model-policy-v1";
-
-fn seed(data: &Path, policy_id: Option<&str>) -> (CommandEnvelope, CallerAuthority) {
+fn seed(data: &Path) -> (CommandEnvelope, CallerAuthority) {
     let mut config = StoreConfig::new(data);
     config.owner_uid = effective_uid();
     current_boot_identity()
@@ -39,44 +36,8 @@ fn seed(data: &Path, policy_id: Option<&str>) -> (CommandEnvelope, CallerAuthori
         .as_str()
         .clone_into(&mut config.boot_identity);
     let actor = ActorId::new(format!("uid:{}", effective_uid())).unwrap();
-    let (fixture, mut command, caller) = workflow_run::prepare(
-        config,
-        actor,
-        unleash_domain::AgentLevel::N,
-        |workflow, _, _| {
-            if policy_id.is_some() {
-                *workflow.pointer_mut("/bindings/developer/role/id").unwrap() =
-                    json!(ROLE_WITH_POLICY);
-            }
-        },
-    );
-    if let Some(policy_id) = policy_id {
-        let scope = json!({"kind":"project", "owner_id":command.project_id.unwrap()});
-        let entry_skill = json!({"id":"skill.fixture", "version":1, "scope":scope});
-        let contract = json!({"id":"contract.fixture", "version":1, "scope":scope});
-        workflow_run::publish_fixture_version(
-            &fixture,
-            caller.actor_id.as_str(),
-            "role",
-            ROLE_WITH_POLICY,
-            ROLE_WITH_POLICY_VERSION,
-            &json!({
-                "schema_version":"unleash.role.v1",
-                "role_id":ROLE_WITH_POLICY,
-                "version":1,
-                "level":"N",
-                "scope":scope,
-                "entry_skill":entry_skill,
-                "skills":[entry_skill],
-                "contracts":[contract],
-                "model_policy":{
-                    "policy_ref":{"id":policy_id, "version":1},
-                    "required_capabilities":["text"],
-                    "fallback_allowed":false
-                }
-            }),
-        );
-    }
+    let (fixture, mut command, caller) =
+        workflow_run::prepare(config, actor, unleash_domain::AgentLevel::N, |_, _, _| {});
     let definition: String = fixture
         .store
         .read_snapshot(|db, _| {
@@ -182,10 +143,6 @@ struct Route {
 }
 
 async fn route() -> Route {
-    route_with_role_policy(None).await
-}
-
-async fn route_with_role_policy(policy_id: Option<&'static str>) -> Route {
     let data = unleash_testkit::local_test_dir("f003-bundle-data").unwrap();
     let rendezvous = unleash_testkit::local_test_dir("f003-bundle-rdv").unwrap();
     std::fs::set_permissions(rendezvous.path(), PermissionsExt::from_mode(0o700)).unwrap();
@@ -195,7 +152,7 @@ async fn route_with_role_policy(policy_id: Option<&'static str>) -> Route {
         ..DaemonConfig::default()
     };
     let seed_dir = data.path().to_owned();
-    let (mut create, caller) = tokio::task::spawn_blocking(move || seed(&seed_dir, policy_id))
+    let (mut create, caller) = tokio::task::spawn_blocking(move || seed(&seed_dir))
         .await
         .unwrap();
     let (daemon, mut client) = start(config.clone()).await;
@@ -294,13 +251,12 @@ fn publish_bundle(
 ) -> Result<Sha256Digest, StoreError> {
     let facts = facts(store, &assign);
     let daemon = store.daemon_state()?;
-    let profile = store
-        .resolve_provider_profile_snapshot(PROFILE, 1)?
-        .value
-        .unwrap();
+    let (profile, policy) = workflow_run::workflow_task::fixture_model_policy(
+        store,
+        assign.project_id.unwrap(),
+        PROFILE,
+    );
     let profile_digest = profile.configuration_digest;
-    let policy =
-        json!({"model_policy":"allowed_bounded","locality":"local_only","fallback_allowed":false});
     let context = json!({
         "schema_version":1,"session_id":facts.session,"base_session_revision":0,
         "parent_manifest_id":null,"entries":[],"trigger_event_id":facts.trigger,
@@ -327,6 +283,9 @@ fn publish_bundle(
         "requested_model_profile_version_id":profile.profile_version_ref,
         "requested_model_profile_digest":presented_digest,
         "allowed_model_policy_hash":canonical_sha256(&policy)?,
+        "limits":policy.get("limits").unwrap(),
+        "role_model_policy":policy.get("role_model_policy").unwrap(),
+        "effective_model_policy":policy,
         "scope_id":facts.scope,"scope_revision":1,"initial_context_manifest_id":MANIFEST,
     });
     store.publish_effective_task_bundle(
@@ -859,6 +818,7 @@ async fn user_preferences_resolve_exact_skill_and_profile_namespaces_independent
 #[tokio::test]
 async fn queues_the_first_task_from_start_run_and_recovers_its_receipt() {
     let mut route = route().await;
+    configure_assignment_policy(&mut route).await;
     let hash = publish(&route, true).await.unwrap();
     configure_profile(&mut route.client, &route.assign, PROFILE, 1).await;
     let receipt = route.client.send_command(&route.assign).await.unwrap();
@@ -1062,7 +1022,8 @@ fn admit_with_test_observation(
 // T-F003-002 — Refus d'une empreinte divergente pour le profil exact.
 #[tokio::test]
 async fn refuses_a_bundle_profile_digest_that_differs_from_its_configured_version() {
-    let route = route().await;
+    let mut route = route().await;
+    configure_assignment_policy(&mut route).await;
     let result = publish(&route, false).await;
     assert!(
         matches!(result, Err(StoreError::EvidenceUnavailable(message))
@@ -1117,10 +1078,7 @@ async fn queued_assignment_candidate(route: &Route, id: InvocationId) -> bool {
     .unwrap()
 }
 
-// T-F012-002 — Une version révoquée est exclue des candidats même après mise en file.
-#[tokio::test]
-async fn revoked_role_policy_version_excludes_its_queued_invocation() {
-    let mut route = route_with_role_policy(Some("policy.fixture")).await;
+async fn configure_assignment_policy(route: &mut Route) {
     let project = route.assign.project_id.unwrap();
     let profile = configured_profile_reference(&mut route.client, &route.assign, PROFILE).await;
     let scope = json!({"kind":"project","owner_id":project});
@@ -1143,6 +1101,15 @@ async fn revoked_role_policy_version_excludes_its_queued_invocation() {
     let publication = route.client.send_command(&configure).await.unwrap();
     assert_eq!(publication.state, ReceiptState::Accepted);
     assert_eq!(publication.new_revision, Revision::new(1));
+}
+
+
+// T-F012-002 — Une version révoquée est exclue des candidats même après mise en file.
+#[tokio::test]
+async fn revoked_role_policy_version_excludes_its_queued_invocation() {
+    let mut route = route().await;
+    configure_assignment_policy(&mut route).await;
+    let project = route.assign.project_id.unwrap();
 
     let receipt = route
         .client
