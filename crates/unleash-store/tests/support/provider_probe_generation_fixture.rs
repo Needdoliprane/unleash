@@ -1,4 +1,6 @@
 //! Shared synthetic `SQLite` fixtures for managed generation.
+//! Includée par `#[path]` à plusieurs profondeurs de module et dans deux crates :
+//! ses éléments sont `pub(crate)` dans chaque cible de test qui les compile.
 
 use super::fixture_store;
 use fixture_store::{
@@ -25,10 +27,10 @@ use unleash_protocol::{
 use unleash_testkit::{ManualClock, local_test_dir};
 use uuid::Uuid;
 
-pub(super) const PROFILE: Uuid = Uuid::from_u128(0xf012);
-pub(super) const OBSERVER: &str = "system:provider-generation-placement";
+pub(crate) const PROFILE: Uuid = Uuid::from_u128(0xf012);
+pub(crate) const OBSERVER: &str = "system:provider-generation-placement";
 
-pub(super) fn publish(store: &UnleashStore, value: &impl serde::Serialize) -> Sha256Digest {
+pub(crate) fn publish(store: &UnleashStore, value: &impl serde::Serialize) -> Sha256Digest {
     let bytes = canonicalize_to_vec(value).unwrap();
     let hash = Sha256Digest::from_bytes(&bytes);
     let handle = store
@@ -54,7 +56,7 @@ pub(super) fn publish(store: &UnleashStore, value: &impl serde::Serialize) -> Sh
     hash
 }
 
-pub(super) fn actor() -> ActorId {
+pub(crate) fn actor() -> ActorId {
     ActorId::new("user:profile").unwrap()
 }
 
@@ -62,7 +64,7 @@ fn payload(model: &str) -> SetProviderProfilePayload {
     serde_json::from_value(json!({"provider_kind":"lmstudio","dialect":{"kind":"openai_chat_completions","version":1},"endpoint":"http://127.0.0.1:1234/v1","model":model,"locality":"local_only","server_management":"user_managed","auth":{"kind":"none"},"limits":{"max_inflight":1,"connect_timeout_ms":2000,"queue_timeout_ms":1000,"load_timeout_ms":180_000,"first_token_timeout_ms":60_000,"generation_timeout_ms":300_000},"declared_capabilities":["text"],"pricing":{"kind":"none_local"}})).unwrap()
 }
 
-pub(super) fn prepare(
+pub(crate) fn prepare(
     store: &UnleashStore,
     version: u64,
     project: Option<ProjectId>,
@@ -84,7 +86,7 @@ pub(super) fn prepare(
     }
 }
 
-pub(super) fn request(
+pub(crate) fn request(
     store: &UnleashStore,
     preparation: ProviderProfilePreparation,
     id: u128,
@@ -100,7 +102,7 @@ pub(super) fn request(
     )
 }
 
-pub(super) fn profile_request(
+pub(crate) fn profile_request(
     store: &UnleashStore,
     preparation: ProviderProfilePreparation,
     caller: CallerAuthority,
@@ -141,7 +143,7 @@ pub(super) fn profile_request(
     }
 }
 
-pub(super) fn generation_envelope(
+pub(crate) fn generation_envelope(
     store: &UnleashStore,
     caller: &CallerAuthority,
     probe: ProviderProbeId,
@@ -166,7 +168,7 @@ pub(super) fn generation_envelope(
     }
 }
 
-pub(super) fn probe_command(
+pub(crate) fn probe_command(
     store: &UnleashStore,
     reference: &str,
     requested_id: &str,
@@ -217,7 +219,7 @@ pub(super) fn probe_command(
     command
 }
 
-pub(super) fn generation_permission(
+pub(crate) fn generation_permission(
     store: &UnleashStore,
     caller: &CallerAuthority,
 ) -> unleash_domain::ReceiptId {
@@ -237,7 +239,7 @@ pub(super) fn generation_permission(
     generation_policy(store, caller, grant, 604, Revision::INITIAL)
 }
 
-pub(super) fn generation_policy(
+pub(crate) fn generation_policy(
     store: &UnleashStore,
     caller: &CallerAuthority,
     grant: fixture_store::ProviderProbeMandateChange,
@@ -247,7 +249,7 @@ pub(super) fn generation_policy(
     scoped_generation_policy(store, caller, None, grant, id, expected)
 }
 
-pub(super) fn scoped_generation_policy(
+pub(crate) fn scoped_generation_policy(
     store: &UnleashStore,
     caller: &CallerAuthority,
     project: Option<ProjectId>,
@@ -314,7 +316,7 @@ pub(super) fn scoped_generation_policy(
         .receipt_id
 }
 
-pub(super) fn initialize_pool(store: &UnleashStore, caller: &CallerAuthority) -> PoolId {
+pub(crate) fn initialize_pool(store: &UnleashStore, caller: &CallerAuthority) -> PoolId {
     let execution_pool = ExecutionPoolSettings::default();
     let authority = store.active_authority_generation().unwrap();
     store.commit_command(CommitCommandRequest {
@@ -346,7 +348,7 @@ pub(super) fn initialize_pool(store: &UnleashStore, caller: &CallerAuthority) ->
     store.global_execution_pool_id().unwrap()
 }
 
-pub(super) fn first_phase(
+pub(crate) fn first_phase(
     record: &PreparedProviderProbe,
     isolation: PolicyIsolationMode,
 ) -> Result<BrokerPhaseRequest, StoreError> {
@@ -393,7 +395,7 @@ pub(super) fn first_phase(
     })
 }
 
-pub(super) fn setup(
+pub(crate) fn setup(
     dialect: ProviderDialectKind,
 ) -> (
     UnleashStore,
@@ -406,7 +408,7 @@ pub(super) fn setup(
     setup_with(dialect, |_| {})
 }
 
-pub(super) fn setup_with(
+pub(crate) fn setup_with(
     dialect: ProviderDialectKind,
     adapt: impl FnOnce(&mut StoreConfig),
 ) -> (
@@ -437,7 +439,7 @@ pub(super) fn setup_with(
     (store, directory, clock, caller, pool, mandate)
 }
 
-pub(super) fn managed_profile(
+pub(crate) fn managed_profile(
     store: &UnleashStore,
     profile_id: Uuid,
     project: Option<ProjectId>,
@@ -471,7 +473,7 @@ pub(super) fn managed_profile(
     }
 }
 
-pub(super) fn prepare_probe(
+pub(crate) fn prepare_probe(
     store: &UnleashStore,
     caller: &CallerAuthority,
     mandate: unleash_domain::ReceiptId,
@@ -490,7 +492,7 @@ pub(super) fn prepare_probe(
     (envelope, record)
 }
 
-pub(super) fn local_generation_envelope(
+pub(crate) fn local_generation_envelope(
     store: &UnleashStore,
     caller: &CallerAuthority,
     probe: ProviderProbeId,
@@ -509,7 +511,7 @@ pub(super) fn local_generation_envelope(
     generation_envelope(store, caller, probe, None, &payload)
 }
 
-pub(super) fn generation_placement_observation(
+pub(crate) fn generation_placement_observation(
     store: &UnleashStore,
     record: &PreparedProviderProbe,
 ) -> Value {
@@ -544,7 +546,7 @@ pub(super) fn generation_placement_observation(
     })
 }
 
-pub(super) fn publish_generation_placement(
+pub(crate) fn publish_generation_placement(
     store: &UnleashStore,
     fact: &Value,
 ) -> PublishedObjectReference {
@@ -575,7 +577,7 @@ pub(super) fn publish_generation_placement(
         .unwrap()
 }
 
-pub(super) fn admit(unit: AdmissionUnit) -> AdmissionDecision {
+pub(crate) fn admit(unit: AdmissionUnit) -> AdmissionDecision {
     AdmissionDecision::Admit {
         unit,
         deficit_deltas: BTreeMap::from([(None, 0)]),
@@ -584,7 +586,7 @@ pub(super) fn admit(unit: AdmissionUnit) -> AdmissionDecision {
     }
 }
 
-pub(super) fn recorded_service(
+pub(crate) fn recorded_service(
     store: &UnleashStore,
     caller: &CallerAuthority,
     template: &CommandEnvelope,
@@ -684,7 +686,7 @@ pub(super) fn recorded_service(
     })
 }
 
-pub(super) fn fixture_service_attestation(
+pub(crate) fn fixture_service_attestation(
     store: &UnleashStore,
     context: &fixture_store::ProviderServiceLaunchContext,
 ) -> Result<fixture_store::ProviderServiceLaunchAttestation, StoreError> {
@@ -717,7 +719,7 @@ pub(super) fn fixture_service_attestation(
     })
 }
 
-pub(super) fn authorize_generation_dispatch(
+pub(crate) fn authorize_generation_dispatch(
     store: &UnleashStore,
     probe: &PreparedProviderProbe,
 ) -> Result<BrokerPhaseRequest, Box<dyn std::error::Error>> {
@@ -774,7 +776,7 @@ pub(super) fn authorize_generation_dispatch(
     })
 }
 
-pub(super) fn admit_generation_fixture(
+pub(crate) fn admit_generation_fixture(
     store: &UnleashStore,
     caller: &CallerAuthority,
     mandate: unleash_domain::ReceiptId,
