@@ -1393,9 +1393,9 @@ async fn handle_command_frame(
     let starts_generation = cmd.command_type == "TestProviderProfile"
         && cmd.payload.get("phase").and_then(Value::as_str) == Some("generation_probe")
         && receipt.state == ReceiptState::Accepted;
-    let observes_assignment = newly_committed
-        && cmd.command_type == "AssignTask"
-        && receipt.state == ReceiptState::Accepted;
+    // A replay can renew an expired or interrupted observation of the same queued invocation.
+    let observes_assignment =
+        cmd.command_type == "AssignTask" && receipt.state == ReceiptState::Accepted;
     let _background_reply_permit = if starts_generation || observes_assignment {
         let permit = Arc::new(in_flight_permit);
         if starts_generation {

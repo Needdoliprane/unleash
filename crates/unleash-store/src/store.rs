@@ -1276,35 +1276,6 @@ impl UnleashStore {
 
     /// Engage une décision d'admission et restitue son résultat de politique.
     ///
-    /// La closure travaille sur le snapshot relu sous le writer, sans I/O et sans
-    /// rappel au Store. Le rapport n'est rendu qu'en cas de succès du writer.
-    /// Les deux entrées automatiques passent par [`Self::commit_scheduled_execution_admission`].
-    ///
-    /// # Errors
-    ///
-    /// Refuse un snapshot périmé, une précondition absente, un fence ou des deltas invalides.
-    pub fn commit_execution_admission_with_report<F, R>(
-        &self,
-        pool_id: PoolId,
-        source_revision: crate::AdmissionSnapshotToken,
-        decide: F,
-    ) -> Result<(crate::AdmissionOutcome, R), StoreError>
-    where
-        F: FnOnce(
-                &crate::ExecutionAdmissionSnapshot,
-            ) -> Result<(crate::AdmissionDecision, R), StoreError>
-            + Send
-            + 'static,
-        R: Send + 'static,
-    {
-        let config = self.config.clone();
-        self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
-            crate::admission::commit(tx, &config, now, pool_id, source_revision, decide)
-        })
-    }
-
-    /// Engage la décision du scheduler sur le snapshot relu dans le writer.
-    ///
     /// Toute invocation issue d'une affectation doit porter l'inventaire exact
     /// de ses effets budgétés avant l'acquisition du bail. Le lecteur prépare
     /// les observations d'inventaire. Le writer vérifie leur rattachement au
@@ -1315,7 +1286,7 @@ impl UnleashStore {
     ///
     /// Refuse les préconditions du port de proposition et une preuve d'effets
     /// absente, périmée ou divergente pour une invocation affectée.
-    pub fn commit_scheduled_execution_admission<F, R>(
+    pub fn commit_execution_admission_with_report<F, R>(
         &self,
         pool_id: PoolId,
         source_revision: crate::AdmissionSnapshotToken,
@@ -1338,13 +1309,13 @@ impl UnleashStore {
         })?;
         let config = self.config.clone();
         self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
-            crate::admission::commit_with_budget_policy(
+            crate::admission::commit(
                 tx,
                 &config,
                 now,
                 pool_id,
                 source_revision,
-                Some(&inventories),
+                &inventories,
                 decide,
             )
         })

@@ -840,21 +840,7 @@ pub(crate) fn commit<F, R>(
     now: TimestampMs,
     pool_id: PoolId,
     expected: AdmissionSnapshotToken,
-    decide: F,
-) -> Result<(AdmissionOutcome, R), StoreError>
-where
-    F: FnOnce(&ExecutionAdmissionSnapshot) -> Result<(AdmissionDecision, R), StoreError>,
-{
-    commit_with_budget_policy(tx, config, now, pool_id, expected, None, decide)
-}
-
-pub(crate) fn commit_with_budget_policy<F, R>(
-    tx: &Transaction<'_>,
-    config: &StoreConfig,
-    now: TimestampMs,
-    pool_id: PoolId,
-    expected: AdmissionSnapshotToken,
-    scheduled_inventories: Option<&ScheduledAssignmentInventories>,
+    inventories: &ScheduledAssignmentInventories,
     decide: F,
 ) -> Result<(AdmissionOutcome, R), StoreError>
 where
@@ -869,13 +855,14 @@ where
             command_id: None,
         });
     }
+    let all_lack_inventory = inventories.apply(tx, &daemon, now, &mut snapshot)?;
     commit_selection(
         tx,
         config,
         now,
         &daemon,
-        &mut snapshot,
-        scheduled_inventories,
+        &snapshot,
+        all_lack_inventory,
         decide,
     )
 }
@@ -916,8 +903,16 @@ where
     }
     snapshot.token.observations = observation_revision(tx)?;
     // Peer assignments participate only with their verified inventory. This executor owns the probe.
-    inventories.apply(tx, &daemon, now, &mut snapshot)?;
-    commit_selection(tx, config, now, &daemon, &mut snapshot, None, decide)
+    let all_lack_inventory = inventories.apply(tx, &daemon, now, &mut snapshot)?;
+    commit_selection(
+        tx,
+        config,
+        now,
+        &daemon,
+        &snapshot,
+        all_lack_inventory,
+        decide,
+    )
 }
 
 fn admission_authority(
@@ -951,8 +946,8 @@ fn commit_selection<F, R>(
     config: &StoreConfig,
     now: TimestampMs,
     daemon: &DaemonStateRow,
-    snapshot: &mut ExecutionAdmissionSnapshot,
-    scheduled_inventories: Option<&ScheduledAssignmentInventories>,
+    snapshot: &ExecutionAdmissionSnapshot,
+    all_lack_inventory: bool,
     decide: F,
 ) -> Result<(AdmissionOutcome, R), StoreError>
 where
@@ -960,10 +955,6 @@ where
 {
     let expected = snapshot.token;
     let pool_id = snapshot.pool.pool_id;
-    let all_lack_inventory = match scheduled_inventories {
-        Some(inventories) => inventories.apply(tx, daemon, now, snapshot)?,
-        None => false,
-    };
     let (decision, report) = decide(snapshot)?;
     let decided_at = config.clock.now_ms();
     if decided_at < now
@@ -998,8 +989,7 @@ where
         .ok_or_else(|| invalid("unité absente de la file courante"))?;
     let assigned_invocation = match unit {
         AdmissionUnit::Invocation(invocation)
-            if scheduled_inventories.is_some()
-                && invocation_eligibility::is_task_assignment(tx, invocation)? =>
+            if invocation_eligibility::is_task_assignment(tx, invocation)? =>
         {
             Some(invocation)
         }

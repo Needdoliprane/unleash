@@ -80,6 +80,13 @@ struct EffectDocuments {
     contract: Sha256Digest,
 }
 
+struct RetainedEffectDocuments {
+    hashes: EffectDocuments,
+    role_version: String,
+    skill_version: String,
+    contract_version: String,
+}
+
 struct VerifiedAssignment {
     pins: AssignmentPins,
     bundle: Value,
@@ -114,12 +121,18 @@ impl UnleashStore {
             invocation,
             initial.effects.as_ref(),
         ))?;
+        let object_hash = Sha256Digest::from_bytes(&bytes);
+        if let Some(evidence) = self.read_snapshot(|conn, _| {
+            initial.current_observation(conn, self.config(), invocation, object_hash)
+        })? {
+            return Ok(Some(evidence));
+        }
         let config = self.config().clone();
         let evidence_id = config.id_generator.new_uuid();
         let byte_length = u64::try_from(bytes.len())
             .map_err(|_| super::invalid("observation eligibility object is too large"))?;
         let prepared = self.prepare_object(PrepareObjectRequest {
-            object_hash: Sha256Digest::from_bytes(&bytes),
+            object_hash,
             byte_length,
             media_type: "application/json".to_owned(),
             owner_kind: "evidence".to_owned(),
@@ -365,7 +378,8 @@ fn read_assignment(
         }
         let effects = pins
             .effects
-            .documents(conn, config, &pins.project_id, &bundle)?;
+            .documents(conn, config, &pins.project_id, &bundle)?
+            .map(|documents| documents.hashes);
         let window_ms = integer(limits.max_duration_seconds.min(MAX_OBSERVATION_SECONDS))? * 1000;
         Ok(Some(VerifiedAssignment {
             pins,
@@ -412,7 +426,7 @@ impl EffectTarget {
         config: &StoreConfig,
         project: &str,
         bundle: &Value,
-    ) -> Result<Option<EffectDocuments>, StoreError> {
+    ) -> Result<Option<RetainedEffectDocuments>, StoreError> {
         if bundle.get("role_version_id").and_then(Value::as_str)
             != Some(self.role_version_id.as_str())
             || bundle.get("contract_version_ids") != Some(&json!([self.contract_version_id]))
@@ -488,12 +502,43 @@ impl EffectTarget {
         {
             return Ok(None);
         }
-        Ok(Some(EffectDocuments {
-            run_plan: plan_hash,
-            role: role.digest,
-            skill: skill.digest,
-            contract: profile.digest,
+        Ok(Some(RetainedEffectDocuments {
+            hashes: EffectDocuments {
+                run_plan: plan_hash,
+                role: role.digest,
+                skill: skill.digest,
+                contract: profile.digest,
+            },
+            role_version: role.id,
+            skill_version: skill.id,
+            contract_version: profile.id,
         }))
+    }
+
+    fn retains_documents(
+        &self,
+        conn: &Connection,
+        project: &str,
+        documents: &RetainedEffectDocuments,
+    ) -> Result<bool, StoreError> {
+        let hashes = &documents.hashes;
+        if available_artifact(require_run_manifest(conn, &self.run_id, hashes.run_plan))?.is_none()
+            || !self.retains_role(conn, hashes.role)?
+        {
+            return Ok(false);
+        }
+        for (kind, version, hash) in [
+            ("role", &documents.role_version, hashes.role),
+            ("skill", &documents.skill_version, hashes.skill),
+            ("contract", &documents.contract_version, hashes.contract),
+        ] {
+            if !registry_pin(conn, (kind, project), RegistryLookup::Version(version))?
+                .is_some_and(|pin| pin.digest == hash)
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     fn retains_role(&self, conn: &Connection, digest: Sha256Digest) -> Result<bool, StoreError> {
@@ -508,6 +553,7 @@ impl EffectTarget {
 }
 
 struct RegistryPin {
+    id: String,
     entry_id: String,
     version: i64,
     digest: Sha256Digest,
@@ -525,6 +571,23 @@ fn registry_document(
     (kind, project): (&str, &str),
     lookup: RegistryLookup<'_>,
 ) -> Result<Option<(RegistryPin, Value)>, StoreError> {
+    let Some(pin) = registry_pin(conn, (kind, project), lookup)? else {
+        return Ok(None);
+    };
+    if manifest.get(pin.id.as_str()) != Some(&pin.digest) {
+        return Ok(None);
+    }
+    let Some(document) = inventory_document(conn, config, pin.digest)? else {
+        return Ok(None);
+    };
+    Ok(Some((pin, document)))
+}
+
+fn registry_pin(
+    conn: &Connection,
+    (kind, project): (&str, &str),
+    lookup: RegistryLookup<'_>,
+) -> Result<Option<RegistryPin>, StoreError> {
     let (id, entry, version) = match lookup {
         RegistryLookup::Version(id) => (Some(id), None, None),
         RegistryLookup::Reference(reference) => {
@@ -536,6 +599,7 @@ fn registry_document(
             "SELECT v.registry_version_id,v.entry_id,v.version,v.content_hash
                FROM registry_versions v
                JOIN registry_entries e USING(entry_kind,scope_kind,scope_owner_key,entry_id)
+               JOIN object_records o ON o.object_hash=v.content_hash AND o.state='live'
               WHERE v.entry_kind=?1 AND v.scope_kind='project' AND v.scope_owner_key=?2
                 AND v.schema_version=1 AND v.publication_state IN ('published','deprecated')
                 AND e.state='active'
@@ -555,20 +619,12 @@ fn registry_document(
     let Ok(digest) = digest.parse() else {
         return Ok(None);
     };
-    if manifest.get(id.as_str()) != Some(&digest) {
-        return Ok(None);
-    }
-    let Some(document) = inventory_document(conn, config, digest)? else {
-        return Ok(None);
-    };
-    Ok(Some((
-        RegistryPin {
-            entry_id,
-            version,
-            digest,
-        },
-        document,
-    )))
+    Ok(Some(RegistryPin {
+        id,
+        entry_id,
+        version,
+        digest,
+    }))
 }
 
 fn project_reference(document: &Value, project: &str) -> Option<VersionRef> {
@@ -803,6 +859,7 @@ fn retained_observation_digest(
             "SELECT e.object_hash FROM evidence e
                JOIN principals p ON p.principal_id=e.producer_id AND p.state='active'
                     AND p.principal_kind IN ('service','system')
+               JOIN object_records o ON o.object_hash=e.object_hash AND o.state='live'
                JOIN object_references r ON r.object_hash=e.object_hash AND r.owner_kind='evidence'
                     AND r.owner_id=e.evidence_id AND r.source_field='object_hash' AND r.state='live'
               WHERE e.evidence_id=?1 AND e.producer_id=?2 AND e.snapshot_ref=?3
@@ -820,8 +877,10 @@ fn retained_observation_digest(
 
 struct PreparedInventory {
     evidence: Uuid,
-    digest: Option<Sha256Digest>,
-    run_manifest: Option<(RunId, Sha256Digest)>,
+    digest: Sha256Digest,
+    target: EffectTarget,
+    project: String,
+    documents: RetainedEffectDocuments,
 }
 
 /// Inventory declarations read from the retained observations of a scheduling turn.
@@ -831,7 +890,7 @@ pub(crate) struct ScheduledAssignmentInventories {
     pub(super) public_source: Revision,
     public_observations: Revision,
     prepared_at: TimestampMs,
-    observations: BTreeMap<InvocationId, PreparedInventory>,
+    observations: BTreeMap<InvocationId, Option<PreparedInventory>>,
 }
 
 fn require_public_revisions(
@@ -851,8 +910,7 @@ fn require_public_revisions(
 }
 
 impl ScheduledAssignmentInventories {
-    /// Read one retained observation per observed assignment. The complete effect
-    /// documents are checked only for the winner, immediately before its lease.
+    /// Read and verify the retained observations and their current effect documents.
     pub(crate) fn prepare(
         conn: &Connection,
         config: &StoreConfig,
@@ -908,19 +966,13 @@ impl ScheduledAssignmentInventories {
             let Some(current) = current_eligibility(conn, &binding, now)? else {
                 continue;
             };
-            let digest = retained_observation_digest(conn, current.evidence, &binding)?;
-            let run_manifest = match digest {
-                Some(hash) => observed_run_manifest(conn, config, daemon, invocation, hash)?,
+            let inventory = match retained_observation_digest(conn, current.evidence, &binding)? {
+                Some(hash) => {
+                    observed_inventory(conn, config, daemon, invocation, current.evidence, hash)?
+                }
                 None => None,
             };
-            inventories.insert(
-                invocation,
-                PreparedInventory {
-                    evidence: current.evidence,
-                    digest,
-                    run_manifest,
-                },
-            );
+            inventories.insert(invocation, inventory);
         }
         Ok(Self {
             authority_generation: daemon.authority_generation,
@@ -976,18 +1028,19 @@ impl ScheduledAssignmentInventories {
             let Some(prepared) = self.observations.get(&invocation) else {
                 continue;
             };
-            let binding = eligibility_binding(
-                candidate.unit,
-                candidate.revision,
-                daemon,
-                self.public_source,
-            );
-            let digest = retained_observation_digest(tx, evidence, &binding)?;
-            if prepared.evidence != evidence || prepared.digest != digest {
-                return Err(unavailable_inventory());
-            }
-            if let Some((run, hash)) = prepared.run_manifest
-                && available_artifact(require_run_manifest(tx, &run.to_string(), hash))?.is_some()
+            if let Some(inventory) = prepared
+                && inventory.evidence == evidence
+                && retained_observation_digest(
+                    tx,
+                    evidence,
+                    &eligibility_binding(
+                        candidate.unit,
+                        candidate.revision,
+                        daemon,
+                        self.public_source,
+                    ),
+                )? == Some(inventory.digest)
+                && inventory.target.retains_documents(tx, &inventory.project, &inventory.documents)?
             {
                 continue;
             }
@@ -1003,13 +1056,14 @@ impl ScheduledAssignmentInventories {
     }
 }
 
-fn observed_run_manifest(
+fn observed_inventory(
     conn: &Connection,
     config: &StoreConfig,
     daemon: &DaemonStateRow,
     invocation: InvocationId,
+    evidence: Uuid,
     digest: Sha256Digest,
-) -> Result<Option<(RunId, Sha256Digest)>, StoreError> {
+) -> Result<Option<PreparedInventory>, StoreError> {
     let Some(document) = inventory_document(conn, config, digest)? else {
         return Ok(None);
     };
@@ -1027,11 +1081,22 @@ fn observed_run_manifest(
         invocation,
         Some(&effects),
     );
-    if document != expected || pins.effects.plan_hash.parse().ok() != Some(effects.run_plan) {
+    if document != expected {
         return Ok(None);
     }
-    let run = pins.effects.run_id.parse().ok();
-    Ok(run.map(|run| (run, effects.run_plan)))
+    let Some(bundle) = inventory_document(conn, config, pins.bundle_hash.parse()?)? else {
+        return Ok(None);
+    };
+    let Some(documents) = pins.effects.documents(conn, config, &pins.project_id, &bundle)? else {
+        return Ok(None);
+    };
+    Ok((documents.hashes == effects).then_some(PreparedInventory {
+        evidence,
+        digest,
+        target: pins.effects,
+        project: pins.project_id,
+        documents,
+    }))
 }
 
 pub(super) fn require_budget_evidence(
@@ -1069,7 +1134,7 @@ pub(super) fn require_budget_evidence(
     let expected = pins.observation(
         (daemon.authority_generation, daemon.daemon_epoch),
         invocation,
-        Some(&effects),
+        Some(&effects.hashes),
     );
     if observation != expected {
         return Err(unavailable_inventory());
@@ -1102,6 +1167,39 @@ fn retained_profile_is_local(
 }
 
 impl VerifiedAssignment {
+    fn current_observation(
+        &self,
+        conn: &Connection,
+        config: &StoreConfig,
+        invocation: InvocationId,
+        digest: Sha256Digest,
+    ) -> Result<Option<Uuid>, StoreError> {
+        let daemon = read_daemon_state_conn(conn)?;
+        let now = config.clock.now_ms();
+        if daemon.authority_generation != self.authority
+            || daemon.daemon_epoch != self.epoch
+            || revision(conn)? != self.source_revision
+            || now < self.observed_at
+            || now >= self.valid_until
+        {
+            return Ok(None);
+        }
+        let binding = eligibility_binding(
+            AdmissionUnit::Invocation(invocation),
+            Revision::new(unsigned(self.pins.unit_revision)?),
+            &daemon,
+            self.source_revision,
+        );
+        let Some(current) = current_eligibility(conn, &binding, now)? else {
+            return Ok(None);
+        };
+        let retained = retained_observation_digest(conn, current.evidence, &binding)?;
+        if retained != Some(digest) || inventory_document(conn, config, digest)?.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(current.evidence))
+    }
+
     fn publish(
         &self,
         tx: &Transaction<'_>,
@@ -1130,6 +1228,7 @@ impl VerifiedAssignment {
                     .pins
                     .effects
                     .documents(tx, config, &self.pins.project_id, &self.bundle)?
+                    .map(|documents| documents.hashes)
                     .as_ref()
                     != Some(effects)
                 || available_artifact(read_prepared_evidence_bytes_bounded(
