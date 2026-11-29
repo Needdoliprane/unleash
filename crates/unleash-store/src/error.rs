@@ -286,6 +286,10 @@ pub enum StoreError {
         supported_max: i64,
     },
 
+    /// Format ou catalogue `SQLite` différent du schéma livré.
+    #[error("Schéma SQLite incompatible : {0}")]
+    SqliteSchemaMismatch(&'static str),
+
     /// Migration interrompue détectée dans `schema_migrations`.
     #[error("Migration v{version} interrompue : {detail}")]
     MigrationInterrupted {
@@ -409,6 +413,7 @@ impl StoreError {
             | Self::StorageCorrupt(_)
             | Self::InvariantViolation(_)
             | Self::UnsupportedSchemaVersion { .. }
+            | Self::SqliteSchemaMismatch(_)
             | Self::MigrationInterrupted { .. }
             | Self::MigrationChecksumMismatch { .. }
             | Self::Io(_)
@@ -499,6 +504,7 @@ impl StoreError {
             Self::StorageCorrupt(_) => Some(ReasonCode::StorageCorrupt),
             Self::InvariantViolation(_)
             | Self::UnsupportedSchemaVersion { .. }
+            | Self::SqliteSchemaMismatch(_)
             | Self::MigrationInterrupted { .. }
             | Self::MigrationChecksumMismatch { .. } => Some(ReasonCode::InvariantViolation),
             Self::StaleAuthorityGeneration { .. } => Some(ReasonCode::StaleAuthorityGeneration),

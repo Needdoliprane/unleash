@@ -29,10 +29,10 @@ use unleash_protocol::{
     },
 };
 use unleash_store::{
-    AggregateKind, BackupRetentionTier, CallerAuthority, CommandMutation, CommitCommandRequest,
-    CommitOutcome, CutpointObserver, EventAppendSpec, PrepareBackupRequest, PrepareObjectRequest,
-    PreparedObjectHandle, ReadEventsOutcome, ReceiptInspectionOutcome, StoreConfig, StoreCutpoint,
-    StoreError, UnleashStore, WriteCriticality,
+    AggregateKind, CallerAuthority, CommandMutation, CommitCommandRequest, CommitOutcome,
+    CutpointObserver, EventAppendSpec, PrepareObjectRequest, PreparedObjectHandle,
+    ReadEventsOutcome, ReceiptInspectionOutcome, StoreConfig, StoreCutpoint, StoreError,
+    UnleashStore, WriteCriticality,
 };
 use unleash_testkit::local_test_dir;
 
@@ -731,65 +731,48 @@ fn t_f006_010_draft_is_hidden_outside_its_project_and_refuses_bad_creations() {
     store.shutdown().unwrap();
 }
 
-// T-F006-010 / AC-F006-010 / REQ-COMP-010 : la montée de version sert les brouillons d'une base existante.
+// T-F006-010 / AC-F006-010 / REQ-COMP-010 : un projet réouvert sert ses brouillons.
 #[test]
-fn t_f006_010_migration_v021_to_v023_keeps_the_base_and_serves_the_drafts() {
-    let dir = local_test_dir("f006-draft-v021").unwrap();
-    let mut previous = StoreConfig::new(dir.path());
-    previous.max_supported_schema_version = 21;
-    let store = UnleashStore::open(previous).unwrap();
+fn t_f006_010_reopens_the_project_and_reloads_the_durable_draft() {
+    let dir = local_test_dir("f006-draft-reopened-project").unwrap();
+    let store = UnleashStore::open(StoreConfig::new(dir.path())).unwrap();
     create_project(&store, PROJECT, 0x6640);
     let project_before = store.get_project_snapshot(PROJECT).unwrap().value;
-    let backup = store
-        .prepare_backup(PrepareBackupRequest {
-            destination_dir: dir.path().join("v021-backup"),
-            retention_tier: BackupRetentionTier::Manual,
-            coverage: "db_and_objects".to_owned(),
-        })
-        .unwrap();
-    store.shutdown().unwrap();
-
-    let mut next = StoreConfig::new(dir.path());
-    next.max_supported_schema_version = 23;
-    assert!(matches!(
-        UnleashStore::open(next.clone()),
-        Err(StoreError::MigrationBackupRequired)
-    ));
-    let upgraded = UnleashStore::open_with_migration_backup(next, Some(backup.backup_id));
-    let upgraded = upgraded.unwrap();
-    assert_eq!(upgraded.daemon_state().unwrap().schema_version, 23);
+    let store = store.restart_same_lineage().unwrap();
     assert_eq!(
-        upgraded.get_project_snapshot(PROJECT).unwrap().value,
+        store.daemon_state().unwrap().schema_version,
+        unleash_store::CURRENT_SCHEMA_VERSION
+    );
+    assert_eq!(
+        store.get_project_snapshot(PROJECT).unwrap().value,
         project_before
     );
-    // La table est servie : un brouillon absent est masqué, ce n'est pas une panne SQL.
-    let absent = upgraded.get_workflow_draft_snapshot(DRAFT, PROJECT, None);
+    let absent = store.get_workflow_draft_snapshot(DRAFT, PROJECT, None);
     assert_eq!(
         absent.unwrap_err().error_code(),
         ErrorCode::NotFoundOrHidden
     );
-    let creation =
-        retain_draft(&upgraded, DRAFT, PROJECT, Revision::INITIAL, 0x6641, TEXT).unwrap();
+    let creation = retain_draft(&store, DRAFT, PROJECT, Revision::INITIAL, 0x6641, TEXT).unwrap();
     assert!(matches!(creation, CommitOutcome::Committed(_)));
     assert_eq!(
-        upgraded
+        store
             .get_workflow_draft_snapshot(DRAFT, PROJECT, None)
             .unwrap()
             .value,
         retained()
     );
-    let replay = retain_draft(&upgraded, DRAFT, PROJECT, Revision::INITIAL, 0x6641, TEXT).unwrap();
+    let replay = retain_draft(&store, DRAFT, PROJECT, Revision::INITIAL, 0x6641, TEXT).unwrap();
     assert_eq!(
         replay,
         CommitOutcome::IdempotentReplay(creation.receipt().clone())
     );
-    let upgraded = upgraded.restart_same_lineage().unwrap();
-    let after_restart = upgraded
+    let store = store.restart_same_lineage().unwrap();
+    let after_restart = store
         .get_workflow_draft_snapshot(DRAFT, PROJECT, None)
         .unwrap();
     assert_eq!(after_restart.value.text.as_bytes(), TEXT.as_bytes());
     assert_eq!(after_restart.value, retained());
-    upgraded.shutdown().unwrap();
+    store.shutdown().unwrap();
 }
 
 #[derive(Default)]

@@ -50,7 +50,6 @@ use crate::leases::{
     AcquireLeaseRequest, FenceAssertion, LeaseLineageCtx, ResourceLeaseRecord, tx_acquire_lease,
     tx_release_lease, tx_revoke_and_reassign_lease, tx_validate_lease_fence,
 };
-use crate::migrations::{apply_pending_migrations, preflight_check_existing_db};
 use crate::objects::{
     DeletionIntent, ObjectReconciliationReport, ObjectRecordView, PrepareObjectDeletionRequest,
     PrepareObjectRequest, PreparedObjectHandle, PublishObjectReferenceRequest,
@@ -81,39 +80,30 @@ use crate::restore::{
     MaintenanceRestoreManifest, RestoreActivationResult, RestoreBackupRequest,
     execute_restore_backup, read_maintenance_manifest_for_diagnostics,
 };
+use crate::schema::{self, CURRENT_SCHEMA_VERSION, SchemaState};
 use crate::writer::{
     HeldReaderSession, ReaderContext, ReaderRegistry, StoreWriterHandle, WalTelemetry,
     open_reader_connection, run_guarded_immediate_tx, spawn_held_reader_session,
 };
 
-// Le contrôle RO existant est exécuté une fois, avant toute initialisation de fichiers.
-// La validation propre aux migrations après ouverture RW reste distincte et inchangée.
-fn readonly_open_preflight(
-    config: &StoreConfig,
-    pre_migration_backup_id: Option<BackupId>,
-) -> Result<(), StoreError> {
-    // Pré-contrôle strictement en lecture seule sur base existante (zéro écriture si refus)
-    if config.db_path.try_exists()? {
-        let ro_conn = Connection::open_with_flags(
-            &config.db_path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .map_err(StoreError::from_rusqlite)?;
-        ro_conn
-            .busy_timeout(std::time::Duration::from_millis(u64::from(
-                config.busy_timeout_ms,
-            )))
-            .map_err(StoreError::from_rusqlite)?;
-        let _ = inspect_and_verify_build(&ro_conn, &config.build_policy)?;
-        let _ = preflight_check_existing_db(
-            &ro_conn,
+fn readonly_open_preflight(config: &StoreConfig) -> Result<SchemaState, StoreError> {
+    if config.max_supported_schema_version != CURRENT_SCHEMA_VERSION {
+        return Err(schema::unsupported_version(
             config.max_supported_schema_version,
-            pre_migration_backup_id,
-        )?;
-        drop(ro_conn);
+        ));
     }
-
-    Ok(())
+    if !config.db_path.try_exists()? {
+        return Ok(SchemaState::Empty);
+    }
+    let conn = Connection::open_with_flags(
+        &config.db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(std::time::Duration::from_millis(u64::from(
+        config.busy_timeout_ms,
+    )))?;
+    let _ = inspect_and_verify_build(&conn, &config.build_policy)?;
+    schema::inspect(&conn)
 }
 
 struct SnapshotReaderGuard<'a> {
@@ -198,18 +188,15 @@ fn apply_startup_state(
     conn: &mut Connection,
     config: &StoreConfig,
     manifest: &SqliteRuntimeManifest,
-    schema_version: i64,
+    schema_state: SchemaState,
     now_ms: TimestampMs,
 ) -> Result<(AuthorityGeneration, DaemonEpoch), StoreError> {
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(StoreError::from_rusqlite)?;
 
-    let existing_count: i64 = tx
-        .query_row("SELECT COUNT(*) FROM daemon_state", [], |r| r.get(0))
-        .map_err(StoreError::from_rusqlite)?;
-
-    let (authority_generation, daemon_epoch) = if existing_count == 0 {
+    let (authority_generation, daemon_epoch) = if matches!(schema_state, SchemaState::Empty) {
+        schema::initialize(&tx, config.cutpoints.as_ref())?;
         let auth = AuthorityGeneration::from_uuid(config.id_generator.new_uuid());
         let stream_id = StreamId::from_uuid(config.id_generator.new_uuid());
         let inst_id = DaemonInstanceId::from_uuid(config.id_generator.new_uuid());
@@ -228,18 +215,19 @@ fn apply_startup_state(
                 inst_id.to_string(),
                 boot_id,
                 stream_id.to_string(),
-                schema_version,
+                CURRENT_SCHEMA_VERSION,
                 now_ms.as_i64()
             ],
         )
         .map_err(StoreError::from_rusqlite)?;
         (auth, epoch)
     } else {
-        tx.execute(
-            "UPDATE daemon_state SET schema_version = ?1 WHERE singleton = 1",
-            [schema_version],
-        )
-        .map_err(StoreError::from_rusqlite)?;
+        let row = read_daemon_state_tx(&tx)?;
+        if row.schema_version != CURRENT_SCHEMA_VERSION {
+            return Err(StoreError::SqliteSchemaMismatch(
+                "la version du registre d’autorité a changé après le précontrôle",
+            ));
+        }
 
         // Libérer les leases outbox expirées lors d'un arrêt/redémarrage
         tx.execute(
@@ -257,7 +245,6 @@ fn apply_startup_state(
         )
         .map_err(StoreError::from_rusqlite)?;
 
-        let row = read_daemon_state_tx(&tx)?;
         (row.authority_generation, row.daemon_epoch)
     };
 
@@ -579,25 +566,29 @@ impl UnleashStore {
             cursor: projection.cursor,
         })
     }
-    /// Ouvre ou initialise la base `SQLite` qualifiée avec vérification de build, PRAGMAs et migrations.
+    /// Crée le schéma `SQLite` courant sur une base vide, ou ouvre ce schéma existant.
     ///
     /// # Errors
-    /// Retourne [`StoreError`] si la qualification échoue, la version de schéma est supérieure,
-    /// ou une migration est interrompue/corrompue.
+    /// Retourne [`StoreError`] si la qualification échoue ou si le schéma est incompatible.
     pub fn open(config: StoreConfig) -> Result<Self, StoreError> {
-        Self::open_with_migration_backup(config, None)
+        Self::open_classified(config).map_err(|failure| failure.error)
     }
 
-    /// Ouvre en fournissant une sauvegarde préalable vérifiée si une montée de version est nécessaire.
+    /// Ouvre le Store. Une demande de migration avec sauvegarde est refusée.
     ///
     /// # Errors
-    /// Retourne [`StoreError`] si l'ouverture ou la migration échoue.
+    /// Retourne [`StoreError`] si une sauvegarde de migration est fournie ou si l'ouverture échoue.
     pub fn open_with_migration_backup(
         config: StoreConfig,
         pre_migration_backup_id: Option<BackupId>,
     ) -> Result<Self, StoreError> {
-        Self::open_classified_with_backup(config, pre_migration_backup_id)
-            .map_err(|failure| failure.error)
+        if pre_migration_backup_id.is_some() {
+            return Err(StoreError::InvalidArgument {
+                reason: None,
+                message: "La migration de schéma SQLite est indisponible".to_owned(),
+            });
+        }
+        Self::open(config)
     }
 
     /// Ouvre en attribuant chaque échec à la frontière réellement franchie.
@@ -605,30 +596,19 @@ impl UnleashStore {
     /// # Errors
     /// Seul `ReadOnlyPreflight` atteste un refus avant toute initialisation FS/connexion RW.
     pub fn open_classified(config: StoreConfig) -> Result<Self, StoreOpenFailure> {
-        Self::open_classified_with_backup(config, None)
-    }
-
-    fn open_classified_with_backup(
-        config: StoreConfig,
-        pre_migration_backup_id: Option<BackupId>,
-    ) -> Result<Self, StoreOpenFailure> {
-        readonly_open_preflight(&config, pre_migration_backup_id).map_err(|error| {
-            StoreOpenFailure {
-                stage: StoreOpenStage::ReadOnlyPreflight,
-                error,
-            }
+        let schema_state = readonly_open_preflight(&config).map_err(|error| StoreOpenFailure {
+            stage: StoreOpenStage::ReadOnlyPreflight,
+            error,
         })?;
-        Self::open_after_preflight(config, pre_migration_backup_id).map_err(|error| {
-            StoreOpenFailure {
-                stage: StoreOpenStage::AfterPreflight,
-                error,
-            }
+        Self::open_after_preflight(config, schema_state).map_err(|error| StoreOpenFailure {
+            stage: StoreOpenStage::AfterPreflight,
+            error,
         })
     }
 
     fn open_after_preflight(
         config: StoreConfig,
-        pre_migration_backup_id: Option<BackupId>,
+        schema_state: SchemaState,
     ) -> Result<Self, StoreError> {
         fs::create_dir_all(&config.data_root)?;
         set_dir_permissions_0700(&config.data_root)?;
@@ -652,14 +632,6 @@ impl UnleashStore {
         let effective_pragmas = apply_and_verify_writer_pragmas(&rw_conn, config.busy_timeout_ms)?;
 
         let now_ms = config.clock.now_ms();
-        let mig_report = apply_pending_migrations(
-            &mut rw_conn,
-            config.max_supported_schema_version,
-            pre_migration_backup_id,
-            now_ms,
-            config.cutpoints.as_ref(),
-        )?;
-
         let manifest = SqliteRuntimeManifest {
             sqlite_version,
             sqlite_source_id,
@@ -669,13 +641,8 @@ impl UnleashStore {
             qualified_at_ms: now_ms,
         };
 
-        let (startup_auth, startup_epoch) = apply_startup_state(
-            &mut rw_conn,
-            &config,
-            &manifest,
-            mig_report.current_version,
-            now_ms,
-        )?;
+        let (startup_auth, startup_epoch) =
+            apply_startup_state(&mut rw_conn, &config, &manifest, schema_state, now_ms)?;
         enforce_db_sidecar_permissions(&config.db_path);
 
         let readers = ReaderRegistry::new();
@@ -683,7 +650,7 @@ impl UnleashStore {
 
         tracing::info!(
             sqlite_version = %manifest.sqlite_version,
-            schema_version = mig_report.current_version,
+            schema_version = CURRENT_SCHEMA_VERSION,
             authority_generation = %startup_auth,
             daemon_epoch = startup_epoch.as_u64(),
             owner_uid = config.owner_uid,
@@ -2051,11 +2018,12 @@ impl UnleashStore {
         )
     }
 
-    /// Valide une sauvegarde existante (`ValidateBackup` : manifeste `complete`, `integrity_check`,
-    /// `foreign_key_check` et recalcul SHA-256 de chaque fichier d'objet).
+    /// Valide le manifeste `complete`, le schéma `SQLite` courant, l'intégrité de la base et le
+    /// SHA-256 de chaque fichier d'objet (`ValidateBackup`).
     ///
     /// # Errors
-    /// Retourne [`StoreError::RestoreIncomplete`] ou [`StoreError::EvidenceUnavailable`] en cas de défaut.
+    /// Retourne une erreur de schéma pour un snapshot incompatible, ou une erreur de stockage
+    /// ou de preuve si le contenu de la sauvegarde est incomplet ou altéré.
     pub fn validate_backup(
         backup_dir: &Path,
         config: &StoreConfig,
@@ -2081,8 +2049,8 @@ impl UnleashStore {
     /// Exécute le protocole offline conservateur de restauration (`RestoreBackup`).
     ///
     /// # Errors
-    /// Retourne [`StoreError::RestorationBlocked`] si un ancien exécuteur n'est pas neutralisé ou
-    /// [`StoreError::RestoreIncomplete`] si la sauvegarde est invalide.
+    /// Retourne une erreur de validation avant toute écriture si la sauvegarde est invalide,
+    /// ou [`StoreError::RestorationBlocked`] si un ancien exécuteur n'est pas neutralisé.
     #[expect(
         clippy::needless_pass_by_value,
         reason = "API publique de bascule offline : consomme RestoreBackupRequest et StoreConfig cible"

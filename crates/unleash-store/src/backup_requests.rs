@@ -493,8 +493,13 @@ pub(crate) fn read_backup_request_conn(
         if let Some(manifest)=&manifest
             && (manifest.backup_id!=backup || manifest.state!=BackupJobState::Complete || manifest.source_authority_generation!=authority || Some(canonical_sha256(&serde_json::to_value(manifest)?)?)!=manifest_digest) {return Err(invalid("manifeste sauvegarde SQL divergent"));}
         let (barrier,objects):(i64,i64)=conn.query_row("SELECT COALESCE(SUM(CASE WHEN pin_kind='backup_barrier' THEN 1 ELSE 0 END),0),COALESCE(SUM(CASE WHEN pin_kind='backup' THEN 1 ELSE 0 END),0) FROM object_pins WHERE owner_kind='backup_job' AND owner_id=?1 AND state='held'",[backup.to_string()],|r|Ok((r.get(0)?,r.get(1)?))).map_err(StoreError::from_rusqlite)?;
-        let has_reason:i64=conn.query_row("SELECT COUNT(*) FROM pragma_table_info('backup_requests') WHERE name='block_reason'",[],|r|r.get(0)).map_err(StoreError::from_rusqlite)?;
-        let reason:Option<String>=if has_reason==0 {None} else {conn.query_row("SELECT block_reason FROM backup_requests WHERE backup_id=?1",[backup.to_string()],|r|r.get(0)).map_err(StoreError::from_rusqlite)?};
+        let reason: Option<String> = conn
+            .query_row(
+                "SELECT block_reason FROM backup_requests WHERE backup_id=?1",
+                [backup.to_string()],
+                |r| r.get(0),
+            )
+            .map_err(StoreError::from_rusqlite)?;
         let block_reason=reason.map(|v|match v.as_str() {"guard_profile_unavailable"=>Ok(BackupBlockReason::GuardProfileUnavailable),"isolation_profile_unavailable"=>Ok(BackupBlockReason::IsolationProfileUnavailable),"authorization_denied"=>Ok(BackupBlockReason::AuthorizationDenied),"policy_changed"=>Ok(BackupBlockReason::PolicyChanged),"preflight_failed"=>Ok(BackupBlockReason::PreflightFailed),_=>Err(invalid("motif sauvegarde SQL inconnu"))}).transpose()?;
         let action_state:Option<String>=conn.query_row("SELECT state FROM actions WHERE action_id=?1",[action.as_str()],|r|r.get(0)).optional().map_err(StoreError::from_rusqlite)?;
         let action_state=action_state.map(|v|crate::recovery_ops::parse_action_state(&v)).transpose()?;
