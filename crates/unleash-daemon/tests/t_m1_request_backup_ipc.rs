@@ -527,10 +527,7 @@ async fn standard_policy_does_not_deny_internal_backup() {
     })
     .await
     .unwrap();
-    assert_eq!(
-        posed.0, 1,
-        "la politique standard posée est la révision 1"
-    );
+    assert_eq!(posed.0, 1, "la politique standard posée est la révision 1");
     let DaemonStartOutcome::Started(handle) = UnleashDaemon::start(DaemonConfig {
         data_root: Some(data_dir.clone()),
         rendezvous_dir: Some(rdv.path().to_path_buf()),
