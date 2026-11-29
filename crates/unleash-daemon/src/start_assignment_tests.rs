@@ -1623,20 +1623,31 @@ fn assert_live_worker(start: &WorkerStart) -> unleash_platform::OsProcessIdentit
     identity
 }
 
-/// Await la fin de tout tour automatique déclenché par `trigger`.
+/// Await la fin de tout tour automatique déclenché par `trigger`, puis le repos du tour :
+/// aucun réveil tardif (observateur d'affectation, publication) ne reste à porter.
 ///
 /// Chaque réveil accepté porte exactement un tour : la lecture compare les réveils
-/// envoyés aux tours achevés, sans sommeil ni supposition sur l'ordre des tâches.
+/// envoyés aux tours achevés, puis confirme deux fois ce repos après avoir rendu la
+/// main aux tâches déjà prêtes.
 async fn settle_scheduler(daemon: &DaemonHandle, trigger: impl std::future::Future<Output = ()>) {
     trigger.await;
-    let (sent, mut done) = daemon.test_runtime_state().scheduler_progress();
-    tokio::time::timeout(
-        WORKER_START_DEADLINE,
-        done.wait_for(|finished| *finished >= sent),
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    let state = daemon.test_runtime_state();
+    let deadline = tokio::time::Instant::now() + WORKER_START_DEADLINE;
+    let mut quiet = 0_u8;
+    while quiet < 2 {
+        let (sent, mut done) = state.scheduler_progress();
+        if *done.borrow_and_update() < sent {
+            tokio::time::timeout_at(deadline, done.wait_for(|finished| *finished >= sent))
+                .await
+                .unwrap()
+                .unwrap();
+            quiet = 0;
+            continue;
+        }
+        tokio::task::yield_now().await;
+        blocking(|| std::thread::sleep(Duration::from_millis(50))).await;
+        quiet += 1;
+    }
 }
 
 async fn settled_start(daemon: &DaemonHandle, invocation: InvocationId) -> WorkerStart {
