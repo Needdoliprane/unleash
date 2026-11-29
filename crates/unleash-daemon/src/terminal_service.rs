@@ -319,8 +319,7 @@ async fn run_allocation(
             .map_err(|_| ())?
             .map_err(|_| ())?
             .value;
-    // MUTATION-PROVISOIRE : mode d'isolation strict non refusé avant lancement (preuve par mutation).
-    if false
+    if policy.effective_isolation_mode != unleash_store::PolicyIsolationMode::Standard
         || policy
             .guard_config
             .as_ref()

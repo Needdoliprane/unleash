@@ -494,8 +494,9 @@ pub(crate) fn validate_live_context(
         return Err(invalid("terminal input initial registration differs"));
     }
     let runtime = control_runtime(tx, now, &allocation)?;
-    // MUTATION-PROVISOIRE : politique non comparée pour la saisie (preuve par mutation).
-    if canonical_sha256(&runtime)? != c.runtime_settings_digest {
+    if canonical_sha256(&runtime)? != c.runtime_settings_digest
+        || policy(tx, c.project_id)? != (c.policy_revision, c.security_policy_digest)
+    {
         return Err(invalid("terminal input settings or policy changed"));
     }
     let mut scoped = original.preparation.clone();

@@ -480,8 +480,9 @@ fn validate_control_live(
         return Err(invalid("terminal control initial registration differs"));
     }
     let runtime = control_runtime(tx, now, &allocation)?;
-    // MUTATION-PROVISOIRE : politique non comparée pour le contrôle (preuve par mutation).
-    if canonical_sha256(&runtime)? != c.runtime_settings_digest {
+    if canonical_sha256(&runtime)? != c.runtime_settings_digest
+        || policy(tx, c.project_id)? != (c.policy_revision, c.security_policy_digest)
+    {
         return Err(invalid("terminal control settings or policy changed"));
     }
     let mut scoped = allocation.context.preparation.clone();
