@@ -773,6 +773,62 @@ mod tests {
         );
     }
 
+    // REQ-TERM-003 : un refus certain avant tout envoi à l'hôte est un échec observé durable,
+    // sans preuve OS ; sa cause, texte d'exécuteur, n'est jamais recopiée.
+    #[test]
+    fn terminal_refusal_projection_keeps_receipt_and_omits_executor_text() {
+        let (evaluation, mut intent) = fixture();
+        intent.verb = unleash_store::TERMINAL_ALLOCATION_VERB.into();
+        intent.effects_class = unleash_action_broker::EffectsClass::ProcessExec;
+        intent.resource_refs = vec![unleash_action_broker::NormalizedResourceRef::Terminal(
+            unleash_domain::TerminalId::from_u128(99),
+        )];
+        let receipt = unleash_action_broker::ActionReceipt {
+            evaluation_id: evaluation.evaluation_id,
+            action_id: intent.action_id,
+            dispatch_id: unleash_domain::DispatchId::from_u128(100),
+            decision_ref: GuardDecisionRef::new("terminal-local-decision").unwrap(),
+            state: unleash_domain::ActionState::ObservedFailure,
+            output_digest: None,
+            enforcement_refs: vec![],
+            remote_audit_ref: None,
+            remote_audit_unavailable: false,
+            observed_at_ms: TimestampMs::new(1234),
+        };
+        let entry = BrokerJournalEntry::Observation {
+            evaluation,
+            intent,
+            receipt: receipt.clone(),
+            observation_revision: Revision::new(1),
+            cause: ObservationCause::Execution,
+            reason: Some("EXECUTOR-TEXT-MUST-NOT-PERSIST".into()),
+        };
+        assert!(
+            project(&entry).is_err(),
+            "generic projection remains closed"
+        );
+        let (_, _, phase) = project_terminal(&entry)
+            .expect("a certain refusal before any host dispatch is a durable fact without an OS proof");
+        let expected = super::receipt(&receipt);
+        assert!(
+            matches!(&phase,BrokerPhase::Observation {receipt,reason:None,..}
+                if receipt==&expected && receipt.state==unleash_domain::ActionState::ObservedFailure)
+        );
+        assert!(
+            !serde_json::to_string(&phase)
+                .unwrap()
+                .contains("EXECUTOR-TEXT")
+        );
+        let mut with_digest = entry;
+        if let BrokerJournalEntry::Observation { receipt, .. } = &mut with_digest {
+            receipt.output_digest = Some(unleash_domain::Sha256Digest::from_bytes(b"unproven"));
+        }
+        assert!(
+            project_terminal(&with_digest).is_err(),
+            "a refusal claims no observation digest"
+        );
+    }
+
     #[test]
     fn failure_projection_omits_untrusted_text_and_unqualified_retry() {
         let (evaluation, intent) = fixture();
