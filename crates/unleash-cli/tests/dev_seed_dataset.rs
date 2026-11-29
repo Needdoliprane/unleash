@@ -120,7 +120,7 @@ fn dev_seed_provider_profiles_declare_local_engines_without_any_secret() {
     for (profile, (id, kind, model, scope, endpoint)) in profiles.iter().zip(expected) {
         assert_eq!(profile.profile_id.to_string(), id);
         assert_eq!(
-            profile.scope.map(ToString::to_string),
+            profile.scope.map(|id| id.to_string()),
             scope.map(str::to_owned)
         );
         let payload = &profile.payload;

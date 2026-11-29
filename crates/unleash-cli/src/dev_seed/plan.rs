@@ -13,8 +13,8 @@ use uuid::Uuid;
 
 use super::{
     DevSeedError,
-    dataset::{self, PolicySeed, ProjectSeed, ProviderSeed},
     daemon::SeedDaemon,
+    dataset::{self, PolicySeed, ProjectSeed, ProviderSeed},
     fixture::BRANCH,
 };
 
@@ -44,7 +44,11 @@ pub(super) struct Context {
 
 impl Context {
     /// Lie la fixture du projet alpha à la lignée d'autorité lue au handshake.
-    pub(super) fn new(generation: AuthorityGeneration, workspace: PathBuf, repository: PathBuf) -> Self {
+    pub(super) fn new(
+        generation: AuthorityGeneration,
+        workspace: PathBuf,
+        repository: PathBuf,
+    ) -> Self {
         let sources = workspace.join("src");
         Self {
             generation,
@@ -303,10 +307,10 @@ impl Plan {
         };
         let scope_id = policy
             .scope
-            .map_or_else(|| String::from("global"), ToString::to_string);
+            .map_or_else(|| String::from("global"), |id| id.to_string());
         let aggregate_id = policy
             .scope
-            .map_or(self.generation.as_uuid(), ProjectId::as_uuid);
+            .map_or(self.generation.as_uuid(), |id| id.as_uuid());
         let payload = object(json!({
             "scope_kind": scope_kind,
             "scope_id": scope_id,

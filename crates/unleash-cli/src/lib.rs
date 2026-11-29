@@ -41,7 +41,6 @@ pub mod provider;
 pub mod terminal;
 
 use configuration::{ConfigurationArgs, ConfigurationTarget};
-use dev_seed::DevCommand;
 use provider::ProviderCommand;
 use terminal::ProcessCommand;
 

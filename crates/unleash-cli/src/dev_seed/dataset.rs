@@ -170,9 +170,9 @@ pub fn provider_profiles() -> Result<Vec<ProviderSeed>, DevSeedError> {
                 "max_inflight": 1,
                 "connect_timeout_ms": 2000,
                 "queue_timeout_ms": 1000,
-                "load_timeout_ms": 180000,
-                "first_token_timeout_ms": 60000,
-                "generation_timeout_ms": 300000
+                "load_timeout_ms": 180_000,
+                "first_token_timeout_ms": 60_000,
+                "generation_timeout_ms": 300_000
             },
             "declared_capabilities": ["text"],
             "pricing": {"kind": "none_local"}
@@ -270,12 +270,13 @@ pub const fn model_policy() -> ModelPolicySeed {
 
 /// Identité stable de la commande du pas `step` (dès 1, jusqu'à [`STEP_COUNT`]).
 #[must_use]
-pub fn command_id(step: usize) -> CommandId {
-    CommandId::from_u128(ID_BASE | (COMMAND_BASE + 2 * u128::from(step)))
+pub const fn command_id(step: usize) -> CommandId {
+    // Élargissement sans perte : `u128` couvre tout `usize`.
+    CommandId::from_u128(ID_BASE | (COMMAND_BASE + 2 * (step as u128)))
 }
 
 /// Identité stable de la requête du pas `step` (dès 1) : un numéro après sa commande.
 #[must_use]
-pub fn request_id(step: usize) -> RequestId {
-    RequestId::from_u128(ID_BASE | (COMMAND_BASE + 2 * u128::from(step) + 1))
+pub const fn request_id(step: usize) -> RequestId {
+    RequestId::from_u128(ID_BASE | (COMMAND_BASE + 2 * (step as u128) + 1))
 }

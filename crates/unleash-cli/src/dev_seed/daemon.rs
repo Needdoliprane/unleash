@@ -15,8 +15,10 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, ChildStdout, Command};
 use unleash_client::{ClientConfig, UnleashClient};
 use unleash_domain::{CommandId, ProjectId, RequestId, Revision};
-use unleash_protocol::{ClientKind, CommandEnvelope, OperationName, ProtocolVersion, QueryEnvelope};
 use unleash_platform::ensure_private_rendezvous_dir;
+use unleash_protocol::{
+    ClientKind, CommandEnvelope, OperationName, ProtocolVersion, QueryEnvelope,
+};
 
 use super::{DevSeedError, next_uuid};
 
@@ -166,7 +168,9 @@ impl SeedDaemon {
     }
 
     async fn request_stop(&mut self) -> Result<(), DevSeedError> {
-        let status = self.query(OperationName::GetDaemonStatus, None, Map::new()).await?;
+        let status = self
+            .query(OperationName::GetDaemonStatus, None, Map::new())
+            .await?;
         let revision = status
             .get("revision")
             .and_then(Value::as_u64)

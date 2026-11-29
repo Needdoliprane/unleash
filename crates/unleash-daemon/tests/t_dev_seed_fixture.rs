@@ -656,7 +656,7 @@ fn assert_seeded_facts(facts: &Value) {
         policy["limits"],
         json!({
             "max_llm_calls": 1000,
-            "max_output_tokens": 100000,
+            "max_output_tokens": 100_000,
             "max_cost_microusd": 0,
             "max_duration_seconds": 3600,
         })

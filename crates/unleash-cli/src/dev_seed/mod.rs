@@ -16,8 +16,8 @@
 //! Le daemon de cette révision n'expose aucune publication de workflow : le jeu ne comporte donc
 //! aucun run. Le témoin `t_dev_seed_fixture` force à l'ajouter quand l'opération devient publique.
 
-pub mod dataset;
 mod daemon;
+pub mod dataset;
 mod fixture;
 mod plan;
 mod root;
@@ -124,7 +124,8 @@ pub enum DevSeedError {
 /// arrêté, commande refusée par le daemon, ou lecture publique interrompue.
 pub async fn run(args: &DevSeedArgs, timeout: Duration) -> Result<Value, CliError> {
     let data_root = args.data_root.clone();
-    let root = blocking(move || root::admit(&data_root, args.reset)).await?;
+    let reset = args.reset;
+    let root = blocking(move || root::admit(&data_root, reset)).await?;
     // La racine admise est marquée avant tout lancement : un amorçage interrompu se reprend.
     let claimed = root.clone();
     blocking(move || root::write_marker(&claimed)).await?;

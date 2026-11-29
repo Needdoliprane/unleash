@@ -48,7 +48,10 @@ pub(super) fn ensure(root: &Path) -> Result<Fixture, DevSeedError> {
         std::fs::create_dir_all(&repository)?;
         std::fs::write(sources.join("greet.rs"), GREET)?;
         std::fs::write(repository.join("hello.txt"), HELLO)?;
-        git(&repository, &["init", "--quiet", "--initial-branch", BRANCH])?;
+        git(
+            &repository,
+            &["init", "--quiet", "--initial-branch", BRANCH],
+        )?;
         git(&repository, &["add", "--", "hello.txt"])?;
         git(
             &repository,
@@ -60,9 +63,7 @@ pub(super) fn ensure(root: &Path) -> Result<Fixture, DevSeedError> {
             ],
         )?;
     }
-    let commit = git(&repository, &["rev-parse", "HEAD"])?
-        .trim()
-        .to_owned();
+    let commit = git(&repository, &["rev-parse", "HEAD"])?.trim().to_owned();
     Ok(Fixture {
         workspace,
         repository,
