@@ -14,7 +14,7 @@
     "cache/"
   ],
   "hash_algorithm": "sha256",
-  "source_tree_digest": "ead07401e7bd188d63832870da5cb1cebe85008818d9aace126af49671a0a3ac",
+  "source_tree_digest": "03dbf374be063fe98c7c0e8b19843336a44d5d7b4ea373c2e8ffec015b10e352",
   "files": [
     {
       "path": "INDEX.md",
@@ -2004,8 +2004,8 @@
     },
     {
       "path": "rules/testing.md",
-      "sha256": "68ab265d84c6d069f748b020f59c2f55eaad351fce6e88be00339dc1e8af64f6",
-      "bytes": 7682,
+      "sha256": "5de0246c7eae74f31a2f8f49085665e0b58e6ff0bb9072ca7f53e60744b31f45",
+      "bytes": 8520,
       "media_type": "text/markdown"
     },
     {
