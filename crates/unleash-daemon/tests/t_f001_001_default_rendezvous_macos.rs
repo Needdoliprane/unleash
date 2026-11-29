@@ -31,7 +31,10 @@ const PROCESS_TIMEOUT: Duration = Duration::from_secs(120);
 // Le corps est compilé sur tout OS, pour être vérifié par le banc Linux ; seul macOS l'exécute.
 #[cfg_attr(
     not(target_os = "macos"),
-    expect(dead_code, reason = "corps compilé sur tout OS, exécuté sous macOS seulement")
+    expect(
+        dead_code,
+        reason = "corps compilé sur tout OS, exécuté sous macOS seulement"
+    )
 )]
 #[expect(
     clippy::unwrap_used,
@@ -93,7 +96,8 @@ fn macos_default_rendezvous_start() {
     assert!(rdv_meta.is_dir() && !rdv_meta.file_type().is_symlink());
     assert_eq!(rdv_meta.uid(), uid);
     assert_eq!(rdv_meta.mode() & 0o7777, 0o700);
-    assert!(fs::symlink_metadata(&socket).unwrap().file_type().is_socket());
+    let socket_meta = fs::symlink_metadata(&socket).unwrap();
+    assert!(socket_meta.file_type().is_socket());
     // Répertoire temporaire Darwin par utilisateur, donc privé : le parent du rendez-vous
     // appartient à l'utilisateur et n'est pas partagé.
     let runtime_root = fs::canonicalize(&rendezvous).unwrap();
