@@ -1560,23 +1560,31 @@ async fn wait_for_worker_start(daemon: &DaemonHandle, invocation: InvocationId) 
     .await
 }
 
-/// Occupation, unités actives et unités en file du pool, l'invocation attendue étant active.
-fn started_pool(store: &UnleashStore, invocation: InvocationId) -> (i64, usize, usize) {
-    use unleash_store::AdmissionUnit;
-
+/// Occupation, unités actives et unités en file du pool.
+fn pool_view(store: &UnleashStore) -> (i64, usize, usize) {
     let pool = store.global_execution_pool_id().unwrap();
     let snapshot = store.execution_admission_snapshot(pool).unwrap();
-    assert!(
-        snapshot
-            .active
-            .iter()
-            .any(|active| active.unit == AdmissionUnit::Invocation(invocation))
-    );
     (
         snapshot.pool.current_occupation,
         snapshot.active.len(),
         snapshot.queued.len(),
     )
+}
+
+/// Vue du pool, l'invocation attendue devant être active.
+fn started_pool(store: &UnleashStore, invocation: InvocationId) -> (i64, usize, usize) {
+    use unleash_store::AdmissionUnit;
+
+    let pool = store.global_execution_pool_id().unwrap();
+    assert!(
+        store
+            .execution_admission_snapshot(pool)
+            .unwrap()
+            .active
+            .iter()
+            .any(|active| active.unit == AdmissionUnit::Invocation(invocation))
+    );
+    pool_view(store)
 }
 
 fn assert_worker_started(started: &WorkerStart) {
@@ -2143,7 +2151,7 @@ async fn released_seat_wakes_the_next_candidate_once(seat: AdmissionUnit) {
     assert_eq!(
         blocking({
             let store = Arc::clone(&store);
-            move || started_pool(&store, invocation)
+            move || pool_view(&store)
         })
         .await,
         (5, 5, 4)
