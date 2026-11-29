@@ -2762,7 +2762,7 @@ fn assert_native_sequence_end<'a>(
         Some(&json!(true))
     );
     assert_eq!(completed.payload.get("exit_code"), Some(&json!(0)));
-    let task = single_event("TaskCompleted", assignment.task.as_uuid());
+    let task = single_event("TaskCompleted", assignment.task);
     assert_eq!(task.payload.get("state"), Some(&json!("succeeded")));
     assert_eq!(task.payload.get("attempt_id"), Some(&json!(attempt)));
     assert_eq!(
