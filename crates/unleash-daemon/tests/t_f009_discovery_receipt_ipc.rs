@@ -10,7 +10,7 @@ use unleash_daemon::{DaemonConfig, DaemonHandle, DaemonStartOutcome, UnleashDaem
 use unleash_domain::{ActorId, CommandId, ProjectId, RequestId, Revision, Sha256Digest};
 use unleash_protocol::{
     ClientKind, ClientUploadSegment, CommandEnvelope, CommandReceipt, ErrorCode, ProtocolVersion,
-    QueryEnvelope, ReasonCode, ReceiptState, canonicalize_to_vec,
+    QueryEnvelope, ReasonCode, ReceiptState, RetryClass, canonicalize_to_vec,
 };
 use unleash_store::{
     AggregateKind, CallerAuthority, CallerRole, CommandMutation, CommitCommandRequest,
@@ -410,6 +410,76 @@ async fn populate_project_registry(
         inserted
     })
     .await??;
+    Ok(())
+}
+
+// T-F009-005 / AC-F009-005 / REQ-KNOW-005 / REQ-KNOW-012.
+// interfaces.md, « DiscoverResources » : un curseur bien formé dont la collecte n'est plus servie
+// rend `ContractViolation/DISCOVERY_CURSOR_EXPIRED` avec `retry_class=after_refresh`, avant
+// engagement ; la reprise passe par une nouvelle première page.
+#[tokio::test]
+async fn t_f009_005_refuses_an_expired_discovery_cursor_before_committing()
+-> Result<(), Box<dyn std::error::Error>> {
+    let data = local_test_dir("f009-query-cursor")?;
+    let rendezvous = local_test_dir("f009-query-cursor-rdv")?;
+    let project = ProjectId::from_u128(0xf009_3510);
+    let (daemon, mut client) = start(discovery_config(data.path(), rendezvous.path())?).await;
+    let intent = declare_registry_intent(&mut client, project).await?;
+    let (mut discover, _) = discover_project_registry(&client, project, &intent);
+    discover.request_id = RequestId::from_u128(0xf009_3541);
+    discover.command_id = CommandId::from_u128(0xf009_3541);
+    discover.aggregate_id = Uuid::from_u128(0xf009_3542);
+    discover
+        .payload
+        .insert("opaque_cursor".to_owned(), json!("collecte-terminee_1"));
+    let outcome = client.send_command(&discover).await;
+    assert!(
+        matches!(
+            &outcome,
+            Err(ClientError::Remote(error))
+                if error.code == ErrorCode::ContractViolation
+                    && error
+                        .reason_code
+                        .as_ref()
+                        .is_some_and(|reason| reason.as_str() == "DISCOVERY_CURSOR_EXPIRED")
+                    && error.retry_class == RetryClass::AfterRefresh
+                    && error.command_id == Some(discover.command_id)
+        ),
+        "curseur de découverte périmé attendu, obtenu {outcome:?}"
+    );
+
+    // La reprise autorisée est une nouvelle première page, sans curseur.
+    let (first_page, _) = discover_project_registry(&client, project, &intent);
+    let resumed = client.send_command(&first_page).await?;
+    assert_eq!(resumed.state, ReceiptState::Completed);
+    drop(client);
+    daemon.shutdown_graceful("F009 curseur périmé").await?;
+    drop(daemon);
+
+    let db_path = StoreConfig::new(data.path()).db_path;
+    let refused_command = discover.command_id;
+    let counts: (i64, i64, i64, i64) = tokio::task::spawn_blocking(move || {
+        let db = rusqlite::Connection::open_with_flags(
+            db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        db.query_row(
+            "SELECT
+                (SELECT COUNT(*) FROM discovery_queries WHERE command_id=?1),
+                (SELECT COUNT(*) FROM command_receipts WHERE command_id=?1),
+                (SELECT COUNT(*) FROM events WHERE event_type='DiscoveryQueryRecorded'
+                  AND command_id=?1),
+                (SELECT COUNT(*) FROM discovery_queries WHERE project_id=?2)",
+            rusqlite::params![refused_command.to_string(), project.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+    })
+    .await??;
+    assert_eq!(
+        counts,
+        (0, 0, 0, 1),
+        "page, reçu et événement du curseur refusé ; seule la première page est engagée"
+    );
     Ok(())
 }
 
