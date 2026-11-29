@@ -1980,7 +1980,7 @@ de plus. Ces mesures portent sur l’espace du banc Docker.
   puis déployé dans la copie stable du kit par remplacement atomique
   (`evidence/g0000-v1/root-fixes-20261129/qualify/`). Quatre `unleashd`
   orphelins réconciliés le 29 novembre (15:44, 16:16, 16:21, 16:26 UTC)
-  ; `bench-reconcile-orphan.sh` réconcilie sous conditions vérifiées
+  ; `bench-reconcile-orphan.sh` (alors dans `.claude/evidence/g0000-v1/bench/20261129/`, depuis promu en `tools/bench/reconcile-orphan.sh`) réconcilie sous conditions vérifiées
   dans le conteneur. Redémarrage de la machine virtuelle Docker par
   Louis : conteneurs, volumes et sources du banc commun intacts, 137 Go
   libres, prévol réussi à 17:05 UTC.
