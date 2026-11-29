@@ -1,8 +1,8 @@
 //! Sources publiées communes aux bancs Store et IPC du run.
 
-#[expect(
+#[allow(
     dead_code,
-    reason = "La fixture de workflow est partagée par plusieurs suites"
+    reason = "Certaines suites utilisent seulement une partie de la fixture de workflow"
 )]
 #[path = "workflow_task.rs"]
 pub(crate) mod workflow_task;
