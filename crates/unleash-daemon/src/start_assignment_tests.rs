@@ -1932,10 +1932,13 @@ fn occupy(store: &UnleashStore) -> (BTreeMap<AdmissionUnit, AdmissionCommit>, Sh
 
     let object = seed(store, false);
     let holders = [unit(1), unit(2), unit(3), unit(4), unit(5)];
-    observe_units(store, object, &holders);
+    // Chaque engagement fait avancer l'horloge des sources : on réobserve avant chaque admission.
     let seats = holders
         .iter()
-        .map(|holder| (*holder, admit_unit(store, *holder)))
+        .map(|holder| {
+            observe_units(store, object, &holders);
+            (*holder, admit_unit(store, *holder))
+        })
         .collect();
     assert_eq!(
         store.execution_pool_state(POOL).unwrap().current_occupation,
@@ -2215,6 +2218,19 @@ async fn state_of(daemon: &DaemonHandle, unit: AdmissionUnit) -> String {
     blocking(move || unit_state(&store, unit)).await
 }
 
+/// L'exécuteur d'une famille atteste ses unités : chaque engagement ayant fait avancer
+/// l'horloge des sources, l'observation se refait à l'instant du tour qui la consomme.
+async fn observe_for_executor(daemon: &DaemonHandle, object: Sha256Digest, units: &[AdmissionUnit]) {
+    let units = units.to_vec();
+    let store = Arc::clone(&daemon.test_runtime_state().store);
+    blocking(move || observe_units(&store, object, &units)).await;
+}
+
+async fn admit_for_executor(daemon: &DaemonHandle, unit: AdmissionUnit) {
+    let store = Arc::clone(&daemon.test_runtime_state().store);
+    blocking(move || admit_unit(&store, unit)).await;
+}
+
 // T-F003-005 / AC-F003-005 / REQ-AGENT-005 — Le tour automatique garde le rang du pool : il
 // s'efface devant un contrôle admissible qu'il ne lance pas, puis sert l'affectation de
 // travail dès que l'exécuteur des contrôles a fait avancer ce contrôle.
@@ -2225,17 +2241,14 @@ async fn t_f003_005_automatic_turn_yields_to_an_eligible_control() {
 
     let mut route = route_with_role(true).await;
     let control = unit(7);
-    {
+    let object = {
         let store = Arc::clone(&route.daemon.test_runtime_state().store);
-        blocking(move || {
-            let object = seed(&store, true);
-            observe_units(&store, object, &[control]);
-        })
-        .await;
-    }
+        blocking(move || seed(&store, true)).await
+    };
     assert!(route.daemon.select_packaged_worker(packaged_worker()));
     let (_, invocation) = queue_zero_call_assignment(&mut route).await;
     wait_for_assignment_observation(&route.daemon, invocation).await;
+    observe_for_executor(&route.daemon, object, &[control]).await;
     let waiting = settled_start(&route.daemon, invocation).await;
     assert_eq!(waiting.state, "queued");
     assert!(waiting.attempts.is_empty());
@@ -2243,10 +2256,7 @@ async fn t_f003_005_automatic_turn_yields_to_an_eligible_control() {
     assert_eq!(state_of(&route.daemon, control).await, "queued");
 
     // L'exécuteur des contrôles sert le contrôle ; au réveil suivant, le travail démarre.
-    {
-        let store = Arc::clone(&route.daemon.test_runtime_state().store);
-        blocking(move || admit_unit(&store, control)).await;
-    }
+    admit_for_executor(&route.daemon, control).await;
     let started = settled_start(&route.daemon, invocation).await;
     assert_worker_started(&started);
     let identity = assert_live_worker(&started);
@@ -2337,7 +2347,7 @@ async fn t_f003_005_automatic_turn_gives_work_its_turn_after_the_control_burst()
 
     let mut route = route_with_role(true).await;
     let [first, second, third] = [unit(7), unit(20), unit(21)];
-    {
+    let object = {
         let store = Arc::clone(&route.daemon.test_runtime_state().store);
         blocking(move || {
             let object = seed(&store, true);
@@ -2350,27 +2360,28 @@ async fn t_f003_005_automatic_turn_gives_work_its_turn_after_the_control_burst()
                     Ok(())
                 })
                 .unwrap();
-            observe_units(&store, object, &[first, second, third]);
+            object
         })
-        .await;
-    }
+        .await
+    };
     assert!(route.daemon.select_packaged_worker(packaged_worker()));
     let (_, invocation) = queue_zero_call_assignment(&mut route).await;
     wait_for_assignment_observation(&route.daemon, invocation).await;
+    observe_for_executor(&route.daemon, object, &[first, second, third]).await;
     assert_eq!(
         settled_start(&route.daemon, invocation).await.state,
         "queued"
     );
 
     // Deux contrôles servis par leur exécuteur : le travail attend toujours.
-    for control in [first, second] {
-        let store = Arc::clone(&route.daemon.test_runtime_state().store);
-        blocking(move || admit_unit(&store, control)).await;
-        assert_eq!(
-            settled_start(&route.daemon, invocation).await.state,
-            "queued"
-        );
-    }
+    admit_for_executor(&route.daemon, first).await;
+    observe_for_executor(&route.daemon, object, &[second, third]).await;
+    assert_eq!(
+        settled_start(&route.daemon, invocation).await.state,
+        "queued"
+    );
+    admit_for_executor(&route.daemon, second).await;
+    observe_for_executor(&route.daemon, object, &[third]).await;
     // Limite de rafale atteinte : le travail passe avant le troisième contrôle.
     let started = settled_start(&route.daemon, invocation).await;
     assert_worker_started(&started);
