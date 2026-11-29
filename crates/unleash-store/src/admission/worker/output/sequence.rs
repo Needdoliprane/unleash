@@ -83,6 +83,7 @@ impl UnleashStore {
     ///
     /// # Errors
     /// Refuses a nonzero exit, stale ownership, a changed binding or an unresolved activity.
+    /// A new completion requires the same running revision that supplied its evidence.
     pub fn finish_native_sequence(
         &self,
         preparation: WorkerLaunchPreparation,
@@ -113,12 +114,14 @@ impl UnleashStore {
         let definition = task
             .native_sequence_definition()
             .ok_or_else(output_unavailable)?;
-        let (candidate, binding, contract, recorded) = self.read_snapshot(|conn, _| {
-            let (candidate, binding, contract) =
-                read_output_contract(conn, self.config(), &finish.preparation, output)?;
-            let recorded = finish.read_verdict(conn, task, &contract)?;
-            Ok((candidate, binding, contract, recorded))
-        })?;
+        let (candidate, binding, contract, recorded, evaluated_revision) =
+            self.read_snapshot(|conn, _| {
+                let (candidate, binding, contract) =
+                    read_output_contract(conn, self.config(), &finish.preparation, output)?;
+                let recorded = finish.read_verdict(conn, task, &contract)?;
+                let revision = running_run_revision(conn, task.run_id())?;
+                Ok((candidate, binding, contract, recorded, revision))
+            })?;
         let decision = Decision::from_verdict(recorded, || guard(definition, &candidate))?;
         let config = self.config().clone();
         self.execute_in_writer_tx(WriteCriticality::Critical, move |tx, now| {
@@ -142,6 +145,7 @@ impl UnleashStore {
             {
                 return Err(stale());
             }
+            // The same causal chain can already be committed even when the run is terminal.
             if let Some(committed) = finish.replay(tx, task, decision)? {
                 return Ok(committed);
             }
@@ -168,7 +172,23 @@ impl UnleashStore {
             {
                 return Err(output_unavailable());
             }
-            finish.commit(tx, (&config, &daemon, now), task, &contract, decision)
+            let expected_revision = evaluated_revision.ok_or_else(stale)?;
+            let current_revision = running_run_revision(tx, task.run_id())?.ok_or_else(stale)?;
+            if current_revision != expected_revision {
+                return Err(StoreError::RevisionConflict {
+                    current_revision,
+                    expected_revision,
+                    command_id: None,
+                });
+            }
+            finish.commit(
+                tx,
+                (&config, &daemon, now),
+                task,
+                &contract,
+                decision,
+                expected_revision,
+            )
         })
     }
 }
@@ -264,10 +284,10 @@ impl Completion {
         task: &WorkerWorkflowTask,
         contract: &WorkerOutputContract,
         decision: Decision,
+        expected_revision: Revision,
     ) -> Result<EventCursor, StoreError> {
         let prep = &self.preparation;
-        let current = running_run_revision(tx, task.run_id())?.ok_or_else(stale)?;
-        let next = current.next();
+        let next = expected_revision.next();
         if integer(next.as_u64())? > MAX_WIRE_INTEGER {
             return Err(stale());
         }
@@ -282,7 +302,7 @@ impl Completion {
                 integer(next.as_u64())?,
                 terminal.then_some(now.as_i64()),
                 task.run_id().to_string(),
-                integer(current.as_u64())?,
+                integer(expected_revision.as_u64())?,
             ],
         )?;
         if changed != 1 {
