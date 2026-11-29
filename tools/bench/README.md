@@ -106,6 +106,8 @@ docker volume rm unleash-bench-<conteneur>-cargo-home
 
 Pour les bancs dédiés, le nom complet des volumes s’obtient par `docker volume ls --filter name=<conteneur>`. La création par le nom physique du banc commun rattache par défaut les deux volumes indiqués ci-dessus. Pour employer le tmpfs d’un conteneur existant, utiliser son nom explicite avec `UNLEASH_BENCH_STORAGE=tmpfs`.
 
+Un banc nommé qui monte le volume commun reçoit le profil de campagne du sélecteur `shared` (`CARGO_INCREMENTAL=0`, `CARGO_PROFILE_TEST_DEBUG=0`, `CARGO_PROFILE_DEV_DEBUG=0`) : sans lui, une campagne y compile une seconde famille d’artefacts, plus de 100 Go, et sature le disque de la machine virtuelle. Tout contrôle est en outre refusé quand le volume de compilation a moins de `UNLEASH_BENCH_MIN_FREE_KIB` de libres. Voir [RETEX-012](../../.claude/dev/retours-experience.md#retex-012--un-banc-nommé-sur-le-volume-de-compilation-commun-compile-une-seconde-famille-dartefacts).
+
 | Sous-commande de `bench.sh` | Effet |
 | --- | --- |
 | `preflight <conteneur>` | Vérifie l’API, l’état `running` et le réseau `none`, l’inactivité, les versions, une écriture dans `/work`, `/tmp`, `/cargo-target` et `/cargo-home`, le lien du registre, la présence de GTK 3 et de WebKitGTK. |
@@ -155,6 +157,7 @@ sh tools/bench/bench.sh run <conteneur> <label> <journal>.log 5400 cargo +1.94.1
 | `UNLEASH_BENCH_SOURCE_SHA` | SHA Git complet attendu par `run`, `cargo` et `renderer`, relu sous le verrou avant la commande. | obligatoire avec `shared` |
 | `UNLEASH_BENCH_LOGS` | Dossier des journaux de `gates.sh`, un fichier `<label>-<contrôle>.log` par contrôle. | `.claude/cache/bench/logs` du dépôt |
 | `UNLEASH_BENCH_LOG_DIR` | Dossier des journaux de `bench-qualify.sh`. | `.claude/evidence/bench/qualify` du checkout racine |
+| `UNLEASH_BENCH_MIN_FREE_KIB` | Espace libre minimal du volume de compilation, en Kio, pour lancer un contrôle. | `20971520` (20 Gio) |
 | `UNLEASH_BENCH_SHELL_LIMIT` | Délai de `shell`. | `900s` |
 | `UNLEASH_BENCH_BUILD_LIMIT` | Délai de `build.sh`. | `3600s` |
 | `UNLEASH_BENCH_IN_MEMORY` | Chemin du script déjà lu en mémoire par sa garde. Ne pas le fixer. | aucun |
@@ -170,6 +173,7 @@ L’étiquette par défaut figure dans `build.sh` et dans `bench.sh`. Toute modi
 - Cargo s’exécute avec `--locked --offline`. `RUSTFLAGS=-D warnings` et `CI=1` sont fixés comme dans la CI ; `CARGO_TARGET_DIR=/cargo-target` et `CARGO_HOME=/cargo-home` vivent dans les volumes du conteneur, jamais sur le partage SMB.
 - Le banc refuse un conteneur arrêté, au réseau inattendu ou occupé, et signale une « issue inconnue » quand le processus invité n’a pas fini normalement. Attendre, réconcilier les effets déjà engagés, ne pas forcer.
 - Docker est partagé avec d’autres piles. Ne toucher qu’aux conteneurs et volumes créés pour son propre usage, et les retirer sans force en fin d’usage. Un volume de compilation partagé ne se retire pas avec le banc qui l’a monté.
+- Un test qui lance le vrai `unleashd` le possède par `unleash_testkit::OwnedChild` : un démon oublié par un test en échec occupe le banc et fait refuser tout contrôle suivant. Après un contrôle qui lance le démon, `docker top <conteneur> -eo pid,ppid,etime,args` ne doit montrer que docker-init et `sleep`. Voir [RETEX-013](../../.claude/dev/retours-experience.md#retex-013--un-test-qui-lance-un-processus-le-possède-jusquà-sa-fin).
 - Avant une longue série, exécuter chaque chemin du banc sur un cas réel et lire le résultat : `sh -n` et ShellCheck ne qualifient pas un script. Voir [RETEX-009](../../.claude/dev/retours-experience.md#retex-009--qualifier-un-script-de-banc-par-sa-première-exécution-réelle).
 
 ## Relevé de l’avancement R7

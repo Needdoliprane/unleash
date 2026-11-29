@@ -1973,9 +1973,8 @@ pub(crate) fn execute_restore_backup(
     req: &RestoreBackupRequest,
     target_config: &StoreConfig,
 ) -> Result<RestoreActivationResult, StoreError> {
-    let val = validate_backup_dir(&req.backup_dir, target_config)?;
-
-    // Refuser l'ancienne lignée avant toute recherche de reçu ou allocation.
+    // Refuser l'ancienne lignée avant toute recherche de sauvegarde, de reçu ou allocation
+    // (REQ-REC-005, REQ-REC-007) : une autorité périmée n'apprend rien de la cible.
     if target_config.db_path.try_exists()? {
         let connection = Connection::open_with_flags(
             &target_config.db_path,
@@ -1996,6 +1995,7 @@ pub(crate) fn execute_restore_backup(
             });
         }
     }
+    let val = validate_backup_dir(&req.backup_dir, target_config)?;
     if req.target_data_root == req.backup_dir {
         return Err(StoreError::InvalidArgument {
             reason: None,
