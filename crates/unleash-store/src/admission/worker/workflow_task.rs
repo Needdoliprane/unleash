@@ -282,6 +282,7 @@ impl WorkflowTaskBinding {
         let plan = self.committed_plan.as_ref().ok_or_else(unavailable)?;
         let project = plan.project_id.parse()?;
         let role = plan.resolve_role((conn, config), &self.coordinates, node)?;
+        let role_hash = role.content_hash;
         let (contract, profile) = role.read_pinned_entry_contract(conn, config, project)?;
         let pin = role.pinned_entry_skill(conn, project, &plan.role_version_id)?;
         let skill = task.entry_skill().ok_or_else(unavailable)?;
@@ -299,7 +300,7 @@ impl WorkflowTaskBinding {
             project,
             node_id: self.node_id.clone(),
             plan_hash: parse_hash(&plan.bundle_hash)?,
-            role_hash: role.content_hash,
+            role_hash,
         })
     }
 
