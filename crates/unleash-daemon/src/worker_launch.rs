@@ -369,6 +369,8 @@ impl RunningInvocationWorker {
         self.close_with_completion(None).await
     }
 
+    /// A refused completion keeps its lease and slot in reconciliation. Once that write
+    /// is durable, the supervisor can accept another worker after a confirmed normal exit.
     pub(crate) async fn close_with_completion(
         self,
         completion: Option<(EventCursor, Sha256Digest)>,
@@ -387,7 +389,6 @@ impl RunningInvocationWorker {
         let store = store
             .upgrade()
             .ok_or(WorkerLaunchError::ContinuationNotRecorded { start_cursor })?;
-        let mut completion_error = None;
         if let Some(completion) = completion
             && let Ok(status) = &exit
             && status.success()
@@ -395,18 +396,32 @@ impl RunningInvocationWorker {
             let exit = *status;
             let store = Arc::clone(&store);
             let preparation = preparation.clone();
+            let attempt_id = preparation.attempt_id;
             let identity = identity.clone();
             let committed = tokio::task::spawn_blocking(move || {
                 store.finish_native_sequence(
-                    preparation, (start_cursor, identity), completion, exit, sequence::evaluate_done,
+                    preparation,
+                    (start_cursor, identity),
+                    completion,
+                    exit,
+                    sequence::evaluate_done,
                 )
             })
             .await;
-            completion_error = Some(match committed {
+            match committed {
                 Ok(Ok(_)) => return Ok(()),
-                Ok(Err(error)) => WorkerLaunchError::OutputContractEvidence(error),
-                Err(_) => WorkerLaunchError::OutputPersistence,
-            });
+                Ok(Err(error)) => tracing::warn!(
+                    %attempt_id,
+                    code = %error.error_code(),
+                    reason = ?error.reason_code(),
+                    "Native sequence completion refused, reconciling the attempt"
+                ),
+                Err(error) => tracing::warn!(
+                    %attempt_id,
+                    cancelled = error.is_cancelled(),
+                    "Native sequence completion task did not return, reconciling the attempt"
+                ),
+            }
         }
         let process_exit_observed = exit.is_ok();
         let written = tokio::task::spawn_blocking(move || {
@@ -424,9 +439,6 @@ impl RunningInvocationWorker {
         .await;
         if !matches!(written, Ok(Ok(_))) {
             return Err(WorkerLaunchError::ContinuationNotRecorded { start_cursor });
-        }
-        if let Some(error) = completion_error {
-            return Err(error);
         }
         if exit?.success() {
             Ok(())
