@@ -693,7 +693,6 @@ impl EffectTarget {
     fn retains_documents(
         &self,
         conn: &Connection,
-        project: &str,
         documents: &RetainedEffectDocuments,
     ) -> Result<bool, StoreError> {
         let hashes = &documents.hashes;
@@ -918,6 +917,12 @@ fn skill_and_contract_are_local(
     let executor = skill.get("native_executor");
     let catalogue_version = match (
         skill.get("schema_version").and_then(Value::as_str),
+        executor,
+    ) {
+        (Some("unleash.skill.v1"), None) => 1,
+        (Some("unleash.skill.v2"), Some(_)) => 2,
+        _ => return Ok(false),
+    };
     // REQ-SKILL-005 / REQ-WF-001: a model-driven entry skill is the retained object of the
     // published R7 contract; the embedded schema closes its shape.
     if executor.is_none() {
@@ -930,13 +935,6 @@ fn skill_and_contract_are_local(
             return Ok(false);
         }
     }
-
-        executor,
-    ) {
-        (Some("unleash.skill.v1"), None) => 1,
-        (Some("unleash.skill.v2"), Some(_)) => 2,
-        _ => return Ok(false),
-    };
     let scope = &pin.publication.scope;
     if !only_fields(
         skill,
@@ -1175,7 +1173,6 @@ fn retained_observation_digest(
 struct VerifiedInventory {
     digest: Sha256Digest,
     target: EffectTarget,
-    project: String,
     documents: RetainedEffectDocuments,
 }
 
@@ -1410,7 +1407,7 @@ impl ScheduledAssignmentInventories {
                 )? == Some(inventory.digest)
                 && inventory
                     .target
-                    .retains_documents(tx, &inventory.project, &inventory.documents)?
+                    .retains_documents(tx, &inventory.documents)?
             {
                 continue;
             }
@@ -1466,7 +1463,6 @@ fn observed_inventory(
     Ok((documents.hashes == effects).then_some(VerifiedInventory {
         digest,
         target: pins.effects,
-        project: pins.project_id,
         documents,
     }))
 }
