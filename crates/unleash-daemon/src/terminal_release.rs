@@ -642,7 +642,7 @@ fn observe_once(
 ) -> Result<TerminalReleaseObservation, super::TerminalEffectError> {
     super::host_effect(
         || control_secrets.generate().map_err(Into::into),
-        |next| prepare_release(state, record, dispatch, next),
+        |next| prepare_release(state, record, dispatch, &next),
         |prepared| send_release(state, record, prepared),
     )
 }
@@ -653,7 +653,7 @@ fn prepare_release(
     state: &DaemonRuntimeState,
     record: &TerminalReleaseRecord,
     dispatch: DispatchId,
-    next: HostControlSecret,
+    next: &HostControlSecret,
 ) -> Result<PreparedRelease, ReleaseError> {
     let c = &record.context;
     let runtime = rendezvous(state, record)?;

@@ -421,7 +421,7 @@ fn transfer_and_observe(
     }
     super::host_effect(
         || control_secrets.generate().map_err(Into::into),
-        |next| prepare_transfer(state, record, dispatch, next),
+        |next| prepare_transfer(state, record, dispatch, &next),
         |prepared| send_transfer(state, record, dispatch, prepared),
     )
 }
@@ -432,7 +432,7 @@ fn prepare_transfer(
     state: &DaemonRuntimeState,
     record: &TerminalControlRecord,
     dispatch: DispatchId,
-    next: HostControlSecret,
+    next: &HostControlSecret,
 ) -> Result<PreparedTransfer, ControlError> {
     let c = &record.context;
     // One-use permit. A missing ACK never authorizes another call or spawn.
@@ -552,7 +552,7 @@ fn reacquire_and_observe(
 ) -> Result<TerminalControlObservation, super::TerminalEffectError> {
     super::host_effect(
         || control_secrets.generate().map_err(Into::into),
-        |next| prepare_reacquisition(state, record, dispatch, next),
+        |next| prepare_reacquisition(state, record, dispatch, &next),
         |prepared| send_reacquisition(state, record, dispatch, prepared),
     )
 }
@@ -563,7 +563,7 @@ fn prepare_reacquisition(
     state: &DaemonRuntimeState,
     record: &TerminalControlRecord,
     dispatch: DispatchId,
-    next: HostControlSecret,
+    next: &HostControlSecret,
 ) -> Result<PreparedReacquisition, ControlError> {
     let c = &record.context;
     let source = c
