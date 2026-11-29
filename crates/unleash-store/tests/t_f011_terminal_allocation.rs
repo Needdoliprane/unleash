@@ -1359,7 +1359,10 @@ fn t_f011_003_certain_launch_refusal_requires_an_unconsumed_permit() {
         TerminalAllocationState::LaunchResolved,
         "précondition : le permis est consommé"
     );
-    let action = s.inspect_broker_action(before.context.action_id).unwrap().unwrap();
+    let action = s
+        .inspect_broker_action(before.context.action_id)
+        .unwrap()
+        .unwrap();
     clock.set_utc_ms(105);
     assert!(
         matches!(

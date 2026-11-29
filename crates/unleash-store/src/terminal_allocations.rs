@@ -2072,9 +2072,7 @@ pub(crate) fn unproven_observation(
 
 /// Vrai quand la preuve OS qualifiée correspond exactement à cette phase d'observation.
 fn proves_phase(phase: &crate::BrokerPhase, proof: Option<&TerminalObservationProof>) -> bool {
-    proof.is_some_and(|p| {
-        canonical_sha256(phase).is_ok_and(|digest| p.phase_digest == digest)
-    })
+    proof.is_some_and(|p| canonical_sha256(phase).is_ok_and(|digest| p.phase_digest == digest))
 }
 
 pub(crate) fn guard_observation(

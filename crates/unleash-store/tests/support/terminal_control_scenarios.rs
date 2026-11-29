@@ -538,14 +538,20 @@ const CONSUMED_PERMIT: &str = "terminal certain refusal requires an unconsumed p
 /// Transforme la requête d'observation inconnue d'un dispatch en refus certain sans preuve OS.
 fn certain_refusal(unknown: &BrokerPhaseRequest) -> BrokerPhaseRequest {
     let mut refusal = unknown.clone();
-    if let BrokerPhase::Observation { receipt, reason, .. } = &mut refusal.phase {
+    if let BrokerPhase::Observation {
+        receipt, reason, ..
+    } = &mut refusal.phase
+    {
         receipt.state = ActionState::ObservedFailure;
         *reason = None;
     }
     refusal
 }
 
-fn resolved_control(control: &TerminalControlRecord, dispatch_id: DispatchId) -> ResolveTerminalControlRequest {
+fn resolved_control(
+    control: &TerminalControlRecord,
+    dispatch_id: DispatchId,
+) -> ResolveTerminalControlRequest {
     ResolveTerminalControlRequest {
         action_id: control.context.action_id,
         dispatch_id,
@@ -569,7 +575,9 @@ fn t_f011_003_certain_control_refusal_requires_an_unconsumed_permit() {
         let BrokerPhase::Dispatch { dispatch_id, .. } = dispatch.phase else {
             unreachable!()
         };
-        store.commit_broker_phase(certain_refusal(&unknown)).unwrap();
+        store
+            .commit_broker_phase(certain_refusal(&unknown))
+            .unwrap();
         let inspected = store
             .inspect_terminal_control_request(&request.actor_id, request.envelope.command_id)
             .unwrap()
@@ -744,7 +752,10 @@ fn release_dispatch(
     dispatch_authorizing(store, &release_authorizing(release))
 }
 
-fn inspected_release(store: &UnleashStore, request: &CommitCommandRequest) -> TerminalReleaseRecord {
+fn inspected_release(
+    store: &UnleashStore,
+    request: &CommitCommandRequest,
+) -> TerminalReleaseRecord {
     store
         .inspect_terminal_release_request(&request.actor_id, request.envelope.command_id)
         .unwrap()
@@ -762,7 +773,9 @@ fn t_f011_003_certain_release_refusal_requires_an_unconsumed_permit() {
         let BrokerPhase::Dispatch { dispatch_id, .. } = dispatch.phase else {
             unreachable!()
         };
-        store.commit_broker_phase(certain_refusal(&unknown)).unwrap();
+        store
+            .commit_broker_phase(certain_refusal(&unknown))
+            .unwrap();
         let inspected = inspected_release(&store, &request);
         assert!(inspected.state == TerminalReleaseState::Prepared);
         assert!(inspected.dispatch_id.is_none());

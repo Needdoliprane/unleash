@@ -515,7 +515,10 @@ async fn t_f011_003_certain_refusal_cannot_be_reentered_on_the_same_allocation()
         Some(ActionState::ObservedFailure),
         "précondition : le lancement est refusé certainement"
     );
-    assert!(refused.dispatch_id.is_none(), "précondition : permis intact");
+    assert!(
+        refused.dispatch_id.is_none(),
+        "précondition : permis intact"
+    );
     let data_root = fixture.runtime.store.config().data_root.clone();
 
     // Seconde entrée par le point d'entrée du lancement, avec une source qui compte.
