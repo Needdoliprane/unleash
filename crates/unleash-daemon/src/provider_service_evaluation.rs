@@ -231,7 +231,9 @@ fn spawn_provider_service_host(
         return Err(ProviderServiceLaunchError::RuntimeInUse);
     }
     let bootstrap_path = bootstrap.runtime_dir.join("bootstrap.json");
-    let secret = HostControlSecret::generate();
+    // Tiré avant toute écriture : une source d'aléa indisponible ne laisse aucun
+    // fichier (REQ-TERM-003).
+    let secret = HostControlSecret::generate()?;
     let file = OpenOptions::new()
         .write(true)
         .create_new(true)
