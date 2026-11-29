@@ -2,7 +2,8 @@
 
 use super::generation_fixture::{
     OBSERVER, admit, admit_generation_fixture, authorize_generation_dispatch,
-    fixture_service_attestation, prepare_probe, recorded_service, setup, setup_with,
+    fixture_service_attestation, generation_placement_observation as observation,
+    prepare_probe, publish_generation_placement as candidate, recorded_service, setup, setup_with,
 };
 use super::*;
 use serde_json::Value;
@@ -11,70 +12,13 @@ use unleash_protocol::{ProviderDialectKind, canonical_sha256, canonicalize_to_ve
 use unleash_store::{
     AdmissionDecision, AdmissionEligibilityObservation, AdmissionOutcome, AdmissionUnit,
     AdmissionUrgency, BrokerEvaluation, BrokerIntent, BrokerPhase, BrokerPhaseRequest,
-    ExecutionAdmissionSnapshot, PreparedProviderProbe, objects::PublishedObjectReference,
+    ExecutionAdmissionSnapshot, PreparedProviderProbe,
 };
 use unleash_testkit::ManualClock;
 
 // Issues durables d'une génération managée et d'un lancement refusé (REQ-MODEL-015).
 #[path = "provider_probe_generation_placement/outcome.rs"]
 mod outcome;
-
-fn observation(store: &UnleashStore, record: &PreparedProviderProbe) -> serde_json::Value {
-    let c = &record.context;
-    let profile = store
-        .resolve_provider_profile_snapshot(PROFILE, 1)
-        .unwrap()
-        .value
-        .unwrap();
-    let boot: String = store
-        .read_snapshot(|conn, _| {
-            Ok(
-                conn.query_row("SELECT boot_identity FROM daemon_state", [], |row| {
-                    row.get(0)
-                })?,
-            )
-        })
-        .unwrap();
-    json!({
-        "schema_version":1,"method":"managed_process_no_egress",
-        "probe_id":c.probe_id,"action_id":c.action_id,"context_digest":record.context_digest,
-        "request_manifest_hash":canonical_sha256(&record.request_manifest().unwrap()).unwrap(),
-        "profile_configuration_digest":profile.configuration_digest,"model_id":c.preparation.resolved_model_id,
-        "destination":profile.configuration.payload.endpoint(),
-        "server":{"boot_identity":boot,"process_id":771,"process_start_identity":"synthetic-identity",
-            "build_digest":Sha256Digest::from_bytes(b"synthetic build"),
-            "confinement_digest":Sha256Digest::from_bytes(b"synthetic confinement")},
-        "observed_at_ms":store.config().clock.now_ms(),"valid_until_ms":c.deadline,
-    })
-}
-
-fn candidate(store: &UnleashStore, fact: &serde_json::Value) -> PublishedObjectReference {
-    let bytes = canonicalize_to_vec(fact).unwrap();
-    let hash = Sha256Digest::from_bytes(&bytes);
-    let owner = store.config().id_generator.new_uuid().to_string();
-    let prepared = store
-        .prepare_object(PrepareObjectRequest {
-            object_hash: hash,
-            byte_length: u64::try_from(bytes.len()).unwrap(),
-            media_type: "application/json".to_owned(),
-            owner_kind: "provider_generation_placement_preparation".to_owned(),
-            owner_id: owner.clone(),
-        })
-        .unwrap();
-    store
-        .write_prepared_object_bytes(&prepared, &bytes)
-        .unwrap();
-    store
-        .publish_owned_object_reference(PublishObjectReferenceRequest {
-            pin_id: prepared.pin_id,
-            object_hash: hash,
-            object_generation: prepared.object_generation,
-            owner_kind: "provider_generation_placement_preparation".to_owned(),
-            owner_id: owner,
-            source_field: "placement".to_owned(),
-        })
-        .unwrap()
-}
 
 fn observe_fixture_eligibility(
     store: &UnleashStore,
