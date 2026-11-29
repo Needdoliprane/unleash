@@ -5,9 +5,16 @@
 //! témoins : ils ne parlent au daemon que par son socket, et ne lisent le Store qu'entre deux
 //! incarnations. Ignorés par défaut : ils exigent le worker empaqueté.
 
-#![allow(clippy::unwrap_used, clippy::panic, reason = "Témoin e2e isolé et assertions de contrat")]
+#![allow(
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "Témoin e2e isolé et assertions de contrat"
+)]
 
-#[allow(dead_code, reason = "Fixture de run partagée avec les tests du Store et du daemon")]
+#[allow(
+    dead_code,
+    reason = "Fixture de run partagée avec les tests du Store et du daemon"
+)]
 #[path = "../../unleash-store/tests/support/workflow_run.rs"]
 mod workflow_run;
 
@@ -186,7 +193,8 @@ async fn configured_profile_reference(
             request_id: RequestId::from_u128(0x59a5),
             query_type: "GetProviderProfile".to_owned(),
             project_id: create.project_id,
-            payload: serde_json::from_value(json!({"profile_id":PROFILE,"profile_version":1})).unwrap(),
+            payload: serde_json::from_value(json!({"profile_id":PROFILE,"profile_version":1}))
+                .unwrap(),
         })
         .await
         .unwrap()
@@ -292,9 +300,7 @@ fn spawn_daemon(executable: &Path, data: &Path, rendezvous: &Path) -> (OwnedChil
     );
     let stdout = child.stdout.take().unwrap();
     let mut line = String::new();
-    let read = BufReader::new(stdout)
-        .read_line(&mut line)
-        .unwrap();
+    let read = BufReader::new(stdout).read_line(&mut line).unwrap();
     assert!(read > 0, "unleashd s'est terminé sans ligne ready");
     let ready: Value = serde_json::from_str(line.trim()).unwrap();
     assert_eq!(ready.get("status").and_then(Value::as_str), Some("ready"));
@@ -303,7 +309,11 @@ fn spawn_daemon(executable: &Path, data: &Path, rendezvous: &Path) -> (OwnedChil
 }
 
 /// Lance le vrai `unleashd` depuis `executable` et attend sa ligne `--ready-json`.
-async fn start_daemon(executable: PathBuf, data: &Path, rendezvous: &Path) -> (OwnedChild, PathBuf) {
+async fn start_daemon(
+    executable: PathBuf,
+    data: &Path,
+    rendezvous: &Path,
+) -> (OwnedChild, PathBuf) {
     let (data, rendezvous) = (data.to_path_buf(), rendezvous.to_path_buf());
     blocking(move || spawn_daemon(&executable, &data, &rendezvous)).await
 }
@@ -318,7 +328,11 @@ async fn connect(socket: &Path) -> UnleashClient {
     .unwrap()
 }
 
-async fn invocation_of(client: &mut UnleashClient, create: &CommandEnvelope, reference: &str) -> Value {
+async fn invocation_of(
+    client: &mut UnleashClient,
+    create: &CommandEnvelope,
+    reference: &str,
+) -> Value {
     let invocation = reference.strip_prefix("invocation:").unwrap();
     client
         .query(&QueryEnvelope {
@@ -367,7 +381,13 @@ async fn stop_daemon(daemon: &mut OwnedChild, socket: &Path, tick: u128) {
         })
         .await
         .unwrap();
-    let revision = Revision::new(status.result.get("revision").and_then(Value::as_u64).unwrap());
+    let revision = Revision::new(
+        status
+            .result
+            .get("revision")
+            .and_then(Value::as_u64)
+            .unwrap(),
+    );
     // Hors de la plage des commandes de la fixture (le profil porte 0x5992).
     let id = 0x59b0 + tick;
     let receipt = client
@@ -409,7 +429,9 @@ fn worker_children(parent: u32) -> Vec<u32> {
         let Some((head, rest)) = stat.rsplit_once(')') else {
             continue;
         };
-        let is_worker = head.rsplit_once('(').is_some_and(|(_, comm)| comm.starts_with("unleash-agent"));
+        let is_worker = head
+            .rsplit_once('(')
+            .is_some_and(|(_, comm)| comm.starts_with("unleash-agent"));
         let is_child = rest.split_whitespace().nth(1) == Some(parent.to_string().as_str());
         if is_worker && is_child {
             found.push(pid);
@@ -465,8 +487,12 @@ async fn prepare_assignment(data: &Path, rendezvous: &Path) -> (CommandEnvelope,
         move || seed(&data)
     })
     .await;
-    let (mut daemon, socket) =
-        start_daemon(PathBuf::from(env!("CARGO_BIN_EXE_unleashd")), data, rendezvous).await;
+    let (mut daemon, socket) = start_daemon(
+        PathBuf::from(env!("CARGO_BIN_EXE_unleashd")),
+        data,
+        rendezvous,
+    )
+    .await;
     let mut client = connect(&socket).await;
     prepare_task(&mut client, &mut create).await;
     configure_profile(&mut client, &create).await;
@@ -501,7 +527,10 @@ async fn t_f003_005_unleashd_assign_task_wakes_the_worker_without_an_external_tu
     // Rien d'autre n'est envoyé au daemon : la tentative démarre seule.
     let observed = wait_running(&mut client, &create, &reference).await;
     assert_eq!(
-        observed.get("attempts").and_then(Value::as_array).map(Vec::len),
+        observed
+            .get("attempts")
+            .and_then(Value::as_array)
+            .map(Vec::len),
         Some(1)
     );
     if cfg!(target_os = "linux") {
