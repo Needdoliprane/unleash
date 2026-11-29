@@ -77,6 +77,11 @@ impl SchedulerWakeup {
             .clone()
     }
 
+    /// Vrai tant que la tâche du tour n'a pas rendu la main.
+    fn running(&self) -> bool {
+        *self.started.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Lance la tâche du tour si elle ne tourne pas déjà.
     fn start(&self, spawn: impl FnOnce(mpsc::Receiver<()>)) {
         let mut started = self.started.lock().unwrap_or_else(PoisonError::into_inner);
@@ -126,27 +131,28 @@ impl DaemonRuntimeState {
     /// sans objet : la sélection et le passage en `ready` réveillent eux-mêmes le tour.
     /// Un réveil survenu pendant un tour en déclenche un autre ; il ne porte aucun droit.
     pub(crate) fn wake_scheduler(&self) {
-        let Some(executable) = self.invocation_workers.wakeup().packaged_worker() else {
+        let wakeup = self.invocation_workers.wakeup();
+        let Some(executable) = wakeup.packaged_worker() else {
             return;
         };
         if self.current_mode() != DaemonMode::Ready {
             return;
         }
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            return;
-        };
-        let task = SchedulerTask {
-            store: Arc::clone(&self.store),
-            activity: Arc::clone(&self.broker_activity),
-            draining: self.drain_started_tx.subscribe(),
-            mode: Arc::clone(&self.mode),
-            executable,
-        };
-        let workers = self.invocation_workers.clone();
-        self.invocation_workers
-            .wakeup()
-            .start(|wakes| runtime.spawn(run_scheduler(task, workers, wakes)));
-        self.invocation_workers.wakeup().wake();
+        if !wakeup.running() {
+            let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+                return;
+            };
+            let task = SchedulerTask {
+                store: Arc::clone(&self.store),
+                activity: Arc::clone(&self.broker_activity),
+                draining: self.drain_started_tx.subscribe(),
+                mode: Arc::clone(&self.mode),
+                executable,
+            };
+            let workers = self.invocation_workers.clone();
+            wakeup.start(|wakes| runtime.spawn(run_scheduler(task, workers, wakes)));
+        }
+        wakeup.wake();
     }
 
     /// Réveils acceptés et tours achevés du tour automatique ; borne d'attente des témoins.
