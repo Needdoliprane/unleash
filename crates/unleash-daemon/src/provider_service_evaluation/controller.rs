@@ -146,6 +146,7 @@ impl ManagedProviderServiceHosts {
         true
     }
 
+    #[cfg(all(test, target_os = "macos"))]
     pub(crate) fn observe_listener(
         &self,
         store: &UnleashStore,
