@@ -36,6 +36,7 @@ mod git_inspector;
 mod git_ref_adoption;
 pub mod ipc;
 mod managed_workers;
+mod prepare_integration_service;
 mod provider_probe_connect_service;
 mod provider_probe_generation_service;
 mod provider_profile_service;

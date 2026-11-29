@@ -1476,6 +1476,14 @@ async fn handle_command_frame(
                 return false;
             }
         }
+    } else if cmd.command_type == "PrepareIntegration" {
+        match crate::prepare_integration_service::commit(state, session, cmd.clone()).await {
+            Ok(outcome) => (outcome, 1, None, None),
+            Err(ipc) => {
+                let _ = write_json_frame_timeout(stream, &ipc, RESPONSE_WRITE_TIMEOUT).await;
+                return false;
+            }
+        }
     } else if is_provider_profile_command(&cmd) {
         let committed = if cmd.command_type == "SetProviderProfile" {
             crate::provider_profile_service::commit(

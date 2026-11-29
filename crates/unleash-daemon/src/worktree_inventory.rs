@@ -293,7 +293,7 @@ fn hidden() -> IpcError {
 
 /// Projette un échec de collecte vers l'erreur commune du contrat F010. Le message porte la
 /// cause observée : nom de l'étape et code de sortie, jamais un chemin ni une sortie Git.
-fn to_ipc_error(error: &InventoryError) -> IpcError {
+pub(crate) fn to_ipc_error(error: &InventoryError) -> IpcError {
     match error {
         InventoryError::GitUnavailable { .. } | InventoryError::VersionUnsupported => {
             IpcError::from_reason(

@@ -7,7 +7,7 @@ use serde::{
     Deserialize, Deserializer, Serialize,
     de::{DeserializeOwned, IgnoredAny},
 };
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use unleash_domain::{MissionId, ProjectId, Revision, Sha256Digest};
 use unleash_protocol::{MAX_FRAME_BYTES, ProtocolError, ReasonCode, from_json_str_strict};
 use uuid::Uuid;
@@ -1040,6 +1040,61 @@ impl EntrySkill {
 }
 
 impl RunPlan {
+    /// Resolve the deliberately bounded integration profile from immutable Run inputs.
+    pub(crate) fn fast_forward_integration_inputs(
+        &self,
+        conn: &Connection,
+        config: &StoreConfig,
+        selection: &unleash_protocol::git_integration::PrepareIntegrationPayload,
+    ) -> Result<Option<(Value, Value)>, StoreError> {
+        self.revalidate_start(conn)?;
+        let workflow: Value = read_document(conn, config, self.definition_hash)?;
+        let expected = json!({
+            "source_missions": [selection.mission_id],
+            "target_ref": selection.target_ref,
+            "strategy": "ff_only",
+        });
+        let Some(task) = workflow.get("body") else {
+            return Ok(None);
+        };
+        let scope_is_bound = task
+            .get("scope_key")
+            .and_then(Value::as_str)
+            .is_some_and(|key| self.scopes.contains_key(key));
+        if task.get("kind").and_then(Value::as_str) != Some("task")
+            || task.get("task_type").and_then(Value::as_str) != Some("integrate")
+            || !scope_is_bound
+            || task.get("inputs") != Some(&expected)
+        {
+            return Ok(None);
+        }
+        let Some(RunBinding::Bound { entry_skill, .. }) = task
+            .get("binding")
+            .and_then(Value::as_str)
+            .and_then(|binding| self.bindings.get(binding))
+        else {
+            return Ok(None);
+        };
+        let skill: Value = read_document(conn, config, entry_skill.content_hash)?;
+        let strategy_is_typed = skill
+            .pointer("/input_schema/properties/strategy")
+            .is_some_and(|property| {
+                property.get("type").and_then(Value::as_str) == Some("string")
+                    && property
+                        .get("enum")
+                        .and_then(Value::as_array)
+                        .is_some_and(|values| values.contains(&json!("ff_only")))
+            });
+        let integration_is_declared = skill
+            .get("requested_capabilities")
+            .and_then(Value::as_array)
+            .is_some_and(|capabilities| capabilities.contains(&json!("git.integrate")));
+        Ok(skill
+            .get("input_schema")
+            .filter(|_| strategy_is_typed && integration_is_declared)
+            .map(|schema| (schema.clone(), expected)))
+    }
+
     pub(crate) fn require_current_project_scopes(
         &self,
         project: ProjectId,

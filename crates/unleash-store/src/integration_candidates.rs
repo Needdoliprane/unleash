@@ -148,6 +148,16 @@ pub(crate) fn record_prepared_integration_candidate_tx(
     input: PreparedIntegrationCandidateInput,
     id_generator: &dyn IdGeneratorPort,
 ) -> Result<IntegrationCandidateRecord, StoreError> {
+    record_candidate_with_id_tx(tx, input, || {
+        IntegrationCandidateId::from_uuid(id_generator.new_uuid())
+    })
+}
+
+pub(crate) fn record_candidate_with_id_tx(
+    tx: &Transaction<'_>,
+    input: PreparedIntegrationCandidateInput,
+    allocate_id: impl FnOnce() -> IntegrationCandidateId,
+) -> Result<IntegrationCandidateRecord, StoreError> {
     ensure_command_write_mode(&read_daemon_state_tx(tx)?)?;
     validate_git_coordinates(&input.target, &input.source_oid, &input.new_oid).map_err(invalid)?;
     let project = get_project_conn(tx, input.project_id)?;
@@ -169,7 +179,7 @@ pub(crate) fn record_prepared_integration_candidate_tx(
         return Err(invalid("identifiant de dépôt ambigu dans le projet"));
     }
     let record = IntegrationCandidateRecord {
-        candidate_id: IntegrationCandidateId::from_uuid(id_generator.new_uuid()),
+        candidate_id: allocate_id(),
         revision: Revision::INITIAL,
         project_id: input.project_id,
         project_revision: project.revision,

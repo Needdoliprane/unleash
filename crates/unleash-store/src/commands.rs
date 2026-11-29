@@ -102,6 +102,8 @@ pub enum AggregateKind {
     DiscoveryQuery,
     /// Reçu de décision de découverte.
     DiscoveryReceipt,
+    /// Essai de préparation d'un candidat Git.
+    IntegrationAttempt,
 }
 
 impl AggregateKind {
@@ -140,6 +142,7 @@ impl AggregateKind {
             Self::DiscoveryIntent => "discovery_intent",
             Self::DiscoveryQuery => "discovery_query",
             Self::DiscoveryReceipt => "discovery_receipt",
+            Self::IntegrationAttempt => "integration_attempt",
         }
     }
 }
@@ -704,6 +707,8 @@ pub enum CommandMutation {
     DiscoverResources(Box<DiscoverResourcesPayload>),
     /// Engagement d'une décision et de ses octets préparés par le Store.
     RecordDiscoveryDecision(Box<crate::discovery::decision::PreparedDiscoveryDecision>),
+    /// Candidat immuable après observation de la préparation Git réservée.
+    CompleteIntegrationPreparation(Box<crate::CompletedIntegrationPreparation>),
 }
 
 /// Événement à journaliser dans la même transaction que la mutation.
@@ -1025,6 +1030,7 @@ pub(crate) fn classify_command_replay(
         CommandReplayRow::read,
     ).optional()?;
     let Some(row) = existing else {
+        crate::integration_preparation::require_unreserved_command_key(conn, actor, envelope)?;
         return Ok(None);
     };
     let lineage_bound = matches!(
@@ -1039,6 +1045,7 @@ pub(crate) fn classify_command_replay(
             | crate::workflow_validation::COMMAND
             | crate::workflow_publication::COMMAND
             | crate::discovery::decision::COMMAND
+            | crate::integration_preparation::COMMAND
     ) || (envelope.command_type == "AcquireTerminal"
         && envelope.payload.contains_key("terminal_id"))
         || (envelope.command_type == crate::agent_creation::COMMAND
@@ -1101,6 +1108,7 @@ pub(crate) fn tx_commit_command(
     crate::discovery::query::validate_identity(req)?;
     crate::discovery::decision::validate_identity(req)?;
     crate::mission_scope::validate_identity(req)?;
+    crate::integration_preparation::validate_command(req)?;
     crate::terminal_allocations::validate_command(tx, req)?;
 
     // Étape 2 : Rechercher `(actor_id, command_id)` dans `command_receipts`
@@ -1558,7 +1566,7 @@ pub(crate) fn insert_agent_and_session(
 }
 
 pub(crate) fn ensure_scope_not_frozen_tx(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     project_id: Option<ProjectId>,
     scope_key: Option<&str>,
     run_id: Option<RunId>,
@@ -1788,6 +1796,13 @@ fn apply_command_mutation(
 ) -> Result<Revision, StoreError> {
     let exp_i64 = i64::try_from(expected_rev.as_u64()).unwrap_or(0);
     match mutation {
+        CommandMutation::CompleteIntegrationPreparation(prepared) => {
+            let event =
+                crate::integration_preparation::commit_tx(tx, config, daemon, now_ms, prepared)?;
+            let revision = event.aggregate_revision;
+            generated_events.push(event);
+            Ok(revision)
+        }
         CommandMutation::DeclareWorkIntent(payload) => {
             let event = crate::discovery::declare_intent_tx(
                 tx, daemon, now_ms, receipt_id, envelope, actor_id, payload,

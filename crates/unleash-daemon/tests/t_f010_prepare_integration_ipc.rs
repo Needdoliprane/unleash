@@ -14,12 +14,14 @@ mod fixture;
 #[path = "../../unleash-store/tests/support/workflow_run.rs"]
 mod workflow_run;
 
+use std::path::Path;
+
 use serde_json::json;
 use unleash_client::UnleashClient;
 use unleash_domain::RequestId;
 use unleash_protocol::{
-    CommandEnvelope, CommandReceipt, CommandReceiptInspection, LineageStatus, ProtocolVersion,
-    QueryEnvelope, ReceiptState,
+    CommandEnvelope, CommandReceipt, CommandReceiptInspection, EventCausation, EventEnvelope,
+    LineageStatus, ProtocolVersion, QueryEnvelope, ReceiptState, WorktreeItem, canonical_sha256,
 };
 use unleash_store::{IntegrationCandidateId, IntegrationTargetPrecondition};
 use uuid::Uuid;
@@ -53,6 +55,31 @@ fn candidate_id(receipt: &CommandReceipt) -> TestResult<IntegrationCandidateId> 
     Ok(IntegrationCandidateId::from_uuid(Uuid::parse_str(id)?))
 }
 
+fn check_prepared_event(
+    event: &EventEnvelope,
+    receipt: &CommandReceipt,
+    candidate: IntegrationCandidateId,
+    worktree: &WorktreeItem,
+    fixture: &IntegrationFixture,
+) -> TestResult {
+    assert_eq!(event.command_id, Some(receipt.command_id));
+    assert_eq!(event.causation, EventCausation::from_command_receipt(receipt.receipt_id));
+    assert_eq!(event.aggregate_revision, receipt.new_revision);
+    let worktree_id = Path::new(&worktree.path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or("identité du worktree préparé absente")?;
+    assert_eq!(event.payload.get("worktree_id"), Some(&json!(worktree_id)));
+    assert_eq!(event.payload.get("candidate_id"), Some(&json!(candidate.to_string())));
+    assert_eq!(event.payload.get("strategy"), Some(&json!("ff_only")));
+    assert_eq!(event.payload.get("parents"), Some(&json!([fixture.old_oid])));
+    assert_eq!(
+        event.payload.get("validation_digest"),
+        Some(&json!(canonical_sha256(&json!([]))?))
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn t_f010_004_prepares_and_reopens_a_fast_forward_candidate() -> TestResult {
     let fixture = IntegrationFixture::new().await?;
@@ -69,6 +96,7 @@ async fn t_f010_004_prepares_and_reopens_a_fast_forward_candidate() -> TestResul
     assert_eq!(receipt.aggregate_id, command.aggregate_id);
     assert_eq!(receipt.state, ReceiptState::Completed);
     let candidate_id = candidate_id(&receipt)?;
+    let worktree = fixture.managed_worktree(&mut client).await?;
     assert_eq!(fixture.target_oid().await?, fixture.old_oid);
     assert_eq!(fixture.checkout_bytes().await?, checkout);
 
@@ -81,7 +109,8 @@ async fn t_f010_004_prepares_and_reopens_a_fast_forward_candidate() -> TestResul
     daemon.shutdown_graceful("F010 candidate prepared").await?;
     drop(daemon);
 
-    let candidate = fixture.read_candidate(candidate_id).await?;
+    let (candidate, prepared) = fixture.read_prepared_result(candidate_id, &receipt).await?;
+    check_prepared_event(&prepared, &receipt, candidate_id, &worktree, &fixture)?;
     assert_eq!(candidate.candidate_id, candidate_id);
     assert_eq!(Some(candidate.project_id), command.project_id);
     assert_eq!(candidate.project_revision, project_revision);
@@ -102,11 +131,12 @@ async fn t_f010_004_prepares_and_reopens_a_fast_forward_candidate() -> TestResul
     assert_eq!(retained, inspection);
     command.request_id = RequestId::from_u128(0xf010_0422);
     assert_eq!(client.send_command(&command).await?, receipt);
+    assert_eq!(fixture.managed_worktree(&mut client).await?.path, worktree.path);
     drop(client);
     daemon.shutdown_graceful("F010 candidate replay checked").await?;
     drop(daemon);
 
-    assert_eq!(fixture.read_candidate(candidate_id).await?, candidate);
+    assert_eq!(fixture.read_prepared_result(candidate_id, &receipt).await?, (candidate, prepared));
     assert_eq!(fixture.target_oid().await?, fixture.old_oid);
     assert_eq!(fixture.checkout_bytes().await?, checkout);
     Ok(())

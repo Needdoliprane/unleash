@@ -9,14 +9,19 @@ use tokio::process::Command;
 use unleash_client::{ClientConfig, UnleashClient};
 use unleash_daemon::{DaemonConfig, DaemonHandle, DaemonStartOutcome, UnleashDaemon};
 use unleash_domain::{
-    ActorId, AgentLevel, CommandId, MissionId, ProjectId, RequestId, Revision, Sha256Digest,
+    ActorId, AgentLevel, CommandId, MissionId, ProjectId, RequestId, Revision, Sequence,
+    Sha256Digest,
 };
 use unleash_platform::{current_boot_identity, effective_uid};
 use unleash_protocol::{
-    ClientKind, CommandEnvelope, GitObjectFormat, GitObjectId, ProtocolVersion, QueryEnvelope,
-    ReceiptState, canonical_sha256,
+    ClientKind, CommandEnvelope, CommandReceipt, EventEnvelope, GitObjectFormat, GitObjectId,
+    ListWorktreesResult, ProtocolVersion, QueryEnvelope, ReceiptState, WorktreeItem,
+    WorktreeOwnership, canonical_sha256,
 };
-use unleash_store::{IntegrationCandidateId, IntegrationCandidateRecord, StoreConfig, UnleashStore};
+use unleash_store::{
+    IntegrationCandidateId, IntegrationCandidateRecord, ReadEventsOutcome, StoreConfig,
+    UnleashStore,
+};
 use unleash_testkit::local_test_dir;
 use uuid::Uuid;
 
@@ -34,7 +39,7 @@ const STRATEGY: &str = "ff_only";
 const TRACKED: &str = "tracked.txt";
 
 pub(super) struct IntegrationFixture {
-    _data: TempDir,
+    data: TempDir,
     _rendezvous: TempDir,
     repository: TempDir,
     template: TempDir,
@@ -68,7 +73,7 @@ impl IntegrationFixture {
         let (project, definition_hash) =
             tokio::task::spawn_blocking(move || seed_workflow(seed_config)).await??;
         Ok(Self {
-            _data: data,
+            data,
             _rendezvous: rendezvous,
             repository,
             template,
@@ -321,19 +326,61 @@ impl IntegrationFixture {
         ])
     }
 
-    pub(super) async fn read_candidate(
+    pub(super) async fn managed_worktree(
+        &self,
+        client: &mut UnleashClient,
+    ) -> TestResult<WorktreeItem> {
+        let inventory: ListWorktreesResult = serde_json::from_value(
+            self.query(
+                client,
+                0xf010_0423,
+                "ListWorktrees",
+                Map::from_iter([("repo_id".to_owned(), json!(REPO_ID))]),
+            )
+            .await?,
+        )?;
+        assert_eq!(inventory.repo_id, REPO_ID);
+        assert_eq!(inventory.project_id, self.project);
+        assert!(inventory.next_cursor.is_none());
+        let mut managed = inventory
+            .items
+            .into_iter()
+            .filter(|item| item.ownership == WorktreeOwnership::Managed);
+        let worktree = managed.next().ok_or("worktree d’intégration géré absent")?;
+        assert!(managed.next().is_none());
+        let parent = self.data.path().canonicalize()?.join("worktrees");
+        assert_eq!(Path::new(&worktree.path).parent(), Some(parent.as_path()));
+        assert_eq!(worktree.head_oid.as_ref(), Some(&self.source_oid));
+        assert!(worktree.branch_ref.is_none());
+        Ok(worktree)
+    }
+
+    pub(super) async fn read_prepared_result(
         &self,
         candidate: IntegrationCandidateId,
-    ) -> TestResult<IntegrationCandidateRecord> {
+        receipt: &CommandReceipt,
+    ) -> TestResult<(IntegrationCandidateRecord, EventEnvelope)> {
         let config = self.store.clone();
         let project = self.project;
-        Ok(tokio::task::spawn_blocking(move || {
+        let cursor = receipt.event_cursor;
+        let attempt = receipt.aggregate_id;
+        tokio::task::spawn_blocking(move || {
             let store = UnleashStore::open(config)?;
             let record = store.get_integration_candidate(project, candidate);
+            let events = store.read_events(cursor.stream_id, Sequence::new(0), 100, None);
             store.shutdown()?;
-            record
+            let ReadEventsOutcome::Events { events, .. } = events? else {
+                return Err("lecture du journal d’intégration indisponible".into());
+            };
+            let mut observations = events.into_iter().filter(|event| {
+                event.aggregate_id == attempt && event.event_type == "IntegrationPrepared"
+            });
+            let prepared = observations.next().ok_or("événement IntegrationPrepared absent")?;
+            assert!(observations.next().is_none());
+            assert_eq!(prepared.sequence, cursor.sequence);
+            Ok((record?, prepared))
         })
-        .await??)
+        .await?
     }
 }
 
