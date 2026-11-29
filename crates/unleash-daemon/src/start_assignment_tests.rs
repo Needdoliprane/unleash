@@ -818,7 +818,7 @@ async fn user_preferences_resolve_exact_skill_and_profile_namespaces_independent
 #[tokio::test]
 async fn queues_the_first_task_from_start_run_and_recovers_its_receipt() {
     let mut route = route().await;
-    configure_assignment_policy(&mut route).await;
+    configure_assignment_policy(&mut route, None).await;
     let hash = publish(&route, true).await.unwrap();
     configure_profile(&mut route.client, &route.assign, PROFILE, 1).await;
     let receipt = route.client.send_command(&route.assign).await.unwrap();
@@ -1023,7 +1023,7 @@ fn admit_with_test_observation(
 #[tokio::test]
 async fn refuses_a_bundle_profile_digest_that_differs_from_its_configured_version() {
     let mut route = route().await;
-    configure_assignment_policy(&mut route).await;
+    configure_assignment_policy(&mut route, None).await;
     let result = publish(&route, false).await;
     assert!(
         matches!(result, Err(StoreError::EvidenceUnavailable(message))
