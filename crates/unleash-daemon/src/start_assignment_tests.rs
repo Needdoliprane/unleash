@@ -1,6 +1,11 @@
 //! IPC qualification of the first task's published context and assignment.
 
-use std::{os::unix::fs::PermissionsExt, path::Path, sync::Arc};
+use std::{
+    os::unix::fs::PermissionsExt,
+    path::Path,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use serde_json::{Value, json};
 use unleash_client::{ClientConfig, ClientError, UnleashClient};
@@ -1442,4 +1447,209 @@ async fn admit_attested_assignment(
     })
     .await
     .unwrap();
+}
+
+// ---- Réveil automatique du tour (REQ-AGENT-005) ----
+
+const WORKER_START_DEADLINE: Duration = Duration::from_secs(10);
+
+fn packaged_worker() -> std::path::PathBuf {
+    let executable = std::path::PathBuf::from(
+        std::env::var_os("UNLEASH_TEST_AGENT_WORKER_BIN").expect("packaged Rust worker path"),
+    );
+    assert!(executable.is_absolute() && executable.is_file());
+    executable
+}
+
+/// État durable d'une invocation et de son worker, lu par le port lecteur du Store.
+#[derive(Debug, PartialEq, Eq)]
+struct WorkerStart {
+    state: String,
+    attempts: Vec<String>,
+    events: Vec<String>,
+    evidence_producer: Option<String>,
+    reservations: Vec<String>,
+    started: Option<(u32, String, String)>,
+}
+
+fn worker_start(store: &UnleashStore, invocation: InvocationId) -> WorkerStart {
+    let key = invocation.to_string();
+    store
+        .read_snapshot(|db, _| {
+            let state: String = db.query_row(
+                "SELECT state FROM invocations WHERE invocation_id=?1",
+                [&key],
+                |row| row.get(0),
+            )?;
+            let attempts = db
+                .prepare("SELECT state FROM invocation_attempts WHERE invocation_id=?1 ORDER BY ordinal")?
+                .query_map([&key], |row| row.get(0))?
+                .collect::<Result<Vec<String>, _>>()?;
+            let events = db
+                .prepare("SELECT event_type FROM events WHERE aggregate_type='invocation' AND aggregate_id=?1 ORDER BY sequence")?
+                .query_map([&key], |row| row.get(0))?
+                .collect::<Result<Vec<String>, _>>()?;
+            let evidence_producer: Option<String> = db
+                .query_row(
+                    "SELECT p.principal_id FROM events e
+                     JOIN evidence v ON v.evidence_id=json_extract(e.payload_json,'$.eligibility_evidence_id')
+                     JOIN principals p ON p.principal_id=v.producer_id
+                     WHERE e.aggregate_type='invocation' AND e.aggregate_id=?1 AND e.event_type='InvocationAdmitted'",
+                    [&key],
+                    |row| row.get(0),
+                )
+                .ok();
+            let reservations = db
+                .prepare("SELECT c.state FROM execution_reservation_owners o JOIN capacity_reservations c ON c.reservation_id=o.reservation_id WHERE o.invocation_id=?1 ORDER BY c.reservation_id")?
+                .query_map([&key], |row| row.get(0))?
+                .collect::<Result<Vec<String>, _>>()?;
+            let started = db
+                .query_row(
+                    "SELECT json_extract(payload_json,'$.process_identity.pid'),
+                            json_extract(payload_json,'$.process_identity.boot_identity'),
+                            json_extract(payload_json,'$.process_identity.start_identity')
+                     FROM events WHERE aggregate_type='invocation' AND aggregate_id=?1 AND event_type='InvocationStarted'",
+                    [&key],
+                    |row| Ok((row.get::<_, i64>(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .ok()
+                .map(|(pid, boot, start): (i64, String, String)| {
+                    (u32::try_from(pid).unwrap(), boot, start)
+                });
+            Ok(WorkerStart {
+                state,
+                attempts,
+                events,
+                evidence_producer,
+                reservations,
+                started,
+            })
+        })
+        .unwrap()
+}
+
+async fn wait_for_worker_start(daemon: &DaemonHandle, invocation: InvocationId) -> WorkerStart {
+    let store = Arc::clone(&daemon.test_runtime_state().store);
+    tokio::task::spawn_blocking(move || {
+        let deadline = Instant::now() + WORKER_START_DEADLINE;
+        loop {
+            let start = worker_start(&store, invocation);
+            if start.state == "running" {
+                return start;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "le daemon n'a pas démarré le worker de {invocation}: {start:?}"
+            );
+            std::thread::sleep(remaining.min(Duration::from_millis(20)));
+        }
+    })
+    .await
+    .unwrap()
+}
+
+fn assert_live_worker(start: &WorkerStart) -> unleash_platform::OsProcessIdentity {
+    use unleash_platform::{
+        ProcessVerification, inspect_process_identity, verify_process_identity,
+    };
+
+    let (pid, boot, start_identity) = start.started.clone().expect("one durable start");
+    let identity = inspect_process_identity(pid).unwrap();
+    assert_eq!(identity.pid, pid);
+    assert_eq!(identity.owner_uid, effective_uid());
+    assert_eq!(identity.boot_identity.as_str(), boot);
+    assert_eq!(identity.start_identity.as_str(), start_identity);
+    assert_eq!(
+        verify_process_identity(&identity).unwrap(),
+        ProcessVerification::Match
+    );
+    identity
+}
+
+// T-F003-005 / AC-F003-005 / REQ-AGENT-005 — Après `AssignTask` et son observation, le daemon
+// déclenche lui-même le tour qui prépare les comptes du candidat exact et lance son worker.
+#[tokio::test]
+#[ignore = "requires the packaged Rust worker via UNLEASH_TEST_AGENT_WORKER_BIN"]
+async fn t_f003_005_assign_task_wakes_the_daemon_turn_and_starts_the_worker_once() {
+    use unleash_domain::StopOutcome;
+    use unleash_platform::ProcessVerification;
+
+    let mut route = route_with_role(true).await;
+    assert!(route.daemon.select_packaged_worker(packaged_worker()));
+    let (receipt, invocation) = queue_zero_call_assignment(&mut route).await;
+    assert_eq!(receipt.state, ReceiptState::Accepted);
+    // Aucun tour n'est demandé par le test : le daemon observe, décide, réserve et lance.
+    let started = wait_for_worker_start(&route.daemon, invocation).await;
+    assert_eq!(started.state, "running");
+    assert_eq!(started.attempts, ["running"]);
+    assert_eq!(
+        started.events,
+        [
+            "InvocationQueued",
+            "InvocationAdmitted",
+            "InvocationWorkerLaunchPrepared",
+            "InvocationStarted"
+        ]
+    );
+    assert_eq!(
+        started.evidence_producer.as_deref(),
+        Some("system:invocation-eligibility")
+    );
+    assert_eq!(started.reservations, ["held"]);
+    let identity = assert_live_worker(&started);
+    let store = Arc::clone(&route.daemon.test_runtime_state().store);
+    tokio::task::spawn_blocking(move || {
+        use unleash_store::AdmissionUnit;
+
+        let pool = store.global_execution_pool_id().unwrap();
+        let snapshot = store.execution_admission_snapshot(pool).unwrap();
+        assert_eq!(snapshot.pool.current_occupation, 1);
+        assert_eq!(snapshot.active.len(), 1);
+        assert_eq!(snapshot.active[0].unit, AdmissionUnit::Invocation(invocation));
+        assert!(snapshot.queued.is_empty());
+        // Comptes du candidat exact : politique à zéro appel, aucune réservation budgétaire.
+        let budgets: i64 = store
+            .read_snapshot(|db, _| {
+                Ok(db.query_row(
+                    "SELECT count(*) FROM budget_reservations",
+                    [],
+                    |row| row.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(budgets, 0);
+    })
+    .await
+    .unwrap();
+    let observed = route
+        .client
+        .query(&QueryEnvelope {
+            protocol_version: ProtocolVersion,
+            request_id: RequestId::from_u128(0x5ab1),
+            query_type: "GetInvocation".to_owned(),
+            project_id: route.assign.project_id,
+            payload: serde_json::from_value(json!({"invocation_id":invocation})).unwrap(),
+        })
+        .await
+        .unwrap()
+        .result;
+    assert_eq!(observed.get("state"), Some(&json!("running")));
+    let attempts = observed
+        .get("attempts")
+        .and_then(Value::as_array)
+        .unwrap();
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0].get("state"), Some(&json!("running")));
+    drop(route.client);
+    let report = route
+        .daemon
+        .shutdown_graceful("finish automatic wake fixture")
+        .await
+        .unwrap();
+    assert_eq!(report.outcome, StopOutcome::Complete);
+    assert_eq!(
+        unleash_platform::verify_process_identity(&identity).unwrap(),
+        ProcessVerification::Exited
+    );
 }

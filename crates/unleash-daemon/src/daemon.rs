@@ -367,6 +367,32 @@ impl DaemonHandle {
             .await
     }
 
+    /// Sélectionne le worker d'invocation empaqueté de cette incarnation.
+    ///
+    /// La bibliothèque n'en choisit aucun : le runtime hôte qui embarque le
+    /// daemon le désigne en Rust, sans chemin piloté par l'IPC ou
+    /// l'environnement. Tant qu'aucun worker n'est sélectionné, le daemon
+    /// n'engage aucune admission automatique.
+    ///
+    /// # Annulation
+    ///
+    /// L'appel est synchrone et n'a aucun effet durable.
+    ///
+    /// # Erreurs
+    ///
+    /// Retourne `false` si le daemon est déjà arrêté.
+    pub fn select_packaged_worker(&self, executable: PathBuf) -> bool {
+        self.runtime
+            .upgrade()
+            .is_some_and(|runtime| {
+                runtime
+                    .invocation_workers
+                    .wakeup
+                    .select_packaged_worker(executable);
+                true
+            })
+    }
+
     /// Déclenche un arrêt contrôlé et attend le rapport final de drainage.
     ///
     /// # Errors

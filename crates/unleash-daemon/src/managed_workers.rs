@@ -12,10 +12,14 @@ use unleash_protocol::EventCursor;
 use unleash_store::{AdmissionCommit, AdmissionOutcome, AdmissionSnapshotToken, UnleashStore};
 
 use crate::execution_scheduler::{ExecutionSchedulingInputs, schedule_invocation_execution};
+use crate::scheduler_wakeup::SchedulerWakeup;
 use crate::worker_launch::{InvocationWorkerStep, WorkerLaunchError, prepare_invocation_worker};
 
 #[derive(Default)]
-pub(crate) struct ManagedWorkers(Mutex<WorkerTasks>);
+pub(crate) struct ManagedWorkers {
+    tasks: Mutex<WorkerTasks>,
+    pub(crate) wakeup: SchedulerWakeup,
+}
 
 #[derive(Default)]
 struct WorkerTasks {
@@ -119,7 +123,7 @@ impl ManagedWorkers {
         F: Future<Output = Result<(), WorkerLaunchError>> + Send + 'static,
         T: Send + 'static,
     {
-        let mut workers = self.0.lock().await;
+        let mut workers = self.tasks.lock().await;
         if workers.closed || *draining.borrow() {
             return Err(WorkerLaunchError::Draining);
         }
@@ -137,7 +141,7 @@ impl ManagedWorkers {
 
     /// The coordinator can time this out and then continue waiting on the same tasks.
     pub(crate) async fn close_and_wait(&self) -> bool {
-        let mut workers = self.0.lock().await;
+        let mut workers = self.tasks.lock().await;
         workers.closed = true;
         while let Some(result) = workers.tasks.join_next().await {
             workers.record(result);
@@ -211,7 +215,7 @@ mod tests {
     async fn timing_out_drain_does_not_discard_an_owned_task() {
         let workers = ManagedWorkers::default();
         let (release, wait) = oneshot::channel();
-        workers.0.lock().await.tasks.spawn(async move {
+        workers.tasks.lock().await.tasks.spawn(async move {
             wait.await.unwrap();
             Ok(())
         });
@@ -221,7 +225,7 @@ mod tests {
                 .is_err()
         );
         {
-            let state = workers.0.lock().await;
+            let state = workers.tasks.lock().await;
             assert!(state.closed);
             assert_eq!(state.tasks.len(), 1);
         }
