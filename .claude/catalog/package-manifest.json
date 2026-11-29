@@ -14,7 +14,7 @@
     "cache/"
   ],
   "hash_algorithm": "sha256",
-  "source_tree_digest": "2e095851f8ea93796f96f00437cc88ae60b64c0219c100f13fe7eb253d50243b",
+  "source_tree_digest": "493130141e9e0ffc4bd506e21611e5763102b52f684036f021bf42a6f62bb617",
   "files": [
     {
       "path": "INDEX.md",
@@ -366,8 +366,8 @@
     },
     {
       "path": "architecture/process-supervision.md",
-      "sha256": "f20005a2fb4701a41e1b30b8d16e51407856c648cb380cca29ea404daf0dba78",
-      "bytes": 9671,
+      "sha256": "193b78d0e91dd6a7d57f2eaa29cb7ed2ff8d0b0c0143b7ee90732f65f5b89e78",
+      "bytes": 10824,
       "media_type": "text/markdown"
     },
     {
@@ -1536,8 +1536,8 @@
     },
     {
       "path": "features/F011-terminal-pool/interfaces.md",
-      "sha256": "f0633eba34a72e47ca98e741f1411f628c5c98f492a14480bd4ac44d8f26ac2f",
-      "bytes": 22773,
+      "sha256": "f60170f48463a016cbf0e530622adb98f88c8733e8fac05fb7d9820cf6f2a633",
+      "bytes": 23291,
       "media_type": "text/markdown"
     },
     {
@@ -1554,8 +1554,8 @@
     },
     {
       "path": "features/F011-terminal-pool/tests.md",
-      "sha256": "03afb9ae2ccbe8bf255404a6b85778761343d18a205b3798325deb37d72dffe3",
-      "bytes": 9239,
+      "sha256": "a71eb529b29ad43986aa16ab50406e1304a2318538d7b8628a8bf31c07639b45",
+      "bytes": 9529,
       "media_type": "text/markdown"
     },
     {
