@@ -78,11 +78,17 @@ impl SkillRef {
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct PreferredProfileRef {
+pub(crate) struct PreferredProfileRef {
     profile_id: Uuid,
     profile_version: u64,
     #[serde(deserialize_with = "deserialize_profile_digest")]
     digest: Sha256Digest,
+}
+
+impl PreferredProfileRef {
+    pub(crate) fn is_well_formed(&self) -> bool {
+        !self.profile_id.is_nil() && (1..=MAX_WIRE_VERSION).contains(&self.profile_version)
+    }
 }
 
 fn deserialize_profile_digest<'de, D: serde::Deserializer<'de>>(
@@ -393,15 +399,14 @@ fn require_published_skill(
     Ok(())
 }
 
-fn require_profile(
+pub(crate) fn require_profile(
     conn: &Connection,
     authority: AuthorityGeneration,
     project: Option<ProjectId>,
     reference: &PreferredProfileRef,
 ) -> Result<(), StoreError> {
     let unavailable = || conflict("exact configured profile is unavailable in this scope");
-    if reference.profile_id.is_nil() || !(1..=MAX_WIRE_VERSION).contains(&reference.profile_version)
-    {
+    if !reference.is_well_formed() {
         return Err(unavailable());
     }
     let profile =

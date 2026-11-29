@@ -25,6 +25,7 @@ mod initial_context;
 mod invocation_projection;
 pub mod leases;
 mod mission_scope;
+mod model_policy_versions;
 mod model_selection_bindings;
 pub mod objects;
 pub mod policies_secrets;
@@ -102,6 +103,10 @@ pub use initial_context::InitialContextPlan;
 pub use invocation_projection::{InvocationAttemptProjection, InvocationProjection};
 pub use leases::{AcquireLeaseRequest, FenceAssertion, LeaseState, ResourceLeaseRecord};
 pub use mission_scope::PreparedMissionScope;
+pub use model_policy_versions::{
+    ModelPolicyId, ModelPolicyLimits, ModelPolicyRevocation, ModelPolicyVersion,
+    ModelPolicyVersionChange,
+};
 pub use model_selection_bindings::{ModelSelectionBinding, ModelSelectionBindingChange};
 pub use objects::{
     DeletionIntent, ObjectReconciliationReport, ObjectRecordView, ObjectState, PinKind, PinState,
