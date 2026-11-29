@@ -524,3 +524,57 @@ fn t_f011_renewal_generic_success_without_typed_proof_is_refused() {
         Ok(())
     }).unwrap();
 }
+
+// REQ-TERM-003 : aucun exécuteur de renouvellement ne produit de refus certain. Une observation
+// `ObservedFailure` sans preuve typée y reste refusée, permis consommé ou non : rien n'est affirmé.
+#[test]
+fn t_f011_003_certain_refusal_without_typed_proof_stays_refused_for_renewal() {
+    let (store, clock, _fault, allocation, _root) = observed(false);
+    store
+        .commit_command(registered_request(&store, &allocation, CONTROL))
+        .unwrap();
+    let renewal = store
+        .inspect_terminal_renewal_request(
+            &allocation.context.actor_id,
+            unleash_domain::CommandId::from_u128(CONTROL),
+        )
+        .unwrap()
+        .value
+        .unwrap();
+    let (_, mut phase) = dispatch_authorizing(&store, &authorizing(&renewal));
+    let BrokerPhase::Observation { receipt, .. } = &mut phase.phase else {
+        unreachable!()
+    };
+    receipt.state = ActionState::ObservedFailure;
+    let action = store
+        .inspect_broker_action(renewal.context.action_id)
+        .unwrap()
+        .unwrap();
+    clock.set_utc_ms(10000);
+    assert!(
+        matches!(store.commit_broker_phase(phase),
+            Err(StoreError::InvalidArgument {message,..})
+                if message=="terminal renewal observation producer not qualified"),
+        "un refus certain sans preuve typée n'est jamais admis pour un renouvellement"
+    );
+    assert_eq!(
+        store
+            .inspect_terminal_renewal_request(
+                &allocation.context.actor_id,
+                unleash_domain::CommandId::from_u128(CONTROL),
+            )
+            .unwrap()
+            .value
+            .unwrap(),
+        renewal,
+        "l'intention de renouvellement n'est pas modifiée"
+    );
+    assert_eq!(
+        store
+            .inspect_broker_action(renewal.context.action_id)
+            .unwrap()
+            .unwrap(),
+        action,
+        "l'action reste en cours : l'issue n'est pas affirmée"
+    );
+}
