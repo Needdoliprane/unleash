@@ -11,8 +11,8 @@ use std::{
 use serde_json::{Value, json};
 use unleash_client::{ClientConfig, ClientError, UnleashClient};
 use unleash_domain::{
-    ActorId, AgentId, CommandId, InvocationId, MissionId, RequestId, ReservationId, Revision,
-    Sha256Digest,
+    ActorId, AgentId, CommandId, InvocationId, MissionId, ProviderProbeId, RequestId, ReservationId,
+    Revision, Sha256Digest,
 };
 use unleash_platform::{current_boot_identity, effective_uid};
 use unleash_protocol::{
@@ -1854,18 +1854,29 @@ fn observe_units(store: &UnleashStore, object: Sha256Digest, units: &[AdmissionU
     use unleash_domain::{AdmissionClass, TimestampMs};
     use unleash_store::{AdmissionEligibilityObservation, AdmissionUrgency};
 
-    let snapshot = store.execution_admission_snapshot(POOL).unwrap();
-    for candidate in snapshot
-        .queued
-        .iter()
-        .filter(|candidate| units.contains(&candidate.unit))
-    {
-        // Un probe de génération attend son placement rafraîchi à chaque observation.
-        if let AdmissionUnit::Probe(probe) = candidate.unit
-            && probe_bench::PROBE_NUMBERS.contains(&probe.as_uuid().as_u128())
+    fn generation_probe(unit: AdmissionUnit) -> Option<ProviderProbeId> {
+        match unit {
+            AdmissionUnit::Probe(id)
+                if probe_bench::PROBE_NUMBERS.contains(&id.as_uuid().as_u128()) =>
+            {
+                Some(id)
+            }
+            _ => None,
+        }
+    }
+    // Un probe de génération reçoit son placement, et son attestation, au rafraîchissement :
+    // il est servi avant la lecture des sources des autres unités.
+    for candidate in store.execution_admission_snapshot(POOL).unwrap().queued {
+        if units.contains(&candidate.unit)
+            && let Some(probe) = generation_probe(candidate.unit)
         {
             probe_bench::refresh_admission_probe(store, probe);
         }
+    }
+    let snapshot = store.execution_admission_snapshot(POOL).unwrap();
+    for candidate in snapshot.queued.iter().filter(|candidate| {
+        units.contains(&candidate.unit) && generation_probe(candidate.unit).is_none()
+    }) {
         store
             .record_admission_eligibility(AdmissionEligibilityObservation {
                 evidence_id: next_evidence(),
