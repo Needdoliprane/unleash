@@ -65,7 +65,7 @@ type SchedulingTurn = fn(
 
 impl ManagedWorkers {
     /// État du réveil automatique du tour d'ordonnancement.
-    pub(crate) const fn wakeup(&self) -> &SchedulerWakeup {
+    pub(crate) fn wakeup(&self) -> &SchedulerWakeup {
         &self.0.wakeup
     }
 

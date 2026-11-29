@@ -36,8 +36,8 @@ const MAX_STALE_TURNS: u8 = 8;
 /// daemon le désigne en Rust, sans chemin piloté par l'IPC ou l'environnement.
 pub(crate) struct SchedulerWakeup {
     packaged_worker: Mutex<Option<PathBuf>>,
-    /// La tâche du tour n'est lancée qu'une fois à la fois par incarnation.
-    started: Mutex<bool>,
+    /// Récepteur des réveils, remis à la tâche du tour lors de son seul lancement.
+    receiver: Mutex<Option<mpsc::Receiver<()>>>,
     /// Signal borné à un réveil en attente : les signaux concurrents se confondent,
     /// aucun n'est perdu quand un tour est déjà en cours.
     wakes: mpsc::Sender<()>,
@@ -49,11 +49,11 @@ pub(crate) struct SchedulerWakeup {
 
 impl Default for SchedulerWakeup {
     fn default() -> Self {
-        let (wakes, _) = mpsc::channel(1);
+        let (wakes, receiver) = mpsc::channel(1);
         let (turns, _) = watch::channel(0);
         Self {
             packaged_worker: Mutex::new(None),
-            started: Mutex::new(false),
+            receiver: Mutex::new(Some(receiver)),
             wakes,
             sent: AtomicU64::new(0),
             turns,
@@ -77,29 +77,26 @@ impl SchedulerWakeup {
             .clone()
     }
 
-    /// Vrai tant que la tâche du tour n'a pas rendu la main.
-    fn running(&self) -> bool {
-        *self.started.lock().unwrap_or_else(PoisonError::into_inner)
+    /// Vrai dès que la tâche du tour a reçu le récepteur des réveils de cette incarnation.
+    fn launched(&self) -> bool {
+        self.receiver
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_none()
     }
 
-    /// Lance la tâche du tour si elle ne tourne pas déjà.
+    /// Remet le récepteur à une nouvelle tâche du tour, s'il n'a pas déjà été remis.
     fn start(&self, spawn: impl FnOnce(mpsc::Receiver<()>)) {
-        let mut started = self.started.lock().unwrap_or_else(PoisonError::into_inner);
-        if *started {
-            return;
+        let mut slot = self.receiver.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(wakes) = slot.take() {
+            spawn(wakes);
         }
-        *started = true;
-        spawn(self.wakes.subscribe());
     }
 
     fn wake(&self) {
         if self.wakes.try_send(()).is_ok() {
             self.sent.fetch_add(1, Ordering::AcqRel);
         }
-    }
-
-    fn finished(&self) {
-        *self.started.lock().unwrap_or_else(PoisonError::into_inner) = false;
     }
 
     fn turn_done(&self) {
@@ -138,7 +135,7 @@ impl DaemonRuntimeState {
         if self.current_mode() != DaemonMode::Ready {
             return;
         }
-        if !wakeup.running() {
+        if !wakeup.launched() {
             let Ok(runtime) = tokio::runtime::Handle::try_current() else {
                 return;
             };
@@ -150,7 +147,8 @@ impl DaemonRuntimeState {
                 executable,
             };
             let workers = self.invocation_workers.clone();
-            wakeup.start(|wakes| runtime.spawn(run_scheduler(task, workers, wakes)));
+            // La tâche est bornée par le signal de drainage : elle rend la main à l'arrêt.
+            wakeup.start(|wakes| drop(runtime.spawn(run_scheduler(task, workers, wakes))));
         }
         wakeup.wake();
     }
@@ -167,12 +165,14 @@ impl DaemonRuntimeState {
 }
 
 /// Attend un réveil ou l'arrêt, puis conduit un tour.
+///
+/// La tâche ne rend la main qu'au drainage ou quand le daemon ferme ses travaux en
+/// processus : un réveil accepté trouve donc toujours sa tâche pour le porter.
 async fn run_scheduler(
-    task: SchedulerTask,
+    mut task: SchedulerTask,
     workers: ManagedWorkers,
     mut wakes: mpsc::Receiver<()>,
 ) {
-    let _exit = TaskExit(workers.clone());
     loop {
         let woken = tokio::select! {
             biased;
@@ -190,15 +190,6 @@ async fn run_scheduler(
         if !again {
             return;
         }
-    }
-}
-
-/// Rend la tâche relançable à sa sortie, quelle qu'en soit la cause.
-struct TaskExit(ManagedWorkers);
-
-impl Drop for TaskExit {
-    fn drop(&mut self) {
-        self.0.wakeup().finished();
     }
 }
 

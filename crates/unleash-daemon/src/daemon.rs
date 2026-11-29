@@ -177,7 +177,7 @@ impl DaemonRuntimeState {
             observation
         });
         let state = Arc::clone(self);
-        tokio::spawn(async move {
+        drop(tokio::spawn(async move {
             let observation = observation.await;
             if let Ok(Ok(Some(_))) = observation {
                 state.wake_scheduler();
@@ -188,7 +188,7 @@ impl DaemonRuntimeState {
                     "Observation d'éligibilité interrompue"
                 );
             }
-        });
+        }));
     }
 }
 
