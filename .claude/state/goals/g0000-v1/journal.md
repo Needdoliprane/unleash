@@ -1957,3 +1957,76 @@ de plus. Ces mesures portent sur l’espace du banc Docker.
   validation générale de décision FINAL-02 reste une question ouverte
   pour Louis ; ADR-23 est absent de `goal/g0005-m4` et remonte à la
   réconciliation.
+
+- **Correctifs de ROOT sur la lignée M2** (`goal/g0003-m2@26943e7f`,
+  cinq commits) : `execute_restore_backup` refuse la lignée périmée
+  avant toute recherche de sauvegarde (`f7babfc9`, REQ-REC-005/007 ;
+  témoin `repro_f018_007`, seul échec de la campagne sur `d6d897a0`,
+  vert sur `d484d4e8`) ; `unleash_testkit::OwnedChild` garde le démon
+  des tests e2e (`046b434f`, témoin
+  `e2e_m0_panicking_test_never_leaves_its_daemon_behind`, rouge sur
+  `d484d4e8` puis vert ; le premier rouge, pour une mauvaise raison, est
+  conservé en `wrong-red-a6fcf68.*`) ; `bench.sh` applique le profil de
+  campagne à tout banc qui monte le volume commun et refuse un contrôle
+  sous 20 Go libres (`533e5997`) ; retex 012 et 013, règles de test
+  (`26943e7f`). Banc commun sur `26943e7f` (`evidence/g0000-v1/root-
+  fixes-20261129/green.log`) : formatage, garde, deux fichiers e2e,
+  suite du Store (340 réussites) et Clippy du workspace à 0. Fusions
+  dans la lignée intégrée : `d4aaceae`.
+- **Banc** : `bench.sh` qualifié par exécution réelle, empreinte
+  `ae5ec431754a1c8d` (`bench-qualify.sh` sur le conteneur commun désigné
+  par son nom ; profil de campagne visible chez l'invité ; refus code 3
+  sous un seuil artificiellement haut, commande invitée non exécutée),
+  puis déployé dans la copie stable du kit par remplacement atomique
+  (`evidence/g0000-v1/root-fixes-20261129/qualify/`). Quatre `unleashd`
+  orphelins réconciliés le 29 novembre (15:44, 16:16, 16:21, 16:26 UTC)
+  ; `bench-reconcile-orphan.sh` réconcilie sous conditions vérifiées
+  dans le conteneur. Redémarrage de la machine virtuelle Docker par
+  Louis : conteneurs, volumes et sources du banc commun intacts, 137 Go
+  libres, prévol réussi à 17:05 UTC.
+- **Montée vitest 4.1.12** (`goal/g0003-m2@bfea33da`, fusion `d5033c19`)
+  : port daté de `c49f1a45`, resté sur la seule branche `npm-
+  advisories`. Le verrou portait vitest 3.2.7 et tinypool 1.1.1,
+  couverts par des avis publiés. Renderer ×5 à 0 dans le banc commun
+  (`evidence/g0003-m2/vitest-advisories-20261129/`).
+- **M4 · résidu F009 intégré** : `goal/g0005-m4` : `94f1eae2` →
+  `54513bde` (quatre commits : refus `DISCOVERY_CURSOR_EXPIRED` avant
+  engagement, `ResyncRequired/CURSOR_EXPIRED` à la lecture du reçu,
+  dossier, `validator_for_dossier`). Rouges puis verts au socket,
+  marqueurs uniques (`evidence/g0005-m4/ipc-raccords-wip/`). Rouges
+  préexistants de M4 rendus tels quels : Clippy du workspace (28
+  erreurs), rustdoc (`unleash-tui/src/spaces/mod.rs:5`),
+  `e2e_m0_surfaces` (délai).
+- **M3 · verdict de clôture F008** : remise `task/g0004-m3/completion-
+  verdict-revision@42b39952` (sept commits). Revue Spécification et
+  avocat du diable : « intégrer sous conditions » (tracer au journal les
+  commandes de la définition de terminé non vertes sur la composition et
+  leur responsable ; rattacher la tranche à l'exigence ; tracer
+  l'emprunt du worktree `g0006-m5-tui-overview`). Revue Standards
+  interrompue par le plafond d'utilisation, reprise. Integration sur
+  `goal/g0004-m3` après cette revue.
+- **Inventaire du résiduel M2**
+  (`evidence/g0000-v1/plans/20261129/m2-residual-inventory.md`) : trois
+  exigences dites corrigées ne le sont pas sur la lignée courante — REQ-
+  SEC-007 (`backup_service.rs:263`, `terminal_input.rs:244`,
+  `terminal_service.rs:430` : courtier sans politique engagée), REQ-
+  TERM-003 (`terminal_service.rs:593-596` : secret de contrôle dérivé du
+  générateur d'identifiants), REQ-CORE-001 (`paths.rs:395-401` : repli
+  `/tmp` sous Linux). `qualification/m2/exit.md` n'existe pas ; aucun
+  EV-F003/F011/F012 ; 24 tests ignorés par construction (binaires de
+  fixture non fournis) ; huit interventions de Louis listées. Tranches
+  de report SEC-007-P, TERM-003-P, CORE-001-P et F011-B à lancer depuis
+  la pointe du jalon.
+- **Résidus des branches latérales**
+  (`evidence/g0000-v1/lifecycle/20261129/side-branch-residues.md`) :
+  décisions — porter `c49f1a45` (fait) ; porter par sélection depuis
+  `secfix-review` et `secfix` (tranches SEC-007-P et TERM-003-P) ; ne
+  pas porter `native-worker-wire`, les deux branches de disposition F011
+  (tranche non réalisée) ni les deux tests Python du contrat IPC M3 (ils
+  viennent avec la réconciliation M3) ; archivage sous
+  `refs/archive/20261129/`.
+- **Plafond d'utilisation des sous-agents** (16:47 UTC) : tous les sous-
+  agents actifs arrêtés par la limite de cinq heures (rédacteurs M2 en
+  cours, trois relecteurs de la fusion, un relecteur Standards de la
+  tranche M3). Louis a réinitialisé la fenêtre ; reprise dans les
+  conversations existantes, travaux et worktrees conservés.

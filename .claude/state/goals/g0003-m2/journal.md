@@ -8907,3 +8907,20 @@ avec les deux tranches en cours (identité du profil de sonde, budgets et
 plafond ; réveil du worker F003). La fusion de la lignée M2 dans `dev`
 est préparée sur `task/g0000-v1/integrate-m2@d6d897a0` et ses gates
 tournent dans le banc commun.
+
+### 29 novembre — Correctifs de ROOT, banc qualifié, montée vitest
+
+ROOT (session ZCode). Sur la lignée du jalon : ordre de restauration
+rétabli (`f7babfc9`, REQ-REC-005/007, témoin `repro_f018_007`), garde
+`OwnedChild` pour les démon des tests e2e (`046b434f`, RETEX-013),
+`bench.sh` à profil de campagne et garde d'espace (`533e5997`,
+RETEX-012), retex et règles (`26943e7f`), montée vitest 4.1.12
+(`bfea33da`). Contrôles : `.claude/evidence/g0000-v1/root-
+fixes-20261129/` et `.claude/evidence/g0003-m2/vitest-
+advisories-20261129/`. Pointe du jalon : `bfea33da`.
+Inventaire du résiduel
+(`.claude/evidence/g0000-v1/plans/20261129/m2-residual-inventory.md`) :
+REQ-SEC-007, REQ-TERM-003 et REQ-CORE-001 ne sont pas corrigées sur
+cette lignée ; tranches de report SEC-007-P, TERM-003-P, CORE-001-P et
+F011-B ouvertes. La fiche du goal cite encore sept SHA de l'ancienne
+lignée comme s'ils étaient sur le jalon : à corriger à la clôture.
