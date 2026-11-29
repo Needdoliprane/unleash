@@ -1,7 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Dépôt Git et mandat de Run pour le témoin IPC de préparation F010.
 
-use std::{error::Error, os::unix::fs::PermissionsExt, path::Path, time::Duration};
+use std::{
+    error::Error,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 use serde_json::{Map, Value, json};
 use tempfile::TempDir;
@@ -9,8 +15,8 @@ use tokio::process::Command;
 use unleash_client::{ClientConfig, UnleashClient};
 use unleash_daemon::{DaemonConfig, DaemonHandle, DaemonStartOutcome, UnleashDaemon};
 use unleash_domain::{
-    ActorId, AgentLevel, CommandId, MissionId, ProjectId, RequestId, Revision, Sequence,
-    Sha256Digest,
+    ActionId, ActionState, ActorId, AgentLevel, CommandId, DispatchId, MissionId, ProjectId,
+    RequestId, Revision, Sequence, Sha256Digest,
 };
 use unleash_platform::{current_boot_identity, effective_uid};
 use unleash_protocol::{
@@ -19,8 +25,8 @@ use unleash_protocol::{
     WorktreeOwnership, canonical_sha256,
 };
 use unleash_store::{
-    IntegrationCandidateId, IntegrationCandidateRecord, ReadEventsOutcome, StoreConfig,
-    UnleashStore,
+    BrokerObservationCause, BrokerPhase, CutpointObserver, IntegrationCandidateId,
+    IntegrationCandidateRecord, ReadEventsOutcome, StoreConfig, UnleashStore,
 };
 use unleash_testkit::local_test_dir;
 use uuid::Uuid;
@@ -37,6 +43,24 @@ const WORKFLOW_ID: &str = "workflow.merge-only";
 const POLICY_VERSION: &str = "f010-fixture-policy-v1";
 const STRATEGY: &str = "ff_only";
 const TRACKED: &str = "tracked.txt";
+const STAGED: &str = "staged workspace bytes";
+const UNSTAGED: &[u8] = b"unstaged workspace bytes\n";
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct CheckoutSnapshot {
+    pub(super) resolved_head: GitObjectId,
+    symbolic_head: Vec<u8>,
+    index: Vec<u8>,
+    tracked_file: Vec<u8>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct UnfinishedObservation {
+    action_id: ActionId,
+    dispatch_id: DispatchId,
+    pub(super) state: ActionState,
+    pub(super) reason: Option<String>,
+}
 
 pub(super) struct IntegrationFixture {
     data: TempDir,
@@ -87,7 +111,16 @@ impl IntegrationFixture {
     }
 
     pub(super) async fn start(&self) -> TestResult<(DaemonHandle, UnleashClient)> {
-        let DaemonStartOutcome::Started(daemon) = UnleashDaemon::start(self.daemon.clone()).await?
+        self.start_with_cutpoints(None).await
+    }
+
+    pub(super) async fn start_with_cutpoints(
+        &self,
+        cutpoints: Option<Arc<dyn CutpointObserver>>,
+    ) -> TestResult<(DaemonHandle, UnleashClient)> {
+        let mut config = self.daemon.clone();
+        config.store_overrides.cutpoints = cutpoints;
+        let DaemonStartOutcome::Started(daemon) = UnleashDaemon::start(config).await?
         else {
             return Err("daemon de fixture attendu démarré".into());
         };
@@ -317,19 +350,21 @@ impl IntegrationFixture {
         oid(self.repository.path(), self.template.path(), TARGET_REF).await
     }
 
-    pub(super) async fn checkout_bytes(&self) -> std::io::Result<[Vec<u8>; 3]> {
-        let repo = self.repository.path();
-        Ok([
-            tokio::fs::read(repo.join(".git/HEAD")).await?,
-            tokio::fs::read(repo.join(".git/index")).await?,
-            tokio::fs::read(repo.join(TRACKED)).await?,
-        ])
+    pub(super) fn git_worktrees_path(&self) -> PathBuf {
+        self.repository.path().join(".git/worktrees")
     }
 
-    pub(super) async fn managed_worktree(
-        &self,
-        client: &mut UnleashClient,
-    ) -> TestResult<WorktreeItem> {
+    pub(super) async fn checkout_bytes(&self) -> TestResult<CheckoutSnapshot> {
+        let repo = self.repository.path();
+        Ok(CheckoutSnapshot {
+            resolved_head: oid(repo, self.template.path(), "HEAD").await?,
+            symbolic_head: tokio::fs::read(repo.join(".git/HEAD")).await?,
+            index: tokio::fs::read(repo.join(".git/index")).await?,
+            tracked_file: tokio::fs::read(repo.join(TRACKED)).await?,
+        })
+    }
+
+    async fn worktrees(&self, client: &mut UnleashClient) -> TestResult<Vec<WorktreeItem>> {
         let inventory: ListWorktreesResult = serde_json::from_value(
             self.query(
                 client,
@@ -342,8 +377,33 @@ impl IntegrationFixture {
         assert_eq!(inventory.repo_id, REPO_ID);
         assert_eq!(inventory.project_id, self.project);
         assert!(inventory.next_cursor.is_none());
-        let mut managed = inventory
-            .items
+        Ok(inventory.items)
+    }
+
+    pub(super) async fn assert_original_worktree_only(
+        &self,
+        client: &mut UnleashClient,
+    ) -> TestResult {
+        let items = self.worktrees(client).await?;
+        let [original] = items.as_slice() else {
+            return Err("seul le checkout d’origine doit être visible".into());
+        };
+        assert_eq!(original.path, self.repository_path()?);
+        assert_eq!(original.ownership, WorktreeOwnership::External);
+        assert!(matches!(
+            tokio::fs::symlink_metadata(self.data.path().join("worktrees")).await,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound
+        ));
+        Ok(())
+    }
+
+    pub(super) async fn managed_worktree(
+        &self,
+        client: &mut UnleashClient,
+    ) -> TestResult<WorktreeItem> {
+        let mut managed = self
+            .worktrees(client)
+            .await?
             .into_iter()
             .filter(|item| item.ownership == WorktreeOwnership::Managed);
         let worktree = managed.next().ok_or("worktree d’intégration géré absent")?;
@@ -382,6 +442,80 @@ impl IntegrationFixture {
         })
         .await?
     }
+
+    /// Reads the retained broker observation while the completion is still absent.
+    pub(super) async fn unfinished_observation(
+        &self,
+        command: &CommandEnvelope,
+    ) -> TestResult<UnfinishedObservation> {
+        let config = self.store.clone();
+        let (attempt, command_id) = (command.aggregate_id.to_string(), command.command_id.to_string());
+        tokio::task::spawn_blocking(move || {
+            let store = UnleashStore::open(config)?;
+            let snapshot = store.read_snapshot(|conn, _| {
+                let evidence: (String, String, String) = conn.query_row(
+                    "SELECT p.action_id,d.dispatch_id,o.phase_json
+                     FROM integration_preparations p
+                     JOIN broker_dispatches d USING (action_id)
+                     JOIN broker_phase_records o USING (action_id,evaluation_id)
+                     WHERE p.attempt_id=?1 AND p.command_id=?2 AND p.observation_json IS NULL
+                       AND o.phase_key LIKE 'observation:%'",
+                    [&attempt, &command_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )?;
+                let counts: (i64, i64, i64, i64, i64, i64) = conn.query_row(
+                    "SELECT
+                       (SELECT COUNT(*) FROM integration_preparations),
+                       (SELECT COUNT(*) FROM worktrees),
+                       (SELECT COUNT(*) FROM broker_dispatches),
+                       (SELECT COUNT(*) FROM integration_candidates),
+                       (SELECT COUNT(*) FROM command_receipts WHERE command_id=?1),
+                       (SELECT COUNT(*) FROM events WHERE event_type='IntegrationPrepared')",
+                    [&command_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
+                )?;
+                Ok((evidence, counts))
+            });
+            store.shutdown()?;
+            let ((action, dispatch, document), counts) = snapshot?;
+            assert_eq!(counts, (1, 1, 1, 0, 0, 0));
+            checked_observation(&action, &dispatch, &document)
+        })
+        .await?
+    }
+}
+
+fn checked_observation(
+    action: &str,
+    dispatch: &str,
+    document: &str,
+) -> TestResult<UnfinishedObservation> {
+    #[derive(serde::Deserialize)]
+    struct StoredPhase {
+        phase: BrokerPhase,
+    }
+    let action_id: ActionId = action.parse()?;
+    let dispatch_id: DispatchId = dispatch.parse()?;
+    let StoredPhase { phase } = serde_json::from_str(document)?;
+    let BrokerPhase::Observation {
+        action_id: observed_action,
+        receipt,
+        cause: BrokerObservationCause::Execution,
+        reason,
+        ..
+    } = phase
+    else {
+        return Err("observation durable du dispatch Git absente".into());
+    };
+    assert_eq!(observed_action, action_id);
+    assert_eq!(receipt.action_id, action_id);
+    assert_eq!(receipt.dispatch_id, dispatch_id);
+    Ok(UnfinishedObservation {
+        action_id,
+        dispatch_id,
+        state: receipt.state,
+        reason,
+    })
 }
 
 fn seed_workflow(config: StoreConfig) -> TestResult<(ProjectId, Sha256Digest)> {
@@ -486,18 +620,37 @@ async fn prepare_git(repo: &Path, template: &Path) -> TestResult<(GitObjectId, G
     git(repo, template, &["commit", "-m", "fixture base"]).await?;
     let old_oid = oid(repo, template, "HEAD").await?;
     git(repo, template, &["branch", "integration", &old_oid.hex]).await?;
+    git(repo, template, &["switch", "-c", "contribution"]).await?;
     tokio::fs::write(repo.join(TRACKED), b"contribution\n").await?;
     git(repo, template, &["add", "--", TRACKED]).await?;
     git(repo, template, &["commit", "-m", "fixture contribution"]).await?;
     let source_oid = oid(repo, template, "HEAD").await?;
     assert_ne!(source_oid, old_oid);
     assert_eq!(oid(repo, template, "HEAD^").await?, old_oid);
+    git(repo, template, &["switch", "workspace"]).await?;
+    prepare_dirty_checkout(repo, template).await?;
+    let workspace_oid = oid(repo, template, "HEAD").await?;
+    assert_ne!(workspace_oid, source_oid);
+    assert_ne!(workspace_oid, old_oid);
     assert_eq!(oid(repo, template, TARGET_REF).await?, old_oid);
     assert_eq!(
         git(repo, template, &["symbolic-ref", "HEAD"]).await?,
         "refs/heads/workspace"
     );
     Ok((old_oid, source_oid))
+}
+
+async fn prepare_dirty_checkout(repo: &Path, template: &Path) -> TestResult {
+    let tracked = repo.join(TRACKED);
+    tokio::fs::write(&tracked, b"workspace commit\n").await?;
+    git(repo, template, &["add", "--", TRACKED]).await?;
+    git(repo, template, &["commit", "-m", "fixture workspace"]).await?;
+    tokio::fs::write(&tracked, format!("{STAGED}\n")).await?;
+    git(repo, template, &["add", "--", TRACKED]).await?;
+    tokio::fs::write(&tracked, UNSTAGED).await?;
+    assert_eq!(git(repo, template, &["show", ":tracked.txt"]).await?, STAGED);
+    assert_eq!(tokio::fs::read(tracked).await?, UNSTAGED);
+    Ok(())
 }
 
 async fn oid(repo: &Path, template: &Path, reference: &str) -> TestResult<GitObjectId> {
