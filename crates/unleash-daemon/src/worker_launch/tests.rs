@@ -1,5 +1,8 @@
 //! In-memory worker channels for durably started invocations.
 
+#[path = "../../tests/support/workflow_sequence.rs"]
+mod workflow_sequence;
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -376,6 +379,21 @@ fn configure_native_skill(skill: &mut Value, profile: &mut Value) {
     let output = native.get("output_schema").unwrap().clone();
     configure_fixture_contract_schemas(&mut native, profile, &rule, input, output);
     *skill = native;
+}
+
+pub(crate) fn prepare_native_sequence_admission(
+    config: StoreConfig,
+) -> (UnleashStore, AdmissionCommit) {
+    let (fixture, _, _, admission) = prepare_skill_activation(
+        config,
+        |workflow| {
+            workflow_sequence::sequence_at_budget(workflow, 2);
+            *workflow.pointer_mut("/completion/success_when").unwrap() =
+                json!({"op": "exists", "path": "/results/develop/outputs/sha256"});
+        },
+        configure_native_skill,
+    );
+    (fixture.store, admission)
 }
 
 #[test]

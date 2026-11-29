@@ -892,4 +892,6 @@ fn output_contract_unavailable() -> StoreError {
 }
 
 #[cfg(test)]
+pub(crate) use tests::prepare_native_sequence_admission;
+#[cfg(test)]
 mod tests;
