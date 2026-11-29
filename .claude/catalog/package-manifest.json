@@ -14,7 +14,7 @@
     "cache/"
   ],
   "hash_algorithm": "sha256",
-  "source_tree_digest": "466a8be6cb3507c7f9581950b0f183fa4447ecb13472c22edf794be12f69e2b7",
+  "source_tree_digest": "b217454f7b2eefb7a640c046308558b24081064ce13570af0504ae04826f81f5",
   "files": [
     {
       "path": "INDEX.md",
@@ -138,8 +138,8 @@
     },
     {
       "path": "agents/reliability-expert.md",
-      "sha256": "94196db07dd030b1f2472bcba7bd9ca94e217076095e5bfb13bc17cf3a8f63d1",
-      "bytes": 3158,
+      "sha256": "0d757d9d5f68d75b1895608948d7677eab089acf890787918fc21bb9a0fe09d7",
+      "bytes": 3164,
       "media_type": "text/markdown"
     },
     {
@@ -294,8 +294,8 @@
     },
     {
       "path": "architecture/adr/ADR-23-current-database-schema.md",
-      "sha256": "a1b6b802701e4bad5665fc9fd8581757ac3e342f8e82b99adfed4c51e38d42c5",
-      "bytes": 3007,
+      "sha256": "5d925f4a848726e8af6b465683a8c913d64bd603ff73ca96bd64aea703ca4300",
+      "bytes": 3656,
       "media_type": "text/markdown"
     },
     {
@@ -408,8 +408,8 @@
     },
     {
       "path": "architecture/sqlite-design.md",
-      "sha256": "1b1646e4653d3a3d05b55ac1aea061e0501c3ab01924a9fed3176f548f41a0e0",
-      "bytes": 79285,
+      "sha256": "d296dd241a1282b962b13bc9c4355c91464d8611d12c903041e405735bfa70e5",
+      "bytes": 79573,
       "media_type": "text/markdown"
     },
     {
@@ -744,8 +744,8 @@
     },
     {
       "path": "catalog/design-catalog.json",
-      "sha256": "ebada43196a78cf918ecc0e4af4141558a77bbe172b7ab51036291744a82a002",
-      "bytes": 261224,
+      "sha256": "61f9bd84afaeb1080730e9413140b95769ea47d0d7ef08c9bbfc237b5ef189e0",
+      "bytes": 261313,
       "media_type": "application/json"
     },
     {
@@ -870,8 +870,8 @@
     },
     {
       "path": "dev/goal-protocol.md",
-      "sha256": "cd4dc15fb723387d1feb947ffe3b74e1eb0d4dac045faaca9a4f559e5cab5f5a",
-      "bytes": 24356,
+      "sha256": "7dc116f998a348dda78bfc5d17f961f415b90f964f0a20cf63c434b161422653",
+      "bytes": 24540,
       "media_type": "text/markdown"
     },
     {
@@ -1170,8 +1170,8 @@
     },
     {
       "path": "features/F002-persistence-events/requirements.md",
-      "sha256": "038d75236eed6d698d8e50836ebf7d5f3b40ecf74c83b3cdcc10a8ecd5d2cd05",
-      "bytes": 3026,
+      "sha256": "04867bbb6e8d25e69cc8fc7b1f59660a9156e587b1f8cb4f92ddbc5841907941",
+      "bytes": 3115,
       "media_type": "text/markdown"
     },
     {
@@ -1182,8 +1182,8 @@
     },
     {
       "path": "features/F002-persistence-events/tests.md",
-      "sha256": "e42e996e6a062ab410554cce379f6fbc14c1dc863f66a6305d64880589987cb3",
-      "bytes": 9325,
+      "sha256": "725913b4bae78338d996b7e29c44ffac7b25a0f058051e414f9313323f0a4efa",
+      "bytes": 9674,
       "media_type": "text/markdown"
     },
     {
@@ -2424,14 +2424,14 @@
     },
     {
       "path": "testing/traceability.json",
-      "sha256": "5875e760c972cef164faba51bfb715151b3737721560de22c0c7e0e0250ce7ea",
-      "bytes": 155699,
+      "sha256": "5d6ca8e0690a64a6387d07fa6aef458b7b46f3115a55bd22ed130a950d2fb938",
+      "bytes": 155788,
       "media_type": "application/json"
     },
     {
       "path": "testing/traceability.md",
-      "sha256": "915529efb850c5243023942f167494fd991e037c36799626ba247acd91593c70",
-      "bytes": 104069,
+      "sha256": "37efd7938e7cbe2b47470dde640b43aab403b6a82655d49c5d147b2e2ad13446",
+      "bytes": 104158,
       "media_type": "text/markdown"
     },
     {

@@ -27,6 +27,7 @@ Les variantes R7 restent **not_run** et ne créent aucun identifiant :
 - T-F002-003 : dead_letter après 8 échecs non transitoires, réarmement unique après changement de `consumer_version`, ligne inbox conservée moins de 7 jours après acked, reprise d'un curseur à 6 j 23 h et ResyncRequired au-delà de 7 jours ou après restore ([ADR-02](../../architecture/adr/ADR-02-event-architecture.md)).
 - T-F002-004 : même clé et même payload avec une autre expected_revision ou un autre aggregate_id donnent IdempotencyConflict, jamais l'ancien reçu.
 - T-F002-008 : réadmission d'une même invocation après waiting_durable ; nouvelle réservation, ligne released précédente conservée, aucune violation d'unicité.
+- T-F002-005 : catalogue partiel (table absente), base versionnée à une autre version que la courante, refus observé depuis le daemon, le CLI et le client — sans témoin. Le code refuse (`crates/unleash-store/src/schema.rs`, contrôle en lecture seule) ; la preuve n’est pas tenue (écart ouvert le 29 novembre 2026 au journal du programme).
 - T-F002-010 couvre la sauvegarde `step(-1)` sous écriture concurrente, `integrity_check` et `foreign_key_check` avant complete, la sauvegarde préalable à `RestoreBackup` au même schéma, la rotation 7+4 (Q-12) et la conservation de la ligne comme tombstone lors de la purge d’un événement référencé.
 
 ## R6 — Pression WAL, lecteur retenu et quota d'export

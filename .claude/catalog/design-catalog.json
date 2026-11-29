@@ -1980,7 +1980,7 @@
     },
     {
       "requirement_id": "REQ-PERSIST-005",
-      "requirement": "Le Store crée directement le catalogue courant sur une base vide, en une seule transaction, et exige son identité à la réouverture : version de schéma, identifiant de format, catalogue exact et registre d’autorité. Toute base non vide d’une autre forme est refusée par le contrôle en lecture seule, avant admission et sans être modifiée. Sauvegardes et restaurations ne s’appliquent qu’au catalogue courant (T-F002-010).",
+      "requirement": "Le Store crée directement le catalogue courant sur une base vide, en une seule transaction, et exige son identité à la réouverture : version de schéma, identifiant de format, catalogue exact et registre d’autorité. Les versions de payload sont explicites : chaque événement porte son `schema_version`. Toute base non vide d’une autre forme est refusée par le contrôle en lecture seule, avant admission et sans être modifiée. Sauvegardes et restaurations ne s’appliquent qu’au catalogue courant (T-F002-010).",
       "architecture": "architecture/sqlite-design.md",
       "feature_id": "F002",
       "feature_path": "features/F002-persistence-events",
