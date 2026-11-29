@@ -28,7 +28,7 @@ const MISSION: MissionId = MissionId::from_u128(0x5981);
 const PROFILE: Uuid = Uuid::from_u128(0x5982);
 const MANIFEST: Uuid = Uuid::from_u128(0x5983);
 
-fn seed(data: &Path) -> (CommandEnvelope, CallerAuthority) {
+fn seed(data: &Path, local_check: bool) -> (CommandEnvelope, CallerAuthority) {
     let mut config = StoreConfig::new(data);
     config.owner_uid = effective_uid();
     current_boot_identity()
@@ -36,8 +36,17 @@ fn seed(data: &Path) -> (CommandEnvelope, CallerAuthority) {
         .as_str()
         .clone_into(&mut config.boot_identity);
     let actor = ActorId::new(format!("uid:{}", effective_uid())).unwrap();
-    let (fixture, mut command, caller) =
-        workflow_run::prepare(config, actor, unleash_domain::AgentLevel::N, |_, _, _| {});
+    let (fixture, mut command, caller) = if local_check {
+        workflow_run::prepare_with_role(
+            config,
+            actor,
+            unleash_domain::AgentLevel::N,
+            |_, _, _| {},
+            |role| role["scope_policy"]["worktree_required"] = json!(false),
+        )
+    } else {
+        workflow_run::prepare(config, actor, unleash_domain::AgentLevel::N, |_, _, _| {})
+    };
     let definition: String = fixture
         .store
         .read_snapshot(|db, _| {
@@ -143,6 +152,10 @@ struct Route {
 }
 
 async fn route() -> Route {
+    route_with_role(false).await
+}
+
+async fn route_with_role(local_check: bool) -> Route {
     let data = unleash_testkit::local_test_dir("f003-bundle-data").unwrap();
     let rendezvous = unleash_testkit::local_test_dir("f003-bundle-rdv").unwrap();
     std::fs::set_permissions(rendezvous.path(), PermissionsExt::from_mode(0o700)).unwrap();
@@ -152,7 +165,7 @@ async fn route() -> Route {
         ..DaemonConfig::default()
     };
     let seed_dir = data.path().to_owned();
-    let (mut create, caller) = tokio::task::spawn_blocking(move || seed(&seed_dir))
+    let (mut create, caller) = tokio::task::spawn_blocking(move || seed(&seed_dir, local_check))
         .await
         .unwrap();
     let (daemon, mut client) = start(config.clone()).await;
@@ -1222,10 +1235,7 @@ async fn revoked_role_policy_rejects_a_prepared_assignment() {
 // T-F003-005 — L’affectation IPC produit l’attestation de son invocation exacte.
 #[tokio::test]
 async fn t_f003_005_assign_task_records_eligibility() {
-    use std::time::{Duration, Instant};
-    use unleash_store::AdmissionUnit;
-
-    let mut route = route().await;
+    let mut route = route_with_role(true).await;
     configure_assignment_policy(
         &mut route,
         Some(json!({
@@ -1247,41 +1257,113 @@ async fn t_f003_005_assign_task_records_eligibility() {
         .parse()
         .unwrap();
 
-    let store = Arc::clone(&route.daemon.test_runtime_state().store);
-    let (candidate, active) = tokio::task::spawn_blocking(move || {
+    let initial = wait_for_assignment_observation(&route.daemon, invocation).await;
+    let first_evidence = assignment_evidence(&initial, invocation);
+    assert_eq!(initial.pool.current_occupation, 0);
+
+    drop(route.client);
+    route.daemon.shutdown_graceful("recover assignment observation").await.unwrap();
+    drop(route.daemon);
+    let (daemon, mut client) = start(route.config).await;
+    route.assign.request_id = RequestId::from_u128(0x5aa4);
+    assert_eq!(client.send_command(&route.assign).await.unwrap(), receipt);
+    let recovered = wait_for_assignment_observation(&daemon, invocation).await;
+    let new_evidence = assignment_evidence(&recovered, invocation);
+    assert_ne!(new_evidence, first_evidence);
+    assert!(recovered.daemon_epoch.as_u64() > initial.daemon_epoch.as_u64());
+    assert_eq!(recovered.pool.current_occupation, 0);
+    admit_attested_assignment(&daemon, recovered, invocation, new_evidence).await;
+    drop(client);
+    daemon.shutdown_graceful("finish admitted assignment fixture").await.unwrap();
+}
+
+async fn wait_for_assignment_observation(
+    daemon: &DaemonHandle,
+    invocation: InvocationId,
+) -> unleash_store::ExecutionAdmissionSnapshot {
+    use std::time::{Duration, Instant};
+    use unleash_store::AdmissionUnit;
+
+    let store = Arc::clone(&daemon.test_runtime_state().store);
+    tokio::task::spawn_blocking(move || {
         let pool = store.global_execution_pool_id().unwrap();
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
             let snapshot = store.execution_admission_snapshot(pool).unwrap();
             let candidate = snapshot
                 .queued
-                .into_iter()
+                .iter()
                 .find(|item| item.unit == AdmissionUnit::Invocation(invocation));
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if candidate
-                .as_ref()
-                .is_some_and(|item| item.eligibility_evidence.is_some())
-                || remaining.is_zero()
-            {
-                break (candidate, snapshot.pool.current_occupation);
+            if candidate.is_some_and(|item| {
+                item.eligibility_evidence.is_some() && item.eligibility_valid_until.is_some()
+            }) {
+                return snapshot;
             }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "AssignTask yielded no eligibility observation for {invocation}: {candidate:?}"
+            );
             std::thread::sleep(remaining.min(Duration::from_millis(20)));
         }
     })
     .await
-    .unwrap();
-    drop(route.client);
-    route
-        .daemon
-        .shutdown_graceful("finish assignment eligibility fixture")
-        .await
-        .unwrap();
+    .unwrap()
+}
 
-    assert_eq!(active, 0);
-    assert!(
-        candidate.as_ref().is_some_and(|item| {
-            item.eligibility_evidence.is_some() && item.eligibility_valid_until.is_some()
-        }),
-        "AssignTask yielded no eligibility observation for {invocation}: {candidate:?}"
-    );
+fn assignment_evidence(
+    snapshot: &unleash_store::ExecutionAdmissionSnapshot,
+    invocation: InvocationId,
+) -> Uuid {
+    snapshot
+        .queued
+        .iter()
+        .find(|candidate| candidate.unit == unleash_store::AdmissionUnit::Invocation(invocation))
+        .and_then(|candidate| candidate.eligibility_evidence)
+        .unwrap()
+}
+
+async fn admit_attested_assignment(
+    daemon: &DaemonHandle,
+    snapshot: unleash_store::ExecutionAdmissionSnapshot,
+    invocation: InvocationId,
+    evidence: Uuid,
+) {
+    use unleash_store::{AdmissionOutcome, AdmissionUnit};
+
+    let store = Arc::clone(&daemon.test_runtime_state().store);
+    tokio::task::spawn_blocking(move || {
+        let hash = store
+            .read_snapshot(|db, _| {
+                Ok(db.query_row(
+                    "SELECT object_hash FROM evidence WHERE evidence_id=?1",
+                    [evidence.to_string()],
+                    |row| row.get::<_, String>(0),
+                )?)
+            })
+            .unwrap();
+        let proof: Value =
+            serde_json::from_slice(&store.read_verified_object_bytes(hash.parse().unwrap()).unwrap())
+                .unwrap();
+        assert_eq!(proof["invocation_id"], json!(invocation));
+        assert_eq!(proof["billable_effects"], json!([]));
+        assert!(proof["effect_documents"]["skill"].is_string());
+
+        let pool = snapshot.pool.pool_id;
+        let unit = AdmissionUnit::Invocation(invocation);
+        let mut inputs = crate::execution_scheduler::ExecutionSchedulingInputs::default();
+        inputs.budgets.insert(unit, Vec::new());
+        let (outcome, _) = crate::execution_scheduler::schedule_execution(
+            &store, pool, snapshot.token, inputs,
+        )
+        .unwrap();
+        assert!(matches!(outcome, AdmissionOutcome::Admitted(ref commit)
+            if commit.unit == unit && commit.attempt_id.is_some()));
+        let after = store.execution_admission_snapshot(pool).unwrap();
+        assert_eq!(after.pool.current_occupation, 1);
+        assert_eq!(after.active.len(), 1);
+        assert_eq!(after.active[0].unit, unit);
+    })
+    .await
+    .unwrap();
 }
