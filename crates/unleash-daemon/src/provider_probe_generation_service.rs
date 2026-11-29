@@ -23,7 +23,8 @@ mod decision;
 type GenerationExchange = Box<
     dyn FnOnce(
             &ManagedGenerationDispatchPermit,
-        ) -> BoxFuture<'static, Result<ManagedGenerationObservation, ActionExecutionFailure>>
+        )
+            -> BoxFuture<'static, Result<ManagedGenerationObservation, ActionExecutionFailure>>
         + Send,
 >;
 

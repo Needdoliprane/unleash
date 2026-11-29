@@ -412,7 +412,11 @@ impl GenerationWriter {
                     return Err(BrokerJournalError);
                 }
                 let revision = progress.decision_revision.ok_or(BrokerJournalError)?;
-                let transport = self.admission.inputs.managed_transport.ok_or(BrokerJournalError)?;
+                let transport = self
+                    .admission
+                    .inputs
+                    .managed_transport
+                    .ok_or(BrokerJournalError)?;
                 store
                     .commit_managed_generation_dispatch(
                         &self.admission.commit,
@@ -425,7 +429,9 @@ impl GenerationWriter {
                         cursor
                     })
             }
-            BrokerPhase::Observation { receipt, reason, .. } => {
+            BrokerPhase::Observation {
+                receipt, reason, ..
+            } => {
                 let Some(GenerationDispatch::Claimed { permit, native }) =
                     progress.dispatch.as_ref()
                 else {
@@ -488,7 +494,8 @@ impl GenerationWriter {
         fact: ManagedGenerationObservation,
     ) -> Result<(), BrokerJournalError> {
         let mut progress = self.progress.lock().map_err(|_| BrokerJournalError)?;
-        let Some(GenerationDispatch::Claimed { permit, native }) = progress.dispatch.as_mut() else {
+        let Some(GenerationDispatch::Claimed { permit, native }) = progress.dispatch.as_mut()
+        else {
             return Err(BrokerJournalError);
         };
         if native.is_some()

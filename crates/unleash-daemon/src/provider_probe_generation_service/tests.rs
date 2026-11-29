@@ -197,16 +197,24 @@ fn t_f012_015_reuses_staged_generation_after_wait() -> TestResult {
         .get_provider_profile_snapshot(PROFILE_ID, 1, replay.project_id)?
         .value
         .ok_or("configured profile missing")?;
-    assert_eq!((profile.profile_id, profile.profile_version), (PROFILE_ID, 1));
+    assert_eq!(
+        (profile.profile_id, profile.profile_version),
+        (PROFILE_ID, 1)
+    );
     let mut observations = profile
         .observations
         .iter()
         .filter(|summary| summary.phase == ProviderTestPhase::GenerationProbe);
-    let result = observations.next().ok_or("durable result missing on replay")?;
+    let result = observations
+        .next()
+        .ok_or("durable result missing on replay")?;
     assert!(observations.next().is_none());
     assert_eq!(result.status, LocalValidationStatus::GenerationObserved);
     assert_eq!(result.probe_id, probe);
-    assert_eq!(Some(result.result_ref.as_str()), accepted.result_ref.as_deref());
+    assert_eq!(
+        Some(result.result_ref.as_str()),
+        accepted.result_ref.as_deref()
+    );
     Ok(())
 }
 
@@ -237,7 +245,10 @@ fn run_start_job_with_fixture(
             if let Some(evidence) = staged {
                 return Ok(Some((evidence, transport)));
             }
-            if store.read_waiting_managed_generation(command, caller)?.is_none() {
+            if store
+                .read_waiting_managed_generation(command, caller)?
+                .is_none()
+            {
                 return Ok(None);
             }
             let listener = listener.ok_or_else(|| {
@@ -250,7 +261,9 @@ fn run_start_job_with_fixture(
             let evidence =
                 store.stage_managed_provider_generation_placement(command, caller, listener)?;
             assert!(
-                store.read_waiting_managed_generation(command, caller)?.is_none(),
+                store
+                    .read_waiting_managed_generation(command, caller)?
+                    .is_none(),
                 "the probe must have its proof before the placement adapter returns"
             );
             assert!(placement.set(evidence).is_ok());
@@ -272,7 +285,11 @@ fn retained_placement(
              WHERE e.action_id=?1 AND e.producer_id=?2 AND e.availability='available'
                AND r.owner_kind='provider_probe' AND r.owner_id=?3
                AND r.source_field='placement' AND r.state='live'",
-            rusqlite::params![action.to_string(), PLACEMENT_OBSERVER_PRINCIPAL, probe.to_string()],
+            rusqlite::params![
+                action.to_string(),
+                PLACEMENT_OBSERVER_PRINCIPAL,
+                probe.to_string()
+            ],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?)
     })?;
@@ -450,7 +467,10 @@ fn assert_generation_start_completed(
         native.outcome_digest,
         Sha256Digest::from_bytes(b"synthetic generation outcome")
     );
-    assert_eq!(observed.payload.get("output_digest"), Some(&json!(native.outcome_digest)));
+    assert_eq!(
+        observed.payload.get("output_digest"),
+        Some(&json!(native.outcome_digest))
+    );
     Ok(())
 }
 
@@ -484,12 +504,14 @@ fn fixture_generation_transport(
             let retained = tokio::task::spawn_blocking(move || {
                 let action = writer_store
                     .inspect_broker_action(action_id)?
-                    .ok_or_else(|| StoreError::EvidenceUnavailable("fixture dispatch missing".into()))?;
+                    .ok_or_else(|| {
+                        StoreError::EvidenceUnavailable("fixture dispatch missing".into())
+                    })?;
                 assert_eq!(action.state, ActionState::Dispatching);
                 assert_eq!(action.dispatch_id, Some(dispatch_id));
                 assert_eq!(action.last_event_cursor, cursor);
-                let pool =
-                    writer_store.execution_admission_snapshot(writer_store.global_execution_pool_id()?)?;
+                let pool = writer_store
+                    .execution_admission_snapshot(writer_store.global_execution_pool_id()?)?;
                 assert!(
                     pool.active
                         .iter()
@@ -498,7 +520,10 @@ fn fixture_generation_transport(
                 Ok::<(), StoreError>(())
             })
             .await;
-            assert!(matches!(retained, Ok(Ok(()))), "fixture marker not retained: {retained:?}");
+            assert!(
+                matches!(retained, Ok(Ok(()))),
+                "fixture marker not retained: {retained:?}"
+            );
             Ok(ManagedGenerationObservation {
                 schema_version: 1,
                 action_id,
