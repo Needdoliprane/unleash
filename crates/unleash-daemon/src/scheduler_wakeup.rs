@@ -201,6 +201,11 @@ async fn run_turn(task: &SchedulerTask, workers: &ManagedWorkers) -> bool {
     if !task.accepting() {
         return true;
     }
+    // Sans worker empaqueté disponible, aucune admission n'est engagée : l'affectation
+    // attendrait une place qu'elle tiendrait sans pouvoir démarrer.
+    if !task.executable.is_absolute() || !task.executable.is_file() {
+        return true;
+    }
     let Some(activity) = task.activity.admit() else {
         return false;
     };
