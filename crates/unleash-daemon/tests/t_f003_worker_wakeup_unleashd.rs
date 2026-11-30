@@ -282,9 +282,9 @@ fn read_task(data: &Path) -> Uuid {
     task.parse().unwrap()
 }
 
-/// Lance le vrai `unleashd` depuis `executable` et attend sa ligne `--ready-json`.
-fn spawn_daemon(executable: &Path, data: &Path, rendezvous: &Path) -> (OwnedChild, PathBuf) {
-    let mut child = OwnedChild::new(
+/// Lance le vrai `unleashd` depuis `executable`, sans attendre sa ligne `--ready-json`.
+fn spawn_daemon(executable: &Path, data: &Path, rendezvous: &Path) -> OwnedChild {
+    OwnedChild::new(
         Command::new(executable)
             .arg("--data-root")
             .arg(data)
@@ -296,15 +296,7 @@ fn spawn_daemon(executable: &Path, data: &Path, rendezvous: &Path) -> (OwnedChil
             .stderr(Stdio::null())
             .spawn()
             .unwrap(),
-    );
-    let stdout = child.stdout.take().unwrap();
-    let mut line = String::new();
-    let read = BufReader::new(stdout).read_line(&mut line).unwrap();
-    assert!(read > 0, "unleashd s'est terminé sans ligne ready");
-    let ready: Value = serde_json::from_str(line.trim()).unwrap();
-    assert_eq!(ready.get("status").and_then(Value::as_str), Some("ready"));
-    let socket = ready.get("socket_path").and_then(Value::as_str).unwrap();
-    (child, PathBuf::from(socket))
+    )
 }
 
 /// Lance le vrai `unleashd` depuis `executable` et attend sa ligne `--ready-json`.
@@ -313,8 +305,28 @@ async fn start_daemon(
     data: &Path,
     rendezvous: &Path,
 ) -> (OwnedChild, PathBuf) {
-    let (data, rendezvous) = (data.to_path_buf(), rendezvous.to_path_buf());
-    blocking(move || spawn_daemon(&executable, &data, &rendezvous)).await
+    let mut child = blocking({
+        let (executable, data, rendezvous) =
+            (executable, data.to_path_buf(), rendezvous.to_path_buf());
+        move || spawn_daemon(&executable, &data, &rendezvous)
+    })
+    .await;
+    // Attente bornée : sans ligne `ready` à l'échéance, le témoin échoue et `OwnedChild` tue le démon.
+    let stdout = child.stdout.take().unwrap();
+    let line = tokio::time::timeout(START_DEADLINE, blocking(move || read_ready_line(stdout)))
+        .await
+        .unwrap_or_else(|_| panic!("unleashd n'a pas émis sa ligne ready dans le délai"));
+    let ready: Value = serde_json::from_str(line.trim()).unwrap();
+    assert_eq!(ready.get("status").and_then(Value::as_str), Some("ready"));
+    let socket = ready.get("socket_path").and_then(Value::as_str).unwrap();
+    (child, PathBuf::from(socket))
+}
+
+fn read_ready_line(stdout: std::process::ChildStdout) -> String {
+    let mut line = String::new();
+    let read = BufReader::new(stdout).read_line(&mut line).unwrap();
+    assert!(read > 0, "unleashd s'est terminé sans ligne ready");
+    line
 }
 
 async fn connect(socket: &Path) -> UnleashClient {
@@ -405,7 +417,19 @@ async fn stop_daemon(daemon: &mut OwnedChild, socket: &Path, tick: u128) {
         .await
         .unwrap();
     assert_eq!(receipt.state, ReceiptState::Accepted);
-    assert!(daemon.wait().unwrap().success());
+    // Arrêt borné : sans sortie à l'échéance, le témoin échoue et `OwnedChild` tue le démon.
+    let deadline = Instant::now() + START_DEADLINE;
+    loop {
+        if let Some(status) = daemon.try_wait().unwrap() {
+            assert!(status.success(), "unleashd s'est arrêté en échec : {status}");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "unleashd ne s'est pas arrêté dans le délai"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 /// Processus enfants de `parent` dont le nom commence par celui du worker empaqueté.
@@ -568,6 +592,11 @@ async fn t_f003_005_unleashd_ready_resumes_the_pending_assignment_without_a_comm
     let (mut daemon, socket) = start_daemon(bare_binary, &data, &rendezvous).await;
     let mut client = connect(&socket).await;
     let reference = assign_task(&mut client, &create, task).await;
+    // Silence volontaire : il établit que « rien ne démarre » dans l'installation sans worker.
+    // Deux secondes couvrent largement le démarrage observé (sous la seconde) d'un worker réel
+    // dans l'installation complète. La garde est structurelle (aucune admission sans worker
+    // lançable) ; le faux vert possible est une admission lente au-delà de deux secondes, que
+    // la lecture finale (`queued`, aucune tentative) après arrêt du démon ne masquerait pas.
     tokio::time::sleep(Duration::from_secs(2)).await;
     let pending = invocation_of(&mut client, &create, &reference).await;
     assert_eq!(pending.get("state"), Some(&json!("queued")));

@@ -63,9 +63,15 @@ async fn main() -> ExitCode {
         Ok(DaemonStartOutcome::Started(handle)) => {
             // Le worker d'invocation empaqueté est le binaire voisin du daemon ; sa sélection
             // réveille le tour d'ordonnancement (`REQ-AGENT-005`).
-            if let Ok(executable) = std::env::current_exe() {
-                let _ = handle
-                    .select_packaged_worker(executable.with_file_name("unleash-agent-worker"));
+            match std::env::current_exe() {
+                Ok(executable) => {
+                    let _ = handle
+                        .select_packaged_worker(executable.with_file_name("unleash-agent-worker"));
+                }
+                Err(error) => tracing::warn!(
+                    %error,
+                    "Chemin du binaire unleashd illisible ; aucun worker d'invocation sélectionné, le tour automatique reste sans exécuteur"
+                ),
             }
             if args.ready_json {
                 let line = json!({

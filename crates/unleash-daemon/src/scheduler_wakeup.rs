@@ -10,13 +10,12 @@
 //! vérifie à nouveau éligibilité, révision et capacité. Sans worker empaqueté
 //! sélectionné, le daemon n'engage aucune admission automatique.
 
-use std::collections::BTreeSet;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use tokio::sync::{mpsc, watch};
-use unleash_domain::{DaemonMode, InvocationId};
+use unleash_domain::DaemonMode;
 use unleash_store::{AdmissionUnit, StoreError, UnleashStore};
 
 use crate::broker_activity::BrokerActivity;
@@ -112,6 +111,28 @@ struct SchedulerTask {
     draining: watch::Receiver<bool>,
     mode: Arc<RwLock<DaemonMode>>,
     executable: PathBuf,
+    /// L'absence d'un worker lançable est journalisée une fois par incarnation, pas par réveil.
+    unusable_reported: AtomicBool,
+}
+
+/// Vrai pour un worker empaqueté que le daemon peut lancer : chemin absolu, fichier exécutable.
+/// Un voisin présent mais inutilisable ne doit engager aucune admission.
+pub(crate) fn launchable(executable: &Path) -> bool {
+    let Ok(metadata) = std::fs::metadata(executable) else {
+        return false;
+    };
+    if !executable.is_absolute() || !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
 }
 
 impl SchedulerTask {
@@ -146,6 +167,7 @@ impl DaemonRuntimeState {
                 draining: self.drain_started_tx.subscribe(),
                 mode: Arc::clone(&self.mode),
                 executable,
+                unusable_reported: AtomicBool::new(false),
             };
             let workers = self.invocation_workers.clone();
             // La tâche est bornée par le signal de drainage : elle rend la main à l'arrêt.
@@ -201,9 +223,15 @@ async fn run_turn(task: &SchedulerTask, workers: &ManagedWorkers) -> bool {
     if !task.accepting() {
         return true;
     }
-    // Sans worker empaqueté disponible, aucune admission n'est engagée : l'affectation
-    // attendrait une place qu'elle tiendrait sans pouvoir démarrer.
-    if !task.executable.is_absolute() || !task.executable.is_file() {
+    // REQ-AGENT-005 : sans worker lançable, aucune admission n'est engagée — l'affectation
+    // attendrait une place qu'elle tiendrait sans pouvoir démarrer. Journalisé une fois.
+    if !launchable(&task.executable) {
+        if !task.unusable_reported.swap(true, Ordering::AcqRel) {
+            tracing::warn!(
+                worker = %task.executable.display(),
+                "Worker d'invocation empaqueté absent ou non exécutable ; le tour automatique n'engage aucune admission"
+            );
+        }
         return true;
     }
     let Some(activity) = task.activity.admit() else {
@@ -240,6 +268,12 @@ async fn run_turn(task: &SchedulerTask, workers: &ManagedWorkers) -> bool {
                 break;
             }
         };
+        let candidats: Vec<_> = prepared
+            .inputs
+            .budgets
+            .keys()
+            .map(AdmissionUnit::id)
+            .collect();
         let step = workers
             .schedule_with(
                 prepared,
@@ -269,7 +303,13 @@ async fn run_turn(task: &SchedulerTask, workers: &ManagedWorkers) -> bool {
                 stale += 1;
             }
             Err(error) => {
-                tracing::debug!(%error, "Tour automatique refusé");
+                // Un réveil n'est jamais une autorisation : le refus est visible sans niveau `debug`.
+                tracing::info!(
+                    code = %error.error_code(),
+                    reason = ?error.reason_code(),
+                    candidats = ?candidats,
+                    "Tour automatique refusé par le writer ; aucun worker démarré"
+                );
                 break;
             }
         }
@@ -312,7 +352,7 @@ fn prepare_turn(
             ),
         }
     }
-    let assignments = queued_task_assignments(store)?;
+    let assignments = store.queued_task_assignments()?;
     if assignments.is_empty() {
         return Ok(None);
     }
@@ -333,20 +373,4 @@ fn prepare_turn(
         token: snapshot.token,
         inputs,
     }))
-}
-
-fn queued_task_assignments(store: &UnleashStore) -> Result<BTreeSet<InvocationId>, StoreError> {
-    store.read_snapshot(|db, _| {
-        let mut statement = db.prepare(
-            "SELECT invocation_id FROM invocations
-             WHERE state='queued' AND wait_reason IS NULL AND task_id IS NOT NULL",
-        )?;
-        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
-        rows.map(|row| {
-            row?.parse().map_err(|_| {
-                StoreError::InvariantViolation("identité d'invocation illisible".to_owned())
-            })
-        })
-        .collect::<Result<BTreeSet<InvocationId>, StoreError>>()
-    })
 }

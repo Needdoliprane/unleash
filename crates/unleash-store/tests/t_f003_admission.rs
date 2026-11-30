@@ -1141,3 +1141,56 @@ fn t_f003_005_unreadable_bundle_does_not_block_other_units() {
         1
     );
 }
+
+// T-F003-005 / AC-F003-005 / REQ-AGENT-005 — Le Store possède la définition d'une affectation en
+// file : invocation `queued`, sans motif d'attente, rattachée à une tâche.
+#[test]
+fn t_f003_005_store_lists_only_queued_task_assignments() {
+    use std::collections::BTreeSet;
+
+    let dir = local_test_dir("f003-queued-assignments").unwrap();
+    let store = UnleashStore::open(StoreConfig::new(dir.path())).unwrap();
+    seed(&store, false);
+    let assigned: InvocationId = unit(1).id().to_string().parse().unwrap();
+    assert!(store.queued_task_assignments().unwrap().is_empty());
+    let id = unit(1).id().to_string();
+    let with_task = id.clone();
+    store
+        .execute_in_writer_tx(WriteCriticality::Critical, move |tx, _| {
+            tx.execute(
+                "UPDATE invocations SET task_id=?2 WHERE invocation_id=?1",
+                rusqlite::params![id, Uuid::from_u128(0x5a01)],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        store.queued_task_assignments().unwrap(),
+        BTreeSet::from([assigned])
+    );
+    let waiting = with_task.clone();
+    store
+        .execute_in_writer_tx(WriteCriticality::Critical, move |tx, _| {
+            tx.execute(
+                "UPDATE invocations SET wait_reason='timer' WHERE invocation_id=?1",
+                [waiting],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(store.queued_task_assignments().unwrap().is_empty());
+    let released = with_task;
+    store
+        .execute_in_writer_tx(WriteCriticality::Critical, move |tx, _| {
+            tx.execute(
+                "UPDATE invocations SET wait_reason=NULL WHERE invocation_id=?1",
+                [released],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        store.queued_task_assignments().unwrap(),
+        BTreeSet::from([assigned])
+    );
+}

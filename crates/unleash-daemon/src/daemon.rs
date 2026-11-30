@@ -397,12 +397,20 @@ impl DaemonHandle {
     /// l'environnement. Tant qu'aucun worker n'est sélectionné, le daemon
     /// n'engage aucune admission automatique. La sélection réveille le tour
     /// automatique : une file en attente est reprise sans nouvelle commande.
+    /// Un worker absent ou non exécutable est journalisé à la sélection : le daemon
+    /// reste sans exécuteur, ce qui se distingue d'un ordonnanceur oisif.
     ///
     /// Retourne `false` si le daemon est déjà arrêté.
     pub fn select_packaged_worker(&self, executable: PathBuf) -> bool {
         let Some(runtime) = self.runtime.upgrade() else {
             return false;
         };
+        if !crate::scheduler_wakeup::launchable(&executable) {
+            tracing::warn!(
+                worker = %executable.display(),
+                "Worker d'invocation empaqueté absent ou non exécutable ; aucune admission automatique ne sera engagée"
+            );
+        }
         runtime
             .invocation_workers
             .wakeup()
@@ -423,7 +431,10 @@ impl DaemonHandle {
     ///
     /// Refuse un daemon qui ferme ses travaux, un checkpoint sans preuve et une
     /// réservation qui n'est plus active.
-    pub async fn complete_execution_checkpoint(
+    ///
+    /// Port d'essai réservé au raccord M3 (libération d'une place par le vrai
+    /// binaire) : aucun appelant produit à ce jour, seuls des témoins internes l'exercent.
+    pub(crate) async fn complete_execution_checkpoint(
         &self,
         reservation: unleash_domain::ReservationId,
         reason: unleash_domain::WaitReason,

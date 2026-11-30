@@ -1645,6 +1645,11 @@ async fn settle_scheduler(daemon: &DaemonHandle, trigger: impl std::future::Futu
             continue;
         }
         tokio::task::yield_now().await;
+        // Silence volontaire de 50 ms, exigé deux fois : il laisse passer un réveil tardif déjà
+        // engagé (suite de l'observateur d'affectation, publication) que les compteurs n'ont pas
+        // encore vu. Faux vert possible seulement : un réveil arrivant plus de ~100 ms après le
+        // dernier tour compté, sous forte charge ; il ne peut que faire raté un rouge, jamais
+        // valider un démarrage attendu.
         blocking(|| std::thread::sleep(Duration::from_millis(50))).await;
         quiet += 1;
     }
