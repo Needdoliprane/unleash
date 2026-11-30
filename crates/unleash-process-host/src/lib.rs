@@ -74,10 +74,11 @@ pub use isolation::{
     build_linux_bwrap_plan, render_macos_seatbelt_profile,
 };
 pub use manifest::{
-    CANARY_SECRETS_FILENAME, CONTROL_SECRET_FILENAME, EnvironmentMode, HOST_MANIFEST_FILENAME,
-    HostBootstrapSpec, HostControlSecret, HostLaunchState, HostManifest, ResourceKind,
-    effective_environment_digest_v1, explicit_environment_v1, load_canary_secrets,
-    load_control_secret, store_canary_secrets, store_control_secret,
+    CANARY_SECRETS_FILENAME, CONTROL_SECRET_FILENAME, EnvironmentMode, HOST_CONTROL_CAPABILITY_LEN,
+    HOST_MANIFEST_FILENAME, HostBootstrapSpec, HostControlSecret, HostLaunchState, HostManifest,
+    ResourceKind, effective_environment_digest_v1, explicit_environment_v1,
+    is_host_control_capability, load_canary_secrets, load_control_secret, store_canary_secrets,
+    store_control_secret,
 };
 pub use protocol::{HostRequest, HostResponse};
 pub use pty_input::{

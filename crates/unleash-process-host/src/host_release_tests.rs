@@ -2,10 +2,12 @@
 use super::*;
 use crate::{
     ControlReacquisitionRequest, ControlReacquisitionResponse, ControlReleaseKey,
-    ControlReleaseRequest, ControlReleaseResponse, ControlTransferRequest, HostControlState,
+    ControlReleaseRequest, ControlReleaseResponse, ControlTransferRequest,
+    HOST_CONTROL_CAPABILITY_LEN, HostControlState,
 };
 use unleash_domain::{DispatchId, LeaseId, Revision};
-const NEXT: &str = "synthetic-release-component-replacement";
+const NEXT: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+const REACQUIRED: &str = "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f";
 
 fn connection(spec: &HostBootstrapSpec, fence: u64) -> HostClient {
     HostClient::connect(
@@ -141,7 +143,7 @@ fn release_rotates_old_channels_and_reacquires_same_pty_at_same_epoch() {
         dispatch_id: DispatchId::from_u128(0xf011_e203),
         initial_context_digest: fixture.spec.allocation_context_digest,
         current_secret: NEXT.into(),
-        next_secret: "synthetic-reacquired-component-capability".into(),
+        next_secret: REACQUIRED.into(),
     };
     let reactivate = ControlReacquisitionRequest {
         transfer,
@@ -203,4 +205,73 @@ fn failed_final_retirement_manifest_never_leaves_an_inspectable_success_in_ram()
     reject_input(&mut client);
     reject_resize(&mut client);
     assert_eq!(fixture.server.shared.inputs.summary(), (0, vec![]));
+}
+
+fn authenticates(client: &mut HostClient, secret: &str) -> bool {
+    let header = client.make_header(
+        CommandId::from_u128(0xf011_e301),
+        ActionId::from_u128(0xf011_e302),
+        Sha256Digest::from_bytes(b"synthetic credential form check"),
+    );
+    matches!(
+        client.call(&HostRequest::Handshake {
+            header,
+            current_secret: secret.to_owned(),
+            rotate_to_secret: None,
+            require_higher_epoch: false,
+        }),
+        Ok(HostResponse::HandshakeAck { .. })
+    )
+}
+
+// REQ-TERM-003 : le retrait natif n'admet que la forme de capacité que le générateur produit. Une
+// capacité d'une autre forme, même bornée, est refusée avant toute comparaison et tout effet.
+#[test]
+fn release_refuses_a_credential_of_another_form_before_any_effect() {
+    for (label, next) in [
+        (
+            "forme antérieure, plus longue que la forme générée",
+            "a".repeat(HOST_CONTROL_CAPABILITY_LEN + 1),
+        ),
+        (
+            "forme non générée",
+            "synthetic-release-component-replacement".to_owned(),
+        ),
+        ("majuscules", "A".repeat(HOST_CONTROL_CAPABILITY_LEN)),
+    ] {
+        let fixture = fixture_with_observer(None);
+        let mut client = connection(&fixture.spec, 1);
+        let mut request = request(&client, &fixture.spec);
+        request.next_secret = next.clone();
+        let ControlReleaseResponse::Refused { error } = client.release_control(&request).unwrap()
+        else {
+            panic!("{label} : refus attendu")
+        };
+        assert_eq!(
+            error.code,
+            unleash_protocol::ErrorCode::InvalidArgument,
+            "{label} : {error:?}"
+        );
+        // Aucun effet : le contrôle reste actif, la génération d'authentification n'a pas bougé,
+        // le secret courant reste le seul admis et la capacité proposée n'authentifie pas.
+        let manifest = HostManifest::load_private(&fixture.server.shared.manifest_path).unwrap();
+        assert_eq!(
+            manifest.control_state,
+            HostControlState::Active {
+                last_reacquisition: None
+            }
+        );
+        assert_eq!(
+            fixture.server.shared.auth_generation.load(Ordering::SeqCst),
+            1
+        );
+        assert!(
+            !authenticates(&mut client, &next),
+            "{label} : capacité proposée"
+        );
+        assert!(
+            authenticates(&mut client, SECRET),
+            "{label} : secret courant"
+        );
+    }
 }

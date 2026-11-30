@@ -41,6 +41,20 @@ pub const CONTROL_SECRET_FILENAME: &str = "control.secret";
 /// Nom du fichier optionnel contenant les secrets canaris pour redaction des logs (`0600`).
 pub const CANARY_SECRETS_FILENAME: &str = "canaries.secret";
 
+/// Longueur d'une capacité de contrôle native, telle que [`HostControlSecret::generate`] la
+/// produit : 32 octets aléatoires encodés en hexadécimal. Les requêtes privées de retrait et de
+/// réactivation n'admettent que cette forme.
+pub const HOST_CONTROL_CAPABILITY_LEN: usize = 64;
+
+/// Indique si une valeur a la forme d'une capacité de contrôle générée par la révision courante.
+#[must_use]
+pub fn is_host_control_capability(value: &str) -> bool {
+    value.len() == HOST_CONTROL_CAPABILITY_LEN
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
 /// Secret d'authentification partagé entre daemon et process-host pour la lignée/session courante.
 ///
 /// N'expose jamais sa valeur dans `Debug` ou `Display` et zéroïse la mémoire à la destruction.
@@ -80,7 +94,9 @@ impl HostControlSecret {
         Ok(Self { inner: secret })
     }
 
-    /// Génère un nouveau secret de contrôle aléatoire (256 bits encodés en hexadécimal).
+    /// Génère un nouveau secret de contrôle aléatoire (256 bits encodés en hexadécimal), sous la
+    /// seule forme de capacité de contrôle natif admise par les requêtes privées de retrait et de
+    /// réactivation ([`is_host_control_capability`]).
     ///
     /// # Errors
     /// [`ProcessHostError::RandomSourceUnavailable`] si la source d'aléa du système est
@@ -606,6 +622,24 @@ mod tests {
             Err(ProcessHostError::RandomSourceUnavailable)
         ));
         assert!(random_32_bytes().is_ok_and(|bytes| bytes.len() == 32));
+    }
+
+    #[test]
+    fn generated_control_secret_has_the_only_admitted_capability_form() {
+        // La forme admise par les requêtes natives est celle du générateur : elle ne peut pas en
+        // dériver sans que ce témoin échoue.
+        for _ in 0..4 {
+            let secret = HostControlSecret::generate().unwrap();
+            assert!(is_host_control_capability(secret.expose_secret()));
+        }
+        for other in [
+            &format!("{:0<width$}", "", width = HOST_CONTROL_CAPABILITY_LEN - 1),
+            &format!("{:0<width$}", "", width = HOST_CONTROL_CAPABILITY_LEN + 1),
+            &format!("{:X<width$}", "", width = HOST_CONTROL_CAPABILITY_LEN),
+            &format!("{:g<width$}", "", width = HOST_CONTROL_CAPABILITY_LEN),
+        ] {
+            assert!(!is_host_control_capability(other), "{other}");
+        }
     }
 
     #[test]

@@ -13,7 +13,7 @@ mod release_tests;
 #[path = "host_transfer_ack_tests.rs"]
 mod transfer_ack_tests;
 
-const SECRET: &str = "synthetic-control-regression-secret";
+const SECRET: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 struct FailAtC5;
 impl HostCutpointObserver for FailAtC5 {
     fn hit(&self, point: HostInputCutpoint) -> Result<(), ProcessHostError> {

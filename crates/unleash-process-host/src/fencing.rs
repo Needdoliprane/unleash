@@ -229,6 +229,44 @@ mod tests {
         assert_eq!(gate.current().fence, Fence::new(1));
     }
 
+    #[test]
+    fn rejects_other_protocol_version_as_contract_violation_before_advancing() {
+        let run_uuid = ProcessRunUuid::from_u128(1);
+        let gen_a = AuthorityGeneration::from_u128(100);
+        let mut gate = FencingGate::new(run_uuid, gen_a, DaemonEpoch::new(3), Fence::new(5));
+
+        for other_version in [
+            FencingGate::PROTOCOL_VERSION - 1,
+            FencingGate::PROTOCOL_VERSION + 1,
+        ] {
+            let mut header = mk_header(run_uuid, gen_a, 4, 9);
+            header.protocol_version = other_version;
+
+            for outcome in [
+                gate.check_and_advance(&header),
+                gate.check_recovery_handshake(&header, true),
+            ] {
+                let err = outcome.unwrap_err();
+                assert!(
+                    matches!(
+                        err,
+                        ProcessHostError::ContractViolation {
+                            artifact: "en-tête de commande",
+                            ..
+                        }
+                    ),
+                    "version {other_version} : ContractViolation attendue, obtenue {err:?}"
+                );
+                let ipc = err.to_ipc_error(Some(header.command_id));
+                assert_eq!(ipc.code, unleash_protocol::ErrorCode::ProtocolIncompatible);
+                assert_eq!(ipc.retry_class, unleash_protocol::RetryClass::Never);
+                assert_eq!(ipc.command_id, Some(header.command_id));
+            }
+            assert_eq!(gate.current().epoch, DaemonEpoch::new(3));
+            assert_eq!(gate.current().fence, Fence::new(5));
+        }
+    }
+
     proptest::proptest! {
         #[test]
         fn prop_fencing_gate_enforces_exact_lineage_and_monotone_order(

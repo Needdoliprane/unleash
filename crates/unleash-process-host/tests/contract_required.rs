@@ -3,7 +3,9 @@
 //!
 //! Un manifeste, un bootstrap ou un accord de handshake qui omet un champ du contrat courant, ou
 //! qui porte une autre version du protocole privé, est refusé avant tout effet, avec une erreur
-//! typée : aucune valeur par défaut ne restitue un comportement antérieur.
+//! typée : aucune valeur par défaut ne restitue un comportement antérieur. L'en-tête d'une
+//! commande d'une autre révision est refusé avant traitement par la même erreur, et aucun
+//! diagnostic de refus ne recopie le contenu du document.
 
 #![expect(
     clippy::unwrap_used,
@@ -16,27 +18,64 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use unleash_domain::{
     ActionId, AuthorityGeneration, CommandId, DaemonEpoch, Fence, HostId, ProcessId,
-    ProcessRunUuid, Sha256Digest, TerminalId,
+    ProcessRunUuid, Sha256Digest, TerminalId, TimestampMs,
 };
 use unleash_platform::{
     ensure_private_rendezvous_dir, inspect_process_identity, write_private_file_atomic,
 };
 use unleash_process_host::{
     CONTROL_SECRET_FILENAME, EnvironmentMode, FencingGate, HOST_MANIFEST_FILENAME,
-    HOST_SOCKET_FILENAME, HostBootstrapSpec, HostClient, HostControlSecret, HostControlState,
-    HostLaunchState, HostManifest, HostRequest, HostResponse, IsolationMode, ProcessHostError,
-    ResourceKind, effective_environment_digest_v1, explicit_environment_v1, store_control_secret,
+    HOST_SOCKET_FILENAME, HostBootstrapSpec, HostClient, HostCommandHeader, HostControlSecret,
+    HostControlState, HostLaunchState, HostManifest, HostRequest, HostResponse, IsolationMode,
+    OsIsolationBackendProbe, OsProcessInspector, ProcessHostError, ProcessHostServer, ResourceKind,
+    effective_environment_digest_v1, explicit_environment_v1, store_control_secret,
 };
-use unleash_protocol::{read_frame, write_frame};
+use unleash_protocol::{ErrorCode, RetryClass, read_frame, write_frame};
 use unleash_testkit::local_test_dir;
 
 const SECRET: &str = "synthetic-contract-control-secret";
 const EXIT_BOUND: Duration = Duration::from_secs(20);
+
+/// Hôte réel servi dans ce processus ; arrêté proprement au relâchement.
+struct ServedHost {
+    server: Arc<ProcessHostServer>,
+    thread: Option<std::thread::JoinHandle<Result<(), ProcessHostError>>>,
+}
+
+impl ServedHost {
+    fn start(spec: &HostBootstrapSpec) -> Self {
+        let server = Arc::new(
+            ProcessHostServer::start(
+                spec,
+                &OsIsolationBackendProbe::new(),
+                Box::new(OsProcessInspector),
+                None,
+            )
+            .unwrap(),
+        );
+        let served = Arc::clone(&server);
+        let thread = std::thread::spawn(move || served.serve_until_shutdown());
+        Self {
+            server,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for ServedHost {
+    fn drop(&mut self) {
+        self.server.request_shutdown();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
 
 fn private_runtime(parent: &Path) -> PathBuf {
     let runtime = parent.join("runtime");
@@ -269,7 +308,7 @@ fn t_f011_003_real_host_refuses_bootstrap_without_environment_mode_before_any_ef
     );
     assert!(
         diagnostic.contains("Contrat bootstrap non respecté")
-            && diagnostic.contains("environment_mode"),
+            && diagnostic.contains("PROTOCOL_INCOMPATIBLE"),
         "diagnostic inattendu : {diagnostic}"
     );
     assert!(
@@ -394,6 +433,64 @@ fn t_f011_003_bootstrap_at_previous_protocol_version_is_refused() {
     );
 }
 
+// T-F011-003 / REQ-TERM-009 : le binaire réel refuse un bootstrap d'une autre révision du
+// protocole privé avant tout manifeste, socket, spool ou répertoire enfant.
+#[test]
+fn t_f011_003_real_host_refuses_bootstrap_at_previous_protocol_version_before_any_effect() {
+    let directory = local_test_dir("ph-contract-bootstrap-version-real").unwrap();
+    let runtime = private_runtime(directory.path());
+    let mut bootstrap = current_bootstrap(&runtime);
+    store_control_secret(
+        &bootstrap.control_secret_path,
+        &HostControlSecret::new(SECRET).unwrap(),
+    )
+    .unwrap();
+    bootstrap.protocol_version = PREVIOUS_PROTOCOL_VERSION;
+    let bootstrap_path = runtime.join("bootstrap.json");
+    write_private_file_atomic(&bootstrap_path, &serde_json::to_vec(&bootstrap).unwrap()).unwrap();
+
+    let mut host = Command::new(env!("CARGO_BIN_EXE_unleash-process-host"))
+        .arg("--bootstrap")
+        .arg(&bootstrap_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stderr = host.stderr.take().unwrap();
+    let diagnostic = std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = stderr.read_to_string(&mut text);
+        text
+    });
+
+    let status = wait_exit(&mut host);
+    let diagnostic = diagnostic.join().unwrap();
+    assert!(
+        status.as_ref().is_some_and(|status| !status.success()),
+        "l'hôte réel a accepté un bootstrap d'une autre version : {status:?} — {diagnostic}"
+    );
+    assert!(
+        diagnostic.contains("Contrat bootstrap non respecté")
+            && diagnostic.contains("PROTOCOL_INCOMPATIBLE")
+            && diagnostic.contains("version du protocole privé"),
+        "diagnostic inattendu : {diagnostic}"
+    );
+    assert!(
+        !runtime.join(HOST_MANIFEST_FILENAME).exists(),
+        "un manifeste a été publié"
+    );
+    assert!(
+        !runtime.join(HOST_SOCKET_FILENAME).exists(),
+        "un socket de contrôle a été publié"
+    );
+    assert!(!runtime.join("spool").exists(), "un spool a été ouvert");
+    assert!(
+        !runtime.join("child-tmp").exists(),
+        "un répertoire temporaire enfant a été créé"
+    );
+}
+
 // T-F011-003 / REQ-TERM-003 : un accord de la révision précédente n'est jamais interprété.
 #[test]
 fn t_f011_003_handshake_ack_at_previous_protocol_version_is_refused() {
@@ -407,6 +504,144 @@ fn t_f011_003_handshake_ack_at_previous_protocol_version_is_refused() {
         }),
         "accord de handshake",
     );
+}
+
+// T-F011-003 / REQ-TERM-003 : l'en-tête d'une commande d'une autre révision du protocole privé est
+// refusé avant traitement, par la même erreur que le manifeste, le bootstrap et l'accusé.
+#[test]
+fn t_f011_003_command_header_at_previous_protocol_version_is_refused_before_processing() {
+    let directory = local_test_dir("ph-contract-command-version").unwrap();
+    let runtime = private_runtime(directory.path());
+    let bootstrap = current_bootstrap(&runtime);
+    store_control_secret(
+        &bootstrap.control_secret_path,
+        &HostControlSecret::new(SECRET).unwrap(),
+    )
+    .unwrap();
+    let host = ServedHost::start(&bootstrap);
+    let mut client = HostClient::connect(
+        host.server.socket_path(),
+        bootstrap.process_run_uuid,
+        bootstrap.authority_generation,
+        bootstrap.daemon_epoch,
+        bootstrap.resource_fence,
+    )
+    .unwrap();
+
+    // Un en-tête d'une autre révision, portant un fence supérieur : traité, il avancerait le
+    // fence de l'hôte et écrirait l'entrée.
+    let previous = HostCommandHeader {
+        protocol_version: PREVIOUS_PROTOCOL_VERSION,
+        resource_fence: Fence::new(7),
+        ..client.make_header(
+            CommandId::from_u128(0xcc10),
+            ActionId::from_u128(6),
+            Sha256Digest::from_bytes(b"synthetic-command-version"),
+        )
+    };
+    let HostResponse::Error { error } = client
+        .call(&HostRequest::SendInput {
+            header: previous,
+            secret: SECRET.into(),
+            input_seq: 1,
+            payload_bytes: b"must-not-be-written".to_vec(),
+            now_ms: TimestampMs::new(1),
+        })
+        .unwrap()
+    else {
+        panic!("une commande d'une autre révision a été traitée");
+    };
+    assert_eq!(error.code, ErrorCode::ProtocolIncompatible, "{error:?}");
+    assert_eq!(error.retry_class, RetryClass::Never);
+    assert_eq!(error.command_id, Some(CommandId::from_u128(0xcc10)));
+
+    // Rien n'a été traité : le fence n'a pas avancé et aucune entrée n'est engagée.
+    let HostResponse::HandshakeAck { highest_fence, .. } = client
+        .call(&HostRequest::Handshake {
+            header: client.make_header(
+                CommandId::from_u128(0xcc11),
+                ActionId::from_u128(6),
+                Sha256Digest::from_bytes(b"synthetic-command-version-check"),
+            ),
+            current_secret: SECRET.into(),
+            rotate_to_secret: None,
+            require_higher_epoch: false,
+        })
+        .unwrap()
+    else {
+        panic!("le handshake à la version courante doit passer");
+    };
+    assert_eq!(highest_fence, bootstrap.resource_fence);
+    let HostResponse::ReconcileState {
+        last_confirmed_input_seq,
+        unknown_input_seqs,
+        ..
+    } = client
+        .call(&HostRequest::Reconcile {
+            header: client.make_header(
+                CommandId::from_u128(0xcc12),
+                ActionId::from_u128(6),
+                Sha256Digest::from_bytes(b"synthetic-command-reconcile"),
+            ),
+            secret: SECRET.into(),
+        })
+        .unwrap()
+    else {
+        panic!("état de réconciliation attendu");
+    };
+    assert_eq!((last_confirmed_input_seq, unknown_input_seqs), (0, vec![]));
+}
+
+// Valeur et nom de champ qui ne doivent jamais paraître dans un diagnostic de refus.
+const DOCUMENT_CANARY: &str = "UN-MONTRE-PAS-CETTE-VALEUR";
+
+// REQ-TERM-002 : un refus typé ne recopie aucun contenu du document, ni dans son détail, ni dans
+// son affichage, ni dans sa projection filaire.
+#[test]
+fn t_f011_003_contract_violation_detail_carries_no_document_content() {
+    let directory = local_test_dir("ph-contract-detail").unwrap();
+    let runtime = private_runtime(directory.path());
+    let complete = serde_json::to_value(current_bootstrap(&runtime)).unwrap();
+    for (label, document) in [
+        (
+            "valeur d'un type inattendu",
+            set_cloned(complete.clone(), "max_segment_bytes", json!(DOCUMENT_CANARY)),
+        ),
+        (
+            "variante inconnue",
+            set_cloned(complete.clone(), "environment_mode", json!(DOCUMENT_CANARY)),
+        ),
+        (
+            "champ inconnu",
+            set_cloned(complete.clone(), DOCUMENT_CANARY, json!(1)),
+        ),
+    ] {
+        let refused = HostBootstrapSpec::decode(&serde_json::to_vec(&document).unwrap());
+        let Err(error) = &refused else {
+            panic!("{label} : refus typé attendu, obtenu {refused:?}");
+        };
+        let ProcessHostError::ContractViolation { detail, .. } = error else {
+            panic!("{label} : violation de contrat attendue, obtenue {error:?}");
+        };
+        assert!(
+            !detail.contains(DOCUMENT_CANARY),
+            "{label} : le détail recopie le document : {detail}"
+        );
+        assert!(
+            !error.to_string().contains(DOCUMENT_CANARY),
+            "{label} : l'affichage recopie le document"
+        );
+        assert!(
+            !error.to_ipc_error(None).message.contains(DOCUMENT_CANARY),
+            "{label} : la projection filaire recopie le document"
+        );
+    }
+}
+
+/// Copie du document avec un champ posé, sans le modifier.
+fn set_cloned(mut document: Value, field: &str, value: Value) -> Value {
+    set(&mut document, field, value);
+    document
 }
 
 // Garde-fou des témoins : les documents complets sont acceptés par les trois points d'entrée et
