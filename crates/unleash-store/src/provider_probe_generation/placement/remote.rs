@@ -319,7 +319,7 @@ enum PendingDecision {
     None,
     Engaged(Box<Engaged>),
     Waiting {
-        fact: RemoteObservation,
+        fact: Box<RemoteObservation>,
         evaluation: BrokerEvaluation,
     },
 }
@@ -510,7 +510,7 @@ fn pending_decision(
         return Ok(PendingDecision::None);
     }
     Ok(PendingDecision::Waiting {
-        fact: RemoteObservation {
+        fact: Box::new(RemoteObservation {
             method: PlacementMethod::ApprovedRemoteEndpoint,
             header: PlacementHeader {
                 schema_version: 1,
@@ -532,7 +532,7 @@ fn pending_decision(
             mandate_digest: resolved.grant.mandate_digest,
             state: PlacementState::Verified,
             limits: LIMITS.to_vec(),
-        },
+        }),
         evaluation: pending_evaluation(tx, daemon, record)?,
     })
 }
@@ -699,7 +699,7 @@ impl UnleashStore {
                     OWNER,
                     &owner,
                     FIELD,
-                    &serde_json::to_value(Observation::Remote(fact))?,
+                    &serde_json::to_value(Observation::Remote(*fact))?,
                 )?;
                 let evidence_digest = candidate.hash;
                 let committed = self.record_provider_generation_placement(

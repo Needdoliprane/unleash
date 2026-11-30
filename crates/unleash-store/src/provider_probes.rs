@@ -455,11 +455,10 @@ pub(crate) fn remote_pricing_status(
     let configured =
         crate::provider_profiles::resolve(conn, identity, preparation.requested_profile_version)?
             .ok_or_else(|| invalid("version exacte du profil absente"))?;
-    let entry = match configured.configuration.payload.pricing() {
-        ProviderPricing::UserImport { entry, .. } | ProviderPricing::UserDeclared { entry, .. } => {
-            entry
-        }
-        _ => return Ok(crate::PricingCheckStatus::Missing),
+    let (ProviderPricing::UserImport { entry, .. } | ProviderPricing::UserDeclared { entry, .. }) =
+        configured.configuration.payload.pricing()
+    else {
+        return Ok(crate::PricingCheckStatus::Missing);
     };
     if entry.currency != "USD"
         || entry.input_micros_per_million.is_none()

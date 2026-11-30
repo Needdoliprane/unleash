@@ -50,7 +50,7 @@ const DEADLINE: TimestampMs = TimestampMs::new(NOW + 60_000);
 const ACTION: ActionId = ActionId::from_u128(100);
 
 struct Broker {
-    broker: ActionBroker,
+    engine: ActionBroker,
     clock: Arc<ManualClock>,
     fence: LineageFence,
     secrets: SecretResolutionSpy<unleash_testkit::InMemoryTestSecretStore>,
@@ -80,7 +80,7 @@ impl Broker {
         let secret = SecretRef::new("probe-fixture-credential")?;
         secrets.store(&secret, SecretString::from(TOKEN.to_owned()))?;
         Ok(Self {
-            broker,
+            engine: broker,
             clock,
             fence,
             secrets,
@@ -353,7 +353,7 @@ async fn exchange(
         &authority,
         payload_digest.unwrap_or_else(|| request.body_digest()),
     )?;
-    let decision = match broker.broker.authorize_action(intent, &authority).await? {
+    let decision = match broker.engine.authorize_action(intent, &authority).await? {
         AuthorizationOutcome::Authorized(decision) => decision,
         AuthorizationOutcome::ApprovalRequired { .. } => return Err("unexpected approval".into()),
     };
@@ -363,7 +363,7 @@ async fn exchange(
     let execution = execute_remote_probe(
         request.clone(),
         BrokerDispatch {
-            broker: &broker.broker,
+            broker: &broker.engine,
             action: ACTION,
             decision: &decision.decision_ref,
             fence: broker.fence,
@@ -575,7 +575,7 @@ async fn t_f012_015_local_only_authority_refuses_the_remote_probe_before_any_soc
         &authority,
         request.body_digest(),
     )?;
-    let refused = broker.broker.authorize_action(intent, &authority).await;
+    let refused = broker.engine.authorize_action(intent, &authority).await;
     assert!(matches!(
         refused,
         Err(ActionBrokerError::DataLocalityViolation { .. })

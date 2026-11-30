@@ -374,7 +374,7 @@ fn verify_header(
 }
 
 #[derive(Clone, Copy)]
-enum PlacementDisposition {
+pub(super) enum PlacementDisposition {
     Staged,
     Schedulable,
 }

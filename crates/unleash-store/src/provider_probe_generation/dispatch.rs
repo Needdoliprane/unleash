@@ -230,6 +230,7 @@ impl ManagedGenerationDispatchPermit {
 }
 
 /// Sort budgétaire d'une issue terminale d'une génération.
+#[derive(Clone, Copy)]
 enum BudgetOutcome<'a> {
     /// Refus avant tout échange : la réservation est rendue, rien n'est dépensé.
     Release,
