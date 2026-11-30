@@ -12,8 +12,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 
 use unleash_platform::{
-    PlatformError, PlatformOsKind, effective_uid, prepare_canonical_rendezvous_dir_with,
-    prepare_rendezvous_dir_in_runtime_root, validate_rendezvous_dir,
+    PlatformError, effective_uid, prepare_rendezvous_dir_in_runtime_root, validate_rendezvous_dir,
 };
 use unleash_testkit::local_test_dir;
 
@@ -25,27 +24,31 @@ fn refused_runtime_root_reason(outcome: &Result<PathBuf, PlatformError>) -> Opti
     }
 }
 
+/// Noms triés des entrées de `dir`.
+fn sorted_entries(dir: &Path) -> std::io::Result<Vec<OsString>> {
+    let mut names: Vec<OsString> = fs::read_dir(dir)?
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect::<Result<_, _>>()?;
+    names.sort();
+    Ok(names)
+}
+
 // T-F001-001 / AC-F001-001 / REQ-CORE-001
-// Sans chemin explicite, une racine runtime manquante est un refus, pas une création : le processus
-// qui crée le rendez-vous ne crée jamais la racine runtime et ne retient aucun candidat sous `/tmp`.
-// Le refus nomme le chemin refusé et sa remédiation : créer la racine, ou passer `--rendezvous-dir`.
+// Une racine runtime manquante est un refus, pas une création : le processus qui crée le
+// rendez-vous ne crée ni la racine ni un ancêtre, et ne retient aucun candidat de repli. Le refus
+// nomme la racine, le rendez-vous attendu et sa remédiation : créer la racine, ou passer
+// `--rendezvous-dir`. La racine est injectée : le cas ne dépend pas de l'état de `/run/user`.
 #[test]
 fn t_f001_001_missing_runtime_root_is_a_refusal_not_a_creation() {
-    const FICTITIOUS_UID: u32 = 4242;
-    let runtime_root = PathBuf::from(format!("/run/user/{FICTITIOUS_UID}"));
-    let expected_root = runtime_root.display().to_string();
-    let expected_rendezvous = format!("/run/user/{FICTITIOUS_UID}/unleash");
-    let tmp_candidate = Path::new("/tmp/unleash-4242");
-    assert!(
-        !runtime_root.exists(),
-        "Précondition : la racine runtime de l'UID fictif doit être absente pour exercer le refus"
-    );
-    assert!(
-        !tmp_candidate.exists(),
-        "Précondition : aucun candidat sous /tmp ne doit préexister"
-    );
+    let uid = effective_uid();
+    let sandbox = local_test_dir("rdvabsent").unwrap();
+    // Deux niveaux absents sous le bac : la racine runtime et son parent.
+    let runtime_root = sandbox.path().join("run/user");
+    let runtime_root_text = runtime_root.display().to_string();
+    let rendezvous_text = runtime_root.join("unleash").display().to_string();
+    let fallback = format!("unleash-{uid}");
 
-    let outcome = prepare_canonical_rendezvous_dir_with(PlatformOsKind::Linux, FICTITIOUS_UID);
+    let outcome = prepare_rendezvous_dir_in_runtime_root(&runtime_root, uid);
     let Some(reason) = refused_runtime_root_reason(&outcome) else {
         panic!("Attendu le refus d'une racine runtime absente, obtenu : {outcome:?}");
     };
@@ -55,8 +58,8 @@ fn t_f001_001_missing_runtime_root_is_a_refusal_not_a_creation() {
     };
     let reported = error.to_string();
     for expected in [
-        expected_root.as_str(),
-        expected_rendezvous.as_str(),
+        runtime_root_text.as_str(),
+        rendezvous_text.as_str(),
         "logind",
         "--rendezvous-dir",
     ] {
@@ -66,18 +69,14 @@ fn t_f001_001_missing_runtime_root_is_a_refusal_not_a_creation() {
         );
     }
     assert!(
-        !reported.contains("/tmp"),
-        "aucun candidat de repli sous /tmp ne doit être retenu : {reported}"
+        !reported.contains(&fallback),
+        "aucun candidat de repli ne doit être retenu : {reported}"
     );
 
-    // Rien n'a été créé : ni la racine, ni un ancêtre, ni un candidat de repli.
+    // Rien n'a été créé : ni la racine, ni son parent.
     assert!(
-        !runtime_root.exists(),
-        "la racine runtime ne doit jamais être créée"
-    );
-    assert!(
-        !tmp_candidate.exists(),
-        "aucun candidat sous /tmp ne doit être retenu"
+        sorted_entries(sandbox.path()).unwrap().is_empty(),
+        "le refus ne doit rien créer"
     );
 }
 
