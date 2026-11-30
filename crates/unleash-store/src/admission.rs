@@ -507,7 +507,7 @@ fn load_candidate_eligibility(
     }
 }
 
-impl UnleashStore {
+impl crate::UnleashStore {
     /// Affectations de tâche en file, au sens du schéma : invocations `queued`, sans motif
     /// d'attente, rattachées à une tâche. Lecture seule ; l'éligibilité et l'admission se
     /// décident ailleurs.
