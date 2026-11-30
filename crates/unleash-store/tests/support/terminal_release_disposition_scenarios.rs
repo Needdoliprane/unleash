@@ -19,7 +19,7 @@ struct UnknownFixture {
     source_command: CommandId,
     source_dispatch: DispatchId,
     unknown: TerminalReleaseRecord,
-    _directory: Box<dyn std::fmt::Debug>,
+    directory: Box<dyn std::fmt::Debug>,
 }
 
 struct AttestedFixture {
@@ -64,7 +64,7 @@ fn commit_unknown_release_observation(
     store: &UnleashStore,
     clock: &ManualClock,
     prepared: &TerminalReleaseRecord,
-    first: BrokerPhaseRequest,
+    first: &BrokerPhaseRequest,
     intent: &BrokerIntent,
     source_dispatch: DispatchId,
 ) {
@@ -167,7 +167,14 @@ fn prepare_unknown_release(
             dispatch_id: source_dispatch,
         })
         .unwrap();
-    commit_unknown_release_observation(&store, &clock, &prepared, first, &intent, source_dispatch);
+    commit_unknown_release_observation(
+        &store,
+        &clock,
+        &prepared,
+        &first,
+        &intent,
+        source_dispatch,
+    );
     let unknown = disposition_release_record(&store, &caller, source_command);
     UnknownFixture {
         store,
@@ -176,7 +183,7 @@ fn prepare_unknown_release(
         source_command,
         source_dispatch,
         unknown,
-        _directory: Box::new(directory),
+        directory: Box::new(directory),
     }
 }
 
@@ -259,7 +266,7 @@ fn prepare_attested_release(
         history_receipt,
         history_ref,
         proof_hash,
-        _directory: u._directory,
+        _directory: u.directory,
     }
 }
 
@@ -490,13 +497,13 @@ fn assert_disposed_snapshot(f: &AttestedFixture) {
         .unwrap();
     assert_eq!(page.items.len(), 1);
     let item = serde_json::to_value(page.items.first().unwrap()).unwrap();
-    assert_eq!(item["lease_state"], json!("released"));
+    assert_eq!(item.get("lease_state"), Some(&json!("released")));
     assert_eq!(
-        item["control_revision"],
-        json!(c.control_revision.as_u64() + 1)
+        item.get("control_revision"),
+        Some(&json!(c.control_revision.as_u64() + 1))
     );
-    assert_eq!(item["terminal_state"], json!("ready"));
-    assert_eq!(item["process_state"], json!("live"));
+    assert_eq!(item.get("terminal_state"), Some(&json!("ready")));
+    assert_eq!(item.get("process_state"), Some(&json!("live")));
     assert_eq!(store.daemon_state().unwrap().mode, DaemonMode::Ready);
 }
 
@@ -677,10 +684,13 @@ fn t_f011_010_dispose_resolves_linked_blocked_run_and_preserves_other_barriers()
                 assert_eq!(causation_id, reconciled_id);
                 let payload: serde_json::Value = serde_json::from_str(&payload_json).unwrap();
                 assert_eq!(
-                    payload["remaining_unresolved_actions"],
-                    json!(expected_remaining)
+                    payload.get("remaining_unresolved_actions"),
+                    Some(&json!(expected_remaining))
                 );
-                assert_eq!(payload["new_run_state"], json!(expected_run_state));
+                assert_eq!(
+                    payload.get("new_run_state"),
+                    Some(&json!(expected_run_state))
+                );
                 Ok(())
             })
             .unwrap();
@@ -773,7 +783,7 @@ fn prepare_retire_resolved_after_crash(terminal_number: u128) -> UnknownFixture 
         source_command,
         source_dispatch,
         unknown,
-        _directory: Box::new(directory),
+        directory: Box::new(directory),
     }
 }
 
