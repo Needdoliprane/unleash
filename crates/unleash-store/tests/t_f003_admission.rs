@@ -1570,7 +1570,7 @@ fn build_role_doc(
     ver: u32,
     level: &str,
     (project, principal): (unleash_domain::ProjectId, &str),
-    skill: serde_json::Value,
+    skill: &serde_json::Value,
     caps: &[&str],
 ) -> serde_json::Value {
     use serde_json::json;
@@ -1603,21 +1603,21 @@ fn publish_candidate_roles(
     let read = ["fs.read"];
     let over = ["fs.read", "shell.exec"];
     let none: [&str; 0] = [];
-    for (entry, ver_id, ver_num, level, skill_ref, caps) in [
+    for (entry, ver_id, ver_num, level, skill, caps) in [
         (
             "role.fixture",
             "role-v2",
             2_u32,
             "N",
-            next_skill.clone(),
+            &next_skill,
             read.as_slice(),
         ),
         (
             "role.fixture",
             "role-v3",
-            3,
+            3_u32,
             "N",
-            next_skill.clone(),
+            &next_skill,
             read.as_slice(),
         ),
         (
@@ -1625,7 +1625,7 @@ fn publish_candidate_roles(
             "role-over-cap-v1",
             1,
             "N",
-            next_skill.clone(),
+            &next_skill,
             over.as_slice(),
         ),
         (
@@ -1633,7 +1633,7 @@ fn publish_candidate_roles(
             "role-wrong-level-v1",
             1,
             "N+1",
-            next_skill,
+            &next_skill,
             none.as_slice(),
         ),
         (
@@ -1641,11 +1641,11 @@ fn publish_candidate_roles(
             "role-bad-contract-v1",
             1,
             "N",
-            bad_skill,
+            &bad_skill,
             none.as_slice(),
         ),
     ] {
-        let doc = build_role_doc(entry, ver_num, level, (project, principal), skill_ref, caps);
+        let doc = build_role_doc(entry, ver_num, level, (project, principal), skill, caps);
         publish_registry_version_num(
             fixture,
             principal,
@@ -1805,12 +1805,12 @@ fn assert_review_activations_keep_late_binding(
         plan.daemon_epoch = fixture.store.daemon_state().unwrap().daemon_epoch;
         plan.definition_hash = def_hash;
         plan.effective_bundle_hash = bundle_hash;
-        plan.definition_node_id = "review".to_owned();
+        "review".clone_into(&mut plan.definition_node_id);
         plan.iteration_id = iter;
         plan.step_attempt = attempt;
         plan.step_id = StepId::from_u128(step_id);
         plan.task_id = TaskId::from_u128(task_id);
-        plan.contract_version_id = "contract-v1".to_owned();
+        "contract-v1".clone_into(&mut plan.contract_version_id);
         plan.scope_id = project.to_string();
         plan.scope_revision = Revision::new(1);
         let mut act = fixture.envelope(
@@ -1947,10 +1947,10 @@ fn assert_unbound_review_refused(
     plan.daemon_epoch = fixture.store.daemon_state().unwrap().daemon_epoch;
     plan.definition_hash = def_hash;
     plan.effective_bundle_hash = bundle_hash;
-    plan.definition_node_id = "review".to_owned();
+    "review".clone_into(&mut plan.definition_node_id);
     plan.step_id = StepId::from_u128(0x8001);
     plan.task_id = TaskId::from_u128(0x8101);
-    plan.contract_version_id = "contract-v1".to_owned();
+    "contract-v1".clone_into(&mut plan.contract_version_id);
     plan.scope_id = project.to_string();
     plan.scope_revision = Revision::new(1);
     let mut act = fixture.envelope(
