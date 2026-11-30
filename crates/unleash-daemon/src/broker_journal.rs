@@ -614,13 +614,16 @@ fn project_terminal(
             &intent.resource_refs[..],
             [unleash_action_broker::NormalizedResourceRef::Terminal(_)]
         )
-        && receipt.state == unleash_domain::ActionState::OutcomeUnknown
+        && (receipt.state == unleash_domain::ActionState::OutcomeUnknown
+            || (receipt.state == unleash_domain::ActionState::ObservedFailure
+                && produces_certain_refusal(&intent.verb)))
         && receipt.output_digest.is_none()
         && receipt.remote_audit_ref.is_none()
     {
         // A local executor failure proves only that the dispatch has an unknown
-        // outcome. Keep its exact receipt, never copy untrusted executor text,
-        // and never use this projection to qualify OS facts or success.
+        // outcome, or was refused before the permit was consumed (REQ-TERM-003). Keep
+        // its exact receipt, never copy untrusted executor text, and never use
+        // this projection to qualify OS facts or success.
         let mut safe = entry.clone();
         if let BrokerJournalEntry::Observation { reason, .. } = &mut safe {
             *reason = None;
@@ -628,6 +631,17 @@ fn project_terminal(
         return project(&safe);
     }
     project(entry)
+}
+
+/// Exécuteurs de terminal qui classent un échec survenu avant consommation du permis comme un
+/// refus certain (`ObservedFailure`). Aucun exécuteur de renouvellement ou de redimensionnement
+/// n'en produit : le magasin refuse ce refus sans preuve typée, le journal ne le projette donc pas.
+fn produces_certain_refusal(verb: &str) -> bool {
+    verb == unleash_store::TERMINAL_ALLOCATION_VERB
+        || verb == unleash_store::terminal_allocations::TERMINAL_CONTROL_VERB
+        || verb == unleash_store::terminal_allocations::terminal_input_types::TERMINAL_INPUT_VERB
+        || verb
+            == unleash_store::terminal_allocations::terminal_release_types::TERMINAL_RELEASE_VERB
 }
 
 #[cfg(test)]
@@ -770,6 +784,75 @@ mod tests {
         assert!(
             project_terminal(&forged).is_err(),
             "reason omission cannot qualify success"
+        );
+    }
+
+    // REQ-TERM-003 : un refus certain avant tout envoi à l'hôte est un échec observé durable,
+    // sans preuve OS ; sa cause, texte d'exécuteur, n'est jamais recopiée.
+    #[test]
+    fn terminal_refusal_projection_keeps_receipt_and_omits_executor_text() {
+        let (evaluation, mut intent) = fixture();
+        intent.verb = unleash_store::TERMINAL_ALLOCATION_VERB.into();
+        intent.effects_class = unleash_action_broker::EffectsClass::ProcessExec;
+        intent.resource_refs = vec![unleash_action_broker::NormalizedResourceRef::Terminal(
+            unleash_domain::TerminalId::from_u128(99),
+        )];
+        let receipt = unleash_action_broker::ActionReceipt {
+            evaluation_id: evaluation.evaluation_id,
+            action_id: intent.action_id,
+            dispatch_id: unleash_domain::DispatchId::from_u128(100),
+            decision_ref: GuardDecisionRef::new("terminal-local-decision").unwrap(),
+            state: unleash_domain::ActionState::ObservedFailure,
+            output_digest: None,
+            enforcement_refs: vec![],
+            remote_audit_ref: None,
+            remote_audit_unavailable: false,
+            observed_at_ms: TimestampMs::new(1234),
+        };
+        let entry = BrokerJournalEntry::Observation {
+            evaluation,
+            intent,
+            receipt: receipt.clone(),
+            observation_revision: Revision::new(1),
+            cause: ObservationCause::Execution,
+            reason: Some("EXECUTOR-TEXT-MUST-NOT-PERSIST".into()),
+        };
+        assert!(
+            project(&entry).is_err(),
+            "generic projection remains closed"
+        );
+        let (_, _, phase) = project_terminal(&entry).expect(
+            "a certain refusal before any host dispatch is a durable fact without an OS proof",
+        );
+        let expected = super::receipt(&receipt);
+        assert!(
+            matches!(&phase,BrokerPhase::Observation {receipt,reason:None,..}
+                if receipt==&expected && receipt.state==unleash_domain::ActionState::ObservedFailure)
+        );
+        assert!(
+            !serde_json::to_string(&phase)
+                .unwrap()
+                .contains("EXECUTOR-TEXT")
+        );
+        let mut with_digest = entry.clone();
+        if let BrokerJournalEntry::Observation { receipt, .. } = &mut with_digest {
+            receipt.output_digest = Some(unleash_domain::Sha256Digest::from_bytes(b"unproven"));
+        }
+        assert!(
+            project_terminal(&with_digest).is_err(),
+            "a refusal claims no observation digest"
+        );
+        // Aucun exécuteur de renouvellement ne produit de refus certain, et le magasin le refuse
+        // sans preuve typée : le journal ne le projette pas.
+        let mut renewal = entry;
+        if let BrokerJournalEntry::Observation { intent, .. } = &mut renewal {
+            intent.verb =
+                unleash_store::terminal_allocations::terminal_renewal_types::TERMINAL_RENEWAL_VERB
+                    .into();
+        }
+        assert!(
+            project_terminal(&renewal).is_err(),
+            "a renewal refusal is never projected without a typed proof"
         );
     }
 

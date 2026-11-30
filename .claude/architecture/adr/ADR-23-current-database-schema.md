@@ -1,6 +1,6 @@
 # ADR-23 — Schéma de base courant avant la V1 publiable
 
-**Statut : accepté le 28 novembre 2026 sur décision de Louis.** L’ADR remplace les clauses de mise à niveau de base pré-V1 du dossier R7, dont [ADR-01](ADR-01-sqlite-persistence.md) et [ADR-14](ADR-14-local-data-oss.md) sur ce périmètre.
+**Statut : accepté le 28 novembre 2026 sur décision de Louis ; précisé le 29 novembre 2026 (voir ci-dessous).** L’ADR remplace les clauses de mise à niveau de base pré-V1 du dossier R7, dont [ADR-01](ADR-01-sqlite-persistence.md) et [ADR-14](ADR-14-local-data-oss.md) sur ce périmètre.
 
 ## Décision
 
@@ -11,6 +11,12 @@ La V1 publiée fournira le premier schéma de référence. Jusqu’à cette publ
 - Le produit et les outils de développement n’entretiennent aucune chaîne de migrations, backfill, conversion, downgrade ou couche de rétrocompatibilité historique pré-V1. Une sauvegarde du schéma courant peut être restaurée selon le contrat F018. Les schémas de snapshots antérieurs restent incompatibles.
 
 La reprise, les transactions, les reçus et les garanties d’exclusion s’appliquent à des redémarrages sur le même schéma. Les contrats et profils explicitement retenus comme fonctionnalités de V1 suivent leurs propres exigences.
+
+## Précision du 29 novembre 2026
+
+Louis, le 29 novembre 2026 : tant que la V1 n’est pas disponible, aucune migration de base de données n’est écrite, et l’héritage (`legacy`) comme la rétrocompatibilité sont interdits ; le sujet rouvre une fois la V1 disponible. Les données de développement sont perdues d’avance. Au lieu d’enchaîner des migrations, chaque révision doit fournir un outil d’amorçage qui repose un jeu de données de développement reproductible par les opérations du daemon ; cet outil se maintient avec les contrats (une opération qui change le fait échouer à la compilation ou à son témoin). La tranche `unleash dev seed` est ouverte au journal du programme `g0000-v1` ; jusqu’à sa remise, les données de développement se reposement à la main par les opérations du daemon.
+
+Les revues écartent tout chemin d’héritage, de rétrocompatibilité ou de conversion comme elles écartent une migration. Les contrats et profils explicitement retenus comme fonctionnalités de V1 (contrats versionnés d’IPC, de workflows, de skills) suivent leurs propres exigences. Le guide et la documentation de migration sont retirés du plan de publication ([ADR-14](ADR-14-local-data-oss.md), [product-requirements.md](../../specs/product-requirements.md)) jusqu’au contrat ultérieur de mise à niveau.
 
 ## Qualification
 

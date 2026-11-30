@@ -20,7 +20,7 @@ Exiger le schéma versionné, les transactions, les cutpoints, les adaptateurs e
 
 Pour chaque effet, écrire la suite intention durable, autorisation, dispatch, effet, receipt, commit et notification. Couper la suite entre chaque paire. Demander : qui peut encore agir, quel budget reste réservé, quelle preuve permet de reprendre, et comment un ancien propriétaire est empêché d'agir ? Une réponse « le retry est idempotent » doit identifier la clé, le domaine, la durée de rétention et le composant qui applique l'idempotence.
 
-Examiner séparément crash worker, crash daemon, perte de process-host, reboot, I/O error, corruption, disque plein, horloge qui recule et mise à niveau interrompue. Vérifier que les leases ne reposent pas sur le PID seul et qu'un timeout ne prouve jamais l'absence d'effet. Examiner l'atomicité des objets externes et des lignes qui les référencent.
+Examiner séparément crash worker, crash daemon, perte de process-host, reboot, I/O error, corruption, disque plein, horloge qui recule et création du schéma interrompue. Vérifier que les leases ne reposent pas sur le PID seul et qu'un timeout ne prouve jamais l'absence d'effet. Examiner l'atomicité des objets externes et des lignes qui les référencent.
 
 ## Sortie et arbitrages
 

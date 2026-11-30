@@ -10,7 +10,8 @@ Le dépôt est sur un partage SMB et sa toolchain Rust est épinglée ; Tauri 2 
 | `build.sh` | Assemble le contexte sous `.claude/cache/bench/image`, à partir de Git, puis construit l’image. |
 | `bench.sh` | Crée et sonde un conteneur, transfère une révision Git ou un paquet source, puis lance un contrôle borné avec son journal. |
 | `bench-qualify.sh` | Contrôle le prévol et lance une commande courte sur une source préparée. Vérifie le commit et le marqueur terminal. |
-| `gates.sh` | Enchaîne les contrôles de la [CI](../../.github/workflows/ci.yml) sur une source déjà transférée. |
+| `reconcile-orphan.sh` | Réconcilie un `unleashd` orphelin laissé par un test dans le banc commun, seulement si le verrou est libre, qu’aucun contrôle ne tourne et que le démon a docker-init pour parent. |
+| `gates.sh` | Enchaîne les contrôles de la [CI](../../.github/workflows/ci.yml) sur une source déjà transférée, puis l’étape des [tests à binaires de fixture](#tests-à-binaires-de-fixture). |
 | `renderer-module-inventory.mjs` | Construit le renderer avec sa configuration Vite et associe ses modules Rollup aux empreintes des chunks JavaScript écrits. |
 | `WRITER-KIT.md` | Règles et commandes d’un agent qui écrit dans un worktree. |
 
@@ -144,6 +145,28 @@ Avant une campagne de tests qui touche aux scénarios terminal réels, construir
 sh tools/bench/bench.sh run <conteneur> <label> <journal>.log 5400 cargo +1.94.1 build --workspace --all-features --locked --offline --bin unleash-process-host
 ```
 
+### Tests à binaires de fixture
+
+Certains tests sont `#[ignore]` parce qu’ils attendent un binaire que ni le banc ni la CI ne construisaient : ils ne tournaient nulle part. Les portées `rust` et `all` de `gates.sh` les exécutent désormais après `doc`, et la [CI](../../.github/workflows/ci.yml) fait de même sur `ubuntu-latest` et `macos-latest`. La portée `fixture` ne lance que cette étape ; elle suppose le renderer installé et construit.
+
+1. `fixture-build` : `cargo build --workspace --all-features --locked --offline` des binaires `unleash`, `unleash-process-host` et `unleash-agent-worker`, dans `/cargo-target/debug`. Ils sont construits depuis la source transférée juste avant : sur le volume partagé, un binaire déjà présent peut venir d’un autre arbre (RETEX-010).
+2. `fixture-test` : `cargo test --workspace --all-features --locked --offline --no-fail-fast -- --ignored`, avec `UNLEASH_TEST_AGENT_WORKER_BIN`, `UNLEASH_TEST_PROCESS_HOST_BIN`, `UNLEASH_F012_CLI_BIN` et `UNLEASH_TEST_CLI_BIN` posés sur ces chemins et `UNLEASH_LIVE_TESTS` retiré.
+
+Une construction en échec laisse la passe non exécutée : un binaire resté sur le volume peut venir d’un autre arbre, le tester ne prouve rien. La passe doit exécuter au moins un test : une sortie à 0 sans aucun test exécuté est refusée (`aucun-test`), pour qu’un `--skip` trop large ou un test renommé ne rende pas un vert vide.
+
+Tout `#[ignore]` n’est pas un test. La passe `fixture-test` en écarte deux sortes par `--skip` (liste et raisons dans `gates.sh`, identique dans `ci.yml`) :
+
+- les quinze entrées de fixture fille, fonctions lancées seulement par leur parent avec un argv exact et un environnement propriétaire ; seules, elles paniquent ou tournent à vide. Une entrée nouvelle s’inscrit dans les deux listes : absente, elle serait lancée seule, et le gate ne rougit que si elle échoue ;
+- les tests payants, par le préfixe `live_` de leur nom (règle de test ; aucun autre test ne le porte). Aucun n’existe à ce jour, et la garde `unleash_testkit::LiveTestGuard` refuse déjà sans `UNLEASH_LIVE_TESTS=1`.
+
+Les tests payants ne tournent jamais dans les gates ni en CI.
+
+Sous Linux, les tests propres à macOS ne sont pas compilés et restent ignorés : module `provider_service_evaluation::tests` du démon (quatre tests, deux entrées de fixture fille) et fixtures TCP d’`unleash-platform` (deux entrées). Ils tournent sur le runner macOS de la CI.
+
+```sh
+UNLEASH_BENCH_LOGS=<dossier-des-journaux> sh tools/bench/gates.sh <conteneur> <label> fixture
+```
+
 ## Variables
 
 | Variable | Effet | Valeur par défaut |
@@ -173,7 +196,7 @@ L’étiquette par défaut figure dans `build.sh` et dans `bench.sh`. Toute modi
 - Cargo s’exécute avec `--locked --offline`. `RUSTFLAGS=-D warnings` et `CI=1` sont fixés comme dans la CI ; `CARGO_TARGET_DIR=/cargo-target` et `CARGO_HOME=/cargo-home` vivent dans les volumes du conteneur, jamais sur le partage SMB.
 - Le banc refuse un conteneur arrêté, au réseau inattendu ou occupé, et signale une « issue inconnue » quand le processus invité n’a pas fini normalement. Attendre, réconcilier les effets déjà engagés, ne pas forcer.
 - Docker est partagé avec d’autres piles. Ne toucher qu’aux conteneurs et volumes créés pour son propre usage, et les retirer sans force en fin d’usage. Un volume de compilation partagé ne se retire pas avec le banc qui l’a monté.
-- Un test qui lance le vrai `unleashd` le possède par `unleash_testkit::OwnedChild` : un démon oublié par un test en échec occupe le banc et fait refuser tout contrôle suivant. Après un contrôle qui lance le démon, `docker top <conteneur> -eo pid,ppid,etime,args` ne doit montrer que docker-init et `sleep`. Voir [RETEX-013](../../.claude/dev/retours-experience.md#retex-013--un-test-qui-lance-un-processus-le-possède-jusquà-sa-fin).
+- Un test qui lance le vrai `unleashd` le possède par `unleash_testkit::OwnedChild` : un démon oublié par un test en échec occupe le banc et fait refuser tout contrôle suivant. Après un contrôle qui lance le démon, `docker top <conteneur> -eo pid,ppid,etime,args` ne doit montrer que docker-init et `sleep` ; un orphelin se réconcilie par `sh tools/bench/reconcile-orphan.sh`. Voir [RETEX-013](../../.claude/dev/retours-experience.md#retex-013--un-test-qui-lance-un-processus-le-possède-jusquà-sa-fin).
 - Avant une longue série, exécuter chaque chemin du banc sur un cas réel et lire le résultat : `sh -n` et ShellCheck ne qualifient pas un script. Voir [RETEX-009](../../.claude/dev/retours-experience.md#retex-009--qualifier-un-script-de-banc-par-sa-première-exécution-réelle).
 
 ## Relevé de l’avancement R7
@@ -228,7 +251,7 @@ Un contrôle terminé se termine par le marqueur `__UNLEASH_BENCH_TERMINAL__ <é
 
 Après une interruption, vérifier l’inactivité du banc (`docker top <conteneur> -eo pid,comm`), puis l’état de `/work/src-<label>` : un répertoire vide laissé par un transfert interrompu se retire par `shell <conteneur> "rmdir /work/src-<label>"`, un arbre complet se remplace par `resync`.
 
-`gates.sh` sort à `0` si tous les contrôles demandés sont verts, à `1` sinon : contrôle en échec ou non exécuté. Les contrôles renderer qui suivent une installation en échec ne sont pas exécutés, car un `resync` conserve `node_modules` et un test vert aurait pu tourner sous l’ancienne version. Le résultat de chaque contrôle est dans le résumé final et dans les journaux.
+`gates.sh` sort à `0` si tous les contrôles demandés sont verts, à `1` sinon : contrôle en échec ou non exécuté. Les contrôles renderer qui suivent une installation en échec ne sont pas exécutés, car un `resync` conserve `node_modules` et un test vert aurait pu tourner sous l’ancienne version ; la passe de [tests à binaires de fixture](#tests-à-binaires-de-fixture) qui suit une construction en échec ne l’est pas plus. Le résultat de chaque contrôle est dans le résumé final et dans les journaux.
 
 ## Ce que prouve le banc
 
@@ -236,11 +259,11 @@ Sur la révision citée par le transfert (`source` imprime le commit), dans un c
 
 ## Ce que le banc ne prouve pas
 
-- Les validations propres à Darwin : elles exigent le [runner macOS dédié](../../.claude/rules/rust.md#exécution-locale-dans-docker).
+- Les validations propres à Darwin : elles exigent le [runner macOS dédié](../../.claude/rules/rust.md#exécution-locale-dans-docker). Les huit `#[ignore]` compilés seulement sur macOS (voir [tests à binaires de fixture](#tests-à-binaires-de-fixture)) restent hors de portée du banc.
 - Le passage de la CI distante, qui reste à observer sur `ubuntu-latest` et `macos-latest`. Le banc ne remplace ni ne devance ce résultat.
 - `cargo deny check`, que `gates.sh` ne lance pas.
 - L’absence de dérive ts-rs : le banc extrait une archive sans répertoire `.git` et ne peut pas reproduire le `git diff --exit-code` de la CI.
-- Les tests live, qui exigent un réseau que le conteneur n’a pas.
+- Les tests live, qui exigent un réseau que le conteneur n’a pas ; les gates ne les sélectionnent jamais.
 
 ## Limites
 

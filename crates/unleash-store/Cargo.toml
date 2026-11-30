@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 repository.workspace = true
-description = "OVPT Unleash — Persistance SQLite WAL qualifiée, transactions atomiques, migrations, outbox/inbox, objets, sauvegarde et restauration"
+description = "OVPT Unleash — Persistance SQLite WAL qualifiée, transactions atomiques, schéma courant créé en bloc, outbox/inbox, objets, sauvegarde et restauration"
 
 [lints]
 workspace = true

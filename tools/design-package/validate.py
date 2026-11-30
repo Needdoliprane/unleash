@@ -5,7 +5,8 @@ Usage: python3 tools/design-package/validate.py <package_root>
 Checks: CHECKSUMS.sha256 and manifest (inventory, sizes, SHA-256, tree digest),
 JSON without duplicate keys, TOML, JSON Schema 2020-12 validity and fixture
 validation (local registry only, when the `jsonschema` package is installed),
-local Markdown/HTML links and anchors, catalog <-> Markdown concordance
+local Markdown/HTML links and anchors, merge conflict markers left in text files,
+catalog <-> Markdown concordance
 (requirements, questions, decisions, invariants, risks, assumptions, operations,
 parity groups) and cross-referenced identifiers.  Exit code 1 on any error.
 """
@@ -21,7 +22,10 @@ from pathlib import Path
 from urllib.parse import unquote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import ROOT_DIRS, ROOT_FILES, checksum_scope, load_manifest, package_files, walk  # noqa: E402
+from common import (  # noqa: E402
+    ROOT_DIRS, ROOT_FILES, TEXT_SUFFIXES, checksum_scope, conflict_marker_lines, load_manifest,
+    package_files, walk,
+)
 
 ROOT = Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve()
 C = ROOT / ".claude"
@@ -66,6 +70,24 @@ for d in ROOT_DIRS:
                 tomllib.loads((ROOT / d / rel).read_text(encoding="utf-8"))
             except Exception as e:  # noqa: BLE001
                 err(f"TOML {d}/{rel}: {e}")
+
+# ------------------------------------------------------------------ conflict markers
+# A merge marker left in a text file is a defect no other check sees (RETEX-014).
+marker_targets = [(f".claude/{rel}", C / rel) for rel in pkg if (C / rel).suffix in TEXT_SUFFIXES]
+for f in ROOT_FILES:
+    if (ROOT / f).is_file() and (ROOT / f).suffix in TEXT_SUFFIXES:
+        marker_targets.append((f, ROOT / f))
+for d in ROOT_DIRS:
+    if (ROOT / d).is_dir():
+        marker_targets += [(f"{d}/{rel}", ROOT / d / rel) for rel in walk(ROOT / d) if rel.endswith(tuple(TEXT_SUFFIXES))]
+for label, p in marker_targets:
+    try:
+        hits = conflict_marker_lines(p.read_text(encoding="utf-8", errors="replace"))
+    except OSError as e:
+        err(f"conflict marker {label}: {e}")
+        continue
+    for n in hits:
+        err(f"conflict marker {label}:{n}")
 
 # ------------------------------------------------------------------ CHECKSUMS
 scope = checksum_scope(ROOT, man)

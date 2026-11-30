@@ -95,8 +95,14 @@ async fn main() -> ExitCode {
         }
         Ok(_) => ExitCode::SUCCESS,
         Err(err) => {
+            // Avant tout socket, la sortie d'erreur standard est le seul canal : une issue de
+            // démarrage y est nommée, avec le chemin refusé et sa remédiation.
+            let report = match err.startup_issue() {
+                Some(issue) => format!("{issue} : {err}"),
+                None => err.to_string(),
+            };
             let mut err_out = std::io::stderr().lock();
-            let _ = writeln!(err_out, "{err}");
+            let _ = writeln!(err_out, "{report}");
             ExitCode::FAILURE
         }
     }

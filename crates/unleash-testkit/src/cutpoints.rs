@@ -45,7 +45,7 @@ pub enum Cutpoint {
     C10c,
     /// Synchronisation effectuée, tombstone non committé.
     C10d,
-    /// Snapshot ou migration incomplet.
+    /// Snapshot incomplet, ou création du schéma interrompue avant son commit.
     C11,
     /// Barrière de sauvegarde durable, suppression antérieure encore en cours.
     C11a,

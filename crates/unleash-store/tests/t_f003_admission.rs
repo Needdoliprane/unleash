@@ -13,7 +13,7 @@ use unleash_domain::{
     ReservationId, Revision, Sequence, Sha256Digest, WaitReason,
 };
 use unleash_protocol::{
-    CommandEnvelope, EventCausationKind, ProtocolVersion, ReceiptState, Sensitivity,
+    CommandEnvelope, EventCausationKind, ProtocolVersion, ReasonCode, ReceiptState, Sensitivity,
 };
 use unleash_store::{
     AdmissionCommit, AdmissionDecision, AdmissionEligibilityObservation, AdmissionOutcome,
@@ -319,6 +319,100 @@ fn t_f003_003_five_mixed_units_share_the_sqlite_pool() {
     );
     let count:i64=store.read_snapshot(|conn,_|Ok(conn.query_row("SELECT COUNT(*) FROM events WHERE event_type IN ('InvocationAdmitted','ReplayWorkerAdmitted','ProviderProbeAdmitted')",[],|row|row.get(0))?)).unwrap();
     assert_eq!(count, 5);
+}
+
+// T-F003-003 / AC-F003-003 / REQ-AGENT-003 : occupation ≤ effective ≤ 50, défaut 5, jamais de 51e place.
+#[test]
+fn t_f003_003_fifty_mixed_units_fill_the_pool_and_the_fifty_first_is_refused() {
+    let dir = local_test_dir("f003-mixed-fifty").unwrap();
+    let store = UnleashStore::open(StoreConfig::new(dir.path())).unwrap();
+    let object = seed(&store, false);
+    // Default admission is five; fifty is the hard ceiling of the pool.
+    let initial = store.execution_pool_state(POOL).unwrap();
+    assert_eq!(
+        (
+            initial.requested_limit,
+            initial.effective_limit,
+            initial.hard_limit,
+        ),
+        (5, 5, 50)
+    );
+    assert_eq!(ExecutionPoolParams::default().requested_limit, 5);
+    let daemon = store.daemon_state().unwrap();
+    store
+        .execute_in_writer_tx(WriteCriticality::Critical, move |tx, now| {
+            for number in 10..54 {
+                seed_invocation(tx, number, PROJECT, false, object, &daemon, now)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let raised = store
+        .configure_execution_pool(ExecutionPoolParams {
+            requested_limit: 50,
+            ..ExecutionPoolParams::default()
+        })
+        .unwrap();
+    assert_eq!((raised.effective_limit, raised.hard_limit), (50, 50));
+    // Invocations, replay workers and probes share the same fifty places.
+    let mut mixed: Vec<u128> = vec![5, 1, 3, 6, 2, 4, 8, 9];
+    mixed.extend(10..54);
+    let (fifty, spare) = mixed.split_at(50);
+    assert_eq!(spare.len(), 2);
+    for (position, number) in fifty.iter().enumerate() {
+        let commit = admit(&store, object, *number);
+        assert_eq!(commit.unit, unit(*number));
+        let pool = store.execution_pool_state(POOL).unwrap();
+        assert_eq!(
+            pool.current_occupation,
+            i64::try_from(position + 1).unwrap()
+        );
+        assert!(pool.current_occupation <= pool.effective_limit);
+        assert!(pool.effective_limit <= pool.hard_limit);
+    }
+    observe(&store, object);
+    let snapshot = store.execution_admission_snapshot(POOL).unwrap();
+    let fifty_first = spare.first().copied().unwrap();
+    let refused = store.commit_execution_admission(POOL, snapshot.token, move |_| {
+        Ok(proposal(unit(fifty_first)))
+    });
+    assert!(matches!(refused, Err(StoreError::CapacityBlocked(_))));
+    let full = store.execution_pool_state(POOL).unwrap();
+    assert_eq!(full.current_occupation, 50);
+    // Fifty-one is not a setting: the typed refusal leaves the pool exactly as it was.
+    let refused = store.configure_execution_pool(ExecutionPoolParams {
+        requested_limit: 51,
+        ..ExecutionPoolParams::default()
+    });
+    assert!(
+        matches!(&refused, Err(StoreError::ControlReserveIncoherent(message)) if message.as_str() == "requested_limit 51 hors [1..=50]"),
+        "{refused:?}"
+    );
+    let unchanged = store.execution_pool_state(POOL).unwrap();
+    assert_eq!(
+        (
+            unchanged.requested_limit,
+            unchanged.effective_limit,
+            unchanged.hard_limit,
+            unchanged.current_occupation,
+            unchanged.revision,
+        ),
+        (50, 50, 50, 50, full.revision)
+    );
+    assert_eq!(
+        refused.as_ref().err().map(StoreError::reason_code),
+        Some(Some(ReasonCode::ControlReserveIncoherent))
+    );
+    let admitted: i64 = store
+        .read_snapshot(|conn, _| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM capacity_reservations WHERE state IN ('held','reconciling')",
+                [],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(admitted, 50);
 }
 
 #[test]
