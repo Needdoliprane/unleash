@@ -290,7 +290,7 @@ fn load_and_verify_source(
         context: record.context.clone(),
         key: super::super::terminal_release_types::TerminalReleaseNativeKey {
             header: HistoricalTransferHeader {
-                protocol_version: 1,
+                protocol_version: unleash_protocol::HOST_PROTOCOL_VERSION,
                 process_run_uuid: c.process_run_uuid,
                 authority_generation: c.authority_generation,
                 daemon_epoch: c.daemon_epoch,
