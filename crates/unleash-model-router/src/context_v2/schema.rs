@@ -355,10 +355,11 @@ impl ContextManifest {
         };
         check_root_version_and_mode(root)?;
         check_raw_segments_and_uuids(root)?;
-        let manifest: Self =
-            serde_json::from_value(value.clone()).map_err(|err| ContextV2Error::InvalidManifest {
+        let manifest: Self = serde_json::from_value(value.clone()).map_err(|err| {
+            ContextV2Error::InvalidManifest {
                 reason: err.to_string(),
-            })?;
+            }
+        })?;
         manifest.validate_structure()?;
         Ok(manifest)
     }
@@ -489,9 +490,9 @@ fn check_root_version_and_mode(
     }
     match root.get("context_mode") {
         Some(Value::String(mode)) if mode == CONTEXT_MODE_EXPLICIT_UNLEASH_HISTORY => Ok(()),
-        Some(Value::String(mode)) => Err(ContextV2Error::UnsupportedContextMode {
-            mode: mode.clone(),
-        }),
+        Some(Value::String(mode)) => {
+            Err(ContextV2Error::UnsupportedContextMode { mode: mode.clone() })
+        }
         Some(other) => Err(ContextV2Error::UnsupportedContextMode {
             mode: other.to_string(),
         }),
@@ -517,13 +518,10 @@ fn check_raw_uuid_format(val: Option<&Value>, field: &str) -> Result<(), Context
         && bytes.get(13) == Some(&b'-')
         && bytes.get(18) == Some(&b'-')
         && bytes.get(23) == Some(&b'-');
-    let valid_chars = bytes
-        .iter()
-        .enumerate()
-        .all(|(idx, &byte)| match idx {
-            8 | 13 | 18 | 23 => byte == b'-',
-            _ => matches!(byte, b'0'..=b'9' | b'a'..=b'f'),
-        });
+    let valid_chars = bytes.iter().enumerate().all(|(idx, &byte)| match idx {
+        8 | 13 | 18 | 23 => byte == b'-',
+        _ => matches!(byte, b'0'..=b'9' | b'a'..=b'f'),
+    });
     if !valid_len_and_hyphens || !valid_chars {
         return Err(ContextV2Error::InvalidManifest {
             reason: format!("field '{field}' must be a canonical lowercase UUID"),
@@ -666,7 +664,10 @@ fn validate_segment_selection_rules(seg: &ContextSegment) -> Result<(), ContextV
     if seg.selection == SegmentSelection::Excluded {
         let Some(reason) = &seg.reason else {
             return Err(ContextV2Error::InvalidManifest {
-                reason: format!("excluded segment '{}' must provide a non-empty reason", seg.id),
+                reason: format!(
+                    "excluded segment '{}' must provide a non-empty reason",
+                    seg.id
+                ),
             });
         };
         check_text_field(reason, MAX_REASON_BYTES, "segments[].reason")?;
@@ -700,7 +701,10 @@ fn validate_segment_kind_and_opaque(
         validate_opaque_metadata(meta, &seg.id, manifest)?;
     } else if seg.opaque_metadata.is_some() {
         return Err(ContextV2Error::InvalidManifest {
-            reason: format!("non-opaque segment '{}' cannot carry opaque_metadata", seg.id),
+            reason: format!(
+                "non-opaque segment '{}' cannot carry opaque_metadata",
+                seg.id
+            ),
         });
     }
     Ok(())
@@ -773,7 +777,11 @@ fn validate_opaque_metadata(
 fn validate_segment_lineage(seg: &ContextSegment) -> Result<(), ContextV2Error> {
     let mut seen_sources = BTreeSet::new();
     for src in &seg.lineage.source_refs {
-        check_text_field(&src.source_ref, MAX_REF_BYTES, "lineage.source_refs[].source_ref")?;
+        check_text_field(
+            &src.source_ref,
+            MAX_REF_BYTES,
+            "lineage.source_refs[].source_ref",
+        )?;
         if let Some(rev) = &src.source_revision {
             check_text_field(rev, MAX_REF_BYTES, "lineage.source_refs[].source_revision")?;
         }
@@ -782,7 +790,10 @@ fn validate_segment_lineage(seg: &ContextSegment) -> Result<(), ContextV2Error> 
         }
         if !seen_sources.insert(src) {
             return Err(ContextV2Error::InvalidManifest {
-                reason: format!("duplicate lineage source_refs entry on segment '{}'", seg.id),
+                reason: format!(
+                    "duplicate lineage source_refs entry on segment '{}'",
+                    seg.id
+                ),
             });
         }
     }

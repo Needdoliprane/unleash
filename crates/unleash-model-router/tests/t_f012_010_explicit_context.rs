@@ -16,15 +16,14 @@ use unleash_domain::{
 use unleash_model_router::anthropic_transport::MessagesRequest;
 use unleash_model_router::context_v2::{
     AllowedDestinations, CONTEXT_MODE_EXPLICIT_UNLEASH_HISTORY, CONTEXT_SCHEMA_VERSION_V2,
-    ContextDataPolicy, ContextLineageStatus, ContextManifest, ContextResolutionEnv,
-    ContextSegment, ContextV2Error, ContextValidationTarget, DeclassificationDecision,
-    DependencyManifestRef, DurableHistoryItem, ExplicitContextBuildInput, LineageKind,
-    LineageSource, MAX_MANIFEST_SEGMENTS, MAX_OPTIONS_JSON_BYTES, MAX_PROVIDER_EXTENSIONS,
-    OpaqueMetadata, PolicyRef, ProviderRequestOptions, RecordedManifestState,
-    RemoteCorrelationMetadata, RetentionWindow, SegmentAvailability, SegmentKind, SegmentLineage,
-    SegmentSelection, SegmentTrust, SerializedSegmentPayload, StoredContent,
-    reconstruct_explicit_context, validate_and_serialize_context_v2,
-    validate_provider_request_options,
+    ContextDataPolicy, ContextLineageStatus, ContextManifest, ContextResolutionEnv, ContextSegment,
+    ContextV2Error, ContextValidationTarget, DeclassificationDecision, DependencyManifestRef,
+    DurableHistoryItem, ExplicitContextBuildInput, LineageKind, LineageSource,
+    MAX_MANIFEST_SEGMENTS, MAX_OPTIONS_JSON_BYTES, MAX_PROVIDER_EXTENSIONS, OpaqueMetadata,
+    PolicyRef, ProviderRequestOptions, RecordedManifestState, RemoteCorrelationMetadata,
+    RetentionWindow, SegmentAvailability, SegmentKind, SegmentLineage, SegmentSelection,
+    SegmentTrust, SerializedSegmentPayload, StoredContent, reconstruct_explicit_context,
+    validate_and_serialize_context_v2, validate_provider_request_options,
 };
 use unleash_model_router::transport::{FrozenRequest, ProfileRef, TransportError};
 use unleash_protocol::{ErrorCode, ReasonCode, RetryClass, canonical_sha256};
@@ -445,7 +444,10 @@ fn assert_forbidden_options_rejected(
     )
     .err()
     .ok_or("expected FrozenRequest rejection")?;
-    assert!(matches!(req_err, TransportError::RemoteContextReferenceForbidden));
+    assert!(matches!(
+        req_err,
+        TransportError::RemoteContextReferenceForbidden
+    ));
 
     let opt_req_err = FrozenRequest::new_with_options(
         &format!("https://localhost:{port}/v1/responses"),
@@ -457,7 +459,10 @@ fn assert_forbidden_options_rejected(
     )
     .err()
     .ok_or("expected FrozenRequest::new_with_options rejection")?;
-    assert!(matches!(opt_req_err, TransportError::RemoteContextReferenceForbidden));
+    assert!(matches!(
+        opt_req_err,
+        TransportError::RemoteContextReferenceForbidden
+    ));
 
     let msg_err = MessagesRequest::new_with_options(
         &format!("https://localhost:{port}/v1/messages"),
@@ -469,7 +474,10 @@ fn assert_forbidden_options_rejected(
     )
     .err()
     .ok_or("expected MessagesRequest rejection")?;
-    assert!(matches!(msg_err, TransportError::RemoteContextReferenceForbidden));
+    assert!(matches!(
+        msg_err,
+        TransportError::RemoteContextReferenceForbidden
+    ));
 
     let msg_ctx_err = MessagesRequest::from_explicit_context(
         &format!("https://localhost:{port}/v1/messages"),
@@ -481,7 +489,10 @@ fn assert_forbidden_options_rejected(
     )
     .err()
     .ok_or("expected MessagesRequest::from_explicit_context rejection")?;
-    assert!(matches!(msg_ctx_err, TransportError::RemoteContextReferenceForbidden));
+    assert!(matches!(
+        msg_ctx_err,
+        TransportError::RemoteContextReferenceForbidden
+    ));
     Ok(())
 }
 
@@ -752,16 +763,23 @@ fn t_f012_010_rejects_v1_manifest_non_explicit_mode_and_incomplete_lineage() -> 
     let cycle_err = validate_and_serialize_context_v2(&cyclic, &target, &opts, &env, None)
         .err()
         .ok_or("expected cycle rejection")?;
-    assert_eq!(cycle_err.reason_code(), ReasonCode::ContextLineageIncomplete);
+    assert_eq!(
+        cycle_err.reason_code(),
+        ReasonCode::ContextLineageIncomplete
+    );
 
     let mut purged_included = valid_standalone_manifest();
     if let Some(seg) = purged_included.segments.first_mut() {
         seg.availability = SegmentAvailability::Purged;
     }
-    let purged_err = validate_and_serialize_context_v2(&purged_included, &target, &opts, &env, None)
-        .err()
-        .ok_or("expected purged included segment rejection")?;
-    assert_eq!(purged_err.reason_code(), ReasonCode::ContextLineageIncomplete);
+    let purged_err =
+        validate_and_serialize_context_v2(&purged_included, &target, &opts, &env, None)
+            .err()
+            .ok_or("expected purged included segment rejection")?;
+    assert_eq!(
+        purged_err.reason_code(),
+        ReasonCode::ContextLineageIncomplete
+    );
 
     let mut missing_policy = valid_standalone_manifest();
     if let Some(seg) = missing_policy.segments.first_mut() {
@@ -788,7 +806,10 @@ fn t_f012_010_rejects_v1_manifest_non_explicit_mode_and_incomplete_lineage() -> 
     let opaque_err = validate_and_serialize_context_v2(&opaque_no_meta, &target, &opts, &env, None)
         .err()
         .ok_or("expected opaque_metadata missing rejection")?;
-    assert_eq!(opaque_err.reason_code(), ReasonCode::ContextLineageIncomplete);
+    assert_eq!(
+        opaque_err.reason_code(),
+        ReasonCode::ContextLineageIncomplete
+    );
     Ok(())
 }
 
@@ -823,7 +844,12 @@ fn retained_source_segment(
     }
 }
 
-fn setup_opaque_fixture() -> (ContextManifest, ContextResolutionEnv, ManifestId, Sha256Digest) {
+fn setup_opaque_fixture() -> (
+    ContextManifest,
+    ContextResolutionEnv,
+    ManifestId,
+    Sha256Digest,
+) {
     let policy = public_policy().policy_ref;
     let instr_bytes = b"system instruction";
     let user_bytes = b"user question";
@@ -1000,10 +1026,9 @@ fn t_f012_010_opaque_block_requires_exact_provider_bytes_and_unexcluded_ancestor
     );
 
     let other_target = anthropic_target();
-    let cross_err =
-        validate_and_serialize_context_v2(&manifest, &other_target, &opts, &env, None)
-            .err()
-            .ok_or("expected cross-provider opaque rejection")?;
+    let cross_err = validate_and_serialize_context_v2(&manifest, &other_target, &opts, &env, None)
+        .err()
+        .ok_or("expected cross-provider opaque rejection")?;
     assert_eq!(cross_err.reason_code(), ReasonCode::DataPolicyConflict);
 
     let switched_items = opaque_provider_switch_items(&manifest)?;
@@ -1030,7 +1055,10 @@ fn t_f012_010_opaque_block_requires_exact_provider_bytes_and_unexcluded_ancestor
     )?;
     assert_no_continuation_keys_anywhere(
         &msg_req.request_body(),
-        &["encrypted-provider-reasoning-bytes-v1", "previous_response_id"],
+        &[
+            "encrypted-provider-reasoning-bytes-v1",
+            "previous_response_id",
+        ],
     )?;
     Ok(())
 }
@@ -1181,7 +1209,11 @@ fn t_f012_010_compaction_reserialization_drops_subsequent_opaque_blocks() -> Tes
     let body = reconstructed.to_openai_responses_body("gpt-6.1-sol", &opts)?;
     assert_no_continuation_keys_anywhere(
         &body,
-        &["opaque-bytes-turn2", "opaque-bytes-turn4", "encrypted_content"],
+        &[
+            "opaque-bytes-turn2",
+            "opaque-bytes-turn4",
+            "encrypted_content",
+        ],
     )?;
 
     let (opaque_manifest, mut env_compacted, opaque_dep_id, opaque_dep_digest) =
@@ -1221,8 +1253,8 @@ fn t_f012_010_compaction_reserialization_drops_subsequent_opaque_blocks() -> Tes
 // contre la struct fermée, le JSON Schema 2020-12 et les règles de localité.
 #[test]
 fn t_f012_010_validates_dossier_context_manifest_v2_example() -> TestResult {
-    let example_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../.claude/examples/context-manifest.json");
+    let example_path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.claude/examples/context-manifest.json");
     let schema_path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../.claude/schemas/context-manifest.schema.json");
     let example_raw = std::fs::read_to_string(&example_path)?;
@@ -1275,8 +1307,7 @@ fn t_f012_010_validates_dossier_context_manifest_v2_example() -> TestResult {
         now_ms: NOW_MS,
     };
     let opts = ProviderRequestOptions::default();
-    let validated =
-        validate_and_serialize_context_v2(&manifest, &local_target, &opts, &env, None)?;
+    let validated = validate_and_serialize_context_v2(&manifest, &local_target, &opts, &env, None)?;
     assert_eq!(validated.manifest_digest, canonical_sha256(&manifest)?);
     assert_eq!(validated.items.len(), 2);
     assert_eq!(validated.exclusions.len(), 1);
@@ -1287,10 +1318,9 @@ fn t_f012_010_validates_dossier_context_manifest_v2_example() -> TestResult {
 
     let mut remote_target = local_target;
     remote_target.target_locality = DataLocality::ApprovedRemote;
-    let conflict =
-        validate_and_serialize_context_v2(&manifest, &remote_target, &opts, &env, None)
-            .err()
-            .ok_or("local_only summary must not leave to approved_remote target")?;
+    let conflict = validate_and_serialize_context_v2(&manifest, &remote_target, &opts, &env, None)
+        .err()
+        .ok_or("local_only summary must not leave to approved_remote target")?;
     assert_eq!(conflict.reason_code(), ReasonCode::DataPolicyConflict);
     Ok(())
 }
@@ -1537,7 +1567,10 @@ fn t_f012_010_rejects_direct_purged_or_revoked_source_and_preserves_tombstone() 
     )
     .err()
     .ok_or("expected reconstruction failure on purged tombstone")?;
-    assert_eq!(recon_err.reason_code(), ReasonCode::ContextLineageIncomplete);
+    assert_eq!(
+        recon_err.reason_code(),
+        ReasonCode::ContextLineageIncomplete
+    );
     Ok(())
 }
 
@@ -1911,7 +1944,10 @@ fn build_diamond_dag_manifest(
         let parents = if level == 1 {
             vec!["dag.root".to_owned()]
         } else {
-            vec![format!("dag.a_{}", level - 1), format!("dag.b_{}", level - 1)]
+            vec![
+                format!("dag.a_{}", level - 1),
+                format!("dag.b_{}", level - 1),
+            ]
         };
         for branch in ["a", "b"] {
             let src = format!("dag.{branch}_{level}");

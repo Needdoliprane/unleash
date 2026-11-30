@@ -352,14 +352,19 @@ impl ContextResolutionEnv {
 
     /// Register an immutable data policy version.
     pub fn register_policy(&mut self, policy: ContextDataPolicy) {
-        self.policies
-            .insert((policy.policy_ref.id.clone(), policy.policy_ref.version), policy);
+        self.policies.insert(
+            (policy.policy_ref.id.clone(), policy.policy_ref.version),
+            policy,
+        );
     }
 
     /// Register a human declassification decision.
     pub fn register_declassification(&mut self, decision: DeclassificationDecision) {
         self.declassifications.insert(
-            (decision.decision_ref.id.clone(), decision.decision_ref.version),
+            (
+                decision.decision_ref.id.clone(),
+                decision.decision_ref.version,
+            ),
             decision,
         );
     }
@@ -396,8 +401,10 @@ impl ContextResolutionEnv {
         {
             return;
         }
-        self.opaque_contents
-            .insert(content_ref.to_owned(), StoredContent::opaque(content_ref, bytes));
+        self.opaque_contents.insert(
+            content_ref.to_owned(),
+            StoredContent::opaque(content_ref, bytes),
+        );
     }
 
     /// Register a recorded dependency manifest state.
@@ -407,8 +414,10 @@ impl ContextResolutionEnv {
 
     /// Register a qualified `provider_opaque` protocol reference.
     pub fn register_opaque_protocol(&mut self, protocol_ref: PolicyRef) {
-        self.qualified_opaque_protocols
-            .insert((protocol_ref.id.clone(), protocol_ref.version), protocol_ref);
+        self.qualified_opaque_protocols.insert(
+            (protocol_ref.id.clone(), protocol_ref.version),
+            protocol_ref,
+        );
     }
 }
 
@@ -519,10 +528,11 @@ impl ProviderRequestOptions {
     /// [`ContextV2Error::InvalidManifest`].
     pub fn from_json_value(value: &Value) -> Result<Self, ContextV2Error> {
         reject_remote_continuation_in_json(value, "options")?;
-        let parsed: Self =
-            serde_json::from_value(value.clone()).map_err(|err| ContextV2Error::InvalidManifest {
+        let parsed: Self = serde_json::from_value(value.clone()).map_err(|err| {
+            ContextV2Error::InvalidManifest {
                 reason: err.to_string(),
-            })?;
+            }
+        })?;
         validate_provider_request_options(&parsed)?;
         Ok(parsed)
     }
@@ -1000,7 +1010,10 @@ pub fn validate_provider_request_options(
     options: &ProviderRequestOptions,
 ) -> Result<(), ContextV2Error> {
     for (present, field_name) in [
-        (options.previous_response_id.is_some(), "previous_response_id"),
+        (
+            options.previous_response_id.is_some(),
+            "previous_response_id",
+        ),
         (options.conversation.is_some(), "conversation"),
         (options.conversation_id.is_some(), "conversation_id"),
         (options.thread_id.is_some(), "thread_id"),
@@ -1062,9 +1075,12 @@ pub fn validate_and_serialize_context_v2(
     for seg in &manifest.segments {
         match seg.selection {
             SegmentSelection::Excluded => {
-                let reason = seg.reason.clone().ok_or_else(|| ContextV2Error::InvalidManifest {
-                    reason: format!("excluded segment '{}' missing reason", seg.id),
-                })?;
+                let reason = seg
+                    .reason
+                    .clone()
+                    .ok_or_else(|| ContextV2Error::InvalidManifest {
+                        reason: format!("excluded segment '{}' missing reason", seg.id),
+                    })?;
                 exclusions.push(ExcludedSegmentRecord {
                     id: seg.id.clone(),
                     kind: seg.kind,
@@ -1105,8 +1121,7 @@ pub fn validate_and_serialize_context_v2(
     reject_remote_continuation_in_json(&explicit_payload_json, "explicit_payload")?;
     let payload_digest = canonical_sha256(&explicit_payload_json)
         .map_err(|err| ContextV2Error::CanonicalDigest(err.to_string()))?;
-    if env.verification_mode == VerificationMode::Strict
-        && payload_digest != manifest.payload_hash
+    if env.verification_mode == VerificationMode::Strict && payload_digest != manifest.payload_hash
     {
         return Err(ContextV2Error::ContextLineageIncomplete {
             reason: format!(
@@ -1115,8 +1130,8 @@ pub fn validate_and_serialize_context_v2(
             ),
         });
     }
-    let manifest_digest =
-        canonical_sha256(manifest).map_err(|err| ContextV2Error::CanonicalDigest(err.to_string()))?;
+    let manifest_digest = canonical_sha256(manifest)
+        .map_err(|err| ContextV2Error::CanonicalDigest(err.to_string()))?;
 
     Ok(ValidatedExplicitContext {
         manifest: manifest.clone(),
@@ -1173,7 +1188,10 @@ pub(super) fn validate_included_opaque_block(
 ) -> Result<(), ContextV2Error> {
     let Some(meta) = &seg.opaque_metadata else {
         return Err(ContextV2Error::ContextLineageIncomplete {
-            reason: format!("provider_opaque segment '{}' missing opaque_metadata", seg.id),
+            reason: format!(
+                "provider_opaque segment '{}' missing opaque_metadata",
+                seg.id
+            ),
         });
     };
     if meta.provider_profile_ref != target.provider_profile_ref
@@ -1205,7 +1223,10 @@ pub(super) fn validate_included_opaque_block(
         };
         if known_proto != &meta.protocol_qualification_ref {
             return Err(ContextV2Error::ContextLineageIncomplete {
-                reason: format!("opaque protocol qualification digest mismatch on '{}'", seg.id),
+                reason: format!(
+                    "opaque protocol qualification digest mismatch on '{}'",
+                    seg.id
+                ),
             });
         }
     }
@@ -1354,7 +1375,9 @@ fn intersect_destinations(
         (AllowedDestinations::AnyApprovedRemote, other)
         | (other, AllowedDestinations::AnyApprovedRemote) => other.clone(),
         (
-            AllowedDestinations::Specific { destinations: first },
+            AllowedDestinations::Specific {
+                destinations: first,
+            },
             AllowedDestinations::Specific {
                 destinations: second,
             },
@@ -1384,7 +1407,10 @@ fn check_segment_not_purged_or_revoked(
             .is_some_and(|stored| stored.purged || stored.revoked)
         {
             return Err(ContextV2Error::ContextLineageIncomplete {
-                reason: format!("stored content for segment '{}' was purged or revoked", seg.id),
+                reason: format!(
+                    "stored content for segment '{}' was purged or revoked",
+                    seg.id
+                ),
             });
         }
     }
@@ -1395,7 +1421,10 @@ fn check_segment_not_purged_or_revoked(
             .is_some_and(|stored| stored.purged || stored.revoked)
     {
         return Err(ContextV2Error::ContextLineageIncomplete {
-            reason: format!("opaque content for segment '{}' was purged or revoked", seg.id),
+            reason: format!(
+                "opaque content for segment '{}' was purged or revoked",
+                seg.id
+            ),
         });
     }
     Ok(())
@@ -1410,7 +1439,10 @@ pub(super) fn validate_included_segment_policy(
     check_segment_not_purged_or_revoked(seg, env)?;
     let Some(seg_pol_ref) = &seg.effective_data_policy_ref else {
         return Err(ContextV2Error::DataPolicyConflict {
-            reason: format!("included segment '{}' missing effective_data_policy_ref", seg.id),
+            reason: format!(
+                "included segment '{}' missing effective_data_policy_ref",
+                seg.id
+            ),
         });
     };
     let seg_policy = lookup_valid_policy(seg_pol_ref, env, &seg.id)?;
@@ -1521,9 +1553,11 @@ fn verify_policy_does_not_weaken(
         });
     }
     match (&anc.allowed_destinations, &seg_policy.allowed_destinations) {
-        (AllowedDestinations::LocalOnly, AllowedDestinations::LocalOnly)
-        | (AllowedDestinations::AnyApprovedRemote, _)
-        | (AllowedDestinations::Specific { .. }, AllowedDestinations::LocalOnly) => {}
+        (
+            AllowedDestinations::LocalOnly | AllowedDestinations::Specific { .. },
+            AllowedDestinations::LocalOnly,
+        )
+        | (AllowedDestinations::AnyApprovedRemote, _) => {}
         (AllowedDestinations::LocalOnly, _) => {
             return Err(ContextV2Error::DataPolicyConflict {
                 reason: format!("segment '{}' widens destination beyond local_only", seg.id),
@@ -1611,7 +1645,10 @@ fn verify_declassification(
             reason: format!("declassification after_policy_ref mismatch on '{}'", seg.id),
         });
     }
-    if !decision.allowed_destinations.contains(&target.destination_id) {
+    if !decision
+        .allowed_destinations
+        .contains(&target.destination_id)
+    {
         return Err(ContextV2Error::DataPolicyConflict {
             reason: format!(
                 "target destination '{}' outside declassification scope",

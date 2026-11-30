@@ -189,13 +189,13 @@ fn prune_invalidated_segments_fixpoint(
     input: &ExplicitContextBuildInput<'_>,
     local_env: &ContextResolutionEnv,
     item_by_id: &BTreeMap<&str, &DurableHistoryItem>,
-    segments: &mut Vec<ContextSegment>,
+    segments: &mut [ContextSegment],
 ) -> Result<(), ContextV2Error> {
     let max_passes = segments.len().saturating_add(1);
     for _ in 0..max_passes {
         let mut changed = false;
         let excluded_sources = collect_excluded_sources(segments);
-        let snapshot = assemble_manifest(input, segments.clone());
+        let snapshot = assemble_manifest(input, segments.to_vec());
         for idx in 0..segments.len() {
             let Some(seg) = segments.get(idx) else {
                 continue;
@@ -203,7 +203,9 @@ fn prune_invalidated_segments_fixpoint(
             if seg.selection != SegmentSelection::Included {
                 continue;
             }
-            let essential = item_by_id.get(seg.id.as_str()).is_some_and(|it| it.essential);
+            let essential = item_by_id
+                .get(seg.id.as_str())
+                .is_some_and(|it| it.essential);
             let check = if seg.kind == SegmentKind::ProviderOpaque {
                 validate_included_opaque_block(
                     seg,
@@ -403,9 +405,7 @@ fn handle_opaque_history_item(
     };
 
     local_env.register_opaque_bytes(&meta.content_ref, bytes.to_vec());
-    if !item.essential
-        && !item_passes_single_segment_policy(&candidate, input, local_env)
-    {
+    if !item.essential && !item_passes_single_segment_policy(&candidate, input, local_env) {
         return Ok(make_excluded_segment(
             item,
             "excluded_by_data_policy_or_qualification",
@@ -461,9 +461,7 @@ fn handle_portable_history_item(
         opaque_metadata: None,
     };
     local_env.register_segment_bytes(&item.source_ref, &rev, bytes.to_vec());
-    if !item.essential
-        && !item_passes_single_segment_policy(&candidate, input, local_env)
-    {
+    if !item.essential && !item_passes_single_segment_policy(&candidate, input, local_env) {
         let excluded = make_excluded_segment(item, "excluded_by_data_policy", excluded_sources);
         return Ok(excluded);
     }

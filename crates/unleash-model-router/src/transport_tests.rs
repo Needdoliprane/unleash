@@ -1189,11 +1189,17 @@ async fn t_f012_010_wire_explicit_context_uses_store_false_and_no_continuation()
         "resp_stale_wire_999",
         "conv_stale_wire_888",
     ] {
-        assert!(!wire_body.contains(forbidden), "leaked {forbidden}: {wire_body}");
+        assert!(
+            !wire_body.contains(forbidden),
+            "leaked {forbidden}: {wire_body}"
+        );
     }
     let parsed: serde_json::Value = serde_json::from_str(wire_body)?;
     assert_eq!(parsed.get("store"), Some(&serde_json::json!(false)));
-    assert_eq!(parsed.get("instructions"), Some(&serde_json::json!("Follow rules.")));
+    assert_eq!(
+        parsed.get("instructions"),
+        Some(&serde_json::json!("Follow rules."))
+    );
     assert!(wire_body.contains("Hello explicit."));
     Ok(())
 }

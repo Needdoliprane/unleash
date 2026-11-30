@@ -16,18 +16,17 @@ pub use reconstruct::{
 pub use schema::{
     CONTEXT_MODE_EXPLICIT_UNLEASH_HISTORY, CONTEXT_SCHEMA_VERSION_V2, ContextLineageStatus,
     ContextManifest, ContextSegment, DependencyManifestRef, LineageKind, LineageSource,
-    OpaqueMetadata, PolicyRef, SegmentAvailability, SegmentKind, SegmentLineage,
-    SegmentSelection, SegmentTrust,
-};
-pub use validate::{
-    AllowedDestinations, ContextDataPolicy, ContextResolutionEnv, ContextValidationTarget,
-    DeclassificationDecision, ExcludedSegmentRecord, ProviderRequestOptions,
-    RecordedManifestState, RemoteCorrelationMetadata, RetentionWindow, SerializedContextItem,
-    SerializedSegmentPayload, StoredContent, ValidatedExplicitContext, VerificationMode,
-    reject_remote_continuation_in_json, validate_and_serialize_context_v2,
-    validate_provider_request_options,
+    OpaqueMetadata, PolicyRef, SegmentAvailability, SegmentKind, SegmentLineage, SegmentSelection,
+    SegmentTrust,
 };
 pub(crate) use validate::merge_safe_extensions;
+pub use validate::{
+    AllowedDestinations, ContextDataPolicy, ContextResolutionEnv, ContextValidationTarget,
+    DeclassificationDecision, ExcludedSegmentRecord, ProviderRequestOptions, RecordedManifestState,
+    RemoteCorrelationMetadata, RetentionWindow, SerializedContextItem, SerializedSegmentPayload,
+    StoredContent, ValidatedExplicitContext, VerificationMode, reject_remote_continuation_in_json,
+    validate_and_serialize_context_v2, validate_provider_request_options,
+};
 
 use unleash_protocol::{ErrorCode, ReasonCode, RetryClass};
 
@@ -63,9 +62,7 @@ pub enum ContextV2Error {
     },
 
     /// The manifest declared a `context_mode` other than `explicit_unleash_history`.
-    #[error(
-        "forbidden or unsupported context_mode '{mode}' (expected 'explicit_unleash_history')"
-    )]
+    #[error("forbidden or unsupported context_mode '{mode}' (expected 'explicit_unleash_history')")]
     UnsupportedContextMode {
         /// Context mode found in the manifest.
         mode: String,
