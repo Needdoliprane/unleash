@@ -4,10 +4,6 @@
 //! locale. Aucune clé réelle : un `SecretRef` de fixture. Rejoué après redémarrage, sans double
 //! effet. Aucun réseau hors de la boucle locale.
 #![expect(
-    clippy::unwrap_used,
-    reason = "Fixtures locales et assertions de contrat"
-)]
-#![expect(
     clippy::panic,
     reason = "Le vrai daemon et le serveur TLS de fixture doivent démarrer dans ce banc"
 )]
@@ -82,9 +78,10 @@ fn tls_fixture() -> TestResult<(Vec<u8>, Arc<ServerConfig>)> {
         let arguments: Vec<String> = arguments
             .iter()
             .map(|argument| {
-                argument
-                    .strip_prefix('@')
-                    .map_or_else(|| (*argument).to_owned(), |name| root.join(name).display().to_string())
+                argument.strip_prefix('@').map_or_else(
+                    || (*argument).to_owned(),
+                    |name| root.join(name).display().to_string(),
+                )
             })
             .collect();
         let status = Command::new("/usr/bin/openssl").args(arguments).output()?.status;
@@ -146,27 +143,29 @@ where
 {
     let mut bytes = Vec::new();
     let mut buffer = [0_u8; 1024];
-    loop {
+    while bytes.len() < 131_072 {
         let read = tokio::time::timeout(Duration::from_secs(10), stream.read(&mut buffer)).await;
         let n = read.ok()?.ok()?;
         if n == 0 {
             return None;
         }
         bytes.extend_from_slice(buffer.get(..n)?);
-        let end = bytes.windows(4).position(|window| window == b"\r\n\r\n")?;
-        let header = String::from_utf8_lossy(bytes.get(..end)?);
-        let length = header
-            .lines()
-            .find_map(|line| {
-                line.split_once(':')
-                    .filter(|(name, _)| name.eq_ignore_ascii_case("content-length"))
-                    .and_then(|(_, value)| value.trim().parse::<usize>().ok())
-            })
-            .unwrap_or(0);
-        if bytes.len() >= end + 4 + length {
-            return Some(bytes);
+        if let Some(end) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+            let header = String::from_utf8_lossy(bytes.get(..end)?);
+            let length = header
+                .lines()
+                .find_map(|line| {
+                    line.split_once(':')
+                        .filter(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                        .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+                })
+                .unwrap_or(0);
+            if bytes.len() >= end + 4 + length {
+                return Some(bytes);
+            }
         }
     }
+    None
 }
 
 /// Serveur TLS de fixture : conserve chaque requête, retient la réponse jusqu'à libération.
@@ -179,9 +178,12 @@ async fn serve(
 ) {
     while let Ok((socket, _)) = listener.accept().await {
         let acceptor = TlsAcceptor::from(Arc::clone(&tls));
-        let (arrived, release, seen) = (Arc::clone(&arrived), Arc::clone(&release), Arc::clone(&seen));
+        let arrived = Arc::clone(&arrived);
+        let release = Arc::clone(&release);
+        let seen = Arc::clone(&seen);
         tokio::spawn(async move {
-            let handshake = tokio::time::timeout(Duration::from_secs(10), acceptor.accept(socket)).await;
+            let handshake =
+                tokio::time::timeout(Duration::from_secs(10), acceptor.accept(socket)).await;
             let Ok(Ok(mut stream)) = handshake else {
                 return;
             };
@@ -319,15 +321,30 @@ impl Bench {
             let rows = statement.query_map([PROBE.to_string()], |row| row.get(0))?;
             Ok(rows.collect::<Result<Vec<_>, _>>()?)
         };
-        let (probe, wait_reason, action, reserved, spent): (Option<String>, Option<String>, Option<String>, i64, i64) = db.query_row(
+        let (probe, wait_reason, action, reserved, spent): (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            i64,
+            i64,
+        ) = db.query_row(
             "SELECT
                (SELECT state FROM provider_probes WHERE probe_id=?1),
                (SELECT wait_reason FROM provider_probes WHERE probe_id=?1),
-               (SELECT a.state FROM provider_probe_contexts c JOIN actions a ON a.action_id=c.action_id WHERE c.probe_id=?1),
+               (SELECT a.state FROM provider_probe_contexts c
+                 JOIN actions a ON a.action_id=c.action_id WHERE c.probe_id=?1),
                (SELECT COALESCE(SUM(reserved_micros),0) FROM budget_accounts WHERE account_id=?2),
                (SELECT COALESCE(SUM(spent_micros),0) FROM budget_accounts WHERE account_id=?2)",
             [PROBE.to_string(), GLOBAL.to_string()],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
         )?;
         let mut statement = db.prepare(
             "SELECT b.state,b.reserved_micros,b.settled_micros FROM budget_reservations b
@@ -447,7 +464,13 @@ fn seed(root: &std::path::Path, secret: SecretRef) -> TestResult {
     Ok(())
 }
 
-fn envelope(client: &UnleashClient, id: u128, kind: &str, aggregate: Uuid, payload: Value) -> CommandEnvelope {
+fn envelope(
+    client: &UnleashClient,
+    id: u128,
+    kind: &str,
+    aggregate: Uuid,
+    payload: Value,
+) -> CommandEnvelope {
     let Value::Object(payload) = payload else {
         panic!("payload objet attendu");
     };
@@ -477,14 +500,24 @@ async fn configure(bench: &Bench, client: &mut UnleashClient) -> TestResult<Comm
         "pricing":{"kind":"user_declared","entry":{"currency":"USD","input_micros_per_million":1000,
                   "cached_input_micros_per_million":null,"cache_write_micros_per_million":null,
                   "output_micros_per_million":2000,"observed_at_ms":0,
-                  "valid_until_ms":now_ms()? + 3_600_000},"stale_policy":"block"}
+                  "valid_until_ms":now_ms()? + 3_600_000,"source_url":null},"stale_policy":"block"}
     });
     Ok(client
-        .send_command(&envelope(client, 0xf012_3010, "SetProviderProfile", PROFILE, payload))
+        .send_command(&envelope(
+            client,
+            0xf012_3010,
+            "SetProviderProfile",
+            PROFILE,
+            payload,
+        ))
         .await?)
 }
 
-async fn issue(bench: &Bench, client: &mut UnleashClient, configured: &CommandReceipt) -> TestResult<CommandReceipt> {
+async fn issue(
+    bench: &Bench,
+    client: &mut UnleashClient,
+    configured: &CommandReceipt,
+) -> TestResult<CommandReceipt> {
     let principal: String = bench.db()?.query_row(
         "SELECT p.principal_id FROM principals p JOIN command_receipts c ON c.actor_id=p.actor_id
          WHERE c.receipt_id=?1 AND p.state='active'",
@@ -632,7 +665,8 @@ fn assert_placement_evidence(bench: &Bench) -> TestResult {
 
 // T-F012-006/015 / AC-F012-006 / AC-F012-015 / REQ-MODEL-006 REQ-MODEL-015 : bout en bout par IPC.
 #[tokio::test]
-async fn t_f012_006_remote_probe_is_placed_admitted_dispatched_observed_then_replayed() -> TestResult {
+async fn t_f012_006_remote_probe_is_placed_admitted_dispatched_observed_then_replayed()
+-> TestResult {
     let mut bench = Bench::open().await?;
     let mut client = bench.start().await?;
     let configured = configure(&bench, &mut client).await?;

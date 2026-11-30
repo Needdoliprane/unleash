@@ -11,24 +11,25 @@ use rusqlite::{OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use unleash_domain::{
-    ActionId, ActionState, DispatchId, MicrosAmount, ProviderProbeId, Sha256Digest, TimestampMs,
+    ActionId, ActionState, DispatchId, MicrosAmount, ProviderProbeId, Revision, Sha256Digest,
+    TimestampMs,
 };
+use unleash_protocol::ProviderPricing;
 use unleash_protocol::provider_probe::{
     OllamaChatPlacement, OllamaChatRequestBinding, ProbeUsage, REMOTE_PROBE_PERMIT_UNAVAILABLE,
     RemoteProbeDialect, admitted_ollama_chat_digest, owned_loopback_request_digest,
 };
-use unleash_protocol::ProviderPricing;
 
 use super::placement::admitted_generation_at_state;
 use super::unavailable;
 use crate::{
-    AdmissionCommit, AdmissionUnit, AttestedProviderServiceLaunch, BrokerObservationCause,
-    BrokerPhase, BrokerPhaseCommit, BrokerPhaseRequest, ConfiguredProviderProfile,
-    ExecutionContinuation, PreparedProviderProbe, ProviderServiceBackend, StoreCutpoint,
-    StoreError, UnleashStore, WriteCriticality,
+    AdmissionCommit, AdmissionUnit, AttestedProviderServiceLaunch, BrokerActionReceipt,
+    BrokerObservationCause, BrokerPhase, BrokerPhaseCommit, BrokerPhaseRequest,
+    ConfiguredProviderProfile, ExecutionContinuation, PreparedProviderProbe,
+    ProviderServiceBackend, StoreCutpoint, StoreError, UnleashStore, WriteCriticality,
     broker_writer::{
         ManagedGenerationObservationAccess,
-        ManagedGenerationObservationOutcome::{ExpiredBeforeExchange, OutcomeUnknown, Success},
+        ManagedGenerationObservationOutcome::{self, ExpiredBeforeExchange, OutcomeUnknown, Success},
     },
     commands::read_daemon_state_conn,
     provider_probe_connect_observation::{finish_probe_execution, validate_probe_continuation},
@@ -387,64 +388,23 @@ impl UnleashStore {
             let (binding, started_at, adapter) =
                 read_dispatch_marker(tx, &request, dispatch, transport_digest)?;
             let clock_reliable = !config.clock_uncertain.load(Ordering::Acquire);
-            let (outcome, budget) = match (
-                receipt.state,
+            let check = ObservationCheck {
+                action,
+                dispatch,
+                dispatch_revision,
+                expected_revision: request.expected_revision,
+                started_at,
+                clock_reliable,
+                adapter: &adapter,
+                claim,
+            };
+            let (outcome, budget) = classify_generation_observation(
+                &check,
+                &binding,
+                receipt,
                 reason.as_deref(),
                 observation.as_ref(),
-                claim,
-            ) {
-                (
-                    ActionState::ObservedSuccess,
-                    None,
-                    Some(native),
-                    DispatchClaim::Pending | DispatchClaim::Claimed,
-                ) => {
-                    if native.schema_version != 1
-                        || native.action_id != action
-                        || native.dispatch_id != dispatch
-                        || native.request_digest != binding.transport_digest
-                        || receipt.output_digest != Some(native.outcome_digest)
-                        || (clock_reliable && native.observed_at_ms.as_i64() < started_at)
-                    {
-                        return Err(unavailable("fait natif de génération divergent"));
-                    }
-                    (Success(native), Some(BudgetOutcome::Settle(native.usage.as_ref())))
-                }
-                (
-                    ActionState::OutcomeUnknown,
-                    _,
-                    None,
-                    DispatchClaim::Pending | DispatchClaim::Claimed,
-                ) => {
-                    if receipt.output_digest.is_some() {
-                        return Err(unavailable("issue inconnue de génération sans empreinte"));
-                    }
-                    // Une issue inconnue garde la place et la réservation : rien n'est réglé.
-                    (OutcomeUnknown, None)
-                }
-                (
-                    ActionState::ObservedFailure,
-                    Some(reason),
-                    None,
-                    DispatchClaim::ExpiredBeforeExchange(refused_at),
-                ) if reason == permit_unavailable_reason(&adapter)
-                    && request.expected_revision == dispatch_revision
-                    && receipt.observed_at_ms >= refused_at
-                    && receipt.output_digest.is_none()
-                    && receipt.remote_audit_ref.is_none()
-                    && !receipt.remote_audit_unavailable =>
-                {
-                    (
-                        ExpiredBeforeExchange,
-                        Some(BudgetOutcome::Release),
-                    )
-                }
-                _ => {
-                    return Err(unavailable(
-                        "observation de génération sans issue qualifiée",
-                    ));
-                }
-            };
+            )?;
             let commit = crate::broker_writer::commit_managed_generation_observation_tx(
                 tx,
                 &config,
@@ -467,6 +427,77 @@ impl UnleashStore {
             }
             Ok(commit)
         })
+    }
+}
+
+struct ObservationCheck<'a> {
+    action: ActionId,
+    dispatch: DispatchId,
+    dispatch_revision: Revision,
+    expected_revision: Revision,
+    started_at: i64,
+    clock_reliable: bool,
+    adapter: &'a str,
+    claim: DispatchClaim,
+}
+
+fn classify_generation_observation<'a>(
+    check: &ObservationCheck<'_>,
+    binding: &ManagedGenerationDispatchBinding,
+    receipt: &BrokerActionReceipt,
+    reason: Option<&str>,
+    observation: Option<&'a ManagedGenerationObservation>,
+) -> Result<(ManagedGenerationObservationOutcome<'a>, Option<BudgetOutcome<'a>>), StoreError> {
+    match (receipt.state, reason, observation, check.claim) {
+        (
+            ActionState::ObservedSuccess,
+            None,
+            Some(native),
+            DispatchClaim::Pending | DispatchClaim::Claimed,
+        ) => {
+            if native.schema_version != 1
+                || native.action_id != check.action
+                || native.dispatch_id != check.dispatch
+                || native.request_digest != binding.transport_digest
+                || receipt.output_digest != Some(native.outcome_digest)
+                || (check.clock_reliable && native.observed_at_ms.as_i64() < check.started_at)
+            {
+                return Err(unavailable("fait natif de génération divergent"));
+            }
+            Ok((
+                Success(native),
+                Some(BudgetOutcome::Settle(native.usage.as_ref())),
+            ))
+        }
+        (
+            ActionState::OutcomeUnknown,
+            _,
+            None,
+            DispatchClaim::Pending | DispatchClaim::Claimed,
+        ) => {
+            if receipt.output_digest.is_some() {
+                return Err(unavailable("issue inconnue de génération sans empreinte"));
+            }
+            // Une issue inconnue garde la place et la réservation : rien n'est réglé.
+            Ok((OutcomeUnknown, None))
+        }
+        (
+            ActionState::ObservedFailure,
+            Some(reason),
+            None,
+            DispatchClaim::ExpiredBeforeExchange(refused_at),
+        ) if reason == permit_unavailable_reason(check.adapter)
+            && check.expected_revision == check.dispatch_revision
+            && receipt.observed_at_ms >= refused_at
+            && receipt.output_digest.is_none()
+            && receipt.remote_audit_ref.is_none()
+            && !receipt.remote_audit_unavailable =>
+        {
+            Ok((ExpiredBeforeExchange, Some(BudgetOutcome::Release)))
+        }
+        _ => Err(unavailable(
+            "observation de génération sans issue qualifiée",
+        )),
     }
 }
 
@@ -615,8 +646,9 @@ fn priced_cost(
         .requested_profile_id
         .parse()
         .map_err(|_| unavailable("identité du profil illisible"))?;
-    let profile = crate::provider_profiles::resolve(tx, identity, preparation.requested_profile_version)?
-        .ok_or_else(|| unavailable("profil du probe absent au règlement"))?;
+    let profile =
+        crate::provider_profiles::resolve(tx, identity, preparation.requested_profile_version)?
+            .ok_or_else(|| unavailable("profil du probe absent au règlement"))?;
     let price = match profile.configuration.payload.pricing() {
         ProviderPricing::UserImport { entry, .. } | ProviderPricing::UserDeclared { entry, .. } => {
             Some(entry)

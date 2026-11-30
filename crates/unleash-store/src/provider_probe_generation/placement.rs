@@ -88,7 +88,9 @@ struct ManagedObservation {
 }
 
 impl ManagedObservation {
-    fn from_object(mut object: serde_json::Map<String, serde_json::Value>) -> Result<Self, StoreError> {
+    fn from_object(
+        mut object: serde_json::Map<String, serde_json::Value>,
+    ) -> Result<Self, StoreError> {
         let server = take(&mut object, "server")?;
         let managed_launch = take_optional(&mut object, "managed_launch")?;
         Ok(Self {
@@ -117,7 +119,9 @@ struct RemoteObservation {
 }
 
 impl RemoteObservation {
-    fn from_object(mut object: serde_json::Map<String, serde_json::Value>) -> Result<Self, StoreError> {
+    fn from_object(
+        mut object: serde_json::Map<String, serde_json::Value>,
+    ) -> Result<Self, StoreError> {
         let host = take(&mut object, "host")?;
         let port = take(&mut object, "port")?;
         let route = take(&mut object, "route")?;
@@ -150,7 +154,9 @@ enum Observation {
 }
 
 impl Observation {
-    fn from_object(mut object: serde_json::Map<String, serde_json::Value>) -> Result<Self, StoreError> {
+    fn from_object(
+        mut object: serde_json::Map<String, serde_json::Value>,
+    ) -> Result<Self, StoreError> {
         match take(&mut object, "method")? {
             PlacementMethod::ManagedProcessNoEgress => {
                 Ok(Self::Managed(ManagedObservation::from_object(object)?))
@@ -199,7 +205,10 @@ impl<'de> Deserialize<'de> for Observation {
     }
 }
 
-fn take<T>(object: &mut serde_json::Map<String, serde_json::Value>, key: &str) -> Result<T, StoreError>
+fn take<T>(
+    object: &mut serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Result<T, StoreError>
 where
     T: serde::de::DeserializeOwned,
 {
@@ -668,7 +677,17 @@ fn validate_capacity(
     server: Sha256Digest,
     profile: &ConfiguredProviderProfile,
 ) -> Result<(), StoreError> {
-    if occupied_slots(tx, Some(server))? != 0 {
+    // Un processus local managé porte une sonde à la fois ; une destination distante approuvée
+    // admet jusqu'à `max_inflight` sondes, dans la limite du pool global d'exécution (REQ-MODEL-006).
+    let server_limit = if profile.configuration.payload.server_management()
+        == ProviderServerManagement::UnleashManaged
+    {
+        1
+    } else {
+        i64::try_from(profile.configuration.payload.limits().max_inflight)
+            .map_err(|_| unavailable("limite du profil hors plage SQLite"))?
+    };
+    if occupied_slots(tx, Some(server))? >= server_limit {
         return Err(StoreError::CapacityBlocked(
             "serveur du probe déjà occupé ou non identifié".to_owned(),
         ));

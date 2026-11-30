@@ -145,9 +145,9 @@ pub use provider_probe_generation::disposition::ManagedGenerationPreparationRefu
 pub use provider_probe_generation::placement::{
     AdmittedOllamaChatInputs, AdmittedRemoteProbeInputs, InferencePlacementEvidence,
     ManagedGenerationAdmission, ManagedProviderListener, PLACEMENT_OBSERVER_PRINCIPAL,
-    PlacementLimit, PlacementMethod, PlacementState, PlacementVerification, RemoteGenerationAdmission,
-    RemotePlacementDecision, RemoteProbeTransport, RemoteProxyPolicy, RemoteRedirectPolicy,
-    RemoteTlsPolicy, StagedManagedGenerationPlacement,
+    PlacementLimit, PlacementMethod, PlacementState, PlacementVerification,
+    RemoteGenerationAdmission, RemotePlacementDecision, RemoteProbeTransport, RemoteProxyPolicy,
+    RemoteRedirectPolicy, RemoteTlsPolicy, StagedManagedGenerationPlacement,
 };
 pub use provider_probe_inventory::{
     ClaimProviderProbeInventoryRequest, InventoryTransportLimits, ProviderProbeInventoryClaim,

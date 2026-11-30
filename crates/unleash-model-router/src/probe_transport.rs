@@ -5,7 +5,7 @@
 //!
 //! Deux responsabilités, deux frontières : ce module fige la requête, lie l'intention du
 //! courtier à cette requête et prend le permis du dispatch avant tout effet ; l'échange
-//! HTTP+SSE lui-même vit dans [`exchange`], délégué et remplaçable sans toucher aux témoins.
+//! HTTP+SSE lui-même vit dans `exchange`, délégué et remplaçable sans toucher aux témoins.
 
 mod exchange;
 
@@ -63,6 +63,12 @@ pub struct AdmittedProbe<'a> {
     pub body: Vec<u8>,
     /// Référence opaque du secret, jamais sa valeur.
     pub secret_ref: SecretRef,
+}
+
+impl fmt::Debug for AdmittedProbe<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AdmittedProbe").finish_non_exhaustive()
+    }
 }
 
 /// Immutable native probe request bound to an approved remote placement. It stores only an
@@ -271,6 +277,12 @@ pub struct ProbeExecution {
     pub receipt: Result<ActionReceipt, ActionBrokerError>,
 }
 
+impl fmt::Debug for ProbeExecution {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProbeExecution").finish_non_exhaustive()
+    }
+}
+
 /// Execute one admitted probe through the caller's broker and its journal.
 ///
 /// The broker journal must carry the probe's dispatch marker; the permit owner takes the exact
@@ -287,7 +299,9 @@ pub async fn execute_remote_probe(
     request: FrozenProbeRequest,
     dispatch: BrokerDispatch<'_>,
     port: &dyn ProbeObservationPort,
-    take_permit: impl FnOnce(ProbeDispatchPermit) -> Result<(), ProbeTransportError> + Send + 'static,
+    take_permit: impl FnOnce(ProbeDispatchPermit) -> Result<(), ProbeTransportError>
+    + Send
+    + 'static,
     roots: &ProbeTlsRoots,
 ) -> Result<ProbeExecution, ProbeTransportError> {
     let executor = ProbeExecutor {
@@ -338,7 +352,9 @@ impl ProbeExecutor<'_> {
         let Some(host) = self.request.url.host_str() else {
             return false;
         };
-        let port = self.request.url.port_or_known_default();
+        let Some(port) = self.request.url.port_or_known_default() else {
+            return false;
+        };
         let provider = self.request.provider.as_str();
         let model = self.request.model.as_str();
         let targets = intent
@@ -351,7 +367,7 @@ impl ProbeExecutor<'_> {
                         provider: declared,
                         model_id,
                         locality: DataLocality::ApprovedRemote,
-                    } if *declared == provider && model_id == model
+                    } if declared == provider && model_id == model
                 )
             })
             .count();
@@ -445,7 +461,7 @@ impl ActionExecutorPort for ProbeExecutor<'_> {
             let take_permit = self
                 .take_permit
                 .lock()
-                .ok_or_else(unknown)?
+                .map_err(|_| unknown())?
                 .take()
                 .ok_or_else(refused)?;
             take_permit(ProbeDispatchPermit {

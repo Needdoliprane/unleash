@@ -1137,7 +1137,7 @@ impl GenerationEnvironment {
             terminal_host_launcher: config.terminal_host_launcher,
             broker_activity: BrokerActivity::new(),
             invocation_workers: crate::managed_workers::ManagedWorkers::default(),
-            provider_transport: Default::default(),
+            provider_transport: super::RemoteProbeEnvironment::default(),
             store: Arc::clone(&self.store),
             authority_generation: daemon.authority_generation,
             daemon_epoch: daemon.daemon_epoch,

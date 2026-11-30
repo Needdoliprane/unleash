@@ -231,6 +231,7 @@ pub struct RemoteProbePlacement {
 }
 
 /// Champs exacts de la requête native distante, partagés par le writer et le transport.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RemoteProbeRequestBinding<'a> {
     /// Dialecte qualifié.
     pub dialect: RemoteProbeDialect,

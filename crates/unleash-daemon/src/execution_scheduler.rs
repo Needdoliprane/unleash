@@ -76,14 +76,9 @@ pub(crate) fn schedule_remote_generation(
     store: &UnleashStore,
     command: &CommandEnvelope,
 ) -> Result<(Option<RemoteGenerationAdmission>, Decision), StoreError> {
-    let unit = AdmissionUnit::Probe(unleash_domain::ProviderProbeId::from_uuid(
-        command.aggregate_id,
-    ));
-    let Some(proposal) = store.provider_probe_budget_proposal(match unit {
-        AdmissionUnit::Probe(probe) => probe,
-        _ => return Ok((None, Decision::Idle)),
-    })?
-    else {
+    let probe = unleash_domain::ProviderProbeId::from_uuid(command.aggregate_id);
+    let unit = AdmissionUnit::Probe(probe);
+    let Some(proposal) = store.provider_probe_budget_proposal(probe)? else {
         return Ok((None, Decision::Idle));
     };
     let pool = store.global_execution_pool_id()?;

@@ -17,8 +17,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio_rustls::{TlsAcceptor, rustls::ServerConfig};
 use unleash_action_broker::{
-    ActionBroker, ActionBrokerError, ActionIntent, ActionProvenance, ActionReceipt,
-    ActionSubject,
+    ActionBroker, ActionBrokerError, ActionIntent, ActionProvenance, ActionReceipt, ActionSubject,
     AuthorityLayer, AuthorizationOutcome, BoxFuture, BrokerConfig, BrokerJournalEntry,
     BrokerJournalError, BrokerJournalPort, EffectiveAuthority, EffectsClass, IsolationMode,
     IsolationRequirements, LocalAuthorityFallbackPolicy, NormalizedResourceRef, ScopeKind,
@@ -31,7 +30,7 @@ use unleash_domain::{
 use unleash_protocol::{
     canonicalize_to_vec,
     provider_probe::{
-        REMOTE_PROBE_OUTCOME_UNKNOWN, REMOTE_PROBE_PERMIT_UNAVAILABLE, ProbeUsage,
+        ProbeUsage, REMOTE_PROBE_OUTCOME_UNKNOWN, REMOTE_PROBE_PERMIT_UNAVAILABLE,
         RemoteProbeDialect, RemoteProbePlacement, remote_probe_body,
     },
 };
@@ -185,7 +184,9 @@ fn sse(body: &str) -> String {
 }
 
 fn redirect(location: &str) -> String {
-    format!("HTTP/1.1 307 Temporary Redirect\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    format!(
+        "HTTP/1.1 307 Temporary Redirect\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    )
 }
 
 fn body(dialect: RemoteProbeDialect) -> TestResult<Vec<u8>> {
@@ -275,7 +276,10 @@ fn intent(
 ) -> TestResult<ActionIntent> {
     Ok(ActionIntent {
         action_id: ACTION,
-        subject: ActionSubject::new_control_plane(ActorId::new("fixture")?, "fixture-receipt".into())?,
+        subject: ActionSubject::new_control_plane(
+            ActorId::new("fixture")?,
+            "fixture-receipt".into(),
+        )?,
         project_id: None,
         verb: "model.provider_probe".into(),
         resource_refs: vec![
@@ -332,7 +336,7 @@ async fn exchange(
         &authority,
         payload_digest.unwrap_or_else(|| request.body_digest()),
     )?;
-    let decision = match broker.broker.authorize_action(intent.clone(), &authority).await? {
+    let decision = match broker.broker.authorize_action(intent, &authority).await? {
         AuthorizationOutcome::Authorized(decision) => decision,
         AuthorizationOutcome::ApprovalRequired { .. } => return Err("unexpected approval".into()),
     };
@@ -394,12 +398,19 @@ async fn unused(listener: &TcpListener) -> bool {
 // le corps figé, avec la seule référence de fixture résolue par le courtier, sur la seule route
 // autorisée ; le permis est pris avant l'échange et l'usage observé est proposé au port.
 #[tokio::test]
-async fn t_f012_015_responses_probe_sends_the_frozen_body_with_the_fixture_credential() -> TestResult {
+async fn t_f012_015_responses_probe_sends_the_frozen_body_with_the_fixture_credential()
+-> TestResult {
     let tls = TlsFixture::new()?;
     let roots = ProbeTlsRoots::pinned(std::slice::from_ref(&tls.ca_der))?;
-    let (seen, exchange) =
-        exchange(&tls, RemoteProbeDialect::OpenaiResponses, |_| sse(RESPONSES), &roots, None, false)
-            .await?;
+    let (seen, exchange) = exchange(
+        &tls,
+        RemoteProbeDialect::OpenaiResponses,
+        |_| sse(RESPONSES),
+        &roots,
+        None,
+        false,
+    )
+    .await?;
     let sent = text(&seen);
     assert!(sent.starts_with("post /v1/responses http/1.1\r\n"), "{sent}");
     assert!(sent.contains("authorization: bearer probe-fixture-token-not-a-secret"));
@@ -443,9 +454,15 @@ async fn t_f012_015_responses_probe_sends_the_frozen_body_with_the_fixture_crede
 async fn t_f012_015_messages_probe_uses_its_own_dialect_route_and_credential() -> TestResult {
     let tls = TlsFixture::new()?;
     let roots = ProbeTlsRoots::pinned(std::slice::from_ref(&tls.ca_der))?;
-    let (seen, exchange) =
-        exchange(&tls, RemoteProbeDialect::AnthropicMessages, |_| sse(MESSAGES), &roots, None, false)
-            .await?;
+    let (seen, exchange) = exchange(
+        &tls,
+        RemoteProbeDialect::AnthropicMessages,
+        |_| sse(MESSAGES),
+        &roots,
+        None,
+        false,
+    )
+    .await?;
     let sent = text(&seen);
     assert!(sent.starts_with("post /v1/messages http/1.1\r\n"), "{sent}");
     assert!(sent.contains("x-api-key: probe-fixture-token-not-a-secret"));
@@ -475,7 +492,10 @@ async fn t_f012_015_probe_redirect_never_forwards_body_or_credential() -> TestRe
     let tls = TlsFixture::new()?;
     let roots = ProbeTlsRoots::pinned(std::slice::from_ref(&tls.ca_der))?;
     let destination = TcpListener::bind("127.0.0.1:0").await?;
-    let location = format!("https://localhost:{}/v1/responses", destination.local_addr()?.port());
+    let location = format!(
+        "https://localhost:{}/v1/responses",
+        destination.local_addr()?.port()
+    );
     let (seen, exchange) = exchange(
         &tls,
         RemoteProbeDialect::OpenaiResponses,
@@ -490,7 +510,8 @@ async fn t_f012_015_probe_redirect_never_forwards_body_or_credential() -> TestRe
     assert!(unused(&destination).await);
     assert!(matches!(
         exchange.receipt,
-        Err(ActionBrokerError::OutcomeUnknown { reason, .. }) if reason == REMOTE_PROBE_OUTCOME_UNKNOWN
+        Err(ActionBrokerError::OutcomeUnknown { reason, .. })
+            if reason == REMOTE_PROBE_OUTCOME_UNKNOWN
     ));
     assert!(persisted(&exchange.port).is_empty());
     assert!(exchange.permit.is_some(), "le dispatch est engagé : la place reste à réconcilier");
@@ -522,7 +543,8 @@ async fn t_f012_015_probe_untrusted_certificate_never_sends_the_request() -> Tes
 // T-F012-015 / AC-F012-015 / REQ-MODEL-015 : sous `data_locality=local_only`, le courtier refuse
 // la sonde distante avant tout socket, même pour un nom d'hôte de boucle.
 #[tokio::test]
-async fn t_f012_015_local_only_authority_refuses_the_remote_probe_before_any_socket() -> TestResult {
+async fn t_f012_015_local_only_authority_refuses_the_remote_probe_before_any_socket() -> TestResult
+{
     let source = TcpListener::bind("127.0.0.1:0").await?;
     let port = source.local_addr()?.port();
     let broker = Broker::new()?;

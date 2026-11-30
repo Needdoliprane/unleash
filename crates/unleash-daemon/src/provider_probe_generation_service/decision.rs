@@ -38,12 +38,14 @@ use unleash_model_router::{
     },
     probe_transport::{
         AdmittedProbe, FrozenProbeRequest, ProbeDispatchPermit, ProbeLimits, ProbeObservation,
-        ProbeObservationPort, ProbeTransportError, ProbeTlsRoots, execute_remote_probe,
+        ProbeObservationPort, ProbeTransportError, execute_remote_probe,
     },
-    transport::{BrokerDispatch, ProfileRef},
+    transport::{BrokerDispatch, ProfileRef, TransportError},
 };
 use unleash_platform::{KeyringPort, UnavailableOsKeyring};
-use unleash_protocol::provider_probe::{REMOTE_PROBE_OUTCOME_UNKNOWN, REMOTE_PROBE_PERMIT_UNAVAILABLE};
+use unleash_protocol::provider_probe::{
+    REMOTE_PROBE_OUTCOME_UNKNOWN, REMOTE_PROBE_PERMIT_UNAVAILABLE,
+};
 use unleash_protocol::{CommandEnvelope, EventCursor, canonical_sha256};
 use unleash_store::{
     AdmissionCommit, BrokerEvaluation, BrokerIntent, BrokerPhase, BrokerPhaseRequest,
@@ -113,10 +115,10 @@ pub(super) async fn continue_staged_generation(
                 |(admitted, decision)| (admitted.map(GenerationAdmission::Remote), decision),
             )
         } else {
-            crate::execution_scheduler::schedule_managed_generation(&store, &command, &caller, evidence)
-                .map(|(admitted, decision)| {
-                    (admitted.map(GenerationAdmission::Managed), decision)
-                })
+            crate::execution_scheduler::schedule_managed_generation(
+                &store, &command, &caller, evidence,
+            )
+            .map(|(admitted, decision)| (admitted.map(GenerationAdmission::Managed), decision))
         }
     })
     .await??;
@@ -132,7 +134,9 @@ pub(super) async fn continue_staged_generation(
             GenerationAdmission::Managed(managed) => {
                 store.read_managed_generation_authorizing(managed)?
             }
-            GenerationAdmission::Remote(remote) => store.read_remote_generation_authorizing(remote)?,
+            GenerationAdmission::Remote(remote) => {
+                store.read_remote_generation_authorizing(remote)?
+            }
         };
         if original.evaluation() != evaluation {
             return Err(StoreError::EvidenceUnavailable(
@@ -231,13 +235,26 @@ async fn authorize_and_execute(
         clock: Arc::clone(&store.config().clock),
         secrets: &secrets,
     };
+    execute_route(state, store, &writer, transport, &decision, dispatch).await
+}
+
+/// Exécute l'action autorisée par le transport de sa méthode de placement, derrière le courtier.
+async fn execute_route(
+    state: &Arc<DaemonRuntimeState>,
+    store: &UnleashStore,
+    writer: &Arc<GenerationWriter>,
+    transport: GenerationTransport,
+    decision: &AuthorizationDecision,
+    dispatch: BrokerDispatch<'_>,
+) -> Result<(), GenerationDecisionError> {
+    let journal: &GenerationWriter = writer;
     match transport.route {
         GenerationRoute::Remote => {
             execute_remote_probe(
-                remote_request(&writer)?,
+                remote_request(journal)?,
                 dispatch,
-                writer.as_ref(),
-                claim_remote_permit(&state, &writer),
+                journal,
+                claim_remote_permit(state, writer),
                 &state.provider_transport.tls_roots,
             )
             .await?
@@ -246,13 +263,13 @@ async fn authorize_and_execute(
         #[cfg(test)]
         GenerationRoute::Fixture(exchange) => {
             let request = prepare_native_generation(
-                writer.managed().ok_or(OllamaChatError::InvalidRequest)?,
-                &decision,
+                journal.managed().ok_or(OllamaChatError::InvalidRequest)?,
+                decision,
                 transport.peer.ok_or(OllamaChatError::InvalidRequest)?,
             )?;
             let executor = GenerationExecutor {
                 store,
-                writer: &writer,
+                writer: journal,
                 request_digest: request.payload_digest(),
                 exchange: Mutex::new(Some(exchange)),
             };
@@ -270,12 +287,12 @@ async fn authorize_and_execute(
         }
         GenerationRoute::Native => {
             let request = prepare_native_generation(
-                writer.managed().ok_or(OllamaChatError::InvalidRequest)?,
-                &decision,
+                journal.managed().ok_or(OllamaChatError::InvalidRequest)?,
+                decision,
                 transport.peer.ok_or(OllamaChatError::InvalidRequest)?,
             )?;
-            execute_managed(request, dispatch, &writer, |claim| {
-                writer
+            execute_managed(request, dispatch, journal, |claim| {
+                journal
                     .claim_dispatch(
                         store,
                         claim.action_id(),
@@ -309,7 +326,9 @@ fn secrets_for(
 }
 
 /// Fige la requête native d'une sonde distante et exige celle que le writer a liée à l'admission.
-fn remote_request(writer: &GenerationWriter) -> Result<FrozenProbeRequest, GenerationDecisionError> {
+fn remote_request(
+    writer: &GenerationWriter,
+) -> Result<FrozenProbeRequest, GenerationDecisionError> {
     let GenerationAdmission::Remote(remote) = &writer.admission else {
         return Err(ProbeTransportError::InvalidRequest.into());
     };
@@ -336,6 +355,10 @@ fn remote_request(writer: &GenerationWriter) -> Result<FrozenProbeRequest, Gener
         },
         body: inputs.body.clone(),
         secret_ref: transport.secret_ref.clone(),
+    })
+    .map_err(|error| match error {
+        TransportError::Digest => ProbeTransportError::Digest,
+        _ => ProbeTransportError::InvalidRequest,
     })?;
     if request.payload_digest() != transport.request_digest {
         return Err(ProbeTransportError::InvalidRequest.into());

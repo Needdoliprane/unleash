@@ -25,17 +25,17 @@ use super::super::authorizing::{read_bound_record, verify_live_generation};
 use super::super::{FIXTURE_PROMPT, publish_candidate, retire_candidates};
 use super::admission_handoff::pending_evaluation;
 use super::{
-    AdmittedGeneration, FIELD, MAX_PLACEMENT_BYTES, OBSERVER, OWNER, PREFIX, Observation,
+    AdmittedGeneration, FIELD, MAX_PLACEMENT_BYTES, OBSERVER, OWNER, Observation, PREFIX,
     PlacementDisposition, PlacementHeader, RemoteObservation, SelectedAdmission,
-    admitted_chat_inputs_at_state, owned_body, selected_admission, unavailable, verify_header,
-    verify_observation_at_state, verified_fact,
+    admitted_chat_inputs_at_state, owned_body, selected_admission, unavailable, verified_fact,
+    verify_header, verify_observation_at_state,
 };
 use crate::commands::{DaemonStateRow, read_daemon_state_conn};
 use crate::objects::read_verified_evidence_bytes_bounded;
 use crate::provider_probes::remote_endpoint;
 use crate::{
-    AdmissionCommit, AdmissionUnit, BudgetAccountCharge, BudgetReservationRequest,
-    BrokerEvaluation, CallerAuthority, ConfiguredProviderProfile, PreparedProviderProbe,
+    AdmissionCommit, AdmissionUnit, BrokerEvaluation, BudgetAccountCharge,
+    BudgetReservationRequest, CallerAuthority, ConfiguredProviderProfile, PreparedProviderProbe,
     PricingCheckStatus, StoreConfig, StoreError, UnleashStore, WriteCriticality,
 };
 
@@ -80,6 +80,7 @@ pub enum RemoteProxyPolicy {
 #[serde(rename_all = "snake_case")]
 pub enum RemoteRedirectPolicy {
     /// Aucune redirection n'est suivie ; une réponse 3xx laisse l'issue inconnue.
+    #[serde(rename = "none")]
     Refused,
 }
 
@@ -110,12 +111,15 @@ pub enum PlacementLimit {
     PhysicalLocalityUnverified,
     /// Les relais situés derrière la destination autorisée ne sont pas observés.
     UpstreamRelaysUnverified,
+    /// La révocation en ligne du certificat distant n'est pas observée par le transport.
+    RevocationUnobserved,
 }
 
 /// Limites explicites portées par toute preuve de placement distant approuvé.
-pub(crate) const LIMITS: [PlacementLimit; 2] = [
+pub(crate) const LIMITS: [PlacementLimit; 3] = [
     PlacementLimit::PhysicalLocalityUnverified,
     PlacementLimit::UpstreamRelaysUnverified,
+    PlacementLimit::RevocationUnobserved,
 ];
 
 /// Preuve de placement d'une sonde de génération, lue par le writer dans son objet publié.
@@ -207,7 +211,7 @@ impl std::fmt::Debug for RemoteGenerationAdmission {
 }
 
 /// Placement distant approuvé rendu et engagé par le writer pour une sonde.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemotePlacementDecision {
     /// Identifiant de la preuve de placement engagée.
     pub evidence_id: Uuid,
@@ -320,7 +324,10 @@ enum PendingDecision {
 }
 
 /// Motif d'attente d'une sonde dont le transport n'est pas encore placé.
-fn waiting_for_placement(tx: &Transaction<'_>, record: &PreparedProviderProbe) -> Result<bool, StoreError> {
+fn waiting_for_placement(
+    tx: &Transaction<'_>,
+    record: &PreparedProviderProbe,
+) -> Result<bool, StoreError> {
     let context = &record.context;
     Ok(tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM provider_probes p JOIN actions a ON a.action_id=?1
@@ -506,7 +513,9 @@ pub(super) fn admitted_remote_inputs_at_state(
         connect_ms,
         total_ms,
         body_digest: probe.payload_digest(),
-        secret_ref_digest: Sha256Digest::from_bytes(qualification.secret_ref.as_opaque_str().as_bytes()),
+        secret_ref_digest: Sha256Digest::from_bytes(
+            qualification.secret_ref.as_opaque_str().as_bytes(),
+        ),
     }
     .digest()
     .map_err(|_| unavailable())?;
@@ -609,6 +618,7 @@ impl UnleashStore {
                     FIELD,
                     &serde_json::to_value(Observation::Remote(fact))?,
                 )?;
+                let evidence_digest = candidate.hash;
                 let committed = self.record_provider_generation_placement(
                     command,
                     caller,
@@ -616,11 +626,13 @@ impl UnleashStore {
                     PlacementDisposition::Schedulable,
                 );
                 retire_candidates(self, &[candidate]);
-                committed.map(|evidence_id| RemotePlacementDecision {
-                    evidence_id,
-                    evidence_digest: candidate.hash,
-                    destination,
-                    evaluation,
+                committed.map(|evidence_id| {
+                    Some(RemotePlacementDecision {
+                        evidence_id,
+                        evidence_digest,
+                        destination,
+                        evaluation,
+                    })
                 })
             }
         }
@@ -714,7 +726,8 @@ impl UnleashStore {
                 .collect::<Result<Vec<_>, _>>()?;
             // Sans les comptes obligatoires, aucune proposition n'est admissible : la sonde attend.
             if !rows.iter().any(|(_, scope)| scope == "global")
-                || (context.project_id.is_some() && !rows.iter().any(|(_, scope)| scope == "project"))
+                || (context.project_id.is_some()
+                    && !rows.iter().any(|(_, scope)| scope == "project"))
             {
                 return Ok(None);
             }

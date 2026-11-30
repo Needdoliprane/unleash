@@ -839,8 +839,8 @@ pub(crate) fn priced_probe_cost(
     usage: &ProbeUsage,
     price: &InlineProviderPrice,
 ) -> Option<MicrosAmount> {
-    let mut numerator = u128::from(usage.input?) * u128::from(price.input_micros_per_million)
-        + u128::from(usage.output?) * u128::from(price.output_micros_per_million);
+    let mut numerator = u128::from(usage.input?) * u128::from(price.input_micros_per_million?)
+        + u128::from(usage.output?) * u128::from(price.output_micros_per_million?);
     for (tokens, rate) in [
         (usage.cached_input, price.cached_input_micros_per_million),
         (usage.cache_write, price.cache_write_micros_per_million),

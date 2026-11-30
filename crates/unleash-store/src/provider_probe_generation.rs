@@ -217,7 +217,8 @@ fn build_preparation(
             effective.max_output_tokens,
             &BTreeMap::new(),
         )
-    } else if let Some(remote) = placement::qualification(&resolved.profile, resolved.wire.locality())
+    } else if let Some(remote) =
+        placement::qualification(&resolved.profile, resolved.wire.locality())
     {
         // REQ-MODEL-015 : un transport distant qualifié fige son corps natif exact, lui aussi
         // exclusivement issu de la fixture ; le placement se décide après Authorizing.

@@ -11,7 +11,7 @@ use unleash_protocol::{
 use uuid::Uuid;
 
 use super::{
-    FIELD, ManagedObservation, OBSERVER, OWNER, PREFIX, Observation, PlacementDisposition,
+    FIELD, ManagedObservation, OBSERVER, OWNER, Observation, PREFIX, PlacementDisposition,
     PlacementHeader, PlacementMethod, ServerInstance, read_bound_record, read_daemon_state_conn,
     unavailable, verify_live_generation,
 };

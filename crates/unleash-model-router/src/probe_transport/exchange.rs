@@ -13,13 +13,14 @@ use reqwest::header::HeaderValue;
 use unleash_domain::Sha256Digest;
 use unleash_protocol::{
     canonical_sha256,
-    provider_probe::{ProbeUsage, RemoteProbeDialect, REMOTE_PROBE_MAX_RESPONSE_BYTES},
+    provider_probe::{ProbeUsage, REMOTE_PROBE_MAX_RESPONSE_BYTES, RemoteProbeDialect},
 };
 
+use crate::StreamError;
 use crate::anthropic::{AnthropicOutcome, AnthropicStream};
 use crate::anthropic_transport::ANTHROPIC_VERSION;
 use crate::openai::{OpenAiOutcome, OpenAiStream};
-use crate::transport::{StreamError, https_client_builder};
+use crate::transport::https_client_builder;
 
 use super::ProbeTlsRoots;
 
@@ -81,7 +82,9 @@ pub(super) async fn exchange(
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .body(body.to_vec());
     let request = match dialect {
-        RemoteProbeDialect::OpenaiResponses => request.header(reqwest::header::AUTHORIZATION, credential),
+        RemoteProbeDialect::OpenaiResponses => {
+            request.header(reqwest::header::AUTHORIZATION, credential)
+        }
         RemoteProbeDialect::AnthropicMessages => request
             .header("anthropic-version", ANTHROPIC_VERSION)
             .header("x-api-key", credential),

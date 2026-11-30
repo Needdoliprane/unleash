@@ -382,10 +382,7 @@ async fn run_start_job<Observation: Send + 'static>(
             return Ok(None);
         };
         Ok(Some((
-            (
-                decision.evidence_id,
-                decision.evaluation,
-            ),
+            (decision.evidence_id, decision.evaluation),
             GenerationTransport::remote(),
         )))
     })

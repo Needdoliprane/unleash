@@ -491,7 +491,14 @@ impl UnleashStore {
         let original_action = pending.action.clone();
         let original_transport = pending.transport.clone();
         self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
-            let current = read_managed_authorizing(tx, &config, now, admission)?;
+            let current = match &original_transport {
+                AuthorizingTransport::Managed { .. } => {
+                    read_managed_authorizing(tx, &config, now, admission)?
+                }
+                AuthorizingTransport::Remote { .. } => {
+                    read_remote_authorizing(tx, &config, now, &admission)?
+                }
+            };
             let checked_at = config.clock.now_ms();
             if current.action != original_action
                 || current.transport != original_transport
