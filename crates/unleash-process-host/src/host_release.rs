@@ -247,6 +247,10 @@ fn reacquire(
         ReacquisitionSource::Released(ack) => ack,
     };
     let os_identity = identity(shared)?;
+    crate::manifest::require_protocol_version(
+        "en-tête de commande",
+        transfer.header.protocol_version,
+    )?;
     let mut candidate = *shared
         .fencing
         .lock()

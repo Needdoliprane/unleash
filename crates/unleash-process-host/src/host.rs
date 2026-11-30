@@ -646,12 +646,12 @@ fn handle_connection(mut stream: UnixStream, shared: &Arc<ServerShared>) {
             Err(_) => break,
         }
 
-        let decoded = serde_json::from_slice::<HostRequest>(&frame);
+        let decoded = crate::manifest::decode_contract::<HostRequest>("commande host", &frame);
         frame.zeroize();
         let req: HostRequest = match decoded {
             Ok(r) => r,
             Err(err) => {
-                let ipc = ProcessHostError::Json(err).to_ipc_error(None);
+                let ipc = err.to_ipc_error(None);
                 let _ = send_response(&mut stream, &HostResponse::Error { error: ipc });
                 continue;
             }
@@ -757,6 +757,10 @@ fn validate_new_transfer(
             reason: "control transfer requires the same live anchored child".into(),
         });
     }
+    crate::manifest::require_protocol_version(
+        "en-tête de commande",
+        request.header.protocol_version,
+    )?;
     let mut candidate = *shared
         .fencing
         .lock()

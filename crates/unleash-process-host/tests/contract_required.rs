@@ -15,7 +15,7 @@
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -59,8 +59,8 @@ impl ServedHost {
             )
             .unwrap(),
         );
-        let served = Arc::clone(&server);
-        let thread = std::thread::spawn(move || served.serve_until_shutdown());
+        let bg_host = Arc::clone(&server);
+        let thread = std::thread::spawn(move || bg_host.serve_until_shutdown());
         Self {
             server,
             thread: Some(thread),
@@ -605,7 +605,11 @@ fn t_f011_003_contract_violation_detail_carries_no_document_content() {
     for (label, document) in [
         (
             "valeur d'un type inattendu",
-            set_cloned(complete.clone(), "max_segment_bytes", json!(DOCUMENT_CANARY)),
+            set_cloned(
+                complete.clone(),
+                "max_segment_bytes",
+                json!(DOCUMENT_CANARY),
+            ),
         ),
         (
             "variante inconnue",
@@ -642,6 +646,99 @@ fn t_f011_003_contract_violation_detail_carries_no_document_content() {
 fn set_cloned(mut document: Value, field: &str, value: Value) -> Value {
     set(&mut document, field, value);
     document
+}
+
+// T-F011-003 / REQ-TERM-002 / REQ-TERM-003 : une commande amputée de `protocol_version`, portant
+// un type inattendu ou un champ inconnu sur la socket privée est refusée avant traitement par
+// `ProtocolIncompatible` / `Never`, sans jamais recopier de contenu ni de secret.
+#[test]
+fn t_f011_003_command_without_protocol_version_is_refused_without_leaking_content() {
+    let directory = local_test_dir("ph-contract-command-decode").unwrap();
+    let runtime = private_runtime(directory.path());
+    let bootstrap = current_bootstrap(&runtime);
+    store_control_secret(
+        &bootstrap.control_secret_path,
+        &HostControlSecret::new(SECRET).unwrap(),
+    )
+    .unwrap();
+    let host = ServedHost::start(&bootstrap);
+    let mut client = HostClient::connect(
+        host.server.socket_path(),
+        bootstrap.process_run_uuid,
+        bootstrap.authority_generation,
+        bootstrap.daemon_epoch,
+        bootstrap.resource_fence,
+    )
+    .unwrap();
+    let header = client.make_header(
+        CommandId::from_u128(0xcc20),
+        ActionId::from_u128(6),
+        Sha256Digest::from_bytes(b"synthetic-command-decode"),
+    );
+    let base = serde_json::to_value(HostRequest::SendInput {
+        header,
+        secret: SECRET.into(),
+        input_seq: 1,
+        payload_bytes: b"must-not-be-written".to_vec(),
+        now_ms: TimestampMs::new(1),
+    })
+    .unwrap();
+
+    let mut missing_version = base.clone();
+    let header_node = missing_version.get_mut("header").unwrap();
+    let fields = header_node.as_object_mut().unwrap();
+    assert!(fields.remove("protocol_version").is_some());
+    let bad_type = set_cloned(base.clone(), "input_seq", json!(DOCUMENT_CANARY));
+    let unknown_field = set_cloned(base, DOCUMENT_CANARY, json!(1));
+
+    let mut stream = UnixStream::connect(host.server.socket_path()).unwrap();
+    for (label, frame) in [
+        ("en-tête amputé de protocol_version", missing_version),
+        ("valeur canari de type inattendu", bad_type),
+        ("champ canari inconnu", unknown_field),
+    ] {
+        let raw = serde_json::to_vec(&frame).unwrap();
+        write_frame(&mut stream, &raw).unwrap();
+        let reply = read_frame(&mut stream).unwrap().unwrap();
+        let HostResponse::Error { error } = serde_json::from_slice(&reply).unwrap() else {
+            panic!("{label} : refus typé attendu");
+        };
+        assert_eq!(
+            error.code,
+            ErrorCode::ProtocolIncompatible,
+            "{label} : {error:?}"
+        );
+        assert_eq!(error.retry_class, RetryClass::Never, "{label}");
+        let message = &error.message;
+        assert!(
+            !message.contains(DOCUMENT_CANARY),
+            "{label} : la réponse recopie le contenu : {message}"
+        );
+        assert!(
+            !message.contains(SECRET),
+            "{label} : la réponse recopie le secret"
+        );
+    }
+
+    let reconcile_header = client.make_header(
+        CommandId::from_u128(0xcc21),
+        ActionId::from_u128(6),
+        Sha256Digest::from_bytes(b"synthetic-command-decode-check"),
+    );
+    let HostResponse::ReconcileState {
+        last_confirmed_input_seq,
+        unknown_input_seqs,
+        ..
+    } = client
+        .call(&HostRequest::Reconcile {
+            header: reconcile_header,
+            secret: SECRET.into(),
+        })
+        .unwrap()
+    else {
+        panic!("état de réconciliation attendu");
+    };
+    assert_eq!((last_confirmed_input_seq, unknown_input_seqs), (0, vec![]));
 }
 
 // Garde-fou des témoins : les documents complets sont acceptés par les trois points d'entrée et
