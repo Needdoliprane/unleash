@@ -7,6 +7,7 @@ Merci de votre intérêt. Le dépôt contient le dossier de conception de réfé
 1. Lire [`AGENTS.md`](AGENTS.md) : ordre de lecture, autorités documentaires, invariants et règles.
 2. Lire la feature concernée dans `.claude/features/` (exigences, conception, interfaces, acceptation, tests).
 3. Appliquer [les règles Rust](.claude/rules/rust.md), [les règles de test](.claude/rules/testing.md) et, si un contrat change, [les règles du dossier](.claude/rules/design-dossier.md).
+4. Pour développer ou recetter la GUI, la TUI ou la CLI, amorcer une [base de développement](README.md#base-de-développement) plutôt que de peupler une base à la main.
 
 ## Proposer un changement
 

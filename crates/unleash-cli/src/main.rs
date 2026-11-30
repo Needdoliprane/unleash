@@ -9,6 +9,7 @@ use std::process::ExitCode;
 
 use clap::Parser;
 use serde_json::{Value, json};
+use unleash_cli::dev_seed::DevSeedError;
 use unleash_cli::{Cli, CliError, Commands, run_cli};
 use unleash_client::ClientError;
 
@@ -38,10 +39,22 @@ fn error_json(error: &CliError) -> Value {
             "command_id": command_id,
             "authority_generation": authority_generation,
         }),
+        CliError::DevSeed(DevSeedError::Step {
+            step,
+            operation,
+            command_id,
+            ..
+        }) => json!({
+            "error": error.to_string(),
+            "step": step,
+            "operation": operation,
+            "command_id": command_id,
+        }),
         _ => json!({ "error": error.to_string() }),
     };
     let client_error = match error {
         CliError::Client(source) => Some(source),
+        CliError::DevSeed(dev_seed) => dev_seed.client_error(),
         CliError::BackupReceiptMissing { source, .. }
         | CliError::TerminalReceiptMissing { source, .. }
         | CliError::ConfigurationReceiptMissing { source, .. } => Some(source.as_ref()),

@@ -41,6 +41,7 @@ pub mod tcp_listener;
 
 pub use authority::{
     AUTHORITY_LOCK_FILENAME, AuthorityLock, AuthorityLockMetadata, SOCKET_FILENAME,
+    authority_lock_held,
 };
 pub use errors::PlatformError;
 pub use keyring::{

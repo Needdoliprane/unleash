@@ -23,7 +23,9 @@ unleash-tui.workspace = true
 unleash-protocol.workspace = true
 unleash-domain.workspace = true
 unleash-platform.workspace = true
-tokio.workspace = true
+# `tokio::process` attend le daemon éphémère de `unleash dev seed` (ADR-23) ; aucune autre
+# dépendance nouvelle.
+tokio = { workspace = true, features = ["process"] }
 clap.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
