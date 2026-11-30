@@ -14,13 +14,17 @@ use crate::policies_secrets::{
 };
 use crate::{StoreConfig, StoreCutpoint, StoreError};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use serde::Deserialize;
 use serde_json::{Value, json};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::Ordering;
 use unleash_domain::{
     ActionId, ActionOrigin, ActionState, DaemonMode, DispatchId, Fence, LineageFence, Revision,
     Sequence, Sha256Digest, TimestampMs,
 };
-use unleash_protocol::{EventCursor, RetryClass, canonical_sha256};
+use unleash_protocol::{
+    EventCursor, RetryClass, canonical_sha256, worktrees::is_worktree_branch_ref,
+};
 
 fn invalid(message: &'static str) -> StoreError {
     StoreError::InvalidArgument {
@@ -339,13 +343,108 @@ pub(crate) fn validate_manifest(intent: &BrokerIntent) -> Result<(), StoreError>
     Ok(())
 }
 
+#[derive(Deserialize)]
+#[serde(
+    tag = "kind",
+    content = "value",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+enum GitRefResource<'a> {
+    GitRef { repo: &'a str, ref_name: &'a str },
+}
+
+fn git_ref_resource_key(intent: &BrokerIntent) -> Result<String, StoreError> {
+    let resources = intent
+        .manifest
+        .get("resource_refs")
+        .ok_or_else(|| invalid("cible Git absente"))?;
+    let [GitRefResource::GitRef { repo, ref_name }] =
+        <[GitRefResource<'_>; 1]>::deserialize(resources)
+            .map_err(|_| invalid("une ref Git locale exacte est requise"))?;
+    let path = Path::new(repo);
+    if !path.is_absolute()
+        || repo.contains('\0')
+        || path.components().any(|part| part == Component::ParentDir)
+        || path.components().collect::<PathBuf>().as_os_str() != path.as_os_str()
+        || !is_worktree_branch_ref(ref_name)
+        || ref_name.contains(':')
+    {
+        return Err(invalid("dépôt ou ref Git non normalisé"));
+    }
+    // Clé produite pour une ref Git par NormalizedResourceRef::as_sanitized_label.
+    Ok(format!("git:{repo}:{ref_name}"))
+}
+
+fn resolve_control_lease(
+    tx: &Transaction<'_>,
+    daemon: &DaemonStateRow,
+    now: TimestampMs,
+    intent: &BrokerIntent,
+) -> Result<Option<String>, StoreError> {
+    let fence = intent.lineage_fence.fence;
+    let stale = || StoreError::StaleFence {
+        message: "le fence de contrôle ne correspond pas au bail courant de l'action".to_owned(),
+    };
+    if intent.manifest.get("verb").and_then(Value::as_str) != Some("git.update_ref") {
+        if fence != Fence::ZERO {
+            return Err(stale());
+        }
+        return Ok(None);
+    }
+    if intent.manifest.get("effects_class").and_then(Value::as_str) != Some("git_local_write") {
+        return Err(invalid("classe d'effet incorrecte pour la ref Git"));
+    }
+    let key = git_ref_resource_key(intent)?;
+    let authority = daemon.authority_generation.to_string();
+    let owner = intent.action_id.to_string();
+    if fence == Fence::ZERO {
+        let reserved: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM resource_leases
+             WHERE authority_generation=?1 AND resource_kind='git_ref'
+               AND state IN ('held','suspect','reconciling')
+               AND (resource_key=?2 OR (owner_type='action' AND owner_id=?3)))",
+            params![authority, key, owner],
+            |row| row.get(0),
+        )?;
+        if reserved {
+            return Err(stale());
+        }
+        return Ok(None);
+    }
+    // REQ-GIT-005 : dès la deuxième phase, le bail vivant doit aussi être celui engagé sur l'action.
+    let lease_id: Option<String> = tx
+        .query_row(
+            "SELECT l.lease_id FROM resource_leases l
+             JOIN resource_fences f USING (authority_generation, resource_kind, resource_key)
+             LEFT JOIN actions a ON a.action_id=?3
+             WHERE l.authority_generation=?1 AND l.resource_kind='git_ref' AND l.resource_key=?2
+               AND l.owner_type='action' AND l.owner_id=?3 AND l.daemon_epoch=?4
+               AND l.boot_identity=?5 AND l.fence=?6 AND f.last_fence=l.fence
+               AND l.state='held' AND l.expires_at_ms>?7
+               AND (a.action_id IS NULL OR (a.resource_lease_id=l.lease_id AND a.fence=l.fence))",
+            params![
+                authority,
+                key,
+                owner,
+                integer(daemon.daemon_epoch.as_u64())?,
+                daemon.boot_identity,
+                integer(fence.as_u64())?,
+                now.as_i64(),
+            ],
+            |row| row.get(0),
+        )
+        .optional()?;
+    lease_id.map(Some).ok_or_else(stale)
+}
+
 fn validate_live_intent(
     tx: &Transaction<'_>,
     daemon: &DaemonStateRow,
     now: TimestampMs,
     intent: &BrokerIntent,
 ) -> Result<(), StoreError> {
-    validate_live_intent_for_phase(tx, daemon, now, intent, false, None)
+    validate_live_intent_for_phase(tx, daemon, now, intent, false, None).map(|_| ())
 }
 
 fn validate_service_intent(
@@ -367,13 +466,14 @@ fn validate_live_intent_for_phase(
     intent: &BrokerIntent,
     connect_authorized: bool,
     service_launch: Option<&crate::provider_service_launch::ServiceLaunchPhaseAccess>,
-) -> Result<(), StoreError> {
+) -> Result<Option<String>, StoreError> {
     validate_service_intent(tx, intent, service_launch)?;
     crate::backup_requests::validate_backup_intent_tx(tx, daemon, intent)?;
     if !connect_authorized && !crate::provider_probe_connect::validate_intent(tx, intent)? {
         crate::provider_probes::validate_intent(tx, daemon, intent)?;
     }
     crate::terminal_allocations::validate_intent(tx, daemon, now, intent)?;
+    crate::integration_preparation::validate_broker_intent(tx, daemon, now, intent)?;
     if daemon.mode != DaemonMode::Ready {
         return Err(StoreError::RecoveryInProgress(
             "daemon indisponible pour dispatch broker".to_owned(),
@@ -381,12 +481,12 @@ fn validate_live_intent_for_phase(
     }
     if intent.lineage_fence.authority_generation != daemon.authority_generation
         || intent.lineage_fence.epoch != daemon.daemon_epoch
-        || intent.lineage_fence.fence != Fence::new(0)
     {
         return Err(StoreError::StaleFence {
             message: "lignée/epoch/fence de contrôle divergent".to_owned(),
         });
     }
+    let resource_lease_id = resolve_control_lease(tx, daemon, now, intent)?;
     if intent.action_deadline.as_i64() <= now.as_i64() {
         return Err(invalid("deadline broker expirée"));
     }
@@ -455,7 +555,7 @@ fn validate_live_intent_for_phase(
     if valid_cause != 1 {
         return Err(invalid("cause durable broker absente ou non attribuée"));
     }
-    Ok(())
+    Ok(resource_lease_id)
 }
 
 fn policy_snapshot(
@@ -989,7 +1089,7 @@ fn commit_phase_tx_inner(
     let mut transport_completion = None;
     let (state, event_name, extra) = match &request.phase {
         BrokerPhase::Authorizing { .. } => {
-            validate_live_intent_for_phase(
+            let resource_lease_id = validate_live_intent_for_phase(
                 tx,
                 &daemon,
                 now,
@@ -1016,7 +1116,28 @@ fn commit_phase_tx_inner(
                 if request.evaluation.previous_evaluation_id.is_some() {
                     return Err(invalid("prédécesseur inattendu pour première évaluation"));
                 }
-                tx.execute("INSERT INTO actions (action_id,origin_kind,control_principal_id,action_type,payload_hash,policy_revision,authority_generation,daemon_epoch,fence,state,reconcile_strategy,revision,created_at_ms,project_id,scope_key) VALUES (?1,'control_plane',?2,?3,?4,?5,?6,?7,0,'authorizing',?8,?9,?10,?11,?12)",params![action.to_string(),intent.principal_id.as_str(),intent.manifest.get("verb").and_then(Value::as_str),intent.payload_digest.as_prefixed_str(),integer(intent.policy_revision.as_u64())?,daemon.authority_generation.to_string(),integer(daemon.daemon_epoch.as_u64())?,intent.reconcile_strategy.to_string(),integer(revision.as_u64())?,now.as_i64(),intent.project_id.map(|p|p.to_string()),intent.project_id.map_or_else(||"global".to_owned(),|p|p.to_string())]).map_err(StoreError::from_rusqlite)?;
+                tx.execute(
+                    "INSERT INTO actions (action_id,origin_kind,control_principal_id,action_type,
+                     payload_hash,policy_revision,resource_lease_id,authority_generation,daemon_epoch,
+                     fence,state,reconcile_strategy,revision,created_at_ms,project_id,scope_key)
+                     VALUES (?1,'control_plane',?2,?3,?4,?5,?6,?7,?8,?9,'authorizing',?10,?11,?12,?13,?14)",
+                    params![
+                        action.to_string(),
+                        intent.principal_id.as_str(),
+                        intent.manifest.get("verb").and_then(Value::as_str),
+                        intent.payload_digest.as_prefixed_str(),
+                        integer(intent.policy_revision.as_u64())?,
+                        resource_lease_id,
+                        daemon.authority_generation.to_string(),
+                        integer(daemon.daemon_epoch.as_u64())?,
+                        integer(intent.lineage_fence.fence.as_u64())?,
+                        intent.reconcile_strategy.to_string(),
+                        integer(revision.as_u64())?,
+                        now.as_i64(),
+                        intent.project_id.map(|p| p.to_string()),
+                        intent.project_id.map_or_else(|| "global".to_owned(), |p| p.to_string()),
+                    ],
+                )?;
                 tx.execute("INSERT INTO broker_intents (action_id,intent_digest,intent_json,created_at_ms) VALUES (?1,?2,?3,?4)",params![action.to_string(),intent.intent_digest.as_prefixed_str(),serde_json::to_string(&intent)?,now.as_i64()]).map_err(StoreError::from_rusqlite)?;
                 1
             };

@@ -682,6 +682,7 @@ impl UnleashDaemon {
                 ),
             native_scheduler_wake: native_scheduler_wake.clone(),
             store: Arc::clone(&store),
+            worktree_inventories: crate::worktree_inventory::RetainedWorktreeInventories::default(),
             authority_generation: recovery_row.authority_generation,
             daemon_epoch: recovery_row.daemon_epoch,
             daemon_instance_id: recovery_row.daemon_instance_id,

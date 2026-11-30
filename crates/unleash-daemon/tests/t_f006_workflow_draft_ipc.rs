@@ -104,7 +104,7 @@ async fn create_project(client: &mut UnleashClient, project: ProjectId, id: u128
             .unwrap(),
     };
     let receipt = client.send_command(&command).await.unwrap();
-    assert_eq!(receipt.state, ReceiptState::Accepted);
+    assert_eq!(receipt.state, ReceiptState::Completed);
     assert!(
         wait_for_readable_project(client, project, id + 0x100).await,
         "le projet devient lisible"

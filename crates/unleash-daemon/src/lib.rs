@@ -34,11 +34,16 @@ mod broker_journal;
 pub mod config;
 pub mod daemon;
 pub mod diagnostic;
+mod discovery_receipt_service;
 pub mod error;
 pub mod execution_scheduler;
 pub mod executors;
+mod git_inspector;
+#[cfg(test)]
+mod git_ref_adoption;
 pub mod ipc;
 mod managed_workers;
+mod prepare_integration_service;
 mod provider_probe_connect_service;
 mod provider_probe_generation_service;
 mod provider_profile_service;
@@ -56,6 +61,7 @@ mod worker_shutdown_tests;
 mod workflow_run;
 mod workflow_validation_catalogue;
 mod workflow_validation_service;
+pub mod worktree_inventory;
 
 pub use auth::{AuthVerifierPort, AuthenticatedSession, Capability, PeerUidAuthVerifier};
 pub use config::{DaemonConfig, PostCommitAction, PostCommitHook, StorageBackend, StoreOverrides};
@@ -67,6 +73,7 @@ pub use executors::{
 };
 pub use recovery::RecoveryGate;
 pub use subscriptions::SubscriptionHub;
+pub use worktree_inventory::{IntegrationReadiness, integration_readiness};
 
 #[cfg(test)]
 mod start_assignment_attestation_tests;

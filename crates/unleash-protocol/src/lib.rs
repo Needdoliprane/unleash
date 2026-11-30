@@ -17,8 +17,10 @@
 
 pub mod canonical;
 pub mod codec;
+pub mod discovery;
 pub mod envelopes;
 pub mod errors;
+pub mod git_integration;
 pub mod mission_scope;
 pub mod operations;
 pub mod provider_inventory;
@@ -31,11 +33,17 @@ pub mod workflow_draft;
 pub mod workflow_publication;
 pub mod workflow_run;
 pub mod workflow_validation;
+pub mod worktrees;
 
 pub use canonical::{
     canonical_sha256, canonicalize_to_string, canonicalize_to_vec, compute_command_digest_v2,
 };
 pub use codec::{FrameBuffer, MAX_FRAME_BYTES, read_frame, write_frame};
+pub use discovery::{
+    DeclareWorkIntentPayload, DiscoverResourcesPayload, DiscoveryPayloadError,
+    DiscoveryResourceKind, DiscoveryScope, RecordDiscoveryDecisionPayload, RegistryScope,
+    RequiredFreshness, discovery_query_result_ref,
+};
 pub use envelopes::{
     AdminProof, AssignTaskPayload, ClientKind, ClientUploadSegment, CommandEnvelope,
     CommandReceipt, CommandReceiptInspection, DiagnosticHelloResponse, DiagnosticMode,
@@ -43,7 +51,7 @@ pub use envelopes::{
     HelloResponse, LineageStatus, MAX_CLIENT_UPLOAD_BYTES, PROTOCOL_VERSION_V1,
     PROTOCOL_VERSION_V2, ProtocolVersion, QueryEnvelope, QueryResponse,
     READ_ONLY_RECOVERY_CAPABILITY, ReceiptState, Sensitivity, SubscribeEventsFrame,
-    SubscribeEventsRequest,
+    SubscribeEventsRequest, encode_base64_standard,
 };
 pub use errors::{
     ErrorCode, IpcError, ProtocolError, ReasonCode, RetryClass, UnknownReasonCodeError,
@@ -75,4 +83,11 @@ pub use workflow_run::{
 };
 pub use workflow_validation::{
     GetWorkflowValidationPayload, ValidateWorkflowDraftPayload, WorkflowValidationProjection,
+};
+pub use worktrees::{
+    DEFAULT_WORKTREE_PAGE_SIZE, GitObjectFormat, GitObjectId, GitOperation, InventoryCoverage,
+    InventoryCoverageStatus, ListWorktreesPayload, ListWorktreesResult, MAX_WORKTREE_CURSOR_CHARS,
+    MAX_WORKTREE_PAGE_SIZE, OperationBranch, OperationBranchProvenance, ReservedBranchOperation,
+    WorktreeContractViolation, WorktreeDirty, WorktreeItem, WorktreeOwnership, WorktreeQueryError,
+    is_well_formed_cursor, is_worktree_branch_ref,
 };

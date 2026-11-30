@@ -19,10 +19,13 @@ pub mod budgets;
 pub mod commands;
 pub mod config;
 mod daemon_recovery;
+mod discovery;
 pub mod error;
 pub mod events;
 pub mod fs_sync;
 mod initial_context;
+mod integration_candidates;
+mod integration_preparation;
 mod invocation_projection;
 pub mod leases;
 mod mission_scope;
@@ -62,6 +65,7 @@ mod workflow_run_projection;
 mod workflow_run_start;
 mod workflow_validation;
 mod workflow_validation_registry;
+mod worktree_registry;
 pub mod writer;
 
 pub use admission::{
@@ -103,6 +107,9 @@ pub use config::{
     SystemMonotonicClock, SystemUtcClock, WriteCriticality,
 };
 pub use daemon_recovery::{DaemonShutdownPhase, RecoveryProcessRow, RecoveryProcessVerdict};
+pub use discovery::receipt_read::{
+    DiscoveryReceiptArtifact, DiscoveryReceiptBlock, DiscoveryReceiptRead,
+};
 pub use error::StoreError;
 pub use events::{
     AffectedBackupEntry, DeadLetterItem, InboxApplyOutcome, MAX_OUTBOX_AGGREGATE_PARALLELISM,
@@ -110,6 +117,14 @@ pub use events::{
     ReadEventsOutcome, RetentionPurgeReport, RetentionPurgeRequest, RetentionPurgeStatusRecord,
 };
 pub use initial_context::InitialContextPlan;
+pub use integration_candidates::{
+    DirectIntegrationTarget, IntegrationCandidateId, IntegrationCandidateRecord,
+    IntegrationTargetPrecondition, PreparedIntegrationCandidateInput,
+};
+pub use integration_preparation::{
+    CompletedIntegrationPreparation, FastForwardGitEvidence, IntegrationPreparationDraft,
+    IntegrationWorktreeReservation, PREPARE_INTEGRATION_WORKTREE_VERB, PrepareIntegrationOutcome,
+};
 pub use invocation_projection::{InvocationAttemptProjection, InvocationProjection};
 pub use leases::{AcquireLeaseRequest, FenceAssertion, LeaseState, ResourceLeaseRecord};
 pub use mission_scope::PreparedMissionScope;

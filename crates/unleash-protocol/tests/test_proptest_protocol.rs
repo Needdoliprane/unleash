@@ -54,9 +54,9 @@ proptest! {
 
     /// Propriété : Tout ReasonCode survit à l'aller-retour chaîne / JSON.
     #[test]
-    fn prop_reason_code_roundtrip(idx in 0usize..156) {
+    fn prop_reason_code_roundtrip(idx in 0usize..157) {
         let all_reasons = ReasonCode::all_reasons();
-        prop_assert_eq!(all_reasons.len(), 156);
+        prop_assert_eq!(all_reasons.len(), 157);
 
         let reason = all_reasons[idx % all_reasons.len()];
         let s = reason.as_str();

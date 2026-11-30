@@ -9,15 +9,16 @@ use unleash_action_broker::journal::PendingAuthorization;
 use unleash_action_broker::{
     ActionBrokerError, ActionIntent, ActionProvenance, AuthorizationCause, AuthorizationDecision,
     AuthorizationEvaluation, AuthorizationOutcome, BoxFuture, BrokerJournalEntry,
-    BrokerJournalError, BrokerJournalPort, ExecutorKind, ObservationCause, SubjectKind,
+    BrokerJournalError, BrokerJournalPort, EffectsClass, ExecutorKind, NormalizedResourceRef,
+    ObservationCause, SubjectKind,
 };
-use unleash_domain::{ActionId, ActionOrigin, ReceiptId, Revision};
-use unleash_protocol::canonical_sha256;
+use unleash_domain::{ActionId, ActionOrigin, ActionState, Fence, ReceiptId, Revision};
+use unleash_protocol::{ReasonCode, canonical_sha256, worktrees::is_worktree_branch_ref};
 use unleash_store::{
     BrokerActionReceipt, BrokerAuthorizationCause, BrokerAuthorizationDecision,
     BrokerAuthorizationFailure, BrokerAuthorizationOutcome, BrokerCause, BrokerEvaluation,
     BrokerExecutor, BrokerIntent, BrokerObservationCause, BrokerPhase, BrokerPhaseRequest,
-    UnleashStore,
+    PREPARE_INTEGRATION_WORKTREE_VERB, UnleashStore,
 };
 
 type TerminalLaunchObservationSlot =
@@ -343,8 +344,49 @@ pub(crate) fn project(
             reason,
             ..
         } => {
+            let local_git_observation = receipt.output_digest.is_none()
+                && receipt.remote_audit_ref.is_none()
+                && !receipt.remote_audit_unavailable;
+            let local_ref_receipt = local_git_observation
+                && matches!(
+                    source.resource_refs.as_slice(),
+                    [NormalizedResourceRef::GitRef { repo, ref_name }]
+                        if repo.is_absolute() && is_worktree_branch_ref(ref_name)
+                );
+            let local_preparation_receipt = local_git_observation
+                && source.verb == PREPARE_INTEGRATION_WORKTREE_VERB
+                && source.lineage_fence.fence == Fence::ZERO
+                && matches!(
+                    source.resource_refs.as_slice(),
+                    [NormalizedResourceRef::Path(repo), NormalizedResourceRef::Path(worktree)]
+                        if repo.is_absolute() && worktree.is_absolute() && !worktree.starts_with(repo)
+                );
+            let retained_reason = match (source.effects_class, receipt.state, reason.as_deref()) {
+                (EffectsClass::GitLocalWrite, ActionState::OutcomeUnknown, _) => {
+                    if !local_ref_receipt && !local_preparation_receipt {
+                        return Err(BrokerJournalError);
+                    }
+                    // The executor's reason for an unknown result is transient.
+                    None
+                }
+                (EffectsClass::GitLocalWrite, ActionState::ObservedFailure, Some(reason))
+                    if local_ref_receipt
+                        && source.verb == "git.update_ref"
+                        && source.lineage_fence.fence != Fence::ZERO
+                        && reason == ReasonCode::TargetMoved.as_str() =>
+                {
+                    Some(ReasonCode::TargetMoved.as_str().to_owned())
+                }
+                (EffectsClass::GitLocalWrite, ActionState::ObservedFailure, Some(reason))
+                    if local_preparation_receipt
+                        && reason == ReasonCode::PolicyRefused.as_str() =>
+                {
+                    Some(ReasonCode::PolicyRefused.as_str().to_owned())
+                }
+                (_, _, None) => None,
+                _ => return Err(BrokerJournalError),
+            };
             if !matches!(cause, ObservationCause::Execution)
-                || reason.is_some()
                 || receipt.action_id != intent.action_id
                 || receipt.evaluation_id != evaluation.evaluation_id
             {
@@ -356,7 +398,7 @@ pub(crate) fn project(
                 receipt: self::receipt(receipt),
                 observation_revision: *observation_revision,
                 cause: BrokerObservationCause::Execution,
-                reason: None,
+                reason: retained_reason,
             }
         }
     };
@@ -854,6 +896,158 @@ mod tests {
             project_terminal(&renewal).is_err(),
             "a renewal refusal is never projected without a typed proof"
         );
+    }
+
+    #[test]
+    fn git_unknown_projection_checks_target_receipt_and_execution_cause() {
+        let (evaluation, mut intent) = fixture();
+        intent.verb = "git.update_ref".into();
+        intent.effects_class = EffectsClass::GitLocalWrite;
+        let target = NormalizedResourceRef::GitRef {
+            repo: "/synthetic-repository".into(),
+            ref_name: "refs/heads/integration-fixture".into(),
+        };
+        intent.resource_refs = vec![target.clone()];
+        let receipt = unleash_action_broker::ActionReceipt {
+            evaluation_id: evaluation.evaluation_id,
+            action_id: intent.action_id,
+            dispatch_id: unleash_domain::DispatchId::from_u128(100),
+            decision_ref: GuardDecisionRef::new("git-local-decision").unwrap(),
+            state: ActionState::OutcomeUnknown,
+            output_digest: None,
+            enforcement_refs: vec![],
+            remote_audit_ref: None,
+            remote_audit_unavailable: false,
+            observed_at_ms: TimestampMs::new(1234),
+        };
+        let observation = |intent, receipt, cause, reason| BrokerJournalEntry::Observation {
+            evaluation: evaluation.clone(),
+            intent,
+            receipt,
+            observation_revision: Revision::new(1),
+            cause,
+            reason,
+        };
+        let execution = |intent, receipt| {
+            observation(
+                intent,
+                receipt,
+                ObservationCause::Execution,
+                Some("EXECUTOR-TEXT-MUST-NOT-PERSIST".into()),
+            )
+        };
+        let (_, _, phase) = project(&execution(intent.clone(), receipt.clone())).unwrap();
+        let expected = super::receipt(&receipt);
+        assert!(matches!(
+            phase,
+            BrokerPhase::Observation { receipt, reason: None, .. } if receipt == expected
+        ));
+
+        for invalid in [
+            unleash_action_broker::ActionReceipt {
+                state: ActionState::ObservedSuccess,
+                ..receipt.clone()
+            },
+            unleash_action_broker::ActionReceipt {
+                output_digest: Some(intent.payload_digest),
+                ..receipt.clone()
+            },
+            unleash_action_broker::ActionReceipt {
+                remote_audit_ref: Some("synthetic-audit".into()),
+                ..receipt.clone()
+            },
+            unleash_action_broker::ActionReceipt {
+                remote_audit_unavailable: true,
+                ..receipt.clone()
+            },
+        ] {
+            assert!(project(&execution(intent.clone(), invalid)).is_err());
+        }
+        assert!(
+            project(&observation(
+                intent.clone(),
+                receipt.clone(),
+                ObservationCause::Reconciliation { evidence_ref: None },
+                None,
+            ))
+            .is_err()
+        );
+        let mut remote_effect = intent.clone();
+        remote_effect.effects_class = EffectsClass::GitRemote;
+        assert!(project(&execution(remote_effect, receipt.clone())).is_err());
+        for invalid_targets in [
+            vec![NormalizedResourceRef::GitRef {
+                repo: "/synthetic-repository".into(),
+                ref_name: "refs/tags/fixture".into(),
+            }],
+            vec![target.clone(), target],
+        ] {
+            intent.resource_refs = invalid_targets;
+            let entry = observation(
+                intent.clone(),
+                receipt.clone(),
+                ObservationCause::Execution,
+                None,
+            );
+            assert!(project(&entry).is_err());
+        }
+    }
+
+    // T-F010-006 / REQ-GIT-006
+    #[test]
+    fn git_target_moved_requires_the_exact_git_ref_observation() {
+        const TARGET_MOVED: &str = "TARGET_MOVED";
+        let (evaluation, mut intent) = fixture();
+        intent.verb = "git.update_ref".into();
+        intent.effects_class = EffectsClass::GitLocalWrite;
+        intent.lineage_fence.fence = Fence::new(1);
+        intent.resource_refs = vec![NormalizedResourceRef::GitRef {
+            repo: "/synthetic-repository".into(),
+            ref_name: "refs/heads/integration-fixture".into(),
+        }];
+        let receipt = unleash_action_broker::ActionReceipt {
+            evaluation_id: evaluation.evaluation_id,
+            action_id: intent.action_id,
+            dispatch_id: unleash_domain::DispatchId::from_u128(100),
+            decision_ref: GuardDecisionRef::new("git-local-decision").unwrap(),
+            state: ActionState::ObservedFailure,
+            output_digest: None,
+            enforcement_refs: Vec::new(),
+            remote_audit_ref: None,
+            remote_audit_unavailable: false,
+            observed_at_ms: TimestampMs::new(1234),
+        };
+        let observation = |intent, reason: &str| BrokerJournalEntry::Observation {
+            evaluation: evaluation.clone(),
+            intent,
+            receipt: receipt.clone(),
+            observation_revision: Revision::new(1),
+            cause: ObservationCause::Execution,
+            reason: Some(reason.into()),
+        };
+        let (_, _, phase) = project(&observation(intent.clone(), TARGET_MOVED)).unwrap();
+        let BrokerPhase::Observation {
+            receipt: stored,
+            reason,
+            ..
+        } = phase
+        else {
+            panic!("a Git refusal observation is expected");
+        };
+        assert!(
+            stored == super::receipt(&receipt),
+            "the projection must preserve the complete Git refusal receipt"
+        );
+        assert_eq!(reason.as_deref(), Some(TARGET_MOVED));
+
+        assert!(project(&observation(intent.clone(), "free-form Git error")).is_err());
+
+        let mut wrong_verb = intent.clone();
+        wrong_verb.verb = "git.commit".into();
+        assert!(project(&observation(wrong_verb, TARGET_MOVED)).is_err());
+
+        intent.lineage_fence.fence = Fence::ZERO;
+        assert!(project(&observation(intent, TARGET_MOVED)).is_err());
     }
 
     #[test]

@@ -42,10 +42,13 @@ fn load_schema(rel_path: &str) -> Value {
     serde_json::from_str(&content).expect("Schéma JSON valide")
 }
 
+/// Construit le validateur d'un schéma du dossier en inscrivant au registre tous les schémas
+/// qui portent un `$id` : les `$ref` croisés entre documents (d'`ipc-query-response` vers
+/// `discovery-receipt`, par exemple) se résolvent comme dans le contrat, sans inscription manuelle.
 fn validator_for_dossier(schema: &Value) -> jsonschema::Validator {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.claude/schemas");
     let mut paths: Vec<_> = fs::read_dir(&dir)
-        .expect("Lecture du dossier des schémas")
+        .unwrap_or_else(|e| panic!("Impossible de lire le dossier des schémas : {e}"))
         .map(|entry| entry.expect("Entrée du dossier des schémas").path())
         .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("json"))
         .collect();
@@ -57,7 +60,9 @@ fn validator_for_dossier(schema: &Value) -> jsonschema::Validator {
         let document: Value = serde_json::from_str(&content)
             .unwrap_or_else(|error| panic!("Schéma {} invalide: {error}", path.display()));
         if let Some(id) = document["$id"].as_str().map(str::to_owned) {
-            registry = registry.add(id, document).expect("Inscription du schéma");
+            registry = registry
+                .add(id, document)
+                .unwrap_or_else(|e| panic!("Schéma {} non enregistrable : {e}", path.display()));
         }
     }
     let registry = registry.prepare().expect("Registre des schémas");
@@ -65,7 +70,7 @@ fn validator_for_dossier(schema: &Value) -> jsonschema::Validator {
         .should_validate_formats(true)
         .with_registry(&registry)
         .build(schema)
-        .expect("Validateur du dossier")
+        .unwrap_or_else(|e| panic!("Validateur du dossier : {e}"))
 }
 
 fn build_validator(rel_path: &str) -> jsonschema::Validator {
@@ -1078,6 +1083,8 @@ fn test_validate_ipc_hello_schema() {
 #[test]
 fn test_validate_ipc_subscribe_events_schema() {
     let schema = load_schema("ipc-subscribe-events.schema.json");
+
+    // Le registre du dossier lie event.schema.json sous son URN.
     let validator = validator_for_dossier(&schema);
 
     let stream_id = StreamId::from_uuid(uuid::uuid!("00000000-0000-4000-8000-000000000006"));

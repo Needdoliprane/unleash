@@ -1786,12 +1786,22 @@ impl UnleashStore {
         &self,
         req: PrepareObjectRequest,
     ) -> Result<PreparedObjectHandle, StoreError> {
+        self.prepare_object_with_guard(req, |_| Ok(()))
+    }
+
+    /// Évalue la garde dans la même transaction d'écriture que le pin.
+    pub(crate) fn prepare_object_with_guard(
+        &self,
+        req: PrepareObjectRequest,
+        guard: impl FnOnce(&DaemonStateRow) -> Result<(), StoreError> + Send + 'static,
+    ) -> Result<PreparedObjectHandle, StoreError> {
         let cfg = self.config.clone();
         let handle = self.writer.submit_immediate_blocking(
             WriteCriticality::Normal,
             false,
             move |tx, now_ms| {
                 let d = read_daemon_state_tx(tx)?;
+                guard(&d)?;
                 tx_prepare_object(tx, &cfg, d.authority_generation, now_ms, &req)
             },
         )?;
@@ -2426,6 +2436,23 @@ impl UnleashStore {
         project_id: ProjectId,
     ) -> Result<SnapshotProjection<ProjectRecord>, StoreError> {
         self.project_snapshot(|conn| get_project_conn(conn, project_id))
+    }
+
+    /// Lit un projet et les chemins des worktrees qu'Unleash y a alloués pour un dépôt, dans la
+    /// même transaction lectrice.
+    ///
+    /// # Errors
+    /// Retourne [`StoreError::NotFound`] si le projet est absent, ou une erreur de lecture.
+    pub fn project_worktree_registry(
+        &self,
+        project_id: ProjectId,
+        repo_id: &str,
+    ) -> Result<SnapshotProjection<(ProjectRecord, Vec<String>)>, StoreError> {
+        self.project_snapshot(|conn| {
+            let project = get_project_conn(conn, project_id)?;
+            let managed = crate::worktree_registry::managed_paths_conn(conn, project_id, repo_id)?;
+            Ok((project, managed))
+        })
     }
 
     /// Lit un agent et le watermark de la même transaction lectrice.

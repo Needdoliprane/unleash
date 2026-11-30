@@ -336,14 +336,15 @@ async fn read_pinned_run_from_tui(
         "{update:?}"
     );
     apply_backend_update(&mut state, update);
+
     let update = next_tui_update(&mut updates, "Lineage").await;
     let BackendUpdate::Lineage {
         authority_generation,
     } = &update
     else {
-        panic!("TUI Hello must announce the authority generation: {update:?}");
+        panic!("TUI Hello must announce its authority generation: {update:?}");
     };
-    assert_eq!(*authority_generation, expected_generation);
+    assert_eq!(*authority_generation, expected_generation, "TUI Lineage");
     apply_backend_update(&mut state, update);
     handle_terminal_event(&mut state, key(KeyCode::Char('5')), Some(&commands));
 

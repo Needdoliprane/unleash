@@ -54,7 +54,10 @@ impl<'a> CreateProject<'a> {
             || envelope.aggregate_id != project_id.as_uuid()
             || envelope.project_id.is_some_and(|id| id != *project_id)
             || request.target_aggregate != AggregateKind::Project
-            || request.receipt_state != ReceiptState::Accepted
+            || !matches!(
+                request.receipt_state,
+                ReceiptState::Accepted | ReceiptState::Completed
+            )
             || request.operation_id.is_some()
             || request.result_ref.is_some()
             || request.fence_assertion.is_some()
@@ -182,7 +185,7 @@ async fn create_project(
         aggregate_id: project.project_id.as_uuid(),
         new_revision: Revision::new(1),
         operation_id: None,
-        state: ReceiptState::Accepted,
+        state: request.receipt_state,
         event_cursor: EventCursor::new(state.cursor.stream_id, sequence),
         result_ref: None,
     };

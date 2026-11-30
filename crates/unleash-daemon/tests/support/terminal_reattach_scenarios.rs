@@ -569,9 +569,14 @@ impl LiveFixture {
                 json!({}),
             ),
         ] {
+            let expected_state = if request.command_type == "CreateProject" {
+                ReceiptState::Completed
+            } else {
+                ReceiptState::Accepted
+            };
             assert_eq!(
                 fixture.client.send_command(&request).await.unwrap().state,
-                ReceiptState::Accepted
+                expected_state
             );
         }
         if configured {

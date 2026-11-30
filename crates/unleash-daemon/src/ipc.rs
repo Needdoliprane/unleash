@@ -194,6 +194,7 @@ pub(crate) struct DaemonRuntimeState {
         crate::provider_service_evaluation::ManagedProviderServiceHosts,
     pub(crate) native_scheduler_wake: Option<Arc<Notify>>,
     pub(crate) store: Arc<UnleashStore>,
+    pub(crate) worktree_inventories: crate::worktree_inventory::RetainedWorktreeInventories,
     pub(crate) authority_generation: AuthorityGeneration,
     pub(crate) daemon_epoch: DaemonEpoch,
     pub(crate) daemon_instance_id: DaemonInstanceId,
@@ -668,6 +669,12 @@ async fn dispatch_query(
         "GetHealth" => query_health(state, query.request_id).await,
         "GetStateSnapshot" => query_state_snapshot(state, session, query).await,
         "GetCommandReceipt" => query_command_receipt(state, session, query).await,
+        "GetDiscoveryReceipt" => {
+            crate::discovery_receipt_service::get(Arc::clone(&state.store), session, query).await
+        }
+        "ReadArtifact" => {
+            crate::discovery_receipt_service::read(Arc::clone(&state.store), session, query).await
+        }
         "GetAgent" => query_agent(state, session, query).await,
         "GetInvocation" => query_invocation(state, session, query).await,
         "GetRun" => query_workflow_run(state, session, query).await,
@@ -694,6 +701,7 @@ async fn dispatch_query(
         }
         "ListProjects" | "GetProject" | "ReadSettings" | "ReadPolicySummary"
         | "ReadGuardHealth" | "InspectRecovery" => query_m1_projection(state, session, query).await,
+        "ListWorktrees" => crate::worktree_inventory::query(state, session, query).await,
         other => Err(IpcError::new(
             ErrorCode::InvalidArgument,
             None,
@@ -1397,6 +1405,54 @@ where
     Ok(Some(reference))
 }
 
+const DISCOVERY_QUERY_PREFIX: &str = "discovery-query:";
+
+async fn query_discovery_page(
+    state: &Arc<DaemonRuntimeState>,
+    session: &AuthenticatedSession,
+    request_id: unleash_domain::RequestId,
+    project_id: Option<ProjectId>,
+    command: CommandId,
+    reference: &str,
+) -> Result<QueryResponse, IpcError> {
+    let invalid = || {
+        IpcError::new(
+            ErrorCode::InvalidArgument,
+            None,
+            "La page de découverte requiert son projet et sa référence exacte",
+            RetryClass::Never,
+        )
+        .with_command_id(command)
+    };
+    let project = project_id
+        .filter(|project| !project.as_uuid().is_nil())
+        .ok_or_else(invalid)?;
+    let query_id = reference
+        .strip_prefix(DISCOVERY_QUERY_PREFIX)
+        .and_then(|suffix| Uuid::parse_str(suffix).ok())
+        .filter(|id| !id.is_nil() && unleash_protocol::discovery_query_result_ref(*id) == reference)
+        .ok_or_else(invalid)?;
+
+    let store = Arc::clone(&state.store);
+    let actor = session.actor_id.clone();
+    let snapshot = tokio::task::spawn_blocking(move || {
+        store.inspect_discovery_query_result(&actor, command, query_id, project)
+    })
+    .await
+    .map_err(|_| {
+        internal_ipc_error(
+            "Lecture de la page de découverte interrompue",
+            Some(command),
+        )
+    })?
+    .map_err(|error| store_error_to_ipc_error(&error, Some(command)))?;
+    Ok(QueryResponse {
+        request_id,
+        watermark: Some(snapshot.cursor),
+        result: snapshot.value,
+    })
+}
+
 async fn query_terminal_acquisition_result(
     state: &Arc<DaemonRuntimeState>,
     session: &AuthenticatedSession,
@@ -1434,23 +1490,28 @@ async fn query_terminal_acquisition_result(
 fn parse_receipt_query(
     session: &AuthenticatedSession,
     payload: Map<String, Value>,
-) -> Result<ReceiptQueryPayload, IpcError> {
+) -> Result<(ReceiptQueryPayload, bool), IpcError> {
+    let discovery = payload
+        .get("result_ref")
+        .and_then(Value::as_str)
+        .is_some_and(|reference| reference.starts_with(DISCOVERY_QUERY_PREFIX));
     // Le project_id de la requête est déclaré par le client, pas la provenance du reçu.
-    // Sans provenance vérifiée par le Store, refuser aussi les reçus historiques.
-    if session.allowed_projects.is_some() {
+    // Seule la lecture de découverte vérifie ici cette provenance et la portée du projet.
+    if session.allowed_projects.is_some() && !discovery {
         return Err(IpcError::from_reason(
             ReasonCode::AccessDenied,
             "Provenance du reçu non vérifiée pour cette portée",
         ));
     }
-    serde_json::from_value(Value::Object(payload)).map_err(|_| {
+    let parsed = serde_json::from_value(Value::Object(payload)).map_err(|_| {
         IpcError::new(
             ErrorCode::InvalidArgument,
             None,
             "Payload GetCommandReceipt invalide",
             RetryClass::Never,
         )
-    })
+    })?;
+    Ok((parsed, discovery))
 }
 
 async fn query_command_receipt(
@@ -1458,9 +1519,20 @@ async fn query_command_receipt(
     session: &AuthenticatedSession,
     query: QueryEnvelope,
 ) -> Result<QueryResponse, IpcError> {
-    let payload = parse_receipt_query(session, query.payload)?;
+    let (payload, discovery) = parse_receipt_query(session, query.payload)?;
     let cmd_id = payload.command_id;
     if let Some(reference) = payload.result_ref {
+        if discovery {
+            return query_discovery_page(
+                state,
+                session,
+                query.request_id,
+                query.project_id,
+                cmd_id,
+                &reference,
+            )
+            .await;
+        }
         if reference.starts_with(
             unleash_store::terminal_allocations::terminal_release_history::TERMINAL_RELEASE_HISTORY_PREFIX
         ) {
@@ -1494,6 +1566,15 @@ async fn query_command_receipt(
         )
         .await;
     }
+    query_receipt_body(state, session, query.request_id, cmd_id).await
+}
+
+async fn query_receipt_body(
+    state: &Arc<DaemonRuntimeState>,
+    session: &AuthenticatedSession,
+    request_id: unleash_domain::RequestId,
+    cmd_id: CommandId,
+) -> Result<QueryResponse, IpcError> {
     let store = Arc::clone(&state.store);
     let actor_id = session.actor_id.clone();
 
@@ -1505,7 +1586,7 @@ async fn query_command_receipt(
             })?
             .map_err(|e| store_error_to_ipc_error(&e, Some(cmd_id)))?;
 
-    receipt_inspection_response(query.request_id, cmd_id, outcome)
+    receipt_inspection_response(request_id, cmd_id, outcome)
 }
 
 fn receipt_inspection_response(
@@ -1684,6 +1765,22 @@ async fn handle_command_frame(
                 return false;
             }
         }
+    } else if cmd.command_type == "RecordDiscoveryDecision" {
+        match commit_discovery_decision(Arc::clone(&state.store), session, cmd.clone()).await {
+            Ok(outcome) => (outcome, 1, None, None),
+            Err(ipc) => {
+                let _ = write_json_frame_timeout(stream, &ipc, RESPONSE_WRITE_TIMEOUT).await;
+                return false;
+            }
+        }
+    } else if cmd.command_type == "PrepareIntegration" {
+        match crate::prepare_integration_service::commit(state, session, cmd.clone()).await {
+            Ok(outcome) => (outcome, 1, None, None),
+            Err(ipc) => {
+                let _ = write_json_frame_timeout(stream, &ipc, RESPONSE_WRITE_TIMEOUT).await;
+                return false;
+            }
+        }
     } else if is_provider_profile_command(&cmd) {
         let committed = if cmd.command_type == "SetProviderProfile" {
             crate::provider_profile_service::commit(
@@ -1725,6 +1822,7 @@ async fn handle_command_frame(
         if matches!(
             prepared.req.mutation,
             CommandMutation::CreateMission { .. }
+                | CommandMutation::DeclareWorkIntent(_)
                 | CommandMutation::RequestBackup { .. }
                 | CommandMutation::PrepareTerminalAllocation { .. }
                 | CommandMutation::PrepareTerminalControl { .. }
@@ -2239,6 +2337,8 @@ async fn prepare_command_request(
     match cmd.command_type.as_str() {
         "CreateProject" => prepare_create_project(session, cmd),
         "CreateWorkflowDraft" | "SaveWorkflowDraft" => prepare_manual_workflow_draft(session, cmd),
+        "DeclareWorkIntent" => prepare_declare_work_intent(session, cmd),
+        "DiscoverResources" => prepare_discover_resources(session, cmd),
         "ReviseProject" => prepare_revise_project(session, cmd),
         "PurgeHistory" => prepare_purge_history(session, cmd),
         "RequestBackup" => prepare_request_backup(session, cmd),
@@ -2963,7 +3063,7 @@ fn prepare_create_project(
             envelope: cmd,
             target_aggregate: AggregateKind::Project,
             operation_id: None,
-            receipt_state: ReceiptState::Accepted,
+            receipt_state: ReceiptState::Completed,
             result_ref: None,
             retention_days_override: None,
             fence_assertion: None,
@@ -3063,6 +3163,124 @@ fn prepare_manual_workflow_draft(
             retention_days_override: None,
             fence_assertion: None,
             mutation,
+            events: Vec::new(),
+            capacity_reservations: Vec::new(),
+            budget_reservations: Vec::new(),
+        },
+        stop_reason: None,
+        stop_drain_timeout: None,
+    })
+}
+
+fn prepare_declare_work_intent(
+    session: &AuthenticatedSession,
+    cmd: CommandEnvelope,
+) -> Result<PreparedCommand, IpcError> {
+    let command_id = cmd.command_id;
+    let invalid = || {
+        IpcError::new(
+            ErrorCode::InvalidArgument,
+            None,
+            "DeclareWorkIntent requiert un projet, un agrégat et une proposition valides",
+            RetryClass::Never,
+        )
+        .with_command_id(command_id)
+    };
+    if cmd
+        .project_id
+        .is_none_or(|project| project.as_uuid().is_nil())
+        || cmd.aggregate_id.is_nil()
+    {
+        return Err(invalid());
+    }
+    let payload: unleash_protocol::DeclareWorkIntentPayload =
+        serde_json::from_value(Value::Object(cmd.payload.clone())).map_err(|_| invalid())?;
+    Ok(PreparedCommand {
+        req: CommitCommandRequest {
+            actor_id: session.actor_id.clone(),
+            envelope: cmd,
+            target_aggregate: AggregateKind::DiscoveryIntent,
+            operation_id: None,
+            receipt_state: ReceiptState::Completed,
+            result_ref: None,
+            retention_days_override: None,
+            fence_assertion: None,
+            mutation: CommandMutation::DeclareWorkIntent(Box::new(payload)),
+            events: Vec::new(),
+            capacity_reservations: Vec::new(),
+            budget_reservations: Vec::new(),
+        },
+        stop_reason: None,
+        stop_drain_timeout: None,
+    })
+}
+
+async fn commit_discovery_decision(
+    store: Arc<UnleashStore>,
+    session: &AuthenticatedSession,
+    command: CommandEnvelope,
+) -> Result<CommitOutcome, IpcError> {
+    let command_id = command.command_id;
+    let actor = session.actor_id.clone();
+    tokio::task::spawn_blocking(move || store.record_discovery_decision(command, actor))
+        .await
+        .map_err(|_| {
+            IpcError::new(
+                ErrorCode::InternalFailure,
+                None,
+                "Engagement interrompu, inspecter le reçu de décision de découverte",
+                RetryClass::AfterReconciliation,
+            )
+            .with_command_id(command_id)
+        })?
+        .map_err(|error| store_error_to_ipc_error(&error, Some(command_id)))
+}
+
+fn prepare_discover_resources(
+    session: &AuthenticatedSession,
+    cmd: CommandEnvelope,
+) -> Result<PreparedCommand, IpcError> {
+    let command_id = cmd.command_id;
+    let invalid = || {
+        IpcError::new(
+            ErrorCode::InvalidArgument,
+            None,
+            "DiscoverResources requiert un agrégat distinct et la portée du projet de la commande",
+            RetryClass::Never,
+        )
+        .with_command_id(command_id)
+    };
+    let payload: unleash_protocol::DiscoverResourcesPayload =
+        serde_json::from_value(Value::Object(cmd.payload.clone())).map_err(|_| invalid())?;
+    if cmd.project_id != Some(payload.scope.project_id)
+        || cmd.aggregate_id.is_nil()
+        || cmd.aggregate_id == payload.intent_id
+    {
+        return Err(invalid());
+    }
+    // Aucune collecte n'est conservée pour servir une page suivante : un curseur bien formé, dont
+    // la forme est garantie par la charge utile fermée, désigne une collecte qui n'est plus
+    // servie (REQ-KNOW-005, interfaces.md « DiscoverResources »). Le refus précède tout
+    // engagement et la reprise passe par une nouvelle première page.
+    if payload.opaque_cursor.is_some() {
+        return Err(IpcError::from_reason(
+            ReasonCode::DiscoveryCursorExpired,
+            "La collecte du curseur de découverte n'est plus servie",
+        )
+        .with_command_id(command_id));
+    }
+    let result_ref = unleash_protocol::discovery_query_result_ref(cmd.aggregate_id);
+    Ok(PreparedCommand {
+        req: CommitCommandRequest {
+            actor_id: session.actor_id.clone(),
+            envelope: cmd,
+            target_aggregate: AggregateKind::DiscoveryQuery,
+            operation_id: None,
+            receipt_state: ReceiptState::Completed,
+            result_ref: Some(result_ref),
+            retention_days_override: None,
+            fence_assertion: None,
+            mutation: CommandMutation::DiscoverResources(Box::new(payload)),
             events: Vec::new(),
             capacity_reservations: Vec::new(),
             budget_reservations: Vec::new(),

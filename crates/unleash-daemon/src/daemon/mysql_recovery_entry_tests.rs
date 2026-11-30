@@ -172,7 +172,7 @@ async fn t_f002_mysql_daemon_rejects_parallel_writer_and_allows_successor() {
         RequestId::from_u128(0xf002_1403),
     );
     let original_receipt = writer.send_command(&command).await.unwrap();
-    assert_eq!(original_receipt.state, ReceiptState::Accepted);
+    assert_eq!(original_receipt.state, ReceiptState::Completed);
     drop(writer);
     let report = first.shutdown_graceful("writer succession").await.unwrap();
     assert_eq!(report.outcome, StopOutcome::Complete);
@@ -299,7 +299,7 @@ async fn assert_recovered_project(
     assert_eq!(receipt.command_id, command.command_id);
     assert_eq!(receipt.aggregate_id, project.as_uuid());
     assert_eq!(receipt.new_revision, Revision::new(1));
-    assert_eq!(receipt.state, ReceiptState::Accepted);
+    assert_eq!(receipt.state, ReceiptState::Completed);
     assert_eq!(receipt.event_cursor.stream_id, client.hello().stream_id);
 
     let snapshot = client

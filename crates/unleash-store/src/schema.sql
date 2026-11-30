@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: Apache-2.0
--- Schéma SQLite courant (REQ-PERSIST-005) : union des catalogues des lignées M2 et M3.
--- Le catalogue de la lignée M2 y est entier ; `backup_requests` accepte ses deux motifs
--- de blocage supplémentaires et `workflow_versions` porte `publication_project_id`.
+-- Schéma SQLite courant (REQ-PERSIST-005) : union des catalogues des lignées M2, M3 et M4.
+-- Inclut `backup_requests` (5 motifs de blocage), `workflow_versions.publication_project_id`,
+-- les tables de découverte F009 ainsi que `integration_candidates` et `integration_preparations` (F010).
 
 CREATE TABLE action_dispatches (
     dispatch_id TEXT PRIMARY KEY,
@@ -766,6 +766,19 @@ CREATE TABLE projects (
     created_at_ms INTEGER NOT NULL
 , description TEXT NOT NULL DEFAULT '', primary_root_path TEXT, sources_json TEXT NOT NULL DEFAULT '[]', repositories_json TEXT NOT NULL DEFAULT '[]', settings_json TEXT NOT NULL DEFAULT '{}', updated_at_ms INTEGER NOT NULL DEFAULT 0) STRICT;
 
+CREATE TABLE integration_candidates (
+    candidate_id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(project_id),
+    project_revision INTEGER NOT NULL CHECK (project_revision >= 0),
+    revision INTEGER NOT NULL CHECK (revision >= 0),
+    repo_id TEXT NOT NULL CHECK (length(repo_id) > 0),
+    repository_root_path TEXT NOT NULL CHECK (length(repository_root_path) > 0),
+    target_ref TEXT NOT NULL CHECK (length(target_ref) > 0),
+    git_profile_digest TEXT NOT NULL CHECK (length(git_profile_digest) > 0),
+    old_oid_json TEXT CHECK (old_oid_json IS NULL OR json_type(old_oid_json) = 'object'),
+    source_oid_json TEXT NOT NULL CHECK (json_type(source_oid_json) = 'object'),
+    new_oid_json TEXT NOT NULL CHECK (json_type(new_oid_json) = 'object')
+) STRICT;
 CREATE TABLE provider_probe_contexts (
     probe_id TEXT PRIMARY KEY REFERENCES provider_probes(probe_id),
     receipt_id TEXT NOT NULL UNIQUE REFERENCES command_receipts(receipt_id) DEFERRABLE INITIALLY DEFERRED,
@@ -1588,6 +1601,16 @@ CREATE TABLE worktrees (
     created_at_ms INTEGER NOT NULL
 ) STRICT;
 
+CREATE TABLE integration_preparations (
+    attempt_id TEXT PRIMARY KEY,
+    actor_id TEXT NOT NULL,
+    command_id TEXT NOT NULL,
+    action_id TEXT NOT NULL UNIQUE,
+    worktree_id TEXT NOT NULL UNIQUE REFERENCES worktrees(worktree_id),
+    reservation_json TEXT NOT NULL CHECK (json_type(reservation_json) = 'object'),
+    observation_json TEXT CHECK (observation_json IS NULL OR json_type(observation_json) = 'object'),
+    UNIQUE (actor_id, command_id)
+) STRICT;
 CREATE UNIQUE INDEX configured_provider_profile_receipt ON provider_profiles(receipt_id) WHERE receipt_id IS NOT NULL;
 
 CREATE UNIQUE INDEX configured_provider_profile_version ON provider_profiles(profile_id,profile_version) WHERE profile_id IS NOT NULL;

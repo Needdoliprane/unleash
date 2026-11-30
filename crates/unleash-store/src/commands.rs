@@ -12,8 +12,8 @@ use unleash_domain::{
     StreamId, TimestampMs,
 };
 use unleash_protocol::{
-    CommandEnvelope, CommandReceipt, CommandReceiptInspection, EventCausationKind, ReceiptState,
-    Sensitivity,
+    CommandEnvelope, CommandReceipt, CommandReceiptInspection, DeclareWorkIntentPayload,
+    DiscoverResourcesPayload, EventCausationKind, ReceiptState, Sensitivity,
 };
 use uuid::Uuid;
 
@@ -96,6 +96,14 @@ pub enum AggregateKind {
     WorkflowValidationReport,
     /// Version immuable publiée d'un workflow.
     WorkflowVersion,
+    /// Intention de travail déclarée avant une découverte (`work_intents`).
+    DiscoveryIntent,
+    /// Observation durable de la recherche (`discovery_queries`).
+    DiscoveryQuery,
+    /// Reçu de décision de découverte.
+    DiscoveryReceipt,
+    /// Essai de préparation d'un candidat Git.
+    IntegrationAttempt,
 }
 
 impl AggregateKind {
@@ -131,6 +139,10 @@ impl AggregateKind {
             Self::WorkflowDraft => "workflow_draft",
             Self::WorkflowValidationReport => "workflow_validation_report",
             Self::WorkflowVersion => "workflow_version",
+            Self::DiscoveryIntent => "discovery_intent",
+            Self::DiscoveryQuery => "discovery_query",
+            Self::DiscoveryReceipt => "discovery_receipt",
+            Self::IntegrationAttempt => "integration_attempt",
         }
     }
 }
@@ -719,6 +731,14 @@ pub enum CommandMutation {
         /// Paramètres et portée de la purge.
         request: RetentionPurgeRequest,
     },
+    /// Déclare une intention de travail avec son reçu (F009).
+    DeclareWorkIntent(Box<DeclareWorkIntentPayload>),
+    /// Observe et conserve une page de découverte pour une intention déclarée.
+    DiscoverResources(Box<DiscoverResourcesPayload>),
+    /// Engagement d'une décision et de ses octets préparés par le Store.
+    RecordDiscoveryDecision(Box<crate::discovery::decision::PreparedDiscoveryDecision>),
+    /// Candidat immuable après observation de la préparation Git réservée.
+    CompleteIntegrationPreparation(Box<crate::CompletedIntegrationPreparation>),
 }
 
 /// Événement à journaliser dans la même transaction que la mutation.
@@ -1000,6 +1020,29 @@ impl CommandReplayRow {
     }
 }
 
+pub(crate) fn ensure_command_lineage(
+    daemon: &DaemonStateRow,
+    envelope: &CommandEnvelope,
+) -> Result<(), StoreError> {
+    if envelope.authority_generation != daemon.authority_generation {
+        return Err(StoreError::StaleAuthorityGeneration {
+            expected: daemon.authority_generation,
+            actual: envelope.authority_generation,
+            command_id: Some(envelope.command_id),
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn ensure_command_write_mode(daemon: &DaemonStateRow) -> Result<(), StoreError> {
+    if daemon.mode == DaemonMode::ReadOnlyRecovery {
+        return Err(StoreError::RecoveryInProgress(
+            "daemon en mode read_only_recovery".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 /// Classificateur unique de rejeu : contrôle d'autorité avant lookup et digest wire.
 /// Une clé F012 historique reste occupée et produit un conflit, jamais un miss ou
 /// un reçu réactivé. Les autres ports gardent leurs préconditions métier existantes.
@@ -1010,19 +1053,14 @@ pub(crate) fn classify_command_replay(
     envelope: &CommandEnvelope,
     digest: Sha256Digest,
 ) -> Result<Option<CommandReceipt>, StoreError> {
-    if envelope.authority_generation != daemon.authority_generation {
-        return Err(StoreError::StaleAuthorityGeneration {
-            expected: daemon.authority_generation,
-            actual: envelope.authority_generation,
-            command_id: Some(envelope.command_id),
-        });
-    }
+    ensure_command_lineage(daemon, envelope)?;
     let existing = conn.query_row(
         "SELECT receipt_id,command_digest,response_state,response_json,authority_generation FROM command_receipts WHERE actor_id=?1 AND command_id=?2",
         rusqlite::params![actor.as_str(),envelope.command_id.to_string()],
         CommandReplayRow::read,
     ).optional()?;
     let Some(row) = existing else {
+        crate::integration_preparation::require_unreserved_command_key(conn, actor, envelope)?;
         return Ok(None);
     };
     let lineage_bound = matches!(
@@ -1036,6 +1074,8 @@ pub(crate) fn classify_command_replay(
             | crate::task_assignment::COMMAND
             | crate::workflow_validation::COMMAND
             | crate::workflow_publication::COMMAND
+            | crate::discovery::decision::COMMAND
+            | crate::integration_preparation::COMMAND
     ) || (envelope.command_type == "AcquireTerminal"
         && envelope.payload.contains_key("terminal_id"))
         || (envelope.command_type == crate::agent_creation::COMMAND
@@ -1076,13 +1116,7 @@ pub(crate) fn tx_commit_command(
     let daemon = read_daemon_state_tx(tx)?;
 
     // Étape 1 : Contrôler `authority_generation` AVANT tout lookup de reçu (REQ-PERSIST-004)
-    if req.envelope.authority_generation != daemon.authority_generation {
-        return Err(StoreError::StaleAuthorityGeneration {
-            expected: daemon.authority_generation,
-            actual: req.envelope.authority_generation,
-            command_id: Some(req.envelope.command_id),
-        });
-    }
+    ensure_command_lineage(&daemon, &req.envelope)?;
     crate::backup_requests::validate_request_backup_envelope(req)?;
     let local_validation = crate::provider_profile_validation::validate_identity(req)?;
     let connect = crate::provider_probe_connect::validate_identity(req)?;
@@ -1100,7 +1134,11 @@ pub(crate) fn tx_commit_command(
     crate::workflow_draft::validate_identity(req)?;
     crate::workflow_validation::validate_identity(req)?;
     crate::workflow_publication::validate_identity(req)?;
+    crate::discovery::validate_identity(req)?;
+    crate::discovery::query::validate_identity(req)?;
+    crate::discovery::decision::validate_identity(req)?;
     crate::mission_scope::validate_identity(req)?;
+    crate::integration_preparation::validate_command(req)?;
     crate::terminal_allocations::validate_command(tx, req)?;
 
     // Étape 2 : Rechercher `(actor_id, command_id)` dans `command_receipts`
@@ -1129,10 +1167,8 @@ pub(crate) fn tx_commit_command(
             | CommandMutation::RevokeSubject { .. }
             | CommandMutation::PurgeHistory { .. }
     );
-    if daemon.mode == DaemonMode::ReadOnlyRecovery && !allowed_in_ro_recovery {
-        return Err(StoreError::RecoveryInProgress(
-            "daemon en mode read_only_recovery".to_owned(),
-        ));
+    if !allowed_in_ro_recovery {
+        ensure_command_write_mode(&daemon)?;
     }
 
     // Étape 3 : Vérifier fence, expected_revision et appliquer la décision pure
@@ -1145,7 +1181,10 @@ pub(crate) fn tx_commit_command(
         )?;
     }
 
-    let receipt_id = ReceiptId::from_uuid(config.id_generator.new_uuid());
+    let receipt_id = match &req.mutation {
+        CommandMutation::RecordDiscoveryDecision(prepared) => prepared.command_receipt_id(),
+        _ => ReceiptId::from_uuid(config.id_generator.new_uuid()),
+    };
     let receipt_id_str = receipt_id.to_string();
     let expected_rev = req.envelope.expected_revision;
     let mut generated_events = Vec::new();
@@ -1602,7 +1641,7 @@ pub(crate) fn insert_agent_and_session(
 }
 
 pub(crate) fn ensure_scope_not_frozen_tx(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     project_id: Option<ProjectId>,
     scope_key: Option<&str>,
     run_id: Option<RunId>,
@@ -1832,6 +1871,42 @@ fn apply_command_mutation(
 ) -> Result<Revision, StoreError> {
     let exp_i64 = i64::try_from(expected_rev.as_u64()).unwrap_or(0);
     match mutation {
+        CommandMutation::CompleteIntegrationPreparation(prepared) => {
+            let event =
+                crate::integration_preparation::commit_tx(tx, config, daemon, now_ms, prepared)?;
+            let revision = event.aggregate_revision;
+            generated_events.push(event);
+            Ok(revision)
+        }
+        CommandMutation::DeclareWorkIntent(payload) => {
+            let event = crate::discovery::declare_intent_tx(
+                tx, daemon, now_ms, receipt_id, envelope, actor_id, payload,
+            )?;
+            let revision = event.aggregate_revision;
+            generated_events.push(event);
+            Ok(revision)
+        }
+        CommandMutation::DiscoverResources(payload) => {
+            let event = crate::discovery::query::commit_tx(
+                tx, daemon, now_ms, receipt_id, envelope, actor_id, payload,
+            )?;
+            let revision = event.aggregate_revision;
+            generated_events.push(event);
+            Ok(revision)
+        }
+        CommandMutation::RecordDiscoveryDecision(prepared) => {
+            let event = crate::discovery::decision::commit_tx(
+                tx,
+                (config, daemon, now_ms),
+                receipt_id,
+                envelope,
+                actor_id,
+                prepared,
+            )?;
+            let revision = event.aggregate_revision;
+            generated_events.push(event);
+            Ok(revision)
+        }
         CommandMutation::AttestHistoricalTerminalRelease { caller, proof } => {
             use crate::terminal_allocations::terminal_release_history::route::{
                 self, HistoryCommand,

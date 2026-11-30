@@ -230,11 +230,23 @@ pub fn authorize_command(
         | "RequestBackup"
         | "SetProviderProfile"
         | "TestProviderProfile" => Capability::Administer,
-        "AssignMission" | "AssignTask" | "CreateAgent" | "CreateRun" | "StartRun"
-        | "PauseMission" | "ResumeMission" | "CancelMission" | "AcquireTerminal"
-        | "SendTerminalInput" | "ResizeTerminal" | "ReleaseTerminal" | "ReconcileProcess" => {
-            Capability::ManageMissions
-        }
+        "AssignMission"
+        | "AssignTask"
+        | "CreateAgent"
+        | "CreateRun"
+        | "StartRun"
+        | "DeclareWorkIntent"
+        | "DiscoverResources"
+        | "RecordDiscoveryDecision"
+        | "PrepareIntegration"
+        | "PauseMission"
+        | "ResumeMission"
+        | "CancelMission"
+        | "AcquireTerminal"
+        | "SendTerminalInput"
+        | "ResizeTerminal"
+        | "ReleaseTerminal"
+        | "ReconcileProcess" => Capability::ManageMissions,
         "StopDaemon" => Capability::StopDaemon,
         "RecordClaim" | "RecordObservation" | "RecordJudgment" => Capability::WorkerReport,
         _ => {
@@ -296,6 +308,8 @@ pub fn authorize_query(
         "GetHealth"
         | "GetStateSnapshot"
         | "GetCommandReceipt"
+        | "GetDiscoveryReceipt"
+        | "ReadArtifact"
         | "ListProjects"
         | "GetProject"
         | "ReadSettings"
@@ -311,7 +325,8 @@ pub fn authorize_query(
         | "GetWorkflowDraft"
         | "GetWorkflowValidation"
         | "ListRuns"
-        | "ListProviderProfiles" => Capability::QueryState,
+        | "ListProviderProfiles"
+        | "ListWorktrees" => Capability::QueryState,
         _ => {
             return Err(IpcError::new(
                 ErrorCode::InvalidArgument,

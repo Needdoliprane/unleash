@@ -162,12 +162,42 @@ try:
             if c is not None:
                 bykey[(key, c)] = rel
     typed_ipc_fixtures = {
+        "examples/ipc-declare-work-intent.json": ("schemas/ipc-command.schema.json", None),
+        "examples/ipc-discover-resources.json": ("schemas/ipc-command.schema.json", None),
+        "examples/ipc-get-discovery-query-receipt-query.json": ("schemas/ipc-query.schema.json", None),
+        "examples/ipc-get-discovery-query-receipt-response.json": (
+            "schemas/ipc-query-response.schema.json", "discovery_query_response",
+        ),
+        "examples/ipc-record-discovery-decision.json": ("schemas/ipc-command.schema.json", None),
+        "examples/ipc-get-discovery-receipt-query.json": ("schemas/ipc-query.schema.json", None),
+        "examples/ipc-get-discovery-receipt-valid-response.json": (
+            "schemas/ipc-query-response.schema.json", "discovery_receipt_response",
+        ),
+        "examples/ipc-get-discovery-receipt-stale-response.json": (
+            "schemas/ipc-query-response.schema.json", "discovery_receipt_response",
+        ),
+        "examples/ipc-get-discovery-receipt-artifact-response.json": (
+            "schemas/ipc-query-response.schema.json", "discovery_receipt_response",
+        ),
+        "examples/ipc-get-discovery-receipt-artifact-query.json": ("schemas/ipc-query.schema.json", None),
+        "examples/ipc-read-discovery-receipt-artifact-query.json": ("schemas/ipc-query.schema.json", None),
+        "examples/ipc-read-discovery-receipt-artifact-response.json": (
+            "schemas/ipc-query-response.schema.json", "discovery_receipt_artifact_response",
+        ),
         "examples/ipc-create-workflow-text-draft.json": ("schemas/ipc-command.schema.json", None),
         "examples/ipc-create-workflow-version-draft.json": ("schemas/ipc-command.schema.json", None),
         "examples/ipc-save-workflow-draft.json": ("schemas/ipc-command.schema.json", None),
         "examples/ipc-get-workflow-draft-query.json": ("schemas/ipc-query.schema.json", None),
         "examples/ipc-get-workflow-text-draft-response.json": (
             "schemas/ipc-query-response.schema.json", "workflow_text_draft_response",
+        ),
+        "examples/ipc-get-workflow-version-draft-query.json": ("schemas/ipc-query.schema.json", None),
+        "examples/ipc-get-workflow-version-draft-response.json": (
+            "schemas/ipc-query-response.schema.json", "workflow_draft_response",
+        ),
+        "examples/ipc-read-workflow-draft-artifact-query.json": ("schemas/ipc-query.schema.json", None),
+        "examples/ipc-read-workflow-draft-artifact-response.json": (
+            "schemas/ipc-query-response.schema.json", "workflow_draft_artifact_response",
         ),
         "examples/ipc-validate-workflow-draft.json": ("schemas/ipc-command.schema.json", None),
         "examples/ipc-get-workflow-validation-query.json": ("schemas/ipc-query.schema.json", None),
@@ -178,6 +208,10 @@ try:
             "schemas/ipc-query-response.schema.json", "workflow_validation_response",
         ),
         "examples/ipc-publish-workflow-version.json": ("schemas/ipc-command.schema.json", None),
+        "examples/ipc-list-worktrees-query.json": ("schemas/ipc-query.schema.json", None),
+        "examples/ipc-list-worktrees-response.json": (
+            "schemas/ipc-query-response.schema.json", "worktree_list_response",
+        ),
         "examples/ipc-list-runs-query.json": ("schemas/ipc-query.schema.json", None),
         "examples/ipc-list-runs-response.json": (
             "schemas/ipc-query-response.schema.json", "workflow_run_list_response",
