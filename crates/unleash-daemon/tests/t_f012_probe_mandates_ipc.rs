@@ -743,7 +743,7 @@ fn assert_binding(row: &Value, profile: &Profile, phase: &str, expires: u64) {
 }
 
 struct Lifecycle {
-    legacy: CommandReceipt,
+    without_mandates: CommandReceipt,
     a: CommandReceipt,
     b: CommandReceipt,
     before: QueryResponse,
@@ -759,7 +759,7 @@ async fn lifecycle(
     profile: &Profile,
     expires: u64,
 ) -> Result<Lifecycle, ClientError> {
-    let legacy = client
+    let without_mandates = client
         .send_command(&policy(client, 200, None, 0, None))
         .await?;
     let a_wire = policy(
@@ -811,7 +811,7 @@ async fn lifecycle(
         ))
         .await?;
     Ok(Lifecycle {
-        legacy,
+        without_mandates,
         a,
         b,
         before,
@@ -824,7 +824,7 @@ async fn lifecycle(
 }
 
 fn assert_lifecycle(flow: &Lifecycle, profile: &Profile, expires: u64) {
-    assert_eq!(flow.legacy.new_revision, Revision::new(1));
+    assert_eq!(flow.without_mandates.new_revision, Revision::new(1));
     assert_eq!(flow.a.new_revision, Revision::new(2));
     assert_eq!(flow.b.new_revision, Revision::new(3));
     assert_eq!(flow.revoke.new_revision, Revision::new(4));
@@ -891,7 +891,7 @@ async fn t_f012_013_policy_mandates_are_causal_scoped_and_do_not_reactivate_on_r
     fixture.shutdown().await;
     fixture.assert_no_effect();
     let flow =
-        result.expect("SetPolicy doit émettre les mandats demandés après le contrôle legacy");
+        result.expect("SetPolicy doit émettre les mandats demandés après le contrôle sans mandat");
     assert_lifecycle(&flow, &profile, expires);
     assert_eq!(
         fixture.policy_receipts(),

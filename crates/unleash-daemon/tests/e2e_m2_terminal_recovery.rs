@@ -299,7 +299,7 @@ fn terminal_configuration() -> Value {
 }
 
 #[tokio::test]
-async fn t_f011_001_configuration_is_durable_idempotent_and_legacy_compatible() {
+async fn t_f011_001_configuration_is_durable_idempotent_and_partial_patch_safe() {
     let data = local_test_dir("f011-settings-data").unwrap();
     let rdv = local_test_dir("f011-settings-rdv").unwrap();
     std::fs::set_permissions(rdv.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -332,16 +332,16 @@ async fn t_f011_001_configuration_is_durable_idempotent_and_legacy_compatible() 
         .await
         .expect("same command returns durable receipt");
     assert_eq!(first.receipt_id, replay.receipt_id);
-    let mut legacy = configure.clone();
-    legacy.command_id = CommandId::from_u128(0xf011_0101);
-    legacy.expected_revision = Revision::new(1);
-    legacy.payload = object(
+    let mut partial = configure.clone();
+    partial.command_id = CommandId::from_u128(0xf011_0101);
+    partial.expected_revision = Revision::new(1);
+    partial.payload = object(
         json!({"scope_kind":"user","scope_id":"default","patch":{"confirm_retention_shortening":false}}),
     );
     client
-        .send_command(&legacy)
+        .send_command(&partial)
         .await
-        .expect("legacy patch preserves terminal configuration");
+        .expect("partial patch omitting terminal_runtime preserves terminal configuration");
     let mut conflicting = configure.clone();
     conflicting.command_id = CommandId::from_u128(0xf011_0102);
     conflicting.expected_revision = Revision::new(2);

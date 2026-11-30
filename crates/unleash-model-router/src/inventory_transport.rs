@@ -201,7 +201,7 @@ impl FrozenOllamaInventoryRequest {
     /// Require a pinned native peer for a bounded inventory with an observation port.
     ///
     /// # Errors
-    /// Rejects a legacy request, a different endpoint, or a second binding.
+    /// Rejects an unbounded request (without `connect_timeout_ms`), a different endpoint, or a second binding.
     pub fn with_owned_peer(mut self, owned: OwnedLoopbackPeer) -> Result<Self, InventoryError> {
         if self.connect_timeout_ms.is_none() {
             return Err(InventoryError::InvalidRequest);

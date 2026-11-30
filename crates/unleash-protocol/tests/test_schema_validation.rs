@@ -307,9 +307,9 @@ fn test_validate_terminal_runtime_settings_schema() {
     });
     assert!(validator.is_valid(&command));
 
-    let mut legacy = command.clone();
-    legacy["payload"]["patch"] = json!({"confirm_retention_shortening": false});
-    assert!(validator.is_valid(&legacy));
+    let mut partial = command.clone();
+    partial["payload"]["patch"] = json!({"confirm_retention_shortening": false});
+    assert!(validator.is_valid(&partial));
 
     let mut combined = command.clone();
     combined["payload"]["patch"]["confirm_retention_shortening"] = json!(false);

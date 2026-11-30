@@ -1,9 +1,9 @@
-//! Legacy observation compatibility, using explicitly synthetic `SQLite` facts.
-//! This fixture makes no operating system identity or PTY claim.
+//! Fail-closed negative oracle (`F011/interfaces.md`): a launch observation without native
+//! `input_state` is refused (`EvidenceUnavailable`), never decoded as zero. Synthetic `SQLite` facts.
 use super::*;
 
 #[test]
-fn t_f011_005_acquisition_result_does_not_invent_legacy_native_input_state() {
+fn t_f011_005_acquisition_result_refuses_missing_native_input_state() {
     let fault = Arc::new(FailAt {
         armed: AtomicBool::new(false),
         point: StoreCutpoint::C1BeforeCommandCommit,

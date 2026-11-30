@@ -2,8 +2,8 @@
 //! no running host, PTY or actual capability rotation is claimed by this fixture.
 use super::*;
 
-#[path = "terminal_acquisition_legacy_scenarios.rs"]
-mod legacy_query_scenarios;
+#[path = "terminal_acquisition_missing_input_state_scenarios.rs"]
+mod missing_input_state_scenarios;
 
 #[path = "terminal_acquisition_time_scenarios.rs"]
 mod time_query_scenarios;
