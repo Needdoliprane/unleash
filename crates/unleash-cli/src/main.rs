@@ -54,9 +54,7 @@ fn error_json(error: &CliError) -> Value {
     };
     let client_error = match error {
         CliError::Client(source) => Some(source),
-        CliError::DevSeed(
-            DevSeedError::Step { source, .. } | DevSeedError::Read { source, .. },
-        ) => Some(source.as_ref()),
+        CliError::DevSeed(dev_seed) => dev_seed.client_error(),
         CliError::BackupReceiptMissing { source, .. }
         | CliError::TerminalReceiptMissing { source, .. }
         | CliError::ConfigurationReceiptMissing { source, .. } => Some(source.as_ref()),

@@ -117,6 +117,19 @@ pub enum DevSeedError {
     Io(#[from] std::io::Error),
 }
 
+impl DevSeedError {
+    /// Erreur distante transportée : son code, son motif et sa classe de reprise rejoignent la
+    /// sortie d'erreur structurée.
+    #[must_use]
+    pub fn client_error(&self) -> Option<&ClientError> {
+        match self {
+            Self::Client(source) => Some(source),
+            Self::Read { source, .. } | Self::Step { source, .. } => Some(source.as_ref()),
+            _ => None,
+        }
+    }
+}
+
 /// Amorce la racine désignée et rend le compte rendu de l'opération.
 ///
 /// # Errors

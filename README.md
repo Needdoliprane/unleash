@@ -40,7 +40,7 @@ cargo run --locked -p unleash-cli -- --json dev seed --data-root "$HOME/unleash-
 cargo run --locked -p unleash-daemon -- --data-root "$HOME/unleash-dev" --foreground --ready-json
 ```
 
-La racine doit être absente, vide ou déjà amorcée ; `--reset` recrée une base existante, daemon arrêté. Un second amorçage sur la même racine rejoue les mêmes commandes sans effet (`mode` vaut `replayed`) ou nomme les pas qu’il applique (`resumed`).
+La racine doit être absente, vide ou déjà amorcée ; `--reset` recrée une base existante, daemon arrêté. Un second amorçage sur la même racine rejoue les mêmes commandes sans effet (`mode` vaut `replayed`) ou nomme les pas qu’il applique (`resumed`). Sous Linux, le daemon exige par défaut une racine runtime `/run/user/<uid>` privée ; sans elle (conteneur, session sans gestionnaire), passer `--rendezvous-dir` suivi d’un répertoire en `0700` à `dev seed`, comme au daemon.
 
 Le jeu `unleash-dev-seed-v1` est déterministe : deux projets (`devseed-alpha` et son dépôt Git de fixture locale, `devseed-beta`) et leurs missions, un profil déclaré pour chacun des moteurs locaux (Ollama, LM Studio, llama.cpp) en boucle et sans secret, une politique standard, une politique stricte sur `devseed-beta` et une politique de modèle publiée. Il ne comporte ni run ni workflow tant que le daemon n’expose pas leur publication ; agents et terminaux viennent d’une exécution réelle.
 

@@ -86,7 +86,9 @@ impl SeedDaemon {
             Ok(Ok(count)) if count > 0 => ready_socket(&line)?,
             Ok(_) => {
                 return Err(DevSeedError::Daemon(String::from(
-                    "le daemon s'est arrêté avant d'être prêt ; lire son erreur ci-dessus",
+                    "le daemon s'est arrêté avant d'être prêt ; lire son erreur ci-dessus. \
+                     Sous Linux sans racine runtime `/run/user/<uid>` privée, lui désigner un \
+                     répertoire privé par `--rendezvous-dir`",
                 )));
             }
             Err(_) => {
