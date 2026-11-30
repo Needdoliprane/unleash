@@ -543,7 +543,7 @@ fn classify_restricted_ipv6(ip: Ipv6Addr) -> Option<&'static str> {
     // IPv4-mapped (::ffff:0:0/96), IPv4-compatible (::/96) et NAT64 well-known (64:ff9b::/96)
     if matches!(
         [s0, s1, s2, s3, s4, s5],
-        [0, 0, 0, 0, 0, 0xffff] | [0, 0, 0, 0, 0, 0] | [0x0064, 0xff9b, 0, 0, 0, 0]
+        [0, 0, 0, 0, 0, 0xffff | 0] | [0x0064, 0xff9b, 0, 0, 0, 0]
     ) {
         let embedded = Ipv4Addr::from((u32::from(s6) << 16) | u32::from(s7));
         return classify_restricted_ipv4(embedded);
@@ -942,7 +942,7 @@ async fn handle_proxy_request(
     let (target_url, origin, dial_addrs) =
         match authorize_http_request(state, &method, &raw_target, &req).await {
             Ok(ok) => ok,
-            Err(resp) => return Ok(resp),
+            Err(resp) => return Ok(*resp),
         };
 
     forward_http_to_validated_addrs(state, req, &target_url, &origin, &dial_addrs).await
@@ -953,20 +953,17 @@ async fn authorize_http_request(
     method: &Method,
     raw_target: &str,
     req: &Request<Incoming>,
-) -> Result<(Url, String, Vec<SocketAddr>), Response<ProxyBody>> {
+) -> Result<(Url, String, Vec<SocketAddr>), Box<Response<ProxyBody>>> {
     let target_url = extract_and_validate_http_target(req).map_err(|reason| {
         state.record_event(method, raw_target, "", false, reason, None);
-        forbidden_response(reason, "Requête ou en-tête Host invalide")
+        forbidden_boxed(reason, "Requête ou en-tête Host invalide")
     })?;
 
     let origin = match normalize_origin(&target_url) {
         Ok(o) => o,
         Err(EgressError::EgressBlocked { reason, .. }) => {
             state.record_event(method, target_url.as_str(), "", false, &reason, None);
-            return Err(forbidden_response(
-                &reason,
-                "Origine refusée par EgressProxy",
-            ));
+            return Err(forbidden_boxed(&reason, "Origine refusée par EgressProxy"));
         }
         Err(_) => {
             state.record_event(
@@ -977,7 +974,7 @@ async fn authorize_http_request(
                 "invalid_origin",
                 None,
             );
-            return Err(forbidden_response("invalid_origin", "Origine invalide"));
+            return Err(forbidden_boxed("invalid_origin", "Origine invalide"));
         }
     };
 
@@ -985,7 +982,7 @@ async fn authorize_http_request(
         state.policy.check_origin(&origin, state.model_policy)
     {
         state.record_event(method, target_url.as_str(), &origin, false, &reason, None);
-        return Err(forbidden_response(&reason, "Origine hors mandat"));
+        return Err(forbidden_boxed(&reason, "Origine hors mandat"));
     }
 
     if target_url.scheme() != "http" {
@@ -997,7 +994,7 @@ async fn authorize_http_request(
             "https_requires_connect",
             None,
         );
-        return Err(forbidden_response(
+        return Err(forbidden_boxed(
             "https_requires_connect",
             "Le trafic HTTPS doit passer par CONNECT",
         ));
@@ -1012,7 +1009,7 @@ async fn resolve_http_dial_addrs(
     method: &Method,
     target_url: &Url,
     origin: &str,
-) -> Result<Vec<SocketAddr>, Response<ProxyBody>> {
+) -> Result<Vec<SocketAddr>, Box<Response<ProxyBody>>> {
     match resolve_validated_addrs(target_url, state.policy.allow_explicit_loopback_origins).await {
         Ok(Some(addrs)) => Ok(addrs),
         Ok(None) => {
@@ -1024,7 +1021,7 @@ async fn resolve_http_dial_addrs(
                 "upstream_dns_unresolved",
                 None,
             );
-            Err(error_response(
+            Err(error_boxed(
                 StatusCode::BAD_GATEWAY,
                 "upstream_dns_unresolved",
                 "Hôte amont introuvable",
@@ -1032,10 +1029,7 @@ async fn resolve_http_dial_addrs(
         }
         Err(code) => {
             state.record_event(method, target_url.as_str(), origin, false, code, None);
-            Err(forbidden_response(
-                code,
-                "Destination résolue bloquée par la garde SSRF",
-            ))
+            Err(forbidden_boxed(code, "Destination résolue bloquée par la garde SSRF"))
         }
     }
 }
@@ -1104,7 +1098,7 @@ async fn validate_connect_target(
     method: &Method,
     authority_str: &str,
     headers: &HeaderMap,
-) -> Result<ValidatedConnectTarget, Response<ProxyBody>> {
+) -> Result<ValidatedConnectTarget, Box<Response<ProxyBody>>> {
     let (canon_host, port, parsed) =
         parse_connect_authority(state, method, authority_str, headers)?;
     let origin = check_connect_policy(state, method, authority_str, &parsed, &canon_host, port)?;
@@ -1120,7 +1114,7 @@ async fn validate_connect_target(
                 "connect_dns_unresolved",
                 None,
             );
-            Err(error_response(
+            Err(error_boxed(
                 StatusCode::BAD_GATEWAY,
                 "connect_dns_unresolved",
                 "Hôte CONNECT introuvable",
@@ -1128,10 +1122,7 @@ async fn validate_connect_target(
         }
         Err(code) => {
             state.record_event(method, authority_str, &origin, false, code, None);
-            Err(forbidden_response(
-                code,
-                "Cible CONNECT bloquée par la garde SSRF",
-            ))
+            Err(forbidden_boxed(code, "Cible CONNECT bloquée par la garde SSRF"))
         }
     }
 }
@@ -1141,7 +1132,7 @@ fn parse_connect_authority(
     method: &Method,
     authority_str: &str,
     headers: &HeaderMap,
-) -> Result<(String, u16, Url), Response<ProxyBody>> {
+) -> Result<(String, u16, Url), Box<Response<ProxyBody>>> {
     let (canon_host, port, parsed) = match parse_strict_host_port(authority_str, None) {
         Ok(ok) => ok,
         Err(code) => {
@@ -1151,21 +1142,21 @@ fn parse_connect_authority(
                 _ => "invalid_connect_target",
             };
             state.record_event(method, authority_str, "", false, reason, None);
-            return Err(forbidden_response(reason, "Cible CONNECT invalide"));
+            return Err(forbidden_boxed(reason, "Cible CONNECT invalide"));
         }
     };
 
     match extract_validated_host_header(headers, 443) {
         Ok(Some((hdr_host, hdr_port))) if hdr_host != canon_host || hdr_port != port => {
             state.record_event(method, authority_str, "", false, "host_uri_mismatch", None);
-            return Err(forbidden_response(
+            return Err(forbidden_boxed(
                 "host_uri_mismatch",
                 "En-tête Host incohérent avec la cible CONNECT",
             ));
         }
         Err(reason) => {
             state.record_event(method, authority_str, "", false, reason, None);
-            return Err(forbidden_response(reason, "En-tête Host CONNECT invalide"));
+            return Err(forbidden_boxed(reason, "En-tête Host CONNECT invalide"));
         }
         Ok(_) => {}
     }
@@ -1180,7 +1171,7 @@ fn check_connect_policy(
     parsed: &Url,
     canon_host: &str,
     port: u16,
-) -> Result<String, Response<ProxyBody>> {
+) -> Result<String, Box<Response<ProxyBody>>> {
     let origin = format!("https://{canon_host}:{port}");
     if state.model_policy == ModelPolicy::Forbidden {
         let http_equiv = format!("http://{canon_host}:{port}");
@@ -1195,7 +1186,7 @@ fn check_connect_policy(
                 "model_policy_forbidden",
                 None,
             );
-            return Err(forbidden_response(
+            return Err(forbidden_boxed(
                 "model_policy_forbidden",
                 "Destination modèle interdite sous ModelPolicy::Forbidden",
             ));
@@ -1206,10 +1197,7 @@ fn check_connect_policy(
         state.policy.check_origin(&origin, state.model_policy)
     {
         state.record_event(method, authority_str, &origin, false, &reason, None);
-        return Err(forbidden_response(
-            &reason,
-            "Tunnel CONNECT hors mandat refusé",
-        ));
+        return Err(forbidden_boxed(&reason, "Tunnel CONNECT hors mandat refusé"));
     }
     Ok(origin)
 }
@@ -1230,7 +1218,7 @@ async fn handle_connect_request(
     let validated =
         match validate_connect_target(state, &method, &authority_str, req.headers()).await {
             Ok(v) => v,
-            Err(resp) => return resp,
+            Err(resp) => return *resp,
         };
 
     let mut tunnel_cancel = cancel_rx.clone();
@@ -1319,7 +1307,7 @@ async fn forward_http_to_validated_addrs(
             .await
         {
             Ok(resp) => resp,
-            Err(err_resp) => return Ok(err_resp),
+            Err(err_resp) => return Ok(*err_resp),
         };
 
     if state.policy.block_redirects_outside_mandate
@@ -1341,7 +1329,7 @@ async fn connect_and_send_upstream(
     origin: &str,
     dial_addrs: &[SocketAddr],
     outbound: Request<ProxyBody>,
-) -> Result<Response<Incoming>, Response<ProxyBody>> {
+) -> Result<Response<Incoming>, Box<Response<ProxyBody>>> {
     let stream =
         match tokio::time::timeout(PROXY_CONNECT_TIMEOUT, TcpStream::connect(dial_addrs)).await {
             Ok(Ok(s)) => s,
@@ -1354,7 +1342,7 @@ async fn connect_and_send_upstream(
                     "upstream_error",
                     None,
                 );
-                return Err(error_response(
+                return Err(error_boxed(
                     StatusCode::BAD_GATEWAY,
                     "upstream_error",
                     &format!("Échec connexion amont EgressProxy : {err}"),
@@ -1369,7 +1357,7 @@ async fn connect_and_send_upstream(
                     "upstream_timeout",
                     None,
                 );
-                return Err(error_response(
+                return Err(error_boxed(
                     StatusCode::GATEWAY_TIMEOUT,
                     "upstream_timeout",
                     "Délai de connexion amont dépassé",
@@ -1387,7 +1375,7 @@ async fn connect_and_send_upstream(
             "upstream_handshake_error",
             None,
         );
-        return Err(error_response(
+        return Err(error_boxed(
             StatusCode::BAD_GATEWAY,
             "upstream_handshake_error",
             "Échec handshake HTTP amont",
@@ -1408,7 +1396,7 @@ async fn connect_and_send_upstream(
                 "upstream_error",
                 None,
             );
-            Err(error_response(
+            Err(error_boxed(
                 StatusCode::BAD_GATEWAY,
                 "upstream_error",
                 &format!("Échec amont EgressProxy : {err}"),
@@ -1423,7 +1411,7 @@ async fn connect_and_send_upstream(
                 "upstream_timeout",
                 None,
             );
-            Err(error_response(
+            Err(error_boxed(
                 StatusCode::GATEWAY_TIMEOUT,
                 "upstream_timeout",
                 "Délai réponse amont dépassé",
@@ -1573,6 +1561,14 @@ fn full_body(msg: &str) -> ProxyBody {
 
 fn forbidden_response(code: &str, msg: &str) -> Response<ProxyBody> {
     error_response(StatusCode::FORBIDDEN, code, msg)
+}
+
+fn forbidden_boxed(code: &str, msg: &str) -> Box<Response<ProxyBody>> {
+    Box::new(forbidden_response(code, msg))
+}
+
+fn error_boxed(status: StatusCode, code: &str, msg: &str) -> Box<Response<ProxyBody>> {
+    Box::new(error_response(status, code, msg))
 }
 
 fn error_response(status: StatusCode, code: &str, msg: &str) -> Response<ProxyBody> {

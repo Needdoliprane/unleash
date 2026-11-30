@@ -748,7 +748,7 @@ async fn start_header_capturing_server() -> (
 // T-F017-006 / E1 / E2 / E3 / E9 / B3 : Host validation, 304 non-redirect, stripping Proxy-Authorization, redaction & alive flag.
 #[tokio::test]
 async fn t_f017_egress_proxy_enforces_host_header_stripping_304_redaction_and_liveness() {
-    let (upstream_addr, captured_headers, server_tasks) = start_header_capturing_server().await;
+    let (upstream_addr, captured_headers, mut server_tasks) = start_header_capturing_server().await;
     let allowed_origin = format!("http://{upstream_addr}");
     let policy = EgressPolicy::from_urls_allowing_loopback(&[&allowed_origin]).unwrap();
     let proxy = EgressProxy::start(
@@ -853,9 +853,9 @@ async fn assert_host_header_rejections(
 // T-F017-006 / T-F017-007 / REQ-SEC-006 / REQ-SEC-007 / Q-05
 #[tokio::test]
 async fn t_f017_egress_proxy_blocks_ssrf_redirects_and_revoked_mandate() {
-    let (evil_addr, evil_tasks) = start_dummy_http_server(None).await;
+    let (evil_addr, mut evil_tasks) = start_dummy_http_server(None).await;
     let evil_url = format!("http://{evil_addr}/steal");
-    let (allowed_addr, allowed_tasks) = start_dummy_http_server(Some(evil_url.clone())).await;
+    let (allowed_addr, mut allowed_tasks) = start_dummy_http_server(Some(evil_url.clone())).await;
     let allowed_origin = format!("http://{allowed_addr}");
 
     let mut policy = EgressPolicy::from_urls_allowing_loopback(&[&allowed_origin]).unwrap();
