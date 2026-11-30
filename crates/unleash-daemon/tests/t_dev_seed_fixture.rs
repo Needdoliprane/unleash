@@ -140,7 +140,8 @@ fn refusal(output: &Output, context: &str) -> String {
 }
 
 /// Reçus d'un état identique : deux amorçages rendent les mêmes commandes et révisions, hors
-/// identifiants de reçus, propres à chaque base.
+/// identifiants de reçus, propres à chaque base. L'empreinte de la politique de modèle couvre
+/// aussi le reçu de sa publication : seuls sa référence stable et sa forme sont comparés.
 fn without_receipt_ids(report: &Value) -> Value {
     Value::Array(
         report["steps"]
@@ -149,7 +150,25 @@ fn without_receipt_ids(report: &Value) -> Value {
             .iter()
             .map(|step| {
                 let mut step = step.clone();
-                step.as_object_mut().unwrap().remove("receipt_id");
+                let model_policy = step["step"] == json!("policy.model");
+                let reference = step["result_ref"].as_str().map(str::to_owned);
+                let fields = step.as_object_mut().unwrap();
+                fields.remove("receipt_id");
+                if model_policy {
+                    let reference = reference.expect("référence de la politique de modèle");
+                    let (stable, digest) = reference
+                        .rsplit_once(':')
+                        .expect("empreinte de la politique de modèle");
+                    assert_eq!(
+                        stable, "model-policy:policy.standard:1:sha256",
+                        "{reference}"
+                    );
+                    assert!(
+                        digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()),
+                        "{reference}"
+                    );
+                    fields.insert("result_ref".to_owned(), json!(stable));
+                }
                 step
             })
             .collect(),
@@ -647,7 +666,7 @@ fn assert_seeded_facts(facts: &Value) {
         })
         .collect();
     allowed.sort();
-    assert_eq!(allowed, vec![OLLAMA, LMSTUDIO, LLAMACPP]);
+    assert_eq!(allowed, [OLLAMA, LMSTUDIO, LLAMACPP]);
     assert_eq!(
         policy["fallback_profiles"],
         json!([{"profile_id": LMSTUDIO, "profile_version": 1}])
@@ -656,7 +675,7 @@ fn assert_seeded_facts(facts: &Value) {
         policy["limits"],
         json!({
             "max_llm_calls": 1000,
-            "max_output_tokens": 100000,
+            "max_output_tokens": 100_000,
             "max_cost_microusd": 0,
             "max_duration_seconds": 3600,
         })
@@ -788,10 +807,10 @@ async fn dev_seed_never_writes_a_foreign_root_and_recreates_only_on_explicit_res
     close(verification).await;
     assert_eq!(
         project_names(&base, &rendezvous).await,
-        vec![
+        [
             "devseed-alpha".to_owned(),
             "devseed-beta".to_owned(),
-            "extra".to_owned()
+            "extra".to_owned(),
         ]
     );
     let marker = base.join(MARKER);
@@ -853,7 +872,7 @@ async fn dev_seed_never_writes_a_foreign_root_and_recreates_only_on_explicit_res
     assert_eq!(std::fs::read_to_string(&marker).unwrap(), marker_text);
     assert_eq!(
         project_names(&base, &rendezvous).await,
-        vec!["devseed-alpha".to_owned(), "devseed-beta".to_owned()]
+        ["devseed-alpha".to_owned(), "devseed-beta".to_owned()]
     );
 }
 
