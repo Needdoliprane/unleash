@@ -692,3 +692,204 @@ fn t_f011_010_dispose_resolves_linked_blocked_run_and_preserves_other_barriers()
             .unwrap();
     }
 }
+
+fn prepare_retire_resolved_after_crash(terminal_number: u128) -> UnknownFixture {
+    let (store, _config, clock, preparation, directory) = fixture(Arc::new(NoopCutpointObserver));
+    let allocation = launch_ready_terminal(&store, &clock, preparation, terminal_number);
+    let caller = CallerAuthority {
+        actor_id: allocation.context.actor_id.clone(),
+        role: CallerRole::HumanOperator,
+    };
+    let control_revision = store
+        .read_snapshot(|conn, _| {
+            Ok(Revision::new(conn.query_row(
+                "SELECT control_revision FROM terminal_sessions",
+                [],
+                |row| row.get::<_, u64>(0),
+            )?))
+        })
+        .unwrap();
+    let source_command = CommandId::from_u128(terminal_number + 100);
+    let release_request = TerminalReleaseRequest {
+        terminal_id: allocation.context.terminal_id,
+        process_run_uuid: allocation.context.process_run_uuid,
+        lease_id: allocation.context.lease_id,
+        fence: allocation.context.resource_fence,
+    };
+    clock.set_utc_ms(200);
+    store
+        .commit_command(CommitCommandRequest {
+            actor_id: caller.actor_id.clone(),
+            envelope: disposition_envelope(
+                &store,
+                &caller,
+                release_request.terminal_id,
+                control_revision,
+                source_command,
+                "ReleaseTerminal",
+                serde_json::to_value(&release_request).unwrap(),
+            ),
+            target_aggregate: AggregateKind::TerminalControl,
+            operation_id: None,
+            receipt_state: ReceiptState::Accepted,
+            result_ref: None,
+            retention_days_override: None,
+            fence_assertion: None,
+            mutation: CommandMutation::PrepareTerminalRelease {
+                caller: caller.clone(),
+                request: release_request,
+            },
+            events: vec![],
+            capacity_reservations: vec![],
+            budget_reservations: vec![],
+        })
+        .unwrap();
+    let prepared = disposition_release_record(&store, &caller, source_command);
+    let (_, _, source_dispatch) = disposition_release_dispatch(&store, &prepared);
+    store
+        .resolve_terminal_release(ResolveTerminalReleaseRequest {
+            caller: caller.clone(),
+            action_id: prepared.context.action_id,
+            context_digest: prepared.context_digest,
+            expected_revision: prepared.revision,
+            dispatch_id: source_dispatch,
+        })
+        .unwrap();
+    let action_id = prepared.context.action_id.to_string();
+    store
+        .execute_in_writer_tx(WriteCriticality::Critical, move |tx, now| {
+            tx.execute(
+                "UPDATE actions
+                 SET state = 'outcome_unknown',
+                     reconciliation_status = 'outcome_unknown',
+                     revision = revision + 1,
+                     updated_at_ms = ?1
+                 WHERE action_id = ?2",
+                rusqlite::params![now.as_i64(), action_id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let unknown = disposition_release_record(&store, &caller, source_command);
+    UnknownFixture {
+        store,
+        clock,
+        caller,
+        source_command,
+        source_dispatch,
+        unknown,
+        _directory: Box::new(directory),
+    }
+}
+
+fn attest_unknown_release(
+    u: &UnknownFixture,
+    command_id: u128,
+    label: &[u8],
+) -> (CommandReceipt, String, Sha256Digest) {
+    let store = &u.store;
+    let c = &u.unknown.context;
+    let target = TerminalReleaseHistoryTarget {
+        project_id: PROJECT,
+        terminal_id: c.terminal_id,
+        process_run_uuid: c.process_run_uuid,
+        action_id: c.action_id,
+        dispatch_id: u.source_dispatch,
+    };
+    let authority = u.caller.clone();
+    let source = store
+        .read_snapshot(move |conn, _| {
+            qualify_terminal_release_history_source(conn, &authority, target)
+        })
+        .unwrap();
+    u.clock.set_utc_ms(210);
+    let observation = TerminalReleaseObservation {
+        schema_version: 1,
+        ack: TerminalReleaseNativeAck {
+            key: source.key,
+            host_id: c.host_id,
+            process_id: c.process_id,
+            terminal_id: c.terminal_id,
+            os_identity: c.expected_os_identity.clone(),
+            durable_log_seq: 0,
+            last_confirmed_input_seq: 0,
+            unknown_input_seqs: vec![],
+        },
+        manifest_digest: Sha256Digest::from_bytes(label),
+        captured_at_ms: TimestampMs::new(210),
+    };
+    let proof_hash = canonical_sha256(&observation).unwrap();
+    let bytes = canonicalize_to_vec(&observation).unwrap();
+    let proof = store
+        .prepare_object(PrepareObjectRequest {
+            object_hash: proof_hash,
+            byte_length: u64::try_from(bytes.len()).unwrap(),
+            media_type: "application/json".to_owned(),
+            owner_kind: "action".to_owned(),
+            owner_id: c.action_id.to_string(),
+        })
+        .unwrap();
+    store.write_prepared_object_bytes(&proof, &bytes).unwrap();
+    let hist_env = disposition_envelope(
+        store,
+        &u.caller,
+        c.terminal_id,
+        c.control_revision,
+        CommandId::from_u128(command_id),
+        "ReconcileProcess",
+        json!({
+            "kind": "attest_terminal_release",
+            "terminal_id": c.terminal_id,
+            "process_run_uuid": c.process_run_uuid,
+            "source_action_id": c.action_id,
+            "source_dispatch_id": u.source_dispatch
+        }),
+    );
+    let hist_receipt = store
+        .commit_terminal_release_reconciliation(u.caller.clone(), hist_env, Some(proof))
+        .unwrap()
+        .receipt()
+        .clone();
+    let hist_ref = hist_receipt.result_ref.clone().unwrap();
+    (hist_receipt, hist_ref, proof_hash)
+}
+
+#[test]
+fn t_f011_010_dispose_accepts_crash_recovered_retire_resolved_intent() {
+    let u = prepare_retire_resolved_after_crash(0xf011_e501);
+    assert_eq!(u.unknown.state, TerminalReleaseState::RetireResolved);
+    let (hist_receipt, hist_ref, proof_hash) =
+        attest_unknown_release(&u, 0xf011_e701, b"crash-recovered-retire-resolved");
+    let store = &u.store;
+    let c = &u.unknown.context;
+    let disp_env = disposition_envelope(
+        store,
+        &u.caller,
+        c.terminal_id,
+        c.control_revision,
+        CommandId::from_u128(0xf011_e702),
+        "ReconcileProcess",
+        json!({
+            "kind": "dispose_terminal_release",
+            "terminal_id": c.terminal_id,
+            "process_run_uuid": c.process_run_uuid,
+            "source_action_id": c.action_id,
+            "source_dispatch_id": u.source_dispatch,
+            "source_receipt_id": c.receipt_id,
+            "history_command_id": hist_receipt.command_id,
+            "history_receipt_id": hist_receipt.receipt_id,
+            "history_result_ref": hist_ref,
+            "observation_object_hash": proof_hash
+        }),
+    );
+    let receipt = store
+        .dispose_terminal_release(u.caller.clone(), disp_env)
+        .unwrap()
+        .receipt()
+        .clone();
+    assert_eq!(receipt.state, ReceiptState::Completed);
+    assert_eq!(
+        disposition_release_record(store, &u.caller, u.source_command).state,
+        TerminalReleaseState::Disposed
+    );
+}

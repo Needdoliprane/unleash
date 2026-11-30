@@ -14,7 +14,7 @@
     "cache/"
   ],
   "hash_algorithm": "sha256",
-  "source_tree_digest": "b3f7a36685843d3caed4a951115f9065eed7bded9e0f5220100833f695367726",
+  "source_tree_digest": "ad6cebafb59ef152b5fc17e315a85cc0c64147a1207576f1cd9ed54e4f6f5f20",
   "files": [
     {
       "path": "INDEX.md",
@@ -1560,8 +1560,8 @@
     },
     {
       "path": "features/F011-terminal-pool/interfaces.md",
-      "sha256": "68f3e9265ea2dd755d87c365434063be3486f9b2707cd34893a673c51055f82d",
-      "bytes": 34669,
+      "sha256": "7663f05fb4746202e84c94110d206b3c35374d110bda4ba9f5af02ebb44e5d49",
+      "bytes": 34754,
       "media_type": "text/markdown"
     },
     {

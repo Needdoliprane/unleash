@@ -2318,7 +2318,7 @@ CREATE TRIGGER terminal_release_transition BEFORE UPDATE ON terminal_release_int
  WHEN NOT(NEW.revision=OLD.revision+1 AND (
   (OLD.state='prepared' AND NEW.state IN ('retire_resolved','outcome_unknown') AND NEW.dispatch_id IS NOT NULL)
   OR(OLD.state='retire_resolved' AND NEW.state IN ('observed','outcome_unknown') AND NEW.dispatch_id IS OLD.dispatch_id)
-  OR(OLD.state='outcome_unknown' AND NEW.state='disposed' AND NEW.dispatch_id IS OLD.dispatch_id
+  OR(OLD.state IN ('retire_resolved','outcome_unknown') AND NEW.state='disposed' AND NEW.dispatch_id IS OLD.dispatch_id
    AND EXISTS(SELECT 1 FROM actions a WHERE a.action_id=OLD.action_id AND a.state='observed_success')
    AND EXISTS(SELECT 1 FROM object_records o JOIN object_references f ON f.object_hash=o.object_hash
     WHERE o.object_hash=NEW.observation_object_hash AND o.state='live' AND f.state='live'

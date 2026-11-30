@@ -256,8 +256,10 @@ fn load_and_verify_source(
     check_source_receipt_id(tx, caller, c, target.source_receipt_id)?;
     let broker = crate::broker_writer::inspect_action_conn(tx, target.source_action_id)?
         .ok_or_else(hidden)?;
-    if record.state != TerminalReleaseState::OutcomeUnknown
-        || broker.state != ActionState::OutcomeUnknown
+    if !matches!(
+        record.state,
+        TerminalReleaseState::RetireResolved | TerminalReleaseState::OutcomeUnknown
+    ) || broker.state != ActionState::OutcomeUnknown
         || record.dispatch_id != Some(target.source_dispatch_id)
         || broker.dispatch_id != Some(target.source_dispatch_id)
     {
@@ -834,7 +836,7 @@ fn update_control_and_intent(
              revision = revision + 1,
              observation_object_hash = ?2,
              disposition_event_id = ?3
-         WHERE action_id = ?1 AND state = 'outcome_unknown' AND revision = ?4
+         WHERE action_id = ?1 AND state IN ('retire_resolved', 'outcome_unknown') AND revision = ?4
            AND dispatch_id = ?5 AND observation_object_hash IS NULL
            AND disposition_event_id IS NULL",
         params![

@@ -265,9 +265,11 @@ Les liens et tombstones suivent
 Le schéma courant qualifie directement les deux voies de clôture du retrait
 ([ADR-23](../../architecture/adr/ADR-23-current-database-schema.md)) : la voie
 normale `retire_resolved` vers `observed`, et la voie de disposition factuelle
-`outcome_unknown` vers `disposed` adossée à `TerminalReleaseHistoryObserved`,
-`TerminalReleaseHistoryReferenced`, `TerminalReleaseDispositionRecorded` et à
-l’action source passée à `observed_success`. Aucune migration additive ni forme
+(`retire_resolved` après reprise sur crash ou `outcome_unknown` avec action
+source `outcome_unknown`) vers `disposed` adossée à
+`TerminalReleaseHistoryObserved`, `TerminalReleaseHistoryReferenced`,
+`TerminalReleaseDispositionRecorded` et à l’action source passée à
+`observed_success`. Aucune migration additive ni forme
 historique antérieure n’est maintenue avant la V1. La reconnaissance d’un
 retrait `disposed` par une réacquisition `AcquireTerminal` exige la preuve de
 disposition engagée par cette transaction et l’action source `observed_success`.

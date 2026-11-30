@@ -135,7 +135,7 @@ pub enum TerminalReleaseReconcilePlan {
     ReferenceSealed,
     /// The host must be inspected without granting control.
     Inspect(Box<TerminalReleaseHistorySource>),
-    /// The sealed historical fact can be disposed in SQLite without contacting any host.
+    /// The sealed historical fact can be disposed in `SQLite` without contacting any host.
     Dispose,
 }
 
@@ -243,7 +243,7 @@ impl UnleashStore {
         })
     }
 
-    /// Commit factual release disposition directly in SQLite from its sealed attestation.
+    /// Commit factual release disposition directly in `SQLite` from its sealed attestation.
     ///
     /// # Errors
     /// Refuses invalid envelopes, stale lineage, unauthorized callers, missing or contradictory

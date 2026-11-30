@@ -124,7 +124,7 @@ ef70c3e669fff22384a91b767449f98b0890239eee75e8a7a9d2e4491178c2ea  .claude/brief/
 08e0a0152f290d07fa66453243218c404530afc1dcb92e9fc5d8e24aa366b6eb  .claude/catalog/README.md
 4067041f21ce7b9e88947ec8c2de7e5fdd8006b47a888037ebadf8b68393f276  .claude/catalog/design-catalog.json
 2e64d001bc3725f6f4416879a8df1df15d122dcfb551b11dcee95acf4d929964  .claude/catalog/operations.json
-7778c55cfce94c28fe9ee5c1e9a4cd7b92eb4fb8b0f4c87dd32e23023623f5b6  .claude/catalog/package-manifest.json
+9a6b0cff0cb57d7023b18e01645c98079a29a75a5a492c936ef2d583c5fe088c  .claude/catalog/package-manifest.json
 dc670318f9a2834c72d589fa921567ab3c2da5a6777d6d348697fd54b643f60b  .claude/design/activity-timeline.md
 7e66e407555c2cd16175e2f26c9515ede0d802d8e2bc53b2675d3883dfbfa2a8  .claude/design/agent-tree-and-status.md
 1558c901b73b4ce6ca5963a1b2a1c06864afc92f61b4f9ed1950ff841669c6ed  .claude/design/cli-tui-design.md
@@ -259,7 +259,7 @@ f33538055049b5438f4b330a8ff2f73966359a091f8e353f55f32fbea96111da  .claude/featur
 bf59eaa15d7376552e9b974fbaf4f7304e005e6a10c763015a3ebacf8ec11bd3  .claude/features/F011-terminal-pool/README.md
 a1c4ab1ab5adcdfca2cb885b0c38cdcedb55bf543e55e028308ecad266b6a2f5  .claude/features/F011-terminal-pool/acceptance.md
 2dc6f32dac6f7e1ed975b31267a14a21a4177da431db037edc77ed222c45e302  .claude/features/F011-terminal-pool/dependencies.md
-68f3e9265ea2dd755d87c365434063be3486f9b2707cd34893a673c51055f82d  .claude/features/F011-terminal-pool/interfaces.md
+7663f05fb4746202e84c94110d206b3c35374d110bda4ba9f5af02ebb44e5d49  .claude/features/F011-terminal-pool/interfaces.md
 b85a03aa29a31be6b4b1bd2c71551c6eef762e124533f404db91c2ac698e0b4a  .claude/features/F011-terminal-pool/requirements.md
 73e761dbf3d5ade7b1b45d17974aefca2fdf03dd015bed648d8cf6a7603d2542  .claude/features/F011-terminal-pool/technical-design.md
 91033aeee6dd42977adb363cea8f09e57ee811e4ffb2c19dda7ed5df148d8f8d  .claude/features/F011-terminal-pool/tests.md
