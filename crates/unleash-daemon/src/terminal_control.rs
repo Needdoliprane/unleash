@@ -36,6 +36,26 @@ type ObservationSlot = Arc<Mutex<Option<TerminalControlObservation>>>;
 type ControlError = Box<dyn std::error::Error + Send + Sync>;
 
 pub(super) fn start(state: &Arc<DaemonRuntimeState>, actor: ActorId, command: CommandId) {
+    start_with(
+        state,
+        actor,
+        command,
+        Arc::new(super::SystemControlSecretSource),
+    );
+}
+
+/// Transfert ou réactivation du contrôle avec la source de secret de contrôle donnée.
+///
+/// Seul [`start`] est appelé par l'IPC, avec la source d'aléa du système. Ce point d'entrée est la
+/// couture d'injection des tests de la crate (REQ-TERM-003) : le module n'est pas exporté, rien
+/// hors de la crate ne peut fournir une autre source, et aucun drapeau ni variable d'environnement
+/// ne la sélectionne.
+pub(crate) fn start_with(
+    state: &Arc<DaemonRuntimeState>,
+    actor: ActorId,
+    command: CommandId,
+    control_secrets: Arc<dyn super::ControlSecretSource>,
+) {
     let Some(activity) = state.broker_activity.admit() else {
         return;
     };
@@ -74,7 +94,7 @@ pub(super) fn start(state: &Arc<DaemonRuntimeState>, actor: ActorId, command: Co
         {
             return;
         }
-        if run(state, record, activity).await.is_err() {
+        if run(state, record, activity, control_secrets).await.is_err() {
             tracing::warn!("Terminal control has no confirmed observation; inspect recovery");
         }
     });
@@ -138,6 +158,7 @@ async fn run(
     state: Arc<DaemonRuntimeState>,
     record: TerminalControlRecord,
     activity: Arc<crate::broker_activity::BrokerActivityGuard>,
+    control_secrets: Arc<dyn super::ControlSecretSource>,
 ) -> Result<(), ()> {
     let c = &record.context;
     if c.authority_generation != state.authority_generation || c.daemon_epoch != state.daemon_epoch
@@ -212,6 +233,7 @@ async fn run(
         record,
         slot,
         activity,
+        control_secrets,
     };
     let secrets = PlatformKeyringSecretStore::new(Arc::new(
         unleash_platform::UnavailableOsKeyring::new("No terminal control SecretRefs in this path"),
@@ -238,6 +260,7 @@ struct ControlExecutor {
     record: TerminalControlRecord,
     slot: ObservationSlot,
     activity: Arc<crate::broker_activity::BrokerActivityGuard>,
+    control_secrets: Arc<dyn super::ControlSecretSource>,
 }
 impl ActionExecutorPort for ControlExecutor {
     fn execute_action<'a>(
@@ -262,13 +285,14 @@ impl ActionExecutorPort for ControlExecutor {
             let state = Arc::clone(&self.state);
             let record = self.record.clone();
             let activity = Arc::clone(&self.activity);
+            let control_secrets = Arc::clone(&self.control_secrets);
             let observation = tokio::task::spawn_blocking(move || {
                 let _activity = activity;
-                transfer_and_observe(&state, &record, dispatch)
+                transfer_and_observe(&state, &record, dispatch, control_secrets.as_ref())
             })
             .await
             .map_err(|_| unknown())?
-            .map_err(|_| unknown())?;
+            .map_err(|error| super::terminal_effect_failure(dispatch, "control", error))?;
             let output_digest =
                 unleash_protocol::canonical_sha256(&observation).map_err(|_| unknown())?;
             let observed_at_ms = observation.observed_at_ms;
@@ -378,14 +402,38 @@ fn validate_initial_rendezvous(
     Ok((runtime, expected))
 }
 
+/// Transfert préparé sans contacter l'hôte.
+struct PreparedTransfer {
+    runtime: std::path::PathBuf,
+    expected: Sha256Digest,
+    client: HostClient,
+    request: ControlTransferRequest,
+}
+
 fn transfer_and_observe(
     state: &DaemonRuntimeState,
     record: &TerminalControlRecord,
     dispatch: DispatchId,
-) -> Result<TerminalControlObservation, ControlError> {
+    control_secrets: &dyn super::ControlSecretSource,
+) -> Result<TerminalControlObservation, super::TerminalEffectError> {
     if record.context.release_source.is_some() {
-        return reacquire_and_observe(state, record, dispatch);
+        return reacquire_and_observe(state, record, dispatch, control_secrets);
     }
+    super::host_effect(
+        || control_secrets.generate().map_err(Into::into),
+        |next| prepare_transfer(state, record, dispatch, &next),
+        |prepared| send_transfer(state, record, dispatch, prepared),
+    )
+}
+
+/// Consomme le permis à usage unique et prépare la requête, sans écrire à l'hôte. Le secret
+/// suivant a été tiré avant, sans aucune écriture (REQ-TERM-003).
+fn prepare_transfer(
+    state: &DaemonRuntimeState,
+    record: &TerminalControlRecord,
+    dispatch: DispatchId,
+    next: &HostControlSecret,
+) -> Result<PreparedTransfer, ControlError> {
     let c = &record.context;
     // One-use permit. A missing ACK never authorizes another call or spawn.
     state
@@ -407,30 +455,48 @@ fn transfer_and_observe(
     if std::fs::symlink_metadata(&next_path).is_ok() {
         return Err("terminal transfer capability already exists; inspect".into());
     }
-    let next = HostControlSecret::new(format!(
-        "terminal-control:{}",
-        state.store.config().id_generator.new_uuid()
-    ))?;
-    store_control_secret(&next_path, &next)?;
-    let mut client = HostClient::connect(
+    store_control_secret(&next_path, next)?;
+    let client = HostClient::connect(
         &runtime.join(HOST_SOCKET_FILENAME),
         c.process_run_uuid,
         c.authority_generation,
         c.daemon_epoch,
         c.next_fence,
     )?;
-    let header = client.make_header(c.command_id, c.action_id, record.context_digest);
     let request = ControlTransferRequest {
-        header: header.clone(),
+        header: client.make_header(c.command_id, c.action_id, record.context_digest),
         dispatch_id: dispatch,
         initial_context_digest: c.initial_context_digest,
         current_secret: secret.expose_secret().into(),
         next_secret: next.expose_secret().into(),
     };
+    Ok(PreparedTransfer {
+        runtime,
+        expected,
+        client,
+        request,
+    })
+}
+
+/// Envoie le transfert puis vérifie l'état publié. À partir de l'envoi, l'effet ne peut plus être
+/// exclu (REQ-TERM-003).
+fn send_transfer(
+    state: &DaemonRuntimeState,
+    record: &TerminalControlRecord,
+    dispatch: DispatchId,
+    prepared: PreparedTransfer,
+) -> Result<TerminalControlObservation, ControlError> {
+    let c = &record.context;
+    let PreparedTransfer {
+        runtime,
+        expected,
+        mut client,
+        request,
+    } = prepared;
     let ControlTransferResponse::Ack { ack } = client.transfer_control(&request)? else {
         return Err("terminal transfer has no correlated acknowledgement".into());
     };
-    if ack.header != header
+    if ack.header != request.header
         || ack.dispatch_id != dispatch
         || ack.initial_context_digest != c.initial_context_digest
         || ack.effective_environment_digest != expected
@@ -468,11 +534,37 @@ fn transfer_and_observe(
     Ok(observation)
 }
 
+/// Réactivation préparée sans contacter l'hôte.
+struct PreparedReacquisition {
+    runtime: std::path::PathBuf,
+    expected: Sha256Digest,
+    client: HostClient,
+    released_by: DispatchId,
+    header: unleash_process_host::HostCommandHeader,
+    request: ControlTransferRequest,
+}
+
 fn reacquire_and_observe(
     state: &DaemonRuntimeState,
     record: &TerminalControlRecord,
     dispatch: DispatchId,
-) -> Result<TerminalControlObservation, ControlError> {
+    control_secrets: &dyn super::ControlSecretSource,
+) -> Result<TerminalControlObservation, super::TerminalEffectError> {
+    super::host_effect(
+        || control_secrets.generate().map_err(Into::into),
+        |next| prepare_reacquisition(state, record, dispatch, &next),
+        |prepared| send_reacquisition(state, record, dispatch, prepared),
+    )
+}
+
+/// Vérifie le retrait antérieur, consomme le permis et prépare la requête, sans écrire à l'hôte.
+/// Le secret suivant a été tiré avant, sans aucune écriture (REQ-TERM-003).
+fn prepare_reacquisition(
+    state: &DaemonRuntimeState,
+    record: &TerminalControlRecord,
+    dispatch: DispatchId,
+    next: &HostControlSecret,
+) -> Result<PreparedReacquisition, ControlError> {
     let c = &record.context;
     let source = c
         .release_source
@@ -502,9 +594,8 @@ fn reacquire_and_observe(
             },
         })?;
     let secret = load_control_secret(&runtime.join(CONTROL_SECRET_FILENAME))?;
-    let next = HostControlSecret::generate();
     reactivation_permission(state, c)?;
-    let mut client = HostClient::connect(
+    let client = HostClient::connect(
         &runtime.join(HOST_SOCKET_FILENAME),
         c.process_run_uuid,
         c.authority_generation,
@@ -513,22 +604,50 @@ fn reacquire_and_observe(
     )?;
     let header = client.make_header(c.command_id, c.action_id, record.context_digest);
     reactivation_permission(state, c)?;
+    let request = ControlTransferRequest {
+        header: header.clone(),
+        dispatch_id: dispatch,
+        initial_context_digest: c.initial_context_digest,
+        current_secret: secret.expose_secret().into(),
+        next_secret: next.expose_secret().into(),
+    };
+    Ok(PreparedReacquisition {
+        runtime,
+        expected,
+        client,
+        released_by: source.dispatch_id,
+        header,
+        request,
+    })
+}
+
+/// Envoie la réactivation puis vérifie l'état publié. À partir de l'envoi, l'effet ne peut plus
+/// être exclu (REQ-TERM-003).
+fn send_reacquisition(
+    state: &DaemonRuntimeState,
+    record: &TerminalControlRecord,
+    dispatch: DispatchId,
+    prepared: PreparedReacquisition,
+) -> Result<TerminalControlObservation, ControlError> {
+    let c = &record.context;
+    let PreparedReacquisition {
+        runtime,
+        expected,
+        mut client,
+        released_by,
+        header,
+        request,
+    } = prepared;
     let response =
         client.reacquire_released_control(&unleash_process_host::ControlReacquisitionRequest {
-            released_by: source.dispatch_id,
-            transfer: ControlTransferRequest {
-                header: header.clone(),
-                dispatch_id: dispatch,
-                initial_context_digest: c.initial_context_digest,
-                current_secret: secret.expose_secret().into(),
-                next_secret: next.expose_secret().into(),
-            },
+            released_by,
+            transfer: request,
         })?;
     let unleash_process_host::ControlReacquisitionResponse::Ack { ack } = response else {
         return Err("terminal reactivation has no native acknowledgement".into());
     };
     let facts = &ack.transfer;
-    if ack.released_by != source.dispatch_id
+    if ack.released_by != released_by
         || facts.header != header
         || facts.dispatch_id != dispatch
         || facts.initial_context_digest != c.initial_context_digest

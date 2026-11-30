@@ -577,12 +577,13 @@ pub(crate) fn guard_observation(
                 ));
             }
         }
-    } else if !proof
-        .is_some_and(|proof| canonical_sha256(phase).is_ok_and(|hash| hash == proof.phase_digest))
-    {
-        return Err(invalid(
+    } else {
+        super::unproven_observation(
+            receipt.state,
+            record.dispatch_id.is_some(),
+            super::proves_phase(phase, proof),
             "terminal input native observation producer not qualified",
-        ));
+        )?;
     }
     Ok(())
 }
