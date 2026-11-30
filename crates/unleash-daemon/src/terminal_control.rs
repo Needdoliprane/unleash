@@ -396,7 +396,7 @@ fn validate_initial_rendezvous(
         &profile.variables,
         &runtime.join("child-tmp"),
     )?)?;
-    if before.effective_environment_digest != Some(expected) {
+    if before.effective_environment_digest != expected {
         return Err("terminal host applied environment differs".into());
     }
     Ok((runtime, expected))
@@ -508,7 +508,7 @@ fn send_transfer(
     validate_manifest(&manifest, record)?;
     if manifest.daemon_epoch != c.daemon_epoch
         || manifest.highest_fence != c.next_fence
-        || manifest.effective_environment_digest != Some(expected)
+        || manifest.effective_environment_digest != expected
     {
         return Err("terminal transfer manifest differs".into());
     }
@@ -572,7 +572,7 @@ fn prepare_reacquisition(
         .ok_or("terminal reactivation source missing")?;
     let (runtime, expected) = validate_initial_rendezvous(state, record)?;
     let before = HostManifest::load_private(&runtime.join(HOST_MANIFEST_FILENAME))?;
-    if !matches!(&before.control_state,Some(unleash_process_host::HostControlState::Released {ack}) if ack.key.dispatch_id==source.dispatch_id && ack.key.header.payload_hash==source.context_digest && ack.key.header.action_id==source.action_id && ack.key.lease_id==c.previous_lease_id && ack.key.header.resource_fence==c.previous_fence)
+    if !matches!(&before.control_state,unleash_process_host::HostControlState::Released {ack} if ack.key.dispatch_id==source.dispatch_id && ack.key.header.payload_hash==source.context_digest && ack.key.header.action_id==source.action_id && ack.key.lease_id==c.previous_lease_id && ack.key.header.resource_fence==c.previous_fence)
         || identity(&unleash_platform::inspect_process_identity(
             c.expected_os_identity.pid,
         )?)? != c.expected_os_identity
@@ -661,7 +661,7 @@ fn send_reacquisition(
     validate_manifest(&manifest, record)?;
     if manifest.daemon_epoch != c.daemon_epoch
         || manifest.highest_fence != c.next_fence
-        || !matches!(&manifest.control_state,Some(unleash_process_host::HostControlState::Active {last_reacquisition:Some(stored)}) if stored.as_ref()==ack.as_ref())
+        || !matches!(&manifest.control_state,unleash_process_host::HostControlState::Active {last_reacquisition:Some(stored)} if stored.as_ref()==ack.as_ref())
     {
         return Err("terminal reactivation published native state differs".into());
     }
@@ -744,7 +744,7 @@ fn validate_manifest(
         || manifest.action_id != c.initial_action_id
         || manifest.process_run_uuid != c.process_run_uuid
         || manifest.authority_generation != c.authority_generation
-        || manifest.allocation_context_digest != Some(c.initial_context_digest)
+        || manifest.allocation_context_digest != c.initial_context_digest
         || manifest.pid != Some(c.expected_os_identity.pid)
         || manifest.pgid != Some(c.expected_os_identity.pgid)
         || manifest.owner_uid != c.expected_os_identity.owner_uid

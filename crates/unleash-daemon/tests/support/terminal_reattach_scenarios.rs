@@ -957,7 +957,7 @@ fn open_controller(
     let header = client.make_header(
         unleash_domain::CommandId::from_u128(0xf011_4401),
         manifest.action_id,
-        manifest.allocation_context_digest.unwrap(),
+        manifest.allocation_context_digest,
     );
     assert!(matches!(
         client
@@ -980,7 +980,7 @@ fn assert_closed_old_controller(
     old_channel: &mut unleash_process_host::HostClient,
 ) {
     use unleash_process_host::{HostClient, HostRequest, HostResponse, load_control_secret};
-    let digest = before.allocation_context_digest.unwrap();
+    let digest = before.allocation_context_digest;
     let header = old_channel.make_header(
         unleash_domain::CommandId::from_u128(0xf011_4402),
         before.action_id,

@@ -235,7 +235,7 @@ async fn fresh_pty_output(native: &unleash_process_host::HostManifest, after: u6
 fn native_retirement(fixture: &LiveFixture) -> unleash_process_host::ControlReleaseAck {
     let manifest = fixture.host_manifest();
     match manifest.control_state {
-        Some(unleash_process_host::HostControlState::Released { ack }) => *ack,
+        unleash_process_host::HostControlState::Released { ack } => *ack,
         other => panic!("native retirement not committed before retained ACK: {other:?}"),
     }
 }
@@ -538,7 +538,7 @@ async fn t_f011_010_prepared_release_with_broker_marker_is_never_abandoned_as_c2
     assert_eq!(before.lease_state, "held");
     assert!(matches!(
         native.control_state,
-        Some(unleash_process_host::HostControlState::Active { .. })
+        unleash_process_host::HostControlState::Active { .. }
     ));
     let secret_before = read_native_secret(&native);
     let request = release_request(fixture, &acquired, 0xf011_81b0);

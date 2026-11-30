@@ -130,7 +130,7 @@ pub enum ProviderProfileQualification {
     Required,
 }
 
-/// Version configurée exacte ; les lignes historiques non attestées ne sont pas projetées.
+/// Version configurée exacte : toute ligne de `provider_profiles` en est une (`REQ-MODEL-012`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfiguredProviderProfile {
     /// Clé technique opaque, indépendante de l'UUID/version.
@@ -186,8 +186,7 @@ impl UnleashStore {
         self.project_snapshot(|conn| {
             let mut statement = conn.prepare(
                 "SELECT profile_id, MAX(profile_version) FROM provider_profiles
-                 WHERE scope_kind = ?1 AND scope_owner_key = ?2
-                   AND profile_id IS NOT NULL AND profile_version IS NOT NULL AND profile_id > ?3
+                 WHERE scope_kind = ?1 AND scope_owner_key = ?2 AND profile_id > ?3
                  GROUP BY profile_id ORDER BY profile_id LIMIT ?4",
             )?;
             let mut rows = statement.query(params![scope_kind, scope_owner, after, limit + 1])?;
@@ -643,7 +642,8 @@ impl ProfileRow {
     }
 }
 
-/// Lecture exacte sans fallback et sans promotion d'une référence historique.
+/// Lecture exacte d'une version configurée ; toute divergence entre ses métadonnées et son
+/// contenu est une violation, jamais une valeur par défaut.
 pub(crate) fn resolve(
     conn: &Connection,
     profile: Uuid,

@@ -199,7 +199,7 @@ fn read_host_log(
     let c = &record.context;
     let runtime = root.join("process-hosts").join(c.host_id.to_string());
     let manifest = HostManifest::load_private(&runtime.join(HOST_MANIFEST_FILENAME))?;
-    if manifest.allocation_context_digest != Some(record.context_digest)
+    if manifest.allocation_context_digest != record.context_digest
         || manifest.process_run_uuid != c.process_run_uuid
         || manifest.host_id != c.host_id
         || manifest.action_id != c.action_id
@@ -230,7 +230,7 @@ fn read_host_log(
         return Err("terminal handshake refused".into());
     };
     if os_identity.pid != binding.pid
-        || allocation_context_digest != Some(record.context_digest)
+        || allocation_context_digest != record.context_digest
         || effective_environment_digest != manifest.effective_environment_digest
     {
         return Err("terminal live identity differs".into());
@@ -740,9 +740,10 @@ fn prepare_host_launch(
     let effective = explicit_environment_v1(&profile.variables, &runtime.join("child-tmp"))?;
     let expected = effective_environment_digest_v1(&effective)?;
     let spec = HostBootstrapSpec {
-        environment_mode: Some(EnvironmentMode::ExplicitV1),
-        expected_effective_environment_digest: Some(expected),
-        allocation_context_digest: Some(record.context_digest),
+        protocol_version: unleash_process_host::FencingGate::PROTOCOL_VERSION,
+        environment_mode: EnvironmentMode::ExplicitV1,
+        expected_effective_environment_digest: expected,
+        allocation_context_digest: record.context_digest,
         runtime_dir: runtime.clone(),
         host_id: c.host_id,
         process_id: c.process_id,
@@ -792,10 +793,27 @@ fn spawn_registered_host(
         .parent()
         .ok_or("daemon executable has no directory")?
         .join("unleash-process-host");
-    let child = state
+    let mut child = state
         .terminal_host_launcher
         .spawn(&executable, &bootstrap)?;
-    let host_identity = unleash_platform::inspect_process_identity(child.id())?;
+    let host_identity = match unleash_platform::inspect_process_identity(child.id()) {
+        Ok(identity) => identity,
+        Err(error) => {
+            if let Ok(Some(status)) = child.try_wait() {
+                let first_line =
+                    crate::terminal_host_launcher::read_host_stderr_first_line(&spec.runtime_dir);
+                tracing::warn!(
+                    host_id = %c.host_id,
+                    pid = child.id(),
+                    status = %status,
+                    diagnostic = first_line.as_deref().unwrap_or(""),
+                    "unleash-process-host exited before identity inspection"
+                );
+                return Err(host_early_exit_error(status, first_line.as_deref()));
+            }
+            return Err(error.into());
+        }
+    };
     {
         let mut children = state
             .terminal_children
@@ -819,7 +837,39 @@ fn spawn_registered_host(
     Ok(host_identity)
 }
 
+fn try_wait_spawned_host(
+    state: &DaemonRuntimeState,
+    pid: u32,
+) -> Result<Option<std::process::ExitStatus>, TerminalError> {
+    let mut children = state
+        .terminal_children
+        .lock()
+        .map_err(|_| "terminal child registry poisoned")?;
+    let Some(index) = children.iter().position(|child| child.id() == pid) else {
+        return Ok(None);
+    };
+    let Some(status) = children
+        .get_mut(index)
+        .and_then(|child| child.try_wait().ok().flatten())
+    else {
+        return Ok(None);
+    };
+    let _ = children.swap_remove(index).wait();
+    Ok(Some(status))
+}
+
+fn host_early_exit_error(
+    status: std::process::ExitStatus,
+    diagnostic: Option<&str>,
+) -> TerminalError {
+    match diagnostic {
+        Some(line) => format!("unleash-process-host exited before ready ({status}): {line}").into(),
+        None => format!("unleash-process-host exited before ready ({status})").into(),
+    }
+}
+
 fn connect_spawned_host(
+    state: &DaemonRuntimeState,
     record: &unleash_store::TerminalAllocationRecord,
     launch: &HostLaunch,
     expected_host: &unleash_platform::OsProcessIdentity,
@@ -840,16 +890,31 @@ fn connect_spawned_host(
             c.resource_fence,
         ) {
             Ok(client) => break client,
-            Err(_) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(10));
+            Err(error) => {
+                if let Some(status) = try_wait_spawned_host(state, expected_host.pid)? {
+                    let first_line =
+                        crate::terminal_host_launcher::read_host_stderr_first_line(runtime);
+                    tracing::warn!(
+                        host_id = %c.host_id,
+                        pid = expected_host.pid,
+                        status = %status,
+                        diagnostic = first_line.as_deref().unwrap_or(""),
+                        "unleash-process-host exited before control socket became ready"
+                    );
+                    return Err(host_early_exit_error(status, first_line.as_deref()));
+                }
+                if std::time::Instant::now() < deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                } else {
+                    return Err(error.into());
+                }
             }
-            Err(error) => return Err(error.into()),
         }
     };
     client.verify_owned_peer(expected_host)?;
     let before = HostManifest::load_private(&runtime.join(HOST_MANIFEST_FILENAME))?;
-    if before.allocation_context_digest != Some(record.context_digest)
-        || before.effective_environment_digest != Some(expected)
+    if before.allocation_context_digest != record.context_digest
+        || before.effective_environment_digest != expected
         || before.action_id != c.action_id
         || before.host_id != c.host_id
         || before.process_id != c.process_id
@@ -889,8 +954,8 @@ fn acknowledge_spawned_host(
     else {
         return Err("host did not acknowledge launch".into());
     };
-    if effective_environment_digest != Some(expected)
-        || allocation_context_digest != Some(record.context_digest)
+    if effective_environment_digest != expected
+        || allocation_context_digest != record.context_digest
         || os_identity.owner_uid != unleash_platform::effective_uid()
     {
         return Err("host applied proof differs".into());
@@ -909,7 +974,7 @@ fn observe_spawned_host(
     let runtime = &launch.spec.runtime_dir;
     let secret = &launch.secret;
     let expected = launch.expected;
-    let mut client = connect_spawned_host(record, launch, expected_host)?;
+    let mut client = connect_spawned_host(state, record, launch, expected_host)?;
     let os_identity = acknowledge_spawned_host(state, record, launch, &mut client)?;
     client.verify_owned_peer(expected_host)?;
     let header = client.make_header(

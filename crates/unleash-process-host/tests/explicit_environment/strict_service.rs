@@ -112,7 +112,7 @@ fn strict_spec(root: &Path) -> HostBootstrapSpec {
         std::fs::create_dir(path).unwrap();
     }
     let mut launch = spec(&runtime);
-    launch.environment_mode = Some(EnvironmentMode::StrictServiceV1);
+    launch.environment_mode = EnvironmentMode::StrictServiceV1;
     launch.cwd = work.canonicalize().unwrap();
     launch.arguments = vec![
         "strict_service::child".into(),
@@ -125,8 +125,7 @@ fn strict_spec(root: &Path) -> HostBootstrapSpec {
     launch.isolation_profile_kind = Some(IsolationProfileKind::WorkspaceCommand);
     launch.explicit_env = BTreeMap::from([("LANG".into(), "C".into())]);
     let env = explicit_environment_v1(&launch.explicit_env, &launch.cwd.join("child-tmp")).unwrap();
-    launch.expected_effective_environment_digest =
-        Some(effective_environment_digest_v1(&env).unwrap());
+    launch.expected_effective_environment_digest = effective_environment_digest_v1(&env).unwrap();
     launch.strict_spec = Some(StrictIsolationSpec {
         profile_kind: IsolationProfileKind::WorkspaceCommand,
         assigned_write_roots: vec![launch.cwd.clone()],
@@ -206,8 +205,7 @@ fn t_f012_015_service_strict_accepts_owned_loopback_fd_and_denies_egress() {
         spec.expected_effective_environment_digest
     );
     assert_eq!(
-        manifest.effective_environment_digest,
-        Some(report.environment_digest),
+        manifest.effective_environment_digest, report.environment_digest,
         "observed child environment keys: {:?}",
         report.environment_keys
     );
@@ -270,11 +268,11 @@ fn assert_authenticated_manifest(
             .unwrap();
     assert_eq!(proof.child_identity(), identity);
     assert_eq!(
-        Some(proof.allocation_context_digest()),
+        proof.allocation_context_digest(),
         manifest.allocation_context_digest
     );
     assert_eq!(
-        Some(proof.environment_digest()),
+        proof.environment_digest(),
         manifest.effective_environment_digest
     );
     assert_eq!(
@@ -298,7 +296,7 @@ fn assert_proof_refusals(spec: &HostBootstrapSpec, host: &unleash_platform::OsPr
         .is_err()
     );
     let mut other_launch = spec.clone();
-    other_launch.allocation_context_digest = Some(Sha256Digest::from_bytes(b"another allocation"));
+    other_launch.allocation_context_digest = Sha256Digest::from_bytes(b"another allocation");
     assert!(
         attest_strict_service_launch(
             &other_launch,
@@ -355,8 +353,8 @@ fn t_f012_015_strict_service_refuses_incompatible_launch_before_prepared() {
             unleash_process_host::store_canary_secrets(&path, &["synthetic-canary"]).unwrap();
             spec.canaries_secret_path = Some(path);
         }),
-        ("legacy ExplicitV1 refuses Strict", |spec| {
-            spec.environment_mode = Some(EnvironmentMode::ExplicitV1);
+        ("terminal environment under a strict service", |spec| {
+            spec.environment_mode = EnvironmentMode::ExplicitV1;
         }),
     ];
     for (label, reconfigure) in cases {

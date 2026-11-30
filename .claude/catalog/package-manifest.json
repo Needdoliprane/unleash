@@ -14,7 +14,7 @@
     "cache/"
   ],
   "hash_algorithm": "sha256",
-  "source_tree_digest": "9deb8feac172366d4f270a1ada664efab46ba6cd937af9448d9b582c628ded28",
+  "source_tree_digest": "84d0e31b2aa780d7f2affdd31fe100b05d1518c2b28cf962a835ff839245b068",
   "files": [
     {
       "path": "INDEX.md",
@@ -294,8 +294,8 @@
     },
     {
       "path": "architecture/adr/ADR-23-current-database-schema.md",
-      "sha256": "eb912e5ebfa9d45a42c1946f49f2f2db81ab5fa0a51cd86ea603b6aec5b8c048",
-      "bytes": 3841,
+      "sha256": "5133724076cec8afa03dcb923bb4895d7da54a70a052ddb237820b5810c6411b",
+      "bytes": 4009,
       "media_type": "text/markdown"
     },
     {
@@ -372,8 +372,8 @@
     },
     {
       "path": "architecture/process-supervision.md",
-      "sha256": "f20005a2fb4701a41e1b30b8d16e51407856c648cb380cca29ea404daf0dba78",
-      "bytes": 9671,
+      "sha256": "2980ca44131cff9e6631004e338a3efbcc85ab4cbfe7c15f2715270f87c6ff21",
+      "bytes": 11854,
       "media_type": "text/markdown"
     },
     {
@@ -408,8 +408,8 @@
     },
     {
       "path": "architecture/sqlite-design.md",
-      "sha256": "1ab4b83616fd12fea3e4f2f6934cce63bd2cc144cae5856d57e6750e955d93af",
-      "bytes": 80417,
+      "sha256": "832ef5da69fd52172f3be37fd229c72d3ab7880ec69ed047c568aedcabe6be0d",
+      "bytes": 81158,
       "media_type": "text/markdown"
     },
     {
@@ -1542,8 +1542,8 @@
     },
     {
       "path": "features/F011-terminal-pool/interfaces.md",
-      "sha256": "8dc780f9953917254d94089dbe323a777004bb3bff2eeeb7573102cfb8c430a1",
-      "bytes": 24136,
+      "sha256": "390bd74121d6bb09730be13d3904b460abb36ce90f37e3aa095fcbf604b89554",
+      "bytes": 24759,
       "media_type": "text/markdown"
     },
     {
@@ -1560,8 +1560,8 @@
     },
     {
       "path": "features/F011-terminal-pool/tests.md",
-      "sha256": "2324b35ce52600ed6adb28e1bce01d5531a30ab9167e13f004cd20fce6c3374b",
-      "bytes": 9778,
+      "sha256": "db6f3f556f8af216e401023d71980f15718a4d67d3f2e969457a3eb7e2ec7a5e",
+      "bytes": 10349,
       "media_type": "text/markdown"
     },
     {
@@ -1584,8 +1584,8 @@
     },
     {
       "path": "features/F012-model-api-router/interfaces.md",
-      "sha256": "34b96a4416d89905c5719ddd33987edb4b542ad84dd91e13423585b05e8f2282",
-      "bytes": 43921,
+      "sha256": "b970bd0411db9ef38c8d08677ae0ab05c86b85d71c050b55f80b47cbf2926466",
+      "bytes": 44397,
       "media_type": "text/markdown"
     },
     {
@@ -1602,8 +1602,8 @@
     },
     {
       "path": "features/F012-model-api-router/tests.md",
-      "sha256": "0079b775f4756231faeaea82d1b919b164268fbaa3b623ce61d38ce540f29e9b",
-      "bytes": 15456,
+      "sha256": "fbcff01076a4a0d79a758ce8be02bbe6d07376d8ea59815313babf7847377a42",
+      "bytes": 15702,
       "media_type": "text/markdown"
     },
     {

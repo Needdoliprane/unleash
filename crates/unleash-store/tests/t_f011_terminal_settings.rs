@@ -107,7 +107,7 @@ fn t_f011_001_omission_preserves_pool_revisions_and_explicit_update_preserves_fr
     assert_eq!(
         pools(&store),
         frozen,
-        "legacy patch must not touch auxiliary pools"
+        "partial patch omitting terminal_runtime must not touch auxiliary pools"
     );
     let mut cfg = configuration("C");
     cfg.max_hosts = 3;

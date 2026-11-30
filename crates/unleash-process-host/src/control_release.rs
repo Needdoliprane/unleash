@@ -111,8 +111,8 @@ pub struct ControlReacquisitionAck {
     pub released_by: DispatchId,
 }
 
-/// Native ownership state; an absent field in an old manifest is unqualified
-/// for retirement, rather than evidence that retirement has occurred.
+/// Native ownership state. Always present in a manifest of the current contract: a manifest
+/// that omits it is refused, and never stands for an unqualified or retired control.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum HostControlState {

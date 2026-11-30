@@ -133,6 +133,17 @@ pub enum ProcessHostError {
         reason: String,
     },
 
+    /// Un manifeste, un bootstrap, un en-tête de commande ou un message reçu ne porte pas la
+    /// forme ou la version du contrat courant (`REQ-TERM-002`, `REQ-TERM-003`).
+    /// Refusé avant tout effet ; aucune valeur par défaut ne restitue un comportement antérieur.
+    #[error("Contrat {artifact} non respecté (PROTOCOL_INCOMPATIBLE) : {detail}")]
+    ContractViolation {
+        /// Nature du document reçu (manifeste, bootstrap, en-tête de commande, accord de handshake).
+        artifact: &'static str,
+        /// Écart constaté, sans contenu de document ni secret.
+        detail: String,
+    },
+
     /// Erreur de la couche plateforme OS.
     #[error("Erreur plateforme OS : {0}")]
     Platform(#[from] PlatformError),
@@ -216,7 +227,9 @@ impl ProcessHostError {
                 RetryClass::Never,
             ),
             Self::Platform(err) => platform_to_ipc(err, self.to_string()),
-            Self::Protocol(ProtocolError::ProtocolIncompatible { .. }) => IpcError::new(
+            // L'émetteur parle une autre révision du contrat : rien à réconcilier ni à réessayer.
+            Self::Protocol(ProtocolError::ProtocolIncompatible { .. })
+            | Self::ContractViolation { .. } => IpcError::new(
                 ErrorCode::ProtocolIncompatible,
                 None,
                 self.to_string(),
@@ -318,5 +331,14 @@ mod tests {
             ipc5.reason_code,
             Some(ReasonCode::IsolationObligationUnenforceable)
         );
+
+        let e6 = ProcessHostError::ContractViolation {
+            artifact: "bootstrap",
+            detail: "forme du document incompatible avec le contrat courant".into(),
+        };
+        let ipc6 = e6.to_ipc_error(Some(CommandId::from_u128(13)));
+        assert_eq!(ipc6.code, ErrorCode::ProtocolIncompatible);
+        assert_eq!(ipc6.retry_class, RetryClass::Never);
+        assert_eq!(ipc6.command_id, Some(CommandId::from_u128(13)));
     }
 }

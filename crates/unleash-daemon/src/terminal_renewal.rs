@@ -375,7 +375,7 @@ fn validate_manifest(m: &HostManifest, c: &TerminalRenewalContext) -> Result<(),
         || m.authority_generation != c.authority_generation
         || m.daemon_epoch != c.daemon_epoch
         || m.highest_fence != c.resource_fence
-        || m.allocation_context_digest != Some(c.initial_context_digest)
+        || m.allocation_context_digest != c.initial_context_digest
         || m.pid != Some(expected.pid)
         || m.pgid != Some(expected.pgid)
         || m.owner_uid != expected.owner_uid
@@ -449,7 +449,7 @@ fn rendezvous(
         &profile.variables,
         &runtime.join("child-tmp"),
     )?)?;
-    if before.effective_environment_digest != Some(expected) {
+    if before.effective_environment_digest != expected {
         return Err("terminal renewal applied environment changed".into());
     }
     Ok((runtime, expected))
@@ -546,12 +546,13 @@ fn capture_response(
         last_confirmed_input_seq,
         unknown_input_seqs,
         secret_rotated,
+        ..
     } = response
     else {
         return Err("terminal renewal handshake refused".into());
     };
-    if *allocation_context_digest != Some(c.initial_context_digest)
-        || *effective_environment_digest != Some(environment)
+    if *allocation_context_digest != c.initial_context_digest
+        || *effective_environment_digest != environment
         || *process_run_uuid != c.process_run_uuid
         || *authority_generation != c.authority_generation
         || *daemon_epoch != c.daemon_epoch
@@ -567,7 +568,7 @@ fn capture_response(
     }
     let manifest = HostManifest::load_private(&runtime.join(HOST_MANIFEST_FILENAME))?;
     validate_manifest(&manifest, c)?;
-    if manifest.effective_environment_digest != Some(environment) {
+    if manifest.effective_environment_digest != environment {
         return Err("terminal renewal native environment differs".into());
     }
     Ok(TerminalRenewalObservation {
@@ -611,7 +612,7 @@ fn capture_resize(
     validate_manifest(&manifest, c)?;
     if Some(dimensions) != c.resize
         || os_identity != c.expected_os_identity
-        || manifest.effective_environment_digest != Some(environment)
+        || manifest.effective_environment_digest != environment
         || manifest.in_flight_input_seq.is_some()
     {
         return Err("terminal resize native observation differs".into());

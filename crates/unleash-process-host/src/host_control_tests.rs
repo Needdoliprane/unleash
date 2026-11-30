@@ -13,7 +13,7 @@ mod release_tests;
 #[path = "host_transfer_ack_tests.rs"]
 mod transfer_ack_tests;
 
-const SECRET: &str = "synthetic-control-regression-secret";
+const SECRET: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 struct FailAtC5;
 impl HostCutpointObserver for FailAtC5 {
     fn hit(&self, point: HostInputCutpoint) -> Result<(), ProcessHostError> {
@@ -57,11 +57,10 @@ fn fixture_with_observer(
     )
     .unwrap();
     let spec = HostBootstrapSpec {
-        environment_mode: Some(EnvironmentMode::ExplicitV1),
-        expected_effective_environment_digest: Some(expected),
-        allocation_context_digest: Some(Sha256Digest::from_bytes(
-            b"synthetic host component context",
-        )),
+        protocol_version: crate::FencingGate::PROTOCOL_VERSION,
+        environment_mode: EnvironmentMode::ExplicitV1,
+        expected_effective_environment_digest: expected,
+        allocation_context_digest: Sha256Digest::from_bytes(b"synthetic host component context"),
         runtime_dir: runtime.clone(),
         host_id: HostId::from_u128(1),
         process_id: ProcessId::from_u128(2),
@@ -244,7 +243,7 @@ fn t_f011_control_correlated_lost_ack_replays_without_rotation_or_spawn() {
             Sha256Digest::from_bytes(b"accepted-control-context"),
         ),
         dispatch_id: unleash_domain::DispatchId::from_u128(32),
-        initial_context_digest: spec.allocation_context_digest.unwrap(),
+        initial_context_digest: spec.allocation_context_digest,
         current_secret: SECRET.into(),
         next_secret: "synthetic-correlated-successor-secret".into(),
     };

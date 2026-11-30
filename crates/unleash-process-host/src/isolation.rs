@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Isolation OS stricte (mode `strict` Q-05) et préparation d'environnement épuré (`security-boundaries.md`).
+//! Isolation OS stricte (mode `strict` Q-05) appliquée à l'environnement explicite qualifié du
+//! lancement (`security-boundaries.md`).
 //!
 //! - Sur macOS : génère un profil Seatbelt SBPL v1 appliqué via `/usr/bin/sandbox-exec`, refusant la
 //!   lecture de `data_root`, du répertoire du socket, de `~/Library/Keychains` / `/Library/Keychains`
@@ -34,7 +35,8 @@ use crate::error::ProcessHostError;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IsolationMode {
-    /// Mode par défaut : non confiné au niveau OS, environnement épuré sans secrets généraux.
+    /// Mode par défaut : non confiné au niveau OS ; l'environnement de l'enfant est l'environnement
+    /// explicite qualifié du lancement, rien de l'hôte n'est hérité.
     Standard,
     /// Mode strict : exige un confinement OS effectif et fail-closed (`IsolationUnavailable` sinon).
     Strict,
@@ -264,106 +266,16 @@ fn is_executable_file(path: &Path) -> bool {
     meta.is_file() && (meta.permissions().mode() & 0o111) != 0
 }
 
-/// Reconstruit un environnement propre et explicite sans hériter des secrets généraux du parent.
-#[must_use]
-pub fn build_clean_child_env(
-    explicit_env: &BTreeMap<String, String>,
-    assigned_tmp_dir: Option<&Path>,
-) -> BTreeMap<String, String> {
-    let mut env = BTreeMap::new();
-    // Conserver uniquement des variables système minimales non secrètes si non surchargées.
-    for key in ["PATH", "LANG", "LC_ALL", "TERM"] {
-        if let Some(val) = std::env::var_os(key).and_then(|v| v.into_string().ok()) {
-            env.insert(key.to_owned(), val);
-        }
-    }
-    env.entry("PATH".to_owned())
-        .or_insert_with(|| String::from("/usr/bin:/bin:/usr/sbin:/sbin"));
-    env.entry("TERM".to_owned())
-        .or_insert_with(|| String::from("xterm-256color"));
-
-    if let Some(tmp) = assigned_tmp_dir {
-        env.insert(String::from("TMPDIR"), tmp.display().to_string());
-    }
-
-    for (k, v) in explicit_env {
-        // Ne jamais injecter de variable de contrôle interne Unleash ni de nom vide/nul.
-        if !k.is_empty()
-            && !k.contains('\0')
-            && !v.contains('\0')
-            && !k.starts_with("UNLEASH_HOST_")
-        {
-            env.insert(k.clone(), v.clone());
-        }
-    }
-
-    env
-}
-
-/// Prépare la commande finale de lancement en appliquant strictement `isolation_mode`.
+/// Prépare la commande finale du lancement strict : rend le profil, le dépose, le sonde, puis
+/// l'applique sans jamais revenir au mode `standard` (`Q-05`, `security-boundaries.md`).
 ///
-/// En mode `Strict`, tout défaut de backend ou d'obligation échoue en `IsolationUnavailable`
-/// sans jamais effectuer de repli vers `Standard`.
+/// `clean_env` est l'environnement explicite qualifié du lancement
+/// ([`crate::manifest::explicit_environment_v1`]) ; rien n'est hérité ici.
 ///
 /// # Errors
 /// - [`ProcessHostError::IsolationBackendMissing`] si le backend requis est absent.
 /// - [`ProcessHostError::IsolationObligationUnenforceable`] si une règle ne peut être imposée.
-/// - [`ProcessHostError::InvalidArgument`] si le programme est vide.
-pub fn prepare_launch_command(
-    program: &str,
-    args: &[String],
-    explicit_env: &BTreeMap<String, String>,
-    isolation_mode: IsolationMode,
-    strict_spec: Option<&StrictIsolationSpec>,
-    probe: &dyn IsolationBackendProbe,
-) -> Result<PreparedLaunchCommand, ProcessHostError> {
-    if program.trim().is_empty() || program.contains('\0') {
-        return Err(ProcessHostError::InvalidArgument {
-            reason: String::from("programme enfant vide ou contenant un octet nul"),
-        });
-    }
-
-    let first_write_root =
-        strict_spec.and_then(|s| s.assigned_write_roots.first().map(PathBuf::as_path));
-    let clean_env = build_clean_child_env(explicit_env, first_write_root);
-
-    match isolation_mode {
-        IsolationMode::Standard => Ok(PreparedLaunchCommand {
-            executable: PathBuf::from(program),
-            args: args.to_vec(),
-            clean_env,
-            backend_name: String::from("none_standard"),
-            profile_digest: None,
-            profile_path: None,
-        }),
-        IsolationMode::Strict => {
-            let spec = strict_spec.ok_or_else(|| ProcessHostError::IsolationObligationUnenforceable {
-                backend: String::from(current_strict_backend_name()),
-                reason: String::from("spécification d'isolation stricte absente"),
-                remediation: String::from(
-                    "Fournir une StrictIsolationSpec complète ou repasser explicitement le projet en standard",
-                ),
-            })?;
-            prepare_strict_launch_command(program, args, clean_env, spec, probe)
-        }
-    }
-}
-
-const fn current_strict_backend_name() -> &'static str {
-    #[cfg(target_os = "macos")]
-    {
-        "macos-seatbelt"
-    }
-    #[cfg(target_os = "linux")]
-    {
-        "linux-bubblewrap"
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        "unsupported-os"
-    }
-}
-
+/// - [`ProcessHostError::InvalidArgument`] si le programme est vide ou le profil invalide.
 pub(crate) fn prepare_strict_launch_command(
     program: &str,
     args: &[String],
@@ -924,12 +836,11 @@ mod tests {
                 detail: "binary absent".into(),
             },
         };
-        let err = prepare_launch_command(
+        let err = prepare_strict_launch_command(
             "/bin/echo",
             &["hi".into()],
-            &BTreeMap::new(),
-            IsolationMode::Strict,
-            Some(&spec),
+            BTreeMap::new(),
+            &spec,
             &probe,
         )
         .unwrap_err();

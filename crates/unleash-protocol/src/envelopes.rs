@@ -20,6 +20,13 @@ pub const PROTOCOL_VERSION_V2: &str = "unleash.ipc.v2";
 /// Constante de version protocolaire obsolète `unleash.ipc.v1`.
 pub const PROTOCOL_VERSION_V1: &str = "unleash.ipc.v1";
 
+/// Version courante du protocole privé entre le daemon et `unleash-process-host`.
+///
+/// L'en-tête de chaque commande, le bootstrap, le manifeste du host et l'accusé de handshake la
+/// portent. Un changement incompatible de l'un de ces documents l'incrémente ; toute autre version
+/// est refusée avant tout effet.
+pub const HOST_PROTOCOL_VERSION: u32 = 2;
+
 /// Plafond maximal d'octets pour un import de données `client_upload` (10 MiB = `10_485_760` octets).
 pub const MAX_CLIENT_UPLOAD_BYTES: u64 = 10 * 1024 * 1024;
 

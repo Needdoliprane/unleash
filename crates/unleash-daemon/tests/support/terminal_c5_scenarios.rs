@@ -1026,8 +1026,29 @@ async fn t_f011_005_c5_fixture_uses_real_configured_scope_and_native_pty() {
         unleash_platform::ProcessVerification::Match
     ));
     assert!(manifest.pid.is_some_and(|pid| pid > 0));
-    assert!(manifest.allocation_context_digest.is_some());
-    assert!(manifest.effective_environment_digest.is_some());
+    // Le manifeste publié par l'hôte réel porte les champs obligatoires du contrat courant
+    // (`REQ-TERM-009`) ; leur absence n'est plus une valeur par défaut admise.
+    let published: Value = serde_json::from_slice(
+        &std::fs::read(
+            manifest
+                .control_secret_path
+                .parent()
+                .unwrap()
+                .join(unleash_process_host::HOST_MANIFEST_FILENAME),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    for field in [
+        "effective_environment_digest",
+        "allocation_context_digest",
+        "control_state",
+    ] {
+        assert!(
+            published.get(field).is_some_and(|value| !value.is_null()),
+            "champ `{field}` absent du manifeste publié : {published}"
+        );
+    }
     assert_eq!(acquired.get("input_seq").and_then(Value::as_u64), Some(0));
     assert!(!marker.exists(), "C5 has not been reached without an input");
     assert!(

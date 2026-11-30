@@ -71,8 +71,8 @@ invalide les anciens canaux et l'ancien secret et enregistre l'absence de
 contrôleur. Il ne ferme ni le PTY ni le processus. Un ancien secret sur une
 nouvelle connexion n'autorise pas davantage d'entrée ou de redimensionnement.
 Les lectures autorisées et l'arrêt explicitement autorisé conservent leur
-contrat propre. Un ancien manifeste sans qualification de ce protocole reste
-lisible ; il ne prouve pas une capacité de retrait et ne déclenche aucun repli.
+contrat propre. Un ancien manifeste sans qualification de ce protocole est
+refusé avant tout effet par `PROTOCOL_INCOMPATIBLE` ([contrat courant](../../architecture/process-supervision.md#protocole-de-lancement)) ; il n'est pas relu et ne déclenche aucun repli.
 
 Après ACK natif attribuable et observation engagée, `ActionObserved` contient
 `terminal_release` : `command_id`, `receipt_id`, `terminal_id`,
@@ -157,6 +157,8 @@ Une forme invalide retourne `InvalidArgument`. Un reçu ou une référence étra
 ## Préparation durable de l’allocation
 
 Dans la variante de création par un opérateur humain, le service obtient le principal depuis la session authentifiée. Il résout la mission, la portée et la commande effective avant de passer au writer. Le port initial V010 couvre un programme absolu, un répertoire qualifié dans la racine principale du projet et une référence d’environnement versionnée et épinglée par digest. Le service reste responsable de vérifier cette référence et de résoudre chemins et symlinks. Les chaînes fournies par le client n’attestent aucune de ces vérifications.
+
+Le bootstrap privé déposé pour le host déclare toujours le mode d'environnement qualifié du lancement, l'empreinte attendue de l'environnement effectif et l'empreinte de l'allocation ; le manifeste du host et l'accusé de handshake rendent les empreintes appliquées et l'état de contrôle natif. Un document amputé d'un de ces champs est refusé avant tout effet ([contrat courant](../../architecture/process-supervision.md#protocole-de-lancement)) ; aucun terminal ne reçoit l'environnement de son lanceur.
 
 Le writer revalide acteur, principal, révisions de mission et de projet et politique. Il engage ensemble le reçu, le bail et les réservations auxiliaires du host, de l’enfant et du PTY, distinctes du pool d’exécution. Un rejeu rend le même reçu et la même préparation. L’événement d’allocation décrit l’état `preparing`. La propriété active est vérifiée aussi contre le registre des terminaux et processus au moment du dispatch et lors de sa résolution.
 

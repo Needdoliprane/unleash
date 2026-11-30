@@ -50,7 +50,7 @@ fn request(client: &HostClient, spec: &HostBootstrapSpec) -> ControlTransferRequ
             Sha256Digest::from_bytes(b"synthetic accepted transfer context"),
         ),
         dispatch_id: unleash_domain::DispatchId::from_u128(0xf011_a003),
-        initial_context_digest: spec.allocation_context_digest.unwrap(),
+        initial_context_digest: spec.allocation_context_digest,
         current_secret: SECRET.into(),
         next_secret: "synthetic-transfer-ack-fixture-next".into(),
     }

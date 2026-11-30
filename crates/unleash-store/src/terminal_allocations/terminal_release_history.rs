@@ -122,7 +122,7 @@ pub fn qualify_terminal_release_history_source(
         validate_historical_dispatch(conn, &broker, &intent, target.dispatch_id)?;
     let key = TerminalReleaseNativeKey {
         header: HistoricalTransferHeader {
-            protocol_version: 1,
+            protocol_version: unleash_protocol::HOST_PROTOCOL_VERSION,
             process_run_uuid: c.process_run_uuid,
             authority_generation: c.authority_generation,
             daemon_epoch: c.daemon_epoch,

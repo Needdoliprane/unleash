@@ -201,12 +201,14 @@ impl fmt::Debug for HostRequest {
 pub enum HostResponse {
     /// Accusé du handshake authentifié et état courant après fencing/rotation.
     HandshakeAck {
-        /// Effective explicit environment verified before spawn; absent on legacy hosts.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        effective_environment_digest: Option<unleash_domain::Sha256Digest>,
-        /// Allocation link supplied by the authenticated launcher.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        allocation_context_digest: Option<unleash_domain::Sha256Digest>,
+        /// Version du protocole privé portée par cet accord
+        /// ([`crate::FencingGate::PROTOCOL_VERSION`]) ; toute autre version est refusée.
+        protocol_version: u32,
+        /// Empreinte de l'environnement effectif explicite, vérifiée avant le lancement.
+        /// Toujours présente : son absence est un refus du contrat courant.
+        effective_environment_digest: unleash_domain::Sha256Digest,
+        /// Lien d'allocation fourni par le lanceur authentifié. Toujours présent.
+        allocation_context_digest: unleash_domain::Sha256Digest,
         /// UUID de l'exécution physique.
         process_run_uuid: ProcessRunUuid,
         /// Lignée active confirmée.
@@ -282,7 +284,7 @@ mod tests {
     #[test]
     fn host_request_debug_never_leaks_secrets() {
         let header = HostCommandHeader {
-            protocol_version: 1,
+            protocol_version: crate::FencingGate::PROTOCOL_VERSION,
             process_run_uuid: ProcessRunUuid::from_u128(1),
             authority_generation: AuthorityGeneration::from_u128(2),
             daemon_epoch: DaemonEpoch::new(1),
@@ -317,7 +319,7 @@ mod tests {
             let secret = format!("sec-cur-{s_a}");
             let next_secret = format!("sec-rot-{s_b}");
             let header = HostCommandHeader {
-                protocol_version: 1,
+                protocol_version: crate::FencingGate::PROTOCOL_VERSION,
                 process_run_uuid: ProcessRunUuid::from_u128(11),
                 authority_generation: AuthorityGeneration::from_u128(22),
                 daemon_epoch: DaemonEpoch::new(epoch),

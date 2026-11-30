@@ -4,7 +4,7 @@
 
 ## Décision
 
-La V1 publiée fournira le premier schéma de référence. Jusqu’à cette publication, chaque révision fournit le SQL complet du schéma courant pour SQLite et pour le profil MySQL en qualification. Une évolution modifie ce SQL de création. Le développeur arrête l’instance concernée, recrée explicitement la base de développement désignée, puis repart des fixtures de cette révision.
+La V1 publiée fournira le premier schéma de référence. Jusqu’à cette publication, chaque révision fournit le SQL complet du schéma courant pour SQLite et pour le profil MySQL en qualification. Une évolution modifie ce SQL de création. Chaque évolution du SQL de création incrémente le numéro de version du schéma courant (`CURRENT_SCHEMA_VERSION`), qui identifie aussi les sauvegardes compatibles. Le développeur arrête l’instance concernée, recrée explicitement la base de développement désignée, puis repart des fixtures de cette révision.
 
 - Une base vide reçoit directement le schéma courant. SQLite engage sa création dans une transaction. MySQL qualifie le schéma complet avant la première admission.
 - Le Store vérifie en lecture toute base non vide avant admission ou modification du schéma, des données ou de l’état d’autorité. Une base d’une autre révision, incomplète ou inconnue est refusée. Les fichiers techniques de lecture du WAL suivent le profil natif de SQLite. La recréation est réservée à une base de développement explicitement désignée et reste extérieure au démarrage du daemon.

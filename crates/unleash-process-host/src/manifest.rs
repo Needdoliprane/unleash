@@ -41,6 +41,20 @@ pub const CONTROL_SECRET_FILENAME: &str = "control.secret";
 /// Nom du fichier optionnel contenant les secrets canaris pour redaction des logs (`0600`).
 pub const CANARY_SECRETS_FILENAME: &str = "canaries.secret";
 
+/// Longueur d'une capacité de contrôle native, telle que [`HostControlSecret::generate`] la
+/// produit : 32 octets aléatoires encodés en hexadécimal. Les requêtes privées de retrait et de
+/// réactivation n'admettent que cette forme.
+pub const HOST_CONTROL_CAPABILITY_LEN: usize = 64;
+
+/// Indique si une valeur a la forme d'une capacité de contrôle générée par la révision courante.
+#[must_use]
+pub fn is_host_control_capability(value: &str) -> bool {
+    value.len() == HOST_CONTROL_CAPABILITY_LEN
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
 /// Secret d'authentification partagé entre daemon et process-host pour la lignée/session courante.
 ///
 /// N'expose jamais sa valeur dans `Debug` ou `Display` et zéroïse la mémoire à la destruction.
@@ -80,7 +94,9 @@ impl HostControlSecret {
         Ok(Self { inner: secret })
     }
 
-    /// Génère un nouveau secret de contrôle aléatoire (256 bits encodés en hexadécimal).
+    /// Génère un nouveau secret de contrôle aléatoire (256 bits encodés en hexadécimal), sous la
+    /// seule forme de capacité de contrôle natif admise par les requêtes privées de retrait et de
+    /// réactivation ([`is_host_control_capability`]).
     ///
     /// # Errors
     /// [`ProcessHostError::RandomSourceUnavailable`] si la source d'aléa du système est
@@ -153,7 +169,8 @@ pub enum ResourceKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HostManifest {
-    /// Version de schéma du manifeste (vaut `1`).
+    /// Version de schéma du manifeste : la version courante du protocole privé
+    /// ([`crate::FencingGate::PROTOCOL_VERSION`]) ; toute autre version est refusée à la lecture.
     pub schema_version: u32,
     /// Identifiant du host.
     pub host_id: HostId,
@@ -181,16 +198,15 @@ pub struct HostManifest {
     pub worktree_id: Option<WorktreeId>,
     /// Empreinte SHA-256 canonique (RFC 8785) du programme, des arguments et des clés d'environnement.
     pub command_digest: Sha256Digest,
-    /// Environment actually prepared in explicit mode; absent for legacy hosts.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub effective_environment_digest: Option<Sha256Digest>,
-    /// Allocation supplied by the authenticated launcher, separate from the applied environment.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub allocation_context_digest: Option<Sha256Digest>,
-    /// Qualified terminal control state. Missing in legacy manifests; absence
-    /// never proves support for retirement or a retired native capability.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub control_state: Option<crate::HostControlState>,
+    /// Empreinte de l'environnement effectif réellement préparé pour l'enfant, qualifié par le
+    /// mode d'environnement du lancement. Toujours présente : son absence est un refus.
+    pub effective_environment_digest: Sha256Digest,
+    /// Empreinte de l'allocation fournie par le lanceur authentifié, distincte de l'environnement
+    /// appliqué. Toujours présente : son absence est un refus.
+    pub allocation_context_digest: Sha256Digest,
+    /// État de contrôle natif qualifié. Toujours présent : son absence est un refus et ne prouve
+    /// jamais ni le soutien d'un retrait ni une capacité native retirée.
+    pub control_state: crate::HostControlState,
     /// UID effectif propriétaire.
     pub owner_uid: u32,
     /// PID observé du processus enfant direct.
@@ -264,9 +280,55 @@ impl HostManifest {
                 reason: format!("manifeste host absent : '{}'", path.display()),
             }
         })?;
-        let parsed: Self = serde_json::from_str(&raw)?;
-        Ok(parsed)
+        let manifest: Self = decode_contract("manifeste host", raw.as_bytes())?;
+        require_protocol_version("manifeste host", manifest.schema_version)?;
+        Ok(manifest)
     }
+}
+
+/// Contrôle la version du protocole privé d'un document reçu, avant tout effet.
+///
+/// # Errors
+/// Retourne [`ProcessHostError::ContractViolation`] si `found` n'est pas la version courante
+/// ([`crate::FencingGate::PROTOCOL_VERSION`]) : l'émetteur appartient à une autre révision.
+pub(crate) fn require_protocol_version(
+    artifact: &'static str,
+    found: u32,
+) -> Result<(), ProcessHostError> {
+    let current = crate::FencingGate::PROTOCOL_VERSION;
+    if found == current {
+        return Ok(());
+    }
+    Err(ProcessHostError::ContractViolation {
+        artifact,
+        detail: format!("version du protocole privé {found}, attendue {current}"),
+    })
+}
+
+/// Décode un document reçu sous la forme exacte du contrat courant (`REQ-TERM-002`, `REQ-TERM-003`).
+///
+/// Un champ obligatoire absent, un type, une variante ou une clé inattendus sont un refus typé
+/// [`ProcessHostError::ContractViolation`], jamais une valeur par défaut. Un document illisible
+/// (JSON mal formé) reste une erreur de décodage.
+///
+/// # Errors
+/// Retourne [`ProcessHostError::ContractViolation`] pour un document hors contrat, ou
+/// [`ProcessHostError::Json`] pour un document illisible.
+pub(crate) fn decode_contract<T: serde::de::DeserializeOwned>(
+    artifact: &'static str,
+    raw: &[u8],
+) -> Result<T, ProcessHostError> {
+    serde_json::from_slice(raw).map_err(|error| match error.classify() {
+        serde_json::error::Category::Data => ProcessHostError::ContractViolation {
+            artifact,
+            detail: format!(
+                "forme du document incompatible avec le contrat courant (ligne {}, colonne {})",
+                error.line(),
+                error.column()
+            ),
+        },
+        _ => ProcessHostError::Json(error),
+    })
 }
 
 /// Écrit un secret de contrôle de façon atomique en `0600` dans un répertoire `0700`.
@@ -312,7 +374,8 @@ pub fn load_control_secret(path: &Path) -> Result<HostControlSecret, ProcessHost
     HostControlSecret::new(raw)
 }
 
-/// Qualified explicit environment format, distinct from the legacy inherited baseline.
+/// Mode d'environnement qualifié d'un lancement. L'environnement de l'enfant est construit sans
+/// consulter celui du parent ; le mode est toujours explicite dans le bootstrap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EnvironmentMode {
@@ -373,15 +436,15 @@ pub fn effective_environment_digest_v1(
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HostBootstrapSpec {
-    /// Absent preserves legacy behavior; configured terminals never fall back to it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub environment_mode: Option<EnvironmentMode>,
-    /// Expected digest checked before a configured child can be started.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expected_effective_environment_digest: Option<Sha256Digest>,
-    /// Immutable allocation supplied by the daemon.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub allocation_context_digest: Option<Sha256Digest>,
+    /// Version du protocole privé portée par ce bootstrap
+    /// ([`crate::FencingGate::PROTOCOL_VERSION`]) ; toute autre version est refusée au décodage.
+    pub protocol_version: u32,
+    /// Mode d'environnement qualifié du lancement ; toujours explicite, jamais déduit de l'absence.
+    pub environment_mode: EnvironmentMode,
+    /// Empreinte attendue, vérifiée avant qu'un enfant configuré puisse être démarré.
+    pub expected_effective_environment_digest: Sha256Digest,
+    /// Allocation immuable fournie par le daemon.
+    pub allocation_context_digest: Sha256Digest,
     /// Répertoire privé `0700` du host (manifeste, socket, journal, spool).
     pub runtime_dir: PathBuf,
     /// Identifiant du host.
@@ -435,6 +498,18 @@ pub struct HostBootstrapSpec {
 }
 
 impl HostBootstrapSpec {
+    /// Décode le bootstrap depuis les octets de son fichier privé `0600`.
+    ///
+    /// # Errors
+    /// Retourne [`ProcessHostError::ContractViolation`] si un champ du contrat courant est absent
+    /// ou inattendu, si le bootstrap porte une autre version du protocole privé, ou
+    /// [`ProcessHostError::Json`] si le document est illisible.
+    pub fn decode(raw: &[u8]) -> Result<Self, ProcessHostError> {
+        let spec: Self = decode_contract("bootstrap", raw)?;
+        require_protocol_version("bootstrap", spec.protocol_version)?;
+        Ok(spec)
+    }
+
     /// Calcule le digest RFC 8785 + SHA-256 de la commande et des clés d'environnement.
     ///
     /// # Errors
@@ -554,6 +629,24 @@ mod tests {
     }
 
     #[test]
+    fn generated_control_secret_has_the_only_admitted_capability_form() {
+        // La forme admise par les requêtes natives est celle du générateur : elle ne peut pas en
+        // dériver sans que ce témoin échoue.
+        for _ in 0..4 {
+            let secret = HostControlSecret::generate().unwrap();
+            assert!(is_host_control_capability(secret.expose_secret()));
+        }
+        for other in [
+            &format!("{:0<width$}", "", width = HOST_CONTROL_CAPABILITY_LEN - 1),
+            &format!("{:0<width$}", "", width = HOST_CONTROL_CAPABILITY_LEN + 1),
+            &format!("{:X<width$}", "", width = HOST_CONTROL_CAPABILITY_LEN),
+            &format!("{:g<width$}", "", width = HOST_CONTROL_CAPABILITY_LEN),
+        ] {
+            assert!(!is_host_control_capability(other), "{other}");
+        }
+    }
+
+    #[test]
     fn control_secret_redacted_in_debug_and_display_and_ct_eq() {
         let secret = HostControlSecret::new("super-secret-control-token-42").unwrap();
         let dbg_str = format!("{secret:?}");
@@ -578,10 +671,12 @@ mod tests {
         store_control_secret(&secret_path, &secret).unwrap();
 
         let manifest = HostManifest {
-            effective_environment_digest: None,
-            allocation_context_digest: None,
-            control_state: None,
-            schema_version: 1,
+            effective_environment_digest: Sha256Digest::from_bytes(b"effective-environment"),
+            allocation_context_digest: Sha256Digest::from_bytes(b"allocation"),
+            control_state: crate::HostControlState::Active {
+                last_reacquisition: None,
+            },
+            schema_version: crate::FencingGate::PROTOCOL_VERSION,
             host_id: HostId::from_u128(1),
             process_id: ProcessId::from_u128(2),
             terminal_id: Some(TerminalId::from_u128(3)),

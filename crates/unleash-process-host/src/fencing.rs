@@ -14,12 +14,13 @@ use unleash_domain::{
 };
 
 use crate::error::ProcessHostError;
+use crate::manifest::require_protocol_version;
 
 /// En-tête commun exigé pour toute commande mutante ou de contrôle vers le process-host.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HostCommandHeader {
-    /// Version du protocole interne host (`1`).
+    /// Version courante du protocole privé hôte↔daemon ([`FencingGate::PROTOCOL_VERSION`]).
     pub protocol_version: u32,
     /// UUID unique de l'exécution physique ciblée.
     pub process_run_uuid: ProcessRunUuid,
@@ -45,8 +46,10 @@ pub struct FencingGate {
 }
 
 impl FencingGate {
-    /// Version courante du protocole interne host.
-    pub const PROTOCOL_VERSION: u32 = 1;
+    /// Version courante du protocole privé hôte↔daemon ([`unleash_protocol::HOST_PROTOCOL_VERSION`]) :
+    /// en-tête de chaque commande, bootstrap, manifeste du host et accord de handshake la portent
+    /// tous. Toute autre version est refusée avant tout effet.
+    pub const PROTOCOL_VERSION: u32 = unleash_protocol::HOST_PROTOCOL_VERSION;
 
     /// Initialise la barrière de fencing à partir de la génération initiale du host.
     #[must_use]
@@ -71,7 +74,7 @@ impl FencingGate {
     /// Valide l'en-tête d'une commande courante et fait avancer `(epoch, fence)` si monotone.
     ///
     /// # Errors
-    /// - [`ProcessHostError::InvalidArgument`] si `protocol_version != 1`.
+    /// - [`ProcessHostError::ContractViolation`] si `protocol_version` diffère de [`Self::PROTOCOL_VERSION`].
     /// - [`ProcessHostError::IdentityUnverified`] si `process_run_uuid` diverge.
     /// - [`ProcessHostError::StaleAuthorityGeneration`] si `authority_generation` diffère.
     /// - [`ProcessHostError::StaleEpochOrFence`] si `daemon_epoch` ou `resource_fence` recule.
@@ -119,14 +122,7 @@ impl FencingGate {
     }
 
     fn validate_common(&self, header: &HostCommandHeader) -> Result<(), ProcessHostError> {
-        if header.protocol_version != Self::PROTOCOL_VERSION {
-            return Err(ProcessHostError::InvalidArgument {
-                reason: format!(
-                    "version protocole host non supportée : {}",
-                    header.protocol_version
-                ),
-            });
-        }
+        require_protocol_version("en-tête de commande", header.protocol_version)?;
         if header.process_run_uuid != self.process_run_uuid {
             return Err(ProcessHostError::IdentityUnverified {
                 reason: format!(
@@ -225,6 +221,44 @@ mod tests {
         gate.check_and_advance(&next_epoch).unwrap();
         assert_eq!(gate.current().epoch, DaemonEpoch::new(4));
         assert_eq!(gate.current().fence, Fence::new(1));
+    }
+
+    #[test]
+    fn rejects_other_protocol_version_as_contract_violation_before_advancing() {
+        let run_uuid = ProcessRunUuid::from_u128(1);
+        let gen_a = AuthorityGeneration::from_u128(100);
+        let mut gate = FencingGate::new(run_uuid, gen_a, DaemonEpoch::new(3), Fence::new(5));
+
+        for other_version in [
+            FencingGate::PROTOCOL_VERSION - 1,
+            FencingGate::PROTOCOL_VERSION + 1,
+        ] {
+            let mut header = mk_header(run_uuid, gen_a, 4, 9);
+            header.protocol_version = other_version;
+
+            for outcome in [
+                gate.check_and_advance(&header),
+                gate.check_recovery_handshake(&header, true),
+            ] {
+                let err = outcome.unwrap_err();
+                assert!(
+                    matches!(
+                        err,
+                        ProcessHostError::ContractViolation {
+                            artifact: "en-tête de commande",
+                            ..
+                        }
+                    ),
+                    "version {other_version} : ContractViolation attendue, obtenue {err:?}"
+                );
+                let ipc = err.to_ipc_error(Some(header.command_id));
+                assert_eq!(ipc.code, unleash_protocol::ErrorCode::ProtocolIncompatible);
+                assert_eq!(ipc.retry_class, unleash_protocol::RetryClass::Never);
+                assert_eq!(ipc.command_id, Some(header.command_id));
+            }
+            assert_eq!(gate.current().epoch, DaemonEpoch::new(3));
+            assert_eq!(gate.current().fence, Fence::new(5));
+        }
     }
 
     proptest::proptest! {
