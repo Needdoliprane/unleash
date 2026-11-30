@@ -2,14 +2,14 @@
 //! Délégation par espace (`F015`, dix espaces) et outils partagés de présentation.
 //! Un espace expose ses touches, son rendu et la projection des réponses asynchrones :
 //! - `handle_navigation_key(state, key, transport)` : les touches propres à l'espace en mode
-//!   navigation ; il rend [`KeyFlow::Unhandled`] pour laisser le shell traiter la touche ;
+//!   navigation ; il rend `KeyFlow::Unhandled` pour laisser le shell traiter la touche ;
 //! - `draw(frame, area, state)` : le corps de l'espace en rendu plein écran (120×40 et 80×24) ;
 //! - `linear_lines(state, area)` : le même contenu en lecture linéaire, construit par les mêmes
 //!   fonctions que les panneaux ;
 //! - `apply_update(state, update, transport)` : la projection des réponses du daemon dans l'état,
 //!   quel que soit l'espace actif ;
 //!
-//! Les espaces non réalisés gardent le corps de la charge M0 ([`shell`]).
+//! Les espaces non réalisés gardent le corps de la charge M0 (`shell`).
 
 use crossterm::event::KeyEvent;
 use ratatui::Frame;
