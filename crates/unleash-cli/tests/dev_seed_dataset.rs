@@ -54,11 +54,7 @@ fn dev_seed_projects_carry_stable_identities_and_missions() {
             projects[0].mission.completion_policy,
             projects[0].mission.state
         ),
-        (
-            MISSION_ALPHA.to_owned(),
-            "mechanical",
-            "active"
-        )
+        (MISSION_ALPHA.to_owned(), "mechanical", "active")
     );
     assert_eq!(
         (projects[1].id.to_string(), projects[1].name),
@@ -70,11 +66,7 @@ fn dev_seed_projects_carry_stable_identities_and_missions() {
             projects[1].weight,
             projects[1].with_repository
         ),
-        (
-            "Projet de développement sans dépôt ni racine.",
-            1,
-            false
-        )
+        ("Projet de développement sans dépôt ni racine.", 1, false)
     );
     assert_eq!(
         (
@@ -84,7 +76,11 @@ fn dev_seed_projects_carry_stable_identities_and_missions() {
         ),
         (MISSION_BETA.to_owned(), "human", "proposed")
     );
-    assert_eq!(projects, dataset::projects(), "le jeu ne dépend d'aucun aléa");
+    assert_eq!(
+        projects,
+        dataset::projects(),
+        "le jeu ne dépend d'aucun aléa"
+    );
 }
 
 #[test]
@@ -160,14 +156,17 @@ fn dev_seed_policies_publish_standard_isolation_and_a_standard_model_policy() {
         ),
         (None, "standard", "devseed-global-1")
     );
-    assert_eq!(policies[0].reason, "Politique standard de la base de développement.");
     assert_eq!(
-        (policies[1].scope, policies[1].isolation_mode, policies[1].policy_version),
+        policies[0].reason,
+        "Politique standard de la base de développement."
+    );
+    assert_eq!(
         (
-            Some(dataset::projects()[1].id),
-            "strict",
-            "devseed-beta-1"
-        )
+            policies[1].scope,
+            policies[1].isolation_mode,
+            policies[1].policy_version
+        ),
+        (Some(dataset::projects()[1].id), "strict", "devseed-beta-1")
     );
     assert_eq!(
         policies[1].reason,
