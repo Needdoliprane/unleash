@@ -14,7 +14,7 @@
     "cache/"
   ],
   "hash_algorithm": "sha256",
-  "source_tree_digest": "c3c775ddeb3e915bb592e7e45fd3e73070342a9dd495f554f01e44928224309f",
+  "source_tree_digest": "03dbf374be063fe98c7c0e8b19843336a44d5d7b4ea373c2e8ffec015b10e352",
   "files": [
     {
       "path": "INDEX.md",
@@ -366,8 +366,8 @@
     },
     {
       "path": "architecture/runtime-lifecycle.md",
-      "sha256": "c8f45af2ab1a811389c98a36c0d2005d76731e9a86b2dcd20bf650cc3aa3f212",
-      "bytes": 15842,
+      "sha256": "40679bfa2b122e720c6592e3245938b123c65725463f4a7dfe429205862d2e3f",
+      "bytes": 17385,
       "media_type": "text/markdown"
     },
     {
@@ -732,8 +732,8 @@
     },
     {
       "path": "catalog/design-catalog.json",
-      "sha256": "a87fbd5d995747bc222abdef47db8fb9c561b93c0ba0846c08ead13d1a1c6529",
-      "bytes": 259555,
+      "sha256": "57b164026e85fc34d298f8d0d28cf01e6fdc84e994e560011c3b5965be513c3c",
+      "bytes": 260666,
       "media_type": "application/json"
     },
     {
@@ -1098,8 +1098,8 @@
     },
     {
       "path": "features/F001-core-daemon/acceptance.md",
-      "sha256": "68d29aff0f3a86ed884e45beac58490c955c2979fbe1995e11b61fcd482275d0",
-      "bytes": 3038,
+      "sha256": "42aabb232ee83b4c3516b07632a6a8411ea28fc66ea0faee54f045ab7ddafa43",
+      "bytes": 3354,
       "media_type": "text/markdown"
     },
     {
@@ -1122,14 +1122,14 @@
     },
     {
       "path": "features/F001-core-daemon/technical-design.md",
-      "sha256": "f3d096a2bc6d36bd81d9bf0da745a42dddbb24e284f88fa26c19d9b5a2bb69ae",
-      "bytes": 5666,
+      "sha256": "e779c25d3258770fe2c28b9fd69b7e1db11c37c5cf897ba4c1fc6e134eef5c21",
+      "bytes": 5959,
       "media_type": "text/markdown"
     },
     {
       "path": "features/F001-core-daemon/tests.md",
-      "sha256": "3fa12462bfbaee895ccd4fcb97f3afeaca139037b83ef5af4c7e08f9d501a4cc",
-      "bytes": 2818,
+      "sha256": "55e473cdcbb751f9b22d7c4005f6961cbf04e92e56c9154578563543f67903fc",
+      "bytes": 3929,
       "media_type": "text/markdown"
     },
     {
@@ -2004,8 +2004,8 @@
     },
     {
       "path": "rules/testing.md",
-      "sha256": "68ab265d84c6d069f748b020f59c2f55eaad351fce6e88be00339dc1e8af64f6",
-      "bytes": 7682,
+      "sha256": "5de0246c7eae74f31a2f8f49085665e0b58e6ff0bb9072ca7f53e60744b31f45",
+      "bytes": 8520,
       "media_type": "text/markdown"
     },
     {
@@ -2412,8 +2412,8 @@
     },
     {
       "path": "testing/traceability.json",
-      "sha256": "4140eb2489e60da4e5f0c0226210818b94e03762c737178936932fd41fbe6187",
-      "bytes": 154742,
+      "sha256": "f8dd78e261e5984a3a256a90663f632c071309f83305cbdcc060c1e085d529ca",
+      "bytes": 155853,
       "media_type": "application/json"
     },
     {
