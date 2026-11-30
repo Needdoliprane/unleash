@@ -428,6 +428,44 @@ async fn run_turn(task: &mut SchedulerTask, workers: &ManagedWorkers) -> TurnOut
     }
 }
 
+async fn fetch_prepared_turn(
+    task: &SchedulerTask,
+    activity: &Arc<BrokerActivityGuard>,
+    retry_needed: &mut bool,
+) -> Option<ScheduledTurn> {
+    let store = Arc::clone(&task.store);
+    let guard = Arc::clone(activity);
+    let broker = Arc::clone(&task.activity);
+    let prepared = tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        prepare_turn(&store, &broker)
+    })
+    .await;
+    match prepared {
+        Ok(Ok(prepared)) => {
+            *retry_needed |= prepared.retry_needed;
+            prepared.turn
+        }
+        Ok(Err(error)) => {
+            if is_retryable_observation_error(&error) {
+                *retry_needed = true;
+            }
+            tracing::debug!(
+                code = %error.error_code(),
+                reason = ?error.reason_code(),
+                retry_needed = *retry_needed,
+                "Préparation du tour automatique refusée"
+            );
+            None
+        }
+        Err(error) => {
+            *retry_needed = true;
+            tracing::warn!(%error, "Préparation du tour automatique interrompue");
+            None
+        }
+    }
+}
+
 async fn execute_turn_loop(
     task: &SchedulerTask,
     workers: &ManagedWorkers,
@@ -441,39 +479,8 @@ async fn execute_turn_loop(
         if !task.accepting() {
             break;
         }
-        let store = Arc::clone(&task.store);
-        let guard = Arc::clone(&activity);
-        let broker = Arc::clone(&task.activity);
-        let prepared = tokio::task::spawn_blocking(move || {
-            let _guard = guard;
-            prepare_turn(&store, &broker)
-        })
-        .await;
-        let prepared = match prepared {
-            Ok(Ok(prepared)) => {
-                retry_needed |= prepared.retry_needed;
-                let Some(turn) = prepared.turn else {
-                    break;
-                };
-                turn
-            }
-            Ok(Err(error)) => {
-                if is_retryable_observation_error(&error) {
-                    retry_needed = true;
-                }
-                tracing::debug!(
-                    code = %error.error_code(),
-                    reason = ?error.reason_code(),
-                    retry_needed,
-                    "Préparation du tour automatique refusée"
-                );
-                break;
-            }
-            Err(error) => {
-                retry_needed = true;
-                tracing::warn!(%error, "Préparation du tour automatique interrompue");
-                break;
-            }
+        let Some(prepared) = fetch_prepared_turn(task, &activity, &mut retry_needed).await else {
+            break;
         };
         let candidats: Vec<_> = prepared
             .inputs

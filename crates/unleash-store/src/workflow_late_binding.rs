@@ -11,9 +11,7 @@ use std::collections::BTreeSet;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use unleash_domain::{
-    ActorId, DaemonMode, ProjectId, Revision, RunId, Sha256Digest, TimestampMs,
-};
+use unleash_domain::{ActorId, DaemonMode, ProjectId, Revision, RunId, Sha256Digest, TimestampMs};
 use unleash_protocol::{ReasonCode, canonical_sha256, canonicalize_to_vec};
 use uuid::Uuid;
 
@@ -145,7 +143,7 @@ impl UnleashStore {
     ) -> Result<LateSlotBindingCommit, StoreError> {
         validate_request(&request)?;
         let config = self.config().clone();
-        let prepared = self.read_snapshot(|conn, _| prepare_late_binding(conn, &config, &request))?;
+        let prepared = self.read_snapshot(|conn, _| prepare_binding(conn, &config, &request))?;
         let byte_length = u64::try_from(prepared.bytes.len()).map_err(|_| {
             StoreError::InvalidArgument {
                 reason: None,
@@ -201,7 +199,7 @@ fn validate_request(request: &LateSlotBindingRequest) -> Result<(), StoreError> 
     Ok(())
 }
 
-fn prepare_late_binding(
+fn prepare_binding(
     conn: &Connection,
     config: &StoreConfig,
     request: &LateSlotBindingRequest,
@@ -239,8 +237,8 @@ fn prepare_late_binding(
         }
     };
     ensure_slot_virgin(conn, request.run_id, &request.slot_id, &[])?;
-    let definition: Value = workflow_run_plan::read_document(conn, config, header.definition_hash)?;
-    let slot_nodes = task_nodes_for_slot(&definition, &request.slot_id);
+    let def: Value = workflow_run_plan::read_document(conn, config, header.definition_hash)?;
+    let slot_nodes = task_nodes_for_slot(&def, &request.slot_id);
     ensure_slot_virgin(conn, request.run_id, &request.slot_id, &slot_nodes)?;
 
     let role_ref = VersionRef {

@@ -1369,6 +1369,10 @@ fn assert_scheduler_waits(
     );
 }
 
+fn pool_occ(store: &UnleashStore) -> i64 {
+    store.execution_pool_state(POOL).unwrap().current_occupation
+}
+
 // T-F003-003 / AC-F003-003 / REQ-AGENT-003 — Ordonnanceur réel + writer SQLite : charge mixte
 // C=5 -> C=50 (51e en attente GlobalCapacity), baisse 50 -> 5 (AdmissionsFrozen pendant tout le
 // drainage), bascule atomique à 5 puis reprise d'admission.
@@ -1394,7 +1398,7 @@ fn t_f003_003_scheduler_and_writer_drain_fifty_to_five_mixed_workload() {
     for _ in 0..5 {
         active.push(schedule_admit_one(&store, object));
     }
-    assert_eq!(store.execution_pool_state(POOL).unwrap().current_occupation, 5);
+    assert_eq!(pool_occ(&store), 5);
     assert_scheduler_waits(&store, object, CapacityWait::GlobalCapacity);
 
     // 2) C=50 : 45 admissions supplémentaires (total 50), 51e en attente GlobalCapacity.
@@ -1407,7 +1411,7 @@ fn t_f003_003_scheduler_and_writer_drain_fifty_to_five_mixed_workload() {
     for _ in 0..45 {
         active.push(schedule_admit_one(&store, object));
     }
-    assert_eq!(store.execution_pool_state(POOL).unwrap().current_occupation, 50);
+    assert_eq!(pool_occ(&store), 50);
     assert_scheduler_waits(&store, object, CapacityWait::GlobalCapacity);
 
     // 3) Baisse 50 -> 5 : gel des admissions (AdmissionsFrozen) tant que occupation > 5.
@@ -1440,7 +1444,7 @@ fn t_f003_003_scheduler_and_writer_drain_fifty_to_five_mixed_workload() {
     let fifth = active.pop().unwrap();
     checkpoint_release_scheduled_unit(&store, &fifth, object);
     let resumed = schedule_admit_one(&store, object);
-    assert_eq!(store.execution_pool_state(POOL).unwrap().current_occupation, 5);
+    assert_eq!(pool_occ(&store), 5);
     assert!(!resumed.reservation_id.as_uuid().is_nil());
     assert_scheduler_waits(&store, object, CapacityWait::GlobalCapacity);
 }
@@ -1499,16 +1503,12 @@ fn t_f003_004_sigkill_worker_preserves_durable_counts_and_blocks_unproven_releas
     let (daemon_after, _) = classify_and_finish_recovery(&recovered, previous, trigger).unwrap();
     assert_eq!(daemon_after.mode, DaemonMode::Ready);
     assert!(daemon_after.daemon_epoch > daemon_before.daemon_epoch);
-    assert_eq!(
-        worker_preparation_state(&recovered, &grant).0,
-        "reconciling"
-    );
-    assert_eq!(
-        recovered.execution_pool_state(POOL).unwrap().current_occupation,
-        1
-    );
+    let state = worker_preparation_state(&recovered, &grant).0;
+    assert_eq!(state, "reconciling");
+    assert_eq!(pool_occ(&recovered), 1);
     assert_eq!(durable_counts(&recovered), (1, 1, 1));
-    assert!(recovered.release_capacity_reservation(grant.reservation_id).is_err());
+    let naked = recovered.release_capacity_reservation(grant.reservation_id);
+    assert!(naked.is_err());
     assert!(
         recovered
             .requeue_checkpointed_execution(grant.unit, Revision::new(running_rev + 1))
@@ -1535,9 +1535,6 @@ fn t_f003_004_sigkill_worker_preserves_durable_counts_and_blocks_unproven_releas
 
     // Un second redémarrage conserve intact le décompte durable.
     let reopened = recovered.restart_same_lineage().unwrap();
-    assert_eq!(
-        reopened.execution_pool_state(POOL).unwrap().current_occupation,
-        1
-    );
+    assert_eq!(pool_occ(&reopened), 1);
     assert_eq!(durable_counts(&reopened), (1, 1, 1));
 }

@@ -112,7 +112,11 @@ impl UnleashStore {
     /// Refuse un argument vide, un producteur inactif, un objet absent ou non `live`, ou un conflit
     /// d'identité sur un `evidence_id` existant.
     pub fn record_worker_claim(&self, claim: WorkerClaimRecord) -> Result<(), StoreError> {
-        validate_evidence_fields(&claim.snapshot_ref, &claim.producer_id, claim.schema_version)?;
+        validate_evidence_fields(
+            &claim.snapshot_ref,
+            &claim.producer_id,
+            claim.schema_version,
+        )?;
         self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, _| {
             let _ = load_active_principal_kind(tx, &claim.producer_id)?;
             require_live_object(tx, claim.object_hash)?;
@@ -175,7 +179,7 @@ impl UnleashStore {
                 return Err(contract_err(
                     ReasonCode::EvidenceUnavailable,
                     format!(
-                        "principal '{}' of kind '{producer_kind}' cannot emit a trusted observation",
+                        "principal '{}' ({producer_kind}) cannot emit a trusted observation",
                         observation.producer_id
                     ),
                 ));
@@ -386,16 +390,14 @@ fn verify_observation_for_closure(
     if !is_trusted_observer_kind(&producer_kind) {
         return Err(contract_err(
             ReasonCode::EvidenceUnavailable,
-            format!(
-                "observation {observation_id} was not produced by a trusted system/service principal"
-            ),
+            format!("observation {observation_id} producer is not a trusted service/system"),
         ));
     }
     if observation.snapshot_ref.as_deref() != Some(expected_snapshot_ref) {
         return Err(contract_err(
             ReasonCode::EvidenceSnapshotMismatch,
             format!(
-                "observation {observation_id} targets another snapshot than '{expected_snapshot_ref}'"
+                "observation {observation_id} does not match snapshot '{expected_snapshot_ref}'"
             ),
         ));
     }

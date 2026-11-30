@@ -1459,7 +1459,12 @@ fn publish_registry_version_num(
                 "INSERT INTO discovery_receipts
                   (discovery_receipt_id,authority_generation,decision,content_hash,created_at_ms)
                  VALUES (?1,?2,'reuse',?3,?4)",
-                rusqlite::params![discovery, lineage.to_string(), digest.to_string(), time.as_i64()],
+                rusqlite::params![
+                    discovery,
+                    lineage.to_string(),
+                    digest.to_string(),
+                    time.as_i64()
+                ],
             )?;
             tx.execute(
                 "INSERT INTO evaluation_reports
@@ -1522,7 +1527,8 @@ fn build_late_binding_fixture(
                 "scope_id": project.to_string(),
                 "scope_revision": 1
             });
-            *workflow.pointer_mut("/budget/max_step_activations").unwrap() = json!(20);
+            let max_steps = workflow.pointer_mut("/budget/max_step_activations");
+            *max_steps.unwrap() = json!(20);
             *workflow
                 .pointer_mut("/bindings/future/capability_ceiling")
                 .unwrap() = json!(["fs.read"]);
@@ -1623,17 +1629,17 @@ fn publish_v2_and_incompatible_candidates(
         &bad_skill,
     );
 
-    let next_skill_ref = json!({"id": "skill.fixture", "version": 2, "scope": scope});
-    let bad_skill_ref = json!({"id": "skill.bad-contract", "version": 1, "scope": scope});
-    let caps_read = ["fs.read"];
-    let caps_over = ["fs.read", "shell.exec"];
-    let caps_none: [&str; 0] = [];
+    let next_skill = json!({"id": "skill.fixture", "version": 2, "scope": scope});
+    let bad_skill = json!({"id": "skill.bad-contract", "version": 1, "scope": scope});
+    let read = ["fs.read"];
+    let over = ["fs.read", "shell.exec"];
+    let none: [&str; 0] = [];
     for (entry, ver_id, ver_num, level, skill_ref, caps) in [
-        ("role.fixture", "role-v2", 2_u32, "N", next_skill_ref.clone(), caps_read.as_slice()),
-        ("role.fixture", "role-v3", 3, "N", next_skill_ref.clone(), caps_read.as_slice()),
-        ("role.over-cap", "role-over-cap-v1", 1, "N", next_skill_ref.clone(), caps_over.as_slice()),
-        ("role.wrong-level", "role-wrong-level-v1", 1, "N+1", next_skill_ref, caps_none.as_slice()),
-        ("role.bad-contract", "role-bad-contract-v1", 1, "N", bad_skill_ref, caps_none.as_slice()),
+        ("role.fixture", "role-v2", 2_u32, "N", next_skill.clone(), read.as_slice()),
+        ("role.fixture", "role-v3", 3, "N", next_skill.clone(), read.as_slice()),
+        ("role.over-cap", "role-over-cap-v1", 1, "N", next_skill.clone(), over.as_slice()),
+        ("role.wrong-level", "role-wrong-level-v1", 1, "N+1", next_skill, none.as_slice()),
+        ("role.bad-contract", "role-bad-contract-v1", 1, "N", bad_skill, none.as_slice()),
     ] {
         let doc = build_role_doc(entry, ver_num, level, (project, principal), skill_ref, caps);
         publish_registry_version_num(
@@ -1864,13 +1870,42 @@ fn assert_successor_run_migration_boundary(
     ));
 }
 
+fn assert_unbound_review_refused(
+    fixture: &workflow_run::Fixture,
+    project: unleash_domain::ProjectId,
+    (def_hash, bundle_hash): (Sha256Digest, Sha256Digest),
+) {
+    use unleash_domain::{StepId, TaskId};
+
+    let mut plan = fixture.plan.clone();
+    plan.daemon_epoch = fixture.store.daemon_state().unwrap().daemon_epoch;
+    plan.definition_hash = def_hash;
+    plan.effective_bundle_hash = bundle_hash;
+    plan.definition_node_id = "review".to_owned();
+    plan.step_id = StepId::from_u128(0x8001);
+    plan.task_id = TaskId::from_u128(0x8101);
+    plan.contract_version_id = "contract-v1".to_owned();
+    plan.scope_id = project.to_string();
+    plan.scope_revision = Revision::new(1);
+    let mut act = fixture.envelope(
+        30,
+        workflow_run::RUN.as_uuid(),
+        Revision::new(2),
+        "ActivateWorkflowTask",
+    );
+    act.payload = serde_json::from_value(serde_json::to_value(&plan).unwrap()).unwrap();
+    assert!(matches!(
+        fixture.store.activate_workflow_task(act),
+        Err(StoreError::InvalidArgument { .. })
+    ));
+}
+
 // T-F003-008 / AC-F003-008 / REQ-AGENT-008 — Un run actif conserve de façon immuable sa définition
 // et ses bindings engagés ; un slot `late` vierge accepte une seule liaison explicite sous plafond
 // avant activation, la conserve sur retry et itération, et la nouvelle définition n'est adoptée
 // qu'au run successeur après quiescence terminale.
 #[test]
 fn t_f003_008_engaged_workflow_and_bindings_immutable_with_late_slot_under_ceiling() {
-    use unleash_domain::{StepId, TaskId};
     use unleash_store::LateSlotBindingRequest;
 
     let dir = local_test_dir("f003-008-immutability").unwrap();
@@ -1925,29 +1960,7 @@ fn t_f003_008_engaged_workflow_and_bindings_immutable_with_late_slot_under_ceili
             .reason_code(),
         Some(ReasonCode::BindingAlreadyEngaged)
     );
-
-    let mut unbound_plan = fixture.plan.clone();
-    unbound_plan.daemon_epoch = fixture.store.daemon_state().unwrap().daemon_epoch;
-    unbound_plan.definition_hash = def_hash;
-    unbound_plan.effective_bundle_hash = bundle_hash;
-    unbound_plan.definition_node_id = "review".to_owned();
-    unbound_plan.step_id = StepId::from_u128(0x8001);
-    unbound_plan.task_id = TaskId::from_u128(0x8101);
-    unbound_plan.contract_version_id = "contract-v1".to_owned();
-    unbound_plan.scope_id = project.to_string();
-    unbound_plan.scope_revision = Revision::new(1);
-    let mut unbound_act = fixture.envelope(
-        30,
-        workflow_run::RUN.as_uuid(),
-        Revision::new(2),
-        "ActivateWorkflowTask",
-    );
-    unbound_act.payload =
-        serde_json::from_value(serde_json::to_value(&unbound_plan).unwrap()).unwrap();
-    assert!(matches!(
-        fixture.store.activate_workflow_task(unbound_act),
-        Err(StoreError::InvalidArgument { .. })
-    ));
+    assert_unbound_review_refused(&fixture, project, (def_hash, bundle_hash));
 
     for incompatible in ["role.over-cap", "role.wrong-level", "role.bad-contract"] {
         assert_eq!(
@@ -2110,10 +2123,14 @@ fn assert_event_prefix_occupation_bounds(store: &UnleashStore, expected_max: i64
             occ -= 1;
         }
         assert!(occ >= 0, "occupation must never go negative");
-        assert!(occ <= 50, "occupation prefix {occ} exceeded hard ceiling 50");
+        assert!(occ <= 50, "prefix {occ} exceeded hard ceiling 50");
         max_occ = max_occ.max(occ);
     }
     assert_eq!(max_occ, expected_max);
+}
+
+fn pool_occ(store: &UnleashStore) -> i64 {
+    store.execution_pool_state(POOL).unwrap().current_occupation
 }
 
 fn assert_frozen_during_drain(store: &UnleashStore, object: Sha256Digest, candidate: u128) {
@@ -2191,7 +2208,7 @@ fn t_f003_003_mixed_load_five_to_fifty_and_drain_fifty_to_five_enforces_prefix_l
         active.push(admit(&store, object, number));
     }
     assert_eq!(active.len(), 50);
-    assert_eq!(store.execution_pool_state(POOL).unwrap().current_occupation, 50);
+    assert_eq!(pool_occ(&store), 50);
     observe(&store, object);
     let snap = store.execution_admission_snapshot(POOL).unwrap();
     assert!(matches!(
@@ -2238,7 +2255,7 @@ fn t_f003_003_mixed_load_five_to_fifty_and_drain_fifty_to_five_enforces_prefix_l
     let fifth = active.pop().unwrap();
     checkpoint_and_release_unit(&store, &fifth, object, WaitReason::WaitingChildren);
     assert_eq!(admit(&store, object, 52).unit, unit(52));
-    assert_eq!(store.execution_pool_state(POOL).unwrap().current_occupation, 5);
+    assert_eq!(pool_occ(&store), 5);
     observe(&store, object);
     let snap = store.execution_admission_snapshot(POOL).unwrap();
     assert!(matches!(
@@ -2313,7 +2330,7 @@ fn t_f003_004_circular_wait_releases_only_after_safe_checkpoint_and_inflight_mod
     let model_seat = admit(&store, object, 8);
     let _replay_a = admit(&store, object, 3);
     let _replay_b = admit(&store, object, 4);
-    assert_eq!(store.execution_pool_state(POOL).unwrap().current_occupation, 5);
+    assert_eq!(pool_occ(&store), 5);
 
     // Contre-épreuve : appel modèle local en vol -> checkpoint et libération refusés.
     let model_running_rev = mark_unit_running(&store, &model_seat);
@@ -2323,20 +2340,20 @@ fn t_f003_004_circular_wait_releases_only_after_safe_checkpoint_and_inflight_mod
         store.record_execution_checkpoint(model_obs.clone()),
         Err(StoreError::CapacityBlocked(_))
     ));
-    assert_eq!(store.execution_pool_state(POOL).unwrap().current_occupation, 5);
+    assert_eq!(pool_occ(&store), 5);
 
     // Libération du parent (`waiting_children`) et du worker (`waiting_owner`) après checkpoint sûr.
     let old_parent_obs =
         checkpoint_and_release_unit(&store, &parent_seat, object, WaitReason::WaitingChildren);
     checkpoint_and_release_unit(&store, &worker_seat, object, WaitReason::WaitingOwner);
-    assert_eq!(store.execution_pool_state(POOL).unwrap().current_occupation, 3);
+    assert_eq!(pool_occ(&store), 3);
 
     // Le contrôle urgent (unit 7) et l'enfant en file (unit 9) progressent sans deadlock.
     let control = admit_control(&store, object, 7);
     let child = admit(&store, object, 9);
     assert_eq!(control.unit, unit(7));
     assert_eq!(child.unit, unit(9));
-    assert_eq!(store.execution_pool_state(POOL).unwrap().current_occupation, 5);
+    assert_eq!(pool_occ(&store), 5);
 
     // Fin de l'appel modèle local : la place peut désormais être libérée proprement.
     store
@@ -2356,7 +2373,7 @@ fn t_f003_004_circular_wait_releases_only_after_safe_checkpoint_and_inflight_mod
     store
         .complete_execution_checkpoint(model_seat.reservation_id, WaitReason::WaitingOwner)
         .unwrap();
-    assert_eq!(store.execution_pool_state(POOL).unwrap().current_occupation, 4);
+    assert_eq!(pool_occ(&store), 4);
 
     // Reprise du parent : nouvelle tentative, nouvelle réservation, fence strictement plus haute.
     store
@@ -2400,15 +2417,17 @@ fn t_f003_004_restart_preserves_durable_occupation_until_neutralized_checkpoint(
         .unwrap();
 
     let reopened = store.restart_same_lineage().unwrap();
-    assert_eq!(reopened.execution_pool_state(POOL).unwrap().current_occupation, 5);
+    assert_eq!(pool_occ(&reopened), 5);
     observe(&reopened, object);
     let snap = reopened.execution_admission_snapshot(POOL).unwrap();
     assert!(matches!(
         reopened.commit_execution_admission(POOL, snap.token, |_| Ok(proposal(unit(6)))),
         Err(StoreError::CapacityBlocked(_))
     ));
-    assert!(reopened.release_capacity_reservation(seat_one.reservation_id).is_err());
-    assert!(reopened.release_capacity_reservation(seat_two.reservation_id).is_err());
+    let naked_one = reopened.release_capacity_reservation(seat_one.reservation_id);
+    let naked_two = reopened.release_capacity_reservation(seat_two.reservation_id);
+    assert!(naked_one.is_err());
+    assert!(naked_two.is_err());
     assert!(
         reopened
             .requeue_checkpointed_execution(unit(1), running_rev)
@@ -2418,5 +2437,5 @@ fn t_f003_004_restart_preserves_durable_occupation_until_neutralized_checkpoint(
         reopened.record_execution_checkpoint(old_epoch_obs),
         Err(StoreError::StaleFence { .. })
     ));
-    assert_eq!(reopened.execution_pool_state(POOL).unwrap().current_occupation, 5);
+    assert_eq!(pool_occ(&reopened), 5);
 }
