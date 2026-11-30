@@ -3,8 +3,9 @@
 //! l'opération publique `StopDaemon`. L'outil ne touche jamais la base : il parle au daemon.
 //!
 //! Sans répertoire de rendez-vous explicite, le daemon prend le rendez-vous canonique de l'UID :
-//! le verrou d'autorité refuse alors tout second daemon de l'utilisateur, et `--reset` ne peut
-//! jamais retirer une base à un daemon en cours.
+//! il devient celui de l'utilisateur le temps de l'amorçage, et le verrou d'autorité refuse tout
+//! second daemon. Ce verrou ne protège pas la racine : c'est la garde (`guard`), avant toute
+//! destruction et tout amorçage, qui écarte un daemon en cours.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;

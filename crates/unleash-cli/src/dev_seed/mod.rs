@@ -19,10 +19,11 @@
 mod daemon;
 pub mod dataset;
 mod fixture;
+mod guard;
 mod plan;
 mod root;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use clap::Args;
@@ -30,7 +31,7 @@ use serde_json::{Value, json};
 use thiserror::Error;
 use unleash_client::ClientError;
 use unleash_domain::{CommandId, RequestId};
-use unleash_platform::PlatformError;
+use unleash_platform::{PlatformError, canonical_rendezvous_dir};
 
 use crate::{CliError, next_uuid};
 
@@ -133,12 +134,11 @@ impl DevSeedError {
 /// Amorce la racine désignée et rend le compte rendu de l'opération.
 ///
 /// # Errors
-/// Racine refusée, dépôt de fixture impossible, daemon éphémère non mis en service ou mal
-/// arrêté, commande refusée par le daemon, ou lecture publique interrompue.
+/// Racine refusée, daemon en cours sur le rendez-vous visé, dépôt de fixture impossible, daemon
+/// éphémère non mis en service ou mal arrêté, commande refusée par le daemon, ou lecture publique
+/// interrompue.
 pub async fn run(args: &DevSeedArgs, timeout: Duration) -> Result<Value, CliError> {
-    let data_root = args.data_root.clone();
-    let reset = args.reset;
-    let root = blocking(move || root::admit(&data_root, reset)).await?;
+    let root = prepare(args).await?;
     // La racine admise est marquée avant tout lancement : un amorçage interrompu se reprend.
     let claimed = root.clone();
     blocking(move || root::write_marker(&claimed)).await?;
@@ -182,6 +182,33 @@ struct Outcome {
     steps: Vec<Value>,
     applied: Vec<&'static str>,
     replayed: Vec<&'static str>,
+}
+
+/// Examine la racine sans rien toucher, écarte tout daemon en cours sur le rendez-vous visé,
+/// puis la pose (création ou recréation) et la rend canonique.
+///
+/// # Errors
+/// Racine refusée, daemon en cours, ou erreur d'entrée-sortie.
+async fn prepare(args: &DevSeedArgs) -> Result<PathBuf, DevSeedError> {
+    let rendezvous = rendezvous_dir(args.rendezvous_dir.as_deref())?;
+    let data_root = args.data_root.clone();
+    let reset = args.reset;
+    let decision = blocking(move || root::examine(&data_root, reset)).await?;
+    // Aucun daemon ne doit répondre sur le rendez-vous visé : sans quoi rien n'est détruit ni
+    // amorcé (ADR-23).
+    if let Some(occupant) = guard::occupant(&rendezvous).await? {
+        return Err(guard::refusal(&args.data_root, &rendezvous, &occupant));
+    }
+    blocking(move || root::settle(&data_root, decision)).await?
+}
+
+/// Répertoire de rendez-vous visé par l'amorçage : l'argument explicite, sinon celui que le
+/// daemon prend par défaut.
+fn rendezvous_dir(explicit: Option<&Path>) -> Result<PathBuf, DevSeedError> {
+    explicit.map_or_else(
+        || canonical_rendezvous_dir().map_err(DevSeedError::Platform),
+        Ok,
+    )
 }
 
 /// Soumet le plan au daemon ; un pas déjà enregistré rend son reçu, sans effet. La politique de
