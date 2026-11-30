@@ -31,7 +31,7 @@ use serde_json::{Value, json};
 use thiserror::Error;
 use unleash_client::ClientError;
 use unleash_domain::{CommandId, RequestId};
-use unleash_platform::{PlatformError, canonical_rendezvous_dir};
+use unleash_platform::{PlatformError, PlatformPaths, canonical_rendezvous_dir};
 
 use crate::{CliError, next_uuid};
 
@@ -191,9 +191,10 @@ struct Outcome {
 /// Racine refusée, daemon en cours, ou erreur d'entrée-sortie.
 async fn prepare(args: &DevSeedArgs) -> Result<PathBuf, DevSeedError> {
     let rendezvous = rendezvous_dir(args.rendezvous_dir.as_deref())?;
+    let platform = blocking(|| PlatformPaths::resolve().map_err(DevSeedError::Platform)).await?;
     let data_root = args.data_root.clone();
     let reset = args.reset;
-    let decision = blocking(move || root::examine(&data_root, reset)).await?;
+    let decision = blocking(move || root::examine(&data_root, reset, &platform)).await?;
     // Aucun daemon ne doit répondre sur le rendez-vous visé : sans quoi rien n'est détruit ni
     // amorcé (ADR-23).
     if let Some(occupant) = guard::occupant(&rendezvous).await? {
