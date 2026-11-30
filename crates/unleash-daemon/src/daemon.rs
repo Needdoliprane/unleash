@@ -136,13 +136,148 @@ pub struct DaemonHandle {
     stop_tx: mpsc::Sender<StopRequest>,
 }
 
+const MAX_ASSIGNMENT_OBSERVATION_ATTEMPTS: u8 = 4;
+
+fn observation_retry_backoff(attempt: u8) -> Duration {
+    Duration::from_millis(20 * u64::from(attempt))
+}
+
+async fn wait_or_drain(drain_started: &mut watch::Receiver<bool>, delay: Duration) -> bool {
+    if *drain_started.borrow() {
+        return true;
+    }
+    tokio::select! {
+        biased;
+        changed = drain_started.changed() => {
+            let _ = changed;
+            true
+        }
+        () = tokio::time::sleep(delay) => *drain_started.borrow(),
+    }
+}
+
+enum ObservationNext {
+    RetryNow(crate::broker_activity::BrokerActivityGuard),
+    RetryAfterBackoff(crate::broker_activity::BrokerActivityGuard),
+    Finish { wake: bool },
+}
+
+fn finish_or_coalesce(
+    attempt: u8,
+    activity: crate::broker_activity::BrokerActivityGuard,
+    wake_on_exhausted: bool,
+) -> ObservationNext {
+    if attempt < MAX_ASSIGNMENT_OBSERVATION_ATTEMPTS {
+        if let Some(next_activity) = activity.release_or_continue() {
+            return ObservationNext::RetryNow(next_activity);
+        }
+        return ObservationNext::Finish { wake: false };
+    }
+    let wake = wake_on_exhausted || activity.take_coalesced_retry();
+    drop(activity);
+    ObservationNext::Finish { wake }
+}
+
+fn next_observation_step(
+    invocation: InvocationId,
+    attempt: u8,
+    observation: Result<
+        Result<Option<uuid::Uuid>, unleash_store::StoreError>,
+        tokio::task::JoinError,
+    >,
+    activity: crate::broker_activity::BrokerActivityGuard,
+) -> ObservationNext {
+    match observation {
+        Ok(Ok(Some(_))) => ObservationNext::Finish { wake: true },
+        Ok(Ok(None)) => finish_or_coalesce(attempt, activity, false),
+        Ok(Err(error)) => {
+            tracing::warn!(
+                %invocation,
+                attempt,
+                reason = ?error.reason_code(),
+                "Observation d'éligibilité impossible après affectation"
+            );
+            let retryable = crate::scheduler_wakeup::is_retryable_observation_error(&error);
+            if retryable && attempt < MAX_ASSIGNMENT_OBSERVATION_ATTEMPTS {
+                if activity.take_coalesced_retry() {
+                    return ObservationNext::RetryNow(activity);
+                }
+                return ObservationNext::RetryAfterBackoff(activity);
+            }
+            finish_or_coalesce(attempt, activity, retryable)
+        }
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                %invocation,
+                attempt,
+                "Observation d'éligibilité interrompue"
+            );
+            ObservationNext::Finish { wake: true }
+        }
+    }
+}
+
+async fn run_assignment_eligibility_observation(
+    state: std::sync::Weak<DaemonRuntimeState>,
+    invocation: InvocationId,
+    mut activity: crate::broker_activity::BrokerActivityGuard,
+    _mutation_permit: Arc<OwnedSemaphorePermit>,
+    mut drain_started: watch::Receiver<bool>,
+) {
+    let mut attempt = 0_u8;
+    let mut wake_after_release = false;
+    loop {
+        if *drain_started.borrow() {
+            drop(activity);
+            break;
+        }
+        let Some(runtime) = state.upgrade() else {
+            drop(activity);
+            break;
+        };
+        let store = Arc::clone(&runtime.store);
+        // Release the Store and runtime handle before the activity guard wakes shutdown.
+        drop(runtime);
+        attempt += 1;
+        let observation = tokio::task::spawn_blocking(move || {
+            let result = store.observe_invocation_admission_eligibility(invocation);
+            drop(store);
+            result
+        })
+        .await;
+        match next_observation_step(invocation, attempt, observation, activity) {
+            ObservationNext::RetryNow(guard) => activity = guard,
+            ObservationNext::RetryAfterBackoff(guard) => {
+                activity = guard;
+                if wait_or_drain(&mut drain_started, observation_retry_backoff(attempt)).await {
+                    drop(activity);
+                    break;
+                }
+            }
+            ObservationNext::Finish { wake } => {
+                wake_after_release = wake;
+                break;
+            }
+        }
+    }
+    if wake_after_release
+        && !*drain_started.borrow()
+        && let Some(runtime) = state.upgrade()
+    {
+        runtime.wake_scheduler();
+    }
+}
+
 impl DaemonRuntimeState {
     /// Observe l'éligibilité d'une affectation mise en file, puis réveille le tour
     /// automatique dès que son attestation est publiée ([`crate::scheduler_wakeup`]).
     ///
     /// L'inscription de l'observation précède tout appel asynchrone : elle est déjà
     /// en cours quand le daemon publie la mise en file de cette affectation, et le tour
-    /// que réveille cette publication laisse l'invocation à son observateur.
+    /// que réveille cette publication laisse l'invocation à son observateur. En cas de
+    /// rejeu coalescé ou d'erreur transitoire, un nouvel essai borné ré-observe avant de
+    /// rendre la main au tour automatique.
     pub(crate) fn start_invocation_eligibility_observation(
         self: &Arc<Self>,
         invocation: InvocationId,
@@ -157,39 +292,15 @@ impl DaemonRuntimeState {
         else {
             return;
         };
-        let observation_store = Arc::clone(&self.store);
+        let state = Arc::downgrade(self);
         let drain_started = self.subscribe_drain_started();
-        let observation = tokio::task::spawn_blocking(move || {
-            let _activity = activity;
-            let _mutation_permit = mutation_permit;
-            // Release the Store before the activity guard wakes the shutdown coordinator.
-            let store = observation_store;
-            if *drain_started.borrow() {
-                return Ok(None);
-            }
-            let observation = store.observe_invocation_admission_eligibility(invocation);
-            if let Err(ref error) = observation {
-                tracing::warn!(
-                    %invocation,
-                    reason = ?error.reason_code(),
-                    "Observation d'éligibilité impossible après affectation"
-                );
-            }
-            observation
-        });
-        let state = Arc::clone(self);
-        drop(tokio::spawn(async move {
-            let observation = observation.await;
-            if let Ok(Ok(Some(_))) = observation {
-                state.wake_scheduler();
-            } else if let Err(error) = observation {
-                tracing::warn!(
-                    %error,
-                    %invocation,
-                    "Observation d'éligibilité interrompue"
-                );
-            }
-        }));
+        drop(tokio::spawn(run_assignment_eligibility_observation(
+            state,
+            invocation,
+            activity,
+            mutation_permit,
+            drain_started,
+        )));
     }
 }
 

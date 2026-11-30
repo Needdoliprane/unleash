@@ -22,7 +22,9 @@ use uuid::Uuid;
 
 #[path = "../../unleash-store/tests/common/admission_fixture.rs"]
 mod admission_fixture;
-use admission_fixture::{OTHER_PROJECT, POOL, observe, seed, seed_invocation, unit};
+use admission_fixture::{
+    OTHER_PROJECT, POOL, PROJECT, next_evidence, observe, seed, seed_invocation, unit,
+};
 
 #[path = "support/worker_admission_fixture.rs"]
 mod worker_admission_fixture;
@@ -1241,4 +1243,298 @@ fn t_f003_006_restart_quarantines_unattributed_invocations() {
         0
     );
     Arc::try_unwrap(store).ok().unwrap().shutdown().unwrap();
+}
+
+fn schedule_admit_one(
+    store: &UnleashStore,
+    object: unleash_domain::Sha256Digest,
+) -> AdmissionCommit {
+    observe(store, object);
+    let snapshot = store.execution_admission_snapshot(POOL).unwrap();
+    let mut inputs = ExecutionSchedulingInputs::default();
+    inputs.budgets.extend(
+        snapshot
+            .queued
+            .iter()
+            .map(|candidate| (candidate.unit, vec![])),
+    );
+    let (outcome, decision) = schedule_execution(store, POOL, snapshot.token, inputs).unwrap();
+    assert!(matches!(decision, Decision::Admit(_)));
+    let AdmissionOutcome::Admitted(commit) = outcome else {
+        panic!("expected scheduler admission");
+    };
+    *commit
+}
+
+fn checkpoint_release_scheduled_unit(
+    store: &UnleashStore,
+    commit: &AdmissionCommit,
+    object: unleash_domain::Sha256Digest,
+) {
+    use unleash_domain::WaitReason;
+    use unleash_store::{AdmissionUnit, ExecutionCheckpointObservation};
+
+    let unit_id = commit.unit.id().to_string();
+    let unit = commit.unit;
+    let attempt_id = commit.attempt_id.map(|id| id.to_string());
+    store
+        .execute_in_writer_tx(WriteCriticality::Critical, move |tx, _| {
+            let (table, key) = match unit {
+                AdmissionUnit::Invocation(_) => ("invocations", "invocation_id"),
+                AdmissionUnit::Replay(_) => ("replay_workers", "replay_worker_id"),
+                AdmissionUnit::Probe(_) => ("provider_probes", "probe_id"),
+            };
+            tx.execute(
+                &format!("UPDATE {table} SET state='running',revision=revision+1 WHERE {key}=?1"),
+                [&unit_id],
+            )?;
+            if let Some(attempt) = attempt_id {
+                tx.execute(
+                    "UPDATE invocation_attempts SET state='running' WHERE attempt_id=?1",
+                    [attempt],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let daemon = store.daemon_state().unwrap();
+    let observation = ExecutionCheckpointObservation {
+        reservation_id: commit.reservation_id,
+        unit: commit.unit,
+        unit_revision: commit.revision.next(),
+        lease_id: commit.lease.lease_id,
+        authority_generation: daemon.authority_generation,
+        daemon_epoch: daemon.daemon_epoch,
+        fence: commit.lease.fence,
+        boot_identity: daemon.boot_identity,
+        checkpoint_published: next_evidence(),
+        local_model_quiescent: next_evidence(),
+        continuation_neutralized: next_evidence(),
+        resources_disposed: next_evidence(),
+    };
+    let proofs = [
+        ("checkpoint-published", observation.checkpoint_published),
+        ("local-model-quiescent", observation.local_model_quiescent),
+        (
+            "continuation-neutralized",
+            observation.continuation_neutralized,
+        ),
+        ("resources-disposed", observation.resources_disposed),
+    ];
+    let insert = observation.clone();
+    store
+        .execute_in_writer_tx(WriteCriticality::Critical, move |tx, now| {
+            for (role, id) in proofs {
+                tx.execute(
+                    "INSERT INTO evidence
+                      (evidence_id,kind,snapshot_ref,object_hash,producer_id,observed_at_ms,
+                       schema_version,availability)
+                     VALUES(?1,'observation',?2,?3,'admission-bench',?4,1,'available')",
+                    rusqlite::params![
+                        id.to_string(),
+                        insert.evidence_binding(role),
+                        object.to_string(),
+                        now.as_i64(),
+                    ],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    store.record_execution_checkpoint(observation).unwrap();
+    store
+        .complete_execution_checkpoint(commit.reservation_id, WaitReason::WaitingChildren)
+        .unwrap();
+}
+
+fn assert_scheduler_waits(
+    store: &UnleashStore,
+    object: unleash_domain::Sha256Digest,
+    expected: CapacityWait,
+) {
+    observe(store, object);
+    let snapshot = store.execution_admission_snapshot(POOL).unwrap();
+    let mut inputs = ExecutionSchedulingInputs::default();
+    inputs.budgets.extend(
+        snapshot
+            .queued
+            .iter()
+            .map(|candidate| (candidate.unit, vec![])),
+    );
+    let (outcome, decision) = schedule_execution(store, POOL, snapshot.token, inputs).unwrap();
+    assert!(matches!(outcome, AdmissionOutcome::Unchanged));
+    assert!(
+        matches!(decision, Decision::Wait { reason, .. } if reason == expected),
+        "expected {expected:?}, got {decision:?}"
+    );
+}
+
+fn pool_occ(store: &UnleashStore) -> i64 {
+    store.execution_pool_state(POOL).unwrap().current_occupation
+}
+
+// T-F003-003 / AC-F003-003 / REQ-AGENT-003 — Ordonnanceur réel + writer SQLite : charge mixte
+// C=5 -> C=50 (51e en attente GlobalCapacity), baisse 50 -> 5 (AdmissionsFrozen pendant tout le
+// drainage), bascule atomique à 5 puis reprise d'admission.
+#[test]
+fn t_f003_003_scheduler_and_writer_drain_fifty_to_five_mixed_workload() {
+    use unleash_store::ExecutionPoolParams;
+
+    let directory = local_test_dir("f003-003-scheduler-drain").unwrap();
+    let store = UnleashStore::open(StoreConfig::new(directory.path())).unwrap();
+    let object = seed(&store, false);
+    let daemon = store.daemon_state().unwrap();
+    store
+        .execute_in_writer_tx(WriteCriticality::Critical, move |tx, now| {
+            for number in 10..55 {
+                seed_invocation(tx, number, PROJECT, false, object, &daemon, now)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    // 1) C=5 : 5 unités mixtes admises, 6e en attente GlobalCapacity.
+    let mut active = Vec::new();
+    for _ in 0..5 {
+        active.push(schedule_admit_one(&store, object));
+    }
+    assert_eq!(pool_occ(&store), 5);
+    assert_scheduler_waits(&store, object, CapacityWait::GlobalCapacity);
+
+    // 2) C=50 : 45 admissions supplémentaires (total 50), 51e en attente GlobalCapacity.
+    store
+        .configure_execution_pool(ExecutionPoolParams {
+            requested_limit: 50,
+            ..ExecutionPoolParams::default()
+        })
+        .unwrap();
+    for _ in 0..45 {
+        active.push(schedule_admit_one(&store, object));
+    }
+    assert_eq!(pool_occ(&store), 50);
+    assert_scheduler_waits(&store, object, CapacityWait::GlobalCapacity);
+
+    // 3) Baisse 50 -> 5 : gel des admissions (AdmissionsFrozen) tant que occupation > 5.
+    let draining = store
+        .configure_execution_pool(ExecutionPoolParams {
+            requested_limit: 5,
+            ..ExecutionPoolParams::default()
+        })
+        .unwrap();
+    assert!(draining.draining_to_limit && draining.admissions_frozen);
+    for idx in 0..45 {
+        if matches!(idx, 0 | 20 | 44) {
+            assert_scheduler_waits(&store, object, CapacityWait::AdmissionsFrozen);
+        }
+        let seat = active.pop().unwrap();
+        checkpoint_release_scheduled_unit(&store, &seat, object);
+    }
+
+    // 4) Bascule atomique à 5 -> libération d'une 5e place -> nouvelle admission acceptée -> 6e refusée.
+    let flipped = store.execution_pool_state(POOL).unwrap();
+    assert_eq!(
+        (
+            flipped.current_occupation,
+            flipped.effective_limit,
+            flipped.admissions_frozen,
+            flipped.draining_to_limit,
+        ),
+        (5, 5, false, false)
+    );
+    let fifth = active.pop().unwrap();
+    checkpoint_release_scheduled_unit(&store, &fifth, object);
+    let resumed = schedule_admit_one(&store, object);
+    assert_eq!(pool_occ(&store), 5);
+    assert!(!resumed.reservation_id.as_uuid().is_nil());
+    assert_scheduler_waits(&store, object, CapacityWait::GlobalCapacity);
+}
+
+// T-F003-004 / AC-F003-004 / REQ-AGENT-004 — Après SIGKILL d'un worker réel empaqueté et reprise
+// du daemon, les comptes durables sont conservés, la place reste détenue en réconciliation et
+// toute libération nue, réadmission non neutralisée ou checkpoint d'ancienne époque est refusé.
+#[test]
+#[ignore = "requires the packaged Rust worker via UNLEASH_TEST_AGENT_WORKER_BIN"]
+fn t_f003_004_sigkill_worker_preserves_durable_counts_and_blocks_unproven_release() {
+    use unleash_domain::Revision;
+    use unleash_store::ExecutionCheckpointObservation;
+
+    let data = local_test_dir("f003-004-sigkill-worker").unwrap();
+    let store = worker_test_store(data.path());
+    let (previous, started) = enter_worker_recovery(&store);
+    classify_and_finish_recovery(&store, previous, started).unwrap();
+    let (grant, _) = admit_worker_fixture(&store);
+    let runtime = worker_test_runtime();
+    let pending = runtime
+        .block_on(prepare_invocation_worker(
+            Arc::clone(&store),
+            grant.clone(),
+            &worker_test_executable(),
+        ))
+        .unwrap();
+    let identity = pending.identity().clone();
+    let running = runtime
+        .block_on(pending.activate(Arc::clone(&store)))
+        .unwrap();
+    assert_eq!(
+        verify_process_identity(&identity).unwrap(),
+        ProcessVerification::Match
+    );
+    let daemon_before = store.daemon_state().unwrap();
+    let running_rev = u64::try_from(worker_preparation_state(&store, &grant).2).unwrap();
+
+    // SIGKILL brutal sur le vrai processus worker puis coupure du store avant reap.
+    let status = std::process::Command::new("kill")
+        .args(["-9", &identity.pid.to_string()])
+        .status()
+        .unwrap();
+    assert!(status.success(), "kill -9 must succeed on test worker");
+    Arc::try_unwrap(store).ok().unwrap().shutdown().unwrap();
+    assert!(matches!(
+        runtime.block_on(running.close()),
+        Err(WorkerLaunchError::ContinuationNotRecorded { .. })
+    ));
+    assert_eq!(
+        verify_process_identity(&identity).unwrap(),
+        ProcessVerification::Exited
+    );
+
+    let recovered = UnleashStore::open(StoreConfig::new(data.path())).unwrap();
+    let (previous, trigger) = enter_worker_recovery(&recovered);
+    let (daemon_after, _) = classify_and_finish_recovery(&recovered, previous, trigger).unwrap();
+    assert_eq!(daemon_after.mode, DaemonMode::Ready);
+    assert!(daemon_after.daemon_epoch > daemon_before.daemon_epoch);
+    let state = worker_preparation_state(&recovered, &grant).0;
+    assert_eq!(state, "reconciling");
+    assert_eq!(pool_occ(&recovered), 1);
+    assert_eq!(durable_counts(&recovered), (1, 1, 1));
+    let naked = recovered.release_capacity_reservation(grant.reservation_id);
+    assert!(naked.is_err());
+    assert!(
+        recovered
+            .requeue_checkpointed_execution(grant.unit, Revision::new(running_rev + 1))
+            .is_err()
+    );
+    let stale_obs = ExecutionCheckpointObservation {
+        reservation_id: grant.reservation_id,
+        unit: grant.unit,
+        unit_revision: Revision::new(running_rev + 1),
+        lease_id: grant.lease.lease_id,
+        authority_generation: daemon_before.authority_generation,
+        daemon_epoch: daemon_before.daemon_epoch,
+        fence: grant.lease.fence,
+        boot_identity: daemon_before.boot_identity,
+        checkpoint_published: next_evidence(),
+        local_model_quiescent: next_evidence(),
+        continuation_neutralized: next_evidence(),
+        resources_disposed: next_evidence(),
+    };
+    assert!(matches!(
+        recovered.record_execution_checkpoint(stale_obs),
+        Err(StoreError::StaleFence { .. })
+    ));
+
+    // Un second redémarrage conserve intact le décompte durable.
+    let reopened = recovered.restart_same_lineage().unwrap();
+    assert_eq!(pool_occ(&reopened), 1);
+    assert_eq!(durable_counts(&reopened), (1, 1, 1));
 }

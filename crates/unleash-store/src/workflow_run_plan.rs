@@ -56,8 +56,8 @@ impl RegistryScope {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
-enum WorkflowLevel {
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) enum WorkflowLevel {
     N,
     #[serde(rename = "N+1")]
     NPlusOne,
@@ -86,41 +86,91 @@ struct Definition {
 }
 
 #[derive(Deserialize)]
-struct Role {
+pub(crate) struct Role {
     schema_version: String,
     #[serde(rename = "role_id")]
     id: String,
     version: u32,
     scope: RegistryScope,
-    level: Option<WorkflowLevel>,
-    entry_skill: VersionRef,
-    skills: Vec<VersionRef>,
-    contracts: Vec<VersionRef>,
+    pub(crate) level: Option<WorkflowLevel>,
+    pub(crate) entry_skill: VersionRef,
+    pub(crate) skills: Vec<VersionRef>,
+    pub(crate) contracts: Vec<VersionRef>,
+    #[serde(default)]
+    pub(crate) requested_capabilities: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct RegistryVersion {
+pub(crate) struct RegistryVersion {
     #[serde(rename = "registry_version_id")]
-    id: String,
-    content_hash: Sha256Digest,
-    scope: RegistryScope,
+    pub(crate) id: String,
+    pub(crate) content_hash: Sha256Digest,
+    pub(crate) scope: RegistryScope,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ExecutionVersionPin {
+    pub(crate) id: String,
+    pub(crate) version: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ExecutionVersionsPin {
+    pub(crate) compiler: ExecutionVersionPin,
+    pub(crate) evaluator: ExecutionVersionPin,
+    pub(crate) validator_catalog: ExecutionVersionPin,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
-enum RunBinding {
+pub(crate) enum RunBinding {
     Bound {
         role: RegistryVersion,
-        entry_skill: RegistryVersion,
+        entry_skill: Box<RegistryVersion>,
         skills: Vec<RegistryVersion>,
         contracts: Vec<RegistryVersion>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        execution_versions: Option<Box<ExecutionVersionsPin>>,
     },
     Unbound {
         level: WorkflowLevel,
         capability_ceiling: Vec<String>,
         contract_profile: VersionRef,
     },
+}
+
+impl RunBinding {
+    pub(crate) fn verify_versions(
+        &self,
+        conn: &Connection,
+        allow_deprecated: bool,
+    ) -> Result<(), StoreError> {
+        if let Self::Bound {
+            role,
+            entry_skill,
+            skills,
+            contracts,
+            ..
+        } = self
+        {
+            for version in [role, entry_skill.as_ref()]
+                .into_iter()
+                .chain(skills)
+                .chain(contracts)
+            {
+                require_registry_version(
+                    conn,
+                    &version.id,
+                    version.content_hash,
+                    allow_deprecated,
+                )?;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -233,7 +283,7 @@ fn verify_task_coordinates(
     Ok(())
 }
 
-fn resolve_role(
+pub(crate) fn resolve_role(
     conn: &Connection,
     config: &StoreConfig,
     project: ProjectId,
@@ -261,9 +311,10 @@ fn resolve_role(
     }
     Ok(RunBinding::Bound {
         role,
-        entry_skill,
+        entry_skill: Box::new(entry_skill),
         skills,
         contracts,
+        execution_versions: None,
     })
 }
 
@@ -279,7 +330,7 @@ fn resolve_versions(
         .collect()
 }
 
-fn registry_version(
+pub(crate) fn registry_version(
     conn: &Connection,
     project: ProjectId,
     kind: &str,
@@ -407,7 +458,7 @@ fn workflow_hash(
     Ok(hash)
 }
 
-fn read_document<T: DeserializeOwned>(
+pub(crate) fn read_document<T: DeserializeOwned>(
     conn: &Connection,
     config: &StoreConfig,
     hash: Sha256Digest,
@@ -447,9 +498,9 @@ pub(crate) fn read_run_manifest(
     if !has_committed_plan(conn, &run)? {
         return Ok(None);
     }
-    Ok(Some(serde_json::to_value(load_run_manifest(
-        conn, config, target,
-    )?)?))
+    let mut plan = load_run_manifest(conn, config, target)?;
+    plan.overlay_late_bindings(conn, config, target.run)?;
+    Ok(Some(serde_json::to_value(plan)?))
 }
 
 pub(crate) fn load_run_manifest(
@@ -501,8 +552,8 @@ pub(crate) fn require_run_manifest(
 }
 
 pub(crate) fn verify_activation(
-    conn: &Connection,
-    config: &StoreConfig,
+    (conn, config): (&Connection, &StoreConfig),
+    run_id: unleash_domain::RunId,
     mission: &str,
     version: &str,
     activation: &crate::WorkflowTaskActivationPlan,
@@ -511,9 +562,10 @@ pub(crate) fn verify_activation(
     let plan: RunPlan = read_document(conn, config, activation.effective_bundle_hash)?;
     verify_manifest_coordinates(&plan, mission, version, activation.definition_hash)?;
     plan.bound_role(
+        (conn, config),
+        run_id,
         task,
-        &activation.scope_id,
-        activation.scope_revision,
+        (&activation.scope_id, activation.scope_revision),
         &activation.contract_version_id,
     )?;
     Ok(())
@@ -564,9 +616,14 @@ impl TaskWorkerRole {
 }
 
 impl RunPlan {
+    pub(crate) fn binding(&self, slot_id: &str) -> Option<&RunBinding> {
+        self.bindings.get(slot_id)
+    }
+
     pub(crate) fn resolve_task_worker_role(
         &self,
         (conn, config): (&Connection, &StoreConfig),
+        run_id: unleash_domain::RunId,
         node_id: &str,
         attempt: u32,
         scope: &ExecutionScope,
@@ -574,48 +631,65 @@ impl RunPlan {
     ) -> Result<TaskWorkerRole, StoreError> {
         let definition: Value = read_document(conn, config, self.definition_hash)?;
         let task = crate::workflow_activation::verify_task_node(&definition, node_id, attempt)?;
-        let (role, entry_skill) =
-            self.bound_role(task, &scope.scope_id, scope.scope_revision, contract)?;
+        let (role, entry_skill) = self.bound_role(
+            (conn, config),
+            run_id,
+            task,
+            (&scope.scope_id, scope.scope_revision),
+            contract,
+        )?;
         let document: Role = read_document(conn, config, role.content_hash)?;
         if !matches!(document.level, Some(WorkflowLevel::N)) {
             return Err(invalid("task agent requires a retained role at level N"));
         }
         Ok(TaskWorkerRole {
-            version_id: role.id.clone(),
+            version_id: role.id,
             content_hash: role.content_hash,
             primary_skill: document.entry_skill,
-            pinned_skill: entry_skill.clone(),
+            pinned_skill: entry_skill,
         })
     }
 
     fn bound_role(
         &self,
+        (conn, config): (&Connection, &StoreConfig),
+        run_id: unleash_domain::RunId,
         task: &Value,
-        scope_id: &str,
-        scope_revision: Revision,
+        (scope_id, scope_revision): (&str, Revision),
         contract: &str,
-    ) -> Result<(&RegistryVersion, &RegistryVersion), StoreError> {
+    ) -> Result<(RegistryVersion, RegistryVersion), StoreError> {
         let scope = task
             .get("scope_key")
             .and_then(Value::as_str)
             .and_then(|key| self.scopes.get(key));
-        let binding = task
-            .get("binding")
-            .and_then(Value::as_str)
-            .and_then(|slot| self.bindings.get(slot));
+        let slot_id = task.get("binding").and_then(Value::as_str);
+        let binding = slot_id.and_then(|slot| self.bindings.get(slot));
         if !scope.is_some_and(|scope| {
             scope.scope_id == scope_id && scope.scope_revision == scope_revision
         }) {
             return Err(invalid("task coordinates do not match its retained scope"));
         }
-        let Some(RunBinding::Bound {
-            role,
-            entry_skill,
-            contracts,
-            ..
-        }) = binding
-        else {
+        let Some(binding) = binding else {
             return Err(invalid("the workflow task slot is not bound"));
+        };
+        let (role, entry_skill, contracts) = match binding {
+            RunBinding::Bound {
+                role,
+                entry_skill,
+                contracts,
+                ..
+            } => {
+                binding.verify_versions(conn, true)?;
+                (
+                    role.clone(),
+                    entry_skill.as_ref().clone(),
+                    contracts.clone(),
+                )
+            }
+            RunBinding::Unbound { .. } => {
+                let slot = slot_id.ok_or_else(|| invalid("the workflow task slot is not bound"))?;
+                load_late_slot_binding(conn, config, run_id, slot)?
+            }
         };
         if !contracts.iter().any(|version| version.id == contract) {
             return Err(invalid(
@@ -624,6 +698,68 @@ impl RunPlan {
         }
         Ok((role, entry_skill))
     }
+}
+
+fn read_late_slot_binding_document(
+    conn: &Connection,
+    config: &StoreConfig,
+    run_id: unleash_domain::RunId,
+    slot_id: &str,
+) -> Result<Option<RunBinding>, StoreError> {
+    let bound_hash: Option<String> = conn
+        .query_row(
+            "SELECT bound_versions_hash FROM registry_bindings
+              WHERE run_id = ?1 AND slot_id = ?2 AND state = 'bound'",
+            params![run_id.to_string(), slot_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(bound_hash) = bound_hash else {
+        return Ok(None);
+    };
+    let hash = parse_hash(&bound_hash)?;
+    require_reference(
+        conn,
+        "workflow_run",
+        &run_id.to_string(),
+        &late_binding_field(slot_id),
+        hash,
+    )?;
+    let binding: RunBinding = read_document(conn, config, hash)?;
+    if !matches!(binding, RunBinding::Bound { .. }) {
+        return Err(StoreError::InvariantViolation(
+            "late binding document is not bound".to_owned(),
+        ));
+    }
+    Ok(Some(binding))
+}
+
+fn load_late_slot_binding(
+    conn: &Connection,
+    config: &StoreConfig,
+    run_id: unleash_domain::RunId,
+    slot_id: &str,
+) -> Result<(RegistryVersion, RegistryVersion, Vec<RegistryVersion>), StoreError> {
+    let Some(binding) = read_late_slot_binding_document(conn, config, run_id, slot_id)? else {
+        return Err(invalid("the workflow task slot is not bound"));
+    };
+    binding.verify_versions(conn, true)?;
+    let RunBinding::Bound {
+        role,
+        entry_skill,
+        contracts,
+        ..
+    } = binding
+    else {
+        return Err(StoreError::InvariantViolation(
+            "late binding document is not bound".to_owned(),
+        ));
+    };
+    Ok((role, *entry_skill, contracts))
+}
+
+pub(crate) fn late_binding_field(slot_id: &str) -> String {
+    format!("late_binding:{slot_id}")
 }
 
 fn verify_manifest_coordinates(
@@ -654,7 +790,7 @@ pub(crate) fn scope_field(revision: Revision) -> String {
     format!("scope_manifest:{}", revision.as_u64())
 }
 
-fn require_reference(
+pub(crate) fn require_reference(
     conn: &Connection,
     kind: &str,
     owner: &str,
@@ -678,7 +814,7 @@ fn require_reference(
     }
 }
 
-fn require_registry_version(
+pub(crate) fn require_registry_version(
     conn: &Connection,
     version: &str,
     hash: Sha256Digest,
@@ -708,9 +844,10 @@ impl RunPlan {
                 entry_skill,
                 skills,
                 contracts,
+                ..
             } = binding
             {
-                for version in [role, entry_skill]
+                for version in [role, entry_skill.as_ref()]
                     .into_iter()
                     .chain(skills)
                     .chain(contracts)
@@ -722,12 +859,44 @@ impl RunPlan {
         versions
     }
 
+    pub(crate) fn overlay_late_bindings(
+        &mut self,
+        conn: &Connection,
+        config: &StoreConfig,
+        run_id: unleash_domain::RunId,
+    ) -> Result<(), StoreError> {
+        for (slot_id, binding) in &mut self.bindings {
+            if matches!(binding, RunBinding::Unbound { .. })
+                && let Some(bound) = read_late_slot_binding_document(conn, config, run_id, slot_id)?
+            {
+                *binding = bound;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn revalidate(&self, conn: &Connection) -> Result<(), StoreError> {
         self.verify_available_versions(conn, false)
     }
 
     pub(crate) fn revalidate_start(&self, conn: &Connection) -> Result<(), StoreError> {
         self.verify_available_versions(conn, true)
+    }
+
+    pub(crate) fn revalidate_late_bindings(
+        &self,
+        conn: &Connection,
+        config: &StoreConfig,
+        run_id: unleash_domain::RunId,
+    ) -> Result<(), StoreError> {
+        for (slot_id, binding) in &self.bindings {
+            if matches!(binding, RunBinding::Unbound { .. })
+                && let Some(bound) = read_late_slot_binding_document(conn, config, run_id, slot_id)?
+            {
+                bound.verify_versions(conn, true)?;
+            }
+        }
+        Ok(())
     }
 
     fn verify_available_versions(
@@ -838,6 +1007,7 @@ impl RunPlan {
         &self,
         conn: &Connection,
         config: &StoreConfig,
+        run_id: unleash_domain::RunId,
     ) -> Result<EntryTask, StoreError> {
         self.revalidate_start(conn)?;
         let workflow: Value = read_document(conn, config, self.definition_hash)?;
@@ -869,23 +1039,10 @@ impl RunPlan {
             .and_then(Value::as_str)
             .and_then(|key| self.scopes.get(key))
             .ok_or_else(|| invalid("entry task scope is unavailable"))?;
-        let binding = task
-            .get("binding")
-            .and_then(Value::as_str)
-            .and_then(|key| self.bindings.get(key));
-        let Some(RunBinding::Bound {
-            entry_skill,
-            contracts,
-            ..
-        }) = binding
-        else {
-            return Err(StoreError::EvidenceUnavailable(
-                "entry task slot is unbound".to_owned(),
-            ));
-        };
+        let (entry_skill, contracts) = self.resolve_entry_binding(conn, config, run_id, task)?;
         let skill: Value = read_document(conn, config, entry_skill.content_hash)?;
         let reference = EntrySkillContract::parse(&skill)?;
-        let contract = retained_entry_contract(conn, contracts, &reference)?;
+        let contract = retained_entry_contract(conn, &contracts, &reference)?;
         Ok(EntryTask {
             node_id: node_id.to_owned(),
             scope: scope.clone(),
@@ -896,6 +1053,42 @@ impl RunPlan {
             timeout_seconds,
             model_policy,
         })
+    }
+
+    fn resolve_entry_binding(
+        &self,
+        conn: &Connection,
+        config: &StoreConfig,
+        run_id: unleash_domain::RunId,
+        task: &Value,
+    ) -> Result<(RegistryVersion, Vec<RegistryVersion>), StoreError> {
+        let slot_id = task.get("binding").and_then(Value::as_str);
+        match slot_id.and_then(|key| self.bindings.get(key)) {
+            Some(RunBinding::Bound {
+                entry_skill,
+                contracts,
+                ..
+            }) => Ok((entry_skill.as_ref().clone(), contracts.clone())),
+            Some(RunBinding::Unbound { .. }) => {
+                let slot = slot_id.ok_or_else(|| {
+                    StoreError::EvidenceUnavailable("entry task slot is unbound".to_owned())
+                })?;
+                let (_, entry_skill, contracts) =
+                    match load_late_slot_binding(conn, config, run_id, slot) {
+                        Ok(bound) => bound,
+                        Err(StoreError::InvalidArgument { .. }) => {
+                            return Err(StoreError::EvidenceUnavailable(
+                                "entry task slot is unbound".to_owned(),
+                            ));
+                        }
+                        Err(other) => return Err(other),
+                    };
+                Ok((entry_skill, contracts))
+            }
+            None => Err(StoreError::EvidenceUnavailable(
+                "entry task slot is unbound".to_owned(),
+            )),
+        }
     }
 }
 

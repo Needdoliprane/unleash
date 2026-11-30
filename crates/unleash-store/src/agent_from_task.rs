@@ -194,6 +194,7 @@ fn prepare_agent(
     plan.revalidate_start(conn)?;
     let role = plan.resolve_task_worker_role(
         (conn, config),
+        task.run,
         &task.node_id,
         task.step_attempt,
         &task.scope,
@@ -238,6 +239,7 @@ pub(crate) fn resolve_assigned_primary_skill(
     let plan = read_task_plan(conn, config, envelope, project, &task)?;
     let role = plan.resolve_task_worker_role(
         (conn, config),
+        task.run,
         &task.node_id,
         task.step_attempt,
         &task.scope,

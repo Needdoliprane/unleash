@@ -2223,7 +2223,7 @@ fn apply_command_mutation(
             Ok(Revision::new(u64::try_from(next_rev).unwrap_or(1)))
         }
         CommandMutation::ActivateWorkflowTask => {
-            crate::workflow_activation::activate_tx(tx, daemon, envelope, generated_events)
+            crate::workflow_activation::activate_tx(tx, config, daemon, envelope, generated_events)
         }
         CommandMutation::AssignTask {
             caller,

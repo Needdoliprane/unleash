@@ -284,7 +284,7 @@ fn prepare_start(
     )?;
     require_revision(envelope, run.mission_revision, plan.mission_revision)?;
     plan.require_current_project_scopes(project, run.project_revision, envelope.command_id)?;
-    let entry = plan.entry_task(conn, config)?;
+    let entry = plan.entry_task(conn, config, RunId::from_uuid(envelope.aggregate_id))?;
     Ok(PreparedRunStart {
         caller: caller.clone(),
         epoch: daemon.daemon_epoch,
@@ -341,6 +341,7 @@ pub(crate) fn commit_tx(
     )?;
     workflow_run_plan::require_run_manifest(tx, &id.to_string(), run.bundle)?;
     prepared.plan.revalidate_start(tx)?;
+    prepared.plan.revalidate_late_bindings(tx, config, id)?;
     record_start(tx, config, now, envelope, prepared, events)
 }
 
