@@ -116,7 +116,13 @@ fn assert_kind(document: &Value, expected: Kind) -> TestResult<()> {
 }
 
 /// Corpus versionné : chaque fixture avec sa classe attendue et son modèle rapporté.
-type Row = (Dialect, &'static str, &'static str, Kind, Option<&'static str>);
+type Row = (
+    Dialect,
+    &'static str,
+    &'static str,
+    Kind,
+    Option<&'static str>,
+);
 
 const CORPUS: [Row; 13] = [
     (
@@ -477,8 +483,16 @@ async fn t_f012_012_authentication_access_and_model_refusals_are_certain_failure
             (403, "Forbidden", ProviderRefusal::AccessRefused),
             (404, "Not Found", ProviderRefusal::ModelUnavailable),
             (413, "Payload Too Large", ProviderRefusal::RequestRejected),
-            (415, "Unsupported Media Type", ProviderRefusal::RequestRejected),
-            (422, "Unprocessable Entity", ProviderRefusal::RequestRejected),
+            (
+                415,
+                "Unsupported Media Type",
+                ProviderRefusal::RequestRejected,
+            ),
+            (
+                422,
+                "Unprocessable Entity",
+                ProviderRefusal::RequestRejected,
+            ),
         ] {
             let status = format!("{code} {phrase}");
             let (capture, answer) =
@@ -636,8 +650,7 @@ async fn t_f012_003_model_reported_by_the_provider_is_observed_with_its_divergen
         let (_, served) = exchange(dialect, &tls, "200 OK", SSE, nominal).await?;
         assert_eq!(served.receipt?.state, ActionState::ObservedSuccess);
         assert_eq!(
-            served.divergence?,
-            None,
+            served.divergence?, None,
             "{dialect:?} : le modèle rapporté est celui demandé"
         );
         let (_, served) = exchange(dialect, &tls, "200 OK", SSE, ignored).await?;
