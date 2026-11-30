@@ -959,10 +959,7 @@ async fn t_f012_015_owned_connect_accepts_verified_tls_peer() -> TestResult {
         "{report}"
     );
     assert!(
-        execution
-            .observation
-            .as_ref()
-            .is_ok_and(Option::is_some),
+        execution.observation.as_ref().is_ok_and(Option::is_some),
         "{report}"
     );
     assert_eq!(broker.dispatches.load(Ordering::SeqCst), 1, "{report}");

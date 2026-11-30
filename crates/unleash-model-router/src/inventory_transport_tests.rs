@@ -308,8 +308,14 @@ impl Fixture {
         let outcome = Arc::new(Mutex::new(None));
         let recorded = Arc::clone(&outcome);
         let task = tokio::spawn(async move {
-            let result =
-                serve(listener, dispatches, response, allow_response_reset, close_signal).await;
+            let result = serve(
+                listener,
+                dispatches,
+                response,
+                allow_response_reset,
+                close_signal,
+            )
+            .await;
             // A failing fixture used to vanish at `Drop`. Record its last
             // outcome so a failing test can tell it from a product refusal.
             let note = match &result {
@@ -962,6 +968,7 @@ fn describe(execution: &InventoryExecution) -> String {
 /// Everything that separates a refusal before the GET (no observation
 /// attempt, fixture never reached) from an unadopted observation (one
 /// attempt, fixture closed the channel) or a late failure.
+#[cfg(target_os = "macos")]
 fn failure_report(
     harness: &Harness,
     observer: &ObservationProbe,
@@ -1066,13 +1073,10 @@ async fn fixture_report_names_the_last_outcome_of_the_fixture_task() -> TestResu
 
     // No broker dispatch recorded: the fixture refuses the socket itself.
     let dispatches = Arc::new(AtomicUsize::new(0));
-    let mut refused = Fixture::new(
-        json_response(br#"{"models":[]}"#),
-        Arc::clone(&dispatches),
-    )
-    .await?;
-    let _client = tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, refused.port))
-        .await?;
+    let mut refused =
+        Fixture::new(json_response(br#"{"models":[]}"#), Arc::clone(&dispatches)).await?;
+    let _client =
+        tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, refused.port)).await?;
     assert!(refused.capture().await.is_err());
     assert!(
         refused

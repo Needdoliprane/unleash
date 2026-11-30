@@ -18,16 +18,15 @@ use crate::connect_transport::ConnectError;
 /// read-only observation repeats; it never extends the caller's deadline.
 const READ_INTERVAL: Duration = Duration::from_millis(10);
 
-/// Result of one native read: the qualified value, nothing established yet,
-/// or the native error.
-type Read<T> = Result<Option<T>, TcpListenerError>;
+/// Result of one native read: the qualified value or the native error.
+type Read<T> = Result<T, TcpListenerError>;
 
 /// A native read that establishes nothing yet: the listener has not accepted
 /// the connection, or the expected process's descriptor table moved during the
 /// read (the platform bounds its own attempts and reports an incomplete list).
 /// Such a read is neither a result nor a refusal. It is read again on the same
 /// socket; it never qualifies that socket by itself (REQ-MODEL-015).
-fn unqualified(error: &TcpListenerError) -> bool {
+fn unqualified(error: TcpListenerError) -> bool {
     matches!(
         error,
         TcpListenerError::ConnectionNotFound | TcpListenerError::IncompleteDescriptorList
@@ -37,10 +36,14 @@ fn unqualified(error: &TcpListenerError) -> bool {
 /// Repeat a native read of the same socket while it establishes nothing yet,
 /// within the caller's original deadline and without any new connection.
 ///
-/// `read` hands its state back with a qualified value, with nothing, or with
-/// the native refusal. A refusal and the end of the deadline end the loop.
-/// Neither a repeated read nor its count ever qualifies a socket.
-async fn reread<S, T, F, Fut>(deadline: Instant, mut state: S, mut read: F) -> Result<T, ConnectError>
+/// `read` hands its state back with a qualified value or the native error.
+/// A refusal and the end of the deadline end the loop. Neither a repeated
+/// read nor its count ever qualifies a socket.
+async fn reread<S, T, F, Fut>(
+    deadline: Instant,
+    mut state: S,
+    mut read: F,
+) -> Result<T, ConnectError>
 where
     F: FnMut(S) -> Fut,
     Fut: Future<Output = (S, Read<T>)>,
@@ -55,9 +58,8 @@ where
             return Err(ConnectError::DeadlineExpired);
         }
         match outcome {
-            Ok(Some(value)) => return Ok(value),
-            Ok(None) => {}
-            Err(error) if unqualified(&error) => {}
+            Ok(value) => return Ok(value),
+            Err(error) if unqualified(error) => {}
             Err(_) => return Err(ConnectError::OwnershipUnavailable),
         }
         tokio::time::sleep_until((Instant::now() + READ_INTERVAL).min(deadline)).await;
@@ -69,23 +71,21 @@ pub(crate) async fn listener(
     endpoint: SocketAddr,
     deadline: Instant,
 ) -> Result<TcpListenerObservation, ConnectError> {
-    reread(deadline, (), move |(): ()| {
+    reread(deadline, (), move |()| {
         let process = process.clone();
         async move {
-            let observed = tokio::task::spawn_blocking(move || {
-                observe_owned_tcp_listener(&process, endpoint)
-            })
-            .await
-            .unwrap_or(Err(TcpListenerError::Unavailable));
-            ((), observed.map(Some))
+            let observed =
+                tokio::task::spawn_blocking(move || observe_owned_tcp_listener(&process, endpoint))
+                    .await
+                    .unwrap_or(Err(TcpListenerError::Unavailable));
+            ((), observed)
         }
     })
     .await
 }
 
 /// One native read of the exact client socket: qualified once its accepted
-/// counterpart is observed and rechecked, nothing while the listener has not
-/// accepted yet, the native error of a refusal otherwise.
+/// counterpart is observed and rechecked, or the native error otherwise.
 fn inspect(
     identity: &OsProcessIdentity,
     listener: &TcpListenerObservation,
@@ -93,7 +93,7 @@ fn inspect(
 ) -> Read<()> {
     let fact = observe_owned_tcp_connection(identity, listener, socket.as_fd())?;
     match verify_owned_tcp_connection(&fact, socket.as_fd()) {
-        Ok(()) => Ok(Some(())),
+        Ok(()) => Ok(()),
         // The accepted socket qualified a moment ago no longer exists.
         Err(TcpListenerError::ConnectionNotFound) => Err(TcpListenerError::ConnectionChanged),
         Err(error) => Err(error),
@@ -101,12 +101,12 @@ fn inspect(
 }
 
 /// Hands the client socket back to the loop, with the outcome of its read.
-fn carried(socket: Option<TcpStream>, outcome: Read<()>) -> (Option<TcpStream>, Read<TcpStream>) {
+fn carried<T>(socket: Option<T>, outcome: Read<()>) -> (Option<T>, Read<T>) {
     match (socket, outcome) {
-        (Some(socket), Ok(Some(()))) => (None, Ok(Some(socket))),
-        (socket, Ok(None)) => (socket, Ok(None)),
+        (Some(socket), Ok(())) => (None, Ok(socket)),
+        (Some(socket), Err(error)) if unqualified(error) => (Some(socket), Err(error)),
         (_, Err(error)) => (None, Err(error)),
-        (None, Ok(Some(()))) => (None, Err(TcpListenerError::Unavailable)),
+        (None, Ok(())) => (None, Err(TcpListenerError::Unavailable)),
     }
 }
 
@@ -137,18 +137,14 @@ pub(crate) async fn check(
 
 #[cfg(test)]
 mod tests {
-    use super::{ConnectError, TcpListenerError, reread};
+    use super::{ConnectError, Read, TcpListenerError, carried, reread};
     use std::collections::VecDeque;
     use std::error::Error;
     use std::future::Ready;
     use std::sync::Arc;
-    use std::sync::Mutex;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Duration;
     use tokio::time::Instant;
-
-    type Native = Result<(), TcpListenerError>;
-    type Outcome = Result<Option<()>, TcpListenerError>;
 
     /// Every native refusal: each one closes the socket on its first read.
     const REFUSALS: [TcpListenerError; 12] = [
@@ -166,23 +162,30 @@ mod tests {
         TcpListenerError::UnsupportedPlatform,
     ];
 
+    /// Non-`Copy` witness handle that records when it is dropped.
+    struct OwnedHandle {
+        id: usize,
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
     /// A native read scripted by the witness: one queued result per call, then
     /// a persistent refusal. The counter is the number of reads issued.
     fn scripted(
-        results: Vec<Native>,
-    ) -> (
-        impl FnMut(()) -> Ready<((), Outcome)>,
-        Arc<AtomicUsize>,
-    ) {
-        let queued = Arc::new(Mutex::new(results.into()));
+        results: Vec<Read<()>>,
+    ) -> (impl FnMut(()) -> Ready<((), Read<()>)>, Arc<AtomicUsize>) {
+        let mut queued = VecDeque::from(results);
         let calls = Arc::new(AtomicUsize::new(0));
-        let read = move |(): ()| {
-            calls.fetch_add(1, Ordering::SeqCst);
+        let counter = Arc::clone(&calls);
+        let read = move |()| {
+            counter.fetch_add(1, Ordering::SeqCst);
             let next = queued
-                .lock()
-                .ok()
-                .and_then(|mut queue| queue.pop_front())
-                .transpose()
+                .pop_front()
                 .unwrap_or(Err(TcpListenerError::Unavailable));
             std::future::ready(((), next))
         };
@@ -211,8 +214,8 @@ mod tests {
     // read establishes nothing. It must not end the verification of an owned
     // socket: the same socket is read again within the original deadline.
     #[tokio::test]
-    async fn t_f012_015_owned_socket_rereads_a_moved_descriptor_table(
-    ) -> Result<(), Box<dyn Error>> {
+    async fn t_f012_015_owned_socket_rereads_a_moved_descriptor_table()
+    -> Result<(), Box<dyn Error>> {
         let (read, calls) = scripted(vec![
             Err(TcpListenerError::IncompleteDescriptorList),
             Err(TcpListenerError::IncompleteDescriptorList),
@@ -220,6 +223,76 @@ mod tests {
         ]);
         reread(deadline(), (), read).await?;
         assert_eq!(calls.load(Ordering::SeqCst), 3);
+        Ok(())
+    }
+
+    // T-F012-015 / REQ-MODEL-015: unqualified reads keep the exact owned socket
+    // alive until a qualified read succeeds; a qualified refusal drops it on
+    // the first read.
+    #[tokio::test]
+    async fn t_f012_015_owned_socket_keeps_the_same_socket_across_unqualified_reads()
+    -> Result<(), Box<dyn Error>> {
+        let dropped = Arc::new(AtomicBool::new(false));
+        let handle = OwnedHandle {
+            id: 42,
+            dropped: Arc::clone(&dropped),
+        };
+        let mut queued = VecDeque::from([
+            Err(TcpListenerError::ConnectionNotFound),
+            Err(TcpListenerError::IncompleteDescriptorList),
+            Ok(()),
+        ]);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let dropped_in_read = Arc::clone(&dropped);
+        let read = move |socket: Option<OwnedHandle>| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            assert!(
+                !dropped_in_read.load(Ordering::SeqCst),
+                "owned socket dropped before a qualified result"
+            );
+            let Some(socket) = socket else {
+                return std::future::ready(carried(None, Err(TcpListenerError::Unavailable)));
+            };
+            assert_eq!(socket.id, 42);
+            let outcome = queued
+                .pop_front()
+                .unwrap_or(Err(TcpListenerError::Unavailable));
+            std::future::ready(carried(Some(socket), outcome))
+        };
+        let returned = reread(deadline(), Some(handle), read).await?;
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(returned.id, 42);
+        assert!(!dropped.load(Ordering::SeqCst));
+        drop(returned);
+        assert!(dropped.load(Ordering::SeqCst));
+
+        for refusal in REFUSALS {
+            let dropped = Arc::new(AtomicBool::new(false));
+            let handle = OwnedHandle {
+                id: 7,
+                dropped: Arc::clone(&dropped),
+            };
+            let calls = Arc::new(AtomicUsize::new(0));
+            let counter = Arc::clone(&calls);
+            let dropped_in_read = Arc::clone(&dropped);
+            let read = move |socket: Option<OwnedHandle>| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                let result = carried(socket, Err(refusal));
+                assert!(
+                    dropped_in_read.load(Ordering::SeqCst),
+                    "qualified refusal {refusal:?} kept the owned socket alive"
+                );
+                std::future::ready(result)
+            };
+            let outcome = reread(deadline(), Some(handle), read).await;
+            assert!(
+                matches!(outcome, Err(ConnectError::OwnershipUnavailable)),
+                "{refusal:?}"
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 1, "{refusal:?}");
+            assert!(dropped.load(Ordering::SeqCst), "{refusal:?}");
+        }
         Ok(())
     }
 
@@ -241,8 +314,8 @@ mod tests {
     // T-F012-015 / REQ-MODEL-015: reads that never qualify end at the original
     // deadline, not before, and never produce a qualified socket.
     #[tokio::test]
-    async fn t_f012_015_owned_socket_ends_at_the_deadline_when_no_read_qualifies(
-    ) -> Result<(), Box<dyn Error>> {
+    async fn t_f012_015_owned_socket_ends_at_the_deadline_when_no_read_qualifies()
+    -> Result<(), Box<dyn Error>> {
         let window = Duration::from_millis(250);
         let (read, calls) = scripted(vec![Err(TcpListenerError::IncompleteDescriptorList); 64]);
         let started = Instant::now();
