@@ -167,14 +167,7 @@ fn prepare_unknown_release(
             dispatch_id: source_dispatch,
         })
         .unwrap();
-    commit_unknown_release_observation(
-        &store,
-        &clock,
-        &prepared,
-        &first,
-        &intent,
-        source_dispatch,
-    );
+    commit_unknown_release_observation(&store, &clock, &prepared, &first, &intent, source_dispatch);
     let unknown = disposition_release_record(&store, &caller, source_command);
     UnknownFixture {
         store,

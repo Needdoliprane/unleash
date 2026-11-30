@@ -953,8 +953,10 @@ async fn terminal_recovery_resources(
             )
             .unwrap();
         let mut resources: Value = serde_json::from_str(&recorded).unwrap();
-        resources["lease_owner_digest"] =
-            json!(unleash_domain::Sha256Digest::from_bytes(owner_id.as_bytes()));
+        let owner_digest = unleash_domain::Sha256Digest::from_bytes(owner_id.as_bytes());
+        if let Some(obj) = resources.as_object_mut() {
+            obj.insert("lease_owner_digest".to_owned(), json!(owner_digest));
+        }
         resources
     })
     .await
