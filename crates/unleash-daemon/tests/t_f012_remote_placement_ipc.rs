@@ -30,6 +30,7 @@ use tokio_rustls::{
 use unleash_client::{ClientConfig, UnleashClient};
 use unleash_daemon::{DaemonConfig, DaemonHandle, DaemonStartOutcome, UnleashDaemon};
 use unleash_domain::{AccountId, ActorId, CommandId, MicrosAmount, RequestId, Revision, SecretRef};
+use unleash_platform::KeyringPort;
 use unleash_protocol::{
     ClientKind, CommandEnvelope, CommandReceipt, ProtocolVersion, ReceiptState,
     canonicalize_to_vec,

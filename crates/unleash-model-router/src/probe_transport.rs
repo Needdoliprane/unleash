@@ -211,12 +211,12 @@ pub enum ProbeTransportError {
 }
 
 /// Trust roots applied to the TLS validation of a remote probe.
-#[expect(
-    dead_code,
-    reason = "Témoin rouge T-F012-006/015 : l'exécuteur du transport est implémenté au vert"
-)]
 #[derive(Debug, Clone, Default)]
 pub struct ProbeTlsRoots {
+    #[expect(
+        dead_code,
+        reason = "Témoin rouge T-F012-006/015 : l'exécuteur du transport est implémenté au vert"
+    )]
     pinned: Vec<reqwest::Certificate>,
 }
 
