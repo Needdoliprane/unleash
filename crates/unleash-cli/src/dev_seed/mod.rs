@@ -139,20 +139,20 @@ impl DevSeedError {
 /// interrompue.
 pub async fn run(args: &DevSeedArgs, timeout: Duration) -> Result<Value, CliError> {
     let root = prepare(args).await?;
-    let fixture_root = root.clone();
-    let fixture = blocking(move || fixture::ensure(&fixture_root)).await?;
     let daemon_bin = args
         .daemon_bin
         .clone()
         .map_or_else(daemon::sibling_daemon, Ok)?;
+    // Le daemon précède la fixture locale : tout ce qui suit se fait avec lui.
     let mut session =
         daemon::SeedDaemon::start(&daemon_bin, &root, args.rendezvous_dir.as_deref(), timeout)
             .await?;
-    // Le daemon est arrêté quel que soit le résultat des commandes, avant de le rapporter.
-    let outcome = apply(&mut session, &root).await;
+    // Le daemon est arrêté quel que soit le résultat, avant d'être rapporté.
+    let seeded = seed(&mut session, &root).await;
     let stopped = session.stop(timeout).await;
-    let outcome = outcome?;
+    let seeded = seeded?;
     stopped?;
+    let outcome = seeded.outcome;
     let mode = if outcome.replayed.is_empty() {
         "seeded"
     } else if outcome.applied.is_empty() {
@@ -168,10 +168,16 @@ pub async fn run(args: &DevSeedArgs, timeout: Duration) -> Result<Value, CliErro
         "replayed": outcome.replayed,
         "steps": outcome.steps,
         "fixture": {
-            "repository": fixture.repository,
-            "commit": fixture.commit,
+            "repository": seeded.fixture.repository,
+            "commit": seeded.fixture.commit,
         },
     }))
+}
+
+/// Ce que le daemon a posé : les reçus du plan et la fixture locale.
+struct Seeded {
+    outcome: Outcome,
+    fixture: fixture::Fixture,
 }
 
 #[derive(Default)]
@@ -179,6 +185,20 @@ struct Outcome {
     steps: Vec<Value>,
     applied: Vec<&'static str>,
     replayed: Vec<&'static str>,
+}
+
+/// Pose la fixture locale sur la racine, puis soumet le plan au daemon.
+///
+/// # Errors
+/// Dépôt de fixture impossible, commande refusée par le daemon, ou lecture publique interrompue.
+async fn seed(
+    session: &mut daemon::SeedDaemon,
+    root: &Path,
+) -> Result<Seeded, DevSeedError> {
+    let fixture_root = root.to_path_buf();
+    let fixture = blocking(move || fixture::ensure(&fixture_root)).await?;
+    let outcome = apply(session, root).await?;
+    Ok(Seeded { outcome, fixture })
 }
 
 /// Examine la racine sans rien toucher, écarte tout daemon en cours sur le rendez-vous visé,
