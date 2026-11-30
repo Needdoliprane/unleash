@@ -276,7 +276,7 @@ fn assert_authenticated_manifest(
         manifest.effective_environment_digest
     );
     assert_eq!(
-        proof.isolation_profile_digest(),
+        Some(proof.isolation_profile_digest()),
         manifest.isolation_profile_digest
     );
 }

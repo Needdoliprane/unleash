@@ -508,10 +508,10 @@ struct StrictProbeConfig {
 
 /// Arguments de la fixture de sonde stricte, avec le chemin de sa configuration.
 #[cfg(target_os = "macos")]
-fn probe_args(key: &str, value: &str) -> Vec<String> {
+fn probe_args(key: &str, path: &Path) -> Vec<String> {
     fixture_args(
         "fixture_strict_sandbox_probe_entrypoint",
-        &[("role", "strict_sandbox_probe"), (key, value)],
+        &[("role", "strict_sandbox_probe"), (key, path.to_str().unwrap())],
     )
 }
 
@@ -1723,7 +1723,7 @@ fn t_sec_macos_seatbelt_strict_mode_and_isolation_unavailable_negative() {
         keychain_probe_path: keychain_dir.clone(),
         allowed_tcp_port: allowed_addr.port(),
         blocked_tcp_port: blocked_port,
-        done_fifo_path: done_fifo.clone(),
+        done_fifo_path: done_fifo,
         report_path: work_dir.join("probe_report.json"),
     };
     let probe_cfg_path = work_dir.join("probe_cfg.json");
@@ -1747,16 +1747,16 @@ fn t_sec_macos_seatbelt_strict_mode_and_isolation_unavailable_negative() {
     let confinement = StrictIsolationSpec {
         profile_kind: IsolationProfileKind::WorkspaceCommand,
         assigned_write_roots: vec![work_dir.clone(), tmp_dir],
-        data_root: data_root.clone(),
-        socket_dir: socket_dir.clone(),
+        data_root,
+        socket_dir,
         keychain_paths,
-        declared_credential_paths: vec![cred_dir.clone()],
+        declared_credential_paths: vec![cred_dir],
         egress_proxy_addr: None,
         extra_loopback_control_ports: vec![],
         profile_output_dir: runtime_dir.clone(),
     };
     let explicit_env = BTreeMap::from([(String::from("LANG"), String::from("C"))]);
-    let program = std::env::current_exe().unwrap();
+    let program = std::env::current_exe().unwrap().canonicalize().unwrap();
     let spec = HostBootstrapSpec {
         protocol_version: unleash_process_host::FencingGate::PROTOCOL_VERSION,
         environment_mode: EnvironmentMode::StrictServiceV1,
@@ -1867,7 +1867,7 @@ fn t_sec_macos_seatbelt_strict_mode_and_isolation_unavailable_negative() {
         &proxy_cfg_path,
         serde_json::to_vec(&StrictProbeConfig {
             report_path: work_dir.join("probe_report_proxy.json"),
-            ..probe_cfg.clone()
+            ..probe_cfg
         })
         .unwrap(),
     )
@@ -1899,7 +1899,7 @@ fn t_sec_macos_seatbelt_strict_mode_and_isolation_unavailable_negative() {
             break Some(signal);
         }
         if direct.try_wait().unwrap().is_some() {
-            break None;
+            break done_rx.recv_timeout(Duration::from_millis(500)).ok();
         }
         assert!(
             Instant::now() < deadline,
@@ -1909,8 +1909,8 @@ fn t_sec_macos_seatbelt_strict_mode_and_isolation_unavailable_negative() {
     };
     let status = direct.wait().unwrap();
     assert!(
-        signal.is_some_and(|signal| signal.unwrap() == b'1'),
-        "la sonde directe n'a pas achevé sa sonde : {status:?}"
+        matches!(signal, Some(Ok(b'1'))),
+        "la sonde directe n'a pas achevé sa sonde : signal={signal:?}, status={status:?}"
     );
     assert!(status.success());
     let proxy_report: StrictProbeReport =
