@@ -1700,11 +1700,7 @@ fn family_command(
 #[tokio::test]
 async fn dev_seed_carries_no_workflow_nor_run_until_their_operations_become_public() {
     let rendezvous = local_test_dir("dev-seed-c").unwrap();
-    std::fs::set_permissions(
-        rendezvous.path(),
-        std::fs::Permissions::from_mode(0o700),
-    )
-    .unwrap();
+    std::fs::set_permissions(rendezvous.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let data = local_test_dir("dev-seed-d").unwrap();
     let DaemonStartOutcome::Started(handle) = UnleashDaemon::start(DaemonConfig {
         data_root: Some(data.path().to_path_buf()),

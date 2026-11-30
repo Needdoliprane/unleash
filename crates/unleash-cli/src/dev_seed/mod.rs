@@ -4,7 +4,8 @@
 //! ADR-23 — avant la V1, aucune migration : les données de développement sont jetables et
 //! reposées par les opérations publiques du daemon. L'outil admet une racine explicite, y lance
 //! un daemon éphémère, lui soumet le plan déterministe de [`dataset`] puis l'arrête par
-//! `StopDaemon`. Il n'ouvre jamais la base et ne décide de rien : chaque refus vient du daemon.
+//! `StopDaemon`. Il n'ouvre jamais la base SQLite et ne décide d'aucune transition métier :
+//! hors recréation `--reset` (extérieure au daemon) et gardes ci-dessous, tout vient de lui.
 //!
 //! ## Sécurités
 //! - La décision sur une racine se prend sans effet : chemin relatif ou non canonique, dossier
@@ -252,7 +253,7 @@ async fn prepare(args: &DevSeedArgs) -> Result<PathBuf, DevSeedError> {
 fn rendezvous_dir(explicit: Option<&Path>) -> Result<PathBuf, DevSeedError> {
     explicit.map_or_else(
         || canonical_rendezvous_dir().map_err(DevSeedError::Platform),
-        Ok,
+        |path| Ok(path.to_path_buf()),
     )
 }
 

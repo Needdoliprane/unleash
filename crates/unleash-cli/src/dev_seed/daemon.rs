@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Daemon éphémère de l'amorçage : lancé sur la racine admise, attendu, puis arrêté par
-//! l'opération publique `StopDaemon`. L'outil ne touche jamais la base : il parle au daemon.
+//! l'opération publique `StopDaemon`. Ce module ne touche jamais la base : il parle au daemon.
 //!
 //! Le daemon appartient à la CLI : aucun chemin de sortie ne le lui laisse. Sur erreur comme sur
 //! signal reçu par la seule CLI (`SIGTERM`, `SIGINT`, `SIGHUP`), il est arrêté avant que le

@@ -24,6 +24,9 @@ pub(super) const MARKER: &str = "dev-seed/seed.json";
 /// Fichier de la base `SQLite` du daemon, relatif à la racine.
 const DATABASE: &str = "unleash-authority.db";
 
+/// Outil propriétaire inscrit dans le marqueur.
+const TOOL: &str = "unleash dev seed";
+
 /// Décision prise sur une racine examinée, avant tout effet.
 #[derive(Debug, Clone, Copy)]
 pub(super) enum Decision {
@@ -63,8 +66,12 @@ pub(super) fn examine(
              chemin absolu et net",
         ));
     }
-    assert_not_under_claude(data_root)
-        .map_err(|_| refusal(data_root, "racine sous `.claude`, le dossier de conception ; jamais une cible"))?;
+    if assert_not_under_claude(data_root).is_err() {
+        return Err(refusal(
+            data_root,
+            "racine sous `.claude`, le dossier de conception ; jamais une cible",
+        ));
+    }
     if let Some(sentinel) = [".claude", ".git"]
         .into_iter()
         .find(|sentinel| data_root.join(sentinel).symlink_metadata().is_ok())
@@ -106,7 +113,9 @@ fn decide_occupied(
     plan: &Sha256Digest,
 ) -> Result<Decision, DevSeedError> {
     let current = marker.is_some_and(|marker| {
-        marker.dataset == dataset::ID && marker.plan == plan.as_prefixed_str()
+        marker.dataset == dataset::ID
+            && marker.plan == plan.as_prefixed_str()
+            && marker.tool == TOOL
     });
     match marker {
         Some(_) if reset || current => Ok(if reset {
@@ -139,7 +148,7 @@ fn decide_occupied(
     }
 }
 
-/// Marqueur lu : le jeu et l'empreinte du plan qui ont posé la base, rien d'autre.
+/// Marqueur lu : le jeu, l'empreinte du plan et l'outil qui ont posé la base, rien d'autre.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Marker {
@@ -242,9 +251,7 @@ fn refusal(data_root: &Path, reason: impl Into<String>) -> DevSeedError {
 /// Erreur d'entrée-sortie.
 pub(super) fn settle(data_root: &Path, decision: Decision) -> Result<PathBuf, DevSeedError> {
     match decision {
-        Decision::Seeded => data_root
-            .canonicalize()
-            .map_err(DevSeedError::Io),
+        Decision::Seeded => data_root.canonicalize().map_err(DevSeedError::Io),
         Decision::Fresh => {
             std::fs::create_dir_all(data_root)?;
             data_root.canonicalize().map_err(DevSeedError::Io)
@@ -269,7 +276,7 @@ pub(super) fn write_marker(root: &Path, plan: &Sha256Digest) -> Result<(), DevSe
     let document = json!({
         "dataset": dataset::ID,
         "plan": plan.as_prefixed_str(),
-        "tool": "unleash dev seed",
+        "tool": TOOL,
     });
     write_private_file_atomic(&marker, format!("{document}\n").as_bytes())?;
     Ok(())
@@ -376,7 +383,10 @@ mod tests {
         ));
         let other = Sha256Digest::from_raw_bytes([9u8; 32]);
         let stale = examine(&root, false, &platform, &other).expect_err("autre plan");
-        assert!(matches!(stale, DevSeedError::RootRefused { ref reason, .. } if reason.contains("--reset")));
+        let DevSeedError::RootRefused { reason, .. } = stale else {
+            panic!("refus attendu : {stale}");
+        };
+        assert!(reason.contains("--reset"), "{reason}");
         assert!(matches!(
             examine(&root, true, &platform, &other),
             Ok(Decision::Recreated)

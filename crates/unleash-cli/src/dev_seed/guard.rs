@@ -11,8 +11,9 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use unleash_client::{ClientConfig, ClientKind, UnleashClient};
+use unleash_client::{ClientConfig, UnleashClient};
 use unleash_platform::{SOCKET_FILENAME, authority_lock_held};
+use unleash_protocol::ClientKind;
 
 use super::DevSeedError;
 
@@ -61,7 +62,7 @@ pub(super) fn refusal(data_root: &Path, rendezvous: &Path, occupant: &Occupant) 
         reason: format!(
             "un daemon est en cours sur le répertoire de rendez-vous {} ({cause}) ; rien n'a \
              été détruit ni amorcé. Arrêter ce daemon avant de rejouer — un daemon laissé par un \
-             amorçage interrompu se retraite par `unleash --socket {} daemon stop` — ou désigner \
+             amorçage interrompu s'arrête par `unleash --socket {} daemon stop` — ou désigner \
              un autre répertoire par --rendezvous-dir",
             rendezvous.display(),
             socket.display()
