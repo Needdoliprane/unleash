@@ -232,6 +232,9 @@ fn settled(path: &Path) -> Result<PathBuf, DevSeedError> {
     let mut rest: Vec<OsString> = Vec::new();
     let mut cursor = path;
     while let Some(parent) = cursor.parent() {
+        if let Some(name) = cursor.file_name() {
+            rest.push(name.to_os_string());
+        }
         match parent.canonicalize() {
             Ok(mut canonical) => {
                 for component in rest.into_iter().rev() {
@@ -240,9 +243,6 @@ fn settled(path: &Path) -> Result<PathBuf, DevSeedError> {
                 return Ok(canonical);
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                if let Some(name) = cursor.file_name() {
-                    rest.push(name.to_os_string());
-                }
                 cursor = parent;
             }
             Err(error) => return Err(DevSeedError::Io(error)),

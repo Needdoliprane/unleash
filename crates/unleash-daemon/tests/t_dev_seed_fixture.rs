@@ -988,7 +988,7 @@ fn platform_roots_are_refused(failures: &mut Vec<String>) {
         },
     )
     .unwrap();
-    let data_name = paths.data_dir.file_name().unwrap().to_path_buf();
+    let data_name = PathBuf::from(paths.data_dir.file_name().unwrap());
     let sibling = paths.data_dir.with_file_name("autre");
     let cases = [
         (
@@ -1318,7 +1318,9 @@ async fn interrupted_cli_leaves_no_daemon(sandbox: &Sandbox, failures: &mut Vec<
         let path = format!(
             "{}:{}",
             wrapper.display(),
-            std::env::var_os("PATH").unwrap_or_default()
+            std::env::var_os("PATH")
+                .unwrap_or_default()
+                .to_string_lossy()
         );
         let mut command = sandbox.command(&base, &rendezvous, false);
         command.env("PATH", path).args(["--timeout-ms", "5000"]);
@@ -1386,7 +1388,9 @@ async fn killed_cli_is_detected_on_the_next_run(sandbox: &Sandbox, failures: &mu
     let path = format!(
         "{}:{}",
         wrapper.display(),
-        std::env::var_os("PATH").unwrap_or_default()
+        std::env::var_os("PATH")
+            .unwrap_or_default()
+            .to_string_lossy()
     );
     let mut command = sandbox.command(&base, &rendezvous, false);
     command.env("PATH", path).args(["--timeout-ms", "5000"]);
