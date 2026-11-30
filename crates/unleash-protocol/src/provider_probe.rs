@@ -194,6 +194,9 @@ pub fn remote_probe_body(
 }
 
 /// Compteurs rapportés par un fournisseur pour une sonde ; absents quand non rapportés.
+///
+/// Un compteur absent n'est jamais un zéro (REQ-MODEL-011). Les jetons de raisonnement sont un
+/// détail de la sortie : ils ne sont jamais comptés deux fois au coût.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProbeUsage {
@@ -205,6 +208,8 @@ pub struct ProbeUsage {
     pub cache_write: Option<u64>,
     /// Jetons de sortie.
     pub output: Option<u64>,
+    /// Jetons de sortie consacrés au raisonnement, quand le dialecte les rapporte.
+    pub reasoning: Option<u64>,
 }
 
 /// Coordonnées internes du placement distant retenu par le writer pour une admission.
