@@ -453,12 +453,16 @@ fn observation(
     }
 }
 
+/// Usage complet (cache rapporté vide) au tarif 1000 / 2000 :
+/// (1200 × 1000 + 30 × 2000) / 1 000 000 = 1,26 → 2 micro-USD, arrondi vers le haut.
+/// Les 10 jetons de raisonnement sont un détail de la sortie : jamais comptés deux fois.
 fn reported_usage() -> ProbeUsage {
     ProbeUsage {
         input: Some(1_200),
-        cached_input: None,
-        cache_write: None,
+        cached_input: Some(0),
+        cache_write: Some(0),
         output: Some(30),
+        reasoning: Some(10),
     }
 }
 
@@ -1050,21 +1054,40 @@ fn t_f012_006_remote_probe_observation_settles_the_budget_and_releases_the_place
     assert_eq!(bench.store.budget_account(GLOBAL).unwrap().spent_micros, MicrosAmount::new(EXPECTED_COST_MICROS));
 }
 
-// T-F012-006 / AC-F012-006 / REQ-MODEL-006 : un coût inconnu n'est pas zéro ; la réservation
-// est conservée, la place est libérée.
+// T-F012-006 / AC-F012-006 / REQ-MODEL-006 REQ-MODEL-011 : un coût inconnu n'est pas zéro ; sans
+// usage, ou sans un compteur de cache, la réservation est conservée et la place est libérée.
 #[test]
 fn t_f012_006_remote_probe_unknown_usage_keeps_the_budget_reservation() {
     let (bench, _profile, placed) =
         placed(ProviderDialectKind::OpenaiResponses, "openai", 0xf012_2b01);
-    let probe = placed.record.context.probe_id;
-    let done = dispatch(&bench, admit(&bench, probe).unwrap());
+    let first = placed.record.context.probe_id;
+    let done = dispatch(&bench, admit(&bench, first).unwrap());
     let fact = native(&bench, &done, None);
     let success = observation(&bench, &done, &fact, ActionState::ObservedSuccess, None);
     bench.store.commit_managed_generation_observation(&done.permit, success, Some(fact)).unwrap();
-    assert_eq!(probe_state(&bench.store, probe), ("ended".to_owned(), None));
-    assert_eq!(resources(&bench.store, probe), Resources::ended("unknown", None));
-    let kept = bench.store.budget_account(GLOBAL).unwrap();
-    assert_eq!((kept.reserved_micros, kept.spent_micros), (allowance(), MicrosAmount::ZERO));
+    assert_eq!(probe_state(&bench.store, first), ("ended".to_owned(), None));
+    assert_eq!(resources(&bench.store, first), Resources::ended("unknown", None));
+    // Un compteur de cache absent ne vaut pas zéro : le coût reste inconnu.
+    let (second, _profile, placed) =
+        placed(ProviderDialectKind::AnthropicMessages, "anthropic", 0xf012_2b02);
+    let probe = placed.record.context.probe_id;
+    let done = dispatch(&second, admit(&second, probe).unwrap());
+    let unreported_cache = ProbeUsage {
+        input: Some(1_200),
+        cached_input: None,
+        cache_write: None,
+        output: Some(30),
+        reasoning: None,
+    };
+    let fact = native(&second, &done, Some(unreported_cache));
+    let success = observation(&second, &done, &fact, ActionState::ObservedSuccess, None);
+    second.store.commit_managed_generation_observation(&done.permit, success, Some(fact)).unwrap();
+    assert_eq!(probe_state(&second.store, probe), ("ended".to_owned(), None));
+    assert_eq!(resources(&second.store, probe), Resources::ended("unknown", None));
+    for store in [&bench.store, &second.store] {
+        let kept = store.budget_account(GLOBAL).unwrap();
+        assert_eq!((kept.reserved_micros, kept.spent_micros), (allowance(), MicrosAmount::ZERO));
+    }
 }
 
 // T-F012-007 / AC-F012-007 / REQ-MODEL-007 : une issue inconnue garde la place et la réservation,

@@ -71,13 +71,13 @@ fn read_staged_fact(
     let hash = hash.parse()?;
     let bytes = read_verified_evidence_bytes_bounded(tx, config, hash, MAX_PLACEMENT_BYTES)?;
     let fact: Observation = serde_json::from_slice(&bytes)?;
-    if fact.managed_launch.is_none() || canonicalize_to_vec(&fact)? != bytes {
+    if fact.managed_launch().is_none() || canonicalize_to_vec(&fact)? != bytes {
         return Err(unavailable("preuve de placement géré divergente"));
     }
     Ok((fact, hash))
 }
 
-fn pending_evaluation(
+pub(super) fn pending_evaluation(
     tx: &Transaction<'_>,
     daemon: &DaemonStateRow,
     probe: &PreparedProviderProbe,
@@ -141,7 +141,7 @@ fn read_pending_placement(
             let (fact, _) = read_staged_fact(tx, config, &record, evidence)?;
             verify_observation(tx, &daemon, now, &record, &resolved.profile, &fact)?;
             let service_launch_dispatch_id = fact
-                .managed_launch
+                .managed_launch()
                 .ok_or_else(|| unavailable("preuve de lancement managé indisponible"))?
                 .dispatch_id;
             Some((evidence, service_launch_dispatch_id))
@@ -181,23 +181,23 @@ where
 
     // An unowned or waiting candidate never becomes visible to another executor.
     tx.execute_batch("SAVEPOINT managed_generation_admission")?;
-    if clear_placement_wait(tx, fact.probe_id)? != 1 {
+    if clear_placement_wait(tx, fact.header().probe_id)? != 1 {
         return Err(unavailable("le probe n'attend plus son placement"));
     }
-    let unit = AdmissionUnit::Probe(fact.probe_id);
+    let unit = AdmissionUnit::Probe(fact.header().probe_id);
     let (outcome, report) = crate::admission::commit_presented_probe(
         tx,
         config,
         now,
         pool,
-        (fact.probe_id, inventories),
+        (fact.header().probe_id, inventories),
         |snapshot| {
             observe_eligibility(
                 tx,
                 config,
                 now,
                 &resolved.profile,
-                fact.server.key()?,
+                fact.server_key()?,
                 (&fact, hash),
                 snapshot,
             )

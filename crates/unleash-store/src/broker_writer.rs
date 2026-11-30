@@ -1183,15 +1183,17 @@ fn commit_phase_tx_inner(
                     dispatch_id: dispatch_id.to_string(),
                     action_id: action,
                     ordinal: 1,
-                    adapter_id: if managed_generation.is_some() {
-                        crate::provider_probe_generation::dispatch::MANAGED_GENERATION_ADAPTER
-                    } else {
-                        match decision.executor {
-                            BrokerExecutor::Unleash => "unleash",
-                            BrokerExecutor::Guard => "guard",
-                        }
-                    }
-                    .to_owned(),
+                    // L'adaptateur d'une génération de sonde est celui de son transport (REQ-MODEL-015).
+                    adapter_id: managed_generation.map_or_else(
+                        || {
+                            let executor = match decision.executor {
+                                BrokerExecutor::Unleash => "unleash",
+                                BrokerExecutor::Guard => "guard",
+                            };
+                            executor.to_owned()
+                        },
+                        |binding| binding.adapter_id.clone(),
+                    ),
                     request_hash,
                     provider_request_id: None,
                     transport_state: "dispatch_committed".to_owned(),

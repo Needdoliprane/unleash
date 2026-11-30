@@ -6,6 +6,7 @@ use unleash_domain::{
     InvocationId, MicrosAmount, PoolId, ProviderProbeId, ReplayWorkerId, ReservationId,
     Sha256Digest, TimestampMs,
 };
+use unleash_protocol::{InlineProviderPrice, provider_probe::ProbeUsage};
 
 /// Mode de réserve pour la classe `control` sur le pool `execution` (Q-15).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -827,6 +828,30 @@ pub(crate) fn tx_reserve_budgets(
     }
 
     Ok(())
+}
+
+/// Coût d'usage d'une sonde tarifiée au tarif inline figé de son profil, arrondi vers le haut
+/// en micro-unités (REQ-MODEL-006, REQ-MODEL-011).
+///
+/// Reste inconnu (`None`) dès qu'un jeton d'entrée ou de sortie manque, ou qu'un taux manque
+/// pour une catégorie de cache dont des jetons sont rapportés : un absent n'est jamais zéro.
+pub(crate) fn priced_probe_cost(
+    usage: &ProbeUsage,
+    price: &InlineProviderPrice,
+) -> Option<MicrosAmount> {
+    let mut numerator = u128::from(usage.input?) * u128::from(price.input_micros_per_million)
+        + u128::from(usage.output?) * u128::from(price.output_micros_per_million);
+    for (tokens, rate) in [
+        (usage.cached_input, price.cached_input_micros_per_million),
+        (usage.cache_write, price.cache_write_micros_per_million),
+    ] {
+        let tokens = tokens?;
+        if tokens != 0 {
+            numerator += u128::from(tokens) * u128::from(rate?);
+        }
+    }
+    let micros = numerator.div_ceil(1_000_000);
+    u64::try_from(micros).ok().map(MicrosAmount::new)
 }
 
 pub(crate) fn tx_mark_action_budget_unknown(

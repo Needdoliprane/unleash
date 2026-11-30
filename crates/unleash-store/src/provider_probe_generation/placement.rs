@@ -1,12 +1,14 @@
 //! Trusted observer ingress and the writer's admission check for generation probes.
+//! REQ-MODEL-015 : un placement managé (processus local sans sortie) ou distant approuvé
+//! (destination autorisée, transport épinglé). Tout autre état reste inconnu et bloqué.
 
 use std::{collections::BTreeMap, sync::atomic::Ordering};
 
 use rusqlite::{OptionalExtension, Transaction, params};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use unleash_domain::{
-    ActionId, ActionState, AttemptId, DataLocality, Fence, LeaseId, ProviderProbeId, ReservationId,
-    Sha256Digest, TimestampMs,
+    ActionId, ActionState, DataLocality, Fence, LeaseId, ProviderProbeId, Sha256Digest,
+    TimestampMs,
 };
 use unleash_protocol::{
     CommandEnvelope, ProviderDialectKind, ProviderServerManagement, ProviderTestLimits,
@@ -29,8 +31,16 @@ use crate::{
 
 mod admission_handoff;
 mod managed;
+mod remote;
 pub use admission_handoff::{ManagedGenerationAdmission, StagedManagedGenerationPlacement};
 pub use managed::ManagedProviderListener;
+pub use remote::{
+    AdmittedRemoteProbeInputs, InferencePlacementEvidence, PlacementLimit, PlacementMethod,
+    PlacementState, PlacementVerification, RemoteGenerationAdmission, RemotePlacementDecision,
+    RemoteProbeTransport, RemoteProxyPolicy, RemoteRedirectPolicy, RemoteTlsPolicy,
+};
+pub(crate) use remote::{RemoteQualification, qualification};
+pub(super) use remote::{admitted_generation_at_state, admitted_remote_inputs_at_state};
 
 use super::authorizing::{read_bound_record, verify_live_generation};
 use super::{FIXTURE_PROMPT, unavailable};
@@ -44,10 +54,172 @@ const PREFIX: &str = "provider-generation-placement:v1:";
 const MAX_PLACEMENT_BYTES: usize = 16_384;
 const MAX_CHAT_BODY_BYTES: usize = 65_536;
 
+/// Champs communs à toute preuve de placement d'une sonde de génération.
 #[derive(Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum PlacementMethod {
-    ManagedProcessNoEgress,
+#[serde(deny_unknown_fields)]
+struct PlacementHeader {
+    schema_version: u32,
+    probe_id: ProviderProbeId,
+    action_id: ActionId,
+    context_digest: Sha256Digest,
+    request_manifest_hash: Sha256Digest,
+    profile_configuration_digest: Sha256Digest,
+    model_id: String,
+    destination: String,
+    observed_at_ms: TimestampMs,
+    valid_until_ms: TimestampMs,
+}
+
+impl PlacementHeader {
+    fn from_object(object: serde_json::Map<String, serde_json::Value>) -> Result<Self, StoreError> {
+        Ok(serde_json::from_value(serde_json::Value::Object(object))?)
+    }
+}
+
+/// Preuve d'un placement managé : processus local observé, sans sortie réseau.
+#[derive(Serialize)]
+struct ManagedObservation {
+    method: PlacementMethod,
+    #[serde(flatten)]
+    header: PlacementHeader,
+    server: ServerInstance,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    managed_launch: Option<managed::LaunchBinding>,
+}
+
+impl ManagedObservation {
+    fn from_object(mut object: serde_json::Map<String, serde_json::Value>) -> Result<Self, StoreError> {
+        let server = take(&mut object, "server")?;
+        let managed_launch = take_optional(&mut object, "managed_launch")?;
+        Ok(Self {
+            method: PlacementMethod::ManagedProcessNoEgress,
+            header: PlacementHeader::from_object(object)?,
+            server,
+            managed_launch,
+        })
+    }
+}
+
+/// Preuve d'un placement distant approuvé : destination autorisée, transport épinglé.
+#[derive(Serialize)]
+struct RemoteObservation {
+    method: PlacementMethod,
+    #[serde(flatten)]
+    header: PlacementHeader,
+    host: String,
+    port: u16,
+    route: String,
+    dialect: unleash_protocol::provider_probe::RemoteProbeDialect,
+    transport: PlacementVerification,
+    mandate_digest: Sha256Digest,
+    state: PlacementState,
+    limits: Vec<PlacementLimit>,
+}
+
+impl RemoteObservation {
+    fn from_object(mut object: serde_json::Map<String, serde_json::Value>) -> Result<Self, StoreError> {
+        let host = take(&mut object, "host")?;
+        let port = take(&mut object, "port")?;
+        let route = take(&mut object, "route")?;
+        let dialect = take(&mut object, "dialect")?;
+        let transport = take(&mut object, "transport")?;
+        let mandate_digest = take(&mut object, "mandate_digest")?;
+        let state = take(&mut object, "state")?;
+        let limits = take(&mut object, "limits")?;
+        Ok(Self {
+            method: PlacementMethod::ApprovedRemoteEndpoint,
+            header: PlacementHeader::from_object(object)?,
+            host,
+            port,
+            route,
+            dialect,
+            transport,
+            mandate_digest,
+            state,
+            limits,
+        })
+    }
+}
+
+/// Preuve de placement retenue pour une admission ; forme close, discriminée par `method`.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Observation {
+    Managed(ManagedObservation),
+    Remote(RemoteObservation),
+}
+
+impl Observation {
+    fn from_object(mut object: serde_json::Map<String, serde_json::Value>) -> Result<Self, StoreError> {
+        match take(&mut object, "method")? {
+            PlacementMethod::ManagedProcessNoEgress => {
+                Ok(Self::Managed(ManagedObservation::from_object(object)?))
+            }
+            PlacementMethod::ApprovedRemoteEndpoint => {
+                Ok(Self::Remote(RemoteObservation::from_object(object)?))
+            }
+        }
+    }
+
+    const fn header(&self) -> &PlacementHeader {
+        match self {
+            Self::Managed(fact) => &fact.header,
+            Self::Remote(fact) => &fact.header,
+        }
+    }
+
+    /// Lancement managé lié à la preuve ; absent pour un placement distant.
+    fn managed_launch(&self) -> Option<&managed::LaunchBinding> {
+        match self {
+            Self::Managed(fact) => fact.managed_launch.as_ref(),
+            Self::Remote(_) => None,
+        }
+    }
+
+    /// Identité du serveur qui porte la capacité d'une sonde : processus managé ou destination.
+    fn server_key(&self) -> Result<Sha256Digest, StoreError> {
+        match self {
+            Self::Managed(fact) => fact.server.key(),
+            Self::Remote(fact) => Ok(canonical_sha256(&(
+                "approved_remote_endpoint",
+                &fact.host,
+                fact.port,
+            ))?),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Observation {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let object = serde_json::Map::<String, serde_json::Value>::deserialize(deserializer)?;
+        Observation::from_object(object).map_err(serde::de::Error::custom)
+    }
+}
+
+fn take<T>(object: &mut serde_json::Map<String, serde_json::Value>, key: &str) -> Result<T, StoreError>
+where
+    T: serde::de::DeserializeOwned,
+{
+    object
+        .remove(key)
+        .ok_or_else(|| unavailable("champ de la preuve de placement absent"))
+        .and_then(|value| Ok(serde_json::from_value(value)?))
+}
+
+fn take_optional<T>(
+    object: &mut serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Result<Option<T>, StoreError>
+where
+    T: serde::de::DeserializeOwned,
+{
+    object
+        .remove(key)
+        .map(|value| Ok(serde_json::from_value(value)?))
+        .transpose()
 }
 
 #[derive(Serialize, Deserialize)]
@@ -69,25 +241,6 @@ impl ServerInstance {
             &self.process_start_identity,
         ))?)
     }
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Observation {
-    schema_version: u32,
-    method: PlacementMethod,
-    probe_id: ProviderProbeId,
-    action_id: ActionId,
-    context_digest: Sha256Digest,
-    request_manifest_hash: Sha256Digest,
-    profile_configuration_digest: Sha256Digest,
-    model_id: String,
-    destination: String,
-    server: ServerInstance,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    managed_launch: Option<managed::LaunchBinding>,
-    observed_at_ms: TimestampMs,
-    valid_until_ms: TimestampMs,
 }
 
 /// Corps canonique et placement observé pour une admission Ollama précise.
@@ -133,6 +286,7 @@ fn verify_observation(
     .map(|_| ())
 }
 
+/// Vérifie une preuve de placement champ par champ contre l'état durable.
 fn verify_observation_at_state(
     tx: &Transaction<'_>,
     daemon: &DaemonStateRow,
@@ -142,9 +296,29 @@ fn verify_observation_at_state(
     fact: &Observation,
     state: ActionState,
 ) -> Result<Option<crate::AttestedProviderServiceLaunch>, StoreError> {
+    verify_header(tx, now, record, profile, fact.header(), state)?;
+    match fact {
+        Observation::Managed(managed) => managed::verify(tx, daemon, record, profile, managed),
+        Observation::Remote(remote_fact) => {
+            remote::verify(tx, record, profile, remote_fact)?;
+            Ok(None)
+        }
+    }
+}
+
+/// Champs communs à toute preuve, recoupés avec l'action, le manifeste et le profil durable.
+fn verify_header(
+    tx: &Transaction<'_>,
+    now: TimestampMs,
+    record: &PreparedProviderProbe,
+    profile: &ConfiguredProviderProfile,
+    header: &PlacementHeader,
+    state: ActionState,
+) -> Result<(), StoreError> {
     let context = &record.context;
-    let payload = &profile.configuration.payload;
-    let destination = payload
+    let destination = profile
+        .configuration
+        .payload
         .endpoint_destination()
         .map_err(|_| unavailable("destination de génération invalide"))?;
     let started: Option<i64> = tx
@@ -162,46 +336,30 @@ fn verify_observation_at_state(
                 context.action_id.to_string(),
                 context.probe_id.to_string(),
                 context.manifest_id.to_string(),
-                fact.request_manifest_hash.to_string(),
+                header.request_manifest_hash.to_string(),
                 state.to_string(),
             ],
             |row| row.get(0),
         )
         .optional()?;
-    if started.is_none_or(|at| at > fact.observed_at_ms.as_i64())
-        || fact.schema_version != 1
-        || fact.probe_id != context.probe_id
-        || fact.action_id != context.action_id
-        || fact.context_digest != record.context_digest
-        || fact.request_manifest_hash != canonical_sha256(&record.request_manifest()?)?
-        || fact.profile_configuration_digest != profile.configuration_digest
-        || fact.model_id != context.preparation.resolved_model_id
-        || payload.server_management() != ProviderServerManagement::UnleashManaged
-        || payload.locality() != DataLocality::LocalOnly
-        || context.preparation.locality != DataLocality::LocalOnly
-        || fact.destination != destination.normalized_endpoint()
-        || !destination.is_loopback_literal()
-        || fact.server.boot_identity != daemon.boot_identity
-        || fact.server.process_id == 0
-        || fact.server.process_start_identity.is_empty()
-        || fact.server.process_start_identity.len() > 256
-        || fact
-            .server
-            .process_start_identity
-            .chars()
-            .any(char::is_control)
-        || fact.observed_at_ms > now
-        || fact.valid_until_ms <= now
-        || fact.valid_until_ms > context.deadline
+    if started.is_none_or(|at| at > header.observed_at_ms.as_i64())
+        || header.schema_version != 1
+        || header.probe_id != context.probe_id
+        || header.action_id != context.action_id
+        || header.context_digest != record.context_digest
+        || header.request_manifest_hash != canonical_sha256(&record.request_manifest()?)?
+        || header.profile_configuration_digest != profile.configuration_digest
+        || header.model_id != context.preparation.resolved_model_id
+        || header.destination != destination.normalized_endpoint()
+        || header.observed_at_ms > now
+        || header.valid_until_ms <= now
+        || header.valid_until_ms > context.deadline
     {
         return Err(unavailable(
             "placement natif de génération divergent ou expiré",
         ));
     }
-    fact.managed_launch
-        .as_ref()
-        .map(|binding| managed::verify_launch_binding(tx, record, profile, fact, binding))
-        .transpose()
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -229,14 +387,15 @@ fn record_placement(
         candidate,
         disposition,
     } = adoption;
-    let action = fact.action_id.to_string();
-    let probe = fact.probe_id.to_string();
+    let header = fact.header();
+    let action = header.action_id.to_string();
+    let probe = header.probe_id.to_string();
     let hash = candidate.object_hash();
-    let server = fact.server.key()?;
+    let server = fact.server_key()?;
     let binding = format!(
         "{PREFIX}{}/{server}/{}",
-        fact.context_digest,
-        fact.valid_until_ms.as_i64()
+        header.context_digest,
+        header.valid_until_ms.as_i64()
     );
     let known: Option<(String, String, String)> = tx
         .query_row(
@@ -300,12 +459,12 @@ fn record_placement(
                 binding,
                 hash.to_string(),
                 OBSERVER,
-                fact.observed_at_ms.as_i64()
+                header.observed_at_ms.as_i64()
             ],
         )?;
     }
     if matches!(disposition, PlacementDisposition::Schedulable) {
-        clear_placement_wait(tx, fact.probe_id)?;
+        clear_placement_wait(tx, header.probe_id)?;
         let pool = crate::budgets::tx_global_execution_pool_id(tx)?
             .ok_or_else(|| unavailable("pool exécution absent avant admission génération"))?;
         let snapshot = crate::admission::read_snapshot(tx, config, pool, now)?;
@@ -334,12 +493,21 @@ fn observe_eligibility(
     (fact, hash): (&Observation, Sha256Digest),
     snapshot: &ExecutionAdmissionSnapshot,
 ) -> Result<(), StoreError> {
-    let unit = AdmissionUnit::Probe(fact.probe_id);
+    let probe = fact.header().probe_id;
+    let unit = AdmissionUnit::Probe(probe);
     let Some(candidate) = snapshot.queued.iter().find(|row| row.unit == unit) else {
         return Ok(()); // The exact placement may be replayed after admission.
     };
-    let available = validate_capacity(tx, server, profile)
-        .and_then(|()| crate::provider_probes::validate_admission_budgets(tx, fact.probe_id, &[]));
+    // Le budget figé d'une sonde tarifiée est proposé à l'admission et reservé par le writer ;
+    // l'observation ne consulte ici que le budget d'une sonde locale, de coût nul.
+    let local_budget = profile.configuration.payload.locality() == DataLocality::LocalOnly;
+    let available = validate_capacity(tx, server, profile).and_then(|()| {
+        if local_budget {
+            crate::provider_probes::validate_admission_budgets(tx, probe, &[])
+        } else {
+            Ok(())
+        }
+    });
     match available {
         Ok(()) => {}
         Err(StoreError::CapacityBlocked(_) | StoreError::BudgetExhausted { .. }) => return Ok(()),
@@ -348,9 +516,9 @@ fn observe_eligibility(
     if let Some(id) = candidate.eligibility_evidence
         && verified_placement(
             tx,
-            fact.action_id,
-            fact.probe_id,
-            fact.context_digest,
+            fact.header().action_id,
+            probe,
+            fact.header().context_digest,
             id,
             now,
         )?
@@ -363,14 +531,14 @@ fn observe_eligibility(
         now,
         &AdmissionEligibilityObservation {
             evidence_id: config.id_generator.new_uuid(),
-            observer_principal_id: OBSERVER.to_owned(),
+            observer_principal_id: OBSERVER.to_string(),
             object_hash: hash,
             unit,
             unit_revision: candidate.revision,
             source_revision: snapshot.source_revision,
             authority_generation: snapshot.authority_generation,
             daemon_epoch: snapshot.daemon_epoch,
-            valid_until: fact.valid_until_ms,
+            valid_until: fact.header().valid_until_ms,
             urgency: AdmissionUrgency::Ordinary,
         },
     )
@@ -536,8 +704,8 @@ pub(crate) fn occupied_slots(
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AdmissionEvent {
-    reservation_id: ReservationId,
-    attempt_id: Option<AttemptId>,
+    reservation_id: unleash_domain::ReservationId,
+    attempt_id: Option<unleash_domain::AttemptId>,
     lease_id: LeaseId,
     fence: Fence,
     eligibility_evidence_id: Uuid,
@@ -624,6 +792,112 @@ fn selected_eligibility(
     Ok((event.eligibility_evidence_id, event_digest))
 }
 
+/// Admission durable dont l'unité, l'incarnation et le bail sont exacts pour cette sonde.
+struct SelectedAdmission {
+    eligible: Uuid,
+    admission_digest: Sha256Digest,
+    probe: PreparedProviderProbe,
+    profile: ConfiguredProviderProfile,
+    valid_until: TimestampMs,
+}
+
+fn selected_admission(
+    tx: &Transaction<'_>,
+    config: &StoreConfig,
+    now: TimestampMs,
+    probe: ProviderProbeId,
+    admission: &AdmissionCommit,
+) -> Result<SelectedAdmission, StoreError> {
+    let unavailable = || unavailable("préparation native de génération indisponible");
+    let AdmissionUnit::Probe(probe_id) = admission.unit else {
+        return Err(unavailable());
+    };
+    if probe_id != probe {
+        return Err(unavailable());
+    }
+    let daemon = read_daemon_state_conn(tx)?;
+    if config.clock_uncertain.load(Ordering::Acquire)
+        || daemon.mode != unleash_domain::DaemonMode::Ready
+    {
+        return Err(unavailable());
+    }
+    let (eligible, admission_digest) = selected_eligibility(tx, &daemon, now, probe, admission)?;
+    let probe = crate::provider_probes::read_context(tx, probe)?.ok_or_else(unavailable)?;
+    let context = &probe.context;
+    if context.authority_generation != daemon.authority_generation
+        || context.daemon_epoch != daemon.daemon_epoch
+        || now >= context.deadline
+    {
+        return Err(unavailable());
+    }
+    crate::provider_probes::verify_frozen_inputs(tx, &probe)?;
+    let profile = verify_live_grant(tx, &daemon, now, &probe)?;
+    let valid_until = context.deadline.min(admission.lease.expires_at_ms);
+    Ok(SelectedAdmission {
+        eligible,
+        admission_digest,
+        probe,
+        profile,
+        valid_until,
+    })
+}
+
+/// Lit la preuve de placement vérifiée qui a admis cette sonde, dans ses octets canoniques.
+fn verified_fact(
+    tx: &Transaction<'_>,
+    config: &StoreConfig,
+    record: &PreparedProviderProbe,
+    eligible: Uuid,
+    now: TimestampMs,
+) -> Result<(Observation, Sha256Digest), StoreError> {
+    let unavailable = || unavailable("preuve de placement de l'admission indisponible");
+    let context = &record.context;
+    let proof = verified_placement(
+        tx,
+        context.action_id,
+        context.probe_id,
+        record.context_digest,
+        eligible,
+        now,
+    )?
+    .ok_or_else(unavailable)?;
+    let placement =
+        read_verified_evidence_bytes_bounded(tx, config, proof.object_hash, MAX_PLACEMENT_BYTES)?;
+    let fact: Observation = serde_json::from_slice(&placement)?;
+    if fact.server_key()? != proof.server_key
+        || fact.header().valid_until_ms.as_i64() != proof.expires_at_ms
+        || canonicalize_to_vec(&fact)? != placement
+    {
+        return Err(unavailable());
+    }
+    Ok((fact, proof.object_hash))
+}
+
+/// Lit le corps natif détenu par la sonde et exige l'identité de son empreinte publiée.
+fn owned_body(
+    tx: &Transaction<'_>,
+    config: &StoreConfig,
+    record: &PreparedProviderProbe,
+    expected: &serde_json::Value,
+) -> Result<Vec<u8>, StoreError> {
+    let unavailable = || unavailable("corps natif de génération indisponible");
+    let body_hash = record.payload_digest();
+    let owns_body: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM object_references WHERE object_hash=?1 AND
+           owner_kind='provider_probe' AND owner_id=?2 AND source_field='request_payload' AND state='live')",
+        params![body_hash.to_string(), record.context.probe_id.to_string()],
+        |row| row.get(0),
+    )?;
+    if !owns_body {
+        return Err(unavailable());
+    }
+    let body = read_verified_evidence_bytes_bounded(tx, config, body_hash, MAX_CHAT_BODY_BYTES)?;
+    if canonicalize_to_vec(expected)? != body {
+        return Err(unavailable());
+    }
+    Ok(body)
+}
+
 fn admitted_chat_inputs(
     tx: &Transaction<'_>,
     config: &StoreConfig,
@@ -653,83 +927,49 @@ pub(super) fn admitted_chat_inputs_at_state(
     let AdmissionUnit::Probe(probe_id) = admission.unit else {
         return Err(unavailable());
     };
-    let daemon = read_daemon_state_conn(tx)?;
-    if config.clock_uncertain.load(Ordering::Acquire)
-        || daemon.mode != unleash_domain::DaemonMode::Ready
-    {
-        return Err(unavailable());
-    }
-    let (eligible, admission_digest) = selected_eligibility(tx, &daemon, now, probe_id, admission)?;
-    let probe = crate::provider_probes::read_context(tx, probe_id)?.ok_or_else(unavailable)?;
+    let selected = selected_admission(tx, config, now, probe_id, admission)?;
+    let probe = selected.probe;
     let context = &probe.context;
-    if context.authority_generation != daemon.authority_generation
-        || context.daemon_epoch != daemon.daemon_epoch
-        || now >= context.deadline
-        || !context.preparation.secret_refs.is_empty()
-    {
+    if !context.preparation.secret_refs.is_empty() {
         return Err(unavailable());
     }
-    crate::provider_probes::verify_frozen_inputs(tx, &probe)?;
-    let profile = verify_live_grant(tx, &daemon, now, &probe)?;
+    let profile = selected.profile;
     let dialect = profile.configuration.payload.dialect();
     if dialect.kind != ProviderDialectKind::OllamaChat || dialect.version != 1 {
         return Err(unavailable());
     }
-    let proof = verified_placement(
-        tx,
-        context.action_id,
-        probe_id,
-        probe.context_digest,
-        eligible,
-        now,
-    )?
-    .ok_or_else(unavailable)?;
-    let placement =
-        read_verified_evidence_bytes_bounded(tx, config, proof.object_hash, MAX_PLACEMENT_BYTES)?;
-    let fact: Observation = serde_json::from_slice(&placement)?;
-    if fact.server.key()? != proof.server_key
-        || fact.valid_until_ms.as_i64() != proof.expires_at_ms
-        || canonicalize_to_vec(&fact)? != placement
-        || (require_launch && fact.managed_launch.is_none())
-    {
+    let daemon = read_daemon_state_conn(tx)?;
+    let (fact, proof_hash) = verified_fact(tx, config, &probe, selected.eligible, now)?;
+    let Observation::Managed(managed_fact) = &fact else {
+        return Err(unavailable());
+    };
+    if require_launch && managed_fact.managed_launch.is_none() {
         return Err(unavailable());
     }
     let managed_launch =
         verify_observation_at_state(tx, &daemon, now, &probe, &profile, &fact, state)?;
-    let body_hash = probe.payload_digest();
-    let owns_body: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM object_references WHERE object_hash=?1 AND
-           owner_kind='provider_probe' AND owner_id=?2 AND source_field='request_payload' AND state='live')",
-        params![body_hash.to_string(), probe_id.to_string()],
-        |row| row.get(0),
+    let body = owned_body(
+        tx,
+        config,
+        &probe,
+        &ollama_chat_body(
+            &context.preparation.resolved_model_id,
+            FIXTURE_PROMPT,
+            context.preparation.limits.max_output_tokens,
+            &BTreeMap::new(),
+        ),
     )?;
-    if !owns_body {
-        return Err(unavailable());
-    }
-    let body = read_verified_evidence_bytes_bounded(tx, config, body_hash, MAX_CHAT_BODY_BYTES)?;
-    let expected = ollama_chat_body(
-        &context.preparation.resolved_model_id,
-        FIXTURE_PROMPT,
-        context.preparation.limits.max_output_tokens,
-        &BTreeMap::new(),
-    );
-    if canonicalize_to_vec(&expected)? != body {
-        return Err(unavailable());
-    }
-    let valid_until_ms = context
-        .deadline
-        .min(fact.valid_until_ms)
-        .min(admission.lease.expires_at_ms);
+    let valid_until_ms = selected.valid_until.min(managed_fact.header.valid_until_ms);
     let transport_placement = OllamaChatPlacement {
-        endpoint: fact.destination,
-        boot_identity: fact.server.boot_identity,
-        process_id: fact.server.process_id,
-        process_start_identity: fact.server.process_start_identity,
-        evidence_digest: proof.object_hash,
-        admission_digest,
+        endpoint: managed_fact.header.destination.clone(),
+        boot_identity: managed_fact.server.boot_identity.clone(),
+        process_id: managed_fact.server.process_id,
+        process_start_identity: managed_fact.server.process_start_identity.clone(),
+        evidence_digest: proof_hash,
+        admission_digest: selected.admission_digest,
         valid_until_ms,
     };
-    let (transport_placement, managed_transport) = if let Some(launch) = &managed_launch {
+    let (transport_placement, managed_transport) = if let Some(launch) = managed_launch {
         let (placement, transport) =
             super::dispatch::derive_transport(&probe, &profile, transport_placement, launch)?;
         (placement, Some(transport))
@@ -739,10 +979,72 @@ pub(super) fn admitted_chat_inputs_at_state(
     Ok(AdmittedOllamaChatInputs {
         probe,
         body,
-        placement,
+        placement: canonicalize_to_vec(&fact)?,
         transport_placement,
         managed_transport,
     })
+}
+
+/// Entrées admises d'une génération, managée ou distante, avec la liaison de son transport.
+pub(crate) enum AdmittedGeneration {
+    Managed(Box<AdmittedOllamaChatInputs>),
+    Remote(Box<AdmittedRemoteProbeInputs>),
+}
+
+impl AdmittedGeneration {
+    pub(crate) fn action_id(&self) -> ActionId {
+        match self {
+            Self::Managed(inputs) => inputs.probe.context.action_id,
+            Self::Remote(inputs) => inputs.probe.context.action_id,
+        }
+    }
+
+    pub(crate) fn body_digest(&self) -> Sha256Digest {
+        match self {
+            Self::Managed(inputs) => inputs.probe.payload_digest(),
+            Self::Remote(inputs) => inputs.probe.payload_digest(),
+        }
+    }
+
+    pub(crate) fn placement_digest(&self) -> Sha256Digest {
+        match self {
+            Self::Managed(inputs) => inputs.transport_placement.evidence_digest,
+            Self::Remote(inputs) => inputs.transport_placement.evidence_digest,
+        }
+    }
+
+    pub(crate) fn admission_digest(&self) -> Sha256Digest {
+        match self {
+            Self::Managed(inputs) => inputs.transport_placement.admission_digest,
+            Self::Remote(inputs) => inputs.transport_placement.admission_digest,
+        }
+    }
+
+    pub(crate) fn valid_until_ms(&self) -> TimestampMs {
+        match self {
+            Self::Managed(inputs) => inputs.transport_placement.valid_until_ms,
+            Self::Remote(inputs) => inputs.transport_placement.valid_until_ms,
+        }
+    }
+
+    pub(crate) fn request_digest(&self) -> Result<Sha256Digest, StoreError> {
+        match self {
+            Self::Managed(inputs) => inputs
+                .managed_transport
+                .as_ref()
+                .map(|transport| transport.request_digest)
+                .ok_or_else(|| unavailable("transport génération managé non lié")),
+            Self::Remote(inputs) => Ok(inputs.transport.request_digest),
+        }
+    }
+
+    /// Adaptateur enregistré sur le marqueur de dispatch.
+    pub(crate) fn adapter_id(&self) -> &'static str {
+        match self {
+            Self::Managed(_) => super::dispatch::MANAGED_GENERATION_ADAPTER,
+            Self::Remote(inputs) => inputs.transport.dialect.adapter_id(),
+        }
+    }
 }
 
 impl UnleashStore {
@@ -784,7 +1086,7 @@ impl UnleashStore {
     /// acquisition belong to the native producer, never the client protocol.
     ///
     /// # Errors
-    /// Refuses stale, mismatched or unverified placement observations.
+    /// Refuse les preuves de placement périmées, divergentes ou non vérifiées.
     pub fn adopt_provider_generation_placement(
         &self,
         command: &CommandEnvelope,
@@ -799,7 +1101,7 @@ impl UnleashStore {
         )
     }
 
-    fn record_provider_generation_placement(
+    pub(super) fn record_provider_generation_placement(
         &self,
         command: &CommandEnvelope,
         caller: &CallerAuthority,

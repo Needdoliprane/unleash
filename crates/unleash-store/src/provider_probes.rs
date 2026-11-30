@@ -208,6 +208,9 @@ pub struct ProviderProbeContext {
     pub profile: ProbeProfileSnapshot,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ollama_endpoint: Option<OllamaProbeEndpoint>,
+    /// Destination distante approuvée figée par un transport distant qualifié (REQ-MODEL-015).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) remote_endpoint: Option<RemoteProbeEndpoint>,
     /// Révision du scope.
     pub scope_revision: Revision,
     /// Révision de politique de sécurité.
@@ -226,6 +229,20 @@ struct OllamaProbeEndpoint {
     normalized_url: String,
     host: String,
     port: u16,
+}
+
+/// Destination distante approuvée figée dans le contexte d'une sonde.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RemoteProbeEndpoint {
+    /// Endpoint normalisé du profil versionné, lié par le mandat.
+    pub(crate) normalized_url: String,
+    /// Hôte autorisé.
+    pub(crate) host: String,
+    /// Port autorisé.
+    pub(crate) port: u16,
+    /// Route native canonique contactée.
+    pub(crate) route: String,
 }
 
 /// Projection interne, dont le digest ne dépend jamais d'une lecture client.
@@ -288,6 +305,13 @@ impl PreparedProviderProbe {
             resources.push(json!({
                 "kind":"network_endpoint","value":{"host":endpoint.host,
                     "port":endpoint.port,"is_private_or_loopback":true}
+            }));
+        }
+        // REQ-MODEL-015 : l'autorité du courtier doit admettre la destination distante exacte.
+        if let Some(endpoint) = &self.context.remote_endpoint {
+            resources.push(json!({
+                "kind":"network_endpoint","value":{"host":endpoint.host,
+                    "port":endpoint.port,"is_private_or_loopback":false}
             }));
         }
         Value::Array(resources)
@@ -431,7 +455,11 @@ fn ollama_endpoint(
         || payload.dialect().version != 1
         || payload.server_management() != ProviderServerManagement::UnleashManaged
         || payload.locality() != DataLocality::LocalOnly
-        || preparation.locality != DataLocality::LocalOnly
+        // Une sonde `approved_remote` accepte aussi le placement local, le plus strict.
+        || !matches!(
+            preparation.locality,
+            DataLocality::LocalOnly | DataLocality::ApprovedRemote
+        )
         || !preparation.secret_refs.is_empty()
     {
         return Ok(None);
@@ -446,6 +474,35 @@ fn ollama_endpoint(
         normalized_url: destination.normalized_endpoint().to_owned(),
         host: destination.host().to_owned(),
         port: destination.port(),
+    }))
+}
+
+/// Destination distante approuvée que le transport qualifié d'un profil autorise pour une
+/// préparation, s'il en existe un ; `None` pour tout autre profil ou localité.
+pub(crate) fn remote_endpoint(
+    tx: &Transaction<'_>,
+    preparation: &ProviderProbePreparation,
+) -> Result<Option<RemoteProbeEndpoint>, StoreError> {
+    let identity = preparation
+        .requested_profile_id
+        .parse()
+        .map_err(|_| invalid("identité du profil distant invalide"))?;
+    let Some(profile) =
+        crate::provider_profiles::resolve(tx, identity, preparation.requested_profile_version)?
+    else {
+        return Ok(None);
+    };
+    let Some(qualification) = crate::provider_probe_generation::placement::qualification(
+        &profile,
+        preparation.locality,
+    ) else {
+        return Ok(None);
+    };
+    Ok(Some(RemoteProbeEndpoint {
+        normalized_url: qualification.destination.normalized_endpoint().to_owned(),
+        host: qualification.destination.host().to_owned(),
+        port: qualification.destination.port(),
+        route: qualification.route,
     }))
 }
 
@@ -607,8 +664,18 @@ pub(crate) fn prepare_tx(
     } else {
         None
     };
+    let remote_endpoint = if ollama_endpoint.is_none() {
+        remote_endpoint(tx, preparation)?
+    } else {
+        None
+    };
     let context = ProviderProbeContext {
-        schema_version: if ollama_endpoint.is_some() { 2 } else { 1 },
+        schema_version: match (&ollama_endpoint, &remote_endpoint) {
+            (None, None) => 1,
+            (Some(_), None) => 2,
+            (None, Some(_)) => 3,
+            (Some(_), Some(_)) => return Err(invalid("contexte probe à double destination")),
+        },
         probe_id: probe,
         command_receipt_id: receipt,
         actor_id: actor.clone(),
@@ -622,6 +689,7 @@ pub(crate) fn prepare_tx(
         preparation: preparation.clone(),
         profile,
         ollama_endpoint,
+        remote_endpoint,
         scope_revision: Revision::new(
             u64::try_from(scope).map_err(|_| invalid("scope probe corrompu"))?,
         ),
@@ -653,10 +721,11 @@ pub(crate) fn read_context(
     row.map(|(json, digest)| {
         let context: ProviderProbeContext = serde_json::from_str(&json)?;
         let digest: Sha256Digest = digest.parse()?;
-        let expected_version = if context.ollama_endpoint.is_some() {
-            2
-        } else {
-            1
+        let expected_version = match (&context.ollama_endpoint, &context.remote_endpoint) {
+            (None, None) => 1,
+            (Some(_), None) => 2,
+            (None, Some(_)) => 3,
+            (Some(_), Some(_)) => return Err(invalid("contexte probe durable divergent")),
         };
         if context.probe_id != probe
             || context.schema_version != expected_version
@@ -778,6 +847,11 @@ pub(crate) fn verify_frozen_inputs(
         && ollama_endpoint(tx, &context.preparation)?.as_ref() != Some(expected)
     {
         return Err(invalid("destination Ollama différente du profil figé"));
+    }
+    if let Some(expected) = &context.remote_endpoint
+        && remote_endpoint(tx, &context.preparation)?.as_ref() != Some(expected)
+    {
+        return Err(invalid("destination distante différente du profil figé"));
     }
     for subject in [context.principal_id.as_str(), context.actor_id.as_str()] {
         ensure_subject_not_blocked_tx(tx, SubjectKind::Actor, subject, context.project_id)
