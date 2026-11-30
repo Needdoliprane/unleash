@@ -269,9 +269,7 @@ fn error_wire(error: &OpError) -> (ErrorCode, Option<ReasonCode>, RetryClass) {
             error,
             command_sent,
         } => client_wire(error, *command_sent),
-        OpError::Unavailable { .. } => {
-            (ErrorCode::InternalFailure, None, RetryClass::AfterBackoff)
-        }
+        OpError::Unavailable { .. } => (ErrorCode::InternalFailure, None, RetryClass::AfterBackoff),
         OpError::Unknown { .. } => (
             ErrorCode::OutcomeUnknown,
             None,
@@ -877,18 +875,15 @@ async fn command(
         payload: request.payload,
     };
     context.request_id = Some(envelope.request_id);
-    let mut receipt = client
-        .send_command(&envelope)
-        .await
-        .map_err(|error| {
-            classify(
-                error,
-                Phase::Command {
-                    command_id,
-                    authority_generation,
-                },
-            )
-        })?;
+    let mut receipt = client.send_command(&envelope).await.map_err(|error| {
+        classify(
+            error,
+            Phase::Command {
+                command_id,
+                authority_generation,
+            },
+        )
+    })?;
     let mut code = receipt_exit(&receipt);
     if request.wait && receipt.state == ReceiptState::Accepted {
         match follow(
@@ -1210,7 +1205,11 @@ mod tests {
             OpExit::Usage
         );
         assert_eq!(
-            classify(ClientError::Protocol(ProtocolError::UnexpectedEof), Phase::Read).exit(),
+            classify(
+                ClientError::Protocol(ProtocolError::UnexpectedEof),
+                Phase::Read
+            )
+            .exit(),
             OpExit::Unavailable
         );
         assert_eq!(
@@ -1294,7 +1293,10 @@ mod tests {
         assert_eq!(payload.get("exit_code"), Some(&json!(7)));
         assert_eq!(payload.get("code"), Some(&json!("OutcomeUnknown")));
         assert_eq!(payload.get("reason_code"), Some(&Value::Null));
-        assert_eq!(payload.get("retry_class"), Some(&json!("after_reconciliation")));
+        assert_eq!(
+            payload.get("retry_class"),
+            Some(&json!("after_reconciliation"))
+        );
         assert_eq!(payload.get("command_id"), Some(&json!(command_id)));
         assert_eq!(
             payload.get("authority_generation"),
@@ -1303,7 +1305,10 @@ mod tests {
         assert_eq!(payload.get("operation"), Some(&json!("PauseMission")));
         assert_eq!(payload.get("request_id"), Some(&json!(request_id)));
 
-        let local_arg = failure(&OpError::Argument(String::from("invalide")), &Context::default());
+        let local_arg = failure(
+            &OpError::Argument(String::from("invalide")),
+            &Context::default(),
+        );
         assert_eq!(local_arg.get("exit_code"), Some(&json!(2)));
         assert_eq!(local_arg.get("code"), Some(&json!("InvalidArgument")));
         assert_eq!(local_arg.get("reason_code"), Some(&Value::Null));

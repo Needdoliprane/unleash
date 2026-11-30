@@ -42,23 +42,42 @@ fn t_f015_003_op_replays_same_command_id() {
     ];
 
     let first = run_unleash(daemon.socket_path(), &arguments);
-    assert_eq!(first.code, Some(0), "{:?} / {:?}", first.stdout, first.stderr);
+    assert_eq!(
+        first.code,
+        Some(0),
+        "{:?} / {:?}",
+        first.stdout,
+        first.stderr
+    );
     assert!(first.stderr.is_empty(), "{:?}", first.stderr);
     let first_document = single_document(&first.stdout);
     assert_eq!(
-        first_document.pointer("/receipt/command_id").and_then(Value::as_str),
+        first_document
+            .pointer("/receipt/command_id")
+            .and_then(Value::as_str),
         Some(COMMAND_ID)
     );
     assert_eq!(
-        first_document.pointer("/receipt/state").and_then(Value::as_str),
+        first_document
+            .pointer("/receipt/state")
+            .and_then(Value::as_str),
         Some("accepted"),
         "une acceptation explicite n'est pas un travail terminé"
     );
 
     let second = run_unleash(daemon.socket_path(), &arguments);
-    assert_eq!(second.code, Some(0), "{:?} / {:?}", second.stdout, second.stderr);
+    assert_eq!(
+        second.code,
+        Some(0),
+        "{:?} / {:?}",
+        second.stdout,
+        second.stderr
+    );
     let second_document = single_document(&second.stdout);
-    assert_eq!(first_document.get("receipt"), second_document.get("receipt"));
+    assert_eq!(
+        first_document.get("receipt"),
+        second_document.get("receipt")
+    );
     assert_ne!(
         first_document.get("request_id"),
         second_document.get("request_id"),
@@ -77,7 +96,10 @@ fn assert_replayed_command_frames(daemon: &TestDaemon) {
     assert_eq!(first_frame.command_type, "PauseMission");
     assert_eq!(first_frame.aggregate_id.to_string(), AGGREGATE);
     assert_eq!(first_frame.expected_revision.as_u64(), 3);
-    assert_eq!(first_frame.authority_generation, daemon.authority_generation());
+    assert_eq!(
+        first_frame.authority_generation,
+        daemon.authority_generation()
+    );
     assert_eq!(first_frame.actor_ref, None);
     assert_ne!(first_frame.request_id, second_frame.request_id);
     assert_eq!(first_frame.protocol_version, second_frame.protocol_version);
@@ -89,7 +111,10 @@ fn assert_replayed_command_frames(daemon: &TestDaemon) {
     assert_eq!(first_frame.actor_ref, second_frame.actor_ref);
     assert_eq!(first_frame.command_type, second_frame.command_type);
     assert_eq!(first_frame.aggregate_id, second_frame.aggregate_id);
-    assert_eq!(first_frame.expected_revision, second_frame.expected_revision);
+    assert_eq!(
+        first_frame.expected_revision,
+        second_frame.expected_revision
+    );
     assert_eq!(first_frame.project_id, second_frame.project_id);
     assert_eq!(
         serde_json::to_value(&first_frame.payload).unwrap(),

@@ -201,9 +201,9 @@ describe("journal des appels — transport de test", () => {
     await expect(transport.executeQuery("ListProjects", listProjects)).rejects.toThrow(
       /aucune réponse configurée/u,
     );
-    await expect(
-      transport.subscribeEvents(subscribe, vi.fn<NotifiedHandler>()),
-    ).rejects.toThrow(/aucune réponse configurée/u);
+    await expect(transport.subscribeEvents(subscribe, vi.fn<NotifiedHandler>())).rejects.toThrow(
+      /aucune réponse configurée/u,
+    );
     await expect(transport.renderMarkdownAst("# Rapport")).rejects.toThrow(
       /aucune réponse configurée/u,
     );

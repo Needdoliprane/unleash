@@ -26,13 +26,19 @@ fn assert_error_fields(
     let doc = single_document(stderr);
     assert_eq!(doc.get("exit_code"), Some(&json!(expected_exit)));
     assert_eq!(doc.get("code"), Some(&json!(expected_code)));
-    assert!(doc.get("reason_code").is_some(), "clé reason_code requise : {doc}");
+    assert!(
+        doc.get("reason_code").is_some(),
+        "clé reason_code requise : {doc}"
+    );
     assert!(
         doc.get("retry_class").and_then(Value::as_str).is_some(),
         "{doc}"
     );
     if has_cmd {
-        assert!(doc.get("command_id").and_then(Value::as_str).is_some(), "{doc}");
+        assert!(
+            doc.get("command_id").and_then(Value::as_str).is_some(),
+            "{doc}"
+        );
         assert!(
             doc.get("authority_generation")
                 .and_then(Value::as_str)
@@ -345,15 +351,20 @@ fn t_f015_002_op_watch_deduplicates_events_and_exits_8_on_resync() {
     assert!(output.stderr.is_empty());
 
     // ResyncRequired en trame puis en erreur IPC -> code 8
-    let old_cursor = serde_json::to_string(&EventCursor::new(
-        daemon.stream_id(),
-        Sequence::new(seq2),
-    ))
-    .unwrap();
+    let old_cursor =
+        serde_json::to_string(&EventCursor::new(daemon.stream_id(), Sequence::new(seq2))).unwrap();
     let _ = daemon.restore();
 
-    let resync_frame = run_unleash(daemon.socket_path(), &["op", "watch", "--after", &old_cursor]);
-    assert_eq!(resync_frame.code, Some(8), "stderr={:?}", resync_frame.stderr);
+    let resync_frame = run_unleash(
+        daemon.socket_path(),
+        &["op", "watch", "--after", &old_cursor],
+    );
+    assert_eq!(
+        resync_frame.code,
+        Some(8),
+        "stderr={:?}",
+        resync_frame.stderr
+    );
     let recs = ndjson(&resync_frame.stdout);
     assert_eq!(
         recs.last().and_then(|v| v.get("kind")),
@@ -361,7 +372,10 @@ fn t_f015_002_op_watch_deduplicates_events_and_exits_8_on_resync() {
     );
 
     daemon.resync_as_error();
-    let resync_err = run_unleash(daemon.socket_path(), &["op", "watch", "--after", &old_cursor]);
+    let resync_err = run_unleash(
+        daemon.socket_path(),
+        &["op", "watch", "--after", &old_cursor],
+    );
     assert_eq!(resync_err.code, Some(8), "stderr={:?}", resync_err.stderr);
     let err_recs = ndjson(&resync_err.stdout);
     assert_eq!(
@@ -381,7 +395,12 @@ fn t_f015_008_op_exit_code_matrix_covers_0_and_2_through_8() {
         (ErrorCode::AuthenticationFailed, None, RetryClass::Never, 3),
         (ErrorCode::CapabilityDenied, None, RetryClass::Never, 3),
         (ErrorCode::ScopeDenied, None, RetryClass::Never, 3),
-        (ErrorCode::RevisionConflict, None, RetryClass::AfterRefresh, 4),
+        (
+            ErrorCode::RevisionConflict,
+            None,
+            RetryClass::AfterRefresh,
+            4,
+        ),
         (ErrorCode::IdempotencyConflict, None, RetryClass::Never, 4),
         (ErrorCode::StaleFence, None, RetryClass::Never, 4),
         (
@@ -390,15 +409,30 @@ fn t_f015_008_op_exit_code_matrix_covers_0_and_2_through_8() {
             RetryClass::Never,
             4,
         ),
-        (ErrorCode::BudgetExceeded, None, RetryClass::AfterHumanDecision, 6),
-        (ErrorCode::IsolationUnavailable, None, RetryClass::AfterHumanDecision, 6),
+        (
+            ErrorCode::BudgetExceeded,
+            None,
+            RetryClass::AfterHumanDecision,
+            6,
+        ),
+        (
+            ErrorCode::IsolationUnavailable,
+            None,
+            RetryClass::AfterHumanDecision,
+            6,
+        ),
         (
             ErrorCode::ContractViolation,
             Some(ReasonCode::DoneNotMet),
             RetryClass::AfterHumanDecision,
             6,
         ),
-        (ErrorCode::OutcomeUnknown, None, RetryClass::AfterReconciliation, 7),
+        (
+            ErrorCode::OutcomeUnknown,
+            None,
+            RetryClass::AfterReconciliation,
+            7,
+        ),
         (
             ErrorCode::ResourceBusy,
             Some(ReasonCode::Backpressure),

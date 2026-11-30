@@ -70,6 +70,13 @@ struct StoredReceipt {
     receipt: CommandReceipt,
 }
 
+#[derive(Clone, Copy)]
+enum NextReceiptInspection {
+    DropConnection,
+    Hang,
+    RestoreLineage,
+}
+
 /// Comportements scriptés par un test ; aucun ne dérive d'une règle métier.
 #[derive(Default)]
 struct Script {
@@ -80,9 +87,7 @@ struct Script {
     duplicate_next_batch: bool,
     resync_as_error: bool,
     drop_next_command_reply: bool,
-    drop_next_receipt_inspection: bool,
-    hang_next_receipt_inspection: bool,
-    restore_on_next_receipt_inspection: bool,
+    next_receipt_inspection: Option<NextReceiptInspection>,
 }
 
 struct ScriptedRefusal {
@@ -277,8 +282,11 @@ impl ServerState {
             .and_then(Value::as_str)
             .and_then(|raw| raw.parse::<CommandId>().ok())
             .ok_or_else(|| invalid_argument("Payload GetCommandReceipt invalide"))?;
-        if self.script.restore_on_next_receipt_inspection {
-            self.script.restore_on_next_receipt_inspection = false;
+        if matches!(
+            self.script.next_receipt_inspection,
+            Some(NextReceiptInspection::RestoreLineage)
+        ) {
+            self.script.next_receipt_inspection = None;
             self.authority_generation = AuthorityGeneration::from_uuid(v4(0xA12));
         }
         let scripted_state = self
@@ -496,15 +504,26 @@ async fn handle_connection(mut stream: UnixStream, shared: Arc<Shared>) -> std::
         }
         if let Ok(query) = from_json_str_strict::<QueryEnvelope>(&raw) {
             if query.query_type == "GetCommandReceipt" {
-                if take_script_flag(&shared, |s| &mut s.drop_next_receipt_inspection) {
-                    return Ok(());
-                }
-                if take_script_flag(&shared, |s| &mut s.hang_next_receipt_inspection) {
-                    tokio::select! {
-                        () = tokio::time::sleep(Duration::from_secs(5)) => {}
-                        _ = read_frame(&mut stream) => {}
+                let scripted = {
+                    let mut state = lock(&shared.state);
+                    match state.script.next_receipt_inspection {
+                        Some(NextReceiptInspection::DropConnection)
+                        | Some(NextReceiptInspection::Hang) => {
+                            state.script.next_receipt_inspection.take()
+                        }
+                        Some(NextReceiptInspection::RestoreLineage) | None => None,
                     }
-                    return Ok(());
+                };
+                match scripted {
+                    Some(NextReceiptInspection::DropConnection) => return Ok(()),
+                    Some(NextReceiptInspection::Hang) => {
+                        tokio::select! {
+                            () = tokio::time::sleep(Duration::from_secs(5)) => {}
+                            _ = read_frame(&mut stream) => {}
+                        }
+                        return Ok(());
+                    }
+                    Some(NextReceiptInspection::RestoreLineage) | None => {}
                 }
             }
             let reply = match lock(&shared.state).process_query(&query) {
@@ -685,19 +704,19 @@ impl TestDaemon {
 
     /// Coupe la connexion lors de la prochaine inspection `GetCommandReceipt`.
     pub(crate) fn drop_next_receipt_inspection(&self) {
-        lock(&self.shared.state).script.drop_next_receipt_inspection = true;
+        lock(&self.shared.state).script.next_receipt_inspection =
+            Some(NextReceiptInspection::DropConnection);
     }
 
     /// Retarde la prochaine inspection `GetCommandReceipt` au-delà du délai court des tests.
     pub(crate) fn hang_next_receipt_inspection(&self) {
-        lock(&self.shared.state).script.hang_next_receipt_inspection = true;
+        lock(&self.shared.state).script.next_receipt_inspection = Some(NextReceiptInspection::Hang);
     }
 
     /// Change la lignée du daemon lors de la prochaine inspection `GetCommandReceipt` (`Historical`).
     pub(crate) fn restore_on_next_receipt_inspection(&self) {
-        lock(&self.shared.state)
-            .script
-            .restore_on_next_receipt_inspection = true;
+        lock(&self.shared.state).script.next_receipt_inspection =
+            Some(NextReceiptInspection::RestoreLineage);
     }
 
     /// Restauration : nouvelle lignée d'autorité et nouveau flux ; les reçus antérieurs deviennent historiques.
@@ -768,7 +787,10 @@ pub(crate) fn single_document(stdout: &str) -> Value {
         .next()
         .unwrap_or_else(|| panic!("stdout ne porte aucun document JSON : {stdout:?}"))
         .unwrap();
-    let rest = stdout.get(documents.byte_offset()..).unwrap_or_default().trim();
+    let rest = stdout
+        .get(documents.byte_offset()..)
+        .unwrap_or_default()
+        .trim();
     assert!(
         rest.is_empty(),
         "stdout porte autre chose qu'un document JSON unique : {rest:?}"

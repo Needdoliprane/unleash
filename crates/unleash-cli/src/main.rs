@@ -155,9 +155,7 @@ fn cli_error_exit(error: &CliError) -> CliExit {
         CliError::Client(source) => client_error_exit(source, false),
         CliError::BackupReceiptMissing { source, .. }
         | CliError::TerminalReceiptMissing { source, .. }
-        | CliError::ConfigurationReceiptMissing { source, .. } => {
-            client_error_exit(source, true)
-        }
+        | CliError::ConfigurationReceiptMissing { source, .. } => client_error_exit(source, true),
         CliError::InvalidArgument(_)
         | CliError::Io(_)
         | CliError::Tui(TerminalLifecycleError::NotATty) => CliExit::Usage,
@@ -304,13 +302,25 @@ mod tests {
                 Some(ReasonCode::IdempotencyWindowExpired),
                 CliExit::Conflict,
             ),
-            (ErrorCode::ContractViolation, Some(ReasonCode::DoneNotMet), CliExit::BusinessFailure),
+            (
+                ErrorCode::ContractViolation,
+                Some(ReasonCode::DoneNotMet),
+                CliExit::BusinessFailure,
+            ),
             (ErrorCode::ContractViolation, None, CliExit::BusinessFailure),
             (ErrorCode::BudgetExceeded, None, CliExit::BusinessFailure),
-            (ErrorCode::IsolationUnavailable, None, CliExit::BusinessFailure),
+            (
+                ErrorCode::IsolationUnavailable,
+                None,
+                CliExit::BusinessFailure,
+            ),
             (ErrorCode::OutcomeUnknown, None, CliExit::Unknown),
             (ErrorCode::ResourceBusy, None, CliExit::Busy),
-            (ErrorCode::ResourceBusy, Some(ReasonCode::Backpressure), CliExit::Busy),
+            (
+                ErrorCode::ResourceBusy,
+                Some(ReasonCode::Backpressure),
+                CliExit::Busy,
+            ),
             (ErrorCode::RateLimited, None, CliExit::Busy),
             (ErrorCode::ResyncRequired, None, CliExit::Busy),
             (ErrorCode::InternalFailure, None, CliExit::Busy),
@@ -321,7 +331,10 @@ mod tests {
                 expected,
                 "code {code:?} / reason {reason:?}"
             );
-            assert_exit(&CliError::Client(ClientError::Remote(ipc_err(code, reason))), expected);
+            assert_exit(
+                &CliError::Client(ClientError::Remote(ipc_err(code, reason))),
+                expected,
+            );
         }
     }
 
@@ -357,14 +370,27 @@ mod tests {
         let forbidden = PlatformError::ForbiddenDocumentationPath {
             path: String::from(".claude/secret"),
         };
-        let peer_mismatch = PlatformError::PeerUidMismatch { expected_uid: 1000, actual_uid: 1001 };
+        let peer_mismatch = PlatformError::PeerUidMismatch {
+            expected_uid: 1000,
+            actual_uid: 1001,
+        };
         let sock_absent = std::io::Error::new(std::io::ErrorKind::NotFound, "socket absent");
-        let v1 = ProtocolError::ProtocolIncompatible { version: String::from("unleash.ipc.v1") };
-        let corrupt = ClientError::InvalidCorrelationStore { reason: String::from("corrompu") };
+        let v1 = ProtocolError::ProtocolIncompatible {
+            version: String::from("unleash.ipc.v1"),
+        };
+        let corrupt = ClientError::InvalidCorrelationStore {
+            reason: String::from("corrompu"),
+        };
 
-        assert_exit(&CliError::InvalidArgument(String::from("invalide")), CliExit::Usage);
+        assert_exit(
+            &CliError::InvalidArgument(String::from("invalide")),
+            CliExit::Usage,
+        );
         assert_exit(&CliError::Io(file_absent), CliExit::Usage);
-        assert_exit(&CliError::Tui(TerminalLifecycleError::NotATty), CliExit::Usage);
+        assert_exit(
+            &CliError::Tui(TerminalLifecycleError::NotATty),
+            CliExit::Usage,
+        );
         assert_exit(&CliError::Tui(tty_io), CliExit::Busy);
         assert_exit(&CliError::Json(json_err), CliExit::Busy);
         assert_exit(&CliError::Platform(forbidden), CliExit::Usage);
@@ -378,22 +404,35 @@ mod tests {
             }),
             CliExit::Unavailable,
         );
-        assert_exit(&CliError::Client(ClientError::Io(sock_absent)), CliExit::Unavailable);
         assert_exit(
-            &CliError::Client(ClientError::Disconnected { operation: "HelloResponse" }),
+            &CliError::Client(ClientError::Io(sock_absent)),
             CliExit::Unavailable,
         );
         assert_exit(
-            &CliError::Client(ClientError::Disconnected { operation: "CommandReceipt" }),
+            &CliError::Client(ClientError::Disconnected {
+                operation: "HelloResponse",
+            }),
+            CliExit::Unavailable,
+        );
+        assert_exit(
+            &CliError::Client(ClientError::Disconnected {
+                operation: "CommandReceipt",
+            }),
             CliExit::Unknown,
         );
         assert_exit(
-            &CliError::Client(ClientError::Timeout { operation: "QueryResponse", timeout_ms: 500 }),
+            &CliError::Client(ClientError::Timeout {
+                operation: "QueryResponse",
+                timeout_ms: 500,
+            }),
             CliExit::Unknown,
         );
         assert_exit(&CliError::Client(ClientError::Protocol(v1)), CliExit::Usage);
         assert_exit(
-            &CliError::Client(ClientError::StaleLineageLocked { command_id, pinned_generation }),
+            &CliError::Client(ClientError::StaleLineageLocked {
+                command_id,
+                pinned_generation,
+            }),
             CliExit::Conflict,
         );
         assert_exit(
@@ -401,7 +440,10 @@ mod tests {
             CliExit::Conflict,
         );
         assert_exit(
-            &CliError::Client(ClientError::UploadTooLarge { length: 11_000_000, max: 10_485_760 }),
+            &CliError::Client(ClientError::UploadTooLarge {
+                length: 11_000_000,
+                max: 10_485_760,
+            }),
             CliExit::Usage,
         );
         assert_exit(&CliError::Client(corrupt), CliExit::Busy);
@@ -418,7 +460,9 @@ mod tests {
                 backup_id: Uuid::from_u128(1),
                 command_id,
                 authority_generation,
-                source: Box::new(ClientError::Disconnected { operation: "CommandEnvelope" }),
+                source: Box::new(ClientError::Disconnected {
+                    operation: "CommandEnvelope",
+                }),
             },
             CliExit::Unknown,
         );
@@ -452,7 +496,10 @@ mod tests {
                 backup_id: Uuid::from_u128(1),
                 command_id,
                 authority_generation,
-                source: Box::new(ClientError::Remote(ipc_err(ErrorCode::CapabilityDenied, None))),
+                source: Box::new(ClientError::Remote(ipc_err(
+                    ErrorCode::CapabilityDenied,
+                    None,
+                ))),
             },
             CliExit::Denied,
         );
@@ -461,7 +508,10 @@ mod tests {
                 backup_id: Uuid::from_u128(1),
                 command_id,
                 authority_generation,
-                source: Box::new(ClientError::Remote(ipc_err(ErrorCode::RevisionConflict, None))),
+                source: Box::new(ClientError::Remote(ipc_err(
+                    ErrorCode::RevisionConflict,
+                    None,
+                ))),
             },
             CliExit::Conflict,
         );
@@ -469,9 +519,14 @@ mod tests {
             backup_id: Uuid::from_u128(1),
             command_id,
             authority_generation,
-            source: Box::new(ClientError::Disconnected { operation: "CommandReceipt" }),
+            source: Box::new(ClientError::Disconnected {
+                operation: "CommandReceipt",
+            }),
         });
-        assert_eq!(backup_payload.get("backup_id"), Some(&json!(Uuid::from_u128(1))));
+        assert_eq!(
+            backup_payload.get("backup_id"),
+            Some(&json!(Uuid::from_u128(1)))
+        );
         assert_eq!(backup_payload.get("command_id"), Some(&json!(command_id)));
         assert_eq!(
             backup_payload.get("authority_generation"),

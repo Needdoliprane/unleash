@@ -56,9 +56,7 @@ export type FixtureStream = {
 /** Réponses du transport, lues à chaque appel. Un appel sans réponse configurée est rejeté. */
 export type FixtureConfig = {
   readonly queries?: Partial<Record<OperationName, FixtureReply<GuiQueryInput, QueryResponse>>>;
-  readonly commands?: Partial<
-    Record<OperationName, FixtureReply<GuiCommandInput, CommandReceipt>>
-  >;
+  readonly commands?: Partial<Record<OperationName, FixtureReply<GuiCommandInput, CommandReceipt>>>;
   readonly stream?: FixtureReply<GuiSubscribeInput, FixtureStream>;
   readonly markdown?: FixtureReply<string, MarkdownDocumentAst>;
   readonly exposedOperations?: FixtureReply<void, OperationName[]>;
