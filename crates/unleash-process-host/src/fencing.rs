@@ -19,7 +19,7 @@ use crate::error::ProcessHostError;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HostCommandHeader {
-    /// Version du protocole interne host (`1`).
+    /// Version courante du protocole privé hôte↔daemon ([`FencingGate::PROTOCOL_VERSION`]).
     pub protocol_version: u32,
     /// UUID unique de l'exécution physique ciblée.
     pub process_run_uuid: ProcessRunUuid,
@@ -45,8 +45,10 @@ pub struct FencingGate {
 }
 
 impl FencingGate {
-    /// Version courante du protocole interne host.
-    pub const PROTOCOL_VERSION: u32 = 1;
+    /// Version courante du protocole privé hôte↔daemon ([`unleash_protocol::HOST_PROTOCOL_VERSION`]) :
+    /// en-tête de chaque commande, bootstrap, manifeste du host et accord de handshake la portent
+    /// tous. Toute autre version est refusée avant tout effet.
+    pub const PROTOCOL_VERSION: u32 = unleash_protocol::HOST_PROTOCOL_VERSION;
 
     /// Initialise la barrière de fencing à partir de la génération initiale du host.
     #[must_use]
@@ -71,7 +73,7 @@ impl FencingGate {
     /// Valide l'en-tête d'une commande courante et fait avancer `(epoch, fence)` si monotone.
     ///
     /// # Errors
-    /// - [`ProcessHostError::InvalidArgument`] si `protocol_version != 1`.
+    /// - [`ProcessHostError::InvalidArgument`] si `protocol_version` diffère de [`Self::PROTOCOL_VERSION`].
     /// - [`ProcessHostError::IdentityUnverified`] si `process_run_uuid` diverge.
     /// - [`ProcessHostError::StaleAuthorityGeneration`] si `authority_generation` diffère.
     /// - [`ProcessHostError::StaleEpochOrFence`] si `daemon_epoch` ou `resource_fence` recule.

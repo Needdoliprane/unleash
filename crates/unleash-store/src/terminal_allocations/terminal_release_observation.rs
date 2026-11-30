@@ -158,7 +158,7 @@ pub(super) fn validate_native(
     let ack = &observation.ack;
     let h = &ack.key.header;
     if observation.schema_version != 1
-        || h.protocol_version != 1
+        || h.protocol_version != unleash_protocol::HOST_PROTOCOL_VERSION
         || h.action_id != c.action_id
         || h.command_id != c.command_id
         || h.payload_hash != context_digest

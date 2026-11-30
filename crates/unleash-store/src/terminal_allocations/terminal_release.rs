@@ -514,7 +514,7 @@ pub(super) fn validate_reactivation_ack(
     let h = &a.header;
     if canonical_sha256(&ack)? != hash
         || ack.released_by != source.dispatch_id
-        || h.protocol_version != 1
+        || h.protocol_version != unleash_protocol::HOST_PROTOCOL_VERSION
         || h.action_id != c.action_id
         || h.command_id != c.command_id
         || h.payload_hash != record.context_digest

@@ -76,6 +76,7 @@ impl Drop for OwnedHost {
 fn spec(runtime: &Path) -> HostBootstrapSpec {
     let env = BTreeMap::from([("TERM".into(), "vt100".into())]);
     HostBootstrapSpec {
+        protocol_version: unleash_process_host::FencingGate::PROTOCOL_VERSION,
         environment_mode: EnvironmentMode::ExplicitV1,
         expected_effective_environment_digest: effective_environment_digest_v1(
             &explicit_environment_v1(&env, &runtime.join("child-tmp")).unwrap(),

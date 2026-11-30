@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Contrat courant obligatoire du `process-host` (`REQ-TERM-002`, `REQ-TERM-003`, `REQ-TERM-009`).
 //!
-//! Un manifeste, un bootstrap ou un accord de handshake qui omet un champ du contrat courant est
-//! refusé avant tout effet, avec une erreur typée : aucune valeur par défaut ne restitue un
-//! comportement antérieur.
+//! Un manifeste, un bootstrap ou un accord de handshake qui omet un champ du contrat courant, ou
+//! qui porte une autre version du protocole privé, est refusé avant tout effet, avec une erreur
+//! typée : aucune valeur par défaut ne restitue un comportement antérieur.
 
 #![expect(
     clippy::unwrap_used,
@@ -27,10 +27,11 @@ use unleash_platform::{
     ensure_private_rendezvous_dir, inspect_process_identity, write_private_file_atomic,
 };
 use unleash_process_host::{
-    CONTROL_SECRET_FILENAME, EnvironmentMode, HOST_MANIFEST_FILENAME, HOST_SOCKET_FILENAME,
-    HostBootstrapSpec, HostClient, HostControlSecret, HostControlState, HostLaunchState,
-    HostManifest, HostRequest, HostResponse, IsolationMode, ProcessHostError, ResourceKind,
-    effective_environment_digest_v1, explicit_environment_v1, store_control_secret,
+    CONTROL_SECRET_FILENAME, EnvironmentMode, FencingGate, HOST_MANIFEST_FILENAME,
+    HOST_SOCKET_FILENAME, HostBootstrapSpec, HostClient, HostControlSecret, HostControlState,
+    HostLaunchState, HostManifest, HostRequest, HostResponse, IsolationMode, ProcessHostError,
+    ResourceKind, effective_environment_digest_v1, explicit_environment_v1,
+    store_control_secret,
 };
 use unleash_protocol::{read_frame, write_frame};
 use unleash_testkit::local_test_dir;
@@ -48,6 +49,7 @@ fn private_runtime(parent: &Path) -> PathBuf {
 fn current_bootstrap(runtime: &Path) -> HostBootstrapSpec {
     let env = BTreeMap::from([("TERM".into(), "vt100".into())]);
     HostBootstrapSpec {
+        protocol_version: unleash_process_host::FencingGate::PROTOCOL_VERSION,
         environment_mode: EnvironmentMode::ExplicitV1,
         expected_effective_environment_digest: effective_environment_digest_v1(
             &explicit_environment_v1(&env, &runtime.join("child-tmp")).unwrap(),
@@ -90,7 +92,7 @@ fn current_bootstrap(runtime: &Path) -> HostBootstrapSpec {
 fn current_manifest(runtime: &Path) -> HostManifest {
     let bootstrap = current_bootstrap(runtime);
     HostManifest {
-        schema_version: 1,
+        schema_version: unleash_process_host::FencingGate::PROTOCOL_VERSION,
         host_id: bootstrap.host_id,
         process_id: bootstrap.process_id,
         terminal_id: bootstrap.terminal_id,
@@ -286,10 +288,18 @@ fn t_f011_003_real_host_refuses_bootstrap_without_environment_mode_before_any_ef
     );
 }
 
-// T-F011-003 / REQ-TERM-003 : l'accusé de handshake porte les empreintes du lancement ; un accord
-// amputé n'est jamais interprété par le client.
-#[test]
-fn t_f011_003_handshake_ack_without_environment_digests_is_refused() {
+/// Pose un champ du document sans indexation.
+fn set(document: &mut Value, field: &str, value: Value) {
+    document
+        .as_object_mut()
+        .unwrap()
+        .insert(field.to_owned(), value);
+}
+
+/// Un pair factice répond au handshake par l'accusé courant complet, modifié par `alter`.
+fn handshake_ack_answer(
+    alter: impl FnOnce(&mut Value) + Send + 'static,
+) -> Result<HostResponse, ProcessHostError> {
     let directory = local_test_dir("ph-contract-ack").unwrap();
     let runtime = private_runtime(directory.path());
     let socket = runtime.join(HOST_SOCKET_FILENAME);
@@ -303,6 +313,7 @@ fn t_f011_003_handshake_ack_without_environment_digests_is_refused() {
             serde_json::from_slice(&read_frame(&mut stream).unwrap().unwrap()).unwrap();
         assert_eq!(request.get("op"), Some(&json!("handshake")));
         let complete = HostResponse::HandshakeAck {
+            protocol_version: FencingGate::PROTOCOL_VERSION,
             effective_environment_digest: bootstrap.expected_effective_environment_digest,
             allocation_context_digest: bootstrap.allocation_context_digest,
             process_run_uuid: bootstrap.process_run_uuid,
@@ -315,11 +326,9 @@ fn t_f011_003_handshake_ack_without_environment_digests_is_refused() {
             unknown_input_seqs: vec![],
             secret_rotated: false,
         };
-        let incomplete = without(
-            serde_json::to_value(&complete).unwrap(),
-            &ATTESTATION_FIELDS,
-        );
-        write_frame(&mut stream, &serde_json::to_vec(&incomplete).unwrap()).unwrap();
+        let mut answered = serde_json::to_value(&complete).unwrap();
+        alter(&mut answered);
+        write_frame(&mut stream, &serde_json::to_vec(&answered).unwrap()).unwrap();
     });
 
     let mut client = HostClient::connect(
@@ -335,16 +344,70 @@ fn t_f011_003_handshake_ack_without_environment_digests_is_refused() {
         ActionId::from_u128(6),
         Sha256Digest::from_bytes(b"synthetic-contract-handshake"),
     );
+    let acknowledged = client.call(&HostRequest::Handshake {
+        header,
+        current_secret: SECRET.into(),
+        rotate_to_secret: None,
+        require_higher_epoch: false,
+    });
+    peer.join().unwrap();
+    acknowledged
+}
+
+// T-F011-003 / REQ-TERM-003 : l'accusé de handshake porte les empreintes du lancement ; un accord
+// amputé n'est jamais interprété par le client.
+#[test]
+fn t_f011_003_handshake_ack_without_environment_digests_is_refused() {
     assert_contract_violation(
-        &client.call(&HostRequest::Handshake {
-            header,
-            current_secret: SECRET.into(),
-            rotate_to_secret: None,
-            require_higher_epoch: false,
+        &handshake_ack_answer(|answered| {
+            *answered = without(std::mem::take(answered), &ATTESTATION_FIELDS);
         }),
         "réponse host",
     );
-    peer.join().unwrap();
+}
+
+/// Version du protocole privé de la révision précédente : un document qui la porte, complet par
+/// ailleurs, est refusé avant tout effet.
+const PREVIOUS_PROTOCOL_VERSION: u32 = FencingGate::PROTOCOL_VERSION - 1;
+
+// T-F011-002 / REQ-TERM-002 : un manifeste de la révision précédente n'est pas relu.
+#[test]
+fn t_f011_002_manifest_at_previous_protocol_version_is_refused() {
+    let directory = local_test_dir("ph-contract-manifest-version").unwrap();
+    let runtime = private_runtime(directory.path());
+    let mut manifest = current_manifest(&runtime);
+    manifest.schema_version = PREVIOUS_PROTOCOL_VERSION;
+    let path = runtime.join(HOST_MANIFEST_FILENAME);
+    write_private_file_atomic(&path, &serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();
+    assert_contract_violation(&HostManifest::load_private(&path), "manifeste host");
+}
+
+// T-F011-003 / REQ-TERM-009 : un bootstrap de la révision précédente n'est pas décodé.
+#[test]
+fn t_f011_003_bootstrap_at_previous_protocol_version_is_refused() {
+    let directory = local_test_dir("ph-contract-bootstrap-version").unwrap();
+    let runtime = private_runtime(directory.path());
+    let mut bootstrap = current_bootstrap(&runtime);
+    bootstrap.protocol_version = PREVIOUS_PROTOCOL_VERSION;
+    assert_contract_violation(
+        &HostBootstrapSpec::decode(&serde_json::to_vec(&bootstrap).unwrap()),
+        "bootstrap",
+    );
+}
+
+// T-F011-003 / REQ-TERM-003 : un accord de la révision précédente n'est jamais interprété.
+#[test]
+fn t_f011_003_handshake_ack_at_previous_protocol_version_is_refused() {
+    assert_contract_violation(
+        &handshake_ack_answer(|answered| {
+            set(
+                answered,
+                "protocol_version",
+                json!(PREVIOUS_PROTOCOL_VERSION),
+            );
+        }),
+        "accord de handshake",
+    );
 }
 
 // Garde-fou des témoins : les documents complets sont acceptés par les trois points d'entrée et

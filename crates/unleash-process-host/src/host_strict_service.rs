@@ -17,6 +17,7 @@ use unleash_platform::{
 
 use crate::HostControlState;
 use crate::error::ProcessHostError;
+use crate::fencing::FencingGate;
 use crate::host::{HOST_SOCKET_FILENAME, HostClient};
 use crate::isolation::{
     IsolationBackendProbe, IsolationMode, IsolationProfileKind, MACOS_SEATBELT_PROFILE_FILENAME,
@@ -352,7 +353,7 @@ fn read_verified_child(
 ) -> Result<OsProcessIdentity, ProcessHostError> {
     let runtime = &spec.runtime_dir;
     let manifest = HostManifest::load_private(&runtime.join(HOST_MANIFEST_FILENAME))?;
-    if manifest.schema_version != 1
+    if manifest.schema_version != FencingGate::PROTOCOL_VERSION
         || manifest.host_id != spec.host_id
         || manifest.process_id != spec.process_id
         || manifest.process_run_uuid != spec.process_run_uuid

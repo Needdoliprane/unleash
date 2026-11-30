@@ -599,6 +599,7 @@ fn prepare_host_launch(
     let effective = explicit_environment_v1(&profile.variables, &runtime.join("child-tmp"))?;
     let expected = effective_environment_digest_v1(&effective)?;
     let spec = HostBootstrapSpec {
+        protocol_version: unleash_process_host::FencingGate::PROTOCOL_VERSION,
         environment_mode: EnvironmentMode::ExplicitV1,
         expected_effective_environment_digest: expected,
         allocation_context_digest: record.context_digest,

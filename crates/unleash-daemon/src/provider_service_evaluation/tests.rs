@@ -191,6 +191,7 @@ fn bootstrap_fixture(root: &std::path::Path) -> TestResult<HostBootstrapSpec> {
     let explicit_env = std::collections::BTreeMap::from([("LANG".into(), "C".into())]);
     let effective = explicit_environment_v1(&explicit_env, &cwd.join("child-tmp"))?;
     Ok(HostBootstrapSpec {
+        protocol_version: unleash_process_host::FencingGate::PROTOCOL_VERSION,
         environment_mode: EnvironmentMode::StrictServiceV1,
         expected_effective_environment_digest: effective_environment_digest_v1(&effective)?,
         allocation_context_digest: Sha256Digest::from_bytes(b"unassigned fixture"),

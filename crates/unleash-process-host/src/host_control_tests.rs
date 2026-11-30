@@ -57,6 +57,7 @@ fn fixture_with_observer(
     )
     .unwrap();
     let spec = HostBootstrapSpec {
+        protocol_version: crate::FencingGate::PROTOCOL_VERSION,
         environment_mode: EnvironmentMode::ExplicitV1,
         expected_effective_environment_digest: expected,
         allocation_context_digest: Sha256Digest::from_bytes(b"synthetic host component context"),

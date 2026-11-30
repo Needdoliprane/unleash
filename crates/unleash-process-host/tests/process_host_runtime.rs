@@ -133,7 +133,7 @@ fn mk_header(
     cmd_seed: u128,
 ) -> HostCommandHeader {
     HostCommandHeader {
-        protocol_version: 1,
+        protocol_version: unleash_process_host::FencingGate::PROTOCOL_VERSION,
         process_run_uuid: run_uuid,
         authority_generation: gen_id,
         daemon_epoch: DaemonEpoch::new(epoch),
@@ -625,6 +625,7 @@ fn t_f011_003_sigkill_daemon_during_active_pty_survives_and_reattaches_same_line
     );
 
     let spec = HostBootstrapSpec {
+        protocol_version: unleash_process_host::FencingGate::PROTOCOL_VERSION,
         environment_mode,
         expected_effective_environment_digest,
         allocation_context_digest,
@@ -1091,6 +1092,7 @@ fn t_f011_005_sigkill_host_after_pty_write_before_receipt_outcome_unknown_zero_r
     );
 
     let spec = HostBootstrapSpec {
+        protocol_version: unleash_process_host::FencingGate::PROTOCOL_VERSION,
         environment_mode,
         expected_effective_environment_digest,
         allocation_context_digest,
@@ -1243,6 +1245,7 @@ fn t_f011_006_t_f011_010_sigkill_host_preserves_logs_and_stop_reports_detached_d
     );
 
     let spec = HostBootstrapSpec {
+        protocol_version: unleash_process_host::FencingGate::PROTOCOL_VERSION,
         environment_mode,
         expected_effective_environment_digest,
         allocation_context_digest,
@@ -1336,6 +1339,7 @@ fn t_f011_006_t_f011_010_sigkill_host_preserves_logs_and_stop_reports_detached_d
         ],
     );
     let svc_bootstrap = HostBootstrapSpec {
+        protocol_version: unleash_process_host::FencingGate::PROTOCOL_VERSION,
         environment_mode,
         expected_effective_environment_digest,
         allocation_context_digest,
@@ -1420,6 +1424,7 @@ fn t_f011_006_t_f011_010_sigkill_host_preserves_logs_and_stop_reports_detached_d
     );
 
     let spec2 = HostBootstrapSpec {
+        protocol_version: unleash_process_host::FencingGate::PROTOCOL_VERSION,
         environment_mode,
         expected_effective_environment_digest,
         allocation_context_digest,
@@ -1547,6 +1552,7 @@ fn t_f011_008_t_f011_004_spool_redaction_gap_and_zero_model() {
     );
 
     let spec = HostBootstrapSpec {
+        protocol_version: unleash_process_host::FencingGate::PROTOCOL_VERSION,
         environment_mode,
         expected_effective_environment_digest,
         allocation_context_digest,
@@ -1752,6 +1758,7 @@ fn t_sec_macos_seatbelt_strict_mode_and_isolation_unavailable_negative() {
     let explicit_env = BTreeMap::from([(String::from("LANG"), String::from("C"))]);
     let program = std::env::current_exe().unwrap();
     let spec = HostBootstrapSpec {
+        protocol_version: unleash_process_host::FencingGate::PROTOCOL_VERSION,
         environment_mode: EnvironmentMode::StrictServiceV1,
         expected_effective_environment_digest: effective_environment_digest_v1(
             &explicit_environment_v1(&explicit_env, &work_dir.join("child-tmp")).unwrap(),
@@ -2079,6 +2086,7 @@ fn t_f011_010_external_sigkill_on_child_observed_by_reconcile_and_shutdown() {
     );
 
     let spec = HostBootstrapSpec {
+        protocol_version: unleash_process_host::FencingGate::PROTOCOL_VERSION,
         environment_mode,
         expected_effective_environment_digest,
         allocation_context_digest,

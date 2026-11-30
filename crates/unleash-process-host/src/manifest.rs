@@ -150,7 +150,8 @@ pub enum ResourceKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HostManifest {
-    /// Version de schéma du manifeste (vaut `1`).
+    /// Version de schéma du manifeste : la version courante du protocole privé
+    /// ([`crate::FencingGate::PROTOCOL_VERSION`]).
     pub schema_version: u32,
     /// Identifiant du host.
     pub host_id: HostId,
@@ -391,6 +392,8 @@ pub fn effective_environment_digest_v1(
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HostBootstrapSpec {
+    /// Version du protocole privé portée par ce bootstrap ([`crate::FencingGate::PROTOCOL_VERSION`]).
+    pub protocol_version: u32,
     /// Mode d'environnement qualifié du lancement ; toujours explicite, jamais déduit de l'absence.
     pub environment_mode: EnvironmentMode,
     /// Empreinte attendue, vérifiée avant qu'un enfant configuré puisse être démarré.
@@ -597,7 +600,7 @@ mod tests {
             control_state: crate::HostControlState::Active {
                 last_reacquisition: None,
             },
-            schema_version: 1,
+            schema_version: crate::FencingGate::PROTOCOL_VERSION,
             host_id: HostId::from_u128(1),
             process_id: ProcessId::from_u128(2),
             terminal_id: Some(TerminalId::from_u128(3)),

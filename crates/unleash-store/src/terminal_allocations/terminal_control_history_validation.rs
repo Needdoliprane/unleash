@@ -442,7 +442,7 @@ pub(super) fn proof(
         || proof.source_receipt_id != c.receipt_id
         || proof.source_evaluation_id != source.evaluation.evaluation_id
         || proof.source_intent_digest != source.intent.intent_digest
-        || ack.header.protocol_version != 1
+        || ack.header.protocol_version != unleash_protocol::HOST_PROTOCOL_VERSION
         || ack.header.command_id != c.command_id
         || ack.header.action_id != c.action_id
         || ack.header.payload_hash != source.record.context_digest

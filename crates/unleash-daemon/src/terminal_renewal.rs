@@ -546,6 +546,7 @@ fn capture_response(
         last_confirmed_input_seq,
         unknown_input_seqs,
         secret_rotated,
+        ..
     } = response
     else {
         return Err("terminal renewal handshake refused".into());

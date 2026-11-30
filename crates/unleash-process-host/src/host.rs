@@ -227,7 +227,7 @@ impl ProcessHostServer {
         let boot_id = inspector.current_boot()?;
 
         let mut manifest = HostManifest {
-            schema_version: 1,
+            schema_version: FencingGate::PROTOCOL_VERSION,
             host_id: spec.host_id,
             process_id: spec.process_id,
             terminal_id: spec.terminal_id,
@@ -1022,6 +1022,7 @@ fn process_request(req: HostRequest, shared: &ServerShared) -> HostResponse {
             };
 
             Ok(HostResponse::HandshakeAck {
+                protocol_version: FencingGate::PROTOCOL_VERSION,
                 effective_environment_digest,
                 allocation_context_digest,
                 process_run_uuid: header.process_run_uuid,
