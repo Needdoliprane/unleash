@@ -33,7 +33,7 @@ Pour un redimensionnement, observer la taille du vrai PTY depuis le processus en
 
 À la coupure C2 après commit du reçu de redimensionnement et avant lancement de son exécuteur, vérifier zéro dispatch et l’échéance inchangée. Après redémarrage, le transfert qualifié doit rendre le même processus sous un fence supérieur. Un rejeu conserve le reçu sans produire d’effet. Tester aussi les deux ordres de course dans le Store. Le refus interdit un marqueur tardif même après la purge Q-12 de son payload. Avec un marqueur déjà commis, le refus certain est interdit et la barrière persiste en cas d’issue inconnue.
 
-Pour V017, peupler V016 avec un renouvellement préparé et sa preuve de lancement synthétique. Faire une sauvegarde `db_and_objects`, interrompre la migration à C11 puis réouvrir V016. Une nouvelle tentative doit appliquer V017 en préservant les seize checksums, les reçus et le contexte immuable. Contrôler les clés étrangères et le refus d’ouverture par un exécutable limité à V016.
+Sur le schéma courant créé à vide, engager un renouvellement préparé et une preuve de lancement synthétique. Fermer puis rouvrir la même base. Vérifier le reçu, le contexte immuable, les liens et les clés étrangères. Le refus d’un autre schéma relève de T-F002-005.
 
 Pour la tranche Release de T-F011-010, acquérir un vrai PTY puis retirer son
 contrôle avec les acteur, projet, génération, bail et fence exacts. Lire le

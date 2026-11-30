@@ -691,19 +691,19 @@ pub(crate) fn resolve(
     }))
 }
 
-/// Recoupe l'identité configurée exacte au point d'utilisation (`REQ-MODEL-012`).
-///
-/// La paire `(profile_id, profile_version)` demandée doit être celle d'une version configurée ; la
-/// seule référence de la ligne ne tient jamais lieu d'identité.
+/// Recoupe l'identité et la version configurées au point d'utilisation.
 pub(crate) fn validate_probe_use(
     tx: &Transaction<'_>,
     preparation: &crate::ProviderProbePreparation,
     project: Option<ProjectId>,
 ) -> Result<(), StoreError> {
-    let identity: Uuid = preparation
+    let identity = preparation
         .requested_profile_id
-        .parse()
-        .map_err(|_| invalid("identité de profil demandée non configurée"))?;
+        .parse::<Uuid>()
+        .map_err(|_| invalid("UUID du profil non canonique"))?;
+    if identity.is_nil() || identity.to_string() != preparation.requested_profile_id {
+        return Err(invalid("UUID du profil non canonique"));
+    }
     let record = resolve(tx, identity, preparation.requested_profile_version)?
         .ok_or_else(|| invalid("version exacte du profil absente"))?;
     let doc = &record.configuration;
@@ -713,7 +713,6 @@ pub(crate) fn validate_probe_use(
         _ => return Err(invalid("authentification inconnue")),
     };
     if record.profile_version_ref != preparation.profile_version_ref
-        || doc.profile_id.to_string() != preparation.requested_profile_id
         || doc.project_id != project
         || doc.payload.model() != preparation.resolved_model_id
         || secret_refs != preparation.secret_refs

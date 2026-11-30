@@ -35,6 +35,8 @@ Reformuler le goal en résultat mesurable. Le relier au jalon (M0–M7 du [plan]
 
 Pour un jalon qui dépend de la CI distante, vérifier l’accès à un résultat existant. Si l’accès échoue, noter la preuve attendue et son responsable dans la fiche du jalon. Les travaux indépendants continuent.
 
+Avant la V1 publiable, appliquer [ADR-23](../architecture/adr/ADR-23-current-database-schema.md) dès le cadrage. Les lots de stockage modifient le schéma de création courant et le vérifient sur une base de développement recréée. Écarter des plans, tests et revues les migrations de schéma et la rétrocompatibilité des anciennes versions de développement. Les profils fonctionnels retenus par le contrat V1 s’appliquent. Louis, le 29 novembre 2026 : tant que la V1 n’est pas disponible, aucune migration de base de données n’est écrite, l’héritage (`legacy`) et la rétrocompatibilité sont interdits — le sujet rouvre à la V1 — et les données de développement sont perdues d’avance ; un outil d’amorçage des données de développement, maintenu avec les contrats (tranche `unleash dev seed`, ouverte au journal du programme), doit les reposer à la place de toute migration ; les contrats versionnés retenus pour la V1 suivent leurs propres exigences ([précision dans ADR-23](../architecture/adr/ADR-23-current-database-schema.md#précision-du-29-novembre-2026)).
+
 Créer `.claude/state/goals/<goal-id>/` à partir du [modèle de journal](goal-journal-template.md) : `goal.md` (objectif, critères, statut) et `journal.md` (événements horodatés). `goal-id` = `g` + numéro sur quatre chiffres + slug court (`g0001-m0-workspace`). Créer la branche `goal/<goal-id>` depuis `dev`.
 
 ### 2. Plan et découpage
@@ -43,7 +45,7 @@ Découper en tâches indépendantes et vérifiables :
 
 - une tâche = un objectif, un ensemble de fichiers ou de crates en **écriture exclusive**, ses exigences/tests, ses dépendances, son niveau de modèle, ses commandes de vérification et son critère de terminé ;
 - taille cible : un diff relisible (≈ 400 lignes hors fixtures générées) ;
-- les contrats partagés (`unleash-domain`, `unleash-protocol`, schémas, migrations) passent en premier, en série ; les tâches qui en dépendent attendent leur intégration ;
+- les contrats partagés (`unleash-domain`, `unleash-protocol`, schémas de création) passent en premier, en série ; les tâches qui en dépendent attendent leur intégration ;
 - deux tâches parallèles n'écrivent jamais les mêmes fichiers.
 
 Écrire le plan dans `goal.md`. Pour un goal large ou ambigu, faire relire le plan par un agent de niveau `frontier` avant d'exécuter.

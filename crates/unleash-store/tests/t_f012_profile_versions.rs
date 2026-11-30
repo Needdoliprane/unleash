@@ -1422,7 +1422,7 @@ fn t_f012_002_restore_preserves_historical_command_key_without_reactivating_rece
 }
 
 /// Référence d'une ligne de profil sans identité configurée.
-const OPAQUE_PROFILE_REF: &str = "historical opaque ref";
+const UNQUALIFIED_PROFILE_REF: &str = "unqualified profile ref";
 
 /// Tente d'écrire une ligne de profil sans identité configurée.
 fn write_unqualified_profile(store: &UnleashStore) -> Result<(), StoreError> {
@@ -1433,7 +1433,7 @@ fn write_unqualified_profile(store: &UnleashStore) -> Result<(), StoreError> {
               price_valid_until_ms, source_kind, pricing_stale_policy, created_at_ms)
              VALUES (?1, 'old-provider', 'local_only', 'none_local', NULL,
                      'user_declared', 'warn', 17)",
-            [OPAQUE_PROFILE_REF],
+            [UNQUALIFIED_PROFILE_REF],
         )?;
         Ok(())
     })
@@ -1456,23 +1456,28 @@ fn probe_is_absent(store: &UnleashStore, probe: u128) -> bool {
         .is_none()
 }
 
+fn unqualified_rows(store: &UnleashStore) -> i64 {
+    store
+        .read_snapshot(|conn, _| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM provider_profiles
+                 WHERE profile_id IS NULL OR profile_version IS NULL OR config_digest IS NULL
+                    OR config_json IS NULL OR scope_kind IS NULL OR principal_id IS NULL
+                    OR actor_id IS NULL OR receipt_id IS NULL",
+                [],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap()
+}
+
 // REQ-MODEL-012 : le catalogue courant n'admet qu'une version de profil configurée ; une ligne
 // sans identité configurée est refusée à l'écriture.
 #[test]
 fn t_f012_002_provider_profile_row_without_configured_identity_is_refused_at_write() {
     let directory = local_test_dir("f012-profile-identity-required").unwrap();
     let store = UnleashStore::open(StoreConfig::new(directory.path())).unwrap();
-    let written = store.execute_in_writer_tx(WriteCriticality::Critical, |tx, _| {
-        tx.execute(
-            "INSERT INTO provider_profiles
-             (profile_version_ref, provider_id, locality, pricing_version,
-              price_valid_until_ms, source_kind, pricing_stale_policy, created_at_ms)
-             VALUES (?1, 'old-provider', 'local_only', 'none_local', NULL,
-                     'user_declared', 'warn', 17)",
-            [OPAQUE_PROFILE_REF],
-        )?;
-        Ok(())
-    });
+    let written = write_unqualified_profile(&store);
     assert!(
         written.as_ref().is_err(),
         "ligne de profil sans identité configurée acceptée : {written:?}"
@@ -1496,7 +1501,7 @@ fn t_f012_002_probe_cannot_stand_for_a_profile_row_without_configured_identity()
     );
     let prepared = store.commit_command(probe_command(
         &store,
-        OPAQUE_PROFILE_REF,
+        UNQUALIFIED_PROFILE_REF,
         "historical-id",
         "old-model",
         701,
@@ -1507,6 +1512,59 @@ fn t_f012_002_probe_cannot_stand_for_a_profile_row_without_configured_identity()
         prepared.as_ref().err()
     );
     assert!(probe_is_absent(&store, 701));
+    store.shutdown().unwrap();
+}
+
+// T-F012-002 / AC-F012-002 / REQ-MODEL-002 : le port de commande refuse un identifiant de profil
+// hors contrat sans aucun effet, et rien ne change à la réouverture.
+#[test]
+fn t_f012_002_rejects_non_uuid_generation_profile_without_effects() {
+    let directory = local_test_dir("f012-current-profile-link").unwrap();
+    let config = StoreConfig::new(directory.path());
+    let store = UnleashStore::open(config.clone()).unwrap();
+    store
+        .register_principal("profile-user", "user", "user:profile")
+        .unwrap();
+    assert!(write_unqualified_profile(&store).is_err());
+    let invalid = probe_command(
+        &store,
+        UNQUALIFIED_PROFILE_REF,
+        "historical-id",
+        "old-model",
+        700,
+    );
+    let outcome = store.commit_command(invalid);
+    assert!(
+        matches!(outcome, Err(StoreError::InvalidArgument { .. })),
+        "identifiant de profil hors contrat accepté : {outcome:?}"
+    );
+    assert!(probe_is_absent(&store, 700));
+    store
+        .read_snapshot(|conn, _| {
+            let effects: i64 = conn.query_row(
+                "SELECT (SELECT count(*) FROM command_receipts WHERE command_type='TestProviderProfile')
+                        + (SELECT count(*) FROM provider_probe_contexts)
+                        + (SELECT count(*) FROM actions)
+                        + (SELECT count(*) FROM capacity_reservations)
+                        + (SELECT count(*) FROM budget_reservations)",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(effects, 0);
+            Ok(())
+        })
+        .unwrap();
+    store.shutdown().unwrap();
+    let store = UnleashStore::open(config).unwrap();
+    assert_eq!(profile_rows(&store), 0, "une ligne sans identité est apparue");
+    assert_eq!(unqualified_rows(&store), 0);
+    assert_eq!(counts(&store), (0, 0, 0, 0));
+    store
+        .read_snapshot(|conn, _| {
+            assert!(!conn.prepare("PRAGMA foreign_key_check")?.exists([])?);
+            Ok(())
+        })
+        .unwrap();
     store.shutdown().unwrap();
 }
 
@@ -1543,7 +1601,7 @@ fn t_f012_002_probe_identity_must_be_the_configured_uuid_and_version() {
         matches!(
             unconfigured.as_ref().err(),
             Some(StoreError::InvalidArgument { message, .. })
-                if message == "identité de profil demandée non configurée"
+                if message == "UUID du profil non canonique"
         ),
         "une identité non configurée a été résolue sur la référence : {unconfigured:?}"
     );
@@ -1692,32 +1750,24 @@ fn t_f012_002_current_schema_keeps_no_unqualified_profile_readable_after_reopen(
         store
             .commit_command(probe_command(
                 &store,
-                OPAQUE_PROFILE_REF,
+                UNQUALIFIED_PROFILE_REF,
                 "historical-id",
                 "old-model",
-                700
+                702
             ))
             .is_err(),
         "une sonde s'est liée à une référence sans version configurée"
     );
-    assert!(probe_is_absent(&store, 700));
+    assert!(probe_is_absent(&store, 702));
     store.shutdown().unwrap();
 
     let store = UnleashStore::open(config).unwrap();
-    let unqualified: i64 = store
-        .read_snapshot(|conn, _| {
-            Ok(conn.query_row(
-                "SELECT COUNT(*) FROM provider_profiles
-                 WHERE profile_id IS NULL OR profile_version IS NULL OR config_digest IS NULL
-                    OR config_json IS NULL OR scope_kind IS NULL OR principal_id IS NULL
-                    OR actor_id IS NULL OR receipt_id IS NULL",
-                [],
-                |row| row.get(0),
-            )?)
-        })
-        .unwrap();
-    assert_eq!(unqualified, 0, "une ligne sans identité reste lisible");
-    assert!(probe_is_absent(&store, 700));
+    assert_eq!(
+        unqualified_rows(&store),
+        0,
+        "une ligne sans identité reste lisible"
+    );
+    assert!(probe_is_absent(&store, 702));
     assert_eq!(counts(&store), (0, 0, 0, 0));
     store
         .read_snapshot(|conn, _| {

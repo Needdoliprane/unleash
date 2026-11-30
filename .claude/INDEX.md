@@ -67,6 +67,7 @@ Révision consolidée R7 — 16 novembre 2026. Le [manifest courant](catalog/pac
 - [architecture/adr/ADR-18-bounded-data-iteration.md](architecture/adr/ADR-18-bounded-data-iteration.md) — ADR-18 — Itération bornée sur données et diagnostic bloqué
 - [architecture/adr/ADR-19-design-package-ingestion.md](architecture/adr/ADR-19-design-package-ingestion.md) — ADR-19 — Paquet de conception contrôlable par une application
 - [architecture/adr/ADR-20-contribution-signoff.md](architecture/adr/ADR-20-contribution-signoff.md) — ADR-20 — Mention Signed-off-by facultative
+- [architecture/adr/ADR-23-current-database-schema.md](architecture/adr/ADR-23-current-database-schema.md) — ADR-23 — Schéma de base courant avant la V1 publiable
 - [architecture/adr/README.md](architecture/adr/README.md) — Architecture Decision Records
 - [architecture/automation-artifact-model.md](architecture/automation-artifact-model.md) — Automatisations réutilisables — artefacts, données et exécutions
 - [architecture/automation-execution-profile.md](architecture/automation-execution-profile.md) — Profil d’exécution des automatismes — workflow v1.1
@@ -181,7 +182,8 @@ Révision consolidée R7 — 16 novembre 2026. Le [manifest courant](catalog/pac
 - [dev/goal-protocol.md](dev/goal-protocol.md) — Protocole `/goal` : développement autonome d'Unleash
 - [dev/m0-kickoff.md](dev/m0-kickoff.md) — Démarrage de la réalisation — jalon M0
 - [dev/model-routing.md](dev/model-routing.md) — Routage des modèles pour les agents de développement
-- [dev/worktrees.md](dev/worktrees.md) — Politique des worktrees de développement
+- [dev/retours-experience.md](dev/retours-experience.md) — Retours d’expérience Unleash
+- [dev/worktrees.md](dev/worktrees.md) — Cycle de vie des branches, worktrees et caches de développement
 
 ## examples
 
@@ -204,6 +206,10 @@ Révision consolidée R7 — 16 novembre 2026. Le [manifest courant](catalog/pac
 - [examples/integration-role.json](examples/integration-role.json)
 - [examples/integration-skill.json](examples/integration-skill.json)
 - [examples/ipc-command.json](examples/ipc-command.json)
+- [examples/ipc-provider-profile-list-response.json](examples/ipc-provider-profile-list-response.json)
+- [examples/ipc-read-settings-model-policies-response.json](examples/ipc-read-settings-model-policies-response.json)
+- [examples/ipc-set-model-policy-version.json](examples/ipc-set-model-policy-version.json)
+- [examples/ipc-set-model-selection-binding.json](examples/ipc-set-model-selection-binding.json)
 - [examples/ipc-set-policy-probe-mandate.json](examples/ipc-set-policy-probe-mandate.json)
 - [examples/leader-role.json](examples/leader-role.json)
 - [examples/leader-skill.json](examples/leader-skill.json)
@@ -419,6 +425,7 @@ Révision consolidée R7 — 16 novembre 2026. Le [manifest courant](catalog/pac
 ## skills
 
 - [skills/goal/SKILL.md](skills/goal/SKILL.md) — /goal — agent root autonome
+- [skills/retex/SKILL.md](skills/retex/SKILL.md) — Retex
 
 ## specs
 

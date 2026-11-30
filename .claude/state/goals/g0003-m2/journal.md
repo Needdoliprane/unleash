@@ -8895,18 +8895,21 @@ Dans le renderer, lancer `node --import <hook> ./node_modules/vite/bin/vite.js b
 
 ## 29 novembre — Gates de la pointe du jalon et incident du disque
 
-ROOT (session ZCode). Gates de `goal/g0003-m2@c2d11076` : renderer ×5,
-formatage, Clippy, doc et porte des dépendances verts ; la campagne Rust
-n'est pas acquise. Les deux passes (14:24 et 15:09 UTC) ont tourné dans
-un banc nommé hors `shared`, qui a saturé le disque de la machine
-virtuelle Docker partagée avec AIFM et Hector (« No space left on device
-»). Cause et nettoyage : journal du programme, section du 29 novembre.
-Journaux des contrôles : `evidence/g0003-m2/gates-20261129/`.
-La campagne est rejouée en mode `shared` sur la branche finale du jalon,
-avec les deux tranches en cours (identité du profil de sonde, budgets et
-plafond ; réveil du worker F003). La fusion de la lignée M2 dans `dev`
-est préparée sur `task/g0000-v1/integrate-m2@d6d897a0` et ses gates
-tournent dans le banc commun.
+ROOT (session ZCode). Gates de `goal/g0003-m2@c2d11076`, banc nommé :
+formatage, Clippy, doc et porte des dépendances verts ; campagne en
+échec (code 101, journal
+`.claude/evidence/g0000-v1/bench/20261124/logs/m2tip-test.log`, un
+marqueur) : trois tests, deux fixtures F011-005 de
+`e2e_m2_terminal_recovery`
+(`c5_fixture_uses_real_configured_scope_and_native_pty`,
+`acquisition_result_does_not_release_expired_lease_assertions`) et
+`repro_f018_007`. La première passe (14:24 UTC) avait été arrêtée par la
+saturation du disque de la machine virtuelle Docker, causée par ce banc
+nommé hors `shared` (RETEX-012). Les trois tests passent sur la lignée
+intégrée dans le banc commun (`d33bff09` : 936 réussites, 0 échec) ;
+l'ordre de restauration est corrigé par `f7babfc9`. Cette section a été
+corrigée le 29 novembre : elle attribuait à tort la seconde passe à deux
+« No space left on device ».
 
 ## 29 novembre — Correctifs de ROOT, banc qualifié, montée vitest
 
@@ -8924,3 +8927,42 @@ REQ-SEC-007, REQ-TERM-003 et REQ-CORE-001 ne sont pas corrigées sur
 cette lignée ; tranches de report SEC-007-P, TERM-003-P, CORE-001-P et
 F011-B ouvertes. La fiche du goal cite encore sept SHA de l'ancienne
 lignée comme s'ils étaient sur le jalon : à corriger à la clôture.
+
+## 29 novembre — Deux tranches intégrées au jalon, gates de la composition
+
+ROOT (session ZCode). `goal/g0003-m2@ee35080c` : `bfea33da` → `7f0c6fce`
+(fusion de `task/g0003-m2/probe-budgets@175af549`) → `ee35080c` (fusion
+de `task/g0003-m2/rendezvous-linux-port@5c22abe7`). Gates complètes de
+la composition, banc commun, un invité, un marqueur par journal :
+renderer ×5, formatage, Clippy du workspace, campagne (954 réussites, 0
+échec, 28 ignorés), rustdoc, cargo-deny.
+`.claude/evidence/g0003-m2/compose-20261129/gates-m2comp/`.
+Probe-budgets : revues Spécification-avocat du diable et Standards, «
+intégrer sous conditions » ; les conditions de branche sont levées
+(`6d44fdc4`, `a68a9f8b`, `fea4f0cb`, `80050948`, `175af549`, `9ac4838d`,
+`cebac5a4`) ; la garde « profil du probe changé » est conservée (jumelle
+de la garde de politique, non redondante). Reste ouvert : la ligne «
+F012 · Placement distant approuvé » (REQ-MODEL-015, REQ-MODEL-006) ;
+`AC-F012-006` et `T-F012-006` non vérifiés de bout en bout.
+Rendez-vous Linux : revues Spécification-avocat du diable et Standards,
+« intégrer sous conditions ». Points ouverts rendus par les revues, à
+traiter avant publication sur `dev` ou à porter comme écarts :
+- précision de dossier de la source (`68e99fbf`) non portée : le dossier
+reste muet sur le candidat unique, le refus et la remédiation ; les cas
+que réalisent les témoins `T-F001-001` ne sont pas décrits ;
+- deux témoins dépendent de l'état réel de `/run/user/4242` et
+`/tmp/unleash-4242` (contrairement à la remise) ;
+- démarrage réel de `unleashd` sans `--rendezvous-dir` sur macOS :
+`not_run` ; les quatre témoins nouveaux de `unleash-platform` n'ont pas
+de `cfg` et tourneront sur le runner macOS de la CI ;
+- écart rendu : la GUI n'a aucune option de rendez-vous et ne peut pas
+joindre un démon démarré avec `--rendezvous-dir` ;
+- écart rendu : le repli macOS sous `/private/tmp` est de la même classe
+que le défaut corrigé sous Linux ;
+- écart rendu : `t_f011_005_real_daemon_commits_native_receipt_before_ca
+usal_sequence_one` est intermittent (un échec sur quatre au même SHA,
+rendez-vous explicite) ; préexistence sur la base non établie ;
+- non portés de la source : la réservation Windows (la crate reste Unix-
+only, sujet t1) ; les tests réels de la source non rejoués ; l'étiquette
+`failed_start` n'est prouvée que par le binaire réel, pas par un témoin
+du workspace.

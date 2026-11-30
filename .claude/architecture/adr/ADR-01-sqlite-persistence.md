@@ -18,6 +18,8 @@ SQLite simplifie installation et transaction ; event sourcing augmente le coût 
 
 ## Décision
 
+La création du schéma et le refus des bases incompatibles suivent [ADR-23](ADR-23-current-database-schema.md) avant la première V1 publiée.
+
 WAL sur stockage local, synchronous=FULL pour engagements reconnus, transactions courtes, objets préparés avant refs, backup cohérent. Qualifier version/source SQLite et correctifs, jamais présumer SQLite système.
 
 ## Amendement R7

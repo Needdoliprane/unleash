@@ -60,3 +60,18 @@ class PackageScopeTests(TestCase):
                     ".claude/worktrees-old/reference.md",
                 ],
             )
+
+
+class ConflictMarkerLinesTests(TestCase):
+    """RETEX-014 : un marqueur de fusion suivi doit être vu par le validateur du dossier."""
+
+    def test_reports_each_conflict_marker_line_with_its_number(self):
+        text = "# Titre\n- entrée A\n<<<<<<< HEAD\n- entrée B\n=======\n- entrée C\n>>>>>>> branche\nfin\n"
+        self.assertEqual(common.conflict_marker_lines(text), [3, 5, 7])
+
+    def test_ignores_markers_indented_or_extended_and_rules_of_three(self):
+        text = "    <<<<<<< indenté\n======= plus de sept\n---\n***\nun texte avec >>>>>>> au milieu\n"
+        self.assertEqual(common.conflict_marker_lines(text), [])
+
+    def test_an_empty_text_has_no_marker(self):
+        self.assertEqual(common.conflict_marker_lines(""), [])

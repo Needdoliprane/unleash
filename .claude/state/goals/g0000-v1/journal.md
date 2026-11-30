@@ -1924,11 +1924,186 @@ de plus. Ces mesures portent sur l’espace du banc Docker.
   verrou libre) et l'a arrêté par SIGTERM : terminé en moins de cinq
   secondes. Défaut préexistant noté sur `goal/g0004-m3` : le harnais ne
   récolte pas son démon quand le délai est atteint.
-- **Gates de la pointe M2** `c2d11076` : première passe 14:24 UTC,
-  reprise 15:09 UTC, banc nommé. Renderer ×5, formatage, Clippy, doc et
-  porte des dépendances verts ; campagne non acquise (deux échecs « No
-  space left on device »), à rejouer en mode `shared` sur la branche
-  finale du jalon. (`evidence/g0003-m2/gates-20261129/`)
+- **Gates de la pointe M2** `c2d11076` (banc nommé) : première passe
+- 14:24 UTC, arrêtée par la saturation du disque (« No space left on
+- device » pendant la campagne) ; seconde passe 15:09 UTC, terminée :
+- formatage, Clippy, doc et porte des dépendances verts ; campagne en
+- échec, code 101, trois tests :
+- `t_f011_005_c5_fixture_uses_real_configured_scope_and_native_pty` et `
+- t_f011_005_acquisition_result_does_not_release_expired_lease_assertion
+- s` (`e2e_m2_terminal_recovery`),
+- `stale_restore_is_rejected_before_backup_lookup_or_new_effect`
+- (`repro_f018_007`). Journal :
+- `.claude/evidence/g0000-v1/bench/20261124/logs/m2tip-test.log` (en-
+- tête `commit=c2d11076`, un marqueur). Les trois passent sur la lignée
+- intégrée dans le banc commun (`d33bff09` : 936 réussites, 0 échec, 28
+- ignorés) ; le troisième est corrigé par `f7babfc9`. Première rédaction
+- de cette entrée, le 29 novembre, corrigée sur la remarque de la revue
+- Standards : elle attribuait à tort la seconde passe à deux « No space
+- left on device ».
+
+- **Qualification de `bench.sh`** : le pilote `qualify-bench.sh` a rendu
+- `code 4` après ses trois chemins. Son dernier contrôle cherchait la
+- chaîne `ne-doit-pas-tourner` dans le journal du refus ; `bench.sh` y
+- écrit toujours la ligne de commande de l'invité (`run <étiquette> :
+- /bin/sh -c echo ne-doit-pas-tourner`) avant la garde. Le journal fait
+- 54 octets, sans marqueur ni sortie d'invité : la garde a refusé (code
+- 3, « Espace insuffisant »). Le pilote reste à corriger pour chercher
+- une ligne isolée. Un refus de garde laisse un journal sans marqueur
+- terminal : ce n'est jamais le résultat d'un contrôle.
+
+- **Ligne de jalon ouverte** : « F012 · Placement distant approuvé »
+
+- **Lignée M2 publiée sur `dev`** (18:08 UTC) : `dev@2363320a` →
+  `dev@433df539` par fast-forward, poussée sans force, SHA relu sur
+  `origin`. Apporte les 539 commits du jalon M2 (13 lots sur 16), les
+  cinq correctifs de ROOT, la montée vitest 4.1.12, l'état de
+  gouvernance et trois corrections de revue (liens de la vue, outil de
+  réconciliation suivi, fiche M2 annotée). Le jalon M2 n'est pas clos.
+- **Gates sur le SHA publié** (`433df539`, banc commun, sélecteur
+  `shared`, un invité) : renderer ×5 = 0 ; formatage = 0 ; Clippy du
+  workspace = 0 ; campagne 936 réussites, 0 échec, 28 ignorés sur 158
+  sorties de suite ; rustdoc = 0 ; `cargo deny check` = 0. En-tête
+  `commit=433df539…`, un marqueur terminal par journal.
+  `.claude/evidence/g0000-v1/integration-20261129/gates-m2dev3/`.
+- **CI hébergée** : exécution `46293566011` sur `dev@433df539`, succès ;
+  cinq jobs en succès — Dépendances (cargo-deny) `141442381743`, Dossier
+  de conception `141442382024`, Rust (ubuntu-latest) `141442382029`,
+  Rust (macos-latest) `141442382049`, GUI Renderer `141442382091`.
+  Première exécution macOS de la lignée M2. `.claude/evidence/g0000-
+  v1/integration-20261129/publish/ci-46293566011.txt`.
+- **Revues indépendantes de la publication**
+  (`integration-20261129/reviews/`) : Spécification « intégrer sous
+  conditions » (cinq conditions traitées : gates de la tête, liens de la
+  vue rebasés, fiche M2 annotée, chapeau de l'extrait corrigé, outil
+  suivi) ; Standards « intégrer sous conditions » (gates sur le SHA
+  exact : fait ; dossier aligné : fait en `d7b79498` ; journal corrigé :
+  fait ; décision consignée sur les deux formes de message : tranche de
+  retrait ouverte) ; avocat du diable « publier sous conditions » (gates
+  : fait). Deux points signalés à Louis, non bloquants : l'annexe A du
+  design (`ovpt-aifm-historical-guide.md`, commité par Louis le 19
+  novembre, déjà public par les branches poussées en sauvegarde) entre
+  dans l'arbre d'intégration ; publier un jalon non clos n'est pas prévu
+  littéralement par `AGENTS.md` §7 — décision de ROOT sous la consigne «
+  plus agressif vers une V1 ».
+- **Dossier aligné sur le régime du schéma courant** (`d7b79498`, fusion
+  de `task/g0000-v1/dossier-schema@f5489e74`) : ADR-23 porté en entier
+  depuis M3 (`cherry-pick -x` de `776e0e00` et `d821da44`) avec le
+  paragraphe du protocole de goal ; `REQ-PERSIST-005`, `T-F002-005`,
+  `AC-F002-005` et le technical-design de F002 réécrits sur ce que font
+  `schema.rs` et `t_f002_005_schema_open.rs` ; `EV-F002-005.json` ne
+  cite plus le test supprimé. Vérifié : `ADR-23-current-database-
+  schema.md` suivi ; la ligne `REQ-PERSIST-005` ne parle plus de
+  migrations ; `validate.py` 0 erreur. Seuls `.claude/`,
+  `qualification/` et `CHECKSUMS.sha256` changent depuis `433df539` : le
+  code est identique. Reste ouvert (remise du gardien) : aucun témoin ne
+  construit de catalogue « partiel » qu'`AC-F002-005` exige de refuser ;
+  `INDEX.md` édité à la main alors que `index.py` existe ; 23 repères
+  `Vnnn` historiques dans `sqlite-design.md`.
+- **Sauvegarde GitHub** (18:09 UTC) : treize références poussées sans
+  force et atomiquement (jalons M2, M3, M4 ; branches de travail et
+  d'archivage) ; `main` distant inchangé (`a8a4379a`).
+  `.claude/evidence/g0000-v1/backup/20261129/push-20261129b.log`.
+
+- **Décision de Louis (29 novembre 2026, 19 h UTC) — héritage,
+  rétrocompatibilité, migrations** : « le legacy, la rétrocompatibilité,
+  les migrations complexes de base de données sont interdites tant que
+  la V1 n'est pas disponible ; cela deviendra un sujet lorsque la V1
+  sera disponible. Les données de la base sont perdables : au lieu de
+  faire des migrations de migration, autant prévoir un script qui seed
+  les données de dev et maintenir ce script à jour. » Inscrite dans
+  `AGENTS.md` §7, le protocole de goal (cadrage) et l'ADR-23 (précision
+  du 29 novembre 2026). Conséquences : la tranche « retrait des chemins
+  de compatibilité » (champs `legacy` de l'hôte de processus, lecture «
+  reference-only » des profils) est en cours ; une tranche « outil
+  d'amorçage des données de développement » est ouverte : un jeu de
+  données reproductible reposé par les opérations du daemon, maintenu
+  avec les contrats, en lieu et place de toute migration.
+
+- **Deux tranches M2 intégrées au jalon** (`goal/g0003-m2@ee35080c`) :
+  `task/g0003-m2/probe-budgets@175af549` (25 commits ; identité du
+  profil de sonde, budgets et plafond ; deux revues « intégrer sous
+  conditions », conditions de branche levées et vérifiées par les deux
+  relecteurs ; garde « profil du probe changé » conservée) et
+  `task/g0003-m2/rendezvous-linux-port@5c22abe7` (REQ-CORE-001 :
+  candidat unique `/run/user/<uid>/unleash`, `failed_start` avec
+  remédiation avant toute création ; deux revues « intégrer sous
+  conditions » sans différer l'intégration). Gates complètes de la
+  composition sur le SHA exact, dans le banc commun : renderer ×5,
+  formatage, Clippy, campagne 954 réussites, 0 échec, 28 ignorés sur 160
+  sorties, rustdoc, cargo-deny, tous à 0
+  (`.claude/evidence/g0003-m2/compose-20261129/gates-m2comp/`).
+- **Conditions encore ouvertes avant de publier ces deux tranches sur
+  `dev`** : rendezvous — précision de dossier de la source (`68e99fbf`)
+  et cas `T-F001-001` décrits ; témoins indépendants de l'état réel de
+  `/run/user` et `/tmp` ; points ouverts au journal (fait ci-dessous
+  dans le journal M2) ; démarrage réel par défaut sur macOS ;
+  intermittence de `t_f011_005_real_daemon_commits_native_receipt_before
+  _causal_sequence_one` (un échec sur quatre au même SHA : préexistence
+  à établir). Le rédacteur a repris ces retours.
+- **Marqueur de conflit suivi dans l'index du dossier** (`896d64a0`) :
+  un `<<<<<<< HEAD` subsistait à la ligne 69 de `.claude/INDEX.md`
+  depuis la résolution du cherry-pick de l'ADR-23 (`fdbe343d`),
+  invisible pour `validate.py` ; trouvé par la revue indépendante du
+  dossier avant publication. La liste est régénérée par `index.py` ; la
+  publication sur `dev` et la fusion dans la lignée intégrée refusent
+  désormais un arbre qui contient un marqueur suivi (`no-conflict-
+  markers.sh`). RETEX-014.
+- **Deuxième plafond d'utilisation des sous-agents** (19:10 UTC) : huit
+  sous-agents arrêtés (réveil F003, port SEC-007-P/TERM-003-P, retours
+  rendezvous, réconciliation M3, retrait des chemins `legacy`, `unleash
+  dev seed`, revue M2-G, revue du dossier) ; tous repris dans leur
+  conversation à 19:20 UTC, travaux et worktrees conservés.
+
+- **Deuxième publication sur `dev`** (21:04 UTC) : `dev@433df539` →
+  `dev@425142c1` par fast-forward, poussée sans force, SHA relu sur
+  `origin` ; la garde « marqueur de conflit suivi » a passé. Apporte :
+  le dossier aligné sur le régime du schéma courant (ADR-23 et sa
+  précision du 29 novembre, `REQ-PERSIST-005`, `T-F002-005`,
+  `AC-F002-005`, protocole de goal), la décision de Louis dans
+  `AGENTS.md` §7, le RETEX-014 et un `validate.py` qui voit les
+  marqueurs de conflit.
+- **Gates sur le SHA publié** (`425142c1`, banc commun, un invité) :
+  renderer ×5 = 0 ; formatage = 0 ; Clippy du workspace = 0 ; campagne
+  936 réussites, 0 échec, 28 ignorés sur 158 sorties ; rustdoc = 0 ;
+  `cargo deny check` = 0.
+  `.claude/evidence/g0000-v1/integration-20261129/gates-m2dev8/`.
+- **CI hébergée** : exécution `46310157003` sur `dev@425142c1` ; jobs en
+  succès : 5 sur 5 — . `.claude/evidence/g0000-v1/integration-
+  20261129/publish/ci-46310157003.txt`.
+- **Revue indépendante du dossier** (`dossier-
+  schema-20261129/reviews/review-spec-devil.md`) : « intégrer sous
+  conditions ». Conditions traitées avant publication (`8806915c`,
+  `425142c1`) : écart « sans témoin » d'`AC-F002-005` rendu ; clause «
+  versions de payload explicites » rétablie ; outil d'amorçage à
+  l'obligatif, rattaché à la tranche `unleash dev seed` ; portée unique
+  (aucune migration de base avant la V1) et limite des contrats
+  versionnés dans les trois textes ; « doivent couvrir » ; décision
+  consignée sur le guide de migration retiré ; marqueur de conflit de
+  l'index retiré et validateur corrigé. Recommandations ouvertes : R1
+  (porter la précision de l'ADR-23 sur M3 à la fusion), R3 (renommer
+  `t_f002_005_settings_metadata_does_not_grant_model_authority`), R5
+  (compléter `EV-F002-005`), R7 (définir « base vide »).
+- **Tâches ouvertes par la revue** : témoins `AC-F002-005` (catalogue
+  partiel, base versionnée autrement, refus observé depuis le daemon, le
+  CLI et le client) ; outil d'amorçage `unleash dev seed` (tranche en
+  cours).
+- (REQ-MODEL-015, REQ-MODEL-006). Le dossier exige un placement
+- `approved_remote` ; `PlacementMethod` ne connaît que
+- `ManagedProcessNoEgress` : une sonde distante tarifiée se prépare mais
+- n'est jamais placée. Lacune de développement, pas question de contrat
+- (revues de la tranche « identité du profil de sonde, budgets et
+- plafond »).
+
+- **Décision de ROOT sur les deux formes de message** (revue Standards,
+- constat 5) : les champs optionnels de l'hôte de processus dont
+- l'absence signifie l'ancien comportement (`crates/unleash-process-
+- host/src/manifest.rs`, `a465410d`) et la lecture « reference-only »
+- des profils sans identité configurée (`crates/unleash-
+- store/src/provider_profiles.rs`) sont des chemins de compatibilité que
+- le régime de la V1 publiable n'admet pas : tranche de suppression
+- ouverte, test d'abord ; jusqu'à sa remise, ces occurrences ne sont pas
+- justifiées au dossier.
 - **Intégration `dev` ← M2** : fusion de `goal/g0003-m2@c2d11076`
   résolue sur `task/g0000-v1/integrate-m2@d6d897a0`. Douze conflits :
   état de gouvernance, rapport M1 et `anchor.rs` côté `dev` (les deux

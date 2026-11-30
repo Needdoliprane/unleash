@@ -1,5 +1,7 @@
 # Spike 1 M0 — Persistance SQLite (`unleash-store`)
 
+> Rapport historique du 17 novembre 2026. Il décrit la chaîne de migrations de l’époque, retirée depuis : le schéma courant est créé en bloc ([ADR-23](../../.claude/architecture/adr/ADR-23-current-database-schema.md)).
+
 Date : 2026-11-17  
 Branche / worktree : `task/g0001-m0/t04` (`crates/unleash-store`, exemple `spike_sqlite`)  
 Exigences couvertes : `REQ-PERSIST-001` à `REQ-PERSIST-010`, jalon M0 (`T6`).
