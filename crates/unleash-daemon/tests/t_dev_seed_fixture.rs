@@ -993,7 +993,10 @@ fn platform_roots_are_refused(failures: &mut Vec<String>) {
     let alias_parent = unleash_testkit::local_test_dir("dev-seed-alias").unwrap();
     let dir_alias = alias_parent.path().join("sandbox-link");
     std::os::unix::fs::symlink(sandbox.directory.path(), &dir_alias).unwrap();
-    let relative_data = paths.data_dir.strip_prefix(sandbox.directory.path()).unwrap();
+    let relative_data = paths
+        .data_dir
+        .strip_prefix(sandbox.directory.path())
+        .unwrap();
     let cases = [
         (
             "ancêtre de la base par défaut",
@@ -1010,8 +1013,16 @@ fn platform_roots_are_refused(failures: &mut Vec<String>) {
             dir_alias.join(relative_data),
             "plateforme",
         ),
-        ("répertoire de configuration", paths.config_dir.clone(), "plateforme"),
-        ("répertoire des journaux", paths.logs_dir.clone(), "plateforme"),
+        (
+            "répertoire de configuration",
+            paths.config_dir.clone(),
+            "plateforme",
+        ),
+        (
+            "répertoire des journaux",
+            paths.logs_dir.clone(),
+            "plateforme",
+        ),
         (
             "descendant des répertoires de caches",
             paths.cache_dir.join("dev"),
