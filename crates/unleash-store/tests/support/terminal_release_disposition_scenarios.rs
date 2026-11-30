@@ -52,14 +52,8 @@ fn launch_ready_terminal(
         .unwrap();
     let resolved = read(store, terminal_number);
     clock.set_utc_ms(105);
-    let (launch, launch_phase) = launch_observation_state_fixture(
-        store,
-        &resolved,
-        launch_dispatch,
-        101,
-        103,
-        false,
-    );
+    let (launch, launch_phase) =
+        launch_observation_state_fixture(store, &resolved, launch_dispatch, 101, 103, false);
     store
         .commit_terminal_launch_observation(launch, launch_phase)
         .unwrap();
@@ -119,11 +113,12 @@ fn prepare_unknown_release(
     };
     let control_revision = store
         .read_snapshot(|conn, _| {
-            Ok(Revision::new(conn.query_row(
+            let rev: i64 = conn.query_row(
                 "SELECT control_revision FROM terminal_sessions",
                 [],
-                |row| row.get::<_, u64>(0),
-            )?))
+                |row| row.get(0),
+            )?;
+            Ok(Revision::new(u64::try_from(rev).unwrap()))
         })
         .unwrap();
     let source_command = CommandId::from_u128(terminal_number + 100);
@@ -438,7 +433,10 @@ fn t_f011_010_dispose_rejects_mismatched_inputs_proof_and_idempotency_conflicts(
         dispose_envelope_for(&f, 0xf011_e228),
         Some(bogus),
     );
-    assert!(matches!(with_proof, Err(StoreError::InvalidArgument { .. })));
+    assert!(matches!(
+        with_proof,
+        Err(StoreError::InvalidArgument { .. })
+    ));
     assert_eq!(disposition_conserved_rows(&f.store), stable);
     assert_eq!(
         disposition_release_record(&f.store, &f.caller, f.source_command).state,
@@ -566,11 +564,7 @@ fn t_f011_010_dispose_handles_suspect_expired_lease_cutpoints_modes_and_snapshot
     }
 }
 
-fn seed_blocked_run_for_disposition(
-    f: &AttestedFixture,
-    run_id: RunId,
-    with_second_barrier: bool,
-) {
+fn seed_blocked_run_for_disposition(f: &AttestedFixture, run_id: RunId, with_second_barrier: bool) {
     let c = &f.unknown.context;
     let other_action = unleash_domain::ActionId::from_u128(0xf011_e451);
     let action_id = c.action_id.to_string();
@@ -702,11 +696,12 @@ fn prepare_retire_resolved_after_crash(terminal_number: u128) -> UnknownFixture 
     };
     let control_revision = store
         .read_snapshot(|conn, _| {
-            Ok(Revision::new(conn.query_row(
+            let rev: i64 = conn.query_row(
                 "SELECT control_revision FROM terminal_sessions",
                 [],
-                |row| row.get::<_, u64>(0),
-            )?))
+                |row| row.get(0),
+            )?;
+            Ok(Revision::new(u64::try_from(rev).unwrap()))
         })
         .unwrap();
     let source_command = CommandId::from_u128(terminal_number + 100);

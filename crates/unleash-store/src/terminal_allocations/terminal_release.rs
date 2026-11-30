@@ -382,7 +382,10 @@ pub(super) fn qualified_source(
         .query_row(
             "SELECT action_id FROM terminal_release_intents
              WHERE terminal_id=?1 AND lease_id=?2 AND state IN ('observed','disposed')",
-            params![allocation.context.terminal_id.to_string(), lease.to_string()],
+            params![
+                allocation.context.terminal_id.to_string(),
+                lease.to_string(),
+            ],
             |row| row.get(0),
         )
         .optional()?;

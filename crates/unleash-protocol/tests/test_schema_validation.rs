@@ -1252,9 +1252,8 @@ fn test_validate_reconcile_terminal_release_fixtures_and_disposition_event() {
     let command_schema = build_validator("ipc-command.schema.json");
     let event_schema = build_validator("event.schema.json");
 
-    let attestation_raw = include_str!(
-        "../../../.claude/examples/ipc-reconcile-terminal-release-attestation.json"
-    );
+    let attestation_raw =
+        include_str!("../../../.claude/examples/ipc-reconcile-terminal-release-attestation.json");
     let attestation_val: Value = serde_json::from_str(attestation_raw).unwrap();
     assert!(command_schema.is_valid(&attestation_val));
     let attestation_env: CommandEnvelope = from_json_str_strict(attestation_raw).unwrap();
@@ -1270,9 +1269,8 @@ fn test_validate_reconcile_terminal_release_fixtures_and_disposition_event() {
         attestation_val["payload"]
     );
 
-    let disposition_raw = include_str!(
-        "../../../.claude/examples/ipc-reconcile-terminal-release-disposition.json"
-    );
+    let disposition_raw =
+        include_str!("../../../.claude/examples/ipc-reconcile-terminal-release-disposition.json");
     let disposition_val: Value = serde_json::from_str(disposition_raw).unwrap();
     assert!(command_schema.is_valid(&disposition_val));
     let disposition_env: CommandEnvelope = from_json_str_strict(disposition_raw).unwrap();
@@ -1330,9 +1328,8 @@ fn test_validate_reconcile_terminal_release_fixtures_and_disposition_event() {
     missing_project["project_id"] = Value::Null;
     assert!(!command_schema.is_valid(&missing_project));
 
-    let event_raw = include_str!(
-        "../../../.claude/examples/event-terminal-release-disposition.json"
-    );
+    let event_raw =
+        include_str!("../../../.claude/examples/event-terminal-release-disposition.json");
     let event_val: Value = serde_json::from_str(event_raw).unwrap();
     assert!(event_schema.is_valid(&event_val));
     let event_env: EventEnvelope = from_json_str_strict(event_raw).unwrap();

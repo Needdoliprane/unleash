@@ -383,7 +383,8 @@ fn check_control_revision(
         return Err(hidden());
     };
     let current_revision = Revision::new(
-        u64::try_from(current_rev_i64).map_err(|_| contract("terminal control revision invalid"))?,
+        u64::try_from(current_rev_i64)
+            .map_err(|_| contract("terminal control revision invalid"))?,
     );
     if envelope.expected_revision != current_revision {
         return Err(StoreError::RevisionConflict {
@@ -562,13 +563,7 @@ fn verify_sealed_attestation(
             "disposition observation_object_hash differs from sealed attestation",
         ));
     }
-    verify_receipt_link(
-        tx,
-        caller,
-        target.history_target(),
-        &history_receipt,
-        &fact,
-    )?;
+    verify_receipt_link(tx, caller, target.history_target(), &history_receipt, &fact)?;
     Ok(fact)
 }
 
@@ -746,7 +741,7 @@ fn append_disposition_events(
         config,
         daemon,
         now,
-        DispositionEventSpec {
+        &DispositionEventSpec {
             aggregate_type: AggregateKind::Action,
             aggregate_id: c.action_id.as_uuid(),
             aggregate_revision: Revision::new(next_action_rev),
@@ -772,7 +767,7 @@ fn append_disposition_events(
         config,
         daemon,
         now,
-        DispositionEventSpec {
+        &DispositionEventSpec {
             aggregate_type: AggregateKind::TerminalControl,
             aggregate_id: c.terminal_id.as_uuid(),
             aggregate_revision: Revision::new(next_control_rev),
@@ -923,7 +918,7 @@ fn resolve_linked_blocked_run(
         config,
         daemon,
         now,
-        DispositionEventSpec {
+        &DispositionEventSpec {
             aggregate_type: AggregateKind::WorkflowRun,
             aggregate_id: run_id.as_uuid(),
             aggregate_revision: Revision::new(next_rev_u64),
@@ -940,6 +935,7 @@ fn resolve_linked_blocked_run(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
 enum DispositionCausation<'a> {
     Command(ReceiptId),
     Event(&'a str),
@@ -964,7 +960,7 @@ fn insert_disposition_event<P: serde::Serialize>(
     config: &StoreConfig,
     daemon: &DaemonStateRow,
     now: TimestampMs,
-    spec: DispositionEventSpec<'_, P>,
+    spec: &DispositionEventSpec<'_, P>,
 ) -> Result<String, StoreError> {
     let event_id = config.id_generator.new_uuid().to_string();
     let payload_json = serde_json::to_string(spec.payload)?;

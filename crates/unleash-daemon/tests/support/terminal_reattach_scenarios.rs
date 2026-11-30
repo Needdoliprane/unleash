@@ -1148,7 +1148,10 @@ async fn t_f011_003_registered_acquisition_after_real_daemon_crash_reuses_the_sa
     assert!(after.daemon_epoch > before.daemon_epoch);
     assert!(after.highest_fence > before.highest_fence);
     let host_after = fixture.host_registration(&after).await;
-    assert!(host_after == host_before, "same observed host OS incarnation");
+    assert!(
+        host_after == host_before,
+        "same observed host OS incarnation"
+    );
     let resources_after = terminal_recovery_resources(&fixture, &after).await;
     assert_retained_recovery_resources(&resources_before, &resources_after);
     assert_closed_old_controller(&before, &after, &old_secret, &mut old_channel);

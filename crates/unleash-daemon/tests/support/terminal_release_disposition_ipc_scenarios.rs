@@ -410,20 +410,23 @@ async fn t_f011_010_reconcile_dispose_terminal_release_ipc() {
         .send_command(&dispose)
         .await
         .expect("sealed release attestation must dispose cleanly over IPC");
-    let expected_rev = Revision::new(lost.acquired.control_revision.as_u64() + 1);
-    let expected_ref = format!(
+    let next_revision = Revision::new(lost.acquired.control_revision.as_u64() + 1);
+    let disposition_ref = format!(
         "terminal-release-disposition:{}:{}",
         target.action_id, target.dispatch_id
     );
     assert_eq!(disp_receipt.state, ReceiptState::Completed);
-    assert_eq!(disp_receipt.new_revision, expected_rev);
+    assert_eq!(disp_receipt.new_revision, next_revision);
     assert_eq!(
         disp_receipt.result_ref.as_deref(),
-        Some(expected_ref.as_str())
+        Some(disposition_ref.as_str())
     );
 
     assert_eq!(
-        (count(&lost.harness.paths), release_count(&lost.harness.paths)),
+        (
+            count(&lost.harness.paths),
+            release_count(&lost.harness.paths)
+        ),
         (handshakes_before, 1)
     );
     let fixture = &lost.harness.fixture;
@@ -432,7 +435,7 @@ async fn t_f011_010_reconcile_dispose_terminal_release_ipc() {
     assert_disposed_ledger_and_events(&lost, &history_receipt, &disp_receipt, &obs_hash);
     assert!(fresh_pty_output(&lost.native, lost.output).await > lost.output);
     lost.old.assert_revoked();
-    old_commands_refused(&mut lost.harness.fixture, &lost.acquired, expected_rev).await;
+    old_commands_refused(&mut lost.harness.fixture, &lost.acquired, next_revision).await;
 
     assert_post_disposition_queries_and_replay(
         &mut lost,
@@ -443,6 +446,6 @@ async fn t_f011_010_reconcile_dispose_terminal_release_ipc() {
         &history_resp.result,
     )
     .await;
-    assert_reacquisition_after_disposition(&mut lost, expected_rev).await;
+    assert_reacquisition_after_disposition(&mut lost, next_revision).await;
     drain(&mut lost.harness.fixture).await;
 }

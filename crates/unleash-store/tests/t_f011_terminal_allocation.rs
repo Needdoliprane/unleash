@@ -1641,8 +1641,7 @@ fn t_f011_010_dispose_sealed_release_uses_exact_fact_without_native_dispatch() {
     };
     use unleash_domain::{ActionState, CommandId, TimestampMs};
 
-    let (store, _config, clock, preparation, _directory) =
-        fixture(Arc::new(NoopCutpointObserver));
+    let (store, _config, clock, preparation, _directory) = fixture(Arc::new(NoopCutpointObserver));
     let terminal_number = 0xf011_d001;
     store
         .commit_command(request(&store, preparation, terminal_number))
@@ -1655,14 +1654,8 @@ fn t_f011_010_dispose_sealed_release_uses_exact_fact_without_native_dispatch() {
         .unwrap();
     let resolved = read(&store, terminal_number);
     clock.set_utc_ms(105);
-    let (launch, launch_phase) = launch_observation_state_fixture(
-        &store,
-        &resolved,
-        launch_dispatch,
-        101,
-        103,
-        false,
-    );
+    let (launch, launch_phase) =
+        launch_observation_state_fixture(&store, &resolved, launch_dispatch, 101, 103, false);
     store
         .commit_terminal_launch_observation(launch, launch_phase)
         .unwrap();
@@ -1673,11 +1666,12 @@ fn t_f011_010_dispose_sealed_release_uses_exact_fact_without_native_dispatch() {
     };
     let control_revision = store
         .read_snapshot(|conn, _| {
-            Ok(Revision::new(conn.query_row(
+            let rev: i64 = conn.query_row(
                 "SELECT control_revision FROM terminal_sessions",
                 [],
-                |row| row.get::<_, u64>(0),
-            )?))
+                |row| row.get(0),
+            )?;
+            Ok(Revision::new(u64::try_from(rev).unwrap()))
         })
         .unwrap();
     let source_command = CommandId::from_u128(0xf011_d101);
@@ -1897,9 +1891,13 @@ fn t_f011_010_dispose_sealed_release_uses_exact_fact_without_native_dispatch() {
     let expected_revision = Revision::new(c.control_revision.as_u64() + 1);
     assert_eq!(receipt.state, ReceiptState::Completed);
     assert_eq!(receipt.new_revision, expected_revision);
+    let disposition_ref = format!(
+        "terminal-release-disposition:{}:{source_dispatch}",
+        c.action_id
+    );
     assert_eq!(
         receipt.result_ref.as_deref(),
-        Some(format!("terminal-release-disposition:{}:{source_dispatch}", c.action_id).as_str())
+        Some(disposition_ref.as_str())
     );
     let disposed = disposition_release_record(&store, &caller, source_command);
     assert_eq!(disposed.state, TerminalReleaseState::Disposed);
@@ -1938,9 +1936,26 @@ fn t_f011_010_dispose_sealed_release_uses_exact_fact_without_native_dispatch() {
             )?;
             assert_eq!(control, revision);
             let event = conn.query_row(
-                "SELECT event_id,causation_kind,causation_id,payload_json FROM events WHERE stream_id=?1 AND sequence=?2 AND event_type='TerminalReleaseDispositionRecorded' AND aggregate_type='terminal_control' AND aggregate_id=?3 AND aggregate_revision=?4 AND command_id=?5",
-                rusqlite::params![cursor.stream_id.to_string(), i64::try_from(cursor.sequence.as_u64()).unwrap(), terminal, revision, command],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?)),
+                "SELECT event_id,causation_kind,causation_id,payload_json FROM events
+                 WHERE stream_id=?1 AND sequence=?2
+                   AND event_type='TerminalReleaseDispositionRecorded'
+                   AND aggregate_type='terminal_control' AND aggregate_id=?3
+                   AND aggregate_revision=?4 AND command_id=?5",
+                rusqlite::params![
+                    cursor.stream_id.to_string(),
+                    i64::try_from(cursor.sequence.as_u64()).unwrap(),
+                    terminal,
+                    revision,
+                    command,
+                ],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                },
             )?;
             let link: Option<String> = conn.query_row(
                 "SELECT disposition_event_id FROM terminal_release_intents WHERE action_id=?1",
