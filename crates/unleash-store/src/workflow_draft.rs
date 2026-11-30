@@ -103,12 +103,10 @@ pub(crate) struct NewWorkflowDraft<'a> {
 pub(crate) fn insert_tx(
     tx: &Transaction<'_>,
     now_ms: TimestampMs,
-    schema_version: i64,
     draft: &NewWorkflowDraft<'_>,
 ) -> Result<Revision, StoreError> {
     ensure_creatable(
         tx,
-        schema_version,
         draft.draft_id,
         draft.project_id,
         draft.expected_revision,
@@ -192,20 +190,18 @@ pub(crate) fn save_tx(
 
 fn ensure_creatable(
     tx: &Transaction<'_>,
-    schema_version: i64,
     draft: DraftId,
     project: ProjectId,
     expected_revision: Revision,
     command_id: CommandId,
 ) -> Result<(), StoreError> {
     crate::commands::ensure_creation_rev(expected_revision, command_id)?;
-    let sql = if schema_version >= derived::SCHEMA_VERSION {
+    let exists: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM workflow_drafts WHERE draft_id=?1)
-             OR EXISTS(SELECT 1 FROM workflow_version_drafts WHERE draft_id=?1)"
-    } else {
-        "SELECT EXISTS(SELECT 1 FROM workflow_drafts WHERE draft_id=?1)"
-    };
-    let exists: bool = tx.query_row(sql, [draft.to_string()], |row| row.get(0))?;
+             OR EXISTS(SELECT 1 FROM workflow_version_drafts WHERE draft_id=?1)",
+        [draft.to_string()],
+        |row| row.get(0),
+    )?;
     if exists {
         return Err(StoreError::RevisionConflict {
             current_revision: Revision::new(1),

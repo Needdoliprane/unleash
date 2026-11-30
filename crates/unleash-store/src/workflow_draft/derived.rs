@@ -10,15 +10,11 @@ use unleash_protocol::{
 };
 
 use super::{CREATE, ensure_creatable, inconsistent_draft, require_project_access};
-use crate::commands::{
-    AggregateKind, CommandMutation, CommitCommandRequest, CommitOutcome, DaemonStateRow,
-    read_daemon_state_conn,
-};
+use crate::commands::{AggregateKind, CommandMutation, CommitCommandRequest, CommitOutcome};
 use crate::objects::read_verified_object_bytes_conn;
 use crate::workflow_run_plan::{parse_hash, require_reference, verify_workflow_version_identity};
 use crate::{CallerAuthority, SnapshotProjection, StoreConfig, StoreError, UnleashStore};
 
-pub(super) const SCHEMA_VERSION: i64 = 25;
 const OWNER_KIND: &str = AggregateKind::WorkflowDraft.as_str();
 const TEXT_FIELD: &str = "text_hash";
 
@@ -166,13 +162,9 @@ impl Publication {
 
 fn resolve_publication(
     conn: &Connection,
-    schema_version: i64,
     digest: Sha256Digest,
     allowed_projects: Option<&HashSet<ProjectId>>,
 ) -> Result<Publication, StoreError> {
-    if schema_version < SCHEMA_VERSION {
-        return Err(hidden_publication());
-    }
     let mut statement = conn.prepare(
         "SELECT v.workflow_version_id,v.publication_project_id,v.visibility='revoked'
          FROM workflow_versions v
@@ -226,13 +218,7 @@ pub(crate) fn verify_published(
         digest,
     } = &prepared.source;
     store.read_snapshot(|conn, _| {
-        let daemon = read_daemon_state_conn(conn)?;
-        let publication = resolve_publication(
-            conn,
-            daemon.schema_version,
-            *digest,
-            prepared.allowed_projects.as_ref(),
-        )?;
+        let publication = resolve_publication(conn, *digest, prepared.allowed_projects.as_ref())?;
         verify_workflow_version_identity(conn, store.config(), id, *version, *digest)
             .map_err(hide_unavailable_publication)?;
         publication.require_reusable()
@@ -241,12 +227,12 @@ pub(crate) fn verify_published(
 
 pub(crate) fn commit_tx(
     tx: &Transaction<'_>,
-    context: (&StoreConfig, &DaemonStateRow, TimestampMs),
+    context: (&StoreConfig, TimestampMs),
     envelope: &CommandEnvelope,
     actor: &ActorId,
     prepared: &PreparedDerivedWorkflowDraft,
 ) -> Result<Revision, StoreError> {
-    let (config, daemon, now) = context;
+    let (config, now) = context;
     let CreateRunSource::WorkflowVersion {
         id,
         version,
@@ -254,7 +240,6 @@ pub(crate) fn commit_tx(
     } = &prepared.source;
     ensure_creatable(
         tx,
-        daemon.schema_version,
         prepared.draft,
         prepared.project,
         envelope.expected_revision,
@@ -262,12 +247,7 @@ pub(crate) fn commit_tx(
     )?;
     // The preflight verified the content identity. Recheck the publication, its status
     // and its live reference under the writer before taking a separate reference.
-    let publication = resolve_publication(
-        tx,
-        daemon.schema_version,
-        *digest,
-        prepared.allowed_projects.as_ref(),
-    )?;
+    let publication = resolve_publication(tx, *digest, prepared.allowed_projects.as_ref())?;
     publication.require_reusable()?;
     let draft_id = prepared.draft.to_string();
     let hash = digest.to_string();
@@ -308,11 +288,6 @@ fn read_draft(
     draft: DraftId,
     project: ProjectId,
 ) -> Result<DerivedWorkflowDraftProjection, StoreError> {
-    let missing =
-        || StoreError::NotFound("Brouillon introuvable dans le projet demandé".to_owned());
-    if read_daemon_state_conn(conn)?.schema_version < SCHEMA_VERSION {
-        return Err(missing());
-    }
     let draft_key = draft.to_string();
     let (id, version, hash, revision): (String, u32, String, i64) = conn
         .query_row(
@@ -322,7 +297,7 @@ fn read_draft(
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()?
-        .ok_or_else(missing)?;
+        .ok_or_else(super::draft_not_found)?;
     let digest = parse_hash(&hash)?;
     require_reference(conn, OWNER_KIND, &draft_key, TEXT_FIELD, digest)?;
     let bytes = read_verified_object_bytes_conn(conn, config, digest)?;

@@ -1075,8 +1075,6 @@ impl EntrySkillContract {
 struct EntrySkill {
     #[serde(default, deserialize_with = "present_contract_reference")]
     contract: Option<SkillContractReference>,
-    #[serde(default, deserialize_with = "present_contract_reference")]
-    contract_profile: Option<VersionRef>,
 }
 
 #[derive(Deserialize)]
@@ -1100,30 +1098,29 @@ where
 }
 
 impl EntrySkill {
+    fn parse(document: &Value) -> Result<Self, StoreError> {
+        // REQ-SKILL-005 / ADR-23 : un skill ne porte que `contract`, jamais `contract_profile`.
+        if document.get("contract_profile").is_some() {
+            return Err(invalid("entry skill does not support contract_profile"));
+        }
+        Self::deserialize(document).map_err(|error| ProtocolError::Json(error).into())
+    }
+
     fn retained_contract<'a>(
         self,
         conn: &Connection,
         contracts: &'a [RegistryVersion],
     ) -> Result<&'a RegistryVersion, StoreError> {
-        let Some(contract) = self.contract else {
-            let profile = self
-                .contract_profile
-                .ok_or_else(|| invalid("missing entry skill contract reference"))?;
-            return retained_entry_contract(conn, contracts, &profile);
-        };
+        let contract = self
+            .contract
+            .ok_or_else(|| invalid("missing entry skill contract reference"))?;
         // The role's retained versions provide the scope of a canonical reference.
         let requested = VersionRef {
             id: contract.contract_id,
             version: contract.version,
             scope: None,
         };
-        let selected = retained_entry_contract(conn, contracts, &requested)?;
-        if let Some(profile) = self.contract_profile
-            && retained_entry_contract(conn, contracts, &profile)? != selected
-        {
-            return Err(invalid("entry skill contract references are inconsistent"));
-        }
-        Ok(selected)
+        retained_entry_contract(conn, contracts, &requested)
     }
 }
 
@@ -1257,7 +1254,7 @@ impl RunPlan {
         if document.get("native_executor").is_none() {
             EntrySkillContract::parse(&document)?;
         }
-        let skill = EntrySkill::deserialize(&document).map_err(ProtocolError::Json)?;
+        let skill = EntrySkill::parse(&document)?;
         let contract = skill.retained_contract(conn, contracts)?;
         let contract_verdict =
             evaluate_entry_contract(read, task, (&document, entry_skill, contract), evaluate)?;
@@ -1468,7 +1465,9 @@ pub(crate) fn invalid(message: &str) -> StoreError {
 
 #[cfg(test)]
 mod tests {
-    use super::{EntrySkillContract, definition_model_policy, require_agent_task_allowed};
+    use super::{
+        EntrySkill, EntrySkillContract, definition_model_policy, require_agent_task_allowed,
+    };
     use crate::StoreError;
     use serde_json::{Value, json};
     use unleash_domain::ModelPolicy;
@@ -1482,6 +1481,7 @@ mod tests {
         let reference = EntrySkillContract::parse(&canonical).unwrap();
         assert_eq!(reference.contract_id, "contract.repository.patch");
         assert_eq!(reference.version, 1);
+        assert!(EntrySkill::parse(&canonical).is_ok());
 
         let mut historical = canonical.as_object().unwrap().clone();
         historical.remove("contract");
@@ -1489,12 +1489,43 @@ mod tests {
             "contract_profile".to_owned(),
             json!({"id":"contract.repository.patch","version":1}),
         );
-        assert!(EntrySkillContract::parse(&Value::Object(historical.clone())).is_err());
+        let only_profile = Value::Object(historical.clone());
+        assert!(EntrySkillContract::parse(&only_profile).is_err());
+        assert!(matches!(
+            EntrySkill::parse(&only_profile),
+            Err(StoreError::InvalidArgument { .. })
+        ));
         historical.insert(
             "contract".to_owned(),
             canonical.get("contract").unwrap().clone(),
         );
-        assert!(EntrySkillContract::parse(&Value::Object(historical)).is_err());
+        let both = Value::Object(historical);
+        assert!(EntrySkillContract::parse(&both).is_err());
+        assert!(matches!(
+            EntrySkill::parse(&both),
+            Err(StoreError::InvalidArgument { .. })
+        ));
+
+        // Un skill natif v2 refuse aussi `contract_profile` (seul, accompagné ou nul).
+        let native: Value = serde_json::from_str(include_str!(
+            "../../../.claude/examples/native-json-sha256-skill.json"
+        ))
+        .unwrap();
+        assert!(EntrySkill::parse(&native).is_ok());
+        let profile_ref = json!({"id": "contract.publication", "version": 2});
+        for extra in [profile_ref, Value::Null] {
+            let mut with_profile = native.as_object().unwrap().clone();
+            with_profile.insert("contract_profile".to_owned(), extra);
+            assert!(matches!(
+                EntrySkill::parse(&Value::Object(with_profile.clone())),
+                Err(StoreError::InvalidArgument { .. })
+            ));
+            with_profile.remove("contract");
+            assert!(matches!(
+                EntrySkill::parse(&Value::Object(with_profile)),
+                Err(StoreError::InvalidArgument { .. })
+            ));
+        }
     }
 
     #[test]

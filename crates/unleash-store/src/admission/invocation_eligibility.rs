@@ -951,7 +951,6 @@ fn skill_and_contract_are_local(
             "acl",
             "evaluation_policy",
             "contract",
-            "contract_profile",
             "provenance",
         ],
     ) || !is_supported_skill_format(skill)
@@ -964,9 +963,6 @@ fn skill_and_contract_are_local(
         || skill.get("acl") != Some(&json!({"read_scopes":["project"],"requested_grants":[]}))
         || skill.get("evaluation_policy")
             != Some(&json!({"required_checks":["schema"],"judge_policy":"none"}))
-        || skill.get("contract_profile").is_some_and(|legacy| {
-            executor.is_some() || VersionRef::deserialize(legacy).ok().as_ref() != Some(reference)
-        })
     {
         return Ok(false);
     }
@@ -1715,9 +1711,13 @@ impl VerifiedAssignment {
 
 #[cfg(test)]
 mod tests {
-    use super::schema_rule_pins_match;
+    use super::{
+        RegistryPin, RegistryScope, RegistryVersion, VersionRef, schema_rule_pins_match,
+        skill_and_contract_are_local,
+    };
     use crate::StoreError;
     use serde_json::{Value, json};
+    use unleash_domain::Sha256Digest;
     use unleash_protocol::canonical_sha256;
 
     fn rule(id: &str, phase: &str, target: &str, severity: &str) -> Value {
@@ -1767,6 +1767,60 @@ mod tests {
             &[input_pin.clone(), input_pin],
             true
         )?);
+        Ok(())
+    }
+
+    #[test]
+    fn t_f005_001_rejects_contract_profile_on_entry_skill() -> Result<(), StoreError> {
+        let skill: Value = serde_json::from_str(include_str!(
+            "../../../../.claude/examples/native-json-sha256-skill.json"
+        ))
+        .unwrap();
+        let scope = RegistryScope {
+            kind: "project".to_owned(),
+            owner_id: Some("00000000-0000-0000-0000-000000006901".to_owned()),
+        };
+        let reference = VersionRef {
+            id: "contract.publication".to_owned(),
+            version: 2,
+            scope: Some(scope.clone()),
+        };
+        let entry = RegistryPin {
+            entry_id: "skill.publication".to_owned(),
+            version: 2,
+            publication: RegistryVersion {
+                id: "publication-skill-v2".to_owned(),
+                content_hash: Sha256Digest::from_bytes(b"fixture-skill"),
+                scope,
+            },
+        };
+        let profile = json!({
+            "schema_version": "unleash.contract-profile.v1",
+            "profile_id": "contract.publication",
+            "version": 2,
+            "canonicalization": "RFC8785",
+            "allowed_extension_validators": [],
+            "input_schema_sha256": canonical_sha256(skill.get("input_schema").unwrap())?.hex(),
+            "output_schema_sha256": canonical_sha256(skill.get("output_schema").unwrap())?.hex(),
+            "required_rules": [pin(skill.pointer("/contract/rules/0").unwrap())?],
+            "execution_versions": {
+                "compiler": {"id": "workflow-compiler", "version": 1},
+                "evaluator": {"id": "contract-evaluator", "version": 1},
+                "validator_catalog": {"id": "validator-catalog", "version": 2},
+            },
+        });
+        let valid = skill_and_contract_are_local(&skill, &entry, &profile, &reference)?;
+        assert!(valid);
+        let profile_ref = json!({"id": "contract.publication", "version": 2});
+        for rejected in [profile_ref, Value::Null] {
+            let mut altered = skill.clone();
+            altered
+                .as_object_mut()
+                .unwrap()
+                .insert("contract_profile".to_owned(), rejected);
+            let accepted = skill_and_contract_are_local(&altered, &entry, &profile, &reference)?;
+            assert!(!accepted);
+        }
         Ok(())
     }
 }

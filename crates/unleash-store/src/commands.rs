@@ -2254,7 +2254,6 @@ fn apply_command_mutation(
         } => crate::workflow_draft::insert_tx(
             tx,
             now_ms,
-            daemon.schema_version,
             &crate::workflow_draft::NewWorkflowDraft {
                 draft_id: *draft_id,
                 project_id: *project_id,
@@ -2267,7 +2266,7 @@ fn apply_command_mutation(
         CommandMutation::CreateWorkflowDraftFromVersion(draft) => {
             crate::workflow_draft::derived::commit_tx(
                 tx,
-                (config, daemon, now_ms),
+                (config, now_ms),
                 envelope,
                 actor_id,
                 draft,

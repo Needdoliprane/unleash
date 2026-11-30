@@ -943,11 +943,9 @@ fn t_f005_001_worker_claim_keeps_a_prepared_port_assignment() {
     );
     let queued = store.execution_admission_snapshot(pool).unwrap();
     assert_eq!(queued.pool.current_occupation, 0);
-    assert!(
-        queued.queued.iter().any(|candidate| {
-            candidate.unit == unit && candidate.eligibility_evidence == Some(observed)
-        })
-    );
+    assert!(queued.queued.iter().any(|candidate| {
+        candidate.unit == unit && candidate.eligibility_evidence == Some(observed)
+    }));
     assert_unattested_observation_never_admits(store, unit);
 
     let synthetic = record_synthetic_observation(&fixture, invocation);

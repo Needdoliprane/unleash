@@ -104,6 +104,7 @@ jobs:
           cargo build --workspace --all-features --bin unleash --bin unleash-process-host --bin unleash-agent-worker
           cargo test --workspace --all-features --no-fail-fast -- --ignored \
             --skip live_ \
+            --skip t_f002_mysql_ \
             --skip ::nominal_generation_listener_fixture \
             --skip ::ollama_fixture_child \
             --skip ::terminal_c5_daemon_fixture \

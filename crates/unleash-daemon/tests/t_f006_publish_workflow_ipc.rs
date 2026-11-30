@@ -908,7 +908,6 @@ fn fixture_contract_profile(
 #[derive(Clone, Copy)]
 enum FixtureSkillContract {
     Embedded,
-    LegacyProfile,
     NativeJsonSha256(u64),
     NativeInputAndOutput,
 }
@@ -918,7 +917,7 @@ impl FixtureSkillContract {
         match self {
             Self::NativeJsonSha256(version) => Some(version),
             Self::NativeInputAndOutput => Some(1),
-            Self::Embedded | Self::LegacyProfile => None,
+            Self::Embedded => None,
         }
     }
 }
@@ -1044,10 +1043,6 @@ fn publish_contract_fixture(
     });
     let (input, output, contract, profile) =
         fixture_contract_profile(contract_version, entry_contract);
-    let (contract_field, descriptor) = match entry_contract {
-        FixtureSkillContract::LegacyProfile => ("contract_profile", contract_ref),
-        _ => ("contract", contract),
-    };
     let mut skill = json!({
         "schema_version": "unleash.skill.v1",
         "skill_id": "skill.publication",
@@ -1055,7 +1050,7 @@ fn publish_contract_fixture(
         "scope": project,
         "input_schema": input,
         "output_schema": output,
-        (contract_field): descriptor,
+        "contract": contract,
         "requested_capabilities": [],
         "tools": [],
         "resources": [],
@@ -3184,7 +3179,7 @@ fn t_f006_009_refuses_publication_without_the_role_contract_in_the_catalogue() {
     let store = &fixture.store;
     let (draft_digest, normalized) = seed_contract_draft(store, &actor);
     let (role, skill, _) =
-        publish_contract_fixture(&fixture, &actor, FixtureSkillContract::LegacyProfile, 2);
+        publish_contract_fixture(&fixture, &actor, FixtureSkillContract::Embedded, 2);
     let manifest = publication_catalogue(&[role, skill]);
     let report = contract_fixture_report(draft_digest, &normalized, &manifest);
     record_report_fixture(store, &actor, 0x6931, &report, manifest, &normalized);

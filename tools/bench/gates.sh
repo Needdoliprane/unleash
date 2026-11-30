@@ -82,12 +82,14 @@ summary() {
 #   seule, et le gate ne rougit que si elle échoue.
 # - `live_` : préfixe du nom de tout test payant (règle de test), qu'aucun autre test ne porte.
 #   Aucun test payant ne démarre ici.
+# - `t_f002_mysql_` : tests d'intégration MySQL 8.4 TLS qui exigent une instance MySQL jetable
+#   dédiée, hors du banc de binaires de fixture.
 # Une passe verte sans aucun test exécuté est refusée ($step_ran_tests).
 # Les tests propres à macOS (module `provider_service_evaluation::tests`, fixtures TCP
 # de `unleash-platform`) ne sont pas compilés sous Linux : ils tournent sur le runner macOS de la CI.
 # La portée `fixture` suppose le renderer installé et construit (le crate de la GUI l'exige).
 fixture_bins="--bin unleash --bin unleash-process-host --bin unleash-agent-worker"
-fixture_skips="--skip live_ --skip ::nominal_generation_listener_fixture --skip ::ollama_fixture_child --skip ::terminal_c5_daemon_fixture --skip ::terminal_c5_worker_fixture --skip ::cli_input_worker --skip ::terminal_log_rotation_worker --skip ::terminal_worker_entrypoint --skip ::terminal_renewal_daemon_fixture --skip ::native_host_fixture --skip ::daemon_before_renewal_handshake --skip ::daemon_after_renewal_handshake --skip ::resize_worker --skip c5_eof_tracker_fixture --skip listener_fixture_child --skip connection_fixture_child"
+fixture_skips="--skip live_ --skip t_f002_mysql_ --skip ::nominal_generation_listener_fixture --skip ::ollama_fixture_child --skip ::terminal_c5_daemon_fixture --skip ::terminal_c5_worker_fixture --skip ::cli_input_worker --skip ::terminal_log_rotation_worker --skip ::terminal_worker_entrypoint --skip ::terminal_renewal_daemon_fixture --skip ::native_host_fixture --skip ::daemon_before_renewal_handshake --skip ::daemon_after_renewal_handshake --skip ::resize_worker --skip c5_eof_tracker_fixture --skip listener_fixture_child --skip connection_fixture_child"
 fixture_env="env -u UNLEASH_LIVE_TESTS UNLEASH_TEST_AGENT_WORKER_BIN=/cargo-target/debug/unleash-agent-worker UNLEASH_TEST_PROCESS_HOST_BIN=/cargo-target/debug/unleash-process-host UNLEASH_F012_CLI_BIN=/cargo-target/debug/unleash UNLEASH_TEST_CLI_BIN=/cargo-target/debug/unleash"
 
 case $scope in
