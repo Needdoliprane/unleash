@@ -329,7 +329,12 @@ async fn send(
     let receipt = tokio::time::timeout(DEADLINE, client.send_command(command))
         .await?
         .map_err(|e| format!("commande de fixture refusée : {e:?}"))?;
-    assert_eq!(receipt.state, ReceiptState::Accepted);
+    let expected = if command.command_type == "CreateProject" {
+        ReceiptState::Completed
+    } else {
+        ReceiptState::Accepted
+    };
+    assert_eq!(receipt.state, expected);
     Ok(())
 }
 
