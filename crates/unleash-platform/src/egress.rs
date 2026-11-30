@@ -1029,7 +1029,10 @@ async fn resolve_http_dial_addrs(
         }
         Err(code) => {
             state.record_event(method, target_url.as_str(), origin, false, code, None);
-            Err(forbidden_boxed(code, "Destination résolue bloquée par la garde SSRF"))
+            Err(forbidden_boxed(
+                code,
+                "Destination résolue bloquée par la garde SSRF",
+            ))
         }
     }
 }
@@ -1122,7 +1125,10 @@ async fn validate_connect_target(
         }
         Err(code) => {
             state.record_event(method, authority_str, &origin, false, code, None);
-            Err(forbidden_boxed(code, "Cible CONNECT bloquée par la garde SSRF"))
+            Err(forbidden_boxed(
+                code,
+                "Cible CONNECT bloquée par la garde SSRF",
+            ))
         }
     }
 }
@@ -1197,7 +1203,10 @@ fn check_connect_policy(
         state.policy.check_origin(&origin, state.model_policy)
     {
         state.record_event(method, authority_str, &origin, false, &reason, None);
-        return Err(forbidden_boxed(&reason, "Tunnel CONNECT hors mandat refusé"));
+        return Err(forbidden_boxed(
+            &reason,
+            "Tunnel CONNECT hors mandat refusé",
+        ));
     }
     Ok(origin)
 }

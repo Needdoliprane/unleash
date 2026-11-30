@@ -320,7 +320,7 @@ fn t_f017_linux_bwrap_plan_enforces_unshare_net_seccomp_and_proxy_bridge() {
     assert!(plan_x86.seccomp_filter.blocked_syscalls.contains(&"bpf"));
     assert!(plan_x86.seccomp_filter.blocked_syscalls.contains(&"mount"));
     let bpf_bytes = plan_x86.seccomp_filter.to_bpf_bytes();
-    assert!(!bpf_bytes.is_empty() && bpf_bytes.len() % 8 == 0);
+    assert!(!bpf_bytes.is_empty() && bpf_bytes.len().is_multiple_of(8));
     assert_ne!(
         plan_x86.seccomp_filter.digest,
         plan_arm.seccomp_filter.digest
@@ -360,6 +360,7 @@ fn t_f017_linux_bwrap_masks_claude_and_home_deterministically_without_symlinks()
     let cwd_dir = dir.path().join("repo_cwd");
     let cwd_claude = cwd_dir.join(".claude");
     fs::create_dir_all(&cwd_claude).unwrap();
+    fs::create_dir_all(&spec.profile_output_dir).unwrap();
 
     let plan_before = build_linux_bwrap_plan_with_context(
         "/bin/echo",
@@ -935,22 +936,8 @@ async fn t_f017_egress_proxy_connect_allows_mandate_and_denies_unlisted() {
     tokio::spawn(async move {
         let _ = conn.with_upgrades().await;
     });
-    let ok_connect = Request::builder()
-        .method("CONNECT")
-        .uri(echo_addr.to_string())
-        .header("host", echo_addr.to_string())
-        .body(Empty::<Bytes>::new())
-        .unwrap();
-    let resp = sender.send_request(ok_connect).await.unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let mut tunnel = TokioIo::new(hyper::upgrade::on(resp).await.unwrap());
-    tunnel.write_all(b"pong").await.unwrap();
-    let mut buf = [0_u8; 4];
-    tunnel.read_exact(&mut buf).await.unwrap();
-    assert_eq!(&buf, b"pong");
-    drop(tunnel);
 
-    // CONNECT avec Host discordant -> 403 host_uri_mismatch
+    // CONNECT avec Host discordant -> 403 host_uri_mismatch (avant upgrade)
     let bad_host_connect = Request::builder()
         .method("CONNECT")
         .uri(echo_addr.to_string())
@@ -977,6 +964,21 @@ async fn t_f017_egress_proxy_connect_allows_mandate_and_denies_unlisted() {
     let denied_resp = sender.send_request(denied_connect).await.unwrap();
     assert_eq!(denied_resp.status(), StatusCode::FORBIDDEN);
     let _ = denied_resp.into_body().collect().await;
+
+    let ok_connect = Request::builder()
+        .method("CONNECT")
+        .uri(echo_addr.to_string())
+        .header("host", echo_addr.to_string())
+        .body(Empty::<Bytes>::new())
+        .unwrap();
+    let resp = sender.send_request(ok_connect).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mut tunnel = TokioIo::new(hyper::upgrade::on(resp).await.unwrap());
+    tunnel.write_all(b"pong").await.unwrap();
+    let mut buf = [0_u8; 4];
+    tunnel.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"pong");
+    drop(tunnel);
     drop(sender);
 
     proxy.shutdown().await;
