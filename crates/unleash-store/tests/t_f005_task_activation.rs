@@ -26,8 +26,8 @@ use unleash_protocol::{MAX_FRAME_BYTES, ReceiptState, canonical_sha256, canonica
 use unleash_store::{
     AdmissionCommit, AdmissionDecision, AdmissionEligibilityObservation, AdmissionUnit,
     AdmissionUrgency, AggregateKind, CallerAuthority, CommandMutation, CommitCommandRequest,
-    CommitOutcome, ConfiguredProviderProfile, CutpointObserver, ExecutionPoolParams,
-    InitialContextPlan, PreparedAgentCreation, PreparedTaskAssignment,
+    CommitOutcome, ConfiguredProviderProfile, CutpointObserver, ExecutionAdmissionSnapshot,
+    ExecutionPoolParams, InitialContextPlan, PreparedAgentCreation, PreparedTaskAssignment,
     ProviderProfileConfiguration, ProviderProfilePreparation, StoreConfig, StoreCutpoint,
     StoreError, UnleashStore, WorkflowValidationRegistryScope, WriteCriticality,
 };
@@ -645,9 +645,26 @@ fn record_synthetic_observation(fixture: &Fixture, invocation: InvocationId) -> 
     evidence_id
 }
 
-/// Une observation d'éligibilité seule n'atteste pas les effets de l'affectation : la décision
-/// d'admission est refusée sans effet sur le pool ni sur le jeton.
-fn assert_synthetic_observation_never_admits(store: &UnleashStore, unit: AdmissionUnit) {
+/// Relit le document CAS d'une observation d'éligibilité publiée.
+fn read_observation_document(store: &UnleashStore, evidence: Uuid) -> Value {
+    let hash: Sha256Digest = store
+        .read_snapshot(|db, _| {
+            Ok(db.query_row(
+                "SELECT object_hash FROM evidence WHERE evidence_id=?1",
+                [evidence.to_string()],
+                |row| row.get::<_, String>(0),
+            )?)
+        })
+        .unwrap()
+        .parse()
+        .unwrap();
+    let bytes = store.read_verified_object_bytes(hash).unwrap();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+/// Une observation d'éligibilité sans inventaire d'effets attesté ne permet jamais l'admission :
+/// ni une décision directe ni un tour filtré ne modifient le pool ou le jeton.
+fn assert_unattested_observation_never_admits(store: &UnleashStore, unit: AdmissionUnit) {
     let pool = store.global_execution_pool_id().unwrap();
     let observed = store.execution_admission_snapshot(pool).unwrap();
     let project = observed
@@ -666,6 +683,21 @@ fn assert_synthetic_observation_never_admits(store: &UnleashStore, unit: Admissi
             })
         }),
         Err(StoreError::EvidenceUnavailable(_))
+    ));
+    let decide = move |snapshot: &ExecutionAdmissionSnapshot| {
+        let candidate = snapshot
+            .queued
+            .iter()
+            .find(|candidate| candidate.unit == unit)
+            .unwrap();
+        assert!(candidate.eligibility_evidence.is_none());
+        Ok((AdmissionDecision::Idle, ()))
+    };
+    let filtered = store.commit_execution_admission_with_report(pool, observed.token, decide);
+    assert!(matches!(
+        filtered,
+        Err(StoreError::EvidenceUnavailable(message))
+            if message == "no verified billable effect inventory for this assignment"
     ));
     let after = store.execution_admission_snapshot(pool).unwrap();
     assert_eq!(after.token, observed.token);
@@ -851,13 +883,14 @@ fn t_f005_001_resolves_the_committed_entry_skill_for_the_worker() {
     }
 }
 
-/// T-F005-001 — L'affectation préparée par le port existant est conservée jusqu'au claim du
-/// worker. Depuis la réconciliation du 29 novembre (REQ-AGENT-005), seuls les rôles locaux et
-/// fermés de niveau N ont un inventaire d'effets attesté : une affectation de niveau N+1 reste en
-/// file et n'est jamais admise, même sur une observation d'éligibilité synthétique.
+/// T-F005-001 — L'affectation préparée par le port interne est conservée jusqu'au claim du
+/// worker. Seuls les rôles locaux et fermés de niveau N ont un inventaire d'effets attesté
+/// (REQ-AGENT-005) : une affectation de niveau N+1 ne produit qu'une observation d'éligibilité
+/// sans inventaire d'effets et n'est jamais admise, ni sur cette observation ni sur une
+/// observation synthétique.
 #[test]
-fn t_f005_001_worker_claim_keeps_a_prepared_legacy_assignment() {
-    let directory = local_test_dir("f005-legacy-role-claim").unwrap();
+fn t_f005_001_worker_claim_keeps_a_prepared_port_assignment() {
+    let directory = local_test_dir("f005-prepared-port-role-claim").unwrap();
     let (fixture, _, skill_bytes, admission) =
         admit_prepared_port_entry_skill_task(StoreConfig::new(directory.path()), AgentLevel::N);
     let store = &fixture.store;
@@ -879,43 +912,56 @@ fn t_f005_001_worker_claim_keeps_a_prepared_legacy_assignment() {
     assert_eq!(after.active, before.active);
     fixture.store.shutdown().unwrap();
 
-    // Le rôle de niveau N+1 n'entre que par le port d'affectation préparée : son affectation
-    // héritée n'a pas d'inventaire attesté et ne rejoint jamais un claim de worker.
-    let directory = local_test_dir("f005-legacy-role-n1-claim").unwrap();
+    // Le rôle de niveau N+1 n'entre que par le port interne d'affectation préparée :
+    // l'observateur publie son éligibilité locale sans inventaire d'effets et l'admission refuse
+    // toujours l'affectation, qui ne rejoint jamais un claim de worker.
+    let directory = local_test_dir("f005-prepared-port-role-n1-claim").unwrap();
     let (fixture, _, _skill_bytes, invocation) = queue_prepared_port_entry_skill_task(
         StoreConfig::new(directory.path()),
         AgentLevel::NPlus1,
     );
     let store = &fixture.store;
-    let unit = AdmissionUnit::Invocation(invocation);
-    assert!(
-        store
-            .observe_invocation_admission_eligibility(invocation)
-            .unwrap()
-            .is_none(),
-        "a level N+1 role has no attested effect inventory"
-    );
-    let queued = store
-        .execution_admission_snapshot(store.global_execution_pool_id().unwrap())
+    store.initialize_daemon_principals().unwrap();
+    store
+        .configure_execution_pool(ExecutionPoolParams::default())
         .unwrap();
+    let pool = store.global_execution_pool_id().unwrap();
+    let unit = AdmissionUnit::Invocation(invocation);
+    let observed = store
+        .observe_invocation_admission_eligibility(invocation)
+        .unwrap()
+        .unwrap();
+    let proof = read_observation_document(store, observed);
+    assert_eq!(proof.get("invocation_id"), Some(&json!(invocation)));
+    assert!(
+        proof.get("effect_documents").is_none(),
+        "a level N+1 role has no attested effect documents: {proof}"
+    );
+    assert!(
+        proof.get("billable_effects").is_none(),
+        "a level N+1 role has no attested billable effect inventory: {proof}"
+    );
+    let queued = store.execution_admission_snapshot(pool).unwrap();
     assert_eq!(queued.pool.current_occupation, 0);
     assert!(
         queued.queued.iter().any(|candidate| {
-            candidate.unit == unit && candidate.eligibility_evidence.is_none()
+            candidate.unit == unit && candidate.eligibility_evidence == Some(observed)
         })
     );
-    let evidence = record_synthetic_observation(&fixture, invocation);
+    assert_unattested_observation_never_admits(store, unit);
+
+    let synthetic = record_synthetic_observation(&fixture, invocation);
     assert!(
         store
-            .execution_admission_snapshot(store.global_execution_pool_id().unwrap())
+            .execution_admission_snapshot(pool)
             .unwrap()
             .queued
             .iter()
             .any(|candidate| {
-                candidate.unit == unit && candidate.eligibility_evidence == Some(evidence)
+                candidate.unit == unit && candidate.eligibility_evidence == Some(synthetic)
             })
     );
-    assert_synthetic_observation_never_admits(store, unit);
+    assert_unattested_observation_never_admits(store, unit);
     let attempts = store
         .read_snapshot(|db, _| {
             Ok(db.query_row(
