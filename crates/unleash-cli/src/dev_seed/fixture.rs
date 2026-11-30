@@ -27,8 +27,6 @@ const DATE: &str = "2026-11-29T00:00:00+00:00";
 /// Dépôt de fixture assuré et engagement de sa branche principale.
 #[derive(Debug)]
 pub(super) struct Fixture {
-    /// Espace de travail du projet alpha : racine principale du projet.
-    pub workspace: PathBuf,
     /// Dépôt Git de fixture du projet alpha.
     pub repository: PathBuf,
     /// Engagement courant de la branche principale.
@@ -50,10 +48,9 @@ pub(super) fn repository(root: &Path) -> PathBuf {
 /// # Errors
 /// `git` introuvable ou en échec, ou erreur d'entrée-sortie.
 pub(super) fn ensure(root: &Path) -> Result<Fixture, DevSeedError> {
-    let workspace = workspace(root);
     let repository = repository(root);
     if !repository.join(".git").exists() {
-        let sources = workspace.join("src");
+        let sources = workspace(root).join("src");
         std::fs::create_dir_all(&sources)?;
         std::fs::create_dir_all(&repository)?;
         std::fs::write(sources.join("greet.rs"), GREET)?;
@@ -74,11 +71,7 @@ pub(super) fn ensure(root: &Path) -> Result<Fixture, DevSeedError> {
         )?;
     }
     let commit = git(&repository, &["rev-parse", "HEAD"])?.trim().to_owned();
-    Ok(Fixture {
-        workspace,
-        repository,
-        commit,
-    })
+    Ok(Fixture { repository, commit })
 }
 
 fn git(repository: &Path, arguments: &[&str]) -> Result<String, DevSeedError> {

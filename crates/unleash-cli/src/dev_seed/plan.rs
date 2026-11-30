@@ -126,13 +126,13 @@ fn document(context: &Context, steps: &[Step]) -> Result<Vec<Value>, DevSeedErro
         "project": Value::Null,
         "aggregate": "authority",
         "expected_revision": Revision::INITIAL,
-        "payload": publication(declared, fallback)?,
+        "payload": publication(&declared, &fallback)?,
     }));
     Ok(document)
 }
 
 /// Charge utile de publication de la politique de modèle, sur les réglages de l'utilisateur.
-fn publication(allowed: Vec<Value>, fallback: Value) -> Result<Map<String, Value>, DevSeedError> {
+fn publication(allowed: &[Value], fallback: &Value) -> Result<Map<String, Value>, DevSeedError> {
     let policy = dataset::model_policy();
     let limits = policy.limits;
     object(&json!({
@@ -336,7 +336,7 @@ impl Plan {
                 "le profil de repli doit figurer parmi les profils autorisés",
             ))
         })?;
-        let payload = publication(allowed, fallback)?;
+        let payload = publication(&allowed, &fallback)?;
         Ok(self.step(
             dataset::STEP_COUNT,
             "policy.model",

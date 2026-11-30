@@ -4,7 +4,7 @@
 //! ADR-23 — avant la V1, aucune migration : les données de développement sont jetables et
 //! reposées par les opérations publiques du daemon. L'outil admet une racine explicite, y lance
 //! un daemon éphémère, lui soumet le plan déterministe de [`dataset`] puis l'arrête par
-//! `StopDaemon`. Il n'ouvre jamais la base SQLite et ne décide d'aucune transition métier :
+//! `StopDaemon`. Il n'ouvre jamais la base `SQLite` et ne décide d'aucune transition métier :
 //! hors recréation `--reset` (extérieure au daemon) et gardes ci-dessous, tout vient de lui.
 //!
 //! ## Sécurités
