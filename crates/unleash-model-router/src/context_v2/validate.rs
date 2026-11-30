@@ -1,7 +1,7 @@
 //! Pre-network anti-continuation guard, policy intersection, `provider_opaque`
 //! verification, and deterministic explicit payload serialization for Context v2.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -9,11 +9,14 @@ use unleash_domain::{DataLocality, ManifestId, Sha256Digest, TimestampMs};
 use unleash_protocol::{canonical_sha256, parse_json_value_strict};
 
 use super::schema::{
-    CONTEXT_MODE_EXPLICIT_UNLEASH_HISTORY, CONTEXT_SCHEMA_VERSION_V2, ContextManifest,
-    ContextSegment, LineageSource, PolicyRef, SegmentAvailability, SegmentKind, SegmentSelection,
-    SegmentTrust, deserialize_prefixed_sha256, is_valid_bounded_text,
+    CONTEXT_MODE_EXPLICIT_UNLEASH_HISTORY, CONTEXT_SCHEMA_VERSION_V2, ContextLineageStatus,
+    ContextManifest, ContextSegment, LineageSource, PolicyRef, SegmentAvailability, SegmentKind,
+    SegmentSelection, SegmentTrust, deserialize_prefixed_sha256, is_valid_bounded_text,
 };
-use super::{ContextV2Error, MAX_JSON_INSPECTION_DEPTH, MAX_LINEAGE_DEPTH};
+use super::{
+    ContextV2Error, MAX_JSON_INSPECTION_DEPTH, MAX_LINEAGE_DEPTH, MAX_OPTIONS_JSON_BYTES,
+    MAX_PROVIDER_EXTENSIONS,
+};
 
 const MAX_INSPECTED_JSON_NODES: usize = 16_384;
 
@@ -75,6 +78,36 @@ impl RetentionWindow {
         };
         combined.validate(label)?;
         Ok(combined)
+    }
+
+    fn is_no_weaker_than(self, ancestor: Self, label: &str) -> Result<(), ContextV2Error> {
+        self.validate(label)?;
+        ancestor.validate(label)?;
+        if let Some(anc_min) = ancestor.min_retention_ms {
+            let ok = self
+                .min_retention_ms
+                .is_some_and(|seg_min| seg_min >= anc_min);
+            if !ok {
+                return Err(ContextV2Error::DataPolicyConflict {
+                    reason: format!(
+                        "{label} min_retention relaxes inherited minimum ({anc_min}ms)"
+                    ),
+                });
+            }
+        }
+        if let Some(anc_max) = ancestor.max_retention_ms {
+            let ok = self
+                .max_retention_ms
+                .is_some_and(|seg_max| seg_max <= anc_max);
+            if !ok {
+                return Err(ContextV2Error::DataPolicyConflict {
+                    reason: format!(
+                        "{label} max_retention relaxes inherited maximum ({anc_max}ms)"
+                    ),
+                });
+            }
+        }
+        Ok(())
     }
 
     fn check_duration(self, observed_ms: u64, label: &str) -> Result<(), ContextV2Error> {
@@ -332,20 +365,37 @@ impl ContextResolutionEnv {
     }
 
     /// Register retained content bytes for a regular segment `(source_ref, source_revision)`.
+    ///
+    /// Preserves existing purged/revoked tombstones so durable deletion is never overwritten.
     pub fn register_segment_bytes(
         &mut self,
         source_ref: &str,
         source_revision: &str,
         bytes: Vec<u8>,
     ) {
-        self.segment_contents.insert(
-            (source_ref.to_owned(), source_revision.to_owned()),
-            StoredContent::available(bytes),
-        );
+        let key = (source_ref.to_owned(), source_revision.to_owned());
+        if self
+            .segment_contents
+            .get(&key)
+            .is_some_and(|existing| existing.purged || existing.revoked)
+        {
+            return;
+        }
+        self.segment_contents
+            .insert(key, StoredContent::available(bytes));
     }
 
     /// Register retained opaque bytes for a `provider_opaque` segment under `content_ref`.
+    ///
+    /// Preserves existing purged/revoked tombstones so durable deletion is never overwritten.
     pub fn register_opaque_bytes(&mut self, content_ref: &str, bytes: Vec<u8>) {
+        if self
+            .opaque_contents
+            .get(content_ref)
+            .is_some_and(|existing| existing.purged || existing.revoked)
+        {
+            return;
+        }
         self.opaque_contents
             .insert(content_ref.to_owned(), StoredContent::opaque(content_ref, bytes));
     }
@@ -449,6 +499,11 @@ impl ProviderRequestOptions {
     /// Returns [`ContextV2Error::RemoteContextReferenceForbidden`] on any continuation field,
     /// or [`ContextV2Error::InvalidManifest`] on malformed JSON or unknown fields.
     pub fn from_json_str(raw: &str) -> Result<Self, ContextV2Error> {
+        if raw.len() > MAX_OPTIONS_JSON_BYTES {
+            return Err(ContextV2Error::InvalidManifest {
+                reason: format!("request options exceed {MAX_OPTIONS_JSON_BYTES} bytes"),
+            });
+        }
         let value =
             parse_json_value_strict(raw).map_err(|err| ContextV2Error::InvalidManifest {
                 reason: err.to_string(),
@@ -542,6 +597,12 @@ pub struct ValidatedExplicitContext {
     pub manifest: ContextManifest,
     /// Verified canonical RFC 8785 + SHA-256 digest of `manifest`.
     pub manifest_digest: Sha256Digest,
+    /// Validated target execution locality (`local_only` or `approved_remote`).
+    pub target_locality: DataLocality,
+    /// Validated target provider profile reference.
+    pub target_provider_profile_ref: String,
+    /// Validated target dialect reference (e.g. `"openai_responses/1"`).
+    pub target_dialect_ref: String,
     /// Ordered explicit items included in the outgoing payload.
     pub items: Vec<SerializedContextItem>,
     /// Canonical list of excluded segments and their reasons.
@@ -554,21 +615,93 @@ pub struct ValidatedExplicitContext {
     pub local_correlation: Option<RemoteCorrelationMetadata>,
 }
 
+fn is_openai_responses_dialect(dialect: &str) -> bool {
+    dialect == "openai_responses" || dialect.starts_with("openai_responses/")
+}
+
+fn is_anthropic_messages_dialect(dialect: &str) -> bool {
+    dialect == "anthropic_messages" || dialect.starts_with("anthropic_messages/")
+}
+
 impl ValidatedExplicitContext {
+    /// Validated target execution locality for this context bundle.
+    #[must_use]
+    pub const fn target_locality(&self) -> DataLocality {
+        self.target_locality
+    }
+
+    /// Validated target dialect reference for this context bundle.
+    #[must_use]
+    pub fn target_dialect_ref(&self) -> &str {
+        &self.target_dialect_ref
+    }
+
+    /// Validated target provider profile reference for this context bundle.
+    #[must_use]
+    pub fn target_provider_profile_ref(&self) -> &str {
+        &self.target_provider_profile_ref
+    }
+
+    fn verify_target_dialect_and_opaque_blocks(
+        &self,
+        expected_dialect_family: &str,
+        dialect_matches: fn(&str) -> bool,
+    ) -> Result<(), ContextV2Error> {
+        if !dialect_matches(&self.target_dialect_ref) {
+            return Err(ContextV2Error::DataPolicyConflict {
+                reason: format!(
+                    "context target dialect '{}' is incompatible with {expected_dialect_family}",
+                    self.target_dialect_ref
+                ),
+            });
+        }
+        if self.target_provider_profile_ref != self.manifest.provider_profile_ref {
+            return Err(ContextV2Error::DataPolicyConflict {
+                reason: format!(
+                    "context target profile '{}' mismatches manifest profile '{}'",
+                    self.target_provider_profile_ref, self.manifest.provider_profile_ref
+                ),
+            });
+        }
+        for item in &self.items {
+            if let SerializedSegmentPayload::ProviderOpaqueBytes {
+                provider_profile_ref,
+                dialect_ref,
+                ..
+            } = &item.payload
+                && (provider_profile_ref != &self.target_provider_profile_ref
+                    || dialect_ref != &self.target_dialect_ref
+                    || !dialect_matches(dialect_ref))
+            {
+                return Err(ContextV2Error::DataPolicyConflict {
+                    reason: format!(
+                        "opaque '{}' ({provider_profile_ref}/{dialect_ref}) rejected on dialect",
+                        item.id
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
+
     /// Serialize the validated explicit history into an `OpenAI` Responses JSON request body.
     ///
-    /// Enforces `store = false` (`Q-07`), validates `options` and nested extensions for
-    /// forbidden continuation fields, and scans the resulting JSON body before returning.
+    /// Enforces `store = false` (`Q-07`), validates target dialect and opaque blocks, checks
+    /// `options` and nested extensions for forbidden continuation fields, and scans the body.
     ///
     /// # Errors
-    /// Returns [`ContextV2Error`] if `options` contain continuation keys, `store = true`,
-    /// `model` mismatches the manifest, or extensions attempt to overwrite reserved fields.
+    /// Returns [`ContextV2Error`] if dialect/opaque blocks mismatch, `options` contain
+    /// continuation keys, `store = true`, `model` mismatches, or extensions overwrite keys.
     pub fn to_openai_responses_body(
         &self,
         model: &str,
         options: &ProviderRequestOptions,
     ) -> Result<Value, ContextV2Error> {
         validate_provider_request_options(options)?;
+        self.verify_target_dialect_and_opaque_blocks(
+            "OpenAI Responses",
+            is_openai_responses_dialect,
+        )?;
         if options.store == Some(true) {
             return Err(ContextV2Error::InvalidManifest {
                 reason: "OpenAI Responses requires store=false".to_owned(),
@@ -617,18 +750,22 @@ impl ValidatedExplicitContext {
 
     /// Serialize the validated explicit history into an Anthropic Messages JSON request body.
     ///
-    /// Validates `options` and nested extensions for forbidden continuation fields and
-    /// scans the resulting JSON body before returning.
+    /// Enforces Anthropic Messages dialect & opaque block binding, validates `options` and
+    /// nested extensions for forbidden continuation fields, and scans the resulting body.
     ///
     /// # Errors
-    /// Returns [`ContextV2Error`] if `options` contain continuation keys, `model`
-    /// mismatches the manifest, or extensions attempt to overwrite reserved fields.
+    /// Returns [`ContextV2Error`] if dialect/opaque blocks mismatch, `options` contain
+    /// continuation keys, `model` mismatches, or extensions attempt to overwrite reserved keys.
     pub fn to_anthropic_messages_body(
         &self,
         model: &str,
         options: &ProviderRequestOptions,
     ) -> Result<Value, ContextV2Error> {
         validate_provider_request_options(options)?;
+        self.verify_target_dialect_and_opaque_blocks(
+            "Anthropic Messages",
+            is_anthropic_messages_dialect,
+        )?;
         if self.manifest.model_id != model {
             return Err(ContextV2Error::InvalidManifest {
                 reason: format!(
@@ -782,9 +919,24 @@ pub(super) fn is_forbidden_continuation_key(key: &str) -> bool {
     )
 }
 
+fn depth_limit_err(path: &str) -> ContextV2Error {
+    ContextV2Error::InvalidManifest {
+        reason: format!("JSON nesting exceeds max depth ({MAX_JSON_INSPECTION_DEPTH}) at '{path}'"),
+    }
+}
+
+fn node_limit_err() -> ContextV2Error {
+    ContextV2Error::InvalidManifest {
+        reason: format!("JSON extension node count exceeds {MAX_INSPECTED_JSON_NODES}"),
+    }
+}
+
 /// Recursively scan a JSON value (to bounded depth `MAX_JSON_INSPECTION_DEPTH`) and reject
 /// any forbidden remote continuation key (`previous_response_id`, `conversation`,
 /// `conversation_id`, `thread_id`, `session_id`, and equivalents).
+///
+/// Enforces node count and depth bounds before allocating child path strings or pushing onto
+/// the traversal stack.
 ///
 /// # Errors
 /// Returns [`ContextV2Error::RemoteContextReferenceForbidden`] when a forbidden key is
@@ -794,37 +946,41 @@ pub fn reject_remote_continuation_in_json(
     root_path: &str,
 ) -> Result<(), ContextV2Error> {
     let mut stack: Vec<(&Value, String, usize)> = vec![(value, root_path.to_owned(), 0)];
-    let mut visited = 0_usize;
+    let mut queued = 1_usize;
     while let Some((current, path, depth)) = stack.pop() {
         if depth > MAX_JSON_INSPECTION_DEPTH {
-            return Err(ContextV2Error::InvalidManifest {
-                reason: format!(
-                    "JSON nesting exceeds max depth ({MAX_JSON_INSPECTION_DEPTH}) at '{path}'"
-                ),
-            });
+            return Err(depth_limit_err(&path));
         }
-        visited = visited.saturating_add(1);
-        if visited > MAX_INSPECTED_JSON_NODES {
-            return Err(ContextV2Error::InvalidManifest {
-                reason: format!("JSON extension node count exceeds {MAX_INSPECTED_JSON_NODES}"),
-            });
-        }
+        let next_depth = depth.saturating_add(1);
         match current {
             Value::Object(map) => {
                 for (key, child) in map {
-                    let child_path = format!("{path}.{key}");
                     if is_forbidden_continuation_key(key) {
                         return Err(ContextV2Error::RemoteContextReferenceForbidden {
-                            field_path: child_path,
+                            field_path: format!("{path}.{key}"),
                             key: key.clone(),
                         });
                     }
-                    stack.push((child, child_path, depth.saturating_add(1)));
+                    queued = queued.saturating_add(1);
+                    if queued > MAX_INSPECTED_JSON_NODES {
+                        return Err(node_limit_err());
+                    }
+                    if next_depth > MAX_JSON_INSPECTION_DEPTH {
+                        return Err(depth_limit_err(&path));
+                    }
+                    stack.push((child, format!("{path}.{key}"), next_depth));
                 }
             }
             Value::Array(items) => {
                 for (idx, child) in items.iter().enumerate() {
-                    stack.push((child, format!("{path}[{idx}]"), depth.saturating_add(1)));
+                    queued = queued.saturating_add(1);
+                    if queued > MAX_INSPECTED_JSON_NODES {
+                        return Err(node_limit_err());
+                    }
+                    if next_depth > MAX_JSON_INSPECTION_DEPTH {
+                        return Err(depth_limit_err(&path));
+                    }
+                    stack.push((child, format!("{path}[{idx}]"), next_depth));
                 }
             }
             Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
@@ -838,7 +994,8 @@ pub fn reject_remote_continuation_in_json(
 ///
 /// # Errors
 /// Returns [`ContextV2Error::RemoteContextReferenceForbidden`] when any continuation field
-/// appears in normal options or nested extensions.
+/// appears in normal options or nested extensions, or [`ContextV2Error::InvalidManifest`] when
+/// extension count/key/depth bounds are exceeded.
 pub fn validate_provider_request_options(
     options: &ProviderRequestOptions,
 ) -> Result<(), ContextV2Error> {
@@ -855,6 +1012,13 @@ pub fn validate_provider_request_options(
                 key: field_name.to_owned(),
             });
         }
+    }
+    if options.provider_extensions.len() > MAX_PROVIDER_EXTENSIONS {
+        return Err(ContextV2Error::InvalidManifest {
+            reason: format!(
+                "provider_extensions exceeds maximum entry count ({MAX_PROVIDER_EXTENSIONS})"
+            ),
+        });
     }
     for (key, value) in &options.provider_extensions {
         if !is_valid_bounded_text(key, 256) {
@@ -957,6 +1121,9 @@ pub fn validate_and_serialize_context_v2(
     Ok(ValidatedExplicitContext {
         manifest: manifest.clone(),
         manifest_digest,
+        target_locality: target.target_locality,
+        target_provider_profile_ref: target.provider_profile_ref.clone(),
+        target_dialect_ref: target.dialect_ref.clone(),
         items,
         exclusions,
         payload_digest,
@@ -965,9 +1132,9 @@ pub fn validate_and_serialize_context_v2(
     })
 }
 
-struct ExcludedSources {
-    excluded_only: BTreeSet<(String, Option<String>)>,
-    unavailable: BTreeSet<(String, Option<String>)>,
+pub(super) struct ExcludedSources {
+    pub(super) excluded_only: BTreeSet<(String, Option<String>)>,
+    pub(super) unavailable: BTreeSet<(String, Option<String>)>,
 }
 
 fn insert_source_keys(set: &mut BTreeSet<(String, Option<String>)>, seg: &ContextSegment) {
@@ -975,7 +1142,7 @@ fn insert_source_keys(set: &mut BTreeSet<(String, Option<String>)>, seg: &Contex
     set.insert((seg.source_ref.clone(), None));
 }
 
-fn collect_excluded_sources(segments: &[ContextSegment]) -> ExcludedSources {
+pub(super) fn collect_excluded_sources(segments: &[ContextSegment]) -> ExcludedSources {
     let mut excluded_only = BTreeSet::new();
     let mut unavailable = BTreeSet::new();
     for seg in segments {
@@ -984,7 +1151,10 @@ fn collect_excluded_sources(segments: &[ContextSegment]) -> ExcludedSources {
             SegmentAvailability::Purged | SegmentAvailability::Missing
         ) {
             insert_source_keys(&mut unavailable, seg);
-        } else if seg.selection == SegmentSelection::Excluded {
+        } else if matches!(
+            seg.selection,
+            SegmentSelection::Excluded | SegmentSelection::Accessible
+        ) {
             insert_source_keys(&mut excluded_only, seg);
         }
     }
@@ -994,7 +1164,7 @@ fn collect_excluded_sources(segments: &[ContextSegment]) -> ExcludedSources {
     }
 }
 
-fn validate_included_opaque_block(
+pub(super) fn validate_included_opaque_block(
     seg: &ContextSegment,
     manifest: &ContextManifest,
     target: &ContextValidationTarget,
@@ -1086,12 +1256,20 @@ fn check_opaque_ancestors_and_deps(
         {
             return Err(ContextV2Error::ContextLineageIncomplete {
                 reason: format!(
-                    "provider_opaque segment '{}' depends on excluded source '{}'",
+                    "provider_opaque segment '{}' depends on non-included antecedent '{}'",
                     seg.id, anc.source_ref
                 ),
             });
         }
     }
+    check_opaque_dependency_manifests(seg, meta, env)
+}
+
+fn check_opaque_dependency_manifests(
+    seg: &ContextSegment,
+    meta: &super::schema::OpaqueMetadata,
+    env: &ContextResolutionEnv,
+) -> Result<(), ContextV2Error> {
     for dep in &meta.dependency_manifest_refs {
         let Some(state) = env.known_manifests.get(&dep.manifest_id) else {
             if env.verification_mode != VerificationMode::SyntheticFixture {
@@ -1186,12 +1364,50 @@ fn intersect_destinations(
     }
 }
 
-fn validate_included_segment_policy(
+fn check_segment_not_purged_or_revoked(
+    seg: &ContextSegment,
+    env: &ContextResolutionEnv,
+) -> Result<(), ContextV2Error> {
+    if let Some(rev) = &seg.source_revision {
+        let key = (seg.source_ref.clone(), rev.clone());
+        if env.purged_or_revoked_sources.contains(&key) {
+            return Err(ContextV2Error::ContextLineageIncomplete {
+                reason: format!(
+                    "included segment '{}' refers to purged or revoked source '{}@{}'",
+                    seg.id, seg.source_ref, rev
+                ),
+            });
+        }
+        if env
+            .segment_contents
+            .get(&key)
+            .is_some_and(|stored| stored.purged || stored.revoked)
+        {
+            return Err(ContextV2Error::ContextLineageIncomplete {
+                reason: format!("stored content for segment '{}' was purged or revoked", seg.id),
+            });
+        }
+    }
+    if let Some(meta) = &seg.opaque_metadata
+        && env
+            .opaque_contents
+            .get(&meta.content_ref)
+            .is_some_and(|stored| stored.purged || stored.revoked)
+    {
+        return Err(ContextV2Error::ContextLineageIncomplete {
+            reason: format!("opaque content for segment '{}' was purged or revoked", seg.id),
+        });
+    }
+    Ok(())
+}
+
+pub(super) fn validate_included_segment_policy(
     seg: &ContextSegment,
     manifest: &ContextManifest,
     target: &ContextValidationTarget,
     env: &ContextResolutionEnv,
 ) -> Result<(), ContextV2Error> {
+    check_segment_not_purged_or_revoked(seg, env)?;
     let Some(seg_pol_ref) = &seg.effective_data_policy_ref else {
         return Err(ContextV2Error::DataPolicyConflict {
             reason: format!("included segment '{}' missing effective_data_policy_ref", seg.id),
@@ -1201,12 +1417,25 @@ fn validate_included_segment_policy(
     let ancestors = collect_transitive_sources(seg, &manifest.segments, &env.external_lineage)?;
     let anc_constraints = intersect_ancestor_policies(seg, &ancestors, env)?;
 
-    if let Some(decl_ref) = &seg.declassification_ref {
-        verify_declassification(seg, decl_ref, seg_pol_ref, &anc_constraints, target, env)?;
+    let effective_provider_retention = if let Some(decl_ref) = &seg.declassification_ref {
+        verify_declassification(
+            seg,
+            decl_ref,
+            seg_pol_ref,
+            anc_constraints.as_ref(),
+            target,
+            env,
+        )?;
+        seg_policy.provider_retention
     } else if let Some(constraints) = &anc_constraints {
         verify_policy_does_not_weaken(seg, seg_policy, constraints)?;
-    }
-    verify_policy_against_target(seg, seg_policy, target)
+        seg_policy
+            .provider_retention
+            .intersect(constraints.provider_retention, "provider_copy")?
+    } else {
+        seg_policy.provider_retention
+    };
+    verify_policy_against_target(seg, seg_policy, effective_provider_retention, target)
 }
 
 fn intersect_ancestor_policies(
@@ -1293,7 +1522,8 @@ fn verify_policy_does_not_weaken(
     }
     match (&anc.allowed_destinations, &seg_policy.allowed_destinations) {
         (AllowedDestinations::LocalOnly, AllowedDestinations::LocalOnly)
-        | (AllowedDestinations::AnyApprovedRemote, _) => {}
+        | (AllowedDestinations::AnyApprovedRemote, _)
+        | (AllowedDestinations::Specific { .. }, AllowedDestinations::LocalOnly) => {}
         (AllowedDestinations::LocalOnly, _) => {
             return Err(ContextV2Error::DataPolicyConflict {
                 reason: format!("segment '{}' widens destination beyond local_only", seg.id),
@@ -1311,7 +1541,6 @@ fn verify_policy_does_not_weaken(
                 });
             }
         }
-        (AllowedDestinations::Specific { .. }, AllowedDestinations::LocalOnly) => {}
         (AllowedDestinations::Specific { .. }, AllowedDestinations::AnyApprovedRemote) => {
             return Err(ContextV2Error::DataPolicyConflict {
                 reason: format!(
@@ -1328,10 +1557,12 @@ fn verify_policy_does_not_weaken(
             reason: format!("segment '{}' widens inherited ACL principals", seg.id),
         });
     }
-    anc.local_retention
-        .intersect(seg_policy.local_retention, "local_copy")?;
-    anc.provider_retention
-        .intersect(seg_policy.provider_retention, "provider_copy")?;
+    seg_policy
+        .local_retention
+        .is_no_weaker_than(anc.local_retention, "local_copy")?;
+    seg_policy
+        .provider_retention
+        .is_no_weaker_than(anc.provider_retention, "provider_copy")?;
     Ok(())
 }
 
@@ -1339,7 +1570,7 @@ fn verify_declassification(
     seg: &ContextSegment,
     decl_ref: &PolicyRef,
     seg_pol_ref: &PolicyRef,
-    anc_constraints: &Option<IntersectedConstraints>,
+    anc_constraints: Option<&IntersectedConstraints>,
     target: &ContextValidationTarget,
     env: &ContextResolutionEnv,
 ) -> Result<(), ContextV2Error> {
@@ -1406,6 +1637,7 @@ fn verify_declassification(
 fn verify_policy_against_target(
     seg: &ContextSegment,
     policy: &ContextDataPolicy,
+    effective_provider_retention: RetentionWindow,
     target: &ContextValidationTarget,
 ) -> Result<(), ContextV2Error> {
     if policy.locality == DataLocality::LocalOnly
@@ -1450,9 +1682,16 @@ fn verify_policy_against_target(
         }
     }
     if let Some(observed_ms) = target.provider_retention_ms {
-        policy
-            .provider_retention
-            .check_duration(observed_ms, "provider_copy")?;
+        effective_provider_retention.check_duration(observed_ms, "provider_copy")?;
+    } else if target.target_locality == DataLocality::ApprovedRemote
+        && let Some(max_ms) = effective_provider_retention.max_retention_ms
+    {
+        return Err(ContextV2Error::DataPolicyConflict {
+            reason: format!(
+                "unknown remote retention while '{}' caps provider copy at {max_ms}ms",
+                seg.id
+            ),
+        });
     }
     Ok(())
 }
@@ -1599,54 +1838,110 @@ fn encode_lower_hex(bytes: &[u8]) -> String {
     out
 }
 
+fn build_segment_lookup_map(
+    all_segments: &[ContextSegment],
+) -> Result<BTreeMap<(String, String), &ContextSegment>, ContextV2Error> {
+    let mut by_key = BTreeMap::new();
+    for item in all_segments {
+        if let Some(rev) = &item.source_revision
+            && by_key
+                .insert((item.source_ref.clone(), rev.clone()), item)
+                .is_some()
+        {
+            return Err(ContextV2Error::ContextLineageIncomplete {
+                reason: format!(
+                    "duplicate segment source revision '{}@{}' in manifest",
+                    item.source_ref, rev
+                ),
+            });
+        }
+    }
+    Ok(by_key)
+}
+
+fn verify_parent_segment_consistency(
+    current: &LineageSource,
+    parent_seg: &ContextSegment,
+    rev: &str,
+) -> Result<(), ContextV2Error> {
+    if parent_seg.lineage.status != ContextLineageStatus::Complete {
+        return Err(ContextV2Error::ContextLineageIncomplete {
+            reason: format!(
+                "parent segment '{}' ({}@{}) has incomplete lineage",
+                parent_seg.id, current.source_ref, rev
+            ),
+        });
+    }
+    if current.data_policy_ref != parent_seg.effective_data_policy_ref {
+        return Err(ContextV2Error::DataPolicyConflict {
+            reason: format!(
+                "source_ref '{}@{}' policy diverges from parent segment '{}'",
+                current.source_ref, rev, parent_seg.id
+            ),
+        });
+    }
+    if current.content_hash != parent_seg.content_hash {
+        return Err(ContextV2Error::ContextLineageIncomplete {
+            reason: format!(
+                "source_ref '{}@{}' content_hash diverges from parent segment '{}'",
+                current.source_ref, rev, parent_seg.id
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn enqueue_lineage_source(
+    src: &LineageSource,
+    next_depth: usize,
+    visited: &mut BTreeSet<(String, Option<String>)>,
+    queue: &mut VecDeque<(LineageSource, usize)>,
+) -> Result<(), ContextV2Error> {
+    if next_depth > MAX_LINEAGE_DEPTH {
+        return Err(ContextV2Error::ContextLineageIncomplete {
+            reason: format!("lineage closure depth exceeds limit ({MAX_LINEAGE_DEPTH})"),
+        });
+    }
+    let key = (src.source_ref.clone(), src.source_revision.clone());
+    if visited.insert(key) {
+        queue.push_back((src.clone(), next_depth));
+    }
+    Ok(())
+}
+
 fn collect_lineage_sources_with_mode(
     seg: &ContextSegment,
     all_segments: &[ContextSegment],
     external_lineage: &BTreeMap<(String, String), Vec<LineageSource>>,
     stop_behind_included_summary: bool,
 ) -> Result<Vec<LineageSource>, ContextV2Error> {
-    let mut by_key: BTreeMap<(String, String), &ContextSegment> = BTreeMap::new();
-    for item in all_segments {
-        if let Some(rev) = &item.source_revision {
-            by_key.insert((item.source_ref.clone(), rev.clone()), item);
-        }
-    }
+    let by_key = build_segment_lookup_map(all_segments)?;
     let mut visited = BTreeSet::new();
-    let mut queue: Vec<(LineageSource, usize)> = seg
-        .lineage
-        .source_refs
-        .iter()
-        .cloned()
-        .map(|src| (src, 1))
-        .collect();
+    let mut queue = VecDeque::new();
+    for src in &seg.lineage.source_refs {
+        enqueue_lineage_source(src, 1, &mut visited, &mut queue)?;
+    }
     let mut collected = Vec::new();
-    while let Some((current, depth)) = queue.pop() {
-        if depth > MAX_LINEAGE_DEPTH {
-            return Err(ContextV2Error::ContextLineageIncomplete {
-                reason: format!("lineage closure depth exceeds limit ({MAX_LINEAGE_DEPTH})"),
-            });
-        }
-        let visit_key = (current.source_ref.clone(), current.source_revision.clone());
-        if !visited.insert(visit_key) {
-            continue;
-        }
+    while let Some((current, depth)) = queue.pop_front() {
+        let next_depth = depth.saturating_add(1);
         if let Some(rev) = &current.source_revision {
             let node_key = (current.source_ref.clone(), rev.clone());
             let mut expand_external = true;
             if let Some(parent_seg) = by_key.get(&node_key) {
+                verify_parent_segment_consistency(&current, parent_seg, rev)?;
                 let is_included_summary = parent_seg.kind == SegmentKind::Summary
                     && parent_seg.selection == SegmentSelection::Included;
                 if stop_behind_included_summary && is_included_summary {
                     expand_external = false;
                 } else {
                     for next in &parent_seg.lineage.source_refs {
-                        queue.push((next.clone(), depth.saturating_add(1)));
+                        enqueue_lineage_source(next, next_depth, &mut visited, &mut queue)?;
                     }
                 }
             }
             if expand_external && let Some(ext_sources) = external_lineage.get(&node_key) {
                 for next in ext_sources {
-                    queue.push((next.clone(), depth.saturating_add(1)));
+                    enqueue_lineage_source(next, next_depth, &mut visited, &mut queue)?;
                 }
             }
         }

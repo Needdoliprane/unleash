@@ -4,7 +4,7 @@
 //! changes (dropping non-portable `provider_opaque` blocks), and Unleash compaction
 //! re-serialization changes (dropping all subsequent `provider_opaque` blocks).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use unleash_domain::{
     ActionId, AgentId, InvocationId, ManifestId, ModelCallId, SessionId, Sha256Digest,
@@ -18,7 +18,8 @@ use super::schema::{
 use super::validate::{
     ContextResolutionEnv, ContextValidationTarget, ProviderRequestOptions,
     RemoteCorrelationMetadata, ValidatedExplicitContext, VerificationMode,
-    validate_and_serialize_context_v2, validate_provider_request_options,
+    collect_excluded_sources, validate_and_serialize_context_v2, validate_included_opaque_block,
+    validate_included_segment_policy, validate_provider_request_options,
 };
 use super::{ContextV2Error, MAX_MANIFEST_SEGMENTS};
 
@@ -137,28 +138,26 @@ pub fn reconstruct_explicit_context(
         local_env.verification_mode = VerificationMode::StrictAllowingSyntheticPayloadHash;
     }
 
-    let mut seen_ids = BTreeSet::new();
+    let mut item_by_id: BTreeMap<&str, &DurableHistoryItem> = BTreeMap::new();
     let mut excluded_sources: BTreeSet<(String, Option<String>)> = BTreeSet::new();
     let mut segments = Vec::with_capacity(ordered.len());
-    let mut included_count = 0_usize;
 
     for (_, item) in ordered {
-        if !seen_ids.insert(item.id.as_str()) {
+        if item_by_id.insert(item.id.as_str(), item).is_some() {
             return Err(ContextV2Error::InvalidManifest {
                 reason: format!("duplicate history item id '{}'", item.id),
             });
         }
-        let seg = build_segment_from_item(
-            item,
-            input,
-            &mut local_env,
-            &mut excluded_sources,
-            &mut included_count,
-        )?;
+        let seg = build_segment_from_item(item, input, &mut local_env, &mut excluded_sources)?;
         segments.push(seg);
     }
 
-    if included_count == 0 {
+    prune_invalidated_segments_fixpoint(input, &local_env, &item_by_id, &mut segments)?;
+
+    if !segments
+        .iter()
+        .any(|seg| seg.selection == SegmentSelection::Included)
+    {
         return Err(ContextV2Error::ContextLineageIncomplete {
             reason: "no authorized context segments remain after explicit reconstruction"
                 .to_owned(),
@@ -186,12 +185,91 @@ pub fn reconstruct_explicit_context(
     )
 }
 
+fn prune_invalidated_segments_fixpoint(
+    input: &ExplicitContextBuildInput<'_>,
+    local_env: &ContextResolutionEnv,
+    item_by_id: &BTreeMap<&str, &DurableHistoryItem>,
+    segments: &mut Vec<ContextSegment>,
+) -> Result<(), ContextV2Error> {
+    let max_passes = segments.len().saturating_add(1);
+    for _ in 0..max_passes {
+        let mut changed = false;
+        let excluded_sources = collect_excluded_sources(segments);
+        let snapshot = assemble_manifest(input, segments.clone());
+        for idx in 0..segments.len() {
+            let Some(seg) = segments.get(idx) else {
+                continue;
+            };
+            if seg.selection != SegmentSelection::Included {
+                continue;
+            }
+            let essential = item_by_id.get(seg.id.as_str()).is_some_and(|it| it.essential);
+            let check = if seg.kind == SegmentKind::ProviderOpaque {
+                validate_included_opaque_block(
+                    seg,
+                    &snapshot,
+                    input.target,
+                    local_env,
+                    &excluded_sources,
+                )
+            } else {
+                Ok(())
+            }
+            .and_then(|()| {
+                validate_included_segment_policy(seg, &snapshot, input.target, local_env)
+            });
+            if let Err(err) = check {
+                if essential {
+                    return Err(err);
+                }
+                if let Some(slot) = segments.get_mut(idx) {
+                    slot.selection = SegmentSelection::Excluded;
+                    slot.reason = Some(if slot.kind == SegmentKind::ProviderOpaque {
+                        "compaction_reserialization_or_antecedent_changed".to_owned()
+                    } else {
+                        "excluded_by_antecedent_or_policy".to_owned()
+                    });
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn is_item_purged_or_revoked(item: &DurableHistoryItem, env: &ContextResolutionEnv) -> bool {
+    if matches!(
+        item.availability,
+        SegmentAvailability::Purged | SegmentAvailability::Missing
+    ) {
+        return true;
+    }
+    if let Some(rev) = &item.source_revision {
+        let key = (item.source_ref.clone(), rev.clone());
+        if env.purged_or_revoked_sources.contains(&key)
+            || env
+                .segment_contents
+                .get(&key)
+                .is_some_and(|stored| stored.purged || stored.revoked)
+        {
+            return true;
+        }
+    }
+    item.opaque_metadata.as_ref().is_some_and(|meta| {
+        env.opaque_contents
+            .get(&meta.content_ref)
+            .is_some_and(|stored| stored.purged || stored.revoked)
+    })
+}
+
 fn build_segment_from_item(
     item: &DurableHistoryItem,
     input: &ExplicitContextBuildInput<'_>,
     local_env: &mut ContextResolutionEnv,
     excluded_sources: &mut BTreeSet<(String, Option<String>)>,
-    included_count: &mut usize,
 ) -> Result<ContextSegment, ContextV2Error> {
     if let Some(reason) = &item.pre_excluded_reason {
         if item.essential {
@@ -202,15 +280,11 @@ fn build_segment_from_item(
         return Ok(make_excluded_segment(item, reason, excluded_sources));
     }
 
-    let unavailable = matches!(
-        item.availability,
-        SegmentAvailability::Purged | SegmentAvailability::Missing
-    ) || item.content_bytes.is_none();
-    if unavailable {
+    if is_item_purged_or_revoked(item, local_env) || item.content_bytes.is_none() {
         if item.essential {
             return Err(ContextV2Error::ContextLineageIncomplete {
                 reason: format!(
-                    "essential segment '{}' has missing or purged bytes",
+                    "essential segment '{}' has missing, purged or revoked bytes",
                     item.id
                 ),
             });
@@ -224,9 +298,9 @@ fn build_segment_from_item(
     }
 
     if item.kind == SegmentKind::ProviderOpaque {
-        handle_opaque_history_item(item, input, local_env, excluded_sources, included_count)
+        handle_opaque_history_item(item, input, local_env, excluded_sources)
     } else {
-        handle_portable_history_item(item, input, local_env, excluded_sources, included_count)
+        handle_portable_history_item(item, input, local_env, excluded_sources)
     }
 }
 
@@ -259,7 +333,6 @@ fn handle_opaque_history_item(
     input: &ExplicitContextBuildInput<'_>,
     local_env: &mut ContextResolutionEnv,
     excluded_sources: &mut BTreeSet<(String, Option<String>)>,
-    included_count: &mut usize,
 ) -> Result<ContextSegment, ContextV2Error> {
     let Some(meta) = &item.opaque_metadata else {
         return Err(ContextV2Error::ContextLineageIncomplete {
@@ -339,7 +412,6 @@ fn handle_opaque_history_item(
             excluded_sources,
         ));
     }
-    *included_count = included_count.saturating_add(1);
     Ok(candidate)
 }
 
@@ -348,7 +420,6 @@ fn handle_portable_history_item(
     input: &ExplicitContextBuildInput<'_>,
     local_env: &mut ContextResolutionEnv,
     excluded_sources: &mut BTreeSet<(String, Option<String>)>,
-    included_count: &mut usize,
 ) -> Result<ContextSegment, ContextV2Error> {
     let (bytes, hash, size) = verify_history_item_bytes(item, "segment")?;
     let Some(rev) = item.source_revision.clone() else {
@@ -396,7 +467,6 @@ fn handle_portable_history_item(
         let excluded = make_excluded_segment(item, "excluded_by_data_policy", excluded_sources);
         return Ok(excluded);
     }
-    *included_count = included_count.saturating_add(1);
     Ok(candidate)
 }
 

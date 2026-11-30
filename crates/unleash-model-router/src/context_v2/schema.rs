@@ -2,7 +2,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use unleash_domain::{
@@ -536,6 +535,13 @@ fn check_raw_uuid_format(val: Option<&Value>, field: &str) -> Result<(), Context
 fn check_raw_segments_and_uuids(
     root: &serde_json::Map<String, Value>,
 ) -> Result<(), ContextV2Error> {
+    if let Some(Value::Array(triggers)) = root.get("trigger_refs")
+        && triggers.len() > MAX_MANIFEST_SEGMENTS
+    {
+        return Err(ContextV2Error::InvalidManifest {
+            reason: format!("trigger_refs count exceeds limit ({MAX_MANIFEST_SEGMENTS})"),
+        });
+    }
     for field in [
         "manifest_id",
         "invocation_id",
@@ -550,6 +556,11 @@ fn check_raw_segments_and_uuids(
     let Some(Value::Array(segments)) = root.get("segments") else {
         return Ok(());
     };
+    if segments.len() > MAX_MANIFEST_SEGMENTS {
+        return Err(ContextV2Error::InvalidManifest {
+            reason: format!("segment count exceeds limit ({MAX_MANIFEST_SEGMENTS})"),
+        });
+    }
     for seg in segments {
         let Some(obj) = seg.as_object() else {
             continue;

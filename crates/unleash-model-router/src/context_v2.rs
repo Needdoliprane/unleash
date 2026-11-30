@@ -34,6 +34,12 @@ use unleash_protocol::{ErrorCode, ReasonCode, RetryClass};
 /// Maximum JSON nesting depth scanned when validating provider options and extensions.
 pub const MAX_JSON_INSPECTION_DEPTH: usize = 32;
 
+/// Maximum serialized byte size allowed when parsing `ProviderRequestOptions` from JSON.
+pub const MAX_OPTIONS_JSON_BYTES: usize = 524_288;
+
+/// Maximum number of top-level keys permitted in `provider_extensions`.
+pub const MAX_PROVIDER_EXTENSIONS: usize = 256;
+
 /// Maximum number of segments allowed in one `ContextManifest`.
 pub const MAX_MANIFEST_SEGMENTS: usize = 4_096;
 

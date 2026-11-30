@@ -19,10 +19,12 @@ use unleash_model_router::context_v2::{
     ContextDataPolicy, ContextLineageStatus, ContextManifest, ContextResolutionEnv,
     ContextSegment, ContextV2Error, ContextValidationTarget, DeclassificationDecision,
     DependencyManifestRef, DurableHistoryItem, ExplicitContextBuildInput, LineageKind,
-    LineageSource, OpaqueMetadata, PolicyRef, ProviderRequestOptions, RecordedManifestState,
+    LineageSource, MAX_MANIFEST_SEGMENTS, MAX_OPTIONS_JSON_BYTES, MAX_PROVIDER_EXTENSIONS,
+    OpaqueMetadata, PolicyRef, ProviderRequestOptions, RecordedManifestState,
     RemoteCorrelationMetadata, RetentionWindow, SegmentAvailability, SegmentKind, SegmentLineage,
-    SegmentSelection, SegmentTrust, SerializedSegmentPayload, reconstruct_explicit_context,
-    validate_and_serialize_context_v2, validate_provider_request_options,
+    SegmentSelection, SegmentTrust, SerializedSegmentPayload, StoredContent,
+    reconstruct_explicit_context, validate_and_serialize_context_v2,
+    validate_provider_request_options,
 };
 use unleash_model_router::transport::{FrozenRequest, ProfileRef, TransportError};
 use unleash_protocol::{ErrorCode, ReasonCode, RetryClass, canonical_sha256};
@@ -375,6 +377,27 @@ fn forbidden_continuation_option_cases() -> Vec<ProviderRequestOptions> {
             provider_extensions: BTreeMap::from([(
                 "compat".to_owned(),
                 json!({"extra": {"conversationId": "conv_camel"}}),
+            )]),
+            ..ProviderRequestOptions::default()
+        },
+        ProviderRequestOptions {
+            provider_extensions: BTreeMap::from([(
+                "headers_like".to_owned(),
+                json!({"Previous-Response-Id": "resp_hyphen"}),
+            )]),
+            ..ProviderRequestOptions::default()
+        },
+        ProviderRequestOptions {
+            provider_extensions: BTreeMap::from([(
+                "upper".to_owned(),
+                json!({"THREAD_ID": "thread_upper"}),
+            )]),
+            ..ProviderRequestOptions::default()
+        },
+        ProviderRequestOptions {
+            provider_extensions: BTreeMap::from([(
+                "continuation_wrap".to_owned(),
+                json!({"arr": [{"Continuation-Token": "tok_hyphen"}]}),
             )]),
             ..ProviderRequestOptions::default()
         },
@@ -1381,5 +1404,601 @@ fn t_f012_010_enforces_retention_destination_and_human_declassification_authorit
     env.register_declassification(decision);
     let ok = validate_and_serialize_context_v2(&manifest, &target, &opts, &env, None)?;
     assert_eq!(ok.items.len(), 1);
+    Ok(())
+}
+
+// E1: Le dérivé ne peut relâcher local_retention ou provider_retention héritées, et une rétention
+// fournisseur inconnue (None) sur cible ApprovedRemote est refusée si un plafond max existe.
+#[test]
+fn t_f012_010_rejects_inherited_retention_relaxation_and_unknown_remote_retention() -> TestResult {
+    let anc_pol = ContextDataPolicy {
+        policy_ref: policy_ref("policy.strict_ret", 1, b"strict-ret-v1"),
+        locality: DataLocality::ApprovedRemote,
+        allowed_destinations: AllowedDestinations::AnyApprovedRemote,
+        acl_principals: BTreeSet::new(),
+        local_retention: RetentionWindow {
+            min_retention_ms: Some(1_000),
+            max_retention_ms: Some(5_000),
+        },
+        provider_retention: RetentionWindow {
+            min_retention_ms: None,
+            max_retention_ms: Some(0),
+        },
+        revoked: false,
+    };
+    let relaxed_min = ContextDataPolicy {
+        policy_ref: policy_ref("policy.rel_min", 1, b"rel-min-v1"),
+        local_retention: RetentionWindow {
+            min_retention_ms: None,
+            max_retention_ms: Some(5_000),
+        },
+        ..anc_pol.clone()
+    };
+    let relaxed_max = ContextDataPolicy {
+        policy_ref: policy_ref("policy.rel_max", 1, b"rel-max-v1"),
+        local_retention: RetentionWindow {
+            min_retention_ms: Some(1_000),
+            max_retention_ms: None,
+        },
+        ..anc_pol.clone()
+    };
+    let relaxed_provider = ContextDataPolicy {
+        policy_ref: policy_ref("policy.rel_prov", 1, b"rel-prov-v1"),
+        provider_retention: RetentionWindow {
+            min_retention_ms: None,
+            max_retention_ms: Some(30_000),
+        },
+        ..anc_pol.clone()
+    };
+
+    let mut env = ContextResolutionEnv::strict_manifest_input();
+    for pol in [&anc_pol, &relaxed_min, &relaxed_max, &relaxed_provider] {
+        env.register_policy(pol.clone());
+    }
+    let summary_bytes = b"bounded summary";
+    env.register_segment_bytes("obj.summary", "1", summary_bytes.to_vec());
+    let target = openai_target();
+    let opts = ProviderRequestOptions::default();
+
+    for bad_pol in [relaxed_min, relaxed_max, relaxed_provider] {
+        let manifest = summary_manifest_for_declassification(
+            summary_bytes,
+            bad_pol.policy_ref,
+            anc_pol.policy_ref.clone(),
+        );
+        let err = validate_and_serialize_context_v2(&manifest, &target, &opts, &env, None)
+            .err()
+            .ok_or("expected retention relaxation DataPolicyConflict")?;
+        assert_eq!(err.reason_code(), ReasonCode::DataPolicyConflict);
+    }
+
+    let strict_manifest = summary_manifest_for_declassification(
+        summary_bytes,
+        anc_pol.policy_ref.clone(),
+        anc_pol.policy_ref,
+    );
+    let mut unknown_ret_target = target;
+    unknown_ret_target.provider_retention_ms = None;
+    let unknown_err =
+        validate_and_serialize_context_v2(&strict_manifest, &unknown_ret_target, &opts, &env, None)
+            .err()
+            .ok_or("expected unknown remote retention rejection")?;
+    assert_eq!(unknown_err.reason_code(), ReasonCode::DataPolicyConflict);
+    Ok(())
+}
+
+// E2: Une source directe dans `purged_or_revoked_sources` est refusée même si les octets sont
+// fournis, et `reconstruct_explicit_context` n'écrase jamais un tombstone purgé/révoqué.
+#[test]
+fn t_f012_010_rejects_direct_purged_or_revoked_source_and_preserves_tombstone() -> TestResult {
+    let mut env = base_env();
+    env.register_segment_bytes("obj.instruction", "1", b"explicit instruction".to_vec());
+    env.purged_or_revoked_sources
+        .insert(("obj.instruction".to_owned(), "1".to_owned()));
+
+    let manifest = valid_standalone_manifest();
+    let target = openai_target();
+    let opts = ProviderRequestOptions::default();
+    let err = validate_and_serialize_context_v2(&manifest, &target, &opts, &env, None)
+        .err()
+        .ok_or("expected direct purged source rejection")?;
+    assert_eq!(err.reason_code(), ReasonCode::ContextLineageIncomplete);
+
+    let policy = public_policy().policy_ref;
+    let items = vec![portable_history_item(
+        0,
+        "essential.instr",
+        SegmentKind::Instruction,
+        SegmentTrust::Control,
+        "must stay purged",
+        &policy,
+    )];
+    let triggers = vec!["trigger.user".to_owned()];
+    let mut recon_env = base_env();
+    recon_env.segment_contents.insert(
+        ("obj.essential.instr".to_owned(), "1".to_owned()),
+        StoredContent {
+            bytes: Vec::new(),
+            content_ref: None,
+            purged: true,
+            revoked: false,
+        },
+    );
+    recon_env.register_segment_bytes("obj.essential.instr", "1", b"attempted resurrect".to_vec());
+    let stored = recon_env
+        .segment_contents
+        .get(&("obj.essential.instr".to_owned(), "1".to_owned()))
+        .ok_or("expected tombstone preserved")?;
+    assert!(stored.purged);
+
+    let recon_err = reconstruct_explicit_context(
+        &build_input(&items, &target, &opts, None, None, &triggers),
+        &recon_env,
+    )
+    .err()
+    .ok_or("expected reconstruction failure on purged tombstone")?;
+    assert_eq!(recon_err.reason_code(), ReasonCode::ContextLineageIncomplete);
+    Ok(())
+}
+
+fn two_segment_derived_manifest(
+    parent_status: ContextLineageStatus,
+    child_claimed_policy: PolicyRef,
+    child_claimed_hash: Sha256Digest,
+) -> (ContextManifest, ContextResolutionEnv) {
+    let policy = public_policy().policy_ref;
+    let doc_bytes = b"parent document";
+    let sum_bytes = b"derived summary";
+    let mut env = base_env();
+    env.register_segment_bytes("obj.parent", "1", doc_bytes.to_vec());
+    env.register_segment_bytes("obj.child", "1", sum_bytes.to_vec());
+
+    let mut parent = retained_source_segment(
+        "seg.parent",
+        SegmentKind::Document,
+        "obj.parent",
+        SegmentTrust::Document,
+        doc_bytes,
+        policy.clone(),
+    );
+    parent.selection = SegmentSelection::Excluded;
+    parent.reason = Some("summarized".to_owned());
+    parent.lineage.status = parent_status;
+
+    let mut child = retained_source_segment(
+        "seg.child",
+        SegmentKind::Summary,
+        "obj.child",
+        SegmentTrust::Document,
+        sum_bytes,
+        policy,
+    );
+    child.lineage = SegmentLineage {
+        kind: LineageKind::Derived,
+        status: ContextLineageStatus::Complete,
+        source_refs: vec![LineageSource {
+            source_ref: "obj.parent".to_owned(),
+            source_revision: Some("1".to_owned()),
+            content_hash: Some(child_claimed_hash),
+            data_policy_ref: Some(child_claimed_policy),
+        }],
+        producer_action_ref: Some(ActionId::from_u128(0xE100)),
+    };
+
+    let mut manifest = valid_standalone_manifest();
+    manifest.segments = vec![parent, child];
+    (manifest, env)
+}
+
+// E3 + T1: Contrôle de cohérence du parent intra-manifeste et refus des décisions de
+// déclassification expirées, révoquées, hors destination ou sur autre digest.
+#[test]
+fn t_f012_010_rejects_divergent_parent_and_invalid_declassification_decisions() -> TestResult {
+    let public_pol = public_policy().policy_ref;
+    let other_pol = policy_ref("policy.other", 1, b"policy-other-v1");
+    let doc_hash = Sha256Digest::from_bytes(b"parent document");
+    let target = openai_target();
+    let opts = ProviderRequestOptions::default();
+
+    let (unknown_parent, env) =
+        two_segment_derived_manifest(ContextLineageStatus::Unknown, public_pol.clone(), doc_hash);
+    assert_eq!(
+        validate_and_serialize_context_v2(&unknown_parent, &target, &opts, &env, None)
+            .err()
+            .ok_or("expected unknown parent lineage failure")?
+            .reason_code(),
+        ReasonCode::ContextLineageIncomplete
+    );
+
+    let (pol_mismatch, mut env) =
+        two_segment_derived_manifest(ContextLineageStatus::Complete, other_pol.clone(), doc_hash);
+    env.register_policy(ContextDataPolicy::public_approved_remote(other_pol));
+    assert_eq!(
+        validate_and_serialize_context_v2(&pol_mismatch, &target, &opts, &env, None)
+            .err()
+            .ok_or("expected parent policy divergence conflict")?
+            .reason_code(),
+        ReasonCode::DataPolicyConflict
+    );
+
+    let (hash_mismatch, env) = two_segment_derived_manifest(
+        ContextLineageStatus::Complete,
+        public_pol.clone(),
+        Sha256Digest::from_bytes(b"wrong-parent-hash"),
+    );
+    assert_eq!(
+        validate_and_serialize_context_v2(&hash_mismatch, &target, &opts, &env, None)
+            .err()
+            .ok_or("expected parent hash divergence")?
+            .reason_code(),
+        ReasonCode::ContextLineageIncomplete
+    );
+
+    let (mut dup_parent, env) =
+        two_segment_derived_manifest(ContextLineageStatus::Complete, public_pol, doc_hash);
+    if let Some(mut clone_seg) = dup_parent.segments.first().cloned() {
+        clone_seg.id = "seg.parent.dup".to_owned();
+        dup_parent.segments.push(clone_seg);
+    }
+    assert_eq!(
+        validate_and_serialize_context_v2(&dup_parent, &target, &opts, &env, None)
+            .err()
+            .ok_or("expected duplicate source revision rejection")?
+            .reason_code(),
+        ReasonCode::ContextLineageIncomplete
+    );
+
+    assert_invalid_declassification_cases(&target, &opts)
+}
+
+fn assert_invalid_declassification_cases(
+    target: &ContextValidationTarget,
+    opts: &ProviderRequestOptions,
+) -> TestResult {
+    let local_pol = local_only_policy();
+    let remote_pol = public_policy();
+    let summary_bytes = b"declassified summary";
+    let summary_hash = Sha256Digest::from_bytes(summary_bytes);
+    let mut env = ContextResolutionEnv::strict_manifest_input();
+    env.register_policy(local_pol.clone());
+    env.register_policy(remote_pol.clone());
+    env.register_segment_bytes("obj.summary", "1", summary_bytes.to_vec());
+
+    let decl_ref = policy_ref("decl.bounds", 1, b"decl-bounds-v1");
+    let mut manifest = summary_manifest_for_declassification(
+        summary_bytes,
+        remote_pol.policy_ref.clone(),
+        local_pol.policy_ref.clone(),
+    );
+    if let Some(seg) = manifest.segments.first_mut() {
+        seg.declassification_ref = Some(decl_ref.clone());
+    }
+    let valid_decl = DeclassificationDecision {
+        decision_ref: decl_ref,
+        authorized_by_human: true,
+        principal_id: "actor:human".to_owned(),
+        before_policy_refs: vec![local_pol.policy_ref],
+        after_policy_ref: remote_pol.policy_ref,
+        target_content_digest: summary_hash,
+        allowed_destinations: BTreeSet::from([OPENAI_PROFILE.to_owned()]),
+        valid_until_ms: TimestampMs::new(NOW_MS.as_i64() + 1_000),
+        revoked: false,
+    };
+
+    let expired = DeclassificationDecision {
+        valid_until_ms: TimestampMs::new(NOW_MS.as_i64() - 1),
+        ..valid_decl.clone()
+    };
+    let revoked = DeclassificationDecision {
+        revoked: true,
+        ..valid_decl.clone()
+    };
+    let wrong_dest = DeclassificationDecision {
+        allowed_destinations: BTreeSet::from(["other.provider.v1".to_owned()]),
+        ..valid_decl.clone()
+    };
+    let wrong_digest = DeclassificationDecision {
+        target_content_digest: Sha256Digest::from_bytes(b"different-segment"),
+        ..valid_decl
+    };
+
+    for bad in [expired, revoked, wrong_dest, wrong_digest] {
+        env.register_declassification(bad);
+        let err = validate_and_serialize_context_v2(&manifest, target, opts, &env, None)
+            .err()
+            .ok_or("expected invalid declassification rejection")?;
+        assert_eq!(err.reason_code(), ReasonCode::DataPolicyConflict);
+    }
+    Ok(())
+}
+
+// E4: Un contexte validé `LocalOnly` est refusé par les transports HTTPS distants, et un bloc
+// `provider_opaque` Anthropic ne peut jamais être émis dans un corps OpenAI (ni l'inverse).
+#[test]
+fn t_f012_010_enforces_target_locality_and_dialect_isolation_on_validated_context() -> TestResult {
+    let mut env = base_env();
+    env.register_segment_bytes("obj.instruction", "1", b"local instruction".to_vec());
+    let local_pol = local_only_policy().policy_ref;
+    let mut local_manifest = valid_standalone_manifest();
+    if let Some(seg) = local_manifest.segments.first_mut() {
+        seg.content_hash = Some(Sha256Digest::from_bytes(b"local instruction"));
+        seg.size_bytes = Some(17);
+        seg.effective_data_policy_ref = Some(local_pol);
+    }
+    let mut local_target = openai_target();
+    local_target.target_locality = DataLocality::LocalOnly;
+    let opts = ProviderRequestOptions::default();
+    let local_ctx =
+        validate_and_serialize_context_v2(&local_manifest, &local_target, &opts, &env, None)?;
+    assert_eq!(local_ctx.target_locality(), DataLocality::LocalOnly);
+
+    let secret = SecretRef::new("fixture-secret")?;
+    let resp_err = FrozenRequest::from_explicit_context(
+        "https://localhost:443/v1/responses",
+        "gpt-6.1-sol",
+        &local_ctx,
+        &opts,
+        openai_profile()?,
+        secret.clone(),
+    )
+    .err()
+    .ok_or("expected LocalOnly rejection in FrozenRequest")?;
+    assert!(matches!(
+        resp_err,
+        TransportError::ContextV2(ContextV2Error::DataPolicyConflict { .. })
+    ));
+
+    let (mut anth_manifest, mut anth_env, dep_id, dep_digest) = setup_opaque_fixture();
+    anth_manifest.model_profile_ref = ANTHROPIC_PROFILE.to_owned();
+    anth_manifest.provider_profile_ref = ANTHROPIC_PROFILE.to_owned();
+    anth_manifest.model_id = "claude-fable-5-2".to_owned();
+    if let Some(opaque) = anth_manifest.segments.get_mut(2)
+        && let Some(meta) = &mut opaque.opaque_metadata
+    {
+        meta.provider_profile_ref = ANTHROPIC_PROFILE.to_owned();
+        meta.dialect_ref = ANTHROPIC_DIALECT.to_owned();
+    }
+    anth_env.register_manifest_state(RecordedManifestState::intact(dep_id, dep_digest));
+    let anth_ctx = validate_and_serialize_context_v2(
+        &anth_manifest,
+        &anthropic_target(),
+        &opts,
+        &anth_env,
+        None,
+    )?;
+    assert_eq!(anth_ctx.target_dialect_ref(), ANTHROPIC_DIALECT);
+
+    let cross_body_err = anth_ctx
+        .to_openai_responses_body("claude-fable-5-2", &opts)
+        .err()
+        .ok_or("expected Anthropic opaque rejection in OpenAI serializer")?;
+    assert_eq!(cross_body_err.reason_code(), ReasonCode::DataPolicyConflict);
+
+    let local_msg_err = MessagesRequest::from_explicit_context(
+        "https://localhost:443/v1/messages",
+        "claude-fable-5-2",
+        &local_ctx,
+        &opts,
+        openai_profile()?,
+        secret,
+    )
+    .err()
+    .ok_or("expected LocalOnly rejection in MessagesRequest")?;
+    assert!(matches!(
+        local_msg_err,
+        TransportError::ContextV2(ContextV2Error::DataPolicyConflict { .. })
+    ));
+    Ok(())
+}
+
+// E5: Un antécédent `Accessible` invalide le bloc `provider_opaque`, et une exclusion multi-sauts
+// retire automatiquement le bloc opaque non essentiel lors de la reconstruction durable.
+#[test]
+fn t_f012_010_opaque_rejects_accessible_ancestor_and_drops_multihop_excluded() -> TestResult {
+    let (mut manifest, env, _, _) = setup_opaque_fixture();
+    if let Some(user_seg) = manifest.segments.get_mut(1) {
+        user_seg.selection = SegmentSelection::Accessible;
+    }
+    let target = openai_target();
+    let opts = ProviderRequestOptions::default();
+    let acc_err = validate_and_serialize_context_v2(&manifest, &target, &opts, &env, None)
+        .err()
+        .ok_or("expected Accessible antecedent rejection on provider_opaque")?;
+    assert_eq!(acc_err.reason_code(), ReasonCode::ContextLineageIncomplete);
+
+    let policy = public_policy().policy_ref;
+    let dep_id = ManifestId::from_u128(0xE500);
+    let dep_digest = Sha256Digest::from_bytes(b"e5-dep");
+    let mut recon_env = base_env();
+    recon_env.register_manifest_state(RecordedManifestState::intact(dep_id, dep_digest));
+
+    let instr = portable_history_item(
+        0,
+        "instr",
+        SegmentKind::Instruction,
+        SegmentTrust::Control,
+        "System prompt.",
+        &policy,
+    );
+    let mut doc_b = portable_history_item(
+        1,
+        "doc_b",
+        SegmentKind::Document,
+        SegmentTrust::Document,
+        "Intermediate portable doc.",
+        &policy,
+    );
+    doc_b.lineage = SegmentLineage {
+        kind: LineageKind::Derived,
+        status: ContextLineageStatus::Complete,
+        source_refs: vec![LineageSource {
+            source_ref: "obj.doc_a".to_owned(),
+            source_revision: Some("1".to_owned()),
+            content_hash: Some(Sha256Digest::from_bytes(b"Root excluded doc.")),
+            data_policy_ref: Some(policy.clone()),
+        }],
+        producer_action_ref: Some(ActionId::from_u128(0xE501)),
+    };
+    let mut opaque_c = make_opaque_history_item(2, "opaque_c", dep_id, dep_digest, &policy, false);
+    opaque_c.lineage.source_refs = vec![LineageSource {
+        source_ref: "obj.doc_b".to_owned(),
+        source_revision: Some("1".to_owned()),
+        content_hash: Some(Sha256Digest::from_bytes(b"Intermediate portable doc.")),
+        data_policy_ref: Some(policy.clone()),
+    }];
+    let mut doc_a = portable_history_item(
+        10,
+        "doc_a",
+        SegmentKind::Document,
+        SegmentTrust::Document,
+        "Root excluded doc.",
+        &policy,
+    );
+    doc_a.essential = false;
+    doc_a.pre_excluded_reason = Some("excluded_after_review".to_owned());
+
+    let triggers = vec!["trigger.multihop".to_owned()];
+    let items = vec![
+        instr.clone(),
+        doc_b.clone(),
+        opaque_c.clone(),
+        doc_a.clone(),
+    ];
+    let rebuilt = reconstruct_explicit_context(
+        &build_input(&items, &target, &opts, None, None, &triggers),
+        &recon_env,
+    )?;
+    assert_eq!(rebuilt.items.len(), 2);
+    assert_eq!(rebuilt.exclusions.len(), 2);
+    assert!(
+        rebuilt
+            .items
+            .iter()
+            .all(|item| item.kind != SegmentKind::ProviderOpaque)
+    );
+
+    let mut essential_opaque = opaque_c;
+    essential_opaque.essential = true;
+    let blocking_items = vec![instr, doc_b, essential_opaque, doc_a];
+    let ess_err = reconstruct_explicit_context(
+        &build_input(&blocking_items, &target, &opts, None, None, &triggers),
+        &recon_env,
+    )
+    .err()
+    .ok_or("expected essential multi-hop opaque rejection")?;
+    assert_eq!(ess_err.reason_code(), ReasonCode::ContextLineageIncomplete);
+    Ok(())
+}
+
+fn build_diamond_dag_manifest(
+    levels: u32,
+    env: &mut ContextResolutionEnv,
+    policy: &PolicyRef,
+) -> ContextManifest {
+    let bytes = b"n";
+    let hash = Sha256Digest::from_bytes(bytes);
+    env.register_segment_bytes("dag.root", "1", bytes.to_vec());
+
+    let mut segments = vec![retained_source_segment(
+        "dag.root",
+        SegmentKind::Document,
+        "dag.root",
+        SegmentTrust::Document,
+        bytes,
+        policy.clone(),
+    )];
+    for level in 1_u32..=levels {
+        let parents = if level == 1 {
+            vec!["dag.root".to_owned()]
+        } else {
+            vec![format!("dag.a_{}", level - 1), format!("dag.b_{}", level - 1)]
+        };
+        for branch in ["a", "b"] {
+            let src = format!("dag.{branch}_{level}");
+            env.register_segment_bytes(&src, "1", bytes.to_vec());
+            let mut seg = retained_source_segment(
+                &src,
+                SegmentKind::Document,
+                &src,
+                SegmentTrust::Document,
+                bytes,
+                policy.clone(),
+            );
+            seg.lineage = SegmentLineage {
+                kind: LineageKind::Derived,
+                status: ContextLineageStatus::Complete,
+                source_refs: parents
+                    .iter()
+                    .map(|parent| LineageSource {
+                        source_ref: parent.clone(),
+                        source_revision: Some("1".to_owned()),
+                        content_hash: Some(hash),
+                        data_policy_ref: Some(policy.clone()),
+                    })
+                    .collect(),
+                producer_action_ref: Some(ActionId::from_u128(u128::from(level) * 10)),
+            };
+            segments.push(seg);
+        }
+    }
+
+    let mut dag_manifest = valid_standalone_manifest();
+    dag_manifest.segments = segments;
+    dag_manifest
+}
+
+// B3 + B4: DAG en diamant à 30 niveaux validé en temps linéaire, et plafonds JSON appliqués avant
+// toute allocation massive.
+#[test]
+fn t_f012_010_validates_diamond_dag_linearly_and_bounds_huge_json_allocations() -> TestResult {
+    let policy = public_policy().policy_ref;
+    let mut env = base_env();
+    let dag_manifest = build_diamond_dag_manifest(30, &mut env, &policy);
+    let target = openai_target();
+    let opts = ProviderRequestOptions::default();
+    let ok = validate_and_serialize_context_v2(&dag_manifest, &target, &opts, &env, None)?;
+    assert_eq!(ok.items.len(), 61);
+
+    let too_big_json = format!(
+        "{{\"extra\":\"{}\"}}",
+        "a".repeat(MAX_OPTIONS_JSON_BYTES.saturating_add(16))
+    );
+    assert!(matches!(
+        ProviderRequestOptions::from_json_str(&too_big_json),
+        Err(ContextV2Error::InvalidManifest { .. })
+    ));
+
+    let too_many_exts: BTreeMap<String, Value> = (0..=MAX_PROVIDER_EXTENSIONS)
+        .map(|idx| (format!("ext_{idx}"), json!(idx)))
+        .collect();
+    let ext_opts = ProviderRequestOptions {
+        provider_extensions: too_many_exts,
+        ..ProviderRequestOptions::default()
+    };
+    assert!(matches!(
+        validate_provider_request_options(&ext_opts),
+        Err(ContextV2Error::InvalidManifest { .. })
+    ));
+
+    let flat_arr_opts = ProviderRequestOptions {
+        provider_extensions: BTreeMap::from([("huge".to_owned(), json!(vec![1_u32; 20_000]))]),
+        ..ProviderRequestOptions::default()
+    };
+    assert!(matches!(
+        validate_provider_request_options(&flat_arr_opts),
+        Err(ContextV2Error::InvalidManifest { .. })
+    ));
+
+    let mut huge_manifest = serde_json::to_value(valid_standalone_manifest())?;
+    if let Some(obj) = huge_manifest.as_object_mut() {
+        obj.insert(
+            "segments".to_owned(),
+            Value::Array(vec![Value::Null; MAX_MANIFEST_SEGMENTS.saturating_add(1)]),
+        );
+    }
+    assert!(matches!(
+        ContextManifest::from_json_value(&huge_manifest),
+        Err(ContextV2Error::InvalidManifest { .. })
+    ));
     Ok(())
 }

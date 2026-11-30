@@ -29,7 +29,7 @@ use crate::provider_answer::{
 };
 use crate::transport::{
     BrokerDispatch, MAX_EXPLICIT_BODY, ProfileRef, RateLimited, RetryAfter, TransportError,
-    finalize_explicit_body, https_client_builder, parse_https_route,
+    check_approved_remote_context, finalize_explicit_body, https_client_builder, parse_https_route,
 };
 
 /// Distinct authority binding; a Responses authorization does not grant Messages.
@@ -130,8 +130,8 @@ impl MessagesRequest {
     /// Freeze an HTTPS `/v1/messages` request from a validated Context v2 explicit history bundle.
     ///
     /// # Errors
-    /// Rejects mismatched profiles, forbidden continuation references in options or nested
-    /// extensions, invalid endpoints, and oversized payloads before any network dispatch.
+    /// Rejects non-remote (`local_only`) contexts, mismatched profiles or dialects, forbidden
+    /// continuation references, invalid endpoints, and oversized payloads before any dispatch.
     pub fn from_explicit_context(
         endpoint: &str,
         model: &str,
@@ -142,9 +142,7 @@ impl MessagesRequest {
     ) -> Result<Self, TransportError> {
         validate_provider_request_options(options)?;
         let endpoint = parse_https_route(endpoint, "/v1/messages", model)?;
-        if context.manifest.provider_profile_ref != profile.id {
-            return Err(TransportError::InvalidRequest);
-        }
+        check_approved_remote_context(context, &profile)?;
         let body = context.to_anthropic_messages_body(model, options)?;
         if body.to_string().len() > MAX_EXPLICIT_BODY {
             return Err(TransportError::InvalidRequest);
