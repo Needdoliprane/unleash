@@ -8966,3 +8966,94 @@ rendez-vous explicite) ; préexistence sur la base non établie ;
 only, sujet t1) ; les tests réels de la source non rejoués ; l'étiquette
 `failed_start` n'est prouvée que par le binaire réel, pas par un témoin
 du workspace.
+## 30 novembre — Lignes ouvertes portées par les revues et les cadrages (ROOT)
+
+Écrites par ROOT d'après les deux revues indépendantes de la tranche « réveil automatique du
+worker F003 » (`b9b3325b`), les deux revues de `unleash dev seed` (`297073e7`), le cadrage de la
+tranche « chemin produit des dialectes cloud » et la lecture de la CI de `dev@a9521428`. Une ligne
+ouverte n'est ni un acquis ni un échec : elle dit ce qui manque, qui le lèvera et à quelle condition.
+
+### Réveil automatique du worker (F003)
+
+- **Libération d'une place par le vrai binaire.** Le réveil sur
+  publication d'une place rendue est
+  prouvé par trois témoins de bibliothèque (`t_f003_005_released_{invocation,replay_worker,
+  provider_probe}_seat_wakes_the_next_candidate_once`). Le parcours réel ne l'est pas : la
+  libération passe par `DaemonHandle::complete_execution_checkpoint`, port sans appelant produit
+  (réservé au raccord M3), et par des écritures de fixture. Levée : réconciliation M3, qui
+  apporte la vraie fin d'exécution ; témoin e2e au binaire réel à écrire alors.
+- **Compatibilité de révision `unleashd` ↔ `unleash-agent-worker`.** La
+  seule garde du worker
+  voisin est son existence (`is_file`). Un voisin d'une autre révision sera lancé ; le comportement
+  (refus propre, échec certain, issue inconnue) n'est pas établi. La garde « voisin présent mais
+  non exécutable → refus avant engagement » est demandée dans la tranche ; la compatibilité de
+  révision reste à définir (négociation de version au handshake du protocole privé hôte, ou
+  vérification d'empreinte au moment de la sélection).
+- **Coût par réveil.** Toute publication réveille l'ordonnanceur ; un
+  tour coûte au moins deux
+  instantanés du pool, une lecture des affectations en file et une transaction sous le writer même
+  sans admission. Non mesuré à 50 et 500 unités en file. Une mesure est demandée à l'auteur ; un
+  debounce ou un filtrage par type d'événement suivra si elle dépasse.
+- **Vivacité sans horloge.** Aucun réveil différé n'est programmé : une
+  attestation terminée en
+  erreur ou un report ne reprennent qu'à la publication suivante. Un réveil de sécurité périodique
+  borné est une option à arbitrer.
+- **Blocs en tête de file entre familles.** Une unité admissible d'une
+  autre famille en tête arrête
+  le tour des invocations ; à vérifier à la sortie de M3 que chaque famille dispose de son réveil,
+  sinon une sonde en tête retient indéfiniment les affectations.
+- **Révocation entre attestation et réveil.** Le refus du writer n'est
+  journalisé qu'en `debug!` ;
+  aucun témoin ne joue « attester, révoquer, réveiller → aucun démarrage ». Demandés dans la
+  tranche (journal `info!` motivé, témoin de bibliothèque).
+
+### `unleash dev seed` (outil d'amorçage des données de développement)
+
+- **Jeu sans workflow, run, tentative, agent ni terminal.** Aucune
+  opération publique ne publie de
+  version de workflow à cette révision (`PublishWorkflowVersion` refusée par `authorize_command`,
+  `crates/unleash-daemon/src/auth.rs` ; `CreateRun` exige une source publiée). Décision : accepté
+  pour la tranche ; jamais d'écriture directe au Store (un second écrivain du ledger, contraire à
+  ADR-23). Levée : premier lot qui touchera aux runs, après la réconciliation M3 ; le détecteur
+  de contrat doit rougir dès qu'une opération de publication ou de run devient acceptée.
+- **Isolement partiel du daemon de développement.** `--data-root` ne
+  déplace que les données ;
+  `config`, `Logs` et `Caches` restent partagés avec le daemon réel de l'utilisateur
+  (`crates/unleash-platform/src/paths.rs`). À décider : un mécanisme produit de relocalisation
+  (profil de développement) ou une ligne d'écarts assumée pour t0.
+- **Chemin macOS jamais exécuté.** La recette du guide (rendez-vous
+  canonique, binaire voisin) est
+  déduite du code ; aucune exécution native macOS n'est journalisée (règle du poste : Rust dans
+  Docker ; contrôles propres au Mac par le runner dédié).
+
+### Chemin produit des dialectes cloud (F012)
+
+- **Écart entre modèle demandé et modèle rapporté.** Enregistré comme
+  signal (paire exacte dans le
+  manifeste et le reçu, REQ-MODEL-017) ; aucune politique. À définir au dossier (T-F012-014) :
+  alias contre identité exacte, effet sur la qualification.
+- **Attente bornée du 429 et classement des réponses après envoi.**
+  Décision : 400, 401, 403, 404,
+  413, 415, 422 = échec certain sans génération ; tout le reste après envoi = issue inconnue ; 429
+  inchangé jusqu'à l'échange commun HTTP+SSE de la crate routeur (reprise bornée incluse), qui
+  remplacera trois implémentations séparées.
+- **`qualification` figé à `"required"` au contrat wire.** Aucune valeur
+  ouverte dans la tranche ;
+  si la lecture de « version activée » s'avère impossible par les opérations existantes, une
+  correction de contrat sera proposée et groupée avec les changements de contrat de M3.
+
+### Intermittence propre à macOS sur la CI
+
+- **`t_f012_015_owned_inventory_gets_only_from_verified_peer`**
+  (`dev@a9521428`, exécution
+  `46336024513`, deux tentatives) : échec rapide, binaire et dépendances inchangés depuis trois
+  réussites. Cause probable, non établie : le contrôle du pair propriétaire de `unleash-platform`
+  échoue fermement quand un autre thread du processus observé ferme un descripteur pendant la
+  lecture. En production, le processus observé est le daemon, qui ouvre et ferme des connexions :
+  même défaut attendu sur le Mac de la cible t0. Tranche de diagnostic ouverte ; preuve finale :
+  série d'exécutions vertes du job macOS.
+- **Tests `cfg(target_os = "macos")` et couverture du banc.** Ils ne
+  tournent que sur le runner
+  macOS de la CI ; une assertion muette y coûte une exécution par hypothèse. Règle : toute
+  assertion d'un test macOS-only imprime l'issue complète.
+
