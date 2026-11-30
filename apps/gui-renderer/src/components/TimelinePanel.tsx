@@ -178,16 +178,8 @@ export function TimelinePanel({
         </div>
       </div>
 
-      <div
-        style={{
-          display: "flex",
-          justifyContent: "space-between",
-          alignItems: "center",
-          marginTop: "10px",
-          gap: "8px",
-        }}
-      >
-        <div style={{ display: "flex", gap: "8px" }}>
+      <div className="timeline-pagination">
+        <div className="timeline-pagination-actions">
           <Button
             className="control-button"
             isDisabled={!canPrev}

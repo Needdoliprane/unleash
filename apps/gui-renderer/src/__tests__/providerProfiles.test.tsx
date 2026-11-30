@@ -689,7 +689,9 @@ describe("T-F012-018 — lecture des profils dans Settings", () => {
       }
     });
 
-    expect(invoke).not.toHaveBeenCalled();
+    expect(invoke.mock.calls).toEqual([
+      ["op_get_daemon_status", { input: { project_id: null, payload: {} } }],
+    ]);
     await user.click(screen.getByRole("tab", { name: /Settings/ }));
     const profile = await screen.findByRole("button", { name: /first-v2/ });
     expect(invoke).toHaveBeenCalledWith("op_list_provider_profiles", {
@@ -718,6 +720,7 @@ describe("T-F012-018 — lecture des profils dans Settings", () => {
       },
     });
     expect(invoke.mock.calls.map(([command]) => command)).toEqual([
+      "op_get_daemon_status",
       "op_list_projects",
       "op_list_provider_profiles",
       "op_get_provider_profile",
@@ -910,6 +913,7 @@ describe("T-F012-018 — lecture de l’inventaire observé", () => {
     expect(withoutDetails).toHaveTextContent(/^modèle-sans-métadonnées$/u);
     expect(screen.getAllByText("Qualification requise")).toHaveLength(2);
     expect(invoke.mock.calls.map(([operation]) => operation)).toEqual([
+      "op_get_daemon_status",
       "op_list_projects",
       "op_list_provider_profiles",
       "op_get_provider_profile",
