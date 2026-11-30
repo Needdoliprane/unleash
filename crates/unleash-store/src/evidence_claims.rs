@@ -515,8 +515,9 @@ fn validate_evidence_fields(
     if snapshot_ref.trim().is_empty() || producer_id.trim().is_empty() || schema_version == 0 {
         return Err(StoreError::InvalidArgument {
             reason: None,
-            message: "evidence requires non-empty snapshot_ref, producer_id and schema_version >= 1"
-                .to_owned(),
+            message:
+                "evidence requires non-empty snapshot_ref, producer_id and schema_version >= 1"
+                    .to_owned(),
         });
     }
     Ok(())

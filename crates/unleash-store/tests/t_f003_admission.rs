@@ -1330,7 +1330,11 @@ fn assert_claim_negative_cases(
     for (judgment_id, observations, expected) in [
         (0x7201_u128, vec![], ReasonCode::EvidenceUnavailable),
         (0x7202, vec![claim_id], ReasonCode::EvidenceUnavailable),
-        (0x7203, vec![obs_wrong_snap], ReasonCode::EvidenceSnapshotMismatch),
+        (
+            0x7203,
+            vec![obs_wrong_snap],
+            ReasonCode::EvidenceSnapshotMismatch,
+        ),
         (0x7204, vec![obs_failed], ReasonCode::ClaimContradicted),
         (0x7205, vec![obs_unknown], ReasonCode::EvidenceUnavailable),
     ] {
@@ -1471,7 +1475,13 @@ fn publish_registry_version_num(
                   (evaluation_report_id,subject_kind,subject_id,required_checks,judge_policy,
                    result,content_hash,created_at_ms)
                  VALUES (?1,?2,?3,'[]','fixture','passed',?4,?5)",
-                rusqlite::params![evaluation, kind, version_id, digest.to_string(), time.as_i64()],
+                rusqlite::params![
+                    evaluation,
+                    kind,
+                    version_id,
+                    digest.to_string(),
+                    time.as_i64()
+                ],
             )?;
             tx.execute(
                 "INSERT OR IGNORE INTO registry_entries
@@ -1550,10 +1560,8 @@ fn build_late_binding_fixture(
         },
     );
     let project = create.project_id.unwrap();
-    let scope_hash: Sha256Digest = serde_json::from_value(
-        create.payload.get("scope_manifest_hash").unwrap().clone(),
-    )
-    .unwrap();
+    let scope_hash: Sha256Digest =
+        serde_json::from_value(create.payload.get("scope_manifest_hash").unwrap().clone()).unwrap();
     (fixture, create, caller, project, captured_wf, scope_hash)
 }
 
@@ -1580,6 +1588,72 @@ fn build_role_doc(
     obj.insert("skills".to_owned(), json!([skill]));
     obj.insert("requested_capabilities".to_owned(), json!(caps));
     role
+}
+
+fn publish_candidate_roles(
+    fixture: &workflow_run::Fixture,
+    principal: &str,
+    project: unleash_domain::ProjectId,
+    scope: &serde_json::Value,
+) {
+    use serde_json::json;
+
+    let next_skill = json!({"id": "skill.fixture", "version": 2, "scope": scope});
+    let bad_skill = json!({"id": "skill.bad-contract", "version": 1, "scope": scope});
+    let read = ["fs.read"];
+    let over = ["fs.read", "shell.exec"];
+    let none: [&str; 0] = [];
+    for (entry, ver_id, ver_num, level, skill_ref, caps) in [
+        (
+            "role.fixture",
+            "role-v2",
+            2_u32,
+            "N",
+            next_skill.clone(),
+            read.as_slice(),
+        ),
+        (
+            "role.fixture",
+            "role-v3",
+            3,
+            "N",
+            next_skill.clone(),
+            read.as_slice(),
+        ),
+        (
+            "role.over-cap",
+            "role-over-cap-v1",
+            1,
+            "N",
+            next_skill.clone(),
+            over.as_slice(),
+        ),
+        (
+            "role.wrong-level",
+            "role-wrong-level-v1",
+            1,
+            "N+1",
+            next_skill,
+            none.as_slice(),
+        ),
+        (
+            "role.bad-contract",
+            "role-bad-contract-v1",
+            1,
+            "N",
+            bad_skill,
+            none.as_slice(),
+        ),
+    ] {
+        let doc = build_role_doc(entry, ver_num, level, (project, principal), skill_ref, caps);
+        publish_registry_version_num(
+            fixture,
+            principal,
+            project,
+            ("role", entry, ver_id, ver_num),
+            &doc,
+        );
+    }
 }
 
 fn publish_v2_and_incompatible_candidates(
@@ -1628,28 +1702,7 @@ fn publish_v2_and_incompatible_candidates(
         ("skill", "skill.bad-contract", "skill-bad-v1", 1),
         &bad_skill,
     );
-
-    let next_skill = json!({"id": "skill.fixture", "version": 2, "scope": scope});
-    let bad_skill = json!({"id": "skill.bad-contract", "version": 1, "scope": scope});
-    let read = ["fs.read"];
-    let over = ["fs.read", "shell.exec"];
-    let none: [&str; 0] = [];
-    for (entry, ver_id, ver_num, level, skill_ref, caps) in [
-        ("role.fixture", "role-v2", 2_u32, "N", next_skill.clone(), read.as_slice()),
-        ("role.fixture", "role-v3", 3, "N", next_skill.clone(), read.as_slice()),
-        ("role.over-cap", "role-over-cap-v1", 1, "N", next_skill.clone(), over.as_slice()),
-        ("role.wrong-level", "role-wrong-level-v1", 1, "N+1", next_skill, none.as_slice()),
-        ("role.bad-contract", "role-bad-contract-v1", 1, "N", bad_skill, none.as_slice()),
-    ] {
-        let doc = build_role_doc(entry, ver_num, level, (project, principal), skill_ref, caps);
-        publish_registry_version_num(
-            fixture,
-            principal,
-            project,
-            ("role", entry, ver_id, ver_num),
-            &doc,
-        );
-    }
+    publish_candidate_roles(fixture, principal, project, &scope);
 
     let mut next_workflow = workflow_initial.clone();
     next_workflow
@@ -1918,7 +1971,12 @@ fn t_f003_008_engaged_workflow_and_bindings_immutable_with_late_slot_under_ceili
     fixture
         .store
         .start_prepared_workflow_run(
-            fixture.envelope(23, workflow_run::RUN.as_uuid(), Revision::new(1), "StartRun"),
+            fixture.envelope(
+                23,
+                workflow_run::RUN.as_uuid(),
+                Revision::new(1),
+                "StartRun",
+            ),
             caller.clone(),
         )
         .unwrap();
@@ -2137,7 +2195,7 @@ fn assert_frozen_during_drain(store: &UnleashStore, object: Sha256Digest, candid
     observe(store, object);
     let snap = store.execution_admission_snapshot(POOL).unwrap();
     assert!(matches!(
-        store.commit_execution_admission(POOL, snap.token, |_| Ok(proposal(unit(candidate)))),
+        store.commit_execution_admission(POOL, snap.token, move |_| Ok(proposal(unit(candidate)))),
         Err(StoreError::CapacityBlocked(_))
     ));
     let state = store.execution_pool_state(POOL).unwrap();

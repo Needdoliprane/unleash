@@ -144,12 +144,11 @@ impl UnleashStore {
         validate_request(&request)?;
         let config = self.config().clone();
         let prepared = self.read_snapshot(|conn, _| prepare_binding(conn, &config, &request))?;
-        let byte_length = u64::try_from(prepared.bytes.len()).map_err(|_| {
-            StoreError::InvalidArgument {
+        let byte_length =
+            u64::try_from(prepared.bytes.len()).map_err(|_| StoreError::InvalidArgument {
                 reason: None,
                 message: "late binding document exceeds maximum size".to_owned(),
-            }
-        })?;
+            })?;
         let run_id_text = request.run_id.to_string();
         let prepared_handle = self.prepare_object(PrepareObjectRequest {
             object_hash: prepared.bound_versions_hash,
@@ -226,7 +225,10 @@ fn prepare_binding(
         Some(RunBinding::Bound { .. }) => {
             return Err(contract_err(
                 ReasonCode::BindingAlreadyEngaged,
-                format!("slot '{}' is already fixed in the run plan", request.slot_id),
+                format!(
+                    "slot '{}' is already fixed in the run plan",
+                    request.slot_id
+                ),
             ));
         }
         None => {
@@ -348,8 +350,7 @@ fn verify_contract_profile_v1(
             "unsupported late slot contract profile",
         ));
     }
-    let skill: SkillDoc =
-        workflow_run_plan::read_document(conn, config, entry_skill.content_hash)?;
+    let skill: SkillDoc = workflow_run_plan::read_document(conn, config, entry_skill.content_hash)?;
     if canonical_sha256(&skill.input_schema)?.hex() != profile.input_schema_sha256
         || canonical_sha256(&skill.output_schema)?.hex() != profile.output_schema_sha256
     {
@@ -361,9 +362,11 @@ fn verify_contract_profile_v1(
     let mut required_ids = BTreeSet::new();
     for req_rule in &profile.required_rules {
         required_ids.insert(req_rule.id.as_str());
-        let matched = skill.contract.rules.iter().find(|rule| {
-            rule.get("id").and_then(Value::as_str) == Some(req_rule.id.as_str())
-        });
+        let matched = skill
+            .contract
+            .rules
+            .iter()
+            .find(|rule| rule.get("id").and_then(Value::as_str) == Some(req_rule.id.as_str()));
         let Some(candidate_rule) = matched else {
             return Err(contract_err(
                 ReasonCode::IncompatibleRole,
@@ -373,7 +376,10 @@ fn verify_contract_profile_v1(
         if canonical_sha256(candidate_rule)?.hex() != req_rule.sha256 {
             return Err(contract_err(
                 ReasonCode::IncompatibleRole,
-                format!("contract rule '{}' digest differs from profile", req_rule.id),
+                format!(
+                    "contract rule '{}' digest differs from profile",
+                    req_rule.id
+                ),
             ));
         }
     }
@@ -388,12 +394,15 @@ fn verify_contract_profile_v1(
             continue;
         }
         let severity_ok = rule.get("severity").and_then(Value::as_str) == Some("required");
-        let validator_ok = rule.get("validator").and_then(Value::as_str).is_some_and(|v| {
-            profile
-                .allowed_extension_validators
-                .iter()
-                .any(|allowed| allowed == v)
-        });
+        let validator_ok = rule
+            .get("validator")
+            .and_then(Value::as_str)
+            .is_some_and(|v| {
+                profile
+                    .allowed_extension_validators
+                    .iter()
+                    .any(|allowed| allowed == v)
+            });
         if !severity_ok || !validator_ok {
             return Err(contract_err(
                 ReasonCode::IncompatibleRole,
@@ -451,9 +460,8 @@ fn commit_late_binding_tx(
     )?;
 
     let next_revision = header.revision.next();
-    let expected_i64 = i64::try_from(header.revision.as_u64()).map_err(|_| {
-        StoreError::InvariantViolation("workflow run revision overflow".to_owned())
-    })?;
+    let expected_i64 = i64::try_from(header.revision.as_u64())
+        .map_err(|_| StoreError::InvariantViolation("workflow run revision overflow".to_owned()))?;
     let next_i64 = i64::try_from(next_revision.as_u64()).map_err(|_| {
         StoreError::InvariantViolation("workflow run next revision overflow".to_owned())
     })?;
@@ -618,7 +626,7 @@ fn load_run_header(conn: &Connection, run_id: RunId) -> Result<RunHeader, StoreE
         def_hash_str,
         bundle_hash_str,
         state,
-        rev_i64,
+        raw_revision,
     )) = row
     else {
         return Err(StoreError::NotFound(format!("workflow run {run_id}")));
@@ -626,7 +634,7 @@ fn load_run_header(conn: &Connection, run_id: RunId) -> Result<RunHeader, StoreE
     let project_id = project_str
         .parse()
         .map_err(|_| StoreError::InvariantViolation("invalid mission project_id".to_owned()))?;
-    let rev_u64 = u64::try_from(rev_i64)
+    let revision_value = u64::try_from(raw_revision)
         .map_err(|_| StoreError::InvariantViolation("negative workflow run revision".to_owned()))?;
     Ok(RunHeader {
         project_id,
@@ -635,7 +643,7 @@ fn load_run_header(conn: &Connection, run_id: RunId) -> Result<RunHeader, StoreE
         definition_hash: workflow_run_plan::parse_hash(&def_hash_str)?,
         effective_bundle_hash: workflow_run_plan::parse_hash(&bundle_hash_str)?,
         state,
-        revision: Revision::new(rev_u64),
+        revision: Revision::new(revision_value),
     })
 }
 
@@ -643,7 +651,10 @@ fn check_run_mutable(header: &RunHeader, expected_revision: Revision) -> Result<
     if matches!(header.state.as_str(), "succeeded" | "failed" | "cancelled") {
         return Err(contract_err(
             ReasonCode::TerminalImmutable,
-            format!("terminal workflow run in state '{}' cannot bind slots", header.state),
+            format!(
+                "terminal workflow run in state '{}' cannot bind slots",
+                header.state
+            ),
         ));
     }
     if header.revision != expected_revision {

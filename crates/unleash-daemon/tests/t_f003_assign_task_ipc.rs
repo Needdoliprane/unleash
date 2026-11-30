@@ -239,10 +239,8 @@ fn seed_two_workflow_versions(store_config: StoreConfig, actor: ActorId) -> IpcW
         .store
         .register_workflow_version("fixture.prepared-workflow:v2", "published", def_v2)
         .unwrap();
-    let scope_hash: Sha256Digest = serde_json::from_value(
-        create.payload.get("scope_manifest_hash").unwrap().clone(),
-    )
-    .unwrap();
+    let scope_hash: Sha256Digest =
+        serde_json::from_value(create.payload.get("scope_manifest_hash").unwrap().clone()).unwrap();
     let mission_id = fixture.mission;
     fixture.store.shutdown().unwrap();
     IpcWorkflowSeed {
@@ -317,8 +315,7 @@ async fn assert_successor_adopted_after_restart(
     initial_run: RunId,
     successor_run: RunId,
 ) {
-    let DaemonStartOutcome::Started(restarted) =
-        UnleashDaemon::start(daemon_config).await.unwrap()
+    let DaemonStartOutcome::Started(restarted) = UnleashDaemon::start(daemon_config).await.unwrap()
     else {
         panic!("Le daemon local doit redémarrer");
     };
@@ -339,8 +336,13 @@ async fn assert_successor_adopted_after_restart(
         ))
         .await
         .unwrap();
-    let adopted =
-        query_run_ipc(&mut client, seed.base_envelope.project_id, 0x8806, successor_run).await;
+    let adopted = query_run_ipc(
+        &mut client,
+        seed.base_envelope.project_id,
+        0x8806,
+        successor_run,
+    )
+    .await;
     assert_eq!(
         adopted.get("workflow_version_id").and_then(Value::as_str),
         Some("fixture.prepared-workflow:v2")
@@ -361,6 +363,25 @@ async fn assert_successor_adopted_after_restart(
         .shutdown_graceful("finish IPC F003-008 migration boundary")
         .await
         .unwrap();
+}
+
+async fn mark_run_succeeded(store_config: StoreConfig, run_id: RunId) {
+    tokio::task::spawn_blocking(move || {
+        let store = UnleashStore::open(store_config).unwrap();
+        store
+            .execute_in_writer_tx(unleash_store::WriteCriticality::Normal, move |tx, now| {
+                tx.execute(
+                    "UPDATE workflow_runs SET state = 'succeeded', ended_at_ms = ?1
+                      WHERE run_id = ?2",
+                    rusqlite::params![now.as_i64(), run_id.to_string()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        store.shutdown().unwrap();
+    })
+    .await
+    .unwrap();
 }
 
 // T-F003-008 / AC-F003-008 / REQ-AGENT-008 — Via IPC, un run actif reste sur v1 malgré la
@@ -431,8 +452,13 @@ async fn t_f003_008_ipc_run_keeps_v1_after_v2_publication_and_adopts_v2_on_quies
         .await
         .unwrap_err();
     assert_remote_reason(err, ReasonCode::PredecessorNotTerminal);
-    let active =
-        query_run_ipc(&mut client, seed.base_envelope.project_id, 0x8804, initial_run).await;
+    let active = query_run_ipc(
+        &mut client,
+        seed.base_envelope.project_id,
+        0x8804,
+        initial_run,
+    )
+    .await;
     assert_eq!(
         active.get("workflow_version_id").and_then(Value::as_str),
         Some(workflow_run::PUBLISHED)
@@ -445,22 +471,6 @@ async fn t_f003_008_ipc_run_keeps_v1_after_v2_publication_and_adopts_v2_on_quies
         .unwrap();
     drop(daemon);
 
-    tokio::task::spawn_blocking(move || {
-        let store = UnleashStore::open(store_config).unwrap();
-        store
-            .execute_in_writer_tx(unleash_store::WriteCriticality::Normal, move |tx, now| {
-                tx.execute(
-                    "UPDATE workflow_runs SET state = 'succeeded', ended_at_ms = ?1
-                      WHERE run_id = ?2",
-                    rusqlite::params![now.as_i64(), initial_run.to_string()],
-                )?;
-                Ok(())
-            })
-            .unwrap();
-        store.shutdown().unwrap();
-    })
-    .await
-    .unwrap();
-
+    mark_run_succeeded(store_config, initial_run).await;
     assert_successor_adopted_after_restart(daemon_config, &seed, initial_run, successor_run).await;
 }
