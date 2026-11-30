@@ -1191,40 +1191,12 @@ fn t_f011_003_refused_launch_is_an_observed_failure_without_proof_or_allocation_
     let before = read(&s, 1601);
     clock.set_utc_ms(100);
     let id = dispatch(&s, &before);
-    let original = authorizing(&before);
-    let intent_digest = match original.phase {
-        BrokerPhase::Authorizing { intent } => intent.intent_digest,
-        _ => unreachable!(),
-    };
     let snapshot = s
         .inspect_broker_action(before.context.action_id)
         .unwrap()
         .unwrap();
-    let observation = |state, reason| BrokerPhaseRequest {
-        authority_generation: before.context.authority_generation,
-        expected_revision: snapshot.revision,
-        evaluation: original.evaluation,
-        phase: BrokerPhase::Observation {
-            action_id: before.context.action_id,
-            intent_digest,
-            receipt: BrokerActionReceipt {
-                action_id: before.context.action_id,
-                evaluation_id: original.evaluation.evaluation_id,
-                dispatch_id: id,
-                decision_ref: "synthetic-sqlite-allow".into(),
-                state,
-                output_digest: None,
-                enforcement_refs: vec![],
-                remote_audit_ref: None,
-                remote_audit_unavailable: false,
-                observed_at_ms: unleash_domain::TimestampMs::new(103),
-            },
-            observation_revision: Revision::new(1),
-            cause: BrokerObservationCause::Execution,
-            reason,
-        },
-    };
     clock.set_utc_ms(105);
+    let observation = |state, reason| unproven_launch_observation(&s, &before, id, state, reason);
     // Un succès sans preuve OS reste refusé : la garde des producteurs d'observation est conservée.
     assert!(
         matches!(
@@ -1307,6 +1279,7 @@ fn unproven_launch_observation(
     record: &TerminalAllocationRecord,
     dispatch: DispatchId,
     state: unleash_domain::ActionState,
+    reason: Option<String>,
 ) -> BrokerPhaseRequest {
     let original = authorizing(record);
     let intent_digest = match original.phase {
@@ -1338,7 +1311,7 @@ fn unproven_launch_observation(
             },
             observation_revision: Revision::new(1),
             cause: BrokerObservationCause::Execution,
-            reason: None,
+            reason,
         },
     }
 }
@@ -1371,6 +1344,7 @@ fn t_f011_003_certain_launch_refusal_requires_an_unconsumed_permit() {
                 &resolved,
                 id,
                 unleash_domain::ActionState::ObservedFailure,
+                None,
             )),
             Err(StoreError::InvalidArgument { message, .. }) if message == CONSUMED_PERMIT
         ),
