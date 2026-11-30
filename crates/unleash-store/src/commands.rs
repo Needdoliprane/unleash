@@ -136,6 +136,11 @@ pub enum CommandMutation {
         /// Optional prepared proof from an exact native inspection.
         proof: Option<crate::PreparedObjectHandle>,
     },
+    /// Dispose an `outcome_unknown` terminal release from its sealed historical attestation.
+    DisposeTerminalRelease {
+        /// Reconciliation authority resolved by the authenticated daemon.
+        caller: CallerAuthority,
+    },
     /// Prepare explicit native control retirement without stopping the resource.
     PrepareTerminalRelease {
         /// Transport-authenticated human authority.
@@ -1221,18 +1226,44 @@ pub(crate) fn tx_commit_command(
         }
     }
 
-    let cursor_seq_u64 = if let Some(s) = last_seq {
-        u64::try_from(s).unwrap_or(0)
-    } else {
-        let max_s: i64 = tx
-            .query_row(
-                "SELECT COALESCE(MAX(sequence), 0) FROM events WHERE stream_id = ?1",
-                [daemon.stream_id.to_string()],
-                |r| r.get(0),
-            )
-            .map_err(StoreError::from_rusqlite)?;
-        u64::try_from(max_s).unwrap_or(0)
-    };
+    let (first_seq, last_seq, cursor_seq_u64) =
+        if matches!(req.mutation, CommandMutation::DisposeTerminalRelease { .. }) {
+            let (min_s, max_s): (i64, i64) = tx
+                .query_row(
+                    "SELECT MIN(sequence), MAX(sequence) FROM events
+                     WHERE command_actor_id = ?1 AND command_id = ?2",
+                    rusqlite::params![actor_str, cmd_str],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .map_err(StoreError::from_rusqlite)?;
+            let disp_s: i64 = tx
+                .query_row(
+                    "SELECT sequence FROM events
+                     WHERE event_type = ?1 AND command_actor_id = ?2 AND command_id = ?3",
+                    rusqlite::params![
+                        unleash_protocol::TERMINAL_RELEASE_DISPOSITION_EVENT,
+                        actor_str,
+                        cmd_str
+                    ],
+                    |r| r.get(0),
+                )
+                .map_err(StoreError::from_rusqlite)?;
+            (Some(min_s), Some(max_s), u64::try_from(disp_s).unwrap_or(0))
+        } else {
+            let cursor_seq = if let Some(s) = last_seq {
+                u64::try_from(s).unwrap_or(0)
+            } else {
+                let max_s: i64 = tx
+                    .query_row(
+                        "SELECT COALESCE(MAX(sequence), 0) FROM events WHERE stream_id = ?1",
+                        [daemon.stream_id.to_string()],
+                        |r| r.get(0),
+                    )
+                    .map_err(StoreError::from_rusqlite)?;
+                u64::try_from(max_s).unwrap_or(0)
+            };
+            (first_seq, last_seq, cursor_seq)
+        };
 
     let accepted_at =
         DateTime::<Utc>::from_timestamp_millis(now_ms.as_i64()).unwrap_or(DateTime::UNIX_EPOCH);
@@ -1738,6 +1769,22 @@ fn apply_command_mutation(
                     proof: proof.as_ref(),
                 },
                 generated_events,
+            )
+        }
+        CommandMutation::DisposeTerminalRelease { caller } => {
+            use crate::terminal_allocations::terminal_release_history::disposition::{
+                self, DispositionCommand,
+            };
+            disposition::commit_tx(
+                tx,
+                config,
+                daemon,
+                now_ms,
+                &DispositionCommand {
+                    caller,
+                    envelope,
+                    receipt_id,
+                },
             )
         }
         CommandMutation::PrepareTerminalRelease { request, .. } => {

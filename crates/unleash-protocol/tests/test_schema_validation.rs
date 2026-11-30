@@ -23,8 +23,10 @@ use unleash_protocol::{
     AssignTaskPayload, ClientKind, ClientUploadSegment, CommandEnvelope, CommandReceipt,
     CommandReceiptInspection, ErrorCode, EventCausation, EventCursor, EventEnvelope, HelloRequest,
     HelloResponse, IpcError, LineageStatus, MAX_CLIENT_UPLOAD_BYTES, ProtocolError,
-    ProtocolVersion, QueryEnvelope, QueryResponse, ReasonCode, ReceiptState, RetryClass,
-    Sensitivity, SubscribeEventsFrame, SubscribeEventsRequest, from_json_str_strict,
+    ProtocolVersion, QueryEnvelope, QueryResponse, ReasonCode, ReceiptState,
+    ReconcileProcessPayload, RetryClass, Sensitivity, SubscribeEventsFrame, SubscribeEventsRequest,
+    TERMINAL_RELEASE_DISPOSITION_EVENT, TerminalReleaseDispositionRecordedPayload,
+    canonical_sha256, from_json_str_strict,
 };
 
 fn json_obj(value: Value) -> Map<String, Value> {
@@ -1242,4 +1244,119 @@ fn test_validate_ipc_client_upload_segment_schema() {
     let unknown_res: Result<ClientUploadSegment, _> =
         from_json_str_strict(&serde_json::to_string(&unknown_prop).unwrap());
     assert!(matches!(unknown_res, Err(ProtocolError::Json(_))));
+}
+
+// T-F011-010 / AC-F011-010 / REQ-TERM-010
+#[test]
+fn test_validate_reconcile_terminal_release_fixtures_and_disposition_event() {
+    let command_schema = build_validator("ipc-command.schema.json");
+    let event_schema = build_validator("event.schema.json");
+
+    let attestation_raw =
+        include_str!("../../../.claude/examples/ipc-reconcile-terminal-release-attestation.json");
+    let attestation_val: Value = serde_json::from_str(attestation_raw).unwrap();
+    assert!(command_schema.is_valid(&attestation_val));
+    let attestation_env: CommandEnvelope = from_json_str_strict(attestation_raw).unwrap();
+    let attestation_payload: ReconcileProcessPayload =
+        serde_json::from_value(Value::Object(attestation_env.payload.clone())).unwrap();
+    assert!(matches!(
+        attestation_payload,
+        ReconcileProcessPayload::AttestTerminalRelease { .. }
+    ));
+    attestation_payload.validate().unwrap();
+    assert_eq!(
+        serde_json::to_value(&attestation_payload).unwrap(),
+        attestation_val["payload"]
+    );
+
+    let disposition_raw =
+        include_str!("../../../.claude/examples/ipc-reconcile-terminal-release-disposition.json");
+    let disposition_val: Value = serde_json::from_str(disposition_raw).unwrap();
+    assert!(command_schema.is_valid(&disposition_val));
+    let disposition_env: CommandEnvelope = from_json_str_strict(disposition_raw).unwrap();
+    let disposition_payload: ReconcileProcessPayload =
+        serde_json::from_value(Value::Object(disposition_env.payload.clone())).unwrap();
+    assert!(matches!(
+        disposition_payload,
+        ReconcileProcessPayload::DisposeTerminalRelease { .. }
+    ));
+    disposition_payload.validate().unwrap();
+    assert_eq!(
+        serde_json::to_value(&disposition_payload).unwrap(),
+        disposition_val["payload"]
+    );
+
+    for field in [
+        "terminal_id",
+        "process_run_uuid",
+        "source_action_id",
+        "source_dispatch_id",
+        "source_receipt_id",
+        "history_command_id",
+        "history_receipt_id",
+    ] {
+        let mut with_nil = disposition_val.clone();
+        with_nil["payload"][field] = json!("00000000-0000-0000-0000-000000000000");
+        assert!(!command_schema.is_valid(&with_nil), "nil {field}");
+        let parsed: ReconcileProcessPayload =
+            serde_json::from_value(with_nil["payload"].clone()).unwrap();
+        assert!(parsed.validate().is_err(), "validate nil {field}");
+    }
+
+    for (field, value) in [
+        ("principal_id", json!("forged:principal")),
+        ("history_result_ref", json!("terminal-release:bad")),
+        (
+            "observation_object_hash",
+            json!("0202020202020202020202020202020202020202020202020202020202020202"),
+        ),
+        (
+            "observation_object_hash",
+            json!({"algorithm": "sha256", "hex": "02".repeat(32)}),
+        ),
+        ("kind", json!("release_terminal")),
+    ] {
+        let mut invalid = disposition_val.clone();
+        invalid["payload"][field] = value;
+        assert!(!command_schema.is_valid(&invalid), "invalid {field}");
+        let decoded = serde_json::from_value::<ReconcileProcessPayload>(invalid["payload"].clone());
+        let rejected = decoded.is_err() || decoded.unwrap().validate().is_err();
+        assert!(rejected, "rust decoder must reject {field}");
+    }
+
+    let mut missing_project = disposition_val;
+    missing_project["project_id"] = Value::Null;
+    assert!(!command_schema.is_valid(&missing_project));
+
+    let event_raw =
+        include_str!("../../../.claude/examples/event-terminal-release-disposition.json");
+    let event_val: Value = serde_json::from_str(event_raw).unwrap();
+    assert!(event_schema.is_valid(&event_val));
+    let event_env: EventEnvelope = from_json_str_strict(event_raw).unwrap();
+    assert_eq!(event_env.event_type, TERMINAL_RELEASE_DISPOSITION_EVENT);
+    let event_payload: TerminalReleaseDispositionRecordedPayload =
+        serde_json::from_value(Value::Object(event_env.payload.clone())).unwrap();
+    assert_eq!(
+        canonical_sha256(&event_payload).unwrap(),
+        event_env.payload_hash
+    );
+    assert_eq!(
+        serde_json::to_value(&event_payload).unwrap(),
+        event_val["payload"]
+    );
+
+    let mut tombstoned = event_val.clone();
+    tombstoned["payload"] = json!({"tombstoned": true});
+    assert!(event_schema.is_valid(&tombstoned));
+
+    let mut bad_causation = event_val.clone();
+    bad_causation["causation"]["kind"] = json!("command");
+    assert!(!event_schema.is_valid(&bad_causation));
+
+    let mut extra_event_field = event_val;
+    extra_event_field["payload"]["extra"] = json!(true);
+    assert!(!event_schema.is_valid(&extra_event_field));
+    let extra_decoded: Result<TerminalReleaseDispositionRecordedPayload, _> =
+        serde_json::from_value(extra_event_field["payload"].clone());
+    assert!(extra_decoded.is_err());
 }
