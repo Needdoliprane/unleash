@@ -421,7 +421,10 @@ async fn stop_daemon(daemon: &mut OwnedChild, socket: &Path, tick: u128) {
     let deadline = Instant::now() + START_DEADLINE;
     loop {
         if let Some(status) = daemon.try_wait().unwrap() {
-            assert!(status.success(), "unleashd s'est arrêté en échec : {status}");
+            assert!(
+                status.success(),
+                "unleashd s'est arrêté en échec : {status}"
+            );
             break;
         }
         assert!(
