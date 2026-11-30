@@ -89,7 +89,8 @@
         "REQ-AGENT-007",
         "REQ-AGENT-008",
         "REQ-AGENT-009",
-        "REQ-AGENT-010"
+        "REQ-AGENT-010",
+        "REQ-AGENT-011"
       ],
       "integration_dependencies": [
         "F001",
@@ -2168,6 +2169,18 @@
       "test_id": "T-F003-010",
       "evidence_id": "EV-F003-010",
       "evidence_expected": "Barrière entre lecture session et commit compaction ; message intercalé, révision et manifeste final complet.",
+      "product_test_status": "not_run"
+    },
+    {
+      "requirement_id": "REQ-AGENT-011",
+      "requirement": "Le daemon déclenche lui-même le tour d'ordonnancement à l'attestation d'une affectation, au passage en `ready` et à toute publication d'un événement engagé ; le binaire `unleashd` sélectionne son worker voisin, refusé avant toute admission s'il est absent ou inutilisable ; un réveil n'est jamais une autorisation.",
+      "architecture": "architecture/session-model.md",
+      "feature_id": "F003",
+      "feature_path": "features/F003-agent-runtime",
+      "acceptance_id": "AC-F003-011",
+      "test_id": "T-F003-011",
+      "evidence_id": "EV-F003-011",
+      "evidence_expected": "Par le socket du daemon (bibliothèque, worker réel), puis par le vrai binaire `unleashd` possédé par `OwnedChild` : `AssignTask` puis observation de la première tentative sans tour demandé ; reprise d'une affectation en attente au seul passage en `ready` ; place rendue par une invocation, un worker de replay et une sonde, occupation maximale 5 et démarrage unique ; classement, réserve et ordre conservés ; worker voisin non exécutable → aucune admission ; politique révoquée → aucun démarrage. Rouges par retrait ciblé des déclencheurs.",
       "product_test_status": "not_run"
     },
     {
