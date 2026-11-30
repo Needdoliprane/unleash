@@ -923,7 +923,7 @@ fn assert_seeded_facts(facts: &Value) {
 
 /// Les entrées d'un répertoire ; zéro s'il n'existe pas.
 fn entries(directory: &Path) -> usize {
-    std::fs::read_dir(directory).map_or(0, |entries| entries.count())
+    std::fs::read_dir(directory).map_or(0, std::iter::Iterator::count)
 }
 
 async fn project_names_of(client: &mut UnleashClient) -> Result<Vec<String>, String> {
@@ -990,32 +990,44 @@ fn platform_roots_are_refused(failures: &mut Vec<String>) {
     .unwrap();
     let data_name = PathBuf::from(paths.data_dir.file_name().unwrap());
     let sibling = paths.data_dir.with_file_name("autre");
+    let alias_parent = unleash_testkit::local_test_dir("dev-seed-alias").unwrap();
+    let dir_alias = alias_parent.path().join("sandbox-link");
+    std::os::unix::fs::symlink(sandbox.directory.path(), &dir_alias).unwrap();
+    let relative_data = paths.data_dir.strip_prefix(sandbox.directory.path()).unwrap();
     let cases = [
         (
             "ancêtre de la base par défaut",
             paths.data_dir.parent().unwrap().to_path_buf(),
+            "plateforme",
         ),
         (
-            "base par défaut sous une autre orthographe",
+            "base par défaut sous une autre orthographe (..)",
             sibling.join("..").join(&data_name),
+            "non canonique",
         ),
-        ("répertoire de configuration", paths.config_dir.clone()),
-        ("répertoire des journaux", paths.logs_dir.clone()),
+        (
+            "base par défaut par lien symbolique",
+            dir_alias.join(relative_data),
+            "plateforme",
+        ),
+        ("répertoire de configuration", paths.config_dir.clone(), "plateforme"),
+        ("répertoire des journaux", paths.logs_dir.clone(), "plateforme"),
         (
             "descendant des répertoires de caches",
             paths.cache_dir.join("dev"),
+            "plateforme",
         ),
     ];
-    for (family, root) in cases {
+    for (family, root, expected_reason) in cases {
         for reset in [false, true] {
             let output = sandbox.dev_seed(&root, &rendezvous, reset, &[]);
             let stderr = String::from_utf8_lossy(&output.stderr);
             record(
                 failures,
                 family,
-                !output.status.success() && stderr.contains("plateforme"),
+                !output.status.success() && stderr.contains(expected_reason),
                 format!(
-                    "--reset={reset} : attendu un refus nommant les emplacements de la plateforme, \
+                    "--reset={reset} : attendu un refus contenant `{expected_reason}`, \
                      obtenu {stderr}"
                 ),
             );
@@ -1113,8 +1125,9 @@ async fn daemon_live_is_refused(sandbox: &Sandbox, failures: &mut Vec<String>) {
             "daemon en cours",
             stderr.contains("daemon") && stderr.contains(&rendezvous.display().to_string()),
             format!(
-                "--reset={reset} : attendu un refus nommant le daemon et le rendez-vous \
-                 {rendezvous:?}, obtenu {stderr}"
+                "--reset={reset} : attendu un refus nommant le daemon et le rendez-vous {}, \
+                 obtenu {stderr}",
+                rendezvous.display()
             ),
         );
         let marker_now = std::fs::read_to_string(&marker).unwrap_or_default();
@@ -1222,7 +1235,7 @@ async fn refused_step_leaves_no_daemon(sandbox: &Sandbox, failures: &mut Vec<Str
 
 /// Condition de revue : le marqueur porte l'empreinte canonique du plan ; une base posée par un
 /// autre plan n'est pas rejouée en silence — refus, remédiation `--reset`, rien touché.
-async fn stale_plan_is_refused(sandbox: &Sandbox, failures: &mut Vec<String>) {
+fn stale_plan_is_refused(sandbox: &Sandbox, failures: &mut Vec<String>) {
     let (base, rendezvous) = sandbox.place("stale");
     let output = sandbox.dev_seed(&base, &rendezvous, false, &[]);
     let report = serde_json::from_slice::<Value>(&output.stdout);
@@ -1428,7 +1441,8 @@ async fn killed_cli_is_detected_on_the_next_run(sandbox: &Sandbox, failures: &mu
         context,
         stderr.contains("daemon") && stderr.contains(&rendezvous.display().to_string()),
         format!(
-            "attendu un refus nommant le daemon et le rendez-vous {rendezvous:?}, obtenu {stderr}"
+            "attendu un refus nommant le daemon et le rendez-vous {}, obtenu {stderr}",
+            rendezvous.display()
         ),
     );
     record(
@@ -1505,7 +1519,7 @@ async fn dev_seed_reproduces_one_deterministic_dataset_through_public_operations
     assert_eq!(facts_again, facts_a, "le rejeu ne change aucun fait");
 
     let mut failures = Vec::new();
-    stale_plan_is_refused(&sandbox, &mut failures).await;
+    stale_plan_is_refused(&sandbox, &mut failures);
     interrupted_cli_leaves_no_daemon(&sandbox, &mut failures).await;
     killed_cli_is_detected_on_the_next_run(&sandbox, &mut failures).await;
     assert!(failures.is_empty(), "{}", failures.join("\n"));
@@ -1681,7 +1695,7 @@ fn family_command(
     client: &UnleashClient,
     name: &str,
     project: ProjectId,
-    payload: Value,
+    payload: &Value,
 ) -> CommandEnvelope {
     CommandEnvelope {
         protocol_version: ProtocolVersion,
@@ -1729,7 +1743,7 @@ async fn dev_seed_carries_no_workflow_nor_run_until_their_operations_become_publ
         &client,
         "CreateProject",
         project,
-        json!({"name": "contrat", "weight": 1}),
+        &json!({"name": "contrat", "weight": 1}),
     );
     create.aggregate_id = project.as_uuid();
     client
@@ -1740,7 +1754,7 @@ async fn dev_seed_carries_no_workflow_nor_run_until_their_operations_become_publ
         &client,
         "AssignMission",
         project,
-        json!({"completion_policy": "mechanical", "state": "active"}),
+        &json!({"completion_policy": "mechanical", "state": "active"}),
     );
     assign.aggregate_id = mission;
     client
@@ -1755,7 +1769,7 @@ async fn dev_seed_carries_no_workflow_nor_run_until_their_operations_become_publ
         "la famille lue dans le catalogue est inattendue : {family:?}"
     );
     // Signature du refus d'une opération hors de la liste fermée des commandes.
-    let unknown = family_command(&client, "NoSuchOperation", project, json!({}));
+    let unknown = family_command(&client, "NoSuchOperation", project, &json!({}));
     let ClientError::Remote(unknown) = client
         .send_command(&unknown)
         .await
@@ -1792,7 +1806,7 @@ async fn dev_seed_carries_no_workflow_nor_run_until_their_operations_become_publ
             payloads.extend(sources.iter().cloned());
         }
         for payload in payloads {
-            let request = family_command(&client, name, project, payload);
+            let request = family_command(&client, name, project, &payload);
             match client.send_command(&request).await {
                 Ok(_) => effects.push(name.clone()),
                 Err(ClientError::Remote(refusal))
