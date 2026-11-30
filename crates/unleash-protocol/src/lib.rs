@@ -35,8 +35,8 @@ pub use codec::{FrameBuffer, MAX_FRAME_BYTES, read_frame, write_frame};
 pub use envelopes::{
     AdminProof, AssignTaskPayload, ClientKind, ClientUploadSegment, CommandEnvelope,
     CommandReceipt, CommandReceiptInspection, DiagnosticHelloResponse, DiagnosticMode,
-    DiagnosticReason, EventCausation, EventCausationKind, EventCursor, EventEnvelope, HelloRequest,
-    HelloResponse, HOST_PROTOCOL_VERSION, LineageStatus, MAX_CLIENT_UPLOAD_BYTES,
+    DiagnosticReason, EventCausation, EventCausationKind, EventCursor, EventEnvelope,
+    HOST_PROTOCOL_VERSION, HelloRequest, HelloResponse, LineageStatus, MAX_CLIENT_UPLOAD_BYTES,
     PROTOCOL_VERSION_V1, PROTOCOL_VERSION_V2, ProtocolVersion, QueryEnvelope, QueryResponse,
     READ_ONLY_RECOVERY_CAPABILITY, ReceiptState, Sensitivity, SubscribeEventsFrame,
     SubscribeEventsRequest,
