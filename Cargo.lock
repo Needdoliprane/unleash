@@ -6398,6 +6398,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "unleash-update"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "hex",
+ "reqwest",
+ "ring",
+ "semver",
+ "serde",
+ "serde_jcs",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "url",
+]
+
+[[package]]
 name = "untrusted"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

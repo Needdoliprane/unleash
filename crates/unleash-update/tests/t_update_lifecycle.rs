@@ -18,8 +18,9 @@ use unleash_update::{
     DetachedSignature, DownloadConfig, MANIFEST_SCHEMA_VERSION, OrphanReconciliation,
     ReleaseChannel, ReleaseManifest, SignedReleaseManifest, TrustedPublicKey, UpdateError,
     UpdatePolicy, apply_atomic_update_with_timestamp, download_verified_artifact,
-    enforce_update_policy, inspect_orphan_rollbacks, reconcile_orphan_rollbacks,
-    verify_manifest_signature, verify_signed_manifest, verify_signed_manifest_for_policy,
+    enforce_update_policy, execute_signed_update, inspect_orphan_rollbacks,
+    reconcile_orphan_rollbacks, verify_manifest_signature, verify_signed_manifest,
+    verify_signed_manifest_for_policy,
 };
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -622,4 +623,60 @@ fn t_q16_006_static_no_daemon_or_sqlite_dependencies() {
             manifest_path.display()
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t_q16_007_end_to_end_signed_update_pipeline() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let target_path = dir.path().join("unleash");
+    let old_bytes = b"old-v0.1.0";
+    let new_bytes = b"signed-v0.2.0-release-binary";
+    fs::write(&target_path, old_bytes).expect("write old target");
+
+    let resp = (
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            new_bytes.len()
+        ),
+        new_bytes.to_vec(),
+    );
+    let (base_url, server) = spawn_http_fixture_server(vec![resp]).await;
+
+    let (pair, trusted) = generate_signing_key("release-key-e2e");
+    let manifest = sample_manifest(
+        "0.2.0",
+        ReleaseChannel::Stable,
+        &format!("{base_url}/unleash-0.2.0.bin"),
+        new_bytes,
+    );
+    let signed = sign_manifest(&manifest, "release-key-e2e", &pair);
+    let policy = UpdatePolicy::new(
+        semver::Version::new(0, 1, 0),
+        "aarch64-apple-darwin",
+        ReleaseChannel::Stable,
+    );
+    let download_config =
+        DownloadConfig::new(dir.path(), 1024).with_loopback_http_for_tests(true);
+
+    let receipt = execute_signed_update(
+        &signed,
+        &[trusted],
+        &policy,
+        &download_config,
+        &target_path,
+        |installed| {
+            let content = fs::read(installed).map_err(|e| e.to_string())?;
+            if content == b"signed-v0.2.0-release-binary" {
+                Ok(())
+            } else {
+                Err(String::from("unexpected bytes"))
+            }
+        },
+    )
+    .await
+    .expect("end-to-end signed update succeeds");
+
+    assert!(receipt.backup_cleaned);
+    assert_eq!(fs::read(&target_path).expect("read updated"), new_bytes);
+    let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
 }

@@ -1,9 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Échange atomique d'un binaire/bundle, vérification post-échange, retour arrière et réconciliation (`Q-16`).
 
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::error::UpdateError;
+use crate::manifest::parse_sha256_hex;
+use crate::verify::compute_file_sha256_streaming;
+
+const COPY_BUF_BYTES: usize = 64 * 1024;
 
 /// Reçu d'un échange atomique réussi et vérifié.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,6 +42,174 @@ pub enum OrphanReconciliation {
     },
 }
 
+fn target_components(target_path: &Path) -> Result<(&Path, &str), UpdateError> {
+    let parent = target_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| {
+            UpdateError::InvalidTargetPath(String::from(
+                "le chemin cible doit contenir un répertoire parent explicite",
+            ))
+        })?;
+    let file_name = target_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .ok_or_else(|| {
+            UpdateError::InvalidTargetPath(String::from(
+                "le nom de fichier cible doit être UTF-8 non vide",
+            ))
+        })?;
+    Ok((parent, file_name))
+}
+
+fn sync_file_path(path: &Path) -> Result<(), UpdateError> {
+    let file = OpenOptions::new()
+        .read(true)
+        .open(path)
+        .map_err(|source| UpdateError::Io {
+            operation: "open_for_sync",
+            source,
+        })?;
+    file.sync_all().map_err(|source| UpdateError::Io {
+        operation: "sync_file",
+        source,
+    })
+}
+
+fn sync_dir(dir: &Path) -> Result<(), UpdateError> {
+    match File::open(dir) {
+        Ok(handle) => match handle.sync_all() {
+            Ok(()) => Ok(()),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::InvalidInput
+                        | io::ErrorKind::Unsupported
+                        | io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                Ok(())
+            }
+            Err(source) => Err(UpdateError::Io {
+                operation: "sync_dir",
+                source,
+            }),
+        },
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::InvalidInput
+                    | io::ErrorKind::Unsupported
+                    | io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            Ok(())
+        }
+        Err(source) => Err(UpdateError::Io {
+            operation: "open_dir_for_sync",
+            source,
+        }),
+    }
+}
+
+enum SwapSource {
+    Direct(PathBuf),
+    Temp(tempfile::TempPath),
+}
+
+impl SwapSource {
+    fn path(&self) -> &Path {
+        match self {
+            Self::Direct(path) => path,
+            Self::Temp(temp) => temp.as_ref(),
+        }
+    }
+}
+
+fn prepare_same_dir_source(
+    staged_path: &Path,
+    target_parent: &Path,
+    target_perms: &fs::Permissions,
+) -> Result<SwapSource, UpdateError> {
+    let same_dir = match (staged_path.parent(), fs::canonicalize(target_parent)) {
+        (Some(staged_parent), Ok(canon_target_parent)) => {
+            fs::canonicalize(staged_parent).is_ok_and(|p| p == canon_target_parent)
+        }
+        _ => false,
+    };
+    if same_dir {
+        fs::set_permissions(staged_path, target_perms.clone()).map_err(|source| {
+            UpdateError::Io {
+                operation: "set_staged_permissions",
+                source,
+            }
+        })?;
+        sync_file_path(staged_path)?;
+        return Ok(SwapSource::Direct(staged_path.to_path_buf()));
+    }
+
+    let mut src = File::open(staged_path).map_err(|source| UpdateError::Io {
+        operation: "open_staged_source",
+        source,
+    })?;
+    let mut dst =
+        tempfile::NamedTempFile::new_in(target_parent).map_err(|source| UpdateError::Io {
+            operation: "create_same_dir_stage",
+            source,
+        })?;
+    let mut buf = [0_u8; COPY_BUF_BYTES];
+    loop {
+        let read = src.read(&mut buf).map_err(|source| UpdateError::Io {
+            operation: "read_staged_source",
+            source,
+        })?;
+        if read == 0 {
+            break;
+        }
+        let slice = buf
+            .get(..read)
+            .ok_or_else(|| UpdateError::InvalidTargetPath(String::from("copie hors bornes")))?;
+        dst.write_all(slice).map_err(|source| UpdateError::Io {
+            operation: "write_same_dir_stage",
+            source,
+        })?;
+    }
+    dst.flush().map_err(|source| UpdateError::Io {
+        operation: "flush_same_dir_stage",
+        source,
+    })?;
+    let (file, temp_path) = dst.into_parts();
+    file.sync_all().map_err(|source| UpdateError::Io {
+        operation: "sync_same_dir_stage",
+        source,
+    })?;
+    drop(file);
+    fs::set_permissions(&temp_path, target_perms.clone()).map_err(|source| UpdateError::Io {
+        operation: "set_same_dir_stage_permissions",
+        source,
+    })?;
+    Ok(SwapSource::Temp(temp_path))
+}
+
+fn verify_post_swap<F>(
+    target_path: &Path,
+    expected_sha256: &str,
+    health_check: F,
+) -> Result<(), String>
+where
+    F: FnOnce(&Path) -> Result<(), String>,
+{
+    let (_, actual_sha256) =
+        compute_file_sha256_streaming(target_path).map_err(|e| e.to_string())?;
+    if actual_sha256 != expected_sha256 {
+        return Err(format!(
+            "empreinte post-échange divergente : attendu {expected_sha256}, observé {actual_sha256}"
+        ));
+    }
+    health_check(target_path)
+}
+
 /// Applique un échange atomique de `staged_path` vers `target_path` avec sauvegarde préalable,
 /// contrôle de santé post-échange et retour arrière atomique automatique en cas d'échec.
 ///
@@ -51,7 +226,16 @@ pub fn apply_atomic_update<F>(
 where
     F: FnOnce(&Path) -> Result<(), String>,
 {
-    apply_atomic_update_with_timestamp(target_path, staged_path, expected_sha256, 0, health_check)
+    let timestamp_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    apply_atomic_update_with_timestamp(
+        target_path,
+        staged_path,
+        expected_sha256,
+        timestamp_ms,
+        health_check,
+    )
 }
 
 /// Variante déterministe permettant de fixer l'horodatage de la sauvegarde (`<target>.rollback.<ts>`).
@@ -59,24 +243,156 @@ where
 /// # Errors
 /// Retourne les mêmes erreurs typées que [`apply_atomic_update`].
 pub fn apply_atomic_update_with_timestamp<F>(
-    _target_path: &Path,
-    _staged_path: &Path,
-    _expected_sha256: &str,
-    _timestamp_ms: u64,
-    _health_check: F,
+    target_path: &Path,
+    staged_path: &Path,
+    expected_sha256: &str,
+    timestamp_ms: u64,
+    health_check: F,
 ) -> Result<UpdateReceipt, UpdateError>
 where
     F: FnOnce(&Path) -> Result<(), String>,
 {
-    Err(UpdateError::NotImplemented("apply_atomic_update_with_timestamp"))
+    let _ = parse_sha256_hex(expected_sha256)?;
+    let (target_parent, target_name) = target_components(target_path)?;
+
+    let target_meta = match fs::symlink_metadata(target_path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Err(UpdateError::TargetNotFound(target_path.to_path_buf()));
+        }
+        Err(source) => {
+            return Err(UpdateError::Io {
+                operation: "stat_target",
+                source,
+            });
+        }
+    };
+    if target_meta.is_dir() {
+        return Err(UpdateError::InvalidTargetPath(String::from(
+            "la cible est un répertoire",
+        )));
+    }
+
+    let orphans = inspect_orphan_rollbacks(target_path)?;
+    if !orphans.is_empty() {
+        return Err(UpdateError::OrphanRollbackPresent {
+            backup_paths: orphans,
+        });
+    }
+
+    let (_, staged_sha256) = compute_file_sha256_streaming(staged_path)?;
+    if staged_sha256 != expected_sha256 {
+        return Err(UpdateError::ChecksumMismatch {
+            expected_sha256: expected_sha256.to_owned(),
+            actual_sha256: staged_sha256,
+        });
+    }
+
+    let target_perms = fs::metadata(target_path)
+        .map_err(|source| UpdateError::Io {
+            operation: "read_target_permissions",
+            source,
+        })?
+        .permissions();
+
+    let swap_source = prepare_same_dir_source(staged_path, target_parent, &target_perms)?;
+    let backup_path = target_parent.join(format!("{target_name}.rollback.{timestamp_ms}"));
+    if backup_path.exists() {
+        return Err(UpdateError::OrphanRollbackPresent {
+            backup_paths: vec![backup_path],
+        });
+    }
+
+    // Étape 1 : sauvegarder la cible actuelle par renommage atomique.
+    fs::rename(target_path, &backup_path).map_err(|source| UpdateError::Io {
+        operation: "backup_target_rename",
+        source,
+    })?;
+
+    // Étape 2 : placer la nouvelle version en cible par renommage atomique.
+    if let Err(swap_err) = fs::rename(swap_source.path(), target_path) {
+        return match fs::rename(&backup_path, target_path) {
+            Ok(()) => {
+                let _ = sync_dir(target_parent);
+                Err(UpdateError::PostSwapVerificationFailedRolledBack {
+                    reason: format!("échec de mise en place atomique : {swap_err}"),
+                })
+            }
+            Err(rb_err) => Err(UpdateError::PostSwapRollbackFailed {
+                verification_reason: format!("échec de mise en place atomique : {swap_err}"),
+                rollback_error: rb_err.to_string(),
+                backup_path,
+            }),
+        };
+    }
+    let _ = sync_dir(target_parent);
+
+    // Étape 3 : vérification post-échange (empreinte exacte + hook de santé).
+    if let Err(reason) = verify_post_swap(target_path, expected_sha256, health_check) {
+        return match fs::rename(&backup_path, target_path) {
+            Ok(()) => {
+                let _ = sync_dir(target_parent);
+                Err(UpdateError::PostSwapVerificationFailedRolledBack { reason })
+            }
+            Err(rb_err) => Err(UpdateError::PostSwapRollbackFailed {
+                verification_reason: reason,
+                rollback_error: rb_err.to_string(),
+                backup_path,
+            }),
+        };
+    }
+
+    // Étape 4 : nettoyage de la sauvegarde après confirmation.
+    let backup_cleaned = match fs::remove_file(&backup_path) {
+        Ok(()) => true,
+        Err(err) => {
+            tracing::warn!(
+                backup_path = %backup_path.display(),
+                error = %err,
+                "impossible de supprimer la sauvegarde de mise à jour après confirmation"
+            );
+            false
+        }
+    };
+    let _ = sync_dir(target_parent);
+
+    Ok(UpdateReceipt {
+        target_path: target_path.to_path_buf(),
+        backup_path,
+        installed_sha256: expected_sha256.to_owned(),
+        backup_cleaned,
+    })
 }
 
 /// Liste les sauvegardes orphelines `<target>.rollback.<ts>` présentes à côté de `target_path`.
 ///
 /// # Errors
 /// Retourne [`UpdateError::InvalidTargetPath`] ou [`UpdateError::Io`].
-pub fn inspect_orphan_rollbacks(_target_path: &Path) -> Result<Vec<PathBuf>, UpdateError> {
-    Err(UpdateError::NotImplemented("inspect_orphan_rollbacks"))
+pub fn inspect_orphan_rollbacks(target_path: &Path) -> Result<Vec<PathBuf>, UpdateError> {
+    let (target_parent, target_name) = target_components(target_path)?;
+    let prefix = format!("{target_name}.rollback.");
+    let mut found: Vec<(u64, PathBuf)> = Vec::new();
+    let entries = fs::read_dir(target_parent).map_err(|source| UpdateError::Io {
+        operation: "read_dir_rollbacks",
+        source,
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|source| UpdateError::Io {
+            operation: "read_dir_entry_rollbacks",
+            source,
+        })?;
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if let Some(ts_str) = name_str.strip_prefix(&prefix)
+            && let Ok(ts) = ts_str.parse::<u64>()
+        {
+            found.push((ts, entry.path()));
+        }
+    }
+    found.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    Ok(found.into_iter().map(|(_, p)| p).collect())
 }
 
 /// Réconcilie les sauvegardes orphelines trouvées à côté de `target_path`.
@@ -84,8 +400,96 @@ pub fn inspect_orphan_rollbacks(_target_path: &Path) -> Result<Vec<PathBuf>, Upd
 /// # Errors
 /// Retourne [`UpdateError`] si la cible ou les sauvegardes ne peuvent être inspectées ou restaurées.
 pub fn reconcile_orphan_rollbacks(
-    _target_path: &Path,
-    _expected_active_sha256: Option<&str>,
+    target_path: &Path,
+    expected_active_sha256: Option<&str>,
 ) -> Result<OrphanReconciliation, UpdateError> {
-    Err(UpdateError::NotImplemented("reconcile_orphan_rollbacks"))
+    if let Some(expected) = expected_active_sha256 {
+        let _ = parse_sha256_hex(expected)?;
+    }
+    let (target_parent, _) = target_components(target_path)?;
+    let mut orphans = inspect_orphan_rollbacks(target_path)?;
+    if orphans.is_empty() {
+        return Ok(OrphanReconciliation::NoneFound);
+    }
+
+    if target_path.exists() {
+        if let Some(expected) = expected_active_sha256 {
+            let (_, actual) = compute_file_sha256_streaming(target_path)?;
+            if actual != expected {
+                return Err(UpdateError::ChecksumMismatch {
+                    expected_sha256: expected.to_owned(),
+                    actual_sha256: actual,
+                });
+            }
+        }
+        let mut removed_paths = Vec::with_capacity(orphans.len());
+        for orphan in orphans {
+            fs::remove_file(&orphan).map_err(|source| UpdateError::Io {
+                operation: "remove_stale_rollback",
+                source,
+            })?;
+            removed_paths.push(orphan);
+        }
+        let _ = sync_dir(target_parent);
+        return Ok(OrphanReconciliation::CleanedStaleBackups { removed_paths });
+    }
+
+    let latest_backup = orphans.pop().ok_or_else(|| {
+        UpdateError::InvalidTargetPath(String::from("aucune sauvegarde exploitable"))
+    })?;
+    fs::rename(&latest_backup, target_path).map_err(|source| UpdateError::Io {
+        operation: "restore_orphan_rollback",
+        source,
+    })?;
+    for older in orphans {
+        let _ = fs::remove_file(older);
+    }
+    let _ = sync_dir(target_parent);
+    Ok(OrphanReconciliation::RestoredInterruptedTarget {
+        restored_from: latest_backup,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use sha2::{Digest as _, Sha256};
+
+    use super::*;
+
+    #[test]
+    fn reconcile_cleans_stale_backup_when_target_valid() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("unleash");
+        let content = b"active-healthy-binary";
+        let digest = hex::encode(Sha256::digest(content));
+        fs::write(&target, content).expect("write target");
+        let stale = dir.path().join("unleash.rollback.12345");
+        fs::write(&stale, b"previous-binary").expect("write stale");
+
+        let result = reconcile_orphan_rollbacks(&target, Some(&digest)).expect("reconcile");
+        assert_eq!(
+            result,
+            OrphanReconciliation::CleanedStaleBackups {
+                removed_paths: vec![stale.clone()],
+            }
+        );
+        assert!(!stale.exists());
+    }
+
+    #[test]
+    fn apply_refuses_swap_when_orphan_rollback_present() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("unleash");
+        let staged = dir.path().join("unleash.staged");
+        let orphan = dir.path().join("unleash.rollback.999");
+        let bytes = b"new-binary";
+        let digest = hex::encode(Sha256::digest(bytes));
+        fs::write(&target, b"old-binary").expect("write target");
+        fs::write(&staged, bytes).expect("write staged");
+        fs::write(&orphan, b"orphan").expect("write orphan");
+
+        let err = apply_atomic_update(&target, &staged, &digest, |_| Ok(()))
+            .expect_err("must refuse swap when orphan rollback exists");
+        assert!(matches!(err, UpdateError::OrphanRollbackPresent { .. }));
+    }
 }

@@ -171,10 +171,6 @@ pub enum UpdateError {
         #[source]
         source: std::io::Error,
     },
-
-    /// Stub temporaire utilisé pendant la phase rouge TDD.
-    #[error("non encore implémenté : {0}")]
-    NotImplemented(&'static str),
 }
 
 impl UpdateError {

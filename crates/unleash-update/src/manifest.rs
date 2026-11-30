@@ -3,12 +3,16 @@
 
 use std::fmt;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use serde::{Deserialize, Serialize};
 
 use crate::error::UpdateError;
 
 /// Version courante du schéma de manifeste de release.
 pub const MANIFEST_SCHEMA_VERSION: u32 = 1;
+
+const MAX_PLATFORM_LEN: usize = 128;
 
 /// Canal de distribution autorisé pour une mise à jour.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,13 +56,29 @@ pub struct ReleaseManifest {
     pub min_compatible_version: Option<semver::Version>,
 }
 
+pub(crate) fn parse_sha256_hex(raw: &str) -> Result<[u8; 32], UpdateError> {
+    if raw.len() != 64 || !raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err(UpdateError::InvalidManifest(String::from(
+            "sha256 doit contenir exactement 64 chiffres hexadécimaux en minuscules",
+        )));
+    }
+    let decoded = hex::decode(raw)
+        .map_err(|e| UpdateError::InvalidManifest(format!("sha256 hex invalide : {e}")))?;
+    decoded
+        .try_into()
+        .map_err(|_| UpdateError::InvalidManifest(String::from("longueur sha256 invalide")))
+}
+
 impl ReleaseManifest {
     /// Désérialise un manifeste JSON en rejetant tout champ inconnu.
     ///
     /// # Errors
     /// Retourne [`UpdateError::InvalidManifest`] si le JSON est invalide ou incomplet.
-    pub fn parse_strict_json(_raw: &str) -> Result<Self, UpdateError> {
-        Err(UpdateError::NotImplemented("ReleaseManifest::parse_strict_json"))
+    pub fn parse_strict_json(raw: &str) -> Result<Self, UpdateError> {
+        let manifest: Self =
+            serde_json::from_str(raw).map_err(|e| UpdateError::InvalidManifest(e.to_string()))?;
+        manifest.validate()?;
+        Ok(manifest)
     }
 
     /// Valide les invariants structurels du manifeste.
@@ -66,7 +86,31 @@ impl ReleaseManifest {
     /// # Errors
     /// Retourne [`UpdateError::InvalidManifest`] si un champ viole le contrat.
     pub fn validate(&self) -> Result<(), UpdateError> {
-        Err(UpdateError::NotImplemented("ReleaseManifest::validate"))
+        if self.schema_version != MANIFEST_SCHEMA_VERSION {
+            return Err(UpdateError::InvalidManifest(format!(
+                "schema_version non supportée : {}",
+                self.schema_version
+            )));
+        }
+        if self.platform.trim().is_empty() || self.platform.len() > MAX_PLATFORM_LEN {
+            return Err(UpdateError::InvalidManifest(String::from(
+                "plateforme vide ou trop longue",
+            )));
+        }
+        if self.size_bytes == 0 {
+            return Err(UpdateError::InvalidManifest(String::from(
+                "size_bytes doit être strictement positif",
+            )));
+        }
+        let _ = self.expected_sha256_bytes()?;
+        let parsed_url = url::Url::parse(&self.asset_url)
+            .map_err(|e| UpdateError::InvalidManifest(format!("asset_url invalide : {e}")))?;
+        if parsed_url.host_str().is_none() {
+            return Err(UpdateError::InvalidManifest(String::from(
+                "asset_url doit inclure un hôte valide",
+            )));
+        }
+        Ok(())
     }
 
     /// Sérialise le manifeste au format JSON canonique RFC 8785 après validation.
@@ -74,7 +118,8 @@ impl ReleaseManifest {
     /// # Errors
     /// Retourne [`UpdateError::InvalidManifest`] ou [`UpdateError::CanonicalizationFailed`].
     pub fn canonical_json_bytes(&self) -> Result<Vec<u8>, UpdateError> {
-        Err(UpdateError::NotImplemented("ReleaseManifest::canonical_json_bytes"))
+        self.validate()?;
+        serde_jcs::to_vec(self).map_err(|e| UpdateError::CanonicalizationFailed(e.to_string()))
     }
 
     /// Décode le champ `sha256` en 32 octets bruts.
@@ -82,7 +127,7 @@ impl ReleaseManifest {
     /// # Errors
     /// Retourne [`UpdateError::InvalidManifest`] si l'empreinte n'est pas un hexadécimal valide.
     pub fn expected_sha256_bytes(&self) -> Result<[u8; 32], UpdateError> {
-        Err(UpdateError::NotImplemented("ReleaseManifest::expected_sha256_bytes"))
+        parse_sha256_hex(&self.sha256)
     }
 }
 
@@ -111,8 +156,16 @@ impl SignedReleaseManifest {
     ///
     /// # Errors
     /// Retourne [`UpdateError::InvalidManifest`] si le JSON est invalide ou contient des champs inconnus.
-    pub fn parse_strict_json(_raw: &str) -> Result<Self, UpdateError> {
-        Err(UpdateError::NotImplemented("SignedReleaseManifest::parse_strict_json"))
+    pub fn parse_strict_json(raw: &str) -> Result<Self, UpdateError> {
+        let signed: Self =
+            serde_json::from_str(raw).map_err(|e| UpdateError::InvalidManifest(e.to_string()))?;
+        signed.manifest.validate()?;
+        if signed.signature.key_id.trim().is_empty() {
+            return Err(UpdateError::InvalidManifest(String::from(
+                "signature.key_id vide",
+            )));
+        }
+        Ok(signed)
     }
 }
 
@@ -146,11 +199,16 @@ impl TrustedPublicKey {
     ///
     /// # Errors
     /// Retourne [`UpdateError::InvalidPublicKey`] si l'identifiant, le base64 ou la longueur est invalide.
-    pub fn from_base64(
-        _key_id: impl Into<String>,
-        _encoded: &str,
-    ) -> Result<Self, UpdateError> {
-        Err(UpdateError::NotImplemented("TrustedPublicKey::from_base64"))
+    pub fn from_base64(key_id: impl Into<String>, encoded: &str) -> Result<Self, UpdateError> {
+        let raw = BASE64_STANDARD
+            .decode(encoded.trim())
+            .map_err(|e| UpdateError::InvalidPublicKey(format!("base64 invalide : {e}")))?;
+        let ed25519_bytes: [u8; 32] = raw.try_into().map_err(|_| {
+            UpdateError::InvalidPublicKey(String::from(
+                "une clé publique Ed25519 doit mesurer exactement 32 octets",
+            ))
+        })?;
+        Self::from_bytes(key_id, ed25519_bytes)
     }
 
     /// Retourne l'identifiant de la clé.
@@ -161,5 +219,49 @@ impl TrustedPublicKey {
     /// Retourne les 32 octets bruts de la clé publique Ed25519.
     pub const fn as_bytes(&self) -> &[u8; 32] {
         &self.ed25519_bytes
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_uppercase_sha256_and_zero_size() {
+        let m = ReleaseManifest {
+            schema_version: 1,
+            version: semver::Version::new(0, 2, 0),
+            channel: ReleaseChannel::Stable,
+            platform: String::from("aarch64-apple-darwin"),
+            asset_url: String::from("https://releases.ovpt.example/app.tar.gz"),
+            sha256: "A".repeat(64),
+            size_bytes: 10,
+            min_compatible_version: None,
+        };
+        assert!(matches!(m.validate(), Err(UpdateError::InvalidManifest(_))));
+
+        let m_zero = ReleaseManifest {
+            sha256: "a".repeat(64),
+            size_bytes: 0,
+            ..m
+        };
+        assert!(matches!(
+            m_zero.validate(),
+            Err(UpdateError::InvalidManifest(_))
+        ));
+    }
+
+    #[test]
+    fn trusted_public_key_validates_base64_and_length() {
+        let encoded = BASE64_STANDARD.encode([7_u8; 32]);
+        let key = TrustedPublicKey::from_base64("k1", &encoded).expect("valid key");
+        assert_eq!(key.key_id(), "k1");
+        assert_eq!(key.as_bytes(), &[7_u8; 32]);
+
+        let short = BASE64_STANDARD.encode([7_u8; 16]);
+        assert!(matches!(
+            TrustedPublicKey::from_base64("k1", &short),
+            Err(UpdateError::InvalidPublicKey(_))
+        ));
     }
 }

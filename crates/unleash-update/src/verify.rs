@@ -1,12 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Vérification cryptographique Ed25519, empreinte SHA-256 et politique de version/canal (`Q-16`).
 
+use std::fs::File;
+use std::io::Read as _;
 use std::path::Path;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use ring::signature::{ED25519, UnparsedPublicKey};
+use sha2::{Digest as _, Sha256};
 
 use crate::error::UpdateError;
 use crate::manifest::{
     DetachedSignature, ReleaseChannel, ReleaseManifest, SignedReleaseManifest, TrustedPublicKey,
+    parse_sha256_hex,
 };
+
+const STREAM_BUFFER_BYTES: usize = 64 * 1024;
 
 /// Politique locale appliquée avant tout téléchargement ou installation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,16 +53,57 @@ impl UpdatePolicy {
     }
 }
 
+fn find_trusted_key<'a>(
+    trusted_keys: &'a [TrustedPublicKey],
+    key_id: &str,
+) -> Result<&'a TrustedPublicKey, UpdateError> {
+    let mut matched: Option<&'a TrustedPublicKey> = None;
+    for candidate in trusted_keys {
+        if candidate.key_id() == key_id {
+            if let Some(previous) = matched {
+                if previous.as_bytes() != candidate.as_bytes() {
+                    return Err(UpdateError::InvalidPublicKey(format!(
+                        "trousseau incohérent : plusieurs clés distinctes partagent key_id '{key_id}'"
+                    )));
+                }
+            } else {
+                matched = Some(candidate);
+            }
+        }
+    }
+    matched.ok_or_else(|| UpdateError::UnknownKeyId {
+        key_id: key_id.to_owned(),
+    })
+}
+
 /// Vérifie la signature détachée Ed25519 sur le JSON canonique RFC 8785 du manifeste.
 ///
 /// # Errors
 /// Retourne [`UpdateError`] si le manifeste est invalide, si la clé est inconnue ou si la signature échoue.
 pub fn verify_manifest_signature(
-    _manifest: &ReleaseManifest,
-    _signature: &DetachedSignature,
-    _trusted_keys: &[TrustedPublicKey],
+    manifest: &ReleaseManifest,
+    signature: &DetachedSignature,
+    trusted_keys: &[TrustedPublicKey],
 ) -> Result<(), UpdateError> {
-    Err(UpdateError::NotImplemented("verify_manifest_signature"))
+    manifest.validate()?;
+    if signature.key_id.trim().is_empty() {
+        return Err(UpdateError::InvalidSignatureEncoding(String::from(
+            "key_id vide",
+        )));
+    }
+    let key = find_trusted_key(trusted_keys, &signature.key_id)?;
+    let sig_vec = BASE64_STANDARD
+        .decode(signature.signature_base64.trim())
+        .map_err(|e| UpdateError::InvalidSignatureEncoding(format!("base64 invalide : {e}")))?;
+    let sig_bytes: [u8; 64] = sig_vec.try_into().map_err(|_| {
+        UpdateError::InvalidSignatureEncoding(String::from(
+            "une signature Ed25519 doit mesurer exactement 64 octets",
+        ))
+    })?;
+    let canonical = manifest.canonical_json_bytes()?;
+    UnparsedPublicKey::new(&ED25519, key.as_bytes())
+        .verify(&canonical, &sig_bytes)
+        .map_err(|_| UpdateError::InvalidSignature)
 }
 
 /// Vérifie un manifeste signé complet contre un trousseau de clés de confiance.
@@ -71,10 +122,54 @@ pub fn verify_signed_manifest(
 /// # Errors
 /// Retourne [`UpdateError`] si la mise à jour candidate enfreint la politique locale.
 pub fn enforce_update_policy(
-    _manifest: &ReleaseManifest,
-    _policy: &UpdatePolicy,
+    manifest: &ReleaseManifest,
+    policy: &UpdatePolicy,
 ) -> Result<(), UpdateError> {
-    Err(UpdateError::NotImplemented("enforce_update_policy"))
+    manifest.validate()?;
+    if manifest.platform != policy.target_platform {
+        return Err(UpdateError::PlatformMismatch {
+            expected: policy.target_platform.clone(),
+            actual: manifest.platform.clone(),
+        });
+    }
+    if manifest.channel == ReleaseChannel::Stable && !manifest.version.pre.is_empty() {
+        return Err(UpdateError::PrereleaseRejectedOnStable {
+            version: manifest.version.clone(),
+        });
+    }
+    if policy.allowed_channel == ReleaseChannel::Stable {
+        if manifest.channel != ReleaseChannel::Stable {
+            return Err(UpdateError::ChannelMismatch {
+                expected: ReleaseChannel::Stable,
+                actual: manifest.channel,
+            });
+        }
+        if !manifest.version.pre.is_empty() {
+            return Err(UpdateError::PrereleaseRejectedOnStable {
+                version: manifest.version.clone(),
+            });
+        }
+    }
+    if let Some(min_compat) = &manifest.min_compatible_version
+        && policy.current_version < *min_compat
+    {
+        return Err(UpdateError::BelowMinCompatibleVersion {
+            current: policy.current_version.clone(),
+            min_compatible: min_compat.clone(),
+        });
+    }
+    if manifest.version < policy.current_version {
+        return Err(UpdateError::DowngradeRejected {
+            current: policy.current_version.clone(),
+            candidate: manifest.version.clone(),
+        });
+    }
+    if manifest.version == policy.current_version && !policy.allow_reinstall {
+        return Err(UpdateError::SameVersionRejected {
+            version: manifest.version.clone(),
+        });
+    }
+    Ok(())
 }
 
 /// Vérifie à la fois la signature Ed25519 et la politique de version/canal d'un manifeste signé.
@@ -94,8 +189,33 @@ pub fn verify_signed_manifest_for_policy(
 ///
 /// # Errors
 /// Retourne [`UpdateError::Io`] en cas d'échec de lecture.
-pub fn compute_file_sha256_streaming(_path: &Path) -> Result<(u64, String), UpdateError> {
-    Err(UpdateError::NotImplemented("compute_file_sha256_streaming"))
+pub fn compute_file_sha256_streaming(path: &Path) -> Result<(u64, String), UpdateError> {
+    let mut file = File::open(path).map_err(|source| UpdateError::Io {
+        operation: "open_for_sha256",
+        source,
+    })?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0_u8; STREAM_BUFFER_BYTES];
+    let mut total_bytes: u64 = 0;
+    loop {
+        let read = file.read(&mut buffer).map_err(|source| UpdateError::Io {
+            operation: "read_for_sha256",
+            source,
+        })?;
+        if read == 0 {
+            break;
+        }
+        let chunk = buffer
+            .get(..read)
+            .ok_or_else(|| UpdateError::InvalidTargetPath(String::from("lecture hors bornes")))?;
+        hasher.update(chunk);
+        let read_u64 = u64::try_from(read)
+            .map_err(|_| UpdateError::InvalidTargetPath(String::from("taille de lecture u64")))?;
+        total_bytes = total_bytes
+            .checked_add(read_u64)
+            .ok_or_else(|| UpdateError::InvalidTargetPath(String::from("dépassement taille")))?;
+    }
+    Ok((total_bytes, hex::encode(hasher.finalize())))
 }
 
 /// Vérifie la taille exacte et l'empreinte SHA-256 d'un fichier déjà présent sur disque.
@@ -103,9 +223,61 @@ pub fn compute_file_sha256_streaming(_path: &Path) -> Result<(u64, String), Upda
 /// # Errors
 /// Retourne [`UpdateError::SizeMismatch`], [`UpdateError::ChecksumMismatch`] ou [`UpdateError::Io`].
 pub fn verify_file_digest_and_size(
-    _path: &Path,
-    _expected_size: u64,
-    _expected_sha256_hex: &str,
+    path: &Path,
+    expected_size: u64,
+    expected_sha256_hex: &str,
 ) -> Result<(), UpdateError> {
-    Err(UpdateError::NotImplemented("verify_file_digest_and_size"))
+    let _ = parse_sha256_hex(expected_sha256_hex)?;
+    let (actual_bytes, actual_sha256) = compute_file_sha256_streaming(path)?;
+    if actual_bytes != expected_size {
+        return Err(UpdateError::SizeMismatch {
+            expected_bytes: expected_size,
+            actual_bytes,
+        });
+    }
+    if actual_sha256 != expected_sha256_hex {
+        return Err(UpdateError::ChecksumMismatch {
+            expected_sha256: expected_sha256_hex.to_owned(),
+            actual_sha256,
+        });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_conflicting_duplicate_key_ids_and_bad_signature_length() {
+        let manifest = ReleaseManifest {
+            schema_version: 1,
+            version: semver::Version::new(0, 2, 0),
+            channel: ReleaseChannel::Stable,
+            platform: String::from("x86_64-unknown-linux-gnu"),
+            asset_url: String::from("https://releases.ovpt.example/app.tar.gz"),
+            sha256: "b".repeat(64),
+            size_bytes: 42,
+            min_compatible_version: None,
+        };
+        let k1a = TrustedPublicKey::from_bytes("dup", [1_u8; 32]).expect("k1a");
+        let k1b = TrustedPublicKey::from_bytes("dup", [2_u8; 32]).expect("k1b");
+        let sig = DetachedSignature {
+            key_id: String::from("dup"),
+            signature_base64: BASE64_STANDARD.encode([0_u8; 64]),
+        };
+        assert!(matches!(
+            verify_manifest_signature(&manifest, &sig, &[k1a.clone(), k1b]),
+            Err(UpdateError::InvalidPublicKey(_))
+        ));
+
+        let bad_len_sig = DetachedSignature {
+            key_id: String::from("dup"),
+            signature_base64: BASE64_STANDARD.encode([0_u8; 32]),
+        };
+        assert!(matches!(
+            verify_manifest_signature(&manifest, &bad_len_sig, &[k1a]),
+            Err(UpdateError::InvalidSignatureEncoding(_))
+        ));
+    }
 }
