@@ -12,12 +12,13 @@ use unleash_domain::{
     ActionState, DataLocality, ProviderProbeId, ReceiptId, SecretRef, Sha256Digest, TimestampMs,
 };
 use unleash_protocol::{
-    CommandEnvelope, ProviderAuthentication, ProviderEndpointDestination,
-    ProviderServerManagement, canonical_sha256, canonicalize_to_vec,
+    CommandEnvelope, ProviderAuthentication, ProviderServerManagement, canonical_sha256,
+    canonicalize_to_vec,
     provider_probe::{
         RemoteProbeDialect, RemoteProbePlacement, RemoteProbeRequestBinding,
         admitted_remote_probe_digest, remote_probe_body,
     },
+    provider_profile::ProviderEndpointDestination,
 };
 use uuid::Uuid;
 
@@ -406,7 +407,7 @@ fn engaged(
 
 /// Réobserve l'éligibilité des sondes distantes déjà placées et bloquées par capacité dès qu'une
 /// place de génération est libérée, afin qu'aucune sonde en file ne reste orpheline.
-pub(super) fn refresh_waiting_remote_probes(
+pub(in crate::provider_probe_generation) fn refresh_waiting_remote_probes(
     tx: &Transaction<'_>,
     config: &StoreConfig,
     now: TimestampMs,
@@ -537,7 +538,7 @@ fn pending_decision(
 }
 
 /// Relit les entrées admises d'une sonde distante à l'état d'action demandé.
-pub(super) fn admitted_remote_inputs_at_state(
+pub(in crate::provider_probe_generation) fn admitted_remote_inputs_at_state(
     tx: &Transaction<'_>,
     config: &StoreConfig,
     now: TimestampMs,
@@ -631,7 +632,7 @@ pub(super) fn admitted_remote_inputs_at_state(
 }
 
 /// Entrées de génération admises, selon la méthode de placement de la sonde.
-pub(super) fn admitted_generation_at_state(
+pub(in crate::provider_probe_generation) fn admitted_generation_at_state(
     tx: &Transaction<'_>,
     config: &StoreConfig,
     now: TimestampMs,

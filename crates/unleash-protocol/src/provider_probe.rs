@@ -125,7 +125,7 @@ pub const REMOTE_PROBE_PERMIT_UNAVAILABLE: &str = "remote_probe_permit_unavailab
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RemoteProbeDialect {
-    /// OpenAI Responses, version 1.
+    /// `OpenAI` Responses, version 1.
     OpenaiResponses,
     /// Anthropic Messages, version 1.
     AnthropicMessages,

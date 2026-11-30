@@ -215,9 +215,8 @@ impl AuthorizingTransport {
     /// Première échéance du contexte, du placement et du bail d'admission.
     fn valid_until(&self) -> TimestampMs {
         match self {
-            Self::Managed { placement, .. } | Self::Remote { placement, .. } => {
-                placement.valid_until_ms
-            }
+            Self::Managed { placement, .. } => placement.valid_until_ms,
+            Self::Remote { placement, .. } => placement.valid_until_ms,
         }
     }
 }
@@ -429,7 +428,7 @@ impl UnleashStore {
         let inputs = &admission.inputs;
         let retained = AuthorizingTransport::Managed {
             placement: inputs.transport_placement.clone(),
-            transport: inputs.managed_transport.clone().ok_or_else(authorizing_unavailable)?,
+            transport: inputs.managed_transport.ok_or_else(authorizing_unavailable)?,
         };
         if current.probe != inputs.probe || current.transport != retained {
             return Err(authorizing_unavailable());

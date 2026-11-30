@@ -122,6 +122,7 @@ impl ProbeObservationPort for Port {
 
 struct Capture {
     request: Vec<u8>,
+    connected: bool,
     second: bool,
 }
 
@@ -129,8 +130,22 @@ async fn serve(
     listener: TcpListener,
     tls: Arc<ServerConfig>,
     response: String,
+    done: tokio::sync::oneshot::Receiver<()>,
 ) -> std::io::Result<Capture> {
-    let (socket, _) = tokio::time::timeout(Duration::from_secs(4), listener.accept()).await??;
+    let accepted = tokio::select! {
+        res = tokio::time::timeout(Duration::from_secs(4), listener.accept()) => Some(res??),
+        _ = done => tokio::time::timeout(Duration::from_millis(150), listener.accept())
+            .await
+            .ok()
+            .transpose()?,
+    };
+    let Some((socket, _)) = accepted else {
+        return Ok(Capture {
+            request: Vec::new(),
+            connected: false,
+            second: false,
+        });
+    };
     let mut bytes = Vec::new();
     if let Ok(Ok(mut stream)) =
         tokio::time::timeout(Duration::from_secs(4), TlsAcceptor::from(tls).accept(socket)).await
@@ -172,6 +187,7 @@ async fn serve(
         .is_ok();
     Ok(Capture {
         request: bytes,
+        connected: true,
         second,
     })
 }
@@ -325,7 +341,8 @@ async fn exchange(
 ) -> TestResult<(Capture, Exchange)> {
     let source = TcpListener::bind("127.0.0.1:0").await?;
     let port = source.local_addr()?.port();
-    let worker = tokio::spawn(serve(source, tls.server.clone(), response(port)));
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    let worker = tokio::spawn(serve(source, tls.server.clone(), response(port), done_rx));
     let broker = Broker::new()?;
     let request = request(dialect, port)?;
     let authority = authority(&broker, DataLocality::ApprovedRemote);
@@ -367,6 +384,7 @@ async fn exchange(
         roots,
     )
     .await?;
+    let _ = done_tx.send(());
     let permit = taken.lock().map_err(|_| "permit sink poisoned")?.take();
     let seen = worker.await??;
     Ok((
@@ -581,7 +599,9 @@ async fn t_f012_007_probe_without_its_permit_is_refused_before_any_request() -> 
         true,
     )
     .await?;
+    assert!(!seen.connected);
     assert!(seen.request.is_empty());
+    assert!(!seen.second);
     assert!(matches!(
         exchange.receipt,
         Err(ActionBrokerError::ContractViolation { reason, .. })
@@ -607,7 +627,9 @@ async fn t_f012_015_probe_intent_diverging_from_the_frozen_body_is_rejected() ->
         false,
     )
     .await?;
+    assert!(!seen.connected);
     assert!(seen.request.is_empty());
+    assert!(!seen.second);
     assert!(matches!(
         exchange.receipt,
         Err(ActionBrokerError::ContractViolation { reason, .. })

@@ -39,7 +39,7 @@ pub use remote::{
     PlacementState, PlacementVerification, RemoteGenerationAdmission, RemotePlacementDecision,
     RemoteProbeTransport, RemoteProxyPolicy, RemoteRedirectPolicy, RemoteTlsPolicy,
 };
-pub(crate) use remote::{RemoteQualification, qualification};
+pub(crate) use remote::qualification;
 pub(super) use remote::{
     admitted_generation_at_state, admitted_remote_inputs_at_state, refresh_waiting_remote_probes,
 };
@@ -992,7 +992,7 @@ pub(super) fn admitted_chat_inputs_at_state(
     };
     let (transport_placement, managed_transport) = if let Some(launch) = managed_launch {
         let (placement, transport) =
-            super::dispatch::derive_transport(&probe, &profile, transport_placement, launch)?;
+            super::dispatch::derive_transport(&probe, &profile, transport_placement, &launch)?;
         (placement, Some(transport))
     } else {
         (transport_placement, None)
