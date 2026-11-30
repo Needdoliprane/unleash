@@ -47,6 +47,7 @@ impl UpdatePolicy {
     }
 
     /// Active ou désactive l'autorisation explicite de réinstallation de la même version.
+    #[must_use]
     pub const fn with_allow_reinstall(mut self, allow: bool) -> Self {
         self.allow_reinstall = allow;
         self
@@ -195,7 +196,7 @@ pub fn compute_file_sha256_streaming(path: &Path) -> Result<(u64, String), Updat
         source,
     })?;
     let mut hasher = Sha256::new();
-    let mut buffer = [0_u8; STREAM_BUFFER_BYTES];
+    let mut buffer = vec![0_u8; STREAM_BUFFER_BYTES].into_boxed_slice();
     let mut total_bytes: u64 = 0;
     loop {
         let read = file.read(&mut buffer).map_err(|source| UpdateError::Io {

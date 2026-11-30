@@ -75,7 +75,7 @@ fn sample_manifest(
 }
 
 #[test]
-fn t_q16_001_manifest_ed25519_verification_and_rejections() {
+fn t_q16_001_manifest_ed25519_verification_and_rotation() {
     let payload = b"unleash-release-binary-v0.2.0";
     let (key_v1, trusted_v1) = generate_signing_key("release-key-2026-01");
     let (key_v2, trusted_v2) = generate_signing_key("release-key-2026-02");
@@ -92,7 +92,7 @@ fn t_q16_001_manifest_ed25519_verification_and_rejections() {
     // 1. Valid signature with key rotation (signed by key v2 among [v1, v2])
     verify_signed_manifest(&signed_v2, &keyring).expect("valid manifest with key rotation");
 
-    // 2. JSON with reordered keys & arbitrary whitespace parses and still verifies against same Ed25519 signature
+    // 2. JSON with reordered keys & arbitrary whitespace verifies against same RFC 8785 signature
     let reordered_raw = format!(
         r#"{{
             "signature": {{
@@ -120,25 +120,7 @@ fn t_q16_001_manifest_ed25519_verification_and_rejections() {
     verify_signed_manifest(&reparsed, &keyring)
         .expect("RFC 8785 canonical signature remains valid regardless of JSON key ordering");
 
-    // 3. Tampered manifest content must fail signature verification
-    let mut tampered = signed_v2.clone();
-    tampered.manifest.size_bytes += 1;
-    let err = verify_signed_manifest(&tampered, &keyring).expect_err("tampered manifest rejected");
-    assert!(matches!(err, UpdateError::InvalidSignature), "got: {err:?}");
-
-    // 4. Tampered signature bytes must fail
-    let mut bad_sig = signed_v2.clone();
-    let mut raw_sig = BASE64_STANDARD
-        .decode(&bad_sig.signature.signature_base64)
-        .expect("decode sig");
-    if let Some(first) = raw_sig.first_mut() {
-        *first ^= 0xff;
-    }
-    bad_sig.signature.signature_base64 = BASE64_STANDARD.encode(&raw_sig);
-    let err = verify_signed_manifest(&bad_sig, &keyring).expect_err("altered signature rejected");
-    assert!(matches!(err, UpdateError::InvalidSignature), "got: {err:?}");
-
-    // 5. Unknown key_id must fail
+    // 3. Unknown key_id must fail even if signed with a different trusted private key
     let unknown_signed = sign_manifest(&manifest, "unknown-key-id", &key_v1);
     let err = verify_manifest_signature(
         &unknown_signed.manifest,
@@ -150,8 +132,38 @@ fn t_q16_001_manifest_ed25519_verification_and_rejections() {
         matches!(err, UpdateError::UnknownKeyId { .. }),
         "got: {err:?}"
     );
+}
 
-    // 6. Unknown field rejected by #[serde(deny_unknown_fields)]
+#[test]
+fn t_q16_001b_manifest_rejects_tampering_and_unknown_fields() {
+    let payload = b"unleash-release-binary-v0.2.0";
+    let (key_v2, trusted_v2) = generate_signing_key("release-key-2026-02");
+    let keyring = [trusted_v2];
+
+    let manifest = sample_manifest(
+        "0.2.0",
+        ReleaseChannel::Stable,
+        "https://releases.ovpt.example/unleash-0.2.0.tar.gz",
+        payload,
+    );
+    let signed_v2 = sign_manifest(&manifest, "release-key-2026-02", &key_v2);
+
+    let mut tampered = signed_v2.clone();
+    tampered.manifest.size_bytes += 1;
+    let err = verify_signed_manifest(&tampered, &keyring).expect_err("tampered manifest rejected");
+    assert!(matches!(err, UpdateError::InvalidSignature), "got: {err:?}");
+
+    let mut bad_sig = signed_v2.clone();
+    let mut raw_sig = BASE64_STANDARD
+        .decode(&bad_sig.signature.signature_base64)
+        .expect("decode sig");
+    if let Some(first) = raw_sig.first_mut() {
+        *first ^= 0xff;
+    }
+    bad_sig.signature.signature_base64 = BASE64_STANDARD.encode(&raw_sig);
+    let err = verify_signed_manifest(&bad_sig, &keyring).expect_err("altered signature rejected");
+    assert!(matches!(err, UpdateError::InvalidSignature), "got: {err:?}");
+
     let unknown_field_json = format!(
         r#"{{
             "manifest": {{
@@ -300,9 +312,7 @@ async fn spawn_http_fixture_server(
     (format!("http://{addr}"), handle)
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn t_q16_003_bounded_download_loopback_and_rejections() {
-    let valid_payload = b"valid-unleash-binary-payload-for-streaming-sha256".to_vec();
+fn build_download_fixture_responses(valid_payload: &[u8]) -> Vec<(String, Vec<u8>)> {
     let bad_hash_payload = b"corrupted-binary-payload-with-different-bytes!!".to_vec();
     let oversized_payload = vec![b'A'; 4096];
 
@@ -311,16 +321,15 @@ async fn t_q16_003_bounded_download_loopback_and_rejections() {
             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             valid_payload.len()
         ),
-        valid_payload.clone(),
+        valid_payload.to_vec(),
     );
     let resp_bad_hash = (
         format!(
             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             bad_hash_payload.len()
         ),
-        bad_hash_payload.clone(),
+        bad_hash_payload,
     );
-    // Chunked response without Content-Length that exceeds max_bytes during stream
     let chunk_hex = format!("{:x}", oversized_payload.len());
     let mut chunked_body = Vec::new();
     chunked_body.extend_from_slice(chunk_hex.as_bytes());
@@ -331,19 +340,23 @@ async fn t_q16_003_bounded_download_loopback_and_rejections() {
         String::from("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"),
         chunked_body,
     );
-    // Response announcing Content-Length larger than max_bytes
     let resp_header_oversize = (
         String::from("HTTP/1.1 200 OK\r\nContent-Length: 999999\r\nConnection: close\r\n\r\n"),
         b"tiny".to_vec(),
     );
-
-    let (base_url, server) = spawn_http_fixture_server(vec![
+    vec![
         resp_ok,
         resp_bad_hash,
         resp_stream_oversize,
         resp_header_oversize,
-    ])
-    .await;
+    ]
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t_q16_003_bounded_download_loopback_and_rejections() {
+    let valid_payload = b"valid-unleash-binary-payload-for-streaming-sha256".to_vec();
+    let (base_url, server) =
+        spawn_http_fixture_server(build_download_fixture_responses(&valid_payload)).await;
 
     let staging = tempfile::tempdir().expect("staging tempdir");
     let config = DownloadConfig::new(staging.path(), 512).with_loopback_http_for_tests(true);
@@ -368,7 +381,7 @@ async fn t_q16_003_bounded_download_loopback_and_rejections() {
         "0.2.0",
         ReleaseChannel::Stable,
         &format!("{base_url}/unleash-badhash.bin"),
-        &bad_hash_payload,
+        b"corrupted-binary-payload-with-different-bytes!!",
     );
     manifest_bad_hash.sha256 = sha256_hex(b"completely-different-expected-digest");
     let err = download_verified_artifact(&manifest_bad_hash, &config)
@@ -399,13 +412,8 @@ async fn t_q16_003_bounded_download_loopback_and_rejections() {
     );
 
     // 4. Content-Length exceeding max_bytes rejected before body read
-    let mut manifest_header_over = sample_manifest(
-        "0.2.0",
-        ReleaseChannel::Stable,
-        &format!("{base_url}/unleash-header-over.bin"),
-        &valid_payload,
-    );
-    manifest_header_over.size_bytes = 512;
+    let mut manifest_header_over = manifest_stream_over;
+    manifest_header_over.asset_url = format!("{base_url}/unleash-header-over.bin");
     let err = download_verified_artifact(&manifest_header_over, &config)
         .await
         .expect_err("Content-Length exceeding max_bytes rejected");
@@ -443,7 +451,6 @@ async fn t_q16_003_bounded_download_loopback_and_rejections() {
     );
 
     let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
-    // Staging directory must contain no leftover temporary files after drops/errors
     let leftovers: Vec<_> = fs::read_dir(staging.path())
         .expect("read staging dir")
         .collect();

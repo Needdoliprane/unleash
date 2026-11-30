@@ -38,6 +38,7 @@ impl DownloadConfig {
     }
 
     /// Active l'autorisation de `http://` sur loopback uniquement (tests d'intégration).
+    #[must_use]
     pub const fn with_loopback_http_for_tests(mut self, allow: bool) -> Self {
         self.allow_insecure_loopback_http = allow;
         self
@@ -131,68 +132,9 @@ pub fn validate_asset_url(
     }
 }
 
-/// Télécharge l'artefact du manifeste en streaming vers le répertoire de staging et vérifie taille et SHA-256.
-///
-/// # Errors
-/// Retourne [`UpdateError`] en cas d'URL non sûre, dépassement de `max_bytes`, délai dépassé,
-/// erreur HTTP/transport, divergence de taille ou divergence SHA-256.
-///
-/// # Cancellation safety
-/// Annuler ou abandonner le `Future` supprime automatiquement le fichier temporaire incomplet via `Drop`
-/// sans jamais modifier le binaire cible.
-pub async fn download_verified_artifact(
-    manifest: &ReleaseManifest,
-    config: &DownloadConfig,
-) -> Result<StagedArtifact, UpdateError> {
-    manifest.validate()?;
-    if manifest.size_bytes > config.max_bytes {
-        return Err(UpdateError::DownloadTooLarge {
-            observed_bytes: manifest.size_bytes,
-            max_bytes: config.max_bytes,
-        });
-    }
-    let url = validate_asset_url(&manifest.asset_url, config.allow_insecure_loopback_http)?;
-    let https_only = url.scheme() == "https";
-
-    let client = reqwest::Client::builder()
-        .tls_backend_rustls()
-        .https_only(https_only)
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .retry(reqwest::retry::never())
-        .connect_timeout(config.connect_timeout)
-        .timeout(config.request_timeout)
-        .build()
-        .map_err(|e| UpdateError::Transport(e.to_string()))?;
-
-    let mut response = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| UpdateError::Transport(e.to_string()))?;
-
-    if !response.status().is_success() {
-        return Err(UpdateError::HttpStatus {
-            status: response.status().as_u16(),
-        });
-    }
-
-    if let Some(content_length) = response.content_length() {
-        if content_length > config.max_bytes {
-            return Err(UpdateError::DownloadTooLarge {
-                observed_bytes: content_length,
-                max_bytes: config.max_bytes,
-            });
-        }
-        if content_length != manifest.size_bytes {
-            return Err(UpdateError::SizeMismatch {
-                expected_bytes: manifest.size_bytes,
-                actual_bytes: content_length,
-            });
-        }
-    }
-
-    let staging_dir = config.staging_dir.clone();
+async fn create_staging_file(
+    staging_dir: PathBuf,
+) -> Result<(tokio::fs::File, tempfile::TempPath), UpdateError> {
     let named = tokio::task::spawn_blocking(move || tempfile::NamedTempFile::new_in(&staging_dir))
         .await
         .map_err(|e| UpdateError::Transport(format!("tâche de staging interrompue : {e}")))?
@@ -201,8 +143,15 @@ pub async fn download_verified_artifact(
             source,
         })?;
     let (std_file, temp_path) = named.into_parts();
-    let mut file = tokio::fs::File::from_std(std_file);
+    Ok((tokio::fs::File::from_std(std_file), temp_path))
+}
 
+async fn stream_response_to_staging(
+    mut response: reqwest::Response,
+    manifest: &ReleaseManifest,
+    config: &DownloadConfig,
+) -> Result<StagedArtifact, UpdateError> {
+    let (mut file, temp_path) = create_staging_file(config.staging_dir.clone()).await?;
     let mut hasher = Sha256::new();
     let mut downloaded: u64 = 0;
 
@@ -268,6 +217,70 @@ pub async fn download_verified_artifact(
     }
 
     Ok(StagedArtifact::new(temp_path, downloaded, actual_sha256))
+}
+
+/// Télécharge l'artefact du manifeste en streaming vers le répertoire de staging et vérifie taille et SHA-256.
+///
+/// # Errors
+/// Retourne [`UpdateError`] en cas d'URL non sûre, dépassement de `max_bytes`, délai dépassé,
+/// erreur HTTP/transport, divergence de taille ou divergence SHA-256.
+///
+/// # Cancellation safety
+/// Annuler ou abandonner le `Future` supprime automatiquement le fichier temporaire incomplet via `Drop`
+/// sans jamais modifier le binaire cible.
+pub async fn download_verified_artifact(
+    manifest: &ReleaseManifest,
+    config: &DownloadConfig,
+) -> Result<StagedArtifact, UpdateError> {
+    manifest.validate()?;
+    if manifest.size_bytes > config.max_bytes {
+        return Err(UpdateError::DownloadTooLarge {
+            observed_bytes: manifest.size_bytes,
+            max_bytes: config.max_bytes,
+        });
+    }
+    let url = validate_asset_url(&manifest.asset_url, config.allow_insecure_loopback_http)?;
+    let https_only = url.scheme() == "https";
+
+    let client = reqwest::Client::builder()
+        .tls_backend_rustls()
+        .https_only(https_only)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .connect_timeout(config.connect_timeout)
+        .timeout(config.request_timeout)
+        .build()
+        .map_err(|e| UpdateError::Transport(e.to_string()))?;
+
+    let response = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| UpdateError::Transport(e.to_string()))?;
+
+    if !response.status().is_success() {
+        return Err(UpdateError::HttpStatus {
+            status: response.status().as_u16(),
+        });
+    }
+
+    if let Some(content_length) = response.content_length() {
+        if content_length > config.max_bytes {
+            return Err(UpdateError::DownloadTooLarge {
+                observed_bytes: content_length,
+                max_bytes: config.max_bytes,
+            });
+        }
+        if content_length != manifest.size_bytes {
+            return Err(UpdateError::SizeMismatch {
+                expected_bytes: manifest.size_bytes,
+                actual_bytes: content_length,
+            });
+        }
+    }
+
+    stream_response_to_staging(response, manifest, config).await
 }
 
 #[cfg(test)]

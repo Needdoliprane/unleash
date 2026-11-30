@@ -158,7 +158,7 @@ fn prepare_same_dir_source(
             operation: "create_same_dir_stage",
             source,
         })?;
-    let mut buf = [0_u8; COPY_BUF_BYTES];
+    let mut buf = vec![0_u8; COPY_BUF_BYTES].into_boxed_slice();
     loop {
         let read = src.read(&mut buf).map_err(|source| UpdateError::Io {
             operation: "read_staged_source",
@@ -238,20 +238,11 @@ where
     )
 }
 
-/// Variante déterministe permettant de fixer l'horodatage de la sauvegarde (`<target>.rollback.<ts>`).
-///
-/// # Errors
-/// Retourne les mêmes erreurs typées que [`apply_atomic_update`].
-pub fn apply_atomic_update_with_timestamp<F>(
+fn validate_swap_inputs(
     target_path: &Path,
     staged_path: &Path,
     expected_sha256: &str,
-    timestamp_ms: u64,
-    health_check: F,
-) -> Result<UpdateReceipt, UpdateError>
-where
-    F: FnOnce(&Path) -> Result<(), String>,
-{
+) -> Result<(PathBuf, String, fs::Permissions), UpdateError> {
     let _ = parse_sha256_hex(expected_sha256)?;
     let (target_parent, target_name) = target_components(target_path)?;
 
@@ -295,7 +286,50 @@ where
         })?
         .permissions();
 
-    let swap_source = prepare_same_dir_source(staged_path, target_parent, &target_perms)?;
+    Ok((
+        target_parent.to_path_buf(),
+        target_name.to_owned(),
+        target_perms,
+    ))
+}
+
+fn rollback_from_backup(
+    backup_path: PathBuf,
+    target_path: &Path,
+    target_parent: &Path,
+    reason: String,
+) -> UpdateError {
+    match fs::rename(&backup_path, target_path) {
+        Ok(()) => {
+            let _ = sync_dir(target_parent);
+            UpdateError::PostSwapVerificationFailedRolledBack { reason }
+        }
+        Err(rb_err) => UpdateError::PostSwapRollbackFailed {
+            verification_reason: reason,
+            rollback_error: rb_err.to_string(),
+            backup_path,
+        },
+    }
+}
+
+/// Variante déterministe permettant de fixer l'horodatage de la sauvegarde (`<target>.rollback.<ts>`).
+///
+/// # Errors
+/// Retourne les mêmes erreurs typées que [`apply_atomic_update`].
+pub fn apply_atomic_update_with_timestamp<F>(
+    target_path: &Path,
+    staged_path: &Path,
+    expected_sha256: &str,
+    timestamp_ms: u64,
+    health_check: F,
+) -> Result<UpdateReceipt, UpdateError>
+where
+    F: FnOnce(&Path) -> Result<(), String>,
+{
+    let (target_parent, target_name, target_perms) =
+        validate_swap_inputs(target_path, staged_path, expected_sha256)?;
+
+    let swap_source = prepare_same_dir_source(staged_path, &target_parent, &target_perms)?;
     let backup_path = target_parent.join(format!("{target_name}.rollback.{timestamp_ms}"));
     if backup_path.exists() {
         return Err(UpdateError::OrphanRollbackPresent {
@@ -311,35 +345,23 @@ where
 
     // Étape 2 : placer la nouvelle version en cible par renommage atomique.
     if let Err(swap_err) = fs::rename(swap_source.path(), target_path) {
-        return match fs::rename(&backup_path, target_path) {
-            Ok(()) => {
-                let _ = sync_dir(target_parent);
-                Err(UpdateError::PostSwapVerificationFailedRolledBack {
-                    reason: format!("échec de mise en place atomique : {swap_err}"),
-                })
-            }
-            Err(rb_err) => Err(UpdateError::PostSwapRollbackFailed {
-                verification_reason: format!("échec de mise en place atomique : {swap_err}"),
-                rollback_error: rb_err.to_string(),
-                backup_path,
-            }),
-        };
+        return Err(rollback_from_backup(
+            backup_path,
+            target_path,
+            &target_parent,
+            format!("échec de mise en place atomique : {swap_err}"),
+        ));
     }
-    let _ = sync_dir(target_parent);
+    let _ = sync_dir(&target_parent);
 
     // Étape 3 : vérification post-échange (empreinte exacte + hook de santé).
     if let Err(reason) = verify_post_swap(target_path, expected_sha256, health_check) {
-        return match fs::rename(&backup_path, target_path) {
-            Ok(()) => {
-                let _ = sync_dir(target_parent);
-                Err(UpdateError::PostSwapVerificationFailedRolledBack { reason })
-            }
-            Err(rb_err) => Err(UpdateError::PostSwapRollbackFailed {
-                verification_reason: reason,
-                rollback_error: rb_err.to_string(),
-                backup_path,
-            }),
-        };
+        return Err(rollback_from_backup(
+            backup_path,
+            target_path,
+            &target_parent,
+            reason,
+        ));
     }
 
     // Étape 4 : nettoyage de la sauvegarde après confirmation.
@@ -354,7 +376,7 @@ where
             false
         }
     };
-    let _ = sync_dir(target_parent);
+    let _ = sync_dir(&target_parent);
 
     Ok(UpdateReceipt {
         target_path: target_path.to_path_buf(),
