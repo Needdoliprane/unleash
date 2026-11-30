@@ -188,24 +188,18 @@ impl Decoder {
     /// sans issue finie est une issue inconnue.
     fn finish(&mut self) -> Result<(Sha256Digest, Option<ProbeUsage>), Unknown> {
         let decoded = match self {
-            Self::Responses(stream) => stream
-                .finish()
-                .map_err(|_| Unknown)?
-                .map(|outcome| {
-                    (
-                        crate::transport::output_value(&outcome),
-                        responses_usage(&outcome),
-                    )
-                }),
-            Self::Messages(stream) => stream
-                .finish()
-                .map_err(|_| Unknown)?
-                .map(|outcome| {
-                    (
-                        crate::anthropic_transport::output_value(&outcome),
-                        Some(messages_usage(&outcome)),
-                    )
-                }),
+            Self::Responses(stream) => stream.finish().map_err(|_| Unknown)?.map(|outcome| {
+                (
+                    crate::transport::output_value(&outcome),
+                    responses_usage(&outcome),
+                )
+            }),
+            Self::Messages(stream) => stream.finish().map_err(|_| Unknown)?.map(|outcome| {
+                (
+                    crate::anthropic_transport::output_value(&outcome),
+                    Some(messages_usage(&outcome)),
+                )
+            }),
         };
         let (value, usage) = decoded.ok_or(Unknown)?;
         canonical_sha256(&value)

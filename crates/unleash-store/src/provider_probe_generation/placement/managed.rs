@@ -16,8 +16,8 @@ use super::{
     unavailable, verify_live_generation,
 };
 use crate::{
-    AttestedProviderServiceLaunch, CallerAuthority, ConfiguredProviderProfile,
-    DaemonStateRow, PreparedProviderProbe, ProviderServiceProcessIdentity, StoreError, UnleashStore,
+    AttestedProviderServiceLaunch, CallerAuthority, ConfiguredProviderProfile, DaemonStateRow,
+    PreparedProviderProbe, ProviderServiceProcessIdentity, StoreError, UnleashStore,
     WriteCriticality,
     provider_probe_generation::{publish_candidate, retire_candidates},
     provider_service_launch::attested::read_attested_launch,

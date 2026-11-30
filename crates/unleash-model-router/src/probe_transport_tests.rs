@@ -147,8 +147,11 @@ async fn serve(
         });
     };
     let mut bytes = Vec::new();
-    if let Ok(Ok(mut stream)) =
-        tokio::time::timeout(Duration::from_secs(4), TlsAcceptor::from(tls).accept(socket)).await
+    if let Ok(Ok(mut stream)) = tokio::time::timeout(
+        Duration::from_secs(4),
+        TlsAcceptor::from(tls).accept(socket),
+    )
+    .await
     {
         let mut buffer = [0_u8; 1024];
         while bytes.len() < 131_072 {
@@ -416,8 +419,8 @@ async fn unused(listener: &TcpListener) -> bool {
 // le corps figé, avec la seule référence de fixture résolue par le courtier, sur la seule route
 // autorisée ; le permis est pris avant l'échange et l'usage observé est proposé au port.
 #[tokio::test]
-async fn t_f012_015_responses_probe_sends_the_frozen_body_with_the_fixture_credential()
--> TestResult {
+async fn t_f012_015_responses_probe_sends_the_frozen_body_with_the_fixture_credential() -> TestResult
+{
     let tls = TlsFixture::new()?;
     let roots = ProbeTlsRoots::pinned(std::slice::from_ref(&tls.ca_der))?;
     let (seen, exchange) = exchange(
@@ -430,10 +433,16 @@ async fn t_f012_015_responses_probe_sends_the_frozen_body_with_the_fixture_crede
     )
     .await?;
     let sent = text(&seen);
-    assert!(sent.starts_with("post /v1/responses http/1.1\r\n"), "{sent}");
+    assert!(
+        sent.starts_with("post /v1/responses http/1.1\r\n"),
+        "{sent}"
+    );
     assert!(sent.contains("authorization: bearer probe-fixture-token-not-a-secret"));
     assert!(!sent.contains("x-api-key"));
-    assert!(seen.request.ends_with(&body(RemoteProbeDialect::OpenaiResponses)?));
+    assert!(
+        seen.request
+            .ends_with(&body(RemoteProbeDialect::OpenaiResponses)?)
+    );
     assert!(!seen.second);
     let receipt = exchange.receipt?;
     assert_eq!(receipt.state, unleash_domain::ActionState::ObservedSuccess);
@@ -441,7 +450,12 @@ async fn t_f012_015_responses_probe_sends_the_frozen_body_with_the_fixture_crede
     assert_eq!(observations.len(), 1);
     assert_eq!(
         receipt.output_digest,
-        Some(observations.first().ok_or("observation attendue")?.outcome_digest)
+        Some(
+            observations
+                .first()
+                .ok_or("observation attendue")?
+                .outcome_digest
+        )
     );
     // REQ-MODEL-011 : le compteur de raisonnement rapporté par la fixture vaut 1 ; il n'est
     // ni fondu dans la sortie ni fabriqué.
@@ -459,7 +473,10 @@ async fn t_f012_015_responses_probe_sends_the_frozen_body_with_the_fixture_crede
     assert_eq!(permit.dispatch_id, receipt.dispatch_id);
     assert_eq!(
         permit.request_digest,
-        observations.first().ok_or("observation attendue")?.request_digest
+        observations
+            .first()
+            .ok_or("observation attendue")?
+            .request_digest
     );
     assert_eq!(permit.request_digest, exchange.request.payload_digest());
     Ok(())
@@ -486,12 +503,18 @@ async fn t_f012_015_messages_probe_uses_its_own_dialect_route_and_credential() -
     assert!(sent.contains("x-api-key: probe-fixture-token-not-a-secret"));
     assert!(sent.contains("anthropic-version: 2023-06-01"));
     assert!(!sent.contains("authorization:"));
-    assert!(seen.request.ends_with(&body(RemoteProbeDialect::AnthropicMessages)?));
+    assert!(
+        seen.request
+            .ends_with(&body(RemoteProbeDialect::AnthropicMessages)?)
+    );
     let receipt = exchange.receipt?;
     assert_eq!(receipt.state, unleash_domain::ActionState::ObservedSuccess);
     // Ce dialecte ne rapporte ni écriture de cache ni raisonnement : absents, jamais zéro.
     assert_eq!(
-        persisted(&exchange.port).first().ok_or("observation attendue")?.usage,
+        persisted(&exchange.port)
+            .first()
+            .ok_or("observation attendue")?
+            .usage,
         Some(ProbeUsage {
             input: Some(0),
             cached_input: Some(0),
@@ -532,7 +555,10 @@ async fn t_f012_015_probe_redirect_never_forwards_body_or_credential() -> TestRe
             if reason == REMOTE_PROBE_OUTCOME_UNKNOWN
     ));
     assert!(persisted(&exchange.port).is_empty());
-    assert!(exchange.permit.is_some(), "le dispatch est engagé : la place reste à réconcilier");
+    assert!(
+        exchange.permit.is_some(),
+        "le dispatch est engagé : la place reste à réconcilier"
+    );
     Ok(())
 }
 
@@ -551,9 +577,15 @@ async fn t_f012_015_probe_untrusted_certificate_never_sends_the_request() -> Tes
         false,
     )
     .await?;
-    assert!(seen.request.is_empty(), "aucun octet HTTP après un échec TLS");
+    assert!(
+        seen.request.is_empty(),
+        "aucun octet HTTP après un échec TLS"
+    );
     assert!(!seen.second);
-    assert!(matches!(exchange.receipt, Err(ActionBrokerError::OutcomeUnknown { .. })));
+    assert!(matches!(
+        exchange.receipt,
+        Err(ActionBrokerError::OutcomeUnknown { .. })
+    ));
     assert!(persisted(&exchange.port).is_empty());
     Ok(())
 }

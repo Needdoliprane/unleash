@@ -84,7 +84,10 @@ fn tls_fixture() -> TestResult<(Vec<u8>, Arc<ServerConfig>)> {
                 )
             })
             .collect();
-        let status = Command::new("/usr/bin/openssl").args(arguments).output()?.status;
+        let status = Command::new("/usr/bin/openssl")
+            .args(arguments)
+            .output()?
+            .status;
         if status.success() {
             Ok(())
         } else {
@@ -102,26 +105,94 @@ fn tls_fixture() -> TestResult<(Vec<u8>, Arc<ServerConfig>)> {
         ),
     )?;
     let generate = [
-        vec!["ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", "@ca.key"],
         vec![
-            "req", "-new", "-x509", "-key", "@ca.key", "-out", "@ca.pem", "-days", "1", "-subj",
-            "/CN=Unleash fixture CA", "-config", "@fixture.cnf", "-extensions", "ca",
+            "ecparam",
+            "-name",
+            "prime256v1",
+            "-genkey",
+            "-noout",
+            "-out",
+            "@ca.key",
         ],
-        vec!["ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", "@server.key"],
         vec![
-            "req", "-new", "-key", "@server.key", "-out", "@server.csr", "-subj", "/CN=localhost",
+            "req",
+            "-new",
+            "-x509",
+            "-key",
+            "@ca.key",
+            "-out",
+            "@ca.pem",
+            "-days",
+            "1",
+            "-subj",
+            "/CN=Unleash fixture CA",
+            "-config",
+            "@fixture.cnf",
+            "-extensions",
+            "ca",
         ],
         vec![
-            "x509", "-req", "-in", "@server.csr", "-CA", "@ca.pem", "-CAkey", "@ca.key",
-            "-CAcreateserial", "-out", "@server.pem", "-days", "1", "-sha256", "-extfile",
-            "@fixture.cnf", "-extensions", "server",
+            "ecparam",
+            "-name",
+            "prime256v1",
+            "-genkey",
+            "-noout",
+            "-out",
+            "@server.key",
         ],
-        vec!["x509", "-in", "@server.pem", "-outform", "DER", "-out", "@cert.der"],
         vec![
-            "pkcs8", "-topk8", "-nocrypt", "-in", "@server.key", "-outform", "DER", "-out",
+            "req",
+            "-new",
+            "-key",
+            "@server.key",
+            "-out",
+            "@server.csr",
+            "-subj",
+            "/CN=localhost",
+        ],
+        vec![
+            "x509",
+            "-req",
+            "-in",
+            "@server.csr",
+            "-CA",
+            "@ca.pem",
+            "-CAkey",
+            "@ca.key",
+            "-CAcreateserial",
+            "-out",
+            "@server.pem",
+            "-days",
+            "1",
+            "-sha256",
+            "-extfile",
+            "@fixture.cnf",
+            "-extensions",
+            "server",
+        ],
+        vec![
+            "x509",
+            "-in",
+            "@server.pem",
+            "-outform",
+            "DER",
+            "-out",
+            "@cert.der",
+        ],
+        vec![
+            "pkcs8",
+            "-topk8",
+            "-nocrypt",
+            "-in",
+            "@server.key",
+            "-outform",
+            "DER",
+            "-out",
             "@key.der",
         ],
-        vec!["x509", "-in", "@ca.pem", "-outform", "DER", "-out", "@ca.der"],
+        vec![
+            "x509", "-in", "@ca.pem", "-outform", "DER", "-out", "@ca.der",
+        ],
     ];
     for arguments in generate {
         openssl(&arguments)?;
@@ -131,7 +202,9 @@ fn tls_fixture() -> TestResult<(Vec<u8>, Arc<ServerConfig>)> {
         .with_no_client_auth()
         .with_single_cert(
             vec![CertificateDer::from(std::fs::read(root.join("cert.der"))?)],
-            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(std::fs::read(root.join("key.der"))?)),
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(std::fs::read(
+                root.join("key.der"),
+            )?)),
         )?;
     Ok((std::fs::read(root.join("ca.der"))?, Arc::new(server)))
 }
@@ -351,7 +424,9 @@ impl Bench {
              JOIN provider_probe_contexts c ON c.action_id=b.action_id WHERE c.probe_id=?1",
         )?;
         let budgets = statement
-            .query_map([PROBE.to_string()], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .query_map([PROBE.to_string()], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Observation {
             probe,
@@ -594,7 +669,10 @@ async fn hold_until_request(bench: &Bench) -> TestResult<Vec<u8>> {
         )
         .into());
     }
-    let requests = bench.seen.lock().map_err(|_| "journal du serveur de fixture indisponible")?;
+    let requests = bench
+        .seen
+        .lock()
+        .map_err(|_| "journal du serveur de fixture indisponible")?;
     Ok(requests.first().cloned().ok_or("requête attendue")?)
 }
 
@@ -633,7 +711,10 @@ fn assert_request(bytes: &[u8], port: u16) -> TestResult {
         PROMPT,
         32,
     ))?;
-    assert!(bytes.ends_with(&body), "le corps envoyé n'est pas le corps natif figé");
+    assert!(
+        bytes.ends_with(&body),
+        "le corps envoyé n'est pas le corps natif figé"
+    );
     Ok(())
 }
 
@@ -656,17 +737,19 @@ fn assert_placement_evidence(bench: &Bench) -> TestResult {
     ] {
         assert_eq!(evidence.pointer(pointer), Some(&expected), "{pointer}");
     }
-    assert!(evidence
-        .pointer("/limits")
-        .and_then(Value::as_array)
-        .is_some_and(|limits| !limits.is_empty()));
+    assert!(
+        evidence
+            .pointer("/limits")
+            .and_then(Value::as_array)
+            .is_some_and(|limits| !limits.is_empty())
+    );
     Ok(())
 }
 
 // T-F012-006/015 / AC-F012-006 / AC-F012-015 / REQ-MODEL-006 REQ-MODEL-015 : bout en bout par IPC.
 #[tokio::test]
-async fn t_f012_006_remote_probe_is_placed_admitted_dispatched_observed_then_replayed()
--> TestResult {
+async fn t_f012_006_remote_probe_is_placed_admitted_dispatched_observed_then_replayed() -> TestResult
+{
     let mut bench = Bench::open().await?;
     let mut client = bench.start().await?;
     let configured = configure(&bench, &mut client).await?;
@@ -674,10 +757,7 @@ async fn t_f012_006_remote_probe_is_placed_admitted_dispatched_observed_then_rep
     let request = probe_request(&client, &grant);
     let accepted = client.send_command(&request).await?;
     assert_eq!(accepted.state, ReceiptState::Accepted);
-    assert_eq!(
-        accepted.result_ref,
-        Some(format!("provider-probe:{PROBE}"))
-    );
+    assert_eq!(accepted.result_ref, Some(format!("provider-probe:{PROBE}")));
     // Le contexte n'atteint le fournisseur qu'après réservation de la place et du budget.
     let sent = hold_until_request(&bench).await?;
     assert_request(&sent, bench.port)?;

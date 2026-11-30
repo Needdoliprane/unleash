@@ -7,8 +7,7 @@ use std::{collections::BTreeMap, sync::atomic::Ordering};
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde::{Deserialize, Deserializer, Serialize};
 use unleash_domain::{
-    ActionId, ActionState, DataLocality, Fence, LeaseId, ProviderProbeId, Sha256Digest,
-    TimestampMs,
+    ActionId, ActionState, DataLocality, Fence, LeaseId, ProviderProbeId, Sha256Digest, TimestampMs,
 };
 use unleash_protocol::{
     CommandEnvelope, ProviderDialectKind, ProviderServerManagement, ProviderTestLimits,
@@ -34,12 +33,12 @@ mod managed;
 mod remote;
 pub use admission_handoff::{ManagedGenerationAdmission, StagedManagedGenerationPlacement};
 pub use managed::ManagedProviderListener;
+pub(crate) use remote::qualification;
 pub use remote::{
     AdmittedRemoteProbeInputs, InferencePlacementEvidence, PlacementLimit, PlacementMethod,
     PlacementState, PlacementVerification, RemoteGenerationAdmission, RemotePlacementDecision,
     RemoteProbeTransport, RemoteProxyPolicy, RemoteRedirectPolicy, RemoteTlsPolicy,
 };
-pub(crate) use remote::qualification;
 pub(super) use remote::{
     admitted_generation_at_state, admitted_remote_inputs_at_state, refresh_waiting_remote_probes,
 };

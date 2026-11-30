@@ -24,8 +24,8 @@ use unleash_domain::{
     ProjectId, ProviderProbeId, ReceiptId, Revision, RunId, SecretRef, Sha256Digest, TimestampMs,
 };
 use unleash_protocol::{
-    EventCausationKind, ProviderDialectKind, ProviderPricing, ProviderServerManagement, Sensitivity,
-    canonical_sha256,
+    EventCausationKind, ProviderDialectKind, ProviderPricing, ProviderServerManagement,
+    Sensitivity, canonical_sha256,
 };
 
 // Banc de génération partagé par inclusion ; les autres cas vivent dans les tests d'intégration.
@@ -560,10 +560,9 @@ pub(crate) fn remote_endpoint(
     else {
         return Ok(None);
     };
-    let Some(qualification) = crate::provider_probe_generation::placement::qualification(
-        &profile,
-        preparation.locality,
-    ) else {
+    let Some(qualification) =
+        crate::provider_probe_generation::placement::qualification(&profile, preparation.locality)
+    else {
         return Ok(None);
     };
     Ok(Some(RemoteProbeEndpoint {

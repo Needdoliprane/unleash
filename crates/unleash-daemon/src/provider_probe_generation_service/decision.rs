@@ -26,9 +26,7 @@ use unleash_action_broker::{
 use unleash_action_broker::{
     ActionExecutionFailure, ActionExecutionResult, ActionExecutorPort, ResolvedSecret,
 };
-use unleash_domain::{
-    ActionId, ActionState, AuthorizationEvaluationId, Revision, Sha256Digest,
-};
+use unleash_domain::{ActionId, ActionState, AuthorizationEvaluationId, Revision, Sha256Digest};
 use unleash_model_router::{
     connect_transport::OwnedLoopbackPeer,
     ollama::OllamaOutcome,
@@ -112,9 +110,8 @@ pub(super) async fn continue_staged_generation(
         if remote {
             // REQ-MODEL-006 : la réservation de budget et la place sont engagées par le writer,
             // dans la même transaction, avant tout réseau.
-            crate::execution_scheduler::schedule_remote_generation(&store, &command).map(
-                |(admitted, decision)| (admitted.map(GenerationAdmission::Remote), decision),
-            )
+            crate::execution_scheduler::schedule_remote_generation(&store, &command)
+                .map(|(admitted, decision)| (admitted.map(GenerationAdmission::Remote), decision))
         } else {
             crate::execution_scheduler::schedule_managed_generation(
                 &store, &command, &caller, evidence,
@@ -235,7 +232,9 @@ async fn dispose_remote_writer_pre_dispatch(
             return Ok(None);
         };
         let refusal = remote.bind_pre_dispatch_refusal(reason)?;
-        store.commit_remote_generation_pre_dispatch_refusal(remote, &refusal).map(Some)
+        store
+            .commit_remote_generation_pre_dispatch_refusal(remote, &refusal)
+            .map(Some)
     })
     .await;
     match result {
@@ -476,7 +475,12 @@ fn claim_remote_permit(
     let store = Arc::clone(&state.store);
     move |permit: ProbeDispatchPermit| {
         writer
-            .claim_dispatch(&store, permit.action_id, permit.dispatch_id, permit.request_digest)
+            .claim_dispatch(
+                &store,
+                permit.action_id,
+                permit.dispatch_id,
+                permit.request_digest,
+            )
             .map(|_| ())
             .map_err(|_| ProbeTransportError::StagingUnavailable)
     }
@@ -626,10 +630,13 @@ fn project_generation_entry(
     };
     let closed_reason = matches!(
         (receipt.state, reason.as_str()),
-        (ActionState::OutcomeUnknown, OLLAMA_CHAT_OUTCOME_UNKNOWN)
-            | (ActionState::ObservedFailure, OLLAMA_CHAT_PERMIT_UNAVAILABLE)
-            | (ActionState::OutcomeUnknown, REMOTE_PROBE_OUTCOME_UNKNOWN)
-            | (ActionState::ObservedFailure, REMOTE_PROBE_PERMIT_UNAVAILABLE)
+        (
+            ActionState::OutcomeUnknown,
+            OLLAMA_CHAT_OUTCOME_UNKNOWN | REMOTE_PROBE_OUTCOME_UNKNOWN
+        ) | (
+            ActionState::ObservedFailure,
+            OLLAMA_CHAT_PERMIT_UNAVAILABLE | REMOTE_PROBE_PERMIT_UNAVAILABLE
+        )
     ) && receipt.output_digest.is_none()
         && receipt.remote_audit_ref.is_none()
         && !receipt.remote_audit_unavailable;
@@ -944,7 +951,7 @@ impl OllamaChatObservationPort for GenerationWriter {
                 dispatch_id: observation.dispatch_id,
                 request_digest: observation.request_digest,
                 response_digest: observation.response_digest,
-                outcome_digest: observation.observation_digest,
+                outcome_digest: observation.outcome_digest,
                 usage: None,
                 observed_at_ms: observation.observed_at_ms,
             })

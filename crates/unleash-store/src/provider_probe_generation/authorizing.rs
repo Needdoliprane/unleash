@@ -393,13 +393,8 @@ fn read_remote_authorizing(
     now: TimestampMs,
     admission: &AdmissionCommit,
 ) -> Result<ManagedGenerationAuthorizing, StoreError> {
-    let inputs = admitted_remote_inputs_at_state(
-        tx,
-        config,
-        now,
-        admission,
-        ActionState::Authorizing,
-    )?;
+    let inputs =
+        admitted_remote_inputs_at_state(tx, config, now, admission, ActionState::Authorizing)?;
     authorizing(
         tx,
         admission.clone(),
@@ -428,7 +423,9 @@ impl UnleashStore {
         let inputs = &admission.inputs;
         let retained = AuthorizingTransport::Managed {
             placement: inputs.transport_placement.clone(),
-            transport: inputs.managed_transport.ok_or_else(authorizing_unavailable)?,
+            transport: inputs
+                .managed_transport
+                .ok_or_else(authorizing_unavailable)?,
         };
         if current.probe != inputs.probe || current.transport != retained {
             return Err(authorizing_unavailable());

@@ -29,7 +29,9 @@ use crate::{
     ProviderServiceBackend, StoreConfig, StoreCutpoint, StoreError, UnleashStore, WriteCriticality,
     broker_writer::{
         ManagedGenerationObservationAccess,
-        ManagedGenerationObservationOutcome::{self, ExpiredBeforeExchange, OutcomeUnknown, Success},
+        ManagedGenerationObservationOutcome::{
+            self, ExpiredBeforeExchange, OutcomeUnknown, Success,
+        },
     },
     commands::read_daemon_state_conn,
     provider_probe_connect_observation::{finish_probe_execution, validate_probe_continuation},
@@ -268,8 +270,7 @@ impl UnleashStore {
                 &admission,
                 ActionState::Authorized,
             )?;
-            if admitted.action_id() != *action_id
-                || admitted.request_digest()? != transport_digest
+            if admitted.action_id() != *action_id || admitted.request_digest()? != transport_digest
             {
                 return Err(unavailable("requête native génération divergente"));
             }
@@ -416,7 +417,9 @@ impl UnleashStore {
                     outcome,
                 },
             )?;
-            if !commit.replayed && let Some(budget) = budget {
+            if !commit.replayed
+                && let Some(budget) = budget
+            {
                 // Check the new receipt before disposition in the same transaction.
                 if let Success(native) = outcome
                     && clock_reliable
@@ -448,7 +451,13 @@ fn classify_generation_observation<'a>(
     receipt: &BrokerActionReceipt,
     reason: Option<&str>,
     observation: Option<&'a ManagedGenerationObservation>,
-) -> Result<(ManagedGenerationObservationOutcome<'a>, Option<BudgetOutcome<'a>>), StoreError> {
+) -> Result<
+    (
+        ManagedGenerationObservationOutcome<'a>,
+        Option<BudgetOutcome<'a>>,
+    ),
+    StoreError,
+> {
     match (receipt.state, reason, observation, check.claim) {
         (
             ActionState::ObservedSuccess,
@@ -470,12 +479,7 @@ fn classify_generation_observation<'a>(
                 Some(BudgetOutcome::Settle(native.usage.as_ref())),
             ))
         }
-        (
-            ActionState::OutcomeUnknown,
-            _,
-            None,
-            DispatchClaim::Pending | DispatchClaim::Claimed,
-        ) => {
+        (ActionState::OutcomeUnknown, _, None, DispatchClaim::Pending | DispatchClaim::Claimed) => {
             if receipt.output_digest.is_some() {
                 return Err(unavailable("issue inconnue de génération sans empreinte"));
             }

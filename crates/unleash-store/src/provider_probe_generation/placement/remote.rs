@@ -369,11 +369,7 @@ fn engaged(
         .query_row(
             "SELECT evidence_id,object_hash FROM evidence
              WHERE action_id=?1 AND producer_id=?2 AND snapshot_ref GLOB (?3 || '*')",
-            params![
-                context.action_id.to_string(),
-                OBSERVER,
-                PREFIX
-            ],
+            params![context.action_id.to_string(), OBSERVER, PREFIX],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
@@ -388,13 +384,28 @@ fn engaged(
             "placement déjà attribué à une autre méthode de placement",
         ));
     };
-    verify_header(tx, now, record, profile, &remote_fact.header, ActionState::Authorizing)?;
+    verify_header(
+        tx,
+        now,
+        record,
+        profile,
+        &remote_fact.header,
+        ActionState::Authorizing,
+    )?;
     verify(tx, record, profile, remote_fact)?;
     // Rejeu après contention : réobserve l'éligibilité si la capacité est désormais libre.
     let pool = crate::budgets::tx_global_execution_pool_id(tx)?
         .ok_or_else(|| unavailable("pool exécution absent avant admission génération"))?;
     let snapshot = crate::admission::read_snapshot(tx, config, pool, now)?;
-    observe_eligibility(tx, config, now, profile, fact.server_key()?, (&fact, hash), &snapshot)?;
+    observe_eligibility(
+        tx,
+        config,
+        now,
+        profile,
+        fact.server_key()?,
+        (&fact, hash),
+        &snapshot,
+    )?;
     Ok(Some(Engaged {
         evidence_id: evidence_id
             .parse()
@@ -450,8 +461,7 @@ pub(in crate::provider_probe_generation) fn refresh_waiting_remote_probes(
         let Ok(profile) = verify_live_grant(tx, &daemon, now, &record) else {
             continue;
         };
-        let Ok(bytes) =
-            read_verified_evidence_bytes_bounded(tx, config, hash, MAX_PLACEMENT_BYTES)
+        let Ok(bytes) = read_verified_evidence_bytes_bounded(tx, config, hash, MAX_PLACEMENT_BYTES)
         else {
             continue;
         };
@@ -555,8 +565,7 @@ pub(in crate::provider_probe_generation) fn admitted_remote_inputs_at_state(
     let profile = &selected.profile;
     let qualification =
         qualification(profile, context.preparation.locality).ok_or_else(unavailable)?;
-    if context.preparation.secret_refs.as_slice()
-        != std::slice::from_ref(&qualification.secret_ref)
+    if context.preparation.secret_refs.as_slice() != std::slice::from_ref(&qualification.secret_ref)
     {
         return Err(unavailable());
     }
@@ -608,9 +617,7 @@ pub(in crate::provider_probe_generation) fn admitted_remote_inputs_at_state(
         port: qualification.destination.port(),
         evidence_digest: proof_hash,
         admission_digest: selected.admission_digest,
-        valid_until_ms: selected
-            .valid_until
-            .min(remote_fact.header.valid_until_ms),
+        valid_until_ms: selected.valid_until.min(remote_fact.header.valid_until_ms),
     };
     let transport = RemoteProbeTransport {
         request_digest: admitted_remote_probe_digest(request_digest, &transport_placement)
@@ -836,12 +843,13 @@ impl UnleashStore {
             let charges = rows
                 .into_iter()
                 .map(|(account_id, _)| {
-                    let account_id = account_id.parse().map_err(|_| {
-                        StoreError::InvalidArgument {
-                            reason: None,
-                            message: "compte budgétaire du probe illisible".to_owned(),
-                        }
-                    })?;
+                    let account_id =
+                        account_id
+                            .parse()
+                            .map_err(|_| StoreError::InvalidArgument {
+                                reason: None,
+                                message: "compte budgétaire du probe illisible".to_owned(),
+                            })?;
                     Ok(BudgetAccountCharge {
                         account_id,
                         max_micros,
@@ -872,13 +880,7 @@ impl UnleashStore {
         let admission = admission.clone();
         let config = self.config().clone();
         self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
-            admitted_remote_inputs_at_state(
-                tx,
-                &config,
-                now,
-                &admission,
-                ActionState::Authorizing,
-            )
+            admitted_remote_inputs_at_state(tx, &config, now, &admission, ActionState::Authorizing)
         })
     }
 }

@@ -111,8 +111,8 @@ impl FrozenProbeRequest {
             body,
             secret_ref,
         } = admitted;
-        let url = reqwest::Url::parse(&placement.endpoint)
-            .map_err(|_| TransportError::InvalidRequest)?;
+        let url =
+            reqwest::Url::parse(&placement.endpoint).map_err(|_| TransportError::InvalidRequest)?;
         if url.scheme() != "https"
             || url.host_str() != Some(host)
             || host != placement.host
@@ -308,9 +308,7 @@ pub async fn execute_remote_probe(
     request: FrozenProbeRequest,
     dispatch: BrokerDispatch<'_>,
     port: &dyn ProbeObservationPort,
-    take_permit: impl FnOnce(ProbeDispatchPermit) -> Result<(), ProbeTransportError>
-    + Send
-    + 'static,
+    take_permit: impl FnOnce(ProbeDispatchPermit) -> Result<(), ProbeTransportError> + Send + 'static,
     roots: &ProbeTlsRoots,
 ) -> Result<ProbeExecution, ProbeTransportError> {
     let executor = ProbeExecutor {
@@ -413,9 +411,9 @@ impl ProbeExecutor<'_> {
 
     /// Délai restant borné par l'échéance de l'action et celle de la décision.
     fn remaining_ms(&self, intent: &ActionIntent, decision: &AuthorizationDecision) -> Option<u64> {
-        let deadline = decision
-            .expiry
-            .map_or(intent.action_deadline, |expiry| expiry.min(intent.action_deadline));
+        let deadline = decision.expiry.map_or(intent.action_deadline, |expiry| {
+            expiry.min(intent.action_deadline)
+        });
         u64::try_from(
             deadline
                 .as_i64()
@@ -514,13 +512,12 @@ impl ActionExecutorPort for ProbeExecutor<'_> {
                 observed_at_ms: self.clock.now_ms(),
             };
             // L'observation est adoptée par le propriétaire du marqueur avant le succès publié.
-            self.port
-                .persist(&observation)
-                .await
-                .map_err(|_| ActionExecutionFailure::OutcomeUnknown {
+            self.port.persist(&observation).await.map_err(|_| {
+                ActionExecutionFailure::OutcomeUnknown {
                     dispatch_id,
                     reason: REMOTE_PROBE_OUTCOME_UNKNOWN.into(),
-                })?;
+                }
+            })?;
             Ok(ActionExecutionResult {
                 dispatch_id,
                 provider_request_id: None,
