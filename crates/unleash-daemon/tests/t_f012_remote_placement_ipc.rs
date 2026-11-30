@@ -12,6 +12,7 @@ use rusqlite::{Connection, OpenFlags};
 use secrecy::SecretString;
 use serde_json::{Value, json};
 use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -68,32 +69,29 @@ fn now_ms() -> TestResult<u64> {
     Ok(u64::try_from(millis)?)
 }
 
-/// Génère une autorité et un certificat de fixture pour `localhost` ; clés éphémérales, jamais
-/// une racine installée ni une clé de fournisseur.
-fn tls_fixture() -> TestResult<(Vec<u8>, Arc<ServerConfig>)> {
-    let directory = local_test_dir("f012-remote-probe-tls")?;
-    let root = directory.path();
-    // Un argument préfixé par `@` désigne un fichier du répertoire éphémère de la fixture.
-    let openssl = |arguments: &[&str]| -> TestResult {
-        let arguments: Vec<String> = arguments
-            .iter()
-            .map(|argument| {
-                argument.strip_prefix('@').map_or_else(
-                    || (*argument).to_owned(),
-                    |name| root.join(name).display().to_string(),
-                )
-            })
-            .collect();
-        let status = Command::new("/usr/bin/openssl")
-            .args(arguments)
-            .output()?
-            .status;
-        if status.success() {
-            Ok(())
-        } else {
-            Err("génération des certificats de fixture échouée".into())
-        }
-    };
+// Un argument préfixé par `@` désigne un fichier du répertoire éphémère de la fixture.
+fn run_openssl(root: &Path, arguments: &[&str]) -> TestResult {
+    let arguments: Vec<String> = arguments
+        .iter()
+        .map(|argument| {
+            argument.strip_prefix('@').map_or_else(
+                || (*argument).to_owned(),
+                |name| root.join(name).display().to_string(),
+            )
+        })
+        .collect();
+    let status = Command::new("/usr/bin/openssl")
+        .args(arguments)
+        .output()?
+        .status;
+    if status.success() {
+        Ok(())
+    } else {
+        Err("génération des certificats de fixture échouée".into())
+    }
+}
+
+fn generate_tls_fixture_ca(root: &Path) -> TestResult {
     std::fs::write(
         root.join("fixture.cnf"),
         concat!(
@@ -104,7 +102,7 @@ fn tls_fixture() -> TestResult<(Vec<u8>, Arc<ServerConfig>)> {
             "subjectAltName=DNS:localhost\n"
         ),
     )?;
-    let generate = [
+    let steps = [
         vec![
             "ecparam",
             "-name",
@@ -131,6 +129,18 @@ fn tls_fixture() -> TestResult<(Vec<u8>, Arc<ServerConfig>)> {
             "-extensions",
             "ca",
         ],
+        vec![
+            "x509", "-in", "@ca.pem", "-outform", "DER", "-out", "@ca.der",
+        ],
+    ];
+    for arguments in steps {
+        run_openssl(root, &arguments)?;
+    }
+    Ok(())
+}
+
+fn generate_tls_fixture_server(root: &Path) -> TestResult {
+    let steps = [
         vec![
             "ecparam",
             "-name",
@@ -190,13 +200,20 @@ fn tls_fixture() -> TestResult<(Vec<u8>, Arc<ServerConfig>)> {
             "-out",
             "@key.der",
         ],
-        vec![
-            "x509", "-in", "@ca.pem", "-outform", "DER", "-out", "@ca.der",
-        ],
     ];
-    for arguments in generate {
-        openssl(&arguments)?;
+    for arguments in steps {
+        run_openssl(root, &arguments)?;
     }
+    Ok(())
+}
+
+/// Génère une autorité et un certificat de fixture pour `localhost` ; clés éphémérales, jamais
+/// une racine installée ni une clé de fournisseur.
+fn tls_fixture() -> TestResult<(Vec<u8>, Arc<ServerConfig>)> {
+    let directory = local_test_dir("f012-remote-probe-tls")?;
+    let root = directory.path();
+    generate_tls_fixture_ca(root)?;
+    generate_tls_fixture_server(root)?;
     let server = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
         .with_safe_default_protocol_versions()?
         .with_no_client_auth()
