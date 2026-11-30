@@ -8925,3 +8925,11 @@ pour l'ordre de restauration ; garde `unleash_testkit::OwnedChild` par
 existe aussi sur `origin` à `04f25c3e`, poussée par la session
 précédente, bien que `AGENTS.md` §7 la veuille locale : elle y reste
 comme sauvegarde, sans nouvelle poussée.
+
+## 29 novembre 2026 — Réconciliation du 29 novembre : fusion dans la lignée intégrée
+
+ROOT confie à l'intégrateur-expert `r3` la fusion de `goal/g0004-m3@42b39952` dans le tronc `task/g0000-v1/integrate-m2@70d38d62` (`dev` + lignée M2 complète), sur la branche `task/g0000-v1/reconcile-m3` (worktree `.claude/worktrees/g0000-v1-reconcile-m3`, étiquette de source `r3` au banc commun). La fusion à blanc donnait 34 fichiers en conflit pour environ 230 hunks.
+
+La fusion `--no-ff` est committée en `d7bf88ee` après résolution manuelle par groupes (store, démon, dossier), avec un instantané `refs/wip/reconcile-m3-<groupe>-<heure UTC>` par groupe. `schema.sql` est le catalogue de M3 (version 30) : la comparaison sémantique des deux catalogues montre que les 366 objets de la lignée M2 s'y retrouvent, dont deux en sur-ensemble strict ; aucune migration, aucun chemin de compatibilité ; l'adaptateur MySQL est conservé. Le Store d'admission et la politique de rôle suivent la structure du tronc (la plus stricte) ; les points d'entrée de M3 (tour du scheduler et renouvellement des observations, admissions natives, verdict d'entrée, échec racine, sélection du backend) sont conservés par-dessus. Le détail par fichier figure dans la remise.
+
+Les corrections suivent en commits à une intention chacune, jusqu'à `96cb5ba6`. Aucun test n'est supprimé ni affaibli ; la suite d'affectation de M3 est conservée intégralement dans `start_assignment_attestation_tests.rs`. Les gates de la tête, les rouges diagnostiqués et les questions `Q-R3-n` sont consignés dans `.claude/evidence/g0000-v1/reconcile-m3/REMISE.md` ; `cargo deny check` reste `not_run` de ce côté (porté par ROOT).

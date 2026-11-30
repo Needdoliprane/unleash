@@ -2030,3 +2030,7 @@ de plus. Ces mesures portent sur l’espace du banc Docker.
   cours, trois relecteurs de la fusion, un relecteur Standards de la
   tranche M3). Louis a réinitialisé la fenêtre ; reprise dans les
   conversations existantes, travaux et worktrees conservés.
+
+## 29 novembre 2026 — Réconciliation du 29 novembre : M3 fusionné sur la lignée intégrée
+
+La lignée M3 (`goal/g0004-m3@42b39952`) est fusionnée dans le tronc `task/g0000-v1/integrate-m2@70d38d62` sur la branche `task/g0000-v1/reconcile-m3`, par l'intégrateur-expert `r3` (fusion `d7bf88ee`, corrections jusqu'à `96cb5ba6`). Le schéma courant, seul (ADR-23), est l'union des objets des deux lignées dans `schema.sql` (catalogue de M3, version 30) ; aucune migration, aucun chemin de compatibilité. M1 (`g0002-m1`) est porté par les deux lignées depuis leur base commune `a4b5ed0c` et n'est pas touché. Les statuts des jalons ne changent pas avec la réconciliation ; l'intégration de la branche sur `dev` reste la décision de ROOT. Détail par fichier, gates de la tête, tests réécrits et questions `Q-R3-n` : `.claude/evidence/g0000-v1/reconcile-m3/REMISE.md`.

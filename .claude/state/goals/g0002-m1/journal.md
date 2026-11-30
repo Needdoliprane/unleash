@@ -407,3 +407,7 @@ CI de `dev` : exécution `46270479352` sur `dev@34474e3a1e1217cc557dbccef998879c
 **M1 est clos.** Les validations propres à Darwin de ce SHA sont acquises par le runner macOS hébergé.
 
 La vue des travaux est régénérée et vérifiée par `current_state.py --check` avec le générateur de la lignée M2 (`.claude/state` au complet est consigné dans le même commit ; le générateur `tools/design-package/current_state.py` est absent de `dev` jusqu'à l'intégration de M2).
+
+## 29 novembre 2026 — Réconciliation du 29 novembre
+
+M1 est porté par les deux lignées depuis leur base commune `a4b5ed0c` ; la fusion de M3 dans la lignée intégrée (branche `task/g0000-v1/reconcile-m3`, `d7bf88ee`) ne touche ni au jalon clos ni à ses preuves. Détail : `.claude/evidence/g0000-v1/reconcile-m3/REMISE.md`.

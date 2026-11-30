@@ -8924,3 +8924,7 @@ REQ-SEC-007, REQ-TERM-003 et REQ-CORE-001 ne sont pas corrigées sur
 cette lignée ; tranches de report SEC-007-P, TERM-003-P, CORE-001-P et
 F011-B ouvertes. La fiche du goal cite encore sept SHA de l'ancienne
 lignée comme s'ils étaient sur le jalon : à corriger à la clôture.
+
+## 29 novembre 2026 — Réconciliation du 29 novembre : la lignée M2 portée dans la branche réconciliée
+
+La lignée M3 (`goal/g0004-m3@42b39952`) est fusionnée dans le tronc `task/g0000-v1/integrate-m2@70d38d62` (`dev` + lignée M2 complète) sur la branche `task/g0000-v1/reconcile-m3`, par l'intégrateur-expert `r3` (fusion `d7bf88ee`). Le comportement de la lignée M2 y est conservé : le catalogue courant de M2 est contenu dans celui de M3 (version 30, deux sur-ensembles stricts) ; le Store d'admission, la politique de rôle épingle obligatoire pour tout bundle de tâche, l'attestation des affectations avant le classement et le contrôle des inventaires avant chaque décision suivent la structure de M2 ; l'ordre des contrôles de restauration (`f7babfc9`) et la garde `OwnedChild` (`046b434f`) sont repris. Les corrections de M2 postérieures au port commun (`571659c9`, `190c657b`, `d1a8a3cf`) sont conservées. Détail et gates : `.claude/evidence/g0000-v1/reconcile-m3/REMISE.md`.
