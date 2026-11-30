@@ -1159,7 +1159,7 @@ fn t_f003_005_store_lists_only_queued_task_assignments() {
         .execute_in_writer_tx(WriteCriticality::Critical, move |tx, _| {
             tx.execute(
                 "UPDATE invocations SET task_id=?2 WHERE invocation_id=?1",
-                rusqlite::params![id, Uuid::from_u128(0x5a01)],
+                rusqlite::params![id, Uuid::from_u128(0x5a01).to_string()],
             )?;
             Ok(())
         })

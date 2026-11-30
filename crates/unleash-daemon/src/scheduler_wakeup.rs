@@ -304,19 +304,7 @@ async fn run_turn(task: &SchedulerTask, workers: &ManagedWorkers) -> bool {
             }
             Err(error) => {
                 // Un réveil n'est jamais une autorisation : le refus est visible sans niveau `debug`.
-                match &error {
-                    WorkerLaunchError::Admission(refusal) => tracing::info!(
-                        code = %refusal.error_code(),
-                        reason = ?refusal.reason_code(),
-                        candidats = ?candidats,
-                        "Tour automatique refusé par le writer ; aucun worker démarré"
-                    ),
-                    other => tracing::info!(
-                        error = %other,
-                        candidats = ?candidats,
-                        "Tour automatique arrêté ; aucun worker démarré"
-                    ),
-                }
+                log_refusal(&error, &candidats);
                 break;
             }
         }
@@ -381,3 +369,22 @@ fn prepare_turn(
         inputs,
     }))
 }
+
+/// Journal motivé d'un tour qui s'arrête sans admission : raison du writer quand l'erreur
+/// de lancement la porte, sinon l'erreur de lancement elle-même.
+fn log_refusal(error: &WorkerLaunchError, candidats: &[uuid::Uuid]) {
+    match error {
+        WorkerLaunchError::Admission(refusal) => tracing::info!(
+            code = %refusal.error_code(),
+            reason = ?refusal.reason_code(),
+            candidats = ?candidats,
+            "Tour automatique refusé par le writer ; aucun worker démarré"
+        ),
+        other => tracing::info!(
+            error = %other,
+            candidats = ?candidats,
+            "Tour automatique arrêté ; aucun worker démarré"
+        ),
+    }
+}
+

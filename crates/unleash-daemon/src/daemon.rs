@@ -434,6 +434,8 @@ impl DaemonHandle {
     ///
     /// Port d'essai réservé au raccord M3 (libération d'une place par le vrai
     /// binaire) : aucun appelant produit à ce jour, seuls des témoins internes l'exercent.
+    /// Il n'est compilé que par les témoins, pour ne pas être du code mort en production.
+    #[cfg(test)]
     pub(crate) async fn complete_execution_checkpoint(
         &self,
         reservation: unleash_domain::ReservationId,
