@@ -741,7 +741,11 @@ fn t_q16_008_domain_separation_keyring_uniqueness_and_key_id_trim() {
         "got: {err:?}"
     );
 
-    // 3. Whitespace-padded key_id rejected in TrustedPublicKey, DetachedSignature, and JSON parse
+    // 3. Empty or whitespace-padded key_id rejected in TrustedPublicKey, DetachedSignature, and JSON parse
+    assert!(matches!(
+        TrustedPublicKey::from_bytes("", [1_u8; 32]),
+        Err(UpdateError::InvalidPublicKey(_))
+    ));
     assert!(matches!(
         TrustedPublicKey::from_bytes(" k1", [1_u8; 32]),
         Err(UpdateError::InvalidPublicKey(_))
@@ -771,6 +775,8 @@ fn t_q16_009_url_rejects_fragments_empty_userinfo_and_disallowed_schemes() {
         "https://releases.ovpt.example/unleash.bin#frag",
         "https://releases.ovpt.example/unleash.bin#",
         "https://@evil.example/unleash.bin",
+        "https:/@evil.example/unleash.bin",
+        "https:\t//@evil.example/unleash.bin",
         "https://:@evil.example/unleash.bin",
         "https://user:pass@evil.example/unleash.bin",
         "ftp://releases.ovpt.example/unleash.bin",
@@ -1021,6 +1027,6 @@ async fn t_q16_013_execute_signed_update_rollback_and_cleanup() {
         .expect("read dir")
         .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
         .collect();
-    assert_eq!(entries, vec![String::from("unleash")]);
+    assert_eq!(entries, [String::from("unleash")]);
     let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
 }

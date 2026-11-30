@@ -72,6 +72,44 @@ pub(crate) fn parse_sha256_hex(raw: &str) -> Result<[u8; 32], UpdateError> {
         .map_err(|_| UpdateError::InvalidManifest(String::from("longueur sha256 invalide")))
 }
 
+pub(crate) fn validate_key_id(key_id: &str) -> bool {
+    !key_id.is_empty() && key_id.trim() == key_id
+}
+
+pub(crate) fn parse_and_validate_base_url(raw_url: &str) -> Result<url::Url, UpdateError> {
+    if raw_url.trim() != raw_url || raw_url.bytes().any(|b| b.is_ascii_control()) {
+        return Err(UpdateError::InsecureUrlRejected(String::from(
+            "espaces en bordure ou caractères de contrôle interdits dans l'URL",
+        )));
+    }
+    let parsed = url::Url::parse(raw_url)
+        .map_err(|e| UpdateError::InvalidManifest(format!("asset_url invalide : {e}")))?;
+    if !matches!(parsed.scheme(), "https" | "http") {
+        return Err(UpdateError::InsecureUrlRejected(raw_url.to_owned()));
+    }
+    let authority_has_at = raw_url
+        .split_once(':')
+        .map(|(_, rest)| rest.trim_start_matches(['/', '\\']))
+        .and_then(|rest| rest.split(['/', '?', '#', '\\']).next())
+        .is_some_and(|authority| authority.contains('@'));
+    if authority_has_at || !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(UpdateError::InsecureUrlRejected(String::from(
+            "identifiants ou '@' interdits dans l'autorité de l'URL",
+        )));
+    }
+    if parsed.fragment().is_some() || raw_url.contains('#') {
+        return Err(UpdateError::InsecureUrlRejected(String::from(
+            "fragment '#' interdit dans l'URL",
+        )));
+    }
+    if parsed.host().is_none() || parsed.host_str().is_none_or(str::is_empty) {
+        return Err(UpdateError::InvalidManifest(String::from(
+            "asset_url doit inclure un hôte valide",
+        )));
+    }
+    Ok(parsed)
+}
+
 impl ReleaseManifest {
     /// Désérialise un manifeste JSON en rejetant tout champ inconnu.
     ///
@@ -106,13 +144,7 @@ impl ReleaseManifest {
             )));
         }
         let _ = self.expected_sha256_bytes()?;
-        let parsed_url = url::Url::parse(&self.asset_url)
-            .map_err(|e| UpdateError::InvalidManifest(format!("asset_url invalide : {e}")))?;
-        if parsed_url.host_str().is_none() {
-            return Err(UpdateError::InvalidManifest(String::from(
-                "asset_url doit inclure un hôte valide",
-            )));
-        }
+        let _ = parse_and_validate_base_url(&self.asset_url)?;
         Ok(())
     }
 
@@ -123,6 +155,23 @@ impl ReleaseManifest {
     pub fn canonical_json_bytes(&self) -> Result<Vec<u8>, UpdateError> {
         self.validate()?;
         serde_jcs::to_vec(self).map_err(|e| UpdateError::CanonicalizationFailed(e.to_string()))
+    }
+
+    /// Construit la charge exacte signée/vérifiée par Ed25519 :
+    /// [`RELEASE_MANIFEST_SIGNATURE_DOMAIN`] suivi de [`Self::canonical_json_bytes`].
+    ///
+    /// # Errors
+    /// Retourne [`UpdateError::InvalidManifest`] ou [`UpdateError::CanonicalizationFailed`].
+    pub fn signed_payload_bytes(&self) -> Result<Vec<u8>, UpdateError> {
+        let canonical = self.canonical_json_bytes()?;
+        let mut payload = Vec::with_capacity(
+            RELEASE_MANIFEST_SIGNATURE_DOMAIN
+                .len()
+                .saturating_add(canonical.len()),
+        );
+        payload.extend_from_slice(RELEASE_MANIFEST_SIGNATURE_DOMAIN);
+        payload.extend_from_slice(&canonical);
+        Ok(payload)
     }
 
     /// Décode le champ `sha256` en 32 octets bruts.
@@ -163,9 +212,9 @@ impl SignedReleaseManifest {
         let signed: Self =
             serde_json::from_str(raw).map_err(|e| UpdateError::InvalidManifest(e.to_string()))?;
         signed.manifest.validate()?;
-        if signed.signature.key_id.trim().is_empty() {
+        if !validate_key_id(&signed.signature.key_id) {
             return Err(UpdateError::InvalidManifest(String::from(
-                "signature.key_id vide",
+                "signature.key_id vide ou entouré d'espaces",
             )));
         }
         Ok(signed)
@@ -183,14 +232,16 @@ impl TrustedPublicKey {
     /// Construit une clé publique de confiance à partir de ses 32 octets bruts.
     ///
     /// # Errors
-    /// Retourne [`UpdateError::InvalidPublicKey`] si `key_id` est vide.
+    /// Retourne [`UpdateError::InvalidPublicKey`] si `key_id` est vide ou entouré d'espaces.
     pub fn from_bytes(
         key_id: impl Into<String>,
         ed25519_bytes: [u8; 32],
     ) -> Result<Self, UpdateError> {
         let key_id = key_id.into();
-        if key_id.trim().is_empty() {
-            return Err(UpdateError::InvalidPublicKey(String::from("key_id vide")));
+        if !validate_key_id(&key_id) {
+            return Err(UpdateError::InvalidPublicKey(String::from(
+                "key_id vide ou entouré d'espaces",
+            )));
         }
         Ok(Self {
             key_id,

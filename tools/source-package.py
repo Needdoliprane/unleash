@@ -54,8 +54,11 @@ def archive_inventory(archive, prefix):
             (".claude", "cache"),
             (".claude", "evidence"),
             (".claude", "state"),
+            (".claude", "settings.local.json"),
         }:
             raise ValueError(f"local repository state in source archive {name}")
+        if ".DS_Store" in parts:
+            raise ValueError(f"system metadata file in source archive {name}")
         if any(part.startswith(".env") and part != ".env.example" for part in parts):
             raise ValueError(f"environment file in source archive {name}")
         if relative in entries:
@@ -145,7 +148,7 @@ def main():
     if graph["commit"] != commit:
         raise ValueError("archive and lock graph pin different commits")
 
-    raw = git("archive", "--format=tar", f"--prefix={prefix}", commit)
+    raw = git("-c", "tar.umask=0022", "archive", "--format=tar", f"--prefix={prefix}", commit)
     with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as archive:
         original = archive_inventory(archive, prefix)
     files = {path: entry for path, entry in original.items() if entry["type"] == "file"}

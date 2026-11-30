@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Vérification cryptographique Ed25519, empreinte SHA-256 et politique de version/canal (`Q-16`).
 
+use std::cmp::Ordering;
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::Read as _;
 use std::path::Path;
@@ -13,7 +15,7 @@ use sha2::{Digest as _, Sha256};
 use crate::error::UpdateError;
 use crate::manifest::{
     DetachedSignature, ReleaseChannel, ReleaseManifest, SignedReleaseManifest, TrustedPublicKey,
-    parse_sha256_hex,
+    parse_sha256_hex, validate_key_id,
 };
 
 const STREAM_BUFFER_BYTES: usize = 64 * 1024;
@@ -54,22 +56,21 @@ impl UpdatePolicy {
     }
 }
 
-fn find_trusted_key<'a>(
+fn validate_and_find_trusted_key<'a>(
     trusted_keys: &'a [TrustedPublicKey],
     key_id: &str,
 ) -> Result<&'a TrustedPublicKey, UpdateError> {
+    let mut seen_ids = BTreeSet::new();
     let mut matched: Option<&'a TrustedPublicKey> = None;
     for candidate in trusted_keys {
+        if !seen_ids.insert(candidate.key_id()) {
+            return Err(UpdateError::InvalidPublicKey(format!(
+                "trousseau invalide : key_id dupliqué '{}'",
+                candidate.key_id()
+            )));
+        }
         if candidate.key_id() == key_id {
-            if let Some(previous) = matched {
-                if previous.as_bytes() != candidate.as_bytes() {
-                    return Err(UpdateError::InvalidPublicKey(format!(
-                        "trousseau incohérent : plusieurs clés distinctes partagent key_id '{key_id}'"
-                    )));
-                }
-            } else {
-                matched = Some(candidate);
-            }
+            matched = Some(candidate);
         }
     }
     matched.ok_or_else(|| UpdateError::UnknownKeyId {
@@ -77,22 +78,24 @@ fn find_trusted_key<'a>(
     })
 }
 
-/// Vérifie la signature détachée Ed25519 sur le JSON canonique RFC 8785 du manifeste.
+/// Vérifie la signature détachée Ed25519 sur la charge à séparation de domaine
+/// (`RELEASE_MANIFEST_SIGNATURE_DOMAIN || canonical_json_bytes`).
 ///
 /// # Errors
-/// Retourne [`UpdateError`] si le manifeste est invalide, si la clé est inconnue ou si la signature échoue.
+/// Retourne [`UpdateError`] si le manifeste ou le trousseau est invalide, si la clé est inconnue
+/// ou si la signature échoue.
 pub fn verify_manifest_signature(
     manifest: &ReleaseManifest,
     signature: &DetachedSignature,
     trusted_keys: &[TrustedPublicKey],
 ) -> Result<(), UpdateError> {
     manifest.validate()?;
-    if signature.key_id.trim().is_empty() {
+    if !validate_key_id(&signature.key_id) {
         return Err(UpdateError::InvalidSignatureEncoding(String::from(
-            "key_id vide",
+            "key_id vide ou entouré d'espaces",
         )));
     }
-    let key = find_trusted_key(trusted_keys, &signature.key_id)?;
+    let key = validate_and_find_trusted_key(trusted_keys, &signature.key_id)?;
     let sig_vec = BASE64_STANDARD
         .decode(signature.signature_base64.trim())
         .map_err(|e| UpdateError::InvalidSignatureEncoding(format!("base64 invalide : {e}")))?;
@@ -101,9 +104,9 @@ pub fn verify_manifest_signature(
             "une signature Ed25519 doit mesurer exactement 64 octets",
         ))
     })?;
-    let canonical = manifest.canonical_json_bytes()?;
+    let payload = manifest.signed_payload_bytes()?;
     UnparsedPublicKey::new(&ED25519, key.as_bytes())
-        .verify(&canonical, &sig_bytes)
+        .verify(&payload, &sig_bytes)
         .map_err(|_| UpdateError::InvalidSignature)
 }
 
@@ -138,37 +141,34 @@ pub fn enforce_update_policy(
             version: manifest.version.clone(),
         });
     }
-    if policy.allowed_channel == ReleaseChannel::Stable {
-        if manifest.channel != ReleaseChannel::Stable {
-            return Err(UpdateError::ChannelMismatch {
-                expected: ReleaseChannel::Stable,
-                actual: manifest.channel,
-            });
-        }
-        if !manifest.version.pre.is_empty() {
-            return Err(UpdateError::PrereleaseRejectedOnStable {
-                version: manifest.version.clone(),
-            });
-        }
+    if policy.allowed_channel == ReleaseChannel::Stable && manifest.channel != ReleaseChannel::Stable
+    {
+        return Err(UpdateError::ChannelMismatch {
+            expected: ReleaseChannel::Stable,
+            actual: manifest.channel,
+        });
     }
     if let Some(min_compat) = &manifest.min_compatible_version
-        && policy.current_version < *min_compat
+        && policy.current_version.cmp(min_compat) == Ordering::Less
     {
         return Err(UpdateError::BelowMinCompatibleVersion {
             current: policy.current_version.clone(),
             min_compatible: min_compat.clone(),
         });
     }
-    if manifest.version < policy.current_version {
-        return Err(UpdateError::DowngradeRejected {
-            current: policy.current_version.clone(),
-            candidate: manifest.version.clone(),
-        });
-    }
-    if manifest.version == policy.current_version && !policy.allow_reinstall {
-        return Err(UpdateError::SameVersionRejected {
-            version: manifest.version.clone(),
-        });
+    match manifest.version.cmp(&policy.current_version) {
+        Ordering::Less => {
+            return Err(UpdateError::DowngradeRejected {
+                current: policy.current_version.clone(),
+                candidate: manifest.version.clone(),
+            });
+        }
+        Ordering::Equal if !policy.allow_reinstall => {
+            return Err(UpdateError::SameVersionRejected {
+                version: manifest.version.clone(),
+            });
+        }
+        Ordering::Equal | Ordering::Greater => {}
     }
     Ok(())
 }

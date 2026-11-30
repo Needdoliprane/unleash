@@ -127,11 +127,52 @@ impl SwapSource {
     }
 }
 
+fn ensure_regular_file(
+    path: &Path,
+    operation: &'static str,
+    not_found_is_target: bool,
+) -> Result<fs::Metadata, UpdateError> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            if not_found_is_target {
+                return Err(UpdateError::TargetNotFound(path.to_path_buf()));
+            }
+            return Err(UpdateError::Io {
+                operation,
+                source: err,
+            });
+        }
+        Err(source) => {
+            return Err(UpdateError::Io { operation, source });
+        }
+    };
+    if !meta.file_type().is_file() {
+        return Err(UpdateError::InvalidTargetPath(format!(
+            "{} doit être un fichier régulier (liens symboliques et répertoires refusés)",
+            path.display()
+        )));
+    }
+    Ok(meta)
+}
+
+fn path_exists_no_follow(path: &Path) -> Result<bool, UpdateError> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(source) => Err(UpdateError::Io {
+            operation: "stat_no_follow",
+            source,
+        }),
+    }
+}
+
 fn prepare_same_dir_source(
     staged_path: &Path,
     target_parent: &Path,
     target_perms: &fs::Permissions,
 ) -> Result<SwapSource, UpdateError> {
+    let _ = ensure_regular_file(staged_path, "stat_staged_prepare", false)?;
     let same_dir = match (staged_path.parent(), fs::canonicalize(target_parent)) {
         (Some(staged_parent), Ok(canon_target_parent)) => {
             fs::canonicalize(staged_parent).is_ok_and(|p| p == canon_target_parent)
@@ -200,6 +241,8 @@ fn verify_post_swap<F>(
 where
     F: FnOnce(&Path) -> Result<(), String>,
 {
+    let _ = ensure_regular_file(target_path, "stat_target_post_swap", true)
+        .map_err(|e| e.to_string())?;
     let (_, actual_sha256) =
         compute_file_sha256_streaming(target_path).map_err(|e| e.to_string())?;
     if actual_sha256 != expected_sha256 {
@@ -246,23 +289,8 @@ fn validate_swap_inputs(
     let _ = parse_sha256_hex(expected_sha256)?;
     let (target_parent, target_name) = target_components(target_path)?;
 
-    let target_meta = match fs::symlink_metadata(target_path) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            return Err(UpdateError::TargetNotFound(target_path.to_path_buf()));
-        }
-        Err(source) => {
-            return Err(UpdateError::Io {
-                operation: "stat_target",
-                source,
-            });
-        }
-    };
-    if target_meta.is_dir() {
-        return Err(UpdateError::InvalidTargetPath(String::from(
-            "la cible est un répertoire",
-        )));
-    }
+    let target_meta = ensure_regular_file(target_path, "stat_target", true)?;
+    let _ = ensure_regular_file(staged_path, "stat_staged", false)?;
 
     let orphans = inspect_orphan_rollbacks(target_path)?;
     if !orphans.is_empty() {
@@ -279,12 +307,7 @@ fn validate_swap_inputs(
         });
     }
 
-    let target_perms = fs::metadata(target_path)
-        .map_err(|source| UpdateError::Io {
-            operation: "read_target_permissions",
-            source,
-        })?
-        .permissions();
+    let target_perms = target_meta.permissions();
 
     Ok((
         target_parent.to_path_buf(),
@@ -312,6 +335,56 @@ fn rollback_from_backup(
     }
 }
 
+fn backup_and_swap_in_place(
+    target_path: &Path,
+    swap_source_path: &Path,
+    backup_path: &Path,
+    target_parent: &Path,
+) -> Result<(), UpdateError> {
+    #[cfg(unix)]
+    {
+        // Lien dur + renommage unique : zéro fenêtre ENOENT où `target_path` disparaît.
+        fs::hard_link(target_path, backup_path).map_err(|source| UpdateError::Io {
+            operation: "backup_target_hard_link",
+            source,
+        })?;
+        if let Err(swap_err) = fs::rename(swap_source_path, target_path) {
+            let reason = format!("échec de mise en place atomique : {swap_err}");
+            // `target_path` pointe toujours vers le même inode que `backup_path` :
+            // on supprime le lien dur de sauvegarde sans `rename` (no-op POSIX sur même inode).
+            return match fs::remove_file(backup_path) {
+                Ok(()) => {
+                    let _ = sync_dir(target_parent);
+                    Err(UpdateError::PostSwapVerificationFailedRolledBack { reason })
+                }
+                Err(rb_err) => Err(UpdateError::PostSwapRollbackFailed {
+                    verification_reason: reason,
+                    rollback_error: rb_err.to_string(),
+                    backup_path: backup_path.to_path_buf(),
+                }),
+            };
+        }
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    {
+        fs::rename(target_path, backup_path).map_err(|source| UpdateError::Io {
+            operation: "backup_target_rename",
+            source,
+        })?;
+        if let Err(swap_err) = fs::rename(swap_source_path, target_path) {
+            return Err(rollback_from_backup(
+                backup_path.to_path_buf(),
+                target_path,
+                target_parent,
+                format!("échec de mise en place atomique : {swap_err}"),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Variante déterministe permettant de fixer l'horodatage de la sauvegarde (`<target>.rollback.<ts>`).
 ///
 /// # Errors
@@ -331,30 +404,16 @@ where
 
     let swap_source = prepare_same_dir_source(staged_path, &target_parent, &target_perms)?;
     let backup_path = target_parent.join(format!("{target_name}.rollback.{timestamp_ms}"));
-    if backup_path.exists() {
+    if path_exists_no_follow(&backup_path)? {
         return Err(UpdateError::OrphanRollbackPresent {
             backup_paths: vec![backup_path],
         });
     }
 
-    // Étape 1 : sauvegarder la cible actuelle par renommage atomique.
-    fs::rename(target_path, &backup_path).map_err(|source| UpdateError::Io {
-        operation: "backup_target_rename",
-        source,
-    })?;
-
-    // Étape 2 : placer la nouvelle version en cible par renommage atomique.
-    if let Err(swap_err) = fs::rename(swap_source.path(), target_path) {
-        return Err(rollback_from_backup(
-            backup_path,
-            target_path,
-            &target_parent,
-            format!("échec de mise en place atomique : {swap_err}"),
-        ));
-    }
+    backup_and_swap_in_place(target_path, swap_source.path(), &backup_path, &target_parent)?;
     let _ = sync_dir(&target_parent);
 
-    // Étape 3 : vérification post-échange (empreinte exacte + hook de santé).
+    // Vérification post-échange (empreinte exacte + hook de santé), sinon retour arrière atomique.
     if let Err(reason) = verify_post_swap(target_path, expected_sha256, health_check) {
         return Err(rollback_from_backup(
             backup_path,
@@ -364,7 +423,7 @@ where
         ));
     }
 
-    // Étape 4 : nettoyage de la sauvegarde après confirmation.
+    // Nettoyage de la sauvegarde après confirmation.
     let backup_cleaned = match fs::remove_file(&backup_path) {
         Ok(()) => true,
         Err(err) => {
@@ -389,7 +448,7 @@ where
 /// Liste les sauvegardes orphelines `<target>.rollback.<ts>` présentes à côté de `target_path`.
 ///
 /// # Errors
-/// Retourne [`UpdateError::InvalidTargetPath`] ou [`UpdateError::Io`].
+/// Retourne [`UpdateError::InvalidTargetPath`] ou [`UpdateError::Io`] (notamment si un candidat est un symlink).
 pub fn inspect_orphan_rollbacks(target_path: &Path) -> Result<Vec<PathBuf>, UpdateError> {
     let (target_parent, target_name) = target_components(target_path)?;
     let prefix = format!("{target_name}.rollback.");
@@ -410,7 +469,9 @@ pub fn inspect_orphan_rollbacks(target_path: &Path) -> Result<Vec<PathBuf>, Upda
         if let Some(ts_str) = name_str.strip_prefix(&prefix)
             && let Ok(ts) = ts_str.parse::<u64>()
         {
-            found.push((ts, entry.path()));
+            let candidate_path = entry.path();
+            let _ = ensure_regular_file(&candidate_path, "stat_orphan_rollback", false)?;
+            found.push((ts, candidate_path));
         }
     }
     found.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
@@ -434,42 +495,55 @@ pub fn reconcile_orphan_rollbacks(
         return Ok(OrphanReconciliation::NoneFound);
     }
 
-    if target_path.exists() {
-        if let Some(expected) = expected_active_sha256 {
-            let (_, actual) = compute_file_sha256_streaming(target_path)?;
-            if actual != expected {
-                return Err(UpdateError::ChecksumMismatch {
-                    expected_sha256: expected.to_owned(),
-                    actual_sha256: actual,
-                });
+    match fs::symlink_metadata(target_path) {
+        Ok(meta) => {
+            if !meta.file_type().is_file() {
+                return Err(UpdateError::InvalidTargetPath(format!(
+                    "{} doit être un fichier régulier (liens symboliques et répertoires refusés)",
+                    target_path.display()
+                )));
             }
+            if let Some(expected) = expected_active_sha256 {
+                let (_, actual) = compute_file_sha256_streaming(target_path)?;
+                if actual != expected {
+                    return Err(UpdateError::ChecksumMismatch {
+                        expected_sha256: expected.to_owned(),
+                        actual_sha256: actual,
+                    });
+                }
+            }
+            let mut removed_paths = Vec::with_capacity(orphans.len());
+            for orphan in orphans {
+                fs::remove_file(&orphan).map_err(|source| UpdateError::Io {
+                    operation: "remove_stale_rollback",
+                    source,
+                })?;
+                removed_paths.push(orphan);
+            }
+            let _ = sync_dir(target_parent);
+            Ok(OrphanReconciliation::CleanedStaleBackups { removed_paths })
         }
-        let mut removed_paths = Vec::with_capacity(orphans.len());
-        for orphan in orphans {
-            fs::remove_file(&orphan).map_err(|source| UpdateError::Io {
-                operation: "remove_stale_rollback",
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            let latest_backup = orphans.pop().ok_or_else(|| {
+                UpdateError::InvalidTargetPath(String::from("aucune sauvegarde exploitable"))
+            })?;
+            fs::rename(&latest_backup, target_path).map_err(|source| UpdateError::Io {
+                operation: "restore_orphan_rollback",
                 source,
             })?;
-            removed_paths.push(orphan);
+            for older in orphans {
+                let _ = fs::remove_file(older);
+            }
+            let _ = sync_dir(target_parent);
+            Ok(OrphanReconciliation::RestoredInterruptedTarget {
+                restored_from: latest_backup,
+            })
         }
-        let _ = sync_dir(target_parent);
-        return Ok(OrphanReconciliation::CleanedStaleBackups { removed_paths });
+        Err(source) => Err(UpdateError::Io {
+            operation: "stat_target_reconcile",
+            source,
+        }),
     }
-
-    let latest_backup = orphans.pop().ok_or_else(|| {
-        UpdateError::InvalidTargetPath(String::from("aucune sauvegarde exploitable"))
-    })?;
-    fs::rename(&latest_backup, target_path).map_err(|source| UpdateError::Io {
-        operation: "restore_orphan_rollback",
-        source,
-    })?;
-    for older in orphans {
-        let _ = fs::remove_file(older);
-    }
-    let _ = sync_dir(target_parent);
-    Ok(OrphanReconciliation::RestoredInterruptedTarget {
-        restored_from: latest_backup,
-    })
 }
 
 #[cfg(test)]

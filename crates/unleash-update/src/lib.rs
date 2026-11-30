@@ -64,6 +64,7 @@ pub async fn execute_signed_update<F>(
 where
     F: FnOnce(&Path) -> Result<(), String> + Send + 'static,
 {
+    download_config.validate()?;
     verify_signed_manifest_for_policy(signed, trusted_keys, policy)?;
     let staged = download_verified_artifact(&signed.manifest, download_config).await?;
     let target = target_path.to_path_buf();

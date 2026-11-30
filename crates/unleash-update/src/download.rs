@@ -8,7 +8,7 @@ use sha2::{Digest as _, Sha256};
 use tokio::io::AsyncWriteExt as _;
 
 use crate::error::UpdateError;
-use crate::manifest::ReleaseManifest;
+use crate::manifest::{ReleaseManifest, parse_and_validate_base_url};
 
 /// Configuration bornée du téléchargement d'un artefact de mise à jour.
 #[derive(Debug, Clone)]
@@ -42,6 +42,29 @@ impl DownloadConfig {
     pub const fn with_loopback_http_for_tests(mut self, allow: bool) -> Self {
         self.allow_insecure_loopback_http = allow;
         self
+    }
+
+    /// Valide les bornes strictes de configuration avant tout transport réseau.
+    ///
+    /// # Errors
+    /// Retourne [`UpdateError::InvalidDownloadConfig`] si `max_bytes == 0` ou si un délai est nul.
+    pub fn validate(&self) -> Result<(), UpdateError> {
+        if self.max_bytes == 0 {
+            return Err(UpdateError::InvalidDownloadConfig(String::from(
+                "max_bytes doit être strictement positif",
+            )));
+        }
+        if self.connect_timeout.is_zero() {
+            return Err(UpdateError::InvalidDownloadConfig(String::from(
+                "connect_timeout doit être non nul",
+            )));
+        }
+        if self.request_timeout.is_zero() {
+            return Err(UpdateError::InvalidDownloadConfig(String::from(
+                "request_timeout doit être non nul",
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -94,7 +117,8 @@ impl StagedArtifact {
     }
 }
 
-/// Valide l'URL de l'artefact en refusant tout schéma non HTTPS (hors loopback autorisé).
+/// Valide l'URL de l'artefact en refusant tout schéma non HTTPS (hors loopback autorisé),
+/// les informations d'authentification dans l'autorité et les fragments.
 ///
 /// # Errors
 /// Retourne [`UpdateError::InsecureUrlRejected`] ou [`UpdateError::InvalidManifest`].
@@ -102,13 +126,7 @@ pub fn validate_asset_url(
     raw_url: &str,
     allow_insecure_loopback_http: bool,
 ) -> Result<url::Url, UpdateError> {
-    let parsed = url::Url::parse(raw_url)
-        .map_err(|e| UpdateError::InvalidManifest(format!("asset_url invalide : {e}")))?;
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(UpdateError::InsecureUrlRejected(String::from(
-            "identifiants interdits dans l'URL",
-        )));
-    }
+    let parsed = parse_and_validate_base_url(raw_url)?;
     let Some(host) = parsed.host() else {
         return Err(UpdateError::InsecureUrlRejected(String::from(
             "hôte manquant dans l'URL",
@@ -232,6 +250,7 @@ pub async fn download_verified_artifact(
     manifest: &ReleaseManifest,
     config: &DownloadConfig,
 ) -> Result<StagedArtifact, UpdateError> {
+    config.validate()?;
     manifest.validate()?;
     if manifest.size_bytes > config.max_bytes {
         return Err(UpdateError::DownloadTooLarge {
