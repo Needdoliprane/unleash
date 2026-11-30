@@ -763,7 +763,10 @@ fn t_f005_001_prepares_the_pinned_task_for_its_admitted_attempt() {
     assert_eq!(task.definition_hash(), definition_hash);
     assert_eq!(task.contract_version_id(), "contract-v1");
     // Le run engagé porte sa compétence d'entrée épinglée ; elle est livrée avec la tâche.
-    assert!(task.entry_skill().is_some(), "le run engagé épingle sa compétence d entrée");
+    assert!(
+        task.entry_skill().is_some(),
+        "le run engagé épingle sa compétence d entrée"
+    );
     let entry_skill = task.entry_skill().unwrap();
     assert_eq!(
         entry_skill.pin().content_hash,
