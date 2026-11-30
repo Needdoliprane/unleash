@@ -56,7 +56,12 @@ fn sign_manifest(
     }
 }
 
-fn sample_manifest(version: &str, channel: ReleaseChannel, asset_url: &str, payload: &[u8]) -> ReleaseManifest {
+fn sample_manifest(
+    version: &str,
+    channel: ReleaseChannel,
+    asset_url: &str,
+    payload: &[u8],
+) -> ReleaseManifest {
     ReleaseManifest {
         schema_version: MANIFEST_SCHEMA_VERSION,
         version: semver::Version::parse(version).expect("valid semver"),
@@ -135,8 +140,12 @@ fn t_q16_001_manifest_ed25519_verification_and_rejections() {
 
     // 5. Unknown key_id must fail
     let unknown_signed = sign_manifest(&manifest, "unknown-key-id", &key_v1);
-    let err = verify_manifest_signature(&unknown_signed.manifest, &unknown_signed.signature, &keyring)
-        .expect_err("unknown key_id rejected");
+    let err = verify_manifest_signature(
+        &unknown_signed.manifest,
+        &unknown_signed.signature,
+        &keyring,
+    )
+    .expect_err("unknown key_id rejected");
     assert!(
         matches!(err, UpdateError::UnknownKeyId { .. }),
         "got: {err:?}"
@@ -164,7 +173,10 @@ fn t_q16_001_manifest_ed25519_verification_and_rejections() {
     );
     let err = SignedReleaseManifest::parse_strict_json(&unknown_field_json)
         .expect_err("unknown field must be rejected");
-    assert!(matches!(err, UpdateError::InvalidManifest(_)), "got: {err:?}");
+    assert!(
+        matches!(err, UpdateError::InvalidManifest(_)),
+        "got: {err:?}"
+    );
 }
 
 #[test]
@@ -334,8 +346,7 @@ async fn t_q16_003_bounded_download_loopback_and_rejections() {
     .await;
 
     let staging = tempfile::tempdir().expect("staging tempdir");
-    let config = DownloadConfig::new(staging.path(), 512)
-        .with_loopback_http_for_tests(true);
+    let config = DownloadConfig::new(staging.path(), 512).with_loopback_http_for_tests(true);
 
     // 1. Nominal bounded download
     let manifest_ok = sample_manifest(
@@ -507,7 +518,7 @@ fn t_q16_004_atomic_swap_nominal_preserves_permissions_and_cleans_backup() {
 }
 
 #[test]
-fn t_q16_005_post_swap_failure_triggers_automatic_atomic_rollback_and_distinguishes_critical_failure() {
+fn t_q16_005_post_swap_rollback_and_critical_failure() {
     let dir = tempfile::tempdir().expect("tempdir");
     let target_path = dir.path().join("unleash");
     let staged_path = dir.path().join("unleash.staged");
@@ -530,7 +541,10 @@ fn t_q16_005_post_swap_failure_triggers_automatic_atomic_rollback_and_distinguis
     )
     .expect_err("failed healthcheck must return error");
 
-    assert!(err.is_rolled_back(), "must report rollback succeeded: {err:?}");
+    assert!(
+        err.is_rolled_back(),
+        "must report rollback succeeded: {err:?}"
+    );
     assert!(!err.is_critical_rollback_failure());
     assert!(
         matches!(
@@ -655,8 +669,7 @@ async fn t_q16_007_end_to_end_signed_update_pipeline() {
         "aarch64-apple-darwin",
         ReleaseChannel::Stable,
     );
-    let download_config =
-        DownloadConfig::new(dir.path(), 1024).with_loopback_http_for_tests(true);
+    let download_config = DownloadConfig::new(dir.path(), 1024).with_loopback_http_for_tests(true);
 
     let receipt = execute_signed_update(
         &signed,
