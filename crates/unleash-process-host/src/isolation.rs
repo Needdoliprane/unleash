@@ -1,32 +1,35 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Isolation OS stricte (mode `strict` Q-05) et préparation d'environnement épuré (`security-boundaries.md`).
+//! Isolation OS stricte (mode `strict` `Q-05`) et préparation d'environnement épuré (`security-boundaries.md`).
 //!
-//! - Sur macOS : génère un profil Seatbelt SBPL v1 appliqué via `/usr/bin/sandbox-exec`, refusant la
-//!   lecture de `data_root`, du répertoire du socket, de `~/Library/Keychains` / `/Library/Keychains`
-//!   et des chemins de credentials déclarés, refusant toute écriture hors des racines assignées, et
-//!   limitant la sortie réseau au seul proxy d'egress (ou refus total sans proxy).
-//! - Sur Linux : prépare l'exécution `bubblewrap` (`--unshare-all`, `--ro-bind`, masquage des racines
-//!   interdites par `--tmpfs`, `--clearenv`) ; le filtre `seccomp` BPF et le montage du socket proxy
-//!   d'egress dans l'espace de noms `bwrap` restent hors périmètre M0 et non qualifiés sur Linux.
+//! Délègue la génération et le prévol réels des profils d'isolation à [`unleash_platform::isolation`] :
+//! - Sur macOS : génère un profil Seatbelt `SBPL` v1 appliqué via `/usr/bin/sandbox-exec`, refusant
+//!   la lecture de `data_root`, `socket_dir`, `profile_output_dir`, trousseaux, credentials,
+//!   `.claude/` et arborescences sensibles de `$HOME`, refusant toute écriture hors des racines
+//!   assignées, et limitant le réseau au proxy d'egress et aux ports de contrôle déclarés.
+//! - Sur Linux : prépare l'exécution `bubblewrap` (`--unshare-all`, `--unshare-net`, `--ro-bind`,
+//!   masquage des racines interdites par `--tmpfs` / `--ro-bind /dev/null`, `--clearenv`, filtre
+//!   `seccomp-bpf` déterministe et pont de proxy d'egress borné).
 //! - Fail-closed : si le backend requis est absent ou incapable d'imposer les obligations demandées,
 //!   retourne explicitement [`ProcessHostError::IsolationBackendMissing`] ou
 //!   [`ProcessHostError::IsolationObligationUnenforceable`] (`IsolationUnavailable`), sans jamais
 //!   effectuer de repli silencieux vers `standard`.
 
 use std::collections::BTreeMap;
-use std::fs;
-use std::net::SocketAddr;
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use unleash_domain::Sha256Digest;
+use unleash_platform::isolation::{
+    OsIsolationPreflight, StrictIsolationError,
+    build_linux_bwrap_plan as platform_build_linux_bwrap_plan,
+    render_macos_seatbelt_profile as platform_render_macos_seatbelt_profile,
+};
 #[cfg(any(target_os = "macos", test))]
 use unleash_platform::{
     assert_not_under_claude, ensure_private_rendezvous_dir, write_private_file_atomic,
 };
+
+pub use unleash_platform::isolation::{IsolationProfileKind, LinuxBwrapPlan, StrictIsolationSpec};
 
 use crate::error::ProcessHostError;
 
@@ -40,40 +43,6 @@ pub enum IsolationMode {
     Strict,
 }
 
-/// Profil d'isolation appliqué en mode strict (`security-boundaries.md`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum IsolationProfileKind {
-    /// Commande, build, test ou terminal interactif borné au worktree/racine assignée.
-    WorkspaceCommand,
-    /// Profil dédié au moteur navigateur (`BrowserPort`), incluant profil privé et ports loopback de contrôle.
-    BrowserEngine,
-}
-
-/// Spécification des frontières à imposer en mode `strict`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct StrictIsolationSpec {
-    /// Profil demandé (`WorkspaceCommand` ou `BrowserEngine`).
-    pub profile_kind: IsolationProfileKind,
-    /// Racines autorisées en écriture (worktree/racine assignée, tmp dédié, cache outil géré).
-    pub assigned_write_roots: Vec<PathBuf>,
-    /// Racine des données Unleash (`data_root`), strictement interdite en lecture/écriture (hors worktree explicite).
-    pub data_root: PathBuf,
-    /// Répertoire privé des sockets/verrous d'Unleash, strictement interdit en lecture/écriture.
-    pub socket_dir: PathBuf,
-    /// Chemins de trousseaux OS (`~/Library/Keychains`, `/Library/Keychains`, etc.) interdits en lecture.
-    pub keychain_paths: Vec<PathBuf>,
-    /// Chemins de credentials déclarés (ex. `~/.ssh`, `~/.aws`) interdits en lecture.
-    pub declared_credential_paths: Vec<PathBuf>,
-    /// Adresse loopback du proxy d'egress local autorisé (`None` = toute sortie réseau refusée).
-    pub egress_proxy_addr: Option<SocketAddr>,
-    /// Ports loopback de contrôle supplémentaires autorisés uniquement pour `BrowserEngine`.
-    pub extra_loopback_control_ports: Vec<u16>,
-    /// Répertoire privé `0700` du host où déposer le profil généré (`0600`) hors des racines d'écriture enfant.
-    pub profile_output_dir: PathBuf,
-}
-
 /// Preuve et artefacts préparés par le backend d'isolation pour le lancement du processus enfant.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreparedLaunchCommand {
@@ -85,7 +54,7 @@ pub struct PreparedLaunchCommand {
     pub clean_env: BTreeMap<String, String>,
     /// Identifiant du backend d'isolation appliqué (`none_standard`, `macos-seatbelt`, `linux-bubblewrap`).
     pub backend_name: String,
-    /// Empreinte SHA-256 du profil généré en mode `strict`.
+    /// Empreinte `SHA-256` du profil généré en mode `strict`.
     pub profile_digest: Option<Sha256Digest>,
     /// Chemin du fichier profil généré en mode `strict` (mode `0600`).
     pub profile_path: Option<PathBuf>,
@@ -120,24 +89,14 @@ pub trait IsolationBackendProbe: Send + Sync {
     /// Retourne le chemin configuré de `bwrap` sur Linux.
     fn linux_bwrap_path(&self) -> &Path;
 
-    /// Vérifie si `bwrap` sait créer un espace de noms isolé complet (`--unshare-all`) sans seccomp en M0.
+    /// Vérifie si `bwrap` sait créer un espace de noms isolé (`--unshare-all --unshare-net`).
     fn probe_linux_bwrap(&self, bwrap_path: &Path) -> SandboxProbeOutcome;
 }
 
-/// Sonde OS réelle de production utilisant `/usr/bin/sandbox-exec` (macOS) ou `bwrap` (Linux).
-#[derive(Debug, Clone)]
+/// Sonde OS réelle de production utilisant [`OsIsolationPreflight`] (`unleash-platform`).
+#[derive(Debug, Clone, Default)]
 pub struct OsIsolationBackendProbe {
-    sandbox_exec_path: PathBuf,
-    bwrap_path: PathBuf,
-}
-
-impl Default for OsIsolationBackendProbe {
-    fn default() -> Self {
-        Self {
-            sandbox_exec_path: PathBuf::from("/usr/bin/sandbox-exec"),
-            bwrap_path: PathBuf::from("/usr/bin/bwrap"),
-        }
-    }
+    inner: OsIsolationPreflight,
 }
 
 impl OsIsolationBackendProbe {
@@ -149,17 +108,16 @@ impl OsIsolationBackendProbe {
 
     /// Crée une sonde avec chemins personnalisés (utile pour tester `ISOLATION_BACKEND_MISSING`).
     #[must_use]
-    pub fn with_paths(sandbox_exec_path: PathBuf, bwrap_path: PathBuf) -> Self {
+    pub const fn with_paths(sandbox_exec_path: PathBuf, bwrap_path: PathBuf) -> Self {
         Self {
-            sandbox_exec_path,
-            bwrap_path,
+            inner: OsIsolationPreflight::with_paths(sandbox_exec_path, bwrap_path),
         }
     }
 }
 
 impl IsolationBackendProbe for OsIsolationBackendProbe {
     fn macos_sandbox_exec_path(&self) -> &Path {
-        &self.sandbox_exec_path
+        self.inner.sandbox_exec_path()
     }
 
     fn probe_macos_seatbelt(
@@ -167,101 +125,42 @@ impl IsolationBackendProbe for OsIsolationBackendProbe {
         sandbox_exec: &Path,
         profile_path: &Path,
     ) -> SandboxProbeOutcome {
-        if !is_executable_file(sandbox_exec) {
-            return SandboxProbeOutcome::MissingBackend {
-                detail: format!(
-                    "exécutable '{}' introuvable ou non exécutable",
-                    sandbox_exec.display()
-                ),
-            };
-        }
-
-        let probe_target = if Path::new("/usr/bin/true").exists() {
-            "/usr/bin/true"
-        } else {
-            "/bin/echo"
-        };
-
-        let output = Command::new(sandbox_exec)
-            .arg("-f")
-            .arg(profile_path)
-            .arg("--")
-            .arg(probe_target)
-            .env_clear()
-            .output();
-
-        match output {
-            Ok(out) if out.status.success() => SandboxProbeOutcome::Supported,
-            Ok(out) => {
-                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-                SandboxProbeOutcome::Unenforceable {
-                    detail: if stderr.is_empty() {
-                        format!("sandbox-exec probe a échoué avec statut {}", out.status)
-                    } else {
-                        format!("sandbox-exec probe refusé : {stderr}")
-                    },
-                }
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                SandboxProbeOutcome::MissingBackend {
-                    detail: format!(
-                        "exécutable '{}' introuvable : {err}",
-                        sandbox_exec.display()
-                    ),
-                }
-            }
-            Err(err) => SandboxProbeOutcome::Unenforceable {
-                detail: format!("impossible d'exécuter '{}': {err}", sandbox_exec.display()),
-            },
-        }
+        map_preflight_outcome(
+            self.inner
+                .preflight_macos_seatbelt_profile(sandbox_exec, profile_path),
+        )
     }
 
     fn linux_bwrap_path(&self) -> &Path {
-        &self.bwrap_path
+        self.inner.bwrap_path()
     }
 
     fn probe_linux_bwrap(&self, bwrap_path: &Path) -> SandboxProbeOutcome {
-        if !is_executable_file(bwrap_path) {
-            return SandboxProbeOutcome::MissingBackend {
-                detail: format!(
-                    "exécutable bubblewrap '{}' introuvable ou non exécutable",
-                    bwrap_path.display()
-                ),
-            };
-        }
-
-        let output = Command::new(bwrap_path)
-            .args([
-                "--unshare-all",
-                "--ro-bind",
-                "/",
-                "/",
-                "--die-with-parent",
-                "/bin/true",
-            ])
-            .env_clear()
-            .output();
-
-        match output {
-            Ok(out) if out.status.success() => SandboxProbeOutcome::Supported,
-            Ok(out) => {
-                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-                SandboxProbeOutcome::Unenforceable {
-                    detail: format!("bwrap --unshare-all refusé ({}) : {stderr}", out.status),
-                }
-            }
-            Err(err) => SandboxProbeOutcome::Unenforceable {
-                detail: format!("impossible d'exécuter bwrap : {err}"),
-            },
-        }
+        use unleash_platform::isolation::IsolationPreflightPort as _;
+        map_preflight_outcome(self.inner.preflight_linux_bwrap(bwrap_path))
     }
 }
 
-fn is_executable_file(path: &Path) -> bool {
-    let Ok(meta) = fs::metadata(path) else {
-        return false;
-    };
-    meta.is_file() && (meta.permissions().mode() & 0o111) != 0
+fn map_preflight_outcome(res: Result<String, StrictIsolationError>) -> SandboxProbeOutcome {
+    match res {
+        Ok(_) => SandboxProbeOutcome::Supported,
+        Err(StrictIsolationError::StrictIsolationUnavailable {
+            reason,
+            backend_missing: true,
+            ..
+        }) => SandboxProbeOutcome::MissingBackend { detail: reason },
+        Err(
+            StrictIsolationError::StrictIsolationUnavailable {
+                reason,
+                backend_missing: false,
+                ..
+            }
+            | StrictIsolationError::ObligationUnenforceable { reason, .. },
+        ) => SandboxProbeOutcome::Unenforceable { detail: reason },
+        Err(other) => SandboxProbeOutcome::Unenforceable {
+            detail: other.to_string(),
+        },
+    }
 }
 
 /// Reconstruit un environnement propre et explicite sans hériter des secrets généraux du parent.
@@ -271,7 +170,6 @@ pub fn build_clean_child_env(
     assigned_tmp_dir: Option<&Path>,
 ) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
-    // Conserver uniquement des variables système minimales non secrètes si non surchargées.
     for key in ["PATH", "LANG", "LC_ALL", "TERM"] {
         if let Some(val) = std::env::var_os(key).and_then(|v| v.into_string().ok()) {
             env.insert(key.to_owned(), val);
@@ -287,7 +185,6 @@ pub fn build_clean_child_env(
     }
 
     for (k, v) in explicit_env {
-        // Ne jamais injecter de variable de contrôle interne Unleash ni de nom vide/nul.
         if !k.is_empty()
             && !k.contains('\0')
             && !v.contains('\0')
@@ -337,12 +234,14 @@ pub fn prepare_launch_command(
             profile_path: None,
         }),
         IsolationMode::Strict => {
-            let spec = strict_spec.ok_or_else(|| ProcessHostError::IsolationObligationUnenforceable {
-                backend: String::from(current_strict_backend_name()),
-                reason: String::from("spécification d'isolation stricte absente"),
-                remediation: String::from(
-                    "Fournir une StrictIsolationSpec complète ou repasser explicitement le projet en standard",
-                ),
+            let spec = strict_spec.ok_or_else(|| {
+                ProcessHostError::IsolationObligationUnenforceable {
+                    backend: String::from(current_strict_backend_name()),
+                    reason: String::from("spécification d'isolation stricte absente"),
+                    remediation: String::from(
+                        "Fournir une StrictIsolationSpec complète ou repasser explicitement le projet en standard",
+                    ),
+                }
             })?;
             prepare_strict_launch_command(program, args, clean_env, spec, probe)
         }
@@ -412,9 +311,7 @@ fn prepare_macos_seatbelt_launch(
         .join(MACOS_SEATBELT_PROFILE_FILENAME);
     write_private_file_atomic(&profile_path, profile_text.as_bytes())?;
 
-    let mut hasher = Sha256::new();
-    hasher.update(profile_text.as_bytes());
-    let digest = Sha256Digest::from_raw_bytes(hasher.finalize().into());
+    let digest = Sha256Digest::from_bytes(profile_text.as_bytes());
 
     match probe.probe_macos_seatbelt(sandbox_exec, &profile_path) {
         SandboxProbeOutcome::Supported => {}
@@ -454,216 +351,32 @@ fn prepare_macos_seatbelt_launch(
     })
 }
 
-/// Génère un profil Seatbelt SBPL v1 déterministe pour macOS (`Q-05`).
+/// Génère un profil Seatbelt `SBPL` v1 déterministe pour macOS (`Q-05`) via [`unleash_platform::isolation`].
 ///
 /// # Errors
-/// Retourne [`ProcessHostError::IsolationObligationUnenforceable`] si les racines assignées sont
-/// vides, contiennent des caractères non représentables de façon sûre en SBPL, ou chevauchent un
-/// répertoire protégé (`data_root`, `socket_dir`, trousseau ou credential).
+/// Retourne [`ProcessHostError::IsolationObligationUnenforceable`] si les contraintes sont
+/// invalides, contiennent `.claude/` / `..`, se chevauchent, ou si les ports/proxy sont invalides.
 pub fn render_macos_seatbelt_profile(
     spec: &StrictIsolationSpec,
 ) -> Result<String, ProcessHostError> {
-    const BACKEND: &str = "macos-seatbelt";
-    if spec.profile_kind == IsolationProfileKind::WorkspaceCommand
-        && !spec.extra_loopback_control_ports.is_empty()
-    {
-        return Err(ProcessHostError::IsolationObligationUnenforceable {
-            backend: BACKEND.to_owned(),
-            reason: String::from("extra_loopback_control_ports réservé au profil browser_engine"),
-            remediation: String::from("Retirer les ports loopback de contrôle du profil commande"),
-        });
-    }
-
-    let validated = resolve_and_validate_isolation_paths(spec, BACKEND)?;
-
-    if let Some(addr) = spec.egress_proxy_addr
-        && !addr.ip().is_loopback()
-    {
-        return Err(ProcessHostError::IsolationObligationUnenforceable {
-            backend: BACKEND.to_owned(),
-            reason: format!("le proxy d'egress doit être loopback, reçu {}", addr.ip()),
-            remediation: String::from("Configurer le proxy d'egress local sur 127.0.0.1/::1"),
-        });
-    }
-
-    let mut out = String::new();
-    out.push_str("(version 1)\n");
-    out.push_str("(allow default)\n");
-
-    if !validated.deny_reads.is_empty() {
-        append_sbpl_subpath_block(
-            &mut out,
-            "(deny file-read*\n",
-            &validated.deny_reads,
-            BACKEND,
-        )?;
-    }
-
-    // Seul un worktree strictement inclus sous data_root (ex. <data_root>/worktrees/...) peut recevoir
-    // une réautorisation de lecture ciblée après le refus de data_root ; aucun recouvrement sous
-    // socket_dir, keychain_paths ou declared_credential_paths n'est admis.
-    let nested_read_allows: Vec<PathBuf> = validated
-        .write_roots
-        .iter()
-        .filter(|wr| {
-            validated
-                .data_root_variants
-                .iter()
-                .any(|dr| wr.starts_with(dr) && *wr != dr)
-        })
-        .cloned()
-        .collect();
-    if !nested_read_allows.is_empty() {
-        append_sbpl_subpath_block(
-            &mut out,
-            "(allow file-read*\n",
-            &nested_read_allows,
-            BACKEND,
-        )?;
-    }
-
-    out.push_str("(deny file-write* (subpath \"/\"))\n");
-    out.push_str("(allow file-write*\n");
-    for path in &validated.write_roots {
-        let escaped = escape_sbpl_path(path, BACKEND)?;
-        out.push_str("  (subpath \"");
-        out.push_str(&escaped);
-        out.push_str("\")\n");
-    }
-    out.push_str("  (literal \"/dev/null\")\n");
-    out.push_str("  (literal \"/dev/zero\")\n");
-    out.push_str("  (literal \"/dev/tty\")\n");
-    out.push_str("  (literal \"/dev/dtracehelper\")\n");
-    out.push_str("  (regex #\"^/dev/ttys[0-9]+$\")\n");
-    out.push_str(")\n");
-
-    append_sbpl_network_rules(&mut out, spec);
-    Ok(out)
+    platform_render_macos_seatbelt_profile(spec).map_err(map_strict_isolation_error)
 }
 
-fn append_sbpl_subpath_block(
-    out: &mut String,
-    header: &str,
-    paths: &[PathBuf],
-    backend: &'static str,
-) -> Result<(), ProcessHostError> {
-    out.push_str(header);
-    for path in paths {
-        let escaped = escape_sbpl_path(path, backend)?;
-        out.push_str("  (subpath \"");
-        out.push_str(&escaped);
-        out.push_str("\")\n");
-    }
-    out.push_str(")\n");
-    Ok(())
-}
-
-fn append_sbpl_network_rules(out: &mut String, spec: &StrictIsolationSpec) {
-    use std::fmt::Write as _;
-
-    out.push_str("(deny network-outbound)\n");
-    if let Some(proxy) = spec.egress_proxy_addr {
-        let _ = writeln!(
-            out,
-            "(allow network-outbound (remote ip \"localhost:{}\"))",
-            proxy.port()
-        );
-    }
-    for port in &spec.extra_loopback_control_ports {
-        let _ = writeln!(
-            out,
-            "(allow network-outbound (remote ip \"localhost:{port}\"))"
-        );
-    }
-}
-
-/// Plan de commande Linux `bubblewrap` (`--unshare-all`, `--clearenv`, `--ro-bind`, `--tmpfs`),
-/// validé en construction de plan en M0 (sans filtre `seccomp` ni montage de socket proxy).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LinuxBwrapPlan {
-    /// Arguments passés à `bwrap`.
-    pub bwrap_args: Vec<String>,
-    /// Empreinte SHA-256 du plan généré.
-    pub profile_digest: Sha256Digest,
-}
-
-/// Construit le plan d'isolation Linux `bubblewrap` (`--unshare-all`, `--ro-bind`, masquage des chemins
-/// protégés par `--tmpfs`, `--clearenv`) pour `Q-05` ; refuse fail-closed tout proxy loopback requis
-/// tant que le montage de socket proxy dans l'espace de noms `bwrap` et le filtre `seccomp` ne sont
-/// pas implémentés.
+/// Construit le plan d'isolation Linux `bubblewrap` (`--unshare-all`, `--unshare-net`, `seccomp`,
+/// masquage des chemins protégés par `--tmpfs` / `--ro-bind /dev/null`, `--clearenv`, pont proxy
+/// d'egress et ports loopback de contrôle bornés) pour `Q-05`.
 ///
 /// # Errors
-/// Retourne [`ProcessHostError::IsolationObligationUnenforceable`] si les contraintes sont invalides
-/// ou exigent un proxy réseau / ports loopback non pris en charge par ce plan M0.
+/// Retourne [`ProcessHostError::IsolationObligationUnenforceable`] si les contraintes ou chemins
+/// sont invalides ou violent une frontière `Q-05`.
 pub fn build_linux_bwrap_plan(
     program: &str,
     args: &[String],
     clean_env: &BTreeMap<String, String>,
     spec: &StrictIsolationSpec,
 ) -> Result<LinuxBwrapPlan, ProcessHostError> {
-    const BACKEND: &str = "linux-bubblewrap";
-    if spec.egress_proxy_addr.is_some() || !spec.extra_loopback_control_ports.is_empty() {
-        return Err(ProcessHostError::IsolationObligationUnenforceable {
-            backend: BACKEND.to_owned(),
-            reason: String::from(
-                "montage du socket proxy d'egress dans l'espace de noms bwrap (--unshare-all) non implémenté en M0",
-            ),
-            remediation: String::from(
-                "Désactiver le proxy d'egress ou exécuter sans montage réseau Linux en M0",
-            ),
-        });
-    }
-    let validated = resolve_and_validate_isolation_paths(spec, BACKEND)?;
-
-    let mut bwrap_args = vec![
-        String::from("--unshare-all"),
-        String::from("--die-with-parent"),
-        String::from("--ro-bind"),
-        String::from("/"),
-        String::from("/"),
-        String::from("--dev"),
-        String::from("/dev"),
-        String::from("--proc"),
-        String::from("/proc"),
-        String::from("--clearenv"),
-    ];
-
-    for (k, v) in clean_env {
-        bwrap_args.push(String::from("--setenv"));
-        bwrap_args.push(k.clone());
-        bwrap_args.push(v.clone());
-    }
-
-    // Masquer les chemins protégés existants sous tmpfs inaccessible avant de monter les worktrees.
-    for denied in &validated.deny_reads {
-        if denied.exists() {
-            bwrap_args.push(String::from("--tmpfs"));
-            bwrap_args.push(denied.display().to_string());
-        }
-    }
-
-    for wr in &validated.write_roots {
-        let s = wr.display().to_string();
-        bwrap_args.push(String::from("--bind"));
-        bwrap_args.push(s.clone());
-        bwrap_args.push(s);
-    }
-
-    bwrap_args.push(String::from("--"));
-    bwrap_args.push(program.to_owned());
-    bwrap_args.extend(args.iter().cloned());
-
-    let mut hasher = Sha256::new();
-    for arg in &bwrap_args {
-        hasher.update(arg.as_bytes());
-        hasher.update([0]);
-    }
-    let profile_digest = Sha256Digest::from_raw_bytes(hasher.finalize().into());
-
-    Ok(LinuxBwrapPlan {
-        bwrap_args,
-        profile_digest,
-    })
+    platform_build_linux_bwrap_plan(program, args, clean_env, spec)
+        .map_err(map_strict_isolation_error)
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -708,166 +421,46 @@ fn prepare_linux_bwrap_launch(
     })
 }
 
-struct ValidatedIsolationPaths {
-    write_roots: Vec<PathBuf>,
-    data_root_variants: Vec<PathBuf>,
-    deny_reads: Vec<PathBuf>,
-}
-
-fn resolve_and_validate_isolation_paths(
-    spec: &StrictIsolationSpec,
-    backend: &'static str,
-) -> Result<ValidatedIsolationPaths, ProcessHostError> {
-    if spec.assigned_write_roots.is_empty() {
-        return Err(ProcessHostError::IsolationObligationUnenforceable {
-            backend: backend.to_owned(),
-            reason: String::from("aucune racine d'écriture assignée"),
+fn map_strict_isolation_error(err: StrictIsolationError) -> ProcessHostError {
+    match err {
+        StrictIsolationError::StrictIsolationUnavailable {
+            backend,
+            reason,
+            backend_missing: true,
+            remediation,
+        } => ProcessHostError::IsolationBackendMissing {
+            backend,
+            remediation: format!("{reason} — {remediation}"),
+        },
+        StrictIsolationError::StrictIsolationUnavailable {
+            backend,
+            reason,
+            backend_missing: false,
+            remediation,
+        }
+        | StrictIsolationError::ObligationUnenforceable {
+            backend,
+            reason,
+            remediation,
+        } => ProcessHostError::IsolationObligationUnenforceable {
+            backend,
+            reason,
+            remediation,
+        },
+        other => ProcessHostError::IsolationObligationUnenforceable {
+            backend: String::from("strict-isolation"),
+            reason: other.to_string(),
             remediation: String::from(
-                "Assigner au moins un worktree ou répertoire temporaire dédié",
+                "Corriger les contraintes d'isolation ou repasser explicitement en mode standard",
             ),
-        });
+        },
     }
-
-    let write_roots = resolve_strict_path_variants(&spec.assigned_write_roots, backend)?;
-    let data_root_variants =
-        resolve_strict_path_variants(std::slice::from_ref(&spec.data_root), backend)?;
-    let mut non_overlappable = Vec::new();
-    non_overlappable.extend(resolve_strict_path_variants(
-        std::slice::from_ref(&spec.socket_dir),
-        backend,
-    )?);
-    non_overlappable.extend(resolve_strict_path_variants(&spec.keychain_paths, backend)?);
-    non_overlappable.extend(resolve_strict_path_variants(
-        &spec.declared_credential_paths,
-        backend,
-    )?);
-
-    for wr in &write_roots {
-        for data_path in &data_root_variants {
-            if data_path.starts_with(wr) {
-                return Err(ProcessHostError::IsolationObligationUnenforceable {
-                    backend: backend.to_owned(),
-                    reason: format!(
-                        "racine d'écriture '{}' englobe ou égale data_root '{}'",
-                        wr.display(),
-                        data_path.display()
-                    ),
-                    remediation: String::from("Séparer la racine d'écriture de data_root"),
-                });
-            }
-        }
-        for forbidden in &non_overlappable {
-            if forbidden.starts_with(wr) || wr.starts_with(forbidden) {
-                return Err(ProcessHostError::IsolationObligationUnenforceable {
-                    backend: backend.to_owned(),
-                    reason: format!(
-                        "racine d'écriture '{}' chevauche le répertoire protégé '{}'",
-                        wr.display(),
-                        forbidden.display()
-                    ),
-                    remediation: String::from(
-                        "Séparer strictement les racines d'écriture des répertoires de sockets, trousseaux et credentials",
-                    ),
-                });
-            }
-        }
-    }
-
-    let mut deny_reads = data_root_variants.clone();
-    deny_reads.extend(non_overlappable);
-    Ok(ValidatedIsolationPaths {
-        write_roots,
-        data_root_variants,
-        deny_reads,
-    })
-}
-
-fn resolve_strict_path_variants(
-    paths: &[PathBuf],
-    backend: &'static str,
-) -> Result<Vec<PathBuf>, ProcessHostError> {
-    let mut out = Vec::new();
-    for raw in paths {
-        if !raw.is_absolute() {
-            return Err(ProcessHostError::IsolationObligationUnenforceable {
-                backend: backend.to_owned(),
-                reason: format!("chemin strict non absolu : '{}'", raw.display()),
-                remediation: String::from("Fournir exclusivement des chemins absolus"),
-            });
-        }
-        let lexical = normalize_lexical(raw);
-        let canonical = canonicalize_with_existing_prefix(&lexical);
-        push_unique_path(&mut out, lexical);
-        if let Some(c) = canonical {
-            push_unique_path(&mut out, c);
-        }
-    }
-    Ok(out)
-}
-
-fn push_unique_path(list: &mut Vec<PathBuf>, p: PathBuf) {
-    if !list.contains(&p) {
-        list.push(p);
-    }
-}
-
-fn normalize_lexical(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !matches!(
-                    out.components().next_back(),
-                    None | Some(Component::RootDir | Component::ParentDir)
-                ) {
-                    out.pop();
-                }
-            }
-            _ => out.push(comp),
-        }
-    }
-    out
-}
-
-fn canonicalize_with_existing_prefix(path: &Path) -> Option<PathBuf> {
-    let mut suffix = Vec::new();
-    let mut cursor = path;
-    loop {
-        if let Ok(canon) = fs::canonicalize(cursor) {
-            let mut full = canon;
-            for part in suffix.into_iter().rev() {
-                full.push(part);
-            }
-            return Some(full);
-        }
-        let name = cursor.file_name()?;
-        suffix.push(name.to_os_string());
-        cursor = cursor.parent()?;
-    }
-}
-
-fn escape_sbpl_path(path: &Path, backend: &'static str) -> Result<String, ProcessHostError> {
-    let s = path
-        .to_str()
-        .ok_or_else(|| ProcessHostError::IsolationObligationUnenforceable {
-            backend: backend.to_owned(),
-            reason: String::from("chemin non UTF-8 invalide pour profil Seatbelt"),
-            remediation: String::from("Utiliser des chemins UTF-8 valides"),
-        })?;
-    if s.contains(['\0', '\n', '\r']) {
-        return Err(ProcessHostError::IsolationObligationUnenforceable {
-            backend: backend.to_owned(),
-            reason: format!("caractère de contrôle interdit dans le chemin '{s}'"),
-            remediation: String::from("Nettoyer les caractères de contrôle des chemins"),
-        });
-    }
-    Ok(s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use unleash_testkit::local_test_dir;
 
     struct FakeProbe {
@@ -971,7 +564,7 @@ mod tests {
     }
 
     #[test]
-    fn linux_bwrap_plan_includes_unshare_net_clearenv_and_binds() {
+    fn linux_bwrap_plan_includes_unshare_net_clearenv_seccomp_and_binds() {
         let dir = local_test_dir("iso-bwrap").unwrap();
         let work = dir.path().join("work");
         let data = dir.path().join("data");
@@ -992,11 +585,14 @@ mod tests {
             extra_loopback_control_ports: vec![],
             profile_output_dir: prof,
         };
-        let plan = build_linux_bwrap_plan("/bin/echo", &["hello".into()], &BTreeMap::new(), &spec)
-            .unwrap();
+        let plan =
+            build_linux_bwrap_plan("/bin/echo", &["hello".into()], &BTreeMap::new(), &spec)
+                .unwrap();
         assert!(plan.bwrap_args.contains(&"--unshare-all".to_owned()));
+        assert!(plan.bwrap_args.contains(&"--unshare-net".to_owned()));
         assert!(plan.bwrap_args.contains(&"--clearenv".to_owned()));
         assert!(plan.bwrap_args.contains(&"--ro-bind".to_owned()));
+        assert!(!plan.seccomp_filter.bpf_instructions.is_empty());
     }
 
     #[test]
@@ -1112,12 +708,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(linux_ok.backend_name, "linux-bubblewrap");
-        let mut with_proxy = spec.clone();
-        with_proxy.egress_proxy_addr = Some("127.0.0.1:18080".parse().unwrap());
-        assert!(matches!(
-            build_linux_bwrap_plan("/bin/echo", &[], &BTreeMap::new(), &with_proxy),
-            Err(ProcessHostError::IsolationObligationUnenforceable { .. })
-        ));
+
         let mac_ok = prepare_macos_seatbelt_launch(
             "/bin/echo",
             &["hi".into()],
@@ -1154,6 +745,68 @@ mod tests {
         assert!(matches!(
             prepare_macos_seatbelt_launch("/bin/echo", &[], BTreeMap::new(), &spec, &unenf_probe),
             Err(ProcessHostError::IsolationObligationUnenforceable { .. })
+        ));
+    }
+
+    #[test]
+    fn linux_bwrap_plan_accepts_bounded_proxy_and_rejects_invalid_specs() {
+        let dir = local_test_dir("iso-prx").unwrap();
+        let work = dir.path().join("work");
+        let data = dir.path().join("data");
+        let sock = dir.path().join("sock");
+        let prof = dir.path().join("prof");
+        for p in [&work, &data, &sock] {
+            fs::create_dir_all(p).unwrap();
+        }
+
+        let spec = StrictIsolationSpec {
+            profile_kind: IsolationProfileKind::WorkspaceCommand,
+            assigned_write_roots: vec![work],
+            data_root: data,
+            socket_dir: sock,
+            keychain_paths: vec![],
+            declared_credential_paths: vec![],
+            egress_proxy_addr: Some("127.0.0.1:18080".parse().unwrap()),
+            extra_loopback_control_ports: vec![],
+            profile_output_dir: prof,
+        };
+
+        let mut browser_spec = spec.clone();
+        browser_spec.profile_kind = IsolationProfileKind::BrowserEngine;
+        browser_spec.extra_loopback_control_ports = vec![9222, 9515];
+        let proxy_plan =
+            build_linux_bwrap_plan("/bin/echo", &[], &BTreeMap::new(), &browser_spec).unwrap();
+        assert!(proxy_plan.bwrap_args.contains(&"--unshare-net".to_owned()));
+        assert!(proxy_plan.egress_bridge.is_some());
+        assert_eq!(
+            proxy_plan.allowed_loopback_control_ports,
+            vec![9222, 9515]
+        );
+
+        let mut invalid_proxy = spec;
+        invalid_proxy.egress_proxy_addr = Some("10.0.0.1:8080".parse().unwrap());
+        assert!(matches!(
+            build_linux_bwrap_plan("/bin/echo", &[], &BTreeMap::new(), &invalid_proxy),
+            Err(ProcessHostError::IsolationObligationUnenforceable { .. })
+        ));
+    }
+
+    #[test]
+    fn os_isolation_backend_probe_rejects_missing_paths_without_false_positive() {
+        let missing = OsIsolationBackendProbe::with_paths(
+            PathBuf::from("/nonexistent/sandbox-exec"),
+            PathBuf::from("/nonexistent/bwrap"),
+        );
+        assert!(matches!(
+            missing.probe_macos_seatbelt(
+                missing.macos_sandbox_exec_path(),
+                Path::new("/nonexistent/profile.sb")
+            ),
+            SandboxProbeOutcome::MissingBackend { .. }
+        ));
+        assert!(matches!(
+            missing.probe_linux_bwrap(missing.linux_bwrap_path()),
+            SandboxProbeOutcome::MissingBackend { .. }
         ));
     }
 }

@@ -1638,6 +1638,77 @@ fn t_f017_005_host_binary_presence_does_not_prove_enforced_isolation() {
 }
 
 #[tokio::test]
+async fn t_f017_005_qualified_host_isolation_probe_combines_real_preflight_and_bound_proxy() {
+    use unleash_domain::LeaseId;
+    use unleash_platform::egress::{EgressPolicy, EgressProxy};
+    use unleash_platform::isolation::{
+        HostIsolationOs, IsolationPreflightPort, StrictIsolationError, probe_host_isolation,
+    };
+
+    struct ScriptedPreflight(HostIsolationOs, Result<String, StrictIsolationError>);
+    impl IsolationPreflightPort for ScriptedPreflight {
+        fn target_os(&self) -> HostIsolationOs {
+            self.0
+        }
+        fn preflight_macos_seatbelt(
+            &self,
+            _: &std::path::Path,
+        ) -> Result<String, StrictIsolationError> {
+            self.1.clone()
+        }
+        fn preflight_linux_bwrap(
+            &self,
+            _: &std::path::Path,
+        ) -> Result<String, StrictIsolationError> {
+            self.1.clone()
+        }
+    }
+
+    let policy = EgressPolicy::from_urls(&["https://api.example.com"]).unwrap();
+    let proxy = EgressProxy::start(
+        unleash_domain::RunId::from_u128(1705),
+        LeaseId::from_u128(1705),
+        ModelPolicy::Forbidden,
+        policy,
+    )
+    .await
+    .unwrap();
+
+    // 1. Double positif (prévol OS OK + proxy lié) -> 5 capacités attestées
+    let ok_probe = HostIsolationProbe::with_egress_proxy_and_preflight(
+        proxy.binding_proof(),
+        Arc::new(ScriptedPreflight(
+            HostIsolationOs::MacOs,
+            Ok(String::from("macos-seatbelt-sbpl-v1")),
+        )),
+    );
+    assert_eq!(
+        verify_isolation_requirements(&IsolationRequirements::strict_default(), &ok_probe).unwrap(),
+        "macos-seatbelt"
+    );
+
+    // 2. Prévol OS réel -> cohérent avec probe_host_isolation() (jamais de faux positif)
+    let real_probe = HostIsolationProbe::with_egress_proxy(&proxy);
+    match (
+        probe_host_isolation(),
+        verify_isolation_requirements(&IsolationRequirements::strict_default(), &real_probe),
+    ) {
+        (Ok(report), Ok(backend)) => assert_eq!(backend, report.backend_name),
+        (Err(_), Err(_)) => {}
+        (os_res, broker_res) => panic!("incohérence OS ({os_res:?}) vs broker ({broker_res:?})"),
+    }
+
+    // 3. Révocation du proxy -> refus immédiat même avec prévol OK
+    proxy.revoke();
+    assert!(matches!(
+        verify_isolation_requirements(&IsolationRequirements::strict_default(), &ok_probe),
+        Err(ActionBrokerError::IsolationObligationUnenforceable { .. })
+    ));
+
+    proxy.shutdown().await;
+}
+
+#[tokio::test]
 async fn t_f017_010_executor_observation_uses_the_committed_dispatch_identity() {
     let f = Fixture::new();
     let intent = f.intent();
