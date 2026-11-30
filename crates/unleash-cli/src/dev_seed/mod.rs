@@ -7,10 +7,16 @@
 //! `StopDaemon`. Il n'ouvre jamais la base et ne décide de rien : chaque refus vient du daemon.
 //!
 //! ## Sécurités
-//! - Une racine non vide sans marqueur est refusée sans rien lancer ; `--reset` ne vide qu'une
-//!   racine marquée par l'outil ou déjà base Unleash, jamais un répertoire étranger.
-//! - La base utilisateur par défaut de la plateforme n'est jamais une cible.
-//! - Un rejeu rend les reçus enregistrés des mêmes `command_id`, sans effet.
+//! - La décision sur une racine se prend sans effet : chemin relatif ou non canonique, dossier
+//!   de conception, racine d'un dépôt, emplacements de la plateforme et base d'un autre plan
+//!   sont refusés avant qu'aucun fichier soit créé ; `--reset` ne vide qu'une racine marquée par
+//!   l'outil ou déjà base Unleash, jamais un répertoire étranger.
+//! - Un daemon en cours sur le répertoire de rendez-vous visé écarte toute destruction et tout
+//!   amorçage : l'outil refuse sans rien toucher et ne le tue pas.
+//! - Le daemon éphémère appartient à la CLI : erreur, panique ou signal reçu par la seule CLI,
+//!   il est arrêté ou tué avant que le processus sorte.
+//! - Un rejeu rend les reçus enregistrés des mêmes `command_id`, sans effet ; une base posée par
+//!   un autre plan est refusée plutôt que rejouée en silence.
 //!
 //! ## Jalons du contrat
 //! Le daemon de cette révision n'expose aucune publication de workflow : le jeu ne comporte donc
@@ -22,6 +28,7 @@ mod fixture;
 mod guard;
 mod plan;
 mod root;
+mod signals;
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -109,6 +116,10 @@ pub enum DevSeedError {
     #[error("Erreur client IPC : {0}")]
     Client(#[from] ClientError),
 
+    /// Signal reçu par la seule CLI : le daemon possédé a été arrêté avant de sortir.
+    #[error("Amorçage interrompu par {0} ; le daemon possédé a été arrêté avant de sortir")]
+    Interrupted(&'static str),
+
     /// Chemin ou fichier refusé par la plateforme locale.
     #[error(transparent)]
     Platform(#[from] PlatformError),
@@ -134,21 +145,29 @@ impl DevSeedError {
 /// Amorce la racine désignée et rend le compte rendu de l'opération.
 ///
 /// # Errors
-/// Racine refusée, daemon en cours sur le rendez-vous visé, dépôt de fixture impossible, daemon
-/// éphémère non mis en service ou mal arrêté, commande refusée par le daemon, ou lecture publique
-/// interrompue.
+/// Racine refusée, daemon en cours sur le rendez-vous visé, signal reçu par la CLI, dépôt de
+/// fixture impossible, daemon éphémère non mis en service ou mal arrêté, commande refusée par le
+/// daemon, ou lecture publique interrompue.
 pub async fn run(args: &DevSeedArgs, timeout: Duration) -> Result<Value, CliError> {
-    let root = prepare(args).await?;
+    // Les signaux reçus par la seule CLI sont pris en compte avant tout lancement.
+    let mut interrupts = signals::Interrupts::install()?;
+    let root = tokio::select! {
+        result = prepare(args) => result?,
+        signal = interrupts.reason() => return Err(DevSeedError::Interrupted(signal).into()),
+    };
     let daemon_bin = args
         .daemon_bin
         .clone()
         .map_or_else(daemon::sibling_daemon, Ok)?;
-    // Le daemon précède la fixture locale : tout ce qui suit se fait avec lui.
+    // Le daemon précède la fixture locale : tout ce qui suit se fait avec lui, et tout chemin
+    // de sortie l'arrête — erreur, signal, panique.
     let mut session =
         daemon::SeedDaemon::start(&daemon_bin, &root, args.rendezvous_dir.as_deref(), timeout)
             .await?;
-    // Le daemon est arrêté quel que soit le résultat, avant d'être rapporté.
-    let seeded = seed(&mut session, &root).await;
+    let seeded = tokio::select! {
+        result = seed(&mut session, &root) => result,
+        signal = interrupts.reason() => Err(DevSeedError::Interrupted(signal)),
+    };
     let stopped = session.stop(timeout).await;
     let seeded = seeded?;
     stopped?;

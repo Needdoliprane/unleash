@@ -2,14 +2,21 @@
 //! Daemon éphémère de l'amorçage : lancé sur la racine admise, attendu, puis arrêté par
 //! l'opération publique `StopDaemon`. L'outil ne touche jamais la base : il parle au daemon.
 //!
+//! Le daemon appartient à la CLI : aucun chemin de sortie ne le lui laisse. Sur erreur comme sur
+//! signal reçu par la seule CLI (`SIGTERM`, `SIGINT`, `SIGHUP`), il est arrêté avant que le
+//! processus sorte ; sur panique ou annulation, l'enfant possédé est tué et récolté. Un `SIGKILL`
+//! ne s'intercepte pas : le daemon reste alors sur son rendez-vous, et la course suivante le
+//! refuse avant tout effet (`guard`) sans le tuer.
+//!
 //! Sans répertoire de rendez-vous explicite, le daemon prend le rendez-vous canonique de l'UID :
 //! il devient celui de l'utilisateur le temps de l'amorçage, et le verrou d'autorité refuse tout
 //! second daemon. Ce verrou ne protège pas la racine : c'est la garde (`guard`), avant toute
 //! destruction et tout amorçage, qui écarte un daemon en cours.
 
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value};
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -23,6 +30,12 @@ use unleash_protocol::{
 
 use super::{DevSeedError, next_uuid};
 
+/// Délai accordé à la récolte d'un enfant tué à la destruction de son propriétaire.
+const REAP_LIMIT: Duration = Duration::from_millis(2_000);
+
+/// Pas de la récolte.
+const REAP_POLL: Duration = Duration::from_millis(2);
+
 /// Binaire du daemon attendu à côté du binaire `unleash` courant.
 ///
 /// # Errors
@@ -33,9 +46,46 @@ pub(super) fn sibling_daemon() -> Result<PathBuf, DevSeedError> {
     Ok(executable.with_file_name(name))
 }
 
+/// Enfant possédé par la CLI : il ne lui survit pas.
+#[derive(Debug)]
+pub(super) struct OwnedChild(Child);
+
+impl OwnedChild {
+    fn running(&mut self) -> bool {
+        self.0.try_wait().ok().flatten().is_none()
+    }
+}
+
+impl Drop for OwnedChild {
+    fn drop(&mut self) {
+        if !self.running() || self.0.start_kill().is_err() {
+            return;
+        }
+        // Récolte bornée : ni processus ni zombie ne survit à son propriétaire.
+        let deadline = Instant::now() + REAP_LIMIT;
+        while self.running() && Instant::now() < deadline {
+            std::thread::sleep(REAP_POLL);
+        }
+    }
+}
+
+impl Deref for OwnedChild {
+    type Target = Child;
+
+    fn deref(&self) -> &Child {
+        &self.0
+    }
+}
+
+impl DerefMut for OwnedChild {
+    fn deref_mut(&mut self) -> &mut Child {
+        &mut self.0
+    }
+}
+
 /// Daemon éphémère et client administrateur qui lui parle.
 pub(super) struct SeedDaemon {
-    child: Child,
+    child: OwnedChild,
     /// Sortie du daemon, gardée ouverte : il ne doit jamais écrire sur un tuyau fermé.
     _stdout: BufReader<ChildStdout>,
     client: UnleashClient,
@@ -46,7 +96,7 @@ impl SeedDaemon {
     ///
     /// # Errors
     /// Binaire introuvable, répertoire de rendez-vous refusé, daemon arrêté ou pas prêt dans le
-    /// délai, ou connexion IPC refusée. Un daemon lancé sans être rejoint est tué.
+    /// délai, ou connexion IPC refusée. Un daemon lancé sans être rejoint est tué et récolté.
     pub(super) async fn start(
         daemon_bin: &Path,
         data_root: &Path,
@@ -70,13 +120,14 @@ impl SeedDaemon {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
+            .process_group(0)
             .kill_on_drop(true);
         if let Some(dir) = rendezvous_dir {
             command.arg("--rendezvous-dir").arg(dir);
         }
-        let mut child = command.spawn().map_err(|error| {
+        let mut child = OwnedChild(command.spawn().map_err(|error| {
             DevSeedError::Daemon(format!("lancement de {} : {error}", daemon_bin.display()))
-        })?;
+        })?);
         let stdout = child
             .stdout
             .take()
@@ -143,12 +194,12 @@ impl SeedDaemon {
         Ok(response.result)
     }
 
-    /// Arrête le daemon par `StopDaemon` et attend sa sortie ; il est tué s'il ne rend pas la
-    /// main dans le délai.
+    /// Arrête le daemon par `StopDaemon` et attend sa sortie ; il est tué et récolté s'il ne
+    /// rend pas la main dans le délai.
     ///
     /// # Errors
     /// Arrêt refusé, daemon qui ne rend pas la main, ou sortie en échec.
-    pub(super) async fn stop(mut self, timeout: Duration) -> Result<(), DevSeedError> {
+    pub(super) async fn stop(&mut self, timeout: Duration) -> Result<(), DevSeedError> {
         // Une connexion fermée par un refus de commande ne doit pas priver le daemon de son arrêt.
         let reconnected = self.client.reconnect().await.map(drop);
         let stopped = match reconnected {
@@ -217,4 +268,32 @@ fn ready_socket(line: &str) -> Result<PathBuf, DevSeedError> {
         .and_then(Value::as_str)
         .map(PathBuf::from)
         .ok_or_else(|| DevSeedError::Daemon(String::from("ligne ready sans socket_path")))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::Stdio;
+
+    use tokio::io::AsyncReadExt;
+
+    use super::*;
+
+    // ADR-23 — L'enfant possédé ne survit pas à son propriétaire : il est tué à sa destruction.
+    #[tokio::test]
+    async fn owned_child_does_not_outlive_its_owner() {
+        let child = Command::new("sleep")
+            .arg("60")
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("lancement de sleep");
+        let mut owned = OwnedChild(child);
+        let mut stdout = owned.stdout.take().expect("stdout de sleep");
+        drop(owned);
+        let mut byte = [0u8; 1];
+        let read = tokio::time::timeout(REAP_LIMIT, stdout.read(&mut byte)).await;
+        assert!(
+            matches!(read, Ok(Ok(0))),
+            "le processus a survécu à son propriétaire : {read:?}"
+        );
+    }
 }
