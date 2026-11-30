@@ -805,11 +805,16 @@ fn t_f012_002_versions_receipts_exact_resolution_and_immutability() {
         .insert("model".to_owned(), json!("other"));
     assert!(store.commit_command(different).is_err());
     assert_eq!(counts(&store), (2, 2, 2, 2));
-    store.execute_in_writer_tx(WriteCriticality::Critical,|tx,_| {
-        assert!(tx.execute("UPDATE provider_profiles SET provider_id='replacement'",[]).is_err());
-        assert!(tx.execute("DELETE FROM provider_profiles",[]).is_err());
-        Ok(())
-    }).unwrap();
+    store
+        .execute_in_writer_tx(WriteCriticality::Critical, |tx, _| {
+            assert!(
+                tx.execute("UPDATE provider_profiles SET provider_id='replacement'", [])
+                    .is_err()
+            );
+            assert!(tx.execute("DELETE FROM provider_profiles", []).is_err());
+            Ok(())
+        })
+        .unwrap();
 }
 
 #[test]

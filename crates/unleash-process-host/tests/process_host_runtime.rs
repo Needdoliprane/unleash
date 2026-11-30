@@ -511,7 +511,10 @@ struct StrictProbeConfig {
 fn probe_args(key: &str, path: &Path) -> Vec<String> {
     fixture_args(
         "fixture_strict_sandbox_probe_entrypoint",
-        &[("role", "strict_sandbox_probe"), (key, path.to_str().unwrap())],
+        &[
+            ("role", "strict_sandbox_probe"),
+            (key, path.to_str().unwrap()),
+        ],
     )
 }
 
