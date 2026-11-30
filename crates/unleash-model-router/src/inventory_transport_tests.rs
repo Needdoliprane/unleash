@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use std::error::Error;
 use std::io;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
@@ -271,6 +272,8 @@ enum Response {
 struct Fixture {
     port: u16,
     task: Option<JoinHandle<io::Result<Capture>>>,
+    // Diagnostic only: an aborted task would otherwise hide why it stopped.
+    outcome: Arc<Mutex<Option<String>>>,
 }
 
 impl Drop for Fixture {
@@ -302,73 +305,39 @@ impl Fixture {
     ) -> io::Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
+        let outcome = Arc::new(Mutex::new(None));
+        let recorded = Arc::clone(&outcome);
         let task = tokio::spawn(async move {
-            let (mut socket, _) =
-                tokio::time::timeout(Duration::from_secs(2), listener.accept()).await??;
-            if dispatches.load(Ordering::SeqCst) != 1 {
-                return Err(io::Error::other(
-                    "socket reached before unique broker dispatch",
-                ));
-            }
-            let mut request = Vec::new();
-            loop {
-                let byte = tokio::time::timeout(Duration::from_secs(2), socket.read_u8()).await??;
-                request.push(byte);
-                if request.ends_with(b"\r\n\r\n") {
-                    break;
-                }
-                if request.len() > 8192 {
-                    return Err(io::Error::other("fixture request header exceeded bound"));
-                }
-            }
-            let response = match response {
-                Response::Bytes(bytes) => Some(bytes),
-                Response::DelayedBytes(bytes, delay) => {
-                    tokio::time::sleep(delay).await;
-                    Some(bytes)
-                }
-                Response::HoldUntilClosed => None,
+            let result =
+                serve(listener, dispatches, response, allow_response_reset, close_signal).await;
+            // A failing fixture used to vanish at `Drop`. Record its last
+            // outcome so a failing test can tell it from a product refusal.
+            let note = match &result {
+                Ok(_) => "finished".to_owned(),
+                Err(error) => format!("failed: {error}"),
             };
-            let response_sent = if let Some(response) = response {
-                socket.write_all(&response).await?;
-                socket.shutdown().await?;
-                true
-            } else {
-                false
-            };
-            let mut remaining = Vec::new();
-            let closed = tokio::time::timeout(
-                Duration::from_secs(2),
-                socket.take(8192).read_to_end(&mut remaining),
-            )
-            .await?;
-            // A client rejecting an oversized unread response may reset TCP.
-            // This only collects its already received request bytes; it is not
-            // a successful product observation or permission to drain/retry.
-            if let Err(error) = closed
-                && !(error.kind() == io::ErrorKind::ConnectionReset
-                    && allow_response_reset
-                    && response_sent)
-            {
-                return Err(error);
+            if let Ok(mut slot) = recorded.lock() {
+                *slot = Some(note);
             }
-            request.extend(remaining);
-            if let Some(signal) = close_signal {
-                signal.notify_one();
-            }
-            let extra_connection =
-                tokio::time::timeout(Duration::from_millis(30), listener.accept())
-                    .await
-                    .is_ok();
-            Ok(Capture {
-                request,
-                extra_connection,
-            })
+            result
         });
         Ok(Self {
             port,
             task: Some(task),
+            outcome,
         })
+    }
+
+    /// Last known outcome of the fixture task. Diagnostic for failure
+    /// messages only; it is never an assertion input.
+    fn report(&self) -> String {
+        let note = self
+            .outcome
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
+            .unwrap_or_else(|| "still running or aborted".to_owned());
+        format!("fixture on port {}: {note}", self.port)
     }
 
     async fn capture(&mut self) -> Result<Capture, Box<dyn Error>> {
@@ -378,6 +347,74 @@ impl Fixture {
             .ok_or("fixture already consumed")?
             .await??)
     }
+}
+
+async fn serve(
+    listener: TcpListener,
+    dispatches: Arc<AtomicUsize>,
+    response: Response,
+    allow_response_reset: bool,
+    close_signal: Option<Arc<tokio::sync::Notify>>,
+) -> io::Result<Capture> {
+    let (mut socket, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept()).await??;
+    if dispatches.load(Ordering::SeqCst) != 1 {
+        return Err(io::Error::other(
+            "socket reached before unique broker dispatch",
+        ));
+    }
+    let mut request = Vec::new();
+    loop {
+        let byte = tokio::time::timeout(Duration::from_secs(2), socket.read_u8()).await??;
+        request.push(byte);
+        if request.ends_with(b"\r\n\r\n") {
+            break;
+        }
+        if request.len() > 8192 {
+            return Err(io::Error::other("fixture request header exceeded bound"));
+        }
+    }
+    let response = match response {
+        Response::Bytes(bytes) => Some(bytes),
+        Response::DelayedBytes(bytes, delay) => {
+            tokio::time::sleep(delay).await;
+            Some(bytes)
+        }
+        Response::HoldUntilClosed => None,
+    };
+    let response_sent = if let Some(response) = response {
+        socket.write_all(&response).await?;
+        socket.shutdown().await?;
+        true
+    } else {
+        false
+    };
+    let mut remaining = Vec::new();
+    let closed = tokio::time::timeout(
+        Duration::from_secs(2),
+        socket.take(8192).read_to_end(&mut remaining),
+    )
+    .await?;
+    // A client rejecting an oversized unread response may reset TCP.
+    // This only collects its already received request bytes; it is not
+    // a successful product observation or permission to drain/retry.
+    if let Err(error) = closed
+        && !(error.kind() == io::ErrorKind::ConnectionReset
+            && allow_response_reset
+            && response_sent)
+    {
+        return Err(error);
+    }
+    request.extend(remaining);
+    if let Some(signal) = close_signal {
+        signal.notify_one();
+    }
+    let extra_connection = tokio::time::timeout(Duration::from_millis(30), listener.accept())
+        .await
+        .is_ok();
+    Ok(Capture {
+        request,
+        extra_connection,
+    })
 }
 
 fn http(status: &str, headers: &str, body: &[u8]) -> Vec<u8> {
@@ -604,7 +641,7 @@ mod chat_tests {
     async fn exchange(
         body: &str,
         observer: &Observer,
-    ) -> Result<(OllamaChatExecution, ActionState), Box<dyn Error>> {
+    ) -> Result<(OllamaChatExecution, ActionState, String), Box<dyn Error>> {
         let harness = Harness::with_authority(authority_for(
             EffectsClass::ModelDispatch,
             OLLAMA_CHAT_VERB,
@@ -657,29 +694,53 @@ mod chat_tests {
         )
         .await?;
         harness.assert_one_dispatch_no_secret();
-        let capture = fixture.capture().await?;
-        assert!(!capture.extra_connection);
+        let state = harness
+            .broker
+            .action_state(action)
+            .ok_or("broker action missing")?;
+        // Closed product enums only: the report carries no provider bytes.
+        let observations = observer
+            .observations
+            .lock()
+            .map_err(|_| "observation lock")?
+            .len();
+        let report = format!(
+            "chat execution: receipt={:?} result={} state={state:?}; observer observations={observations}; broker dispatches={}; {}",
+            execution.receipt,
+            execution.result.is_some(),
+            harness.dispatches.load(Ordering::SeqCst),
+            fixture.report()
+        );
+        let capture = fixture
+            .capture()
+            .await
+            .map_err(|error| format!("{error}; {report}"))?;
+        assert!(
+            !capture.extra_connection,
+            "fixture accepted a second connection; {report}"
+        );
         let request = std::str::from_utf8(&capture.request)?;
         let (headers, payload) = request
             .split_once("\r\n\r\n")
             .ok_or("request boundary missing")?;
-        assert!(headers.starts_with("POST /api/chat HTTP/1.1\r\n"));
-        assert!(headers.contains("Accept: application/x-ndjson\r\n"));
-        assert_eq!(payload.as_bytes(), expected.as_slice());
+        assert!(
+            headers.starts_with("POST /api/chat HTTP/1.1\r\n"),
+            "chat request line absent; {report}"
+        );
+        assert!(
+            headers.contains("Accept: application/x-ndjson\r\n"),
+            "chat accept header absent; {report}"
+        );
+        assert_eq!(payload.as_bytes(), expected.as_slice(), "{report}");
         if let Some(result) = &execution.result {
-            assert_eq!(result.observation.request_digest, digest);
+            assert_eq!(result.observation.request_digest, digest, "{report}");
             assert_eq!(
                 result.observation.response_digest,
-                Sha256Digest::from_bytes(body.as_bytes())
+                Sha256Digest::from_bytes(body.as_bytes()),
+                "{report}"
             );
         }
-        Ok((
-            execution,
-            harness
-                .broker
-                .action_state(action)
-                .ok_or("broker action missing")?,
-        ))
+        Ok((execution, state, report))
     }
 
     #[cfg(target_os = "macos")]
@@ -689,10 +750,14 @@ mod chat_tests {
             adopted: true,
             observations: Mutex::new(Vec::new()),
         };
-        let (execution, state) = exchange(&format!("{PROGRESS}{END}"), &observer).await?;
-        assert_eq!(state, ActionState::ObservedSuccess);
-        let receipt = execution.receipt?;
-        let result = execution.result.ok_or("observed result unavailable")?;
+        let (execution, state, report) = exchange(&format!("{PROGRESS}{END}"), &observer).await?;
+        assert_eq!(state, ActionState::ObservedSuccess, "{report}");
+        let receipt = execution
+            .receipt
+            .map_err(|error| format!("{error}; {report}"))?;
+        let result = execution
+            .result
+            .ok_or_else(|| format!("observed result unavailable; {report}"))?;
         assert_eq!(receipt.dispatch_id, result.observation.dispatch_id);
         assert_eq!(
             receipt.output_digest,
@@ -796,9 +861,9 @@ mod chat_tests {
             adopted: true,
             observations: Mutex::new(Vec::new()),
         };
-        let (execution, state) = exchange(PROGRESS, &observer).await?;
-        assert_eq!(state, ActionState::OutcomeUnknown);
-        assert!(execution.result.is_none());
+        let (execution, state, report) = exchange(PROGRESS, &observer).await?;
+        assert_eq!(state, ActionState::OutcomeUnknown, "{report}");
+        assert!(execution.result.is_none(), "{report}");
         assert!(
             observer
                 .observations
@@ -816,9 +881,9 @@ mod chat_tests {
             adopted: false,
             observations: Mutex::new(Vec::new()),
         };
-        let (execution, state) = exchange(&format!("{PROGRESS}{END}"), &observer).await?;
-        assert_eq!(state, ActionState::OutcomeUnknown);
-        assert!(execution.result.is_none());
+        let (execution, state, report) = exchange(&format!("{PROGRESS}{END}"), &observer).await?;
+        assert_eq!(state, ActionState::OutcomeUnknown, "{report}");
+        assert!(execution.result.is_none(), "{report}");
         assert_eq!(
             observer
                 .observations
@@ -882,12 +947,45 @@ fn listed(execution: InventoryExecution) -> Result<OllamaInventory, Box<dyn Erro
     }
 }
 
+/// Exact issue of an execution, for failure messages. Closed product enums
+/// only: no provider bytes and no secret can appear here.
+fn describe(execution: &InventoryExecution) -> String {
+    format!(
+        "state={:?} receipt={:?} outcome={:?} observation={}",
+        execution.state,
+        execution.receipt,
+        execution.outcome,
+        execution.observation.is_some()
+    )
+}
+
+/// Everything that separates a refusal before the GET (no observation
+/// attempt, fixture never reached) from an unadopted observation (one
+/// attempt, fixture closed the channel) or a late failure.
+fn failure_report(
+    harness: &Harness,
+    observer: &ObservationProbe,
+    fixture: &Fixture,
+    execution: &InventoryExecution,
+) -> String {
+    format!(
+        "inventory execution: {}; observation attempts={}; broker dispatches={} action={:?}; {}",
+        describe(execution),
+        observer.attempts.load(Ordering::SeqCst),
+        harness.dispatches.load(Ordering::SeqCst),
+        harness.broker.action_state(ActionId::from_u128(303)),
+        fixture.report()
+    )
+}
+
 fn assert_unknown(execution: &InventoryExecution) {
-    assert_eq!(execution.state, ActionState::OutcomeUnknown);
+    let context = describe(execution);
+    assert_eq!(execution.state, ActionState::OutcomeUnknown, "{context}");
     assert!(
-        matches!(&execution.receipt, Err(ActionBrokerError::OutcomeUnknown { action_id, .. }) if *action_id == ActionId::from_u128(303))
+        matches!(&execution.receipt, Err(ActionBrokerError::OutcomeUnknown { action_id, .. }) if *action_id == ActionId::from_u128(303)),
+        "{context}"
     );
-    assert!(execution.observation.is_none());
+    assert!(execution.observation.is_none(), "{context}");
 }
 
 struct ObservationProbe {
@@ -939,6 +1037,51 @@ impl InventoryObservationPort for ObservationProbe {
             Ok(())
         })
     }
+}
+
+// Support of T-F012-015 / REQ-MODEL-015 failure messages: a failing owned-peer
+// test must be able to tell a fixture still serving, one that finished and one
+// that failed, instead of losing the outcome at `Drop`.
+#[tokio::test]
+async fn fixture_report_names_the_last_outcome_of_the_fixture_task() -> TestResult {
+    let harness = Harness::new();
+    let mut fixture = Fixture::new(
+        json_response(br#"{"models":[]}"#),
+        Arc::clone(&harness.dispatches),
+    )
+    .await?;
+    assert!(
+        fixture.report().contains("still running"),
+        "{}",
+        fixture.report()
+    );
+    let inventory = listed(harness.run(request(fixture.port, 1000, 128)?).await?)?;
+    assert!(inventory.models.is_empty());
+    fixture.capture().await?;
+    assert!(
+        fixture.report().ends_with("finished"),
+        "{}",
+        fixture.report()
+    );
+
+    // No broker dispatch recorded: the fixture refuses the socket itself.
+    let dispatches = Arc::new(AtomicUsize::new(0));
+    let mut refused = Fixture::new(
+        json_response(br#"{"models":[]}"#),
+        Arc::clone(&dispatches),
+    )
+    .await?;
+    let _client = tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, refused.port))
+        .await?;
+    assert!(refused.capture().await.is_err());
+    assert!(
+        refused
+            .report()
+            .contains("failed: socket reached before unique broker dispatch"),
+        "{}",
+        refused.report()
+    );
+    Ok(())
 }
 
 #[tokio::test]
@@ -1286,7 +1429,12 @@ async fn t_f012_015_owned_inventory_waits_for_accept_before_http() -> TestResult
     let execution = harness.run_observed(request, observer.clone()).await?;
 
     assert_unknown(&execution);
-    assert_eq!(observer.attempts.load(Ordering::SeqCst), 0);
+    let context = format!(
+        "{}; observation attempts={}",
+        describe(&execution),
+        observer.attempts.load(Ordering::SeqCst)
+    );
+    assert_eq!(observer.attempts.load(Ordering::SeqCst), 0, "{context}");
     harness.assert_one_dispatch_no_secret();
     let (mut client, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept()).await??;
     let bytes = tokio::time::timeout(Duration::from_secs(2), client.read(&mut [0_u8; 1])).await??;
@@ -1329,9 +1477,19 @@ async fn t_f012_015_owned_inventory_gets_only_from_verified_peer() -> TestResult
     .with_owned_peer(OwnedLoopbackPeer::new(peer, process)?)?;
     observer.acknowledge.notify_one();
     let execution = harness.run_observed(request, observer.clone()).await?;
-    assert!(execution.observation.is_some());
+    assert!(
+        execution.observation.is_some(),
+        "{}",
+        failure_report(&harness, &observer, &fixture, &execution)
+    );
     assert!(listed(execution)?.models.is_empty());
-    assert_eq!(observer.attempts.load(Ordering::SeqCst), 1);
+    let attempts = observer.attempts.load(Ordering::SeqCst);
+    assert_eq!(
+        attempts,
+        1,
+        "observation attempts after a listed inventory: {attempts}; {}",
+        fixture.report()
+    );
     harness.assert_one_dispatch_no_secret();
     assert_get_only(&fixture.capture().await?, fixture.port)
 }
@@ -1358,16 +1516,25 @@ async fn t_f012_015_owned_inventory_refuses_changed_identity_without_connecting(
     let observer = Arc::new(ObservationProbe::new(false));
     let execution = harness.run_observed(request, observer.clone()).await?;
     assert_unknown(&execution);
-    assert!(matches!(
-        execution.outcome,
-        InventoryOutcome::Failed(InventoryError::OwnershipUnavailable)
-    ));
-    assert_eq!(observer.attempts.load(Ordering::SeqCst), 0);
+    let context = format!(
+        "{}; observation attempts={}",
+        describe(&execution),
+        observer.attempts.load(Ordering::SeqCst)
+    );
+    assert!(
+        matches!(
+            execution.outcome,
+            InventoryOutcome::Failed(InventoryError::OwnershipUnavailable)
+        ),
+        "{context}"
+    );
+    assert_eq!(observer.attempts.load(Ordering::SeqCst), 0, "{context}");
     harness.assert_one_dispatch_no_secret();
     assert!(
         tokio::time::timeout(Duration::from_millis(50), listener.accept())
             .await
-            .is_err()
+            .is_err(),
+        "a refused owned inventory connected to its listener; {context}"
     );
     Ok(())
 }
