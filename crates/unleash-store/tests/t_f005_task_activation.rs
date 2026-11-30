@@ -1122,11 +1122,13 @@ fn queue_published_entry_task(
     let profile = configured_entry_task_profile(fixture, caller);
     // REQ-MODEL-002 : le bundle est matérielisé depuis la politique de rôle épinglée. Ses
     // plafonds nuls rendent l'inventaire d'effets de l'affectation attestable (REQ-AGENT-005).
-    let policy = fixture.publish_role_policy(caller, &profile, zero_call_limits(), 0x5130);
+    let policy = fixture.publish_role_policy(caller, &profile, &zero_call_limits(), 0x5130);
     let (context_plan, context) = initial_context_fixture(store, &session, &[]);
     store
         .publish_initial_context(context_plan, &context, vec![])
         .unwrap();
+    let mut assign = fixture.envelope(26, task.parse().unwrap(), Revision::new(1), "AssignTask");
+    let project = assign.project_id.unwrap();
     let bundle = json!({
         "schema_version": 1, "agent_id": agent, "session_id": session, "trigger_event_id": trigger,
         "mission_id": fixture.mission, "run_id": run, "step_id": step, "task_id": task,
@@ -1138,6 +1140,10 @@ fn queue_published_entry_task(
         "limits": policy.get("limits").unwrap(),
         "role_model_policy": policy.get("role_model_policy").unwrap(),
         "effective_model_policy": policy,
+        "model_selection_binding": {
+            "skill_ref": {"skill_id": "skill.fixture", "skill_version": 1,
+                "skill_scope": {"kind": "project", "owner_id": project}}
+        },
         "scope_id": scope, "scope_revision": 1,
         "initial_context_manifest_id": context_plan.manifest_id,
     });
@@ -1150,7 +1156,6 @@ fn queue_published_entry_task(
         effective_bundle_hash: canonical_sha256(&bundle).unwrap(),
         invocation_id: InvocationId::from_u128(0x5103),
     };
-    let mut assign = fixture.envelope(26, task.parse().unwrap(), Revision::new(1), "AssignTask");
     assign.actor_ref = Some(caller.actor_id.to_string());
     assign.payload.insert("agent_id".to_owned(), json!(agent));
     if role_level != AgentLevel::N {

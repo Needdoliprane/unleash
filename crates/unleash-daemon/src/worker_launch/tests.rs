@@ -41,7 +41,7 @@ use crate::worker_shutdown_tests::worker_admission_fixture::{
 };
 use crate::workflow_run::{
     self,
-    workflow_task::{Fixture, VERSION, initial_context_fixture, zero_call_limits},
+    workflow_task::{Fixture, initial_context_fixture, zero_call_limits},
 };
 use crate::workflow_validation_catalogue::{local_contract_rules, matches_local_contract_profile};
 
@@ -1205,11 +1205,13 @@ fn publish_skill_task_bundle(fixture: &Fixture, caller: &CallerAuthority) -> Com
     let profile = configure_skill_task_profile(fixture, caller);
     // REQ-MODEL-002 : le bundle est matérielisé depuis la politique de rôle épinglée. Ses
     // plafonds nuls rendent l'inventaire d'effets de l'affectation attestable (REQ-AGENT-005).
-    let policy = fixture.publish_role_policy(caller, &profile, zero_call_limits(), 0x5130);
+    let policy = fixture.publish_role_policy(caller, &profile, &zero_call_limits(), 0x5130);
     let (context_plan, context) = initial_context_fixture(store, &session, &[]);
     store
         .publish_initial_context(context_plan, &context, vec![])
         .unwrap();
+    let mut assign = fixture.envelope(26, task_id, Revision::new(1), "AssignTask");
+    let project = assign.project_id.unwrap();
     let bundle = json!({
         "schema_version": 1, "agent_id": agent, "session_id": session, "trigger_event_id": trigger,
         "mission_id": fixture.mission, "run_id": run, "step_id": step, "task_id": task_id,
@@ -1221,6 +1223,10 @@ fn publish_skill_task_bundle(fixture: &Fixture, caller: &CallerAuthority) -> Com
         "limits": policy.get("limits").unwrap(),
         "role_model_policy": policy.get("role_model_policy").unwrap(),
         "effective_model_policy": policy,
+        "model_selection_binding": {
+            "skill_ref": {"skill_id": "skill.fixture", "skill_version": 1,
+                "skill_scope": {"kind": "project", "owner_id": project}}
+        },
         "scope_id": scope, "scope_revision": 1, "initial_context_manifest_id": context_plan.manifest_id,
     });
     let preparation = PreparedTaskAssignment {
@@ -1232,7 +1238,6 @@ fn publish_skill_task_bundle(fixture: &Fixture, caller: &CallerAuthority) -> Com
         effective_bundle_hash: canonical_sha256(&bundle).unwrap(),
         invocation_id: InvocationId::from_u128(0x5103),
     };
-    let mut assign = fixture.envelope(26, task_id, Revision::new(1), "AssignTask");
     assign.payload.insert("agent_id".to_owned(), json!(agent));
     store
         .publish_effective_task_bundle(assign.clone(), caller.clone(), preparation, &bundle)
@@ -1336,8 +1341,8 @@ fn register_later_task_definition(fixture: &Fixture, definition_hash: Sha256Dige
     v2.as_object_mut()
         .unwrap()
         .insert("version".into(), json!(2));
-    *v2.pointer_mut("/body/steps/0/inputs/base_snapshot")
-        .unwrap() = json!("fixture-snapshot-v2");
+    // La fixture engage une définition réduite à sa tâche d'entrée : `body` est la tâche.
+    *v2.pointer_mut("/body/inputs/base_snapshot").unwrap() = json!("fixture-snapshot-v2");
     let bytes = canonicalize_to_vec(&v2).unwrap();
     let version = "fixture.prepared-workflow:v2";
     fixture.retain_object(&bytes, "workflow_version", version, "content_hash");

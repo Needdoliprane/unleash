@@ -400,7 +400,7 @@ impl Fixture {
         &self,
         caller: &CallerAuthority,
         profile: &ConfiguredProviderProfile,
-        limits: Value,
+        limits: &Value,
         command: u128,
     ) -> Value {
         let policy = json!({
@@ -449,10 +449,14 @@ impl Fixture {
             .configure_execution_pool(ExecutionPoolParams::default())
             .unwrap();
         let pool = store.global_execution_pool_id().unwrap();
-        let evidence = store
+        let attested = store
             .observe_invocation_admission_eligibility(invocation)
-            .unwrap()
-            .expect("the pinned assignment of the fixture carries an attested effect inventory");
+            .unwrap();
+        assert!(
+            attested.is_some(),
+            "the pinned assignment of the fixture carries an attested effect inventory"
+        );
+        let evidence = attested.unwrap();
         let unit = AdmissionUnit::Invocation(invocation);
         let snapshot = store.execution_admission_snapshot(pool).unwrap();
         let candidate = snapshot
@@ -472,10 +476,15 @@ impl Fixture {
                 })
             })
             .unwrap();
-        let AdmissionOutcome::Admitted(commit) = admitted else {
-            panic!("expected a committed invocation admission");
+        let admission = match admitted {
+            AdmissionOutcome::Admitted(commit) => Some(*commit),
+            AdmissionOutcome::Unchanged => None,
         };
-        *commit
+        assert!(
+            admission.is_some(),
+            "expected a committed invocation admission"
+        );
+        admission.unwrap()
     }
 
     fn publish_model_fixture(&self, caller: &CallerAuthority) {
