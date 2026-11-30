@@ -50,7 +50,7 @@ fn build_skill_doc(
     version: u32,
     project: ProjectId,
     principal: &str,
-    rules: Vec<Value>,
+    rules: &[Value],
 ) -> Value {
     json!({
         "schema_version": "unleash.skill.v1",
@@ -210,7 +210,7 @@ fn publish_valid_v2_candidate(fixture: &Fixture, project: ProjectId) {
         2,
         project,
         OWNER_ACTOR,
-        vec![required_output_rule()],
+        &[required_output_rule()],
     );
     publish_candidate_pair(
         fixture,
@@ -400,7 +400,7 @@ fn seed_e1_invalid_candidates(fixture: &Fixture, project: ProjectId) {
         1,
         project,
         OWNER_ACTOR,
-        vec![required_output_rule(), sneaky_rule],
+        &[required_output_rule(), sneaky_rule],
     );
     publish_candidate_pair(
         fixture,
@@ -421,7 +421,7 @@ fn seed_e1_invalid_candidates(fixture: &Fixture, project: ProjectId) {
             "parameters": {"target": "output"}
         }));
     }
-    let over_skill = build_skill_doc("skill.over-128", 1, project, OWNER_ACTOR, over_rules);
+    let over_skill = build_skill_doc("skill.over-128", 1, project, OWNER_ACTOR, &over_rules);
     publish_candidate_pair(
         fixture,
         project,
@@ -435,7 +435,7 @@ fn seed_e1_invalid_candidates(fixture: &Fixture, project: ProjectId) {
         1,
         project,
         OWNER_ACTOR,
-        vec![required_output_rule()],
+        &[required_output_rule()],
     );
     unknown_skill
         .as_object_mut()
@@ -454,7 +454,7 @@ fn seed_e1_invalid_candidates(fixture: &Fixture, project: ProjectId) {
         1,
         project,
         OWNER_ACTOR,
-        vec![required_output_rule()],
+        &[required_output_rule()],
     );
     publish_candidate_pair(
         fixture,
@@ -937,7 +937,7 @@ fn assert_review_activation_revalidates(fixture: &Fixture, project: ProjectId) {
     set_role_publication_state(&fixture.store, "role-v2", "revoked");
     let mut blocked_act =
         fixture.envelope(124, RUN.as_uuid(), Revision::new(3), "ActivateWorkflowTask");
-    blocked_act.payload = payload.clone();
+    blocked_act.payload.clone_from(&payload);
     assert!(matches!(
         fixture.store.activate_workflow_task(blocked_act),
         Err(StoreError::EvidenceUnavailable(_))

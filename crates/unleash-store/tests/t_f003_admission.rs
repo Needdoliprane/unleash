@@ -1832,6 +1832,18 @@ fn assert_review_activations_keep_late_binding(
     }
 }
 
+fn run_started_at_ms(store: &UnleashStore) -> i64 {
+    store
+        .read_snapshot(|db, _| {
+            Ok(db.query_row(
+                "SELECT started_at_ms FROM workflow_runs WHERE run_id = ?1",
+                [workflow_run::RUN.to_string()],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap()
+}
+
 fn assert_successor_run_migration_boundary(
     fixture: &workflow_run::Fixture,
     caller: &unleash_store::CallerAuthority,
@@ -1865,6 +1877,7 @@ fn assert_successor_run_migration_boundary(
         Err(StoreError::PredecessorNotTerminal { .. })
     ));
 
+    let ended_at = unleash_domain::TimestampMs::new(run_started_at_ms(&fixture.store) + 1);
     let mut finish = fixture.envelope(
         51,
         workflow_run::RUN.as_uuid(),
@@ -1886,7 +1899,7 @@ fn assert_successor_run_migration_boundary(
             mutation: CommandMutation::TransitionWorkflowRun {
                 run_id: workflow_run::RUN,
                 target_state: RunState::Succeeded,
-                ended_at_ms: Some(unleash_domain::TimestampMs::new(2000)),
+                ended_at_ms: Some(ended_at),
             },
             events: vec![],
             capacity_reservations: vec![],
@@ -2476,10 +2489,24 @@ fn t_f003_004_restart_preserves_durable_occupation_until_neutralized_checkpoint(
 
     let reopened = store.restart_same_lineage().unwrap();
     assert_eq!(pool_occ(&reopened), 5);
-    observe(&reopened, object);
+    let snap = reopened.execution_admission_snapshot(POOL).unwrap();
+    reopened
+        .record_admission_eligibility(AdmissionEligibilityObservation {
+            evidence_id: next_evidence(),
+            observer_principal_id: "admission-bench".to_owned(),
+            object_hash: object,
+            unit: unit(8),
+            unit_revision: Revision::INITIAL,
+            urgency: AdmissionUrgency::Ordinary,
+            source_revision: snap.source_revision,
+            authority_generation: snap.authority_generation,
+            daemon_epoch: snap.daemon_epoch,
+            valid_until: unleash_domain::TimestampMs::new(i64::MAX),
+        })
+        .unwrap();
     let snap = reopened.execution_admission_snapshot(POOL).unwrap();
     assert!(matches!(
-        reopened.commit_execution_admission(POOL, snap.token, |_| Ok(proposal(unit(6)))),
+        reopened.commit_execution_admission(POOL, snap.token, |_| Ok(proposal(unit(8)))),
         Err(StoreError::CapacityBlocked(_))
     ));
     let naked_one = reopened.release_capacity_reservation(seat_one.reservation_id);

@@ -680,7 +680,11 @@ impl RunPlan {
                 ..
             } => {
                 binding.verify_versions(conn, true)?;
-                (role.clone(), entry_skill.as_ref().clone(), contracts.clone())
+                (
+                    role.clone(),
+                    entry_skill.as_ref().clone(),
+                    contracts.clone(),
+                )
             }
             RunBinding::Unbound { .. } => {
                 let slot = slot_id.ok_or_else(|| invalid("the workflow task slot is not bound"))?;
