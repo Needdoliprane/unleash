@@ -740,7 +740,7 @@ enum GenerationDispatch {
     Committed(Arc<ManagedGenerationDispatchPermit>),
     Claimed {
         permit: Arc<ManagedGenerationDispatchPermit>,
-        native: Option<ManagedGenerationObservation>,
+        native: Option<Box<ManagedGenerationObservation>>,
     },
 }
 
@@ -771,7 +771,7 @@ impl GenerationDispatch {
                     native: Some(fact),
                 },
                 ActionState::ObservedSuccess,
-            ) if reason.is_none() => Ok((permit, Some(fact))),
+            ) if reason.is_none() => Ok((permit, Some(fact.as_ref()))),
             // An unclaimed marker alone is insufficient. The Store also requires its
             // permit to carry the local refusal recorded by the exact expired claim.
             (Self::Claimed { permit, .. }, ActionState::OutcomeUnknown) if unknown_reason => {
@@ -933,7 +933,7 @@ impl GenerationWriter {
         {
             return Err(BrokerJournalError);
         }
-        *native = Some(fact);
+        *native = Some(Box::new(fact));
         Ok(())
     }
 }

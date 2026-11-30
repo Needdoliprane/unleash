@@ -1057,7 +1057,7 @@ fn t_f012_006_remote_probe_reserves_every_applicable_account_before_network() {
         bench.store.provider_probe_budget_proposal(probe).unwrap(),
         Some(expected)
     );
-    assert_refuses_missing_or_exhausted_budget(&bench, probe);
+    assert_refuses_missing_or_exhausted_budget(&bench, &placed.command, probe);
     // Budget suffisant : les comptes global et fournisseur sont réservés ensemble, avant dispatch.
     account(
         &bench.store,
@@ -1081,6 +1081,9 @@ fn t_f012_006_remote_probe_reserves_every_applicable_account_before_network() {
             .map(|proposal| proposal.charges.len()),
         Some(2)
     );
+    // La mise à jour des comptes budgétaires fait avancer l'horloge des préconditions d'admission :
+    // le rejeu de la décision réobserve l'éligibilité sans créer de seconde preuve.
+    decide(&bench, &placed.command, probe);
     let admitted = admit(&bench, probe).unwrap();
     for id in [GLOBAL, PROVIDER] {
         assert_eq!(
@@ -1110,7 +1113,11 @@ fn t_f012_006_remote_probe_reserves_every_applicable_account_before_network() {
     assert!(admitted.lease.fence.as_u64() > 0);
 }
 
-fn assert_refuses_missing_or_exhausted_budget(bench: &Bench, probe: ProviderProbeId) {
+fn assert_refuses_missing_or_exhausted_budget(
+    bench: &Bench,
+    command: &CommandEnvelope,
+    probe: ProviderProbeId,
+) {
     // Sans budget, une sonde tarifiée n'est jamais admise.
     let ready = bench
         .store
@@ -1139,8 +1146,9 @@ fn assert_refuses_missing_or_exhausted_budget(bench: &Bench, probe: ProviderProb
         "global",
         allowance().as_u64() - 1,
     );
+    decide(bench, command, probe);
     assert!(matches!(
-        admit(&bench, probe),
+        admit(bench, probe),
         Err(StoreError::BudgetExhausted { account_id }) if account_id == GLOBAL.to_string()
     ));
     assert_eq!(
@@ -1173,24 +1181,21 @@ fn t_f012_006_global_admission_ceiling_applies_to_remote_probes() {
         "global",
         1_000_000,
     );
-    let probes: Vec<ProviderProbeId> = (0_u128..6)
-        .map(|index| ProviderProbeId::from_u128(0xf012_2901 + index))
+    let prepared: Vec<(ProviderProbeId, CommandEnvelope)> = (0_u128..6)
+        .map(|index| {
+            let probe = ProviderProbeId::from_u128(0xf012_2901 + index);
+            let (command, _) =
+                prepare(&bench, &profile, probe, DataLocality::ApprovedRemote, grant).unwrap();
+            (probe, command)
+        })
         .collect();
-    for probe in &probes {
-        let (command, record) = prepare(
-            &bench,
-            &profile,
-            *probe,
-            DataLocality::ApprovedRemote,
-            grant,
-        )
-        .unwrap();
-        decide(&bench, &command, record.context.probe_id);
-    }
-    let admitted: Vec<Box<AdmissionCommit>> = probes
+    let admitted: Vec<Box<AdmissionCommit>> = prepared
         .iter()
         .take(5)
-        .map(|probe| admit(&bench, *probe).unwrap())
+        .map(|(probe, command)| {
+            decide(&bench, command, *probe);
+            admit(&bench, *probe).unwrap()
+        })
         .collect();
     let full = bench
         .store
@@ -1200,16 +1205,17 @@ fn t_f012_006_global_admission_ceiling_applies_to_remote_probes() {
         (full.pool.effective_limit, full.pool.current_occupation),
         (5, 5)
     );
-    let sixth = probes.get(5).copied().unwrap();
+    let (sixth, sixth_command) = prepared.get(5).unwrap();
+    decide(&bench, sixth_command, *sixth);
     assert!(matches!(
-        admit(&bench, sixth),
+        admit(&bench, *sixth),
         Err(StoreError::CapacityBlocked(_))
     ));
     assert_eq!(
-        probe_state(&bench.store, sixth),
+        probe_state(&bench.store, *sixth),
         ("queued".to_owned(), None)
     );
-    assert_eq!(resources(&bench.store, sixth), Resources::free());
+    assert_eq!(resources(&bench.store, *sixth), Resources::free());
     assert_eq!(
         bench.store.budget_account(GLOBAL).unwrap().reserved_micros,
         MicrosAmount::new(500_000)
@@ -1222,7 +1228,7 @@ fn t_f012_006_global_admission_ceiling_applies_to_remote_probes() {
         .store
         .commit_managed_generation_observation(&done.permit, success, Some(fact))
         .unwrap();
-    assert!(admit(&bench, sixth).is_ok());
+    assert!(admit(&bench, *sixth).is_ok());
     let after = bench
         .store
         .execution_admission_snapshot(bench.pool)
@@ -1657,6 +1663,119 @@ fn assert_post_dispatch_refusal_blocked_and_outcome_unknown_preserved(
     );
 }
 
+fn assert_bound_pre_dispatch_refusal_releases_all(bench: &Bench, profile: &RemoteProfile) {
+    let grant = mandate(bench, profile);
+    let probe = ProviderProbeId::from_u128(0xf012_2e01);
+    let (cmd, record) =
+        prepare(bench, profile, probe, DataLocality::ApprovedRemote, grant).unwrap();
+    decide(bench, &cmd, probe);
+    let commit = admit(bench, probe).unwrap();
+    let inputs = bench.store.read_admitted_remote_probe(&commit).unwrap();
+    let admission = RemoteGenerationAdmission { commit, inputs };
+    assert_eq!(
+        bench
+            .store
+            .execution_admission_snapshot(bench.pool)
+            .unwrap()
+            .pool
+            .current_occupation,
+        1
+    );
+    assert_eq!(resources(&bench.store, probe), Resources::held(1));
+    assert_eq!(
+        bench.store.budget_account(GLOBAL).unwrap().reserved_micros,
+        allowance()
+    );
+    revoke_mandate(bench, grant);
+    assert!(
+        bench
+            .store
+            .read_remote_generation_authorizing(&admission)
+            .is_err()
+    );
+    let refusal = admission
+        .bind_pre_dispatch_refusal(RemoteGenerationPreDispatchRefusalReason::AdmissionInvalidated)
+        .unwrap();
+    let cursor = bench
+        .store
+        .commit_remote_generation_pre_dispatch_refusal(&admission, &refusal)
+        .unwrap();
+    assert_eq!(
+        bench
+            .store
+            .commit_remote_generation_pre_dispatch_refusal(&admission, &refusal)
+            .unwrap(),
+        cursor
+    );
+    let divergent = admission
+        .bind_pre_dispatch_refusal(RemoteGenerationPreDispatchRefusalReason::DispatchRefused)
+        .unwrap();
+    assert!(
+        bench
+            .store
+            .commit_remote_generation_pre_dispatch_refusal(&admission, &divergent)
+            .is_err()
+    );
+    assert_eq!(probe_state(&bench.store, probe), ("ended".to_owned(), None));
+    assert_eq!(
+        bench
+            .store
+            .inspect_broker_action(record.context.action_id)
+            .unwrap()
+            .unwrap()
+            .state,
+        ActionState::Denied
+    );
+    assert_eq!(
+        resources(&bench.store, probe),
+        Resources::released_without_dispatch()
+    );
+    assert_eq!(
+        bench
+            .store
+            .execution_admission_snapshot(bench.pool)
+            .unwrap()
+            .pool
+            .current_occupation,
+        0
+    );
+    let acct = bench.store.budget_account(GLOBAL).unwrap();
+    assert_eq!(
+        (acct.reserved_micros, acct.spent_micros),
+        (MicrosAmount::ZERO, MicrosAmount::ZERO)
+    );
+}
+
+fn assert_direct_admission_disposal_releases_all(bench: &Bench, profile: &RemoteProfile) {
+    let grant = mandate(bench, profile);
+    let probe = ProviderProbeId::from_u128(0xf012_2e02);
+    let (cmd, _) = prepare(bench, profile, probe, DataLocality::ApprovedRemote, grant).unwrap();
+    decide(bench, &cmd, probe);
+    let commit = admit(bench, probe).unwrap();
+    revoke_mandate(bench, grant);
+    assert!(bench.store.read_admitted_remote_probe(&commit).is_err());
+    bench
+        .store
+        .dispose_remote_generation_admission_without_dispatch(
+            &commit,
+            RemoteGenerationPreDispatchRefusalReason::AdmissionInvalidated,
+        )
+        .unwrap();
+    assert_eq!(
+        resources(&bench.store, probe),
+        Resources::released_without_dispatch()
+    );
+    assert_eq!(
+        bench
+            .store
+            .execution_admission_snapshot(bench.pool)
+            .unwrap()
+            .pool
+            .current_occupation,
+        0
+    );
+}
+
 // T-F012-006/016 / AC-F012-006 / REQ-MODEL-006 REQ-MODEL-016 : un échec pré-dispatch (ex. mandat
 // révoqué entre admission et permis) libère complètement slot 5/50, max_inflight, bail et budget ;
 // dès qu'un marqueur de dispatch existe, la disposition est refusée et OutcomeUnknown prévaut.
@@ -1677,135 +1796,56 @@ fn t_f012_006_remote_probe_pre_dispatch_refusal_releases_slot_inflight_lease_and
         1_000_000,
     );
     // 1. Admission puis révocation du mandat avant autorisation/permis : libération via binding.
-    let grant1 = mandate(&bench, &profile);
-    let probe1 = ProviderProbeId::from_u128(0xf012_2e01);
-    let (cmd1, record1) = prepare(
-        &bench,
-        &profile,
-        probe1,
-        DataLocality::ApprovedRemote,
-        grant1,
-    )
-    .unwrap();
-    decide(&bench, &cmd1, probe1);
-    let commit1 = admit(&bench, probe1).unwrap();
-    let inputs1 = bench.store.read_admitted_remote_probe(&commit1).unwrap();
-    let admission1 = RemoteGenerationAdmission {
-        commit: commit1,
-        inputs: inputs1,
+    assert_bound_pre_dispatch_refusal_releases_all(&bench, &profile);
+    // 2. max_inflight=1 libéré : une 2e sonde s'admet, puis libération directe si lecture échoue.
+    assert_direct_admission_disposal_releases_all(&bench, &profile);
+    // 3. Après marqueur de dispatch engagé : disposition strictement refusée, OutcomeUnknown gardé.
+    assert_post_dispatch_refusal_blocked_and_outcome_unknown_preserved(&bench, &profile);
+}
+
+fn assert_pre_dispatch_refusal_unblocks_waiting_remote_probe(
+    bench: &Bench,
+    profile: &RemoteProfile,
+    grant: ReceiptId,
+) {
+    let probe3 = ProviderProbeId::from_u128(0xf012_2f03);
+    let probe4 = ProviderProbeId::from_u128(0xf012_2f04);
+    let (cmd3, _) = prepare(bench, profile, probe3, DataLocality::ApprovedRemote, grant).unwrap();
+    let (cmd4, _) = prepare(bench, profile, probe4, DataLocality::ApprovedRemote, grant).unwrap();
+    decide(bench, &cmd3, probe3);
+    let commit3 = admit(bench, probe3).unwrap();
+    let inputs3 = bench.store.read_admitted_remote_probe(&commit3).unwrap();
+    let admission3 = RemoteGenerationAdmission {
+        commit: commit3,
+        inputs: inputs3,
     };
-    assert_eq!(
-        bench
-            .store
-            .execution_admission_snapshot(bench.pool)
-            .unwrap()
-            .pool
-            .current_occupation,
-        1
-    );
-    assert_eq!(resources(&bench.store, probe1), Resources::held(1));
-    assert_eq!(
-        bench.store.budget_account(GLOBAL).unwrap().reserved_micros,
-        allowance()
-    );
-    revoke_mandate(&bench, grant1);
-    assert!(
-        bench
-            .store
-            .read_remote_generation_authorizing(&admission1)
-            .is_err()
-    );
-    let refusal1 = admission1
-        .bind_pre_dispatch_refusal(RemoteGenerationPreDispatchRefusalReason::AdmissionInvalidated)
+    let decision4 = decide(bench, &cmd4, probe4);
+    assert!(eligibility_of(bench, probe4).is_none());
+    assert!(admit(bench, probe4).is_err());
+    let refusal3 = admission3
+        .bind_pre_dispatch_refusal(RemoteGenerationPreDispatchRefusalReason::PreparationRefused)
         .unwrap();
-    let cursor1 = bench
+    bench
         .store
-        .commit_remote_generation_pre_dispatch_refusal(&admission1, &refusal1)
+        .commit_remote_generation_pre_dispatch_refusal(&admission3, &refusal3)
         .unwrap();
+    assert!(eligibility_of(bench, probe4).is_some());
+    assert_eq!(decide(bench, &cmd4, probe4), decision4);
+    let commit4 = admit(bench, probe4).unwrap();
+    finish_observed_success(bench, commit4);
     assert_eq!(
-        bench
-            .store
-            .commit_remote_generation_pre_dispatch_refusal(&admission1, &refusal1)
-            .unwrap(),
-        cursor1
-    );
-    let divergent = admission1
-        .bind_pre_dispatch_refusal(RemoteGenerationPreDispatchRefusalReason::DispatchRefused)
-        .unwrap();
-    assert!(
-        bench
-            .store
-            .commit_remote_generation_pre_dispatch_refusal(&admission1, &divergent)
-            .is_err()
-    );
-    assert_eq!(
-        probe_state(&bench.store, probe1),
+        probe_state(&bench.store, probe4),
         ("ended".to_owned(), None)
     );
     assert_eq!(
         bench
             .store
-            .inspect_broker_action(record1.context.action_id)
-            .unwrap()
-            .unwrap()
-            .state,
-        ActionState::Denied
-    );
-    assert_eq!(
-        resources(&bench.store, probe1),
-        Resources::released_without_dispatch()
-    );
-    assert_eq!(
-        bench
-            .store
             .execution_admission_snapshot(bench.pool)
             .unwrap()
             .pool
             .current_occupation,
         0
     );
-    let acct = bench.store.budget_account(GLOBAL).unwrap();
-    assert_eq!(
-        (acct.reserved_micros, acct.spent_micros),
-        (MicrosAmount::ZERO, MicrosAmount::ZERO)
-    );
-    // 2. max_inflight=1 libéré : une 2e sonde s'admet, puis libération directe si lecture échoue.
-    let grant2 = mandate(&bench, &profile);
-    let probe2 = ProviderProbeId::from_u128(0xf012_2e02);
-    let (cmd2, _) = prepare(
-        &bench,
-        &profile,
-        probe2,
-        DataLocality::ApprovedRemote,
-        grant2,
-    )
-    .unwrap();
-    decide(&bench, &cmd2, probe2);
-    let commit2 = admit(&bench, probe2).unwrap();
-    revoke_mandate(&bench, grant2);
-    assert!(bench.store.read_admitted_remote_probe(&commit2).is_err());
-    bench
-        .store
-        .dispose_remote_generation_admission_without_dispatch(
-            &commit2,
-            RemoteGenerationPreDispatchRefusalReason::AdmissionInvalidated,
-        )
-        .unwrap();
-    assert_eq!(
-        resources(&bench.store, probe2),
-        Resources::released_without_dispatch()
-    );
-    assert_eq!(
-        bench
-            .store
-            .execution_admission_snapshot(bench.pool)
-            .unwrap()
-            .pool
-            .current_occupation,
-        0
-    );
-    // 3. Après marqueur de dispatch engagé : disposition strictement refusée, OutcomeUnknown gardé.
-    assert_post_dispatch_refusal_blocked_and_outcome_unknown_preserved(&bench, &profile);
 }
 
 // T-F012-006/015 / AC-F012-015 / REQ-MODEL-006 REQ-MODEL-015 REQ-MODEL-016 : sous contention
@@ -1891,56 +1931,5 @@ fn t_f012_006_remote_probe_max_inflight_contention_never_orphans_waiting_probe()
         )
     );
     // (c) Libération pré-dispatch débloque aussi une sonde distante bloquée par max_inflight = 1.
-    let probe3 = ProviderProbeId::from_u128(0xf012_2f03);
-    let probe4 = ProviderProbeId::from_u128(0xf012_2f04);
-    let (cmd3, _) = prepare(
-        &bench,
-        &profile,
-        probe3,
-        DataLocality::ApprovedRemote,
-        grant,
-    )
-    .unwrap();
-    let (cmd4, _) = prepare(
-        &bench,
-        &profile,
-        probe4,
-        DataLocality::ApprovedRemote,
-        grant,
-    )
-    .unwrap();
-    decide(&bench, &cmd3, probe3);
-    let commit3 = admit(&bench, probe3).unwrap();
-    let inputs3 = bench.store.read_admitted_remote_probe(&commit3).unwrap();
-    let admission3 = RemoteGenerationAdmission {
-        commit: commit3,
-        inputs: inputs3,
-    };
-    let decision4 = decide(&bench, &cmd4, probe4);
-    assert!(eligibility_of(&bench, probe4).is_none());
-    assert!(admit(&bench, probe4).is_err());
-    let refusal3 = admission3
-        .bind_pre_dispatch_refusal(RemoteGenerationPreDispatchRefusalReason::PreparationRefused)
-        .unwrap();
-    bench
-        .store
-        .commit_remote_generation_pre_dispatch_refusal(&admission3, &refusal3)
-        .unwrap();
-    assert!(eligibility_of(&bench, probe4).is_some());
-    assert_eq!(decide(&bench, &cmd4, probe4), decision4);
-    let commit4 = admit(&bench, probe4).unwrap();
-    finish_observed_success(&bench, commit4);
-    assert_eq!(
-        probe_state(&bench.store, probe4),
-        ("ended".to_owned(), None)
-    );
-    assert_eq!(
-        bench
-            .store
-            .execution_admission_snapshot(bench.pool)
-            .unwrap()
-            .pool
-            .current_occupation,
-        0
-    );
+    assert_pre_dispatch_refusal_unblocks_waiting_remote_probe(&bench, &profile, grant);
 }

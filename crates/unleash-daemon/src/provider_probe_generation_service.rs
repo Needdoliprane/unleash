@@ -267,7 +267,7 @@ pub(crate) fn start(
     let command = command.clone();
     tokio::spawn(async move {
         let owner = Arc::clone(&state);
-        let _ = run_start_job(
+        let job = run_start_job(
             &state,
             &command,
             &caller,
@@ -291,8 +291,8 @@ pub(crate) fn start(
                     route: GenerationRoute::Native,
                 })
             },
-        )
-        .await;
+        );
+        let _ = Box::pin(job).await;
     });
 }
 
