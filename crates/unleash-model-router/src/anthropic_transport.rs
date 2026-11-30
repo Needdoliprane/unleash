@@ -21,6 +21,7 @@ use unleash_protocol::canonical_sha256;
 use zeroize::Zeroizing;
 
 use crate::anthropic::{AnthropicOutcome, AnthropicStream, AnthropicUsage};
+use crate::provider_answer::{ModelDivergence, RefusedByProvider};
 use crate::transport::{
     BrokerDispatch, ProfileRef, RateLimited, RetryAfter, TransportError, https_client_builder,
 };
@@ -114,6 +115,11 @@ pub struct MessagesExecution {
     pub observed_usage: Result<Option<UsageObservation>, TransportError>,
     /// Local 429 observation, not a durable retry grant.
     pub rate_limited: Result<Option<RateLimited>, TransportError>,
+    /// Refusal the provider stated before generating, if observed; a local observation, not a
+    /// durable receipt.
+    pub refusal: Result<Option<RefusedByProvider>, TransportError>,
+    /// Another model than the requested one, when the provider named one; a signal, not a failure.
+    pub divergence: Result<Option<ModelDivergence>, TransportError>,
 }
 impl fmt::Debug for MessagesExecution {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -229,6 +235,10 @@ async fn execute_inner(
         outcome,
         observed_usage: Ok(observations.usage.clone()),
         rate_limited: Ok(observations.rate_limit),
+        // TÉMOIN ROUGE (T-F012-003, T-F012-012) : aucun refus certain ni modèle rapporté ne sont
+        // encore observés par cet exécuteur.
+        refusal: Ok(None),
+        divergence: Ok(None),
     })
 }
 

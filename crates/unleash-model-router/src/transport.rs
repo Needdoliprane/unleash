@@ -24,6 +24,7 @@ use unleash_protocol::canonical_sha256;
 use zeroize::Zeroizing;
 
 use crate::openai::{OpenAiOutcome, OpenAiStream, OpenAiUsage};
+use crate::provider_answer::{ModelDivergence, RefusedByProvider};
 
 const MAX_INPUT: usize = 65_536;
 pub(crate) const MAX_RESPONSE: usize = 1_048_576;
@@ -263,6 +264,11 @@ pub struct BrokerExecution {
     pub outcome: Result<Option<OpenAiOutcome>, TransportError>,
     /// Attributed local 429, if observed; it is not a durable receipt or retry grant.
     pub rate_limited: Result<Option<RateLimited>, TransportError>,
+    /// Refusal the provider stated before generating, if observed; a local observation, not a
+    /// durable receipt.
+    pub refusal: Result<Option<RefusedByProvider>, TransportError>,
+    /// Another model than the requested one, when the provider named one; a signal, not a failure.
+    pub divergence: Result<Option<ModelDivergence>, TransportError>,
 }
 
 impl fmt::Debug for BrokerExecution {
@@ -326,6 +332,10 @@ async fn execute_inner(
         receipt,
         outcome,
         rate_limited,
+        // TÉMOIN ROUGE (T-F012-003, T-F012-012) : aucun refus certain ni modèle rapporté ne sont
+        // encore observés par cet exécuteur.
+        refusal: Ok(None),
+        divergence: Ok(None),
     })
 }
 

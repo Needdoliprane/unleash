@@ -26,6 +26,8 @@ pub mod ollama;
 pub mod ollama_transport;
 /// Bounded, explicitly restricted OpenAI Responses SSE dialect.
 pub mod openai;
+/// Classification of a provider's answer: status line and reported model.
+pub mod provider_answer;
 mod owned_loopback_socket;
 /// One-attempt Responses executor for the action-broker port.
 pub mod transport;
@@ -46,6 +48,8 @@ mod ollama_tests;
 mod ollama_transport_tests;
 #[cfg(test)]
 mod openai_tests;
+#[cfg(test)]
+mod provider_answer_tests;
 #[cfg(test)]
 mod qualification_http;
 #[cfg(test)]
