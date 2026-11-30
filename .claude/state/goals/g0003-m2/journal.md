@@ -9057,3 +9057,8 @@ ouverte n'est ni un acquis ni un échec : elle dit ce qui manque, qui le lèvera
   macOS de la CI ; une assertion muette y coûte une exécution par hypothèse. Règle : toute
   assertion d'un test macOS-only imprime l'issue complète.
 
+### 30 novembre 2026 (20:35 UTC) — Correctif `f012-015-macos-intermittence` intégré (`a25cb589`)
+
+- **Cause et correctif (`REQ-MODEL-015`).** `owned_loopback_socket.rs` relit de façon bornée les lectures natives non qualifiées (`ConnectionNotFound`, `IncompleteDescriptorList`) en conservant le socket propriétaire entre les lectures (`Read<T>`, `carried<T>`), et `inventory_transport_tests.rs` journalise l'issue complète sur échec Darwin. Dossier F012 (`technical-design.md`) mis à jour et validé.
+- **Vérification.** Revue indépendante 2 axes (`67e17744` Spec `APPROUVER`, `ca2de491` Standards `APPROUVER` après `a25cb589`). Banc Docker Linux sur `a25cb589` : `fmt` 0, `unleash-model-router` 102 réussis / 0 échec, `clippy --workspace --all-targets --all-features -D warnings` 0, `rustdoc -D warnings` 0, `validate.py` 0 erreur / 0 avertissement, `docker top` propre (`gates-final-a25cb58967f81ae87f3ce729d2ea9f9ac61126f9.log`). Qualification native Darwin confiée à la CI `macos-latest` sur `dev` (publication n° 5).
+
