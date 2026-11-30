@@ -213,10 +213,6 @@ pub enum ProbeTransportError {
 /// Trust roots applied to the TLS validation of a remote probe.
 #[derive(Debug, Clone, Default)]
 pub struct ProbeTlsRoots {
-    #[expect(
-        dead_code,
-        reason = "Témoin rouge T-F012-006/015 : l'exécuteur du transport est implémenté au vert"
-    )]
     pinned: Vec<reqwest::Certificate>,
 }
 
@@ -242,16 +238,10 @@ impl ProbeTlsRoots {
         Ok(Self { pinned })
     }
 
-    #[expect(
-        dead_code,
-        reason = "Témoin rouge T-F012-006/015 : l'exécuteur du transport est implémenté au vert"
-    )]
-    pub(crate) fn apply(&self, builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
-        if self.pinned.is_empty() {
-            builder
-        } else {
-            builder.tls_certs_only(self.pinned.iter().cloned())
-        }
+    /// Indique si la validation de plateforme est remplacée par des racines épinglées.
+    #[must_use]
+    pub fn is_pinned(&self) -> bool {
+        !self.pinned.is_empty()
     }
 }
 
