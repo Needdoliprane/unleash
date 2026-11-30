@@ -7,10 +7,166 @@
 use std::io::Write;
 use std::process::ExitCode;
 
-use clap::Parser;
+use clap::{CommandFactory, FromArgMatches};
 use serde_json::{Value, json};
 use unleash_cli::{Cli, CliError, Commands, run_cli};
 use unleash_client::ClientError;
+use unleash_platform::PlatformError;
+use unleash_protocol::{
+    CommandReceipt, ErrorCode, IpcError, ProtocolError, ReasonCode, ReceiptState,
+};
+use unleash_tui::TerminalLifecycleError;
+
+mod op;
+
+/// Code de sortie normalisé de la CLI (`F015`, contrat non interactif).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CliExit {
+    /// Lecture réussie, ou acceptation explicite d'une commande (`state=accepted`).
+    Success = 0,
+    /// Sortie de données impossible à écrire sur le flux de données.
+    Output = 1,
+    /// Usage/entrée invalide, protocole incompatible, ressource absente ou mode interactif absent.
+    Usage = 2,
+    /// Authentification ou autorisation refusée.
+    Denied = 3,
+    /// Conflit de révision, d'idempotence ou de lignée.
+    Conflict = 4,
+    /// Transport ou daemon indisponible.
+    Unavailable = 5,
+    /// Résultat métier échoué, rejeté ou bloqué.
+    BusinessFailure = 6,
+    /// Timeout client ou issue restant à inspecter par `command_id`.
+    Unknown = 7,
+    /// Ressource occupée, quota fournisseur, resynchronisation requise ou défaillance interne.
+    Busy = 8,
+}
+
+impl From<CliExit> for ExitCode {
+    fn from(code: CliExit) -> Self {
+        Self::from(code as u8)
+    }
+}
+
+/// Correspondance d'un refus IPC [`IpcError`] vers le code de sortie documenté (`F015`).
+pub(crate) fn ipc_error_exit(refusal: &IpcError) -> CliExit {
+    match refusal.code {
+        ErrorCode::InvalidArgument
+        | ErrorCode::NotFoundOrHidden
+        | ErrorCode::ProtocolIncompatible => CliExit::Usage,
+        ErrorCode::AuthenticationFailed | ErrorCode::CapabilityDenied | ErrorCode::ScopeDenied => {
+            CliExit::Denied
+        }
+        ErrorCode::RevisionConflict | ErrorCode::IdempotencyConflict | ErrorCode::StaleFence => {
+            CliExit::Conflict
+        }
+        ErrorCode::ContractViolation
+            if refusal.reason_code == Some(ReasonCode::IdempotencyWindowExpired) =>
+        {
+            CliExit::Conflict
+        }
+        ErrorCode::BudgetExceeded
+        | ErrorCode::IsolationUnavailable
+        | ErrorCode::ContractViolation => CliExit::BusinessFailure,
+        ErrorCode::ResourceBusy
+        | ErrorCode::RateLimited
+        | ErrorCode::ResyncRequired
+        | ErrorCode::InternalFailure => CliExit::Busy,
+        // `OutcomeUnknown` ou classe ajoutée après cette version du client.
+        _ => CliExit::Unknown,
+    }
+}
+
+/// Code de sortie d'un reçu observé selon son [`ReceiptState`].
+pub(crate) fn receipt_state_exit(state: ReceiptState) -> CliExit {
+    match state {
+        ReceiptState::Accepted | ReceiptState::Completed => CliExit::Success,
+        ReceiptState::Blocked | ReceiptState::Rejected => CliExit::BusinessFailure,
+        // État inconnu de cette version du client.
+        _ => CliExit::Unknown,
+    }
+}
+
+fn success_exit(val: &Value) -> CliExit {
+    let candidate = val.get("receipt").unwrap_or(val);
+    if let Ok(receipt) = serde_json::from_value::<CommandReceipt>(candidate.clone()) {
+        return receipt_state_exit(receipt.state);
+    }
+    CliExit::Success
+}
+
+const fn post_dispatch_or(command_sent: bool, default_exit: CliExit) -> CliExit {
+    if command_sent {
+        CliExit::Unknown
+    } else {
+        default_exit
+    }
+}
+
+fn platform_error_exit(error: &PlatformError) -> CliExit {
+    match error {
+        PlatformError::ForbiddenDocumentationPath { .. }
+        | PlatformError::InvalidPath { .. }
+        | PlatformError::SocketPathTooLong { .. } => CliExit::Usage,
+        PlatformError::PeerUidMismatch { .. } | PlatformError::PermissionDenied { .. } => {
+            CliExit::Denied
+        }
+        _ => CliExit::Unavailable,
+    }
+}
+
+fn protocol_error_exit(error: &ProtocolError, command_sent: bool) -> CliExit {
+    match error {
+        ProtocolError::ProtocolIncompatible { .. }
+        | ProtocolError::FrameTooLarge { .. }
+        | ProtocolError::DuplicateKey { .. }
+        | ProtocolError::Validation(_) => CliExit::Usage,
+        ProtocolError::UnexpectedEof | ProtocolError::Io(_) => {
+            post_dispatch_or(command_sent, CliExit::Unavailable)
+        }
+        // `Json`, `Jcs` ou erreur protocolaire ajoutée ultérieurement.
+        _ => post_dispatch_or(command_sent, CliExit::Busy),
+    }
+}
+
+fn client_error_exit(error: &ClientError, command_sent: bool) -> CliExit {
+    match error {
+        ClientError::Remote(refusal) => ipc_error_exit(refusal),
+        ClientError::Platform(platform) => platform_error_exit(platform),
+        ClientError::Protocol(protocol) => protocol_error_exit(protocol, command_sent),
+        ClientError::UploadTooLarge { .. } | ClientError::UnknownCommand { .. } => CliExit::Usage,
+        ClientError::StaleLineageLocked { .. }
+        | ClientError::LocalIdempotencyConflict { .. }
+        | ClientError::AlreadyTerminal { .. } => CliExit::Conflict,
+        ClientError::Timeout { .. } => CliExit::Unknown,
+        ClientError::Disconnected { operation } if *operation == "CommandReceipt" => {
+            CliExit::Unknown
+        }
+        ClientError::Disconnected { .. } | ClientError::Io(_) => {
+            post_dispatch_or(command_sent, CliExit::Unavailable)
+        }
+        // `InvalidCorrelationStore`, `UnexpectedResponse`, `CorrelationMismatch`,
+        // `MissingSnapshotWatermark` ou variante ajoutée ultérieurement.
+        _ => post_dispatch_or(command_sent, CliExit::Busy),
+    }
+}
+
+fn cli_error_exit(error: &CliError) -> CliExit {
+    match error {
+        CliError::Platform(platform) => platform_error_exit(platform),
+        CliError::Client(source) => client_error_exit(source, false),
+        CliError::BackupReceiptMissing { source, .. }
+        | CliError::TerminalReceiptMissing { source, .. }
+        | CliError::ConfigurationReceiptMissing { source, .. } => {
+            client_error_exit(source, true)
+        }
+        CliError::InvalidArgument(_)
+        | CliError::Io(_)
+        | CliError::Tui(TerminalLifecycleError::NotATty) => CliExit::Usage,
+        // `CliError::Json`, `TerminalLifecycleError::Io` ou variante future.
+        _ => CliExit::Busy,
+    }
+}
 
 fn error_json(error: &CliError) -> Value {
     let mut payload = match error {
@@ -59,7 +215,11 @@ fn error_json(error: &CliError) -> Value {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let mut arguments = op::with_subcommand(Cli::command()).get_matches();
+    if let Some(code) = op::delegate(&mut arguments).await {
+        return code;
+    }
+    let cli = Cli::from_arg_matches_mut(&mut arguments).unwrap_or_else(|error| error.exit());
     let emit_json = cli.json;
     match run_cli(&cli).await {
         Ok(val) => {
@@ -69,7 +229,7 @@ async fn main() -> ExitCode {
                     serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".to_owned());
                 let _ = writeln!(out, "{rendered}");
             }
-            ExitCode::SUCCESS
+            success_exit(&val).into()
         }
         Err(err) => {
             let mut err_out = std::io::stderr().lock();
@@ -79,7 +239,222 @@ async fn main() -> ExitCode {
             } else {
                 let _ = writeln!(err_out, "{err}");
             }
-            ExitCode::FAILURE
+            cli_error_exit(&err).into()
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use unleash_domain::{
+        AuthorityGeneration, CommandId, ProjectId, ReceiptId, Revision, Sequence, StreamId,
+    };
+    use unleash_protocol::{EventCursor, RetryClass};
+    use uuid::Uuid;
+
+    fn ipc_err(code: ErrorCode, reason_code: Option<ReasonCode>) -> IpcError {
+        IpcError::new(code, reason_code, "refus fixture", RetryClass::Never)
+    }
+
+    fn sample_receipt(state: ReceiptState) -> CommandReceipt {
+        let stream_id = StreamId::from_uuid(Uuid::from_u128(4));
+        CommandReceipt {
+            receipt_id: ReceiptId::from_uuid(Uuid::from_u128(1)),
+            command_id: CommandId::from_uuid(Uuid::from_u128(2)),
+            accepted_at: "2026-11-30T12:00:00Z".parse().unwrap(),
+            aggregate_id: Uuid::from_u128(3),
+            new_revision: Revision::new(1),
+            operation_id: None,
+            state,
+            event_cursor: EventCursor::new(stream_id, Sequence::new(1)),
+            result_ref: None,
+        }
+    }
+
+    fn assert_exit(err: &CliError, expected: CliExit) {
+        assert_eq!(cli_error_exit(err), expected, "pour {err:?}");
+    }
+
+    // T-F015-008 / AC-F015-008 / REQ-CLI-008 : correspondance exacte des codes 0, 2..=8.
+    #[test]
+    fn f015_ipc_error_mapping_covers_all_common_error_codes() {
+        let cases = [
+            (ErrorCode::InvalidArgument, None, CliExit::Usage),
+            (ErrorCode::ProtocolIncompatible, None, CliExit::Usage),
+            (ErrorCode::NotFoundOrHidden, None, CliExit::Usage),
+            (ErrorCode::AuthenticationFailed, None, CliExit::Denied),
+            (ErrorCode::CapabilityDenied, None, CliExit::Denied),
+            (ErrorCode::ScopeDenied, None, CliExit::Denied),
+            (ErrorCode::RevisionConflict, None, CliExit::Conflict),
+            (ErrorCode::IdempotencyConflict, None, CliExit::Conflict),
+            (ErrorCode::StaleFence, None, CliExit::Conflict),
+            (
+                ErrorCode::ContractViolation,
+                Some(ReasonCode::IdempotencyWindowExpired),
+                CliExit::Conflict,
+            ),
+            (ErrorCode::ContractViolation, Some(ReasonCode::DoneNotMet), CliExit::BusinessFailure),
+            (ErrorCode::ContractViolation, None, CliExit::BusinessFailure),
+            (ErrorCode::BudgetExceeded, None, CliExit::BusinessFailure),
+            (ErrorCode::IsolationUnavailable, None, CliExit::BusinessFailure),
+            (ErrorCode::OutcomeUnknown, None, CliExit::Unknown),
+            (ErrorCode::ResourceBusy, None, CliExit::Busy),
+            (ErrorCode::ResourceBusy, Some(ReasonCode::Backpressure), CliExit::Busy),
+            (ErrorCode::RateLimited, None, CliExit::Busy),
+            (ErrorCode::ResyncRequired, None, CliExit::Busy),
+            (ErrorCode::InternalFailure, None, CliExit::Busy),
+        ];
+        for (code, reason, expected) in cases {
+            assert_eq!(
+                ipc_error_exit(&ipc_err(code, reason)),
+                expected,
+                "code {code:?} / reason {reason:?}"
+            );
+            assert_exit(&CliError::Client(ClientError::Remote(ipc_err(code, reason))), expected);
+        }
+    }
+
+    #[test]
+    fn f015_receipt_state_mapping_distinguishes_acceptance_from_rejection() {
+        for (state, expected) in [
+            (ReceiptState::Accepted, CliExit::Success),
+            (ReceiptState::Completed, CliExit::Success),
+            (ReceiptState::Blocked, CliExit::BusinessFailure),
+            (ReceiptState::Rejected, CliExit::BusinessFailure),
+        ] {
+            let value = serde_json::to_value(sample_receipt(state)).unwrap();
+            assert_eq!(success_exit(&value), expected);
+            assert_eq!(
+                success_exit(&json!({
+                    "authority_generation": Uuid::from_u128(10),
+                    "receipt": value,
+                })),
+                expected
+            );
+        }
+        let non_receipt = json!({ "mode": "ready", "state": "rejected" });
+        assert_eq!(success_exit(&non_receipt), CliExit::Success);
+    }
+
+    #[test]
+    fn f015_local_platform_and_client_errors_map_to_documented_codes() {
+        let command_id = CommandId::from_uuid(Uuid::from_u128(0xC01));
+        let pinned_generation = AuthorityGeneration::from_uuid(Uuid::from_u128(0xA01));
+        let file_absent = std::io::Error::new(std::io::ErrorKind::NotFound, "absent");
+        let tty_io = TerminalLifecycleError::Io(std::io::Error::other("tty"));
+        let json_err = serde_json::from_str::<Value>("{").unwrap_err();
+        let forbidden = PlatformError::ForbiddenDocumentationPath {
+            path: String::from(".claude/secret"),
+        };
+        let peer_mismatch = PlatformError::PeerUidMismatch { expected_uid: 1000, actual_uid: 1001 };
+        let sock_absent = std::io::Error::new(std::io::ErrorKind::NotFound, "socket absent");
+        let v1 = ProtocolError::ProtocolIncompatible { version: String::from("unleash.ipc.v1") };
+        let corrupt = ClientError::InvalidCorrelationStore { reason: String::from("corrompu") };
+
+        assert_exit(&CliError::InvalidArgument(String::from("invalide")), CliExit::Usage);
+        assert_exit(&CliError::Io(file_absent), CliExit::Usage);
+        assert_exit(&CliError::Tui(TerminalLifecycleError::NotATty), CliExit::Usage);
+        assert_exit(&CliError::Tui(tty_io), CliExit::Busy);
+        assert_exit(&CliError::Json(json_err), CliExit::Busy);
+        assert_exit(&CliError::Platform(forbidden), CliExit::Usage);
+        assert_exit(&CliError::Platform(peer_mismatch), CliExit::Denied);
+        assert_exit(
+            &CliError::Platform(PlatformError::RuntimeRootUnavailable {
+                root: String::from("/run/user/1000"),
+                rendezvous_dir: String::from("/run/user/1000/unleash"),
+                reason: String::from("absent"),
+                remediation: String::from("loginctl"),
+            }),
+            CliExit::Unavailable,
+        );
+        assert_exit(&CliError::Client(ClientError::Io(sock_absent)), CliExit::Unavailable);
+        assert_exit(
+            &CliError::Client(ClientError::Disconnected { operation: "HelloResponse" }),
+            CliExit::Unavailable,
+        );
+        assert_exit(
+            &CliError::Client(ClientError::Disconnected { operation: "CommandReceipt" }),
+            CliExit::Unknown,
+        );
+        assert_exit(
+            &CliError::Client(ClientError::Timeout { operation: "QueryResponse", timeout_ms: 500 }),
+            CliExit::Unknown,
+        );
+        assert_exit(&CliError::Client(ClientError::Protocol(v1)), CliExit::Usage);
+        assert_exit(
+            &CliError::Client(ClientError::StaleLineageLocked { command_id, pinned_generation }),
+            CliExit::Conflict,
+        );
+        assert_exit(
+            &CliError::Client(ClientError::LocalIdempotencyConflict { command_id }),
+            CliExit::Conflict,
+        );
+        assert_exit(
+            &CliError::Client(ClientError::UploadTooLarge { length: 11_000_000, max: 10_485_760 }),
+            CliExit::Usage,
+        );
+        assert_exit(&CliError::Client(corrupt), CliExit::Busy);
+    }
+
+    #[test]
+    fn f015_receipt_missing_errors_preserve_remote_code_or_report_unknown() {
+        let command_id = CommandId::from_uuid(Uuid::from_u128(0xC01));
+        let authority_generation = AuthorityGeneration::from_uuid(Uuid::from_u128(0xA01));
+        let project_id = ProjectId::from_uuid(Uuid::from_u128(0xB01));
+
+        assert_exit(
+            &CliError::BackupReceiptMissing {
+                backup_id: Uuid::from_u128(1),
+                command_id,
+                authority_generation,
+                source: Box::new(ClientError::Disconnected { operation: "CommandEnvelope" }),
+            },
+            CliExit::Unknown,
+        );
+        assert_exit(
+            &CliError::TerminalReceiptMissing {
+                terminal_id: Uuid::from_u128(2),
+                project_id,
+                command_id,
+                authority_generation,
+                source: Box::new(ClientError::Timeout {
+                    operation: "CommandReceipt",
+                    timeout_ms: 1000,
+                }),
+            },
+            CliExit::Unknown,
+        );
+        assert_exit(
+            &CliError::ConfigurationReceiptMissing {
+                aggregate_id: Uuid::from_u128(3),
+                command_id,
+                authority_generation,
+                source: Box::new(ClientError::Remote(ipc_err(
+                    ErrorCode::OutcomeUnknown,
+                    Some(ReasonCode::UnresolvedEffect),
+                ))),
+            },
+            CliExit::Unknown,
+        );
+        assert_exit(
+            &CliError::BackupReceiptMissing {
+                backup_id: Uuid::from_u128(1),
+                command_id,
+                authority_generation,
+                source: Box::new(ClientError::Remote(ipc_err(ErrorCode::CapabilityDenied, None))),
+            },
+            CliExit::Denied,
+        );
+        assert_exit(
+            &CliError::BackupReceiptMissing {
+                backup_id: Uuid::from_u128(1),
+                command_id,
+                authority_generation,
+                source: Box::new(ClientError::Remote(ipc_err(ErrorCode::RevisionConflict, None))),
+            },
+            CliExit::Conflict,
+        );
     }
 }

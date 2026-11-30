@@ -183,9 +183,10 @@ fn cli_binary_help_lists_tui_and_non_tty_tui_refuses_raw_mode() {
         .stdin(Stdio::null())
         .output()
         .expect("exécution `unleash tui`");
-    assert!(
-        !tui.status.success(),
-        "`unleash tui` hors TTY doit sortir avec un code d'échec"
+    assert_eq!(
+        tui.status.code(),
+        Some(2),
+        "`unleash tui` hors TTY doit sortir avec le code 2 (F015)"
     );
     let err_json: Value =
         serde_json::from_slice(&tui.stderr).expect("sortie JSON structurée attendue sur stderr");
@@ -200,4 +201,27 @@ fn cli_binary_help_lists_tui_and_non_tty_tui_refuses_raw_mode() {
         err_msg.contains("Terminal interactif requis"),
         "Message d'erreur inattendu : {err_msg}"
     );
+}
+
+#[test]
+fn cli_binary_returns_exit_5_when_daemon_socket_is_absent() {
+    let dir = unleash_testkit::local_test_dir("cli-missing-sock").unwrap();
+    let missing_socket = dir.path().join("daemon.sock");
+    let output = Command::new(env!("CARGO_BIN_EXE_unleash"))
+        .arg("--socket")
+        .arg(&missing_socket)
+        .args(["--json", "status"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("exécution `unleash status` sans daemon");
+    assert_eq!(
+        output.status.code(),
+        Some(5),
+        "daemon absent doit sortir avec le code 5 (F015) : stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stdout.is_empty());
+    let err_json: Value =
+        serde_json::from_slice(&output.stderr).expect("diagnostic JSON attendu sur stderr");
+    assert!(err_json.get("error").and_then(Value::as_str).is_some());
 }
