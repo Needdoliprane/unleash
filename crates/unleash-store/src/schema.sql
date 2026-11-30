@@ -2319,18 +2319,42 @@ CREATE TRIGGER terminal_release_transition BEFORE UPDATE ON terminal_release_int
   (OLD.state='prepared' AND NEW.state IN ('retire_resolved','outcome_unknown') AND NEW.dispatch_id IS NOT NULL)
   OR(OLD.state='retire_resolved' AND NEW.state IN ('observed','outcome_unknown') AND NEW.dispatch_id IS OLD.dispatch_id)
   OR(OLD.state='outcome_unknown' AND NEW.state='disposed' AND NEW.dispatch_id IS OLD.dispatch_id
-   AND EXISTS(SELECT 1 FROM actions a WHERE a.action_id=OLD.action_id AND a.state='outcome_unknown')
+   AND EXISTS(SELECT 1 FROM actions a WHERE a.action_id=OLD.action_id AND a.state='observed_success')
    AND EXISTS(SELECT 1 FROM object_records o JOIN object_references f ON f.object_hash=o.object_hash
     WHERE o.object_hash=NEW.observation_object_hash AND o.state='live' AND f.state='live'
-     AND f.owner_kind='terminal_release_observation' AND f.owner_id=OLD.action_id AND f.source_field=OLD.dispatch_id)
-   AND EXISTS(SELECT 1 FROM events e WHERE e.event_id=NEW.disposition_event_id
-    AND e.event_type='TerminalReleaseHistoricalAttested' AND e.aggregate_type='terminal_control_intent'
-    AND e.aggregate_id=OLD.action_id AND e.aggregate_revision=NEW.revision AND e.causation_kind='command'
-    AND e.causation_receipt_id=OLD.receipt_id AND e.actor_id=OLD.actor_id
-    AND e.project_id=json_extract(OLD.context_json,'$.project_id') AND e.correlation_id=OLD.terminal_id
-    AND e.payload_state='full' AND json_extract(e.payload_json,'$.context_digest')=OLD.context_digest
-    AND json_extract(e.payload_json,'$.dispatch_id')=OLD.dispatch_id
-    AND json_extract(e.payload_json,'$.observation_object_hash')=NEW.observation_object_hash))
+     AND f.owner_kind='action' AND f.owner_id=OLD.action_id
+     AND f.source_field='terminal_release_history:'||OLD.dispatch_id)
+   AND EXISTS(SELECT 1 FROM events h WHERE h.event_type='TerminalReleaseHistoryObserved'
+    AND h.aggregate_type='action' AND h.aggregate_id=OLD.action_id
+    AND h.causation_kind='command' AND h.causation_receipt_id=OLD.receipt_id
+    AND h.project_id=json_extract(OLD.context_json,'$.project_id') AND h.correlation_id=OLD.terminal_id
+    AND h.payload_state='full' AND json_extract(h.payload_json,'$.context_digest')=OLD.context_digest
+    AND json_extract(h.payload_json,'$.dispatch_id')=OLD.dispatch_id
+    AND json_extract(h.payload_json,'$.observation_object_hash')=NEW.observation_object_hash)
+   AND EXISTS(SELECT 1 FROM events e JOIN events r ON r.event_id=e.causation_id
+    JOIN events hr ON hr.event_type='TerminalReleaseHistoryReferenced'
+     AND hr.aggregate_type='action' AND hr.aggregate_id=OLD.action_id
+     AND hr.causation_kind='command'
+     AND hr.causation_receipt_id=json_extract(e.payload_json,'$.history_receipt_id')
+     AND hr.project_id=json_extract(OLD.context_json,'$.project_id')
+     AND hr.correlation_id=OLD.terminal_id
+     AND hr.payload_state='full'
+     AND json_extract(hr.payload_json,'$.source_action_id')=OLD.action_id
+     AND json_extract(hr.payload_json,'$.source_dispatch_id')=OLD.dispatch_id
+     AND json_extract(hr.payload_json,'$.observation_object_hash')=NEW.observation_object_hash
+    WHERE e.event_id=NEW.disposition_event_id
+     AND e.event_type='TerminalReleaseDispositionRecorded' AND e.aggregate_type='terminal_control'
+     AND e.aggregate_id=OLD.terminal_id AND e.aggregate_revision=OLD.control_revision+1
+     AND e.causation_kind='event' AND e.causation_receipt_id IS NULL
+     AND e.project_id=json_extract(OLD.context_json,'$.project_id') AND e.correlation_id=OLD.terminal_id
+     AND e.payload_state='full'
+     AND json_extract(e.payload_json,'$.source_action_id')=OLD.action_id
+     AND json_extract(e.payload_json,'$.source_dispatch_id')=OLD.dispatch_id
+     AND json_extract(e.payload_json,'$.source_receipt_id')=OLD.receipt_id
+     AND json_extract(e.payload_json,'$.observation_object_hash')=NEW.observation_object_hash
+     AND r.event_type='ActionReconciled' AND r.aggregate_type='action'
+     AND r.aggregate_id=OLD.action_id AND r.causation_kind='command'
+     AND r.command_id=e.command_id AND r.command_actor_id=e.command_actor_id))
   OR(OLD.state='prepared' AND NEW.state='not_dispatched' AND NEW.dispatch_id IS NULL
    AND NOT EXISTS(SELECT 1 FROM action_dispatches WHERE action_id=OLD.action_id)
    AND NOT EXISTS(SELECT 1 FROM broker_dispatches WHERE action_id=OLD.action_id)
