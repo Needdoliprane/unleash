@@ -27,15 +27,13 @@ use unleash_store::{
     AdmissionCommit, AdmissionDecision, AdmissionEligibilityObservation, AdmissionUnit,
     AdmissionUrgency, AggregateKind, CallerAuthority, CommandMutation, CommitCommandRequest,
     CommitOutcome, ConfiguredProviderProfile, CutpointObserver, ExecutionPoolParams,
-    InitialContextPlan, PreparedAgentCreation, PreparedTaskAssignment, ProviderProfileConfiguration,
-    ProviderProfilePreparation, StoreConfig, StoreCutpoint, StoreError, UnleashStore,
-    WorkflowValidationRegistryScope, WriteCriticality,
+    InitialContextPlan, PreparedAgentCreation, PreparedTaskAssignment,
+    ProviderProfileConfiguration, ProviderProfilePreparation, StoreConfig, StoreCutpoint,
+    StoreError, UnleashStore, WorkflowValidationRegistryScope, WriteCriticality,
 };
 use unleash_testkit::local_test_dir;
 use uuid::Uuid;
-use workflow_run::workflow_task::{
-    Fixture, VERSION, initial_context_fixture, zero_call_limits,
-};
+use workflow_run::workflow_task::{Fixture, VERSION, initial_context_fixture, zero_call_limits};
 
 #[derive(Default)]
 struct ActivationCommitCutpoint(AtomicBool);
@@ -693,10 +691,17 @@ fn published_definition_hash(fixture: &Fixture) -> Sha256Digest {
 
 /// Publie une définition postérieure du même workflow : le run engagé garde la sienne.
 fn publish_later_workflow_version(fixture: &Fixture, definition_hash: Sha256Digest) {
-    let mut definition: Value =
-        serde_json::from_slice(&fixture.store.read_verified_object_bytes(definition_hash).unwrap())
-            .unwrap();
-    definition.as_object_mut().unwrap().insert("version".into(), json!(2));
+    let mut definition: Value = serde_json::from_slice(
+        &fixture
+            .store
+            .read_verified_object_bytes(definition_hash)
+            .unwrap(),
+    )
+    .unwrap();
+    definition
+        .as_object_mut()
+        .unwrap()
+        .insert("version".into(), json!(2));
     let bytes = canonicalize_to_vec(&definition).unwrap();
     let version = "fixture.prepared-workflow:v2";
     fixture.retain_object(&bytes, "workflow_version", version, "content_hash");
@@ -758,7 +763,8 @@ fn t_f005_001_prepares_the_pinned_task_for_its_admitted_attempt() {
     assert_eq!(task.definition_hash(), definition_hash);
     assert_eq!(task.contract_version_id(), "contract-v1");
     // Le run engagé porte sa compétence d'entrée épinglée ; elle est livrée avec la tâche.
-    let entry_skill = task.entry_skill().expect("the engaged run pins its entry skill");
+    assert!(task.entry_skill().is_some(), "le run engagé épingle sa compétence d entrée");
+    let entry_skill = task.entry_skill().unwrap();
     assert_eq!(
         entry_skill.pin().content_hash,
         Sha256Digest::from_bytes(&skill_bytes)
@@ -849,10 +855,8 @@ fn t_f005_001_resolves_the_committed_entry_skill_for_the_worker() {
 #[test]
 fn t_f005_001_worker_claim_keeps_a_prepared_legacy_assignment() {
     let directory = local_test_dir("f005-legacy-role-claim").unwrap();
-    let (fixture, _, skill_bytes, admission) = admit_prepared_port_entry_skill_task(
-        StoreConfig::new(directory.path()),
-        AgentLevel::N,
-    );
+    let (fixture, _, skill_bytes, admission) =
+        admit_prepared_port_entry_skill_task(StoreConfig::new(directory.path()), AgentLevel::N);
     let store = &fixture.store;
     let pool = store.global_execution_pool_id().unwrap();
     let before = store.execution_admission_snapshot(pool).unwrap();
@@ -892,18 +896,22 @@ fn t_f005_001_worker_claim_keeps_a_prepared_legacy_assignment() {
         .execution_admission_snapshot(store.global_execution_pool_id().unwrap())
         .unwrap();
     assert_eq!(queued.pool.current_occupation, 0);
-    assert!(queued.queued.iter().any(|candidate| {
-        candidate.unit == unit && candidate.eligibility_evidence.is_none()
-    }));
+    assert!(
+        queued.queued.iter().any(|candidate| {
+            candidate.unit == unit && candidate.eligibility_evidence.is_none()
+        })
+    );
     let evidence = record_synthetic_observation(&fixture, invocation);
-    assert!(store
-        .execution_admission_snapshot(store.global_execution_pool_id().unwrap())
-        .unwrap()
-        .queued
-        .iter()
-        .any(|candidate| {
-            candidate.unit == unit && candidate.eligibility_evidence == Some(evidence)
-        }));
+    assert!(
+        store
+            .execution_admission_snapshot(store.global_execution_pool_id().unwrap())
+            .unwrap()
+            .queued
+            .iter()
+            .any(|candidate| {
+                candidate.unit == unit && candidate.eligibility_evidence == Some(evidence)
+            })
+    );
     assert_synthetic_observation_never_admits(store, unit);
     let attempts = store
         .read_snapshot(|db, _| {
@@ -1031,7 +1039,10 @@ fn publish_later_entry_skill(
     caller: &CallerAuthority,
 ) {
     let mut skill: Value = fixture.bundle_document(Sha256Digest::from_bytes(skill_bytes));
-    skill.as_object_mut().unwrap().insert("version".into(), json!(2));
+    skill
+        .as_object_mut()
+        .unwrap()
+        .insert("version".into(), json!(2));
     let later_hash = workflow_run::publish_scoped_fixture_version(
         fixture,
         caller.actor_id.as_str(),

@@ -192,7 +192,8 @@ fn t_f005_001_delivers_pinned_task_after_activation() {
     );
     // La définition livrée est celle que le run a engagée, pas la version postérieure.
     let engaged: Value =
-        serde_json::from_slice(&store.read_verified_object_bytes(definition_hash).unwrap()).unwrap();
+        serde_json::from_slice(&store.read_verified_object_bytes(definition_hash).unwrap())
+            .unwrap();
     assert_eq!(
         engaged.pointer("/body/inputs/base_snapshot"),
         Some(&json!("fixture-snapshot-base"))
@@ -1336,7 +1337,10 @@ fn assign_and_admit_task(
 
 /// Définition postérieure du même workflow : le run engagé garde la sienne.
 fn register_later_task_definition(fixture: &Fixture, definition_hash: Sha256Digest) {
-    let v1 = fixture.store.read_verified_object_bytes(definition_hash).unwrap();
+    let v1 = fixture
+        .store
+        .read_verified_object_bytes(definition_hash)
+        .unwrap();
     let mut v2: Value = serde_json::from_slice(&v1).unwrap();
     v2.as_object_mut()
         .unwrap()
