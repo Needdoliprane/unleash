@@ -1157,9 +1157,18 @@ fn t_f003_005_store_lists_only_queued_task_assignments() {
     let with_task = id.clone();
     store
         .execute_in_writer_tx(WriteCriticality::Critical, move |tx, _| {
+            let task_id = Uuid::from_u128(0x5a01).to_string();
+            tx.execute(
+                "INSERT INTO tasks
+                    (task_id,mission_id,run_id,contract_version_id,scope_id,scope_revision,
+                     state,revision)
+                 VALUES (?1,'mission','00000000-0000-0000-0000-0000000000c8',
+                         'fixture-contract:v1','fixture',0,'queued',1)",
+                [&task_id],
+            )?;
             tx.execute(
                 "UPDATE invocations SET task_id=?2 WHERE invocation_id=?1",
-                rusqlite::params![id, Uuid::from_u128(0x5a01).to_string()],
+                rusqlite::params![id, task_id],
             )?;
             Ok(())
         })
