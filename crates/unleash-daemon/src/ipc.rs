@@ -66,6 +66,9 @@ pub(crate) struct DaemonRuntimeState {
     pub(crate) invocation_workers: crate::managed_workers::ManagedWorkers,
     pub(crate) provider_service_hosts:
         crate::provider_service_evaluation::ManagedProviderServiceHosts,
+    /// Validation TLS et coffre des secrets des sondes de génération distantes.
+    pub(crate) provider_transport:
+        crate::provider_probe_generation_service::RemoteProbeEnvironment,
     pub(crate) store: Arc<UnleashStore>,
     pub(crate) authority_generation: AuthorityGeneration,
     pub(crate) daemon_epoch: DaemonEpoch,

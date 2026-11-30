@@ -26,6 +26,58 @@ use unleash_store::{ManagedGenerationDispatchPermit, ManagedGenerationObservatio
 
 mod decision;
 
+/// Adaptateurs d'une sonde de génération distante : validation TLS et coffre des secrets.
+#[derive(Clone)]
+pub(crate) struct RemoteProbeEnvironment {
+    /// Racines de confiance de la validation TLS du transport de sonde.
+    pub(crate) tls_roots: unleash_model_router::probe_transport::ProbeTlsRoots,
+    /// Coffre résolu par le courtier, au seul dispatch autorisé.
+    pub(crate) keyring: Arc<dyn unleash_platform::KeyringPort>,
+}
+
+impl RemoteProbeEnvironment {
+    /// Assemble une validation TLS et un coffre déjà qualifiés.
+    pub(crate) fn new(
+        tls_roots: unleash_model_router::probe_transport::ProbeTlsRoots,
+        keyring: Arc<dyn unleash_platform::KeyringPort>,
+    ) -> Self {
+        Self { tls_roots, keyring }
+    }
+
+    /// Compose les adaptateurs d'une sonde distante depuis la configuration du daemon.
+    ///
+    /// # Errors
+    /// Refuse une racine TLS de fixture illisible.
+    pub(crate) fn from_config(
+        fixture_tls_roots: &[Vec<u8>],
+        keyring: Arc<dyn unleash_platform::KeyringPort>,
+    ) -> Result<Self, crate::DaemonError> {
+        use unleash_model_router::probe_transport::ProbeTlsRoots;
+        let tls_roots = if fixture_tls_roots.is_empty() {
+            ProbeTlsRoots::platform()
+        } else {
+            ProbeTlsRoots::pinned(fixture_tls_roots).map_err(|error| {
+                crate::DaemonError::InvalidConfiguration(format!(
+                    "racine TLS de fixture illisible : {error}"
+                ))
+            })?
+        };
+        Ok(Self::new(tls_roots, keyring))
+    }
+}
+
+impl Default for RemoteProbeEnvironment {
+    /// Plateforme pour la validation TLS ; aucun secret tant qu'aucun coffre n'est qualifié.
+    fn default() -> Self {
+        Self::new(
+            unleash_model_router::probe_transport::ProbeTlsRoots::platform(),
+            Arc::new(unleash_platform::UnavailableOsKeyring::new(
+                "Coffre fournisseur du daemon non qualifié",
+            )),
+        )
+    }
+}
+
 #[cfg(test)]
 type GenerationExchange = Box<
     dyn FnOnce(

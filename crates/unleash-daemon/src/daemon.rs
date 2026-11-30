@@ -699,6 +699,11 @@ impl UnleashDaemon {
         let (stopped_tx, stopped_rx) = watch::channel(None::<DrainReport>);
         let (drain_started_tx, _drain_started_rx) = watch::channel(false);
         let shared_mode = Arc::new(RwLock::new(DaemonMode::Recovering));
+        let provider_transport =
+            crate::provider_probe_generation_service::RemoteProbeEnvironment::from_config(
+                &config.provider_fixture_tls_roots,
+                Arc::clone(&config.provider_keyring),
+            )?;
 
         let state = Arc::new(DaemonRuntimeState {
             rendezvous_dir: rdv_dir.clone(),
@@ -710,6 +715,7 @@ impl UnleashDaemon {
                 crate::provider_service_evaluation::ManagedProviderServiceHosts::new(
                     rdv_dir.clone(),
                 ),
+            provider_transport,
             store: Arc::clone(&store),
             authority_generation: recovery_row.authority_generation,
             daemon_epoch: recovery_row.daemon_epoch,

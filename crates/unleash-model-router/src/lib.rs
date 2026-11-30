@@ -18,6 +18,8 @@ pub mod anthropic;
 pub mod anthropic_transport;
 /// One-attempt loopback TCP/TLS component; no HTTP or provider qualification.
 pub mod connect_transport;
+/// One generation probe to an approved remote destination, through the caller's broker.
+pub mod probe_transport;
 /// Internal, one-attempt passive Ollama inventory component; no product route.
 pub mod inventory_transport;
 /// Bounded decoder for the native Ollama Chat response stream.
@@ -48,6 +50,8 @@ mod ollama_transport_tests;
 mod openai_tests;
 #[cfg(test)]
 mod qualification_http;
+#[cfg(test)]
+mod probe_transport_tests;
 #[cfg(test)]
 mod transport_tests;
 
