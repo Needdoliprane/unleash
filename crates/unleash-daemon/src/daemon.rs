@@ -16,7 +16,8 @@ use unleash_domain::{
 };
 use unleash_platform::{
     ADMIN_PROOF_FILENAME, AuthorityLock, PlatformError, PlatformPaths, assert_not_under_claude,
-    bind_private_unix_listener, canonical_rendezvous_dir, current_boot_identity, effective_uid,
+    bind_private_unix_listener, current_boot_identity, effective_uid,
+    prepare_canonical_rendezvous_dir, prepare_rendezvous_dir_in_runtime_root,
     read_admin_credential, validate_rendezvous_dir, validate_socket_file, verify_same_uid_peer,
     write_private_file_atomic,
 };
@@ -425,6 +426,7 @@ impl Drop for DaemonHandle {
 fn resolve_paths_and_acquire_lock_blocking(
     explicit_data_root: Option<PathBuf>,
     explicit_rdv_dir: Option<PathBuf>,
+    runtime_root: Option<PathBuf>,
 ) -> Result<
     (
         PlatformPaths,
@@ -439,8 +441,15 @@ fn resolve_paths_and_acquire_lock_blocking(
     assert_not_under_claude(&data_root)?;
 
     let rdv_dir = match explicit_rdv_dir {
+        // Chemin explicite (`--rendezvous-dir`, tests et isolement) : créateur, inchangé.
         Some(p) => p,
-        None => canonical_rendezvous_dir()?,
+        // Chemin canonique par défaut : un seul candidat par OS, dérivé de l'UID effectif sans
+        // lire l'état du disque. Sous Linux, la racine runtime doit préexister et être qualifiée,
+        // sinon refus avant toute création (`REQ-CORE-001`).
+        None => match runtime_root {
+            Some(root) => prepare_rendezvous_dir_in_runtime_root(&root, effective_uid())?,
+            None => prepare_canonical_rendezvous_dir()?,
+        },
     };
     assert_not_under_claude(&rdv_dir)?;
 
@@ -466,7 +475,9 @@ impl UnleashDaemon {
     /// Démarre l'autorité daemon selon `config`.
     ///
     /// # Errors
-    /// Retourne [`DaemonError`] si le verrou OS échoue, `data_root` touche `.claude/`, ou le store échoue.
+    /// Retourne [`DaemonError`] si le verrou OS échoue, `data_root` touche `.claude/`, la racine
+    /// runtime du rendez-vous canonique par défaut est inutilisable (`failed_start`) ou le store
+    /// échoue.
     #[expect(
         clippy::too_many_lines,
         reason = "Séquence ordonnée de démarrage : chemins, verrou OS, store SQLite, recovery, socket IPC"
@@ -474,9 +485,14 @@ impl UnleashDaemon {
     pub async fn start(config: DaemonConfig) -> Result<DaemonStartOutcome, DaemonError> {
         let cfg_data_root = config.data_root.clone();
         let cfg_rdv_dir = config.rendezvous_dir.clone();
+        let cfg_runtime_root = config.runtime_root.clone();
         let (platform_paths, data_root, rdv_dir, lock_res) =
             tokio::task::spawn_blocking(move || {
-                resolve_paths_and_acquire_lock_blocking(cfg_data_root, cfg_rdv_dir)
+                resolve_paths_and_acquire_lock_blocking(
+                    cfg_data_root,
+                    cfg_rdv_dir,
+                    cfg_runtime_root,
+                )
             })
             .await
             .map_err(|e| {

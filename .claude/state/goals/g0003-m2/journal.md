@@ -8927,3 +8927,42 @@ REQ-SEC-007, REQ-TERM-003 et REQ-CORE-001 ne sont pas corrigées sur
 cette lignée ; tranches de report SEC-007-P, TERM-003-P, CORE-001-P et
 F011-B ouvertes. La fiche du goal cite encore sept SHA de l'ancienne
 lignée comme s'ils étaient sur le jalon : à corriger à la clôture.
+
+## 29 novembre — Deux tranches intégrées au jalon, gates de la composition
+
+ROOT (session ZCode). `goal/g0003-m2@ee35080c` : `bfea33da` → `7f0c6fce`
+(fusion de `task/g0003-m2/probe-budgets@175af549`) → `ee35080c` (fusion
+de `task/g0003-m2/rendezvous-linux-port@5c22abe7`). Gates complètes de
+la composition, banc commun, un invité, un marqueur par journal :
+renderer ×5, formatage, Clippy du workspace, campagne (954 réussites, 0
+échec, 28 ignorés), rustdoc, cargo-deny.
+`.claude/evidence/g0003-m2/compose-20261129/gates-m2comp/`.
+Probe-budgets : revues Spécification-avocat du diable et Standards, «
+intégrer sous conditions » ; les conditions de branche sont levées
+(`6d44fdc4`, `a68a9f8b`, `fea4f0cb`, `80050948`, `175af549`, `9ac4838d`,
+`cebac5a4`) ; la garde « profil du probe changé » est conservée (jumelle
+de la garde de politique, non redondante). Reste ouvert : la ligne «
+F012 · Placement distant approuvé » (REQ-MODEL-015, REQ-MODEL-006) ;
+`AC-F012-006` et `T-F012-006` non vérifiés de bout en bout.
+Rendez-vous Linux : revues Spécification-avocat du diable et Standards,
+« intégrer sous conditions ». Points ouverts rendus par les revues, à
+traiter avant publication sur `dev` ou à porter comme écarts :
+- précision de dossier de la source (`68e99fbf`) non portée : le dossier
+reste muet sur le candidat unique, le refus et la remédiation ; les cas
+que réalisent les témoins `T-F001-001` ne sont pas décrits ;
+- deux témoins dépendent de l'état réel de `/run/user/4242` et
+`/tmp/unleash-4242` (contrairement à la remise) ;
+- démarrage réel de `unleashd` sans `--rendezvous-dir` sur macOS :
+`not_run` ; les quatre témoins nouveaux de `unleash-platform` n'ont pas
+de `cfg` et tourneront sur le runner macOS de la CI ;
+- écart rendu : la GUI n'a aucune option de rendez-vous et ne peut pas
+joindre un démon démarré avec `--rendezvous-dir` ;
+- écart rendu : le repli macOS sous `/private/tmp` est de la même classe
+que le défaut corrigé sous Linux ;
+- écart rendu : `t_f011_005_real_daemon_commits_native_receipt_before_ca
+usal_sequence_one` est intermittent (un échec sur quatre au même SHA,
+rendez-vous explicite) ; préexistence sur la base non établie ;
+- non portés de la source : la réservation Windows (la crate reste Unix-
+only, sujet t1) ; les tests réels de la source non rejoués ; l'étiquette
+`failed_start` n'est prouvée que par le binaire réel, pas par un témoin
+du workspace.

@@ -1,6 +1,7 @@
 """Shared helpers for the OVPT Unleash design-package tools (standard library only)."""
 import json
 import os
+import re
 from pathlib import Path
 
 # Root files that belong to the design package export (presentation + agent bootstrap).
@@ -15,6 +16,16 @@ MEDIA = {
     ".html": "text/html",
 }
 IGNORED_NAMES = {".DS_Store", "__pycache__"}
+# Text files of the package that are read line by line to look for merge conflict markers.
+TEXT_SUFFIXES = {".md", ".txt", ".json", ".toml", ".py", ".html", ".yml", ".yaml", ".sql", ".ts", ".mjs", ".sh"}
+# A merge conflict marker alone on its line, at column 0: `<<<<<<< `, `>>>>>>> ` or exactly seven `=`.
+# Indented or padded lines are not markers (a rule of three or a decorator stays legal).
+CONFLICT_MARKER = re.compile(r"^(<<<<<<< |>>>>>>> |=======$)")
+
+
+def conflict_marker_lines(text: str) -> list[int]:
+    """1-based numbers of the lines of `text` that carry a merge conflict marker."""
+    return [n for n, line in enumerate(text.splitlines(), 1) if CONFLICT_MARKER.match(line)]
 
 
 def walk(base: Path, excluded_prefixes: tuple[str, ...] = ()):
