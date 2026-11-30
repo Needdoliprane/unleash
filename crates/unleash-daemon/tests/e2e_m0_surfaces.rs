@@ -243,16 +243,21 @@ async fn wait_for_screen_containing(
     draw_rx: &mut mpsc::UnboundedReceiver<String>,
     needles: &[&str],
 ) -> String {
-    tokio::time::timeout(WAIT_BOUND, async {
+    // Un rouge ne vaut que par son message : la dernière frame rendue accompagne le délai.
+    let mut last_frame = String::new();
+    let observed = tokio::time::timeout(WAIT_BOUND, async {
         while let Some(frame_text) = draw_rx.recv().await {
             if needles.iter().all(|n| frame_text.contains(n)) {
                 return frame_text;
             }
+            last_frame = frame_text;
         }
         panic!("Le flux de rendu TestBackend s'est fermé avant d'observer {needles:?}");
     })
-    .await
-    .expect("Délai dépassé en attente d'une frame TestBackend")
+    .await;
+    observed.unwrap_or_else(|_| {
+        panic!("Délai dépassé en attente d'une frame TestBackend contenant {needles:?} ; dernière frame rendue :\n{last_frame}")
+    })
 }
 
 async fn recv_gui_event_of_type(
@@ -508,7 +513,14 @@ async fn e2e_m0_cross_surface_cli_gui_tui_and_client_convergence() {
             })
             .await
             .unwrap();
-        wait_for_screen_containing(&mut draw_rx, &["GetStateSnapshot:", "watermark="]).await;
+        // F015 : le service d'ensemble projette l'instantané du vrai daemon dans la vue d'ensemble
+        // (un projet, sa mission en pause, la position de lecture) au lieu d'une notification brute.
+        let overview = wait_for_screen_containing(
+            &mut draw_rx,
+            &["À jour : 1 projets · 1 missions", "E2E-Surfaces", "paused"],
+        )
+        .await;
+        assert!(overview.contains("lecture seq"), "{overview}");
 
         let _ = ev_tx.send(Ok(Event::Key(KeyEvent::new(
             KeyCode::Char('3'),
@@ -533,7 +545,9 @@ async fn e2e_m0_cross_surface_cli_gui_tui_and_client_convergence() {
     assert!(final_tui_screen.contains("IPC v2: connecté"));
     assert!(!final_tui_screen.contains("Pool 3/5"));
     assert!(tui_state.agents.is_empty());
-    assert!(final_tui_screen.contains("GetStateSnapshot:"));
+    // L'instantané demandé au vrai daemon est chargé dans la vue d'ensemble (F015).
+    assert_eq!(tui_state.spaces.overview.projects.len(), 1);
+    assert_eq!(tui_state.spaces.overview.missions.len(), 1);
     assert!(final_tui_screen.contains("Espace : Agents"));
 
     // 6. Reprise de la mission via CLI `--json` (rev 2 -> 3) et vérification de convergence multi-surfaces
