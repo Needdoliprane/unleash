@@ -51,7 +51,8 @@ use unleash_store::{
     AdmissionCommit, BrokerEvaluation, BrokerIntent, BrokerPhase, BrokerPhaseRequest,
     CallerAuthority, GuardPolicyMode, GuardTransport, ManagedGenerationAdmission,
     ManagedGenerationAuthorizing, ManagedGenerationDispatchPermit, ManagedGenerationObservation,
-    PROVIDER_PROBE_VERB, PolicyIsolationMode, RemoteGenerationAdmission, StoreError, UnleashStore,
+    PROVIDER_PROBE_VERB, PolicyIsolationMode, RemoteGenerationAdmission,
+    RemoteGenerationPreDispatchRefusalReason, StoreError, UnleashStore,
 };
 use uuid::Uuid;
 
@@ -126,9 +127,13 @@ pub(super) async fn continue_staged_generation(
         return Ok(());
     };
     publish_cursor(state, admission.commit().event_cursor).await;
+    let remote_commit = match &admission {
+        GenerationAdmission::Remote(remote) => Some(remote.commit.clone()),
+        GenerationAdmission::Managed(_) => None,
+    };
     let store = Arc::clone(&state.store);
     let reader_activity = activity.clone();
-    let writer = tokio::task::spawn_blocking(move || {
+    let writer_result = tokio::task::spawn_blocking(move || {
         let _activity = reader_activity;
         let original = match &admission {
             GenerationAdmission::Managed(managed) => {
@@ -149,8 +154,100 @@ pub(super) async fn continue_staged_generation(
             progress: Mutex::new(GenerationProgress::default()),
         })
     })
-    .await??;
-    authorize_and_execute(state, activity, Arc::new(writer), transport).await
+    .await?;
+    let writer = match writer_result {
+        Ok(writer) => Arc::new(writer),
+        Err(error) => {
+            if let Some(commit) = remote_commit {
+                dispose_remote_commit_pre_dispatch(
+                    state,
+                    &activity,
+                    &commit,
+                    RemoteGenerationPreDispatchRefusalReason::AdmissionInvalidated,
+                )
+                .await;
+            }
+            return Err(error.into());
+        }
+    };
+    let outcome =
+        authorize_and_execute(state, activity.clone(), Arc::clone(&writer), transport).await;
+    if let Err(error) = &outcome
+        && !matches!(error, GenerationDecisionError::ApprovalRequired { .. })
+    {
+        dispose_remote_writer_pre_dispatch(state, &activity, &writer, error).await;
+    }
+    outcome
+}
+
+async fn dispose_remote_commit_pre_dispatch(
+    state: &Arc<DaemonRuntimeState>,
+    activity: &GenerationActivity,
+    commit: &AdmissionCommit,
+    reason: RemoteGenerationPreDispatchRefusalReason,
+) {
+    let store = Arc::clone(&state.store);
+    let writer_activity = activity.clone();
+    let commit = commit.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let _activity = writer_activity;
+        store.dispose_remote_generation_admission_without_dispatch(&commit, reason)
+    })
+    .await;
+    match result {
+        Ok(Ok(cursor)) => publish_cursor(state, cursor).await,
+        Ok(Err(error)) => tracing::warn!(
+            code = %error.error_code(),
+            reason = ?error.reason_code(),
+            "Libération pré-dispatch d'une admission distante refusée",
+        ),
+        Err(_) => tracing::warn!("Issue de la libération pré-dispatch distante indéterminée"),
+    }
+}
+
+async fn dispose_remote_writer_pre_dispatch(
+    state: &Arc<DaemonRuntimeState>,
+    activity: &GenerationActivity,
+    writer: &Arc<GenerationWriter>,
+    error: &GenerationDecisionError,
+) {
+    if !matches!(writer.admission, GenerationAdmission::Remote(_)) {
+        return;
+    }
+    let (dispatch_committed, authorized) = writer.pre_dispatch_state();
+    // Barrière stricte : dès qu'un marqueur de dispatch est durable, OutcomeUnknown prévaut.
+    if dispatch_committed {
+        return;
+    }
+    let reason = if !authorized {
+        RemoteGenerationPreDispatchRefusalReason::AuthorizationRefused
+    } else if matches!(error, GenerationDecisionError::Probe(_)) {
+        RemoteGenerationPreDispatchRefusalReason::PreparationRefused
+    } else {
+        RemoteGenerationPreDispatchRefusalReason::DispatchRefused
+    };
+    let store = Arc::clone(&state.store);
+    let writer_activity = activity.clone();
+    let writer = Arc::clone(writer);
+    let result = tokio::task::spawn_blocking(move || {
+        let _activity = writer_activity;
+        let GenerationAdmission::Remote(remote) = &writer.admission else {
+            return Ok(None);
+        };
+        let refusal = remote.bind_pre_dispatch_refusal(reason)?;
+        store.commit_remote_generation_pre_dispatch_refusal(remote, &refusal).map(Some)
+    })
+    .await;
+    match result {
+        Ok(Ok(Some(cursor))) => publish_cursor(state, cursor).await,
+        Ok(Ok(None)) => {}
+        Ok(Err(dispose_error)) => tracing::warn!(
+            code = %dispose_error.error_code(),
+            reason = ?dispose_error.reason_code(),
+            "Libération pré-dispatch d'une sonde distante refusée",
+        ),
+        Err(_) => tracing::warn!("Issue de la libération pré-dispatch distante indéterminée"),
+    }
 }
 
 async fn authorize_and_execute(
@@ -212,7 +309,10 @@ async fn authorize_and_execute(
         policy,
     )?;
     let decision = match broker.authorize_action(intent, &authority).await? {
-        AuthorizationOutcome::Authorized(decision) => decision,
+        AuthorizationOutcome::Authorized(decision) => {
+            writer.mark_authorized();
+            decision
+        }
         AuthorizationOutcome::ApprovalRequired {
             action_id,
             evaluation_id,
@@ -224,7 +324,8 @@ async fn authorize_and_execute(
             });
         }
     };
-    // A generic preparation failure leaves the admission held for reconciliation.
+    // Pour une sonde managée, un échec générique laisse l'admission tenue pour réconciliation ;
+    // pour une sonde distante, tout échec avant marqueur de dispatch est libéré par le writer.
     let secrets = secrets_for(state, &transport);
     let dispatch = BrokerDispatch {
         broker: &broker,
@@ -624,6 +725,7 @@ struct GenerationWriter {
 #[derive(Default)]
 struct GenerationProgress {
     decision_revision: Option<Revision>,
+    authorized: bool,
     dispatch: Option<GenerationDispatch>,
 }
 
@@ -677,6 +779,18 @@ impl GenerationDispatch {
 }
 
 impl GenerationWriter {
+    fn mark_authorized(&self) {
+        if let Ok(mut progress) = self.progress.lock() {
+            progress.authorized = true;
+        }
+    }
+
+    fn pre_dispatch_state(&self) -> (bool, bool) {
+        self.progress.lock().map_or((true, false), |progress| {
+            (progress.dispatch.is_some(), progress.authorized)
+        })
+    }
+
     fn managed(&self) -> Option<&ManagedGenerationAdmission> {
         match &self.admission {
             GenerationAdmission::Managed(admission) => Some(admission),

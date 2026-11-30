@@ -40,7 +40,9 @@ pub use remote::{
     RemoteProbeTransport, RemoteProxyPolicy, RemoteRedirectPolicy, RemoteTlsPolicy,
 };
 pub(crate) use remote::{RemoteQualification, qualification};
-pub(super) use remote::{admitted_generation_at_state, admitted_remote_inputs_at_state};
+pub(super) use remote::{
+    admitted_generation_at_state, admitted_remote_inputs_at_state, refresh_waiting_remote_probes,
+};
 
 use super::authorizing::{read_bound_record, verify_live_generation};
 use super::{FIXTURE_PROMPT, unavailable};

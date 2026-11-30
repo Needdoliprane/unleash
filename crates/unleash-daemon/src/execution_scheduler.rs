@@ -12,7 +12,8 @@ use unleash_scheduler::{
 use unleash_store::{
     AdmissionDecision, AdmissionOutcome, AdmissionSnapshotToken, AdmissionUnit, AdmissionUrgency,
     BudgetReservationRequest, CallerAuthority, ExecutionAdmissionSnapshot,
-    ManagedGenerationAdmission, RemoteGenerationAdmission, StoreError, UnleashStore,
+    ManagedGenerationAdmission, RemoteGenerationAdmission,
+    RemoteGenerationPreDispatchRefusalReason, StoreError, UnleashStore,
 };
 use uuid::Uuid;
 
@@ -90,10 +91,25 @@ pub(crate) fn schedule_remote_generation(
             decision_for_executor(snapshot, &mut inputs, |selected| selected == unit)
         })?;
     let admitted = match outcome {
-        AdmissionOutcome::Admitted(commit) => {
-            let inputs = store.read_admitted_remote_probe(&commit)?;
-            Some(RemoteGenerationAdmission { commit, inputs })
-        }
+        AdmissionOutcome::Admitted(commit) => match store.read_admitted_remote_probe(&commit) {
+            Ok(inputs) => Some(RemoteGenerationAdmission { commit, inputs }),
+            Err(error) => {
+                // REQ-MODEL-006/016 : aucune fuite de place, bail ni budget avant dispatch.
+                if let Err(dispose_error) = store
+                    .dispose_remote_generation_admission_without_dispatch(
+                        &commit,
+                        RemoteGenerationPreDispatchRefusalReason::AdmissionInvalidated,
+                    )
+                {
+                    tracing::warn!(
+                        code = %dispose_error.error_code(),
+                        reason = ?dispose_error.reason_code(),
+                        "Libération pré-dispatch d'une admission distante non confirmée",
+                    );
+                }
+                return Err(error);
+            }
+        },
         AdmissionOutcome::Unchanged => None,
     };
     Ok((admitted, decision))

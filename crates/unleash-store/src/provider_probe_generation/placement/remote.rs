@@ -27,8 +27,8 @@ use super::admission_handoff::pending_evaluation;
 use super::{
     AdmittedGeneration, FIELD, MAX_PLACEMENT_BYTES, OBSERVER, OWNER, Observation, PREFIX,
     PlacementDisposition, PlacementHeader, RemoteObservation, SelectedAdmission,
-    admitted_chat_inputs_at_state, owned_body, selected_admission, unavailable, verified_fact,
-    verify_header, verify_observation_at_state,
+    admitted_chat_inputs_at_state, observe_eligibility, owned_body, selected_admission,
+    unavailable, verified_fact, verify_header, verify_live_grant, verify_observation_at_state,
 };
 use crate::commands::{DaemonStateRow, read_daemon_state_conn};
 use crate::objects::read_verified_evidence_bytes_bounded;
@@ -382,21 +382,103 @@ fn engaged(
     let hash: Sha256Digest = object_hash.parse()?;
     let bytes = read_verified_evidence_bytes_bounded(tx, config, hash, MAX_PLACEMENT_BYTES)?;
     let fact: Observation = serde_json::from_slice(&bytes)?;
-    let Observation::Remote(fact) = &fact else {
+    let Observation::Remote(remote_fact) = &fact else {
         return Err(unavailable(
             "placement déjà attribué à une autre méthode de placement",
         ));
     };
-    verify_header(tx, now, record, profile, &fact.header, ActionState::Authorizing)?;
-    verify(tx, record, profile, fact)?;
+    verify_header(tx, now, record, profile, &remote_fact.header, ActionState::Authorizing)?;
+    verify(tx, record, profile, remote_fact)?;
+    // Rejeu après contention : réobserve l'éligibilité si la capacité est désormais libre.
+    let pool = crate::budgets::tx_global_execution_pool_id(tx)?
+        .ok_or_else(|| unavailable("pool exécution absent avant admission génération"))?;
+    let snapshot = crate::admission::read_snapshot(tx, config, pool, now)?;
+    observe_eligibility(tx, config, now, profile, fact.server_key()?, (&fact, hash), &snapshot)?;
     Ok(Some(Engaged {
         evidence_id: evidence_id
             .parse()
             .map_err(|_| unavailable("identité du placement illisible"))?,
         evidence_digest: hash,
-        destination: fact.header.destination.clone(),
+        destination: remote_fact.header.destination.clone(),
         evaluation: pending_evaluation(tx, daemon, record)?,
     }))
+}
+
+/// Réobserve l'éligibilité des sondes distantes déjà placées et bloquées par capacité dès qu'une
+/// place de génération est libérée, afin qu'aucune sonde en file ne reste orpheline.
+pub(super) fn refresh_waiting_remote_probes(
+    tx: &Transaction<'_>,
+    config: &StoreConfig,
+    now: TimestampMs,
+) -> Result<(), StoreError> {
+    if config.clock_uncertain.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    let Some(pool) = crate::budgets::tx_global_execution_pool_id(tx)? else {
+        return Ok(());
+    };
+    let snapshot = crate::admission::read_snapshot(tx, config, pool, now)?;
+    let daemon = read_daemon_state_conn(tx)?;
+    for candidate in &snapshot.queued {
+        if candidate.eligibility_evidence.is_some() {
+            continue;
+        }
+        let AdmissionUnit::Probe(probe_id) = candidate.unit else {
+            continue;
+        };
+        let Some(record) = crate::provider_probes::read_context(tx, probe_id)? else {
+            continue;
+        };
+        if record.context.remote_endpoint.is_none() || !queued(tx, &record)? {
+            continue;
+        }
+        let Some(object_hash): Option<String> = tx
+            .query_row(
+                "SELECT object_hash FROM evidence
+                 WHERE action_id=?1 AND producer_id=?2 AND snapshot_ref GLOB (?3 || '*')",
+                params![record.context.action_id.to_string(), OBSERVER, PREFIX],
+                |row| row.get(0),
+            )
+            .optional()?
+        else {
+            continue;
+        };
+        let Ok(hash) = object_hash.parse::<Sha256Digest>() else {
+            continue;
+        };
+        let Ok(profile) = verify_live_grant(tx, &daemon, now, &record) else {
+            continue;
+        };
+        let Ok(bytes) =
+            read_verified_evidence_bytes_bounded(tx, config, hash, MAX_PLACEMENT_BYTES)
+        else {
+            continue;
+        };
+        let Ok(fact) = serde_json::from_slice::<Observation>(&bytes) else {
+            continue;
+        };
+        let Observation::Remote(remote_fact) = &fact else {
+            continue;
+        };
+        if verify_header(
+            tx,
+            now,
+            &record,
+            &profile,
+            &remote_fact.header,
+            ActionState::Authorizing,
+        )
+        .is_err()
+            || verify(tx, &record, &profile, remote_fact).is_err()
+        {
+            continue;
+        }
+        let Ok(server) = fact.server_key() else {
+            continue;
+        };
+        observe_eligibility(tx, config, now, &profile, server, (&fact, hash), &snapshot)?;
+    }
+    Ok(())
 }
 
 fn pending_decision(
@@ -697,7 +779,7 @@ impl UnleashStore {
     /// avec la place, dans la même transaction d'admission, avant tout réseau.
     ///
     /// # Errors
-    /// Refuse un contexte de sonde illisible.
+    /// Refuse un contexte de sonde illisible ou une tarification distante inconnue ou périmée.
     pub fn provider_probe_budget_proposal(
         &self,
         probe: ProviderProbeId,
@@ -709,6 +791,24 @@ impl UnleashStore {
             let context = &record.context;
             if context.profile.declared_locality == DataLocality::LocalOnly {
                 return Ok(None);
+            }
+            let pricing_status = crate::provider_probes::remote_pricing_status(
+                conn,
+                &context.preparation,
+                context.deadline.as_i64(),
+            )?;
+            match pricing_status {
+                PricingCheckStatus::Valid => {}
+                PricingCheckStatus::Missing => {
+                    return Err(StoreError::PricingUnknown {
+                        model_id: context.preparation.resolved_model_id.clone(),
+                    });
+                }
+                PricingCheckStatus::Stale { .. } => {
+                    return Err(StoreError::PricingStale {
+                        pricing_version: context.profile.pricing_version.clone(),
+                    });
+                }
             }
             let mut statement = conn.prepare(
                 "SELECT account_id,scope_type FROM budget_accounts WHERE currency='USD'
@@ -751,8 +851,7 @@ impl UnleashStore {
                 action_id: context.action_id,
                 model_id: context.preparation.resolved_model_id.clone(),
                 pricing_version: context.profile.pricing_version.clone(),
-                // La préparation a exigé un tarif valable jusqu'à l'échéance du probe.
-                pricing_status: PricingCheckStatus::Valid,
+                pricing_status,
                 max_request_hash: record.payload_digest(),
                 charges,
             }))

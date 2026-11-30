@@ -208,6 +208,15 @@ type TakePermit = Box<dyn FnOnce(ProbeDispatchPermit) -> Result<(), ProbeTranspo
 /// Adopts the observation before broker success is published.
 pub trait ProbeObservationPort: Send + Sync {
     /// Acknowledge exact adoption or preserve an unknown outcome.
+    ///
+    /// # Errors
+    /// Returns [`ProbeTransportError::StagingUnavailable`] (or another [`ProbeTransportError`])
+    /// when the observation cannot be durably staged for the committed dispatch, forcing the
+    /// caller to preserve an unknown outcome instead of claiming success.
+    ///
+    /// # Cancellation safety
+    /// Dropping the returned future before completion leaves the adoption status uncertain;
+    /// callers must treat a cancelled call as an unknown outcome and reconcile before retrying.
     fn persist<'a>(
         &'a self,
         observation: &'a ProbeObservation,

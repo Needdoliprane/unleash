@@ -51,4 +51,4 @@ tauri.workspace = true
 tempfile.workspace = true
 # Banc de la sonde distante : serveur TLS de boucle locale et secret de fixture (aucune clé réelle).
 secrecy.workspace = true
-tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs"] }
+tokio-rustls.workspace = true

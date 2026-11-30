@@ -24,7 +24,7 @@ use unleash_domain::{
     ProjectId, ProviderProbeId, ReceiptId, Revision, RunId, SecretRef, Sha256Digest, TimestampMs,
 };
 use unleash_protocol::{
-    EventCausationKind, ProviderDialectKind, ProviderServerManagement, Sensitivity,
+    EventCausationKind, ProviderDialectKind, ProviderPricing, ProviderServerManagement, Sensitivity,
     canonical_sha256,
 };
 
@@ -439,6 +439,75 @@ fn profile(conn: &Connection, reference: &str) -> Result<ProbeProfileSnapshot, S
     })
 }
 
+/// État tarifaire USD applicable d'un profil distant sur la fenêtre demandée (REQ-MODEL-006/011).
+///
+/// Un tarif distant exige la devise `USD` (celle des comptes budgétaires) ainsi que les taux
+/// d'entrée et de sortie explicitement renseignés : `None` reste inconnu, jamais zéro.
+pub(crate) fn remote_pricing_status(
+    conn: &Connection,
+    preparation: &ProviderProbePreparation,
+    deadline_ms: i64,
+) -> Result<crate::PricingCheckStatus, StoreError> {
+    let identity = preparation
+        .requested_profile_id
+        .parse::<uuid::Uuid>()
+        .map_err(|_| invalid("UUID du profil non canonique"))?;
+    let configured =
+        crate::provider_profiles::resolve(conn, identity, preparation.requested_profile_version)?
+            .ok_or_else(|| invalid("version exacte du profil absente"))?;
+    let entry = match configured.configuration.payload.pricing() {
+        ProviderPricing::UserImport { entry, .. } | ProviderPricing::UserDeclared { entry, .. } => {
+            entry
+        }
+        _ => return Ok(crate::PricingCheckStatus::Missing),
+    };
+    if entry.currency != "USD"
+        || entry.input_micros_per_million.is_none()
+        || entry.output_micros_per_million.is_none()
+    {
+        return Ok(crate::PricingCheckStatus::Missing);
+    }
+    if integer(entry.valid_until_ms)? < deadline_ms {
+        return Ok(crate::PricingCheckStatus::Stale {
+            stale_policy_warn: false,
+        });
+    }
+    Ok(crate::PricingCheckStatus::Valid)
+}
+
+fn ensure_remote_pricing_valid(
+    tx: &Transaction<'_>,
+    preparation: &ProviderProbePreparation,
+    profile: &ProbeProfileSnapshot,
+    deadline: i64,
+) -> Result<(), StoreError> {
+    if profile.declared_locality != DataLocality::ApprovedRemote {
+        return Ok(());
+    }
+    match remote_pricing_status(tx, preparation, deadline)? {
+        crate::PricingCheckStatus::Valid => {}
+        crate::PricingCheckStatus::Missing => {
+            return Err(StoreError::PricingUnknown {
+                model_id: preparation.resolved_model_id.clone(),
+            });
+        }
+        crate::PricingCheckStatus::Stale { .. } => {
+            return Err(invalid(
+                "tarification distante non valable sur la fenêtre du probe",
+            ));
+        }
+    }
+    if profile
+        .price_valid_until_ms
+        .is_none_or(|until| until.as_i64() < deadline)
+    {
+        return Err(invalid(
+            "tarification distante non valable sur la fenêtre du probe",
+        ));
+    }
+    Ok(())
+}
+
 fn ollama_endpoint(
     tx: &Transaction<'_>,
     preparation: &ProviderProbePreparation,
@@ -637,15 +706,7 @@ pub(crate) fn prepare_tx(
         .checked_add(integer(preparation.limits.timeout_ms)?)
         .ok_or_else(|| invalid("deadline probe hors plage"))?;
     let deadline = deadline.min(grant.expires_at_ms.as_i64());
-    if profile.declared_locality == DataLocality::ApprovedRemote
-        && profile
-            .price_valid_until_ms
-            .is_none_or(|until| until.as_i64() < deadline)
-    {
-        return Err(invalid(
-            "tarification distante non valable sur la fenêtre du probe",
-        ));
-    }
+    ensure_remote_pricing_valid(tx, preparation, &profile, deadline)?;
     let scope: i64 = if let Some(project) = project {
         tx.query_row(
             "SELECT revision FROM projects WHERE project_id=?1 AND state='active'",
@@ -1001,6 +1062,21 @@ pub(crate) fn validate_admission_budgets(
             return Err(StoreError::BudgetExhausted { account_id });
         }
         return Ok(());
+    }
+    if context.profile.declared_locality == DataLocality::ApprovedRemote {
+        match remote_pricing_status(tx, &context.preparation, context.deadline.as_i64())? {
+            crate::PricingCheckStatus::Valid => {}
+            crate::PricingCheckStatus::Missing => {
+                return Err(StoreError::PricingUnknown {
+                    model_id: context.preparation.resolved_model_id.clone(),
+                });
+            }
+            crate::PricingCheckStatus::Stale { .. } => {
+                return Err(StoreError::PricingStale {
+                    pricing_version: context.profile.pricing_version.clone(),
+                });
+            }
+        }
     }
     let [budget] = budgets else {
         return Err(invalid("budget du probe absent ou multiple"));

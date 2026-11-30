@@ -26,7 +26,7 @@ use crate::{
     AdmissionCommit, AdmissionUnit, AttestedProviderServiceLaunch, BrokerActionReceipt,
     BrokerObservationCause, BrokerPhase, BrokerPhaseCommit, BrokerPhaseRequest,
     ConfiguredProviderProfile, ExecutionContinuation, PreparedProviderProbe,
-    ProviderServiceBackend, StoreCutpoint, StoreError, UnleashStore, WriteCriticality,
+    ProviderServiceBackend, StoreConfig, StoreCutpoint, StoreError, UnleashStore, WriteCriticality,
     broker_writer::{
         ManagedGenerationObservationAccess,
         ManagedGenerationObservationOutcome::{self, ExpiredBeforeExchange, OutcomeUnknown, Success},
@@ -423,7 +423,7 @@ impl UnleashStore {
                 {
                     return Err(unavailable("fait natif de génération divergent"));
                 }
-                finish_generation_execution(tx, now, &binding, &admission, budget)?;
+                finish_generation_execution(tx, &config, now, &binding, &admission, budget)?;
             }
             Ok(commit)
         })
@@ -546,6 +546,7 @@ fn read_dispatch_marker(
 
 fn finish_generation_execution(
     tx: &Transaction<'_>,
+    config: &StoreConfig,
     now: TimestampMs,
     binding: &ManagedGenerationDispatchBinding,
     admission: &AdmissionCommit,
@@ -601,7 +602,8 @@ fn finish_generation_execution(
         continuation.daemon_epoch,
         &continuation,
     )?;
-    dispose_budget(tx, probe, binding.action_id, budget)
+    dispose_budget(tx, probe, binding.action_id, budget)?;
+    super::placement::refresh_waiting_remote_probes(tx, config, now)
 }
 
 /// Applique le sort budgétaire d'une issue terminale ; une sonde locale n'a aucune réservation.

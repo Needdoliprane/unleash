@@ -831,14 +831,18 @@ pub(crate) fn tx_reserve_budgets(
 }
 
 /// Coût d'usage d'une sonde tarifiée au tarif inline figé de son profil, arrondi vers le haut
-/// en micro-unités (REQ-MODEL-006, REQ-MODEL-011).
+/// en micro-unités USD (REQ-MODEL-006, REQ-MODEL-011).
 ///
-/// Reste inconnu (`None`) dès qu'un jeton d'entrée ou de sortie manque, ou qu'un taux manque
-/// pour une catégorie de cache dont des jetons sont rapportés : un absent n'est jamais zéro.
+/// Reste inconnu (`None`) dès que la devise n'est pas `USD`, qu'un jeton d'entrée ou de sortie
+/// manque, ou qu'un taux manque pour une catégorie de cache dont des jetons sont rapportés :
+/// un absent n'est jamais zéro.
 pub(crate) fn priced_probe_cost(
     usage: &ProbeUsage,
     price: &InlineProviderPrice,
 ) -> Option<MicrosAmount> {
+    if price.currency != "USD" {
+        return None;
+    }
     let mut numerator = u128::from(usage.input?) * u128::from(price.input_micros_per_million?)
         + u128::from(usage.output?) * u128::from(price.output_micros_per_million?);
     for (tokens, rate) in [
