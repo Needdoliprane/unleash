@@ -248,18 +248,36 @@ pub struct LinuxSeccompFilter {
 
 impl LinuxSeccompFilter {
     /// Construit le filtre `seccomp-bpf` déterministe pour `arch`.
-    #[must_use]
-    pub fn for_arch(arch: LinuxSeccompArch) -> Self {
+    ///
+    /// Bloque l'ABI `x32` sous `x86_64` (`nr >= 0x4000_0000` → `EPERM`), impose `AUDIT_ARCH`
+    /// exact (`SECCOMP_RET_KILL_THREAD` sinon) et retourne `EPERM` sur tous les appels système
+    /// dangereux du profil strict.
+    ///
+    /// # Errors
+    /// Retourne [`StrictIsolationError::ObligationUnenforceable`] si la table d'appels système
+    /// dépasse la capacité d'offset de saut relatif (`u8::MAX`).
+    pub fn for_arch(arch: LinuxSeccompArch) -> Result<Self, StrictIsolationError> {
         const BPF_LD_W_ABS: u16 = 0x20;
         const BPF_JMP_JEQ_K: u16 = 0x15;
+        const BPF_JMP_JGE_K: u16 = 0x35;
         const BPF_RET_K: u16 = 0x06;
         const SECCOMP_RET_KILL_THREAD: u32 = 0x0000_0000;
         const SECCOMP_RET_ERRNO_EPERM: u32 = 0x0005_0001;
         const SECCOMP_RET_ALLOW: u32 = 0x7FFF_0000;
+        const X32_SYSCALL_BIT: u32 = 0x4000_0000;
+
+        const {
+            assert!(
+                LinuxSeccompArch::X86_64.blocked_syscall_table().len() <= (u8::MAX as usize) - 2
+            );
+            assert!(
+                LinuxSeccompArch::Aarch64.blocked_syscall_table().len() <= (u8::MAX as usize) - 2
+            );
+        }
 
         let table = arch.blocked_syscall_table();
         let count = table.len();
-        let mut insns = Vec::with_capacity(count + 6);
+        let mut insns = Vec::with_capacity(count + 7);
         insns.push(encode_sock_filter(BPF_LD_W_ABS, 0, 0, 4));
         insns.push(encode_sock_filter(BPF_JMP_JEQ_K, 1, 0, arch.audit_arch()));
         insns.push(encode_sock_filter(
@@ -270,9 +288,26 @@ impl LinuxSeccompFilter {
         ));
         insns.push(encode_sock_filter(BPF_LD_W_ABS, 0, 0, 0));
 
+        if arch == LinuxSeccompArch::X86_64 {
+            let x32_jump = u8::try_from(count + 1).map_err(|_| {
+                StrictIsolationError::ObligationUnenforceable {
+                    backend: String::from("linux-bubblewrap"),
+                    reason: String::from("table seccomp trop grande pour saut relatif BPF (x32)"),
+                    remediation: String::from("Réduire le nombre de règles seccomp par bloc"),
+                }
+            })?;
+            insns.push(encode_sock_filter(BPF_JMP_JGE_K, x32_jump, 0, X32_SYSCALL_BIT));
+        }
+
         let mut blocked_syscalls = Vec::with_capacity(count);
         for (idx, &(name, nr)) in table.iter().enumerate() {
-            let jump_to_deny = u8::try_from(count.saturating_sub(idx)).unwrap_or(1);
+            let jump_to_deny = u8::try_from(count - idx).map_err(|_| {
+                StrictIsolationError::ObligationUnenforceable {
+                    backend: String::from("linux-bubblewrap"),
+                    reason: String::from("dépassement d'offset de saut relatif seccomp-bpf"),
+                    remediation: String::from("Réduire le nombre de règles seccomp par bloc"),
+                }
+            })?;
             insns.push(encode_sock_filter(BPF_JMP_JEQ_K, jump_to_deny, 0, nr));
             blocked_syscalls.push(name);
         }
@@ -285,12 +320,12 @@ impl LinuxSeccompFilter {
         }
         let digest = Sha256Digest::from_bytes(&flat);
 
-        Self {
+        Ok(Self {
             arch,
             blocked_syscalls,
             bpf_instructions: insns,
             digest,
-        }
+        })
     }
 
     /// Sérialise les instructions `sock_filter` en flux d'octets contigu prêt pour `--seccomp`.
@@ -305,8 +340,8 @@ impl LinuxSeccompFilter {
 }
 
 const fn encode_sock_filter(code: u16, jt: u8, jf: u8, k: u32) -> [u8; 8] {
-    let [c0, c1] = code.to_ne_bytes();
-    let [k0, k1, k2, k3] = k.to_ne_bytes();
+    let [c0, c1] = code.to_le_bytes();
+    let [k0, k1, k2, k3] = k.to_le_bytes();
     [c0, c1, jt, jf, k0, k1, k2, k3]
 }
 
@@ -340,8 +375,17 @@ pub struct LinuxBwrapPlan {
 impl LinuxBwrapPlan {
     /// Retourne une copie de `bwrap_args` en insérant `--seccomp <fd>` juste avant le séparateur `--`
     /// pour un lanceur qui transmet le descripteur `seccomp-bpf` ouvert au processus enfant.
-    #[must_use]
-    pub fn args_with_seccomp_fd(&self, fd: i32) -> Vec<String> {
+    ///
+    /// # Errors
+    /// Retourne [`StrictIsolationError::ObligationUnenforceable`] si `fd < 0`.
+    pub fn args_with_seccomp_fd(&self, fd: i32) -> Result<Vec<String>, StrictIsolationError> {
+        if fd < 0 {
+            return Err(StrictIsolationError::ObligationUnenforceable {
+                backend: String::from("linux-bubblewrap"),
+                reason: format!("descripteur seccomp négatif interdit : {fd}"),
+                remediation: String::from("Fournir un descripteur seccomp valide (>= 0)"),
+            });
+        }
         let mut out = Vec::with_capacity(self.bwrap_args.len() + 2);
         let mut inserted = false;
         for arg in &self.bwrap_args {
@@ -356,7 +400,7 @@ impl LinuxBwrapPlan {
             out.push(String::from("--seccomp"));
             out.push(fd.to_string());
         }
-        out
+        Ok(out)
     }
 }
 
@@ -773,6 +817,7 @@ pub fn build_macos_seatbelt_profile(
 ) -> Result<MacOsSeatbeltProfile, StrictIsolationError> {
     const BACKEND: &str = "macos-seatbelt";
     let ports = validate_network_spec(spec, BACKEND)?;
+    let control_ports = dedup_sorted_ports(&spec.extra_loopback_control_ports);
     let validated = resolve_and_validate_isolation_paths(spec, BACKEND)?;
 
     let mut sbpl = String::new();
@@ -781,8 +826,14 @@ pub fn build_macos_seatbelt_profile(
 
     append_seatbelt_read_denials(&mut sbpl, spec.profile_kind, &validated.deny_reads, BACKEND)?;
     append_nested_worktree_read_allows(&mut sbpl, &validated, BACKEND)?;
+    append_seatbelt_claude_read_denials(&mut sbpl);
     append_seatbelt_write_rules(&mut sbpl, &validated.write_roots, BACKEND)?;
-    append_sbpl_network_rules(&mut sbpl, &ports);
+    append_sbpl_network_rules(
+        &mut sbpl,
+        spec.profile_kind,
+        spec.egress_proxy_addr,
+        &control_ports,
+    );
 
     let digest = Sha256Digest::from_bytes(sbpl.as_bytes());
     Ok(MacOsSeatbeltProfile {
@@ -836,14 +887,35 @@ pub fn build_linux_bwrap_plan_for_arch(
     spec: &StrictIsolationSpec,
     arch: LinuxSeccompArch,
 ) -> Result<LinuxBwrapPlan, StrictIsolationError> {
+    let env_home = std::env::var_os("HOME").map(PathBuf::from);
+    let env_cwd = std::env::current_dir().ok();
+    build_linux_bwrap_plan_with_context(
+        program,
+        args,
+        clean_env,
+        spec,
+        arch,
+        env_home.as_deref(),
+        env_cwd.as_deref(),
+    )
+}
+
+/// Variante déterministe de [`build_linux_bwrap_plan_for_arch`] acceptant explicitement `home_dir`
+/// et `cwd_dir` (masquage `$HOME` et `.claude/` sans lecture globale d'état dans les tests).
+///
+/// # Errors
+/// Mêmes conditions d'erreur que [`build_linux_bwrap_plan`].
+pub fn build_linux_bwrap_plan_with_context(
+    program: &str,
+    args: &[String],
+    clean_env: &BTreeMap<String, String>,
+    spec: &StrictIsolationSpec,
+    arch: LinuxSeccompArch,
+    home_dir: Option<&Path>,
+    cwd_dir: Option<&Path>,
+) -> Result<LinuxBwrapPlan, StrictIsolationError> {
     const BACKEND: &str = "linux-bubblewrap";
-    if program.trim().is_empty() || program.contains('\0') {
-        return Err(StrictIsolationError::ObligationUnenforceable {
-            backend: String::from(BACKEND),
-            reason: String::from("programme enfant vide ou contenant un octet nul"),
-            remediation: String::from("Fournir un binaire cible valide"),
-        });
-    }
+    validate_bwrap_command_inputs(program, args, clean_env, BACKEND)?;
     let _ports = validate_network_spec(spec, BACKEND)?;
     let validated = resolve_and_validate_isolation_paths(spec, BACKEND)?;
     let control_ports = dedup_sorted_ports(&spec.extra_loopback_control_ports);
@@ -854,16 +926,16 @@ pub fn build_linux_bwrap_plan_for_arch(
         container_socket_path: PathBuf::from(CONTAINER_EGRESS_BRIDGE_SOCKET),
     });
 
-    let mut bwrap_args = build_base_bwrap_args(clean_env, &validated);
+    let mut bwrap_args = build_base_bwrap_args(
+        clean_env,
+        &validated,
+        spec.profile_kind,
+        home_dir,
+        cwd_dir,
+        BACKEND,
+    )?;
     if let Some(ref bridge) = egress_bridge {
         append_bwrap_egress_env(&mut bwrap_args, bridge);
-        if bridge.host_bridge_dir.is_dir() {
-            bwrap_args.push(String::from("--dir"));
-            bwrap_args.push(String::from(CONTAINER_EGRESS_BRIDGE_DIR));
-            bwrap_args.push(String::from("--bind"));
-            bwrap_args.push(bridge.host_bridge_dir.display().to_string());
-            bwrap_args.push(String::from(CONTAINER_EGRESS_BRIDGE_DIR));
-        }
     }
     if !control_ports.is_empty() {
         let joined: Vec<String> = control_ports.iter().map(u16::to_string).collect();
@@ -876,7 +948,7 @@ pub fn build_linux_bwrap_plan_for_arch(
     bwrap_args.push(program.to_owned());
     bwrap_args.extend(args.iter().cloned());
 
-    let seccomp_filter = LinuxSeccompFilter::for_arch(arch);
+    let seccomp_filter = LinuxSeccompFilter::for_arch(arch)?;
     let profile_digest = compute_linux_plan_digest(
         &bwrap_args,
         &seccomp_filter.digest,
@@ -893,10 +965,71 @@ pub fn build_linux_bwrap_plan_for_arch(
     })
 }
 
+fn validate_bwrap_command_inputs(
+    program: &str,
+    args: &[String],
+    clean_env: &BTreeMap<String, String>,
+    backend: &'static str,
+) -> Result<(), StrictIsolationError> {
+    if program.trim().is_empty() {
+        return Err(StrictIsolationError::ObligationUnenforceable {
+            backend: String::from(backend),
+            reason: String::from("programme enfant vide"),
+            remediation: String::from("Fournir un binaire cible valide"),
+        });
+    }
+    let prog_path = Path::new(program);
+    for comp in prog_path.components() {
+        if comp == Component::ParentDir {
+            return Err(StrictIsolationError::ObligationUnenforceable {
+                backend: String::from(backend),
+                reason: format!("traversée '..' interdite dans le programme '{program}'"),
+                remediation: String::from("Fournir un binaire cible hors traversée '..'"),
+            });
+        }
+    }
+    validate_no_claude_or_control(prog_path, backend)?;
+    if let Some(canon_prog) = canonicalize_with_existing_prefix(prog_path) {
+        validate_no_claude_or_control(&canon_prog, backend)?;
+    }
+
+    for arg in args {
+        if arg.contains('\0') {
+            return Err(StrictIsolationError::ObligationUnenforceable {
+                backend: String::from(backend),
+                reason: String::from("argument enfant contenant un octet nul"),
+                remediation: String::from("Assainir les arguments du processus enfant"),
+            });
+        }
+    }
+
+    for (key, val) in clean_env {
+        if key.is_empty() || key.contains(['\0', '=']) {
+            return Err(StrictIsolationError::ObligationUnenforceable {
+                backend: String::from(backend),
+                reason: format!("clé d'environnement invalide '{key}'"),
+                remediation: String::from("Fournir des noms de variables sans '=' ni octet nul"),
+            });
+        }
+        if val.contains('\0') {
+            return Err(StrictIsolationError::ObligationUnenforceable {
+                backend: String::from(backend),
+                reason: format!("valeur d'environnement contenant un octet nul pour '{key}'"),
+                remediation: String::from("Assainir les valeurs d'environnement enfant"),
+            });
+        }
+    }
+    Ok(())
+}
+
 fn build_base_bwrap_args(
     clean_env: &BTreeMap<String, String>,
     validated: &ValidatedIsolationPaths,
-) -> Vec<String> {
+    profile_kind: IsolationProfileKind,
+    home_dir: Option<&Path>,
+    cwd_dir: Option<&Path>,
+    backend: &'static str,
+) -> Result<Vec<String>, StrictIsolationError> {
     let mut bwrap_args = vec![
         String::from("--unshare-all"),
         String::from("--unshare-net"),
@@ -917,15 +1050,40 @@ fn build_base_bwrap_args(
         bwrap_args.push(val.clone());
     }
 
+    let mut pre_bind_masks = BTreeSet::new();
     for denied in &validated.deny_reads {
-        if denied.is_file() {
-            bwrap_args.push(String::from("--ro-bind"));
-            bwrap_args.push(String::from("/dev/null"));
-            bwrap_args.push(denied.display().to_string());
-        } else if denied.is_dir() {
-            bwrap_args.push(String::from("--tmpfs"));
-            bwrap_args.push(denied.display().to_string());
+        collect_mask_target(&mut pre_bind_masks, denied, &validated.write_roots, backend)?;
+    }
+    collect_home_mask_targets(
+        &mut pre_bind_masks,
+        home_dir,
+        profile_kind,
+        &validated.write_roots,
+        backend,
+    )?;
+
+    let mut post_bind_claude_masks = BTreeSet::new();
+    for wr in &validated.write_roots {
+        collect_claude_entries_in_dir(&mut post_bind_claude_masks, wr, backend)?;
+    }
+    if let Some(cwd) = cwd_dir {
+        let mut cwd_claude = BTreeSet::new();
+        collect_cwd_claude_entries(&mut cwd_claude, cwd, backend)?;
+        for entry in cwd_claude {
+            let under_write_root = validated
+                .write_roots
+                .iter()
+                .any(|wr| entry.starts_with(wr));
+            if under_write_root {
+                post_bind_claude_masks.insert(entry);
+            } else if !validated.deny_reads.iter().any(|d| entry.starts_with(d)) {
+                pre_bind_masks.insert(entry);
+            }
         }
+    }
+
+    for target in &pre_bind_masks {
+        append_bwrap_mask(&mut bwrap_args, target, false, backend)?;
     }
 
     for wr in &validated.write_roots {
@@ -935,7 +1093,180 @@ fn build_base_bwrap_args(
         bwrap_args.push(s);
     }
 
-    bwrap_args
+    for target in &post_bind_claude_masks {
+        append_bwrap_mask(&mut bwrap_args, target, true, backend)?;
+    }
+
+    Ok(bwrap_args)
+}
+
+fn collect_mask_target(
+    out: &mut BTreeSet<PathBuf>,
+    path: &Path,
+    write_roots: &[PathBuf],
+    backend: &'static str,
+) -> Result<(), StrictIsolationError> {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return Ok(());
+    };
+    if meta.file_type().is_symlink() {
+        if let Ok(canon) = fs::canonicalize(path) {
+            if write_roots
+                .iter()
+                .any(|wr| canon.starts_with(wr) || wr.starts_with(&canon))
+            {
+                return Err(StrictIsolationError::ObligationUnenforceable {
+                    backend: String::from(backend),
+                    reason: format!(
+                        "lien symbolique protégé '{}' pointe vers une racine d'écriture",
+                        path.display()
+                    ),
+                    remediation: String::from(
+                        "Retirer le lien symbolique vers la racine de travail",
+                    ),
+                });
+            }
+            out.insert(canon);
+        }
+        return Ok(());
+    }
+    if meta.is_dir() || meta.is_file() {
+        out.insert(path.to_path_buf());
+    }
+    Ok(())
+}
+
+fn collect_home_mask_targets(
+    out: &mut BTreeSet<PathBuf>,
+    home_dir: Option<&Path>,
+    profile_kind: IsolationProfileKind,
+    write_roots: &[PathBuf],
+    backend: &'static str,
+) -> Result<(), StrictIsolationError> {
+    let Some(home) = home_dir else {
+        return Ok(());
+    };
+    if home.as_os_str().is_empty()
+        || home.to_str().is_none_or(|s| s.chars().any(char::is_control))
+    {
+        return Ok(());
+    }
+    let mut home_variants = vec![normalize_curdir(home)];
+    if let Ok(canon) = fs::canonicalize(home)
+        && !home_variants.contains(&canon)
+    {
+        home_variants.push(canon);
+    }
+
+    let mut subpaths: Vec<&str> = HOME_SENSITIVE_SUBPATHS.to_vec();
+    if profile_kind == IsolationProfileKind::BrowserEngine {
+        subpaths.extend_from_slice(&BROWSER_SENSITIVE_HOME_SUBPATHS);
+    }
+
+    for base in &home_variants {
+        for sub in &subpaths {
+            let candidate = base.join(sub);
+            if write_roots
+                .iter()
+                .any(|wr| candidate == *wr || candidate.starts_with(wr))
+            {
+                continue;
+            }
+            collect_mask_target(out, &candidate, write_roots, backend)?;
+        }
+    }
+    Ok(())
+}
+
+fn collect_cwd_claude_entries(
+    out: &mut BTreeSet<PathBuf>,
+    cwd: &Path,
+    backend: &'static str,
+) -> Result<(), StrictIsolationError> {
+    let norm = normalize_curdir(cwd);
+    collect_claude_entries_in_dir(out, &norm, backend)?;
+    if let Ok(canon) = fs::canonicalize(&norm)
+        && canon != norm
+    {
+        collect_claude_entries_in_dir(out, &canon, backend)?;
+    }
+    Ok(())
+}
+
+fn collect_claude_entries_in_dir(
+    out: &mut BTreeSet<PathBuf>,
+    dir: &Path,
+    backend: &'static str,
+) -> Result<(), StrictIsolationError> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Ok(());
+    };
+    for entry_res in entries {
+        let Ok(entry) = entry_res else {
+            continue;
+        };
+        let name = entry.file_name();
+        if !name
+            .to_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case(CLAUDE_DIR_NAME))
+        {
+            continue;
+        }
+        let path = entry.path();
+        if let Ok(meta) = fs::symlink_metadata(&path)
+            && meta.file_type().is_symlink()
+        {
+            return Err(StrictIsolationError::ObligationUnenforceable {
+                backend: String::from(backend),
+                reason: format!(
+                    "lien symbolique '{CLAUDE_DIR_NAME}' interdit dans '{}'",
+                    dir.display()
+                ),
+                remediation: String::from(
+                    "Supprimer ou isoler le lien symbolique .claude hors du répertoire assigné",
+                ),
+            });
+        }
+        out.insert(path);
+    }
+    Ok(())
+}
+
+fn append_bwrap_mask(
+    bwrap_args: &mut Vec<String>,
+    target: &Path,
+    remount_ro_dir: bool,
+    backend: &'static str,
+) -> Result<(), StrictIsolationError> {
+    let Ok(meta) = fs::symlink_metadata(target) else {
+        return Ok(());
+    };
+    if meta.file_type().is_symlink() {
+        return Err(StrictIsolationError::ObligationUnenforceable {
+            backend: String::from(backend),
+            reason: format!(
+                "impossible de masquer de manière sûre le lien symbolique '{}'",
+                target.display()
+            ),
+            remediation: String::from(
+                "Utiliser des chemins canoniques directs hors liens symboliques",
+            ),
+        });
+    }
+    let path_str = target.display().to_string();
+    if meta.is_file() {
+        bwrap_args.push(String::from("--ro-bind"));
+        bwrap_args.push(String::from("/dev/null"));
+        bwrap_args.push(path_str);
+    } else if meta.is_dir() {
+        bwrap_args.push(String::from("--tmpfs"));
+        bwrap_args.push(path_str.clone());
+        if remount_ro_dir {
+            bwrap_args.push(String::from("--remount-ro"));
+            bwrap_args.push(path_str);
+        }
+    }
+    Ok(())
 }
 
 fn append_bwrap_egress_env(bwrap_args: &mut Vec<String>, bridge: &LinuxEgressBridgePlan) {
@@ -1045,12 +1376,19 @@ fn append_seatbelt_read_denials(
         let escaped = escape_sbpl_path(path, backend)?;
         let _ = writeln!(sbpl, "  (subpath \"{escaped}\")");
     }
-    sbpl.push_str("  (subpath \"/Library/Keychains\")\n");
-    sbpl.push_str("  (subpath \"/System/Library/Keychains\")\n");
-    sbpl.push_str("  (subpath \"/private/var/root/.ssh\")\n");
-    sbpl.push_str("  (subpath \"/private/var/root/Library/Keychains\")\n");
-    sbpl.push_str("  (regex #\"/\\.claude$\")\n");
-    sbpl.push_str("  (regex #\"/\\.claude/\")\n");
+    for fixed_subpath in [
+        "/Library/Keychains",
+        "/System/Volumes/Data/Library/Keychains",
+        "/System/Library/Keychains",
+        "/private/var/root/.ssh",
+        "/private/var/root/Library/Keychains",
+    ] {
+        let _ = writeln!(sbpl, "  (subpath \"{fixed_subpath}\")");
+        let ere = escape_ere_case_insensitive(fixed_subpath);
+        let _ = writeln!(sbpl, "  (regex #\"^{ere}$\")");
+        let _ = writeln!(sbpl, "  (regex #\"^{ere}/\")");
+    }
+    append_claude_ere_lines(sbpl);
 
     for sub in HOME_SENSITIVE_SUBPATHS {
         append_home_regex_denials(sbpl, sub);
@@ -1064,26 +1402,54 @@ fn append_seatbelt_read_denials(
     Ok(())
 }
 
+fn append_seatbelt_claude_read_denials(sbpl: &mut String) {
+    sbpl.push_str("(deny file-read*\n");
+    append_claude_ere_lines(sbpl);
+    sbpl.push_str(")\n");
+}
+
+fn append_claude_ere_lines(sbpl: &mut String) {
+    use std::fmt::Write as _;
+
+    let claude_ere = escape_ere_case_insensitive(CLAUDE_DIR_NAME);
+    let _ = writeln!(sbpl, "  (regex #\"/{claude_ere}$\")");
+    let _ = writeln!(sbpl, "  (regex #\"/{claude_ere}/\")");
+}
+
 fn append_home_regex_denials(sbpl: &mut String, subpath: &str) {
     use std::fmt::Write as _;
 
-    let escaped = escape_ere_literal(subpath);
-    for home_prefix in ["^/Users/[^/]+/", "^/home/[^/]+/"] {
+    let escaped = escape_ere_case_insensitive(subpath);
+    for home_prefix in [
+        "^/Users/[^/]+/",
+        "^/System/Volumes/Data/Users/[^/]+/",
+        "^/home/[^/]+/",
+    ] {
         let _ = writeln!(sbpl, "  (regex #\"{home_prefix}{escaped}$\")");
         let _ = writeln!(sbpl, "  (regex #\"{home_prefix}{escaped}/\")");
     }
 }
 
-fn escape_ere_literal(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len() + 4);
+fn escape_ere_case_insensitive(raw: &str) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::with_capacity(raw.len() * 4);
     for ch in raw.chars() {
-        if matches!(
+        if ch.is_ascii_alphabetic() {
+            let lower = ch.to_ascii_lowercase();
+            let upper = ch.to_ascii_uppercase();
+            let _ = write!(out, "[{lower}{upper}]");
+        } else if ch == '.' {
+            out.push_str("[.]");
+        } else if matches!(
             ch,
-            '.' | '+' | '*' | '?' | '^' | '$' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '\\'
+            '+' | '*' | '?' | '^' | '$' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '\\'
         ) {
             out.push('\\');
+            out.push(ch);
+        } else {
+            out.push(ch);
         }
-        out.push(ch);
     }
     out
 }
@@ -1137,19 +1503,38 @@ fn append_seatbelt_write_rules(
     sbpl.push_str("  (regex #\"^/dev/ttys[0-9]+$\")\n");
     sbpl.push_str(")\n");
     sbpl.push_str("(deny file-write*\n");
-    sbpl.push_str("  (regex #\"/\\.claude$\")\n");
-    sbpl.push_str("  (regex #\"/\\.claude/\")\n");
+    append_claude_ere_lines(sbpl);
     sbpl.push_str(")\n");
     Ok(())
 }
 
-fn append_sbpl_network_rules(sbpl: &mut String, allowed_ports: &[u16]) {
+fn append_sbpl_network_rules(
+    sbpl: &mut String,
+    profile_kind: IsolationProfileKind,
+    egress_proxy_addr: Option<SocketAddr>,
+    control_ports: &[u16],
+) {
     use std::fmt::Write as _;
 
     sbpl.push_str("(deny network*)\n");
-    sbpl.push_str("(allow network-bind (local ip \"localhost:*\"))\n");
-    sbpl.push_str("(allow network-inbound (local ip \"localhost:*\"))\n");
-    for port in allowed_ports {
+    if !control_ports.is_empty() {
+        for &port in control_ports {
+            let _ = writeln!(sbpl, "(allow network-bind (local ip \"localhost:{port}\"))");
+            let _ = writeln!(
+                sbpl,
+                "(allow network-inbound (local ip \"localhost:{port}\"))"
+            );
+        }
+    } else if profile_kind == IsolationProfileKind::BrowserEngine {
+        sbpl.push_str("(allow network-bind (local ip \"localhost:*\"))\n");
+        sbpl.push_str("(allow network-inbound (local ip \"localhost:*\"))\n");
+    }
+
+    let mut outbound_ports: BTreeSet<u16> = control_ports.iter().copied().collect();
+    if let Some(proxy_addr) = egress_proxy_addr {
+        outbound_ports.insert(proxy_addr.port());
+    }
+    for port in outbound_ports {
         let _ = writeln!(
             sbpl,
             "(allow network-outbound (remote ip \"localhost:{port}\"))"
@@ -1295,7 +1680,7 @@ fn validate_no_claude_or_control(
             reason: String::from("chemin non UTF-8 invalide pour profil d'isolation"),
             remediation: String::from("Utiliser des chemins UTF-8 valides"),
         })?;
-    if s.contains(['\0', '\n', '\r']) {
+    if s.chars().any(char::is_control) {
         return Err(StrictIsolationError::ObligationUnenforceable {
             backend: backend.to_owned(),
             reason: format!("caractère de contrôle interdit dans le chemin '{s}'"),
@@ -1304,7 +1689,9 @@ fn validate_no_claude_or_control(
     }
     for comp in path.components() {
         if let Component::Normal(segment) = comp
-            && segment == CLAUDE_DIR_NAME
+            && segment
+                .to_str()
+                .is_some_and(|name| name.eq_ignore_ascii_case(CLAUDE_DIR_NAME))
         {
             return Err(StrictIsolationError::ObligationUnenforceable {
                 backend: backend.to_owned(),
@@ -1371,37 +1758,107 @@ fn is_executable_file(path: &Path) -> bool {
 }
 
 #[cfg(test)]
+#[allow(clippy::indexing_slicing, clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
     use std::net::Ipv4Addr;
 
+    fn eval_cbpf(insns: &[[u8; 8]], arch: u32, nr: u32) -> u32 {
+        let mut pc = 0_usize;
+        let mut acc = 0_u32;
+        for _step in 0..1024 {
+            let raw = insns[pc];
+            let code = u16::from_le_bytes([raw[0], raw[1]]);
+            let jt = usize::from(raw[2]);
+            let jf = usize::from(raw[3]);
+            let k = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
+            pc += 1;
+            match code {
+                0x20 => {
+                    acc = match k {
+                        0 => nr,
+                        4 => arch,
+                        _ => panic!("unexpected seccomp_data offset {k}"),
+                    };
+                }
+                0x15 => pc += if acc == k { jt } else { jf },
+                0x35 => pc += if acc >= k { jt } else { jf },
+                0x06 => return k,
+                other => panic!("unexpected BPF opcode {other:#x}"),
+            }
+        }
+        panic!("BPF program did not terminate");
+    }
+
     #[test]
-    fn seccomp_filter_bytecode_is_valid_and_deterministic() {
-        let f1 = LinuxSeccompFilter::for_arch(LinuxSeccompArch::X86_64);
-        let f2 = LinuxSeccompFilter::for_arch(LinuxSeccompArch::X86_64);
+    fn seccomp_filter_bytecode_is_valid_little_endian_and_blocks_x32() {
+        let f1 = LinuxSeccompFilter::for_arch(LinuxSeccompArch::X86_64).unwrap();
+        let f2 = LinuxSeccompFilter::for_arch(LinuxSeccompArch::X86_64).unwrap();
         assert_eq!(f1, f2);
         assert_eq!(f1.to_bpf_bytes().len(), f1.bpf_instructions.len() * 8);
-        assert!(f1.bpf_instructions.len() >= 20);
-        // Première instruction : LD W ABS k=4 (seccomp_data.arch)
-        assert_eq!(f1.bpf_instructions.first().copied(), Some(encode_sock_filter(0x20, 0, 0, 4)));
-        // Avant-dernière : SECCOMP_RET_ALLOW, dernière : SECCOMP_RET_ERRNO(EPERM)
+
+        // Vérifie encodage little-endian explicite et opcodes attendus.
+        assert_eq!(
+            f1.bpf_instructions[0],
+            [0x20, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00]
+        );
         let len = f1.bpf_instructions.len();
         assert_eq!(
-            f1.bpf_instructions.get(len - 2).copied(),
-            Some(encode_sock_filter(0x06, 0, 0, 0x7FFF_0000))
+            f1.bpf_instructions[len - 2],
+            encode_sock_filter(0x06, 0, 0, 0x7FFF_0000)
         );
         assert_eq!(
-            f1.bpf_instructions.get(len - 1).copied(),
-            Some(encode_sock_filter(0x06, 0, 0, 0x0005_0001))
+            f1.bpf_instructions[len - 1],
+            encode_sock_filter(0x06, 0, 0, 0x0005_0001)
+        );
+
+        // Exécution symbolique cBPF sur x86_64 :
+        // 1. Mauvais AUDIT_ARCH -> SECCOMP_RET_KILL_THREAD (0)
+        assert_eq!(eval_cbpf(&f1.bpf_instructions, 0xC000_00B7, 0), 0x0000_0000);
+        // 2. ABI x32 (nr >= 0x4000_0000) -> SECCOMP_RET_ERRNO(EPERM) (0x0005_0001)
+        assert_eq!(
+            eval_cbpf(&f1.bpf_instructions, 0xC000_003E, 0x4000_0001),
+            0x0005_0001
+        );
+        // 3. Syscalls bloqués (ptrace=101, keyctl=250) -> EPERM
+        assert_eq!(
+            eval_cbpf(&f1.bpf_instructions, 0xC000_003E, 101),
+            0x0005_0001
+        );
+        assert_eq!(
+            eval_cbpf(&f1.bpf_instructions, 0xC000_003E, 250),
+            0x0005_0001
+        );
+        // 4. Syscall bénin (read=0) -> SECCOMP_RET_ALLOW (0x7FFF_0000)
+        assert_eq!(
+            eval_cbpf(&f1.bpf_instructions, 0xC000_003E, 0),
+            0x7FFF_0000
+        );
+
+        let arm = LinuxSeccompFilter::for_arch(LinuxSeccompArch::Aarch64).unwrap();
+        assert_eq!(
+            eval_cbpf(&arm.bpf_instructions, 0xC000_00B7, 40),
+            0x0005_0001
+        );
+        assert_eq!(
+            eval_cbpf(&arm.bpf_instructions, 0xC000_00B7, 219),
+            0x0005_0001
+        );
+        assert_eq!(
+            eval_cbpf(&arm.bpf_instructions, 0xC000_00B7, 63),
+            0x7FFF_0000
         );
     }
 
     #[test]
-    fn ere_escaping_escapes_dots_and_metacharacters() {
-        assert_eq!(escape_ere_literal(".claude"), "\\.claude");
+    fn ere_case_insensitive_escaping_escapes_dots_and_metacharacters() {
         assert_eq!(
-            escape_ere_literal(".local/share"),
-            "\\.local/share"
+            escape_ere_case_insensitive(".claude"),
+            "[.][cC][lL][aA][uU][dD][eE]"
+        );
+        assert_eq!(
+            escape_ere_case_insensitive(".local/share"),
+            "[.][lL][oO][cC][aA][lL]/[sS][hH][aA][rR][eE]"
         );
     }
 

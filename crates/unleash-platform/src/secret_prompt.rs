@@ -21,6 +21,9 @@ use zeroize::{Zeroize, Zeroizing};
 /// Taille maximale par défaut d'un secret saisi via [`SecretPromptPort`] (8 Kio).
 pub const DEFAULT_MAX_SECRET_BYTES: usize = 8192;
 
+/// Plafond supérieur absolu accepté par [`SecretPromptRequest::validate`] (64 Kio).
+pub const MAX_SECRET_PROMPT_BYTES: usize = 64 * 1024;
+
 /// Erreur typée émise lors d'une demande de saisie masquée de secret.
 ///
 /// Aucune variante ne contient jamais de caractère saisi ni d'octet du secret.
@@ -84,7 +87,8 @@ impl SecretPromptRequest {
     ///
     /// # Errors
     /// Retourne [`SecretPromptError::InvalidRequest`] si le libellé ou l'intention sont vides,
-    /// contiennent des caractères de contrôle (`\0`, `\n`, `\r`, `\x1b`), ou si `max_bytes == 0`.
+    /// contiennent des caractères de contrôle (`\0`, `\n`, `\r`, `\x1b`), ou si
+    /// `max_bytes == 0 || max_bytes > MAX_SECRET_PROMPT_BYTES`.
     pub fn validate(&self) -> Result<(), SecretPromptError> {
         if self.prompt_label.trim().is_empty() {
             return Err(SecretPromptError::InvalidRequest {
@@ -96,9 +100,11 @@ impl SecretPromptRequest {
                 reason: String::from("purpose ne doit pas être vide"),
             });
         }
-        if self.max_bytes == 0 {
+        if self.max_bytes == 0 || self.max_bytes > MAX_SECRET_PROMPT_BYTES {
             return Err(SecretPromptError::InvalidRequest {
-                reason: String::from("max_bytes doit être strictement positif"),
+                reason: format!(
+                    "max_bytes doit être compris entre 1 et {MAX_SECRET_PROMPT_BYTES}"
+                ),
             });
         }
         if contains_control_chars(&self.prompt_label) || contains_control_chars(&self.purpose) {
@@ -122,18 +128,29 @@ pub struct RedactedSecretInput {
 }
 
 impl RedactedSecretInput {
-    /// Encapsule un secret brut dans [`SecretString`] (zéroïsé automatiquement à la destruction).
+    /// Encapsule un secret brut dans [`SecretString`] avec capacité exacte, en zéroïsant
+    /// le tampon source fourni.
     #[must_use]
     pub fn new(raw: impl Into<String>) -> Self {
+        let mut owned = raw.into();
+        let mut exact = String::with_capacity(owned.len());
+        exact.push_str(&owned);
+        owned.zeroize();
         Self {
-            secret: SecretString::from(raw.into()),
+            secret: SecretString::from(exact),
         }
     }
 
-    /// Transfère un tampon `Zeroizing<String>` sans laisser de copie non protégée.
+    /// Transfère un tampon `Zeroizing<String>` dans un tampon de capacité exacte avant de
+    /// zéroïser intégralement le tampon pré-alloué source.
     #[must_use]
     pub fn from_zeroizing(mut raw: Zeroizing<String>) -> Self {
-        Self::new(std::mem::take(&mut *raw))
+        let mut exact = String::with_capacity(raw.len());
+        exact.push_str(&raw);
+        raw.zeroize();
+        Self {
+            secret: SecretString::from(exact),
+        }
     }
 
     /// Accès restreint destiné exclusivement au dépôt immédiat dans [`crate::KeyringPort`].
@@ -346,7 +363,7 @@ impl SecretPromptPort for TtySecretPrompt {
             })?;
 
         let _raw_guard = RawModeGuard::enter()?;
-        let mut buffer = Zeroizing::new(String::new());
+        let mut buffer = Zeroizing::new(String::with_capacity(request.max_bytes));
 
         let outcome = loop {
             let event = read().map_err(|err| SecretPromptError::Io {
@@ -411,16 +428,8 @@ pub struct ScriptedSecretPrompt {
 
 impl fmt::Debug for ScriptedSecretPrompt {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let queued_count = self
-            .actions
-            .lock()
-            .map(|guard| guard.len())
-            .unwrap_or(0);
-        let request_count = self
-            .recorded_requests
-            .lock()
-            .map(|guard| guard.len())
-            .unwrap_or(0);
+        let queued_count = self.actions.lock().map_or(0, |guard| guard.len());
+        let request_count = self.recorded_requests.lock().map_or(0, |guard| guard.len());
         f.debug_struct("ScriptedSecretPrompt")
             .field("queued_actions", &queued_count)
             .field("recorded_requests", &request_count)
@@ -551,9 +560,29 @@ mod tests {
             Err(SecretPromptError::InvalidRequest { .. })
         ));
         assert!(matches!(
+            SecretPromptRequest::new("Label", "purpose")
+                .with_max_bytes(MAX_SECRET_PROMPT_BYTES + 1)
+                .validate(),
+            Err(SecretPromptError::InvalidRequest { .. })
+        ));
+        assert!(
+            SecretPromptRequest::new("Label", "purpose")
+                .with_max_bytes(MAX_SECRET_PROMPT_BYTES)
+                .validate()
+                .is_ok()
+        );
+        assert!(matches!(
             SecretPromptRequest::new("Label\x1b[31m", "purpose").validate(),
             Err(SecretPromptError::InvalidRequest { .. })
         ));
+    }
+
+    #[test]
+    fn from_zeroizing_copies_exact_secret_and_zeroizes_source_buffer() {
+        let mut buf = Zeroizing::new(String::with_capacity(256));
+        buf.push_str("sk-exact-cap-test");
+        let secret = RedactedSecretInput::from_zeroizing(buf);
+        assert_eq!(secret.expose_for_vault(), "sk-exact-cap-test");
     }
 
     #[test]

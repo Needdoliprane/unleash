@@ -186,7 +186,7 @@ pub fn build_clean_child_env(
 
     for (k, v) in explicit_env {
         if !k.is_empty()
-            && !k.contains('\0')
+            && !k.contains(['\0', '='])
             && !v.contains('\0')
             && !k.starts_with("UNLEASH_HOST_")
         {
@@ -458,6 +458,7 @@ fn map_strict_isolation_error(err: StrictIsolationError) -> ProcessHostError {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use std::fs;
@@ -789,6 +790,14 @@ mod tests {
             build_linux_bwrap_plan("/bin/echo", &[], &BTreeMap::new(), &invalid_proxy),
             Err(ProcessHostError::IsolationObligationUnenforceable { .. })
         ));
+        assert!(proxy_plan.args_with_seccomp_fd(-1).is_err());
+        assert!(
+            proxy_plan
+                .args_with_seccomp_fd(7)
+                .unwrap()
+                .windows(2)
+                .any(|w| w == ["--seccomp", "7"])
+        );
     }
 
     #[test]

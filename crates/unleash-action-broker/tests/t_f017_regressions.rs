@@ -1687,13 +1687,35 @@ async fn t_f017_005_qualified_host_isolation_probe_combines_real_preflight_and_b
         "macos-seatbelt"
     );
 
+    // 1b. Sous Linux (même avec prévol bwrap OK), la sonde reste fail-closed tant que le pont
+    // UDS<->TCP et le descripteur --seccomp <fd> ne sont pas câblés dans unleash-process-host.
+    let linux_preflight = HostIsolationProbe::with_egress_proxy_and_preflight(
+        proxy.binding_proof(),
+        Arc::new(ScriptedPreflight(
+            HostIsolationOs::Linux,
+            Ok(String::from("linux-bwrap-unshare-net-v1")),
+        )),
+    );
+    assert!(matches!(
+        verify_isolation_requirements(&IsolationRequirements::strict_default(), &linux_preflight),
+        Err(ActionBrokerError::IsolationObligationUnenforceable { ref reason, .. })
+            if reason.contains("linux_bwrap_seccomp_and_egress_bridge_not_wired_in_host")
+    ));
+
     // 2. Prévol OS réel -> cohérent avec probe_host_isolation() (jamais de faux positif)
     let real_probe = HostIsolationProbe::with_egress_proxy(&proxy);
     match (
         probe_host_isolation(),
         verify_isolation_requirements(&IsolationRequirements::strict_default(), &real_probe),
     ) {
-        (Ok(report), Ok(backend)) => assert_eq!(backend, report.backend_name),
+        (Ok(report), Ok(backend)) if report.os == HostIsolationOs::MacOs => {
+            assert_eq!(backend, report.backend_name);
+        }
+        (Ok(report), Err(ActionBrokerError::IsolationObligationUnenforceable { reason, .. }))
+            if report.os == HostIsolationOs::Linux =>
+        {
+            assert!(reason.contains("linux_bwrap_seccomp_and_egress_bridge_not_wired_in_host"));
+        }
         (Err(_), Err(_)) => {}
         (os_res, broker_res) => panic!("incohérence OS ({os_res:?}) vs broker ({broker_res:?})"),
     }

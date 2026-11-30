@@ -54,6 +54,7 @@ pub use authority::{
 };
 pub use egress::{
     EgressAuditEvent, EgressError, EgressPolicy, EgressProxy, EgressProxyBinding, normalize_origin,
+    redact_url_for_audit,
 };
 pub use errors::PlatformError;
 pub use isolation::{
@@ -62,8 +63,9 @@ pub use isolation::{
     HostIsolationProbeReport, IsolationPreflightPort, IsolationProfileKind, LinuxBwrapPlan,
     LinuxEgressBridgePlan, LinuxSeccompArch, LinuxSeccompFilter, MacOsSeatbeltProfile,
     OsIsolationPreflight, StrictIsolationError, StrictIsolationSpec, build_linux_bwrap_plan,
-    build_linux_bwrap_plan_for_arch, build_macos_seatbelt_profile, probe_host_isolation,
-    probe_host_isolation_with, render_macos_seatbelt_profile,
+    build_linux_bwrap_plan_for_arch, build_linux_bwrap_plan_with_context,
+    build_macos_seatbelt_profile, probe_host_isolation, probe_host_isolation_with,
+    render_macos_seatbelt_profile,
 };
 pub use keyring::{
     KeyringBackendKind, KeyringError, KeyringPort, LocalSecureKeyring, SecretStatus,
@@ -90,9 +92,9 @@ pub use rendezvous::{
     write_private_file_atomic,
 };
 pub use secret_prompt::{
-    DEFAULT_MAX_SECRET_BYTES, RedactedSecretInput, ScriptedSecretPrompt, SecretBufferOutcome,
-    SecretPromptError, SecretPromptOutcome, SecretPromptPort, SecretPromptRequest,
-    TtySecretPrompt, evaluate_tty_key_event, evaluate_tty_paste,
+    DEFAULT_MAX_SECRET_BYTES, MAX_SECRET_PROMPT_BYTES, RedactedSecretInput, ScriptedSecretPrompt,
+    SecretBufferOutcome, SecretPromptError, SecretPromptOutcome, SecretPromptPort,
+    SecretPromptRequest, TtySecretPrompt, evaluate_tty_key_event, evaluate_tty_paste,
 };
 pub use tcp_listener::{
     TcpConnectionObservation, TcpListenerError, TcpListenerObservation, observe_owned_tcp_listener,

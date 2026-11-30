@@ -21,11 +21,11 @@
 //! - **Entrées PTY numérotées (`pty_input`)** : marqueur durable avant écriture au maître et reçu
 //!   durable après ; une coupure entre écriture et reçu classe l'entrée en `OutcomeUnknown` sans
 //!   jamais la répéter automatiquement.
-//! - **Mode `strict` Q-05 (`isolation`)** : génération et application fail-closed d'un profil
-//!   Seatbelt `/usr/bin/sandbox-exec` sur macOS, et construction de plan `bubblewrap` `--unshare-all` /
-//!   `--clearenv` sur Linux (`linux-bubblewrap`, sans filtre `seccomp` ni proxy monté en M0) ;
-//!   tout défaut de backend ou d'obligation retourne explicitement `IsolationUnavailable` sans
-//!   jamais basculer vers `standard`.
+//! - **Mode `strict` Q-05 (`isolation`)** : délégation à [`unleash_platform::isolation`] pour la
+//!   génération et l'application fail-closed d'un profil Seatbelt `/usr/bin/sandbox-exec` sur macOS,
+//!   et la construction d'un plan `bubblewrap` `--unshare-all` / `--unshare-net` / `--clearenv` /
+//!   `seccomp-bpf` et pont d'egress borné sur Linux (`linux-bubblewrap`) ; tout défaut de backend ou
+//!   d'obligation retourne explicitement `IsolationUnavailable` sans jamais basculer vers `standard`.
 //! - **Zéro modèle** : aucun client modèle, aucune clé API, aucune autonomie d'orchestration.
 //!
 //! ## Politique `unsafe`

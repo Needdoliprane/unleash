@@ -14,16 +14,17 @@ use serde::{Deserialize, Serialize};
 use unleash_domain::{LeaseId, ModelPolicy, RunId};
 use unleash_platform::egress::{
     EgressError, EgressPolicy as PlatformEgressPolicy, EgressProxy as PlatformEgressProxy,
-    EgressProxyBinding, normalize_origin as platform_normalize_origin,
+    normalize_origin as platform_normalize_origin, redact_url_for_audit,
 };
 use url::Url;
 
-pub use unleash_platform::egress::EgressAuditEvent;
+pub use unleash_platform::egress::{EgressAuditEvent, EgressProxyBinding};
 
 use crate::error::BrowserError;
 
 /// Politique d'egress autorisée par le manifeste du run navigateur.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EgressPolicy {
     /// Ensemble des origines normalisées (`scheme://host:port`) autorisées par le mandat.
     pub allowed_origins: BTreeSet<String>,
@@ -57,7 +58,7 @@ impl EgressPolicy {
     /// - [`BrowserError::EgressBlocked`] si le schéma ou les identifiants URL sont interdits.
     pub fn add_model_canary_url(&mut self, raw: &str) -> Result<(), BrowserError> {
         let parsed = Url::parse(raw).map_err(|err| BrowserError::InvalidConfiguration {
-            reason: format!("URL canari invalide '{raw}': {err}"),
+            reason: format!("URL canari invalide '{}': {err}", redact_url_for_audit(raw)),
         })?;
         self.model_canary_origins.insert(normalize_origin(&parsed)?);
         Ok(())
@@ -186,6 +187,7 @@ fn map_egress_error(err: EgressError) -> BrowserError {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use bytes::Bytes;
@@ -279,9 +281,30 @@ mod tests {
                 .iter()
                 .any(|ev| ev.allowed && ev.reason == "allowed_connect")
         );
+        let binding: EgressProxyBinding = proxy.binding_proof();
+        assert!(binding.is_active());
         proxy.shutdown().await;
+        assert!(!binding.is_active());
         upstream_set.shutdown().await;
         conn_set.shutdown().await;
+    }
+
+    #[test]
+    fn browser_egress_policy_denies_unknown_fields_and_redacts_canary_errors() {
+        let json = r#"{
+            "allowed_origins": [],
+            "model_canary_origins": [],
+            "block_redirects_outside_mandate": true,
+            "unknown_field": 1
+        }"#;
+        assert!(serde_json::from_str::<EgressPolicy>(json).is_err());
+
+        let mut policy = EgressPolicy::default();
+        let err = policy
+            .add_model_canary_url("notaurl://user:secret_can@bad/p?tok=leak")
+            .unwrap_err();
+        assert!(!err.to_string().contains("secret_can"));
+        assert!(!err.to_string().contains("leak"));
     }
 
     #[test]

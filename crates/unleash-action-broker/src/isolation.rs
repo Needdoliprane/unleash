@@ -13,7 +13,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use unleash_platform::egress::{EgressProxy, EgressProxyBinding};
 use unleash_platform::isolation::{
-    HostIsolationCapability, HostIsolationProbeReport, IsolationPreflightPort,
+    HostIsolationCapability, HostIsolationOs, HostIsolationProbeReport, IsolationPreflightPort,
     OsIsolationPreflight, StrictIsolationError, probe_host_isolation, probe_host_isolation_with,
 };
 
@@ -272,6 +272,26 @@ impl IsolationProbePort for QualifiedHostIsolationProbe {
             Err(err) => return map_strict_error_to_status(err, &req.required_capabilities),
         };
 
+        // Fail-closed sous Linux (E5) : tant que unleash-process-host ne câble pas
+        // un véritable relais UDS<->TCP dans --unshare-net et le passage effectif du
+        // descripteur --seccomp <fd>, QualifiedHostIsolationProbe refuse strictement
+        // de déclarer Available avec NetworkEgressProxyOnly.
+        if report.os == HostIsolationOs::Linux {
+            return IsolationBackendStatus::Unenforceable {
+                backend_name: report.backend_name,
+                missing_capabilities: BTreeSet::from([
+                    IsolationCapability::NetworkEgressProxyOnly,
+                    IsolationCapability::SubprocessInheritance,
+                ]),
+                reason: String::from(
+                    "linux_bwrap_seccomp_and_egress_bridge_not_wired_in_host : le relais UDS<->TCP dans --unshare-net et le passage --seccomp <fd> ne sont pas encore actifs dans unleash-process-host",
+                ),
+                remediation: String::from(
+                    "Exécuter sous macOS Seatbelt qualifié avec EgressProxy actif ou repasser explicitement le projet en standard",
+                ),
+            };
+        }
+
         let mut supported_capabilities = map_os_capabilities(&report);
         let addr = self.proxy_binding.addr();
         let proxy_valid =
@@ -503,19 +523,19 @@ mod tests {
     async fn qualified_probe_with_injected_preflight_attests_five_capabilities_and_fails_on_revoke()
     {
         let proxy = start_dummy_egress_proxy().await;
-        let ok_preflight = Arc::new(FakePreflight {
-            os: HostIsolationOs::Linux,
-            result: Ok(String::from("linux-bwrap-unshare-net-v1")),
+        let mac_ok_preflight = Arc::new(FakePreflight {
+            os: HostIsolationOs::MacOs,
+            result: Ok(String::from("macos-seatbelt-sbpl-v1")),
         });
         let probe = HostIsolationProbe::with_egress_proxy_and_preflight(
             proxy.binding_proof(),
-            ok_preflight,
+            mac_ok_preflight,
         );
 
         let backend =
             verify_isolation_requirements(&IsolationRequirements::strict_default(), &probe)
                 .unwrap();
-        assert_eq!(backend, "linux-bubblewrap");
+        assert_eq!(backend, "macos-seatbelt");
 
         let status = probe.probe_isolation(&IsolationRequirements::strict_default());
         match status {
@@ -531,6 +551,25 @@ mod tests {
             }
             other => panic!("attendu Available, reçu {other:?}"),
         }
+
+        // Sous Linux, même si bwrap passe le prévol, QualifiedHostIsolationProbe reste fail-closed
+        // tant que le relais UDS<->TCP et --seccomp <fd> ne sont pas câblés dans unleash-process-host.
+        let linux_preflight = Arc::new(FakePreflight {
+            os: HostIsolationOs::Linux,
+            result: Ok(String::from("linux-bwrap-unshare-net-v1")),
+        });
+        let linux_probe = HostIsolationProbe::with_egress_proxy_and_preflight(
+            proxy.binding_proof(),
+            linux_preflight,
+        );
+        let linux_err =
+            verify_isolation_requirements(&IsolationRequirements::strict_default(), &linux_probe)
+                .unwrap_err();
+        assert!(matches!(
+            linux_err,
+            ActionBrokerError::IsolationObligationUnenforceable { ref reason, .. }
+                if reason.contains("linux_bwrap_seccomp_and_egress_bridge_not_wired_in_host")
+        ));
 
         // Dès révocation du proxy, la capacité NetworkEgressProxyOnly retombe fail-closed.
         proxy.revoke();
@@ -610,7 +649,15 @@ mod tests {
         let qualified_res =
             verify_isolation_requirements(&IsolationRequirements::strict_default(), &real_probe);
         match (expected_os_ok, qualified_res) {
-            (Ok(report), Ok(backend)) => assert_eq!(backend, report.backend_name),
+            (Ok(report), Ok(backend)) if report.os == HostIsolationOs::MacOs => {
+                assert_eq!(backend, report.backend_name);
+            }
+            (
+                Ok(report),
+                Err(ActionBrokerError::IsolationObligationUnenforceable { reason, .. }),
+            ) if report.os == HostIsolationOs::Linux => {
+                assert!(reason.contains("linux_bwrap_seccomp_and_egress_bridge_not_wired_in_host"));
+            }
             (Err(_), Err(err)) => assert!(matches!(
                 err,
                 ActionBrokerError::IsolationBackendMissing { .. }

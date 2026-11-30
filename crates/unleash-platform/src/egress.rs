@@ -1,15 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Proxy d'egress HTTP/CONNECT local partagé lié au mandat d'exécution (`REQ-SEC-006`,
+//! Proxy d'egress HTTP/`CONNECT` local partagé lié au mandat d'exécution (`REQ-SEC-006`,
 //! `REQ-SEC-007`, `Q-05`, `F017`, `F019`).
 //!
 //! Filtre chaque requête HTTP et `CONNECT` selon la liste d'origines ou couples `host:port`
 //! autorisés ([`EgressPolicy`]), bloque les cibles `SSRF` (loopback sauf exception explicite de
 //! harnais local, IP privées `RFC 1918`, `CGNAT`, `link-local` / métadonnées cloud `169.254.169.254`,
-//! `ULA`, adresses non spécifiées, mappages IPv6 et résolution DNS vers ces plages), bloque toute
-//! redirection `3xx` sortant du mandat et bloque les origines canaris de modèles sous
-//! `ModelPolicy::Forbidden`.
+//! `ULA`, `6to4`, `SIIT`, `fec0::/10`, `64:ff9b:1::/48`, adresses non spécifiées et résolution
+//! `DNS` vers ces plages), élimine le `TOCTOU` `DNS` par connexion directe aux `SocketAddr`
+//! validés, valide l'en-tête `Host`, bloque les redirections `301/302/303/307/308` hors mandat,
+//! masque tout secret d'URL (`userinfo`, `query`, `fragment`) avant journalisation/erreur et bloque
+//! les canaris modèles sous `ModelPolicy::Forbidden`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::convert::Infallible;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -19,14 +21,13 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use bytes::Bytes;
-use http::{HeaderValue, Method, Request, Response, StatusCode, Uri};
+use http::uri::Authority;
+use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, Uri};
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Empty, Full};
 use hyper::body::Incoming;
 use hyper::service::service_fn;
-use hyper_util::client::legacy::Client as HyperClient;
-use hyper_util::client::legacy::connect::HttpConnector;
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::net::{TcpListener, TcpStream, lookup_host};
@@ -40,6 +41,7 @@ type TunnelFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 const MAX_CONCURRENT_PROXY_TASKS: usize = 128;
 const TUNNEL_QUEUE_CAPACITY: usize = 64;
+const MAX_EGRESS_AUDIT_EVENTS: usize = 4096;
 const PROXY_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const PROXY_IO_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -50,7 +52,7 @@ pub enum EgressError {
     /// Origine ou hôte bloqué par la politique d'egress, la garde `SSRF` ou `ModelPolicy::Forbidden`.
     #[error("Sortie réseau bloquée vers '{origin}' : {reason}")]
     EgressBlocked {
-        /// Origine ou cible refusée.
+        /// Origine ou cible refusée (toujours rédigée sans identifiants ni query string).
         origin: String,
         /// Motif fermé du blocage.
         reason: String,
@@ -63,17 +65,65 @@ pub enum EgressError {
     },
 }
 
+/// Rédige une URL ou autorité avant tout enregistrement d'audit, log ou erreur (`REQ-SEC-003`).
+///
+/// Remplace tout `userinfo` (`user:secret@`) par `[REDACTED]@` et supprime `query` et `fragment`.
+#[must_use]
+pub fn redact_url_for_audit(raw: &str) -> String {
+    if let Ok(parsed) = Url::parse(raw)
+        && matches!(parsed.scheme(), "http" | "https")
+        && let Some(host) = parsed.host_str()
+    {
+        let mut out = String::new();
+        out.push_str(parsed.scheme());
+        out.push_str("://");
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            out.push_str("[REDACTED]@");
+        }
+        out.push_str(host);
+        if let Some(port) = parsed.port() {
+            use std::fmt::Write as _;
+            let _ = write!(out, ":{port}");
+        }
+        out.push_str(parsed.path());
+        return out;
+    }
+
+    let without_query = raw.split(['?', '#']).next().unwrap_or("");
+    if let Some((scheme, rest)) = without_query.split_once("://") {
+        let (auth, tail) = match rest.find('/') {
+            Some(idx) => rest.split_at(idx),
+            None => (rest, ""),
+        };
+        let clean_auth = match auth.rsplit_once('@') {
+            Some((_, host_part)) => format!("[REDACTED]@{host_part}"),
+            None => auth.to_owned(),
+        };
+        return format!("{scheme}://{clean_auth}{tail}");
+    }
+
+    let (auth, tail) = match without_query.find('/') {
+        Some(idx) => without_query.split_at(idx),
+        None => (without_query, ""),
+    };
+    match auth.rsplit_once('@') {
+        Some((_, host_part)) => format!("[REDACTED]@{host_part}{tail}"),
+        None => without_query.to_owned(),
+    }
+}
+
 /// Politique d'egress autorisée par le mandat d'exécution (`Q-05` / `F017` / `F019`).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EgressPolicy {
     /// Ensemble des origines normalisées (`scheme://host:port`) autorisées par le mandat.
     pub allowed_origins: BTreeSet<String>,
     /// Ensemble des couples `host:port` explicitement autorisés (utile pour mandats `CONNECT`).
     #[serde(default)]
     pub allowed_host_ports: BTreeSet<String>,
-    /// Ensemble optionnel d'origines canaris de modèles à refuser sous `ModelPolicy::Forbidden`.
+    /// Ensemble d'origines canaris de modèles à refuser sous `ModelPolicy::Forbidden`.
     pub model_canary_origins: BTreeSet<String>,
-    /// Bloque toute redirection HTTP `3xx` pointant hors du périmètre autorisé.
+    /// Bloque toute redirection HTTP (`301/302/303/307/308`) pointant hors du mandat.
     pub block_redirects_outside_mandate: bool,
     /// Autorise explicitement les origines loopback déjà inscrites dans le mandat (fixtures
     /// locales uniquement), tout en maintenant le blocage `SSRF` pour toute autre IP ou DNS interne.
@@ -82,12 +132,13 @@ pub struct EgressPolicy {
 }
 
 impl EgressPolicy {
-    /// Construit une politique stricte autorisant uniquement les origines HTTP/HTTPS fournies,
+    /// Construit une politique stricte autorisant uniquement les origines `HTTP`/`HTTPS` fournies,
     /// en refusant toute cible `SSRF` (dont loopback, IP privées, `link-local` et métadonnées).
     ///
     /// # Errors
     /// - [`EgressError::InvalidConfiguration`] si une URL est invalide ou sans hôte/port.
-    /// - [`EgressError::EgressBlocked`] si le schéma, les identifiants URL ou une cible `SSRF` sont interdits.
+    /// - [`EgressError::EgressBlocked`] si le schéma, les identifiants URL ou une cible `SSRF`
+    ///   sont interdits.
     pub fn from_urls(allowed: &[&str]) -> Result<Self, EgressError> {
         Self::build_from_urls(allowed, false)
     }
@@ -106,8 +157,9 @@ impl EgressPolicy {
     /// Construit une politique autorisant uniquement les couples `host:port` fournis (anti-`SSRF` actif).
     ///
     /// # Errors
-    /// - [`EgressError::InvalidConfiguration`] si une entrée `host:port` est invalide ou porte `0`.
-    /// - [`EgressError::EgressBlocked`] si l'hôte est bloqué par la garde `SSRF`.
+    /// - [`EgressError::InvalidConfiguration`] si une entrée `host:port` est invalide, sans port ou
+    ///   porte `0`.
+    /// - [`EgressError::EgressBlocked`] si l'hôte contient `userinfo` ou est bloqué par la garde `SSRF`.
     pub fn from_host_ports(host_ports: &[&str]) -> Result<Self, EgressError> {
         Self::build_from_host_ports(host_ports, false)
     }
@@ -115,8 +167,10 @@ impl EgressPolicy {
     /// Variante de [`EgressPolicy::from_host_ports`] autorisant les hôtes loopback explicites.
     ///
     /// # Errors
-    /// - [`EgressError::InvalidConfiguration`] si une entrée `host:port` est invalide ou porte `0`.
-    /// - [`EgressError::EgressBlocked`] si l'hôte est bloqué par la garde `SSRF` non loopback.
+    /// - [`EgressError::InvalidConfiguration`] si une entrée `host:port` est invalide, sans port ou
+    ///   porte `0`.
+    /// - [`EgressError::EgressBlocked`] si l'hôte contient `userinfo` ou est bloqué par la garde
+    ///   `SSRF` non loopback.
     pub fn from_host_ports_allowing_loopback(host_ports: &[&str]) -> Result<Self, EgressError> {
         Self::build_from_host_ports(host_ports, true)
     }
@@ -128,7 +182,10 @@ impl EgressPolicy {
         let mut allowed_origins = BTreeSet::new();
         for raw in allowed {
             let parsed = Url::parse(raw).map_err(|err| EgressError::InvalidConfiguration {
-                reason: format!("URL d'origine autorisée invalide '{raw}' : {err}"),
+                reason: format!(
+                    "URL d'origine autorisée invalide '{}' : {err}",
+                    redact_url_for_audit(raw)
+                ),
             })?;
             let origin = normalize_origin(&parsed)?;
             validate_url_ssrf(&parsed, allow_explicit_loopback_origins, &origin)?;
@@ -149,30 +206,24 @@ impl EgressPolicy {
     ) -> Result<Self, EgressError> {
         let mut allowed_host_ports = BTreeSet::new();
         for raw in host_ports {
-            let candidate = format!("https://{raw}");
-            let parsed =
-                Url::parse(&candidate).map_err(|err| EgressError::InvalidConfiguration {
-                    reason: format!("Couple host:port autorisé invalide '{raw}' : {err}"),
-                })?;
-            let Some(port) = parsed.port() else {
-                return Err(EgressError::InvalidConfiguration {
-                    reason: format!("Port explicite manquant dans '{raw}'"),
-                });
-            };
-            if port == 0 {
-                return Err(EgressError::InvalidConfiguration {
-                    reason: format!("Port 0 interdit dans '{raw}'"),
-                });
-            }
-            let norm = normalize_origin(&parsed)?;
+            let (canon_host, port, parsed) = parse_strict_host_port(raw, None).map_err(|code| {
+                if code == "userinfo_in_url_forbidden" {
+                    EgressError::EgressBlocked {
+                        origin: redact_url_for_audit(raw),
+                        reason: String::from(code),
+                    }
+                } else {
+                    EgressError::InvalidConfiguration {
+                        reason: format!(
+                            "Couple host:port autorisé invalide '{}' ({code})",
+                            redact_url_for_audit(raw)
+                        ),
+                    }
+                }
+            })?;
+            let norm = format!("https://{canon_host}:{port}");
             validate_url_ssrf(&parsed, allow_explicit_loopback_origins, &norm)?;
-            let host = parsed
-                .host_str()
-                .ok_or_else(|| EgressError::InvalidConfiguration {
-                    reason: format!("Hôte manquant dans '{raw}'"),
-                })?
-                .to_ascii_lowercase();
-            allowed_host_ports.insert(format!("{host}:{port}"));
+            allowed_host_ports.insert(format!("{canon_host}:{port}"));
         }
         Ok(Self {
             allowed_origins: BTreeSet::new(),
@@ -189,7 +240,10 @@ impl EgressPolicy {
     /// - [`EgressError::InvalidConfiguration`] ou [`EgressError::EgressBlocked`] si l'URL est invalide.
     pub fn add_model_canary_url(&mut self, raw: &str) -> Result<(), EgressError> {
         let parsed = Url::parse(raw).map_err(|err| EgressError::InvalidConfiguration {
-            reason: format!("URL canari invalide '{raw}' : {err}"),
+            reason: format!(
+                "URL canari invalide '{}' : {err}",
+                redact_url_for_audit(raw)
+            ),
         })?;
         self.model_canary_origins.insert(normalize_origin(&parsed)?);
         Ok(())
@@ -205,41 +259,63 @@ impl EgressPolicy {
         origin: &str,
         model_policy: ModelPolicy,
     ) -> Result<(), EgressError> {
-        if model_policy == ModelPolicy::Forbidden && self.model_canary_origins.contains(origin) {
+        let redacted = redact_url_for_audit(origin);
+        let parsed = Url::parse(origin).map_err(|_| EgressError::EgressBlocked {
+            origin: redacted.clone(),
+            reason: String::from("invalid_origin"),
+        })?;
+        let normalized = normalize_origin(&parsed)?;
+
+        if model_policy == ModelPolicy::Forbidden && self.matches_model_canary(&parsed, &normalized)
+        {
             return Err(EgressError::EgressBlocked {
-                origin: origin.to_owned(),
+                origin: normalized,
                 reason: String::from("model_policy_forbidden"),
             });
         }
-        let parsed = Url::parse(origin).map_err(|_| EgressError::EgressBlocked {
-            origin: origin.to_owned(),
-            reason: String::from("invalid_origin"),
-        })?;
-        validate_url_ssrf(&parsed, self.allow_explicit_loopback_origins, origin)?;
+        validate_url_ssrf(&parsed, self.allow_explicit_loopback_origins, &normalized)?;
 
         let host_port = host_port_of(&parsed);
-        let in_origins = self.allowed_origins.contains(origin);
+        let in_origins = self.allowed_origins.contains(&normalized);
         let in_host_ports = host_port
             .as_deref()
             .is_some_and(|hp| self.allowed_host_ports.contains(hp));
         if !in_origins && !in_host_ports {
             return Err(EgressError::EgressBlocked {
-                origin: origin.to_owned(),
+                origin: normalized,
                 reason: String::from("origin_not_in_mandate"),
             });
         }
         Ok(())
     }
+
+    fn matches_model_canary(&self, target_url: &Url, normalized_origin: &str) -> bool {
+        if self.model_canary_origins.contains(normalized_origin) {
+            return true;
+        }
+        let Some(target_key) = canonical_canary_host_port(target_url) else {
+            return false;
+        };
+        for raw_canary in &self.model_canary_origins {
+            if let Ok(canary_url) = Url::parse(raw_canary)
+                && canonical_canary_host_port(&canary_url).as_deref() == Some(target_key.as_str())
+            {
+                return true;
+            }
+        }
+        false
+    }
 }
 
 /// Événement d'audit enregistré par le proxy d'egress pour chaque requête ou redirection filtrée.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EgressAuditEvent {
     /// Numéro séquentiel de l'événement au sein du proxy.
     pub sequence: u64,
     /// Méthode HTTP observée (`GET`, `POST`, `CONNECT`, etc.).
     pub method: String,
-    /// Cible demandée.
+    /// Cible demandée, rédigée sans `userinfo` ni `query`/`fragment`.
     pub target_url: String,
     /// Origine normalisée évaluée.
     pub resolved_origin: String,
@@ -263,34 +339,103 @@ pub fn normalize_origin(url: &Url) -> Result<String, EgressError> {
     let scheme = url.scheme().to_ascii_lowercase();
     if scheme != "http" && scheme != "https" {
         return Err(EgressError::EgressBlocked {
-            origin: url.as_str().to_owned(),
+            origin: redact_url_for_audit(url.as_str()),
             reason: format!("unsupported_scheme:{scheme}"),
         });
     }
     if !url.username().is_empty() || url.password().is_some() {
         return Err(EgressError::EgressBlocked {
-            origin: url.as_str().to_owned(),
+            origin: redact_url_for_audit(url.as_str()),
             reason: String::from("userinfo_in_url_forbidden"),
         });
     }
-    let host = url
-        .host_str()
-        .ok_or_else(|| EgressError::InvalidConfiguration {
-            reason: format!("URL sans hôte : '{url}'"),
-        })?
-        .to_ascii_lowercase();
+    let host = canonical_url_host(url)?;
     let port = url
         .port_or_known_default()
         .ok_or_else(|| EgressError::InvalidConfiguration {
-            reason: format!("URL sans port résoluble : '{url}'"),
+            reason: format!("URL sans port résoluble : '{}'", redact_url_for_audit(url.as_str())),
         })?;
+    if port == 0 {
+        return Err(EgressError::InvalidConfiguration {
+            reason: format!("Port 0 interdit dans '{}'", redact_url_for_audit(url.as_str())),
+        });
+    }
     Ok(format!("{scheme}://{host}:{port}"))
 }
 
+fn canonical_url_host(url: &Url) -> Result<String, EgressError> {
+    match url.host() {
+        Some(Host::Domain(domain)) => {
+            let trimmed = domain.trim_end_matches('.').to_ascii_lowercase();
+            if trimmed.is_empty() {
+                return Err(EgressError::InvalidConfiguration {
+                    reason: format!("Hôte vide dans '{}'", redact_url_for_audit(url.as_str())),
+                });
+            }
+            Ok(trimmed)
+        }
+        Some(Host::Ipv4(ip)) => Ok(ip.to_string()),
+        Some(Host::Ipv6(ip)) => Ok(format!("[{ip}]")),
+        None => Err(EgressError::InvalidConfiguration {
+            reason: format!("URL sans hôte : '{}'", redact_url_for_audit(url.as_str())),
+        }),
+    }
+}
+
 fn host_port_of(url: &Url) -> Option<String> {
-    let host = url.host_str()?.to_ascii_lowercase();
+    let host = canonical_url_host(url).ok()?;
     let port = url.port_or_known_default()?;
     Some(format!("{host}:{port}"))
+}
+
+fn canonical_canary_host_port(url: &Url) -> Option<String> {
+    let port = url.port_or_known_default()?;
+    let is_loopback = match url.host()? {
+        Host::Ipv4(ip) => ip.is_loopback(),
+        Host::Ipv6(ip) => {
+            ip.is_loopback()
+                || ip.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+        Host::Domain(domain) => is_loopback_domain(domain),
+    };
+    if is_loopback {
+        Some(format!("__loopback__:{port}"))
+    } else {
+        let host = canonical_url_host(url).ok()?;
+        Some(format!("{host}:{port}"))
+    }
+}
+
+fn parse_strict_host_port(
+    raw: &str,
+    default_port: Option<u16>,
+) -> Result<(String, u16, Url), &'static str> {
+    if raw.is_empty()
+        || raw != raw.trim()
+        || raw.contains(['/', '?', '#', '@'])
+        || raw.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        if raw.contains('@') {
+            return Err("userinfo_in_url_forbidden");
+        }
+        return Err("invalid_authority");
+    }
+    let authority: Authority = raw.parse().map_err(|_| "invalid_authority")?;
+    if authority.as_str().contains('@') {
+        return Err("userinfo_in_url_forbidden");
+    }
+    let port = match authority.port_u16() {
+        Some(0) => return Err("invalid_port_zero"),
+        Some(p) => p,
+        None => match default_port {
+            Some(def) => def,
+            None => return Err("missing_port"),
+        },
+    };
+    let candidate = format!("https://{}:{port}", authority.host());
+    let parsed = Url::parse(&candidate).map_err(|_| "invalid_authority")?;
+    let canon_host = canonical_url_host(&parsed).map_err(|_| "invalid_authority")?;
+    Ok((canon_host, port, parsed))
 }
 
 fn validate_url_ssrf(
@@ -299,16 +444,12 @@ fn validate_url_ssrf(
     origin_label: &str,
 ) -> Result<(), EgressError> {
     match url.host() {
-        Some(Host::Ipv4(ip)) => check_ip_ssrf(
-            IpAddr::V4(ip),
-            allow_explicit_loopback,
-            origin_label,
-        ),
-        Some(Host::Ipv6(ip)) => check_ip_ssrf(
-            IpAddr::V6(ip),
-            allow_explicit_loopback,
-            origin_label,
-        ),
+        Some(Host::Ipv4(ip)) => {
+            check_ip_ssrf(IpAddr::V4(ip), allow_explicit_loopback, origin_label)
+        }
+        Some(Host::Ipv6(ip)) => {
+            check_ip_ssrf(IpAddr::V6(ip), allow_explicit_loopback, origin_label)
+        }
         Some(Host::Domain(domain)) => {
             if is_metadata_hostname(domain) {
                 return Err(EgressError::EgressBlocked {
@@ -325,16 +466,15 @@ fn validate_url_ssrf(
             Ok(())
         }
         None => Err(EgressError::InvalidConfiguration {
-            reason: format!("URL sans hôte résoluble : '{url}'"),
+            reason: format!(
+                "URL sans hôte résoluble : '{}'",
+                redact_url_for_audit(url.as_str())
+            ),
         }),
     }
 }
 
-fn check_ip_ssrf(
-    ip: IpAddr,
-    allow_loopback: bool,
-    origin_label: &str,
-) -> Result<(), EgressError> {
+fn check_ip_ssrf(ip: IpAddr, allow_loopback: bool, origin_label: &str) -> Result<(), EgressError> {
     if let Some(code) = classify_restricted_ip(ip) {
         if code == "loopback" && allow_loopback {
             return Ok(());
@@ -387,11 +527,23 @@ fn classify_restricted_ipv6(ip: Ipv6Addr) -> Option<&'static str> {
         return Some("unspecified_ipv6");
     }
     let [s0, s1, s2, s3, s4, s5, s6, s7] = ip.segments();
-    let mapped_prefix = matches!(
+    // NAT64 local-use entier (64:ff9b:1::/48)
+    if [s0, s1, s2] == [0x0064, 0xff9b, 0x0001] {
+        return Some("nat64_local_ipv6");
+    }
+    // IPv4-translated SIIT entier (::ffff:0:0:0/96)
+    if [s0, s1, s2, s3, s4, s5] == [0, 0, 0, 0, 0xffff, 0] {
+        return Some("ipv4_translated_siit");
+    }
+    // 6to4 entier (2002::/16) — vecteur de rebond / relais anycast déprécié
+    if s0 == 0x2002 {
+        return Some("6to4_ipv6");
+    }
+    // IPv4-mapped (::ffff:0:0/96), IPv4-compatible (::/96) et NAT64 well-known (64:ff9b::/96)
+    if matches!(
         [s0, s1, s2, s3, s4, s5],
         [0, 0, 0, 0, 0, 0xffff] | [0, 0, 0, 0, 0, 0] | [0x0064, 0xff9b, 0, 0, 0, 0]
-    ) || [s0, s1, s2] == [0x0064, 0xff9b, 0x0001];
-    if mapped_prefix {
+    ) {
         let embedded = Ipv4Addr::from((u32::from(s6) << 16) | u32::from(s7));
         return classify_restricted_ipv4(embedded);
     }
@@ -400,6 +552,9 @@ fn classify_restricted_ipv6(ip: Ipv6Addr) -> Option<&'static str> {
     }
     if (s0 & 0xffc0) == 0xfe80 {
         return Some("link_local_ipv6");
+    }
+    if (s0 & 0xffc0) == 0xfec0 {
+        return Some("site_local_ipv6");
     }
     if ip.is_multicast() {
         return Some("multicast_ipv6");
@@ -432,9 +587,13 @@ async fn resolve_validated_addrs(
         Some(Host::Ipv4(ip)) => Ok(Some(vec![SocketAddr::new(IpAddr::V4(ip), port)])),
         Some(Host::Ipv6(ip)) => Ok(Some(vec![SocketAddr::new(IpAddr::V6(ip), port)])),
         Some(Host::Domain(domain)) => {
-            let explicit_loopback_domain = is_loopback_domain(domain);
-            let Ok(Ok(addrs)) =
-                tokio::time::timeout(PROXY_CONNECT_TIMEOUT, lookup_host((domain, port))).await
+            let clean_domain = domain.trim_end_matches('.');
+            let explicit_loopback_domain = is_loopback_domain(clean_domain);
+            let Ok(Ok(addrs)) = tokio::time::timeout(
+                PROXY_CONNECT_TIMEOUT,
+                lookup_host((clean_domain, port)),
+            )
+            .await
             else {
                 return Ok(None);
             };
@@ -462,52 +621,58 @@ struct ProxyState {
     lease_id: LeaseId,
     model_policy: ModelPolicy,
     policy: EgressPolicy,
+    alive: AtomicBool,
     revoked: AtomicBool,
     next_seq: AtomicU64,
     blocked_count: AtomicU64,
-    events: Mutex<Vec<EgressAuditEvent>>,
-    client: HyperClient<HttpConnector, ProxyBody>,
+    events: Mutex<VecDeque<EgressAuditEvent>>,
 }
 
 impl ProxyState {
     fn record_event(
         &self,
         method: &Method,
-        target_url: &str,
+        raw_target: &str,
         resolved_origin: &str,
         allowed: bool,
         reason: &str,
         redirect_target_origin: Option<String>,
     ) {
+        let safe_target = redact_url_for_audit(raw_target);
+        let safe_origin = redact_url_for_audit(resolved_origin);
+        let safe_redirect = redirect_target_origin.map(|r| redact_url_for_audit(&r));
         if !allowed {
             self.blocked_count.fetch_add(1, Ordering::SeqCst);
             tracing::warn!(
                 run_id = %self.run_id,
                 lease_id = %self.lease_id,
                 %method,
-                target_url,
-                resolved_origin,
+                target_url = %safe_target,
+                resolved_origin = %safe_origin,
                 reason,
-                ?redirect_target_origin,
+                redirect_target_origin = ?safe_redirect,
                 "EgressProxy a bloqué une sortie ou redirection hors mandat"
             );
         }
         let seq = self.next_seq.fetch_add(1, Ordering::SeqCst) + 1;
         if let Ok(mut guard) = self.events.lock() {
-            guard.push(EgressAuditEvent {
+            if guard.len() >= MAX_EGRESS_AUDIT_EVENTS {
+                let _ = guard.pop_front();
+            }
+            guard.push_back(EgressAuditEvent {
                 sequence: seq,
                 method: method.as_str().to_owned(),
-                target_url: target_url.to_owned(),
-                resolved_origin: resolved_origin.to_owned(),
+                target_url: safe_target,
+                resolved_origin: safe_origin,
                 allowed,
                 reason: reason.to_owned(),
-                redirect_target_origin,
+                redirect_target_origin: safe_redirect,
             });
         }
     }
 }
 
-/// Preuve vivante qu'un [`EgressProxy`] loopback est actuellement lié et non révoqué.
+/// Preuve vivante qu'un [`EgressProxy`] loopback est actif, non arrêté et non révoqué.
 #[derive(Debug, Clone)]
 pub struct EgressProxyBinding {
     addr: SocketAddr,
@@ -524,9 +689,17 @@ impl EgressProxyBinding {
     /// Indique si le proxy lié est toujours actif et non révoqué au moment du contrôle.
     #[must_use]
     pub fn is_active(&self) -> bool {
-        self.state
-            .upgrade()
-            .is_some_and(|st| !st.revoked.load(Ordering::SeqCst))
+        self.state.upgrade().is_some_and(|st| {
+            st.alive.load(Ordering::SeqCst) && !st.revoked.load(Ordering::SeqCst)
+        })
+    }
+}
+
+struct AcceptLoopAliveGuard(Arc<ProxyState>);
+
+impl Drop for AcceptLoopAliveGuard {
+    fn drop(&mut self) {
+        self.0.alive.store(false, Ordering::SeqCst);
     }
 }
 
@@ -562,17 +735,16 @@ impl EgressProxy {
                 reason: format!("Impossible de lire l'adresse locale d'EgressProxy : {err}"),
             })?;
 
-        let client = HyperClient::builder(TokioExecutor::new()).build_http::<ProxyBody>();
         let state = Arc::new(ProxyState {
             run_id,
             lease_id,
             model_policy,
             policy,
+            alive: AtomicBool::new(true),
             revoked: AtomicBool::new(false),
             next_seq: AtomicU64::new(0),
             blocked_count: AtomicU64::new(0),
-            events: Mutex::new(Vec::new()),
-            client,
+            events: Mutex::new(VecDeque::new()),
         });
 
         let (cancel_tx, accept_cancel_rx) = watch::channel(false);
@@ -651,13 +823,14 @@ impl EgressProxy {
         self.state
             .events
             .lock()
-            .map(|guard| guard.clone())
+            .map(|guard| guard.iter().cloned().collect())
             .unwrap_or_default()
     }
 
     /// Arrête proprement le serveur proxy ainsi que toutes les connexions et tunnels actifs.
     pub async fn shutdown(mut self) {
         self.revoke();
+        self.state.alive.store(false, Ordering::SeqCst);
         let _ = self.cancel_tx.send(true);
         if let Some(handle) = self.task.take() {
             let abort_handle = handle.abort_handle();
@@ -674,6 +847,7 @@ impl EgressProxy {
 impl Drop for EgressProxy {
     fn drop(&mut self) {
         self.state.revoked.store(true, Ordering::SeqCst);
+        self.state.alive.store(false, Ordering::SeqCst);
         let _ = self.cancel_tx.send(true);
         if let Some(handle) = self.task.take() {
             handle.abort();
@@ -687,6 +861,7 @@ async fn run_accept_loop(
     mut accept_cancel_rx: watch::Receiver<bool>,
     loop_cancel_rx: watch::Receiver<bool>,
 ) {
+    let _alive_guard = AcceptLoopAliveGuard(Arc::clone(&accept_state));
     let (tunnel_tx, mut tunnel_rx) = mpsc::channel::<TunnelFuture>(TUNNEL_QUEUE_CAPACITY);
     let mut child_tasks: JoinSet<()> = JoinSet::new();
 
@@ -766,54 +941,155 @@ async fn handle_proxy_request(
         return Ok(handle_connect_request(state, tunnel_tx, cancel_rx, req).await);
     }
 
-    let Ok(target_url) = extract_http_target_url(&req) else {
-        state.record_event(&method, &raw_target, "", false, "invalid_target_url", None);
-        return Ok(forbidden_response(
-            "invalid_target_url",
-            "URL cible invalide",
-        ));
-    };
+    let (target_url, origin, dial_addrs) =
+        match authorize_http_request(state, &method, &raw_target, &req).await {
+            Ok(ok) => ok,
+            Err(resp) => return Ok(resp),
+        };
+
+    forward_http_to_validated_addrs(state, req, &target_url, &origin, &dial_addrs).await
+}
+
+async fn authorize_http_request(
+    state: &ProxyState,
+    method: &Method,
+    raw_target: &str,
+    req: &Request<Incoming>,
+) -> Result<(Url, String, Vec<SocketAddr>), Response<ProxyBody>> {
+    let target_url = extract_and_validate_http_target(req).map_err(|reason| {
+        state.record_event(method, raw_target, "", false, reason, None);
+        forbidden_response(reason, "Requête ou en-tête Host invalide")
+    })?;
 
     let origin = match normalize_origin(&target_url) {
         Ok(o) => o,
         Err(EgressError::EgressBlocked { reason, .. }) => {
-            state.record_event(&method, target_url.as_str(), "", false, &reason, None);
-            return Ok(forbidden_response(
-                &reason,
-                "Origine refusée par EgressProxy",
-            ));
+            state.record_event(method, target_url.as_str(), "", false, &reason, None);
+            return Err(forbidden_response(&reason, "Origine refusée par EgressProxy"));
         }
         Err(_) => {
             state.record_event(
-                &method,
+                method,
                 target_url.as_str(),
                 "",
                 false,
                 "invalid_origin",
                 None,
             );
-            return Ok(forbidden_response("invalid_origin", "Origine invalide"));
+            return Err(forbidden_response("invalid_origin", "Origine invalide"));
         }
     };
 
     if let Err(EgressError::EgressBlocked { reason, .. }) =
         state.policy.check_origin(&origin, state.model_policy)
     {
-        state.record_event(&method, target_url.as_str(), &origin, false, &reason, None);
-        return Ok(forbidden_response(&reason, "Origine hors mandat"));
+        state.record_event(method, target_url.as_str(), &origin, false, &reason, None);
+        return Err(forbidden_response(&reason, "Origine hors mandat"));
     }
 
-    if let Err(code) =
-        resolve_validated_addrs(&target_url, state.policy.allow_explicit_loopback_origins).await
-    {
-        state.record_event(&method, target_url.as_str(), &origin, false, code, None);
-        return Ok(forbidden_response(
-            code,
-            "Destination résolue bloquée par la garde SSRF",
+    if target_url.scheme() != "http" {
+        state.record_event(
+            method,
+            target_url.as_str(),
+            &origin,
+            false,
+            "https_requires_connect",
+            None,
+        );
+        return Err(forbidden_response(
+            "https_requires_connect",
+            "Le trafic HTTPS doit passer par CONNECT",
         ));
     }
 
-    forward_http_with_redirect_filter(state, req, &target_url, &origin).await
+    let dial_addrs =
+        resolve_http_dial_addrs(state, method, &target_url, &origin).await?;
+    Ok((target_url, origin, dial_addrs))
+}
+
+async fn resolve_http_dial_addrs(
+    state: &ProxyState,
+    method: &Method,
+    target_url: &Url,
+    origin: &str,
+) -> Result<Vec<SocketAddr>, Response<ProxyBody>> {
+    match resolve_validated_addrs(target_url, state.policy.allow_explicit_loopback_origins).await {
+        Ok(Some(addrs)) => Ok(addrs),
+        Ok(None) => {
+            state.record_event(
+                method,
+                target_url.as_str(),
+                origin,
+                false,
+                "upstream_dns_unresolved",
+                None,
+            );
+            Err(error_response(
+                StatusCode::BAD_GATEWAY,
+                "upstream_dns_unresolved",
+                "Hôte amont introuvable",
+            ))
+        }
+        Err(code) => {
+            state.record_event(method, target_url.as_str(), origin, false, code, None);
+            Err(forbidden_response(
+                code,
+                "Destination résolue bloquée par la garde SSRF",
+            ))
+        }
+    }
+}
+
+fn extract_validated_host_header(
+    headers: &HeaderMap,
+    default_port: u16,
+) -> Result<Option<(String, u16)>, &'static str> {
+    let all: Vec<&HeaderValue> = headers.get_all(http::header::HOST).iter().collect();
+    if all.is_empty() {
+        return Ok(None);
+    }
+    if all.len() > 1 {
+        return Err("multiple_host_headers");
+    }
+    let Some(first) = all.first() else {
+        return Ok(None);
+    };
+    let raw = first.to_str().map_err(|_| "invalid_host_header")?;
+    let (host, port, _) =
+        parse_strict_host_port(raw, Some(default_port)).map_err(|_| "invalid_host_header")?;
+    Ok(Some((host, port)))
+}
+
+fn extract_and_validate_http_target(req: &Request<Incoming>) -> Result<Url, &'static str> {
+    let uri = req.uri();
+    if let Some(scheme_str) = uri.scheme_str() {
+        let lower_scheme = scheme_str.to_ascii_lowercase();
+        let raw_url = Url::parse(&uri.to_string()).map_err(|_| "invalid_target_url")?;
+        if !matches!(lower_scheme.as_str(), "http" | "https") {
+            return Ok(raw_url);
+        }
+        let default_port = if lower_scheme == "https" { 443 } else { 80 };
+        let uri_host = canonical_url_host(&raw_url).map_err(|_| "invalid_target_url")?;
+        let uri_port = raw_url.port_or_known_default().ok_or("invalid_target_url")?;
+        if let Some((hdr_host, hdr_port)) =
+            extract_validated_host_header(req.headers(), default_port)?
+            && (hdr_host != uri_host || hdr_port != uri_port)
+        {
+            return Err("host_uri_mismatch");
+        }
+        return Ok(raw_url);
+    }
+
+    if uri.authority().is_some() {
+        return Err("invalid_target_url");
+    }
+    let Some((host, port)) = extract_validated_host_header(req.headers(), 80)? else {
+        return Err("missing_host_header");
+    };
+    let path_and_query = uri
+        .path_and_query()
+        .map_or("/", http::uri::PathAndQuery::as_str);
+    Url::parse(&format!("http://{host}:{port}{path_and_query}")).map_err(|_| "invalid_target_url")
 }
 
 struct ValidatedConnectTarget {
@@ -825,9 +1101,11 @@ async fn validate_connect_target(
     state: &ProxyState,
     method: &Method,
     authority_str: &str,
+    headers: &HeaderMap,
 ) -> Result<ValidatedConnectTarget, Response<ProxyBody>> {
-    let parsed = parse_connect_url(state, method, authority_str)?;
-    let origin = check_connect_origin_and_policy(state, method, authority_str, &parsed)?;
+    let (canon_host, port, parsed) =
+        parse_connect_authority(state, method, authority_str, headers)?;
+    let origin = check_connect_policy(state, method, authority_str, &parsed, &canon_host, port)?;
 
     match resolve_validated_addrs(&parsed, state.policy.allow_explicit_loopback_origins).await {
         Ok(Some(dial_addrs)) => Ok(ValidatedConnectTarget { origin, dial_addrs }),
@@ -856,70 +1134,63 @@ async fn validate_connect_target(
     }
 }
 
-fn parse_connect_url(
+fn parse_connect_authority(
     state: &ProxyState,
     method: &Method,
     authority_str: &str,
-) -> Result<Url, Response<ProxyBody>> {
-    let candidate_url = format!("https://{authority_str}");
-    let Ok(parsed) = Url::parse(&candidate_url) else {
-        state.record_event(
-            method,
-            authority_str,
-            "",
-            false,
-            "invalid_connect_target",
-            None,
-        );
-        return Err(forbidden_response(
-            "invalid_connect_target",
-            "Cible CONNECT invalide",
-        ));
+    headers: &HeaderMap,
+) -> Result<(String, u16, Url), Response<ProxyBody>> {
+    let (canon_host, port, parsed) = match parse_strict_host_port(authority_str, None) {
+        Ok(ok) => ok,
+        Err(code) => {
+            let reason = match code {
+                "invalid_port_zero" | "missing_port" => "invalid_connect_port",
+                "userinfo_in_url_forbidden" => "userinfo_in_url_forbidden",
+                _ => "invalid_connect_target",
+            };
+            state.record_event(method, authority_str, "", false, reason, None);
+            return Err(forbidden_response(reason, "Cible CONNECT invalide"));
+        }
     };
-    if parsed.port().is_none() || parsed.port() == Some(0) {
-        state.record_event(
-            method,
-            authority_str,
-            "",
-            false,
-            "invalid_connect_port",
-            None,
-        );
-        return Err(forbidden_response(
-            "invalid_connect_port",
-            "Port CONNECT invalide",
-        ));
+
+    match extract_validated_host_header(headers, 443) {
+        Ok(Some((hdr_host, hdr_port))) if hdr_host != canon_host || hdr_port != port => {
+            state.record_event(
+                method,
+                authority_str,
+                "",
+                false,
+                "host_uri_mismatch",
+                None,
+            );
+            return Err(forbidden_response(
+                "host_uri_mismatch",
+                "En-tête Host incohérent avec la cible CONNECT",
+            ));
+        }
+        Err(reason) => {
+            state.record_event(method, authority_str, "", false, reason, None);
+            return Err(forbidden_response(reason, "En-tête Host CONNECT invalide"));
+        }
+        Ok(_) => {}
     }
-    Ok(parsed)
+
+    Ok((canon_host, port, parsed))
 }
 
-fn check_connect_origin_and_policy(
+fn check_connect_policy(
     state: &ProxyState,
     method: &Method,
     authority_str: &str,
     parsed: &Url,
+    canon_host: &str,
+    port: u16,
 ) -> Result<String, Response<ProxyBody>> {
-    let Ok(origin) = normalize_origin(parsed) else {
-        state.record_event(
-            method,
-            authority_str,
-            "",
-            false,
-            "invalid_connect_origin",
-            None,
-        );
-        return Err(forbidden_response(
-            "invalid_connect_origin",
-            "Origine CONNECT invalide",
-        ));
-    };
-
-    if state.model_policy == ModelPolicy::Forbidden
-        && let Some(hp) = host_port_of(parsed)
-    {
-        let http_canary = format!("http://{hp}");
-        if state.policy.model_canary_origins.contains(&http_canary)
-            || state.policy.model_canary_origins.contains(&origin)
+    let origin = format!("https://{canon_host}:{port}");
+    if state.model_policy == ModelPolicy::Forbidden {
+        let http_equiv = format!("http://{canon_host}:{port}");
+        if state.policy.matches_model_canary(parsed, &origin)
+            || state.policy.matches_model_canary(parsed, &http_equiv)
         {
             state.record_event(
                 method,
@@ -961,10 +1232,11 @@ async fn handle_connect_request(
         .map_or("", http::uri::Authority::as_str)
         .to_owned();
 
-    let validated = match validate_connect_target(state, &method, &authority_str).await {
-        Ok(v) => v,
-        Err(resp) => return resp,
-    };
+    let validated =
+        match validate_connect_target(state, &method, &authority_str, req.headers()).await {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
 
     let mut tunnel_cancel = cancel_rx.clone();
     let dial_addrs = validated.dial_addrs;
@@ -1029,54 +1301,32 @@ async fn run_connect_tunnel(req: Request<Incoming>, dial_addrs: Vec<SocketAddr>)
     .await;
 }
 
-async fn forward_http_with_redirect_filter(
+async fn forward_http_to_validated_addrs(
     state: &ProxyState,
     req: Request<Incoming>,
     target_url: &Url,
     origin: &str,
+    dial_addrs: &[SocketAddr],
 ) -> Result<Response<ProxyBody>, Infallible> {
     let method = req.method().clone();
-    let Ok(upstream_uri) = target_url.as_str().parse::<Uri>() else {
-        state.record_event(
-            &method,
-            target_url.as_str(),
-            origin,
-            false,
-            "invalid_upstream_uri",
-            None,
-        );
-        return Ok(forbidden_response(
-            "invalid_upstream_uri",
-            "URI amont invalide",
-        ));
-    };
-
-    let (mut parts, body) = req.into_parts();
-    parts.uri = upstream_uri;
-    parts.headers.remove("proxy-connection");
-    let outbound = Request::from_parts(parts, body.boxed());
-
-    let upstream_resp = match state.client.request(outbound).await {
-        Ok(resp) => resp,
-        Err(err) => {
-            state.record_event(
-                &method,
-                target_url.as_str(),
-                origin,
-                false,
-                "upstream_error",
-                None,
-            );
-            return Ok(error_response(
-                StatusCode::BAD_GATEWAY,
-                "upstream_error",
-                &format!("Échec amont EgressProxy : {err}"),
-            ));
+    let outbound = match build_origin_form_request(req, target_url) {
+        Ok(r) => r,
+        Err(reason) => {
+            state.record_event(&method, target_url.as_str(), origin, false, reason, None);
+            return Ok(forbidden_response(reason, "URI ou en-tête amont invalide"));
         }
     };
 
+    let upstream_resp =
+        match connect_and_send_upstream(state, &method, target_url, origin, dial_addrs, outbound)
+            .await
+        {
+            Ok(resp) => resp,
+            Err(err_resp) => return Ok(err_resp),
+        };
+
     if state.policy.block_redirects_outside_mandate
-        && upstream_resp.status().is_redirection()
+        && is_redirect_status(upstream_resp.status())
         && let Some(blocked) =
             check_redirect_response(state, &method, target_url, origin, &upstream_resp)
     {
@@ -1085,6 +1335,131 @@ async fn forward_http_with_redirect_filter(
 
     state.record_event(&method, target_url.as_str(), origin, true, "allowed", None);
     Ok(upstream_resp.map(BodyExt::boxed))
+}
+
+async fn connect_and_send_upstream(
+    state: &ProxyState,
+    method: &Method,
+    target_url: &Url,
+    origin: &str,
+    dial_addrs: &[SocketAddr],
+    outbound: Request<ProxyBody>,
+) -> Result<Response<Incoming>, Response<ProxyBody>> {
+    let stream = match tokio::time::timeout(
+        PROXY_CONNECT_TIMEOUT,
+        TcpStream::connect(dial_addrs),
+    )
+    .await
+    {
+        Ok(Ok(s)) => s,
+        Ok(Err(err)) => {
+            state.record_event(method, target_url.as_str(), origin, false, "upstream_error", None);
+            return Err(error_response(
+                StatusCode::BAD_GATEWAY,
+                "upstream_error",
+                &format!("Échec connexion amont EgressProxy : {err}"),
+            ));
+        }
+        Err(_) => {
+            state.record_event(
+                method,
+                target_url.as_str(),
+                origin,
+                false,
+                "upstream_timeout",
+                None,
+            );
+            return Err(error_response(
+                StatusCode::GATEWAY_TIMEOUT,
+                "upstream_timeout",
+                "Délai de connexion amont dépassé",
+            ));
+        }
+    };
+
+    let Ok((mut sender, conn)) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await
+    else {
+        state.record_event(
+            method,
+            target_url.as_str(),
+            origin,
+            false,
+            "upstream_handshake_error",
+            None,
+        );
+        return Err(error_response(
+            StatusCode::BAD_GATEWAY,
+            "upstream_handshake_error",
+            "Échec handshake HTTP amont",
+        ));
+    };
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    match tokio::time::timeout(PROXY_IO_TIMEOUT, sender.send_request(outbound)).await {
+        Ok(Ok(resp)) => Ok(resp),
+        Ok(Err(err)) => {
+            state.record_event(method, target_url.as_str(), origin, false, "upstream_error", None);
+            Err(error_response(
+                StatusCode::BAD_GATEWAY,
+                "upstream_error",
+                &format!("Échec amont EgressProxy : {err}"),
+            ))
+        }
+        Err(_) => {
+            state.record_event(
+                method,
+                target_url.as_str(),
+                origin,
+                false,
+                "upstream_timeout",
+                None,
+            );
+            Err(error_response(
+                StatusCode::GATEWAY_TIMEOUT,
+                "upstream_timeout",
+                "Délai réponse amont dépassé",
+            ))
+        }
+    }
+}
+
+fn build_origin_form_request(
+    req: Request<Incoming>,
+    target_url: &Url,
+) -> Result<Request<ProxyBody>, &'static str> {
+    let origin_form = match target_url.query() {
+        Some(q) => format!("{}?{q}", target_url.path()),
+        None => target_url.path().to_owned(),
+    };
+    let origin_uri = origin_form
+        .parse::<Uri>()
+        .map_err(|_| "invalid_upstream_uri")?;
+    let canon_host = canonical_url_host(target_url).map_err(|_| "invalid_host_header")?;
+    let port = target_url
+        .port_or_known_default()
+        .ok_or("invalid_host_header")?;
+    let normalized_host = if port == 80 {
+        canon_host
+    } else {
+        format!("{canon_host}:{port}")
+    };
+    let host_val = HeaderValue::from_str(&normalized_host).map_err(|_| "invalid_host_header")?;
+
+    let (mut parts, body) = req.into_parts();
+    parts.uri = origin_uri;
+    parts.headers.remove("proxy-connection");
+    parts.headers.remove(http::header::PROXY_AUTHORIZATION);
+    parts.headers.insert(http::header::HOST, host_val);
+    Ok(Request::from_parts(parts, body.boxed()))
+}
+
+const fn is_redirect_status(status: StatusCode) -> bool {
+    matches!(
+        status.as_u16(),
+        301 | 302 | 303 | 307 | 308
+    )
 }
 
 fn check_redirect_response(
@@ -1180,22 +1555,6 @@ fn check_redirect_response(
     None
 }
 
-fn extract_http_target_url(req: &Request<Incoming>) -> Result<Url, ()> {
-    let uri = req.uri();
-    if uri.scheme().is_some() {
-        return Url::parse(&uri.to_string()).map_err(|_| ());
-    }
-    let host = req
-        .headers()
-        .get(http::header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .ok_or(())?;
-    let path_and_query = uri
-        .path_and_query()
-        .map_or("/", http::uri::PathAndQuery::as_str);
-    Url::parse(&format!("http://{host}{path_and_query}")).map_err(|_| ())
-}
-
 fn empty_body() -> ProxyBody {
     Empty::<Bytes>::new()
         .map_err(|never| match never {})
@@ -1222,12 +1581,13 @@ fn error_response(status: StatusCode, code: &str, msg: &str) -> Response<ProxyBo
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
     #[test]
     fn normalize_origin_normalizes_case_and_rejects_userinfo_and_file() {
-        let plain = Url::parse("http://EXAMPLE.com/path").unwrap();
+        let plain = Url::parse("http://EXAMPLE.com./path").unwrap();
         assert_eq!(normalize_origin(&plain).unwrap(), "http://example.com:80");
 
         let tls = Url::parse("https://127.0.0.1:8443/v1").unwrap();
@@ -1239,15 +1599,14 @@ mod tests {
             Err(EgressError::EgressBlocked { .. })
         ));
 
-        let userinfo = Url::parse("https://alice:secret@example.com/").unwrap();
-        assert!(matches!(
-            normalize_origin(&userinfo),
-            Err(EgressError::EgressBlocked { .. })
-        ));
+        let userinfo = Url::parse("https://alice:topsecret@example.com/p?k=secret").unwrap();
+        let err = normalize_origin(&userinfo).unwrap_err();
+        assert!(!format!("{err:?}").contains("topsecret"));
+        assert!(!format!("{err:?}").contains("secret"));
     }
 
     #[test]
-    fn host_port_allowlist_enforces_ssrf_and_port_rules() {
+    fn host_port_allowlist_handles_443_and_rejects_bad_inputs() {
         let ok = EgressPolicy::from_host_ports(&["api.anthropic.com:443"]).unwrap();
         assert!(
             ok.check_origin("https://api.anthropic.com:443", ModelPolicy::Forbidden)
@@ -1255,6 +1614,11 @@ mod tests {
         );
         assert!(EgressPolicy::from_host_ports(&["api.anthropic.com"]).is_err());
         assert!(EgressPolicy::from_host_ports(&["api.anthropic.com:0"]).is_err());
+        assert!(EgressPolicy::from_host_ports(&["api.anthropic.com:443/path"]).is_err());
+        assert!(matches!(
+            EgressPolicy::from_host_ports(&["user:secret@api.anthropic.com:443"]),
+            Err(EgressError::EgressBlocked { .. })
+        ));
         assert!(matches!(
             EgressPolicy::from_host_ports(&["169.254.169.254:80"]),
             Err(EgressError::EgressBlocked { .. })
@@ -1263,5 +1627,76 @@ mod tests {
             EgressPolicy::from_host_ports(&["127.0.0.1:8080"]),
             Err(EgressError::EgressBlocked { .. })
         ));
+    }
+
+    #[test]
+    fn canary_matching_normalizes_loopback_dot_and_scheme() {
+        let mut policy = EgressPolicy::from_urls(&["https://allowed.example.com"]).unwrap();
+        policy
+            .add_model_canary_url("http://127.0.0.1:9090/v1/chat")
+            .unwrap();
+        policy
+            .add_model_canary_url("https://api.openai.com./v1/responses")
+            .unwrap();
+
+        for target in [
+            "http://127.0.0.1:9090",
+            "https://127.0.0.1:9090",
+            "http://localhost:9090",
+            "http://localhost.:9090",
+            "https://[::1]:9090",
+            "https://api.openai.com:443",
+            "http://api.openai.com:443",
+        ] {
+            assert!(
+                matches!(
+                    policy.check_origin(target, ModelPolicy::Forbidden),
+                    Err(EgressError::EgressBlocked { ref reason, .. })
+                        if reason == "model_policy_forbidden"
+                ),
+                "canary non bloqué pour {target}"
+            );
+        }
+    }
+
+    #[test]
+    fn audit_events_are_fifo_bounded_and_accept_guard_clears_active_on_drop() {
+        let state = Arc::new(ProxyState {
+            run_id: RunId::from_u128(1),
+            lease_id: LeaseId::from_u128(2),
+            model_policy: ModelPolicy::Forbidden,
+            policy: EgressPolicy::default(),
+            alive: AtomicBool::new(true),
+            revoked: AtomicBool::new(false),
+            next_seq: AtomicU64::new(0),
+            blocked_count: AtomicU64::new(0),
+            events: Mutex::new(VecDeque::new()),
+        });
+        let binding = EgressProxyBinding {
+            addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 18080)),
+            state: Arc::downgrade(&state),
+        };
+        let guard = AcceptLoopAliveGuard(Arc::clone(&state));
+        assert!(binding.is_active());
+        drop(guard);
+        assert!(!binding.is_active());
+
+        let total = MAX_EGRESS_AUDIT_EVENTS + 10;
+        for idx in 0..total {
+            state.record_event(
+                &Method::GET,
+                &format!("https://u:sec{idx}@example.com/p?k=val{idx}#frag"),
+                "https://example.com:443",
+                false,
+                "blocked",
+                None,
+            );
+        }
+        let guard_events = state.events.lock().unwrap();
+        assert_eq!(guard_events.len(), MAX_EGRESS_AUDIT_EVENTS);
+        assert_eq!(guard_events.front().unwrap().sequence, 11);
+        assert_eq!(guard_events.back().unwrap().sequence, total as u64);
+        assert!(!guard_events.front().unwrap().target_url.contains("sec"));
+        assert!(!guard_events.front().unwrap().target_url.contains("val"));
     }
 }
