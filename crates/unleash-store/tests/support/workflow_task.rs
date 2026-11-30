@@ -26,6 +26,10 @@ pub(crate) const ROLE: &str = "fixture-role:v1";
 
 /// Plafonds d'une politique de fixture qui n'autorise aucun appel modèle, aucun token ni aucun
 /// coût : l'inventaire d'effets d'une affectation ainsi cadrée est vide et attestable.
+#[allow(
+    dead_code,
+    reason = "Les suites qui partagent cette fixture en utilisent des parties différentes"
+)]
 pub(crate) fn zero_call_limits() -> Value {
     json!({
         "max_llm_calls": 0,
@@ -34,6 +38,7 @@ pub(crate) fn zero_call_limits() -> Value {
         "max_duration_seconds": 60
     })
 }
+
 const ASSIGNMENT: Uuid = Uuid::from_u128(0x500a);
 const MODEL_PROFILE: Uuid = Uuid::from_u128(0x5012);
 
@@ -396,6 +401,10 @@ impl Fixture {
     /// le profil `profile` déjà configuré dans le projet, avec les plafonds `limits`, puis rend la
     /// politique effective que le bundle de tâche doit porter (REQ-MODEL-002 : tout bundle est
     /// matérielisé depuis la politique de rôle épinglée).
+    #[allow(
+        dead_code,
+        reason = "Les suites qui partagent cette fixture en utilisent des parties différentes"
+    )]
     pub(crate) fn publish_role_policy(
         &self,
         caller: &CallerAuthority,
@@ -442,6 +451,10 @@ impl Fixture {
     /// Atteste l'affectation d'une tâche par la politique locale sans appel modèle, puis admet
     /// l'invocation sur cette attestation. REQ-AGENT-005 : une affectation n'est admise que sur
     /// l'inventaire attesté de ses effets ; une observation synthétique ne suffit pas.
+    #[allow(
+        dead_code,
+        reason = "Les suites qui partagent cette fixture en utilisent des parties différentes"
+    )]
     pub(crate) fn admit_attested_task(&self, invocation: InvocationId) -> AdmissionCommit {
         let store = &self.store;
         store.initialize_daemon_principals().unwrap();

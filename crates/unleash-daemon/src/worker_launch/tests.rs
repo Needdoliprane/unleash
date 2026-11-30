@@ -1072,7 +1072,12 @@ fn prepare_skill_activation(
             *scopes.pointer_mut("/scopes/implementation").unwrap() =
                 json!({"scope_id": project, "scope_revision": 1});
         },
-        workflow_run::without_worktree,
+        |role| {
+            assert!(
+                workflow_run::without_worktree(role),
+                "la fixture doit déclarer une politique d arbre de travail"
+            );
+        },
         |entry, profile| {
             customize_contract(entry, profile);
             entry

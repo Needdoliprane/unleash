@@ -91,16 +91,18 @@ pub(crate) fn prepare_with_role_and_entry_documents(
 }
 
 /// Rôle de fixture exécutable sans arbre de travail : seuls ces rôles locaux et fermés de
-/// niveau N ont un inventaire d'effets établi (REQ-AGENT-005).
+/// niveau N ont un inventaire d'effets établi (REQ-AGENT-005). Rend faux si le rôle publié ne
+/// déclare pas de politique d'arbre de travail ; l'appelant l'affirme.
 #[allow(
     dead_code,
     reason = "Les suites qui partagent cette fixture en utilisent des parties différentes"
 )]
-pub(crate) fn without_worktree(role: &mut Value) {
+pub(crate) fn without_worktree(role: &mut Value) -> bool {
     let Some(required) = role.pointer_mut("/scope_policy/worktree_required") else {
-        panic!("fixture must declare a worktree policy");
+        return false;
     };
     *required = json!(false);
+    true
 }
 
 fn prepare_fixture(
