@@ -304,6 +304,7 @@ fn prepare_binding(
         ));
     };
 
+    let entry_skill = *entry_skill;
     let execution_versions = verify_late_slot_compatibility(
         conn,
         config,
@@ -313,10 +314,10 @@ fn prepare_binding(
     )?;
     let binding = RunBinding::Bound {
         role: role.clone(),
-        entry_skill: entry_skill.clone(),
+        entry_skill: Box::new(entry_skill.clone()),
         skills: skills.clone(),
         contracts: contracts.clone(),
-        execution_versions: Some(execution_versions),
+        execution_versions: Some(Box::new(execution_versions)),
     };
     let bytes = canonicalize_to_vec(&binding)?;
     let bound_versions_hash = Sha256Digest::from_bytes(&bytes);

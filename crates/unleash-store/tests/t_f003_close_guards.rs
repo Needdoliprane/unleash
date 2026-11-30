@@ -26,7 +26,7 @@ use unleash_protocol::{CommandEnvelope, ReasonCode, canonicalize_to_vec};
 use unleash_store::{
     CallerAuthority, ContractualClosureRequest, CutpointObserver, LateSlotBindingRequest,
     StoreConfig, StoreCutpoint, StoreError, TrustedObservationRecord, UnleashStore,
-    WorkflowTaskActivationPlan, WorkerClaimRecord, WriteCriticality,
+    WorkerClaimRecord, WorkflowTaskActivationPlan, WriteCriticality,
 };
 use unleash_testkit::local_test_dir;
 use uuid::Uuid;
@@ -644,14 +644,9 @@ fn t_f003_007_e3_judgment_refuses_agent_principal_and_claim_self_certification()
         .store
         .create_prepared_workflow_run(create, caller)
         .unwrap();
-    let object = fixture
-        .retain_object(
-            br#"{"result":"ok"}"#,
-            "workflow_run",
-            &RUN.to_string(),
-            "e3_evidence_blob",
-        )
-        .object_hash;
+    let blob = br#"{"result":"ok"}"#;
+    let object = Sha256Digest::from_bytes(blob);
+    fixture.retain_object(blob, "workflow_run", &RUN.to_string(), "e3_evidence_blob");
     for (id, kind, actor) in [
         ("agent-worker", "agent", "agent:e3-worker"),
         ("agent-judge", "agent", "agent:e3-judge"),
@@ -863,14 +858,9 @@ fn t_f003_007_e4_judgment_enforces_claim_action_cross_run_and_strict_replay() {
         .create_prepared_workflow_run(create, caller)
         .unwrap();
     let run_a = fixture.run;
-    let object = fixture
-        .retain_object(
-            br#"{"suite":"e4"}"#,
-            "workflow_run",
-            &run_a.to_string(),
-            "e4_evidence_blob",
-        )
-        .object_hash;
+    let blob = br#"{"suite":"e4"}"#;
+    let object = Sha256Digest::from_bytes(blob);
+    fixture.retain_object(blob, "workflow_run", &run_a.to_string(), "e4_blob");
     for (id, kind, actor) in [
         ("worker-agent", "agent", "agent:e4-worker"),
         ("verifier-svc", "service", "service:e4-verifier"),

@@ -110,9 +110,9 @@ struct StoredEvidence {
 }
 
 struct VerifiedClaim {
-    run_id: Option<String>,
-    action_id: Option<String>,
-    producer_id: String,
+    run: Option<String>,
+    action: Option<String>,
+    producer: String,
 }
 
 struct VerifiedObservation {
@@ -346,13 +346,9 @@ fn commit_contractual_closure_tx(
     let payload = closure_inputs_payload(&request);
     let payload_hash = canonical_sha256(&payload)?.to_string();
 
-    if let Some(replayed) = check_judgment_replay(
-        tx,
-        &request,
-        run_text.as_deref(),
-        &hash_text,
-        &payload_hash,
-    )? {
+    if let Some(replayed) =
+        check_judgment_replay(tx, &request, run_text.as_deref(), &hash_text, &payload_hash)?
+    {
         return Ok(replayed);
     }
 
@@ -362,13 +358,13 @@ fn commit_contractual_closure_tx(
         &request.expected_snapshot_ref,
         run_text.as_deref(),
     )?;
-    if request.judge_principal_id == claim.producer_id {
+    if request.judge_principal_id == claim.producer {
         return Err(contract_err(
             ReasonCode::ContractRejected,
             "claim producer cannot self-certify its own contractual judgment",
         ));
     }
-    let expected_run = run_text.as_deref().or(claim.run_id.as_deref());
+    let expected_run = run_text.as_deref().or(claim.run.as_deref());
     verify_closure_observations_tx(tx, &request, &claim, expected_run)?;
 
     tx.execute(
@@ -403,7 +399,7 @@ fn verify_closure_observations_tx(
     claim: &VerifiedClaim,
     expected_run: Option<&str>,
 ) -> Result<(), StoreError> {
-    if let Some(claim_action_id) = claim.action_id.as_deref() {
+    if let Some(claim_action_id) = claim.action.as_deref() {
         verify_observed_action_state(tx, claim_action_id)?;
         verify_no_contradicting_action_observations(
             tx,
@@ -426,11 +422,11 @@ fn verify_closure_observations_tx(
             &request.expected_snapshot_ref,
             expected_run,
         )?;
-        if claim.action_id.is_some() && verified.action_id == claim.action_id {
+        if claim.action.is_some() && verified.action_id == claim.action {
             matched_claim_action = true;
         }
     }
-    if let Some(claim_action_id) = claim.action_id.as_deref()
+    if let Some(claim_action_id) = claim.action.as_deref()
         && !matched_claim_action
     {
         return Err(contract_err(
@@ -514,9 +510,9 @@ fn verify_claim_for_closure(
         ));
     }
     Ok(VerifiedClaim {
-        run_id: claim.run_id,
-        action_id: claim.action_id,
-        producer_id: claim.producer_id,
+        run: claim.run_id,
+        action: claim.action_id,
+        producer: claim.producer_id,
     })
 }
 

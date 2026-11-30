@@ -129,11 +129,11 @@ pub(crate) struct ExecutionVersionsPin {
 pub(crate) enum RunBinding {
     Bound {
         role: RegistryVersion,
-        entry_skill: RegistryVersion,
+        entry_skill: Box<RegistryVersion>,
         skills: Vec<RegistryVersion>,
         contracts: Vec<RegistryVersion>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        execution_versions: Option<ExecutionVersionsPin>,
+        execution_versions: Option<Box<ExecutionVersionsPin>>,
     },
     Unbound {
         level: WorkflowLevel,
@@ -156,7 +156,7 @@ impl RunBinding {
             ..
         } = self
         {
-            for version in [role, entry_skill]
+            for version in [role, entry_skill.as_ref()]
                 .into_iter()
                 .chain(skills)
                 .chain(contracts)
@@ -311,7 +311,7 @@ pub(crate) fn resolve_role(
     }
     Ok(RunBinding::Bound {
         role,
-        entry_skill,
+        entry_skill: Box::new(entry_skill),
         skills,
         contracts,
         execution_versions: None,
@@ -680,7 +680,7 @@ impl RunPlan {
                 ..
             } => {
                 binding.verify_versions(conn, true)?;
-                (role.clone(), entry_skill.clone(), contracts.clone())
+                (role.clone(), entry_skill.as_ref().clone(), contracts.clone())
             }
             RunBinding::Unbound { .. } => {
                 let slot = slot_id.ok_or_else(|| invalid("the workflow task slot is not bound"))?;
@@ -751,7 +751,7 @@ fn load_late_slot_binding(
             "late binding document is not bound".to_owned(),
         ));
     };
-    Ok((role, entry_skill, contracts))
+    Ok((role, *entry_skill, contracts))
 }
 
 pub(crate) fn late_binding_field(slot_id: &str) -> String {
@@ -843,7 +843,7 @@ impl RunPlan {
                 ..
             } = binding
             {
-                for version in [role, entry_skill]
+                for version in [role, entry_skill.as_ref()]
                     .into_iter()
                     .chain(skills)
                     .chain(contracts)
@@ -863,8 +863,7 @@ impl RunPlan {
     ) -> Result<(), StoreError> {
         for (slot_id, binding) in &mut self.bindings {
             if matches!(binding, RunBinding::Unbound { .. })
-                && let Some(bound) =
-                    read_late_slot_binding_document(conn, config, run_id, slot_id)?
+                && let Some(bound) = read_late_slot_binding_document(conn, config, run_id, slot_id)?
             {
                 *binding = bound;
             }
@@ -888,8 +887,7 @@ impl RunPlan {
     ) -> Result<(), StoreError> {
         for (slot_id, binding) in &self.bindings {
             if matches!(binding, RunBinding::Unbound { .. })
-                && let Some(bound) =
-                    read_late_slot_binding_document(conn, config, run_id, slot_id)?
+                && let Some(bound) = read_late_slot_binding_document(conn, config, run_id, slot_id)?
             {
                 bound.verify_versions(conn, true)?;
             }
@@ -1066,7 +1064,7 @@ impl RunPlan {
                 entry_skill,
                 contracts,
                 ..
-            }) => Ok((entry_skill.clone(), contracts.clone())),
+            }) => Ok((entry_skill.as_ref().clone(), contracts.clone())),
             Some(RunBinding::Unbound { .. }) => {
                 let slot = slot_id.ok_or_else(|| {
                     StoreError::EvidenceUnavailable("entry task slot is unbound".to_owned())
