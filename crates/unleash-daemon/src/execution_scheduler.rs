@@ -12,7 +12,7 @@ use unleash_scheduler::{
 use unleash_store::{
     AdmissionDecision, AdmissionOutcome, AdmissionSnapshotToken, AdmissionUnit, AdmissionUrgency,
     BudgetReservationRequest, CallerAuthority, ExecutionAdmissionSnapshot,
-    ManagedGenerationAdmission, StoreError, UnleashStore,
+    ManagedGenerationAdmission, RemoteGenerationAdmission, StoreError, UnleashStore,
 };
 use uuid::Uuid;
 
@@ -63,6 +63,45 @@ pub(crate) fn schedule_managed_generation(
         inputs.budgets.insert(own_unit, Vec::new());
         decision_for_executor(snapshot, &mut inputs, |selected| selected == own_unit)
     })
+}
+
+/// Admet une sonde distante déjà placée : la proposition de budget figé est réservée avec la
+/// place, par le writer, dans la même transaction et avant tout réseau (REQ-MODEL-006).
+///
+/// Sans proposition applicable (compte obligatoire absent), rien n'est admis et la sonde attend.
+///
+/// # Errors
+/// Refuse un budget dépassé, une place insuffisante ou une admission divergente.
+pub(crate) fn schedule_remote_generation(
+    store: &UnleashStore,
+    command: &CommandEnvelope,
+) -> Result<(Option<RemoteGenerationAdmission>, Decision), StoreError> {
+    let unit = AdmissionUnit::Probe(unleash_domain::ProviderProbeId::from_uuid(
+        command.aggregate_id,
+    ));
+    let Some(proposal) = store.provider_probe_budget_proposal(match unit {
+        AdmissionUnit::Probe(probe) => probe,
+        _ => return Ok((None, Decision::Idle)),
+    })?
+    else {
+        return Ok((None, Decision::Idle));
+    };
+    let pool = store.global_execution_pool_id()?;
+    let token = store.execution_admission_snapshot(pool)?.token;
+    let (outcome, decision) =
+        store.commit_execution_admission_with_report(pool, token, move |snapshot| {
+            let mut inputs = ExecutionSchedulingInputs::default();
+            inputs.budgets.insert(unit, vec![proposal]);
+            decision_for_executor(snapshot, &mut inputs, |selected| selected == unit)
+        })?;
+    let admitted = match outcome {
+        AdmissionOutcome::Admitted(commit) => {
+            let inputs = store.read_admitted_remote_probe(&commit)?;
+            Some(RemoteGenerationAdmission { commit, inputs })
+        }
+        AdmissionOutcome::Unchanged => None,
+    };
+    Ok((admitted, decision))
 }
 
 pub(crate) fn schedule_invocation_execution(

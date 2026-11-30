@@ -1,4 +1,5 @@
-//! Start the independently authorized probe and continue only a verified managed placement.
+//! Start the independently authorized probe and continue only a verified placement: a
+//! managed local process or an approved remote destination (REQ-MODEL-015).
 
 use self::decision::{GenerationDecisionError, continue_staged_generation};
 use crate::auth::AuthenticatedSession;
@@ -87,13 +88,27 @@ type GenerationExchange = Box<
         + Send,
 >;
 
+/// Transport d'une génération de sonde : processus managé de boucle locale, ou destination
+/// distante approuvée sans identité de processus à vérifier.
 struct GenerationTransport {
-    peer: OwnedLoopbackPeer,
+    peer: Option<OwnedLoopbackPeer>,
     route: GenerationRoute,
+}
+
+impl GenerationTransport {
+    /// Transport d'un placement distant approuvé.
+    fn remote() -> Self {
+        Self {
+            peer: None,
+            route: GenerationRoute::Remote,
+        }
+    }
 }
 
 enum GenerationRoute {
     Native,
+    /// Destination distante approuvée, au transport de son dialecte.
+    Remote,
     #[cfg(test)]
     Fixture(GenerationExchange),
 }
@@ -272,7 +287,7 @@ pub(crate) fn start(
                 )
                 .map_err(|_| unavailable())?;
                 Ok(GenerationTransport {
-                    peer,
+                    peer: Some(peer),
                     route: GenerationRoute::Native,
                 })
             },
@@ -348,19 +363,31 @@ async fn run_start_job<Observation: Send + 'static>(
     let actor = caller.clone();
     let placed = tokio::task::spawn_blocking(move || {
         let _activity = writer_activity;
-        let Some((staged, evaluation)) =
+        if let Some((staged, evaluation)) =
             store.read_managed_generation_placement(&request, &actor)?
+        {
+            let Some((placement, observation)) =
+                observe_or_stage_generation_placement(&store, &request, &actor, staged, observe)?
+            else {
+                return Ok(None);
+            };
+            let transport = transport(&store, placement, observation)?;
+            let (evidence, _) = placement;
+            return Ok::<_, StoreError>(Some(((evidence, evaluation), transport)));
+        }
+        // REQ-MODEL-015 : hors placement managé, la décision distante appartient au writer.
+        // Elle rend `None` tant que la sonde n'a pas de transport distant qualifié.
+        let Some(decision) = store.decide_remote_provider_generation_placement(&request, &actor)?
         else {
             return Ok(None);
         };
-        let Some((placement, observation)) =
-            observe_or_stage_generation_placement(&store, &request, &actor, staged, observe)?
-        else {
-            return Ok(None);
-        };
-        let transport = transport(&store, placement, observation)?;
-        let (evidence, _) = placement;
-        Ok::<_, StoreError>(Some(((evidence, evaluation), transport)))
+        Ok(Some((
+            (
+                decision.evidence_id,
+                decision.evaluation,
+            ),
+            GenerationTransport::remote(),
+        )))
     })
     .await??;
     let Some((placement, transport)) = placed else {
