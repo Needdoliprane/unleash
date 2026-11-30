@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use unleash_action_broker::{
     ActionBroker, ActionBrokerError, ActionExecutionFailure, ActionExecutionResult,
     ActionExecutorPort, ActionIntent, ActionReceipt, AuthorizationDecision, BoxFuture,
@@ -24,12 +24,17 @@ use unleash_protocol::canonical_sha256;
 use zeroize::Zeroizing;
 
 use crate::MAX_MODEL_NAME;
+use crate::context_v2::{
+    ContextV2Error, ProviderRequestOptions, ValidatedExplicitContext, merge_safe_extensions,
+    reject_remote_continuation_in_json, validate_provider_request_options,
+};
 use crate::openai::{OpenAiOutcome, OpenAiStream, OpenAiUsage};
 use crate::provider_answer::{
     ModelDivergence, ProviderAnswer, RefusedByProvider, classify_provider_answer,
 };
 
 const MAX_INPUT: usize = 65_536;
+pub(crate) const MAX_EXPLICIT_BODY: usize = 524_288;
 pub(crate) const MAX_RESPONSE: usize = 1_048_576;
 const VERB: &str = "model.responses.stream";
 
@@ -39,6 +44,12 @@ pub enum TransportError {
     /// The endpoint, model, or input is outside this executor's supported subset.
     #[error("invalid model request")]
     InvalidRequest,
+    /// A forbidden remote continuation reference was rejected before network.
+    #[error("remote context continuation reference forbidden")]
+    RemoteContextReferenceForbidden,
+    /// Explicit Context v2 validation or lineage verification failed before network.
+    #[error("explicit context v2 validation failed: {0}")]
+    ContextV2(ContextV2Error),
     /// The request or result could not be canonically hashed.
     #[error("canonical model digest unavailable")]
     Digest,
@@ -50,11 +61,24 @@ pub enum TransportError {
     StagingUnavailable,
 }
 
+impl From<ContextV2Error> for TransportError {
+    fn from(err: ContextV2Error) -> Self {
+        match err {
+            ContextV2Error::RemoteContextReferenceForbidden { .. }
+            | ContextV2Error::UnsupportedContextMode { .. } => {
+                Self::RemoteContextReferenceForbidden
+            }
+            other => Self::ContextV2(other),
+        }
+    }
+}
+
 /// Immutable, bounded input for a single Responses call; no secret is stored here.
 pub struct FrozenRequest {
     endpoint: reqwest::Url,
     model: String,
     input: String,
+    custom_body: Option<Value>,
     profile: ProfileRef,
     secret_ref: SecretRef,
 }
@@ -109,6 +133,42 @@ impl ProfileRef {
     }
 }
 
+pub(crate) fn parse_https_route(
+    endpoint: &str,
+    expected_path: &str,
+    model: &str,
+) -> Result<reqwest::Url, TransportError> {
+    let url = reqwest::Url::parse(endpoint).map_err(|_| TransportError::InvalidRequest)?;
+    if url.scheme() != "https"
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.path() != expected_path
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || model.trim().is_empty()
+        || model.len() > MAX_MODEL_NAME
+    {
+        return Err(TransportError::InvalidRequest);
+    }
+    Ok(url)
+}
+
+pub(crate) fn finalize_explicit_body(
+    mut body: Map<String, Value>,
+    options: &ProviderRequestOptions,
+    reserved: &[&str],
+    body_label: &str,
+) -> Result<Value, TransportError> {
+    merge_safe_extensions(&mut body, &options.provider_extensions, reserved)?;
+    let body = Value::Object(body);
+    reject_remote_continuation_in_json(&body, body_label)?;
+    if body.to_string().len() > MAX_EXPLICIT_BODY {
+        return Err(TransportError::InvalidRequest);
+    }
+    Ok(body)
+}
+
 impl FrozenRequest {
     /// Fix an HTTPS Responses endpoint, profile, input and opaque credential reference.
     ///
@@ -121,30 +181,109 @@ impl FrozenRequest {
         profile: ProfileRef,
         secret_ref: SecretRef,
     ) -> Result<Self, TransportError> {
-        let url = reqwest::Url::parse(endpoint).map_err(|_| TransportError::InvalidRequest)?;
-        if url.scheme() != "https"
-            || url.host_str().is_none()
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || url.path() != "/v1/responses"
-            || url.query().is_some()
-            || url.fragment().is_some()
-            || model.trim().is_empty()
-            || model.len() > MAX_MODEL_NAME
-            || input.len() > MAX_INPUT
-        {
+        let url = parse_https_route(endpoint, "/v1/responses", model)?;
+        if input.len() > MAX_INPUT {
             return Err(TransportError::InvalidRequest);
         }
         Ok(Self {
             endpoint: url,
             model: model.to_owned(),
             input: input.to_owned(),
+            custom_body: None,
             profile,
             secret_ref,
         })
     }
 
+    /// Fix an HTTPS Responses request with options validated pre-network against remote
+    /// context continuation fields (`previous_response_id`, `conversation`, etc.).
+    ///
+    /// # Errors
+    /// Rejects forbidden continuation fields in options or nested extensions, `store=true`,
+    /// invalid endpoints, and oversized payloads.
+    pub fn new_with_options(
+        endpoint: &str,
+        model: &str,
+        input: &str,
+        options: &ProviderRequestOptions,
+        profile: ProfileRef,
+        secret_ref: SecretRef,
+    ) -> Result<Self, TransportError> {
+        validate_provider_request_options(options)?;
+        if options.store == Some(true) || input.len() > MAX_INPUT {
+            return Err(TransportError::InvalidRequest);
+        }
+        let url = parse_https_route(endpoint, "/v1/responses", model)?;
+        let mut body = Map::new();
+        body.insert("model".to_owned(), Value::String(model.to_owned()));
+        body.insert("input".to_owned(), Value::String(input.to_owned()));
+        body.insert(
+            "stream".to_owned(),
+            Value::Bool(options.stream.unwrap_or(true)),
+        );
+        body.insert("store".to_owned(), Value::Bool(false));
+        body.insert(
+            "max_output_tokens".to_owned(),
+            json!(options.max_output_tokens.unwrap_or(256)),
+        );
+        let body = finalize_explicit_body(
+            body,
+            options,
+            &["model", "input", "stream", "store", "max_output_tokens"],
+            "responses.body",
+        )?;
+        Ok(Self {
+            endpoint: url,
+            model: model.to_owned(),
+            input: input.to_owned(),
+            custom_body: Some(body),
+            profile,
+            secret_ref,
+        })
+    }
+
+    /// Freeze an HTTPS Responses request from a validated Context v2 explicit history bundle.
+    ///
+    /// # Errors
+    /// Rejects mismatched profiles, forbidden continuation references in options or nested
+    /// extensions, invalid endpoints, and oversized payloads before any network dispatch.
+    pub fn from_explicit_context(
+        endpoint: &str,
+        model: &str,
+        context: &ValidatedExplicitContext,
+        options: &ProviderRequestOptions,
+        profile: ProfileRef,
+        secret_ref: SecretRef,
+    ) -> Result<Self, TransportError> {
+        validate_provider_request_options(options)?;
+        let url = parse_https_route(endpoint, "/v1/responses", model)?;
+        if context.manifest.provider_profile_ref != profile.id {
+            return Err(TransportError::InvalidRequest);
+        }
+        let body = context.to_openai_responses_body(model, options)?;
+        if body.to_string().len() > MAX_EXPLICIT_BODY {
+            return Err(TransportError::InvalidRequest);
+        }
+        Ok(Self {
+            endpoint: url,
+            model: model.to_owned(),
+            input: String::new(),
+            custom_body: Some(body),
+            profile,
+            secret_ref,
+        })
+    }
+
+    /// Deterministic JSON request body frozen for this Responses attempt.
+    #[must_use]
+    pub fn request_body(&self) -> Value {
+        self.body()
+    }
+
     fn body(&self) -> Value {
+        if let Some(body) = &self.custom_body {
+            return body.clone();
+        }
         json!({"model":self.model,"input":self.input,"stream":true,"store":false,"max_output_tokens":256})
     }
 
