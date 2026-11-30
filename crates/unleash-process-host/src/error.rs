@@ -133,12 +133,12 @@ pub enum ProcessHostError {
         reason: String,
     },
 
-    /// Un manifeste, un bootstrap ou un message reçu ne porte pas la forme du contrat courant
-    /// (`REQ-TERM-002`, `REQ-TERM-003`) : champ obligatoire absent, type ou variante inattendus.
+    /// Un manifeste, un bootstrap, un en-tête de commande ou un message reçu ne porte pas la
+    /// forme ou la version du contrat courant (`REQ-TERM-002`, `REQ-TERM-003`).
     /// Refusé avant tout effet ; aucune valeur par défaut ne restitue un comportement antérieur.
     #[error("Contrat {artifact} non respecté (PROTOCOL_INCOMPATIBLE) : {detail}")]
     ContractViolation {
-        /// Nature du document reçu (manifeste, bootstrap, accord de handshake).
+        /// Nature du document reçu (manifeste, bootstrap, en-tête de commande, accord de handshake).
         artifact: &'static str,
         /// Écart constaté, sans contenu de document ni secret.
         detail: String,
@@ -334,7 +334,7 @@ mod tests {
 
         let e6 = ProcessHostError::ContractViolation {
             artifact: "bootstrap",
-            detail: "missing field `environment_mode`".into(),
+            detail: "forme du document incompatible avec le contrat courant".into(),
         };
         let ipc6 = e6.to_ipc_error(Some(CommandId::from_u128(13)));
         assert_eq!(ipc6.code, ErrorCode::ProtocolIncompatible);

@@ -14,6 +14,7 @@ use unleash_domain::{
 };
 
 use crate::error::ProcessHostError;
+use crate::manifest::require_protocol_version;
 
 /// En-tête commun exigé pour toute commande mutante ou de contrôle vers le process-host.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,7 +74,7 @@ impl FencingGate {
     /// Valide l'en-tête d'une commande courante et fait avancer `(epoch, fence)` si monotone.
     ///
     /// # Errors
-    /// - [`ProcessHostError::InvalidArgument`] si `protocol_version` diffère de [`Self::PROTOCOL_VERSION`].
+    /// - [`ProcessHostError::ContractViolation`] si `protocol_version` diffère de [`Self::PROTOCOL_VERSION`].
     /// - [`ProcessHostError::IdentityUnverified`] si `process_run_uuid` diverge.
     /// - [`ProcessHostError::StaleAuthorityGeneration`] si `authority_generation` diffère.
     /// - [`ProcessHostError::StaleEpochOrFence`] si `daemon_epoch` ou `resource_fence` recule.
@@ -121,14 +122,7 @@ impl FencingGate {
     }
 
     fn validate_common(&self, header: &HostCommandHeader) -> Result<(), ProcessHostError> {
-        if header.protocol_version != Self::PROTOCOL_VERSION {
-            return Err(ProcessHostError::InvalidArgument {
-                reason: format!(
-                    "version protocole host non supportée : {}",
-                    header.protocol_version
-                ),
-            });
-        }
+        require_protocol_version("en-tête de commande", header.protocol_version)?;
         if header.process_run_uuid != self.process_run_uuid {
             return Err(ProcessHostError::IdentityUnverified {
                 reason: format!(

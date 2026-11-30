@@ -321,7 +321,11 @@ pub(crate) fn decode_contract<T: serde::de::DeserializeOwned>(
     serde_json::from_slice(raw).map_err(|error| match error.classify() {
         serde_json::error::Category::Data => ProcessHostError::ContractViolation {
             artifact,
-            detail: error.to_string(),
+            detail: format!(
+                "forme du document incompatible avec le contrat courant (ligne {}, colonne {})",
+                error.line(),
+                error.column()
+            ),
         },
         _ => ProcessHostError::Json(error),
     })

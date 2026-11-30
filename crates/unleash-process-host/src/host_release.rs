@@ -323,11 +323,11 @@ fn reacquire(
 }
 
 fn bounded_credentials(current: &str, next: &str) -> Result<(), ProcessHostError> {
-    // Existing generated capabilities are 64 ASCII bytes. Older valid bounded
-    // capabilities remain readable; private frame size is a separate limit.
-    if current.len() > 1024 || next.len() > 1024 {
+    // REQ-TERM-003 : seules les capacités de la forme produite par
+    // `HostControlSecret::generate` (64 chiffres hexadécimaux minuscules) sont admises.
+    if !crate::is_host_control_capability(current) || !crate::is_host_control_capability(next) {
         return Err(ProcessHostError::InvalidArgument {
-            reason: "native control credential exceeds its bound".into(),
+            reason: "native control credential has invalid capability form".into(),
         });
     }
     Ok(())
