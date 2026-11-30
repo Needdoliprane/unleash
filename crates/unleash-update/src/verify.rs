@@ -121,6 +121,14 @@ pub fn verify_signed_manifest(
     verify_manifest_signature(&signed.manifest, &signed.signature, trusted_keys)
 }
 
+fn cmp_semver_precedence(lhs: &semver::Version, rhs: &semver::Version) -> Ordering {
+    let mut lhs_core = lhs.clone();
+    lhs_core.build = semver::BuildMetadata::EMPTY;
+    let mut rhs_core = rhs.clone();
+    rhs_core.build = semver::BuildMetadata::EMPTY;
+    lhs_core.cmp(&rhs_core)
+}
+
 /// Applique la politique anti-downgrade, de canal, de compatibilité minimale et de plateforme.
 ///
 /// # Errors
@@ -150,14 +158,14 @@ pub fn enforce_update_policy(
         });
     }
     if let Some(min_compat) = &manifest.min_compatible_version
-        && policy.current_version.cmp(min_compat) == Ordering::Less
+        && cmp_semver_precedence(&policy.current_version, min_compat) == Ordering::Less
     {
         return Err(UpdateError::BelowMinCompatibleVersion {
             current: policy.current_version.clone(),
             min_compatible: min_compat.clone(),
         });
     }
-    match manifest.version.cmp(&policy.current_version) {
+    match cmp_semver_precedence(&manifest.version, &policy.current_version) {
         Ordering::Less => {
             return Err(UpdateError::DowngradeRejected {
                 current: policy.current_version.clone(),

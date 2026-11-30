@@ -842,6 +842,25 @@ fn t_q16_010_semver_build_metadata_and_platform_mismatch() {
     enforce_update_policy(&build_meta, &policy_with_build)
         .expect("explicit allow_reinstall permits build metadata reinstall");
 
+    // 0.2.0-rc.1+meta is still a prerelease lower than 0.2.0 even on Beta channel
+    let beta_policy = UpdatePolicy::new(
+        semver::Version::new(0, 2, 0),
+        "aarch64-apple-darwin",
+        ReleaseChannel::Beta,
+    );
+    let prerelease_with_build = sample_manifest(
+        "0.2.0-rc.1+build.99",
+        ReleaseChannel::Beta,
+        "https://releases.ovpt.example/unleash.bin",
+        payload,
+    );
+    let err = enforce_update_policy(&prerelease_with_build, &beta_policy)
+        .expect_err("0.2.0-rc.1+build.99 must still be < 0.2.0");
+    assert!(
+        matches!(err, UpdateError::DowngradeRejected { .. }),
+        "got: {err:?}"
+    );
+
     // PlatformMismatch rejected
     let mut wrong_platform = sample_manifest(
         "0.3.0",
