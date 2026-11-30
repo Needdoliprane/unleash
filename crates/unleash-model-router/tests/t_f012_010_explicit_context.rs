@@ -269,10 +269,7 @@ fn t_f012_010_reconstructs_explicit_history_ignoring_stale_remote_metadata_ids()
     );
 
     let validated = reconstruct_explicit_context(&input, &env)?;
-    assert_eq!(
-        validated.manifest.schema_version,
-        CONTEXT_SCHEMA_VERSION_V2
-    );
+    assert_eq!(validated.manifest.schema_version, CONTEXT_SCHEMA_VERSION_V2);
     assert_eq!(
         validated.manifest.context_mode,
         CONTEXT_MODE_EXPLICIT_UNLEASH_HISTORY
@@ -425,10 +422,19 @@ fn assert_forbidden_options_rejected(
     )
     .err()
     .ok_or("expected FrozenRequest rejection")?;
-    assert!(matches!(
-        req_err,
-        TransportError::RemoteContextReferenceForbidden
-    ));
+    assert!(matches!(req_err, TransportError::RemoteContextReferenceForbidden));
+
+    let opt_req_err = FrozenRequest::new_with_options(
+        &format!("https://localhost:{port}/v1/responses"),
+        "gpt-6.1-sol",
+        "hello",
+        bad_options,
+        openai_profile()?,
+        secret.clone(),
+    )
+    .err()
+    .ok_or("expected FrozenRequest::new_with_options rejection")?;
+    assert!(matches!(opt_req_err, TransportError::RemoteContextReferenceForbidden));
 
     let msg_err = MessagesRequest::new_with_options(
         &format!("https://localhost:{port}/v1/messages"),
@@ -436,14 +442,23 @@ fn assert_forbidden_options_rejected(
         "hello",
         bad_options,
         anthropic_profile()?,
-        secret,
+        secret.clone(),
     )
     .err()
     .ok_or("expected MessagesRequest rejection")?;
-    assert!(matches!(
-        msg_err,
-        TransportError::RemoteContextReferenceForbidden
-    ));
+    assert!(matches!(msg_err, TransportError::RemoteContextReferenceForbidden));
+
+    let msg_ctx_err = MessagesRequest::from_explicit_context(
+        &format!("https://localhost:{port}/v1/messages"),
+        "claude-fable-5-2",
+        validated,
+        bad_options,
+        anthropic_profile()?,
+        secret,
+    )
+    .err()
+    .ok_or("expected MessagesRequest::from_explicit_context rejection")?;
+    assert!(matches!(msg_ctx_err, TransportError::RemoteContextReferenceForbidden));
     Ok(())
 }
 
@@ -480,6 +495,16 @@ async fn t_f012_010_rejects_remote_continuation_in_options_and_nested_extensions
         null_json_opt,
         Err(ContextV2Error::RemoteContextReferenceForbidden { .. })
     ));
+
+    let store_true = ProviderRequestOptions {
+        store: Some(true),
+        ..ProviderRequestOptions::default()
+    };
+    assert!(
+        validated
+            .to_openai_responses_body("gpt-6.1-sol", &store_true)
+            .is_err()
+    );
 
     let mut deep_val = json!({"leaf": true});
     for _ in 0..40 {
@@ -713,11 +738,66 @@ fn t_f012_010_rejects_v1_manifest_non_explicit_mode_and_incomplete_lineage() -> 
     let purged_err = validate_and_serialize_context_v2(&purged_included, &target, &opts, &env, None)
         .err()
         .ok_or("expected purged included segment rejection")?;
-    assert_eq!(
-        purged_err.reason_code(),
-        ReasonCode::ContextLineageIncomplete
-    );
+    assert_eq!(purged_err.reason_code(), ReasonCode::ContextLineageIncomplete);
+
+    let mut missing_policy = valid_standalone_manifest();
+    if let Some(seg) = missing_policy.segments.first_mut() {
+        seg.effective_data_policy_ref = None;
+    }
+    let pol_err = validate_and_serialize_context_v2(&missing_policy, &target, &opts, &env, None)
+        .err()
+        .ok_or("expected missing effective_data_policy_ref rejection")?;
+    assert_eq!(pol_err.reason_code(), ReasonCode::DataPolicyConflict);
+
+    let mut opaque_no_meta = valid_standalone_manifest();
+    if let Some(seg) = opaque_no_meta.segments.first_mut() {
+        seg.kind = SegmentKind::ProviderOpaque;
+        seg.availability = SegmentAvailability::Opaque;
+        seg.lineage.kind = LineageKind::Derived;
+        seg.lineage.source_refs.push(LineageSource {
+            source_ref: "obj.other".to_owned(),
+            source_revision: Some("1".to_owned()),
+            content_hash: Some(Sha256Digest::from_bytes(b"other")),
+            data_policy_ref: Some(public_policy().policy_ref),
+        });
+        seg.lineage.producer_action_ref = Some(ActionId::from_u128(0xB0AA));
+    }
+    let opaque_err = validate_and_serialize_context_v2(&opaque_no_meta, &target, &opts, &env, None)
+        .err()
+        .ok_or("expected opaque_metadata missing rejection")?;
+    assert_eq!(opaque_err.reason_code(), ReasonCode::ContextLineageIncomplete);
     Ok(())
+}
+
+fn retained_source_segment(
+    id: &str,
+    kind: SegmentKind,
+    source_ref: &str,
+    trust: SegmentTrust,
+    bytes: &[u8],
+    policy: PolicyRef,
+) -> ContextSegment {
+    ContextSegment {
+        id: id.to_owned(),
+        kind,
+        source_ref: source_ref.to_owned(),
+        source_revision: Some("1".to_owned()),
+        content_hash: Some(Sha256Digest::from_bytes(bytes)),
+        selection: SegmentSelection::Included,
+        trust,
+        availability: SegmentAvailability::Retained,
+        reason: None,
+        effective_data_policy_ref: Some(policy),
+        lineage: SegmentLineage {
+            kind: LineageKind::Source,
+            status: ContextLineageStatus::Complete,
+            source_refs: Vec::new(),
+            producer_action_ref: None,
+        },
+        size_bytes: Some(u64::try_from(bytes.len()).unwrap_or(0)),
+        declassification_ref: None,
+        opaque_metadata: None,
+    }
 }
 
 fn setup_opaque_fixture() -> (ContextManifest, ContextResolutionEnv, ManifestId, Sha256Digest) {
@@ -734,109 +814,65 @@ fn setup_opaque_fixture() -> (ContextManifest, ContextResolutionEnv, ManifestId,
     env.register_opaque_bytes("opaque://responses/call-1/block-0", opaque_bytes.to_vec());
     env.register_manifest_state(RecordedManifestState::intact(dep_manifest_id, dep_digest));
 
-    let manifest = ContextManifest {
-        schema_version: CONTEXT_SCHEMA_VERSION_V2.to_owned(),
-        manifest_id: ManifestId::from_u128(0xC001),
-        invocation_id: InvocationId::from_u128(0xC002),
-        session_id: SessionId::from_u128(0xC003),
-        agent_id: AgentId::from_u128(0xC004),
-        role_binding_ref: "role.dev.v1".to_owned(),
-        workflow_run_ref: None,
-        model_profile_ref: OPENAI_PROFILE.to_owned(),
-        scope_revision: 1,
-        trigger_refs: vec!["trigger.user".to_owned()],
-        segments: vec![
-            ContextSegment {
-                id: "seg.instr".to_owned(),
-                kind: SegmentKind::Instruction,
-                source_ref: "obj.instr".to_owned(),
-                source_revision: Some("1".to_owned()),
-                content_hash: Some(Sha256Digest::from_bytes(instr_bytes)),
-                selection: SegmentSelection::Included,
-                trust: SegmentTrust::Control,
-                availability: SegmentAvailability::Retained,
-                reason: None,
-                effective_data_policy_ref: Some(policy.clone()),
-                lineage: SegmentLineage {
-                    kind: LineageKind::Source,
-                    status: ContextLineageStatus::Complete,
-                    source_refs: Vec::new(),
-                    producer_action_ref: None,
-                },
-                size_bytes: Some(u64::try_from(instr_bytes.len()).unwrap_or(0)),
-                declassification_ref: None,
-                opaque_metadata: None,
-            },
-            ContextSegment {
-                id: "seg.user".to_owned(),
-                kind: SegmentKind::Message,
+    let seg_instr = retained_source_segment(
+        "seg.instr",
+        SegmentKind::Instruction,
+        "obj.instr",
+        SegmentTrust::Control,
+        instr_bytes,
+        policy.clone(),
+    );
+    let seg_user = retained_source_segment(
+        "seg.user",
+        SegmentKind::Message,
+        "obj.user",
+        SegmentTrust::User,
+        user_bytes,
+        policy.clone(),
+    );
+    let seg_opaque = ContextSegment {
+        id: "seg.opaque".to_owned(),
+        kind: SegmentKind::ProviderOpaque,
+        source_ref: "obj.opaque".to_owned(),
+        source_revision: Some("1".to_owned()),
+        content_hash: Some(Sha256Digest::from_bytes(opaque_bytes)),
+        selection: SegmentSelection::Included,
+        trust: SegmentTrust::Provider,
+        availability: SegmentAvailability::Opaque,
+        reason: None,
+        effective_data_policy_ref: Some(policy.clone()),
+        lineage: SegmentLineage {
+            kind: LineageKind::Derived,
+            status: ContextLineageStatus::Complete,
+            source_refs: vec![LineageSource {
                 source_ref: "obj.user".to_owned(),
                 source_revision: Some("1".to_owned()),
                 content_hash: Some(Sha256Digest::from_bytes(user_bytes)),
-                selection: SegmentSelection::Included,
-                trust: SegmentTrust::User,
-                availability: SegmentAvailability::Retained,
-                reason: None,
-                effective_data_policy_ref: Some(policy.clone()),
-                lineage: SegmentLineage {
-                    kind: LineageKind::Source,
-                    status: ContextLineageStatus::Complete,
-                    source_refs: Vec::new(),
-                    producer_action_ref: None,
-                },
-                size_bytes: Some(u64::try_from(user_bytes.len()).unwrap_or(0)),
-                declassification_ref: None,
-                opaque_metadata: None,
-            },
-            ContextSegment {
-                id: "seg.opaque".to_owned(),
-                kind: SegmentKind::ProviderOpaque,
-                source_ref: "obj.opaque".to_owned(),
-                source_revision: Some("1".to_owned()),
-                content_hash: Some(Sha256Digest::from_bytes(opaque_bytes)),
-                selection: SegmentSelection::Included,
-                trust: SegmentTrust::Provider,
-                availability: SegmentAvailability::Opaque,
-                reason: None,
-                effective_data_policy_ref: Some(policy.clone()),
-                lineage: SegmentLineage {
-                    kind: LineageKind::Derived,
-                    status: ContextLineageStatus::Complete,
-                    source_refs: vec![LineageSource {
-                        source_ref: "obj.user".to_owned(),
-                        source_revision: Some("1".to_owned()),
-                        content_hash: Some(Sha256Digest::from_bytes(user_bytes)),
-                        data_policy_ref: Some(policy),
-                    }],
-                    producer_action_ref: Some(ActionId::from_u128(0xC050)),
-                },
-                size_bytes: Some(u64::try_from(opaque_bytes.len()).unwrap_or(0)),
-                declassification_ref: None,
-                opaque_metadata: Some(OpaqueMetadata {
-                    provider_profile_ref: OPENAI_PROFILE.to_owned(),
-                    dialect_ref: OPENAI_DIALECT.to_owned(),
-                    origin_model_call_id: ModelCallId::from_u128(0xC051),
-                    content_ref: "opaque://responses/call-1/block-0".to_owned(),
-                    protocol_purpose: "reasoning_continuity".to_owned(),
-                    protocol_qualification_ref: protocol_ref(),
-                    dependency_manifest_refs: vec![DependencyManifestRef {
-                        manifest_id: dep_manifest_id,
-                        digest: dep_digest,
-                    }],
-                }),
-            },
-        ],
-        payload_hash: Sha256Digest::from_bytes(b"placeholder"),
-        retention_policy_ref: "retention.v1".to_owned(),
-        model_call_id: ModelCallId::from_u128(0xC005),
-        action_id: ActionId::from_u128(0xC006),
-        invocation_bundle_digest: Sha256Digest::from_bytes(b"bundle"),
-        parent_manifest_id: None,
-        provider_profile_ref: OPENAI_PROFILE.to_owned(),
-        model_id: "gpt-6.1-sol".to_owned(),
-        capability_snapshot_ref: "cap.v1".to_owned(),
-        context_mode: CONTEXT_MODE_EXPLICIT_UNLEASH_HISTORY.to_owned(),
+                data_policy_ref: Some(policy),
+            }],
+            producer_action_ref: Some(ActionId::from_u128(0xC050)),
+        },
+        size_bytes: Some(u64::try_from(opaque_bytes.len()).unwrap_or(0)),
+        declassification_ref: None,
+        opaque_metadata: Some(OpaqueMetadata {
+            provider_profile_ref: OPENAI_PROFILE.to_owned(),
+            dialect_ref: OPENAI_DIALECT.to_owned(),
+            origin_model_call_id: ModelCallId::from_u128(0xC051),
+            content_ref: "opaque://responses/call-1/block-0".to_owned(),
+            protocol_purpose: "reasoning_continuity".to_owned(),
+            protocol_qualification_ref: protocol_ref(),
+            dependency_manifest_refs: vec![DependencyManifestRef {
+                manifest_id: dep_manifest_id,
+                digest: dep_digest,
+            }],
+        }),
     };
+
+    let mut manifest = valid_standalone_manifest();
+    manifest.manifest_id = ManifestId::from_u128(0xC001);
+    manifest.model_call_id = ModelCallId::from_u128(0xC005);
+    manifest.action_id = ActionId::from_u128(0xC006);
+    manifest.segments = vec![seg_instr, seg_user, seg_opaque];
     (manifest, env, dep_manifest_id, dep_digest)
 }
 
@@ -1159,7 +1195,7 @@ fn t_f012_010_compaction_reserialization_drops_subsequent_opaque_blocks() -> Tes
 }
 
 // T-F012-010 (6/6): Parse et valide la fixture canonique `.claude/examples/context-manifest.json`
-// contre la struct fermée (`deny_unknown_fields`), le JSON Schema 2020-12 et les règles de localité.
+// contre la struct fermée, le JSON Schema 2020-12 et les règles de localité.
 #[test]
 fn t_f012_010_validates_dossier_context_manifest_v2_example() -> TestResult {
     let example_path = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1236,6 +1272,41 @@ fn t_f012_010_validates_dossier_context_manifest_v2_example() -> TestResult {
     Ok(())
 }
 
+fn summary_manifest_for_declassification(
+    summary_bytes: &[u8],
+    derived_policy: PolicyRef,
+    source_policy: PolicyRef,
+) -> ContextManifest {
+    let mut manifest = valid_standalone_manifest();
+    manifest.segments = vec![ContextSegment {
+        id: "seg.summary".to_owned(),
+        kind: SegmentKind::Summary,
+        source_ref: "obj.summary".to_owned(),
+        source_revision: Some("1".to_owned()),
+        content_hash: Some(Sha256Digest::from_bytes(summary_bytes)),
+        selection: SegmentSelection::Included,
+        trust: SegmentTrust::Document,
+        availability: SegmentAvailability::Retained,
+        reason: None,
+        effective_data_policy_ref: Some(derived_policy),
+        lineage: SegmentLineage {
+            kind: LineageKind::Derived,
+            status: ContextLineageStatus::Complete,
+            source_refs: vec![LineageSource {
+                source_ref: "obj.secret_doc".to_owned(),
+                source_revision: Some("1".to_owned()),
+                content_hash: Some(Sha256Digest::from_bytes(b"local doc")),
+                data_policy_ref: Some(source_policy),
+            }],
+            producer_action_ref: Some(ActionId::from_u128(0xE001)),
+        },
+        size_bytes: Some(u64::try_from(summary_bytes.len()).unwrap_or(0)),
+        declassification_ref: None,
+        opaque_metadata: None,
+    }];
+    manifest
+}
+
 // T-F012-010 (7): Conflits de rétention, destination spécifique et déclassification humaine.
 #[test]
 fn t_f012_010_enforces_retention_destination_and_human_declassification_authority() -> TestResult {
@@ -1259,34 +1330,11 @@ fn t_f012_010_enforces_retention_destination_and_human_declassification_authorit
     let summary_hash = Sha256Digest::from_bytes(summary_bytes);
     env.register_segment_bytes("obj.summary", "1", summary_bytes.to_vec());
 
-    let mut manifest = valid_standalone_manifest();
-    manifest.segments = vec![ContextSegment {
-        id: "seg.summary".to_owned(),
-        kind: SegmentKind::Summary,
-        source_ref: "obj.summary".to_owned(),
-        source_revision: Some("1".to_owned()),
-        content_hash: Some(summary_hash),
-        selection: SegmentSelection::Included,
-        trust: SegmentTrust::Document,
-        availability: SegmentAvailability::Retained,
-        reason: None,
-        effective_data_policy_ref: Some(restricted_pol.policy_ref.clone()),
-        lineage: SegmentLineage {
-            kind: LineageKind::Derived,
-            status: ContextLineageStatus::Complete,
-            source_refs: vec![LineageSource {
-                source_ref: "obj.secret_doc".to_owned(),
-                source_revision: Some("1".to_owned()),
-                content_hash: Some(Sha256Digest::from_bytes(b"local doc")),
-                data_policy_ref: Some(local_pol.policy_ref.clone()),
-            }],
-            producer_action_ref: Some(ActionId::from_u128(0xE001)),
-        },
-        size_bytes: Some(u64::try_from(summary_bytes.len()).unwrap_or(0)),
-        declassification_ref: None,
-        opaque_metadata: None,
-    }];
-
+    let mut manifest = summary_manifest_for_declassification(
+        summary_bytes,
+        restricted_pol.policy_ref.clone(),
+        local_pol.policy_ref.clone(),
+    );
     let target = openai_target();
     let opts = ProviderRequestOptions::default();
 
