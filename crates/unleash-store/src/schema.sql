@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: Apache-2.0
--- REQ-PERSIST-005 : création du catalogue SQLite courant de M2.
+-- REQ-PERSIST-005 : création du catalogue SQLite courant (schéma 23, ADR-23).
 
 CREATE TABLE store_runtime_manifests (
     manifest_seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -693,8 +693,8 @@ CREATE TABLE provider_profiles (
     source_kind TEXT NOT NULL CHECK (source_kind IN ('ovpt_release', 'user_import', 'user_declared')),
     pricing_stale_policy TEXT NOT NULL DEFAULT 'block' CHECK (pricing_stale_policy IN ('block', 'warn')),
     created_at_ms INTEGER NOT NULL,
--- Identité configurée : toujours présente (REQ-MODEL-012). Une ligne sans elle est refusée à
--- l'écriture ; aucune lecture ne tient la seule référence pour une version configurée.
+    -- Identité configurée : toujours présente (REQ-MODEL-012). Une ligne sans elle est refusée à
+    -- l'écriture ; aucune lecture ne tient la seule référence pour une version configurée.
     profile_id TEXT NOT NULL CHECK (length(profile_id) > 0),
     profile_version INTEGER NOT NULL CHECK (profile_version >= 1),
     config_object_hash TEXT NOT NULL REFERENCES object_records(object_hash),

@@ -806,8 +806,8 @@ fn t_f012_002_versions_receipts_exact_resolution_and_immutability() {
     assert!(store.commit_command(different).is_err());
     assert_eq!(counts(&store), (2, 2, 2, 2));
     store.execute_in_writer_tx(WriteCriticality::Critical,|tx,_| {
-        assert!(tx.execute("UPDATE provider_profiles SET provider_id='replacement' WHERE profile_id IS NOT NULL",[]).is_err());
-        assert!(tx.execute("DELETE FROM provider_profiles WHERE profile_id IS NOT NULL",[]).is_err());
+        assert!(tx.execute("UPDATE provider_profiles SET provider_id='replacement'",[]).is_err());
+        assert!(tx.execute("DELETE FROM provider_profiles",[]).is_err());
         Ok(())
     }).unwrap();
 }
@@ -1439,6 +1439,19 @@ fn write_unqualified_profile(store: &UnleashStore) -> Result<(), StoreError> {
     })
 }
 
+/// Oracle exact du refus d'une écriture sans identité configurée : la contrainte `NOT NULL` de la
+/// colonne d'identité nommée, et rien d'autre (une erreur SQL de la fixture ne suffit pas).
+fn assert_not_null<T: std::fmt::Debug>(outcome: &Result<T, StoreError>, column: &str) {
+    let expected = format!("NOT NULL constraint failed: provider_profiles.{column}");
+    assert!(
+        matches!(
+            outcome,
+            Err(StoreError::InvariantViolation(detail)) if detail == &expected
+        ),
+        "contrainte NOT NULL de `provider_profiles.{column}` attendue, obtenu {outcome:?}"
+    );
+}
+
 fn profile_rows(store: &UnleashStore) -> i64 {
     store
         .read_snapshot(|conn, _| {
@@ -1480,10 +1493,7 @@ fn t_f012_002_provider_profile_row_without_configured_identity_is_refused_at_wri
     let directory = local_test_dir("f012-profile-identity-required").unwrap();
     let store = UnleashStore::open(StoreConfig::new(directory.path())).unwrap();
     let written = write_unqualified_profile(&store);
-    assert!(
-        written.as_ref().is_err(),
-        "ligne de profil sans identité configurée acceptée : {written:?}"
-    );
+    assert_not_null(&written, "profile_id");
     assert_eq!(
         profile_rows(&store),
         0,
@@ -1501,10 +1511,7 @@ fn t_f012_002_probe_cannot_stand_for_a_profile_row_without_configured_identity()
     store
         .register_principal("profile-user", "user", "user:profile")
         .unwrap();
-    assert!(
-        write_unqualified_profile(&store).is_err(),
-        "une ligne sans identité configurée a été écrite"
-    );
+    assert_not_null(&write_unqualified_profile(&store), "profile_id");
     let prepared = store.commit_command(probe_command(
         &store,
         UNQUALIFIED_PROFILE_REF,
@@ -1531,7 +1538,7 @@ fn t_f012_002_rejects_non_uuid_generation_profile_without_effects() {
     store
         .register_principal("profile-user", "user", "user:profile")
         .unwrap();
-    assert!(write_unqualified_profile(&store).is_err());
+    assert_not_null(&write_unqualified_profile(&store), "profile_id");
     let invalid = probe_command(
         &store,
         UNQUALIFIED_PROFILE_REF,
@@ -1640,10 +1647,7 @@ fn t_f012_002_configured_probe_identity_cannot_be_substituted_by_an_unconfigured
         )?;
         Ok(())
     });
-    assert!(
-        substitution.as_ref().is_err(),
-        "une référence sans version configurée a été écrite : {substitution:?}"
-    );
+    assert_not_null(&substitution, "profile_id");
     assert!(
         store
             .commit_command(probe_command(
@@ -1698,10 +1702,7 @@ fn t_f012_002_current_schema_refuses_incomplete_identity_and_mutation_of_a_confi
         )?;
         Ok(())
     });
-    assert!(
-        partial.as_ref().is_err(),
-        "le profil configuré exige une provenance complète : {partial:?}"
-    );
+    assert_not_null(&partial, "profile_version");
 
     let configured = PROFILE.to_string();
     let statements = [
@@ -1752,10 +1753,7 @@ fn t_f012_002_current_schema_keeps_no_unqualified_profile_readable_after_reopen(
     store
         .register_principal("profile-user", "user", "user:profile")
         .unwrap();
-    assert!(
-        write_unqualified_profile(&store).is_err(),
-        "une ligne sans identité configurée a été écrite"
-    );
+    assert_not_null(&write_unqualified_profile(&store), "profile_id");
     assert!(
         store
             .commit_command(probe_command(

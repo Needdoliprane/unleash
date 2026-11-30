@@ -16,12 +16,12 @@ use unleash_protocol::{
 };
 use unleash_store::{
     AggregateKind, BackupRetentionTier, BudgetAccountCharge, BudgetReservationRequest,
-    BudgetScopeType, CapsuleCoverage, CommandMutation, CommitCommandRequest, CutpointObserver,
-    EmptyExecutorNeutralizer, ExecutorInventoryItem, ExecutorNeutralizer, InboxApplyOutcome,
-    MonotonicClockPort, PrepareBackupRequest, PrepareObjectDeletionRequest, PrepareObjectRequest,
-    PricingCheckStatus, PublishObjectReferenceRequest, ReadEventsOutcome, RestoreBackupRequest,
-    RestoreCapsule, RestoreRequestState, StoreConfig, StoreCutpoint, StoreError, UnleashStore,
-    WriteCriticality,
+    BudgetScopeType, CURRENT_SCHEMA_VERSION, CapsuleCoverage, CommandMutation,
+    CommitCommandRequest, CutpointObserver, EmptyExecutorNeutralizer, ExecutorInventoryItem,
+    ExecutorNeutralizer, InboxApplyOutcome, MonotonicClockPort, PrepareBackupRequest,
+    PrepareObjectDeletionRequest, PrepareObjectRequest, PricingCheckStatus,
+    PublishObjectReferenceRequest, ReadEventsOutcome, RestoreBackupRequest, RestoreCapsule,
+    RestoreRequestState, StoreConfig, StoreCutpoint, StoreError, UnleashStore, WriteCriticality,
 };
 use unleash_testkit::{
     Cutpoint, CutpointAction, CutpointController, DeterministicIdGenerator, ManualClock,
@@ -184,6 +184,88 @@ fn t_f002_010_refuses_a_backup_with_incompatible_catalogue_before_restore_writes
     assert!(matches!(
         UnleashStore::validate_backup(&backup_dir, &source),
         Err(StoreError::SqliteSchemaMismatch(_))
+    ));
+    let reopened = UnleashStore::open(source)?;
+    assert_eq!(reopened.daemon_state()?, source_state);
+    assert!(matches!(
+        reopened.inspect_command_receipt(&actor, command_id),
+        Err(StoreError::NotFound(_))
+    ));
+    reopened.shutdown()?;
+    Ok(())
+}
+
+// REQ-PERSIST-005 / ADR-23 : une sauvegarde d'un autre numéro de schéma est refusée à la
+// restauration, avant tout remplacement de la base courante. Le numéro identifie le SQL de
+// création ; une sauvegarde d'une autre révision peut porter le même catalogue sous un autre numéro.
+#[test]
+fn t_f002_010_refuses_a_backup_of_another_schema_number_before_restore_writes()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = local_test_dir("f002-010-other-schema-number")?;
+    let source = StoreConfig::new(dir.path().join("source"));
+    let target = StoreConfig::new(dir.path().join("target"));
+    let backup_dir = dir.path().join("backup");
+    let actor = ActorId::new("user:restore-fixture")?;
+    let command_id = CommandId::from_u128(1);
+
+    let store = UnleashStore::open(source.clone())?;
+    store.register_principal("fixture-restore", "user", actor.as_str())?;
+    store.prepare_backup(PrepareBackupRequest {
+        destination_dir: backup_dir.clone(),
+        retention_tier: BackupRetentionTier::Manual,
+        coverage: "db_and_objects".to_owned(),
+    })?;
+    let source_state = store.daemon_state()?;
+    store.shutdown()?;
+
+    assert!(UnleashStore::validate_backup(&backup_dir, &source)?.integrity_check_ok);
+    // Une sauvegarde prise par la révision précédente porte le numéro de schéma précédent.
+    let other_number = CURRENT_SCHEMA_VERSION - 1;
+    {
+        let snapshot = rusqlite::Connection::open(backup_dir.join("db.sqlite"))?;
+        snapshot.pragma_update(None, "user_version", other_number)?;
+    }
+    let manifest_path = backup_dir.join("manifest.json");
+    let mut manifest_json: Value = serde_json::from_slice(&std::fs::read(&manifest_path)?)?;
+    if let Some(obj) = manifest_json.as_object_mut() {
+        obj.insert("schema_version".to_owned(), Value::from(other_number));
+    }
+    std::fs::write(&manifest_path, serde_json::to_vec_pretty(&manifest_json)?)?;
+    let source_bytes = std::fs::read(&source.db_path)?;
+    let target_root = target.data_root.clone();
+    assert!(!target_root.try_exists()?);
+
+    let result = UnleashStore::restore_backup(
+        RestoreBackupRequest {
+            backup_dir: backup_dir.clone(),
+            target_data_root: target_root.clone(),
+            command_id,
+            actor_id: actor.to_string(),
+            command_digest: unleash_protocol::canonical_sha256(&"restore-schema-number-fixture")?,
+            source_authority_generation: source_state.authority_generation,
+            source_db_unreadable: false,
+            source_db_path: Some(source.db_path.clone()),
+            source_artifacts_dir: Some(source.artifacts_dir.clone()),
+            neutralizer: Arc::new(EmptyExecutorNeutralizer),
+        },
+        target,
+    );
+
+    assert!(
+        matches!(
+            result,
+            Err(StoreError::UnsupportedSchemaVersion {
+                found,
+                supported_max
+            }) if found == other_number && supported_max == CURRENT_SCHEMA_VERSION
+        ),
+        "une sauvegarde d'un autre numéro de schéma doit être refusée : {result:?}"
+    );
+    assert!(!target_root.try_exists()?, "la cible doit rester absente");
+    assert!(std::fs::read(&source.db_path)? == source_bytes);
+    assert!(matches!(
+        UnleashStore::validate_backup(&backup_dir, &source),
+        Err(StoreError::UnsupportedSchemaVersion { found, .. }) if found == other_number
     ));
     let reopened = UnleashStore::open(source)?;
     assert_eq!(reopened.daemon_state()?, source_state);
