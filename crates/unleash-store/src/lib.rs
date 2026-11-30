@@ -20,6 +20,7 @@ pub mod commands;
 pub mod config;
 pub mod error;
 pub mod events;
+/// Preuves durables et séparation stricte entre `claim`, `observation` et `judgment`.
 pub mod evidence_claims;
 pub mod fs_sync;
 mod initial_context;
@@ -52,7 +53,7 @@ mod task_assignment;
 mod task_bundle;
 pub mod terminal_allocations;
 mod workflow_activation;
-pub mod workflow_late_binding;
+mod workflow_late_binding;
 mod workflow_run_creation;
 mod workflow_run_plan;
 mod workflow_run_projection;

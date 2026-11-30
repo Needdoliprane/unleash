@@ -12,7 +12,7 @@ use unleash_protocol::{
 
 use crate::{
     AggregateKind, CommandMutation, CommitCommandRequest, CommitOutcome, DaemonStateRow,
-    EventAppendSpec, StoreError, UnleashStore,
+    EventAppendSpec, StoreConfig, StoreError, UnleashStore,
     commands::ensure_scope_not_frozen_tx,
     workflow_run_plan::{definition_model_policy, require_agent_task_allowed},
 };
@@ -220,7 +220,7 @@ fn verify_run(
 }
 
 /// Verify file contents outside the transaction. The writer checks the same
-/// run revision, immutable hashes and live source reference again.
+/// run revision, immutable hashes, live references and late bindings again.
 pub(crate) fn verify_definition(
     store: &UnleashStore,
     req: &CommitCommandRequest,
@@ -228,33 +228,46 @@ pub(crate) fn verify_definition(
     let plan = decode_plan(&req.envelope)?;
     store.read_snapshot(|conn, _| {
         let run = verify_run(conn, &req.envelope, &plan)?;
-        let bytes = crate::objects::read_verified_object_bytes_conn(
+        verify_definition_conn(
             conn,
             store.config(),
-            plan.definition_hash,
-        )?;
-        let json = std::str::from_utf8(&bytes)
-            .map_err(|_| invalid("workflow definition must be UTF-8"))?;
-        let definition: Value = from_json_str_strict(json)?;
-        let node = verify_task_node(&definition, &plan.definition_node_id, plan.step_attempt)?;
-        // REQ-MODEL-018: the policy is read from the verified bytes of the engaged
-        // definition (INV-018); the writer then checks that same definition hash.
-        require_agent_task_allowed(
-            definition_model_policy(&definition)?,
-            &plan.definition_node_id,
-        )?;
-        if run.has_manifest {
-            crate::workflow_run_plan::verify_activation(
-                (conn, store.config()),
-                RunId::from_uuid(req.envelope.aggregate_id),
-                &run.mission_id,
-                &run.version_id,
-                &plan,
-                node,
-            )?;
-        }
-        Ok(())
+            RunId::from_uuid(req.envelope.aggregate_id),
+            &run,
+            &plan,
+        )
     })
+}
+
+fn verify_definition_conn(
+    conn: &Connection,
+    config: &StoreConfig,
+    run_id: RunId,
+    run: &RunBinding,
+    plan: &WorkflowTaskActivationPlan,
+) -> Result<(), StoreError> {
+    let bytes =
+        crate::objects::read_verified_object_bytes_conn(conn, config, plan.definition_hash)?;
+    let json =
+        std::str::from_utf8(&bytes).map_err(|_| invalid("workflow definition must be UTF-8"))?;
+    let definition: Value = from_json_str_strict(json)?;
+    let node = verify_task_node(&definition, &plan.definition_node_id, plan.step_attempt)?;
+    // REQ-MODEL-018: the policy is read from the verified bytes of the engaged
+    // definition (INV-018); the writer then checks that same definition hash.
+    require_agent_task_allowed(
+        definition_model_policy(&definition)?,
+        &plan.definition_node_id,
+    )?;
+    if run.has_manifest {
+        crate::workflow_run_plan::verify_activation(
+            (conn, config),
+            run_id,
+            &run.mission_id,
+            &run.version_id,
+            plan,
+            node,
+        )?;
+    }
+    Ok(())
 }
 
 pub(crate) fn verify_task_node<'definition>(
@@ -352,6 +365,7 @@ fn resolve_iteration(
 
 pub(crate) fn activate_tx(
     tx: &Transaction<'_>,
+    config: &StoreConfig,
     daemon: &DaemonStateRow,
     envelope: &CommandEnvelope,
     events: &mut Vec<EventAppendSpec>,
@@ -369,6 +383,7 @@ pub(crate) fn activate_tx(
     }
     let run_id = RunId::from_uuid(envelope.aggregate_id);
     let run = verify_run(tx, envelope, &plan)?;
+    verify_definition_conn(tx, config, run_id, &run, &plan)?;
     ensure_scope_not_frozen_tx(tx, envelope.project_id, Some(&plan.scope_id), Some(run_id))?;
     let vector = resolve_iteration(tx, run_id, plan.iteration_id)?;
     let iterations: Vec<Value> = serde_json::from_str(&vector)?;
