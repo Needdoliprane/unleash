@@ -2088,6 +2088,31 @@ de plus. Ces mesures portent sur l’espace du banc Docker.
   partiel, base versionnée autrement, refus observé depuis le daemon, le
   CLI et le client) ; outil d'amorçage `unleash dev seed` (tranche en
   cours).
+
+- **Troisième publication sur `dev`** (00:29 UTC, 30 novembre) :
+  `dev@425142c1` → `dev@f1bff3f5` par fast-forward, poussée sans force,
+  SHA relu sur `origin`. Apporte la fusion de `goal/g0003-m2@f9910a44` :
+  identité du profil de sonde, budgets et plafond ; répertoire de
+  rendez-vous Linux à candidat unique (`REQ-CORE-001`) avec dossier
+  décrit et témoins indépendants de l'hôte ; tests à binaires de fixture
+  dans les gates et la CI (`RETEX-005`), test du worker vivant renommé,
+  règle de test.
+- **Gates sur le SHA publié** (`f1bff3f5`, banc commun, un invité) :
+  renderer ×5 = 0 ; formatage = 0 ; Clippy du workspace = 0 ; campagne
+  954 réussites, 0 échec, 28 ignorés sur 161 sorties ; rustdoc = 0 ;
+  étape « fixture » : 17 tests exécutés, 17 réussites ; `cargo deny
+  check` = 0. `actionlint` 1.7.12 : code 0.
+  `.claude/evidence/g0000-v1/integration-20261129/gates-m2dev9/`.
+- **CI hébergée** : exécution `46329224785` sur `dev@f1bff3f5` ;
+  statut=completed conclusion=success créé=2026-11-30T00:29:45Z
+  terminé=2026-11-30T00:43:49Z ; jobs en succès : 5 sur 5 — . Première
+  exécution de l'étape « tests à binaires de fixture » sur macOS et
+  Linux. `.claude/evidence/g0000-v1/integration-20261129/publish/ci-
+  46329224785.txt`.
+- **Sauvegarde GitHub** (00:30 UTC) : huit références avancées ou
+  nouvelles poussées sans force et atomiquement (jalon M2, lignée
+  intégrée, branches de travail) ; `main` distant inchangé.
+  `.claude/evidence/g0000-v1/backup/20261129/push-20261130.log`.
 - (REQ-MODEL-015, REQ-MODEL-006). Le dossier exige un placement
 - `approved_remote` ; `PlacementMethod` ne connaît que
 - `ManagedProcessNoEgress` : une sonde distante tarifiée se prépare mais
