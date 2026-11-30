@@ -30,6 +30,20 @@ cargo run --locked -p unleash-cli -- tui --linear
 
 La touche `q` ferme l’interface terminal. Pour arrêter le daemon, utiliser `cargo run --locked -p unleash-cli -- daemon stop`.
 
+### Base de développement
+
+Avant la V1, aucune migration : quand le schéma change, les données de développement sont perdues d’avance et reposées par les opérations publiques du daemon ([ADR-23](.claude/architecture/adr/ADR-23-current-database-schema.md)). Désigner une racine de développement distincte de la base utilisateur et l’amorcer ; la commande construit puis arrête son propre daemon, arrêter tout autre daemon de l’utilisateur avant de l’appeler.
+
+```sh
+cargo run --locked -p unleash-daemon -- --foreground --ready-json
+cargo run --locked -p unleash-cli -- --json dev seed --data-root "$HOME/unleash-dev"
+cargo run --locked -p unleash-daemon -- --data-root "$HOME/unleash-dev" --foreground --ready-json
+```
+
+La racine doit être absente, vide ou déjà amorcée ; `--reset` recrée une base existante, daemon arrêté. Un second amorçage sur la même racine rejoue les mêmes commandes sans effet (`mode` vaut `replayed`) ou nomme les pas qu’il applique (`resumed`).
+
+Le jeu `unleash-dev-seed-v1` est déterministe : deux projets (`devseed-alpha` et son dépôt Git de fixture locale, `devseed-beta`) et leurs missions, un profil déclaré pour chacun des moteurs locaux (Ollama, LM Studio, llama.cpp) en boucle et sans secret, une politique standard, une politique stricte sur `devseed-beta` et une politique de modèle publiée. Il ne comporte ni run ni workflow tant que le daemon n’expose pas leur publication ; agents et terminaux viennent d’une exécution réelle.
+
 ## Acquérir un terminal de projet
 
 Construire l’hôte de processus avec `cargo build --locked -p unleash-process-host`, dans le même répertoire de build que le daemon. Garder le daemon en cours d’exécution et reprendre les identifiants du projet et de sa mission active. Le champ `aggregate_id` du reçu d’affectation donne `MISSION_ID`.
