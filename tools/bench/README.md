@@ -10,6 +10,7 @@ Le dépôt est sur un partage SMB et sa toolchain Rust est épinglée ; Tauri 2 
 | `build.sh` | Assemble le contexte sous `.claude/cache/bench/image`, à partir de Git, puis construit l’image. |
 | `bench.sh` | Crée et sonde un conteneur, transfère une révision Git ou un paquet source, puis lance un contrôle borné avec son journal. |
 | `bench-qualify.sh` | Contrôle le prévol et lance une commande courte sur une source préparée. Vérifie le commit et le marqueur terminal. |
+| `reconcile-orphan.sh` | Réconcilie un `unleashd` orphelin laissé par un test dans le banc commun, seulement si le verrou est libre, qu’aucun contrôle ne tourne et que le démon a docker-init pour parent. |
 | `gates.sh` | Enchaîne les contrôles de la [CI](../../.github/workflows/ci.yml) sur une source déjà transférée, puis l’étape des [tests à binaires de fixture](#tests-à-binaires-de-fixture). |
 | `renderer-module-inventory.mjs` | Construit le renderer avec sa configuration Vite et associe ses modules Rollup aux empreintes des chunks JavaScript écrits. |
 | `WRITER-KIT.md` | Règles et commandes d’un agent qui écrit dans un worktree. |
@@ -195,7 +196,7 @@ L’étiquette par défaut figure dans `build.sh` et dans `bench.sh`. Toute modi
 - Cargo s’exécute avec `--locked --offline`. `RUSTFLAGS=-D warnings` et `CI=1` sont fixés comme dans la CI ; `CARGO_TARGET_DIR=/cargo-target` et `CARGO_HOME=/cargo-home` vivent dans les volumes du conteneur, jamais sur le partage SMB.
 - Le banc refuse un conteneur arrêté, au réseau inattendu ou occupé, et signale une « issue inconnue » quand le processus invité n’a pas fini normalement. Attendre, réconcilier les effets déjà engagés, ne pas forcer.
 - Docker est partagé avec d’autres piles. Ne toucher qu’aux conteneurs et volumes créés pour son propre usage, et les retirer sans force en fin d’usage. Un volume de compilation partagé ne se retire pas avec le banc qui l’a monté.
-- Un test qui lance le vrai `unleashd` le possède par `unleash_testkit::OwnedChild` : un démon oublié par un test en échec occupe le banc et fait refuser tout contrôle suivant. Après un contrôle qui lance le démon, `docker top <conteneur> -eo pid,ppid,etime,args` ne doit montrer que docker-init et `sleep`. Voir [RETEX-013](../../.claude/dev/retours-experience.md#retex-013--un-test-qui-lance-un-processus-le-possède-jusquà-sa-fin).
+- Un test qui lance le vrai `unleashd` le possède par `unleash_testkit::OwnedChild` : un démon oublié par un test en échec occupe le banc et fait refuser tout contrôle suivant. Après un contrôle qui lance le démon, `docker top <conteneur> -eo pid,ppid,etime,args` ne doit montrer que docker-init et `sleep` ; un orphelin se réconcilie par `sh tools/bench/reconcile-orphan.sh`. Voir [RETEX-013](../../.claude/dev/retours-experience.md#retex-013--un-test-qui-lance-un-processus-le-possède-jusquà-sa-fin).
 - Avant une longue série, exécuter chaque chemin du banc sur un cas réel et lire le résultat : `sh -n` et ShellCheck ne qualifient pas un script. Voir [RETEX-009](../../.claude/dev/retours-experience.md#retex-009--qualifier-un-script-de-banc-par-sa-première-exécution-réelle).
 
 ## Relevé de l’avancement R7

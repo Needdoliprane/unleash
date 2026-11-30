@@ -230,12 +230,13 @@ pub(super) fn guard_observation(
         ) {
             tx.execute("UPDATE terminal_release_intents SET state='outcome_unknown',revision=revision+1,dispatch_id=?2 WHERE action_id=?1 AND state IN ('prepared','retire_resolved')",params![action_id.to_string(),receipt.dispatch_id.to_string()])?;
         }
-    } else if !proof
-        .is_some_and(|p| canonical_sha256(phase).is_ok_and(|digest| p.phase_digest == digest))
-    {
-        return Err(invalid(
+    } else {
+        super::unproven_observation(
+            receipt.state,
+            record.dispatch_id.is_some(),
+            super::proves_phase(phase, proof),
             "terminal release observation producer not qualified",
-        ));
+        )?;
     }
     Ok(())
 }

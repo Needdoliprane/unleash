@@ -814,6 +814,7 @@ impl OwnedChildAnchor {
             String::from("reaped")
         } else {
             match self.inspector.verify_identity(&guard.expected_identity) {
+                #[cfg(target_os = "linux")]
                 Ok(ProcessVerification::Match)
                     if observe_exit_without_reaping_locked(&guard).is_some() =>
                 {

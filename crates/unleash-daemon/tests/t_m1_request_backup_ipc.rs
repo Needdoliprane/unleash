@@ -1,4 +1,5 @@
 //! REQ-REC-002 / REQ-PERSIST-010 : sauvegarde IPC authentifiée et journalisée.
+//! REQ-SEC-007 : une politique standard posée ne refuse pas la sauvegarde interne.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -451,6 +452,196 @@ async fn assert_unqualified_profile_blocks_backup(strict: bool) {
         conn.query_row("SELECT COUNT(*) FROM action_dispatches d JOIN backup_requests r ON r.action_id=d.action_id WHERE r.backup_id=?1", [backup_id.to_string()], |r| r.get::<_,i64>(0)).unwrap()
     }).await.unwrap();
     assert_eq!(count, 0);
+    handle.shutdown_graceful("test").await.unwrap();
+}
+
+// T-F017-013 / AC-F017-007 / REQ-SEC-007 : une politique validée ne refuse pas la sauvegarde interne.
+// Le courtier réservé à `RequestBackup` doit être lié à la révision de politique que la
+// demande a engagée : construit à la révision initiale, il répond `PolicyDenied` dès qu'une
+// politique a été posée, même standard. L'empreinte de politique engagée est relue dans le
+// journal causal du courtier et confrontée à celle de la politique posée, que le magasin
+// calcule avant le démarrage du démon.
+#[tokio::test]
+async fn standard_policy_does_not_deny_internal_backup() {
+    use std::os::unix::fs::PermissionsExt;
+    use unleash_domain::ActorId;
+    use unleash_store::{
+        AggregateKind, CallerAuthority, CallerRole, CommandMutation, CommitCommandRequest,
+        PolicyIsolationMode, PolicyScopeKind, policies_secrets::engaged_policy_digest,
+    };
+    let rdv = local_test_dir("m1-standard-backup-rdv").unwrap();
+    std::fs::set_permissions(rdv.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let data = local_test_dir("m1-standard-backup-data").unwrap();
+    let data_dir = data.path().to_path_buf();
+    let seed_dir = data_dir.clone();
+    let posed = tokio::task::spawn_blocking(move || {
+        let store = UnleashStore::open(StoreConfig::new(seed_dir)).unwrap();
+        let generation = store.daemon_state().unwrap().authority_generation;
+        let actor = ActorId::new("fixture-admin").unwrap();
+        store
+            .commit_command(CommitCommandRequest {
+                actor_id: actor.clone(),
+                envelope: CommandEnvelope {
+                    protocol_version: ProtocolVersion,
+                    request_id: RequestId::from_u128(930),
+                    command_id: CommandId::from_u128(931),
+                    authority_generation: generation,
+                    actor_ref: None,
+                    project_id: None,
+                    aggregate_id: generation.as_uuid(),
+                    expected_revision: Revision::INITIAL,
+                    command_type: "SetPolicy".into(),
+                    payload: Map::new(),
+                },
+                target_aggregate: AggregateKind::SecurityPolicy,
+                operation_id: None,
+                receipt_state: ReceiptState::Completed,
+                result_ref: None,
+                retention_days_override: None,
+                fence_assertion: None,
+                mutation: CommandMutation::SetPolicy {
+                    scope_kind: PolicyScopeKind::Global,
+                    scope_id: "global".into(),
+                    isolation_mode: PolicyIsolationMode::Standard,
+                    policy_version: "test-standard-v1".into(),
+                    reason: "test fixture".into(),
+                    caller: CallerAuthority {
+                        actor_id: actor.clone(),
+                        role: CallerRole::PolicyAdmin,
+                    },
+                },
+                events: Vec::new(),
+                capacity_reservations: Vec::new(),
+                budget_reservations: Vec::new(),
+            })
+            .unwrap();
+        let summary = store.read_policy_summary_snapshot(None).unwrap().value;
+        let digest = engaged_policy_digest(&summary).unwrap().as_prefixed_str();
+        (
+            summary
+                .global_policy
+                .as_ref()
+                .map_or(u64::MAX, |policy| policy.revision.as_u64()),
+            digest,
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(posed.0, 1, "la politique standard posée est la révision 1");
+    let DaemonStartOutcome::Started(handle) = UnleashDaemon::start(DaemonConfig {
+        data_root: Some(data_dir.clone()),
+        rendezvous_dir: Some(rdv.path().to_path_buf()),
+        ..DaemonConfig::default()
+    })
+    .await
+    .unwrap() else {
+        panic!("daemon attendu");
+    };
+    let mut client = UnleashClient::connect(ClientConfig::new(
+        handle.socket_path().to_path_buf(),
+        ClientKind::Cli,
+        "standard-policy-backup-test",
+    ))
+    .await
+    .unwrap();
+    let backup_id = uuid::Uuid::from_u128(932);
+    let command = CommandEnvelope {
+        protocol_version: ProtocolVersion,
+        request_id: RequestId::from_u128(933),
+        command_id: CommandId::from_u128(934),
+        authority_generation: client.hello().authority_generation,
+        actor_ref: None,
+        project_id: None,
+        aggregate_id: backup_id,
+        expected_revision: Revision::INITIAL,
+        command_type: "RequestBackup".into(),
+        payload: Map::new(),
+    };
+    assert_eq!(
+        client.send_command(&command).await.unwrap().state,
+        ReceiptState::Accepted
+    );
+
+    let store_cfg = StoreConfig::new(&data_dir);
+    let db_path = store_cfg.db_path.clone();
+    let mut last = (
+        "aucune ligne".to_owned(),
+        "aucune ligne".to_owned(),
+        "aucune ligne".to_owned(),
+    );
+    let completed = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let db_path = db_path.clone();
+            let observed = tokio::task::spawn_blocking(move || {
+                let conn = rusqlite::Connection::open_with_flags(
+                    db_path,
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                )
+                .unwrap();
+                conn.query_row(
+                    "SELECT b.state, a.state, COALESCE((SELECT e.state FROM broker_evaluations e WHERE e.action_id=r.action_id ORDER BY e.ordinal DESC LIMIT 1),'aucune évaluation') FROM backup_requests r JOIN backup_jobs b USING(backup_id) JOIN actions a ON a.action_id=r.action_id WHERE r.backup_id=?1",
+                    [backup_id.to_string()],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?)),
+                )
+                .ok()
+            })
+            .await
+            .unwrap();
+            if let Some((job, action, evaluation)) = observed.as_ref() {
+                if job == "complete" && action == "observed_success" {
+                    return;
+                }
+                assert!(
+                    !matches!(evaluation.as_str(), "denied")
+                        && !matches!(
+                            action.as_str(),
+                            "denied" | "observed_failure" | "outcome_unknown" | "cancelled"
+                        ),
+                    "une politique standard validée ne doit pas refuser la sauvegarde ; états observés : job='{job}', action='{action}', évaluation du courtier='{evaluation}'"
+                );
+                last = (job.clone(), action.clone(), evaluation.clone());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    assert!(
+        completed.is_ok(),
+        "une politique standard validée ne doit pas refuser la sauvegarde ; derniers états observés : job='{}', action='{}', évaluation du courtier='{}'",
+        last.0,
+        last.1,
+        last.2
+    );
+    let engaged = tokio::task::spawn_blocking(move || {
+        let conn = rusqlite::Connection::open_with_flags(
+            store_cfg.db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        conn.query_row(
+            "SELECT r.policy_revision, e.policy_snapshot_hash FROM backup_requests r JOIN broker_evaluations e ON e.action_id=r.action_id WHERE r.backup_id=?1 ORDER BY e.ordinal DESC LIMIT 1",
+            [backup_id.to_string()],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+        )
+        .unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(engaged.0, 1, "la sauvegarde engage la révision posée");
+    assert_eq!(
+        engaged.1, posed.1,
+        "l'empreinte de politique engagée est celle de la révision posée"
+    );
+    let query = QueryEnvelope {
+        protocol_version: ProtocolVersion,
+        request_id: RequestId::from_u128(935),
+        query_type: "GetBackupManifest".into(),
+        project_id: None,
+        payload: json!({"backup_id": backup_id}).as_object().unwrap().clone(),
+    };
+    let result = client.query(&query).await.unwrap();
+    assert_eq!(result.result["state"], "completed");
+    assert!(!result.result["manifest"].is_null());
     handle.shutdown_graceful("test").await.unwrap();
 }
 

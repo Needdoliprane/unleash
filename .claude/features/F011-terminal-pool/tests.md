@@ -6,7 +6,7 @@
 |---|---|
 | T-F011-001 → AC-F011-001 → EV-F011-001 | Deux acquisitions à barrière ; compteur spawn du host, leases et discovery_trace avec décision reuse/new. |
 | T-F011-002 → AC-F011-002 → EV-F011-002 | Injecter réutilisation de PID/PGID avant contrôle puis entre dernière observation et signal, perte d’ancrage/host et handle indisponible ; aucun signal au témoin, refus journalisé. Qualifier handles individuels et contrôle de groupe séparément sur chaque OS. |
-| T-F011-003 → AC-F011-003 → EV-F011-003 | SIGKILL daemon pendant sortie PTY, relance même lignée ; hashes/offsets et epoch ; ancien token rejeté, autre authority_generation refusée quel que soit son epoch. |
+| T-F011-003 → AC-F011-003 → EV-F011-003 | SIGKILL daemon pendant sortie PTY, relance même lignée ; hashes/offsets et epoch ; ancien token rejeté, autre authority_generation refusée quel que soit son epoch. Secret de contrôle : deux secrets successifs diffèrent et ne dérivent pas du générateur d’identifiants ; le secret est tiré avant le permis à usage unique (allocation `allocated` au moment du tirage) ; une source d’aléa indisponible refuse certainement le lancement sans écriture d’effet (révision, permis et répertoire d’hôte intacts, action `observed_failure`) ; un refus certain n’est jamais suivi d’une exécution de la même action ; un échec après création de l’hôte reste une issue inconnue ; chaque garde du magasin n’admet un refus certain sans preuve OS que permis non consommé, et jamais pour un renouvellement. |
 | T-F011-004 → AC-F011-004 → EV-F011-004 | Test long puis checkpoint, saturation hosts/PTy ; ledger séparé et capture réseau/broker prouvant absence d'appel modèle autonome. |
 | T-F011-005 → AC-F011-005 → EV-F011-005 | Barrière après write PTY avant receipt ; fixture compteur d'effet, reprise et zéro répétition automatique. |
 | T-F011-006 → AC-F011-006 → EV-F011-006 | Fixture enfant/grand-enfant/détaché ; arbre observé, signaux et rapport final sans kill arbitraire. |
@@ -33,7 +33,7 @@ Pour un redimensionnement, observer la taille du vrai PTY depuis le processus en
 
 À la coupure C2 après commit du reçu de redimensionnement et avant lancement de son exécuteur, vérifier zéro dispatch et l’échéance inchangée. Après redémarrage, le transfert qualifié doit rendre le même processus sous un fence supérieur. Un rejeu conserve le reçu sans produire d’effet. Tester aussi les deux ordres de course dans le Store. Le refus interdit un marqueur tardif même après la purge Q-12 de son payload. Avec un marqueur déjà commis, le refus certain est interdit et la barrière persiste en cas d’issue inconnue.
 
-Pour V017, peupler V016 avec un renouvellement préparé et sa preuve de lancement synthétique. Faire une sauvegarde `db_and_objects`, interrompre la migration à C11 puis réouvrir V016. Une nouvelle tentative doit appliquer V017 en préservant les seize checksums, les reçus et le contexte immuable. Contrôler les clés étrangères et le refus d’ouverture par un exécutable limité à V016.
+Sur le schéma courant créé à vide, engager un renouvellement préparé et une preuve de lancement synthétique. Fermer puis rouvrir la même base. Vérifier le reçu, le contexte immuable, les liens et les clés étrangères. Le refus d’un autre schéma relève de T-F002-005.
 
 Pour la tranche Release de T-F011-010, acquérir un vrai PTY puis retirer son
 contrôle avec les acteur, projet, génération, bail et fence exacts. Lire le

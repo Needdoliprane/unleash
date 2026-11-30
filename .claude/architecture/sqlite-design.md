@@ -1,6 +1,6 @@
 # SQLite : transactions, contraintes et schéma système
 
-**Proposition de schéma, à traduire en migrations Rust versionnées ; profil de connexion, build et sérialisation des erreurs de stockage décidés par [ADR-01](adr/ADR-01-sqlite-persistence.md) (accepté, R7).** Les dictionnaires ci-dessous définissent types, nullabilité, clés et invariants ; ils ne prétendent pas être un script DDL exécuté. Les catalogues métier workflow/skills/rôles/Git complètent ces tables sans changer les identités canoniques de [storage-model.md](storage-model.md).
+La création du schéma courant sur base vide suit [ADR-23](adr/ADR-23-current-database-schema.md). Les dictionnaires ci-dessous définissent types, nullabilité, clés et invariants. Les repères Vnnn des dictionnaires sont historiques : ils décrivent des évolutions du modèle d’avant la V1 et n’ont aucun effet sur le schéma courant, créé en bloc. Le profil de connexion, le build et les erreurs suivent [ADR-01](adr/ADR-01-sqlite-persistence.md). Les catalogues métier workflow/skills/rôles/Git complètent les tables en conservant les identités de [storage-model.md](storage-model.md).
 
 ## Profil de connexion et version
 
@@ -11,7 +11,7 @@ La base active réside sur stockage local. Le profil décidé ([ADR-01](adr/ADR-
 - file writer bornée à 8 demandes, au-delà `ResourceBusy/BACKPRESSURE` ; une transaction ne dépasse pas 1 MiB de croissance du WAL ;
 - le writer lance un checkpoint `PASSIVE` dès 16 MiB de WAL ou après 30 s d'inactivité ; à 32 MiB il refuse les nouvelles écritures non critiques jusqu'au checkpoint ; `TRUNCATE` est réservé à la maintenance, et chaque purge se termine par `PRAGMA wal_checkpoint(TRUNCATE)` (Q-12).
 
-Les latences de commit correspondantes restent à mesurer (T-F002-002). Checkpoint, sauvegarde et migrations sont coordonnés par le propriétaire et n'introduisent pas de deuxième writer métier.
+Les latences de commit correspondantes restent à mesurer (T-F002-002). Le propriétaire coordonne les checkpoints, la sauvegarde et l’initialisation. Le writer métier est unique.
 
 SQLite est embarqué : `rusqlite` avec les features `bundled` et `backup`, version figée par Cargo.lock ; libsqlite3-sys `bundled` fournit 3.54.1 à la date d'observation, postérieure au correctif WAL-reset 3.51.3 ([release history](https://www.sqlite.org/changes.html) consultée le 16/11/2026). Aucune SQLite système n'est admise en build de release. Le binaire publie `sqlite_version()`, `sqlite_source_id()` et ses options de compilation ; au démarrage, `sqlite_source_id()` doit égaler la valeur compilée, sinon refus `InternalFailure/STORAGE_BUILD_UNQUALIFIED`. Une montée de version SQLite est un changement isolé qui rejoue T-F002-002. `fullfsync=ON` suit les [PRAGMA documentés](https://www.sqlite.org/pragma.html), sans garantie matérielle absolue : la mesure sur APFS et la coupure d'alimentation réelle restent des preuves à produire.
 
@@ -55,7 +55,7 @@ La projection wire suit [event.schema.json](../schemas/event.schema.json) : occu
 | `model_calls` | `model_call_id`, `action_id`, `owner_kind`, `invocation_id?`, `provider_probe_id?`, `parent_model_call_id?`, `trigger_event_id`, `state`, `revision INTEGER` | PK appel ; UNIQUE action_id ; FKs action/invocation/probe/parent/événement ; CHECK XOR invocation/probe selon owner_kind ; un retry de transport est un nouveau `action_dispatches` (ordinal+1) de la même action, sous le même manifeste request, historisé et comptabilisé ; seuls un nouvel appel du tour ou un fallback créent un nouvel appel et une nouvelle action. |
 | `model_call_manifests` | `manifest_id`, `model_call_id`, `manifest_kind`, `ordinal INTEGER`, `parent_manifest_id?`, référence de contexte `ModelContextRef`, `provider_id`, `resolved_model_id`, `capabilities_hash`, `allowed_model_policy_hash`, `request_payload_hash`, `usage_object_hash?`, `result_object_hash?`, `content_object_hash`, `created_at_ms` | PK manifeste ; UNIQUE `(model_call_id,manifest_kind,ordinal)` ; kind request/result ; exactement une variante de contexte, liée au propriétaire de l’appel ; request immuable avant dispatch et result/usage append après observation. |
 
-Les liens circulaires utiles, comme tentative ↔ processus, sont remplis en deux écritures dans une même transaction ou utilisent une FK différable explicitement déclarée par la migration. Ils ne justifient pas de désactiver globalement les foreign keys. Les définitions de chaque enum métier appartiennent au moteur concerné ; aucun état libre fourni par un modèle n'est accepté comme transition.
+Les liens circulaires utiles, comme tentative ↔ processus, sont remplis en deux écritures dans une même transaction ou utilisent une clé étrangère différable déclarée par le schéma. Les clés étrangères restent activées. Les définitions de chaque enum métier appartiennent au moteur concerné et les transitions suivent ces définitions.
 
 ### Tables R6 workflow et hiérarchie
 
@@ -90,7 +90,7 @@ Il n'existe pas de table de file distincte : chaque unité en attente d'admissio
 
 ### Port transactionnel d’admission V008
 
-La migration additive V008 inscrit `queued_at_ms` dans chacune des trois tables d’unités. La projection d’admission couvre toutes les lignes en file. Les dates historiques absentes des replay workers et des probes demeurent inconnues. Les preuves et raisons d’attente sont corrélées à chaque unité.
+Le schéma courant inclut `queued_at_ms` dans chacune des trois tables d’unités. La projection d’admission couvre toutes les lignes en file. Les preuves et raisons d’attente sont corrélées à chaque unité.
 
 | Table | Rôle |
 |---|---|
@@ -143,6 +143,8 @@ Un nouveau dispatch du broker enregistre son évaluation et son fence dans la tr
 
 Une observation terminal concluante lie l’objet de preuve OS déjà publié, le contexte d’allocation et le dispatch exact. La capture est horodatée par le producteur local qualifié. Le writer exige `début du dispatch ≤ capture ≤ reçu du broker ≤ instant d’écriture`. Il conserve l’instant de capture dans `processes.last_observed_at_ms` et celui du reçu dans `action_dispatches.ended_at_ms`. Les deux dates peuvent différer. Le writer engage la projection processus et terminal avec la phase d’observation, son événement et son outbox dans une seule transaction. Le rejeu exact de la phase rend son résultat conservé sans nouvelle I/O vers le host.
 
+Exception à cette liaison (`REQ-TERM-003`) : un échec établi sans effet résiduel, survenu avant la consommation du permis d’une intention de terminal, est consigné par une observation d’exécution `observed_failure` sans preuve OS. Il ne prétend à aucune observation de l’hôte : le writer ne modifie pas l’intention et n’engage aucune projection processus ni terminal. Il l’admet dans les gardes d’allocation, de contrôle, de saisie et de retrait seulement si le permis n’est pas consommé ; le renouvellement n’y a pas recours. Une fois le permis consommé, ce refus n’est pas admis et l’issue reste inconnue, soumise à réconciliation. Tout succès continue d’exiger sa preuve OS. Motif : sans cette admission, un refus certain ne pouvait pas être consigné et l’action restait `dispatching` sans issue.
+
 Une intention de renouvellement inconnue conserve le marqueur initial et bloque l’entrée et un autre renouvellement. Le writer peut préparer un transfert explicite par une époque successeur lorsque la lignée et le boot sont inchangés et que le terminal, son processus, l’ancien bail, son fence et la révision de contrôle correspondent. Il lie durablement la nouvelle intention et son reçu au renouvellement inconnu et à son dispatch exact. Un marqueur engagé sans projection est d’abord classé comme issue inconnue avant d’appliquer cette exception.
 
 L’observation qualifiée de la rotation successeur lie la preuve native aux deux intentions. Elle engage la disposition de la barrière de renouvellement et l’activation du nouveau contrôle dans la même transaction de transfert. L’action de renouvellement antérieure conserve son issue inconnue. Le bail antérieur ne reçoit ni prolongation ni réactivation. L’ancienne entrée PTY ambiguë conserve sa propre issue. Sans preuve de rotation, le transfert est lui-même réconcilié sous son marqueur initial et la barrière reste en place.
@@ -172,25 +174,25 @@ La colonne centrale donne l'erreur interne puis sa sérialisation wire `classe/r
 | `sqlite_source_id()` différent de la valeur compilée | `InternalFailure/STORAGE_BUILD_UNQUALIFIED` | Refus de démarrage ; aucune écriture. |
 | Contrainte domaine violée | `InvariantViolation` → `InternalFailure/INVARIANT_VIOLATION`, retry_class never | Échec atomique et alerte ; jamais correction silencieuse. |
 
-Les migrations sont monotones, idempotentes par version et checksum, protégées par la sauvegarde obligatoire avant migration (Q-12) et par verrou exclusif. Une ancienne application refuse un schéma plus récent plutôt que le modifier. Les contrôles `quick_check`/`integrity_check` et `foreign_key_check` ont des portées différentes ; ils ne remplacent pas les invariants métier. Les tests de F002 et [concurrency-tests.md](../testing/concurrency-tests.md) devront couvrir schéma, contention, causalité, rétention et version native réelle.
+Sous verrou exclusif, l’ouverture vérifie une base vide ou l’identité du seul schéma courant. Une base vide reçoit le DDL complet avant admission. Pour une autre forme, le refus laisse le schéma, les données, le fichier principal et tout journal WAL déjà présent intacts. Le pilote SQLite gère les fichiers techniques associés à la lecture du WAL. Les contrôles `quick_check`, `integrity_check` et `foreign_key_check` complètent les oracles métier. F002 et [concurrency-tests.md](../testing/concurrency-tests.md) doivent couvrir création, réouverture, refus, contention, causalité, rétention et version SQLite native ; le refus d’un catalogue partiel et le refus observé depuis le daemon, le CLI et le client restent sans témoin (29 novembre 2026, écart ouvert au journal du programme).
 
 V017 ajoute à `terminal_renewal_intents` le pointeur nullable et immuable `refusal_event_id` vers l’événement causal de refus avant dispatch. Le contexte V016 et son digest sont conservés. L’index partiel et les gardes d’entrée et de transfert excluent uniquement les refus prouvés du contrôle concurrent. La transaction engage l’événement, l’outbox et le pointeur sans prolonger l’ancien bail. Les gardes SQL rendent exclusifs un refus engagé et tout futur marqueur de la même action. Après tombstone Q-12, l’en-tête, son digest et le lien continuent de porter cette décision.
 
 ### Historique des politiques modèle V021
 
-La migration V021 ajoute `settings.model_policy_history_json`, un tableau JSON non nul dont la valeur initiale est `[]`. La montée depuis V020 exige une sauvegarde, puis conserve chaque portée, sa révision et ses réglages. L’historique d’autorité débute vide. Les métadonnées historiques de `extra_typed_json` restent séparées des politiques publiées.
+Le schéma courant inclut `settings.model_policy_history_json`, un tableau JSON non nul initialisé à `[]`. L’historique d’autorité débute vide. Les métadonnées de `extra_typed_json` restent séparées des politiques publiées.
 
 Pour [la publication et la révocation](../features/F012-model-api-router/interfaces.md#politique-modèle-versionnée-du-rôle), le writer ajoute un fait à l’historique du scope dans la même transaction que la révision Settings et le reçu. Les écritures Settings ordinaires préservent cet historique. Le document publié et son digest restent stables quand un fait de révocation est ajouté.
 
 ## Extensions de données R3–R5 — procédures et missions sans dépôt
 
-Les migrations de conception ajoutent à missions une responsabilité typée OwnerRef user/agent et completion_policy mechanical/human/owner_agent ; leader_agent_id et worktree_id restent optionnels. Une contrainte vérifie exactement un owner autorisé, sans créer un faux agent pour une procédure mécanique. Project/source_bindings autorise des sources fichiers, documents et comptes sans repository.
+Le schéma associe à chaque mission une responsabilité typée OwnerRef user/agent et completion_policy mechanical/human/owner_agent. leader_agent_id et worktree_id sont optionnels. Une contrainte vérifie exactement un owner autorisé. Project/source_bindings autorise des sources fichiers, documents et comptes sans repository.
 
 Les AutomationArtifact versions sont adressées par identité/version/digest ; le registre conserve draft/published/deprecated/revoked séparément des octets immuables. La version référence un plan compilé exact par mode supporté, dans automation_version_modes. AutomationDataRevision est immuable et possède schéma, provenance, digest, compteur de lignes et bornes. AutomationRun est une extension par FK unique de workflow_runs, avec artifact_version_id, data_revision_id, automation_mode et model_policy ; aucune seconde table de transitions concurrente ne possède son état. Les évaluations et manifestes navigateur sont des preuves liées au run/action, pas un journal parallèle.
 
-La réservation d’exécution devient typée agent_invocation, replay_worker ou provider_probe. Une contrainte XOR et les FKs appropriées interdisent une réservation sans propriétaire ou doublement attribuée. L’unicité de tentative/fence, les compteurs transactionnels et le plafond total effectif 5/50 s’appliquent à leur somme ; un sous-compteur navigateur/mémoire reste séparé. Le reducer ne réserve pas de slot par microstep. Les migrations n’introduisent ni Redis ni service de file supplémentaire.
+La réservation d’exécution est typée agent_invocation, replay_worker ou provider_probe. Une contrainte XOR et les FKs appropriées interdisent une réservation sans propriétaire ou doublement attribuée. L’unicité de tentative/fence, les compteurs transactionnels et le plafond total effectif 5/50 s’appliquent à leur somme ; un sous-compteur navigateur/mémoire reste séparé. Le reducer ne réserve pas de slot par microstep.
 
-Les provider_profiles locaux conservent transport, placement déclaré/vérifié, auth_mode, versions observées, paramètres et capacité qualifiée ; les valeurs secrètes restent dans le coffre. Tout provider_profile porte aussi `pricing_version` (`catalog_id@catalog_version#digest_entrée`), `price_valid_until_ms`, `source_kind` (ovpt_release, user_import, user_declared) et `pricing_stale_policy` block/warn (défaut block) ; un profil local déclare `pricing=none_local` (Q-14). Aucune preuve de placement ni empreinte de modèle indisponible n’est inventée à partir d’un alias. Schémas physiques et migrations devront être versionnés/testés avant build ; ce paragraphe spécifie leur contrat, pas une migration déjà appliquée.
+Les provider_profiles locaux conservent transport, placement déclaré/vérifié, auth_mode, versions observées, paramètres et capacité qualifiée ; les valeurs secrètes restent dans le coffre. Tout provider_profile porte aussi `pricing_version` (`catalog_id@catalog_version#digest_entrée`), `price_valid_until_ms`, `source_kind` (ovpt_release, user_import, user_declared) et `pricing_stale_policy` block/warn (défaut block) ; un profil local déclare `pricing=none_local` (Q-14). Aucune preuve de placement ni empreinte de modèle indisponible n’est inventée à partir d’un alias. Le SQL de création courant porte ces contraintes de profil.
 
 ### Tables et contraintes ajoutées R3–R5
 
@@ -206,7 +208,7 @@ Les provider_profiles locaux conservent transport, placement déclaré/vérifié
 
 Les actions d’agents ou de workers mécaniques référencent leur autorité effective et leur activation ; une action purement système peut ne pas posséder de worker, mais possède un principal/service et une cause enregistrés. Le writer contrôle les combinaisons admissibles de FK, puis vérifie scope et lien au run. Ne pas fabriquer un invocation_id pour une exécution sans modèle. Le manifest de driver est un objet du blob store référencé, pas une copie de cookies ou credentials.
 
-La migration SQLite est effectuée avant admission, avec vérification des anciennes lignes et compatibilité de schéma déclarée. Les noms proposés sont des contrats de stockage à implémenter en migrations Rust, pas l’affirmation de tables déjà présentes dans un repository fourni.
+Les catalogues décrits font partie du SQL courant de création. Les fixtures du même schéma fournissent les entrées nécessaires aux tests d’admission et de persistance.
 
 ### Origine obligatoire de chaque action
 
@@ -224,9 +226,9 @@ Une évaluation F019 utilise le Run commun de source workflow_version avec purpo
 
 `provider_probes` contient probe_id PK, command_receipt_id FK, principal_id FK, source_run_id nullable FK, profile_version_ref, context_hash, phase, state, wait_reason nullable, admission_class nullable (toujours `work`, non nulle tant que le probe est en file ou admis, Q-15), authority_generation, daemon_epoch, fence, revision et réservations. Le contexte immuable est conservé avant dispatch ; une seule tentative active par probe est imposée. execution_reservation_owners a exactement une FK non nulle parmi invocation_id/replay_worker_id/provider_probe_id. model_calls possède exactement un propriétaire invocation ou probe. Un probe utilise actions.origin_kind=control_plane avec son principal et son receipt/cause ; le writer vérifie le lien action/probe et préserve source_run_id et politiques effectives. Les contexts agents restent régis par context-manifest.schema ; les probes utilisent leur contexte typé distinct, sans session/agent factice.
 
-La référence de contexte du manifeste suit l’union fermée [F012](../features/F012-model-api-router/interfaces.md). La variante `invocation_context` référence le manifeste de contexte de la session de l’invocation propriétaire. La variante `provider_probe_context` référence le probe propriétaire et épingle le digest de son contexte durable. Le writer vérifie la variante, les références et la concordance avec `model_calls` dans la même transaction. La migration conserve les identifiants, valeurs et liens de parenté des manifestes historiques d’invocation. Un ancien manifeste dont le propriétaire et le contexte sont incompatibles fait échouer la migration atomiquement.
+La référence de contexte du manifeste suit l’union fermée [F012](../features/F012-model-api-router/interfaces.md). La variante `invocation_context` référence le manifeste de contexte de la session de l’invocation propriétaire. La variante `provider_probe_context` référence le probe propriétaire et épingle le digest de son contexte durable. Le writer vérifie la variante, les références et la concordance avec `model_calls` dans la même transaction. Une référence incompatible avec le propriétaire fait échouer la transaction.
 
-Le même writer réserve dans le pool global et applique les mêmes barrières de reprise et de restauration aux probes. Les migrations vérifient l’exclusivité des variantes, les clés étrangères et l’unicité des tentatives avant activation du schéma.
+Le même writer réserve dans le pool global et applique les mêmes barrières de reprise et de restauration aux probes. Le schéma courant impose l’exclusivité des variantes, les clés étrangères et l’unicité des tentatives.
 
 ### Préparation transactionnelle V009
 
@@ -240,7 +242,7 @@ Pour `validate_config` au plan de contrôle indépendant, `provider_probes` cons
 
 ### Mandats et contexte de transport fournisseur
 
-La transaction `SetPolicy` engage le reçu, la révision de politique, le journal et la mutation du [mandat F017](../features/F017-ai-guard-integration/interfaces.md#mandats-de-sonde-fournisseur). Chaque mandat conserve son reçu d’émission unique, scope, lignée, principal, profil/version/digest, destination dérivée, phase, localité, capacités, limites et expiration. Une révocation référence ce même mandat et son reçu de révocation. Les entrées et les révocations participent dans un ordre canonique au digest de politique. La vue calcule l’état actif, révoqué, expiré ou historique avec la lignée et l’horloge de lecture. La migration conserve les politiques, reçus et empreintes historiques et ne crée aucun mandat actif à partir des configurations existantes.
+La transaction `SetPolicy` engage le reçu, la révision de politique, le journal et la mutation du [mandat F017](../features/F017-ai-guard-integration/interfaces.md#mandats-de-sonde-fournisseur). Chaque mandat conserve son reçu d’émission unique, scope, lignée, principal, profil/version/digest, destination dérivée, phase, localité, capacités, limites et expiration. Une révocation référence ce même mandat et son reçu de révocation. Les entrées et les révocations participent dans un ordre canonique au digest de politique. La vue calcule l’état actif, révoqué, expiré ou historique avec la lignée et l’horloge de lecture.
 
 `connect` et `inventory` ajoutent au probe un contexte de transport immuable et exclusif du contexte de génération V009. Il lie le reçu du probe, l’acteur et le principal, le mandat et son digest, le profil exact, la portée et sa révision, la lignée, la destination, la phase, l’action et son échéance. Le writer projette ce contexte dans la file et le marqueur de changement d’admission existants. L’admission réutilise l’unité V008 `Probe` et vérifie les plafonds du pool, du fournisseur et du profil ainsi que les comptes applicables. Avant engagement de `network_egress`, le writer contrôle la réservation et le lease d’exécution actifs du probe, avec fence, époque, boot et expiration, ainsi que le contexte et le mandat courants. Aucun model_call ou manifeste de génération n’est créé pour ces deux phases.
 
@@ -285,18 +287,16 @@ Aucune clé d'unicité ne contient de NULL, car SQLite tient deux NULL pour dist
 
 ## Retrait du contrôle terminal V018
 
-La migration V018 est additive après le préfixe V001–V017 conservé à l'octet.
+Le schéma courant crée les tables de retrait du contrôle terminal.
 `terminal_release_intents` conserve l'intention immuable, son contexte et son
 digest, le reçu et l'action, le terminal et sa génération, le bail/fence/révision
-sources et l'incarnation qualifiée. Ce retrait ne réutilise pas la disposition
-V010 d'une ressource physique ni une intention V016 portant une proposition de
-TTL. Les preuves historiques restent lisibles sous leur format d'origine.
+sources et l'incarnation qualifiée. Le retrait utilise sa propre intention et
+son propre reçu. La preuve reste lisible à la réouverture du même schéma.
 
 Le writer accepte une intention `prepared` seulement pour le contrôleur exact,
 dans sa portée, sa politique et son incarnation courantes. Les exclusions avec
-entrée, renouvellement/redimensionnement et transfert sont réciproques. Les
-requêtes sur V018 sont précédées d'un contrôle de version afin que les bases et
-fixtures V010–V017 restent utilisables sans cette table.
+entrée, renouvellement/redimensionnement et transfert sont réciproques. Le
+schéma de création fournit toujours `terminal_release_intents`.
 
 La résolution consomme le marqueur durable exact et pose `retire_resolved` avant
 tout contact mutateur avec le host. Le bail source devient `reconciling` ; aucune
@@ -317,13 +317,13 @@ bail/fence et engage son activation uniquement avec sa nouvelle observation.
 
 ## Catalogue de modèles R7
 
-Les versions établies par `SetProviderProfile` portent la paire unique `(profile_id, profile_version)` dans `provider_profiles`, la référence du contenu canonique et son digest, la portée autorisée, le principal et le reçu de configuration. La clé technique `profile_version_ref` reste la référence des probes et des appels. Le writer résout la paire exacte et contrôle le lien entre les métadonnées et le contenu. Il attribue la nouvelle version et engage le reçu dans la même transaction. Les lignes historiques dépourvues de cette liaison restent accessibles selon leurs références existantes. Elles ne peuvent servir de versions configurées sans preuve de provenance et de contenu.
+Les versions établies par `SetProviderProfile` portent la paire unique `(profile_id, profile_version)` dans `provider_profiles`, la référence du contenu canonique et son digest, la portée autorisée, le principal et le reçu de configuration. La clé technique `profile_version_ref` reste la référence des probes et des appels. Le writer résout la paire exacte et contrôle le lien entre les métadonnées et le contenu. Il attribue la nouvelle version et engage le reçu dans la même transaction.
 
-La migration additive V011 garde les références et relations des anciennes lignes. Leurs nouvelles colonnes d’identité restent nulles. Une nouvelle ligne configurée lie l’objet canonique et son digest, le digest de préparation, l’acteur et le principal, la portée et le reçu. Le writer conserve ces versions en lecture seule. Pour un tarif de catalogue, il réutilise le snapshot de même identité, contenu et provenance. Un catalogue de même version avec une autre empreinte ou métadonnée est refusé. La vérification d’un catalogue livré par OVPT relève du producteur serveur, qui contrôle sa signature avant de choisir cette provenance.
+Une ligne configurée lie l’objet canonique et son digest, le digest de préparation, l’acteur et le principal, la portée et le reçu. Le writer conserve ces versions en lecture seule. Pour un tarif de catalogue, il réutilise le snapshot de même identité, contenu et provenance. Un catalogue de même version avec une autre empreinte ou métadonnée est refusé. Le producteur serveur vérifie la signature d’un catalogue OVPT avant de lui attribuer cette provenance.
 
 ### Préparation d’un serveur géré V019
 
-La migration additive V019 crée `provider_service_launches`. La commande interne
+Le schéma courant crée `provider_service_launches`. La commande interne
 `PrepareProviderServiceLaunch` engage dans la transaction du reçu un document
 haché, un événement et son outbox. Le document lie la version configurée d’un
 profil Ollama géré par Unleash, sa destination locale, l’autorité courante,

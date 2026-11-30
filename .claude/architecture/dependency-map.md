@@ -42,7 +42,7 @@ La flèche Git → connaissance désigne l'indexation des repositories. Les fich
 | Qualification serveur/build/modèle/template/quantification/configuration, localité et OOM | F012/F017 | F003 F004 F005 F014 F015 F019 |
 | Templates guidés, préparation idempotente des rôles/objets et aperçu d'effets | F004/F007/F019 | F014 F015, sans droits ajoutés par le client |
 
-Les équipes utilisent des fixtures de contrat identiques. Un changement incompatible n’est pas résolu par des conversions divergentes dans chaque feature : le schéma canonique est versionné et une migration/test partagé est ajouté.
+Les équipes utilisent des fixtures de contrat identiques. Quand le schéma de base de données change, ses producteurs et consommateurs adoptent ensemble la révision canonique et partagent le test de création sur une base vide. Un changement du protocole partage ses fixtures de contrat entre clients et daemon.
 
 Les hypothèses H-17 à H-21 et INV-058 à INV-065 sont raccordées dans [les plans](../plans/v1-implementation-plan.md). Les dépendances externes navigateur/locales sont qualifiées tôt ; les tests de mocks et la validation des documents ne clôturent pas leur recette réelle. La supervision reste un graphe publié de tâches de décision entre blocs, sans ajout d'un juge LLM universel.
 
