@@ -2432,3 +2432,145 @@ async fn t_f003_005_automatic_turn_gives_work_its_turn_after_the_control_burst()
     drop(route.client);
     stop_reaping(&route.daemon, identity).await;
 }
+
+// T-F003-005 / AC-F003-005 / REQ-AGENT-005 — Un worker empaqueté présent mais non exécutable
+// n'est jamais engagé : l'affectation attestée reste en file, sans tentative ni place tenue.
+#[tokio::test]
+async fn t_f003_005_unusable_packaged_worker_refuses_admission_before_engagement() {
+    let mut route = route_with_role(true).await;
+    let directory = unleash_testkit::local_test_dir("f003-unusable-worker").unwrap();
+    let unusable = directory.path().join("unleash-agent-worker");
+    std::fs::write(&unusable, b"present but not executable").unwrap();
+    std::fs::set_permissions(&unusable, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let (_, invocation) = queue_zero_call_assignment(&mut route).await;
+    wait_for_assignment_observation(&route.daemon, invocation).await;
+    assert!(route.daemon.select_packaged_worker(unusable));
+    let waiting = settled_start(&route.daemon, invocation).await;
+    assert_eq!(waiting.state, "queued");
+    assert!(waiting.attempts.is_empty());
+    assert!(waiting.reservations.is_empty());
+    assert_eq!(counts(&route.daemon).await.0, 0);
+    drop(route.client);
+    route
+        .daemon
+        .shutdown_graceful("finish unusable worker fixture")
+        .await
+        .unwrap();
+}
+
+// T-F003-005 / AC-F003-005 / REQ-AGENT-005 — Un réveil n'est jamais une autorisation : politique
+// révoquée après l'attestation, le tour réveillé par la sélection ne démarre rien.
+#[tokio::test]
+async fn t_f003_005_revoked_policy_never_starts_on_wake() {
+    let mut route = route_with_role(true).await;
+    let (_, invocation) = queue_zero_call_assignment(&mut route).await;
+    wait_for_assignment_observation(&route.daemon, invocation).await;
+    revoke_assignment_policy(&mut route).await;
+    // L'exécutable de test tient lieu de worker lançable : seul le refus du writer est regardé.
+    assert!(
+        route
+            .daemon
+            .select_packaged_worker(std::env::current_exe().unwrap())
+    );
+    let waiting = settled_start(&route.daemon, invocation).await;
+    assert_eq!(waiting.state, "queued");
+    assert!(waiting.attempts.is_empty());
+    assert!(waiting.reservations.is_empty());
+    assert_eq!(counts(&route.daemon).await.0, 0);
+    drop(route.client);
+    route
+        .daemon
+        .shutdown_graceful("finish revoked policy wake fixture")
+        .await
+        .unwrap();
+}
+
+/// Réveille puis attend la fin du tour, sans silence : pour la mesure du coût d'un tour.
+async fn timed_turn(daemon: &DaemonHandle) -> Duration {
+    let state = daemon.test_runtime_state();
+    let started = Instant::now();
+    state.wake_scheduler();
+    let (sent, mut done) = state.scheduler_progress();
+    tokio::time::timeout(
+        WORKER_START_DEADLINE,
+        done.wait_for(|finished| *finished >= sent),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    started.elapsed()
+}
+
+// Mesure (REQ-AGENT-005) : coût d'un tour sans candidat admissible. Les durées sont imprimées
+// pour la remise ; les assertions ne bornent que la bonne exécution, jamais un seuil de performance.
+#[tokio::test]
+async fn measure_cost_of_an_automatic_turn() {
+    use std::io::Write;
+
+    fn median(samples: &mut [Duration]) -> Duration {
+        samples.sort();
+        samples.get(samples.len() / 2).copied().unwrap()
+    }
+    let executable = std::env::current_exe().unwrap();
+
+    // Tour sans affectation en file : lectures seules, aucune transaction du writer.
+    let route = route().await;
+    assert!(route.daemon.select_packaged_worker(executable.clone()));
+    let mut empty = Vec::new();
+    for _ in 0..20 {
+        empty.push(timed_turn(&route.daemon).await);
+    }
+    drop(route.client);
+    route
+        .daemon
+        .shutdown_graceful("measure empty turn")
+        .await
+        .unwrap();
+
+    // Tour avec une affectation en file non admissible (politique révoquée) : une observation
+    // d'éligibilité, puis la conclusion du writer, transaction sans admission.
+    let mut route = route_with_role(true).await;
+    let (_, invocation) = queue_zero_call_assignment(&mut route).await;
+    wait_for_assignment_observation(&route.daemon, invocation).await;
+    revoke_assignment_policy(&mut route).await;
+    assert!(route.daemon.select_packaged_worker(executable));
+    let mut one = Vec::new();
+    for _ in 0..20 {
+        one.push(timed_turn(&route.daemon).await);
+    }
+    assert_eq!(read_start(&route.daemon, invocation).await.state, "queued");
+    // Terme dominant d'une file de N affectations sans attestation : 50 puis 500 observations.
+    let store = Arc::clone(&route.daemon.test_runtime_state().store);
+    let observations = tokio::task::spawn_blocking(move || {
+        [50_usize, 500].map(|count| {
+            let started = Instant::now();
+            for _ in 0..count {
+                assert!(
+                    store
+                        .observe_invocation_admission_eligibility(invocation)
+                        .unwrap()
+                        .is_none()
+                );
+            }
+            started.elapsed()
+        })
+    })
+    .await
+    .unwrap();
+    drop(route.client);
+    route
+        .daemon
+        .shutdown_graceful("measure one candidate turn")
+        .await
+        .unwrap();
+
+    let empty_median = median(&mut empty);
+    let one_median = median(&mut one);
+    let [fifty, five_hundred] = observations;
+    let _ = writeln!(
+        std::io::stdout().lock(),
+        "MESURE tour_sans_candidat min={:?} mediane={empty_median:?} | tour_1_non_admissible min={:?} mediane={one_median:?} | observations_50={fifty:?} observations_500={five_hundred:?}",
+        empty.first().unwrap(),
+        one.first().unwrap()
+    );
+}
