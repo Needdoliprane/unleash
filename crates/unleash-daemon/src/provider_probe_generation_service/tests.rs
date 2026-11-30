@@ -764,7 +764,7 @@ fn run_fixture_generation_job(
             assert_eq!(observation.observed_at, store.config().clock.now_ms());
             assert!(placement.set(staged).is_ok());
             Ok(GenerationTransport {
-                peer: fixture_owned_peer(observation)?,
+                peer: Some(fixture_owned_peer(observation)?),
                 route: GenerationRoute::Fixture(fixture_generation_transport(
                     transport_store,
                     probe,
@@ -1073,6 +1073,7 @@ fn fixture_generation_transport(
                 request_digest,
                 response_digest: Sha256Digest::from_bytes(b"synthetic generation response"),
                 outcome_digest: Sha256Digest::from_bytes(b"synthetic generation outcome"),
+                usage: None,
                 observed_at_ms: store.config().clock.now_ms(),
             })
         })
@@ -1136,6 +1137,7 @@ impl GenerationEnvironment {
             terminal_host_launcher: config.terminal_host_launcher,
             broker_activity: BrokerActivity::new(),
             invocation_workers: crate::managed_workers::ManagedWorkers::default(),
+            provider_transport: super::RemoteProbeEnvironment::default(),
             store: Arc::clone(&self.store),
             authority_generation: daemon.authority_generation,
             daemon_epoch: daemon.daemon_epoch,

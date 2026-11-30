@@ -1,10 +1,13 @@
-//! Commit a definitive local preparation refusal before managed generation dispatch.
+//! Commit a definitive pre-dispatch refusal for managed or remote generation probes.
 
 use std::sync::{Arc, atomic::Ordering};
 
 use rusqlite::{OptionalExtension, Transaction, params};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use unleash_domain::{ActionState, Revision, Sequence, Sha256Digest, TimestampMs};
+use unleash_domain::{
+    ActionId, ActionState, ProviderProbeId, Revision, Sequence, Sha256Digest, TimestampMs,
+};
 use unleash_protocol::{
     CommandEnvelope, EventCursor, canonical_sha256,
     provider_probe::{
@@ -15,17 +18,19 @@ use unleash_protocol::{
 use super::authorizing::{read_bound_record, verify_live_generation};
 use super::dispatch::ManagedOllamaTransport;
 use super::placement::{
-    AdmittedOllamaChatInputs, ManagedGenerationAdmission, admitted_chat_inputs_at_state,
+    AdmittedOllamaChatInputs, ManagedGenerationAdmission, RemoteGenerationAdmission,
+    admitted_chat_inputs_at_state, refresh_waiting_remote_probes,
 };
 use super::unavailable;
 use crate::{
-    AdmissionCommit, BrokerActionSnapshot, BrokerAuthorizationCause, BrokerAuthorizationDecision,
-    BrokerAuthorizationOutcome, BrokerEvaluation, BrokerIntent, BrokerPhase, BrokerPhaseRequest,
-    CallerAuthority, DaemonStateRow, ExecutionContinuation, PreparedProviderProbe, StoreConfig,
-    StoreCutpoint, StoreError, UnleashStore, WriteCriticality,
+    AdmissionCommit, AdmissionUnit, BrokerActionSnapshot, BrokerAuthorizationCause,
+    BrokerAuthorizationDecision, BrokerAuthorizationOutcome, BrokerEvaluation, BrokerIntent,
+    BrokerPhase, BrokerPhaseRequest, CallerAuthority, DaemonStateRow, ExecutionContinuation,
+    PreparedProviderProbe, StoreConfig, StoreCutpoint, StoreError, UnleashStore, WriteCriticality,
 };
 
 const EVENT: &str = "ProviderProbeGenerationPreparationRefused";
+const REMOTE_PRE_DISPATCH_EVENT: &str = "ProviderProbeGenerationPreDispatchRefused";
 
 /// Retained only by the first holder of the exact staged admission.
 pub(super) struct OriginalGenerationAdmission {
@@ -421,6 +426,446 @@ impl UnleashStore {
             dispose(tx, &config, now, &original, &decision, proof_digest)
         })
     }
+
+    /// Engage un refus pré-dispatch lié à une admission distante exacte et libère place, bail et
+    /// réservation budgétaire dans la même transaction du writer (REQ-MODEL-006, REQ-MODEL-016).
+    ///
+    /// Un rejeu exact restitue le curseur déjà engagé. Dès qu'un marqueur de dispatch existe, le
+    /// writer refuse cette disposition afin de préserver `OutcomeUnknown`.
+    ///
+    /// # Errors
+    /// Refuse une preuve divergente, une autorité périmée, une attente d'approbation ou tout
+    /// marqueur de dispatch ou d'observation déjà engagé.
+    pub fn commit_remote_generation_pre_dispatch_refusal(
+        &self,
+        admission: &RemoteGenerationAdmission,
+        refusal: &RemoteGenerationPreDispatchRefusal,
+    ) -> Result<EventCursor, StoreError> {
+        let inputs = &admission.inputs;
+        if !admission_commits_match(&admission.commit, &refusal.commit)
+            || refusal.probe_id != inputs.probe.context.probe_id
+            || refusal.action_id != inputs.probe.context.action_id
+            || refusal.context_digest != inputs.probe.context_digest
+            || refusal.placement_digest != inputs.transport_placement.evidence_digest
+            || refusal.admission_digest != inputs.transport_placement.admission_digest
+            || refusal.request_digest != inputs.transport.request_digest
+        {
+            return Err(unavailable(
+                "refus pré-dispatch d'une autre admission distante",
+            ));
+        }
+        let commit = admission.commit.as_ref().clone();
+        let refusal = refusal.clone();
+        let config = self.config().clone();
+        self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+            dispose_remote_pre_dispatch(tx, &config, now, &commit, refusal.reason, Some(&refusal))
+        })
+    }
+
+    /// Libère une admission distante déjà engagée avant tout dispatch lorsque la relecture de ses
+    /// entrées a échoué (par exemple mandat ou secret révoqué entre admission et autorisation).
+    ///
+    /// # Errors
+    /// Refuse une autorité périmée, une sonde non distante, une attente d'approbation ou tout
+    /// marqueur de dispatch ou d'observation déjà engagé.
+    pub fn dispose_remote_generation_admission_without_dispatch(
+        &self,
+        admission: &AdmissionCommit,
+        reason: RemoteGenerationPreDispatchRefusalReason,
+    ) -> Result<EventCursor, StoreError> {
+        let commit = admission.clone();
+        let config = self.config().clone();
+        self.execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+            dispose_remote_pre_dispatch(tx, &config, now, &commit, reason, None)
+        })
+    }
+}
+
+/// Motif fermé d'un refus pré-dispatch d'une sonde de génération distante admise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteGenerationPreDispatchRefusalReason {
+    /// Relecture de l'admission ou de l'intention `Authorizing` refusée (mandat ou secret
+    /// révoqué, échéance expirée ou divergence de contexte).
+    AdmissionInvalidated,
+    /// Autorisation du courtier refusée avant tout dispatch.
+    AuthorizationRefused,
+    /// Requête native ou liaison de transport refusée avant tout marqueur de dispatch.
+    PreparationRefused,
+    /// Marqueur de dispatch refusé par le writer avant tout échange.
+    DispatchRefused,
+}
+
+/// Refus pré-dispatch lié à une admission distante exacte, prêt à être engagé par le writer.
+#[derive(Clone)]
+pub struct RemoteGenerationPreDispatchRefusal {
+    commit: Box<AdmissionCommit>,
+    probe_id: ProviderProbeId,
+    action_id: ActionId,
+    context_digest: Sha256Digest,
+    placement_digest: Sha256Digest,
+    admission_digest: Sha256Digest,
+    request_digest: Sha256Digest,
+    reason: RemoteGenerationPreDispatchRefusalReason,
+}
+
+impl std::fmt::Debug for RemoteGenerationPreDispatchRefusal {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RemoteGenerationPreDispatchRefusal")
+            .field("probe_id", &self.probe_id)
+            .field("action_id", &self.action_id)
+            .field("reason", &self.reason)
+            .finish_non_exhaustive()
+    }
+}
+
+impl RemoteGenerationPreDispatchRefusal {
+    /// Motif fermé de ce refus pré-dispatch.
+    #[must_use]
+    pub const fn reason(&self) -> RemoteGenerationPreDispatchRefusalReason {
+        self.reason
+    }
+}
+
+fn admission_commits_match(left: &AdmissionCommit, right: &AdmissionCommit) -> bool {
+    left.unit == right.unit
+        && left.revision == right.revision
+        && left.event_cursor == right.event_cursor
+        && left.reservation_id == right.reservation_id
+        && left.attempt_id == right.attempt_id
+        && left.lease == right.lease
+}
+
+impl RemoteGenerationAdmission {
+    /// Lie un refus pré-dispatch à cette admission distante exacte, sans effet réseau.
+    ///
+    /// Ce port ne libère rien par lui-même : seul le writer vérifie l'absence totale de
+    /// marqueur de dispatch avant de libérer place, bail et réservation budgétaire.
+    ///
+    /// # Errors
+    /// Refuse une admission dont l'unité ou le corps diverge des entrées figées.
+    pub fn bind_pre_dispatch_refusal(
+        &self,
+        reason: RemoteGenerationPreDispatchRefusalReason,
+    ) -> Result<RemoteGenerationPreDispatchRefusal, StoreError> {
+        let probe_id = self.inputs.probe.context.probe_id;
+        if self.commit.unit != AdmissionUnit::Probe(probe_id)
+            || Sha256Digest::from_bytes(&self.inputs.body) != self.inputs.probe.payload_digest()
+        {
+            return Err(unavailable(
+                "refus pré-dispatch divergent de l'admission distante",
+            ));
+        }
+        Ok(RemoteGenerationPreDispatchRefusal {
+            commit: self.commit.clone(),
+            probe_id,
+            action_id: self.inputs.probe.context.action_id,
+            context_digest: self.inputs.probe.context_digest,
+            placement_digest: self.inputs.transport_placement.evidence_digest,
+            admission_digest: self.inputs.transport_placement.admission_digest,
+            request_digest: self.inputs.transport.request_digest,
+            reason,
+        })
+    }
+}
+
+struct RemotePreDispatchContext<'a> {
+    record: &'a PreparedProviderProbe,
+    action: &'a BrokerActionSnapshot,
+    intent: &'a BrokerIntent,
+    commit: &'a AdmissionCommit,
+    continuation: &'a ExecutionContinuation,
+}
+
+fn remote_continuation(commit: &AdmissionCommit) -> ExecutionContinuation {
+    let lease = &commit.lease;
+    ExecutionContinuation {
+        reservation_id: commit.reservation_id,
+        unit: commit.unit,
+        unit_revision: commit.revision,
+        lease_id: lease.lease_id,
+        authority_generation: lease.authority_generation,
+        daemon_epoch: lease.daemon_epoch,
+        fence: lease.fence,
+        boot_identity: lease.boot_identity.clone(),
+    }
+}
+
+fn verify_remote_admitted_event(
+    tx: &Transaction<'_>,
+    daemon: &DaemonStateRow,
+    probe_id: ProviderProbeId,
+    action_id: ActionId,
+    commit: &AdmissionCommit,
+    expected_admission_digest: Option<Sha256Digest>,
+) -> Result<(), StoreError> {
+    let payload_hash: Option<String> = tx
+        .query_row(
+            "SELECT e.payload_hash FROM events e
+             JOIN provider_probe_contexts c ON c.probe_id=e.aggregate_id
+             WHERE e.stream_id=?1 AND e.sequence=?2 AND e.aggregate_id=?3
+               AND e.aggregate_revision=?4 AND e.aggregate_type='provider_probe'
+               AND e.event_type='ProviderProbeAdmitted' AND e.actor_id='system:scheduler'
+               AND c.action_id=?5",
+            params![
+                daemon.stream_id.to_string(),
+                integer(commit.event_cursor.sequence.as_u64())?,
+                probe_id.to_string(),
+                integer(commit.revision.as_u64())?,
+                action_id.to_string(),
+            ],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(payload_hash) = payload_hash else {
+        return Err(unavailable("admission distante d'origine introuvable"));
+    };
+    if let Some(expected) = expected_admission_digest
+        && payload_hash != expected.to_string()
+    {
+        return Err(unavailable("empreinte d'admission distante divergente"));
+    }
+    Ok(())
+}
+
+fn remote_pre_dispatch_payload(
+    ctx: &RemotePreDispatchContext<'_>,
+    reason: RemoteGenerationPreDispatchRefusalReason,
+    binding: Option<&RemoteGenerationPreDispatchRefusal>,
+) -> Result<Value, StoreError> {
+    let digest = canonical_sha256(&json!({
+        "schema_version": 1,
+        "context_digest": ctx.record.context_digest,
+        "admission_cursor": ctx.commit.event_cursor,
+        "continuation": ctx.continuation,
+        "intent_digest": ctx.intent.intent_digest,
+        "evaluation_id": ctx.action.evaluation_id,
+        "reason": reason,
+        "placement_digest": binding.map(|item| item.placement_digest),
+        "admission_digest": binding.map(|item| item.admission_digest),
+        "request_digest": binding.map(|item| item.request_digest),
+    }))?;
+    Ok(json!({
+        "schema_version": 1,
+        "probe_id": ctx.record.context.probe_id,
+        "action_id": ctx.intent.action_id,
+        "evaluation_id": ctx.action.evaluation_id,
+        "intent_digest": ctx.intent.intent_digest,
+        "reason": reason,
+        "disposition_digest": digest,
+        "reservation_id": ctx.continuation.reservation_id,
+        "lease_id": ctx.continuation.lease_id,
+        "fence": ctx.continuation.fence,
+    }))
+}
+
+fn replay_remote_pre_dispatch(
+    tx: &Transaction<'_>,
+    daemon: &DaemonStateRow,
+    action: &BrokerActionSnapshot,
+    intent: &BrokerIntent,
+    payload: &Value,
+) -> Result<Option<EventCursor>, StoreError> {
+    let prior: Option<(String, String, i64, i64)> = tx
+        .query_row(
+            "SELECT payload_hash,stream_id,sequence,aggregate_revision FROM events
+             WHERE aggregate_type='action' AND aggregate_id=?1 AND event_type=?2
+               AND schema_version=1 AND actor_id=?3 AND project_id IS ?4
+               AND causation_kind='action' AND causation_id=?1 AND correlation_id=?1",
+            params![
+                action.action_id.to_string(),
+                REMOTE_PRE_DISPATCH_EVENT,
+                intent.principal_id.as_str(),
+                intent.project_id.map(|id| id.to_string()),
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()?;
+    prior
+        .map(|(digest, stream, sequence, stored_revision)| {
+            if digest != canonical_sha256(payload)?.as_prefixed_str()
+                || stream != daemon.stream_id.to_string()
+                || stored_revision != integer(action.revision.as_u64())?
+                || action.state != ActionState::Denied
+            {
+                return Err(unavailable("rejeu divergent du refus pré-dispatch distant"));
+            }
+            cursor(daemon, sequence)
+        })
+        .transpose()
+}
+
+struct VerifiedRemotePreDispatch {
+    daemon: DaemonStateRow,
+    record: PreparedProviderProbe,
+    action: BrokerActionSnapshot,
+    intent: BrokerIntent,
+}
+
+fn validate_remote_pre_dispatch_inputs(
+    tx: &Transaction<'_>,
+    commit: &AdmissionCommit,
+    binding: Option<&RemoteGenerationPreDispatchRefusal>,
+) -> Result<VerifiedRemotePreDispatch, StoreError> {
+    let AdmissionUnit::Probe(probe_id) = commit.unit else {
+        return Err(unavailable("disposition pré-dispatch distante hors sonde"));
+    };
+    let daemon = crate::commands::read_daemon_state_conn(tx)?;
+    let record = crate::provider_probes::read_context(tx, probe_id)?
+        .ok_or_else(|| unavailable("contexte de sonde distante absent"))?;
+    let context = &record.context;
+    if context.remote_endpoint.is_none() {
+        return Err(unavailable(
+            "disposition distante refusée sur une sonde non distante",
+        ));
+    }
+    let lease = &commit.lease;
+    if context.authority_generation != daemon.authority_generation
+        || context.daemon_epoch != daemon.daemon_epoch
+        || lease.authority_generation != daemon.authority_generation
+        || lease.daemon_epoch != daemon.daemon_epoch
+        || lease.boot_identity != daemon.boot_identity
+        || commit.event_cursor.stream_id != daemon.stream_id
+    {
+        return Err(unavailable(
+            "disposition pré-dispatch distante d'une autre incarnation",
+        ));
+    }
+    if let Some(bound) = binding
+        && (bound.probe_id != probe_id
+            || bound.action_id != context.action_id
+            || bound.context_digest != record.context_digest)
+    {
+        return Err(unavailable("lien de refus pré-dispatch distant divergent"));
+    }
+    verify_remote_admitted_event(
+        tx,
+        &daemon,
+        probe_id,
+        context.action_id,
+        commit,
+        binding.map(|item| item.admission_digest),
+    )?;
+    // Barrière absolue : dès qu'un marqueur de dispatch existe, OutcomeUnknown prévaut.
+    crate::provider_probe_connect_disposition::no_dispatch(tx, context.action_id)?;
+    let action = crate::broker_writer::inspect_action_conn(tx, context.action_id)?
+        .ok_or_else(|| unavailable("action de disposition distante absente"))?;
+    let intent = crate::broker_writer::read_intent(tx, context.action_id)?;
+    crate::broker_writer::validate_manifest(&intent)?;
+    if action.intent_digest != intent.intent_digest
+        || action.fence != intent.lineage_fence
+        || intent.principal_id != context.principal_id
+        || intent.project_id != context.project_id
+        || intent.payload_digest != record.payload_digest()
+    {
+        return Err(unavailable("intention de disposition distante divergente"));
+    }
+    Ok(VerifiedRemotePreDispatch {
+        daemon,
+        record,
+        action,
+        intent,
+    })
+}
+
+fn dispose_remote_pre_dispatch(
+    tx: &Transaction<'_>,
+    config: &StoreConfig,
+    now: TimestampMs,
+    commit: &AdmissionCommit,
+    reason: RemoteGenerationPreDispatchRefusalReason,
+    binding: Option<&RemoteGenerationPreDispatchRefusal>,
+) -> Result<EventCursor, StoreError> {
+    let verified = validate_remote_pre_dispatch_inputs(tx, commit, binding)?;
+    let (daemon, record, action, intent) = (
+        verified.daemon,
+        verified.record,
+        verified.action,
+        verified.intent,
+    );
+    let probe_id = record.context.probe_id;
+    let continuation = remote_continuation(commit);
+    let ctx = RemotePreDispatchContext {
+        record: &record,
+        action: &action,
+        intent: &intent,
+        commit,
+        continuation: &continuation,
+    };
+    let payload = remote_pre_dispatch_payload(&ctx, reason, binding)?;
+    if let Some(prior) = replay_remote_pre_dispatch(tx, &daemon, &action, &intent, &payload)? {
+        return Ok(prior);
+    }
+    if config.clock_uncertain.load(Ordering::Acquire) {
+        return Err(unavailable(
+            "horloge incertaine avant disposition pré-dispatch",
+        ));
+    }
+    if !matches!(
+        action.state,
+        ActionState::Authorizing | ActionState::Authorized | ActionState::Denied
+    ) {
+        return Err(unavailable(
+            "action de génération distante hors disposition pré-dispatch",
+        ));
+    }
+    crate::provider_probe_connect_observation::validate_probe_continuation(
+        tx,
+        &daemon,
+        now,
+        probe_id,
+        &continuation,
+        false,
+    )?;
+    let next_revision = Revision::new(
+        action
+            .revision
+            .as_u64()
+            .checked_add(1)
+            .ok_or_else(|| unavailable("révision de disposition distante débordée"))?,
+    );
+    let changed = tx.execute(
+        "UPDATE actions SET state='denied',revision=?2
+         WHERE action_id=?1 AND revision=?3 AND state IN ('authorizing','authorized','denied')",
+        params![
+            intent.action_id.to_string(),
+            integer(next_revision.as_u64())?,
+            integer(action.revision.as_u64())?,
+        ],
+    )?;
+    if changed != 1 {
+        return Err(unavailable("CAS du refus pré-dispatch distant divergent"));
+    }
+    let (_, sequence) = crate::broker_writer::append_phase_event_tx(
+        tx,
+        config,
+        &daemon,
+        now,
+        &intent,
+        next_revision,
+        REMOTE_PRE_DISPATCH_EVENT,
+        &payload,
+    )?;
+    crate::provider_probe_connect_observation::finish_probe_execution(
+        tx,
+        now,
+        probe_id,
+        continuation.authority_generation,
+        continuation.daemon_epoch,
+        &continuation,
+    )?;
+    let held_budget: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM budget_reservations WHERE action_id=?1 AND state='held')",
+        [intent.action_id.to_string()],
+        |row| row.get(0),
+    )?;
+    if held_budget {
+        crate::budgets::tx_release_action_budget(tx, intent.action_id)?;
+    }
+    refresh_waiting_remote_probes(tx, config, now)?;
+    config.cutpoints.hit(StoreCutpoint::C1BeforeCommandCommit)?;
+    cursor(&daemon, sequence)
 }
 
 #[cfg(test)]

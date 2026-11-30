@@ -1,4 +1,5 @@
-//! Start the independently authorized probe and continue only a verified managed placement.
+//! Start the independently authorized probe and continue only a verified placement: a
+//! managed local process or an approved remote destination (REQ-MODEL-015).
 
 use self::decision::{GenerationDecisionError, continue_staged_generation};
 use crate::auth::AuthenticatedSession;
@@ -26,6 +27,58 @@ use unleash_store::{ManagedGenerationDispatchPermit, ManagedGenerationObservatio
 
 mod decision;
 
+/// Adaptateurs d'une sonde de génération distante : validation TLS et coffre des secrets.
+#[derive(Clone)]
+pub(crate) struct RemoteProbeEnvironment {
+    /// Racines de confiance de la validation TLS du transport de sonde.
+    pub(crate) tls_roots: unleash_model_router::probe_transport::ProbeTlsRoots,
+    /// Coffre résolu par le courtier, au seul dispatch autorisé.
+    pub(crate) keyring: Arc<dyn unleash_platform::KeyringPort>,
+}
+
+impl RemoteProbeEnvironment {
+    /// Assemble une validation TLS et un coffre déjà qualifiés.
+    pub(crate) fn new(
+        tls_roots: unleash_model_router::probe_transport::ProbeTlsRoots,
+        keyring: Arc<dyn unleash_platform::KeyringPort>,
+    ) -> Self {
+        Self { tls_roots, keyring }
+    }
+
+    /// Compose les adaptateurs d'une sonde distante depuis la configuration du daemon.
+    ///
+    /// # Errors
+    /// Refuse une racine TLS de fixture illisible.
+    pub(crate) fn from_config(
+        fixture_tls_roots: &[Vec<u8>],
+        keyring: Arc<dyn unleash_platform::KeyringPort>,
+    ) -> Result<Self, crate::DaemonError> {
+        use unleash_model_router::probe_transport::ProbeTlsRoots;
+        let tls_roots = if fixture_tls_roots.is_empty() {
+            ProbeTlsRoots::platform()
+        } else {
+            ProbeTlsRoots::pinned(fixture_tls_roots).map_err(|error| {
+                crate::DaemonError::InvalidConfiguration(format!(
+                    "racine TLS de fixture illisible : {error}"
+                ))
+            })?
+        };
+        Ok(Self::new(tls_roots, keyring))
+    }
+}
+
+impl Default for RemoteProbeEnvironment {
+    /// Plateforme pour la validation TLS ; aucun secret tant qu'aucun coffre n'est qualifié.
+    fn default() -> Self {
+        Self::new(
+            unleash_model_router::probe_transport::ProbeTlsRoots::platform(),
+            Arc::new(unleash_platform::UnavailableOsKeyring::new(
+                "Coffre fournisseur du daemon non qualifié",
+            )),
+        )
+    }
+}
+
 #[cfg(test)]
 type GenerationExchange = Box<
     dyn FnOnce(
@@ -35,13 +88,27 @@ type GenerationExchange = Box<
         + Send,
 >;
 
+/// Transport d'une génération de sonde : processus managé de boucle locale, ou destination
+/// distante approuvée sans identité de processus à vérifier.
 struct GenerationTransport {
-    peer: OwnedLoopbackPeer,
+    peer: Option<OwnedLoopbackPeer>,
     route: GenerationRoute,
+}
+
+impl GenerationTransport {
+    /// Transport d'un placement distant approuvé.
+    fn remote() -> Self {
+        Self {
+            peer: None,
+            route: GenerationRoute::Remote,
+        }
+    }
 }
 
 enum GenerationRoute {
     Native,
+    /// Destination distante approuvée, au transport de son dialecte.
+    Remote,
     #[cfg(test)]
     Fixture(GenerationExchange),
 }
@@ -200,7 +267,7 @@ pub(crate) fn start(
     let command = command.clone();
     tokio::spawn(async move {
         let owner = Arc::clone(&state);
-        let _ = run_start_job(
+        let job = run_start_job(
             &state,
             &command,
             &caller,
@@ -220,12 +287,12 @@ pub(crate) fn start(
                 )
                 .map_err(|_| unavailable())?;
                 Ok(GenerationTransport {
-                    peer,
+                    peer: Some(peer),
                     route: GenerationRoute::Native,
                 })
             },
-        )
-        .await;
+        );
+        let _ = Box::pin(job).await;
     });
 }
 
@@ -296,19 +363,28 @@ async fn run_start_job<Observation: Send + 'static>(
     let actor = caller.clone();
     let placed = tokio::task::spawn_blocking(move || {
         let _activity = writer_activity;
-        let Some((staged, evaluation)) =
+        if let Some((staged, evaluation)) =
             store.read_managed_generation_placement(&request, &actor)?
+        {
+            let Some((placement, observation)) =
+                observe_or_stage_generation_placement(&store, &request, &actor, staged, observe)?
+            else {
+                return Ok(None);
+            };
+            let transport = transport(&store, placement, observation)?;
+            let (evidence, _) = placement;
+            return Ok::<_, StoreError>(Some(((evidence, evaluation), transport)));
+        }
+        // REQ-MODEL-015 : hors placement managé, la décision distante appartient au writer.
+        // Elle rend `None` tant que la sonde n'a pas de transport distant qualifié.
+        let Some(decision) = store.decide_remote_provider_generation_placement(&request, &actor)?
         else {
             return Ok(None);
         };
-        let Some((placement, observation)) =
-            observe_or_stage_generation_placement(&store, &request, &actor, staged, observe)?
-        else {
-            return Ok(None);
-        };
-        let transport = transport(&store, placement, observation)?;
-        let (evidence, _) = placement;
-        Ok::<_, StoreError>(Some(((evidence, evaluation), transport)))
+        Ok(Some((
+            (decision.evidence_id, decision.evaluation),
+            GenerationTransport::remote(),
+        )))
     })
     .await??;
     let Some((placement, transport)) = placed else {

@@ -372,6 +372,14 @@ fn phase(value: ProviderTestPhase) -> Result<&'static str, StoreError> {
     }
 }
 
+/// Empreinte du mandat stocké sous cette référence ; `None` s'il n'existe pas.
+pub(crate) fn stored_digest(
+    conn: &Connection,
+    reference: ReceiptId,
+) -> Result<Option<Sha256Digest>, StoreError> {
+    Ok(read_one(conn, reference)?.map(|stored| stored.digest))
+}
+
 fn read_one(conn: &Connection, reference: ReceiptId) -> Result<Option<StoredGrant>, StoreError> {
     let row: Option<(String,String,Option<String>,Option<String>)> = conn.query_row("SELECT grant_json,mandate_digest,revocation_json,revocation_digest FROM provider_probe_mandates WHERE mandate_ref=?1", [reference.to_string()], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?))).optional()?;
     row.map(|(grant, digest, revoked, revoke_digest)| {

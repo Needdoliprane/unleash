@@ -5,6 +5,8 @@ use std::collections::HashSet;
 use unleash_domain::{DataLocality, SecretRef, Sha256Digest};
 use url::Url;
 
+use crate::provider_probe::RemoteProbeDialect;
+
 const MAX_EXACT_INTEGER: u64 = 9_007_199_254_740_991;
 
 /// Fournisseur déclaré ; aucun choix ne prouve la disponibilité du backend.
@@ -283,6 +285,25 @@ impl ProviderEndpointDestination {
         match endpoint.path() {
             "/" => endpoint.set_path("/api/chat"),
             "/api/chat" => {}
+            _ => return None,
+        }
+        Some(endpoint.to_string())
+    }
+
+    /// Dérive la route native d'un dialecte distant qualifié sur l'origine HTTPS exacte.
+    ///
+    /// Accepte une URL à la racine, au préfixe `/v1` ou déjà sur cette route. Aucune résolution
+    /// DNS, connexion ou preuve de placement n'est effectuée.
+    #[must_use]
+    pub fn remote_dialect_endpoint(&self, dialect: RemoteProbeDialect) -> Option<String> {
+        if self.scheme != "https" {
+            return None;
+        }
+        let route = dialect.route();
+        let mut endpoint = Url::parse(&self.normalized_endpoint).ok()?;
+        match endpoint.path() {
+            "/" | "/v1" => endpoint.set_path(route),
+            path if path == route => {}
             _ => return None,
         }
         Some(endpoint.to_string())

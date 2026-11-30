@@ -49,3 +49,6 @@ crossterm.workspace = true
 futures-core.workspace = true
 tauri.workspace = true
 tempfile.workspace = true
+# Banc de la sonde distante : serveur TLS de boucle locale et secret de fixture (aucune clé réelle).
+secrecy.workspace = true
+tokio-rustls.workspace = true

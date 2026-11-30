@@ -12,7 +12,8 @@ use unleash_scheduler::{
 use unleash_store::{
     AdmissionDecision, AdmissionOutcome, AdmissionSnapshotToken, AdmissionUnit, AdmissionUrgency,
     BudgetReservationRequest, CallerAuthority, ExecutionAdmissionSnapshot,
-    ManagedGenerationAdmission, StoreError, UnleashStore,
+    ManagedGenerationAdmission, RemoteGenerationAdmission,
+    RemoteGenerationPreDispatchRefusalReason, StoreError, UnleashStore,
 };
 use uuid::Uuid;
 
@@ -63,6 +64,55 @@ pub(crate) fn schedule_managed_generation(
         inputs.budgets.insert(own_unit, Vec::new());
         decision_for_executor(snapshot, &mut inputs, |selected| selected == own_unit)
     })
+}
+
+/// Admet une sonde distante déjà placée : la proposition de budget figé est réservée avec la
+/// place, par le writer, dans la même transaction et avant tout réseau (REQ-MODEL-006).
+///
+/// Sans proposition applicable (compte obligatoire absent), rien n'est admis et la sonde attend.
+///
+/// # Errors
+/// Refuse un budget dépassé, une place insuffisante ou une admission divergente.
+pub(crate) fn schedule_remote_generation(
+    store: &UnleashStore,
+    command: &CommandEnvelope,
+) -> Result<(Option<RemoteGenerationAdmission>, Decision), StoreError> {
+    let probe = unleash_domain::ProviderProbeId::from_uuid(command.aggregate_id);
+    let unit = AdmissionUnit::Probe(probe);
+    let Some(proposal) = store.provider_probe_budget_proposal(probe)? else {
+        return Ok((None, Decision::Idle));
+    };
+    let pool = store.global_execution_pool_id()?;
+    let token = store.execution_admission_snapshot(pool)?.token;
+    let (outcome, decision) =
+        store.commit_execution_admission_with_report(pool, token, move |snapshot| {
+            let mut inputs = ExecutionSchedulingInputs::default();
+            inputs.budgets.insert(unit, vec![proposal]);
+            decision_for_executor(snapshot, &mut inputs, |selected| selected == unit)
+        })?;
+    let admitted = match outcome {
+        AdmissionOutcome::Admitted(commit) => match store.read_admitted_remote_probe(&commit) {
+            Ok(inputs) => Some(RemoteGenerationAdmission { commit, inputs }),
+            Err(error) => {
+                // REQ-MODEL-006/016 : aucune fuite de place, bail ni budget avant dispatch.
+                if let Err(dispose_error) = store
+                    .dispose_remote_generation_admission_without_dispatch(
+                        &commit,
+                        RemoteGenerationPreDispatchRefusalReason::AdmissionInvalidated,
+                    )
+                {
+                    tracing::warn!(
+                        code = %dispose_error.error_code(),
+                        reason = ?dispose_error.reason_code(),
+                        "Libération pré-dispatch d'une admission distante non confirmée",
+                    );
+                }
+                return Err(error);
+            }
+        },
+        AdmissionOutcome::Unchanged => None,
+    };
+    Ok((admitted, decision))
 }
 
 pub(crate) fn schedule_invocation_execution(

@@ -1419,7 +1419,9 @@ fn t_f012_009_legacy_probe_keeps_its_state_but_cannot_acquire_new_capacity() {
 }
 
 // T-F012-015 / AC-F012-015 / REQ-MODEL-006 REQ-MODEL-015 : une sonde distante tarifiée est
-// préparée, mais le seul placement attesté par le Store est un processus managé de boucle locale.
+// préparée, mais ce profil (`openai_compatible`, dialecte Chat Completions, sans secret) n'a
+// pas de transport distant qualifié : la décision du writer ne rend rien, et le fait managé
+// d'un processus local ne peut pas non plus l'attester. Elle attend, sans contexte.
 #[test]
 fn t_f012_015_remote_priced_probe_waits_for_a_placement_the_current_port_cannot_attest() {
     let (store, _config, pool, _directory) = fixture(Arc::new(NoopCutpointObserver), None);
@@ -1484,6 +1486,14 @@ fn t_f012_015_remote_priced_probe_waits_for_a_placement_the_current_port_cannot_
     assert!(
         matches!(refused, Err(StoreError::EvidenceUnavailable(_))),
         "{refused:?}"
+    );
+    // La décision de placement appartient au writer : sans transport distant qualifié pour
+    // ce dialecte, elle ne rend rien et la sonde reste en attente, sans réservation.
+    assert_eq!(
+        store
+            .decide_remote_provider_generation_placement(&command, &caller)
+            .unwrap(),
+        None
     );
     assert_eq!(counts(&store), (1, 1, 1, 1, 0, 0));
     let after = store.execution_admission_snapshot(pool).unwrap();

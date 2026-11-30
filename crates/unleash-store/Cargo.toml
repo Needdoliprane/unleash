@@ -32,3 +32,5 @@ rustix.workspace = true
 [dev-dependencies]
 unleash-testkit.workspace = true
 proptest.workspace = true
+# Répertoires temporaires locaux des bancs de la sonde distante (déjà dépendance du testkit).
+tempfile.workspace = true

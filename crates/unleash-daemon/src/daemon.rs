@@ -799,6 +799,11 @@ impl UnleashDaemon {
         let (stopped_tx, stopped_rx) = watch::channel(None::<DrainReport>);
         let (drain_started_tx, _drain_started_rx) = watch::channel(false);
         let shared_mode = Arc::new(RwLock::new(DaemonMode::Recovering));
+        let provider_transport =
+            crate::provider_probe_generation_service::RemoteProbeEnvironment::from_config(
+                &config.provider_fixture_tls_roots,
+                Arc::clone(&config.provider_keyring),
+            )?;
 
         let state = Arc::new(DaemonRuntimeState {
             rendezvous_dir: rdv_dir.clone(),
@@ -810,6 +815,7 @@ impl UnleashDaemon {
                 crate::provider_service_evaluation::ManagedProviderServiceHosts::new(
                     rdv_dir.clone(),
                 ),
+            provider_transport,
             store: Arc::clone(&store),
             authority_generation: recovery_row.authority_generation,
             daemon_epoch: recovery_row.daemon_epoch,
@@ -832,6 +838,13 @@ impl UnleashDaemon {
             drain_started_tx,
             stop_tx: stop_tx.clone(),
         });
+        // REQ-SEC-003 : nature du coffre fournisseur et validation TLS des sondes distantes ;
+        // aucune valeur secrète n'est lue ici.
+        tracing::debug!(
+            keyring = ?state.provider_transport.keyring.backend_kind(),
+            tls_pinned = state.provider_transport.tls_roots.is_pinned(),
+            "Adaptateurs des sondes de génération distantes"
+        );
 
         let active_conns = Arc::new(Mutex::new(Vec::new()));
         let accept_handle = spawn_accept_loop(
