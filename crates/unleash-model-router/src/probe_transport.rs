@@ -50,6 +50,10 @@ pub struct AdmittedProbe<'a> {
 
 /// Immutable native probe request bound to an approved remote placement. It stores only an
 /// opaque credential reference.
+#[expect(
+    dead_code,
+    reason = "Témoin rouge T-F012-006/015 : l'exécuteur du transport est implémenté au vert"
+)]
 #[derive(Clone)]
 pub struct FrozenProbeRequest {
     dialect: RemoteProbeDialect,
@@ -207,6 +211,10 @@ pub enum ProbeTransportError {
 }
 
 /// Trust roots applied to the TLS validation of a remote probe.
+#[expect(
+    dead_code,
+    reason = "Témoin rouge T-F012-006/015 : l'exécuteur du transport est implémenté au vert"
+)]
 #[derive(Debug, Clone, Default)]
 pub struct ProbeTlsRoots {
     pinned: Vec<reqwest::Certificate>,
@@ -234,6 +242,10 @@ impl ProbeTlsRoots {
         Ok(Self { pinned })
     }
 
+    #[expect(
+        dead_code,
+        reason = "Témoin rouge T-F012-006/015 : l'exécuteur du transport est implémenté au vert"
+    )]
     pub(crate) fn apply(&self, builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
         if self.pinned.is_empty() {
             builder

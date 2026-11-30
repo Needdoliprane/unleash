@@ -22,7 +22,7 @@ use unleash_action_broker::{
     AuthorityLayer, AuthorizationOutcome, BoxFuture, BrokerConfig, BrokerJournalEntry,
     BrokerJournalError, BrokerJournalPort, EffectiveAuthority, EffectsClass, IsolationMode,
     IsolationRequirements, LocalAuthorityFallbackPolicy, NormalizedResourceRef, ScopeKind,
-    compute_effective_authority,
+    SecretStore, compute_effective_authority,
 };
 use unleash_domain::{
     ActionId, ActorId, AuthorityGeneration, DaemonEpoch, DataLocality, Fence, LineageFence,
@@ -76,7 +76,7 @@ impl Broker {
             Arc::new(LocalAuthorityFallbackPolicy::default()),
             BrokerConfig::for_test(fence),
             Arc::new(AcceptingJournal),
-        )?;
+        );
         let secrets = SecretResolutionSpy::in_memory();
         let secret = SecretRef::new("probe-fixture-credential")?;
         secrets.store(&secret, SecretString::from(TOKEN.to_owned()))?;
@@ -268,7 +268,6 @@ fn authority(broker: &Broker, locality: DataLocality) -> EffectiveAuthority {
 
 fn intent(
     broker: &Broker,
-    request: &FrozenProbeRequest,
     dialect: RemoteProbeDialect,
     port: u16,
     authority: &EffectiveAuthority,
@@ -322,13 +321,12 @@ async fn exchange(
 ) -> TestResult<(Capture, Exchange)> {
     let source = TcpListener::bind("127.0.0.1:0").await?;
     let port = source.local_addr()?.port();
-    let worker = serve(source, tls.server.clone(), response(port));
+    let worker = tokio::spawn(serve(source, tls.server.clone(), response(port)));
     let broker = Broker::new()?;
     let request = request(dialect, port)?;
     let authority = authority(&broker, DataLocality::ApprovedRemote);
     let intent = intent(
         &broker,
-        &request,
         dialect,
         port,
         &authority,
@@ -510,13 +508,18 @@ async fn t_f012_015_probe_untrusted_certificate_never_sends_the_request() -> Tes
 // la sonde distante avant tout socket, même pour un nom d'hôte de boucle.
 #[tokio::test]
 async fn t_f012_015_local_only_authority_refuses_the_remote_probe_before_any_socket() -> TestResult {
-    let tls = TlsFixture::new()?;
     let source = TcpListener::bind("127.0.0.1:0").await?;
     let port = source.local_addr()?.port();
     let broker = Broker::new()?;
     let request = request(RemoteProbeDialect::OpenaiResponses, port)?;
     let authority = authority(&broker, DataLocality::LocalOnly);
-    let intent = intent(&broker, &request, RemoteProbeDialect::OpenaiResponses, port, &authority, request.body_digest())?;
+    let intent = intent(
+        &broker,
+        RemoteProbeDialect::OpenaiResponses,
+        port,
+        &authority,
+        request.body_digest(),
+    )?;
     let refused = broker.broker.authorize_action(intent, &authority).await;
     assert!(matches!(
         refused,

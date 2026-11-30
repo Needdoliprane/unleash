@@ -855,8 +855,13 @@ fn t_f012_015_approved_remote_probe_on_a_local_profile_keeps_the_local_placement
         limits,
         expires_at_ms: TimestampMs::new(now + 30_000),
     });
-    let mandate =
-        generation_fixture::generation_policy(&store, &caller, grant, 0xf012_2700, Revision::new(1))?;
+    let mandate = generation_fixture::generation_policy(
+        &store,
+        &caller,
+        grant,
+        0xf012_2700,
+        Revision::new(1),
+    );
     let payload = TestProviderProfilePayload::try_new(
         generation_fixture::PROFILE.to_string(),
         1,
