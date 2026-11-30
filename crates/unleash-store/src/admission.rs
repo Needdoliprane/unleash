@@ -5,7 +5,7 @@
 //! jamais d'une commande client. Ce module vérifie leurs liens durables ; il ne
 //! prétend pas observer lui-même un processus ou un canal modèle.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
@@ -504,6 +504,31 @@ fn load_candidate_eligibility(
         }
         Err(StoreError::InvalidArgument { .. }) => Ok(()),
         Err(error) => Err(error),
+    }
+}
+
+impl crate::UnleashStore {
+    /// Affectations de tâche en file, au sens du schéma : invocations `queued`, sans motif
+    /// d'attente, rattachées à une tâche. Lecture seule ; l'éligibilité et l'admission se
+    /// décident ailleurs.
+    ///
+    /// # Errors
+    ///
+    /// Retourne l'erreur du lecteur ou une identité d'invocation illisible.
+    pub fn queued_task_assignments(&self) -> Result<BTreeSet<InvocationId>, StoreError> {
+        self.read_snapshot(|db, _| {
+            let mut statement = db.prepare(
+                "SELECT invocation_id FROM invocations
+                 WHERE state='queued' AND wait_reason IS NULL AND task_id IS NOT NULL",
+            )?;
+            let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+            rows.map(|row| {
+                row?.parse().map_err(|_| {
+                    StoreError::InvariantViolation("identité d'invocation illisible".to_owned())
+                })
+            })
+            .collect::<Result<BTreeSet<InvocationId>, StoreError>>()
+        })
     }
 }
 

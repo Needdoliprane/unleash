@@ -1,11 +1,18 @@
 //! IPC qualification of the first task's published context and assignment.
 
-use std::{os::unix::fs::PermissionsExt, path::Path, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    os::unix::fs::PermissionsExt,
+    path::Path,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use serde_json::{Value, json};
 use unleash_client::{ClientConfig, ClientError, UnleashClient};
 use unleash_domain::{
-    ActorId, AgentId, CommandId, InvocationId, MissionId, RequestId, Revision, Sha256Digest,
+    ActorId, AgentId, CommandId, InvocationId, MissionId, ProviderProbeId, RequestId,
+    ReservationId, Revision, Sha256Digest,
 };
 use unleash_platform::{current_boot_identity, effective_uid};
 use unleash_protocol::{
@@ -13,8 +20,8 @@ use unleash_protocol::{
     ReceiptState, canonical_sha256,
 };
 use unleash_store::{
-    CallerAuthority, InitialContextPlan, PreparedTaskAssignment, StoreConfig, StoreError,
-    UnleashStore,
+    AdmissionCommit, AdmissionUnit, CallerAuthority, InitialContextPlan, PreparedTaskAssignment,
+    StoreConfig, StoreError, UnleashStore,
 };
 use uuid::Uuid;
 
@@ -1442,4 +1449,1133 @@ async fn admit_attested_assignment(
     })
     .await
     .unwrap();
+}
+
+// ---- Réveil automatique du tour (REQ-AGENT-005) ----
+
+/// Attente d'un démarrage : l'observation de l'affectation (3 s), puis le lancement du worker.
+const WORKER_START_DEADLINE: Duration = Duration::from_secs(10);
+
+async fn blocking<T: Send + 'static>(task: impl FnOnce() -> T + Send + 'static) -> T {
+    tokio::task::spawn_blocking(task).await.unwrap()
+}
+
+fn packaged_worker() -> std::path::PathBuf {
+    let executable =
+        std::path::PathBuf::from(std::env::var_os("UNLEASH_TEST_AGENT_WORKER_BIN").unwrap());
+    assert!(executable.is_absolute() && executable.is_file());
+    executable
+}
+
+/// État durable d'une invocation et de son worker, lu par le port lecteur du Store.
+#[derive(Debug, PartialEq, Eq)]
+struct WorkerStart {
+    state: String,
+    attempts: Vec<String>,
+    events: Vec<String>,
+    evidence_producer: Option<String>,
+    reservations: Vec<String>,
+    started: Option<(u32, String, String)>,
+}
+
+fn worker_start(store: &UnleashStore, invocation: InvocationId) -> WorkerStart {
+    let key = invocation.to_string();
+    store
+        .read_snapshot(|db, _| {
+            let state: String = db.query_row(
+                "SELECT state FROM invocations WHERE invocation_id=?1",
+                [&key],
+                |row| row.get(0),
+            )?;
+            let attempts = db
+                .prepare("SELECT state FROM invocation_attempts WHERE invocation_id=?1 ORDER BY ordinal")?
+                .query_map([&key], |row| row.get(0))?
+                .collect::<Result<Vec<String>, _>>()?;
+            let events = db
+                .prepare("SELECT event_type FROM events WHERE aggregate_type='invocation' AND aggregate_id=?1 ORDER BY sequence")?
+                .query_map([&key], |row| row.get(0))?
+                .collect::<Result<Vec<String>, _>>()?;
+            let evidence_producer: Option<String> = db
+                .query_row(
+                    "SELECT p.principal_id FROM events e
+                     JOIN evidence v ON v.evidence_id=json_extract(e.payload_json,'$.eligibility_evidence_id')
+                     JOIN principals p ON p.principal_id=v.producer_id
+                     WHERE e.aggregate_type='invocation' AND e.aggregate_id=?1 AND e.event_type='InvocationAdmitted'",
+                    [&key],
+                    |row| row.get(0),
+                )
+                .ok();
+            let reservations = db
+                .prepare("SELECT c.state FROM execution_reservation_owners o JOIN capacity_reservations c ON c.reservation_id=o.reservation_id WHERE o.invocation_id=?1 ORDER BY c.reservation_id")?
+                .query_map([&key], |row| row.get(0))?
+                .collect::<Result<Vec<String>, _>>()?;
+            let started = db
+                .query_row(
+                    "SELECT json_extract(payload_json,'$.process_identity.pid'),
+                            json_extract(payload_json,'$.process_identity.boot_identity'),
+                            json_extract(payload_json,'$.process_identity.start_identity')
+                     FROM events WHERE aggregate_type='invocation' AND aggregate_id=?1 AND event_type='InvocationStarted'",
+                    [&key],
+                    |row| Ok((row.get::<_, i64>(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .ok()
+                .map(|(pid, boot, start): (i64, String, String)| {
+                    (u32::try_from(pid).unwrap(), boot, start)
+                });
+            Ok(WorkerStart {
+                state,
+                attempts,
+                events,
+                evidence_producer,
+                reservations,
+                started,
+            })
+        })
+        .unwrap()
+}
+
+async fn read_start(daemon: &DaemonHandle, invocation: InvocationId) -> WorkerStart {
+    let store = Arc::clone(&daemon.test_runtime_state().store);
+    blocking(move || worker_start(&store, invocation)).await
+}
+
+async fn wait_for_worker_start(daemon: &DaemonHandle, invocation: InvocationId) -> WorkerStart {
+    let store = Arc::clone(&daemon.test_runtime_state().store);
+    blocking(move || {
+        let deadline = Instant::now() + WORKER_START_DEADLINE;
+        loop {
+            let start = worker_start(&store, invocation);
+            if start.state == "running" {
+                return start;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "le daemon n'a pas démarré le worker de {invocation}: {start:?}"
+            );
+            std::thread::sleep(remaining.min(Duration::from_millis(20)));
+        }
+    })
+    .await
+}
+
+/// Occupation, unités actives et unités en file du pool.
+fn pool_view(store: &UnleashStore) -> (i64, usize, usize) {
+    let pool = store.global_execution_pool_id().unwrap();
+    let snapshot = store.execution_admission_snapshot(pool).unwrap();
+    (
+        snapshot.pool.current_occupation,
+        snapshot.active.len(),
+        snapshot.queued.len(),
+    )
+}
+
+/// Vue du pool, l'invocation attendue devant être active.
+fn started_pool(store: &UnleashStore, invocation: InvocationId) -> (i64, usize, usize) {
+    use unleash_store::AdmissionUnit;
+
+    let pool = store.global_execution_pool_id().unwrap();
+    assert!(
+        store
+            .execution_admission_snapshot(pool)
+            .unwrap()
+            .active
+            .iter()
+            .any(|active| active.unit == AdmissionUnit::Invocation(invocation))
+    );
+    pool_view(store)
+}
+
+fn assert_worker_started(started: &WorkerStart) {
+    assert_eq!(started.state, "running");
+    assert_eq!(started.attempts, ["running"]);
+    assert_eq!(
+        started.events,
+        [
+            "InvocationQueued",
+            "InvocationAdmitted",
+            "InvocationWorkerLaunchPrepared",
+            "InvocationStarted"
+        ]
+    );
+    assert_eq!(
+        started.evidence_producer.as_deref(),
+        Some("system:invocation-eligibility")
+    );
+    assert_eq!(started.reservations, ["held"]);
+}
+
+fn assert_live_worker(start: &WorkerStart) -> unleash_platform::OsProcessIdentity {
+    use unleash_platform::{
+        ProcessVerification, inspect_process_identity, verify_process_identity,
+    };
+
+    let (pid, boot, start_identity) = start.started.clone().unwrap();
+    let identity = inspect_process_identity(pid).unwrap();
+    assert_eq!(identity.pid, pid);
+    assert_eq!(identity.owner_uid, effective_uid());
+    assert_eq!(identity.boot_identity.as_str(), boot);
+    assert_eq!(identity.start_identity.as_str(), start_identity);
+    assert_eq!(
+        verify_process_identity(&identity).unwrap(),
+        ProcessVerification::Match
+    );
+    identity
+}
+
+/// Await la fin de tout tour automatique déclenché par `trigger`, puis le repos du tour :
+/// aucun réveil tardif (observateur d'affectation, publication) ne reste à porter.
+///
+/// Chaque réveil accepté porte exactement un tour : la lecture compare les réveils
+/// envoyés aux tours achevés, puis confirme deux fois ce repos après avoir rendu la
+/// main aux tâches déjà prêtes.
+async fn settle_scheduler(daemon: &DaemonHandle, trigger: impl std::future::Future<Output = ()>) {
+    trigger.await;
+    let state = daemon.test_runtime_state();
+    let deadline = tokio::time::Instant::now() + WORKER_START_DEADLINE;
+    let mut quiet = 0_u8;
+    while quiet < 2 {
+        let (sent, mut done) = state.scheduler_progress();
+        if *done.borrow_and_update() < sent {
+            tokio::time::timeout_at(deadline, done.wait_for(|finished| *finished >= sent))
+                .await
+                .unwrap()
+                .unwrap();
+            quiet = 0;
+            continue;
+        }
+        tokio::task::yield_now().await;
+        // Silence volontaire de 50 ms, exigé deux fois : il laisse passer un réveil tardif déjà
+        // engagé (suite de l'observateur d'affectation, publication) que les compteurs n'ont pas
+        // encore vu. Faux vert possible seulement : un réveil arrivant plus de ~100 ms après le
+        // dernier tour compté, sous forte charge ; il ne peut que faire raté un rouge, jamais
+        // valider un démarrage attendu.
+        blocking(|| std::thread::sleep(Duration::from_millis(50))).await;
+        quiet += 1;
+    }
+}
+
+async fn settled_start(daemon: &DaemonHandle, invocation: InvocationId) -> WorkerStart {
+    let state = daemon.test_runtime_state();
+    settle_scheduler(daemon, async move { state.wake_scheduler() }).await;
+    read_start(daemon, invocation).await
+}
+
+/// Un réveil de plus ne change rien à l'état durable d'une invocation déjà lancée.
+async fn assert_unchanged_after_wake(
+    daemon: &DaemonHandle,
+    invocation: InvocationId,
+    started: &WorkerStart,
+) {
+    assert_eq!(&settled_start(daemon, invocation).await, started);
+}
+
+async fn stop_reaping(daemon: &DaemonHandle, identity: unleash_platform::OsProcessIdentity) {
+    use unleash_domain::StopOutcome;
+    use unleash_platform::ProcessVerification;
+
+    let report = daemon
+        .shutdown_graceful("finish automatic wake fixture")
+        .await
+        .unwrap();
+    assert_eq!(report.outcome, StopOutcome::Complete);
+    assert_eq!(
+        unleash_platform::verify_process_identity(&identity).unwrap(),
+        ProcessVerification::Exited
+    );
+}
+
+async fn socket_invocation(route: &mut Route, invocation: InvocationId) -> Value {
+    route
+        .client
+        .query(&QueryEnvelope {
+            protocol_version: ProtocolVersion,
+            request_id: RequestId::from_u128(0x5ab1),
+            query_type: "GetInvocation".to_owned(),
+            project_id: route.assign.project_id,
+            payload: serde_json::from_value(json!({"invocation_id":invocation})).unwrap(),
+        })
+        .await
+        .unwrap()
+        .result
+}
+
+// T-F003-005 / AC-F003-005 / REQ-AGENT-005 — Après `AssignTask` et son observation, le daemon
+// déclenche lui-même le tour qui prépare les comptes du candidat exact et lance son worker.
+#[tokio::test]
+#[ignore = "requires the packaged Rust worker via UNLEASH_TEST_AGENT_WORKER_BIN"]
+async fn t_f003_005_assign_task_wakes_the_daemon_turn_and_starts_the_worker_once() {
+    let mut route = route_with_role(true).await;
+    assert!(route.daemon.select_packaged_worker(packaged_worker()));
+    // Aucun tour n'est demandé par le test : le daemon observe, décide, réserve et lance.
+    let (receipt, invocation) = queue_zero_call_assignment(&mut route).await;
+    assert_eq!(receipt.state, ReceiptState::Accepted);
+    let started = wait_for_worker_start(&route.daemon, invocation).await;
+    assert_worker_started(&started);
+    let identity = assert_live_worker(&started);
+    let store = Arc::clone(&route.daemon.test_runtime_state().store);
+    let (pool, budgets) = blocking(move || {
+        // Comptes du candidat exact : politique à zéro appel, aucune réservation budgétaire.
+        let budgets: i64 = store
+            .read_snapshot(|db, _| {
+                Ok(
+                    db.query_row("SELECT count(*) FROM budget_reservations", [], |row| {
+                        row.get(0)
+                    })?,
+                )
+            })
+            .unwrap();
+        (started_pool(&store, invocation), budgets)
+    })
+    .await;
+    assert_eq!(pool, (1, 1, 0));
+    assert_eq!(budgets, 0);
+    let observed = socket_invocation(&mut route, invocation).await;
+    assert_eq!(observed.get("state"), Some(&json!("running")));
+    let attempts = observed.get("attempts").and_then(Value::as_array).unwrap();
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(
+        attempts.first().unwrap().get("state"),
+        Some(&json!("running"))
+    );
+    // Un réveil de plus ne démarre pas un second worker pour la même invocation.
+    assert_unchanged_after_wake(&route.daemon, invocation, &started).await;
+    drop(route.client);
+    stop_reaping(&route.daemon, identity).await;
+}
+
+struct PendingAssignment {
+    evidence: Uuid,
+    epoch: u64,
+}
+
+/// Sans worker sélectionné, l'affectation est attestée et demeure en file.
+async fn pending_assignment(route: &mut Route) -> (PendingAssignment, InvocationId) {
+    let (_, invocation) = queue_zero_call_assignment(route).await;
+    let observed = wait_for_assignment_observation(&route.daemon, invocation).await;
+    assert_eq!(observed.pool.current_occupation, 0);
+    (
+        PendingAssignment {
+            evidence: assignment_evidence(&observed, invocation),
+            epoch: observed.daemon_epoch.as_u64(),
+        },
+        invocation,
+    )
+}
+
+struct ResumedAdmission {
+    evidence: String,
+    epoch_of_evidence: Option<String>,
+    pool: (i64, usize, usize),
+}
+
+/// Attestation utilisée par le bail de l'invocation et état du pool après son démarrage.
+fn resumed_admission(store: &UnleashStore, invocation: InvocationId) -> ResumedAdmission {
+    let (evidence, binding): (String, String) = store
+        .read_snapshot(|db, _| {
+            Ok(db.query_row(
+                "SELECT v.evidence_id,v.snapshot_ref FROM events e
+                 JOIN evidence v ON v.evidence_id=json_extract(e.payload_json,'$.eligibility_evidence_id')
+                 WHERE e.aggregate_type='invocation' AND e.aggregate_id=?1 AND e.event_type='InvocationAdmitted'",
+                [invocation.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?)
+        })
+        .unwrap();
+    // Liaison `execution-eligibility:v1:<genre>:<identité>:<révision>:<lignée>:<époque>:<source>`.
+    let mut binding = binding.rsplit(':');
+    let _source = binding.next();
+    ResumedAdmission {
+        evidence,
+        epoch_of_evidence: binding.next().map(str::to_owned),
+        pool: started_pool(store, invocation),
+    }
+}
+
+// T-F003-005 / AC-F003-005 / REQ-AGENT-005 — Après redémarrage, le passage en `ready` du
+// daemon reprend un candidat en attente et admissible, puis le traite une seule fois.
+#[tokio::test]
+#[ignore = "requires the packaged Rust worker via UNLEASH_TEST_AGENT_WORKER_BIN"]
+async fn t_f003_005_daemon_ready_resumes_a_pending_assignment_once() {
+    let mut route = route_with_role(true).await;
+    let (pending, invocation) = pending_assignment(&mut route).await;
+    drop(route.client);
+    route
+        .daemon
+        .shutdown_graceful("pending assignment before restart")
+        .await
+        .unwrap();
+    drop(route.daemon);
+
+    // La reprise s'achève sous barrière : le worker est sélectionné pendant `recovering`.
+    let gate = crate::recovery::RecoveryGate::new();
+    let config = DaemonConfig {
+        recovery_gate: Some(Arc::clone(&gate)),
+        ..route.config.clone()
+    };
+    let DaemonStartOutcome::Started(daemon) = UnleashDaemon::start(config).await.unwrap() else {
+        panic!("isolated authority must restart");
+    };
+    gate.wait_until_entered().await;
+    assert!(daemon.select_packaged_worker(packaged_worker()));
+    let waiting = read_start(&daemon, invocation).await;
+    assert_eq!(waiting.state, "queued");
+    assert!(waiting.attempts.is_empty());
+    assert_eq!(waiting.events, ["InvocationQueued"]);
+
+    // Aucune commande n'accompagne la fin de la reprise : `ready` suffit.
+    gate.release();
+    daemon.wait_ready().await.unwrap();
+    let started = wait_for_worker_start(&daemon, invocation).await;
+    assert_worker_started(&started);
+    let identity = assert_live_worker(&started);
+    let resumed = {
+        let store = Arc::clone(&daemon.test_runtime_state().store);
+        blocking(move || resumed_admission(&store, invocation)).await
+    };
+    assert_ne!(resumed.evidence, pending.evidence.to_string());
+    assert_eq!(
+        resumed.epoch_of_evidence,
+        Some(daemon.daemon_epoch().as_u64().to_string()),
+        "l'attestation du bail appartient à l'époque de la reprise"
+    );
+    assert!(daemon.daemon_epoch().as_u64() > pending.epoch);
+    assert_eq!(resumed.pool, (1, 1, 0));
+    // Un réveil de plus après la reprise ne crée ni tentative ni démarrage.
+    assert_unchanged_after_wake(&daemon, invocation, &started).await;
+    stop_reaping(&daemon, identity).await;
+}
+
+/// Une place active occupée par une unité synthétique du banc.
+#[derive(Clone)]
+struct OccupiedSeat {
+    unit: AdmissionUnit,
+    commit: AdmissionCommit,
+}
+
+/// Observe des unités synthétiques par l'observateur du banc, sans appel de modèle.
+fn observe_units(store: &UnleashStore, object: Sha256Digest, units: &[AdmissionUnit]) {
+    use crate::admission_fixture::{POOL, next_evidence, probe_bench};
+    use unleash_domain::{AdmissionClass, TimestampMs};
+    use unleash_store::{AdmissionEligibilityObservation, AdmissionUrgency};
+
+    fn generation_probe(unit: AdmissionUnit) -> Option<ProviderProbeId> {
+        match unit {
+            AdmissionUnit::Probe(id)
+                if probe_bench::PROBE_NUMBERS.contains(&id.as_uuid().as_u128()) =>
+            {
+                Some(id)
+            }
+            _ => None,
+        }
+    }
+    // Un probe de génération reçoit son placement, et son attestation, au rafraîchissement :
+    // il est servi avant la lecture des sources des autres unités.
+    for candidate in store.execution_admission_snapshot(POOL).unwrap().queued {
+        if units.contains(&candidate.unit)
+            && let Some(probe) = generation_probe(candidate.unit)
+        {
+            probe_bench::refresh_admission_probe(store, probe);
+        }
+    }
+    let snapshot = store.execution_admission_snapshot(POOL).unwrap();
+    for candidate in snapshot.queued.iter().filter(|candidate| {
+        units.contains(&candidate.unit) && generation_probe(candidate.unit).is_none()
+    }) {
+        store
+            .record_admission_eligibility(AdmissionEligibilityObservation {
+                evidence_id: next_evidence(),
+                observer_principal_id: "admission-bench".to_owned(),
+                object_hash: object,
+                unit: candidate.unit,
+                unit_revision: candidate.revision,
+                urgency: if candidate.class == AdmissionClass::Control {
+                    AdmissionUrgency::UrgentControl
+                } else {
+                    AdmissionUrgency::Ordinary
+                },
+                source_revision: snapshot.source_revision,
+                authority_generation: snapshot.authority_generation,
+                daemon_epoch: snapshot.daemon_epoch,
+                valid_until: TimestampMs::new(i64::MAX),
+            })
+            .unwrap();
+    }
+}
+
+/// Admet une unité observée par un tour explicite : l'exécuteur de sa famille.
+fn admit_unit(store: &UnleashStore, unit: AdmissionUnit) -> AdmissionCommit {
+    use crate::admission_fixture::POOL;
+    use unleash_domain::AdmissionClass;
+    use unleash_store::{AdmissionDecision, AdmissionOutcome};
+
+    let snapshot = store.execution_admission_snapshot(POOL).unwrap();
+    let candidate = snapshot
+        .queued
+        .iter()
+        .find(|candidate| candidate.unit == unit)
+        .unwrap();
+    let control = candidate.class == AdmissionClass::Control;
+    let proposal = AdmissionDecision::Admit {
+        unit,
+        deficit_deltas: [(candidate.project_id, 0)].into(),
+        consecutive_controls: if control {
+            snapshot.consecutive_controls.saturating_add(1)
+        } else {
+            0
+        },
+        budgets: Vec::new(),
+    };
+    match store
+        .commit_execution_admission(POOL, snapshot.token, move |_| Ok(proposal))
+        .unwrap()
+    {
+        AdmissionOutcome::Admitted(commit) => {
+            assert_eq!(commit.unit, unit);
+            *commit
+        }
+        AdmissionOutcome::Unchanged => panic!("expected the admission of {unit:?}"),
+    }
+}
+
+/// Occupation du pool et nombre d'unités en file.
+fn pool_counts(store: &UnleashStore) -> (i64, usize) {
+    use crate::admission_fixture::POOL;
+
+    let occupation = store.execution_pool_state(POOL).unwrap().current_occupation;
+    let queued = store
+        .execution_admission_snapshot(POOL)
+        .unwrap()
+        .queued
+        .len();
+    (occupation, queued)
+}
+
+fn unit_state(store: &UnleashStore, unit: AdmissionUnit) -> String {
+    let (table, key) = match unit {
+        AdmissionUnit::Invocation(_) => ("invocations", "invocation_id"),
+        AdmissionUnit::Replay(_) => ("replay_workers", "replay_worker_id"),
+        AdmissionUnit::Probe(_) => ("provider_probes", "probe_id"),
+    };
+    store
+        .read_snapshot(|db, _| {
+            Ok(db.query_row(
+                &format!("SELECT state FROM {table} WHERE {key}=?1"),
+                [unit.id().to_string()],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap()
+}
+
+/// Occupe les cinq places : deux invocations, deux workers de replay et une sonde.
+fn occupy(store: &UnleashStore) -> (BTreeMap<AdmissionUnit, AdmissionCommit>, Sha256Digest) {
+    use crate::admission_fixture::{POOL, seed, unit};
+
+    let object = seed(store, false);
+    let holders = [unit(1), unit(2), unit(3), unit(4), unit(5)];
+    // Chaque engagement fait avancer l'horloge des sources : on réobserve avant chaque admission.
+    let seats = holders
+        .iter()
+        .map(|holder| {
+            observe_units(store, object, &holders);
+            (*holder, admit_unit(store, *holder))
+        })
+        .collect();
+    assert_eq!(
+        store.execution_pool_state(POOL).unwrap().current_occupation,
+        5
+    );
+    (seats, object)
+}
+
+/// Rend une place : l'exécuteur persiste sa frontière sûre, puis le daemon termine le
+/// checkpoint et publie la place rendue.
+async fn release_seat(daemon: &DaemonHandle, seat: &OccupiedSeat, object: &Sha256Digest) {
+    use unleash_domain::WaitReason;
+
+    let store = Arc::clone(&daemon.test_runtime_state().store);
+    let checkpointed = seat.clone();
+    let digest = *object;
+    let reservation = blocking(move || checkpointed_seat(&store, &checkpointed, digest)).await;
+    daemon
+        .complete_execution_checkpoint(reservation, WaitReason::WaitingChildren)
+        .await
+        .unwrap();
+}
+
+/// L'exécuteur passe en exécution : l'unité et sa tentative sont `running` à la révision suivante.
+fn running_at_boundary(store: &UnleashStore, seat: &OccupiedSeat) -> Revision {
+    use unleash_store::WriteCriticality;
+
+    let unit = seat.unit;
+    let commit = seat.commit.clone();
+    let (table, key) = match unit {
+        AdmissionUnit::Invocation(_) => ("invocations", "invocation_id"),
+        AdmissionUnit::Replay(_) => ("replay_workers", "replay_worker_id"),
+        AdmissionUnit::Probe(_) => ("provider_probes", "probe_id"),
+    };
+    let attempt = commit.attempt_id;
+    let current = i64::try_from(commit.revision.as_u64()).unwrap();
+    store
+        .execute_in_writer_tx(WriteCriticality::Critical, move |tx, _| {
+            assert_eq!(
+                tx.execute(
+                    &format!(
+                        "UPDATE {table} SET state='running',revision=revision+1
+                         WHERE {key}=?1 AND revision=?2"
+                    ),
+                    rusqlite::params![unit.id().to_string(), current]
+                )?,
+                1
+            );
+            if let Some(attempt) = attempt {
+                assert_eq!(
+                    tx.execute(
+                        "UPDATE invocation_attempts SET state='running' WHERE attempt_id=?1",
+                        [attempt.to_string()]
+                    )?,
+                    1
+                );
+            }
+            Ok(())
+        })
+        .unwrap();
+    commit.revision.next()
+}
+
+/// L'exécuteur atteint une frontière sûre : quatre preuves distinctes et un checkpoint persisté.
+fn checkpointed_seat(
+    store: &UnleashStore,
+    seat: &OccupiedSeat,
+    object: Sha256Digest,
+) -> ReservationId {
+    use crate::admission_fixture::next_evidence;
+    use unleash_store::{ExecutionCheckpointObservation, WriteCriticality};
+
+    let unit = seat.unit;
+    let commit = seat.commit.clone();
+    let revision = running_at_boundary(store, seat);
+    let daemon_row = store.daemon_state().unwrap();
+    let observation = ExecutionCheckpointObservation {
+        reservation_id: commit.reservation_id,
+        unit,
+        unit_revision: revision,
+        lease_id: commit.lease.lease_id,
+        authority_generation: daemon_row.authority_generation,
+        daemon_epoch: daemon_row.daemon_epoch,
+        fence: commit.lease.fence,
+        boot_identity: daemon_row.boot_identity.clone(),
+        checkpoint_published: next_evidence(),
+        local_model_quiescent: next_evidence(),
+        continuation_neutralized: next_evidence(),
+        resources_disposed: next_evidence(),
+    };
+    let insert = observation.clone();
+    let proofs = [
+        ("checkpoint-published", insert.checkpoint_published),
+        ("local-model-quiescent", insert.local_model_quiescent),
+        ("continuation-neutralized", insert.continuation_neutralized),
+        ("resources-disposed", insert.resources_disposed),
+    ];
+    store
+        .execute_in_writer_tx(WriteCriticality::Critical, move |tx, now| {
+            for (role, id) in proofs {
+                tx.execute(
+                    "INSERT INTO evidence(evidence_id,kind,snapshot_ref,object_hash,producer_id,observed_at_ms,schema_version,availability)
+                     VALUES(?1,'observation',?2,?3,'admission-bench',?4,1,'available')",
+                    rusqlite::params![
+                        id.to_string(),
+                        insert.evidence_binding(role),
+                        object.to_string(),
+                        now.as_i64()
+                    ],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    store.record_execution_checkpoint(observation).unwrap();
+    commit.reservation_id
+}
+
+/// Occupation maximale sur chaque préfixe du journal : une admission prend une place,
+/// un checkpoint terminé la rend.
+fn peak_occupation(store: &UnleashStore) -> i64 {
+    store
+        .read_snapshot(|db, _| {
+            let mut statement = db.prepare(
+                "SELECT event_type FROM events WHERE event_type IN
+                 ('InvocationAdmitted','ReplayWorkerAdmitted','ProviderProbeAdmitted',
+                  'InvocationCheckpointed','ReplayWorkerCheckpointed','ProviderProbeCheckpointed')
+                 ORDER BY sequence",
+            )?;
+            let mut occupied = 0_i64;
+            let mut peak = 0_i64;
+            for event in statement.query_map([], |row| row.get::<_, String>(0))? {
+                let event = event?;
+                if event.ends_with("Admitted") {
+                    occupied += 1;
+                } else {
+                    occupied -= 1;
+                }
+                assert!(occupied <= 5, "sixième place avant {event}");
+                peak = peak.max(occupied);
+            }
+            Ok(peak)
+        })
+        .unwrap()
+}
+
+/// État de l'unité rendue et de sa réservation.
+fn released_state(store: &UnleashStore, seat: &OccupiedSeat) -> (String, String) {
+    let unit = seat.unit;
+    let reservation = seat.commit.reservation_id;
+    store
+        .read_snapshot(|db, _| {
+            let (table, key) = match unit {
+                AdmissionUnit::Invocation(_) => ("invocations", "invocation_id"),
+                AdmissionUnit::Replay(_) => ("replay_workers", "replay_worker_id"),
+                AdmissionUnit::Probe(_) => ("provider_probes", "probe_id"),
+            };
+            let state: String = db.query_row(
+                &format!("SELECT state FROM {table} WHERE {key}=?1"),
+                [unit.id().to_string()],
+                |row| row.get(0),
+            )?;
+            let reservation: String = db.query_row(
+                "SELECT state FROM capacity_reservations WHERE reservation_id=?1",
+                [reservation.to_string()],
+                |row| row.get(0),
+            )?;
+            Ok((state, reservation))
+        })
+        .unwrap()
+}
+
+// T-F003-004 T-F003-005 / AC-F003-004 AC-F003-005 / REQ-AGENT-004 REQ-AGENT-005 — La
+// libération d'une place déclenche le tour suivant : le candidat suivant démarre, une
+// seule fois, sans sixième place.
+async fn released_seat_wakes_the_next_candidate_once(seat: AdmissionUnit) {
+    let mut route = route_with_role(true).await;
+    let store = Arc::clone(&route.daemon.test_runtime_state().store);
+    let (seats, object) = {
+        let store = Arc::clone(&store);
+        blocking(move || occupy(&store)).await
+    };
+    let released = OccupiedSeat {
+        unit: seat,
+        commit: seats.get(&seat).unwrap().clone(),
+    };
+    let other_unit = *seats.keys().find(|unit| **unit != seat).unwrap();
+    let other = OccupiedSeat {
+        unit: other_unit,
+        commit: seats.get(&other_unit).unwrap().clone(),
+    };
+    assert!(route.daemon.select_packaged_worker(packaged_worker()));
+    let (_, invocation) = queue_zero_call_assignment(&mut route).await;
+
+    // Pool plein : le candidat suivant est attesté, il attend une place.
+    wait_for_assignment_observation(&route.daemon, invocation).await;
+    let waiting = settled_start(&route.daemon, invocation).await;
+    assert_eq!(waiting.state, "queued");
+    assert!(waiting.attempts.is_empty());
+    assert_eq!(waiting.events, ["InvocationQueued"]);
+    assert_eq!(
+        blocking({
+            let store = Arc::clone(&store);
+            move || pool_view(&store)
+        })
+        .await,
+        (5, 5, 4)
+    );
+
+    // La place rendue déclenche le tour : le candidat suivant démarre.
+    release_seat(&route.daemon, &released, &object).await;
+    let started = wait_for_worker_start(&route.daemon, invocation).await;
+    assert_worker_started(&started);
+    let identity = assert_live_worker(&started);
+    let expected = if matches!(seat, AdmissionUnit::Probe(_)) {
+        "ended"
+    } else {
+        "waiting_durable"
+    };
+    let released_view = released.clone();
+    let after = blocking(move || {
+        (
+            peak_occupation(&store),
+            started_pool(&store, invocation),
+            released_state(&store, &released_view),
+        )
+    })
+    .await;
+    assert_eq!(
+        after,
+        (5, (5, 5, 3), (expected.to_owned(), "released".to_owned()))
+    );
+
+    // Une seconde place rendue et un réveil de plus ne redémarrent pas le candidat lancé.
+    release_seat(&route.daemon, &other, &object).await;
+    assert_unchanged_after_wake(&route.daemon, invocation, &started).await;
+    let store = Arc::clone(&route.daemon.test_runtime_state().store);
+    let final_state = blocking(move || {
+        let pool = store.global_execution_pool_id().unwrap();
+        (
+            peak_occupation(&store),
+            store.execution_pool_state(pool).unwrap().current_occupation,
+        )
+    })
+    .await;
+    assert_eq!(final_state, (5, 4));
+    drop(route.client);
+    stop_reaping(&route.daemon, identity).await;
+}
+
+#[tokio::test]
+#[ignore = "requires the packaged Rust worker via UNLEASH_TEST_AGENT_WORKER_BIN"]
+async fn t_f003_005_released_invocation_seat_wakes_the_next_candidate_once() {
+    released_seat_wakes_the_next_candidate_once(crate::admission_fixture::unit(1)).await;
+}
+
+#[tokio::test]
+#[ignore = "requires the packaged Rust worker via UNLEASH_TEST_AGENT_WORKER_BIN"]
+async fn t_f003_005_released_replay_worker_seat_wakes_the_next_candidate_once() {
+    released_seat_wakes_the_next_candidate_once(crate::admission_fixture::unit(3)).await;
+}
+
+#[tokio::test]
+#[ignore = "requires the packaged Rust worker via UNLEASH_TEST_AGENT_WORKER_BIN"]
+async fn t_f003_005_released_provider_probe_seat_wakes_the_next_candidate_once() {
+    released_seat_wakes_the_next_candidate_once(crate::admission_fixture::unit(5)).await;
+}
+
+async fn counts(daemon: &DaemonHandle) -> (i64, usize) {
+    let store = Arc::clone(&daemon.test_runtime_state().store);
+    blocking(move || pool_counts(&store)).await
+}
+
+async fn state_of(daemon: &DaemonHandle, unit: AdmissionUnit) -> String {
+    let store = Arc::clone(&daemon.test_runtime_state().store);
+    blocking(move || unit_state(&store, unit)).await
+}
+
+/// L'exécuteur d'une famille atteste ses unités : chaque engagement ayant fait avancer
+/// l'horloge des sources, l'observation se refait à l'instant du tour qui la consomme.
+async fn observe_for_executor(
+    daemon: &DaemonHandle,
+    object: Sha256Digest,
+    units: &[AdmissionUnit],
+) {
+    let units = units.to_vec();
+    let store = Arc::clone(&daemon.test_runtime_state().store);
+    blocking(move || observe_units(&store, object, &units)).await;
+}
+
+async fn admit_for_executor(daemon: &DaemonHandle, unit: AdmissionUnit) {
+    let store = Arc::clone(&daemon.test_runtime_state().store);
+    blocking(move || admit_unit(&store, unit)).await;
+}
+
+// T-F003-005 / AC-F003-005 / REQ-AGENT-005 — Le tour automatique garde le rang du pool : il
+// s'efface devant un contrôle admissible qu'il ne lance pas, puis sert l'affectation de
+// travail dès que l'exécuteur des contrôles a fait avancer ce contrôle.
+#[tokio::test]
+#[ignore = "requires the packaged Rust worker via UNLEASH_TEST_AGENT_WORKER_BIN"]
+async fn t_f003_005_automatic_turn_yields_to_an_eligible_control() {
+    use crate::admission_fixture::{seed, unit};
+
+    let mut route = route_with_role(true).await;
+    let control = unit(7);
+    let (_, invocation) = queue_zero_call_assignment(&mut route).await;
+    wait_for_assignment_observation(&route.daemon, invocation).await;
+    // Le contrôle arrive après l'affectation : seul son rang de classe le fait passer avant.
+    let object = {
+        let store = Arc::clone(&route.daemon.test_runtime_state().store);
+        blocking(move || seed(&store, true)).await
+    };
+    observe_for_executor(&route.daemon, object, &[control]).await;
+    assert!(route.daemon.select_packaged_worker(packaged_worker()));
+    let waiting = settled_start(&route.daemon, invocation).await;
+    assert_eq!(waiting.state, "queued");
+    assert!(waiting.attempts.is_empty());
+    assert_eq!(counts(&route.daemon).await, (0, 10));
+    assert_eq!(state_of(&route.daemon, control).await, "queued");
+
+    // L'exécuteur des contrôles sert le contrôle ; au réveil suivant, le travail démarre.
+    admit_for_executor(&route.daemon, control).await;
+    let started = settled_start(&route.daemon, invocation).await;
+    assert_worker_started(&started);
+    let identity = assert_live_worker(&started);
+    assert_eq!(counts(&route.daemon).await, (2, 8));
+    drop(route.client);
+    stop_reaping(&route.daemon, identity).await;
+}
+
+// T-F003-005 / AC-F003-005 / REQ-AGENT-005 — Une unité plus ancienne sans attestation ne
+// retient pas l'affectation admissible : le tour automatique la laisse en file.
+#[tokio::test]
+#[ignore = "requires the packaged Rust worker via UNLEASH_TEST_AGENT_WORKER_BIN"]
+async fn t_f003_005_automatic_turn_skips_older_units_without_evidence() {
+    use crate::admission_fixture::seed;
+
+    let mut route = route_with_role(true).await;
+    {
+        let store = Arc::clone(&route.daemon.test_runtime_state().store);
+        blocking(move || seed(&store, false)).await;
+    }
+    assert!(route.daemon.select_packaged_worker(packaged_worker()));
+    let (_, invocation) = queue_zero_call_assignment(&mut route).await;
+    let started = wait_for_worker_start(&route.daemon, invocation).await;
+    assert_worker_started(&started);
+    let identity = assert_live_worker(&started);
+    assert_eq!(counts(&route.daemon).await, (1, 8));
+    drop(route.client);
+    stop_reaping(&route.daemon, identity).await;
+}
+
+// T-F003-003 T-F003-005 / AC-F003-003 AC-F003-005 / REQ-AGENT-003 REQ-AGENT-005 — En réserve
+// dure, le tour automatique ne prend jamais la place gardée pour le contrôle ; la place du
+// travail rendue, l'affectation démarre et la réserve demeure libre.
+#[tokio::test]
+#[ignore = "requires the packaged Rust worker via UNLEASH_TEST_AGENT_WORKER_BIN"]
+async fn t_f003_005_automatic_turn_never_takes_the_hard_control_reserve() {
+    use crate::admission_fixture::{POOL, seed, unit};
+    use unleash_store::{ControlReserveMode, ExecutionPoolParams};
+
+    let mut route = route_with_role(true).await;
+    let worker = unit(1);
+    let (seat, object) = {
+        let store = Arc::clone(&route.daemon.test_runtime_state().store);
+        blocking(move || {
+            let object = seed(&store, false);
+            store
+                .configure_execution_pool(ExecutionPoolParams {
+                    pool_id: POOL,
+                    requested_limit: 2,
+                    control_reserve_mode: ControlReserveMode::Hard,
+                    ..ExecutionPoolParams::default()
+                })
+                .unwrap();
+            observe_units(&store, object, &[worker]);
+            (admit_unit(&store, worker), object)
+        })
+        .await
+    };
+    let held = OccupiedSeat {
+        unit: worker,
+        commit: seat,
+    };
+    assert!(route.daemon.select_packaged_worker(packaged_worker()));
+    let (_, invocation) = queue_zero_call_assignment(&mut route).await;
+    wait_for_assignment_observation(&route.daemon, invocation).await;
+    let waiting = settled_start(&route.daemon, invocation).await;
+    assert_eq!(waiting.state, "queued");
+    assert!(waiting.attempts.is_empty());
+    assert_eq!(counts(&route.daemon).await, (1, 8));
+
+    release_seat(&route.daemon, &held, &object).await;
+    let started = wait_for_worker_start(&route.daemon, invocation).await;
+    assert_worker_started(&started);
+    let identity = assert_live_worker(&started);
+    assert_eq!(counts(&route.daemon).await, (1, 7));
+    drop(route.client);
+    stop_reaping(&route.daemon, identity).await;
+}
+
+// T-F003-005 / AC-F003-005 / REQ-AGENT-005 — Après deux admissions de contrôle consécutives
+// alors qu'un travail admissible attend, le tour automatique rend son tour au travail, même
+// si un troisième contrôle attend encore.
+#[tokio::test]
+#[ignore = "requires the packaged Rust worker via UNLEASH_TEST_AGENT_WORKER_BIN"]
+async fn t_f003_005_automatic_turn_gives_work_its_turn_after_the_control_burst() {
+    use crate::admission_fixture::{OTHER_PROJECT, seed, seed_invocation, unit};
+    use unleash_store::WriteCriticality;
+
+    let mut route = route_with_role(true).await;
+    let [first, second, third] = [unit(7), unit(20), unit(21)];
+    let object = {
+        let store = Arc::clone(&route.daemon.test_runtime_state().store);
+        blocking(move || {
+            let object = seed(&store, true);
+            let daemon = store.daemon_state().unwrap();
+            store
+                .execute_in_writer_tx(WriteCriticality::Critical, move |tx, now| {
+                    for n in [20_u128, 21] {
+                        seed_invocation(tx, n, OTHER_PROJECT, true, object, &daemon, now)?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            object
+        })
+        .await
+    };
+    assert!(route.daemon.select_packaged_worker(packaged_worker()));
+    let (_, invocation) = queue_zero_call_assignment(&mut route).await;
+    wait_for_assignment_observation(&route.daemon, invocation).await;
+    observe_for_executor(&route.daemon, object, &[first, second, third]).await;
+    assert_eq!(
+        settled_start(&route.daemon, invocation).await.state,
+        "queued"
+    );
+
+    // Deux contrôles servis par leur exécuteur : le travail attend toujours.
+    admit_for_executor(&route.daemon, first).await;
+    observe_for_executor(&route.daemon, object, &[second, third]).await;
+    assert_eq!(
+        settled_start(&route.daemon, invocation).await.state,
+        "queued"
+    );
+    admit_for_executor(&route.daemon, second).await;
+    observe_for_executor(&route.daemon, object, &[third]).await;
+    // Limite de rafale atteinte : le travail passe avant le troisième contrôle.
+    let started = settled_start(&route.daemon, invocation).await;
+    assert_worker_started(&started);
+    let identity = assert_live_worker(&started);
+    assert_eq!(state_of(&route.daemon, third).await, "queued");
+    assert_eq!(counts(&route.daemon).await, (3, 9));
+    drop(route.client);
+    stop_reaping(&route.daemon, identity).await;
+}
+
+// T-F003-005 / AC-F003-005 / REQ-AGENT-005 — Un worker empaqueté présent mais non exécutable
+// n'est jamais engagé : l'affectation attestée reste en file, sans tentative ni place tenue.
+#[tokio::test]
+async fn t_f003_005_unusable_packaged_worker_refuses_admission_before_engagement() {
+    let mut route = route_with_role(true).await;
+    let directory = unleash_testkit::local_test_dir("f003-unusable-worker").unwrap();
+    let unusable = directory.path().join("unleash-agent-worker");
+    std::fs::write(&unusable, b"present but not executable").unwrap();
+    std::fs::set_permissions(&unusable, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let (_, invocation) = queue_zero_call_assignment(&mut route).await;
+    wait_for_assignment_observation(&route.daemon, invocation).await;
+    assert!(route.daemon.select_packaged_worker(unusable));
+    let waiting = settled_start(&route.daemon, invocation).await;
+    assert_eq!(waiting.state, "queued");
+    assert!(waiting.attempts.is_empty());
+    assert!(waiting.reservations.is_empty());
+    assert_eq!(counts(&route.daemon).await.0, 0);
+    drop(route.client);
+    route
+        .daemon
+        .shutdown_graceful("finish unusable worker fixture")
+        .await
+        .unwrap();
+}
+
+// T-F003-005 / AC-F003-005 / REQ-AGENT-005 — Un réveil n'est jamais une autorisation : politique
+// révoquée après l'attestation, le tour réveillé par la sélection ne démarre rien.
+#[tokio::test]
+async fn t_f003_005_revoked_policy_never_starts_on_wake() {
+    let mut route = route_with_role(true).await;
+    let (_, invocation) = queue_zero_call_assignment(&mut route).await;
+    wait_for_assignment_observation(&route.daemon, invocation).await;
+    revoke_assignment_policy(&mut route).await;
+    // L'exécutable de test tient lieu de worker lançable : seul le refus du writer est regardé.
+    assert!(
+        route
+            .daemon
+            .select_packaged_worker(std::env::current_exe().unwrap())
+    );
+    let waiting = settled_start(&route.daemon, invocation).await;
+    assert_eq!(waiting.state, "queued");
+    assert!(waiting.attempts.is_empty());
+    assert!(waiting.reservations.is_empty());
+    assert_eq!(counts(&route.daemon).await.0, 0);
+    drop(route.client);
+    route
+        .daemon
+        .shutdown_graceful("finish revoked policy wake fixture")
+        .await
+        .unwrap();
+}
+
+/// Réveille puis attend la fin du tour, sans silence : pour la mesure du coût d'un tour.
+async fn timed_turn(daemon: &DaemonHandle) -> Duration {
+    let state = daemon.test_runtime_state();
+    let started = Instant::now();
+    state.wake_scheduler();
+    let (sent, mut done) = state.scheduler_progress();
+    tokio::time::timeout(
+        WORKER_START_DEADLINE,
+        done.wait_for(|finished| *finished >= sent),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    started.elapsed()
+}
+
+// Mesure (REQ-AGENT-005) : coût d'un tour sans candidat admissible. Les durées sont imprimées
+// pour la remise ; les assertions ne bornent que la bonne exécution, jamais un seuil de performance.
+#[tokio::test]
+async fn measure_cost_of_an_automatic_turn() {
+    use std::io::Write;
+
+    fn median(samples: &mut [Duration]) -> Duration {
+        samples.sort();
+        samples.get(samples.len() / 2).copied().unwrap()
+    }
+    let executable = std::env::current_exe().unwrap();
+
+    // Tour sans affectation en file : lectures seules, aucune transaction du writer.
+    let route = route().await;
+    assert!(route.daemon.select_packaged_worker(executable.clone()));
+    let mut empty = Vec::new();
+    for _ in 0..20 {
+        empty.push(timed_turn(&route.daemon).await);
+    }
+    drop(route.client);
+    route
+        .daemon
+        .shutdown_graceful("measure empty turn")
+        .await
+        .unwrap();
+
+    // Tour avec une affectation en file non admissible (politique révoquée) : une observation
+    // d'éligibilité, puis la conclusion du writer, transaction sans admission.
+    let mut route = route_with_role(true).await;
+    let (_, invocation) = queue_zero_call_assignment(&mut route).await;
+    wait_for_assignment_observation(&route.daemon, invocation).await;
+    revoke_assignment_policy(&mut route).await;
+    assert!(route.daemon.select_packaged_worker(executable));
+    let mut one = Vec::new();
+    for _ in 0..20 {
+        one.push(timed_turn(&route.daemon).await);
+    }
+    assert_eq!(read_start(&route.daemon, invocation).await.state, "queued");
+    // Terme dominant d'une file de N affectations sans attestation : 50 puis 500 observations.
+    let store = Arc::clone(&route.daemon.test_runtime_state().store);
+    let observations = tokio::task::spawn_blocking(move || {
+        [50_usize, 500].map(|count| {
+            let started = Instant::now();
+            for _ in 0..count {
+                assert!(
+                    store
+                        .observe_invocation_admission_eligibility(invocation)
+                        .unwrap()
+                        .is_none()
+                );
+            }
+            started.elapsed()
+        })
+    })
+    .await
+    .unwrap();
+    drop(route.client);
+    route
+        .daemon
+        .shutdown_graceful("measure one candidate turn")
+        .await
+        .unwrap();
+
+    let empty_median = median(&mut empty);
+    let one_median = median(&mut one);
+    let [fifty, five_hundred] = observations;
+    let _ = writeln!(
+        std::io::stdout().lock(),
+        "MESURE tour_sans_candidat min={:?} mediane={empty_median:?} | tour_1_non_admissible min={:?} mediane={one_median:?} | observations_50={fifty:?} observations_500={five_hundred:?}",
+        empty.first().unwrap(),
+        one.first().unwrap()
+    );
 }

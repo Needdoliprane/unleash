@@ -25,7 +25,7 @@ use unleash_protocol::{
     AdminProof, ClientKind, EventCausationKind, EventEnvelope, HelloRequest, HelloResponse,
     MAX_FRAME_BYTES, ProtocolVersion, Sensitivity, from_json_str_strict,
 };
-use unleash_store::{StoreConfig, StoreError, UnleashStore, WriteCriticality};
+use unleash_store::{StoreConfig, UnleashStore, WriteCriticality};
 
 use crate::auth::AdministrativeAuthVerifier;
 use crate::config::DaemonConfig;
@@ -137,20 +137,29 @@ pub struct DaemonHandle {
 }
 
 impl DaemonRuntimeState {
+    /// Observe l'éligibilité d'une affectation mise en file, puis réveille le tour
+    /// automatique dès que son attestation est publiée ([`crate::scheduler_wakeup`]).
+    ///
+    /// L'inscription de l'observation précède tout appel asynchrone : elle est déjà
+    /// en cours quand le daemon publie la mise en file de cette affectation, et le tour
+    /// que réveille cette publication laisse l'invocation à son observateur.
     pub(crate) fn start_invocation_eligibility_observation(
-        &self,
+        self: &Arc<Self>,
         invocation: InvocationId,
         mutation_permit: Arc<OwnedSemaphorePermit>,
-    ) -> Option<tokio::task::JoinHandle<Result<Option<uuid::Uuid>, StoreError>>> {
+    ) {
         if self.current_mode() != DaemonMode::Ready {
-            return None;
+            return;
         }
-        let activity = self
+        let Some(activity) = self
             .broker_activity
-            .admit_assignment_observation(invocation)?;
+            .admit_assignment_observation(invocation)
+        else {
+            return;
+        };
         let observation_store = Arc::clone(&self.store);
         let drain_started = self.subscribe_drain_started();
-        Some(tokio::task::spawn_blocking(move || {
+        let observation = tokio::task::spawn_blocking(move || {
             let _activity = activity;
             let _mutation_permit = mutation_permit;
             // Release the Store before the activity guard wakes the shutdown coordinator.
@@ -167,7 +176,20 @@ impl DaemonRuntimeState {
                 );
             }
             observation
-        }))
+        });
+        let state = Arc::clone(self);
+        drop(tokio::spawn(async move {
+            let observation = observation.await;
+            if let Ok(Ok(Some(_))) = observation {
+                state.wake_scheduler();
+            } else if let Err(error) = observation {
+                tracing::warn!(
+                    %error,
+                    %invocation,
+                    "Observation d'éligibilité interrompue"
+                );
+            }
+        }));
     }
 }
 
@@ -366,6 +388,84 @@ impl DaemonHandle {
                 runtime.subscribe_drain_started(),
             )
             .await
+    }
+
+    /// Sélectionne le worker d'invocation empaqueté de cette incarnation.
+    ///
+    /// La bibliothèque n'en choisit aucun : le runtime hôte qui embarque le
+    /// daemon le désigne en Rust, sans chemin piloté par l'IPC ou
+    /// l'environnement. Tant qu'aucun worker n'est sélectionné, le daemon
+    /// n'engage aucune admission automatique. La sélection réveille le tour
+    /// automatique : une file en attente est reprise sans nouvelle commande.
+    /// Un worker absent ou non exécutable est journalisé à la sélection : le daemon
+    /// reste sans exécuteur, ce qui se distingue d'un ordonnanceur oisif.
+    ///
+    /// Retourne `false` si le daemon est déjà arrêté.
+    pub fn select_packaged_worker(&self, executable: PathBuf) -> bool {
+        let Some(runtime) = self.runtime.upgrade() else {
+            return false;
+        };
+        if !crate::scheduler_wakeup::launchable(&executable) {
+            tracing::warn!(
+                worker = %executable.display(),
+                "Worker d'invocation empaqueté absent ou non exécutable ; aucune admission automatique ne sera engagée"
+            );
+        }
+        runtime
+            .invocation_workers
+            .wakeup()
+            .select_packaged_worker(executable);
+        runtime.wake_scheduler();
+        true
+    }
+
+    /// Termine le checkpoint d'un exécuteur actif et publie l'événement engagé.
+    ///
+    /// Port interne en processus du contrôleur d'un exécuteur. Le writer n'agit qu'avec
+    /// les preuves de neutralisation déjà persistées : il rend la place, termine la
+    /// tentative et journalise le checkpoint dans la même transaction. Le daemon publie
+    /// ensuite l'événement par son circuit commun : cette publication réveille le tour
+    /// automatique, qui attribue la place rendue au candidat suivant.
+    ///
+    /// # Errors
+    ///
+    /// Refuse un daemon qui ferme ses travaux, un checkpoint sans preuve et une
+    /// réservation qui n'est plus active.
+    ///
+    /// Port d'essai réservé au raccord M3 (libération d'une place par le vrai
+    /// binaire) : aucun appelant produit à ce jour, seuls des témoins internes l'exercent.
+    /// Il n'est compilé que par les témoins, pour ne pas être du code mort en production.
+    #[cfg(test)]
+    pub(crate) async fn complete_execution_checkpoint(
+        &self,
+        reservation: unleash_domain::ReservationId,
+        reason: unleash_domain::WaitReason,
+    ) -> Result<unleash_protocol::EventCursor, unleash_store::StoreError> {
+        use unleash_store::StoreError;
+
+        let runtime = self
+            .runtime
+            .upgrade()
+            .ok_or_else(|| StoreError::StorageBusy("daemon arrêté".to_owned()))?;
+        let activity = runtime.broker_activity.admit().ok_or_else(|| {
+            StoreError::StorageBusy("travaux du daemon fermés pour l'arrêt".to_owned())
+        })?;
+        let store = Arc::clone(&runtime.store);
+        let cursor = tokio::task::spawn_blocking(move || {
+            let _activity = activity;
+            store.complete_execution_checkpoint(reservation, reason)
+        })
+        .await
+        .map_err(|_| StoreError::StorageBusy("fin de checkpoint interrompue".to_owned()))??;
+        publish_committed_events_ordered(
+            &runtime,
+            cursor.stream_id,
+            cursor.sequence.as_u64(),
+            1,
+            &[],
+        )
+        .await;
+        Ok(cursor)
     }
 
     /// Déclenche un arrêt contrôlé et attend le rapport final de drainage.

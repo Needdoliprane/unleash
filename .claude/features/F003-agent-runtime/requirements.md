@@ -12,5 +12,6 @@
 | REQ-AGENT-008 | Définition workflow et bindings engagés restent stables ; nouvelle définition au run suivant quiescent, liaison tardive explicite permise seulement pour slot déclaré vierge avant activation dans son plafond. | AC-F003-008 | T-F003-008 | EV-F003-008 |
 | REQ-AGENT-009 | L'admission et les actions modèle réservent atomiquement capacité/coût aux comptes applicables ; inconnues et quotas restent visibles. | AC-F003-009 | T-F003-009 | EV-F003-009 |
 | REQ-AGENT-010 | Compactions et manifestes de contexte sont versionnés, inspectables et protégés des écritures concurrentes ; aucune chaîne de pensée privée n'est requise. | AC-F003-010 | T-F003-010 | EV-F003-010 |
+| REQ-AGENT-011 | Le daemon déclenche lui-même le tour d'ordonnancement à l'attestation d'une affectation, au passage en `ready` et à toute publication d'un événement engagé ; le binaire `unleashd` sélectionne son worker voisin, refusé avant toute admission s'il est absent ou inutilisable ; un réveil n'est jamais une autorisation. | AC-F003-011 | T-F003-011 | EV-F003-011 |
 
 Le plafond porte sur les invocations contrôlées localement. Après rupture réseau, le serveur peut encore calculer ; cette incertitude reste un état d'action et de coût, sans autoriser une répétition aveugle. Les processus auxiliaires ont des limites séparées, pas des appels modèles autonomes.

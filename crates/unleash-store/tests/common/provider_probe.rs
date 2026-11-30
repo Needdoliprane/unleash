@@ -17,7 +17,7 @@ use uuid::Uuid;
 #[path = "../support/provider_probe_generation_fixture.rs"]
 pub(crate) mod generation;
 
-pub(super) const PROBE_NUMBERS: [u128; 2] = [5, 6];
+pub(crate) const PROBE_NUMBERS: [u128; 2] = [5, 6];
 const PROFILE: Uuid = Uuid::from_u128(0xf012_ad01);
 const PRINCIPAL: &str = "admission-probe-user";
 const ACTOR: &str = "user:admission-probe";
@@ -105,7 +105,7 @@ pub(super) fn seed_admission_probes(store: &UnleashStore, project: ProjectId) {
 }
 
 /// Re-attributes the same placement to the current scheduling inputs.
-pub(super) fn refresh_admission_probe(store: &UnleashStore, probe: ProviderProbeId) {
+pub(crate) fn refresh_admission_probe(store: &UnleashStore, probe: ProviderProbeId) {
     let record = store.inspect_provider_probe(probe).unwrap().unwrap();
     let context = &record.context;
     let prep = &context.preparation;
