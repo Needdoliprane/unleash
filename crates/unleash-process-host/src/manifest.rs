@@ -151,7 +151,7 @@ pub enum ResourceKind {
 #[serde(deny_unknown_fields)]
 pub struct HostManifest {
     /// Version de schéma du manifeste : la version courante du protocole privé
-    /// ([`crate::FencingGate::PROTOCOL_VERSION`]).
+    /// ([`crate::FencingGate::PROTOCOL_VERSION`]) ; toute autre version est refusée à la lecture.
     pub schema_version: u32,
     /// Identifiant du host.
     pub host_id: HostId,
@@ -261,8 +261,29 @@ impl HostManifest {
                 reason: format!("manifeste host absent : '{}'", path.display()),
             }
         })?;
-        decode_contract("manifeste host", raw.as_bytes())
+        let manifest: Self = decode_contract("manifeste host", raw.as_bytes())?;
+        require_protocol_version("manifeste host", manifest.schema_version)?;
+        Ok(manifest)
     }
+}
+
+/// Contrôle la version du protocole privé d'un document reçu, avant tout effet.
+///
+/// # Errors
+/// Retourne [`ProcessHostError::ContractViolation`] si `found` n'est pas la version courante
+/// ([`crate::FencingGate::PROTOCOL_VERSION`]) : l'émetteur appartient à une autre révision.
+pub(crate) fn require_protocol_version(
+    artifact: &'static str,
+    found: u32,
+) -> Result<(), ProcessHostError> {
+    let current = crate::FencingGate::PROTOCOL_VERSION;
+    if found == current {
+        return Ok(());
+    }
+    Err(ProcessHostError::ContractViolation {
+        artifact,
+        detail: format!("version du protocole privé {found}, attendue {current}"),
+    })
 }
 
 /// Décode un document reçu sous la forme exacte du contrat courant (`REQ-TERM-002`, `REQ-TERM-003`).
@@ -392,7 +413,8 @@ pub fn effective_environment_digest_v1(
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HostBootstrapSpec {
-    /// Version du protocole privé portée par ce bootstrap ([`crate::FencingGate::PROTOCOL_VERSION`]).
+    /// Version du protocole privé portée par ce bootstrap
+    /// ([`crate::FencingGate::PROTOCOL_VERSION`]) ; toute autre version est refusée au décodage.
     pub protocol_version: u32,
     /// Mode d'environnement qualifié du lancement ; toujours explicite, jamais déduit de l'absence.
     pub environment_mode: EnvironmentMode,
@@ -457,9 +479,12 @@ impl HostBootstrapSpec {
     ///
     /// # Errors
     /// Retourne [`ProcessHostError::ContractViolation`] si un champ du contrat courant est absent
-    /// ou inattendu, ou [`ProcessHostError::Json`] si le document est illisible.
+    /// ou inattendu, si le bootstrap porte une autre version du protocole privé, ou
+    /// [`ProcessHostError::Json`] si le document est illisible.
     pub fn decode(raw: &[u8]) -> Result<Self, ProcessHostError> {
-        decode_contract("bootstrap", raw)
+        let spec: Self = decode_contract("bootstrap", raw)?;
+        require_protocol_version("bootstrap", spec.protocol_version)?;
+        Ok(spec)
     }
 
     /// Calcule le digest RFC 8785 + SHA-256 de la commande et des clés d'environnement.

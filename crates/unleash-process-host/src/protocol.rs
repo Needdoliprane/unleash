@@ -202,7 +202,7 @@ pub enum HostResponse {
     /// Accusé du handshake authentifié et état courant après fencing/rotation.
     HandshakeAck {
         /// Version du protocole privé portée par cet accord
-        /// ([`crate::FencingGate::PROTOCOL_VERSION`]).
+        /// ([`crate::FencingGate::PROTOCOL_VERSION`]) ; toute autre version est refusée.
         protocol_version: u32,
         /// Empreinte de l'environnement effectif explicite, vérifiée avant le lancement.
         /// Toujours présente : son absence est un refus du contrat courant.
