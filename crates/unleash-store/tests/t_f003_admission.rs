@@ -1985,3 +1985,438 @@ fn t_f003_008_engaged_workflow_and_bindings_immutable_with_late_slot_under_ceili
     );
     assert_successor_run_migration_boundary(&fixture, &caller, project, scope_hash);
 }
+
+fn mark_unit_running(store: &UnleashStore, commit: &AdmissionCommit) -> Revision {
+    let unit_id = commit.unit.id().to_string();
+    let unit = commit.unit;
+    let attempt_id = commit.attempt_id.map(|id| id.to_string());
+    store
+        .execute_in_writer_tx(WriteCriticality::Critical, move |tx, _| {
+            let (table, key) = match unit {
+                AdmissionUnit::Invocation(_) => ("invocations", "invocation_id"),
+                AdmissionUnit::Replay(_) => ("replay_workers", "replay_worker_id"),
+                AdmissionUnit::Probe(_) => ("provider_probes", "probe_id"),
+            };
+            tx.execute(
+                &format!("UPDATE {table} SET state='running',revision=revision+1 WHERE {key}=?1"),
+                [&unit_id],
+            )?;
+            if let Some(attempt) = attempt_id {
+                tx.execute(
+                    "UPDATE invocation_attempts SET state='running' WHERE attempt_id=?1",
+                    [attempt],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    commit.revision.next()
+}
+
+fn prepare_checkpoint_observation(
+    store: &UnleashStore,
+    commit: &AdmissionCommit,
+    running_revision: Revision,
+    object: Sha256Digest,
+) -> ExecutionCheckpointObservation {
+    let daemon = store.daemon_state().unwrap();
+    let observation = ExecutionCheckpointObservation {
+        reservation_id: commit.reservation_id,
+        unit: commit.unit,
+        unit_revision: running_revision,
+        lease_id: commit.lease.lease_id,
+        authority_generation: daemon.authority_generation,
+        daemon_epoch: daemon.daemon_epoch,
+        fence: commit.lease.fence,
+        boot_identity: daemon.boot_identity,
+        checkpoint_published: next_evidence(),
+        local_model_quiescent: next_evidence(),
+        continuation_neutralized: next_evidence(),
+        resources_disposed: next_evidence(),
+    };
+    let proofs = [
+        ("checkpoint-published", observation.checkpoint_published),
+        ("local-model-quiescent", observation.local_model_quiescent),
+        (
+            "continuation-neutralized",
+            observation.continuation_neutralized,
+        ),
+        ("resources-disposed", observation.resources_disposed),
+    ];
+    let insert = observation.clone();
+    store
+        .execute_in_writer_tx(WriteCriticality::Critical, move |tx, now| {
+            for (role, id) in proofs {
+                tx.execute(
+                    "INSERT INTO evidence
+                      (evidence_id,kind,snapshot_ref,object_hash,producer_id,observed_at_ms,
+                       schema_version,availability)
+                     VALUES(?1,'observation',?2,?3,'admission-bench',?4,1,'available')",
+                    rusqlite::params![
+                        id.to_string(),
+                        insert.evidence_binding(role),
+                        object.to_string(),
+                        now.as_i64(),
+                    ],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    observation
+}
+
+fn checkpoint_and_release_unit(
+    store: &UnleashStore,
+    commit: &AdmissionCommit,
+    object: Sha256Digest,
+    reason: WaitReason,
+) -> ExecutionCheckpointObservation {
+    let running_rev = mark_unit_running(store, commit);
+    let observation = prepare_checkpoint_observation(store, commit, running_rev, object);
+    store
+        .record_execution_checkpoint(observation.clone())
+        .unwrap();
+    store
+        .complete_execution_checkpoint(commit.reservation_id, reason)
+        .unwrap();
+    observation
+}
+
+fn assert_event_prefix_occupation_bounds(store: &UnleashStore, expected_max: i64) {
+    let events: Vec<String> = store
+        .read_snapshot(|conn, _| {
+            let mut stmt = conn.prepare(
+                "SELECT event_type FROM events
+                  WHERE event_type IN (
+                      'InvocationAdmitted', 'ReplayWorkerAdmitted', 'ProviderProbeAdmitted',
+                      'InvocationCheckpointed', 'ReplayWorkerCheckpointed',
+                      'ProviderProbeCheckpointed'
+                  )
+                  ORDER BY sequence ASC",
+            )?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .unwrap();
+    let mut occ = 0_i64;
+    let mut max_occ = 0_i64;
+    for kind in events {
+        if kind.ends_with("Admitted") {
+            occ += 1;
+        } else {
+            occ -= 1;
+        }
+        assert!(occ >= 0, "occupation must never go negative");
+        assert!(occ <= 50, "occupation prefix {occ} exceeded hard ceiling 50");
+        max_occ = max_occ.max(occ);
+    }
+    assert_eq!(max_occ, expected_max);
+}
+
+fn assert_frozen_during_drain(store: &UnleashStore, object: Sha256Digest, candidate: u128) {
+    observe(store, object);
+    let snap = store.execution_admission_snapshot(POOL).unwrap();
+    assert!(matches!(
+        store.commit_execution_admission(POOL, snap.token, |_| Ok(proposal(unit(candidate)))),
+        Err(StoreError::CapacityBlocked(_))
+    ));
+    let state = store.execution_pool_state(POOL).unwrap();
+    assert!(state.admissions_frozen && state.draining_to_limit);
+    assert_eq!(state.effective_limit, 50);
+}
+
+fn admit_control(store: &UnleashStore, object: Sha256Digest, n: u128) -> AdmissionCommit {
+    observe(store, object);
+    let snapshot = store.execution_admission_snapshot(POOL).unwrap();
+    let burst = snapshot.consecutive_controls.saturating_add(1);
+    let decision = AdmissionDecision::Admit {
+        unit: unit(n),
+        deficit_deltas: BTreeMap::from([(
+            Some(unleash_domain::ProjectId::from_uuid(OTHER_PROJECT)),
+            0,
+        )]),
+        consecutive_controls: burst,
+        budgets: vec![],
+    };
+    match store
+        .commit_execution_admission(POOL, snapshot.token, move |_| Ok(decision))
+        .unwrap()
+    {
+        AdmissionOutcome::Admitted(commit) => *commit,
+        other @ AdmissionOutcome::Unchanged => panic!("expected control admission: {other:?}"),
+    }
+}
+
+// T-F003-003 / AC-F003-003 / REQ-AGENT-003 — Charge mixte 5 -> 50, 51e refusée, baisse 50 -> 5
+// avec gel des admissions pendant tout le drainage, bascule atomique à 5 et borne respectée sur
+// chaque préfixe durable.
+#[test]
+fn t_f003_003_mixed_load_five_to_fifty_and_drain_fifty_to_five_enforces_prefix_limit() {
+    let dir = local_test_dir("f003-003-drain-50-to-5").unwrap();
+    let store = UnleashStore::open(StoreConfig::new(dir.path())).unwrap();
+    let object = seed(&store, false);
+    let daemon = store.daemon_state().unwrap();
+    store
+        .execute_in_writer_tx(WriteCriticality::Critical, move |tx, now| {
+            for number in 10..55 {
+                seed_invocation(tx, number, PROJECT, false, object, &daemon, now)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    // 1) Charge mixte à C=5 (invocations + replay workers + probe), 6e refusée.
+    let mut active = Vec::new();
+    for number in [1_u128, 2, 3, 4, 5] {
+        active.push(admit(&store, object, number));
+    }
+    observe(&store, object);
+    let snap = store.execution_admission_snapshot(POOL).unwrap();
+    assert!(matches!(
+        store.commit_execution_admission(POOL, snap.token, |_| Ok(proposal(unit(6)))),
+        Err(StoreError::CapacityBlocked(_))
+    ));
+
+    // 2) Hausse à C=50, occupation mixte complète, 51e refusée.
+    store
+        .configure_execution_pool(ExecutionPoolParams {
+            requested_limit: 50,
+            ..ExecutionPoolParams::default()
+        })
+        .unwrap();
+    for number in [6_u128, 8, 9].into_iter().chain(10..52) {
+        active.push(admit(&store, object, number));
+    }
+    assert_eq!(active.len(), 50);
+    assert_eq!(store.execution_pool_state(POOL).unwrap().current_occupation, 50);
+    observe(&store, object);
+    let snap = store.execution_admission_snapshot(POOL).unwrap();
+    assert!(matches!(
+        store.commit_execution_admission(POOL, snap.token, |_| Ok(proposal(unit(52)))),
+        Err(StoreError::CapacityBlocked(_))
+    ));
+
+    // 3) Baisse 50 -> 5 : draining_to_limit + gel des nouvelles admissions jusqu'à occupation <= 5.
+    let draining = store
+        .configure_execution_pool(ExecutionPoolParams {
+            requested_limit: 5,
+            ..ExecutionPoolParams::default()
+        })
+        .unwrap();
+    assert_eq!(
+        (
+            draining.requested_limit,
+            draining.effective_limit,
+            draining.admissions_frozen,
+            draining.draining_to_limit,
+        ),
+        (5, 50, true, true)
+    );
+    for idx in 0..45 {
+        if matches!(idx, 0 | 10 | 25 | 44) {
+            assert_frozen_during_drain(&store, object, 52);
+        }
+        let seat = active.pop().unwrap();
+        checkpoint_and_release_unit(&store, &seat, object, WaitReason::WaitingChildren);
+    }
+
+    // 4) Bascule atomique dès que l'occupation atteint 5 : effective_limit=5 et levée du gel.
+    let flipped = store.execution_pool_state(POOL).unwrap();
+    assert_eq!(
+        (
+            flipped.current_occupation,
+            flipped.requested_limit,
+            flipped.effective_limit,
+            flipped.admissions_frozen,
+            flipped.draining_to_limit,
+        ),
+        (5, 5, 5, false, false)
+    );
+    let fifth = active.pop().unwrap();
+    checkpoint_and_release_unit(&store, &fifth, object, WaitReason::WaitingChildren);
+    assert_eq!(admit(&store, object, 52).unit, unit(52));
+    assert_eq!(store.execution_pool_state(POOL).unwrap().current_occupation, 5);
+    observe(&store, object);
+    let snap = store.execution_admission_snapshot(POOL).unwrap();
+    assert!(matches!(
+        store.commit_execution_admission(POOL, snap.token, |_| Ok(proposal(unit(53)))),
+        Err(StoreError::CapacityBlocked(_))
+    ));
+    assert_event_prefix_occupation_bounds(&store, 50);
+}
+
+fn attach_inflight_local_model_call(
+    store: &UnleashStore,
+    commit: &AdmissionCommit,
+    invocation_number: u128,
+    object: Sha256Digest,
+) -> (unleash_domain::ActionId, Uuid) {
+    let action_id = unleash_domain::ActionId::from_u128(0x9001);
+    let call_id = Uuid::from_u128(0x9002);
+    let trigger_event = Uuid::from_u128(4000 + invocation_number);
+    let inv_id = commit.unit.id().to_string();
+    let attempt_id = commit.attempt_id.unwrap().to_string();
+    let lineage = store.active_authority_generation().unwrap().to_string();
+    let hash = object.to_string();
+    store
+        .execute_in_writer_tx(WriteCriticality::Critical, move |tx, now| {
+            tx.execute(
+                "INSERT INTO actions(
+                    action_id, origin_kind, invocation_id, attempt_id, action_type,
+                    payload_hash, policy_revision, authority_generation, daemon_epoch, fence,
+                    state, reconcile_strategy, revision, created_at_ms, updated_at_ms
+                 ) VALUES(
+                    ?1, 'invocation', ?2, ?3, 'local_model_call',
+                    ?4, 0, ?5, 1, 1, 'in_flight', 'observe_then_decide', 1, ?6, ?6
+                 )",
+                rusqlite::params![
+                    action_id.to_string(),
+                    inv_id,
+                    attempt_id,
+                    hash,
+                    lineage,
+                    now.as_i64(),
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO model_calls(
+                    model_call_id, action_id, owner_kind, invocation_id,
+                    trigger_event_id, state, revision
+                 ) VALUES(?1, ?2, 'invocation', ?3, ?4, 'in_flight', 1)",
+                rusqlite::params![
+                    call_id.to_string(),
+                    action_id.to_string(),
+                    inv_id,
+                    trigger_event.to_string(),
+                ],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    (action_id, call_id)
+}
+
+// T-F003-004 / AC-F003-004 / REQ-AGENT-004 — Progression sous attente circulaire après checkpoint
+// sûr (parent `waiting_children` + worker `waiting_owner`), tandis qu'un worker tenant un appel
+// modèle local en vol conserve sa place jusqu'à quiescence.
+#[test]
+fn t_f003_004_circular_wait_releases_only_after_safe_checkpoint_and_inflight_model_keeps_slot() {
+    let dir = local_test_dir("f003-004-circular-wait").unwrap();
+    let store = UnleashStore::open(StoreConfig::new(dir.path())).unwrap();
+    let object = seed(&store, true);
+
+    let parent_seat = admit(&store, object, 1);
+    let worker_seat = admit(&store, object, 2);
+    let model_seat = admit(&store, object, 8);
+    let _replay_a = admit(&store, object, 3);
+    let _replay_b = admit(&store, object, 4);
+    assert_eq!(store.execution_pool_state(POOL).unwrap().current_occupation, 5);
+
+    // Contre-épreuve : appel modèle local en vol -> checkpoint et libération refusés.
+    let model_running_rev = mark_unit_running(&store, &model_seat);
+    let model_obs = prepare_checkpoint_observation(&store, &model_seat, model_running_rev, object);
+    let (action_id, call_id) = attach_inflight_local_model_call(&store, &model_seat, 8, object);
+    assert!(matches!(
+        store.record_execution_checkpoint(model_obs.clone()),
+        Err(StoreError::CapacityBlocked(_))
+    ));
+    assert_eq!(store.execution_pool_state(POOL).unwrap().current_occupation, 5);
+
+    // Libération du parent (`waiting_children`) et du worker (`waiting_owner`) après checkpoint sûr.
+    let old_parent_obs =
+        checkpoint_and_release_unit(&store, &parent_seat, object, WaitReason::WaitingChildren);
+    checkpoint_and_release_unit(&store, &worker_seat, object, WaitReason::WaitingOwner);
+    assert_eq!(store.execution_pool_state(POOL).unwrap().current_occupation, 3);
+
+    // Le contrôle urgent (unit 7) et l'enfant en file (unit 9) progressent sans deadlock.
+    let control = admit_control(&store, object, 7);
+    let child = admit(&store, object, 9);
+    assert_eq!(control.unit, unit(7));
+    assert_eq!(child.unit, unit(9));
+    assert_eq!(store.execution_pool_state(POOL).unwrap().current_occupation, 5);
+
+    // Fin de l'appel modèle local : la place peut désormais être libérée proprement.
+    store
+        .execute_in_writer_tx(WriteCriticality::Critical, move |tx, _| {
+            tx.execute(
+                "UPDATE actions SET state = 'observed_success' WHERE action_id = ?1",
+                [action_id.to_string()],
+            )?;
+            tx.execute(
+                "UPDATE model_calls SET state = 'completed' WHERE model_call_id = ?1",
+                [call_id.to_string()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    store.record_execution_checkpoint(model_obs).unwrap();
+    store
+        .complete_execution_checkpoint(model_seat.reservation_id, WaitReason::WaitingOwner)
+        .unwrap();
+    assert_eq!(store.execution_pool_state(POOL).unwrap().current_occupation, 4);
+
+    // Reprise du parent : nouvelle tentative, nouvelle réservation, fence strictement plus haute.
+    store
+        .requeue_checkpointed_execution(unit(1), parent_seat.revision.next().next())
+        .unwrap();
+    let resumed = admit(&store, object, 1);
+    assert_ne!(resumed.reservation_id, parent_seat.reservation_id);
+    assert_ne!(resumed.attempt_id, parent_seat.attempt_id);
+    assert!(resumed.lease.fence > parent_seat.lease.fence);
+    assert!(matches!(
+        store.record_execution_checkpoint(old_parent_obs),
+        Err(StoreError::StaleFence { .. })
+    ));
+}
+
+// T-F003-004 / AC-F003-004 / REQ-AGENT-004 — Un redémarrage conserve intégralement l'occupation
+// durable (`held` + `reconciling`) et refuse toute libération nue, réadmission non neutralisée
+// ou checkpoint d'époque obsolète.
+#[test]
+fn t_f003_004_restart_preserves_durable_occupation_until_neutralized_checkpoint() {
+    let dir = local_test_dir("f003-004-restart-durable-counts").unwrap();
+    let store = UnleashStore::open(StoreConfig::new(dir.path())).unwrap();
+    let object = seed(&store, false);
+    let mut seats = Vec::new();
+    for number in [1_u128, 2, 3, 4, 5] {
+        seats.push(admit(&store, object, number));
+    }
+    let seat_one = seats.first().unwrap().clone();
+    let seat_two = seats.get(1).unwrap().clone();
+    let running_rev = mark_unit_running(&store, &seat_one);
+    let old_epoch_obs = prepare_checkpoint_observation(&store, &seat_one, running_rev, object);
+    let reconciling_res = seat_two.reservation_id.to_string();
+    store
+        .execute_in_writer_tx(WriteCriticality::Critical, move |tx, _| {
+            tx.execute(
+                "UPDATE capacity_reservations SET state = 'reconciling' WHERE reservation_id = ?1",
+                [reconciling_res],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let reopened = store.restart_same_lineage().unwrap();
+    assert_eq!(reopened.execution_pool_state(POOL).unwrap().current_occupation, 5);
+    observe(&reopened, object);
+    let snap = reopened.execution_admission_snapshot(POOL).unwrap();
+    assert!(matches!(
+        reopened.commit_execution_admission(POOL, snap.token, |_| Ok(proposal(unit(6)))),
+        Err(StoreError::CapacityBlocked(_))
+    ));
+    assert!(reopened.release_capacity_reservation(seat_one.reservation_id).is_err());
+    assert!(reopened.release_capacity_reservation(seat_two.reservation_id).is_err());
+    assert!(
+        reopened
+            .requeue_checkpointed_execution(unit(1), running_rev)
+            .is_err()
+    );
+    assert!(matches!(
+        reopened.record_execution_checkpoint(old_epoch_obs),
+        Err(StoreError::StaleFence { .. })
+    ));
+    assert_eq!(reopened.execution_pool_state(POOL).unwrap().current_occupation, 5);
+}
