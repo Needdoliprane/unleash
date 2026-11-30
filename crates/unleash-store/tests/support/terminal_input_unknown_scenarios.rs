@@ -440,3 +440,109 @@ fn t_f011_005_qualified_transferred_control_admits_one_new_input_permit() {
         (0, qualified.lease_expires_at.as_i64())
     );
 }
+
+// REQ-TERM-003 : un refus certain (`ObservedFailure`) sans preuve OS n'est admis pour une saisie
+// que si son permis à usage unique n'est pas consommé.
+fn input_refusal(
+    store: &UnleashStore,
+    record: &TerminalInputRecord,
+    dispatch_id: DispatchId,
+) -> BrokerPhaseRequest {
+    let first = input_authorizing(record);
+    let BrokerPhase::Authorizing { intent } = &first.phase else {
+        unreachable!()
+    };
+    let snapshot = store
+        .inspect_broker_action(record.context.action_id)
+        .unwrap()
+        .unwrap();
+    BrokerPhaseRequest {
+        expected_revision: snapshot.revision,
+        phase: BrokerPhase::Observation {
+            action_id: intent.action_id,
+            intent_digest: intent.intent_digest,
+            receipt: BrokerActionReceipt {
+                action_id: intent.action_id,
+                evaluation_id: first.evaluation.evaluation_id,
+                dispatch_id,
+                decision_ref: "synthetic-sqlite-input-allow".into(),
+                state: ActionState::ObservedFailure,
+                output_digest: None,
+                enforcement_refs: vec![],
+                remote_audit_ref: None,
+                remote_audit_unavailable: false,
+                observed_at_ms: store.config().clock.now_ms(),
+            },
+            observation_revision: Revision::new(1),
+            cause: BrokerObservationCause::Execution,
+            reason: None,
+        },
+        ..first.clone()
+    }
+}
+
+fn inspected_input(store: &UnleashStore, record: &TerminalInputRecord) -> TerminalInputRecord {
+    store
+        .inspect_terminal_input_request(&record.context.actor_id, record.context.command_id)
+        .unwrap()
+        .value
+        .unwrap()
+}
+
+#[test]
+fn t_f011_003_certain_input_refusal_requires_an_unconsumed_permit() {
+    const CONSUMED_PERMIT: &str = "terminal certain refusal requires an unconsumed permit";
+    // Permis intact : admis, l'intention n'est pas modifiée.
+    {
+        let (store, record, _directory) = prepared_input();
+        let dispatch = input_dispatch(&store, &record);
+        store
+            .commit_broker_phase(input_refusal(&store, &record, dispatch))
+            .unwrap();
+        let after = inspected_input(&store, &record);
+        assert!(
+            after.state == TerminalInputState::Prepared,
+            "le refus certain ne consomme pas le permis"
+        );
+        assert!(after.dispatch_id.is_none());
+        assert_eq!(
+            after.broker_action_state,
+            Some(ActionState::ObservedFailure)
+        );
+    }
+    // Permis consommé : refusé, rien n'est affirmé à la place de l'intention mutée.
+    {
+        let (store, record, _directory) = prepared_input();
+        let dispatch = input_dispatch(&store, &record);
+        store
+            .resolve_terminal_input(resolution(&record, dispatch))
+            .unwrap();
+        let consumed = inspected_input(&store, &record);
+        assert!(
+            consumed.state == TerminalInputState::WriteResolved,
+            "précondition : le permis est consommé"
+        );
+        let action = store
+            .inspect_broker_action(record.context.action_id)
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(
+                store.commit_broker_phase(input_refusal(&store, &record, dispatch)),
+                Err(StoreError::InvalidArgument { message, .. }) if message == CONSUMED_PERMIT
+            ),
+            "un refus certain n'est jamais admis pour un permis consommé"
+        );
+        let after = inspected_input(&store, &record);
+        assert!(after.state == consumed.state && after.dispatch_id == consumed.dispatch_id);
+        assert_eq!(after.broker_action_state, consumed.broker_action_state);
+        assert_eq!(
+            store
+                .inspect_broker_action(record.context.action_id)
+                .unwrap()
+                .unwrap(),
+            action,
+            "l'action reste en cours : l'issue n'est pas affirmée"
+        );
+    }
+}
