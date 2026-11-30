@@ -854,7 +854,7 @@ fn try_wait_spawned_host(
     else {
         return Ok(None);
     };
-    children.swap_remove(index);
+    let _ = children.swap_remove(index).wait();
     Ok(Some(status))
 }
 
