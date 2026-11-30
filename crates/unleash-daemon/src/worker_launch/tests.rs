@@ -235,34 +235,9 @@ fn t_f005_001_delivers_pinned_task_after_activation() {
         "entry_skill_pin_digest".into(),
         json!(canonical_sha256(entry_skill.get("pin").unwrap()).unwrap()),
     );
-    assert_eq!(replies, vec![ready.clone(), activated]);
+    assert_eq!(replies, vec![ready, activated]);
     assert_skill_confirmation(&replies, expectation);
-
-    let (without_permit, replies) = run_fixture_worker(&bootstrap, &[]);
-    assert!(without_permit.is_ok());
-    assert_eq!(replies, vec![ready.clone()]);
-
-    let mut other = binding.clone();
-    other.attempt_id = AttemptId::from_u128(0xf005_0101);
-    assert_ne!(other.attempt_id, binding.attempt_id);
-    let (refused, replies) = run_fixture_worker(
-        &bootstrap,
-        &task_permit(version, &other, &work, &entry_skill),
-    );
-    assert!(matches!(refused, Err(WorkerChannelError::Permit)));
-    assert_eq!(replies, vec![ready.clone()]);
-
-    let mut unrecognized_work = work.clone();
-    unrecognized_work
-        .as_object_mut()
-        .unwrap()
-        .insert("latest_version".into(), json!(true));
-    let (invalid, replies) = run_fixture_worker(
-        &bootstrap,
-        &task_permit(version, &binding, &unrecognized_work, &entry_skill),
-    );
-    assert!(matches!(invalid, Err(WorkerChannelError::Message)));
-    assert_eq!(replies, vec![ready]);
+    assert_task_permit_refusals(version, &bootstrap, &binding, &work, &entry_skill);
     assert_eq!(read_attempt_state(store, &binding), before);
     assert!(
         store
@@ -271,6 +246,37 @@ fn t_f005_001_delivers_pinned_task_after_activation() {
             .is_none()
     );
     fixture.store.shutdown().unwrap();
+}
+
+fn assert_task_permit_refusals(
+    version: &str,
+    bootstrap: &[u8],
+    binding: &WorkerBinding,
+    work: &Value,
+    entry_skill: &Value,
+) {
+    let ready = worker_reply(version, "ready", binding);
+    let (without_permit, replies) = run_fixture_worker(bootstrap, &[]);
+    assert!(without_permit.is_ok());
+    assert_eq!(replies, vec![ready.clone()]);
+
+    let mut other = binding.clone();
+    other.attempt_id = AttemptId::from_u128(0xf005_0101);
+    assert_ne!(other.attempt_id, binding.attempt_id);
+    let wrong_permit = task_permit(version, &other, work, entry_skill);
+    let (refused, replies) = run_fixture_worker(bootstrap, &wrong_permit);
+    assert!(matches!(refused, Err(WorkerChannelError::Permit)));
+    assert_eq!(replies, vec![ready.clone()]);
+
+    let mut bad_work = work.clone();
+    bad_work
+        .as_object_mut()
+        .unwrap()
+        .insert("latest_version".into(), json!(true));
+    let invalid_permit = task_permit(version, binding, &bad_work, entry_skill);
+    let (invalid, replies) = run_fixture_worker(bootstrap, &invalid_permit);
+    assert!(matches!(invalid, Err(WorkerChannelError::Message)));
+    assert_eq!(replies, vec![ready]);
 }
 
 #[test]
@@ -1309,13 +1315,12 @@ fn configure_skill_task_profile(
             budget_reservations: vec![],
         })
         .unwrap();
-    let profile = fixture
+    fixture
         .store
         .resolve_provider_profile_snapshot(profile_id, 1)
         .unwrap()
         .value
-        .unwrap();
-    profile
+        .unwrap()
 }
 
 /// Admet l'affectation publiée sur l'inventaire attesté de ses effets (REQ-AGENT-005).
