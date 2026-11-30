@@ -141,10 +141,12 @@ impl FixtureAuthority {
     async fn acquire(config: &DaemonConfig) -> Result<Self, DaemonError> {
         let data = config.data_root.clone();
         let rendezvous = config.rendezvous_dir.clone();
+        // Même résolution du rendez-vous canonique que le démarrage ordinaire (REQ-CORE-001).
+        let runtime_root = config.runtime_root.clone();
         let controller = Arc::clone(&config.executor_controller);
         tokio::task::spawn_blocking(move || {
             let (_, data_root, directory, lock) =
-                resolve_paths_and_acquire_lock_blocking(data, rendezvous)?;
+                resolve_paths_and_acquire_lock_blocking(data, rendezvous, runtime_root)?;
             let lock = lock?;
             if let Some((active_data_root, active_hosts)) =
                 controller.active_hosts_for_other_root(&directory, &data_root)?
