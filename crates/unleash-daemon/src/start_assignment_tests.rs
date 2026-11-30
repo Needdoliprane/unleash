@@ -165,14 +165,22 @@ async fn route() -> Route {
 }
 
 async fn route_with_role(local_check: bool) -> Route {
+    route_with_role_and_cutpoints(local_check, None).await
+}
+
+async fn route_with_role_and_cutpoints(
+    local_check: bool,
+    cutpoints: Option<Arc<dyn unleash_store::CutpointObserver>>,
+) -> Route {
     let data = unleash_testkit::local_test_dir("f003-bundle-data").unwrap();
     let rendezvous = unleash_testkit::local_test_dir("f003-bundle-rdv").unwrap();
     std::fs::set_permissions(rendezvous.path(), PermissionsExt::from_mode(0o700)).unwrap();
-    let config = DaemonConfig {
+    let mut config = DaemonConfig {
         data_root: Some(data.path().to_owned()),
         rendezvous_dir: Some(rendezvous.path().to_owned()),
         ..DaemonConfig::default()
     };
+    config.store_overrides.cutpoints = cutpoints;
     let seed_dir = data.path().to_owned();
     let (mut create, caller) = tokio::task::spawn_blocking(move || seed(&seed_dir, local_check))
         .await
@@ -2578,4 +2586,267 @@ async fn measure_cost_of_an_automatic_turn() {
         empty.first().unwrap(),
         one.first().unwrap()
     );
+}
+
+#[derive(Default)]
+struct CoalescedObservationFault {
+    /// 0 = désarmé, 1 = attend le commit `AssignTask`, 2 = piège le 1er pin d'observation, 3 = fait.
+    phase: std::sync::atomic::AtomicU8,
+    observation_prep_hits: std::sync::atomic::AtomicUsize,
+    gate: std::sync::Mutex<(bool, bool)>,
+    cv: std::sync::Condvar,
+}
+
+impl CoalescedObservationFault {
+    fn arm_after_next_commit(&self) {
+        self.phase.store(1, std::sync::atomic::Ordering::Release);
+    }
+
+    fn wait_entered(&self) {
+        let guard = self
+            .gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (guard, timeout) = self
+            .cv
+            .wait_timeout_while(guard, Duration::from_secs(5), |state| !state.0)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(
+            !timeout.timed_out() && guard.0,
+            "first observation attempt never reached C10aAfterPrepPin"
+        );
+    }
+
+    fn release(&self) {
+        let mut guard = self
+            .gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.1 = true;
+        drop(guard);
+        self.cv.notify_all();
+    }
+
+    fn observation_prep_hits(&self) -> usize {
+        self.observation_prep_hits
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+impl unleash_store::CutpointObserver for CoalescedObservationFault {
+    fn hit(&self, cutpoint: unleash_store::StoreCutpoint) -> Result<(), StoreError> {
+        use std::sync::atomic::Ordering;
+        use unleash_store::StoreCutpoint;
+
+        match cutpoint {
+            StoreCutpoint::C2AfterCommandCommit => {
+                let _ = self
+                    .phase
+                    .compare_exchange(1, 2, Ordering::AcqRel, Ordering::Acquire);
+                Ok(())
+            }
+            StoreCutpoint::C10aAfterPrepPin => {
+                if self.phase.load(Ordering::Acquire) >= 2 {
+                    self.observation_prep_hits.fetch_add(1, Ordering::AcqRel);
+                }
+                if self
+                    .phase
+                    .compare_exchange(2, 3, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    let mut guard = self
+                        .gate
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard.0 = true;
+                    self.cv.notify_all();
+                    let (_guard, timeout) = self
+                        .cv
+                        .wait_timeout_while(guard, Duration::from_secs(5), |state| !state.1)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    assert!(
+                        !timeout.timed_out(),
+                        "coalesced observation barrier was not released in time"
+                    );
+                    return Err(StoreError::StorageBusy(
+                        "simulated transient busy during coalesced observation".to_owned(),
+                    ));
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+#[derive(Default)]
+struct OneShotPrepPinBusy {
+    /// 0 = désarmé, 1 = échoue une fois sur `C10aAfterPrepPin`, 2 = échec consommé.
+    state: std::sync::atomic::AtomicU8,
+    prep_hits: std::sync::atomic::AtomicUsize,
+}
+
+impl OneShotPrepPinBusy {
+    fn arm(&self) {
+        self.state.store(1, std::sync::atomic::Ordering::Release);
+    }
+
+    fn prep_hits(&self) -> usize {
+        self.prep_hits.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+impl unleash_store::CutpointObserver for OneShotPrepPinBusy {
+    fn hit(&self, cutpoint: unleash_store::StoreCutpoint) -> Result<(), StoreError> {
+        use std::sync::atomic::Ordering;
+        use unleash_store::StoreCutpoint;
+
+        if cutpoint == StoreCutpoint::C10aAfterPrepPin && self.state.load(Ordering::Acquire) >= 1 {
+            self.prep_hits.fetch_add(1, Ordering::AcqRel);
+            if self
+                .state
+                .compare_exchange(1, 2, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return Err(StoreError::StorageBusy(
+                    "simulated transient scheduler observation busy".to_owned(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+// T-F003-005 / AC-F003-005 / REQ-AGENT-005 — Un rejeu coalescé d'affectation pendant un échec
+// transitoire de l'observateur réarme automatiquement une nouvelle observation au lieu de laisser
+// l'invocation silencieusement bloquée sans attestation.
+#[tokio::test]
+async fn t_f003_005_coalesced_assignment_observation_retries_after_transient_failure() {
+    let fault = Arc::new(CoalescedObservationFault::default());
+    let mut route = route_with_role_and_cutpoints(
+        true,
+        Some(Arc::clone(&fault) as Arc<dyn unleash_store::CutpointObserver>),
+    )
+    .await;
+    configure_assignment_policy(
+        &mut route,
+        Some(json!({
+            "max_llm_calls": 0,
+            "max_output_tokens": 0,
+            "max_cost_microusd": 0,
+            "max_duration_seconds": 60
+        })),
+    )
+    .await;
+    fault.arm_after_next_commit();
+    let receipt = route.client.send_command(&route.assign).await.unwrap();
+    assert_eq!(receipt.state, ReceiptState::Accepted);
+    let invocation: InvocationId = receipt
+        .result_ref
+        .as_deref()
+        .unwrap()
+        .strip_prefix("invocation:")
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    // L'essai initial est figé dans l'observation ; un rejeu coalescé arrive pendant la garde.
+    let wait_fault = Arc::clone(&fault);
+    blocking(move || wait_fault.wait_entered()).await;
+    assert!(
+        route
+            .daemon
+            .test_runtime_state()
+            .broker_activity
+            .assignment_observation_pending(invocation),
+        "first observation must still own the assignment slot before coalesced replay"
+    );
+    let replay = route.client.send_command(&route.assign).await.unwrap();
+    assert_eq!(replay.state, ReceiptState::Accepted);
+    assert_eq!(replay.result_ref, receipt.result_ref);
+
+    // Erreur transitoire au relâchement : la reprise coalescée publie l'attestation sans aide.
+    fault.release();
+    let snapshot = wait_for_assignment_observation(&route.daemon, invocation).await;
+    assert!(
+        fault.observation_prep_hits() >= 2,
+        "coalesced transient failure must trigger at least one automatic retry"
+    );
+    assert!(!assignment_evidence(&snapshot, invocation).is_nil());
+    drop(route.client);
+    route
+        .daemon
+        .shutdown_graceful("finish coalesced observation retry fixture")
+        .await
+        .unwrap();
+}
+
+// T-F003-005 / AC-F003-005 / REQ-AGENT-005 — Après redémarrage du daemon puis interruption de la
+// boucle de réveil, la boucle redémarre proprement et ré-observe malgré un échec transitoire.
+#[tokio::test]
+async fn t_f003_005_scheduler_loop_restarts_cleanly_after_interruption_and_transient_error() {
+    let mut route = route_with_role(true).await;
+    let (pending, invocation) = pending_assignment(&mut route).await;
+    drop(route.client);
+    route
+        .daemon
+        .shutdown_graceful("restart before scheduler interruption fixture")
+        .await
+        .unwrap();
+    drop(route.daemon);
+
+    let fault = Arc::new(OneShotPrepPinBusy::default());
+    let mut config = route.config.clone();
+    config.store_overrides.cutpoints =
+        Some(Arc::clone(&fault) as Arc<dyn unleash_store::CutpointObserver>);
+    let DaemonStartOutcome::Started(daemon) = UnleashDaemon::start(config).await.unwrap() else {
+        panic!("restarted authority must start");
+    };
+    daemon.wait_ready().await.unwrap();
+    assert!(daemon.daemon_epoch().as_u64() > pending.epoch);
+
+    // Le pool est plein afin que le tour automatique ne tente jamais de lancer `current_exe`.
+    let store = Arc::clone(&daemon.test_runtime_state().store);
+    blocking(move || {
+        let _ = occupy(&store);
+    })
+    .await;
+
+    let directory = unleash_testkit::local_test_dir("f003-restart-unusable-worker").unwrap();
+    let unusable = directory.path().join("unleash-agent-worker");
+    std::fs::write(&unusable, b"not executable").unwrap();
+    std::fs::set_permissions(&unusable, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(daemon.select_packaged_worker(unusable));
+    settle_scheduler(&daemon, async {}).await;
+
+    let state = daemon.test_runtime_state();
+    assert!(state.scheduler_loop_active());
+    assert!(state.interrupt_scheduler_loop());
+    tokio::task::yield_now().await;
+    assert!(!state.scheduler_loop_active());
+
+    // Panne transitoire unique au redémarrage de la boucle : le réarmement borné ré-observe seul.
+    fault.arm();
+    let executable = std::env::current_exe().unwrap();
+    assert!(daemon.select_packaged_worker(executable));
+    let observed = wait_for_assignment_observation(&daemon, invocation).await;
+    settle_scheduler(&daemon, async {}).await;
+    assert!(state.scheduler_loop_active());
+    assert!(
+        fault.prep_hits() >= 2,
+        "restarted scheduler loop must automatically retry after transient observation failure"
+    );
+    assert_ne!(assignment_evidence(&observed, invocation), pending.evidence);
+    assert_eq!(observed.daemon_epoch, daemon.daemon_epoch());
+    let (sent, done) = state.scheduler_progress();
+    assert_eq!(*done.borrow(), sent);
+    drop((done, state));
+    let waiting = read_start(&daemon, invocation).await;
+    assert_eq!(waiting.state, "queued");
+    assert!(waiting.attempts.is_empty());
+    assert_eq!(counts(&daemon).await.0, 5);
+    daemon
+        .shutdown_graceful("finish restarted scheduler loop fixture")
+        .await
+        .unwrap();
 }
