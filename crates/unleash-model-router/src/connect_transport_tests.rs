@@ -884,13 +884,24 @@ async fn t_f012_015_owned_connect_waits_for_accept_before_tls() -> TestResult {
         },
     )
     .await?;
-    assert!(matches!(
+    // Exact issue for a failure message: closed product enums only.
+    let report = format!(
+        "connect execution: receipt={:?} observation={:?}; broker dispatches={}; observer attempts={}",
         execution.receipt,
-        Err(ActionBrokerError::OutcomeUnknown { .. })
-    ));
-    assert_eq!(broker.dispatches.load(Ordering::SeqCst), 1);
-    assert_eq!(observer.attempted.load(Ordering::SeqCst), 0);
-    assert!(execution.observation?.is_none());
+        execution.observation.as_ref().map(|_| ()),
+        broker.dispatches.load(Ordering::SeqCst),
+        observer.attempted.load(Ordering::SeqCst)
+    );
+    assert!(
+        matches!(
+            execution.receipt,
+            Err(ActionBrokerError::OutcomeUnknown { .. })
+        ),
+        "{report}"
+    );
+    assert_eq!(broker.dispatches.load(Ordering::SeqCst), 1, "{report}");
+    assert_eq!(observer.attempted.load(Ordering::SeqCst), 0, "{report}");
+    assert!(execution.observation?.is_none(), "{report}");
     let (mut client, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept()).await??;
     let bytes = tokio::time::timeout(Duration::from_secs(2), client.read(&mut [0_u8; 1])).await??;
     assert_eq!(
@@ -933,13 +944,36 @@ async fn t_f012_015_owned_connect_accepts_verified_tls_peer() -> TestResult {
         },
     )
     .await?;
-    assert_eq!(execution.receipt?.state, ActionState::ObservedSuccess);
-    assert!(execution.observation?.is_some());
-    assert_eq!(broker.dispatches.load(Ordering::SeqCst), 1);
+    // Exact issue for a failure message: closed product enums only.
+    let report = format!(
+        "connect execution: receipt={:?} observation={:?}; broker dispatches={}",
+        execution.receipt,
+        execution.observation,
+        broker.dispatches.load(Ordering::SeqCst)
+    );
+    assert!(
+        execution
+            .receipt
+            .as_ref()
+            .is_ok_and(|receipt| receipt.state == ActionState::ObservedSuccess),
+        "{report}"
+    );
+    assert!(
+        execution.observation.as_ref().is_ok_and(Option::is_some),
+        "{report}"
+    );
+    assert_eq!(broker.dispatches.load(Ordering::SeqCst), 1, "{report}");
     let captured = worker.await?.map_err(|error| error.to_string())?;
-    assert!(captured.tls);
-    assert_eq!(captured.server_name.as_deref(), Some("localhost"));
-    assert!(captured.bytes.is_empty() && !captured.extra_connection);
+    assert!(captured.tls, "{report}");
+    assert_eq!(
+        captured.server_name.as_deref(),
+        Some("localhost"),
+        "{report}"
+    );
+    assert!(
+        captured.bytes.is_empty() && !captured.extra_connection,
+        "{report}"
+    );
     Ok(())
 }
 

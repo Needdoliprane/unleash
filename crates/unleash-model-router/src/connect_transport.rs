@@ -227,7 +227,7 @@ impl FrozenConnectRequest {
             if peer != owned.endpoint {
                 return Err(ConnectError::DestinationRejected);
             }
-            Some(owned_loopback_socket::listener(owned.process.clone(), peer).await?)
+            Some(owned_loopback_socket::listener(owned.process.clone(), peer, deadline).await?)
         } else {
             None
         };

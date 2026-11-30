@@ -114,7 +114,11 @@ propre.
 L’exécuteur observe le listener avant l’unique connexion. Il vérifie
 ensuite le FD client et le socket accepté de l’autre côté avant TLS ou
 HTTP. En attendant `accept`, il réessaie l’observation sur le même FD
-dans le délai d’origine. Les écarts d’identité, de listener ou de
+dans le délai d’origine. Une lecture native sans résultat, parce que la
+table de descripteurs du processus attendu a bougé pendant la lecture,
+relance la même observation sur ce FD ou sur le listener, dans le même
+délai et sans nouvelle connexion ; elle ne vaut jamais preuve de
+propriété. Les écarts d’identité, de listener ou de
 descripteur et la fin du délai ferment la connexion. Un échec après
 dispatch reste à réconcilier. Le rapprochement du service avec le profil
 durable appartient au daemon qui détient le lancement. La qualification
