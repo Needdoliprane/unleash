@@ -793,10 +793,27 @@ fn spawn_registered_host(
         .parent()
         .ok_or("daemon executable has no directory")?
         .join("unleash-process-host");
-    let child = state
+    let mut child = state
         .terminal_host_launcher
         .spawn(&executable, &bootstrap)?;
-    let host_identity = unleash_platform::inspect_process_identity(child.id())?;
+    let host_identity = match unleash_platform::inspect_process_identity(child.id()) {
+        Ok(identity) => identity,
+        Err(error) => {
+            if let Ok(Some(status)) = child.try_wait() {
+                let first_line =
+                    crate::terminal_host_launcher::read_host_stderr_first_line(&spec.runtime_dir);
+                tracing::warn!(
+                    host_id = %c.host_id,
+                    pid = child.id(),
+                    status = %status,
+                    diagnostic = first_line.as_deref().unwrap_or(""),
+                    "unleash-process-host exited before identity inspection"
+                );
+                return Err(host_early_exit_error(status, first_line.as_deref()));
+            }
+            return Err(error.into());
+        }
+    };
     {
         let mut children = state
             .terminal_children
@@ -820,7 +837,39 @@ fn spawn_registered_host(
     Ok(host_identity)
 }
 
+fn try_wait_spawned_host(
+    state: &DaemonRuntimeState,
+    pid: u32,
+) -> Result<Option<std::process::ExitStatus>, TerminalError> {
+    let mut children = state
+        .terminal_children
+        .lock()
+        .map_err(|_| "terminal child registry poisoned")?;
+    let Some(index) = children.iter().position(|child| child.id() == pid) else {
+        return Ok(None);
+    };
+    let Some(status) = children
+        .get_mut(index)
+        .and_then(|child| child.try_wait().ok().flatten())
+    else {
+        return Ok(None);
+    };
+    children.swap_remove(index);
+    Ok(Some(status))
+}
+
+fn host_early_exit_error(
+    status: std::process::ExitStatus,
+    diagnostic: Option<&str>,
+) -> TerminalError {
+    match diagnostic {
+        Some(line) => format!("unleash-process-host exited before ready ({status}): {line}").into(),
+        None => format!("unleash-process-host exited before ready ({status})").into(),
+    }
+}
+
 fn connect_spawned_host(
+    state: &DaemonRuntimeState,
     record: &unleash_store::TerminalAllocationRecord,
     launch: &HostLaunch,
     expected_host: &unleash_platform::OsProcessIdentity,
@@ -841,10 +890,25 @@ fn connect_spawned_host(
             c.resource_fence,
         ) {
             Ok(client) => break client,
-            Err(_) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(10));
+            Err(error) => {
+                if let Some(status) = try_wait_spawned_host(state, expected_host.pid)? {
+                    let first_line =
+                        crate::terminal_host_launcher::read_host_stderr_first_line(runtime);
+                    tracing::warn!(
+                        host_id = %c.host_id,
+                        pid = expected_host.pid,
+                        status = %status,
+                        diagnostic = first_line.as_deref().unwrap_or(""),
+                        "unleash-process-host exited before control socket became ready"
+                    );
+                    return Err(host_early_exit_error(status, first_line.as_deref()));
+                }
+                if std::time::Instant::now() < deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                } else {
+                    return Err(error.into());
+                }
             }
-            Err(error) => return Err(error.into()),
         }
     };
     client.verify_owned_peer(expected_host)?;
@@ -910,7 +974,7 @@ fn observe_spawned_host(
     let runtime = &launch.spec.runtime_dir;
     let secret = &launch.secret;
     let expected = launch.expected;
-    let mut client = connect_spawned_host(record, launch, expected_host)?;
+    let mut client = connect_spawned_host(state, record, launch, expected_host)?;
     let os_identity = acknowledge_spawned_host(state, record, launch, &mut client)?;
     client.verify_owned_peer(expected_host)?;
     let header = client.make_header(
