@@ -2265,3 +2265,80 @@ de plus. Ces mesures portent sur l’espace du banc Docker.
   rafraîchit l'index par contenu, régénère les projections de
   traçabilité et refuse un worktree non propre ou un manifeste différent
   après le commit.
+
+- **Quatrième publication sur `dev`** (01:37 UTC, 30 novembre) :
+  `dev@f1bff3f5` → `dev@a9521428` par fast-forward, poussée sans force,
+  SHA relu sur `origin`. Apporte `goal/g0003-m2@3dae4291` (port REQ-
+  SEC-007 / REQ-TERM-003, fusion `eaeb05fb`), le manifeste et les sommes
+  de contrôle régénérés (`fb14d9da`) et le journal.
+- **Gates sur le SHA de code publié** (`3dae4291`, banc commun, un
+  invité) : renderer ×5 = 0 ; formatage = 0 ; Clippy du workspace = 0 ;
+  campagne 973 réussites, 0 échec, 28 ignorés sur 161 sorties ; rustdoc
+  = 0 ; étape « fixture » : 17 tests exécutés, 0 échec ; `cargo deny
+  check` = 0. L'écart entre ce SHA et le SHA publié ne porte que sur des
+  fichiers déjà publiés au n° 3 (outillage `tools/design-package/`,
+  `AGENTS.md`, `CONTRIBUTING.md`, un attribut `cfg` Linux, une
+  description de crate, un commentaire).
+  `.claude/evidence/g0003-m2/secfix-port-20261129/gates-root/`.
+- **CI hébergée — rouge en deux tentatives** : exécution `46336024513`
+  sur `dev@a9521428` ; statut=completed conclusion=failure
+  créé=2026-11-30T01:37:53Z terminé=2026-11-30T01:58:07Z ; jobs en
+  succès : 4 sur 5 — . Étapes en échec : étape en échec : Run cargo test
+  --workspace --all-features (failure). Tentative 1 (01:44 UTC) et
+  tentative 2 (01:56 UTC, `gh run rerun --failed`, autre machine, même
+  image `macos-26-arm64`) : même échec — `inventory_transport_tests::t_f
+  012_015_owned_inventory_gets_only_from_verified_peer`,
+  `crates/unleash-model-router/src/inventory_transport_tests.rs:1332:5`,
+  `assertion failed: execution.observation.is_some()`, `104 passed; 1
+  failed`. `.claude/evidence/g0000-v1/integration-20261129/publish/ci-
+  46336024513.txt` ; journaux macOS des deux tentatives :
+  `ci-46336024513-macos-attempt{1,2}.log`. `dev` porte donc un SHA dont
+  la CI n'est pas verte : la publication n° 5 a pour premier objet de la
+  rétablir.
+- **Lecture de l'échec** (constats, cause non établie) : le test est
+  sous `cfg(target_os = "macos")` — il ne tourne jamais dans le banc
+  Docker (Linux), seulement sur le runner macOS de la CI. Il est `ok`
+  aux exécutions n° 1, 2 et 3 sur la même image. Le binaire de test ne
+  dépend, côté workspace, que d'`unleash-action-broker`, `unleash-
+  domain`, `unleash-platform` et `unleash-protocol` : aucune de ces
+  crates n'a changé entre `f1bff3f5` et `a9521428`. La cause est donc
+  environnementale ou temporelle, pas une régression du port. Tranche de
+  diagnostic ouverte : `task/g0003-m2/f012-015-macos-intermittence`
+  (diagnostic écrit, messages d'échec explicites, correctif par
+  construction ; un défaut produit de `unleash-platform` dans la
+  vérification du pair propriétaire est une piste). Preuve finale
+  attendue : une série d'exécutions vertes du job macOS.
+- **Sauvegarde GitHub** : sept références nouvelles ou avancées poussées
+  sans force et atomiquement à 01:58 UTC (jalon M2, réveil F003,
+  placement distant, F012-C, intermittence macOS, réconciliation M3, no-
+  legacy, preuves M2) ; deux branches restructurées par leur auteur,
+  donc non fast-forwardables, sauvegardées sous `wip/dev-seed-
+  local-20261130` et `wip/no-legacy-store-local-20261130` ; sept
+  branches de sauvegarde intégralement contenues dans `origin/dev`
+  supprimées de `origin` (poussée atomique, journal
+  `lifecycle/20261130/delete-remote-integrated.log`) ; `main` distant
+  inchangé.
+  `.claude/evidence/g0000-v1/backup/20261129/push-20261130b.log`.
+- **Délégations depuis 01:10 UTC** (rôle, niveau visé par le routage ;
+  l'outil de sous-agents n'expose pas le choix du modèle, voir plus
+  haut) : reprise de l'auteur du réveil F003 (`strong`) : douze
+  conditions de revue ; `unleash dev seed` : deux revues indépendantes,
+  Standards et Spécification avec avocat du diable (`strong`) — «
+  intégrer sous conditions » toutes deux, huit conditions renvoyées à
+  l'auteur dont `--reset` sous un daemon en cours et daemon orphelin sur
+  `SIGTERM` ; retrait de l'héritage : remise des deux lots, deux revues
+  indépendantes lancées (`strong`) ; intermittence macOS `t_f012_015` :
+  tranche de diagnostic (`strong`) ; inventaire des sept branches
+  latérales à checkout face à `dev` (`fast`) ; preuves `EV-F003`,
+  `EV-F011`, `EV-F012` et ébauche du rapport de sortie M2 (`strong`) ;
+  chemin produit des deux dialectes cloud F012-C (`strong`). Rédacteurs
+  déjà en vol : réconciliation M3, placement distant approuvé.
+- **Décisions de ROOT** (01:10 – 02:25 UTC) : réveil F003 : les
+  conditions que les revues réservaient à la sortie du jalon sont
+  demandées dans la tranche (l'auteur disparaît après intégration) ;
+  `dev seed` : un jeu sans workflow ni run est accepté tant qu'aucune
+  opération publique ne publie de version de workflow (ligne ouverte :
+  premier lot qui touchera aux runs, après la réconciliation M3), jamais
+  d'écriture directe au Store ; ordre des prochaines tranches M2 :
+  F012-C (ouverte), F011-B, F012-S, F003-C, F003-O, F011-D, F003-B ; au
+  plus six rédacteurs simultanés sur le banc commun.
