@@ -18,6 +18,8 @@ pub mod anthropic;
 pub mod anthropic_transport;
 /// One-attempt loopback TCP/TLS component; no HTTP or provider qualification.
 pub mod connect_transport;
+/// Context v2 validation, anti-continuation guard, lineage enforcement, and serialization.
+pub mod context_v2;
 /// Internal, one-attempt passive Ollama inventory component; no product route.
 pub mod inventory_transport;
 /// Bounded decoder for the native Ollama Chat response stream.
@@ -33,6 +35,12 @@ pub mod probe_transport;
 pub mod provider_answer;
 /// One-attempt Responses executor for the action-broker port.
 pub mod transport;
+
+pub use context_v2::{
+    ContextManifest, ContextResolutionEnv, ContextV2Error, ContextValidationTarget,
+    ProviderRequestOptions, ValidatedExplicitContext, reconstruct_explicit_context,
+    validate_and_serialize_context_v2,
+};
 
 #[cfg(test)]
 mod anthropic_tests;
