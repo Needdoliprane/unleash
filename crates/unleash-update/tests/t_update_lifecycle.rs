@@ -633,11 +633,7 @@ fn t_q16_006_static_no_daemon_or_sqlite_dependencies() {
         if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('[') {
             continue;
         }
-        let key = trimmed
-            .split(&['=', '.'][..])
-            .next()
-            .map(str::trim)
-            .unwrap_or("");
+        let key = trimmed.split(&['=', '.'][..]).next().map_or("", str::trim);
         assert!(
             !forbidden.contains(&key),
             "forbidden dependency '{key}' found in {}",
