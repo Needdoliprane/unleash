@@ -95,6 +95,17 @@ struct ScriptedRefusal {
     error: IpcError,
 }
 
+impl Script {
+    fn take_receipt_connection_fault(&mut self) -> Option<NextReceiptInspection> {
+        match self.next_receipt_inspection {
+            Some(NextReceiptInspection::DropConnection | NextReceiptInspection::Hang) => {
+                self.next_receipt_inspection.take()
+            }
+            Some(NextReceiptInspection::RestoreLineage) | None => None,
+        }
+    }
+}
+
 impl ScriptedRefusal {
     fn concerns(&self, command_type: &str) -> bool {
         self.command_type
@@ -504,16 +515,7 @@ async fn handle_connection(mut stream: UnixStream, shared: Arc<Shared>) -> std::
         }
         if let Ok(query) = from_json_str_strict::<QueryEnvelope>(&raw) {
             if query.query_type == "GetCommandReceipt" {
-                let scripted = {
-                    let mut state = lock(&shared.state);
-                    match state.script.next_receipt_inspection {
-                        Some(NextReceiptInspection::DropConnection)
-                        | Some(NextReceiptInspection::Hang) => {
-                            state.script.next_receipt_inspection.take()
-                        }
-                        Some(NextReceiptInspection::RestoreLineage) | None => None,
-                    }
-                };
+                let scripted = lock(&shared.state).script.take_receipt_connection_fault();
                 match scripted {
                     Some(NextReceiptInspection::DropConnection) => return Ok(()),
                     Some(NextReceiptInspection::Hang) => {
