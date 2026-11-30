@@ -60,6 +60,8 @@ const MAX_LINE: usize = 65_536;
 const MAX_EVENT: usize = 1_048_576;
 const MAX_TOOLS: usize = 64;
 const MAX_ARGUMENTS: usize = 262_144;
+// Same bound as the requested model. An oversized reported identity is rejected, never truncated.
+const MAX_REPORTED_MODEL: usize = 256;
 
 /// A framing or closed-dialect error. None authorizes a retry or action.
 #[derive(Debug, Error, PartialEq, Eq)]

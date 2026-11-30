@@ -4,7 +4,10 @@
 //!
 //! <https://developers.openai.com/api/reference/resources/responses/streaming-events>
 
-use crate::{Assembler, MAX_EVENT, MAX_TOOLS, ModelOutcome, SseDecoder, StreamError, ToolProposal};
+use crate::{
+    Assembler, MAX_EVENT, MAX_REPORTED_MODEL, MAX_TOOLS, ModelOutcome, SseDecoder, StreamError,
+    ToolProposal,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -203,7 +206,7 @@ struct Response {
     #[serde(rename = "max_output_tokens")]
     _max_output_tokens: Option<u64>,
     #[serde(rename = "model")]
-    _model: Option<String>,
+    model: Option<String>,
     #[serde(rename = "parallel_tool_calls")]
     _parallel_tool_calls: Option<bool>,
     #[serde(rename = "previous_response_id")]
@@ -401,6 +404,7 @@ pub struct OpenAiStream {
     tools: Assembler,
     items: BTreeMap<u32, State>,
     response_id: Option<String>,
+    reported_model: Option<String>,
     next: u64,
     started: bool,
     terminal: bool,
@@ -419,12 +423,22 @@ impl OpenAiStream {
             tools: Assembler::new(contracts)?,
             items: BTreeMap::new(),
             response_id: None,
+            reported_model: None,
             next: 0,
             started: false,
             terminal: false,
             pending: None,
             failed: false,
         })
+    }
+
+    /// Model named by the provider's response objects, once one named it.
+    ///
+    /// It is the reported identity, kept as it came (REQ-MODEL-017). Comparing it with the
+    /// requested model is the caller's decision: an alias may resolve to another name.
+    #[must_use]
+    pub fn reported_model(&self) -> Option<&str> {
+        self.reported_model.as_deref()
     }
 
     /// Consume bytes. Results remain private until `finish` confirms EOF.
@@ -492,6 +506,7 @@ impl OpenAiStream {
                     return Err(StreamError::InvalidEvent);
                 }
                 Self::basic_response(&response)?;
+                self.note_model(&response)?;
                 self.response_id = Some(response.id);
             }
             Event::InProgress { response, .. } => {
@@ -617,8 +632,26 @@ impl OpenAiStream {
         }
         Ok(())
     }
-    fn check_response(&self, response: &Response, status: &str) -> Result<(), StreamError> {
+    // REQ-MODEL-017: the response objects of one answer name one model. A second, different
+    // name is an inconsistent answer, rejected before any result; it is never averaged or chosen.
+    fn note_model(&mut self, response: &Response) -> Result<(), StreamError> {
+        if let Some(model) = &response.model {
+            if model.is_empty()
+                || model.len() > MAX_REPORTED_MODEL
+                || self
+                    .reported_model
+                    .as_ref()
+                    .is_some_and(|known| known != model)
+            {
+                return Err(StreamError::InvalidEvent);
+            }
+            self.reported_model = Some(model.clone());
+        }
+        Ok(())
+    }
+    fn check_response(&mut self, response: &Response, status: &str) -> Result<(), StreamError> {
         Self::basic_response(response)?;
+        self.note_model(response)?;
         if self.response_id.as_deref() != Some(response.id.as_str()) || response.status != status {
             return Err(StreamError::InvalidEvent);
         }

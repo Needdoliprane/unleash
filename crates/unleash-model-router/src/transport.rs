@@ -24,7 +24,9 @@ use unleash_protocol::canonical_sha256;
 use zeroize::Zeroizing;
 
 use crate::openai::{OpenAiOutcome, OpenAiStream, OpenAiUsage};
-use crate::provider_answer::{ModelDivergence, RefusedByProvider};
+use crate::provider_answer::{
+    ModelDivergence, ProviderAnswer, RefusedByProvider, classify_provider_answer,
+};
 
 const MAX_INPUT: usize = 65_536;
 pub(crate) const MAX_RESPONSE: usize = 1_048_576;
@@ -191,12 +193,26 @@ pub struct RateLimited {
 struct ResultHandle {
     staged: Arc<Mutex<Option<Staged>>>,
     rate_limit: Arc<Mutex<Option<RateLimited>>>,
+    refusal: Arc<Mutex<Option<RefusedByProvider>>>,
+    divergence: Arc<Mutex<Option<ModelDivergence>>>,
 }
 impl ResultHandle {
     fn rate_limited(&self) -> Result<Option<RateLimited>, TransportError> {
         self.rate_limit
             .lock()
             .map(|value| *value)
+            .map_err(|_| TransportError::StagingUnavailable)
+    }
+    fn refusal(&self) -> Result<Option<RefusedByProvider>, TransportError> {
+        self.refusal
+            .lock()
+            .map(|value| *value)
+            .map_err(|_| TransportError::StagingUnavailable)
+    }
+    fn divergence(&self) -> Result<Option<ModelDivergence>, TransportError> {
+        self.divergence
+            .lock()
+            .map(|value| value.clone())
             .map_err(|_| TransportError::StagingUnavailable)
     }
     fn take(&self, receipt: &ActionReceipt) -> Result<Option<OpenAiOutcome>, TransportError> {
@@ -225,6 +241,8 @@ struct ModelExecutor {
     clock: Arc<dyn ClockPort>,
     staged: Arc<Mutex<Option<Staged>>>,
     rate_limit: Arc<Mutex<Option<RateLimited>>>,
+    refusal: Arc<Mutex<Option<RefusedByProvider>>>,
+    divergence: Arc<Mutex<Option<ModelDivergence>>>,
     consumed: AtomicBool,
     #[cfg(test)]
     fixture_ca: Option<reqwest::Certificate>,
@@ -324,6 +342,8 @@ async fn execute_inner(
         )
         .await;
     let rate_limited = handle.rate_limited();
+    let refusal = handle.refusal();
+    let divergence = handle.divergence();
     let outcome = match &receipt {
         Ok(receipt) => handle.take(receipt),
         Err(_) => Ok(None),
@@ -332,10 +352,8 @@ async fn execute_inner(
         receipt,
         outcome,
         rate_limited,
-        // TÉMOIN ROUGE (T-F012-003, T-F012-012) : aucun refus certain ni modèle rapporté ne sont
-        // encore observés par cet exécuteur.
-        refusal: Ok(None),
-        divergence: Ok(None),
+        refusal,
+        divergence,
     })
 }
 
@@ -348,6 +366,8 @@ fn build_executor(
     let digest = request.payload_digest()?;
     let staged = Arc::new(Mutex::new(None));
     let rate_limit = Arc::new(Mutex::new(None));
+    let refusal = Arc::new(Mutex::new(None));
+    let divergence = Arc::new(Mutex::new(None));
     Ok((
         ModelExecutor {
             request,
@@ -356,11 +376,18 @@ fn build_executor(
             clock,
             staged: Arc::clone(&staged),
             rate_limit: Arc::clone(&rate_limit),
+            refusal: Arc::clone(&refusal),
+            divergence: Arc::clone(&divergence),
             consumed: AtomicBool::new(false),
             #[cfg(test)]
             fixture_ca,
         },
-        ResultHandle { staged, rate_limit },
+        ResultHandle {
+            staged,
+            rate_limit,
+            refusal,
+            divergence,
+        },
     ))
 }
 
@@ -493,7 +520,8 @@ impl ModelExecutor {
             request = request.header(reqwest::header::AUTHORIZATION, header);
         }
         let mut response = request.send().await.map_err(|_| unknown())?;
-        if response.status().as_u16() == 429 {
+        let status = response.status().as_u16();
+        if status == 429 {
             let retry_after = match response
                 .headers()
                 .get(reqwest::header::RETRY_AFTER)
@@ -514,6 +542,20 @@ impl ModelExecutor {
             return Err(ActionExecutionFailure::OutcomeUnknown {
                 dispatch_id,
                 reason: "provider_rate_limited_unmapped".into(),
+            });
+        }
+        if let ProviderAnswer::Refused { refusal, .. } = classify_provider_answer(status) {
+            // REQ-MODEL-012: the provider refused before generating. This is a certain failure
+            // without effect, not an unknown issue. No retry is decided here.
+            *self.refusal.lock().map_err(|_| unknown())? = Some(RefusedByProvider {
+                action_id: self.action,
+                dispatch_id,
+                status,
+                refusal,
+            });
+            return Err(ActionExecutionFailure::ConfirmedFailureNoEffect {
+                dispatch_id,
+                reason: refusal.reason().into(),
             });
         }
         if !response.status().is_success() {
@@ -559,6 +601,9 @@ impl ModelExecutor {
             .finish()
             .map_err(|_| unknown())?
             .ok_or_else(unknown)?;
+        // REQ-MODEL-017: keep the reported identity as it came; never infer one.
+        let divergence = ModelDivergence::between(&self.request.model, parser.reported_model());
+        *self.divergence.lock().map_err(|_| unknown())? = divergence;
         let digest = canonical_sha256(&output_value(&outcome)).map_err(|_| unknown())?;
         let mut stage = self.staged.lock().map_err(|_| unknown())?;
         if stage.is_some() {

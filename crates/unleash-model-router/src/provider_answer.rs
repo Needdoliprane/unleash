@@ -61,12 +61,27 @@ pub enum ProviderAnswer {
 /// decision (REQ-MODEL-007).
 #[must_use]
 pub const fn classify_provider_answer(status: u16) -> ProviderAnswer {
-    // TÉMOIN ROUGE (T-F012-012) : aucun refus certain n'est encore classé ; l'existant ne
-    // distingue que la réussite du statut.
-    if matches!(status, 200..=299) {
-        ProviderAnswer::Accepted
-    } else {
-        ProviderAnswer::Undecided
+    match status {
+        200..=299 => ProviderAnswer::Accepted,
+        401 => ProviderAnswer::Refused {
+            refusal: ProviderRefusal::AuthenticationRefused,
+            status,
+        },
+        403 => ProviderAnswer::Refused {
+            refusal: ProviderRefusal::AccessRefused,
+            status,
+        },
+        404 => ProviderAnswer::Refused {
+            refusal: ProviderRefusal::ModelUnavailable,
+            status,
+        },
+        400 | 413 | 415 | 422 => ProviderAnswer::Refused {
+            refusal: ProviderRefusal::RequestRejected,
+            status,
+        },
+        // Every other status leaves the issue unknown: an effect may be possible, and a bounded
+        // wait after a rate limit is a runtime decision.
+        _ => ProviderAnswer::Undecided,
     }
 }
 

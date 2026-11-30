@@ -21,7 +21,9 @@ use unleash_protocol::canonical_sha256;
 use zeroize::Zeroizing;
 
 use crate::anthropic::{AnthropicOutcome, AnthropicStream, AnthropicUsage};
-use crate::provider_answer::{ModelDivergence, RefusedByProvider};
+use crate::provider_answer::{
+    ModelDivergence, ProviderAnswer, RefusedByProvider, classify_provider_answer,
+};
 use crate::transport::{
     BrokerDispatch, ProfileRef, RateLimited, RetryAfter, TransportError, https_client_builder,
 };
@@ -140,6 +142,8 @@ struct Observations {
     staged: Option<Staged>,
     usage: Option<UsageObservation>,
     rate_limit: Option<RateLimited>,
+    refusal: Option<RefusedByProvider>,
+    divergence: Option<ModelDivergence>,
 }
 impl Observations {
     fn take(
@@ -235,10 +239,8 @@ async fn execute_inner(
         outcome,
         observed_usage: Ok(observations.usage.clone()),
         rate_limited: Ok(observations.rate_limit),
-        // TÉMOIN ROUGE (T-F012-003, T-F012-012) : aucun refus certain ni modèle rapporté ne sont
-        // encore observés par cet exécuteur.
-        refusal: Ok(None),
-        divergence: Ok(None),
+        refusal: Ok(observations.refusal),
+        divergence: Ok(observations.divergence.clone()),
     })
 }
 
@@ -356,7 +358,8 @@ impl MessagesExecutor {
             .send()
             .await
             .map_err(|_| unknown())?;
-        if response.status().as_u16() == 429 {
+        let status = response.status().as_u16();
+        if status == 429 {
             let retry_after = match response
                 .headers()
                 .get(reqwest::header::RETRY_AFTER)
@@ -375,6 +378,20 @@ impl MessagesExecutor {
             return Err(ActionExecutionFailure::OutcomeUnknown {
                 dispatch_id,
                 reason: "messages_provider_rate_limited_unmapped".into(),
+            });
+        }
+        if let ProviderAnswer::Refused { refusal, .. } = classify_provider_answer(status) {
+            // REQ-MODEL-012: the provider refused before generating. This is a certain failure
+            // without effect, not an unknown issue. No retry is decided here.
+            self.observations.lock().map_err(|_| unknown())?.refusal = Some(RefusedByProvider {
+                action_id: self.action,
+                dispatch_id,
+                status,
+                refusal,
+            });
+            return Err(ActionExecutionFailure::ConfirmedFailureNoEffect {
+                dispatch_id,
+                reason: refusal.reason().into(),
             });
         }
         if !response.status().is_success() {
@@ -429,11 +446,14 @@ impl MessagesExecutor {
             .finish()
             .map_err(|_| unknown())?
             .ok_or_else(unknown)?;
-        let digest = canonical_sha256(&output_value(&outcome)).map_err(|_| unknown())?;
-        let mut observations = self.observations.lock().map_err(|_| unknown())?;
+        // REQ-MODEL-017: keep the reported identity as it came; never infer one.
+        let divergence = ModelDivergence::between(&self.request.model, parser.reported_model());
+        let digest = canonical_sha256(&output_value(&outcome)).map_err(|_| unknown)?;
+        let mut observations = self.observations.lock().map_err(|_| unknown)?;
         if observations.staged.is_some() {
             return Err(unknown());
         }
+        observations.divergence = divergence;
         observations.staged = Some(Staged {
             action: self.action,
             evaluation: decision.evaluation_id,
