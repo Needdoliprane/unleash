@@ -165,11 +165,14 @@ impl RunBinding {
             ..
         } = self
         {
-            let entry = matches!(entry_skill_check, EntrySkillCheck::Immediate)
-                .then_some(entry_skill.as_ref());
+            let check_entry = matches!(entry_skill_check, EntrySkillCheck::Immediate);
+            let entry = check_entry.then_some(entry_skill.as_ref());
+            let non_entry_skills = skills
+                .iter()
+                .filter(|skill| check_entry || skill.id != entry_skill.id);
             for version in std::iter::once(role)
                 .chain(entry)
-                .chain(skills)
+                .chain(non_entry_skills)
                 .chain(contracts)
             {
                 require_registry_version(
