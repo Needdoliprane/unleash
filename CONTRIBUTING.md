@@ -16,6 +16,22 @@ Merci de votre intérêt. Le dépôt contient le dossier de conception de réfé
 - Un changement de contrat met à jour le dossier `.claude/` dans le même changement et passe `python3 tools/design-package/validate.py .`.
 - Les contributions sont acceptées sous la licence Apache-2.0 du projet (section 5 de la licence). La mention `Signed-off-by` est facultative.
 
+## Assembler un paquet source candidat
+
+L’export Git de cette révision inclut le dossier R7 et les preuves versionnées de qualification. Le suivi de travail sous `.claude/state/` se consulte dans le dépôt.
+
+Utiliser le SHA complet du commit et un répertoire de métadonnées préparé pour ce SHA. Ce répertoire contient `sbom.source-candidate.cdx.json`, `THIRD-PARTY-LICENSES.candidate` et `source-lock-graph.json`. Choisir un chemin de sortie neuf dont le répertoire parent existe.
+
+Le générateur de métadonnées renseigne ce SHA dans `metadata.component.version` du SBOM CycloneDX, dans le champ `commit` du graphe et en première ligne des notices sous la forme `OVPT Unleash source candidate <SHA>`. La table `lock_sha256` du graphe contient le chemin relatif et l’empreinte de chaque `Cargo.lock` et `pnpm-lock.yaml` archivé. Utiliser les métadonnées préparées pour l’artefact selon [EXT-OSS](.claude/plans/readiness-checklist.md#gates-de-dépendances-et-plateformes-obligatoires-de-v1).
+
+Depuis un checkout du dépôt, avec Python 3.9 ou supérieur, lancer la commande suivante.
+
+```sh
+python3 tools/source-package.py "$commit" "$output" --inputs "$metadata"
+```
+
+Après une sortie 0, utiliser `source-package-receipt.json` pour vérifier l’empreinte de l’archive. Le reçu lie le SHA du commit à cette empreinte et à celles des verrous et des pièces embarquées. La construction du produit et la qualification de distribution suivent la [checklist V1](.claude/plans/readiness-checklist.md).
+
 ## Marques
 
 Le code est sous Apache-2.0 ; les noms « OVPT » et « Unleash » et leurs logos ne sont pas concédés par cette licence. Un fork redistribué doit porter un autre nom et ne pas laisser croire à une distribution officielle. Une vérification d'antériorité du nom est prévue avant la première publication publique.
