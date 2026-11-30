@@ -1024,7 +1024,13 @@ async fn query_mysql_projects(
     query: QueryEnvelope,
 ) -> Result<QueryResponse, IpcError> {
     if query.query_type == "GetCommandReceipt" {
-        let payload = parse_receipt_query(session, query.payload)?;
+        let (payload, discovery) = parse_receipt_query(session, query.payload)?;
+        if discovery && session.allowed_projects.is_some() {
+            return Err(IpcError::from_reason(
+                ReasonCode::AccessDenied,
+                "Provenance du reçu non vérifiée pour cette portée",
+            ));
+        }
         let command = payload.command_id;
         if payload.result_ref.is_some() {
             return Err(mysql_operation_unavailable().with_command_id(command));

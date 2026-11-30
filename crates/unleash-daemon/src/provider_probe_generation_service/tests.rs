@@ -1138,6 +1138,7 @@ impl GenerationEnvironment {
             invocation_workers: crate::managed_workers::ManagedWorkers::default(),
             native_scheduler_wake: None,
             store: Arc::clone(&self.store),
+            worktree_inventories: crate::worktree_inventory::RetainedWorktreeInventories::default(),
             authority_generation: daemon.authority_generation,
             daemon_epoch: daemon.daemon_epoch,
             daemon_instance_id: daemon.daemon_instance_id,
