@@ -14,6 +14,7 @@ workspace = true
 [dependencies]
 unleash-domain.workspace = true
 unleash-protocol.workspace = true
+unleash-platform.workspace = true
 fantoccini.workspace = true
 tokio.workspace = true
 serde.workspace = true

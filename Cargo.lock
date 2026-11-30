@@ -6111,6 +6111,7 @@ dependencies = [
  "tokio",
  "tracing",
  "unleash-domain",
+ "unleash-platform",
  "unleash-protocol",
  "unleash-testkit",
  "url",
@@ -6267,14 +6268,23 @@ dependencies = [
 name = "unleash-platform"
 version = "0.1.0"
 dependencies = [
+ "bytes",
+ "crossterm",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "libc",
  "rustix",
  "secrecy",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+ "tokio",
+ "tracing",
  "unleash-domain",
  "unleash-testkit",
+ "url",
  "zeroize",
 ]
 
