@@ -169,8 +169,8 @@ fn remote_profile(
     dialect: ProviderDialectKind,
     max_inflight: u64,
 ) -> RemoteProfile {
-    let id = PROFILE.as_u128();
     let binding = secret_reference(store, PROFILE, 0xf012_2200);
+    let secret_ref = binding.reference.secret_ref.clone();
     let base = generation_fixture::prepare(store, 1, None, "exact-model");
     let mut payload = serde_json::to_value(base.configuration.payload).unwrap();
     for (field, value) in [
@@ -223,7 +223,7 @@ fn remote_profile(
         .unwrap();
     RemoteProfile {
         id: PROFILE,
-        secret_ref: SecretRef::new(format!("secret://fixture/remote-provider/{id}")).unwrap(),
+        secret_ref,
     }
 }
 

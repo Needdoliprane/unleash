@@ -45,7 +45,7 @@ pub(crate) fn is_generation_adapter(adapter: &str) -> bool {
 }
 
 /// Adaptateurs des transports distants qualifiés.
-fn remote_adapters() -> [&'static str; 2] {
+pub(crate) fn remote_adapters() -> [&'static str; 2] {
     [
         RemoteProbeDialect::OpenaiResponses.adapter_id(),
         RemoteProbeDialect::AnthropicMessages.adapter_id(),

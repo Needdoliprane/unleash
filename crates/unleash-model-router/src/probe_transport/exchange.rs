@@ -181,8 +181,9 @@ impl Decoder {
         }
     }
 
-    /// Issue finie de la réponse : son empreinte canonique et l'usage rapporté.
-    fn finish(&mut self) -> Result<Option<(Sha256Digest, Option<ProbeUsage>)>, Unknown> {
+    /// Issue finie de la réponse : son empreinte canonique et l'usage rapporté. Une réponse
+    /// sans issue finie est une issue inconnue.
+    fn finish(&mut self) -> Result<(Sha256Digest, Option<ProbeUsage>), Unknown> {
         let decoded = match self {
             Self::Responses(stream) => stream
                 .finish()
@@ -203,12 +204,9 @@ impl Decoder {
                     )
                 }),
         };
-        decoded
-            .map(|(value, usage)| {
-                canonical_sha256(&value)
-                    .map(|digest| (digest, usage))
-                    .map_err(|_| Unknown)
-            })
-            .ok_or(Unknown)
+        let (value, usage) = decoded.ok_or(Unknown)?;
+        canonical_sha256(&value)
+            .map(|digest| (digest, usage))
+            .map_err(|_| Unknown)
     }
 }

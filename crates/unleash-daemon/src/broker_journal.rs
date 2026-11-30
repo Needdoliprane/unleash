@@ -137,9 +137,13 @@ impl SqliteBrokerJournal {
 
 fn intention(intent: &ActionIntent) -> Result<BrokerIntent, BrokerJournalError> {
     // Invocation and replay parents have no qualified producers yet.
+    // REQ-MODEL-015 REQ-SEC-003 : seule une sonde de génération distante porte une référence
+    // secrète, opaque et propre à son profil. Le writer la recoupe avec la préparation et le
+    // placement avant toute phase ; le courtier ne la résout qu'après autorisation.
+    let probe_secret = intent.verb == unleash_store::PROVIDER_PROBE_VERB;
     if intent.subject.kind() != SubjectKind::ControlPlane
         || !matches!(intent.provenance, ActionProvenance::EngineInternal)
-        || !intent.secret_refs.is_empty()
+        || (!intent.secret_refs.is_empty() && !probe_secret)
     {
         return Err(BrokerJournalError);
     }

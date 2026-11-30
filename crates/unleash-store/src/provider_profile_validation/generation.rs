@@ -1,9 +1,10 @@
-//! Projection du fait natif d'une génération managée déjà engagée par le writer (REQ-MODEL-015).
+//! Projection du fait natif d'une génération déjà engagée par le writer (REQ-MODEL-015) :
+//! placement managé ou distant approuvé.
 
 use super::{LocalValidationStatus, ProviderValidationSummary};
 use crate::StoreError;
 use crate::provider_probe_generation::dispatch::{
-    MANAGED_GENERATION_ADAPTER, ManagedGenerationObservation,
+    MANAGED_GENERATION_ADAPTER, ManagedGenerationObservation, remote_adapters,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
@@ -32,6 +33,8 @@ pub(super) fn read_projection(
 ) -> Result<Option<ProviderValidationSummary>, StoreError> {
     // Le choix du probe précède la vérification du succès. Un probe plus récent
     // sans fait natif ne révèle aucune réussite antérieure.
+    // REQ-MODEL-015 : le dispatch porte l'adaptateur de son transport, managé ou distant.
+    let [responses, messages] = remote_adapters();
     conn.query_row(
         "WITH latest_probe AS (
              SELECT p.probe_id,p.command_receipt_id FROM provider_probes p
@@ -52,11 +55,13 @@ pub(super) fn read_projection(
              AND e.aggregate_type='action' AND e.aggregate_id=b.action_id
              AND e.project_id IS c.project_id AND e.event_type='ActionObserved'
              AND e.payload_state='full'
-         WHERE d.adapter_id=?3 AND d.transport_state='observed_success'",
+         WHERE d.adapter_id IN (?3,?4,?5) AND d.transport_state='observed_success'",
         params![
             profile_ref,
             project.map(|id| id.to_string()),
-            MANAGED_GENERATION_ADAPTER
+            MANAGED_GENERATION_ADAPTER,
+            responses,
+            messages
         ],
         |row| {
             Ok(GenerationEvidence {

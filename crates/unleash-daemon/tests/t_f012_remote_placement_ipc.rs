@@ -4,6 +4,10 @@
 //! locale. Aucune clé réelle : un `SecretRef` de fixture. Rejoué après redémarrage, sans double
 //! effet. Aucun réseau hors de la boucle locale.
 #![expect(
+    clippy::unwrap_used,
+    reason = "Fixtures locales et assertions de contrat"
+)]
+#![expect(
     clippy::panic,
     reason = "Le vrai daemon et le serveur TLS de fixture doivent démarrer dans ce banc"
 )]
