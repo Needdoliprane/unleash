@@ -141,7 +141,8 @@ pub fn enforce_update_policy(
             version: manifest.version.clone(),
         });
     }
-    if policy.allowed_channel == ReleaseChannel::Stable && manifest.channel != ReleaseChannel::Stable
+    if policy.allowed_channel == ReleaseChannel::Stable
+        && manifest.channel != ReleaseChannel::Stable
     {
         return Err(UpdateError::ChannelMismatch {
             expected: ReleaseChannel::Stable,

@@ -410,7 +410,12 @@ where
         });
     }
 
-    backup_and_swap_in_place(target_path, swap_source.path(), &backup_path, &target_parent)?;
+    backup_and_swap_in_place(
+        target_path,
+        swap_source.path(),
+        &backup_path,
+        &target_parent,
+    )?;
     let _ = sync_dir(&target_parent);
 
     // Vérification post-échange (empreinte exacte + hook de santé), sinon retour arrière atomique.

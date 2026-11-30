@@ -33,8 +33,8 @@ pub use download::{
 };
 pub use error::UpdateError;
 pub use manifest::{
-    DetachedSignature, MANIFEST_SCHEMA_VERSION, RELEASE_MANIFEST_SIGNATURE_DOMAIN,
-    ReleaseChannel, ReleaseManifest, SignedReleaseManifest, TrustedPublicKey,
+    DetachedSignature, MANIFEST_SCHEMA_VERSION, RELEASE_MANIFEST_SIGNATURE_DOMAIN, ReleaseChannel,
+    ReleaseManifest, SignedReleaseManifest, TrustedPublicKey,
 };
 pub use verify::{
     UpdatePolicy, compute_file_sha256_streaming, enforce_update_policy,

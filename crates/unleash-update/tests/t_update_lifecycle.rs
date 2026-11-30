@@ -945,7 +945,10 @@ fn t_q16_012_anti_symlink_and_broken_symlink_protections() {
     let broken_backup = dir.path().join("real_old.rollback.999");
     symlink(dir.path().join("does_not_exist"), &broken_backup).expect("broken backup symlink");
     assert!(inspect_orphan_rollbacks(&real_old).is_err());
-    assert!(apply_atomic_update_with_timestamp(&real_old, &real_new, &new_hash, 999, |_| Ok(())).is_err());
+    assert!(
+        apply_atomic_update_with_timestamp(&real_old, &real_new, &new_hash, 999, |_| Ok(()))
+            .is_err()
+    );
     assert!(reconcile_orphan_rollbacks(&real_old, None).is_err());
     fs::remove_file(&broken_backup).expect("cleanup broken backup symlink");
 
