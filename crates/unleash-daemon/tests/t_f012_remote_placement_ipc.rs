@@ -478,7 +478,7 @@ async fn configure(bench: &Bench, client: &mut UnleashClient) -> TestResult<Comm
         .await?)
 }
 
-async fn issue(bench: &Bench, client: &UnleashClient, configured: &CommandReceipt) -> TestResult<CommandReceipt> {
+async fn issue(bench: &Bench, client: &mut UnleashClient, configured: &CommandReceipt) -> TestResult<CommandReceipt> {
     let principal: String = bench.db()?.query_row(
         "SELECT p.principal_id FROM principals p JOIN command_receipts c ON c.actor_id=p.actor_id
          WHERE c.receipt_id=?1 AND p.state='active'",
@@ -560,22 +560,24 @@ async fn hold_until_request(bench: &Bench) -> TestResult<Vec<u8>> {
 }
 
 async fn settle(bench: &Bench) -> TestResult<Observation> {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    let settled = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let observation = bench.observation()?;
             if observation.probe.as_deref() == Some("ended") {
-                return observation;
+                return Ok(observation);
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
-    .await
-    .map_err(|_| {
-        format!(
+    .await;
+    match settled {
+        Ok(observation) => observation,
+        Err(_) => Err(format!(
             "la sonde n'a pas atteint d'état terminal ; état observé : {:?}",
             bench.observation()
         )
-    })?
+        .into()),
+    }
 }
 
 fn assert_request(bytes: &[u8], port: u16) -> TestResult {
@@ -599,12 +601,14 @@ fn assert_request(bytes: &[u8], port: u16) -> TestResult {
 fn assert_placement_evidence(bench: &Bench) -> TestResult {
     let evidence = bench.placement_evidence()?;
     let origin = format!("https://localhost:{}", bench.port);
+    let destination = format!("{origin}/v1");
+    let route = format!("{origin}/v1/responses");
     for (pointer, expected) in [
         ("/method", json!("approved_remote_endpoint")),
-        ("/destination", json!("{origin}/v1")),
+        ("/destination", json!(destination)),
         ("/host", json!("localhost")),
         ("/port", json!(bench.port)),
-        ("/route", json!("{origin}/v1/responses")),
+        ("/route", json!(route)),
         ("/dialect", json!("openai_responses")),
         ("/state", json!("verified")),
         ("/transport/tls", json!("https_required")),
@@ -626,7 +630,7 @@ async fn t_f012_006_remote_probe_is_placed_admitted_dispatched_observed_then_rep
     let mut bench = Bench::open().await?;
     let mut client = bench.start().await?;
     let configured = configure(&bench, &mut client).await?;
-    let grant = issue(&bench, &client, &configured).await?;
+    let grant = issue(&bench, &mut client, &configured).await?;
     let request = probe_request(&client, &grant);
     let accepted = client.send_command(&request).await?;
     assert_eq!(accepted.state, ReceiptState::Accepted);
