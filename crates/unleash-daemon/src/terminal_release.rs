@@ -103,7 +103,9 @@ fn commit_reconciliation(
         TerminalReleaseReconcilePlan::Replay(receipt) => {
             return Ok(CommitOutcome::IdempotentReplay(receipt));
         }
-        TerminalReleaseReconcilePlan::ReferenceSealed => None,
+        TerminalReleaseReconcilePlan::ReferenceSealed | TerminalReleaseReconcilePlan::Dispose => {
+            None
+        }
         TerminalReleaseReconcilePlan::Inspect(source) => {
             let observation = observe_historical(state, &source).map_err(|_| {
                 IpcError::new(

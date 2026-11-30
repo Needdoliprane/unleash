@@ -12,6 +12,9 @@ use unleash_store::terminal_allocations::terminal_release_types::{
 };
 use unleash_store::{CutpointObserver, StoreCutpoint, StoreError, UnleashStore};
 
+#[path = "terminal_release_disposition_ipc_scenarios.rs"]
+mod disposition_ipc_scenarios;
+
 struct LostRelease {
     harness: Harness,
     acquired: TerminalAcquisitionResult,
