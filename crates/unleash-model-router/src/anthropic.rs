@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use crate::{
     Assembler, MAX_ARGUMENTS, MAX_EVENT, MAX_TOOLS, ModelOutcome, SseDecoder, StreamError,
-    ToolProposal,
+    ToolProposal, is_valid_reported_model,
 };
 
 /// Counters remain absent when not supplied, including cache counters.
@@ -217,6 +217,7 @@ pub struct AnthropicStream {
     tools: Assembler,
     blocks: Vec<Block>,
     usage: AnthropicUsage,
+    reported_model: Option<String>,
     started: bool,
     stop: Option<String>,
     stop_sequence: Option<String>,
@@ -227,6 +228,14 @@ pub struct AnthropicStream {
 }
 
 impl AnthropicStream {
+    /// Model named by the message start, once a valid one has been accepted.
+    ///
+    /// It is the reported identity, kept as it came (REQ-MODEL-017). Comparing it with the
+    /// requested model is the caller's decision: an alias may resolve to another name.
+    #[must_use]
+    pub fn reported_model(&self) -> Option<&str> {
+        self.reported_model.as_deref()
+    }
     /// Last fully accepted usage observation; absent counters remain unknown.
     /// Returns `None` until an entirely valid message start has been accepted.
     /// This is not a final result, a durable receipt, or confirmed billing.
@@ -245,6 +254,7 @@ impl AnthropicStream {
             tools: Assembler::new(contracts)?,
             blocks: Vec::new(),
             usage: AnthropicUsage::default(),
+            reported_model: None,
             started: false,
             stop: None,
             stop_sequence: None,
@@ -267,6 +277,7 @@ impl AnthropicStream {
         let result = self.push_inner(bytes);
         if result.is_err() {
             self.failed = true;
+            self.reported_model = None;
         }
         result
     }
@@ -304,18 +315,20 @@ impl AnthropicStream {
             Event::MessageStart { message } => {
                 if self.started
                     || message.id.is_empty()
-                    || message.model.is_empty()
+                    || !is_valid_reported_model(&message.model)
                     || message.kind != "message"
                     || message.role != "assistant"
                     || !message.content.is_empty()
                     || message.stop_reason.is_some()
                     || message.stop_sequence.is_some()
                 {
+                    self.reported_model = None;
                     return Err(StreamError::InvalidEvent);
                 }
                 if let Some(usage) = message.usage {
                     self.usage.update(usage)?;
                 }
+                self.reported_model = Some(message.model);
                 self.started = true;
             }
             Event::Ping {} => {

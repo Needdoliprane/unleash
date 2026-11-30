@@ -103,7 +103,7 @@ fn t_f012_008_request_digest_pins_endpoint_profile_and_input() -> TestResult {
     Ok(())
 }
 
-fn profile() -> Result<ProfileRef, TransportError> {
+pub(crate) fn profile() -> Result<ProfileRef, TransportError> {
     ProfileRef::new(
         "fixture-profile",
         1,
@@ -111,7 +111,7 @@ fn profile() -> Result<ProfileRef, TransportError> {
     )
 }
 
-fn fixture_ref() -> Result<SecretRef, Box<dyn Error>> {
+pub(crate) fn fixture_ref() -> Result<SecretRef, Box<dyn Error>> {
     Ok(SecretRef::new("fixture-credential-ref")?)
 }
 
@@ -236,12 +236,12 @@ fn key(path: &Path) -> Result<(), Box<dyn Error>> {
 }
 
 #[derive(Debug)]
-struct Capture {
-    request: Vec<u8>,
-    second_socket: bool,
+pub(crate) struct Capture {
+    pub(crate) request: Vec<u8>,
+    pub(crate) second_socket: bool,
 }
 
-fn serve(
+pub(crate) fn serve(
     listener: TcpListener,
     tls: Arc<ServerConfig>,
     response: String,
@@ -298,18 +298,18 @@ fn serve(
     })
 }
 
-fn response(status: &str, headers: &str, body: &str, declared: usize) -> String {
+pub(crate) fn response(status: &str, headers: &str, body: &str, declared: usize) -> String {
     format!(
         "HTTP/1.1 {status}\r\nContent-Length: {declared}\r\nConnection: close\r\n{headers}\r\n{body}"
     )
 }
 
-struct BrokerFixture {
-    broker: ActionBroker,
-    clock: Arc<ManualClock>,
-    fence: LineageFence,
-    secrets: SecretResolutionSpy<unleash_testkit::InMemoryTestSecretStore>,
-    secret: SecretRef,
+pub(crate) struct BrokerFixture {
+    pub(crate) broker: ActionBroker,
+    pub(crate) clock: Arc<ManualClock>,
+    pub(crate) fence: LineageFence,
+    pub(crate) secrets: SecretResolutionSpy<unleash_testkit::InMemoryTestSecretStore>,
+    pub(crate) secret: SecretRef,
 }
 
 #[derive(Clone, Copy)]
@@ -336,7 +336,7 @@ impl BrokerJournalPort for FixtureJournal {
 }
 
 impl BrokerFixture {
-    fn new() -> Result<Self, Box<dyn Error>> {
+    pub(crate) fn new() -> Result<Self, Box<dyn Error>> {
         Self::with_journal(JournalMode::AcceptFixture)
     }
     fn with_journal(mode: JournalMode) -> Result<Self, Box<dyn Error>> {

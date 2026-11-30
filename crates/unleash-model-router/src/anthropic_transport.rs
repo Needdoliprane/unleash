@@ -20,7 +20,11 @@ use unleash_domain::{
 use unleash_protocol::canonical_sha256;
 use zeroize::Zeroizing;
 
+use crate::MAX_MODEL_NAME;
 use crate::anthropic::{AnthropicOutcome, AnthropicStream, AnthropicUsage};
+use crate::provider_answer::{
+    ModelDivergence, ProviderAnswer, RefusedByProvider, classify_provider_answer,
+};
 use crate::transport::{
     BrokerDispatch, ProfileRef, RateLimited, RetryAfter, TransportError, https_client_builder,
 };
@@ -65,7 +69,7 @@ impl MessagesRequest {
             || endpoint.query().is_some()
             || endpoint.fragment().is_some()
             || model.trim().is_empty()
-            || model.len() > 256
+            || model.len() > MAX_MODEL_NAME
             || input.len() > 65_536
         {
             return Err(TransportError::InvalidRequest);
@@ -114,6 +118,11 @@ pub struct MessagesExecution {
     pub observed_usage: Result<Option<UsageObservation>, TransportError>,
     /// Local 429 observation, not a durable retry grant.
     pub rate_limited: Result<Option<RateLimited>, TransportError>,
+    /// Refusal the provider stated before generating, if observed; a local observation, not a
+    /// durable receipt.
+    pub refusal: Result<Option<RefusedByProvider>, TransportError>,
+    /// Another model than the requested one, when the provider named one; a signal, not a failure.
+    pub divergence: Result<Option<ModelDivergence>, TransportError>,
 }
 impl fmt::Debug for MessagesExecution {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -134,6 +143,8 @@ struct Observations {
     staged: Option<Staged>,
     usage: Option<UsageObservation>,
     rate_limit: Option<RateLimited>,
+    refusal: Option<RefusedByProvider>,
+    divergence: Option<ModelDivergence>,
 }
 impl Observations {
     fn take(
@@ -229,6 +240,8 @@ async fn execute_inner(
         outcome,
         observed_usage: Ok(observations.usage.clone()),
         rate_limited: Ok(observations.rate_limit),
+        refusal: Ok(observations.refusal),
+        divergence: Ok(observations.divergence.clone()),
     })
 }
 
@@ -346,7 +359,8 @@ impl MessagesExecutor {
             .send()
             .await
             .map_err(|_| unknown())?;
-        if response.status().as_u16() == 429 {
+        let status = response.status().as_u16();
+        if status == 429 {
             let retry_after = match response
                 .headers()
                 .get(reqwest::header::RETRY_AFTER)
@@ -365,6 +379,20 @@ impl MessagesExecutor {
             return Err(ActionExecutionFailure::OutcomeUnknown {
                 dispatch_id,
                 reason: "messages_provider_rate_limited_unmapped".into(),
+            });
+        }
+        if let ProviderAnswer::Refused { refusal, .. } = classify_provider_answer(status) {
+            // REQ-MODEL-012: the provider refused before generating. This is a certain failure
+            // without effect, not an unknown issue. No retry is decided here.
+            self.observations.lock().map_err(|_| unknown())?.refusal = Some(RefusedByProvider {
+                action_id: self.action,
+                dispatch_id,
+                status,
+                refusal,
+            });
+            return Err(ActionExecutionFailure::ConfirmedFailureNoEffect {
+                dispatch_id,
+                reason: refusal.reason().into(),
             });
         }
         if !response.status().is_success() {
@@ -419,11 +447,14 @@ impl MessagesExecutor {
             .finish()
             .map_err(|_| unknown())?
             .ok_or_else(unknown)?;
+        // REQ-MODEL-017: keep the reported identity as it came; never infer one.
+        let divergence = ModelDivergence::between(&self.request.model, parser.reported_model());
         let digest = canonical_sha256(&output_value(&outcome)).map_err(|_| unknown())?;
         let mut observations = self.observations.lock().map_err(|_| unknown())?;
         if observations.staged.is_some() {
             return Err(unknown());
         }
+        observations.divergence = divergence;
         observations.staged = Some(Staged {
             action: self.action,
             evaluation: decision.evaluation_id,

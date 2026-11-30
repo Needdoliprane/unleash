@@ -1,0 +1,7 @@
+{
+  "type": "error",
+  "error": {
+    "type": "invalid_request_error",
+    "message": "Synthetic fixture body. The transports classify a refusal by its status line only and never read this document."
+  }
+}
