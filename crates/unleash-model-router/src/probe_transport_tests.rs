@@ -414,9 +414,17 @@ async fn t_f012_015_responses_probe_sends_the_frozen_body_with_the_fixture_crede
         receipt.output_digest,
         Some(observations.first().ok_or("observation attendue")?.outcome_digest)
     );
+    // REQ-MODEL-011 : le compteur de raisonnement rapporté par la fixture vaut 1 ; il n'est
+    // ni fondu dans la sortie ni fabriqué.
     assert_eq!(
         observations.first().ok_or("observation attendue")?.usage,
-        Some(ProbeUsage { input: Some(0), cached_input: Some(0), cache_write: Some(0), output: Some(2) })
+        Some(ProbeUsage {
+            input: Some(0),
+            cached_input: Some(0),
+            cache_write: Some(0),
+            output: Some(2),
+            reasoning: Some(1),
+        })
     );
     let permit = exchange.permit.ok_or("permis attendu avant l'échange")?;
     assert_eq!(permit.dispatch_id, receipt.dispatch_id);
@@ -446,9 +454,16 @@ async fn t_f012_015_messages_probe_uses_its_own_dialect_route_and_credential() -
     assert!(seen.request.ends_with(&body(RemoteProbeDialect::AnthropicMessages)?));
     let receipt = exchange.receipt?;
     assert_eq!(receipt.state, unleash_domain::ActionState::ObservedSuccess);
+    // Ce dialecte ne rapporte ni écriture de cache ni raisonnement : absents, jamais zéro.
     assert_eq!(
         persisted(&exchange.port).first().ok_or("observation attendue")?.usage,
-        Some(ProbeUsage { input: Some(0), cached_input: Some(0), cache_write: None, output: Some(3) })
+        Some(ProbeUsage {
+            input: Some(0),
+            cached_input: Some(0),
+            cache_write: None,
+            output: Some(3),
+            reasoning: None,
+        })
     );
     Ok(())
 }
