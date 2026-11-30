@@ -12,10 +12,10 @@ use std::{
 use unleash_action_broker::{
     ActionBroker, ActionExecutionFailure, ActionExecutionResult, ActionExecutorPort, ActionIntent,
     ActionProvenance, ActionSubject, AuthorityLayer, AuthorizationDecision, AuthorizationOutcome,
-    BoxFuture, BrokerConfig, EffectiveAuthority, EffectsClass, HostIsolationProbe, IsolationMode,
-    IsolationRequirements, LocalAuthorityFallbackPolicy, NormalizedResourceRef,
-    PlatformKeyringSecretStore, ResolvedSecret, ScopeKind, StrictNoneAcceptedObligationChecker,
-    SystemClockAndTimer, compute_effective_authority,
+    BoxFuture, BrokerConfig, EffectiveAuthority, EffectsClass, GuardMode, HostIsolationProbe,
+    InitialEffectivePolicy, IsolationMode, IsolationRequirements, LocalAuthorityFallbackPolicy,
+    NormalizedResourceRef, PlatformKeyringSecretStore, ResolvedSecret, ScopeKind,
+    StrictNoneAcceptedObligationChecker, SystemClockAndTimer, compute_effective_authority,
 };
 use unleash_domain::{
     ActorId, CommandId, DataLocality, DispatchId, Fence, LineageFence, ModelPolicy,
@@ -241,7 +241,10 @@ async fn run(
     let slot = Arc::new(Mutex::new(None));
     let timer = Arc::new(SystemClockAndTimer::new());
     let wait_timer = Arc::clone(&timer);
-    let broker = ActionBroker::new(
+    // Le courtier de la saisie est lié à la politique engagée par l'intention (REQ-SEC-007) :
+    // construit à la révision initiale, il répond `PolicyDenied` dès qu'une politique, même
+    // standard, est posée.
+    let broker = ActionBroker::new_with_policy_snapshot(
         Arc::clone(&state.store.config().clock),
         wait_timer,
         timer,
@@ -263,8 +266,17 @@ async fn run(
                 Arc::clone(&slot),
             ),
         ),
-    );
-    broker.bump_scope_revision(Some(project), c.scope_revision);
+        InitialEffectivePolicy {
+            project_id: Some(project),
+            policy_revision: c.policy_revision,
+            scope_revision: c.scope_revision,
+            policy_digest: c.security_policy_digest,
+            isolation_mode: IsolationMode::Standard,
+            guard_mode: GuardMode::BrokerOnly,
+            lineage_fence: fence,
+        },
+    )
+    .map_err(|_| ())?;
     let AuthorizationOutcome::Authorized(decision) = broker
         .authorize_action(intent, &authority)
         .await
@@ -338,7 +350,7 @@ impl ActionExecutorPort for InputExecutor {
             })
             .await
             .map_err(|_| unknown())?
-            .map_err(|_| unknown())?;
+            .map_err(|error| super::terminal_effect_failure(dispatch, "input", error))?;
             let output_digest =
                 unleash_protocol::canonical_sha256(&observation).map_err(|_| unknown())?;
             let observed_at_ms = observation.observed_at_ms;
@@ -478,18 +490,44 @@ fn before_effect(
     Ok(now)
 }
 
+/// Saisie préparée sans écrire à l'hôte.
+struct PreparedInput {
+    client: HostClient,
+    request: HostRequest,
+}
+
 fn write_and_observe(
     state: &DaemonRuntimeState,
     record: &TerminalInputRecord,
     bytes: Vec<u8>,
     dispatch: DispatchId,
-) -> Result<TerminalInputObservation, InputError> {
+) -> Result<TerminalInputObservation, super::TerminalEffectError> {
+    super::host_effect(
+        || check_input_bytes(record, &bytes).map(|()| bytes),
+        |bytes| prepare_input(state, record, bytes, dispatch),
+        |prepared| send_input(state, record, dispatch, prepared),
+    )
+}
+
+/// Vérifie les octets contre l'intention acceptée, sans rien modifier (REQ-TERM-003).
+fn check_input_bytes(record: &TerminalInputRecord, bytes: &[u8]) -> Result<(), InputError> {
     let c = &record.context;
     if u64::try_from(bytes.len())? != c.payload_byte_length
-        || Sha256Digest::from_bytes(&bytes) != c.payload_digest
+        || Sha256Digest::from_bytes(bytes) != c.payload_digest
     {
         return Err("terminal input bytes differ from accepted intent".into());
     }
+    Ok(())
+}
+
+/// Consomme le permis et s'authentifie auprès de l'hôte, sans écrire dans le PTY.
+fn prepare_input(
+    state: &DaemonRuntimeState,
+    record: &TerminalInputRecord,
+    bytes: Vec<u8>,
+    dispatch: DispatchId,
+) -> Result<PreparedInput, InputError> {
+    let c = &record.context;
     let (runtime, environment, observed_identity) = rendezvous(state, record)?;
     before_effect(state, c)?;
     let resolved = state
@@ -530,15 +568,31 @@ fn write_and_observe(
     {
         return Err("terminal live identity changed before input".into());
     }
-    let header = client.make_header(c.command_id, c.action_id, record.context_digest);
-    // This is the only native SendInput call. Never repeat it after an error.
-    let response = client.call(&HostRequest::SendInput {
-        header,
+    let request = HostRequest::SendInput {
+        header: client.make_header(c.command_id, c.action_id, record.context_digest),
         secret: secret.expose_secret().into(),
         input_seq: c.input_seq,
         payload_bytes: bytes,
         now_ms: before_effect(state, c)?,
-    })?;
+    };
+    Ok(PreparedInput { client, request })
+}
+
+/// Écrit dans le PTY, une seule fois, puis relève le reçu. À partir de l'envoi, l'effet ne peut
+/// plus être exclu et l'écriture n'est jamais répétée (REQ-TERM-003).
+fn send_input(
+    state: &DaemonRuntimeState,
+    record: &TerminalInputRecord,
+    dispatch: DispatchId,
+    prepared: PreparedInput,
+) -> Result<TerminalInputObservation, InputError> {
+    let c = &record.context;
+    let PreparedInput {
+        mut client,
+        request,
+    } = prepared;
+    // This is the only native SendInput call. Never repeat it after an error.
+    let response = client.call(&request)?;
     let observed_at_ms = state.store.config().clock.now_ms();
     let HostResponse::InputReceipt { receipt } = &response else {
         return Err("terminal input has no native receipt".into());

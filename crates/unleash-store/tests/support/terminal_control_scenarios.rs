@@ -523,3 +523,314 @@ fn t_f011_005_acquisition_result_does_not_cross_actor_ownership() {
         "result lookup is not a lease renewal or effect"
     );
 }
+
+// REQ-TERM-003 : un refus certain (`ObservedFailure`) sans preuve OS n'est admis que si le permis
+// à usage unique de l'intention n'est pas consommé. Les gardes de contrôle et de retrait sont
+// éprouvées chacune par un cas « permis intact » et un cas « permis consommé ».
+use unleash_store::terminal_allocations::terminal_release_types::{
+    ResolveTerminalReleaseRequest, TERMINAL_RELEASE_VERB, TerminalReleaseRecord,
+    TerminalReleaseRequest, TerminalReleaseState,
+};
+
+/// Motif attendu quand un refus certain est présenté pour un permis déjà consommé.
+const CONSUMED_PERMIT: &str = "terminal certain refusal requires an unconsumed permit";
+
+/// Transforme la requête d'observation inconnue d'un dispatch en refus certain sans preuve OS.
+fn certain_refusal(unknown: &BrokerPhaseRequest) -> BrokerPhaseRequest {
+    let mut refusal = unknown.clone();
+    if let BrokerPhase::Observation {
+        receipt, reason, ..
+    } = &mut refusal.phase
+    {
+        receipt.state = ActionState::ObservedFailure;
+        *reason = None;
+    }
+    refusal
+}
+
+fn resolved_control(
+    control: &TerminalControlRecord,
+    dispatch_id: DispatchId,
+) -> ResolveTerminalControlRequest {
+    ResolveTerminalControlRequest {
+        action_id: control.context.action_id,
+        dispatch_id,
+        authority_generation: control.context.authority_generation,
+        expected_revision: control.revision,
+        context_digest: control.context_digest,
+        caller: CallerAuthority {
+            actor_id: control.context.actor_id.clone(),
+            role: CallerRole::HumanOperator,
+        },
+    }
+}
+
+#[test]
+fn t_f011_003_certain_control_refusal_requires_an_unconsumed_permit() {
+    // Permis intact : admis, l'intention n'est pas modifiée.
+    {
+        let (store, clock, _fault, control, request, _directory) = prepared();
+        clock.set_utc_ms(110);
+        let (dispatch, unknown) = control_dispatch(&store, &control);
+        let BrokerPhase::Dispatch { dispatch_id, .. } = dispatch.phase else {
+            unreachable!()
+        };
+        store
+            .commit_broker_phase(certain_refusal(&unknown))
+            .unwrap();
+        let inspected = store
+            .inspect_terminal_control_request(&request.actor_id, request.envelope.command_id)
+            .unwrap()
+            .value
+            .unwrap();
+        assert!(inspected.state == TerminalControlState::Prepared);
+        assert!(inspected.dispatch_id.is_none());
+        assert_eq!(
+            inspected.broker_action_state,
+            Some(ActionState::ObservedFailure)
+        );
+        assert_eq!(inspected.broker_dispatch_id, Some(dispatch_id));
+    }
+    // Permis consommé : refusé, rien n'est affirmé à la place de l'intention mutée.
+    {
+        let (store, clock, _fault, control, request, _directory) = prepared();
+        clock.set_utc_ms(110);
+        let (dispatch, unknown) = control_dispatch(&store, &control);
+        let BrokerPhase::Dispatch { dispatch_id, .. } = dispatch.phase else {
+            unreachable!()
+        };
+        store
+            .resolve_terminal_control(resolved_control(&control, dispatch_id))
+            .unwrap();
+        let consumed = store
+            .inspect_terminal_control_request(&request.actor_id, request.envelope.command_id)
+            .unwrap()
+            .value
+            .unwrap();
+        assert!(
+            consumed.state == TerminalControlState::HandshakeResolved,
+            "précondition : le permis est consommé"
+        );
+        let action = store
+            .inspect_broker_action(control.context.action_id)
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(
+                store.commit_broker_phase(certain_refusal(&unknown)),
+                Err(StoreError::InvalidArgument { message, .. }) if message == CONSUMED_PERMIT
+            ),
+            "un refus certain n'est jamais admis pour un permis consommé"
+        );
+        let after = store
+            .inspect_terminal_control_request(&request.actor_id, request.envelope.command_id)
+            .unwrap()
+            .value
+            .unwrap();
+        assert!(after.state == consumed.state && after.dispatch_id == consumed.dispatch_id);
+        assert_eq!(after.broker_action_state, consumed.broker_action_state);
+        assert_eq!(
+            store
+                .inspect_broker_action(control.context.action_id)
+                .unwrap()
+                .unwrap(),
+            action,
+            "l'action reste en cours : l'issue n'est pas affirmée"
+        );
+    }
+}
+
+const RELEASE: u128 = 0xf011_c003;
+
+/// Prépare un retrait natif explicite sur un lancement observé, par la commande réelle.
+fn release_request(
+    store: &UnleashStore,
+    allocation: &TerminalAllocationRecord,
+    n: u128,
+) -> CommitCommandRequest {
+    let actor = allocation.context.actor_id.clone();
+    let request = TerminalReleaseRequest {
+        terminal_id: allocation.context.terminal_id,
+        process_run_uuid: allocation.context.process_run_uuid,
+        lease_id: allocation.context.lease_id,
+        fence: allocation.context.resource_fence,
+    };
+    CommitCommandRequest {
+        actor_id: actor.clone(),
+        envelope: CommandEnvelope {
+            protocol_version: ProtocolVersion,
+            request_id: RequestId::from_u128(n + 1000),
+            command_id: unleash_domain::CommandId::from_u128(n),
+            authority_generation: store.active_authority_generation().unwrap(),
+            actor_ref: None,
+            project_id: Some(PROJECT),
+            aggregate_id: allocation.context.terminal_id.as_uuid(),
+            expected_revision: Revision::INITIAL,
+            command_type: "ReleaseTerminal".into(),
+            payload: serde_json::to_value(&request)
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .clone(),
+        },
+        target_aggregate: AggregateKind::TerminalControl,
+        operation_id: None,
+        receipt_state: ReceiptState::Accepted,
+        result_ref: None,
+        retention_days_override: None,
+        fence_assertion: None,
+        mutation: CommandMutation::PrepareTerminalRelease {
+            caller: CallerAuthority {
+                actor_id: actor,
+                role: CallerRole::HumanOperator,
+            },
+            request,
+        },
+        events: vec![],
+        capacity_reservations: vec![],
+        budget_reservations: vec![],
+    }
+}
+
+fn prepared_release() -> (
+    UnleashStore,
+    Arc<ManualClock>,
+    TerminalReleaseRecord,
+    CommitCommandRequest,
+    impl std::fmt::Debug,
+) {
+    let (store, clock, _fault, allocation, directory) = observed(false);
+    let request = release_request(&store, &allocation, RELEASE);
+    store.commit_command(request.clone()).unwrap();
+    let release = store
+        .inspect_terminal_release_request(&request.actor_id, request.envelope.command_id)
+        .unwrap()
+        .value
+        .unwrap();
+    (store, clock, release, request, directory)
+}
+
+fn release_authorizing(record: &TerminalReleaseRecord) -> BrokerPhaseRequest {
+    let c = &record.context;
+    let fence = LineageFence::new(c.authority_generation, c.daemon_epoch, Fence::new(0));
+    let manifest=json!({"action_id":c.action_id,"subject":{"kind":"control_plane","principal_id":c.principal_id,"cause_ref":format!("receipt:{}",c.receipt_id),"invocation_id":null,"attempt_id":null,"replay_worker_id":null,"agent_id":null,"mission_id":null,"role_version":null},"project_id":c.project_id,"verb":TERMINAL_RELEASE_VERB,"resource_refs":[{"kind":"terminal","value":c.terminal_id}],"payload_digest":record.context_digest,"reconcile_strategy":"observe_then_decide","effects_class":"process_exec","scope_revision":c.scope_revision,"policy_revision":c.policy_revision,"lineage_fence":fence,"action_deadline":c.source_expires_at_ms,"isolation_requirements":{"mode":"standard","require_process_confinement":false,"required_capabilities":[]},"secret_refs":[],"provenance":{"origin":"engine_internal"}}).as_object().unwrap().clone();
+    BrokerPhaseRequest {
+        authority_generation: c.authority_generation,
+        expected_revision: Revision::INITIAL,
+        evaluation: BrokerEvaluation {
+            evaluation_id: AuthorizationEvaluationId::from_uuid(c.action_id.as_uuid()),
+            previous_evaluation_id: None,
+        },
+        phase: BrokerPhase::Authorizing {
+            intent: BrokerIntent {
+                action_id: c.action_id,
+                origin: ActionOrigin::ControlPlane {
+                    control_principal_id: c.principal_id.clone(),
+                },
+                principal_id: c.principal_id.clone(),
+                cause: BrokerCause::CommandReceipt {
+                    receipt_id: c.receipt_id,
+                },
+                project_id: Some(c.project_id),
+                payload_digest: record.context_digest,
+                scope_revision: c.scope_revision,
+                policy_revision: c.policy_revision,
+                lineage_fence: fence,
+                action_deadline: c.source_expires_at_ms,
+                reconcile_strategy: unleash_domain::ReconcileStrategy::ObserveThenDecide,
+                intent_digest: canonical_sha256(&manifest).unwrap(),
+                manifest,
+            },
+        },
+    }
+}
+
+fn release_dispatch(
+    store: &UnleashStore,
+    release: &TerminalReleaseRecord,
+) -> (BrokerPhaseRequest, BrokerPhaseRequest) {
+    dispatch_authorizing(store, &release_authorizing(release))
+}
+
+fn inspected_release(
+    store: &UnleashStore,
+    request: &CommitCommandRequest,
+) -> TerminalReleaseRecord {
+    store
+        .inspect_terminal_release_request(&request.actor_id, request.envelope.command_id)
+        .unwrap()
+        .value
+        .unwrap()
+}
+
+#[test]
+fn t_f011_003_certain_release_refusal_requires_an_unconsumed_permit() {
+    // Permis intact : admis, l'intention n'est pas modifiée.
+    {
+        let (store, clock, release, request, _directory) = prepared_release();
+        clock.set_utc_ms(110);
+        let (dispatch, unknown) = release_dispatch(&store, &release);
+        let BrokerPhase::Dispatch { dispatch_id, .. } = dispatch.phase else {
+            unreachable!()
+        };
+        store
+            .commit_broker_phase(certain_refusal(&unknown))
+            .unwrap();
+        let inspected = inspected_release(&store, &request);
+        assert!(inspected.state == TerminalReleaseState::Prepared);
+        assert!(inspected.dispatch_id.is_none());
+        assert_eq!(
+            inspected.broker_action_state,
+            Some(ActionState::ObservedFailure)
+        );
+        assert_eq!(inspected.broker_dispatch_id, Some(dispatch_id));
+    }
+    // Permis consommé : refusé, rien n'est affirmé à la place de l'intention mutée.
+    {
+        let (store, clock, release, request, _directory) = prepared_release();
+        clock.set_utc_ms(110);
+        let (dispatch, unknown) = release_dispatch(&store, &release);
+        let BrokerPhase::Dispatch { dispatch_id, .. } = dispatch.phase else {
+            unreachable!()
+        };
+        store
+            .resolve_terminal_release(ResolveTerminalReleaseRequest {
+                caller: CallerAuthority {
+                    actor_id: release.context.actor_id.clone(),
+                    role: CallerRole::HumanOperator,
+                },
+                action_id: release.context.action_id,
+                context_digest: release.context_digest,
+                expected_revision: release.revision,
+                dispatch_id,
+            })
+            .unwrap();
+        let consumed = inspected_release(&store, &request);
+        assert!(
+            consumed.state == TerminalReleaseState::RetireResolved,
+            "précondition : le permis est consommé"
+        );
+        let action = store
+            .inspect_broker_action(release.context.action_id)
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(
+                store.commit_broker_phase(certain_refusal(&unknown)),
+                Err(StoreError::InvalidArgument { message, .. }) if message == CONSUMED_PERMIT
+            ),
+            "un refus certain n'est jamais admis pour un permis consommé"
+        );
+        let after = inspected_release(&store, &request);
+        assert!(after.state == consumed.state && after.dispatch_id == consumed.dispatch_id);
+        assert_eq!(after.broker_action_state, consumed.broker_action_state);
+        assert_eq!(
+            store
+                .inspect_broker_action(release.context.action_id)
+                .unwrap()
+                .unwrap(),
+            action,
+            "l'action reste en cours : l'issue n'est pas affirmée"
+        );
+    }
+}

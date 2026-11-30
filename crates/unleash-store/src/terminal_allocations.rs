@@ -2047,6 +2047,34 @@ pub(crate) fn validate_intent(
     }
     Ok(())
 }
+/// Motif refusé quand un refus certain est présenté pour un permis à usage unique déjà consommé.
+const CONSUMED_PERMIT: &str = "terminal certain refusal requires an unconsumed permit";
+
+/// Décision d'une garde d'intention de terminal pour une observation (REQ-TERM-003).
+///
+/// Une issue inconnue est admise sans preuve. Un refus certain ne l'est que si le permis à usage
+/// unique de l'intention n'est pas consommé : il ne porte que sur une intention intacte et ne la
+/// modifie pas. Tout autre état exige la preuve OS qualifiée de la phase.
+pub(crate) fn unproven_observation(
+    state: ActionState,
+    permit_consumed: bool,
+    proven: bool,
+    unqualified: &'static str,
+) -> Result<(), StoreError> {
+    match state {
+        ActionState::OutcomeUnknown => Ok(()),
+        ActionState::ObservedFailure if !permit_consumed => Ok(()),
+        ActionState::ObservedFailure => Err(invalid(CONSUMED_PERMIT)),
+        _ if proven => Ok(()),
+        _ => Err(invalid(unqualified)),
+    }
+}
+
+/// Vrai quand la preuve OS qualifiée correspond exactement à cette phase d'observation.
+fn proves_phase(phase: &crate::BrokerPhase, proof: Option<&TerminalObservationProof>) -> bool {
+    proof.is_some_and(|p| canonical_sha256(phase).is_ok_and(|digest| p.phase_digest == digest))
+}
+
 pub(crate) fn guard_observation(
     tx: &Transaction<'_>,
     phase: &crate::BrokerPhase,
@@ -2067,23 +2095,26 @@ pub(crate) fn guard_observation(
                 }
                 tx.execute("UPDATE terminal_control_intents SET state='outcome_unknown',revision=revision+1 WHERE action_id=?1 AND state='handshake_resolved' AND dispatch_id=?2",params![action_id.to_string(),receipt.dispatch_id.to_string()])?;
             }
-        } else if !proof
-            .is_some_and(|p| canonical_sha256(phase).is_ok_and(|digest| p.phase_digest == digest))
-        {
-            return Err(invalid(
+        } else {
+            unproven_observation(
+                receipt.state,
+                record.dispatch_id.is_some(),
+                proves_phase(phase, proof),
                 "terminal control observation producer not qualified",
-            ));
+            )?;
         }
     }
     if let crate::BrokerPhase::Observation {
         action_id, receipt, ..
     } = phase
-        && for_action(tx, *action_id)?.is_some()
-        && receipt.state != ActionState::OutcomeUnknown
-        && !proof
-            .is_some_and(|p| canonical_sha256(phase).is_ok_and(|digest| p.phase_digest == digest))
+        && let Some(record) = for_action(tx, *action_id)?
     {
-        return Err(invalid("terminal OS observation producer not qualified"));
+        unproven_observation(
+            receipt.state,
+            record.dispatch_id.is_some(),
+            proves_phase(phase, proof),
+            "terminal OS observation producer not qualified",
+        )?;
     }
     Ok(())
 }
