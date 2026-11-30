@@ -57,10 +57,11 @@ pub struct DevSeedArgs {
     #[arg(long)]
     pub daemon_bin: Option<PathBuf>,
 
-    /// Répertoire de rendez-vous privé du daemon éphémère (isolation des tests).
+    /// Répertoire de rendez-vous privé du daemon éphémère.
     ///
-    /// Par défaut le daemon prend le rendez-vous canonique de l'UID : le verrou d'autorité
-    /// refuse alors tout autre daemon de l'utilisateur pendant l'amorçage.
+    /// Par défaut le daemon prend le rendez-vous canonique de l'UID et devient celui de
+    /// l'utilisateur le temps de l'amorçage. Sous Linux, sans racine runtime `/run/user/<uid>`
+    /// privée, ce répertoire (`0700`) est requis.
     #[arg(long)]
     pub rendezvous_dir: Option<PathBuf>,
 }

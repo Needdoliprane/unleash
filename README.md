@@ -32,15 +32,19 @@ La touche `q` ferme l’interface terminal. Pour arrêter le daemon, utiliser `c
 
 ### Base de développement
 
-Avant la V1, aucune migration : quand le schéma change, les données de développement sont perdues d’avance et reposées par les opérations publiques du daemon ([ADR-23](.claude/architecture/adr/ADR-23-current-database-schema.md)). Désigner une racine de développement distincte de la base utilisateur et l’amorcer ; la commande construit puis arrête son propre daemon, arrêter tout autre daemon de l’utilisateur avant de l’appeler.
+Avant la V1, aucune migration : quand le schéma change, les données de développement sont perdues d’avance et reposées par les opérations publiques du daemon ([ADR-23](.claude/architecture/adr/ADR-23-current-database-schema.md)). `unleash dev seed` lance son propre daemon sur une racine de développement, lui soumet le jeu, puis l’arrête.
+
+La racine est dédiée : rien d’autre ne doit s’y trouver. Elle ne déplace que les données ; la configuration, les journaux et les caches restent ceux de l’utilisateur (`~/Library/Application Support/Unleash/config`, `~/Library/Logs/Unleash` et `~/Library/Caches/Unleash` sur macOS). Sur macOS, depuis la racine du dépôt et tout autre daemon arrêté — l’amorçage, comme le daemon réel, prend le rendez-vous canonique de l’utilisateur :
 
 ```sh
-cargo run --locked -p unleash-daemon -- --foreground --ready-json
-cargo run --locked -p unleash-cli -- --json dev seed --data-root "$HOME/unleash-dev"
-cargo run --locked -p unleash-daemon -- --data-root "$HOME/unleash-dev" --foreground --ready-json
+cargo build --locked -p unleash-daemon -p unleash-cli
+target/debug/unleash dev seed --data-root "$HOME/unleash-dev"
+cargo run --locked -p unleash-daemon -- --data-root "$HOME/unleash-dev"
 ```
 
-La racine doit être absente, vide ou déjà amorcée ; `--reset` recrée une base existante, daemon arrêté. Un second amorçage sur la même racine rejoue les mêmes commandes sans effet (`mode` vaut `replayed`) ou nomme les pas qu’il applique (`resumed`). Sous Linux, le daemon exige par défaut une racine runtime `/run/user/<uid>` privée ; sans elle (conteneur, session sans gestionnaire), passer `--rendezvous-dir` suivi d’un répertoire en `0700` à `dev seed`, comme au daemon.
+La dernière commande lance le daemon de développement au premier plan ; la GUI et la TUI le rejoignent par le rendez-vous canonique, depuis un second terminal (`cargo run --locked -p unleash-cli -- tui --linear`). `unleashd` est cherché à côté du binaire `unleash` ; `--daemon-bin` le désigne ailleurs.
+
+La racine doit être absente, vide, déjà amorcée, ou une base Unleash à recréer par `--reset`. Ni un répertoire étranger, ni un chemin relatif, ni la racine du dépôt, ni un emplacement de la plateforme ne sont admis ; un daemon en cours sur le rendez-vous visé fait refuser l’amorçage avant toute destruction. Un second amorçage sur la même racine rejoue les mêmes commandes sans effet (`mode` vaut `replayed`) ou nomme les pas qu’il applique (`resumed`) ; une base posée par un autre plan est refusée, et `--reset` la recrée. Sous Linux, le daemon exige par défaut une racine runtime `/run/user/<uid>` privée ; sans elle (conteneur, session sans gestionnaire), passer `--rendezvous-dir` suivi d’un répertoire en `0700` à `dev seed`, comme au daemon.
 
 Le jeu `unleash-dev-seed-v1` est déterministe : deux projets (`devseed-alpha` et son dépôt Git de fixture locale, `devseed-beta`) et leurs missions, un profil déclaré pour chacun des moteurs locaux (Ollama, LM Studio, llama.cpp) en boucle et sans secret, une politique standard, une politique stricte sur `devseed-beta` et une politique de modèle publiée. Il ne comporte ni run ni workflow tant que le daemon n’expose pas leur publication ; agents et terminaux viennent d’une exécution réelle.
 
