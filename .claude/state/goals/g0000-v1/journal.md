@@ -2230,3 +2230,38 @@ de plus. Ces mesures portent sur l’espace du banc Docker.
   cours, trois relecteurs de la fusion, un relecteur Standards de la
   tranche M3). Louis a réinitialisé la fenêtre ; reprise dans les
   conversations existantes, travaux et worktrees conservés.
+
+- **Port REQ-SEC-007 / REQ-TERM-003 intégré au jalon** (30 novembre,
+  01:25 UTC) : `goal/g0003-m2` avancé de `f9910a44` à `3dae4291` par
+  fast-forward (46 commits du port `task/g0003-m2/secfix-port`, deux
+  revues « intégrer sous conditions », conditions traitées), puis
+  fusionné dans la lignée intégrée (`eaeb05fb`) : courtiers de
+  sauvegarde, de lancement et de saisie de terminal liés à la politique
+  engagée (REQ-SEC-007) ; secret de contrôle de l'hôte tiré de l'aléa du
+  système (`getrandom`, déclaré dans le workspace) et
+  `RandomSourceUnavailable` sans repli ; refus certain déclaré seulement
+  avant la consommation du permis, projeté comme un échec observé sans
+  sa cause (REQ-TERM-003) ; exception de preuve OS consignée aux
+  dossiers F011 et F017.
+- **Gates de ROOT sur le SHA exact** (`3dae4291`, banc commun) :
+  renderer ×5 = 0 ; formatage, Clippy, rustdoc = 0 ; campagne 973
+  réussites, 0 échec, 28 ignorés sur 161 sorties ; étape « fixture » 17
+  exécutés, 0 échec ; `cargo deny check` = 0 (`evidence/g0003-m2/secfix-
+  port-20261129/gates-root/`). La fusion ne touche aucun fichier de code
+  du port ; son écart avec le SHA contrôlé porte sur des fichiers déjà
+  publiés (outillage `tools/design-package/`, `AGENTS.md`,
+  `CONTRIBUTING.md`).
+- **Limite de preuve (consignée)** : les retraits des gardes « politique
+  stricte » et « changement de politique » ne rougissent aucun témoin —
+  l'arrêt du démon ferme l'admission avant que le terminal ne produise
+  son refus. Ces deux gardes sont couvertes par leurs témoins nommés
+  (T-F017-013), pas par mutation.
+- **Incident d'intégration, sans perte** : le script de fusion a reçu un
+  chemin relatif pour le message de commit (commit refusé, fusion
+  laissée en cours, reprise par commit manuel) ; puis le manifeste et
+  `CHECKSUMS.sha256` commités étaient périmés : sur le partage SMB, le
+  manifeste régénéré garde la même taille et `git add` l'a cru inchangé.
+  Corrigé par `fb14d9da`. Le script résout désormais le chemin absolu,
+  rafraîchit l'index par contenu, régénère les projections de
+  traçabilité et refuse un worktree non propre ou un manifeste différent
+  après le commit.
