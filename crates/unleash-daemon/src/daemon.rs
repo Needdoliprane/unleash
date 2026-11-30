@@ -15,7 +15,8 @@ use unleash_domain::{
     StreamId, transition_daemon_mode,
 };
 use unleash_platform::{
-    ADMIN_PROOF_FILENAME, AuthorityLock, PlatformError, PlatformPaths, assert_not_under_claude,
+    ADMIN_PROOF_FILENAME, AuthorityLock, KeyringPort, PlatformError, PlatformPaths,
+    assert_not_under_claude,
     bind_private_unix_listener, current_boot_identity, effective_uid,
     prepare_canonical_rendezvous_dir, prepare_rendezvous_dir_in_runtime_root,
     read_admin_credential, validate_rendezvous_dir, validate_socket_file, verify_same_uid_peer,
@@ -738,6 +739,13 @@ impl UnleashDaemon {
             drain_started_tx,
             stop_tx: stop_tx.clone(),
         });
+        // REQ-SEC-003 : nature du coffre fournisseur et validation TLS des sondes distantes ;
+        // aucune valeur secrète n'est lue ici.
+        tracing::debug!(
+            keyring = ?state.provider_transport.keyring.backend_kind(),
+            tls_pinned = state.provider_transport.tls_roots.is_pinned(),
+            "Adaptateurs des sondes de génération distantes"
+        );
 
         let active_conns = Arc::new(Mutex::new(Vec::new()));
         let accept_handle = spawn_accept_loop(
