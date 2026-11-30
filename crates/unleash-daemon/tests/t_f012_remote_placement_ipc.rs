@@ -252,7 +252,8 @@ impl Bench {
         keyring
             .store(&secret, SecretString::from(TOKEN.to_owned()))
             .map_err(|error| format!("coffre de fixture indisponible : {error:?}"))?;
-        seed(&data, secret)?;
+        let root = data.path().to_path_buf();
+        tokio::task::spawn_blocking(move || seed(&root, secret)).await??;
         Ok(Self {
             rendezvous,
             data,
@@ -380,12 +381,13 @@ impl Bench {
 }
 
 /// Référence secrète de fixture liée au profil et compte `USD` global ; aucune valeur secrète.
-fn seed(data: &tempfile::TempDir, secret: SecretRef) -> TestResult {
+/// À exécuter hors du runtime asynchrone : la fermeture du writer du Store y bloque.
+fn seed(root: &std::path::Path, secret: SecretRef) -> TestResult {
     use unleash_store::{
         AggregateKind, BudgetScopeType, CallerAuthority, CallerRole, CommandMutation,
         CommitCommandRequest, SecretReferenceInput, StoreConfig, UnleashStore,
     };
-    let store = UnleashStore::open(StoreConfig::new(data.path()))?;
+    let store = UnleashStore::open(StoreConfig::new(root))?;
     let actor = ActorId::new(format!("uid:{}", unleash_platform::effective_uid()))?;
     store.register_principal(actor.as_str(), "user", actor.as_str())?;
     store.upsert_budget_account(
