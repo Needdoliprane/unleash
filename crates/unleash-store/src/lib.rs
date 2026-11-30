@@ -20,6 +20,7 @@ pub mod commands;
 pub mod config;
 pub mod error;
 pub mod events;
+pub mod evidence_claims;
 pub mod fs_sync;
 mod initial_context;
 mod invocation_projection;
@@ -51,6 +52,7 @@ mod task_assignment;
 mod task_bundle;
 pub mod terminal_allocations;
 mod workflow_activation;
+pub mod workflow_late_binding;
 mod workflow_run_creation;
 mod workflow_run_plan;
 mod workflow_run_projection;
@@ -213,7 +215,12 @@ pub use broker_phases::{
     BrokerObservationCause, BrokerPhase, BrokerPhaseCommit, BrokerPhaseRequest, BrokerPhaseStore,
 };
 
+pub use evidence_claims::{
+    ContractualClosureJudgment, ContractualClosureRequest, TrustedObservationRecord,
+    WorkerClaimRecord,
+};
 pub use workflow_activation::WorkflowTaskActivationPlan;
+pub use workflow_late_binding::{LateSlotBindingCommit, LateSlotBindingRequest};
 pub use workflow_run_creation::PreparedRunPublication;
 pub use workflow_run_projection::WorkflowRunProjection;
 pub use workflow_run_start::PreparedRunStart;

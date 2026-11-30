@@ -20,6 +20,8 @@ use uuid::Uuid;
 
 #[path = "common/admission_fixture.rs"]
 mod admission_fixture;
+#[path = "support/workflow_run.rs"]
+mod workflow_run;
 use admission_fixture::{
     OTHER_PROJECT, POOL, PROJECT, next_evidence, observe, seed, seed_invocation, unit,
 };
@@ -1202,4 +1204,784 @@ fn t_f003_005_store_lists_only_queued_task_assignments() {
         store.queued_task_assignments().unwrap(),
         BTreeSet::from([assigned])
     );
+}
+
+fn seed_claim_observation_fixture(
+    store: &UnleashStore,
+    object: Sha256Digest,
+    run_id: unleash_domain::RunId,
+) -> (
+    unleash_domain::ActionId,
+    unleash_domain::ActionId,
+    unleash_domain::ActionId,
+) {
+    use unleash_domain::ActionId;
+
+    store
+        .register_principal("worker-agent", "agent", "agent:worker-007")
+        .unwrap();
+    store
+        .register_principal("human-op", "user", "user:operator-007")
+        .unwrap();
+    store
+        .register_principal("verifier-svc", "service", "service:verifier-007")
+        .unwrap();
+    store
+        .register_principal("judge-sys", "system", "system:judge-007")
+        .unwrap();
+    let act_ok = ActionId::from_u128(0x7001);
+    let act_fail = ActionId::from_u128(0x7002);
+    let act_unk = ActionId::from_u128(0x7003);
+    let lineage = store.active_authority_generation().unwrap().to_string();
+    let hash = object.to_string();
+    let run_str = run_id.to_string();
+    store
+        .execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+            for (aid, state) in [
+                (act_ok, "observed_success"),
+                (act_fail, "observed_failure"),
+                (act_unk, "outcome_unknown"),
+            ] {
+                tx.execute(
+                    "INSERT INTO actions(
+                        action_id, origin_kind, control_principal_id, run_id, action_type,
+                        payload_hash, policy_revision, authority_generation, daemon_epoch, fence,
+                        state, reconcile_strategy, revision, created_at_ms, updated_at_ms
+                     ) VALUES(
+                        ?1, 'control_plane', 'verifier-svc', ?2, 'verify',
+                        ?3, 0, ?4, 1, 1, ?5, 'observe_then_decide', 1, ?6, ?6
+                     )",
+                    rusqlite::params![aid.to_string(), run_str, hash, lineage, state, now.as_i64()],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    (act_ok, act_fail, act_unk)
+}
+
+fn assert_claim_negative_cases(
+    store: &UnleashStore,
+    run_id: unleash_domain::RunId,
+    object: Sha256Digest,
+    claim_id: Uuid,
+    (act_ok, act_fail, act_unk): (
+        unleash_domain::ActionId,
+        unleash_domain::ActionId,
+        unleash_domain::ActionId,
+    ),
+) -> Uuid {
+    use unleash_domain::TimestampMs;
+    use unleash_store::{ContractualClosureRequest, TrustedObservationRecord};
+
+    // Un agent ou un utilisateur ne peut jamais émettre une observation fiable.
+    for untrusted in ["worker-agent", "human-op"] {
+        let err = store
+            .record_trusted_observation(TrustedObservationRecord {
+                evidence_id: Uuid::from_u128(0x7102),
+                run_id: Some(run_id),
+                action_id: Some(act_ok),
+                snapshot_ref: "snap:v1".to_owned(),
+                object_hash: object,
+                producer_id: untrusted.to_owned(),
+                observed_at_ms: TimestampMs::new(1001),
+                schema_version: 1,
+            })
+            .unwrap_err();
+        assert_eq!(err.reason_code(), Some(ReasonCode::EvidenceUnavailable));
+    }
+
+    // Le déclencheur SQLite interdit la conversion d'un claim en observation par UPDATE.
+    let trigger_err = store
+        .execute_in_writer_tx(WriteCriticality::Normal, move |tx, _| {
+            tx.execute(
+                "UPDATE evidence SET kind = 'observation' WHERE evidence_id = ?1",
+                [claim_id.to_string()],
+            )?;
+            Ok(())
+        })
+        .unwrap_err();
+    assert!(matches!(trigger_err, StoreError::InvariantViolation(_)));
+
+    let obs_wrong_snap = Uuid::from_u128(0x7110);
+    let obs_failed = Uuid::from_u128(0x7111);
+    let obs_unknown = Uuid::from_u128(0x7112);
+    let obs_exact = Uuid::from_u128(0x7113);
+    for (id, aid, snap) in [
+        (obs_wrong_snap, act_ok, "snap:v2"),
+        (obs_failed, act_fail, "snap:v1"),
+        (obs_unknown, act_unk, "snap:v1"),
+        (obs_exact, act_ok, "snap:v1"),
+    ] {
+        store
+            .record_trusted_observation(TrustedObservationRecord {
+                evidence_id: id,
+                run_id: Some(run_id),
+                action_id: Some(aid),
+                snapshot_ref: snap.to_owned(),
+                object_hash: object,
+                producer_id: "verifier-svc".to_owned(),
+                observed_at_ms: TimestampMs::new(1005),
+                schema_version: 1,
+            })
+            .unwrap();
+    }
+
+    for (judgment_id, observations, expected) in [
+        (0x7201_u128, vec![], ReasonCode::EvidenceUnavailable),
+        (0x7202, vec![claim_id], ReasonCode::EvidenceUnavailable),
+        (0x7203, vec![obs_wrong_snap], ReasonCode::EvidenceSnapshotMismatch),
+        (0x7204, vec![obs_failed], ReasonCode::ClaimContradicted),
+        (0x7205, vec![obs_unknown], ReasonCode::EvidenceUnavailable),
+    ] {
+        let err = store
+            .record_contractual_closure_judgment(ContractualClosureRequest {
+                judgment_evidence_id: Uuid::from_u128(judgment_id),
+                run_id: Some(run_id),
+                expected_snapshot_ref: "snap:v1".to_owned(),
+                claim_id,
+                observation_ids: observations,
+                require_observation: true,
+                object_hash: object,
+                judge_principal_id: "judge-sys".to_owned(),
+                judged_at_ms: TimestampMs::new(1010),
+                schema_version: 1,
+            })
+            .unwrap_err();
+        assert_eq!(err.reason_code(), Some(expected));
+    }
+    obs_exact
+}
+
+// T-F003-007 / AC-F003-007 / REQ-AGENT-007 — Un claim sans reçu durable, produit par une identité
+// non fiable ou fondé sur un reçu d'un autre snapshot/échec est refusé ; seule une observation
+// fiable exacte autorise un jugement distinct, conservé au redémarrage.
+#[test]
+fn t_f003_007_claim_without_receipt_or_wrong_snapshot_is_refused_until_exact_observation() {
+    use unleash_domain::{RunId, TimestampMs};
+    use unleash_store::{ContractualClosureRequest, WorkerClaimRecord};
+
+    let dir = local_test_dir("f003-007-claims").unwrap();
+    let store = UnleashStore::open(StoreConfig::new(dir.path())).unwrap();
+    let object = seed(&store, false);
+    let run_id = RunId::from_u128(0xC8);
+    let actions = seed_claim_observation_fixture(&store, object, run_id);
+
+    let claim_id = Uuid::from_u128(0x7101);
+    store
+        .record_worker_claim(WorkerClaimRecord {
+            evidence_id: claim_id,
+            run_id: Some(run_id),
+            action_id: None,
+            snapshot_ref: "snap:v1".to_owned(),
+            object_hash: object,
+            producer_id: "worker-agent".to_owned(),
+            observed_at_ms: TimestampMs::new(1000),
+            schema_version: 1,
+        })
+        .unwrap();
+
+    let obs_exact = assert_claim_negative_cases(&store, run_id, object, claim_id, actions);
+
+    // Observation exacte acceptée : jugement distinct durable + rejeu idempotent.
+    let request = ContractualClosureRequest {
+        judgment_evidence_id: Uuid::from_u128(0x7206),
+        run_id: Some(run_id),
+        expected_snapshot_ref: "snap:v1".to_owned(),
+        claim_id,
+        observation_ids: vec![obs_exact],
+        require_observation: true,
+        object_hash: object,
+        judge_principal_id: "judge-sys".to_owned(),
+        judged_at_ms: TimestampMs::new(1010),
+        schema_version: 1,
+    };
+    let accepted = store
+        .record_contractual_closure_judgment(request.clone())
+        .unwrap();
+    assert!(!accepted.replayed);
+    let replay = store.record_contractual_closure_judgment(request).unwrap();
+    assert!(replay.replayed);
+
+    let reopened = store.restart_same_lineage().unwrap();
+    let kinds: Vec<(String, String)> = reopened
+        .read_snapshot(|conn, _| {
+            let mut stmt = conn.prepare(
+                "SELECT evidence_id, kind FROM evidence
+                  WHERE evidence_id IN (?1, ?2, ?3)
+                  ORDER BY kind",
+            )?;
+            let rows = stmt
+                .query_map(
+                    rusqlite::params![
+                        claim_id.to_string(),
+                        obs_exact.to_string(),
+                        accepted.judgment_evidence_id.to_string(),
+                    ],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .unwrap();
+    assert_eq!(
+        kinds,
+        vec![
+            (claim_id.to_string(), "claim".to_owned()),
+            (
+                accepted.judgment_evidence_id.to_string(),
+                "judgment".to_owned()
+            ),
+            (obs_exact.to_string(), "observation".to_owned()),
+        ]
+    );
+}
+
+fn publish_registry_version_num(
+    fixture: &workflow_run::Fixture,
+    principal: &str,
+    project: unleash_domain::ProjectId,
+    (kind, entry, version_id, version_num): (&str, &str, &str, u32),
+    document: &serde_json::Value,
+) {
+    let bytes = unleash_protocol::canonicalize_to_vec(document).unwrap();
+    let digest = Sha256Digest::from_bytes(&bytes);
+    fixture.retain_object(&bytes, "registry_version", version_id, "content_hash");
+    let lineage = fixture.store.active_authority_generation().unwrap();
+    let (kind, entry, version_id) = (kind.to_owned(), entry.to_owned(), version_id.to_owned());
+    let principal = principal.to_owned();
+    fixture
+        .store
+        .execute_in_writer_tx(WriteCriticality::Normal, move |tx, time| {
+            let discovery = format!("{version_id}-discovery");
+            let evaluation = format!("{version_id}-evaluation");
+            tx.execute(
+                "INSERT INTO discovery_receipts
+                  (discovery_receipt_id,authority_generation,decision,content_hash,created_at_ms)
+                 VALUES (?1,?2,'reuse',?3,?4)",
+                rusqlite::params![discovery, lineage.to_string(), digest.to_string(), time.as_i64()],
+            )?;
+            tx.execute(
+                "INSERT INTO evaluation_reports
+                  (evaluation_report_id,subject_kind,subject_id,required_checks,judge_policy,
+                   result,content_hash,created_at_ms)
+                 VALUES (?1,?2,?3,'[]','fixture','passed',?4,?5)",
+                rusqlite::params![evaluation, kind, version_id, digest.to_string(), time.as_i64()],
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO registry_entries
+                  (entry_kind,scope_kind,scope_owner_key,entry_id,state,revision)
+                 VALUES (?1,'project',?2,?3,'active',1)",
+                rusqlite::params![kind, project.to_string(), entry],
+            )?;
+            tx.execute(
+                "INSERT INTO registry_versions
+                  (registry_version_id,entry_kind,scope_kind,scope_owner_key,entry_id,version,
+                   schema_version,content_hash,publication_state,author_principal_id,
+                   discovery_receipt_id,evaluation_report_id,published_at_ms)
+                 VALUES (?1,?2,'project',?3,?4,?5,1,?6,'published',?7,?8,?9,?10)",
+                rusqlite::params![
+                    version_id,
+                    kind,
+                    project.to_string(),
+                    entry,
+                    version_num,
+                    digest.to_string(),
+                    principal,
+                    discovery,
+                    evaluation,
+                    time.as_i64(),
+                ],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+}
+
+fn build_late_binding_fixture(
+    dir: &std::path::Path,
+) -> (
+    workflow_run::Fixture,
+    unleash_protocol::CommandEnvelope,
+    unleash_store::CallerAuthority,
+    unleash_domain::ProjectId,
+    serde_json::Value,
+    Sha256Digest,
+) {
+    use serde_json::json;
+    use unleash_domain::{ActorId, AgentLevel};
+
+    let actor = ActorId::new("user:f003-008-owner").unwrap();
+    let mut captured_wf = serde_json::Value::Null;
+    let (fixture, create, caller) = workflow_run::prepare(
+        StoreConfig::new(dir),
+        actor,
+        AgentLevel::N,
+        |workflow, scope, project| {
+            *scope.pointer_mut("/scopes/implementation").unwrap() = json!({
+                "scope_id": project.to_string(),
+                "scope_revision": 1
+            });
+            *workflow.pointer_mut("/budget/max_step_activations").unwrap() = json!(20);
+            *workflow
+                .pointer_mut("/bindings/future/capability_ceiling")
+                .unwrap() = json!(["fs.read"]);
+            let develop = workflow.get("body").unwrap().clone();
+            let mut review = develop.clone();
+            let review_obj = review.as_object_mut().unwrap();
+            review_obj.insert("id".to_owned(), json!("review"));
+            review_obj.insert("binding".to_owned(), json!("future"));
+            review_obj.insert("max_attempts".to_owned(), json!(3));
+            workflow.as_object_mut().unwrap().insert(
+                "body".to_owned(),
+                json!({
+                    "kind": "sequence",
+                    "id": "main",
+                    "steps": [develop, review]
+                }),
+            );
+            captured_wf = workflow.clone();
+        },
+    );
+    let project = create.project_id.unwrap();
+    let scope_hash: Sha256Digest = serde_json::from_value(
+        create.payload.get("scope_manifest_hash").unwrap().clone(),
+    )
+    .unwrap();
+    (fixture, create, caller, project, captured_wf, scope_hash)
+}
+
+fn build_role_doc(
+    id: &str,
+    ver: u32,
+    level: &str,
+    (project, principal): (unleash_domain::ProjectId, &str),
+    skill: serde_json::Value,
+    caps: &[&str],
+) -> serde_json::Value {
+    use serde_json::json;
+
+    let mut role = workflow_run::workflow_task::fixture_role(
+        id,
+        &format!("{id}-v{ver}-disc"),
+        level,
+        project,
+        principal,
+    );
+    let obj = role.as_object_mut().unwrap();
+    obj.insert("version".to_owned(), json!(ver));
+    obj.insert("entry_skill".to_owned(), skill.clone());
+    obj.insert("skills".to_owned(), json!([skill]));
+    obj.insert("requested_capabilities".to_owned(), json!(caps));
+    role
+}
+
+fn publish_v2_and_incompatible_candidates(
+    fixture: &workflow_run::Fixture,
+    principal: &str,
+    project: unleash_domain::ProjectId,
+    workflow_initial: &serde_json::Value,
+) {
+    use serde_json::json;
+
+    let scope = json!({"kind": "project", "owner_id": project});
+    let rule = json!({
+        "id": "output-shape", "validator": "json_schema", "phase": "completion",
+        "severity": "required", "on_unknown": "block", "parameters": {"target": "output"}
+    });
+    let skill_next = json!({
+        "schema_version": "unleash.skill.v1", "skill_id": "skill.fixture", "version": 2,
+        "scope": scope, "name": "Check v2", "description": "Compatible v2 skill.",
+        "instructions": "Return a JSON object.", "input_schema": {"type": "object"},
+        "output_schema": {"type": "object"}, "requested_capabilities": ["fs.read"],
+        "tools": [], "resources": [], "acl": {"read_scopes": ["project"], "requested_grants": []},
+        "evaluation_policy": {"required_checks": ["schema"], "judge_policy": "none"},
+        "contract": {"contract_id": "contract.fixture", "version": 1, "rules": [rule]},
+        "provenance": {"author": principal, "source_uri": null, "license": "Apache-2.0",
+                       "discovery_receipt_id": "skill-v2-discovery", "derived_from": []}
+    });
+    publish_registry_version_num(
+        fixture,
+        principal,
+        project,
+        ("skill", "skill.fixture", "skill-v2", 2),
+        &skill_next,
+    );
+    let mut bad_skill = skill_next;
+    let bad_obj = bad_skill.as_object_mut().unwrap();
+    bad_obj.insert("skill_id".to_owned(), json!("skill.bad-contract"));
+    bad_obj.insert("version".to_owned(), json!(1));
+    bad_obj.insert("output_schema".to_owned(), json!({"type": "array"}));
+    *bad_skill
+        .pointer_mut("/provenance/discovery_receipt_id")
+        .unwrap() = json!("skill-bad-discovery");
+    publish_registry_version_num(
+        fixture,
+        principal,
+        project,
+        ("skill", "skill.bad-contract", "skill-bad-v1", 1),
+        &bad_skill,
+    );
+
+    let next_skill_ref = json!({"id": "skill.fixture", "version": 2, "scope": scope});
+    let bad_skill_ref = json!({"id": "skill.bad-contract", "version": 1, "scope": scope});
+    let caps_read = ["fs.read"];
+    let caps_over = ["fs.read", "shell.exec"];
+    let caps_none: [&str; 0] = [];
+    for (entry, ver_id, ver_num, level, skill_ref, caps) in [
+        ("role.fixture", "role-v2", 2_u32, "N", next_skill_ref.clone(), caps_read.as_slice()),
+        ("role.fixture", "role-v3", 3, "N", next_skill_ref.clone(), caps_read.as_slice()),
+        ("role.over-cap", "role-over-cap-v1", 1, "N", next_skill_ref.clone(), caps_over.as_slice()),
+        ("role.wrong-level", "role-wrong-level-v1", 1, "N+1", next_skill_ref, caps_none.as_slice()),
+        ("role.bad-contract", "role-bad-contract-v1", 1, "N", bad_skill_ref, caps_none.as_slice()),
+    ] {
+        let doc = build_role_doc(entry, ver_num, level, (project, principal), skill_ref, caps);
+        publish_registry_version_num(
+            fixture,
+            principal,
+            project,
+            ("role", entry, ver_id, ver_num),
+            &doc,
+        );
+    }
+
+    let mut next_workflow = workflow_initial.clone();
+    next_workflow
+        .as_object_mut()
+        .unwrap()
+        .insert("version".to_owned(), json!(2));
+    *next_workflow
+        .pointer_mut("/budget/max_step_activations")
+        .unwrap() = json!(25);
+    let wf_bytes = unleash_protocol::canonicalize_to_vec(&next_workflow).unwrap();
+    let wf_hash = Sha256Digest::from_bytes(&wf_bytes);
+    fixture.retain_object(
+        &wf_bytes,
+        "workflow_version",
+        "fixture.prepared-workflow:v2",
+        "content_hash",
+    );
+    fixture
+        .store
+        .register_workflow_version("fixture.prepared-workflow:v2", "published", wf_hash)
+        .unwrap();
+}
+
+fn assert_agent_role_for_review_task(
+    fixture: &workflow_run::Fixture,
+    caller: &unleash_store::CallerAuthority,
+    cmd_id: u128,
+    agent_id: u128,
+    task_id: unleash_domain::TaskId,
+    expected_role: &str,
+) {
+    use serde_json::json;
+
+    let mut env = fixture.envelope(
+        cmd_id,
+        Uuid::from_u128(agent_id),
+        Revision::INITIAL,
+        "CreateAgent",
+    );
+    env.payload = serde_json::from_value(json!({
+        "mission_id": fixture.mission,
+        "mission_revision": 1,
+        "task_id": task_id,
+        "task_revision": 1,
+    }))
+    .unwrap();
+    fixture
+        .store
+        .create_agent_from_task(env, caller.clone())
+        .unwrap();
+    let role_ver: String = fixture
+        .store
+        .read_snapshot(|db, _| {
+            Ok(db.query_row(
+                "SELECT role_version_id FROM mission_assignments WHERE agent_id = ?1",
+                [Uuid::from_u128(agent_id).to_string()],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(role_ver, expected_role);
+}
+
+fn assert_review_activations_keep_late_binding(
+    fixture: &workflow_run::Fixture,
+    caller: &unleash_store::CallerAuthority,
+    project: unleash_domain::ProjectId,
+    (def_hash, bundle_hash): (Sha256Digest, Sha256Digest),
+) {
+    use unleash_domain::{IterationId, StepId, TaskId};
+
+    let iter_second = IterationId::from_u128(0x8201);
+    fixture
+        .store
+        .execute_in_writer_tx(WriteCriticality::Normal, move |tx, _| {
+            tx.execute(
+                "INSERT INTO workflow_iterations
+                  (iteration_id, run_id, loop_node_id, iteration_vector, state, revision)
+                 VALUES(?1, ?2, 'loop-review', '[1]', 'running', 1)",
+                rusqlite::params![iter_second.to_string(), workflow_run::RUN.to_string()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    for (cmd_id, rev, step_id, task_id, attempt, iter, ag_cmd, ag_id) in [
+        (
+            31_u128,
+            3_u64,
+            0x8002_u128,
+            0x8102_u128,
+            1_u32,
+            None,
+            41_u128,
+            0x8301_u128,
+        ),
+        (32, 4, 0x8003, 0x8103, 2, None, 42, 0x8302),
+        (33, 5, 0x8004, 0x8104, 1, Some(iter_second), 43, 0x8303),
+    ] {
+        let mut plan = fixture.plan.clone();
+        plan.daemon_epoch = fixture.store.daemon_state().unwrap().daemon_epoch;
+        plan.definition_hash = def_hash;
+        plan.effective_bundle_hash = bundle_hash;
+        plan.definition_node_id = "review".to_owned();
+        plan.iteration_id = iter;
+        plan.step_attempt = attempt;
+        plan.step_id = StepId::from_u128(step_id);
+        plan.task_id = TaskId::from_u128(task_id);
+        plan.contract_version_id = "contract-v1".to_owned();
+        plan.scope_id = project.to_string();
+        plan.scope_revision = Revision::new(1);
+        let mut act = fixture.envelope(
+            cmd_id,
+            workflow_run::RUN.as_uuid(),
+            Revision::new(rev),
+            "ActivateWorkflowTask",
+        );
+        act.payload = serde_json::from_value(serde_json::to_value(&plan).unwrap()).unwrap();
+        fixture.store.activate_workflow_task(act).unwrap();
+        assert_agent_role_for_review_task(
+            fixture,
+            caller,
+            ag_cmd,
+            ag_id,
+            TaskId::from_u128(task_id),
+            "role-v2",
+        );
+    }
+}
+
+fn assert_successor_run_migration_boundary(
+    fixture: &workflow_run::Fixture,
+    caller: &unleash_store::CallerAuthority,
+    project: unleash_domain::ProjectId,
+    scope_hash: Sha256Digest,
+) {
+    use serde_json::json;
+    use unleash_domain::{RunId, RunState};
+    use unleash_store::{
+        AggregateKind, CommandMutation, CommitCommandRequest, LateSlotBindingRequest,
+    };
+
+    let make_successor = |cmd_id: u128, run_id: RunId| {
+        let mut env = fixture.envelope(cmd_id, run_id.as_uuid(), Revision::INITIAL, "CreateRun");
+        env.payload = serde_json::from_value(json!({
+            "mission_id": fixture.mission,
+            "mission_revision": 1,
+            "workflow_version_id": "fixture.prepared-workflow:v2",
+            "scope_manifest_hash": scope_hash,
+            "predecessor_run_id": workflow_run::RUN,
+            "selection_reason": "adopt workflow v2 after quiescence",
+        }))
+        .unwrap();
+        env
+    };
+    let successor_run = RunId::from_u128(0x5902);
+    assert!(matches!(
+        fixture
+            .store
+            .create_prepared_workflow_run(make_successor(50, successor_run), caller.clone()),
+        Err(StoreError::PredecessorNotTerminal { .. })
+    ));
+
+    let mut finish = fixture.envelope(
+        51,
+        workflow_run::RUN.as_uuid(),
+        Revision::new(6),
+        "FinishRun",
+    );
+    finish.actor_ref = Some(caller.actor_id.to_string());
+    fixture
+        .store
+        .commit_command(CommitCommandRequest {
+            actor_id: caller.actor_id.clone(),
+            envelope: finish,
+            target_aggregate: AggregateKind::WorkflowRun,
+            operation_id: None,
+            receipt_state: unleash_protocol::ReceiptState::Completed,
+            result_ref: None,
+            retention_days_override: None,
+            fence_assertion: None,
+            mutation: CommandMutation::TransitionWorkflowRun {
+                run_id: workflow_run::RUN,
+                target_state: RunState::Succeeded,
+                ended_at_ms: Some(unleash_domain::TimestampMs::new(2000)),
+            },
+            events: vec![],
+            capacity_reservations: vec![],
+            budget_reservations: vec![],
+        })
+        .unwrap();
+    assert_eq!(
+        fixture
+            .store
+            .bind_late_workflow_slot(LateSlotBindingRequest {
+                run_id: workflow_run::RUN,
+                expected_revision: Revision::new(7),
+                slot_id: "future".to_owned(),
+                role_id: "role.fixture".to_owned(),
+                role_version: 3,
+                role_scope_kind: Some("project".to_owned()),
+                role_scope_owner_id: Some(project.to_string()),
+                actor_id: caller.actor_id.clone(),
+            })
+            .unwrap_err()
+            .reason_code(),
+        Some(ReasonCode::TerminalImmutable)
+    );
+    fixture
+        .store
+        .create_prepared_workflow_run(make_successor(52, successor_run), caller.clone())
+        .unwrap();
+    assert!(matches!(
+        fixture.store.create_prepared_workflow_run(
+            make_successor(53, RunId::from_u128(0x5903)),
+            caller.clone(),
+        ),
+        Err(StoreError::SuccessorExists)
+    ));
+}
+
+// T-F003-008 / AC-F003-008 / REQ-AGENT-008 — Un run actif conserve de façon immuable sa définition
+// et ses bindings engagés ; un slot `late` vierge accepte une seule liaison explicite sous plafond
+// avant activation, la conserve sur retry et itération, et la nouvelle définition n'est adoptée
+// qu'au run successeur après quiescence terminale.
+#[test]
+fn t_f003_008_engaged_workflow_and_bindings_immutable_with_late_slot_under_ceiling() {
+    use unleash_domain::{StepId, TaskId};
+    use unleash_store::LateSlotBindingRequest;
+
+    let dir = local_test_dir("f003-008-immutability").unwrap();
+    let (fixture, create, caller, project, workflow_initial, scope_hash) =
+        build_late_binding_fixture(dir.path());
+    fixture
+        .store
+        .create_prepared_workflow_run(create, caller.clone())
+        .unwrap();
+    fixture
+        .store
+        .start_prepared_workflow_run(
+            fixture.envelope(23, workflow_run::RUN.as_uuid(), Revision::new(1), "StartRun"),
+            caller.clone(),
+        )
+        .unwrap();
+
+    let (def_hash, bundle_hash): (Sha256Digest, Sha256Digest) = fixture
+        .store
+        .read_snapshot(|db, _| {
+            let (def, bundle): (String, String) = db.query_row(
+                "SELECT v.content_hash, r.effective_bundle_hash FROM workflow_runs r
+                 JOIN workflow_versions v USING(workflow_version_id) WHERE r.run_id = ?1",
+                [workflow_run::RUN.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            Ok((def.parse().unwrap(), bundle.parse().unwrap()))
+        })
+        .unwrap();
+    publish_v2_and_incompatible_candidates(
+        &fixture,
+        caller.actor_id.as_str(),
+        project,
+        &workflow_initial,
+    );
+
+    let bind_req = |rev: u64, slot: &str, role_id: &str, role_ver: u32| LateSlotBindingRequest {
+        run_id: workflow_run::RUN,
+        expected_revision: Revision::new(rev),
+        slot_id: slot.to_owned(),
+        role_id: role_id.to_owned(),
+        role_version: role_ver,
+        role_scope_kind: Some("project".to_owned()),
+        role_scope_owner_id: Some(project.to_string()),
+        actor_id: caller.actor_id.clone(),
+    };
+    assert_eq!(
+        fixture
+            .store
+            .bind_late_workflow_slot(bind_req(2, "developer", "role.fixture", 2))
+            .unwrap_err()
+            .reason_code(),
+        Some(ReasonCode::BindingAlreadyEngaged)
+    );
+
+    let mut unbound_plan = fixture.plan.clone();
+    unbound_plan.daemon_epoch = fixture.store.daemon_state().unwrap().daemon_epoch;
+    unbound_plan.definition_hash = def_hash;
+    unbound_plan.effective_bundle_hash = bundle_hash;
+    unbound_plan.definition_node_id = "review".to_owned();
+    unbound_plan.step_id = StepId::from_u128(0x8001);
+    unbound_plan.task_id = TaskId::from_u128(0x8101);
+    unbound_plan.contract_version_id = "contract-v1".to_owned();
+    unbound_plan.scope_id = project.to_string();
+    unbound_plan.scope_revision = Revision::new(1);
+    let mut unbound_act = fixture.envelope(
+        30,
+        workflow_run::RUN.as_uuid(),
+        Revision::new(2),
+        "ActivateWorkflowTask",
+    );
+    unbound_act.payload =
+        serde_json::from_value(serde_json::to_value(&unbound_plan).unwrap()).unwrap();
+    assert!(matches!(
+        fixture.store.activate_workflow_task(unbound_act),
+        Err(StoreError::InvalidArgument { .. })
+    ));
+
+    for incompatible in ["role.over-cap", "role.wrong-level", "role.bad-contract"] {
+        assert_eq!(
+            fixture
+                .store
+                .bind_late_workflow_slot(bind_req(2, "future", incompatible, 1))
+                .unwrap_err()
+                .reason_code(),
+            Some(ReasonCode::IncompatibleRole)
+        );
+    }
+
+    let bound = fixture
+        .store
+        .bind_late_workflow_slot(bind_req(2, "future", "role.fixture", 2))
+        .unwrap();
+    assert_eq!(bound.run_revision, Revision::new(3));
+    assert_eq!(bound.role_version_id, "role-v2");
+    assert_eq!(bound.entry_skill_version_id, "skill-v2");
+    assert_eq!(bound.skill_bound_event_ids.len(), 1);
+    assert_eq!(
+        fixture
+            .store
+            .bind_late_workflow_slot(bind_req(3, "future", "role.fixture", 3))
+            .unwrap_err()
+            .reason_code(),
+        Some(ReasonCode::BindingAlreadyEngaged)
+    );
+
+    assert_review_activations_keep_late_binding(
+        &fixture,
+        &caller,
+        project,
+        (def_hash, bundle_hash),
+    );
+    assert_successor_run_migration_boundary(&fixture, &caller, project, scope_hash);
 }

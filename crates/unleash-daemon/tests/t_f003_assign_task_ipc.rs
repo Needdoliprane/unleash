@@ -6,17 +6,19 @@
     reason = "Fixture IPC isolée et assertions de contrat"
 )]
 
-#[path = "../../unleash-store/tests/support/workflow_task.rs"]
-mod workflow_task;
+#[path = "../../unleash-store/tests/support/workflow_run.rs"]
+mod workflow_run;
+use workflow_run::workflow_task;
 
 use serde_json::{Map, Value, json};
 use std::{os::unix::fs::PermissionsExt, path::Path};
-use unleash_client::{ClientConfig, UnleashClient};
+use unleash_client::{ClientConfig, ClientError, UnleashClient};
 use unleash_daemon::{DaemonConfig, DaemonStartOutcome, UnleashDaemon};
-use unleash_domain::{ActorId, RequestId, Revision, Sha256Digest};
+use unleash_domain::{ActorId, AgentLevel, CommandId, RequestId, Revision, RunId, Sha256Digest};
 use unleash_platform::{current_boot_identity, effective_uid};
 use unleash_protocol::{
-    ClientKind, CommandEnvelope, CommandReceipt, ProtocolVersion, QueryEnvelope,
+    ClientKind, CommandEnvelope, CommandReceipt, ProtocolVersion, QueryEnvelope, ReasonCode,
+    canonicalize_to_vec,
 };
 use unleash_store::{StoreConfig, UnleashStore};
 use unleash_testkit::local_test_dir;
@@ -186,4 +188,279 @@ fn assert_one_queued_assignment(
             Ok(())
         })
         .unwrap();
+}
+
+struct IpcWorkflowSeed {
+    base_envelope: CommandEnvelope,
+    mission_id: unleash_domain::MissionId,
+    scope_hash: Sha256Digest,
+    def_v1: Sha256Digest,
+    def_v2: Sha256Digest,
+}
+
+fn seed_two_workflow_versions(store_config: StoreConfig, actor: ActorId) -> IpcWorkflowSeed {
+    let mut workflow_v1 = Value::Null;
+    let (fixture, create, _caller) =
+        workflow_run::prepare(store_config, actor, AgentLevel::N, |wf, scope, project| {
+            *scope.pointer_mut("/scopes/implementation").unwrap() = json!({
+                "scope_id": project.to_string(),
+                "scope_revision": 1
+            });
+            workflow_v1 = wf.clone();
+        });
+    let def_v1: Sha256Digest = fixture
+        .store
+        .read_snapshot(|db, _| {
+            let hash: String = db.query_row(
+                "SELECT content_hash FROM workflow_versions WHERE workflow_version_id = ?1",
+                [workflow_run::PUBLISHED],
+                |row| row.get(0),
+            )?;
+            Ok(hash.parse().unwrap())
+        })
+        .unwrap();
+    let mut workflow_v2 = workflow_v1;
+    workflow_v2
+        .as_object_mut()
+        .unwrap()
+        .insert("version".to_owned(), json!(2));
+    *workflow_v2
+        .pointer_mut("/budget/max_step_activations")
+        .unwrap() = json!(25);
+    let bytes_v2 = canonicalize_to_vec(&workflow_v2).unwrap();
+    let def_v2 = Sha256Digest::from_bytes(&bytes_v2);
+    fixture.retain_object(
+        &bytes_v2,
+        "workflow_version",
+        "fixture.prepared-workflow:v2",
+        "content_hash",
+    );
+    fixture
+        .store
+        .register_workflow_version("fixture.prepared-workflow:v2", "published", def_v2)
+        .unwrap();
+    let scope_hash: Sha256Digest = serde_json::from_value(
+        create.payload.get("scope_manifest_hash").unwrap().clone(),
+    )
+    .unwrap();
+    let mission_id = fixture.mission;
+    fixture.store.shutdown().unwrap();
+    IpcWorkflowSeed {
+        base_envelope: create,
+        mission_id,
+        scope_hash,
+        def_v1,
+        def_v2,
+    }
+}
+
+fn build_create_run_cmd(
+    seed: &IpcWorkflowSeed,
+    cmd_num: u128,
+    run_id: RunId,
+    (version, digest): (u32, Sha256Digest),
+    predecessor: Option<RunId>,
+) -> CommandEnvelope {
+    CommandEnvelope {
+        request_id: RequestId::from_u128(cmd_num),
+        command_id: CommandId::from_u128(cmd_num),
+        command_type: "CreateRun".to_owned(),
+        aggregate_id: run_id.as_uuid(),
+        expected_revision: Revision::INITIAL,
+        payload: serde_json::from_value(json!({
+            "mission_id": seed.mission_id,
+            "source": {
+                "kind": "workflow_version",
+                "id": "workflow.merge-only",
+                "version": version,
+                "digest": digest,
+            },
+            "purpose": "operational",
+            "predecessor_run_id": predecessor,
+            "selection_reason": "IPC F003-008 migration boundary test",
+            "scope_ref": seed.scope_hash,
+        }))
+        .unwrap(),
+        ..seed.base_envelope.clone()
+    }
+}
+
+async fn query_run_ipc(
+    client: &mut UnleashClient,
+    project_id: Option<unleash_domain::ProjectId>,
+    req_num: u128,
+    run_id: RunId,
+) -> Value {
+    client
+        .query(&QueryEnvelope {
+            protocol_version: ProtocolVersion,
+            request_id: RequestId::from_u128(req_num),
+            query_type: "GetRun".to_owned(),
+            project_id,
+            payload: Map::from_iter([("run_id".to_owned(), json!(run_id))]),
+        })
+        .await
+        .unwrap()
+        .result
+}
+
+fn assert_remote_reason(err: ClientError, expected: ReasonCode) {
+    assert!(
+        matches!(err, ClientError::Remote(remote) if remote.reason_code == Some(expected)),
+        "expected remote reason {expected:?}"
+    );
+}
+
+async fn assert_successor_adopted_after_restart(
+    daemon_config: DaemonConfig,
+    seed: &IpcWorkflowSeed,
+    initial_run: RunId,
+    successor_run: RunId,
+) {
+    let DaemonStartOutcome::Started(restarted) =
+        UnleashDaemon::start(daemon_config).await.unwrap()
+    else {
+        panic!("Le daemon local doit redémarrer");
+    };
+    let mut client = UnleashClient::connect(ClientConfig::new(
+        restarted.socket_path().to_owned(),
+        ClientKind::Cli,
+        "0.1.0",
+    ))
+    .await
+    .unwrap();
+    client
+        .send_command(&build_create_run_cmd(
+            seed,
+            0x8805,
+            successor_run,
+            (2, seed.def_v2),
+            Some(initial_run),
+        ))
+        .await
+        .unwrap();
+    let adopted =
+        query_run_ipc(&mut client, seed.base_envelope.project_id, 0x8806, successor_run).await;
+    assert_eq!(
+        adopted.get("workflow_version_id").and_then(Value::as_str),
+        Some("fixture.prepared-workflow:v2")
+    );
+    let duplicate = client
+        .send_command(&build_create_run_cmd(
+            seed,
+            0x8807,
+            RunId::from_u128(0x5903),
+            (2, seed.def_v2),
+            Some(initial_run),
+        ))
+        .await
+        .unwrap_err();
+    assert_remote_reason(duplicate, ReasonCode::SuccessorExists);
+    drop(client);
+    restarted
+        .shutdown_graceful("finish IPC F003-008 migration boundary")
+        .await
+        .unwrap();
+}
+
+// T-F003-008 / AC-F003-008 / REQ-AGENT-008 — Via IPC, un run actif reste sur v1 malgré la
+// publication de v2 et un successeur v2 n'est accepté qu'après transition terminale du prédécesseur.
+#[tokio::test]
+async fn t_f003_008_ipc_run_keeps_v1_after_v2_publication_and_adopts_v2_on_quiescent_successor() {
+    let data = local_test_dir("f003-008-ipc-data").unwrap();
+    let rendezvous = local_test_dir("f003-008-ipc-rdv").unwrap();
+    std::fs::set_permissions(rendezvous.path(), PermissionsExt::from_mode(0o700)).unwrap();
+    let store_config = local_store_config(data.path());
+    let actor = ActorId::new(format!("uid:{}", effective_uid())).unwrap();
+    let seed = tokio::task::spawn_blocking({
+        let cfg = store_config.clone();
+        move || seed_two_workflow_versions(cfg, actor)
+    })
+    .await
+    .unwrap();
+
+    let daemon_config = DaemonConfig {
+        data_root: Some(data.path().to_path_buf()),
+        rendezvous_dir: Some(rendezvous.path().to_path_buf()),
+        ..DaemonConfig::default()
+    };
+    let DaemonStartOutcome::Started(daemon) =
+        UnleashDaemon::start(daemon_config.clone()).await.unwrap()
+    else {
+        panic!("Le daemon local doit démarrer");
+    };
+    let mut client = UnleashClient::connect(ClientConfig::new(
+        daemon.socket_path().to_owned(),
+        ClientKind::Cli,
+        "0.1.0",
+    ))
+    .await
+    .unwrap();
+
+    let initial_run = workflow_run::RUN;
+    client
+        .send_command(&build_create_run_cmd(
+            &seed,
+            0x8801,
+            initial_run,
+            (1, seed.def_v1),
+            None,
+        ))
+        .await
+        .unwrap();
+    let start_cmd = CommandEnvelope {
+        request_id: RequestId::from_u128(0x8802),
+        command_id: CommandId::from_u128(0x8802),
+        command_type: "StartRun".to_owned(),
+        aggregate_id: initial_run.as_uuid(),
+        expected_revision: Revision::new(1),
+        payload: Map::new(),
+        ..seed.base_envelope.clone()
+    };
+    client.send_command(&start_cmd).await.unwrap();
+
+    let successor_run = RunId::from_u128(0x5902);
+    let err = client
+        .send_command(&build_create_run_cmd(
+            &seed,
+            0x8803,
+            successor_run,
+            (2, seed.def_v2),
+            Some(initial_run),
+        ))
+        .await
+        .unwrap_err();
+    assert_remote_reason(err, ReasonCode::PredecessorNotTerminal);
+    let active =
+        query_run_ipc(&mut client, seed.base_envelope.project_id, 0x8804, initial_run).await;
+    assert_eq!(
+        active.get("workflow_version_id").and_then(Value::as_str),
+        Some(workflow_run::PUBLISHED)
+    );
+    assert_eq!(active.get("state").and_then(Value::as_str), Some("running"));
+    drop(client);
+    daemon
+        .shutdown_graceful("transition run v1 to terminal")
+        .await
+        .unwrap();
+    drop(daemon);
+
+    tokio::task::spawn_blocking(move || {
+        let store = UnleashStore::open(store_config).unwrap();
+        store
+            .execute_in_writer_tx(unleash_store::WriteCriticality::Normal, move |tx, now| {
+                tx.execute(
+                    "UPDATE workflow_runs SET state = 'succeeded', ended_at_ms = ?1
+                      WHERE run_id = ?2",
+                    rusqlite::params![now.as_i64(), initial_run.to_string()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        store.shutdown().unwrap();
+    })
+    .await
+    .unwrap();
+
+    assert_successor_adopted_after_restart(daemon_config, &seed, initial_run, successor_run).await;
 }

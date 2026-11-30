@@ -245,8 +245,8 @@ pub(crate) fn verify_definition(
         )?;
         if run.has_manifest {
             crate::workflow_run_plan::verify_activation(
-                conn,
-                store.config(),
+                (conn, store.config()),
+                RunId::from_uuid(req.envelope.aggregate_id),
                 &run.mission_id,
                 &run.version_id,
                 &plan,
