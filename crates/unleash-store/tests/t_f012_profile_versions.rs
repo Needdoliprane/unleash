@@ -1442,9 +1442,11 @@ fn write_unqualified_profile(store: &UnleashStore) -> Result<(), StoreError> {
 fn profile_rows(store: &UnleashStore) -> i64 {
     store
         .read_snapshot(|conn, _| {
-            Ok(conn.query_row("SELECT COUNT(*) FROM provider_profiles", [], |row| {
-                row.get(0)
-            })?)
+            Ok(
+                conn.query_row("SELECT COUNT(*) FROM provider_profiles", [], |row| {
+                    row.get(0)
+                })?,
+            )
         })
         .unwrap()
 }
@@ -1482,7 +1484,11 @@ fn t_f012_002_provider_profile_row_without_configured_identity_is_refused_at_wri
         written.as_ref().is_err(),
         "ligne de profil sans identité configurée acceptée : {written:?}"
     );
-    assert_eq!(profile_rows(&store), 0, "une ligne sans identité a été écrite");
+    assert_eq!(
+        profile_rows(&store),
+        0,
+        "une ligne sans identité a été écrite"
+    );
     store.shutdown().unwrap();
 }
 
@@ -1556,7 +1562,11 @@ fn t_f012_002_rejects_non_uuid_generation_profile_without_effects() {
         .unwrap();
     store.shutdown().unwrap();
     let store = UnleashStore::open(config).unwrap();
-    assert_eq!(profile_rows(&store), 0, "une ligne sans identité est apparue");
+    assert_eq!(
+        profile_rows(&store),
+        0,
+        "une ligne sans identité est apparue"
+    );
     assert_eq!(unqualified_rows(&store), 0);
     assert_eq!(counts(&store), (0, 0, 0, 0));
     store
@@ -1697,7 +1707,7 @@ fn t_f012_002_current_schema_refuses_incomplete_identity_and_mutation_of_a_confi
     let statements = [
         format!(
             "UPDATE provider_profiles SET profile_id = '{other}' WHERE profile_id = '{configured}'",
-            other = Uuid::from_u128(0xff).to_string()
+            other = Uuid::from_u128(0xff)
         ),
         format!(
             "UPDATE provider_profiles SET pricing_version = 'changed' WHERE profile_id = '{configured}'"
