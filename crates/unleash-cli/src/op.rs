@@ -31,17 +31,21 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, Stderr, Stdout, stderr, stdout};
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
-use unleash_cli::resolve_socket_path;
+use unleash_cli::{CliError, resolve_socket_path};
 use unleash_client::{ClientConfig, ClientError, UnleashClient};
 use unleash_domain::{AuthorityGeneration, CommandId, ProjectId, RequestId, Revision};
+use unleash_platform::PlatformError;
 use unleash_protocol::{
-    ClientKind, CommandEnvelope, CommandReceipt, ErrorCode, EventCursor, IpcError, MAX_FRAME_BYTES,
-    ProtocolError, ProtocolVersion, QueryEnvelope, ReasonCode, ReceiptState, SubscribeEventsFrame,
-    SubscribeEventsRequest, from_json_str_strict, parse_json_value_strict,
+    ClientKind, CommandEnvelope, CommandReceipt, ErrorCode, EventCursor, IpcError, LineageStatus,
+    MAX_FRAME_BYTES, ProtocolError, ProtocolVersion, QueryEnvelope, ReasonCode, ReceiptState,
+    RetryClass, SubscribeEventsFrame, SubscribeEventsRequest, from_json_str_strict,
+    parse_json_value_strict,
 };
 use uuid::Uuid;
 
-use crate::{CliExit as OpExit, ipc_error_exit, receipt_state_exit};
+use crate::{
+    CliExit as OpExit, client_error_exit, ipc_error_exit, platform_error_exit, receipt_state_exit,
+};
 
 /// Taille de lot demandée à `SubscribeEvents`.
 const WATCH_BATCH_LIMIT: u32 = 128;
@@ -64,6 +68,10 @@ enum OpError {
     #[error("Argument `unleash op` invalide : {0}")]
     Argument(String),
 
+    /// Erreur plateforme lors de la résolution du chemin socket par défaut.
+    #[error("Erreur plateforme : {0}")]
+    Platform(#[from] PlatformError),
+
     /// Refus du daemon, restitué champ pour champ.
     #[error(
         "Refus du daemon {code} ({reason}) : {message}",
@@ -73,6 +81,16 @@ enum OpError {
     )]
     Refused(IpcError),
 
+    /// Erreur client IPC ou protocolaire avant une phase à issue incertaine.
+    #[error("{error}")]
+    Client {
+        /// Erreur sous-jacente du client IPC.
+        #[source]
+        error: ClientError,
+        /// Indique si l'erreur survient dans le contexte d'une mutation.
+        command_sent: bool,
+    },
+
     /// Daemon ou transport indisponible, sans effet à inspecter.
     #[error("Daemon ou transport indisponible : {detail}")]
     Unavailable {
@@ -81,10 +99,15 @@ enum OpError {
     },
 
     /// Issue d'une commande envoyée restant à inspecter par `unleash op receipt`.
-    #[error("Issue de la commande {command_id} restant à inspecter : {detail}")]
+    #[error(
+        "Issue de la commande {command_id} (lignée {authority_generation}) \
+         restant à inspecter : {detail}"
+    )]
     Unknown {
         /// Identifiant à utiliser pour retrouver le reçu.
         command_id: CommandId,
+        /// Lignée d'autorité épinglée pour cette intention.
+        authority_generation: AuthorityGeneration,
         /// Cause observée.
         detail: String,
     },
@@ -106,10 +129,15 @@ impl OpError {
     fn exit(&self) -> OpExit {
         match self {
             Self::Argument(_) => OpExit::Usage,
+            Self::Platform(error) => platform_error_exit(error),
             Self::Refused(refusal) => ipc_error_exit(refusal),
+            Self::Client {
+                error,
+                command_sent,
+            } => client_error_exit(error, *command_sent),
             Self::Unavailable { .. } => OpExit::Unavailable,
             Self::Unknown { .. } => OpExit::Unknown,
-            Self::Output(_) | Self::Json(_) => OpExit::Output,
+            Self::Output(_) | Self::Json(_) => OpExit::Busy,
             Self::ConsumerClosed => OpExit::Success,
         }
     }
@@ -125,34 +153,134 @@ fn receipt_exit(receipt: &CommandReceipt) -> OpExit {
 enum Phase {
     Connect,
     Read,
-    Command(CommandId),
-}
-
-fn frame_too_large(length: u32, max: u32) -> String {
-    format!(
-        "trame de {length} octets au-delà du plafond de {max} octets annoncé par le daemon ; \
-         réduisez la charge utile ou paginez"
-    )
+    Command {
+        command_id: CommandId,
+        authority_generation: AuthorityGeneration,
+    },
 }
 
 fn classify(error: ClientError, phase: Phase) -> OpError {
     match error {
         ClientError::Remote(refusal) => OpError::Refused(refusal),
-        ClientError::Protocol(ProtocolError::ProtocolIncompatible { version }) => {
-            OpError::Argument(format!("version de protocole incompatible : {version}"))
-        }
-        ClientError::Protocol(ProtocolError::FrameTooLarge { length, max }) => {
-            OpError::Argument(frame_too_large(length, max))
-        }
         other => match phase {
-            Phase::Command(command_id) => OpError::Unknown {
+            Phase::Command {
                 command_id,
+                authority_generation,
+            } if client_error_exit(&other, true) == OpExit::Unknown => OpError::Unknown {
+                command_id,
+                authority_generation,
                 detail: other.to_string(),
             },
-            Phase::Connect | Phase::Read => OpError::Unavailable {
-                detail: other.to_string(),
+            Phase::Command { .. } => OpError::Client {
+                error: other,
+                command_sent: true,
+            },
+            Phase::Connect | Phase::Read => OpError::Client {
+                error: other,
+                command_sent: false,
             },
         },
+    }
+}
+
+fn platform_wire(error: &PlatformError) -> (ErrorCode, Option<ReasonCode>, RetryClass) {
+    match error {
+        PlatformError::ForbiddenDocumentationPath { .. }
+        | PlatformError::InvalidPath { .. }
+        | PlatformError::SocketPathTooLong { .. } => {
+            (ErrorCode::InvalidArgument, None, RetryClass::Never)
+        }
+        PlatformError::PeerUidMismatch { .. } => {
+            (ErrorCode::AuthenticationFailed, None, RetryClass::Never)
+        }
+        PlatformError::PermissionDenied { .. } => {
+            (ErrorCode::CapabilityDenied, None, RetryClass::Never)
+        }
+        _ => (ErrorCode::InternalFailure, None, RetryClass::AfterBackoff),
+    }
+}
+
+fn client_wire(
+    error: &ClientError,
+    command_sent: bool,
+) -> (ErrorCode, Option<ReasonCode>, RetryClass) {
+    match error {
+        ClientError::Remote(refusal) => (refusal.code, refusal.reason_code, refusal.retry_class),
+        ClientError::Platform(platform) => platform_wire(platform),
+        ClientError::Protocol(protocol) => match protocol {
+            ProtocolError::ProtocolIncompatible { .. } => {
+                (ErrorCode::ProtocolIncompatible, None, RetryClass::Never)
+            }
+            ProtocolError::FrameTooLarge { .. }
+            | ProtocolError::DuplicateKey { .. }
+            | ProtocolError::Validation(_) => (ErrorCode::InvalidArgument, None, RetryClass::Never),
+            _ if command_sent => (
+                ErrorCode::OutcomeUnknown,
+                None,
+                RetryClass::AfterReconciliation,
+            ),
+            _ => (ErrorCode::InternalFailure, None, RetryClass::AfterBackoff),
+        },
+        ClientError::UploadTooLarge { .. } | ClientError::UnknownCommand { .. } => {
+            (ErrorCode::InvalidArgument, None, RetryClass::Never)
+        }
+        ClientError::StaleLineageLocked { .. } => (
+            ErrorCode::StaleFence,
+            Some(ReasonCode::StaleAuthorityGeneration),
+            RetryClass::Never,
+        ),
+        ClientError::LocalIdempotencyConflict { .. } => {
+            (ErrorCode::IdempotencyConflict, None, RetryClass::Never)
+        }
+        ClientError::AlreadyTerminal { .. } => (
+            ErrorCode::ContractViolation,
+            Some(ReasonCode::TerminalImmutable),
+            RetryClass::Never,
+        ),
+        ClientError::Timeout { .. } => (
+            ErrorCode::OutcomeUnknown,
+            None,
+            if command_sent {
+                RetryClass::AfterReconciliation
+            } else {
+                RetryClass::AfterBackoff
+            },
+        ),
+        ClientError::Disconnected { operation } if *operation == "CommandReceipt" => (
+            ErrorCode::OutcomeUnknown,
+            None,
+            RetryClass::AfterReconciliation,
+        ),
+        _ if command_sent => (
+            ErrorCode::OutcomeUnknown,
+            None,
+            RetryClass::AfterReconciliation,
+        ),
+        _ => (ErrorCode::InternalFailure, None, RetryClass::AfterBackoff),
+    }
+}
+
+fn error_wire(error: &OpError) -> (ErrorCode, Option<ReasonCode>, RetryClass) {
+    match error {
+        OpError::Argument(_) => (ErrorCode::InvalidArgument, None, RetryClass::Never),
+        OpError::Platform(platform) => platform_wire(platform),
+        OpError::Refused(refusal) => (refusal.code, refusal.reason_code, refusal.retry_class),
+        OpError::Client {
+            error,
+            command_sent,
+        } => client_wire(error, *command_sent),
+        OpError::Unavailable { .. } => {
+            (ErrorCode::InternalFailure, None, RetryClass::AfterBackoff)
+        }
+        OpError::Unknown { .. } => (
+            ErrorCode::OutcomeUnknown,
+            None,
+            RetryClass::AfterReconciliation,
+        ),
+        OpError::Output(_) | OpError::Json(_) => {
+            (ErrorCode::InternalFailure, None, RetryClass::Never)
+        }
+        OpError::ConsumerClosed => (ErrorCode::InternalFailure, None, RetryClass::Never),
     }
 }
 
@@ -161,6 +289,8 @@ fn classify(error: ClientError, phase: Phase) -> OpError {
 struct Context {
     operation: Option<String>,
     request_id: Option<RequestId>,
+    command_id: Option<CommandId>,
+    authority_generation: Option<AuthorityGeneration>,
 }
 
 /// Diagnostic d'échec : le refus du daemon garde ses champs du fil, jamais reformulés.
@@ -172,6 +302,33 @@ fn failure(error: &OpError, context: &Context) -> Value {
         && let Value::Object(wire) = serde_json::to_value(refusal).unwrap_or(Value::Null)
     {
         fields.extend(wire);
+    } else {
+        let (code, reason_code, retry_class) = error_wire(error);
+        fields.insert(String::from("code"), json!(code));
+        fields.insert(String::from("reason_code"), json!(reason_code));
+        fields.insert(String::from("retry_class"), json!(retry_class));
+    }
+    let command_id = match error {
+        OpError::Unknown { command_id, .. } => Some(*command_id),
+        _ => context.command_id,
+    };
+    let authority_generation = match error {
+        OpError::Unknown {
+            authority_generation,
+            ..
+        } => Some(*authority_generation),
+        _ => context.authority_generation,
+    };
+    if let Some(command_id) = command_id
+        && matches!(fields.get("command_id"), None | Some(Value::Null))
+    {
+        fields.insert(String::from("command_id"), json!(command_id));
+    }
+    if let Some(authority_generation) = authority_generation {
+        fields.insert(
+            String::from("authority_generation"),
+            json!(authority_generation),
+        );
     }
     if let Some(operation) = &context.operation {
         fields.insert(String::from("operation"), Value::String(operation.clone()));
@@ -452,6 +609,7 @@ async fn resolve_socket(explicit: Option<&Path>) -> Result<PathBuf, OpError> {
     let Some(path) = explicit else {
         return match tokio::task::spawn_blocking(|| resolve_socket_path(None)).await {
             Ok(Ok(path)) => Ok(path),
+            Ok(Err(CliError::Platform(error))) => Err(OpError::Platform(error)),
             Ok(Err(error)) => Err(OpError::Unavailable {
                 detail: error.to_string(),
             }),
@@ -519,6 +677,11 @@ async fn run(
                     )));
                 }
             };
+            if let Some((command_id, authority_generation)) = explicit_identity {
+                context.command_id = Some(command_id);
+                context.authority_generation = Some(authority_generation);
+            }
+            context.operation = Some(operation.clone());
             Prepared::Command(PreparedCommand {
                 operation: operation.clone(),
                 aggregate: options.aggregate,
@@ -529,9 +692,12 @@ async fn run(
                 wait: options.wait,
             })
         }
-        OpCommand::Receipt { command_id } => Prepared::Receipt {
-            command_id: CommandId::from_uuid(*command_id),
-        },
+        OpCommand::Receipt { command_id } => {
+            let command_id = CommandId::from_uuid(*command_id);
+            context.operation = Some(String::from("GetCommandReceipt"));
+            context.command_id = Some(command_id);
+            Prepared::Receipt { command_id }
+        }
         OpCommand::Watch { after } => Prepared::Watch {
             start: after.as_deref().map(parse_cursor).transpose()?,
         },
@@ -696,6 +862,8 @@ async fn command(
             client.hello().authority_generation,
         )
     });
+    context.command_id = Some(command_id);
+    context.authority_generation = Some(authority_generation);
     let envelope = CommandEnvelope {
         protocol_version: ProtocolVersion,
         request_id: RequestId::from_uuid(Uuid::new_v4()),
@@ -712,10 +880,26 @@ async fn command(
     let mut receipt = client
         .send_command(&envelope)
         .await
-        .map_err(|error| classify(error, Phase::Command(command_id)))?;
+        .map_err(|error| {
+            classify(
+                error,
+                Phase::Command {
+                    command_id,
+                    authority_generation,
+                },
+            )
+        })?;
     let mut code = receipt_exit(&receipt);
     if request.wait && receipt.state == ReceiptState::Accepted {
-        match follow(client, command_id, timeout, receipt.clone()).await {
+        match follow(
+            client,
+            command_id,
+            authority_generation,
+            timeout,
+            receipt.clone(),
+        )
+        .await
+        {
             Followed::Terminal(latest) => {
                 receipt = latest;
                 code = receipt_exit(&receipt);
@@ -723,13 +907,25 @@ async fn command(
             Followed::Pending(latest) => {
                 receipt = latest;
                 streams.data(&command_document(&envelope, &receipt)).await?;
+                let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
                 streams
                     .diagnostic(&json!({
                         "diagnostic": "wait_timeout",
+                        "error": format!(
+                            "Délai d'attente de {timeout_ms} ms dépassé pour {command_id} \
+                             (lignée {authority_generation})"
+                        ),
+                        "exit_code": OpExit::Unknown as u8,
+                        "code": ErrorCode::OutcomeUnknown,
+                        "reason_code": Option::<ReasonCode>::None,
+                        "retry_class": RetryClass::AfterReconciliation,
+                        "operation": envelope.command_type,
+                        "request_id": envelope.request_id,
                         "command_id": command_id,
+                        "authority_generation": authority_generation,
                         "operation_id": receipt.operation_id,
                         "receipt_state": receipt.state,
-                        "timeout_ms": u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+                        "timeout_ms": timeout_ms,
                     }))
                     .await;
                 return Ok(OpExit::Unknown);
@@ -766,23 +962,51 @@ enum Followed {
 async fn follow(
     client: &mut UnleashClient,
     command_id: CommandId,
+    authority_generation: AuthorityGeneration,
     timeout: Duration,
     mut latest: CommandReceipt,
 ) -> Followed {
     let deadline = Instant::now() + timeout;
     loop {
+        if Instant::now() >= deadline {
+            return Followed::Pending(latest);
+        }
         let request_id = RequestId::from_uuid(Uuid::new_v4());
         let inspection =
             tokio::time::timeout_at(deadline, client.get_command_receipt(request_id, command_id))
                 .await;
         match inspection {
             Ok(Ok(found)) => {
+                if found.lineage_status != LineageStatus::Current {
+                    return Followed::Failed(
+                        latest,
+                        OpError::Unknown {
+                            command_id,
+                            authority_generation,
+                            detail: format!(
+                                "le reçu inspecté appartient à une lignée historique ({})",
+                                found.authority_generation
+                            ),
+                        },
+                    );
+                }
                 latest = found.receipt;
                 if latest.state != ReceiptState::Accepted {
                     return Followed::Terminal(latest);
                 }
             }
-            Ok(Err(error)) => return Followed::Failed(latest, classify(error, Phase::Read)),
+            Ok(Err(error)) => {
+                return Followed::Failed(
+                    latest,
+                    classify(
+                        error,
+                        Phase::Command {
+                            command_id,
+                            authority_generation,
+                        },
+                    ),
+                );
+            }
             Err(_) => return Followed::Pending(latest),
         }
         let next_poll = (Instant::now() + RECEIPT_POLL_INTERVAL).min(deadline);
@@ -933,5 +1157,156 @@ async fn watch(
         if let Some(code) = result {
             return Ok(code);
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn op_classify_matches_f015_platform_and_protocol_exit_codes() {
+        // Plateforme : 2 / 3 / 5
+        assert_eq!(
+            OpError::Platform(PlatformError::InvalidPath {
+                path: String::from("bad"),
+                reason: String::from("nul"),
+            })
+            .exit(),
+            OpExit::Usage
+        );
+        assert_eq!(
+            classify(
+                ClientError::Platform(PlatformError::PeerUidMismatch {
+                    expected_uid: 1000,
+                    actual_uid: 1001,
+                }),
+                Phase::Connect,
+            )
+            .exit(),
+            OpExit::Denied
+        );
+        assert_eq!(
+            classify(
+                ClientError::Platform(PlatformError::RuntimeRootUnavailable {
+                    root: String::from("/run/user/1000"),
+                    rendezvous_dir: String::from("/run/user/1000/unleash"),
+                    reason: String::from("absent"),
+                    remediation: String::from("loginctl"),
+                }),
+                Phase::Connect,
+            )
+            .exit(),
+            OpExit::Unavailable
+        );
+
+        // Protocole : 2 / 5 / 8 avant commande
+        let incompatible = ProtocolError::ProtocolIncompatible {
+            version: String::from("unleash.ipc.v1"),
+        };
+        assert_eq!(
+            classify(ClientError::Protocol(incompatible), Phase::Connect).exit(),
+            OpExit::Usage
+        );
+        assert_eq!(
+            classify(ClientError::Protocol(ProtocolError::UnexpectedEof), Phase::Read).exit(),
+            OpExit::Unavailable
+        );
+        assert_eq!(
+            classify(
+                ClientError::Protocol(ProtocolError::Jcs(String::from("invalide"))),
+                Phase::Read,
+            )
+            .exit(),
+            OpExit::Busy
+        );
+    }
+
+    #[test]
+    fn op_classify_maps_timeout_post_command_and_io_to_7_and_8() {
+        let command_id = CommandId::from_uuid(Uuid::from_u128(0x1111));
+        let authority_generation = AuthorityGeneration::from_uuid(Uuid::from_u128(0x2222));
+        let cmd_phase = Phase::Command {
+            command_id,
+            authority_generation,
+        };
+
+        // Timeout client -> 7 (`Unknown`), coupure post-envoi -> 7 (`Unknown`, jamais 5)
+        let read_timeout = ClientError::Timeout {
+            operation: "QueryResponse",
+            timeout_ms: 250,
+        };
+        assert_eq!(classify(read_timeout, Phase::Read).exit(), OpExit::Unknown);
+
+        let cmd_timeout = ClientError::Timeout {
+            operation: "CommandReceipt",
+            timeout_ms: 250,
+        };
+        let cmd_unknown = classify(cmd_timeout, cmd_phase);
+        assert_eq!(cmd_unknown.exit(), OpExit::Unknown);
+        assert!(matches!(
+            cmd_unknown,
+            OpError::Unknown {
+                command_id: cid,
+                authority_generation: ag,
+                ..
+            } if cid == command_id && ag == authority_generation
+        ));
+
+        let follow_disconnect = classify(
+            ClientError::Disconnected {
+                operation: "QueryResponse",
+            },
+            cmd_phase,
+        );
+        assert_eq!(follow_disconnect.exit(), OpExit::Unknown);
+
+        // Sortie I/O / JSON -> 8 (pas de code 1 non spécifié)
+        let io_err = std::io::Error::other("cassé");
+        assert_eq!(OpError::Output(io_err).exit(), OpExit::Busy);
+        let json_err = serde_json::from_str::<Value>("{").unwrap_err();
+        assert_eq!(OpError::Json(json_err).exit(), OpExit::Busy);
+    }
+
+    #[test]
+    fn op_failure_json_always_includes_code_reason_code_retry_class_and_command_identity() {
+        let command_id = CommandId::from_uuid(Uuid::from_u128(0xABCD));
+        let authority_generation = AuthorityGeneration::from_uuid(Uuid::from_u128(0xEF01));
+        let request_id = RequestId::from_uuid(Uuid::from_u128(0x9999));
+
+        let unknown = classify(
+            ClientError::Disconnected {
+                operation: "QueryResponse",
+            },
+            Phase::Command {
+                command_id,
+                authority_generation,
+            },
+        );
+        let context = Context {
+            operation: Some(String::from("PauseMission")),
+            request_id: Some(request_id),
+            command_id: Some(command_id),
+            authority_generation: Some(authority_generation),
+        };
+        let payload = failure(&unknown, &context);
+        assert_eq!(payload.get("exit_code"), Some(&json!(7)));
+        assert_eq!(payload.get("code"), Some(&json!("OutcomeUnknown")));
+        assert_eq!(payload.get("reason_code"), Some(&Value::Null));
+        assert_eq!(payload.get("retry_class"), Some(&json!("after_reconciliation")));
+        assert_eq!(payload.get("command_id"), Some(&json!(command_id)));
+        assert_eq!(
+            payload.get("authority_generation"),
+            Some(&json!(authority_generation))
+        );
+        assert_eq!(payload.get("operation"), Some(&json!("PauseMission")));
+        assert_eq!(payload.get("request_id"), Some(&json!(request_id)));
+
+        let local_arg = failure(&OpError::Argument(String::from("invalide")), &Context::default());
+        assert_eq!(local_arg.get("exit_code"), Some(&json!(2)));
+        assert_eq!(local_arg.get("code"), Some(&json!("InvalidArgument")));
+        assert_eq!(local_arg.get("reason_code"), Some(&Value::Null));
+        assert_eq!(local_arg.get("retry_class"), Some(&json!("never")));
     }
 }

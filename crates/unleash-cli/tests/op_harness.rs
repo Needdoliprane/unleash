@@ -16,6 +16,7 @@ use std::collections::{HashMap, hash_map::RandomState};
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -78,6 +79,10 @@ struct Script {
     receipt_timeline: HashMap<CommandId, Vec<ReceiptState>, RandomState>,
     duplicate_next_batch: bool,
     resync_as_error: bool,
+    drop_next_command_reply: bool,
+    drop_next_receipt_inspection: bool,
+    hang_next_receipt_inspection: bool,
+    restore_on_next_receipt_inspection: bool,
 }
 
 struct ScriptedRefusal {
@@ -272,6 +277,10 @@ impl ServerState {
             .and_then(Value::as_str)
             .and_then(|raw| raw.parse::<CommandId>().ok())
             .ok_or_else(|| invalid_argument("Payload GetCommandReceipt invalide"))?;
+        if self.script.restore_on_next_receipt_inspection {
+            self.script.restore_on_next_receipt_inspection = false;
+            self.authority_generation = AuthorityGeneration::from_uuid(v4(0xA12));
+        }
         let scripted_state = self
             .script
             .receipt_timeline
@@ -438,6 +447,12 @@ async fn run_subscription(
     }
 }
 
+fn take_script_flag(shared: &Shared, select: impl FnOnce(&mut Script) -> &mut bool) -> bool {
+    let mut state = lock(&shared.state);
+    let flag = select(&mut state.script);
+    std::mem::take(flag)
+}
+
 async fn handle_connection(mut stream: UnixStream, shared: Arc<Shared>) -> std::io::Result<()> {
     verify_same_uid_peer(&stream)
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::PermissionDenied, error))?;
@@ -465,6 +480,9 @@ async fn handle_connection(mut stream: UnixStream, shared: Arc<Shared>) -> std::
         if let Ok(command) = from_json_str_strict::<CommandEnvelope>(&raw) {
             // La garde est libérée avant tout `await` : la tâche doit rester `Send`.
             let reply = lock(&shared.state).process_command(&command);
+            if take_script_flag(&shared, |s| &mut s.drop_next_command_reply) {
+                return Ok(());
+            }
             match reply {
                 Reply::Receipt(receipt) => {
                     write_json(&mut stream, &serde_json::to_value(&receipt).unwrap()).await?;
@@ -477,6 +495,18 @@ async fn handle_connection(mut stream: UnixStream, shared: Arc<Shared>) -> std::
             continue;
         }
         if let Ok(query) = from_json_str_strict::<QueryEnvelope>(&raw) {
+            if query.query_type == "GetCommandReceipt" {
+                if take_script_flag(&shared, |s| &mut s.drop_next_receipt_inspection) {
+                    return Ok(());
+                }
+                if take_script_flag(&shared, |s| &mut s.hang_next_receipt_inspection) {
+                    tokio::select! {
+                        () = tokio::time::sleep(Duration::from_secs(5)) => {}
+                        _ = read_frame(&mut stream) => {}
+                    }
+                    return Ok(());
+                }
+            }
             let reply = match lock(&shared.state).process_query(&query) {
                 Ok(response) => serde_json::to_value(response),
                 Err(error) => serde_json::to_value(error),
@@ -648,6 +678,28 @@ impl TestDaemon {
         lock(&self.shared.state).script.resync_as_error = true;
     }
 
+    /// Coupe la connexion immédiatement après le prochain traitement de commande, sans écrire le reçu.
+    pub(crate) fn drop_next_command_reply(&self) {
+        lock(&self.shared.state).script.drop_next_command_reply = true;
+    }
+
+    /// Coupe la connexion lors de la prochaine inspection `GetCommandReceipt`.
+    pub(crate) fn drop_next_receipt_inspection(&self) {
+        lock(&self.shared.state).script.drop_next_receipt_inspection = true;
+    }
+
+    /// Retarde la prochaine inspection `GetCommandReceipt` au-delà du délai court des tests.
+    pub(crate) fn hang_next_receipt_inspection(&self) {
+        lock(&self.shared.state).script.hang_next_receipt_inspection = true;
+    }
+
+    /// Change la lignée du daemon lors de la prochaine inspection `GetCommandReceipt` (`Historical`).
+    pub(crate) fn restore_on_next_receipt_inspection(&self) {
+        lock(&self.shared.state)
+            .script
+            .restore_on_next_receipt_inspection = true;
+    }
+
     /// Restauration : nouvelle lignée d'autorité et nouveau flux ; les reçus antérieurs deviennent historiques.
     pub(crate) fn restore(&self) -> (AuthorityGeneration, StreamId) {
         let mut state = lock(&self.shared.state);
@@ -692,6 +744,23 @@ pub(crate) fn run_unleash(socket: &Path, args: &[&str]) -> Invocation {
     }
 }
 
+pub(crate) fn run_unleash_timeout(socket: &Path, timeout_ms: u64, args: &[&str]) -> Invocation {
+    let timeout_text = timeout_ms.to_string();
+    let output = Process::new(env!("CARGO_BIN_EXE_unleash"))
+        .arg("--socket")
+        .arg(socket)
+        .args(["--timeout-ms", &timeout_text])
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    Invocation {
+        code: output.status.code(),
+        stdout: String::from_utf8(output.stdout).unwrap(),
+        stderr: String::from_utf8(output.stderr).unwrap(),
+    }
+}
+
 /// Document JSON unique : ni texte, ni second document, ni séquence d'échappement autour.
 pub(crate) fn single_document(stdout: &str) -> Value {
     let mut documents = serde_json::Deserializer::from_str(stdout).into_iter::<Value>();
@@ -699,7 +768,7 @@ pub(crate) fn single_document(stdout: &str) -> Value {
         .next()
         .unwrap_or_else(|| panic!("stdout ne porte aucun document JSON : {stdout:?}"))
         .unwrap();
-    let rest = stdout[documents.byte_offset()..].trim();
+    let rest = stdout.get(documents.byte_offset()..).unwrap_or_default().trim();
     assert!(
         rest.is_empty(),
         "stdout porte autre chose qu'un document JSON unique : {rest:?}"

@@ -24,8 +24,6 @@ mod op;
 pub(crate) enum CliExit {
     /// Lecture réussie, ou acceptation explicite d'une commande (`state=accepted`).
     Success = 0,
-    /// Sortie de données impossible à écrire sur le flux de données.
-    Output = 1,
     /// Usage/entrée invalide, protocole incompatible, ressource absente ou mode interactif absent.
     Usage = 2,
     /// Authentification ou autorisation refusée.
@@ -103,7 +101,7 @@ const fn post_dispatch_or(command_sent: bool, default_exit: CliExit) -> CliExit 
     }
 }
 
-fn platform_error_exit(error: &PlatformError) -> CliExit {
+pub(crate) fn platform_error_exit(error: &PlatformError) -> CliExit {
     match error {
         PlatformError::ForbiddenDocumentationPath { .. }
         | PlatformError::InvalidPath { .. }
@@ -129,7 +127,7 @@ fn protocol_error_exit(error: &ProtocolError, command_sent: bool) -> CliExit {
     }
 }
 
-fn client_error_exit(error: &ClientError, command_sent: bool) -> CliExit {
+pub(crate) fn client_error_exit(error: &ClientError, command_sent: bool) -> CliExit {
     match error {
         ClientError::Remote(refusal) => ipc_error_exit(refusal),
         ClientError::Platform(platform) => platform_error_exit(platform),
@@ -170,6 +168,17 @@ fn cli_error_exit(error: &CliError) -> CliExit {
 
 fn error_json(error: &CliError) -> Value {
     let mut payload = match error {
+        CliError::BackupReceiptMissing {
+            backup_id,
+            command_id,
+            authority_generation,
+            ..
+        } => json!({
+            "error": error.to_string(),
+            "backup_id": backup_id,
+            "command_id": command_id,
+            "authority_generation": authority_generation,
+        }),
         CliError::TerminalReceiptMissing {
             terminal_id,
             project_id,
@@ -455,6 +464,18 @@ mod tests {
                 source: Box::new(ClientError::Remote(ipc_err(ErrorCode::RevisionConflict, None))),
             },
             CliExit::Conflict,
+        );
+        let backup_payload = error_json(&CliError::BackupReceiptMissing {
+            backup_id: Uuid::from_u128(1),
+            command_id,
+            authority_generation,
+            source: Box::new(ClientError::Disconnected { operation: "CommandReceipt" }),
+        });
+        assert_eq!(backup_payload.get("backup_id"), Some(&json!(Uuid::from_u128(1))));
+        assert_eq!(backup_payload.get("command_id"), Some(&json!(command_id)));
+        assert_eq!(
+            backup_payload.get("authority_generation"),
+            Some(&json!(authority_generation))
         );
     }
 }
