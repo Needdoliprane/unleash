@@ -1533,7 +1533,10 @@ impl HostClient {
         // Contrat courant obligatoire : une réponse qui omet un champ n'est jamais interprétée.
         let resp: HostResponse = crate::manifest::decode_contract("réponse host", &raw_resp)?;
         // Un accord d'une autre révision du protocole privé n'est jamais interprété non plus.
-        if let HostResponse::HandshakeAck { protocol_version, .. } = &resp {
+        if let HostResponse::HandshakeAck {
+            protocol_version, ..
+        } = &resp
+        {
             crate::manifest::require_protocol_version("accord de handshake", *protocol_version)?;
         }
         Ok(resp)

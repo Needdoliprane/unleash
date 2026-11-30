@@ -30,8 +30,7 @@ use unleash_process_host::{
     CONTROL_SECRET_FILENAME, EnvironmentMode, FencingGate, HOST_MANIFEST_FILENAME,
     HOST_SOCKET_FILENAME, HostBootstrapSpec, HostClient, HostControlSecret, HostControlState,
     HostLaunchState, HostManifest, HostRequest, HostResponse, IsolationMode, ProcessHostError,
-    ResourceKind, effective_environment_digest_v1, explicit_environment_v1,
-    store_control_secret,
+    ResourceKind, effective_environment_digest_v1, explicit_environment_v1, store_control_secret,
 };
 use unleash_protocol::{read_frame, write_frame};
 use unleash_testkit::local_test_dir;
