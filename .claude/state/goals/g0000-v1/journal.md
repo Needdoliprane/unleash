@@ -2088,6 +2088,31 @@ de plus. Ces mesures portent sur l’espace du banc Docker.
   partiel, base versionnée autrement, refus observé depuis le daemon, le
   CLI et le client) ; outil d'amorçage `unleash dev seed` (tranche en
   cours).
+
+- **Troisième publication sur `dev`** (00:29 UTC, 30 novembre) :
+  `dev@425142c1` → `dev@f1bff3f5` par fast-forward, poussée sans force,
+  SHA relu sur `origin`. Apporte la fusion de `goal/g0003-m2@f9910a44` :
+  identité du profil de sonde, budgets et plafond ; répertoire de
+  rendez-vous Linux à candidat unique (`REQ-CORE-001`) avec dossier
+  décrit et témoins indépendants de l'hôte ; tests à binaires de fixture
+  dans les gates et la CI (`RETEX-005`), test du worker vivant renommé,
+  règle de test.
+- **Gates sur le SHA publié** (`f1bff3f5`, banc commun, un invité) :
+  renderer ×5 = 0 ; formatage = 0 ; Clippy du workspace = 0 ; campagne
+  954 réussites, 0 échec, 28 ignorés sur 161 sorties ; rustdoc = 0 ;
+  étape « fixture » : 17 tests exécutés, 17 réussites ; `cargo deny
+  check` = 0. `actionlint` 1.7.12 : code 0.
+  `.claude/evidence/g0000-v1/integration-20261129/gates-m2dev9/`.
+- **CI hébergée** : exécution `46329224785` sur `dev@f1bff3f5` ;
+  statut=completed conclusion=success créé=2026-11-30T00:29:45Z
+  terminé=2026-11-30T00:43:49Z ; jobs en succès : 5 sur 5 — . Première
+  exécution de l'étape « tests à binaires de fixture » sur macOS et
+  Linux. `.claude/evidence/g0000-v1/integration-20261129/publish/ci-
+  46329224785.txt`.
+- **Sauvegarde GitHub** (00:30 UTC) : huit références avancées ou
+  nouvelles poussées sans force et atomiquement (jalon M2, lignée
+  intégrée, branches de travail) ; `main` distant inchangé.
+  `.claude/evidence/g0000-v1/backup/20261129/push-20261130.log`.
 - (REQ-MODEL-015, REQ-MODEL-006). Le dossier exige un placement
 - `approved_remote` ; `PlacementMethod` ne connaît que
 - `ManagedProcessNoEgress` : une sonde distante tarifiée se prépare mais
@@ -2205,3 +2230,38 @@ de plus. Ces mesures portent sur l’espace du banc Docker.
   cours, trois relecteurs de la fusion, un relecteur Standards de la
   tranche M3). Louis a réinitialisé la fenêtre ; reprise dans les
   conversations existantes, travaux et worktrees conservés.
+
+- **Port REQ-SEC-007 / REQ-TERM-003 intégré au jalon** (30 novembre,
+  01:25 UTC) : `goal/g0003-m2` avancé de `f9910a44` à `3dae4291` par
+  fast-forward (46 commits du port `task/g0003-m2/secfix-port`, deux
+  revues « intégrer sous conditions », conditions traitées), puis
+  fusionné dans la lignée intégrée (`eaeb05fb`) : courtiers de
+  sauvegarde, de lancement et de saisie de terminal liés à la politique
+  engagée (REQ-SEC-007) ; secret de contrôle de l'hôte tiré de l'aléa du
+  système (`getrandom`, déclaré dans le workspace) et
+  `RandomSourceUnavailable` sans repli ; refus certain déclaré seulement
+  avant la consommation du permis, projeté comme un échec observé sans
+  sa cause (REQ-TERM-003) ; exception de preuve OS consignée aux
+  dossiers F011 et F017.
+- **Gates de ROOT sur le SHA exact** (`3dae4291`, banc commun) :
+  renderer ×5 = 0 ; formatage, Clippy, rustdoc = 0 ; campagne 973
+  réussites, 0 échec, 28 ignorés sur 161 sorties ; étape « fixture » 17
+  exécutés, 0 échec ; `cargo deny check` = 0 (`evidence/g0003-m2/secfix-
+  port-20261129/gates-root/`). La fusion ne touche aucun fichier de code
+  du port ; son écart avec le SHA contrôlé porte sur des fichiers déjà
+  publiés (outillage `tools/design-package/`, `AGENTS.md`,
+  `CONTRIBUTING.md`).
+- **Limite de preuve (consignée)** : les retraits des gardes « politique
+  stricte » et « changement de politique » ne rougissent aucun témoin —
+  l'arrêt du démon ferme l'admission avant que le terminal ne produise
+  son refus. Ces deux gardes sont couvertes par leurs témoins nommés
+  (T-F017-013), pas par mutation.
+- **Incident d'intégration, sans perte** : le script de fusion a reçu un
+  chemin relatif pour le message de commit (commit refusé, fusion
+  laissée en cours, reprise par commit manuel) ; puis le manifeste et
+  `CHECKSUMS.sha256` commités étaient périmés : sur le partage SMB, le
+  manifeste régénéré garde la même taille et `git add` l'a cru inchangé.
+  Corrigé par `fb14d9da`. Le script résout désormais le chemin absolu,
+  rafraîchit l'index par contenu, régénère les projections de
+  traçabilité et refuse un worktree non propre ou un manifeste différent
+  après le commit.

@@ -14,7 +14,7 @@
     "cache/"
   ],
   "hash_algorithm": "sha256",
-  "source_tree_digest": "95439cadc53eae075c96d3cded4161ff6104f5b39c4cc9b1c3dcb6181c19dd54",
+  "source_tree_digest": "35a70d96010a7c4cab742afc2ba6646a055e1e6b09bd2988970b1054dfceffaa",
   "files": [
     {
       "path": "INDEX.md",
@@ -408,8 +408,8 @@
     },
     {
       "path": "architecture/sqlite-design.md",
-      "sha256": "04408155e477aff00f856592047ee153d84c80b01b46c417a3891995d0354355",
-      "bytes": 80240,
+      "sha256": "9befcaeef06fa4dc69504286ac77fde586200d72cd18cbb8461c83d771a2bd6a",
+      "bytes": 81084,
       "media_type": "text/markdown"
     },
     {
@@ -744,8 +744,8 @@
     },
     {
       "path": "catalog/design-catalog.json",
-      "sha256": "c030a76e09f4717a09d92510f142da7341cf2803535c24a02f303ab48000e958",
-      "bytes": 262424,
+      "sha256": "4067041f21ce7b9e88947ec8c2de7e5fdd8006b47a888037ebadf8b68393f276",
+      "bytes": 263080,
       "media_type": "application/json"
     },
     {
@@ -1542,8 +1542,8 @@
     },
     {
       "path": "features/F011-terminal-pool/interfaces.md",
-      "sha256": "f60170f48463a016cbf0e530622adb98f88c8733e8fac05fb7d9820cf6f2a633",
-      "bytes": 23291,
+      "sha256": "a0456ed519843d7d0a1bd303d4bdbec4641cd2fce193513908570e2121aad257",
+      "bytes": 24654,
       "media_type": "text/markdown"
     },
     {
@@ -1560,8 +1560,8 @@
     },
     {
       "path": "features/F011-terminal-pool/tests.md",
-      "sha256": "8c37f5ca5516d2057d50d47da6412823314212d975f2d3291c0d841bee2d9b17",
-      "bytes": 9489,
+      "sha256": "62baedabc1a4009ebcdf2663beb1aa3d91bceb12766754a56cc7ecd83378c55b",
+      "bytes": 10145,
       "media_type": "text/markdown"
     },
     {
@@ -1812,8 +1812,8 @@
     },
     {
       "path": "features/F017-ai-guard-integration/tests.md",
-      "sha256": "1749f87659d63b7dde7b2dfb0e69b7961a753d1bb36f488eb1d72024aac5434a",
-      "bytes": 4626,
+      "sha256": "e54eaafd66f41c7b6e0d6f83a830ae235db58d1c05d240621a1d5de5d898f0d6",
+      "bytes": 5097,
       "media_type": "text/markdown"
     },
     {
@@ -2424,8 +2424,8 @@
     },
     {
       "path": "testing/traceability.json",
-      "sha256": "dfd0a4c1526ddd48e8edf1201455abac79ff14c9ca38ceeab7ece8bfb638cebe",
-      "bytes": 156899,
+      "sha256": "070242a372aec11d1ad4be14eaa7e40016106375f50951f44daaf086a3fca982",
+      "bytes": 157555,
       "media_type": "application/json"
     },
     {

@@ -5,17 +5,19 @@ use std::collections::BTreeSet;
 use std::os::unix::fs::PermissionsExt;
 use unleash_action_broker::{
     ActionBroker, ActionIntent, ActionProvenance, ActionSubject, AuthorityLayer,
-    AuthorizationOutcome, BrokerConfig, EffectiveAuthority, EffectsClass, HostIsolationProbe,
-    IsolationMode as BrokerIsolationMode, IsolationRequirements, LocalAuthorityFallbackPolicy,
-    NormalizedResourceRef, PlatformKeyringSecretStore, ScopeKind,
-    StrictNoneAcceptedObligationChecker, SystemClockAndTimer, compute_effective_authority,
+    AuthorizationOutcome, BrokerConfig, EffectiveAuthority, EffectsClass, GuardMode,
+    HostIsolationProbe, InitialEffectivePolicy, IsolationMode as BrokerIsolationMode,
+    IsolationRequirements, LocalAuthorityFallbackPolicy, NormalizedResourceRef,
+    PlatformKeyringSecretStore, ScopeKind, StrictNoneAcceptedObligationChecker,
+    SystemClockAndTimer, compute_effective_authority,
 };
 use unleash_domain::{DataLocality, Fence, LineageFence, ModelPolicy, ReconcileStrategy};
 use unleash_process_host::{
     CONTROL_SECRET_FILENAME, EnvironmentMode, HOST_MANIFEST_FILENAME, HOST_SOCKET_FILENAME,
     HostBootstrapSpec, HostClient, HostControlSecret, HostManifest, HostRequest, HostResponse,
-    IsolationMode as HostIsolationMode, ResourceKind, effective_environment_digest_v1,
-    explicit_environment_v1, load_control_secret, store_control_secret,
+    IsolationMode as HostIsolationMode, ProcessHostError, ResourceKind,
+    effective_environment_digest_v1, explicit_environment_v1, load_control_secret,
+    store_control_secret,
 };
 use unleash_store::{
     CallerAuthority, CallerRole, FenceAssertion, PrepareObjectRequest,
@@ -254,6 +256,20 @@ fn read_host_log(
 }
 
 pub(crate) fn start(state: &Arc<DaemonRuntimeState>, terminal: unleash_domain::TerminalId) {
+    start_with(state, terminal, Arc::new(SystemControlSecretSource));
+}
+
+/// Lance l'allocation avec la source de secret de contrôle donnée.
+///
+/// Seul [`start`] est appelé par l'IPC, avec la source d'aléa du système. Ce point d'entrée est la
+/// couture d'injection des tests de la crate (REQ-TERM-003) : le module n'est pas exporté, rien
+/// hors de la crate ne peut fournir une autre source, et aucun drapeau ni variable d'environnement
+/// ne la sélectionne.
+pub(crate) fn start_with(
+    state: &Arc<DaemonRuntimeState>,
+    terminal: unleash_domain::TerminalId,
+    control_secrets: Arc<dyn ControlSecretSource>,
+) {
     let Some(activity) = state.broker_activity.admit() else {
         return;
     };
@@ -274,7 +290,10 @@ pub(crate) fn start(state: &Arc<DaemonRuntimeState>, terminal: unleash_domain::T
         if record.state != unleash_store::TerminalAllocationState::Allocated {
             return;
         }
-        if run_allocation(state, record, activity).await.is_err() {
+        if run_allocation(state, record, activity, control_secrets)
+            .await
+            .is_err()
+        {
             tracing::warn!("Terminal acquisition has no confirmed observation; inspect recovery");
         }
     });
@@ -284,12 +303,11 @@ async fn run_allocation(
     state: Arc<DaemonRuntimeState>,
     record: unleash_store::TerminalAllocationRecord,
     activity: Arc<crate::broker_activity::BrokerActivityGuard>,
+    control_secrets: Arc<dyn ControlSecretSource>,
 ) -> Result<(), ()> {
     let c = &record.context;
-    let unleash_store::TerminalAllocationScope::ProjectConfiguration {
-        project_id,
-        revision,
-    } = c.preparation.scope;
+    let unleash_store::TerminalAllocationScope::ProjectConfiguration { project_id, .. } =
+        c.preparation.scope;
     if c.authority_generation != state.authority_generation || c.daemon_epoch != state.daemon_epoch
     {
         return Err(());
@@ -315,8 +333,7 @@ async fn run_allocation(
         intent,
     } = allocation_authorization(&record)?;
     let slot: ObservationSlot = Arc::new(std::sync::Mutex::new(None));
-    let broker = allocation_broker(&state, slot.clone(), fence);
-    broker.bump_scope_revision(Some(project_id), revision);
+    let broker = allocation_broker(&state, &record, slot.clone(), fence)?;
     let decision = match broker
         .authorize_action(intent, &authority)
         .await
@@ -331,6 +348,7 @@ async fn run_allocation(
         record,
         slot,
         activity,
+        control_secrets,
     };
     let secrets = PlatformKeyringSecretStore::new(Arc::new(
         unleash_platform::UnavailableOsKeyring::new("No terminal secrets in this qualified path"),
@@ -423,11 +441,20 @@ fn allocation_authorization(
 
 fn allocation_broker(
     state: &Arc<DaemonRuntimeState>,
+    record: &unleash_store::TerminalAllocationRecord,
     slot: ObservationSlot,
     fence: LineageFence,
-) -> ActionBroker {
+) -> Result<ActionBroker, ()> {
+    let c = &record.context;
+    let unleash_store::TerminalAllocationScope::ProjectConfiguration {
+        project_id,
+        revision,
+    } = c.preparation.scope;
     let timer = Arc::new(SystemClockAndTimer::new());
-    ActionBroker::new(
+    // Le courtier du lancement est lié à la politique engagée par l'allocation (REQ-SEC-007) :
+    // construit à la révision initiale, il répond `PolicyDenied` dès qu'une politique, même
+    // standard, est posée.
+    ActionBroker::new_with_policy_snapshot(
         state.store.config().clock.clone(),
         timer.clone(),
         timer,
@@ -446,7 +473,17 @@ fn allocation_broker(
         Arc::new(
             crate::broker_journal::SqliteBrokerJournal::with_terminal_observation(state, slot),
         ),
+        InitialEffectivePolicy {
+            project_id: Some(project_id),
+            policy_revision: c.policy_revision,
+            scope_revision: revision,
+            policy_digest: c.security_policy_digest,
+            isolation_mode: BrokerIsolationMode::Standard,
+            guard_mode: GuardMode::BrokerOnly,
+            lineage_fence: fence,
+        },
     )
+    .map_err(|_| ())
 }
 
 struct TerminalExecutor {
@@ -454,6 +491,7 @@ struct TerminalExecutor {
     record: unleash_store::TerminalAllocationRecord,
     slot: ObservationSlot,
     activity: Arc<crate::broker_activity::BrokerActivityGuard>,
+    control_secrets: Arc<dyn ControlSecretSource>,
 }
 impl unleash_action_broker::ActionExecutorPort for TerminalExecutor {
     fn execute_action<'a>(
@@ -484,13 +522,14 @@ impl unleash_action_broker::ActionExecutorPort for TerminalExecutor {
             let state = self.state.clone();
             let record = self.record.clone();
             let activity = self.activity.clone();
+            let control_secrets = Arc::clone(&self.control_secrets);
             let observation = tokio::task::spawn_blocking(move || {
                 let _activity = activity;
-                spawn_and_observe(&state, &record, dispatch)
+                spawn_and_observe(&state, &record, dispatch, control_secrets.as_ref())
             })
             .await
             .map_err(|_| unknown())?
-            .map_err(|_| unknown())?;
+            .map_err(|error| terminal_effect_failure(dispatch, "launch", error))?;
             let digest = unleash_protocol::canonical_sha256(&observation).map_err(|_| unknown())?;
             let observed_at_ms = observation.observed_at_ms;
             *self.slot.lock().map_err(|_| unknown())? = Some(observation);
@@ -506,6 +545,86 @@ impl unleash_action_broker::ActionExecutorPort for TerminalExecutor {
 
 type TerminalError = Box<dyn std::error::Error + Send + Sync>;
 
+/// Erreur d'un exécuteur de terminal, classée à la frontière des mutations durables de
+/// l'intention et de l'envoi à l'hôte (REQ-TERM-003).
+#[derive(Debug)]
+pub(crate) enum TerminalEffectError {
+    /// Survenue avant toute mutation durable de l'intention, c'est-à-dire avant la consommation
+    /// de son permis : aucun effet n'a eu lieu. La cause typée est conservée telle quelle.
+    BeforePermit(Box<dyn std::error::Error + Send + Sync>),
+    /// Survenue après la consommation du permis : l'intention est mutée dans son registre. La
+    /// cause n'est pas conservée : l'issue se résout par réconciliation, jamais par le motif.
+    AfterPermit,
+    /// Survenue à partir de l'envoi à l'hôte : l'effet ne peut être exclu. La cause n'est pas
+    /// conservée : l'issue se résout par réconciliation, jamais par le motif.
+    AfterSend,
+}
+
+/// Exécute un effet d'hôte en trois temps.
+///
+/// `prepare` ne modifie rien : son échec est un refus certain, sans effet résiduel. `consume`
+/// résout le permis à usage unique et prépare ce qui s'ensuit : à partir de là, l'intention est
+/// mutée et son échec laisse l'issue inconnue. À partir de `send`, l'effet ne peut plus être
+/// exclu (REQ-TERM-003).
+pub(super) fn host_effect<P, C, T>(
+    prepare: impl FnOnce() -> Result<P, TerminalError>,
+    consume: impl FnOnce(P) -> Result<C, TerminalError>,
+    send: impl FnOnce(C) -> Result<T, TerminalError>,
+) -> Result<T, TerminalEffectError> {
+    let prepared = prepare().map_err(TerminalEffectError::BeforePermit)?;
+    let consumed = consume(prepared).map_err(|_| TerminalEffectError::AfterPermit)?;
+    send(consumed).map_err(|_| TerminalEffectError::AfterSend)
+}
+
+/// Échec rendu au courtier pour l'erreur d'un exécuteur de terminal (REQ-TERM-003).
+///
+/// Avant la consommation du permis, l'échec est établi sans effet résiduel : c'est un refus
+/// certain, dont le motif conserve la cause. Après la consommation du permis comme à partir de
+/// l'envoi, l'intention est mutée ou l'effet ne peut être exclu : l'issue reste inconnue et exige
+/// une réconciliation ; ce n'est jamais un succès ni une relance automatique.
+pub(crate) fn terminal_effect_failure(
+    dispatch: unleash_domain::DispatchId,
+    effect: &'static str,
+    error: TerminalEffectError,
+) -> unleash_action_broker::ActionExecutionFailure {
+    match error {
+        TerminalEffectError::BeforePermit(cause) => {
+            unleash_action_broker::ActionExecutionFailure::ConfirmedFailureNoEffect {
+                dispatch_id: dispatch,
+                reason: format!("Terminal {effect} refused before host dispatch: {cause}"),
+            }
+        }
+        TerminalEffectError::AfterPermit | TerminalEffectError::AfterSend => {
+            unleash_action_broker::ActionExecutionFailure::OutcomeUnknown {
+                dispatch_id: dispatch,
+                reason: format!("Terminal {effect} requires reconciliation"),
+            }
+        }
+    }
+}
+
+/// Source du secret de contrôle d'un hôte de processus (REQ-TERM-003).
+///
+/// Tirer un secret est une opération pure : aucune écriture. Chaque site du démon qui en tire un
+/// le fait avant toute écriture durable, pour qu'une source indisponible ne laisse aucune mutation.
+pub(crate) trait ControlSecretSource: Send + Sync {
+    /// Génère un secret de contrôle neuf de 256 bits.
+    ///
+    /// # Errors
+    /// [`ProcessHostError::RandomSourceUnavailable`] si la source d'aléa du système est
+    /// indisponible : aucun repli déterministe n'est produit.
+    fn generate(&self) -> Result<HostControlSecret, ProcessHostError>;
+}
+
+/// Source de production : la source d'aléa du système, par [`HostControlSecret::generate`].
+pub(crate) struct SystemControlSecretSource;
+
+impl ControlSecretSource for SystemControlSecretSource {
+    fn generate(&self) -> Result<HostControlSecret, ProcessHostError> {
+        HostControlSecret::generate()
+    }
+}
+
 struct HostLaunch {
     spec: HostBootstrapSpec,
     secret: HostControlSecret,
@@ -516,11 +635,36 @@ fn spawn_and_observe(
     state: &Arc<DaemonRuntimeState>,
     record: &unleash_store::TerminalAllocationRecord,
     dispatch: unleash_domain::DispatchId,
-) -> Result<unleash_store::terminal_allocations::TerminalLaunchObservation, TerminalError> {
+    control_secrets: &dyn ControlSecretSource,
+) -> Result<unleash_store::terminal_allocations::TerminalLaunchObservation, TerminalEffectError> {
+    host_effect(
+        || control_secrets.generate().map_err(Into::into),
+        |secret| prepare_launch(state, record, dispatch, secret),
+        |launch| launch_host_and_observe(state, record, dispatch, &launch),
+    )
+}
+
+/// Consomme le permis à usage unique puis prépare le lancement sans créer l'hôte : répertoires et
+/// fichiers. Le secret a été tiré avant, sans aucune écriture (REQ-TERM-003).
+fn prepare_launch(
+    state: &Arc<DaemonRuntimeState>,
+    record: &unleash_store::TerminalAllocationRecord,
+    dispatch: unleash_domain::DispatchId,
+    secret: HostControlSecret,
+) -> Result<HostLaunch, TerminalError> {
     let profile = resolve_launch_permit(state, record, dispatch)?;
-    let launch = prepare_host_launch(state, record, profile)?;
-    let expected_host = spawn_registered_host(state, &launch)?;
-    let observation = observe_spawned_host(state, record, dispatch, &launch, &expected_host)?;
+    prepare_host_launch(state, record, profile, secret)
+}
+
+/// Crée l'hôte puis l'observe. À partir de la création, l'effet ne peut plus être exclu.
+fn launch_host_and_observe(
+    state: &Arc<DaemonRuntimeState>,
+    record: &unleash_store::TerminalAllocationRecord,
+    dispatch: unleash_domain::DispatchId,
+    launch: &HostLaunch,
+) -> Result<unleash_store::terminal_allocations::TerminalLaunchObservation, TerminalError> {
+    let expected_host = spawn_registered_host(state, launch)?;
+    let observation = observe_spawned_host(state, record, dispatch, launch, &expected_host)?;
     publish_launch_observation(state, &observation)?;
     Ok(observation)
 }
@@ -582,6 +726,7 @@ fn prepare_host_launch(
     state: &Arc<DaemonRuntimeState>,
     record: &unleash_store::TerminalAllocationRecord,
     profile: unleash_store::terminal_allocations::TerminalEnvironmentProfile,
+    secret: HostControlSecret,
 ) -> Result<HostLaunch, TerminalError> {
     let c = &record.context;
     let process = &c.preparation.process_spec;
@@ -590,10 +735,6 @@ fn prepare_host_launch(
     let runtime = base.join(c.host_id.to_string());
     unleash_platform::ensure_private_rendezvous_dir(&runtime)?;
     let runtime = runtime.canonicalize()?;
-    let secret = HostControlSecret::new(format!(
-        "terminal-control:{}",
-        state.store.config().id_generator.new_uuid()
-    ))?;
     let secret_path = runtime.join(CONTROL_SECRET_FILENAME);
     store_control_secret(&secret_path, &secret)?;
     let effective = explicit_environment_v1(&profile.variables, &runtime.join("child-tmp"))?;

@@ -1182,6 +1182,185 @@ fn t_f011_003_capture_before_dispatch_or_after_receipt_cannot_publish_process_ro
     }
 }
 
+// REQ-TERM-003 : un refus certain avant tout envoi à l'hôte est consigné comme un échec observé,
+// sans preuve OS, et laisse l'allocation intacte ; un succès sans preuve reste refusé.
+#[test]
+fn t_f011_003_refused_launch_is_an_observed_failure_without_proof_or_allocation_change() {
+    let (s, _cfg, clock, prep, _dir) = fixture(Arc::new(NoopCutpointObserver));
+    s.commit_command(request(&s, prep, 1601)).unwrap();
+    let before = read(&s, 1601);
+    clock.set_utc_ms(100);
+    let id = dispatch(&s, &before);
+    let snapshot = s
+        .inspect_broker_action(before.context.action_id)
+        .unwrap()
+        .unwrap();
+    clock.set_utc_ms(105);
+    let observation = |state, reason| unproven_launch_observation(&s, &before, id, state, reason);
+    // Un succès sans preuve OS reste refusé : la garde des producteurs d'observation est conservée.
+    assert!(
+        matches!(
+            s.commit_broker_phase(observation(
+                unleash_domain::ActionState::ObservedSuccess,
+                None
+            )),
+            Err(StoreError::InvalidArgument { message, .. })
+                if message == "terminal OS observation producer not qualified"
+        ),
+        "un succès sans preuve OS n'est jamais admis"
+    );
+    assert_eq!(
+        s.inspect_broker_action(before.context.action_id)
+            .unwrap()
+            .unwrap(),
+        snapshot,
+        "un refus de l'écrivain n'avance pas l'action"
+    );
+    // Refus certain avant tout envoi : admis sans preuve, l'allocation n'est pas modifiée.
+    s.commit_broker_phase(observation(
+        unleash_domain::ActionState::ObservedFailure,
+        Some("Terminal launch refused before host dispatch".into()),
+    ))
+    .unwrap();
+    let after = read(&s, 1601);
+    assert_eq!(
+        after.state,
+        TerminalAllocationState::Allocated,
+        "le lancement n'est pas résolu"
+    );
+    assert_eq!(
+        after.revision, before.revision,
+        "l'allocation n'est pas modifiée"
+    );
+    assert_eq!(
+        after.dispatch_id, None,
+        "le permis à usage unique est intact"
+    );
+    assert_eq!(
+        after.action_state,
+        Some(unleash_domain::ActionState::ObservedFailure),
+        "le refus est certain, pas une issue à réconcilier"
+    );
+    assert_eq!((counts(&s).2, counts(&s).3), (0, 0));
+    // Un refus certain n'est jamais suivi d'une exécution de la même action : le writer refuse
+    // une nouvelle évaluation d'une action terminée, donc aucun second dispatch ne peut suivre.
+    // Comme le journal du daemon, la demande porte la révision courante de l'action.
+    let mut again = authorizing(&after);
+    again.evaluation.evaluation_id = AuthorizationEvaluationId::from_u128(0x1601_0001);
+    again.expected_revision = s
+        .inspect_broker_action(after.context.action_id)
+        .unwrap()
+        .unwrap()
+        .revision;
+    assert!(
+        matches!(
+            s.commit_broker_phase(again),
+            Err(StoreError::InvalidArgument { message, .. })
+                if message == "chaîne de réévaluation broker invalide"
+        ),
+        "aucune nouvelle évaluation d'une action terminée n'est admise"
+    );
+    let settled = read(&s, 1601);
+    assert!(settled.dispatch_id.is_none());
+    assert_eq!(
+        settled.action_state,
+        Some(unleash_domain::ActionState::ObservedFailure)
+    );
+    assert_eq!((counts(&s).2, counts(&s).3), (0, 0));
+}
+
+/// Motif attendu quand un refus certain (`ObservedFailure`) est présenté sans preuve OS pour une
+/// intention de terminal dont le permis à usage unique est déjà consommé (REQ-TERM-003).
+const CONSUMED_PERMIT: &str = "terminal certain refusal requires an unconsumed permit";
+
+/// Observation d'exécution sans preuve OS pour l'action d'une allocation ; l'écrivain tranche.
+fn unproven_launch_observation(
+    store: &UnleashStore,
+    record: &TerminalAllocationRecord,
+    dispatch: DispatchId,
+    state: unleash_domain::ActionState,
+    reason: Option<String>,
+) -> BrokerPhaseRequest {
+    let original = authorizing(record);
+    let intent_digest = match original.phase {
+        BrokerPhase::Authorizing { intent } => intent.intent_digest,
+        _ => unreachable!(),
+    };
+    BrokerPhaseRequest {
+        authority_generation: record.context.authority_generation,
+        expected_revision: store
+            .inspect_broker_action(record.context.action_id)
+            .unwrap()
+            .unwrap()
+            .revision,
+        evaluation: original.evaluation,
+        phase: BrokerPhase::Observation {
+            action_id: record.context.action_id,
+            intent_digest,
+            receipt: BrokerActionReceipt {
+                action_id: record.context.action_id,
+                evaluation_id: original.evaluation.evaluation_id,
+                dispatch_id: dispatch,
+                decision_ref: "synthetic-sqlite-allow".into(),
+                state,
+                output_digest: None,
+                enforcement_refs: vec![],
+                remote_audit_ref: None,
+                remote_audit_unavailable: false,
+                observed_at_ms: unleash_domain::TimestampMs::new(103),
+            },
+            observation_revision: Revision::new(1),
+            cause: BrokerObservationCause::Execution,
+            reason,
+        },
+    }
+}
+
+// REQ-TERM-003 : un refus certain n'est admis sans preuve OS que si le permis de lancement n'est
+// pas consommé. Permis consommé, l'intention est mutée : rien n'est affirmé à sa place.
+#[test]
+fn t_f011_003_certain_launch_refusal_requires_an_unconsumed_permit() {
+    let (s, _cfg, clock, prep, _dir) = fixture(Arc::new(NoopCutpointObserver));
+    s.commit_command(request(&s, prep, 1602)).unwrap();
+    let before = read(&s, 1602);
+    clock.set_utc_ms(100);
+    let id = dispatch(&s, &before);
+    s.resolve_terminal_launch(resolution(&before, id)).unwrap();
+    let resolved = read(&s, 1602);
+    assert_eq!(
+        resolved.state,
+        TerminalAllocationState::LaunchResolved,
+        "précondition : le permis est consommé"
+    );
+    let action = s
+        .inspect_broker_action(before.context.action_id)
+        .unwrap()
+        .unwrap();
+    clock.set_utc_ms(105);
+    assert!(
+        matches!(
+            s.commit_broker_phase(unproven_launch_observation(
+                &s,
+                &resolved,
+                id,
+                unleash_domain::ActionState::ObservedFailure,
+                None,
+            )),
+            Err(StoreError::InvalidArgument { message, .. }) if message == CONSUMED_PERMIT
+        ),
+        "un refus certain n'est jamais admis pour un permis consommé"
+    );
+    assert_eq!(read(&s, 1602), resolved, "l'allocation n'est pas modifiée");
+    assert_eq!(
+        s.inspect_broker_action(before.context.action_id)
+            .unwrap()
+            .unwrap(),
+        action,
+        "l'action reste en cours : l'issue n'est pas affirmée"
+    );
+    assert_eq!((counts(&s).2, counts(&s).3), (0, 0));
+}
+
 fn publish_disposition_fixture(
     store: &UnleashStore,
     record: &TerminalAllocationRecord,
