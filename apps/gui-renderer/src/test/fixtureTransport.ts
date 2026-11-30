@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 import type {
   CommandReceipt,
   ConnectionState,
@@ -107,21 +109,21 @@ export class FixtureTransport implements TransportAdapter {
     this.#config = config;
   }
 
-  async executeQuery(operation: OperationName, request: GuiQueryInput): Promise<QueryResponse> {
+  executeQuery(operation: OperationName, request: GuiQueryInput): Promise<QueryResponse> {
     this.#journal({ method: "executeQuery", operation, request });
     return this.#dispatch(operation, () =>
       this.#serve(this.#config.queries?.[operation], request, `executeQuery ${operation}`),
     );
   }
 
-  async submitCommand(operation: OperationName, request: GuiCommandInput): Promise<CommandReceipt> {
+  submitCommand(operation: OperationName, request: GuiCommandInput): Promise<CommandReceipt> {
     this.#journal({ method: "submitCommand", operation, request });
     return this.#dispatch(operation, () =>
       this.#serve(this.#config.commands?.[operation], request, `submitCommand ${operation}`),
     );
   }
 
-  async subscribeEvents(
+  subscribeEvents(
     request: GuiSubscribeInput,
     onNotification: (notification: GuiStreamNotification) => void,
   ): Promise<StreamSubscription> {
@@ -149,14 +151,14 @@ export class FixtureTransport implements TransportAdapter {
     });
   }
 
-  async renderMarkdownAst(markdown: string): Promise<MarkdownDocumentAst> {
+  renderMarkdownAst(markdown: string): Promise<MarkdownDocumentAst> {
     this.#journal({ method: "renderMarkdownAst", request: markdown });
     return this.#dispatch(undefined, () =>
       this.#serve(this.#config.markdown, markdown, "renderMarkdownAst"),
     );
   }
 
-  async listExposedOperations(): Promise<OperationName[]> {
+  listExposedOperations(): Promise<OperationName[]> {
     this.#journal({ method: "listExposedOperations" });
     return this.#dispatch(undefined, () =>
       this.#serve(this.#config.exposedOperations, undefined, "listExposedOperations"),
@@ -254,14 +256,16 @@ export class FixtureTransport implements TransportAdapter {
   }
 
   /** Sert la réponse configurée : valeur préparée telle quelle, ou résultat de la fonction. */
-  async #serve<Input, Value>(
+  #serve<Input, Value>(
     reply: FixtureReply<Input, Value> | undefined,
     input: Input,
     target: string,
   ): Promise<Value> {
-    if (reply === undefined) {
-      throw new Error(`FixtureTransport : aucune réponse configurée pour ${target}.`);
-    }
-    return Promise.resolve(isResponder(reply) ? reply(input) : reply);
+    return new Promise<Value>((resolve) => {
+      if (reply === undefined) {
+        throw new Error(`FixtureTransport : aucune réponse configurée pour ${target}.`);
+      }
+      resolve(isResponder(reply) ? reply(input) : reply);
+    });
   }
 }

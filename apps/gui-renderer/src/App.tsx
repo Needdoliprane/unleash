@@ -29,7 +29,9 @@ import { useIpcRead } from "./ipc/useIpcRead";
 
 const DAEMON_STATUS_REQUEST: GuiQueryInput = { project_id: null, payload: {} };
 
-function readDaemonConnection(value: unknown) {
+type HeaderConnectionState = "connected" | "daemon non prêt" | "disconnected" | "connecting";
+
+function readDaemonConnection(value: unknown): "connected" | "daemon non prêt" {
   if (
     typeof value !== "object" ||
     value === null ||
@@ -40,6 +42,19 @@ function readDaemonConnection(value: unknown) {
     throw new Error("Mode du daemon absent de la réponse IPC");
   }
   return value.mode === "ready" ? "connected" : "daemon non prêt";
+}
+
+function connectionBadgeClass(state: HeaderConnectionState): string {
+  switch (state) {
+    case "connected":
+      return "badge badge-success";
+    case "daemon non prêt":
+      return "badge badge-attention";
+    case "disconnected":
+      return "badge badge-danger";
+    case "connecting":
+      return "badge";
+  }
 }
 
 const SPACES: ReadonlyArray<{ id: SpaceId; label: string; groupCount: string }> = [
@@ -115,16 +130,11 @@ export function App({
       <header className="top-header">
         <div className="brand-group">
           <h1 className="brand-title">OVPT Unleash</h1>
+          <span className={connectionBadgeClass(connectionState)} aria-live="polite">
+            IPC unleash.ipc.v2 · {connectionState}
+          </span>
           {showsMissionFixture ? (
-            <>
-              <span
-                className={connectionState === "connected" ? "badge badge-success" : "badge"}
-                aria-live="polite"
-              >
-                IPC unleash.ipc.v2 · {connectionState}
-              </span>
-              <span className="badge">Mode : {M0_MISSION_SUMMARY.mode}</span>
-            </>
+            <span className="badge">Mode : {M0_MISSION_SUMMARY.mode}</span>
           ) : null}
         </div>
 
