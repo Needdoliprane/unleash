@@ -15,8 +15,7 @@ use unleash_domain::{
     StreamId, transition_daemon_mode,
 };
 use unleash_platform::{
-    ADMIN_PROOF_FILENAME, AuthorityLock, KeyringPort, PlatformError, PlatformPaths,
-    assert_not_under_claude,
+    ADMIN_PROOF_FILENAME, AuthorityLock, PlatformError, PlatformPaths, assert_not_under_claude,
     bind_private_unix_listener, current_boot_identity, effective_uid,
     prepare_canonical_rendezvous_dir, prepare_rendezvous_dir_in_runtime_root,
     read_admin_credential, validate_rendezvous_dir, validate_socket_file, verify_same_uid_peer,
