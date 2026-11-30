@@ -214,8 +214,8 @@ mod tests {
     // read establishes nothing. It must not end the verification of an owned
     // socket: the same socket is read again within the original deadline.
     #[tokio::test]
-    async fn t_f012_015_owned_socket_rereads_a_moved_descriptor_table()
-    -> Result<(), Box<dyn Error>> {
+    async fn t_f012_015_owned_socket_rereads_a_moved_descriptor_table() -> Result<(), Box<dyn Error>>
+    {
         let (read, calls) = scripted(vec![
             Err(TcpListenerError::IncompleteDescriptorList),
             Err(TcpListenerError::IncompleteDescriptorList),
