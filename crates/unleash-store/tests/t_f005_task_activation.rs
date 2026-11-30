@@ -998,7 +998,12 @@ fn prepare_local_entry_skill_run(
             *scope.pointer_mut("/scopes/implementation").unwrap() =
                 json!({"scope_id": project, "scope_revision": 1});
         },
-        workflow_run::without_worktree,
+        |role| {
+            assert!(
+                workflow_run::without_worktree(role),
+                "la fixture doit déclarer une politique d arbre de travail"
+            );
+        },
         |published_skill, _| skill.clone_from(published_skill),
     );
     let store = &fixture.store;
