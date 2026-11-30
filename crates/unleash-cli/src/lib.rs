@@ -11,6 +11,8 @@
 //! - `unleash-protocol`, `unleash-domain` et `unleash-platform` sont importés uniquement pour les
 //!   DTO de transport, types d'identifiants et résolution du chemin socket canonique en attendant
 //!   leur réexport éventuel par `unleash-client`.
+//! - `unleash dev seed` (ADR-23) lance le binaire `unleashd`, jamais la crate, et ne parle qu'à
+//!   ses opérations publiques.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -34,6 +36,7 @@ use unleash_protocol::{
 use uuid::Uuid;
 
 pub mod configuration;
+pub mod dev_seed;
 pub mod provider;
 pub mod terminal;
 
@@ -101,6 +104,10 @@ pub enum CliError {
         /// Erreur du client ou issue inconnue retournée par le daemon.
         source: Box<ClientError>,
     },
+
+    /// Amorçage d'une base de développement refusé ou interrompu (`unleash dev seed`, ADR-23).
+    #[error("Erreur d'amorçage de développement : {0}")]
+    DevSeed(#[from] dev_seed::DevSeedError),
 
     /// Argument utilisateur invalide.
     #[error("Argument CLI invalide : {0}")]
@@ -217,6 +224,19 @@ pub enum Commands {
         #[arg(long)]
         linear: bool,
     },
+    /// Outillage de développement (ADR-23) : lance son propre daemon et l'arrête.
+    Dev {
+        /// Action de développement.
+        #[command(subcommand)]
+        action: DevCommand,
+    },
+}
+
+/// Sous-commandes `unleash dev`.
+#[derive(Debug, Subcommand)]
+pub enum DevCommand {
+    /// Amorce une base de développement vide par les opérations publiques du daemon.
+    Seed(dev_seed::DevSeedArgs),
 }
 
 /// Sous-commandes `unleash backup`.
@@ -393,6 +413,18 @@ pub async fn run_cli(cli: &Cli) -> Result<Value, CliError> {
     {
         return run_tui_command(socket_path, timeout, *no_color, *ascii, *mouse, *linear).await;
     }
+    if let Commands::Dev {
+        action: DevCommand::Seed(seed),
+    } = &cli.command
+    {
+        // L'amorçage lance et arrête son propre daemon sur la racine désignée (ADR-23).
+        if cli.socket.is_some() {
+            return Err(CliError::InvalidArgument(String::from(
+                "--socket ne s'applique pas à `unleash dev seed` : la commande lance son propre daemon",
+            )));
+        }
+        return dev_seed::run(seed, timeout).await;
+    }
 
     let client_cfg = ClientConfig::new(socket_path, ClientKind::Cli, env!("CARGO_PKG_VERSION"))
         .with_timeouts(timeout, timeout);
@@ -453,6 +485,10 @@ pub async fn run_cli(cli: &Cli) -> Result<Value, CliError> {
         Commands::Mission { action } => run_mission_command(&mut client, action).await,
         Commands::Daemon { action } => run_daemon_command(&mut client, action).await,
         Commands::Tui { .. } => Ok(json!({ "status": "exited" })),
+        // L'amorçage est traité avant toute connexion : il lance son propre daemon.
+        Commands::Dev { .. } => Err(CliError::InvalidArgument(String::from(
+            "action de développement inconnue",
+        ))),
     }
 }
 
