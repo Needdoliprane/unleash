@@ -298,12 +298,7 @@ pub(crate) fn serve(
     })
 }
 
-pub(crate) fn response(
-    status: &str,
-    headers: &str,
-    body: &str,
-    declared: usize,
-) -> String {
+pub(crate) fn response(status: &str, headers: &str, body: &str, declared: usize) -> String {
     format!(
         "HTTP/1.1 {status}\r\nContent-Length: {declared}\r\nConnection: close\r\n{headers}\r\n{body}"
     )

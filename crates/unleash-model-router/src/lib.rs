@@ -26,9 +26,9 @@ pub mod ollama;
 pub mod ollama_transport;
 /// Bounded, explicitly restricted OpenAI Responses SSE dialect.
 pub mod openai;
+mod owned_loopback_socket;
 /// Classification of a provider's answer: status line and reported model.
 pub mod provider_answer;
-mod owned_loopback_socket;
 /// One-attempt Responses executor for the action-broker port.
 pub mod transport;
 
@@ -60,8 +60,15 @@ const MAX_LINE: usize = 65_536;
 const MAX_EVENT: usize = 1_048_576;
 const MAX_TOOLS: usize = 64;
 const MAX_ARGUMENTS: usize = 262_144;
-// Same bound as the requested model. An oversized reported identity is rejected, never truncated.
-const MAX_REPORTED_MODEL: usize = 256;
+// Shared bound for requested and reported model names. An oversized identity is rejected, never
+// truncated.
+const MAX_MODEL_NAME: usize = 256;
+
+fn is_valid_reported_model(model: &str) -> bool {
+    !model.trim().is_empty()
+        && model.len() <= MAX_MODEL_NAME
+        && !model.chars().any(char::is_control)
+}
 
 /// A framing or closed-dialect error. None authorizes a retry or action.
 #[derive(Debug, Error, PartialEq, Eq)]

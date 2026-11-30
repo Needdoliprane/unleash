@@ -23,6 +23,7 @@ use unleash_domain::{
 use unleash_protocol::canonical_sha256;
 use zeroize::Zeroizing;
 
+use crate::MAX_MODEL_NAME;
 use crate::openai::{OpenAiOutcome, OpenAiStream, OpenAiUsage};
 use crate::provider_answer::{
     ModelDivergence, ProviderAnswer, RefusedByProvider, classify_provider_answer,
@@ -30,7 +31,6 @@ use crate::provider_answer::{
 
 const MAX_INPUT: usize = 65_536;
 pub(crate) const MAX_RESPONSE: usize = 1_048_576;
-const MAX_MODEL: usize = 256;
 const VERB: &str = "model.responses.stream";
 
 /// Invalid immutable request or unavailable response staging.
@@ -130,7 +130,7 @@ impl FrozenRequest {
             || url.query().is_some()
             || url.fragment().is_some()
             || model.trim().is_empty()
-            || model.len() > MAX_MODEL
+            || model.len() > MAX_MODEL_NAME
             || input.len() > MAX_INPUT
         {
             return Err(TransportError::InvalidRequest);
@@ -210,10 +210,11 @@ impl ResultHandle {
             .map_err(|_| TransportError::StagingUnavailable)
     }
     fn divergence(&self) -> Result<Option<ModelDivergence>, TransportError> {
-        self.divergence
+        let value = self
+            .divergence
             .lock()
-            .map(|value| value.clone())
-            .map_err(|_| TransportError::StagingUnavailable)
+            .map_err(|_| TransportError::StagingUnavailable)?;
+        Ok(value.clone())
     }
     fn take(&self, receipt: &ActionReceipt) -> Result<Option<OpenAiOutcome>, TransportError> {
         let mut slot = self
@@ -603,8 +604,8 @@ impl ModelExecutor {
             .ok_or_else(unknown)?;
         // REQ-MODEL-017: keep the reported identity as it came; never infer one.
         let divergence = ModelDivergence::between(&self.request.model, parser.reported_model());
-        *self.divergence.lock().map_err(|_| unknown())? = divergence;
         let digest = canonical_sha256(&output_value(&outcome)).map_err(|_| unknown())?;
+        *self.divergence.lock().map_err(|_| unknown())? = divergence;
         let mut stage = self.staged.lock().map_err(|_| unknown())?;
         if stage.is_some() {
             return Err(unknown());

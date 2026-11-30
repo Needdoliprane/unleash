@@ -106,10 +106,8 @@ pub struct RefusedByProvider {
 /// qualification decision, not a transport one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelDivergence {
-    /// Model named in the request.
-    pub requested: String,
-    /// Model named by the provider's answer.
-    pub reported: String,
+    requested: String,
+    reported: String,
 }
 
 impl ModelDivergence {
@@ -122,5 +120,17 @@ impl ModelDivergence {
             requested: requested.to_owned(),
             reported: reported.to_owned(),
         })
+    }
+
+    /// Model named in the request.
+    #[must_use]
+    pub fn requested(&self) -> &str {
+        &self.requested
+    }
+
+    /// Model named by the provider's answer.
+    #[must_use]
+    pub fn reported(&self) -> &str {
+        &self.reported
     }
 }

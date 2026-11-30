@@ -5,8 +5,8 @@
 //! <https://developers.openai.com/api/reference/resources/responses/streaming-events>
 
 use crate::{
-    Assembler, MAX_EVENT, MAX_REPORTED_MODEL, MAX_TOOLS, ModelOutcome, SseDecoder, StreamError,
-    ToolProposal,
+    Assembler, MAX_EVENT, MAX_TOOLS, ModelOutcome, SseDecoder, StreamError, ToolProposal,
+    is_valid_reported_model,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -452,6 +452,7 @@ impl OpenAiStream {
         let result = self.push_inner(bytes);
         if result.is_err() {
             self.failed = true;
+            self.reported_model = None;
         }
         result
     }
@@ -636,13 +637,13 @@ impl OpenAiStream {
     // name is an inconsistent answer, rejected before any result; it is never averaged or chosen.
     fn note_model(&mut self, response: &Response) -> Result<(), StreamError> {
         if let Some(model) = &response.model {
-            if model.is_empty()
-                || model.len() > MAX_REPORTED_MODEL
+            if !is_valid_reported_model(model)
                 || self
                     .reported_model
                     .as_ref()
                     .is_some_and(|known| known != model)
             {
+                self.reported_model = None;
                 return Err(StreamError::InvalidEvent);
             }
             self.reported_model = Some(model.clone());
@@ -651,11 +652,10 @@ impl OpenAiStream {
     }
     fn check_response(&mut self, response: &Response, status: &str) -> Result<(), StreamError> {
         Self::basic_response(response)?;
-        self.note_model(response)?;
         if self.response_id.as_deref() != Some(response.id.as_str()) || response.status != status {
             return Err(StreamError::InvalidEvent);
         }
-        Ok(())
+        self.note_model(response)
     }
     fn item_added(&mut self, index: u32, item: Item) -> Result<(), StreamError> {
         if !self.started

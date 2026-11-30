@@ -1,7 +1,7 @@
 //! T-F012-003/004/005/007/012 : réponse du fournisseur sur les deux dialectes cloud.
 //! Serveurs TLS de boucle, clés synthétiques, journal de fixture ; aucune clé réelle, aucun
 //! réseau hors de la boucle. REQ-MODEL-003, REQ-MODEL-004, REQ-MODEL-005, REQ-MODEL-007,
-//! REQ-MODEL-012.
+//! REQ-MODEL-012, REQ-MODEL-017.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
@@ -9,9 +9,9 @@ use std::error::Error;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use unleash_action_broker::{
-    ActionBrokerError, ActionIntent, ActionProvenance, ActionReceipt, AuthorizationDecision,
-    AuthorizationOutcome, AuthorityLayer, BrokerAuditEvent, EffectiveAuthority, EffectsClass,
-    IsolationMode, IsolationRequirements, NormalizedResourceRef, ScopeKind,
+    ActionBrokerError, ActionIntent, ActionProvenance, ActionReceipt, AuthorityLayer,
+    AuthorizationDecision, AuthorizationOutcome, BrokerAuditEvent, EffectiveAuthority,
+    EffectsClass, IsolationMode, IsolationRequirements, NormalizedResourceRef, ScopeKind,
     compute_effective_authority,
 };
 use unleash_domain::{
@@ -20,7 +20,7 @@ use unleash_domain::{
 };
 use unleash_protocol::canonical_sha256;
 
-use crate::anthropic::{AnthropicOutcome, AnthropicStream, StopReason};
+use crate::anthropic::{AnthropicOutcome, AnthropicStream, AnthropicUsage, StopReason};
 use crate::anthropic_transport::{
     MESSAGES_VERB, MessagesRequest, execute_fixture as execute_messages,
     output_value as messages_value,
@@ -36,7 +36,7 @@ use crate::transport::{
 use crate::transport_tests::{
     BrokerFixture, Capture, TlsFixture, fixture_ref, profile, response, serve,
 };
-use crate::{StreamError, ToolProposal};
+use crate::{MAX_MODEL_NAME, StreamError, ToolProposal};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
@@ -217,12 +217,17 @@ const CORPUS: [Row; 13] = [
 // du reçu est celle du document de résultat, et il n'y a qu'un POST. Une sonde de texte ne déclare
 // aucun contrat d'outil : une proposition d'outil y est un contrat invalide, jamais un succès.
 #[tokio::test]
-async fn t_f012_005_versioned_provider_fixtures_stay_distinct_through_the_transports() -> TestResult {
+async fn t_f012_005_versioned_provider_fixtures_stay_distinct_through_the_transports() -> TestResult
+{
     let tls = TlsFixture::new()?;
     for (dialect, name, body, kind, reported) in CORPUS {
         let (capture, answer) = exchange(dialect, &tls, "200 OK", SSE, body).await?;
         let receipt = answer.receipt?;
-        assert_eq!(receipt.state, ActionState::ObservedSuccess, "{dialect:?} {name}");
+        assert_eq!(
+            receipt.state,
+            ActionState::ObservedSuccess,
+            "{dialect:?} {name}"
+        );
         let document = answer.outcome?.ok_or("document de résultat attendu")?;
         assert_eq!(
             receipt.output_digest,
@@ -230,11 +235,7 @@ async fn t_f012_005_versioned_provider_fixtures_stay_distinct_through_the_transp
             "{dialect:?} {name} : le reçu porte l'empreinte du document de résultat"
         );
         assert_kind(&document, kind)?;
-        assert_eq!(
-            answer.divergence?,
-            reported.map(divergence),
-            "{dialect:?} {name}"
-        );
+        assert_divergence(answer.divergence?.as_ref(), reported)?;
         assert!(answer.refusal?.is_none(), "{dialect:?} {name}");
         assert_sent_once(&capture, dialect);
     }
@@ -350,22 +351,31 @@ async fn run(dialect: Dialect, tls: &TlsFixture, port: u16) -> TestResult<Answer
     let authority = authority(dialect, &fixture.secret);
     let endpoint = format!("https://localhost:{port}{}", dialect.path());
     let bound = |digest: Sha256Digest| {
-        intent(dialect, digest, port, fixture.fence, &authority, &fixture.secret)
+        intent(
+            dialect,
+            digest,
+            port,
+            fixture.fence,
+            &authority,
+            &fixture.secret,
+        )
     };
     let mut answer = match dialect {
         Dialect::Responses => {
-            let request =
-                FrozenRequest::new(&endpoint, MODEL, INPUT, profile()?, fixture_ref()?)?;
+            let request = FrozenRequest::new(&endpoint, MODEL, INPUT, profile()?, fixture_ref()?)?;
             let intent = bound(request.payload_digest()?)?;
             let decision = authorize(&fixture, intent, &authority).await?;
-            let execution =
-                execute_responses(request, dispatch!(fixture, authority, decision), Some(tls.ca.clone()))
-                    .await?;
+            let execution = execute_responses(
+                request,
+                dispatch!(fixture, authority, decision),
+                Some(tls.ca.clone()),
+            )
+            .await?;
+            let outcome = execution.outcome;
+            let outcome = outcome.map(|value| value.as_ref().map(responses_value));
             Answer {
                 receipt: execution.receipt,
-                outcome: execution
-                    .outcome
-                    .map(|outcome| outcome.map(|outcome| responses_value(&outcome))),
+                outcome,
                 rate_limited: execution.rate_limited,
                 refusal: execution.refusal,
                 divergence: execution.divergence,
@@ -377,14 +387,17 @@ async fn run(dialect: Dialect, tls: &TlsFixture, port: u16) -> TestResult<Answer
                 MessagesRequest::new(&endpoint, MODEL, INPUT, profile()?, fixture_ref()?)?;
             let intent = bound(request.payload_digest()?)?;
             let decision = authorize(&fixture, intent, &authority).await?;
-            let execution =
-                execute_messages(request, dispatch!(fixture, authority, decision), Some(tls.ca.clone()))
-                    .await?;
+            let execution = execute_messages(
+                request,
+                dispatch!(fixture, authority, decision),
+                Some(tls.ca.clone()),
+            )
+            .await?;
+            let outcome = execution.outcome;
+            let outcome = outcome.map(|value| value.as_ref().map(messages_value));
             Answer {
                 receipt: execution.receipt,
-                outcome: execution
-                    .outcome
-                    .map(|outcome| outcome.map(|outcome| messages_value(&outcome))),
+                outcome,
                 rate_limited: execution.rate_limited,
                 refusal: execution.refusal,
                 divergence: execution.divergence,
@@ -439,10 +452,15 @@ fn refusal_body(dialect: Dialect) -> &'static str {
     }
 }
 
-fn divergence(reported: &str) -> ModelDivergence {
-    ModelDivergence {
-        requested: MODEL.to_owned(),
-        reported: reported.to_owned(),
+fn assert_divergence(actual: Option<&ModelDivergence>, expected: Option<&str>) -> TestResult {
+    match (actual, expected) {
+        (None, None) => Ok(()),
+        (Some(pair), Some(reported)) => {
+            assert_eq!(pair.requested(), MODEL);
+            assert_eq!(pair.reported(), reported);
+            Ok(())
+        }
+        (actual, expected) => Err(format!("divergence {actual:?}, attendue {expected:?}").into()),
     }
 }
 
@@ -515,7 +533,10 @@ async fn t_f012_007_every_other_status_after_sending_remains_unknown() -> TestRe
             let status = format!("{code} {phrase}");
             let (capture, answer) = exchange(dialect, &tls, &status, "", "").await?;
             assert!(
-                matches!(answer.receipt, Err(ActionBrokerError::OutcomeUnknown { .. })),
+                matches!(
+                    answer.receipt,
+                    Err(ActionBrokerError::OutcomeUnknown { .. })
+                ),
                 "{dialect:?} {code}"
             );
             assert!(answer.refusal?.is_none(), "{dialect:?} {code}");
@@ -580,19 +601,18 @@ fn t_f012_007_provider_status_classification_is_closed() {
 // T-F012-003 / AC-F012-003 / REQ-MODEL-003 REQ-MODEL-017 : la divergence est la paire exacte
 // (demandé, rapporté). Ni l'absence de modèle rapporté ni l'identité n'en fabriquent une.
 #[test]
-fn t_f012_003_model_divergence_is_the_exact_pair_and_nothing_else() {
+fn t_f012_003_model_divergence_is_the_exact_pair_and_nothing_else() -> TestResult {
     assert_eq!(ModelDivergence::between("requested", None), None);
     assert_eq!(
         ModelDivergence::between("requested", Some("requested")),
         None
     );
-    assert_eq!(
-        ModelDivergence::between("requested", Some("reported")),
-        Some(ModelDivergence {
-            requested: "requested".to_owned(),
-            reported: "reported".to_owned(),
-        })
-    );
+    let Some(pair) = ModelDivergence::between("requested", Some("reported")) else {
+        return Err("divergence attendue".into());
+    };
+    assert_eq!(pair.requested(), "requested");
+    assert_eq!(pair.reported(), "reported");
+    Ok(())
 }
 
 // T-F012-003 / AC-F012-003 / REQ-MODEL-003 : un fournisseur qui accepte le champ `model` mais
@@ -626,30 +646,161 @@ async fn t_f012_003_model_reported_by_the_provider_is_observed_with_its_divergen
             ActionState::ObservedSuccess,
             "{dialect:?} : un signal, pas un échec"
         );
-        assert_eq!(served.divergence?, Some(divergence("other-model")));
+        assert_divergence(served.divergence?.as_ref(), Some("other-model"))?;
         assert!(served.refusal?.is_none());
         assert!(served.rate_limited?.is_none());
     }
     Ok(())
 }
 
-// T-F012-003 / AC-F012-003 / REQ-MODEL-003 : une réponse qui nomme deux modèles différents est
-// incohérente. Elle est refusée avant tout résultat, jamais projetée sur l'un ou l'autre.
+// T-F012-003 / AC-F012-003 / REQ-MODEL-003 REQ-MODEL-017 : un modèle rapporté vide, blanc,
+// contenant un caractère de contrôle ou dépassant la borne (256 octets) échoue fermé dans les
+// deux dialectes ; la borne exacte (256 octets) reste acceptée.
+#[test]
+fn t_f012_003_reported_model_validation_enforces_bounds_and_control_chars() -> TestResult {
+    let responses = include_str!("../fixtures/openai-responses-2026-11-18-text.sse");
+    let messages = include_str!("../fixtures/anthropic-messages-2026-11-18-text.sse");
+    let exact = "m".repeat(MAX_MODEL_NAME);
+    let exact_json = json!(&exact).to_string();
+
+    let responses_exact = responses.replace("\"fixture-model\"", &exact_json);
+    let mut stream = OpenAiStream::new(BTreeMap::new())?;
+    stream.push(responses_exact.as_bytes())?;
+    assert!(stream.finish()?.is_some());
+    assert_eq!(stream.reported_model(), Some(exact.as_str()));
+
+    let messages_exact = messages.replace("\"fixture-model\"", &exact_json);
+    let mut stream = AnthropicStream::new(BTreeMap::new())?;
+    stream.push(messages_exact.as_bytes())?;
+    assert!(stream.finish()?.is_some());
+    assert_eq!(stream.reported_model(), Some(exact.as_str()));
+
+    let too_long = "m".repeat(MAX_MODEL_NAME + 1);
+    let cases = ["", "   ", "a\nb", "a\0b", "a\x1bb", too_long.as_str()];
+    for invalid in cases {
+        let encoded = json!(invalid).to_string();
+        let body = responses.replace("\"fixture-model\"", &encoded);
+        let mut stream = OpenAiStream::new(BTreeMap::new())?;
+        assert_eq!(stream.push(body.as_bytes()), Err(StreamError::InvalidEvent));
+        assert_eq!(stream.reported_model(), None);
+        assert_eq!(stream.finish(), Err(StreamError::InvalidEvent));
+
+        let body = messages.replace("\"fixture-model\"", &encoded);
+        let mut stream = AnthropicStream::new(BTreeMap::new())?;
+        assert_eq!(stream.push(body.as_bytes()), Err(StreamError::InvalidEvent));
+        assert_eq!(stream.reported_model(), None);
+        assert_eq!(stream.finish(), Err(StreamError::InvalidEvent));
+    }
+    Ok(())
+}
+
+fn divergent_model_cases() -> [(Dialect, &'static str, String); 4] {
+    let responses = include_str!("../fixtures/openai-responses-2026-11-18-text.sse");
+    let completed = responses.replacen("fixture-model", "other-model", 1);
+    let in_progress = responses.replacen(
+        r#""sequence_number":1,"response":{"id":"resp_1","#,
+        r#""sequence_number":1,"response":{"id":"resp_1","model":"other-model","#,
+        1,
+    );
+    let incomplete_base = include_str!("../fixtures/openai-responses-2026-11-18-incomplete.sse");
+    let incomplete = incomplete_base
+        .replacen(
+            r#""sequence_number":0,"response":{"id":"resp_1","#,
+            r#""sequence_number":0,"response":{"id":"resp_1","model":"fixture-model","#,
+            1,
+        )
+        .replacen(
+            r#""sequence_number":2,"response":{"id":"resp_1","#,
+            r#""sequence_number":2,"response":{"id":"resp_1","model":"other-model","#,
+            1,
+        );
+    let messages = include_str!("../fixtures/anthropic-messages-2026-11-18-text.sse");
+    let second_start = concat!(
+        "event: message_start\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_2\",\"type\":\"message\",",
+        "\"role\":\"assistant\",\"content\":[],\"model\":\"other-model\",",
+        "\"stop_reason\":null,\"stop_sequence\":null,",
+        "\"usage\":{\"input_tokens\":0,\"output_tokens\":1}}}\n\n",
+    );
+    let two_starts = messages.replacen(
+        "event: content_block_start",
+        &format!("{second_start}event: content_block_start"),
+        1,
+    );
+    [
+        (Dialect::Responses, "completed", completed),
+        (Dialect::Responses, "in_progress", in_progress),
+        (Dialect::Responses, "incomplete", incomplete),
+        (Dialect::Messages, "second_message_start", two_starts),
+    ]
+}
+
+// T-F012-003 / AC-F012-003 / REQ-MODEL-003 REQ-MODEL-017 : une réponse qui nomme deux modèles
+// différents (`completed`, `in_progress`, `incomplete`) ou un second `message_start` échoue fermé
+// et efface le premier nom avant tout résultat.
 #[test]
 fn t_f012_003_two_reported_models_in_one_answer_fail_closed() -> TestResult {
+    for (dialect, case, body) in divergent_model_cases() {
+        assert!(body.contains("fixture-model"), "{case}");
+        assert!(body.contains("other-model"), "{case}");
+        match dialect {
+            Dialect::Responses => {
+                let mut stream = OpenAiStream::new(BTreeMap::new())?;
+                assert_eq!(
+                    stream.push(body.as_bytes()),
+                    Err(StreamError::InvalidEvent),
+                    "{case}"
+                );
+                assert_eq!(stream.reported_model(), None, "{case}");
+                assert_eq!(stream.finish(), Err(StreamError::InvalidEvent), "{case}");
+            }
+            Dialect::Messages => {
+                let mut stream = AnthropicStream::new(BTreeMap::new())?;
+                assert_eq!(
+                    stream.push(body.as_bytes()),
+                    Err(StreamError::InvalidEvent),
+                    "{case}"
+                );
+                assert_eq!(stream.reported_model(), None, "{case}");
+                assert_eq!(stream.finish(), Err(StreamError::InvalidEvent), "{case}");
+            }
+        }
+    }
     let nominal = include_str!("../fixtures/openai-responses-2026-11-18-text.sse");
-    let inconsistent = nominal.replacen("fixture-model", "other-model", 1);
-    let mut stream = OpenAiStream::new(BTreeMap::new())?;
-    let rejected = stream
-        .push(inconsistent.as_bytes())
-        .and_then(|()| stream.finish());
-    assert!(
-        matches!(rejected, Err(StreamError::InvalidEvent)),
-        "deux modèles rapportés dans une réponse : {rejected:?}"
-    );
     let mut stream = OpenAiStream::new(BTreeMap::new())?;
     stream.push(nominal.as_bytes())?;
     assert!(stream.finish()?.is_some());
+    assert_eq!(stream.reported_model(), Some(MODEL));
+
+    let nominal = include_str!("../fixtures/anthropic-messages-2026-11-18-text.sse");
+    let mut stream = AnthropicStream::new(BTreeMap::new())?;
+    stream.push(nominal.as_bytes())?;
+    assert!(stream.finish()?.is_some());
+    assert_eq!(stream.reported_model(), Some(MODEL));
+    Ok(())
+}
+
+// T-F012-003 / AC-F012-003 / REQ-MODEL-003 REQ-MODEL-017 : sur le transport TLS, une réponse
+// portant deux modèles divergents ou un second `message_start` reste `OutcomeUnknown`, sans
+// résultat ni divergence, et n'entraîne jamais de second POST.
+#[tokio::test]
+async fn t_f012_003_inconsistent_reported_models_stay_unknown_over_tls() -> TestResult {
+    let tls = TlsFixture::new()?;
+    for (dialect, case, body) in divergent_model_cases() {
+        let (capture, answer) = exchange(dialect, &tls, "200 OK", SSE, &body).await?;
+        assert!(
+            matches!(
+                answer.receipt,
+                Err(ActionBrokerError::OutcomeUnknown { .. })
+            ),
+            "{dialect:?} {case}"
+        );
+        assert!(answer.outcome?.is_none(), "{dialect:?} {case}");
+        assert!(answer.divergence?.is_none(), "{dialect:?} {case}");
+        assert!(answer.refusal?.is_none(), "{dialect:?} {case}");
+        assert!(answer.rate_limited?.is_none(), "{dialect:?} {case}");
+        assert_sent_once(&capture, dialect);
+    }
     Ok(())
 }
 
@@ -669,19 +820,25 @@ fn single_weather_proposal(proposals: &[ToolProposal]) -> TestResult<()> {
 }
 
 // T-F012-004 / AC-F012-004 / REQ-MODEL-004 : flux découpé au milieu d'une chaîne JSON. Aucun
-// outil n'est proposé sur un fragment : un préfixe ne livre jamais de résultat, toute coupure
-// livre la même proposition unique une fois la réponse valide, et un fragment terminal dupliqué
-// n'en livre pas une seconde.
+// outil n'est proposé sur un fragment : un préfixe seul échoue (`Interrupted`, zéro outil proposé),
+// toute coupure livre la même proposition unique une fois la réponse valide, et un fragment
+// terminal dupliqué est refusé sur les deux dialectes.
 #[test]
-fn t_f012_004_arguments_cut_inside_a_json_string_propose_once_after_the_valid_answer() -> TestResult {
+fn t_f012_004_arguments_cut_inside_a_json_string_propose_once_after_the_valid_answer() -> TestResult
+{
     let responses = include_str!("../fixtures/openai-responses-2026-11-30-arguments-split.sse");
     let messages = include_str!("../fixtures/anthropic-messages-2026-11-30-arguments-split.sse");
     for cut in 1..responses.len() {
         let (head, tail) = responses.split_at(cut);
+        let mut prefix = OpenAiStream::new(weather_contract())?;
+        prefix.push(head.as_bytes())?;
+        assert_eq!(prefix.finish(), Err(StreamError::Interrupted));
+
         let mut stream = OpenAiStream::new(weather_contract())?;
         stream.push(head.as_bytes())?;
         stream.push(tail.as_bytes())?;
         let outcome = stream.finish()?.ok_or("résultat Responses attendu")?;
+        assert_eq!(stream.finish()?, None);
         let OpenAiOutcome::Success { tools, .. } = &outcome else {
             return Err(format!("succès Responses attendu : {outcome:?}").into());
         };
@@ -689,10 +846,15 @@ fn t_f012_004_arguments_cut_inside_a_json_string_propose_once_after_the_valid_an
     }
     for cut in 1..messages.len() {
         let (head, tail) = messages.split_at(cut);
+        let mut prefix = AnthropicStream::new(weather_contract())?;
+        prefix.push(head.as_bytes())?;
+        assert_eq!(prefix.finish(), Err(StreamError::Interrupted));
+
         let mut stream = AnthropicStream::new(weather_contract())?;
         stream.push(head.as_bytes())?;
         stream.push(tail.as_bytes())?;
         let outcome = stream.finish()?.ok_or("résultat Messages attendu")?;
+        assert_eq!(stream.finish()?, None);
         let AnthropicOutcome::Success {
             tools,
             stop: StopReason::ToolUse,
@@ -703,18 +865,86 @@ fn t_f012_004_arguments_cut_inside_a_json_string_propose_once_after_the_valid_an
         };
         single_weather_proposal(tools)?;
     }
-    let marker = "event: response.completed";
-    let start = responses.find(marker).ok_or("événement terminal absent")?;
-    let duplicated = responses
-        .get(start..)
-        .ok_or("fragment terminal absent")?;
+
+    let start = responses
+        .find("event: response.completed")
+        .ok_or("événement terminal Responses absent")?;
+    let duplicated = responses.get(start..).ok_or("fragment terminal absent")?;
     let mut stream = OpenAiStream::new(weather_contract())?;
     stream.push(responses.as_bytes())?;
     assert!(stream.finish()?.is_some());
-    assert!(
-        stream.push(duplicated.as_bytes()).is_err(),
-        "un fragment terminal dupliqué est refusé"
+    assert_eq!(stream.finish()?, None);
+    assert_eq!(
+        stream.push(duplicated.as_bytes()),
+        Err(StreamError::InvalidEvent)
     );
-    assert!(stream.finish().is_err());
+    assert_eq!(stream.finish(), Err(StreamError::InvalidEvent));
+    let doubled = format!("{responses}{duplicated}");
+    let mut stream = OpenAiStream::new(weather_contract())?;
+    assert_eq!(
+        stream.push(doubled.as_bytes()),
+        Err(StreamError::InvalidEvent)
+    );
+    assert_eq!(stream.finish(), Err(StreamError::InvalidEvent));
+
+    let start = messages
+        .find("event: message_stop")
+        .ok_or("événement terminal Messages absent")?;
+    let duplicated = messages.get(start..).ok_or("fragment terminal absent")?;
+    let mut stream = AnthropicStream::new(weather_contract())?;
+    stream.push(messages.as_bytes())?;
+    assert!(stream.finish()?.is_some());
+    assert_eq!(stream.finish()?, None);
+    assert_eq!(
+        stream.push(duplicated.as_bytes()),
+        Err(StreamError::InvalidEvent)
+    );
+    assert_eq!(stream.finish(), Err(StreamError::InvalidEvent));
+    let doubled = format!("{messages}{duplicated}");
+    let mut stream = AnthropicStream::new(weather_contract())?;
+    assert_eq!(
+        stream.push(doubled.as_bytes()),
+        Err(StreamError::InvalidEvent)
+    );
+    assert_eq!(stream.finish(), Err(StreamError::InvalidEvent));
+    Ok(())
+}
+
+// T-F012-005 / AC-F012-005 / REQ-MODEL-005 : avec le contrat `weather` présent, les arguments
+// JSON malformés de `arguments-invalid.sse` produisent `InvalidSchema` (`invalid_contract`),
+// tandis que `arguments-split.sse` produit `Success` sous le même contrat.
+#[test]
+fn t_f012_005_malformed_tool_arguments_yield_invalid_contract_with_contract() -> TestResult {
+    let invalid = include_str!("../fixtures/anthropic-messages-2026-11-30-arguments-invalid.sse");
+    let mut stream = AnthropicStream::new(weather_contract())?;
+    stream.push(invalid.as_bytes())?;
+    let outcome = stream.finish()?.ok_or("résultat Messages attendu")?;
+    assert_eq!(
+        outcome,
+        AnthropicOutcome::InvalidSchema {
+            usage: AnthropicUsage {
+                input: Some(3),
+                output: Some(7),
+                cache_read: None,
+                cache_creation: None,
+            },
+        }
+    );
+    assert_kind(&messages_value(&outcome), Kind::InvalidContract)?;
+    assert_eq!(stream.reported_model(), Some(MODEL));
+
+    let valid = include_str!("../fixtures/anthropic-messages-2026-11-30-arguments-split.sse");
+    let mut stream = AnthropicStream::new(weather_contract())?;
+    stream.push(valid.as_bytes())?;
+    let outcome = stream.finish()?.ok_or("résultat Messages valide attendu")?;
+    let AnthropicOutcome::Success {
+        tools,
+        stop: StopReason::ToolUse,
+        ..
+    } = &outcome
+    else {
+        return Err(format!("succès Messages attendu : {outcome:?}").into());
+    };
+    single_weather_proposal(tools)?;
     Ok(())
 }

@@ -20,6 +20,7 @@ use unleash_domain::{
 use unleash_protocol::canonical_sha256;
 use zeroize::Zeroizing;
 
+use crate::MAX_MODEL_NAME;
 use crate::anthropic::{AnthropicOutcome, AnthropicStream, AnthropicUsage};
 use crate::provider_answer::{
     ModelDivergence, ProviderAnswer, RefusedByProvider, classify_provider_answer,
@@ -68,7 +69,7 @@ impl MessagesRequest {
             || endpoint.query().is_some()
             || endpoint.fragment().is_some()
             || model.trim().is_empty()
-            || model.len() > 256
+            || model.len() > MAX_MODEL_NAME
             || input.len() > 65_536
         {
             return Err(TransportError::InvalidRequest);
@@ -448,8 +449,8 @@ impl MessagesExecutor {
             .ok_or_else(unknown)?;
         // REQ-MODEL-017: keep the reported identity as it came; never infer one.
         let divergence = ModelDivergence::between(&self.request.model, parser.reported_model());
-        let digest = canonical_sha256(&output_value(&outcome)).map_err(|_| unknown)?;
-        let mut observations = self.observations.lock().map_err(|_| unknown)?;
+        let digest = canonical_sha256(&output_value(&outcome)).map_err(|_| unknown())?;
+        let mut observations = self.observations.lock().map_err(|_| unknown())?;
         if observations.staged.is_some() {
             return Err(unknown());
         }

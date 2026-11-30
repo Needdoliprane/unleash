@@ -11,8 +11,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{
-    Assembler, MAX_ARGUMENTS, MAX_EVENT, MAX_REPORTED_MODEL, MAX_TOOLS, ModelOutcome, SseDecoder,
-    StreamError, ToolProposal,
+    Assembler, MAX_ARGUMENTS, MAX_EVENT, MAX_TOOLS, ModelOutcome, SseDecoder, StreamError,
+    ToolProposal, is_valid_reported_model,
 };
 
 /// Counters remain absent when not supplied, including cache counters.
@@ -277,6 +277,7 @@ impl AnthropicStream {
         let result = self.push_inner(bytes);
         if result.is_err() {
             self.failed = true;
+            self.reported_model = None;
         }
         result
     }
@@ -314,14 +315,14 @@ impl AnthropicStream {
             Event::MessageStart { message } => {
                 if self.started
                     || message.id.is_empty()
-                    || message.model.is_empty()
-                    || message.model.len() > MAX_REPORTED_MODEL
+                    || !is_valid_reported_model(&message.model)
                     || message.kind != "message"
                     || message.role != "assistant"
                     || !message.content.is_empty()
                     || message.stop_reason.is_some()
                     || message.stop_sequence.is_some()
                 {
+                    self.reported_model = None;
                     return Err(StreamError::InvalidEvent);
                 }
                 if let Some(usage) = message.usage {
