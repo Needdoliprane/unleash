@@ -124,7 +124,7 @@ ef70c3e669fff22384a91b767449f98b0890239eee75e8a7a9d2e4491178c2ea  .claude/brief/
 08e0a0152f290d07fa66453243218c404530afc1dcb92e9fc5d8e24aa366b6eb  .claude/catalog/README.md
 4067041f21ce7b9e88947ec8c2de7e5fdd8006b47a888037ebadf8b68393f276  .claude/catalog/design-catalog.json
 bcdc9be2f4559a4d743d08307d710c818606896b4c59f55cb831b01539ddd3d7  .claude/catalog/operations.json
-82fad39f23878bbe41bc8e1c4565b080d2e0ca0e26b8f07771c70f00134480c5  .claude/catalog/package-manifest.json
+9d7a2bcf9be7cf67bc7c38c3228a1bf47d06c2c96837ea6933d1d8cd49bcd61c  .claude/catalog/package-manifest.json
 dc670318f9a2834c72d589fa921567ab3c2da5a6777d6d348697fd54b643f60b  .claude/design/activity-timeline.md
 7e66e407555c2cd16175e2f26c9515ede0d802d8e2bc53b2675d3883dfbfa2a8  .claude/design/agent-tree-and-status.md
 1558c901b73b4ce6ca5963a1b2a1c06864afc92f61b4f9ed1950ff841669c6ed  .claude/design/cli-tui-design.md
@@ -256,14 +256,14 @@ f33538055049b5438f4b330a8ff2f73966359a091f8e353f55f32fbea96111da  .claude/featur
 bf59eaa15d7376552e9b974fbaf4f7304e005e6a10c763015a3ebacf8ec11bd3  .claude/features/F011-terminal-pool/README.md
 a1c4ab1ab5adcdfca2cb885b0c38cdcedb55bf543e55e028308ecad266b6a2f5  .claude/features/F011-terminal-pool/acceptance.md
 2dc6f32dac6f7e1ed975b31267a14a21a4177da431db037edc77ed222c45e302  .claude/features/F011-terminal-pool/dependencies.md
-a0456ed519843d7d0a1bd303d4bdbec4641cd2fce193513908570e2121aad257  .claude/features/F011-terminal-pool/interfaces.md
+390bd74121d6bb09730be13d3904b460abb36ce90f37e3aa095fcbf604b89554  .claude/features/F011-terminal-pool/interfaces.md
 b85a03aa29a31be6b4b1bd2c71551c6eef762e124533f404db91c2ac698e0b4a  .claude/features/F011-terminal-pool/requirements.md
 73e761dbf3d5ade7b1b45d17974aefca2fdf03dd015bed648d8cf6a7603d2542  .claude/features/F011-terminal-pool/technical-design.md
 db6f3f556f8af216e401023d71980f15718a4d67d3f2e969457a3eb7e2ec7a5e  .claude/features/F011-terminal-pool/tests.md
 b9f21c2478166b16d4bbe1b4822fe5acab37e13eda7fc6964accfaac72d54ce8  .claude/features/F012-model-api-router/README.md
 fcfc4c0f91114326fbf00bee5564afd5f8925851db26b30b1b3b3dd07558766d  .claude/features/F012-model-api-router/acceptance.md
 17eabd25f5c6da4c3ccedde0df06f286383ff140d82bd7f5b8f75b4f5e8582d6  .claude/features/F012-model-api-router/dependencies.md
-baf48e4adc83711ed29f52dd89bbd0fcc6d51d8214a960a282ecb54fb56e219f  .claude/features/F012-model-api-router/interfaces.md
+b970bd0411db9ef38c8d08677ae0ab05c86b85d71c050b55f80b47cbf2926466  .claude/features/F012-model-api-router/interfaces.md
 8018d1411c5558cd5d31bef6b3e316fa8b17ff85fe82d0204b6ce2cd56bea4e2  .claude/features/F012-model-api-router/requirements.md
 2a71279e69fc395f59d4d75836b399a4cbf38d2fe849258a74cb7fa48cf0fd38  .claude/features/F012-model-api-router/technical-design.md
 fbcff01076a4a0d79a758ce8be02bbe6d07376d8ea59815313babf7847377a42  .claude/features/F012-model-api-router/tests.md

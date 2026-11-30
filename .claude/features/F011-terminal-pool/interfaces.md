@@ -71,8 +71,8 @@ invalide les anciens canaux et l'ancien secret et enregistre l'absence de
 contrôleur. Il ne ferme ni le PTY ni le processus. Un ancien secret sur une
 nouvelle connexion n'autorise pas davantage d'entrée ou de redimensionnement.
 Les lectures autorisées et l'arrêt explicitement autorisé conservent leur
-contrat propre. Un ancien manifeste sans qualification de ce protocole reste
-lisible ; il ne prouve pas une capacité de retrait et ne déclenche aucun repli.
+contrat propre. Un ancien manifeste sans qualification de ce protocole est
+refusé avant tout effet par `PROTOCOL_INCOMPATIBLE` ([contrat courant](../../architecture/process-supervision.md#protocole-de-lancement)) ; il n'est pas relu et ne déclenche aucun repli.
 
 Après ACK natif attribuable et observation engagée, `ActionObserved` contient
 `terminal_release` : `command_id`, `receipt_id`, `terminal_id`,
