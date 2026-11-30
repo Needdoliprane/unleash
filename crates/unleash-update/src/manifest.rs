@@ -12,6 +12,9 @@ use crate::error::UpdateError;
 /// Version courante du schéma de manifeste de release.
 pub const MANIFEST_SCHEMA_VERSION: u32 = 1;
 
+/// Préfixe de séparation de domaine appliqué aux octets canoniques signés par Ed25519.
+pub const RELEASE_MANIFEST_SIGNATURE_DOMAIN: &[u8] = b"ovpt.unleash.release_manifest.v1\0";
+
 const MAX_PLATFORM_LEN: usize = 128;
 
 /// Canal de distribution autorisé pour une mise à jour.

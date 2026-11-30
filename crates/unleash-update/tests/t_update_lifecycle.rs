@@ -16,11 +16,11 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpListener;
 use unleash_update::{
     DetachedSignature, DownloadConfig, MANIFEST_SCHEMA_VERSION, OrphanReconciliation,
-    ReleaseChannel, ReleaseManifest, SignedReleaseManifest, TrustedPublicKey, UpdateError,
-    UpdatePolicy, apply_atomic_update_with_timestamp, download_verified_artifact,
-    enforce_update_policy, execute_signed_update, inspect_orphan_rollbacks,
-    reconcile_orphan_rollbacks, verify_manifest_signature, verify_signed_manifest,
-    verify_signed_manifest_for_policy,
+    RELEASE_MANIFEST_SIGNATURE_DOMAIN, ReleaseChannel, ReleaseManifest, SignedReleaseManifest,
+    TrustedPublicKey, UpdateError, UpdatePolicy, apply_atomic_update_with_timestamp,
+    download_verified_artifact, enforce_update_policy, execute_signed_update,
+    inspect_orphan_rollbacks, reconcile_orphan_rollbacks, validate_asset_url,
+    verify_manifest_signature, verify_signed_manifest, verify_signed_manifest_for_policy,
 };
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -46,7 +46,14 @@ fn sign_manifest(
     pair: &Ed25519KeyPair,
 ) -> SignedReleaseManifest {
     let canonical = serde_jcs::to_vec(manifest).expect("RFC 8785 canonicalization");
-    let sig = pair.sign(&canonical);
+    let mut payload = Vec::with_capacity(
+        RELEASE_MANIFEST_SIGNATURE_DOMAIN
+            .len()
+            .saturating_add(canonical.len()),
+    );
+    payload.extend_from_slice(RELEASE_MANIFEST_SIGNATURE_DOMAIN);
+    payload.extend_from_slice(&canonical);
+    let sig = pair.sign(&payload);
     SignedReleaseManifest {
         manifest: manifest.clone(),
         signature: DetachedSignature {
@@ -694,5 +701,326 @@ async fn t_q16_007_end_to_end_signed_update_pipeline() {
 
     assert!(receipt.backup_cleaned);
     assert_eq!(fs::read(&target_path).expect("read updated"), new_bytes);
+    let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
+}
+
+#[test]
+fn t_q16_008_domain_separation_keyring_uniqueness_and_key_id_trim() {
+    let payload = b"domain-separation-test";
+    let (key_1, trusted_1) = generate_signing_key("k1");
+    let (_, trusted_2a) = generate_signing_key("k2");
+    let (_, trusted_2b) = generate_signing_key("k2");
+
+    let manifest = sample_manifest(
+        "0.2.0",
+        ReleaseChannel::Stable,
+        "https://releases.ovpt.example/unleash-0.2.0.tar.gz",
+        payload,
+    );
+
+    // 1. Signature without domain prefix must be rejected
+    let raw_canonical = serde_jcs::to_vec(&manifest).expect("canonical");
+    let raw_sig = key_1.sign(&raw_canonical);
+    let unsigned_domain = SignedReleaseManifest {
+        manifest: manifest.clone(),
+        signature: DetachedSignature {
+            key_id: String::from("k1"),
+            signature_base64: BASE64_STANDARD.encode(raw_sig.as_ref()),
+        },
+    };
+    let err = verify_signed_manifest(&unsigned_domain, std::slice::from_ref(&trusted_1))
+        .expect_err("signature missing domain prefix must be rejected");
+    assert!(matches!(err, UpdateError::InvalidSignature), "got: {err:?}");
+
+    // 2. Duplicate key_id on an UNUSED key in keyring must fail validation
+    let valid_signed = sign_manifest(&manifest, "k1", &key_1);
+    let err = verify_signed_manifest(&valid_signed, &[trusted_1.clone(), trusted_2a, trusted_2b])
+        .expect_err("duplicate key_id anywhere in keyring must fail");
+    assert!(
+        matches!(err, UpdateError::InvalidPublicKey(_)),
+        "got: {err:?}"
+    );
+
+    // 3. Whitespace-padded key_id rejected in TrustedPublicKey, DetachedSignature, and JSON parse
+    assert!(matches!(
+        TrustedPublicKey::from_bytes(" k1", [1_u8; 32]),
+        Err(UpdateError::InvalidPublicKey(_))
+    ));
+    assert!(matches!(
+        TrustedPublicKey::from_bytes("k1 ", [1_u8; 32]),
+        Err(UpdateError::InvalidPublicKey(_))
+    ));
+    let mut padded_sig = valid_signed.clone();
+    padded_sig.signature.key_id = String::from(" k1 ");
+    let err = verify_signed_manifest(&padded_sig, &[trusted_1])
+        .expect_err("padded signature key_id rejected");
+    assert!(
+        matches!(err, UpdateError::InvalidSignatureEncoding(_)),
+        "got: {err:?}"
+    );
+    let padded_json = serde_json::to_string(&padded_sig).expect("json");
+    assert!(matches!(
+        SignedReleaseManifest::parse_strict_json(&padded_json),
+        Err(UpdateError::InvalidManifest(_))
+    ));
+}
+
+#[test]
+fn t_q16_009_url_rejects_fragments_empty_userinfo_and_disallowed_schemes() {
+    let bad_urls = [
+        "https://releases.ovpt.example/unleash.bin#frag",
+        "https://releases.ovpt.example/unleash.bin#",
+        "https://@evil.example/unleash.bin",
+        "https://:@evil.example/unleash.bin",
+        "https://user:pass@evil.example/unleash.bin",
+        "ftp://releases.ovpt.example/unleash.bin",
+        "file:///tmp/unleash.bin",
+    ];
+    for url in bad_urls {
+        let m = sample_manifest("0.2.0", ReleaseChannel::Stable, url, b"payload");
+        assert!(
+            m.validate().is_err(),
+            "ReleaseManifest::validate must reject {url}"
+        );
+        assert!(
+            matches!(
+                validate_asset_url(url, true),
+                Err(UpdateError::InsecureUrlRejected(_))
+            ),
+            "validate_asset_url must reject {url}"
+        );
+    }
+    // '@' inside query parameter is not part of authority and remains allowed
+    let ok_query = "https://releases.ovpt.example/download?tag=v0.2.0@stable";
+    sample_manifest("0.2.0", ReleaseChannel::Stable, ok_query, b"payload")
+        .validate()
+        .expect("query '@' is not authority userinfo");
+    validate_asset_url(ok_query, false).expect("valid HTTPS URL with query '@'");
+}
+
+#[test]
+fn t_q16_010_semver_build_metadata_and_platform_mismatch() {
+    let payload = b"semver-build-test";
+    let policy = UpdatePolicy::new(
+        semver::Version::new(0, 2, 0),
+        "aarch64-apple-darwin",
+        ReleaseChannel::Stable,
+    );
+
+    // 0.2.0+meta must be treated as equal to 0.2.0 and rejected unless allow_reinstall=true
+    let build_meta = sample_manifest(
+        "0.2.0+build.42",
+        ReleaseChannel::Stable,
+        "https://releases.ovpt.example/unleash.bin",
+        payload,
+    );
+    let err = enforce_update_policy(&build_meta, &policy)
+        .expect_err("0.2.0+build.42 must not bypass SameVersionRejected");
+    assert!(
+        matches!(err, UpdateError::SameVersionRejected { .. }),
+        "got: {err:?}"
+    );
+
+    let mut policy_with_build = UpdatePolicy::new(
+        semver::Version::parse("0.2.0+old").expect("semver"),
+        "aarch64-apple-darwin",
+        ReleaseChannel::Stable,
+    );
+    let err = enforce_update_policy(&build_meta, &policy_with_build)
+        .expect_err("0.2.0+old vs 0.2.0+build.42 must be rejected");
+    assert!(
+        matches!(err, UpdateError::SameVersionRejected { .. }),
+        "got: {err:?}"
+    );
+    policy_with_build = policy_with_build.with_allow_reinstall(true);
+    enforce_update_policy(&build_meta, &policy_with_build)
+        .expect("explicit allow_reinstall permits build metadata reinstall");
+
+    // PlatformMismatch rejected
+    let mut wrong_platform = sample_manifest(
+        "0.3.0",
+        ReleaseChannel::Stable,
+        "https://releases.ovpt.example/unleash.bin",
+        payload,
+    );
+    wrong_platform.platform = String::from("x86_64-unknown-linux-gnu");
+    let err = enforce_update_policy(&wrong_platform, &policy).expect_err("wrong platform rejected");
+    assert!(
+        matches!(err, UpdateError::PlatformMismatch { .. }),
+        "got: {err:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t_q16_011_download_config_bounds_and_http_redirect_rejection() {
+    let staging = tempfile::tempdir().expect("staging tempdir");
+    let payload = b"redirect-check";
+
+    let mut zero_max = DownloadConfig::new(staging.path(), 0).with_loopback_http_for_tests(true);
+    zero_max.max_bytes = 0;
+    let m_valid = sample_manifest(
+        "0.2.0",
+        ReleaseChannel::Stable,
+        "http://127.0.0.1:1/unleash.bin",
+        payload,
+    );
+    assert!(matches!(
+        download_verified_artifact(&m_valid, &zero_max).await,
+        Err(UpdateError::InvalidDownloadConfig(_))
+    ));
+
+    let mut zero_timeout =
+        DownloadConfig::new(staging.path(), 1024).with_loopback_http_for_tests(true);
+    zero_timeout.request_timeout = Duration::ZERO;
+    assert!(matches!(
+        download_verified_artifact(&m_valid, &zero_timeout).await,
+        Err(UpdateError::InvalidDownloadConfig(_))
+    ));
+
+    // HTTP 302 redirect must NOT be followed and must fail with HttpStatus { status: 302 }
+    let redirect_resp = (
+        String::from(
+            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/evil.bin\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        ),
+        Vec::new(),
+    );
+    let (base_url, server) = spawn_http_fixture_server(vec![redirect_resp]).await;
+    let m_redirect = sample_manifest(
+        "0.2.0",
+        ReleaseChannel::Stable,
+        &format!("{base_url}/start"),
+        payload,
+    );
+    let cfg = DownloadConfig::new(staging.path(), 1024).with_loopback_http_for_tests(true);
+    let err = download_verified_artifact(&m_redirect, &cfg)
+        .await
+        .expect_err("HTTP 302 redirect must be rejected");
+    assert!(
+        matches!(err, UpdateError::HttpStatus { status: 302 }),
+        "got: {err:?}"
+    );
+    let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
+}
+
+#[cfg(unix)]
+#[test]
+fn t_q16_012_anti_symlink_and_broken_symlink_protections() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let real_old = dir.path().join("real_old");
+    let real_new = dir.path().join("real_new");
+    let new_bytes = b"new-binary-content";
+    let new_hash = sha256_hex(new_bytes);
+    fs::write(&real_old, b"old-binary-content").expect("write real_old");
+    fs::write(&real_new, new_bytes).expect("write real_new");
+
+    // 1. Symlink as target_path rejected
+    let sym_target = dir.path().join("sym_target");
+    symlink(&real_old, &sym_target).expect("symlink target");
+    let err = apply_atomic_update_with_timestamp(&sym_target, &real_new, &new_hash, 1, |_| Ok(()))
+        .expect_err("symlink target must be rejected");
+    assert!(
+        matches!(err, UpdateError::InvalidTargetPath(_)),
+        "got: {err:?}"
+    );
+
+    // 2. Symlink as staged_path rejected
+    let sym_staged = dir.path().join("sym_staged");
+    symlink(&real_new, &sym_staged).expect("symlink staged");
+    let err = apply_atomic_update_with_timestamp(&real_old, &sym_staged, &new_hash, 2, |_| Ok(()))
+        .expect_err("symlink staged must be rejected");
+    assert!(
+        matches!(err, UpdateError::InvalidTargetPath(_)),
+        "got: {err:?}"
+    );
+
+    // 3. Broken symlink at <target>.rollback.<ts> caught by inspect, apply, and reconcile
+    let broken_backup = dir.path().join("real_old.rollback.999");
+    symlink(dir.path().join("does_not_exist"), &broken_backup).expect("broken backup symlink");
+    assert!(inspect_orphan_rollbacks(&real_old).is_err());
+    assert!(apply_atomic_update_with_timestamp(&real_old, &real_new, &new_hash, 999, |_| Ok(())).is_err());
+    assert!(reconcile_orphan_rollbacks(&real_old, None).is_err());
+    fs::remove_file(&broken_backup).expect("cleanup broken backup symlink");
+
+    // 4. Broken symlink at target_path caught by reconcile_orphan_rollbacks even with valid backup
+    let broken_target = dir.path().join("broken_target");
+    symlink(dir.path().join("missing_target"), &broken_target).expect("broken target symlink");
+    let valid_backup = dir.path().join("broken_target.rollback.1000");
+    fs::write(&valid_backup, b"backup-bytes").expect("write backup");
+    assert!(
+        reconcile_orphan_rollbacks(&broken_target, None).is_err(),
+        "broken symlink target must not be treated as missing"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t_q16_013_execute_signed_update_rollback_and_cleanup() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let target_path = dir.path().join("unleash");
+    let old_bytes = b"old-working-v0.1.0";
+    let new_bytes = b"bad-new-v0.2.0";
+    fs::write(&target_path, old_bytes).expect("write old target");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mut perms = fs::metadata(&target_path).expect("meta").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&target_path, perms).expect("chmod 0o755");
+    }
+
+    let resp = (
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            new_bytes.len()
+        ),
+        new_bytes.to_vec(),
+    );
+    let (base_url, server) = spawn_http_fixture_server(vec![resp]).await;
+
+    let (pair, trusted) = generate_signing_key("release-key-e2e-rb");
+    let manifest = sample_manifest(
+        "0.2.0",
+        ReleaseChannel::Stable,
+        &format!("{base_url}/unleash-0.2.0.bin"),
+        new_bytes,
+    );
+    let signed = sign_manifest(&manifest, "release-key-e2e-rb", &pair);
+    let policy = UpdatePolicy::new(
+        semver::Version::new(0, 1, 0),
+        "aarch64-apple-darwin",
+        ReleaseChannel::Stable,
+    );
+    let download_config = DownloadConfig::new(dir.path(), 1024).with_loopback_http_for_tests(true);
+
+    let err = execute_signed_update(
+        &signed,
+        &[trusted],
+        &policy,
+        &download_config,
+        &target_path,
+        |_installed| Err(String::from("post-swap smoke check failed")),
+    )
+    .await
+    .expect_err("failed healthcheck through execute_signed_update must roll back");
+
+    assert!(err.is_rolled_back(), "got: {err:?}");
+    assert_eq!(fs::read(&target_path).expect("read restored"), old_bytes);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = fs::metadata(&target_path)
+            .expect("meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o755, "original permissions preserved after rollback");
+    }
+    let entries: Vec<_> = fs::read_dir(dir.path())
+        .expect("read dir")
+        .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(entries, vec![String::from("unleash")]);
     let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
 }

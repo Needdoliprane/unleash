@@ -34,11 +34,43 @@ class SourcePackageTests(unittest.TestCase):
         for forbidden_rel in [
             ".claude/state/goals/g0000/goal.md",
             ".claude/worktrees/wt/file.txt",
+            ".claude/settings.local.json",
+            ".DS_Store",
+            "crates/.DS_Store",
             ".env",
             "target/debug/bin",
         ]:
             raw = make_tar_bytes({prefix + forbidden_rel: b"secret"})
             with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as tf:
+                with self.assertRaises(ValueError):
+                    source_package.archive_inventory(tf, prefix)
+
+    def test_archive_inventory_rejects_traversal_and_unsafe_symlinks(self):
+        prefix = "ovpt-unleash-0123456789ab/"
+        # Path traversal with '..'
+        for bad_name in [
+            prefix + "../escape.txt",
+            prefix + "crates/../escape.txt",
+            "../outside/file.txt",
+        ]:
+            raw = make_tar_bytes({bad_name: b"bad"})
+            with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as tf:
+                with self.assertRaises(ValueError):
+                    source_package.archive_inventory(tf, prefix)
+
+        # Escaping symlink (relative '..' or absolute) and orphan symlink
+        for linkname in ["../../outside", "/etc/passwd", "missing_target"]:
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode="w", format=tarfile.PAX_FORMAT) as tf:
+                readme = tarfile.TarInfo(prefix + "README.md")
+                readme.size = 2
+                readme.mode = 0o644
+                tf.addfile(readme, io.BytesIO(b"ok"))
+                sym = tarfile.TarInfo(prefix + "crates/bad_link")
+                sym.type = tarfile.SYMTYPE
+                sym.linkname = linkname
+                tf.addfile(sym)
+            with tarfile.open(fileobj=io.BytesIO(buf.getvalue()), mode="r:") as tf:
                 with self.assertRaises(ValueError):
                     source_package.archive_inventory(tf, prefix)
 
@@ -124,9 +156,12 @@ class SourcePackageTests(unittest.TestCase):
             self.assertTrue(receipt["reproduced_byte_for_byte"])
             archive_path = out_dir / f"ovpt-unleash-{commit[:12]}-source.tar.gz"
             with tarfile.open(archive_path, "r:gz") as tf:
-                names = tf.getnames()
+                members = tf.getmembers()
+                names = [m.name for m in members]
             self.assertFalse(any(".claude/state" in n for n in names))
             self.assertTrue(any(n.endswith("/sbom.cdx.json") for n in names))
+            readme_member = next(m for m in members if m.name.endswith("/README.md"))
+            self.assertEqual(readme_member.mode & 0o777, 0o644)
 
 
 if __name__ == "__main__":

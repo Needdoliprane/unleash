@@ -89,6 +89,10 @@ pub enum UpdateError {
     #[error("URL de téléchargement refusée (HTTPS requis) : {0}")]
     InsecureUrlRejected(String),
 
+    /// La configuration de téléchargement borné est invalide.
+    #[error("configuration de téléchargement invalide : {0}")]
+    InvalidDownloadConfig(String),
+
     /// Le serveur a répondu par un code HTTP d'échec.
     #[error("échec HTTP lors du téléchargement : statut {status}")]
     HttpStatus {
