@@ -198,8 +198,12 @@ impl Spawned {
             // Un daemon qui survit au binaire garde sa sortie ouverte : borne courte.
             Output {
                 status,
-                stdout: stdout.recv_timeout(Duration::from_secs(1)).unwrap_or_default(),
-                stderr: stderr.recv_timeout(Duration::from_secs(1)).unwrap_or_default(),
+                stdout: stdout
+                    .recv_timeout(Duration::from_secs(1))
+                    .unwrap_or_default(),
+                stderr: stderr
+                    .recv_timeout(Duration::from_secs(1))
+                    .unwrap_or_default(),
             }
         })
         .await
@@ -231,13 +235,7 @@ impl GitHold {
         let path = dir.join("git");
         std::fs::write(&path, script).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        (
-            dir,
-            Self {
-                entered,
-                release,
-            },
-        )
+        (dir, Self { entered, release })
     }
 
     async fn wait_entered(&self, limit: Duration) -> bool {
@@ -466,7 +464,9 @@ async fn stop(verification: Verification) -> Result<(), String> {
                 break status;
             }
             if Instant::now() >= deadline {
-                return Err(String::from("le daemon de vérification survit à StopDaemon"));
+                return Err(String::from(
+                    "le daemon de vérification survit à StopDaemon",
+                ));
             }
             std::thread::sleep(Duration::from_millis(10));
         };
@@ -1129,9 +1129,7 @@ async fn daemon_live_is_refused(sandbox: &Sandbox, failures: &mut Vec<String>) {
             failures,
             "daemon en cours",
             names.as_ref().is_ok_and(|names| names.len() == 2),
-            format!(
-                "--reset={reset} : le daemon en cours ne relit plus le jeu ({names:?})"
-            ),
+            format!("--reset={reset} : le daemon en cours ne relit plus le jeu ({names:?})"),
         );
     }
     if let Err(error) = stop(verification).await {
@@ -1231,7 +1229,9 @@ async fn stale_plan_is_refused(sandbox: &Sandbox, failures: &mut Vec<String>) {
     record(
         failures,
         "marqueur",
-        report.as_ref().is_ok_and(|report| report["mode"] == json!("seeded")),
+        report
+            .as_ref()
+            .is_ok_and(|report| report["mode"] == json!("seeded")),
         format!(
             "amorçage préalable : {}",
             String::from_utf8_lossy(&output.stderr)
@@ -1708,8 +1708,7 @@ async fn dev_seed_carries_no_workflow_nor_run_until_their_operations_become_publ
         ..DaemonConfig::default()
     })
     .await
-    .unwrap()
-    else {
+    .unwrap() else {
         panic!("daemon attendu");
     };
     let mut client = UnleashClient::connect(ClientConfig::new(

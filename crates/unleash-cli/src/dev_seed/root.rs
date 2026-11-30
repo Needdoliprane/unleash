@@ -11,8 +11,7 @@
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 
-use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use unleash_domain::Sha256Digest;
 use unleash_platform::{PlatformPaths, assert_not_under_claude, write_private_file_atomic};
 
@@ -89,14 +88,14 @@ pub(super) fn examine(
         Ok(entries) => Some(entries),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) if error.kind() == std::io::ErrorKind::NotADirectory => {
-            return Err(refusal(data_root, "le chemin désigné n'est pas un répertoire"));
+            return Err(refusal(
+                data_root,
+                "le chemin désigné n'est pas un répertoire",
+            ));
         }
         Err(error) => return Err(DevSeedError::Io(error)),
     };
-    let first = match entries {
-        None => None,
-        Some(mut entries) => Some(entries.next()),
-    };
+    let first = entries.and_then(|mut list| list.next());
     match first {
         None => Ok(Decision::Fresh),
         Some(Err(error)) => Err(DevSeedError::Io(error)),
@@ -149,12 +148,35 @@ fn decide_occupied(
 }
 
 /// Marqueur lu : le jeu, l'empreinte du plan et l'outil qui ont posé la base, rien d'autre.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Marker {
     dataset: String,
     plan: String,
     tool: String,
+}
+
+impl Marker {
+    fn unknown() -> Self {
+        Self {
+            dataset: String::from("inconnu"),
+            plan: String::from("inconnu"),
+            tool: String::from("inconnu"),
+        }
+    }
+}
+
+fn parse_marker(text: &str) -> Option<Marker> {
+    let Value::Object(object) = serde_json::from_str::<Value>(text).ok()? else {
+        return None;
+    };
+    if object.len() != 3 {
+        return None;
+    }
+    Some(Marker {
+        dataset: object.get("dataset")?.as_str()?.to_owned(),
+        plan: object.get("plan")?.as_str()?.to_owned(),
+        tool: object.get("tool")?.as_str()?.to_owned(),
+    })
 }
 
 /// Le marqueur de la racine. Un marqueur absent rend `None` ; un marqueur illisible est celui
@@ -167,11 +189,7 @@ fn read_marker(data_root: &Path) -> Result<Option<Marker>, DevSeedError> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(DevSeedError::Io(error)),
     };
-    Ok(Some(serde_json::from_str(&text).unwrap_or(Marker {
-        dataset: String::from("inconnu"),
-        plan: String::from("inconnu"),
-        tool: String::from("inconnu"),
-    })))
+    Ok(Some(parse_marker(&text).unwrap_or_else(Marker::unknown)))
 }
 
 // La base utilisateur par défaut, ses ancêtres et ses descendants, et les répertoires de
@@ -329,7 +347,10 @@ mod tests {
                 platform.data_dir.parent().unwrap().to_path_buf(),
             ),
             ("base par défaut", platform.data_dir.clone()),
-            ("descendant de la base par défaut", platform.data_dir.join("dev")),
+            (
+                "descendant de la base par défaut",
+                platform.data_dir.join("dev"),
+            ),
             ("configuration", platform.config_dir.clone()),
             ("journaux", platform.logs_dir.clone()),
             ("caches", platform.cache_dir.clone()),
@@ -355,7 +376,10 @@ mod tests {
             "le contenu du dépôt a changé"
         );
         assert!(
-            std::fs::read_dir(repository.join(".claude")).unwrap().next().is_none(),
+            std::fs::read_dir(repository.join(".claude"))
+                .unwrap()
+                .next()
+                .is_none(),
             "l'examen a écrit sous `.claude`"
         );
     }
