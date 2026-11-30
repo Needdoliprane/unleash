@@ -280,12 +280,7 @@ impl LinuxSeccompFilter {
         let mut insns = Vec::with_capacity(count + 7);
         insns.push(encode_sock_filter(BPF_LD_W_ABS, 0, 0, 4));
         insns.push(encode_sock_filter(BPF_JMP_JEQ_K, 1, 0, arch.audit_arch()));
-        insns.push(encode_sock_filter(
-            BPF_RET_K,
-            0,
-            0,
-            SECCOMP_RET_KILL_THREAD,
-        ));
+        insns.push(encode_sock_filter(BPF_RET_K, 0, 0, SECCOMP_RET_KILL_THREAD));
         insns.push(encode_sock_filter(BPF_LD_W_ABS, 0, 0, 0));
 
         if arch == LinuxSeccompArch::X86_64 {
@@ -296,7 +291,12 @@ impl LinuxSeccompFilter {
                     remediation: String::from("Réduire le nombre de règles seccomp par bloc"),
                 }
             })?;
-            insns.push(encode_sock_filter(BPF_JMP_JGE_K, x32_jump, 0, X32_SYSCALL_BIT));
+            insns.push(encode_sock_filter(
+                BPF_JMP_JGE_K,
+                x32_jump,
+                0,
+                X32_SYSCALL_BIT,
+            ));
         }
 
         let mut blocked_syscalls = Vec::with_capacity(count);
@@ -484,7 +484,8 @@ pub trait IsolationPreflightPort: Send + Sync {
     ///
     /// # Errors
     /// Retourne [`StrictIsolationError::StrictIsolationUnavailable`] si le binaire est absent ou refusé.
-    fn preflight_macos_seatbelt(&self, sandbox_exec: &Path) -> Result<String, StrictIsolationError>;
+    fn preflight_macos_seatbelt(&self, sandbox_exec: &Path)
+    -> Result<String, StrictIsolationError>;
 
     /// Exécute un prévol réel de `bwrap --unshare-all --unshare-net`.
     ///
@@ -703,10 +704,7 @@ fn run_linux_bwrap_preflight(bwrap_path: &Path) -> Result<String, StrictIsolatio
         Ok(out) => {
             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
             let reason = if stderr.is_empty() {
-                format!(
-                    "bwrap --unshare-all --unshare-net refusé ({})",
-                    out.status
-                )
+                format!("bwrap --unshare-all --unshare-net refusé ({})", out.status)
             } else {
                 format!(
                     "bwrap --unshare-all --unshare-net refusé ({}) : {stderr}",
@@ -867,13 +865,7 @@ pub fn build_linux_bwrap_plan(
     clean_env: &BTreeMap<String, String>,
     spec: &StrictIsolationSpec,
 ) -> Result<LinuxBwrapPlan, StrictIsolationError> {
-    build_linux_bwrap_plan_for_arch(
-        program,
-        args,
-        clean_env,
-        spec,
-        LinuxSeccompArch::for_host(),
-    )
+    build_linux_bwrap_plan_for_arch(program, args, clean_env, spec, LinuxSeccompArch::for_host())
 }
 
 /// Variante de [`build_linux_bwrap_plan`] ciblant explicitement `arch` (tests multi-architectures).
@@ -920,11 +912,13 @@ pub fn build_linux_bwrap_plan_with_context(
     let validated = resolve_and_validate_isolation_paths(spec, BACKEND)?;
     let control_ports = dedup_sorted_ports(&spec.extra_loopback_control_ports);
 
-    let egress_bridge = spec.egress_proxy_addr.map(|host_proxy_addr| LinuxEgressBridgePlan {
-        host_proxy_addr,
-        host_bridge_dir: spec.profile_output_dir.join("egress-bridge"),
-        container_socket_path: PathBuf::from(CONTAINER_EGRESS_BRIDGE_SOCKET),
-    });
+    let egress_bridge = spec
+        .egress_proxy_addr
+        .map(|host_proxy_addr| LinuxEgressBridgePlan {
+            host_proxy_addr,
+            host_bridge_dir: spec.profile_output_dir.join("egress-bridge"),
+            container_socket_path: PathBuf::from(CONTAINER_EGRESS_BRIDGE_SOCKET),
+        });
 
     let mut bwrap_args = build_base_bwrap_args(
         clean_env,
@@ -1070,10 +1064,7 @@ fn build_base_bwrap_args(
         let mut cwd_claude = BTreeSet::new();
         collect_cwd_claude_entries(&mut cwd_claude, cwd, backend)?;
         for entry in cwd_claude {
-            let under_write_root = validated
-                .write_roots
-                .iter()
-                .any(|wr| entry.starts_with(wr));
+            let under_write_root = validated.write_roots.iter().any(|wr| entry.starts_with(wr));
             if under_write_root {
                 post_bind_claude_masks.insert(entry);
             } else if !validated.deny_reads.iter().any(|d| entry.starts_with(d)) {
@@ -1147,7 +1138,9 @@ fn collect_home_mask_targets(
         return Ok(());
     };
     if home.as_os_str().is_empty()
-        || home.to_str().is_none_or(|s| s.chars().any(char::is_control))
+        || home
+            .to_str()
+            .is_none_or(|s| s.chars().any(char::is_control))
     {
         return Ok(());
     }
@@ -1272,7 +1265,10 @@ fn append_bwrap_mask(
 fn append_bwrap_egress_env(bwrap_args: &mut Vec<String>, bridge: &LinuxEgressBridgePlan) {
     let proxy_url = format!("http://{}", bridge.host_proxy_addr);
     for (key, val) in [
-        ("UNLEASH_EGRESS_PROXY_ADDR", bridge.host_proxy_addr.to_string()),
+        (
+            "UNLEASH_EGRESS_PROXY_ADDR",
+            bridge.host_proxy_addr.to_string(),
+        ),
         (
             "UNLEASH_EGRESS_BRIDGE_SOCK",
             bridge.container_socket_path.display().to_string(),
@@ -1360,7 +1356,12 @@ fn validate_network_spec(
 }
 
 fn dedup_sorted_ports(ports: &[u16]) -> Vec<u16> {
-    ports.iter().copied().collect::<BTreeSet<_>>().into_iter().collect()
+    ports
+        .iter()
+        .copied()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
 }
 
 fn append_seatbelt_read_denials(
@@ -1830,10 +1831,7 @@ mod tests {
             0x0005_0001
         );
         // 4. Syscall bénin (read=0) -> SECCOMP_RET_ALLOW (0x7FFF_0000)
-        assert_eq!(
-            eval_cbpf(&f1.bpf_instructions, 0xC000_003E, 0),
-            0x7FFF_0000
-        );
+        assert_eq!(eval_cbpf(&f1.bpf_instructions, 0xC000_003E, 0), 0x7FFF_0000);
 
         let arm = LinuxSeccompFilter::for_arch(LinuxSeccompArch::Aarch64).unwrap();
         assert_eq!(

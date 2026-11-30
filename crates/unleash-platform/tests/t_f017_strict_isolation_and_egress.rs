@@ -92,7 +92,10 @@ fn t_f017_macos_seatbelt_profile_is_deterministic_and_denies_sensitive_paths() {
     let profile_a = build_macos_seatbelt_profile(&spec).unwrap();
     let profile_b = build_macos_seatbelt_profile(&spec).unwrap();
     assert_eq!(profile_a, profile_b);
-    assert_eq!(profile_a.sbpl, render_macos_seatbelt_profile(&spec).unwrap());
+    assert_eq!(
+        profile_a.sbpl,
+        render_macos_seatbelt_profile(&spec).unwrap()
+    );
     assert_eq!(profile_a.allowed_loopback_ports, vec![9222, 9515, 18080]);
 
     let sbpl = &profile_a.sbpl;
@@ -219,8 +222,10 @@ fn t_f017_strict_isolation_rejects_invalid_proxy_ports_and_profile_roles() {
     let dir = local_test_dir("f017-inv-n").unwrap();
 
     let mut non_loopback_proxy = base_strict_spec(dir.path());
-    non_loopback_proxy.egress_proxy_addr =
-        Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)), 8080));
+    non_loopback_proxy.egress_proxy_addr = Some(SocketAddr::new(
+        IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)),
+        8080,
+    ));
     assert_rejected_by_both_backends(&non_loopback_proxy, "non-loopback proxy");
 
     let mut zero_proxy_port = base_strict_spec(dir.path());
@@ -294,13 +299,12 @@ fn t_f017_linux_bwrap_plan_enforces_unshare_net_seccomp_and_proxy_bridge() {
             .windows(3)
             .any(|w| w == ["--setenv", "HTTP_PROXY", "http://127.0.0.1:18080"])
     );
-    assert!(plan_x86.bwrap_args.windows(3).any(|w| {
-        w == [
-            "--setenv",
-            "UNLEASH_LOOPBACK_CONTROL_PORTS",
-            "9222,9515",
-        ]
-    }));
+    assert!(
+        plan_x86
+            .bwrap_args
+            .windows(3)
+            .any(|w| { w == ["--setenv", "UNLEASH_LOOPBACK_CONTROL_PORTS", "9222,9515",] })
+    );
     assert_eq!(plan_x86.allowed_loopback_control_ports, vec![9222, 9515]);
 
     let bridge = plan_x86.egress_bridge.as_ref().unwrap();
@@ -407,7 +411,14 @@ fn t_f017_linux_bwrap_masks_claude_and_home_deterministically_without_symlinks()
     assert_claude_masked_after_bind(&plan_before.bwrap_args, work, &claude_in_work);
 
     #[cfg(unix)]
-    assert_bwrap_rejects_claude_symlink(dir.path(), work, &claude_in_work, &spec, &fake_home, &cwd_dir);
+    assert_bwrap_rejects_claude_symlink(
+        dir.path(),
+        work,
+        &claude_in_work,
+        &spec,
+        &fake_home,
+        &cwd_dir,
+    );
 }
 
 fn assert_claude_masked_after_bind(bwrap_args: &[String], work: &Path, claude_in_work: &Path) {
@@ -663,7 +674,8 @@ fn t_f017_egress_policy_blocks_all_ssrf_targets_by_default() {
     );
 
     // B3 + B6 : rédaction userinfo/query/fragment + serde(deny_unknown_fields).
-    let redacted = redact_url_for_audit("https://user:secret_pw@api.example.com:8443/v1?api_key=XYZ#frag");
+    let redacted =
+        redact_url_for_audit("https://user:secret_pw@api.example.com:8443/v1?api_key=XYZ#frag");
     assert_eq!(redacted, "https://[REDACTED]@api.example.com:8443/v1");
     assert!(!redacted.contains("secret_pw") && !redacted.contains("XYZ"));
 
@@ -688,8 +700,11 @@ fn t_f017_egress_policy_blocks_all_ssrf_targets_by_default() {
     assert!(serde_json::from_str::<EgressAuditEvent>(bad_audit_json).is_err());
 }
 
-async fn start_header_capturing_server()
--> (SocketAddr, std::sync::Arc<std::sync::Mutex<Vec<HeaderMap>>>, JoinSet<()>) {
+async fn start_header_capturing_server() -> (
+    SocketAddr,
+    std::sync::Arc<std::sync::Mutex<Vec<HeaderMap>>>,
+    JoinSet<()>,
+) {
     let captured_headers: std::sync::Arc<std::sync::Mutex<Vec<HeaderMap>>> =
         std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -771,12 +786,15 @@ async fn t_f017_egress_proxy_enforces_host_header_stripping_304_redaction_and_li
         assert!(hdrs[0].get("proxy-authorization").is_none());
         assert!(hdrs[0].get("proxy-connection").is_none());
         assert_eq!(
-            hdrs[0].get(http::header::HOST).and_then(|v| v.to_str().ok()),
+            hdrs[0]
+                .get(http::header::HOST)
+                .and_then(|v| v.to_str().ok()),
             Some(upstream_addr.to_string().as_str())
         );
     }
 
-    let (st_304, _) = send_proxy_http(proxy.addr(), &format!("{allowed_origin}/not-modified")).await;
+    let (st_304, _) =
+        send_proxy_http(proxy.addr(), &format!("{allowed_origin}/not-modified")).await;
     assert_eq!(st_304, StatusCode::NOT_MODIFIED);
 
     let (st_sec, _) = send_proxy_http(
@@ -841,7 +859,9 @@ async fn t_f017_egress_proxy_blocks_ssrf_redirects_and_revoked_mandate() {
     let allowed_origin = format!("http://{allowed_addr}");
 
     let mut policy = EgressPolicy::from_urls_allowing_loopback(&[&allowed_origin]).unwrap();
-    policy.add_model_canary_url("https://api.openai.com").unwrap();
+    policy
+        .add_model_canary_url("https://api.openai.com")
+        .unwrap();
 
     let proxy = EgressProxy::start(
         RunId::from_u128(1706),

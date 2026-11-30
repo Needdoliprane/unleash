@@ -42,8 +42,8 @@ impl EgressPolicy {
     /// - [`BrowserError::EgressBlocked`] si le schéma, les identifiants URL ou une cible `SSRF`
     ///   non loopback sont interdits.
     pub fn from_urls(allowed: &[&str]) -> Result<Self, BrowserError> {
-        let platform = PlatformEgressPolicy::from_urls_allowing_loopback(allowed)
-            .map_err(map_egress_error)?;
+        let platform =
+            PlatformEgressPolicy::from_urls_allowing_loopback(allowed).map_err(map_egress_error)?;
         Ok(Self {
             allowed_origins: platform.allowed_origins,
             model_canary_origins: platform.model_canary_origins,

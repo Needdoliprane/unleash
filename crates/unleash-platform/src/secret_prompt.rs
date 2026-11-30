@@ -102,9 +102,7 @@ impl SecretPromptRequest {
         }
         if self.max_bytes == 0 || self.max_bytes > MAX_SECRET_PROMPT_BYTES {
             return Err(SecretPromptError::InvalidRequest {
-                reason: format!(
-                    "max_bytes doit être compris entre 1 et {MAX_SECRET_PROMPT_BYTES}"
-                ),
+                reason: format!("max_bytes doit être compris entre 1 et {MAX_SECRET_PROMPT_BYTES}"),
             });
         }
         if contains_control_chars(&self.prompt_label) || contains_control_chars(&self.purpose) {
@@ -295,11 +293,7 @@ pub fn evaluate_tty_key_event(
 }
 
 /// Traite de façon pure un collage `Event::Paste` en filtrant les retours chariot et bornant `max_bytes`.
-pub fn evaluate_tty_paste(
-    buf: &mut String,
-    pasted: &str,
-    max_bytes: usize,
-) -> SecretBufferOutcome {
+pub fn evaluate_tty_paste(buf: &mut String, pasted: &str, max_bytes: usize) -> SecretBufferOutcome {
     for ch in pasted.chars() {
         if matches!(ch, '\r' | '\n') || ch.is_control() {
             continue;

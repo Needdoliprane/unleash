@@ -254,11 +254,7 @@ impl EgressPolicy {
     /// # Errors
     /// - [`EgressError::EgressBlocked`] si l'origine vise un canari modèle sous `Forbidden`, une
     ///   cible `SSRF` interdite ou est absente du mandat.
-    pub fn check_origin(
-        &self,
-        origin: &str,
-        model_policy: ModelPolicy,
-    ) -> Result<(), EgressError> {
+    pub fn check_origin(&self, origin: &str, model_policy: ModelPolicy) -> Result<(), EgressError> {
         let redacted = redact_url_for_audit(origin);
         let parsed = Url::parse(origin).map_err(|_| EgressError::EgressBlocked {
             origin: redacted.clone(),
@@ -353,11 +349,17 @@ pub fn normalize_origin(url: &Url) -> Result<String, EgressError> {
     let port = url
         .port_or_known_default()
         .ok_or_else(|| EgressError::InvalidConfiguration {
-            reason: format!("URL sans port résoluble : '{}'", redact_url_for_audit(url.as_str())),
+            reason: format!(
+                "URL sans port résoluble : '{}'",
+                redact_url_for_audit(url.as_str())
+            ),
         })?;
     if port == 0 {
         return Err(EgressError::InvalidConfiguration {
-            reason: format!("Port 0 interdit dans '{}'", redact_url_for_audit(url.as_str())),
+            reason: format!(
+                "Port 0 interdit dans '{}'",
+                redact_url_for_audit(url.as_str())
+            ),
         });
     }
     Ok(format!("{scheme}://{host}:{port}"))
@@ -393,8 +395,7 @@ fn canonical_canary_host_port(url: &Url) -> Option<String> {
     let is_loopback = match url.host()? {
         Host::Ipv4(ip) => ip.is_loopback(),
         Host::Ipv6(ip) => {
-            ip.is_loopback()
-                || ip.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+            ip.is_loopback() || ip.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
         }
         Host::Domain(domain) => is_loopback_domain(domain),
     };
@@ -589,11 +590,9 @@ async fn resolve_validated_addrs(
         Some(Host::Domain(domain)) => {
             let clean_domain = domain.trim_end_matches('.');
             let explicit_loopback_domain = is_loopback_domain(clean_domain);
-            let Ok(Ok(addrs)) = tokio::time::timeout(
-                PROXY_CONNECT_TIMEOUT,
-                lookup_host((clean_domain, port)),
-            )
-            .await
+            let Ok(Ok(addrs)) =
+                tokio::time::timeout(PROXY_CONNECT_TIMEOUT, lookup_host((clean_domain, port)))
+                    .await
             else {
                 return Ok(None);
             };
@@ -689,9 +688,9 @@ impl EgressProxyBinding {
     /// Indique si le proxy lié est toujours actif et non révoqué au moment du contrôle.
     #[must_use]
     pub fn is_active(&self) -> bool {
-        self.state.upgrade().is_some_and(|st| {
-            st.alive.load(Ordering::SeqCst) && !st.revoked.load(Ordering::SeqCst)
-        })
+        self.state
+            .upgrade()
+            .is_some_and(|st| st.alive.load(Ordering::SeqCst) && !st.revoked.load(Ordering::SeqCst))
     }
 }
 
@@ -723,12 +722,11 @@ impl EgressProxy {
         model_policy: ModelPolicy,
         policy: EgressPolicy,
     ) -> Result<Self, EgressError> {
-        let listener =
-            TcpListener::bind("127.0.0.1:0")
-                .await
-                .map_err(|err| EgressError::InvalidConfiguration {
-                    reason: format!("Impossible de binder EgressProxy sur 127.0.0.1:0 : {err}"),
-                })?;
+        let listener = TcpListener::bind("127.0.0.1:0").await.map_err(|err| {
+            EgressError::InvalidConfiguration {
+                reason: format!("Impossible de binder EgressProxy sur 127.0.0.1:0 : {err}"),
+            }
+        })?;
         let addr = listener
             .local_addr()
             .map_err(|err| EgressError::InvalidConfiguration {
@@ -965,7 +963,10 @@ async fn authorize_http_request(
         Ok(o) => o,
         Err(EgressError::EgressBlocked { reason, .. }) => {
             state.record_event(method, target_url.as_str(), "", false, &reason, None);
-            return Err(forbidden_response(&reason, "Origine refusée par EgressProxy"));
+            return Err(forbidden_response(
+                &reason,
+                "Origine refusée par EgressProxy",
+            ));
         }
         Err(_) => {
             state.record_event(
@@ -1002,8 +1003,7 @@ async fn authorize_http_request(
         ));
     }
 
-    let dial_addrs =
-        resolve_http_dial_addrs(state, method, &target_url, &origin).await?;
+    let dial_addrs = resolve_http_dial_addrs(state, method, &target_url, &origin).await?;
     Ok((target_url, origin, dial_addrs))
 }
 
@@ -1070,7 +1070,9 @@ fn extract_and_validate_http_target(req: &Request<Incoming>) -> Result<Url, &'st
         }
         let default_port = if lower_scheme == "https" { 443 } else { 80 };
         let uri_host = canonical_url_host(&raw_url).map_err(|_| "invalid_target_url")?;
-        let uri_port = raw_url.port_or_known_default().ok_or("invalid_target_url")?;
+        let uri_port = raw_url
+            .port_or_known_default()
+            .ok_or("invalid_target_url")?;
         if let Some((hdr_host, hdr_port)) =
             extract_validated_host_header(req.headers(), default_port)?
             && (hdr_host != uri_host || hdr_port != uri_port)
@@ -1155,14 +1157,7 @@ fn parse_connect_authority(
 
     match extract_validated_host_header(headers, 443) {
         Ok(Some((hdr_host, hdr_port))) if hdr_host != canon_host || hdr_port != port => {
-            state.record_event(
-                method,
-                authority_str,
-                "",
-                false,
-                "host_uri_mismatch",
-                None,
-            );
+            state.record_event(method, authority_str, "", false, "host_uri_mismatch", None);
             return Err(forbidden_response(
                 "host_uri_mismatch",
                 "En-tête Host incohérent avec la cible CONNECT",
@@ -1287,9 +1282,11 @@ async fn run_connect_tunnel(req: Request<Incoming>, dial_addrs: Vec<SocketAddr>)
     else {
         return;
     };
-    let Ok(Ok(mut server_stream)) =
-        tokio::time::timeout(PROXY_CONNECT_TIMEOUT, TcpStream::connect(dial_addrs.as_slice()))
-            .await
+    let Ok(Ok(mut server_stream)) = tokio::time::timeout(
+        PROXY_CONNECT_TIMEOUT,
+        TcpStream::connect(dial_addrs.as_slice()),
+    )
+    .await
     else {
         return;
     };
@@ -1345,37 +1342,40 @@ async fn connect_and_send_upstream(
     dial_addrs: &[SocketAddr],
     outbound: Request<ProxyBody>,
 ) -> Result<Response<Incoming>, Response<ProxyBody>> {
-    let stream = match tokio::time::timeout(
-        PROXY_CONNECT_TIMEOUT,
-        TcpStream::connect(dial_addrs),
-    )
-    .await
-    {
-        Ok(Ok(s)) => s,
-        Ok(Err(err)) => {
-            state.record_event(method, target_url.as_str(), origin, false, "upstream_error", None);
-            return Err(error_response(
-                StatusCode::BAD_GATEWAY,
-                "upstream_error",
-                &format!("Échec connexion amont EgressProxy : {err}"),
-            ));
-        }
-        Err(_) => {
-            state.record_event(
-                method,
-                target_url.as_str(),
-                origin,
-                false,
-                "upstream_timeout",
-                None,
-            );
-            return Err(error_response(
-                StatusCode::GATEWAY_TIMEOUT,
-                "upstream_timeout",
-                "Délai de connexion amont dépassé",
-            ));
-        }
-    };
+    let stream =
+        match tokio::time::timeout(PROXY_CONNECT_TIMEOUT, TcpStream::connect(dial_addrs)).await {
+            Ok(Ok(s)) => s,
+            Ok(Err(err)) => {
+                state.record_event(
+                    method,
+                    target_url.as_str(),
+                    origin,
+                    false,
+                    "upstream_error",
+                    None,
+                );
+                return Err(error_response(
+                    StatusCode::BAD_GATEWAY,
+                    "upstream_error",
+                    &format!("Échec connexion amont EgressProxy : {err}"),
+                ));
+            }
+            Err(_) => {
+                state.record_event(
+                    method,
+                    target_url.as_str(),
+                    origin,
+                    false,
+                    "upstream_timeout",
+                    None,
+                );
+                return Err(error_response(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "upstream_timeout",
+                    "Délai de connexion amont dépassé",
+                ));
+            }
+        };
 
     let Ok((mut sender, conn)) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await
     else {
@@ -1400,7 +1400,14 @@ async fn connect_and_send_upstream(
     match tokio::time::timeout(PROXY_IO_TIMEOUT, sender.send_request(outbound)).await {
         Ok(Ok(resp)) => Ok(resp),
         Ok(Err(err)) => {
-            state.record_event(method, target_url.as_str(), origin, false, "upstream_error", None);
+            state.record_event(
+                method,
+                target_url.as_str(),
+                origin,
+                false,
+                "upstream_error",
+                None,
+            );
             Err(error_response(
                 StatusCode::BAD_GATEWAY,
                 "upstream_error",
@@ -1456,10 +1463,7 @@ fn build_origin_form_request(
 }
 
 const fn is_redirect_status(status: StatusCode) -> bool {
-    matches!(
-        status.as_u16(),
-        301 | 302 | 303 | 307 | 308
-    )
+    matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308)
 }
 
 fn check_redirect_response(

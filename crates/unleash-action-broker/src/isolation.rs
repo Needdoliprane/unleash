@@ -545,8 +545,7 @@ mod tests {
             } => {
                 assert_eq!(supported_capabilities.len(), 5);
                 assert!(
-                    supported_capabilities
-                        .contains(&IsolationCapability::NetworkEgressProxyOnly)
+                    supported_capabilities.contains(&IsolationCapability::NetworkEgressProxyOnly)
                 );
             }
             other => panic!("attendu Available, reçu {other:?}"),
@@ -619,15 +618,11 @@ mod tests {
                 remediation: String::from("Restaurer sandbox-exec"),
             }),
         });
-        let probe_missing = HostIsolationProbe::with_egress_proxy_and_preflight(
-            proxy.binding_proof(),
-            missing_bin,
-        );
-        let err_missing = verify_isolation_requirements(
-            &IsolationRequirements::strict_default(),
-            &probe_missing,
-        )
-        .unwrap_err();
+        let probe_missing =
+            HostIsolationProbe::with_egress_proxy_and_preflight(proxy.binding_proof(), missing_bin);
+        let err_missing =
+            verify_isolation_requirements(&IsolationRequirements::strict_default(), &probe_missing)
+                .unwrap_err();
         assert!(matches!(
             err_missing,
             ActionBrokerError::IsolationBackendMissing { .. }

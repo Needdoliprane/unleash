@@ -586,9 +586,8 @@ mod tests {
             extra_loopback_control_ports: vec![],
             profile_output_dir: prof,
         };
-        let plan =
-            build_linux_bwrap_plan("/bin/echo", &["hello".into()], &BTreeMap::new(), &spec)
-                .unwrap();
+        let plan = build_linux_bwrap_plan("/bin/echo", &["hello".into()], &BTreeMap::new(), &spec)
+            .unwrap();
         assert!(plan.bwrap_args.contains(&"--unshare-all".to_owned()));
         assert!(plan.bwrap_args.contains(&"--unshare-net".to_owned()));
         assert!(plan.bwrap_args.contains(&"--clearenv".to_owned()));
@@ -779,10 +778,7 @@ mod tests {
             build_linux_bwrap_plan("/bin/echo", &[], &BTreeMap::new(), &browser_spec).unwrap();
         assert!(proxy_plan.bwrap_args.contains(&"--unshare-net".to_owned()));
         assert!(proxy_plan.egress_bridge.is_some());
-        assert_eq!(
-            proxy_plan.allowed_loopback_control_ports,
-            vec![9222, 9515]
-        );
+        assert_eq!(proxy_plan.allowed_loopback_control_ports, vec![9222, 9515]);
 
         let mut invalid_proxy = spec;
         invalid_proxy.egress_proxy_addr = Some("10.0.0.1:8080".parse().unwrap());
