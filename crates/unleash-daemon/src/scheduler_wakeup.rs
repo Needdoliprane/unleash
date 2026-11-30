@@ -272,7 +272,7 @@ async fn run_turn(task: &SchedulerTask, workers: &ManagedWorkers) -> bool {
             .inputs
             .budgets
             .keys()
-            .map(AdmissionUnit::id)
+            .map(|unit| unit.id())
             .collect();
         let step = workers
             .schedule_with(
@@ -304,12 +304,19 @@ async fn run_turn(task: &SchedulerTask, workers: &ManagedWorkers) -> bool {
             }
             Err(error) => {
                 // Un réveil n'est jamais une autorisation : le refus est visible sans niveau `debug`.
-                tracing::info!(
-                    code = %error.error_code(),
-                    reason = ?error.reason_code(),
-                    candidats = ?candidats,
-                    "Tour automatique refusé par le writer ; aucun worker démarré"
-                );
+                match &error {
+                    WorkerLaunchError::Admission(refusal) => tracing::info!(
+                        code = %refusal.error_code(),
+                        reason = ?refusal.reason_code(),
+                        candidats = ?candidats,
+                        "Tour automatique refusé par le writer ; aucun worker démarré"
+                    ),
+                    other => tracing::info!(
+                        error = %other,
+                        candidats = ?candidats,
+                        "Tour automatique arrêté ; aucun worker démarré"
+                    ),
+                }
                 break;
             }
         }
