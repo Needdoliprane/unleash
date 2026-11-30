@@ -387,4 +387,3 @@ fn log_refusal(error: &WorkerLaunchError, candidats: &[uuid::Uuid]) {
         ),
     }
 }
-
