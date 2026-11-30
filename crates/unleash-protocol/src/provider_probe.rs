@@ -9,6 +9,7 @@ use unleash_domain::{
     ActionId, AuthorizationEvaluationId, DataLocality, MicrosAmount, Sha256Digest, TimestampMs,
 };
 
+use crate::provider_profile::{ProviderDialect, ProviderDialectKind};
 use crate::{ProtocolError, canonical_sha256, parse_json_value_strict};
 
 // IPC/JCS : au-delà, les clients JavaScript ne préservent plus chaque entier.
@@ -102,6 +103,186 @@ pub fn admitted_ollama_chat_digest(
     canonical_sha256(&json!({
         "schema": "unleash.admitted_ollama_chat.v1",
         "transport_request_digest": owned_request,
+        "admission_digest": placement.admission_digest,
+        "placement_digest": placement.evidence_digest,
+        "valid_until_ms": placement.valid_until_ms,
+    }))
+}
+
+/// Maximum decoded response size for one remote generation probe.
+pub const REMOTE_PROBE_MAX_RESPONSE_BYTES: usize = 1_048_576;
+
+/// Motif local d'une issue inconnue d'une sonde distante : l'effet reste à réconcilier.
+pub const REMOTE_PROBE_OUTCOME_UNKNOWN: &str = "remote_probe_outcome_unknown";
+
+/// Motif local d'un refus sans effet : le permis du dispatch n'a pas été pris avant l'échange.
+pub const REMOTE_PROBE_PERMIT_UNAVAILABLE: &str = "remote_probe_permit_unavailable";
+
+/// Dialecte qualifié pour un placement distant approuvé (REQ-MODEL-015).
+///
+/// Tout autre dialecte, ou toute autre version, n'a pas de transport distant qualifié : une sonde
+/// qui le déclare reste en attente de placement et ne reçoit aucun contexte.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteProbeDialect {
+    /// OpenAI Responses, version 1.
+    OpenaiResponses,
+    /// Anthropic Messages, version 1.
+    AnthropicMessages,
+}
+
+impl RemoteProbeDialect {
+    /// Dialecte qualifié correspondant à la déclaration d'un profil, s'il en existe un.
+    #[must_use]
+    pub fn qualified(dialect: &ProviderDialect) -> Option<Self> {
+        match (dialect.kind, dialect.version) {
+            (ProviderDialectKind::OpenaiResponses, 1) => Some(Self::OpenaiResponses),
+            (ProviderDialectKind::AnthropicMessages, 1) => Some(Self::AnthropicMessages),
+            _ => None,
+        }
+    }
+
+    /// Nom canonique du dialecte, tel qu'il figure dans les preuves.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::OpenaiResponses => "openai_responses",
+            Self::AnthropicMessages => "anthropic_messages",
+        }
+    }
+
+    /// Chemin natif de la route de génération, sous le préfixe `/v1`.
+    #[must_use]
+    pub const fn route(self) -> &'static str {
+        match self {
+            Self::OpenaiResponses => "/v1/responses",
+            Self::AnthropicMessages => "/v1/messages",
+        }
+    }
+
+    /// Adaptateur du dispatch de courtier qui exécute ce dialecte.
+    #[must_use]
+    pub const fn adapter_id(self) -> &'static str {
+        match self {
+            Self::OpenaiResponses => "unleash-openai-responses",
+            Self::AnthropicMessages => "unleash-anthropic-messages",
+        }
+    }
+}
+
+/// Construit le corps natif exact d'une sonde de génération distante pour un tour synthétique.
+///
+/// La préparation persistée et le transport canonisent ce même document avant de calculer leur
+/// empreinte. Aucun historique, outil ni identifiant de continuation serveur n'y figure.
+#[must_use]
+pub fn remote_probe_body(
+    dialect: RemoteProbeDialect,
+    model: &str,
+    prompt: &str,
+    output_tokens: u64,
+) -> Value {
+    match dialect {
+        RemoteProbeDialect::OpenaiResponses => json!({
+            "model":model,"input":prompt,"stream":true,"store":false,
+            "max_output_tokens":output_tokens
+        }),
+        RemoteProbeDialect::AnthropicMessages => json!({
+            "model":model,"messages":[{"role":"user","content":prompt}],
+            "max_tokens":output_tokens,"stream":true
+        }),
+    }
+}
+
+/// Compteurs rapportés par un fournisseur pour une sonde ; absents quand non rapportés.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProbeUsage {
+    /// Jetons d'entrée, hors catégories de cache.
+    pub input: Option<u64>,
+    /// Jetons d'entrée lus depuis un cache.
+    pub cached_input: Option<u64>,
+    /// Jetons écrits dans un cache.
+    pub cache_write: Option<u64>,
+    /// Jetons de sortie.
+    pub output: Option<u64>,
+}
+
+/// Coordonnées internes du placement distant retenu par le writer pour une admission.
+/// Ce type n'est ni un DTO IPC ni une autorisation de transport.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteProbePlacement {
+    /// Route native canonique vérifiée dans le profil et la preuve.
+    pub endpoint: String,
+    /// Hôte autorisé de la destination.
+    pub host: String,
+    /// Port autorisé de la destination.
+    pub port: u16,
+    /// Empreinte de l'objet de preuve de placement.
+    pub evidence_digest: Sha256Digest,
+    /// Empreinte du fait durable d'admission, bail et réservation compris.
+    pub admission_digest: Sha256Digest,
+    /// Première échéance du contexte, du placement et du bail.
+    pub valid_until_ms: TimestampMs,
+}
+
+/// Champs exacts de la requête native distante, partagés par le writer et le transport.
+pub struct RemoteProbeRequestBinding<'a> {
+    /// Dialecte qualifié.
+    pub dialect: RemoteProbeDialect,
+    /// Route native canonique.
+    pub endpoint: &'a str,
+    /// Hôte autorisé.
+    pub host: &'a str,
+    /// Port autorisé.
+    pub port: u16,
+    /// Identifiant logique du profil fournisseur.
+    pub profile_id: &'a str,
+    /// Version exacte du profil sélectionné.
+    pub profile_version: u64,
+    /// Empreinte de la configuration immuable du profil.
+    pub profile_digest: Sha256Digest,
+    /// Délai de connexion, en millisecondes.
+    pub connect_ms: u64,
+    /// Délai de l'échange entier, en millisecondes.
+    pub total_ms: u64,
+    /// Empreinte du corps natif exact.
+    pub body_digest: Sha256Digest,
+    /// Empreinte de la référence opaque du secret, jamais sa valeur.
+    pub secret_ref_digest: Sha256Digest,
+}
+
+impl RemoteProbeRequestBinding<'_> {
+    /// Empreinte de la requête native, politique de transport comprise.
+    ///
+    /// La politique épinglée (`https` obligatoire, aucun proxy, aucune redirection suivie, aucun
+    /// essai renouvelé) est celle que réalise le constructeur de client du transport.
+    ///
+    /// # Errors
+    /// Échoue si l'empreinte ne peut être canonifiée.
+    pub fn digest(&self) -> Result<Sha256Digest, ProtocolError> {
+        canonical_sha256(&json!({
+            "schema":"unleash.remote_probe.v1","method":"POST","dialect":self.dialect,
+            "endpoint":self.endpoint,"host":self.host,"port":self.port,
+            "profile_id":self.profile_id,"profile_version":self.profile_version,
+            "profile_digest":self.profile_digest,"connect_timeout_ms":self.connect_ms,
+            "timeout_ms":self.total_ms,"body_digest":self.body_digest,
+            "secret_ref_digest":self.secret_ref_digest,"response_max_bytes":REMOTE_PROBE_MAX_RESPONSE_BYTES,
+            "tls":"https_required","proxy":"none","redirects":"none","retries":0,
+        }))
+    }
+}
+
+/// Lie la requête distante exacte à son admission et à son placement durables.
+///
+/// # Errors
+/// Échoue si l'empreinte ne peut être canonifiée.
+pub fn admitted_remote_probe_digest(
+    request: Sha256Digest,
+    placement: &RemoteProbePlacement,
+) -> Result<Sha256Digest, ProtocolError> {
+    canonical_sha256(&json!({
+        "schema": "unleash.admitted_remote_probe.v1",
+        "transport_request_digest": request,
         "admission_digest": placement.admission_digest,
         "placement_digest": placement.evidence_digest,
         "valid_until_ms": placement.valid_until_ms,
