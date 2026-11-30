@@ -139,9 +139,6 @@ impl DevSeedError {
 /// interrompue.
 pub async fn run(args: &DevSeedArgs, timeout: Duration) -> Result<Value, CliError> {
     let root = prepare(args).await?;
-    // La racine admise est marquée avant tout lancement : un amorçage interrompu se reprend.
-    let claimed = root.clone();
-    blocking(move || root::write_marker(&claimed)).await?;
     let fixture_root = root.clone();
     let fixture = blocking(move || fixture::ensure(&fixture_root)).await?;
     let daemon_bin = args
@@ -152,7 +149,7 @@ pub async fn run(args: &DevSeedArgs, timeout: Duration) -> Result<Value, CliErro
         daemon::SeedDaemon::start(&daemon_bin, &root, args.rendezvous_dir.as_deref(), timeout)
             .await?;
     // Le daemon est arrêté quel que soit le résultat des commandes, avant de le rapporter.
-    let outcome = apply(&mut session, &fixture).await;
+    let outcome = apply(&mut session, &root).await;
     let stopped = session.stop(timeout).await;
     let outcome = outcome?;
     stopped?;
@@ -185,22 +182,29 @@ struct Outcome {
 }
 
 /// Examine la racine sans rien toucher, écarte tout daemon en cours sur le rendez-vous visé,
-/// puis la pose (création ou recréation) et la rend canonique.
+/// puis la pose (création ou recréation), la rend canonique et la marque du plan courant.
 ///
 /// # Errors
 /// Racine refusée, daemon en cours, ou erreur d'entrée-sortie.
 async fn prepare(args: &DevSeedArgs) -> Result<PathBuf, DevSeedError> {
     let rendezvous = rendezvous_dir(args.rendezvous_dir.as_deref())?;
+    let plan = plan::plan_digest()?;
     let platform = blocking(|| PlatformPaths::resolve().map_err(DevSeedError::Platform)).await?;
     let data_root = args.data_root.clone();
     let reset = args.reset;
-    let decision = blocking(move || root::examine(&data_root, reset, &platform)).await?;
+    let decision =
+        blocking(move || root::examine(&data_root, reset, &platform, &plan)).await?;
     // Aucun daemon ne doit répondre sur le rendez-vous visé : sans quoi rien n'est détruit ni
     // amorcé (ADR-23).
     if let Some(occupant) = guard::occupant(&rendezvous).await? {
         return Err(guard::refusal(&args.data_root, &rendezvous, &occupant));
     }
-    blocking(move || root::settle(&data_root, decision)).await?
+    let root = blocking(move || root::settle(&data_root, decision)).await?;
+    // La racine est marquée du plan courant avant tout lancement : un amorçage interrompu se
+    // reprend, et une base d'un autre plan n'est jamais rejouée en silence.
+    let claimed = root.clone();
+    blocking(move || root::write_marker(&claimed, &plan)).await?;
+    Ok(root)
 }
 
 /// Répertoire de rendez-vous visé par l'amorçage : l'argument explicite, sinon celui que le
@@ -216,13 +220,9 @@ fn rendezvous_dir(explicit: Option<&Path>) -> Result<PathBuf, DevSeedError> {
 /// modèle vient en dernier : elle référence les profils que le daemon vient de configurer.
 async fn apply(
     session: &mut daemon::SeedDaemon,
-    local: &fixture::Fixture,
+    root: &Path,
 ) -> Result<Outcome, DevSeedError> {
-    let context = plan::Context::new(
-        session.client().hello().authority_generation,
-        local.workspace.clone(),
-        local.repository.clone(),
-    );
+    let context = plan::Context::new(session.client().hello().authority_generation, root);
     let mut outcome = Outcome::default();
     for step in plan::core(&context)? {
         submit(session, &step, &mut outcome).await?;

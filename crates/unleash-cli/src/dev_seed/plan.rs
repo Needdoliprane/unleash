@@ -4,19 +4,22 @@
 //! Chaque commande passe par le protocole typé : nom d'opération du catalogue, enveloppes du
 //! protocole et DTO de profil fournisseur. Le daemon reste seul à décider de chaque effet.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
-use unleash_domain::{AuthorityGeneration, ProjectId, Revision};
-use unleash_protocol::{CommandEnvelope, OperationName, ProtocolVersion};
+use unleash_domain::{AuthorityGeneration, ProjectId, Revision, Sha256Digest};
+use unleash_protocol::{CommandEnvelope, OperationName, ProtocolVersion, canonical_sha256};
 use uuid::Uuid;
 
 use super::{
     DevSeedError,
     daemon::SeedDaemon,
     dataset::{self, PolicySeed, ProjectSeed, ProviderSeed},
-    fixture::BRANCH,
+    fixture::{self, BRANCH},
 };
+
+/// Racine fictive sur laquelle le plan est décrit pour son empreinte.
+const FINGERPRINT_ROOT: &str = "<racine>";
 
 /// Une commande du plan et son identité stable.
 #[derive(Debug)]
@@ -43,12 +46,27 @@ pub(super) struct Context {
 }
 
 impl Context {
-    /// Lie la fixture du projet alpha à la lignée d'autorité lue au handshake.
-    pub(super) fn new(
-        generation: AuthorityGeneration,
-        workspace: PathBuf,
-        repository: PathBuf,
-    ) -> Self {
+    /// Lie la fixture du projet alpha d'une racine à la lignée d'autorité lue au handshake.
+    pub(super) fn new(generation: AuthorityGeneration, root: &Path) -> Self {
+        Self::on(
+            generation,
+            fixture::workspace(root),
+            fixture::repository(root),
+        )
+    }
+
+    /// Le plan décrit pour l'empreinte : une racine fictive et une lignée nulle, deux valeurs
+    /// qui ne dépendent d'aucune base.
+    fn fingerprint() -> Self {
+        let root = Path::new(FINGERPRINT_ROOT);
+        Self::on(
+            AuthorityGeneration::from_uuid(Uuid::nil()),
+            fixture::workspace(root),
+            fixture::repository(root),
+        )
+    }
+
+    fn on(generation: AuthorityGeneration, workspace: PathBuf, repository: PathBuf) -> Self {
         let sources = workspace.join("src");
         Self {
             generation,
@@ -57,6 +75,83 @@ impl Context {
             repository,
         }
     }
+}
+
+/// Empreinte canonique (RFC 8785, SHA-256) du plan du jeu courant, inscrite dans le marqueur de
+/// la racine. Elle est indépendante de la base : les chemins y sont décrits relativement à une
+/// racine fictive et la lignée d'autorité, propre à chaque base, vaut nulle. Un jeu modifié
+/// change l'empreinte, et la base posée par un autre plan est refusée plutôt que rejouée en
+/// silence.
+///
+/// # Errors
+/// Charge utile hors d'un objet JSON ou non canonisable.
+pub(super) fn plan_digest() -> Result<Sha256Digest, DevSeedError> {
+    let context = Context::fingerprint();
+    let steps = core(&context)?;
+    let document = document(&context, &steps)?;
+    canonical_sha256(&document)
+        .map_err(|error| DevSeedError::Dataset(format!("empreinte du plan : {error}")))
+}
+
+/// Le plan entier en un document : nom, opération, portée, cible, révision attendue et charge
+/// utile de chaque pas, puis la politique de modèle telle que le jeu la déclare.
+fn document(context: &Context, steps: &[Step]) -> Result<Vec<Value>, DevSeedError> {
+    let mut document: Vec<Value> = steps
+        .iter()
+        .map(|step| {
+            json!({
+                "step": step.name,
+                "operation": step.operation.as_str(),
+                "project": step.envelope.project_id,
+                "aggregate": if step.envelope.aggregate_id == context.generation.as_uuid() {
+                    json!("authority")
+                } else {
+                    json!(step.envelope.aggregate_id)
+                },
+                "expected_revision": step.envelope.expected_revision,
+                "payload": step.envelope.payload,
+            })
+        })
+        .collect();
+    let policy = dataset::model_policy();
+    let declared: Vec<Value> = policy
+        .allowed
+        .iter()
+        .map(|profile_id| json!({"profile_id": profile_id, "profile_version": 1}))
+        .collect();
+    let fallback = json!({"profile_id": policy.fallback, "profile_version": 1});
+    document.push(json!({
+        "step": "policy.model",
+        "operation": OperationName::SetSettings.as_str(),
+        "project": Value::Null,
+        "aggregate": "authority",
+        "expected_revision": Revision::INITIAL,
+        "payload": publication(declared, fallback)?,
+    }));
+    Ok(document)
+}
+
+/// Charge utile de publication de la politique de modèle, sur les réglages de l'utilisateur.
+fn publication(allowed: Vec<Value>, fallback: Value) -> Result<Map<String, Value>, DevSeedError> {
+    let policy = dataset::model_policy();
+    let limits = policy.limits;
+    object(&json!({
+        "scope_kind": "user",
+        "scope_id": "default",
+        "patch": {"model_policy_version": {
+            "operation": "publish",
+            "policy_id": policy.policy_id,
+            "allowed_profiles": allowed,
+            "allowed_capabilities": policy.allowed_capabilities,
+            "fallback_profiles": [fallback],
+            "limits": {
+                "max_llm_calls": limits.max_llm_calls,
+                "max_output_tokens": limits.max_output_tokens,
+                "max_cost_microusd": limits.max_cost_microusd,
+                "max_duration_seconds": limits.max_duration_seconds,
+            },
+        }},
+    }))
 }
 
 /// Les douze premières commandes du plan : projets, missions, profils et politiques. Aucune
@@ -241,25 +336,7 @@ impl Plan {
                 "le profil de repli doit figurer parmi les profils autorisés",
             ))
         })?;
-        let limits = policy.limits;
-        let publication = json!({
-            "operation": "publish",
-            "policy_id": policy.policy_id,
-            "allowed_profiles": allowed,
-            "allowed_capabilities": policy.allowed_capabilities,
-            "fallback_profiles": [fallback],
-            "limits": {
-                "max_llm_calls": limits.max_llm_calls,
-                "max_output_tokens": limits.max_output_tokens,
-                "max_cost_microusd": limits.max_cost_microusd,
-                "max_duration_seconds": limits.max_duration_seconds,
-            },
-        });
-        let payload = object(&json!({
-            "scope_kind": "user",
-            "scope_id": "default",
-            "patch": {"model_policy_version": publication},
-        }))?;
+        let payload = publication(allowed, fallback)?;
         Ok(self.step(
             dataset::STEP_COUNT,
             "policy.model",
@@ -382,4 +459,29 @@ fn object(value: &Value) -> Result<Map<String, Value>, DevSeedError> {
         .as_object()
         .cloned()
         .ok_or_else(|| DevSeedError::Dataset(String::from("charge utile hors d'un objet JSON")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // ADR-23 — L'empreinte du plan est stable, et toute charge utile changée la change.
+    #[test]
+    fn plan_digest_is_stable_and_tracks_every_step() {
+        let digest = plan_digest().unwrap();
+        assert_eq!(plan_digest().unwrap(), digest);
+        let context = Context::fingerprint();
+        let steps = core(&context).unwrap();
+        let mut document = document(&context, &steps).unwrap();
+        assert_eq!(canonical_sha256(&document).unwrap(), digest);
+        assert_eq!(document.len(), dataset::STEP_COUNT);
+        let payload = document
+            .first_mut()
+            .and_then(|first| first.get_mut("payload"));
+        let Some(Value::Object(payload)) = payload else {
+            panic!("la charge utile du premier pas est attendue");
+        };
+        payload.insert(String::from("weight"), json!(99));
+        assert_ne!(canonical_sha256(&document).unwrap(), digest);
+    }
 }

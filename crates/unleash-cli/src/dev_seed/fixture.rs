@@ -35,13 +35,23 @@ pub(super) struct Fixture {
     pub commit: String,
 }
 
+/// Espace de travail du projet alpha sous une racine.
+pub(super) fn workspace(root: &Path) -> PathBuf {
+    root.join(WORKSPACE)
+}
+
+/// Dépôt de fixture du projet alpha sous une racine.
+pub(super) fn repository(root: &Path) -> PathBuf {
+    workspace(root).join(REPOSITORY)
+}
+
 /// Assure le dépôt de fixture sous `root` : créé s'il manque, laissé tel quel sinon.
 ///
 /// # Errors
 /// `git` introuvable ou en échec, ou erreur d'entrée-sortie.
 pub(super) fn ensure(root: &Path) -> Result<Fixture, DevSeedError> {
-    let workspace = root.join(WORKSPACE);
-    let repository = workspace.join(REPOSITORY);
+    let workspace = workspace(root);
+    let repository = repository(root);
     if !repository.join(".git").exists() {
         let sources = workspace.join("src");
         std::fs::create_dir_all(&sources)?;

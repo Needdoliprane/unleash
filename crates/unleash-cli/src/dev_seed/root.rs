@@ -11,7 +11,9 @@
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 
+use serde::Deserialize;
 use serde_json::json;
+use unleash_domain::Sha256Digest;
 use unleash_platform::{PlatformPaths, assert_not_under_claude, write_private_file_atomic};
 
 use super::{DevSeedError, dataset};
@@ -40,11 +42,13 @@ pub(super) enum Decision {
 ///
 /// # Errors
 /// Chemin relatif ou non canonique, dossier de conception, racine d'un dépôt, emplacement de la
-/// plateforme, racine non vide, répertoire étranger, ou erreur d'entrée-sortie.
+/// plateforme, base d'un autre jeu ou d'un autre plan, racine non vide, répertoire étranger, ou
+/// erreur d'entrée-sortie.
 pub(super) fn examine(
     data_root: &Path,
     reset: bool,
     platform: &PlatformPaths,
+    plan: &Sha256Digest,
 ) -> Result<Decision, DevSeedError> {
     if !data_root.is_absolute() {
         return Err(refusal(
@@ -89,31 +93,76 @@ pub(super) fn examine(
     match first {
         None => Ok(Decision::Fresh),
         Some(Err(error)) => Err(DevSeedError::Io(error)),
-        Some(Ok(_)) => decide_occupied(data_root, reset),
+        Some(Ok(_)) => decide_occupied(data_root, reset, read_marker(data_root)?.as_ref(), plan),
     }
 }
 
-fn decide_occupied(data_root: &Path, reset: bool) -> Result<Decision, DevSeedError> {
-    let marked = data_root.join(MARKER).is_file();
-    if marked {
-        return Ok(if reset {
+// Seule une base posée par le plan courant se rejoue : une base d'un autre jeu ou d'un autre
+// plan n'est jamais rejouée en silence, elle est recréée sur `--reset` ou refusée.
+fn decide_occupied(
+    data_root: &Path,
+    reset: bool,
+    marker: Option<&Marker>,
+    plan: &Sha256Digest,
+) -> Result<Decision, DevSeedError> {
+    let current = marker.is_some_and(|marker| {
+        marker.dataset == dataset::ID && marker.plan == plan.as_prefixed_str()
+    });
+    match marker {
+        Some(_) if reset || current => Ok(if reset {
             Decision::Recreated
         } else {
             Decision::Seeded
-        });
+        }),
+        Some(marker) => Err(refusal(
+            data_root,
+            format!(
+                "la base a été posée par le jeu {} (plan {}) et non par le jeu courant {} \
+                 (plan {}) : rien n'est rejoué en silence ; ajouter --reset pour la recréer",
+                marker.dataset,
+                marker.plan,
+                dataset::ID,
+                plan.as_prefixed_str()
+            ),
+        )),
+        None if reset && data_root.join(DATABASE).is_file() => Ok(Decision::Recreated),
+        None => Err(refusal(
+            data_root,
+            if reset {
+                "répertoire étranger, sans marqueur d'amorçage ni base Unleash ; rien n'est \
+                 supprimé"
+            } else {
+                "racine non vide sans marqueur d'amorçage : elle ressemble à une base \
+                 existante ; arrêter son daemon et ajouter --reset pour la recréer"
+            },
+        )),
     }
-    if reset && data_root.join(DATABASE).is_file() {
-        return Ok(Decision::Recreated);
-    }
-    Err(refusal(
-        data_root,
-        if reset {
-            "répertoire étranger, sans marqueur d'amorçage ni base Unleash ; rien n'est supprimé"
-        } else {
-            "racine non vide sans marqueur d'amorçage : elle ressemble à une base existante ; \
-             arrêter son daemon et ajouter --reset pour la recréer"
-        },
-    ))
+}
+
+/// Marqueur lu : le jeu et l'empreinte du plan qui ont posé la base, rien d'autre.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Marker {
+    dataset: String,
+    plan: String,
+    tool: String,
+}
+
+/// Le marqueur de la racine. Un marqueur absent rend `None` ; un marqueur illisible est celui
+/// d'un autre outil : la racine ne se réclame pas de celui-ci, mais il n'est pas non plus
+/// ignoré — il vaut celui d'un autre jeu.
+fn read_marker(data_root: &Path) -> Result<Option<Marker>, DevSeedError> {
+    let path = data_root.join(MARKER);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(DevSeedError::Io(error)),
+    };
+    Ok(Some(serde_json::from_str(&text).unwrap_or(Marker {
+        dataset: String::from("inconnu"),
+        plan: String::from("inconnu"),
+        tool: String::from("inconnu"),
+    })))
 }
 
 // La base utilisateur par défaut, ses ancêtres et ses descendants, et les répertoires de
@@ -208,17 +257,18 @@ pub(super) fn settle(data_root: &Path, decision: Decision) -> Result<PathBuf, De
     }
 }
 
-/// Inscrit le marqueur de l'outil dans la racine admise.
+/// Inscrit dans la racine admise le marqueur du plan courant : son jeu et son empreinte.
 ///
 /// # Errors
 /// Erreur de la plateforme locale ou d'entrée-sortie.
-pub(super) fn write_marker(root: &Path) -> Result<(), DevSeedError> {
+pub(super) fn write_marker(root: &Path, plan: &Sha256Digest) -> Result<(), DevSeedError> {
     let marker = root.join(MARKER);
     if let Some(parent) = marker.parent() {
         std::fs::create_dir_all(parent)?;
     }
     let document = json!({
         "dataset": dataset::ID,
+        "plan": plan.as_prefixed_str(),
         "tool": "unleash dev seed",
     });
     write_private_file_atomic(&marker, format!("{document}\n").as_bytes())?;
@@ -240,6 +290,10 @@ mod tests {
             },
         )
         .expect("chemins de la plateforme")
+    }
+
+    const fn plan() -> Sha256Digest {
+        Sha256Digest::from_raw_bytes([7u8; 32])
     }
 
     // ADR-23 — Aucune racine interdite n'est admise, avec ou sans `--reset`, et rien n'est créé.
@@ -277,7 +331,7 @@ mod tests {
         ];
         for (family, root) in cases {
             for reset in [false, true] {
-                let outcome = examine(&root, reset, &platform);
+                let outcome = examine(&root, reset, &platform, &plan());
                 let error = outcome
                     .err()
                     .unwrap_or_else(|| panic!("{family}, --reset={reset} : racine admise"));
@@ -299,25 +353,36 @@ mod tests {
         );
     }
 
-    // ADR-23 — Une racine absente ou vide est admise ; marquée, elle se rejoue ou se recrée.
+    // ADR-23 — Une racine absente ou vide est admise ; marquée par le plan courant, elle se
+    // rejoue ou se recrée ; marquée par un autre plan, elle n'est jamais rejouée en silence.
     #[test]
     fn admitted_roots_follow_their_decision() {
         let sandbox = unleash_testkit::local_test_dir("dev-seed-admit").unwrap();
         let platform = platform(&sandbox.path().join("home"));
         let base = sandbox.path().join("dev");
         assert!(matches!(
-            examine(&base, true, &platform),
+            examine(&base, true, &platform, &plan()),
             Ok(Decision::Fresh)
         ));
         let root = settle(&base, Decision::Fresh).unwrap();
-        write_marker(&root).unwrap();
+        write_marker(&root, &plan()).unwrap();
         assert!(matches!(
-            examine(&root, false, &platform),
+            examine(&root, false, &platform, &plan()),
             Ok(Decision::Seeded)
         ));
         assert!(matches!(
-            examine(&root, true, &platform),
+            examine(&root, true, &platform, &plan()),
             Ok(Decision::Recreated)
         ));
+        let other = Sha256Digest::from_raw_bytes([9u8; 32]);
+        let stale = examine(&root, false, &platform, &other).expect_err("autre plan");
+        assert!(matches!(stale, DevSeedError::RootRefused { ref reason, .. } if reason.contains("--reset")));
+        assert!(matches!(
+            examine(&root, true, &platform, &other),
+            Ok(Decision::Recreated)
+        ));
+        // Un marqueur illisible vaut celui d'un autre jeu.
+        std::fs::write(root.join(MARKER), "{pas du JSON").unwrap();
+        assert!(examine(&root, false, &platform, &plan()).is_err());
     }
 }
