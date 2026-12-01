@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq as _;
-use unleash_action_broker::GuardEvaluateRequest as BrokerGuardEvaluateRequest;
+use unleash_action_broker::{GuardConstraint, GuardEvaluateRequest as BrokerGuardEvaluateRequest};
 use unleash_domain::ActionId;
 use unleash_protocol::{canonical_sha256, from_json_str_strict};
 use zeroize::Zeroizing;
@@ -22,7 +22,20 @@ pub const MAX_ATTRIBUTE_KEY_LEN: usize = 128;
 /// Longueur maximale d'une valeur d'attribut.
 pub const MAX_ATTRIBUTE_VALUE_LEN: usize = 4_096;
 
-const MAX_WIRE_STR_LEN: usize = 512;
+/// Longueur maximale des champs textuels fermés du protocole wire.
+pub const MAX_WIRE_STR_LEN: usize = 512;
+
+/// Nombre maximal de contraintes `Allow` acceptées sur le fil.
+pub const MAX_WIRE_CONSTRAINTS: usize = 64;
+
+/// Profondeur maximale d'inspection récursive d'une chaîne ressemblant à du JSON.
+const MAX_JSON_INSPECT_DEPTH: usize = 32;
+
+/// Séparateur de domaine HMAC-SHA256 pour [`GuardEvaluateResponse`].
+pub const GUARD_EVALUATE_RESPONSE_HMAC_DOMAIN: &[u8] = b"unleash.guard.evaluate_response.v1\0";
+
+/// Séparateur de domaine HMAC-SHA256 pour [`GuardHealthResponse`].
+pub const GUARD_HEALTH_RESPONSE_HMAC_DOMAIN: &[u8] = b"unleash.guard.health_response.v1\0";
 
 /// Décision fermée retournée sur le fil par AI-Guard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,7 +118,7 @@ impl GuardEvaluateRequest {
         Ok(req)
     }
 
-    /// Projets de façon déterministe une requête interne [`BrokerGuardEvaluateRequest`] en DTO wire.
+    /// Projette de façon déterministe une requête interne [`BrokerGuardEvaluateRequest`] en DTO wire.
     ///
     /// # Errors
     /// Retourne [`GuardAdapterError`] si la canonisation échoue ou si un champ contient un secret brut.
@@ -227,6 +240,7 @@ struct CanonicalEvaluateResponsePayload<'a> {
     reason_message: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     expires_at_ms: Option<i64>,
+    constraints: &'a [GuardConstraint],
 }
 
 /// Réponse JSON fermée renvoyée par `POST /v1/evaluate`.
@@ -250,7 +264,10 @@ pub struct GuardEvaluateResponse {
     /// Expiration optionnelle en millisecondes UTC.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at_ms: Option<i64>,
-    /// Signature HMAC-SHA256 hexadécimale sur la forme canonique RFC 8785.
+    /// Contraintes additionnelles imposées par AI-Guard sur `Allow` (honorées par `ActionBroker`).
+    #[serde(default)]
+    pub constraints: Vec<GuardConstraint>,
+    /// Signature HMAC-SHA256 hexadécimale sur le domaine + forme canonique RFC 8785.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature_sha256: Option<String>,
 }
@@ -270,24 +287,26 @@ impl GuardEvaluateResponse {
             reason_code: &self.reason_code,
             reason_message: &self.reason_message,
             expires_at_ms: self.expires_at_ms,
+            constraints: &self.constraints,
         };
         serde_jcs::to_vec(&payload).map_err(|e| GuardAdapterError::CanonicalizationFailed {
             detail: e.to_string(),
         })
     }
 
-    /// Signe la réponse en place avec la clé HMAC-SHA256 fournie.
+    /// Signe la réponse en place avec la clé HMAC-SHA256 et le domaine [`GUARD_EVALUATE_RESPONSE_HMAC_DOMAIN`].
     ///
     /// # Errors
     /// Retourne [`GuardAdapterError::CanonicalizationFailed`] si la clé est vide ou JCS échoue.
     pub fn sign_hmac(&mut self, key: &[u8]) -> Result<(), GuardAdapterError> {
         let canonical = self.canonical_signing_bytes()?;
-        let tag = hmac_sha256_hex(key, &canonical)?;
+        let tag =
+            hmac_sha256_hex_with_domain(key, GUARD_EVALUATE_RESPONSE_HMAC_DOMAIN, &canonical)?;
         self.signature_sha256 = Some(tag);
         Ok(())
     }
 
-    /// Vérifie la signature HMAC-SHA256 canonique en temps constant.
+    /// Vérifie la signature HMAC-SHA256 canonique avec séparation de domaine en temps constant.
     ///
     /// # Errors
     /// Retourne [`GuardAdapterError::Unauthorized`] si la signature est absente, malformée
@@ -299,7 +318,12 @@ impl GuardEvaluateResponse {
             });
         };
         let canonical = self.canonical_signing_bytes()?;
-        verify_hmac_sha256_hex(key, &canonical, signature)
+        verify_hmac_sha256_hex_with_domain(
+            key,
+            GUARD_EVALUATE_RESPONSE_HMAC_DOMAIN,
+            &canonical,
+            signature,
+        )
     }
 
     /// Désérialise strictement une réponse JSON (clés dupliquées et champs inconnus refusés).
@@ -311,6 +335,15 @@ impl GuardEvaluateResponse {
             detail: format!("réponse d'évaluation JSON invalide : {e}"),
         })
     }
+}
+
+#[derive(Serialize)]
+struct CanonicalHealthResponsePayload<'a> {
+    schema_version: &'a str,
+    status: WireHealthStatus,
+    contract_version: &'a str,
+    policy_version: &'a str,
+    checked_at_ms: i64,
 }
 
 /// Réponse JSON fermée renvoyée par `GET /v1/health`.
@@ -327,9 +360,61 @@ pub struct GuardHealthResponse {
     pub policy_version: String,
     /// Horodatage UTC de la vérification en millisecondes.
     pub checked_at_ms: i64,
+    /// Signature HMAC-SHA256 hexadécimale optionnelle sur le domaine [`GUARD_HEALTH_RESPONSE_HMAC_DOMAIN`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_sha256: Option<String>,
 }
 
 impl GuardHealthResponse {
+    /// Sérialise le payload canonique RFC 8785 (hors `signature_sha256`) soumis à HMAC-SHA256.
+    ///
+    /// # Errors
+    /// Retourne [`GuardAdapterError::CanonicalizationFailed`] si `serde_jcs` échoue.
+    pub fn canonical_signing_bytes(&self) -> Result<Vec<u8>, GuardAdapterError> {
+        let payload = CanonicalHealthResponsePayload {
+            schema_version: &self.schema_version,
+            status: self.status,
+            contract_version: &self.contract_version,
+            policy_version: &self.policy_version,
+            checked_at_ms: self.checked_at_ms,
+        };
+        serde_jcs::to_vec(&payload).map_err(|e| GuardAdapterError::CanonicalizationFailed {
+            detail: e.to_string(),
+        })
+    }
+
+    /// Signe la réponse santé en place avec [`GUARD_HEALTH_RESPONSE_HMAC_DOMAIN`].
+    ///
+    /// # Errors
+    /// Retourne [`GuardAdapterError::CanonicalizationFailed`] si la clé est vide ou JCS échoue.
+    pub fn sign_hmac(&mut self, key: &[u8]) -> Result<(), GuardAdapterError> {
+        let canonical = self.canonical_signing_bytes()?;
+        let tag = hmac_sha256_hex_with_domain(key, GUARD_HEALTH_RESPONSE_HMAC_DOMAIN, &canonical)?;
+        self.signature_sha256 = Some(tag);
+        Ok(())
+    }
+
+    /// Vérifie la signature HMAC-SHA256 canonique de la réponse santé en temps constant.
+    ///
+    /// # Errors
+    /// Retourne [`GuardAdapterError::Unauthorized`] si la signature est absente ou invalide.
+    pub fn verify_hmac(&self, key: &[u8]) -> Result<(), GuardAdapterError> {
+        let Some(signature) = &self.signature_sha256 else {
+            return Err(GuardAdapterError::Unauthorized {
+                reason: String::from(
+                    "signature HMAC-SHA256 manquante dans la réponse santé AI-Guard",
+                ),
+            });
+        };
+        let canonical = self.canonical_signing_bytes()?;
+        verify_hmac_sha256_hex_with_domain(
+            key,
+            GUARD_HEALTH_RESPONSE_HMAC_DOMAIN,
+            &canonical,
+            signature,
+        )
+    }
+
     /// Désérialise strictement une réponse santé JSON (clés dupliquées et champs inconnus refusés).
     ///
     /// # Errors
@@ -356,7 +441,7 @@ fn validate_non_empty_wire_field(
             reason: format!("champ '{field}' dépasse {max_len} octets"),
         });
     }
-    if value.bytes().any(|b| b.is_ascii_control()) {
+    if value.chars().any(char::is_control) {
         return Err(GuardAdapterError::InvalidRequest {
             reason: format!("caractère de contrôle interdit dans '{field}'"),
         });
@@ -364,30 +449,48 @@ fn validate_non_empty_wire_field(
     Ok(())
 }
 
-fn is_forbidden_attribute_key(key: &str) -> bool {
-    let lower = key.trim().to_ascii_lowercase();
-    let norm = lower.replace(['-', '.', ':', '/'], "_");
-    let has_forbidden_compound = [
-        "api_key",
-        "apikey",
-        "private_key",
-        "signing_key",
-        "hmac_key",
-        "encryption_key",
-        "master_key",
-        "access_key",
-        "secret_key",
-        "set_cookie",
-        "auth_header",
-    ]
-    .iter()
-    .any(|pat| norm.contains(pat));
-    if has_forbidden_compound {
-        return true;
+/// Découpe un identifiant en jetons minuscules sur les séparateurs ET les frontières `camelCase`.
+fn split_identifier_tokens(key: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let chars: Vec<char> = key.chars().collect();
+
+    for (idx, &ch) in chars.iter().enumerate() {
+        if !ch.is_ascii_alphanumeric() {
+            if !current.is_empty() {
+                tokens.push(core::mem::take(&mut current));
+            }
+            continue;
+        }
+        let prev = idx.checked_sub(1).and_then(|i| chars.get(i)).copied();
+        let next = chars.get(idx + 1).copied();
+        let camel_boundary = if ch.is_ascii_uppercase() {
+            prev.is_some_and(|p| p.is_ascii_lowercase() || p.is_ascii_digit())
+                || (prev.is_some_and(|p| p.is_ascii_uppercase())
+                    && next.is_some_and(|n| n.is_ascii_lowercase()))
+        } else {
+            false
+        };
+        if camel_boundary && !current.is_empty() {
+            tokens.push(core::mem::take(&mut current));
+        }
+        current.push(ch.to_ascii_lowercase());
     }
-    norm.split('_').any(|seg| {
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
+fn is_forbidden_attribute_key(key: &str) -> bool {
+    let tokens = split_identifier_tokens(key);
+    if tokens.is_empty() {
+        return false;
+    }
+
+    let single_forbidden = tokens.iter().any(|tok| {
         matches!(
-            seg,
+            tok.as_str(),
             "secret"
                 | "secrets"
                 | "password"
@@ -404,7 +507,42 @@ fn is_forbidden_attribute_key(key: &str) -> bool {
                 | "cookies"
                 | "credential"
                 | "credentials"
+                | "apikey"
         )
+    });
+    if single_forbidden {
+        return true;
+    }
+
+    if tokens.len() == 1 && tokens.first().is_some_and(|t| t == "auth") {
+        return true;
+    }
+
+    tokens.windows(2).any(|pair| {
+        let Some(left) = pair.first().map(String::as_str) else {
+            return false;
+        };
+        let Some(right) = pair.get(1).map(String::as_str) else {
+            return false;
+        };
+        (right == "key"
+            && matches!(
+                left,
+                "api"
+                    | "private"
+                    | "signing"
+                    | "hmac"
+                    | "encryption"
+                    | "master"
+                    | "access"
+                    | "secret"
+                    | "ssh"
+                    | "auth"
+            ))
+            || matches!(
+                (left, right),
+                ("auth", "header") | ("bearer" | "o", "auth") | ("set", "cookie")
+            )
     })
 }
 
@@ -421,6 +559,53 @@ fn has_token_marker(haystack: &str, prefix: &str) -> bool {
             return true;
         }
         search_from = abs_idx + prefix.len();
+    }
+    false
+}
+
+fn has_auth_scheme_marker(lower_haystack: &str, scheme: &str) -> bool {
+    let mut search_from = 0_usize;
+    while let Some(rel_idx) = lower_haystack
+        .get(search_from..)
+        .and_then(|s| s.find(scheme))
+    {
+        let abs_idx = search_from + rel_idx;
+        let before_ok = abs_idx == 0
+            || lower_haystack
+                .as_bytes()
+                .get(abs_idx - 1)
+                .is_some_and(|b| !b.is_ascii_alphanumeric());
+        let after_idx = abs_idx + scheme.len();
+        let after_ok = lower_haystack
+            .as_bytes()
+            .get(after_idx)
+            .is_some_and(u8::is_ascii_whitespace);
+        if before_ok && after_ok {
+            return true;
+        }
+        search_from = after_idx;
+    }
+    false
+}
+
+fn has_key_value_secret_marker(value: &str) -> bool {
+    for (idx, ch) in value.char_indices() {
+        if ch != '=' && ch != ':' {
+            continue;
+        }
+        let Some(before) = value.get(..idx) else {
+            continue;
+        };
+        let trimmed_before = before.trim_end_matches([' ', '\t']);
+        let start = trimmed_before
+            .rfind(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
+            .map_or(0, |pos| pos + 1);
+        if let Some(candidate) = trimmed_before.get(start..)
+            && !candidate.is_empty()
+            && is_forbidden_attribute_key(candidate)
+        {
+            return true;
+        }
     }
     false
 }
@@ -444,18 +629,56 @@ fn has_embedded_url_userinfo(value: &str) -> bool {
     false
 }
 
-/// Vérifie qu'une chaîne transmise à AI-Guard ne porte aucun secret brut ni marqueur interdit.
-///
-/// # Errors
-/// Retourne [`GuardAdapterError::SensitiveAttributeRejected`] sans révéler la valeur rejetée.
-pub fn check_no_sensitive_text(field: &str, value: &str) -> Result<(), GuardAdapterError> {
+fn inspect_json_value_for_secrets(
+    field: &str,
+    val: &serde_json::Value,
+    depth: usize,
+) -> Result<(), GuardAdapterError> {
+    if depth > MAX_JSON_INSPECT_DEPTH {
+        return Err(GuardAdapterError::SensitiveAttributeRejected {
+            field: field.to_owned(),
+            reason: String::from("profondeur JSON excessive"),
+        });
+    }
+    match val {
+        serde_json::Value::String(s) => check_no_sensitive_text_inner(field, s, depth + 1),
+        serde_json::Value::Array(items) => {
+            for item in items {
+                inspect_json_value_for_secrets(field, item, depth + 1)?;
+            }
+            Ok(())
+        }
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                if is_forbidden_attribute_key(k) {
+                    return Err(GuardAdapterError::SensitiveAttributeRejected {
+                        field: field.to_owned(),
+                        reason: String::from("clé JSON imbriquée sensible interdite"),
+                    });
+                }
+                check_no_sensitive_text_inner(field, k, depth + 1)?;
+                inspect_json_value_for_secrets(field, v, depth + 1)?;
+            }
+            Ok(())
+        }
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {
+            Ok(())
+        }
+    }
+}
+
+fn check_no_sensitive_text_inner(
+    field: &str,
+    value: &str,
+    depth: usize,
+) -> Result<(), GuardAdapterError> {
     if value.len() > MAX_ATTRIBUTE_VALUE_LEN {
         return Err(GuardAdapterError::SensitiveAttributeRejected {
             field: field.to_owned(),
             reason: format!("valeur dépassant {MAX_ATTRIBUTE_VALUE_LEN} octets"),
         });
     }
-    if value.bytes().any(|b| b.is_ascii_control() && b != b'\t') {
+    if value.chars().any(|c| c.is_control() && c != '\t') {
         return Err(GuardAdapterError::SensitiveAttributeRejected {
             field: field.to_owned(),
             reason: String::from("caractère de contrôle interdit"),
@@ -469,19 +692,13 @@ pub fn check_no_sensitive_text(field: &str, value: &str) -> Result<(), GuardAdap
     }
 
     let lower = value.to_ascii_lowercase();
-    let has_sensitive_marker = lower.contains("bearer ")
-        || lower.contains("basic ")
+    let has_sensitive_marker = has_auth_scheme_marker(&lower, "bearer")
+        || has_auth_scheme_marker(&lower, "basic")
         || lower.contains("-----begin ")
         || lower.contains("unleash_dev_")
         || lower.contains("raw_secret")
         || lower.contains("os-secret:")
-        || lower.contains("password=")
-        || lower.contains("passwd=")
-        || lower.contains("secret=")
-        || lower.contains("token=")
-        || lower.contains("api_key=")
-        || lower.contains("apikey=")
-        || lower.contains("authorization=")
+        || has_key_value_secret_marker(value)
         || has_token_marker(&lower, "sk-")
         || has_token_marker(&lower, "ghp_")
         || has_token_marker(&lower, "gho_")
@@ -502,7 +719,24 @@ pub fn check_no_sensitive_text(field: &str, value: &str) -> Result<(), GuardAdap
         });
     }
 
+    let trimmed = value.trim();
+    if depth <= MAX_JSON_INSPECT_DEPTH
+        && ((trimmed.starts_with('{') && trimmed.ends_with('}'))
+            || (trimmed.starts_with('[') && trimmed.ends_with(']')))
+        && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(trimmed)
+    {
+        inspect_json_value_for_secrets(field, &parsed, depth + 1)?;
+    }
+
     Ok(())
+}
+
+/// Vérifie qu'une chaîne transmise à AI-Guard ne porte aucun secret brut ni marqueur interdit.
+///
+/// # Errors
+/// Retourne [`GuardAdapterError::SensitiveAttributeRejected`] sans révéler la valeur rejetée.
+pub fn check_no_sensitive_text(field: &str, value: &str) -> Result<(), GuardAdapterError> {
+    check_no_sensitive_text_inner(field, value, 0)
 }
 
 fn validate_attributes(attributes: &BTreeMap<String, String>) -> Result<(), GuardAdapterError> {
@@ -519,20 +753,21 @@ fn validate_attributes(attributes: &BTreeMap<String, String>) -> Result<(), Guar
     for (key, value) in attributes {
         if key.trim().is_empty()
             || key.len() > MAX_ATTRIBUTE_KEY_LEN
-            || key.bytes().any(|b| b.is_ascii_control())
+            || key.chars().any(char::is_control)
         {
             return Err(GuardAdapterError::SensitiveAttributeRejected {
-                field: String::from("attributes"),
+                field: String::from("attribute_key"),
                 reason: String::from("clé d'attribut vide, trop longue ou invalide"),
             });
         }
         if is_forbidden_attribute_key(key) {
             return Err(GuardAdapterError::SensitiveAttributeRejected {
-                field: key.clone(),
+                field: String::from("attribute_key"),
                 reason: String::from("clé d'attribut sensible interdite"),
             });
         }
-        check_no_sensitive_text(key, value)?;
+        check_no_sensitive_text("attribute_key", key)?;
+        check_no_sensitive_text("attribute_value", value)?;
     }
 
     Ok(())
@@ -563,9 +798,9 @@ pub fn hmac_sha256_bytes(key: &[u8], message: &[u8]) -> Result<[u8; 32], GuardAd
 
     let mut k0 = Zeroizing::new([0_u8; BLOCK_SIZE]);
     if key.len() > BLOCK_SIZE {
-        let hashed = Sha256::digest(key);
+        let hashed: Zeroizing<[u8; 32]> = Zeroizing::new(Sha256::digest(key).into());
         if let Some(dst) = k0.get_mut(..32) {
-            dst.copy_from_slice(&hashed);
+            dst.copy_from_slice(hashed.as_slice());
         }
     } else if let Some(dst) = k0.get_mut(..key.len()) {
         dst.copy_from_slice(key);
@@ -578,17 +813,16 @@ pub fn hmac_sha256_bytes(key: &[u8], message: &[u8]) -> Result<[u8; 32], GuardAd
         *op ^= *k;
     }
 
-    let inner = Zeroizing::new(
+    let inner: Zeroizing<[u8; 32]> = Zeroizing::new(
         Sha256::new()
-            .chain_update(*ipad)
+            .chain_update(ipad.as_slice())
             .chain_update(message)
             .finalize()
             .into(),
     );
-    let inner_arr: &[u8; 32] = &inner;
     let outer: [u8; 32] = Sha256::new()
-        .chain_update(*opad)
-        .chain_update(inner_arr)
+        .chain_update(opad.as_slice())
+        .chain_update(inner.as_slice())
         .finalize()
         .into();
 
@@ -602,6 +836,21 @@ pub fn hmac_sha256_bytes(key: &[u8], message: &[u8]) -> Result<[u8; 32], GuardAd
 pub fn hmac_sha256_hex(key: &[u8], message: &[u8]) -> Result<String, GuardAdapterError> {
     let tag = hmac_sha256_bytes(key, message)?;
     Ok(hex::encode(tag))
+}
+
+/// Calcule le tag HMAC-SHA256 hexadécimal sur `domain || message`.
+///
+/// # Errors
+/// Retourne [`GuardAdapterError::CanonicalizationFailed`] si `key` est vide.
+pub fn hmac_sha256_hex_with_domain(
+    key: &[u8],
+    domain: &[u8],
+    message: &[u8],
+) -> Result<String, GuardAdapterError> {
+    let mut input = Vec::with_capacity(domain.len() + message.len());
+    input.extend_from_slice(domain);
+    input.extend_from_slice(message);
+    hmac_sha256_hex(key, &input)
 }
 
 /// Vérifie en temps constant (`subtle::ConstantTimeEq`) un tag HMAC-SHA256 hexadécimal minuscule.
@@ -643,6 +892,22 @@ pub fn verify_hmac_sha256_hex(
     }
 }
 
+/// Vérifie en temps constant un tag HMAC-SHA256 hexadécimal sur `domain || message`.
+///
+/// # Errors
+/// Retourne [`GuardAdapterError::Unauthorized`] si le format ou le tag ne correspond pas.
+pub fn verify_hmac_sha256_hex_with_domain(
+    key: &[u8],
+    domain: &[u8],
+    message: &[u8],
+    expected_hex: &str,
+) -> Result<(), GuardAdapterError> {
+    let mut input = Vec::with_capacity(domain.len() + message.len());
+    input.extend_from_slice(domain);
+    input.extend_from_slice(message);
+    verify_hmac_sha256_hex(key, &input, expected_hex)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -664,7 +929,7 @@ mod tests {
             Ok("5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843")
         );
 
-        // Test Case 4 (key > 64 bytes -> hashed first, wait Test Case 6 is > 64 bytes: 131 bytes of 0xaa)
+        // Test Case 6 (clé > 64 octets hachée en préalable : 131 octets 0xaa)
         let k6 = [0xaa_u8; 131];
         let tag6 = hmac_sha256_hex(
             &k6,
@@ -694,12 +959,16 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_attributes_avoids_false_positives_and_catches_secrets() {
+    fn sanitize_attributes_catches_camelcase_nested_json_and_key_redaction() {
         let mut ok_attrs = BTreeMap::new();
         ok_attrs.insert(String::from("verb"), String::from("task-runner"));
         ok_attrs.insert(
             String::from("path"),
             String::from("/workspace/flask-app/main.py"),
+        );
+        ok_attrs.insert(
+            String::from("metadata_json"),
+            String::from(r#"{"scope":"project","step":1}"#),
         );
         assert!(sanitize_attributes(&ok_attrs).is_ok());
 
@@ -710,22 +979,43 @@ mod tests {
             "bearer_token",
             "password",
             "hmac_key",
+            "accessToken",
+            "clientSecret",
+            "userPassword",
+            "jwtToken",
+            "oauthSecret",
+            "bearerAuth",
+            "bearer_CANARY_LEAK",
         ] {
             let mut m = BTreeMap::new();
             m.insert(String::from(k), String::from("harmless"));
-            assert!(
-                sanitize_attributes(&m).is_err(),
-                "clé {k} devait être refusée"
-            );
+            let err = sanitize_attributes(&m).err();
+            assert!(err.is_some(), "clé {k} devait être refusée");
+            if let Some(e) = err {
+                assert!(
+                    !e.to_string().contains("CANARY_LEAK"),
+                    "clé brute ne doit jamais fuir dans l'erreur: {e}"
+                );
+            }
         }
 
         for v in [
             "Bearer abc",
+            "Bearer\tabc",
+            "Basic\tYWRtaW46cGFzcw==",
             "sk-proj-12345",
             "prefix:sk-ant-123",
             "AKIA1234567890",
             "-----BEGIN RSA PRIVATE KEY-----",
             "https://user:pass@example.com/a",
+            "secret_key=abc",
+            "private_key=abc",
+            "api-key=abc",
+            "Authorization: xyz",
+            "X-Api-Key: xyz",
+            "password: xyz",
+            r#"{"nested":[{"client_secret":"val"}]}"#,
+            r#"{"nested":[{"note":"Bearer\teyJ123"}]}"#,
         ] {
             let mut m = BTreeMap::new();
             m.insert(String::from("note"), String::from(v));

@@ -27,7 +27,7 @@ pub enum GuardAdapterError {
     /// Attribut sensible ou secret brut détecté avant sérialisation/envoi réseau.
     #[error("attribut sensible refusé avant émission réseau ({field}) : {reason}")]
     SensitiveAttributeRejected {
-        /// Nom du champ ou de la clé rejetée.
+        /// Étiquette générique du champ rejeté (jamais la clé brute ni la valeur).
         field: String,
         /// Motif générique sans valeur secrète.
         reason: String,
@@ -87,7 +87,7 @@ pub enum GuardAdapterError {
     IncompatibleProtocol {
         /// Version attendue.
         expected: String,
-        /// Version observée.
+        /// Version observée (sanitisée).
         observed: String,
     },
 
@@ -115,15 +115,15 @@ impl GuardAdapterError {
             Self::Unavailable { reason }
             | Self::InvalidEndpoint { reason }
             | Self::InvalidConfig { reason }
-            | Self::InvalidRequest { reason } => GuardPortError::Unavailable { reason },
+            | Self::InvalidRequest { reason }
+            | Self::CanonicalizationFailed { detail: reason } => {
+                GuardPortError::Unavailable { reason }
+            }
             Self::Transport { detail } => GuardPortError::Transport { detail },
             Self::ResponseTooLarge { limit_bytes } => GuardPortError::MalformedResponse {
                 detail: format!("réponse AI-Guard dépassant {limit_bytes} octets"),
             },
             Self::MalformedResponse { detail } => GuardPortError::MalformedResponse { detail },
-            Self::CanonicalizationFailed { detail } => {
-                GuardPortError::Unavailable { reason: detail }
-            }
         }
     }
 }

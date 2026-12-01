@@ -12,9 +12,9 @@ use secrecy::ExposeSecret as _;
 use sha2::{Digest, Sha256};
 use unleash_action_broker::{
     BoxFuture, GUARD_PORT_PROTOCOL_VERSION, GuardAuditReference, GuardCapabilities,
-    GuardDecisionRef, GuardEvaluateRequest as BrokerGuardEvaluateRequest, GuardEvaluationResponse,
-    GuardHealthReport, GuardHealthStatus, GuardMappingProfile, GuardPort, GuardPortError,
-    GuardRemotePolicySummary, GuardRevocationReceipt, GuardSubjectActionRequest,
+    GuardConstraint, GuardDecisionRef, GuardEvaluateRequest as BrokerGuardEvaluateRequest,
+    GuardEvaluationResponse, GuardHealthReport, GuardHealthStatus, GuardMappingProfile, GuardPort,
+    GuardPortError, GuardRemotePolicySummary, GuardRevocationReceipt, GuardSubjectActionRequest,
     NegotiateCapabilitiesRequest, SystemClockAndTimer,
 };
 use unleash_domain::{
@@ -27,20 +27,23 @@ use crate::config::GuardAdapterConfig;
 use crate::error::GuardAdapterError;
 use crate::wire::{
     GuardEvaluateRequest as WireEvaluateRequest, GuardEvaluateResponse, GuardHealthResponse,
-    WireGuardDecision, WireHealthStatus, check_no_sensitive_text,
+    MAX_WIRE_CONSTRAINTS, MAX_WIRE_STR_LEN, WireGuardDecision, WireHealthStatus,
+    check_no_sensitive_text, sanitize_attributes,
 };
 
 const HEADER_CONTRACT_VERSION: &str = "x-unleash-guard-contract";
 const HEADER_REQUEST_ID: &str = "x-unleash-request-id";
+const MAX_OBSERVED_LEN: usize = 128;
 
 /// Adaptateur HTTP/HTTPS versionné et strictement fail-closed implémentant [`GuardPort`].
 ///
 /// - Ne suit aucune redirection (`Redirect::none()`), n'utilise aucun proxy (`.no_proxy()`),
 ///   n'effectue aucun retry automatique (`.retry(never())`).
 /// - Valide avant tout envoi réseau l'endpoint, le schéma, l'absence de secrets ou marqueurs
-///   sensibles, et vérifie au retour le statut HTTP exact (`200`), la taille bornée en streaming,
-///   la syntaxe JSON sans clés dupliquées ni champs inconnus, `schema_version`, `request_id`
-///   et la signature HMAC-SHA256 canonique RFC 8785 lorsqu'une clé est configurée.
+///   sensibles, et vérifie au retour le statut HTTP exact (`200`), `Content-Type` JSON obligatoire,
+///   la taille bornée en streaming, la syntaxe JSON sans clés dupliquées ni champs inconnus,
+///   la signature HMAC-SHA256 canonique RFC 8785 (avant interprétation des champs lorsque la clé
+///   est configurée), `schema_version`, `request_id`, bornes textuelles et `expires_at_ms`.
 pub struct HttpGuardAdapter {
     config: GuardAdapterConfig,
     client: reqwest::Client,
@@ -95,10 +98,10 @@ impl HttpGuardAdapter {
     ///
     /// # Errors
     /// Retourne [`GuardAdapterError`] si la requête contient un secret, si l'appel échoue/expire,
-    /// si le statut HTTP diffère de `200`, si le corps dépasse `max_response_bytes`, si le JSON
-    /// ou le `request_id`/`schema_version` est invalide, ou si la signature HMAC échoue.
+    /// si le statut HTTP diffère de `200`, si le corps dépasse `max_response_bytes`, si la
+    /// signature HMAC échoue, si le JSON/version/`request_id` est invalide ou si l'`Allow` est expiré.
     ///
-    /// # Cancellation safety
+    /// # Sûreté à l'annulation
     /// L'annulation abandonne la requête HTTP en cours sans déclencher de retry.
     pub async fn evaluate_wire(
         &self,
@@ -110,6 +113,7 @@ impl HttpGuardAdapter {
             });
         }
         request.validate()?;
+        self.ensure_request_contains_no_adapter_secret(request)?;
 
         let body_json = serde_json::to_string(request).map_err(|e| {
             GuardAdapterError::CanonicalizationFailed {
@@ -137,10 +141,16 @@ impl HttpGuardAdapter {
             .await?;
 
         let parsed = GuardEvaluateResponse::parse_strict(&text)?;
+
+        // E4 : authentifier la réponse par HMAC avant d'interpréter schema_version, request_id ou sémantique.
+        if let Some(key) = self.config.hmac_key_bytes() {
+            parsed.verify_hmac(key)?;
+        }
+
         if parsed.schema_version != self.config.contract_version() {
             return Err(GuardAdapterError::IncompatibleProtocol {
                 expected: self.config.contract_version().to_owned(),
-                observed: parsed.schema_version,
+                observed: sanitize_observed_version(&parsed.schema_version),
             });
         }
         if parsed.request_id != request.request_id {
@@ -148,11 +158,7 @@ impl HttpGuardAdapter {
                 detail: String::from("request_id de réponse discordant"),
             });
         }
-        validate_evaluate_response_semantics(&parsed)?;
-
-        if let Some(key) = self.config.hmac_key_bytes() {
-            parsed.verify_hmac(key)?;
-        }
+        validate_evaluate_response_semantics(&parsed, self.clock.now_ms())?;
 
         Ok(parsed)
     }
@@ -161,9 +167,9 @@ impl HttpGuardAdapter {
     ///
     /// # Errors
     /// Retourne [`GuardAdapterError`] sur toute panne réseau, timeout, statut != `200`,
-    /// dépassement de taille, JSON invalide ou version de contrat incompatible.
+    /// dépassement de taille, signature HMAC invalide, JSON invalide ou version incompatible.
     ///
-    /// # Cancellation safety
+    /// # Sûreté à l'annulation
     /// Sonde idempotente en lecture seule ; l'annulation interrompt proprement la requête HTTP.
     pub async fn probe_health_wire(&self) -> Result<GuardHealthResponse, GuardAdapterError> {
         let request_id = self.next_request_id()?;
@@ -179,21 +185,26 @@ impl HttpGuardAdapter {
         let text = self.send_and_read_bounded(req_builder, &request_id).await?;
         let parsed = GuardHealthResponse::parse_strict(&text)?;
 
+        if let Some(key) = self.config.hmac_key_bytes() {
+            parsed.verify_hmac(key)?;
+        }
+
         if parsed.schema_version != self.config.contract_version() {
             return Err(GuardAdapterError::IncompatibleProtocol {
                 expected: self.config.contract_version().to_owned(),
-                observed: parsed.schema_version,
+                observed: sanitize_observed_version(&parsed.schema_version),
             });
         }
         if parsed.contract_version != self.config.contract_version() {
             return Err(GuardAdapterError::IncompatibleProtocol {
                 expected: self.config.contract_version().to_owned(),
-                observed: parsed.contract_version,
+                observed: sanitize_observed_version(&parsed.contract_version),
             });
         }
-        if parsed.policy_version.trim().is_empty() || parsed.checked_at_ms <= 0 {
+        validate_response_text("policy_version", &parsed.policy_version, MAX_WIRE_STR_LEN)?;
+        if parsed.checked_at_ms <= 0 {
             return Err(GuardAdapterError::MalformedResponse {
-                detail: String::from("champs policy_version ou checked_at_ms invalides"),
+                detail: String::from("champ checked_at_ms invalide"),
             });
         }
 
@@ -234,6 +245,42 @@ impl HttpGuardAdapter {
                 field: String::from("outbound_payload"),
                 reason: String::from("secret d'authentification détecté dans la requête sortante"),
             });
+        }
+        Ok(())
+    }
+
+    fn ensure_request_contains_no_adapter_secret(
+        &self,
+        request: &WireEvaluateRequest,
+    ) -> Result<(), GuardAdapterError> {
+        for (field, raw) in [
+            ("schema_version", request.schema_version.as_str()),
+            ("request_id", request.request_id.as_str()),
+            ("action_kind", request.action_kind.as_str()),
+            ("target_scope", request.target_scope.as_str()),
+            ("policy_digest", request.policy_digest.as_str()),
+            ("intent_digest", request.intent_digest.as_str()),
+        ] {
+            if self.config.contains_secret_material(raw) {
+                return Err(GuardAdapterError::SensitiveAttributeRejected {
+                    field: String::from(field),
+                    reason: String::from("secret d'authentification détecté avant sérialisation"),
+                });
+            }
+        }
+        for (k, v) in &request.attributes {
+            if self.config.contains_secret_material(k) {
+                return Err(GuardAdapterError::SensitiveAttributeRejected {
+                    field: String::from("attribute_key"),
+                    reason: String::from("secret d'authentification détecté dans une clé"),
+                });
+            }
+            if self.config.contains_secret_material(v) {
+                return Err(GuardAdapterError::SensitiveAttributeRejected {
+                    field: String::from("attribute_value"),
+                    reason: String::from("secret d'authentification détecté dans une valeur"),
+                });
+            }
         }
         Ok(())
     }
@@ -350,7 +397,9 @@ impl HttpGuardAdapter {
 
 fn validate_response_content_type(response: &reqwest::Response) -> Result<(), GuardAdapterError> {
     let Some(raw) = response.headers().get(CONTENT_TYPE) else {
-        return Ok(());
+        return Err(GuardAdapterError::MalformedResponse {
+            detail: String::from("en-tête Content-Type manquant"),
+        });
     };
     let Ok(ct) = raw.to_str() else {
         return Err(GuardAdapterError::MalformedResponse {
@@ -369,30 +418,124 @@ fn validate_response_content_type(response: &reqwest::Response) -> Result<(), Gu
     }
 }
 
+fn sanitize_observed_version(raw: &str) -> String {
+    raw.chars()
+        .take(MAX_OBSERVED_LEN)
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect()
+}
+
+fn sanitize_diagnostic_detail(raw: &str, config: &GuardAdapterConfig) -> String {
+    if config.contains_secret_material(raw) {
+        return String::from("détail diagnostic expurgé");
+    }
+    let mut cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    if cleaned.len() > MAX_WIRE_STR_LEN {
+        let mut cut = MAX_WIRE_STR_LEN;
+        while cut > 0 && !cleaned.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        cleaned.truncate(cut);
+    }
+    cleaned
+}
+
+fn validate_response_text(
+    field: &str,
+    value: &str,
+    max_len: usize,
+) -> Result<(), GuardAdapterError> {
+    if value.trim().is_empty() {
+        return Err(GuardAdapterError::MalformedResponse {
+            detail: format!("champ '{field}' vide"),
+        });
+    }
+    validate_optional_response_text(field, value, max_len)
+}
+
+fn validate_optional_response_text(
+    field: &str,
+    value: &str,
+    max_len: usize,
+) -> Result<(), GuardAdapterError> {
+    if value.len() > max_len {
+        return Err(GuardAdapterError::MalformedResponse {
+            detail: format!("champ '{field}' dépasse {max_len} octets"),
+        });
+    }
+    if value.chars().any(char::is_control) {
+        return Err(GuardAdapterError::MalformedResponse {
+            detail: format!("caractère de contrôle interdit dans '{field}'"),
+        });
+    }
+    Ok(())
+}
+
+fn validate_wire_constraints(constraints: &[GuardConstraint]) -> Result<(), GuardAdapterError> {
+    if constraints.len() > MAX_WIRE_CONSTRAINTS {
+        return Err(GuardAdapterError::MalformedResponse {
+            detail: String::from("nombre excessif de contraintes dans la réponse AI-Guard"),
+        });
+    }
+    for constraint in constraints {
+        validate_response_text("constraint_id", &constraint.constraint_id, MAX_WIRE_STR_LEN)?;
+        validate_response_text("constraint.kind", &constraint.kind, MAX_WIRE_STR_LEN)?;
+        if let Some(group) = &constraint.contradiction_group {
+            validate_response_text("contradiction_group", group, MAX_WIRE_STR_LEN)?;
+        }
+        sanitize_attributes(&constraint.parameters).map_err(|_| {
+            GuardAdapterError::MalformedResponse {
+                detail: String::from("paramètres de contrainte invalides ou sensibles"),
+            }
+        })?;
+        for (k, v) in &constraint.parameters {
+            validate_response_text("constraint.param_key", k, MAX_WIRE_STR_LEN)?;
+            validate_optional_response_text("constraint.param_value", v, MAX_WIRE_STR_LEN)?;
+        }
+    }
+    Ok(())
+}
+
 fn validate_evaluate_response_semantics(
     resp: &GuardEvaluateResponse,
+    now_utc: TimestampMs,
 ) -> Result<(), GuardAdapterError> {
-    if resp.evaluation_id.trim().is_empty()
-        || GuardDecisionRef::new(resp.evaluation_id.clone()).is_err()
-    {
+    validate_response_text("evaluation_id", &resp.evaluation_id, MAX_WIRE_STR_LEN)?;
+    if GuardDecisionRef::new(resp.evaluation_id.clone()).is_err() {
         return Err(GuardAdapterError::MalformedResponse {
-            detail: String::from("evaluation_id vide ou invalide"),
+            detail: String::from("evaluation_id invalide"),
         });
     }
-    if resp.policy_version.trim().is_empty() {
-        return Err(GuardAdapterError::MalformedResponse {
-            detail: String::from("policy_version vide"),
-        });
-    }
+    validate_response_text("policy_version", &resp.policy_version, MAX_WIRE_STR_LEN)?;
+    validate_optional_response_text("reason_code", &resp.reason_code, MAX_WIRE_STR_LEN)?;
+    validate_optional_response_text("reason_message", &resp.reason_message, MAX_WIRE_STR_LEN)?;
+
     if matches!(resp.decision, WireGuardDecision::Deny) && resp.reason_code.trim().is_empty() {
         return Err(GuardAdapterError::MalformedResponse {
             detail: String::from("reason_code obligatoire pour une décision Deny"),
         });
     }
-    if resp.expires_at_ms.is_some_and(|ts| ts <= 0) {
+    if !matches!(resp.decision, WireGuardDecision::Allow) && !resp.constraints.is_empty() {
         return Err(GuardAdapterError::MalformedResponse {
-            detail: String::from("expires_at_ms invalide (doit être > 0)"),
+            detail: String::from("constraints interdit hors décision Allow"),
         });
+    }
+    validate_wire_constraints(&resp.constraints)?;
+
+    if let Some(ts) = resp.expires_at_ms {
+        if ts <= 0 {
+            return Err(GuardAdapterError::MalformedResponse {
+                detail: String::from("expires_at_ms invalide (doit être > 0)"),
+            });
+        }
+        if matches!(resp.decision, WireGuardDecision::Allow) && ts <= now_utc.as_i64() {
+            return Err(GuardAdapterError::MalformedResponse {
+                detail: String::from("décision Allow déjà expirée à réception"),
+            });
+        }
     }
     Ok(())
 }
@@ -423,6 +566,12 @@ fn precheck_broker_request(
     check_no_sensitive_text("cause_ref", &request.subject.cause_ref)?;
     if let Some(role) = &request.subject.role_version {
         check_no_sensitive_text("role_id", &role.role_id)?;
+        if config.contains_secret_material(&role.role_id) {
+            return Err(GuardAdapterError::SensitiveAttributeRejected {
+                field: String::from("role_id"),
+                reason: String::from("secret d'authentification détecté dans role_id"),
+            });
+        }
     }
     if config.contains_secret_material(&request.verb)
         || config.contains_secret_material(request.subject.principal_id.as_str())
@@ -446,6 +595,24 @@ fn precheck_broker_request(
     Ok(())
 }
 
+fn sensitive_deny_response(
+    action_id: ActionId,
+    field: &str,
+    reason: &str,
+) -> Result<GuardEvaluationResponse, GuardPortError> {
+    let decision_ref =
+        GuardDecisionRef::new(format!("local-sensitive-deny:{action_id}")).map_err(|e| {
+            GuardPortError::MalformedResponse {
+                detail: e.to_string(),
+            }
+        })?;
+    Ok(GuardEvaluationResponse::Deny {
+        reason_code: String::from("SENSITIVE_GUARD_REQUEST"),
+        reason_detail: format!("attribut sensible refusé avant émission ({field}) : {reason}"),
+        decision_ref,
+    })
+}
+
 impl GuardPort for HttpGuardAdapter {
     fn protocol_version(&self) -> &'static str {
         GUARD_PORT_PROTOCOL_VERSION
@@ -464,7 +631,9 @@ impl GuardPort for HttpGuardAdapter {
             {
                 return Err(GuardPortError::IncompatibleProtocol {
                     expected: String::from(GUARD_PORT_PROTOCOL_VERSION),
-                    observed: request.supported_protocol_versions.join(","),
+                    observed: sanitize_observed_version(
+                        &request.supported_protocol_versions.join(","),
+                    ),
                 });
             }
 
@@ -509,26 +678,31 @@ impl GuardPort for HttpGuardAdapter {
                     };
                     let policy_revision =
                         resp.policy_version.parse::<u64>().ok().map(Revision::new);
+                    let detail = sanitize_diagnostic_detail(
+                        &format!(
+                            "contract={} policy_version={}",
+                            self.config.contract_version(),
+                            resp.policy_version
+                        ),
+                        &self.config,
+                    );
                     Ok(GuardHealthReport {
                         status,
                         protocol_version: resp.contract_version,
                         policy_revision,
                         checked_at_ms: TimestampMs::new(resp.checked_at_ms),
-                        detail: Some(format!(
-                            "contract={} policy_version={}",
-                            self.config.contract_version(),
-                            resp.policy_version
-                        )),
+                        detail: Some(detail),
                     })
                 }
                 Err(err) => {
                     tracing::warn!(error = %err, "sonde santé AI-Guard en échec (fail-closed Unavailable)");
+                    let detail = sanitize_diagnostic_detail(&err.to_string(), &self.config);
                     Ok(GuardHealthReport {
                         status: GuardHealthStatus::Unavailable,
                         protocol_version: self.config.contract_version().to_owned(),
                         policy_revision: None,
                         checked_at_ms: self.clock.now_ms(),
-                        detail: Some(err.to_string()),
+                        detail: Some(detail),
                     })
                 }
             }
@@ -540,24 +714,38 @@ impl GuardPort for HttpGuardAdapter {
         request: &'a BrokerGuardEvaluateRequest,
     ) -> BoxFuture<'a, Result<GuardEvaluationResponse, GuardPortError>> {
         Box::pin(async move {
-            precheck_broker_request(request, &self.config)
-                .map_err(GuardAdapterError::into_guard_port_error)?;
+            if let Err(err) = precheck_broker_request(request, &self.config) {
+                return match err {
+                    GuardAdapterError::SensitiveAttributeRejected { field, reason } => {
+                        sensitive_deny_response(request.action_id, &field, &reason)
+                    }
+                    other => Err(other.into_guard_port_error()),
+                };
+            }
 
             let request_id = self
                 .next_request_id()
                 .map_err(GuardAdapterError::into_guard_port_error)?;
-            let wire_req = WireEvaluateRequest::from_broker_request(
+            let wire_req = match WireEvaluateRequest::from_broker_request(
                 request,
                 self.config.contract_version(),
                 request_id,
                 self.config.mapping_profile().profile_id(),
-            )
-            .map_err(GuardAdapterError::into_guard_port_error)?;
+            ) {
+                Ok(req) => req,
+                Err(GuardAdapterError::SensitiveAttributeRejected { field, reason }) => {
+                    return sensitive_deny_response(request.action_id, &field, &reason);
+                }
+                Err(other) => return Err(other.into_guard_port_error()),
+            };
 
-            let wire_resp = self
-                .evaluate_wire(&wire_req)
-                .await
-                .map_err(GuardAdapterError::into_guard_port_error)?;
+            let wire_resp = match self.evaluate_wire(&wire_req).await {
+                Ok(resp) => resp,
+                Err(GuardAdapterError::SensitiveAttributeRejected { field, reason }) => {
+                    return sensitive_deny_response(request.action_id, &field, &reason);
+                }
+                Err(other) => return Err(other.into_guard_port_error()),
+            };
 
             let decision_ref =
                 GuardDecisionRef::new(wire_resp.evaluation_id.clone()).map_err(|e| {
@@ -569,7 +757,7 @@ impl GuardPort for HttpGuardAdapter {
             match wire_resp.decision {
                 WireGuardDecision::Allow => Ok(GuardEvaluationResponse::Allow {
                     decision_ref,
-                    constraints: Vec::new(),
+                    constraints: wire_resp.constraints,
                     expiry: wire_resp.expires_at_ms.map(TimestampMs::new),
                 }),
                 WireGuardDecision::Deny => Ok(GuardEvaluationResponse::Deny {

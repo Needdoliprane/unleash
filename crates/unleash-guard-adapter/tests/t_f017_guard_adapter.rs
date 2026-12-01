@@ -25,22 +25,23 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
 use unleash_action_broker::{
-    ActionBroker, ActionIntent, ActionProvenance, ActionSubject, AuthorityLayer,
+    ActionBroker, ActionBrokerError, ActionIntent, ActionProvenance, ActionSubject, AuthorityLayer,
     AuthorizationOutcome, BrokerConfig, CallerIdentity, ConfigureGuardCommand, EffectsClass,
-    ExecutorKind, GUARD_PORT_PROTOCOL_VERSION, GuardEvaluateRequest as BrokerGuardEvaluateRequest,
-    GuardEvaluationResponse, GuardHealthStatus, GuardMappingProfile, GuardMode, GuardPort,
-    GuardPortError, GuardSubjectSnapshot, IsolationMode, IsolationRequirements,
-    LocalAuthorityFallbackPolicy, NegotiateCapabilitiesRequest, NormalizedResourceRef, ScopeKind,
-    SubjectKind, compute_effective_authority,
+    ExecutorKind, GUARD_PORT_PROTOCOL_VERSION, GuardConstraint,
+    GuardEvaluateRequest as BrokerGuardEvaluateRequest, GuardEvaluationResponse, GuardHealthStatus,
+    GuardMappingProfile, GuardMode, GuardPort, GuardPortError, GuardSubjectSnapshot, IsolationMode,
+    IsolationRequirements, LocalAuthorityFallbackPolicy, NegotiateCapabilitiesRequest,
+    NormalizedResourceRef, RoleVersionRef, ScopeKind, SubjectKind, compute_effective_authority,
 };
 use unleash_domain::{
-    ActionId, ActorId, AuthorityGeneration, AuthorizationEvaluationId, DaemonEpoch, DataLocality,
-    Fence, IdGeneratorPort, LineageFence, ModelPolicy, ProjectId, ReconcileStrategy,
+    ActionId, ActionState, ActorId, AuthorityGeneration, AuthorizationEvaluationId, DaemonEpoch,
+    DataLocality, Fence, IdGeneratorPort, LineageFence, ModelPolicy, ProjectId, ReconcileStrategy,
     ReplayWorkerId, Revision, Sha256Digest, TimestampMs,
 };
 use unleash_guard_adapter::wire::{
-    GuardEvaluateRequest as WireEvaluateRequest, GuardEvaluateResponse, WireGuardDecision,
-    sanitize_attributes,
+    GUARD_EVALUATE_RESPONSE_HMAC_DOMAIN, GUARD_HEALTH_RESPONSE_HMAC_DOMAIN,
+    GuardEvaluateRequest as WireEvaluateRequest, GuardEvaluateResponse, GuardHealthResponse,
+    WireGuardDecision, WireHealthStatus, sanitize_attributes,
 };
 use unleash_guard_adapter::{
     DEFAULT_CONTRACT_VERSION, GuardAdapterConfig, GuardAdapterError, HttpGuardAdapter,
@@ -309,50 +310,49 @@ fn independent_hmac_sha256_hex(key: &[u8], msg: &[u8]) -> String {
 fn sign_raw_evaluate_payload(
     schema_version: &str,
     request_id: &str,
-    decision: &str,
+    decision: WireGuardDecision,
     evaluation_id: &str,
     policy_version: &str,
     reason_code: &str,
     reason_message: &str,
     expires_at_ms: Option<i64>,
+    constraints: Vec<GuardConstraint>,
     hmac_key: &[u8],
 ) -> String {
-    let mut map = serde_json::Map::new();
-    map.insert(
-        "schema_version".into(),
-        serde_json::Value::String(schema_version.to_owned()),
-    );
-    map.insert(
-        "request_id".into(),
-        serde_json::Value::String(request_id.to_owned()),
-    );
-    map.insert(
-        "decision".into(),
-        serde_json::Value::String(decision.to_owned()),
-    );
-    map.insert(
-        "evaluation_id".into(),
-        serde_json::Value::String(evaluation_id.to_owned()),
-    );
-    map.insert(
-        "policy_version".into(),
-        serde_json::Value::String(policy_version.to_owned()),
-    );
-    map.insert(
-        "reason_code".into(),
-        serde_json::Value::String(reason_code.to_owned()),
-    );
-    map.insert(
-        "reason_message".into(),
-        serde_json::Value::String(reason_message.to_owned()),
-    );
-    if let Some(exp) = expires_at_ms {
-        map.insert("expires_at_ms".into(), serde_json::json!(exp));
-    }
-    let canonical = serde_jcs::to_vec(&serde_json::Value::Object(map.clone())).unwrap();
-    let sig = independent_hmac_sha256_hex(hmac_key, &canonical);
-    map.insert("signature_sha256".into(), serde_json::Value::String(sig));
-    serde_json::Value::Object(map).to_string()
+    let mut resp = GuardEvaluateResponse {
+        schema_version: schema_version.to_owned(),
+        request_id: request_id.to_owned(),
+        decision,
+        evaluation_id: evaluation_id.to_owned(),
+        policy_version: policy_version.to_owned(),
+        reason_code: reason_code.to_owned(),
+        reason_message: reason_message.to_owned(),
+        expires_at_ms,
+        constraints,
+        signature_sha256: None,
+    };
+    resp.sign_hmac(hmac_key).unwrap();
+    serde_json::to_string(&resp).unwrap()
+}
+
+fn sign_raw_health_payload(
+    schema_version: &str,
+    status: WireHealthStatus,
+    contract_version: &str,
+    policy_version: &str,
+    checked_at_ms: i64,
+    hmac_key: &[u8],
+) -> String {
+    let mut resp = GuardHealthResponse {
+        schema_version: schema_version.to_owned(),
+        status,
+        contract_version: contract_version.to_owned(),
+        policy_version: policy_version.to_owned(),
+        checked_at_ms,
+        signature_sha256: None,
+    };
+    resp.sign_hmac(hmac_key).unwrap();
+    serde_json::to_string(&resp).unwrap()
 }
 
 fn sample_broker_eval_request(seed: u128) -> BrokerGuardEvaluateRequest {
@@ -435,19 +435,28 @@ async fn t_f017_guard_adapter_nominal_allow_deny_require_approval_and_hmac() -> 
 
     let id_cursor = DeterministicIdGenerator::new(17_001);
 
-    // 1. Allow avec expiry + HMAC canonique RFC 8785 + Bearer header vérifié.
+    // 1. Allow avec expiry + HMAC canonique RFC 8785 (séparé par domaine) + Bearer header vérifié.
     let req_allow = sample_broker_eval_request(100);
     let rid_allow = id_cursor.new_uuid().to_string();
     let body_allow = sign_raw_evaluate_payload(
         DEFAULT_CONTRACT_VERSION,
         &rid_allow,
-        "allow",
+        WireGuardDecision::Allow,
         "eval-allow-001",
         "12",
         "POLICY_ALLOW",
         "action autorisée",
         Some(1_767_225_660_000),
+        Vec::new(),
         CANARY_HMAC_KEY.as_bytes(),
+    );
+    // Vérification indépendante non tautologique de la séparation de domaine RFC 8785.
+    let parsed_allow: GuardEvaluateResponse = serde_json::from_str(&body_allow)?;
+    let mut independent_input = GUARD_EVALUATE_RESPONSE_HMAC_DOMAIN.to_vec();
+    independent_input.extend_from_slice(&parsed_allow.canonical_signing_bytes()?);
+    assert_eq!(
+        parsed_allow.signature_sha256.as_deref(),
+        Some(independent_hmac_sha256_hex(CANARY_HMAC_KEY.as_bytes(), &independent_input).as_str())
     );
     server.push_json(&body_allow);
 
@@ -489,18 +498,55 @@ async fn t_f017_guard_adapter_nominal_allow_deny_require_approval_and_hmac() -> 
         req_allow.payload_digest.as_prefixed_str()
     );
 
+    // 1-bis. Allow assorti de constraints signé par HMAC (E3).
+    let req_constrained = sample_broker_eval_request(150);
+    let rid_constrained = id_cursor.new_uuid().to_string();
+    let sample_constraint = GuardConstraint {
+        constraint_id: String::from("c-egress-1"),
+        kind: String::from("egress_loopback_only"),
+        parameters: BTreeMap::from([(String::from("port"), String::from("443"))]),
+        contradiction_group: None,
+        continuous: false,
+    };
+    let body_constrained = sign_raw_evaluate_payload(
+        DEFAULT_CONTRACT_VERSION,
+        &rid_constrained,
+        WireGuardDecision::Allow,
+        "eval-allow-constrained",
+        "12",
+        "POLICY_ALLOW_CONSTRAINED",
+        "autorisé sous contrainte",
+        Some(1_767_225_660_000),
+        vec![sample_constraint.clone()],
+        CANARY_HMAC_KEY.as_bytes(),
+    );
+    server.push_json(&body_constrained);
+    let out_constrained = adapter.evaluate_action(&req_constrained).await?;
+    match out_constrained {
+        GuardEvaluationResponse::Allow {
+            decision_ref,
+            constraints,
+            ..
+        } => {
+            assert_eq!(decision_ref.as_str(), "eval-allow-constrained");
+            assert_eq!(constraints, vec![sample_constraint]);
+        }
+        other => panic!("Allow contraint attendu, obtenu {other:?}"),
+    }
+
     // 2. Deny explicite.
     let req_deny = sample_broker_eval_request(200);
     let rid_deny = id_cursor.new_uuid().to_string();
     let body_deny = sign_raw_evaluate_payload(
         DEFAULT_CONTRACT_VERSION,
         &rid_deny,
-        "deny",
+        WireGuardDecision::Deny,
         "eval-deny-002",
         "12",
         "FORBIDDEN_EXEC",
         "processus refusé par AI-Guard",
         None,
+        Vec::new(),
         CANARY_HMAC_KEY.as_bytes(),
     );
     server.push_json(&body_deny);
@@ -525,12 +571,13 @@ async fn t_f017_guard_adapter_nominal_allow_deny_require_approval_and_hmac() -> 
     let body_app = sign_raw_evaluate_payload(
         DEFAULT_CONTRACT_VERSION,
         &rid_app,
-        "require_approval",
+        WireGuardDecision::RequireApproval,
         "01941234-5678-7abc-8def-0123456789ab",
         "12",
         "HUMAN_REVIEW",
         "approbation requise",
         None,
+        Vec::new(),
         CANARY_HMAC_KEY.as_bytes(),
     );
     server.push_json(&body_app);
@@ -612,8 +659,13 @@ async fn t_f017_guard_adapter_nominal_allow_deny_require_approval_and_hmac() -> 
     );
 
     // configure_guard appelle negotiate_capabilities puis check_health (GET /v1/health).
-    server.push_json(&format!(
-        r#"{{"schema_version":"{DEFAULT_CONTRACT_VERSION}","status":"healthy","contract_version":"{DEFAULT_CONTRACT_VERSION}","policy_version":"5","checked_at_ms":1767225600000}}"#
+    server.push_json(&sign_raw_health_payload(
+        DEFAULT_CONTRACT_VERSION,
+        WireHealthStatus::Healthy,
+        DEFAULT_CONTRACT_VERSION,
+        "5",
+        1_767_225_600_000,
+        CANARY_HMAC_KEY.as_bytes(),
     ));
     let admin = CallerIdentity::admin(ActorId::new("uid:501")?);
     let snap = broker
@@ -637,12 +689,13 @@ async fn t_f017_guard_adapter_nominal_allow_deny_require_approval_and_hmac() -> 
     server.push_json(&sign_raw_evaluate_payload(
         DEFAULT_CONTRACT_VERSION,
         &broker_rid,
-        "allow",
+        WireGuardDecision::Allow,
         "eval-broker-1",
         "5",
         "OK",
         "broker allow",
         Some(1_767_225_660_000),
+        Vec::new(),
         CANARY_HMAC_KEY.as_bytes(),
     ));
     let intent = ActionIntent {
@@ -777,34 +830,44 @@ async fn t_f017_guard_adapter_fail_closed_on_faults_and_no_retries() -> TestResu
     let err = adapter.evaluate_action(&req).await.unwrap_err();
     assert!(matches!(err, GuardPortError::MalformedResponse { .. }));
 
-    // 2h. `schema_version` incompatible.
+    // 2h. `schema_version` incompatible (avec signature HMAC valide).
     let rid_ver = id_cursor.new_uuid().to_string();
     let body_ver = sign_raw_evaluate_payload(
         "unleash.guard.v99",
         &rid_ver,
-        "allow",
+        WireGuardDecision::Allow,
         "e-ver",
         "1",
         "OK",
         "ok",
         None,
+        Vec::new(),
         CANARY_HMAC_KEY.as_bytes(),
     );
     server.push_json(&body_ver);
     let err = adapter.evaluate_action(&req).await.unwrap_err();
     assert!(matches!(err, GuardPortError::IncompatibleProtocol { .. }));
 
+    // 2h-bis. E4 : réponse forgée `schema_version` incompatible ET sans HMAC valide -> Unauthorized AVANT IncompatibleProtocol.
+    let rid_forged = id_cursor.new_uuid().to_string();
+    server.push_json(&format!(
+        r#"{{"schema_version":"unleash.guard.v99\n\u001b[31mforged","request_id":"{rid_forged}","decision":"allow","evaluation_id":"e-forged","policy_version":"1","reason_code":"OK","reason_message":"ok"}}"#
+    ));
+    let err = adapter.evaluate_action(&req).await.unwrap_err();
+    assert!(matches!(err, GuardPortError::Unauthorized { .. }));
+
     // 2i. `request_id` discordant / rejoué.
     let _rid_expected = id_cursor.new_uuid().to_string();
     let body_replay = sign_raw_evaluate_payload(
         DEFAULT_CONTRACT_VERSION,
         "wrong-replayed-request-id",
-        "allow",
+        WireGuardDecision::Allow,
         "e-replay",
         "1",
         "OK",
         "ok",
         None,
+        Vec::new(),
         CANARY_HMAC_KEY.as_bytes(),
     );
     server.push_json(&body_replay);
@@ -816,15 +879,41 @@ async fn t_f017_guard_adapter_fail_closed_on_faults_and_no_retries() -> TestResu
     let body_bad_sig = sign_raw_evaluate_payload(
         DEFAULT_CONTRACT_VERSION,
         &rid_bad_sig,
-        "allow",
+        WireGuardDecision::Allow,
         "e-badsig",
         "1",
         "OK",
         "ok",
         None,
-        b"wrong-hmac-key",
+        Vec::new(),
+        b"wrong-hmac-key-of-sufficient-length",
     );
     server.push_json(&body_bad_sig);
+    let err = adapter.evaluate_action(&req).await.unwrap_err();
+    assert!(matches!(err, GuardPortError::Unauthorized { .. }));
+
+    // 2j-bis. E4 : rejeu cross-domaine d'un tag HMAC calculé avec le domaine health -> refusé.
+    let rid_cross = id_cursor.new_uuid().to_string();
+    let mut cross_resp = GuardEvaluateResponse {
+        schema_version: String::from(DEFAULT_CONTRACT_VERSION),
+        request_id: rid_cross.clone(),
+        decision: WireGuardDecision::Allow,
+        evaluation_id: String::from("e-cross"),
+        policy_version: String::from("1"),
+        reason_code: String::from("OK"),
+        reason_message: String::from("ok"),
+        expires_at_ms: None,
+        constraints: Vec::new(),
+        signature_sha256: None,
+    };
+    let canonical = cross_resp.canonical_signing_bytes()?;
+    let mut cross_input = GUARD_HEALTH_RESPONSE_HMAC_DOMAIN.to_vec();
+    cross_input.extend_from_slice(&canonical);
+    cross_resp.signature_sha256 = Some(independent_hmac_sha256_hex(
+        CANARY_HMAC_KEY.as_bytes(),
+        &cross_input,
+    ));
+    server.push_json(&serde_json::to_string(&cross_resp)?);
     let err = adapter.evaluate_action(&req).await.unwrap_err();
     assert!(matches!(err, GuardPortError::Unauthorized { .. }));
 
@@ -835,6 +924,64 @@ async fn t_f017_guard_adapter_fail_closed_on_faults_and_no_retries() -> TestResu
     ));
     let err = adapter.evaluate_action(&req).await.unwrap_err();
     assert!(matches!(err, GuardPortError::Unauthorized { .. }));
+
+    // 2k-bis. E5 : Allow déjà expiré selon l'horloge de l'adaptateur -> refusé (jamais Allow).
+    let rid_exp = id_cursor.new_uuid().to_string();
+    let body_exp = sign_raw_evaluate_payload(
+        DEFAULT_CONTRACT_VERSION,
+        &rid_exp,
+        WireGuardDecision::Allow,
+        "e-expired",
+        "1",
+        "OK",
+        "already expired",
+        Some(1_767_225_600_000),
+        Vec::new(),
+        CANARY_HMAC_KEY.as_bytes(),
+    );
+    server.push_json(&body_exp);
+    let err = adapter.evaluate_action(&req).await.unwrap_err();
+    assert!(matches!(err, GuardPortError::MalformedResponse { .. }));
+
+    // 2k-ter. E5 : caractère de contrôle dans reason_message -> refusé (MalformedResponse).
+    let rid_ctrl = id_cursor.new_uuid().to_string();
+    let body_ctrl = sign_raw_evaluate_payload(
+        DEFAULT_CONTRACT_VERSION,
+        &rid_ctrl,
+        WireGuardDecision::Deny,
+        "e-ctrl",
+        "1",
+        "DENY",
+        "line1\n\x1b[31mforged",
+        None,
+        Vec::new(),
+        CANARY_HMAC_KEY.as_bytes(),
+    );
+    server.push_json(&body_ctrl);
+    let err = adapter.evaluate_action(&req).await.unwrap_err();
+    assert!(matches!(err, GuardPortError::MalformedResponse { .. }));
+
+    // 2k-quater. E6 : 200 OK sans en-tête Content-Type -> refusé (MalformedResponse).
+    let rid_no_ct = id_cursor.new_uuid().to_string();
+    let body_no_ct = sign_raw_evaluate_payload(
+        DEFAULT_CONTRACT_VERSION,
+        &rid_no_ct,
+        WireGuardDecision::Allow,
+        "e-no-ct",
+        "1",
+        "OK",
+        "ok",
+        None,
+        Vec::new(),
+        CANARY_HMAC_KEY.as_bytes(),
+    );
+    server.push_reply(ScriptedHttpReply::RawBytes(http_raw_response(
+        "200 OK",
+        "",
+        &body_no_ct,
+    )));
+    let err = adapter.evaluate_action(&req).await.unwrap_err();
+    assert!(matches!(err, GuardPortError::MalformedResponse { .. }));
 
     // 2l. Réponse dépassant `max_response_bytes` en streaming (sans Content-Length).
     let _rid_big = id_cursor.new_uuid();
@@ -895,33 +1042,54 @@ async fn t_f017_guard_adapter_rejects_invalid_endpoints_and_secrets_before_netwo
         Err(GuardAdapterError::InvalidEndpoint { .. })
     ));
 
-    // 2. Rejet de clés/valeurs sensibles par `sanitize_attributes`.
-    let mut bad_key = BTreeMap::new();
-    bad_key.insert(String::from("api_key"), String::from("abc"));
-    assert!(matches!(
-        sanitize_attributes(&bad_key),
-        Err(GuardAdapterError::SensitiveAttributeRejected { .. })
-    ));
+    // 2. Rejet de clés/valeurs sensibles par `sanitize_attributes` (incl. camelCase, JSON imbriqué, rédaction de clé).
+    for key in [
+        "api_key",
+        "accessToken",
+        "clientSecret",
+        "userPassword",
+        "jwtToken",
+        "oauthSecret",
+        "bearerAuth",
+        "bearer_CANARY_KEY_SECRET",
+    ] {
+        let mut bad_key = BTreeMap::new();
+        bad_key.insert(String::from(key), String::from("abc"));
+        let err = sanitize_attributes(&bad_key).unwrap_err();
+        assert!(matches!(
+            err,
+            GuardAdapterError::SensitiveAttributeRejected { .. }
+        ));
+        assert!(
+            !err.to_string().contains("CANARY_KEY_SECRET"),
+            "la clé sensible brute ne doit pas fuir dans l'erreur"
+        );
+    }
 
-    let mut bad_val = BTreeMap::new();
-    bad_val.insert(
-        String::from("note"),
-        String::from("Bearer eyJhbGciOiJIUzI1NiJ9"),
-    );
-    assert!(matches!(
-        sanitize_attributes(&bad_val),
-        Err(GuardAdapterError::SensitiveAttributeRejected { .. })
-    ));
-
-    let mut bad_pem = BTreeMap::new();
-    bad_pem.insert(
-        String::from("payload"),
-        String::from("-----BEGIN PRIVATE KEY-----"),
-    );
-    assert!(matches!(
-        sanitize_attributes(&bad_pem),
-        Err(GuardAdapterError::SensitiveAttributeRejected { .. })
-    ));
+    for val in [
+        "Bearer eyJhbGciOiJIUzI1NiJ9",
+        "Bearer\teyJhbGciOiJIUzI1NiJ9",
+        "Basic\tdXNlcjpwYXNz",
+        "-----BEGIN PRIVATE KEY-----",
+        "secret_key=abc",
+        "private_key=abc",
+        "api-key=abc",
+        "Authorization: bearer-xyz",
+        "X-Api-Key: secret-123",
+        "password: hunter2",
+        r#"{"nested":[{"client_secret":"do-not-send"}]}"#,
+        r#"{"nested":[{"auth":"Bearer\tsecret-jwt"}]}"#,
+    ] {
+        let mut bad_val = BTreeMap::new();
+        bad_val.insert(String::from("note"), String::from(val));
+        assert!(
+            matches!(
+                sanitize_attributes(&bad_val),
+                Err(GuardAdapterError::SensitiveAttributeRejected { .. })
+            ),
+            "valeur '{val}' devait être refusée"
+        );
+    }
 
     // 3. Rejet AVANT réseau lors de l'appel adaptateur (compteur serveur == 0).
     let adapter = build_loopback_adapter(&server.base_url(), Duration::from_secs(1), 65_536);
@@ -948,10 +1116,31 @@ async fn t_f017_guard_adapter_rejects_invalid_endpoints_and_secrets_before_netwo
         Err(GuardAdapterError::SensitiveAttributeRejected { .. })
     ));
 
-    // Fuite de la propre clé de l'adaptateur via les champs de GuardPort::evaluate_action.
+    // Fuite de la propre clé de l'adaptateur via GuardPort::evaluate_action -> Deny SENSITIVE_GUARD_REQUEST sans réseau.
     let mut broker_req = sample_broker_eval_request(500);
     broker_req.resource_refs = vec![format!("path:/tmp/{CANARY_BEARER_TOKEN}")];
-    assert!(adapter.evaluate_action(&broker_req).await.is_err());
+    let resp_leak = adapter.evaluate_action(&broker_req).await?;
+    assert!(matches!(
+        resp_leak,
+        GuardEvaluationResponse::Deny {
+            ref reason_code,
+            ..
+        } if reason_code == "SENSITIVE_GUARD_REQUEST"
+    ));
+
+    let mut broker_req_role = sample_broker_eval_request(502);
+    broker_req_role.subject.role_version = Some(RoleVersionRef {
+        role_id: CANARY_HMAC_KEY.to_owned(),
+        version: 1,
+    });
+    let resp_role = adapter.evaluate_action(&broker_req_role).await?;
+    assert!(matches!(
+        resp_role,
+        GuardEvaluationResponse::Deny {
+            ref reason_code,
+            ..
+        } if reason_code == "SENSITIVE_GUARD_REQUEST"
+    ));
 
     assert_eq!(
         server.request_count(),
@@ -967,9 +1156,14 @@ async fn t_f017_guard_adapter_check_health_states_and_fail_closed() -> TestResul
     let server = LoopbackGuardServer::start().await?;
     let adapter = build_loopback_adapter(&server.base_url(), Duration::from_millis(120), 512);
 
-    // 1. Healthy.
-    server.push_json(&format!(
-        r#"{{"schema_version":"{DEFAULT_CONTRACT_VERSION}","status":"healthy","contract_version":"{DEFAULT_CONTRACT_VERSION}","policy_version":"42","checked_at_ms":1767225600100}}"#
+    // 1. Healthy (signé HMAC).
+    server.push_json(&sign_raw_health_payload(
+        DEFAULT_CONTRACT_VERSION,
+        WireHealthStatus::Healthy,
+        DEFAULT_CONTRACT_VERSION,
+        "42",
+        1_767_225_600_100,
+        CANARY_HMAC_KEY.as_bytes(),
     ));
     let h1 = adapter.check_health().await?;
     assert_eq!(h1.status, GuardHealthStatus::Healthy);
@@ -979,24 +1173,74 @@ async fn t_f017_guard_adapter_check_health_states_and_fail_closed() -> TestResul
     assert_eq!(cap.method, "GET");
     assert_eq!(cap.path, "/v1/health");
 
-    // 2. Degraded.
-    server.push_json(&format!(
-        r#"{{"schema_version":"{DEFAULT_CONTRACT_VERSION}","status":"degraded","contract_version":"{DEFAULT_CONTRACT_VERSION}","policy_version":"42","checked_at_ms":1767225600200}}"#
+    // 2. Degraded (signé HMAC).
+    server.push_json(&sign_raw_health_payload(
+        DEFAULT_CONTRACT_VERSION,
+        WireHealthStatus::Degraded,
+        DEFAULT_CONTRACT_VERSION,
+        "42",
+        1_767_225_600_200,
+        CANARY_HMAC_KEY.as_bytes(),
     ));
     let h2 = adapter.check_health().await?;
     assert_eq!(h2.status, GuardHealthStatus::Degraded);
     assert_eq!(h2.protocol_version, DEFAULT_CONTRACT_VERSION);
 
-    // 3. Unavailable explicite.
-    server.push_json(&format!(
-        r#"{{"schema_version":"{DEFAULT_CONTRACT_VERSION}","status":"unavailable","contract_version":"{DEFAULT_CONTRACT_VERSION}","policy_version":"42","checked_at_ms":1767225600300}}"#
+    // 3. Unavailable explicite (signé HMAC).
+    server.push_json(&sign_raw_health_payload(
+        DEFAULT_CONTRACT_VERSION,
+        WireHealthStatus::Unavailable,
+        DEFAULT_CONTRACT_VERSION,
+        "42",
+        1_767_225_600_300,
+        CANARY_HMAC_KEY.as_bytes(),
     ));
     let h3 = adapter.check_health().await?;
     assert_eq!(h3.status, GuardHealthStatus::Unavailable);
 
-    // 4. Version de contrat incompatible -> fail-closed Unavailable.
+    // 3-bis. E5 : réponse santé non signée ou signature HMAC altérée alors qu'une clé est active -> Unavailable.
     server.push_json(&format!(
-        r#"{{"schema_version":"{DEFAULT_CONTRACT_VERSION}","status":"healthy","contract_version":"unleash.guard.v99","policy_version":"42","checked_at_ms":1767225600400}}"#
+        r#"{{"schema_version":"{DEFAULT_CONTRACT_VERSION}","status":"healthy","contract_version":"{DEFAULT_CONTRACT_VERSION}","policy_version":"42","checked_at_ms":1767225600350}}"#
+    ));
+    let h_nosig = adapter.check_health().await?;
+    assert_eq!(h_nosig.status, GuardHealthStatus::Unavailable);
+
+    server.push_json(&sign_raw_health_payload(
+        DEFAULT_CONTRACT_VERSION,
+        WireHealthStatus::Healthy,
+        DEFAULT_CONTRACT_VERSION,
+        "42",
+        1_767_225_600_360,
+        b"wrong-health-hmac-key-min-16-bytes",
+    ));
+    let h_badsig = adapter.check_health().await?;
+    assert_eq!(h_badsig.status, GuardHealthStatus::Unavailable);
+
+    // 3-ter. E6 : réponse santé 200 OK sans Content-Type -> fail-closed Unavailable.
+    let health_body = sign_raw_health_payload(
+        DEFAULT_CONTRACT_VERSION,
+        WireHealthStatus::Healthy,
+        DEFAULT_CONTRACT_VERSION,
+        "42",
+        1_767_225_600_375,
+        CANARY_HMAC_KEY.as_bytes(),
+    );
+    server.push_reply(ScriptedHttpReply::RawBytes(http_raw_response(
+        "200 OK",
+        "",
+        &health_body,
+    )));
+    let h_no_ct = adapter.check_health().await?;
+    assert_eq!(h_no_ct.status, GuardHealthStatus::Unavailable);
+
+    // 4. Version de contrat incompatible -> fail-closed Unavailable.
+    server.push_json(&sign_raw_health_payload(
+        DEFAULT_CONTRACT_VERSION,
+        WireHealthStatus::Healthy,
+        "unleash.guard.v99",
+        "42",
+        1_767_225_600_400,
+        CANARY_HMAC_KEY.as_bytes(),
     ));
     let h4 = adapter.check_health().await?;
     assert_eq!(h4.status, GuardHealthStatus::Unavailable);
@@ -1070,10 +1314,17 @@ async fn t_f017_guard_adapter_redacts_secrets_in_debug_display_and_errors() -> T
 
     let mut req_leak = sample_broker_eval_request(601);
     req_leak.verb = format!("exec:{CANARY_HMAC_KEY}");
-    let err_leak = adapter.evaluate_action(&req_leak).await.unwrap_err();
-    let err_leak_str = format!("{err_leak} | {err_leak:?}");
-    assert!(!err_leak_str.contains(CANARY_HMAC_KEY));
-    assert!(!err_leak_str.contains(CANARY_BEARER_TOKEN));
+    let resp_leak = adapter.evaluate_action(&req_leak).await?;
+    let resp_leak_str = format!("{resp_leak:?}");
+    assert!(matches!(
+        resp_leak,
+        GuardEvaluationResponse::Deny {
+            ref reason_code,
+            ..
+        } if reason_code == "SENSITIVE_GUARD_REQUEST"
+    ));
+    assert!(!resp_leak_str.contains(CANARY_HMAC_KEY));
+    assert!(!resp_leak_str.contains(CANARY_BEARER_TOKEN));
 
     server.push_reply(ScriptedHttpReply::RawBytes(http_json_response(
         "500 Internal Server Error",
@@ -1084,8 +1335,8 @@ async fn t_f017_guard_adapter_redacts_secrets_in_debug_display_and_errors() -> T
     assert!(!health_str.contains(CANARY_BEARER_TOKEN));
     assert!(!health_str.contains(CANARY_HMAC_KEY));
 
-    // Également vérifier qu'un GuardEvaluateResponse Debug ne contient pas non plus de secrets d'auth.
-    let _ = GuardEvaluateResponse {
+    // Vérifier aussi que Debug d'une réponse wire ne contient jamais les secrets d'auth.
+    let wire_resp = GuardEvaluateResponse {
         schema_version: String::from(DEFAULT_CONTRACT_VERSION),
         request_id: String::from("r1"),
         decision: WireGuardDecision::Deny,
@@ -1094,8 +1345,209 @@ async fn t_f017_guard_adapter_redacts_secrets_in_debug_display_and_errors() -> T
         reason_code: String::from("DENY"),
         reason_message: String::from("blocked"),
         expires_at_ms: None,
+        constraints: Vec::new(),
         signature_sha256: None,
     };
+    let wire_resp_dbg = format!("{wire_resp:?}");
+    assert!(!wire_resp_dbg.contains(CANARY_BEARER_TOKEN));
+    assert!(!wire_resp_dbg.contains(CANARY_HMAC_KEY));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn t_f017_guard_adapter_guard_optional_cannot_bypass_sensitive_or_constrained_allow()
+-> TestResult {
+    let server = LoopbackGuardServer::start().await?;
+    let clock = Arc::new(ManualClock::new(1_767_225_600_000));
+    let ids = Arc::new(DeterministicIdGenerator::new(33_001));
+    let dir = local_test_dir("guard-optional-bypass")?;
+    let root = dir.path().to_path_buf();
+    let fence = LineageFence::new(
+        AuthorityGeneration::from_u128(33),
+        DaemonEpoch::INITIAL,
+        Fence::new(1),
+    );
+    let project_id = ProjectId::from_u128(333);
+    let authority = compute_effective_authority(
+        Some(project_id),
+        Revision::INITIAL,
+        Revision::new(1),
+        &[AuthorityLayer {
+            layer_name: String::from("project"),
+            allowed_effects: Some(BTreeSet::from([EffectsClass::LocalWrite])),
+            denied_effects: BTreeSet::new(),
+            allowed_verbs: None,
+            denied_verbs: BTreeSet::new(),
+            allowed_roots: Some(vec![root.clone()]),
+            allowed_network_hosts: None,
+            allowed_secret_refs: Some(BTreeSet::new()),
+            model_policy: ModelPolicy::Forbidden,
+            data_locality: DataLocality::LocalOnly,
+            isolation_mode: IsolationMode::Standard,
+            require_action_isolation: false,
+            max_scope_kind: ScopeKind::Project,
+            allow_delegation: false,
+            allow_cross_repository: false,
+        }],
+    );
+
+    let spy = Arc::new(BrokerExecutionSpy::new());
+    let fallback = Arc::new(LocalAuthorityFallbackPolicy::with_authorized_refs([
+        "policy.local.fallback.v1",
+    ]));
+    let broker = ActionBroker::new_for_test_memory(
+        clock.clone(),
+        clock.clone(),
+        Arc::new(ManualClockTimer::new(clock.as_ref().clone())),
+        ids.clone(),
+        Arc::new(TestIsolationProbe::standard_available()),
+        spy.clone(),
+        fallback,
+        BrokerConfig::for_test(fence),
+    );
+
+    let adapter = Arc::new(
+        HttpGuardAdapter::new(
+            GuardAdapterConfig::builder(server.base_url())
+                .allow_loopback_http(true)
+                .timeout(Duration::from_secs(2))
+                .bearer_token(SecretString::from(CANARY_BEARER_TOKEN.to_owned()))
+                .hmac_key(SecretString::from(CANARY_HMAC_KEY.to_owned()))
+                .build()?,
+        )?
+        .with_clock(clock.clone())
+        .with_id_generator(Arc::new(DeterministicIdGenerator::new(44_000))),
+    );
+
+    // configure_guard consomme le 1er request_id pour check_health.
+    server.push_json(&sign_raw_health_payload(
+        DEFAULT_CONTRACT_VERSION,
+        WireHealthStatus::Healthy,
+        DEFAULT_CONTRACT_VERSION,
+        "9",
+        1_767_225_600_000,
+        CANARY_HMAC_KEY.as_bytes(),
+    ));
+    let admin = CallerIdentity::admin(ActorId::new("uid:501")?);
+    let _snap = broker
+        .configure_guard(
+            &admin,
+            ConfigureGuardCommand {
+                endpoint: Some(format!("https://127.0.0.1:{}", server.addr.port())),
+                guard_mode: Some(GuardMode::GuardOptional {
+                    fallback_policy_ref: String::from("policy.local.fallback.v1"),
+                }),
+                ..ConfigureGuardCommand::default()
+            },
+            Some(adapter),
+        )
+        .await?;
+
+    let requests_after_configure = server.request_count();
+    assert_eq!(requests_after_configure, 1);
+
+    // 1. E1 : une requête porteuse d'un secret sous GuardOptional DOIT être refusée GuardDenied
+    //    (JAMAIS de repli fallback_policy_ref, zéro appel réseau).
+    let sensitive_intent = ActionIntent {
+        action_id: ids.new_action_id(),
+        subject: ActionSubject::new_replay(
+            ActorId::new("replay")?,
+            String::from("run:e1"),
+            ReplayWorkerId::from_u128(1),
+        )?,
+        project_id: Some(project_id),
+        verb: String::from("Bearer secret-jwt-leak"),
+        resource_refs: vec![NormalizedResourceRef::Path(root.join("e1.txt"))],
+        payload_digest: ActionIntent::compute_payload_digest(&serde_json::json!({"e1": 1}))?,
+        reconcile_strategy: ReconcileStrategy::LocalCompareAndSet,
+        effects_class: EffectsClass::LocalWrite,
+        scope_revision: Revision::new(1),
+        policy_revision: Revision::INITIAL,
+        lineage_fence: fence,
+        action_deadline: TimestampMs::new(clock.utc_ms() + 60_000),
+        isolation_requirements: IsolationRequirements::from_authority(&authority),
+        secret_refs: Vec::new(),
+        provenance: ActionProvenance::EngineInternal,
+    };
+    let sensitive_id = sensitive_intent.action_id;
+    let err_e1 = broker
+        .authorize_action(sensitive_intent, &authority)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err_e1,
+        ActionBrokerError::GuardDenied { ref reason_code, .. } if reason_code == "SENSITIVE_GUARD_REQUEST"
+    ));
+    assert_eq!(
+        broker.action_state(sensitive_id),
+        Some(ActionState::Denied),
+        "GuardOptional ne doit jamais contourner un rejet de secret"
+    );
+    assert_eq!(
+        server.request_count(),
+        requests_after_configure,
+        "zéro appel réseau pour la requête porteuse de secret"
+    );
+
+    // 2. E3 : un Allow contraint sous profil NoneAccepted et mode GuardOptional DOIT être refusé
+    //    GuardObligationUnsatisfied (JAMAIS autorisé et JAMAIS replié).
+    let broker_id_cursor = DeterministicIdGenerator::new(44_000);
+    let _health_rid = broker_id_cursor.new_uuid();
+    let eval_rid = broker_id_cursor.new_uuid().to_string();
+    server.push_json(&sign_raw_evaluate_payload(
+        DEFAULT_CONTRACT_VERSION,
+        &eval_rid,
+        WireGuardDecision::Allow,
+        "eval-e3-constrained",
+        "9",
+        "ALLOW_WITH_OBLIGATION",
+        "contrainte imposée",
+        Some(1_767_225_660_000),
+        vec![GuardConstraint {
+            constraint_id: String::from("c-strict-1"),
+            kind: String::from("strict_fs"),
+            parameters: BTreeMap::new(),
+            contradiction_group: None,
+            continuous: false,
+        }],
+        CANARY_HMAC_KEY.as_bytes(),
+    ));
+    let constrained_intent = ActionIntent {
+        action_id: ids.new_action_id(),
+        subject: ActionSubject::new_replay(
+            ActorId::new("replay")?,
+            String::from("run:e3"),
+            ReplayWorkerId::from_u128(2),
+        )?,
+        project_id: Some(project_id),
+        verb: String::from("fs.write"),
+        resource_refs: vec![NormalizedResourceRef::Path(root.join("e3.txt"))],
+        payload_digest: ActionIntent::compute_payload_digest(&serde_json::json!({"e3": 1}))?,
+        reconcile_strategy: ReconcileStrategy::LocalCompareAndSet,
+        effects_class: EffectsClass::LocalWrite,
+        scope_revision: Revision::new(1),
+        policy_revision: Revision::INITIAL,
+        lineage_fence: fence,
+        action_deadline: TimestampMs::new(clock.utc_ms() + 60_000),
+        isolation_requirements: IsolationRequirements::from_authority(&authority),
+        secret_refs: Vec::new(),
+        provenance: ActionProvenance::EngineInternal,
+    };
+    let constrained_id = constrained_intent.action_id;
+    let err_e3 = broker
+        .authorize_action(constrained_intent, &authority)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err_e3,
+        ActionBrokerError::GuardObligationUnsatisfied { .. }
+    ));
+    assert_eq!(
+        broker.action_state(constrained_id),
+        Some(ActionState::Denied)
+    );
+    spy.assert_zero_dispatches();
 
     Ok(())
 }

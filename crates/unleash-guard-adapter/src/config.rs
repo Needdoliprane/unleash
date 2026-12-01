@@ -27,6 +27,9 @@ pub const MAX_ALLOWED_RESPONSE_BYTES: usize = 1024 * 1024;
 /// Plafond maximal autorisé pour le délai d'appel HTTP AI-Guard (60 s).
 pub const MAX_ALLOWED_TIMEOUT_MS: u64 = 60_000;
 
+/// Longueur minimale exigée pour une clé HMAC-SHA256 (16 octets / 128 bits).
+pub const MIN_HMAC_KEY_BYTES: usize = 16;
+
 /// Configuration validée et immuable de [`crate::HttpGuardAdapter`].
 ///
 /// Les secrets (`bearer_token` et `hmac_key`) sont encapsulés avec zéroïsation automatique
@@ -306,10 +309,12 @@ impl GuardAdapterConfig {
         }
 
         if let Some(key) = &self.hmac_key
-            && key.is_empty()
+            && key.len() < MIN_HMAC_KEY_BYTES
         {
             return Err(GuardAdapterError::InvalidConfig {
-                reason: String::from("hmac_key ne peut pas être vide"),
+                reason: format!(
+                    "hmac_key trop courte (minimum {MIN_HMAC_KEY_BYTES} octets requis)"
+                ),
             });
         }
 
@@ -408,7 +413,7 @@ impl GuardAdapterConfig {
         self.validate()?;
         reqwest::Client::builder()
             .tls_backend_rustls()
-            .https_only(!self.allow_loopback_http)
+            .https_only(self.endpoint.scheme() == "https")
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
@@ -538,7 +543,7 @@ mod tests {
     }
 
     #[test]
-    fn config_rejects_empty_and_control_secrets_and_redacts_debug() {
+    fn config_rejects_short_hmac_keys_and_redacts_debug() {
         let empty_tok = GuardAdapterConfig::builder("https://guard.internal")
             .bearer_token(SecretString::from("   ".to_owned()))
             .build();
@@ -549,10 +554,15 @@ mod tests {
             .build();
         assert!(newline_tok.is_err());
 
-        let empty_hmac = GuardAdapterConfig::builder("https://guard.internal")
-            .hmac_key_bytes(Vec::new())
-            .build();
-        assert!(empty_hmac.is_err());
+        for short in [vec![], vec![0x42], vec![0x42; 15]] {
+            let res = GuardAdapterConfig::builder("https://guard.internal")
+                .hmac_key_bytes(short)
+                .build();
+            assert!(
+                matches!(res, Err(GuardAdapterError::InvalidConfig { .. })),
+                "clé HMAC < 16 octets doit être refusée"
+            );
+        }
 
         let cfg = GuardAdapterConfig::builder("https://guard.internal")
             .bearer_token(SecretString::from("unit-secret-bearer".to_owned()))
