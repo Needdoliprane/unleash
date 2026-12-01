@@ -24,8 +24,9 @@ unleash-update.workspace = true
 unleash-protocol.workspace = true
 unleash-domain.workspace = true
 unleash-platform.workspace = true
-# `tokio::process` attend le daemon éphémère de `unleash dev seed` (ADR-23) et
-# `tokio::io-std` sert `unleash op` (F015) ; aucune autre dépendance nouvelle.
+# `tokio::process` attend le daemon éphémère de `unleash dev seed` (ADR-23) et exécute la
+# vérification post-swap de `unleash update apply` ; `tokio::io-std` sert `unleash op` (F015) ;
+# `unleash-update`, `reqwest`, `semver`, `hex`, `serde` et `tempfile` portent `unleash update` (ADR-14, Q-16).
 tokio = { workspace = true, features = ["io-std", "process"] }
 clap.workspace = true
 hex.workspace = true

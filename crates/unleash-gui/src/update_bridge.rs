@@ -1,22 +1,31 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Pont hôte desktop de vérification et d'application signées des mises à jour (`REQ-DIST-003`).
+//! Pont hôte desktop de vérification et d'application signées des mises à jour
+//! (`ADR-14`, `Q-16`, `EXT-DIST`, `REQ-UI-014`).
 //!
-//! Délègue 100 % de la vérification Ed25519 (RFC 8785), de la politique `SemVer`/canal/plateforme,
-//! du téléchargement borné sans redirection avec contrôle SHA-256 en streaming et de l'échange
-//! atomique avec retour arrière à la crate `unleash-update`. Aucune logique métier dans le renderer.
+//! Tous les paramètres critiques de distribution (`manifest_url`, clés Ed25519 de confiance,
+//! chemin cible `target_bin`, version courante, plateforme, politique loopback) sont épinglés
+//! exclusivement dans l'hôte Rust via [`GuiUpdaterPolicy`] sur [`GuiAppState`]. La `WebView`
+//! ne fournit que des options non critiques (`channel`, `dry_run`, `expected_target_version`).
+//!
+//! Note : la factorisation du téléchargement de manifeste dans `unleash-update` (`S1`/`M6`) est
+//! volontairement différée hors périmètre Wave 4C pour rester strictement disjoint de
+//! `crates/unleash-update/`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use ts_rs::TS;
 use unleash_update::{
     DownloadConfig, ReleaseChannel, SignedReleaseManifest, TrustedPublicKey, UpdateError,
     UpdatePolicy, download_verified_artifact, enforce_update_policy, execute_signed_update,
-    validate_asset_url, verify_signed_manifest, verify_signed_manifest_for_policy,
+    inspect_orphan_rollbacks, validate_asset_url, verify_signed_manifest,
+    verify_signed_manifest_for_policy,
 };
 
 use crate::errors::GuiError;
+use crate::state::GuiAppState;
 
 /// Taille maximale autorisée pour le JSON d'un manifeste de release signé (256 Kio).
 pub const MAX_GUI_MANIFEST_BYTES: u64 = 256 * 1024;
@@ -27,33 +36,111 @@ pub const DEFAULT_GUI_MAX_ARTIFACT_BYTES: u64 = 256 * 1024 * 1024;
 /// Délai par défaut en millisecondes d'une requête de mise à jour.
 pub const DEFAULT_GUI_UPDATE_TIMEOUT_MS: u64 = 30_000;
 
-/// Requête fermée envoyée par la `WebView` à `gui_check_update`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Politique de mise à jour épinglée exclusivement côté hôte Rust (`ADR-14`, `Q-16`, `EXT-DIST`).
+///
+/// Aucun champ de cette politique n'est désérialisable ni modifiable depuis la `WebView`.
+#[derive(Debug, Clone)]
+pub struct GuiUpdaterPolicy {
+    /// URL HTTPS du manifeste de release signé épinglée par l'hôte.
+    pub manifest_url: String,
+    /// Trousseau de clés publiques Ed25519 de confiance épinglées par l'hôte.
+    pub trusted_keys: Vec<TrustedPublicKey>,
+    /// Chemin du binaire cible épinglé par l'hôte.
+    pub target_bin: PathBuf,
+    /// Version `SemVer` courante épinglée par l'hôte (défaut : version compilée).
+    pub current_version: semver::Version,
+    /// Triple plateforme cible épinglé par l'hôte (défaut : plateforme courante).
+    pub platform: String,
+    /// Autorise `http://` sur loopback uniquement (toujours `false` par défaut en production).
+    pub allow_insecure_loopback_http: bool,
+    /// Délai réseau maximal par requête.
+    pub timeout: Duration,
+}
+
+impl GuiUpdaterPolicy {
+    /// Construit une politique hôte stricte (HTTPS exclusif par défaut, version courante du crate).
+    ///
+    /// # Errors
+    /// Retourne [`GuiError::InvalidInput`] si `trusted_keys` est vide, si `manifest_url` est vide
+    /// ou si la version compilée n'est pas un `SemVer` valide.
+    pub fn new(
+        manifest_url: impl Into<String>,
+        trusted_keys: Vec<TrustedPublicKey>,
+        target_bin: impl Into<PathBuf>,
+    ) -> Result<Self, GuiError> {
+        let manifest_url = manifest_url.into();
+        if manifest_url.trim().is_empty() {
+            return Err(GuiError::InvalidInput {
+                detail: String::from("manifest_url hôte ne doit pas être vide"),
+            });
+        }
+        if trusted_keys.is_empty() {
+            return Err(GuiError::InvalidInput {
+                detail: String::from(
+                    "trusted_keys hôte doit contenir au moins une clé publique Ed25519",
+                ),
+            });
+        }
+        let current_version = semver::Version::parse(env!("CARGO_PKG_VERSION")).map_err(|err| {
+            GuiError::InvalidInput {
+                detail: format!("version compilée invalide : {err}"),
+            }
+        })?;
+        Ok(Self {
+            manifest_url,
+            trusted_keys,
+            target_bin: target_bin.into(),
+            current_version,
+            platform: current_platform_triple(),
+            allow_insecure_loopback_http: false,
+            timeout: Duration::from_millis(DEFAULT_GUI_UPDATE_TIMEOUT_MS),
+        })
+    }
+
+    /// Remplace la version `SemVer` courante épinglée par l'hôte.
+    #[must_use]
+    pub fn with_current_version(mut self, version: semver::Version) -> Self {
+        self.current_version = version;
+        self
+    }
+
+    /// Remplace le triple plateforme cible épinglé par l'hôte.
+    #[must_use]
+    pub fn with_platform(mut self, platform: impl Into<String>) -> Self {
+        self.platform = platform.into();
+        self
+    }
+
+    /// Active explicitement `http://` sur loopback uniquement (tests locaux).
+    #[must_use]
+    pub const fn with_loopback_http_for_tests(mut self, allow: bool) -> Self {
+        self.allow_insecure_loopback_http = allow;
+        self
+    }
+
+    /// Configure le délai réseau maximal de la politique hôte.
+    #[must_use]
+    pub const fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+}
+
+/// Requête fermée non critique envoyée par la `WebView` à `gui_check_update`.
+///
+/// Tous les paramètres critiques (`manifest_url`, clés Ed25519, version courante, cible) sont
+/// épinglés dans [`GuiUpdaterPolicy`] côté hôte Rust et rejetés par `deny_unknown_fields` s'ils
+/// proviennent de la `WebView`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(deny_unknown_fields)]
 pub struct GuiUpdateCheckRequest {
-    /// URL HTTPS du manifeste signé (`http://127.0.0.1:<port>/...` admis pour tests locaux).
-    pub manifest_url: String,
-    /// Clé publique Ed25519 de confiance encodée en hexadécimal (64 caractères).
-    pub public_key_hex: String,
-    /// Identifiant de clé attendu (`signature.key_id`), optionnel.
+    /// Canal de distribution souhaité (`"stable"` par défaut, ou `"beta"`).
     #[serde(default)]
-    pub key_id: Option<String>,
-    /// Canal autorisé (`stable` par défaut).
-    #[serde(default)]
-    pub channel: Option<ReleaseChannel>,
-    /// Version `SemVer` courante à comparer (défaut : version compilée de l'hôte).
-    #[serde(default)]
-    pub current_version: Option<String>,
-    /// Triple plateforme cible optionnel (défaut : plateforme courante).
-    #[serde(default)]
-    pub platform: Option<String>,
-    /// Délai réseau maximal en millisecondes (défaut : `30_000`).
-    #[serde(default)]
-    pub timeout_ms: Option<u64>,
+    pub channel: Option<String>,
 }
 
 /// Statut de disponibilité retourné par [`check_release_update`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum GuiUpdateCheckStatus {
     /// L'installation correspond déjà à la version signée du manifeste.
@@ -63,7 +150,7 @@ pub enum GuiUpdateCheckStatus {
 }
 
 /// Réponse fermée retournée par [`check_release_update`] et `gui_check_update`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(deny_unknown_fields)]
 pub struct GuiUpdateCheckResponse {
     /// Disponibilité observée (`up_to_date` ou `update_available`).
@@ -80,38 +167,25 @@ pub struct GuiUpdateCheckResponse {
     pub artifact_sha256: String,
 }
 
-/// Requête fermée envoyée par la `WebView` à `gui_apply_update`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Requête fermée non critique envoyée par la `WebView` à `gui_apply_update`.
+///
+/// Aucun chemin disque, clé publique, URL ni version courante n'est accepté depuis la `WebView`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(deny_unknown_fields)]
 pub struct GuiUpdateApplyRequest {
-    /// URL HTTPS du manifeste signé (`http://127.0.0.1:<port>/...` admis pour tests locaux).
-    pub manifest_url: String,
-    /// Clé publique Ed25519 de confiance encodée en hexadécimal (64 caractères).
-    pub public_key_hex: String,
-    /// Chemin du binaire cible à remplacer atomiquement.
-    pub target_bin: PathBuf,
-    /// Identifiant de clé attendu (`signature.key_id`), optionnel.
+    /// Canal de distribution souhaité (`"stable"` par défaut, ou `"beta"`).
     #[serde(default)]
-    pub key_id: Option<String>,
-    /// Canal autorisé (`stable` par défaut).
-    #[serde(default)]
-    pub channel: Option<ReleaseChannel>,
-    /// Version `SemVer` courante à comparer (défaut : version compilée de l'hôte).
-    #[serde(default)]
-    pub current_version: Option<String>,
-    /// Triple plateforme cible optionnel (défaut : plateforme courante).
-    #[serde(default)]
-    pub platform: Option<String>,
-    /// Si `true`, valide signature, téléchargement et SHA-256 sans muter `target_bin`.
+    pub channel: Option<String>,
+    /// Si `true`, valide signature, téléchargement et SHA-256 sans muter la cible hôte.
     #[serde(default)]
     pub dry_run: bool,
-    /// Délai réseau maximal en millisecondes (défaut : `30_000`).
+    /// Version cible `SemVer` optionnelle confirmée par l'utilisateur avant application.
     #[serde(default)]
-    pub timeout_ms: Option<u64>,
+    pub expected_target_version: Option<String>,
 }
 
 /// Statut d'exécution retourné par [`apply_release_update`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum GuiUpdateApplyStatus {
     /// Remplacement atomique effectué et vérifié.
@@ -121,7 +195,7 @@ pub enum GuiUpdateApplyStatus {
 }
 
 /// Réponse fermée retournée par [`apply_release_update`] et `gui_apply_update`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(deny_unknown_fields)]
 pub struct GuiUpdateApplyResponse {
     /// Statut d'exécution (`applied` ou `dry_run`).
@@ -136,8 +210,6 @@ pub struct GuiUpdateApplyResponse {
     pub artifact_url: String,
     /// Empreinte SHA-256 vérifiée de l'artefact.
     pub artifact_sha256: String,
-    /// Chemin du binaire cible.
-    pub target_bin: String,
     /// Indique si aucun fichier cible n'a été modifié (`dry_run`).
     pub dry_run: bool,
     /// Indique si la sauvegarde de rollback a été nettoyée après confirmation.
@@ -158,73 +230,44 @@ pub fn current_platform_triple() -> String {
     }
 }
 
-fn parse_public_key_hex(raw: &str) -> Result<[u8; 32], GuiError> {
-    if raw.len() != 64 || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(GuiError::InvalidInput {
-            detail: String::from(
-                "public_key_hex doit contenir exactement 64 chiffres hexadécimaux (32 octets Ed25519)",
-            ),
-        });
+fn parse_channel(raw: Option<&str>) -> Result<ReleaseChannel, GuiError> {
+    match raw {
+        None | Some("stable") => Ok(ReleaseChannel::Stable),
+        Some("beta") => Ok(ReleaseChannel::Beta),
+        Some(other) => Err(GuiError::InvalidInput {
+            detail: format!("canal de mise à jour invalide '{other}' (attendu : stable ou beta)"),
+        }),
     }
-    let decoded = hex::decode(raw).map_err(|err| GuiError::InvalidInput {
-        detail: format!("public_key_hex invalide : {err}"),
-    })?;
-    decoded.try_into().map_err(|_| GuiError::InvalidInput {
-        detail: String::from("public_key_hex doit décoder exactement 32 octets"),
-    })
 }
 
-fn parse_current_version(raw: Option<&str>) -> Result<semver::Version, GuiError> {
-    let source = raw.unwrap_or(env!("CARGO_PKG_VERSION"));
-    semver::Version::parse(source).map_err(|err| GuiError::InvalidInput {
-        detail: format!("current_version '{source}' n'est pas un SemVer valide : {err}"),
-    })
-}
-
-fn resolve_platform(explicit: Option<&str>) -> Result<String, GuiError> {
-    match explicit {
+fn parse_expected_target_version(raw: Option<&str>) -> Result<Option<semver::Version>, GuiError> {
+    match raw {
+        None => Ok(None),
         Some(value) => {
-            let trimmed = value.trim();
-            if trimmed.is_empty() || trimmed != value {
-                return Err(GuiError::InvalidInput {
-                    detail: String::from("platform ne doit pas être vide ni entouré d'espaces"),
-                });
-            }
-            Ok(trimmed.to_owned())
+            semver::Version::parse(value)
+                .map(Some)
+                .map_err(|err| GuiError::InvalidInput {
+                    detail: format!("expected_target_version '{value}' invalide : {err}"),
+                })
         }
-        None => Ok(current_platform_triple()),
     }
-}
-
-fn resolve_timeout(timeout_ms: Option<u64>) -> Duration {
-    let ms = timeout_ms
-        .unwrap_or(DEFAULT_GUI_UPDATE_TIMEOUT_MS)
-        .clamp(100, 300_000);
-    Duration::from_millis(ms)
-}
-
-fn build_trusted_key(
-    explicit_key_id: Option<&str>,
-    signed: &SignedReleaseManifest,
-    pub_bytes: [u8; 32],
-) -> Result<TrustedPublicKey, GuiError> {
-    let key_id = explicit_key_id.unwrap_or(&signed.signature.key_id);
-    TrustedPublicKey::from_bytes(key_id, pub_bytes).map_err(GuiError::Update)
 }
 
 async fn fetch_signed_manifest(
-    manifest_url: &str,
-    timeout: Duration,
-) -> Result<(SignedReleaseManifest, bool), GuiError> {
-    let parsed_url = validate_asset_url(manifest_url, true)?;
-    let allow_loopback_http = parsed_url.scheme() == "http";
+    policy: &GuiUpdaterPolicy,
+) -> Result<SignedReleaseManifest, GuiError> {
+    let parsed_url = validate_asset_url(&policy.manifest_url, policy.allow_insecure_loopback_http)?;
+    let https_only = parsed_url.scheme() == "https";
+    let timeout = policy
+        .timeout
+        .clamp(Duration::from_millis(100), Duration::from_secs(300));
     let connect_timeout = timeout
         .min(Duration::from_secs(5))
         .max(Duration::from_millis(100));
 
     let client = reqwest::Client::builder()
         .tls_backend_rustls()
-        .https_only(!allow_loopback_http)
+        .https_only(https_only)
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
@@ -282,10 +325,15 @@ async fn fetch_signed_manifest(
         )))
     })?;
     let signed = SignedReleaseManifest::parse_strict_json(raw)?;
-    Ok((signed, allow_loopback_http))
+    Ok(signed)
 }
 
-fn inspect_target_bin(target_path: &Path) -> Result<PathBuf, UpdateError> {
+struct TargetInspection {
+    parent: PathBuf,
+    was_executable: bool,
+}
+
+fn inspect_target_bin(target_path: &Path) -> Result<TargetInspection, UpdateError> {
     let parent = target_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -312,10 +360,56 @@ fn inspect_target_bin(target_path: &Path) -> Result<PathBuf, UpdateError> {
             target_path.display()
         )));
     }
-    Ok(parent.to_path_buf())
+    let orphans = inspect_orphan_rollbacks(target_path)?;
+    if !orphans.is_empty() {
+        return Err(UpdateError::OrphanRollbackPresent {
+            backup_paths: orphans,
+        });
+    }
+    #[cfg(unix)]
+    let was_executable = {
+        use std::os::unix::fs::PermissionsExt as _;
+        (meta.permissions().mode() & 0o111) != 0
+    };
+    #[cfg(not(unix))]
+    let was_executable = false;
+
+    Ok(TargetInspection {
+        parent: parent.to_path_buf(),
+        was_executable,
+    })
 }
 
-/// Vérifie la signature Ed25519 et la politique de mise à jour via `unleash-update` sans rien écrire.
+fn verify_installed_binary_post_swap(
+    installed_path: &Path,
+    require_executable: bool,
+) -> Result<(), String> {
+    let meta = fs::symlink_metadata(installed_path)
+        .map_err(|err| format!("stat post-échange impossible : {err}"))?;
+    if !meta.file_type().is_file() {
+        return Err(String::from(
+            "la cible post-échange n'est pas un fichier régulier",
+        ));
+    }
+    if meta.len() == 0 {
+        return Err(String::from("la cible post-échange est vide"));
+    }
+    #[cfg(unix)]
+    if require_executable {
+        use std::os::unix::fs::PermissionsExt as _;
+        if (meta.permissions().mode() & 0o111) == 0 {
+            return Err(String::from(
+                "les bits exécutables n'ont pas été préservés après échange",
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = require_executable;
+    Ok(())
+}
+
+/// Vérifie la signature Ed25519 et la politique de mise à jour via `unleash-update` selon la
+/// [`GuiUpdaterPolicy`] épinglée côté hôte, sans rien écrire sur disque.
 ///
 /// # Errors
 /// Retourne [`GuiError::InvalidInput`] ou [`GuiError::Update`] en cas de paramètre invalide,
@@ -324,22 +418,23 @@ fn inspect_target_bin(target_path: &Path) -> Result<PathBuf, UpdateError> {
 /// # Cancellation safety
 /// Lecture réseau pure sans effet durable sur disque.
 pub async fn check_release_update(
+    host_policy: &GuiUpdaterPolicy,
     request: &GuiUpdateCheckRequest,
 ) -> Result<GuiUpdateCheckResponse, GuiError> {
-    let pub_bytes = parse_public_key_hex(&request.public_key_hex)?;
-    let current_version = parse_current_version(request.current_version.as_deref())?;
-    let platform = resolve_platform(request.platform.as_deref())?;
-    let timeout = resolve_timeout(request.timeout_ms);
-    let channel = request.channel.unwrap_or(ReleaseChannel::Stable);
+    let channel = parse_channel(request.channel.as_deref())?;
+    let signed = fetch_signed_manifest(host_policy).await?;
 
-    let (signed, allow_loopback_http) =
-        fetch_signed_manifest(&request.manifest_url, timeout).await?;
-    let trusted_key = build_trusted_key(request.key_id.as_deref(), &signed, pub_bytes)?;
+    verify_signed_manifest(&signed, &host_policy.trusted_keys)?;
+    let _ = validate_asset_url(
+        &signed.manifest.asset_url,
+        host_policy.allow_insecure_loopback_http,
+    )?;
 
-    verify_signed_manifest(&signed, &[trusted_key])?;
-    let _ = validate_asset_url(&signed.manifest.asset_url, allow_loopback_http)?;
-
-    let policy = UpdatePolicy::new(current_version.clone(), platform, channel);
+    let policy = UpdatePolicy::new(
+        host_policy.current_version.clone(),
+        host_policy.platform.clone(),
+        channel,
+    );
     let status = match enforce_update_policy(&signed.manifest, &policy) {
         Ok(()) => GuiUpdateCheckStatus::UpdateAvailable,
         Err(UpdateError::SameVersionRejected { .. }) => GuiUpdateCheckStatus::UpToDate,
@@ -348,7 +443,7 @@ pub async fn check_release_update(
 
     Ok(GuiUpdateCheckResponse {
         status,
-        current_version: current_version.to_string(),
+        current_version: host_policy.current_version.to_string(),
         target_version: signed.manifest.version.to_string(),
         key_id: signed.signature.key_id,
         artifact_url: signed.manifest.asset_url,
@@ -356,8 +451,62 @@ pub async fn check_release_update(
     })
 }
 
+async fn run_dry_run_download(
+    host_policy: &GuiUpdaterPolicy,
+    signed: &SignedReleaseManifest,
+    connect_timeout: Duration,
+    timeout: Duration,
+) -> Result<GuiUpdateApplyResponse, GuiError> {
+    let staging_tempdir = tokio::task::spawn_blocking(tempfile::tempdir)
+        .await
+        .map_err(|err| {
+            GuiError::Update(UpdateError::Transport(format!(
+                "tâche de staging dry-run interrompue : {err}"
+            )))
+        })?
+        .map_err(|source| {
+            GuiError::Update(UpdateError::Io {
+                operation: "create_gui_dry_run_staging",
+                source,
+            })
+        })?;
+    let mut config = DownloadConfig::new(staging_tempdir.path(), DEFAULT_GUI_MAX_ARTIFACT_BYTES)
+        .with_loopback_http_for_tests(host_policy.allow_insecure_loopback_http);
+    config.connect_timeout = connect_timeout;
+    config.request_timeout = timeout;
+
+    let staged_res = download_verified_artifact(&signed.manifest, &config).await;
+    let verified_sha256 = match staged_res {
+        Ok(staged) => {
+            let sha = staged.sha256().to_owned();
+            let _ = tokio::task::spawn_blocking(move || {
+                drop(staged);
+                drop(staging_tempdir);
+            })
+            .await;
+            sha
+        }
+        Err(err) => {
+            let _ = tokio::task::spawn_blocking(move || drop(staging_tempdir)).await;
+            return Err(GuiError::Update(err));
+        }
+    };
+
+    Ok(GuiUpdateApplyResponse {
+        status: GuiUpdateApplyStatus::DryRun,
+        current_version: host_policy.current_version.to_string(),
+        target_version: signed.manifest.version.to_string(),
+        key_id: signed.signature.key_id.clone(),
+        artifact_url: signed.manifest.asset_url.clone(),
+        artifact_sha256: verified_sha256,
+        dry_run: true,
+        backup_cleaned: false,
+    })
+}
+
 /// Vérifie, télécharge en flux borné sans redirection et applique atomiquement une mise à jour
-/// signée via `unleash-update` (ou s'arrête avant écriture si `dry_run == true`).
+/// signée via `unleash-update` selon la [`GuiUpdaterPolicy`] épinglée côté hôte (ou s'arrête
+/// avant écriture si `dry_run == true`).
 ///
 /// # Errors
 /// Retourne [`GuiError::InvalidInput`] ou [`GuiError::Update`] sans modifier la cible avant
@@ -365,18 +514,17 @@ pub async fn check_release_update(
 ///
 /// # Cancellation safety
 /// Annuler le `Future` avant l'échange atomique supprime le fichier de staging temporaire et laisse
-/// `target_bin` intact.
+/// la cible hôte intacte.
 pub async fn apply_release_update(
+    host_policy: &GuiUpdaterPolicy,
     request: &GuiUpdateApplyRequest,
 ) -> Result<GuiUpdateApplyResponse, GuiError> {
-    let pub_bytes = parse_public_key_hex(&request.public_key_hex)?;
-    let current_version = parse_current_version(request.current_version.as_deref())?;
-    let platform = resolve_platform(request.platform.as_deref())?;
-    let timeout = resolve_timeout(request.timeout_ms);
-    let channel = request.channel.unwrap_or(ReleaseChannel::Stable);
+    let channel = parse_channel(request.channel.as_deref())?;
+    let expected_version =
+        parse_expected_target_version(request.expected_target_version.as_deref())?;
 
-    let target_for_check = request.target_bin.clone();
-    let target_parent = tokio::task::spawn_blocking(move || inspect_target_bin(&target_for_check))
+    let target_for_check = host_policy.target_bin.clone();
+    let inspection = tokio::task::spawn_blocking(move || inspect_target_bin(&target_for_check))
         .await
         .map_err(|err| {
             GuiError::Update(UpdateError::Transport(format!(
@@ -384,101 +532,92 @@ pub async fn apply_release_update(
             )))
         })??;
 
-    let (signed, allow_loopback_http) =
-        fetch_signed_manifest(&request.manifest_url, timeout).await?;
-    let trusted_key = build_trusted_key(request.key_id.as_deref(), &signed, pub_bytes)?;
-    let policy = UpdatePolicy::new(current_version.clone(), platform, channel);
+    let signed = fetch_signed_manifest(host_policy).await?;
+    let policy = UpdatePolicy::new(
+        host_policy.current_version.clone(),
+        host_policy.platform.clone(),
+        channel,
+    );
+    verify_signed_manifest_for_policy(&signed, &host_policy.trusted_keys, &policy)?;
 
-    verify_signed_manifest_for_policy(&signed, std::slice::from_ref(&trusted_key), &policy)?;
+    if let Some(expected) = expected_version
+        && signed.manifest.version != expected
+    {
+        return Err(GuiError::InvalidInput {
+            detail: format!(
+                "version cible inattendue : attendu {expected}, reçu {}",
+                signed.manifest.version
+            ),
+        });
+    }
 
+    let timeout = host_policy
+        .timeout
+        .clamp(Duration::from_millis(100), Duration::from_secs(300));
     let connect_timeout = timeout
         .min(Duration::from_secs(5))
         .max(Duration::from_millis(100));
 
     if request.dry_run {
-        let staging_tempdir = tokio::task::spawn_blocking(tempfile::tempdir)
-            .await
-            .map_err(|err| {
-                GuiError::Update(UpdateError::Transport(format!(
-                    "tâche de staging dry-run interrompue : {err}"
-                )))
-            })?
-            .map_err(|source| {
-                GuiError::Update(UpdateError::Io {
-                    operation: "create_gui_dry_run_staging",
-                    source,
-                })
-            })?;
-        let mut config =
-            DownloadConfig::new(staging_tempdir.path(), DEFAULT_GUI_MAX_ARTIFACT_BYTES)
-                .with_loopback_http_for_tests(allow_loopback_http);
-        config.connect_timeout = connect_timeout;
-        config.request_timeout = timeout;
-
-        let staged = download_verified_artifact(&signed.manifest, &config).await?;
-        let verified_sha256 = staged.sha256().to_owned();
-        drop(staged);
-        drop(staging_tempdir);
-
-        return Ok(GuiUpdateApplyResponse {
-            status: GuiUpdateApplyStatus::DryRun,
-            current_version: current_version.to_string(),
-            target_version: signed.manifest.version.to_string(),
-            key_id: signed.signature.key_id,
-            artifact_url: signed.manifest.asset_url,
-            artifact_sha256: verified_sha256,
-            target_bin: request.target_bin.display().to_string(),
-            dry_run: true,
-            backup_cleaned: false,
-        });
+        return run_dry_run_download(host_policy, &signed, connect_timeout, timeout).await;
     }
 
-    let mut config = DownloadConfig::new(target_parent, DEFAULT_GUI_MAX_ARTIFACT_BYTES)
-        .with_loopback_http_for_tests(allow_loopback_http);
+    let mut config = DownloadConfig::new(inspection.parent, DEFAULT_GUI_MAX_ARTIFACT_BYTES)
+        .with_loopback_http_for_tests(host_policy.allow_insecure_loopback_http);
     config.connect_timeout = connect_timeout;
     config.request_timeout = timeout;
 
+    let require_exec = inspection.was_executable;
     let receipt = execute_signed_update(
         &signed,
-        &[trusted_key],
+        &host_policy.trusted_keys,
         &policy,
         &config,
-        &request.target_bin,
-        |_installed_path| Ok(()),
+        &host_policy.target_bin,
+        move |installed_path| verify_installed_binary_post_swap(installed_path, require_exec),
     )
     .await?;
 
     Ok(GuiUpdateApplyResponse {
         status: GuiUpdateApplyStatus::Applied,
-        current_version: current_version.to_string(),
+        current_version: host_policy.current_version.to_string(),
         target_version: signed.manifest.version.to_string(),
         key_id: signed.signature.key_id,
         artifact_url: signed.manifest.asset_url,
         artifact_sha256: receipt.installed_sha256,
-        target_bin: receipt.target_path.display().to_string(),
         dry_run: false,
         backup_cleaned: receipt.backup_cleaned,
     })
 }
 
-/// Commande Tauri `gui_check_update` : vérifie un manifeste signé via `unleash-update`.
+/// Commande Tauri `gui_check_update` : vérifie un manifeste signé selon la politique épinglée
+/// dans [`GuiAppState`] (échoue *fail-closed* si aucune politique hôte n'est configurée).
 ///
 /// # Errors
-/// Propage [`check_release_update`].
+/// Retourne [`GuiError::UpdaterNotConfigured`] ou propage [`check_release_update`].
 #[tauri::command]
 pub async fn gui_check_update(
+    state: tauri::State<'_, GuiAppState>,
     input: GuiUpdateCheckRequest,
 ) -> Result<GuiUpdateCheckResponse, GuiError> {
-    check_release_update(&input).await
+    let policy = state
+        .updater_policy()
+        .ok_or(GuiError::UpdaterNotConfigured)?;
+    check_release_update(policy, &input).await
 }
 
-/// Commande Tauri `gui_apply_update` : vérifie, télécharge et applique une mise à jour signée.
+/// Commande Tauri `gui_apply_update` : vérifie, télécharge et applique une mise à jour signée
+/// selon la politique épinglée dans [`GuiAppState`] (échoue *fail-closed* sans politique hôte).
 ///
 /// # Errors
-/// Propage [`apply_release_update`].
+/// Retourne [`GuiError::UpdaterNotConfigured`] ou propage [`apply_release_update`].
 #[tauri::command]
 pub async fn gui_apply_update(
+    state: tauri::State<'_, GuiAppState>,
     input: GuiUpdateApplyRequest,
 ) -> Result<GuiUpdateApplyResponse, GuiError> {
-    apply_release_update(&input).await
+    let policy = state
+        .updater_policy()
+        .ok_or(GuiError::UpdaterNotConfigured)?;
+    apply_release_update(policy, &input).await
 }

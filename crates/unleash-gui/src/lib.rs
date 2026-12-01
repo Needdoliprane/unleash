@@ -39,7 +39,8 @@ pub use registry::{
     exposed_gui_parity_groups, tauri_command_name, validate_exposed_operation,
 };
 pub use secret_bridge::{
-    MAX_NATIVE_SECRET_BYTES, NativeSecretImportOutcome, NativeSecretImportSpec,
+    MAX_NATIVE_SECRET_BYTES, MAX_SECRET_IDENTIFIER_BYTES, MAX_SECRET_PROMPT_LABEL_BYTES,
+    MAX_SECRET_PURPOSE_BYTES, NativeSecretImportOutcome, NativeSecretImportSpec,
     NativeSecretImportState, NativeSecretReadResult, NativeSecretReader,
     PlatformSecretPromptReader, complete_native_secret_import,
     complete_native_secret_import_with_sink, gui_complete_native_secret_import,
@@ -48,8 +49,8 @@ pub use state::{GuiAppState, GuiStreamNotification};
 pub use update_bridge::{
     DEFAULT_GUI_MAX_ARTIFACT_BYTES, DEFAULT_GUI_UPDATE_TIMEOUT_MS, GuiUpdateApplyRequest,
     GuiUpdateApplyResponse, GuiUpdateApplyStatus, GuiUpdateCheckRequest, GuiUpdateCheckResponse,
-    GuiUpdateCheckStatus, MAX_GUI_MANIFEST_BYTES, apply_release_update, check_release_update,
-    current_platform_triple, gui_apply_update, gui_check_update,
+    GuiUpdateCheckStatus, GuiUpdaterPolicy, MAX_GUI_MANIFEST_BYTES, apply_release_update,
+    check_release_update, current_platform_triple, gui_apply_update, gui_check_update,
 };
 
 use unleash_client::ClientConfig;

@@ -6,6 +6,7 @@ use thiserror::Error;
 use ts_rs::TS;
 use unleash_client::ClientError;
 use unleash_protocol::{ErrorCode, ReasonCode, RetryClass};
+use unleash_update::UpdateError;
 
 /// Erreur de la façade Tauri exposée au renderer sous forme structurée, sans jamais
 /// divulguer de secret, de chemin socket interne ni de trace système sensible.
@@ -37,11 +38,15 @@ pub enum GuiError {
     #[error("Erreur hôte Tauri : {0}")]
     Tauri(String),
 
-    /// Erreur du pipeline de mise à jour signée (`unleash-update`, `REQ-DIST-003`).
-    #[error("Erreur de mise à jour : {0}")]
-    Update(#[from] unleash_update::UpdateError),
+    /// Aucune politique de distribution de mise à jour n'est épinglée sur l'hôte (`EXT-DIST`).
+    #[error("Aucune politique de mise à jour de release configurée sur l'hôte (EXT-DIST)")]
+    UpdaterNotConfigured,
 
-    /// Erreur de capture native de secret (`REQ-SEC-003`), garantie sans aucun octet secret.
+    /// Erreur du pipeline de mise à jour signée (`unleash-update`, `ADR-14`, `Q-16`).
+    #[error("Erreur de mise à jour : {0}")]
+    Update(#[from] UpdateError),
+
+    /// Erreur de capture ou de persistance coffre de secret (`REQ-SEC-003`), garantie sans octet secret.
     #[error("Erreur d'import natif de secret : {detail}")]
     SecretImport {
         /// Description bornée et non secrète du motif d'échec.
@@ -61,6 +66,53 @@ pub struct GuiErrorPayload {
     pub retry_class: RetryClass,
     /// Message borné sans secret ni chemin système sensible.
     pub message: String,
+}
+
+fn map_update_error(update_err: &UpdateError) -> (ErrorCode, RetryClass) {
+    match update_err {
+        UpdateError::InvalidPublicKey(_)
+        | UpdateError::InvalidDownloadConfig(_)
+        | UpdateError::InvalidTargetPath(_)
+        | UpdateError::InsecureUrlRejected(_)
+        | UpdateError::HttpStatus { status: 400 } => {
+            (ErrorCode::InvalidArgument, RetryClass::Never)
+        }
+        UpdateError::HttpStatus { status: 401 | 403 } => {
+            (ErrorCode::CapabilityDenied, RetryClass::Never)
+        }
+        UpdateError::HttpStatus { status: 404 } | UpdateError::TargetNotFound(_) => {
+            (ErrorCode::NotFoundOrHidden, RetryClass::Never)
+        }
+        UpdateError::HttpStatus { status: 429 } => {
+            (ErrorCode::RateLimited, RetryClass::AfterBackoff)
+        }
+        UpdateError::HttpStatus { status: 500..=599 }
+        | UpdateError::Transport(_)
+        | UpdateError::Io { .. } => (ErrorCode::InternalFailure, RetryClass::AfterBackoff),
+        UpdateError::SameVersionRejected { .. } | UpdateError::OrphanRollbackPresent { .. } => {
+            (ErrorCode::RevisionConflict, RetryClass::AfterHumanDecision)
+        }
+        UpdateError::PostSwapRollbackFailed { .. } => {
+            (ErrorCode::OutcomeUnknown, RetryClass::AfterReconciliation)
+        }
+        UpdateError::InvalidManifest(_)
+        | UpdateError::CanonicalizationFailed(_)
+        | UpdateError::UnknownKeyId { .. }
+        | UpdateError::InvalidSignatureEncoding(_)
+        | UpdateError::InvalidSignature
+        | UpdateError::DowngradeRejected { .. }
+        | UpdateError::PrereleaseRejectedOnStable { .. }
+        | UpdateError::ChannelMismatch { .. }
+        | UpdateError::BelowMinCompatibleVersion { .. }
+        | UpdateError::PlatformMismatch { .. }
+        | UpdateError::HttpStatus { .. }
+        | UpdateError::DownloadTooLarge { .. }
+        | UpdateError::SizeMismatch { .. }
+        | UpdateError::ChecksumMismatch { .. }
+        | UpdateError::PostSwapVerificationFailedRolledBack { .. } => {
+            (ErrorCode::ContractViolation, RetryClass::Never)
+        }
+    }
 }
 
 impl From<&GuiError> for GuiErrorPayload {
@@ -102,28 +154,14 @@ impl From<&GuiError> for GuiErrorPayload {
                 retry_class: RetryClass::AfterHumanDecision,
                 message: msg.clone(),
             },
+            GuiError::UpdaterNotConfigured => Self {
+                code: ErrorCode::CapabilityDenied,
+                reason_code: None,
+                retry_class: RetryClass::AfterHumanDecision,
+                message: err.to_string(),
+            },
             GuiError::Update(update_err) => {
-                let (code, retry_class) = match update_err {
-                    unleash_update::UpdateError::InvalidPublicKey(_)
-                    | unleash_update::UpdateError::InvalidDownloadConfig(_)
-                    | unleash_update::UpdateError::InvalidTargetPath(_)
-                    | unleash_update::UpdateError::TargetNotFound(_)
-                    | unleash_update::UpdateError::InsecureUrlRejected(_) => {
-                        (ErrorCode::InvalidArgument, RetryClass::Never)
-                    }
-                    unleash_update::UpdateError::SameVersionRejected { .. }
-                    | unleash_update::UpdateError::OrphanRollbackPresent { .. } => {
-                        (ErrorCode::RevisionConflict, RetryClass::AfterHumanDecision)
-                    }
-                    unleash_update::UpdateError::PostSwapRollbackFailed { .. } => {
-                        (ErrorCode::OutcomeUnknown, RetryClass::AfterReconciliation)
-                    }
-                    unleash_update::UpdateError::Transport(_)
-                    | unleash_update::UpdateError::Io { .. } => {
-                        (ErrorCode::InternalFailure, RetryClass::AfterBackoff)
-                    }
-                    _ => (ErrorCode::ContractViolation, RetryClass::Never),
-                };
+                let (code, retry_class) = map_update_error(update_err);
                 Self {
                     code,
                     reason_code: None,
@@ -147,5 +185,98 @@ impl serde::Serialize for GuiError {
         S: serde::Serializer,
     {
         GuiErrorPayload::from(self).serialize(serializer)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+
+    #[test]
+    fn gui_error_payload_maps_all_update_and_secret_variants() {
+        let cases: Vec<(GuiError, ErrorCode, RetryClass)> = vec![
+            (
+                GuiError::UpdaterNotConfigured,
+                ErrorCode::CapabilityDenied,
+                RetryClass::AfterHumanDecision,
+            ),
+            (
+                GuiError::Update(UpdateError::HttpStatus { status: 400 }),
+                ErrorCode::InvalidArgument,
+                RetryClass::Never,
+            ),
+            (
+                GuiError::Update(UpdateError::HttpStatus { status: 401 }),
+                ErrorCode::CapabilityDenied,
+                RetryClass::Never,
+            ),
+            (
+                GuiError::Update(UpdateError::HttpStatus { status: 403 }),
+                ErrorCode::CapabilityDenied,
+                RetryClass::Never,
+            ),
+            (
+                GuiError::Update(UpdateError::HttpStatus { status: 404 }),
+                ErrorCode::NotFoundOrHidden,
+                RetryClass::Never,
+            ),
+            (
+                GuiError::Update(UpdateError::HttpStatus { status: 429 }),
+                ErrorCode::RateLimited,
+                RetryClass::AfterBackoff,
+            ),
+            (
+                GuiError::Update(UpdateError::HttpStatus { status: 503 }),
+                ErrorCode::InternalFailure,
+                RetryClass::AfterBackoff,
+            ),
+            (
+                GuiError::Update(UpdateError::TargetNotFound(PathBuf::from("/missing"))),
+                ErrorCode::NotFoundOrHidden,
+                RetryClass::Never,
+            ),
+            (
+                GuiError::Update(UpdateError::InvalidManifest(String::from("bad json"))),
+                ErrorCode::ContractViolation,
+                RetryClass::Never,
+            ),
+            (
+                GuiError::Update(UpdateError::InvalidSignature),
+                ErrorCode::ContractViolation,
+                RetryClass::Never,
+            ),
+            (
+                GuiError::Update(UpdateError::SameVersionRejected {
+                    version: semver::Version::new(0, 2, 0),
+                }),
+                ErrorCode::RevisionConflict,
+                RetryClass::AfterHumanDecision,
+            ),
+            (
+                GuiError::Update(UpdateError::PostSwapRollbackFailed {
+                    verification_reason: String::from("fail"),
+                    rollback_error: String::from("io"),
+                    backup_path: PathBuf::from("/bak"),
+                }),
+                ErrorCode::OutcomeUnknown,
+                RetryClass::AfterReconciliation,
+            ),
+            (
+                GuiError::SecretImport {
+                    detail: String::from("coffre verrouillé"),
+                },
+                ErrorCode::InternalFailure,
+                RetryClass::AfterHumanDecision,
+            ),
+        ];
+
+        for (err, expected_code, expected_retry) in cases {
+            let payload = GuiErrorPayload::from(&err);
+            assert_eq!(payload.code, expected_code, "pour {err:?}");
+            assert_eq!(payload.retry_class, expected_retry, "pour {err:?}");
+            assert!(!payload.message.is_empty());
+        }
     }
 }

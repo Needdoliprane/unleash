@@ -163,6 +163,9 @@ fn update_error_exit(error: &UpdateError) -> CliExit {
             CliExit::Conflict
         }
         UpdateError::HttpStatus { status: 401 | 403 } => CliExit::Denied,
+        UpdateError::Io { source, .. } if source.kind() == std::io::ErrorKind::PermissionDenied => {
+            CliExit::Denied
+        }
         UpdateError::HttpStatus {
             status: 429 | 500..=599,
         }
@@ -648,6 +651,16 @@ mod tests {
             (
                 UpdateError::Transport("connection refused".into()),
                 CliExit::Unavailable,
+            ),
+            (
+                UpdateError::Io {
+                    operation: "stat_target_bin",
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "permission denied",
+                    ),
+                },
+                CliExit::Denied,
             ),
             (
                 UpdateError::Io {

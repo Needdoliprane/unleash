@@ -6276,6 +6276,7 @@ dependencies = [
  "pulldown-cmark",
  "reqwest",
  "ring",
+ "secrecy",
  "semver",
  "serde",
  "serde_jcs",

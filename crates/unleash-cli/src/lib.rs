@@ -127,7 +127,7 @@ pub enum CliError {
     #[error("Erreur TUI : {0}")]
     Tui(#[from] unleash_tui::TerminalLifecycleError),
 
-    /// Erreur du pipeline de mise à jour signée (`unleash update`, `REQ-DIST-003`).
+    /// Erreur du pipeline de mise à jour signée (`unleash update`, `ADR-14`, `Q-16`).
     #[error("Erreur de mise à jour : {0}")]
     Update(#[from] unleash_update::UpdateError),
 }
@@ -236,7 +236,7 @@ pub enum Commands {
         #[command(subcommand)]
         action: DevCommand,
     },
-    /// Vérification et application signées des mises à jour (`REQ-DIST-003`, hors daemon).
+    /// Vérification et application signées des mises à jour (`ADR-14`, `Q-16`, hors daemon).
     Update {
         /// Action de mise à jour (`check` ou `apply`).
         #[command(subcommand)]

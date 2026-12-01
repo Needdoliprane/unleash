@@ -1,13 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Commandes CLI `unleash update check` et `unleash update apply` (`REQ-DIST-003`, `Q-16`).
+//! Commandes CLI `unleash update check` et `unleash update apply` (`ADR-14`, `Q-16`, `EXT-DIST`).
 //!
 //! Délègue intégralement la vérification Ed25519 sur JSON canonique RFC 8785, la politique
 //! `SemVer` anti-downgrade et de canal, le téléchargement borné sans redirection avec contrôle
 //! SHA-256 en streaming et l'échange atomique avec retour arrière à la crate `unleash-update`.
 //! Hors protocole daemon : aucun socket IPC n'est ouvert.
+//!
+//! Note : la factorisation du téléchargement de manifeste dans `unleash-update` (`S1`/`M6`) est
+//! volontairement différée hors périmètre Wave 4C pour rester strictement disjoint de
+//! `crates/unleash-update/`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use clap::{Args, Subcommand, ValueEnum};
@@ -16,7 +21,8 @@ use serde_json::Value;
 use unleash_update::{
     DownloadConfig, ReleaseChannel, SignedReleaseManifest, TrustedPublicKey, UpdateError,
     UpdatePolicy, download_verified_artifact, enforce_update_policy, execute_signed_update,
-    validate_asset_url, verify_signed_manifest, verify_signed_manifest_for_policy,
+    inspect_orphan_rollbacks, validate_asset_url, verify_signed_manifest,
+    verify_signed_manifest_for_policy,
 };
 
 use crate::CliError;
@@ -57,7 +63,7 @@ pub enum UpdateCommand {
 /// Arguments de `unleash update check`.
 #[derive(Debug, Clone, Args)]
 pub struct UpdateCheckArgs {
-    /// URL HTTPS du manifeste signé (`http://127.0.0.1:<port>/...` admis pour test local).
+    /// URL HTTPS du manifeste signé (`http://127.0.0.1:<port>/...` uniquement avec `--allow-insecure-loopback-http`).
     #[arg(long)]
     pub manifest_url: String,
 
@@ -80,12 +86,16 @@ pub struct UpdateCheckArgs {
     /// Triple plateforme cible (défaut : plateforme courante).
     #[arg(long)]
     pub platform: Option<String>,
+
+    /// Autorise explicitement `http://` sur loopback uniquement (tests locaux ; faux par défaut).
+    #[arg(long)]
+    pub allow_insecure_loopback_http: bool,
 }
 
 /// Arguments de `unleash update apply`.
 #[derive(Debug, Clone, Args)]
 pub struct UpdateApplyArgs {
-    /// URL HTTPS du manifeste signé (`http://127.0.0.1:<port>/...` admis pour test local).
+    /// URL HTTPS du manifeste signé (`http://127.0.0.1:<port>/...` uniquement avec `--allow-insecure-loopback-http`).
     #[arg(long)]
     pub manifest_url: String,
 
@@ -116,6 +126,15 @@ pub struct UpdateApplyArgs {
     /// Triple plateforme cible (défaut : plateforme courante).
     #[arg(long)]
     pub platform: Option<String>,
+
+    /// Autorise explicitement `http://` sur loopback uniquement (tests locaux ; faux par défaut).
+    #[arg(long)]
+    pub allow_insecure_loopback_http: bool,
+
+    /// Argument optionnel passé au binaire installé après échange atomique (ex. `--version`) ;
+    /// tout échec déclenche un retour arrière atomique automatique.
+    #[arg(long, allow_hyphen_values = true)]
+    pub verify_exec_arg: Option<String>,
 }
 
 /// Statut retourné par `unleash update check`.
@@ -213,6 +232,20 @@ pub fn parse_public_key_hex(raw: &str) -> Result<[u8; 32], CliError> {
     })
 }
 
+fn validate_manifest_url_arg(
+    raw: &str,
+    allow_insecure_loopback_http: bool,
+) -> Result<reqwest::Url, CliError> {
+    if raw.trim().is_empty() {
+        return Err(CliError::InvalidArgument(String::from(
+            "--manifest-url ne doit pas être vide",
+        )));
+    }
+    validate_asset_url(raw, allow_insecure_loopback_http).map_err(|err| {
+        CliError::InvalidArgument(format!("--manifest-url invalide ou refusé : {err}"))
+    })
+}
+
 fn parse_current_version(raw: Option<&str>) -> Result<semver::Version, CliError> {
     let source = raw.unwrap_or(env!("CARGO_PKG_VERSION"));
     semver::Version::parse(source).map_err(|err| {
@@ -247,18 +280,17 @@ fn build_trusted_key(
 }
 
 async fn fetch_signed_manifest(
-    manifest_url: &str,
+    parsed_url: reqwest::Url,
     timeout: Duration,
-) -> Result<(SignedReleaseManifest, bool), CliError> {
-    let parsed_url = validate_asset_url(manifest_url, true)?;
-    let allow_loopback_http = parsed_url.scheme() == "http";
+) -> Result<SignedReleaseManifest, CliError> {
+    let https_only = parsed_url.scheme() == "https";
     let connect_timeout = timeout
         .min(Duration::from_secs(5))
         .max(Duration::from_millis(100));
 
     let client = reqwest::Client::builder()
         .tls_backend_rustls()
-        .https_only(!allow_loopback_http)
+        .https_only(https_only)
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
@@ -316,10 +348,15 @@ async fn fetch_signed_manifest(
         )))
     })?;
     let signed = SignedReleaseManifest::parse_strict_json(raw)?;
-    Ok((signed, allow_loopback_http))
+    Ok(signed)
 }
 
-fn inspect_target_bin(target_path: &Path) -> Result<PathBuf, UpdateError> {
+struct TargetInspection {
+    parent: PathBuf,
+    was_executable: bool,
+}
+
+fn inspect_target_bin(target_path: &Path) -> Result<TargetInspection, UpdateError> {
     let parent = target_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -346,7 +383,68 @@ fn inspect_target_bin(target_path: &Path) -> Result<PathBuf, UpdateError> {
             target_path.display()
         )));
     }
-    Ok(parent.to_path_buf())
+    let orphans = inspect_orphan_rollbacks(target_path)?;
+    if !orphans.is_empty() {
+        return Err(UpdateError::OrphanRollbackPresent {
+            backup_paths: orphans,
+        });
+    }
+    #[cfg(unix)]
+    let was_executable = {
+        use std::os::unix::fs::PermissionsExt as _;
+        (meta.permissions().mode() & 0o111) != 0
+    };
+    #[cfg(not(unix))]
+    let was_executable = false;
+
+    Ok(TargetInspection {
+        parent: parent.to_path_buf(),
+        was_executable,
+    })
+}
+
+fn verify_installed_binary_post_swap(
+    installed_path: &Path,
+    require_executable: bool,
+    verify_exec_arg: Option<&str>,
+) -> Result<(), String> {
+    let meta = fs::symlink_metadata(installed_path)
+        .map_err(|err| format!("stat post-échange impossible : {err}"))?;
+    if !meta.file_type().is_file() {
+        return Err(String::from(
+            "la cible post-échange n'est pas un fichier régulier",
+        ));
+    }
+    if meta.len() == 0 {
+        return Err(String::from("la cible post-échange est vide"));
+    }
+    #[cfg(unix)]
+    if require_executable {
+        use std::os::unix::fs::PermissionsExt as _;
+        if (meta.permissions().mode() & 0o111) == 0 {
+            return Err(String::from(
+                "les bits exécutables n'ont pas été préservés après échange",
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = require_executable;
+
+    if let Some(arg) = verify_exec_arg {
+        let status = Command::new(installed_path)
+            .arg(arg)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|err| format!("échec exécution post-échange ({arg}) : {err}"))?;
+        if !status.success() {
+            return Err(format!(
+                "le contrôle post-échange ({arg}) a échoué avec le statut {status}"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Exécute `unleash update check` et retourne le rapport structuré [`UpdateCheckReport`].
@@ -361,14 +459,19 @@ pub async fn run_update_check(
     args: &UpdateCheckArgs,
     timeout: Duration,
 ) -> Result<UpdateCheckReport, CliError> {
+    let parsed_manifest_url =
+        validate_manifest_url_arg(&args.manifest_url, args.allow_insecure_loopback_http)?;
     let pub_bytes = parse_public_key_hex(&args.public_key_hex)?;
     let current_version = parse_current_version(args.current_version.as_deref())?;
     let platform = resolve_platform(args.platform.as_deref())?;
-    let (signed, allow_loopback_http) = fetch_signed_manifest(&args.manifest_url, timeout).await?;
+    let signed = fetch_signed_manifest(parsed_manifest_url, timeout).await?;
     let trusted_key = build_trusted_key(args.key_id.as_deref(), &signed, pub_bytes)?;
 
     verify_signed_manifest(&signed, &[trusted_key])?;
-    let _ = validate_asset_url(&signed.manifest.asset_url, allow_loopback_http)?;
+    let _ = validate_asset_url(
+        &signed.manifest.asset_url,
+        args.allow_insecure_loopback_http,
+    )?;
 
     let policy = UpdatePolicy::new(current_version.clone(), platform, args.channel.into());
     let status = match enforce_update_policy(&signed.manifest, &policy) {
@@ -400,12 +503,14 @@ pub async fn run_update_apply(
     args: &UpdateApplyArgs,
     timeout: Duration,
 ) -> Result<UpdateApplyReport, CliError> {
+    let parsed_manifest_url =
+        validate_manifest_url_arg(&args.manifest_url, args.allow_insecure_loopback_http)?;
     let pub_bytes = parse_public_key_hex(&args.public_key_hex)?;
     let current_version = parse_current_version(args.current_version.as_deref())?;
     let platform = resolve_platform(args.platform.as_deref())?;
 
     let target_for_check = args.target_bin.clone();
-    let target_parent = tokio::task::spawn_blocking(move || inspect_target_bin(&target_for_check))
+    let inspection = tokio::task::spawn_blocking(move || inspect_target_bin(&target_for_check))
         .await
         .map_err(|err| {
             CliError::Update(UpdateError::Transport(format!(
@@ -413,7 +518,7 @@ pub async fn run_update_apply(
             )))
         })??;
 
-    let (signed, allow_loopback_http) = fetch_signed_manifest(&args.manifest_url, timeout).await?;
+    let signed = fetch_signed_manifest(parsed_manifest_url, timeout).await?;
     let trusted_key = build_trusted_key(args.key_id.as_deref(), &signed, pub_bytes)?;
     let policy = UpdatePolicy::new(current_version.clone(), platform, args.channel.into());
 
@@ -438,14 +543,26 @@ pub async fn run_update_apply(
                 })
             })?;
         let mut config = DownloadConfig::new(staging_tempdir.path(), DEFAULT_MAX_ARTIFACT_BYTES)
-            .with_loopback_http_for_tests(allow_loopback_http);
+            .with_loopback_http_for_tests(args.allow_insecure_loopback_http);
         config.connect_timeout = connect_timeout;
         config.request_timeout = timeout;
 
-        let staged = download_verified_artifact(&signed.manifest, &config).await?;
-        let verified_sha256 = staged.sha256().to_owned();
-        drop(staged);
-        drop(staging_tempdir);
+        let staged_res = download_verified_artifact(&signed.manifest, &config).await;
+        let verified_sha256 = match staged_res {
+            Ok(staged) => {
+                let sha = staged.sha256().to_owned();
+                let _ = tokio::task::spawn_blocking(move || {
+                    drop(staged);
+                    drop(staging_tempdir);
+                })
+                .await;
+                sha
+            }
+            Err(err) => {
+                let _ = tokio::task::spawn_blocking(move || drop(staging_tempdir)).await;
+                return Err(CliError::Update(err));
+            }
+        };
 
         return Ok(UpdateApplyReport {
             status: UpdateApplyStatus::DryRun,
@@ -460,18 +577,22 @@ pub async fn run_update_apply(
         });
     }
 
-    let mut config = DownloadConfig::new(target_parent, DEFAULT_MAX_ARTIFACT_BYTES)
-        .with_loopback_http_for_tests(allow_loopback_http);
+    let mut config = DownloadConfig::new(inspection.parent, DEFAULT_MAX_ARTIFACT_BYTES)
+        .with_loopback_http_for_tests(args.allow_insecure_loopback_http);
     config.connect_timeout = connect_timeout;
     config.request_timeout = timeout;
 
+    let require_exec = inspection.was_executable;
+    let verify_arg = args.verify_exec_arg.clone();
     let receipt = execute_signed_update(
         &signed,
         &[trusted_key],
         &policy,
         &config,
         &args.target_bin,
-        |_installed_path| Ok(()),
+        move |installed_path| {
+            verify_installed_binary_post_swap(installed_path, require_exec, verify_arg.as_deref())
+        },
     )
     .await?;
 
@@ -522,6 +643,16 @@ mod tests {
         assert!(parse_public_key_hex("deadbeef").is_err());
         assert!(parse_public_key_hex(&"zz".repeat(32)).is_err());
         assert!(parse_public_key_hex(&format!(" {} ", "ab".repeat(32))).is_err());
+    }
+
+    #[test]
+    fn validate_manifest_url_arg_enforces_https_and_explicit_loopback_opt_in() {
+        assert!(validate_manifest_url_arg("", false).is_err());
+        assert!(validate_manifest_url_arg("not-a-url", false).is_err());
+        assert!(validate_manifest_url_arg("http://127.0.0.1:8080/m.json", false).is_err());
+        assert!(validate_manifest_url_arg("http://127.0.0.1:8080/m.json", true).is_ok());
+        assert!(validate_manifest_url_arg("http://example.com/m.json", true).is_err());
+        assert!(validate_manifest_url_arg("https://releases.ovpt.example/m.json", false).is_ok());
     }
 
     #[test]

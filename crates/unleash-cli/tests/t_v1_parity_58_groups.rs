@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Gate de parité inter-surfaces V1 : 58 groupes `PAR-*` et 204 opérations (`REQ-UI-012`, `F015`).
+//! Gate de parité inter-surfaces V1 : 58 groupes `PAR-*` et 204 opérations
+//! (`REQ-UI-012`, `REQ-UI-014`, `REQ-CLI-001`, `F015`).
 //!
 //! Charge `.claude/catalog/operations.json` (autorisé en test d'intégration) et vérifie en une
 //! seule passe automatisée :
@@ -7,13 +8,19 @@
 //!    58 groupes `PAR-*`, 200 opérations client exposées et 4 opérations internes exclues
 //!    (`Hello`, `RecordClaim`, `RecordObservation`, `RecordJudgment`).
 //! 2. `unleash_protocol::OperationName` en bijection exacte 204/204.
-//! 3. `unleash_gui::registry` couvre exactement 58/58 `PAR-*` et 200/200 opérations client.
+//! 3. `unleash_gui::registry` + câblage hôte Tauri (`crates/unleash-gui/src/commands.rs`,
+//!    `crates/unleash-gui/build.rs`, `crates/unleash-gui/permissions/default.toml`) couvrent
+//!    exactement 58/58 `PAR-*` et les 200 commandes `op_*` client (4 internes exclues).
 //! 4. `unleash_tui::spaces::parity` couvre exactement 58/58 `PAR-*` et 200/200 opérations client,
 //!    avec ensemble identique à `unleash-gui`.
-//! 5. `apps/gui-renderer/src/spaces/registry.ts` déclare exactement 58/58 `PAR-*` et 200/200
-//!    opérations client en bijection exacte avec `operations.json`.
-//! 6. `unleash-cli` (`unleash op`) résout/accepte toutes les 200/200 opérations client
-//!    (`command` + `query` + `stream`) et n'expose aucun code de sortie `1` non documenté.
+//! 5. `apps/gui-renderer/src/spaces/registry.ts` + `apps/gui-renderer/src/ipc/tauriBridge.ts`
+//!    déclarent exactement 58/58 `PAR-*`, 10 espaces uniques propriétaires de chaque `PAR-*` en
+//!    cohérence avec `spaceId`, et 200/200 opérations client en bijection exacte avec
+//!    `operations.json` et `op_<snake_case>`.
+//! 6. Tuyauterie CLI `unleash op` : résout et accepte toutes les 200/200 opérations client
+//!    (`command` + `query` + `stream` via `watch`) contre le double contractuel `TestDaemon`, et
+//!    n'expose aucun code de sortie `1` non documenté. (La complétude 204/204 du vrai daemon
+//!    `unleashd` est vérifiée indépendamment en Wave 3B/5B.)
 
 #![allow(
     clippy::unwrap_used,
@@ -40,6 +47,7 @@ use unleash_gui::registry::{
     tauri_command_name, validate_exposed_operation,
 };
 use unleash_protocol::{EventCursor, OperationKind, OperationName};
+use unleash_testkit::OwnedChild;
 use unleash_tui::spaces::parity::{
     EXCLUDED_INTERNAL_OPERATIONS, PARITY_GROUPS as TUI_PARITY_GROUPS, validate_registry_consistency,
 };
@@ -65,11 +73,16 @@ fn kind_to_str(kind: OperationKind) -> &'static str {
     }
 }
 
-/// Parse la déclaration `PARITY_GROUPS` et `SPACE_DEFINITIONS` de
+struct ParsedRendererRegistry {
+    groups: BTreeMap<String, BTreeMap<String, String>>,
+    group_space_ids: BTreeMap<String, String>,
+    space_to_groups: BTreeMap<String, BTreeSet<String>>,
+    space_ids_in_order: Vec<String>,
+}
+
+/// Parse les déclarations `PARITY_GROUPS` et `SPACE_DEFINITIONS` de
 /// `apps/gui-renderer/src/spaces/registry.ts` sans dépendance regex externe.
-fn parse_renderer_registry_ts(
-    source: &str,
-) -> (BTreeMap<String, BTreeMap<String, String>>, BTreeSet<String>) {
+fn parse_renderer_registry_ts(source: &str) -> ParsedRendererRegistry {
     let groups_start = source
         .find("export const PARITY_GROUPS:")
         .expect("export const PARITY_GROUPS absent de registry.ts");
@@ -80,6 +93,7 @@ fn parse_renderer_registry_ts(
     let groups_slice = &source[groups_start..groups_end];
 
     let mut groups: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    let mut group_space_ids: BTreeMap<String, String> = BTreeMap::new();
     let mut current_group: Option<String> = None;
 
     for raw_line in groups_slice.lines() {
@@ -96,6 +110,17 @@ fn parse_renderer_registry_ts(
                 );
                 current_group = Some(group_id);
             }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("spaceId: \"")
+            && let Some(end_quote) = rest.find('"')
+        {
+            let space_id = rest[..end_quote].to_owned();
+            let group_id = current_group
+                .as_deref()
+                .expect("spaceId trouvé avant un groupe PAR dans registry.ts");
+            let prev = group_space_ids.insert(group_id.to_owned(), space_id);
+            assert!(prev.is_none(), "spaceId dupliqué pour {group_id}");
             continue;
         }
         if let Some(rest) = line.strip_prefix("[\"")
@@ -128,18 +153,111 @@ fn parse_renderer_registry_ts(
         .expect("export function getSpaceDefinition absent de registry.ts");
     let spaces_slice = &source[spaces_start..spaces_end];
 
-    let mut mapped_in_spaces = BTreeSet::new();
+    let mut space_to_groups: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut space_ids_in_order: Vec<String> = Vec::new();
+    let mut current_space: Option<String> = None;
+
     for raw_line in spaces_slice.lines() {
         let line = raw_line.trim();
+        if let Some(rest) = line.strip_prefix("id: \"")
+            && let Some(end_quote) = rest.find('"')
+        {
+            let space_id = rest[..end_quote].to_owned();
+            space_ids_in_order.push(space_id.clone());
+            let prev = space_to_groups.insert(space_id.clone(), BTreeSet::new());
+            assert!(
+                prev.is_none(),
+                "spaceId dupliqué dans SPACE_DEFINITIONS : {space_id}"
+            );
+            current_space = Some(space_id);
+            continue;
+        }
         if let Some(rest) = line.strip_prefix("\"PAR-")
             && let Some(end_quote) = rest.find('"')
         {
             let group_id = format!("PAR-{}", &rest[..end_quote]);
-            mapped_in_spaces.insert(group_id);
+            let space_id = current_space
+                .as_deref()
+                .expect("PAR trouvé avant id d'espace dans SPACE_DEFINITIONS");
+            let inserted = space_to_groups
+                .get_mut(space_id)
+                .expect("espace courant")
+                .insert(group_id.clone());
+            assert!(
+                inserted,
+                "groupe {group_id} dupliqué dans l'espace {space_id}"
+            );
         }
     }
 
-    (groups, mapped_in_spaces)
+    ParsedRendererRegistry {
+        groups,
+        group_space_ids,
+        space_to_groups,
+        space_ids_in_order,
+    }
+}
+
+fn extract_op_commands_from_gui_commands_rs(source: &str) -> BTreeSet<String> {
+    let start = source
+        .find("tauri::generate_handler![")
+        .expect("tauri::generate_handler! absent de commands.rs");
+    let end = source[start..]
+        .find("])")
+        .map(|offset| start + offset)
+        .expect("fin de generate_handler! absente");
+    let mut ops = BTreeSet::new();
+    for raw_line in source[start..end].lines() {
+        let token = raw_line.trim().trim_end_matches(',');
+        if token.starts_with("op_") {
+            assert!(
+                ops.insert(token.to_owned()),
+                "commande dupliquée dans generate_handler! : {token}"
+            );
+        }
+    }
+    ops
+}
+
+fn extract_op_commands_from_gui_build_rs(source: &str) -> BTreeSet<String> {
+    let start = source
+        .find("EXPOSED_TAURI_COMMANDS")
+        .expect("EXPOSED_TAURI_COMMANDS absent de build.rs");
+    let end = source[start..]
+        .find("];")
+        .map(|offset| start + offset)
+        .expect("fin de EXPOSED_TAURI_COMMANDS absente");
+    let mut ops = BTreeSet::new();
+    for raw_line in source[start..end].lines() {
+        let trimmed = raw_line.trim();
+        if let Some(rest) = trimmed.strip_prefix("\"op_")
+            && let Some(end_quote) = rest.find('"')
+        {
+            let cmd = format!("op_{}", &rest[..end_quote]);
+            assert!(
+                ops.insert(cmd.clone()),
+                "commande dupliquée dans build.rs : {cmd}"
+            );
+        }
+    }
+    ops
+}
+
+fn extract_op_commands_from_gui_permissions_toml(source: &str) -> BTreeSet<String> {
+    let mut ops = BTreeSet::new();
+    for raw_line in source.lines() {
+        let trimmed = raw_line.trim();
+        if let Some(rest) = trimmed.strip_prefix("\"allow-op-")
+            && let Some(end_quote) = rest.find('"')
+        {
+            let cmd = format!("op_{}", rest[..end_quote].replace('-', "_"));
+            assert!(
+                ops.insert(cmd.clone()),
+                "permission dupliquée dans permissions/default.toml : {cmd}"
+            );
+        }
+    }
+    ops
 }
 
 #[test]
@@ -275,7 +393,7 @@ fn t_v1_parity_58_groups_and_204_operations_cross_surface_gate() {
     );
 
     // =========================================================================
-    // 3. `unleash_gui::registry` : 58/58 PAR-* et 200/200 ops client, 4 internes exclus
+    // 3. `unleash_gui::registry` + câblage hôte Tauri (`commands.rs`, `build.rs`, `default.toml`)
     // =========================================================================
     let gui_ops_vec = exposed_gui_operations();
     assert_eq!(
@@ -315,9 +433,52 @@ fn t_v1_parity_58_groups_and_204_operations_cross_surface_gate() {
         assert!(!gui_ops_set.contains(forbidden));
         assert!(validate_exposed_operation(forbidden).is_err());
     }
-    for &op in &gui_ops_vec {
-        assert_eq!(validate_exposed_operation(op.as_str()).expect("valide"), op);
-        assert!(tauri_command_name(op).starts_with("op_"));
+
+    let expected_tauri_op_commands: BTreeSet<String> = gui_ops_vec
+        .iter()
+        .map(|&op| {
+            assert_eq!(validate_exposed_operation(op.as_str()).expect("valide"), op);
+            let cmd = tauri_command_name(op);
+            assert!(cmd.starts_with("op_"));
+            cmd
+        })
+        .collect();
+    assert_eq!(expected_tauri_op_commands.len(), 200);
+
+    let forbidden_tauri_commands: BTreeSet<String> = FORBIDDEN_GUI_OPERATIONS
+        .iter()
+        .map(|&op| tauri_command_name(op))
+        .collect();
+
+    // Bijection stricte des 200 `op_*` dans `commands.rs`, `build.rs` et `permissions/default.toml` (E5)
+    let commands_rs_raw =
+        fs::read_to_string(root.join("crates/unleash-gui/src/commands.rs")).expect("commands.rs");
+    let build_rs_raw =
+        fs::read_to_string(root.join("crates/unleash-gui/build.rs")).expect("build.rs");
+    let perms_toml_raw =
+        fs::read_to_string(root.join("crates/unleash-gui/permissions/default.toml"))
+            .expect("permissions/default.toml");
+
+    let commands_rs_ops = extract_op_commands_from_gui_commands_rs(&commands_rs_raw);
+    let build_rs_ops = extract_op_commands_from_gui_build_rs(&build_rs_raw);
+    let perms_toml_ops = extract_op_commands_from_gui_permissions_toml(&perms_toml_raw);
+
+    assert_eq!(
+        commands_rs_ops, expected_tauri_op_commands,
+        "commands.rs generate_handler! doit couvrir exactement les 200 op_*"
+    );
+    assert_eq!(
+        build_rs_ops, expected_tauri_op_commands,
+        "build.rs EXPOSED_TAURI_COMMANDS doit couvrir exactement les 200 op_*"
+    );
+    assert_eq!(
+        perms_toml_ops, expected_tauri_op_commands,
+        "permissions/default.toml doit autoriser exactement les 200 allow-op-*"
+    );
+    for forbidden_cmd in &forbidden_tauri_commands {
+        assert!(!commands_rs_ops.contains(forbidden_cmd));
+        assert!(!build_rs_ops.contains(forbidden_cmd));
+        assert!(!perms_toml_ops.contains(forbidden_cmd));
     }
 
     // =========================================================================
@@ -377,28 +538,61 @@ fn t_v1_parity_58_groups_and_204_operations_cross_surface_gate() {
     );
 
     // =========================================================================
-    // 5. `apps/gui-renderer/src/spaces/registry.ts` : 58/58 PAR-* et 200/200 ops client
+    // 5. `apps/gui-renderer/src/spaces/registry.ts` + `tauriBridge.ts` :
+    //    58/58 PAR-*, 10 espaces uniques cohérents avec spaceId, 200/200 ops client & op_*
     // =========================================================================
     let renderer_registry_raw =
         fs::read_to_string(root.join("apps/gui-renderer/src/spaces/registry.ts"))
             .expect("lecture apps/gui-renderer/src/spaces/registry.ts");
-    let (renderer_groups_map, renderer_space_par_ids) =
-        parse_renderer_registry_ts(&renderer_registry_raw);
+    let parsed_renderer = parse_renderer_registry_ts(&renderer_registry_raw);
 
     assert_eq!(
-        renderer_groups_map.len(),
+        parsed_renderer.groups.len(),
         58,
         "registry.ts doit déclarer exactement 58 groupes PAR-*"
     );
     assert_eq!(
-        renderer_groups_map, catalog_groups,
+        parsed_renderer.groups, catalog_groups,
         "bijection exacte 58/58 PAR-* et opérations registry.ts <-> operations.json"
     );
+    assert_eq!(
+        parsed_renderer.space_ids_in_order.len(),
+        10,
+        "SPACE_DEFINITIONS doit déclarer exactement 10 espaces"
+    );
+    assert_eq!(
+        parsed_renderer.space_to_groups.len(),
+        10,
+        "les 10 spaceId de SPACE_DEFINITIONS doivent être uniques"
+    );
+
+    // Chaque groupe PAR-* appartient à un unique espace et correspond à son `spaceId` dans PARITY_GROUPS
+    let mut par_owner_in_spaces: BTreeMap<String, String> = BTreeMap::new();
+    for (space_id, par_ids) in &parsed_renderer.space_to_groups {
+        assert!(
+            !par_ids.is_empty(),
+            "espace vide dans SPACE_DEFINITIONS : {space_id}"
+        );
+        for par_id in par_ids {
+            let prev = par_owner_in_spaces.insert(par_id.clone(), space_id.clone());
+            assert!(
+                prev.is_none(),
+                "groupe {par_id} rattaché à plusieurs espaces : {prev:?} vs {space_id}"
+            );
+        }
+    }
+    let renderer_space_par_ids: BTreeSet<String> = par_owner_in_spaces.keys().cloned().collect();
     assert_eq!(
         renderer_space_par_ids, expected_par_ids,
         "les 10 espaces de SPACE_DEFINITIONS doivent couvrir les 58/58 PAR-*"
     );
-    let renderer_ops_set: BTreeSet<String> = renderer_groups_map
+    assert_eq!(
+        parsed_renderer.group_space_ids, par_owner_in_spaces,
+        "chaque spaceId de PARITY_GROUPS doit correspondre à l'espace propriétaire dans SPACE_DEFINITIONS"
+    );
+
+    let renderer_ops_set: BTreeSet<String> = parsed_renderer
+        .groups
         .values()
         .flat_map(|ops| ops.keys().cloned())
         .collect();
@@ -408,8 +602,24 @@ fn t_v1_parity_58_groups_and_204_operations_cross_surface_gate() {
         assert!(!renderer_ops_set.contains(forbidden));
     }
 
+    // Vérifier aussi que `tauriBridge.ts` exclut les 4 internes et dérive `op_<snake_case>`
+    let tauri_bridge_raw =
+        fs::read_to_string(root.join("apps/gui-renderer/src/ipc/tauriBridge.ts"))
+            .expect("lecture tauriBridge.ts");
+    assert!(
+        tauri_bridge_raw.contains("return `op_${snake}`;"),
+        "operationToTauriCommand doit dériver le préfixe op_<snake_case>"
+    );
+    for forbidden in &expected_internal_set {
+        assert!(
+            tauri_bridge_raw.contains(&format!("\"{forbidden}\"")),
+            "FORBIDDEN_GUI_OPERATIONS dans tauriBridge.ts doit exclure {forbidden}"
+        );
+    }
+
     // =========================================================================
-    // 6. `unleash-cli` (`unleash op`) : résout et accepte 200/200 opérations client
+    // 6. Tuyauterie CLI `unleash op` : résout et accepte 200/200 opérations client
+    //    contre `TestDaemon` (la complétude 204/204 du vrai `unleashd` relève de Wave 3B/5B)
     //    et n'expose jamais le code de sortie `1` non documenté.
     // =========================================================================
     let daemon = TestDaemon::start();
@@ -513,19 +723,21 @@ fn t_v1_parity_58_groups_and_204_operations_cross_surface_gate() {
         }
     });
 
-    // 6c. Exécuter le flux `SubscribeEvents` via `unleash op watch`
+    // 6c. Exécuter le flux `SubscribeEvents` via `unleash op watch` protégé par `OwnedChild` (S2)
     let _ = daemon.emit_event("ParityGatePing", json!({"ok": true}));
     let cursor_arg =
         serde_json::to_string(&EventCursor::new(daemon.stream_id(), Sequence::new(0))).unwrap();
-    let mut watch_child = Command::new(env!("CARGO_BIN_EXE_unleash"))
-        .arg("--socket")
-        .arg(daemon.socket_path())
-        .args(["op", "watch", "--after", &cursor_arg])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn unleash op watch");
+    let mut watch_child = OwnedChild::new(
+        Command::new(env!("CARGO_BIN_EXE_unleash"))
+            .arg("--socket")
+            .arg(daemon.socket_path())
+            .args(["op", "watch", "--after", &cursor_arg])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn unleash op watch"),
+    );
     let mut reader = BufReader::new(watch_child.stdout.take().expect("stdout"));
     let mut line = String::new();
     reader.read_line(&mut line).expect("read started");
@@ -537,9 +749,9 @@ fn t_v1_parity_58_groups_and_204_operations_cross_surface_gate() {
     assert_eq!(ev.get("kind"), Some(&json!("event")));
     drop(reader);
     let _ = daemon.emit_event("ParityGateClose", json!({}));
-    let watch_out = watch_child.wait_with_output().expect("wait watch");
-    assert_eq!(watch_out.status.code(), Some(0));
-    assert_ne!(watch_out.status.code(), Some(1));
+    let watch_status = watch_child.wait().expect("wait watch");
+    assert_eq!(watch_status.code(), Some(0));
+    assert_ne!(watch_status.code(), Some(1));
 
     // 6d. Vérifier l'absence de code de sortie `1` non documenté sur les cas d'erreur CLI
     for args in [
@@ -555,7 +767,7 @@ fn t_v1_parity_58_groups_and_204_operations_cross_surface_gate() {
             "update",
             "check",
             "--manifest-url",
-            "http://evil.invalid/m.json",
+            "not-a-url",
             "--public-key-hex",
             "bad",
         ],
