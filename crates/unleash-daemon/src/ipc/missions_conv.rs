@@ -3162,14 +3162,14 @@ fn finish_cmd_with_marker(
                 error = %err,
                 "Lecture daemon_state impossible avant écriture du marqueur wire_digest_v2"
             );
-            false
+            true
         }
     };
     if in_ro_recovery {
         tracing::warn!(
             command_id = %cid,
             receipt_id = %receipt.receipt_id,
-            "Marqueur wire_digest_v2 non écrit : daemon en mode read_only_recovery après TX1"
+            "Marqueur wire_digest_v2 non écrit : daemon en mode read_only_recovery ou état inconnu après TX1"
         );
         return Ok((receipt, true));
     }
@@ -3892,7 +3892,7 @@ fn execute_request_dependency(
                 .query_row(
                     "SELECT correlation_id
                        FROM events
-                      WHERE stream_id = ?1 AND event_ordinal = ?2
+                      WHERE stream_id = ?1 AND sequence = ?2
                       LIMIT 1",
                     params![
                         receipt.event_cursor.stream_id.to_string(),

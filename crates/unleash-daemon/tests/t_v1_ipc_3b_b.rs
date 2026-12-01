@@ -3857,22 +3857,21 @@ async fn t_3b_b_proceed_legacy_replay_bypasses_live_state_prechecks() {
                 })
                 .unwrap();
 
-            let db_path = store.config().db_path.clone();
-            let conn = Connection::open(db_path).unwrap();
-            conn.busy_timeout(std::time::Duration::from_secs(5))
+            store
+                .execute_in_writer_tx(WriteCriticality::Normal, |tx, _now| {
+                    tx.execute(
+                        "UPDATE invocation_attempts
+                            SET state = 'ended', ended_at_ms = 1700000009000
+                          WHERE attempt_id = ?1",
+                        [ATT_A_RUNNING.to_string()],
+                    )?;
+                    tx.execute(
+                        "UPDATE agents SET state = 'retired' WHERE agent_id = ?1",
+                        [N0_A.to_string()],
+                    )?;
+                    Ok(())
+                })
                 .unwrap();
-            conn.execute(
-                "UPDATE invocation_attempts
-                    SET state = 'ended', ended_at_ms = 1700000009000
-                  WHERE attempt_id = ?1",
-                [ATT_A_RUNNING.to_string()],
-            )
-            .unwrap();
-            conn.execute(
-                "UPDATE agents SET state = 'retired' WHERE agent_id = ?1",
-                [N0_A.to_string()],
-            )
-            .unwrap();
         })
         .await;
 
