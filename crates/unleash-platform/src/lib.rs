@@ -40,6 +40,7 @@
 pub mod authority;
 pub mod egress;
 pub mod errors;
+pub mod fs_qualify;
 pub mod isolation;
 pub mod keyring;
 pub mod paths;
@@ -58,6 +59,10 @@ pub use egress::{
     redact_url_for_audit,
 };
 pub use errors::PlatformError;
+pub use fs_qualify::{
+    FilesystemQualifier, MountInfo, OsFilesystemQualifier, SimulatedFilesystemQualifier,
+    qualify_local_filesystem, qualify_local_filesystem_with,
+};
 pub use isolation::{
     CONTAINER_EGRESS_BRIDGE_DIR, CONTAINER_EGRESS_BRIDGE_SOCKET, DEFAULT_LINUX_BWRAP_PATH,
     DEFAULT_MACOS_SANDBOX_EXEC_PATH, HostIsolationCapability, HostIsolationOs,
