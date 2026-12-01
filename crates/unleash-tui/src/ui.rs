@@ -19,6 +19,13 @@ use crate::state::{ConnectionBanner, InputMode, Space, TuiState};
 /// Dessine une frame complète de l'application TUI sans aucune allocation non bornée.
 pub fn draw(frame: &mut Frame<'_>, state: &mut TuiState) {
     let area = frame.area();
+    draw_inner(frame, state, area);
+    if state.capabilities.ascii_only {
+        scrub_ascii_buffer(frame.buffer_mut());
+    }
+}
+
+fn draw_inner(frame: &mut Frame<'_>, state: &mut TuiState, area: Rect) {
     if area.width < 20 || area.height < 10 {
         let msg = Paragraph::new("Terminal trop étroit (minimum 20x10)");
         frame.render_widget(msg, area);
@@ -75,6 +82,25 @@ pub fn draw(frame: &mut Frame<'_>, state: &mut TuiState) {
     }
 }
 
+fn scrub_ascii_buffer(buf: &mut ratatui::buffer::Buffer) {
+    let area = buf.area;
+    for y in area.y..area.y.saturating_add(area.height) {
+        for x in area.x..area.x.saturating_add(area.width) {
+            if let Some(cell) = buf.cell_mut((x, y)) {
+                match cell.symbol() {
+                    "·" => {
+                        cell.set_symbol("|");
+                    }
+                    "…" => {
+                        cell.set_symbol("~");
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
 /// Jeu de bordures : ASCII pur sur demande, arrondies sinon.
 pub(crate) fn border_set(ascii_only: bool) -> ratatui::symbols::border::Set<'static> {
     if ascii_only {
@@ -118,6 +144,11 @@ fn connection_label(state: &TuiState) -> String {
 }
 
 fn draw_context_bar(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
+    let sep = if state.capabilities.ascii_only {
+        "|"
+    } else {
+        "·"
+    };
     let header_line = Line::from(vec![
         Span::styled(
             " OVPT Unleash ",
@@ -130,17 +161,24 @@ fn draw_context_bar(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
                     .add_modifier(Modifier::BOLD)
             },
         ),
-        Span::raw(format!(" · {}", connection_label(state))),
+        Span::raw(format!(
+            " {sep} {}",
+            spaces::theme::format_ui_text(&connection_label(state), state.capabilities.ascii_only)
+        )),
     ]);
     let p = Paragraph::new(header_line);
     frame.render_widget(p, area);
 }
 
 fn draw_space_tabs(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
+    let compact = area.width < 100;
     let titles: Vec<Line<'_>> = Space::ALL
         .iter()
         .enumerate()
-        .map(|(i, s)| Line::from(format!("{}:{}", (i + 1) % 10, s.label())))
+        .map(|(i, s)| {
+            let label = if compact { s.short_label() } else { s.label() };
+            Line::from(format!("{}:{}", (i + 1) % 10, label))
+        })
         .collect();
     let selected = Space::ALL
         .iter()
@@ -150,16 +188,19 @@ fn draw_space_tabs(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
         .borders(Borders::ALL)
         .border_set(border_set(state.capabilities.ascii_only))
         .title(" Espaces (10/10) ");
+    let divider = if state.capabilities.ascii_only {
+        "|"
+    } else {
+        "│"
+    };
     let tabs = Tabs::new(titles)
         .block(block)
         .select(selected)
-        .highlight_style(if state.capabilities.no_color {
-            Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
-        } else {
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD)
-        });
+        .padding("", "")
+        .divider(divider)
+        .highlight_style(crate::spaces::theme::ovpt_accent_style(
+            state.capabilities.no_color,
+        ));
     frame.render_widget(tabs, area);
 }
 
@@ -169,7 +210,9 @@ fn draw_linear_accessible(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
         Line::from(connection_label(state)),
         Line::from(format!("Espace: {}", state.active_space.label())),
     ];
-    if state.fixture {
+    if state.mode == InputMode::Help {
+        lines.extend(help_text().lines().map(|l| Line::from(l.to_owned())));
+    } else if state.fixture {
         lines.extend(shell::linear_lines(state));
     } else {
         lines.extend(spaces::linear_lines(state, area));
@@ -178,7 +221,8 @@ fn draw_linear_accessible(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
         "Statut: {}",
         sanitize_single_line(&state.status_line)
     )));
-    let p = Paragraph::new(lines).wrap(Wrap { trim: false });
+    let clean = spaces::theme::sanitize_lines(lines, state.capabilities.ascii_only);
+    let p = Paragraph::new(clean).wrap(Wrap { trim: false });
     frame.render_widget(p, area);
 }
 
@@ -189,23 +233,27 @@ fn draw_footer(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
         InputMode::Palette => "PALETTE",
         InputMode::Editing => "EDITION",
         InputMode::PtyAttached => "PTY-ATTACHE",
+        InputMode::SecretEntry => "SECRET-MASQUE",
         InputMode::Help => "AIDE",
     };
     let line1 = format!(
         " Mode:{mode_label} | Filtre:\"{}\" | Notifications:{}/{} (drop:{}) ",
-        sanitize_single_line(&state.filter_query),
+        spaces::theme::format_ui_text(&state.filter_query, state.capabilities.ascii_only),
         state.notification_queue.len(),
         crate::state::MAX_NOTIFICATION_QUEUE,
         state.dropped_notifications
     );
-    let line2 = format!(" {} ", sanitize_single_line(&state.status_line));
+    let line2 = format!(
+        " {} ",
+        spaces::theme::format_ui_text(&state.status_line, state.capabilities.ascii_only)
+    );
     let p = Paragraph::new(vec![Line::from(line1), Line::from(line2)]);
     frame.render_widget(p, area);
 }
 
 fn draw_palette_overlay(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
-    let width = area.width.min(68);
-    let height = area.height.min(16);
+    let width = area.width.min(76);
+    let height = area.height.min(18);
     let popup = Rect::new(
         area.x + (area.width.saturating_sub(width)) / 2,
         area.y + (area.height.saturating_sub(height)) / 2,
@@ -219,23 +267,39 @@ fn draw_palette_overlay(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
 fn draw_palette(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
     let filtered = state.filtered_palette_commands();
     let mut items = vec![ListItem::new(format!(
-        "Recherche : {}_",
+        "Recherche ({}/{}): {}_",
+        filtered.len(),
+        state.palette_commands.len(),
         sanitize_single_line(&state.palette_query)
     ))];
-    for (idx, cmd) in filtered.iter().enumerate() {
+    let max_rows = usize::from(area.height.saturating_sub(4)).max(1);
+    let start = state
+        .palette_selected
+        .saturating_add(1)
+        .saturating_sub(max_rows)
+        .min(filtered.len().saturating_sub(max_rows));
+    for (idx, cmd) in filtered.iter().enumerate().skip(start).take(max_rows) {
         let marker = if idx == state.palette_selected {
             ">"
         } else {
             " "
         };
+        let par_suffix = cmd
+            .par_group
+            .map_or_else(String::new, |par| format!(" [{par}]"));
         items.push(ListItem::new(format!(
-            "{marker} [{}] {} ({})",
+            "{marker} [{}] {} ({}){par_suffix}",
             cmd.shortcut,
             cmd.label,
             cmd.operation.as_str()
         )));
     }
-    let block = Block::default().title(" Palette de commandes (Entree: executer · Esc: fermer) ");
+    let title = if state.capabilities.ascii_only {
+        " Palette de commandes (Entree: executer | Esc: fermer) "
+    } else {
+        " Palette de commandes (Entree: executer · Esc: fermer) "
+    };
+    let block = Block::default().title(title);
     let block = if state.capabilities.linear_reader_mode {
         block
     } else {
@@ -246,8 +310,18 @@ fn draw_palette(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
     frame.render_widget(List::new(items).block(block), area);
 }
 
+const fn help_text() -> &'static str {
+    "1..0 : changer d'espace (10 espaces OVPT)\n\
+     h / l / Tab : changer de panneau dans l'espace\n\
+     j / k / Haut / Bas : defiler / selectionner\n\
+     n / p / r : page / action contextuelle / actualiser daemon\n\
+     / : filtrer | Ctrl+P : palette de commandes (58 groupes PAR-*)\n\
+     e : editeur multiligne | v : Automations Q-20 / Onboarding\n\
+     i : ouvrir/fermer inspecteur | q : quitter sans arreter le daemon"
+}
+
 fn draw_help_overlay(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
-    let width = area.width.min(70);
+    let width = area.width.min(72);
     let height = area.height.min(14);
     let popup = Rect::new(
         area.x + (area.width.saturating_sub(width)) / 2,
@@ -260,16 +334,17 @@ fn draw_help_overlay(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
         .borders(Borders::ALL)
         .border_set(border_set(state.capabilities.ascii_only))
         .title(" Aide clavier OVPT Unleash (Esc pour fermer) ");
-    let help = Paragraph::new(
-        "1..0 : changer d'espace (10 espaces)\n\
-         Tab / Shift+Tab : panneau suivant / precedent\n\
-         j / k / Haut / Bas : defiler / selectionner\n\
-         n / p : page suivante / precedente de l'activite\n\
-         / : filtrer agents et timeline · Ctrl+P : palette de commandes\n\
-         e : editeur multiligne\n\
-         i : ouvrir/fermer inspecteur · q : quitter sans arreter le daemon",
-    )
-    .block(block)
-    .wrap(Wrap { trim: false });
+    let help_lines: Vec<Line<'static>> = help_text()
+        .lines()
+        .map(|line| {
+            Line::from(spaces::theme::format_ui_text(
+                line,
+                state.capabilities.ascii_only,
+            ))
+        })
+        .collect();
+    let help = Paragraph::new(help_lines)
+        .block(block)
+        .wrap(Wrap { trim: false });
     frame.render_widget(help, popup);
 }

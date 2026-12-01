@@ -10,10 +10,10 @@ use futures_core::Stream;
 use ratatui::backend::Backend;
 use tokio::sync::mpsc;
 use unleash_client::ClientConfig;
-use unleash_protocol::OperationName;
+use unleash_protocol::{OperationKind, OperationName};
 
 pub use crate::backend::{BackendCommand, BackendUpdate, run_backend_io_worker};
-use crate::spaces::{self, KeyFlow};
+use crate::spaces::{self, KeyFlow, WorkflowsSubView, overview_panel::OverviewSubView};
 use crate::state::{
     ConnectionBanner, EVENT_PAGE_LIMIT, FocusPane, InputMode, MAX_NOTIFICATION_QUEUE, Space,
     TuiState,
@@ -43,6 +43,11 @@ pub fn handle_terminal_event(
                 state.load_event_page(0);
             } else if state.mode == InputMode::PtyAttached {
                 let _ = state.pty.queue_input(pasted.as_bytes());
+            } else if state.mode == InputMode::SecretEntry {
+                // Jamais conserver d'octets secrets dans l'état TUI : seul le masque est compté.
+                for _ in pasted.chars() {
+                    state.spaces.settings.push_masked_secret_char();
+                }
             }
         }
         Event::Resize(cols, rows) => {
@@ -54,6 +59,7 @@ pub fn handle_terminal_event(
     }
     if previous_space != Space::Workflows
         && state.active_space == Space::Workflows
+        && state.spaces.workflows_view == WorkflowsSubView::Runs
         && !state.fixture
     {
         state.workflows.enter(backend_tx);
@@ -103,6 +109,7 @@ fn handle_key_event(
             }
             _ => {}
         },
+        InputMode::SecretEntry => handle_secret_entry_key(state, key, backend_tx),
         InputMode::Palette => handle_palette_key(state, key, backend_tx),
         InputMode::Help => {
             if matches!(key.code, KeyCode::Esc | KeyCode::Char('?' | 'q')) {
@@ -113,9 +120,48 @@ fn handle_key_event(
     }
 }
 
+fn handle_secret_entry_key(
+    state: &mut TuiState,
+    key: KeyEvent,
+    backend_tx: Option<&mpsc::Sender<BackendCommand>>,
+) {
+    let has_mod = key
+        .modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+    match key.code {
+        KeyCode::Esc => {
+            state.spaces.settings.cancel_secret_import();
+            state.mode = InputMode::Navigation;
+            state.status_line = String::from("Import secret masqué annulé");
+        }
+        KeyCode::Tab if !has_mod => {
+            state.spaces.settings.cycle_secret_target();
+            let (ns, purpose, kind, _, target_id) = state.spaces.settings.current_secret_target();
+            state.status_line = format!("Cible secret : {ns}/{purpose} ({kind}) -> {target_id}");
+        }
+        KeyCode::Enter if !has_mod => {
+            spaces::settings::SettingsState::submit_secret_import(state, backend_tx);
+            state.mode = InputMode::Navigation;
+        }
+        KeyCode::Backspace if !has_mod => state.spaces.settings.pop_masked_secret_char(),
+        KeyCode::Char(_) if !has_mod => state.spaces.settings.push_masked_secret_char(),
+        _ => {}
+    }
+}
+
 fn handle_editing_key(state: &mut TuiState, key: KeyEvent) {
     match key.code {
         KeyCode::Esc => {
+            let text = state.editor.text();
+            if state.active_space == Space::Skills {
+                state.spaces.studio.sync_draft_from_editor(text);
+            } else if state.active_space == Space::Conversations {
+                state.spaces.conversations.draft_message = text;
+            } else if state.active_space == Space::Workflows
+                && state.spaces.workflows_view == WorkflowsSubView::Automations
+            {
+                state.spaces.automations.sync_draft_from_editor(text);
+            }
             state.mode = InputMode::Navigation;
             state.status_line = String::from("Retour en navigation (brouillon conservé)");
         }
@@ -160,21 +206,247 @@ fn handle_palette_key(
             let chosen = state
                 .filtered_palette_commands()
                 .get(state.palette_selected)
-                .map(|c| (c.space, c.operation, c.label));
-            if let Some((space, op, label)) = chosen {
+                .map(|c| (c.space, c.operation, c.label, c.par_group));
+            if let Some((space, op, label, par_group)) = chosen {
                 state.active_space = space;
                 state.mode = InputMode::Navigation;
+                if par_group.is_some_and(|g| g.starts_with("PAR-AUTOMATION-")) {
+                    state.spaces.workflows_view = WorkflowsSubView::Automations;
+                } else if space == Space::Workflows {
+                    state.spaces.workflows_view = WorkflowsSubView::Runs;
+                }
+                if par_group == Some("PAR-ONBOARDING-01") {
+                    state.spaces.overview_meta.sub_view = OverviewSubView::DashboardAndOnboarding;
+                }
+                if op == OperationName::BeginSecretImport {
+                    let (ns, purpose, kind, t_kind, t_id) =
+                        state.spaces.settings.current_secret_target();
+                    state
+                        .spaces
+                        .settings
+                        .open_secret_import_full(ns, purpose, kind, t_kind, &t_id);
+                    state.inspector_open = true;
+                    state.mode = InputMode::SecretEntry;
+                    state.status_line = format!(
+                        "Import secret masqué ({ns}/{t_id} — Tab: cible · Entrée: BeginSecretImport · Esc: annuler)"
+                    );
+                    return;
+                }
                 state.status_line = format!("Palette : {label} ({})", op.as_str());
                 if let Some(tx) = backend_tx
+                    && op.kind() == OperationKind::Query
                     && (space != Space::Workflows || op != OperationName::ListProjects)
                 {
-                    let _ = tx.try_send(BackendCommand::ExecuteQuery { operation: op });
+                    dispatch_palette_query(state, op, tx);
                 }
             }
         }
         KeyCode::Char(c) => {
             state.palette_query.push(c);
             state.palette_selected = 0;
+        }
+        _ => {}
+    }
+}
+
+fn dispatch_palette_query(
+    state: &mut TuiState,
+    op: OperationName,
+    tx: &mpsc::Sender<BackendCommand>,
+) {
+    let selected_project = state.spaces.overview.selected_project;
+    match op {
+        OperationName::GetOverview => {
+            let _ = tx.try_send(BackendCommand::ExecuteQuery { operation: op });
+        }
+        OperationName::GetDaemonStatus
+        | OperationName::GetHealth
+        | OperationName::ReadGuardHealth
+        | OperationName::InspectRecovery => {
+            let _ = tx.try_send(BackendCommand::Query {
+                operation: op,
+                project_id: None,
+                payload: serde_json::Map::new(),
+            });
+        }
+        OperationName::ReadSettings => {
+            let (project_id, payload) = spaces::settings::settings_query_target(selected_project);
+            let _ = tx.try_send(BackendCommand::Query {
+                operation: op,
+                project_id,
+                payload,
+            });
+        }
+        OperationName::ReadPolicySummary
+        | OperationName::ListProjects
+        | OperationName::ListAgents
+        | OperationName::ListInvocations
+        | OperationName::ListConversations
+        | OperationName::ListDecisions
+        | OperationName::ListAlerts
+        | OperationName::ListGuidedTemplates
+        | OperationName::ListDependencies
+        | OperationName::ListReports
+        | OperationName::ListConnectorAccounts
+        | OperationName::SearchAutomations
+        | OperationName::SearchSkills
+        | OperationName::SearchRoles
+        | OperationName::SearchKnowledge
+        | OperationName::ListAssignments
+        | OperationName::ListProcesses
+        | OperationName::DiscoverTerminals => {
+            let _ = tx.try_send(BackendCommand::Query {
+                operation: op,
+                project_id: selected_project,
+                payload: serde_json::Map::new(),
+            });
+        }
+        _ => dispatch_palette_target_query(state, op, selected_project, tx),
+    }
+}
+
+fn dispatch_palette_target_query(
+    state: &mut TuiState,
+    op: OperationName,
+    selected_project: Option<unleash_domain::ProjectId>,
+    tx: &mpsc::Sender<BackendCommand>,
+) {
+    match op {
+        OperationName::ListProviderProfiles => {
+            let mut payload = serde_json::Map::new();
+            payload.insert(String::from("limit"), serde_json::Value::from(50u64));
+            let _ = tx.try_send(BackendCommand::Query {
+                operation: op,
+                project_id: selected_project,
+                payload,
+            });
+        }
+        OperationName::ListWorktrees => {
+            if let Some(repo_id) = &state.spaces.workspaces.repo_id {
+                let mut payload = serde_json::Map::new();
+                payload.insert(
+                    String::from("repo_id"),
+                    serde_json::Value::String(repo_id.clone()),
+                );
+                let _ = tx.try_send(BackendCommand::Query {
+                    operation: op,
+                    project_id: selected_project,
+                    payload,
+                });
+            } else {
+                state.status_line = String::from(
+                    "Palette : ListWorktrees requiert repo_id (lancer GetProject / sélectionner projet)",
+                );
+            }
+        }
+        OperationName::GetProject | OperationName::ListRuns => {
+            if selected_project.is_some() {
+                let _ = tx.try_send(BackendCommand::Query {
+                    operation: op,
+                    project_id: selected_project,
+                    payload: serde_json::Map::new(),
+                });
+            } else {
+                state.status_line =
+                    format!("Palette : {} requiert un projet sélectionné", op.as_str());
+            }
+        }
+        OperationName::GetAgent | OperationName::GetInvocation | OperationName::ReadTerminalLog => {
+            dispatch_palette_entity_query(state, op, selected_project, tx);
+        }
+        _ => {
+            state.status_line = format!(
+                "Palette : espace ouvert — sélectionner l'élément cible pour {}",
+                op.as_str()
+            );
+        }
+    }
+}
+
+fn dispatch_palette_entity_query(
+    state: &mut TuiState,
+    op: OperationName,
+    selected_project: Option<unleash_domain::ProjectId>,
+    tx: &mpsc::Sender<BackendCommand>,
+) {
+    match op {
+        OperationName::GetAgent => {
+            if let Some(ag) = state
+                .spaces
+                .agents
+                .entries
+                .get(state.spaces.agents.selected_agent)
+            {
+                let mut payload = serde_json::Map::new();
+                payload.insert(
+                    String::from("agent_id"),
+                    serde_json::Value::String(ag.agent_id.clone()),
+                );
+                let _ = tx.try_send(BackendCommand::Query {
+                    operation: op,
+                    project_id: selected_project,
+                    payload,
+                });
+            } else {
+                state.status_line = String::from("Palette : sélectionner un agent avant GetAgent");
+            }
+        }
+        OperationName::GetInvocation => {
+            if let Some(inv) = state
+                .spaces
+                .agents
+                .invocations
+                .get(state.spaces.agents.selected_invocation)
+            {
+                let mut payload = serde_json::Map::new();
+                payload.insert(
+                    String::from("invocation_id"),
+                    serde_json::Value::String(inv.invocation_id.clone()),
+                );
+                payload.insert(
+                    String::from("after_attempt_ordinal"),
+                    serde_json::Value::from(0u64),
+                );
+                payload.insert(String::from("limit"), serde_json::Value::from(20u64));
+                let _ = tx.try_send(BackendCommand::Query {
+                    operation: op,
+                    project_id: selected_project,
+                    payload,
+                });
+            } else {
+                state.status_line =
+                    String::from("Palette : sélectionner une invocation avant GetInvocation");
+            }
+        }
+        OperationName::ReadTerminalLog => {
+            if let Some(proc_entry) = state
+                .spaces
+                .terminals
+                .processes
+                .get(state.spaces.terminals.selected_process)
+            {
+                let mut payload = serde_json::Map::new();
+                payload.insert(
+                    String::from("terminal_id"),
+                    serde_json::Value::String(proc_entry.terminal_id.clone()),
+                );
+                payload.insert(
+                    String::from("after_offset"),
+                    serde_json::Value::from(state.spaces.terminals.log_offset as u64),
+                );
+                payload.insert(
+                    String::from("max_bytes"),
+                    serde_json::Value::from(65_536u64),
+                );
+                let _ = tx.try_send(BackendCommand::Query {
+                    operation: op,
+                    project_id: proc_entry.project_id.or(selected_project),
+                    payload,
+                });
+            } else {
+                state.status_line =
+                    String::from("Palette : sélectionner un terminal avant ReadTerminalLog");
+            }
         }
         _ => {}
     }
@@ -336,6 +608,7 @@ pub fn apply_backend_update_with_transport(
         BackendUpdate::Connected { cursor } => {
             state.connection = ConnectionBanner::Connected { cursor };
             state.push_notification("Connexion IPC v2 établie avec le daemon");
+            spaces::apply_update(state, BackendUpdate::Connected { cursor }, backend_tx);
             if !state.fixture
                 && spaces::emit(
                     backend_tx,
@@ -358,6 +631,13 @@ pub fn apply_backend_update_with_transport(
         BackendUpdate::Disconnected { reason } => {
             state.authority_generation = None;
             state.workflows.disconnect(&reason);
+            spaces::apply_update(
+                state,
+                BackendUpdate::Disconnected {
+                    reason: reason.clone(),
+                },
+                backend_tx,
+            );
             state.connection = ConnectionBanner::Disconnected { reason };
             state.push_notification("Transport daemon interrompu (brouillons préservés)");
             None

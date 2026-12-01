@@ -81,6 +81,23 @@ impl Space {
         }
     }
 
+    /// Libellé compact à trois lettres pour les terminaux `80x24`.
+    #[must_use]
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Overview => "Ovw",
+            Self::Workspaces => "Wks",
+            Self::Agents => "Agt",
+            Self::Conversations => "Cnv",
+            Self::Workflows => "Wkf",
+            Self::Skills => "Skl",
+            Self::Knowledge => "Knw",
+            Self::Activity => "Act",
+            Self::Reports => "Rep",
+            Self::Settings => "Set",
+        }
+    }
+
     /// Passe à l'espace suivant.
     #[must_use]
     pub const fn next(self) -> Self {
@@ -170,6 +187,8 @@ pub enum InputMode {
     Editing,
     /// Saisie capturée par le PTY attaché (`a`, sortie par `Ctrl+]`).
     PtyAttached,
+    /// Saisie masquée d'import secret (`BeginSecretImport`, zéro stockage d'octet en clair).
+    SecretEntry,
     /// Aide contextuelle (`?`).
     Help,
 }
@@ -223,6 +242,10 @@ pub struct PaletteCommand {
     pub space: Space,
     /// Raccourci indicatif.
     pub shortcut: &'static str,
+    /// Identifiant `PAR-*` rattaché, le cas échéant.
+    pub par_group: Option<&'static str>,
+    /// Identifiant `IPC` normalisé (`op_*`).
+    pub ipc_name: &'static str,
 }
 
 /// État de connexion IPC affiché dans la barre de contexte.
@@ -486,12 +509,14 @@ impl TuiState {
         if self.notification_queue.len() >= MAX_NOTIFICATION_QUEUE {
             self.dropped_notifications = self.dropped_notifications.saturating_add(1);
             let _ = self.notification_queue.pop_front();
+            let reason = format!(
+                "File locale saturée ({} notifications écartées)",
+                self.dropped_notifications
+            );
             self.connection = ConnectionBanner::ResyncRequired {
-                reason: format!(
-                    "File locale saturée ({} notifications écartées)",
-                    self.dropped_notifications
-                ),
+                reason: reason.clone(),
             };
+            crate::spaces::mark_resync_required(self, &reason);
         }
         self.notification_queue.push_back(clean);
     }
@@ -519,6 +544,10 @@ impl TuiState {
                 needle.is_empty()
                     || cmd.label.to_lowercase().contains(&needle)
                     || cmd.operation.as_str().to_lowercase().contains(&needle)
+                    || cmd.ipc_name.to_lowercase().contains(&needle)
+                    || cmd
+                        .par_group
+                        .is_some_and(|par| par.to_lowercase().contains(&needle))
             })
             .collect()
     }
@@ -616,80 +645,5 @@ fn build_m0_agents(total: usize) -> Vec<AgentEntry> {
 }
 
 fn build_palette_commands(fixture: bool) -> Vec<PaletteCommand> {
-    vec![
-        PaletteCommand {
-            operation: OperationName::GetOverview,
-            label: "Rafraîchir Overview",
-            space: Space::Overview,
-            shortcut: "1",
-        },
-        PaletteCommand {
-            operation: OperationName::ListGuidedTemplates,
-            label: "Démarrage guidé — lister templates",
-            space: Space::Overview,
-            shortcut: "g",
-        },
-        PaletteCommand {
-            operation: OperationName::ListAgents,
-            label: "Inspecter arbre des agents",
-            space: Space::Agents,
-            shortcut: "3",
-        },
-        PaletteCommand {
-            operation: OperationName::SendHumanMessage,
-            label: "Envoyer un message N+1",
-            space: Space::Conversations,
-            shortcut: "4",
-        },
-        PaletteCommand {
-            operation: OperationName::GetWorkspaceDiff,
-            label: "Ouvrir diff de l'espace de travail",
-            space: Space::Workspaces,
-            shortcut: "2",
-        },
-        PaletteCommand {
-            operation: if fixture {
-                OperationName::ValidateWorkflowDraft
-            } else {
-                OperationName::ListProjects
-            },
-            label: if fixture {
-                "Valider brouillon workflow/procédure"
-            } else {
-                "Lister les runs d'un projet"
-            },
-            space: Space::Workflows,
-            shortcut: "5",
-        },
-        PaletteCommand {
-            operation: OperationName::SaveSkillDraft,
-            label: "Sauvegarder brouillon SKILL",
-            space: Space::Skills,
-            shortcut: "6",
-        },
-        PaletteCommand {
-            operation: OperationName::SearchKnowledge,
-            label: "Explorer connaissances et documents",
-            space: Space::Knowledge,
-            shortcut: "7",
-        },
-        PaletteCommand {
-            operation: OperationName::AcquireTerminal,
-            label: "Acquérir contrôle PTY",
-            space: Space::Activity,
-            shortcut: "a",
-        },
-        PaletteCommand {
-            operation: OperationName::ExportReport,
-            label: "Exporter rapport et preuves",
-            space: Space::Reports,
-            shortcut: "9",
-        },
-        PaletteCommand {
-            operation: OperationName::ReadSettings,
-            label: "Ouvrir paramètres locaux et AI-Guard",
-            space: Space::Settings,
-            shortcut: "0",
-        },
-    ]
+    crate::spaces::parity::build_palette_entries(fixture)
 }
