@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use unleash_domain::states::daemon::transition_daemon_mode;
 use unleash_domain::{
     ActionId, AuthorityGeneration, BackupId, CommandId, DaemonMode, EvidenceId, ProjectId,
-    ReceiptId, Revision, Sequence, Sha256Digest, TimestampMs,
+    ReceiptId, RestoreId, Revision, Sequence, Sha256Digest, TimestampMs,
 };
 use unleash_protocol::dto::{
     ApprovalDecision as DtoApprovalDecision, BeginSecretImportPayload,
@@ -29,6 +29,7 @@ use unleash_protocol::dto::{
 use unleash_protocol::{
     ClientKind, CommandEnvelope, CommandReceipt, ErrorCode, EventCursor, IpcError, QueryEnvelope,
     QueryResponse, ReasonCode, ReceiptState, RetryClass, canonical_sha256,
+    compute_command_digest_v2,
 };
 use unleash_store::decisions::{DeclassificationVerdict, RecordDeclassificationDecisionRequest};
 use unleash_store::security_recovery_ext::{
@@ -954,7 +955,7 @@ async fn handle_begin_secret_import(
     let wire_digest =
         match preflight_wire_command_blocking(&state.store, &session.actor_id, cmd, true).await? {
             WireCommandPreflight::Replay(replay) => return Ok(replay),
-            WireCommandPreflight::Proceed(d) => d,
+            WireCommandPreflight::Proceed(d) | WireCommandPreflight::ProceedExistingReceipt(d) => d,
         };
     validate_begin_secret_import_args(cmd, &payload)?;
 
@@ -1011,7 +1012,7 @@ async fn handle_begin_secret_import(
         .map_err(|_| internal_ipc_error("Exécution BeginSecretImport interrompue", Some(cid)))?
         .map_err(|e| store_error_to_ipc_error(&e, Some(cid)))?;
 
-    record_wire_sidecar_blocking(&state.store, &session.actor_id, cmd, wire_digest).await?;
+    record_wire_sidecar_blocking(&state.store, &session.actor_id, cmd, wire_digest).await;
 
     if !commit.replayed {
         publish_committed_events_ordered(
@@ -1449,7 +1450,9 @@ fn check_backup_replay_or_lineage_conn(
     check_blocked_restore: bool,
 ) -> Result<Option<CommandReceipt>, StoreError> {
     match preflight_wire_command_conn(conn, data_root, actor_id, cmd, command_digest, false)? {
-        WireCommandPreflight::Proceed(_) => Ok(None),
+        WireCommandPreflight::Proceed(_) | WireCommandPreflight::ProceedExistingReceipt(_) => {
+            Ok(None)
+        }
         WireCommandPreflight::Replay(replay) => {
             if check_blocked_restore {
                 let blocked: Option<String> = conn
@@ -1887,7 +1890,7 @@ async fn handle_validate_backup(
     let command_digest =
         match preflight_wire_command_blocking(&state.store, &session.actor_id, cmd, false).await? {
             WireCommandPreflight::Replay(replay) => return Ok(replay),
-            WireCommandPreflight::Proceed(d) => d,
+            WireCommandPreflight::Proceed(d) | WireCommandPreflight::ProceedExistingReceipt(d) => d,
         };
     let backup_id =
         validate_global_backup_command(session, cmd, payload.backup_id, "ValidateBackup")?;
@@ -2137,6 +2140,371 @@ struct RestoreBlockingArgs {
     expected_digest: Option<Sha256Digest>,
 }
 
+struct TempSnapshotDirGuard(PathBuf);
+
+impl Drop for TempSnapshotDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(unix)]
+fn set_dir_0700(dir: &Path) -> Result<(), StoreError> {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(StoreError::Io)
+}
+
+#[cfg(not(unix))]
+fn set_dir_0700(_dir: &Path) -> Result<(), StoreError> {
+    Ok(())
+}
+
+fn prepare_isolated_source_snapshot(
+    store: &UnleashStore,
+    base_cfg: &StoreConfig,
+    cid: CommandId,
+) -> Result<
+    (
+        bool,
+        Option<PathBuf>,
+        Option<PathBuf>,
+        Option<TempSnapshotDirGuard>,
+    ),
+    StoreError,
+> {
+    let restored_root = base_cfg.data_root.join("restored");
+    let snap_dir = restored_root.join(format!(".pre-source-delta-{cid}"));
+    let snap_path = snap_dir.join(format!("pre-source-delta-{cid}.sqlite"));
+    unleash_platform::assert_not_under_claude(&snap_path)
+        .map_err(|e| StoreError::InvariantViolation(e.to_string()))?;
+    std::fs::create_dir_all(&snap_dir).map_err(StoreError::Io)?;
+    set_dir_0700(&restored_root)?;
+    set_dir_0700(&snap_dir)?;
+    let guard = TempSnapshotDirGuard(snap_dir);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&snap_path)
+            .map_err(StoreError::Io)?;
+    }
+
+    let snap_path_clone = snap_path.clone();
+    let snap_res = store.read_snapshot(move |conn, _ctx| {
+        // Ouvre la vue lecture cohérente WAL puis copie instantanée sans écriture R/W concurrente.
+        let _: i64 = conn.query_row(
+            "SELECT revision FROM daemon_state WHERE singleton = 1",
+            [],
+            |r| r.get(0),
+        )?;
+        let mut snap_conn = Connection::open_with_flags(
+            &snap_path_clone,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+                | rusqlite::OpenFlags::SQLITE_OPEN_CREATE
+                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(StoreError::from_rusqlite)?;
+        {
+            let bkp = rusqlite::backup::Backup::new(conn, &mut snap_conn)
+                .map_err(StoreError::from_rusqlite)?;
+            bkp.step(-1).map_err(StoreError::from_rusqlite)?;
+        }
+        let journal_mode: String = snap_conn
+            .pragma_update_and_check(None, "journal_mode", "DELETE", |row| row.get(0))
+            .map_err(StoreError::from_rusqlite)?;
+        if !journal_mode.eq_ignore_ascii_case("delete") {
+            return Err(StoreError::RestoreIncomplete(
+                "snapshot source delta non autonome (journal_mode != DELETE)".to_owned(),
+            ));
+        }
+        drop(snap_conn);
+        std::fs::File::open(&snap_path_clone)
+            .and_then(|f| f.sync_all())
+            .map_err(StoreError::Io)?;
+        Ok(())
+    });
+
+    match snap_res {
+        Ok(()) => Ok((
+            false,
+            Some(snap_path),
+            Some(base_cfg.artifacts_dir.clone()),
+            Some(guard),
+        )),
+        Err(StoreError::StorageCorrupt(detail)) => {
+            tracing::warn!(
+                command_id = %cid,
+                error = %detail,
+                "Base active illisible/corrompue ; bascule RestoreBackup en mode manifeste de maintenance"
+            );
+            drop(guard);
+            Ok((true, None, None, None))
+        }
+        Err(other) => {
+            drop(guard);
+            Err(other)
+        }
+    }
+}
+
+struct RestoreBlockedRowArgs<'a> {
+    daemon: &'a unleash_store::DaemonStateRow,
+    backup_id_str: &'a str,
+    cmd_id: CommandId,
+    request_id: unleash_domain::RequestId,
+    command_digest: Sha256Digest,
+    actor_id: &'a unleash_domain::ActorId,
+    actor_ref: &'a str,
+    reason: &'a str,
+    ids: &'a dyn unleash_domain::IdGeneratorPort,
+    retention_days: u32,
+    now_ms: TimestampMs,
+}
+
+fn persist_restore_blocked_conn(
+    tx: &Transaction<'_>,
+    args: &RestoreBlockedRowArgs<'_>,
+) -> Result<(), StoreError> {
+    let restore_id = RestoreId::from_uuid(args.ids.new_uuid());
+    let receipt_id = ReceiptId::from_uuid(args.ids.new_uuid());
+    let restore_id_str = restore_id.to_string();
+    let src_auth_str = args.daemon.authority_generation.to_string();
+    let next_mode = if args.daemon.mode == DaemonMode::ReadOnlyRecovery {
+        DaemonMode::ReadOnlyRecovery
+    } else {
+        transition_daemon_mode(args.daemon.mode, DaemonMode::ReadOnlyRecovery)?
+    };
+    let next_daemon_rev = args.daemon.revision.next();
+
+    let (seq, rcpt_id_str) = append_backup_or_restore_event_conn(
+        tx,
+        args.daemon,
+        &BackupRestoreEvent {
+            event_id: args.ids.new_uuid(),
+            now_ms: args.now_ms,
+            aggregate_type: AggregateKind::RestoreRequest,
+            aggregate_id: &restore_id_str,
+            event_type: "RestorationBlocked",
+            actor_ref: args.actor_ref,
+            actor_id: args.actor_id,
+            command_id: args.cmd_id,
+            receipt_id,
+            payload: json!({
+                "restore_id": restore_id_str,
+                "backup_id": args.backup_id_str,
+                "source_authority_generation": src_auth_str,
+                "blocked_reason": args.reason,
+            }),
+        },
+    )?;
+
+    let accepted_at = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(args.now_ms.as_i64())
+        .unwrap_or(chrono::DateTime::UNIX_EPOCH);
+    let receipt = CommandReceipt {
+        receipt_id,
+        command_id: args.cmd_id,
+        accepted_at,
+        aggregate_id: restore_id.as_uuid(),
+        new_revision: Revision::new(1),
+        operation_id: None,
+        state: ReceiptState::Blocked,
+        event_cursor: EventCursor::new(args.daemon.stream_id, seq),
+        result_ref: Some(format!("restore:{restore_id_str}")),
+    };
+    let receipt_json = serde_json::to_string(&receipt)?;
+    let retained_until_ms = args
+        .now_ms
+        .as_i64()
+        .saturating_add(i64::from(args.retention_days).saturating_mul(86_400_000));
+    let seq_i64 = i64::try_from(seq.as_u64()).unwrap_or(0);
+    tx.execute(
+        "INSERT INTO command_receipts
+         (actor_id, command_id, authority_generation, receipt_id, request_id,
+          command_type, command_digest, aggregate_id, state, response_state,
+          response_json, response_retained_until_ms, first_event_seq, last_event_seq,
+          committed_at_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, 'RestoreBackup', ?6, ?7, 'blocked', 'full',
+                 ?8, ?9, ?10, ?10, ?11)",
+        params![
+            args.actor_id.as_str(),
+            args.cmd_id.to_string(),
+            src_auth_str,
+            rcpt_id_str,
+            args.request_id.to_string(),
+            args.command_digest.as_prefixed_str(),
+            restore_id_str,
+            receipt_json,
+            retained_until_ms,
+            seq_i64,
+            args.now_ms.as_i64(),
+        ],
+    )?;
+    tx.execute(
+        "INSERT INTO restore_requests
+         (restore_id, command_receipt_id, backup_id, source_authority_generation,
+          state, blocked_reason, capsule_object_hash, revision)
+         VALUES (?1, ?2, ?3, ?4, 'blocked', ?5, NULL, 1)",
+        params![
+            restore_id_str,
+            rcpt_id_str,
+            args.backup_id_str,
+            src_auth_str,
+            args.reason
+        ],
+    )?;
+    tx.execute(
+        "UPDATE daemon_state SET mode = ?1, revision = ?2 WHERE singleton = 1",
+        params![
+            next_mode.to_string(),
+            i64::try_from(next_daemon_rev.as_u64()).unwrap_or(1)
+        ],
+    )?;
+    Ok(())
+}
+
+fn commit_restore_blocked_tx(
+    store: &UnleashStore,
+    backup_id: BackupId,
+    cmd: &CommandEnvelope,
+    command_digest: Sha256Digest,
+    actor_id: &unleash_domain::ActorId,
+    actor_ref: &str,
+    reason: &str,
+) -> Result<(), StoreError> {
+    let actor_owned = actor_id.clone();
+    let actor_ref_owned = actor_ref.to_owned();
+    let retention_days = store.config().default_receipt_retention_days;
+    let ids = Arc::clone(&store.config().id_generator);
+    let backup_id_str = backup_id.to_string();
+    let reason_owned = reason.to_owned();
+    let cmd_id = cmd.command_id;
+    let req_id = cmd.request_id;
+    let cmd_auth = cmd.authority_generation;
+    store.execute_in_writer_tx(WriteCriticality::Critical, move |tx, now_ms| {
+        let daemon = read_daemon_row_conn(tx)?;
+        if daemon.authority_generation != cmd_auth {
+            return Err(StoreError::StaleAuthorityGeneration {
+                expected: daemon.authority_generation,
+                actual: cmd_auth,
+                command_id: Some(cmd_id),
+            });
+        }
+        let existing: Option<String> = tx
+            .query_row(
+                "SELECT receipt_id FROM command_receipts WHERE actor_id = ?1 AND command_id = ?2",
+                params![actor_owned.as_str(), cmd_id.to_string()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if existing.is_some() {
+            return Ok(());
+        }
+        persist_restore_blocked_conn(
+            tx,
+            &RestoreBlockedRowArgs {
+                daemon: &daemon,
+                backup_id_str: &backup_id_str,
+                cmd_id,
+                request_id: req_id,
+                command_digest,
+                actor_id: &actor_owned,
+                actor_ref: &actor_ref_owned,
+                reason: &reason_owned,
+                ids: ids.as_ref(),
+                retention_days,
+                now_ms,
+            },
+        )
+    })
+}
+
+fn record_restore_blocked_best_effort(
+    args: &RestoreBlockingArgs,
+    source_db_unreadable: bool,
+    reason: &str,
+) {
+    if source_db_unreadable {
+        return;
+    }
+    if let Err(persist_err) = commit_restore_blocked_tx(
+        &args.store,
+        args.backup_id,
+        &args.cmd,
+        args.command_digest,
+        &args.actor_id,
+        &args.actor_ref,
+        reason,
+    ) {
+        tracing::warn!(
+            command_id = %args.cmd.command_id,
+            error = %persist_err,
+            "Impossible d'enregistrer restore_requests='blocked' dans la base source"
+        );
+    }
+}
+
+fn run_restore_activation_with_snapshot(
+    args: &RestoreBlockingArgs,
+    base_cfg: &StoreConfig,
+    backup_dir: PathBuf,
+    cur_mode: DaemonMode,
+) -> Result<unleash_store::RestoreActivationResult, IpcError> {
+    let cid = args.cmd.command_id;
+    let (source_db_unreadable, source_db_path, source_artifacts_dir, snap_guard) =
+        match prepare_isolated_source_snapshot(&args.store, base_cfg, cid) {
+            Ok(prepared) => prepared,
+            Err(err) => {
+                args.state.set_mode(cur_mode);
+                return Err(store_error_to_ipc_error(&err, Some(cid)));
+            }
+        };
+
+    let target_data_root = base_cfg.data_root.join("restored").join(cid.to_string());
+    let target_config = StoreConfig::new(&target_data_root);
+    let target_db_path = target_config.db_path.clone();
+    let neutralizer = Arc::new(DaemonExecutorNeutralizer {
+        state: Arc::clone(&args.state),
+    });
+    let activation_res = UnleashStore::restore_backup(
+        RestoreBackupRequest {
+            backup_dir,
+            target_data_root,
+            command_id: cid,
+            actor_id: args.actor_id.as_str().to_owned(),
+            command_digest: args.command_digest,
+            source_authority_generation: args.cmd.authority_generation,
+            source_db_unreadable,
+            source_db_path,
+            source_artifacts_dir,
+            neutralizer,
+        },
+        target_config,
+    );
+    drop(snap_guard);
+
+    match activation_res {
+        Ok(act) => Ok(act),
+        Err(StoreError::RestorationBlocked(reason)) => {
+            record_restore_blocked_best_effort(args, source_db_unreadable, &reason);
+            Err(store_error_to_ipc_error(
+                &StoreError::RestorationBlocked(reason),
+                Some(cid),
+            ))
+        }
+        Err(err) => {
+            if !target_db_path.exists() {
+                args.state.set_mode(cur_mode);
+            }
+            Err(store_error_to_ipc_error(&err, Some(cid)))
+        }
+    }
+}
+
 fn execute_restore_backup_blocking(
     args: &RestoreBlockingArgs,
 ) -> Result<(CommandReceipt, bool, bool), IpcError> {
@@ -2174,36 +2542,22 @@ fn execute_restore_backup_blocking(
     let cur_mode = args.state.current_mode();
     transition_daemon_mode(cur_mode, DaemonMode::ReadOnlyRecovery)
         .map_err(|e| store_error_to_ipc_error(&StoreError::from(e), Some(cid)))?;
+    // Étape 1 F018 : entrer immédiatement en read_only_recovery dès l'acceptation précontrôlée.
+    args.state.set_mode(DaemonMode::ReadOnlyRecovery);
 
-    let _ = validate_backup_dir_and_digest(
+    if let Err(err) = validate_backup_dir_and_digest(
         cid,
         args.backup_id,
         &backup_dir,
         &base_cfg,
         args.expected_digest,
         true,
-    )?;
-    let target_data_root = base_cfg.data_root.join("restored").join(cid.to_string());
-    let target_config = StoreConfig::new(&target_data_root);
-    let neutralizer = Arc::new(DaemonExecutorNeutralizer {
-        state: Arc::clone(&args.state),
-    });
-    let activation = UnleashStore::restore_backup(
-        RestoreBackupRequest {
-            backup_dir,
-            target_data_root,
-            command_id: cid,
-            actor_id: args.actor_id.as_str().to_owned(),
-            command_digest: args.command_digest,
-            source_authority_generation: args.cmd.authority_generation,
-            source_db_unreadable: true,
-            source_db_path: None,
-            source_artifacts_dir: None,
-            neutralizer,
-        },
-        target_config,
-    )
-    .map_err(|e| store_error_to_ipc_error(&e, Some(cid)))?;
+    ) {
+        args.state.set_mode(cur_mode);
+        return Err(err);
+    }
+
+    let activation = run_restore_activation_with_snapshot(args, &base_cfg, backup_dir, cur_mode)?;
 
     let receipt = commit_restore_activated_atomic_tx(
         &args.store,
@@ -2228,8 +2582,13 @@ async fn handle_restore_backup(
         decode_command_payload(cmd, "Payload RestoreBackup invalide")?;
     let command_digest =
         match preflight_wire_command_blocking(&state.store, &session.actor_id, cmd, false).await? {
-            WireCommandPreflight::Replay(replay) => return Ok(replay),
-            WireCommandPreflight::Proceed(d) => d,
+            WireCommandPreflight::Replay(replay) if replay.state != ReceiptState::Blocked => {
+                return Ok(replay);
+            }
+            WireCommandPreflight::Replay(_) => compute_command_digest_v2(cmd).map_err(|_| {
+                internal_ipc_error("Digest filaire RestoreBackup impossible", Some(cid))
+            })?,
+            WireCommandPreflight::Proceed(d) | WireCommandPreflight::ProceedExistingReceipt(d) => d,
         };
     let backup_id =
         validate_global_backup_command(session, cmd, payload.backup_id, "RestoreBackup")?;
@@ -2963,10 +3322,11 @@ async fn handle_resume_recovered_invocation(
     let _wire_guard = acquire_wire_command_lock(&session.actor_id, cid).await;
     let payload: ResumeRecoveredInvocationPayload =
         decode_command_payload(cmd, "Payload ResumeRecoveredInvocation invalide")?;
-    let wire_digest =
+    let (wire_digest, existing_receipt) =
         match preflight_wire_command_blocking(&state.store, &session.actor_id, cmd, true).await? {
             WireCommandPreflight::Replay(replay) => return Ok(replay),
-            WireCommandPreflight::Proceed(d) => d,
+            WireCommandPreflight::Proceed(d) => (d, false),
+            WireCommandPreflight::ProceedExistingReceipt(d) => (d, true),
         };
     if payload.invocation_id.as_uuid().is_nil()
         || payload.invocation_id.as_uuid() != cmd.aggregate_id
@@ -2991,35 +3351,37 @@ async fn handle_resume_recovered_invocation(
         ));
     }
 
-    let store_check = Arc::clone(&state.store);
-    let inv_id = payload.invocation_id;
-    let cmd_proj = cmd.project_id;
-    let allowed = session.allowed_projects.clone();
-    let neut_ev = payload.neutralization_evidence_id;
-    let ctx_man = payload.context_manifest_id;
+    if !existing_receipt {
+        let store_check = Arc::clone(&state.store);
+        let inv_id = payload.invocation_id;
+        let cmd_proj = cmd.project_id;
+        let allowed = session.allowed_projects.clone();
+        let neut_ev = payload.neutralization_evidence_id;
+        let ctx_man = payload.context_manifest_id;
 
-    let scope_res = tokio::task::spawn_blocking(move || {
-        store_check.read_snapshot(move |conn, _ctx| {
-            precheck_resume_invocation_conn(
-                conn,
-                cid,
-                inv_id,
-                cmd_proj,
-                allowed.as_ref(),
-                ctx_man,
-                neut_ev,
-            )
+        let scope_res = tokio::task::spawn_blocking(move || {
+            store_check.read_snapshot(move |conn, _ctx| {
+                precheck_resume_invocation_conn(
+                    conn,
+                    cid,
+                    inv_id,
+                    cmd_proj,
+                    allowed.as_ref(),
+                    ctx_man,
+                    neut_ev,
+                )
+            })
         })
-    })
-    .await
-    .map_err(|_| {
-        internal_ipc_error(
-            "Précontrôle ResumeRecoveredInvocation interrompu",
-            Some(cid),
-        )
-    })?
-    .map_err(|e| store_error_to_ipc_error(&e, Some(cid)))?;
-    scope_res?;
+        .await
+        .map_err(|_| {
+            internal_ipc_error(
+                "Précontrôle ResumeRecoveredInvocation interrompu",
+                Some(cid),
+            )
+        })?
+        .map_err(|e| store_error_to_ipc_error(&e, Some(cid)))?;
+        scope_res?;
+    }
 
     let req = ResumeRecoveredInvocationRequest {
         command_id: cmd.command_id,
@@ -3039,7 +3401,7 @@ async fn handle_resume_recovered_invocation(
         })?
         .map_err(|e| store_error_to_ipc_error(&e, Some(cid)))?;
 
-    record_wire_sidecar_blocking(&state.store, &session.actor_id, cmd, wire_digest).await?;
+    record_wire_sidecar_blocking(&state.store, &session.actor_id, cmd, wire_digest).await;
 
     if !commit.replayed {
         publish_committed_events_ordered(
@@ -3490,95 +3852,170 @@ fn lookup_single_project_col_conn(
     }
 }
 
+fn check_object_record_ref_conn(
+    conn: &Connection,
+    object_hash: &str,
+    ref_label: &str,
+    cmd_project: Option<ProjectId>,
+    allowed: Option<&HashSet<ProjectId>>,
+    cid: CommandId,
+    require_row: bool,
+) -> Result<Option<ProjectId>, IpcError> {
+    let map_store = |e: StoreError| store_error_to_ipc_error(&e, Some(cid));
+    let row: Option<(Option<String>, String)> = conn
+        .query_row(
+            "SELECT
+                COALESCE(
+                    o.project_id,
+                    (SELECT COALESCE(a.project_id, am.project_id, rm.project_id)
+                     FROM evidence e
+                     LEFT JOIN actions a ON a.action_id = e.action_id
+                     LEFT JOIN workflow_runs ar ON ar.run_id = a.run_id
+                     LEFT JOIN missions am ON am.mission_id = ar.mission_id
+                     LEFT JOIN workflow_runs rr ON rr.run_id = e.run_id
+                     LEFT JOIN missions rm ON rm.mission_id = rr.mission_id
+                     WHERE e.object_hash = o.object_hash
+                     LIMIT 1),
+                    (SELECT ag.project_id
+                     FROM context_manifests m
+                     JOIN sessions s ON s.session_id = m.session_id
+                     JOIN agents ag ON ag.agent_id = s.agent_id
+                     WHERE m.content_hash = o.object_hash
+                     LIMIT 1),
+                    (SELECT ss.project_id
+                     FROM source_snapshots ss
+                     WHERE ss.manifest_object_hash = o.object_hash
+                     LIMIT 1)
+                ),
+                o.state
+             FROM object_records o
+             WHERE o.object_hash = ?1",
+            [object_hash],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| map_store(StoreError::from_rusqlite(e)))?;
+
+    let Some((proj_opt, obj_state)) = row else {
+        if require_row {
+            return Err(not_found_projection(&format!(
+                "Référence '{ref_label}' introuvable ou masquée"
+            ))
+            .with_command_id(cid));
+        }
+        return Ok(None);
+    };
+
+    let resolved = match parse_opt_project_id(proj_opt.as_deref()).map_err(map_store)? {
+        Some(pid) => ResolvedDeclassRefProject::Scoped(pid),
+        None => ResolvedDeclassRefProject::Global,
+    };
+    let scoped_pid =
+        check_resolved_ref_allowed(resolved, ref_label, cmd_project, allowed, cid, false)?;
+
+    if obj_state != "live" {
+        return Err(map_store(StoreError::EvidenceUnavailable(format!(
+            "objet '{ref_label}' non disponible ({obj_state})"
+        ))));
+    }
+    Ok(scoped_pid)
+}
+
 fn lookup_declass_ref_project_conn(
     conn: &Connection,
     raw_ref: &str,
+    cmd_project: Option<ProjectId>,
+    allowed: Option<&HashSet<ProjectId>>,
     cid: CommandId,
-) -> Result<(ResolvedDeclassRefProject, bool), IpcError> {
-    let map_store = |e: StoreError| store_error_to_ipc_error(&e, Some(cid));
-    let missing = || {
-        not_found_projection(&format!("Référence '{raw_ref}' introuvable ou masquée"))
-            .with_command_id(cid)
-    };
-
+) -> Result<Option<ProjectId>, IpcError> {
     if let Some(pid_raw) = raw_ref.strip_prefix("project:") {
         let pid: ProjectId = pid_raw.parse().map_err(|_| {
             invalid_command_arg(cid, &format!("project_id invalide dans '{raw_ref}'"))
         })?;
-        return Ok((ResolvedDeclassRefProject::Scoped(pid), true));
-    }
-    if let Some(sid) = raw_ref.strip_prefix("session:") {
-        return lookup_single_project_col_conn(
-            conn,
-            "SELECT a.project_id FROM sessions s JOIN agents a ON a.agent_id = s.agent_id WHERE s.session_id = ?1",
-            sid,
+        return check_resolved_ref_allowed(
+            ResolvedDeclassRefProject::Scoped(pid),
             raw_ref,
+            cmd_project,
+            allowed,
             cid,
-        );
-    }
-    if let Some(mid) = raw_ref.strip_prefix("manifest:") {
-        return lookup_single_project_col_conn(
-            conn,
-            "SELECT a.project_id FROM context_manifests m JOIN sessions s ON s.session_id = m.session_id JOIN agents a ON a.agent_id = s.agent_id WHERE m.manifest_id = ?1",
-            mid,
-            raw_ref,
-            cid,
-        );
-    }
-    if let Some(ws_id) = raw_ref.strip_prefix("workspace:") {
-        return lookup_single_project_col_conn(
-            conn,
-            "SELECT project_id FROM workspaces WHERE workspace_id = ?1",
-            ws_id,
-            raw_ref,
-            cid,
-        );
-    }
-    if let Some(wt_id) = raw_ref.strip_prefix("worktree:") {
-        return lookup_single_project_col_conn(
-            conn,
-            "SELECT project_id FROM worktrees WHERE worktree_id = ?1",
-            wt_id,
-            raw_ref,
-            cid,
-        );
-    }
-    if let Some(snap_id) = raw_ref.strip_prefix("snapshot:") {
-        return lookup_single_project_col_conn(
-            conn,
-            "SELECT project_id FROM source_snapshots WHERE snapshot_id = ?1",
-            snap_id,
-            raw_ref,
-            cid,
+            true,
         );
     }
     if let Some(obj_ref) = raw_ref
         .strip_prefix("artifact:")
         .or_else(|| raw_ref.strip_prefix("object:"))
     {
-        let row: Option<(Option<String>, String)> = conn
-            .query_row(
-                "SELECT project_id, state FROM object_records WHERE object_hash = ?1",
-                [obj_ref],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()
-            .map_err(|e| map_store(StoreError::from_rusqlite(e)))?;
-        let Some((proj_opt, st)) = row else {
-            return Err(missing());
-        };
-        if st != "live" {
-            return Err(map_store(StoreError::EvidenceUnavailable(format!(
-                "objet '{raw_ref}' non disponible ({st})"
-            ))));
-        }
-        return match parse_opt_project_id(proj_opt.as_deref()).map_err(map_store)? {
-            Some(pid) => Ok((ResolvedDeclassRefProject::Scoped(pid), false)),
-            None => Ok((ResolvedDeclassRefProject::Global, false)),
-        };
+        return check_object_record_ref_conn(
+            conn,
+            obj_ref,
+            raw_ref,
+            cmd_project,
+            allowed,
+            cid,
+            true,
+        );
     }
 
-    Ok((ResolvedDeclassRefProject::Global, false))
+    let (resolved, explicit_proj) = if let Some(sid) = raw_ref.strip_prefix("session:") {
+        lookup_single_project_col_conn(
+            conn,
+            "SELECT a.project_id FROM sessions s JOIN agents a ON a.agent_id = s.agent_id WHERE s.session_id = ?1",
+            sid,
+            raw_ref,
+            cid,
+        )?
+    } else if let Some(mid) = raw_ref.strip_prefix("manifest:") {
+        lookup_single_project_col_conn(
+            conn,
+            "SELECT a.project_id FROM context_manifests m JOIN sessions s ON s.session_id = m.session_id JOIN agents a ON a.agent_id = s.agent_id WHERE m.manifest_id = ?1",
+            mid,
+            raw_ref,
+            cid,
+        )?
+    } else if let Some(ws_id) = raw_ref.strip_prefix("workspace:") {
+        lookup_single_project_col_conn(
+            conn,
+            "SELECT project_id FROM workspaces WHERE workspace_id = ?1",
+            ws_id,
+            raw_ref,
+            cid,
+        )?
+    } else if let Some(wt_id) = raw_ref.strip_prefix("worktree:") {
+        lookup_single_project_col_conn(
+            conn,
+            "SELECT project_id FROM worktrees WHERE worktree_id = ?1",
+            wt_id,
+            raw_ref,
+            cid,
+        )?
+    } else if let Some(snap_id) = raw_ref.strip_prefix("snapshot:") {
+        lookup_single_project_col_conn(
+            conn,
+            "SELECT project_id FROM source_snapshots WHERE snapshot_id = ?1",
+            snap_id,
+            raw_ref,
+            cid,
+        )?
+    } else if let Some(profile_ref) = raw_ref.strip_prefix("profile:") {
+        lookup_single_project_col_conn(
+            conn,
+            "SELECT CASE WHEN scope_kind = 'project' THEN scope_owner_key ELSE NULL END
+             FROM provider_profiles
+             WHERE profile_version_ref = ?1 OR profile_id = ?1
+             ORDER BY profile_version DESC
+             LIMIT 1",
+            profile_ref,
+            raw_ref,
+            cid,
+        )?
+    } else {
+        return Err(invalid_command_arg(
+            cid,
+            &format!("Préfixe de référence de déclassification non reconnu : '{raw_ref}'"),
+        ));
+    };
+
+    check_resolved_ref_allowed(resolved, raw_ref, cmd_project, allowed, cid, explicit_proj)
 }
 
 fn verify_declassification_authorization_conn(
@@ -3596,47 +4033,21 @@ fn verify_declassification_authorization_conn(
         touched_projects.insert(cp);
     }
 
-    let obj_row: Option<(Option<String>, String)> = conn
-        .query_row(
-            "SELECT project_id, state FROM object_records WHERE object_hash = ?1",
-            [content_digest.as_prefixed_str()],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()
-        .map_err(|e| map_store(StoreError::from_rusqlite(e)))?;
-    if let Some((obj_proj_opt, obj_state)) = obj_row {
-        if obj_state != "live" {
-            return Err(map_store(StoreError::EvidenceUnavailable(format!(
-                "objet content_digest '{content_digest}' non disponible ({obj_state})"
-            ))));
-        }
-        if let Some(obj_pid) = parse_opt_project_id(obj_proj_opt.as_deref()).map_err(map_store)? {
-            if let Some(cp) = cmd_project
-                && obj_pid != cp
-            {
-                return Err(
-                    not_found_projection("Objet content_digest introuvable ou masqué")
-                        .with_command_id(cid),
-                );
-            }
-            if let Some(allowed_set) = allowed
-                && !allowed_set.contains(&obj_pid)
-            {
-                return Err(
-                    not_found_projection("Objet content_digest introuvable ou masqué")
-                        .with_command_id(cid),
-                );
-            }
-            touched_projects.insert(obj_pid);
-        }
+    if let Some(obj_pid) = check_object_record_ref_conn(
+        conn,
+        &content_digest.as_prefixed_str(),
+        &content_digest.to_string(),
+        cmd_project,
+        allowed,
+        cid,
+        false,
+    )? {
+        touched_projects.insert(obj_pid);
     }
 
     let mut authorized_sources = true;
     for src in sources {
-        let (resolved, explicit_proj) = lookup_declass_ref_project_conn(conn, src, cid)?;
-        if let Some(pid) =
-            check_resolved_ref_allowed(resolved, src, cmd_project, allowed, cid, explicit_proj)?
-        {
+        if let Some(pid) = lookup_declass_ref_project_conn(conn, src, cmd_project, allowed, cid)? {
             touched_projects.insert(pid);
         }
     }
@@ -3644,17 +4055,10 @@ fn verify_declassification_authorization_conn(
         authorized_sources = false;
     }
 
-    let (dest_resolved, dest_explicit_proj) =
-        lookup_declass_ref_project_conn(conn, destination, cid)?;
     let authorized_destination = true;
-    if let Some(pid) = check_resolved_ref_allowed(
-        dest_resolved,
-        destination,
-        cmd_project,
-        allowed,
-        cid,
-        dest_explicit_proj,
-    )? {
+    if let Some(pid) =
+        lookup_declass_ref_project_conn(conn, destination, cmd_project, allowed, cid)?
+    {
         touched_projects.insert(pid);
     }
 
@@ -3751,6 +4155,16 @@ async fn authorize_declassification_payload(
             "RecordDeclassificationDecision requiert aggregate_id non nul",
         ));
     }
+    if cmd.expected_revision != Revision::INITIAL {
+        return Err(store_error_to_ipc_error(
+            &StoreError::RevisionConflict {
+                current_revision: Revision::INITIAL,
+                expected_revision: cmd.expected_revision,
+                command_id: Some(cid),
+            },
+            Some(cid),
+        ));
+    }
     let Some(valid_until_raw) = payload.valid_until_ms else {
         return Err(store_error_to_ipc_error(
             &StoreError::ContractViolation {
@@ -3825,7 +4239,7 @@ async fn handle_record_declassification_decision(
     let wire_digest =
         match preflight_wire_command_blocking(&state.store, &session.actor_id, cmd, true).await? {
             WireCommandPreflight::Replay(replay) => return Ok(replay),
-            WireCommandPreflight::Proceed(d) => d,
+            WireCommandPreflight::Proceed(d) | WireCommandPreflight::ProceedExistingReceipt(d) => d,
         };
     let (
         sources,
@@ -3872,7 +4286,7 @@ async fn handle_record_declassification_decision(
         })?
         .map_err(|e| store_error_to_ipc_error(&e, Some(cid)))?;
 
-    record_wire_sidecar_blocking(&state.store, &session.actor_id, cmd, wire_digest).await?;
+    record_wire_sidecar_blocking(&state.store, &session.actor_id, cmd, wire_digest).await;
 
     if !result.replayed {
         publish_committed_events_ordered(

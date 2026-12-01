@@ -20,6 +20,9 @@ use rusqlite::{Connection, OpenFlags, params};
 use serde_json::{Map, Value, json};
 use tempfile::TempDir;
 use unleash_client::{ClientConfig, ClientError, UnleashClient};
+use unleash_daemon::executors::{
+    ExecutorRegistration, ExecutorState, RendezvousExecutorController,
+};
 use unleash_daemon::terminal_host_launcher::TerminalHostLauncher;
 use unleash_daemon::{
     AuthVerifierPort, AuthenticatedSession, DaemonConfig, DaemonHandle, DaemonStartOutcome,
@@ -125,7 +128,7 @@ fn wave3ba_process_host_driver() {
 }
 
 struct DaemonHarness {
-    _rdv: TempDir,
+    rdv: TempDir,
     data: TempDir,
     handle: DaemonHandle,
     admin: UnleashClient,
@@ -225,7 +228,7 @@ impl DaemonHarness {
                 .await
                 .unwrap();
         Self {
-            _rdv: rdv,
+            rdv,
             data,
             handle,
             admin,
@@ -1603,6 +1606,8 @@ struct SecurityFixtureIds {
     agent_b: AgentId,
     man_a: ManifestId,
     obj_digest: Sha256Digest,
+    purged_digest_alpha: Sha256Digest,
+    purged_digest_beta: Sha256Digest,
 }
 
 fn seed_security_fixtures_offline(data_root: &Path) -> SecurityFixtureIds {
@@ -1615,6 +1620,8 @@ fn seed_security_fixtures_offline(data_root: &Path) -> SecurityFixtureIds {
     let daemon_epoch = i64::try_from(daemon.daemon_epoch.as_u64()).unwrap();
 
     let obj_digest = Sha256Digest::from_bytes(b"sec-obj-live");
+    let purged_digest_alpha = Sha256Digest::from_bytes(b"sec-obj-purged");
+    let purged_digest_beta = Sha256Digest::from_bytes(b"sec-obj-b-purged");
     let approval_digest = Sha256Digest::from_bytes(b"approval-payload-v1");
     let n1_a = AgentId::from_u128(0x3ba3_0001);
     let n1_b = AgentId::from_u128(0x3ba3_0002);
@@ -1633,8 +1640,10 @@ fn seed_security_fixtures_offline(data_root: &Path) -> SecurityFixtureIds {
     let ev_purged = EvidenceId::from_u128(0x3ba3_0051);
 
     let obj_s = obj_digest.as_prefixed_str();
-    let purged_s = Sha256Digest::from_bytes(b"sec-obj-purged").as_prefixed_str();
+    let purged_s = purged_digest_alpha.as_prefixed_str();
+    let purged_b_s = purged_digest_beta.as_prefixed_str();
     let approval_dig_s = approval_digest.as_prefixed_str();
+    let auth_gen_seed = auth_gen.clone();
 
     store
         .execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
@@ -1660,6 +1669,56 @@ fn seed_security_fixtures_offline(data_root: &Path) -> SecurityFixtureIds {
                  VALUES(?1, 1, 'objects/sec-purged', 32, 'application/json', 'tombstone', ?2, ?3)",
                 params![purged_s, now_ms, PROJECT_A.to_string()],
             )?;
+            tx.execute(
+                "INSERT INTO object_records(object_hash, object_generation, relative_path, byte_length, media_type, state, created_at_ms, project_id)
+                 VALUES(?1, 1, 'objects/sec-b-purged', 32, 'application/json', 'tombstone', ?2, ?3)",
+                params![purged_b_s, now_ms, PROJECT_B.to_string()],
+            )?;
+            let proj_b_str = PROJECT_B.to_string();
+            for (idx, (pref, pid, skind, sow)) in [
+                ("ollama-local:v1", "ollama-local", "user", "default"),
+                (
+                    "prof-b-only:v1",
+                    "prof-b-only",
+                    "project",
+                    proj_b_str.as_str(),
+                ),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let off = u128::try_from(idx).unwrap();
+                let seed_rcpt = Uuid::from_u128(0x3ba3_f100 + off).to_string();
+                let seed_cmd = Uuid::from_u128(0x3ba3_f200 + off).to_string();
+                tx.execute(
+                    "INSERT INTO command_receipts
+                     (actor_id, command_id, authority_generation, receipt_id, request_id,
+                      command_type, command_digest, aggregate_id, state, response_state,
+                      response_json, response_retained_until_ms, first_event_seq, last_event_seq,
+                      committed_at_ms)
+                     VALUES('actor:fixture-sec', ?1, ?2, ?3, ?1, 'SetProviderProfile', ?4,
+                            ?5, 'completed', 'full', '{}', ?6, NULL, NULL, ?7)",
+                    params![
+                        seed_cmd,
+                        auth_gen_seed,
+                        seed_rcpt,
+                        obj_s,
+                        pref,
+                        now_ms + 86_400_000,
+                        now_ms
+                    ],
+                )?;
+                tx.execute(
+                    "INSERT INTO provider_profiles
+                     (profile_version_ref, provider_id, locality, pricing_version, source_kind,
+                      created_at_ms, profile_id, profile_version, config_object_hash, config_digest,
+                      config_json, preparation_digest, scope_kind, scope_owner_key, principal_id,
+                      actor_id, receipt_id)
+                     VALUES(?1, 'ollama', 'local_only', 'v1', 'user_declared', ?2, ?3, 1, ?4, ?4,
+                            '{}', ?4, ?5, ?6, 'uid:fixture-sec', 'actor:fixture-sec', ?7)",
+                    params![pref, now_ms, pid, obj_s, skind, sow, seed_rcpt],
+                )?;
+            }
 
             for (aid, pid) in [(n1_a, PROJECT_A), (n1_b, PROJECT_B)] {
                 tx.execute(
@@ -1775,6 +1834,8 @@ fn seed_security_fixtures_offline(data_root: &Path) -> SecurityFixtureIds {
         agent_b: n1_b,
         man_a,
         obj_digest,
+        purged_digest_alpha,
+        purged_digest_beta,
     }
 }
 
@@ -2250,7 +2311,7 @@ async fn security_recovery_12_ops_secrets_approvals_reconcile_subjects_and_resum
         json!({
             "sources": [{"source_ref": format!("project:{PROJECT_B}"), "policy_before": "confidential", "policy_after": "project"}],
             "transformation": "redact",
-            "destination": "profile:local",
+            "destination": "profile:ollama-local",
             "content_digest": fx.obj_digest,
             "scope": "session",
             "valid_until_ms": 4_102_444_800_000_i64,
@@ -2258,6 +2319,148 @@ async fn security_recovery_12_ops_secrets_approvals_reconcile_subjects_and_resum
         }),
     );
     assert_scope_denied(h.scoped.send_command(&cross_declass).await);
+
+    // B3 : objet purgé d'un autre projet doit renvoyer NotFoundOrHidden (jamais EvidenceUnavailable)
+    let cross_purged_digest = h.build_cmd(
+        "RecordDeclassificationDecision",
+        Some(PROJECT_A),
+        dec_id,
+        Revision::INITIAL,
+        json!({
+            "sources": [{"source_ref": format!("project:{PROJECT_A}"), "policy_before": "confidential", "policy_after": "project"}],
+            "transformation": "redact",
+            "destination": "profile:ollama-local",
+            "content_digest": fx.purged_digest_beta,
+            "scope": "session",
+            "valid_until_ms": 4_102_444_800_000_i64,
+            "justification": "oracle CAS cross-projet interdit sur content_digest"
+        }),
+    );
+    assert_not_found_or_hidden(h.scoped.send_command(&cross_purged_digest).await);
+    assert_not_found_or_hidden(h.admin.send_command(&cross_purged_digest).await);
+
+    for prefix in ["artifact", "object"] {
+        let cross_purged_src = h.build_cmd(
+            "RecordDeclassificationDecision",
+            Some(PROJECT_A),
+            dec_id,
+            Revision::INITIAL,
+            json!({
+                "sources": [{"source_ref": format!("{prefix}:{}", fx.purged_digest_beta.as_prefixed_str()), "policy_before": "confidential", "policy_after": "project"}],
+                "transformation": "redact",
+                "destination": "profile:ollama-local",
+                "content_digest": fx.obj_digest,
+                "scope": "session",
+                "valid_until_ms": 4_102_444_800_000_i64,
+                "justification": "oracle CAS cross-projet interdit sur artifact/object"
+            }),
+        );
+        assert_not_found_or_hidden(h.scoped.send_command(&cross_purged_src).await);
+        assert_not_found_or_hidden(h.admin.send_command(&cross_purged_src).await);
+    }
+
+    // B3 : objet purgé du même projet A doit renvoyer EvidenceUnavailable (non masqué)
+    let same_proj_purged = h.build_cmd(
+        "RecordDeclassificationDecision",
+        Some(PROJECT_A),
+        dec_id,
+        Revision::INITIAL,
+        json!({
+            "sources": [{"source_ref": format!("artifact:{}", fx.purged_digest_alpha.as_prefixed_str()), "policy_before": "confidential", "policy_after": "project"}],
+            "transformation": "redact",
+            "destination": "profile:ollama-local",
+            "content_digest": fx.obj_digest,
+            "scope": "session",
+            "valid_until_ms": 4_102_444_800_000_i64,
+            "justification": "objet purgé du même projet indisponible"
+        }),
+    );
+    match h.admin.send_command(&same_proj_purged).await {
+        Err(ClientError::Remote(e)) => {
+            assert_eq!(e.code, ErrorCode::ContractViolation);
+            assert_eq!(e.reason_code, Some(ReasonCode::EvidenceUnavailable));
+        }
+        other => panic!("EvidenceUnavailable attendu sur même projet, reçu: {other:?}"),
+    }
+
+    // B3 : profil projet B depuis projet A doit renvoyer NotFoundOrHidden
+    let cross_profile = h.build_cmd(
+        "RecordDeclassificationDecision",
+        Some(PROJECT_A),
+        dec_id,
+        Revision::INITIAL,
+        json!({
+            "sources": [{"source_ref": format!("project:{PROJECT_A}"), "policy_before": "confidential", "policy_after": "project"}],
+            "transformation": "redact",
+            "destination": "profile:prof-b-only",
+            "content_digest": fx.obj_digest,
+            "scope": "session",
+            "valid_until_ms": 4_102_444_800_000_i64,
+            "justification": "profil autre projet interdit"
+        }),
+    );
+    assert_not_found_or_hidden(h.scoped.send_command(&cross_profile).await);
+
+    // B3 : préfixes inconnus doivent renvoyer InvalidArgument (jamais Global par défaut)
+    let unknown_prefix_src = h.build_cmd(
+        "RecordDeclassificationDecision",
+        Some(PROJECT_A),
+        dec_id,
+        Revision::INITIAL,
+        json!({
+            "sources": [{"source_ref": "rogue:arbitrary", "policy_before": "confidential", "policy_after": "project"}],
+            "transformation": "redact",
+            "destination": "profile:ollama-local",
+            "content_digest": fx.obj_digest,
+            "scope": "session",
+            "valid_until_ms": 4_102_444_800_000_i64,
+            "justification": "préfixe source inconnu refusé"
+        }),
+    );
+    match h.admin.send_command(&unknown_prefix_src).await {
+        Err(ClientError::Remote(e)) => assert_eq!(e.code, ErrorCode::InvalidArgument),
+        other => panic!("InvalidArgument attendu sur préfixe source inconnu, reçu: {other:?}"),
+    }
+    let unknown_prefix_dest = h.build_cmd(
+        "RecordDeclassificationDecision",
+        Some(PROJECT_A),
+        dec_id,
+        Revision::INITIAL,
+        json!({
+            "sources": [{"source_ref": format!("project:{PROJECT_A}"), "policy_before": "confidential", "policy_after": "project"}],
+            "transformation": "redact",
+            "destination": "webhook:external-untracked",
+            "content_digest": fx.obj_digest,
+            "scope": "session",
+            "valid_until_ms": 4_102_444_800_000_i64,
+            "justification": "préfixe destination inconnu refusé"
+        }),
+    );
+    match h.admin.send_command(&unknown_prefix_dest).await {
+        Err(ClientError::Remote(e)) => assert_eq!(e.code, ErrorCode::InvalidArgument),
+        other => panic!("InvalidArgument attendu sur préfixe dest inconnu, reçu: {other:?}"),
+    }
+
+    // B3 : expected_revision != Revision::INITIAL doit renvoyer RevisionConflict
+    let bad_rev_declass = h.build_cmd(
+        "RecordDeclassificationDecision",
+        Some(PROJECT_A),
+        dec_id,
+        Revision::new(2),
+        json!({
+            "sources": [{"source_ref": format!("project:{PROJECT_A}"), "policy_before": "confidential", "policy_after": "project"}],
+            "transformation": "redact",
+            "destination": "profile:ollama-local",
+            "content_digest": fx.obj_digest,
+            "scope": "session",
+            "valid_until_ms": 4_102_444_800_000_i64,
+            "justification": "révision initiale requise"
+        }),
+    );
+    match h.admin.send_command(&bad_rev_declass).await {
+        Err(ClientError::Remote(e)) => assert_eq!(e.code, ErrorCode::RevisionConflict),
+        other => panic!("RevisionConflict attendu sur expected_revision != 0, reçu: {other:?}"),
+    }
 
     let cmd_declass = h.build_cmd(
         "RecordDeclassificationDecision",
@@ -2562,15 +2765,67 @@ async fn security_recovery_validate_and_restore_backup_ipc() {
         .path()
         .join("restored")
         .join(cmd_restore.command_id.to_string());
-    let restored_auth = tokio::task::spawn_blocking(move || {
-        let restored_store = UnleashStore::open(StoreConfig::new(target_root)).unwrap();
+    let target_root_ro = target_root.clone();
+    let (restored_auth, restored_coverage) = tokio::task::spawn_blocking(move || {
+        let restored_store = UnleashStore::open(StoreConfig::new(&target_root_ro)).unwrap();
         let auth = restored_store.active_authority_generation().unwrap();
+        let cov: String = restored_store
+            .read_snapshot(|conn, _| {
+                Ok(conn.query_row(
+                    "SELECT coverage FROM restore_imports ORDER BY rowid DESC LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
         restored_store.shutdown().unwrap();
-        auth
+        (auth, cov)
     })
     .await
     .unwrap();
     assert_ne!(restored_auth, h.auth_gen());
+    assert_eq!(
+        restored_coverage, "complete",
+        "RestoreBackup sur base active saine doit produire CapsuleCoverage::Complete (B1)"
+    );
+
+    // B2 : nouvelle commande mutante en ReadOnlyRecovery doit être rejetée dès preflight_wire_command_conn
+    // sans exécuter git ni précontrôle de chemin (RetireWorktree avec chemin factice -> RecoveryInProgress, jamais InvalidArgument).
+    let retire_in_ro = h.build_cmd(
+        "RetireWorktree",
+        Some(PROJECT_A),
+        Uuid::from_u128(0x3ba5_9001),
+        Revision::new(1),
+        json!({
+            "worktree_id": Uuid::from_u128(0x3ba5_9001).to_string(),
+            "path": "/tmp/never-invoke-git-in-read-only-recovery",
+            "reason": "interdit en read_only_recovery"
+        }),
+    );
+    match h.admin.send_command(&retire_in_ro).await {
+        Err(ClientError::Remote(e)) => {
+            assert_eq!(e.code, ErrorCode::ResourceBusy);
+            assert_eq!(e.reason_code, Some(ReasonCode::RecoveryInProgress));
+        }
+        other => panic!("RecoveryInProgress attendu en read_only_recovery (B2), reçu: {other:?}"),
+    }
+
+    let begin_in_ro = h.build_cmd(
+        "BeginSecretImport",
+        Some(PROJECT_A),
+        Uuid::from_u128(0x3ba5_9002),
+        Revision::INITIAL,
+        json!({"namespace": "n", "purpose": "p", "target_kind": "k"}),
+    );
+    match h.admin.send_command(&begin_in_ro).await {
+        Err(ClientError::Remote(e)) => {
+            assert_eq!(e.code, ErrorCode::ResourceBusy);
+            assert_eq!(e.reason_code, Some(ReasonCode::RecoveryInProgress));
+        }
+        other => panic!(
+            "RecoveryInProgress attendu sur BeginSecretImport en read_only_recovery, reçu: {other:?}"
+        ),
+    }
 
     let q_status = QueryEnvelope {
         protocol_version: ProtocolVersion,
@@ -2583,7 +2838,7 @@ async fn security_recovery_validate_and_restore_backup_ipc() {
     let mode: DaemonMode = serde_json::from_value(status.result["mode"].clone()).unwrap();
     assert_eq!(mode, DaemonMode::ReadOnlyRecovery);
 
-    // Vérifier persistance SQLite de daemon_state.mode = 'read_only_recovery' + restore_requests (E4) avant arrêt
+    // Vérifier persistance SQLite de daemon_state.mode = 'read_only_recovery' + restore_requests + coverage 'complete'
     let db_path = h.db_path();
     let ro = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
     let db_mode: String = ro
@@ -2602,6 +2857,289 @@ async fn security_recovery_validate_and_restore_backup_ipc() {
         )
         .unwrap();
     assert_eq!(rr_state, "handed_over");
+    let activated_cov: String = ro
+        .query_row(
+            "SELECT json_extract(payload_json, '$.coverage') FROM events WHERE event_type = 'RestoreActivated' ORDER BY sequence DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(activated_cov, "complete");
+    drop(ro);
+
+    h.handle.shutdown_graceful("test fini").await.unwrap();
+}
+
+#[tokio::test]
+async fn b2_sidecar_c2_gap_and_s5_resilience_ipc() {
+    let (mut h, fx) =
+        DaemonHarness::start_with_seed_res("3ba-c2", seed_core_admin_fixtures_offline).await;
+
+    // 1. B2 (trou C2) : RetireWorktree engagé -> supprimer le sidecar -> mutation refusée (IdempotencyConflict),
+    // rejeu identique toléré via digest SQLite sans relancer git.
+    let cmd_retire = h.build_cmd(
+        "RetireWorktree",
+        Some(PROJECT_A),
+        fx.wt_clean.as_uuid(),
+        Revision::new(1),
+        json!({
+            "worktree_id": fx.wt_clean.to_string(),
+            "path": fx.wt_clean_dir.to_string_lossy(),
+            "retention_policy": "keep_branch",
+            "reason": "retrait propre avant coupure C2"
+        }),
+    );
+    let wt_rcpt = h.admin.send_command(&cmd_retire).await.unwrap();
+
+    let sidecar_root = h.data.path().join("ipc-wire-digests");
+    let mut removed_wt_sidecar = false;
+    for entry in std::fs::read_dir(&sidecar_root).unwrap() {
+        let p = entry
+            .unwrap()
+            .path()
+            .join(format!("{}.json", cmd_retire.command_id));
+        if p.is_file() {
+            std::fs::remove_file(p).unwrap();
+            removed_wt_sidecar = true;
+        }
+    }
+    assert!(
+        removed_wt_sidecar,
+        "sidecar RetireWorktree attendu présent avant simulation C2"
+    );
+
+    let mut wt_mut = cmd_retire.clone();
+    wt_mut.request_id = RequestId::from_u128(h.alloc_id());
+    wt_mut.payload.insert(
+        "reason".to_owned(),
+        json!("payload altéré après coupure C2"),
+    );
+    assert_idempotency_conflict(h.admin.send_command(&wt_mut).await);
+
+    let wt_replay = h.replay_admin(&cmd_retire).await;
+    assert_eq!(wt_replay.receipt_id, wt_rcpt.receipt_id);
+
+    // 2. B2 (trou C2 sur RequestContextCompaction) : après commit (sessions.revision 1 -> 2),
+    // supprimer le sidecar : mutation refuse (IdempotencyConflict, zéro fuite CAS), rejeu identique rend Replay.
+    let cmd_cmp = h.build_cmd(
+        "RequestContextCompaction",
+        Some(PROJECT_A),
+        fx.sess_a.as_uuid(),
+        Revision::new(1),
+        json!({
+            "session_id": fx.sess_a,
+            "manifest_id": fx.man_a2,
+            "strategy": "summary",
+            "target_token_budget": 2048,
+            "reason": "compaction avant C2"
+        }),
+    );
+    let cmp_rcpt = h.admin.send_command(&cmd_cmp).await.unwrap();
+
+    for entry in std::fs::read_dir(&sidecar_root).unwrap() {
+        let p = entry
+            .unwrap()
+            .path()
+            .join(format!("{}.json", cmd_cmp.command_id));
+        if p.is_file() {
+            std::fs::remove_file(p).unwrap();
+        }
+    }
+    let mut cmp_mut = cmd_cmp.clone();
+    cmp_mut.request_id = RequestId::from_u128(h.alloc_id());
+    cmp_mut
+        .payload
+        .insert("strategy".to_owned(), json!("mutated_strategy"));
+    assert_idempotency_conflict(h.admin.send_command(&cmp_mut).await);
+
+    let cmp_replay = h.replay_admin(&cmd_cmp).await;
+    assert_eq!(cmp_replay.receipt_id, cmp_rcpt.receipt_id);
+
+    // 3. S5 : échec FS du sidecar après commit SQLite ne bloque ni la réponse ni la publication SubscribeEvents.
+    let mut sub_client = UnleashClient::connect(ClientConfig::new(
+        h.handle.socket_path().to_path_buf(),
+        ClientKind::Cli,
+        "wave3ba-sub-s5",
+    ))
+    .await
+    .unwrap();
+    let (_, watermark) = sub_client
+        .get_state_snapshot(
+            RequestId::from_u128(h.alloc_id()),
+            Some(PROJECT_A),
+            Map::new(),
+        )
+        .await
+        .unwrap();
+    let mut sub_stream = sub_client
+        .subscribe_events(&unleash_protocol::SubscribeEventsRequest {
+            stream_id: watermark.stream_id,
+            after_sequence: watermark.sequence,
+            project_id: Some(PROJECT_A),
+            aggregate_id: None,
+            batch_limit: 32,
+        })
+        .await
+        .unwrap();
+
+    // Bloquer la création du répertoire sidecar avec un fichier régulier (même sous root Docker).
+    std::fs::remove_dir_all(&sidecar_root).unwrap();
+    std::fs::write(&sidecar_root, b"sidecar-fs-blocked").unwrap();
+
+    let cmd_sec_s5 = h.build_cmd(
+        "BeginSecretImport",
+        Some(PROJECT_A),
+        Uuid::from_u128(0x3ba6_7701),
+        Revision::INITIAL,
+        json!({
+            "namespace": "provider",
+            "purpose": "s5_sidecar_failure_resilience",
+            "target_kind": "provider_profile",
+            "scope_kind": "project",
+            "scope_id": PROJECT_A.to_string()
+        }),
+    );
+    let s5_rcpt = h.admin.send_command(&cmd_sec_s5).await.unwrap();
+    let ev_frame = tokio::time::timeout(Duration::from_secs(5), sub_stream.next_frame())
+        .await
+        .expect("événement attendu malgré échec sidecar (S5)")
+        .unwrap()
+        .expect("trame événement non vide");
+    let matched_event = match ev_frame {
+        unleash_protocol::SubscribeEventsFrame::Events { events, .. } => events
+            .iter()
+            .any(|ev| ev.event_type == "SecretImportSessionStarted"),
+        _ => false,
+    };
+    assert!(
+        matched_event,
+        "l'événement SecretImportSessionStarted doit être publié même si write_wire_sidecar échoue (S5); reçu seq={}",
+        s5_rcpt.event_cursor.sequence
+    );
+    drop(sub_stream);
+    h.handle.shutdown_graceful("test fini").await.unwrap();
+}
+
+#[tokio::test]
+async fn b1_restore_blocked_persisted_in_source_and_quarantined_ipc() {
+    let mut h = DaemonHarness::start("3ba-bkp-blk").await;
+    h.create_projects().await;
+
+    // B1 : RestorationBlocked doit persister restore_requests.state = 'blocked' dans la base active
+    // et conserver ReadOnlyRecovery sans activer de base cible.
+    let bkp_id = BackupId::from_u128(0x3ba6_8801);
+    let cmd_bkp = h.build_cmd(
+        "RequestBackup",
+        None,
+        bkp_id.as_uuid(),
+        Revision::INITIAL,
+        json!({}),
+    );
+    h.admin.send_command(&cmd_bkp).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let q = h.build_query("GetBackupManifest", None, json!({"backup_id": bkp_id}));
+            let res = h.admin.query(&q).await.unwrap();
+            if res.result["state"] == "completed" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    RendezvousExecutorController::upsert_registration(
+        h.rdv.path(),
+        ExecutorRegistration {
+            executor_id: String::from("host-non-neutralized"),
+            data_root: h.data.path().to_path_buf(),
+            pid: None,
+            boot_identity: None,
+            start_identity: None,
+            os_identity: None,
+            state: ExecutorState::Unknown,
+        },
+    )
+    .unwrap();
+
+    let cmd_rest_blocked = h.build_cmd(
+        "RestoreBackup",
+        None,
+        bkp_id.as_uuid(),
+        Revision::INITIAL,
+        json!({
+            "backup_id": bkp_id,
+            "confirm_exclusive_recovery": true,
+            "reason": "test RestorationBlocked avec hôte unknown"
+        }),
+    );
+    match h.admin.send_command(&cmd_rest_blocked).await {
+        Err(ClientError::Remote(e)) => {
+            assert_eq!(e.reason_code, Some(ReasonCode::RestorationBlocked));
+        }
+        other => panic!("RestorationBlocked attendu (B1), reçu: {other:?}"),
+    }
+    let mut blocked_replay = cmd_rest_blocked.clone();
+    blocked_replay.request_id = RequestId::from_u128(h.alloc_id());
+    match h.admin.send_command(&blocked_replay).await {
+        Err(ClientError::Remote(e)) => {
+            assert_eq!(e.reason_code, Some(ReasonCode::RestorationBlocked));
+        }
+        other => panic!("Rejeu RestorationBlocked attendu (B1), reçu: {other:?}"),
+    }
+
+    let q_status = QueryEnvelope {
+        protocol_version: ProtocolVersion,
+        request_id: RequestId::from_u128(h.alloc_id()),
+        query_type: "GetDaemonStatus".to_owned(),
+        project_id: None,
+        payload: Map::new(),
+    };
+    let status = h.admin.query(&q_status).await.unwrap();
+    let mode: DaemonMode = serde_json::from_value(status.result["mode"].clone()).unwrap();
+    assert_eq!(mode, DaemonMode::ReadOnlyRecovery);
+
+    let q_insp = h.build_query("InspectRecovery", None, json!({}));
+    let insp = h.admin.query(&q_insp).await.unwrap();
+    let rr_arr = insp.result["restore_requests"].as_array().unwrap();
+    assert!(
+        rr_arr
+            .iter()
+            .any(|item| item["state"] == "blocked" && item["backup_id"] == bkp_id.to_string()),
+        "InspectRecovery doit exposer restore_requests.state='blocked' (B1)"
+    );
+    assert!(
+        !h.data
+            .path()
+            .join("restored")
+            .join(cmd_rest_blocked.command_id.to_string())
+            .join("unleash-authority.db")
+            .exists(),
+        "aucune DB cible ne doit être créée quand RestorationBlocked survient"
+    );
+
+    let db_path = h.db_path();
+    let ro = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let (rr_cnt, db_mode): (i64, String) = (
+        ro.query_row(
+            "SELECT COUNT(*) FROM restore_requests WHERE state = 'blocked'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap(),
+        ro.query_row(
+            "SELECT mode FROM daemon_state WHERE singleton = 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap(),
+    );
+    assert_eq!(
+        rr_cnt, 1,
+        "rejeu bloqué ne doit pas dupliquer restore_requests"
+    );
+    assert_eq!(db_mode, "read_only_recovery");
     drop(ro);
 
     h.handle.shutdown_graceful("test fini").await.unwrap();

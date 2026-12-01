@@ -1594,9 +1594,13 @@ pub(super) fn invalid_command_arg(command_id: CommandId, message: &str) -> IpcEr
 }
 
 /// Résultat du précontrôle canonique `E1 + E2` (`authority_generation` puis idempotence filaire).
+#[derive(Debug)]
 pub(super) enum WireCommandPreflight {
-    /// Commande nouvelle (ou non encore enregistrée) : poursuivre avec le digest filaire complet.
+    /// Commande nouvelle : poursuivre avec le digest filaire complet.
     Proceed(Sha256Digest),
+    /// Reçu `SQLite` déjà engagé mais sidecar filaire absent (reprise coupure C2) :
+    /// déléguer le contrôle de digest au store sans exécuter d'effets préalables.
+    ProceedExistingReceipt(Sha256Digest),
     /// Rejeu exact déjà engagé pour la lignée courante : renvoyer le reçu sans muter.
     Replay(CommandReceipt),
 }
@@ -1731,8 +1735,41 @@ type ReceiptPreflightRow = (
     Option<String>,
 );
 
-/// Vérifie **`authority_generation` en premier (`E1`)** puis l'idempotence filaire complète (`E2`)
-/// dans un snapshot cohérent AVANT tout contrôle d'entité, scope ou révision.
+fn command_allowed_in_read_only_recovery(command_type: &str) -> bool {
+    matches!(
+        command_type,
+        "ValidateBackup"
+            | "RestoreBackup"
+            | "TransitionDaemonMode"
+            | "ReconcileAction"
+            | "ResolveActionOutcome"
+            | "ResolveActionApproval"
+            | "AcknowledgeAlert"
+            | "RevokeSecretReference"
+            | "SuspendSubject"
+            | "RevokeSubject"
+            | "PurgeHistory"
+            | "StopDaemon"
+    )
+}
+
+fn ensure_writable_mode_for_command(
+    daemon: &unleash_store::DaemonStateRow,
+    command_type: &str,
+) -> Result<(), StoreError> {
+    if daemon.mode == DaemonMode::ReadOnlyRecovery
+        && !command_allowed_in_read_only_recovery(command_type)
+    {
+        return Err(StoreError::RecoveryInProgress(format!(
+            "commande '{command_type}' refusée en mode read_only_recovery"
+        )));
+    }
+    Ok(())
+}
+
+/// Vérifie **`authority_generation` en premier (`E1`)**, puis l'idempotence filaire complète (`E2`)
+/// et la barrière `read_only_recovery` dans un snapshot cohérent AVANT tout contrôle d'entité,
+/// scope, révision ou sous-processus (`git`).
 pub(super) fn preflight_wire_command_conn(
     conn: &Connection,
     data_root: &Path,
@@ -1781,6 +1818,7 @@ pub(super) fn preflight_wire_command_conn(
         response_json,
     )) = row
     else {
+        ensure_writable_mode_for_command(&daemon, &cmd.command_type)?;
         return Ok(WireCommandPreflight::Proceed(wire_digest));
     };
 
@@ -1792,15 +1830,21 @@ pub(super) fn preflight_wire_command_conn(
     }
 
     if check_sidecar {
-        if let Some(sidecar) = read_wire_sidecar(data_root, actor_id, cmd.command_id)?
-            && (sidecar.authority_generation != daemon.authority_generation
+        if let Some(sidecar) = read_wire_sidecar(data_root, actor_id, cmd.command_id)? {
+            if sidecar.authority_generation != daemon.authority_generation
                 || sidecar.command_type != cmd.command_type
                 || sidecar.aggregate_id != cmd.aggregate_id
-                || sidecar.wire_digest != wire_digest)
-        {
-            return Err(StoreError::IdempotencyConflict {
-                command_id: cmd.command_id,
-            });
+                || sidecar.wire_digest != wire_digest
+            {
+                return Err(StoreError::IdempotencyConflict {
+                    command_id: cmd.command_id,
+                });
+            }
+        } else {
+            // Reprise après coupure C2 avant écriture sidecar : ne jamais rejouer
+            // aveuglément sans vérification de digest ni laisser muter en read_only_recovery.
+            ensure_writable_mode_for_command(&daemon, &cmd.command_type)?;
+            return Ok(WireCommandPreflight::ProceedExistingReceipt(wire_digest));
         }
     } else if stored_digest != wire_digest.as_prefixed_str() {
         return Err(StoreError::IdempotencyConflict {
@@ -1864,22 +1908,44 @@ pub(super) async fn preflight_wire_command_blocking(
 }
 
 /// Enregistre de façon bloquante le sidecar de digest filaire complet après commit.
+///
+/// Après commit `SQLite` durable, un échec FS du sidecar ne doit ni annuler le reçu
+/// ni empêcher la publication des événements : l'anomalie est journalisée (`tracing::warn!`)
+/// et `preflight_wire_command_conn` bascule sur le contrôle de digest `SQLite` du store.
 pub(super) async fn record_wire_sidecar_blocking(
     store: &Arc<UnleashStore>,
     actor_id: &unleash_domain::ActorId,
     cmd: &CommandEnvelope,
     wire_digest: Sha256Digest,
-) -> Result<(), IpcError> {
+) {
     let cid = cmd.command_id;
+    let cmd_type = cmd.command_type.clone();
     let data_root = store.config().data_root.clone();
     let actor = actor_id.clone();
     let cmd_cloned = cmd.clone();
-    tokio::task::spawn_blocking(move || {
+    match tokio::task::spawn_blocking(move || {
         write_wire_sidecar(&data_root, &actor, &cmd_cloned, wire_digest)
     })
     .await
-    .map_err(|_| internal_ipc_error("Enregistrement digest filaire interrompu", Some(cid)))?
-    .map_err(|e| store_error_to_ipc_error(&e, Some(cid)))
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            tracing::warn!(
+                command_id = %cid,
+                command_type = %cmd_type,
+                error = %err,
+                "Échec d'écriture du sidecar filaire après commit SQLite ; bascule store préservée"
+            );
+        }
+        Err(join_err) => {
+            tracing::warn!(
+                command_id = %cid,
+                command_type = %cmd_type,
+                error = %join_err,
+                "Tâche d'écriture du sidecar filaire interrompue après commit SQLite"
+            );
+        }
+    }
 }
 
 /// Vérifie qu'une entité rattachée à `entity_project` est visible par la session et `query.project_id`.
@@ -5269,7 +5335,7 @@ async fn handle_stop_process_command(
     let wire_digest =
         match preflight_wire_command_blocking(&state.store, &session.actor_id, cmd, true).await? {
             WireCommandPreflight::Replay(replay) => return Ok(replay),
-            WireCommandPreflight::Proceed(d) => d,
+            WireCommandPreflight::Proceed(d) | WireCommandPreflight::ProceedExistingReceipt(d) => d,
         };
     let cmd_project = validate_stop_process_inputs(cmd, &payload)?;
 
@@ -5312,7 +5378,7 @@ async fn handle_stop_process_command(
         .map_err(|_| internal_ipc_error("Exécution StopProcess interrompue", Some(cid)))?
         .map_err(|e| store_error_to_ipc_error(&e, Some(cid)))?;
 
-    record_wire_sidecar_blocking(&state.store, &session.actor_id, cmd, wire_digest).await?;
+    record_wire_sidecar_blocking(&state.store, &session.actor_id, cmd, wire_digest).await;
 
     if !commit.replayed {
         publish_committed_events_ordered(
@@ -5587,10 +5653,11 @@ async fn handle_retire_worktree_command(
     let _wire_guard = acquire_wire_command_lock(&session.actor_id, cid).await;
     let payload: RetireWorktreePayload =
         decode_command_payload(cmd, "Payload RetireWorktree invalide")?;
-    let wire_digest =
+    let (wire_digest, existing_receipt) =
         match preflight_wire_command_blocking(&state.store, &session.actor_id, cmd, true).await? {
             WireCommandPreflight::Replay(replay) => return Ok(replay),
-            WireCommandPreflight::Proceed(d) => d,
+            WireCommandPreflight::Proceed(d) => (d, false),
+            WireCommandPreflight::ProceedExistingReceipt(d) => (d, true),
         };
 
     let Some(cmd_project) = cmd.project_id else {
@@ -5619,8 +5686,12 @@ async fn handle_retire_worktree_command(
     )
     .await?;
 
-    let (_, _, git_dirty) = observe_worktree_git_state(Path::new(&wt_canonical_path)).await;
-    let is_dirty = git_dirty || wt_state == "dirty";
+    let is_dirty = if existing_receipt {
+        false
+    } else {
+        let (_, _, git_dirty) = observe_worktree_git_state(Path::new(&wt_canonical_path)).await;
+        git_dirty || wt_state == "dirty"
+    };
 
     let req = RetireWorktreeRequest {
         command: IntegrationCommandContext {
@@ -5659,7 +5730,7 @@ async fn handle_retire_worktree_command(
     .map_err(|_| internal_ipc_error("Exécution RetireWorktree interrompue", Some(cid)))?
     .map_err(|e| store_error_to_ipc_error(&e, Some(cid)))?;
 
-    record_wire_sidecar_blocking(&state.store, &session.actor_id, cmd, wire_digest).await?;
+    record_wire_sidecar_blocking(&state.store, &session.actor_id, cmd, wire_digest).await;
     publish_committed_events_ordered(
         state,
         receipt.event_cursor.stream_id,
@@ -5868,10 +5939,11 @@ async fn handle_request_context_compaction_command(
     let _wire_guard = acquire_wire_command_lock(&session.actor_id, cid).await;
     let payload: RequestContextCompactionPayload =
         decode_command_payload(cmd, "Payload RequestContextCompaction invalide")?;
-    let wire_digest =
+    let (wire_digest, existing_receipt) =
         match preflight_wire_command_blocking(&state.store, &session.actor_id, cmd, true).await? {
             WireCommandPreflight::Replay(replay) => return Ok(replay),
-            WireCommandPreflight::Proceed(d) => d,
+            WireCommandPreflight::Proceed(d) => (d, false),
+            WireCommandPreflight::ProceedExistingReceipt(d) => (d, true),
         };
 
     let Some(cmd_project) = cmd.project_id else {
@@ -5910,19 +5982,22 @@ async fn handle_request_context_compaction_command(
     let req_expected_rev = cmd.expected_revision;
 
     let commit = tokio::task::spawn_blocking(move || {
-        store.read_snapshot(move |conn, _ctx| {
-            validate_compaction_session_conn(
-                conn,
-                cid,
-                req_authority,
-                session_id,
-                cmd_project,
-                req_expected_rev,
-                source_manifest_arg,
-            )
-        })?;
-        let published =
-            publish_compaction_object_if_absent(&store, new_manifest_id, content_hash, &doc_bytes)?;
+        let published = if existing_receipt {
+            None
+        } else {
+            store.read_snapshot(move |conn, _ctx| {
+                validate_compaction_session_conn(
+                    conn,
+                    cid,
+                    req_authority,
+                    session_id,
+                    cmd_project,
+                    req_expected_rev,
+                    source_manifest_arg,
+                )
+            })?;
+            publish_compaction_object_if_absent(&store, new_manifest_id, content_hash, &doc_bytes)?
+        };
         match store.request_context_compaction(RequestContextCompactionRequest {
             command_id: cid,
             request_id: req_request_id,
@@ -5950,7 +6025,7 @@ async fn handle_request_context_compaction_command(
     .map_err(|_| internal_ipc_error("Exécution RequestContextCompaction interrompue", Some(cid)))?
     .map_err(|e| store_error_to_ipc_error(&e, Some(cid)))?;
 
-    record_wire_sidecar_blocking(&state.store, &session.actor_id, cmd, wire_digest).await?;
+    record_wire_sidecar_blocking(&state.store, &session.actor_id, cmd, wire_digest).await;
 
     if !commit.replayed {
         publish_committed_events_ordered(
@@ -5963,4 +6038,147 @@ async fn handle_request_context_compaction_command(
         .await;
     }
     Ok(commit.receipt)
+}
+
+#[cfg(test)]
+mod tests {
+    use unleash_domain::ActorId;
+    use unleash_protocol::ProtocolVersion;
+    use unleash_store::{
+        AggregateKind, CommandMutation, CommitCommandRequest, EventAppendSpec, StoreConfig,
+    };
+    use unleash_testkit::local_test_dir;
+
+    use super::*;
+
+    fn seed_committed_create_project_cmd(
+        store: &UnleashStore,
+        actor: &ActorId,
+        auth: AuthorityGeneration,
+        pid: ProjectId,
+        cid: CommandId,
+    ) -> CommandEnvelope {
+        let cmd = CommandEnvelope {
+            protocol_version: ProtocolVersion,
+            request_id: RequestId::from_u128(0xCA01_0011),
+            command_id: cid,
+            authority_generation: auth,
+            actor_ref: None,
+            project_id: Some(pid),
+            aggregate_id: pid.as_uuid(),
+            expected_revision: Revision::INITIAL,
+            command_type: "CreateProject".to_owned(),
+            payload: Map::new(),
+        };
+        let mut ev_p = Map::new();
+        ev_p.insert(String::from("name"), Value::String(String::from("P1")));
+        ev_p.insert(String::from("weight"), Value::from(1));
+        store
+            .commit_command(CommitCommandRequest {
+                actor_id: actor.clone(),
+                envelope: cmd.clone(),
+                target_aggregate: AggregateKind::Project,
+                operation_id: None,
+                receipt_state: ReceiptState::Completed,
+                result_ref: None,
+                retention_days_override: None,
+                fence_assertion: None,
+                mutation: CommandMutation::CreateProject {
+                    project_id: pid,
+                    name: String::from("P1"),
+                    weight: 1,
+                },
+                events: vec![EventAppendSpec {
+                    event_type: String::from("ProjectCreated"),
+                    aggregate_type: AggregateKind::Project,
+                    aggregate_id: pid.as_uuid(),
+                    aggregate_revision: Revision::new(1),
+                    project_id: Some(pid),
+                    correlation_id: pid.as_uuid(),
+                    causation_kind: EventCausationKind::Command,
+                    causation_id: None,
+                    payload: ev_p,
+                    sensitivity: Sensitivity::Project,
+                    outbox_destinations: Vec::new(),
+                }],
+                capacity_reservations: Vec::new(),
+                budget_reservations: Vec::new(),
+            })
+            .unwrap();
+        cmd
+    }
+
+    #[test]
+    fn preflight_wire_rejects_mutating_commands_in_read_only_recovery_and_closes_c2_gap() {
+        let dir = local_test_dir("core-admin-preflight").unwrap();
+        let store = UnleashStore::open(StoreConfig::new(dir.path())).unwrap();
+        let auth = store.active_authority_generation().unwrap();
+        let actor = ActorId::new(format!("uid:{}", store.config().owner_uid)).unwrap();
+        let pid = ProjectId::from_u128(0xCA01_0001);
+        let cmd = seed_committed_create_project_cmd(
+            &store,
+            &actor,
+            auth,
+            pid,
+            CommandId::from_u128(0xCA01_0010),
+        );
+        let wire_digest = compute_command_digest_v2(&cmd).unwrap();
+
+        // Avec check_sidecar = true mais sans sidecar sur disque, C2 doit retourner
+        // ProceedExistingReceipt et JAMAIS Replay sans vérification du digest.
+        let c2_res = store
+            .read_snapshot(|conn, _| {
+                preflight_wire_command_conn(conn, dir.path(), &actor, &cmd, wire_digest, true)
+            })
+            .unwrap();
+        assert!(matches!(
+            c2_res,
+            WireCommandPreflight::ProceedExistingReceipt(_)
+        ));
+
+        write_wire_sidecar(dir.path(), &actor, &cmd, wire_digest).unwrap();
+        store
+            .execute_in_writer_tx(unleash_store::WriteCriticality::Normal, |tx, _| {
+                tx.execute(
+                    "UPDATE daemon_state SET mode = 'read_only_recovery' WHERE singleton = 1",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let replay_ro = store
+            .read_snapshot(|conn, _| {
+                preflight_wire_command_conn(conn, dir.path(), &actor, &cmd, wire_digest, true)
+            })
+            .unwrap();
+        assert!(matches!(replay_ro, WireCommandPreflight::Replay(_)));
+
+        let new_retire_cmd = CommandEnvelope {
+            protocol_version: ProtocolVersion,
+            request_id: RequestId::from_u128(0xCA01_0020),
+            command_id: CommandId::from_u128(0xCA01_0021),
+            authority_generation: auth,
+            actor_ref: None,
+            project_id: Some(pid),
+            aggregate_id: Uuid::from_u128(0xCA01_0022),
+            expected_revision: Revision::new(1),
+            command_type: "RetireWorktree".to_owned(),
+            payload: Map::new(),
+        };
+        let new_digest = compute_command_digest_v2(&new_retire_cmd).unwrap();
+        let ro_err = store
+            .read_snapshot(|conn, _| {
+                preflight_wire_command_conn(
+                    conn,
+                    dir.path(),
+                    &actor,
+                    &new_retire_cmd,
+                    new_digest,
+                    true,
+                )
+            })
+            .unwrap_err();
+        assert!(matches!(ro_err, StoreError::RecoveryInProgress(_)));
+    }
 }
