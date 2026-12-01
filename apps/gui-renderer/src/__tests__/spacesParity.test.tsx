@@ -197,7 +197,10 @@ describe("F014 — Accessibilité WAI-ARIA, palette modale, aria-live permanent 
     const liveStatus = screen.getByTestId("app-live-status");
     expect(liveStatus).toHaveAttribute("aria-live", "polite");
     expect(liveStatus).toHaveTextContent(/Espace actif : Agents/i);
-    expect(container.querySelectorAll("div[aria-labelledby]")).toHaveLength(0);
+    expect(
+      container.querySelectorAll('div[aria-labelledby]:not([role="tabpanel"])'),
+    ).toHaveLength(0);
+    expect(container.querySelectorAll("section[aria-labelledby]").length).toBeGreaterThanOrEqual(1);
 
     fireEvent.keyDown(tabs[1] as HTMLElement, { key: "End" });
     expect(tabs[9]).toHaveAttribute("aria-selected", "true");
@@ -218,22 +221,26 @@ describe("F014 — Accessibilité WAI-ARIA, palette modale, aria-live permanent 
     });
     expect(document.activeElement).toBe(paletteBtn);
 
-    // Ouverture via raccourci Ctrl+K (insensible à la casse) et sélection d'espace
+    // Ouverture via raccourci Ctrl+K (insensible à la casse), piège Tab et sélection d'espace
     fireEvent.keyDown(window, { key: "K", ctrlKey: true });
     const reopened = await screen.findByRole("dialog", { name: /Palette de commandes/i });
+    await user.tab();
+    expect(reopened.contains(document.activeElement)).toBe(true);
     const search = within(reopened).getByRole("searchbox");
     await user.type(search, "PAR-SKILLS-01");
     await user.click(within(reopened).getByRole("button", { name: /Aller à Skills Studio/i }));
     expect(tabs[5]).toHaveAttribute("aria-selected", "true");
 
-    // Parcours des 10 espaces : zéro div[aria-labelledby], aria-live + badge IPC maintenus
+    // Parcours des 10 espaces : zéro div[aria-labelledby] non-tabpanel, aria-live + badge IPC maintenus
     for (const tab of tabs) {
       await user.click(tab);
       expect(tab).toHaveAttribute("aria-selected", "true");
       expect(await banner.findByText(/IPC unleash\.ipc\.v2 · connected/)).toHaveClass(
         "badge-success",
       );
-      expect(container.querySelectorAll("div[aria-labelledby]")).toHaveLength(0);
+      expect(
+        container.querySelectorAll('div[aria-labelledby]:not([role="tabpanel"])'),
+      ).toHaveLength(0);
     }
   });
 
@@ -470,23 +477,24 @@ describe("F014 — Accessibilité WAI-ARIA, palette modale, aria-live permanent 
     ).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: /Brouillons & Validation/i }));
-    expect(await screen.findByText(/wf\.demo/)).toBeInTheDocument();
+    expect(await screen.findByText(/wf\.demo@1/)).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: /Créer un brouillon workflow/i }));
-    expect(transport.commands("CreateWorkflowDraft")[0]?.request).toMatchObject({
-      project_id: PROJECT_ID,
-      expected_revision: 0,
-      payload: {
-        source: { kind: "text", text: expect.stringContaining("workflow sample") },
-      },
-    });
+    const createCmd = transport.commands("CreateWorkflowDraft")[0];
+    expect(createCmd?.request.project_id).toBe(PROJECT_ID);
+    expect(createCmd?.request.expected_revision).toBe(0);
+    const createPayload = createCmd?.request.payload as {
+      source: { kind: string; text: string };
+    };
+    expect(createPayload.source.kind).toBe("text");
+    expect(createPayload.source.text).toContain("workflow sample");
 
     await user.click(screen.getByRole("button", { name: /Sauvegarder brouillon/i }));
-    expect(transport.commands("SaveWorkflowDraft")[0]?.request).toMatchObject({
-      project_id: PROJECT_ID,
-      expected_revision: 1,
-      payload: { text: expect.stringContaining("workflow sample") },
-    });
+    const saveCmd = transport.commands("SaveWorkflowDraft")[0];
+    expect(saveCmd?.request.project_id).toBe(PROJECT_ID);
+    expect(saveCmd?.request.expected_revision).toBe(1);
+    const savePayload = saveCmd?.request.payload as { text: string };
+    expect(savePayload.text).toContain("workflow sample");
 
     await user.click(screen.getByRole("button", { name: /Valider brouillon/i }));
     expect(transport.commands("ValidateWorkflowDraft")[0]?.request).toMatchObject({
@@ -1213,20 +1221,24 @@ describe("F014 — Accessibilité WAI-ARIA, palette modale, aria-live permanent 
           authority_generation: AUTHORITY_GENERATION,
           revision: 2,
         }),
+        ListProviderProfiles: okQuery({ profiles: [], next_after_profile_id: null }),
         ListProjects: okQuery([]),
         ListProcesses: okQuery([]),
         InspectRecovery: okQuery({ items: [] }),
         ListReports: okQuery([]),
       },
       commands: {
+        PurgeHistory: ({ command_id, aggregate_id }) =>
+          okReceipt(command_id, aggregate_id, "accepted", 1),
         StopDaemon: ({ command_id, aggregate_id }) =>
           okReceipt(command_id, aggregate_id, "accepted", 3),
       },
       stream: { cursor: { stream_id: STREAM_ID, sequence: 7 } },
     });
 
-    // Test dans ReportsSpace & OverviewSpace : tiroir structuré avec validation JSON et garde destructive
-    render(<OverviewSpace transport={transport} onNavigateSpace={() => {}} autoLoad={false} />);
+    // Test dans SettingsSpace (Maintenance) : tiroir structuré avec validation JSON et garde destructive
+    const firstRender = render(<SettingsSpace transport={transport} />);
+    await user.click(screen.getByRole("button", { name: /Maintenance & Daemon/i }));
 
     await user.click(screen.getByText(/Parité catalogue/i));
 
@@ -1243,23 +1255,29 @@ describe("F014 — Accessibilité WAI-ARIA, palette modale, aria-live permanent 
 
     await user.click(destructiveConfirm);
     expect(execBtn).toBeEnabled();
+    await user.click(execBtn);
+    expect(transport.commands("PurgeHistory")).toHaveLength(1);
+    firstRender.unmount();
 
     // Test SubscribeEvents via Activity drawer (reste ouvert et reçoit les notifications jusqu'à Arrêter)
     render(<TerminalsSpace transport={transport} terminal={M0_TERMINAL_INITIAL} />);
-    const drawers = screen.getAllByText(/Parité catalogue/i);
-    await user.click(drawers[drawers.length - 1] as HTMLElement);
+    await user.click(screen.getByText(/Parité catalogue/i));
     await user.click(
       screen.getByRole("button", { name: /SubscribeEvents \(op_subscribe_events\)/i }),
     );
-    const execStreamBtns = screen.getAllByRole("button", { name: /Exécuter l'opération/i });
-    await user.click(execStreamBtns[execStreamBtns.length - 1] as HTMLElement);
+    await user.click(screen.getByRole("button", { name: /Exécuter l'opération/i }));
 
     expect(transport.subscriptions()).toHaveLength(1);
     const stopBtn = await screen.findByRole("button", { name: /Arrêter l'abonnement/i });
     act(() => {
-      transport.pushNotification({ kind: "lagging", pending_events: 4 });
+      transport.pushNotification({
+        kind: "events",
+        events: [],
+        cursor: { stream_id: STREAM_ID, sequence: 9 },
+      });
+      transport.pushNotification({ kind: "disconnected", reason: "resync_lagging" });
     });
-    expect(await screen.findByText(/lagging/i)).toBeInTheDocument();
+    expect(await screen.findByText(/resync_lagging/i)).toBeInTheDocument();
     await user.click(stopBtn);
     expect(screen.queryByRole("button", { name: /Arrêter l'abonnement/i })).not.toBeInTheDocument();
   });

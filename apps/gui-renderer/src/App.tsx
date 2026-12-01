@@ -174,28 +174,41 @@ export function App({
     }
   }, [paletteOpen]);
 
-  const handlePaletteKeyDown = (event: KeyboardEvent<HTMLDivElement>): void => {
-    if (event.key !== "Tab" || !paletteDialogRef.current) {
+  useEffect(() => {
+    if (!paletteOpen) {
       return;
     }
-    const focusables = Array.from(
-      paletteDialogRef.current.querySelectorAll<HTMLElement>(
-        'button:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])',
-      ),
-    );
-    if (focusables.length === 0) {
+    const dialogEl = paletteDialogRef.current;
+    if (!dialogEl) {
       return;
     }
-    const first = focusables[0];
-    const last = focusables[focusables.length - 1];
-    if (event.shiftKey && document.activeElement === first) {
-      event.preventDefault();
-      last?.focus();
-    } else if (!event.shiftKey && document.activeElement === last) {
-      event.preventDefault();
-      first?.focus();
-    }
-  };
+    const onDialogKeyDown = (event: globalThis.KeyboardEvent): void => {
+      if (event.key !== "Tab") {
+        return;
+      }
+      const focusables = Array.from(
+        dialogEl.querySelectorAll<HTMLElement>(
+          'button:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])',
+        ),
+      );
+      if (focusables.length === 0) {
+        return;
+      }
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault();
+        last?.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first?.focus();
+      }
+    };
+    dialogEl.addEventListener("keydown", onDialogKeyDown);
+    return () => {
+      dialogEl.removeEventListener("keydown", onDialogKeyDown);
+    };
+  }, [paletteOpen]);
 
   const handleTabKeyDown = (index: number, event: KeyboardEvent<HTMLButtonElement>): void => {
     let nextIndex: number | null = null;
@@ -305,11 +318,7 @@ export function App({
       >
         <Modal className="palette-modal">
           <Dialog aria-label="Palette de commandes OVPT Unleash">
-            <div
-              ref={paletteDialogRef}
-              className="palette-dialog panel-card"
-              onKeyDown={handlePaletteKeyDown}
-            >
+            <div ref={paletteDialogRef} className="palette-dialog panel-card">
               <div className="panel-header">
                 <h2 className="panel-title">Palette — 10 espaces &amp; 58 groupes PAR</h2>
                 <Button className="control-button" onPress={closePalette}>

@@ -623,6 +623,7 @@ function NativeSecretsSection({ transport }: { transport: TransportAdapter }) {
 
 function MaintenanceSection({ transport }: { transport: TransportAdapter }) {
   const [attempt, setAttempt] = useState(0);
+  const [confirmPurgeHistory, setConfirmPurgeHistory] = useState(false);
   const [confirmStopDaemon, setConfirmStopDaemon] = useState(false);
   const emptyReq = useMemo<GuiQueryInput>(() => ({ project_id: null, payload: {} }), []);
   const statusRead = useIpcRead(transport, "GetDaemonStatus", emptyReq, decodeDaemonMeta, attempt);
@@ -668,9 +669,29 @@ function MaintenanceSection({ transport }: { transport: TransportAdapter }) {
         >
           Reconstruire index (RebuildIndex)
         </Button>
+      </div>
+
+      <div className="space-warning-box space-mt-3">
+        <label className="space-checkbox">
+          <input
+            type="checkbox"
+            checked={confirmPurgeHistory}
+            onChange={(e) => {
+              setConfirmPurgeHistory(e.currentTarget.checked);
+            }}
+          />
+          <span>
+            Confirmer la purge irréversible sous politique{" "}
+            <code>unleash.retention.default.v1</code> (PurgeHistory)
+          </span>
+        </label>
         <Button
           className="control-button"
+          isDisabled={!confirmPurgeHistory}
           onPress={() => {
+            if (!confirmPurgeHistory) {
+              return;
+            }
             void cmd.submit("PurgeHistory", {
               projectId: null,
               aggregateId: newUuid(),
