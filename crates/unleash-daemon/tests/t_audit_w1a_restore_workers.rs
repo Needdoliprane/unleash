@@ -17,6 +17,7 @@
 #[path = "../../unleash-store/tests/support/workflow_run.rs"]
 mod workflow_run;
 
+use std::fmt::Write as _;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -28,9 +29,9 @@ use unleash_client::{
     ClientConfig, ClientError, CommandCorrelationQueue, EventStreamReader, UnleashClient,
 };
 use unleash_domain::{
-    ActorId, AgentId, AgentLevel, AuthorityGeneration, BackupId, CommandId, DaemonEpoch, DaemonMode,
-    Fence, InvocationId, InvocationState, LeaseId, MissionId, PoolId, RequestId, ReservationId,
-    Revision, Sha256Digest, WaitReason,
+    ActorId, AgentId, AgentLevel, AuthorityGeneration, BackupId, CommandId, DaemonEpoch,
+    DaemonMode, Fence, InvocationId, InvocationState, LeaseId, MissionId, PoolId, RequestId,
+    ReservationId, Revision, Sha256Digest, WaitReason,
 };
 use unleash_platform::{
     PlatformError, current_boot_identity, effective_uid, inspect_process_identity,
@@ -445,8 +446,8 @@ async fn setup_zero_call_agent_and_task(
     create_run
         .payload
         .insert("scope_ref".to_owned(), json!(scope_ref));
-    let created_run = client.send_command(&create_run).await.unwrap();
-    assert_eq!(created_run.state, ReceiptState::Completed);
+    let run_rcpt = client.send_command(&create_run).await.unwrap();
+    assert_eq!(run_rcpt.state, ReceiptState::Completed);
 
     client
         .send_command(&cmd_env(
@@ -489,7 +490,7 @@ async fn setup_zero_call_agent_and_task(
         .await
         .unwrap();
 
-    let profile_res = client
+    let profile_query = client
         .query(&qry_env(
             seq,
             Some(project_id),
@@ -502,7 +503,7 @@ async fn setup_zero_call_agent_and_task(
     let profile_ref = json!({
         "profile_id": PROFILE_ID,
         "profile_version": 1,
-        "digest": profile_res["configuration_digest"]
+        "digest": profile_query["configuration_digest"]
     });
     let scope = json!({"kind": "project", "owner_id": project_id});
     let patch = json!({
@@ -567,33 +568,17 @@ async fn setup_extra_mission_agent_and_task(
     seed: &SeededWorkflow,
     auth: AuthorityGeneration,
     seq: &mut u128,
-    mission_id: MissionId,
-    run_id: unleash_domain::RunId,
-    agent_id: AgentId,
+    ids: (MissionId, unleash_domain::RunId, AgentId),
 ) -> Uuid {
+    let (mission_id, run_id, agent_id) = ids;
     let project_id = seed.project_id;
-    let created_m = client
-        .send_command(&cmd_env(
-            auth,
-            seq,
-            Some(project_id),
-            mission_id.as_uuid(),
-            Revision::INITIAL,
-            "CreateMission",
-            json!({
-                "completion_policy": "mechanical",
-                "state": "ready"
-            }),
-        ))
-        .await
-        .unwrap();
     let mandate = client
         .send_command(&cmd_env(
             auth,
             seq,
             Some(project_id),
             mission_id.as_uuid(),
-            created_m.new_revision,
+            Revision::INITIAL,
             "AssignMission",
             json!({
                 "completion_policy": "mechanical",
@@ -745,10 +730,7 @@ async fn request_and_validate_backup(
                 .await
                 .unwrap();
             if res.result["state"] == "completed" {
-                break res.result["manifest_digest"]
-                    .as_str()
-                    .unwrap()
-                    .to_owned();
+                break res.result["manifest_digest"].as_str().unwrap().to_owned();
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
@@ -799,7 +781,9 @@ async fn wait_for_invocation_state(
     };
     tokio::time::timeout(OP_TIMEOUT, fut)
         .await
-        .unwrap_or_else(|_| panic!("timeout waiting for invocation {inv_id} state={expected_state}"))
+        .unwrap_or_else(|_| {
+            panic!("timeout waiting for invocation {inv_id} state={expected_state}")
+        })
 }
 
 // ============================================================================
@@ -868,7 +852,7 @@ async fn fun001_nominal_restore_passes_and_is_readable_by_another_client() {
 
 #[tokio::test]
 async fn fun001_restore_waits_for_active_worker_before_snapshotting_and_captures_committed_outcome()
- {
+{
     let dir = local_test_dir("fun001-worker-barrier").unwrap();
     let data = dir.path().join("data");
     let rdv = dir.path().join("rdv");
@@ -909,7 +893,8 @@ async fn fun001_restore_waits_for_active_worker_before_snapshotting_and_captures
     assert!(handle.select_packaged_worker(worker_script));
     let inv_id = assign_task_on(&mut cli, auth, &mut seq, seed.project_id, WORKER_1, task_id).await;
     let worker_pid = wait_for_marker(&started_marker).await;
-    let running = wait_for_invocation_state(&mut cli, seed.project_id, inv_id, "running", &mut seq).await;
+    let running =
+        wait_for_invocation_state(&mut cli, seed.project_id, inv_id, "running", &mut seq).await;
     assert_eq!(running.state, "running");
 
     // While worker is actively running, invoke RestoreBackup!
@@ -974,7 +959,10 @@ async fn fun001_restore_waits_for_active_worker_before_snapshotting_and_captures
         .unwrap();
     let ov: GetOverviewResponse = serde_json::from_value(ov_after.result).unwrap();
     assert_eq!(ov.mode, DaemonMode::ReadOnlyRecovery);
-    assert_eq!(ov.active_slots, 1, "reconciling invocation must keep slot held");
+    assert_eq!(
+        ov.active_slots, 1,
+        "reconciling invocation must keep slot held"
+    );
 
     // Verify target pre-restore & capsule captured the post-drain state (NOT a stale pre-drain 'running' state!).
     let target_root = data
@@ -1034,7 +1022,10 @@ async fn fun001_restore_waits_for_active_worker_before_snapshotting_and_captures
 
     drop(second_cli);
     drop(cli);
-    handle.shutdown_graceful("fun001 barrier test done").await.unwrap();
+    handle
+        .shutdown_graceful("fun001 barrier test done")
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -1126,7 +1117,9 @@ async fn fun001_restore_blocks_on_unneutralized_worker_without_early_snapshot() 
     // Let hung test script exit cleanly before shutting down daemon and test dir.
     let _ = std::fs::write(&gate_file, b"release");
     drop(cli);
-    let _ = handle.shutdown_graceful("unneutralized worker test done").await;
+    let _ = handle
+        .shutdown_graceful("unneutralized worker test done")
+        .await;
 }
 
 #[tokio::test]
@@ -1154,8 +1147,9 @@ async fn fun001_restore_blocks_on_inflight_sqlite_action_dispatch_without_early_
 
     // Seed an active in-flight broker action + unended dispatch in the live SQLite ledger.
     let store_cfg = store_config(&data);
-    blocking(move || {
-        let act_id = Uuid::from_u128(0xD15A_0001).to_string();
+    let act_id = Uuid::from_u128(0xD15A_0001).to_string();
+    let act_id_insert = act_id.clone();
+    let before_total_dispatches: i64 = blocking(move || {
         let disp_id = Uuid::from_u128(0xD15A_0002).to_string();
         let conn = Connection::open(store_cfg.db_path).unwrap();
         let epoch: i64 = conn
@@ -1175,7 +1169,7 @@ async fn fun001_restore_blocks_on_inflight_sqlite_action_dispatch_without_early_
              ) VALUES (?1, 'control_plane', 'p-audit', ?2, 'external.webhook',
                 'sha256:0000000000000000000000000000000000000000000000000000000000000001',
                 1, ?3, ?4, 1, 'dispatching', 'observe_then_decide', 1, 100, 100)",
-            rusqlite::params![act_id, seed.project_id.to_string(), auth.to_string(), epoch],
+            rusqlite::params![act_id_insert, seed.project_id.to_string(), auth.to_string(), epoch],
         )
         .unwrap();
         conn.execute(
@@ -1185,9 +1179,11 @@ async fn fun001_restore_blocks_on_inflight_sqlite_action_dispatch_without_early_
              ) VALUES (?1, ?2, 1, 'adapter-audit',
                 'sha256:0000000000000000000000000000000000000000000000000000000000000002',
                 100, NULL, 'dispatch_committed', NULL)",
-            rusqlite::params![disp_id, act_id],
+            rusqlite::params![disp_id, act_id_insert],
         )
         .unwrap();
+        conn.query_row("SELECT COUNT(*) FROM action_dispatches", [], |r| r.get(0))
+            .unwrap()
     })
     .await;
 
@@ -1225,14 +1221,27 @@ async fn fun001_restore_blocks_on_inflight_sqlite_action_dispatch_without_early_
             .exists(),
         "FUN-001: no target DB allowed when blocked on in-flight dispatch"
     );
+    assert!(
+        !data
+            .join("restored")
+            .join(format!(".pre-source-delta-{}", restore_cmd.command_id))
+            .exists(),
+        "FUN-001: no early snapshot allowed when blocked on in-flight dispatch"
+    );
 
-    // Durable restore_requests='blocked', daemon in read_only_recovery, dispatch not retried (count=1).
+    // Durable restore_requests='blocked', daemon in read_only_recovery, dispatch not retried.
     let ro = Connection::open_with_flags(
         data.join("unleash-authority.db"),
         OpenFlags::SQLITE_OPEN_READ_ONLY,
     )
     .unwrap();
-    let (rr_state, disp_cnt, db_mode): (String, i64, String) = (
+    let (rr_state, total_disp_cnt, act_disp_cnt, act_state, db_mode): (
+        String,
+        i64,
+        i64,
+        String,
+        String,
+    ) = (
         ro.query_row(
             "SELECT state FROM restore_requests ORDER BY rowid DESC LIMIT 1",
             [],
@@ -1242,6 +1251,18 @@ async fn fun001_restore_blocks_on_inflight_sqlite_action_dispatch_without_early_
         ro.query_row("SELECT COUNT(*) FROM action_dispatches", [], |r| r.get(0))
             .unwrap(),
         ro.query_row(
+            "SELECT COUNT(*) FROM action_dispatches WHERE action_id = ?1",
+            [&act_id],
+            |r| r.get(0),
+        )
+        .unwrap(),
+        ro.query_row(
+            "SELECT state FROM actions WHERE action_id = ?1",
+            [&act_id],
+            |r| r.get(0),
+        )
+        .unwrap(),
+        ro.query_row(
             "SELECT mode FROM daemon_state WHERE singleton = 1",
             [],
             |r| r.get(0),
@@ -1249,12 +1270,20 @@ async fn fun001_restore_blocks_on_inflight_sqlite_action_dispatch_without_early_
         .unwrap(),
     );
     assert_eq!(rr_state, "blocked");
-    assert_eq!(disp_cnt, 1, "active dispatch must never be auto-retried");
+    assert_eq!(
+        total_disp_cnt, before_total_dispatches,
+        "RestoreBackup must never add or retry dispatches when blocked"
+    );
+    assert_eq!(act_disp_cnt, 1, "active dispatch must never be retried");
+    assert_eq!(act_state, "dispatching");
     assert_eq!(db_mode, "read_only_recovery");
     drop(ro);
 
     drop(cli);
-    handle.shutdown_graceful("fun001 dispatch block done").await.unwrap();
+    handle
+        .shutdown_graceful("fun001 dispatch block done")
+        .await
+        .unwrap();
 }
 
 // ============================================================================
@@ -1304,9 +1333,11 @@ async fn fun007_worker_channel_eof_immediately_reconciles_while_daemon_running_a
         &seed,
         auth,
         &mut seq,
-        MissionId::from_u128(0xA202_0001),
-        unleash_domain::RunId::from_u128(0xA202_0002),
-        WORKER_2,
+        (
+            MissionId::from_u128(0xA202_0001),
+            unleash_domain::RunId::from_u128(0xA202_0002),
+            WORKER_2,
+        ),
     )
     .await;
 
@@ -1319,7 +1350,11 @@ async fn fun007_worker_channel_eof_immediately_reconciles_while_daemon_running_a
     .await
     .unwrap();
     let (_, wm) = sub_cli
-        .get_state_snapshot(RequestId::from_u128(0x5099), Some(seed.project_id), Map::new())
+        .get_state_snapshot(
+            RequestId::from_u128(0x5099),
+            Some(seed.project_id),
+            Map::new(),
+        )
         .await
         .unwrap();
     let mut events = sub_cli
@@ -1342,8 +1377,8 @@ async fn fun007_worker_channel_eof_immediately_reconciles_while_daemon_running_a
 
     // WITHOUT calling shutdown_graceful or mark_draining, daemon stays Ready and
     // InvocationReconciling MUST be observable IMMEDIATELY!
-    let proj = wait_for_invocation_state(&mut cli, seed.project_id, inv1, "reconciling", &mut seq)
-        .await;
+    let proj =
+        wait_for_invocation_state(&mut cli, seed.project_id, inv1, "reconciling", &mut seq).await;
     assert_eq!(proj.attempts.len(), 1, "zero auto-retry after EOF");
     assert_eq!(proj.attempts[0].state, "reconciling");
 
@@ -1421,131 +1456,152 @@ async fn fun007_worker_channel_eof_immediately_reconciles_while_daemon_running_a
     drop(events);
     drop(sub_cli);
     drop(cli);
-    handle.shutdown_graceful("checkpoint release next").await.unwrap();
+    handle
+        .shutdown_graceful("checkpoint release next")
+        .await
+        .unwrap();
 
     // After daemon shutdown (or via store port), prove slot cannot be released prematurely without 4 proofs,
     // and DOES release strictly after record_execution_checkpoint + complete_execution_checkpoint!
-    let store = UnleashStore::open(store_config(&data)).unwrap();
-    let (res_id, lease_id, boot_identity): (ReservationId, LeaseId, String) = store
-        .read_snapshot(|conn, _| {
-            let (res_s, att_s): (String, String) = conn.query_row(
-                "SELECT c.reservation_id, o.attempt_id
-                 FROM capacity_reservations c
-                 JOIN execution_reservation_owners o ON o.reservation_id = c.reservation_id
-                 WHERE o.invocation_id = ?1 AND c.state IN ('held', 'reconciling')
-                 ORDER BY c.created_at_ms DESC LIMIT 1",
-                [inv1.to_string()],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )?;
-            let lease_s: String = conn.query_row(
-                "SELECT lease_id FROM resource_leases
-                 WHERE owner_id = ?1 AND state != 'released'
-                 ORDER BY rowid DESC LIMIT 1",
-                [&att_s],
-                |r| r.get(0),
-            )
-            .or_else(|_| {
-                conn.query_row(
-                    "SELECT lease_id FROM resource_leases
+    let pool_id = seed.pool_id;
+    let proj_revision = proj.revision;
+    let attempt_daemon_epoch = proj.attempts[0].daemon_epoch;
+    let fence = proj.attempts[0].fence;
+    blocking(move || {
+        let store = UnleashStore::open(store_config(&data)).unwrap();
+        let (res_id, lease_id, boot_identity): (ReservationId, LeaseId, String) = store
+            .read_snapshot(|conn, _| {
+                let (res_s, att_s): (String, String) = conn.query_row(
+                    "SELECT c.reservation_id, o.attempt_id
+                     FROM capacity_reservations c
+                     JOIN execution_reservation_owners o ON o.reservation_id = c.reservation_id
+                     WHERE o.invocation_id = ?1 AND c.state IN ('held', 'reconciling')
+                     ORDER BY c.created_at_ms DESC LIMIT 1",
+                    [inv1.to_string()],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                let lease_s: String = conn
+                    .query_row(
+                        "SELECT lease_id FROM resource_leases
                      WHERE owner_id = ?1 AND state != 'released'
                      ORDER BY rowid DESC LIMIT 1",
-                    [inv1.to_string()],
+                        [&att_s],
+                        |r| r.get(0),
+                    )
+                    .or_else(|_| {
+                        conn.query_row(
+                            "SELECT lease_id FROM resource_leases
+                         WHERE owner_id = ?1 AND state != 'released'
+                         ORDER BY rowid DESC LIMIT 1",
+                            [inv1.to_string()],
+                            |r| r.get(0),
+                        )
+                    })?;
+                let boot: String = conn.query_row(
+                    "SELECT boot_identity FROM daemon_state WHERE singleton = 1",
+                    [],
                     |r| r.get(0),
-                )
-            })?;
-            let boot: String = conn.query_row(
-                "SELECT boot_identity FROM daemon_state WHERE singleton = 1",
-                [],
-                |r| r.get(0),
-            )?;
-            Ok((res_s.parse()?, lease_s.parse()?, boot))
-        })
-        .unwrap();
-    let fence = proj.attempts[0].fence;
+                )?;
+                Ok((res_s.parse()?, lease_s.parse()?, boot))
+            })
+            .unwrap();
 
-    assert!(
+        assert!(
+            store
+                .complete_execution_checkpoint(res_id, WaitReason::WaitingOwner)
+                .is_err(),
+            "slot release without 4 neutralization/checkpoint proofs must fail"
+        );
+        assert_eq!(
+            store
+                .execution_pool_state(pool_id)
+                .unwrap()
+                .current_occupation,
+            1
+        );
+
+        // Record the 4 checkpoint evidence proofs and release cleanly.
+        let ev_bytes = br#"{"proof":"neutralized"}"#;
+        let ev_hash = Sha256Digest::from_bytes(ev_bytes);
+        let prep = store
+            .prepare_object(unleash_store::PrepareObjectRequest {
+                object_hash: ev_hash,
+                byte_length: ev_bytes.len() as u64,
+                media_type: "application/json".to_owned(),
+                owner_kind: "evidence".to_owned(),
+                owner_id: "audit:fun007".to_owned(),
+            })
+            .unwrap();
+        store.write_prepared_object_bytes(&prep, ev_bytes).unwrap();
+        store
+            .publish_object_reference(unleash_store::PublishObjectReferenceRequest {
+                object_hash: ev_hash,
+                pin_id: prep.pin_id,
+                object_generation: prep.object_generation,
+                owner_kind: "evidence".to_owned(),
+                owner_id: "audit:fun007".to_owned(),
+                source_field: "proof".to_owned(),
+            })
+            .unwrap();
+        let proofs = ExecutionCheckpointObservation {
+            reservation_id: res_id,
+            unit: unleash_store::AdmissionUnit::Invocation(inv1),
+            unit_revision: Revision::new(proj_revision),
+            lease_id,
+            authority_generation: auth,
+            daemon_epoch: DaemonEpoch::new(attempt_daemon_epoch),
+            fence: Fence::new(fence),
+            boot_identity,
+            checkpoint_published: Uuid::from_u128(0xE007_0001),
+            local_model_quiescent: Uuid::from_u128(0xE007_0002),
+            continuation_neutralized: Uuid::from_u128(0xE007_0003),
+            resources_disposed: Uuid::from_u128(0xE007_0004),
+        };
+        let proof_rows: [(&str, Uuid); 4] = [
+            ("checkpoint-published", proofs.checkpoint_published),
+            ("local-model-quiescent", proofs.local_model_quiescent),
+            ("continuation-neutralized", proofs.continuation_neutralized),
+            ("resources-disposed", proofs.resources_disposed),
+        ];
+        let p_clone = proofs.clone();
+        store
+            .execute_in_writer_tx(WriteCriticality::Critical, move |tx, now| {
+                tx.execute(
+                    "INSERT OR IGNORE INTO principals(principal_id, principal_kind, actor_id, state, created_at_ms)
+                     VALUES('audit-fun007', 'service', 'service:audit-fun007', 'active', ?1)",
+                    [now.as_i64()],
+                )?;
+                for (role, id) in proof_rows {
+                    tx.execute(
+                        "INSERT INTO evidence
+                          (evidence_id, kind, snapshot_ref, object_hash, producer_id, observed_at_ms, schema_version, availability)
+                         VALUES (?1, 'observation', ?2, ?3, 'audit-fun007', ?4, 1, 'available')",
+                        rusqlite::params![
+                            id.to_string(),
+                            p_clone.evidence_binding(role),
+                            ev_hash.to_string(),
+                            now.as_i64(),
+                        ],
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        store.record_execution_checkpoint(proofs).unwrap();
         store
             .complete_execution_checkpoint(res_id, WaitReason::WaitingOwner)
-            .is_err(),
-        "slot release without 4 neutralization/checkpoint proofs must fail"
-    );
-    assert_eq!(
-        store.execution_pool_state(seed.pool_id).unwrap().current_occupation,
-        1
-    );
-
-    // Record the 4 checkpoint evidence proofs and release cleanly.
-    let ev_bytes = br#"{"proof":"neutralized"}"#;
-    let ev_hash = Sha256Digest::from_bytes(ev_bytes);
-    let prep = store
-        .prepare_object(unleash_store::PrepareObjectRequest {
-            object_hash: ev_hash,
-            byte_length: ev_bytes.len() as u64,
-            media_type: "application/json".to_owned(),
-            owner_kind: "evidence".to_owned(),
-            owner_id: "audit:fun007".to_owned(),
-        })
-        .unwrap();
-    store.write_prepared_object_bytes(&prep, ev_bytes).unwrap();
-    store
-        .publish_object_reference(unleash_store::PublishObjectReferenceRequest {
-            object_hash: ev_hash,
-            pin_id: prep.pin_id,
-            object_generation: prep.object_generation,
-            owner_kind: "evidence".to_owned(),
-            owner_id: "audit:fun007".to_owned(),
-            source_field: "proof".to_owned(),
-        })
-        .unwrap();
-    let proofs = ExecutionCheckpointObservation {
-        reservation_id: res_id,
-        unit: unleash_store::AdmissionUnit::Invocation(inv1),
-        unit_revision: Revision::new(proj.revision),
-        lease_id,
-        authority_generation: auth,
-        daemon_epoch: DaemonEpoch::new(proj.attempts[0].daemon_epoch),
-        fence: Fence::new(fence),
-        boot_identity,
-        checkpoint_published: Uuid::from_u128(0xE007_0001),
-        local_model_quiescent: Uuid::from_u128(0xE007_0002),
-        continuation_neutralized: Uuid::from_u128(0xE007_0003),
-        resources_disposed: Uuid::from_u128(0xE007_0004),
-    };
-    let proof_rows: [(&str, Uuid); 4] = [
-        ("checkpoint-published", proofs.checkpoint_published),
-        ("local-model-quiescent", proofs.local_model_quiescent),
-        ("continuation-neutralized", proofs.continuation_neutralized),
-        ("resources-disposed", proofs.resources_disposed),
-    ];
-    let p_clone = proofs.clone();
-    store
-        .execute_in_writer_tx(WriteCriticality::Critical, move |tx, now| {
-            for (role, id) in proof_rows {
-                tx.execute(
-                    "INSERT INTO evidence
-                      (evidence_id, kind, snapshot_ref, object_hash, producer_id, observed_at_ms, schema_version, availability)
-                     VALUES (?1, 'observation', ?2, ?3, 'audit-fun007', ?4, 1, 'available')",
-                    rusqlite::params![
-                        id.to_string(),
-                        p_clone.evidence_binding(role),
-                        ev_hash.to_string(),
-                        now.as_i64(),
-                    ],
-                )?;
-            }
-            Ok(())
-        })
-        .unwrap();
-    store.record_execution_checkpoint(proofs).unwrap();
-    store
-        .complete_execution_checkpoint(res_id, WaitReason::WaitingOwner)
-        .unwrap();
-    assert_eq!(
-        store.execution_pool_state(seed.pool_id).unwrap().current_occupation,
-        0,
-        "slot must release to 0 strictly after neutralization/checkpoint proof completion"
-    );
-    store.shutdown().unwrap();
+            .unwrap();
+        assert_eq!(
+            store
+                .execution_pool_state(pool_id)
+                .unwrap()
+                .current_occupation,
+            0,
+            "slot must release to 0 strictly after neutralization/checkpoint proof completion"
+        );
+        store.shutdown().unwrap();
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -1590,8 +1646,8 @@ async fn fun007_worker_eof_while_child_still_alive_reconciles_immediately_and_ne
     let child_pid = wait_for_marker(&started_marker).await;
 
     // Despite child process staying alive after closing stdout, daemon MUST immediately reconcile AND neutralize child!
-    let proj = wait_for_invocation_state(&mut cli, seed.project_id, inv1, "reconciling", &mut seq)
-        .await;
+    let proj =
+        wait_for_invocation_state(&mut cli, seed.project_id, inv1, "reconciling", &mut seq).await;
     assert_eq!(proj.attempts.len(), 1);
 
     // Wait briefly for post-reconciling kill+reap so zero orphan child remains.
@@ -1618,7 +1674,10 @@ async fn fun007_worker_eof_while_child_still_alive_reconciles_immediately_and_ne
     assert_eq!(ov.active_slots, 1, "slot held during reconciling");
 
     drop(cli);
-    let report = handle.shutdown_graceful("linger cleanup complete").await.unwrap();
+    let report = handle
+        .shutdown_graceful("linger cleanup complete")
+        .await
+        .unwrap();
     assert_eq!(report.outcome, unleash_domain::StopOutcome::Complete);
 }
 
@@ -1664,17 +1723,19 @@ async fn fun007_worker_crash_exit_code_keeps_daemon_healthy_for_subsequent_worke
         &seed,
         auth,
         &mut seq,
-        MissionId::from_u128(0xA202_0001),
-        unleash_domain::RunId::from_u128(0xA202_0002),
-        WORKER_2,
+        (
+            MissionId::from_u128(0xA202_0001),
+            unleash_domain::RunId::from_u128(0xA202_0002),
+            WORKER_2,
+        ),
     )
     .await;
 
     assert!(handle.select_packaged_worker(worker_1_script));
     let inv1 = assign_task_on(&mut cli, auth, &mut seq, seed.project_id, WORKER_1, task1).await;
     let _ = wait_for_marker(&started_1).await;
-    let proj1 = wait_for_invocation_state(&mut cli, seed.project_id, inv1, "reconciling", &mut seq)
-        .await;
+    let proj1 =
+        wait_for_invocation_state(&mut cli, seed.project_id, inv1, "reconciling", &mut seq).await;
     assert_eq!(proj1.attempts.len(), 1);
 
     // Now start a second healthy worker on task2; daemon must NOT be poisoned by task1 exiting with code 1!
@@ -1694,11 +1755,15 @@ async fn fun007_worker_crash_exit_code_keeps_daemon_healthy_for_subsequent_worke
     assert!(handle.select_packaged_worker(worker_2_script));
     let inv2 = assign_task_on(&mut cli, auth, &mut seq, seed.project_id, WORKER_2, task2).await;
     let _ = wait_for_marker(&started_2).await;
-    let proj2 = wait_for_invocation_state(&mut cli, seed.project_id, inv2, "running", &mut seq).await;
+    let proj2 =
+        wait_for_invocation_state(&mut cli, seed.project_id, inv2, "running", &mut seq).await;
     assert_eq!(proj2.state, "running");
 
     drop(cli);
-    let report = handle.shutdown_graceful("both closed cleanly").await.unwrap();
+    let report = handle
+        .shutdown_graceful("both closed cleanly")
+        .await
+        .unwrap();
     assert_eq!(report.outcome, unleash_domain::StopOutcome::Complete);
 }
 
@@ -1732,13 +1797,13 @@ async fn sec005_sequential_uploads_and_failures_never_exhaust_global_upload_budg
     let padding = "a".repeat(2100);
     let mut payload_rows = String::from("id,val\n");
     for row_idx in 0_u32..2500 {
-        payload_rows.push_str(&format!("r{row_idx},{padding}\n"));
+        let _ = writeln!(payload_rows, "r{row_idx},{padding}");
     }
     let mut queue = CommandCorrelationQueue::in_memory();
 
     for i in 0_u128..8 {
         let mut content = payload_rows.clone();
-        content.push_str(&format!("u{i},200\n"));
+        let _ = writeln!(content, "u{i},200");
         let bytes = content.as_bytes();
         let sha = Sha256Digest::from_bytes(bytes);
         seq += 1;
@@ -1767,7 +1832,13 @@ async fn sec005_sequential_uploads_and_failures_never_exhaust_global_upload_budg
         let ts = i64::try_from(i).unwrap() * 10;
         queue.enqueue(env, ts + 1).unwrap();
         let (_, rcpt) = cli
-            .upload_and_submit(&mut queue, cid, RequestId::from_u128(seq + 100), bytes, ts + 2)
+            .upload_and_submit(
+                &mut queue,
+                cid,
+                RequestId::from_u128(seq + 100),
+                bytes,
+                ts + 2,
+            )
             .await
             .unwrap();
         assert_eq!(rcpt.state, ReceiptState::Completed);
@@ -1777,7 +1848,7 @@ async fn sec005_sequential_uploads_and_failures_never_exhaust_global_upload_budg
     // One malformed CSV (~5.2 MiB) failing during parse must also release cleanly.
     let mut bad_rows = String::from("id,id\n");
     for row_idx in 0_u32..2500 {
-        bad_rows.push_str(&format!("x{row_idx},{padding}\n"));
+        let _ = writeln!(bad_rows, "x{row_idx},{padding}");
     }
     let bad_bytes = bad_rows.as_bytes();
     let bad_sha = Sha256Digest::from_bytes(bad_bytes);
@@ -1805,7 +1876,13 @@ async fn sec005_sequential_uploads_and_failures_never_exhaust_global_upload_budg
     };
     queue.enqueue(bad_env, 900).unwrap();
     let bad_err = cli
-        .upload_and_submit(&mut queue, bad_cid, RequestId::from_u128(seq + 2), bad_bytes, 901)
+        .upload_and_submit(
+            &mut queue,
+            bad_cid,
+            RequestId::from_u128(seq + 2),
+            bad_bytes,
+            901,
+        )
         .await
         .unwrap_err();
     match bad_err {
@@ -1820,11 +1897,15 @@ async fn sec005_sequential_uploads_and_failures_never_exhaust_global_upload_budg
 }
 
 trait SubscribeExt {
-    async fn next_events_only_timeout_helper_or_next_frame(&mut self) -> Option<SubscribeEventsFrame>;
+    async fn next_events_only_timeout_helper_or_next_frame(
+        &mut self,
+    ) -> Option<SubscribeEventsFrame>;
 }
 
 impl SubscribeExt for EventStreamReader {
-    async fn next_events_only_timeout_helper_or_next_frame(&mut self) -> Option<SubscribeEventsFrame> {
+    async fn next_events_only_timeout_helper_or_next_frame(
+        &mut self,
+    ) -> Option<SubscribeEventsFrame> {
         self.next_frame().await.ok().flatten()
     }
 }

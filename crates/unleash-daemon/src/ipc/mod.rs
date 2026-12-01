@@ -65,17 +65,24 @@ tokio::task_local! {
     static PENDING_COMMAND_UPLOAD: Mutex<Option<ConnectionUploadSlot>>;
 }
 
-/// Plafond mémoire RAM global partagé pour tous les téléversements `client_upload` en vol.
+/// Plafond mémoire RAM global partagé pour les octets bruts assemblés des téléversements
+/// `client_upload` (`assembled_upload_bytes_reserved`).
+///
+/// La réservation est acquise dès la réception des segments sur la connexion IPC, reste attachée
+/// en RAII à [`AssembledUpload`] pendant l'assemblage, le décodage/parsing CSV et la persistance
+/// SQLite/CAS dans `ImportAutomationData`, puis n'est libérée qu'à la consommation/destruction des
+/// octets (succès comme échec). Ce compteur borne uniquement la charge utile brute assemblée, et
+/// non les allocations transitoires produites par le parseur CSV.
 #[derive(Clone, Debug)]
 struct UploadMemoryBudget {
-    in_flight_bytes: Arc<AtomicUsize>,
+    assembled_upload_bytes_reserved: Arc<AtomicUsize>,
     max_bytes: usize,
 }
 
 impl UploadMemoryBudget {
     fn new(max_bytes: usize) -> Self {
         Self {
-            in_flight_bytes: Arc::new(AtomicUsize::new(0)),
+            assembled_upload_bytes_reserved: Arc::new(AtomicUsize::new(0)),
             max_bytes,
         }
     }
@@ -87,7 +94,7 @@ impl UploadMemoryBudget {
                 reserved_bytes: 0,
             });
         }
-        self.in_flight_bytes
+        self.assembled_upload_bytes_reserved
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                 let next = current.checked_add(additional)?;
                 (next <= self.max_bytes).then_some(next)
@@ -104,7 +111,7 @@ impl UploadMemoryBudget {
             return true;
         }
         let ok = self
-            .in_flight_bytes
+            .assembled_upload_bytes_reserved
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                 let next = current.checked_add(additional)?;
                 (next <= self.max_bytes).then_some(next)
@@ -116,12 +123,15 @@ impl UploadMemoryBudget {
         ok
     }
 
+    /// Nombre d'octets de charge utile `client_upload` assemblés actuellement réservés en RAM.
     #[cfg(test)]
-    fn current_bytes(&self) -> usize {
-        self.in_flight_bytes.load(Ordering::Acquire)
+    pub(crate) fn assembled_upload_bytes_reserved(&self) -> usize {
+        self.assembled_upload_bytes_reserved.load(Ordering::Acquire)
     }
 }
 
+/// Jeton RAII garantissant la comptabilisation d'un upload brut assemblé jusqu'à sa destruction.
+#[must_use = "maintenir la réservation jusqu'à la fin de consommation du payload"]
 #[derive(Debug)]
 pub(super) struct UploadMemoryReservation {
     budget: UploadMemoryBudget,
@@ -133,9 +143,33 @@ impl Drop for UploadMemoryReservation {
         if self.reserved_bytes > 0 {
             // Chaque octet réservé a été préalablement ajouté atomiquement par try_reserve/try_grow.
             self.budget
-                .in_flight_bytes
+                .assembled_upload_bytes_reserved
                 .fetch_sub(self.reserved_bytes, Ordering::AcqRel);
         }
+    }
+}
+
+/// Charge utile brute assemblée d'un téléversement `client_upload` couplée à sa garde mémoire RAII.
+#[derive(Debug)]
+pub(super) struct AssembledUpload {
+    bytes: Vec<u8>,
+    sha256: Sha256Digest,
+    reservation: UploadMemoryReservation,
+}
+
+impl AssembledUpload {
+    #[cfg(test)]
+    pub(super) fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    #[cfg(test)]
+    pub(super) const fn sha256(&self) -> Sha256Digest {
+        self.sha256
+    }
+
+    pub(super) fn into_parts(self) -> (Vec<u8>, Sha256Digest, UploadMemoryReservation) {
+        (self.bytes, self.sha256, self.reservation)
     }
 }
 
@@ -145,9 +179,7 @@ pub(super) enum ConnectionUploadSlot {
     Complete {
         actor_id: ActorId,
         command_id: CommandId,
-        bytes: Vec<u8>,
-        sha256: Sha256Digest,
-        _reservation: UploadMemoryReservation,
+        upload: AssembledUpload,
     },
     Incomplete {
         actor_id: ActorId,
@@ -347,9 +379,11 @@ impl ConnectionUploads {
             Some(sha256) => ConnectionUploadSlot::Complete {
                 actor_id: actor_id.clone(),
                 command_id,
-                bytes: entry.bytes,
-                sha256,
-                _reservation: entry.reservation,
+                upload: AssembledUpload {
+                    bytes: entry.bytes,
+                    sha256,
+                    reservation: entry.reservation,
+                },
             },
             None => ConnectionUploadSlot::Incomplete {
                 actor_id: actor_id.clone(),
@@ -430,6 +464,7 @@ pub(crate) struct SocketAccess {
     verifier: Arc<dyn AuthVerifierPort>,
     permits: Arc<Semaphore>,
     accepting: AtomicBool,
+    restore_barrier: AtomicBool,
     shutdown: Notify,
     upload_budget: UploadMemoryBudget,
 }
@@ -440,9 +475,18 @@ impl SocketAccess {
             verifier,
             permits: Arc::new(Semaphore::new(max_connections.max(1))),
             accepting: AtomicBool::new(true),
+            restore_barrier: AtomicBool::new(false),
             shutdown: Notify::new(),
             upload_budget: UploadMemoryBudget::new(MAX_GLOBAL_UPLOAD_BUFFER_BYTES),
         }
+    }
+
+    pub(crate) fn is_restore_barrier_active(&self) -> bool {
+        self.restore_barrier.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_restore_barrier(&self, active: bool) {
+        self.restore_barrier.store(active, Ordering::Release);
     }
 
     pub(crate) fn is_accepting(&self) -> bool {
@@ -588,6 +632,9 @@ impl DaemonRuntimeState {
         let previous = *guard;
         *guard = next;
         drop(guard);
+        if matches!(next, DaemonMode::Draining | DaemonMode::ReadOnlyRecovery) {
+            self.drain_started_tx.send_replace(true);
+        }
         if previous != DaemonMode::Ready && next == DaemonMode::Ready {
             self.wake_scheduler();
         }
@@ -1077,21 +1124,28 @@ fn validate_upload_mode(
 ) -> Result<(), IpcError> {
     let mut err = match backend {
         SocketBackend::Sqlite(state) => {
-            let mode = state.current_mode();
-            if matches!(mode, DaemonMode::Starting | DaemonMode::Recovering) {
+            if state.access.is_restore_barrier_active() {
                 IpcError::from_reason(
                     ReasonCode::RecoveryInProgress,
-                    format!("Téléversement refusé tant que le daemon est en mode '{mode}'"),
-                )
-            } else if matches!(mode, DaemonMode::Draining | DaemonMode::Stopped) {
-                IpcError::new(
-                    ErrorCode::ResourceBusy,
-                    None,
-                    format!("Téléversement refusé : arrêt du daemon en cours ({mode})"),
-                    RetryClass::Never,
+                    "Téléversement refusé : barrière de restauration active",
                 )
             } else {
-                return Ok(());
+                let mode = state.current_mode();
+                if matches!(mode, DaemonMode::Starting | DaemonMode::Recovering) {
+                    IpcError::from_reason(
+                        ReasonCode::RecoveryInProgress,
+                        format!("Téléversement refusé tant que le daemon est en mode '{mode}'"),
+                    )
+                } else if matches!(mode, DaemonMode::Draining | DaemonMode::Stopped) {
+                    IpcError::new(
+                        ErrorCode::ResourceBusy,
+                        None,
+                        format!("Téléversement refusé : arrêt du daemon en cours ({mode})"),
+                        RetryClass::Never,
+                    )
+                } else {
+                    return Ok(());
+                }
             }
         }
         #[cfg(all(test, feature = "mysql"))]
@@ -1418,7 +1472,7 @@ async fn handle_mysql_command(
             return Err(mysql_operation_unavailable().with_command_id(cmd.command_id));
         }
         let mode = *state.mode.read().unwrap_or_else(PoisonError::into_inner);
-        validate_command_mode(mode, cmd)?;
+        validate_command_mode(state.access.is_restore_barrier_active(), mode, cmd)?;
         let _permit = state
             .in_flight_mutations
             .try_acquire()
@@ -1529,7 +1583,21 @@ pub(super) fn has_only_keys(value: &Value, keys: &[&str]) -> bool {
         .is_some_and(|object| object.keys().all(|key| keys.contains(&key.as_str())))
 }
 
-fn validate_command_mode(mode: DaemonMode, cmd: &CommandEnvelope) -> Result<(), IpcError> {
+fn validate_command_mode(
+    restore_barrier: bool,
+    mode: DaemonMode,
+    cmd: &CommandEnvelope,
+) -> Result<(), IpcError> {
+    if restore_barrier {
+        return Err(IpcError::from_reason(
+            ReasonCode::RecoveryInProgress,
+            format!(
+                "Commande '{}' refusée : barrière de restauration active",
+                cmd.command_type
+            ),
+        )
+        .with_command_id(cmd.command_id));
+    }
     if mode == DaemonMode::Starting
         || (mode == DaemonMode::Recovering && cmd.command_type != "StopDaemon")
     {
@@ -1582,7 +1650,11 @@ async fn handle_command_frame(
         return false;
     }
 
-    if let Err(ipc) = validate_command_mode(state.current_mode(), &cmd) {
+    if let Err(ipc) = validate_command_mode(
+        state.access.is_restore_barrier_active(),
+        state.current_mode(),
+        &cmd,
+    ) {
         let _ = write_json_frame_timeout(stream, &ipc, RESPONSE_WRITE_TIMEOUT).await;
         return false;
     }
@@ -2416,7 +2488,7 @@ mod tests {
         let s0 = ClientUploadSegment::from_bytes(cmd1, 0, 2, 0, b"hello ").unwrap();
         let s1 = ClientUploadSegment::from_bytes(cmd1, 1, 2, 6, b"world").unwrap();
         uploads.push_segment(&sess, &s0, t0).unwrap();
-        assert_eq!(budget.current_bytes(), 6);
+        assert_eq!(budget.assembled_upload_bytes_reserved(), 6);
 
         // S3 + E2 : MAX_ACTIVE_UPLOADS_PER_CONNECTION = 1 et rejet AVANT decode base64
         let cmd_concurrent = CommandId::from_u128(0xAA99);
@@ -2434,24 +2506,20 @@ mod tests {
         assert_eq!(err_slot.reason_code, Some(ReasonCode::Backpressure));
 
         uploads.push_segment(&sess, &s1, t0).unwrap();
-        assert_eq!(budget.current_bytes(), 11);
+        assert_eq!(budget.assembled_upload_bytes_reserved(), 11);
 
         // Consommer cmd1 garde la réservation RAM tant que le slot vit, puis libère à la destruction
         let slot1 = uploads.take_for_command(&sess.actor_id, cmd1, t0).unwrap();
-        assert_eq!(budget.current_bytes(), 11);
+        assert_eq!(budget.assembled_upload_bytes_reserved(), 11);
         match slot1 {
-            ConnectionUploadSlot::Complete {
-                bytes,
-                sha256,
-                _reservation,
-                ..
-            } => {
-                assert_eq!(bytes, b"hello world");
-                assert_eq!(sha256, Sha256Digest::from_bytes(b"hello world"));
+            ConnectionUploadSlot::Complete { upload, .. } => {
+                assert_eq!(upload.as_bytes(), b"hello world");
+                assert_eq!(upload.sha256(), Sha256Digest::from_bytes(b"hello world"));
+                assert_eq!(budget.assembled_upload_bytes_reserved(), 11);
             }
             ConnectionUploadSlot::Incomplete { .. } => panic!("attendu complet"),
         }
-        assert_eq!(budget.current_bytes(), 0);
+        assert_eq!(budget.assembled_upload_bytes_reserved(), 0);
 
         // Un upload 1-segment vide est permis
         let cmd2 = CommandId::from_u128(0xAA02);
@@ -2471,7 +2539,7 @@ mod tests {
                 .reason_code,
             Some(ReasonCode::ClientUploadMismatch)
         );
-        assert_eq!(budget.current_bytes(), 0);
+        assert_eq!(budget.assembled_upload_bytes_reserved(), 0);
 
         // Désordre & trou d'offset nettoyés proprement
         let cmd4 = CommandId::from_u128(0xAA04);
@@ -2495,7 +2563,7 @@ mod tests {
             Some(ReasonCode::ClientUploadMismatch)
         );
         assert!(uploads.take_for_command(&sess.actor_id, cmd4, t0).is_none());
-        assert_eq!(budget.current_bytes(), 0);
+        assert_eq!(budget.assembled_upload_bytes_reserved(), 0);
     }
 
     #[test]
@@ -2514,7 +2582,7 @@ mod tests {
         let s2 = ClientUploadSegment::from_bytes(c2, 0, 1, 0, b"abcdefg").unwrap();
 
         conn1.push_segment(&sess, &s1, t0).unwrap();
-        assert_eq!(budget.current_bytes(), 10);
+        assert_eq!(budget.assembled_upload_bytes_reserved(), 10);
         assert_eq!(
             conn1.next_expiry_delay(t0 + Duration::from_secs(2)),
             Some(Duration::from_secs(3))
@@ -2532,13 +2600,13 @@ mod tests {
                 .next_expiry_delay(t0 + Duration::from_secs(6))
                 .is_none()
         );
-        assert_eq!(budget.current_bytes(), 0);
+        assert_eq!(budget.assembled_upload_bytes_reserved(), 0);
 
         // conn2 peut désormais réserver, et la perte de conn2 libère automatiquement (RAII Drop)
         conn2.push_segment(&sess, &s2, t0).unwrap();
-        assert_eq!(budget.current_bytes(), 7);
+        assert_eq!(budget.assembled_upload_bytes_reserved(), 7);
         drop(conn2);
-        assert_eq!(budget.current_bytes(), 0);
+        assert_eq!(budget.assembled_upload_bytes_reserved(), 0);
     }
 
     #[test]

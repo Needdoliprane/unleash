@@ -718,7 +718,10 @@ struct CollectedSourceDelta {
 }
 
 enum SourceTrackOutcome {
-    TrackedInDb,
+    TrackedInDb {
+        restore_id: RestoreId,
+        receipt_id: ReceiptId,
+    },
     FallbackUnwritableManifest,
 }
 
@@ -824,7 +827,7 @@ fn ensure_source_restore_tracking(
         .map_err(StoreError::from_rusqlite)?;
     if !matches!(
         src_mode.as_str(),
-        "ready" | "degraded" | "read_only_recovery" | "recovering" | "stopped"
+        "ready" | "degraded" | "read_only_recovery" | "recovering" | "draining" | "stopped"
     ) {
         return Err(StoreError::CapacityBlocked(format!(
             "RestoreBackup refusé depuis mode daemon '{src_mode}'"
@@ -854,15 +857,37 @@ fn ensure_source_restore_tracking(
                 command_id: req.command_id,
             });
         }
-        let existing_req: Option<(String, Option<String>)> = tx
+        let existing_req: Option<(String, String, String, Option<String>)> = tx
             .query_row(
-                "SELECT state, blocked_reason FROM restore_requests WHERE command_receipt_id = ?1 ORDER BY rowid DESC LIMIT 1",
+                "SELECT restore_id, backup_id, state, blocked_reason
+                 FROM restore_requests
+                 WHERE command_receipt_id = ?1
+                 ORDER BY rowid DESC LIMIT 1",
                 [&rcpt_id_s],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()
             .map_err(StoreError::from_rusqlite)?;
-        if let Some((state, reason)) = existing_req {
+        if let Some((existing_restore_id, existing_backup_id, state, reason)) = existing_req {
+            if state == "neutralizing" && existing_backup_id == backup_id.to_string() {
+                // La barrière durable engagée avant snapshot et neutralisation par le daemon est
+                // adoptée ici sans ré-allouer de nouveau restore_id/receipt_id (FUN-001).
+                let parsed_restore_id: RestoreId = existing_restore_id.parse()?;
+                let parsed_receipt_id: ReceiptId = rcpt_id_s.parse()?;
+                if src_mode != "read_only_recovery" {
+                    tx.execute(
+                        "UPDATE daemon_state SET mode = 'read_only_recovery', revision = ?1 WHERE singleton = 1",
+                        [src_rev.saturating_add(1)],
+                    )
+                    .map_err(StoreError::from_rusqlite)?;
+                }
+                tx.commit().map_err(StoreError::from_rusqlite)?;
+                let _ = conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false);
+                return Ok(SourceTrackOutcome::TrackedInDb {
+                    restore_id: parsed_restore_id,
+                    receipt_id: parsed_receipt_id,
+                });
+            }
             return Err(if state == "blocked" {
                 StoreError::RestorationBlocked(
                     reason.unwrap_or_else(|| "restauration précédemment bloquée".to_owned()),
@@ -964,7 +989,10 @@ fn ensure_source_restore_tracking(
     tx.commit().map_err(StoreError::from_rusqlite)?;
     // Le suivi est engagé. Le checkpoint à la fermeture peut être différé.
     let _ = conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false);
-    Ok(SourceTrackOutcome::TrackedInDb)
+    Ok(SourceTrackOutcome::TrackedInDb {
+        restore_id,
+        receipt_id,
+    })
 }
 
 fn mark_source_restore_blocked(src_db: &Path, restore_id: RestoreId, reason: &str) {
@@ -2087,8 +2115,27 @@ pub(crate) fn execute_restore_backup(
         )));
     }
 
-    let restore_id = RestoreId::from_uuid(target_config.id_generator.new_uuid());
-    let receipt_id = ReceiptId::from_uuid(target_config.id_generator.new_uuid());
+    let generated_restore_id = RestoreId::from_uuid(target_config.id_generator.new_uuid());
+    let generated_receipt_id = ReceiptId::from_uuid(target_config.id_generator.new_uuid());
+    let (restore_id, receipt_id, use_manifest_fallback) = if source_readable {
+        match ensure_source_restore_tracking(
+            req,
+            val.backup_id,
+            generated_restore_id,
+            generated_receipt_id,
+            now_ms,
+        )? {
+            SourceTrackOutcome::TrackedInDb {
+                restore_id,
+                receipt_id,
+            } => (restore_id, receipt_id, false),
+            SourceTrackOutcome::FallbackUnwritableManifest => {
+                (generated_restore_id, generated_receipt_id, true)
+            }
+        }
+    } else {
+        (generated_restore_id, generated_receipt_id, true)
+    };
     let _span = tracing::info_span!(
         "restore_backup",
         restore_id = %restore_id,
@@ -2097,15 +2144,6 @@ pub(crate) fn execute_restore_backup(
         source_db_unreadable = req.source_db_unreadable
     )
     .entered();
-
-    let use_manifest_fallback = if source_readable {
-        matches!(
-            ensure_source_restore_tracking(req, val.backup_id, restore_id, receipt_id, now_ms)?,
-            SourceTrackOutcome::FallbackUnwritableManifest
-        )
-    } else {
-        true
-    };
 
     let current_entry = MaintenanceManifestEntry {
         restore_id,

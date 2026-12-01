@@ -18,7 +18,8 @@ use unleash_store::{
 use crate::execution_scheduler::{ExecutionSchedulingInputs, schedule_invocation_execution};
 use crate::scheduler_wakeup::SchedulerWakeup;
 use crate::worker_launch::{
-    InvocationWorkerStep, WorkerEventSink, WorkerLaunchError, prepare_invocation_worker,
+    InvocationWorkerStep, OutputCollection, WorkerEventSink, WorkerLaunchError,
+    prepare_invocation_worker,
 };
 use unleash_scheduler::Decision;
 
@@ -282,20 +283,17 @@ async fn run_worker(
     }
     worker.attach_event_sink(event_sink);
     report(Ok((start_cursor, identity)));
-    let completion = match worker
-        .collect_output_until_shutdown(wait_for_drain(&mut draining))
+    let outcome = match worker
+        .collect_output_outcome_until_shutdown(wait_for_drain(&mut draining))
         .await
     {
-        Ok(completion) => completion,
+        Ok(outcome) => outcome,
         Err(error) => {
             tracing::warn!(%error, "Collecting worker output candidate failed");
-            None
+            OutputCollection::ChannelClosed
         }
     };
-    if completion.is_none() {
-        wait_for_drain(&mut draining).await;
-    }
-    let closed = worker.close_with_completion(completion).await;
+    let closed = worker.close_with_outcome(outcome).await;
     drop(store);
     closed
 }
@@ -515,5 +513,134 @@ mod tests {
             .spawn(async { Err(WorkerLaunchError::ProcessExitUnconfirmed) });
         assert!(!workers.close_and_wait().await);
         assert!(!workers.close_and_wait().await);
+    }
+
+    fn write_eof_worker_script(directory: &Path) -> Option<std::path::PathBuf> {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let python = ["/usr/bin/python3", "/usr/local/bin/python3", "python3"]
+            .into_iter()
+            .find_map(|cand| {
+                let p = Path::new(cand);
+                if p.is_absolute() {
+                    p.exists().then(|| p.to_path_buf())
+                } else {
+                    std::env::var_os("PATH").and_then(|paths| {
+                        std::env::split_paths(&paths)
+                            .map(|dir| dir.join(p))
+                            .find(|full| full.is_file())
+                    })
+                }
+            })?;
+        let script = directory.join("eof_worker.py");
+        std::fs::write(
+            &script,
+            format!(
+                r#"#!{py}
+import hashlib, json, os, struct, sys
+
+def read_frame():
+    hdr = sys.stdin.buffer.read(4)
+    if not hdr or len(hdr) < 4:
+        return None
+    (n,) = struct.unpack(">I", hdr)
+    return json.loads(sys.stdin.buffer.read(n).decode("utf-8"))
+
+def write_frame(obj):
+    b = json.dumps(obj, separators=(",", ":")).encode("utf-8")
+    sys.stdout.buffer.write(struct.pack(">I", len(b)) + b)
+    sys.stdout.buffer.flush()
+
+def canon(obj):
+    return "sha256:" + hashlib.sha256(json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")).hexdigest()
+
+boot = read_frame()
+wv, binding, pid = boot["wire_version"], boot["binding"], os.getpid()
+write_frame({{"wire_version": wv, "kind": "ready", "pid": pid, "binding": binding}})
+permit = read_frame()
+ack = {{"wire_version": wv, "kind": "activated", "pid": pid, "binding": binding}}
+if "workflow_task" in permit:
+    ack["workflow_task_digest"] = canon(permit["workflow_task"])
+if "entry_skill" in permit:
+    ack["entry_skill_pin_digest"] = canon(permit["entry_skill"]["pin"])
+write_frame(ack)
+sys.stdout.buffer.close()
+sys.exit(0)
+"#,
+                py = python.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        Some(script)
+    }
+
+    #[test]
+    fn fun007_channel_eof_without_drain_immediately_reconciles_and_keeps_slot_held() {
+        let directory = local_test_dir("fun007-managed-eof").unwrap();
+        let Some(script) = write_eof_worker_script(directory.path()) else {
+            return;
+        };
+
+        let (fixture, admission) = prepare_native_sequence_admission(directory.path());
+        let store = Arc::new(fixture.store);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let workers = ManagedWorkers::default();
+        let (drain, mut draining) = watch::channel(false);
+
+        runtime.block_on(async {
+            let (_start_cursor, _ident) = workers
+                .start(
+                    Arc::clone(&store),
+                    admission.clone(),
+                    &script,
+                    draining.clone(),
+                )
+                .await
+                .unwrap();
+
+            // Drain has NOT been signaled (`*draining.borrow_and_update() == false`), yet EOF must immediately reconcile!
+            assert!(!*draining.borrow_and_update());
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            let unit_id = admission.unit.id().to_string();
+            loop {
+                let store_ref = Arc::clone(&store);
+                let unit_str = unit_id.clone();
+                let state: String = tokio::task::spawn_blocking(move || {
+                    store_ref
+                        .read_snapshot(|db, _| {
+                            Ok(db.query_row(
+                                "SELECT state FROM invocations WHERE invocation_id = ?1",
+                                [unit_str],
+                                |r| r.get(0),
+                            )?)
+                        })
+                        .unwrap()
+                })
+                .await
+                .unwrap();
+                if state == "reconciling" {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "invocation stayed in state='{state}' waiting for global drain on channel EOF!"
+                );
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            drain.send_replace(true);
+            assert!(workers.close_and_wait().await);
+        });
+
+        assert_eq!(
+            store.execution_pool_state(POOL).unwrap().current_occupation,
+            1,
+            "admission slot must stay held while reconciling until checkpoints complete"
+        );
+        drop(runtime);
+        Arc::into_inner(store).unwrap().shutdown().unwrap();
     }
 }
