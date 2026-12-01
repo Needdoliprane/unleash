@@ -216,7 +216,10 @@ describe("F014 — Navigation clavier, aria-live, thèmes et les 10 espaces comp
     transport.connectionState = "disconnected";
     render(<OverviewSpace transport={transport} onNavigateSpace={() => {}} />);
 
-    expect(await screen.findByRole("alert")).toHaveTextContent(/indisponible|déconnecté/i);
+    const daemonRegion = screen.getByRole("region", { name: /État daemon/i });
+    expect(await within(daemonRegion).findByRole("alert")).toHaveTextContent(
+      /indisponible|déconnecté/i,
+    );
   });
 
   it("MissionsSpace : projets, missions, conversations structurées, décisions et SendHumanMessage", async () => {
@@ -663,11 +666,12 @@ describe("F014 — Navigation clavier, aria-live, thèmes et les 10 espaces comp
     loadingTransport.hold("ListConversations");
 
     const { unmount } = render(<MissionsSpace transport={loadingTransport} />);
-    expect(screen.getByRole("status")).toHaveTextContent(/Chargement/i);
+    const convRegion = screen.getByRole("region", { name: "Conversations structurées" });
+    expect(within(convRegion).getByRole("status")).toHaveTextContent(/Chargement/i);
     await act(async () => {
       await loadingTransport.release("ListConversations");
     });
-    expect(await screen.findByText(/Aucune conversation/i)).toBeInTheDocument();
+    expect(await within(convRegion).findByText(/Aucune conversation/i)).toBeInTheDocument();
     unmount();
 
     const studioEmpty = render(<StudioSpace transport={loadingTransport} projectId={PROJECT_ID} />);
