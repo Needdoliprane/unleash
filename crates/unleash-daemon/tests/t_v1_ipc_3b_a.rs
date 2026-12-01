@@ -116,7 +116,10 @@ impl TerminalHostLauncher for Wave3baHostLauncher {
 #[test]
 #[ignore = "driver hôte terminal interne exécuté exclusivement par Wave3baHostLauncher"]
 fn wave3ba_process_host_driver() {
-    let bootstrap_path = PathBuf::from(std::env::var_os(ENV_BOOTSTRAP).unwrap());
+    let Some(bootstrap_env) = std::env::var_os(ENV_BOOTSTRAP) else {
+        return;
+    };
+    let bootstrap_path = PathBuf::from(bootstrap_env);
     let raw = read_private_file_to_string(&bootstrap_path)
         .unwrap()
         .expect("fichier bootstrap hôte présent");
