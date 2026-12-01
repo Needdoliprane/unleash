@@ -2806,7 +2806,11 @@ fn fun004_edited_target_ids_sync_aggregate_id_and_automations_settings_contracts
             {
                 handle_terminal_event(&mut st, key(KeyCode::Char('y')), transport);
             }
-            next_sent_command_ctx(&mut cmd_rx, &format!("edited:{}:{}", op.as_str(), field_key), &st)
+            next_sent_command_ctx(
+                &mut cmd_rx,
+                &format!("edited:{}:{}", op.as_str(), field_key),
+                &st,
+            )
         };
 
     let custom = Uuid::from_u128(0xDEAD_BEEF_CAFE_0001);
