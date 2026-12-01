@@ -238,6 +238,121 @@ fn decode_query<T: serde::de::DeserializeOwned>(resp: QueryResponse) -> T {
     serde_json::from_value(resp.result).expect("projection DTO fermée valide")
 }
 
+async fn issue_f009_discovery_receipt(
+    client: &mut UnleashClient,
+    auth: AuthorityGeneration,
+    pid: ProjectId,
+    seq_base: u128,
+    agg_seed: u128,
+) -> String {
+    let intent_rcpt = client
+        .send_command(&cmd_env(
+            auth,
+            seq_base,
+            seq_base,
+            Some(pid),
+            Uuid::from_u128(agg_seed),
+            Revision::INITIAL,
+            "DeclareWorkIntent",
+            json!({
+                "category": "technical_resource",
+                "objective": "Qualification automatisation F009",
+                "mission_id": null,
+                "constraints": [],
+                "deadline_at": null
+            }),
+        ))
+        .await
+        .expect("DeclareWorkIntent réussi");
+
+    let discover_rcpt = client
+        .send_command(&cmd_env(
+            auth,
+            seq_base + 1,
+            seq_base + 1,
+            Some(pid),
+            Uuid::from_u128(agg_seed + 1),
+            Revision::INITIAL,
+            "DiscoverResources",
+            json!({
+                "intent_id": intent_rcpt.aggregate_id,
+                "intent_revision": intent_rcpt.new_revision,
+                "resource_kinds": ["technical_resource"],
+                "query": "automation f009",
+                "scope": {
+                    "project_id": pid,
+                    "repo_ids": [],
+                    "source_binding_ids": [],
+                    "registry_scopes": ["project"]
+                },
+                "consumer_context_ref": null,
+                "include_unmerged": false,
+                "required_freshness": "current",
+                "limit": 20
+            }),
+        ))
+        .await
+        .expect("DiscoverResources réussi");
+
+    let page_resp = client
+        .query(&qry_env(
+            seq_base + 2,
+            Some(pid),
+            "GetCommandReceipt",
+            json!({
+                "command_id": discover_rcpt.command_id,
+                "result_ref": discover_rcpt.result_ref.clone().expect("result_ref discovery")
+            }),
+        ))
+        .await
+        .expect("GetCommandReceipt discovery");
+    let query_id: Uuid = serde_json::from_value(
+        page_resp
+            .result
+            .get("query_id")
+            .cloned()
+            .expect("query_id présent"),
+    )
+    .expect("query_id UUID");
+    let catalog_revision = page_resp
+        .result
+        .get("catalog_revision")
+        .and_then(Value::as_u64)
+        .expect("catalog_revision présente");
+
+    let decision_rcpt = client
+        .send_command(&cmd_env(
+            auth,
+            seq_base + 3,
+            seq_base + 3,
+            Some(pid),
+            Uuid::from_u128(agg_seed + 2),
+            Revision::INITIAL,
+            "RecordDiscoveryDecision",
+            json!({
+                "intent_id": intent_rcpt.aggregate_id,
+                "intent_revision": intent_rcpt.new_revision,
+                "query_ids": [query_id],
+                "purpose": "pre_creation",
+                "decision": "create",
+                "strategy": "new",
+                "candidate_ids": [],
+                "justification": "Aucun doublon dans le registre projet",
+                "target_resource_id": null,
+                "target_version_ref": null,
+                "supersedes_receipt_id": null,
+                "creation_use_id": null,
+                "expected_catalog_revision": catalog_revision
+            }),
+        ))
+        .await
+        .expect("RecordDiscoveryDecision réussi");
+
+    decision_rcpt
+        .result_ref
+        .expect("result_ref discovery_receipt_id")
+}
+
 fn sample_reconcile_template_draft(left: &str, right: &str) -> String {
     serde_json::to_string_pretty(&json!({
         "template_id": "template.reconcile-csv",
@@ -805,6 +920,18 @@ fn seed_run_control_fixture_sync(data_root: &Path) -> RunSeedIds {
                     pid.to_string(),
                 ],
             )?;
+            tx.execute(
+                "INSERT INTO evidence
+                 (evidence_id, kind, run_id, object_hash, producer_id, observed_at_ms, schema_version, availability)
+                 VALUES (?1, 'observation', ?2, ?3, ?4, ?5, 1, 'available')",
+                params![
+                    EvidenceId::from_u128(0xB201).to_string(),
+                    clean_run.to_string(),
+                    obj_hash.as_prefixed_str(),
+                    actor,
+                    t,
+                ],
+            )?;
             Ok(())
         })
         .expect("seed transaction");
@@ -1157,8 +1284,8 @@ async fn assert_import_data_gates(
         ))
         .await;
     let uerr = remote_err(upload_err);
-    assert_eq!(uerr.code, ErrorCode::InvalidArgument);
-    assert_eq!(uerr.reason_code, Some(ReasonCode::ClientUploadMismatch));
+    assert_eq!(uerr.code, ErrorCode::NotFoundOrHidden);
+    assert_eq!(uerr.reason_code, None);
 
     let import_cmd = cmd_env(
         auth,
@@ -1305,7 +1432,9 @@ async fn t_3bc_automations_full_lifecycle_q20_and_guards() {
     let (dr_1, _dr_2, _sb_id) =
         assert_import_data_gates(&mut client, auth, pid, proj_root.path()).await;
 
-    // 2. CreateAutomationDraft + GetAutomationDraft + SaveAutomationDraft
+    // 2. CreateAutomationDraft (avec reçu F009 réel) + GetAutomationDraft + SaveAutomationDraft
+    let disc_receipt_id =
+        issue_f009_discovery_receipt(&mut client, auth, pid, 200_100, 0xF101).await;
     let draft_uuid = Uuid::from_u128(0xC301);
     let draft_id = draft_uuid.to_string();
     let invalid_draft_uuid = Uuid::from_u128(0xC302);
@@ -1320,6 +1449,7 @@ async fn t_3bc_automations_full_lifecycle_q20_and_guards() {
         json!({
             "entry_id": "auto.reconcile.invoices",
             "origin_kind": "manual",
+            "discovery_receipt_id": disc_receipt_id,
             "supported_modes": ["replay"],
             "content": "{\"placeholder\":true}"
         }),
@@ -1783,8 +1913,8 @@ async fn t_3bc_automations_full_lifecycle_q20_and_guards() {
             "RepairAutomation",
             json!({
                 "source_automation_version_id": av_id,
-                "source_report_id": "inc-1",
-                "incident_evidence_ids": [EvidenceId::from_u128(0xC409)],
+                "source_report_id": vr_id,
+                "incident_evidence_ids": [],
                 "mandate_ref": "mandate-1",
                 "scope": "selector",
                 "budget_micros": 0,
@@ -1996,6 +2126,8 @@ async fn t_3bc_scope_denied_and_closed_dtos_across_all_26_ops() {
         .expect("dr id")
         .to_owned();
 
+    let forbidden_disc =
+        issue_f009_discovery_receipt(&mut admin, auth, forbidden_pid, 306_100, 0xF201).await;
     let auto_draft_uuid = Uuid::from_u128(0xD204);
     let auto_draft_id = auto_draft_uuid.to_string();
     admin
@@ -2009,6 +2141,7 @@ async fn t_3bc_scope_denied_and_closed_dtos_across_all_26_ops() {
             "CreateAutomationDraft",
             json!({
                 "entry_id": "auto.secret",
+                "discovery_receipt_id": forbidden_disc,
                 "supported_modes": ["replay"],
                 "content": sample_reconcile_template_draft("data/left.csv", "data/right.csv")
             }),
@@ -2083,39 +2216,71 @@ async fn t_3bc_scope_denied_and_closed_dtos_across_all_26_ops() {
         .await
         .expect("client restreint connecté");
 
-    // ScopeDenied on queries by ID even when project_id = None or claimed allowed_pid
-    for (qname, qpayload) in [
-        ("GetWorkflowSimulation", json!({ "simulation_id": sim_id })),
-        ("GetAutomationDraft", json!({ "draft_id": auto_draft_id })),
+    // ScopeDenied on explicit forbidden_pid; NotFoundOrHidden (identical to absent ID) for None / Some(allowed_pid)
+    let missing_uuid = Uuid::from_u128(0xFFFF_FFFF_9999);
+    for (qname, qpayload, missing_payload) in [
+        (
+            "GetWorkflowSimulation",
+            json!({ "simulation_id": sim_id }),
+            json!({ "simulation_id": "sim-missing-DO_NOT_ECHO" }),
+        ),
+        (
+            "GetAutomationDraft",
+            json!({ "draft_id": auto_draft_id }),
+            json!({ "draft_id": missing_uuid.to_string() }),
+        ),
         (
             "GetAutomationVersion",
             json!({ "automation_version_id": av_id }),
+            json!({ "automation_version_id": "av-missing-DO_NOT_ECHO" }),
         ),
         (
             "GetAutomationEvaluation",
             json!({ "evaluation_id": eval_id }),
+            json!({ "evaluation_id": "eval-missing-DO_NOT_ECHO" }),
         ),
         (
             "GetAutomationDataRevision",
             json!({ "data_revision_id": dr_id }),
+            json!({ "data_revision_id": "dr-missing-DO_NOT_ECHO" }),
         ),
         (
             "GetWorkflowVersion",
             json!({ "workflow_version_id": "wv-run-seed" }),
+            json!({ "workflow_version_id": "wv-missing-DO_NOT_ECHO" }),
         ),
     ] {
-        for qpid in [None, Some(allowed_pid), Some(forbidden_pid)] {
-            let err = remote_err(
+        let err_forbidden = remote_err(
+            scoped
+                .query(&qry_env(400, Some(forbidden_pid), qname, qpayload.clone()))
+                .await,
+        );
+        assert_eq!(
+            err_forbidden.code,
+            ErrorCode::ScopeDenied,
+            "{qname} avec project_id=forbidden_pid doit renvoyer ScopeDenied"
+        );
+        assert_eq!(err_forbidden.reason_code, Some(ReasonCode::AccessDenied));
+
+        for qpid in [None, Some(allowed_pid)] {
+            let err_hidden = remote_err(
                 scoped
                     .query(&qry_env(400, qpid, qname, qpayload.clone()))
                     .await,
             );
-            assert_eq!(
-                err.code,
-                ErrorCode::ScopeDenied,
-                "{qname} avec project_id={qpid:?} doit renvoyer ScopeDenied"
+            let err_missing = remote_err(
+                scoped
+                    .query(&qry_env(400, qpid, qname, missing_payload.clone()))
+                    .await,
             );
-            assert_eq!(err.reason_code, Some(ReasonCode::AccessDenied));
+            assert_eq!(
+                err_hidden.code,
+                ErrorCode::NotFoundOrHidden,
+                "{qname} avec project_id={qpid:?} doit masquer l'existence (NotFoundOrHidden)"
+            );
+            assert_eq!(err_missing.code, ErrorCode::NotFoundOrHidden);
+            assert_eq!(err_hidden.message, err_missing.message);
+            assert!(!err_missing.message.contains("DO_NOT_ECHO"));
         }
     }
 
@@ -2147,7 +2312,7 @@ async fn t_3bc_scope_denied_and_closed_dtos_across_all_26_ops() {
         "aucune fuite inter-projet dans SearchAutomations"
     );
 
-    // ScopeDenied sur les commandes pointant des ressources de forbidden_pid tout en déclarant allowed_pid!
+    // NotFoundOrHidden sur les commandes pointant des ressources de forbidden_pid tout en déclarant allowed_pid!
     for (seq, cname, agg, rev, cpayload) in [
         (
             410,
@@ -2271,8 +2436,8 @@ async fn t_3bc_scope_denied_and_closed_dtos_across_all_26_ops() {
         );
         assert_eq!(
             err.code,
-            ErrorCode::ScopeDenied,
-            "{cname} usurpant allowed_pid pour ressource de forbidden_pid doit être refusé ScopeDenied"
+            ErrorCode::NotFoundOrHidden,
+            "{cname} usurpant allowed_pid pour ressource de forbidden_pid doit renvoyer NotFoundOrHidden"
         );
     }
 
@@ -2363,6 +2528,7 @@ async fn t_3bc_scope_denied_and_closed_dtos_across_all_26_ops() {
             ErrorCode::InvalidArgument,
             "{qname} doit refuser champ inconnu"
         );
+        assert!(!err.message.contains("DO_NOT_ECHO"));
     }
     for (seq, cname) in [
         (510, "DraftWorkflowFromIntent"),
@@ -2403,10 +2569,1366 @@ async fn t_3bc_scope_denied_and_closed_dtos_across_all_26_ops() {
             ErrorCode::InvalidArgument,
             "{cname} doit refuser champ inconnu"
         );
+        assert!(
+            !err.message.contains("DO_NOT_ECHO"),
+            "{cname} ne doit jamais réémettre les chaînes client dans IpcError"
+        );
     }
 
     handle
         .shutdown_graceful("scope 3bc ok")
+        .await
+        .expect("arrêt propre");
+}
+
+fn sample_v1_2_workflow_draft(model_policy: &str, max_cost_microusd: u64) -> String {
+    serde_json::to_string_pretty(&json!({
+        "schema_version": "unleash.workflow.v1.2",
+        "workflow_id": "wf.v12.eval",
+        "version": 1,
+        "name": "Workflow v1.2 déterministe",
+        "description": "Test évaluation réelle v1.2",
+        "model_policy": model_policy,
+        "bindings": {},
+        "budget": {
+            "max_duration_seconds": 60,
+            "max_step_activations": 10,
+            "max_llm_calls": 0,
+            "max_output_tokens": 0,
+            "max_cost_microusd": max_cost_microusd,
+            "max_agent_executions": 0,
+            "max_concurrent_action_executions": 0
+        },
+        "body": {
+            "id": "step_noop",
+            "kind": "fail",
+            "code": "END",
+            "message": "Fin déterministe"
+        },
+        "completion": {
+            "success_when": {
+                "op": "eq",
+                "path": "/results/step_noop/status",
+                "value": "succeeded"
+            }
+        }
+    }))
+    .expect("JSON v1.2 valide")
+}
+
+#[tokio::test]
+async fn t_3bc_f009_publication_eval_cleanup_and_save_cas_guards() {
+    let data = local_test_dir("3bc-guards-data").expect("dir data");
+    let rdv = local_test_dir("3bc-guards-rdv").expect("dir rdv");
+    let proj_root = local_test_dir("3bc-guards-proj").expect("dir proj");
+    std::fs::set_permissions(rdv.path(), PermissionsExt::from_mode(0o700)).expect("chmod");
+    std::fs::create_dir_all(proj_root.path().join("data")).expect("mkdir");
+    std::fs::write(
+        proj_root.path().join("data/left.csv"),
+        b"id,label,amount\n1,A,100\n",
+    )
+    .expect("write left");
+    std::fs::write(
+        proj_root.path().join("data/right_diff.csv"),
+        b"id,label,amount\n1,B,100\n",
+    )
+    .expect("write right_diff");
+    std::fs::write(proj_root.path().join("bad.csv"), b"id\n\"unterminated").expect("write bad");
+
+    let (handle, mut client) = start_daemon_with_verifier(data.path(), rdv.path(), None).await;
+    let auth = client.hello().authority_generation;
+    let pid_a = ProjectId::from_u128(0xE101);
+    let pid_b = ProjectId::from_u128(0xE102);
+    let root_str = proj_root.path().display().to_string();
+    create_project(&mut client, auth, pid_a, 600, "Proj A", Some(&root_str)).await;
+    create_project(&mut client, auth, pid_b, 601, "Proj B", Some(&root_str)).await;
+
+    // 1. ImportAutomationData échoue sur bad.csv -> 0 source_bindings orpheline
+    let bad_imp = client
+        .send_command(&cmd_env(
+            auth,
+            602,
+            602,
+            Some(pid_a),
+            Uuid::from_u128(0xE201),
+            Revision::INITIAL,
+            "ImportAutomationData",
+            json!({ "source": { "kind": "project_file", "path": "bad.csv" } }),
+        ))
+        .await;
+    assert_eq!(remote_err(bad_imp).code, ErrorCode::InvalidArgument);
+
+    let imp_left = client
+        .send_command(&cmd_env(
+            auth,
+            603,
+            603,
+            Some(pid_a),
+            Uuid::from_u128(0xE202),
+            Revision::INITIAL,
+            "ImportAutomationData",
+            json!({ "source": { "kind": "project_file", "path": "data/left.csv" } }),
+        ))
+        .await
+        .expect("import left");
+    let dr_left = imp_left
+        .result_ref
+        .as_deref()
+        .and_then(|s| s.strip_prefix("automation-data:"))
+        .expect("dr_left")
+        .to_owned();
+
+    // 2. Brouillon sans discovery_receipt_id -> Evaluate fail + Publish blocked (DiscoveryRequired)
+    let no_disc_uuid = Uuid::from_u128(0xE301);
+    let no_disc_id = no_disc_uuid.to_string();
+    let draft_content = sample_reconcile_template_draft("data/left.csv", "data/right_diff.csv");
+    client
+        .send_command(&cmd_env(
+            auth,
+            604,
+            604,
+            Some(pid_a),
+            no_disc_uuid,
+            Revision::INITIAL,
+            "CreateAutomationDraft",
+            json!({
+                "entry_id": "auto.no.disc",
+                "supported_modes": ["replay"],
+                "content": draft_content.clone()
+            }),
+        ))
+        .await
+        .expect("create no_disc draft");
+
+    // SaveAutomationDraft en RevisionConflict ne doit PAS retirer la ref CAS vivante du brouillon
+    let save_conflict = client
+        .send_command(&cmd_env(
+            auth,
+            605,
+            605,
+            Some(pid_a),
+            no_disc_uuid,
+            Revision::new(99),
+            "SaveAutomationDraft",
+            json!({ "content": draft_content, "supported_modes": ["replay"] }),
+        ))
+        .await;
+    assert_eq!(remote_err(save_conflict).code, ErrorCode::RevisionConflict);
+
+    client
+        .send_command(&cmd_env(
+            auth,
+            606,
+            606,
+            Some(pid_a),
+            no_disc_uuid,
+            Revision::new(1),
+            "ValidateAutomationDraft",
+            json!({ "draft_id": no_disc_id, "draft_revision": 1 }),
+        ))
+        .await
+        .expect("validate no_disc");
+
+    // Échec EvaluateAutomationDraft en RevisionConflict ne doit laisser aucun run/mission/version
+    let bad_eval = client
+        .send_command(&cmd_env(
+            auth,
+            607,
+            607,
+            Some(pid_a),
+            no_disc_uuid,
+            Revision::new(99),
+            "EvaluateAutomationDraft",
+            json!({
+                "draft_id": no_disc_id,
+                "draft_revision": 99,
+                "template_id": "template.reconcile-csv",
+                "automation_mode": "replay",
+                "model_policy": "forbidden",
+                "target": "fixture"
+            }),
+        ))
+        .await;
+    assert_eq!(remote_err(bad_eval).code, ErrorCode::RevisionConflict);
+
+    // EvaluateAutomationDraft avec oracle `all_matched` sur CSV divergents -> Failed!
+    let failed_eval_rcpt = client
+        .send_command(&cmd_env(
+            auth,
+            608,
+            608,
+            Some(pid_a),
+            no_disc_uuid,
+            Revision::new(2),
+            "EvaluateAutomationDraft",
+            json!({
+                "draft_id": no_disc_id,
+                "draft_revision": 2,
+                "template_id": "template.reconcile-csv",
+                "data_revision_id": dr_left,
+                "automation_mode": "replay",
+                "model_policy": "forbidden",
+                "target": "fixture",
+                "oracles": ["all_matched"],
+                "dry_run": true
+            }),
+        ))
+        .await
+        .expect("eval mismatch s'enregistre en Failed");
+    let failed_eval_id = failed_eval_rcpt
+        .result_ref
+        .as_deref()
+        .and_then(|s| s.strip_prefix("automation-evaluation:"))
+        .expect("eval_id")
+        .to_owned();
+    let failed_eval_proj: AutomationEvaluationProjection = decode_query(
+        client
+            .query(&qry_env(
+                608,
+                Some(pid_a),
+                "GetAutomationEvaluation",
+                json!({ "evaluation_id": failed_eval_id }),
+            ))
+            .await
+            .expect("GetAutomationEvaluation failed"),
+    );
+    assert_eq!(failed_eval_proj.state, AutomationEvaluationState::Failed);
+
+    // Publier un brouillon sans reçu F009 (même avant évaluation verte) doit être refusé DiscoveryRequired
+    let pub_failed_no_disc = client
+        .send_command(&cmd_env(
+            auth,
+            609,
+            609,
+            Some(pid_a),
+            no_disc_uuid,
+            Revision::new(2),
+            "PublishAutomationVersion",
+            json!({ "draft_id": no_disc_id, "draft_revision": 2, "evaluation_id": failed_eval_id }),
+        ))
+        .await;
+    assert_eq!(
+        remote_err(pub_failed_no_disc).reason_code,
+        Some(ReasonCode::DiscoveryRequired)
+    );
+
+    // Évaluation réussie sans oracle all_matched sur un brouillon sans discovery_receipt -> Publish refusé DiscoveryRequired!
+    let ok_eval = client
+        .send_command(&cmd_env(
+            auth,
+            610,
+            610,
+            Some(pid_a),
+            no_disc_uuid,
+            Revision::new(2),
+            "EvaluateAutomationDraft",
+            json!({
+                "draft_id": no_disc_id,
+                "draft_revision": 2,
+                "template_id": "template.reconcile-csv",
+                "automation_mode": "replay",
+                "model_policy": "forbidden",
+                "target": "fixture",
+                "dry_run": true
+            }),
+        ))
+        .await
+        .expect("eval passed");
+    let ok_eval_id = ok_eval
+        .result_ref
+        .as_deref()
+        .and_then(|s| s.strip_prefix("automation-evaluation:"))
+        .expect("ok eval")
+        .to_owned();
+
+    let pub_no_disc = client
+        .send_command(&cmd_env(
+            auth,
+            611,
+            611,
+            Some(pid_a),
+            no_disc_uuid,
+            Revision::new(2),
+            "PublishAutomationVersion",
+            json!({ "draft_id": no_disc_id, "draft_revision": 2, "evaluation_id": ok_eval_id }),
+        ))
+        .await;
+    let pnd_err = remote_err(pub_no_disc);
+    assert_eq!(pnd_err.code, ErrorCode::ContractViolation);
+    assert_eq!(pnd_err.reason_code, Some(ReasonCode::DiscoveryRequired));
+
+    // Reçu F009 de pid_b refusé sur pid_a (DiscoveryOriginMismatch)
+    let disc_b = issue_f009_discovery_receipt(&mut client, auth, pid_b, 612_000, 0xF301).await;
+    let cross_disc = client
+        .send_command(&cmd_env(
+            auth,
+            613,
+            613,
+            Some(pid_a),
+            Uuid::from_u128(0xE302),
+            Revision::INITIAL,
+            "CreateAutomationDraft",
+            json!({
+                "entry_id": "auto.cross.disc",
+                "discovery_receipt_id": disc_b,
+                "supported_modes": ["replay"],
+                "content": sample_v1_2_workflow_draft("forbidden", 0)
+            }),
+        ))
+        .await;
+    assert_eq!(
+        remote_err(cross_disc).reason_code,
+        Some(ReasonCode::DiscoveryOriginMismatch)
+    );
+
+    // 3. Workflow v1.2 réel: dépasse budget_micros -> Failed; dans budget -> Passed
+    let v12_uuid = Uuid::from_u128(0xE303);
+    let v12_id = v12_uuid.to_string();
+    client
+        .send_command(&cmd_env(
+            auth,
+            614,
+            614,
+            Some(pid_a),
+            v12_uuid,
+            Revision::INITIAL,
+            "CreateAutomationDraft",
+            json!({
+                "entry_id": "auto.v12.budget",
+                "supported_modes": ["replay"],
+                "content": sample_v1_2_workflow_draft("forbidden", 0)
+            }),
+        ))
+        .await
+        .expect("v1.2 créé");
+
+    // Cas v1.2 budget dépassé avec vrai reçu F009: validé, eval Failed -> Publish refusé EvidenceUnavailable
+    let disc_a = issue_f009_discovery_receipt(&mut client, auth, pid_a, 620_000, 0xF302).await;
+    let v12_cost_uuid = Uuid::from_u128(0xE304);
+    let v12_cost_id = v12_cost_uuid.to_string();
+    client
+        .send_command(&cmd_env(
+            auth,
+            615,
+            615,
+            Some(pid_a),
+            v12_cost_uuid,
+            Revision::INITIAL,
+            "CreateAutomationDraft",
+            json!({
+                "entry_id": "auto.v12.over",
+                "discovery_receipt_id": disc_a,
+                "supported_modes": ["replay"],
+                "content": sample_v1_2_workflow_draft("allowed_bounded", 500)
+            }),
+        ))
+        .await
+        .expect("v1.2 cost créé");
+    client
+        .send_command(&cmd_env(
+            auth,
+            620,
+            620,
+            Some(pid_a),
+            v12_cost_uuid,
+            Revision::new(1),
+            "ValidateAutomationDraft",
+            json!({ "draft_id": v12_cost_id, "draft_revision": 1 }),
+        ))
+        .await
+        .expect("v1.2 cost validé");
+    let v12_eval_fail_rcpt = client
+        .send_command(&cmd_env(
+            auth,
+            616,
+            616,
+            Some(pid_a),
+            v12_cost_uuid,
+            Revision::new(2),
+            "EvaluateAutomationDraft",
+            json!({
+                "draft_id": v12_cost_id,
+                "draft_revision": 2,
+                "automation_mode": "replay",
+                "model_policy": "forbidden",
+                "target": "fixture",
+                "budget_micros": 100,
+                "dry_run": true
+            }),
+        ))
+        .await
+        .expect("v1.2 budget/replay fail enregistré");
+    let v12_fail_id = v12_eval_fail_rcpt
+        .result_ref
+        .as_deref()
+        .and_then(|s| s.strip_prefix("automation-evaluation:"))
+        .expect("eval v12 fail")
+        .to_owned();
+    let v12_fail_proj: AutomationEvaluationProjection = decode_query(
+        client
+            .query(&qry_env(
+                617,
+                Some(pid_a),
+                "GetAutomationEvaluation",
+                json!({ "evaluation_id": v12_fail_id }),
+            ))
+            .await
+            .expect("GetAutomationEvaluation v12 fail"),
+    );
+    assert_eq!(v12_fail_proj.state, AutomationEvaluationState::Failed);
+
+    let pub_failed_eval = client
+        .send_command(&cmd_env(
+            auth,
+            621,
+            621,
+            Some(pid_a),
+            v12_cost_uuid,
+            Revision::new(2),
+            "PublishAutomationVersion",
+            json!({
+                "draft_id": v12_cost_id,
+                "draft_revision": 2,
+                "evaluation_id": v12_fail_id
+            }),
+        ))
+        .await;
+    assert_eq!(
+        remote_err(pub_failed_eval).reason_code,
+        Some(ReasonCode::EvidenceUnavailable)
+    );
+
+    let v12_pass_rcpt = client
+        .send_command(&cmd_env(
+            auth,
+            618,
+            618,
+            Some(pid_a),
+            v12_uuid,
+            Revision::new(1),
+            "EvaluateAutomationDraft",
+            json!({
+                "draft_id": v12_id,
+                "draft_revision": 1,
+                "automation_mode": "replay",
+                "model_policy": "forbidden",
+                "target": "fixture",
+                "oracles": ["bounds", "dry_run"],
+                "budget_micros": 0,
+                "dry_run": true
+            }),
+        ))
+        .await
+        .expect("v1.2 replay 0 budget passe");
+    let v12_pass_id = v12_pass_rcpt
+        .result_ref
+        .as_deref()
+        .and_then(|s| s.strip_prefix("automation-evaluation:"))
+        .expect("v12 pass id")
+        .to_owned();
+    let v12_pass_proj: AutomationEvaluationProjection = decode_query(
+        client
+            .query(&qry_env(
+                619,
+                Some(pid_a),
+                "GetAutomationEvaluation",
+                json!({ "evaluation_id": v12_pass_id }),
+            ))
+            .await
+            .expect("GetAutomationEvaluation v12 pass"),
+    );
+    assert_eq!(v12_pass_proj.state, AutomationEvaluationState::Passed);
+
+    handle
+        .shutdown_graceful("guards 3bc ok")
+        .await
+        .expect("arrêt propre");
+
+    // Vérification directe en SQLite après arrêt: 0 reçu forgé, 0 source_binding orpheline,
+    // 0 version publiée non autorisée, runs failed pour eval Failed, ref CAS vivante préservée.
+    let db_path = local_store_config(data.path()).db_path;
+    let failed_run_id = failed_eval_proj.evaluation_run_id.to_string();
+    let failed_eval_report_id = failed_eval_proj
+        .evaluation_report_id
+        .expect("report_id présent");
+    let db_asserts = tokio::task::spawn_blocking(move || {
+        let conn = rusqlite::Connection::open_with_flags(
+            db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .expect("open readonly db");
+        let forged_disc: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM discovery_receipts WHERE discovery_receipt_id LIKE 'disc-auto-%'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("count disc");
+        let orphan_sb: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM source_bindings s
+                 WHERE NOT EXISTS(SELECT 1 FROM automation_data_revisions a WHERE a.source_binding_id = s.source_binding_id)",
+                [],
+                |r| r.get(0),
+            )
+            .expect("count orphan sb");
+        let orphan_wv: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM workflow_versions WHERE workflow_version_id LIKE 'wv-auto-%'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("count wv-auto");
+        let (run_state, mission_state, rep_result): (String, String, String) = conn
+            .query_row(
+                "SELECT wr.state, m.state, er.result
+                 FROM workflow_runs wr
+                 JOIN missions m ON m.mission_id = wr.mission_id
+                 JOIN evaluation_reports er ON er.evaluation_report_id = ?2
+                 WHERE wr.run_id = ?1",
+                params![failed_run_id, failed_eval_report_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .expect("read failed eval run state");
+        let live_ref_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM object_references
+                 WHERE owner_kind = 'automation_draft' AND owner_id = ?1 AND state = 'live'",
+                [no_disc_id],
+                |r| r.get(0),
+            )
+            .expect("count live draft ref");
+        (
+            forged_disc,
+            orphan_sb,
+            orphan_wv,
+            run_state,
+            mission_state,
+            rep_result,
+            live_ref_count,
+        )
+    })
+    .await
+    .expect("spawn_blocking db check");
+
+    assert_eq!(db_asserts.0, 0, "aucun reçu F009 synthétique permis");
+    assert_eq!(db_asserts.1, 0, "aucune source_binding orpheline");
+    assert_eq!(db_asserts.2, 0, "aucune workflow_version orpheline");
+    assert_eq!(db_asserts.3, "failed");
+    assert_eq!(db_asserts.4, "failed");
+    assert_eq!(db_asserts.5, "failed");
+    assert!(
+        db_asserts.6 >= 1,
+        "ref CAS du brouillon préservée après Save conflictuel"
+    );
+}
+
+#[tokio::test]
+async fn t_3bc_search_pagination_multimode_client_upload_and_path_confinement() {
+    let data = local_test_dir("3bc-path-data").expect("dir data");
+    let rdv = local_test_dir("3bc-path-rdv").expect("dir rdv");
+    let host_base = local_test_dir("3bc-host-base").expect("dir host base");
+    let worktree_style_proj = host_base.path().join(".claude/worktrees/proj-demo");
+    std::fs::set_permissions(rdv.path(), PermissionsExt::from_mode(0o700)).expect("chmod");
+    std::fs::create_dir_all(worktree_style_proj.join("data")).expect("mkdir proj data");
+    std::fs::create_dir_all(worktree_style_proj.join(".claude")).expect("mkdir .claude");
+    std::fs::write(
+        worktree_style_proj.join("data/semi.csv"),
+        b"id;label;amount\n1;Alpha;100\n2;Beta;200\n",
+    )
+    .expect("write semi.csv");
+    std::fs::write(
+        worktree_style_proj.join("data/semi_bad.csv"),
+        b"id;label;amount\n1;Alpha;not_an_int\n",
+    )
+    .expect("write semi_bad.csv");
+    std::fs::write(
+        worktree_style_proj.join(".claude/secret.csv"),
+        b"id,x\n1,secret\n",
+    )
+    .expect("write .claude/secret.csv");
+    let outside_file = host_base.path().join("outside_secret.csv");
+    std::fs::write(&outside_file, b"id,x\n1,outside\n").expect("write outside");
+    std::os::unix::fs::symlink(
+        &outside_file,
+        worktree_style_proj.join("data/symlink_out.csv"),
+    )
+    .expect("create symlink");
+
+    // Pré-seeding CAS d'un objet détenu UNIQUEMENT par forbidden_pid + 210 versions dans forbidden_pid
+    // + 1 version multi-mode dans allowed_pid (test SearchAutomations pagination + ClientUpload E1)
+    let allowed_pid = ProjectId::from_u128(0xF501);
+    let forbidden_pid = ProjectId::from_u128(0xF502);
+    let foreign_bytes = b"id,val\n1,secret_other_proj\n".to_vec();
+    let foreign_sha = Sha256Digest::from_bytes(&foreign_bytes);
+    let foreign_len = u64::try_from(foreign_bytes.len()).expect("len");
+    let allowed_upload_bytes = b"id;label;amount\n10;Up;55\n".to_vec();
+    let allowed_upload_sha = Sha256Digest::from_bytes(&allowed_upload_bytes);
+    let allowed_upload_len = u64::try_from(allowed_upload_bytes.len()).expect("len");
+
+    let data_path = data.path().to_path_buf();
+    let seed_pair = (foreign_bytes, allowed_upload_bytes);
+    let worktree_root_for_seed = worktree_style_proj.display().to_string();
+    tokio::task::spawn_blocking(move || {
+        let store = UnleashStore::open(local_store_config(&data_path)).expect("open seed store");
+        store.initialize_daemon_principals().expect("principals");
+        let actor = format!("uid:{}", effective_uid());
+        store.register_principal(&actor, "user", &actor).expect("reg principal");
+        let (f_bytes, a_bytes) = seed_pair;
+        let wf_bytes = br#"{"schema_version":"unleash.workflow.v1.2","workflow_id":"wf.mm","version":1,"model_policy":"forbidden","bindings":{},"budget":{"max_duration_seconds":10,"max_step_activations":1,"max_llm_calls":0,"max_output_tokens":0,"max_cost_microusd":0,"max_agent_executions":0,"max_concurrent_action_executions":0},"body":{"id":"n1","kind":"fail","code":"OK","message":"ok"},"completion":{"success_when":{"op":"exists","path":"/results"}}}"#;
+        let wf_hash = Sha256Digest::from_bytes(wf_bytes);
+
+        let f_handle = store
+            .prepare_object(unleash_store::PrepareObjectRequest {
+                object_hash: foreign_sha,
+                byte_length: foreign_len,
+                media_type: "text/csv".to_owned(),
+                owner_kind: "client_upload".to_owned(),
+                owner_id: forbidden_pid.to_string(),
+            })
+            .expect("prepare foreign");
+        if f_handle.is_physical_writer {
+            store.write_prepared_object_bytes(&f_handle, &f_bytes).expect("write foreign");
+        }
+        store
+            .publish_owned_object_reference(unleash_store::PublishObjectReferenceRequest {
+                pin_id: f_handle.pin_id,
+                object_hash: foreign_sha,
+                object_generation: f_handle.object_generation,
+                owner_kind: "client_upload".to_owned(),
+                owner_id: forbidden_pid.to_string(),
+                source_field: "upload".to_owned(),
+            })
+            .expect("pub foreign");
+
+        let a_handle = store
+            .prepare_object(unleash_store::PrepareObjectRequest {
+                object_hash: allowed_upload_sha,
+                byte_length: allowed_upload_len,
+                media_type: "text/csv".to_owned(),
+                owner_kind: "client_upload".to_owned(),
+                owner_id: allowed_pid.to_string(),
+            })
+            .expect("prepare allowed");
+        if a_handle.is_physical_writer {
+            store.write_prepared_object_bytes(&a_handle, &a_bytes).expect("write allowed");
+        }
+        store
+            .publish_owned_object_reference(unleash_store::PublishObjectReferenceRequest {
+                pin_id: a_handle.pin_id,
+                object_hash: allowed_upload_sha,
+                object_generation: a_handle.object_generation,
+                owner_kind: "client_upload".to_owned(),
+                owner_id: allowed_pid.to_string(),
+                source_field: "upload".to_owned(),
+            })
+            .expect("pub allowed");
+
+        let wf_len = i64::try_from(wf_bytes.len()).expect("wf_bytes len fits i64");
+        store
+            .execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+                let t = now.as_i64();
+                tx.execute(
+                    "INSERT OR IGNORE INTO object_records
+                     (object_hash, object_generation, relative_path, byte_length, media_type, state, created_at_ms)
+                     VALUES (?1, 1, 'objects/seed/mm', ?2, 'application/json', 'live', ?3)",
+                    params![wf_hash.as_prefixed_str(), wf_len, t],
+                )?;
+                tx.execute(
+                    "INSERT INTO projects (project_id, name, weight, state, primary_root_path, revision, created_at_ms, updated_at_ms)
+                     VALUES (?1, 'Allowed Multi', 2, 'active', ?4, 1, ?3, ?3),
+                            (?2, 'Forbidden Bulk', 2, 'active', NULL, 1, ?3, ?3)",
+                    params![
+                        allowed_pid.to_string(),
+                        forbidden_pid.to_string(),
+                        t,
+                        worktree_root_for_seed
+                    ],
+                )?;
+                tx.execute(
+                    "INSERT INTO workflow_versions
+                     (workflow_version_id, schema_version, visibility, content_hash, created_at_ms, publication_project_id)
+                     VALUES ('wv-mm-r', 1, 'published', ?1, ?2, ?3),
+                            ('wv-mm-s', 1, 'published', ?1, ?2, ?3)",
+                    params![wf_hash.as_prefixed_str(), t, allowed_pid.to_string()],
+                )?;
+                // 210 versions récentes dans forbidden_pid qui auraient évincé allowed_pid si LIMIT était appliqué avant filtre portée
+                tx.execute(
+                    "INSERT INTO registry_entries
+                     (entry_kind, scope_kind, scope_owner_key, entry_id, state, revision)
+                     VALUES ('automation', 'project', ?1, 'auto.allowed.dual', 'active', 1),
+                            ('automation', 'project', ?2, 'auto.bulk.forbidden', 'active', 1)",
+                    params![allowed_pid.to_string(), forbidden_pid.to_string()],
+                )?;
+                tx.execute(
+                    "INSERT INTO discovery_receipts
+                     (discovery_receipt_id, authority_generation, decision, content_hash, created_at_ms)
+                     VALUES ('disc-seed-bulk', 'auth-1', 'create', ?1, ?2)",
+                    params![wf_hash.as_prefixed_str(), t],
+                )?;
+                tx.execute(
+                    "INSERT INTO evaluation_reports
+                     (evaluation_report_id, subject_kind, subject_id, required_checks, judge_policy, result, content_hash, created_at_ms)
+                     VALUES ('rep-seed-bulk', 'automation_draft', 'd-seed', '[]', 'det', 'passed', ?1, ?2)",
+                    params![wf_hash.as_prefixed_str(), t],
+                )?;
+                tx.execute(
+                    "INSERT INTO registry_versions
+                     (registry_version_id, entry_kind, scope_kind, scope_owner_key, entry_id, version,
+                      schema_version, content_hash, publication_state, author_principal_id,
+                      discovery_receipt_id, evaluation_report_id, published_at_ms)
+                     VALUES ('rv-allowed-dual', 'automation', 'project', ?1, 'auto.allowed.dual', 1,
+                             1, ?2, 'published', ?3, 'disc-seed-bulk', 'rep-seed-bulk', ?4)",
+                    params![allowed_pid.to_string(), wf_hash.as_prefixed_str(), actor, t],
+                )?;
+                tx.execute(
+                    "INSERT INTO automation_versions
+                     (automation_version_id, registry_version_id, parameter_schema_hash, content_hash)
+                     VALUES ('av-allowed-dual', 'rv-allowed-dual', ?1, ?1)",
+                    params![wf_hash.as_prefixed_str()],
+                )?;
+                tx.execute(
+                    "INSERT INTO automation_version_modes
+                     (automation_version_id, automation_mode, workflow_version_id, model_policy, driver_manifest_hash, contract_manifest_hash)
+                     VALUES ('av-allowed-dual', 'replay', 'wv-mm-r', 'forbidden', ?1, ?1),
+                            ('av-allowed-dual', 'supervised', 'wv-mm-s', 'allowed_bounded', ?1, ?1)",
+                    params![wf_hash.as_prefixed_str()],
+                )?;
+                for i in 1..=210_u32 {
+                    let rvid = format!("rv-bulk-{i}");
+                    let avid = format!("av-bulk-{i}");
+                    tx.execute(
+                        "INSERT INTO registry_versions
+                         (registry_version_id, entry_kind, scope_kind, scope_owner_key, entry_id, version,
+                          schema_version, content_hash, publication_state, author_principal_id,
+                          discovery_receipt_id, evaluation_report_id, published_at_ms)
+                         VALUES (?1, 'automation', 'project', ?2, 'auto.bulk.forbidden', ?3,
+                                 1, ?4, 'published', ?5, 'disc-seed-bulk', 'rep-seed-bulk', ?6)",
+                        params![
+                            rvid,
+                            forbidden_pid.to_string(),
+                            i64::from(i),
+                            wf_hash.as_prefixed_str(),
+                            actor,
+                            t + 1000 + i64::from(i),
+                        ],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO automation_versions
+                         (automation_version_id, registry_version_id, parameter_schema_hash, content_hash)
+                         VALUES (?1, ?2, ?3, ?3)",
+                        params![avid, rvid, wf_hash.as_prefixed_str()],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO automation_version_modes
+                         (automation_version_id, automation_mode, workflow_version_id, model_policy, driver_manifest_hash, contract_manifest_hash)
+                         VALUES (?1, 'replay', 'wv-mm-r', 'forbidden', ?2, ?2)",
+                        params![avid, wf_hash.as_prefixed_str()],
+                    )?;
+                }
+                Ok(())
+            })
+            .expect("seed bulk search ok");
+        store.shutdown().expect("shutdown seed store");
+    })
+    .await
+    .expect("seed bulk spawn");
+
+    let (handle, mut admin) = start_daemon_with_verifier(
+        data.path(),
+        rdv.path(),
+        Some(Arc::new(ScopedTestAuthVerifier {
+            allowed_project: allowed_pid,
+        })),
+    )
+    .await;
+    let auth = admin.hello().authority_generation;
+
+    // S3: ProjectFile fonctionne avec `primary_root_path` sous `.claude/worktrees/proj-demo`,
+    // échoue sur `.claude/` interne et symlink sortant.
+    let inline_schema = serde_json::to_string(&json!({
+        "columns": [
+            { "name": "id", "column_type": "identifier_string", "required": true, "unique": true },
+            { "name": "label", "column_type": "text", "required": true, "unique": false },
+            { "name": "amount", "column_type": "integer_minor_units", "required": true, "unique": false }
+        ],
+        "row_id_column": "id"
+    }))
+    .expect("schema json");
+
+    let ok_s3 = admin
+        .send_command(&cmd_env(
+            auth,
+            701,
+            701,
+            Some(allowed_pid),
+            Uuid::from_u128(0xF701),
+            Revision::INITIAL,
+            "ImportAutomationData",
+            json!({
+                "source": { "kind": "project_file", "path": "data/semi.csv" },
+                "parser_profile": "csv_semicolon",
+                "schema_ref": inline_schema
+            }),
+        ))
+        .await
+        .expect("ProjectFile autorisé sous .claude/worktrees/...");
+    let dr_semi_id = ok_s3
+        .result_ref
+        .as_deref()
+        .and_then(|s| s.strip_prefix("automation-data:"))
+        .expect("dr_semi")
+        .to_owned();
+
+    // ValidateAutomationData récupère `csv_semicolon` depuis `parser_profile_hash`:
+    // échec avec `separator: "comma"`, succès avec `amount_columns: ["amount"]`
+    let bad_sep = admin
+        .send_command(&cmd_env(
+            auth,
+            702,
+            702,
+            Some(allowed_pid),
+            Uuid::from_u128(0xF702),
+            Revision::INITIAL,
+            "ValidateAutomationData",
+            json!({
+                "data_revision_id": dr_semi_id,
+                "automation_version_id": "av-allowed-dual",
+                "automation_mode": "replay",
+                "parameters": { "separator": "comma" }
+            }),
+        ))
+        .await;
+    assert_eq!(
+        remote_err(bad_sep).reason_code,
+        Some(ReasonCode::AutomationInputInvalid)
+    );
+
+    admin
+        .send_command(&cmd_env(
+            auth,
+            703,
+            703,
+            Some(allowed_pid),
+            Uuid::from_u128(0xF703),
+            Revision::INITIAL,
+            "ValidateAutomationData",
+            json!({
+                "data_revision_id": dr_semi_id,
+                "automation_version_id": "av-allowed-dual",
+                "automation_mode": "replay",
+                "parameters": {
+                    "join_key": "id",
+                    "amount_columns": ["amount"],
+                    "separator": "semicolon",
+                    "duplicate_policy": "block"
+                }
+            }),
+        ))
+        .await
+        .expect("ValidateAutomationData semicolon + schema réussi");
+
+    // Rejet .claude/ interne et symlink sortant
+    for (idx, forbidden_rel) in [".claude/secret.csv", "data/symlink_out.csv"]
+        .into_iter()
+        .enumerate()
+    {
+        let seq = 710_u128 + u128::try_from(idx).expect("idx fits u128");
+        let rej = admin
+            .send_command(&cmd_env(
+                auth,
+                seq,
+                seq,
+                Some(allowed_pid),
+                Uuid::from_u128(0xF710 + seq),
+                Revision::INITIAL,
+                "ImportAutomationData",
+                json!({ "source": { "kind": "project_file", "path": forbidden_rel } }),
+            ))
+            .await;
+        assert_eq!(
+            remote_err(rej).code,
+            ErrorCode::InvalidArgument,
+            "rejet attendu pour {forbidden_rel}"
+        );
+    }
+
+    // E1: ClientUpload sur objet CAS d'un autre projet -> NotFoundOrHidden (zéro exfiltration CAS!)
+    let cas_foreign = admin
+        .send_command(&cmd_env(
+            auth,
+            705,
+            705,
+            Some(allowed_pid),
+            Uuid::from_u128(0xF705),
+            Revision::INITIAL,
+            "ImportAutomationData",
+            json!({
+                "source": {
+                    "kind": "client_upload",
+                    "byte_length": foreign_len,
+                    "sha256": foreign_sha
+                }
+            }),
+        ))
+        .await;
+    assert_eq!(remote_err(cas_foreign).code, ErrorCode::NotFoundOrHidden);
+
+    admin
+        .send_command(&cmd_env(
+            auth,
+            706,
+            706,
+            Some(allowed_pid),
+            Uuid::from_u128(0xF706),
+            Revision::INITIAL,
+            "ImportAutomationData",
+            json!({
+                "source": {
+                    "kind": "client_upload",
+                    "byte_length": allowed_upload_len,
+                    "sha256": allowed_upload_sha
+                },
+                "parser_profile": "csv_semicolon"
+            }),
+        ))
+        .await
+        .expect("ClientUpload propre au projet autorisé réussi");
+
+    // B3 + M2: Client restreint SearchAutomations avec mode=None doit trouver
+    // les 2 modes (replay + supervised) d'allowed_pid malgré les 210 entrées récentes de forbidden_pid!
+    let mut scoped = UnleashClient::connect(
+        ClientConfig::new(handle.socket_path().to_path_buf(), ClientKind::Cli, "0.1.0")
+            .with_capabilities(vec!["scope:restricted".to_owned()]),
+    )
+    .await
+    .expect("scoped connected");
+    let found: SearchAutomationsResponse = decode_query(
+        scoped
+            .query(&qry_env(
+                707,
+                None,
+                "SearchAutomations",
+                json!({ "page_size": 10 }),
+            ))
+            .await
+            .expect("SearchAutomations multi-mode + bulk"),
+    );
+    assert_eq!(
+        found.items.len(),
+        2,
+        "SearchAutomations doit filtrer par scope avant pagination et exposer replay+supervised"
+    );
+    let modes: HashSet<AutomationMode> = found.items.iter().map(|i| i.mode).collect();
+    assert!(modes.contains(&AutomationMode::Replay));
+    assert!(modes.contains(&AutomationMode::Supervised));
+
+    // B3: FK inter-projets (DeprecateAutomationVersion replacement_version_id + CreateAutomationDraft source_automation_version_id)
+    let cross_rep = admin
+        .send_command(&cmd_env(
+            auth,
+            708,
+            708,
+            Some(allowed_pid),
+            allowed_pid.as_uuid(),
+            Revision::new(1),
+            "DeprecateAutomationVersion",
+            json!({
+                "automation_version_id": "av-allowed-dual",
+                "reason": "test",
+                "replacement_version_id": "av-bulk-1"
+            }),
+        ))
+        .await;
+    assert_eq!(remote_err(cross_rep).code, ErrorCode::ScopeDenied);
+
+    let scoped_cross_fk = scoped
+        .send_command(&cmd_env(
+            auth,
+            709,
+            709,
+            Some(allowed_pid),
+            Uuid::from_u128(0xF709),
+            Revision::INITIAL,
+            "CreateAutomationDraft",
+            json!({
+                "entry_id": "auto.fk.probe",
+                "source_automation_version_id": "av-bulk-1",
+                "supported_modes": ["replay"],
+                "content": "{}"
+            }),
+        ))
+        .await;
+    assert_eq!(
+        remote_err(scoped_cross_fk).code,
+        ErrorCode::NotFoundOrHidden
+    );
+
+    handle
+        .shutdown_graceful("path & search 3bc ok")
+        .await
+        .expect("arrêt propre");
+}
+
+#[tokio::test]
+async fn t_3bc_idempotency_accept_step_waiting_evidence_and_simulate_guards() {
+    let data = local_test_dir("3bc-e4e5-data").expect("dir data");
+    let rdv = local_test_dir("3bc-e4e5-rdv").expect("dir rdv");
+    std::fs::set_permissions(rdv.path(), PermissionsExt::from_mode(0o700)).expect("chmod");
+
+    let run_seed = seed_run_control_fixture(data.path()).await;
+    let wait_step = StepId::from_u128(0xF801);
+    let wait_run = RunId::from_u128(0xF802);
+    let worker_id = "rw-active-1".to_owned();
+    let claim_ev = EvidenceId::from_u128(0xF803);
+    let obs_ev = EvidenceId::from_u128(0xF804);
+    let foreign_ev = EvidenceId::from_u128(0xF805);
+    let data_path = data.path().to_path_buf();
+    let seed_pid = run_seed.pid;
+
+    tokio::task::spawn_blocking(move || {
+        let store = UnleashStore::open(local_store_config(&data_path)).expect("reopen seed");
+        let actor = format!("uid:{}", effective_uid());
+        let obj_hash = Sha256Digest::from_bytes(b"{\"wf\":\"seed\"}");
+        let bundle_hash = Sha256Digest::from_bytes(b"{\"bundle\":\"seed\"}");
+        let daemon = store.daemon_state().expect("daemon");
+        let auth_s = daemon.authority_generation.to_string();
+        store
+            .execute_in_writer_tx(WriteCriticality::Normal, move |tx, now| {
+                let t = now.as_i64();
+                let mission_id: String = tx.query_row(
+                    "SELECT mission_id FROM missions WHERE project_id = ?1 LIMIT 1",
+                    [seed_pid.to_string()],
+                    |r| r.get(0),
+                )?;
+                tx.execute(
+                    "INSERT INTO workflow_versions
+                     (workflow_version_id, schema_version, visibility, content_hash, created_at_ms, publication_project_id)
+                     VALUES ('wv-qual-sim-block', 1, 'qualification_only', ?1, ?2, ?3)",
+                    params![obj_hash.as_prefixed_str(), t, seed_pid.to_string()],
+                )?;
+                tx.execute(
+                    "INSERT INTO workflow_validation_catalogues (project_id, catalogue_digest, manifest_jcs)
+                     VALUES (?1, 'sha256:cat', X'7b7d')",
+                    [seed_pid.to_string()],
+                )?;
+                tx.execute(
+                    "INSERT INTO workflow_validation_reports
+                     (validation_report_id, project_id, catalogue_digest, report_json)
+                     VALUES ('vr-missing-wvid', ?1, 'sha256:cat', '{\"status\":\"valid\"}')",
+                    [seed_pid.to_string()],
+                )?;
+                tx.execute(
+                    "INSERT INTO workflow_runs
+                     (run_id, mission_id, workflow_version_id, purpose, selection_reason, effective_bundle_hash,
+                      state, revision, started_at_ms)
+                     VALUES (?1, ?2, 'wv-run-seed', 'operational', 'wait ev run', ?3, 'running', 1, ?4)",
+                    params![wait_run.to_string(), mission_id, bundle_hash.as_prefixed_str(), t],
+                )?;
+                tx.execute(
+                    "INSERT INTO step_instances
+                     (step_id, run_id, definition_node_id, iteration_vector, step_attempt, state, revision)
+                     VALUES (?1, ?2, 'node-wait-ev', '[]', 1, 'waiting_evidence', 1)",
+                    params![wait_step.to_string(), wait_run.to_string()],
+                )?;
+                tx.execute(
+                    "INSERT INTO replay_workers
+                     (replay_worker_id, run_id, step_id, attempt_ordinal, authority_generation, daemon_epoch,
+                      fence, state, admission_class, revision)
+                     VALUES (?1, ?2, ?3, 1, ?4, 1, 1, 'running', 'work', 1)",
+                    params![worker_id, wait_run.to_string(), wait_step.to_string(), auth_s],
+                )?;
+                tx.execute(
+                    "INSERT INTO evidence
+                     (evidence_id, kind, run_id, object_hash, producer_id, observed_at_ms, schema_version, availability)
+                     VALUES (?1, 'claim', ?4, ?5, ?6, ?7, 1, 'available'),
+                            (?2, 'observation', ?4, ?5, ?6, ?7, 1, 'available'),
+                            (?3, 'observation', ?8, ?5, ?6, ?7, 1, 'available')",
+                    params![
+                        claim_ev.to_string(),
+                        obs_ev.to_string(),
+                        foreign_ev.to_string(),
+                        wait_run.to_string(),
+                        obj_hash.as_prefixed_str(),
+                        actor,
+                        t,
+                        run_seed.clean_run.to_string(),
+                    ],
+                )?;
+                Ok(())
+            })
+            .expect("seed e4e5");
+        store.shutdown().expect("shutdown");
+    })
+    .await
+    .expect("spawn_blocking");
+
+    let (handle, mut client) = start_daemon_with_verifier(data.path(), rdv.path(), None).await;
+    let auth = client.hello().authority_generation;
+
+    // M3: SimulateWorkflow refuse qualification_only et rapport sans workflow_version_id correspondant
+    let sim_qual = client
+        .send_command(&cmd_env(
+            auth,
+            801,
+            801,
+            Some(seed_pid),
+            Uuid::from_u128(0xF890),
+            Revision::INITIAL,
+            "SimulateWorkflow",
+            json!({ "workflow_version_id": "wv-qual-sim-block", "max_paths": 2 }),
+        ))
+        .await;
+    assert_eq!(remote_err(sim_qual).code, ErrorCode::ContractViolation);
+
+    let sim_bad_rep = client
+        .send_command(&cmd_env(
+            auth,
+            802,
+            802,
+            Some(seed_pid),
+            Uuid::from_u128(0xF891),
+            Revision::INITIAL,
+            "SimulateWorkflow",
+            json!({
+                "workflow_version_id": "wv-run-seed",
+                "validation_report_id": "vr-missing-wvid",
+                "max_paths": 2
+            }),
+        ))
+        .await;
+    assert_eq!(
+        remote_err(sim_bad_rep).reason_code,
+        Some(ReasonCode::EvidenceSnapshotMismatch)
+    );
+
+    // E5: worker actif sur le run bloque AcceptStep -> PredecessorNotTerminal
+    let active_worker_err = client
+        .send_command(&cmd_env(
+            auth,
+            803,
+            803,
+            Some(seed_pid),
+            wait_step.as_uuid(),
+            Revision::new(1),
+            "AcceptStep",
+            json!({ "step_id": wait_step, "evidence_ids": [obs_ev], "reason": "trop tôt" }),
+        ))
+        .await;
+    assert_eq!(
+        remote_err(active_worker_err).reason_code,
+        Some(ReasonCode::PredecessorNotTerminal)
+    );
+
+    // Stopper le daemon brièvement pour passer le worker à `ended`, puis redémarrer et tester waiting_evidence!
+    handle
+        .shutdown_graceful("pause pour worker ended")
+        .await
+        .expect("arrêt");
+    let data_path2 = data.path().to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let store = UnleashStore::open(local_store_config(&data_path2)).expect("reopen");
+        store
+            .execute_in_writer_tx(WriteCriticality::Normal, |tx, _| {
+                tx.execute(
+                    "UPDATE replay_workers SET state = 'ended' WHERE replay_worker_id = 'rw-active-1'",
+                    [],
+                )?;
+                Ok(())
+            })
+            .expect("update worker");
+        store.shutdown().expect("shutdown");
+    })
+    .await
+    .expect("spawn");
+
+    let (handle, mut client) = start_daemon_with_verifier(data.path(), rdv.path(), None).await;
+    let auth = client.hello().authority_generation;
+
+    // E5: claim seule sur WaitingEvidence -> AutomationHumanStepRequired; preuve autre run -> ContractRejected; observation valide -> OK!
+    let claim_only = client
+        .send_command(&cmd_env(
+            auth,
+            804,
+            804,
+            Some(seed_pid),
+            wait_step.as_uuid(),
+            Revision::new(1),
+            "AcceptStep",
+            json!({ "step_id": wait_step, "evidence_ids": [claim_ev], "reason": "claim seule" }),
+        ))
+        .await;
+    assert_eq!(
+        remote_err(claim_only).reason_code,
+        Some(ReasonCode::AutomationHumanStepRequired)
+    );
+
+    let cross_run_ev = client
+        .send_command(&cmd_env(
+            auth,
+            805,
+            805,
+            Some(seed_pid),
+            wait_step.as_uuid(),
+            Revision::new(1),
+            "AcceptStep",
+            json!({ "step_id": wait_step, "evidence_ids": [foreign_ev], "reason": "autre run" }),
+        ))
+        .await;
+    assert_eq!(remote_err(cross_run_ev).code, ErrorCode::ContractViolation);
+
+    client
+        .send_command(&cmd_env(
+            auth,
+            806,
+            806,
+            Some(seed_pid),
+            wait_step.as_uuid(),
+            Revision::new(1),
+            "AcceptStep",
+            json!({ "step_id": wait_step, "evidence_ids": [obs_ev], "reason": "observation vérifiée" }),
+        ))
+        .await
+        .expect("AcceptStep WaitingEvidence avec observation valide");
+
+    // B4 + E4: Wire idempotency complète (SaveAutomationDraft + LearnAutomation après avancement source + PauseRun reason conflict)
+    let src_uuid = Uuid::from_u128(0xF820);
+    client
+        .send_command(&cmd_env(
+            auth,
+            810,
+            810,
+            Some(seed_pid),
+            src_uuid,
+            Revision::INITIAL,
+            "CreateAutomationDraft",
+            json!({
+                "entry_id": "auto.wire.idem",
+                "supported_modes": ["replay"],
+                "content": sample_v1_2_workflow_draft("forbidden", 0)
+            }),
+        ))
+        .await
+        .expect("create wire draft");
+
+    let save_cmd = cmd_env(
+        auth,
+        811,
+        811,
+        Some(seed_pid),
+        src_uuid,
+        Revision::new(1),
+        "SaveAutomationDraft",
+        json!({ "reason": "sauvegarde 1" }),
+    );
+    let save_rcpt = client
+        .send_command(&save_cmd)
+        .await
+        .expect("save without supported_modes");
+
+    // Sauvegarder une révision 3 AVANT de rejouer save_cmd (rev 1) et LearnAutomation!
+    let learn_cmd = cmd_env(
+        auth,
+        812,
+        812,
+        Some(seed_pid),
+        Uuid::from_u128(0xF821),
+        Revision::INITIAL,
+        "LearnAutomation",
+        json!({
+            "draft_id": src_uuid.to_string(),
+            "draft_revision": 2,
+            "target_ref": "https://fixture.local",
+            "model_policy": "forbidden"
+        }),
+    );
+    let learn_rcpt = client
+        .send_command(&learn_cmd)
+        .await
+        .expect("LearnAutomation committed");
+
+    // Avancer src_uuid à la révision 3
+    client
+        .send_command(&cmd_env(
+            auth,
+            813,
+            813,
+            Some(seed_pid),
+            src_uuid,
+            Revision::new(2),
+            "SaveAutomationDraft",
+            json!({ "supported_modes": ["replay", "supervised"], "reason": "avance rev 3" }),
+        ))
+        .await
+        .expect("save rev 3");
+
+    // Rejeu exact de save_cmd (omitting supported_modes) & learn_cmd (pointant draft_rev 2) doit réussir!
+    let mut save_replay = save_cmd.clone();
+    save_replay.request_id = req_id(811_001);
+    assert_eq!(
+        client
+            .send_command(&save_replay)
+            .await
+            .expect("SaveAutomationDraft replay malgré avance")
+            .receipt_id,
+        save_rcpt.receipt_id
+    );
+    let mut learn_replay = learn_cmd.clone();
+    learn_replay.request_id = req_id(812_001);
+    assert_eq!(
+        client
+            .send_command(&learn_replay)
+            .await
+            .expect("LearnAutomation replay malgré avance source")
+            .receipt_id,
+        learn_rcpt.receipt_id
+    );
+
+    // Mutation de reason / expected_revision / supported_modes sur même command_id -> IdempotencyConflict
+    let mut save_mut_reason = save_cmd.clone();
+    save_mut_reason.request_id = req_id(811_002);
+    save_mut_reason
+        .payload
+        .insert("reason".to_owned(), json!("reason modifié"));
+    assert_eq!(
+        remote_err(client.send_command(&save_mut_reason).await).code,
+        ErrorCode::IdempotencyConflict
+    );
+
+    let mut save_mut_modes = save_cmd;
+    save_mut_modes.request_id = req_id(811_003);
+    save_mut_modes
+        .payload
+        .insert("supported_modes".to_owned(), json!(["supervised"]));
+    assert_eq!(
+        remote_err(client.send_command(&save_mut_modes).await).code,
+        ErrorCode::IdempotencyConflict
+    );
+
+    // PauseRun reason conflict
+    let pause_cmd = cmd_env(
+        auth,
+        814,
+        814,
+        Some(seed_pid),
+        run_seed.clean_run.as_uuid(),
+        Revision::new(1),
+        "PauseRun",
+        json!({ "run_id": run_seed.clean_run, "reason": "motif initial" }),
+    );
+    client.send_command(&pause_cmd).await.expect("PauseRun");
+    let mut pause_mut = pause_cmd;
+    pause_mut.request_id = req_id(814_001);
+    pause_mut
+        .payload
+        .insert("reason".to_owned(), json!("motif altéré"));
+    assert_eq!(
+        remote_err(client.send_command(&pause_mut).await).code,
+        ErrorCode::IdempotencyConflict
+    );
+
+    handle
+        .shutdown_graceful("e4e5 3bc ok")
         .await
         .expect("arrêt propre");
 }
