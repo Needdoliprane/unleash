@@ -91,6 +91,13 @@ fn check_backpressure(
     writer.set_nonblocking(false)
 }
 
+fn observable_file_flags(stream: &UnixStream) -> io::Result<OFlags> {
+    // Sur macOS (XNU), le premier write(2) pose le bit interne FWRITTEN (0x10000) dans F_GETFL ;
+    // masquer par OFlags::all() conserve tous les drapeaux POSIX observables (NONBLOCK, APPEND,
+    // ACCMODE, etc.) sans dépendre de ce bit noyau.
+    Ok(fcntl_getfl(stream)? & OFlags::all())
+}
+
 fn read_record(reader: &mut impl BufRead) -> io::Result<Value> {
     let mut line = String::new();
     reader.read_line(&mut line)?;
@@ -108,7 +115,7 @@ fn t_f015_002_op_watch_interrupts_under_output_backpressure() -> Result<(), Box<
     let large_payload = "x".repeat(MAX_FRAME_BYTES / 2);
     let large_payload_len = large_payload.len();
     check_backpressure(&mut output, &mut writer, &large_payload)?;
-    let writer_flags = fcntl_getfl(&writer)?;
+    let writer_flags = observable_file_flags(&writer)?;
     assert!(!writer_flags.contains(OFlags::NONBLOCK));
     output.set_read_timeout(Some(OUTPUT_WAIT))?;
     let (mut diagnostics, diagnostic_writer) = UnixStream::pair()?;
@@ -124,7 +131,7 @@ fn t_f015_002_op_watch_interrupts_under_output_backpressure() -> Result<(), Box<
         })
     );
     assert_eq!(
-        fcntl_getfl(&writer)?,
+        observable_file_flags(&writer)?,
         writer_flags,
         "watch a changé les flags de l'extrémité conservée par l'autre écrivain"
     );
@@ -191,7 +198,7 @@ fn t_f015_002_op_watch_resumes_nonblocking_stdout() -> Result<(), Box<dyn Error>
     let payload = "x".repeat(MAX_FRAME_BYTES / 2);
     check_backpressure(&mut output, &mut writer, &payload)?;
     writer.set_nonblocking(true)?;
-    let writer_flags = fcntl_getfl(&writer)?;
+    let writer_flags = observable_file_flags(&writer)?;
     assert!(writer_flags.contains(OFlags::NONBLOCK));
 
     output.set_read_timeout(Some(OUTPUT_WAIT))?;
@@ -218,7 +225,7 @@ fn t_f015_002_op_watch_resumes_nonblocking_stdout() -> Result<(), Box<dyn Error>
         "une sortie non bloquante saturée doit rester en attente sans diagnostic"
     );
     assert!(watch.0.try_wait()?.is_none(), "la CLI doit rester active");
-    assert_eq!(fcntl_getfl(&writer)?, writer_flags);
+    assert_eq!(observable_file_flags(&writer)?, writer_flags);
 
     let mut line = String::from("{");
     output.read_line(&mut line)?;
@@ -246,7 +253,7 @@ fn t_f015_002_op_watch_resumes_nonblocking_stdout() -> Result<(), Box<dyn Error>
             .code(),
         Some(0)
     );
-    assert_eq!(fcntl_getfl(&writer)?, writer_flags);
+    assert_eq!(observable_file_flags(&writer)?, writer_flags);
     diagnostics.set_read_timeout(Some(OUTPUT_WAIT))?;
     let mut diagnostic = String::new();
     diagnostics.read_to_string(&mut diagnostic)?;
