@@ -169,6 +169,7 @@ it("T-F005-001 (renderer) — prépare une version publiée et relit le run cré
   await user.tab();
   expect(screen.getByRole("button", { name: "Consulter le run créé" })).toHaveFocus();
   expect(invoke.mock.calls.map(([command]) => command)).toEqual([
+    "op_get_daemon_status",
     "op_list_projects",
     "op_create_run",
     "op_get_run",
@@ -240,6 +241,7 @@ it("T-F005-009 (renderer) — isole une préparation incertaine et relit le mêm
   const observed = within(await screen.findByRole("region", { name: "Run créé" }));
   expect(observed.getByText(requestedId ?? "Identifiant absent")).toBeVisible();
   expect(invoke.mock.calls.map(([command]) => command)).toEqual([
+    "op_get_daemon_status",
     "op_list_projects",
     "op_create_run",
     "op_get_run",
@@ -285,6 +287,7 @@ it("T-F005-008 (renderer) — transmet le prédécesseur et rend le refus explic
   expect(screen.getByRole("button", { name: "Préparer le run" })).toBeEnabled();
   expect(screen.queryByRole("region", { name: "Run créé" })).not.toBeInTheDocument();
   expect(invoke.mock.calls.map(([command]) => command)).toEqual([
+    "op_get_daemon_status",
     "op_list_projects",
     "op_create_run",
   ]);
@@ -319,7 +322,11 @@ it("T-F005-001 (renderer) — lit la version engagée et l’état du run demand
   expect(detail.getByText(definition)).toBeVisible();
   expect(detail.getByText(bundle)).toBeVisible();
   expect(detail.queryByRole("button", { name: "Démarrer le run" })).not.toBeInTheDocument();
-  expect(invoke.mock.calls.map(([command]) => command)).toEqual(["op_list_projects", "op_get_run"]);
+  expect(invoke.mock.calls.map(([command]) => command)).toEqual([
+    "op_get_daemon_status",
+    "op_list_projects",
+    "op_get_run",
+  ]);
 });
 
 it("T-F005-001 (renderer) — ignore la réponse tardive après le changement de projet", async () => {
@@ -595,6 +602,7 @@ it("T-F005-004 (renderer) — démarre le run exact et relit son état engagé",
   expect(detail.getByText("workflow.feature@1")).toBeVisible();
   expect(detail.queryByRole("button", { name: "Démarrer le run" })).not.toBeInTheDocument();
   expect(invoke.mock.calls.map(([command]) => command)).toEqual([
+    "op_get_daemon_status",
     "op_list_projects",
     "op_get_run",
     "op_start_run",
@@ -640,6 +648,7 @@ it("T-F005-009 (renderer) — relit un démarrage incertain sans renvoyer de com
   expect(await screen.findByText("En cours")).toBeVisible();
   expect(screen.queryByText("Démarrage non confirmé.")).not.toBeInTheDocument();
   expect(invoke.mock.calls.map(([command]) => command)).toEqual([
+    "op_get_daemon_status",
     "op_list_projects",
     "op_get_run",
     "op_start_run",
@@ -681,6 +690,7 @@ it("T-F005-001 (renderer) — relit la révision après un conflit de démarrage
   expect(detail.getByText("Préparé")).toBeVisible();
   expect(detail.getByRole("alert")).toHaveTextContent("Les données du run ont changé.");
   expect(invoke.mock.calls.map(([command]) => command)).toEqual([
+    "op_get_daemon_status",
     "op_list_projects",
     "op_get_run",
     "op_start_run",
@@ -727,6 +737,7 @@ it("T-F005-009 (renderer) — conserve l’identité d’une reprise autorisée 
   expect(starts).toHaveLength(2);
   expect(starts[1]).toEqual(starts[0]);
   expect(invoke.mock.calls.map(([command]) => command)).toEqual([
+    "op_get_daemon_status",
     "op_list_projects",
     "op_get_run",
     "op_start_run",
@@ -767,6 +778,7 @@ it("T-F005-004 (renderer) — affiche le budget épuisé comme un refus de déma
   await user.click(screen.getByRole("button", { name: "Actualiser le run" }));
   expect(await screen.findByText("Préparé")).toBeVisible();
   expect(invoke.mock.calls.map(([command]) => command)).toEqual([
+    "op_get_daemon_status",
     "op_list_projects",
     "op_get_run",
     "op_start_run",

@@ -4,17 +4,18 @@
 //! - `handle_navigation_key(state, key, transport)` : les touches propres à l'espace en mode
 //!   navigation ; il rend `KeyFlow::Unhandled` pour laisser le shell traiter la touche ;
 //! - `draw(frame, area, state)` : le corps de l'espace en rendu plein écran (120×40 et 80×24) ;
-//! - `linear_lines(state)` : le même contenu en lecture linéaire, construit par les mêmes
+//! - `linear_lines(state, area)` : le même contenu en lecture linéaire, construit par les mêmes
 //!   fonctions que les panneaux ;
 //! - `apply_update(state, update, transport)` : la projection des réponses du daemon dans l'état,
 //!   quel que soit l'espace actif ;
 //!
-//! Le shell garde les vues de la charge M0 et la palette commune.
+//! Les espaces non réalisés gardent le corps de la charge M0 (`shell`).
 
 use crossterm::event::KeyEvent;
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::Line;
+use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 use tokio::sync::mpsc::{self, error::TrySendError};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -23,8 +24,10 @@ use crate::backend::{BackendCommand, BackendUpdate};
 use crate::sanitize::sanitize_single_line;
 use crate::state::{Space, TuiState};
 use crate::terminal::TerminalCapabilities;
+use crate::ui::border_set;
 
 pub mod overview;
+pub(crate) mod shell;
 
 /// État de l'Overview, porté par `TuiState`.
 #[derive(Debug, Default)]
@@ -103,14 +106,43 @@ pub(crate) fn handle_navigation_key(
     }
 }
 
-/// Dessine le corps de l'Overview.
-pub(crate) fn draw_overview(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
-    overview::draw(frame, area, state);
+/// Dessine le corps de l'espace actif ; les espaces non réalisés gardent le corps de la charge M0.
+pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, state: &mut TuiState) {
+    match state.active_space {
+        Space::Overview => overview::draw(frame, area, state),
+        Space::Workflows => draw_workflows(frame, area, state),
+        _ => shell::draw(frame, area, state),
+    }
 }
 
-/// Lignes de l'Overview en lecture linéaire.
-pub(crate) fn overview_lines(state: &TuiState) -> Vec<Line<'static>> {
-    overview::linear_lines(state)
+/// Lignes de l'espace actif en lecture linéaire.
+pub(crate) fn linear_lines(state: &TuiState, area: Rect) -> Vec<Line<'static>> {
+    match state.active_space {
+        Space::Overview => overview::linear_lines(state),
+        Space::Workflows => state.workflows.lines(
+            usize::from(area.height.saturating_sub(7)),
+            usize::from(area.width),
+        ),
+        _ => shell::linear_lines(state),
+    }
+}
+
+fn draw_workflows(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
+    let block = Block::default()
+        .title(" Workflows ")
+        .borders(Borders::ALL)
+        .border_set(border_set(state.capabilities.ascii_only));
+    let inner = block.inner(area);
+    let lines = state.workflows.lines(
+        usize::from(inner.height.saturating_sub(4)),
+        usize::from(inner.width),
+    );
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(block)
+            .wrap(Wrap { trim: false }),
+        area,
+    );
 }
 
 /// Projette les réponses de l'Overview même quand un autre espace est actif.

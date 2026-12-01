@@ -23,13 +23,14 @@ unleash-tui.workspace = true
 unleash-protocol.workspace = true
 unleash-domain.workspace = true
 unleash-platform.workspace = true
-# `tokio::process` attend le daemon éphémère de `unleash dev seed` (ADR-23) ; aucune autre
-# dépendance nouvelle.
-tokio = { workspace = true, features = ["process"] }
+# `tokio::process` attend le daemon éphémère de `unleash dev seed` (ADR-23) et
+# `tokio::io-std` sert `unleash op` (F015) ; aucune autre dépendance nouvelle.
+tokio = { workspace = true, features = ["io-std", "process"] }
 clap.workspace = true
+rustix = { workspace = true, features = ["event"] }
 serde_json.workspace = true
 thiserror.workspace = true
-uuid.workspace = true
+uuid = { workspace = true, features = ["v4"] }
 
 [dev-dependencies]
 unleash-testkit.workspace = true
