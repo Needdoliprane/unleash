@@ -17,9 +17,10 @@ use unleash_protocol::OperationName;
 use crate::backend::BackendUpdate;
 use crate::sanitize::sanitize_single_line;
 use crate::spaces::theme::{
-    SemanticStatus, SpaceLoadState, TrackedMutation, dispatch_tracked_command, draw_hints_bar,
-    draw_selectable_list, draw_space_header_bar, draw_text_panel, format_ipc_error, move_index,
-    ovpt_muted_style, request_query, resolve_aggregate_id, status_badge,
+    CommandTarget, DispatchAttempt, SelectableList, SemanticStatus, SpaceLoadState,
+    TrackedMutation, dispatch_tracked_command, draw_hints_bar, draw_selectable_list,
+    draw_space_header_bar, draw_text_panel, format_ipc_error, move_index, ovpt_muted_style,
+    request_query, resolve_aggregate_id, status_badge,
 };
 use crate::spaces::{KeyFlow, Transport, fit, overview};
 use crate::state::{ConnectionBanner, TuiState};
@@ -304,33 +305,7 @@ impl OverviewMetaState {
     fn project_query(&mut self, operation: OperationName, result: &Value) -> Option<String> {
         match operation {
             OperationName::GetDaemonStatus | OperationName::GetOverview => {
-                if let Some(mode) = result.get("mode").and_then(Value::as_str) {
-                    self.daemon_mode = Some(sanitize_single_line(mode));
-                }
-                if let Some(pool) = result.get("pool").or_else(|| result.get("admission")) {
-                    if let Some(v) = pool.get("active_slots").and_then(Value::as_u64) {
-                        self.active_slots = u16::try_from(v).unwrap_or(u16::MAX);
-                    }
-                    if let Some(v) = pool.get("effective_limit").and_then(Value::as_u64) {
-                        self.effective_limit = u16::try_from(v).unwrap_or(50).min(50);
-                    }
-                    self.requested_limit = pool
-                        .get("requested_limit")
-                        .and_then(Value::as_u64)
-                        .map(|v| u16::try_from(v).unwrap_or(50).min(50));
-                    if let Some(v) = pool.get("control_reserve").and_then(Value::as_u64) {
-                        self.control_reserve = u16::try_from(v).unwrap_or(1);
-                    }
-                    if let Some(v) = pool.get("queued_count").and_then(Value::as_u64) {
-                        self.pending_tasks = usize::try_from(v).unwrap_or(usize::MAX);
-                    }
-                    self.capacity_loaded = true;
-                }
-                if let Some(approvals) = result.get("pending_approvals").and_then(Value::as_u64) {
-                    self.pending_approvals = usize::try_from(approvals).unwrap_or(usize::MAX);
-                }
-                self.load_state = SpaceLoadState::Ready;
-                None
+                self.project_overview_status(result);
             }
             OperationName::GetStateSnapshot => {
                 if let Some(daemon) = result.get("daemon")
@@ -339,88 +314,120 @@ impl OverviewMetaState {
                     self.daemon_mode = Some(sanitize_single_line(mode));
                 }
                 self.load_state = SpaceLoadState::Ready;
-                None
             }
-            OperationName::ListAlerts => {
-                let items = result
-                    .get("alerts")
-                    .and_then(Value::as_array)
-                    .or_else(|| result.as_array());
-                if let Some(arr) = items {
-                    self.alerts = arr
-                        .iter()
-                        .enumerate()
-                        .map(|(i, item)| AlertSummary {
-                            id: item
-                                .get("alert_id")
-                                .and_then(Value::as_str)
-                                .map_or_else(|| format!("alert-{i}"), sanitize_single_line),
-                            severity: item
-                                .get("severity")
-                                .and_then(Value::as_str)
-                                .map_or_else(|| String::from("info"), sanitize_single_line),
-                            blocking: item
-                                .get("blocking")
-                                .and_then(Value::as_bool)
-                                .unwrap_or(false),
-                            message: item
-                                .get("message")
-                                .and_then(Value::as_str)
-                                .map_or_else(|| String::from("Alerte"), sanitize_single_line),
-                        })
-                        .collect();
-                    self.load_state = SpaceLoadState::Ready;
-                }
-                None
-            }
-            OperationName::ListGuidedTemplates => {
-                if let Some(arr) = result
-                    .get("templates")
-                    .and_then(Value::as_array)
-                    .or_else(|| result.as_array())
-                {
-                    let parsed: Vec<GuidedTemplateEntry> = arr
-                        .iter()
-                        .filter_map(|item| {
-                            let id = item.get("template_id").and_then(Value::as_str)?;
-                            let title = item.get("title").and_then(Value::as_str).unwrap_or(id);
-                            let model_policy = item
-                                .get("model_policy")
-                                .and_then(Value::as_str)
-                                .unwrap_or("forbidden");
-                            let recommended = item
-                                .get("recommended")
-                                .and_then(Value::as_bool)
-                                .unwrap_or(id == "template.reconcile-csv");
-                            let missing = item
-                                .get("missing_prerequisites")
-                                .and_then(Value::as_array)
-                                .map(|list| {
-                                    list.iter()
-                                        .filter_map(Value::as_str)
-                                        .map(sanitize_single_line)
-                                        .collect()
-                                })
-                                .unwrap_or_default();
-                            Some(GuidedTemplateEntry {
-                                id: sanitize_single_line(id),
-                                title: sanitize_single_line(title),
-                                model_policy: sanitize_single_line(model_policy),
-                                recommended_default: recommended,
-                                missing_prerequisites: missing,
-                            })
-                        })
-                        .collect();
-                    if !parsed.is_empty() {
-                        self.templates = parsed;
-                        self.selected_template = 0;
-                    }
-                    self.load_state = SpaceLoadState::Ready;
-                }
-                None
-            }
-            _ => None,
+            OperationName::ListAlerts => self.project_alerts(result),
+            OperationName::ListGuidedTemplates => self.project_guided_templates(result),
+            _ => {}
         }
+        None
+    }
+
+    fn project_overview_status(&mut self, result: &Value) {
+        if let Some(mode) = result.get("mode").and_then(Value::as_str) {
+            self.daemon_mode = Some(sanitize_single_line(mode));
+        }
+        if let Some(pool) = result.get("pool").or_else(|| result.get("admission")) {
+            if let Some(v) = pool.get("active_slots").and_then(Value::as_u64) {
+                self.active_slots = u16::try_from(v).unwrap_or(u16::MAX);
+            }
+            if let Some(v) = pool.get("effective_limit").and_then(Value::as_u64) {
+                self.effective_limit = u16::try_from(v).unwrap_or(50).min(50);
+            }
+            self.requested_limit = pool
+                .get("requested_limit")
+                .and_then(Value::as_u64)
+                .map(|v| u16::try_from(v).unwrap_or(50).min(50));
+            if let Some(v) = pool.get("control_reserve").and_then(Value::as_u64) {
+                self.control_reserve = u16::try_from(v).unwrap_or(1);
+            }
+            if let Some(v) = pool.get("queued_count").and_then(Value::as_u64) {
+                self.pending_tasks = usize::try_from(v).unwrap_or(usize::MAX);
+            }
+            self.capacity_loaded = true;
+        }
+        if let Some(approvals) = result.get("pending_approvals").and_then(Value::as_u64) {
+            self.pending_approvals = usize::try_from(approvals).unwrap_or(usize::MAX);
+        }
+        self.load_state = SpaceLoadState::Ready;
+    }
+
+    fn project_alerts(&mut self, result: &Value) {
+        let items = result
+            .get("alerts")
+            .and_then(Value::as_array)
+            .or_else(|| result.as_array());
+        if let Some(arr) = items {
+            self.alerts = arr
+                .iter()
+                .enumerate()
+                .map(|(i, item)| AlertSummary {
+                    id: item
+                        .get("alert_id")
+                        .and_then(Value::as_str)
+                        .map_or_else(|| format!("alert-{i}"), sanitize_single_line),
+                    severity: item
+                        .get("severity")
+                        .and_then(Value::as_str)
+                        .map_or_else(|| String::from("info"), sanitize_single_line),
+                    blocking: item
+                        .get("blocking")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    message: item
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .map_or_else(|| String::from("Alerte"), sanitize_single_line),
+                })
+                .collect();
+            self.load_state = SpaceLoadState::Ready;
+        }
+    }
+
+    fn project_guided_templates(&mut self, result: &Value) {
+        let Some(arr) = result
+            .get("templates")
+            .and_then(Value::as_array)
+            .or_else(|| result.as_array())
+        else {
+            return;
+        };
+        let parsed: Vec<GuidedTemplateEntry> = arr
+            .iter()
+            .filter_map(|item| {
+                let id = item.get("template_id").and_then(Value::as_str)?;
+                let title = item.get("title").and_then(Value::as_str).unwrap_or(id);
+                let model_policy = item
+                    .get("model_policy")
+                    .and_then(Value::as_str)
+                    .unwrap_or("forbidden");
+                let recommended = item
+                    .get("recommended")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(id == "template.reconcile-csv");
+                let missing = item
+                    .get("missing_prerequisites")
+                    .and_then(Value::as_array)
+                    .map(|list| {
+                        list.iter()
+                            .filter_map(Value::as_str)
+                            .map(sanitize_single_line)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                Some(GuidedTemplateEntry {
+                    id: sanitize_single_line(id),
+                    title: sanitize_single_line(title),
+                    model_policy: sanitize_single_line(model_policy),
+                    recommended_default: recommended,
+                    missing_prerequisites: missing,
+                })
+            })
+            .collect();
+        if !parsed.is_empty() {
+            self.templates = parsed;
+            self.selected_template = 0;
+        }
+        self.load_state = SpaceLoadState::Ready;
     }
 }
 
@@ -448,19 +455,21 @@ fn apply_selected_template(state: &mut TuiState, transport: Transport<'_>) {
         state.authority_generation,
         state.spaces.overview_meta.tracked_command.as_ref(),
         transport,
-        OperationName::ApplyGuidedSetup,
-        tpl.id,
-        project_id,
-        aggregate_id,
-        state.draft_base_revision,
+        CommandTarget {
+            operation: OperationName::ApplyGuidedSetup,
+            label: tpl.id,
+            project_id,
+            aggregate_id,
+            expected_revision: state.draft_base_revision,
+        },
         payload,
     );
     match attempt {
-        crate::spaces::theme::DispatchAttempt::Sent(tracked) => {
+        DispatchAttempt::Sent(tracked) => {
             state.status_line = tracked.status_line();
-            state.spaces.overview_meta.tracked_command = Some(tracked);
+            state.spaces.overview_meta.tracked_command = Some(*tracked);
         }
-        crate::spaces::theme::DispatchAttempt::Blocked(reason) => {
+        DispatchAttempt::Blocked(reason) => {
             state.status_line = reason;
         }
     }
@@ -549,9 +558,26 @@ fn draw_dashboard(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
         &meta.load_state,
         caps,
     );
+    draw_text_panel(
+        frame,
+        summary,
+        " Synthèse Daemon & Alertes ",
+        dashboard_summary_lines(meta),
+        false,
+        caps,
+    );
+    draw_dashboard_templates(frame, body, state, meta);
+    draw_hints_bar(
+        frame,
+        hints,
+        "j/k: choisir gabarit · a: ApplyGuidedSetup (sans StartRun) · r: actualiser · g/Esc: Missions",
+        caps,
+    );
+}
 
+fn dashboard_summary_lines(meta: &OverviewMetaState) -> Vec<Line<'static>> {
     let daemon_label = meta.daemon_mode.as_deref().unwrap_or("non lu");
-    let mut summary_lines = vec![
+    let mut lines = vec![
         Line::from(format!(
             "Daemon : {daemon_label} | {} | {}",
             meta.capacity_summary(),
@@ -567,20 +593,21 @@ fn draw_dashboard(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
         )),
     ];
     if let Some(blocking) = meta.alerts.iter().find(|a| a.blocking) {
-        summary_lines.push(Line::from(format!(
+        lines.push(Line::from(format!(
             "[BLOQUE] Alerte hors filtre : {} — {}",
             blocking.id, blocking.message
         )));
     }
-    draw_text_panel(
-        frame,
-        summary,
-        " Synthèse Daemon & Alertes ",
-        summary_lines,
-        false,
-        caps,
-    );
+    lines
+}
 
+fn draw_dashboard_templates(
+    frame: &mut Frame<'_>,
+    body: Rect,
+    state: &TuiState,
+    meta: &OverviewMetaState,
+) {
+    let caps = &state.capabilities;
     let template_rows: Vec<String> = meta
         .templates
         .iter()
@@ -598,23 +625,21 @@ fn draw_dashboard(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
             format!("{rec}{} ({}) · {}", t.id, t.model_policy, prereqs)
         })
         .collect();
+    let list = SelectableList {
+        title: " Catalogue Q-20 (6 gabarits) ",
+        rows: &template_rows,
+        selected: meta.selected_template,
+        focused: true,
+        empty_label: "(aucun gabarit)",
+    };
 
-    if area.width >= 100 && state.inspector_open {
+    if area_wide_with_inspector(body.width, state.inspector_open) {
         let cols = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
             .split(body);
         if let (Some(left), Some(right)) = (cols.first().copied(), cols.get(1).copied()) {
-            draw_selectable_list(
-                frame,
-                left,
-                " Catalogue Q-20 (6 gabarits) ",
-                &template_rows,
-                meta.selected_template,
-                true,
-                caps,
-                "(aucun gabarit)",
-            );
+            draw_selectable_list(frame, left, &list, caps);
             draw_text_panel(
                 frame,
                 right,
@@ -625,24 +650,12 @@ fn draw_dashboard(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
             );
         }
     } else {
-        draw_selectable_list(
-            frame,
-            body,
-            " Catalogue Q-20 (6 gabarits) ",
-            &template_rows,
-            meta.selected_template,
-            true,
-            caps,
-            "(aucun gabarit)",
-        );
+        draw_selectable_list(frame, body, &list, caps);
     }
+}
 
-    draw_hints_bar(
-        frame,
-        hints,
-        "j/k: choisir gabarit · a: ApplyGuidedSetup (sans StartRun) · r: actualiser · g/Esc: Missions",
-        caps,
-    );
+const fn area_wide_with_inspector(width: u16, inspector_open: bool) -> bool {
+    width >= 100 && inspector_open
 }
 
 fn selected_template_lines(meta: &OverviewMetaState) -> Vec<Line<'static>> {

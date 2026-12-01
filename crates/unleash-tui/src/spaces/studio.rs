@@ -5,7 +5,7 @@
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::layout::Rect;
 use ratatui::text::Line;
 use serde_json::{Map, Value};
 use unleash_domain::{ProjectId, Revision};
@@ -15,9 +15,10 @@ use crate::backend::BackendUpdate;
 use crate::editor::TuiEditor;
 use crate::sanitize::sanitize_single_line;
 use crate::spaces::theme::{
-    DispatchAttempt, SpaceLoadState, TrackedMutation, dispatch_tracked_command, draw_hints_bar,
-    draw_selectable_list, draw_space_header_bar, draw_text_panel, format_ipc_error, move_index,
-    request_query, resolve_aggregate_id,
+    CommandTarget, DispatchAttempt, SelectableList, SpaceLoadState, TrackedMutation,
+    dispatch_tracked_command, draw_hints_bar, draw_selectable_list, draw_space_header_bar,
+    draw_text_panel, format_ipc_error, move_index, request_query, resolve_aggregate_id,
+    split_space_frame, split_wide_columns,
 };
 use crate::spaces::{KeyFlow, Transport};
 use crate::state::{FocusPane, InputMode, TuiState};
@@ -467,16 +468,18 @@ fn trigger_lifecycle(
         state.authority_generation,
         state.spaces.studio.tracked_command.as_ref(),
         transport,
-        action.operation(entry.kind),
-        entry.id,
-        project_id,
-        aggregate_id,
-        entry.revision,
+        CommandTarget {
+            operation: action.operation(entry.kind),
+            label: entry.id,
+            project_id,
+            aggregate_id,
+            expected_revision: entry.revision,
+        },
         payload,
     ) {
         DispatchAttempt::Sent(tracked) => {
             state.status_line = tracked.status_line();
-            state.spaces.studio.tracked_command = Some(tracked);
+            state.spaces.studio.tracked_command = Some(*tracked);
         }
         DispatchAttempt::Blocked(reason) => state.status_line = reason,
     }
@@ -484,22 +487,10 @@ fn trigger_lifecycle(
 
 /// Dessine l'espace `Skills Studio` (`120x40` multi-panneaux, `80x24` compact).
 pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, state: &mut TuiState) {
-    let caps = state.capabilities.clone();
-    let rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1),
-            Constraint::Min(8),
-            Constraint::Length(1),
-        ])
-        .split(area);
-    let (Some(hdr), Some(body), Some(hints)) = (
-        rows.first().copied(),
-        rows.get(1).copied(),
-        rows.get(2).copied(),
-    ) else {
+    let Some((hdr, body, hints)) = split_space_frame(area) else {
         return;
     };
+    let caps = state.capabilities.clone();
 
     draw_space_header_bar(
         frame,
@@ -527,73 +518,11 @@ pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, state: &mut TuiState) {
         })
         .collect();
     let contract_lines = contracts_lines(&state.spaces.studio);
-    let selected_idx = state.spaces.studio.selected;
-    let active_pane = state.spaces.studio.pane;
 
     if area.width >= 100 {
-        let cols = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints(if state.inspector_open {
-                vec![
-                    Constraint::Percentage(34),
-                    Constraint::Percentage(36),
-                    Constraint::Percentage(30),
-                ]
-            } else {
-                vec![Constraint::Percentage(48), Constraint::Percentage(52)]
-            })
-            .split(body);
-        if let Some(left) = cols.first().copied() {
-            draw_selectable_list(
-                frame,
-                left,
-                " Registre Skills & Rôles ",
-                &reg_rows,
-                selected_idx,
-                active_pane == StudioPane::Registry,
-                &caps,
-                "Aucun skill ou rôle chargé",
-            );
-        }
-        if let Some(center) = cols.get(1).copied() {
-            draw_studio_editor(frame, center, state, active_pane == StudioPane::Editor);
-        }
-        if state.inspector_open
-            && let Some(right) = cols.get(2).copied()
-        {
-            draw_text_panel(
-                frame,
-                right,
-                " Contrats, Évals & Diff ",
-                contract_lines,
-                active_pane == StudioPane::ContractsAndDiff,
-                &caps,
-            );
-        }
+        draw_wide(frame, body, state, &reg_rows, contract_lines);
     } else {
-        match active_pane {
-            StudioPane::Registry => draw_selectable_list(
-                frame,
-                body,
-                " Registre Skills & Rôles ",
-                &reg_rows,
-                selected_idx,
-                true,
-                &caps,
-                "Aucun skill ou rôle chargé",
-            ),
-            StudioPane::Editor => draw_studio_editor(frame, body, state, true),
-            StudioPane::ContractsAndDiff => {
-                draw_text_panel(
-                    frame,
-                    body,
-                    " Contrats, Évals & Diff ",
-                    contract_lines,
-                    true,
-                    &caps,
-                );
-            }
-        }
+        draw_narrow(frame, body, state, &reg_rows, contract_lines);
     }
 
     draw_hints_bar(
@@ -602,6 +531,76 @@ pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, state: &mut TuiState) {
         "h/l: panneau · j/k: sélection · e: éditer · v: valider · p: publier · d: déprécier · x: révoquer",
         &caps,
     );
+}
+
+fn draw_wide(
+    frame: &mut Frame<'_>,
+    body: Rect,
+    state: &mut TuiState,
+    reg_rows: &[String],
+    contract_lines: Vec<Line<'static>>,
+) {
+    let caps = state.capabilities.clone();
+    let selected_idx = state.spaces.studio.selected;
+    let active_pane = state.spaces.studio.pane;
+    let (left, center, right) =
+        split_wide_columns(body, state.inspector_open, (34, 36, 30), (48, 52));
+    if let Some(area) = left {
+        draw_selectable_list(
+            frame,
+            area,
+            &SelectableList {
+                title: " Registre Skills & Rôles ",
+                rows: reg_rows,
+                selected: selected_idx,
+                focused: active_pane == StudioPane::Registry,
+                empty_label: "Aucun skill ou rôle chargé",
+            },
+            &caps,
+        );
+    }
+    if let Some(area) = center {
+        draw_studio_editor(frame, area, state, active_pane == StudioPane::Editor);
+    }
+    if let Some(area) = right {
+        draw_text_panel(
+            frame,
+            area,
+            " Contrats, Évals & Diff ",
+            contract_lines,
+            active_pane == StudioPane::ContractsAndDiff,
+            &caps,
+        );
+    }
+}
+
+fn draw_narrow(
+    frame: &mut Frame<'_>,
+    body: Rect,
+    state: &mut TuiState,
+    reg_rows: &[String],
+    contract_lines: Vec<Line<'static>>,
+) {
+    let caps = state.capabilities.clone();
+    let selected_idx = state.spaces.studio.selected;
+    match state.spaces.studio.pane {
+        StudioPane::Registry => draw_selectable_list(
+            frame,
+            body,
+            &SelectableList {
+                title: " Registre Skills & Rôles ",
+                rows: reg_rows,
+                selected: selected_idx,
+                focused: true,
+                empty_label: "Aucun skill ou rôle chargé",
+            },
+            &caps,
+        ),
+        StudioPane::Editor => draw_studio_editor(frame, body, state, true),
+        StudioPane::ContractsAndDiff => {
+            draw_text_panel(frame, body, " Contrats, Évals & Diff ", contract_lines, true, &caps);
+        }
+    }
 }
 
 fn draw_studio_editor(frame: &mut Frame<'_>, area: Rect, state: &mut TuiState, focused: bool) {

@@ -6,7 +6,7 @@
 //! rester intégralement lisible en mode `NO_COLOR`, monochrome, `--ascii` et lecture linéaire.
 
 use ratatui::Frame;
-use ratatui::layout::Rect;
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph, Wrap};
@@ -289,29 +289,41 @@ impl TrackedMutation {
     }
 }
 
+/// Paramètres de construction d'une enveloppe de commande IPC.
+#[derive(Debug, Clone)]
+pub struct CommandEnvelopeSpec<'a> {
+    /// Nom canonique de l'opération (`OperationName::as_str`).
+    pub command_type: &'a str,
+    /// Projet ciblé si applicable.
+    pub project_id: Option<ProjectId>,
+    /// Identifiant d'agrégat cible.
+    pub aggregate_id: Uuid,
+    /// Révision attendue pour détection de conflit.
+    pub expected_revision: Revision,
+    /// Lignée d'autorité épinglée par la session.
+    pub authority_generation: AuthorityGeneration,
+    /// Charge utile JSON.
+    pub payload: Map<String, Value>,
+    /// Identifiant unique de commande (idempotence).
+    pub command_id: CommandId,
+    /// Identifiant de corrélation de requête.
+    pub request_id: RequestId,
+}
+
 /// Construit une enveloppe canonique avec identifiants frais, lignée épinglée et révision cible.
 #[must_use]
-pub fn build_command_envelope(
-    command_type: &str,
-    project_id: Option<ProjectId>,
-    aggregate_id: Uuid,
-    expected_revision: Revision,
-    authority_generation: AuthorityGeneration,
-    payload: Map<String, Value>,
-    command_id: CommandId,
-    request_id: RequestId,
-) -> CommandEnvelope {
+pub fn build_command_envelope(spec: CommandEnvelopeSpec<'_>) -> CommandEnvelope {
     CommandEnvelope {
         protocol_version: ProtocolVersion,
-        request_id,
-        command_id,
-        authority_generation,
+        request_id: spec.request_id,
+        command_id: spec.command_id,
+        authority_generation: spec.authority_generation,
         actor_ref: None,
-        project_id,
-        aggregate_id,
-        expected_revision,
-        command_type: command_type.to_owned(),
-        payload,
+        project_id: spec.project_id,
+        aggregate_id: spec.aggregate_id,
+        expected_revision: spec.expected_revision,
+        command_type: spec.command_type.to_owned(),
+        payload: spec.payload,
     }
 }
 
@@ -322,11 +334,25 @@ pub(crate) fn resolve_aggregate_id(raw: Option<&str>, project_id: Option<Project
         .unwrap_or_else(|| project_id.map_or_else(Uuid::nil, |id| id.as_uuid()))
 }
 
+/// Cible d'une mutation émise depuis un espace TUI.
+pub(crate) struct CommandTarget {
+    /// Opération canonique du contrat IPC.
+    pub operation: OperationName,
+    /// Libellé court affiché dans la ligne de statut.
+    pub label: String,
+    /// Projet ciblé si applicable.
+    pub project_id: Option<ProjectId>,
+    /// Identifiant d'agrégat cible.
+    pub aggregate_id: Uuid,
+    /// Révision attendue.
+    pub expected_revision: Revision,
+}
+
 /// Résultat du déclenchement d'une commande depuis un espace TUI.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DispatchAttempt {
     /// Commande remise au worker I/O et suivie.
-    Sent(TrackedMutation),
+    Sent(Box<TrackedMutation>),
     /// Non émise (hors ligne, lignée absente, file saturée ou mutation déjà en vol / inconnue).
     Blocked(String),
 }
@@ -337,11 +363,7 @@ pub(crate) fn dispatch_tracked_command(
     authority_generation: Option<AuthorityGeneration>,
     existing: Option<&TrackedMutation>,
     transport: Transport<'_>,
-    operation: OperationName,
-    target_label: impl Into<String>,
-    project_id: Option<ProjectId>,
-    aggregate_id: Uuid,
-    expected_revision: Revision,
+    target: CommandTarget,
     payload: Map<String, Value>,
 ) -> DispatchAttempt {
     if !matches!(connection, ConnectionBanner::Connected { .. }) {
@@ -370,28 +392,28 @@ pub(crate) fn dispatch_tracked_command(
     };
 
     let (command_id, request_id) = crate::backend::fresh_ids();
-    let envelope = build_command_envelope(
-        operation.as_str(),
-        project_id,
-        aggregate_id,
-        expected_revision,
-        lineage,
+    let envelope = build_command_envelope(CommandEnvelopeSpec {
+        command_type: target.operation.as_str(),
+        project_id: target.project_id,
+        aggregate_id: target.aggregate_id,
+        expected_revision: target.expected_revision,
+        authority_generation: lineage,
         payload,
         command_id,
         request_id,
-    );
+    });
     match emit(
         transport,
         BackendCommand::SendCommand {
             envelope: envelope.clone(),
         },
     ) {
-        Emission::Sent => DispatchAttempt::Sent(TrackedMutation {
-            operation: operation.as_str().to_owned(),
-            target_label: target_label.into(),
+        Emission::Sent => DispatchAttempt::Sent(Box::new(TrackedMutation {
+            operation: target.operation.as_str().to_owned(),
+            target_label: target.label,
             envelope,
             outcome: CommandOutcome::AwaitingReceipt,
-        }),
+        })),
         Emission::NoTransport => {
             DispatchAttempt::Blocked(String::from("Aucun worker I/O relié : commande non émise"))
         }
@@ -469,33 +491,90 @@ pub fn draw_space_header_bar(
     frame.render_widget(Paragraph::new(line), area);
 }
 
+/// Descripteur d'une liste sélectionnable à rendre dans un panneau OVPT.
+#[derive(Debug, Clone, Copy)]
+pub struct SelectableList<'a> {
+    /// Titre du bloc encadré.
+    pub title: &'a str,
+    /// Lignes déjà assainies à afficher.
+    pub rows: &'a [String],
+    /// Index actuellement sélectionné.
+    pub selected: usize,
+    /// Vrai si ce panneau détient le focus clavier.
+    pub focused: bool,
+    /// Libellé affiché lorsque `rows` est vide.
+    pub empty_label: &'a str,
+}
+
+/// Découpe verticale standard d'un espace TUI : en-tête (1), corps, barre d'aide (1).
+#[must_use]
+pub(crate) fn split_space_frame(area: Rect) -> Option<(Rect, Rect, Rect)> {
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Min(8),
+            Constraint::Length(1),
+        ])
+        .split(area);
+    Some((
+        rows.first().copied()?,
+        rows.get(1).copied()?,
+        rows.get(2).copied()?,
+    ))
+}
+
+/// Découpe horizontale d'un corps large en 2 ou 3 colonnes selon l'état de l'inspecteur.
+#[must_use]
+pub(crate) fn split_wide_columns(
+    body: Rect,
+    inspector_open: bool,
+    three: (u16, u16, u16),
+    two: (u16, u16),
+) -> (Option<Rect>, Option<Rect>, Option<Rect>) {
+    let constraints = if inspector_open {
+        vec![
+            Constraint::Percentage(three.0),
+            Constraint::Percentage(three.1),
+            Constraint::Percentage(three.2),
+        ]
+    } else {
+        vec![Constraint::Percentage(two.0), Constraint::Percentage(two.1)]
+    };
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints(constraints)
+        .split(body);
+    (
+        cols.first().copied(),
+        cols.get(1).copied(),
+        inspector_open.then(|| cols.get(2).copied()).flatten(),
+    )
+}
+
 /// Dessine une liste sélectionnable avec focus visible et respect de `NO_COLOR`/`--ascii`.
 pub fn draw_selectable_list(
     frame: &mut Frame<'_>,
     area: Rect,
-    title: &str,
-    rows: &[String],
-    selected: usize,
-    focused: bool,
+    list: &SelectableList<'_>,
     caps: &TerminalCapabilities,
-    empty_label: &str,
 ) {
     let block = Block::default()
         .borders(Borders::ALL)
         .border_set(border_set(caps.ascii_only))
-        .border_style(focus_style(focused, caps.no_color))
-        .title(title.to_owned());
+        .border_style(focus_style(list.focused, caps.no_color))
+        .title(list.title.to_owned());
     let inner = block.inner(area);
     let height = usize::from(inner.height).max(1);
 
-    let items: Vec<ListItem<'_>> = if rows.is_empty() {
-        vec![ListItem::new(fit(empty_label, inner.width, caps))]
+    let items: Vec<ListItem<'_>> = if list.rows.is_empty() {
+        vec![ListItem::new(fit(list.empty_label, inner.width, caps))]
     } else {
-        visible_slice(rows, selected, height)
+        visible_slice(list.rows, list.selected, height)
             .map(|(idx, row)| {
-                let is_sel = idx == selected;
+                let is_sel = idx == list.selected;
                 let prefix = if is_sel { "> " } else { "  " };
-                let style = if is_sel && focused {
+                let style = if is_sel && list.focused {
                     ovpt_accent_style(caps.no_color)
                 } else if is_sel {
                     Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)

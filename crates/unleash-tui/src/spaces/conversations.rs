@@ -6,7 +6,7 @@
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::layout::Rect;
 use ratatui::text::Line;
 use serde_json::{Map, Value};
 use unleash_domain::{ProjectId, Revision};
@@ -15,9 +15,10 @@ use unleash_protocol::OperationName;
 use crate::backend::BackendUpdate;
 use crate::sanitize::sanitize_single_line;
 use crate::spaces::theme::{
-    DispatchAttempt, SpaceLoadState, TrackedMutation, dispatch_tracked_command, draw_hints_bar,
-    draw_selectable_list, draw_space_header_bar, draw_text_panel, format_ipc_error, move_index,
-    request_query, resolve_aggregate_id,
+    CommandTarget, DispatchAttempt, SelectableList, SpaceLoadState, TrackedMutation,
+    dispatch_tracked_command, draw_hints_bar, draw_selectable_list, draw_space_header_bar,
+    draw_text_panel, format_ipc_error, move_index, request_query, resolve_aggregate_id,
+    split_space_frame, split_wide_columns,
 };
 use crate::spaces::{KeyFlow, Transport};
 use crate::state::{InputMode, TuiState};
@@ -271,116 +272,9 @@ impl ConversationsState {
 
     fn project_query(&mut self, operation: OperationName, result: &Value) -> Option<String> {
         match operation {
-            OperationName::ListConversations => {
-                if let Some(arr) = result
-                    .get("conversations")
-                    .and_then(Value::as_array)
-                    .or_else(|| result.as_array())
-                {
-                    self.threads = arr
-                        .iter()
-                        .enumerate()
-                        .map(|(i, item)| ThreadSummary {
-                            thread_id: item
-                                .get("conversation_id")
-                                .and_then(Value::as_str)
-                                .map_or_else(|| format!("conv-{i}"), sanitize_single_line),
-                            title: item
-                                .get("title")
-                                .and_then(Value::as_str)
-                                .map_or_else(|| format!("Fil #{i}"), sanitize_single_line),
-                            visibility_scope: item
-                                .get("visibility")
-                                .and_then(Value::as_str)
-                                .map_or_else(|| String::from("N+1/N+2"), sanitize_single_line),
-                            mission_id: item
-                                .get("mission_id")
-                                .and_then(Value::as_str)
-                                .map(sanitize_single_line),
-                            revision: Revision::new(
-                                item.get("revision").and_then(Value::as_u64).unwrap_or(0),
-                            ),
-                        })
-                        .collect();
-                    self.selected_thread = 0;
-                    self.load_state = if self.threads.is_empty() && self.decisions.is_empty() {
-                        SpaceLoadState::Empty
-                    } else {
-                        SpaceLoadState::Ready
-                    };
-                }
-                None
-            }
-            OperationName::GetConversation => {
-                if let Some(arr) = result.get("messages").and_then(Value::as_array) {
-                    self.messages = arr
-                        .iter()
-                        .enumerate()
-                        .map(|(i, item)| MessageEntry {
-                            message_id: item
-                                .get("message_id")
-                                .and_then(Value::as_str)
-                                .map_or_else(|| format!("msg-{i}"), sanitize_single_line),
-                            author: item
-                                .get("author")
-                                .and_then(Value::as_str)
-                                .map_or_else(|| String::from("user"), sanitize_single_line),
-                            body: item
-                                .get("body")
-                                .and_then(Value::as_str)
-                                .map_or_else(String::new, sanitize_single_line),
-                            citations: item
-                                .get("citations")
-                                .and_then(Value::as_array)
-                                .map(|c| {
-                                    c.iter()
-                                        .filter_map(Value::as_str)
-                                        .map(sanitize_single_line)
-                                        .collect()
-                                })
-                                .unwrap_or_default(),
-                        })
-                        .collect();
-                    self.load_state = SpaceLoadState::Ready;
-                }
-                None
-            }
-            OperationName::ListDecisions => {
-                if let Some(arr) = result
-                    .get("decisions")
-                    .and_then(Value::as_array)
-                    .or_else(|| result.as_array())
-                {
-                    self.decisions = arr
-                        .iter()
-                        .enumerate()
-                        .map(|(i, item)| DecisionEntry {
-                            decision_id: item
-                                .get("decision_id")
-                                .and_then(Value::as_str)
-                                .map_or_else(|| format!("dec-{i}"), sanitize_single_line),
-                            target_kind: item
-                                .get("target_kind")
-                                .and_then(Value::as_str)
-                                .map_or_else(|| String::from("mission"), sanitize_single_line),
-                            target_id: item
-                                .get("target_id")
-                                .and_then(Value::as_str)
-                                .map_or_else(|| String::from("-"), sanitize_single_line),
-                            verdict: item
-                                .get("verdict")
-                                .and_then(Value::as_str)
-                                .map_or_else(|| String::from("pending"), sanitize_single_line),
-                            revision: Revision::new(
-                                item.get("revision").and_then(Value::as_u64).unwrap_or(0),
-                            ),
-                        })
-                        .collect();
-                    self.selected_decision = 0;
-                    self.load_state = SpaceLoadState::Ready;
-                }
-                None
-            }
+            OperationName::ListConversations => self.project_conversations(result),
+            OperationName::GetConversation => self.project_messages(result),
+            OperationName::ListDecisions => self.project_decisions(result),
             OperationName::ListAlerts => {
                 if let Some(arr) = result
                     .get("alerts")
@@ -393,10 +287,119 @@ impl ConversationsState {
                         .map(sanitize_single_line)
                         .collect();
                 }
-                None
             }
-            _ => None,
+            _ => {}
         }
+        None
+    }
+
+    fn project_conversations(&mut self, result: &Value) {
+        let Some(arr) = result
+            .get("conversations")
+            .and_then(Value::as_array)
+            .or_else(|| result.as_array())
+        else {
+            return;
+        };
+        self.threads = arr
+            .iter()
+            .enumerate()
+            .map(|(i, item)| ThreadSummary {
+                thread_id: item
+                    .get("conversation_id")
+                    .and_then(Value::as_str)
+                    .map_or_else(|| format!("conv-{i}"), sanitize_single_line),
+                title: item
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .map_or_else(|| format!("Fil #{i}"), sanitize_single_line),
+                visibility_scope: item
+                    .get("visibility")
+                    .and_then(Value::as_str)
+                    .map_or_else(|| String::from("N+1/N+2"), sanitize_single_line),
+                mission_id: item
+                    .get("mission_id")
+                    .and_then(Value::as_str)
+                    .map(sanitize_single_line),
+                revision: Revision::new(item.get("revision").and_then(Value::as_u64).unwrap_or(0)),
+            })
+            .collect();
+        self.selected_thread = 0;
+        self.load_state = if self.threads.is_empty() && self.decisions.is_empty() {
+            SpaceLoadState::Empty
+        } else {
+            SpaceLoadState::Ready
+        };
+    }
+
+    fn project_messages(&mut self, result: &Value) {
+        let Some(arr) = result.get("messages").and_then(Value::as_array) else {
+            return;
+        };
+        self.messages = arr
+            .iter()
+            .enumerate()
+            .map(|(i, item)| MessageEntry {
+                message_id: item
+                    .get("message_id")
+                    .and_then(Value::as_str)
+                    .map_or_else(|| format!("msg-{i}"), sanitize_single_line),
+                author: item
+                    .get("author")
+                    .and_then(Value::as_str)
+                    .map_or_else(|| String::from("user"), sanitize_single_line),
+                body: item
+                    .get("body")
+                    .and_then(Value::as_str)
+                    .map_or_else(String::new, sanitize_single_line),
+                citations: item
+                    .get("citations")
+                    .and_then(Value::as_array)
+                    .map(|c| {
+                        c.iter()
+                            .filter_map(Value::as_str)
+                            .map(sanitize_single_line)
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            })
+            .collect();
+        self.load_state = SpaceLoadState::Ready;
+    }
+
+    fn project_decisions(&mut self, result: &Value) {
+        let Some(arr) = result
+            .get("decisions")
+            .and_then(Value::as_array)
+            .or_else(|| result.as_array())
+        else {
+            return;
+        };
+        self.decisions = arr
+            .iter()
+            .enumerate()
+            .map(|(i, item)| DecisionEntry {
+                decision_id: item
+                    .get("decision_id")
+                    .and_then(Value::as_str)
+                    .map_or_else(|| format!("dec-{i}"), sanitize_single_line),
+                target_kind: item
+                    .get("target_kind")
+                    .and_then(Value::as_str)
+                    .map_or_else(|| String::from("mission"), sanitize_single_line),
+                target_id: item
+                    .get("target_id")
+                    .and_then(Value::as_str)
+                    .map_or_else(|| String::from("-"), sanitize_single_line),
+                verdict: item
+                    .get("verdict")
+                    .and_then(Value::as_str)
+                    .map_or_else(|| String::from("pending"), sanitize_single_line),
+                revision: Revision::new(item.get("revision").and_then(Value::as_u64).unwrap_or(0)),
+            })
+            .collect();
+        self.selected_decision = 0;
+        self.load_state = SpaceLoadState::Ready;
     }
 }
 
@@ -449,16 +452,18 @@ fn confirm_decision(state: &mut TuiState, transport: Transport<'_>) {
         state.authority_generation,
         state.spaces.conversations.tracked_command.as_ref(),
         transport,
-        op,
-        dec.target_id,
-        project_id,
-        aggregate_id,
-        dec.revision,
+        CommandTarget {
+            operation: op,
+            label: dec.target_id,
+            project_id,
+            aggregate_id,
+            expected_revision: dec.revision,
+        },
         payload,
     ) {
         DispatchAttempt::Sent(tracked) => {
             state.status_line = tracked.status_line();
-            state.spaces.conversations.tracked_command = Some(tracked);
+            state.spaces.conversations.tracked_command = Some(*tracked);
         }
         DispatchAttempt::Blocked(reason) => state.status_line = reason,
     }
@@ -494,16 +499,18 @@ fn send_draft_message(state: &mut TuiState, transport: Transport<'_>) {
         state.authority_generation,
         state.spaces.conversations.tracked_command.as_ref(),
         transport,
-        OperationName::SendHumanMessage,
-        thread.thread_id,
-        project_id,
-        aggregate_id,
-        thread.revision,
+        CommandTarget {
+            operation: OperationName::SendHumanMessage,
+            label: thread.thread_id,
+            project_id,
+            aggregate_id,
+            expected_revision: thread.revision,
+        },
         payload,
     ) {
         DispatchAttempt::Sent(tracked) => {
             state.status_line = tracked.status_line();
-            state.spaces.conversations.tracked_command = Some(tracked);
+            state.spaces.conversations.tracked_command = Some(*tracked);
         }
         DispatchAttempt::Blocked(reason) => state.status_line = reason,
     }
@@ -511,23 +518,11 @@ fn send_draft_message(state: &mut TuiState, transport: Transport<'_>) {
 
 /// Dessine l'espace `Conversations` (Missions, Threads `N+2/N+1`, Décisions & Alertes).
 pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
-    let conv = &state.spaces.conversations;
-    let caps = &state.capabilities;
-    let rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1),
-            Constraint::Min(8),
-            Constraint::Length(1),
-        ])
-        .split(area);
-    let (Some(hdr), Some(body), Some(hints)) = (
-        rows.first().copied(),
-        rows.get(1).copied(),
-        rows.get(2).copied(),
-    ) else {
+    let Some((hdr, body, hints)) = split_space_frame(area) else {
         return;
     };
+    let conv = &state.spaces.conversations;
+    let caps = &state.capabilities;
 
     draw_space_header_bar(
         frame,
@@ -547,71 +542,9 @@ pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
     let dec_lines = decision_alert_lines(conv);
 
     if area.width >= 100 {
-        let cols = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints(if state.inspector_open {
-                vec![
-                    Constraint::Percentage(32),
-                    Constraint::Percentage(38),
-                    Constraint::Percentage(30),
-                ]
-            } else {
-                vec![Constraint::Percentage(45), Constraint::Percentage(55)]
-            })
-            .split(body);
-        if let Some(left) = cols.first().copied() {
-            draw_selectable_list(
-                frame,
-                left,
-                " Fils & Missions ",
-                &thread_rows,
-                conv.selected_thread,
-                conv.pane == ConversationsPane::Threads,
-                caps,
-                "Aucun fil de conversation actif",
-            );
-        }
-        if let Some(center) = cols.get(1).copied() {
-            draw_text_panel(
-                frame,
-                center,
-                " Messages & Brouillon ",
-                msg_lines,
-                conv.pane == ConversationsPane::Messages,
-                caps,
-            );
-        }
-        if state.inspector_open
-            && let Some(right) = cols.get(2).copied()
-        {
-            draw_text_panel(
-                frame,
-                right,
-                " Décisions & Alertes ",
-                dec_lines,
-                conv.pane == ConversationsPane::DecisionsAndAlerts,
-                caps,
-            );
-        }
+        draw_wide(frame, body, state, &thread_rows, msg_lines, dec_lines);
     } else {
-        match conv.pane {
-            ConversationsPane::Threads => draw_selectable_list(
-                frame,
-                body,
-                " Fils & Missions ",
-                &thread_rows,
-                conv.selected_thread,
-                true,
-                caps,
-                "Aucun fil de conversation actif",
-            ),
-            ConversationsPane::Messages => {
-                draw_text_panel(frame, body, " Messages & Brouillon ", msg_lines, true, caps);
-            }
-            ConversationsPane::DecisionsAndAlerts => {
-                draw_text_panel(frame, body, " Décisions & Alertes ", dec_lines, true, caps);
-            }
-        }
+        draw_narrow(frame, body, state, &thread_rows, msg_lines, dec_lines);
     }
 
     draw_hints_bar(
@@ -620,6 +553,86 @@ pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
         "h/l: panneau · j/k: naviguer · e: rédiger brouillon · s: envoyer · c: confirmer décision · r: relire",
         caps,
     );
+}
+
+fn draw_wide(
+    frame: &mut Frame<'_>,
+    body: Rect,
+    state: &TuiState,
+    thread_rows: &[String],
+    msg_lines: Vec<Line<'static>>,
+    dec_lines: Vec<Line<'static>>,
+) {
+    let conv = &state.spaces.conversations;
+    let caps = &state.capabilities;
+    let (left, center, right) =
+        split_wide_columns(body, state.inspector_open, (32, 38, 30), (45, 55));
+    if let Some(area) = left {
+        draw_selectable_list(
+            frame,
+            area,
+            &SelectableList {
+                title: " Fils & Missions ",
+                rows: thread_rows,
+                selected: conv.selected_thread,
+                focused: conv.pane == ConversationsPane::Threads,
+                empty_label: "Aucun fil de conversation actif",
+            },
+            caps,
+        );
+    }
+    if let Some(area) = center {
+        draw_text_panel(
+            frame,
+            area,
+            " Messages & Brouillon ",
+            msg_lines,
+            conv.pane == ConversationsPane::Messages,
+            caps,
+        );
+    }
+    if let Some(area) = right {
+        draw_text_panel(
+            frame,
+            area,
+            " Décisions & Alertes ",
+            dec_lines,
+            conv.pane == ConversationsPane::DecisionsAndAlerts,
+            caps,
+        );
+    }
+}
+
+fn draw_narrow(
+    frame: &mut Frame<'_>,
+    body: Rect,
+    state: &TuiState,
+    thread_rows: &[String],
+    msg_lines: Vec<Line<'static>>,
+    dec_lines: Vec<Line<'static>>,
+) {
+    let conv = &state.spaces.conversations;
+    let caps = &state.capabilities;
+    match conv.pane {
+        ConversationsPane::Threads => draw_selectable_list(
+            frame,
+            body,
+            &SelectableList {
+                title: " Fils & Missions ",
+                rows: thread_rows,
+                selected: conv.selected_thread,
+                focused: true,
+                empty_label: "Aucun fil de conversation actif",
+            },
+            caps,
+        ),
+        ConversationsPane::Messages => {
+            draw_text_panel(frame, body, " Messages & Brouillon ", msg_lines, true, caps);
+        }
+        ConversationsPane::DecisionsAndAlerts => {
+            draw_text_panel(frame, body, " Décisions & Alertes ", dec_lines, true, caps);
+        }
+    }
 }
 
 fn message_lines(conv: &ConversationsState) -> Vec<Line<'static>> {

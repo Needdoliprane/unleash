@@ -6,7 +6,7 @@
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::layout::Rect;
 use ratatui::text::Line;
 use serde_json::{Map, Value};
 use unleash_domain::{ProjectId, Revision};
@@ -15,9 +15,10 @@ use unleash_protocol::OperationName;
 use crate::backend::BackendUpdate;
 use crate::sanitize::sanitize_single_line;
 use crate::spaces::theme::{
-    DispatchAttempt, SpaceLoadState, TrackedMutation, dispatch_tracked_command, draw_hints_bar,
-    draw_selectable_list, draw_space_header_bar, draw_text_panel, format_ipc_error, move_index,
-    request_query, resolve_aggregate_id,
+    CommandTarget, DispatchAttempt, SelectableList, SpaceLoadState, TrackedMutation,
+    dispatch_tracked_command, draw_hints_bar, draw_selectable_list, draw_space_header_bar,
+    draw_text_panel, format_ipc_error, move_index, request_query, resolve_aggregate_id,
+    split_space_frame, split_wide_columns,
 };
 use crate::spaces::{KeyFlow, Transport};
 use crate::state::TuiState;
@@ -304,16 +305,18 @@ fn trigger_report_command(state: &mut TuiState, op: OperationName, transport: Tr
         state.authority_generation,
         state.spaces.reports.tracked_command.as_ref(),
         transport,
-        op,
-        rep.report_id,
-        project_id,
-        aggregate_id,
-        rep.revision,
+        CommandTarget {
+            operation: op,
+            label: rep.report_id,
+            project_id,
+            aggregate_id,
+            expected_revision: rep.revision,
+        },
         payload,
     ) {
         DispatchAttempt::Sent(tracked) => {
             state.status_line = tracked.status_line();
-            state.spaces.reports.tracked_command = Some(tracked);
+            state.spaces.reports.tracked_command = Some(*tracked);
         }
         DispatchAttempt::Blocked(reason) => state.status_line = reason,
     }
@@ -321,23 +324,11 @@ fn trigger_report_command(state: &mut TuiState, op: OperationName, transport: Tr
 
 /// Dessine l'espace `Reports` (`120x40` multi-panneaux, `80x24` compact).
 pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
-    let rep = &state.spaces.reports;
-    let caps = &state.capabilities;
-    let rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1),
-            Constraint::Min(8),
-            Constraint::Length(1),
-        ])
-        .split(area);
-    let (Some(hdr), Some(body), Some(hints)) = (
-        rows.first().copied(),
-        rows.get(1).copied(),
-        rows.get(2).copied(),
-    ) else {
+    let Some((hdr, body, hints)) = split_space_frame(area) else {
         return;
     };
+    let rep = &state.spaces.reports;
+    let caps = &state.capabilities;
 
     draw_space_header_bar(
         frame,
@@ -362,83 +353,9 @@ pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
     let ev_lines = evidence_lines(rep);
 
     if area.width >= 100 {
-        let cols = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints(if state.inspector_open {
-                vec![
-                    Constraint::Percentage(34),
-                    Constraint::Percentage(36),
-                    Constraint::Percentage(30),
-                ]
-            } else {
-                vec![Constraint::Percentage(48), Constraint::Percentage(52)]
-            })
-            .split(body);
-        if let Some(left) = cols.first().copied() {
-            draw_selectable_list(
-                frame,
-                left,
-                " Rapports ",
-                &rep_rows,
-                rep.selected,
-                rep.pane == ReportsPane::Catalog,
-                caps,
-                "Aucun rapport disponible (r: ListReports)",
-            );
-        }
-        if let Some(center) = cols.get(1).copied() {
-            draw_text_panel(
-                frame,
-                center,
-                " Résultats par ligne & Assertions ",
-                row_lines,
-                rep.pane == ReportsPane::RowsAndAssertions,
-                caps,
-            );
-        }
-        if state.inspector_open
-            && let Some(right) = cols.get(2).copied()
-        {
-            draw_text_panel(
-                frame,
-                right,
-                " Preuves, Export & Réparation ",
-                ev_lines,
-                rep.pane == ReportsPane::EvidenceAndRepair,
-                caps,
-            );
-        }
+        draw_wide(frame, body, state, &rep_rows, row_lines, ev_lines);
     } else {
-        match rep.pane {
-            ReportsPane::Catalog => draw_selectable_list(
-                frame,
-                body,
-                " Rapports ",
-                &rep_rows,
-                rep.selected,
-                true,
-                caps,
-                "Aucun rapport disponible (r: ListReports)",
-            ),
-            ReportsPane::RowsAndAssertions => draw_text_panel(
-                frame,
-                body,
-                " Résultats par ligne & Assertions ",
-                row_lines,
-                true,
-                caps,
-            ),
-            ReportsPane::EvidenceAndRepair => {
-                draw_text_panel(
-                    frame,
-                    body,
-                    " Preuves, Export & Réparation ",
-                    ev_lines,
-                    true,
-                    caps,
-                );
-            }
-        }
+        draw_narrow(frame, body, state, &rep_rows, row_lines, ev_lines);
     }
 
     draw_hints_bar(
@@ -447,6 +364,91 @@ pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
         "h/l: panneau · j/k: sélection · r: ListReports · x: ExportReport · p: RepairAutomation · i: détail",
         caps,
     );
+}
+
+fn draw_wide(
+    frame: &mut Frame<'_>,
+    body: Rect,
+    state: &TuiState,
+    rep_rows: &[String],
+    row_lines: Vec<Line<'static>>,
+    ev_lines: Vec<Line<'static>>,
+) {
+    let rep = &state.spaces.reports;
+    let caps = &state.capabilities;
+    let (left, center, right) =
+        split_wide_columns(body, state.inspector_open, (34, 36, 30), (48, 52));
+    if let Some(area) = left {
+        draw_selectable_list(
+            frame,
+            area,
+            &SelectableList {
+                title: " Rapports ",
+                rows: rep_rows,
+                selected: rep.selected,
+                focused: rep.pane == ReportsPane::Catalog,
+                empty_label: "Aucun rapport disponible (r: ListReports)",
+            },
+            caps,
+        );
+    }
+    if let Some(area) = center {
+        draw_text_panel(
+            frame,
+            area,
+            " Résultats par ligne & Assertions ",
+            row_lines,
+            rep.pane == ReportsPane::RowsAndAssertions,
+            caps,
+        );
+    }
+    if let Some(area) = right {
+        draw_text_panel(
+            frame,
+            area,
+            " Preuves, Export & Réparation ",
+            ev_lines,
+            rep.pane == ReportsPane::EvidenceAndRepair,
+            caps,
+        );
+    }
+}
+
+fn draw_narrow(
+    frame: &mut Frame<'_>,
+    body: Rect,
+    state: &TuiState,
+    rep_rows: &[String],
+    row_lines: Vec<Line<'static>>,
+    ev_lines: Vec<Line<'static>>,
+) {
+    let rep = &state.spaces.reports;
+    let caps = &state.capabilities;
+    match rep.pane {
+        ReportsPane::Catalog => draw_selectable_list(
+            frame,
+            body,
+            &SelectableList {
+                title: " Rapports ",
+                rows: rep_rows,
+                selected: rep.selected,
+                focused: true,
+                empty_label: "Aucun rapport disponible (r: ListReports)",
+            },
+            caps,
+        ),
+        ReportsPane::RowsAndAssertions => draw_text_panel(
+            frame,
+            body,
+            " Résultats par ligne & Assertions ",
+            row_lines,
+            true,
+            caps,
+        ),
+        ReportsPane::EvidenceAndRepair => {
+            draw_text_panel(frame, body, " Preuves, Export & Réparation ", ev_lines, true, caps);
+        }
+    }
 }
 
 fn assertion_lines(rep: &ReportsState) -> Vec<Line<'static>> {

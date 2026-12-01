@@ -7,7 +7,7 @@
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::layout::Rect;
 use ratatui::text::Line;
 use serde_json::{Map, Value};
 use unleash_domain::{ProjectId, Revision};
@@ -16,9 +16,10 @@ use unleash_protocol::OperationName;
 use crate::backend::BackendUpdate;
 use crate::sanitize::sanitize_single_line;
 use crate::spaces::theme::{
-    DispatchAttempt, SpaceLoadState, TrackedMutation, dispatch_tracked_command, draw_hints_bar,
-    draw_selectable_list, draw_space_header_bar, draw_text_panel, format_ipc_error, move_index,
-    request_query, resolve_aggregate_id,
+    CommandTarget, DispatchAttempt, SelectableList, SpaceLoadState, TrackedMutation,
+    dispatch_tracked_command, draw_hints_bar, draw_selectable_list, draw_space_header_bar,
+    draw_text_panel, format_ipc_error, move_index, request_query, resolve_aggregate_id,
+    split_space_frame, split_wide_columns,
 };
 use crate::spaces::{KeyFlow, Transport};
 use crate::state::{InputMode, TuiState};
@@ -367,16 +368,18 @@ impl SettingsState {
             state.authority_generation,
             state.spaces.settings.tracked_command.as_ref(),
             transport,
-            OperationName::BeginSecretImport,
-            format!("{}/{}", prompt.namespace, prompt.target),
-            project_id,
-            aggregate_id,
-            state.draft_base_revision,
+            CommandTarget {
+                operation: OperationName::BeginSecretImport,
+                label: format!("{}/{}", prompt.namespace, prompt.target),
+                project_id,
+                aggregate_id,
+                expected_revision: state.draft_base_revision,
+            },
             payload,
         ) {
             DispatchAttempt::Sent(tracked) => {
                 state.status_line = tracked.status_line();
-                state.spaces.settings.tracked_command = Some(tracked);
+                state.spaces.settings.tracked_command = Some(*tracked);
             }
             DispatchAttempt::Blocked(reason) => state.status_line = reason,
         }
@@ -427,159 +430,164 @@ impl SettingsState {
 
     fn project_query(&mut self, operation: OperationName, result: &Value) -> Option<String> {
         match operation {
-            OperationName::ListProviderProfiles => {
-                if let Some(arr) = result
-                    .get("profiles")
-                    .and_then(Value::as_array)
-                    .or_else(|| result.as_array())
-                {
-                    self.providers = arr
-                        .iter()
-                        .enumerate()
-                        .map(|(i, item)| ProviderProfileView {
-                            profile_id: item
-                                .get("profile_id")
-                                .and_then(Value::as_str)
-                                .map_or_else(|| format!("prof-{i}"), sanitize_single_line),
-                            dialect: item
-                                .get("dialect")
-                                .and_then(Value::as_str)
-                                .map_or_else(|| String::from("openai"), sanitize_single_line),
-                            model_policy: item
-                                .get("model_policy")
-                                .and_then(Value::as_str)
-                                .map_or_else(|| String::from("allowed"), sanitize_single_line),
-                            local_only: item
-                                .get("local_only")
-                                .and_then(Value::as_bool)
-                                .unwrap_or(false),
-                            placement: item
-                                .get("placement")
-                                .and_then(Value::as_str)
-                                .map_or_else(|| String::from("unknown"), sanitize_single_line),
-                            health: item
-                                .get("health")
-                                .and_then(Value::as_str)
-                                .map_or_else(|| String::from("non testé"), sanitize_single_line),
-                            secret_ref: item
-                                .get("secret_ref")
-                                .and_then(Value::as_str)
-                                .map(sanitize_single_line),
-                            revision: Revision::new(
-                                item.get("revision").and_then(Value::as_u64).unwrap_or(0),
-                            ),
-                        })
-                        .collect();
-                    self.selected_provider = 0;
-                    self.load_state = SpaceLoadState::Ready;
-                }
-                None
-            }
-            OperationName::ListConnectorAccounts => {
-                if let Some(arr) = result
-                    .get("accounts")
-                    .and_then(Value::as_array)
-                    .or_else(|| result.as_array())
-                {
-                    self.connectors = arr
-                        .iter()
-                        .enumerate()
-                        .map(|(i, item)| {
-                            let provider = item
-                                .get("provider")
-                                .and_then(Value::as_str)
-                                .unwrap_or("google_drive");
-                            let auth_mode = if provider == "notion" {
-                                String::from("internal_token_secret_ref")
-                            } else {
-                                item.get("auth_mode").and_then(Value::as_str).map_or_else(
-                                    || String::from("oauth_pkce"),
-                                    sanitize_single_line,
-                                )
-                            };
-                            ConnectorView {
-                                account_id: item
-                                    .get("account_id")
-                                    .and_then(Value::as_str)
-                                    .map_or_else(|| format!("acc-{i}"), sanitize_single_line),
-                                provider: sanitize_single_line(provider),
-                                auth_mode,
-                                flow_state: item
-                                    .get("flow_state")
-                                    .and_then(Value::as_str)
-                                    .map_or_else(|| String::from("idle"), sanitize_single_line),
-                                scopes: item
-                                    .get("scopes")
-                                    .and_then(Value::as_array)
-                                    .map(|s| {
-                                        s.iter()
-                                            .filter_map(Value::as_str)
-                                            .map(sanitize_single_line)
-                                            .collect()
-                                    })
-                                    .unwrap_or_default(),
-                                changes_summary: item
-                                    .get("changes_summary")
-                                    .and_then(Value::as_str)
-                                    .map_or_else(|| String::from("aucun"), sanitize_single_line),
-                                revision: Revision::new(
-                                    item.get("revision").and_then(Value::as_u64).unwrap_or(0),
-                                ),
-                            }
-                        })
-                        .collect();
-                    self.selected_connector = 0;
-                    self.load_state = SpaceLoadState::Ready;
-                }
-                None
-            }
-            OperationName::ReadGuardHealth => {
-                let list_str = |key: &str| {
-                    result
-                        .get(key)
+            OperationName::ListProviderProfiles => self.project_provider_profiles(result),
+            OperationName::ListConnectorAccounts => self.project_connector_accounts(result),
+            OperationName::ReadGuardHealth => self.project_guard_health(result),
+            OperationName::ReadSettings => self.project_read_settings(result),
+            _ => {}
+        }
+        None
+    }
+
+    fn project_provider_profiles(&mut self, result: &Value) {
+        let Some(arr) = result
+            .get("profiles")
+            .and_then(Value::as_array)
+            .or_else(|| result.as_array())
+        else {
+            return;
+        };
+        self.providers = arr
+            .iter()
+            .enumerate()
+            .map(|(i, item)| ProviderProfileView {
+                profile_id: item
+                    .get("profile_id")
+                    .and_then(Value::as_str)
+                    .map_or_else(|| format!("prof-{i}"), sanitize_single_line),
+                dialect: item
+                    .get("dialect")
+                    .and_then(Value::as_str)
+                    .map_or_else(|| String::from("openai"), sanitize_single_line),
+                model_policy: item
+                    .get("model_policy")
+                    .and_then(Value::as_str)
+                    .map_or_else(|| String::from("allowed"), sanitize_single_line),
+                local_only: item
+                    .get("local_only")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                placement: item
+                    .get("placement")
+                    .and_then(Value::as_str)
+                    .map_or_else(|| String::from("unknown"), sanitize_single_line),
+                health: item
+                    .get("health")
+                    .and_then(Value::as_str)
+                    .map_or_else(|| String::from("non testé"), sanitize_single_line),
+                secret_ref: item
+                    .get("secret_ref")
+                    .and_then(Value::as_str)
+                    .map(sanitize_single_line),
+                revision: Revision::new(item.get("revision").and_then(Value::as_u64).unwrap_or(0)),
+            })
+            .collect();
+        self.selected_provider = 0;
+        self.load_state = SpaceLoadState::Ready;
+    }
+
+    fn project_connector_accounts(&mut self, result: &Value) {
+        let Some(arr) = result
+            .get("accounts")
+            .and_then(Value::as_array)
+            .or_else(|| result.as_array())
+        else {
+            return;
+        };
+        self.connectors = arr
+            .iter()
+            .enumerate()
+            .map(|(i, item)| {
+                let provider = item
+                    .get("provider")
+                    .and_then(Value::as_str)
+                    .unwrap_or("google_drive");
+                let auth_mode = if provider == "notion" {
+                    String::from("internal_token_secret_ref")
+                } else {
+                    item.get("auth_mode").and_then(Value::as_str).map_or_else(
+                        || String::from("oauth_pkce"),
+                        sanitize_single_line,
+                    )
+                };
+                ConnectorView {
+                    account_id: item
+                        .get("account_id")
+                        .and_then(Value::as_str)
+                        .map_or_else(|| format!("acc-{i}"), sanitize_single_line),
+                    provider: sanitize_single_line(provider),
+                    auth_mode,
+                    flow_state: item
+                        .get("flow_state")
+                        .and_then(Value::as_str)
+                        .map_or_else(|| String::from("idle"), sanitize_single_line),
+                    scopes: item
+                        .get("scopes")
                         .and_then(Value::as_array)
-                        .map(|a| {
-                            a.iter()
+                        .map(|s| {
+                            s.iter()
                                 .filter_map(Value::as_str)
                                 .map(sanitize_single_line)
-                                .collect::<Vec<_>>()
+                                .collect()
                         })
-                        .unwrap_or_default()
-                };
-                self.guard_health = GuardHealthProjection {
-                    status: result
-                        .get("status")
+                        .unwrap_or_default(),
+                    changes_summary: item
+                        .get("changes_summary")
                         .and_then(Value::as_str)
-                        .map_or_else(|| String::from("healthy"), sanitize_single_line),
-                    present_guarantees: list_str("present_guarantees"),
-                    missing_guarantees: list_str("missing_guarantees"),
-                    pending_approvals: usize::try_from(
-                        result
-                            .get("pending_approvals")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0),
-                    )
-                    .unwrap_or(usize::MAX),
-                };
-                self.load_state = SpaceLoadState::Ready;
-                None
-            }
-            OperationName::ReadSettings => {
-                if let Some(iso) = result.get("isolation_mode").and_then(Value::as_str) {
-                    self.isolation_mode = if iso == "strict" {
-                        IsolationMode::Strict
-                    } else {
-                        IsolationMode::Standard
-                    };
+                        .map_or_else(|| String::from("aucun"), sanitize_single_line),
+                    revision: Revision::new(
+                        item.get("revision").and_then(Value::as_u64).unwrap_or(0),
+                    ),
                 }
-                if let Some(ret) = result.get("retention_policy").and_then(Value::as_str) {
-                    self.retention_policy = sanitize_single_line(ret);
-                }
-                self.load_state = SpaceLoadState::Ready;
-                None
-            }
-            _ => None,
+            })
+            .collect();
+        self.selected_connector = 0;
+        self.load_state = SpaceLoadState::Ready;
+    }
+
+    fn project_guard_health(&mut self, result: &Value) {
+        let list_str = |key: &str| {
+            result
+                .get(key)
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(sanitize_single_line)
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        };
+        self.guard_health = GuardHealthProjection {
+            status: result
+                .get("status")
+                .and_then(Value::as_str)
+                .map_or_else(|| String::from("healthy"), sanitize_single_line),
+            present_guarantees: list_str("present_guarantees"),
+            missing_guarantees: list_str("missing_guarantees"),
+            pending_approvals: usize::try_from(
+                result
+                    .get("pending_approvals")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+            )
+            .unwrap_or(usize::MAX),
+        };
+        self.load_state = SpaceLoadState::Ready;
+    }
+
+    fn project_read_settings(&mut self, result: &Value) {
+        if let Some(iso) = result.get("isolation_mode").and_then(Value::as_str) {
+            self.isolation_mode = if iso == "strict" {
+                IsolationMode::Strict
+            } else {
+                IsolationMode::Standard
+            };
         }
+        if let Some(ret) = result.get("retention_policy").and_then(Value::as_str) {
+            self.retention_policy = sanitize_single_line(ret);
+        }
+        self.load_state = SpaceLoadState::Ready;
     }
 }
 
@@ -613,16 +621,18 @@ fn start_or_test_connector(state: &mut TuiState, transport: Transport<'_>) {
         state.authority_generation,
         state.spaces.settings.tracked_command.as_ref(),
         transport,
-        op,
-        acc.account_id,
-        project_id,
-        aggregate_id,
-        acc.revision,
+        CommandTarget {
+            operation: op,
+            label: acc.account_id,
+            project_id,
+            aggregate_id,
+            expected_revision: acc.revision,
+        },
         payload,
     ) {
         DispatchAttempt::Sent(tracked) => {
             state.status_line = tracked.status_line();
-            state.spaces.settings.tracked_command = Some(tracked);
+            state.spaces.settings.tracked_command = Some(*tracked);
         }
         DispatchAttempt::Blocked(reason) => state.status_line = reason,
     }
@@ -630,23 +640,11 @@ fn start_or_test_connector(state: &mut TuiState, transport: Transport<'_>) {
 
 /// Dessine l'espace `Settings` (`120x40` multi-panneaux, `80x24` compact).
 pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
-    let cfg = &state.spaces.settings;
-    let caps = &state.capabilities;
-    let rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1),
-            Constraint::Min(8),
-            Constraint::Length(1),
-        ])
-        .split(area);
-    let (Some(hdr), Some(body), Some(hints)) = (
-        rows.first().copied(),
-        rows.get(1).copied(),
-        rows.get(2).copied(),
-    ) else {
+    let Some((hdr, body, hints)) = split_space_frame(area) else {
         return;
     };
+    let cfg = &state.spaces.settings;
+    let caps = &state.capabilities;
 
     draw_space_header_bar(
         frame,
@@ -657,8 +655,26 @@ pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
         caps,
     );
 
-    let prov_rows: Vec<String> = cfg
-        .providers
+    let prov_rows = provider_rows(cfg);
+    let conn_rows = connector_rows(cfg);
+    let guard_lines = guard_and_secrets_lines(cfg, state.mode == InputMode::SecretEntry);
+
+    if area.width >= 100 {
+        draw_wide(frame, body, state, &prov_rows, &conn_rows, guard_lines);
+    } else {
+        draw_narrow(frame, body, state, &prov_rows, &conn_rows, guard_lines);
+    }
+
+    draw_hints_bar(
+        frame,
+        hints,
+        "h/l: panneau · j/k: sélection · r: relire · s: BeginSecretImport (masqué) · o: Connect/Test · i: détail",
+        caps,
+    );
+}
+
+fn provider_rows(cfg: &SettingsState) -> Vec<String> {
+    cfg.providers
         .iter()
         .map(|p| {
             let local_tag = if p.local_only {
@@ -671,9 +687,11 @@ pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
                 p.profile_id, p.dialect, p.model_policy, local_tag, p.placement, p.health
             )
         })
-        .collect();
-    let conn_rows: Vec<String> = cfg
-        .connectors
+        .collect()
+}
+
+fn connector_rows(cfg: &SettingsState) -> Vec<String> {
+    cfg.connectors
         .iter()
         .map(|c| {
             format!(
@@ -685,102 +703,103 @@ pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
                 c.scopes.join(",")
             )
         })
-        .collect();
-    let guard_lines = guard_and_secrets_lines(cfg, state.mode == InputMode::SecretEntry);
+        .collect()
+}
 
-    if area.width >= 100 {
-        let cols = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints(if state.inspector_open {
-                vec![
-                    Constraint::Percentage(34),
-                    Constraint::Percentage(34),
-                    Constraint::Percentage(32),
-                ]
-            } else {
-                vec![Constraint::Percentage(50), Constraint::Percentage(50)]
-            })
-            .split(body);
-        if let Some(left) = cols.first().copied() {
-            draw_selectable_list(
-                frame,
-                left,
-                " Profils Fournisseurs & Modèles ",
-                &prov_rows,
-                cfg.selected_provider,
-                cfg.pane == SettingsPane::ProvidersAndModels,
-                caps,
-                "Aucun profil configuré (r: ListProviderProfiles)",
-            );
-        }
-        if let Some(center) = cols.get(1).copied() {
-            draw_selectable_list(
-                frame,
-                center,
-                " Connecteurs (Drive/OneDrive PKCE, Notion) ",
-                &conn_rows,
-                cfg.selected_connector,
-                cfg.pane == SettingsPane::ConnectorsOAuth,
-                caps,
-                "Aucun connecteur configuré",
-            );
-        }
-        if state.inspector_open
-            && let Some(right) = cols.get(2).copied()
-        {
-            draw_text_panel(
-                frame,
-                right,
-                " AI-Guard, Isolation & Secrets ",
-                guard_lines,
-                matches!(
-                    cfg.pane,
-                    SettingsPane::GuardAndIsolation | SettingsPane::SecretsAndRecovery
-                ),
-                caps,
-            );
-        }
-    } else {
-        match cfg.pane {
-            SettingsPane::ProvidersAndModels => draw_selectable_list(
-                frame,
-                body,
-                " Profils Fournisseurs & Modèles ",
-                &prov_rows,
-                cfg.selected_provider,
-                true,
-                caps,
-                "Aucun profil configuré (r: ListProviderProfiles)",
+fn draw_wide(
+    frame: &mut Frame<'_>,
+    body: Rect,
+    state: &TuiState,
+    prov_rows: &[String],
+    conn_rows: &[String],
+    guard_lines: Vec<Line<'static>>,
+) {
+    let cfg = &state.spaces.settings;
+    let caps = &state.capabilities;
+    let (left, center, right) =
+        split_wide_columns(body, state.inspector_open, (34, 34, 32), (50, 50));
+    if let Some(area) = left {
+        draw_selectable_list(
+            frame,
+            area,
+            &SelectableList {
+                title: " Profils Fournisseurs & Modèles ",
+                rows: prov_rows,
+                selected: cfg.selected_provider,
+                focused: cfg.pane == SettingsPane::ProvidersAndModels,
+                empty_label: "Aucun profil configuré (r: ListProviderProfiles)",
+            },
+            caps,
+        );
+    }
+    if let Some(area) = center {
+        draw_selectable_list(
+            frame,
+            area,
+            &SelectableList {
+                title: " Connecteurs (Drive/OneDrive PKCE, Notion) ",
+                rows: conn_rows,
+                selected: cfg.selected_connector,
+                focused: cfg.pane == SettingsPane::ConnectorsOAuth,
+                empty_label: "Aucun connecteur configuré",
+            },
+            caps,
+        );
+    }
+    if let Some(area) = right {
+        draw_text_panel(
+            frame,
+            area,
+            " AI-Guard, Isolation & Secrets ",
+            guard_lines,
+            matches!(
+                cfg.pane,
+                SettingsPane::GuardAndIsolation | SettingsPane::SecretsAndRecovery
             ),
-            SettingsPane::ConnectorsOAuth => draw_selectable_list(
-                frame,
-                body,
-                " Connecteurs (Drive/OneDrive PKCE, Notion) ",
-                &conn_rows,
-                cfg.selected_connector,
-                true,
-                caps,
-                "Aucun connecteur configuré",
-            ),
-            SettingsPane::GuardAndIsolation | SettingsPane::SecretsAndRecovery => {
-                draw_text_panel(
-                    frame,
-                    body,
-                    " AI-Guard, Isolation & Secrets ",
-                    guard_lines,
-                    true,
-                    caps,
-                );
-            }
+            caps,
+        );
+    }
+}
+
+fn draw_narrow(
+    frame: &mut Frame<'_>,
+    body: Rect,
+    state: &TuiState,
+    prov_rows: &[String],
+    conn_rows: &[String],
+    guard_lines: Vec<Line<'static>>,
+) {
+    let cfg = &state.spaces.settings;
+    let caps = &state.capabilities;
+    match cfg.pane {
+        SettingsPane::ProvidersAndModels => draw_selectable_list(
+            frame,
+            body,
+            &SelectableList {
+                title: " Profils Fournisseurs & Modèles ",
+                rows: prov_rows,
+                selected: cfg.selected_provider,
+                focused: true,
+                empty_label: "Aucun profil configuré (r: ListProviderProfiles)",
+            },
+            caps,
+        ),
+        SettingsPane::ConnectorsOAuth => draw_selectable_list(
+            frame,
+            body,
+            &SelectableList {
+                title: " Connecteurs (Drive/OneDrive PKCE, Notion) ",
+                rows: conn_rows,
+                selected: cfg.selected_connector,
+                focused: true,
+                empty_label: "Aucun connecteur configuré",
+            },
+            caps,
+        ),
+        SettingsPane::GuardAndIsolation | SettingsPane::SecretsAndRecovery => {
+            draw_text_panel(frame, body, " AI-Guard, Isolation & Secrets ", guard_lines, true, caps);
         }
     }
-
-    draw_hints_bar(
-        frame,
-        hints,
-        "h/l: panneau · j/k: sélection · r: relire · s: BeginSecretImport (masqué) · o: Connect/Test · i: détail",
-        caps,
-    );
 }
 
 fn guard_and_secrets_lines(cfg: &SettingsState, secret_entry: bool) -> Vec<Line<'static>> {

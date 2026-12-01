@@ -7,7 +7,7 @@
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::layout::Rect;
 use ratatui::text::Line;
 use serde_json::{Map, Value};
 use unleash_domain::{ProjectId, Revision};
@@ -16,9 +16,10 @@ use unleash_protocol::{OperationName, ReceiptState};
 use crate::backend::BackendUpdate;
 use crate::sanitize::sanitize_single_line;
 use crate::spaces::theme::{
-    DispatchAttempt, SpaceLoadState, TrackedMutation, dispatch_tracked_command, draw_hints_bar,
-    draw_selectable_list, draw_space_header_bar, draw_text_panel, format_ipc_error, move_index,
-    request_query, resolve_aggregate_id,
+    CommandTarget, DispatchAttempt, SelectableList, SpaceLoadState, TrackedMutation,
+    dispatch_tracked_command, draw_hints_bar, draw_selectable_list, draw_space_header_bar,
+    draw_text_panel, format_ipc_error, move_index, request_query, resolve_aggregate_id,
+    split_space_frame, split_wide_columns,
 };
 use crate::spaces::{KeyFlow, Transport};
 use crate::state::{FocusPane, InputMode, TuiState};
@@ -282,8 +283,7 @@ impl TerminalsState {
                                 ReceiptState::Completed => {
                                     ReconciliationStatus::Resolved(String::from("completed"))
                                 }
-                                ReceiptState::Blocked => ReconciliationStatus::OutcomeUnknown,
-                                ReceiptState::Rejected => ReconciliationStatus::OutcomeUnknown,
+                                // Blocked, Rejected ou tout état non terminal : reste OutcomeUnknown.
                                 _ => ReconciliationStatus::OutcomeUnknown,
                             };
                         }
@@ -510,16 +510,18 @@ fn acquire_or_release_lease(state: &mut TuiState, transport: Transport<'_>) {
         state.authority_generation,
         state.spaces.terminals.tracked_command.as_ref(),
         transport,
-        op,
-        proc_entry.process_run_uuid,
-        project_id,
-        aggregate_id,
-        proc_entry.revision,
+        CommandTarget {
+            operation: op,
+            label: proc_entry.process_run_uuid,
+            project_id,
+            aggregate_id,
+            expected_revision: proc_entry.revision,
+        },
         payload,
     ) {
         DispatchAttempt::Sent(tracked) => {
             state.status_line = tracked.status_line();
-            state.spaces.terminals.tracked_command = Some(tracked);
+            state.spaces.terminals.tracked_command = Some(*tracked);
         }
         DispatchAttempt::Blocked(reason) => state.status_line = reason,
     }
@@ -555,11 +557,13 @@ fn reconcile_selected_uncertain(state: &mut TuiState, transport: Transport<'_>) 
         state.authority_generation,
         state.spaces.terminals.tracked_command.as_ref(),
         transport,
-        OperationName::ReconcileAction,
-        entry.action_id.clone(),
-        project_id,
-        aggregate_id,
-        entry.revision,
+        CommandTarget {
+            operation: OperationName::ReconcileAction,
+            label: entry.action_id,
+            project_id,
+            aggregate_id,
+            expected_revision: entry.revision,
+        },
         payload,
     ) {
         DispatchAttempt::Sent(tracked) => {
@@ -572,7 +576,7 @@ fn reconcile_selected_uncertain(state: &mut TuiState, transport: Transport<'_>) 
                 target.status = ReconciliationStatus::ReconcilingAwaitingReceipt;
             }
             state.status_line = tracked.status_line();
-            state.spaces.terminals.tracked_command = Some(tracked);
+            state.spaces.terminals.tracked_command = Some(*tracked);
         }
         DispatchAttempt::Blocked(reason) => state.status_line = reason,
     }
@@ -580,23 +584,11 @@ fn reconcile_selected_uncertain(state: &mut TuiState, transport: Transport<'_>) 
 
 /// Dessine l'espace `Activity / Terminals` (`120x40` multi-panneaux, `80x24` compact).
 pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
-    let term = &state.spaces.terminals;
-    let caps = &state.capabilities;
-    let rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1),
-            Constraint::Min(8),
-            Constraint::Length(1),
-        ])
-        .split(area);
-    let (Some(hdr), Some(body), Some(hints)) = (
-        rows.first().copied(),
-        rows.get(1).copied(),
-        rows.get(2).copied(),
-    ) else {
+    let Some((hdr, body, hints)) = split_space_frame(area) else {
         return;
     };
+    let term = &state.spaces.terminals;
+    let caps = &state.capabilities;
 
     draw_space_header_bar(
         frame,
@@ -618,107 +610,13 @@ pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
             )
         })
         .collect();
-    let log_view: Vec<Line<'static>> = if term.log_lines.is_empty() {
-        vec![Line::from(
-            "Aucun journal PTY chargé (séquences ANSI neutralisées).",
-        )]
-    } else {
-        term.log_lines
-            .iter()
-            .skip(term.log_offset)
-            .take(25)
-            .map(|l| Line::from(l.clone()))
-            .collect()
-    };
+    let log_view = paginated_log_lines(term);
     let rec_lines = reconciliation_lines(term);
 
     if area.width >= 100 {
-        let cols = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints(if state.inspector_open {
-                vec![
-                    Constraint::Percentage(34),
-                    Constraint::Percentage(34),
-                    Constraint::Percentage(32),
-                ]
-            } else {
-                vec![Constraint::Percentage(48), Constraint::Percentage(52)]
-            })
-            .split(body);
-        if let Some(left) = cols.first().copied() {
-            draw_selectable_list(
-                frame,
-                left,
-                " Pool Terminaux & Processus ",
-                &proc_rows,
-                term.selected_process,
-                term.pane == TerminalsPane::ProcessesAndPty,
-                caps,
-                "Aucun processus terminal actif",
-            );
-        }
-        if let Some(center) = cols.get(1).copied() {
-            draw_text_panel(
-                frame,
-                center,
-                &format!(
-                    " Logs paginés (offset {}, total {}) ",
-                    term.log_offset, term.log_total
-                ),
-                log_view,
-                term.pane == TerminalsPane::PaginatedLogs,
-                caps,
-            );
-        }
-        if state.inspector_open
-            && let Some(right) = cols.get(2).copied()
-        {
-            draw_text_panel(
-                frame,
-                right,
-                " Réconciliation OutcomeUnknown & Sauvegardes ",
-                rec_lines,
-                term.pane == TerminalsPane::ReconciliationAndBackups,
-                caps,
-            );
-        }
+        draw_wide(frame, body, state, &proc_rows, log_view, rec_lines);
     } else {
-        match term.pane {
-            TerminalsPane::ProcessesAndPty => draw_selectable_list(
-                frame,
-                body,
-                " Pool Terminaux & Processus ",
-                &proc_rows,
-                term.selected_process,
-                true,
-                caps,
-                "Aucun processus terminal actif",
-            ),
-            TerminalsPane::PaginatedLogs => draw_text_panel(
-                frame,
-                body,
-                " Logs paginés (ANSI neutralisé) ",
-                log_view,
-                true,
-                caps,
-            ),
-            TerminalsPane::TimelineAndCheckpoints => draw_text_panel(
-                frame,
-                body,
-                " Timeline & Checkpoints ",
-                checkpoint_lines(term),
-                true,
-                caps,
-            ),
-            TerminalsPane::ReconciliationAndBackups => draw_text_panel(
-                frame,
-                body,
-                " Réconciliation OutcomeUnknown & Sauvegardes ",
-                rec_lines,
-                true,
-                caps,
-            ),
-        }
+        draw_narrow(frame, body, state, &proc_rows, log_view, rec_lines);
     }
 
     draw_hints_bar(
@@ -727,6 +625,119 @@ pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
         "h/l: panneau · j/k: sélection · b: Acquire/Release lease · a: attacher PTY · c: ReconcileAction · r: relire",
         caps,
     );
+}
+
+fn paginated_log_lines(term: &TerminalsState) -> Vec<Line<'static>> {
+    if term.log_lines.is_empty() {
+        return vec![Line::from("Aucun journal PTY chargé (séquences ANSI neutralisées).")];
+    }
+    term.log_lines
+        .iter()
+        .skip(term.log_offset)
+        .take(25)
+        .map(|l| Line::from(l.clone()))
+        .collect()
+}
+
+fn draw_wide(
+    frame: &mut Frame<'_>,
+    body: Rect,
+    state: &TuiState,
+    proc_rows: &[String],
+    log_view: Vec<Line<'static>>,
+    rec_lines: Vec<Line<'static>>,
+) {
+    let term = &state.spaces.terminals;
+    let caps = &state.capabilities;
+    let (left, center, right) =
+        split_wide_columns(body, state.inspector_open, (34, 34, 32), (48, 52));
+    if let Some(area) = left {
+        draw_selectable_list(
+            frame,
+            area,
+            &SelectableList {
+                title: " Pool Terminaux & Processus ",
+                rows: proc_rows,
+                selected: term.selected_process,
+                focused: term.pane == TerminalsPane::ProcessesAndPty,
+                empty_label: "Aucun processus terminal actif",
+            },
+            caps,
+        );
+    }
+    if let Some(area) = center {
+        draw_text_panel(
+            frame,
+            area,
+            &format!(
+                " Logs paginés (offset {}, total {}) ",
+                term.log_offset, term.log_total
+            ),
+            log_view,
+            term.pane == TerminalsPane::PaginatedLogs,
+            caps,
+        );
+    }
+    if let Some(area) = right {
+        draw_text_panel(
+            frame,
+            area,
+            " Réconciliation OutcomeUnknown & Sauvegardes ",
+            rec_lines,
+            term.pane == TerminalsPane::ReconciliationAndBackups,
+            caps,
+        );
+    }
+}
+
+fn draw_narrow(
+    frame: &mut Frame<'_>,
+    body: Rect,
+    state: &TuiState,
+    proc_rows: &[String],
+    log_view: Vec<Line<'static>>,
+    rec_lines: Vec<Line<'static>>,
+) {
+    let term = &state.spaces.terminals;
+    let caps = &state.capabilities;
+    match term.pane {
+        TerminalsPane::ProcessesAndPty => draw_selectable_list(
+            frame,
+            body,
+            &SelectableList {
+                title: " Pool Terminaux & Processus ",
+                rows: proc_rows,
+                selected: term.selected_process,
+                focused: true,
+                empty_label: "Aucun processus terminal actif",
+            },
+            caps,
+        ),
+        TerminalsPane::PaginatedLogs => draw_text_panel(
+            frame,
+            body,
+            " Logs paginés (ANSI neutralisé) ",
+            log_view,
+            true,
+            caps,
+        ),
+        TerminalsPane::TimelineAndCheckpoints => draw_text_panel(
+            frame,
+            body,
+            " Timeline & Checkpoints ",
+            checkpoint_lines(term),
+            true,
+            caps,
+        ),
+        TerminalsPane::ReconciliationAndBackups => draw_text_panel(
+            frame,
+            body,
+            " Réconciliation OutcomeUnknown & Sauvegardes ",
+            rec_lines,
+            true,
+            caps,
+        ),
+    }
 }
 
 fn checkpoint_lines(term: &TerminalsState) -> Vec<Line<'static>> {

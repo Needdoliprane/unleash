@@ -7,7 +7,7 @@
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::layout::Rect;
 use ratatui::text::Line;
 use serde_json::{Map, Value};
 use unleash_domain::{ProjectId, Revision};
@@ -16,9 +16,10 @@ use unleash_protocol::OperationName;
 use crate::backend::BackendUpdate;
 use crate::sanitize::sanitize_single_line;
 use crate::spaces::theme::{
-    DispatchAttempt, SpaceLoadState, TrackedMutation, dispatch_tracked_command, draw_hints_bar,
-    draw_selectable_list, draw_space_header_bar, draw_text_panel, format_ipc_error, move_index,
-    request_query, resolve_aggregate_id,
+    CommandTarget, DispatchAttempt, SelectableList, SpaceLoadState, TrackedMutation,
+    dispatch_tracked_command, draw_hints_bar, draw_selectable_list, draw_space_header_bar,
+    draw_text_panel, format_ipc_error, move_index, request_query, resolve_aggregate_id,
+    split_space_frame, split_wide_columns,
 };
 use crate::spaces::{KeyFlow, Transport};
 use crate::state::TuiState;
@@ -377,16 +378,18 @@ fn run_dry_run_evaluation(state: &mut TuiState, transport: Transport<'_>) {
         state.authority_generation,
         state.spaces.automations.tracked_command.as_ref(),
         transport,
-        OperationName::EvaluateAutomationDraft,
-        tpl.id,
-        project_id,
-        aggregate_id,
-        state.draft_base_revision,
+        CommandTarget {
+            operation: OperationName::EvaluateAutomationDraft,
+            label: tpl.id.to_owned(),
+            project_id,
+            aggregate_id,
+            expected_revision: state.draft_base_revision,
+        },
         payload,
     ) {
         DispatchAttempt::Sent(tracked) => {
             state.status_line = tracked.status_line();
-            state.spaces.automations.tracked_command = Some(tracked);
+            state.spaces.automations.tracked_command = Some(*tracked);
         }
         DispatchAttempt::Blocked(reason) => state.status_line = reason,
     }
@@ -410,16 +413,18 @@ fn accept_human_checkpoint(state: &mut TuiState, transport: Transport<'_>) {
         state.authority_generation,
         state.spaces.automations.tracked_command.as_ref(),
         transport,
-        OperationName::AcceptStep,
-        eval.draft_id,
-        project_id,
-        aggregate_id,
-        eval.revision,
+        CommandTarget {
+            operation: OperationName::AcceptStep,
+            label: eval.draft_id,
+            project_id,
+            aggregate_id,
+            expected_revision: eval.revision,
+        },
         payload,
     ) {
         DispatchAttempt::Sent(tracked) => {
             state.status_line = tracked.status_line();
-            state.spaces.automations.tracked_command = Some(tracked);
+            state.spaces.automations.tracked_command = Some(*tracked);
         }
         DispatchAttempt::Blocked(reason) => state.status_line = reason,
     }
@@ -427,23 +432,11 @@ fn accept_human_checkpoint(state: &mut TuiState, transport: Transport<'_>) {
 
 /// Dessine la sous-vue `Automations` (Q-20, Replay `forbidden` vs Supervision `allowed_bounded`, `CSV`).
 pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
-    let auto = &state.spaces.automations;
-    let caps = &state.capabilities;
-    let rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1),
-            Constraint::Min(8),
-            Constraint::Length(1),
-        ])
-        .split(area);
-    let (Some(hdr), Some(body), Some(hints)) = (
-        rows.first().copied(),
-        rows.get(1).copied(),
-        rows.get(2).copied(),
-    ) else {
+    let Some((hdr, body, hints)) = split_space_frame(area) else {
         return;
     };
+    let auto = &state.spaces.automations;
+    let caps = &state.capabilities;
 
     draw_space_header_bar(
         frame,
@@ -469,85 +462,9 @@ pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
     let eval_lines = dry_run_lines(auto);
 
     if area.width >= 100 {
-        let cols = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints(if state.inspector_open {
-                vec![
-                    Constraint::Percentage(36),
-                    Constraint::Percentage(32),
-                    Constraint::Percentage(32),
-                ]
-            } else {
-                vec![Constraint::Percentage(48), Constraint::Percentage(52)]
-            })
-            .split(body);
-        if let Some(left) = cols.first().copied() {
-            draw_selectable_list(
-                frame,
-                left,
-                " Catalogue Q-20 (6 templates) ",
-                &tpl_rows,
-                auto.selected_template,
-                auto.pane == AutomationsPane::TemplatesQ20,
-                caps,
-                "(catalogue vide)",
-            );
-        }
-        if let Some(center) = cols.get(1).copied() {
-            draw_text_panel(
-                frame,
-                center,
-                " Données CSV & Catalogue ",
-                csv_lines,
-                auto.pane == AutomationsPane::DraftsAndCsv,
-                caps,
-            );
-        }
-        if state.inspector_open
-            && let Some(right) = cols.get(2).copied()
-        {
-            draw_text_panel(
-                frame,
-                right,
-                " Dry-Run & Checkpoints ",
-                eval_lines,
-                auto.pane == AutomationsPane::DryRunAndCheckpoints,
-                caps,
-            );
-        }
+        draw_wide(frame, body, state, &tpl_rows, csv_lines, eval_lines);
     } else {
-        match auto.pane {
-            AutomationsPane::TemplatesQ20 => draw_selectable_list(
-                frame,
-                body,
-                " Catalogue Q-20 (6 templates) ",
-                &tpl_rows,
-                auto.selected_template,
-                true,
-                caps,
-                "(catalogue vide)",
-            ),
-            AutomationsPane::DraftsAndCsv => {
-                draw_text_panel(
-                    frame,
-                    body,
-                    " Données CSV & Catalogue ",
-                    csv_lines,
-                    true,
-                    caps,
-                );
-            }
-            AutomationsPane::DryRunAndCheckpoints => {
-                draw_text_panel(
-                    frame,
-                    body,
-                    " Dry-Run & Checkpoints ",
-                    eval_lines,
-                    true,
-                    caps,
-                );
-            }
-        }
+        draw_narrow(frame, body, state, &tpl_rows, csv_lines, eval_lines);
     }
 
     draw_hints_bar(
@@ -556,6 +473,86 @@ pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
         "v/Esc: Workflows Runs · h/l: panneau · j/k: gabarit · d: dry-run · c: AcceptStep · r: catalogue",
         caps,
     );
+}
+
+fn draw_wide(
+    frame: &mut Frame<'_>,
+    body: Rect,
+    state: &TuiState,
+    tpl_rows: &[String],
+    csv_lines: Vec<Line<'static>>,
+    eval_lines: Vec<Line<'static>>,
+) {
+    let auto = &state.spaces.automations;
+    let caps = &state.capabilities;
+    let (left, center, right) =
+        split_wide_columns(body, state.inspector_open, (36, 32, 32), (48, 52));
+    if let Some(area) = left {
+        draw_selectable_list(
+            frame,
+            area,
+            &SelectableList {
+                title: " Catalogue Q-20 (6 templates) ",
+                rows: tpl_rows,
+                selected: auto.selected_template,
+                focused: auto.pane == AutomationsPane::TemplatesQ20,
+                empty_label: "(catalogue vide)",
+            },
+            caps,
+        );
+    }
+    if let Some(area) = center {
+        draw_text_panel(
+            frame,
+            area,
+            " Données CSV & Catalogue ",
+            csv_lines,
+            auto.pane == AutomationsPane::DraftsAndCsv,
+            caps,
+        );
+    }
+    if let Some(area) = right {
+        draw_text_panel(
+            frame,
+            area,
+            " Dry-Run & Checkpoints ",
+            eval_lines,
+            auto.pane == AutomationsPane::DryRunAndCheckpoints,
+            caps,
+        );
+    }
+}
+
+fn draw_narrow(
+    frame: &mut Frame<'_>,
+    body: Rect,
+    state: &TuiState,
+    tpl_rows: &[String],
+    csv_lines: Vec<Line<'static>>,
+    eval_lines: Vec<Line<'static>>,
+) {
+    let auto = &state.spaces.automations;
+    let caps = &state.capabilities;
+    match auto.pane {
+        AutomationsPane::TemplatesQ20 => draw_selectable_list(
+            frame,
+            body,
+            &SelectableList {
+                title: " Catalogue Q-20 (6 templates) ",
+                rows: tpl_rows,
+                selected: auto.selected_template,
+                focused: true,
+                empty_label: "(catalogue vide)",
+            },
+            caps,
+        ),
+        AutomationsPane::DraftsAndCsv => {
+            draw_text_panel(frame, body, " Données CSV & Catalogue ", csv_lines, true, caps);
+        }
+        AutomationsPane::DryRunAndCheckpoints => {
+            draw_text_panel(frame, body, " Dry-Run & Checkpoints ", eval_lines, true, caps);
+        }
+    }
 }
 
 fn draft_csv_lines(auto: &AutomationsState) -> Vec<Line<'static>> {

@@ -8,7 +8,7 @@ use std::collections::HashSet;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::layout::Rect;
 use ratatui::text::Line;
 use serde_json::{Map, Value};
 use unleash_domain::{MissionId, ProjectId, Revision};
@@ -18,9 +18,10 @@ use uuid::Uuid;
 use crate::backend::BackendUpdate;
 use crate::sanitize::sanitize_single_line;
 use crate::spaces::theme::{
-    DispatchAttempt, SpaceLoadState, TrackedMutation, dispatch_tracked_command, draw_hints_bar,
-    draw_selectable_list, draw_space_header_bar, draw_text_panel, format_ipc_error, move_index,
-    request_query,
+    CommandTarget, DispatchAttempt, SelectableList, SpaceLoadState, TrackedMutation,
+    dispatch_tracked_command, draw_hints_bar, draw_selectable_list, draw_space_header_bar,
+    draw_text_panel, format_ipc_error, move_index, request_query, split_space_frame,
+    split_wide_columns,
 };
 use crate::spaces::{KeyFlow, Transport};
 use crate::state::TuiState;
@@ -363,138 +364,142 @@ impl AgentsState {
 
     fn project_query(&mut self, operation: OperationName, result: &Value) -> Option<String> {
         match operation {
-            OperationName::ListAgents => {
-                let items = result
-                    .get("agents")
-                    .and_then(Value::as_array)
-                    .or_else(|| result.as_array());
-                if let Some(arr) = items {
-                    self.entries = arr
-                        .iter()
-                        .enumerate()
-                        .map(|(i, item)| AgentProjection {
-                            agent_id: item
-                                .get("agent_id")
-                                .and_then(Value::as_str)
-                                .map_or_else(|| format!("agent-{i}"), sanitize_single_line),
-                            parent_id: item
-                                .get("parent_id")
-                                .and_then(Value::as_str)
-                                .map(sanitize_single_line),
-                            level: item
-                                .get("level")
-                                .and_then(Value::as_str)
-                                .map_or_else(|| String::from("N"), sanitize_single_line),
-                            name: item
-                                .get("name")
-                                .and_then(Value::as_str)
-                                .map_or_else(|| format!("Agent-{i}"), sanitize_single_line),
-                            role: item
-                                .get("role")
-                                .and_then(Value::as_str)
-                                .map_or_else(|| String::from("worker"), sanitize_single_line),
-                            logical_state: item
-                                .get("logical_state")
-                                .and_then(Value::as_str)
-                                .map_or_else(|| String::from("dormant"), sanitize_single_line),
-                            session_id: item
-                                .get("session_id")
-                                .and_then(Value::as_str)
-                                .map(sanitize_single_line),
-                            invocation_state: item
-                                .get("invocation_state")
-                                .and_then(Value::as_str)
-                                .map_or_else(|| String::from("none"), sanitize_single_line),
-                            model: item
-                                .get("model")
-                                .and_then(Value::as_str)
-                                .map_or_else(|| String::from("non défini"), sanitize_single_line),
-                            mission_id: item
-                                .get("mission_id")
-                                .and_then(Value::as_str)
-                                .and_then(|s| s.parse().ok()),
-                            revision: Revision::new(
-                                item.get("revision").and_then(Value::as_u64).unwrap_or(0),
-                            ),
-                            depth: u8::try_from(
-                                item.get("depth").and_then(Value::as_u64).unwrap_or(0),
-                            )
-                            .unwrap_or(2),
-                        })
-                        .collect();
-                    self.selected_agent = 0;
-                    self.load_state = if self.entries.is_empty() {
-                        SpaceLoadState::Empty
-                    } else {
-                        SpaceLoadState::Ready
-                    };
-                }
-                None
-            }
-            OperationName::ListInvocations => {
-                if let Some(arr) = result
-                    .get("invocations")
-                    .and_then(Value::as_array)
-                    .or_else(|| result.as_array())
-                {
-                    self.invocations = arr
-                        .iter()
-                        .enumerate()
-                        .map(|(i, item)| InvocationEntry {
-                            invocation_id: item
-                                .get("invocation_id")
-                                .and_then(Value::as_str)
-                                .map_or_else(|| format!("inv-{i}"), sanitize_single_line),
-                            agent_id: item
-                                .get("agent_id")
-                                .and_then(Value::as_str)
-                                .map_or_else(|| String::from("-"), sanitize_single_line),
-                            attempt_ordinal: u32::try_from(
-                                item.get("attempt_ordinal")
-                                    .and_then(Value::as_u64)
-                                    .unwrap_or(1),
-                            )
-                            .unwrap_or(u32::MAX),
-                            state: item
-                                .get("state")
-                                .and_then(Value::as_str)
-                                .map_or_else(|| String::from("queued"), sanitize_single_line),
-                            detail: item
-                                .get("detail")
-                                .and_then(Value::as_str)
-                                .map_or_else(String::new, sanitize_single_line),
-                        })
-                        .collect();
-                    self.selected_invocation = 0;
-                }
-                None
-            }
+            OperationName::ListAgents => self.project_agents(result),
+            OperationName::ListInvocations => self.project_invocations(result),
             OperationName::GetContextManifest | OperationName::GetInvocationManifest => {
-                let usize_field = |name: &str| {
-                    usize::try_from(result.get(name).and_then(Value::as_u64).unwrap_or(0))
-                        .unwrap_or(usize::MAX)
-                };
-                self.context_manifest = Some(ContextManifestProjection {
-                    authorized_count: usize_field("authorized_count"),
-                    selected_count: usize_field("selected_count"),
-                    transmitted_count: usize_field("transmitted_count"),
-                    unknown_reception_count: usize_field("unknown_reception_count"),
-                    compaction_count: usize_field("compaction_count"),
-                    notes: result
-                        .get("notes")
-                        .and_then(Value::as_array)
-                        .map(|a| {
-                            a.iter()
-                                .filter_map(Value::as_str)
-                                .map(sanitize_single_line)
-                                .collect()
-                        })
-                        .unwrap_or_default(),
-                });
-                None
+                self.project_context_manifest(result);
             }
-            _ => None,
+            _ => {}
         }
+        None
+    }
+
+    fn project_agents(&mut self, result: &Value) {
+        let Some(arr) = result
+            .get("agents")
+            .and_then(Value::as_array)
+            .or_else(|| result.as_array())
+        else {
+            return;
+        };
+        self.entries = arr
+            .iter()
+            .enumerate()
+            .map(|(i, item)| AgentProjection {
+                agent_id: item
+                    .get("agent_id")
+                    .and_then(Value::as_str)
+                    .map_or_else(|| format!("agent-{i}"), sanitize_single_line),
+                parent_id: item
+                    .get("parent_id")
+                    .and_then(Value::as_str)
+                    .map(sanitize_single_line),
+                level: item
+                    .get("level")
+                    .and_then(Value::as_str)
+                    .map_or_else(|| String::from("N"), sanitize_single_line),
+                name: item
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map_or_else(|| format!("Agent-{i}"), sanitize_single_line),
+                role: item
+                    .get("role")
+                    .and_then(Value::as_str)
+                    .map_or_else(|| String::from("worker"), sanitize_single_line),
+                logical_state: item
+                    .get("logical_state")
+                    .and_then(Value::as_str)
+                    .map_or_else(|| String::from("dormant"), sanitize_single_line),
+                session_id: item
+                    .get("session_id")
+                    .and_then(Value::as_str)
+                    .map(sanitize_single_line),
+                invocation_state: item
+                    .get("invocation_state")
+                    .and_then(Value::as_str)
+                    .map_or_else(|| String::from("none"), sanitize_single_line),
+                model: item
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .map_or_else(|| String::from("non défini"), sanitize_single_line),
+                mission_id: item
+                    .get("mission_id")
+                    .and_then(Value::as_str)
+                    .and_then(|s| s.parse().ok()),
+                revision: Revision::new(item.get("revision").and_then(Value::as_u64).unwrap_or(0)),
+                depth: u8::try_from(item.get("depth").and_then(Value::as_u64).unwrap_or(0))
+                    .unwrap_or(2),
+            })
+            .collect();
+        self.selected_agent = 0;
+        self.load_state = if self.entries.is_empty() {
+            SpaceLoadState::Empty
+        } else {
+            SpaceLoadState::Ready
+        };
+    }
+
+    fn project_invocations(&mut self, result: &Value) {
+        let Some(arr) = result
+            .get("invocations")
+            .and_then(Value::as_array)
+            .or_else(|| result.as_array())
+        else {
+            return;
+        };
+        self.invocations = arr
+            .iter()
+            .enumerate()
+            .map(|(i, item)| InvocationEntry {
+                invocation_id: item
+                    .get("invocation_id")
+                    .and_then(Value::as_str)
+                    .map_or_else(|| format!("inv-{i}"), sanitize_single_line),
+                agent_id: item
+                    .get("agent_id")
+                    .and_then(Value::as_str)
+                    .map_or_else(|| String::from("-"), sanitize_single_line),
+                attempt_ordinal: u32::try_from(
+                    item.get("attempt_ordinal")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(1),
+                )
+                .unwrap_or(u32::MAX),
+                state: item
+                    .get("state")
+                    .and_then(Value::as_str)
+                    .map_or_else(|| String::from("queued"), sanitize_single_line),
+                detail: item
+                    .get("detail")
+                    .and_then(Value::as_str)
+                    .map_or_else(String::new, sanitize_single_line),
+            })
+            .collect();
+        self.selected_invocation = 0;
+    }
+
+    fn project_context_manifest(&mut self, result: &Value) {
+        let usize_field = |name: &str| {
+            usize::try_from(result.get(name).and_then(Value::as_u64).unwrap_or(0))
+                .unwrap_or(usize::MAX)
+        };
+        self.context_manifest = Some(ContextManifestProjection {
+            authorized_count: usize_field("authorized_count"),
+            selected_count: usize_field("selected_count"),
+            transmitted_count: usize_field("transmitted_count"),
+            unknown_reception_count: usize_field("unknown_reception_count"),
+            compaction_count: usize_field("compaction_count"),
+            notes: result
+                .get("notes")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(sanitize_single_line)
+                        .collect()
+                })
+                .unwrap_or_default(),
+        });
     }
 }
 
@@ -504,7 +509,7 @@ fn request_agent_action(state: &mut TuiState, kind: AgentActionKind, transport: 
         .agents
         .visible_entries(&state.filter_query)
         .get(state.spaces.agents.selected_agent)
-        .cloned()
+        .copied()
         .cloned();
     let Some(agent) = target else {
         state.status_line = String::from("Aucun agent sélectionné : action non émise");
@@ -539,16 +544,18 @@ fn request_agent_action(state: &mut TuiState, kind: AgentActionKind, transport: 
         state.authority_generation,
         state.spaces.agents.tracked_command.as_ref(),
         transport,
-        kind.operation(),
-        agent.agent_id,
-        project_id,
-        aggregate_id,
-        agent.revision,
+        CommandTarget {
+            operation: kind.operation(),
+            label: agent.agent_id,
+            project_id,
+            aggregate_id,
+            expected_revision: agent.revision,
+        },
         payload,
     ) {
         DispatchAttempt::Sent(tracked) => {
             state.status_line = tracked.status_line();
-            state.spaces.agents.tracked_command = Some(tracked);
+            state.spaces.agents.tracked_command = Some(*tracked);
         }
         DispatchAttempt::Blocked(reason) => state.status_line = reason,
     }
@@ -556,23 +563,11 @@ fn request_agent_action(state: &mut TuiState, kind: AgentActionKind, transport: 
 
 /// Dessine l'espace `Agents` (`120x40` multi-panneaux, `80x24` compact).
 pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
-    let ag = &state.spaces.agents;
-    let caps = &state.capabilities;
-    let rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1),
-            Constraint::Min(8),
-            Constraint::Length(1),
-        ])
-        .split(area);
-    let (Some(hdr), Some(body), Some(hints)) = (
-        rows.first().copied(),
-        rows.get(1).copied(),
-        rows.get(2).copied(),
-    ) else {
+    let Some((hdr, body, hints)) = split_space_frame(area) else {
         return;
     };
+    let ag = &state.spaces.agents;
+    let caps = &state.capabilities;
 
     draw_space_header_bar(
         frame,
@@ -584,103 +579,14 @@ pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
     );
 
     let visible = ag.visible_entries(&state.filter_query);
-    let tree_rows: Vec<String> = visible
-        .iter()
-        .map(|a| {
-            let indent = "  ".repeat(usize::from(a.depth));
-            format!(
-                "{indent}{} {} [{}|inv:{}] {}",
-                a.level, a.name, a.logical_state, a.invocation_state, a.model
-            )
-        })
-        .collect();
-    let inv_rows: Vec<String> = ag
-        .invocations
-        .iter()
-        .map(|inv| {
-            format!(
-                "{} · agent {} · tent.#{} [{}] {}",
-                inv.invocation_id, inv.agent_id, inv.attempt_ordinal, inv.state, inv.detail
-            )
-        })
-        .collect();
+    let tree_rows = build_tree_rows(&visible);
+    let inv_rows = build_invocation_rows(ag);
     let ctx_lines = context_lines(ag, &visible);
 
     if area.width >= 100 {
-        let cols = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints(if state.inspector_open {
-                vec![
-                    Constraint::Percentage(36),
-                    Constraint::Percentage(34),
-                    Constraint::Percentage(30),
-                ]
-            } else {
-                vec![Constraint::Percentage(52), Constraint::Percentage(48)]
-            })
-            .split(body);
-        if let Some(left) = cols.first().copied() {
-            draw_selectable_list(
-                frame,
-                left,
-                " Arbre Agents & Sessions ",
-                &tree_rows,
-                ag.selected_agent,
-                ag.pane == AgentsPane::Tree,
-                caps,
-                "Aucun agent actif (normal pour une mission mécanique sans agent)",
-            );
-        }
-        if let Some(center) = cols.get(1).copied() {
-            draw_selectable_list(
-                frame,
-                center,
-                " File Invocations & Tentatives ",
-                &inv_rows,
-                ag.selected_invocation,
-                ag.pane == AgentsPane::Invocations,
-                caps,
-                "Aucune invocation en file",
-            );
-        }
-        if state.inspector_open
-            && let Some(right) = cols.get(2).copied()
-        {
-            draw_text_panel(
-                frame,
-                right,
-                " Contexte & Actions ",
-                ctx_lines,
-                ag.pane == AgentsPane::Context,
-                caps,
-            );
-        }
+        draw_wide(frame, body, state, &tree_rows, &inv_rows, ctx_lines);
     } else {
-        match ag.pane {
-            AgentsPane::Tree => draw_selectable_list(
-                frame,
-                body,
-                " Arbre Agents & Sessions ",
-                &tree_rows,
-                ag.selected_agent,
-                true,
-                caps,
-                "Aucun agent actif (normal pour une mission mécanique sans agent)",
-            ),
-            AgentsPane::Invocations => draw_selectable_list(
-                frame,
-                body,
-                " File Invocations & Tentatives ",
-                &inv_rows,
-                ag.selected_invocation,
-                true,
-                caps,
-                "Aucune invocation en file",
-            ),
-            AgentsPane::Context => {
-                draw_text_panel(frame, body, " Contexte & Actions ", ctx_lines, true, caps);
-            }
-        }
+        draw_narrow(frame, body, state, &tree_rows, &inv_rows, ctx_lines);
     }
 
     draw_hints_bar(
@@ -689,6 +595,124 @@ pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
         "h/l: panneau · j/k: naviguer · p: pause · u: reprise · x: interrompre · t: réaffecter · r: relire",
         caps,
     );
+}
+
+fn build_tree_rows(visible: &[&AgentProjection]) -> Vec<String> {
+    visible
+        .iter()
+        .map(|a| {
+            let indent = "  ".repeat(usize::from(a.depth));
+            format!(
+                "{indent}{} {} [{}|inv:{}] {}",
+                a.level, a.name, a.logical_state, a.invocation_state, a.model
+            )
+        })
+        .collect()
+}
+
+fn build_invocation_rows(ag: &AgentsState) -> Vec<String> {
+    ag.invocations
+        .iter()
+        .map(|inv| {
+            format!(
+                "{} · agent {} · tent.#{} [{}] {}",
+                inv.invocation_id, inv.agent_id, inv.attempt_ordinal, inv.state, inv.detail
+            )
+        })
+        .collect()
+}
+
+fn draw_wide(
+    frame: &mut Frame<'_>,
+    body: Rect,
+    state: &TuiState,
+    tree_rows: &[String],
+    inv_rows: &[String],
+    ctx_lines: Vec<Line<'static>>,
+) {
+    let ag = &state.spaces.agents;
+    let caps = &state.capabilities;
+    let (left, center, right) =
+        split_wide_columns(body, state.inspector_open, (36, 34, 30), (52, 48));
+    if let Some(area) = left {
+        draw_selectable_list(
+            frame,
+            area,
+            &SelectableList {
+                title: " Arbre Agents & Sessions ",
+                rows: tree_rows,
+                selected: ag.selected_agent,
+                focused: ag.pane == AgentsPane::Tree,
+                empty_label: "Aucun agent actif (normal pour une mission mécanique sans agent)",
+            },
+            caps,
+        );
+    }
+    if let Some(area) = center {
+        draw_selectable_list(
+            frame,
+            area,
+            &SelectableList {
+                title: " File Invocations & Tentatives ",
+                rows: inv_rows,
+                selected: ag.selected_invocation,
+                focused: ag.pane == AgentsPane::Invocations,
+                empty_label: "Aucune invocation en file",
+            },
+            caps,
+        );
+    }
+    if let Some(area) = right {
+        draw_text_panel(
+            frame,
+            area,
+            " Contexte & Actions ",
+            ctx_lines,
+            ag.pane == AgentsPane::Context,
+            caps,
+        );
+    }
+}
+
+fn draw_narrow(
+    frame: &mut Frame<'_>,
+    body: Rect,
+    state: &TuiState,
+    tree_rows: &[String],
+    inv_rows: &[String],
+    ctx_lines: Vec<Line<'static>>,
+) {
+    let ag = &state.spaces.agents;
+    let caps = &state.capabilities;
+    match ag.pane {
+        AgentsPane::Tree => draw_selectable_list(
+            frame,
+            body,
+            &SelectableList {
+                title: " Arbre Agents & Sessions ",
+                rows: tree_rows,
+                selected: ag.selected_agent,
+                focused: true,
+                empty_label: "Aucun agent actif (normal pour une mission mécanique sans agent)",
+            },
+            caps,
+        ),
+        AgentsPane::Invocations => draw_selectable_list(
+            frame,
+            body,
+            &SelectableList {
+                title: " File Invocations & Tentatives ",
+                rows: inv_rows,
+                selected: ag.selected_invocation,
+                focused: true,
+                empty_label: "Aucune invocation en file",
+            },
+            caps,
+        ),
+        AgentsPane::Context => {
+            draw_text_panel(frame, body, " Contexte & Actions ", ctx_lines, true, caps);
+        }
+    }
 }
 
 fn context_lines(ag: &AgentsState, visible: &[&AgentProjection]) -> Vec<Line<'static>> {

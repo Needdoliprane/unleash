@@ -4,7 +4,7 @@
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::layout::Rect;
 use ratatui::text::Line;
 use serde_json::{Map, Value};
 use unleash_domain::{ProjectId, Revision};
@@ -13,9 +13,10 @@ use unleash_protocol::OperationName;
 use crate::backend::BackendUpdate;
 use crate::sanitize::sanitize_single_line;
 use crate::spaces::theme::{
-    DispatchAttempt, SpaceLoadState, TrackedMutation, dispatch_tracked_command, draw_hints_bar,
-    draw_selectable_list, draw_space_header_bar, draw_text_panel, format_ipc_error, move_index,
-    request_query, resolve_aggregate_id, visible_slice,
+    CommandTarget, DispatchAttempt, SelectableList, SpaceLoadState, TrackedMutation,
+    dispatch_tracked_command, draw_hints_bar, draw_selectable_list, draw_space_header_bar,
+    draw_text_panel, format_ipc_error, move_index, request_query, resolve_aggregate_id,
+    split_space_frame, split_wide_columns, visible_slice,
 };
 use crate::spaces::{KeyFlow, Transport};
 use crate::state::TuiState;
@@ -382,16 +383,18 @@ fn request_retire_worktree(state: &mut TuiState, transport: Transport<'_>) {
         state.authority_generation,
         state.spaces.workspaces.tracked_command.as_ref(),
         transport,
-        OperationName::RetireWorktree,
-        wt.worktree_id,
-        project_id,
-        aggregate_id,
-        wt.revision,
+        CommandTarget {
+            operation: OperationName::RetireWorktree,
+            label: wt.worktree_id,
+            project_id,
+            aggregate_id,
+            expected_revision: wt.revision,
+        },
         payload,
     ) {
         DispatchAttempt::Sent(tracked) => {
             state.status_line = tracked.status_line();
-            state.spaces.workspaces.tracked_command = Some(tracked);
+            state.spaces.workspaces.tracked_command = Some(*tracked);
         }
         DispatchAttempt::Blocked(reason) => state.status_line = reason,
     }
@@ -399,23 +402,11 @@ fn request_retire_worktree(state: &mut TuiState, transport: Transport<'_>) {
 
 /// Dessine l'espace `Workspaces` (`120x40` multi-panneaux, `80x24` compact).
 pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
-    let ws = &state.spaces.workspaces;
-    let caps = &state.capabilities;
-    let rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1),
-            Constraint::Min(8),
-            Constraint::Length(1),
-        ])
-        .split(area);
-    let (Some(hdr), Some(body), Some(hints)) = (
-        rows.first().copied(),
-        rows.get(1).copied(),
-        rows.get(2).copied(),
-    ) else {
+    let Some((hdr, body, hints)) = split_space_frame(area) else {
         return;
     };
+    let ws = &state.spaces.workspaces;
+    let caps = &state.capabilities;
 
     draw_space_header_bar(
         frame,
@@ -426,8 +417,24 @@ pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
         caps,
     );
 
-    let wt_rows: Vec<String> = ws
-        .worktrees
+    let wt_rows = worktree_rows(ws);
+    let diff_lines = diff_panel_lines(ws);
+    if area.width >= 100 {
+        draw_wide(frame, body, state, &wt_rows, diff_lines);
+    } else {
+        draw_narrow(frame, body, state, &wt_rows, diff_lines);
+    }
+
+    draw_hints_bar(
+        frame,
+        hints,
+        "h/l: panneau · j/k: naviguer · r: ListWorktrees · d: diff · x: RetireWorktree · i: détail",
+        caps,
+    );
+}
+
+fn worktree_rows(ws: &WorkspacesState) -> Vec<String> {
+    ws.worktrees
         .iter()
         .map(|wt| {
             let flags = match (wt.dirty, wt.active_process) {
@@ -438,101 +445,99 @@ pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
             };
             format!("{} · {}{flags}", wt.worktree_id, wt.branch)
         })
-        .collect();
-    let diff_view_lines: Vec<Line<'static>> = if ws.diff_lines.is_empty() {
-        vec![Line::from("Aucun diff chargé (d: GetWorkspaceDiff)")]
-    } else {
-        visible_slice(&ws.diff_lines, ws.diff_scroll, 30)
-            .map(|(i, l)| Line::from(format!("{:>4} | {l}", i + 1)))
-            .collect()
-    };
+        .collect()
+}
 
-    if area.width >= 100 {
-        let cols = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints(if state.inspector_open {
-                vec![
-                    Constraint::Percentage(34),
-                    Constraint::Percentage(38),
-                    Constraint::Percentage(28),
-                ]
-            } else {
-                vec![Constraint::Percentage(48), Constraint::Percentage(52)]
-            })
-            .split(body);
-        if let Some(left) = cols.first().copied() {
-            draw_selectable_list(
-                frame,
-                left,
-                " Worktrees gérés ",
-                &wt_rows,
-                ws.selected_worktree,
-                ws.pane == WorkspacesPane::Worktrees,
-                caps,
-                "Aucun worktree (normal si mission sans dépôt Git)",
-            );
-        }
-        if let Some(center) = cols.get(1).copied() {
-            draw_text_panel(
-                frame,
-                center,
-                " Diff & Snapshots ",
-                diff_view_lines,
-                ws.pane == WorkspacesPane::Diff,
-                caps,
-            );
-        }
-        if state.inspector_open
-            && let Some(right) = cols.get(2).copied()
-        {
-            draw_text_panel(
-                frame,
-                right,
-                " Intégrations & Dépendances ",
-                integration_lines(ws),
-                ws.pane == WorkspacesPane::Integrations,
-                caps,
-            );
-        }
-    } else {
-        match ws.pane {
-            WorkspacesPane::Worktrees => draw_selectable_list(
-                frame,
-                body,
-                " Worktrees gérés ",
-                &wt_rows,
-                ws.selected_worktree,
-                true,
-                caps,
-                "Aucun worktree (normal si mission sans dépôt Git)",
-            ),
-            WorkspacesPane::Diff => {
-                draw_text_panel(
-                    frame,
-                    body,
-                    " Diff & Snapshots ",
-                    diff_view_lines,
-                    true,
-                    caps,
-                );
-            }
-            WorkspacesPane::Integrations => draw_text_panel(
-                frame,
-                body,
-                " Intégrations & Dépendances ",
-                integration_lines(ws),
-                true,
-                caps,
-            ),
-        }
+fn diff_panel_lines(ws: &WorkspacesState) -> Vec<Line<'static>> {
+    if ws.diff_lines.is_empty() {
+        return vec![Line::from("Aucun diff chargé (d: GetWorkspaceDiff)")];
     }
+    visible_slice(&ws.diff_lines, ws.diff_scroll, 30)
+        .map(|(i, l)| Line::from(format!("{:>4} | {l}", i + 1)))
+        .collect()
+}
 
-    draw_hints_bar(
-        frame,
-        hints,
-        "h/l: panneau · j/k: naviguer · r: ListWorktrees · d: diff · x: RetireWorktree · i: détail",
-        caps,
-    );
+fn draw_wide(
+    frame: &mut Frame<'_>,
+    body: Rect,
+    state: &TuiState,
+    wt_rows: &[String],
+    diff_lines: Vec<Line<'static>>,
+) {
+    let ws = &state.spaces.workspaces;
+    let caps = &state.capabilities;
+    let (left, center, right) =
+        split_wide_columns(body, state.inspector_open, (34, 38, 28), (48, 52));
+    if let Some(area) = left {
+        draw_selectable_list(
+            frame,
+            area,
+            &SelectableList {
+                title: " Worktrees gérés ",
+                rows: wt_rows,
+                selected: ws.selected_worktree,
+                focused: ws.pane == WorkspacesPane::Worktrees,
+                empty_label: "Aucun worktree (normal si mission sans dépôt Git)",
+            },
+            caps,
+        );
+    }
+    if let Some(area) = center {
+        draw_text_panel(
+            frame,
+            area,
+            " Diff & Snapshots ",
+            diff_lines,
+            ws.pane == WorkspacesPane::Diff,
+            caps,
+        );
+    }
+    if let Some(area) = right {
+        draw_text_panel(
+            frame,
+            area,
+            " Intégrations & Dépendances ",
+            integration_lines(ws),
+            ws.pane == WorkspacesPane::Integrations,
+            caps,
+        );
+    }
+}
+
+fn draw_narrow(
+    frame: &mut Frame<'_>,
+    body: Rect,
+    state: &TuiState,
+    wt_rows: &[String],
+    diff_lines: Vec<Line<'static>>,
+) {
+    let ws = &state.spaces.workspaces;
+    let caps = &state.capabilities;
+    match ws.pane {
+        WorkspacesPane::Worktrees => draw_selectable_list(
+            frame,
+            body,
+            &SelectableList {
+                title: " Worktrees gérés ",
+                rows: wt_rows,
+                selected: ws.selected_worktree,
+                focused: true,
+                empty_label: "Aucun worktree (normal si mission sans dépôt Git)",
+            },
+            caps,
+        ),
+        WorkspacesPane::Diff => {
+            draw_text_panel(frame, body, " Diff & Snapshots ", diff_lines, true, caps);
+        }
+        WorkspacesPane::Integrations => draw_text_panel(
+            frame,
+            body,
+            " Intégrations & Dépendances ",
+            integration_lines(ws),
+            true,
+            caps,
+        ),
+    }
 }
 
 fn integration_lines(ws: &WorkspacesState) -> Vec<Line<'static>> {

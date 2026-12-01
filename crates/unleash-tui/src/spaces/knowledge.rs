@@ -5,7 +5,7 @@
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::layout::Rect;
 use ratatui::text::Line;
 use serde_json::{Map, Value};
 use unleash_domain::{ProjectId, Revision};
@@ -14,9 +14,10 @@ use unleash_protocol::OperationName;
 use crate::backend::BackendUpdate;
 use crate::sanitize::sanitize_single_line;
 use crate::spaces::theme::{
-    DispatchAttempt, SpaceLoadState, TrackedMutation, dispatch_tracked_command, draw_hints_bar,
-    draw_selectable_list, draw_space_header_bar, draw_text_panel, format_ipc_error, move_index,
-    request_query, resolve_aggregate_id,
+    CommandTarget, DispatchAttempt, SelectableList, SpaceLoadState, TrackedMutation,
+    dispatch_tracked_command, draw_hints_bar, draw_selectable_list, draw_space_header_bar,
+    draw_text_panel, format_ipc_error, move_index, request_query, resolve_aggregate_id,
+    split_space_frame, split_wide_columns,
 };
 use crate::spaces::{KeyFlow, Transport};
 use crate::state::TuiState;
@@ -330,16 +331,18 @@ fn record_reuse_decision(state: &mut TuiState, transport: Transport<'_>) {
         state.authority_generation,
         state.spaces.knowledge.tracked_command.as_ref(),
         transport,
-        OperationName::RecordDiscoveryDecision,
-        item.id,
-        project_id,
-        aggregate_id,
-        Revision::INITIAL,
+        CommandTarget {
+            operation: OperationName::RecordDiscoveryDecision,
+            label: item.id,
+            project_id,
+            aggregate_id,
+            expected_revision: Revision::INITIAL,
+        },
         payload,
     ) {
         DispatchAttempt::Sent(tracked) => {
             state.status_line = tracked.status_line();
-            state.spaces.knowledge.tracked_command = Some(tracked);
+            state.spaces.knowledge.tracked_command = Some(*tracked);
         }
         DispatchAttempt::Blocked(reason) => state.status_line = reason,
     }
@@ -347,23 +350,11 @@ fn record_reuse_decision(state: &mut TuiState, transport: Transport<'_>) {
 
 /// Dessine l'espace `Knowledge` (`120x40` multi-panneaux, `80x24` compact).
 pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
-    let kn = &state.spaces.knowledge;
-    let caps = &state.capabilities;
-    let rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1),
-            Constraint::Min(8),
-            Constraint::Length(1),
-        ])
-        .split(area);
-    let (Some(hdr), Some(body), Some(hints)) = (
-        rows.first().copied(),
-        rows.get(1).copied(),
-        rows.get(2).copied(),
-    ) else {
+    let Some((hdr, body, hints)) = split_space_frame(area) else {
         return;
     };
+    let kn = &state.spaces.knowledge;
+    let caps = &state.capabilities;
 
     draw_space_header_bar(
         frame,
@@ -388,78 +379,9 @@ pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
     let scopes = scope_lines(kn);
 
     if area.width >= 100 {
-        let cols = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints(if state.inspector_open {
-                vec![
-                    Constraint::Percentage(36),
-                    Constraint::Percentage(34),
-                    Constraint::Percentage(30),
-                ]
-            } else {
-                vec![Constraint::Percentage(50), Constraint::Percentage(50)]
-            })
-            .split(body);
-        if let Some(left) = cols.first().copied() {
-            draw_selectable_list(
-                frame,
-                left,
-                " Résultats & Symboles ",
-                &item_rows,
-                kn.selected,
-                kn.pane == KnowledgePane::SearchAndIndex,
-                caps,
-                "Aucune ressource dans le périmètre autorisé (r: SearchKnowledge)",
-            );
-        }
-        if let Some(center) = cols.get(1).copied() {
-            draw_text_panel(
-                frame,
-                center,
-                " Preview & Provenance ",
-                preview,
-                kn.pane == KnowledgePane::PreviewAndProvenance,
-                caps,
-            );
-        }
-        if state.inspector_open
-            && let Some(right) = cols.get(2).copied()
-        {
-            draw_text_panel(
-                frame,
-                right,
-                " Scopes & DiscoveryReceipt ",
-                scopes,
-                kn.pane == KnowledgePane::ScopesAndDiscovery,
-                caps,
-            );
-        }
+        draw_wide(frame, body, state, &item_rows, preview, scopes);
     } else {
-        match kn.pane {
-            KnowledgePane::SearchAndIndex => draw_selectable_list(
-                frame,
-                body,
-                " Résultats & Symboles ",
-                &item_rows,
-                kn.selected,
-                true,
-                caps,
-                "Aucune ressource dans le périmètre autorisé (r: SearchKnowledge)",
-            ),
-            KnowledgePane::PreviewAndProvenance => {
-                draw_text_panel(frame, body, " Preview & Provenance ", preview, true, caps);
-            }
-            KnowledgePane::ScopesAndDiscovery => {
-                draw_text_panel(
-                    frame,
-                    body,
-                    " Scopes & DiscoveryReceipt ",
-                    scopes,
-                    true,
-                    caps,
-                );
-            }
-        }
+        draw_narrow(frame, body, state, &item_rows, preview, scopes);
     }
 
     draw_hints_bar(
@@ -468,6 +390,86 @@ pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
         "h/l: panneau · j/k: sélection · r: SearchKnowledge · d: DiscoveryReceipt reuse · i: détail",
         caps,
     );
+}
+
+fn draw_wide(
+    frame: &mut Frame<'_>,
+    body: Rect,
+    state: &TuiState,
+    item_rows: &[String],
+    preview: Vec<Line<'static>>,
+    scopes: Vec<Line<'static>>,
+) {
+    let kn = &state.spaces.knowledge;
+    let caps = &state.capabilities;
+    let (left, center, right) =
+        split_wide_columns(body, state.inspector_open, (36, 34, 30), (50, 50));
+    if let Some(area) = left {
+        draw_selectable_list(
+            frame,
+            area,
+            &SelectableList {
+                title: " Résultats & Symboles ",
+                rows: item_rows,
+                selected: kn.selected,
+                focused: kn.pane == KnowledgePane::SearchAndIndex,
+                empty_label: "Aucune ressource dans le périmètre autorisé (r: SearchKnowledge)",
+            },
+            caps,
+        );
+    }
+    if let Some(area) = center {
+        draw_text_panel(
+            frame,
+            area,
+            " Preview & Provenance ",
+            preview,
+            kn.pane == KnowledgePane::PreviewAndProvenance,
+            caps,
+        );
+    }
+    if let Some(area) = right {
+        draw_text_panel(
+            frame,
+            area,
+            " Scopes & DiscoveryReceipt ",
+            scopes,
+            kn.pane == KnowledgePane::ScopesAndDiscovery,
+            caps,
+        );
+    }
+}
+
+fn draw_narrow(
+    frame: &mut Frame<'_>,
+    body: Rect,
+    state: &TuiState,
+    item_rows: &[String],
+    preview: Vec<Line<'static>>,
+    scopes: Vec<Line<'static>>,
+) {
+    let kn = &state.spaces.knowledge;
+    let caps = &state.capabilities;
+    match kn.pane {
+        KnowledgePane::SearchAndIndex => draw_selectable_list(
+            frame,
+            body,
+            &SelectableList {
+                title: " Résultats & Symboles ",
+                rows: item_rows,
+                selected: kn.selected,
+                focused: true,
+                empty_label: "Aucune ressource dans le périmètre autorisé (r: SearchKnowledge)",
+            },
+            caps,
+        ),
+        KnowledgePane::PreviewAndProvenance => {
+            draw_text_panel(frame, body, " Preview & Provenance ", preview, true, caps);
+        }
+        KnowledgePane::ScopesAndDiscovery => {
+            draw_text_panel(frame, body, " Scopes & DiscoveryReceipt ", scopes, true, caps);
+        }
+    }
 }
 
 fn preview_lines(kn: &KnowledgeState) -> Vec<Line<'static>> {
