@@ -181,6 +181,32 @@ impl StoreMountQualifier for SimulatedStoreMountQualifier {
     }
 }
 
+fn qualify_single_mount_target(
+    label: &str,
+    target: &Path,
+    qualifier: &dyn StoreMountQualifier,
+) -> Result<(), StoreError> {
+    let info = qualifier.inspect_mount(target)?;
+    if !info.is_local {
+        let extra = info
+            .detail
+            .as_deref()
+            .map(|d| format!(" ({d})"))
+            .unwrap_or_default();
+        return Err(StoreError::InvalidArgument {
+            reason: None,
+            message: format!(
+                "Emplacement SQLite actif '{label}' ('{}') refusé : système de fichiers non local \
+                 ou non qualifié ('{}', montage '{}'){extra}. Déplacez data_root vers un volume local.",
+                target.display(),
+                info.filesystem_type,
+                info.mount_point.display()
+            ),
+        });
+    }
+    Ok(())
+}
+
 fn qualify_store_mounts(
     config: &StoreConfig,
     qualifier: &dyn StoreMountQualifier,
@@ -191,24 +217,7 @@ fn qualify_store_mounts(
         ("artifacts_dir", config.artifacts_dir.as_path()),
         ("maintenance_dir", config.maintenance_dir.as_path()),
     ] {
-        let info = qualifier.inspect_mount(target)?;
-        if !info.is_local {
-            let extra = info
-                .detail
-                .as_deref()
-                .map(|d| format!(" ({d})"))
-                .unwrap_or_default();
-            return Err(StoreError::InvalidArgument {
-                reason: None,
-                message: format!(
-                    "Emplacement SQLite actif '{label}' ('{}') refusé : système de fichiers non local \
-                     ou non qualifié ('{}', montage '{}'){extra}. Déplacez data_root vers un volume local.",
-                    target.display(),
-                    info.filesystem_type,
-                    info.mount_point.display()
-                ),
-            });
-        }
+        qualify_single_mount_target(label, target, qualifier)?;
     }
     Ok(())
 }
@@ -2660,6 +2669,7 @@ impl UnleashStore {
         qualifier: &dyn StoreMountQualifier,
     ) -> Result<RestoreActivationResult, StoreError> {
         qualify_store_mounts(&target_config, qualifier)?;
+        qualify_single_mount_target("target_data_root", &req.target_data_root, qualifier)?;
         execute_restore_backup(&req, &target_config)
     }
 

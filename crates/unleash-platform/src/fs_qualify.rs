@@ -506,7 +506,6 @@ fn inspect_os_mount(_canonical_existing: &Path) -> Result<MountInfo, PlatformErr
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
     use unleash_testkit::local_test_dir;

@@ -639,6 +639,11 @@ impl DaemonHandle {
     ///
     /// # Errors
     /// Retourne [`DaemonError`] si le daemon est en arrêt ou si l'inspection/écriture échoue.
+    ///
+    /// # Cancellation
+    /// Le garde d'activité broker est déplacé dans `spawn_blocking` tant que le travail `SQLite`
+    /// s'exécute : si cet appel est annulé ou expire avant la fin du thread bloquant, l'arrêt
+    /// ordonné attend la fin effective du garde avant de libérer le verrou d'autorité.
     pub async fn evaluate_scheduled_backup(
         &self,
     ) -> Result<ScheduledBackupTickOutcome, DaemonError> {

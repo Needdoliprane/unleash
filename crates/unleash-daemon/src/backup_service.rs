@@ -141,14 +141,14 @@ pub(crate) async fn evaluate_scheduled_backup_tick(
     };
 
     let store = Arc::clone(&state.store);
-    let result: Result<(ScheduledBackupTickOutcome, Option<EventEnvelope>), StoreError> =
-        tokio::task::spawn_blocking(move || run_scheduled_backup_blocking(&store))
-            .await
-            .map_err(|err| {
-                StoreError::StorageUnavailable(format!(
-                    "Tâche sauvegarde planifiée interrompue : {err}"
-                ))
-            })?;
+    let (result, activity) = tokio::task::spawn_blocking(move || {
+        let outcome = run_scheduled_backup_blocking(&store);
+        (outcome, activity)
+    })
+    .await
+    .map_err(|err| {
+        StoreError::StorageUnavailable(format!("Tâche sauvegarde planifiée interrompue : {err}"))
+    })?;
 
     match result {
         Ok((outcome, maybe_event)) => {
