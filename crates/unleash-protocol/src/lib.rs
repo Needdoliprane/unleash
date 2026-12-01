@@ -18,6 +18,7 @@
 pub mod canonical;
 pub mod codec;
 pub mod discovery;
+pub mod dto;
 pub mod envelopes;
 pub mod errors;
 pub mod git_integration;
