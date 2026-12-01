@@ -4,7 +4,9 @@
 //! et évaluation dry-run sans effet externe.
 
 pub mod csv;
+pub mod evaluator;
 pub mod replay;
+pub mod supervision;
 
 use core::fmt;
 

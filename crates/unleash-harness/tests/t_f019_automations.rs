@@ -1362,7 +1362,7 @@ fn t_f019_001_replay_vs_supervised_block_frequency_and_decisions() {
         capture_limits: Vec::new(),
         mandatory_assertions_passed: false,
     };
-    let res_fail = ses_unhandled.step_block(f3, fail_obs);
+    let res_fail = ses_unhandled.step_block(f3, fail_obs.clone());
     assert!(matches!(
         res_fail,
         Err(AutomationError::BusinessPostconditionFailed { .. })
@@ -1370,6 +1370,68 @@ fn t_f019_001_replay_vs_supervised_block_frequency_and_decisions() {
     assert!(matches!(
         ses_unhandled.state(),
         SupervisionState::SuspendedFailure { block_index: 0, .. }
+    ));
+
+    // 6. Exception avec route déclarée => AwaitingSupervisorDecision, puis Reconcile et Escalate
+    let mut routed_blocks = three_blocks_of_four();
+    routed_blocks[1].checkpoint_policy = CheckpointPolicy::MechanicalOnly;
+    let mut ses_routed = SupervisionSession::new(
+        ExecutionMode::SupervisedBlocks,
+        ModelPolicy::AllowedBounded,
+        "demo.supervised.report".to_owned(),
+        1,
+        wf_digest,
+        data_digest,
+        routed_blocks,
+        SupervisionBudget {
+            max_iterations: 6,
+            max_supervisor_calls: 3,
+            max_escalations: 1,
+            max_cost_microusd: 1_000_000,
+        },
+    )
+    .expect("session");
+    let f4 = ses_routed.fence();
+    ses_routed.step_block(f4, fail_obs).expect("route d'exception déclarée -> revue leader");
+    assert!(matches!(
+        ses_routed.state(),
+        SupervisionState::AwaitingSupervisorDecision { .. }
+    ));
+    ses_routed
+        .apply_supervisor_decision(
+            f4,
+            SupervisorDecision::Reconcile {
+                reason: "vérifier effet incertain".to_owned(),
+                evidence_bundle_id: "block-0:1".to_owned(),
+                observed_revision: 1,
+                target_action_refs: vec!["act-fail".to_owned()],
+            },
+        )
+        .expect("reconcile appliqué");
+    assert!(matches!(
+        ses_routed.state(),
+        SupervisionState::SuspendedUnknownEffect { .. }
+    ));
+    ses_routed
+        .reconcile_unknown_effect("act-fail", ReconcileOutcome::ConfirmedSuccess)
+        .expect("effet réconcilié");
+    // Bloc 0 (MechanicalOnly après réconciliation? Non, bloc 0 était LeaderReview donc on reprend sur bloc 0)
+    ses_routed
+        .step_block(f4, observed_ok("b0-ok", 2, vec![]))
+        .expect("bloc 0 rejoué après réconciliation");
+    ses_routed
+        .apply_supervisor_decision(
+            f4,
+            SupervisorDecision::Escalate {
+                reason: "validation N+2 requise".to_owned(),
+                evidence_bundle_id: "block-0:2".to_owned(),
+                observed_revision: 2,
+            },
+        )
+        .expect("escalade appliquée");
+    assert!(matches!(
+        ses_routed.state(),
+        SupervisionState::Escalated { block_index: 0, .. }
     ));
 }
 
@@ -1453,6 +1515,55 @@ fn t_f019_016_dry_run_evaluation_report_digest_and_contradiction_gate() {
     let drift_rep = evaluate_automation_draft(&drift_req).expect("détection de dérive");
     assert_eq!(drift_rep.overall_verdict, VerdictStatus::Fail);
     assert!(!drift_rep.publish_eligible);
+
+    // 4. Dry-run v1.2 ReplayRows sans effet externe
+    let replay_eval = evaluate_automation_draft(&AutomationEvaluationRequest {
+        draft_id: "draft-rows-01".to_owned(),
+        draft_revision: 1,
+        template_id: GuidedTemplateId::ReplayRows,
+        parameters: json!({
+            "procedure_id": "fixture.observe-row",
+            "procedure_version": 1,
+            "data_source": "/exports/rows.csv",
+            "target_scope": "fixture-records",
+            "max_items": 100,
+            "batch_size": 2
+        }),
+        requested_mode: ExecutionMode::DeterministicReplay,
+        requested_model_policy: ModelPolicy::Forbidden,
+        expected_compiled_digest: None,
+        sample_data: EvaluationSampleData::ReplayRows {
+            rows_csv: b"row_id,sku\nr1,A\nr2,B\nr3,C\n".to_vec(),
+        },
+        claim_check: None,
+    })
+    .expect("dry-run ReplayRows");
+    assert_eq!(replay_eval.overall_verdict, VerdictStatus::Pass);
+    assert!(replay_eval.publish_eligible);
+    assert_eq!(replay_eval.external_effects_count, 0);
+    assert_eq!(replay_eval.model_dispatch_count, 0);
+    assert!(replay_eval.verify_digest());
+
+    // 5. Paramètre invalide (.claude/) -> échec structuré avec zéro effet externe
+    let bad_param_eval = evaluate_automation_draft(&AutomationEvaluationRequest {
+        draft_id: "draft-bad-01".to_owned(),
+        draft_revision: 1,
+        template_id: GuidedTemplateId::ReconcileCsv,
+        parameters: json!({
+            "left_source": "/repo/.claude/brief/invariants.md",
+            "right_source": "/exports/right.csv",
+            "join_key": "invoice_id"
+        }),
+        requested_mode: ExecutionMode::DeterministicReplay,
+        requested_model_policy: ModelPolicy::Forbidden,
+        expected_compiled_digest: None,
+        sample_data: EvaluationSampleData::None,
+        claim_check: None,
+    })
+    .expect("rapport d'échec structuré");
+    assert_eq!(bad_param_eval.overall_verdict, VerdictStatus::Fail);
+    assert!(!bad_param_eval.publish_eligible);
+    assert_eq!(bad_param_eval.external_effects_count, 0);
 }
 
 // T-F019-004 & T-F019-012 / REQ-AUTO-004, REQ-AUTO-012 — Reprise sur checkpoint sérialisable,
