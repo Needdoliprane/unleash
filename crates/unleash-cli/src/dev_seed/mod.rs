@@ -186,8 +186,15 @@ pub async fn seed_connected(
     client: &mut unleash_client::UnleashClient,
     root: &Path,
 ) -> Result<Value, CliError> {
-    let seeded = seed_with_client(client, root).await?;
-    Ok(build_report(root, &seeded.outcome, &seeded.fixture))
+    let owned_root = root.to_path_buf();
+    let canonical_root =
+        blocking(move || Ok(std::fs::canonicalize(&owned_root).unwrap_or(owned_root))).await?;
+    let seeded = seed_with_client(client, &canonical_root).await?;
+    Ok(build_report(
+        &canonical_root,
+        &seeded.outcome,
+        &seeded.fixture,
+    ))
 }
 
 fn build_report(root: &Path, outcome: &Outcome, fixture: &fixture::Fixture) -> Value {
