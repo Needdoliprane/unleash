@@ -289,6 +289,10 @@ impl Drop for AuthorityLock {
         if let Some(file) = &self.file {
             let _ = file.set_len(0);
             let _ = file.sync_data();
+            // Libérer explicitement le verrou `flock` avant fermeture du fd : un `fork()`
+            // concurrent dans le même processus peut hériter brièvement du fd `O_CLOEXEC`
+            // avant `exec()`, maintenant le `flock` au-delà du simple `close()`.
+            let _ = flock(file, FlockOperation::Unlock);
         }
     }
 }
