@@ -1370,11 +1370,12 @@ fn validate_google_oidc_claims(
             reason: format!("émetteur Google OIDC invalide : {issuer}"),
         });
     }
-    let sub = raw_sub.filter(|s| !s.trim().is_empty()).ok_or_else(|| {
-        ConnectorError::Unauthorized {
-            reason: "claim Google OIDC 'sub' absent".to_owned(),
-        }
-    })?;
+    let sub =
+        raw_sub
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| ConnectorError::Unauthorized {
+                reason: "claim Google OIDC 'sub' absent".to_owned(),
+            })?;
     let binding = ProviderPrincipalBinding::new(
         ConnectorProvider::GoogleDrive,
         issuer.clone(),
@@ -1398,16 +1399,18 @@ fn validate_onedrive_oidc_claims(
     exp: u64,
     config: &OidcValidationConfig,
 ) -> Result<ValidatedOidcIdentity, ConnectorError> {
-    let tid = raw_tid.filter(|s| !s.trim().is_empty()).ok_or_else(|| {
-        ConnectorError::Unauthorized {
-            reason: "claim Microsoft OIDC 'tid' absent".to_owned(),
-        }
-    })?;
-    let oid = raw_oid.filter(|s| !s.trim().is_empty()).ok_or_else(|| {
-        ConnectorError::Unauthorized {
-            reason: "claim Microsoft OIDC 'oid' absent".to_owned(),
-        }
-    })?;
+    let tid =
+        raw_tid
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| ConnectorError::Unauthorized {
+                reason: "claim Microsoft OIDC 'tid' absent".to_owned(),
+            })?;
+    let oid =
+        raw_oid
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| ConnectorError::Unauthorized {
+                reason: "claim Microsoft OIDC 'oid' absent".to_owned(),
+            })?;
     let expected_issuer = config
         .expected_issuer
         .clone()
