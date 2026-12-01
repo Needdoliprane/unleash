@@ -36,6 +36,17 @@ pub enum GuiError {
     /// Erreur du moteur Tauri.
     #[error("Erreur hôte Tauri : {0}")]
     Tauri(String),
+
+    /// Erreur du pipeline de mise à jour signée (`unleash-update`, `REQ-DIST-003`).
+    #[error("Erreur de mise à jour : {0}")]
+    Update(#[from] unleash_update::UpdateError),
+
+    /// Erreur de capture native de secret (`REQ-SEC-003`), garantie sans aucun octet secret.
+    #[error("Erreur d'import natif de secret : {detail}")]
+    SecretImport {
+        /// Description bornée et non secrète du motif d'échec.
+        detail: String,
+    },
 }
 
 /// Projection JSON sûre d'une [`GuiError`] retournée à la `WebView` par les commandes Tauri.
@@ -90,6 +101,41 @@ impl From<&GuiError> for GuiErrorPayload {
                 reason_code: None,
                 retry_class: RetryClass::AfterHumanDecision,
                 message: msg.clone(),
+            },
+            GuiError::Update(update_err) => {
+                let (code, retry_class) = match update_err {
+                    unleash_update::UpdateError::InvalidPublicKey(_)
+                    | unleash_update::UpdateError::InvalidDownloadConfig(_)
+                    | unleash_update::UpdateError::InvalidTargetPath(_)
+                    | unleash_update::UpdateError::TargetNotFound(_)
+                    | unleash_update::UpdateError::InsecureUrlRejected(_) => {
+                        (ErrorCode::InvalidArgument, RetryClass::Never)
+                    }
+                    unleash_update::UpdateError::SameVersionRejected { .. }
+                    | unleash_update::UpdateError::OrphanRollbackPresent { .. } => {
+                        (ErrorCode::RevisionConflict, RetryClass::AfterHumanDecision)
+                    }
+                    unleash_update::UpdateError::PostSwapRollbackFailed { .. } => {
+                        (ErrorCode::OutcomeUnknown, RetryClass::AfterReconciliation)
+                    }
+                    unleash_update::UpdateError::Transport(_)
+                    | unleash_update::UpdateError::Io { .. } => {
+                        (ErrorCode::InternalFailure, RetryClass::AfterBackoff)
+                    }
+                    _ => (ErrorCode::ContractViolation, RetryClass::Never),
+                };
+                Self {
+                    code,
+                    reason_code: None,
+                    retry_class,
+                    message: err.to_string(),
+                }
+            }
+            GuiError::SecretImport { detail } => Self {
+                code: ErrorCode::InternalFailure,
+                reason_code: None,
+                retry_class: RetryClass::AfterHumanDecision,
+                message: detail.clone(),
             },
         }
     }

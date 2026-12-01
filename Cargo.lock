@@ -6122,17 +6122,28 @@ dependencies = [
 name = "unleash-cli"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "clap",
+ "hex",
+ "reqwest",
+ "ring",
  "rustix",
+ "semver",
+ "serde",
+ "serde_jcs",
  "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "unleash-client",
  "unleash-domain",
+ "unleash-gui",
  "unleash-platform",
  "unleash-protocol",
  "unleash-testkit",
  "unleash-tui",
+ "unleash-update",
  "uuid",
 ]
 
@@ -6259,10 +6270,17 @@ dependencies = [
 name = "unleash-gui"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "chrono",
+ "hex",
  "pulldown-cmark",
+ "reqwest",
+ "ring",
+ "semver",
  "serde",
+ "serde_jcs",
  "serde_json",
+ "sha2 0.10.9",
  "tauri",
  "tauri-build",
  "tempfile",
@@ -6275,7 +6293,9 @@ dependencies = [
  "unleash-platform",
  "unleash-protocol",
  "unleash-testkit",
+ "unleash-update",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]

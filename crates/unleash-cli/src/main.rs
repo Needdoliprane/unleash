@@ -17,6 +17,7 @@ use unleash_protocol::{
     CommandReceipt, ErrorCode, IpcError, ProtocolError, ReasonCode, ReceiptState,
 };
 use unleash_tui::TerminalLifecycleError;
+use unleash_update::UpdateError;
 
 mod op;
 
@@ -150,6 +151,49 @@ pub(crate) fn client_error_exit(error: &ClientError, command_sent: bool) -> CliE
     }
 }
 
+fn update_error_exit(error: &UpdateError) -> CliExit {
+    match error {
+        UpdateError::InvalidPublicKey(_)
+        | UpdateError::InvalidDownloadConfig(_)
+        | UpdateError::InvalidTargetPath(_)
+        | UpdateError::TargetNotFound(_)
+        | UpdateError::InsecureUrlRejected(_)
+        | UpdateError::HttpStatus { status: 400 | 404 } => CliExit::Usage,
+        UpdateError::SameVersionRejected { .. } | UpdateError::OrphanRollbackPresent { .. } => {
+            CliExit::Conflict
+        }
+        UpdateError::HttpStatus { status: 401 | 403 } => CliExit::Denied,
+        UpdateError::HttpStatus {
+            status: 429 | 500..=599,
+        }
+        | UpdateError::Io { .. } => CliExit::Busy,
+        UpdateError::InvalidManifest(_)
+        | UpdateError::CanonicalizationFailed(_)
+        | UpdateError::UnknownKeyId { .. }
+        | UpdateError::InvalidSignatureEncoding(_)
+        | UpdateError::InvalidSignature
+        | UpdateError::DowngradeRejected { .. }
+        | UpdateError::PrereleaseRejectedOnStable { .. }
+        | UpdateError::ChannelMismatch { .. }
+        | UpdateError::BelowMinCompatibleVersion { .. }
+        | UpdateError::PlatformMismatch { .. }
+        | UpdateError::HttpStatus { .. }
+        | UpdateError::DownloadTooLarge { .. }
+        | UpdateError::SizeMismatch { .. }
+        | UpdateError::ChecksumMismatch { .. }
+        | UpdateError::PostSwapVerificationFailedRolledBack { .. } => CliExit::BusinessFailure,
+        UpdateError::PostSwapRollbackFailed { .. } => CliExit::Unknown,
+        UpdateError::Transport(detail) => {
+            let lower = detail.to_ascii_lowercase();
+            if lower.contains("timed out") || lower.contains("timeout") {
+                CliExit::Unknown
+            } else {
+                CliExit::Unavailable
+            }
+        }
+    }
+}
+
 fn cli_error_exit(error: &CliError) -> CliExit {
     match error {
         CliError::Platform(platform) => platform_error_exit(platform),
@@ -157,6 +201,7 @@ fn cli_error_exit(error: &CliError) -> CliExit {
         CliError::BackupReceiptMissing { source, .. }
         | CliError::TerminalReceiptMissing { source, .. }
         | CliError::ConfigurationReceiptMissing { source, .. } => client_error_exit(source, true),
+        CliError::Update(source) => update_error_exit(source),
         CliError::InvalidArgument(_)
         | CliError::Io(_)
         | CliError::Tui(TerminalLifecycleError::NotATty) => CliExit::Usage,
@@ -545,5 +590,76 @@ mod tests {
             backup_payload.get("authority_generation"),
             Some(&json!(authority_generation))
         );
+    }
+
+    #[test]
+    fn f015_update_errors_map_to_documented_exit_codes_never_1() {
+        let cases: Vec<(UpdateError, CliExit)> = vec![
+            (UpdateError::InvalidPublicKey("bad".into()), CliExit::Usage),
+            (
+                UpdateError::InsecureUrlRejected("http://example.com".into()),
+                CliExit::Usage,
+            ),
+            (
+                UpdateError::TargetNotFound(std::path::PathBuf::from("/tmp/missing")),
+                CliExit::Usage,
+            ),
+            (
+                UpdateError::SameVersionRejected {
+                    version: semver::Version::new(0, 2, 0),
+                },
+                CliExit::Conflict,
+            ),
+            (
+                UpdateError::OrphanRollbackPresent {
+                    backup_paths: vec![std::path::PathBuf::from("/tmp/a.rollback.1")],
+                },
+                CliExit::Conflict,
+            ),
+            (UpdateError::HttpStatus { status: 403 }, CliExit::Denied),
+            (UpdateError::HttpStatus { status: 404 }, CliExit::Usage),
+            (UpdateError::HttpStatus { status: 503 }, CliExit::Busy),
+            (UpdateError::InvalidSignature, CliExit::BusinessFailure),
+            (
+                UpdateError::DowngradeRejected {
+                    current: semver::Version::new(0, 3, 0),
+                    candidate: semver::Version::new(0, 2, 0),
+                },
+                CliExit::BusinessFailure,
+            ),
+            (
+                UpdateError::PostSwapVerificationFailedRolledBack {
+                    reason: "check failed".into(),
+                },
+                CliExit::BusinessFailure,
+            ),
+            (
+                UpdateError::PostSwapRollbackFailed {
+                    verification_reason: "check".into(),
+                    rollback_error: "io".into(),
+                    backup_path: std::path::PathBuf::from("/tmp/b.rollback.1"),
+                },
+                CliExit::Unknown,
+            ),
+            (
+                UpdateError::Transport("request timed out".into()),
+                CliExit::Unknown,
+            ),
+            (
+                UpdateError::Transport("connection refused".into()),
+                CliExit::Unavailable,
+            ),
+            (
+                UpdateError::Io {
+                    operation: "write",
+                    source: std::io::Error::other("disk"),
+                },
+                CliExit::Busy,
+            ),
+        ];
+        for (err, expected) in cases {
+            assert_ne!(expected as u8, 1);
+            assert_exit(&CliError::Update(err), expected);
+        }
     }
 }

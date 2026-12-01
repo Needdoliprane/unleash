@@ -29,6 +29,7 @@ use crate::commands::{
 };
 use crate::errors::GuiError;
 use crate::registry::{ensure_operation_kind, validate_exposed_operation};
+use crate::secret_bridge::{NativeSecretReader, PlatformSecretPromptReader};
 
 /// Lot borné poussé vers la `WebView` via [`tauri::ipc::Channel`].
 #[derive(Debug, Clone, Serialize, TS)]
@@ -84,13 +85,23 @@ fn map_sync_update(update: EventSyncUpdate) -> Result<GuiStreamNotification, Gui
 }
 
 /// État partagé de l'hôte Tauri `unleash-gui` (présentation et adaptateur IPC uniquement).
-#[derive(Debug)]
 pub struct GuiAppState {
     client_config: RwLock<Option<ClientConfig>>,
     client: Mutex<Option<UnleashClient>>,
     correlation_queue: Mutex<CommandCorrelationQueue>,
     stream_task: std::sync::Mutex<Option<JoinHandle<()>>>,
     next_seq: Arc<AtomicU64>,
+    secret_reader: Arc<dyn NativeSecretReader>,
+}
+
+impl core::fmt::Debug for GuiAppState {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("GuiAppState")
+            .field("client_config", &self.client_config)
+            .field("next_seq", &self.next_seq)
+            .field("secret_reader", &"[REDACTED_NATIVE_READER]")
+            .finish_non_exhaustive()
+    }
 }
 
 impl Drop for GuiAppState {
@@ -123,7 +134,21 @@ impl GuiAppState {
             correlation_queue: Mutex::new(correlation_queue),
             stream_task: std::sync::Mutex::new(None),
             next_seq: Arc::new(AtomicU64::new(seed.saturating_mul(1024).saturating_add(1))),
+            secret_reader: Arc::new(PlatformSecretPromptReader::default()),
         }
+    }
+
+    /// Remplace le lecteur natif de secrets (utilisé par les tests d'intégration `BeginSecretImport`).
+    #[must_use]
+    pub fn with_secret_reader(mut self, reader: Arc<dyn NativeSecretReader>) -> Self {
+        self.secret_reader = reader;
+        self
+    }
+
+    /// Retourne le lecteur natif de secrets actif pour l'hôte desktop.
+    #[must_use]
+    pub fn secret_reader(&self) -> Arc<dyn NativeSecretReader> {
+        Arc::clone(&self.secret_reader)
     }
 
     fn stop_active_stream(&self) {

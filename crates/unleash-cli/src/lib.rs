@@ -39,10 +39,12 @@ pub mod configuration;
 pub mod dev_seed;
 pub mod provider;
 pub mod terminal;
+pub mod update;
 
 use configuration::{ConfigurationArgs, ConfigurationTarget};
 use provider::ProviderCommand;
 use terminal::ProcessCommand;
+use update::UpdateCommand;
 
 static UUID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -124,6 +126,10 @@ pub enum CliError {
     /// Erreur de cycle de vie terminal lors du lancement de `unleash tui`.
     #[error("Erreur TUI : {0}")]
     Tui(#[from] unleash_tui::TerminalLifecycleError),
+
+    /// Erreur du pipeline de mise à jour signée (`unleash update`, `REQ-DIST-003`).
+    #[error("Erreur de mise à jour : {0}")]
+    Update(#[from] unleash_update::UpdateError),
 }
 
 /// Options et sous-commandes de la CLI `unleash`.
@@ -229,6 +235,12 @@ pub enum Commands {
         /// Action de développement.
         #[command(subcommand)]
         action: DevCommand,
+    },
+    /// Vérification et application signées des mises à jour (`REQ-DIST-003`, hors daemon).
+    Update {
+        /// Action de mise à jour (`check` ou `apply`).
+        #[command(subcommand)]
+        action: UpdateCommand,
     },
 }
 
@@ -398,12 +410,15 @@ pub enum DaemonCommand {
 /// # Errors
 /// Retourne [`CliError`] en cas d'erreur de transport, protocole ou argument.
 pub async fn run_cli(cli: &Cli) -> Result<Value, CliError> {
+    let timeout = Duration::from_millis(cli.timeout_ms.max(100));
+    if let Commands::Update { action } = &cli.command {
+        return update::run_update_command(action, timeout).await;
+    }
     let explicit_socket = cli.socket.clone();
     let socket_path =
         tokio::task::spawn_blocking(move || resolve_socket_path(explicit_socket.as_deref()))
             .await
             .map_err(|e| CliError::InvalidArgument(format!("Join error socket resolve: {e}")))??;
-    let timeout = Duration::from_millis(cli.timeout_ms.max(100));
     if let Commands::Tui {
         no_color,
         ascii,
@@ -488,6 +503,10 @@ pub async fn run_cli(cli: &Cli) -> Result<Value, CliError> {
         // L'amorçage est traité avant toute connexion : il lance son propre daemon.
         Commands::Dev { .. } => Err(CliError::InvalidArgument(String::from(
             "action de développement inconnue",
+        ))),
+        // Les mises à jour sont exécutées hors daemon avant toute résolution de socket.
+        Commands::Update { .. } => Err(CliError::InvalidArgument(String::from(
+            "action de mise à jour inconnue",
         ))),
     }
 }

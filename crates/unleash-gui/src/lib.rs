@@ -20,8 +20,10 @@ pub mod commands;
 pub mod errors;
 pub mod markdown;
 pub mod registry;
+pub mod secret_bridge;
 pub mod state;
 pub mod ts_export;
+pub mod update_bridge;
 
 pub use commands::{
     GuiCommandInput, GuiMarkdownInput, GuiQueryInput, GuiSubscribeInput, MAX_GUI_PAYLOAD_BYTES,
@@ -33,10 +35,22 @@ pub use markdown::{
     MarkdownInlineNode, parse_markdown_ast, sanitize_external_url,
 };
 pub use registry::{
-    FORBIDDEN_GUI_OPERATIONS, ensure_operation_kind, exposed_gui_operations, tauri_command_name,
-    validate_exposed_operation,
+    FORBIDDEN_GUI_OPERATIONS, ensure_operation_kind, exposed_gui_operations,
+    exposed_gui_parity_groups, tauri_command_name, validate_exposed_operation,
+};
+pub use secret_bridge::{
+    MAX_NATIVE_SECRET_BYTES, NativeSecretImportOutcome, NativeSecretImportSpec,
+    NativeSecretImportState, NativeSecretReadResult, NativeSecretReader,
+    PlatformSecretPromptReader, complete_native_secret_import,
+    complete_native_secret_import_with_sink, gui_complete_native_secret_import,
 };
 pub use state::{GuiAppState, GuiStreamNotification};
+pub use update_bridge::{
+    DEFAULT_GUI_MAX_ARTIFACT_BYTES, DEFAULT_GUI_UPDATE_TIMEOUT_MS, GuiUpdateApplyRequest,
+    GuiUpdateApplyResponse, GuiUpdateApplyStatus, GuiUpdateCheckRequest, GuiUpdateCheckResponse,
+    GuiUpdateCheckStatus, MAX_GUI_MANIFEST_BYTES, apply_release_update, check_release_update,
+    current_platform_triple, gui_apply_update, gui_check_update,
+};
 
 use unleash_client::ClientConfig;
 

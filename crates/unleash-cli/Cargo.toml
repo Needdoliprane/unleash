@@ -18,6 +18,7 @@ workspace = true
 [dependencies]
 unleash-client.workspace = true
 unleash-tui.workspace = true
+unleash-update.workspace = true
 # Dépendances DTO/chemins transitoires tant que `unleash-client` ne réexporte pas
 # les enveloppes IPC, identifiants domaine et le chemin de rendez-vous canonique.
 unleash-protocol.workspace = true
@@ -27,10 +28,20 @@ unleash-platform.workspace = true
 # `tokio::io-std` sert `unleash op` (F015) ; aucune autre dépendance nouvelle.
 tokio = { workspace = true, features = ["io-std", "process"] }
 clap.workspace = true
+hex.workspace = true
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls"] }
 rustix = { workspace = true, features = ["event"] }
+semver = { version = "1.0", features = ["serde"] }
+serde.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 uuid = { workspace = true, features = ["v4"] }
 
 [dev-dependencies]
+base64 = "0.23"
+ring.workspace = true
+serde_jcs.workspace = true
+sha2.workspace = true
+unleash-gui.workspace = true
 unleash-testkit.workspace = true
