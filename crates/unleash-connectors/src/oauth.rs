@@ -1343,9 +1343,7 @@ fn validate_oidc_claims(
     })?;
 
     match config.provider {
-        ConnectorProvider::GoogleDrive => {
-            validate_google_oidc_claims(claims, issuer, exp, config)
-        }
+        ConnectorProvider::GoogleDrive => validate_google_oidc_claims(claims, issuer, exp, config),
         ConnectorProvider::OneDrive => validate_onedrive_oidc_claims(claims, issuer, exp, config),
         ConnectorProvider::Notion => Err(ConnectorError::InvalidConfiguration {
             reason: "Notion n'utilise pas de jeton OIDC".to_owned(),
