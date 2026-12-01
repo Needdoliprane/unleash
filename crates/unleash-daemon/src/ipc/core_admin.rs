@@ -3,24 +3,53 @@
 //! dépôts, workspaces, worktrees, processus/terminaux, admission, baux,
 //! profils provider/modèle et reçus de commande.
 
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Component, Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
 use std::time::Duration;
 
-use rusqlite::Connection;
-use serde::Deserialize;
+use rusqlite::{Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use tokio::sync::OwnedSemaphorePermit;
+use tokio::io::AsyncReadExt;
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, OwnedSemaphorePermit};
 use unleash_domain::{
-    AuthorityGeneration, CommandId, DaemonEpoch, DaemonInstanceId, DaemonMode, OperationId,
-    ProjectId, RequestId, Revision, Sequence, StreamId, TimestampMs,
+    AuthorityGeneration, CommandId, DaemonEpoch, DaemonInstanceId, DaemonMode, ManifestId,
+    OperationId, ProcessId, ProcessRunUuid, ProjectId, ReceiptId, RequestId, Revision, Sequence,
+    SessionId, Sha256Digest, StreamId, TerminalId, TimestampMs, WorktreeId,
+};
+use unleash_protocol::dto::{
+    AlertProjection, CompareContextsQuery, CompareContextsResponse, ContextDiffEntry,
+    ContextManifestProjection, DiscoverTerminalsQuery, DiscoverTerminalsResponse,
+    GetActivitySnapshotQuery, GetActivitySnapshotResponse, GetClientCapabilitiesQuery,
+    GetClientCapabilitiesResponse, GetContextManifestQuery, GetOperationQuery,
+    GetOperationResponse, GetOverviewQuery, GetOverviewResponse, GetProcessQuery, GetSnapshotQuery,
+    GetWorkspaceDiffQuery, GetWorkspaceDiffResponse, GetWorkspaceQuery, GetWorktreeQuery,
+    GetWorktreeResponse, GuidedSetupDraftOverviewItem, IsolationMode, ListAlertsQuery,
+    ListAlertsResponse, ListProcessesQuery, ListProcessesResponse, ListWorkspacesQuery,
+    ListWorkspacesResponse, OverviewAlertSummary, OverviewTaskSummary, ProcessProjection,
+    RequestContextCompactionPayload, RetireWorktreePayload, ScopeKind, SearchEventsQuery,
+    SearchEventsResponse, SnapshotConsistency, SourceSnapshotKind, SourceSnapshotProjection,
+    StopProcessPayload, TerminalSummaryProjection, WorkspaceDiffEntry, WorkspaceKind,
+    WorkspaceProjection, WorkspaceState,
 };
 use unleash_protocol::{
-    CommandEnvelope, CommandReceipt, ErrorCode, EventCausationKind, EventCursor, IpcError,
-    QueryEnvelope, QueryResponse, ReasonCode, ReceiptState, RetryClass, Sensitivity,
+    CommandEnvelope, CommandReceipt, ErrorCode, EventCausation, EventCausationKind, EventCursor,
+    EventEnvelope, GitObjectId, IpcError, MAX_FRAME_BYTES, OperationName, QueryEnvelope,
+    QueryResponse, ReasonCode, ReceiptState, RetryClass, Sensitivity, WorktreeDirty,
+    canonical_sha256, canonicalize_to_vec, compute_command_digest_v2,
+};
+use unleash_store::integration_publication::{IntegrationCommandContext, RetireWorktreeRequest};
+use unleash_store::objects::PublishedObjectReference;
+use unleash_store::security_recovery_ext::{
+    ContextAncestryRelation, RequestContextCompactionRequest, StopProcessRequest,
 };
 use unleash_store::{
-    AggregateKind, CallerAuthority, CallerRole, CommandMutation, EventAppendSpec,
-    ReceiptInspectionOutcome, StoreError,
+    AggregateKind, AlertSeverity, CallerAuthority, CallerRole, CommandMutation, EventAppendSpec,
+    NewAlertSpec, ObjectState, PolicyIsolationMode, PrepareObjectRequest,
+    PublishObjectReferenceRequest, ReceiptInspectionOutcome, SnapshotProjection, StoreError,
+    UnleashStore,
 };
 use uuid::Uuid;
 
@@ -31,7 +60,8 @@ use super::{
     DaemonRuntimeState, DispatchRequest, DispatchResponse, PreparedCommand,
     access_denied_projection, decode_command_payload, decode_payload, decode_query_payload,
     execute_prepared_command, finish_direct_command, has_only_keys, internal_ipc_error,
-    invalid_projection, project_list_response, projection_response, run_prepared_command,
+    invalid_projection, project_list_response, projection_response,
+    publish_committed_events_ordered, query_projection_response, run_prepared_command,
     simple_prepared_command,
 };
 
@@ -100,6 +130,22 @@ async fn try_dispatch_query(
         "ListWorktrees" => {
             Some(crate::worktree_inventory::query(state, session, query.clone()).await)
         }
+        "GetClientCapabilities" => Some(query_client_capabilities(state, session, query).await),
+        "GetOverview" => Some(query_overview(state, session, query).await),
+        "GetActivitySnapshot" => Some(query_activity_snapshot(state, session, query).await),
+        "ListAlerts" => Some(query_list_alerts(state, session, query).await),
+        "GetOperation" => Some(query_get_operation(state, session, query).await),
+        "GetProcess" => Some(query_get_process(state, session, query).await),
+        "ListProcesses" => Some(query_list_processes(state, session, query).await),
+        "DiscoverTerminals" => Some(query_discover_terminals(state, session, query).await),
+        "GetWorktree" => Some(query_get_worktree(state, session, query).await),
+        "GetWorkspace" => Some(query_get_workspace(state, session, query).await),
+        "ListWorkspaces" => Some(query_list_workspaces(state, session, query).await),
+        "GetWorkspaceDiff" => Some(query_get_workspace_diff(state, session, query).await),
+        "GetSnapshot" => Some(query_get_snapshot(state, session, query).await),
+        "GetContextManifest" => Some(query_get_context_manifest(state, session, query).await),
+        "CompareContexts" => Some(query_compare_contexts(state, session, query).await),
+        "SearchEvents" => Some(query_search_events(state, session, query).await),
         _ => None,
     }
 }
@@ -138,6 +184,11 @@ async fn try_dispatch_command(
             Some(handle_terminal_command(state, session, cmd).await)
         }
         "StopDaemon" => Some(handle_stop_daemon_command(state, session, cmd).await),
+        "StopProcess" => Some(handle_stop_process_command(state, session, cmd).await),
+        "RetireWorktree" => Some(handle_retire_worktree_command(state, session, cmd).await),
+        "RequestContextCompaction" => {
+            Some(handle_request_context_compaction_command(state, session, cmd).await)
+        }
         _ => None,
     }
 }
@@ -1250,7 +1301,9 @@ fn prepare_stop_daemon(
     })
 }
 
-fn read_daemon_row_conn(conn: &Connection) -> Result<unleash_store::DaemonStateRow, StoreError> {
+pub(super) fn read_daemon_row_conn(
+    conn: &Connection,
+) -> Result<unleash_store::DaemonStateRow, StoreError> {
     use unleash_domain::{DaemonMode as Dm, Revision as Rev};
     let row = conn
         .query_row(
@@ -1374,15 +1427,8 @@ fn read_projects_conn(
     for item in rows {
         let (pid_str, name, weight, state, rev, created_at_ms) =
             item.map_err(StoreError::from_rusqlite)?;
-        let pid_opt = Uuid::parse_str(&pid_str).ok().map(ProjectId::from_uuid);
-        if let Some(filter) = project_filter
-            && pid_opt != Some(filter)
-        {
-            continue;
-        }
-        if let Some(allowed) = allowed_projects
-            && pid_opt.is_none_or(|p| !allowed.contains(&p))
-        {
+        let pid = pid_str.parse::<ProjectId>()?;
+        if !project_row_visible(Some(pid), project_filter, allowed_projects) {
             continue;
         }
         out.push(json!({
@@ -1426,15 +1472,8 @@ fn read_missions_conn(
     for item in rows {
         let (mid_str, goal_id, pid_str, owner_kind, policy, state, rev) =
             item.map_err(StoreError::from_rusqlite)?;
-        let pid_opt = Uuid::parse_str(&pid_str).ok().map(ProjectId::from_uuid);
-        if let Some(filter) = project_filter
-            && pid_opt != Some(filter)
-        {
-            continue;
-        }
-        if let Some(allowed) = allowed_projects
-            && pid_opt.is_none_or(|p| !allowed.contains(&p))
-        {
+        let pid = pid_str.parse::<ProjectId>()?;
+        if !project_row_visible(Some(pid), project_filter, allowed_projects) {
             continue;
         }
         out.push(json!({
@@ -1448,4 +1487,4698 @@ fn read_missions_conn(
         }));
     }
     Ok(out)
+}
+
+// ============================================================================
+// Wave 3B-A : Helpers partagés et 19 opérations core_admin (16 queries + 3 cmds)
+// ============================================================================
+
+const DEFAULT_PAGE_SIZE: u32 = 50;
+const DEFAULT_DIFF_PAGE_SIZE: u32 = 100;
+const MAX_PAGE_SIZE: u32 = 200;
+
+/// Valide `page_size` (`1..=200`) et décode un curseur opaque `"offset:<n>"`.
+pub(super) fn parse_page_params(
+    page_size: Option<u32>,
+    opaque_cursor: Option<&str>,
+    default_size: u32,
+) -> Result<(usize, usize), IpcError> {
+    let limit_u32 = page_size.unwrap_or(default_size);
+    if limit_u32 == 0 || limit_u32 > MAX_PAGE_SIZE {
+        return Err(invalid_projection());
+    }
+    let offset = match opaque_cursor {
+        None => 0,
+        Some(raw) => raw
+            .strip_prefix("offset:")
+            .and_then(|digits| {
+                if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                    None
+                } else {
+                    digits.parse::<usize>().ok()
+                }
+            })
+            .ok_or_else(invalid_projection)?,
+    };
+    Ok((offset, limit_u32 as usize))
+}
+
+/// Coupe une page récupérée avec `LIMIT (limit + 1) OFFSET offset` et produit `next_cursor`.
+pub(super) fn finalize_page<T>(
+    mut items: Vec<T>,
+    offset: usize,
+    limit: usize,
+) -> (Vec<T>, Option<String>) {
+    if items.len() > limit {
+        items.truncate(limit);
+        let next = offset.saturating_add(limit);
+        (items, Some(format!("offset:{next}")))
+    } else {
+        (items, None)
+    }
+}
+
+/// Construit un [`IpcError`] `NotFoundOrHidden`.
+pub(super) fn not_found_projection(message: &str) -> IpcError {
+    IpcError::new(
+        ErrorCode::NotFoundOrHidden,
+        None,
+        message,
+        RetryClass::Never,
+    )
+}
+
+/// Exécute une lecture transactionnelle cohérente et capture le curseur de flux associé.
+pub(super) fn read_snapshot_projection<T>(
+    store: &UnleashStore,
+    read: impl FnOnce(&Connection) -> Result<T, StoreError>,
+) -> Result<SnapshotProjection<T>, StoreError> {
+    store.read_snapshot(|conn, _ctx| {
+        let daemon = read_daemon_row_conn(conn)?;
+        let cursor = read_watermark_conn(conn, daemon.stream_id)?;
+        let value = read(conn)?;
+        Ok(SnapshotProjection { value, cursor })
+    })
+}
+
+/// Exécute une lecture transactionnelle cohérente pouvant retourner un [`IpcError`] métier.
+pub(super) fn read_snapshot_projection_ipc<T>(
+    store: &UnleashStore,
+    read: impl FnOnce(&Connection) -> Result<Result<T, IpcError>, StoreError>,
+) -> Result<Result<SnapshotProjection<T>, IpcError>, StoreError> {
+    store.read_snapshot(|conn, _ctx| {
+        let daemon = read_daemon_row_conn(conn)?;
+        let cursor = read_watermark_conn(conn, daemon.stream_id)?;
+        match read(conn)? {
+            Ok(value) => Ok(Ok(SnapshotProjection { value, cursor })),
+            Err(ipc) => Ok(Err(ipc)),
+        }
+    })
+}
+
+/// Déplie un résultat de snapshot imbriquant un [`IpcError`] métier/périmètre.
+pub(super) fn unwrap_snapshot_ipc<T>(
+    res: Result<Result<SnapshotProjection<T>, IpcError>, StoreError>,
+) -> Result<SnapshotProjection<T>, IpcError> {
+    match res {
+        Ok(Ok(proj)) => Ok(proj),
+        Ok(Err(ipc)) => Err(ipc),
+        Err(store_err) => Err(store_error_to_ipc_error(&store_err, None)),
+    }
+}
+
+/// Construit un [`IpcError`] `InvalidArgument` rattaché à `command_id`.
+pub(super) fn invalid_command_arg(command_id: CommandId, message: &str) -> IpcError {
+    IpcError::new(ErrorCode::InvalidArgument, None, message, RetryClass::Never)
+        .with_command_id(command_id)
+}
+
+/// Résultat du précontrôle canonique `E1 + E2` (`authority_generation` puis idempotence filaire).
+#[derive(Debug)]
+pub(super) enum WireCommandPreflight {
+    /// Commande nouvelle : poursuivre avec le digest filaire complet.
+    Proceed(Sha256Digest),
+    /// Reçu `SQLite` déjà engagé mais sidecar filaire absent (reprise coupure C2) :
+    /// déléguer le contrôle de digest au store sans exécuter d'effets préalables.
+    ProceedExistingReceipt(Sha256Digest),
+    /// Rejeu exact déjà engagé pour la lignée courante : renvoyer le reçu sans muter.
+    Replay(CommandReceipt),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireDigestSidecarRecord {
+    authority_generation: AuthorityGeneration,
+    command_type: String,
+    aggregate_id: Uuid,
+    wire_digest: Sha256Digest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct WireLockKey {
+    actor_id: String,
+    command_id: CommandId,
+}
+
+static WIRE_COMMAND_LOCKS: OnceLock<StdMutex<HashMap<WireLockKey, Weak<AsyncMutex<()>>>>> =
+    OnceLock::new();
+
+/// Sérialise les tentatives concurrentes portant la même clé d'idempotence `(actor_id, command_id)`.
+pub(super) async fn acquire_wire_command_lock(
+    actor_id: &unleash_domain::ActorId,
+    command_id: CommandId,
+) -> OwnedMutexGuard<()> {
+    let mutex = {
+        let registry = WIRE_COMMAND_LOCKS.get_or_init(|| StdMutex::new(HashMap::new()));
+        let mut map = registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.retain(|_, weak| weak.strong_count() > 0);
+        let key = WireLockKey {
+            actor_id: actor_id.as_str().to_owned(),
+            command_id,
+        };
+        if let Some(existing) = map.get(&key).and_then(Weak::upgrade) {
+            existing
+        } else {
+            let fresh = Arc::new(AsyncMutex::new(()));
+            map.insert(key, Arc::downgrade(&fresh));
+            fresh
+        }
+    };
+    mutex.lock_owned().await
+}
+
+fn wire_sidecar_path(
+    data_root: &Path,
+    actor_id: &unleash_domain::ActorId,
+    command_id: CommandId,
+) -> PathBuf {
+    let actor_hash = Sha256Digest::from_bytes(actor_id.as_str().as_bytes());
+    let actor_prefixed = actor_hash.as_prefixed_str();
+    let actor_hex = actor_prefixed
+        .strip_prefix("sha256:")
+        .unwrap_or(&actor_prefixed);
+    data_root
+        .join("ipc-wire-digests")
+        .join(actor_hex)
+        .join(format!("{command_id}.json"))
+}
+
+fn read_wire_sidecar(
+    data_root: &Path,
+    actor_id: &unleash_domain::ActorId,
+    command_id: CommandId,
+) -> Result<Option<WireDigestSidecarRecord>, StoreError> {
+    let path = wire_sidecar_path(data_root, actor_id, command_id);
+    unleash_platform::assert_not_under_claude(&path)
+        .map_err(|e| StoreError::InvariantViolation(e.to_string()))?;
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+            return Err(StoreError::StorageCorrupt(format!(
+                "sidecar digest filaire invalide : {}",
+                path.display()
+            )));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(StoreError::Io(err)),
+    }
+    let bytes = std::fs::read(&path).map_err(StoreError::Io)?;
+    let record = serde_json::from_slice::<WireDigestSidecarRecord>(&bytes).map_err(|e| {
+        StoreError::StorageCorrupt(format!("sidecar digest filaire corrompu : {e}"))
+    })?;
+    Ok(Some(record))
+}
+
+/// Persiste atomiquement (`0600` sous `0700`) le digest filaire complet d'une commande engagée.
+pub(super) fn write_wire_sidecar(
+    data_root: &Path,
+    actor_id: &unleash_domain::ActorId,
+    cmd: &CommandEnvelope,
+    wire_digest: Sha256Digest,
+) -> Result<(), StoreError> {
+    let path = wire_sidecar_path(data_root, actor_id, cmd.command_id);
+    unleash_platform::assert_not_under_claude(&path)
+        .map_err(|e| StoreError::InvariantViolation(e.to_string()))?;
+    let root_dir = data_root.join("ipc-wire-digests");
+    if let Some(actor_dir) = path.parent() {
+        std::fs::create_dir_all(actor_dir).map_err(StoreError::Io)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&root_dir, std::fs::Permissions::from_mode(0o700))
+                .map_err(StoreError::Io)?;
+            std::fs::set_permissions(actor_dir, std::fs::Permissions::from_mode(0o700))
+                .map_err(StoreError::Io)?;
+        }
+    }
+    let record = WireDigestSidecarRecord {
+        authority_generation: cmd.authority_generation,
+        command_type: cmd.command_type.clone(),
+        aggregate_id: cmd.aggregate_id,
+        wire_digest,
+    };
+    let bytes = serde_json::to_vec(&record)?;
+    unleash_platform::write_private_file_atomic(&path, &bytes)
+        .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+    Ok(())
+}
+
+type ReceiptPreflightRow = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+);
+
+fn command_allowed_in_read_only_recovery(command_type: &str) -> bool {
+    matches!(
+        command_type,
+        "ValidateBackup"
+            | "RestoreBackup"
+            | "TransitionDaemonMode"
+            | "ReconcileAction"
+            | "ResolveActionOutcome"
+            | "ResolveActionApproval"
+            | "AcknowledgeAlert"
+            | "RevokeSecretReference"
+            | "SuspendSubject"
+            | "RevokeSubject"
+            | "PurgeHistory"
+            | "StopDaemon"
+    )
+}
+
+fn ensure_writable_mode_for_command(
+    daemon: &unleash_store::DaemonStateRow,
+    command_type: &str,
+) -> Result<(), StoreError> {
+    if daemon.mode == DaemonMode::ReadOnlyRecovery
+        && !command_allowed_in_read_only_recovery(command_type)
+    {
+        return Err(StoreError::RecoveryInProgress(format!(
+            "commande '{command_type}' refusée en mode read_only_recovery"
+        )));
+    }
+    Ok(())
+}
+
+/// Vérifie **`authority_generation` en premier (`E1`)**, puis l'idempotence filaire complète (`E2`)
+/// et la barrière `read_only_recovery` dans un snapshot cohérent AVANT tout contrôle d'entité,
+/// scope, révision ou sous-processus (`git`).
+pub(super) fn preflight_wire_command_conn(
+    conn: &Connection,
+    data_root: &Path,
+    actor_id: &unleash_domain::ActorId,
+    cmd: &CommandEnvelope,
+    wire_digest: Sha256Digest,
+    check_sidecar: bool,
+) -> Result<WireCommandPreflight, StoreError> {
+    let daemon = read_daemon_row_conn(conn)?;
+    if cmd.authority_generation != daemon.authority_generation {
+        return Err(StoreError::StaleAuthorityGeneration {
+            expected: daemon.authority_generation,
+            actual: cmd.authority_generation,
+            command_id: Some(cmd.command_id),
+        });
+    }
+
+    let row: Option<ReceiptPreflightRow> = conn
+        .query_row(
+            "SELECT receipt_id, authority_generation, command_type, command_digest, aggregate_id,
+                    response_state, response_json
+             FROM command_receipts
+             WHERE actor_id = ?1 AND command_id = ?2",
+            rusqlite::params![actor_id.as_str(), cmd.command_id.to_string()],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            },
+        )
+        .optional()?;
+
+    let Some((
+        receipt_id_str,
+        stored_auth,
+        stored_cmd_type,
+        stored_digest,
+        _stored_agg_id,
+        response_state,
+        response_json,
+    )) = row
+    else {
+        ensure_writable_mode_for_command(&daemon, &cmd.command_type)?;
+        return Ok(WireCommandPreflight::Proceed(wire_digest));
+    };
+
+    if stored_auth != daemon.authority_generation.to_string() || stored_cmd_type != cmd.command_type
+    {
+        return Err(StoreError::IdempotencyConflict {
+            command_id: cmd.command_id,
+        });
+    }
+
+    if check_sidecar {
+        if let Some(sidecar) = read_wire_sidecar(data_root, actor_id, cmd.command_id)? {
+            if sidecar.authority_generation != daemon.authority_generation
+                || sidecar.command_type != cmd.command_type
+                || sidecar.aggregate_id != cmd.aggregate_id
+                || sidecar.wire_digest != wire_digest
+            {
+                return Err(StoreError::IdempotencyConflict {
+                    command_id: cmd.command_id,
+                });
+            }
+        } else {
+            // Reprise après coupure C2 avant écriture sidecar : ne jamais rejouer
+            // aveuglément sans vérification de digest ni laisser muter en read_only_recovery.
+            ensure_writable_mode_for_command(&daemon, &cmd.command_type)?;
+            return Ok(WireCommandPreflight::ProceedExistingReceipt(wire_digest));
+        }
+    } else if stored_digest != wire_digest.as_prefixed_str() {
+        return Err(StoreError::IdempotencyConflict {
+            command_id: cmd.command_id,
+        });
+    }
+
+    if response_state == "tombstone" {
+        return Err(StoreError::IdempotencyWindowExpired {
+            command_id: cmd.command_id,
+            receipt_id: receipt_id_str.parse()?,
+        });
+    }
+    let raw = response_json.ok_or_else(|| {
+        StoreError::StorageCorrupt("reçu command_receipts full sans response_json".to_owned())
+    })?;
+    let receipt: CommandReceipt = serde_json::from_str(&raw).map_err(|e| {
+        StoreError::StorageCorrupt(format!("response_json command_receipts corrompu : {e}"))
+    })?;
+    Ok(WireCommandPreflight::Replay(receipt))
+}
+
+/// Exécute le précontrôle bloquant `E1 + E2` sur le store.
+pub(super) async fn preflight_wire_command_blocking(
+    store: &Arc<UnleashStore>,
+    actor_id: &unleash_domain::ActorId,
+    cmd: &CommandEnvelope,
+    check_sidecar: bool,
+) -> Result<WireCommandPreflight, IpcError> {
+    let cid = cmd.command_id;
+    let wire_digest = compute_command_digest_v2(cmd).map_err(|_| {
+        internal_ipc_error(
+            &format!("Digest filaire impossible pour '{}'", cmd.command_type),
+            Some(cid),
+        )
+    })?;
+    let store_ref = Arc::clone(store);
+    let data_root = store.config().data_root.clone();
+    let actor = actor_id.clone();
+    let cmd_cloned = cmd.clone();
+    tokio::task::spawn_blocking(move || {
+        store_ref.read_snapshot(move |conn, _ctx| {
+            preflight_wire_command_conn(
+                conn,
+                &data_root,
+                &actor,
+                &cmd_cloned,
+                wire_digest,
+                check_sidecar,
+            )
+        })
+    })
+    .await
+    .map_err(|_| {
+        internal_ipc_error(
+            &format!("Précontrôle '{}' interrompu", cmd.command_type),
+            Some(cid),
+        )
+    })?
+    .map_err(|e| store_error_to_ipc_error(&e, Some(cid)))
+}
+
+/// Enregistre de façon bloquante le sidecar de digest filaire complet après commit.
+///
+/// Après commit `SQLite` durable, un échec FS du sidecar ne doit ni annuler le reçu
+/// ni empêcher la publication des événements : l'anomalie est journalisée (`tracing::warn!`)
+/// et `preflight_wire_command_conn` bascule sur le contrôle de digest `SQLite` du store.
+pub(super) async fn record_wire_sidecar_blocking(
+    store: &Arc<UnleashStore>,
+    actor_id: &unleash_domain::ActorId,
+    cmd: &CommandEnvelope,
+    wire_digest: Sha256Digest,
+) {
+    let cid = cmd.command_id;
+    let cmd_type = cmd.command_type.clone();
+    let data_root = store.config().data_root.clone();
+    let actor = actor_id.clone();
+    let cmd_cloned = cmd.clone();
+    match tokio::task::spawn_blocking(move || {
+        write_wire_sidecar(&data_root, &actor, &cmd_cloned, wire_digest)
+    })
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            tracing::warn!(
+                command_id = %cid,
+                command_type = %cmd_type,
+                error = %err,
+                "Échec d'écriture du sidecar filaire après commit SQLite ; bascule store préservée"
+            );
+        }
+        Err(join_err) => {
+            tracing::warn!(
+                command_id = %cid,
+                command_type = %cmd_type,
+                error = %join_err,
+                "Tâche d'écriture du sidecar filaire interrompue après commit SQLite"
+            );
+        }
+    }
+}
+
+/// Vérifie qu'une entité rattachée à `entity_project` est visible par la session et `query.project_id`.
+///
+/// Règle non-oracle (`E3`) : lorsque la cible identifiée par UUID appartient à un projet exclu
+/// de `allowed` (ou du filtre `query.project_id`), retourne `NotFoundOrHidden` afin de ne jamais
+/// divulguer l'existence d'une entité hors périmètre.
+pub(super) fn enforce_query_entity_project(
+    query_project: Option<ProjectId>,
+    allowed: Option<&HashSet<ProjectId>>,
+    entity_project: Option<ProjectId>,
+    missing_in_project_msg: &str,
+) -> Result<(), IpcError> {
+    if let Some(allowed_set) = allowed
+        && !entity_project.is_some_and(|pid| allowed_set.contains(&pid))
+    {
+        return Err(not_found_projection(missing_in_project_msg));
+    }
+    if let Some(filter) = query_project
+        && entity_project != Some(filter)
+    {
+        return Err(not_found_projection(missing_in_project_msg));
+    }
+    Ok(())
+}
+
+/// Lit le mode d'isolation effectif dans un snapshot `conn` sans ouvrir une seconde transaction.
+pub(super) fn read_effective_isolation_mode_conn(
+    conn: &Connection,
+    project_id: Option<ProjectId>,
+) -> Result<PolicyIsolationMode, StoreError> {
+    let global_s: Option<String> = conn
+        .query_row(
+            "SELECT isolation_mode FROM security_policies
+             WHERE scope_kind = 'global' AND scope_id = 'global'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let proj_s: Option<String> = if let Some(pid) = project_id {
+        conn.query_row(
+            "SELECT isolation_mode FROM security_policies
+             WHERE scope_kind = 'project' AND scope_id = ?1",
+            [pid.to_string()],
+            |r| r.get(0),
+        )
+        .optional()?
+    } else {
+        None
+    };
+    let parse_mode = |raw: Option<String>| -> Result<Option<PolicyIsolationMode>, StoreError> {
+        match raw.as_deref() {
+            None => Ok(None),
+            Some("standard") => Ok(Some(PolicyIsolationMode::Standard)),
+            Some("strict") => Ok(Some(PolicyIsolationMode::Strict)),
+            Some(other) => Err(StoreError::StorageCorrupt(format!(
+                "isolation_mode SQL invalide : '{other}'"
+            ))),
+        }
+    };
+    match (parse_mode(global_s)?, parse_mode(proj_s)?) {
+        (Some(PolicyIsolationMode::Strict), _) | (_, Some(PolicyIsolationMode::Strict)) => {
+            Ok(PolicyIsolationMode::Strict)
+        }
+        _ => Ok(PolicyIsolationMode::Standard),
+    }
+}
+
+/// Vérifie la visibilité d'une ligne de collection filtrée par `query_project` et `allowed`.
+fn project_row_visible(
+    row_project: Option<ProjectId>,
+    query_project: Option<ProjectId>,
+    allowed: Option<&HashSet<ProjectId>>,
+) -> bool {
+    if let Some(allowed_set) = allowed
+        && !row_project.is_some_and(|pid| allowed_set.contains(&pid))
+    {
+        return false;
+    }
+    if let Some(filter) = query_project
+        && row_project != Some(filter)
+    {
+        return false;
+    }
+    true
+}
+
+/// Parse un [`ProjectId`] optionnel depuis une colonne texte `SQLite`.
+pub(super) fn parse_opt_project_id(raw: Option<&str>) -> Result<Option<ProjectId>, StoreError> {
+    raw.map(str::parse::<ProjectId>)
+        .transpose()
+        .map_err(|e| StoreError::InvariantViolation(format!("project_id SQL invalide : {e}")))
+}
+
+fn deterministic_aggregate_uuid(raw: &str) -> Uuid {
+    if let Ok(uuid) = Uuid::parse_str(raw) {
+        return uuid;
+    }
+    let digest = Sha256Digest::from_bytes(raw.as_bytes());
+    let mut bytes = [0_u8; 16];
+    for (dst, src) in bytes.iter_mut().zip(digest.as_raw_bytes().iter()) {
+        *dst = *src;
+    }
+    Uuid::from_bytes(bytes)
+}
+
+fn timestamp_ms_to_utc(ms: i64) -> chrono::DateTime<chrono::Utc> {
+    chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ms)
+        .unwrap_or(chrono::DateTime::UNIX_EPOCH)
+}
+
+fn row_to_event_envelope(row: &rusqlite::Row<'_>) -> Result<EventEnvelope, StoreError> {
+    let event_id_s: String = row.get(0)?;
+    let stream_s: String = row.get(1)?;
+    let seq_i64: i64 = row.get(2)?;
+    let event_type: String = row.get(3)?;
+    let schema_version: u32 = row.get(4)?;
+    let occ_ms: i64 = row.get(5)?;
+    let rec_ms: i64 = row.get(6)?;
+    let proj_opt: Option<String> = row.get(7)?;
+    let agg_id_s: String = row.get(8)?;
+    let agg_rev_i64: i64 = row.get(9)?;
+    let actor_ref: String = row.get(10)?;
+    let corr_s: String = row.get(11)?;
+    let caus_kind_s: String = row.get(12)?;
+    let caus_id: String = row.get(13)?;
+    let cmd_id_opt: Option<String> = row.get(14)?;
+    let payload_hash_s: String = row.get(15)?;
+    let payload_json_s: String = row.get(16)?;
+    let sens_s: String = row.get(17)?;
+
+    let caus_kind = match caus_kind_s.as_str() {
+        "command" => EventCausationKind::Command,
+        "event" => EventCausationKind::Event,
+        "action" => EventCausationKind::Action,
+        "timer" => EventCausationKind::Timer,
+        _ => EventCausationKind::External,
+    };
+    let sensitivity = match sens_s.as_str() {
+        "public" => Sensitivity::Public,
+        "project" => Sensitivity::Project,
+        "confidential" => Sensitivity::Confidential,
+        "restricted" => Sensitivity::Restricted,
+        other => {
+            return Err(StoreError::InvariantViolation(format!(
+                "sensibilité événement inconnue : '{other}'"
+            )));
+        }
+    };
+    let payload = match serde_json::from_str::<Map<String, Value>>(&payload_json_s) {
+        Ok(map) => map,
+        Err(err) => {
+            return Err(StoreError::StorageCorrupt(format!(
+                "payload_json événement {event_id_s} corrompu : {err}"
+            )));
+        }
+    };
+
+    Ok(EventEnvelope {
+        event_id: event_id_s
+            .parse()
+            .map_err(|_| StoreError::InvariantViolation("event_id UUID invalide".to_owned()))?,
+        stream_id: stream_s.parse()?,
+        sequence: Sequence::new(u64::try_from(seq_i64).unwrap_or(0)),
+        event_type,
+        schema_version,
+        occurred_at: timestamp_ms_to_utc(occ_ms),
+        recorded_at: timestamp_ms_to_utc(rec_ms),
+        project_id: parse_opt_project_id(proj_opt.as_deref())?,
+        aggregate_id: deterministic_aggregate_uuid(&agg_id_s),
+        aggregate_revision: Revision::new(u64::try_from(agg_rev_i64).unwrap_or(1).max(1)),
+        actor_ref,
+        correlation_id: deterministic_aggregate_uuid(&corr_s),
+        causation: EventCausation {
+            kind: caus_kind,
+            id: caus_id,
+        },
+        command_id: cmd_id_opt.as_deref().map(str::parse).transpose()?,
+        payload_hash: payload_hash_s.parse()?,
+        payload,
+        sensitivity,
+    })
+}
+
+fn session_capability_names(session: &AuthenticatedSession) -> Vec<String> {
+    let mut labels = Vec::with_capacity(session.capabilities.len());
+    for cap in &session.capabilities {
+        let name = match cap {
+            Capability::Administer => "administer",
+            Capability::QueryDaemonDiagnostic => "query_daemon_diagnostic",
+            Capability::QueryState => "query_state",
+            Capability::ManageProjects => "manage_projects",
+            Capability::ManageMissions => "manage_missions",
+            Capability::StopDaemon => "stop_daemon",
+            Capability::WorkerReport => "worker_report",
+        };
+        labels.push(String::from(name));
+    }
+    labels.sort();
+    labels
+}
+
+fn to_dto_isolation_mode(mode: unleash_store::PolicyIsolationMode) -> IsolationMode {
+    match mode {
+        unleash_store::PolicyIsolationMode::Strict => IsolationMode::Strict,
+        unleash_store::PolicyIsolationMode::Standard => IsolationMode::Standard,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. GetClientCapabilities
+// ---------------------------------------------------------------------------
+
+async fn query_client_capabilities(
+    state: &Arc<DaemonRuntimeState>,
+    session: &AuthenticatedSession,
+    query: &QueryEnvelope,
+) -> Result<QueryResponse, IpcError> {
+    let input: GetClientCapabilitiesQuery = decode_query_payload(query)?;
+    let target_project = resolve_capabilities_scope(
+        input.scope_kind,
+        input.scope_id.as_deref(),
+        query.project_id,
+        session.allowed_projects.as_ref(),
+    )?;
+
+    let store = Arc::clone(&state.store);
+    let (isolation_mode, schema_ver, cursor) = tokio::task::spawn_blocking(move || {
+        let proj = read_snapshot_projection(&store, |conn| {
+            let daemon = read_daemon_row_conn(conn)?;
+            let iso = read_effective_isolation_mode_conn(conn, target_project)?;
+            Ok((iso, daemon.schema_version))
+        })?;
+        Ok::<_, StoreError>((proj.value.0, proj.value.1, proj.cursor))
+    })
+    .await
+    .map_err(|_| internal_ipc_error("Tâche GetClientCapabilities interrompue", None))?
+    .map_err(|e| store_error_to_ipc_error(&e, None))?;
+
+    let mut schema_versions = BTreeMap::new();
+    schema_versions.insert(String::from("ipc"), String::from("unleash.ipc.v2"));
+    schema_versions.insert(String::from("events"), String::from("1"));
+    schema_versions.insert(String::from("sqlite"), format!("v{schema_ver}"));
+    schema_versions.insert(String::from("workflow_dsl"), String::from("v1.2"));
+
+    let response = GetClientCapabilitiesResponse {
+        protocol_version: String::from("unleash.ipc.v2"),
+        catalog_revision: String::from("R7"),
+        supported_operations: OperationName::all_operations().to_vec(),
+        schema_versions,
+        domains: vec![
+            String::from("core_admin"),
+            String::from("missions_conv"),
+            String::from("workflows_auto"),
+            String::from("skills_reports"),
+            String::from("connectors"),
+            String::from("security_recovery"),
+        ],
+        run_source_variants: vec![
+            String::from("workflow_version"),
+            String::from("automation_version"),
+        ],
+        workflow_profiles: vec![
+            String::from("v1"),
+            String::from("v1.1"),
+            String::from("v1.2"),
+        ],
+        automation_modes: vec![String::from("replay"), String::from("supervised")],
+        max_frame_bytes: u32::try_from(MAX_FRAME_BYTES).unwrap_or(u32::MAX),
+        max_page_size: MAX_PAGE_SIZE,
+        effective_isolation_mode: to_dto_isolation_mode(isolation_mode),
+        granted_capabilities: session_capability_names(session),
+    };
+    query_projection_response(
+        query.request_id,
+        unleash_store::SnapshotProjection {
+            value: response,
+            cursor,
+        },
+    )
+}
+
+fn resolve_capabilities_scope(
+    scope_kind: Option<ScopeKind>,
+    scope_id: Option<&str>,
+    query_project: Option<ProjectId>,
+    allowed: Option<&HashSet<ProjectId>>,
+) -> Result<Option<ProjectId>, IpcError> {
+    match scope_kind {
+        None => {
+            if scope_id.is_some() {
+                return Err(invalid_projection());
+            }
+            if allowed.is_some() && query_project.is_none() {
+                // Une session restreinte sans project_id explicite n'accède pas à la politique globale
+                // mais peut tout de même inspecter son jeu de capacités pour un projet autorisé si unique.
+                if let Some(pid) =
+                    allowed.and_then(|s| (s.len() == 1).then(|| s.iter().next().copied()).flatten())
+                {
+                    return Ok(Some(pid));
+                }
+                return Err(access_denied_projection());
+            }
+            Ok(query_project)
+        }
+        Some(ScopeKind::Global) => {
+            if scope_id.is_some_and(|s| s != "global") || query_project.is_some() {
+                return Err(invalid_projection());
+            }
+            if allowed.is_some() {
+                return Err(access_denied_projection());
+            }
+            Ok(None)
+        }
+        Some(ScopeKind::User) => {
+            if scope_id.is_some_and(|s| s != "default") || query_project.is_some() {
+                return Err(invalid_projection());
+            }
+            if allowed.is_some() {
+                return Err(access_denied_projection());
+            }
+            Ok(None)
+        }
+        Some(ScopeKind::Project) => {
+            let parsed = match scope_id {
+                Some(raw) => Some(raw.parse::<ProjectId>().map_err(|_| invalid_projection())?),
+                None => query_project,
+            };
+            let Some(pid) = parsed else {
+                return Err(invalid_projection());
+            };
+            if query_project.is_some_and(|q| q != pid) {
+                return Err(invalid_projection());
+            }
+            if let Some(allowed_set) = allowed
+                && !allowed_set.contains(&pid)
+            {
+                return Err(access_denied_projection());
+            }
+            Ok(Some(pid))
+        }
+        Some(_) => Err(invalid_projection()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. GetOverview
+// ---------------------------------------------------------------------------
+
+async fn query_overview(
+    state: &Arc<DaemonRuntimeState>,
+    session: &AuthenticatedSession,
+    query: &QueryEnvelope,
+) -> Result<QueryResponse, IpcError> {
+    let input: GetOverviewQuery = decode_query_payload(query)?;
+    let (offset, limit) = parse_page_params(
+        input.page_size,
+        input.opaque_cursor.as_deref(),
+        DEFAULT_PAGE_SIZE,
+    )?;
+    let store = Arc::clone(&state.store);
+    let proj_filter = query.project_id;
+    let allowed = session.allowed_projects.clone();
+
+    let policy_proj = proj_filter.or_else(|| {
+        allowed
+            .as_ref()
+            .and_then(|s| (s.len() == 1).then(|| s.iter().next().copied()).flatten())
+    });
+
+    let snapshot = tokio::task::spawn_blocking(move || {
+        read_snapshot_projection(&store, move |conn| {
+            let effective_isolation = read_effective_isolation_mode_conn(conn, policy_proj)?;
+            read_overview_projection_conn(
+                conn,
+                proj_filter,
+                allowed.as_ref(),
+                effective_isolation,
+                offset,
+                limit,
+            )
+        })
+    })
+    .await
+    .map_err(|_| internal_ipc_error("Tâche GetOverview interrompue", None))?
+    .map_err(|e| store_error_to_ipc_error(&e, None))?;
+
+    query_projection_response(query.request_id, snapshot)
+}
+
+fn read_overview_projection_conn(
+    conn: &Connection,
+    proj_filter: Option<ProjectId>,
+    allowed: Option<&HashSet<ProjectId>>,
+    effective_isolation: PolicyIsolationMode,
+    offset: usize,
+    limit: usize,
+) -> Result<GetOverviewResponse, StoreError> {
+    let daemon = read_daemon_row_conn(conn)?;
+
+    let projects_count = count_scoped_projects(conn, proj_filter, allowed)?;
+    let active_goals_count = count_scoped_goals(conn, proj_filter, allowed)?;
+    let active_missions_count = count_scoped_missions(conn, proj_filter, allowed)?;
+    let active_runs_count = count_scoped_runs(conn, proj_filter, allowed)?;
+    let (active_slots, configured_limit, hard_max_limit) = read_pool_capacity_overview(conn)?;
+    let tasks = read_overview_tasks_conn(conn, proj_filter, allowed)?;
+    let alerts = read_overview_alerts_conn(conn, proj_filter, allowed)?;
+    let (guided_setup_drafts, next_cursor) =
+        read_overview_drafts_conn(conn, proj_filter, allowed, offset, limit)?;
+
+    Ok(GetOverviewResponse {
+        mode: daemon.mode,
+        effective_isolation_mode: to_dto_isolation_mode(effective_isolation),
+        projects_count,
+        active_goals_count,
+        active_missions_count,
+        active_runs_count,
+        active_slots,
+        configured_limit,
+        hard_max_limit,
+        tasks,
+        alerts,
+        guided_setup_drafts,
+        next_cursor,
+    })
+}
+
+fn count_scoped_projects(
+    conn: &Connection,
+    proj_filter: Option<ProjectId>,
+    allowed: Option<&HashSet<ProjectId>>,
+) -> Result<u64, StoreError> {
+    let mut stmt = conn.prepare("SELECT project_id FROM projects")?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+    let mut count = 0_u64;
+    for item in rows {
+        let pid = item?.parse::<ProjectId>()?;
+        if project_row_visible(Some(pid), proj_filter, allowed) {
+            count = count.saturating_add(1);
+        }
+    }
+    Ok(count)
+}
+
+fn count_scoped_goals(
+    conn: &Connection,
+    proj_filter: Option<ProjectId>,
+    allowed: Option<&HashSet<ProjectId>>,
+) -> Result<u64, StoreError> {
+    let mut stmt = conn.prepare("SELECT project_id FROM goals WHERE state = 'active'")?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+    let mut count = 0_u64;
+    for item in rows {
+        let pid = item?.parse::<ProjectId>()?;
+        if project_row_visible(Some(pid), proj_filter, allowed) {
+            count = count.saturating_add(1);
+        }
+    }
+    Ok(count)
+}
+
+fn count_scoped_missions(
+    conn: &Connection,
+    proj_filter: Option<ProjectId>,
+    allowed: Option<&HashSet<ProjectId>>,
+) -> Result<u64, StoreError> {
+    let mut stmt = conn.prepare("SELECT project_id FROM missions WHERE state = 'active'")?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+    let mut count = 0_u64;
+    for item in rows {
+        let pid = item?.parse::<ProjectId>()?;
+        if project_row_visible(Some(pid), proj_filter, allowed) {
+            count = count.saturating_add(1);
+        }
+    }
+    Ok(count)
+}
+
+fn count_scoped_runs(
+    conn: &Connection,
+    proj_filter: Option<ProjectId>,
+    allowed: Option<&HashSet<ProjectId>>,
+) -> Result<u64, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT m.project_id
+         FROM workflow_runs r
+         JOIN missions m ON m.mission_id = r.mission_id
+         WHERE r.state IN ('prepared', 'running', 'paused', 'blocked', 'cancelling')",
+    )?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+    let mut count = 0_u64;
+    for item in rows {
+        let pid = item?.parse::<ProjectId>()?;
+        if project_row_visible(Some(pid), proj_filter, allowed) {
+            count = count.saturating_add(1);
+        }
+    }
+    Ok(count)
+}
+
+fn read_pool_capacity_overview(conn: &Connection) -> Result<(u32, u32, u32), StoreError> {
+    let row: Option<(String, i64, i64)> = conn
+        .query_row(
+            "SELECT pool_id, effective_limit, hard_limit
+             FROM capacity_pools
+             WHERE pool_kind = 'execution'
+             LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((pool_id, effective, hard)) = row else {
+        return Ok((0, 5, 50));
+    };
+    let held: i64 = conn.query_row(
+        "SELECT COALESCE(SUM(amount), 0)
+         FROM capacity_reservations
+         WHERE pool_id = ?1 AND state IN ('held', 'reconciling')",
+        [pool_id],
+        |r| r.get(0),
+    )?;
+    Ok((
+        u32::try_from(held).unwrap_or(0),
+        u32::try_from(effective).unwrap_or(5),
+        u32::try_from(hard).unwrap_or(50),
+    ))
+}
+
+fn read_overview_tasks_conn(
+    conn: &Connection,
+    proj_filter: Option<ProjectId>,
+    allowed: Option<&HashSet<ProjectId>>,
+) -> Result<Vec<OverviewTaskSummary>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT t.task_id, t.contract_version_id, t.scope_id, t.state, t.mission_id, m.project_id
+         FROM tasks t
+         JOIN missions m ON m.mission_id = t.mission_id
+         ORDER BY t.rowid DESC",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
+            r.get::<_, String>(5)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for item in rows {
+        let (task_id, contract, scope_id, state, mission_id, proj_s) = item?;
+        let pid = proj_s.parse::<ProjectId>()?;
+        if !project_row_visible(Some(pid), proj_filter, allowed) {
+            continue;
+        }
+        out.push(OverviewTaskSummary {
+            task_id,
+            title: format!("{contract} ({scope_id})"),
+            state,
+            mission_id: Some(mission_id),
+        });
+        if out.len() >= 50 {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+fn read_overview_alerts_conn(
+    conn: &Connection,
+    proj_filter: Option<ProjectId>,
+    allowed: Option<&HashSet<ProjectId>>,
+) -> Result<Vec<OverviewAlertSummary>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT alert_id, severity, title, summary, blocking, project_id
+         FROM alerts
+         WHERE state = 'active'
+         ORDER BY blocking DESC, created_at_ms DESC, alert_id ASC",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, i64>(4)?,
+            r.get::<_, Option<String>>(5)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for item in rows {
+        let (alert_id, severity, title, message, blocking_i64, proj_opt) = item?;
+        let pid = parse_opt_project_id(proj_opt.as_deref())?;
+        if !project_row_visible(pid, proj_filter, allowed) {
+            continue;
+        }
+        out.push(OverviewAlertSummary {
+            alert_id,
+            severity,
+            title,
+            message,
+            blocking: blocking_i64 != 0,
+        });
+        if out.len() >= 50 {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+fn read_overview_drafts_conn(
+    conn: &Connection,
+    proj_filter: Option<ProjectId>,
+    allowed: Option<&HashSet<ProjectId>>,
+    offset: usize,
+    limit: usize,
+) -> Result<(Vec<GuidedSetupDraftOverviewItem>, Option<String>), StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT draft_id, name, project_id, template_version_id, state, revision, saved_at_ms
+         FROM guided_setup_drafts
+         ORDER BY saved_at_ms DESC, draft_id ASC",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, Option<String>>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
+            r.get::<_, i64>(5)?,
+            r.get::<_, i64>(6)?,
+        ))
+    })?;
+    let mut filtered = Vec::new();
+    for item in rows {
+        let (draft_id, name, proj_opt, template_version_id, state, rev_i64, saved_at_ms) = item?;
+        let pid = parse_opt_project_id(proj_opt.as_deref())?;
+        if !project_row_visible(pid, proj_filter, allowed) {
+            continue;
+        }
+        filtered.push(GuidedSetupDraftOverviewItem {
+            draft_id,
+            name,
+            project_id: pid,
+            template_version_id,
+            state,
+            revision: u64::try_from(rev_i64).unwrap_or(0),
+            saved_at_ms,
+        });
+    }
+    let slice: Vec<GuidedSetupDraftOverviewItem> = filtered
+        .into_iter()
+        .skip(offset)
+        .take(limit.saturating_add(1))
+        .collect();
+    Ok(finalize_page(slice, offset, limit))
+}
+
+// ---------------------------------------------------------------------------
+// 3. GetActivitySnapshot
+// ---------------------------------------------------------------------------
+
+async fn query_activity_snapshot(
+    state: &Arc<DaemonRuntimeState>,
+    session: &AuthenticatedSession,
+    query: &QueryEnvelope,
+) -> Result<QueryResponse, IpcError> {
+    let input: GetActivitySnapshotQuery = decode_query_payload(query)?;
+    let limit = input.limit.unwrap_or(DEFAULT_PAGE_SIZE);
+    if limit == 0 || limit > MAX_PAGE_SIZE {
+        return Err(invalid_projection());
+    }
+    let store = Arc::clone(&state.store);
+    let proj_filter = query.project_id;
+    let allowed = session.allowed_projects.clone();
+
+    let snapshot = tokio::task::spawn_blocking(move || {
+        read_snapshot_projection_ipc(&store, move |conn| {
+            read_activity_snapshot_conn(conn, &input, proj_filter, allowed.as_ref(), limit as usize)
+        })
+    })
+    .await
+    .map_err(|_| internal_ipc_error("Tâche GetActivitySnapshot interrompue", None))?;
+
+    query_projection_response(query.request_id, unwrap_snapshot_ipc(snapshot)?)
+}
+
+fn validate_activity_scope_conn(
+    conn: &Connection,
+    input: &GetActivitySnapshotQuery,
+    proj_filter: Option<ProjectId>,
+    allowed: Option<&HashSet<ProjectId>>,
+) -> Result<Result<(), IpcError>, StoreError> {
+    if let Some(mid) = input.mission_id {
+        let mission_proj: Option<String> = conn
+            .query_row(
+                "SELECT project_id FROM missions WHERE mission_id = ?1",
+                [mid.to_string()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(p_s) = mission_proj {
+            let pid = parse_opt_project_id(Some(&p_s))?;
+            if let Err(ipc) = enforce_query_entity_project(
+                proj_filter,
+                allowed,
+                pid,
+                "Mission introuvable dans ce projet",
+            ) {
+                return Ok(Err(ipc));
+            }
+        }
+    }
+
+    if let Some(rid) = input.run_id {
+        let run_meta: Option<(String, String)> = conn
+            .query_row(
+                "SELECT m.project_id, r.mission_id
+                 FROM workflow_runs r
+                 JOIN missions m ON m.mission_id = r.mission_id
+                 WHERE r.run_id = ?1",
+                [rid.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((p_s, run_mission_s)) = run_meta {
+            let pid = parse_opt_project_id(Some(&p_s))?;
+            if let Err(ipc) = enforce_query_entity_project(
+                proj_filter,
+                allowed,
+                pid,
+                "Run introuvable dans ce projet",
+            ) {
+                return Ok(Err(ipc));
+            }
+            if let Some(expected_mid) = input.mission_id
+                && expected_mid.to_string() != run_mission_s
+            {
+                return Ok(Err(not_found_projection(
+                    "Run absent de la mission demandée",
+                )));
+            }
+        }
+    }
+    Ok(Ok(()))
+}
+
+fn count_active_runs_and_terminals_conn(
+    conn: &Connection,
+    mission_str: Option<&str>,
+    run_str: Option<&str>,
+    proj_filter: Option<ProjectId>,
+    allowed: Option<&HashSet<ProjectId>>,
+) -> Result<(u64, u64), StoreError> {
+    let mut active_runs = 0_u64;
+    let mut run_stmt = conn.prepare(
+        "SELECT m.project_id, r.mission_id, r.run_id
+         FROM workflow_runs r
+         JOIN missions m ON m.mission_id = r.mission_id
+         WHERE r.state IN ('prepared', 'running', 'paused', 'blocked', 'cancelling')",
+    )?;
+    let run_rows = run_stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+        ))
+    })?;
+    for item in run_rows {
+        let (p_s, m_s, r_s) = item?;
+        let pid = p_s.parse::<ProjectId>()?;
+        if !project_row_visible(Some(pid), proj_filter, allowed) {
+            continue;
+        }
+        if mission_str.is_some_and(|m| m != m_s) || run_str.is_some_and(|r| r != r_s) {
+            continue;
+        }
+        active_runs = active_runs.saturating_add(1);
+    }
+
+    let mut active_terminals = 0_u64;
+    let mut term_stmt = conn.prepare(
+        "SELECT m.project_id, t.mission_id
+         FROM terminal_sessions t
+         JOIN missions m ON m.mission_id = t.mission_id
+         WHERE t.state IN ('preparing', 'ready', 'busy', 'detached', 'stopping')",
+    )?;
+    let term_rows =
+        term_stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    for item in term_rows {
+        let (p_s, m_s) = item?;
+        let pid = p_s.parse::<ProjectId>()?;
+        if !project_row_visible(Some(pid), proj_filter, allowed) {
+            continue;
+        }
+        if mission_str.is_some_and(|m| m != m_s) {
+            continue;
+        }
+        active_terminals = active_terminals.saturating_add(1);
+    }
+    Ok((active_runs, active_terminals))
+}
+
+fn count_unknown_outcome_actions_conn(
+    conn: &Connection,
+    mission_str: Option<&str>,
+    run_str: Option<&str>,
+    proj_filter: Option<ProjectId>,
+    allowed: Option<&HashSet<ProjectId>>,
+) -> Result<u64, StoreError> {
+    let mut unknown = 0_u64;
+    let mut stmt = conn.prepare(
+        "SELECT COALESCE(a.project_id, m.project_id), a.run_id, r.mission_id
+         FROM actions a
+         LEFT JOIN workflow_runs r ON r.run_id = a.run_id
+         LEFT JOIN missions m ON m.mission_id = r.mission_id
+         WHERE a.state = 'outcome_unknown'",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, Option<String>>(0)?,
+            r.get::<_, Option<String>>(1)?,
+            r.get::<_, Option<String>>(2)?,
+        ))
+    })?;
+    for item in rows {
+        let (p_opt, r_opt, m_opt) = item?;
+        let pid = parse_opt_project_id(p_opt.as_deref())?;
+        if !project_row_visible(pid, proj_filter, allowed) {
+            continue;
+        }
+        if run_str.is_some_and(|expected| r_opt.as_deref() != Some(expected)) {
+            continue;
+        }
+        if mission_str.is_some_and(|expected| m_opt.as_deref() != Some(expected)) {
+            continue;
+        }
+        unknown = unknown.saturating_add(1);
+    }
+    Ok(unknown)
+}
+
+fn read_recent_activity_events_conn(
+    conn: &Connection,
+    stream_id: StreamId,
+    mission_str: Option<&str>,
+    run_str: Option<&str>,
+    proj_filter: Option<ProjectId>,
+    allowed: Option<&HashSet<ProjectId>>,
+    limit: usize,
+) -> Result<Vec<EventEnvelope>, StoreError> {
+    let mut recent_events = Vec::new();
+    let mut stmt = conn.prepare(
+        "SELECT event_id, stream_id, sequence, event_type, schema_version, occurred_at_ms,
+                recorded_at_ms, project_id, aggregate_id, aggregate_revision, actor_ref,
+                correlation_id, causation_kind, causation_id, command_id, payload_hash,
+                payload_json, sensitivity
+         FROM events
+         WHERE stream_id = ?1
+         ORDER BY sequence DESC",
+    )?;
+    let mut rows = stmt.query([stream_id.to_string()])?;
+    while let Some(row) = rows.next()? {
+        let ev = row_to_event_envelope(row)?;
+        if !project_row_visible(ev.project_id, proj_filter, allowed) {
+            continue;
+        }
+        if let Some(mid_s) = mission_str {
+            let matches_mission = ev.aggregate_id.to_string() == mid_s
+                || ev.payload.get("mission_id").and_then(Value::as_str) == Some(mid_s);
+            if !matches_mission {
+                continue;
+            }
+        }
+        if let Some(rid_s) = run_str {
+            let matches_run = ev.aggregate_id.to_string() == rid_s
+                || ev.payload.get("run_id").and_then(Value::as_str) == Some(rid_s);
+            if !matches_run {
+                continue;
+            }
+        }
+        recent_events.push(ev);
+        if recent_events.len() >= limit {
+            break;
+        }
+    }
+    recent_events.reverse();
+    Ok(recent_events)
+}
+
+fn read_activity_snapshot_conn(
+    conn: &Connection,
+    input: &GetActivitySnapshotQuery,
+    proj_filter: Option<ProjectId>,
+    allowed: Option<&HashSet<ProjectId>>,
+    limit: usize,
+) -> Result<Result<GetActivitySnapshotResponse, IpcError>, StoreError> {
+    let daemon = read_daemon_row_conn(conn)?;
+    let watermark = read_watermark_conn(conn, daemon.stream_id)?;
+    if let Err(ipc) = validate_activity_scope_conn(conn, input, proj_filter, allowed)? {
+        return Ok(Err(ipc));
+    }
+
+    let mission_str = input.mission_id.map(|id| id.to_string());
+    let run_str = input.run_id.map(|id| id.to_string());
+    let (active_runs, active_terminals) = count_active_runs_and_terminals_conn(
+        conn,
+        mission_str.as_deref(),
+        run_str.as_deref(),
+        proj_filter,
+        allowed,
+    )?;
+    let unknown_outcome_actions = count_unknown_outcome_actions_conn(
+        conn,
+        mission_str.as_deref(),
+        run_str.as_deref(),
+        proj_filter,
+        allowed,
+    )?;
+    let recent_events = read_recent_activity_events_conn(
+        conn,
+        daemon.stream_id,
+        mission_str.as_deref(),
+        run_str.as_deref(),
+        proj_filter,
+        allowed,
+        limit,
+    )?;
+
+    Ok(Ok(GetActivitySnapshotResponse {
+        stream_id: daemon.stream_id,
+        sequence: watermark.sequence,
+        active_runs,
+        active_terminals,
+        unknown_outcome_actions,
+        recent_events,
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// 4. ListAlerts
+// ---------------------------------------------------------------------------
+
+async fn query_list_alerts(
+    state: &Arc<DaemonRuntimeState>,
+    session: &AuthenticatedSession,
+    query: &QueryEnvelope,
+) -> Result<QueryResponse, IpcError> {
+    let input: ListAlertsQuery = decode_query_payload(query)?;
+    if let Some(ref st) = input.state
+        && !matches!(
+            st.as_str(),
+            "active" | "acknowledged" | "resolved" | "superseded"
+        )
+    {
+        return Err(invalid_projection());
+    }
+    if let Some(ref sev) = input.severity
+        && !matches!(sev.as_str(), "info" | "warning" | "error" | "blocking")
+    {
+        return Err(invalid_projection());
+    }
+    let (offset, limit) = parse_page_params(
+        input.page_size,
+        input.opaque_cursor.as_deref(),
+        DEFAULT_PAGE_SIZE,
+    )?;
+    let store = Arc::clone(&state.store);
+    let proj_filter = query.project_id;
+    let allowed = session.allowed_projects.clone();
+
+    let snapshot = tokio::task::spawn_blocking(move || {
+        read_snapshot_projection(&store, move |conn| {
+            read_alerts_page_conn(conn, &input, proj_filter, allowed.as_ref(), offset, limit)
+        })
+    })
+    .await
+    .map_err(|_| internal_ipc_error("Tâche ListAlerts interrompue", None))?
+    .map_err(|e| store_error_to_ipc_error(&e, None))?;
+
+    query_projection_response(query.request_id, snapshot)
+}
+
+fn read_alerts_page_conn(
+    conn: &Connection,
+    input: &ListAlertsQuery,
+    proj_filter: Option<ProjectId>,
+    allowed: Option<&HashSet<ProjectId>>,
+    offset: usize,
+    limit: usize,
+) -> Result<ListAlertsResponse, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT alert_id, kind, severity, state, blocking, project_id, subject_kind, subject_id,
+                title, summary, reason_code, evidence_ref, allowed_operations_json, revision,
+                created_at_ms, updated_at_ms, resolved_at_ms
+         FROM alerts
+         WHERE (?1 IS NULL OR state = ?1)
+           AND (?2 IS NULL OR severity = ?2)
+           AND (?3 = 0 OR blocking = 1)
+         ORDER BY blocking DESC, created_at_ms DESC, alert_id ASC",
+    )?;
+    let blocking_flag = i64::from(input.blocking_only == Some(true));
+    let mut rows = stmt.query(rusqlite::params![
+        input.state,
+        input.severity,
+        blocking_flag
+    ])?;
+    let mut filtered = Vec::new();
+    while let Some(r) = rows.next()? {
+        let proj_opt: Option<String> = r.get(5)?;
+        let project_id = parse_opt_project_id(proj_opt.as_deref())?;
+        if !project_row_visible(project_id, proj_filter, allowed) {
+            continue;
+        }
+        let ops_json: String = r.get(12)?;
+        let allowed_operations: Vec<String> = serde_json::from_str(&ops_json).map_err(|e| {
+            StoreError::StorageCorrupt(format!("allowed_operations_json alerte corrompu : {e}"))
+        })?;
+        filtered.push(AlertProjection {
+            alert_id: r.get(0)?,
+            kind: r.get(1)?,
+            severity: r.get(2)?,
+            state: r.get(3)?,
+            blocking: r.get::<_, i64>(4)? != 0,
+            project_id,
+            subject_kind: r.get(6)?,
+            subject_id: r.get(7)?,
+            title: r.get(8)?,
+            message: r.get(9)?,
+            reason_code: r.get(10)?,
+            evidence_ref: r.get(11)?,
+            allowed_operations,
+            revision: u64::try_from(r.get::<_, i64>(13)?).unwrap_or(0),
+            created_at_ms: r.get(14)?,
+            updated_at_ms: r.get(15)?,
+            resolved_at_ms: r.get(16)?,
+        });
+    }
+    let slice: Vec<AlertProjection> = filtered
+        .into_iter()
+        .skip(offset)
+        .take(limit.saturating_add(1))
+        .collect();
+    let (items, next_cursor) = finalize_page(slice, offset, limit);
+    Ok(ListAlertsResponse { items, next_cursor })
+}
+
+// ---------------------------------------------------------------------------
+// 5. GetOperation
+// ---------------------------------------------------------------------------
+
+async fn query_get_operation(
+    state: &Arc<DaemonRuntimeState>,
+    session: &AuthenticatedSession,
+    query: &QueryEnvelope,
+) -> Result<QueryResponse, IpcError> {
+    let input: GetOperationQuery = decode_query_payload(query)?;
+    if input.operation_id.as_uuid().is_nil() {
+        return Err(invalid_projection());
+    }
+    let store = Arc::clone(&state.store);
+    let proj_filter = query.project_id;
+    let allowed = session.allowed_projects.clone();
+    let op_id = input.operation_id;
+
+    let snapshot = tokio::task::spawn_blocking(move || {
+        read_snapshot_projection_ipc(&store, move |conn| {
+            read_operation_projection_conn(conn, op_id, proj_filter, allowed.as_ref())
+        })
+    })
+    .await
+    .map_err(|_| internal_ipc_error("Tâche GetOperation interrompue", None))?;
+
+    query_projection_response(query.request_id, unwrap_snapshot_ipc(snapshot)?)
+}
+
+type OperationReceiptRow = (
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+    i64,
+    Option<String>,
+);
+
+fn find_operation_receipt_conn(
+    conn: &Connection,
+    op_str: &str,
+) -> Result<Option<OperationReceiptRow>, StoreError> {
+    let direct: Option<OperationReceiptRow> = conn
+        .query_row(
+            "SELECT receipt_id, command_type, aggregate_id, state, response_json, committed_at_ms,
+                    (SELECT project_id FROM events WHERE causation_receipt_id = command_receipts.receipt_id LIMIT 1)
+             FROM command_receipts
+             WHERE (response_state = 'full' AND json_valid(response_json) AND json_extract(response_json, '$.operation_id') = ?1)
+             LIMIT 1",
+            [op_str],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+        )
+        .optional()?;
+    if direct.is_some() {
+        return Ok(direct);
+    }
+    conn.query_row(
+        "SELECT c.receipt_id, c.command_type, c.aggregate_id, c.state, c.response_json, c.committed_at_ms, e.project_id
+         FROM events e
+         JOIN command_receipts c ON c.receipt_id = e.causation_receipt_id
+         WHERE e.payload_state = 'full' AND json_valid(e.payload_json)
+           AND json_extract(e.payload_json, '$.operation_id') = ?1
+         ORDER BY e.sequence DESC
+         LIMIT 1",
+        [op_str],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+    )
+    .optional()
+    .map_err(StoreError::from_rusqlite)
+}
+
+fn read_operation_from_deletion_conn(
+    conn: &Connection,
+    operation_id: OperationId,
+    op_str: &str,
+    proj_filter: Option<ProjectId>,
+    allowed: Option<&HashSet<ProjectId>>,
+) -> Result<Result<GetOperationResponse, IpcError>, StoreError> {
+    type DeletionRow = (
+        String,
+        String,
+        String,
+        Option<String>,
+        i64,
+        Option<i64>,
+        Option<String>,
+    );
+    let del_row: Option<DeletionRow> = conn
+        .query_row(
+            "SELECT d.object_hash, d.state, d.reason, d.decision_receipt_id, d.created_at_ms,
+                    d.completed_at_ms, o.project_id
+             FROM object_deletions d
+             LEFT JOIN object_records o ON o.object_hash = d.object_hash AND o.delete_operation_id = d.delete_operation_id
+             WHERE d.delete_operation_id = ?1
+             LIMIT 1",
+            [op_str],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+        )
+        .optional()?;
+
+    let Some((
+        object_hash,
+        del_state,
+        reason,
+        dec_rcpt_s,
+        created_at_ms,
+        completed_at_ms,
+        proj_opt,
+    )) = del_row
+    else {
+        return Ok(Err(not_found_projection(
+            "Opération introuvable ou masquée",
+        )));
+    };
+    let project_id = parse_opt_project_id(proj_opt.as_deref())?;
+    if let Err(ipc) = enforce_query_entity_project(
+        proj_filter,
+        allowed,
+        project_id,
+        "Opération introuvable dans ce projet",
+    ) {
+        return Ok(Err(ipc));
+    }
+
+    let mapped_state = match del_state.as_str() {
+        "prepared" => "queued",
+        "unlinked" => "running",
+        "completed" => "completed",
+        "aborted" => "cancelled",
+        _ => "outcome_unknown",
+    };
+    let command_receipt_id = dec_rcpt_s
+        .as_deref()
+        .map(str::parse::<ReceiptId>)
+        .transpose()?;
+    Ok(Ok(GetOperationResponse {
+        operation_id,
+        operation_kind: String::from("object_deletion"),
+        state: String::from(mapped_state),
+        project_id,
+        command_receipt_id,
+        progress_percent: Some(if mapped_state == "completed" { 100 } else { 50 }),
+        result_ref: Some(format!("object:{object_hash}")),
+        error_code: None,
+        reason: Some(reason),
+        revision: 1,
+        created_at_ms,
+        updated_at_ms: completed_at_ms.unwrap_or(created_at_ms),
+    }))
+}
+
+fn read_operation_projection_conn(
+    conn: &Connection,
+    operation_id: OperationId,
+    proj_filter: Option<ProjectId>,
+    allowed: Option<&HashSet<ProjectId>>,
+) -> Result<Result<GetOperationResponse, IpcError>, StoreError> {
+    let op_str = operation_id.to_string();
+    if let Some((
+        receipt_id_s,
+        command_type,
+        aggregate_id,
+        rcpt_state,
+        resp_json,
+        committed_ms,
+        ev_proj,
+    )) = find_operation_receipt_conn(conn, &op_str)?
+    {
+        let parsed_receipt: Option<CommandReceipt> = resp_json
+            .as_deref()
+            .map(|raw| {
+                serde_json::from_str::<CommandReceipt>(raw).map_err(|e| {
+                    StoreError::StorageCorrupt(format!(
+                        "response_json reçu '{receipt_id_s}' corrompu : {e}"
+                    ))
+                })
+            })
+            .transpose()?;
+        let project_id = parse_opt_project_id(ev_proj.as_deref())?;
+        if let Err(ipc) = enforce_query_entity_project(
+            proj_filter,
+            allowed,
+            project_id,
+            "Opération introuvable dans ce projet",
+        ) {
+            return Ok(Err(ipc));
+        }
+        let receipt_id = receipt_id_s.parse::<ReceiptId>()?;
+        let (state, progress_percent, error_code, reason) =
+            derive_operation_state_from_receipt(conn, &command_type, &aggregate_id, &rcpt_state)?;
+        let updated_ms: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(recorded_at_ms), ?1) FROM events WHERE causation_receipt_id = ?2",
+            rusqlite::params![committed_ms, receipt_id_s],
+            |r| r.get(0),
+        )?;
+        let revision = parsed_receipt
+            .as_ref()
+            .map_or(1, |r| r.new_revision.as_u64());
+        return Ok(Ok(GetOperationResponse {
+            operation_id,
+            operation_kind: command_type,
+            state,
+            project_id,
+            command_receipt_id: Some(receipt_id),
+            progress_percent,
+            result_ref: parsed_receipt.and_then(|r| r.result_ref),
+            error_code,
+            reason,
+            revision,
+            created_at_ms: committed_ms,
+            updated_at_ms: updated_ms,
+        }));
+    }
+
+    read_operation_from_deletion_conn(conn, operation_id, &op_str, proj_filter, allowed)
+}
+
+fn derive_operation_state_from_receipt(
+    conn: &Connection,
+    command_type: &str,
+    aggregate_id: &str,
+    receipt_state: &str,
+) -> Result<(String, Option<u8>, Option<String>, Option<String>), StoreError> {
+    if command_type == "StopDaemon" {
+        let daemon = read_daemon_row_conn(conn)?;
+        let (st, pct) = match daemon.mode {
+            DaemonMode::Draining => ("running", Some(50)),
+            DaemonMode::Stopped => ("completed", Some(100)),
+            _ => match receipt_state {
+                "completed" => ("completed", Some(100)),
+                "rejected" => ("failed", None),
+                "blocked" => ("outcome_unknown", None),
+                _ => ("running", Some(25)),
+            },
+        };
+        return Ok((String::from(st), pct, None, None));
+    }
+    if command_type == "RequestBackup" {
+        let req_row: Option<(String, Option<String>, Option<String>)> = conn
+            .query_row(
+                "SELECT b.state, b.block_reason, a.state
+                 FROM backup_requests b
+                 LEFT JOIN actions a ON a.action_id = b.action_id
+                 WHERE b.backup_id = ?1",
+                [aggregate_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        if let Some((b_state, block_reason, act_state)) = req_row {
+            let (st, pct, err) = match b_state.as_str() {
+                "completed" => ("completed", Some(100), None),
+                "blocked" => ("failed", None, Some(String::from("BACKUP_BLOCKED"))),
+                _ if act_state.as_deref() == Some("outcome_unknown") => (
+                    "outcome_unknown",
+                    None,
+                    Some(String::from("UNRESOLVED_EFFECT")),
+                ),
+                "reserved" => ("queued", Some(10), None),
+                _ => ("running", Some(50), None),
+            };
+            return Ok((String::from(st), pct, err, block_reason));
+        }
+    }
+    let (st, pct) = match receipt_state {
+        "completed" => ("completed", Some(100)),
+        "accepted" => ("running", Some(25)),
+        "rejected" => ("failed", None),
+        _ => ("outcome_unknown", None),
+    };
+    Ok((String::from(st), pct, None, None))
+}
+
+// ---------------------------------------------------------------------------
+// 6 & 7. GetProcess & ListProcesses
+// ---------------------------------------------------------------------------
+
+async fn query_get_process(
+    state: &Arc<DaemonRuntimeState>,
+    session: &AuthenticatedSession,
+    query: &QueryEnvelope,
+) -> Result<QueryResponse, IpcError> {
+    let input: GetProcessQuery = decode_query_payload(query)?;
+    if input.process_id.is_none() && input.terminal_id.is_none() && input.process_run_uuid.is_none()
+    {
+        return Err(invalid_projection());
+    }
+    let store = Arc::clone(&state.store);
+    let proj_filter = query.project_id;
+    let allowed = session.allowed_projects.clone();
+
+    let snapshot = tokio::task::spawn_blocking(move || {
+        read_snapshot_projection_ipc(&store, move |conn| {
+            read_single_process_projection_conn(conn, &input, proj_filter, allowed.as_ref())
+        })
+    })
+    .await
+    .map_err(|_| internal_ipc_error("Tâche GetProcess interrompue", None))?;
+
+    query_projection_response(query.request_id, unwrap_snapshot_ipc(snapshot)?)
+}
+
+fn read_single_process_projection_conn(
+    conn: &Connection,
+    input: &GetProcessQuery,
+    proj_filter: Option<ProjectId>,
+    allowed: Option<&HashSet<ProjectId>>,
+) -> Result<Result<ProcessProjection, IpcError>, StoreError> {
+    let run_uuid_str = input.process_run_uuid.map(|u| u.to_string());
+    let mut stmt = conn.prepare(
+        "SELECT p.process_id, p.action_id, p.process_run_uuid, t.terminal_id,
+                p.authority_generation, p.host_id, p.pid, p.pgid, p.identity_backend,
+                p.owner_uid, p.cwd_ref, p.worktree_id, p.state, t.lease_id,
+                l.fence, t.input_seq, COALESCE(t.control_revision, 0),
+                a.revision, p.last_observed_at_ms, p.exit_code, p.exit_signal,
+                COALESCE(a.project_id, m.project_id)
+         FROM processes p
+         JOIN actions a ON a.action_id = p.action_id
+         LEFT JOIN terminal_sessions t ON t.process_id = p.process_id
+         LEFT JOIN resource_leases l ON l.lease_id = t.lease_id
+         LEFT JOIN missions m ON m.mission_id = t.mission_id
+         WHERE (?1 IS NULL OR p.process_id = ?1)
+           AND (?2 IS NULL OR t.terminal_id = ?2)
+           AND (?3 IS NULL OR p.process_run_uuid = ?3)
+         LIMIT 1",
+    )?;
+    let row = stmt
+        .query_row(
+            rusqlite::params![input.process_id, input.terminal_id, run_uuid_str],
+            parse_process_projection_row,
+        )
+        .optional()?;
+    let Some((projection, project_id)) = row else {
+        return Ok(Err(not_found_projection("Processus introuvable ou masqué")));
+    };
+    let projection = projection?;
+    let project_id = project_id?;
+    if let Err(ipc) = enforce_query_entity_project(
+        proj_filter,
+        allowed,
+        project_id,
+        "Processus introuvable dans ce projet",
+    ) {
+        return Ok(Err(ipc));
+    }
+    Ok(Ok(projection))
+}
+
+fn parse_process_projection_row(
+    r: &rusqlite::Row<'_>,
+) -> rusqlite::Result<(
+    Result<ProcessProjection, StoreError>,
+    Result<Option<ProjectId>, StoreError>,
+)> {
+    let worktree_id: Option<String> = r.get(11)?;
+    let cwd_ref: String = r.get(10)?;
+    let input_seq_opt: Option<i64> = r.get(15)?;
+    let raw_pid_opt: Option<i64> = r.get(6)?;
+    let process_group_opt: Option<i64> = r.get(7)?;
+    let fence_opt: Option<i64> = r.get(14)?;
+    let proj_opt: Option<String> = r.get(21)?;
+
+    let proj = Ok(ProcessProjection {
+        process_id: r.get(0)?,
+        action_id: r.get(1)?,
+        process_run_uuid: r.get(2)?,
+        terminal_id: r.get(3)?,
+        authority_generation: r.get(4)?,
+        host_id: r.get(5)?,
+        pid: raw_pid_opt.and_then(|v| u32::try_from(v).ok()),
+        pgid: process_group_opt.and_then(|v| u32::try_from(v).ok()),
+        identity_backend: r.get(8)?,
+        owner_uid: u32::try_from(r.get::<_, i64>(9)?).unwrap_or(0),
+        cwd_ref: cwd_ref.clone(),
+        cwd_canonical: cwd_ref,
+        worktree_id: worktree_id.clone(),
+        worktree: worktree_id,
+        state: r.get(12)?,
+        lease_id: r.get(13)?,
+        resource_fence: fence_opt.and_then(|v| u64::try_from(v).ok()),
+        next_input_seq: input_seq_opt.map(|s| u64::try_from(s).unwrap_or(0).saturating_add(1)),
+        control_revision: u64::try_from(r.get::<_, i64>(16)?).unwrap_or(0),
+        revision: u64::try_from(r.get::<_, i64>(17)?).unwrap_or(0),
+        last_observed_at_ms: r.get(18)?,
+        exit_code: r.get(19)?,
+        exit_signal: r.get(20)?,
+    });
+    let parsed_project = parse_opt_project_id(proj_opt.as_deref());
+    Ok((proj, parsed_project))
+}
+
+async fn query_list_processes(
+    state: &Arc<DaemonRuntimeState>,
+    session: &AuthenticatedSession,
+    query: &QueryEnvelope,
+) -> Result<QueryResponse, IpcError> {
+    let input: ListProcessesQuery = decode_query_payload(query)?;
+    let (offset, limit) = parse_page_params(
+        input.page_size,
+        input.opaque_cursor.as_deref(),
+        DEFAULT_PAGE_SIZE,
+    )?;
+    let store = Arc::clone(&state.store);
+    let proj_filter = query.project_id;
+    let allowed = session.allowed_projects.clone();
+
+    let snapshot = tokio::task::spawn_blocking(move || {
+        read_snapshot_projection_ipc(&store, move |conn| {
+            read_processes_page_conn(conn, &input, proj_filter, allowed.as_ref(), offset, limit)
+        })
+    })
+    .await
+    .map_err(|_| internal_ipc_error("Tâche ListProcesses interrompue", None))?;
+
+    query_projection_response(query.request_id, unwrap_snapshot_ipc(snapshot)?)
+}
+
+fn read_processes_page_conn(
+    conn: &Connection,
+    input: &ListProcessesQuery,
+    proj_filter: Option<ProjectId>,
+    allowed: Option<&HashSet<ProjectId>>,
+    offset: usize,
+    limit: usize,
+) -> Result<Result<ListProcessesResponse, IpcError>, StoreError> {
+    if let Some(mid) = input.mission_id {
+        let mission_proj: Option<String> = conn
+            .query_row(
+                "SELECT project_id FROM missions WHERE mission_id = ?1",
+                [mid.to_string()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(p_s) = mission_proj
+            && let Err(ipc) = enforce_query_entity_project(
+                proj_filter,
+                allowed,
+                parse_opt_project_id(Some(&p_s))?,
+                "Mission introuvable dans ce projet",
+            )
+        {
+            return Ok(Err(ipc));
+        }
+    }
+    if let Some(ref wt_id) = input.worktree_id {
+        let wt_proj: Option<String> = conn
+            .query_row(
+                "SELECT project_id FROM worktrees WHERE worktree_id = ?1",
+                [wt_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(p_s) = wt_proj
+            && let Err(ipc) = enforce_query_entity_project(
+                proj_filter,
+                allowed,
+                parse_opt_project_id(Some(&p_s))?,
+                "Worktree introuvable dans ce projet",
+            )
+        {
+            return Ok(Err(ipc));
+        }
+    }
+
+    let mission_str = input.mission_id.map(|id| id.to_string());
+    let mut stmt = conn.prepare(
+        "SELECT p.process_id, p.action_id, p.process_run_uuid, t.terminal_id,
+                p.authority_generation, p.host_id, p.pid, p.pgid, p.identity_backend,
+                p.owner_uid, p.cwd_ref, p.worktree_id, p.state, t.lease_id,
+                l.fence, t.input_seq, COALESCE(t.control_revision, 0),
+                a.revision, p.last_observed_at_ms, p.exit_code, p.exit_signal,
+                COALESCE(a.project_id, m.project_id)
+         FROM processes p
+         JOIN actions a ON a.action_id = p.action_id
+         LEFT JOIN terminal_sessions t ON t.process_id = p.process_id
+         LEFT JOIN resource_leases l ON l.lease_id = t.lease_id
+         LEFT JOIN missions m ON m.mission_id = t.mission_id
+         WHERE (?1 IS NULL OR t.mission_id = ?1)
+           AND (?2 IS NULL OR p.worktree_id = ?2)
+           AND (?3 IS NULL OR p.state = ?3)
+         ORDER BY p.last_observed_at_ms DESC, p.process_id ASC",
+    )?;
+    let mut rows = stmt.query(rusqlite::params![
+        mission_str,
+        input.worktree_id,
+        input.state
+    ])?;
+    let mut filtered = Vec::new();
+    while let Some(r) = rows.next()? {
+        let (proj_res, pid_res) = parse_process_projection_row(r)?;
+        let projection = proj_res?;
+        let pid = pid_res?;
+        if !project_row_visible(pid, proj_filter, allowed) {
+            continue;
+        }
+        filtered.push(projection);
+    }
+    let slice: Vec<ProcessProjection> = filtered
+        .into_iter()
+        .skip(offset)
+        .take(limit.saturating_add(1))
+        .collect();
+    let (items, next_cursor) = finalize_page(slice, offset, limit);
+    Ok(Ok(ListProcessesResponse { items, next_cursor }))
+}
+
+// ---------------------------------------------------------------------------
+// 8. DiscoverTerminals
+// ---------------------------------------------------------------------------
+
+async fn query_discover_terminals(
+    state: &Arc<DaemonRuntimeState>,
+    session: &AuthenticatedSession,
+    query: &QueryEnvelope,
+) -> Result<QueryResponse, IpcError> {
+    let input: DiscoverTerminalsQuery = decode_query_payload(query)?;
+    let (offset, limit) = parse_page_params(
+        input.page_size,
+        input.opaque_cursor.as_deref(),
+        DEFAULT_PAGE_SIZE,
+    )?;
+    let store = Arc::clone(&state.store);
+    let proj_filter = query.project_id;
+    let allowed = session.allowed_projects.clone();
+
+    let snapshot = tokio::task::spawn_blocking(move || {
+        read_snapshot_projection_ipc(&store, move |conn| {
+            read_discover_terminals_conn(conn, &input, proj_filter, allowed.as_ref(), offset, limit)
+        })
+    })
+    .await
+    .map_err(|_| internal_ipc_error("Tâche DiscoverTerminals interrompue", None))?;
+
+    query_projection_response(query.request_id, unwrap_snapshot_ipc(snapshot)?)
+}
+
+fn read_discover_terminals_conn(
+    conn: &Connection,
+    input: &DiscoverTerminalsQuery,
+    proj_filter: Option<ProjectId>,
+    allowed: Option<&HashSet<ProjectId>>,
+    offset: usize,
+    limit: usize,
+) -> Result<Result<DiscoverTerminalsResponse, IpcError>, StoreError> {
+    if let Some(mid) = input.mission_id {
+        let mission_proj: Option<String> = conn
+            .query_row(
+                "SELECT project_id FROM missions WHERE mission_id = ?1",
+                [mid.to_string()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(p_s) = mission_proj
+            && let Err(ipc) = enforce_query_entity_project(
+                proj_filter,
+                allowed,
+                parse_opt_project_id(Some(&p_s))?,
+                "Mission introuvable dans ce projet",
+            )
+        {
+            return Ok(Err(ipc));
+        }
+    }
+    let include_exited_flag = i64::from(input.include_exited == Some(true));
+    let mission_str = input.mission_id.map(|id| id.to_string());
+    let mut stmt = conn.prepare(
+        "SELECT t.terminal_id, t.process_id, p.process_run_uuid, t.mission_id,
+                t.owner_agent_id, t.purpose_key, t.rows, t.cols, t.lease_id,
+                l.fence, t.input_seq, t.durable_log_seq, t.state, t.control_revision,
+                p.cwd_ref, p.worktree_id, m.project_id
+         FROM terminal_sessions t
+         JOIN processes p ON p.process_id = t.process_id
+         JOIN missions m ON m.mission_id = t.mission_id
+         JOIN resource_leases l ON l.lease_id = t.lease_id
+         WHERE (?1 IS NULL OR t.mission_id = ?1)
+           AND (?2 = 1 OR t.state NOT IN ('exited', 'unavailable'))
+         ORDER BY t.terminal_id ASC",
+    )?;
+    let mut rows = stmt.query(rusqlite::params![mission_str, include_exited_flag])?;
+    let mut filtered = Vec::new();
+    while let Some(r) = rows.next()? {
+        let proj_s: String = r.get(16)?;
+        let pid = proj_s.parse::<ProjectId>()?;
+        if !project_row_visible(Some(pid), proj_filter, allowed) {
+            continue;
+        }
+        let input_seq = u64::try_from(r.get::<_, i64>(10)?).unwrap_or(0);
+        let worktree_id: Option<String> = r.get(15)?;
+        filtered.push(TerminalSummaryProjection {
+            terminal_id: r.get(0)?,
+            process_id: r.get(1)?,
+            process_run_uuid: r.get(2)?,
+            mission_id: r.get(3)?,
+            owner_agent_id: r.get(4)?,
+            purpose_key: r.get(5)?,
+            rows: u16::try_from(r.get::<_, i64>(6)?).unwrap_or(24),
+            cols: u16::try_from(r.get::<_, i64>(7)?).unwrap_or(80),
+            lease_id: r.get(8)?,
+            resource_fence: u64::try_from(r.get::<_, i64>(9)?).unwrap_or(0),
+            input_seq,
+            next_input_seq: input_seq.saturating_add(1),
+            durable_log_seq: u64::try_from(r.get::<_, i64>(11)?).unwrap_or(0),
+            state: r.get(12)?,
+            control_revision: u64::try_from(r.get::<_, i64>(13)?).unwrap_or(0),
+            cwd_canonical: r.get(14)?,
+            worktree: worktree_id,
+        });
+    }
+    let slice: Vec<TerminalSummaryProjection> = filtered
+        .into_iter()
+        .skip(offset)
+        .take(limit.saturating_add(1))
+        .collect();
+    let (items, next_cursor) = finalize_page(slice, offset, limit);
+    Ok(Ok(DiscoverTerminalsResponse { items, next_cursor }))
+}
+
+// ---------------------------------------------------------------------------
+// 9. GetWorktree
+// ---------------------------------------------------------------------------
+
+struct WorktreeMetaRow {
+    worktree_id: String,
+    project_id: ProjectId,
+    repo_id: String,
+    canonical_path: String,
+    state: String,
+    active_processes: u32,
+    revision: u64,
+    created_at_ms: i64,
+}
+
+async fn query_get_worktree(
+    state: &Arc<DaemonRuntimeState>,
+    session: &AuthenticatedSession,
+    query: &QueryEnvelope,
+) -> Result<QueryResponse, IpcError> {
+    let input: GetWorktreeQuery = decode_query_payload(query)?;
+    if input.worktree_id.trim().is_empty() {
+        return Err(invalid_projection());
+    }
+    let store = Arc::clone(&state.store);
+    let proj_filter = query.project_id;
+    let allowed = session.allowed_projects.clone();
+    let worktree_id = input.worktree_id.clone();
+    let repo_filter = input.repo_id.clone();
+
+    let snapshot = tokio::task::spawn_blocking(move || {
+        read_snapshot_projection_ipc(&store, move |conn| {
+            read_worktree_meta_conn(
+                conn,
+                &worktree_id,
+                repo_filter.as_deref(),
+                proj_filter,
+                allowed.as_ref(),
+            )
+        })
+    })
+    .await
+    .map_err(|_| internal_ipc_error("Tâche GetWorktree interrompue", None))?;
+
+    let snapshot = unwrap_snapshot_ipc(snapshot)?;
+
+    let meta = snapshot.value;
+    let (branch_ref, head_oid, observed_dirty) =
+        observe_worktree_git_state(Path::new(&meta.canonical_path)).await;
+    let dirty = observed_dirty || meta.state == "dirty";
+
+    query_projection_response(
+        query.request_id,
+        unleash_store::SnapshotProjection {
+            value: GetWorktreeResponse {
+                worktree_id: meta.worktree_id,
+                project_id: meta.project_id,
+                repo_id: meta.repo_id,
+                canonical_path: meta.canonical_path,
+                branch_ref,
+                head_oid,
+                dirty,
+                state: meta.state,
+                active_processes: meta.active_processes,
+                revision: meta.revision,
+                created_at_ms: meta.created_at_ms,
+            },
+            cursor: snapshot.cursor,
+        },
+    )
+}
+
+fn read_worktree_meta_conn(
+    conn: &Connection,
+    worktree_id: &str,
+    repo_filter: Option<&str>,
+    proj_filter: Option<ProjectId>,
+    allowed: Option<&HashSet<ProjectId>>,
+) -> Result<Result<WorktreeMetaRow, IpcError>, StoreError> {
+    let row: Option<(String, String, String, String, i64, i64)> = conn
+        .query_row(
+            "SELECT project_id, repo_id, canonical_path, state, revision, created_at_ms
+             FROM worktrees
+             WHERE worktree_id = ?1",
+            [worktree_id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((proj_s, repo_id, canonical_path, state, rev_i64, created_at_ms)) = row else {
+        return Ok(Err(not_found_projection("Worktree introuvable ou masqué")));
+    };
+    let project_id = proj_s.parse::<ProjectId>()?;
+    if let Err(ipc) = enforce_query_entity_project(
+        proj_filter,
+        allowed,
+        Some(project_id),
+        "Worktree introuvable dans ce projet",
+    ) {
+        return Ok(Err(ipc));
+    }
+    if let Some(expected_repo) = repo_filter
+        && expected_repo != repo_id
+    {
+        return Ok(Err(not_found_projection(
+            "Worktree absent du dépôt demandé",
+        )));
+    }
+    let active_processes: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM processes WHERE worktree_id = ?1 AND state != 'exited'",
+        [worktree_id],
+        |r| r.get(0),
+    )?;
+    Ok(Ok(WorktreeMetaRow {
+        worktree_id: worktree_id.to_owned(),
+        project_id,
+        repo_id,
+        canonical_path,
+        state,
+        active_processes: u32::try_from(active_processes).unwrap_or(u32::MAX),
+        revision: u64::try_from(rev_i64).unwrap_or(0),
+        created_at_ms,
+    }))
+}
+
+async fn observe_worktree_git_state(path: &Path) -> (Option<String>, Option<GitObjectId>, bool) {
+    let has_git = tokio::fs::try_exists(path.join(".git"))
+        .await
+        .unwrap_or(false);
+    if !has_git {
+        return (None, None, false);
+    }
+    let canonical_target = tokio::fs::canonicalize(path)
+        .await
+        .unwrap_or_else(|_| path.to_path_buf());
+    let Ok(inventory) = crate::git_inspector::collect(path, None).await else {
+        return (None, None, true);
+    };
+    let matched = inventory
+        .items
+        .into_iter()
+        .find(|item| Path::new(&item.path) == canonical_target);
+    match matched {
+        Some(item) => {
+            let dirty = !matches!(item.dirty, WorktreeDirty::Clean);
+            (item.branch_ref, item.head_oid, dirty)
+        }
+        None => (None, None, false),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 10 & 11. GetWorkspace & ListWorkspaces
+// ---------------------------------------------------------------------------
+
+async fn query_get_workspace(
+    state: &Arc<DaemonRuntimeState>,
+    session: &AuthenticatedSession,
+    query: &QueryEnvelope,
+) -> Result<QueryResponse, IpcError> {
+    let input: GetWorkspaceQuery = decode_query_payload(query)?;
+    if input.workspace_id.trim().is_empty() {
+        return Err(invalid_projection());
+    }
+    let store = Arc::clone(&state.store);
+    let proj_filter = query.project_id;
+    let allowed = session.allowed_projects.clone();
+    let workspace_id = input.workspace_id;
+
+    let snapshot = tokio::task::spawn_blocking(move || {
+        read_snapshot_projection_ipc(&store, move |conn| {
+            read_workspace_projection_conn(conn, &workspace_id, proj_filter, allowed.as_ref())
+        })
+    })
+    .await
+    .map_err(|_| internal_ipc_error("Tâche GetWorkspace interrompue", None))?;
+
+    query_projection_response(query.request_id, unwrap_snapshot_ipc(snapshot)?)
+}
+
+fn parse_workspace_kind_str(raw: &str) -> Result<WorkspaceKind, StoreError> {
+    match raw {
+        "git_worktree" => Ok(WorkspaceKind::GitWorktree),
+        "directory" => Ok(WorkspaceKind::Directory),
+        "document_scope" => Ok(WorkspaceKind::DocumentScope),
+        other => Err(StoreError::InvariantViolation(format!(
+            "kind workspace inconnu : '{other}'"
+        ))),
+    }
+}
+
+fn workspace_kind_as_str(kind: WorkspaceKind) -> &'static str {
+    match kind {
+        WorkspaceKind::GitWorktree => "git_worktree",
+        WorkspaceKind::Directory => "directory",
+        WorkspaceKind::DocumentScope => "document_scope",
+        _ => "unknown",
+    }
+}
+
+fn parse_workspace_state_str(raw: &str) -> Result<WorkspaceState, StoreError> {
+    match raw {
+        "active" => Ok(WorkspaceState::Active),
+        "stale" => Ok(WorkspaceState::Stale),
+        "retired" => Ok(WorkspaceState::Retired),
+        other => Err(StoreError::InvariantViolation(format!(
+            "state workspace inconnu : '{other}'"
+        ))),
+    }
+}
+
+fn workspace_state_as_str(state: WorkspaceState) -> &'static str {
+    match state {
+        WorkspaceState::Active => "active",
+        WorkspaceState::Stale => "stale",
+        WorkspaceState::Retired => "retired",
+        _ => "unknown",
+    }
+}
+
+fn row_to_workspace_projection(r: &rusqlite::Row<'_>) -> Result<WorkspaceProjection, StoreError> {
+    let kind_s: String = r.get(2)?;
+    let status_s: String = r.get(7)?;
+    let proj_s: String = r.get(1)?;
+    Ok(WorkspaceProjection {
+        workspace_id: r.get(0)?,
+        project_id: proj_s.parse()?,
+        kind: parse_workspace_kind_str(&kind_s)?,
+        worktree_id: r.get(3)?,
+        repo_id: r.get(4)?,
+        root_path: r.get(5)?,
+        active_snapshot_id: r.get(6)?,
+        status: parse_workspace_state_str(&status_s)?,
+        revision: u64::try_from(r.get::<_, i64>(8)?).unwrap_or(0),
+        created_at_ms: r.get(9)?,
+        updated_at_ms: r.get(10)?,
+    })
+}
+
+fn read_workspace_projection_conn(
+    conn: &Connection,
+    workspace_id: &str,
+    proj_filter: Option<ProjectId>,
+    allowed: Option<&HashSet<ProjectId>>,
+) -> Result<Result<WorkspaceProjection, IpcError>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT w.workspace_id, w.project_id, w.kind, w.worktree_id, wt.repo_id,
+                w.root_path, w.active_snapshot_id, w.state, w.revision,
+                w.created_at_ms, w.updated_at_ms
+         FROM workspaces w
+         LEFT JOIN worktrees wt ON wt.worktree_id = w.worktree_id
+         WHERE w.workspace_id = ?1",
+    )?;
+    let row = stmt
+        .query_row([workspace_id], |r| Ok(row_to_workspace_projection(r)))
+        .optional()?;
+    let Some(parsed) = row else {
+        return Ok(Err(not_found_projection(
+            "Espace de travail introuvable ou masqué",
+        )));
+    };
+    let projection = parsed?;
+    if let Err(ipc) = enforce_query_entity_project(
+        proj_filter,
+        allowed,
+        Some(projection.project_id),
+        "Espace de travail introuvable dans ce projet",
+    ) {
+        return Ok(Err(ipc));
+    }
+    Ok(Ok(projection))
+}
+
+async fn query_list_workspaces(
+    state: &Arc<DaemonRuntimeState>,
+    session: &AuthenticatedSession,
+    query: &QueryEnvelope,
+) -> Result<QueryResponse, IpcError> {
+    let input: ListWorkspacesQuery = decode_query_payload(query)?;
+    let (offset, limit) = parse_page_params(
+        input.page_size,
+        input.opaque_cursor.as_deref(),
+        DEFAULT_PAGE_SIZE,
+    )?;
+    let store = Arc::clone(&state.store);
+    let proj_filter = query.project_id;
+    let allowed = session.allowed_projects.clone();
+
+    let snapshot = tokio::task::spawn_blocking(move || {
+        read_snapshot_projection(&store, move |conn| {
+            read_workspaces_page_conn(conn, &input, proj_filter, allowed.as_ref(), offset, limit)
+        })
+    })
+    .await
+    .map_err(|_| internal_ipc_error("Tâche ListWorkspaces interrompue", None))?
+    .map_err(|e| store_error_to_ipc_error(&e, None))?;
+
+    query_projection_response(query.request_id, snapshot)
+}
+
+fn read_workspaces_page_conn(
+    conn: &Connection,
+    input: &ListWorkspacesQuery,
+    proj_filter: Option<ProjectId>,
+    allowed: Option<&HashSet<ProjectId>>,
+    offset: usize,
+    limit: usize,
+) -> Result<ListWorkspacesResponse, StoreError> {
+    let state_filter = input.state.map(workspace_state_as_str);
+    let kind_filter = input.kind.map(workspace_kind_as_str);
+    let mut stmt = conn.prepare(
+        "SELECT w.workspace_id, w.project_id, w.kind, w.worktree_id, wt.repo_id,
+                w.root_path, w.active_snapshot_id, w.state, w.revision,
+                w.created_at_ms, w.updated_at_ms
+         FROM workspaces w
+         LEFT JOIN worktrees wt ON wt.worktree_id = w.worktree_id
+         WHERE (?1 IS NULL OR w.state = ?1)
+           AND (?2 IS NULL OR w.kind = ?2)
+         ORDER BY w.updated_at_ms DESC, w.workspace_id ASC",
+    )?;
+    let mut rows = stmt.query(rusqlite::params![state_filter, kind_filter])?;
+    let mut filtered = Vec::new();
+    while let Some(r) = rows.next()? {
+        let ws = row_to_workspace_projection(r)?;
+        if !project_row_visible(Some(ws.project_id), proj_filter, allowed) {
+            continue;
+        }
+        filtered.push(ws);
+    }
+    let slice: Vec<WorkspaceProjection> = filtered
+        .into_iter()
+        .skip(offset)
+        .take(limit.saturating_add(1))
+        .collect();
+    let (items, next_cursor) = finalize_page(slice, offset, limit);
+    Ok(ListWorkspacesResponse { items, next_cursor })
+}
+
+// ---------------------------------------------------------------------------
+// 12. GetWorkspaceDiff
+// ---------------------------------------------------------------------------
+
+struct DiffTargetContext {
+    git_root: Option<PathBuf>,
+    base_label: String,
+    target_label: String,
+    snapshot_entry: Option<WorkspaceDiffEntry>,
+    snapshot_lines: Vec<String>,
+}
+
+fn is_safe_git_ref(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 256
+        && !raw.starts_with('-')
+        && !raw.contains('\0')
+        && !raw.contains('\r')
+        && !raw.contains('\n')
+        && !raw.contains("..")
+        && !raw.contains(':')
+}
+
+fn is_safe_rel_path(raw: &str) -> bool {
+    if raw.is_empty()
+        || raw.len() > 1024
+        || raw.starts_with('-')
+        || raw.contains('\0')
+        || raw.contains('\r')
+        || raw.contains('\n')
+    {
+        return false;
+    }
+    let path = Path::new(raw);
+    if path.is_absolute() {
+        return false;
+    }
+    path.components().all(|c| {
+        !matches!(
+            c,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        )
+    })
+}
+
+fn validate_workspace_diff_inputs(
+    input: &GetWorkspaceDiffQuery,
+) -> Result<(usize, usize, Vec<String>), IpcError> {
+    let (offset, limit) = parse_page_params(
+        input.page_size,
+        input.opaque_cursor.as_deref(),
+        DEFAULT_DIFF_PAGE_SIZE,
+    )?;
+    if let Some(ref r) = input.base_ref
+        && !is_safe_git_ref(r)
+    {
+        return Err(invalid_projection());
+    }
+    if let Some(ref r) = input.target_ref
+        && !is_safe_git_ref(r)
+    {
+        return Err(invalid_projection());
+    }
+    let mut path_filters = Vec::new();
+    if let Some(ref p) = input.path {
+        if !is_safe_rel_path(p) {
+            return Err(invalid_projection());
+        }
+        path_filters.push(p.clone());
+    }
+    if let Some(ref many) = input.path_filters {
+        for p in many {
+            if !is_safe_rel_path(p) {
+                return Err(invalid_projection());
+            }
+            path_filters.push(p.clone());
+        }
+    }
+    if input.repo_id.is_none()
+        && input.worktree_id.is_none()
+        && input.base_snapshot_id.is_none()
+        && input.target_snapshot_id.is_none()
+    {
+        return Err(invalid_projection());
+    }
+    Ok((offset, limit, path_filters))
+}
+
+async fn query_get_workspace_diff(
+    state: &Arc<DaemonRuntimeState>,
+    session: &AuthenticatedSession,
+    query: &QueryEnvelope,
+) -> Result<QueryResponse, IpcError> {
+    let input: GetWorkspaceDiffQuery = decode_query_payload(query)?;
+    let (offset, limit, path_filters) = validate_workspace_diff_inputs(&input)?;
+
+    let store = Arc::clone(&state.store);
+    let proj_filter = query.project_id;
+    let allowed = session.allowed_projects.clone();
+    let input_clone = input.clone();
+
+    let snapshot = tokio::task::spawn_blocking(move || {
+        read_snapshot_projection_ipc(&store, move |conn| {
+            resolve_workspace_diff_context_conn(conn, &input_clone, proj_filter, allowed.as_ref())
+        })
+    })
+    .await
+    .map_err(|_| internal_ipc_error("Tâche GetWorkspaceDiff interrompue", None))?;
+
+    let snapshot = unwrap_snapshot_ipc(snapshot)?;
+    let ctx = snapshot.value;
+    let mut all_entries = Vec::new();
+    let mut all_lines = ctx.snapshot_lines;
+    if let Some(entry) = ctx.snapshot_entry {
+        all_entries.push(entry);
+    }
+
+    let mut git_truncated = false;
+    if let Some(ref root) = ctx.git_root
+        && tokio::fs::try_exists(root.join(".git"))
+            .await
+            .unwrap_or(false)
+    {
+        let (git_entries, git_lines, was_truncated) = collect_readonly_git_diff(
+            root,
+            input.base_ref.as_deref(),
+            input.target_ref.as_deref(),
+            &path_filters,
+        )
+        .await;
+        git_truncated = was_truncated;
+        all_entries.extend(git_entries);
+        all_lines.extend(git_lines);
+    }
+
+    let total_lines = all_lines.len();
+    let sliced_lines: Vec<String> = all_lines.into_iter().skip(offset).take(limit).collect();
+    let page_truncated = offset.saturating_add(limit) < total_lines;
+    let truncated = git_truncated || page_truncated;
+    let next_cursor = page_truncated.then(|| format!("offset:{}", offset.saturating_add(limit)));
+    let entries: Vec<WorkspaceDiffEntry> = if offset == 0 {
+        all_entries.into_iter().take(limit).collect()
+    } else {
+        Vec::new()
+    };
+
+    query_projection_response(
+        query.request_id,
+        unleash_store::SnapshotProjection {
+            value: GetWorkspaceDiffResponse {
+                base_ref: ctx.base_label,
+                target_ref: ctx.target_label,
+                entries,
+                lines: sliced_lines,
+                truncated,
+                next_cursor,
+            },
+            cursor: snapshot.cursor,
+        },
+    )
+}
+
+fn resolve_workspace_diff_context_conn(
+    conn: &Connection,
+    input: &GetWorkspaceDiffQuery,
+    proj_filter: Option<ProjectId>,
+    allowed: Option<&HashSet<ProjectId>>,
+) -> Result<Result<DiffTargetContext, IpcError>, StoreError> {
+    let mut git_root: Option<PathBuf> = None;
+
+    if let Some(ref wt_id) = input.worktree_id {
+        let wt = match read_worktree_meta_conn(
+            conn,
+            wt_id,
+            input.repo_id.as_deref(),
+            proj_filter,
+            allowed,
+        )? {
+            Ok(w) => w,
+            Err(ipc) => return Ok(Err(ipc)),
+        };
+        git_root = Some(PathBuf::from(wt.canonical_path));
+    } else if let Some(ref repo_id) = input.repo_id {
+        git_root = match resolve_repo_root_scoped_conn(conn, repo_id, proj_filter, allowed)? {
+            Ok(p) => p,
+            Err(ipc) => return Ok(Err(ipc)),
+        };
+        if git_root.is_none()
+            && input.base_snapshot_id.is_none()
+            && input.target_snapshot_id.is_none()
+        {
+            return Ok(Err(not_found_projection(
+                "Dépôt introuvable ou hors périmètre",
+            )));
+        }
+    }
+
+    let base_snap = match input.base_snapshot_id.as_deref() {
+        Some(id) => match read_snapshot_projection_conn(conn, id, proj_filter, allowed)? {
+            Ok(s) => Some(s),
+            Err(ipc) => return Ok(Err(ipc)),
+        },
+        None => None,
+    };
+    let target_snap = match input.target_snapshot_id.as_deref() {
+        Some(id) => match read_snapshot_projection_conn(conn, id, proj_filter, allowed)? {
+            Ok(s) => Some(s),
+            Err(ipc) => return Ok(Err(ipc)),
+        },
+        None => None,
+    };
+
+    let (snapshot_entry, snapshot_lines) = match (&base_snap, &target_snap) {
+        (Some(base), Some(target)) => {
+            let changed = base.content_digest != target.content_digest;
+            let kind = if changed { "modified" } else { "unchanged" };
+            let lines = vec![
+                format!(
+                    "--- snapshot/{} ({})",
+                    base.snapshot_id, base.content_digest
+                ),
+                format!(
+                    "+++ snapshot/{} ({})",
+                    target.snapshot_id, target.content_digest
+                ),
+            ];
+            let entry = WorkspaceDiffEntry {
+                path: target.source_ref.clone(),
+                change_kind: String::from(kind),
+                old_digest: Some(base.content_digest),
+                new_digest: Some(target.content_digest),
+                hunks: lines.clone(),
+            };
+            (Some(entry), lines)
+        }
+        _ => (None, Vec::new()),
+    };
+
+    let base_label = input
+        .base_ref
+        .clone()
+        .or_else(|| base_snap.as_ref().map(|s| s.snapshot_id.clone()))
+        .unwrap_or_else(|| String::from("HEAD"));
+    let target_label = input
+        .target_ref
+        .clone()
+        .or_else(|| target_snap.as_ref().map(|s| s.snapshot_id.clone()))
+        .unwrap_or_else(|| String::from("WORKTREE"));
+
+    Ok(Ok(DiffTargetContext {
+        git_root,
+        base_label,
+        target_label,
+        snapshot_entry,
+        snapshot_lines,
+    }))
+}
+
+fn resolve_repo_root_scoped_conn(
+    conn: &Connection,
+    repo_id: &str,
+    proj_filter: Option<ProjectId>,
+    allowed: Option<&HashSet<ProjectId>>,
+) -> Result<Result<Option<PathBuf>, IpcError>, StoreError> {
+    let mut found_forbidden = false;
+
+    let mut wt_stmt = conn.prepare(
+        "SELECT project_id, canonical_path
+         FROM worktrees
+         WHERE repo_id = ?1
+         ORDER BY revision DESC, created_at_ms DESC",
+    )?;
+    let mut wt_rows = wt_stmt.query([repo_id])?;
+    while let Some(r) = wt_rows.next()? {
+        let proj_s: String = r.get(0)?;
+        let path_s: String = r.get(1)?;
+        let pid = proj_s.parse::<ProjectId>()?;
+        if let Some(allowed_set) = allowed
+            && !allowed_set.contains(&pid)
+        {
+            found_forbidden = true;
+            continue;
+        }
+        if proj_filter.is_some_and(|filter| filter != pid) {
+            continue;
+        }
+        return Ok(Ok(Some(PathBuf::from(path_s))));
+    }
+    drop(wt_rows);
+    drop(wt_stmt);
+
+    let mut proj_stmt = conn.prepare("SELECT project_id, repositories_json FROM projects")?;
+    let mut proj_rows = proj_stmt.query([])?;
+    while let Some(r) = proj_rows.next()? {
+        let proj_s: String = r.get(0)?;
+        let repos_json: String = r.get(1)?;
+        let pid = proj_s.parse::<ProjectId>()?;
+        let repos = serde_json::from_str::<Vec<Value>>(&repos_json).map_err(|e| {
+            StoreError::StorageCorrupt(format!("repositories_json projet {proj_s} corrompu : {e}"))
+        })?;
+        let matching_path = repos.iter().find_map(|item| {
+            if item.get("repo_id").and_then(Value::as_str) == Some(repo_id) {
+                item.get("root_path")
+                    .and_then(Value::as_str)
+                    .map(PathBuf::from)
+            } else {
+                None
+            }
+        });
+        let Some(root_path) = matching_path else {
+            continue;
+        };
+        if let Some(allowed_set) = allowed
+            && !allowed_set.contains(&pid)
+        {
+            found_forbidden = true;
+            continue;
+        }
+        if proj_filter.is_some_and(|filter| filter != pid) {
+            continue;
+        }
+        return Ok(Ok(Some(root_path)));
+    }
+
+    if found_forbidden {
+        return Ok(Err(not_found_projection(
+            "Dépôt introuvable ou hors périmètre",
+        )));
+    }
+    Ok(Ok(None))
+}
+
+async fn collect_readonly_git_diff(
+    root: &Path,
+    base_ref: Option<&str>,
+    target_ref: Option<&str>,
+    path_filters: &[String],
+) -> (Vec<WorkspaceDiffEntry>, Vec<String>, bool) {
+    let mut args = vec![
+        String::from("--no-replace-objects"),
+        String::from("-c"),
+        String::from("core.fsmonitor=false"),
+        String::from("-c"),
+        String::from("protocol.allow=never"),
+        String::from("diff"),
+        String::from("--no-color"),
+        String::from("--no-ext-diff"),
+        String::from("--no-textconv"),
+        String::from("--unified=3"),
+    ];
+    match (base_ref, target_ref) {
+        (Some(base), Some(target)) => {
+            args.push(base.to_owned());
+            args.push(target.to_owned());
+        }
+        (Some(base), None) => args.push(base.to_owned()),
+        (None, Some(target)) => {
+            args.push(String::from("HEAD"));
+            args.push(target.to_owned());
+        }
+        (None, None) => args.push(String::from("HEAD")),
+    }
+    args.push(String::from("--"));
+    for p in path_filters {
+        args.push(p.clone());
+    }
+
+    let Ok((output_bytes, truncated)) = run_readonly_git_stdout(root, &args, 512 * 1024).await
+    else {
+        return (Vec::new(), Vec::new(), false);
+    };
+    let text = String::from_utf8_lossy(&output_bytes);
+    let (entries, lines) = parse_unified_diff(&text);
+    (entries, lines, truncated)
+}
+
+async fn run_readonly_git_stdout(
+    root: &Path,
+    args: &[String],
+    max_bytes: usize,
+) -> Result<(Vec<u8>, bool), ()> {
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.current_dir(root)
+        .args(args)
+        .env_clear()
+        .env("GIT_ATTR_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    for key in ["PATH", "HOME", "TMPDIR", "TEMP", "TMP"] {
+        if let Some(val) = std::env::var_os(key) {
+            cmd.env(key, val);
+        }
+    }
+    let mut child = cmd.spawn().map_err(|_| ())?;
+    let mut stdout = child.stdout.take().ok_or(())?;
+    let probe_limit = max_bytes.saturating_add(1);
+    let read_fut = async {
+        let mut buf = Vec::new();
+        let mut chunk = [0_u8; 8192];
+        loop {
+            let n = stdout.read(&mut chunk).await.map_err(|_| ())?;
+            if n == 0 {
+                break;
+            }
+            let remaining = probe_limit.saturating_sub(buf.len());
+            if let Some(slice) = chunk.get(..n.min(remaining)) {
+                buf.extend_from_slice(slice);
+            }
+            if buf.len() >= probe_limit {
+                break;
+            }
+        }
+        let truncated = buf.len() > max_bytes;
+        if truncated {
+            buf.truncate(max_bytes);
+        }
+        Ok::<(Vec<u8>, bool), ()>((buf, truncated))
+    };
+    let res = tokio::time::timeout(Duration::from_secs(10), read_fut)
+        .await
+        .map_err(|_| ())??;
+    let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+    Ok(res)
+}
+
+fn parse_unified_diff(text: &str) -> (Vec<WorkspaceDiffEntry>, Vec<String>) {
+    let mut entries: Vec<WorkspaceDiffEntry> = Vec::new();
+    let mut all_lines: Vec<String> = Vec::new();
+    let mut current: Option<WorkspaceDiffEntry> = None;
+
+    for raw_line in text.lines() {
+        let line = raw_line.to_owned();
+        all_lines.push(line.clone());
+        if let Some(rest) = raw_line.strip_prefix("diff --git a/") {
+            if let Some(prev) = current.take() {
+                entries.push(prev);
+            }
+            let path = rest.split(" b/").nth(1).unwrap_or(rest).to_owned();
+            current = Some(WorkspaceDiffEntry {
+                path,
+                change_kind: String::from("modified"),
+                old_digest: None,
+                new_digest: None,
+                hunks: vec![line],
+            });
+            continue;
+        }
+        if let Some(entry) = current.as_mut() {
+            if raw_line.starts_with("new file mode ") {
+                entry.change_kind = String::from("added");
+            } else if raw_line.starts_with("deleted file mode ") {
+                entry.change_kind = String::from("deleted");
+            } else if raw_line.starts_with("rename from ") {
+                entry.change_kind = String::from("renamed");
+            }
+            entry.hunks.push(line);
+        }
+    }
+    if let Some(last) = current.take() {
+        entries.push(last);
+    }
+    (entries, all_lines)
+}
+
+// ---------------------------------------------------------------------------
+// 13. GetSnapshot
+// ---------------------------------------------------------------------------
+
+async fn query_get_snapshot(
+    state: &Arc<DaemonRuntimeState>,
+    session: &AuthenticatedSession,
+    query: &QueryEnvelope,
+) -> Result<QueryResponse, IpcError> {
+    let input: GetSnapshotQuery = decode_query_payload(query)?;
+    if input.snapshot_id.trim().is_empty() {
+        return Err(invalid_projection());
+    }
+    let store = Arc::clone(&state.store);
+    let proj_filter = query.project_id;
+    let allowed = session.allowed_projects.clone();
+    let snap_id = input.snapshot_id;
+
+    let snapshot = tokio::task::spawn_blocking(move || {
+        read_snapshot_projection_ipc(&store, move |conn| {
+            read_snapshot_projection_conn(conn, &snap_id, proj_filter, allowed.as_ref())
+        })
+    })
+    .await
+    .map_err(|_| internal_ipc_error("Tâche GetSnapshot interrompue", None))?;
+
+    query_projection_response(query.request_id, unwrap_snapshot_ipc(snapshot)?)
+}
+
+fn parse_source_snapshot_kind(raw: &str) -> Result<SourceSnapshotKind, StoreError> {
+    match raw {
+        "git_snapshot" => Ok(SourceSnapshotKind::GitSnapshot),
+        "resource_snapshot" => Ok(SourceSnapshotKind::ResourceSnapshot),
+        "file_snapshot" => Ok(SourceSnapshotKind::FileSnapshot),
+        "registry_version" => Ok(SourceSnapshotKind::RegistryVersion),
+        other => Err(StoreError::InvariantViolation(format!(
+            "source_kind inconnu : '{other}'"
+        ))),
+    }
+}
+
+fn parse_snapshot_consistency(raw: &str) -> Result<SnapshotConsistency, StoreError> {
+    match raw {
+        "git_tree_coherent" => Ok(SnapshotConsistency::GitTreeCoherent),
+        "atomic_fs_coherent" => Ok(SnapshotConsistency::AtomicFsCoherent),
+        "immutable_version_coherent" => Ok(SnapshotConsistency::ImmutableVersionCoherent),
+        "unverified" => Ok(SnapshotConsistency::Unverified),
+        "inconsistent" => Ok(SnapshotConsistency::Inconsistent),
+        other => Err(StoreError::InvariantViolation(format!(
+            "consistency snapshot inconnue : '{other}'"
+        ))),
+    }
+}
+
+fn read_snapshot_projection_conn(
+    conn: &Connection,
+    snapshot_id: &str,
+    proj_filter: Option<ProjectId>,
+    allowed: Option<&HashSet<ProjectId>>,
+) -> Result<Result<SourceSnapshotProjection, IpcError>, StoreError> {
+    #[expect(clippy::type_complexity, reason = "Tuple SQLite source_snapshots")]
+    let row: Option<(
+        String,
+        String,
+        String,
+        String,
+        String,
+        i64,
+        String,
+        Option<String>,
+        i64,
+        i64,
+        i64,
+        Option<i64>,
+        String,
+    )> = conn
+        .query_row(
+            "SELECT snapshot_id, project_id, source_kind, source_ref, content_digest,
+                    generation, consistency, manifest_object_hash, policy_revision,
+                    revision, observed_at_ms, retained_until_ms, state
+             FROM source_snapshots
+             WHERE snapshot_id = ?1",
+            [snapshot_id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                    r.get(9)?,
+                    r.get(10)?,
+                    r.get(11)?,
+                    r.get(12)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((
+        id,
+        proj_s,
+        source_kind_s,
+        source_ref,
+        digest_s,
+        generation,
+        consistency_s,
+        manifest_obj_opt,
+        policy_rev,
+        rev,
+        observed_at_ms,
+        retained_until_ms,
+        state,
+    )) = row
+    else {
+        return Ok(Err(not_found_projection(
+            "Snapshot source introuvable ou masqué",
+        )));
+    };
+    let project_id = proj_s.parse::<ProjectId>()?;
+    if let Err(ipc) = enforce_query_entity_project(
+        proj_filter,
+        allowed,
+        Some(project_id),
+        "Snapshot source introuvable dans ce projet",
+    ) {
+        return Ok(Err(ipc));
+    }
+    let content_digest = digest_s.parse::<Sha256Digest>()?;
+    let manifest_object_hash = manifest_obj_opt
+        .as_deref()
+        .map(str::parse::<Sha256Digest>)
+        .transpose()?;
+    Ok(Ok(SourceSnapshotProjection {
+        snapshot_id: id,
+        project_id,
+        source_kind: parse_source_snapshot_kind(&source_kind_s)?,
+        source_ref,
+        content_digest,
+        generation: u64::try_from(generation).unwrap_or(1).max(1),
+        consistency: parse_snapshot_consistency(&consistency_s)?,
+        manifest_object_hash,
+        policy_revision: u64::try_from(policy_rev).unwrap_or(0),
+        revision: u64::try_from(rev).unwrap_or(0),
+        observed_at_ms,
+        retained_until_ms,
+        state,
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// 14 & 15. GetContextManifest & CompareContexts
+// ---------------------------------------------------------------------------
+
+async fn query_get_context_manifest(
+    state: &Arc<DaemonRuntimeState>,
+    session: &AuthenticatedSession,
+    query: &QueryEnvelope,
+) -> Result<QueryResponse, IpcError> {
+    let input: GetContextManifestQuery = decode_query_payload(query)?;
+    if input.manifest_id.is_none() && input.session_id.is_none() && input.invocation_id.is_none() {
+        return Err(invalid_projection());
+    }
+    let store = Arc::clone(&state.store);
+    let proj_filter = query.project_id;
+    let allowed = session.allowed_projects.clone();
+    let now_ms = state.store.config().clock.now_ms();
+
+    let snapshot = tokio::task::spawn_blocking(move || {
+        read_snapshot_projection_ipc(&store, move |conn| {
+            read_context_manifest_projection_conn(
+                conn,
+                &input,
+                proj_filter,
+                allowed.as_ref(),
+                now_ms,
+            )
+        })
+    })
+    .await
+    .map_err(|_| internal_ipc_error("Tâche GetContextManifest interrompue", None))?;
+
+    query_projection_response(query.request_id, unwrap_snapshot_ipc(snapshot)?)
+}
+
+fn resolve_target_manifest_id_conn(
+    conn: &Connection,
+    input: &GetContextManifestQuery,
+    proj_filter: Option<ProjectId>,
+    allowed: Option<&HashSet<ProjectId>>,
+) -> Result<Result<ManifestId, IpcError>, StoreError> {
+    let mut target_manifest = input.manifest_id;
+
+    if let Some(sid) = input.session_id {
+        let sess_row: Option<(Option<String>, Option<String>)> = conn
+            .query_row(
+                "SELECT s.head_manifest_id, a.project_id
+                 FROM sessions s
+                 JOIN agents a ON a.agent_id = s.agent_id
+                 WHERE s.session_id = ?1",
+                [sid.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((head_opt, proj_opt)) = sess_row else {
+            return Ok(Err(not_found_projection("Session introuvable ou masquée")));
+        };
+        if let Err(ipc) = enforce_query_entity_project(
+            proj_filter,
+            allowed,
+            parse_opt_project_id(proj_opt.as_deref())?,
+            "Session introuvable dans ce projet",
+        ) {
+            return Ok(Err(ipc));
+        }
+        let Some(head_s) = head_opt else {
+            return Ok(Err(not_found_projection(
+                "Session sans manifeste de contexte",
+            )));
+        };
+        let head_id: ManifestId = head_s.parse()?;
+        if let Some(explicit) = target_manifest
+            && explicit != head_id
+        {
+            return Ok(Err(not_found_projection(
+                "Le manifeste demandé ne correspond pas à la session",
+            )));
+        }
+        target_manifest = Some(head_id);
+    }
+
+    if let Some(inv_id) = input.invocation_id {
+        let inv_row: Option<(String, String, Option<String>)> = conn
+            .query_row(
+                "SELECT i.context_manifest_id, i.session_id, a.project_id
+                 FROM invocations i
+                 JOIN agents a ON a.agent_id = i.agent_id
+                 WHERE i.invocation_id = ?1",
+                [inv_id.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((inv_manifest_s, inv_session_s, proj_opt)) = inv_row else {
+            return Ok(Err(not_found_projection(
+                "Invocation introuvable ou masquée",
+            )));
+        };
+        if let Err(ipc) = enforce_query_entity_project(
+            proj_filter,
+            allowed,
+            parse_opt_project_id(proj_opt.as_deref())?,
+            "Invocation introuvable dans ce projet",
+        ) {
+            return Ok(Err(ipc));
+        }
+        if let Some(expected_sid) = input.session_id
+            && expected_sid.to_string() != inv_session_s
+        {
+            return Ok(Err(not_found_projection(
+                "L'invocation n'appartient pas à cette session",
+            )));
+        }
+        let inv_man_id: ManifestId = inv_manifest_s.parse()?;
+        if let Some(explicit) = target_manifest
+            && explicit != inv_man_id
+        {
+            return Ok(Err(not_found_projection(
+                "Le manifeste demandé ne correspond pas à l'invocation",
+            )));
+        }
+        target_manifest = Some(inv_man_id);
+    }
+
+    Ok(target_manifest.ok_or_else(invalid_projection))
+}
+
+type ManifestRow = (
+    String,
+    String,
+    Option<String>,
+    i64,
+    String,
+    i64,
+    Option<String>,
+    i64,
+    Option<String>,
+);
+
+fn build_manifest_projection_from_row(
+    conn: &Connection,
+    row: ManifestRow,
+    proj_filter: Option<ProjectId>,
+    allowed: Option<&HashSet<ProjectId>>,
+    now_ms: TimestampMs,
+) -> Result<Result<ContextManifestProjection, IpcError>, StoreError> {
+    let (
+        m_id,
+        session_id,
+        parent_manifest_id,
+        base_rev,
+        content_hash_s,
+        schema_ver,
+        obj_state_opt,
+        created_at_ms,
+        proj_opt,
+    ) = row;
+    let project_id = parse_opt_project_id(proj_opt.as_deref())?;
+    if let Err(ipc) = enforce_query_entity_project(
+        proj_filter,
+        allowed,
+        project_id,
+        "Manifeste introuvable dans ce projet",
+    ) {
+        return Ok(Err(ipc));
+    }
+    let availability = match obj_state_opt.as_deref() {
+        Some("live") => "available",
+        Some("tombstone") => "purged",
+        _ => "unavailable",
+    };
+    let transmitted: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM model_call_manifests WHERE context_manifest_id = ?1)",
+        [&m_id],
+        |r| r.get(0),
+    )?;
+    let transmission_state = if transmitted {
+        "transmitted"
+    } else {
+        "not_transmitted"
+    };
+    let mut dec_stmt = conn.prepare(
+        "SELECT decision_id FROM domain_decisions
+         WHERE decision_kind = 'declassification'
+           AND verdict = 'approved'
+           AND project_id IS ?1
+           AND json_valid(payload_json)
+           AND CAST(json_extract(payload_json, '$.valid_until_ms') AS INTEGER) > ?2
+           AND (subject_id = ?3 OR json_extract(payload_json, '$.content_digest') = ?4)
+         ORDER BY created_at_ms ASC",
+    )?;
+    let proj_s = project_id.map(|p| p.to_string());
+    let declassification_refs: Vec<String> = dec_stmt
+        .query_map(
+            rusqlite::params![proj_s, now_ms.as_i64(), m_id, content_hash_s],
+            |r| r.get(0),
+        )?
+        .collect::<Result<_, _>>()?;
+    let entry_count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM session_entries WHERE session_id = ?1 AND entry_seq <= ?2",
+        rusqlite::params![session_id, base_rev],
+        |r| r.get(0),
+    )?;
+    Ok(Ok(ContextManifestProjection {
+        manifest_id: m_id,
+        session_id,
+        parent_manifest_id,
+        base_session_revision: u64::try_from(base_rev).unwrap_or(0),
+        content_hash: content_hash_s.parse()?,
+        schema_version: u32::try_from(schema_ver).unwrap_or(1),
+        availability: String::from(availability),
+        transmission_state: String::from(transmission_state),
+        selection: format!("session_entries_up_to_seq:{base_rev};count={entry_count}"),
+        declassification_refs,
+        created_at_ms,
+    }))
+}
+
+fn read_context_manifest_projection_conn(
+    conn: &Connection,
+    input: &GetContextManifestQuery,
+    proj_filter: Option<ProjectId>,
+    allowed: Option<&HashSet<ProjectId>>,
+    now_ms: TimestampMs,
+) -> Result<Result<ContextManifestProjection, IpcError>, StoreError> {
+    let manifest_id = match resolve_target_manifest_id_conn(conn, input, proj_filter, allowed)? {
+        Ok(id) => id,
+        Err(ipc) => return Ok(Err(ipc)),
+    };
+    let row: Option<ManifestRow> = conn
+        .query_row(
+            "SELECT m.manifest_id, m.session_id, m.parent_manifest_id, m.base_session_revision,
+                    m.content_hash, m.schema_version, o.state, m.created_at_ms, a.project_id
+             FROM context_manifests m
+             JOIN sessions s ON s.session_id = m.session_id
+             JOIN agents a ON a.agent_id = s.agent_id
+             LEFT JOIN object_records o ON o.object_hash = m.content_hash
+             WHERE m.manifest_id = ?1",
+            [manifest_id.to_string()],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some(row) = row else {
+        return Ok(Err(not_found_projection(
+            "Manifeste de contexte introuvable ou masqué",
+        )));
+    };
+    build_manifest_projection_from_row(conn, row, proj_filter, allowed, now_ms)
+}
+
+async fn query_compare_contexts(
+    state: &Arc<DaemonRuntimeState>,
+    session: &AuthenticatedSession,
+    query: &QueryEnvelope,
+) -> Result<QueryResponse, IpcError> {
+    let input: CompareContextsQuery = decode_query_payload(query)?;
+    let (offset, limit) = parse_page_params(
+        input.page_size,
+        input.opaque_cursor.as_deref(),
+        DEFAULT_PAGE_SIZE,
+    )?;
+    let store = Arc::clone(&state.store);
+    let proj_filter = query.project_id;
+    let allowed = session.allowed_projects.clone();
+
+    let snapshot = tokio::task::spawn_blocking(move || {
+        read_snapshot_projection_ipc(&store, move |conn| {
+            read_compare_contexts_conn(conn, &input, proj_filter, allowed.as_ref(), offset, limit)
+        })
+    })
+    .await
+    .map_err(|_| internal_ipc_error("Tâche CompareContexts interrompue", None))?;
+
+    query_projection_response(query.request_id, unwrap_snapshot_ipc(snapshot)?)
+}
+
+struct ManifestProjectAvailability {
+    project_id: Option<ProjectId>,
+    session_id: String,
+    content_hash: String,
+    base_rev: i64,
+    object_state: String,
+    schema_ver: u32,
+}
+
+fn read_manifest_project_and_availability(
+    conn: &Connection,
+    manifest_id: ManifestId,
+) -> Result<Option<ManifestProjectAvailability>, StoreError> {
+    let row: Option<(Option<String>, String, String, i64, String, i64)> = conn
+        .query_row(
+            "SELECT a.project_id, m.session_id, m.content_hash, m.base_session_revision,
+                    COALESCE(o.state, 'unavailable'), m.schema_version
+             FROM context_manifests m
+             JOIN sessions s ON s.session_id = m.session_id
+             JOIN agents a ON a.agent_id = s.agent_id
+             LEFT JOIN object_records o ON o.object_hash = m.content_hash
+             WHERE m.manifest_id = ?1",
+            [manifest_id.to_string()],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
+        )
+        .optional()?;
+    row.map(
+        |(proj_s, session_id, hash_s, base_rev, obj_state, schema_ver)| {
+            Ok(ManifestProjectAvailability {
+                project_id: parse_opt_project_id(proj_s.as_deref())?,
+                session_id,
+                content_hash: hash_s,
+                base_rev,
+                object_state: obj_state,
+                schema_ver: u32::try_from(schema_ver).unwrap_or(1),
+            })
+        },
+    )
+    .transpose()
+}
+
+fn collect_manifest_ancestors_conn(
+    conn: &Connection,
+    start: ManifestId,
+) -> Result<Vec<ManifestId>, StoreError> {
+    let mut chain = Vec::new();
+    let mut visited = HashSet::new();
+    let mut current = Some(start);
+    while let Some(mid) = current {
+        if !visited.insert(mid) {
+            return Err(StoreError::StorageCorrupt(format!(
+                "cycle détecté dans parent_manifest_id pour '{mid}'"
+            )));
+        }
+        chain.push(mid);
+        let parent_opt: Option<Option<String>> = conn
+            .query_row(
+                "SELECT parent_manifest_id FROM context_manifests WHERE manifest_id = ?1",
+                [mid.to_string()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(Some(parent_s)) = parent_opt else {
+            break;
+        };
+        current = Some(parent_s.parse::<ManifestId>()?);
+    }
+    Ok(chain)
+}
+
+fn compute_ancestry_in_snapshot_conn(
+    conn: &Connection,
+    left_id: ManifestId,
+    left_session: &str,
+    right_id: ManifestId,
+    right_session: &str,
+) -> Result<ContextAncestryRelation, StoreError> {
+    if left_id == right_id {
+        return Ok(ContextAncestryRelation::Identical);
+    }
+    if left_session != right_session {
+        return Ok(ContextAncestryRelation::DifferentSessions);
+    }
+    let left_chain = collect_manifest_ancestors_conn(conn, left_id)?;
+    let right_chain = collect_manifest_ancestors_conn(conn, right_id)?;
+    if right_chain.contains(&left_id) {
+        Ok(ContextAncestryRelation::LeftAncestorOfRight)
+    } else if left_chain.contains(&right_id) {
+        Ok(ContextAncestryRelation::RightAncestorOfLeft)
+    } else {
+        Ok(ContextAncestryRelation::Divergent)
+    }
+}
+
+fn build_compare_context_entries(
+    left_digest: Sha256Digest,
+    right_digest: Sha256Digest,
+    left_rev: i64,
+    right_rev: i64,
+    left_schema: u32,
+    right_schema: u32,
+    ancestry_summary: &str,
+) -> Vec<ContextDiffEntry> {
+    vec![
+        ContextDiffEntry {
+            section: String::from("content"),
+            change_kind: String::from(if left_digest == right_digest {
+                "unchanged"
+            } else {
+                "modified"
+            }),
+            left_digest: Some(left_digest),
+            right_digest: Some(right_digest),
+            summary: format!("généalogie: {ancestry_summary}"),
+        },
+        ContextDiffEntry {
+            section: String::from("session_revision"),
+            change_kind: String::from(if left_rev == right_rev {
+                "unchanged"
+            } else {
+                "modified"
+            }),
+            left_digest: None,
+            right_digest: None,
+            summary: format!(
+                "base_session_revision: {left_rev} -> {right_rev}; schema: v{left_schema} -> v{right_schema}"
+            ),
+        },
+    ]
+}
+
+fn read_compare_contexts_conn(
+    conn: &Connection,
+    input: &CompareContextsQuery,
+    proj_filter: Option<ProjectId>,
+    allowed: Option<&HashSet<ProjectId>>,
+    offset: usize,
+    limit: usize,
+) -> Result<Result<CompareContextsResponse, IpcError>, StoreError> {
+    let Some(left) = read_manifest_project_and_availability(conn, input.left_manifest_id)? else {
+        return Ok(Err(not_found_projection(
+            "Manifeste de gauche introuvable ou masqué",
+        )));
+    };
+    if let Err(ipc) = enforce_query_entity_project(
+        proj_filter,
+        allowed,
+        left.project_id,
+        "Manifeste de gauche introuvable dans ce projet",
+    ) {
+        return Ok(Err(ipc));
+    }
+
+    let Some(right) = read_manifest_project_and_availability(conn, input.right_manifest_id)? else {
+        return Ok(Err(not_found_projection(
+            "Manifeste de droite introuvable ou masqué",
+        )));
+    };
+    if let Err(ipc) = enforce_query_entity_project(
+        proj_filter,
+        allowed,
+        right.project_id,
+        "Manifeste de droite introuvable dans ce projet",
+    ) {
+        return Ok(Err(ipc));
+    }
+
+    let left_digest: Sha256Digest = left.content_hash.parse()?;
+    let right_digest: Sha256Digest = right.content_hash.parse()?;
+    let mut missing_sections = Vec::new();
+    if left.object_state != "live" {
+        missing_sections.push(format!("left.content ({})", left.object_state));
+    }
+    if right.object_state != "live" {
+        missing_sections.push(format!("right.content ({})", right.object_state));
+    }
+
+    let ancestry = compute_ancestry_in_snapshot_conn(
+        conn,
+        input.left_manifest_id,
+        &left.session_id,
+        input.right_manifest_id,
+        &right.session_id,
+    )?;
+    let ancestry_summary = match ancestry {
+        ContextAncestryRelation::Identical => "identique",
+        ContextAncestryRelation::LeftAncestorOfRight => "gauche ancêtre de droite",
+        ContextAncestryRelation::RightAncestorOfLeft => "droite ancêtre de gauche",
+        ContextAncestryRelation::Divergent => "branches divergentes",
+        ContextAncestryRelation::DifferentSessions => "sessions distinctes",
+    };
+
+    let entries_all = build_compare_context_entries(
+        left_digest,
+        right_digest,
+        left.base_rev,
+        right.base_rev,
+        left.schema_ver,
+        right.schema_ver,
+        ancestry_summary,
+    );
+    let total = entries_all.len();
+    let slice: Vec<ContextDiffEntry> = entries_all.into_iter().skip(offset).take(limit).collect();
+    let truncated = offset.saturating_add(limit) < total;
+    let next_cursor = truncated.then(|| format!("offset:{}", offset.saturating_add(limit)));
+
+    Ok(Ok(CompareContextsResponse {
+        left_manifest_id: input.left_manifest_id,
+        right_manifest_id: input.right_manifest_id,
+        entries: slice,
+        missing_sections,
+        truncated,
+        next_cursor,
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// 16. SearchEvents
+// ---------------------------------------------------------------------------
+
+async fn query_search_events(
+    state: &Arc<DaemonRuntimeState>,
+    session: &AuthenticatedSession,
+    query: &QueryEnvelope,
+) -> Result<QueryResponse, IpcError> {
+    let input: SearchEventsQuery = decode_query_payload(query)?;
+    let (offset, limit) = parse_page_params(
+        input.page_size,
+        input.opaque_cursor.as_deref(),
+        DEFAULT_PAGE_SIZE,
+    )?;
+    if let (Some(after), Some(before)) = (input.after_sequence, input.before_sequence)
+        && after.as_u64() >= before.as_u64()
+    {
+        return Err(invalid_projection());
+    }
+    let store = Arc::clone(&state.store);
+    let proj_filter = query.project_id;
+    let allowed = session.allowed_projects.clone();
+
+    let snapshot = tokio::task::spawn_blocking(move || {
+        read_snapshot_projection(&store, move |conn| {
+            search_events_page_conn(conn, &input, proj_filter, allowed.as_ref(), offset, limit)
+        })
+    })
+    .await
+    .map_err(|_| internal_ipc_error("Tâche SearchEvents interrompue", None))?
+    .map_err(|e| store_error_to_ipc_error(&e, None))?;
+
+    query_projection_response(query.request_id, snapshot)
+}
+
+fn search_events_page_conn(
+    conn: &Connection,
+    input: &SearchEventsQuery,
+    proj_filter: Option<ProjectId>,
+    allowed: Option<&HashSet<ProjectId>>,
+    offset: usize,
+    limit: usize,
+) -> Result<SearchEventsResponse, StoreError> {
+    let daemon = read_daemon_row_conn(conn)?;
+    let agg_str = input.aggregate_id.map(|id| id.to_string());
+    let after_i64 = input
+        .after_sequence
+        .map(|s| i64::try_from(s.as_u64()).unwrap_or(i64::MAX));
+    let before_i64 = input
+        .before_sequence
+        .map(|s| i64::try_from(s.as_u64()).unwrap_or(i64::MAX));
+    let text_needle = input.query.as_deref().map(str::to_lowercase);
+
+    let mut stmt = conn.prepare(
+        "SELECT event_id, stream_id, sequence, event_type, schema_version, occurred_at_ms,
+                recorded_at_ms, project_id, aggregate_id, aggregate_revision, actor_ref,
+                correlation_id, causation_kind, causation_id, command_id, payload_hash,
+                payload_json, sensitivity
+         FROM events
+         WHERE stream_id = ?1
+           AND (?2 IS NULL OR event_type = ?2)
+           AND (?3 IS NULL OR aggregate_id = ?3)
+           AND (?4 IS NULL OR sequence > ?4)
+           AND (?5 IS NULL OR sequence <= ?5)
+         ORDER BY sequence DESC",
+    )?;
+    let mut rows = stmt.query(rusqlite::params![
+        daemon.stream_id.to_string(),
+        input.event_type,
+        agg_str,
+        after_i64,
+        before_i64
+    ])?;
+
+    let mut matched = Vec::new();
+    while let Some(r) = rows.next()? {
+        let ev = row_to_event_envelope(r)?;
+        if !project_row_visible(ev.project_id, proj_filter, allowed) {
+            continue;
+        }
+        if let Some(ref needle) = text_needle {
+            let haystack = format!(
+                "{} {} {}",
+                ev.event_type.to_lowercase(),
+                ev.actor_ref.to_lowercase(),
+                serde_json::to_string(&ev.payload)
+                    .unwrap_or_default()
+                    .to_lowercase()
+            );
+            if !haystack.contains(needle.as_str()) {
+                continue;
+            }
+        }
+        matched.push(ev);
+    }
+
+    let slice: Vec<EventEnvelope> = matched
+        .into_iter()
+        .skip(offset)
+        .take(limit.saturating_add(1))
+        .collect();
+    let (items, next_cursor) = finalize_page(slice, offset, limit);
+    Ok(SearchEventsResponse { items, next_cursor })
+}
+
+// ---------------------------------------------------------------------------
+// 17. StopProcess (command)
+// ---------------------------------------------------------------------------
+
+struct ProcessTargetInfo {
+    process_id: ProcessId,
+    process_run_uuid: ProcessRunUuid,
+    terminal_id: Option<TerminalId>,
+    lease_id: Option<String>,
+    lease_fence: Option<u64>,
+    host_id: Option<String>,
+    project_id: Option<ProjectId>,
+    action_id: unleash_domain::ActionId,
+}
+
+fn validate_stop_process_target(
+    cmd: &CommandEnvelope,
+    cmd_project: ProjectId,
+    payload: &StopProcessPayload,
+    target: &ProcessTargetInfo,
+) -> Result<(), IpcError> {
+    let cid = cmd.command_id;
+    if target.project_id != Some(cmd_project) {
+        return Err(
+            not_found_projection("Processus cible introuvable ou masqué").with_command_id(cid),
+        );
+    }
+    if let Some(expected_term) = payload.terminal_id
+        && target.terminal_id != Some(expected_term)
+    {
+        return Err(invalid_command_arg(
+            cid,
+            "StopProcess : terminal_id divergent pour ce processus",
+        ));
+    }
+    if let Some(expected_run) = payload.process_run_uuid
+        && target.process_run_uuid != expected_run
+    {
+        return Err(store_error_to_ipc_error(
+            &StoreError::StaleFence {
+                message: String::from("process_run_uuid divergent sur StopProcess"),
+            },
+            Some(cid),
+        ));
+    }
+    if target.process_id.as_uuid() != cmd.aggregate_id
+        && target.terminal_id.map(|t| t.as_uuid()) != Some(cmd.aggregate_id)
+        && target.process_run_uuid.as_uuid() != cmd.aggregate_id
+    {
+        return Err(invalid_command_arg(
+            cid,
+            "StopProcess : aggregate_id doit identifier le processus, son terminal ou son process_run_uuid",
+        ));
+    }
+    if let Some(expected_lease) = payload.lease_id
+        && target.lease_id.as_deref() != Some(expected_lease.to_string().as_str())
+    {
+        return Err(store_error_to_ipc_error(
+            &StoreError::StaleFence {
+                message: String::from("lease_id divergent sur StopProcess"),
+            },
+            Some(cid),
+        ));
+    }
+    if let Some(expected_fence) = payload.fence
+        && target.lease_fence != Some(expected_fence)
+    {
+        return Err(store_error_to_ipc_error(
+            &StoreError::StaleFence {
+                message: String::from("fence divergent sur StopProcess"),
+            },
+            Some(cid),
+        ));
+    }
+    if target.host_id.is_some() && target.lease_fence.is_none_or(|fence| fence == 0) {
+        return Err(store_error_to_ipc_error(
+            &StoreError::StaleFence {
+                message: String::from(
+                    "fence de bail actif requis pour signaler l'hôte de processus",
+                ),
+            },
+            Some(cid),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_stop_process_inputs(
+    cmd: &CommandEnvelope,
+    payload: &StopProcessPayload,
+) -> Result<ProjectId, IpcError> {
+    let cid = cmd.command_id;
+    let Some(cmd_project) = cmd.project_id else {
+        return Err(invalid_command_arg(
+            cid,
+            "StopProcess requiert un project_id explicite",
+        ));
+    };
+    if let Some(grace) = payload.grace_timeout_ms
+        && grace > 3_600_000
+    {
+        return Err(invalid_command_arg(
+            cid,
+            "StopProcess : grace_timeout_ms dépasse 3600000 ms",
+        ));
+    }
+    if payload.process_id.is_some_and(|p| p.as_uuid().is_nil())
+        || payload.terminal_id.is_some_and(|t| t.as_uuid().is_nil())
+        || payload
+            .process_run_uuid
+            .is_some_and(|r| r.as_uuid().is_nil())
+        || (payload.process_id.is_none()
+            && payload.terminal_id.is_none()
+            && payload.process_run_uuid.is_none()
+            && cmd.aggregate_id.is_nil())
+    {
+        return Err(invalid_command_arg(
+            cid,
+            "StopProcess : identifiant de processus, terminal ou process_run_uuid requis",
+        ));
+    }
+    Ok(cmd_project)
+}
+
+async fn handle_stop_process_command(
+    state: &Arc<DaemonRuntimeState>,
+    session: &AuthenticatedSession,
+    cmd: &CommandEnvelope,
+) -> Result<CommandReceipt, IpcError> {
+    let cid = cmd.command_id;
+    let _wire_guard = acquire_wire_command_lock(&session.actor_id, cid).await;
+    let payload: StopProcessPayload = decode_command_payload(cmd, "Payload StopProcess invalide")?;
+    let wire_digest =
+        match preflight_wire_command_blocking(&state.store, &session.actor_id, cmd, true).await? {
+            WireCommandPreflight::Replay(replay) => return Ok(replay),
+            WireCommandPreflight::Proceed(d) | WireCommandPreflight::ProceedExistingReceipt(d) => d,
+        };
+    let cmd_project = validate_stop_process_inputs(cmd, &payload)?;
+
+    let store = Arc::clone(&state.store);
+    let p_id_arg = payload.process_id;
+    let t_id_arg = payload.terminal_id;
+    let run_uuid_arg = payload.process_run_uuid;
+    let aggregate_id = cmd.aggregate_id;
+    let target = tokio::task::spawn_blocking(move || {
+        store.read_snapshot(move |conn, _ctx| {
+            resolve_stop_process_target_conn(conn, p_id_arg, t_id_arg, run_uuid_arg, aggregate_id)
+        })
+    })
+    .await
+    .map_err(|_| internal_ipc_error("Lecture cible StopProcess interrompue", Some(cid)))?
+    .map_err(|e| store_error_to_ipc_error(&e, Some(cid)))?
+    .ok_or_else(|| {
+        not_found_projection("Processus cible introuvable ou masqué").with_command_id(cid)
+    })?;
+
+    validate_stop_process_target(cmd, cmd_project, &payload, &target)?;
+
+    let reason = payload
+        .reason
+        .unwrap_or_else(|| String::from("arrêt contrôlé demandé via IPC"));
+    let req = StopProcessRequest {
+        command_id: cmd.command_id,
+        request_id: cmd.request_id,
+        actor_id: session.actor_id.clone(),
+        authority_generation: cmd.authority_generation,
+        process_id: target.process_id,
+        process_run_uuid: payload.process_run_uuid.unwrap_or(target.process_run_uuid),
+        expected_revision: cmd.expected_revision,
+        reason,
+    };
+
+    let store_exec = Arc::clone(&state.store);
+    let commit = tokio::task::spawn_blocking(move || store_exec.stop_process(req))
+        .await
+        .map_err(|_| internal_ipc_error("Exécution StopProcess interrompue", Some(cid)))?
+        .map_err(|e| store_error_to_ipc_error(&e, Some(cid)))?;
+
+    record_wire_sidecar_blocking(&state.store, &session.actor_id, cmd, wire_digest).await;
+
+    if !commit.replayed {
+        publish_committed_events_ordered(
+            state,
+            commit.receipt.event_cursor.stream_id,
+            commit.receipt.event_cursor.sequence.as_u64(),
+            1,
+            &[],
+        )
+        .await;
+        if let Some(host_id) = target.host_id
+            && let Some(lease_fence) = target.lease_fence
+        {
+            signal_process_host_stop_if_present(
+                state,
+                host_id,
+                target.process_id,
+                target.process_run_uuid,
+                target.action_id,
+                lease_fence,
+                wire_digest,
+                cmd_project,
+                payload.grace_timeout_ms == Some(0),
+            )
+            .await;
+        }
+    }
+    Ok(commit.receipt)
+}
+
+fn resolve_stop_process_target_conn(
+    conn: &Connection,
+    process_id: Option<ProcessId>,
+    terminal_id: Option<TerminalId>,
+    run_uuid: Option<ProcessRunUuid>,
+    aggregate_id: Uuid,
+) -> Result<Option<ProcessTargetInfo>, StoreError> {
+    struct StopProcessTargetRow {
+        pid_s: String,
+        pr_uuid_s: String,
+        term_opt: Option<String>,
+        lease_id: Option<String>,
+        fence_opt: Option<i64>,
+        host_id: Option<String>,
+        proj_opt: Option<String>,
+        action_id_s: String,
+    }
+
+    let p_str = process_id.map(|p| p.to_string());
+    let t_str = terminal_id.map(|t| t.to_string());
+    let r_str = run_uuid.map(|u| u.to_string());
+    let agg_str = aggregate_id.to_string();
+
+    let use_agg = p_str.is_none() && t_str.is_none() && r_str.is_none();
+    if use_agg && aggregate_id.is_nil() {
+        return Ok(None);
+    }
+    let row = conn
+        .query_row(
+            "SELECT p.process_id, p.process_run_uuid, t.terminal_id, t.lease_id, l.fence,
+                    p.host_id, COALESCE(a.project_id, m.project_id), p.action_id
+             FROM processes p
+             JOIN actions a ON a.action_id = p.action_id
+             LEFT JOIN terminal_sessions t ON t.process_id = p.process_id
+             LEFT JOIN resource_leases l ON l.lease_id = t.lease_id
+             LEFT JOIN missions m ON m.mission_id = t.mission_id
+             WHERE (?1 IS NULL OR p.process_id = ?1)
+               AND (?2 IS NULL OR t.terminal_id = ?2)
+               AND (?3 IS NULL OR p.process_run_uuid = ?3)
+               AND (?4 = 0 OR p.process_id = ?5 OR t.terminal_id = ?5 OR p.process_run_uuid = ?5)
+             LIMIT 1",
+            rusqlite::params![p_str, t_str, r_str, i64::from(use_agg), agg_str],
+            |r| {
+                Ok(StopProcessTargetRow {
+                    pid_s: r.get(0)?,
+                    pr_uuid_s: r.get(1)?,
+                    term_opt: r.get(2)?,
+                    lease_id: r.get(3)?,
+                    fence_opt: r.get(4)?,
+                    host_id: r.get(5)?,
+                    proj_opt: r.get(6)?,
+                    action_id_s: r.get(7)?,
+                })
+            },
+        )
+        .optional()?;
+
+    let Some(target) = row else {
+        return Ok(None);
+    };
+    Ok(Some(ProcessTargetInfo {
+        process_id: target.pid_s.parse()?,
+        process_run_uuid: target.pr_uuid_s.parse()?,
+        terminal_id: target.term_opt.as_deref().map(str::parse).transpose()?,
+        lease_id: target.lease_id,
+        lease_fence: target.fence_opt.and_then(|v| u64::try_from(v).ok()),
+        host_id: target.host_id,
+        project_id: parse_opt_project_id(target.proj_opt.as_deref())?,
+        action_id: target.action_id_s.parse()?,
+    }))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Signalement hôte typé nécessitant identités process, bail, digest et délai d'escalade"
+)]
+async fn signal_process_host_stop_if_present(
+    state: &Arc<DaemonRuntimeState>,
+    host_id: String,
+    process_id: ProcessId,
+    process_run_uuid: ProcessRunUuid,
+    action_id: unleash_domain::ActionId,
+    lease_fence: u64,
+    command_digest: Sha256Digest,
+    project_id: ProjectId,
+    escalate_to_sigkill: bool,
+) {
+    let data_root = state.store.config().data_root.clone();
+    let authority = state.authority_generation;
+    let epoch = state.daemon_epoch;
+    let cmd_id = CommandId::from_uuid(state.store.config().id_generator.new_uuid());
+    let host_for_log = host_id.clone();
+    let res = tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let runtime_dir = data_root.join("process-hosts").join(&host_id);
+        let socket_path = runtime_dir.join(unleash_process_host::HOST_SOCKET_FILENAME);
+        let secret_path = runtime_dir.join(unleash_process_host::CONTROL_SECRET_FILENAME);
+        if !socket_path.exists() || !secret_path.exists() {
+            return Err(format!(
+                "canal hôte absent pour '{}' ({})",
+                host_id,
+                socket_path.display()
+            ));
+        }
+        let secret = unleash_process_host::load_control_secret(&secret_path)
+            .map_err(|e| format!("lecture secret hôte '{host_id}': {e}"))?;
+        let fence = unleash_domain::Fence::new(lease_fence);
+        let mut client = unleash_process_host::HostClient::connect(
+            &socket_path,
+            process_run_uuid,
+            authority,
+            epoch,
+            fence,
+        )
+        .map_err(|e| format!("connexion hôte '{host_id}': {e}"))?;
+        let header = client.make_header(cmd_id, action_id, command_digest);
+        let response = client
+            .call(&unleash_process_host::HostRequest::Stop {
+                header,
+                secret: secret.expose_secret().to_owned(),
+                escalate_to_sigkill,
+                known_descendant_pids: Vec::new(),
+            })
+            .map_err(|e| format!("appel Stop hôte '{host_id}': {e}"))?;
+        match response {
+            unleash_process_host::HostResponse::Error { error } => Err(format!(
+                "rejet hôte '{host_id}' ({:?}): {}",
+                error.code, error.message
+            )),
+            _ => Ok(()),
+        }
+    })
+    .await;
+
+    let err_detail = match res {
+        Ok(Ok(())) => None,
+        Ok(Err(detail)) => Some(detail),
+        Err(join_err) => Some(format!("tâche signalement hôte interrompue : {join_err}")),
+    };
+    if let Some(detail) = err_detail {
+        tracing::warn!(
+            process_id = %process_id,
+            host_id = %host_for_log,
+            error = %detail,
+            "Échec du signalement StopProcess vers unleash-process-host"
+        );
+        let store = Arc::clone(&state.store);
+        let _ = tokio::task::spawn_blocking(move || {
+            store.record_alert(NewAlertSpec {
+                alert_id: format!("stop-process-host-signal:{process_id}"),
+                kind: String::from("process_host_signal_failed"),
+                severity: AlertSeverity::Warning,
+                blocking: false,
+                project_id: Some(project_id),
+                subject_kind: String::from("process"),
+                subject_id: process_id.to_string(),
+                title: String::from("Signalement arrêt processus échoué"),
+                summary: detail,
+                reason_code: Some(String::from("HOST_RPC_FAILED")),
+                evidence_ref: None,
+                allowed_operations: vec![
+                    String::from("StopProcess"),
+                    String::from("ReconcileProcess"),
+                ],
+            })
+        })
+        .await;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 18. RetireWorktree (command)
+// ---------------------------------------------------------------------------
+
+async fn preflight_retire_worktree(
+    state: &DaemonRuntimeState,
+    cid: CommandId,
+    cmd_project: ProjectId,
+    worktree_id: WorktreeId,
+    client_path: Option<&str>,
+) -> Result<(String, String), IpcError> {
+    let store_read = Arc::clone(&state.store);
+    let wt_str = worktree_id.to_string();
+    let wt_meta_opt =
+        tokio::task::spawn_blocking(move || {
+            store_read.read_snapshot(move |conn, _ctx| {
+                conn.query_row(
+                "SELECT project_id, canonical_path, state FROM worktrees WHERE worktree_id = ?1",
+                [&wt_str],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
+            )
+            .optional()
+            .map_err(StoreError::from_rusqlite)
+            })
+        })
+        .await
+        .map_err(|_| internal_ipc_error("Lecture worktree RetireWorktree interrompue", Some(cid)))?
+        .map_err(|e| store_error_to_ipc_error(&e, Some(cid)))?;
+
+    let Some((wt_proj_s, wt_canonical_path, wt_state)) = wt_meta_opt else {
+        return Err(
+            not_found_projection("Worktree cible introuvable ou masqué").with_command_id(cid)
+        );
+    };
+    let wt_proj: ProjectId = wt_proj_s
+        .parse()
+        .map_err(|e: unleash_domain::IdValidationError| invalid_command_arg(cid, &e.to_string()))?;
+    if wt_proj != cmd_project {
+        return Err(
+            not_found_projection("Worktree cible introuvable ou masqué").with_command_id(cid)
+        );
+    }
+    if let Some(cp) = client_path {
+        let same_raw = cp == wt_canonical_path;
+        let same_canon = if same_raw {
+            true
+        } else {
+            let (cp_canon, wt_canon) = tokio::join!(
+                tokio::fs::canonicalize(cp),
+                tokio::fs::canonicalize(&wt_canonical_path)
+            );
+            cp_canon
+                .ok()
+                .zip(wt_canon.ok())
+                .is_some_and(|(a, b)| a == b)
+        };
+        if !same_canon {
+            return Err(invalid_command_arg(
+                cid,
+                "RetireWorktree : path ne correspond pas au canonical_path enregistré",
+            ));
+        }
+    }
+    Ok((wt_canonical_path, wt_state))
+}
+
+async fn handle_retire_worktree_command(
+    state: &Arc<DaemonRuntimeState>,
+    session: &AuthenticatedSession,
+    cmd: &CommandEnvelope,
+) -> Result<CommandReceipt, IpcError> {
+    let cid = cmd.command_id;
+    let _wire_guard = acquire_wire_command_lock(&session.actor_id, cid).await;
+    let payload: RetireWorktreePayload =
+        decode_command_payload(cmd, "Payload RetireWorktree invalide")?;
+    let (wire_digest, existing_receipt) =
+        match preflight_wire_command_blocking(&state.store, &session.actor_id, cmd, true).await? {
+            WireCommandPreflight::Replay(replay) => return Ok(replay),
+            WireCommandPreflight::Proceed(d) => (d, false),
+            WireCommandPreflight::ProceedExistingReceipt(d) => (d, true),
+        };
+
+    let Some(cmd_project) = cmd.project_id else {
+        return Err(invalid_command_arg(
+            cid,
+            "RetireWorktree requiert un project_id explicite",
+        ));
+    };
+    let worktree_id: WorktreeId = payload
+        .worktree_id
+        .parse()
+        .map_err(|_| invalid_command_arg(cid, "worktree_id invalide pour RetireWorktree"))?;
+    if worktree_id.as_uuid().is_nil() || worktree_id.as_uuid() != cmd.aggregate_id {
+        return Err(invalid_command_arg(
+            cid,
+            "RetireWorktree : aggregate_id doit égaler worktree_id non nul",
+        ));
+    }
+
+    let (wt_canonical_path, wt_state) = preflight_retire_worktree(
+        state,
+        cid,
+        cmd_project,
+        worktree_id,
+        payload.path.as_deref(),
+    )
+    .await?;
+
+    let is_dirty = if existing_receipt {
+        false
+    } else {
+        let (_, _, git_dirty) = observe_worktree_git_state(Path::new(&wt_canonical_path)).await;
+        git_dirty || wt_state == "dirty"
+    };
+
+    let req = RetireWorktreeRequest {
+        command: IntegrationCommandContext {
+            actor_id: session.actor_id.clone(),
+            command_id: cmd.command_id,
+            request_id: cmd.request_id,
+            authority_generation: cmd.authority_generation,
+        },
+        project_id: cmd_project,
+        worktree_id,
+        expected_revision: cmd.expected_revision,
+        reason: payload
+            .reason
+            .unwrap_or_else(|| String::from("retrait du worktree demandé via IPC")),
+        retention_policy: payload
+            .retention_policy
+            .unwrap_or_else(|| String::from("keep_branch")),
+        is_dirty,
+    };
+
+    let store_exec = Arc::clone(&state.store);
+    let actor_exec = session.actor_id.clone();
+    let receipt = tokio::task::spawn_blocking(move || {
+        let _res = store_exec.retire_worktree(req)?;
+        match store_exec.inspect_command_receipt(&actor_exec, cid)? {
+            unleash_store::ReceiptInspectionOutcome::Full(full) => Ok(full.receipt),
+            unleash_store::ReceiptInspectionOutcome::Tombstone { receipt_id, .. } => {
+                Err(StoreError::IdempotencyWindowExpired {
+                    command_id: cid,
+                    receipt_id,
+                })
+            }
+        }
+    })
+    .await
+    .map_err(|_| internal_ipc_error("Exécution RetireWorktree interrompue", Some(cid)))?
+    .map_err(|e| store_error_to_ipc_error(&e, Some(cid)))?;
+
+    record_wire_sidecar_blocking(&state.store, &session.actor_id, cmd, wire_digest).await;
+    publish_committed_events_ordered(
+        state,
+        receipt.event_cursor.stream_id,
+        receipt.event_cursor.sequence.as_u64(),
+        1,
+        &[],
+    )
+    .await;
+    Ok(receipt)
+}
+
+// ---------------------------------------------------------------------------
+// 19. RequestContextCompaction (command)
+// ---------------------------------------------------------------------------
+
+fn build_compaction_manifest_artifact(
+    cmd: &CommandEnvelope,
+    session_id: SessionId,
+    payload: &RequestContextCompactionPayload,
+    reason: &str,
+) -> Result<(ManifestId, Sha256Digest, Vec<u8>), IpcError> {
+    let cid = cmd.command_id;
+    let compaction_doc = json!({
+        "kind": "context_compaction_v1",
+        "authority_generation": cmd.authority_generation.to_string(),
+        "session_id": session_id.to_string(),
+        "source_manifest_id": payload.manifest_id.map(|m| m.to_string()),
+        "branch_id": payload.branch_id,
+        "strategy": payload.strategy,
+        "target_token_budget": payload.target_token_budget,
+        "expected_session_revision": cmd.expected_revision.as_u64(),
+        "reason": reason,
+    });
+    let doc_bytes = canonicalize_to_vec(&compaction_doc).map_err(|_| {
+        internal_ipc_error("Canonisation manifeste compaction impossible", Some(cid))
+    })?;
+    let content_hash = Sha256Digest::from_bytes(&doc_bytes);
+    let id_digest = canonical_sha256(&json!({
+        "command_id": cmd.command_id.to_string(),
+        "authority_generation": cmd.authority_generation.to_string(),
+        "session_id": session_id.to_string(),
+    }))
+    .map_err(|_| internal_ipc_error("Dérivation identifiant manifeste impossible", Some(cid)))?;
+    let mut id_bytes = [0_u8; 16];
+    for (dst, src) in id_bytes.iter_mut().zip(id_digest.as_raw_bytes().iter()) {
+        *dst = *src;
+    }
+    Ok((
+        ManifestId::from_uuid(Uuid::from_bytes(id_bytes)),
+        content_hash,
+        doc_bytes,
+    ))
+}
+
+fn validate_compaction_session_conn(
+    conn: &Connection,
+    cid: CommandId,
+    req_authority: AuthorityGeneration,
+    session_id: SessionId,
+    cmd_project: ProjectId,
+    expected_revision: Revision,
+    source_manifest_arg: Option<ManifestId>,
+) -> Result<(), StoreError> {
+    let daemon = read_daemon_row_conn(conn)?;
+    if daemon.authority_generation != req_authority {
+        return Err(StoreError::StaleAuthorityGeneration {
+            expected: daemon.authority_generation,
+            actual: req_authority,
+            command_id: Some(cid),
+        });
+    }
+    match daemon.mode {
+        DaemonMode::Ready | DaemonMode::Degraded => {}
+        DaemonMode::ReadOnlyRecovery => {
+            return Err(StoreError::RecoveryInProgress(
+                "daemon en mode read_only_recovery".to_owned(),
+            ));
+        }
+        DaemonMode::Starting | DaemonMode::Recovering => {
+            return Err(StoreError::RecoveryInProgress(
+                "récupération daemon en cours".to_owned(),
+            ));
+        }
+        DaemonMode::Draining | DaemonMode::Stopped => {
+            return Err(StoreError::CapacityBlocked(format!(
+                "daemon en arrêt ({})",
+                daemon.mode
+            )));
+        }
+    }
+    let row: Option<(Option<String>, String, i64)> = conn
+        .query_row(
+            "SELECT a.project_id, s.state, s.revision
+             FROM sessions s
+             JOIN agents a ON a.agent_id = s.agent_id
+             WHERE s.session_id = ?1",
+            [session_id.to_string()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((proj_opt, sess_state, rev_i64)) = row else {
+        return Err(StoreError::NotFound(format!(
+            "session introuvable : {session_id}"
+        )));
+    };
+    if parse_opt_project_id(proj_opt.as_deref())? != Some(cmd_project) {
+        return Err(StoreError::NotFound(format!(
+            "session introuvable ou masquée : {session_id}"
+        )));
+    }
+    let scope_frozen: bool = conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM recovery_scope_freezes
+            WHERE state = 'frozen' AND (global_freeze = 1 OR scope_id = ?1)
+        )",
+        [cmd_project.to_string()],
+        |r| r.get(0),
+    )?;
+    if scope_frozen {
+        return Err(StoreError::RecoveryInProgress(format!(
+            "portée '{cmd_project}' gelée par récupération"
+        )));
+    }
+    let current_rev = Revision::new(u64::try_from(rev_i64).unwrap_or(0));
+    if current_rev != expected_revision {
+        return Err(StoreError::RevisionConflict {
+            current_revision: current_rev,
+            expected_revision,
+            command_id: Some(cid),
+        });
+    }
+    if sess_state != "open" {
+        return Err(StoreError::ContractViolation {
+            reason: Some(ReasonCode::TerminalImmutable),
+            message: format!("la session {session_id} n'est pas ouverte ('{sess_state}')"),
+        });
+    }
+    if let Some(src_man) = source_manifest_arg {
+        let matches_sess: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM context_manifests WHERE manifest_id = ?1 AND session_id = ?2)",
+            rusqlite::params![src_man.to_string(), session_id.to_string()],
+            |r| r.get(0),
+        )?;
+        if !matches_sess {
+            return Err(StoreError::InvalidArgument {
+                reason: None,
+                message: String::from("manifest_id source absent de cette session"),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn publish_compaction_object_if_absent(
+    store: &UnleashStore,
+    new_manifest_id: ManifestId,
+    content_hash: Sha256Digest,
+    doc_bytes: &[u8],
+) -> Result<Option<(String, PublishedObjectReference)>, StoreError> {
+    match store.object_record(content_hash) {
+        Ok(rec) if rec.state == ObjectState::Live => return Ok(None),
+        Ok(_rec) => {
+            return Err(StoreError::ObjectDeleting {
+                object_hash: content_hash,
+            });
+        }
+        Err(StoreError::NotFound(_)) => {}
+        Err(other) => return Err(other),
+    }
+    let handle = store.prepare_object(PrepareObjectRequest {
+        object_hash: content_hash,
+        byte_length: u64::try_from(doc_bytes.len()).map_err(|_| StoreError::InvalidArgument {
+            reason: None,
+            message: String::from("Taille manifeste hors plage"),
+        })?,
+        media_type: String::from("application/json"),
+        owner_kind: String::from("context_manifest"),
+        owner_id: new_manifest_id.to_string(),
+    })?;
+    if let Err(err) = store.write_prepared_object_bytes(&handle, doc_bytes) {
+        let _ = store.release_pin(&handle.pin_id);
+        return Err(err);
+    }
+    match store.publish_owned_object_reference(PublishObjectReferenceRequest {
+        pin_id: handle.pin_id.clone(),
+        object_hash: content_hash,
+        object_generation: handle.object_generation,
+        owner_kind: String::from("context_manifest"),
+        owner_id: new_manifest_id.to_string(),
+        source_field: String::from("context_compaction"),
+    }) {
+        Ok(owned_ref) => Ok(Some((handle.pin_id, owned_ref))),
+        Err(err) => {
+            let _ = store.release_pin(&handle.pin_id);
+            Err(err)
+        }
+    }
+}
+
+async fn handle_request_context_compaction_command(
+    state: &Arc<DaemonRuntimeState>,
+    session: &AuthenticatedSession,
+    cmd: &CommandEnvelope,
+) -> Result<CommandReceipt, IpcError> {
+    let cid = cmd.command_id;
+    let _wire_guard = acquire_wire_command_lock(&session.actor_id, cid).await;
+    let payload: RequestContextCompactionPayload =
+        decode_command_payload(cmd, "Payload RequestContextCompaction invalide")?;
+    let (wire_digest, existing_receipt) =
+        match preflight_wire_command_blocking(&state.store, &session.actor_id, cmd, true).await? {
+            WireCommandPreflight::Replay(replay) => return Ok(replay),
+            WireCommandPreflight::Proceed(d) => (d, false),
+            WireCommandPreflight::ProceedExistingReceipt(d) => (d, true),
+        };
+
+    let Some(cmd_project) = cmd.project_id else {
+        return Err(invalid_command_arg(
+            cid,
+            "RequestContextCompaction requiert un project_id explicite",
+        ));
+    };
+    let session_id = payload
+        .session_id
+        .unwrap_or_else(|| SessionId::from_uuid(cmd.aggregate_id));
+    if session_id.as_uuid().is_nil() || session_id.as_uuid() != cmd.aggregate_id {
+        return Err(invalid_command_arg(
+            cid,
+            "RequestContextCompaction : aggregate_id doit égaler session_id",
+        ));
+    }
+    let reason = payload
+        .reason
+        .clone()
+        .unwrap_or_else(|| String::from("compaction de contexte demandée via IPC"));
+    if reason.trim().is_empty() {
+        return Err(invalid_command_arg(
+            cid,
+            "RequestContextCompaction : reason ne peut pas être vide",
+        ));
+    }
+
+    let (new_manifest_id, content_hash, doc_bytes) =
+        build_compaction_manifest_artifact(cmd, session_id, &payload, &reason)?;
+    let store = Arc::clone(&state.store);
+    let actor_id = session.actor_id.clone();
+    let source_manifest_arg = payload.manifest_id;
+    let req_authority = cmd.authority_generation;
+    let req_request_id = cmd.request_id;
+    let req_expected_rev = cmd.expected_revision;
+
+    let commit = tokio::task::spawn_blocking(move || {
+        let published = if existing_receipt {
+            None
+        } else {
+            store.read_snapshot(move |conn, _ctx| {
+                validate_compaction_session_conn(
+                    conn,
+                    cid,
+                    req_authority,
+                    session_id,
+                    cmd_project,
+                    req_expected_rev,
+                    source_manifest_arg,
+                )
+            })?;
+            publish_compaction_object_if_absent(&store, new_manifest_id, content_hash, &doc_bytes)?
+        };
+        match store.request_context_compaction(RequestContextCompactionRequest {
+            command_id: cid,
+            request_id: req_request_id,
+            actor_id,
+            authority_generation: req_authority,
+            session_id,
+            expected_session_revision: req_expected_rev,
+            new_manifest_id,
+            content_hash,
+            schema_version: 1,
+            reason,
+        }) {
+            Ok(commit) => Ok(commit),
+            Err(err) => {
+                if let Some((pin_id, owned_ref)) = published {
+                    let _ = store
+                        .retire_owned_object_reference(owned_ref, "rollback_compaction_failed");
+                    let _ = store.release_pin(&pin_id);
+                }
+                Err(err)
+            }
+        }
+    })
+    .await
+    .map_err(|_| internal_ipc_error("Exécution RequestContextCompaction interrompue", Some(cid)))?
+    .map_err(|e| store_error_to_ipc_error(&e, Some(cid)))?;
+
+    record_wire_sidecar_blocking(&state.store, &session.actor_id, cmd, wire_digest).await;
+
+    if !commit.replayed {
+        publish_committed_events_ordered(
+            state,
+            commit.receipt.event_cursor.stream_id,
+            commit.receipt.event_cursor.sequence.as_u64(),
+            1,
+            &[],
+        )
+        .await;
+    }
+    Ok(commit.receipt)
+}
+
+#[cfg(test)]
+mod tests {
+    use unleash_domain::ActorId;
+    use unleash_protocol::ProtocolVersion;
+    use unleash_store::{
+        AggregateKind, CommandMutation, CommitCommandRequest, EventAppendSpec, StoreConfig,
+    };
+    use unleash_testkit::local_test_dir;
+
+    use super::*;
+
+    fn seed_committed_create_project_cmd(
+        store: &UnleashStore,
+        actor: &ActorId,
+        auth: AuthorityGeneration,
+        pid: ProjectId,
+        cid: CommandId,
+    ) -> CommandEnvelope {
+        let cmd = CommandEnvelope {
+            protocol_version: ProtocolVersion,
+            request_id: RequestId::from_u128(0xCA01_0011),
+            command_id: cid,
+            authority_generation: auth,
+            actor_ref: None,
+            project_id: Some(pid),
+            aggregate_id: pid.as_uuid(),
+            expected_revision: Revision::INITIAL,
+            command_type: "CreateProject".to_owned(),
+            payload: Map::new(),
+        };
+        let mut ev_p = Map::new();
+        ev_p.insert(String::from("name"), Value::String(String::from("P1")));
+        ev_p.insert(String::from("weight"), Value::from(1));
+        store
+            .commit_command(CommitCommandRequest {
+                actor_id: actor.clone(),
+                envelope: cmd.clone(),
+                target_aggregate: AggregateKind::Project,
+                operation_id: None,
+                receipt_state: ReceiptState::Completed,
+                result_ref: None,
+                retention_days_override: None,
+                fence_assertion: None,
+                mutation: CommandMutation::CreateProject {
+                    project_id: pid,
+                    name: String::from("P1"),
+                    weight: 1,
+                },
+                events: vec![EventAppendSpec {
+                    event_type: String::from("ProjectCreated"),
+                    aggregate_type: AggregateKind::Project,
+                    aggregate_id: pid.as_uuid(),
+                    aggregate_revision: Revision::new(1),
+                    project_id: Some(pid),
+                    correlation_id: pid.as_uuid(),
+                    causation_kind: EventCausationKind::Command,
+                    causation_id: None,
+                    payload: ev_p,
+                    sensitivity: Sensitivity::Project,
+                    outbox_destinations: Vec::new(),
+                }],
+                capacity_reservations: Vec::new(),
+                budget_reservations: Vec::new(),
+            })
+            .unwrap();
+        cmd
+    }
+
+    #[test]
+    fn preflight_wire_rejects_mutating_commands_in_read_only_recovery_and_closes_c2_gap() {
+        let dir = local_test_dir("core-admin-preflight").unwrap();
+        let store = UnleashStore::open(StoreConfig::new(dir.path())).unwrap();
+        let auth = store.active_authority_generation().unwrap();
+        let actor = ActorId::new(format!("uid:{}", store.config().owner_uid)).unwrap();
+        let pid = ProjectId::from_u128(0xCA01_0001);
+        let cmd = seed_committed_create_project_cmd(
+            &store,
+            &actor,
+            auth,
+            pid,
+            CommandId::from_u128(0xCA01_0010),
+        );
+        let wire_digest = compute_command_digest_v2(&cmd).unwrap();
+
+        // Avec check_sidecar = true mais sans sidecar sur disque, C2 doit retourner
+        // ProceedExistingReceipt et JAMAIS Replay sans vérification du digest.
+        let c2_res = store
+            .read_snapshot(|conn, _| {
+                preflight_wire_command_conn(conn, dir.path(), &actor, &cmd, wire_digest, true)
+            })
+            .unwrap();
+        assert!(matches!(
+            c2_res,
+            WireCommandPreflight::ProceedExistingReceipt(_)
+        ));
+
+        write_wire_sidecar(dir.path(), &actor, &cmd, wire_digest).unwrap();
+        store
+            .execute_in_writer_tx(unleash_store::WriteCriticality::Normal, |tx, _| {
+                tx.execute(
+                    "UPDATE daemon_state SET mode = 'read_only_recovery' WHERE singleton = 1",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let replay_ro = store
+            .read_snapshot(|conn, _| {
+                preflight_wire_command_conn(conn, dir.path(), &actor, &cmd, wire_digest, true)
+            })
+            .unwrap();
+        assert!(matches!(replay_ro, WireCommandPreflight::Replay(_)));
+
+        let new_retire_cmd = CommandEnvelope {
+            protocol_version: ProtocolVersion,
+            request_id: RequestId::from_u128(0xCA01_0020),
+            command_id: CommandId::from_u128(0xCA01_0021),
+            authority_generation: auth,
+            actor_ref: None,
+            project_id: Some(pid),
+            aggregate_id: Uuid::from_u128(0xCA01_0022),
+            expected_revision: Revision::new(1),
+            command_type: "RetireWorktree".to_owned(),
+            payload: Map::new(),
+        };
+        let new_digest = compute_command_digest_v2(&new_retire_cmd).unwrap();
+        let ro_err = store
+            .read_snapshot(|conn, _| {
+                preflight_wire_command_conn(
+                    conn,
+                    dir.path(),
+                    &actor,
+                    &new_retire_cmd,
+                    new_digest,
+                    true,
+                )
+            })
+            .unwrap_err();
+        assert!(matches!(ro_err, StoreError::RecoveryInProgress(_)));
+    }
 }
