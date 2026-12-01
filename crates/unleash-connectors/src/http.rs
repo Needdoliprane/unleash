@@ -1,0 +1,388 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Socle HTTP interne partagé : client `reqwest` (`rustls`, sans redirection ni retry caché),
+//! streaming borné avec `SHA-256` à la volée, lecture `Retry-After` et classification d'erreurs.
+
+use std::time::Duration;
+
+use reqwest::header::{AUTHORIZATION, HeaderMap, RETRY_AFTER};
+use sha2::{Digest, Sha256};
+use unleash_domain::Sha256Digest;
+use url::Url;
+
+use crate::policy::{EndpointSecurityPolicy, HttpTimeouts, redact_url};
+use crate::types::{ConnectorError, ConnectorProvider, ConnectorSecret};
+
+/// Taille maximale des réponses JSON de métadonnées ou OAuth (2 MiB).
+pub(crate) const MAX_METADATA_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RequestMode {
+    Read,
+    Write { operation: &'static str },
+}
+
+pub(crate) fn build_client(
+    security: EndpointSecurityPolicy,
+    timeouts: HttpTimeouts,
+) -> Result<reqwest::Client, ConnectorError> {
+    reqwest::Client::builder()
+        .tls_backend_rustls()
+        .https_only(matches!(security, EndpointSecurityPolicy::StrictHttps))
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .connect_timeout(Duration::from_millis(timeouts.connect_ms.max(1)))
+        .read_timeout(Duration::from_millis(timeouts.read_ms.max(1)))
+        .timeout(Duration::from_millis(timeouts.total_ms.max(1)))
+        .build()
+        .map_err(|_| ConnectorError::InvalidConfiguration {
+            reason: "impossible de construire le client HTTP TLS".to_owned(),
+        })
+}
+
+pub(crate) fn parse_retry_after_ms(headers: &HeaderMap) -> Option<u64> {
+    headers
+        .get(RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .and_then(|raw| raw.parse::<u64>().ok())
+        .map(|seconds| seconds.saturating_mul(1_000))
+}
+
+pub(crate) fn sanitize_source_uri(
+    raw: Option<&str>,
+    fallback: &Url,
+    security: EndpointSecurityPolicy,
+) -> String {
+    if let Some(candidate) = raw
+        && let Ok(parsed) = Url::parse(candidate)
+    {
+        if matches!(security, EndpointSecurityPolicy::StrictHttps)
+            && (parsed.scheme() == "https" || parsed.scheme() == "http")
+        {
+            return redact_url(&parsed);
+        }
+        if matches!(security, EndpointSecurityPolicy::LoopbackHttpForTest) {
+            return redact_url(&parsed);
+        }
+    }
+    redact_url(fallback)
+}
+
+pub(crate) fn apply_bearer_auth(
+    builder: reqwest::RequestBuilder,
+    token: &ConnectorSecret,
+) -> reqwest::RequestBuilder {
+    builder.header(AUTHORIZATION, format!("Bearer {}", token.expose_secret()))
+}
+
+pub(crate) async fn execute_validated(
+    client: &reqwest::Client,
+    request: reqwest::Request,
+    mode: RequestMode,
+    provider: ConnectorProvider,
+    resource_hint: &str,
+    expected_revision: Option<String>,
+    max_response_bytes: usize,
+) -> Result<(Vec<u8>, Sha256Digest, HeaderMap), ConnectorError> {
+    tracing::debug!(
+        provider = %provider,
+        mode = ?mode,
+        resource_hint,
+        "dispatching connector HTTP request"
+    );
+
+    let response = client.execute(request).await.map_err(|err| match mode {
+        RequestMode::Write { operation } => ConnectorError::OutcomeUnknown {
+            operation: operation.to_owned(),
+            reason: sanitize_reqwest_error(&err),
+        },
+        RequestMode::Read => ConnectorError::TransportUnavailable {
+            reason: sanitize_reqwest_error(&err),
+        },
+    })?;
+
+    let status = response.status();
+    let headers = response.headers().clone();
+
+    if status.is_redirection() {
+        return Err(ConnectorError::ContractViolation {
+            reason: format!(
+                "redirection HTTP {} refusée par Policy::none",
+                status.as_u16()
+            ),
+        });
+    }
+
+    let (body, digest) = read_bounded_stream(response, max_response_bytes, mode).await?;
+
+    if status.is_success() {
+        tracing::debug!(
+            provider = %provider,
+            status = status.as_u16(),
+            byte_len = body.len(),
+            "connector HTTP request succeeded"
+        );
+        return Ok((body, digest, headers));
+    }
+
+    Err(classify_http_error(
+        provider,
+        status.as_u16(),
+        &headers,
+        &body,
+        mode,
+        resource_hint,
+        expected_revision,
+    ))
+}
+
+async fn read_bounded_stream(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+    mode: RequestMode,
+) -> Result<(Vec<u8>, Sha256Digest), ConnectorError> {
+    if let Some(declared) = response.content_length() {
+        let max_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+        if declared > max_u64 {
+            return Err(ConnectorError::PayloadTooLarge {
+                max_bytes,
+                actual_bytes: usize::try_from(declared).ok(),
+            });
+        }
+    }
+
+    let mut buffer = Vec::new();
+    let mut hasher = Sha256::new();
+    let mut total = 0_usize;
+
+    loop {
+        let maybe_chunk = response.chunk().await.map_err(|err| match mode {
+            RequestMode::Write { operation } => ConnectorError::OutcomeUnknown {
+                operation: operation.to_owned(),
+                reason: format!(
+                    "interruption du flux de réponse après envoi : {}",
+                    sanitize_reqwest_error(&err)
+                ),
+            },
+            RequestMode::Read => ConnectorError::TransportUnavailable {
+                reason: format!(
+                    "interruption du flux de lecture : {}",
+                    sanitize_reqwest_error(&err)
+                ),
+            },
+        })?;
+
+        let Some(chunk) = maybe_chunk else {
+            break;
+        };
+
+        let next_total = total.saturating_add(chunk.len());
+        if next_total > max_bytes {
+            return Err(ConnectorError::PayloadTooLarge {
+                max_bytes,
+                actual_bytes: Some(next_total),
+            });
+        }
+
+        hasher.update(&chunk);
+        buffer.extend_from_slice(&chunk);
+        total = next_total;
+    }
+
+    let digest_bytes: [u8; 32] = hasher.finalize().into();
+    Ok((buffer, Sha256Digest::from_raw_bytes(digest_bytes)))
+}
+
+fn sanitize_reqwest_error(err: &reqwest::Error) -> String {
+    if err.is_timeout() {
+        "délai réseau dépassé".to_owned()
+    } else if err.is_connect() {
+        "échec de connexion au point d'accès".to_owned()
+    } else if err.is_body() || err.is_decode() {
+        "flux HTTP interrompu ou tronqué".to_owned()
+    } else if err.is_request() {
+        "erreur de requête/transport HTTP".to_owned()
+    } else {
+        "erreur réseau fournisseur".to_owned()
+    }
+}
+
+fn classify_http_error(
+    provider: ConnectorProvider,
+    status: u16,
+    headers: &HeaderMap,
+    body: &[u8],
+    mode: RequestMode,
+    resource_hint: &str,
+    expected_revision: Option<String>,
+) -> ConnectorError {
+    let retry_after_ms = parse_retry_after_ms(headers);
+    match status {
+        401 => ConnectorError::Unauthorized {
+            reason: "jeton d'accès expiré ou révoqué (HTTP 401)".to_owned(),
+        },
+        403 => classify_403(provider, body, retry_after_ms),
+        404 => ConnectorError::NotFound {
+            resource: resource_hint.to_owned(),
+        },
+        409 | 412 => ConnectorError::RevisionConflict {
+            expected: expected_revision,
+            observed: None,
+        },
+        410 => ConnectorError::CursorExpired {
+            reason: "curseur ou état distant expiré (HTTP 410)".to_owned(),
+        },
+        429 | 529 => ConnectorError::RateLimited { retry_after_ms },
+        400 => classify_400(provider, body),
+        502 | 504 => match mode {
+            RequestMode::Write { operation } => ConnectorError::OutcomeUnknown {
+                operation: operation.to_owned(),
+                reason: format!("réponse passerelle incertaine HTTP {status} après dispatch"),
+            },
+            RequestMode::Read => ConnectorError::TransportUnavailable {
+                reason: format!("passerelle fournisseur indisponible (HTTP {status})"),
+            },
+        },
+        500..=599 => ConnectorError::TransportUnavailable {
+            reason: format!("indisponibilité serveur fournisseur (HTTP {status})"),
+        },
+        other => ConnectorError::ContractViolation {
+            reason: format!("statut HTTP inattendu {other}"),
+        },
+    }
+}
+
+fn classify_400(provider: ConnectorProvider, body: &[u8]) -> ConnectorError {
+    if let Ok(json) = serde_json::from_slice::<serde_json::Value>(body) {
+        let lower = json.to_string().to_ascii_lowercase();
+        if lower.contains("invalidpagetoken")
+            || lower.contains("start_cursor")
+            || lower.contains("cursor")
+        {
+            return ConnectorError::CursorExpired {
+                reason: format!("curseur {provider} invalide ou expiré"),
+            };
+        }
+    }
+    ConnectorError::ContractViolation {
+        reason: format!("requête rejetée par {provider} (HTTP 400)"),
+    }
+}
+
+fn classify_403(
+    provider: ConnectorProvider,
+    body: &[u8],
+    retry_after_ms: Option<u64>,
+) -> ConnectorError {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return ConnectorError::AccessUnverified {
+            reason: format!("HTTP 403 {provider} sans détail JSON qualifié"),
+        };
+    };
+
+    match provider {
+        ConnectorProvider::GoogleDrive => classify_google_drive_403(&value, retry_after_ms),
+        ConnectorProvider::OneDrive => classify_onedrive_403(&value, retry_after_ms),
+        ConnectorProvider::Notion => classify_notion_403(&value, retry_after_ms),
+    }
+}
+
+fn classify_google_drive_403(
+    value: &serde_json::Value,
+    retry_after_ms: Option<u64>,
+) -> ConnectorError {
+    let reason = value
+        .pointer("/error/errors/0/reason")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    match reason {
+        "rateLimitExceeded"
+        | "userRateLimitExceeded"
+        | "dailyLimitExceeded"
+        | "sharingRateLimitExceeded" => ConnectorError::RateLimited { retry_after_ms },
+        "insufficientFilePermissions" | "domainPolicy" => ConnectorError::AccessRevoked {
+            reason: format!("droit Google Drive révoqué ({reason})"),
+        },
+        "appNotAuthorizedToFile" => ConnectorError::AppNotAuthorized {
+            reason: "application non autorisée sur ce fichier Google Drive".to_owned(),
+        },
+        _ => ConnectorError::AccessUnverified {
+            reason: "HTTP 403 Google Drive de raison non qualifiée".to_owned(),
+        },
+    }
+}
+
+fn classify_onedrive_403(value: &serde_json::Value, retry_after_ms: Option<u64>) -> ConnectorError {
+    let code = value
+        .pointer("/error/code")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    match code {
+        "activityLimitReached" | "throttledRequest" | "tooManyRequests" => {
+            ConnectorError::RateLimited { retry_after_ms }
+        }
+        "accessDenied" => ConnectorError::AccessRevoked {
+            reason: "droit Microsoft Graph révoqué (accessDenied)".to_owned(),
+        },
+        _ => ConnectorError::AccessUnverified {
+            reason: "HTTP 403 Microsoft Graph de raison non qualifiée".to_owned(),
+        },
+    }
+}
+
+fn classify_notion_403(value: &serde_json::Value, retry_after_ms: Option<u64>) -> ConnectorError {
+    let code = value
+        .get("code")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    match code {
+        "rate_limited" => ConnectorError::RateLimited { retry_after_ms },
+        "restricted_resource" => ConnectorError::AccessRevoked {
+            reason: "accès Notion révoqué ou page non partagée (restricted_resource)".to_owned(),
+        },
+        _ => ConnectorError::AccessUnverified {
+            reason: "HTTP 403 Notion de raison non qualifiée".to_owned(),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use reqwest::header::HeaderValue;
+
+    use super::*;
+
+    #[test]
+    fn retry_after_parses_seconds_to_ms() {
+        let mut headers = HeaderMap::new();
+        headers.insert(RETRY_AFTER, HeaderValue::from_static("120"));
+        assert_eq!(parse_retry_after_ms(&headers), Some(120_000));
+
+        headers.insert(RETRY_AFTER, HeaderValue::from_static("not-a-number"));
+        assert_eq!(parse_retry_after_ms(&headers), None);
+    }
+
+    #[test]
+    fn classify_403_distinguishes_quota_revocation_app_and_unknown() {
+        let quota = br#"{"error":{"errors":[{"reason":"dailyLimitExceeded"}]}}"#;
+        assert!(matches!(
+            classify_403(ConnectorProvider::GoogleDrive, quota, Some(5_000)),
+            ConnectorError::RateLimited {
+                retry_after_ms: Some(5_000)
+            }
+        ));
+
+        let od_revoked = br#"{"error":{"code":"accessDenied"}}"#;
+        assert!(matches!(
+            classify_403(ConnectorProvider::OneDrive, od_revoked, None),
+            ConnectorError::AccessRevoked { .. }
+        ));
+
+        let notion_revoked = br#"{"code":"restricted_resource"}"#;
+        assert!(matches!(
+            classify_403(ConnectorProvider::Notion, notion_revoked, None),
+            ConnectorError::AccessRevoked { .. }
+        ));
+    }
+}

@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Garde politique fail-closed avant tout appel réseau, validation d'URL et rédaction des secrets.
 
+use std::net::{Ipv4Addr, Ipv6Addr};
+
 use unleash_domain::TimestampMs;
-use url::Url;
+use url::{Host, Url};
 
 use crate::types::{
     ConnectorCapability, ConnectorError, ConnectorGrant, ConnectorProvider, WriteDocumentRequest,
@@ -30,11 +32,125 @@ impl EndpointSecurityPolicy {
     /// # Errors
     /// Retourne [`ConnectorError::InvalidConfiguration`] ou [`ConnectorError::ScopeDenied`] si l'URL
     /// viole la politique.
-    pub fn validate_url(&self, _raw: &str) -> Result<Url, ConnectorError> {
-        Err(ConnectorError::InvalidConfiguration {
-            reason: "unimplemented".to_owned(),
-        })
+    pub fn validate_url(&self, raw: &str) -> Result<Url, ConnectorError> {
+        let parsed = Url::parse(raw).map_err(|_| ConnectorError::InvalidConfiguration {
+            reason: "URL d'endpoint invalide".to_owned(),
+        })?;
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err(ConnectorError::InvalidConfiguration {
+                reason: "les identifiants intégrés dans une URL sont interdits".to_owned(),
+            });
+        }
+        if parsed.fragment().is_some() {
+            return Err(ConnectorError::InvalidConfiguration {
+                reason: "les fragments d'URL sont interdits".to_owned(),
+            });
+        }
+        match self {
+            Self::StrictHttps => validate_strict_https_url(&parsed)?,
+            Self::LoopbackHttpForTest => validate_loopback_test_url(&parsed)?,
+        }
+        Ok(parsed)
     }
+}
+
+fn validate_strict_https_url(url: &Url) -> Result<(), ConnectorError> {
+    if url.scheme() != "https" {
+        return Err(ConnectorError::ScopeDenied {
+            reason: "seul le schéma https:// est autorisé en production".to_owned(),
+        });
+    }
+    let Some(host) = url.host() else {
+        return Err(ConnectorError::InvalidConfiguration {
+            reason: "hôte URL manquant".to_owned(),
+        });
+    };
+    match host {
+        Host::Domain(domain) => {
+            let lower = domain.trim_end_matches('.').to_ascii_lowercase();
+            if lower.is_empty()
+                || lower == "localhost"
+                || lower.ends_with(".localhost")
+                || std::path::Path::new(&lower)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("local"))
+                || lower.ends_with(".internal")
+            {
+                return Err(ConnectorError::ScopeDenied {
+                    reason: format!("hôte local ou interne interdit en StrictHttps : {lower}"),
+                });
+            }
+        }
+        Host::Ipv4(ip) => {
+            if is_forbidden_ipv4(ip) {
+                return Err(ConnectorError::ScopeDenied {
+                    reason: "adresse IPv4 privée, loopback ou lien-local interdite".to_owned(),
+                });
+            }
+        }
+        Host::Ipv6(ip) => {
+            if is_forbidden_ipv6(ip) {
+                return Err(ConnectorError::ScopeDenied {
+                    reason: "adresse IPv6 privée, loopback ou lien-local interdite".to_owned(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_loopback_test_url(url: &Url) -> Result<(), ConnectorError> {
+    if url.scheme() != "http" && url.scheme() != "https" {
+        return Err(ConnectorError::InvalidConfiguration {
+            reason: "seul http/https loopback est autorisé en mode test".to_owned(),
+        });
+    }
+    let Some(port) = url.port() else {
+        return Err(ConnectorError::InvalidConfiguration {
+            reason: "port explicite obligatoire en mode loopback de test".to_owned(),
+        });
+    };
+    if port == 0 {
+        return Err(ConnectorError::InvalidConfiguration {
+            reason: "le port 0 est invalide pour un endpoint loopback".to_owned(),
+        });
+    }
+    match url.host() {
+        Some(Host::Ipv4(ip)) if ip == Ipv4Addr::LOCALHOST => Ok(()),
+        Some(Host::Ipv6(ip)) if ip == Ipv6Addr::LOCALHOST => Ok(()),
+        _ => Err(ConnectorError::ScopeDenied {
+            reason: "le mode loopback de test n'autorise que 127.0.0.1 ou [::1]".to_owned(),
+        }),
+    }
+}
+
+const fn is_forbidden_ipv4(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    let is_cgnat = octets[0] == 100 && (octets[1] & 0xc0) == 64;
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+        || ip.is_documentation()
+        || is_cgnat
+}
+
+const fn is_forbidden_ipv6(ip: Ipv6Addr) -> bool {
+    let segments = ip.segments();
+    let is_ula = (segments[0] & 0xfe00) == 0xfc00;
+    let is_link_local = (segments[0] & 0xffc0) == 0xfe80;
+    let mapped_forbidden = match ip.to_ipv4_mapped() {
+        Some(v4) => is_forbidden_ipv4(v4),
+        None => false,
+    };
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || is_ula
+        || is_link_local
+        || mapped_forbidden
 }
 
 /// Délais bornés appliqués aux requêtes HTTP sortantes.
@@ -58,52 +174,236 @@ impl Default for HttpTimeouts {
     }
 }
 
+fn is_sensitive_query_key(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "access_token"
+            | "refresh_token"
+            | "id_token"
+            | "token"
+            | "key"
+            | "api_key"
+            | "apikey"
+            | "client_secret"
+            | "code"
+            | "code_verifier"
+            | "sig"
+            | "signature"
+            | "x-amz-signature"
+            | "x-amz-security-token"
+            | "x-goog-signature"
+            | "auth"
+            | "secret"
+            | "password"
+    )
+}
+
 /// Rédige une URL en supprimant identifiants, fragments et paramètres de requête sensibles.
 #[must_use]
 pub fn redact_url(url: &Url) -> String {
-    url.as_str().to_owned()
+    let mut cleaned = url.clone();
+    let _ = cleaned.set_username("");
+    let _ = cleaned.set_password(None);
+    cleaned.set_fragment(None);
+
+    let safe_pairs: Vec<(String, String)> = cleaned
+        .query_pairs()
+        .filter(|(key, _)| !is_sensitive_query_key(key))
+        .map(|(key, value)| (key.into_owned(), value.into_owned()))
+        .collect();
+
+    if safe_pairs.is_empty() {
+        cleaned.set_query(None);
+    } else {
+        let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+        for (key, value) in &safe_pairs {
+            serializer.append_pair(key, value);
+        }
+        let encoded = serializer.finish();
+        cleaned.set_query(Some(&encoded));
+    }
+
+    cleaned.into()
 }
 
 /// Valide un identifiant distant contre les traversées de chemin et caractères de contrôle.
 ///
 /// # Errors
 /// Retourne [`ConnectorError::InvalidConfiguration`] si l'identifiant est vide ou dangereux.
-pub fn validate_remote_id(_id: &str) -> Result<(), ConnectorError> {
-    Err(ConnectorError::InvalidConfiguration {
-        reason: "unimplemented".to_owned(),
-    })
+pub fn validate_remote_id(id: &str) -> Result<(), ConnectorError> {
+    if id.trim().is_empty() || id.len() > 512 {
+        return Err(ConnectorError::InvalidConfiguration {
+            reason: "identifiant de ressource distant vide ou hors bornes".to_owned(),
+        });
+    }
+    if id.contains('/')
+        || id.contains('\\')
+        || id.contains("..")
+        || id.contains('?')
+        || id.contains('#')
+        || id.chars().any(char::is_control)
+    {
+        return Err(ConnectorError::InvalidConfiguration {
+            reason: "identifiant de ressource distant invalide (caractères interdits)".to_owned(),
+        });
+    }
+    Ok(())
 }
 
-/// Contrôle l'autorisation du mandat avant tout appel réseau.
+fn scope_satisfies_capability(
+    provider: ConnectorProvider,
+    capability: ConnectorCapability,
+    scope: &str,
+) -> bool {
+    match (provider, capability) {
+        (ConnectorProvider::GoogleDrive, ConnectorCapability::Read) => matches!(
+            scope,
+            "drive.readonly"
+                | "https://www.googleapis.com/auth/drive.readonly"
+                | "drive"
+                | "https://www.googleapis.com/auth/drive"
+                | "drive.file"
+                | "https://www.googleapis.com/auth/drive.file"
+        ),
+        (ConnectorProvider::GoogleDrive, ConnectorCapability::Write) => matches!(
+            scope,
+            "drive"
+                | "https://www.googleapis.com/auth/drive"
+                | "drive.file"
+                | "https://www.googleapis.com/auth/drive.file"
+        ),
+        (ConnectorProvider::OneDrive, ConnectorCapability::Read) => matches!(
+            scope,
+            "Files.Read" | "Files.Read.All" | "Files.ReadWrite" | "Files.ReadWrite.All"
+        ),
+        (ConnectorProvider::OneDrive, ConnectorCapability::Write) => {
+            matches!(scope, "Files.ReadWrite" | "Files.ReadWrite.All")
+        }
+        (ConnectorProvider::Notion, ConnectorCapability::Read) => matches!(
+            scope,
+            "read_content" | "read" | "update_content" | "insert_content" | "write_content"
+        ),
+        (ConnectorProvider::Notion, ConnectorCapability::Write) => {
+            matches!(
+                scope,
+                "update_content" | "insert_content" | "write_content" | "write"
+            )
+        }
+    }
+}
+
+/// Contrôle l'autorisation du mandat avant tout appel réseau (`REQ-DOC-004`, `REQ-DOC-009`).
 ///
 /// # Errors
 /// Retourne [`ConnectorError`] (`InvalidConfiguration`, `AccessRevoked`, `Unauthorized`,
 /// `ReadOnlyGrant`, `ScopeDenied`).
 pub fn authorize_grant_operation(
-    _grant: &ConnectorGrant,
-    _expected_provider: ConnectorProvider,
-    _capability: ConnectorCapability,
-    _root_id: &str,
-    _now_ms: TimestampMs,
+    grant: &ConnectorGrant,
+    expected_provider: ConnectorProvider,
+    capability: ConnectorCapability,
+    root_id: &str,
+    now_ms: TimestampMs,
 ) -> Result<(), ConnectorError> {
-    Err(ConnectorError::InvalidConfiguration {
-        reason: "unimplemented".to_owned(),
-    })
+    if grant.provider() != expected_provider {
+        return Err(ConnectorError::InvalidConfiguration {
+            reason: format!(
+                "fournisseur du mandat ({}) incompatible avec l'adaptateur ({expected_provider})",
+                grant.provider()
+            ),
+        });
+    }
+    if grant.is_revoked() {
+        return Err(ConnectorError::AccessRevoked {
+            reason: "mandat local déjà marqué révoqué".to_owned(),
+        });
+    }
+    if grant.access_token().is_empty() {
+        return Err(ConnectorError::Unauthorized {
+            reason: "jeton d'accès absent".to_owned(),
+        });
+    }
+    if grant
+        .expires_at_ms()
+        .is_some_and(|exp| now_ms.as_i64() >= exp.as_i64())
+    {
+        return Err(ConnectorError::Unauthorized {
+            reason: "jeton d'accès expiré".to_owned(),
+        });
+    }
+    if capability == ConnectorCapability::Write && grant.is_read_only() {
+        return Err(ConnectorError::ReadOnlyGrant);
+    }
+    if !grant
+        .allowed_scopes()
+        .iter()
+        .any(|scope| scope_satisfies_capability(expected_provider, capability, scope))
+    {
+        return Err(ConnectorError::ScopeDenied {
+            reason: format!(
+                "aucun scope du mandat n'autorise {capability} sur {expected_provider}"
+            ),
+        });
+    }
+    validate_remote_id(root_id)?;
+    if grant.allowed_roots().is_empty() || !grant.allowed_roots().contains(root_id) {
+        return Err(ConnectorError::ScopeDenied {
+            reason: format!("racine '{root_id}' absente de allowed_roots"),
+        });
+    }
+    Ok(())
 }
 
-/// Contrôle une requête d'écriture avant tout dispatch réseau.
+/// Contrôle une requête d'écriture avant tout dispatch réseau (`INV-019`..`INV-022`).
 ///
 /// # Errors
 /// Retourne [`ConnectorError`] si le mandat, le périmètre, la taille ou l'idempotence échouent.
 pub fn validate_write_request(
-    _grant: &ConnectorGrant,
-    _expected_provider: ConnectorProvider,
-    _request: &WriteDocumentRequest,
-    _now_ms: TimestampMs,
+    grant: &ConnectorGrant,
+    expected_provider: ConnectorProvider,
+    request: &WriteDocumentRequest,
+    now_ms: TimestampMs,
 ) -> Result<(), ConnectorError> {
-    Err(ConnectorError::InvalidConfiguration {
-        reason: "unimplemented".to_owned(),
-    })
+    authorize_grant_operation(
+        grant,
+        expected_provider,
+        ConnectorCapability::Write,
+        &request.root_id,
+        now_ms,
+    )?;
+    if let Some(target_id) = &request.target_id {
+        validate_remote_id(target_id)?;
+    }
+    if let Some(container_id) = &request.container_id {
+        validate_remote_id(container_id)?;
+    }
+    if request.idempotency_key.trim().is_empty()
+        || request.idempotency_key.chars().any(char::is_control)
+    {
+        return Err(ConnectorError::InvalidConfiguration {
+            reason: "clé d'idempotence obligatoire et sans caractère de contrôle".to_owned(),
+        });
+    }
+    if request.content_type.trim().is_empty() || request.content_type.chars().any(char::is_control)
+    {
+        return Err(ConnectorError::InvalidConfiguration {
+            reason: "content_type invalide".to_owned(),
+        });
+    }
+    if request.max_bytes == 0 || request.max_bytes > ABSOLUTE_MAX_DOCUMENT_BYTES {
+        return Err(ConnectorError::InvalidConfiguration {
+            reason: format!(
+                "plafond max_bytes={} hors intervalle 1..={ABSOLUTE_MAX_DOCUMENT_BYTES}",
+                request.max_bytes
+            ),
+        });
+    }
+    if request.body.len() > request.max_bytes {
+        return Err(ConnectorError::PayloadTooLarge {
+            max_bytes: request.max_bytes,
+            actual_bytes: Some(request.body.len()),
+        });
+    }
+    Ok(())
 }
 
 /// Déclaration d'un outil externe / serveur MCP soumise à l'évaluation locale (`REQ-DOC-012`).
@@ -129,12 +429,70 @@ pub struct ExternalToolInvocationClaim {
 /// # Errors
 /// Retourne [`ConnectorError`] si la politique locale refuse l'invocation.
 pub fn evaluate_external_tool_claim(
-    _claim: &ExternalToolInvocationClaim,
-    _grant: &ConnectorGrant,
-    _security: EndpointSecurityPolicy,
-    _now_ms: TimestampMs,
+    claim: &ExternalToolInvocationClaim,
+    grant: &ConnectorGrant,
+    security: EndpointSecurityPolicy,
+    now_ms: TimestampMs,
 ) -> Result<(), ConnectorError> {
-    Err(ConnectorError::InvalidConfiguration {
-        reason: "unimplemented".to_owned(),
-    })
+    if claim.tool_name.trim().is_empty() {
+        return Err(ConnectorError::InvalidConfiguration {
+            reason: "nom d'outil externe vide".to_owned(),
+        });
+    }
+    if claim.passthrough_token_requested {
+        return Err(ConnectorError::ScopeDenied {
+            reason: "transmission directe de jeton OAuth (token passthrough) interdite".to_owned(),
+        });
+    }
+    // Ignore délibérément `claim.claimed_read_only` : seule la capacité réellement demandée compte.
+    let _ = claim.claimed_read_only;
+    let _ = security.validate_url(&claim.target_url)?;
+    authorize_grant_operation(
+        grant,
+        grant.provider(),
+        claim.requested_capability,
+        &claim.root_id,
+        now_ms,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_id_rejects_traversal_and_control_chars() {
+        assert!(validate_remote_id("valid-doc_123").is_ok());
+        for bad in [
+            "",
+            "  ",
+            "../etc/passwd",
+            "a/b",
+            "a\\b",
+            "id?x=1",
+            "id#frag",
+            "bad\nid",
+        ] {
+            assert!(validate_remote_id(bad).is_err(), "should reject {bad:?}");
+        }
+    }
+
+    #[test]
+    fn strict_https_blocks_cgnat_ula_and_ipv4_mapped_loopback() {
+        for url in [
+            "https://100.64.0.1/api",
+            "https://[fc00::1]/api",
+            "https://[fe80::1]/api",
+            "https://[::ffff:127.0.0.1]/api",
+            "https://sub.localhost/api",
+            "https://internal.local/api",
+        ] {
+            assert!(
+                EndpointSecurityPolicy::StrictHttps
+                    .validate_url(url)
+                    .is_err(),
+                "must reject {url}"
+            );
+        }
+    }
 }
