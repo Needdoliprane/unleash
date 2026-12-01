@@ -674,14 +674,103 @@ fn parse_dto_remote_revocation_state(raw: &str) -> Result<DtoRemoteRevocationSta
 }
 
 fn has_embedded_url_userinfo(trimmed: &str) -> bool {
-    let Some((_scheme, after_scheme)) = trimmed.split_once("://") else {
-        return false;
-    };
-    let authority = after_scheme.split('/').next().unwrap_or(after_scheme);
-    let Some((userinfo, _host)) = authority.split_once('@') else {
-        return false;
-    };
-    userinfo.contains(':')
+    let mut rest = trimmed;
+    while let Some(scheme_pos) = rest.find("://") {
+        let after_scheme = scheme_pos.saturating_add(3);
+        let Some(after) = rest.get(after_scheme..) else {
+            break;
+        };
+        let authority_end = after
+            .find(|c: char| {
+                c.is_whitespace()
+                    || matches!(c, '/' | '?' | '#' | '"' | '\'' | ')' | '>' | ',' | ';')
+            })
+            .unwrap_or(after.len());
+        let authority = after.get(..authority_end).unwrap_or("");
+        if let Some(at_pos) = authority.rfind('@')
+            && authority.get(..at_pos).is_some_and(|u| !u.is_empty())
+            && authority
+                .get(at_pos.saturating_add(1)..)
+                .is_some_and(|h| !h.is_empty())
+        {
+            return true;
+        }
+        rest = after.get(authority_end..).unwrap_or("");
+    }
+    false
+}
+
+fn is_sensitive_kv_key(key: &str) -> bool {
+    let norm = key.to_ascii_lowercase().replace('-', "_");
+    matches!(
+        norm.as_str(),
+        "api_key"
+            | "apikey"
+            | "token"
+            | "secret"
+            | "password"
+            | "passwd"
+            | "authorization"
+            | "credential"
+            | "credentials"
+            | "bearer"
+            | "cookie"
+            | "code_verifier"
+            | "auth_code"
+    ) || [
+        "_token",
+        "_secret",
+        "_password",
+        "_passwd",
+        "_api_key",
+        "_apikey",
+        "_key",
+        "_credential",
+        "_credentials",
+    ]
+    .iter()
+    .any(|suffix| norm.ends_with(suffix))
+}
+
+fn has_sensitive_kv_assignment(trimmed: &str) -> bool {
+    let mut i = 0;
+    while let Some(slice) = trimmed.get(i..) {
+        if slice.is_empty() {
+            break;
+        }
+        let prev_ok = i == 0
+            || trimmed
+                .get(..i)
+                .and_then(|head| head.chars().next_back())
+                .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_' && c != '-');
+        if prev_ok {
+            let key_len = slice
+                .char_indices()
+                .take_while(|(_, c)| c.is_ascii_alphanumeric() || matches!(*c, '_' | '-'))
+                .last()
+                .map_or(0, |(idx, c)| idx + c.len_utf8());
+            if key_len > 0
+                && let Some(key) = slice.get(..key_len)
+                && is_sensitive_kv_key(key)
+                && let Some(sep_and_after) = slice.get(key_len..)
+            {
+                if sep_and_after.starts_with('=') {
+                    return true;
+                }
+                if let Some(after_colon) = sep_and_after.strip_prefix(':')
+                    && !after_colon.starts_with("//")
+                    && !after_colon.trim_start().is_empty()
+                {
+                    return true;
+                }
+            }
+        }
+        let Some(ch) = slice.chars().next() else {
+            break;
+        };
+        i += ch.len_utf8();
+    }
+    false
 }
 
 fn looks_like_raw_secret(value: &str) -> bool {
@@ -723,6 +812,7 @@ fn looks_like_raw_secret(value: &str) -> bool {
         || upper.contains("-----BEGIN ")
         || upper.contains("PRIVATE KEY")
         || has_embedded_url_userinfo(trimmed)
+        || has_sensitive_kv_assignment(trimmed)
 }
 
 fn reject_if_raw_secret(
@@ -3793,9 +3883,9 @@ fn check_resolved_ref_allowed(
                         &format!("Référence '{ref_label}' hors du périmètre projet autorisé"),
                     ));
                 }
-                return Err(not_found_projection(&format!(
-                    "Entité '{ref_label}' introuvable ou masquée"
-                ))
+                return Err(not_found_projection(
+                    "Référence de déclassification introuvable ou masquée",
+                )
                 .with_command_id(cid));
             }
             if let Some(cp) = cmd_project
@@ -3807,9 +3897,9 @@ fn check_resolved_ref_allowed(
                         &format!("Référence '{ref_label}' divergente du projet de la commande"),
                     ));
                 }
-                return Err(not_found_projection(&format!(
-                    "Entité '{ref_label}' introuvable ou masquée"
-                ))
+                return Err(not_found_projection(
+                    "Référence de déclassification introuvable ou masquée",
+                )
                 .with_command_id(cid));
             }
             Ok(Some(pid))
@@ -3832,7 +3922,6 @@ fn lookup_single_project_col_conn(
     conn: &Connection,
     sql: &str,
     param: &str,
-    raw_ref: &str,
     cid: CommandId,
 ) -> Result<(ResolvedDeclassRefProject, bool), IpcError> {
     let map_store = |e: StoreError| store_error_to_ipc_error(&e, Some(cid));
@@ -3842,7 +3931,7 @@ fn lookup_single_project_col_conn(
         .map_err(|e| map_store(StoreError::from_rusqlite(e)))?;
     let Some(proj_opt) = row else {
         return Err(
-            not_found_projection(&format!("Référence '{raw_ref}' introuvable ou masquée"))
+            not_found_projection("Référence de déclassification introuvable ou masquée")
                 .with_command_id(cid),
         );
     };
@@ -3898,9 +3987,9 @@ fn check_object_record_ref_conn(
 
     let Some((proj_opt, obj_state)) = row else {
         if require_row {
-            return Err(not_found_projection(&format!(
-                "Référence '{ref_label}' introuvable ou masquée"
-            ))
+            return Err(not_found_projection(
+                "Référence de déclassification introuvable ou masquée",
+            )
             .with_command_id(cid));
         }
         return Ok(None);
@@ -3961,7 +4050,6 @@ fn lookup_declass_ref_project_conn(
             conn,
             "SELECT a.project_id FROM sessions s JOIN agents a ON a.agent_id = s.agent_id WHERE s.session_id = ?1",
             sid,
-            raw_ref,
             cid,
         )?
     } else if let Some(mid) = raw_ref.strip_prefix("manifest:") {
@@ -3969,7 +4057,6 @@ fn lookup_declass_ref_project_conn(
             conn,
             "SELECT a.project_id FROM context_manifests m JOIN sessions s ON s.session_id = m.session_id JOIN agents a ON a.agent_id = s.agent_id WHERE m.manifest_id = ?1",
             mid,
-            raw_ref,
             cid,
         )?
     } else if let Some(ws_id) = raw_ref.strip_prefix("workspace:") {
@@ -3977,7 +4064,6 @@ fn lookup_declass_ref_project_conn(
             conn,
             "SELECT project_id FROM workspaces WHERE workspace_id = ?1",
             ws_id,
-            raw_ref,
             cid,
         )?
     } else if let Some(wt_id) = raw_ref.strip_prefix("worktree:") {
@@ -3985,7 +4071,6 @@ fn lookup_declass_ref_project_conn(
             conn,
             "SELECT project_id FROM worktrees WHERE worktree_id = ?1",
             wt_id,
-            raw_ref,
             cid,
         )?
     } else if let Some(snap_id) = raw_ref.strip_prefix("snapshot:") {
@@ -3993,7 +4078,6 @@ fn lookup_declass_ref_project_conn(
             conn,
             "SELECT project_id FROM source_snapshots WHERE snapshot_id = ?1",
             snap_id,
-            raw_ref,
             cid,
         )?
     } else if let Some(profile_ref) = raw_ref.strip_prefix("profile:") {
@@ -4005,7 +4089,6 @@ fn lookup_declass_ref_project_conn(
              ORDER BY profile_version DESC
              LIMIT 1",
             profile_ref,
-            raw_ref,
             cid,
         )?
     } else {

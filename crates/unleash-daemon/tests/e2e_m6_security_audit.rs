@@ -655,8 +655,9 @@ async fn m6_audit_01_secret_canaries_rejected_and_redacted_end_to_end() {
             "CreateGoal",
             json!({
                 "title": "Objectif avec access_token=canary_goal_tok et https://tok_goal@vault.example/g",
+                "completion_policy": "human",
                 "definition_ref": "def.goal.audit",
-                "reason": "test redaction ExportReport"
+                "criteria": ["test redaction ExportReport"]
             }),
         ))
         .await
@@ -857,7 +858,7 @@ async fn m6_audit_02_cross_project_non_oracles_across_six_domains() {
                     "UPDATE projects SET repositories_json = ?2 WHERE project_id = ?1",
                     params![
                         PROJECT_A.to_string(),
-                        json!([{"repo_id":"repo-a"}]).to_string(),
+                        json!([{"repo_id":"repo-a","root_path":"/tmp/repo-a","default_branch":"main"}]).to_string(),
                     ],
                 )?;
                 tx.execute(
@@ -865,7 +866,7 @@ async fn m6_audit_02_cross_project_non_oracles_across_six_domains() {
                      VALUES(?1,'ProjB',1,'active',?2,1,?3)",
                     params![
                         proj_b_s,
-                        json!([{"repo_id":"repo-secret-b"}]).to_string(),
+                        json!([{"repo_id":"repo-secret-b","root_path":"/tmp/repo-b","default_branch":"main"}]).to_string(),
                         ts,
                     ],
                 )?;

@@ -2654,7 +2654,7 @@ fn validate_activity_scope_conn(
                 proj_filter,
                 allowed,
                 pid,
-                "Mission introuvable dans ce projet",
+                "Mission introuvable ou masquée",
             ) {
                 return Ok(Err(ipc));
             }
@@ -2674,12 +2674,9 @@ fn validate_activity_scope_conn(
             .optional()?;
         if let Some((p_s, run_mission_s)) = run_meta {
             let pid = parse_opt_project_id(Some(&p_s))?;
-            if let Err(ipc) = enforce_query_entity_project(
-                proj_filter,
-                allowed,
-                pid,
-                "Run introuvable dans ce projet",
-            ) {
+            if let Err(ipc) =
+                enforce_query_entity_project(proj_filter, allowed, pid, "Run introuvable ou masqué")
+            {
                 return Ok(Err(ipc));
             }
             if let Some(expected_mid) = input.mission_id
@@ -3114,7 +3111,7 @@ fn read_operation_from_deletion_conn(
         proj_filter,
         allowed,
         project_id,
-        "Opération introuvable dans ce projet",
+        "Opération introuvable ou masquée",
     ) {
         return Ok(Err(ipc));
     }
@@ -3178,7 +3175,7 @@ fn read_operation_projection_conn(
             proj_filter,
             allowed,
             project_id,
-            "Opération introuvable dans ce projet",
+            "Opération introuvable ou masquée",
         ) {
             return Ok(Err(ipc));
         }
@@ -3335,7 +3332,7 @@ fn read_single_process_projection_conn(
         proj_filter,
         allowed,
         project_id,
-        "Processus introuvable dans ce projet",
+        "Processus introuvable ou masqué",
     ) {
         return Ok(Err(ipc));
     }
@@ -3432,7 +3429,7 @@ fn read_processes_page_conn(
                 proj_filter,
                 allowed,
                 parse_opt_project_id(Some(&p_s))?,
-                "Mission introuvable dans ce projet",
+                "Mission introuvable ou masquée",
             )
         {
             return Ok(Err(ipc));
@@ -3451,7 +3448,7 @@ fn read_processes_page_conn(
                 proj_filter,
                 allowed,
                 parse_opt_project_id(Some(&p_s))?,
-                "Worktree introuvable dans ce projet",
+                "Worktree introuvable ou masqué",
             )
         {
             return Ok(Err(ipc));
@@ -3551,7 +3548,7 @@ fn read_discover_terminals_conn(
                 proj_filter,
                 allowed,
                 parse_opt_project_id(Some(&p_s))?,
-                "Mission introuvable dans ce projet",
+                "Mission introuvable ou masquée",
             )
         {
             return Ok(Err(ipc));
@@ -3716,7 +3713,7 @@ fn read_worktree_meta_conn(
         proj_filter,
         allowed,
         Some(project_id),
-        "Worktree introuvable dans ce projet",
+        "Worktree introuvable ou masqué",
     ) {
         return Ok(Err(ipc));
     }
@@ -3885,7 +3882,7 @@ fn read_workspace_projection_conn(
         proj_filter,
         allowed,
         Some(projection.project_id),
-        "Espace de travail introuvable dans ce projet",
+        "Espace de travail introuvable ou masqué",
     ) {
         return Ok(Err(ipc));
     }
@@ -4556,7 +4553,7 @@ fn read_snapshot_projection_conn(
         proj_filter,
         allowed,
         Some(project_id),
-        "Snapshot source introuvable dans ce projet",
+        "Snapshot source introuvable ou masqué",
     ) {
         return Ok(Err(ipc));
     }
@@ -4643,7 +4640,7 @@ fn resolve_target_manifest_id_conn(
             proj_filter,
             allowed,
             parse_opt_project_id(proj_opt.as_deref())?,
-            "Session introuvable dans ce projet",
+            "Session introuvable ou masquée",
         ) {
             return Ok(Err(ipc));
         }
@@ -4683,7 +4680,7 @@ fn resolve_target_manifest_id_conn(
             proj_filter,
             allowed,
             parse_opt_project_id(proj_opt.as_deref())?,
-            "Invocation introuvable dans ce projet",
+            "Invocation introuvable ou masquée",
         ) {
             return Ok(Err(ipc));
         }
@@ -4743,7 +4740,7 @@ fn build_manifest_projection_from_row(
         proj_filter,
         allowed,
         project_id,
-        "Manifeste introuvable dans ce projet",
+        "Manifeste de contexte introuvable ou masqué",
     ) {
         return Ok(Err(ipc));
     }
@@ -5026,7 +5023,7 @@ fn read_compare_contexts_conn(
         proj_filter,
         allowed,
         left.project_id,
-        "Manifeste de gauche introuvable dans ce projet",
+        "Manifeste de gauche introuvable ou masqué",
     ) {
         return Ok(Err(ipc));
     }
@@ -5040,7 +5037,7 @@ fn read_compare_contexts_conn(
         proj_filter,
         allowed,
         right.project_id,
-        "Manifeste de droite introuvable dans ce projet",
+        "Manifeste de droite introuvable ou masqué",
     ) {
         return Ok(Err(ipc));
     }

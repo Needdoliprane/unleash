@@ -3942,11 +3942,13 @@ pub(crate) fn record_event_and_receipt(
 ) -> Result<CommandReceipt, StoreError> {
     let receipt_id = ReceiptId::from_uuid(cfg.id_generator.new_uuid());
     let event_id = cfg.id_generator.new_uuid();
+    let agg_uuid = aggregate_uuid(meta.aggregate_id);
+    let agg_uuid_str = agg_uuid.to_string();
     let agg_type = meta.aggregate_kind.as_str();
     let event_rev: i64 = tx.query_row(
         "SELECT COALESCE(MAX(aggregate_revision), 0) + 1 FROM events
          WHERE aggregate_type = ?1 AND aggregate_id = ?2",
-        params![agg_type, meta.aggregate_id],
+        params![agg_type, agg_uuid_str],
         |r| r.get(0),
     )?;
     let payload_json = serde_json::to_string(&meta.payload)?;
@@ -3966,7 +3968,7 @@ pub(crate) fn record_event_and_receipt(
             event_id.to_string(),
             daemon.stream_id.to_string(),
             agg_type,
-            meta.aggregate_id,
+            agg_uuid_str,
             event_rev,
             meta.event_type,
             meta.project_id.map(|id| id.to_string()),
@@ -3985,7 +3987,7 @@ pub(crate) fn record_event_and_receipt(
         receipt_id,
         command_id: meta.command_id,
         accepted_at,
-        aggregate_id: aggregate_uuid(meta.aggregate_id),
+        aggregate_id: agg_uuid,
         new_revision: meta.new_revision,
         operation_id: None,
         state: ReceiptState::Completed,
