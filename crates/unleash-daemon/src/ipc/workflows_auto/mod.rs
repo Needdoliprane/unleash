@@ -2,9 +2,18 @@
 //! Handlers IPC pour les workflows, runs, brouillons, validations, étapes,
 //! automations et simulations.
 
+mod automations;
+mod common;
+mod data;
+mod workflows;
+
 use std::sync::Arc;
 
 use serde_json::Value;
+use unleash_domain::DraftId;
+use unleash_harness::contract::{
+    SchemaCheck, SchemaRuleError, SchemaVerdict, evaluate_schema_rule,
+};
 use unleash_protocol::{
     CommandEnvelope, CommandReceipt, ErrorCode, IpcError, QueryEnvelope, QueryResponse, ReasonCode,
     ReceiptState, RetryClass, canonical_sha256,
@@ -17,15 +26,16 @@ use unleash_store::{
 use crate::auth::AuthenticatedSession;
 use crate::error::store_error_to_ipc_error;
 use crate::workflow_validation_catalogue::{local_contract_rules, matches_local_contract_profile};
-use unleash_harness::contract::{
-    SchemaCheck, SchemaRuleError, SchemaVerdict, evaluate_schema_rule,
-};
 
 use super::{
     DaemonRuntimeState, DispatchRequest, DispatchResponse, PreparedCommand, decode_query_payload,
     finish_direct_command, internal_ipc_error, invalid_projection, query_projection_response,
     run_prepared_command, simple_prepared_command,
 };
+
+const MAX_PAGE_SIZE: u32 = 200;
+const DEFAULT_PAGE_SIZE: u32 = 50;
+const MAX_SIMULATION_PATHS: u32 = 1000;
 
 pub(super) async fn try_dispatch(
     state: &Arc<DaemonRuntimeState>,
@@ -52,6 +62,28 @@ async fn try_dispatch_query(
         "ListRuns" => Some(query_run_list(state, session, query).await),
         "GetWorkflowDraft" => Some(query_workflow_draft(state, session, query).await),
         "GetWorkflowValidation" => Some(query_workflow_validation(state, session, query).await),
+        "ListWorkflows" => Some(workflows::query_list_workflows(state, session, query).await),
+        "GetWorkflowVersion" => {
+            Some(workflows::query_workflow_version(state, session, query).await)
+        }
+        "GetWorkflowSimulation" => {
+            Some(workflows::query_workflow_simulation(state, session, query).await)
+        }
+        "SearchAutomations" => {
+            Some(automations::query_search_automations(state, session, query).await)
+        }
+        "GetAutomationDraft" => {
+            Some(automations::query_automation_draft(state, session, query).await)
+        }
+        "GetAutomationVersion" => {
+            Some(automations::query_automation_version(state, session, query).await)
+        }
+        "GetAutomationEvaluation" => {
+            Some(automations::query_automation_evaluation(state, session, query).await)
+        }
+        "GetAutomationDataRevision" => {
+            Some(data::query_automation_data_revision(state, session, query).await)
+        }
         _ => None,
     }
 }
@@ -116,7 +148,16 @@ async fn try_dispatch_command(
                 Err(err) => Err(err),
             },
         ),
-        _ => None,
+        "ImportAutomationData" => Some(data::cmd_import_automation_data(state, session, cmd).await),
+        "ValidateAutomationData" => {
+            Some(data::cmd_validate_automation_data(state, session, cmd).await)
+        }
+        _ => {
+            if let Some(res) = workflows::try_dispatch_command(state, session, cmd).await {
+                return Some(res);
+            }
+            automations::try_dispatch_command(state, session, cmd).await
+        }
     }
 }
 
@@ -377,7 +418,7 @@ fn prepare_manual_workflow_draft(
         IpcError::new(ErrorCode::InvalidArgument, None, message, RetryClass::Never)
             .with_command_id(cid)
     };
-    let draft = unleash_domain::DraftId::from_uuid(cmd.aggregate_id);
+    let draft = DraftId::from_uuid(cmd.aggregate_id);
     let project = cmd
         .project_id
         .ok_or_else(|| invalid(format!("{} requiert project_id", cmd.command_type)))?;
