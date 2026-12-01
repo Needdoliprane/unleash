@@ -23,8 +23,8 @@ use unleash_daemon::{
 };
 use unleash_domain::{
     ActorId, AgentId, AgentLevel, AgentState, AuthorityGeneration, CommandId, CompletionPolicy,
-    DraftId, EvidenceId, GoalId, GoalState, InvocationId, ManifestId, MissionId, MissionState,
-    ProjectId, ReceiptId, RequestId, Revision, RunId, Sha256Digest, StepId,
+    DaemonMode, DraftId, EvidenceId, GoalId, GoalState, InvocationId, ManifestId, MissionId,
+    MissionState, ProjectId, ReceiptId, RequestId, Revision, RunId, Sha256Digest, StepId,
 };
 use unleash_platform::effective_uid;
 use unleash_protocol::dto::{
@@ -38,11 +38,15 @@ use unleash_protocol::dto::{
     RevisionPolicy, SearchConversationsResponse, SetupPreviewProjection,
 };
 use unleash_protocol::{
-    ClientKind, CommandEnvelope, ErrorCode, HelloRequest, IpcError, ProtocolVersion, QueryEnvelope,
-    QueryResponse, ReasonCode, ReceiptState,
+    ClientKind, CommandEnvelope, ErrorCode, EventCausationKind, HelloRequest, IpcError,
+    ProtocolVersion, QueryEnvelope, QueryResponse, ReasonCode, ReceiptState, Sensitivity,
+};
+use unleash_store::conversations::{
+    ConversationSubjectKind, InterruptionTarget, MessageAudience as StoreMessageAudience,
+    RequestInterruptionRequest, SendHumanMessageRequest,
 };
 use unleash_store::{
-    AggregateKind, CommandMutation, CommitCommandRequest, PrepareObjectRequest,
+    AggregateKind, CommandMutation, CommitCommandRequest, EventAppendSpec, PrepareObjectRequest,
     PublishObjectReferenceRequest, StoreConfig, UnleashStore, WriteCriticality,
 };
 use unleash_testkit::local_test_dir;
@@ -282,11 +286,14 @@ fn read_only_query_i64(data_root: &Path, sql: &str, param: &str) -> i64 {
     conn.query_row(sql, [param], |r| r.get(0)).unwrap()
 }
 
-fn read_only_count_runs(data_root: &Path) -> i64 {
+fn read_only_count(data_root: &Path, sql: &str) -> i64 {
     let db_path = StoreConfig::new(data_root).db_path;
     let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
-    conn.query_row("SELECT COUNT(*) FROM workflow_runs", [], |r| r.get(0))
-        .unwrap()
+    conn.query_row(sql, [], |r| r.get(0)).unwrap()
+}
+
+fn read_only_count_runs(data_root: &Path) -> i64 {
+    read_only_count(data_root, "SELECT COUNT(*) FROM workflow_runs")
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3409,5 +3416,522 @@ async fn t_3b_b_review_security_and_wire_idempotency_guarantees() {
     }
 
     drop(scoped);
+    env.shutdown().await;
+}
+
+#[tokio::test]
+async fn t_3b_b_read_only_recovery_blocks_writes_and_allows_replays() {
+    let env = TestDaemon::start_with_seed(SeedMode::FullFixture).await;
+    let mut admin = env.connect(ClientKind::Cli).await;
+
+    // 1. Commit one CAS-marked command while Ready (`wire_digest_v2` stored in `object_references`).
+    let goal_cas = GoalId::from_u128(0x3bb8_0001);
+    let mut cas_cmd = env.cmd(
+        "CreateGoal",
+        Some(PROJECT_A),
+        goal_cas.as_uuid(),
+        0,
+        json!({
+            "title": "CAS Goal Before RO",
+            "completion_policy": "human",
+            "definition_ref": "def.ro.cas"
+        }),
+    );
+    let cas_receipt = admin.send_command(&cas_cmd).await.unwrap();
+    assert_eq!(cas_receipt.state, ReceiptState::Completed);
+
+    // Prepare legacy (no `wire_digest_v2` CAS marker) commands before transitioning to `read_only_recovery`.
+    let goal_leg_fresh = GoalId::from_u128(0x3bb8_0002);
+    let leg_fresh_cid = CommandId::from_u128(0x3bb8_1002);
+    let leg_fresh_env = CommandEnvelope {
+        protocol_version: ProtocolVersion,
+        request_id: RequestId::from_u128(0x3bb8_2002),
+        command_id: leg_fresh_cid,
+        authority_generation: env.auth,
+        actor_ref: None,
+        project_id: Some(PROJECT_A),
+        aggregate_id: goal_leg_fresh.as_uuid(),
+        expected_revision: Revision::INITIAL,
+        command_type: String::from("CreateGoal"),
+        payload: serde_json::from_value(json!({
+            "title": "Legacy Fresh Actor Goal",
+            "completion_policy": "human",
+            "definition_ref": "def.ro.legacy.fresh",
+            "owner_kind": "agent",
+            "owner_id": N1_A.to_string(),
+        }))
+        .unwrap(),
+    };
+    let leg_fresh_env_seed = leg_fresh_env.clone();
+
+    let goal_leg_admin = GoalId::from_u128(0x3bb8_0003);
+    let leg_admin_cid = CommandId::from_u128(0x3bb8_1003);
+    let leg_admin_env = CommandEnvelope {
+        protocol_version: ProtocolVersion,
+        request_id: RequestId::from_u128(0x3bb8_2003),
+        command_id: leg_admin_cid,
+        authority_generation: env.auth,
+        actor_ref: None,
+        project_id: Some(PROJECT_A),
+        aggregate_id: goal_leg_admin.as_uuid(),
+        expected_revision: Revision::INITIAL,
+        command_type: String::from("CreateGoal"),
+        payload: serde_json::from_value(json!({
+            "title": "Legacy Admin Goal",
+            "completion_policy": "human",
+            "definition_ref": "def.ro.legacy.admin"
+        }))
+        .unwrap(),
+    };
+    let leg_admin_env_seed = leg_admin_env.clone();
+    let admin_actor_ref = format!("uid:{}", effective_uid());
+    let admin_actor = ActorId::new(admin_actor_ref.clone()).unwrap();
+    let fresh_actor_ref = String::from("uid:fresh-unregistered-3bb");
+    let fresh_actor = ActorId::new(fresh_actor_ref.clone()).unwrap();
+
+    let goal_cfg = [
+        (
+            fresh_actor,
+            leg_fresh_env_seed,
+            goal_leg_fresh,
+            None,
+            Some(N1_A),
+        ),
+        (
+            admin_actor,
+            leg_admin_env_seed,
+            goal_leg_admin,
+            Some(admin_actor_ref),
+            None,
+        ),
+    ];
+
+    drop(admin);
+    let env = env
+        .restart_with_store_mutation(move |store| {
+            // Seed legacy `CreateGoal` receipts directly in store (no CAS `wire_digest_v2` marker).
+            for (actor, env, goal_id, owner_principal_id, owner_agent_id) in goal_cfg {
+                store
+                    .commit_command(CommitCommandRequest {
+                        actor_id: actor,
+                        envelope: env.clone(),
+                        target_aggregate: AggregateKind::Goal,
+                        operation_id: None,
+                        receipt_state: ReceiptState::Completed,
+                        result_ref: Some(format!("goal:{goal_id}")),
+                        retention_days_override: None,
+                        fence_assertion: None,
+                        mutation: CommandMutation::CreateGoal {
+                            goal_id,
+                            project_id: PROJECT_A,
+                            owner_principal_id,
+                            owner_agent_id,
+                            completion_policy: CompletionPolicy::Human,
+                            definition_ref: String::from("def.ro.legacy"),
+                        },
+                        events: vec![EventAppendSpec {
+                            event_type: String::from("GoalCreated"),
+                            aggregate_type: AggregateKind::Goal,
+                            aggregate_id: goal_id.as_uuid(),
+                            aggregate_revision: Revision::new(1),
+                            project_id: Some(PROJECT_A),
+                            correlation_id: env.request_id.as_uuid(),
+                            causation_kind: EventCausationKind::Command,
+                            causation_id: None,
+                            payload: Map::new(),
+                            sensitivity: Sensitivity::Project,
+                            outbox_destinations: Vec::new(),
+                        }],
+                        capacity_reservations: Vec::new(),
+                        budget_reservations: Vec::new(),
+                    })
+                    .unwrap();
+            }
+            store.enter_read_only_recovery().unwrap();
+        })
+        .await;
+    assert_eq!(env.daemon.mode(), DaemonMode::ReadOnlyRecovery);
+
+    let root = env.data_root().to_path_buf();
+    let (
+        principals_before,
+        fresh_principal_before,
+        obj_records_before,
+        obj_pins_before,
+        obj_refs_before,
+    ) = tokio::task::spawn_blocking(move || {
+        (
+            read_only_count(&root, "SELECT COUNT(*) FROM principals"),
+            read_only_query_i64(
+                &root,
+                "SELECT COUNT(*) FROM principals WHERE principal_id = ?1",
+                "uid:fresh-unregistered-3bb",
+            ),
+            read_only_count(&root, "SELECT COUNT(*) FROM object_records"),
+            read_only_count(&root, "SELECT COUNT(*) FROM object_pins"),
+            read_only_count(&root, "SELECT COUNT(*) FROM object_references"),
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(fresh_principal_before, 0);
+
+    let mut admin = env.connect(ClientKind::Cli).await;
+    let mut fresh_client = UnleashClient::connect(ClientConfig::new(
+        env.socket.clone(),
+        ClientKind::Tui,
+        "fresh-unregistered-actor",
+    ))
+    .await
+    .unwrap();
+
+    // 2. New write commands by fresh unregistered actor and admin MUST fail immediately with RecoveryInProgress.
+    for (op, agg, payload) in [
+        (
+            "CreateGoal",
+            Uuid::from_u128(0x3bb8_3001),
+            json!({
+                "title": "New Goal Blocked in RO",
+                "completion_policy": "human",
+                "definition_ref": "def.ro.blocked"
+            }),
+        ),
+        (
+            "SendHumanMessage",
+            Uuid::from_u128(0x3bb8_3002),
+            json!({ "body": "Blocked msg in RO", "audience": "project" }),
+        ),
+        (
+            "RecordGoalDecision",
+            goal_cas.as_uuid(),
+            json!({ "verdict": "accept" }),
+        ),
+        (
+            "RequestCorrection",
+            STEP_A_OK.as_uuid(),
+            json!({ "instructions": "Blocked correction in RO" }),
+        ),
+        (
+            "CreateGuidedSetupDraft",
+            Uuid::from_u128(0x3bb8_3003),
+            json!({ "template_id": "template.reconcile-csv" }),
+        ),
+        (
+            "ApplyGuidedSetup",
+            Uuid::from_u128(0x3bb8_3004),
+            json!({
+                "validation_id": Uuid::from_u128(0x3bb8_4004).to_string(),
+                "preview_digest": Sha256Digest::from_bytes(b"ro-preview").as_prefixed_str()
+            }),
+        ),
+    ] {
+        assert_err_code(
+            fresh_client
+                .send_command(&env.cmd(op, Some(PROJECT_A), agg, 0, payload.clone()))
+                .await,
+            ErrorCode::ResourceBusy,
+            Some(ReasonCode::RecoveryInProgress),
+        );
+        assert_err_code(
+            admin
+                .send_command(&env.cmd(op, Some(PROJECT_A), agg, 0, payload))
+                .await,
+            ErrorCode::ResourceBusy,
+            Some(ReasonCode::RecoveryInProgress),
+        );
+    }
+
+    // 3. Replay of CAS-marked command succeeds cleanly in ReadOnlyRecovery without writes,
+    //    and tampering its payload still fails with IdempotencyConflict without writes.
+    cas_cmd.request_id = RequestId::from_u128(env.next_id());
+    let cas_replayed = admin.send_command(&cas_cmd).await.unwrap();
+    assert_eq!(cas_replayed.receipt_id, cas_receipt.receipt_id);
+    assert_eq!(cas_replayed.state, ReceiptState::Completed);
+
+    let mut cas_tampered = cas_cmd;
+    cas_tampered.request_id = RequestId::from_u128(env.next_id());
+    cas_tampered
+        .payload
+        .insert(String::from("title"), json!("Tampered CAS Title"));
+    assert_err_code(
+        admin.send_command(&cas_tampered).await,
+        ErrorCode::IdempotencyConflict,
+        None,
+    );
+
+    let (_, ro_goal): (_, GoalProjection) = send_query(
+        &mut fresh_client,
+        &env.query("GetGoal", Some(PROJECT_A), json!({ "goal_id": goal_cas })),
+    )
+    .await;
+    assert_eq!(ro_goal.goal_id, goal_cas);
+
+    // 4. Legacy replay without `wire_digest_v2` CAS marker (`ProceedLegacyReplay`) succeeds cleanly
+    //    even for fresh actor without `principals` row and NEVER writes any CAS marker or principal.
+    let mut leg_fresh_replay = leg_fresh_env;
+    leg_fresh_replay.request_id = RequestId::from_u128(env.next_id());
+    let leg_fresh_receipt = fresh_client.send_command(&leg_fresh_replay).await.unwrap();
+    assert_eq!(leg_fresh_receipt.state, ReceiptState::Completed);
+
+    let mut leg_fresh_tampered = leg_fresh_replay;
+    leg_fresh_tampered.request_id = RequestId::from_u128(env.next_id());
+    leg_fresh_tampered
+        .payload
+        .insert(String::from("title"), json!("Tampered Legacy Title"));
+    assert_err_code(
+        fresh_client.send_command(&leg_fresh_tampered).await,
+        ErrorCode::IdempotencyConflict,
+        None,
+    );
+
+    let mut leg_admin_replay = leg_admin_env;
+    leg_admin_replay.request_id = RequestId::from_u128(env.next_id());
+    let leg_admin_receipt = admin.send_command(&leg_admin_replay).await.unwrap();
+    assert_eq!(leg_admin_receipt.state, ReceiptState::Completed);
+
+    // 5. Verify ZERO new rows written across principals and all CAS tables in ReadOnlyRecovery.
+    let root_after = env.data_root().to_path_buf();
+    let (
+        principals_after,
+        fresh_principal_after,
+        obj_records_after,
+        obj_pins_after,
+        obj_refs_after,
+    ) = tokio::task::spawn_blocking(move || {
+        (
+            read_only_count(&root_after, "SELECT COUNT(*) FROM principals"),
+            read_only_query_i64(
+                &root_after,
+                "SELECT COUNT(*) FROM principals WHERE principal_id = ?1",
+                "uid:fresh-unregistered-3bb",
+            ),
+            read_only_count(&root_after, "SELECT COUNT(*) FROM object_records"),
+            read_only_count(&root_after, "SELECT COUNT(*) FROM object_pins"),
+            read_only_count(&root_after, "SELECT COUNT(*) FROM object_references"),
+        )
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(principals_after, principals_before);
+    assert_eq!(fresh_principal_after, 0);
+    assert_eq!(obj_records_after, obj_records_before);
+    assert_eq!(obj_pins_after, obj_pins_before);
+    assert_eq!(obj_refs_after, obj_refs_before);
+
+    drop((admin, fresh_client));
+    env.shutdown().await;
+}
+
+#[tokio::test]
+async fn t_3b_b_proceed_legacy_replay_bypasses_live_state_prechecks() {
+    let env = TestDaemon::start_with_seed(SeedMode::FullFixture).await;
+    let conv_legacy = Uuid::from_u128(0x3bb9_0001);
+    let msg_legacy_cid = CommandId::from_u128(0x3bb9_1001);
+    let msg_2_cid = CommandId::from_u128(0x3bb9_1002);
+    let int_legacy_cid = CommandId::from_u128(0x3bb9_1003);
+    let goal_retired = GoalId::from_u128(0x3bb9_0004);
+    let goal_retired_cid = CommandId::from_u128(0x3bb9_1004);
+
+    let actor_ref = format!("uid:{}", effective_uid());
+    let actor = ActorId::new(actor_ref.clone()).unwrap();
+    let auth = env.auth;
+
+    let retired_goal_env = CommandEnvelope {
+        protocol_version: ProtocolVersion,
+        request_id: RequestId::from_u128(0x3bb9_2004),
+        command_id: goal_retired_cid,
+        authority_generation: auth,
+        actor_ref: None,
+        project_id: Some(PROJECT_A),
+        aggregate_id: goal_retired.as_uuid(),
+        expected_revision: Revision::INITIAL,
+        command_type: String::from("CreateGoal"),
+        payload: serde_json::from_value(json!({
+            "title": "Agent Owned Legacy Goal",
+            "completion_policy": "human",
+            "definition_ref": "def.legacy.agent",
+            "owner_kind": "agent",
+            "owner_id": N0_A.to_string(),
+        }))
+        .unwrap(),
+    };
+    let retired_goal_env_seed = retired_goal_env.clone();
+
+    let env = env
+        .restart_with_store_mutation(move |store| {
+            // A. Legacy SendHumanMessage without CAS marker, then advance conversation revision to 2.
+            store
+                .send_human_message(SendHumanMessageRequest {
+                    actor_id: actor.clone(),
+                    command_id: msg_legacy_cid,
+                    request_id: RequestId::from_u128(0x3bb9_2001),
+                    authority_generation: auth,
+                    conversation_id: Some(conv_legacy),
+                    project_id: Some(PROJECT_A),
+                    mission_id: None,
+                    subject_kind: ConversationSubjectKind::Project,
+                    subject_id: PROJECT_A.to_string(),
+                    title: None,
+                    sender_principal_id: actor_ref.clone(),
+                    recipient_agent_id: None,
+                    audience: StoreMessageAudience::Project,
+                    body_text: String::from("Legacy human message"),
+                    attachments: Vec::new(),
+                    visible_to_n2: true,
+                    needs_processing: false,
+                    scheduled_invocation_id: None,
+                })
+                .unwrap();
+            store
+                .send_human_message(SendHumanMessageRequest {
+                    actor_id: actor.clone(),
+                    command_id: msg_2_cid,
+                    request_id: RequestId::from_u128(0x3bb9_2002),
+                    authority_generation: auth,
+                    conversation_id: Some(conv_legacy),
+                    project_id: Some(PROJECT_A),
+                    mission_id: None,
+                    subject_kind: ConversationSubjectKind::Project,
+                    subject_id: PROJECT_A.to_string(),
+                    title: None,
+                    sender_principal_id: actor_ref.clone(),
+                    recipient_agent_id: None,
+                    audience: StoreMessageAudience::Project,
+                    body_text: String::from("Second message advancing revision"),
+                    attachments: Vec::new(),
+                    visible_to_n2: true,
+                    needs_processing: false,
+                    scheduled_invocation_id: None,
+                })
+                .unwrap();
+
+            // B. Legacy CreateGoal owned by N0_A, then mark N0_A retired.
+            store
+                .commit_command(CommitCommandRequest {
+                    actor_id: actor.clone(),
+                    envelope: retired_goal_env_seed.clone(),
+                    target_aggregate: AggregateKind::Goal,
+                    operation_id: None,
+                    receipt_state: ReceiptState::Completed,
+                    result_ref: Some(format!("goal:{goal_retired}")),
+                    retention_days_override: None,
+                    fence_assertion: None,
+                    mutation: CommandMutation::CreateGoal {
+                        goal_id: goal_retired,
+                        project_id: PROJECT_A,
+                        owner_principal_id: None,
+                        owner_agent_id: Some(N0_A),
+                        completion_policy: CompletionPolicy::Human,
+                        definition_ref: String::from("def.legacy.agent"),
+                    },
+                    events: vec![EventAppendSpec {
+                        event_type: String::from("GoalCreated"),
+                        aggregate_type: AggregateKind::Goal,
+                        aggregate_id: goal_retired.as_uuid(),
+                        aggregate_revision: Revision::new(1),
+                        project_id: Some(PROJECT_A),
+                        correlation_id: retired_goal_env_seed.request_id.as_uuid(),
+                        causation_kind: EventCausationKind::Command,
+                        causation_id: None,
+                        payload: Map::new(),
+                        sensitivity: Sensitivity::Project,
+                        outbox_destinations: Vec::new(),
+                    }],
+                    capacity_reservations: Vec::new(),
+                    budget_reservations: Vec::new(),
+                })
+                .unwrap();
+
+            // C. Legacy RequestInterruption targeting INV_A_ACTIVE (at revision 2 after startup
+            //    recovery), then mark ATT_A_RUNNING `ended` and N0_A `retired`.
+            store
+                .request_interruption(RequestInterruptionRequest {
+                    actor_id: actor,
+                    command_id: int_legacy_cid,
+                    request_id: RequestId::from_u128(0x3bb9_2003),
+                    authority_generation: auth,
+                    target: InterruptionTarget::Invocation(INV_A_ACTIVE),
+                    expected_revision: Revision::new(2),
+                    reason: String::from("Legacy interruption"),
+                })
+                .unwrap();
+
+            let db_path = store.config().db_path.clone();
+            let conn = Connection::open(db_path).unwrap();
+            conn.busy_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            conn.execute(
+                "UPDATE invocation_attempts
+                    SET state = 'ended', ended_at_ms = 1700000009000
+                  WHERE attempt_id = ?1",
+                [ATT_A_RUNNING.to_string()],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE agents SET state = 'retired' WHERE agent_id = ?1",
+                [N0_A.to_string()],
+            )
+            .unwrap();
+        })
+        .await;
+
+    let root_before = env.data_root().to_path_buf();
+    let obj_refs_before = tokio::task::spawn_blocking(move || {
+        read_only_count(&root_before, "SELECT COUNT(*) FROM object_references")
+    })
+    .await
+    .unwrap();
+
+    let mut admin = env.connect(ClientKind::Cli).await;
+
+    // 1. Replay SendHumanMessage with initial expected_revision=0 even though conv_legacy is now at revision=2.
+    let mut replay_msg = env.cmd(
+        "SendHumanMessage",
+        Some(PROJECT_A),
+        conv_legacy,
+        0,
+        json!({
+            "conversation_id": conv_legacy.to_string(),
+            "audience": "project",
+            "body": "Legacy human message"
+        }),
+    );
+    replay_msg.command_id = msg_legacy_cid;
+    let r_msg = admin.send_command(&replay_msg).await.unwrap();
+    assert_eq!(r_msg.state, ReceiptState::Completed);
+
+    // 2. Replay CreateGoal whose owner N0_A is now retired.
+    let mut replay_goal = retired_goal_env;
+    replay_goal.request_id = RequestId::from_u128(env.next_id());
+    let r_goal = admin.send_command(&replay_goal).await.unwrap();
+    assert_eq!(r_goal.state, ReceiptState::Completed);
+
+    // 3. Replay RequestInterruption targeting ATT_A_RUNNING which is now ended.
+    let mut replay_int = env.cmd(
+        "RequestInterruption",
+        Some(PROJECT_A),
+        ATT_A_RUNNING,
+        2,
+        json!({
+            "target_kind": "attempt",
+            "target_id": ATT_A_RUNNING.to_string(),
+            "reason": "Legacy interruption"
+        }),
+    );
+    replay_int.command_id = int_legacy_cid;
+    let r_int = admin.send_command(&replay_int).await.unwrap();
+    assert_eq!(r_int.state, ReceiptState::Accepted);
+
+    // ProceedLegacyReplay must never append CAS markers to `object_references`.
+    let root_after = env.data_root().to_path_buf();
+    let obj_refs_after = tokio::task::spawn_blocking(move || {
+        read_only_count(&root_after, "SELECT COUNT(*) FROM object_references")
+    })
+    .await
+    .unwrap();
+    assert_eq!(obj_refs_after, obj_refs_before);
+
+    drop(admin);
     env.shutdown().await;
 }

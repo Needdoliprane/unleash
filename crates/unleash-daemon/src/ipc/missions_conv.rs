@@ -10,9 +10,9 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio::sync::OwnedSemaphorePermit;
 use unleash_domain::{
-    AgentId, AgentLevel, AgentState, CommandId, CompletionPolicy, DraftId, GoalId, GoalState,
-    InvocationId, InvocationState, MissionId, MissionState, ModelPolicy, ProjectId, ReceiptId,
-    Revision, RunId, Sequence, Sha256Digest, StepId, StreamId, TaskId, WaitReason,
+    AgentId, AgentLevel, AgentState, CommandId, CompletionPolicy, DaemonMode, DraftId, GoalId,
+    GoalState, InvocationId, InvocationState, MissionId, MissionState, ModelPolicy, ProjectId,
+    ReceiptId, Revision, RunId, Sequence, Sha256Digest, StepId, StreamId, TaskId, WaitReason,
 };
 use unleash_protocol::dto::{
     AgentSummaryItem, ApplyGuidedSetupPayload, ConnectorAccessMode, ConnectorAssignmentProjection,
@@ -822,18 +822,18 @@ struct WireDigestMarker {
 enum CommandExecutionGate {
     Replay(CommandReceipt),
     ProceedNew(WireDigestMarker),
-    ProceedLegacyReplay(WireDigestMarker),
+    ProceedLegacyReplay,
 }
 
 impl CommandExecutionGate {
     const fn is_legacy_replay(&self) -> bool {
-        matches!(self, Self::ProceedLegacyReplay(_))
+        matches!(self, Self::ProceedLegacyReplay)
     }
 
     const fn marker(&self) -> Option<&WireDigestMarker> {
         match self {
-            Self::Replay(_) => None,
-            Self::ProceedNew(m) | Self::ProceedLegacyReplay(m) => Some(m),
+            Self::ProceedNew(m) => Some(m),
+            Self::Replay(_) | Self::ProceedLegacyReplay => None,
         }
     }
 }
@@ -901,7 +901,17 @@ fn begin_command_execution(
     }
     let marker = compute_wire_marker(cmd)?;
     match store.inspect_command_receipt(&session.actor_id, cid) {
-        Err(StoreError::NotFound(_)) => Ok(CommandExecutionGate::ProceedNew(marker)),
+        Err(StoreError::NotFound(_)) => {
+            if daemon.mode == DaemonMode::ReadOnlyRecovery {
+                return Err(store_error_to_ipc_error(
+                    &StoreError::RecoveryInProgress(
+                        "Écriture refusée en mode read_only_recovery".to_owned(),
+                    ),
+                    Some(cid),
+                ));
+            }
+            Ok(CommandExecutionGate::ProceedNew(marker))
+        }
         Err(err) => Err(store_error_to_ipc_error(&err, Some(cid))),
         Ok(ReceiptInspectionOutcome::Full(full)) => {
             if let Some(stored_hash) = read_stored_wire_marker(store, full.receipt.receipt_id, cid)?
@@ -920,7 +930,7 @@ fn begin_command_execution(
                     Some(cid),
                 ));
             }
-            Ok(CommandExecutionGate::ProceedLegacyReplay(marker))
+            Ok(CommandExecutionGate::ProceedLegacyReplay)
         }
         Ok(ReceiptInspectionOutcome::Tombstone { receipt_id, .. }) => {
             if let Some(stored_hash) = read_stored_wire_marker(store, receipt_id, cid)?
@@ -980,6 +990,17 @@ fn ensure_principal_registered_sync(
     session: &AuthenticatedSession,
     cid: CommandId,
 ) -> Result<(), IpcError> {
+    let daemon = store
+        .daemon_state()
+        .map_err(|e| store_error_to_ipc_error(&e, Some(cid)))?;
+    if daemon.mode == DaemonMode::ReadOnlyRecovery {
+        return Err(store_error_to_ipc_error(
+            &StoreError::RecoveryInProgress(
+                "Enregistrement de principal refusé en mode read_only_recovery".to_owned(),
+            ),
+            Some(cid),
+        ));
+    }
     let already = store
         .read_snapshot(|conn, _| {
             let count: i64 = conn
@@ -3118,10 +3139,49 @@ fn finish_cmd_with_marker(
     receipt: CommandReceipt,
     replayed: bool,
 ) -> Result<(CommandReceipt, bool), IpcError> {
-    if let Some(marker) = gate.marker() {
-        persist_wire_marker(store, receipt.receipt_id, marker, receipt.command_id)?;
+    let Some(marker) = gate.marker() else {
+        return Ok((receipt, !replayed));
+    };
+    let cid = receipt.command_id;
+    if replayed {
+        if let Some(stored_hash) = read_stored_wire_marker(store, receipt.receipt_id, cid)?
+            && stored_hash != marker.marker_hash
+        {
+            return Err(store_error_to_ipc_error(
+                &StoreError::IdempotencyConflict { command_id: cid },
+                Some(cid),
+            ));
+        }
+        return Ok((receipt, false));
     }
-    Ok((receipt, !replayed))
+    let in_ro_recovery = match store.daemon_state() {
+        Ok(daemon) => daemon.mode == DaemonMode::ReadOnlyRecovery,
+        Err(err) => {
+            tracing::warn!(
+                command_id = %cid,
+                error = %err,
+                "Lecture daemon_state impossible avant écriture du marqueur wire_digest_v2"
+            );
+            false
+        }
+    };
+    if in_ro_recovery {
+        tracing::warn!(
+            command_id = %cid,
+            receipt_id = %receipt.receipt_id,
+            "Marqueur wire_digest_v2 non écrit : daemon en mode read_only_recovery après TX1"
+        );
+        return Ok((receipt, true));
+    }
+    if let Err(err) = persist_wire_marker(store, receipt.receipt_id, marker, cid) {
+        tracing::warn!(
+            command_id = %cid,
+            receipt_id = %receipt.receipt_id,
+            error = %err.message,
+            "Échec post-commit d'écriture du marqueur CAS wire_digest_v2 ; reçu conservé pour publication"
+        );
+    }
+    Ok((receipt, true))
 }
 
 async fn handle_create_goal(
@@ -3185,9 +3245,10 @@ fn execute_create_goal(
         session.allowed_projects.as_ref(),
         project_id,
         owner_agent_id,
+        gate.is_legacy_replay(),
         cid,
     )?;
-    if owner_principal_id.is_some() {
+    if owner_principal_id.is_some() && !gate.is_legacy_replay() {
         ensure_principal_registered_sync(store, session, cid)?;
     }
 
@@ -3307,6 +3368,7 @@ fn precheck_create_goal_target(
     allowed: Option<&HashSet<ProjectId>>,
     project_id: ProjectId,
     owner_agent_id: Option<AgentId>,
+    is_legacy_replay: bool,
     cid: CommandId,
 ) -> Result<(), IpcError> {
     let target = store
@@ -3341,7 +3403,7 @@ fn precheck_create_goal_target(
         .map_err(|e| map_store_or_hidden(&e, Some(cid)))?;
     if let Some((ag_proj, ag_state)) = target {
         ensure_entity_scope(allowed, Some(project_id), ag_proj, Some(cid))?;
-        if ag_state == "retired" {
+        if !is_legacy_replay && ag_state == "retired" {
             return Err(store_error_to_ipc_error(
                 &StoreError::ContractViolation {
                     reason: Some(ReasonCode::TerminalImmutable),
@@ -3824,7 +3886,29 @@ fn execute_request_dependency(
             ));
         }
     };
-    finish_cmd_with_marker(store, &gate, receipt, gate.is_legacy_replay())
+    let won_by_other_request = store
+        .read_snapshot(|conn, _| {
+            let corr: Option<String> = conn
+                .query_row(
+                    "SELECT correlation_id
+                       FROM events
+                      WHERE stream_id = ?1 AND event_ordinal = ?2
+                      LIMIT 1",
+                    params![
+                        receipt.event_cursor.stream_id.to_string(),
+                        i64::try_from(receipt.event_cursor.sequence.as_u64()).unwrap_or(0),
+                    ],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(StoreError::from_rusqlite)?;
+            Ok(corr.is_some_and(|c| c != cmd.request_id.to_string()))
+        })
+        .map_err(|e| store_error_to_ipc_error(&e, Some(cid)))?;
+    let replayed = gate.is_legacy_replay()
+        || won_by_other_request
+        || read_stored_wire_marker(store, receipt.receipt_id, cid)?.is_some();
+    finish_cmd_with_marker(store, &gate, receipt, replayed)
 }
 
 async fn handle_send_human_message(
@@ -3921,15 +4005,15 @@ fn execute_send_human_message(
     };
     let existing_conv = load_existing_conversation_optional(store, conv_id, cid)?;
 
+    let is_legacy_replay = gate.is_legacy_replay();
     let (subject_kind, subject_id, effective_mission, base_proj) =
         resolve_message_conversation_subject(
             existing_conv.as_ref(),
             conv_id.is_some(),
             &payload,
-            cmd.project_id,
-            cmd.expected_revision,
+            cmd,
             allowed,
-            cid,
+            is_legacy_replay,
         )?;
     let effective_proj = match effective_mission {
         Some(mid) => {
@@ -3955,7 +4039,10 @@ fn execute_send_human_message(
         None if effective_mission.is_some() => StoreMessageAudience::Mission,
         None => StoreMessageAudience::Project,
     };
-    if store_audience == StoreMessageAudience::Direct && payload.recipient_agent_id.is_some() {
+    if !is_legacy_replay
+        && store_audience == StoreMessageAudience::Direct
+        && payload.recipient_agent_id.is_some()
+    {
         reject_direct_message_under_forbidden_run(
             store,
             effective_mission,
@@ -3974,7 +4061,9 @@ fn execute_send_human_message(
                 | StoreMessageAudience::Mission
         );
 
-    ensure_principal_registered_sync(store, session, cid)?;
+    if !is_legacy_replay {
+        ensure_principal_registered_sync(store, session, cid)?;
+    }
     let res = store
         .send_human_message(SendHumanMessageRequest {
             actor_id: session.actor_id.clone(),
@@ -4004,10 +4093,9 @@ fn resolve_message_conversation_subject(
     existing_conv: Option<&ConversationRecord>,
     has_conv_id: bool,
     payload: &SendHumanMessagePayload,
-    cmd_proj: Option<ProjectId>,
-    expected_revision: Revision,
+    cmd: &CommandEnvelope,
     allowed: Option<&HashSet<ProjectId>>,
-    cid: CommandId,
+    is_legacy_replay: bool,
 ) -> Result<
     (
         ConversationSubjectKind,
@@ -4017,9 +4105,12 @@ fn resolve_message_conversation_subject(
     ),
     IpcError,
 > {
+    let cid = cmd.command_id;
+    let cmd_proj = cmd.project_id;
+    let expected_revision = cmd.expected_revision;
     if let Some(conv) = existing_conv {
         let scoped_proj = ensure_entity_scope(allowed, cmd_proj, conv.project_id, Some(cid))?;
-        if expected_revision != conv.revision {
+        if !is_legacy_replay && expected_revision != conv.revision {
             return Err(store_error_to_ipc_error(
                 &StoreError::RevisionConflict {
                     current_revision: conv.revision,
@@ -4029,7 +4120,8 @@ fn resolve_message_conversation_subject(
                 Some(cid),
             ));
         }
-        if let Some(req_mid) = payload.mission_id
+        if !is_legacy_replay
+            && let Some(req_mid) = payload.mission_id
             && conv.mission_id != Some(req_mid)
         {
             return Err(invalid_cmd_arg(
@@ -4044,7 +4136,7 @@ fn resolve_message_conversation_subject(
             scoped_proj,
         ));
     }
-    if expected_revision != Revision::INITIAL {
+    if !is_legacy_replay && expected_revision != Revision::INITIAL {
         if has_conv_id {
             return Err(hidden_or_not_found(Some(cid)));
         }
@@ -4255,7 +4347,7 @@ fn execute_request_interruption(
         .reason
         .unwrap_or_else(|| String::from("Interruption demandée via IPC"));
     ensure_entity_scope(allowed, cmd.project_id, entity_proj_opt, Some(cid))?;
-    if terminal_attempt {
+    if !gate.is_legacy_replay() && terminal_attempt {
         return Err(store_error_to_ipc_error(
             &StoreError::ContractViolation {
                 reason: Some(ReasonCode::TerminalImmutable),
@@ -4477,7 +4569,14 @@ fn execute_request_correction(
     {
         return Err(invalid_cmd_arg(cid, "step incompatible avec run_id"));
     }
-    verify_correction_evidence_ids(store, step_proj, actual_run_id, &payload.evidence_ids, cid)?;
+    verify_correction_evidence_ids(
+        store,
+        step_proj,
+        actual_run_id,
+        &payload.evidence_ids,
+        gate.is_legacy_replay(),
+        cid,
+    )?;
     verify_correction_checkpoint(
         store,
         step_proj,
@@ -4487,7 +4586,9 @@ fn execute_request_correction(
         cid,
     )?;
 
-    ensure_principal_registered_sync(store, session, cid)?;
+    if !gate.is_legacy_replay() {
+        ensure_principal_registered_sync(store, session, cid)?;
+    }
     let decision_id =
         deterministic_uuid("request-correction", session.actor_id.as_str(), cid).to_string();
     let reason = payload
@@ -4601,6 +4702,7 @@ fn verify_correction_evidence_ids(
     step_proj: ProjectId,
     actual_run_id: RunId,
     evidence_ids: &[unleash_domain::EvidenceId],
+    is_legacy_replay: bool,
     cid: CommandId,
 ) -> Result<(), IpcError> {
     let proj_str = step_proj.to_string();
@@ -4610,7 +4712,7 @@ fn verify_correction_evidence_ids(
         if meta.project_id.as_deref() != Some(proj_str.as_str()) {
             return Err(hidden_or_not_found(Some(cid)));
         }
-        if meta.availability != "available" {
+        if !is_legacy_replay && meta.availability != "available" {
             return Err(store_error_to_ipc_error(
                 &StoreError::EvidenceUnavailable("Preuve indisponible ou purgée".to_owned()),
                 Some(cid),
@@ -4718,6 +4820,7 @@ struct DecisionCommonInputs<'a> {
     evidence_bundle_id: Option<&'a str>,
     reason: Option<&'a str>,
     confirmed_explicitly: Option<bool>,
+    is_legacy_replay: bool,
 }
 
 struct ResolvedClosureInputs {
@@ -4778,6 +4881,7 @@ fn verify_decision_evidence_bundle(
     store: &UnleashStore,
     subject: &ClosureSubjectMeta<'_>,
     bundle_id: Option<&str>,
+    is_legacy_replay: bool,
     cid: CommandId,
 ) -> Result<(), IpcError> {
     let Some(bid) = bundle_id else {
@@ -4790,7 +4894,7 @@ fn verify_decision_evidence_bundle(
     if meta.project_id.as_deref() != Some(subject.project_id.to_string().as_str()) {
         return Err(hidden_or_not_found(Some(cid)));
     }
-    if meta.availability != "available" {
+    if !is_legacy_replay && meta.availability != "available" {
         return Err(store_error_to_ipc_error(
             &StoreError::EvidenceUnavailable("Bundle de preuves indisponible ou purgé".to_owned()),
             Some(cid),
@@ -4837,7 +4941,13 @@ fn prepare_closure_inputs(
         common.confirmed_explicitly,
         cid,
     )?;
-    verify_decision_evidence_bundle(store, subject, common.evidence_bundle_id, cid)?;
+    verify_decision_evidence_bundle(
+        store,
+        subject,
+        common.evidence_bundle_id,
+        common.is_legacy_replay,
+        cid,
+    )?;
     let criteria_satisfied = if subject.policy == StoreCompletionPolicy::Mechanical {
         !has_failed_runs_for_subject(store, subject.subject_kind, &subject.subject_id, cid)?
     } else {
@@ -4936,10 +5046,13 @@ fn execute_record_goal_decision(
             evidence_bundle_id: payload.evidence_bundle_id.as_deref(),
             reason: payload.reason.as_deref(),
             confirmed_explicitly: payload.confirmed_explicitly,
+            is_legacy_replay: gate.is_legacy_replay(),
         },
     )?;
 
-    ensure_principal_registered_sync(store, session, cid)?;
+    if !gate.is_legacy_replay() {
+        ensure_principal_registered_sync(store, session, cid)?;
+    }
     let res = store
         .record_goal_decision(RecordGoalDecisionRequest {
             actor_id: session.actor_id.clone(),
@@ -5038,10 +5151,13 @@ fn execute_record_mission_decision(
             evidence_bundle_id: payload.evidence_bundle_id.as_deref(),
             reason: payload.reason.as_deref(),
             confirmed_explicitly: payload.confirmed_explicitly,
+            is_legacy_replay: gate.is_legacy_replay(),
         },
     )?;
 
-    ensure_principal_registered_sync(store, session, cid)?;
+    if !gate.is_legacy_replay() {
+        ensure_principal_registered_sync(store, session, cid)?;
+    }
     let res = store
         .record_mission_decision(RecordMissionDecisionRequest {
             actor_id: session.actor_id.clone(),
@@ -5558,10 +5674,12 @@ fn execute_apply_guided_setup(
         .preview_digest
         .ok_or_else(|| invalid_cmd_arg(cid, "preview_digest obligatoire pour ApplyGuidedSetup"))?;
 
-    verify_guided_apply_payload(&detail.value, payload, cid)?;
+    verify_guided_apply_payload(&detail.value, payload, gate.is_legacy_replay(), cid)?;
     verify_apply_validation_scope(store, allowed, cmd.project_id, draft_id, validation_id, cid)?;
 
-    ensure_principal_registered_sync(store, session, cid)?;
+    if !gate.is_legacy_replay() {
+        ensure_principal_registered_sync(store, session, cid)?;
+    }
     let res = store
         .apply_guided_setup(ApplyGuidedSetupRequest {
             actor_id: session.actor_id.clone(),
@@ -5614,6 +5732,7 @@ fn verify_apply_validation_scope(
 fn verify_guided_apply_payload(
     detail: &GuidedSetupDraftDetail,
     payload: &ApplyGuidedSetupPayload,
+    is_legacy_replay: bool,
     cid: CommandId,
 ) -> Result<(), IpcError> {
     if let Some(ref tid) = payload.template_id
@@ -5628,7 +5747,8 @@ fn verify_guided_apply_payload(
             "template_id incompatible avec le brouillon",
         ));
     }
-    if let Some(ch) = payload.content_hash
+    if !is_legacy_replay
+        && let Some(ch) = payload.content_hash
         && detail.draft.content_hash != ch
     {
         return Err(store_error_to_ipc_error(
@@ -5651,4 +5771,187 @@ fn verify_guided_apply_payload(
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use chrono::Utc;
+    use unleash_domain::{AuthorityGeneration, RequestId};
+    use unleash_protocol::ProtocolVersion;
+    use unleash_store::{CutpointObserver, StoreConfig, StoreCutpoint};
+    use unleash_testkit::local_test_dir;
+
+    use super::*;
+
+    #[derive(Debug)]
+    struct FailOnPrepPinCutpoint(AtomicBool);
+
+    impl CutpointObserver for FailOnPrepPinCutpoint {
+        fn hit(&self, cutpoint: StoreCutpoint) -> Result<(), StoreError> {
+            if cutpoint == StoreCutpoint::C10aAfterPrepPin && self.0.load(Ordering::SeqCst) {
+                return Err(StoreError::CutpointInjected {
+                    cutpoint: String::from("C10aAfterPrepPin"),
+                    message: String::from("panne simulée après TX1"),
+                });
+            }
+            Ok(())
+        }
+    }
+
+    fn count_live_wire_markers(
+        store: &UnleashStore,
+        receipt_id: ReceiptId,
+    ) -> Result<i64, Box<dyn std::error::Error>> {
+        let count = store.read_snapshot(|conn, _| {
+            conn.query_row(
+                "SELECT COUNT(*)
+                   FROM object_references
+                  WHERE owner_kind = 'command_receipt'
+                    AND owner_id = ?1
+                    AND source_field = 'wire_digest_v2'
+                    AND state = 'live'",
+                [receipt_id.to_string()],
+                |r| r.get(0),
+            )
+            .map_err(StoreError::from_rusqlite)
+        })?;
+        Ok(count)
+    }
+
+    fn make_envelope(cid: u128, title: &str) -> CommandEnvelope {
+        let mut payload = Map::new();
+        payload.insert(String::from("title"), Value::String(String::from(title)));
+        CommandEnvelope {
+            protocol_version: ProtocolVersion,
+            request_id: RequestId::from_u128(cid.saturating_add(1)),
+            command_id: CommandId::from_u128(cid),
+            authority_generation: AuthorityGeneration::from_u128(1),
+            actor_ref: None,
+            project_id: None,
+            aggregate_id: Uuid::from_u128(cid.saturating_add(2)),
+            expected_revision: Revision::INITIAL,
+            command_type: String::from("CreateGoal"),
+            payload,
+        }
+    }
+
+    fn make_receipt(cid: u128, rid: u128) -> CommandReceipt {
+        CommandReceipt {
+            receipt_id: ReceiptId::from_u128(rid),
+            command_id: CommandId::from_u128(cid),
+            accepted_at: Utc::now(),
+            aggregate_id: Uuid::from_u128(cid.saturating_add(2)),
+            new_revision: Revision::new(1),
+            operation_id: None,
+            state: ReceiptState::Completed,
+            event_cursor: zero_cursor(),
+            result_ref: Some(format!("goal:{}", Uuid::from_u128(cid.saturating_add(2)))),
+        }
+    }
+
+    fn ipc_err_box(err: &IpcError) -> Box<dyn std::error::Error> {
+        format!("IpcError({:?}, {})", err.code, err.message).into()
+    }
+
+    #[test]
+    fn finish_cmd_with_marker_handles_races_post_commit_error_and_ro_recovery()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = local_test_dir("mconv-finish-marker")?;
+        let cutpoint = Arc::new(FailOnPrepPinCutpoint(AtomicBool::new(false)));
+        let mut cfg = StoreConfig::new(dir.path());
+        cfg.cutpoints = Arc::clone(&cutpoint) as Arc<dyn CutpointObserver>;
+        let store = UnleashStore::open(cfg)?;
+
+        let env_1 = make_envelope(0x4b01_0001, "Alpha");
+        let env_1_diff = make_envelope(0x4b01_0001, "Beta");
+        let m_1 = compute_wire_marker(&env_1).map_err(|e| ipc_err_box(&e))?;
+        let m_1_diff = compute_wire_marker(&env_1_diff).map_err(|e| ipc_err_box(&e))?;
+        let r_1 = make_receipt(0x4b01_0001, 0x4b02_0001);
+
+        // 1. Premier commit (`replayed=false`) : écrit 1 référence CAS `wire_digest_v2`.
+        let (out_r, newly) = finish_cmd_with_marker(
+            &store,
+            &CommandExecutionGate::ProceedNew(m_1),
+            r_1.clone(),
+            false,
+        )
+        .map_err(|e| ipc_err_box(&e))?;
+        assert_eq!(out_r.receipt_id, r_1.receipt_id);
+        assert!(newly);
+        assert_eq!(count_live_wire_markers(&store, r_1.receipt_id)?, 1);
+
+        // 2. Course concurrente (`replayed=true`, même marqueur) : 0 seconde écriture, renvoie Ok(_, false).
+        let m_1_same = compute_wire_marker(&env_1).map_err(|e| ipc_err_box(&e))?;
+        let (replay_r, replay_newly) = finish_cmd_with_marker(
+            &store,
+            &CommandExecutionGate::ProceedNew(m_1_same),
+            r_1.clone(),
+            true,
+        )
+        .map_err(|e| ipc_err_box(&e))?;
+        assert_eq!(replay_r.receipt_id, r_1.receipt_id);
+        assert!(!replay_newly);
+        assert_eq!(count_live_wire_markers(&store, r_1.receipt_id)?, 1);
+
+        // 3. Course concurrente (`replayed=true`, marqueur discordant) : IdempotencyConflict strict.
+        let Err(conflict_err) = finish_cmd_with_marker(
+            &store,
+            &CommandExecutionGate::ProceedNew(m_1_diff),
+            r_1.clone(),
+            true,
+        ) else {
+            return Err("IdempotencyConflict attendu sur course discordante".into());
+        };
+        assert_eq!(conflict_err.code, ErrorCode::IdempotencyConflict);
+
+        // 4. Échec `persist_wire_marker` après commit TX1 (`replayed=false`) : reçu + événement préservés.
+        cutpoint.0.store(true, Ordering::SeqCst);
+        let env_2 = make_envelope(0x4b01_0002, "Gamma");
+        let m_2 = compute_wire_marker(&env_2).map_err(|e| ipc_err_box(&e))?;
+        let r_2 = make_receipt(0x4b01_0002, 0x4b02_0002);
+        let (out_2, newly_2) = finish_cmd_with_marker(
+            &store,
+            &CommandExecutionGate::ProceedNew(m_2),
+            r_2.clone(),
+            false,
+        )
+        .map_err(|e| ipc_err_box(&e))?;
+        cutpoint.0.store(false, Ordering::SeqCst);
+        assert_eq!(out_2.receipt_id, r_2.receipt_id);
+        assert!(newly_2);
+        assert_eq!(count_live_wire_markers(&store, r_2.receipt_id)?, 0);
+
+        // 5. Chemin `ProceedLegacyReplay` : jamais d'écriture CAS même en mode Ready.
+        let r_legacy = make_receipt(0x4b01_0003, 0x4b02_0003);
+        let (_, legacy_newly) = finish_cmd_with_marker(
+            &store,
+            &CommandExecutionGate::ProceedLegacyReplay,
+            r_legacy.clone(),
+            true,
+        )
+        .map_err(|e| ipc_err_box(&e))?;
+        assert!(!legacy_newly);
+        assert_eq!(count_live_wire_markers(&store, r_legacy.receipt_id)?, 0);
+
+        // 6. `ReadOnlyRecovery` survenu entre `begin_command_execution` et `finish_cmd_with_marker` : 0 écriture CAS.
+        store.enter_read_only_recovery()?;
+        let env_4 = make_envelope(0x4b01_0004, "Delta");
+        let m_4 = compute_wire_marker(&env_4).map_err(|e| ipc_err_box(&e))?;
+        let r_4 = make_receipt(0x4b01_0004, 0x4b02_0004);
+        let (out_4, newly_4) = finish_cmd_with_marker(
+            &store,
+            &CommandExecutionGate::ProceedNew(m_4),
+            r_4.clone(),
+            false,
+        )
+        .map_err(|e| ipc_err_box(&e))?;
+        assert_eq!(out_4.receipt_id, r_4.receipt_id);
+        assert!(newly_4);
+        assert_eq!(count_live_wire_markers(&store, r_4.receipt_id)?, 0);
+
+        store.shutdown()?;
+        Ok(())
+    }
 }
